@@ -6,7 +6,6 @@ use std::sync::{Arc, RwLock};
 use rune::TextEdit;
 use rune_kit::NumberFieldState;
 
-use pico_connect_linux::desktop::pch_portal::{PchEdge, PchPortalHandle};
 use pico_connect_linux::proto::ps_rpc::pico_connect::DisplayInfo;
 use pico_connect_linux::runtime::{RuntimeHandle, RuntimeState};
 use pico_connect_linux::session::ServerConfig;
@@ -117,8 +116,8 @@ pub struct Gui {
     pub displays_rev: u64,
     pub origin_fields: Vec<(NumberFieldState, NumberFieldState)>,
 
-    pub pch_edge: PchEdge,
-    pub pch_portal: Option<PchPortalHandle>,
+    /// Whether the running server has an edge-crossing barrier armed.
+    pub edge_armed: bool,
     pub pad_active: bool,
     pub pad_last: (f32, f32),
 
@@ -128,6 +127,10 @@ pub struct Gui {
     pub steamvr: SteamVrStatus,
     pub steamvr_inflight: bool,
     pub last_steamvr_poll: f64,
+
+    /// Settings as last written to disk, and when the current ones started to differ.
+    pub saved_settings: Option<crate::settings::Settings>,
+    pub settings_dirty_since: Option<f64>,
 }
 
 impl Gui {
@@ -170,8 +173,7 @@ impl Gui {
             displays_edit: Vec::new(),
             displays_rev: 0,
             origin_fields: Vec::new(),
-            pch_edge: PchEdge::All,
-            pch_portal: None,
+            edge_armed: false,
             pad_active: false,
             pad_last: (0.0, 0.0),
             st,
@@ -180,6 +182,8 @@ impl Gui {
             steamvr: SteamVrStatus::default(),
             steamvr_inflight: false,
             last_steamvr_poll: -10.0,
+            saved_settings: None,
+            settings_dirty_since: None,
         };
         gui.set_displays(gui.st.displays.clone(), gui.st.displays_revision);
         gui
@@ -219,5 +223,13 @@ impl Gui {
     pub fn sync_vr_fields(&mut self) {
         self.vr_w_field.set_value(Some(self.cfg.vr_width as f64));
         self.vr_h_field.set_value(Some(self.cfg.vr_height as f64));
+    }
+
+    /// Refresh every text and number field from `cfg` (after loading settings).
+    pub fn sync_fields(&mut self) {
+        self.sync_vr_fields();
+        self.host_name = TextEdit::new(self.cfg.device_name.clone());
+        self.osc_target = TextEdit::new(self.cfg.osc_target.to_string());
+        self.port_field.set_value(Some(self.bind_port as f64));
     }
 }

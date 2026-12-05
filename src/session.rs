@@ -30,6 +30,7 @@ use crate::desktop::display::{
     apply_os_display_layout, detect_displays, detect_logical_rects, set_pico_hmd_outputs_enabled,
 };
 use crate::desktop::input::VirtualInputDevice;
+use crate::desktop::pch_portal::PchEdge;
 use crate::desktop::virtual_display::VirtualDisplayManager;
 use crate::media::audio::{
     AUDIO_CHANNELS, AUDIO_SAMPLE_DEPTH, AUDIO_SAMPLE_RATE, AudioRouting, spawn_audio_receiver,
@@ -145,6 +146,10 @@ pub struct ServerConfig {
     pub performance_panel: bool,
     /// Enable PC-to-HMD reverse keyboard/mouse sharing (PCH / 鼠标跨屏联动).
     pub pch_enabled: bool,
+    /// Arm Wayland InputCapture edge crossing when the server starts (needs `pch_enabled`).
+    pub pch_edge_capture: bool,
+    /// Desktop edge that moves the cursor into the headset.
+    pub pch_edge: PchEdge,
     /// When true, layout changes from HMD (`ChangeDisplayWindowLayoutEvent`) or GUI are also
     /// applied to the Linux desktop via `kscreen-doctor` (KDE Wayland) or `xrandr` (X11).
     pub sync_layout_to_os: bool,
@@ -234,6 +239,8 @@ impl Default for ServerConfig {
             frame_buffer: true,
             performance_panel: false,
             pch_enabled: true,
+            pch_edge_capture: true,
+            pch_edge: PchEdge::All,
             sync_layout_to_os: true,
             package_type: PackageType::KDynamicExtension,
             vr_frame_source: VrFrameSource::Auto,

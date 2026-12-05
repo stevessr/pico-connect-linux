@@ -158,6 +158,10 @@ struct Args {
     #[arg(long)]
     no_pch: bool,
 
+    /// Do not arm Wayland edge crossing (moving the mouse past a desktop edge into the headset)
+    #[arg(long)]
+    no_edge_capture: bool,
+
     /// VR frame source (auto = SteamVR Direct-Mode / Vulkan SHM with 6DoF test scene fallback)
     #[arg(long, value_enum, default_value_t = VrSourceArg::Auto)]
     vr_source: VrSourceArg,
@@ -335,6 +339,8 @@ async fn main() -> anyhow::Result<()> {
         frame_buffer: !args.no_frame_buffer,
         performance_panel: args.performance_panel,
         pch_enabled: !args.no_pch,
+        pch_edge_capture: !args.no_edge_capture,
+        pch_edge: pico_connect_linux::desktop::pch_portal::PchEdge::All,
         sync_layout_to_os: true,
         package_type: match args.package {
             PackageArg::DynamicExtension => PackageType::KDynamicExtension,

@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
 use pico_connect_linux::desktop::display::{apply_os_display_layout, detect_displays};
+use pico_connect_linux::desktop::pch_portal::PchEdge;
 use pico_connect_linux::proto::ps_rpc::pico_connect::{InputDeviceEvent, InputDeviceType};
 use pico_connect_linux::proto::ps_rpc::{SideType, Vector};
 use pico_connect_linux::runtime::{TrackingControlCmd, start_server_runtime};
@@ -59,10 +60,8 @@ impl Gui {
     }
 
     pub fn stop_service(&mut self) {
-        if let Some(p) = self.pch_portal.take() {
-            p.stop();
-        }
         self.pad_active = false;
+        self.edge_armed = false;
         if let Some(h) = self.core.handle.take() {
             let _g = self.core.rt.enter();
             h.stop();
@@ -77,6 +76,7 @@ impl Gui {
     }
 
     pub fn shutdown(&mut self) {
+        self.persist_settings(true);
         self.stop_service();
         self.core.hub.shutdown();
     }
@@ -129,9 +129,10 @@ impl Gui {
         });
     }
 
-    pub fn push_pch_enabled(&self) {
+    pub fn push_pch_enabled(&mut self) {
         self.send(TrackingControlCmd::SetPchEnabled(self.cfg.pch_enabled));
         self.push_config();
+        self.apply_edge_capture();
     }
 
     pub fn push_sync_layout_to_os(&self) {
@@ -206,34 +207,53 @@ impl Gui {
 
     // ---- Keyboard & mouse sharing ------------------------------------------------------
 
-    pub fn start_edge_capture(&mut self) {
-        match &self.core.handle {
-            Some(h) => {
-                let _g = self.core.rt.enter();
-                self.pch_portal = Some(h.start_pch_edge_barrier(self.pch_edge));
-                let m = self
-                    .t("已请求输入捕获权限", "Requested input capture permission")
-                    .to_owned();
-                self.toast(m, true);
-            }
-            None => {
-                let m = self.t("请先启动服务", "Start the service first").to_owned();
-                self.toast(m, false);
-            }
+    /// Turn edge crossing on or off. Saved for later launches; applied now if the server runs.
+    pub fn set_edge_capture(&mut self, on: bool) {
+        self.cfg.pch_edge_capture = on;
+        self.apply_edge_capture();
+    }
+
+    /// Choose the edge that moves the cursor into the headset.
+    pub fn set_edge(&mut self, edge: PchEdge) {
+        if self.cfg.pch_edge == edge {
+            return;
+        }
+        self.cfg.pch_edge = edge;
+        if self.cfg.pch_edge_capture {
+            self.apply_edge_capture();
         }
     }
 
-    pub fn stop_edge_capture(&mut self) {
-        if let Some(p) = self.pch_portal.take() {
-            p.stop();
-            let m = self.t("边缘穿越已停止", "Edge crossing stopped").to_owned();
-            self.toast(m, true);
+    fn apply_edge_capture(&mut self) {
+        let Some(h) = &self.core.handle else { return };
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let on = self.cfg.pch_edge_capture && self.cfg.pch_enabled && wayland;
+        h.set_edge_capture(on.then_some(self.cfg.pch_edge));
+        self.edge_armed = on;
+    }
+
+    /// Write the settings once they have stopped changing for a second (or right away
+    /// with `now`), skipping demo sessions and unchanged settings.
+    pub fn persist_settings(&mut self, now: bool) {
+        if self.demo {
+            return;
+        }
+        let cur = crate::settings::Settings::capture(self);
+        if self.saved_settings.as_ref() == Some(&cur) {
+            self.settings_dirty_since = None;
+            return;
+        }
+        let since = *self.settings_dirty_since.get_or_insert(self.now);
+        if now || self.now - since >= 1.0 {
+            cur.save();
+            self.saved_settings = Some(cur);
+            self.settings_dirty_since = None;
         }
     }
 
     pub fn release_cursor(&self) {
-        if let Some(p) = &self.pch_portal {
-            p.release_cursor();
+        if let Some(h) = &self.core.handle {
+            h.release_edge_cursor();
         }
     }
 
@@ -488,9 +508,11 @@ impl Gui {
         if self.st.displays_revision != self.displays_rev {
             self.set_displays(self.st.displays.clone(), self.st.displays_revision);
         }
-        if self.pch_portal.as_ref().is_some_and(|p| !p.is_alive()) {
-            self.pch_portal = None;
-        }
+        self.edge_armed = self
+            .core
+            .handle
+            .as_ref()
+            .is_some_and(|h| h.edge_capture_active());
         if self.pad_active && self.page != crate::state::Page::Desktop {
             self.set_pad_active(false);
         }
@@ -507,5 +529,6 @@ impl Gui {
             self.toast = None;
         }
         self.clamp_bitrate();
+        self.persist_settings(false);
     }
 }

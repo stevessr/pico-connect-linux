@@ -184,7 +184,7 @@ pub struct RuntimeHandle {
     pub tracking_cmd_tx: broadcast::Sender<TrackingControlCmd>,
     pub pch_input_tx: broadcast::Sender<InputDeviceEvent>,
     live_cfg: Arc<RwLock<ServerConfig>>,
-    auto_pch_portal: Mutex<Option<PchPortalHandle>>,
+    edge_portal: Mutex<Option<PchPortalHandle>>,
     stop_tx: watch::Sender<bool>,
 }
 
@@ -192,11 +192,7 @@ impl RuntimeHandle {
     pub fn stop(&self) {
         let already_stopped = *self.stop_tx.borrow();
         let _ = self.stop_tx.send(true);
-        if let Ok(mut guard) = self.auto_pch_portal.lock()
-            && let Some(h) = guard.take()
-        {
-            h.stop();
-        }
+        self.set_edge_capture(None);
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let mgr = self.vdisp_mgr.clone();
             rt.spawn(async move {
@@ -264,18 +260,39 @@ impl RuntimeHandle {
         });
     }
 
-    pub fn start_pch_edge_barrier(&self, edge: PchEdge) -> PchPortalHandle {
-        if let Ok(mut guard) = self.auto_pch_portal.lock()
-            && let Some(prev) = guard.take()
-        {
+    /// Arm Wayland InputCapture edge crossing on `edge`, replacing any running barrier, or
+    /// disarm it with `None`.
+    pub fn set_edge_capture(&self, edge: Option<PchEdge>) {
+        let Ok(mut guard) = self.edge_portal.lock() else {
+            return;
+        };
+        if let Some(prev) = guard.take() {
             prev.stop();
         }
-        spawn_wayland_pch_barrier(
-            edge,
-            self.tracking_cmd_tx.clone(),
-            self.pch_input_tx.clone(),
-            Arc::clone(&self.status),
-        )
+        *guard = edge.map(|edge| {
+            spawn_wayland_pch_barrier(
+                edge,
+                self.tracking_cmd_tx.clone(),
+                self.pch_input_tx.clone(),
+                Arc::clone(&self.status),
+            )
+        });
+    }
+
+    /// Whether an edge-crossing barrier is armed (its portal session is still running).
+    pub fn edge_capture_active(&self) -> bool {
+        self.edge_portal
+            .lock()
+            .is_ok_and(|g| g.as_ref().is_some_and(PchPortalHandle::is_alive))
+    }
+
+    /// Hand the cursor back to the Linux desktop while it is in the headset.
+    pub fn release_edge_cursor(&self) {
+        if let Ok(guard) = self.edge_portal.lock()
+            && let Some(p) = guard.as_ref()
+        {
+            p.release_cursor();
+        }
     }
 }
 
@@ -453,16 +470,17 @@ pub async fn start_server_runtime(
 
     // Automatically arm Wayland InputCapture edge barriers when PCH is enabled on Wayland
     // so both CLI and GUI users can slide the mouse off any desktop edge directly into the HMD.
-    let auto_pch_handle = if cfg.pch_enabled && std::env::var("WAYLAND_DISPLAY").is_ok() {
-        Some(spawn_wayland_pch_barrier(
-            PchEdge::All,
-            tracking_cmd_tx.clone(),
-            pch_input_tx.clone(),
-            Arc::clone(&status),
-        ))
-    } else {
-        None
-    };
+    let auto_pch_handle =
+        if cfg.pch_enabled && cfg.pch_edge_capture && std::env::var("WAYLAND_DISPLAY").is_ok() {
+            Some(spawn_wayland_pch_barrier(
+                cfg.pch_edge,
+                tracking_cmd_tx.clone(),
+                pch_input_tx.clone(),
+                Arc::clone(&status),
+            ))
+        } else {
+            None
+        };
 
     let handle = RuntimeHandle {
         status: Arc::clone(&status),
@@ -472,7 +490,7 @@ pub async fn start_server_runtime(
         tracking_cmd_tx: tracking_cmd_tx.clone(),
         pch_input_tx: pch_input_tx.clone(),
         live_cfg: Arc::clone(&live_cfg),
-        auto_pch_portal: Mutex::new(auto_pch_handle),
+        edge_portal: Mutex::new(auto_pch_handle),
         stop_tx: stop_tx.clone(),
     };
 

@@ -37,7 +37,8 @@ use crate::proto::ps_rpc::pico_connect::{InputDeviceEvent, InputDeviceType};
 use crate::runtime::{RuntimeState, TrackingControlCmd, push_runtime_log};
 
 /// Which outer edge of the Linux desktop transitions the mouse into the PICO headset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PchEdge {
     All,
     Right,
@@ -284,7 +285,14 @@ async fn run_input_capture_loop(
     mut stop_rx: watch::Receiver<bool>,
     mut release_rx: tokio::sync::mpsc::Receiver<()>,
 ) -> Result<()> {
-    let portal = InputCapture::new()
+    // Use a private session-bus connection. `InputCapture::new()` would use ashpd's process-wide
+    // shared connection, and if this thread happened to create it, zbus would run that
+    // connection's I/O on this thread's runtime: stopping the barrier would then break the
+    // shared connection with "i/o error" for every other portal user (ScreenCast capture).
+    let bus = ashpd::zbus::Connection::session()
+        .await
+        .context("Failed to connect to the D-Bus session bus")?;
+    let portal = InputCapture::with_connection(bus)
         .await
         .context("Failed to connect to org.freedesktop.portal.InputCapture")?;
 

@@ -18,12 +18,21 @@ const PREVIEW_H: f32 = 170.0;
 
 pub fn view(s: &Gui, k: &Kit) -> El {
     // ---- Edge crossing -----------------------------------------------------------------
-    let state = if s.st.pch_active {
+    let on = s.cfg.pch_edge_capture;
+    let state = if !on {
+        pill(k, s.t("未启用", "Off"), Tone::Idle)
+    } else if !s.running() {
+        pill(
+            k,
+            s.t("服务启动后生效", "Starts with the service"),
+            Tone::Idle,
+        )
+    } else if s.st.pch_active {
         pill(k, s.t("光标在头显中", "Cursor in headset"), Tone::Good)
-    } else if s.pch_portal.is_some() {
+    } else if s.edge_armed {
         pill(k, s.t("已就绪", "Armed"), Tone::Busy)
     } else {
-        pill(k, s.t("未启用", "Off"), Tone::Idle)
+        pill(k, s.t("未就绪", "Not armed"), Tone::Bad)
     };
     let edge_labels = [
         s.t("全部", "All"),
@@ -32,50 +41,37 @@ pub fn view(s: &Gui, k: &Kit) -> El {
         s.t("上", "Top"),
         s.t("下", "Bottom"),
     ];
-    let buttons = if s.pch_portal.is_none() {
-        row().child(
-            Button::new(s.t("启用", "Enable"))
-                .variant(ButtonVariant::Submit)
-                .on_press(|s: &mut Gui| s.start_edge_capture())
+    let mut status = row().w_full().center_y().child(state).child(spacer());
+    if on && s.running() && s.edge_armed {
+        status = status.child(
+            Button::new(s.t("释放光标", "Release cursor"))
+                .variant(ButtonVariant::Outline)
+                .on_press(|s: &mut Gui| s.release_cursor())
                 .build(k),
-        )
-    } else {
-        row()
-            .gap(8.0)
-            .child(
-                Button::new(s.t("释放光标", "Release cursor"))
-                    .variant(ButtonVariant::Outline)
-                    .on_press(|s: &mut Gui| s.release_cursor())
-                    .build(k),
-            )
-            .child(
-                Button::new(s.t("停止", "Stop"))
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|s: &mut Gui| s.stop_edge_capture())
-                    .build(k),
-            )
-    };
+        );
+    }
     let mut edge_rows = vec![
+        item(
+            k,
+            s.t("边缘穿越", "Edge crossing"),
+            switch(k, on, |s| {
+                let on = !s.cfg.pch_edge_capture;
+                s.set_edge_capture(on)
+            }),
+        ),
         item(
             k,
             s.t("触发边缘", "Trigger edge"),
             seg(
                 k,
                 &edge_labels,
-                EDGES.iter().position(|e| *e == s.pch_edge),
-                |s, i| s.pch_edge = EDGES[i],
+                EDGES.iter().position(|e| *e == s.cfg.pch_edge),
+                |s, i| s.set_edge(EDGES[i]),
             ),
         ),
-        row_pad(
-            row()
-                .w_full()
-                .center_y()
-                .child(state)
-                .child(spacer())
-                .child(buttons),
-        ),
+        row_pad(status),
     ];
-    if !s.st.pch_portal_status.is_empty() {
+    if on && s.running() && !s.st.pch_portal_status.is_empty() {
         edge_rows.push(row_pad(mono(k, s.st.pch_portal_status.clone())));
     }
     let edge = group(

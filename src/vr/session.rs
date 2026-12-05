@@ -53,7 +53,8 @@ fn now_ns() -> i64 {
         .as_nanos() as i64
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum VrFrameSource {
     /// Use live SteamVR Vulkan capture frames whenever available, else render 6DoF test scene.
     Auto,

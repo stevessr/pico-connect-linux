@@ -20,7 +20,8 @@ use tracing::{debug, info, warn};
 
 use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EncoderBackend {
     Auto,
     Nvenc,
@@ -28,7 +29,8 @@ pub enum EncoderBackend {
     Software,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CaptureSource {
     Auto,
     X11,

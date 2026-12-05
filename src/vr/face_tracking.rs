@@ -136,7 +136,8 @@ pub const PICO_BLENDSHAPE_NAMES: [&str; 52] = [
     "TongueOut",           // 51
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[repr(i32)]
 pub enum FaceTrackingMode {
     Disabled = 0,
@@ -151,7 +152,8 @@ pub enum FaceTrackingMode {
 }
 
 /// Output protocol mode for face & eye tracking data.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum VrcftOutputMode {
     /// Built-in VRCFaceTracking v5 (Unified Expressions v2 Float + Binary Bool + native VRChat eye OSC + OSCQuery).
     #[default]

@@ -3,6 +3,7 @@
 mod actions;
 mod demo;
 mod pages;
+mod settings;
 mod state;
 mod ui;
 
@@ -224,6 +225,10 @@ fn init() -> Gui {
     if demo {
         demo::fill(&mut gui);
     } else {
+        if let Some(saved) = settings::Settings::load() {
+            saved.apply(&mut gui);
+        }
+        gui.saved_settings = Some(settings::Settings::capture(&gui));
         gui.poll_steamvr();
         gui.start_service();
     }
