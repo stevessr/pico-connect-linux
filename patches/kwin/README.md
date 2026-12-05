@@ -47,6 +47,6 @@ On a KWin version other than 6.8.x the hunks may need small adjustments.
 
 ## 中文说明
 
-DP-VR 需要通过 Wayland `wp_drm_lease_v1` 从 KWin 租用头显的 DP 接口，再由 SteamVR 驱动直接做 KMS 输出。原版 KWin 只出租 EDID 标记了 `non-desktop` 的显示器，而 PICO Space Pro 为了支持 DP 桌面模式没有设置这个标记，所以不打补丁就租不到（驱动日志反复出现 `no Wayland DRM lease for the PICO connector`）。
+DP-VR 需要通过 Wayland `wp_drm_lease_v1` 从 KWin 租用头显的 DP 接口，再由 SteamVR 驱动直接做 KMS 输出。原版 KWin 仅对 EDID 标记为 `non-desktop` 的显示器提供租用，而 PICO Space Pro 为支持 DP 桌面模式未设置该标记，因此未应用补丁时无法租用（驱动日志持续出现 `no Wayland DRM lease for the PICO connector`）。
 
-补丁让 EDID 厂商为 `PIR` 的输出（或 `KWIN_DRM_LEASE_CONNECTORS` 指定的接口）在**桌面上被禁用时**可以出租；重新启用时撤回并收回租约，DP 桌面模式不受影响。NixOS 用户在本 flake 的模块里设置 `programs.pico-connect-linux.patchKWin = true;` 即可（只替换 `kwin_wayland` 合成器本体，其余 Plasma 组件不用重新编译）；其他发行版需要打上补丁重新编译 KWin。
+补丁让 EDID 厂商为 `PIR` 的输出（或 `KWIN_DRM_LEASE_CONNECTORS` 指定的接口）在**桌面上被禁用时**可以出租；重新启用时撤回并收回租约，DP 桌面模式不受影响。NixOS 用户在本 flake 的模块里设置 `programs.pico-connect-linux.patchKWin = true;` 即可（仅替换 `kwin_wayland` 合成器，其余 Plasma 组件无需重新构建）；其他发行版需应用补丁并重新构建 KWin。

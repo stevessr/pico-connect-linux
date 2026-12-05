@@ -2,16 +2,16 @@
 
 **English** | [简体中文](README_ZH.md)
 
-Use your PICO headset with a Linux PC — an open-source, unofficial alternative to the PICO Connect PC app.
-Mainly built and tested for **PICO Space Pro**; other headsets that use PICO Connect should also work.
+pico-connect-linux is an open-source, unofficial Linux implementation of the PICO Connect PC application.
+It is developed and tested primarily on **PICO Space Pro** and is compatible with other headsets that support PICO Connect.
 
-- Stream your Linux desktop to the headset, with extra virtual screens and keyboard & mouse sharing
-- Play SteamVR games, with controllers or hand tracking
-- Face and eye tracking for VRChat (built-in, no extra software needed)
-- **DP-VR**: uncompressed, low-latency video over a DisplayPort cable (PICO Space Pro)
-- Control panel in English and Chinese, plus a command-line server
+- Desktop streaming with virtual displays and keyboard & mouse sharing (PCH)
+- SteamVR streaming with controllers and hand tracking
+- Face and eye tracking with built-in VRCFaceTracking output (for VRChat)
+- **DP-VR**: uncompressed, low-latency video over DisplayPort (PICO Space Pro)
+- Bilingual (English / Chinese) GUI and a command-line server
 
-No PICO account login is needed: everything stays on your local network.
+No PICO account sign-in is required; all communication stays on the local network.
 
 ## Feature Support
 
@@ -22,28 +22,28 @@ No PICO account login is needed: everything stays on your local network.
 | **WiFi** | Keyboard & Mouse Sharing (PCH) | ✅ Working |
 | **WiFi** | VR Streaming & Hand Tracking | ✅ Working |
 | **WiFi** | Built-in VRCFT Protocol (Face & Eye Tracking) | ✅ Working |
-| **WiFi** | Audio: headset speaker & microphone (PC audio routed to the headset only, headset mic as default input) | 🧪 To be verified |
+| **WiFi** | Audio: headset speaker & microphone (PC audio is output only to the headset while streaming; the headset microphone becomes the default input) | 🧪 To be verified |
 | **USB** | USB Mode Features | ⚠️ Unstable (not recommended) |
 | **DP-VR** | DisplayPort Video with WiFi Controller (`5176×2804@90Hz`) | ✅ Working |
 
-More details: [desktop streaming, input & audio](docs/DESKTOP.md) · [DP-VR setup, quality modes and tips](docs/DPVR.md).
+Documentation: [desktop streaming, input & audio](docs/DESKTOP.md) · [DP-VR configuration, clarity modes & debugging](docs/DPVR.md).
 
 ## System Support
 
 | | Supported |
 | :--- | :--- |
-| **Desktop** | KDE Plasma 6 (Wayland) — main target, all features · niri · X11 (basic) |
-| **GPU / video encoding** | NVIDIA (NVENC) · AMD / Intel (VA-API) · CPU fallback |
-| **VR** | SteamVR on Linux |
-| **DP-VR** | PICO Space Pro + a GPU with DisplayPort 1.4 (DSC) + KDE Plasma 6 with the bundled KWin patch; tested on RTX 4090 |
+| **Desktop environment** | KDE Plasma 6 (Wayland, full support) · niri · X11 (basic support) |
+| **Video encoding** | NVIDIA NVENC · VA-API (AMD / Intel) · software encoding |
+| **VR runtime** | SteamVR (Linux) |
+| **DP-VR** | PICO Space Pro; GPU with DisplayPort 1.4 and DSC; KDE Plasma 6 requires the KWin patch ([`patches/kwin`](patches/kwin/README.md)); verified on RTX 4090 |
 | **Audio** | PipeWire |
-| **Distributions** | NixOS (flake + module provided); other distributions build from source |
+| **Distributions** | NixOS (flake and NixOS module); other distributions build from source |
 
 ## Installation
 
 ### NixOS (recommended)
 
-Add the flake and enable the module:
+Add the flake input and enable the module:
 
 ```nix
 # flake.nix
@@ -52,16 +52,16 @@ inputs.pico-connect-linux.url = "github:xkeyC/pico-connect-linux";
 # configuration.nix (with `inputs` passed to your modules)
 imports = [ inputs.pico-connect-linux.nixosModules.default ];
 programs.pico-connect-linux = {
-  enable = true;      # app, control panel, SteamVR driver, firewall ports, device permissions
-  patchKWin = true;   # only needed for DP-VR on KDE Plasma
+  enable = true;      # server, GUI, SteamVR driver, firewall ports and device permissions
+  patchKWin = true;   # required only for DP-VR on KDE Plasma
 };
 ```
 
 ### Other distributions (build from source)
 
 1. Install the build dependencies: Rust (stable), `protobuf` (protoc), `gcc`, `pkg-config`, OpenVR and Vulkan headers,
-   FFmpeg, PipeWire, GStreamer (base/good/bad plugins), Wayland / X11 / xkbcommon development files.
-2. Build the app and the SteamVR driver:
+   FFmpeg, PipeWire, GStreamer (base/good/bad plugins), and the Wayland, X11 and xkbcommon development packages.
+2. Build the server and the SteamVR driver:
 
    ```bash
    git clone https://github.com/xkeyC/pico-connect-linux.git
@@ -69,39 +69,40 @@ programs.pico-connect-linux = {
    cargo build --release
    ./steamvr-driver/build.sh
    ```
-3. Allow access to input and the headset's USB device (udev rule, then re-login):
+3. Grant access to input devices and the headset's USB device with the following udev rules (effective after re-login):
 
    ```text
    KERNEL=="uinput", MODE="0660", TAG+="uaccess"
    SUBSYSTEM=="usb", ATTR{idVendor}=="2d40", MODE="0660", TAG+="uaccess"
    ```
    and load the `uinput` kernel module.
-4. Open the firewall: TCP `56137`, UDP `5353`, `61375`, `61537`, `61735`.
-5. For DP-VR on KDE Plasma, rebuild KWin with [patches/kwin](patches/kwin/README.md).
+4. Allow TCP `56137` and UDP `5353`, `61375`, `61537`, `61735` through the firewall.
+5. For DP-VR on KDE Plasma, apply the patch in [patches/kwin](patches/kwin/README.md) and rebuild KWin.
 
-### First run
+### First Use
 
-1. Start the control panel: `pico-connect-gui` (or `./target/release/pico-connect-gui`).
-2. In **SteamVR & Logs**, click **Install & Register SteamVR Driver** (once).
-3. On the headset, open PICO Connect and pick your PC for desktop or SteamVR streaming.
-   Keep **"Private Access (same account only)"** turned off so the headset can find your PC without logging in.
+1. Start the GUI: `pico-connect-gui` (`./target/release/pico-connect-gui` when built from source).
+2. On the **SteamVR & Logs** page, click **Install & Register SteamVR Driver** (required once).
+3. On the headset, open PICO Connect, select this PC and start desktop or SteamVR streaming.
+   **"Private Access (same account only)"** in the headset's PICO Connect settings must stay disabled; otherwise the
+   PC cannot be discovered without signing in.
 
-Prefer the terminal? `pico-connect-linux --install-steamvr` registers the driver and `pico-connect-linux` starts the
-server (`pico-connect-linux --help` lists all options). For DP-VR see [docs/DPVR.md](docs/DPVR.md).
+Command line: `pico-connect-linux --install-steamvr` registers the driver, `pico-connect-linux` starts the server, and
+`pico-connect-linux --help` lists all options. DP-VR configuration: [docs/DPVR.md](docs/DPVR.md).
 
 ## Development & Contributing
 
 ```bash
-nix develop                 # or install the dependencies listed above
+nix develop                 # or install the build dependencies listed above
 cargo build --release
 ./steamvr-driver/build.sh   # SteamVR driver (C++)
 cargo test
 ```
 
-- `src/` — server and control panel (Rust); `steamvr-driver/` — SteamVR driver (C++/Vulkan);
+- `src/` — server and GUI (Rust); `steamvr-driver/` — SteamVR driver (C++/Vulkan);
   `proto/` — protocol definitions; `docs/` — feature documentation; `patches/` — compositor patches.
-- Desktop-environment specific code lives behind small interfaces (`src/desktop/backend.rs`, `src/desktop/pointer.rs`);
-  support for another desktop is added by implementing them.
+- Desktop-environment-specific logic is implemented behind abstract interfaces (`src/desktop/backend.rs`,
+  `src/desktop/pointer.rs`); support for a new desktop environment is added by implementing them.
 - Issues and pull requests are welcome. A change must not break any existing feature or supported environment;
   please add tests where possible and keep runtime log messages in English.
 

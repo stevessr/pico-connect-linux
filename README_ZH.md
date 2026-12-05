@@ -2,16 +2,16 @@
 
 [English](README.md) | **简体中文**
 
-在 Linux 电脑上使用 PICO 头显：PICO 互联电脑端的开源、非官方替代品。
-主要面向 **PICO Space Pro** 开发和测试，其他使用 PICO 互联的头显一般也能用。
+pico-connect-linux 是 PICO 互联（PICO Connect）PC 端的开源 Linux 实现，非官方项目。
+主要基于 **PICO Space Pro** 开发与测试，兼容其他支持 PICO 互联的头显。
 
-- 把 Linux 桌面串流到头显，支持额外的虚拟屏幕和键鼠跨屏
-- 玩 SteamVR 游戏，手柄、裸手追踪都可以
-- 给 VRChat 用的面捕和眼追（内置，不用另装软件）
-- **DP-VR**：通过 DP 线传输不压缩、低延迟的画面（PICO Space Pro）
-- 中英双语控制面板，另有命令行服务端
+- 桌面串流，支持虚拟显示器与键鼠共享（PCH）
+- SteamVR 串流，支持手柄与手势追踪
+- 面部与眼动追踪，内置 VRCFaceTracking 输出（适用于 VRChat）
+- **DP-VR**：经 DisplayPort 传输无压缩画面，低延迟（PICO Space Pro）
+- 中英双语图形界面与命令行服务端
 
-不需要登录 PICO 账号，所有数据都只在本地局域网内传输。
+无需登录 PICO 账号，所有通信仅在局域网内进行。
 
 ## 功能状态
 
@@ -22,28 +22,28 @@
 | **WiFi** | 键鼠共享（PCH） | ✅ 正常 |
 | **WiFi** | VR 串流 & 手势追踪 | ✅ 正常 |
 | **WiFi** | VRCFT 集成协议（面捕 & 眼追） | ✅ 正常 |
-| **WiFi** | 音频：头显扬声器与麦克风（电脑声音只在头显播放，头显麦克风作为默认输入） | 🧪 待验证 |
+| **WiFi** | 音频：头显扬声器与麦克风（串流时电脑音频仅输出到头显，头显麦克风设为默认输入） | 🧪 待验证 |
 | **USB** | USB 模式相关功能 | ⚠️ 不稳定（不推荐使用） |
 | **DP-VR** | DP 传输画面 + WiFi 控制（`5176×2804@90Hz`） | ✅ 正常 |
 
-更多说明：[桌面串流、输入与音频](docs/DESKTOP_ZH.md) · [DP-VR 开启方法、画质档位与使用技巧](docs/DPVR_ZH.md)。
+详细说明：[桌面串流、输入与音频](docs/DESKTOP_ZH.md) · [DP-VR 配置、清晰度档位与调试](docs/DPVR_ZH.md)。
 
 ## 系统支持
 
 | | 支持情况 |
 | :--- | :--- |
-| **桌面环境** | KDE Plasma 6（Wayland）：主要支持，功能最全 · niri · X11（基础功能） |
-| **显卡 / 视频编码** | NVIDIA（NVENC）· AMD / Intel（VA-API）· 无硬件编码时用 CPU |
-| **VR** | Linux 版 SteamVR |
-| **DP-VR** | PICO Space Pro + 支持 DisplayPort 1.4（DSC）的显卡 + 打了项目自带 KWin 补丁的 KDE Plasma 6；已在 RTX 4090 上测试 |
+| **桌面环境** | KDE Plasma 6（Wayland，完整支持）· niri · X11（基础支持） |
+| **视频编码** | NVIDIA NVENC · VA-API（AMD / Intel）· 软件编码 |
+| **VR 运行时** | SteamVR（Linux） |
+| **DP-VR** | PICO Space Pro；显卡需支持 DisplayPort 1.4 与 DSC；KDE Plasma 6 需应用 KWin 补丁（[`patches/kwin`](patches/kwin/README.md)）；已在 RTX 4090 上验证 |
 | **音频** | PipeWire |
-| **发行版** | NixOS（提供 flake 和模块）；其他发行版从源码编译 |
+| **发行版** | NixOS（提供 flake 与 NixOS 模块）；其他发行版需从源码构建 |
 
 ## 安装
 
 ### NixOS（推荐）
 
-添加 flake 并启用模块：
+添加 flake 输入并启用模块：
 
 ```nix
 # flake.nix
@@ -52,16 +52,16 @@ inputs.pico-connect-linux.url = "github:xkeyC/pico-connect-linux";
 # configuration.nix（需要把 `inputs` 传给模块）
 imports = [ inputs.pico-connect-linux.nixosModules.default ];
 programs.pico-connect-linux = {
-  enable = true;      # 程序、控制面板、SteamVR 驱动、防火墙端口、设备权限
-  patchKWin = true;   # 仅在 KDE Plasma 上使用 DP-VR 时需要
+  enable = true;      # 服务端、图形界面、SteamVR 驱动、防火墙端口与设备权限
+  patchKWin = true;   # 仅 KDE Plasma 上使用 DP-VR 时需要
 };
 ```
 
-### 其他发行版（源码编译）
+### 其他发行版（源码构建）
 
-1. 安装编译依赖：Rust（stable）、`protobuf`（protoc）、`gcc`、`pkg-config`、OpenVR 和 Vulkan 头文件、
-   FFmpeg、PipeWire、GStreamer（base/good/bad 插件）、Wayland / X11 / xkbcommon 开发包。
-2. 编译程序和 SteamVR 驱动：
+1. 安装构建依赖：Rust（stable）、`protobuf`（protoc）、`gcc`、`pkg-config`、OpenVR 与 Vulkan 头文件、
+   FFmpeg、PipeWire、GStreamer（base/good/bad 插件），以及 Wayland、X11、xkbcommon 开发包。
+2. 构建服务端与 SteamVR 驱动：
 
    ```bash
    git clone https://github.com/xkeyC/pico-connect-linux.git
@@ -69,40 +69,40 @@ programs.pico-connect-linux = {
    cargo build --release
    ./steamvr-driver/build.sh
    ```
-3. 允许访问输入设备和头显的 USB 设备（添加 udev 规则后重新登录）：
+3. 添加以下 udev 规则以授予输入设备与头显 USB 设备的访问权限，重新登录后生效：
 
    ```text
    KERNEL=="uinput", MODE="0660", TAG+="uaccess"
    SUBSYSTEM=="usb", ATTR{idVendor}=="2d40", MODE="0660", TAG+="uaccess"
    ```
    并加载 `uinput` 内核模块。
-4. 防火墙放行：TCP `56137`，UDP `5353`、`61375`、`61537`、`61735`。
-5. 在 KDE Plasma 上使用 DP-VR，需要用 [patches/kwin](patches/kwin/README.md) 的补丁重新编译 KWin。
+4. 防火墙放行 TCP `56137`，UDP `5353`、`61375`、`61537`、`61735`。
+5. KDE Plasma 上使用 DP-VR 时，需应用 [patches/kwin](patches/kwin/README.md) 中的补丁并重新构建 KWin。
 
-### 第一次使用
+### 首次使用
 
-1. 打开控制面板：`pico-connect-gui`（或 `./target/release/pico-connect-gui`）。
-2. 在 **SteamVR 与日志** 页点 **安装并注册 SteamVR 驱动**（只需一次）。
-3. 在头显里打开 PICO 互联，选择你的电脑，开始桌面或 SteamVR 串流。
-   请保持「**仅允许同一账号连接 / Private Access**」为关闭状态，这样头显不登录也能找到电脑。
+1. 启动图形界面：`pico-connect-gui`（源码构建时为 `./target/release/pico-connect-gui`）。
+2. 在 **SteamVR 与日志** 页点击 **安装并注册 SteamVR 驱动**（仅需一次）。
+3. 在头显中打开 PICO 互联，选择本机，开始桌面或 SteamVR 串流。
+   头显 PICO 互联设置中的「**仅允许同一账号连接 / Private Access**」需保持关闭，否则未登录时无法发现主机。
 
-习惯用命令行：`pico-connect-linux --install-steamvr` 注册驱动，`pico-connect-linux` 启动服务端
-（`pico-connect-linux --help` 查看全部选项）。DP-VR 见 [docs/DPVR_ZH.md](docs/DPVR_ZH.md)。
+命令行方式：`pico-connect-linux --install-steamvr` 注册驱动，`pico-connect-linux` 启动服务端，
+`pico-connect-linux --help` 查看全部选项。DP-VR 配置见 [docs/DPVR_ZH.md](docs/DPVR_ZH.md)。
 
 ## 开发与贡献
 
 ```bash
-nix develop                 # 或者自行安装上面列出的依赖
+nix develop                 # 或手动安装上文列出的构建依赖
 cargo build --release
 ./steamvr-driver/build.sh   # SteamVR 驱动（C++）
 cargo test
 ```
 
-- `src/`：服务端和控制面板（Rust）；`steamvr-driver/`：SteamVR 驱动（C++/Vulkan）；
+- `src/`：服务端与图形界面（Rust）；`steamvr-driver/`：SteamVR 驱动（C++/Vulkan）；
   `proto/`：协议定义；`docs/`：功能文档；`patches/`：合成器补丁。
-- 与桌面环境相关的代码都放在几个小接口后面（`src/desktop/backend.rs`、`src/desktop/pointer.rs`），
-  要支持新的桌面环境，实现这些接口即可。
-- 欢迎提 Issue 和 PR。任何改动都不能破坏已有功能和已支持的环境；请尽量补充测试，运行日志保持英文。
+- 桌面环境相关逻辑通过抽象接口实现（`src/desktop/backend.rs`、`src/desktop/pointer.rs`），
+  新增桌面环境支持时实现对应接口即可。
+- 欢迎提交 Issue 与 Pull Request。任何改动不得破坏已有功能与已支持的环境；请尽量补充测试，运行日志使用英文。
 
 ## 开源协议与免责声明
 

@@ -11,7 +11,7 @@ DP-VR 把 SteamVR 的画面**不经压缩、直接通过 DisplayPort** 送到 PI
 ## 前提条件
 
 - 显卡支持 DisplayPort 1.4 + DSC，用 DP 线连接头显。
-- KDE Plasma 6 Wayland，**并打上项目自带的 KWin 补丁**（[`patches/kwin/`](../patches/kwin/README.md)）。
+- KDE Plasma 6（Wayland），**需应用 KWin 补丁**（[`patches/kwin/`](../patches/kwin/README.md)）。
   头显同时支持 DP 桌面模式，EDID 没有标记 `non-desktop`，原版 KWin 不会把它租给 DRM Lease。
   NixOS 用户设置 `programs.pico-connect-linux.patchKWin = true;`。
 - 安装 SteamVR，并执行 `pico-connect-linux --install-steamvr` 安装驱动。

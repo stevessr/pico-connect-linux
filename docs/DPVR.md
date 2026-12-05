@@ -11,7 +11,7 @@ USB mode is unstable while the headset switches its DP link and is not recommend
 ## Requirements
 
 - A GPU with DisplayPort 1.4 + DSC, connected to the headset with a DP cable.
-- KDE Plasma 6 on Wayland **with the bundled KWin patch** ([`patches/kwin/`](../patches/kwin/README.md)).
+- KDE Plasma 6 (Wayland) **with the KWin patch applied** ([`patches/kwin/`](../patches/kwin/README.md)).
   The headset's EDID is not marked `non-desktop` (it also has a DP desktop mode), so stock KWin never
   offers it for DRM lease. NixOS: `programs.pico-connect-linux.patchKWin = true;`.
 - SteamVR, and the driver installed with `pico-connect-linux --install-steamvr`.
