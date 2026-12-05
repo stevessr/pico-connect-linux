@@ -23,7 +23,7 @@
 - **完整 RPC 协议栈**：全部 26 个 `.proto` 编译生成，完整处理 Channel 0（`StreamingServer`）、Switch 通道（`PICOConnect` / `EventServer`）、KeepAlive 与 NTP 风格 `ClockSync`
 - **DP-VR 无损直连模式（DisplayPort 1.4 + DSC）** *（已在 PICO Space Pro + RTX 4090 实机验证：画面走 DP，控制/追踪/音频走 WiFi）*：
   - 零视频编码通道（`video_streams = []`，锁定 90 Hz，自动关闭 ASW）；WiFi 承载 6DoF/眼追/手追/面捕与双向音频（<10 Mbps），画面走 DP 1.4 HBR3 + DSC。服务端请加 `--no-usb`（头显切换 DP 链路时 USB 模式不稳定）
-  - 零外部依赖的 Wayland `wp_drm_lease_v1` + 在租用接口上直接做原子 KMS 输出（DRM dumb buffer；`VK_KHR_display` 仅保留为调试回退）；通过 EDID 自动识别 PICO 厂商 ID（`PIR` / `0x3241`）。**KDE Plasma 需要打项目自带的 KWin 补丁**才能租用 PICO 的 DP 输出，见 [`patches/kwin/`](patches/kwin/README.md)
+  - 零外部依赖的 Wayland `wp_drm_lease_v1` + 在租用接口上直接做原子 KMS 输出（DRM dumb buffer；`VK_KHR_display` 仅保留为调试回退）；通过 EDID 自动识别 PICO 厂商 ID（`PIR` / `0x3241`）。**KDE Plasma 需要打项目自带的 KWin 补丁**才能租用 PICO 的 DP 输出，见 [`patches/kwin/`](patches/kwin/README.md)。开启方法、清晰度档位与调试开关见 [`docs/DPVR_ZH.md`](docs/DPVR_ZH.md)
   - 完整复刻官方 3 档 DP 清晰度：**Mode 1** `2800×2588`（1:1 线性）、**Mode 2** `4200×3882`（固定注视点 AADT）、**Mode 3** `5600×5176`（眼追动态 ET-AADT），内置 4 档单眼旋转校准与 Linear→sRGB OETF 转换
   - 逐比特复刻 **4 行 457-bit/眼 帧内元数据 Shader**（`0xAA` 同步头 + `frame_index / fov[4] / orientation[4] / position[3] / gaze[2]` + 奇校验），精准绘制于 `5176×2804` 第 `0` 行与第 `2803` 行
 - **画质与串流参数对齐（v20.6.7.8）**：

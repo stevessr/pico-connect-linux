@@ -1219,18 +1219,37 @@ public:
             // Wait on SteamVR's per-texture timeline semaphore before sampling in dp_pack.frag
             // (with guard-sleep fallback if timeline sync is unavailable on this GPU/SteamVR).
             const auto t_dp0 = std::chrono::steady_clock::now();
-            bool dp_tl_ok = (dp_tl_cnt > 0);
-            for (uint32_t k = 0; k < dp_tl_cnt; ++k) {
-                if (WaitTimelineLocked(dp_tl_sems[k], dp_tl_vals[k], 50'000'000ULL) !=
-                    TimelineWaitResult::Reached) {
-                    dp_tl_ok = false;
+            const bool dp_active = dp_out_.EnsureActive();
+            // KMS async present: hand SteamVR's timelines to the GPU instead of waiting on the CPU.
+            VkSemaphore dp_wait_sems[kMaxTlSems]{};
+            uint32_t dp_wait_cnt = 0;
+            bool dp_async = dp_active && dp_out_.IsKmsAsync() && dp_tl_cnt > 0;
+            if (dp_async) {
+                for (uint32_t k = 0; k < dp_tl_cnt; ++k) {
+                    VkSemaphore sem = ImportTimelineLocked(dp_tl_sems[k]);
+                    if (sem == VK_NULL_HANDLE) {
+                        dp_async = false;
+                        break;
+                    }
+                    dp_wait_sems[dp_wait_cnt++] = sem;
+                }
+                if (!dp_async) dp_wait_cnt = 0;
+            }
+            bool dp_tl_ok = dp_async;  // async: the GPU waits on the timelines
+            if (!dp_async) {
+                dp_tl_ok = (dp_tl_cnt > 0);
+                for (uint32_t k = 0; k < dp_tl_cnt; ++k) {
+                    if (WaitTimelineLocked(dp_tl_sems[k], dp_tl_vals[k], 50'000'000ULL) !=
+                        TimelineWaitResult::Reached) {
+                        dp_tl_ok = false;
+                    }
+                }
+                if (!dp_tl_ok && kGuardSleepMs > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(kGuardSleepMs));
                 }
             }
-            if (!dp_tl_ok && kGuardSleepMs > 0) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(kGuardSleepMs));
-            }
             const auto t_dp1 = std::chrono::steady_clock::now();
-            if (dp_out_.EnsureActive()) {
+            if (dp_active) {
                 uint32_t fidx = ++dp_frame_index_;
                 cur_meta_l.frame_index = fidx;
                 cur_meta_r.frame_index = fidx;
@@ -1267,14 +1286,20 @@ public:
                                           cur_meta_l, cur_meta_r,
                                           static_cast<int32_t>(cur_dp_mode),
                                           static_cast<int32_t>(cur_dp_rot),
-                                          &pt)) {
-                    fence_in_flight_ = true;
+                                          &pt,
+                                          dp_async ? dp_wait_sems : nullptr,
+                                          dp_async ? dp_tl_vals : nullptr,
+                                          dp_async ? dp_wait_cnt : 0u)) {
+                    // The async path used its own per-buffer fence; the sync paths used `fence_`.
+                    const bool used_own_fence = dp_async && dp_out_.IsKmsAsync();
+                    fence_in_flight_ = !used_own_fence;
                     const auto t_dp2 = std::chrono::steady_clock::now();
                     // Wait for dp_pack.frag + dp_metadata.frag GPU read to finish BEFORE returning
                     // to vrcompositor! On NVIDIA Linux, OPAQUE_FD shared images have no implicit
                     // sync, so returning early allows vrcompositor to overwrite eye textures while
                     // dp_pack.frag is still sampling them.
-                    if (pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, 200'000'000ULL) == VK_SUCCESS) {
+                    if (!used_own_fence &&
+                        pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, 200'000'000ULL) == VK_SUCCESS) {
                         fence_in_flight_ = false;
                     }
                     const auto now = std::chrono::steady_clock::now();
@@ -1402,8 +1427,16 @@ public:
                         dp_target_vblank_seq_ = (pt.pres_us > 25000) ? (dp_vblank_seq_ + 1u) : (pre_vb_seq + 1u);
                         dp_present_pending_ = true;
                     }
+                    if (used_own_fence) {
+                        dp_async_frame_ = fidx;
+                        dp_async_present_tp_ = t_dp0;
+                    }
                     if (dp_out_.IsKmsScanout() && KmsLeadMode() < 0) {
-                        UpdateAdaptiveLead(t_dp2);
+                        if (dp_out_.IsKmsAsync()) {
+                            UpdateAdaptiveLeadAsync();
+                        } else {
+                            UpdateAdaptiveLead(t_dp2);
+                        }
                     }
                     std::lock_guard<std::mutex> rlk(read_mu_);
                     queued_this_present_ = true;
@@ -1451,6 +1484,35 @@ public:
         // 11.1ms of scanout queue delay while staying 1:1 locked at 90.0 Hz!).
         {
             std::unique_lock<std::mutex> dvlk(dp_vblank_mu_);
+            if (dp_present_pending_ && dp_out_.IsKmsAsync()) {
+                // Async KMS: wait (at most ~1 frame) for our own frame to land, then release the
+                // compositor at the next running-start point (`lead` before a real vblank). On time,
+                // the frame lands first and nothing extra is waited; if a flip queue built up, the
+                // bounded wait skips one compositor frame and restores 1 frame in flight; when the
+                // GPU is the bottleneck, we stop waiting after ~1 frame so the GPU stays fed.
+                dp_present_pending_ = false;
+                int64_t period_ns = dp_hw_vblank_period_ns_;
+                if (period_ns < 5'000'000LL || period_ns > 25'000'000LL) {
+                    period_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(interval).count();
+                }
+                const uint64_t frame = dp_async_frame_;
+                const auto present_tp = dp_async_present_tp_;
+                dvlk.unlock();
+                dp_out_.WaitFrameLanded(frame, present_tp + std::chrono::nanoseconds(period_ns) +
+                                                   std::chrono::milliseconds(1));
+                std::chrono::steady_clock::time_point vb_tp;
+                {
+                    std::lock_guard<std::mutex> plk(dp_vblank_mu_);
+                    vb_tp = dp_last_hw_vblank_tp_;
+                }
+                const int64_t lead_us = CurrentLeadUs();
+                const auto per = std::chrono::nanoseconds(period_ns);
+                const auto now = std::chrono::steady_clock::now();
+                auto wake = vb_tp + per * (1u + throttle_frames) - std::chrono::microseconds(lead_us);
+                while (wake <= now) wake += per;
+                std::this_thread::sleep_until(wake);
+                return;
+            }
             if (dp_present_pending_ && dp_out_.IsKmsScanout()) {
                 // KMS: release the compositor exactly when our own flip lands (1 frame in flight).
                 dp_present_pending_ = false;
@@ -1621,6 +1683,18 @@ private:
             }
         }
         read_cv_.notify_all();
+    }
+
+    // Import (once) SteamVR's OPAQUE_FD timeline semaphore for GPU- or CPU-side waits.
+    VkSemaphore ImportTimelineLocked(uint64_t sem_handle) {
+        if (!has_timeline_sem_ || !device_ || !pfn_create_sem_ || !pfn_import_sem_fd_) return VK_NULL_HANDLE;
+        auto it = timeline_sems_.find(sem_handle);
+        if (it != timeline_sems_.end()) return it->second;
+        if (!pfn_wait_sems_) return VK_NULL_HANDLE;
+        // Reuse the import path below via a zero-timeout wait on value 0 (always reached).
+        WaitTimelineLocked(sem_handle, 0, 0);
+        it = timeline_sems_.find(sem_handle);
+        return (it != timeline_sems_.end()) ? it->second : VK_NULL_HANDLE;
     }
 
     TimelineWaitResult WaitTimelineLocked(uint64_t sem_handle, uint64_t target_value, uint64_t timeout_ns) {
@@ -1801,6 +1875,42 @@ private:
             const int64_t target = p98 + kMargin;
             set_lead(target > lead ? target : std::max(target, lead - 250), "p98", p98);
             lead_hist_n_ = 0;
+        }
+    }
+
+    // Async KMS: adapt the running-start lead from landed flips. Keep the GPU-done -> vblank margin
+    // around 1.5 ms: grow at once when frames come in tight or slip a vblank, shrink slowly.
+    void UpdateAdaptiveLeadAsync() {
+        pico_dp::LinuxDpDirectOutput::LeadSample smp;
+        while (dp_out_.PopLeadSample(&smp)) {
+            const int64_t lead = dp_lead_us_.load(std::memory_order_acquire);
+            constexpr int64_t kMin = 2500, kMax = 9000;
+            auto set_lead = [&](int64_t nl, const char* why) {
+                nl = std::clamp<int64_t>(nl, kMin, kMax);
+                if (nl == lead) return;
+                dp_lead_us_.store(nl, std::memory_order_release);
+                pico_dp::DpLog("[pico_dp] KMS lead %lld -> %lld us (%s, margin=%lld us)\n",
+                               static_cast<long long>(lead), static_cast<long long>(nl), why,
+                               static_cast<long long>(smp.margin_us));
+            };
+            if (smp.missed) {
+                set_lead(lead + 1000, "missed vblank");
+                lead_ok_frames_ = 0;
+                lead_min_margin_ = INT64_MAX;
+                continue;
+            }
+            if (smp.margin_us < 700) {
+                set_lead(lead + (1500 - smp.margin_us), "tight");
+                lead_ok_frames_ = 0;
+                lead_min_margin_ = INT64_MAX;
+                continue;
+            }
+            lead_min_margin_ = std::min(lead_min_margin_, smp.margin_us);
+            if (++lead_ok_frames_ >= 180) {  // ~2 s without tight frames
+                if (lead_min_margin_ > 2000) set_lead(lead - std::min<int64_t>(250, lead_min_margin_ - 1500), "slack");
+                lead_ok_frames_ = 0;
+                lead_min_margin_ = INT64_MAX;
+            }
         }
     }
 
@@ -3842,6 +3952,10 @@ private:
     std::atomic<int64_t> dp_lead_us_{5000};
     std::array<int64_t, kLeadHist> lead_hist_{};
     size_t lead_hist_n_ = 0;
+    uint32_t lead_ok_frames_ = 0;
+    uint64_t dp_async_frame_ = 0;
+    std::chrono::steady_clock::time_point dp_async_present_tp_{};
+    int64_t lead_min_margin_ = INT64_MAX;
     bool dp_has_prev_yaw_ = false;
     float dp_prev_yaw_sub_ = 0.0f;
     int64_t dp_prev_pose_ts_ns_ = 0;

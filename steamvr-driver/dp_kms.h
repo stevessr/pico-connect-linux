@@ -342,10 +342,18 @@ public:
         return true;
     }
 
+    bool HasInFence() const { return plane_props_.count("IN_FENCE_FD") != 0; }
+
     // Non-blocking page flip with completion event; returns false (errno set) on failure.
-    bool Flip(uint32_t fb_id, uint64_t user_data) {
+    // `in_fence_fd` (sync_file, optional): the display engine waits for it before latching the
+    // new FB, so the CPU never has to wait for the GPU.
+    bool Flip(uint32_t fb_id, uint64_t user_data, int in_fence_fd = -1) {
         Atomic a;
         AddPlaneProps(a, fb_id);
+        if (in_fence_fd >= 0) {
+            auto it = plane_props_.find("IN_FENCE_FD");
+            if (it != plane_props_.end()) a.Add(plane_id_, it->second.id, static_cast<uint64_t>(in_fence_fd));
+        }
         {
             std::lock_guard<std::mutex> lk(mu_);
             flip_pending_ = true;

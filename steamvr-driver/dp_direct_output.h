@@ -547,7 +547,10 @@ public:
 
 class LinuxDpDirectOutput {
 public:
+    ~LinuxDpDirectOutput() { StopKmsAsync(); }
     static constexpr uint32_t kMaxDpLayers = 8;
+    // Per-scanout-buffer descriptor/UBO slots (async KMS present keeps up to this many frames in flight).
+    static constexpr uint32_t kMaxKmsBufs = 4;
 
     struct DpEyeLayerInput {
         VkImage left_img = VK_NULL_HANDLE;
@@ -568,6 +571,28 @@ public:
     bool IsActive() const { return active_.load(std::memory_order_acquire); }
     void SetForeignQueueSupported(bool v) { kms_foreign_ = v; }
     bool IsKmsScanout() const { return active_.load(std::memory_order_acquire) && kms_mode_; }
+    bool IsKmsAsync() const { return IsKmsScanout() && kms_async_; }
+
+    // Lead-control samples from landed async flips: `margin_us` = vblank time - GPU render done
+    // (negative / `missed` when the frame slipped to a later vblank).
+    struct LeadSample {
+        int64_t margin_us = 0;
+        bool missed = false;
+    };
+    // Wait (bounded) until frame `frame` or a newer one is on screen.
+    bool WaitFrameLanded(uint64_t frame, std::chrono::steady_clock::time_point deadline) {
+        std::unique_lock<std::mutex> lk(kq_mu_);
+        return kq_cv_.wait_until(lk, deadline, [this, frame] { return kq_landed_frame_ >= frame || kq_stop_; }) &&
+               kq_landed_frame_ >= frame;
+    }
+
+    bool PopLeadSample(LeadSample* out) {
+        std::lock_guard<std::mutex> lk(kq_mu_);
+        if (lead_samples_.empty()) return false;
+        *out = lead_samples_.front();
+        lead_samples_.erase(lead_samples_.begin());
+        return true;
+    }
 
     // KMS pacing: block until the page flip queued by the last PresentDirect() has landed (the
     // frame is on screen). Pacing the compositor on *its own* flip keeps at most one frame in
@@ -702,6 +727,7 @@ public:
     }
 
     void Shutdown() {
+        StopKmsAsync();
         vblank_closing_.store(true, std::memory_order_release);
         vblank_enabled_.store(false, std::memory_order_release);
         first_present_done_.store(false, std::memory_order_release);
@@ -773,6 +799,8 @@ public:
             for (auto& kb : kms_bufs_) kms_.RemoveFb(kb.fb_id, kb.gem_handle);
             kms_.Stop();
             for (auto& kb : kms_bufs_) {
+                if (device_ && kb.fence && pfn_destroy_fence_) pfn_destroy_fence_(device_, kb.fence, nullptr);
+                if (device_ && kb.done_sem && pfn_destroy_sem_) pfn_destroy_sem_(device_, kb.done_sem, nullptr);
                 if (kb.dmabuf_fd >= 0) ::close(kb.dmabuf_fd);
                 if (device_ && kb.img && pfn_destroy_image_) pfn_destroy_image_(device_, kb.img, nullptr);
                 if (device_ && kb.mem && pfn_free_mem_) pfn_free_mem_(device_, kb.mem, nullptr);
@@ -780,6 +808,10 @@ public:
                 if (device_ && kb.lmem && pfn_free_mem_) pfn_free_mem_(device_, kb.lmem, nullptr);
             }
             kms_bufs_.clear();
+            if (device_ && kms_cmd_pool_ && pfn_destroy_cmd_pool_) {
+                pfn_destroy_cmd_pool_(device_, kms_cmd_pool_, nullptr);  // frees the per-buffer cmd buffers
+            }
+            kms_cmd_pool_ = VK_NULL_HANDLE;
             kms_mode_ = false;
             kms_modeset_done_ = false;
         }
@@ -812,16 +844,22 @@ public:
     //      (Layer 0 opaque + Layers 1..N-1 alpha-blended SteamVR overlays/Dashboard)
     //   2. Encode 457-bit metadata -> row 0 (row 1 guard) and row swap_h-1 (row swap_h-2 guard)
     //   3. Present directly to DisplayPort HMD swapchain.
+    // `wait_sems`/`wait_vals`: SteamVR's per-texture timeline semaphores. With KMS scanout they make
+    // the present fully asynchronous: the GPU waits for them, the display waits for our render via
+    // an IN_FENCE_FD sync_file, and this call returns right after vkQueueSubmit (no CPU waits).
     bool PresentDirect(
-        VkCommandBuffer cmd_buf,
-        VkFence fence,
+        VkCommandBuffer cmd_buf_in,
+        VkFence fence_in,
         const DpEyeLayerInput* layers,
         uint32_t layer_count,
         const DpEyeMetadata& meta_left,
         const DpEyeMetadata& meta_right,
         int32_t dp_mode,
         int32_t dp_rotation,
-        PresentTimings* out_timings = nullptr) {
+        PresentTimings* out_timings = nullptr,
+        const VkSemaphore* wait_sems = nullptr,
+        const uint64_t* wait_vals = nullptr,
+        uint32_t wait_cnt = 0) {
         if (!active_.load(std::memory_order_acquire) || swap_w_ < 920 || swap_h_ < 8 ||
             !layers || layer_count == 0) {
             return false;
@@ -853,7 +891,16 @@ public:
         const auto t_p0 = std::chrono::steady_clock::now();
         uint32_t img_idx = 0;
         VkResult acq = VK_SUCCESS;
-        if (kms_mode_) {
+        const bool async = kms_mode_ && kms_async_ && kms_modeset_done_ && wait_cnt > 0 && wait_sems && wait_vals;
+        VkCommandBuffer cmd_buf = cmd_buf_in;
+        VkFence fence = fence_in;
+        if (async) {
+            const int b = AcquireKmsBuffer();
+            if (b < 0) return false;
+            img_idx = static_cast<uint32_t>(b);
+            cmd_buf = kms_bufs_[img_idx].cmd;
+            fence = kms_bufs_[img_idx].fence;
+        } else if (kms_mode_) {
             // 3 buffers round-robin: at most one is on screen and one is queued for the next flip.
             img_idx = kms_next_;
             kms_next_ = (kms_next_ + 1u) % static_cast<uint32_t>(kms_bufs_.size());
@@ -869,6 +916,8 @@ public:
         if ((acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) || img_idx >= framebuffers_.size()) {
             return false;
         }
+        // Descriptor/UBO slot: per buffer when frames overlap on the GPU, else slot 0.
+        const uint32_t ds = async ? img_idx : 0u;
 
         // Update Left & Right eye sampler descriptors for all submitted layers
         VkDescriptorImageInfo dis[kMaxDpLayers * 2]{};
@@ -880,25 +929,34 @@ public:
             dis[idx_r] = {sampler_, right_views[li], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 
             writes[idx_l].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[idx_l].dstSet = pack_desc_l_[li];
+            writes[idx_l].dstSet = pack_desc_l_[ds][li];
             writes[idx_l].dstBinding = 0;
             writes[idx_l].descriptorCount = 1;
             writes[idx_l].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             writes[idx_l].pImageInfo = &dis[idx_l];
 
             writes[idx_r] = writes[idx_l];
-            writes[idx_r].dstSet = pack_desc_r_[li];
+            writes[idx_r].dstSet = pack_desc_r_[ds][li];
             writes[idx_r].pImageInfo = &dis[idx_r];
         }
         pfn_update_desc_(device_, nlayers * 2u, writes, 0, nullptr);
 
         // Official PICO Connect v20.6.7.8 `VideoProcessDPWindows` (`0x140324d38`) + `VideoProcessMetaData`
         // (`0x140351f90`): for `dp_mode == 1` (linear) and `dp_mode == 2` (fixed AADT), metadata gaze
-        // stays `(0.0, 0.0)`. For `dp_mode == 3` (ET-AADT), default to locked center `(0.5, 0.5)` so
-        // piecewise ET-AADT boundaries stay rock-solid (set `PICO_DP_LIVE_GAZE=1` to enable live ET gaze).
+        // stays `(0.0, 0.0)`. For `dp_mode == 3` (ET-AADT) the live eye-tracking gaze drives the
+        // foveation (falls back to the centre without eye data). Lock it to the centre with
+        // `PICO_DP_LIVE_GAZE=0` or a `dp-live-gaze` flag file containing 0.
         static const bool kDpLiveGaze = []() -> bool {
-            const char* env = std::getenv("PICO_DP_LIVE_GAZE");
-            return env && env[0] == '1';
+            if (const char* env = std::getenv("PICO_DP_LIVE_GAZE")) return env[0] != '0';
+            const char* home = std::getenv("HOME");
+            if (!home) return true;
+            std::string f = std::string(home) + "/.local/share/pico-connect-linux/dp-live-gaze";
+            int v = 1;
+            if (FILE* fp = std::fopen(f.c_str(), "r")) {
+                if (std::fscanf(fp, "%d", &v) != 1) v = 1;
+                std::fclose(fp);
+            }
+            return v != 0;
         }();
         DpEyeMetadata q_meta_left = meta_left;
         DpEyeMetadata q_meta_right = meta_right;
@@ -964,7 +1022,7 @@ public:
         DpMetadataUbo ubo_bot = ubo_top;
         ubo_bot.layout[2] = static_cast<float>(swap_h_);
 
-        auto* ubo_bytes = static_cast<uint8_t*>(meta_ubo_mapped_);
+        auto* ubo_bytes = static_cast<uint8_t*>(meta_ubo_mapped_) + kUboSlotStride * 2u * ds;
         std::memcpy(ubo_bytes, &ubo_top, sizeof(DpMetadataUbo));
         std::memcpy(ubo_bytes + kUboSlotStride, &ubo_bot, sizeof(DpMetadataUbo));
 
@@ -1059,7 +1117,7 @@ public:
             };
             set_vp_sc(0.0f, 2.0f, static_cast<float>(half_w), static_cast<float>(active_h));
             pfn_cmd_bind_desc_(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pack_layout_, 0, 1,
-                               &pack_desc_l_[li], 0, nullptr);
+                               &pack_desc_l_[ds][li], 0, nullptr);
             pfn_cmd_push_const_(cmd_buf, pack_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                 sizeof(DpPackPush), &pc_l);
             pfn_cmd_draw_(cmd_buf, 3, 1, 0, 0);
@@ -1074,7 +1132,7 @@ public:
             set_vp_sc(static_cast<float>(half_w), 2.0f, static_cast<float>(right_w),
                       static_cast<float>(active_h));
             pfn_cmd_bind_desc_(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pack_layout_, 0, 1,
-                               &pack_desc_r_[li], 0, nullptr);
+                               &pack_desc_r_[ds][li], 0, nullptr);
             pfn_cmd_push_const_(cmd_buf, pack_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                 sizeof(DpPackPush), &pc_r);
             pfn_cmd_draw_(cmd_buf, 3, 1, 0, 0);
@@ -1084,13 +1142,13 @@ public:
         pfn_cmd_bind_pipe_(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, meta_pipe_);
         set_vp_sc(0.0f, 0.0f, static_cast<float>(swap_w_), 2.0f);
         pfn_cmd_bind_desc_(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, meta_layout_, 0, 1,
-                           &meta_desc_top_, 0, nullptr);
+                           &meta_desc_top_[ds], 0, nullptr);
         pfn_cmd_draw_(cmd_buf, 3, 1, 0, 0);
 
         // Pass 2B: Bottom 2 metadata rows (y = swap_h-2 black guard, y = swap_h-1 bits)
         set_vp_sc(0.0f, static_cast<float>(swap_h_ - 2u), static_cast<float>(swap_w_), 2.0f);
         pfn_cmd_bind_desc_(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, meta_layout_, 0, 1,
-                           &meta_desc_bot_, 0, nullptr);
+                           &meta_desc_bot_[ds], 0, nullptr);
         pfn_cmd_draw_(cmd_buf, 3, 1, 0, 0);
 
         // Debug (PICO_DP_DEBUG_MARKERS=1): solid GREEN block in the left half and RED block in the
@@ -1181,9 +1239,66 @@ public:
 
         pfn_end_cmd_buf_(cmd_buf);
 
-        if (kms_mode_) {
+        if (async) {
+            KmsBuf& kb = kms_bufs_[img_idx];
+            VkPipelineStageFlags wstages[kMaxDpLayers * 2]{};
+            uint64_t sig_vals[1] = {0};
+            for (uint32_t i = 0; i < wait_cnt; ++i) wstages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            VkTimelineSemaphoreSubmitInfo tsi{};
+            tsi.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+            tsi.waitSemaphoreValueCount = wait_cnt;
+            tsi.pWaitSemaphoreValues = wait_vals;
+            tsi.signalSemaphoreValueCount = 1;
+            tsi.pSignalSemaphoreValues = sig_vals;
             VkSubmitInfo si{};
             si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            si.pNext = &tsi;
+            si.waitSemaphoreCount = wait_cnt;
+            si.pWaitSemaphores = wait_sems;
+            si.pWaitDstStageMask = wstages;
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cmd_buf;
+            si.signalSemaphoreCount = 1;
+            si.pSignalSemaphores = &kb.done_sem;
+            if (pfn_queue_submit_(queue_, 1, &si, fence) != VK_SUCCESS) {
+                Shutdown();
+                return false;
+            }
+            const auto t_p2 = std::chrono::steady_clock::now();
+            int sync_fd = -1;
+            VkSemaphoreGetFdInfoKHR gfi{};
+            gfi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
+            gfi.semaphore = kb.done_sem;
+            gfi.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+            if (pfn_get_sem_fd_(device_, &gfi, &sync_fd) != VK_SUCCESS) sync_fd = -1;
+            QueueKmsFlip(static_cast<int>(img_idx), sync_fd, q_meta_left.frame_index, t_p0);
+            first_present_done_.store(true, std::memory_order_release);
+            if (out_timings) {
+                out_timings->acq_us = std::chrono::duration_cast<std::chrono::microseconds>(t_p1 - t_p0).count();
+                out_timings->sub_us = std::chrono::duration_cast<std::chrono::microseconds>(t_p2 - t_p1).count();
+                out_timings->pres_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                           std::chrono::steady_clock::now() - t_p2)
+                                           .count();
+                out_timings->img_idx = img_idx;
+            }
+            return true;
+        }
+
+        if (kms_mode_) {
+            VkPipelineStageFlags wstages[kMaxDpLayers * 2]{};
+            for (uint32_t i = 0; i < wait_cnt && i < kMaxDpLayers * 2; ++i) wstages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            VkTimelineSemaphoreSubmitInfo tsi{};
+            tsi.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+            tsi.waitSemaphoreValueCount = wait_cnt;
+            tsi.pWaitSemaphoreValues = wait_vals;
+            VkSubmitInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            if (wait_cnt > 0 && wait_sems && wait_vals) {
+                si.pNext = &tsi;
+                si.waitSemaphoreCount = wait_cnt;
+                si.pWaitSemaphores = wait_sems;
+                si.pWaitDstStageMask = wstages;
+            }
             si.commandBufferCount = 1;
             si.pCommandBuffers = &cmd_buf;
             if (pfn_queue_submit_(queue_, 1, &si, fence) != VK_SUCCESS) {
@@ -1257,6 +1372,12 @@ private:
         VkBuffer lbuf = VK_NULL_HANDLE;
         VkDeviceMemory lmem = VK_NULL_HANDLE;
         uint32_t pitch = 0;
+        // Async present: per-buffer command buffer, fence, and SYNC_FD-exportable "render done".
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        VkSemaphore done_sem = VK_NULL_HANDLE;
+        bool watch_pending = false;                       // GPU-done watcher still owns `fence`
+        std::chrono::steady_clock::time_point gpu_done{}; // when this buffer's render finished
         int dmabuf_fd = -1;
         uint32_t fb_id = 0;
         uint32_t gem_handle = 0;
@@ -1351,6 +1472,12 @@ private:
         LoadDev(pfn_get_mem_fd_, "vkGetMemoryFdKHR");
         LoadDev(pfn_cmd_copy_img_to_buf_, "vkCmdCopyImageToBuffer");
         LoadDev(pfn_get_mem_fd_props_, "vkGetMemoryFdPropertiesKHR");
+        LoadDev(pfn_get_sem_fd_, "vkGetSemaphoreFdKHR");
+        LoadDev(pfn_create_cmd_pool_, "vkCreateCommandPool");
+        LoadDev(pfn_destroy_cmd_pool_, "vkDestroyCommandPool");
+        LoadDev(pfn_alloc_cmd_bufs_, "vkAllocateCommandBuffers");
+        LoadDev(pfn_create_fence_, "vkCreateFence");
+        LoadDev(pfn_get_fence_status_, "vkGetFenceStatus");
     }
 
     bool HasRequiredProcs() const {
@@ -1823,14 +1950,10 @@ private:
         if (pfn_create_buf_(device_, &bci, nullptr, &kb.lbuf) != VK_SUCCESS) return false;
         VkMemoryRequirements breq{};
         pfn_get_buf_reqs_(device_, kb.lbuf, &breq);
+        // nvidia-drm puts dumb buffers in VRAM on a dGPU: prefer a DEVICE_LOCAL type for the import.
         const uint32_t bits = breq.memoryTypeBits & fdp.memoryTypeBits;
-        uint32_t btype = UINT32_MAX;
-        for (uint32_t i = 0; i < mem_props_.memoryTypeCount; ++i) {
-            if (bits & (1u << i)) {
-                btype = i;
-                break;
-            }
-        }
+        uint32_t btype = FindMemoryType(bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (btype == UINT32_MAX) btype = FindMemoryType(bits, 0);
         if (btype == UINT32_MAX) {
             DpLog("[pico_dp] KMS: no memory type for dumb import (buf=0x%x fd=0x%x)\n", breq.memoryTypeBits,
                   fdp.memoryTypeBits);
@@ -2031,6 +2154,7 @@ private:
             return false;
         }
         kms_.StartEventThread();
+        InitKmsAsync();
         kms_mode_ = true;
         kms_modeset_done_ = false;
         kms_next_ = 0;
@@ -2066,6 +2190,10 @@ private:
                 return false;
             }
             kms_modeset_done_ = true;
+            {
+                std::lock_guard<std::mutex> lk(kq_mu_);
+                kq_on_screen_ = static_cast<int>(img_idx);  // async path must not render into it
+            }
             DpLog("[pico_dp] KMS: modeset done, first frame on screen (fb=%u)\n", fb);
             return true;
         }
@@ -2086,6 +2214,198 @@ private:
         ++kms_flips_;
         kms_flip_target_.store(flip_target, std::memory_order_release);
         return true;
+    }
+
+    // ---- Async KMS present ------------------------------------------------------------------
+    bool InitKmsAsync() {
+        kms_async_ = false;
+        if (!kms_.HasInFence() || !pfn_get_sem_fd_ || !pfn_create_cmd_pool_ || !pfn_alloc_cmd_bufs_ ||
+            !pfn_create_fence_ || !pfn_get_fence_status_ || !pfn_wait_fences_) {
+            DpLog("[pico_dp] KMS: async present unavailable (in_fence=%d sem_fd=%d)\n", kms_.HasInFence() ? 1 : 0,
+                  pfn_get_sem_fd_ ? 1 : 0);
+            return false;
+        }
+        VkCommandPoolCreateInfo cpci{};
+        cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        cpci.queueFamilyIndex = queue_family_;
+        if (pfn_create_cmd_pool_(device_, &cpci, nullptr, &kms_cmd_pool_) != VK_SUCCESS) return false;
+        for (auto& kb : kms_bufs_) {
+            VkCommandBufferAllocateInfo cai{};
+            cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            cai.commandPool = kms_cmd_pool_;
+            cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            cai.commandBufferCount = 1;
+            if (pfn_alloc_cmd_bufs_(device_, &cai, &kb.cmd) != VK_SUCCESS) return false;
+            VkFenceCreateInfo fci{};
+            fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+            fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+            if (pfn_create_fence_(device_, &fci, nullptr, &kb.fence) != VK_SUCCESS) return false;
+            VkExportSemaphoreCreateInfo esci{};
+            esci.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
+            esci.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+            VkSemaphoreCreateInfo sci{};
+            sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+            sci.pNext = &esci;
+            if (pfn_create_sem_(device_, &sci, nullptr, &kb.done_sem) != VK_SUCCESS) return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(kq_mu_);
+            kq_stop_ = false;
+            kq_on_screen_ = -1;
+            kq_queued_ = -1;
+            kq_pending_ = KqPending{};
+            kq_watch_.clear();
+            lead_samples_.clear();
+        }
+        kq_flip_thread_ = std::thread([this] { KmsFlipLoop(); });
+        kq_watch_thread_ = std::thread([this] { KmsWatchLoop(); });
+        kms_async_ = true;
+        DpLog("[pico_dp] KMS: async present enabled (GPU waits SteamVR timelines, IN_FENCE_FD flips)\n");
+        return true;
+    }
+
+    void StopKmsAsync() {
+        {
+            std::lock_guard<std::mutex> lk(kq_mu_);
+            kq_stop_ = true;
+        }
+        kq_cv_.notify_all();
+        if (kq_flip_thread_.joinable()) kq_flip_thread_.join();
+        if (kq_watch_thread_.joinable()) kq_watch_thread_.join();
+        std::lock_guard<std::mutex> lk(kq_mu_);
+        if (kq_pending_.fd >= 0) ::close(kq_pending_.fd);
+        kq_pending_ = KqPending{};
+        kms_async_ = false;
+    }
+
+    // Pick a buffer that is not on screen, not queued for a flip, and whose previous render has
+    // finished. Steals the not-yet-committed pending frame's buffer instead of blocking.
+    int AcquireKmsBuffer() {
+        std::unique_lock<std::mutex> lk(kq_mu_);
+        const int n = static_cast<int>(kms_bufs_.size());
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+        for (;;) {
+            int pick = -1;
+            for (int k = 0; k < n; ++k) {
+                const int i = static_cast<int>((kms_next_ + static_cast<uint32_t>(k)) % static_cast<uint32_t>(n));
+                if (i != kq_on_screen_ && i != kq_queued_ && i != kq_pending_.buf && !kms_bufs_[i].watch_pending) {
+                    pick = i;
+                    break;
+                }
+            }
+            if (pick < 0 && kq_pending_.buf >= 0 && !kms_bufs_[kq_pending_.buf].watch_pending) {
+                pick = kq_pending_.buf;  // drop the stale, never-committed frame
+                if (kq_pending_.fd >= 0) ::close(kq_pending_.fd);
+                kq_pending_ = KqPending{};
+                ++kq_dropped_;
+            }
+            if (pick >= 0) {
+                kms_next_ = static_cast<uint32_t>((pick + 1) % n);
+                lk.unlock();
+                // Normally already signaled (the watcher saw it); never block long here.
+                if (pfn_get_fence_status_(device_, kms_bufs_[pick].fence) != VK_SUCCESS) {
+                    pfn_wait_fences_(device_, 1, &kms_bufs_[pick].fence, VK_TRUE, 50'000'000ULL);
+                }
+                return pick;
+            }
+            if (kq_cv_.wait_until(lk, deadline) == std::cv_status::timeout) {
+                DpLog("[pico_dp] KMS: no free scanout buffer (on_screen=%d queued=%d pending=%d)\n", kq_on_screen_,
+                      kq_queued_, kq_pending_.buf);
+                return -1;
+            }
+        }
+    }
+
+    void QueueKmsFlip(int buf, int sync_fd, uint64_t frame, std::chrono::steady_clock::time_point present_tp) {
+        {
+            std::lock_guard<std::mutex> lk(kq_mu_);
+            if (kq_pending_.fd >= 0) ::close(kq_pending_.fd);
+            if (kq_pending_.buf >= 0) ++kq_dropped_;
+            kq_pending_ = KqPending{buf, sync_fd, frame, present_tp};
+            kms_bufs_[buf].watch_pending = true;
+            kq_watch_.push_back(buf);
+        }
+        kq_cv_.notify_all();
+    }
+
+    // Records when each submitted render finishes (off the critical path: nothing waits on this
+    // thread except buffer reuse, which happens frames later).
+    void KmsWatchLoop() {
+        std::unique_lock<std::mutex> lk(kq_mu_);
+        while (!kq_stop_) {
+            if (kq_watch_.empty()) {
+                kq_cv_.wait_for(lk, std::chrono::milliseconds(100));
+                continue;
+            }
+            const int b = kq_watch_.front();
+            VkFence f = kms_bufs_[b].fence;
+            lk.unlock();
+            VkResult r = VK_TIMEOUT;
+            while (r == VK_TIMEOUT) {
+                r = pfn_wait_fences_(device_, 1, &f, VK_TRUE, 100'000'000ULL);
+                if (r == VK_TIMEOUT) {
+                    std::lock_guard<std::mutex> g(kq_mu_);
+                    if (kq_stop_) return;
+                }
+            }
+            const auto done = std::chrono::steady_clock::now();
+            lk.lock();
+            kms_bufs_[b].gpu_done = done;
+            kms_bufs_[b].watch_pending = false;
+            kq_watch_.erase(kq_watch_.begin());
+            kq_cv_.notify_all();
+        }
+    }
+
+    // Commits queued frames as non-blocking atomic flips with IN_FENCE_FD (one flip in flight),
+    // and tracks which buffer is on screen.
+    void KmsFlipLoop() {
+        const int64_t period_ns = kms_.ModePeriodNs();
+        std::unique_lock<std::mutex> lk(kq_mu_);
+        while (!kq_stop_) {
+            if (kq_queued_ >= 0) {
+                lk.unlock();
+                const bool landed = kms_.WaitFlipDone(100);
+                lk.lock();
+                if (!landed) continue;
+                const auto when = kms_.LastFlipTime();
+                KmsBuf& kb = kms_bufs_[kq_queued_];
+                LeadSample smp;
+                smp.missed = period_ns > 0 &&
+                             (when - kq_queued_present_) > std::chrono::nanoseconds(period_ns + 500'000);
+                smp.margin_us = (kb.gpu_done.time_since_epoch().count() != 0)
+                                    ? std::chrono::duration_cast<std::chrono::microseconds>(when - kb.gpu_done).count()
+                                    : 0;
+                if (lead_samples_.size() < 512) lead_samples_.push_back(smp);
+                kq_on_screen_ = kq_queued_;
+                kq_landed_frame_ = kq_queued_frame_;
+                kq_queued_ = -1;
+                kq_cv_.notify_all();
+                continue;
+            }
+            if (kq_pending_.buf < 0) {
+                kq_cv_.wait_for(lk, std::chrono::milliseconds(100));
+                continue;
+            }
+            const KqPending p = kq_pending_;
+            kq_pending_ = KqPending{};
+            const uint32_t fb = kms_bufs_[p.buf].fb_id;
+            lk.unlock();
+            const bool ok = kms_.Flip(fb, p.frame, p.fd);
+            const int err = errno;
+            if (p.fd >= 0) ::close(p.fd);
+            lk.lock();
+            if (ok) {
+                kq_queued_ = p.buf;
+                kq_queued_present_ = p.present_tp;
+                kq_queued_frame_ = p.frame;
+                ++kms_flips_;
+            } else if (++kms_flip_fails_ <= 3u || (kms_flip_fails_ % 100u) == 0u) {
+                DpLog("[pico_dp] KMS: async page flip failed errno=%d (fails=%u)\n", err, kms_flip_fails_);
+            }
+            kq_cv_.notify_all();
+        }
     }
 
     // Render pass, framebuffers (over swap_images_), sampler, metadata UBO, descriptors and
@@ -2171,7 +2491,7 @@ private:
         // Metadata UBO (2 slots of 256 bytes: top rows + bottom rows)
         VkBufferCreateInfo bci{};
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bci.size = kUboSlotStride * 2;
+        bci.size = kUboSlotStride * 2 * kMaxKmsBufs;
         bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
         bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         if (pfn_create_buf_(device_, &bci, nullptr, &meta_ubo_buf_) != VK_SUCCESS) return false;
@@ -2185,7 +2505,7 @@ private:
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size, mtype};
         if (pfn_alloc_mem_(device_, &mai, nullptr, &meta_ubo_mem_) != VK_SUCCESS ||
             pfn_bind_buf_mem_(device_, meta_ubo_buf_, meta_ubo_mem_, 0) != VK_SUCCESS ||
-            pfn_map_mem_(device_, meta_ubo_mem_, 0, kUboSlotStride * 2, 0, &meta_ubo_mapped_) !=
+            pfn_map_mem_(device_, meta_ubo_mem_, 0, kUboSlotStride * 2 * kMaxKmsBufs, 0, &meta_ubo_mapped_) !=
                 VK_SUCCESS) {
             return false;
         }
@@ -2203,45 +2523,48 @@ private:
             VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &b_meta};
         if (pfn_create_dsl_(device_, &dsl_meta, nullptr, &meta_dsl_) != VK_SUCCESS) return false;
 
+        constexpr uint32_t kSetsPerSlot = kMaxDpLayers * 2u + 2u;
         VkDescriptorPoolSize psizes[2] = {
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxDpLayers * 2u},
-            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxDpLayers * 2u * kMaxKmsBufs},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2u * kMaxKmsBufs},
         };
         VkDescriptorPoolCreateInfo dpci{
-            VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kMaxDpLayers * 2u + 2u, 2,
+            VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kSetsPerSlot * kMaxKmsBufs, 2,
             psizes};
         if (pfn_create_desc_pool_(device_, &dpci, nullptr, &desc_pool_) != VK_SUCCESS) return false;
 
-        VkDescriptorSetLayout layouts_all[kMaxDpLayers * 2u + 2u]{};
-        VkDescriptorSet sets_all[kMaxDpLayers * 2u + 2u]{};
-        for (uint32_t i = 0; i < kMaxDpLayers * 2u; ++i) layouts_all[i] = pack_dsl_;
-        layouts_all[kMaxDpLayers * 2u] = meta_dsl_;
-        layouts_all[kMaxDpLayers * 2u + 1u] = meta_dsl_;
-        VkDescriptorSetAllocateInfo dsai{
-            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, desc_pool_,
-            kMaxDpLayers * 2u + 2u, layouts_all};
-        if (pfn_alloc_desc_(device_, &dsai, sets_all) != VK_SUCCESS) return false;
-        for (uint32_t li = 0; li < kMaxDpLayers; ++li) {
-            pack_desc_l_[li] = sets_all[li * 2u];
-            pack_desc_r_[li] = sets_all[li * 2u + 1u];
-        }
-        meta_desc_top_ = sets_all[kMaxDpLayers * 2u];
-        meta_desc_bot_ = sets_all[kMaxDpLayers * 2u + 1u];
+        for (uint32_t slot = 0; slot < kMaxKmsBufs; ++slot) {
+            VkDescriptorSetLayout layouts_all[kSetsPerSlot]{};
+            VkDescriptorSet sets_all[kSetsPerSlot]{};
+            for (uint32_t i = 0; i < kMaxDpLayers * 2u; ++i) layouts_all[i] = pack_dsl_;
+            layouts_all[kMaxDpLayers * 2u] = meta_dsl_;
+            layouts_all[kMaxDpLayers * 2u + 1u] = meta_dsl_;
+            VkDescriptorSetAllocateInfo dsai{
+                VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, desc_pool_, kSetsPerSlot, layouts_all};
+            if (pfn_alloc_desc_(device_, &dsai, sets_all) != VK_SUCCESS) return false;
+            for (uint32_t li = 0; li < kMaxDpLayers; ++li) {
+                pack_desc_l_[slot][li] = sets_all[li * 2u];
+                pack_desc_r_[slot][li] = sets_all[li * 2u + 1u];
+            }
+            meta_desc_top_[slot] = sets_all[kMaxDpLayers * 2u];
+            meta_desc_bot_[slot] = sets_all[kMaxDpLayers * 2u + 1u];
 
-        // Bind static UBO slots to top & bottom metadata descriptor sets
-        VkDescriptorBufferInfo bi_top{meta_ubo_buf_, 0, sizeof(DpMetadataUbo)};
-        VkDescriptorBufferInfo bi_bot{meta_ubo_buf_, kUboSlotStride, sizeof(DpMetadataUbo)};
-        VkWriteDescriptorSet wmeta[2]{};
-        wmeta[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        wmeta[0].dstSet = meta_desc_top_;
-        wmeta[0].dstBinding = 0;
-        wmeta[0].descriptorCount = 1;
-        wmeta[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        wmeta[0].pBufferInfo = &bi_top;
-        wmeta[1] = wmeta[0];
-        wmeta[1].dstSet = meta_desc_bot_;
-        wmeta[1].pBufferInfo = &bi_bot;
-        pfn_update_desc_(device_, 2, wmeta, 0, nullptr);
+            // Bind this slot's static UBO ranges to its top & bottom metadata descriptor sets
+            const VkDeviceSize base = kUboSlotStride * 2u * slot;
+            VkDescriptorBufferInfo bi_top{meta_ubo_buf_, base, sizeof(DpMetadataUbo)};
+            VkDescriptorBufferInfo bi_bot{meta_ubo_buf_, base + kUboSlotStride, sizeof(DpMetadataUbo)};
+            VkWriteDescriptorSet wmeta[2]{};
+            wmeta[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            wmeta[0].dstSet = meta_desc_top_[slot];
+            wmeta[0].dstBinding = 0;
+            wmeta[0].descriptorCount = 1;
+            wmeta[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            wmeta[0].pBufferInfo = &bi_top;
+            wmeta[1] = wmeta[0];
+            wmeta[1].dstSet = meta_desc_bot_[slot];
+            wmeta[1].pBufferInfo = &bi_bot;
+            pfn_update_desc_(device_, 2, wmeta, 0, nullptr);
+        }
 
         // Pipeline layouts & Graphics pipelines
         VkPushConstantRange pcr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(DpPackPush)};
@@ -2385,10 +2708,10 @@ private:
     VkDescriptorSetLayout pack_dsl_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout meta_dsl_ = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
-    VkDescriptorSet pack_desc_l_[kMaxDpLayers]{};
-    VkDescriptorSet pack_desc_r_[kMaxDpLayers]{};
-    VkDescriptorSet meta_desc_top_ = VK_NULL_HANDLE;
-    VkDescriptorSet meta_desc_bot_ = VK_NULL_HANDLE;
+    VkDescriptorSet pack_desc_l_[kMaxKmsBufs][kMaxDpLayers]{};
+    VkDescriptorSet pack_desc_r_[kMaxKmsBufs][kMaxDpLayers]{};
+    VkDescriptorSet meta_desc_top_[kMaxKmsBufs]{};
+    VkDescriptorSet meta_desc_bot_[kMaxKmsBufs]{};
     VkPipelineLayout pack_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout meta_layout_ = VK_NULL_HANDLE;
     VkPipeline pack_pipe_ = VK_NULL_HANDLE;
@@ -2406,6 +2729,28 @@ private:
     uint32_t kms_alloc_h_ = 0;
     bool kms_foreign_ = false;
     bool kms_linear_copy_ = false;
+    struct KqPending {
+        int buf = -1;
+        int fd = -1;
+        uint64_t frame = 0;
+        std::chrono::steady_clock::time_point present_tp{};
+    };
+    bool kms_async_ = false;
+    VkCommandPool kms_cmd_pool_ = VK_NULL_HANDLE;
+    std::mutex kq_mu_;
+    std::condition_variable kq_cv_;
+    bool kq_stop_ = false;
+    int kq_on_screen_ = -1;
+    int kq_queued_ = -1;
+    std::chrono::steady_clock::time_point kq_queued_present_{};
+    uint64_t kq_queued_frame_ = 0;
+    uint64_t kq_landed_frame_ = 0;
+    KqPending kq_pending_;
+    std::vector<int> kq_watch_;
+    std::vector<LeadSample> lead_samples_;
+    uint64_t kq_dropped_ = 0;
+    std::thread kq_flip_thread_;
+    std::thread kq_watch_thread_;
     std::atomic<uint64_t> kms_flip_target_{0};
     uint64_t kms_flips_ = 0;
     std::vector<KmsBuf> kms_bufs_;
@@ -2492,6 +2837,12 @@ private:
     PFN_vkGetMemoryFdKHR pfn_get_mem_fd_ = nullptr;
     PFN_vkCmdCopyImageToBuffer pfn_cmd_copy_img_to_buf_ = nullptr;
     PFN_vkGetMemoryFdPropertiesKHR pfn_get_mem_fd_props_ = nullptr;
+    PFN_vkGetSemaphoreFdKHR pfn_get_sem_fd_ = nullptr;
+    PFN_vkCreateCommandPool pfn_create_cmd_pool_ = nullptr;
+    PFN_vkDestroyCommandPool pfn_destroy_cmd_pool_ = nullptr;
+    PFN_vkAllocateCommandBuffers pfn_alloc_cmd_bufs_ = nullptr;
+    PFN_vkCreateFence pfn_create_fence_ = nullptr;
+    PFN_vkGetFenceStatus pfn_get_fence_status_ = nullptr;
 };
 
 } // namespace pico_dp
