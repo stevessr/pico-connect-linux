@@ -58,13 +58,15 @@ DP 信号固定是 `5176×2804@90`，每只眼占 `2588×2800`，上下各 2 行
 
 | 属性 | 作用 |
 | :--- | :--- |
-| `debug.pxr.dp.enable_partial_frame` | 设为 `0` 关闭**半帧拼接**。默认开启：一帧还在通过 DP 传输时，头显就先显示已收到的上半部分，下半部分沿用上一帧。帧节奏不稳（或刚进入 VR）时，这会表现为画面中间的**横向切割线**。设为 `0` 后只显示完整的帧。 |
+| `debug.pxr.dp.enable_partial_frame` | **推荐设为 `0`**，关闭**半帧拼接**。默认开启：一帧还在通过 DP 传输时，头显就先显示已收到的上半部分，下半部分沿用上一帧。帧节奏不稳（或刚进入 VR）时，这会表现为画面中间的**横向切割线**。设为 `0` 后只显示完整的帧。 |
 | `debug.pxr.dp.loglevel` | 设为 `5` 输出详细 DP 输入日志（`DPPartialManager`、`parseEyeFrameMeta ... tailValid=`）。 |
 | `debug.pxr.dp.dump_once` | 设为 `1` 把下一帧 DP 输入转储到 `/sdcard/dp_dump_left.bmp` / `dp_dump_right.bmp`（需要 loglevel 5）。 |
 
 ```bash
 adb shell setprop debug.pxr.dp.enable_partial_frame 0
 ```
+
+这个属性在头显重启后会丢失：每次头显重启后、进入 VR 之前重新设置一次。设置后立即生效，不需要重启 SteamVR。服务端不会自动设置它（不依赖 adb）。
 
 ## 电脑端开关
 
@@ -93,5 +95,5 @@ vrserver 环境变量：`PICO_DP_VK_DISPLAY=1`、`PICO_DP_KMS_TILED=1`（直接�
 
 - EDID 只提供 `89.939 Hz`，NVIDIA 不接受 90.000 Hz 的重定时模式，DP 时序会相对头显的 90 Hz 屏幕慢慢漂移。
 - 眼动注视点有时长时间停在固定值；注视点的限制范围以图像中心为中心，而不是以每只眼平视的位置为中心。
-- `vrcompositor` 日志里有 `WaitForAcquire timed out`（Linux 直连模式的同步握手尚未实现）。
+- 驱动的 `Present()` 没能及时返回时，`vrcompositor` 日志会出现 `WaitForAcquire timed out`。改成异步输出后，只有 GPU 严重落后时（比如重型地图加载中）才会出现。
 - USB 模式：DP 链路变化时头显的 USB 经常卡死，请使用 `--no-usb`。

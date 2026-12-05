@@ -60,13 +60,16 @@ These are temporary system properties on the headset (reset on reboot). Set them
 
 | Property | Effect |
 | :--- | :--- |
-| `debug.pxr.dp.enable_partial_frame` | `0` disables **partial-frame stitching**. With it on (default), the headset shows the already-received top part of a frame that is still arriving over DP and the previous frame below it; when frame timing is unstable (or right after entering VR) this shows up as a **horizontal cut line** across the image. `0` = only complete frames are shown. |
+| `debug.pxr.dp.enable_partial_frame` | **Recommended: `0`.** Disables **partial-frame stitching**. With it on (default), the headset shows the already-received top part of a frame that is still arriving over DP and the previous frame below it; when frame timing is unstable (or right after entering VR) this shows up as a **horizontal cut line** across the image. `0` = only complete frames are shown. |
 | `debug.pxr.dp.loglevel` | `5` = verbose DP-in logs (`DPPartialManager`, `parseEyeFrameMeta ... tailValid=`). |
 | `debug.pxr.dp.dump_once` | `1` = dump the next DP-in frame to `/sdcard/dp_dump_left.bmp` / `dp_dump_right.bmp` (needs loglevel 5). |
 
 ```bash
 adb shell setprop debug.pxr.dp.enable_partial_frame 0
 ```
+
+The property is lost when the headset reboots: set it again after every headset reboot, before entering VR.
+It takes effect immediately (no need to restart SteamVR). The server does not set it (no adb dependency).
 
 ## PC-side switches
 
@@ -101,5 +104,6 @@ tiled buffers, broken on NVIDIA), `PICO_DP_LIVE_GAZE=0`, `PICO_DP_KMS_EDID_RATE=
   the headset's 90 Hz panel.
 - Eye-tracking gaze sometimes stays at a fixed value; the gaze clamp is centred on the image, not on each
   eye's straight-ahead point.
-- `vrcompositor` logs `WaitForAcquire timed out` (Linux direct-mode sync handshake not implemented yet).
+- `vrcompositor` logs `WaitForAcquire timed out` when the driver's `Present()` does not return in time. With the
+  asynchronous present this only happens while the GPU is far behind (e.g. while a heavy world loads).
 - USB mode: the headset's USB link often stalls when the DP link changes; use `--no-usb`.

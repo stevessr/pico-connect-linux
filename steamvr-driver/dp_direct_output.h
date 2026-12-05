@@ -2280,11 +2280,13 @@ private:
     }
 
     // Pick a buffer that is not on screen, not queued for a flip, and whose previous render has
-    // finished. Steals the not-yet-committed pending frame's buffer instead of blocking.
+    // finished. Steals the not-yet-committed pending frame's buffer instead of blocking. If the GPU
+    // is so far behind that every buffer is still busy, drop this frame after a short wait: blocking
+    // Present() makes vrcompositor hit "WaitForAcquire timed out" and stalls it even more.
     int AcquireKmsBuffer() {
         std::unique_lock<std::mutex> lk(kq_mu_);
         const int n = static_cast<int>(kms_bufs_.size());
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
         for (;;) {
             int pick = -1;
             for (int k = 0; k < n; ++k) {
@@ -2310,8 +2312,12 @@ private:
                 return pick;
             }
             if (kq_cv_.wait_until(lk, deadline) == std::cv_status::timeout) {
-                DpLog("[pico_dp] KMS: no free scanout buffer (on_screen=%d queued=%d pending=%d)\n", kq_on_screen_,
-                      kq_queued_, kq_pending_.buf);
+                if ((++kq_busy_drops_ % 90u) == 1u) {
+                    DpLog("[pico_dp] KMS: GPU behind, all scanout buffers busy; dropping frame "
+                          "(on_screen=%d queued=%d pending=%d drops=%llu)\n",
+                          kq_on_screen_, kq_queued_, kq_pending_.buf,
+                          static_cast<unsigned long long>(kq_busy_drops_));
+                }
                 return -1;
             }
         }
@@ -2749,6 +2755,7 @@ private:
     std::vector<int> kq_watch_;
     std::vector<LeadSample> lead_samples_;
     uint64_t kq_dropped_ = 0;
+    uint64_t kq_busy_drops_ = 0;
     std::thread kq_flip_thread_;
     std::thread kq_watch_thread_;
     std::atomic<uint64_t> kms_flip_target_{0};
