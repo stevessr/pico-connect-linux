@@ -28,9 +28,27 @@ use uuid::Uuid;
 use super::framing::{PacketDecoder, encode_packet, encode_reconnect_hello, parse_reconnect_hello};
 use super::{CHANNEL_RECONNECT_HELLO, TransportPacket};
 
-const MAX_VIDEO_QUEUE_PACKETS: usize = 8;
-const MAX_VIDEO_QUEUE_BYTES: usize = 16 * 1024 * 1024;
-const STALE_VIDEO_AGE: Duration = Duration::from_millis(120);
+// Keep only a few frames per stream in app-space so each display drains fairly
+// without accumulating seconds of stale video or cross-display starvation.
+const MAX_PER_CHANNEL_VIDEO_PACKETS: usize = 4;
+const MAX_PER_CHANNEL_VIDEO_BYTES: usize = 4 * 1024 * 1024;
+const STALE_VIDEO_AGE: Duration = Duration::from_millis(100);
+const MAX_AUDIO_QUEUE_PACKETS: usize = 4;
+const STALE_AUDIO_AGE: Duration = Duration::from_millis(60);
+const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Linux TCP_NOTSENT_LOWAT: stop reporting the socket writable while more
+/// than this many bytes are still unsent in the kernel so interactive RPC/input
+/// and fresh frames never sit behind megabytes of stale video in kernel buffers.
+#[cfg(target_os = "linux")]
+const TCP_NOTSENT_LOWAT: libc::c_int = 25;
+#[cfg(target_os = "linux")]
+const NOTSENT_LOWAT_BYTES: u32 = 131_072;
+#[cfg(target_os = "linux")]
+const TCP_USER_TIMEOUT: libc::c_int = 18;
+#[cfg(target_os = "linux")]
+const TCP_USER_TIMEOUT_MS: u32 = 8_000;
+#[cfg(target_os = "linux")]
+const TCP_QUICKACK: libc::c_int = 12;
 const TCP_INFO_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const TCP_PURGE_COOLDOWN: Duration = Duration::from_millis(500);
 const RECOVERY_WINDOW: Duration = Duration::from_secs(5);
@@ -83,13 +101,99 @@ fn is_tcp_congested(prev: Option<TcpInfoSnapshot>, cur: TcpInfoSnapshot) -> bool
     let retrans_delta = prev
         .map(|p| cur.total_retrans.saturating_sub(p.total_retrans))
         .unwrap_or(0);
-    if retrans_delta >= 8 {
+    if retrans_delta >= 24 {
         return true;
     }
-    // High RTT (> 45 ms) combined with nearly saturated congestion window (>= 85% in-flight)
-    let high_rtt = cur.rtt_us >= 45_000;
+    // High RTT (>= 70 ms) combined with nearly saturated congestion window (>= 85% in-flight)
+    let high_rtt = cur.rtt_us >= 70_000;
     let saturated_cwnd = cur.snd_cwnd >= 4 && cur.unacked.saturating_mul(100) >= cur.snd_cwnd.saturating_mul(85);
     high_rtt && saturated_cwnd
+}
+
+struct QueuedAudioPacket {
+    pkt: TransportPacket,
+    enqueued_at: Instant,
+}
+
+/// Bounded drop-oldest audio queue (~40 ms @ 10 ms frames) so transient Wi-Fi
+/// backpressure drops stale PCM instead of saturating the control queue or
+/// overflowing PICO's 50 ms AAudio ring buffer.
+pub struct BoundedAudioQueue {
+    inner: Mutex<VecDeque<QueuedAudioPacket>>,
+    notify: Notify,
+    closed: AtomicBool,
+}
+
+impl BoundedAudioQueue {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(VecDeque::with_capacity(MAX_AUDIO_QUEUE_PACKETS)),
+            notify: Notify::new(),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    pub fn push(&self, pkt: TransportPacket) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut g = self.inner.lock().unwrap();
+        while g.len() >= MAX_AUDIO_QUEUE_PACKETS {
+            g.pop_front();
+        }
+        g.push_back(QueuedAudioPacket {
+            pkt,
+            enqueued_at: Instant::now(),
+        });
+        drop(g);
+        self.notify.notify_one();
+        true
+    }
+
+    fn try_pop(&self) -> Option<TransportPacket> {
+        let now = Instant::now();
+        let mut g = self.inner.lock().unwrap();
+        while let Some(item) = g.pop_front() {
+            if now.saturating_duration_since(item.enqueued_at) <= STALE_AUDIO_AGE {
+                return Some(item.pkt);
+            }
+        }
+        None
+    }
+
+    async fn pop_async(&self) -> Option<TransportPacket> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(pkt) = self.try_pop() {
+                return Some(pkt);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            notified.await;
+        }
+    }
+
+    pub fn purge_all(&self) -> usize {
+        let mut g = self.inner.lock().unwrap();
+        let cnt = g.len();
+        g.clear();
+        cnt
+    }
+
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        let _ = self.purge_all();
+        self.notify.notify_waiters();
+    }
+}
+
+impl Default for BoundedAudioQueue {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 struct QueuedVideoPacket {
@@ -98,12 +202,47 @@ struct QueuedVideoPacket {
 }
 
 #[derive(Default)]
-struct VideoQueueInner {
+struct ChannelVideoState {
     items: VecDeque<QueuedVideoPacket>,
     total_bytes: usize,
+    awaiting_keyframe: bool,
 }
 
-/// Bounded lossy video queue supporting `DropQueuedMediaData`-style purging & age inspection.
+#[derive(Default)]
+struct VideoQueueInner {
+    channels: HashMap<u8, ChannelVideoState>,
+    rr_order: VecDeque<u8>,
+}
+
+impl VideoQueueInner {
+    fn ensure_rr(&mut self, channel: u8) {
+        if !self.rr_order.contains(&channel) {
+            self.rr_order.push_back(channel);
+        }
+    }
+
+    fn clear_channel(&mut self, channel: u8, mark_awaiting_kf: bool) -> (usize, usize, u64) {
+        let Some(state) = self.channels.get_mut(&channel) else {
+            return (0, 0, 0);
+        };
+        let count = state.items.len();
+        let oldest_ms = state
+            .items
+            .front()
+            .map(|q| Instant::now().saturating_duration_since(q.enqueued_at).as_millis() as u64)
+            .unwrap_or(0);
+        let bytes = state.total_bytes;
+        state.items.clear();
+        state.total_bytes = 0;
+        if mark_awaiting_kf && count > 0 {
+            state.awaiting_keyframe = true;
+        }
+        (count, bytes, oldest_ms)
+    }
+}
+
+/// Per-channel round-robin lossy video queue supporting `DropQueuedMediaData`-style purging
+/// and keyframe-gated recovery (drops orphaned P-frames until the next IDR arrives).
 pub struct QueuedVideoQueue {
     inner: Mutex<VideoQueueInner>,
     notify: Notify,
@@ -120,19 +259,62 @@ impl QueuedVideoQueue {
     }
 
     pub fn push(&self, pkt: TransportPacket) -> bool {
+        self.push_frame(pkt, false)
+    }
+
+    pub fn push_frame(&self, pkt: TransportPacket, is_keyframe: bool) -> bool {
         if self.closed.load(Ordering::Acquire) {
             return false;
         }
+        let ch = pkt.channel;
         let sz = pkt.payload.len();
+        let now = Instant::now();
         let mut g = self.inner.lock().unwrap();
-        if g.items.len() >= MAX_VIDEO_QUEUE_PACKETS || g.total_bytes.saturating_add(sz) > MAX_VIDEO_QUEUE_BYTES {
+        let state = g.channels.entry(ch).or_default();
+
+        if is_keyframe {
+            let head_stale = state
+                .items
+                .front()
+                .is_some_and(|q| now.saturating_duration_since(q.enqueued_at) > STALE_VIDEO_AGE);
+            let full = state.items.len() >= MAX_PER_CHANNEL_VIDEO_PACKETS
+                || state.total_bytes.saturating_add(sz) > MAX_PER_CHANNEL_VIDEO_BYTES;
+            if state.awaiting_keyframe || head_stale || full {
+                state.items.clear();
+                state.total_bytes = 0;
+            }
+            state.awaiting_keyframe = false;
+            if sz > MAX_PER_CHANNEL_VIDEO_BYTES {
+                return false;
+            }
+            state.total_bytes += sz;
+            state.items.push_back(QueuedVideoPacket {
+                pkt,
+                enqueued_at: now,
+            });
+            g.ensure_rr(ch);
+            drop(g);
+            self.notify.notify_one();
+            return true;
+        }
+
+        if state.awaiting_keyframe {
             return false;
         }
-        g.total_bytes += sz;
-        g.items.push_back(QueuedVideoPacket {
+        if state.items.len() >= MAX_PER_CHANNEL_VIDEO_PACKETS
+            || state.total_bytes.saturating_add(sz) > MAX_PER_CHANNEL_VIDEO_BYTES
+        {
+            state.items.clear();
+            state.total_bytes = 0;
+            state.awaiting_keyframe = true;
+            return false;
+        }
+        state.total_bytes += sz;
+        state.items.push_back(QueuedVideoPacket {
             pkt,
-            enqueued_at: Instant::now(),
+            enqueued_at: now,
         });
+        g.ensure_rr(ch);
         drop(g);
         self.notify.notify_one();
         true
@@ -140,9 +322,22 @@ impl QueuedVideoQueue {
 
     fn try_pop(&self) -> Option<QueuedVideoPacket> {
         let mut g = self.inner.lock().unwrap();
-        let item = g.items.pop_front()?;
-        g.total_bytes = g.total_bytes.saturating_sub(item.pkt.payload.len());
-        Some(item)
+        let n = g.rr_order.len();
+        for _ in 0..n {
+            let ch = g.rr_order.pop_front()?;
+            let item_opt = g.channels.get_mut(&ch).and_then(|st| {
+                let item = st.items.pop_front()?;
+                st.total_bytes = st.total_bytes.saturating_sub(item.pkt.payload.len());
+                Some(item)
+            });
+            if let Some(item) = item_opt {
+                if g.channels.get(&ch).is_some_and(|st| !st.items.is_empty()) {
+                    g.rr_order.push_back(ch);
+                }
+                return Some(item);
+            }
+        }
+        None
     }
 
     async fn pop_async(&self) -> Option<QueuedVideoPacket> {
@@ -160,47 +355,70 @@ impl QueuedVideoQueue {
         }
     }
 
-    /// Purge all queued video packets (matches official `DropQueuedMediaData`).
+    /// Purge a single channel's queued frames and gate it until the next keyframe.
+    pub fn purge_channel(&self, channel: u8) -> (usize, usize, u64) {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(st) = g.channels.get_mut(&channel) {
+            st.awaiting_keyframe = true;
+        }
+        g.clear_channel(channel, true)
+    }
+
+    /// Purge all queued video packets across all channels (matches official `DropQueuedMediaData`).
     /// Returns `(dropped_packets, dropped_bytes, oldest_age_ms)`.
     pub fn purge_all(&self) -> (usize, usize, u64) {
         let now = Instant::now();
         let mut g = self.inner.lock().unwrap();
-        let count = g.items.len();
-        if count == 0 {
-            return (0, 0, 0);
+        let mut total_cnt = 0usize;
+        let mut total_bytes = 0usize;
+        let mut max_oldest_ms = 0u64;
+        for st in g.channels.values_mut() {
+            if st.items.is_empty() {
+                continue;
+            }
+            let oldest_ms = st
+                .items
+                .front()
+                .map(|q| now.saturating_duration_since(q.enqueued_at).as_millis() as u64)
+                .unwrap_or(0);
+            max_oldest_ms = max_oldest_ms.max(oldest_ms);
+            total_cnt += st.items.len();
+            total_bytes += st.total_bytes;
+            st.items.clear();
+            st.total_bytes = 0;
+            st.awaiting_keyframe = true;
         }
-        let oldest_ms = g
-            .items
-            .front()
-            .map(|q| now.saturating_duration_since(q.enqueued_at).as_millis() as u64)
-            .unwrap_or(0);
-        let bytes = g.total_bytes;
-        g.items.clear();
-        g.total_bytes = 0;
-        (count, bytes, oldest_ms)
+        (total_cnt, total_bytes, max_oldest_ms)
     }
 
-    /// If the head-of-queue video packet is older than `max_age`, purge all queued packets.
+    /// Purge any channel whose head-of-queue video packet is older than `max_age`.
     pub fn purge_if_stale(&self, max_age: Duration) -> (usize, usize, u64) {
         let now = Instant::now();
         let mut g = self.inner.lock().unwrap();
-        let is_stale = g
-            .items
-            .front()
-            .is_some_and(|q| now.saturating_duration_since(q.enqueued_at) > max_age);
-        if !is_stale {
-            return (0, 0, 0);
+        let mut total_cnt = 0usize;
+        let mut total_bytes = 0usize;
+        let mut max_oldest_ms = 0u64;
+        for st in g.channels.values_mut() {
+            let is_stale = st
+                .items
+                .front()
+                .is_some_and(|q| now.saturating_duration_since(q.enqueued_at) > max_age);
+            if !is_stale {
+                continue;
+            }
+            let oldest_ms = st
+                .items
+                .front()
+                .map(|q| now.saturating_duration_since(q.enqueued_at).as_millis() as u64)
+                .unwrap_or(0);
+            max_oldest_ms = max_oldest_ms.max(oldest_ms);
+            total_cnt += st.items.len();
+            total_bytes += st.total_bytes;
+            st.items.clear();
+            st.total_bytes = 0;
+            st.awaiting_keyframe = true;
         }
-        let count = g.items.len();
-        let oldest_ms = g
-            .items
-            .front()
-            .map(|q| now.saturating_duration_since(q.enqueued_at).as_millis() as u64)
-            .unwrap_or(0);
-        let bytes = g.total_bytes;
-        g.items.clear();
-        g.total_bytes = 0;
-        (count, bytes, oldest_ms)
+        (total_cnt, total_bytes, max_oldest_ms)
     }
 
     pub fn close(&self) {
@@ -223,11 +441,12 @@ enum VideoTx {
 }
 
 /// Handle for sending multiplexed packets to a connected peer (TCP or USB).
-/// Uses a dedicated high-priority control/audio queue and a small bounded video queue
-/// so congested video never head-of-line blocks KeepAlive, ClockSync, haptics, or audio.
+/// Uses dedicated control, bounded drop-oldest audio, and per-channel bounded video queues
+/// so congested media never head-of-line blocks KeepAlive, RPC, or input events.
 #[derive(Clone)]
 pub struct PeerSender {
     ctrl_tx: mpsc::Sender<TransportPacket>,
+    audio_tx: Option<Arc<BoundedAudioQueue>>,
     video_tx: VideoTx,
     peer_addr: String,
     is_usb: bool,
@@ -243,6 +462,7 @@ impl PeerSender {
     ) -> Self {
         Self {
             ctrl_tx,
+            audio_tx: None,
             video_tx: VideoTx::Mpsc(video_tx),
             peer_addr,
             is_usb,
@@ -252,12 +472,14 @@ impl PeerSender {
 
     fn new_managed(
         ctrl_tx: mpsc::Sender<TransportPacket>,
+        audio_queue: Arc<BoundedAudioQueue>,
         video_queue: Arc<QueuedVideoQueue>,
         peer_addr: String,
         resync_rx: watch::Receiver<u64>,
     ) -> Self {
         Self {
             ctrl_tx,
+            audio_tx: Some(audio_queue),
             video_tx: VideoTx::Managed(video_queue),
             peer_addr,
             is_usb: false,
@@ -271,6 +493,10 @@ impl PeerSender {
 
     pub fn is_usb(&self) -> bool {
         self.is_usb
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.ctrl_tx.is_closed()
     }
 
     /// Subscribe to transport keyframe-resync events (fired on `TCP_INFO` congestion purge or
@@ -288,7 +514,7 @@ impl PeerSender {
         }
     }
 
-    /// Send a packet reliably on the high-priority control/RPC/audio queue.
+    /// Send a packet reliably on the high-priority control/RPC queue.
     pub async fn send(&self, channel: u8, payload: Bytes) -> Result<()> {
         self.ctrl_tx
             .send(TransportPacket { channel, payload })
@@ -296,25 +522,53 @@ impl PeerSender {
             .map_err(|_| anyhow::anyhow!("transport control channel closed"))
     }
 
+    /// Non-blocking send on the bounded drop-oldest audio queue.
+    pub fn try_send_audio(&self, channel: u8, payload: Bytes) -> bool {
+        match &self.audio_tx {
+            Some(q) => q.push(TransportPacket { channel, payload }),
+            None => self.ctrl_tx.try_send(TransportPacket { channel, payload }).is_ok(),
+        }
+    }
+
     /// Non-blocking send on the small bounded video queue (drops stale frame under congestion).
     pub fn try_send_video(&self, channel: u8, payload: Bytes) -> bool {
+        self.try_send_video_frame(channel, payload, false)
+    }
+
+    /// Non-blocking keyframe-aware send on the per-channel bounded video queue.
+    pub fn try_send_video_frame(&self, channel: u8, payload: Bytes, is_keyframe: bool) -> bool {
         match &self.video_tx {
             VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
-            VideoTx::Managed(q) => q.push(TransportPacket { channel, payload }),
+            VideoTx::Managed(q) => q.push_frame(TransportPacket { channel, payload }, is_keyframe),
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_tcp_quickack(fd: std::os::unix::io::RawFd) {
+    let quickack: libc::c_int = 1;
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            TCP_QUICKACK,
+            (&quickack as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
     }
 }
 
 /// Configure low-latency TCP socket options:
 /// - `TCP_NODELAY` (disable Nagle's algorithm)
-/// - 4 MiB send/recv buffers
+/// - Bounded send buffer (`512 KiB`) & `2 MiB` recv buffer
+/// - Linux `TCP_NOTSENT_LOWAT=128 KiB`, `TCP_USER_TIMEOUT=8s`, `TCP_QUICKACK=1`
 /// - TCP KeepAlive (`idle=5s, interval=2s, retries=3`, matching `ConfigureSocketKeepAlive`)
 /// - DSCP AF41 (`0x88`, RFC 8325 WMM Video AC_VI) + `SO_PRIORITY=5` (Linux equivalent of `TcpQosFlow`)
 pub fn configure_tcp_stream(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
     let sock_ref = socket2::SockRef::from(stream);
-    let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
-    let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
+    let _ = sock_ref.set_send_buffer_size(512 * 1024);
+    let _ = sock_ref.set_recv_buffer_size(2 * 1024 * 1024);
     let _ = sock_ref.set_keepalive(true);
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -326,6 +580,33 @@ pub fn configure_tcp_stream(stream: &TcpStream) {
 
         use std::os::unix::io::AsRawFd;
         let fd = stream.as_raw_fd();
+        #[cfg(target_os = "linux")]
+        {
+            // Keep the kernel from hiding multiple frames in front of interactive
+            // data. tokio only calls write again once unsent bytes drop below lowat.
+            let lowat = NOTSENT_LOWAT_BYTES;
+            unsafe {
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    TCP_NOTSENT_LOWAT,
+                    (&lowat as *const u32).cast::<libc::c_void>(),
+                    std::mem::size_of::<u32>() as libc::socklen_t,
+                );
+            }
+            // Fail dead/half-open Wi-Fi sockets promptly instead of hanging writes indefinitely.
+            let user_timeout = TCP_USER_TIMEOUT_MS;
+            unsafe {
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    TCP_USER_TIMEOUT,
+                    (&user_timeout as *const u32).cast::<libc::c_void>(),
+                    std::mem::size_of::<u32>() as libc::socklen_t,
+                );
+            }
+            set_tcp_quickack(fd);
+        }
         // DSCP AF41 (34 << 2 = 0x88): maps to Wi-Fi WMM AC_VI (Video) on compliant routers
         let tos: libc::c_int = 34 << 2;
         match stream.local_addr() {
@@ -624,9 +905,16 @@ fn write_half_raw_fd(_w: &OwnedWriteHalf) -> i32 {
     -1
 }
 
+#[cfg(target_os = "linux")]
+fn read_half_raw_fd(r: &OwnedReadHalf) -> std::os::unix::io::RawFd {
+    use std::os::unix::io::AsRawFd;
+    r.as_ref().as_raw_fd()
+}
+
 async fn run_writer_half(
     mut writer: OwnedWriteHalf,
     mut ctrl_rx: mpsc::Receiver<TransportPacket>,
+    audio_queue: Arc<BoundedAudioQueue>,
     video_queue: Arc<QueuedVideoQueue>,
     resync_tx: watch::Sender<u64>,
     mut cancel_rx: watch::Receiver<bool>,
@@ -656,8 +944,15 @@ async fn run_writer_half(
                     break;
                 }
             },
+            a = audio_queue.pop_async() => match a {
+                Some(p) => p,
+                None => {
+                    session_closed = true;
+                    break;
+                }
+            },
             _ = tcp_tick.tick() => {
-                // 1. Drop stale queued video if head-of-queue aged past 120ms
+                // 1. Drop stale queued video per channel if head-of-queue aged past STALE_VIDEO_AGE
                 let (stale_cnt, stale_bytes, oldest_ms) = video_queue.purge_if_stale(STALE_VIDEO_AGE);
                 if stale_cnt > 0 {
                     warn!(
@@ -699,9 +994,11 @@ async fn run_writer_half(
             v = video_queue.pop_async() => match v {
                 Some(q) => {
                     if q.enqueued_at.elapsed() > STALE_VIDEO_AGE {
-                        let (extra, extra_bytes, _) = video_queue.purge_all();
+                        let ch = q.pkt.channel;
+                        let (extra, extra_bytes, _) = video_queue.purge_channel(ch);
                         warn!(
                             peer = %peer_addr,
+                            channel = ch,
                             dropped = extra + 1,
                             bytes = extra_bytes + q.pkt.payload.len(),
                             oldest_age_ms = q.enqueued_at.elapsed().as_millis() as u64,
@@ -741,7 +1038,15 @@ async fn run_writer_half(
                 }
                 Ok(())
             }
-            res = writer.write_all(&frame_buf) => res,
+            res = tokio::time::timeout(WRITE_STALL_TIMEOUT, writer.write_all(&frame_buf)) => {
+                match res {
+                    Ok(r) => r,
+                    Err(_) => {
+                        warn!(peer = %peer_addr, timeout_s = WRITE_STALL_TIMEOUT.as_secs(), "TCP write stalled; closing socket");
+                        break;
+                    }
+                }
+            }
         };
         if let Err(e) = write_res {
             debug!(peer = %peer_addr, "TCP write error: {e}");
@@ -761,6 +1066,8 @@ async fn run_reader_half(
     mut cancel_rx: watch::Receiver<bool>,
     peer_addr: String,
 ) -> (mpsc::Sender<TransportPacket>, bool) {
+    #[cfg(target_os = "linux")]
+    let raw_fd = read_half_raw_fd(&reader);
     let mut dec = PacketDecoder::new();
     let mut tmp = vec![0u8; 64 * 1024];
     let mut session_closed = false;
@@ -788,6 +1095,8 @@ async fn run_reader_half(
                 break;
             }
             Ok(n) => {
+                #[cfg(target_os = "linux")]
+                set_tcp_quickack(raw_fd);
                 dec.push(&tmp[..n]);
                 loop {
                     match dec.decode_next() {
@@ -843,11 +1152,13 @@ fn spawn_tcp_transport_internal(
     mut mode: ReconnectMode,
 ) -> (PeerSender, mpsc::Receiver<TransportPacket>) {
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<TransportPacket>(256);
+    let audio_queue = Arc::new(BoundedAudioQueue::new());
     let video_queue = Arc::new(QueuedVideoQueue::new());
     let (in_tx, in_rx) = mpsc::channel::<TransportPacket>(256);
     let (resync_tx, resync_rx) = watch::channel(0u64);
     let addr_str = peer_addr.to_string();
 
+    let aq_sup = Arc::clone(&audio_queue);
     let vq_sup = Arc::clone(&video_queue);
     let addr_sup = addr_str.clone();
     tokio::spawn(async move {
@@ -864,6 +1175,7 @@ fn spawn_tcp_transport_internal(
             let mut w_handle = tokio::spawn(run_writer_half(
                 writer,
                 ctrl_rx,
+                Arc::clone(&aq_sup),
                 Arc::clone(&vq_sup),
                 resync_tx.clone(),
                 cancel_rx.clone(),
@@ -949,7 +1261,8 @@ fn spawn_tcp_transport_internal(
                 break;
             }
 
-            // Purge stale queued video frames before any reconnect attempt (matches DropQueuedMediaData)
+            // Purge stale queued media frames before any reconnect attempt (matches DropQueuedMediaData)
+            let _ = aq_sup.purge_all();
             let (dropped, dropped_bytes, oldest_ms) = vq_sup.purge_all();
             if dropped > 0 {
                 debug!(
@@ -1082,11 +1395,12 @@ fn spawn_tcp_transport_internal(
         {
             registry.unregister(token, &rebind_tx);
         }
+        aq_sup.close();
         vq_sup.close();
     });
 
     (
-        PeerSender::new_managed(ctrl_tx, video_queue, addr_str, resync_rx),
+        PeerSender::new_managed(ctrl_tx, audio_queue, video_queue, addr_str, resync_rx),
         in_rx,
     )
 }
@@ -1112,16 +1426,32 @@ mod tests {
         };
         assert!(!is_tcp_congested(Some(base), healthy));
 
+        let minor_retrans = TcpInfoSnapshot {
+            rtt_us: 15_000,
+            unacked: 8,
+            snd_cwnd: 32,
+            total_retrans: 20, // delta = 10 < 24
+        };
+        assert!(!is_tcp_congested(Some(base), minor_retrans));
+
         let retrans_spike = TcpInfoSnapshot {
             rtt_us: 15_000,
             unacked: 8,
             snd_cwnd: 32,
-            total_retrans: 20, // delta = 10 >= 8
+            total_retrans: 36, // delta = 26 >= 24
         };
         assert!(is_tcp_congested(Some(base), retrans_spike));
 
+        let moderate_rtt_saturated = TcpInfoSnapshot {
+            rtt_us: 55_000, // 55ms < 70ms threshold
+            unacked: 29,
+            snd_cwnd: 32,
+            total_retrans: 10,
+        };
+        assert!(!is_tcp_congested(Some(base), moderate_rtt_saturated));
+
         let cwnd_saturated = TcpInfoSnapshot {
-            rtt_us: 55_000, // 55ms RTT
+            rtt_us: 75_000, // 75ms RTT >= 70ms
             unacked: 29,
             snd_cwnd: 32, // 90.6% in-flight
             total_retrans: 10,
@@ -1130,13 +1460,58 @@ mod tests {
     }
 
     #[test]
+    fn bounded_audio_queue_drops_oldest_over_cap() {
+        let q = BoundedAudioQueue::new();
+        for i in 0..6u8 {
+            assert!(q.push(TransportPacket {
+                channel: 3,
+                payload: Bytes::from(vec![i; 1920]),
+            }));
+        }
+        let mut popped = Vec::new();
+        while let Some(pkt) = q.try_pop() {
+            popped.push(pkt.payload[0]);
+        }
+        assert_eq!(popped, vec![2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn queued_video_queue_round_robin_and_keyframe_recovery() {
+        let q = QueuedVideoQueue::new();
+        // Push IDR on ch 5 and ch 7, then P-frames
+        assert!(q.push_frame(TransportPacket { channel: 5, payload: Bytes::from_static(b"5-idr") }, true));
+        assert!(q.push_frame(TransportPacket { channel: 5, payload: Bytes::from_static(b"5-p1") }, false));
+        assert!(q.push_frame(TransportPacket { channel: 7, payload: Bytes::from_static(b"7-idr") }, true));
+        assert!(q.push_frame(TransportPacket { channel: 7, payload: Bytes::from_static(b"7-p1") }, false));
+
+        // Round-robin alternates between channels 5 and 7
+        assert_eq!(&q.try_pop().unwrap().pkt.payload[..], b"5-idr");
+        assert_eq!(&q.try_pop().unwrap().pkt.payload[..], b"7-idr");
+        assert_eq!(&q.try_pop().unwrap().pkt.payload[..], b"5-p1");
+        assert_eq!(&q.try_pop().unwrap().pkt.payload[..], b"7-p1");
+
+        // Overflow ch 5 (> 4 packets): purges ch 5 and drops subsequent P-frames until next IDR
+        for i in 0..4u8 {
+            assert!(q.push_frame(TransportPacket { channel: 5, payload: Bytes::from(vec![i; 16]) }, i == 0));
+        }
+        assert!(!q.push_frame(TransportPacket { channel: 5, payload: Bytes::from_static(b"5-overflow") }, false));
+        assert!(!q.push_frame(TransportPacket { channel: 5, payload: Bytes::from_static(b"5-orphan-p") }, false));
+        assert!(q.push_frame(TransportPacket { channel: 5, payload: Bytes::from_static(b"5-fresh-idr") }, true));
+        assert_eq!(&q.try_pop().unwrap().pkt.payload[..], b"5-fresh-idr");
+        assert!(q.try_pop().is_none());
+    }
+
+    #[test]
     fn queued_video_queue_purge_all_and_stale() {
         let q = QueuedVideoQueue::new();
         for i in 0..4u8 {
-            assert!(q.push(TransportPacket {
-                channel: 3,
-                payload: Bytes::from(vec![i; 1024]),
-            }));
+            assert!(q.push_frame(
+                TransportPacket {
+                    channel: 3,
+                    payload: Bytes::from(vec![i; 1024]),
+                },
+                i == 0,
+            ));
         }
         let (cnt, bytes, _) = q.purge_all();
         assert_eq!(cnt, 4);

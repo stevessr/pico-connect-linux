@@ -89,12 +89,29 @@ struct InputEvent {
     value: i32,
 }
 
+/// Serialize a complete evdev report (including SYN_REPORT) for one write.
+fn encode_report(events: &[InputEvent]) -> Vec<u8> {
+    let size = std::mem::size_of::<InputEvent>();
+    let mut out = Vec::with_capacity(size * events.len());
+    for ev in events {
+        // SAFETY: InputEvent is #[repr(C)] and contains only integers; reading its
+        // initialized bytes as u8 is valid for the lifetime of the borrow.
+        let bytes = unsafe { std::slice::from_raw_parts(ev as *const InputEvent as *const u8, size) };
+        out.extend_from_slice(bytes);
+    }
+    out
+}
+
 pub struct VirtualInputDevice {
     file: Option<File>,
     pointer: Option<Pointer>,
     outputs: HashMap<String, String>,
     rects: HashMap<String, LogicalMonitorRect>,
     passive_hover: bool,
+    /// Coalesce all events of one input report into a single uinput write.
+    /// A click otherwise costs one write for the button, one per axis and one
+    /// for SYN_REPORT, adding avoidable syscall latency to the control path.
+    pending: Vec<InputEvent>,
 }
 
 impl VirtualInputDevice {
@@ -119,6 +136,7 @@ impl VirtualInputDevice {
             rects: HashMap::new(),
             passive_hover: !super::niri::active()
                 || std::env::var("PICO_POINTER_HOVER").as_deref() == Ok("1"),
+            pending: Vec::with_capacity(8),
         }
     }
 
@@ -240,30 +258,37 @@ impl VirtualInputDevice {
                 _ => {}
             }
         }
-        let Some(ref mut f) = self.file else {
-            return;
-        };
-        let ev = InputEvent {
-            tv_sec: 0,
-            tv_usec: 0,
-            type_,
-            code,
-            value,
-        };
-        let bytes = unsafe {
-            std::slice::from_raw_parts(
-                (&ev as *const InputEvent) as *const u8,
-                std::mem::size_of::<InputEvent>(),
-            )
-        };
-        let _ = f.write_all(bytes);
+        if self.file.is_some() {
+            self.pending.push(InputEvent {
+                tv_sec: 0,
+                tv_usec: 0,
+                type_,
+                code,
+                value,
+            });
+        }
     }
 
     fn sync(&mut self) {
         if let Some(p) = &self.pointer {
             p.frame();
         }
-        self.emit(EV_SYN, SYN_REPORT, 0);
+        if self.pending.is_empty() {
+            return;
+        }
+        let Some(ref mut f) = self.file else {
+            return;
+        };
+        self.pending.push(InputEvent {
+            tv_sec: 0,
+            tv_usec: 0,
+            type_: EV_SYN,
+            code: SYN_REPORT,
+            value: 0,
+        });
+        let report = encode_report(&self.pending);
+        let _ = f.write_all(&report);
+        self.pending.clear();
     }
 
     fn move_abs_norm(&mut self, x_norm: f32, y_norm: f32) {
@@ -542,5 +567,33 @@ fn map_basic_keycode(dev_type: InputDeviceType, kc: i32) -> Option<u16> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(type_: u16, code: u16, value: i32) -> InputEvent {
+        InputEvent {
+            tv_sec: 0,
+            tv_usec: 0,
+            type_,
+            code,
+            value,
+        }
+    }
+
+    #[test]
+    fn one_report_is_serialized_as_one_contiguous_write() {
+        let events = [
+            event(EV_KEY, BTN_LEFT, 1),
+            event(EV_SYN, SYN_REPORT, 0),
+        ];
+        let bytes = encode_report(&events);
+        assert_eq!(bytes.len(), std::mem::size_of::<InputEvent>() * 2);
+        let second = &bytes[std::mem::size_of::<InputEvent>()..];
+        assert_eq!(&second[16..18], &EV_SYN.to_ne_bytes());
+        assert_eq!(&second[18..20], &SYN_REPORT.to_ne_bytes());
     }
 }

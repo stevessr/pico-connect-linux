@@ -744,6 +744,12 @@ impl PeerSession {
         }
     }
 
+    fn is_legacy_10_6_6(&self) -> bool {
+        self.cfg
+            .reported_app_version(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()))
+            == "10.6.6"
+    }
+
     /// Run the session event loop until the peer disconnects.
     /// If `initiate_handshake` is true (e.g. outbound TCP connection), proactively sends
     /// `ConnectPeerServiceReq` on channel 0.
@@ -777,7 +783,11 @@ impl PeerSession {
         let mut transport_resync_rx = self.sender.subscribe_resync();
 
         loop {
+            // Interactive input must not wait behind internal housekeeping.
+            // Biased order serves stop/resync, PC->HMD PCH input, then inbound
+            // HMD packets (motion/controller) before haptics and periodic timers.
             tokio::select! {
+                biased;
                 stop_res = async {
                     if let Some(rx) = stop_rx.as_mut() {
                         rx.changed().await
@@ -816,6 +826,27 @@ impl PeerSession {
                         }
                         Err(_) => {
                             transport_resync_rx = None;
+                        }
+                    }
+                }
+                pinp = async {
+                    if let Some(rx) = pch_input_rx.as_mut() {
+                        rx.recv().await
+                    } else {
+                        std::future::pending::<Result<InputDeviceEvent, broadcast::error::RecvError>>().await
+                    }
+                } => {
+                    match pinp {
+                        Ok(ev) => {
+                            if self.app_connected && self.pch_requested_by_pc {
+                                let _ = self.send_switch_notify(event_types::INPUT_DEVICE_EVENT, &ev).await;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            trace!(skipped = n, "PCH input broadcast lagged");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            pch_input_rx = None;
                         }
                     }
                 }
@@ -874,27 +905,6 @@ impl PeerSession {
                         }
                     }
                 }
-                pinp = async {
-                    if let Some(rx) = pch_input_rx.as_mut() {
-                        rx.recv().await
-                    } else {
-                        std::future::pending::<Result<InputDeviceEvent, broadcast::error::RecvError>>().await
-                    }
-                } => {
-                    match pinp {
-                        Ok(ev) => {
-                            if self.app_connected && self.pch_requested_by_pc {
-                                let _ = self.send_switch_notify(event_types::INPUT_DEVICE_EVENT, &ev).await;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(n)) => {
-                            trace!(skipped = n, "PCH input broadcast lagged");
-                        }
-                        Err(broadcast::error::RecvError::Closed) => {
-                            pch_input_rx = None;
-                        }
-                    }
-                }
                 _ = usb_retry_tick.tick(), if initiate_handshake && !self.peer_connected && self.sender.is_usb() => {
                     debug!(peer = %self.sender.peer_addr(), "retrying ConnectPeerServiceReq on USB CSP link");
                     if self.send_connect_peer_service_req().await.is_err() {
@@ -920,7 +930,7 @@ impl PeerSession {
                     }
                 }
                 _ = clocksync_tick.tick() => {
-                    if self.peer_connected {
+                    if self.peer_connected && !self.is_legacy_10_6_6() {
                         let req = ClockSyncReq {
                             sequence: clock_seq,
                             t1_us: now_us(),
@@ -1194,24 +1204,26 @@ impl PeerSession {
                 };
                 self.send_switch_notify(event_types::UPDATE_DISPLAY_LAYOUT, &ev)
                     .await?;
-                for d in &displays {
-                    let (w, h) = d
-                        .current_resolution
-                        .as_ref()
-                        .map(|r| (r.width, r.height))
-                        .unwrap_or((1920.0, 1080.0));
-                    let map_ev = PchWindowMapEvent {
-                        container_id: d.display_id.clone(),
-                        display_id: d.display_id.clone(),
-                        delete: false,
-                        desktop_origin_x: d.origin_x,
-                        desktop_origin_y: d.origin_y,
-                        desktop_width: w,
-                        desktop_height: h,
-                    };
-                    let _ = self
-                        .send_switch_notify(event_types::PCH_WINDOW_MAP, &map_ev)
-                        .await;
+                if !self.is_legacy_10_6_6() {
+                    for d in &displays {
+                        let (w, h) = d
+                            .current_resolution
+                            .as_ref()
+                            .map(|r| (r.width, r.height))
+                            .unwrap_or((1920.0, 1080.0));
+                        let map_ev = PchWindowMapEvent {
+                            container_id: d.display_id.clone(),
+                            display_id: d.display_id.clone(),
+                            delete: false,
+                            desktop_origin_x: d.origin_x,
+                            desktop_origin_y: d.origin_y,
+                            desktop_width: w,
+                            desktop_height: h,
+                        };
+                        let _ = self
+                            .send_switch_notify(event_types::PCH_WINDOW_MAP, &map_ev)
+                            .await;
+                    }
                 }
                 info!(count = displays.len(), "pushed display layout + PCHWindowMapEvent");
             }
@@ -1987,24 +1999,26 @@ impl PeerSession {
                 )
                 .await?;
                 // Also register each display's desktop bounds for PCH edge-crossing mouse sharing
-                for d in &self.displays.clone() {
-                    let (w, h) = d
-                        .current_resolution
-                        .as_ref()
-                        .map(|r| (r.width, r.height))
-                        .unwrap_or((1920.0, 1080.0));
-                    let map_ev = PchWindowMapEvent {
-                        container_id: d.display_id.clone(),
-                        display_id: d.display_id.clone(),
-                        delete: false,
-                        desktop_origin_x: d.origin_x,
-                        desktop_origin_y: d.origin_y,
-                        desktop_width: w,
-                        desktop_height: h,
-                    };
-                    let _ = self
-                        .send_switch_notify(event_types::PCH_WINDOW_MAP, &map_ev)
-                        .await;
+                if !self.is_legacy_10_6_6() {
+                    for d in &self.displays.clone() {
+                        let (w, h) = d
+                            .current_resolution
+                            .as_ref()
+                            .map(|r| (r.width, r.height))
+                            .unwrap_or((1920.0, 1080.0));
+                        let map_ev = PchWindowMapEvent {
+                            container_id: d.display_id.clone(),
+                            display_id: d.display_id.clone(),
+                            delete: false,
+                            desktop_origin_x: d.origin_x,
+                            desktop_origin_y: d.origin_y,
+                            desktop_width: w,
+                            desktop_height: h,
+                        };
+                        let _ = self
+                            .send_switch_notify(event_types::PCH_WINDOW_MAP, &map_ev)
+                            .await;
+                    }
                 }
             }
             event_types::STOP_DISPLAY_DETECT_REQ => {
@@ -2075,9 +2089,11 @@ impl PeerSession {
                             &self.status,
                             format!("Created virtual display: {}", vdisp.display_name),
                         );
-                        let _ = self
-                            .send_switch_notify(event_types::PCH_WINDOW_MAP, &map_ev)
-                            .await;
+                        if !self.is_legacy_10_6_6() {
+                            let _ = self
+                                .send_switch_notify(event_types::PCH_WINDOW_MAP, &map_ev)
+                                .await;
+                        }
                         AddVirtualDisplayResponse {
                             request_id: req.request_id,
                             result: ok_result(),
@@ -3174,7 +3190,9 @@ impl PeerSession {
                 display_id: p.display_id.clone(),
                 stream_id,
                 vch,
-                tx_ch: Arc::new(AtomicU8::new(vch)),
+                // Wait for HMD SetStreamingSessionParamResponse to bind remote_ch (prevents
+                // spraying video onto colliding local channel IDs like 2/6/7 before ACK).
+                tx_ch: Arc::new(AtomicU8::new(0)),
                 kf_tx,
                 enc_cfg,
                 kf_rx,
@@ -3832,7 +3850,8 @@ impl PeerSession {
 
     fn activate_pending_audio(&mut self, pending: PendingAudioStreams) {
         let (stop_tx, stop_rx) = watch::channel(false);
-        let spk_tx_ch = Arc::new(AtomicU8::new(pending.spk_ch));
+        // Wait for SetStreamingSessionParamResponse to assign HMD's remote RX channel.
+        let spk_tx_ch = Arc::new(AtomicU8::new(0));
         if let Some(spk_stream) = pending.streams.first() {
             self.audio_tx_channels
                 .insert(spk_stream.stream_id.clone(), Arc::clone(&spk_tx_ch));
