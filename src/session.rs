@@ -295,12 +295,6 @@ impl ServerConfig {
         })
     }
 
-    /// ASW setting for the connected headset: the user's choice, forced on for headsets that
-    /// need it (see `asw_enabled_for`).
-    fn asw_enabled_for(&self, hmd_name: Option<&str>) -> bool {
-        asw_enabled_for(self.asw_enabled, self.reported_app_version(hmd_name))
-    }
-
     fn media_package(&self, peer_name: Option<&str>) -> VideoPacketFormat {
         let legacy_dynamic = self.reported_app_version(peer_name) == "10.6.6";
         let kind = self.package_type.unwrap_or_else(|| {
@@ -367,11 +361,7 @@ impl ServerConfig {
     /// Exact official PICO Connect v20.6.7 wire `config_json_string` schema (`game`, `desktop`,
     /// `connect`, `audio`), verified directly from `InitializePICOConnectInfoEvent` in official
     /// `PICOConnect-v20.6.7.8` Electron `app.asar` (`lp(e)` / `up(e)` / `pp(e)`).
-    ///
-    /// `hmd_name` is the connected headset's model name (`None` when not known yet). It selects
-    /// headset-specific behaviour such as enabling ASW on models that need it.
-    pub fn default_config_json(&self, hmd_name: Option<&str>) -> String {
-        let asw = self.asw_enabled_for(hmd_name);
+    pub fn default_config_json(&self) -> String {
         let codec_str = match self.codec {
             VideoCodecType::KH265 => "hevc",
             VideoCodecType::KAv1 => "av1",
@@ -429,10 +419,7 @@ impl ServerConfig {
                 "colorMode": effective_color,
                 "gamma": effective_gamma,
                 "frameBuffer": self.frame_buffer,
-                // ASW is required on headsets without ET-AADT support: the headset only
-                // re-projects streamed frames for head motion on its ASW path, so without it the
-                // picture tears away from the world whenever the head turns.
-                "asw": asw && !self.dpvr_mode,
+                "asw": self.asw_enabled && !self.dpvr_mode,
                 "superResolution": self.super_resolution,
                 "dpMode": self.effective_dp_mode(),
                 "faceTrackingMode": ft_mode,
@@ -770,14 +757,6 @@ impl PeerSession {
     /// foveated transport for streamed video, so the warp is never inverted and the picture
     /// comes out stretched. Its 10.6.6 firmware is identified the same way as
     /// `is_legacy_10_6_6`.
-    /// Whether ASW is in effect for the connected headset (user choice, or forced on for
-    /// headsets without ET-AADT support). Drives the encode frame rate and the flags sent to
-    /// the headset so every side agrees on half-rate streaming.
-    fn asw_in_effect(&self) -> bool {
-        self.cfg
-            .asw_enabled_for(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()))
-    }
-
     fn hmd_lacks_foveated_warp(&self) -> bool {
         headset_lacks_foveated_warp(
             self.cfg
@@ -1948,7 +1927,7 @@ impl PeerSession {
                     connection_type: self.connection_type() as i32,
                     state_type: PicoConnectStateType::KPicoConnectStateIdle as i32,
                     app_info: Some(self.cfg.app_info(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()))),
-                    config_json_string: self.cfg.default_config_json(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())),
+                    config_json_string: self.cfg.default_config_json(),
                 };
                 self.reply_event(
                     reply_req_id,
@@ -2332,7 +2311,7 @@ impl PeerSession {
                         request_id: Uuid::new_v4().to_string().into_bytes(),
                         content_type: next_content_type,
                         session_param: Some(session_param),
-                        config_json: self.cfg.default_config_json(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())).into_bytes(),
+                        config_json: self.cfg.default_config_json().into_bytes(),
                         audio_config: Vec::new(),
                     };
                     if let Err(e) = self
@@ -2578,7 +2557,7 @@ impl PeerSession {
                     height: self.vr_driver_height as i32,
                     frame_rate: self.vr_driver_fps as i32,
                     half_frame_rate_flag: !self.cfg.dpvr_mode
-                        && (self.asw_in_effect() || req.half_frame_rate_flag),
+                        && (self.cfg.asw_enabled || req.half_frame_rate_flag),
                 };
                 self.reply_event(
                     reply_req_id,
@@ -2648,7 +2627,7 @@ impl PeerSession {
                             },
                         )
                         .await;
-                    if self.asw_in_effect() && !self.cfg.dpvr_mode {
+                    if self.cfg.asw_enabled && !self.cfg.dpvr_mode {
                         let _ = self
                             .send_switch_notify(
                                 event_types::CHANGE_HALF_FRAME_RATE_FLAG,
@@ -2689,7 +2668,7 @@ impl PeerSession {
                         request_id: Uuid::new_v4().to_string().into_bytes(),
                         content_type: StreamingContentType::KStreamingContentUndef as i32,
                         session_param: Some(session_param),
-                        config_json: self.cfg.default_config_json(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())).into_bytes(),
+                        config_json: self.cfg.default_config_json().into_bytes(),
                         audio_config: Vec::new(),
                     };
                     let _ = self
@@ -3338,7 +3317,7 @@ impl PeerSession {
             request_id: Uuid::new_v4().to_string().into_bytes(),
             content_type: StreamingContentType::KStreamingContentDesktop as i32,
             session_param: Some(session_param),
-            config_json: self.cfg.default_config_json(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())).into_bytes(),
+            config_json: self.cfg.default_config_json().into_bytes(),
             audio_config: Vec::new(),
         };
         if let Err(e) = self
@@ -3752,7 +3731,7 @@ impl PeerSession {
                 request_id: Uuid::new_v4().to_string().into_bytes(),
                 content_type: content_type as i32,
                 session_param: Some(session_param),
-                config_json: self.cfg.default_config_json(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())).into_bytes(),
+                config_json: self.cfg.default_config_json().into_bytes(),
                 audio_config: Vec::new(),
             };
             if let Err(e) = self
@@ -3812,9 +3791,7 @@ impl PeerSession {
             .vr_bitrate_kbps
             .min(self.cfg.max_vr_bitrate_kbps());
         let per_eye_bitrate = (clamped_vr_bitrate / 2).max(5_000);
-        // Half-rate encode whenever ASW is in effect (the headset extrapolates the frames in
-        // between), including when it is forced on for the connected headset model.
-        let encode_fps = if self.asw_in_effect() {
+        let encode_fps = if self.cfg.asw_enabled {
             (self.vr_driver_fps / 2).max(36)
         } else {
             self.vr_driver_fps
@@ -4005,7 +3982,7 @@ impl PeerSession {
             request_id: Uuid::new_v4().to_string().into_bytes(),
             content_type: content_type as i32,
             session_param: Some(session_param),
-            config_json: self.cfg.default_config_json(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())).into_bytes(),
+            config_json: self.cfg.default_config_json().into_bytes(),
             audio_config: Vec::new(),
         };
         if let Err(e) = self
@@ -4304,15 +4281,6 @@ mod headset_version_tests {
 }
 
 
-/// Whether ASW (half-rate encode + headset frame extrapolation) should be used for this headset.
-///
-/// Enabled when the user asked for it, and forced on for headsets that cannot expand the
-/// ET-AADT foveated warp (PICO 4 Ultra): their streams are sent as plain frames, and the
-/// headset only re-projects plain frames for head motion on the ASW path.
-fn asw_enabled_for(user_enabled: bool, reported_app_version: &str) -> bool {
-    user_enabled || headset_lacks_foveated_warp(reported_app_version)
-}
-
 /// Whether a headset reporting the given PICO Connect app version can expand the ET-AADT
 /// foveated warp when displaying a stream. `10.6.6` is the PICO 4 Ultra firmware, which
 /// has no eye-tracked foveated transport for streamed video.
@@ -4334,43 +4302,6 @@ mod foveated_warp_tests {
         assert!(!headset_lacks_foveated_warp(crate::session::DEFAULT_APP_VERSION));
         assert!(!headset_lacks_foveated_warp(""));
         assert!(!headset_lacks_foveated_warp("10.4.5"));
-    }
-
-    #[test]
-    fn asw_is_forced_on_only_for_headsets_without_foveated_warp() {
-        use super::asw_enabled_for;
-        // PICO 4 Ultra: on regardless of the user's choice (it re-projects head motion
-        // only on the ASW path).
-        assert!(asw_enabled_for(false, "10.6.6"));
-        assert!(asw_enabled_for(true, "10.6.6"));
-        // Every other headset follows the user's choice.
-        assert!(!asw_enabled_for(false, crate::session::DEFAULT_APP_VERSION));
-        assert!(asw_enabled_for(true, crate::session::DEFAULT_APP_VERSION));
-        assert!(!asw_enabled_for(false, ""));
-    }
-
-    #[test]
-    fn config_json_enables_asw_for_pico_4_ultra_and_follows_the_user_elsewhere() {
-        use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
-        let mut cfg = crate::session::ServerConfig {
-            codec: VideoCodecType::KH265,
-            ..Default::default()
-        };
-        let asw_of = |cfg: &crate::session::ServerConfig, hmd: Option<&str>| {
-            let json: serde_json::Value =
-                serde_json::from_str(&cfg.default_config_json(hmd)).unwrap();
-            json["game"]["asw"].as_bool().unwrap()
-        };
-        // ASW off by user: forced on for PICO 4 Ultra, stays off for other / unknown headsets.
-        cfg.asw_enabled = false;
-        assert!(asw_of(&cfg, Some("PICO 4 Ultra")));
-        assert!(!asw_of(&cfg, Some("PICO 4")));
-        assert!(!asw_of(&cfg, None));
-        // ASW on by user: on everywhere, and DP-VR still overrides it off.
-        cfg.asw_enabled = true;
-        assert!(asw_of(&cfg, Some("PICO 4")));
-        cfg.dpvr_mode = true;
-        assert!(!asw_of(&cfg, Some("PICO 4 Ultra")));
     }
 }
 
