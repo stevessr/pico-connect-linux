@@ -2,6 +2,17 @@
 
 [English](README.md) | **简体中文**
 
+在 Linux 电脑上使用 PICO 头显：PICO 互联电脑端的开源、非官方替代品。
+主要面向 **PICO Space Pro** 开发和测试，其他使用 PICO 互联的头显一般也能用。
+
+- 把 Linux 桌面串流到头显，支持额外的虚拟屏幕和键鼠跨屏
+- 玩 SteamVR 游戏，手柄、裸手追踪都可以
+- 给 VRChat 用的面捕和眼追（内置，不用另装软件）
+- **DP-VR**：通过 DP 线传输不压缩、低延迟的画面（PICO Space Pro）
+- 中英双语控制面板，另有命令行服务端
+
+不需要登录 PICO 账号，所有数据都只在本地局域网内传输。
+
 ## 功能状态
 
 | 连接模式 | 功能 | 状态 |
@@ -15,138 +26,83 @@
 | **USB** | USB 模式相关功能 | ⚠️ 不稳定（不推荐使用） |
 | **DP-VR** | DP 传输画面 + WiFi 控制（`5176×2804@90Hz`） | ✅ 正常 |
 
-**主要面向 PICO Space Pro 进行 Linux（NixOS 友好）原生适配**的 **PICO Connect（PICO 互联）v20.6.7.8** 开源协议服务端（同时兼容其他支持 PICO 互联协议的 PICO 头显）。提供完整串流服务端协议、**DisplayPort 1.4 + DSC 无损 DP-VR 直连模式**（经 Wayland DRM 租用 + 原子 KMS 直出 `5176×2804@90Hz`）、SteamVR Linux 原生 Direct-Mode 采集驱动（支持动态 6xxx+ 超采样）、手柄 ↔ 31 骨骼裸手追踪无缝切换、内置 **VRCFaceTracking (VRCFT)** Unified Expressions v2 引擎、Wayland/KDE 边缘跨屏键鼠联动与原生虚拟显示器，以及中英双语 `eframe`/`egui` 图形控制面板。
+更多说明：[桌面串流、输入与音频](docs/DESKTOP_ZH.md) · [DP-VR 开启方法、画质档位与使用技巧](docs/DPVR_ZH.md)。
 
-基于对官方 `PICOConnect-v20.6.7.8` 桌面端的协议与 Shader 逆向分析还原，完整覆盖以下能力：
+## 系统支持
 
-- **传输层与多路复用**：TCP + 纯 Rust（`nusb`）USB Bulk（覆盖全部 30 组 PICO VID/PID）、10 字节帧头（`[0x4A, 0xA4]` + CRC16）、控制/视频优先级队列、Linux DSCP AF41 QoS（`IP_TOS`/`SO_PRIORITY`）与 TCP KeepAlive、`TCP_INFO` 拥塞感知 + 陈旧视频队列清理（`DropQueuedMediaData`）与关键帧重同步，以及 17 字节 `PRC1` 5 秒断线透明重连
-- **局域网发现**：UDP 广播（`61375` / `61537` / `61735`，密钥 `PicoStreamingServiceDiscoveryBroadcast000`）+ mDNS（`_picoxrss2._tcp.local.`）
-- **完整 RPC 协议栈**：全部 26 个 `.proto` 编译生成，完整处理 Channel 0（`StreamingServer`）、Switch 通道（`PICOConnect` / `EventServer`）、KeepAlive 与 NTP 风格 `ClockSync`
-- **DP-VR 无损直连模式（DisplayPort 1.4 + DSC）** *（已在 PICO Space Pro + RTX 4090 实机验证：画面走 DP，控制/追踪/音频走 WiFi）*：
-  - 零视频编码通道（`video_streams = []`，锁定 90 Hz，自动关闭 ASW）；WiFi 承载 6DoF/眼追/手追/面捕与双向音频（<10 Mbps），画面走 DP 1.4 HBR3 + DSC。服务端请加 `--no-usb`（头显切换 DP 链路时 USB 模式不稳定）
-  - 零外部依赖的 Wayland `wp_drm_lease_v1` + 在租用接口上直接做原子 KMS 输出（DRM dumb buffer；`VK_KHR_display` 仅保留为调试回退）；通过 EDID 自动识别 PICO 厂商 ID（`PIR` / `0x3241`）。**KDE Plasma 需要打项目自带的 KWin 补丁**才能租用 PICO 的 DP 输出，见 [`patches/kwin/`](patches/kwin/README.md)。开启方法、清晰度档位与调试开关见 [`docs/DPVR_ZH.md`](docs/DPVR_ZH.md)
-  - 完整复刻官方 3 档 DP 清晰度：**Mode 1** `2800×2588`（1:1 线性）、**Mode 2** `4200×3882`（固定注视点 AADT）、**Mode 3** `5600×5176`（眼追动态 ET-AADT），内置 4 档单眼旋转校准与 Linear→sRGB OETF 转换
-  - 逐比特复刻 **4 行 457-bit/眼 帧内元数据 Shader**（`0xAA` 同步头 + `frame_index / fov[4] / orientation[4] / position[3] / gaze[2]` + 奇校验），精准绘制于 `5176×2804` 第 `0` 行与第 `2803` 行
-- **画质与串流参数对齐（v20.6.7.8）**：
-  - 编码格式：**H.264 / AVC**（最高 **1000 Mbps**，自动 4096 编码上限保护）、**H.265 / HEVC**（最高 **600 Mbps**，支持 **10-bit**）、**AV1**（最高 **600 Mbps**）
-  - 编码后端：NVIDIA **NVENC**、**VA-API** 及硬件失败自动回退 CPU 软编（`libx264` / `libx265` / `libsvtav1`）
-  - 官方 8 档 VR 单眼分辨率预设（`Smooth 1728²` → `Legend+ 5184²`，另含 `DP Max 5600×5176` 与最高 `8192×8192` 自定义），支持热生效 **SSW / ASW 补帧**、**超分辨率**、**锐化**、**Gamma**、**色彩模式**、**动态码率**、**帧缓冲** 与 **头显性能面板**
-- **桌面串流、KDE 原生虚拟屏与 Wayland 键鼠跨屏联动 (PCH)**：
-  - 多屏检测与 **双向** 显示器坐标同步（KDE Wayland `kscreen-doctor` / X11 `xrandr`）
-  - KDE Plasma 6 Wayland **原生虚拟显示器**：基于 `org.freedesktop.portal.ScreenCast`（`SourceType::Virtual`），零虚拟显卡模块直通 PipeWire → NVENC/VA-API 统一编码管线
-  - Wayland/KDE **边缘跨屏键鼠联动 (PCH)**：基于 `org.freedesktop.portal.InputCapture` v2 + `reis`（EIS），物理鼠标滑出所选桌面边缘即无缝切入头显并转发完整键鼠输入（滑回边缘或按 `Ctrl+Alt+Esc` 返回桌面）
-  - `/dev/uinput` 虚拟输入注入 + PipeWire 48kHz 双向音频（头显麦克风独立输出至虚拟 `PICO_Headset_Mic` Null Sink，杜绝声学回环）
-- **SteamVR Linux 原生 Direct-Mode 采集驱动**（`steamvr-driver/driver_pico_linux.so`）：
-  - 采用 OpenVR 2.x Linux Direct-Mode API（`IVRDriverDirectModeComponent_009` + `IVRIPCResourceManagerClient_003` + `VK_KHR_external_memory_fd` + `VkMemoryDedicatedAllocateInfo`），支持动态单眼渲染分辨率、256 MiB 共享内存 + GPU `vkCmdBlitImage` 缩放（完整兼容 6xxx+ SteamVR 超采样）、HDR（`R16G16B16A16_SFLOAT`）、UV 裁剪/翻转与单图 SBS
-  - 无需注入全局 Vulkan Implicit Layer，兼容 NixOS Steam `bwrap` / `uu-netns` 沙箱与 NVIDIA RTX 显卡（同时保留 `libpico_vulkan_layer.so` 作为可选兼容层）
-  - 实时向 `vrserver` 推送头显 + 左右手柄 6DoF 位姿、输入、FOV/IPD/刷新率，并回传手柄震动（`ControllerVibrationEvent`）
-  - **完整手部追踪透传与手柄无缝切换（PICO Space Pro 开箱即用）**：实时解码 26 个 OpenXR 手部关节（`HandJointLocationsEvent`）并转换为 SteamVR **31 骨骼手势输入**（`/input/skeleton/left` & `/input/skeleton/right`，对齐 Valve `vr_glove_*_model_slim.glb` 骨骼轴向）；支持手柄位姿超时自动失效，放下手柄自动切裸手、拿起手柄瞬间切回手柄（瞄准射线 6DoF 位姿、食指捏合 → Trigger、握拳/中指捏合 → Grip、无名指捏合 → A/X、小指捏合 → 菜单/SteamVR 仪表盘）
-- **内置 VRCFaceTracking (VRCFT) + 眼动追踪**：
-  - 完整控制头显面捕模式（Mode 1=52 红外 / Mode 2=20 唇动 / Mode 3=72 混合 / Mode 4=Viseme）、眼追（含 2D 注视点）与裸手追踪
-  - **内置 VRCFT 直出模式（默认）**：无需额外安装 VRCFaceTracking，直接输出完整 **Unified Expressions v2**（`/avatar/parameters/FT/v2/...`）+ VRChat 原生眼追（`/tracking/eye/...`）+ **OSCQuery HTTP/mDNS**（`_oscjson._tcp.local.`）自动发现
-  - 同时兼容 **外部 VRCFT PICO UDP 桥接**（`127.0.0.1:29763`）与 **双发模式**
-- **双语图形控制面板（`pico-connect-gui`）**：深色卡片式 `eframe`/`egui` 控制面板，侧边栏一键切换 **中文 / English**，全项目运行日志均为英文
+| | 支持情况 |
+| :--- | :--- |
+| **桌面环境** | KDE Plasma 6（Wayland）：主要支持，功能最全 · niri · X11（基础功能） |
+| **显卡 / 视频编码** | NVIDIA（NVENC）· AMD / Intel（VA-API）· 无硬件编码时用 CPU |
+| **VR** | Linux 版 SteamVR |
+| **DP-VR** | PICO Space Pro + 支持 DisplayPort 1.4（DSC）的显卡 + 打了项目自带 KWin 补丁的 KDE Plasma 6；已在 RTX 4090 上测试 |
+| **音频** | PipeWire |
+| **发行版** | NixOS（提供 flake 和模块）；其他发行版从源码编译 |
 
----
+## 安装
 
-## 是否需要登录 PICO 账号？
+### NixOS（推荐）
 
-**不需要！**
+添加 flake 并启用模块：
 
-局域网与 USB 连接握手流程（`ConnectPeerService` → `ApplyConnectPermissionRequest` → `ConnectToExternalDeviceRequest`）完全在本地完成，不依赖云端鉴权 Token。
+```nix
+# flake.nix
+inputs.pico-connect-linux.url = "github:xkeyC/pico-connect-linux";
 
-> **注意**：请确保头显端 PICO 互联设置中未开启「**仅允许同一账号连接 / Private Access**」，保持默认关闭即可免登录直连 Linux 主机。
-
----
-
-## 快速开始 (NixOS / Linux)
-
-### 1. 编译 SteamVR Linux Direct-Mode 驱动
-
-```bash
-cd ~/Projects/pico-connect-linux
-nix-shell -p gcc openvr vulkan-headers --run "./steamvr-driver/build.sh"
+# configuration.nix（需要把 `inputs` 传给模块）
+imports = [ inputs.pico-connect-linux.nixosModules.default ];
+programs.pico-connect-linux = {
+  enable = true;      # 程序、控制面板、SteamVR 驱动、防火墙端口、设备权限
+  patchKWin = true;   # 仅在 KDE Plasma 上使用 DP-VR 时需要
+};
 ```
 
-编译产物位于：
-- `steamvr-driver/build/driver_pico_linux.so`（主驱动，内置 OpenVR Direct-Mode 采集 API）
-- `steamvr-driver/build/libpico_vulkan_layer.so`（可选旧版兼容 Vulkan Layer）
+### 其他发行版（源码编译）
 
-niri 下，头显点击和拖动会通过 `zwlr_virtual_pointer_v1` 按所选屏幕的逻辑坐标定位。默认仅悬停手柄射线不会移动宿主鼠标；若希望光标跟随射线，可设置 `PICO_POINTER_HOVER=1`。
+1. 安装编译依赖：Rust（stable）、`protobuf`（protoc）、`gcc`、`pkg-config`、OpenVR 和 Vulkan 头文件、
+   FFmpeg、PipeWire、GStreamer（base/good/bad 插件）、Wayland / X11 / xkbcommon 开发包。
+2. 编译程序和 SteamVR 驱动：
 
-头显虚拟键盘的按键会完整映射为 Linux 按键，无论电脑声明的是 Windows（虚拟键码）还是 macOS（Carbon 键码）。手柄射线快速点按为左键，拖动为左键拖拽；按住射线不动 450 ms 后松开即为**右键**，可用 `PICO_LONG_PRESS_MS=600` 调整长按时长。桌面模式下手柄摇杆可滚动当前窗口，设置 `PICO_JOYSTICK_SCROLL=0` 关闭或 `PICO_JOYSTICK_SCROLL_SPEED=1.5` 调节速度。
+   ```bash
+   git clone https://github.com/xkeyC/pico-connect-linux.git
+   cd pico-connect-linux
+   cargo build --release
+   ./steamvr-driver/build.sh
+   ```
+3. 允许访问输入设备和头显的 USB 设备（添加 udev 规则后重新登录）：
 
-对于 niri 物理屏幕，`Auto` 模式优先尝试 Wayland screencopy（`wf-recorder`）配合 DMA-BUF → VA-API 直编（可设 `PICO_VAAPI_LOW_POWER=0` 关闭 Intel `low_power=1`），不支持时依次回退到 SHM/NVENC、raw NUT → FFmpeg 或 PipeWire。若 `/tmp` 位于磁盘上，建议安装 `bubblewrap` 为采集进程隔离私有 tmpfs，避免共享帧缓冲写盘拖慢合成器。
+   ```text
+   KERNEL=="uinput", MODE="0660", TAG+="uaccess"
+   SUBSYSTEM=="usb", ATTR{idVendor}=="2d40", MODE="0660", TAG+="uaccess"
+   ```
+   并加载 `uinput` 内核模块。
+4. 防火墙放行：TCP `56137`，UDP `5353`、`61375`、`61537`、`61735`。
+5. 在 KDE Plasma 上使用 DP-VR，需要用 [patches/kwin](patches/kwin/README.md) 的补丁重新编译 KWin。
 
-### 2. 启动图形控制面板 (`pico-connect-gui`)
+### 第一次使用
 
-```bash
-nix develop -c cargo run --release --bin pico-connect-gui
-```
+1. 打开控制面板：`pico-connect-gui`（或 `./target/release/pico-connect-gui`）。
+2. 在 **SteamVR 与日志** 页点 **安装并注册 SteamVR 驱动**（只需一次）。
+3. 在头显里打开 PICO 互联，选择你的电脑，开始桌面或 SteamVR 串流。
+   请保持「**仅允许同一账号连接 / Private Access**」为关闭状态，这样头显不登录也能找到电脑。
 
-在控制面板的「**SteamVR 与日志**」页面点击 **「安装并注册 SteamVR 驱动 (Direct Mode 推荐)」**：
-- 自动安装至 `~/.local/share/pico-connect-linux/driver/`
-- 安全更新 `~/.config/openvr/openvrpaths.vrpath`（**完整保留现有外部驱动，并自动备份为 `.pico-backup`**）
-- 在头显端打开「PICO 互联」，选择 Linux 主机即可进入桌面或 SteamVR 串流
+习惯用命令行：`pico-connect-linux --install-steamvr` 注册驱动，`pico-connect-linux` 启动服务端
+（`pico-connect-linux --help` 查看全部选项）。DP-VR 见 [docs/DPVR_ZH.md](docs/DPVR_ZH.md)。
 
-### 3. 或使用命令行服务端 (`pico-connect-linux`)
-
-```bash
-# 一键安装并注册 SteamVR Direct-Mode 驱动
-./target/release/pico-connect-linux --install-steamvr
-
-# 启动串流服务端（默认自动开启面捕 Mode 3 + 眼追 + 内置 VRCFT OSC 127.0.0.1:9000）
-./target/release/pico-connect-linux \
-  --name "My-NixOS-PC" \
-  --codec h265 \
-  --encoder nvenc \
-  --vr-width 2592 --vr-height 2592 --vr-fps 90 --vr-bitrate 150000
-
-# 或启动无损 DP-VR 直连模式（DP 1.4+DSC 直出 5176×2804@90Hz，控制走 WiFi；KDE 需打 patches/kwin/ 补丁）
-./target/release/pico-connect-linux --dpvr --dpvr-clarity 3 --dpvr-rotation 0 --no-usb
-
-# 取消注册 SteamVR 驱动
-./target/release/pico-connect-linux --unregister-steamvr
-```
-
-### 4. 运行测试
+## 开发与贡献
 
 ```bash
+nix develop                 # 或者自行安装上面列出的依赖
+cargo build --release
+./steamvr-driver/build.sh   # SteamVR 驱动（C++）
 cargo test
 ```
 
----
-
-## 项目结构
-
-```text
-pico-connect-linux/
-├── flake.nix                         # Nix 开发环境（Rust, protoc, gcc, openvr, vulkan, Wayland/X11, CJK 字体）
-├── proto/                            # 26 个协议 .proto 定义（PICO Connect v20.6.7.8）
-├── patches/kwin/                     # KWin 补丁：允许租用 PICO 的 DP 输出（KDE 上 DP-VR 必需）
-├── steamvr-driver/
-│   ├── driver_pico_linux.cpp         # OpenVR 驱动 + Linux Direct Mode (IVRDriverDirectModeComponent_009)
-│   ├── dp_direct_output.h            # Wayland wp_drm_lease_v1 客户端 + DP-VR 渲染/输出管线
-│   ├── dp_kms.h                      # 在租用接口上做原子 KMS（设模式、翻页、dumb buffer）
-│   ├── dp_shaders_spv.h              # 编译后的 SPIR-V 着色器（AADT/ET-AADT 打包 + 457-bit 帧内元数据）
-│   ├── shaders/                      # GLSL 源码（dp_fullscreen.vert, dp_pack.frag, dp_metadata.frag）
-│   ├── vk_capture_layer.cpp          # 可选旧版 Vulkan Implicit Layer 回退采集器
-│   └── build.sh                      # 驱动一键编译脚本
-├── src/
-│   ├── bin/gui.rs                    # pico-connect-gui（中英双语 eframe/egui 控制面板）
-│   ├── main.rs                       # pico-connect-linux CLI
-│   ├── runtime.rs                    # CLI/GUI 共享运行时控制器
-│   ├── session.rs                    # 完整协议状态机（桌面/VR/面捕/眼追/PCH/震动）
-│   ├── transport/                    # TCP & USB Bulk 多路复用传输层
-│   ├── discovery/                    # UDP 广播 & mDNS 发现
-│   ├── rpc/                          # RPC 线缆编解码
-│   ├── media/                        # Dynamic/DynamicExtension 封装、NVENC/VA-API/软编、PipeWire 音频
-│   ├── desktop/                      # 屏幕检测同步、PipeWire/X11 采集、虚拟屏、Wayland PCH、uinput
-│   └── vr/                           # SteamVR Bridge、SHM 立体帧读取、内置 VRCFT UE v2 + OSCQuery
-└── tests/protocol_e2e.rs             # 全链路端到端协议测试
-```
-
----
+- `src/`：服务端和控制面板（Rust）；`steamvr-driver/`：SteamVR 驱动（C++/Vulkan）；
+  `proto/`：协议定义；`docs/`：功能文档；`patches/`：合成器补丁。
+- 与桌面环境相关的代码都放在几个小接口后面（`src/desktop/backend.rs`、`src/desktop/pointer.rs`），
+  要支持新的桌面环境，实现这些接口即可。
+- 欢迎提 Issue 和 PR。任何改动都不能破坏已有功能和已支持的环境；请尽量补充测试，运行日志保持英文。
 
 ## 开源协议与免责声明
 
