@@ -31,7 +31,7 @@ use reis::event::{DeviceCapability, EiEvent};
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
 
-use crate::desktop::display::detect_kscreen_logical_rects;
+use crate::desktop::display::detect_logical_rects;
 use crate::proto::ps_rpc::Vector;
 use crate::proto::ps_rpc::pico_connect::{InputDeviceEvent, InputDeviceType};
 use crate::runtime::{RuntimeState, TrackingControlCmd, push_runtime_log};
@@ -512,7 +512,7 @@ async fn run_input_capture_loop(
                     _ => 0.5,
                 };
                 if let Some((cx, cy)) = act.cursor_position() {
-                    let logical_rects = detect_kscreen_logical_rects();
+                    let logical_rects = detect_logical_rects();
                     let displays = status
                         .read()
                         .map(|s| s.displays.clone())

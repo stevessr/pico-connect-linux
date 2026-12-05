@@ -27,8 +27,7 @@ use uuid::Uuid;
 
 use crate::desktop::capture::spawn_desktop_video_streamer;
 use crate::desktop::display::{
-    apply_os_display_layout, detect_displays, detect_kscreen_logical_rects,
-    set_pico_hmd_outputs_enabled,
+    apply_os_display_layout, detect_displays, detect_logical_rects, set_pico_hmd_outputs_enabled,
 };
 use crate::desktop::input::VirtualInputDevice;
 use crate::desktop::virtual_display::VirtualDisplayManager;
@@ -49,7 +48,7 @@ use crate::proto::ps_rpc::pico_connect::{
     DisconnectFromPeerDeviceRequest, DisconnectFromPeerDeviceResponse, DisplayInfo, DisplayType,
     DisplayStreamingParam, DynamicCommandEvent, GetSteamVrStateRequest,
     GetSteamVrStateResponse, InitializeSteamVrDriverRequest, InitializeSteamVrDriverResponse,
-    InputDeviceEvent, LaunchDisplayRequest, LaunchDisplayResponse, LaunchSteamVrRequest,
+    InputDeviceEvent, InputDeviceType, LaunchDisplayRequest, LaunchDisplayResponse, LaunchSteamVrRequest,
     LaunchSteamVrResponse, MotionEvent, MultiMotionEvent, MultipleTouchEvent,
     OperateGameEnvCheckEvent, PchActiveEvent,
     PchEnableEvent, PchRequestEvent, PchWindowMapEvent, PicoConnectAppInfo, PicoConnectStateType,
@@ -630,6 +629,8 @@ impl PeerSession {
             .as_ref()
             .and_then(|s| s.read().ok().map(|g| g.displays.clone()))
             .unwrap_or_default();
+        let mut input = VirtualInputDevice::try_open();
+        input.set_layout(&initial_displays);
         Self {
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             cfg,
@@ -645,7 +646,7 @@ impl PeerSession {
             pch_activated_at: None,
             pch_left_pc_window: false,
             stop_rx,
-            input: VirtualInputDevice::try_open(),
+            input,
             next_req_id: AtomicU32::new(1),
             next_channel: 1,
             local_switch_channel: None,
@@ -714,7 +715,8 @@ impl PeerSession {
         self
     }
 
-    fn sync_displays_to_runtime(&self) {
+    fn sync_displays_to_runtime(&mut self) {
+        self.input.set_layout(&self.displays);
         if let Some(st) = &self.status {
             if let Ok(mut guard) = st.write() {
                 guard.displays = self.displays.clone();
@@ -787,6 +789,14 @@ impl PeerSession {
         }
     }
 
+    /// PICO Connect 10.6.6 (PICO 4 Ultra) reports swapped thumbstick axes in
+    /// `ControllerButtonEvent`; the desktop joystick scroll compensates for it.
+    fn is_legacy_10_6_6(&self) -> bool {
+        self.hmd_device_info
+            .as_ref()
+            .is_some_and(|d| ["PICO 4 Ultra", "A9210", "P4U"].iter().any(|n| d.device_name.trim().eq_ignore_ascii_case(n)))
+    }
+
     /// Run the session event loop until the peer disconnects.
     /// If `initiate_handshake` is true (e.g. outbound TCP connection), proactively sends
     /// `ConnectPeerServiceReq` on channel 0.
@@ -811,6 +821,8 @@ impl PeerSession {
             tokio::time::interval_at(now + Duration::from_millis(400), Duration::from_millis(800));
         let mut clocksync_tick =
             tokio::time::interval_at(now + Duration::from_secs(3), Duration::from_secs(3));
+        let mut joystick_scroll_tick = tokio::time::interval(Duration::from_millis(16));
+        joystick_scroll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut clock_seq: u32 = 1;
 
         let mut haptic_rx = self.haptic_rx.take();
@@ -970,6 +982,14 @@ impl PeerSession {
                             break;
                         }
                     }
+                }
+                _ = joystick_scroll_tick.tick(),
+                    if self.input.joystick_scroll_active()
+                        && self.active_vr.is_none()
+                        && !self.active_desktop.is_empty()
+                        && !self.pch_requested_by_pc =>
+                {
+                    self.input.tick_joystick_scroll();
                 }
                 _ = clocksync_tick.tick() => {
                     if self.peer_connected {
@@ -1150,6 +1170,7 @@ impl PeerSession {
     }
 
     fn release_pch_on_disconnect(&mut self) {
+        self.input.release_buttons();
         if self.pch_requested_by_pc {
             self.pch_requested_by_pc = false;
             self.pch_activated_at = None;
@@ -1162,6 +1183,23 @@ impl PeerSession {
             if let Some(tx) = &self.tracking_cmd_tx {
                 let _ = tx.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None });
             }
+        }
+    }
+
+    /// Tell the headset to drop its PC-side virtual input device.
+    ///
+    /// The headset's `ps_engine::UInputDevice::ProcessEvent` closes its `/dev/uinput`
+    /// device when it receives `kInputDeviceNone`, which releases every key and button
+    /// that is still held. The official client does the same from
+    /// `DesktopActivity.resetPcKeyboard()`. Without this, keys or buttons that were
+    /// still down when PCH ended stay pressed on the headset.
+    async fn release_hmd_input_device(&mut self) {
+        let ev = InputDeviceEvent {
+            r#type: InputDeviceType::KInputDeviceNone as i32,
+            ..Default::default()
+        };
+        if let Err(e) = self.send_switch_notify(event_types::INPUT_DEVICE_EVENT, &ev).await {
+            warn!(?e, "failed to release headset input device after PCH");
         }
     }
 
@@ -1180,6 +1218,7 @@ impl PeerSession {
         let _ = self
             .send_switch_notify(event_types::PCH_REQUEST, &req_ev)
             .await;
+        self.release_hmd_input_device().await;
 
         if let Some(st) = &self.status {
             if let Ok(mut guard) = st.write() {
@@ -1194,7 +1233,7 @@ impl PeerSession {
             .iter()
             .find(|d| d.display_id == display_id)
             .and_then(|d| {
-                let rects = detect_kscreen_logical_rects();
+                let rects = detect_logical_rects();
                 rects.get(&d.display_name).map(|lr| {
                     let raw_x = lr.x as f64 + (norm_x.clamp(0.0, 1.0) as f64) * (lr.width as f64);
                     let raw_y = lr.y as f64 + (norm_y.clamp(0.0, 1.0) as f64) * (lr.height as f64);
@@ -1275,6 +1314,9 @@ impl PeerSession {
                 if !self.app_connected {
                     return Ok(());
                 }
+                if active {
+                    self.input.release_buttons();
+                }
                 self.pch_requested_by_pc = active;
                 self.pch_activated_at = if active { Some(Instant::now()) } else { None };
                 self.pch_left_pc_window = false;
@@ -1293,6 +1335,9 @@ impl PeerSession {
                 };
                 self.send_switch_notify(event_types::PCH_REQUEST, &req_ev)
                     .await?;
+                if !active {
+                    self.release_hmd_input_device().await;
+                }
                 if let Some(st) = &self.status {
                     if let Ok(mut guard) = st.write() {
                         guard.pch_active = active;
@@ -1309,6 +1354,9 @@ impl PeerSession {
                 if !self.app_connected {
                     return Ok(());
                 }
+                if active {
+                    self.input.release_buttons();
+                }
                 self.pch_requested_by_pc = active;
                 self.pch_activated_at = if active { Some(Instant::now()) } else { None };
                 self.pch_left_pc_window = false;
@@ -1320,6 +1368,9 @@ impl PeerSession {
                 };
                 self.send_switch_notify(event_types::PCH_REQUEST, &req_ev)
                     .await?;
+                if !active {
+                    self.release_hmd_input_device().await;
+                }
                 if let Some(st) = &self.status {
                     if let Ok(mut guard) = st.write() {
                         guard.pch_active = active;
@@ -1334,7 +1385,6 @@ impl PeerSession {
             }
             TrackingControlCmd::UpdateDisplayLayout(displays) => {
                 self.displays = displays.clone();
-                self.sync_displays_to_runtime();
                 if self.cfg.sync_layout_to_os {
                     let displays_for_os = displays.clone();
                     match tokio::task::spawn_blocking(move || {
@@ -1347,6 +1397,7 @@ impl PeerSession {
                         Err(e) => warn!("apply_os_display_layout task panicked: {e}"),
                     }
                 }
+                self.sync_displays_to_runtime();
                 let ev = UpdateDisplayLayoutEvent {
                     display_info: displays.clone(),
                 };
@@ -2877,7 +2928,6 @@ impl PeerSession {
                             d.origin_y = wl.origin_y;
                         }
                     }
-                    self.sync_displays_to_runtime();
                     if self.cfg.sync_layout_to_os {
                         let displays_for_os = self.displays.clone();
                         match tokio::task::spawn_blocking(move || {
@@ -2902,6 +2952,7 @@ impl PeerSession {
                         );
                     }
                     info!(count = ev.window_layouts.len(), "HMD updated display window layout");
+                    self.sync_displays_to_runtime();
                 }
             }
             event_types::PCH_ENABLE => {
@@ -3200,6 +3251,14 @@ impl PeerSession {
             event_types::CONTROLLER_BUTTON => {
                 if let Ok(ev) = ControllerButtonEvent::decode(em.contents.as_slice()) {
                     self.vr_hub.on_controller_button(&ev);
+                    // Outside VR and PCH, thumbsticks scroll the streamed desktop.
+                    if self.active_vr.is_none()
+                        && !self.active_desktop.is_empty()
+                        && !self.pch_requested_by_pc
+                    {
+                        self.input
+                            .handle_controller_button(&ev, self.is_legacy_10_6_6());
+                    }
                 }
             }
             event_types::CONTROLLER_STATE => {
@@ -3266,10 +3325,7 @@ impl PeerSession {
         // On Wayland, trigger physical monitor ScreenCast portal in the background if not already
         // pre-warmed at server startup. NEVER await the user's KDE dialog inside PeerSession::run(),
         // or KeepAliveReq replies will stall and the headset will drop the TCP link!
-        let use_wayland_portal = matches!(
-            self.cfg.capture_source,
-            CaptureSource::Auto | CaptureSource::PipeWire
-        ) && std::env::var("WAYLAND_DISPLAY").is_ok();
+        let use_wayland_portal = crate::desktop::capture::needs_physical_portal(self.cfg.capture_source);
         if use_wayland_portal {
             self.vdisp_mgr
                 .ensure_physical_monitors_bg(self.displays.clone());
@@ -3546,6 +3602,14 @@ impl PeerSession {
             let (d_stop_tx, d_stop_rx) = watch::channel(false);
             spawn_desktop_video_streamer(
                 pv.display_id.clone(),
+                self.displays
+                    .iter()
+                    .find(|d| {
+                        d.display_id == pv.display_id
+                            && d.display_type
+                                == crate::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePhysical as i32
+                    })
+                    .map(|d| d.display_name.clone()),
                 pv.tx_ch,
                 self.cfg.package_type,
                 self.cfg.capture_source,
@@ -4152,6 +4216,7 @@ impl PeerSession {
     }
 
     fn stop_desktop_streaming(&mut self) {
+        self.input.reset_joystick_scroll();
         if let Some(ch) = self.desktop_event_channel.take() {
             self.channel_roles.remove(&ch);
         }

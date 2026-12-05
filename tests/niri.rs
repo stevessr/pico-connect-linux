@@ -1,0 +1,270 @@
+//! Manual integration checks for a running niri desktop.
+use pico_connect_linux::desktop::{
+    display::{apply_os_display_layout, detect_displays, detect_logical_rects},
+    virtual_display::VirtualDisplayManager,
+};
+use std::process::{Command, Stdio};
+
+#[test]
+#[ignore = "requires an active niri session"]
+fn live_niri_layout() {
+    assert!(std::env::var_os("NIRI_SOCKET").is_some());
+    let displays = detect_displays();
+    let rects = detect_logical_rects();
+    assert!(!displays.is_empty());
+    assert_eq!(displays.len(), rects.len());
+    for d in &displays {
+        let r = &rects[&d.display_name];
+        let mode = d.current_resolution.as_ref().unwrap();
+        eprintln!(
+            "{}: {}x{} @ {} mHz; logical {}x{} at {},{}",
+            d.display_name,
+            mode.width,
+            mode.height,
+            d.refresh_rate_khz,
+            r.width,
+            r.height,
+            r.x,
+            r.y
+        );
+    }
+    // A read/apply round trip should be a no-op, even at fractional scales.
+    assert!(
+        apply_os_display_layout(&displays)
+            .unwrap()
+            .contains("via niri")
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a niri session, GStreamer and interactive portal approval"]
+async fn live_niri_monitor_frame() {
+    assert!(std::env::var_os("NIRI_SOCKET").is_some());
+    let displays = detect_displays();
+    let mgr = VirtualDisplayManager::new();
+    mgr.ensure_physical_monitors(&displays).await;
+    let mut captured = 0;
+    for d in displays {
+        let Some(source) = mgr.open_pipewire_source(&d.display_id).await else {
+            continue;
+        };
+        let status = Command::new("timeout")
+            .args([
+                "15s",
+                "gst-launch-1.0",
+                "-q",
+                "pipewiresrc",
+                "fd=0",
+                &format!("path={}", source.node_id),
+                "num-buffers=1",
+                "!",
+                "fakesink",
+            ])
+            .stdin(Stdio::from(source.pw_fd.expect("portal remote fd")))
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "failed to receive frame for {}",
+            d.display_name
+        );
+        eprintln!("received a PipeWire frame for {}", d.display_name);
+        captured += 1;
+    }
+    mgr.close_all().await;
+    assert!(captured > 0, "no authorized monitor mapped");
+}
+
+/// Exercises the actual Auto pipeline, including encoder and PICO channel
+/// delivery. Decode in memory to prove it is a usable elementary stream.
+#[tokio::test]
+#[ignore = "captures physical screens inside the current niri session"]
+async fn live_niri_screencopy_stream() {
+    use pico_connect_linux::{
+        desktop::capture::spawn_desktop_video_streamer,
+        media::encoder::{CaptureSource, EncoderBackend, VideoEncoderConfig},
+        proto::ps_rpc::package_config::PackageType,
+        transport::tcp::PeerSender,
+    };
+    use std::{
+        io::Write,
+        sync::{Arc, atomic::AtomicU8},
+        time::Duration,
+    };
+    use tokio::sync::{mpsc, watch};
+    assert!(std::env::var_os("NIRI_SOCKET").is_some());
+    assert!(
+        Command::new("wf-recorder")
+            .arg("--version")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(std::env::var_os("PICO_PW_NODE").is_none());
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_test_writer()
+        .try_init();
+    let displays = detect_displays();
+    assert!(!displays.is_empty());
+    for d in displays {
+        let (ctrl, _) = mpsc::channel(4);
+        let (video, mut rx) = mpsc::channel(16);
+        let (_key, key_rx) = mpsc::channel(4);
+        let (stop, stop_rx) = watch::channel(false);
+        let sender = PeerSender::new(ctrl, video, "local smoke test".into(), false);
+        let mode = d.current_resolution.unwrap();
+        let (width, height) = ((mode.width as u32 / 2) & !1, (mode.height as u32 / 2) & !1);
+        spawn_desktop_video_streamer(
+            d.display_id,
+            Some(d.display_name.clone()),
+            Arc::new(AtomicU8::new(7)),
+            PackageType::KRaw,
+            CaptureSource::Auto,
+            VirtualDisplayManager::new(),
+            VideoEncoderConfig {
+                width,
+                height,
+                fps: 30,
+                backend: EncoderBackend::Software,
+                ..Default::default()
+            },
+            sender,
+            key_rx,
+            stop_rx,
+        );
+        let packet = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        stop.send(true).unwrap();
+        assert_eq!(packet.channel, 7);
+        let mut decoder = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "h264",
+                "-i",
+                "pipe:0",
+                "-frames:v",
+                "1",
+                "-f",
+                "framemd5",
+                "pipe:1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        decoder
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&packet.payload)
+            .unwrap();
+        let out = decoder.wait_with_output().unwrap();
+        let md5 = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            out.status.success()
+                && md5.contains(&format!("{width}x{height}"))
+                && md5.lines().any(|s| s.starts_with("0,")),
+            "{md5}"
+        );
+        eprintln!(
+            "{}: decoded {width}x{height} H.264 access unit on channel 7",
+            d.display_name
+        );
+    }
+}
+
+/// A foreground slurp layer receives a real click. Only run on a test desktop.
+#[test]
+#[ignore = "moves the pointer and clicks into a temporary slurp layer on each monitor"]
+fn live_niri_pointer() {
+    use pico_connect_linux::{
+        desktop::input::VirtualInputDevice, proto::ps_rpc::pico_connect::MotionEvent,
+    };
+    use std::{thread::sleep, time::Duration};
+    let displays = detect_displays();
+    let rects = detect_logical_rects();
+    let mut input = VirtualInputDevice::try_open();
+    input.set_layout(&displays);
+    let mut other_mouse = VirtualInputDevice::try_open();
+    other_mouse.set_layout(&displays);
+    for (i, d) in displays.into_iter().enumerate() {
+        let r = &rects[&d.display_name];
+        let child = Command::new("timeout")
+            .args(["4", "slurp", "-p", "-f", "%x %y"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = false;
+        for _ in 0..30 {
+            let layers = Command::new("niri")
+                .args(["msg", "--json", "layers"])
+                .output()
+                .unwrap();
+            if String::from_utf8_lossy(&layers.stdout).contains("\"namespace\":\"selection\"") {
+                ready = true;
+                break;
+            }
+            sleep(Duration::from_millis(40));
+        }
+        assert!(ready, "slurp input layer not ready; refusing to click");
+        sleep(Duration::from_millis(250));
+        let mut ev = MotionEvent {
+            display_id: d.display_id,
+            normalized_x: 0.35,
+            normalized_y: 0.62,
+            ..Default::default()
+        };
+        if i == 0 && std::env::var_os("PICO_POINTER_HOVER").is_none() {
+            // Another mouse positions the seat; an idle headset must not steal
+            // its position before the button-only event that follows.
+            let mut move_event = ev.clone();
+            move_event.action_event = 2;
+            other_mouse.handle_motion(&move_event);
+            let mut passive = ev.clone();
+            passive.normalized_x = 0.9;
+            for action in [7, 9, 10] {
+                passive.action_event = action;
+                input.handle_motion(&passive);
+            }
+            use pico_connect_linux::proto::ps_rpc::pico_connect::{
+                InputDeviceEvent, InputDeviceType,
+            };
+            let mut click = InputDeviceEvent {
+                r#type: InputDeviceType::KInputDeviceMouse as i32,
+                keycode: 1,
+                down: true,
+                ..Default::default()
+            };
+            other_mouse.handle_input_device(&click);
+            click.down = false;
+            other_mouse.handle_input_device(&click);
+        } else {
+            input.handle_motion(&ev);
+        }
+        sleep(Duration::from_millis(50));
+        ev.action_event = 1;
+        input.handle_motion(&ev);
+        let out = child.wait_with_output().unwrap();
+        let pos = String::from_utf8(out.stdout).unwrap();
+        let xy: Vec<i32> = pos.split_whitespace().map(|s| s.parse().unwrap()).collect();
+        let expected = (
+            r.x + ((r.width - 1) as f32 * 0.35).round() as i32,
+            r.y + ((r.height - 1) as f32 * 0.62).round() as i32,
+        );
+        eprintln!(
+            "{}: expected {:?}, slurp received {:?}",
+            d.display_name, expected, xy
+        );
+        assert!(
+            out.status.success()
+                && xy.len() == 2
+                && (xy[0] - expected.0).abs() <= 1
+                && (xy[1] - expected.1).abs() <= 1
+        );
+    }
+}

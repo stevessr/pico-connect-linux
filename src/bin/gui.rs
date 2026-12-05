@@ -708,6 +708,7 @@ impl PicoGuiApp {
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut self.cfg.capture_source, CaptureSource::Auto, "Auto");
                             ui.selectable_value(&mut self.cfg.capture_source, CaptureSource::X11, "X11 (x11grab)");
+                            ui.selectable_value(&mut self.cfg.capture_source, CaptureSource::Screencopy, "Wayland screencopy (wf-recorder)");
                             ui.selectable_value(&mut self.cfg.capture_source, CaptureSource::PipeWire, "PipeWire / Wayland");
                             ui.selectable_value(
                                 &mut self.cfg.capture_source,
@@ -1296,8 +1297,8 @@ impl PicoGuiApp {
                         &mut self.cfg.sync_layout_to_os,
                         tr(
                             lang,
-                            "双向同步修改 KDE/X11 真实桌面布局 (kscreen-doctor/xrandr)",
-                            "Bidirectional OS desktop layout sync (kscreen-doctor/xrandr)",
+                            "双向同步修改 niri/KDE/X11 真实桌面布局 (niri msg / kscreen-doctor / xrandr)",
+                            "Bidirectional OS desktop layout sync (niri msg / kscreen-doctor/xrandr)",
                         ),
                     )
                     .changed()
@@ -1437,7 +1438,7 @@ impl PicoGuiApp {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .button(tr(lang, "重新检测显示器 (kscreen-doctor)", "Rescan Displays"))
+                    .button(tr(lang, "重新检测显示器 (niri / kscreen-doctor)", "Rescan Displays"))
                     .clicked()
                 {
                     let tx = self.ui_tx.clone();

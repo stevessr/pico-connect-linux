@@ -1,12 +1,8 @@
-//! Linux display enumeration & OS layout synchronization (`kscreen-doctor` / `xrandr` / DRM).
+//! Linux monitor detection and layout synchronization.
 //!
-//! Priority order for reading real desktop monitor positions & modes:
-//! 1. `kscreen-doctor -j` (KDE Plasma 6 Wayland — exact output names, pos, size, scale, Hz)
-//! 2. `xrandr --current` (X11)
-//! 3. `/sys/class/drm` connectors (headless / fallback)
-//!
-//! Also provides `apply_os_display_layout` to synchronize HMD/GUI layout changes back to
-//! the Linux desktop compositor (`kscreen-doctor` on KDE Wayland, `xrandr` on X11).
+//! The public entry points dispatch through the session's [`super::backend`] chain (niri IPC on
+//! niri; KScreen → XRandR → DRM elsewhere). This file holds the KScreen / XRandR / DRM
+//! implementations those backends use.
 
 use std::collections::HashMap;
 use std::fs;
@@ -94,27 +90,49 @@ pub fn detect_kscreen_logical_rects() -> HashMap<String, LogicalMonitorRect> {
     rects
 }
 
+/// Compositor-native logical coordinates (portal stream matching and input mapping).
+pub fn detect_logical_rects() -> HashMap<String, LogicalMonitorRect> {
+    super::backend::primary().logical_rects()
+}
+
+/// [`detect_logical_rects`] for latency-sensitive callers (the session event loop): give up
+/// after `timeout` and return the last known layout. `kscreen-doctor` can block for seconds
+/// while a DP hotplug (e.g. the HMD switching modes) is in progress.
+pub fn detect_logical_rects_bounded(timeout: std::time::Duration) -> HashMap<String, LogicalMonitorRect> {
+    use std::sync::{Mutex, OnceLock, mpsc};
+    static LAST: OnceLock<Mutex<HashMap<String, LogicalMonitorRect>>> = OnceLock::new();
+    let last = LAST.get_or_init(|| Mutex::new(HashMap::new()));
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(detect_logical_rects());
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(rects) => {
+            if let Ok(mut g) = last.lock() {
+                *g = rects.clone();
+            }
+            rects
+        }
+        Err(_) => {
+            tracing::warn!(?timeout, "logical monitor layout query timed out; using the last known layout");
+            last.lock().map(|g| g.clone()).unwrap_or_default()
+        }
+    }
+}
+
 pub fn detect_displays() -> Vec<DisplayInfo> {
-    if let Some(displays) = detect_via_kscreen() {
-        if !displays.is_empty() {
-            return displays;
-        }
-    }
-    if let Some(displays) = detect_via_xrandr() {
-        if !displays.is_empty() {
-            return displays;
-        }
-    }
-    if let Some(displays) = detect_via_drm() {
-        if !displays.is_empty() {
-            return displays;
+    for backend in super::backend::chain() {
+        if let Some(displays) = backend.detect_displays() {
+            if !displays.is_empty() {
+                return displays;
+            }
         }
     }
     vec![default_display()]
 }
 
-/// Apply display `origin_x`/`origin_y` coordinates back to the Linux desktop environment
-/// via `kscreen-doctor` (KDE Plasma Wayland) or `xrandr` (X11).
+/// Apply display `origin_x`/`origin_y` coordinates back to the Linux desktop (niri IPC,
+/// `kscreen-doctor` on KDE Plasma, `xrandr` on X11 — first backend that can).
 pub fn apply_os_display_layout(displays: &[DisplayInfo]) -> Result<String> {
     let physical: Vec<&DisplayInfo> = displays
         .iter()
@@ -123,7 +141,18 @@ pub fn apply_os_display_layout(displays: &[DisplayInfo]) -> Result<String> {
     if physical.is_empty() {
         return Ok("No physical displays available to apply layout".to_string());
     }
+    for backend in super::backend::chain() {
+        if let Some(res) = backend.apply_layout(&physical) {
+            return res;
+        }
+    }
+    Err(anyhow::anyhow!(
+        "Neither kscreen-doctor nor xrandr found; cannot apply OS display layout"
+    ))
+}
 
+/// KDE Plasma 6: apply logical positions with `kscreen-doctor` (`None` if it is unavailable).
+pub(super) fn apply_layout_kscreen(physical: &[&DisplayInfo]) -> Option<Result<String>> {
     // Try KDE Plasma 6 `kscreen-doctor` first
     if let Ok(json_out) = Command::new("kscreen-doctor").arg("-j").output() {
         if json_out.status.success() {
@@ -169,27 +198,36 @@ pub fn apply_os_display_layout(displays: &[DisplayInfo]) -> Result<String> {
                     ly - min_y
                 ));
             }
-            let out = Command::new("kscreen-doctor")
+            let out = match Command::new("kscreen-doctor")
                 .args(&args)
                 .output()
-                .context("running kscreen-doctor")?;
+                .context("running kscreen-doctor")
+            {
+                Ok(o) => o,
+                Err(e) => return Some(Err(e)),
+            };
             if out.status.success() {
                 info!(args = ?args, "applied display layout via kscreen-doctor");
-                return Ok(format!(
+                return Some(Ok(format!(
                     "Synced {} display(s) via kscreen-doctor",
                     physical.len()
-                ));
+                )));
             } else {
                 let err = String::from_utf8_lossy(&out.stderr);
-                return Err(anyhow::anyhow!("kscreen-doctor failed: {err}"));
+                return Some(Err(anyhow::anyhow!("kscreen-doctor failed: {err}")));
             }
         }
     }
 
+    None
+}
+
+/// X11: apply positions with `xrandr` (`None` if it is unavailable).
+pub(super) fn apply_layout_xrandr(physical: &[&DisplayInfo]) -> Option<Result<String>> {
     // Fallback to X11 `xrandr`
     if Command::new("xrandr").arg("--version").output().is_ok() {
         let mut args: Vec<String> = Vec::new();
-        for d in &physical {
+        for d in physical {
             let output_name = d
                 .display_id
                 .strip_prefix("x11-")
@@ -204,21 +242,19 @@ pub fn apply_os_display_layout(displays: &[DisplayInfo]) -> Result<String> {
                 d.origin_y.round() as i32
             ));
         }
-        let out = Command::new("xrandr")
-            .args(&args)
-            .output()
-            .context("running xrandr")?;
+        let out = match Command::new("xrandr").args(&args).output().context("running xrandr") {
+            Ok(o) => o,
+            Err(e) => return Some(Err(e)),
+        };
         if out.status.success() {
             info!(args = ?args, "applied display layout via xrandr");
-            return Ok(format!("Synced {} display(s) via xrandr", physical.len()));
+            return Some(Ok(format!("Synced {} display(s) via xrandr", physical.len())));
         }
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(anyhow::anyhow!("xrandr failed: {err}"));
+        return Some(Err(anyhow::anyhow!("xrandr failed: {err}")));
     }
 
-    Err(anyhow::anyhow!(
-        "Neither kscreen-doctor nor xrandr found; cannot apply OS display layout"
-    ))
+    None
 }
 
 /// Return true if DRM connector `name` has PICO HMD EDID manufacturer ID "PIR" (`0x41 0x32`).
@@ -321,7 +357,7 @@ pub fn set_pico_hmd_outputs_enabled(enable: bool) -> Result<Vec<String>> {
     Ok(changed)
 }
 
-fn detect_via_kscreen() -> Option<Vec<DisplayInfo>> {
+pub(super) fn detect_via_kscreen() -> Option<Vec<DisplayInfo>> {
     let output = Command::new("kscreen-doctor").arg("-j").output().ok()?;
     if !output.status.success() {
         return None;
@@ -469,7 +505,7 @@ fn default_display() -> DisplayInfo {
     }
 }
 
-fn standard_resolutions(cur_w: f32, cur_h: f32) -> Vec<Resolution> {
+pub(super) fn standard_resolutions(cur_w: f32, cur_h: f32) -> Vec<Resolution> {
     let mut res = vec![
         Resolution {
             width: cur_w,
@@ -496,7 +532,7 @@ fn standard_resolutions(cur_w: f32, cur_h: f32) -> Vec<Resolution> {
     res
 }
 
-fn detect_via_drm() -> Option<Vec<DisplayInfo>> {
+pub(super) fn detect_via_drm() -> Option<Vec<DisplayInfo>> {
     let drm = Path::new("/sys/class/drm");
     let entries = fs::read_dir(drm).ok()?;
     let mut out = Vec::new();
@@ -556,7 +592,7 @@ fn detect_via_drm() -> Option<Vec<DisplayInfo>> {
     Some(out)
 }
 
-fn detect_via_xrandr() -> Option<Vec<DisplayInfo>> {
+pub(super) fn detect_via_xrandr() -> Option<Vec<DisplayInfo>> {
     let output = Command::new("xrandr").arg("--current").output().ok()?;
     if !output.status.success() {
         return None;

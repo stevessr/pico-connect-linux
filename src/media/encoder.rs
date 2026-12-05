@@ -33,6 +33,7 @@ pub enum CaptureSource {
     Auto,
     X11,
     PipeWire,
+    Screencopy,
     TestPattern,
 }
 

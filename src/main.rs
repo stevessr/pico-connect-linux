@@ -38,6 +38,7 @@ enum CaptureArg {
     Auto,
     X11,
     Pipewire,
+    Screencopy,
     Test,
 }
 
@@ -291,6 +292,7 @@ async fn main() -> anyhow::Result<()> {
         capture_source: match args.capture {
             CaptureArg::Auto => CaptureSource::Auto,
             CaptureArg::X11 => CaptureSource::X11,
+            CaptureArg::Screencopy => CaptureSource::Screencopy,
             CaptureArg::Pipewire => CaptureSource::PipeWire,
             CaptureArg::Test => CaptureSource::TestPattern,
         },
