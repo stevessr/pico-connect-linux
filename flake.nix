@@ -37,9 +37,10 @@
             procps
             gst_all_1.gstreamer
           ];
+          # Core elements (queue, fdsink, ...) live in gstreamer's `out` output; the default output is `bin`.
           gstPluginPath = lib.makeSearchPath "lib/gstreamer-1.0" (with pkgs'; [
             pipewire
-            gst_all_1.gstreamer
+            gst_all_1.gstreamer.out
             gst_all_1.gst-plugins-base
             gst_all_1.gst-plugins-good
             gst_all_1.gst-plugins-bad
