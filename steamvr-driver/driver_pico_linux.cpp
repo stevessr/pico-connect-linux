@@ -49,7 +49,7 @@
 namespace {
 
 constexpr uint32_t kBridgeMagic = 0x5049434Fu; // "PICO"
-constexpr uint32_t kBridgeVersion = 5u;
+constexpr uint32_t kBridgeVersion = 6u;
 constexpr uint32_t kShmMagic = 0x50564B46u;    // "PVKF"
 constexpr uint32_t kEncodedMagic = 0x50454E43u; // "PENC"
 constexpr size_t kShmHeaderSize = 128;
@@ -78,7 +78,7 @@ struct BridgeHandData {
 };
 static_assert(sizeof(BridgeHandData) == 792, "BridgeHandData must be 792 bytes");
 
-// Must match `BridgeTrackingPacket` in `src/vr/steamvr_bridge.rs` (1896 bytes).
+// Must match `BridgeTrackingPacket` in `src/vr/steamvr_bridge.rs` (1960 bytes).
 struct BridgeTrackingPacket {
     uint32_t magic;
     uint32_t version;
@@ -124,8 +124,14 @@ struct BridgeTrackingPacket {
     float right_grip;
     BridgeHandData left_hand;
     BridgeHandData right_hand;
+    uint32_t eye_to_head_valid;
+    uint32_t eye_to_head_pad;
+    float left_eye_pos[3];
+    float left_eye_rot[4]; // x, y, z, w
+    float right_eye_pos[3];
+    float right_eye_rot[4]; // x, y, z, w
 };
-static_assert(sizeof(BridgeTrackingPacket) == 1896, "BridgeTrackingPacket must be 1896 bytes");
+static_assert(sizeof(BridgeTrackingPacket) == 1960, "BridgeTrackingPacket must be 1960 bytes");
 
 // Wire header sent over `vr-encoded.sock` (followed immediately by `payload_len` NAL/OBU bytes).
 // Must match `EncodedEyePacketHeader` in `src/vr/steamvr_bridge.rs` (104 bytes).
@@ -626,6 +632,11 @@ public:
         vr::VRTextureBounds_t right_bounds{0.0f, 0.0f, 1.0f, 1.0f};
         float pose_rot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         float pose_pos[3] = {0.0f, 1.6f, 0.0f};
+        float live_rot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        float ang_vel[3] = {0.0f, 0.0f, 0.0f};
+        float best_err = 0.0f;
+        float pred_s = 0.0f;
+        float eye01_diff = 0.0f;
         int64_t pose_ts_ns = 0;
         bool pose_matched_history = false;
     };
@@ -684,7 +695,7 @@ public:
 
     void SetStreamState(uint32_t enc_codec, uint32_t enc_bitrate_kbps, uint32_t fps,
                         uint32_t force_idr_seq, const float hmd_rot[4],
-                        const float hmd_pos[3], int64_t pose_ts_ns) {
+                        const float hmd_pos[3], const float hmd_ang_vel[3], int64_t pose_ts_ns) {
         if (fps >= 30 && fps <= 144) {
             SetRefreshRate(static_cast<float>(fps));
         }
@@ -693,19 +704,27 @@ public:
         if (enc_bitrate_kbps >= 2000) enc_bitrate_kbps_ = enc_bitrate_kbps;
         if (fps >= 30 && fps <= 144) enc_fps_ = fps;
         enc_force_idr_seq_ = force_idr_seq;
-        for (int i = 0; i < 4; ++i) cur_pose_rot_[i] = hmd_rot[i];
-        for (int i = 0; i < 3; ++i) cur_pose_pos_[i] = hmd_pos[i];
-        cur_pose_ts_ns_ = pose_ts_ns;
-        if (pose_ts_ns > 0 && pose_ts_ns != last_ring_ts_ns_) {
-            last_ring_ts_ns_ = pose_ts_ns;
-            auto& slot = pose_ring_[pose_ring_head_];
-            for (int i = 0; i < 4; ++i) slot.rot[i] = hmd_rot[i];
-            for (int i = 0; i < 3; ++i) slot.pos[i] = hmd_pos[i];
-            QuatXyzwToMat33(hmd_rot, slot.mat);
-            slot.ts_ns = pose_ts_ns;
-            slot.recv_tp = std::chrono::steady_clock::now();
-            slot.valid = true;
-            pose_ring_head_ = (pose_ring_head_ + 1u) % kPoseRingSize;
+        if (hmd_ang_vel) {
+            for (int i = 0; i < 3; ++i) cur_pose_ang_vel_[i] = hmd_ang_vel[i];
+        }
+        const float qn2 = hmd_rot[0] * hmd_rot[0] + hmd_rot[1] * hmd_rot[1] +
+                          hmd_rot[2] * hmd_rot[2] + hmd_rot[3] * hmd_rot[3];
+        if (std::isfinite(qn2) && qn2 >= 0.5f) {
+            for (int i = 0; i < 4; ++i) cur_pose_rot_[i] = hmd_rot[i];
+            for (int i = 0; i < 3; ++i) cur_pose_pos_[i] = hmd_pos[i];
+            cur_pose_ts_ns_ = pose_ts_ns;
+            if (pose_ts_ns > 0 && pose_ts_ns != last_ring_ts_ns_) {
+                last_ring_ts_ns_ = pose_ts_ns;
+                auto& slot = pose_ring_[pose_ring_head_];
+                for (int i = 0; i < 4; ++i) slot.rot[i] = hmd_rot[i];
+                for (int i = 0; i < 3; ++i) slot.pos[i] = hmd_pos[i];
+                QuatXyzwToMat33(hmd_rot, slot.mat);
+                slot.ts_ns = pose_ts_ns;
+                slot.recv_tp = std::chrono::steady_clock::now();
+                slot.valid = true;
+                pose_ring_head_ = (pose_ring_head_ + 1u) % kPoseRingSize;
+                dp_pose_rx_count_.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
     bool HasAdapterLuid(uint64_t* out_luid) const {
@@ -888,6 +907,7 @@ public:
 
         float fallback_rot[4]{};
         float fallback_pos[3]{};
+        float cur_ang_vel[3]{};
         float matched_rot[4]{};
         float matched_pos[3]{};
         int64_t matched_ts_ns = 0;
@@ -897,6 +917,7 @@ public:
             std::lock_guard<std::mutex> dlk(dp_meta_mu_);
             for (int i = 0; i < 4; ++i) fallback_rot[i] = cur_pose_rot_[i];
             for (int i = 0; i < 3; ++i) fallback_pos[i] = cur_pose_pos_[i];
+            for (int i = 0; i < 3; ++i) cur_ang_vel[i] = cur_pose_ang_vel_[i];
             matched_ts_ns = cur_pose_ts_ns_;
             if (has_mat_pose) {
                 // ALVR PoseHistory::GetBestPoseMatch: search newest-first within 250 ms
@@ -927,17 +948,33 @@ public:
                 }
             }
         }
-        if (matched_history && best_err < 0.05f) {
+        if (matched_history && best_err < 1e-5f) {
             for (int i = 0; i < 4; ++i) layer.pose_rot[i] = matched_rot[i];
             for (int i = 0; i < 3; ++i) layer.pose_pos[i] = matched_pos[i];
             layer.pose_matched_history = true;
         } else if (has_mat_pose) {
-            for (int i = 0; i < 4; ++i) layer.pose_rot[i] = mat_rot[i];
+            // Keep quaternion hemisphere aligned with HMD's live quaternion to prevent q/-q flips
+            // when SteamVR smoothly extrapolates mHmdPose between 90Hz USB pose packets.
+            const float dot = mat_rot[0] * fallback_rot[0] + mat_rot[1] * fallback_rot[1] +
+                              mat_rot[2] * fallback_rot[2] + mat_rot[3] * fallback_rot[3];
+            const float sign = (dot < 0.0f) ? -1.0f : 1.0f;
+            for (int i = 0; i < 4; ++i) layer.pose_rot[i] = mat_rot[i] * sign;
             for (int i = 0; i < 3; ++i) layer.pose_pos[i] = mat_pos[i];
         } else {
             for (int i = 0; i < 4; ++i) layer.pose_rot[i] = fallback_rot[i];
             for (int i = 0; i < 3; ++i) layer.pose_pos[i] = fallback_pos[i];
         }
+        for (int i = 0; i < 4; ++i) layer.live_rot[i] = fallback_rot[i];
+        for (int i = 0; i < 3; ++i) layer.ang_vel[i] = cur_ang_vel[i];
+        layer.best_err = best_err;
+        layer.pred_s = perEye[0].flHmdPosePredictionTimeInSecondsFromNow;
+        float e01 = 0.0f;
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                e01 = std::max(e01, std::fabs(perEye[0].mHmdPose.m[r][c] - perEye[1].mHmdPose.m[r][c]));
+            }
+        }
+        layer.eye01_diff = e01;
         layer.pose_ts_ns = matched_ts_ns;
 
         if (submit_pose_log_count_ < 5) {
@@ -963,10 +1000,16 @@ public:
             queued_this_present_ = false;
             hold_until_read_ = false;
         }
+        {
+            std::lock_guard<std::mutex> dvlk(dp_vblank_mu_);
+            dp_present_pending_ = false;
+        }
         EncodeJob job{};
         bool enqueue_job = false;
         bool run_dp = false;
-        SubmittedLayer dp_layer{};
+        SubmittedLayer dp_layers[pico_dp::LinuxDpDirectOutput::kMaxDpLayers]{};
+        uint32_t dp_valid_layers = 0;
+        uint32_t dp_layers_cnt = 0;
         uint32_t cur_dp_mode = 0;
         uint32_t cur_dp_rot = 0;
         pico_dp::DpEyeMetadata cur_meta_l{};
@@ -978,8 +1021,9 @@ public:
             submitted_layers_.clear();
 
             if (!ready_ || layers.empty()) return;
+            dp_layers_cnt = static_cast<uint32_t>(layers.size());
 
-            // Select the primary layer that has valid imported textures for both eyes
+            // Collect all layers that have valid imported textures for both eyes
             const SubmittedLayer* active = nullptr;
             const ImportedTex* tl = nullptr;
             const ImportedTex* tr = nullptr;
@@ -987,13 +1031,17 @@ public:
                 auto it_l = textures_.find(layer.left);
                 auto it_r = textures_.find(layer.right);
                 if (it_l != textures_.end() && it_r != textures_.end()) {
-                    active = &layer;
-                    tl = &it_l->second;
-                    tr = &it_r->second;
-                    break;
+                    if (!active) {
+                        active = &layer;
+                        tl = &it_l->second;
+                        tr = &it_r->second;
+                    }
+                    if (dp_valid_layers < pico_dp::LinuxDpDirectOutput::kMaxDpLayers) {
+                        dp_layers[dp_valid_layers++] = layer;
+                    }
                 }
             }
-            if (!active || !tl || !tr) return;
+            if (!active || !tl || !tr || dp_valid_layers == 0) return;
 
             uint32_t cur_enc_codec = 0;
             uint32_t cur_enc_bitrate_kbps = 75000;
@@ -1012,7 +1060,6 @@ public:
             }
 
             if (cur_dp_mode > 0 && has_graphics_queue_) {
-                dp_layer = *active;
                 run_dp = true;
             } else if (cur_enc_codec == 0) {
                 // Idle fast-path (`enc_codec == 0` when VR streaming is stopped or not yet started):
@@ -1091,41 +1138,57 @@ public:
         }
 
         if (run_dp) {
-            uint64_t dp_tl_sems[2] = {0, 0};
-            uint64_t dp_tl_vals[2] = {0, 0};
+            constexpr uint32_t kMaxTlSems = pico_dp::LinuxDpDirectOutput::kMaxDpLayers * 2u;
+            uint64_t dp_tl_sems[kMaxTlSems]{};
+            uint64_t dp_tl_vals[kMaxTlSems]{};
             uint32_t dp_tl_cnt = 0;
             std::lock_guard<std::mutex> elk(enc_mu_);
-            ImportedTex tl_copy{}, tr_copy{};
+            pico_dp::LinuxDpDirectOutput::DpEyeLayerInput dp_inputs[pico_dp::LinuxDpDirectOutput::kMaxDpLayers]{};
+            uint32_t dp_input_cnt = 0;
+            bool primary_comp_owned = false;
+            const SubmittedLayer& dp_layer = dp_layers[0];
             {
                 std::lock_guard<std::mutex> plk(present_mu_);
-                auto it_l = textures_.find(dp_layer.left);
-                auto it_r = textures_.find(dp_layer.right);
-                if (!ready_ || it_l == textures_.end() || it_r == textures_.end()) return;
-                tl_copy = it_l->second;
-                tr_copy = it_r->second;
-                if (has_timeline_sem_) {
-                    const uint64_t handles[2] = {dp_layer.left, dp_layer.right};
-                    for (int e = 0; e < 2; ++e) {
-                        uint64_t sem_h = steamvr_sync_.SemaphoreOf(handles[e]);
-                        uint64_t val = 0;
-                        if (sem_h != 0 && steamvr_sync_.Value(sem_h, &val)) {
-                            bool merged = false;
-                            for (uint32_t k = 0; k < dp_tl_cnt; ++k) {
-                                if (dp_tl_sems[k] == sem_h) {
-                                    dp_tl_vals[k] = std::max(dp_tl_vals[k], val);
-                                    merged = true;
-                                    break;
+                if (!ready_) return;
+                for (uint32_t li = 0; li < dp_valid_layers; ++li) {
+                    auto it_l = textures_.find(dp_layers[li].left);
+                    auto it_r = textures_.find(dp_layers[li].right);
+                    if (it_l == textures_.end() || it_r == textures_.end()) continue;
+                    auto& dst = dp_inputs[dp_input_cnt++];
+                    dst.left_img = it_l->second.image;
+                    dst.left_fmt = it_l->second.format;
+                    dst.left_bounds = dp_layers[li].left_bounds;
+                    dst.right_img = it_r->second.image;
+                    dst.right_fmt = it_r->second.format;
+                    dst.right_bounds = dp_layers[li].right_bounds;
+                    if (dp_input_cnt == 1u) {
+                        primary_comp_owned = it_l->second.compositor_owned || it_r->second.compositor_owned;
+                    }
+                    if (has_timeline_sem_) {
+                        const uint64_t handles[2] = {dp_layers[li].left, dp_layers[li].right};
+                        for (int e = 0; e < 2; ++e) {
+                            uint64_t sem_h = steamvr_sync_.SemaphoreOf(handles[e]);
+                            uint64_t val = 0;
+                            if (sem_h != 0 && steamvr_sync_.Value(sem_h, &val)) {
+                                bool merged = false;
+                                for (uint32_t k = 0; k < dp_tl_cnt; ++k) {
+                                    if (dp_tl_sems[k] == sem_h) {
+                                        dp_tl_vals[k] = std::max(dp_tl_vals[k], val);
+                                        merged = true;
+                                        break;
+                                    }
                                 }
-                            }
-                            if (!merged && dp_tl_cnt < 2) {
-                                dp_tl_sems[dp_tl_cnt] = sem_h;
-                                dp_tl_vals[dp_tl_cnt] = val;
-                                ++dp_tl_cnt;
+                                if (!merged && dp_tl_cnt < kMaxTlSems) {
+                                    dp_tl_sems[dp_tl_cnt] = sem_h;
+                                    dp_tl_vals[dp_tl_cnt] = val;
+                                    ++dp_tl_cnt;
+                                }
                             }
                         }
                     }
                 }
             }
+            if (dp_input_cnt == 0) return;
             if (fence_in_flight_) {
                 if (pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
                     return;
@@ -1133,31 +1196,191 @@ public:
                 fence_in_flight_ = false;
             }
             // Wait on SteamVR's per-texture timeline semaphore before sampling in dp_pack.frag
+            // (with guard-sleep fallback if timeline sync is unavailable on this GPU/SteamVR).
+            const auto t_dp0 = std::chrono::steady_clock::now();
+            bool dp_tl_ok = (dp_tl_cnt > 0);
             for (uint32_t k = 0; k < dp_tl_cnt; ++k) {
-                (void)WaitTimelineLocked(dp_tl_sems[k], dp_tl_vals[k], 50'000'000ULL);
+                if (WaitTimelineLocked(dp_tl_sems[k], dp_tl_vals[k], 50'000'000ULL) !=
+                    TimelineWaitResult::Reached) {
+                    dp_tl_ok = false;
+                }
             }
+            if (!dp_tl_ok && kGuardSleepMs > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(kGuardSleepMs));
+            }
+            const auto t_dp1 = std::chrono::steady_clock::now();
             if (dp_out_.EnsureActive()) {
                 uint32_t fidx = ++dp_frame_index_;
                 cur_meta_l.frame_index = fidx;
                 cur_meta_r.frame_index = fidx;
-                // Use the exact HMD pose SteamVR rendered this layer with (for artifact-free HMD TimeWarp)
-                for (int i = 0; i < 4; ++i) {
-                    cur_meta_l.orientation[i] = dp_layer.pose_rot[i];
-                    cur_meta_r.orientation[i] = dp_layer.pose_rot[i];
+                // Use the exact HMD pose SteamVR rendered this layer with (for artifact-free HMD TimeWarp),
+                // guarding against degenerate zero quaternions.
+                const float dqn2 = dp_layer.pose_rot[0] * dp_layer.pose_rot[0] +
+                                   dp_layer.pose_rot[1] * dp_layer.pose_rot[1] +
+                                   dp_layer.pose_rot[2] * dp_layer.pose_rot[2] +
+                                   dp_layer.pose_rot[3] * dp_layer.pose_rot[3];
+                if (std::isfinite(dqn2) && dqn2 >= 0.5f) {
+                    for (int i = 0; i < 4; ++i) {
+                        cur_meta_l.orientation[i] = dp_layer.pose_rot[i];
+                        cur_meta_r.orientation[i] = dp_layer.pose_rot[i];
+                    }
+                    for (int i = 0; i < 3; ++i) {
+                        cur_meta_l.position[i] = dp_layer.pose_pos[i];
+                        cur_meta_r.position[i] = dp_layer.pose_pos[i];
+                    }
                 }
-                for (int i = 0; i < 3; ++i) {
-                    cur_meta_l.position[i] = dp_layer.pose_pos[i];
-                    cur_meta_r.position[i] = dp_layer.pose_pos[i];
+                uint64_t pre_vb_seq = 0;
+                int64_t vb_off_us = -1;
+                {
+                    std::lock_guard<std::mutex> dvlk(dp_vblank_mu_);
+                    pre_vb_seq = dp_vblank_seq_;
+                    if (dp_has_hw_vblank_tp_) {
+                        vb_off_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                        t_dp1 - dp_last_hw_vblank_tp_)
+                                        .count();
+                    }
                 }
+                pico_dp::LinuxDpDirectOutput::PresentTimings pt{};
                 if (dp_out_.PresentDirect(cmd_buf_, fence_,
-                                          tl_copy.image, tl_copy.format, dp_layer.left_bounds,
-                                          tr_copy.image, tr_copy.format, dp_layer.right_bounds,
+                                          dp_inputs, dp_input_cnt,
                                           cur_meta_l, cur_meta_r,
                                           static_cast<int32_t>(cur_dp_mode),
-                                          static_cast<int32_t>(cur_dp_rot))) {
+                                          static_cast<int32_t>(cur_dp_rot),
+                                          &pt)) {
                     fence_in_flight_ = true;
-                    // Hardware DisplayPort FIFO swapchain already paces to 90Hz VSync:
-                    // skip software VSync sleep in PostPresent() so we don't double-wait!
+                    const auto t_dp2 = std::chrono::steady_clock::now();
+                    // Wait for dp_pack.frag + dp_metadata.frag GPU read to finish BEFORE returning
+                    // to vrcompositor! On NVIDIA Linux, OPAQUE_FD shared images have no implicit
+                    // sync, so returning early allows vrcompositor to overwrite eye textures while
+                    // dp_pack.frag is still sampling them.
+                    if (pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, 200'000'000ULL) == VK_SUCCESS) {
+                        fence_in_flight_ = false;
+                    }
+                    const auto now = std::chrono::steady_clock::now();
+                    const int64_t tl_us =
+                        std::chrono::duration_cast<std::chrono::microseconds>(t_dp1 - t_dp0).count();
+                    const int64_t fence_us =
+                        std::chrono::duration_cast<std::chrono::microseconds>(now - t_dp2).count();
+                    const uint32_t sc_cnt = dp_out_.SwapImageCount();
+                    const bool hw_vb = dp_out_.HasHardwareVBlank();
+
+                    // Live head-motion pose diagnostic (logs 35 consecutive frames once head turns
+                    // after initial 2s startup settle)
+                    auto quat_yaw_deg = [](const float q[4]) -> float {
+                        const float x = q[0], y = q[1], z = q[2], w = q[3];
+                        const float siny = 2.0f * (w * y + x * z);
+                        const float cosy = 1.0f - 2.0f * (y * y + x * x);
+                        return std::atan2(siny, cosy) * (180.0f / 3.14159265358979323846f);
+                    };
+                    const float yaw_sub = quat_yaw_deg(cur_meta_l.orientation);
+                    const float yaw_live = quat_yaw_deg(dp_layer.live_rot);
+                    float dyaw_sub = 0.0f;
+                    if (dp_has_prev_yaw_) {
+                        dyaw_sub = yaw_sub - dp_prev_yaw_sub_;
+                        if (dyaw_sub > 180.0f) dyaw_sub -= 360.0f;
+                        if (dyaw_sub < -180.0f) dyaw_sub += 360.0f;
+                    }
+                    dp_prev_yaw_sub_ = yaw_sub;
+                    dp_has_prev_yaw_ = true;
+                    const int64_t ts_dt_us =
+                        (dp_prev_pose_ts_ns_ > 0 && dp_layer.pose_ts_ns > 0)
+                            ? ((dp_layer.pose_ts_ns - dp_prev_pose_ts_ns_) / 1000LL)
+                            : 0LL;
+                    dp_prev_pose_ts_ns_ = dp_layer.pose_ts_ns;
+                    if (!dp_motion_log_armed_ && fidx > 180u && std::fabs(dyaw_sub) > 0.6f) {
+                        dp_motion_log_armed_ = true;
+                    }
+                    if (dp_motion_log_armed_ && dp_motion_log_count_ < 35u) {
+                        ++dp_motion_log_count_;
+                        float yaw_gap = yaw_sub - yaw_live;
+                        if (yaw_gap > 180.0f) yaw_gap -= 360.0f;
+                        if (yaw_gap < -180.0f) yaw_gap += 360.0f;
+                        pico_dp::DpLog(
+                            "[pico_dp] Motion #%02u f=%u vb_off=%lldus tl=%lldus fnc=%lldus ts_dt=%lldus hist=%d(err=%.5f) pred=%.2fms layers=%u yaw_sub=%.2f(d=%.2f) yaw_live=%.2f(gap=%.2f) w=%.3f/%.3f\n",
+                            dp_motion_log_count_, fidx,
+                            static_cast<long long>(vb_off_us),
+                            static_cast<long long>(tl_us),
+                            static_cast<long long>(fence_us),
+                            static_cast<long long>(ts_dt_us),
+                            dp_layer.pose_matched_history ? 1 : 0, dp_layer.best_err,
+                            dp_layer.pred_s * 1000.0f, dp_input_cnt,
+                            yaw_sub, dyaw_sub, yaw_live, yaw_gap,
+                            cur_meta_l.orientation[3], dp_layer.live_rot[3]);
+                    }
+
+                    if (fidx <= 5u) {
+                        pico_dp::DpLog(
+                            "[pico_dp] Sync #%u: tl_cnt=%u tl_ok=%d tl_us=%lld acq_us=%lld sub_us=%lld pres_us=%lld fence_us=%lld img=%u/%u layers=%u/%u hw_vb=%d comp=%d\n",
+                            fidx, dp_tl_cnt, dp_tl_ok ? 1 : 0,
+                            static_cast<long long>(tl_us),
+                            static_cast<long long>(pt.acq_us),
+                            static_cast<long long>(pt.sub_us),
+                            static_cast<long long>(pt.pres_us),
+                            static_cast<long long>(fence_us),
+                            pt.img_idx, sc_cnt, dp_input_cnt, dp_layers_cnt, hw_vb ? 1 : 0,
+                            primary_comp_owned ? 1 : 0);
+                    }
+
+                    // 2-second steady-state DP-VR pacing & timing telemetry
+                    if (!dp_stat_init_) {
+                        dp_stat_init_ = true;
+                        dp_stat_window_start_ = now;
+                        dp_stat_vb_start_ = dp_hw_vblank_count_.load(std::memory_order_relaxed);
+                        dp_stat_pose_start_ = dp_pose_rx_count_.load(std::memory_order_relaxed);
+                    }
+                    ++dp_stat_frames_;
+                    dp_stat_tl_sum_ += tl_us;
+                    dp_stat_acq_sum_ += pt.acq_us;
+                    dp_stat_sub_sum_ += pt.sub_us;
+                    dp_stat_pres_sum_ += pt.pres_us;
+                    dp_stat_fence_sum_ += fence_us;
+                    if (dp_layers_cnt > dp_stat_layers_max_) dp_stat_layers_max_ = dp_layers_cnt;
+                    const auto win_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            now - dp_stat_window_start_)
+                                            .count();
+                    if (win_ms >= 2000 && dp_stat_frames_ > 0) {
+                        const uint64_t vb_now = dp_hw_vblank_count_.load(std::memory_order_relaxed);
+                        const uint64_t vb_delta = vb_now - dp_stat_vb_start_;
+                        const uint64_t pose_now = dp_pose_rx_count_.load(std::memory_order_relaxed);
+                        const uint64_t pose_delta = pose_now - dp_stat_pose_start_;
+                        const double secs = static_cast<double>(win_ms) / 1000.0;
+                        const double fps = static_cast<double>(dp_stat_frames_) / secs;
+                        const double vb_hz = static_cast<double>(vb_delta) / secs;
+                        const double pose_hz = static_cast<double>(pose_delta) / secs;
+                        pico_dp::DpLog(
+                            "[pico_dp] Stats 2s: frames=%u fps=%.1f hw_vb=%d vb_hz=%.1f pose_hz=%.1f tl=%lldus acq=%lldus sub=%lldus pres=%lldus fence=%lldus sc=%u layers_max=%u q=[%.3f,%.3f,%.3f,%.3f]\n",
+                            dp_stat_frames_, fps, hw_vb ? 1 : 0, vb_hz, pose_hz,
+                            static_cast<long long>(dp_stat_tl_sum_ / dp_stat_frames_),
+                            static_cast<long long>(dp_stat_acq_sum_ / dp_stat_frames_),
+                            static_cast<long long>(dp_stat_sub_sum_ / dp_stat_frames_),
+                            static_cast<long long>(dp_stat_pres_sum_ / dp_stat_frames_),
+                            static_cast<long long>(dp_stat_fence_sum_ / dp_stat_frames_),
+                            sc_cnt, dp_stat_layers_max_,
+                            cur_meta_l.orientation[0], cur_meta_l.orientation[1],
+                            cur_meta_l.orientation[2], cur_meta_l.orientation[3]);
+                        dp_stat_window_start_ = now;
+                        dp_stat_vb_start_ = vb_now;
+                        dp_stat_pose_start_ = pose_now;
+                        dp_stat_frames_ = 0;
+                        dp_stat_tl_sum_ = 0;
+                        dp_stat_acq_sum_ = 0;
+                        dp_stat_sub_sum_ = 0;
+                        dp_stat_pres_sum_ = 0;
+                        dp_stat_fence_sum_ = 0;
+                        dp_stat_layers_max_ = 0;
+                    }
+
+                    // Lock DP-VR to strictly 1 presented frame per DisplayPort VBlank:
+                    // If `PresentDirect` returned quickly without crossing a VBlank (e.g. triple-buffered
+                    // swapchain), `PostPresent()` waits for `pre_vb_seq + 1` so we NEVER slam 200+ FPS
+                    // into the FIFO queue or tear mid-scanout. If `vkAcquireNextImageKHR` already waited
+                    // across VBlank, `dp_vblank_seq_ >= pre_vb_seq + 1` is already satisfied (0ms extra wait).
+                    // If modeset stalled (`pres_us > 25ms` on Frame #1), re-anchor to current `dp_vblank_seq_`.
+                    {
+                        std::lock_guard<std::mutex> dvlk(dp_vblank_mu_);
+                        dp_target_vblank_seq_ = (pt.pres_us > 25000) ? (dp_vblank_seq_ + 1u) : (pre_vb_seq + 1u);
+                        dp_present_pending_ = true;
+                    }
                     std::lock_guard<std::mutex> rlk(read_mu_);
                     queued_this_present_ = true;
                     hold_until_read_ = false;
@@ -1195,7 +1418,50 @@ public:
     }
 
     void PostPresent(uint32_t throttle_frames) {
-        // ALVR PR #3425 Commit 5:
+        const auto interval = GetVsyncInterval();
+
+        // DP-VR hardware VBlank lock with running-start lead time:
+        // Wait until the DisplayPort VBlank that scans out our presented frame, then sleep to
+        // `lead_us` (default 3000us) BEFORE the *next* HW VBlank so `vrcompositor` renders with
+        // the freshest HMD pose and `PresentDirect` (~1.8ms) completes BEFORE VBlank (cutting
+        // 11.1ms of scanout queue delay while staying 1:1 locked at 90.0 Hz!).
+        {
+            std::unique_lock<std::mutex> dvlk(dp_vblank_mu_);
+            if (dp_present_pending_) {
+                dp_present_pending_ = false;
+                const uint64_t wait_seq = dp_target_vblank_seq_ + static_cast<uint64_t>(throttle_frames);
+                const auto max_wait = interval * (1u + throttle_frames) + std::chrono::milliseconds(5);
+                dp_vblank_cv_.wait_for(dvlk, max_wait, [this, wait_seq] {
+                    return dp_vblank_seq_ >= wait_seq || vsync_stop_.load(std::memory_order_acquire) ||
+                           worker_stop_;
+                });
+                const bool has_vb_tp = dp_has_hw_vblank_tp_;
+                const auto vb_tp = dp_last_hw_vblank_tp_;
+                const int64_t period_ns = dp_hw_vblank_period_ns_;
+                dvlk.unlock();
+
+                // Keep default lead time at 0us so vrcompositor & scene apps (e.g. VRChat) get the
+                // full 11.12ms frame budget and PresentDirect lands right after HW VBlank (avoiding
+                // mid-scanout vertical tear lines on the 90 deg CW rotated panel and 45 FPS locks).
+                static const int64_t kLeadUs = []() -> int64_t {
+                    if (const char* env = std::getenv("PICO_DP_LEAD_US")) {
+                        long v = std::strtol(env, nullptr, 10);
+                        if (v >= 0 && v <= 9000) return static_cast<int64_t>(v);
+                    }
+                    return 0;
+                }();
+                if (has_vb_tp && kLeadUs > 0 && period_ns > (kLeadUs + 1000) * 1000LL) {
+                    const auto wake_tp = vb_tp + std::chrono::nanoseconds(period_ns - kLeadUs * 1000LL);
+                    const auto now = std::chrono::steady_clock::now();
+                    if (wake_tp > now) {
+                        std::this_thread::sleep_until(wake_tp);
+                    }
+                }
+                return;
+            }
+        }
+
+        // ALVR PR #3425 Commit 5 (Wi-Fi / USB streaming path):
         // - While idle (`!queued`) or when SteamVR asks to throttle (`throttle_frames > 0`),
         //   keep upstream vsync-grid pacing so idle compositor doesn't spin or hit Xid 32.
         // - For `vrcompositor`'s own textures (`hold_until_read == true`, e.g. empty room / Home /
@@ -1203,7 +1469,6 @@ public:
         //   capped at 1 frame interval) so vrcompositor's right-eye write doesn't overlap our read.
         // - For scene application textures (e.g. VRChat!), return IMMEDIATELY (0 ms hold!) so
         //   holding SteamVR's submit thread never stalls the app or drops FPS!
-        const auto interval = GetVsyncInterval();
         bool queued = false;
         bool hold_read = false;
         uint64_t wait_frame = 0;
@@ -1390,6 +1655,7 @@ private:
     void StopBackgroundThreads() {
         // Stop VSync announcer before encode worker (exact ALVR teardown order).
         vsync_stop_.store(true, std::memory_order_release);
+        dp_vblank_cv_.notify_all();
         if (vsync_thread_.joinable()) {
             vsync_thread_.join();
         }
@@ -1405,6 +1671,7 @@ private:
         }
         if (dropped != 0) MarkRead(dropped);
         read_cv_.notify_all();
+        dp_vblank_cv_.notify_all();
         job_cv_.notify_all();
         if (encode_thread_.joinable()) {
             encode_thread_.join();
@@ -1431,8 +1698,73 @@ private:
             vsync_has_last_tick_ = false;
             vsync_skipped_ = 0;
         }
+        uint32_t hw_vb_log_count = 0;
+        bool has_prev_hw_vb = false;
+        std::chrono::steady_clock::time_point prev_hw_vb{};
+
         while (!vsync_stop_.load(std::memory_order_acquire)) {
             const auto interval = GetVsyncInterval();
+
+            // Hardware DisplayPort VBlank lock (exact Linux equivalent of official
+            // `NvDirectModeModule::BeforeRender` waiting on the DisplayPort VSync event):
+            if (dp_out_.HasHardwareVBlank()) {
+                if (dp_out_.WaitForVBlank(25'000'000ULL)) {
+                    if (vsync_stop_.load(std::memory_order_acquire)) break;
+                    const auto now = std::chrono::steady_clock::now();
+                    if (hw_vb_log_count < 5u) {
+                        const int64_t dt_us =
+                            has_prev_hw_vb
+                                ? std::chrono::duration_cast<std::chrono::microseconds>(now - prev_hw_vb)
+                                      .count()
+                                : 0;
+                        ++hw_vb_log_count;
+                        pico_dp::DpLog("[pico_dp] HW VBlank #%u: dt_us=%lld\n",
+                                       hw_vb_log_count, static_cast<long long>(dt_us));
+                    }
+                    prev_hw_vb = now;
+                    has_prev_hw_vb = true;
+
+                    dp_hw_vblank_count_.fetch_add(1u, std::memory_order_relaxed);
+                    {
+                        std::lock_guard<std::mutex> dvlk(dp_vblank_mu_);
+                        if (dp_has_hw_vblank_tp_) {
+                            const int64_t dt_ns =
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    now - dp_last_hw_vblank_tp_)
+                                    .count();
+                            if (dt_ns > 5'000'000LL && dt_ns < 25'000'000LL) {
+                                dp_hw_vblank_period_ns_ =
+                                    (dp_hw_vblank_period_ns_ * 7LL + dt_ns) / 8LL;
+                            }
+                        }
+                        dp_last_hw_vblank_tp_ = now;
+                        dp_has_hw_vblank_tp_ = true;
+                        ++dp_vblank_seq_;
+                    }
+                    dp_vblank_cv_.notify_all();
+
+                    if (auto* host = vr::VRServerDriverHost()) {
+                        host->VsyncEvent(0.0);
+                    }
+                    {
+                        std::lock_guard<std::mutex> vlk(vsync_mu_);
+                        vsync_last_tick_ = now;
+                        vsync_has_last_tick_ = true;
+                        vsync_next_ = now + interval;
+                    }
+                    continue;
+                }
+                if (vsync_stop_.load(std::memory_order_acquire)) break;
+                // Transient timeout or HW VBlank disabled: reset software grid to avoid catchup burst
+                has_prev_hw_vb = false;
+                {
+                    std::lock_guard<std::mutex> vlk(vsync_mu_);
+                    vsync_next_ = std::chrono::steady_clock::now() + interval;
+                }
+            } else {
+                has_prev_hw_vb = false;
+            }
+
             std::chrono::steady_clock::time_point next{};
             {
                 std::lock_guard<std::mutex> vlk(vsync_mu_);
@@ -1448,6 +1780,11 @@ private:
             // Signed offset (negative if wake overshot): absorbs OS timer jitter instead of drifting!
             const auto now = std::chrono::steady_clock::now();
             const double offset_s = std::chrono::duration<double>(announce - now).count();
+            {
+                std::lock_guard<std::mutex> dvlk(dp_vblank_mu_);
+                ++dp_vblank_seq_;
+            }
+            dp_vblank_cv_.notify_all();
             if (auto* host = vr::VRServerDriverHost()) {
                 host->VsyncEvent(offset_s);
             }
@@ -1465,6 +1802,7 @@ private:
                 vsync_next_ = advance;
             }
         }
+        dp_vblank_cv_.notify_all();
         std::lock_guard<std::mutex> vlk(vsync_mu_);
         vsync_has_last_tick_ = false;
     }
@@ -2153,18 +2491,19 @@ private:
         auto pfn_enum_inst_ext = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
             pfn_get_inst_(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
         std::vector<const char*> inst_exts;
-        auto try_add_inst_ext = [&](const char* name) {
-            if (!pfn_enum_inst_ext) return;
+        auto try_add_inst_ext = [&](const char* name) -> bool {
+            if (!pfn_enum_inst_ext) return false;
             uint32_t cnt = 0;
-            if (pfn_enum_inst_ext(nullptr, &cnt, nullptr) != VK_SUCCESS || cnt == 0) return;
+            if (pfn_enum_inst_ext(nullptr, &cnt, nullptr) != VK_SUCCESS || cnt == 0) return false;
             std::vector<VkExtensionProperties> props(cnt);
             pfn_enum_inst_ext(nullptr, &cnt, props.data());
             for (const auto& p : props) {
                 if (std::strcmp(p.extensionName, name) == 0) {
                     inst_exts.push_back(name);
-                    return;
+                    return true;
                 }
             }
+            return false;
         };
         try_add_inst_ext(VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME);
         try_add_inst_ext(VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME);
@@ -2172,6 +2511,8 @@ private:
         try_add_inst_ext(VK_KHR_DISPLAY_EXTENSION_NAME);
         try_add_inst_ext(VK_EXT_DIRECT_MODE_DISPLAY_EXTENSION_NAME);
         try_add_inst_ext(VK_EXT_ACQUIRE_DRM_DISPLAY_EXTENSION_NAME);
+        const bool has_disp_surf_counter =
+            try_add_inst_ext(VK_EXT_DISPLAY_SURFACE_COUNTER_EXTENSION_NAME);
 
         VkInstanceCreateInfo ici{};
         ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -2267,6 +2608,7 @@ private:
         };
         bool has_ext_sem = false;
         bool has_ext_sem_fd = false;
+        bool has_qf_foreign = false;
         if (auto pfn_enum_dev_ext = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
                 pfn_get_inst_(instance_, "vkEnumerateDeviceExtensionProperties"))) {
             uint32_t cnt = 0;
@@ -2279,8 +2621,27 @@ private:
                     }
                     return false;
                 };
+                bool has_swapchain = false;
                 if (has_ext(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
                     dev_exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+                    has_swapchain = true;
+                }
+                if (has_swapchain && has_disp_surf_counter &&
+                    has_ext(VK_EXT_DISPLAY_CONTROL_EXTENSION_NAME)) {
+                    dev_exts.push_back(VK_EXT_DISPLAY_CONTROL_EXTENSION_NAME);
+                }
+                // DP-VR KMS scanout: render into dma-buf images with a DRM format modifier.
+                if (has_ext(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) &&
+                    has_ext(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME)) {
+                    dev_exts.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+                    dev_exts.push_back(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+                    if (has_ext(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME)) {
+                        dev_exts.push_back(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
+                    }
+                    if (has_ext(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME)) {
+                        dev_exts.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+                        has_qf_foreign = true;
+                    }
                 }
                 if (has_ext(VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME) &&
                     has_ext(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME)) {
@@ -2366,6 +2727,7 @@ private:
             return false;
         }
 
+        dp_out_.SetForeignQueueSupported(has_qf_foreign);
         dp_out_.BindVulkan(instance_, phys_, device_, queue_, queue_family_, mem_props_,
                            pfn_get_inst_, pfn_get_dev_proc_);
         ready_ = true;
@@ -3342,6 +3704,34 @@ private:
     bool vsync_has_last_tick_ = false;
     uint64_t vsync_skipped_ = 0;
 
+    // DP-VR hardware VBlank pacing & telemetry
+    std::mutex dp_vblank_mu_;
+    std::condition_variable dp_vblank_cv_;
+    uint64_t dp_vblank_seq_ = 0;
+    uint64_t dp_target_vblank_seq_ = 0;
+    bool dp_present_pending_ = false;
+    bool dp_has_hw_vblank_tp_ = false;
+    std::chrono::steady_clock::time_point dp_last_hw_vblank_tp_{};
+    int64_t dp_hw_vblank_period_ns_ = 11'118'600LL; // 89.939 Hz PICO Space Pro default
+    bool dp_has_prev_yaw_ = false;
+    float dp_prev_yaw_sub_ = 0.0f;
+    int64_t dp_prev_pose_ts_ns_ = 0;
+    bool dp_motion_log_armed_ = false;
+    uint32_t dp_motion_log_count_ = 0;
+    std::atomic<uint64_t> dp_hw_vblank_count_{0};
+    std::atomic<uint64_t> dp_pose_rx_count_{0};
+    bool dp_stat_init_ = false;
+    std::chrono::steady_clock::time_point dp_stat_window_start_{};
+    uint64_t dp_stat_vb_start_ = 0;
+    uint64_t dp_stat_pose_start_ = 0;
+    uint32_t dp_stat_frames_ = 0;
+    int64_t dp_stat_tl_sum_ = 0;
+    int64_t dp_stat_acq_sum_ = 0;
+    int64_t dp_stat_sub_sum_ = 0;
+    int64_t dp_stat_pres_sum_ = 0;
+    int64_t dp_stat_fence_sum_ = 0;
+    uint32_t dp_stat_layers_max_ = 0;
+
     std::thread encode_thread_;
     std::mutex job_mu_;
     std::condition_variable job_cv_;
@@ -3371,6 +3761,7 @@ private:
     uint32_t enc_force_idr_seq_ = 0;
     float cur_pose_rot_[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     float cur_pose_pos_[3] = {0.0f, 1.6f, 0.0f};
+    float cur_pose_ang_vel_[3] = {0.0f, 0.0f, 0.0f};
     int64_t cur_pose_ts_ns_ = 0;
     int64_t last_ring_ts_ns_ = 0;
     static constexpr uint32_t kPoseRingSize = 360;
@@ -3463,7 +3854,7 @@ class PicoHmdDevice : public vr::ITrackedDeviceServerDriver,
                       public vr::IVRDriverDirectModeComponent {
 public:
     PicoHmdDevice(uint32_t eye_w, uint32_t eye_h, float fps, uint32_t dp_mode, uint32_t dp_rotation)
-        : eye_w_(eye_w), eye_h_(eye_h), fps_(fps) {
+        : eye_w_(eye_w), eye_h_(eye_h), fps_(fps), last_dp_mode_(dp_mode) {
         pose_ = MakePose(false, nullptr, nullptr, nullptr, nullptr);
         direct_vk_.SetTargetEyeSize(eye_w, eye_h);
         direct_vk_.SetRefreshRate(fps);
@@ -3499,15 +3890,15 @@ public:
         vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_UserIpdMeters_Float, last_ipd_);
         vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_UserHeadToEyeDepthMeters_Float, 0.0f);
         vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_DisplayFrequency_Float, fps_);
-        // ALVR Linux Direct-Mode properties:
-        // - DriverDirectModeSendsVsyncEvents_Bool=true: SteamVR uses our VsyncAnnouncer grid
-        //   instead of an unsynchronized internal fake vsync timer.
-        // - SecondsFromVsyncToPhotons_Float = 1/fps: one frame period (streamed display).
-        // - Hmd_AllowsClientToControlTextureIndex / SupportsAppThrottling / SupportsXrTextureSets:
-        //   matches SteamVR Linux direct-mode compositor expectations.
+        // Official `driver_pico.dll::PicoHmd::Activate` (`0x180020308`) sets
+        // `Prop_SecondsFromVsyncToPhotons_Float = 0.0f` for direct DP-VR (HMD ATW handles scanout);
+        // keep `1/fps` for Wi-Fi/USB streamed mode.
+        const float vsync_to_photons =
+            (last_dp_mode_ > 0) ? 0.0f : ((fps_ > 0.0f) ? (1.0f / fps_) : (1.0f / 90.0f));
         vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_SecondsFromVsyncToPhotons_Float,
-                                             (fps_ > 0.0f) ? (1.0f / fps_) : (1.0f / 90.0f));
+                                             vsync_to_photons);
         vr::VRProperties()->SetUint64Property(prop_container_, vr::Prop_CurrentUniverseId_Uint64, 2);
+        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_ReportsTimeSinceVSync_Bool, true);
         vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_IsOnDesktop_Bool, false);
         vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DisplayDebugMode_Bool, false);
         vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_HasDriverDirectModeComponent_Bool,
@@ -3555,24 +3946,53 @@ public:
 
     void UpdateFromBridge(const BridgeTrackingPacket& pkt) {
         if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
-        // Pass null lin/ang velocity for HMD so SteamVR renders at the exact pose we stamp
-        // into the encoded frame's LayerInfo header (eliminates ATW double-extrapolation jitter).
-        vr::DriverPose_t p = MakePose(pkt.hmd_active != 0, pkt.hmd_pos, pkt.hmd_rot, nullptr, nullptr);
+        const float pkt_qn2 = pkt.hmd_rot[0] * pkt.hmd_rot[0] + pkt.hmd_rot[1] * pkt.hmd_rot[1] +
+                              pkt.hmd_rot[2] * pkt.hmd_rot[2] + pkt.hmd_rot[3] * pkt.hmd_rot[3];
+        const bool valid_hmd_quat = (pkt.hmd_active != 0) && std::isfinite(pkt_qn2) && (pkt_qn2 >= 0.5f);
+        // Keep velocity extrapolation off by default (`PICO_DP_USE_VEL=0`) so asynchronous 90.00Hz
+        // USB poses vs 89.939Hz DP VBlank never overshoot and snap backwards on the next USB packet,
+        // and `SubmitLayer` matches exact verbatim HMD quaternions in `pose_ring_`. Set
+        // `PICO_DP_USE_VEL=1` to A/B test SteamVR velocity extrapolation.
+        static const bool kDpUseVel = []() -> bool {
+            const char* env = std::getenv("PICO_DP_USE_VEL");
+            return env && env[0] == '1';
+        }();
+        const float* hmd_lin = (pkt.dp_mode > 0 && kDpUseVel) ? pkt.hmd_lin_vel : nullptr;
+        const float* hmd_ang = (pkt.dp_mode > 0 && kDpUseVel) ? pkt.hmd_ang_vel : nullptr;
+        vr::DriverPose_t p = MakePose(valid_hmd_quat, pkt.hmd_pos, pkt.hmd_rot, hmd_lin, hmd_ang);
         bool ipd_changed = false;
         float new_ipd = last_ipd_;
         bool fps_changed = false;
         float new_fps = fps_;
+        bool dp_mode_changed = false;
         bool fov_changed = false;
         float new_left_fov[4]{};
         float new_right_fov[4]{};
+        bool eye_to_head_changed = false;
+        vr::HmdMatrix34_t new_eye_l{};
+        vr::HmdMatrix34_t new_eye_r{};
         auto valid_fov = [](const float f[4]) {
             return std::isfinite(f[0]) && std::isfinite(f[1]) && std::isfinite(f[2]) &&
                    std::isfinite(f[3]) && f[0] < -0.1f && f[1] > 0.1f && f[2] > 0.1f &&
                    f[3] < -0.1f;
         };
+        auto build_eye_mat = [](const float pos[3], const float rot[4], vr::HmdMatrix34_t& out) {
+            float r[3][3]{};
+            QuatXyzwToMat33(rot, r);
+            for (int row = 0; row < 3; ++row) {
+                for (int col = 0; col < 3; ++col) {
+                    out.m[row][col] = r[row][col];
+                }
+                out.m[row][3] = pos[row];
+            }
+        };
         {
             std::lock_guard<std::mutex> lk(mu_);
             pose_ = p;
+            if (pkt.dp_mode != last_dp_mode_) {
+                last_dp_mode_ = pkt.dp_mode;
+                dp_mode_changed = true;
+            }
             if (pkt.ipd > 0.04f && pkt.ipd < 0.09f && std::fabs(pkt.ipd - last_ipd_) > 1e-4f) {
                 last_ipd_ = pkt.ipd;
                 new_ipd = pkt.ipd;
@@ -3602,6 +4022,35 @@ public:
                     new_right_fov[i] = right_fov_[i];
                 }
             }
+            if (pkt.eye_to_head_valid != 0) {
+                bool diff = !has_eye_to_head_;
+                for (int i = 0; i < 3 && !diff; ++i) {
+                    if (std::fabs(pkt.left_eye_pos[i] - last_left_eye_pos_[i]) > 1e-4f ||
+                        std::fabs(pkt.right_eye_pos[i] - last_right_eye_pos_[i]) > 1e-4f) {
+                        diff = true;
+                    }
+                }
+                for (int i = 0; i < 4 && !diff; ++i) {
+                    if (std::fabs(pkt.left_eye_rot[i] - last_left_eye_rot_[i]) > 1e-4f ||
+                        std::fabs(pkt.right_eye_rot[i] - last_right_eye_rot_[i]) > 1e-4f) {
+                        diff = true;
+                    }
+                }
+                if (diff) {
+                    has_eye_to_head_ = true;
+                    for (int i = 0; i < 3; ++i) {
+                        last_left_eye_pos_[i] = pkt.left_eye_pos[i];
+                        last_right_eye_pos_[i] = pkt.right_eye_pos[i];
+                    }
+                    for (int i = 0; i < 4; ++i) {
+                        last_left_eye_rot_[i] = pkt.left_eye_rot[i];
+                        last_right_eye_rot_[i] = pkt.right_eye_rot[i];
+                    }
+                    build_eye_mat(pkt.left_eye_pos, pkt.left_eye_rot, new_eye_l);
+                    build_eye_mat(pkt.right_eye_pos, pkt.right_eye_rot, new_eye_r);
+                    eye_to_head_changed = true;
+                }
+            }
         }
         {
             pico_dp::DpEyeMetadata ml{};
@@ -3609,12 +4058,16 @@ public:
             for (int i = 0; i < 4; ++i) {
                 ml.fov[i] = pkt.left_fov[i];
                 mr.fov[i] = pkt.right_fov[i];
-                ml.orientation[i] = pkt.hmd_rot[i];
-                mr.orientation[i] = pkt.hmd_rot[i];
+                if (valid_hmd_quat) {
+                    ml.orientation[i] = pkt.hmd_rot[i];
+                    mr.orientation[i] = pkt.hmd_rot[i];
+                }
             }
-            for (int i = 0; i < 3; ++i) {
-                ml.position[i] = pkt.hmd_pos[i];
-                mr.position[i] = pkt.hmd_pos[i];
+            if (valid_hmd_quat) {
+                for (int i = 0; i < 3; ++i) {
+                    ml.position[i] = pkt.hmd_pos[i];
+                    mr.position[i] = pkt.hmd_pos[i];
+                }
             }
             ml.gaze[0] = pkt.left_gaze[0];
             ml.gaze[1] = pkt.left_gaze[1];
@@ -3628,24 +4081,48 @@ public:
                 pkt.enc_force_idr_seq,
                 pkt.hmd_rot,
                 pkt.hmd_pos,
+                pkt.hmd_ang_vel,
                 pkt.timestamp_ns);
         }
         if (ipd_changed) {
             vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_UserIpdMeters_Float, new_ipd);
         }
+        if (eye_to_head_changed) {
+            vr::VRServerDriverHost()->SetDisplayEyeToHead(object_id_, new_eye_l, new_eye_r);
+            if (auto* log = vr::VRDriverLog()) {
+                char msg[256];
+                std::snprintf(
+                    msg, sizeof(msg),
+                    "[pico_linux] SetDisplayEyeToHead: L_pos=[%.4f,%.4f,%.4f] L_rot=[%.4f,%.4f,%.4f,%.4f] R_pos=[%.4f,%.4f,%.4f] R_rot=[%.4f,%.4f,%.4f,%.4f]\n",
+                    pkt.left_eye_pos[0], pkt.left_eye_pos[1], pkt.left_eye_pos[2],
+                    pkt.left_eye_rot[0], pkt.left_eye_rot[1], pkt.left_eye_rot[2], pkt.left_eye_rot[3],
+                    pkt.right_eye_pos[0], pkt.right_eye_pos[1], pkt.right_eye_pos[2],
+                    pkt.right_eye_rot[0], pkt.right_eye_rot[1], pkt.right_eye_rot[2], pkt.right_eye_rot[3]);
+                log->Log(msg);
+            }
+        }
         const bool now_streaming = (pkt.enc_codec != 0 || pkt.dp_mode != 0);
         const bool streaming_started = now_streaming && !streaming_active_;
         streaming_active_ = now_streaming;
-        if (fps_changed || streaming_started) {
+        if (fps_changed || dp_mode_changed || streaming_started) {
             direct_vk_.SetRefreshRate(new_fps);
             vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_DisplayFrequency_Float, new_fps);
-            vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_SecondsFromVsyncToPhotons_Float,
-                                                 (new_fps > 0.0f) ? (1.0f / new_fps) : (1.0f / 90.0f));
+            const float v2p =
+                (pkt.dp_mode > 0) ? 0.0f : ((new_fps > 0.0f) ? (1.0f / new_fps) : (1.0f / 90.0f));
+            vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_SecondsFromVsyncToPhotons_Float, v2p);
         }
         if (fov_changed) {
-            // Notify SteamVR/vrcompositor to immediately re-query GetProjectionRaw()!
-            // Without VREvent_LensDistortionChanged, asymmetric HMD FOV updates are ignored
-            // and symmetric vs asymmetric optical centers diverge by ~20 deg (inverted stereo).
+            vr::HmdRect2_t rect_l{};
+            rect_l.vTopLeft.v[0] = std::tan(new_left_fov[0]);
+            rect_l.vTopLeft.v[1] = std::tan(-new_left_fov[2]);
+            rect_l.vBottomRight.v[0] = std::tan(new_left_fov[1]);
+            rect_l.vBottomRight.v[1] = std::tan(-new_left_fov[3]);
+            vr::HmdRect2_t rect_r{};
+            rect_r.vTopLeft.v[0] = std::tan(new_right_fov[0]);
+            rect_r.vTopLeft.v[1] = std::tan(-new_right_fov[2]);
+            rect_r.vBottomRight.v[0] = std::tan(new_right_fov[1]);
+            rect_r.vBottomRight.v[1] = std::tan(-new_right_fov[3]);
+            vr::VRServerDriverHost()->SetDisplayProjectionRaw(object_id_, rect_l, rect_r);
             vr::VREvent_Data_t ev{};
             vr::VRServerDriverHost()->VendorSpecificEvent(
                 object_id_, vr::VREvent_LensDistortionChanged, ev, 0.0);
@@ -3653,7 +4130,7 @@ public:
                 char msg[256];
                 std::snprintf(
                     msg, sizeof(msg),
-                    "[pico_linux] FOV updated -> VREvent_LensDistortionChanged L=[%.4f,%.4f,%.4f,%.4f] R=[%.4f,%.4f,%.4f,%.4f]\n",
+                    "[pico_linux] FOV updated -> SetDisplayProjectionRaw L=[%.4f,%.4f,%.4f,%.4f] R=[%.4f,%.4f,%.4f,%.4f]\n",
                     new_left_fov[0], new_left_fov[1], new_left_fov[2], new_left_fov[3],
                     new_right_fov[0], new_right_fov[1], new_right_fov[2], new_right_fov[3]);
                 log->Log(msg);
@@ -3662,7 +4139,7 @@ public:
         // Only push TrackedDevicePoseUpdated when a genuinely new HMD pose timestamp arrives;
         // asynchronous hand/controller/keepalive bridge packets carry the previous HMD pose and
         // re-submitting a duplicate pose at a later wall-clock time causes stop-go HMD micro-jitter!
-        if (!has_hmd_pose_ || pkt.timestamp_ns != last_hmd_ts_ns_ || pkt.timestamp_ns == 0) {
+        if (!has_hmd_pose_ || (valid_hmd_quat && (pkt.timestamp_ns != last_hmd_ts_ns_ || pkt.timestamp_ns == 0))) {
             has_hmd_pose_ = true;
             last_hmd_ts_ns_ = pkt.timestamp_ns;
             vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, p, sizeof(vr::DriverPose_t));
@@ -3801,7 +4278,13 @@ private:
     uint32_t eye_w_;
     uint32_t eye_h_;
     float fps_;
+    uint32_t last_dp_mode_ = 0;
     float last_ipd_ = 0.064f;
+    bool has_eye_to_head_ = false;
+    float last_left_eye_pos_[3] = {-0.032f, 0.0f, 0.0f};
+    float last_left_eye_rot_[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    float last_right_eye_pos_[3] = {0.032f, 0.0f, 0.0f};
+    float last_right_eye_rot_[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     // Default to PICO Space Pro (swan) asymmetric optical FOV so even frame 1 has
     // exact stereo convergence; updated dynamically via VREvent_LensDistortionChanged.
     float left_fov_[4] = {-0.9162734f, 0.7417405f, 0.7523713f, -0.7523713f};

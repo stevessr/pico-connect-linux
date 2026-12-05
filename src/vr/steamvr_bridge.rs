@@ -24,7 +24,7 @@ use crate::proto::ps_rpc::{ControllerVibrationEvent, SideType};
 use crate::vr::session::{HAND_JOINT_COUNT, HandSnapshot, VrTrackingHub};
 
 pub const BRIDGE_MAGIC: u32 = 0x5049_434F; // "PICO"
-pub const BRIDGE_VERSION: u32 = 5;
+pub const BRIDGE_VERSION: u32 = 6;
 pub const SHM_MAGIC: u32 = 0x5056_4B46; // "PVKF" (PICO Vulkan Frame)
 pub const ENCODED_MAGIC: u32 = 0x5045_4E43; // "PENC" (Zero-copy NVENC encoded eye frame)
 pub const SHM_MAX_W: usize = 16384;
@@ -122,7 +122,7 @@ impl From<&HandSnapshot> for BridgeHandData {
     }
 }
 
-/// Binary tracking packet sent from Rust server -> C++ `driver_pico_linux.so` over `vr-bridge.sock` (1896 bytes).
+/// Binary tracking packet sent from Rust server -> C++ `driver_pico_linux.so` over `vr-bridge.sock` (1960 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BridgeTrackingPacket {
@@ -177,6 +177,13 @@ pub struct BridgeTrackingPacket {
     // Left & Right OpenXR 26-joint hand tracking (PICO Space Pro hand tracking passthrough)
     pub left_hand: BridgeHandData,
     pub right_hand: BridgeHandData,
+    // Eye-to-Head transforms from HMD `ViewLocationsEvent` (canted optics + Z eye depth)
+    pub eye_to_head_valid: u32,
+    pub eye_to_head_pad: u32,
+    pub left_eye_pos: [f32; 3],
+    pub left_eye_rot: [f32; 4], // x, y, z, w
+    pub right_eye_pos: [f32; 3],
+    pub right_eye_rot: [f32; 4], // x, y, z, w
 }
 
 /// Wire header sent from `driver_pico_linux.so` zero-copy NVENC over `vr-encoded.sock` (104 bytes).
@@ -201,7 +208,7 @@ pub struct EncodedEyePacketHeader {
     pub encode_finish_ms: i64,
 }
 
-const _: () = assert!(std::mem::size_of::<BridgeTrackingPacket>() == 1896);
+const _: () = assert!(std::mem::size_of::<BridgeTrackingPacket>() == 1960);
 const _: () = assert!(std::mem::size_of::<EncodedEyePacketHeader>() == 104);
 
 /// Binary haptic feedback packet sent from C++ `driver_pico_linux.so` -> Rust server.
@@ -374,6 +381,12 @@ pub fn spawn_steamvr_driver_bridge(
                                             right_grip: snap.right_controller.grip,
                                             left_hand: BridgeHandData::from(&snap.left_hand),
                                             right_hand: BridgeHandData::from(&snap.right_hand),
+                                            eye_to_head_valid: u32::from(snap.eye_to_head_valid),
+                                            eye_to_head_pad: 0,
+                                            left_eye_pos: snap.left_eye_pos,
+                                            left_eye_rot: snap.left_eye_rot,
+                                            right_eye_pos: snap.right_eye_pos,
+                                            right_eye_rot: snap.right_eye_rot,
                                         };
                                         let bytes = unsafe {
                                             std::slice::from_raw_parts(
@@ -662,7 +675,7 @@ mod tests {
     #[test]
     fn bridge_abi_struct_sizes_match_cpp() {
         assert_eq!(std::mem::size_of::<BridgeHandData>(), 792);
-        assert_eq!(std::mem::size_of::<BridgeTrackingPacket>(), 1896);
+        assert_eq!(std::mem::size_of::<BridgeTrackingPacket>(), 1960);
         assert_eq!(std::mem::size_of::<EncodedEyePacketHeader>(), 104);
         assert_eq!(std::mem::size_of::<BridgeHapticPacket>(), 20);
         assert_eq!(std::mem::size_of::<ShmFrameHeader>(), 128);

@@ -478,6 +478,11 @@ pub struct VrTrackingState {
     pub right_controller: ControllerSnapshot,
     pub left_fov: FovSnapshot,
     pub right_fov: FovSnapshot,
+    pub eye_to_head_valid: bool,
+    pub left_eye_pos: [f32; 3],
+    pub left_eye_rot: [f32; 4],
+    pub right_eye_pos: [f32; 3],
+    pub right_eye_rot: [f32; 4],
     pub ipd: f32,
     pub refresh_rate: f32,
     pub render_eye_width: u32,
@@ -520,6 +525,11 @@ impl Default for VrTrackingState {
                 up: 0.7523713,
                 down: -0.7523713,
             },
+            eye_to_head_valid: false,
+            left_eye_pos: [-0.032, 0.0, 0.0],
+            left_eye_rot: [0.0, 0.0, 0.0, 1.0],
+            right_eye_pos: [0.032, 0.0, 0.0],
+            right_eye_rot: [0.0, 0.0, 0.0, 1.0],
             ipd: 0.064,
             refresh_rate: 90.0,
             render_eye_width: 3840,
@@ -694,12 +704,20 @@ impl VrTrackingHub {
     }
 
     pub fn on_device_pose(&self, ev: &DevicePoseEvent) {
+        use std::sync::atomic::{AtomicI64, AtomicU32};
+        static MOTION_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
+        static LAST_LOG_TS_NS: AtomicI64 = AtomicI64::new(0);
+        static PREV_HEAD_TS_NS: AtomicI64 = AtomicI64::new(0);
+        static PREV_HEAD_QY_BITS: AtomicU32 = AtomicU32::new(0);
+        let mut log_sample: Option<(i64, [f32; 4], Option<(i64, [f32; 4])>, u64)> = None;
         {
             let mut st = self.state.write().unwrap();
             // HMD `NotifyUpdateDevicePose` packs both `KDeviceTypeHead` (primary predicted
             // head pose) and `KDeviceTypeHeadBackup` (secondary backup prediction timestamp)
             // in the same `pose_arr`. Never let `HeadBackup` overwrite primary `Head`!
             let mut saw_primary_head = false;
+            let mut primary_dt_us = 0i64;
+            let mut primary_head: Option<PoseSnapshot> = None;
             let mut backup_head: Option<PoseSnapshot> = None;
             for p in &ev.pose_arr {
                 let dev = DeviceType::try_from(p.device_type).unwrap_or(DeviceType::KDeviceTypeUndef);
@@ -709,12 +727,29 @@ impl VrTrackingHub {
                     .unwrap_or(SideType::KSideUndef);
                 match (dev, side) {
                     (DeviceType::KDeviceTypeHead, _) => {
-                        st.hmd = PoseSnapshot::from(p);
-                        saw_primary_head = true;
-                        trace!(pos = ?st.hmd.position, rot = ?st.hmd.orientation, "HMD 6DoF pose");
+                        let snap = PoseSnapshot::from(p);
+                        let q = snap.orientation;
+                        let norm2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+                        if p.active && norm2.is_finite() && norm2 >= 0.5 {
+                            let prev_ts = PREV_HEAD_TS_NS.swap(snap.timestamp_ns, Ordering::Relaxed);
+                            primary_dt_us = if prev_ts > 0 {
+                                (snap.timestamp_ns - prev_ts) / 1000
+                            } else {
+                                0
+                            };
+                            primary_head = Some(snap.clone());
+                            st.hmd = snap;
+                            saw_primary_head = true;
+                            trace!(pos = ?st.hmd.position, rot = ?st.hmd.orientation, "HMD 6DoF pose");
+                        }
                     }
                     (DeviceType::KDeviceTypeHeadBackup, _) => {
-                        backup_head = Some(PoseSnapshot::from(p));
+                        let snap = PoseSnapshot::from(p);
+                        let q = snap.orientation;
+                        let norm2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+                        if p.active && norm2.is_finite() && norm2 >= 0.5 {
+                            backup_head = Some(snap);
+                        }
                     }
                     (DeviceType::KDeviceTypeHandController, SideType::KSideLeft) => {
                         st.left_controller_pose = PoseSnapshot::from(p);
@@ -731,18 +766,107 @@ impl VrTrackingHub {
                     _ => {}
                 }
             }
+            if let Some(ref ph) = primary_head {
+                let prev_qy = f32::from_bits(PREV_HEAD_QY_BITS.swap(ph.orientation[1].to_bits(), Ordering::Relaxed));
+                let dqy = (ph.orientation[1] - prev_qy).abs();
+                let prev_log = LAST_LOG_TS_NS.load(Ordering::Relaxed);
+                if dqy > 0.008
+                    && MOTION_LOG_COUNT.load(Ordering::Relaxed) < 12
+                    && (prev_log == 0 || ph.timestamp_ns - prev_log >= 25_000_000)
+                {
+                    LAST_LOG_TS_NS.store(ph.timestamp_ns, Ordering::Relaxed);
+                    MOTION_LOG_COUNT.fetch_add(1, Ordering::Relaxed);
+                    let bk = backup_head
+                        .as_ref()
+                        .map(|b| ((b.timestamp_ns - ph.timestamp_ns) / 1000, b.orientation));
+                    log_sample = Some((primary_dt_us, ph.orientation, bk, ph.location_flags));
+                }
+            }
             if !saw_primary_head {
                 if let Some(bh) = backup_head {
                     st.hmd = bh;
                 }
             }
         }
+        if let Some((dt_us, rot, backup, flags)) = log_sample {
+            info!(
+                dt_us,
+                rot = ?rot,
+                backup = ?backup,
+                flags,
+                "HMD moving DevicePose sample"
+            );
+        }
         self.bridge_notify.notify_one();
         self.broadcast_ipc();
     }
 
     pub fn on_view_locations(&self, ev: &ViewLocationsEvent) {
-        trace!(views = ev.pose_arr.len(), ts = ev.timestamp_ns, "ViewLocationsEvent");
+        if ev.pose_arr.len() < 2 {
+            trace!(views = ev.pose_arr.len(), ts = ev.timestamp_ns, "ViewLocationsEvent (< 2 views)");
+            return;
+        }
+        let mut left_pose: Option<PoseSnapshot> = None;
+        let mut right_pose: Option<PoseSnapshot> = None;
+        for (idx, p) in ev.pose_arr.iter().enumerate() {
+            let snap = PoseSnapshot::from(p);
+            let q = snap.orientation;
+            let n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+            if !n2.is_finite() || n2 < 0.5 {
+                continue;
+            }
+            let side = p
+                .hand_side
+                .and_then(|s| SideType::try_from(s).ok())
+                .unwrap_or(SideType::KSideUndef);
+            match side {
+                SideType::KSideLeft => left_pose = Some(snap),
+                SideType::KSideRight => right_pose = Some(snap),
+                _ => {
+                    if idx == 0 && left_pose.is_none() {
+                        left_pose = Some(snap);
+                    } else if idx == 1 && right_pose.is_none() {
+                        right_pose = Some(snap);
+                    }
+                }
+            }
+        }
+        let (Some(lp), Some(rp)) = (left_pose, right_pose) else {
+            return;
+        };
+        let mut changed = false;
+        let mut first = false;
+        {
+            let mut st = self.state.write().unwrap();
+            let diff = |a: &[f32], b: &[f32]| -> bool {
+                a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > 1e-4)
+            };
+            if !st.eye_to_head_valid
+                || diff(&st.left_eye_pos, &lp.position)
+                || diff(&st.left_eye_rot, &lp.orientation)
+                || diff(&st.right_eye_pos, &rp.position)
+                || diff(&st.right_eye_rot, &rp.orientation)
+            {
+                first = !st.eye_to_head_valid;
+                st.eye_to_head_valid = true;
+                st.left_eye_pos = lp.position;
+                st.left_eye_rot = lp.orientation;
+                st.right_eye_pos = rp.position;
+                st.right_eye_rot = rp.orientation;
+                changed = true;
+            }
+        }
+        if first || changed {
+            info!(
+                left_pos = ?lp.position,
+                left_rot = ?lp.orientation,
+                right_pos = ?rp.position,
+                right_rot = ?rp.orientation,
+                "HMD ViewLocationsEvent (EyeToHead) updated"
+            );
+            self.bridge_notify.notify_one();
+            self.broadcast_ipc();
+        }
     }
 
     pub fn on_controller_button(&self, ev: &ControllerButtonEvent) {

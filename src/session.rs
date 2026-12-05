@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -28,6 +28,7 @@ use uuid::Uuid;
 use crate::desktop::capture::spawn_desktop_video_streamer;
 use crate::desktop::display::{
     apply_os_display_layout, detect_displays, detect_kscreen_logical_rects,
+    set_pico_hmd_outputs_enabled,
 };
 use crate::desktop::input::VirtualInputDevice;
 use crate::desktop::virtual_display::VirtualDisplayManager;
@@ -44,7 +45,7 @@ use crate::proto::ps_rpc::pico_connect::{
     ChangeDisplayStreamingParamResponse, ChangeDisplayWindowLayoutEvent, ChangeFrameRateEvent,
     ChangeHalfFrameRateFlagEvent, ClipboardUpdateEvent, CloseDisplayRequest, CloseDisplayResponse,
     ConnectToExternalDeviceRequest, ConnectToExternalDeviceResponse, DesktopStreamingHmdEvent,
-    DisconnectFromPeerDeviceRequest, DisconnectFromPeerDeviceResponse, DisplayInfo,
+    DisconnectFromPeerDeviceRequest, DisconnectFromPeerDeviceResponse, DisplayInfo, DisplayType,
     DisplayStreamingParam, DynamicCommandEvent, GetSteamVrStateRequest,
     GetSteamVrStateResponse, InitializeSteamVrDriverRequest, InitializeSteamVrDriverResponse,
     InputDeviceEvent, LaunchDisplayRequest, LaunchDisplayResponse, LaunchSteamVrRequest,
@@ -61,7 +62,8 @@ use crate::proto::ps_rpc::pico_connect::{
     StopDisplayStreamingResponse, StopSteamVrDriverRequest, StopSteamVrDriverResponse,
     StopSteamVrStreamingRequest, StopSteamVrStreamingResponse, StreamingContentType,
     UpdateDesktopStreamingStatisticsEvent, UpdateDisplayLayoutEvent, UpdateGameEnvStateEvent,
-    UpdateSteamVrStateEvent, UpdateStreamingStatisticsEvent, XrShellInputButtonEvent,
+    UpdateDeviceStateEvent, UpdateSteamVrStateEvent, UpdateStreamingStatisticsEvent,
+    XrShellInputButtonEvent,
 };
 use crate::proto::ps_rpc::video_codec_config::{VideoBitDepth, VideoCodecType};
 use crate::proto::ps_rpc::{
@@ -170,6 +172,10 @@ pub struct ServerConfig {
 }
 
 /// Build the default advertised PC device name using the system hostname (e.g. `my-pc (Linux)`).
+/// True while a DP-VR session owns the PICO DP output (KDE must keep it disabled for the lease).
+/// The runtime's DP-desktop keeper only re-enables the output in KDE while this is false.
+pub static DPVR_OUTPUT_HELD: AtomicBool = AtomicBool::new(false);
+
 pub fn default_device_name() -> String {
     #[cfg(unix)]
     let host = {
@@ -329,10 +335,17 @@ impl ServerConfig {
         }
     }
 
-    /// Exact official PICO Connect v20.6.7 wire `config_json_string` schema (`game`, `desktop`,
-    /// `connect`, `audio`), verified directly from `InitializePICOConnectInfoEvent` in official
-    /// `PICOConnect-v20.6.7.8` Electron `app.asar` (`lp(e)` / `up(e)` / `pp(e)`).
-    pub fn default_config_json(&self) -> String {
+    /// Sub-object `game` of the official PICO Connect v20.6.7 config JSON.
+    ///
+    /// Connection-level configs (`ApplyConnectPermissionResponse`, `ConnectToExternalDeviceResponse`,
+    /// `UpdateDeviceStateEvent`) carry the full `{"game": ..., "desktop": ...}` object (the HMD
+    /// reads `/game/dpMode` there to switch its DP-in link mode). A SteamVR
+    /// `SetStreamingSessionParamRequest` however must carry THIS flat object: the HMD's
+    /// `VideoRenderOpenXR::StartRender` treats `config_json` as the game config and
+    /// `updateDPMode` reads a top-level `dpMode` (verified in the headset's
+    /// `libstreaming_server.so`); with the nested form it sees `dp_mode == 0` and rejects a
+    /// video-less DP-VR session with "Invalid Param".
+    pub fn default_game_config_value(&self) -> serde_json::Value {
         let codec_str = match self.codec {
             VideoCodecType::KH265 => "hevc",
             VideoCodecType::KAv1 => "av1",
@@ -342,7 +355,6 @@ impl ServerConfig {
         let mbps = (self.vr_bitrate_kbps / 1000).clamp(20, self.max_vr_bitrate_kbps() / 1000);
         let bit_depth = self.effective_bit_depth();
         let sharpen = (self.sharpen_rate.min(95) as f64) / 100.0;
-        let desk_sharpen = (self.desktop_sharpen_rate.min(95) as f64) / 100.0;
         let gamma = if self.gamma.is_finite() {
             self.gamma.clamp(0.5, 1.5)
         } else {
@@ -374,52 +386,96 @@ impl ServerConfig {
             .collect::<Vec<_>>();
 
         serde_json::json!({
-            "game": {
-                "resolution": {
-                    "width": vr_w,
-                    "height": vr_h
-                },
-                "bitrateMbps": mbps,
-                "autoBitrate": self.auto_bitrate,
-                "codec": codec_str,
-                "bitDepth": bit_depth,
-                "bright": 1,
-                "saturation": 1.2,
-                "contrast": 1,
-                "sharpenRate": sharpen,
-                "colorMode": effective_color,
-                "gamma": effective_gamma,
-                "frameBuffer": self.frame_buffer,
-                "asw": self.asw_enabled && !self.dpvr_mode,
-                "superResolution": self.super_resolution,
-                "dpMode": self.effective_dp_mode(),
-                "faceTrackingMode": ft_mode,
-                "faceTrackingTransferProtocol": if self.enable_face_tracking { 2 } else { 0 },
-                "controllerSensitivity": 25,
-                "hmdSensitivity": 33,
-                "performancePanel": self.performance_panel,
-                "handTracking": self.enable_hand_tracking,
-                "alpha_extension": false,
-                "depth_extension": false,
-                "vstChromaKey": {
-                    "enabled": false,
-                    "algorithm": 3,
-                    "keyColor": [1, 0.35, 0.37],
-                    "similarity": 0.1,
-                    "smoothness": 0.03,
-                    "spill": 0,
-                    "saturationGuard": 0.18,
-                    "svWeight": 0.25,
-                    "transparency": 1,
-                    "historyColors": [],
-                    "edgeSmoothing": true
-                },
-                "bodyTracker": body_joints,
-                "controllerOffset": {
-                    "left": { "x": 0, "y": 0, "z": 0, "pitch": 0, "yaw": 0, "roll": 0 },
-                    "right": { "x": 0, "y": 0, "z": 0, "pitch": 0, "yaw": 0, "roll": 0 }
-                }
+            "resolution": {
+                "width": vr_w,
+                "height": vr_h
             },
+            "bitrateMbps": mbps,
+            "autoBitrate": self.auto_bitrate,
+            "codec": codec_str,
+            "bitDepth": bit_depth,
+            "bright": 1,
+            "saturation": 1.2,
+            "contrast": 1,
+            "sharpenRate": sharpen,
+            "colorMode": effective_color,
+            "gamma": effective_gamma,
+            "frameBuffer": self.frame_buffer,
+            "asw": self.asw_enabled && !self.dpvr_mode,
+            "superResolution": self.super_resolution,
+            "dpMode": self.effective_dp_mode(),
+            "faceTrackingMode": ft_mode,
+            "faceTrackingTransferProtocol": if self.enable_face_tracking { 2 } else { 0 },
+            "controllerSensitivity": 25,
+            "hmdSensitivity": 33,
+            "performancePanel": self.performance_panel,
+            "handTracking": self.enable_hand_tracking,
+            "alpha_extension": false,
+            "depth_extension": false,
+            "vstChromaKey": {
+                "enabled": false,
+                "algorithm": 3,
+                "keyColor": [1, 0.35, 0.37],
+                "similarity": 0.1,
+                "smoothness": 0.03,
+                "spill": 0,
+                "saturationGuard": 0.18,
+                "svWeight": 0.25,
+                "transparency": 1,
+                "historyColors": [],
+                "edgeSmoothing": true
+            },
+            "bodyTracker": body_joints,
+            "controllerOffset": {
+                "left": { "x": 0, "y": 0, "z": 0, "pitch": 0, "yaw": 0, "roll": 0 },
+                "right": { "x": 0, "y": 0, "z": 0, "pitch": 0, "yaw": 0, "roll": 0 }
+            }
+        })
+    }
+
+    pub fn default_audio_config_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "mic": true,
+            "micVolume": 50,
+            "output": "both",
+            "changeDefaultMic": true,
+            "micDenoise": true,
+            "desktopSpatialAudioEnabled": false
+        })
+    }
+
+    /// Flat `game` config for SteamVR `SetStreamingSessionParamRequest.config_json`.
+    pub fn default_game_config_json(&self) -> String {
+        self.default_game_config_value().to_string()
+    }
+
+    /// Full config for connection-level events (`ApplyConnectPermissionResponse`,
+    /// `ConnectToExternalDeviceResponse`, `UpdateDeviceStateEvent`).
+    ///
+    /// The HMD runs `ApplyPeerDpModeFromConfig` on `/game/dpMode` from the permission response and
+    /// from `UpdateDeviceStateEvent`: `SetDynamicLinkMode(0)` re-muxes its Type-C DP-in lanes and
+    /// toggles HPD, which on this link repeatedly wedged or killed the USB CSP device right after
+    /// connecting. So announce `dpMode = 0` while connecting and only announce the real DP mode
+    /// (via `UpdateDeviceStateEvent`) when a DP-VR session actually starts.
+    pub fn connection_config_json(&self, announce_dp: bool) -> String {
+        let mut v: serde_json::Value =
+            serde_json::from_str(&self.default_config_json()).unwrap_or_default();
+        if !announce_dp {
+            if let Some(game) = v.get_mut("game").and_then(|g| g.as_object_mut()) {
+                game.insert("dpMode".to_string(), serde_json::json!(0));
+            }
+        }
+        v.to_string()
+    }
+
+    /// Exact official PICO Connect v20.6.7 wire `config_json_string` schema (`game`, `desktop`,
+    /// `connect`, `audio`), verified directly from `InitializePICOConnectInfoEvent` in official
+    /// `PICOConnect-v20.6.7.8` Electron `app.asar` (`lp(e)` / `up(e)` / `pp(e)`).
+    pub fn default_config_json(&self) -> String {
+        let desk_sharpen = (self.desktop_sharpen_rate.min(95) as f64) / 100.0;
+
+        serde_json::json!({
+            "game": self.default_game_config_value(),
             "desktop": {
                 "sharpenRate": desk_sharpen,
                 "mipmapBias": -0.25,
@@ -433,14 +489,8 @@ impl ServerConfig {
                 "confirmWirelessConnect": false,
                 "autoKmReverseControl": self.pch_enabled
             },
-            "audio": {
-                "mic": true,
-                "micVolume": 50,
-                "output": "both",
-                "changeDefaultMic": true,
-                "micDenoise": true,
-                "desktopSpatialAudioEnabled": false
-            }
+            "audio": self.default_audio_config_value(),
+            "virtualDisplays": []
         })
         .to_string()
     }
@@ -537,6 +587,18 @@ pub struct PeerSession {
     peer_connected: bool,
     /// Stage 2: Headset actually connected via `ConnectToExternalDeviceRequest` (or active stream).
     app_connected: bool,
+    /// This session disabled the PICO DP output in KWin so the SteamVR driver could lease it;
+    /// re-enable it (DP desktop mode) when the session ends.
+    dp_output_released: Arc<AtomicBool>,
+    /// Set to stop the background "keep the PICO DP output away from KDE" watcher.
+    dp_watch_stop: Arc<AtomicBool>,
+    /// Whether the HMD has been told the real `game.dpMode` (see `connection_config_json`).
+    dp_announced: bool,
+    /// Last DP-VR `SetStreamingSessionParamRequest` (content type + session param), kept so it
+    /// can be re-sent while the HMD rejects it until the DP-VR signal is up.
+    dpvr_session_param: Option<(i32, SessionParam)>,
+    dpvr_param_retry_at: Option<tokio::time::Instant>,
+    dpvr_param_retries: u32,
 }
 
 impl PeerSession {
@@ -604,6 +666,12 @@ impl PeerSession {
             vr_config_dirty: false,
             peer_connected: false,
             app_connected: false,
+            dp_output_released: Arc::new(AtomicBool::new(false)),
+            dp_watch_stop: Arc::new(AtomicBool::new(true)),
+            dp_announced: false,
+            dpvr_session_param: None,
+            dpvr_param_retry_at: None,
+            dpvr_param_retries: 0,
         }
     }
 
@@ -869,6 +937,15 @@ impl PeerSession {
                         break;
                     }
                 }
+                _ = async {
+                    match self.dpvr_param_retry_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    self.dpvr_param_retry_at = None;
+                    self.resend_dpvr_session_param().await;
+                }
                 _ = keepalive_tick.tick() => {
                     if self.peer_connected {
                         let req = KeepAliveReq {
@@ -882,7 +959,7 @@ impl PeerSession {
                             self.alloc_req_id(),
                             &req,
                         );
-                        if self.sender.send(CHANNEL_RPC_MAIN, wire).await.is_err() {
+                        if self.sender.try_send_ctrl(CHANNEL_RPC_MAIN, wire).is_err() {
                             break;
                         }
                     }
@@ -899,7 +976,9 @@ impl PeerSession {
                             self.alloc_req_id(),
                             &req,
                         );
-                        let _ = self.sender.send(CHANNEL_RPC_MAIN, wire).await;
+                        if self.sender.try_send_ctrl(CHANNEL_RPC_MAIN, wire).is_err() {
+                            break;
+                        }
                     }
                 }
             }
@@ -909,6 +988,7 @@ impl PeerSession {
         self.stop_desktop_streaming();
         self.stop_vr_streaming();
         self.stop_audio_streams();
+        self.restore_dp_output().await;
         self.vr_hub.set_stream_encoder(0, 0);
         self.vr_hub.reset_tracking_inputs();
         if let Some(st) = &self.status {
@@ -917,6 +997,112 @@ impl PeerSession {
                     guard.connected_peer = None;
                 }
             }
+        }
+    }
+
+    /// Take the PICO DP connector away from the KDE desktop so `driver_pico_linux.so` can lease
+    /// it and drive the DP-VR timing (official: `ApplyLocalDpModeToDirectMode`).
+    async fn release_dp_output_for_vr(&mut self) {
+        // Test switch: keep KWin driving the PICO DP output during DP-VR (no lease), to compare the
+        // HMD's DP-VR capture of KWin's signal vs. the driver's Vulkan/DRM-lease signal.
+        if crate::vr::steamvr_bridge::pico_data_dir().join("dp-no-release").exists() {
+            warn!("dp-no-release flag present: leaving PICO DP output to KDE during DP-VR (test mode)");
+            return;
+        }
+        // The HMD suspends its DP-in link while a USB session connects (`closeDPLink`) and only
+        // brings it back a few seconds after it is told `dpMode`, at which point KWin re-enables
+        // DP-1 as a desktop monitor. Keep watching for a while and take it away from KDE as soon
+        // as it (re)appears, so the driver can lease it.
+        DPVR_OUTPUT_HELD.store(true, Ordering::Relaxed);
+        self.dp_watch_stop.store(true, Ordering::Relaxed);
+        let stop = Arc::new(AtomicBool::new(false));
+        self.dp_watch_stop = Arc::clone(&stop);
+        let released = Arc::clone(&self.dp_output_released);
+        let status = self.status.clone();
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            while !stop.load(Ordering::Relaxed) && tokio::time::Instant::now() < deadline {
+                match tokio::task::spawn_blocking(|| set_pico_hmd_outputs_enabled(false)).await {
+                    Ok(Ok(changed)) if !changed.is_empty() => {
+                        released.store(true, Ordering::Relaxed);
+                        info!(outputs = ?changed, "released PICO DP output from KDE desktop for DP-VR lease");
+                        push_runtime_log(
+                            &status,
+                            format!("DP-VR: disabled {} in KDE so SteamVR can lease it", changed.join(", ")),
+                        );
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => debug!("PICO DP output release check failed: {e}"),
+                    Err(e) => warn!("release PICO DP output task failed: {e}"),
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        });
+    }
+
+    /// Give the PICO DP connector back to the KDE desktop (DP desktop mode) if this session took it.
+    async fn restore_dp_output(&mut self) {
+        self.dp_watch_stop.store(true, Ordering::Relaxed);
+        DPVR_OUTPUT_HELD.store(false, Ordering::Relaxed);
+        if !self.dp_output_released.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        match tokio::task::spawn_blocking(|| set_pico_hmd_outputs_enabled(true)).await {
+            Ok(Ok(changed)) => {
+                info!(outputs = ?changed, "restored PICO DP output to KDE desktop");
+            }
+            Ok(Err(e)) => warn!("failed to restore PICO DP output: {e}"),
+            Err(e) => warn!("restore PICO DP output task failed: {e}"),
+        }
+    }
+
+    /// Tell the HMD the current DP mode via `UpdateDeviceStateEvent` (it then re-muxes its DP-in).
+    async fn announce_dp_mode(&mut self, announce: bool) {
+        if !self.app_connected || self.dp_announced == announce {
+            return;
+        }
+        self.dp_announced = announce;
+        let ev = UpdateDeviceStateEvent {
+            hmd_device_info: self.hmd_device_info.clone(),
+            external_device_info: Some(self.cfg.local_device_info()),
+            connection_type: self.connection_type() as i32,
+            state_type: PicoConnectStateType::KPicoConnectStateConnected as i32,
+            config_json_string: self.cfg.connection_config_json(announce),
+        };
+        match self
+            .send_switch_notify(event_types::UPDATE_DEVICE_STATE, &ev)
+            .await
+        {
+            Ok(()) => info!(
+                dp_mode = if announce { self.cfg.effective_dp_mode() } else { 0 },
+                "announced DP mode to HMD via UpdateDeviceStateEvent"
+            ),
+            Err(e) => warn!("failed sending UpdateDeviceStateEvent (DP mode): {e}"),
+        }
+    }
+
+    /// Re-send the DP-VR `SetStreamingSessionParamRequest` (the HMD answers `Invalid Param`
+    /// until it receives the DP-VR signal from the leased connector).
+    async fn resend_dpvr_session_param(&mut self) {
+        if self.active_vr.is_none() || !self.cfg.dpvr_mode {
+            return;
+        }
+        let Some((content_type, session_param)) = self.dpvr_session_param.clone() else {
+            return;
+        };
+        let set_req = SetStreamingSessionParamRequest {
+            request_id: Uuid::new_v4().to_string().into_bytes(),
+            content_type,
+            session_param: Some(session_param),
+            config_json: self.cfg.default_game_config_json().into_bytes(),
+            audio_config: Vec::new(),
+        };
+        info!(attempt = self.dpvr_param_retries, "re-sending DP-VR SetStreamingSessionParamRequest");
+        if let Err(e) = self
+            .send_switch_request(event_types::SET_STREAMING_SESSION_PARAM_REQ, &set_req)
+            .await
+        {
+            warn!("failed re-sending DP-VR SetStreamingSessionParamRequest: {e}");
         }
     }
 
@@ -1185,13 +1371,16 @@ impl PeerSession {
                 info!(enable, "updated sync_layout_to_os");
             }
             TrackingControlCmd::SteamVrDriverStateChanged(connected) => {
+                if !connected && self.active_vr.is_some() {
+                    self.stop_vr_streaming();
+                }
                 if self.app_connected {
-                    let state = if self.active_vr.is_some() {
-                        SteamVrState::KSteamVrStateStreaming
-                    } else if connected {
-                        SteamVrState::KSteamVrStateConnected
-                    } else {
+                    let state = if !connected {
                         SteamVrState::KSteamVrStateInstalled
+                    } else if self.active_vr.is_some() {
+                        SteamVrState::KSteamVrStateStreaming
+                    } else {
+                        SteamVrState::KSteamVrStateConnected
                     };
                     let ev = UpdateSteamVrStateEvent {
                         steamvr_state: state as i32,
@@ -1228,6 +1417,23 @@ impl PeerSession {
                     self.apply_cfg_to_vr_driver();
                 } else {
                     self.vr_config_dirty = true;
+                }
+                // Official service: "game.dpMode changed via client ChangeConfigEvent, broadcast
+                // UpdateDeviceStateEvent to prepared peers" — tell the HMD about the new config.
+                if self.app_connected {
+                    let ev = UpdateDeviceStateEvent {
+                        hmd_device_info: self.hmd_device_info.clone(),
+                        external_device_info: Some(self.cfg.local_device_info()),
+                        connection_type: self.connection_type() as i32,
+                        state_type: PicoConnectStateType::KPicoConnectStateConnected as i32,
+                        config_json_string: self.cfg.connection_config_json(self.dp_announced),
+                    };
+                    if let Err(e) = self
+                        .send_switch_notify(event_types::UPDATE_DEVICE_STATE, &ev)
+                        .await
+                    {
+                        warn!("failed sending UpdateDeviceStateEvent after config change: {e}");
+                    }
                 }
                 info!(
                     dpvr = self.cfg.dpvr_mode,
@@ -1573,6 +1779,12 @@ impl PeerSession {
                                 hmd_ver = %ka.service_version,
                                 "KeepAliveReq on USB before ConnectPeerServiceResp"
                             );
+                            // If the HMD is still pinging a stale previous connection_id before
+                            // accepting our fresh ConnectPeerServiceReq, do not ACK it — letting
+                            // the stale session expire immediately unblocks handshake!
+                            if !ka.connection_id.is_empty() && ka.connection_id != self.connection_id {
+                                return Ok(());
+                            }
                         } else {
                             trace!(ts = ka.timestamp, "KeepAliveReq");
                         }
@@ -1583,7 +1795,7 @@ impl PeerSession {
                             service_version: "2.5.6.7".to_string(),
                         };
                         let wire = encode_response_proto(req.request_id, 0, &resp);
-                        self.sender.send(CHANNEL_RPC_MAIN, wire).await?;
+                        self.sender.try_send_ctrl(CHANNEL_RPC_MAIN, wire)?;
                     }
                     streaming_cmd::CLOCK_SYNC => {
                         let t2 = now_us();
@@ -1596,7 +1808,7 @@ impl PeerSession {
                             t3_us: t3,
                         };
                         let wire = encode_response_proto(req.request_id, 0, &resp);
-                        self.sender.send(CHANNEL_RPC_MAIN, wire).await?;
+                        self.sender.try_send_ctrl(CHANNEL_RPC_MAIN, wire)?;
                     }
                     streaming_cmd::PROCESS_SERVICE_REQUEST => {
                         let em = EventMessage::decode(req.body.as_slice())?;
@@ -1832,7 +2044,7 @@ impl PeerSession {
                     connection_type: self.connection_type() as i32,
                     state_type: PicoConnectStateType::KPicoConnectStateIdle as i32,
                     app_info: Some(self.cfg.app_info()),
-                    config_json_string: self.cfg.default_config_json(),
+                    config_json_string: self.cfg.connection_config_json(self.dp_announced),
                 };
                 self.reply_event(
                     reply_req_id,
@@ -1871,7 +2083,7 @@ impl PeerSession {
                     external_device_info: Some(self.cfg.local_device_info()),
                     connection_type: self.connection_type() as i32,
                     state_type: PicoConnectStateType::KPicoConnectStateConnected as i32,
-                    config_json_str: serde_json::json!({ "virtualDisplays": [] }).to_string(),
+                    config_json_str: self.cfg.connection_config_json(self.dp_announced),
                 };
                 self.reply_event(
                     reply_req_id,
@@ -1918,9 +2130,33 @@ impl PeerSession {
             // ======================== DESKTOP STREAMING ========================
             event_types::START_DISPLAY_DETECT_REQ => {
                 let req = StartDisplayDetectRequest::decode(em.contents.as_slice())?;
-                let mut displays = tokio::task::spawn_blocking(detect_displays)
-                    .await
-                    .unwrap_or_default();
+                // `kscreen-doctor -j` normally answers in ~20 ms, but while KWin is handling the
+                // PICO DP-1 hotplug/modeset of a 00cb -> 00c5 mode switch it can block for 4-5 s.
+                // The HMD gives up waiting for StartDisplayDetectResponse (black screen, no
+                // StartDisplayStreamingRequest), so never wait more than 1 s: fall back to the
+                // cached display list and let the late detection finish in the background.
+                let cached: Vec<DisplayInfo> = self
+                    .displays
+                    .iter()
+                    .filter(|d| d.display_type != DisplayType::KDisplayTypePicoVirtual as i32)
+                    .cloned()
+                    .collect();
+                let detect = tokio::task::spawn_blocking(detect_displays);
+                let mut displays = if cached.is_empty() {
+                    detect.await.unwrap_or_default()
+                } else {
+                    match tokio::time::timeout(Duration::from_secs(1), detect).await {
+                        Ok(Ok(d)) if !d.is_empty() => d,
+                        Ok(_) => cached,
+                        Err(_) => {
+                            warn!(
+                                cached = cached.len(),
+                                "display detection still blocked after 1s (KWin busy with DP hotplug?), answering with cached displays"
+                            );
+                            cached
+                        }
+                    }
+                };
                 for (vinfo, _) in self.vdisp_mgr.list_virtual_displays().await {
                     if !displays.iter().any(|d| d.display_id == vinfo.display_id) {
                         displays.push(vinfo);
@@ -2199,7 +2435,7 @@ impl PeerSession {
                         request_id: Uuid::new_v4().to_string().into_bytes(),
                         content_type: next_content_type,
                         session_param: Some(session_param),
-                        config_json: self.cfg.default_config_json().into_bytes(),
+                        config_json: self.cfg.connection_config_json(self.dp_announced).into_bytes(),
                         audio_config: Vec::new(),
                     };
                     if let Err(e) = self
@@ -2539,6 +2775,7 @@ impl PeerSession {
                 let req = StopSteamVrStreamingRequest::decode(em.contents.as_slice())?;
                 info!("StopSteamVRStreamingRequest");
                 self.stop_vr_streaming();
+                self.announce_dp_mode(false).await;
                 if let Some(session_id) = self.desktop_session_id.clone() {
                     let session_param = SessionParam {
                         session_id,
@@ -2553,7 +2790,7 @@ impl PeerSession {
                         request_id: Uuid::new_v4().to_string().into_bytes(),
                         content_type: StreamingContentType::KStreamingContentUndef as i32,
                         session_param: Some(session_param),
-                        config_json: self.cfg.default_config_json().into_bytes(),
+                        config_json: self.cfg.connection_config_json(self.dp_announced).into_bytes(),
                         audio_config: Vec::new(),
                     };
                     let _ = self
@@ -2742,8 +2979,37 @@ impl PeerSession {
                         content_type = resp.content_type,
                         result = ?resp.result,
                         has_session_param = resp.session_param.is_some(),
+                        desc = ?resp.session_param.as_ref().map(|sp| String::from_utf8_lossy(&sp.description).to_string()),
+                        videos = resp.session_param.as_ref().map(|sp| sp.video_streams.len()).unwrap_or(0),
+                        audios = resp.session_param.as_ref().map(|sp| sp.audio_streams.len()).unwrap_or(0),
+                        events = resp.session_param.as_ref().map(|sp| sp.event_streams.len()).unwrap_or(0),
                         "HMD SetStreamingSessionParamResponse"
                     );
+                    if resp.content_type == StreamingContentType::KStreamingContentSteamVrApp as i32
+                        && self.cfg.dpvr_mode
+                        && self.active_vr.is_some()
+                        && self.dpvr_session_param.is_some()
+                    {
+                        let failed = resp.result.as_ref().is_some_and(|r| r.result_code != 0);
+                        if !failed {
+                            self.dpvr_param_retries = 0;
+                            self.dpvr_param_retry_at = None;
+                        } else if self.dpvr_param_retries < 30 {
+                            self.dpvr_param_retries += 1;
+                            self.dpvr_param_retry_at =
+                                Some(tokio::time::Instant::now() + Duration::from_secs(1));
+                            warn!(
+                                attempt = self.dpvr_param_retries,
+                                "HMD rejected DP-VR session param (DP-VR signal not up yet?), retrying in 1s"
+                            );
+                        } else {
+                            warn!("HMD kept rejecting DP-VR session param; giving up");
+                            push_runtime_log(
+                                &self.status,
+                                "DP-VR: HMD rejected the session (no DP-VR signal?)".to_string(),
+                            );
+                        }
+                    }
                     if let Some(sp) = resp.session_param {
                         for vs in &sp.video_streams {
                             if let Some(cc) = &vs.connection_config {
@@ -3085,12 +3351,14 @@ impl PeerSession {
             } else {
                 self.cfg.desktop_fps.clamp(15, 144)
             };
-            // Cap per-display desktop bitrate at 60 Mbps (headset sends 204800 as max ceiling;
-            // saturating Wi-Fi TCP with 150 Mbps x 2 displays causes queueing latency).
+            // Cap per-display desktop bitrate at 60 Mbps on Wi-Fi and 20 Mbps on USB
+            // (DP+USB-A adapter cables often link at USB 2.0; 60 Mbps saturates the gadget FIFO
+            // and stalls control packets like OperateGameEnvCheckEvent during VR transitions).
+            let max_desktop_kbps = if self.sender.is_usb() { 20_000 } else { 60_000 };
             let bitrate = if p.bitrate_kbps > 0 {
-                (p.bitrate_kbps as u32).clamp(4_000, 60_000)
+                (p.bitrate_kbps as u32).clamp(4_000, max_desktop_kbps)
             } else {
-                self.cfg.desktop_bitrate_kbps.clamp(4_000, 60_000)
+                self.cfg.desktop_bitrate_kbps.clamp(4_000, max_desktop_kbps)
             };
 
             let stream_id = Uuid::new_v4().to_string().into_bytes();
@@ -3234,7 +3502,7 @@ impl PeerSession {
             request_id: Uuid::new_v4().to_string().into_bytes(),
             content_type: StreamingContentType::KStreamingContentDesktop as i32,
             session_param: Some(session_param),
-            config_json: self.cfg.default_config_json().into_bytes(),
+            config_json: self.cfg.connection_config_json(self.dp_announced).into_bytes(),
             audio_config: Vec::new(),
         };
         if let Err(e) = self
@@ -3395,12 +3663,17 @@ impl PeerSession {
                 event_streams,
                 udp_probe: None,
             };
+            self.announce_dp_mode(true).await;
+            self.release_dp_output_for_vr().await;
+            self.dpvr_session_param = Some((content_type as i32, session_param.clone()));
+            self.dpvr_param_retries = 0;
+            self.dpvr_param_retry_at = None;
 
             let set_req = SetStreamingSessionParamRequest {
                 request_id: Uuid::new_v4().to_string().into_bytes(),
                 content_type: content_type as i32,
                 session_param: Some(session_param),
-                config_json: self.cfg.default_config_json().into_bytes(),
+                config_json: self.cfg.default_game_config_json().into_bytes(),
                 audio_config: Vec::new(),
             };
             if let Err(e) = self
@@ -3641,7 +3914,7 @@ impl PeerSession {
             request_id: Uuid::new_v4().to_string().into_bytes(),
             content_type: content_type as i32,
             session_param: Some(session_param),
-            config_json: self.cfg.default_config_json().into_bytes(),
+            config_json: self.cfg.default_game_config_json().into_bytes(),
             audio_config: Vec::new(),
         };
         if let Err(e) = self
@@ -3888,7 +4161,14 @@ impl PeerSession {
     }
 
     fn stop_vr_streaming(&mut self) {
+        if self.dpvr_session_param.is_some() {
+            DPVR_OUTPUT_HELD.store(false, Ordering::Relaxed);
+        }
+        self.dp_watch_stop.store(true, Ordering::Relaxed);
         self.vr_event_channel = None;
+        self.dpvr_session_param = None;
+        self.dpvr_param_retry_at = None;
+        self.dpvr_param_retries = 0;
         for sid in self.vr_video_stream_ids.drain(..) {
             self.video_tx_channels.remove(&sid);
         }

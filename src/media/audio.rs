@@ -71,7 +71,10 @@ pub fn spawn_audio_sender(
                             match res {
                                 Ok(_) => {
                                     let ch = channel.load(Ordering::Relaxed);
-                                    if sender.send(ch, Bytes::copy_from_slice(&buf)).await.is_err() {
+                                    if sender
+                                        .try_send_audio(ch, Bytes::copy_from_slice(&buf))
+                                        .is_err()
+                                    {
                                         break;
                                     }
                                 }

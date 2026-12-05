@@ -59,26 +59,124 @@ pub fn parse_reconnect_hello(payload: &[u8]) -> Result<u64, FramingError> {
 #[derive(Debug, Default)]
 pub struct PacketDecoder {
     buf: BytesMut,
+    /// Set after bytes were lost mid-frame (USB endpoint reset): the stream must be re-aligned
+    /// to a frame boundary before decoding resumes.
+    resync: bool,
 }
+
+/// Largest payload accepted as a plausible frame while re-aligning a broken stream.
+const RESYNC_MAX_LEN: usize = 16 * 1024;
+/// Highest channel id accepted as plausible while re-aligning (HMD channels are small).
+const RESYNC_MAX_CHANNEL: u8 = 64;
+/// Consecutive back-to-back plausible headers required to accept an alignment.
+const RESYNC_CHAIN: usize = 3;
 
 impl PacketDecoder {
     pub fn new() -> Self {
         Self {
             buf: BytesMut::with_capacity(64 * 1024),
+            resync: false,
         }
+    }
+
+    /// Drop everything buffered and re-align on the next frame boundary found in new data
+    /// (frames carry no magic/CRC, so alignment is recovered from a chain of plausible headers).
+    pub fn begin_resync(&mut self) {
+        self.buf.clear();
+        self.resync = true;
+    }
+
+    pub fn is_resyncing(&self) -> bool {
+        self.resync
+    }
+
+    fn plausible_header_at(&self, pos: usize) -> Option<usize> {
+        let h = self.buf.get(pos..pos + 5)?;
+        let len = u32::from_be_bytes([h[1], h[2], h[3], h[4]]) as usize;
+        (h[0] <= RESYNC_MAX_CHANNEL && len > 0 && len <= RESYNC_MAX_LEN).then_some(len)
+    }
+
+    /// Returns true once aligned; false if more data is needed.
+    fn try_resync(&mut self) -> bool {
+        let mut start = 0;
+        while start + 5 <= self.buf.len() {
+            let mut pos = start;
+            let mut ok = 0;
+            let mut need_more = false;
+            while ok < RESYNC_CHAIN {
+                if pos + 5 > self.buf.len() {
+                    need_more = true;
+                    break;
+                }
+                match self.plausible_header_at(pos) {
+                    Some(len) => {
+                        ok += 1;
+                        pos += 5 + len;
+                    }
+                    None => break,
+                }
+            }
+            if ok == RESYNC_CHAIN {
+                self.buf.advance(start);
+                self.resync = false;
+                return true;
+            }
+            if need_more {
+                // Candidate still consistent but unverified: keep it and wait for more bytes.
+                self.buf.advance(start);
+                if self.buf.len() > 4 * RESYNC_MAX_LEN {
+                    // Pathological: drop the candidate byte and keep scanning next time.
+                    self.buf.advance(1);
+                }
+                return false;
+            }
+            start += 1;
+        }
+        let keep = self.buf.len().min(4);
+        let drop = self.buf.len() - keep;
+        self.buf.advance(drop);
+        false
     }
 
     pub fn push(&mut self, data: &[u8]) {
         self.buf.extend_from_slice(data);
     }
 
+    pub fn buffered_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn peek_header(&self) -> Option<(u8, u32)> {
+        if self.buf.len() < 5 {
+            return None;
+        }
+        let channel = self.buf[0];
+        let len = u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]);
+        Some((channel, len))
+    }
+
+    pub fn peek_bytes(&self, n: usize) -> &[u8] {
+        let take = n.min(self.buf.len());
+        &self.buf[..take]
+    }
+
     pub fn decode_next(&mut self) -> Result<Option<TransportPacket>, FramingError> {
+        self.decode_next_with_limit(MAX_PACKET_LEN)
+    }
+
+    pub fn decode_next_with_limit(
+        &mut self,
+        max_packet_len: usize,
+    ) -> Result<Option<TransportPacket>, FramingError> {
+        if self.resync && !self.try_resync() {
+            return Ok(None);
+        }
         if self.buf.len() < 5 {
             return Ok(None);
         }
         let channel = self.buf[0];
         let len = u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]) as usize;
-        if len > MAX_PACKET_LEN {
+        if len > max_packet_len {
             return Err(FramingError::PacketTooLarge(len));
         }
         if self.buf.len() < 5 + len {
@@ -114,6 +212,27 @@ mod tests {
         assert_eq!(&packets[0].payload[..], b"hello");
         assert_eq!(packets[1].channel, 3);
         assert_eq!(&packets[1].payload[..], b"world123");
+    }
+
+    #[test]
+    fn resync_after_mid_frame_loss() {
+        let mut wire = BytesMut::new();
+        for i in 0..6u8 {
+            encode_packet(3 + (i % 3), &vec![0xAB ^ i; 200 + i as usize * 17], &mut wire).unwrap();
+        }
+        let mut dec = PacketDecoder::new();
+        dec.begin_resync();
+        // Lose the first 37 bytes (mid-frame), then feed the rest in odd-sized chunks.
+        for chunk in wire[37..].chunks(61) {
+            dec.push(chunk);
+        }
+        let mut got = Vec::new();
+        while let Some(p) = dec.decode_next().unwrap() {
+            got.push(p.payload.len());
+        }
+        // First frame is lost; frames 1..=5 must decode intact.
+        assert_eq!(got, (1..6).map(|i| 200 + i * 17).collect::<Vec<_>>());
+        assert!(!dec.is_resyncing());
     }
 
     #[test]

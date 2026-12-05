@@ -16,12 +16,14 @@
 #pragma once
 
 #include "dp_shaders_spv.h"
+#include "dp_kms.h"
 
 #include <vulkan/vulkan.h>
 #include <openvr_driver.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
@@ -31,6 +33,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <mutex>
 #include <string>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -54,6 +57,43 @@ inline void DpLog(const char* fmt, ...) {
 constexpr uint32_t kDpTargetWidth = 5176;
 constexpr uint32_t kDpTargetHeight = 2804;
 constexpr uint32_t kDpTargetRefreshMhz = 90000;
+
+// Test switch: $HOME/.local/share/pico-connect-linux/dp-test-mode containing "WxH@mHz"
+// (e.g. "5120x1440@89996") makes DP-VR pick that EDID mode instead of 5176x2804@90.
+struct DpTestMode {
+    uint32_t w = 0, h = 0, mhz = 0;
+};
+inline DpTestMode DpTestModeOverride() {
+    static const DpTestMode v = []() -> DpTestMode {
+        DpTestMode m{};
+        const char* home = std::getenv("HOME");
+        if (!home) return m;
+        std::string path = std::string(home) + "/.local/share/pico-connect-linux/dp-test-mode";
+        if (FILE* f = std::fopen(path.c_str(), "r")) {
+            unsigned w = 0, h = 0, r = 0;
+            if (std::fscanf(f, "%ux%u@%u", &w, &h, &r) == 3 && w >= 640 && h >= 480 && r >= 30000) {
+                m.w = w;
+                m.h = h;
+                m.mhz = r;
+            }
+            std::fclose(f);
+        }
+        return m;
+    }();
+    return v;
+}
+inline uint32_t DpTargetRefreshMhz() {
+    const auto t = DpTestModeOverride();
+    return t.mhz ? t.mhz : kDpTargetRefreshMhz;
+}
+inline uint32_t DpTargetWidth() {
+    const auto t = DpTestModeOverride();
+    return t.w ? t.w : kDpTargetWidth;
+}
+inline uint32_t DpTargetHeight() {
+    const auto t = DpTestModeOverride();
+    return t.h ? t.h : kDpTargetHeight;
+}
 constexpr uint32_t kDpMetadataRows = 4;
 constexpr uint32_t kDpEncodedBits = 457;
 
@@ -88,6 +128,35 @@ inline bool IsSrgbVkFormat(VkFormat f) {
 
 inline uint32_t Popcount32(uint32_t x) {
     return static_cast<uint32_t>(__builtin_popcount(x));
+}
+
+// Bit-exact match to official `VideoProcessDPWindows` (`0x14031d260` + `0x14031e4c0` + `0x140322e6f`):
+// Clamps top-down gaze UV to [0.375, 0.625] and snaps to the 6-pixel ET-AADT grid
+// (dim=5600, margin=4 for X; dim=5176, margin=5 for Y — matching official render dims at [r14+0x358]/[r14+0x360])
+// so shader & 457-bit metadata agree bit-for-bit with the HMD's ET-AADT unwarper.
+inline float QuantizeDpGazeAxis(float v, uint32_t dim, uint32_t margin) {
+    if (!std::isfinite(v)) return 0.5f;
+    const double clamped = std::clamp(static_cast<double>(v), 0.375, 0.625);
+    if (dim == 0) return static_cast<float>(clamped);
+    const double ddim = static_cast<double>(dim);
+    const double span = ddim * 0.25;
+    const double dm = static_cast<double>(margin);
+    if (dm > span) return static_cast<float>(clamped);
+    const double max_steps = std::floor((span - dm) / 6.0);
+    const double step = std::clamp(std::llround(((clamped - 0.375) * ddim - dm) / 6.0) * 1.0,
+                                   0.0, max_steps);
+    const double px = dm + step * 6.0;
+    return static_cast<float>(std::clamp(0.375 + px / ddim, 0.375, 0.625));
+}
+
+inline void SanitizeDpGaze(float gaze[2]) {
+    if (!std::isfinite(gaze[0]) || !std::isfinite(gaze[1]) ||
+        (gaze[0] == 0.0f && gaze[1] == 0.0f)) {
+        gaze[0] = 0.5f;
+        gaze[1] = 0.5f;
+    }
+    gaze[0] = QuantizeDpGazeAxis(gaze[0], 5600u, 4u);
+    gaze[1] = QuantizeDpGazeAxis(gaze[1], 5176u, 5u);
 }
 
 // Bit-exact match to `ps_engine::VideoProcessMetaData::UpdateConstantBuffer`:
@@ -478,9 +547,84 @@ public:
 
 class LinuxDpDirectOutput {
 public:
-    bool IsActive() const { return active_; }
+    static constexpr uint32_t kMaxDpLayers = 8;
+
+    struct DpEyeLayerInput {
+        VkImage left_img = VK_NULL_HANDLE;
+        VkFormat left_fmt = VK_FORMAT_UNDEFINED;
+        vr::VRTextureBounds_t left_bounds{0.0f, 0.0f, 1.0f, 1.0f};
+        VkImage right_img = VK_NULL_HANDLE;
+        VkFormat right_fmt = VK_FORMAT_UNDEFINED;
+        vr::VRTextureBounds_t right_bounds{0.0f, 0.0f, 1.0f, 1.0f};
+    };
+
+    struct PresentTimings {
+        int64_t acq_us = 0;
+        int64_t sub_us = 0;
+        int64_t pres_us = 0;
+        uint32_t img_idx = 0;
+    };
+
+    bool IsActive() const { return active_.load(std::memory_order_acquire); }
+    void SetForeignQueueSupported(bool v) { kms_foreign_ = v; }
     uint32_t SwapWidth() const { return swap_w_; }
     uint32_t SwapHeight() const { return swap_h_; }
+    uint32_t SwapImageCount() const { return static_cast<uint32_t>(swap_images_.size()); }
+    bool HasHardwareVBlank() const {
+        return active_.load(std::memory_order_acquire) &&
+               first_present_done_.load(std::memory_order_acquire) &&
+               vblank_enabled_.load(std::memory_order_acquire) &&
+               !vblank_closing_.load(std::memory_order_acquire);
+    }
+
+    // Wait for the next DisplayPort hardware VBlank (`VK_DISPLAY_EVENT_TYPE_FIRST_PIXEL_OUT_EXT`)
+    // via `VK_EXT_display_control`. Thread-safe against `Shutdown()`.
+    bool WaitForVBlank(uint64_t timeout_ns = 25'000'000ULL) {
+        if (!HasHardwareVBlank()) return false;
+        std::lock_guard<std::mutex> lk(vblank_mu_);
+        if (kms_mode_) {
+            if (!active_.load(std::memory_order_acquire) ||
+                vblank_closing_.load(std::memory_order_acquire)) {
+                return false;
+            }
+            return kms_.WaitVBlank(timeout_ns);
+        }
+        if (!active_.load(std::memory_order_acquire) ||
+            vblank_closing_.load(std::memory_order_acquire) ||
+            !vblank_enabled_.load(std::memory_order_acquire) ||
+            device_ == VK_NULL_HANDLE || active_display_ == VK_NULL_HANDLE ||
+            !pfn_register_disp_event_ || !pfn_wait_fences_ || !pfn_destroy_fence_) {
+            return false;
+        }
+        VkDisplayEventInfoEXT dei{};
+        dei.sType = VK_STRUCTURE_TYPE_DISPLAY_EVENT_INFO_EXT;
+        dei.displayEvent = VK_DISPLAY_EVENT_TYPE_FIRST_PIXEL_OUT_EXT;
+        VkFence vb_fence = VK_NULL_HANDLE;
+        VkResult reg = pfn_register_disp_event_(device_, active_display_, &dei, nullptr, &vb_fence);
+        if (reg != VK_SUCCESS || vb_fence == VK_NULL_HANDLE) {
+            uint32_t fails = ++vblank_reg_fails_;
+            if (fails == 1u || fails == 5u) {
+                DpLog("[pico_dp] vkRegisterDisplayEventEXT failed (res=%d fails=%u)%s\n",
+                      static_cast<int>(reg), fails,
+                      (fails >= 5u) ? "; disabling HW VBlank" : "");
+            }
+            if (fails >= 5u) {
+                vblank_enabled_.store(false, std::memory_order_release);
+            }
+            return false;
+        }
+        vblank_reg_fails_ = 0;
+        VkResult w = pfn_wait_fences_(device_, 1, &vb_fence, VK_TRUE, timeout_ns);
+        pfn_destroy_fence_(device_, vb_fence, nullptr);
+        if (w == VK_SUCCESS) {
+            return true;
+        }
+        if (w != VK_TIMEOUT && !vblank_wait_err_logged_) {
+            vblank_wait_err_logged_ = true;
+            DpLog("[pico_dp] HW VBlank wait failed (res=%d)\n", static_cast<int>(w));
+        }
+        return false;
+    }
 
     void BindVulkan(
         VkInstance instance,
@@ -505,7 +649,7 @@ public:
     // Attempt to acquire PICO DP headset display & build the zero-copy Vulkan swapchain + shaders.
     // Throttled to once every 2 seconds if no DP headset is plugged in yet.
     bool EnsureActive() {
-        if (active_) return true;
+        if (active_.load(std::memory_order_acquire)) return true;
         if (!device_ || !HasRequiredProcs()) return false;
         auto now = std::chrono::steady_clock::now();
         if (has_tried_ &&
@@ -514,11 +658,24 @@ public:
         }
         has_tried_ = true;
         last_try_ = now;
-        if (!InitOutput()) {
+        bool ok = false;
+        if (UseKmsScanout()) {
+            bool lease_missing = false;
+            ok = InitOutputKms(&lease_missing);
+            if (!ok) {
+                Shutdown();
+                // KWin offers the lease only once the HMD output is disabled on the desktop (and not
+                // during its DP hotplug); keep retrying KMS instead of grabbing the display through
+                // VK_KHR_display, which duplicates the left half to both eyes.
+                if (lease_missing) return false;
+                DpLog("[pico_dp] KMS scanout init failed, falling back to VK_KHR_display\n");
+            }
+        }
+        if (!ok && !InitOutput()) {
             Shutdown();
             return false;
         }
-        active_ = true;
+        active_.store(true, std::memory_order_release);
         return true;
     }
 
@@ -533,6 +690,16 @@ public:
     }
 
     void Shutdown() {
+        vblank_closing_.store(true, std::memory_order_release);
+        vblank_enabled_.store(false, std::memory_order_release);
+        first_present_done_.store(false, std::memory_order_release);
+        active_.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(vblank_mu_);
+            active_display_ = VK_NULL_HANDLE;
+            vblank_reg_fails_ = 0;
+            vblank_wait_err_logged_ = false;
+        }
         if (device_ && pfn_dev_wait_idle_) {
             pfn_dev_wait_idle_(device_);
         }
@@ -556,8 +723,10 @@ public:
                 swapchain_ = VK_NULL_HANDLE;
             }
             if (pack_pipe_ && pfn_destroy_pipe_) pfn_destroy_pipe_(device_, pack_pipe_, nullptr);
+            if (pack_blend_pipe_ && pfn_destroy_pipe_) pfn_destroy_pipe_(device_, pack_blend_pipe_, nullptr);
             if (meta_pipe_ && pfn_destroy_pipe_) pfn_destroy_pipe_(device_, meta_pipe_, nullptr);
             pack_pipe_ = VK_NULL_HANDLE;
+            pack_blend_pipe_ = VK_NULL_HANDLE;
             meta_pipe_ = VK_NULL_HANDLE;
             if (pack_layout_ && pfn_destroy_pipe_layout_) pfn_destroy_pipe_layout_(device_, pack_layout_, nullptr);
             if (meta_layout_ && pfn_destroy_pipe_layout_) pfn_destroy_pipe_layout_(device_, meta_layout_, nullptr);
@@ -588,6 +757,21 @@ public:
             }
             render_done_sems_.clear();
         }
+        if (kms_mode_ || !kms_bufs_.empty()) {
+            for (auto& kb : kms_bufs_) kms_.RemoveFb(kb.fb_id, kb.gem_handle);
+            kms_.Stop();
+            for (auto& kb : kms_bufs_) {
+                if (kb.dmabuf_fd >= 0) ::close(kb.dmabuf_fd);
+                if (device_ && kb.img && pfn_destroy_image_) pfn_destroy_image_(device_, kb.img, nullptr);
+                if (device_ && kb.mem && pfn_free_mem_) pfn_free_mem_(device_, kb.mem, nullptr);
+                if (device_ && kb.lbuf && pfn_destroy_buf_) pfn_destroy_buf_(device_, kb.lbuf, nullptr);
+                if (device_ && kb.lmem && pfn_free_mem_) pfn_free_mem_(device_, kb.lmem, nullptr);
+            }
+            kms_bufs_.clear();
+            kms_mode_ = false;
+            kms_modeset_done_ = false;
+        }
+
         if (instance_) {
             if (surface_ && pfn_destroy_surface_) {
                 pfn_destroy_surface_(instance_, surface_, nullptr);
@@ -606,37 +790,66 @@ public:
             ::close(lease_.wl_fd);
             lease_.wl_fd = -1;
         }
-        active_ = false;
+        active_.store(false, std::memory_order_release);
         swap_w_ = 0;
         swap_h_ = 0;
     }
 
     // Record and submit zero-copy GPU DP-VR frame:
     //   1. Pack Left + Right eye VkImages -> (0..swap_w/2, 2..swap_h-2) and (swap_w/2..swap_w, 2..swap_h-2)
+    //      (Layer 0 opaque + Layers 1..N-1 alpha-blended SteamVR overlays/Dashboard)
     //   2. Encode 457-bit metadata -> row 0 (row 1 guard) and row swap_h-1 (row swap_h-2 guard)
     //   3. Present directly to DisplayPort HMD swapchain.
     bool PresentDirect(
         VkCommandBuffer cmd_buf,
         VkFence fence,
-        VkImage left_img,
-        VkFormat left_fmt,
-        const vr::VRTextureBounds_t& left_bounds,
-        VkImage right_img,
-        VkFormat right_fmt,
-        const vr::VRTextureBounds_t& right_bounds,
+        const DpEyeLayerInput* layers,
+        uint32_t layer_count,
         const DpEyeMetadata& meta_left,
         const DpEyeMetadata& meta_right,
         int32_t dp_mode,
-        int32_t dp_rotation) {
-        if (!active_ || swap_w_ < 920 || swap_h_ < 8) return false;
+        int32_t dp_rotation,
+        PresentTimings* out_timings = nullptr) {
+        if (!active_.load(std::memory_order_acquire) || swap_w_ < 920 || swap_h_ < 8 ||
+            !layers || layer_count == 0) {
+            return false;
+        }
+        const uint32_t nlayers = std::min(layer_count, kMaxDpLayers);
 
-        VkImageView left_view = GetOrCreateEyeView(left_img, left_fmt);
-        VkImageView right_view = GetOrCreateEyeView(right_img, right_fmt);
-        if (left_view == VK_NULL_HANDLE || right_view == VK_NULL_HANDLE) return false;
+        VkImageView left_views[kMaxDpLayers]{};
+        VkImageView right_views[kMaxDpLayers]{};
+        VkImage unique_imgs[kMaxDpLayers * 2]{};
+        uint32_t unique_cnt = 0;
+        auto add_unique_img = [&](VkImage img) {
+            for (uint32_t i = 0; i < unique_cnt; ++i) {
+                if (unique_imgs[i] == img) return;
+            }
+            if (unique_cnt < kMaxDpLayers * 2) {
+                unique_imgs[unique_cnt++] = img;
+            }
+        };
+        for (uint32_t li = 0; li < nlayers; ++li) {
+            left_views[li] = GetOrCreateEyeView(layers[li].left_img, layers[li].left_fmt);
+            right_views[li] = GetOrCreateEyeView(layers[li].right_img, layers[li].right_fmt);
+            if (left_views[li] == VK_NULL_HANDLE || right_views[li] == VK_NULL_HANDLE) {
+                return false;
+            }
+            add_unique_img(layers[li].left_img);
+            add_unique_img(layers[li].right_img);
+        }
 
+        const auto t_p0 = std::chrono::steady_clock::now();
         uint32_t img_idx = 0;
-        VkResult acq = pfn_acquire_next_(device_, swapchain_, 50'000'000ULL, acquire_sem_,
-                                         VK_NULL_HANDLE, &img_idx);
+        VkResult acq = VK_SUCCESS;
+        if (kms_mode_) {
+            // 3 buffers round-robin: at most one is on screen and one is queued for the next flip.
+            img_idx = kms_next_;
+            kms_next_ = (kms_next_ + 1u) % static_cast<uint32_t>(kms_bufs_.size());
+        } else {
+            acq = pfn_acquire_next_(device_, swapchain_, 50'000'000ULL, acquire_sem_,
+                                    VK_NULL_HANDLE, &img_idx);
+        }
+        const auto t_p1 = std::chrono::steady_clock::now();
         if (acq == VK_ERROR_OUT_OF_DATE_KHR || acq == VK_ERROR_SURFACE_LOST_KHR) {
             Shutdown();
             return false;
@@ -645,20 +858,83 @@ public:
             return false;
         }
 
-        // Update Left & Right eye sampler descriptors
-        VkDescriptorImageInfo di_l{sampler_, left_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkDescriptorImageInfo di_r{sampler_, right_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet writes[2]{};
-        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[0].dstSet = pack_desc_l_;
-        writes[0].dstBinding = 0;
-        writes[0].descriptorCount = 1;
-        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        writes[0].pImageInfo = &di_l;
-        writes[1] = writes[0];
-        writes[1].dstSet = pack_desc_r_;
-        writes[1].pImageInfo = &di_r;
-        pfn_update_desc_(device_, 2, writes, 0, nullptr);
+        // Update Left & Right eye sampler descriptors for all submitted layers
+        VkDescriptorImageInfo dis[kMaxDpLayers * 2]{};
+        VkWriteDescriptorSet writes[kMaxDpLayers * 2]{};
+        for (uint32_t li = 0; li < nlayers; ++li) {
+            const uint32_t idx_l = li * 2u;
+            const uint32_t idx_r = li * 2u + 1u;
+            dis[idx_l] = {sampler_, left_views[li], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            dis[idx_r] = {sampler_, right_views[li], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+
+            writes[idx_l].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[idx_l].dstSet = pack_desc_l_[li];
+            writes[idx_l].dstBinding = 0;
+            writes[idx_l].descriptorCount = 1;
+            writes[idx_l].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[idx_l].pImageInfo = &dis[idx_l];
+
+            writes[idx_r] = writes[idx_l];
+            writes[idx_r].dstSet = pack_desc_r_[li];
+            writes[idx_r].pImageInfo = &dis[idx_r];
+        }
+        pfn_update_desc_(device_, nlayers * 2u, writes, 0, nullptr);
+
+        // Official PICO Connect v20.6.7.8 `VideoProcessDPWindows` (`0x140324d38`) + `VideoProcessMetaData`
+        // (`0x140351f90`): for `dp_mode == 1` (linear) and `dp_mode == 2` (fixed AADT), metadata gaze
+        // stays `(0.0, 0.0)`. For `dp_mode == 3` (ET-AADT), default to locked center `(0.5, 0.5)` so
+        // piecewise ET-AADT boundaries stay rock-solid (set `PICO_DP_LIVE_GAZE=1` to enable live ET gaze).
+        static const bool kDpLiveGaze = []() -> bool {
+            const char* env = std::getenv("PICO_DP_LIVE_GAZE");
+            return env && env[0] == '1';
+        }();
+        DpEyeMetadata q_meta_left = meta_left;
+        DpEyeMetadata q_meta_right = meta_right;
+        if (dp_mode == 3) {
+            if (kDpLiveGaze) {
+                SanitizeDpGaze(q_meta_left.gaze);
+                SanitizeDpGaze(q_meta_right.gaze);
+            } else {
+                q_meta_left.gaze[0] = 0.5f;
+                q_meta_left.gaze[1] = 0.5f;
+                q_meta_right.gaze[0] = 0.5f;
+                q_meta_right.gaze[1] = 0.5f;
+            }
+        } else {
+            q_meta_left.gaze[0] = 0.0f;
+            q_meta_left.gaze[1] = 0.0f;
+            q_meta_right.gaze[0] = 0.0f;
+            q_meta_right.gaze[1] = 0.0f;
+        }
+
+        auto sanitize_bounds = [](const vr::VRTextureBounds_t& b, float out[4]) {
+            bool valid_u = std::fabs(b.uMax - b.uMin) > 1e-4f;
+            bool valid_v = std::fabs(b.vMax - b.vMin) > 1e-4f;
+            out[0] = valid_u ? b.uMin : 0.0f;
+            out[1] = valid_u ? b.uMax : 1.0f;
+            out[2] = valid_v ? b.vMin : 0.0f;
+            out[3] = valid_v ? b.vMax : 1.0f;
+        };
+        float l_bounds0[4]{};
+        float r_bounds0[4]{};
+        sanitize_bounds(layers[0].left_bounds, l_bounds0);
+        sanitize_bounds(layers[0].right_bounds, r_bounds0);
+
+        if (q_meta_left.frame_index <= 3u) {
+            DpLog("[pico_dp] Frame #%u: mode=%d rot=%d layers=%u bL=[%.2f,%.2f,%.2f,%.2f] bR=[%.2f,%.2f,%.2f,%.2f] "
+                  "fovL=[%.4f,%.4f,%.4f,%.4f] fovR=[%.4f,%.4f,%.4f,%.4f] "
+                  "q=[%.4f,%.4f,%.4f,%.4f] p=[%.3f,%.3f,%.3f] gL=[%.4f,%.4f] gR=[%.4f,%.4f]\n",
+                  q_meta_left.frame_index, dp_mode, dp_rotation, nlayers,
+                  l_bounds0[0], l_bounds0[1], l_bounds0[2], l_bounds0[3],
+                  r_bounds0[0], r_bounds0[1], r_bounds0[2], r_bounds0[3],
+                  q_meta_left.fov[0], q_meta_left.fov[1], q_meta_left.fov[2], q_meta_left.fov[3],
+                  q_meta_right.fov[0], q_meta_right.fov[1], q_meta_right.fov[2], q_meta_right.fov[3],
+                  q_meta_left.orientation[0], q_meta_left.orientation[1],
+                  q_meta_left.orientation[2], q_meta_left.orientation[3],
+                  q_meta_left.position[0], q_meta_left.position[1], q_meta_left.position[2],
+                  q_meta_left.gaze[0], q_meta_left.gaze[1],
+                  q_meta_right.gaze[0], q_meta_right.gaze[1]);
+        }
 
         // Pack 457-bit metadata into Top UBO (slot 0, target_y=0.0) & Bottom UBO (slot 1, target_y=swap_h)
         const uint32_t half_w = swap_w_ / 2u;
@@ -666,8 +942,8 @@ public:
         const uint32_t active_h = swap_h_ - kDpMetadataRows;
 
         DpMetadataUbo ubo_top{};
-        PackDpEyeMetadataWords(meta_left, &ubo_top.words[0]);
-        PackDpEyeMetadataWords(meta_right, &ubo_top.words[16]);
+        PackDpEyeMetadataWords(q_meta_left, &ubo_top.words[0]);
+        PackDpEyeMetadataWords(q_meta_right, &ubo_top.words[16]);
         ubo_top.layout[0] = 0.0f;
         ubo_top.layout[1] = static_cast<float>(half_w);
         ubo_top.layout[2] = 0.0f;
@@ -688,13 +964,9 @@ public:
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         pfn_begin_cmd_buf_(cmd_buf, &bi);
 
-        const bool same_image = (left_img == right_img);
-        const uint32_t barrier_cnt = same_image ? 1u : 2u;
-        VkImage imgs[2] = {left_img, right_img};
-
-        // Acquire SteamVR shared eye images from external queue into SHADER_READ_ONLY_OPTIMAL
-        VkImageMemoryBarrier to_read[2]{};
-        for (uint32_t i = 0; i < barrier_cnt; ++i) {
+        // Acquire all unique SteamVR shared eye images from external queue into SHADER_READ_ONLY_OPTIMAL
+        VkImageMemoryBarrier to_read[kMaxDpLayers * 2]{};
+        for (uint32_t i = 0; i < unique_cnt; ++i) {
             to_read[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             to_read[i].srcAccessMask = 0;
             to_read[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -702,12 +974,30 @@ public:
             to_read[i].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             to_read[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
             to_read[i].dstQueueFamilyIndex = queue_family_;
-            to_read[i].image = imgs[i];
+            to_read[i].image = unique_imgs[i];
             to_read[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         }
         pfn_cmd_barrier_(cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
-                         barrier_cnt, to_read);
+                         unique_cnt, to_read);
+
+        // KMS scanout memory is shared with the display engine: acquire from / release to the
+        // foreign queue family, as Vulkan requires for memory used outside the API.
+        VkImageMemoryBarrier kms_bar{};
+        kms_bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        kms_bar.image = kms_mode_ ? swap_images_[img_idx] : VK_NULL_HANDLE;
+        kms_bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (kms_mode_ && kms_foreign_ && !kms_linear_copy_) {
+            kms_bar.srcAccessMask = 0;
+            kms_bar.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            kms_bar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            kms_bar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            kms_bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+            kms_bar.dstQueueFamilyIndex = queue_family_;
+            pfn_cmd_barrier_(cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                             &kms_bar);
+        }
 
         VkRenderPassBeginInfo rpbi{};
         rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -725,45 +1015,58 @@ public:
         };
 
         const bool swap_is_srgb = IsSrgbVkFormat(swap_fmt_);
-        const int32_t encode_srgb_l =
-            (!swap_is_srgb && (IsSrgbVkFormat(left_fmt) || left_fmt == VK_FORMAT_R16G16B16A16_SFLOAT))
-                ? 1
-                : 0;
-        const int32_t encode_srgb_r =
-            (!swap_is_srgb && (IsSrgbVkFormat(right_fmt) || right_fmt == VK_FORMAT_R16G16B16A16_SFLOAT))
-                ? 1
-                : 0;
 
         // Pass 1: Left & Right Eye DP packing (rows y = 2 .. swap_h - 2)
-        pfn_cmd_bind_pipe_(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pack_pipe_);
-        DpPackPush pc_l{
-            {left_bounds.uMin, left_bounds.uMax, left_bounds.vMin, left_bounds.vMax},
-            {meta_left.gaze[0], meta_left.gaze[1]},
-            dp_mode,
-            dp_rotation,
-            encode_srgb_l,
-        };
-        set_vp_sc(0.0f, 2.0f, static_cast<float>(half_w), static_cast<float>(active_h));
-        pfn_cmd_bind_desc_(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pack_layout_, 0, 1,
-                           &pack_desc_l_, 0, nullptr);
-        pfn_cmd_push_const_(cmd_buf, pack_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-                            sizeof(DpPackPush), &pc_l);
-        pfn_cmd_draw_(cmd_buf, 3, 1, 0, 0);
+        // Layer 0 writes opaque; Layers 1..N-1 alpha-blend SteamVR overlays/Dashboard on top.
+        for (uint32_t li = 0; li < nlayers; ++li) {
+            pfn_cmd_bind_pipe_(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               (li == 0u) ? pack_pipe_ : pack_blend_pipe_);
+            float lb[4]{};
+            float rb[4]{};
+            sanitize_bounds(layers[li].left_bounds, lb);
+            sanitize_bounds(layers[li].right_bounds, rb);
+            const int32_t encode_srgb_l =
+                (!swap_is_srgb &&
+                 (IsSrgbVkFormat(layers[li].left_fmt) ||
+                  layers[li].left_fmt == VK_FORMAT_R16G16B16A16_SFLOAT))
+                    ? 1
+                    : 0;
+            const int32_t encode_srgb_r =
+                (!swap_is_srgb &&
+                 (IsSrgbVkFormat(layers[li].right_fmt) ||
+                  layers[li].right_fmt == VK_FORMAT_R16G16B16A16_SFLOAT))
+                    ? 1
+                    : 0;
 
-        DpPackPush pc_r{
-            {right_bounds.uMin, right_bounds.uMax, right_bounds.vMin, right_bounds.vMax},
-            {meta_right.gaze[0], meta_right.gaze[1]},
-            dp_mode,
-            dp_rotation,
-            encode_srgb_r,
-        };
-        set_vp_sc(static_cast<float>(half_w), 2.0f, static_cast<float>(right_w),
-                  static_cast<float>(active_h));
-        pfn_cmd_bind_desc_(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pack_layout_, 0, 1,
-                           &pack_desc_r_, 0, nullptr);
-        pfn_cmd_push_const_(cmd_buf, pack_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-                            sizeof(DpPackPush), &pc_r);
-        pfn_cmd_draw_(cmd_buf, 3, 1, 0, 0);
+            DpPackPush pc_l{
+                {lb[0], lb[1], lb[2], lb[3]},
+                {q_meta_left.gaze[0], q_meta_left.gaze[1]},
+                dp_mode,
+                dp_rotation,
+                encode_srgb_l,
+            };
+            set_vp_sc(0.0f, 2.0f, static_cast<float>(half_w), static_cast<float>(active_h));
+            pfn_cmd_bind_desc_(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pack_layout_, 0, 1,
+                               &pack_desc_l_[li], 0, nullptr);
+            pfn_cmd_push_const_(cmd_buf, pack_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                                sizeof(DpPackPush), &pc_l);
+            pfn_cmd_draw_(cmd_buf, 3, 1, 0, 0);
+
+            DpPackPush pc_r{
+                {rb[0], rb[1], rb[2], rb[3]},
+                {q_meta_right.gaze[0], q_meta_right.gaze[1]},
+                dp_mode,
+                dp_rotation,
+                encode_srgb_r,
+            };
+            set_vp_sc(static_cast<float>(half_w), 2.0f, static_cast<float>(right_w),
+                      static_cast<float>(active_h));
+            pfn_cmd_bind_desc_(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pack_layout_, 0, 1,
+                               &pack_desc_r_[li], 0, nullptr);
+            pfn_cmd_push_const_(cmd_buf, pack_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                                sizeof(DpPackPush), &pc_r);
+            pfn_cmd_draw_(cmd_buf, 3, 1, 0, 0);
+        }
 
         // Pass 2A: Top 2 metadata rows (y = 0 bits, y = 1 black guard)
         pfn_cmd_bind_pipe_(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, meta_pipe_);
@@ -778,11 +1081,78 @@ public:
                            &meta_desc_bot_, 0, nullptr);
         pfn_cmd_draw_(cmd_buf, 3, 1, 0, 0);
 
+        // Debug (PICO_DP_DEBUG_MARKERS=1): solid GREEN block in the left half and RED block in the
+        // right half, at different positions, to check how the HMD's DP-in bridge splits the frame.
+        static const bool kDebugMarkers = []() -> bool {
+            const char* env = std::getenv("PICO_DP_DEBUG_MARKERS");
+            if (env && env[0] == '1') return true;
+            const char* home = std::getenv("HOME");
+            if (!home) return false;
+            std::string flag = std::string(home) + "/.local/share/pico-connect-linux/dp-debug-markers";
+            return ::access(flag.c_str(), F_OK) == 0;
+        }();
+        if (kDebugMarkers && pfn_cmd_clear_attachments_) {
+            VkClearAttachment ca[2]{};
+            VkClearRect cr[2]{};
+            ca[0].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            ca[0].colorAttachment = 0;
+            ca[0].clearValue.color = {{0.0f, 1.0f, 0.0f, 1.0f}};
+            cr[0].rect = {{400, 400}, {400, 400}};
+            cr[0].layerCount = 1;
+            ca[1] = ca[0];
+            ca[1].clearValue.color = {{1.0f, 0.0f, 0.0f, 1.0f}};
+            cr[1].rect = {{static_cast<int32_t>(half_w) + 1200, 400}, {400, 400}};
+            cr[1].layerCount = 1;
+            pfn_cmd_clear_attachments_(cmd_buf, 1, &ca[0], 1, &cr[0]);
+            pfn_cmd_clear_attachments_(cmd_buf, 1, &ca[1], 1, &cr[1]);
+        }
+
         pfn_cmd_end_rp_(cmd_buf);
 
-        // Release SteamVR shared eye images back to external queue / GENERAL
-        VkImageMemoryBarrier to_gen[2]{};
-        for (uint32_t i = 0; i < barrier_cnt; ++i) {
+        if (kms_mode_ && kms_linear_copy_) {
+            // Render target -> exported pitch-linear scanout buffer, then hand it to the display.
+            kms_bar.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            kms_bar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            kms_bar.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            kms_bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            kms_bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            kms_bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            pfn_cmd_barrier_(cmd_buf, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &kms_bar);
+            const KmsBuf& kb = kms_bufs_[img_idx];
+            VkBufferImageCopy reg{};
+            reg.bufferOffset = 0;
+            reg.bufferRowLength = kb.pitch / 4u;
+            reg.bufferImageHeight = swap_h_;
+            reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            reg.imageOffset = {0, 0, 0};
+            reg.imageExtent = {swap_w_, swap_h_, 1};
+            pfn_cmd_copy_img_to_buf_(cmd_buf, kb.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kb.lbuf, 1, &reg);
+            VkBufferMemoryBarrier bb{};
+            bb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+            bb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            bb.dstAccessMask = 0;
+            bb.srcQueueFamilyIndex = kms_foreign_ ? queue_family_ : VK_QUEUE_FAMILY_IGNORED;
+            bb.dstQueueFamilyIndex = kms_foreign_ ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED;
+            bb.buffer = kb.lbuf;
+            bb.offset = 0;
+            bb.size = VK_WHOLE_SIZE;
+            pfn_cmd_barrier_(cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
+                             nullptr, 1, &bb, 0, nullptr);
+        } else if (kms_mode_) {
+            kms_bar.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            kms_bar.dstAccessMask = 0;
+            kms_bar.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            kms_bar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            kms_bar.srcQueueFamilyIndex = kms_foreign_ ? queue_family_ : VK_QUEUE_FAMILY_IGNORED;
+            kms_bar.dstQueueFamilyIndex = kms_foreign_ ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED;
+            pfn_cmd_barrier_(cmd_buf, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &kms_bar);
+        }
+
+        // Release all unique SteamVR shared eye images back to external queue / GENERAL
+        VkImageMemoryBarrier to_gen[kMaxDpLayers * 2]{};
+        for (uint32_t i = 0; i < unique_cnt; ++i) {
             to_gen[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             to_gen[i].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
             to_gen[i].dstAccessMask = 0;
@@ -790,14 +1160,38 @@ public:
             to_gen[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
             to_gen[i].srcQueueFamilyIndex = queue_family_;
             to_gen[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-            to_gen[i].image = imgs[i];
+            to_gen[i].image = unique_imgs[i];
             to_gen[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         }
         pfn_cmd_barrier_(cmd_buf, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                          VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr,
-                         barrier_cnt, to_gen);
+                         unique_cnt, to_gen);
 
         pfn_end_cmd_buf_(cmd_buf);
+
+        if (kms_mode_) {
+            VkSubmitInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cmd_buf;
+            if (pfn_queue_submit_(queue_, 1, &si, fence) != VK_SUCCESS) {
+                Shutdown();
+                return false;
+            }
+            const auto t_p2 = std::chrono::steady_clock::now();
+            if (!PresentKms(fence, img_idx)) return false;
+            const auto t_p3 = std::chrono::steady_clock::now();
+            first_present_done_.store(true, std::memory_order_release);
+            if (out_timings) {
+                out_timings->acq_us = 0;
+                out_timings->sub_us =
+                    std::chrono::duration_cast<std::chrono::microseconds>(t_p2 - t_p1).count();
+                out_timings->pres_us =
+                    std::chrono::duration_cast<std::chrono::microseconds>(t_p3 - t_p2).count();
+                out_timings->img_idx = img_idx;
+            }
+            return true;
+        }
 
         VkSemaphore done_sem = render_done_sems_[img_idx];
         VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -814,6 +1208,7 @@ public:
             Shutdown();
             return false;
         }
+        const auto t_p2 = std::chrono::steady_clock::now();
 
         VkPresentInfoKHR pi{};
         pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
@@ -823,15 +1218,37 @@ public:
         pi.pSwapchains = &swapchain_;
         pi.pImageIndices = &img_idx;
         VkResult pres = pfn_queue_present_(queue_, &pi);
+        const auto t_p3 = std::chrono::steady_clock::now();
         if (pres != VK_SUCCESS && pres != VK_SUBOPTIMAL_KHR) {
             Shutdown();
             return false;
+        }
+        first_present_done_.store(true, std::memory_order_release);
+        if (out_timings) {
+            out_timings->acq_us =
+                std::chrono::duration_cast<std::chrono::microseconds>(t_p1 - t_p0).count();
+            out_timings->sub_us =
+                std::chrono::duration_cast<std::chrono::microseconds>(t_p2 - t_p1).count();
+            out_timings->pres_us =
+                std::chrono::duration_cast<std::chrono::microseconds>(t_p3 - t_p2).count();
+            out_timings->img_idx = img_idx;
         }
         return true;
     }
 
 private:
     static constexpr VkDeviceSize kUboSlotStride = 256;
+    struct KmsBuf {
+        VkImage img = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        // Linear-copy mode: `img` is a private render target, `lbuf` the exported scanout buffer.
+        VkBuffer lbuf = VK_NULL_HANDLE;
+        VkDeviceMemory lmem = VK_NULL_HANDLE;
+        uint32_t pitch = 0;
+        int dmabuf_fd = -1;
+        uint32_t fb_id = 0;
+        uint32_t gem_handle = 0;
+    };
 
     template <typename T>
     void LoadInst(T& fn, const char* name) {
@@ -907,7 +1324,21 @@ private:
         LoadDev(pfn_cmd_set_vp_, "vkCmdSetViewport");
         LoadDev(pfn_cmd_set_sc_, "vkCmdSetScissor");
         LoadDev(pfn_cmd_draw_, "vkCmdDraw");
+        LoadDev(pfn_cmd_clear_attachments_, "vkCmdClearAttachments");
         LoadDev(pfn_queue_submit_, "vkQueueSubmit");
+        LoadDev(pfn_register_disp_event_, "vkRegisterDisplayEventEXT");
+        LoadDev(pfn_wait_fences_, "vkWaitForFences");
+        LoadDev(pfn_destroy_fence_, "vkDestroyFence");
+        LoadInst(pfn_get_fmt_props2_, "vkGetPhysicalDeviceFormatProperties2");
+        LoadDev(pfn_create_image_, "vkCreateImage");
+        LoadDev(pfn_destroy_image_, "vkDestroyImage");
+        LoadDev(pfn_get_img_reqs_, "vkGetImageMemoryRequirements");
+        LoadDev(pfn_bind_img_mem_, "vkBindImageMemory");
+        LoadDev(pfn_get_subres_layout_, "vkGetImageSubresourceLayout");
+        LoadDev(pfn_get_img_mod_props_, "vkGetImageDrmFormatModifierPropertiesEXT");
+        LoadDev(pfn_get_mem_fd_, "vkGetMemoryFdKHR");
+        LoadDev(pfn_cmd_copy_img_to_buf_, "vkCmdCopyImageToBuffer");
+        LoadDev(pfn_get_mem_fd_props_, "vkGetMemoryFdPropertiesKHR");
     }
 
     bool HasRequiredProcs() const {
@@ -1043,18 +1474,23 @@ private:
         uint32_t mcnt = 0;
         VkDisplayModeKHR chosen_mode = VK_NULL_HANDLE;
         uint32_t best_w = 0, best_h = 0;
+        uint32_t best_rate_mhz = 0;
         uint32_t best_rate_diff = UINT32_MAX;
         if (pfn_get_disp_modes_(phys_, display, &mcnt, nullptr) == VK_SUCCESS && mcnt > 0) {
             std::vector<VkDisplayModePropertiesKHR> modes(mcnt);
             pfn_get_disp_modes_(phys_, display, &mcnt, modes.data());
+            DpLog("[pico_dp] InitOutput: %u display mode(s) enumerated:\n", mcnt);
             for (const auto& m : modes) {
                 const auto& r = m.parameters.visibleRegion;
-                if (r.width == kDpTargetWidth && r.height == kDpTargetHeight) {
-                    uint32_t diff = (m.parameters.refreshRate > kDpTargetRefreshMhz)
-                                        ? (m.parameters.refreshRate - kDpTargetRefreshMhz)
-                                        : (kDpTargetRefreshMhz - m.parameters.refreshRate);
+                DpLog("[pico_dp]   mode: %ux%u @ %u mHz\n",
+                      r.width, r.height, m.parameters.refreshRate);
+                if (r.width == DpTargetWidth() && r.height == DpTargetHeight()) {
+                    uint32_t diff = (m.parameters.refreshRate > DpTargetRefreshMhz())
+                                        ? (m.parameters.refreshRate - DpTargetRefreshMhz())
+                                        : (DpTargetRefreshMhz() - m.parameters.refreshRate);
                     if (diff < best_rate_diff) {
                         best_rate_diff = diff;
+                        best_rate_mhz = m.parameters.refreshRate;
                         chosen_mode = m.displayMode;
                         best_w = r.width;
                         best_h = r.height;
@@ -1065,24 +1501,34 @@ private:
                 chosen_mode = modes[0].displayMode;
                 best_w = modes[0].parameters.visibleRegion.width;
                 best_h = modes[0].parameters.visibleRegion.height;
+                best_rate_mhz = modes[0].parameters.refreshRate;
             }
+        }
+        if (DpTestModeOverride().mhz != 0 && best_rate_diff > 500) {
+            DpLog("[pico_dp] InitOutput: test refresh %u mHz not in EDID, creating custom mode\n",
+                  DpTargetRefreshMhz());
+            chosen_mode = VK_NULL_HANDLE;
         }
         if (chosen_mode == VK_NULL_HANDLE && pfn_create_disp_mode_) {
             VkDisplayModeCreateInfoKHR dmci{};
             dmci.sType = VK_STRUCTURE_TYPE_DISPLAY_MODE_CREATE_INFO_KHR;
-            dmci.parameters.visibleRegion = {kDpTargetWidth, kDpTargetHeight};
-            dmci.parameters.refreshRate = kDpTargetRefreshMhz;
-            if (pfn_create_disp_mode_(phys_, display, &dmci, nullptr, &chosen_mode) == VK_SUCCESS) {
-                best_w = kDpTargetWidth;
-                best_h = kDpTargetHeight;
+            dmci.parameters.visibleRegion = {DpTargetWidth(), DpTargetHeight()};
+            dmci.parameters.refreshRate = DpTargetRefreshMhz();
+            const VkResult cr = pfn_create_disp_mode_(phys_, display, &dmci, nullptr, &chosen_mode);
+            DpLog("[pico_dp] InitOutput: vkCreateDisplayModeKHR(%ux%u @ %u mHz) -> %d\n",
+                  DpTargetWidth(), DpTargetHeight(), DpTargetRefreshMhz(), static_cast<int>(cr));
+            if (cr == VK_SUCCESS) {
+                best_w = DpTargetWidth();
+                best_h = DpTargetHeight();
+                best_rate_mhz = DpTargetRefreshMhz();
             }
         }
         if (chosen_mode == VK_NULL_HANDLE || best_w < 920 || best_h < 8) {
             DpLog("[pico_dp] InitOutput: no valid 5176x2804 display mode found (mcnt=%u)\n", mcnt);
             return false;
         }
-        DpLog("[pico_dp] InitOutput: selected display mode %ux%u (rate_diff=%u mHz)\n",
-              best_w, best_h, best_rate_diff);
+        DpLog("[pico_dp] InitOutput: selected display mode %ux%u @ %u mHz (rate_diff=%u mHz)\n",
+              best_w, best_h, best_rate_mhz, best_rate_diff);
 
         // Find a compatible display plane (fail cleanly instead of guessing plane 0)
         uint32_t plane_idx = 0;
@@ -1143,6 +1589,26 @@ private:
         VkSurfaceCapabilitiesKHR caps{};
         if (pfn_get_surf_caps_(phys_, surface_, &caps) != VK_SUCCESS) return false;
 
+        // Log supported present modes & surface capabilities for DP-1 diagnostics
+        if (pfn_get_surf_present_) {
+            uint32_t pmcnt = 0;
+            if (pfn_get_surf_present_(phys_, surface_, &pmcnt, nullptr) == VK_SUCCESS && pmcnt > 0) {
+                std::vector<VkPresentModeKHR> pms(pmcnt);
+                if (pfn_get_surf_present_(phys_, surface_, &pmcnt, pms.data()) == VK_SUCCESS) {
+                    std::string pmlist;
+                    for (uint32_t i = 0; i < pmcnt; ++i) {
+                        if (i > 0) pmlist += ",";
+                        pmlist += std::to_string(static_cast<int>(pms[i]));
+                    }
+                    DpLog("[pico_dp] InitOutput: caps minImg=%u maxImg=%u curTf=0x%x suppTf=0x%x presentModes=[%s]\n",
+                          caps.minImageCount, caps.maxImageCount,
+                          static_cast<unsigned>(caps.currentTransform),
+                          static_cast<unsigned>(caps.supportedTransforms),
+                          pmlist.c_str());
+                }
+            }
+        }
+
         // Prefer R8G8B8A8_UNORM (official NV_FORMAT 0x20 -> DXGI_FORMAT_R8G8B8A8_UNORM),
         // fallback to B8G8R8A8_UNORM or A2B10G10R10_UNORM_PACK32.
         uint32_t fcnt = 0;
@@ -1151,9 +1617,18 @@ private:
         }
         std::vector<VkSurfaceFormatKHR> fmts(fcnt);
         if (pfn_get_surf_fmts_(phys_, surface_, &fcnt, fmts.data()) != VK_SUCCESS) return false;
+        {
+            std::string fmtlist;
+            for (uint32_t i = 0; i < fcnt && i < 12u; ++i) {
+                if (i > 0) fmtlist += ",";
+                fmtlist += std::to_string(static_cast<int>(fmts[i].format)) + "/" +
+                           std::to_string(static_cast<int>(fmts[i].colorSpace));
+            }
+            DpLog("[pico_dp] InitOutput: surfaceFormats(%u)=[%s]\n", fcnt, fmtlist.c_str());
+        }
         VkSurfaceFormatKHR chosen_fmt = fmts[0];
-        for (VkFormat pref : {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM,
-                              VK_FORMAT_A2B10G10R10_UNORM_PACK32}) {
+        for (VkFormat pref : {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_A8B8G8R8_UNORM_PACK32,
+                              VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_A2B10G10R10_UNORM_PACK32}) {
             auto it = std::find_if(fmts.begin(), fmts.end(),
                                    [pref](const VkSurfaceFormatKHR& f) { return f.format == pref; });
             if (it != fmts.end()) {
@@ -1202,8 +1677,6 @@ private:
                   swap_w_, swap_h_, static_cast<int>(chosen_fmt.format));
             return false;
         }
-        DpLog("[pico_dp] InitOutput: swapchain ready %ux%u fmt=%d images=%u\n",
-              swap_w_, swap_h_, static_cast<int>(chosen_fmt.format), img_cnt);
 
         uint32_t sc_cnt = 0;
         if (pfn_get_swap_imgs_(device_, swapchain_, &sc_cnt, nullptr) != VK_SUCCESS || sc_cnt == 0) {
@@ -1213,8 +1686,397 @@ private:
         if (pfn_get_swap_imgs_(device_, swapchain_, &sc_cnt, swap_images_.data()) != VK_SUCCESS) {
             return false;
         }
+        const bool hw_vb_avail = (pfn_register_disp_event_ && pfn_wait_fences_ && pfn_destroy_fence_);
+        DpLog("[pico_dp] InitOutput: swapchain ready %ux%u fmt=%d cs=%d req_imgs=%u actual_imgs=%u preTf=0x%x hw_vblank_api=%d\n",
+              swap_w_, swap_h_, static_cast<int>(chosen_fmt.format),
+              static_cast<int>(chosen_fmt.colorSpace), img_cnt, sc_cnt,
+              static_cast<unsigned>(pre_tf), hw_vb_avail ? 1 : 0);
 
-        // RenderPass with explicit external dependency matching COLOR_ATTACHMENT_OUTPUT_BIT wait
+        if (!InitRenderResources(sc_cnt, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)) return false;
+
+        VkSemaphoreCreateInfo semci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
+        if (pfn_create_sem_(device_, &semci, nullptr, &acquire_sem_) != VK_SUCCESS) {
+            return false;
+        }
+        render_done_sems_.resize(sc_cnt, VK_NULL_HANDLE);
+        for (uint32_t i = 0; i < sc_cnt; ++i) {
+            if (pfn_create_sem_(device_, &semci, nullptr, &render_done_sems_[i]) != VK_SUCCESS) {
+                return false;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(vblank_mu_);
+            active_display_ = display;
+            vblank_reg_fails_ = 0;
+            vblank_wait_err_logged_ = false;
+        }
+        vblank_closing_.store(false, std::memory_order_release);
+        first_present_done_.store(false, std::memory_order_release);
+        vblank_enabled_.store(hw_vb_avail, std::memory_order_release);
+        return true;
+    }
+
+    // KMS scanout is the default; PICO_DP_VK_DISPLAY=1 or the `dp-vk-display` flag file selects
+    // the old VK_KHR_display swapchain (which duplicates the left half on NVIDIA at 5176x2804).
+    static bool UseKmsScanout() {
+        static const bool v = []() -> bool {
+            const char* env = std::getenv("PICO_DP_VK_DISPLAY");
+            if (env && env[0] == '1') return false;
+            const char* home = std::getenv("HOME");
+            if (!home) return true;
+            std::string flag = std::string(home) + "/.local/share/pico-connect-linux/dp-vk-display";
+            return ::access(flag.c_str(), F_OK) != 0;
+        }();
+        return v;
+    }
+
+    // Modifiers Vulkan can render to for `fmt` (single memory plane, color attachment).
+    std::vector<uint64_t> VkRenderableModifiers(VkFormat fmt) {
+        std::vector<uint64_t> out;
+        if (!pfn_get_fmt_props2_) return out;
+        VkDrmFormatModifierPropertiesListEXT ml{};
+        ml.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT;
+        VkFormatProperties2 fp{};
+        fp.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+        fp.pNext = &ml;
+        pfn_get_fmt_props2_(phys_, fmt, &fp);
+        if (ml.drmFormatModifierCount == 0) return out;
+        std::vector<VkDrmFormatModifierPropertiesEXT> props(ml.drmFormatModifierCount);
+        ml.pDrmFormatModifierProperties = props.data();
+        pfn_get_fmt_props2_(phys_, fmt, &fp);
+        for (uint32_t i = 0; i < ml.drmFormatModifierCount; ++i) {
+            if (props[i].drmFormatModifierPlaneCount == 1 &&
+                (props[i].drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+                out.push_back(props[i].drmFormatModifier);
+            }
+        }
+        return out;
+    }
+
+    // Private optimal render target + a linear DRM dumb buffer that KMS scans out (imported into
+    // Vulkan as a VkBuffer and filled with vkCmdCopyImageToBuffer each frame).
+    // On NVIDIA, dma-bufs *exported by Vulkan* (block-linear images or linear buffers alike)
+    // scanned out unrelated VRAM after PRIME import into nvidia-drm: residue of other surfaces,
+    // random per allocation (HMD showed flickering ghost images, bottom metadata invalid).
+    // Memory allocated by nvidia-drm itself scans out correctly.
+    bool CreateKmsLinearBuffer(VkFormat fmt, uint32_t fourcc, KmsBuf& kb) {
+        VkImageCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = fmt;
+        ici.extent = {swap_w_, swap_h_, 1};
+        ici.mipLevels = 1;
+        ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (pfn_create_image_(device_, &ici, nullptr, &kb.img) != VK_SUCCESS) return false;
+        VkMemoryRequirements req{};
+        pfn_get_img_reqs_(device_, kb.img, &req);
+        uint32_t mtype = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mtype == UINT32_MAX) return false;
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size, mtype};
+        if (pfn_alloc_mem_(device_, &mai, nullptr, &kb.mem) != VK_SUCCESS ||
+            pfn_bind_img_mem_(device_, kb.img, kb.mem, 0) != VK_SUCCESS) {
+            return false;
+        }
+
+        uint64_t dumb_size = 0;
+        if (!kms_.CreateDumbFb(swap_w_, swap_h_, fourcc, &kb.fb_id, &kb.gem_handle, &kb.pitch, &dumb_size,
+                               &kb.dmabuf_fd)) {
+            return false;
+        }
+        VkMemoryFdPropertiesKHR fdp{};
+        fdp.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
+        VkResult r = pfn_get_mem_fd_props_
+                         ? pfn_get_mem_fd_props_(device_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                                                 kb.dmabuf_fd, &fdp)
+                         : VK_ERROR_FEATURE_NOT_PRESENT;
+        if (r != VK_SUCCESS || fdp.memoryTypeBits == 0) {
+            DpLog("[pico_dp] KMS: vkGetMemoryFdPropertiesKHR(dumb dma-buf) -> %d bits=0x%x\n", static_cast<int>(r),
+                  fdp.memoryTypeBits);
+            return false;
+        }
+        VkExternalMemoryBufferCreateInfo ebci{};
+        ebci.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+        ebci.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.pNext = &ebci;
+        bci.size = static_cast<VkDeviceSize>(kb.pitch) * swap_h_;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (pfn_create_buf_(device_, &bci, nullptr, &kb.lbuf) != VK_SUCCESS) return false;
+        VkMemoryRequirements breq{};
+        pfn_get_buf_reqs_(device_, kb.lbuf, &breq);
+        const uint32_t bits = breq.memoryTypeBits & fdp.memoryTypeBits;
+        uint32_t btype = UINT32_MAX;
+        for (uint32_t i = 0; i < mem_props_.memoryTypeCount; ++i) {
+            if (bits & (1u << i)) {
+                btype = i;
+                break;
+            }
+        }
+        if (btype == UINT32_MAX) {
+            DpLog("[pico_dp] KMS: no memory type for dumb import (buf=0x%x fd=0x%x)\n", breq.memoryTypeBits,
+                  fdp.memoryTypeBits);
+            return false;
+        }
+        const int import_fd = ::dup(kb.dmabuf_fd);  // Vulkan owns it on success
+        VkMemoryDedicatedAllocateInfo dai{};
+        dai.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        dai.buffer = kb.lbuf;
+        VkImportMemoryFdInfoKHR imp{};
+        imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+        imp.pNext = &dai;
+        imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        imp.fd = import_fd;
+        VkMemoryAllocateInfo bmai{};
+        bmai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        bmai.pNext = &imp;
+        bmai.allocationSize = std::max<VkDeviceSize>(breq.size, dumb_size);
+        bmai.memoryTypeIndex = btype;
+        r = pfn_alloc_mem_(device_, &bmai, nullptr, &kb.lmem);
+        if (r != VK_SUCCESS) {
+            if (import_fd >= 0) ::close(import_fd);
+            DpLog("[pico_dp] KMS: import dumb dma-buf (%llu bytes, type %u) -> %d\n",
+                  static_cast<unsigned long long>(bmai.allocationSize), btype, static_cast<int>(r));
+            return false;
+        }
+        if (pfn_bind_buf_mem_(device_, kb.lbuf, kb.lmem, 0) != VK_SUCCESS) return false;
+        const VkDeviceSize breq_size = dumb_size;
+        (void)breq_size;
+        DpLog("[pico_dp] KMS: dumb scanout buffer #%zu fb=%u %ux%u pitch=%u size=%llu memtype=%u\n",
+              kms_bufs_.size(), kb.fb_id, swap_w_, swap_h_, kb.pitch, static_cast<unsigned long long>(dumb_size),
+              btype);
+        return true;
+    }
+
+    bool CreateKmsBuffer(VkFormat fmt, uint32_t fourcc, const std::vector<uint64_t>& mods, KmsBuf& kb) {
+        VkImageDrmFormatModifierListCreateInfoEXT mlci{};
+        mlci.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT;
+        mlci.drmFormatModifierCount = static_cast<uint32_t>(mods.size());
+        mlci.pDrmFormatModifiers = mods.data();
+        VkExternalMemoryImageCreateInfo emci{};
+        emci.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+        emci.pNext = &mlci;
+        emci.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        VkImageCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ici.pNext = &emci;
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = fmt;
+        ici.extent = {swap_w_, kms_alloc_h_, 1};
+        ici.mipLevels = 1;
+        ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+        ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkResult r = pfn_create_image_(device_, &ici, nullptr, &kb.img);
+        if (r != VK_SUCCESS) {
+            DpLog("[pico_dp] KMS: vkCreateImage(%ux%u fmt=%d, %zu modifiers) -> %d\n", swap_w_, swap_h_,
+                  static_cast<int>(fmt), mods.size(), static_cast<int>(r));
+            return false;
+        }
+        VkMemoryRequirements req{};
+        pfn_get_img_reqs_(device_, kb.img, &req);
+        uint32_t mtype = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mtype == UINT32_MAX) mtype = FindMemoryType(req.memoryTypeBits, 0);
+        if (mtype == UINT32_MAX) return false;
+        VkMemoryDedicatedAllocateInfo dai{};
+        dai.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        dai.image = kb.img;
+        VkExportMemoryAllocateInfo eai{};
+        eai.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+        eai.pNext = &dai;
+        eai.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.pNext = &eai;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = mtype;
+        r = pfn_alloc_mem_(device_, &mai, nullptr, &kb.mem);
+        if (r != VK_SUCCESS || pfn_bind_img_mem_(device_, kb.img, kb.mem, 0) != VK_SUCCESS) {
+            DpLog("[pico_dp] KMS: allocate/bind %llu bytes -> %d\n",
+                  static_cast<unsigned long long>(req.size), static_cast<int>(r));
+            return false;
+        }
+        VkImageDrmFormatModifierPropertiesEXT mp{};
+        mp.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT;
+        if (pfn_get_img_mod_props_(device_, kb.img, &mp) != VK_SUCCESS) return false;
+        VkImageSubresource sub{VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, 0, 0};
+        VkSubresourceLayout lay{};
+        pfn_get_subres_layout_(device_, kb.img, &sub, &lay);
+        VkMemoryGetFdInfoKHR gfi{};
+        gfi.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
+        gfi.memory = kb.mem;
+        gfi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        if (pfn_get_mem_fd_(device_, &gfi, &kb.dmabuf_fd) != VK_SUCCESS || kb.dmabuf_fd < 0) {
+            DpLog("[pico_dp] KMS: vkGetMemoryFdKHR(DMA_BUF) failed\n");
+            kb.dmabuf_fd = -1;
+            return false;
+        }
+        if (!kms_.AddFb(kb.dmabuf_fd, swap_w_, kms_alloc_h_, fourcc, static_cast<uint32_t>(lay.rowPitch),
+                        static_cast<uint32_t>(lay.offset), mp.drmFormatModifier, &kb.fb_id, &kb.gem_handle)) {
+            return false;
+        }
+        {
+            DpLog("[pico_dp] KMS: buffer #%zu fb=%u %ux%u (shown %ux%u) modifier=0x%llx pitch=%llu offset=%llu size=%llu\n",
+                  kms_bufs_.size(), kb.fb_id, swap_w_, kms_alloc_h_, swap_w_, swap_h_,
+                  static_cast<unsigned long long>(mp.drmFormatModifier),
+                  static_cast<unsigned long long>(lay.rowPitch), static_cast<unsigned long long>(lay.offset),
+                  static_cast<unsigned long long>(req.size));
+        }
+        return true;
+    }
+
+    bool InitOutputKms(bool* lease_missing) {
+        if (!pfn_get_fmt_props2_ || !pfn_create_image_ || !pfn_destroy_image_ || !pfn_get_img_reqs_ ||
+            !pfn_bind_img_mem_ || !pfn_get_subres_layout_ || !pfn_get_img_mod_props_ || !pfn_get_mem_fd_ ||
+            !pfn_wait_fences_) {
+            DpLog("[pico_dp] KMS: Vulkan dma-buf/DRM-modifier procs missing (mod=%d fd=%d)\n",
+                  pfn_get_img_mod_props_ ? 1 : 0, pfn_get_mem_fd_ ? 1 : 0);
+            return false;
+        }
+        WaylandLeaseResult lr{};
+        if (!WaylandDrmLeaseClient::TryAcquire(lr)) {
+            DpLog("[pico_dp] KMS: no Wayland DRM lease for the PICO connector yet, retrying\n");
+            *lease_missing = true;
+            return false;
+        }
+        lease_ = lr;
+        DpLog("[pico_dp] KMS: acquired Wayland DRM lease conn='%s' drm_id=%u\n", lr.connector_name.c_str(),
+              lr.drm_connector_id);
+        if (!kms_.Init(lr.lease_fd, lr.drm_connector_id, DpTargetWidth(), DpTargetHeight(),
+                       DpTargetRefreshMhz())) {
+            return false;
+        }
+        swap_w_ = kms_.Width();
+        swap_h_ = kms_.Height();
+        // Debug-only direct path (PICO_DP_KMS_TILED=1): whole 128-row blocks, plane SRC_H crops.
+        kms_alloc_h_ = (swap_h_ + 127u) & ~127u;
+
+        struct Cand {
+            VkFormat vk;
+            uint32_t fourcc;
+        };
+        const Cand cands[] = {{VK_FORMAT_B8G8R8A8_UNORM, DRM_FORMAT_XRGB8888},
+                              {VK_FORMAT_R8G8B8A8_UNORM, DRM_FORMAT_XBGR8888}};
+        bool built = false;
+        for (const auto& c : cands) {
+            std::vector<uint64_t> plane_mods = kms_.PlaneModifiers(c.fourcc);
+            if (plane_mods.empty()) plane_mods.push_back(DRM_FORMAT_MOD_LINEAR);
+            const std::vector<uint64_t> vk_mods = VkRenderableModifiers(c.vk);
+            std::vector<uint64_t> mods;
+            for (uint64_t m : vk_mods) {
+                if (std::find(plane_mods.begin(), plane_mods.end(), m) != plane_mods.end()) mods.push_back(m);
+            }
+            DpLog("[pico_dp] KMS: fourcc=0x%x plane_mods=%zu vk_mods=%zu common=%zu\n", c.fourcc,
+                  plane_mods.size(), vk_mods.size(), mods.size());
+            static const bool kTiledDirect = []() -> bool {
+                const char* env = std::getenv("PICO_DP_KMS_TILED");
+                return env && env[0] == '1';
+            }();
+            const bool plane_linear =
+                std::find(plane_mods.begin(), plane_mods.end(), DRM_FORMAT_MOD_LINEAR) != plane_mods.end();
+            kms_linear_copy_ = plane_linear && !kTiledDirect;
+            if (!kms_linear_copy_ && mods.empty()) continue;
+            // Default: dumb-buffer copy path. PICO_DP_KMS_TILED=1 renders straight into a
+            // Vulkan-exported block-linear image (broken on NVIDIA, kept for driver testing).
+            kms_mode_ = true;  // so Shutdown() tears down partial buffers
+            bool ok = true;
+            uint32_t nbufs = 3;
+            if (const char* home = std::getenv("HOME")) {
+                std::string f = std::string(home) + "/.local/share/pico-connect-linux/dp-kms-buffers";
+                if (FILE* fp = std::fopen(f.c_str(), "r")) {
+                    unsigned v = 0;
+                    if (std::fscanf(fp, "%u", &v) == 1 && v >= 1 && v <= 4) nbufs = v;
+                    std::fclose(fp);
+                }
+            }
+            for (uint32_t i = 0; i < nbufs && ok; ++i) {
+                KmsBuf kb{};
+                ok = kms_linear_copy_ ? CreateKmsLinearBuffer(c.vk, c.fourcc, kb)
+                                      : CreateKmsBuffer(c.vk, c.fourcc, mods, kb);
+                kms_bufs_.push_back(kb);
+            }
+            if (!ok) return false;
+            swap_fmt_ = c.vk;
+            built = true;
+            break;
+        }
+        if (!built) {
+            DpLog("[pico_dp] KMS: no scanout format/modifier shared by plane and Vulkan\n");
+            return false;
+        }
+        swap_images_.clear();
+        for (const auto& kb : kms_bufs_) swap_images_.push_back(kb.img);
+        if (!InitRenderResources(static_cast<uint32_t>(kms_bufs_.size()), VK_IMAGE_LAYOUT_GENERAL)) {
+            return false;
+        }
+        kms_.StartEventThread();
+        kms_mode_ = true;
+        kms_modeset_done_ = false;
+        kms_next_ = 0;
+        kms_flip_fails_ = 0;
+        kms_flips_ = 0;
+        {
+            std::lock_guard<std::mutex> lk(vblank_mu_);
+            active_display_ = VK_NULL_HANDLE;
+            vblank_reg_fails_ = 0;
+            vblank_wait_err_logged_ = false;
+        }
+        vblank_closing_.store(false, std::memory_order_release);
+        first_present_done_.store(false, std::memory_order_release);
+        vblank_enabled_.store(true, std::memory_order_release);
+        DpLog("[pico_dp] InitOutput: KMS scanout ready %ux%u @ %u mHz fmt=%d buffers=%zu foreign_qf=%d linear_copy=%d\n",
+              swap_w_, swap_h_, kms_.RefreshMhz(), static_cast<int>(swap_fmt_), kms_bufs_.size(),
+              kms_foreign_ ? 1 : 0, kms_linear_copy_ ? 1 : 0);
+        return true;
+    }
+
+    // Wait for the render to finish (NVIDIA KMS has no implicit fencing), then modeset on the
+    // first frame or queue a page flip (after the previous flip landed: 1 frame in flight).
+    bool PresentKms(VkFence fence, uint32_t img_idx) {
+        if (pfn_wait_fences_(device_, 1, &fence, VK_TRUE, 100'000'000ULL) != VK_SUCCESS) {
+            DpLog("[pico_dp] KMS: render fence timeout\n");
+            return false;
+        }
+        const uint32_t fb = kms_bufs_[img_idx].fb_id;
+        if (!kms_modeset_done_) {
+            if (!kms_.Modeset(fb)) {
+                Shutdown();
+                return false;
+            }
+            kms_modeset_done_ = true;
+            DpLog("[pico_dp] KMS: modeset done, first frame on screen (fb=%u)\n", fb);
+            return true;
+        }
+        if (!kms_.WaitFlipDone(40)) {
+            DpLog("[pico_dp] KMS: previous page flip still pending after 40ms\n");
+        }
+        if (!kms_.Flip(fb, img_idx)) {
+            const int err = errno;
+            ++kms_flip_fails_;
+            if (kms_flip_fails_ <= 3u || (kms_flip_fails_ % 100u) == 0u) {
+                DpLog("[pico_dp] KMS: page flip failed errno=%d (fails=%u)\n", err, kms_flip_fails_);
+            }
+            if (kms_flip_fails_ >= 90u) Shutdown();
+            return false;
+        }
+        kms_flip_fails_ = 0;
+        ++kms_flips_;
+        return true;
+    }
+
+    // Render pass, framebuffers (over swap_images_), sampler, metadata UBO, descriptors and
+    // pipelines shared by the VK_KHR_display swapchain path and the KMS scanout path.
+    bool InitRenderResources(uint32_t sc_cnt, VkImageLayout final_layout) {
+        // RenderPass with explicit incoming & outgoing external dependencies
         VkAttachmentDescription att{};
         att.format = swap_fmt_;
         att.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -1223,7 +2085,7 @@ private:
         att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
         att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        att.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        att.finalLayout = final_layout;
 
         VkAttachmentReference cref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
         VkSubpassDescription sub{};
@@ -1231,13 +2093,20 @@ private:
         sub.colorAttachmentCount = 1;
         sub.pColorAttachments = &cref;
 
-        VkSubpassDependency dep{};
-        dep.srcSubpass = VK_SUBPASS_EXTERNAL;
-        dep.dstSubpass = 0;
-        dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        dep.srcAccessMask = 0;
-        dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        VkSubpassDependency deps[2]{};
+        deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+        deps[0].dstSubpass = 0;
+        deps[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        deps[0].srcAccessMask = 0;
+        deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+        deps[1].srcSubpass = 0;
+        deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+        deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        deps[1].dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+        deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        deps[1].dstAccessMask = 0;
 
         VkRenderPassCreateInfo rpci{};
         rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
@@ -1245,8 +2114,8 @@ private:
         rpci.pAttachments = &att;
         rpci.subpassCount = 1;
         rpci.pSubpasses = &sub;
-        rpci.dependencyCount = 1;
-        rpci.pDependencies = &dep;
+        rpci.dependencyCount = 2;
+        rpci.pDependencies = deps;
         if (pfn_create_rp_(device_, &rpci, nullptr, &render_pass_) != VK_SUCCESS) return false;
 
         swap_views_.resize(sc_cnt);
@@ -1320,22 +2189,29 @@ private:
         if (pfn_create_dsl_(device_, &dsl_meta, nullptr, &meta_dsl_) != VK_SUCCESS) return false;
 
         VkDescriptorPoolSize psizes[2] = {
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxDpLayers * 2u},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
         };
         VkDescriptorPoolCreateInfo dpci{
-            VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 4, 2, psizes};
+            VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kMaxDpLayers * 2u + 2u, 2,
+            psizes};
         if (pfn_create_desc_pool_(device_, &dpci, nullptr, &desc_pool_) != VK_SUCCESS) return false;
 
-        VkDescriptorSetLayout layouts4[4] = {pack_dsl_, pack_dsl_, meta_dsl_, meta_dsl_};
-        VkDescriptorSet sets4[4]{};
+        VkDescriptorSetLayout layouts_all[kMaxDpLayers * 2u + 2u]{};
+        VkDescriptorSet sets_all[kMaxDpLayers * 2u + 2u]{};
+        for (uint32_t i = 0; i < kMaxDpLayers * 2u; ++i) layouts_all[i] = pack_dsl_;
+        layouts_all[kMaxDpLayers * 2u] = meta_dsl_;
+        layouts_all[kMaxDpLayers * 2u + 1u] = meta_dsl_;
         VkDescriptorSetAllocateInfo dsai{
-            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, desc_pool_, 4, layouts4};
-        if (pfn_alloc_desc_(device_, &dsai, sets4) != VK_SUCCESS) return false;
-        pack_desc_l_ = sets4[0];
-        pack_desc_r_ = sets4[1];
-        meta_desc_top_ = sets4[2];
-        meta_desc_bot_ = sets4[3];
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, desc_pool_,
+            kMaxDpLayers * 2u + 2u, layouts_all};
+        if (pfn_alloc_desc_(device_, &dsai, sets_all) != VK_SUCCESS) return false;
+        for (uint32_t li = 0; li < kMaxDpLayers; ++li) {
+            pack_desc_l_[li] = sets_all[li * 2u];
+            pack_desc_r_[li] = sets_all[li * 2u + 1u];
+        }
+        meta_desc_top_ = sets_all[kMaxDpLayers * 2u];
+        meta_desc_bot_ = sets_all[kMaxDpLayers * 2u + 1u];
 
         // Bind static UBO slots to top & bottom metadata descriptor sets
         VkDescriptorBufferInfo bi_top{meta_ubo_buf_, 0, sizeof(DpMetadataUbo)};
@@ -1365,26 +2241,18 @@ private:
             return false;
         }
 
-        if (!CreateFullscreenPipeline(kDpPackFragSpv, sizeof(kDpPackFragSpv), pack_layout_, &pack_pipe_) ||
-            !CreateFullscreenPipeline(kDpMetadataFragSpv, sizeof(kDpMetadataFragSpv), meta_layout_, &meta_pipe_)) {
+        if (!CreateFullscreenPipeline(kDpPackFragSpv, sizeof(kDpPackFragSpv), pack_layout_, &pack_pipe_, false) ||
+            !CreateFullscreenPipeline(kDpPackFragSpv, sizeof(kDpPackFragSpv), pack_layout_, &pack_blend_pipe_, true) ||
+            !CreateFullscreenPipeline(kDpMetadataFragSpv, sizeof(kDpMetadataFragSpv), meta_layout_, &meta_pipe_, false)) {
             return false;
         }
 
-        VkSemaphoreCreateInfo semci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
-        if (pfn_create_sem_(device_, &semci, nullptr, &acquire_sem_) != VK_SUCCESS) {
-            return false;
-        }
-        render_done_sems_.resize(sc_cnt, VK_NULL_HANDLE);
-        for (uint32_t i = 0; i < sc_cnt; ++i) {
-            if (pfn_create_sem_(device_, &semci, nullptr, &render_done_sems_[i]) != VK_SUCCESS) {
-                return false;
-            }
-        }
         return true;
     }
 
     bool CreateFullscreenPipeline(const uint32_t* frag_spv, size_t frag_bytes,
-                                  VkPipelineLayout layout, VkPipeline* out_pipe) {
+                                  VkPipelineLayout layout, VkPipeline* out_pipe,
+                                  bool enable_blend = false) {
         VkShaderModuleCreateInfo vs_ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
                                        sizeof(kDpFullscreenVertSpv), kDpFullscreenVertSpv};
         VkShaderModuleCreateInfo fs_ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
@@ -1426,6 +2294,15 @@ private:
         VkPipelineColorBlendAttachmentState cba{};
         cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                              VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        if (enable_blend) {
+            cba.blendEnable = VK_TRUE;
+            cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+            cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            cba.colorBlendOp = VK_BLEND_OP_ADD;
+            cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            cba.alphaBlendOp = VK_BLEND_OP_ADD;
+        }
         VkPipelineColorBlendStateCreateInfo cb{
             VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE,
             VK_LOGIC_OP_COPY, 1, &cba};
@@ -1462,7 +2339,14 @@ private:
     PFN_vkGetInstanceProcAddr pfn_get_inst_ = nullptr;
     PFN_vkGetDeviceProcAddr pfn_get_dev_ = nullptr;
 
-    bool active_ = false;
+    std::atomic<bool> active_{false};
+    std::atomic<bool> first_present_done_{false};
+    std::atomic<bool> vblank_enabled_{false};
+    std::atomic<bool> vblank_closing_{false};
+    std::mutex vblank_mu_;
+    VkDisplayKHR active_display_ = VK_NULL_HANDLE;
+    uint32_t vblank_reg_fails_ = 0;
+    bool vblank_wait_err_logged_ = false;
     bool has_tried_ = false;
     std::chrono::steady_clock::time_point last_try_{};
 
@@ -1486,17 +2370,30 @@ private:
     VkDescriptorSetLayout pack_dsl_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout meta_dsl_ = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
-    VkDescriptorSet pack_desc_l_ = VK_NULL_HANDLE;
-    VkDescriptorSet pack_desc_r_ = VK_NULL_HANDLE;
+    VkDescriptorSet pack_desc_l_[kMaxDpLayers]{};
+    VkDescriptorSet pack_desc_r_[kMaxDpLayers]{};
     VkDescriptorSet meta_desc_top_ = VK_NULL_HANDLE;
     VkDescriptorSet meta_desc_bot_ = VK_NULL_HANDLE;
     VkPipelineLayout pack_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout meta_layout_ = VK_NULL_HANDLE;
     VkPipeline pack_pipe_ = VK_NULL_HANDLE;
+    VkPipeline pack_blend_pipe_ = VK_NULL_HANDLE;
     VkPipeline meta_pipe_ = VK_NULL_HANDLE;
 
     VkSemaphore acquire_sem_ = VK_NULL_HANDLE;
     std::vector<VkSemaphore> render_done_sems_;
+
+    // KMS scanout path (default): exportable dma-buf images flipped on the leased CRTC.
+    bool kms_mode_ = false;
+    bool kms_modeset_done_ = false;
+    uint32_t kms_next_ = 0;
+    uint32_t kms_flip_fails_ = 0;
+    uint32_t kms_alloc_h_ = 0;
+    bool kms_foreign_ = false;
+    bool kms_linear_copy_ = false;
+    uint64_t kms_flips_ = 0;
+    std::vector<KmsBuf> kms_bufs_;
+    DrmLeaseKms kms_;
     std::unordered_map<VkImage, VkImageView> eye_views_;
 
     // Vulkan procs
@@ -1564,7 +2461,21 @@ private:
     PFN_vkCmdSetViewport pfn_cmd_set_vp_ = nullptr;
     PFN_vkCmdSetScissor pfn_cmd_set_sc_ = nullptr;
     PFN_vkCmdDraw pfn_cmd_draw_ = nullptr;
+    PFN_vkCmdClearAttachments pfn_cmd_clear_attachments_ = nullptr;
     PFN_vkQueueSubmit pfn_queue_submit_ = nullptr;
+    PFN_vkRegisterDisplayEventEXT pfn_register_disp_event_ = nullptr;
+    PFN_vkWaitForFences pfn_wait_fences_ = nullptr;
+    PFN_vkDestroyFence pfn_destroy_fence_ = nullptr;
+    PFN_vkGetPhysicalDeviceFormatProperties2 pfn_get_fmt_props2_ = nullptr;
+    PFN_vkCreateImage pfn_create_image_ = nullptr;
+    PFN_vkDestroyImage pfn_destroy_image_ = nullptr;
+    PFN_vkGetImageMemoryRequirements pfn_get_img_reqs_ = nullptr;
+    PFN_vkBindImageMemory pfn_bind_img_mem_ = nullptr;
+    PFN_vkGetImageSubresourceLayout pfn_get_subres_layout_ = nullptr;
+    PFN_vkGetImageDrmFormatModifierPropertiesEXT pfn_get_img_mod_props_ = nullptr;
+    PFN_vkGetMemoryFdKHR pfn_get_mem_fd_ = nullptr;
+    PFN_vkCmdCopyImageToBuffer pfn_cmd_copy_img_to_buf_ = nullptr;
+    PFN_vkGetMemoryFdPropertiesKHR pfn_get_mem_fd_props_ = nullptr;
 };
 
 } // namespace pico_dp

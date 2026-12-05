@@ -8,9 +8,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, watch};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
-use crate::desktop::display::detect_displays;
+use crate::desktop::display::{
+    detect_displays, pico_hmd_connector_needs_enable, set_pico_hmd_outputs_enabled,
+};
 use crate::desktop::pch_portal::{PchEdge, PchPortalHandle, spawn_wayland_pch_barrier};
 use crate::desktop::virtual_display::VirtualDisplayManager;
 use crate::discovery::DiscoveredPeer;
@@ -411,6 +413,40 @@ pub async fn start_server_runtime(
     let (usb_tx, mut usb_rx) = mpsc::channel(8);
     if enable_usb {
         spawn_usb_watcher(usb_tx, stop_rx.clone());
+
+    }
+
+    // DP-desktop keeper: KWin remembers the PICO DP output as disabled after a DP-VR lease
+    // (and the HMD usually drops DP before our session ends, so it cannot be restored then).
+    // While no DP-VR session holds it, re-enable it whenever it is connected but undriven,
+    // otherwise the HMD's DP desktop (needed to activate USB mode) never comes up.
+    if cfg.dpvr_mode {
+        let mut keeper_stop = stop_rx.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            loop {
+                tokio::select! {
+                    res = keeper_stop.changed() => {
+                        if res.is_err() || *keeper_stop.borrow() { break; }
+                    }
+                    _ = tick.tick() => {
+                        if crate::session::DPVR_OUTPUT_HELD.load(std::sync::atomic::Ordering::Relaxed)
+                            || !pico_hmd_connector_needs_enable()
+                        {
+                            continue;
+                        }
+                        match tokio::task::spawn_blocking(|| set_pico_hmd_outputs_enabled(true)).await {
+                            Ok(Ok(changed)) if !changed.is_empty() => {
+                                info!(outputs = ?changed, "re-enabled PICO DP output in KDE for DP desktop mode");
+                            }
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => debug!("DP desktop keeper: {e}"),
+                            Err(e) => debug!("DP desktop keeper task failed: {e}"),
+                        }
+                    }
+                }
+            }
+        });
     }
 
     // Automatically arm Wayland InputCapture edge barriers when PCH is enabled on Wayland
@@ -495,7 +531,21 @@ pub async fn start_server_runtime(
                     }
                 }
                 Some((usb_sender, usb_pkt_rx)) = usb_rx.recv() => {
-                    let cur_cfg = live_cfg.read().unwrap().clone();
+                    let mut cur_cfg = live_cfg.read().unwrap().clone();
+                    // Rotate BOTH `service_id` and `device_id` on every new USB session:
+                    // the headset's PICO Connect UI keys its USB PC entry & connection state by
+                    // `device_id`, so reusing an old `device_id` after a USB disconnect or
+                    // `00cb` -> `00c5` switch leaves the headset UI ignoring Connect clicks!
+                    let fresh_uuid = uuid::Uuid::new_v4();
+                    let short = fresh_uuid.simple().to_string();
+                    cur_cfg.service_id = format!("xre_{}", &short[..8]);
+                    cur_cfg.device_id = fresh_uuid.to_string();
+                    info!(
+                        peer = %usb_sender.peer_addr(),
+                        service_id = %cur_cfg.service_id,
+                        device_id = %cur_cfg.device_id,
+                        "starting USB session with fresh service_id & device_id"
+                    );
                     let sess = PeerSession::with_runtime(
                         cur_cfg,
                         usb_sender,

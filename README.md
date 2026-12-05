@@ -11,19 +11,19 @@
 | **WiFi** | Keyboard & Mouse Sharing (PCH) | ✅ Working |
 | **WiFi** | VR Streaming & Hand Tracking | ✅ Working |
 | **WiFi** | Built-in VRCFT Protocol (Face & Eye Tracking) | ✅ Working |
-| **USB** | USB Mode Features | 🚧 WIP |
-| **DP-VR** | DisplayPort Direct Mode (`5176×2804@90Hz`) | 🚧 WIP |
+| **USB** | USB Mode Features | ⚠️ Unstable (not recommended) |
+| **DP-VR** | DisplayPort Video with WiFi Controller (`5176×2804@90Hz`) | ✅ Working |
 
-An open-source Linux (NixOS-friendly) reimplementation of **PICO Connect v20.6.7.8**, **primarily built and adapted for PICO Space Pro on Linux** (while remaining compatible with other PICO headsets using the PICO Connect protocol). It provides the full streaming server protocol, **DisplayPort 1.4 + DSC lossless DP-VR Direct Mode** (`5176×2804@90Hz` via Wayland DRM Lease / Vulkan `VK_KHR_display`), native SteamVR Linux Direct-Mode capture driver (with dynamic 6xxx+ SSAA support), seamless controller ↔ 31-bone hand tracking switching, built-in **VRCFaceTracking (VRCFT)** Unified Expressions v2 engine, native Wayland/KDE seamless mouse/keyboard crossing (PCH) & virtual displays, and a bilingual (Zh/En) `eframe`/`egui` control panel.
+An open-source Linux (NixOS-friendly) reimplementation of **PICO Connect v20.6.7.8**, **primarily built and adapted for PICO Space Pro on Linux** (while remaining compatible with other PICO headsets using the PICO Connect protocol). It provides the full streaming server protocol, **DisplayPort 1.4 + DSC lossless DP-VR Direct Mode** (`5176×2804@90Hz` via Wayland DRM lease + atomic KMS), native SteamVR Linux Direct-Mode capture driver (with dynamic 6xxx+ SSAA support), seamless controller ↔ 31-bone hand tracking switching, built-in **VRCFaceTracking (VRCFT)** Unified Expressions v2 engine, native Wayland/KDE seamless mouse/keyboard crossing (PCH) & virtual displays, and a bilingual (Zh/En) `eframe`/`egui` control panel.
 
 Based on protocol & shader analysis of the official `PICOConnect-v20.6.7.8` desktop clients, covering:
 
 - **Multiplexed Transport**: TCP + pure-Rust (`nusb`) USB Bulk (all 30 PICO VID/PID pairs), 10-byte packet framing (`[0x4A, 0xA4]` + CRC16), priority control/video queues, Linux DSCP AF41 QoS (`IP_TOS`/`SO_PRIORITY`) & TCP keepalive, `TCP_INFO` congestion detection + stale video queue purging (`DropQueuedMediaData`) & IDR keyframe resync, and 17-byte `PRC1` 5-second transparent TCP reconnect
 - **LAN Discovery**: UDP broadcast (`61375` / `61537` / `61735`, key `PicoStreamingServiceDiscoveryBroadcast000`) + mDNS (`_picoxrss2._tcp.local.`)
 - **Complete RPC Stack**: All 26 `.proto` definitions compiled via `prost`, handling Channel 0 (`StreamingServer`), Switch channel (`PICOConnect` / `EventServer`), KeepAlive, and NTP-style `ClockSync`
-- **Lossless DP-VR Direct Mode (DisplayPort 1.4 + DSC)** *(experimental — implemented from official protocol/DXBC shaders, awaiting live hardware verification)*:
-  - Zero video encoding over USB/LAN (`video_streams = []`, pinned 90 Hz, ASW suppressed); USB 2.0 (480 Mbps) carries 6DoF/eye/hand/face tracking & audio (<10 Mbps), leaving all 4 high-speed Type-C lanes for DP 1.4 HBR3 + DSC
-  - Zero-dependency Wayland `wp_drm_lease_v1` (multi-GPU / KDE Plasma 6 KWin) + `VK_EXT_acquire_drm_display` and `VK_KHR_display` fallback; auto-detects PICO EDID (`PIR` / `0x3241`) or `5176×2804` mode (`PICO_DP_CONNECTOR` override supported)
+- **Lossless DP-VR Direct Mode (DisplayPort 1.4 + DSC)** *(verified on PICO Space Pro + RTX 4090: video over DisplayPort, control/tracking/audio over WiFi)*:
+  - Zero video encoding over the network (`video_streams = []`, pinned 90 Hz, ASW suppressed); WiFi carries 6DoF/eye/hand/face tracking & audio (<10 Mbps) while DP 1.4 HBR3 + DSC carries the frames. Run the server with `--no-usb` (USB mode is unstable while the HMD switches its DP link)
+  - Zero-dependency Wayland `wp_drm_lease_v1` + atomic KMS scanout on the leased connector (DRM dumb buffers; `VK_KHR_display` kept as a debug fallback); auto-detects PICO EDID (`PIR` / `0x3241`). **KDE Plasma needs the bundled KWin patch** so the PICO output can be leased — see [`patches/kwin/`](patches/kwin/README.md)
   - Official 3 DP clarity tiers: **Mode 1** `2800×2588` (1:1 linear), **Mode 2** `4200×3882` (fixed-foveated AADT), **Mode 3** `5600×5176` (eye-tracked dynamic ET-AADT), with 4-way eye rotation calibration and Linear→sRGB OETF
   - Bit-exact 4-row **457-bit per-eye in-frame metadata shader** (`0xAA` sync preamble + `frame_index / fov[4] / orientation[4] / position[3] / gaze[2]` + odd parity) encoded into rows `0` and `2803` of the `5176×2804` DP frame
 - **Streaming Quality Alignment (v20.6.7.8)**:
@@ -95,8 +95,9 @@ Open the **SteamVR & Logs** tab and click **"Install & Register SteamVR Driver (
   --encoder nvenc \
   --vr-width 2592 --vr-height 2592 --vr-fps 90 --vr-bitrate 150000
 
-# Or start in lossless DP-VR Direct Mode (5176x2804@90Hz via Wayland DRM Lease / Vulkan; DP 1.4+DSC + USB)
-./target/release/pico-connect-linux --dpvr --dpvr-clarity 3 --dpvr-rotation 0
+# Or start in lossless DP-VR Direct Mode (5176x2804@90Hz over DP 1.4+DSC, control over WiFi;
+# KDE needs patches/kwin/ for the DRM lease)
+./target/release/pico-connect-linux --dpvr --dpvr-clarity 3 --dpvr-rotation 0 --no-usb
 
 # Unregister SteamVR driver
 ./target/release/pico-connect-linux --unregister-steamvr
@@ -116,9 +117,11 @@ cargo test
 pico-connect-linux/
 ├── flake.nix                         # Nix devShell (Rust, protoc, gcc, openvr, vulkan, Wayland/X11, CJK fonts)
 ├── proto/                            # 26 protocol .proto definitions (PICO Connect v20.6.7.8)
+├── patches/kwin/                     # KWin patch: lease the PICO DP output (required for DP-VR on KDE)
 ├── steamvr-driver/
 │   ├── driver_pico_linux.cpp         # OpenVR driver + Linux Direct Mode (IVRDriverDirectModeComponent_009)
-│   ├── dp_direct_output.h            # Wayland wp_drm_lease_v1 + Vulkan VK_KHR_display DP-VR output pipeline
+│   ├── dp_direct_output.h            # Wayland wp_drm_lease_v1 client + DP-VR render/scanout pipeline
+│   ├── dp_kms.h                      # Atomic KMS on the leased connector (modeset, page flips, dumb buffers)
 │   ├── dp_shaders_spv.h              # Compiled SPIR-V shaders (AADT/ET-AADT pack + 457-bit metadata)
 │   ├── shaders/                      # GLSL sources (dp_fullscreen.vert, dp_pack.frag, dp_metadata.frag)
 │   ├── vk_capture_layer.cpp          # Optional legacy Vulkan Implicit Layer fallback

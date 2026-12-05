@@ -11,19 +11,19 @@
 | **WiFi** | 键鼠共享（PCH） | ✅ 正常 |
 | **WiFi** | VR 串流 & 手势追踪 | ✅ 正常 |
 | **WiFi** | VRCFT 集成协议（面捕 & 眼追） | ✅ 正常 |
-| **USB** | USB 模式相关功能 | 🚧 WIP |
-| **DP-VR** | DP-VR 直连模式（`5176×2804@90Hz`） | 🚧 WIP |
+| **USB** | USB 模式相关功能 | ⚠️ 不稳定（不推荐使用） |
+| **DP-VR** | DP 传输画面 + WiFi 控制（`5176×2804@90Hz`） | ✅ 正常 |
 
-**主要面向 PICO Space Pro 进行 Linux（NixOS 友好）原生适配**的 **PICO Connect（PICO 互联）v20.6.7.8** 开源协议服务端（同时兼容其他支持 PICO 互联协议的 PICO 头显）。提供完整串流服务端协议、**DisplayPort 1.4 + DSC 无损 DP-VR 直连模式**（经 Wayland DRM Lease / Vulkan `VK_KHR_display` 直出 `5176×2804@90Hz`）、SteamVR Linux 原生 Direct-Mode 采集驱动（支持动态 6xxx+ 超采样）、手柄 ↔ 31 骨骼裸手追踪无缝切换、内置 **VRCFaceTracking (VRCFT)** Unified Expressions v2 引擎、Wayland/KDE 边缘跨屏键鼠联动与原生虚拟显示器，以及中英双语 `eframe`/`egui` 图形控制面板。
+**主要面向 PICO Space Pro 进行 Linux（NixOS 友好）原生适配**的 **PICO Connect（PICO 互联）v20.6.7.8** 开源协议服务端（同时兼容其他支持 PICO 互联协议的 PICO 头显）。提供完整串流服务端协议、**DisplayPort 1.4 + DSC 无损 DP-VR 直连模式**（经 Wayland DRM 租用 + 原子 KMS 直出 `5176×2804@90Hz`）、SteamVR Linux 原生 Direct-Mode 采集驱动（支持动态 6xxx+ 超采样）、手柄 ↔ 31 骨骼裸手追踪无缝切换、内置 **VRCFaceTracking (VRCFT)** Unified Expressions v2 引擎、Wayland/KDE 边缘跨屏键鼠联动与原生虚拟显示器，以及中英双语 `eframe`/`egui` 图形控制面板。
 
 基于对官方 `PICOConnect-v20.6.7.8` 桌面端的协议与 Shader 逆向分析还原，完整覆盖以下能力：
 
 - **传输层与多路复用**：TCP + 纯 Rust（`nusb`）USB Bulk（覆盖全部 30 组 PICO VID/PID）、10 字节帧头（`[0x4A, 0xA4]` + CRC16）、控制/视频优先级队列、Linux DSCP AF41 QoS（`IP_TOS`/`SO_PRIORITY`）与 TCP KeepAlive、`TCP_INFO` 拥塞感知 + 陈旧视频队列清理（`DropQueuedMediaData`）与关键帧重同步，以及 17 字节 `PRC1` 5 秒断线透明重连
 - **局域网发现**：UDP 广播（`61375` / `61537` / `61735`，密钥 `PicoStreamingServiceDiscoveryBroadcast000`）+ mDNS（`_picoxrss2._tcp.local.`）
 - **完整 RPC 协议栈**：全部 26 个 `.proto` 编译生成，完整处理 Channel 0（`StreamingServer`）、Switch 通道（`PICOConnect` / `EventServer`）、KeepAlive 与 NTP 风格 `ClockSync`
-- **DP-VR 无损直连模式（DisplayPort 1.4 + DSC）** *（实验性：基于官方协议与 DXBC Shader 完整复刻，待实机联调验证）*：
-  - 零视频编码通道（`video_streams = []`，锁定 90 Hz，自动关闭 ASW）；USB 2.0（480 Mbps）即可稳定承载 6DoF/眼追/手追/面捕与双向音频（<10 Mbps），把 Type-C 全部 4 条高速通道留给 DP 1.4 HBR3 + DSC
-  - 零外部依赖的 Wayland `wp_drm_lease_v1`（支持多 GPU / KDE Plasma 6 KWin）+ `VK_EXT_acquire_drm_display`，并支持纯 Vulkan `VK_KHR_display` 回退；通过 EDID 自动识别 PICO 厂商 ID（`PIR` / `0x3241`）或 `5176×2804` 模式（支持 `PICO_DP_CONNECTOR` 指定端口）
+- **DP-VR 无损直连模式（DisplayPort 1.4 + DSC）** *（已在 PICO Space Pro + RTX 4090 实机验证：画面走 DP，控制/追踪/音频走 WiFi）*：
+  - 零视频编码通道（`video_streams = []`，锁定 90 Hz，自动关闭 ASW）；WiFi 承载 6DoF/眼追/手追/面捕与双向音频（<10 Mbps），画面走 DP 1.4 HBR3 + DSC。服务端请加 `--no-usb`（头显切换 DP 链路时 USB 模式不稳定）
+  - 零外部依赖的 Wayland `wp_drm_lease_v1` + 在租用接口上直接做原子 KMS 输出（DRM dumb buffer；`VK_KHR_display` 仅保留为调试回退）；通过 EDID 自动识别 PICO 厂商 ID（`PIR` / `0x3241`）。**KDE Plasma 需要打项目自带的 KWin 补丁**才能租用 PICO 的 DP 输出，见 [`patches/kwin/`](patches/kwin/README.md)
   - 完整复刻官方 3 档 DP 清晰度：**Mode 1** `2800×2588`（1:1 线性）、**Mode 2** `4200×3882`（固定注视点 AADT）、**Mode 3** `5600×5176`（眼追动态 ET-AADT），内置 4 档单眼旋转校准与 Linear→sRGB OETF 转换
   - 逐比特复刻 **4 行 457-bit/眼 帧内元数据 Shader**（`0xAA` 同步头 + `frame_index / fov[4] / orientation[4] / position[3] / gaze[2]` + 奇校验），精准绘制于 `5176×2804` 第 `0` 行与第 `2803` 行
 - **画质与串流参数对齐（v20.6.7.8）**：
@@ -95,8 +95,8 @@ nix develop -c cargo run --release --bin pico-connect-gui
   --encoder nvenc \
   --vr-width 2592 --vr-height 2592 --vr-fps 90 --vr-bitrate 150000
 
-# 或启动无损 DP-VR 直连模式（Wayland DRM Lease / Vulkan 直出 5176×2804@90Hz，需 DP 1.4+DSC + USB）
-./target/release/pico-connect-linux --dpvr --dpvr-clarity 3 --dpvr-rotation 0
+# 或启动无损 DP-VR 直连模式（DP 1.4+DSC 直出 5176×2804@90Hz，控制走 WiFi；KDE 需打 patches/kwin/ 补丁）
+./target/release/pico-connect-linux --dpvr --dpvr-clarity 3 --dpvr-rotation 0 --no-usb
 
 # 取消注册 SteamVR 驱动
 ./target/release/pico-connect-linux --unregister-steamvr
@@ -116,9 +116,11 @@ cargo test
 pico-connect-linux/
 ├── flake.nix                         # Nix 开发环境（Rust, protoc, gcc, openvr, vulkan, Wayland/X11, CJK 字体）
 ├── proto/                            # 26 个协议 .proto 定义（PICO Connect v20.6.7.8）
+├── patches/kwin/                     # KWin 补丁：允许租用 PICO 的 DP 输出（KDE 上 DP-VR 必需）
 ├── steamvr-driver/
 │   ├── driver_pico_linux.cpp         # OpenVR 驱动 + Linux Direct Mode (IVRDriverDirectModeComponent_009)
-│   ├── dp_direct_output.h            # Wayland wp_drm_lease_v1 + Vulkan VK_KHR_display DP-VR 直出管线
+│   ├── dp_direct_output.h            # Wayland wp_drm_lease_v1 客户端 + DP-VR 渲染/输出管线
+│   ├── dp_kms.h                      # 在租用接口上做原子 KMS（设模式、翻页、dumb buffer）
 │   ├── dp_shaders_spv.h              # 编译后的 SPIR-V 着色器（AADT/ET-AADT 打包 + 457-bit 帧内元数据）
 │   ├── shaders/                      # GLSL 源码（dp_fullscreen.vert, dp_pack.frag, dp_metadata.frag）
 │   ├── vk_capture_layer.cpp          # 可选旧版 Vulkan Implicit Layer 回退采集器

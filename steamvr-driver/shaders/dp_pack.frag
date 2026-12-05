@@ -71,7 +71,11 @@ void main() {
     if (pc.dp_mode == 2) {
         warped = vec2(warp_fixed_aadt(uv.x), warp_fixed_aadt(uv.y));
     } else if (pc.dp_mode == 3) {
-        vec2 g = clamp(pc.gaze, vec2(0.45833334), vec2(0.54166666));
+        // Official PICO Connect v20.6.7.8 `VideoProcessDPWindows` (`0x14031d260`):
+        // Metadata gaze is clamped/quantized to [0.375, 0.625]; shader gaze maps
+        // [0.375, 0.625] -> [0.45833334, 0.54166667] via (meta_gaze - 0.375) / 3.0 + 0.45833334.
+        vec2 mg = clamp(pc.gaze, vec2(0.375), vec2(0.625));
+        vec2 g = (mg - vec2(0.375)) / 3.0 + vec2(0.4583333432674408);
         warped = vec2(warp_et_aadt(uv.x, g.x), warp_et_aadt(uv.y, g.y));
     }
 
@@ -79,12 +83,42 @@ void main() {
         mix(pc.bounds.x, pc.bounds.y, clamp(warped.x, 0.0, 1.0)),
         mix(pc.bounds.z, pc.bounds.w, clamp(warped.y, 0.0, 1.0))
     );
-    vec4 col = texture(u_eye_tex, sample_uv);
-    vec3 rgb = clamp(col.rgb, vec3(0.0), vec3(1.0));
+
+    // Analytic Jacobian-adaptive supersampling (matches stream_aadt.frag) so 5492x5076 -> 2800x2588
+    // ET-AADT periphery minification (3x..6x without mipmaps) does not shimmer or alias.
+    vec2 dx = dFdx(sample_uv);
+    vec2 dy = dFdy(sample_uv);
+    vec2 tex_sz = vec2(textureSize(u_eye_tex, 0));
+    float max_span = max(length(dx * tex_sz), length(dy * tex_sz));
+
+    vec4 rgba = vec4(0.0);
+    if (max_span <= 1.25) {
+        rgba = clamp(texture(u_eye_tex, sample_uv), vec4(0.0), vec4(1.0));
+    } else if (max_span <= 2.75) {
+        const float o[2] = float[2](-0.25, 0.25);
+        for (int j = 0; j < 2; ++j) {
+            for (int i = 0; i < 2; ++i) {
+                vec2 s = clamp(sample_uv + dx * o[i] + dy * o[j], vec2(0.0), vec2(1.0));
+                rgba += clamp(texture(u_eye_tex, s), vec4(0.0), vec4(1.0));
+            }
+        }
+        rgba *= 0.25;
+    } else {
+        const float o[4] = float[4](-0.375, -0.125, 0.125, 0.375);
+        for (int j = 0; j < 4; ++j) {
+            for (int i = 0; i < 4; ++i) {
+                vec2 s = clamp(sample_uv + dx * o[i] + dy * o[j], vec2(0.0), vec2(1.0));
+                rgba += clamp(texture(u_eye_tex, s), vec4(0.0), vec4(1.0));
+            }
+        }
+        rgba *= 0.0625;
+    }
+
+    vec3 rgb = rgba.rgb;
     if (pc.encode_srgb != 0) {
         vec3 lo = rgb * 12.92;
         vec3 hi = 1.055 * pow(rgb, vec3(1.0 / 2.4)) - 0.055;
         rgb = mix(lo, hi, step(vec3(0.0031308), rgb));
     }
-    out_color = vec4(rgb, 1.0);
+    out_color = vec4(rgb, rgba.a);
 }

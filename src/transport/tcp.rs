@@ -288,12 +288,39 @@ impl PeerSender {
         }
     }
 
-    /// Send a packet reliably on the high-priority control/RPC/audio queue.
+    /// Send a packet reliably on the high-priority control/RPC queue.
     pub async fn send(&self, channel: u8, payload: Bytes) -> Result<()> {
         self.ctrl_tx
             .send(TransportPacket { channel, payload })
             .await
             .map_err(|_| anyhow::anyhow!("transport control channel closed"))
+    }
+
+    /// Non-blocking send on the control queue (for periodic KeepAlive/ClockSync so
+    /// `PeerSession::run` can NEVER deadlock draining `in_rx` if USB/TCP OUT stalls).
+    /// Returns `Err` only when the transport is closed; `Ok(false)` if congested.
+    pub fn try_send_ctrl(&self, channel: u8, payload: Bytes) -> Result<bool> {
+        match self.ctrl_tx.try_send(TransportPacket { channel, payload }) {
+            Ok(()) => Ok(true),
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(anyhow::anyhow!("transport control channel closed"))
+            }
+        }
+    }
+
+    /// Non-blocking audio send that reserves headroom in `ctrl_tx` for RPC/KeepAlive
+    /// (at most 16 queued 10ms audio frames = 160ms max audio latency) so audio bursts
+    /// or brief USB OUT pauses can NEVER fill `ctrl_tx` or deadlock `PeerSession::run`.
+    pub fn try_send_audio(&self, channel: u8, payload: Bytes) -> Result<bool> {
+        if self.ctrl_tx.is_closed() {
+            return Err(anyhow::anyhow!("transport control channel closed"));
+        }
+        // Keep >= 240 of 256 slots free for RPC / KeepAlive / ClockSync.
+        if self.ctrl_tx.capacity() < 240 {
+            return Ok(false);
+        }
+        self.try_send_ctrl(channel, payload)
     }
 
     /// Non-blocking send on the small bounded video queue (drops stale frame under congestion).

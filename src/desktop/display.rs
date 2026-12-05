@@ -221,6 +221,106 @@ pub fn apply_os_display_layout(displays: &[DisplayInfo]) -> Result<String> {
     ))
 }
 
+/// Return true if DRM connector `name` has PICO HMD EDID manufacturer ID "PIR" (`0x41 0x32`).
+/// A dual-mode DP headset should never be exposed as a desktop monitor to stream back into itself.
+fn is_pico_hmd_connector(name: &str) -> bool {
+    let suffix = format!("-{name}");
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        let fname = ent.file_name();
+        let Some(s) = fname.to_str() else { continue };
+        if !s.starts_with("card") || !s.ends_with(&suffix) {
+            continue;
+        }
+        if let Ok(edid) = std::fs::read(ent.path().join("edid")) {
+            if edid.len() >= 10 && edid[8] == 0x41 && edid[9] == 0x32 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True if a PICO (`PIR` EDID) DRM connector is physically connected but not driven
+/// (sysfs `enabled == disabled`), i.e. KWin keeps it off and the HMD's DP desktop cannot come up.
+pub fn pico_hmd_connector_needs_enable() -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        let path = ent.path();
+        let read = |f: &str| std::fs::read_to_string(path.join(f)).unwrap_or_default();
+        if read("status").trim() != "connected" || read("enabled").trim() != "disabled" {
+            continue;
+        }
+        if let Ok(edid) = std::fs::read(path.join("edid")) {
+            if edid.len() >= 10 && edid[8] == 0x41 && edid[9] == 0x32 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Enable or disable every connected KDE output whose DRM connector carries the PICO `PIR` EDID.
+///
+/// Disabling hands the DP input over to the SteamVR driver: the patched KWin only offers a
+/// dual-mode HMD connector through `wp_drm_lease_v1` while it is disabled, and the HMD only
+/// accepts a DP-VR session once the driver drives it with the 5176x2804 DP-VR timing (the
+/// official service does the same via `ApplyLocalDpModeToDirectMode`). Enabling returns the
+/// connector to DP desktop mode. Returns the output names that actually changed.
+pub fn set_pico_hmd_outputs_enabled(enable: bool) -> Result<Vec<String>> {
+    let out = Command::new("kscreen-doctor")
+        .arg("-j")
+        .output()
+        .context("running kscreen-doctor -j")?;
+    if !out.status.success() {
+        return Err(anyhow::anyhow!(
+            "kscreen-doctor -j failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let root: serde_json::Value =
+        serde_json::from_slice(&out.stdout).context("parsing kscreen-doctor -j")?;
+    let mut changed = Vec::new();
+    let mut args = Vec::new();
+    for o in root
+        .get("outputs")
+        .and_then(|v| v.as_array())
+        .map(|a| a.as_slice())
+        .unwrap_or_default()
+    {
+        let Some(name) = o.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let connected = o.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
+        let enabled = o.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !connected || enabled == enable || !is_pico_hmd_connector(name) {
+            continue;
+        }
+        let action = if enable { "enable" } else { "disable" };
+        args.push(format!("output.{name}.{action}"));
+        changed.push(name.to_string());
+    }
+    if args.is_empty() {
+        return Ok(changed);
+    }
+    let res = Command::new("kscreen-doctor")
+        .args(&args)
+        .output()
+        .context("running kscreen-doctor")?;
+    if !res.status.success() {
+        return Err(anyhow::anyhow!(
+            "kscreen-doctor {args:?} failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        ));
+    }
+    info!(args = ?args, "switched PICO HMD DP output(s) via kscreen-doctor");
+    Ok(changed)
+}
+
 fn detect_via_kscreen() -> Option<Vec<DisplayInfo>> {
     let output = Command::new("kscreen-doctor").arg("-j").output().ok()?;
     if !output.status.success() {
@@ -243,6 +343,9 @@ fn detect_via_kscreen() -> Option<Vec<DisplayInfo>> {
             .and_then(|v| v.as_u64())
             .unwrap_or((idx + 1) as u64);
         let name = o.get("name").and_then(|v| v.as_str())?.to_string();
+        if is_pico_hmd_connector(&name) {
+            continue;
+        }
         let pos_x = o
             .get("pos")
             .and_then(|p| p.get("x"))
