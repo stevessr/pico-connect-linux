@@ -24,7 +24,7 @@ use crate::transport::usb::spawn_usb_watcher;
 use crate::vr::face_tracking::FaceTrackingMode;
 use crate::vr::session::VrTrackingHub;
 use crate::vr::steamvr_bridge::spawn_steamvr_driver_bridge;
-use crate::vr::steamvr_install::write_driver_full_config;
+use crate::vr::steamvr_install::{ensure_steamvr_driver_ready, write_driver_full_config};
 
 const MAX_LOG_LINES: usize = 250;
 
@@ -332,6 +332,23 @@ pub async fn start_server_runtime(
     if let Some(ipc_path) = vr_ipc_socket {
         vr_hub.spawn_ipc_server(ipc_path, stop_rx.clone());
     }
+
+    // Ensure SteamVR OpenVR driver (`driver_pico_linux.so`) is installed, registered in
+    // openvrpaths.vrpath, and unblocked in steamvr.vrsettings before SteamVR starts.
+    tokio::spawn(async {
+        match tokio::task::spawn_blocking(ensure_steamvr_driver_ready).await {
+            Ok(Ok(true)) => {
+                info!("SteamVR driver (driver_pico_linux.so) installed/registered/enabled cleanly");
+            }
+            Ok(Ok(false)) => {}
+            Ok(Err(e)) => {
+                warn!("SteamVR driver auto-setup skipped ({e}); run `./steamvr-driver/build.sh` if SteamVR cannot find PICO HMD");
+            }
+            Err(e) => {
+                warn!("SteamVR driver auto-setup task panicked: {e}");
+            }
+        }
+    });
 
     // Start SteamVR OpenVR driver bridge socket (`~/.local/share/pico-connect-linux/vr-bridge.sock`)
     let (driver_conn_tx, mut driver_conn_rx) = watch::channel(false);

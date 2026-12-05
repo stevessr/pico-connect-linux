@@ -1136,6 +1136,10 @@ pub fn spawn_vr_stereo_streamer(
 
             let mut logged_first_l = false;
             let mut logged_first_r = false;
+            let mut last_sent_ch_l: u8 = 0;
+            let mut last_sent_ch_r: u8 = 0;
+            let mut awaiting_idr_l = true;
+            let mut awaiting_idr_r = true;
             let mut stat_frames_l: u64 = 0;
             let mut stat_bytes_l: u64 = 0;
             let mut last_stat_at = Instant::now();
@@ -1198,11 +1202,31 @@ pub fn spawn_vr_stereo_streamer(
                             }
 
                             let is_left = hdr.eye == 0;
+                            let is_idr = (hdr.flags & 1) != 0;
                             let tx_ch = if is_left {
                                 lch.load(Ordering::Relaxed)
                             } else {
                                 rch.load(Ordering::Relaxed)
                             };
+                            if tx_ch == 0 {
+                                continue;
+                            }
+                            let (last_ch, awaiting_idr) = if is_left {
+                                (&mut last_sent_ch_l, &mut awaiting_idr_l)
+                            } else {
+                                (&mut last_sent_ch_r, &mut awaiting_idr_r)
+                            };
+                            if tx_ch != *last_ch {
+                                *last_ch = tx_ch;
+                                *awaiting_idr = true;
+                                hub_c.request_vr_keyframe();
+                            }
+                            if *awaiting_idr {
+                                if !is_idr {
+                                    continue;
+                                }
+                                *awaiting_idr = false;
+                            }
                             let pose = PoseHeader {
                                 orientation: hdr.orientation,
                                 position: hdr.position,
@@ -1308,7 +1332,7 @@ pub fn spawn_vr_stereo_streamer(
                             }
                             // The transport queue gates a channel after overflow until
                             // an IDR arrives; mark keyframes or VR would stall forever.
-                            sender_c.try_send_video_frame(tx_ch, pkt, (hdr.flags & 1) != 0);
+                            sender_c.try_send_video_frame(tx_ch, pkt, is_idr);
                         }
                         debug!("driver_pico_linux.so disconnected from vr-encoded.sock");
                     }
@@ -1583,6 +1607,8 @@ fn spawn_eye_encode_and_send(
 
         let mut fallback_frame_index: u32 = 1;
         let mut logged_first_sent = false;
+        let mut last_sent_ch: u8 = 0;
+        let mut awaiting_initial_idr = true;
         loop {
             tokio::select! {
                 res = stop_rx.changed() => {
@@ -1665,6 +1691,19 @@ fn spawn_eye_encode_and_send(
                         }
                     };
                     let tx_ch = video_channel.load(Ordering::Relaxed);
+                    if tx_ch == 0 {
+                        continue;
+                    }
+                    if tx_ch != last_sent_ch {
+                        last_sent_ch = tx_ch;
+                        awaiting_initial_idr = true;
+                    }
+                    if awaiting_initial_idr {
+                        if !is_kf {
+                            continue;
+                        }
+                        awaiting_initial_idr = false;
+                    }
                     if !logged_first_sent {
                         logged_first_sent = true;
                         info!(

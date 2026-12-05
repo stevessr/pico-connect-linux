@@ -12,7 +12,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
-use tracing::info;
+use tracing::{info, warn};
 
 use super::steamvr_bridge::pico_data_dir;
 
@@ -206,6 +206,11 @@ pub fn install_and_register_steamvr(install_vk_layer: bool) -> Result<String> {
     // Register in ~/.config/openvr/openvrpaths.vrpath (preserving existing entries!)
     register_driver_in_openvrpaths(&driver_dir)?;
 
+    // Clear SteamVR Safe Mode block / disabled flag if present in steamvr.vrsettings
+    if let Err(e) = ensure_driver_enabled_in_steamvr_settings() {
+        warn!(?e, "failed to check/unblock driver_pico_linux in steamvr.vrsettings");
+    }
+
     // Optionally install legacy ALVR-style Vulkan implicit capture layer
     let mut layer_note = String::from(" (native Direct Mode API built-in)");
     if install_vk_layer {
@@ -299,7 +304,199 @@ fn register_driver_in_openvrpaths(driver_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn steamvr_settings_file() -> Option<PathBuf> {
+    if let Ok(txt) = fs::read_to_string(openvr_paths_file()) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+            if let Some(arr) = v.get("config").and_then(|x| x.as_array()) {
+                for entry in arr {
+                    if let Some(dir) = entry.as_str() {
+                        let p = PathBuf::from(dir).join("steamvr.vrsettings");
+                        if p.exists() {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let home = home_dir();
+    [
+        home.join(".steam/steam/config/steamvr.vrsettings"),
+        home.join(".local/share/Steam/config/steamvr.vrsettings"),
+    ]
+    .into_iter()
+    .find(|p| p.exists())
+}
+
+fn unblock_driver_in_settings_json(root: &mut serde_json::Value) -> bool {
+    let Some(driver_cfg) = root
+        .as_object_mut()
+        .and_then(|o| o.get_mut("driver_pico_linux"))
+        .and_then(|v| v.as_object_mut())
+    else {
+        return false;
+    };
+    let blocked = driver_cfg
+        .get("blocked_by_safe_mode")
+        .and_then(|v| v.as_bool())
+        == Some(true);
+    let disabled = driver_cfg.get("enable").and_then(|v| v.as_bool()) == Some(false);
+    if !blocked && !disabled {
+        return false;
+    }
+    driver_cfg.insert("blocked_by_safe_mode".to_string(), serde_json::json!(false));
+    driver_cfg.insert("enable".to_string(), serde_json::json!(true));
+    true
+}
+
+pub fn ensure_driver_enabled_in_steamvr_settings() -> Result<bool> {
+    let Some(path) = steamvr_settings_file() else {
+        return Ok(false);
+    };
+    let raw = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let mut root: serde_json::Value =
+        serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+    if !unblock_driver_in_settings_json(&mut root) {
+        return Ok(false);
+    }
+    fs::write(&path, serde_json::to_string_pretty(&root)?)?;
+    info!(path = %path.display(), "cleared driver_pico_linux Safe Mode / disabled flag in steamvr.vrsettings");
+    Ok(true)
+}
+
+/// Whether the installed driver differs from the built one and must be re-copied.
+///
+/// Compares content, not modification times: a checkout, archive or Nix store path gives every
+/// file an arbitrary mtime, so an *older* build can look newer than the installed driver and
+/// silently overwrite it at startup. Same size + same bytes means up to date, whatever the clock
+/// says; anything else is reinstalled.
+fn installed_driver_needs_update(installed_so: &Path, built_so: &Path) -> bool {
+    let (Ok(dst_meta), Ok(src_meta)) = (fs::metadata(installed_so), fs::metadata(built_so)) else {
+        return true;
+    };
+    if dst_meta.len() != src_meta.len() {
+        return true;
+    }
+    if dst_meta.len() == 0 {
+        return false;
+    }
+    let (Ok(mut dst), Ok(mut src)) = (fs::File::open(installed_so), fs::File::open(built_so)) else {
+        return true;
+    };
+    // Chunked compare keeps memory flat (the driver is a few hundred KB, but stays correct for
+    // any size) and short-circuits on the first differing block.
+    let mut abuf = [0u8; 64 * 1024];
+    let mut bbuf = [0u8; 64 * 1024];
+    loop {
+        let (a, b) = match (read_full(&mut dst, &mut abuf), read_full(&mut src, &mut bbuf)) {
+            (Ok(a), Ok(b)) => (a, b),
+            _ => return true,
+        };
+        if a == 0 && b == 0 {
+            return false;
+        }
+        if a != b || abuf[..a] != bbuf[..b] {
+            return true;
+        }
+    }
+}
+
+/// Fill `buf` as far as possible; returns the number of bytes read (0 at EOF).
+fn read_full(f: &mut fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    use std::io::Read;
+    let mut n = 0;
+    while n < buf.len() {
+        let k = f.read(&mut buf[n..])?;
+        if k == 0 {
+            break;
+        }
+        n += k;
+    }
+    Ok(n)
+}
+
+/// Ensure `driver_pico_linux.so` is installed, registered in `openvrpaths.vrpath`,
+/// up-to-date against local build artifacts, and not blocked in `steamvr.vrsettings`.
+pub fn ensure_steamvr_driver_ready() -> Result<bool> {
+    let st = inspect_steamvr_status();
+    let dst_so = st.driver_dir.join("bin/linux64/driver_pico_linux.so");
+    let so_stale = find_built_so("driver_pico_linux.so")
+        .is_some_and(|src| installed_driver_needs_update(&dst_so, &src));
+    if !st.driver_installed || !st.driver_registered || so_stale {
+        install_and_register_steamvr(false)?;
+        return Ok(true);
+    }
+    ensure_driver_enabled_in_steamvr_settings()
+}
+
+/// Returns `None` if no `vrserver` process is running, `Some(true)` if at least one running
+/// `vrserver` has `driver_pico_linux.so` mapped, or `Some(false)` if `vrserver` is stale.
+pub fn vrserver_has_pico_driver_loaded() -> Option<bool> {
+    let out = Command::new("pgrep").args(["-x", "vrserver"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let pids: Vec<&str> = std::str::from_utf8(&out.stdout)
+        .ok()?
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if pids.is_empty() {
+        return None;
+    }
+    let loaded = pids.into_iter().any(|pid| {
+        fs::read_to_string(format!("/proc/{pid}/maps"))
+            .map(|maps| maps.contains("driver_pico_linux.so"))
+            .unwrap_or(false)
+    });
+    Some(loaded)
+}
+
+/// Ensure driver readiness, restart a stale `vrserver` that started without `driver_pico_linux.so`,
+/// and launch SteamVR (`steam://rungameid/250820`).
+pub fn launch_or_restart_steamvr_for_driver() -> Result<bool> {
+    if let Err(e) = ensure_steamvr_driver_ready() {
+        warn!(?e, "ensure_steamvr_driver_ready failed; attempting SteamVR launch anyway");
+    }
+    let _ = ensure_driver_input_profiles();
+
+    let mut restarted = false;
+    if vrserver_has_pico_driver_loaded() == Some(false) {
+        info!("detected running SteamVR vrserver without driver_pico_linux.so; restarting SteamVR");
+        let _ = Command::new("pkill").args(["-x", "vrserver"]).status();
+        let _ = Command::new("pkill").args(["-x", "vrmonitor"]).status();
+        for _ in 0..20 {
+            if vrserver_has_pico_driver_loaded().is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        restarted = true;
+    }
+
+    use std::process::Stdio;
+    if Command::new("steam")
+        .arg("steam://rungameid/250820")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_err()
+    {
+        Command::new("xdg-open")
+            .arg("steam://rungameid/250820")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("launching SteamVR via steam / xdg-open")?;
+    }
+    Ok(restarted)
+}
+
 pub fn launch_steamvr() -> Result<()> {
+    let _ = ensure_steamvr_driver_ready();
     let _ = ensure_driver_input_profiles();
     Command::new("xdg-open")
         .arg("steam://rungameid/250820")
@@ -547,3 +744,117 @@ const PICO_HAND_REMAPPING_JSON: &str = r#"{
   ]
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unblock_driver_in_settings_json_clears_safe_mode_and_preserves_other_keys() {
+        let mut root = serde_json::json!({
+            "driver_pico_linux": {
+                "blocked_by_safe_mode": true,
+                "enable": false,
+                "customSetting": 42
+            },
+            "steamvr": {
+                "preferredRefreshRate": 90
+            }
+        });
+        assert!(unblock_driver_in_settings_json(&mut root));
+        assert_eq!(root["driver_pico_linux"]["blocked_by_safe_mode"], false);
+        assert_eq!(root["driver_pico_linux"]["enable"], true);
+        assert_eq!(root["driver_pico_linux"]["customSetting"], 42);
+        assert_eq!(root["steamvr"]["preferredRefreshRate"], 90);
+        // Idempotent once already unblocked/enabled
+        assert!(!unblock_driver_in_settings_json(&mut root));
+    }
+
+    /// Temp dir that cleans itself up; avoids adding a dependency on `tempfile`.
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "pico-drv-{}-{}",
+                tag,
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+    }
+
+    /// Build artifacts carry arbitrary mtimes (git checkout, archives, the Nix store). An
+    /// older build whose mtime happens to be later must NOT overwrite the installed driver.
+    #[test]
+    fn same_content_is_up_to_date_regardless_of_mtime() {
+        let d = TempDir::new("same");
+        let installed = d.path("installed.so");
+        let built = d.path("built.so");
+        write(&installed, b"driver-v2");
+        write(&built, b"driver-v2");
+        // Installed 1 day ago, "built" 1 day from now: identical bytes, so still up to date.
+        let day = std::time::Duration::from_secs(86_400);
+        set_mtime(&installed, std::time::SystemTime::now() - day).unwrap();
+        set_mtime(&built, std::time::SystemTime::now() + day).unwrap();
+        assert!(!installed_driver_needs_update(&installed, &built));
+    }
+
+    #[test]
+    fn different_content_needs_update_even_with_same_size_and_older_mtime() {
+        let d = TempDir::new("diff");
+        let installed = d.path("installed.so");
+        let built = d.path("built.so");
+        // Same length, different bytes: a timestamp check would call this "up to date".
+        write(&installed, b"driver-v1");
+        write(&built, b"driver-v2");
+        assert!(installed_driver_needs_update(&installed, &built));
+    }
+
+    #[test]
+    fn missing_or_different_size_needs_update() {
+        let d = TempDir::new("size");
+        let installed = d.path("installed.so");
+        let built = d.path("built.so");
+        write(&built, b"12345678");
+        assert!(installed_driver_needs_update(&installed, &built), "missing installed driver");
+        write(&installed, b"1234");
+        assert!(installed_driver_needs_update(&installed, &built), "different size");
+    }
+
+    #[test]
+    fn comparison_is_chunked_not_size_limited() {
+        // Larger than one 64 KiB compare block, differing only in the last byte.
+        let d = TempDir::new("big");
+        let installed = d.path("installed.so");
+        let built = d.path("built.so");
+        let n = 200_000;
+        let mut a = vec![7u8; n];
+        let b = vec![7u8; n];
+        write(&installed, &a);
+        write(&built, &b);
+        assert!(!installed_driver_needs_update(&installed, &built));
+        a[n - 1] = 8;
+        write(&installed, &a);
+        assert!(installed_driver_needs_update(&installed, &built));
+    }
+
+    /// `File::set_times` needs no extra crate and works on every filesystem the tests use.
+    fn set_mtime(p: &Path, t: std::time::SystemTime) -> std::io::Result<()> {
+        let f = fs::OpenOptions::new().write(true).open(p)?;
+        f.set_times(fs::FileTimes::new().set_modified(t))
+    }
+}

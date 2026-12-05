@@ -86,7 +86,7 @@ use crate::runtime::{ConnectedPeerInfo, RuntimeState, TrackingControlCmd, push_r
 use crate::transport::{CHANNEL_RPC_MAIN, TransportPacket, tcp::PeerSender};
 use crate::vr::face_tracking::{FaceTrackingMode, VrcftOutputMode};
 use crate::vr::session::{VrFrameSource, VrTrackingHub, spawn_vr_stereo_streamer};
-use crate::vr::steamvr_install::write_driver_full_config;
+use crate::vr::steamvr_install::{launch_or_restart_steamvr_for_driver, write_driver_full_config};
 
 fn now_us() -> i64 {
     SystemTime::now()
@@ -2498,15 +2498,18 @@ impl PeerSession {
                         .send_switch_notify(event_types::UPDATE_STEAMVR_STATE, &ev)
                         .await;
                 } else {
-                    // Launch SteamVR on Linux in the background; when `driver_pico_linux.so`
-                    // connects to `vr-bridge.sock`, `SteamVrDriverStateChanged(true)` will push
+                    // Ensure driver readiness, restart any stale vrserver running without
+                    // driver_pico_linux.so, and launch SteamVR in the background; when it
+                    // connects to `vr-bridge.sock`, `SteamVrDriverStateChanged(true)` pushes
                     // `UpdateSteamVRStateEvent(Connected)` to the headset automatically.
-                    let _ = std::process::Command::new("steam")
-                        .arg("steam://rungameid/250820")
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn();
+                    tokio::spawn(async {
+                        if let Err(e) =
+                            tokio::task::spawn_blocking(launch_or_restart_steamvr_for_driver)
+                                .await
+                        {
+                            warn!(?e, "failed to launch/restart SteamVR for driver");
+                        }
+                    });
                 }
             }
             event_types::INITIALIZE_STEAMVR_DRIVER_REQ => {
@@ -2882,6 +2885,9 @@ impl PeerSession {
                                                 "retargeted video sender to HMD remote channel + triggered IDR"
                                             );
                                             let _ = kf_tx.try_send(());
+                                            if self.vr_video_stream_ids.contains(&vs.stream_id) {
+                                                self.vr_hub.request_vr_keyframe();
+                                            }
                                         }
                                     }
                                 }
@@ -3893,8 +3899,10 @@ impl PeerSession {
         // random UUIDs cause SetStreamingSessionParamResponse error 268436501 ("Invalid Stream ID").
         let left_stream_id = b"left_eye".to_vec();
         let right_stream_id = b"right_eye".to_vec();
-        let left_tx_ch = Arc::new(AtomicU8::new(left_ch));
-        let right_tx_ch = Arc::new(AtomicU8::new(right_ch));
+        // Wait for HMD SetStreamingSessionParamResponse to bind remote_ch (prevents spraying
+        // VR frames onto colliding local channel IDs before the HMD acknowledges the stream).
+        let left_tx_ch = Arc::new(AtomicU8::new(0));
+        let right_tx_ch = Arc::new(AtomicU8::new(0));
 
         let mut video_streams = Vec::with_capacity(2);
         for (eye_name, vch, stream_id) in [
