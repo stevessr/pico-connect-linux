@@ -73,6 +73,8 @@ nix-shell -p gcc openvr vulkan-headers --run "./steamvr-driver/build.sh"
 
 niri 下，头显点击和拖动会通过 `zwlr_virtual_pointer_v1` 按所选屏幕的逻辑坐标定位。默认仅悬停手柄射线不会移动宿主鼠标；若希望光标跟随射线，可设置 `PICO_POINTER_HOVER=1`。
 
+头显虚拟键盘的按键会完整映射为 Linux 按键，无论电脑声明的是 Windows（虚拟键码）还是 macOS（Carbon 键码）。手柄射线快速点按为左键，拖动为左键拖拽；按住射线不动 450 ms 后松开即为**右键**，可用 `PICO_LONG_PRESS_MS=600` 调整长按时长。桌面模式下手柄摇杆可滚动当前窗口，设置 `PICO_JOYSTICK_SCROLL=0` 关闭或 `PICO_JOYSTICK_SCROLL_SPEED=1.5` 调节速度。
+
 对于 niri 物理屏幕，`Auto` 模式优先尝试 Wayland screencopy（`wf-recorder`）配合 DMA-BUF → VA-API 直编（可设 `PICO_VAAPI_LOW_POWER=0` 关闭 Intel `low_power=1`），不支持时依次回退到 SHM/NVENC、raw NUT → FFmpeg 或 PipeWire。若 `/tmp` 位于磁盘上，建议安装 `bubblewrap` 为采集进程隔离私有 tmpfs，避免共享帧缓冲写盘拖慢合成器。
 
 ### 2. 启动图形控制面板 (`pico-connect-gui`)

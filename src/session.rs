@@ -47,7 +47,7 @@ use crate::proto::ps_rpc::pico_connect::{
     DisconnectFromPeerDeviceRequest, DisconnectFromPeerDeviceResponse, DisplayInfo,
     DisplayStreamingParam, DynamicCommandEvent, GetSteamVrStateRequest,
     GetSteamVrStateResponse, InitializeSteamVrDriverRequest, InitializeSteamVrDriverResponse,
-    InputDeviceEvent, LaunchDisplayRequest, LaunchDisplayResponse, LaunchSteamVrRequest,
+    InputDeviceEvent, InputDeviceType, LaunchDisplayRequest, LaunchDisplayResponse, LaunchSteamVrRequest,
     LaunchSteamVrResponse, MotionEvent, MultiMotionEvent, MultipleTouchEvent,
     OperateGameEnvCheckEvent, PchActiveEvent,
     PchEnableEvent, PchRequestEvent, PchWindowMapEvent, PicoConnectAppInfo, PicoConnectStateType,
@@ -715,6 +715,14 @@ impl PeerSession {
         }
     }
 
+    /// PICO Connect 10.6.6 (PICO 4 Ultra) reports swapped thumbstick axes in
+    /// `ControllerButtonEvent`; the desktop joystick scroll compensates for it.
+    fn is_legacy_10_6_6(&self) -> bool {
+        self.hmd_device_info
+            .as_ref()
+            .is_some_and(|d| ["PICO 4 Ultra", "A9210", "P4U"].iter().any(|n| d.device_name.trim().eq_ignore_ascii_case(n)))
+    }
+
     /// Run the session event loop until the peer disconnects.
     /// If `initiate_handshake` is true (e.g. outbound TCP connection), proactively sends
     /// `ConnectPeerServiceReq` on channel 0.
@@ -739,6 +747,8 @@ impl PeerSession {
             tokio::time::interval_at(now + Duration::from_millis(400), Duration::from_millis(800));
         let mut clocksync_tick =
             tokio::time::interval_at(now + Duration::from_secs(3), Duration::from_secs(3));
+        let mut joystick_scroll_tick = tokio::time::interval(Duration::from_millis(16));
+        joystick_scroll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut clock_seq: u32 = 1;
 
         let mut haptic_rx = self.haptic_rx.take();
@@ -890,6 +900,14 @@ impl PeerSession {
                         }
                     }
                 }
+                _ = joystick_scroll_tick.tick(),
+                    if self.input.joystick_scroll_active()
+                        && self.active_vr.is_none()
+                        && !self.active_desktop.is_empty()
+                        && !self.pch_requested_by_pc =>
+                {
+                    self.input.tick_joystick_scroll();
+                }
                 _ = clocksync_tick.tick() => {
                     if self.peer_connected {
                         let req = ClockSyncReq {
@@ -976,6 +994,23 @@ impl PeerSession {
         }
     }
 
+    /// Tell the headset to drop its PC-side virtual input device.
+    ///
+    /// The headset's `ps_engine::UInputDevice::ProcessEvent` closes its `/dev/uinput`
+    /// device when it receives `kInputDeviceNone`, which releases every key and button
+    /// that is still held. The official client does the same from
+    /// `DesktopActivity.resetPcKeyboard()`. Without this, keys or buttons that were
+    /// still down when PCH ended stay pressed on the headset.
+    async fn release_hmd_input_device(&mut self) {
+        let ev = InputDeviceEvent {
+            r#type: InputDeviceType::KInputDeviceNone as i32,
+            ..Default::default()
+        };
+        if let Err(e) = self.send_switch_notify(event_types::INPUT_DEVICE_EVENT, &ev).await {
+            warn!(?e, "failed to release headset input device after PCH");
+        }
+    }
+
     async fn return_pch_cursor_to_pc(&mut self, display_id: &str, norm_x: f32, norm_y: f32) {
         self.pch_requested_by_pc = false;
         self.pch_activated_at = None;
@@ -991,6 +1026,7 @@ impl PeerSession {
         let _ = self
             .send_switch_notify(event_types::PCH_REQUEST, &req_ev)
             .await;
+        self.release_hmd_input_device().await;
 
         if let Some(st) = &self.status {
             if let Ok(mut guard) = st.write() {
@@ -1107,6 +1143,9 @@ impl PeerSession {
                 };
                 self.send_switch_notify(event_types::PCH_REQUEST, &req_ev)
                     .await?;
+                if !active {
+                    self.release_hmd_input_device().await;
+                }
                 if let Some(st) = &self.status {
                     if let Ok(mut guard) = st.write() {
                         guard.pch_active = active;
@@ -1137,6 +1176,9 @@ impl PeerSession {
                 };
                 self.send_switch_notify(event_types::PCH_REQUEST, &req_ev)
                     .await?;
+                if !active {
+                    self.release_hmd_input_device().await;
+                }
                 if let Some(st) = &self.status {
                     if let Ok(mut guard) = st.write() {
                         guard.pch_active = active;
@@ -2932,6 +2974,14 @@ impl PeerSession {
             event_types::CONTROLLER_BUTTON => {
                 if let Ok(ev) = ControllerButtonEvent::decode(em.contents.as_slice()) {
                     self.vr_hub.on_controller_button(&ev);
+                    // Outside VR and PCH, thumbsticks scroll the streamed desktop.
+                    if self.active_vr.is_none()
+                        && !self.active_desktop.is_empty()
+                        && !self.pch_requested_by_pc
+                    {
+                        self.input
+                            .handle_controller_button(&ev, self.is_legacy_10_6_6());
+                    }
                 }
             }
             event_types::CONTROLLER_STATE => {
@@ -3878,6 +3928,7 @@ impl PeerSession {
     }
 
     fn stop_desktop_streaming(&mut self) {
+        self.input.reset_joystick_scroll();
         if let Some(ch) = self.desktop_event_channel.take() {
             self.channel_roles.remove(&ch);
         }

@@ -70,6 +70,7 @@ pub(super) struct Pointer {
     start: Instant,
     held: u8,
     dirty: bool,
+    smooth_axes: u8,
 }
 
 impl Pointer {
@@ -88,6 +89,7 @@ impl Pointer {
             start: Instant::now(),
             held: 0,
             dirty: false,
+            smooth_axes: 0,
         })
     }
 
@@ -124,14 +126,47 @@ impl Pointer {
         );
         self.dirty = true;
     }
-    pub fn scroll(&mut self, steps: i32) {
+    pub fn scroll_axis(&mut self, horizontal: bool, steps: i32) {
+        let (axis, steps) = if horizontal {
+            (wl_pointer::Axis::HorizontalScroll, steps)
+        } else {
+            (wl_pointer::Axis::VerticalScroll, steps.saturating_neg())
+        };
         self.device.axis_source(wl_pointer::AxisSource::Wheel);
         self.device.axis_discrete(
             self.time(),
-            wl_pointer::Axis::VerticalScroll,
-            -15. * f64::from(steps),
-            steps.saturating_neg(),
+            axis,
+            15. * f64::from(steps),
+            steps,
         );
+        self.dirty = true;
+    }
+    pub fn scroll_smooth(&mut self, horizontal: bool, px: f64) {
+        if !px.is_finite() || px.abs() < 1e-4 {
+            return;
+        }
+        let (axis, val, bit) = if horizontal {
+            (wl_pointer::Axis::HorizontalScroll, px, 1 << 1)
+        } else {
+            (wl_pointer::Axis::VerticalScroll, -px, 1 << 0)
+        };
+        self.device.axis_source(wl_pointer::AxisSource::Continuous);
+        self.device.axis(self.time(), axis, val);
+        self.smooth_axes |= bit;
+        self.dirty = true;
+    }
+    pub fn stop_smooth_scroll(&mut self) {
+        if self.smooth_axes == 0 {
+            return;
+        }
+        let t = self.time();
+        if self.smooth_axes & (1 << 0) != 0 {
+            self.device.axis_stop(t, wl_pointer::Axis::VerticalScroll);
+        }
+        if self.smooth_axes & (1 << 1) != 0 {
+            self.device.axis_stop(t, wl_pointer::Axis::HorizontalScroll);
+        }
+        self.smooth_axes = 0;
         self.dirty = true;
     }
     pub fn frame(&mut self) {
@@ -145,6 +180,7 @@ impl Pointer {
         }
     }
     pub fn release(&mut self) {
+        self.stop_smooth_scroll();
         for code in 0x110..=0x112 {
             self.button(code, false);
         }
