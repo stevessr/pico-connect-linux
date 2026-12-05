@@ -40,13 +40,6 @@ use crate::transport::tcp::PeerSender;
 const AU_IDLE_FLUSH: Duration = Duration::from_millis(2);
 const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
-}
-
 fn now_ns() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -55,10 +48,10 @@ fn now_ns() -> i64 {
 }
 
 fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u32, au: Bytes) -> Bytes {
-    let t_ms = now_ms();
-    let t_ns = now_ns();
     match package_type.kind {
         PackageType::KDynamicExtension => {
+            let t_ns = now_ns();
+            let t_ms = t_ns / 1_000_000;
             let exts = [
                 DynamicExtension::TimeStatics {
                     pose_generated_timestamp_ns: t_ns,
@@ -79,7 +72,7 @@ fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u32, au: Byt
                 pose: PoseHeader::identity(),
                 gaze_x: 0.5,
                 gaze_y: 0.5,
-                timestamp_ns: t_ns,
+                timestamp_ns: now_ns(),
                 stat_encode_start: 1,
                 stat_encode_finish: 1,
                 stat_present_cost: 0,
@@ -148,30 +141,30 @@ pub(crate) fn needs_physical_portal(source: CaptureSource) -> bool {
 // wf-recorder hardcodes /tmp/wf-recorder-shared-* for its mmap buffers.
 // With a disk-backed /tmp, compositor writes to those mappings can block even
 // the physical pointer on writeback. Isolate only the recorder's /tmp.
-fn screencopy_command() -> Option<Command> {
+fn screencopy_command() -> Command {
     use std::sync::OnceLock;
-    static PRIVATE_TMP: OnceLock<Option<bool>> = OnceLock::new();
+    static PRIVATE_TMP: OnceLock<bool> = OnceLock::new();
     let private = *PRIVATE_TMP.get_or_init(|| {
         let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
         // SAFETY: statfs initializes fs on success; the pathname is NUL terminated.
         if unsafe { libc::statfs(c"/tmp".as_ptr(), fs.as_mut_ptr()) } == 0
             && unsafe { fs.assume_init() }.f_type == libc::TMPFS_MAGIC {
-            return Some(false);
+            return false;
         }
         let ok = std::process::Command::new("bwrap")
             .args(["--bind", "/", "/", "--dev-bind", "/dev", "/dev", "--tmpfs", "/tmp", "--", "true"])
             .status().is_ok_and(|s| s.success());
         if !ok {
-            warn!("disk-backed /tmp: install bubblewrap or mount /tmp on tmpfs to avoid screencopy writeback stalls");
+            warn!("disk-backed /tmp: install bubblewrap or mount /tmp on tmpfs to avoid screencopy writeback stalls; continuing without private /tmp");
         }
-        ok.then_some(true)
+        ok
     });
-    if private? {
+    if private {
         let mut cmd = Command::new("bwrap");
         cmd.args(["--die-with-parent", "--bind", "/", "/", "--dev-bind", "/dev", "/dev", "--tmpfs", "/tmp", "--", "wf-recorder"]);
-        Some(cmd)
+        cmd
     } else {
-        Some(Command::new("wf-recorder"))
+        Command::new("wf-recorder")
     }
 }
 
@@ -244,7 +237,7 @@ fn dmabuf_args(cfg: &VideoEncoderConfig, output: &str, transform: OutputTransfor
     };
     let rate = cfg.bitrate_kbps.max(500);
     let gop = (cfg.fps / 2).max(15);
-    let filter = format!("scale_vaapi=w={w}:h={h}:format=nv12{}", transform.filters);
+    let filter = format!("scale_vaapi=w={w}:h={h}:format=nv12:mode=fast{}", transform.filters);
     let mut args: Vec<String> = ["-o", output, "-D", "-r", &cfg.fps.to_string(), "-F", &filter,
      "-c", enc, "-b", "0", "-p", "async_depth=1", "-p", &format!("g={gop}"),
      "-p", &format!("b={rate}k"), "-p", &format!("maxrate={rate}k"),
@@ -396,8 +389,7 @@ pub fn spawn_desktop_video_streamer(
                     let output = physical_output.as_deref().expect("physical screencopy output");
                     // wf-recorder handles wl_output transforms and shm stride. NUT
                     // preserves frame dimensions/pixel format without a lossy encode.
-                    let Some(mut command) = screencopy_command() else { return; };
-                    let proc = command
+                    let proc = screencopy_command()
                         .args(["-o", output, "--no-dmabuf", "-D", "-r", &fps_arg,
                                "-c", "rawvideo", "-x", "yuv420p", "-m", "nut", "-f", "pipe:1"])
                         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
@@ -453,12 +445,7 @@ pub fn spawn_desktop_video_streamer(
                 "starting desktop video stream"
             );
 
-            let mut command = if direct {
-                let Some(command) = screencopy_command() else { return; };
-                command
-            } else {
-                Command::new(program)
-            };
+            let mut command = if direct { screencopy_command() } else { Command::new(program) };
             let mut child = match command
                 .args(&args)
                 .stdin(stdin)
@@ -498,7 +485,6 @@ pub fn spawn_desktop_video_streamer(
             }
 
             let mut splitter = VideoFrameSplitter::new(cfg.codec);
-            let mut buf = vec![0u8; 64 * 1024];
             let mut aus_this_run: u64 = 0;
             let mut frames_sent: u64 = 0;
             let mut last_sent_ch: u8 = 0;
@@ -512,6 +498,13 @@ pub fn spawn_desktop_video_streamer(
             let stall_sleep = tokio::time::sleep(STREAM_STALL_TIMEOUT);
             tokio::pin!(stall_sleep);
             loop {
+                let read_spare = {
+                    let ib = splitter.input_buf_mut();
+                    if ib.capacity() - ib.len() < 32 * 1024 {
+                        ib.reserve(64 * 1024);
+                    }
+                    ib.capacity() - ib.len()
+                };
                 tokio::select! {
                     _ = &mut flush_sleep, if flush_pending => {
                         flush_pending = false;
@@ -565,7 +558,7 @@ pub fn spawn_desktop_video_streamer(
                             break;
                         }
                     }
-                    res = stdout.read(&mut buf) => {
+                    res = stdout.read_buf(splitter.input_buf_mut()) => {
                         match res {
                             Ok(0) => {
                                 debug!(display = %display_id, encoder = enc_name, frames = aus_this_run, "ffmpeg desktop stream EOF");
@@ -573,7 +566,7 @@ pub fn spawn_desktop_video_streamer(
                             }
                             Ok(n) => {
                                 stall_sleep.as_mut().reset(tokio::time::Instant::now() + STREAM_STALL_TIMEOUT);
-                                for au in splitter.push(&buf[..n]) {
+                                splitter.drain_ready(|au| {
                                     emit_desktop_au(
                                         au,
                                         cfg.codec,
@@ -588,8 +581,13 @@ pub fn spawn_desktop_video_streamer(
                                         &display_id,
                                         None,
                                     );
-                                }
-                                flush_pending = splitter.has_pending();
+                                });
+                                // Only flush when the pipe was drained by this read (short read).
+                                // A full read means more NAL bytes are pending, so an idle flush
+                                // would ship a truncated access unit.
+                                flush_pending = effective_capture != CaptureSource::Screencopy
+                                    && n < read_spare
+                                    && splitter.has_pending();
                                 if flush_pending {
                                     flush_sleep.as_mut().reset(tokio::time::Instant::now() + AU_IDLE_FLUSH);
                                 }
@@ -606,7 +604,17 @@ pub fn spawn_desktop_video_streamer(
             let _ = child.kill().await;
 
             drop(producer);
-            if restart_for_keyframe || stalled {
+            if restart_for_keyframe {
+                continue;
+            }
+            if stalled && dma.is_some() && vaapi_low_power {
+                warn!(%display_id, "low-power VA-API stalled mid-stream; trying standard VA-API");
+                vaapi_low_power = false;
+                continue;
+            }
+            if stalled && !direct && backend != EncoderBackend::Software {
+                warn!(%display_id, "hardware desktop encoder stalled mid-stream; trying software");
+                backend = EncoderBackend::Software;
                 continue;
             }
             if aus_this_run == 0 && dma.is_some() && vaapi_low_power {
@@ -794,7 +802,6 @@ async fn run_gstreamer_pipewire_capture(
             }
 
             let mut splitter = VideoFrameSplitter::new(cfg.codec);
-            let mut buf = vec![0u8; 64 * 1024];
             let mut aus_this_run: u64 = 0;
             let mut frames_sent: u64 = 0;
             let mut last_sent_ch: u8 = 0;
@@ -809,6 +816,13 @@ async fn run_gstreamer_pipewire_capture(
             tokio::pin!(stall_sleep);
 
             loop {
+                let read_spare = {
+                    let ib = splitter.input_buf_mut();
+                    if ib.capacity() - ib.len() < 32 * 1024 {
+                        ib.reserve(64 * 1024);
+                    }
+                    ib.capacity() - ib.len()
+                };
                 tokio::select! {
                     _ = &mut flush_sleep, if flush_pending => {
                         flush_pending = false;
@@ -857,7 +871,7 @@ async fn run_gstreamer_pipewire_capture(
                             break;
                         }
                     }
-                    res = stdout.read(&mut buf) => {
+                    res = stdout.read_buf(splitter.input_buf_mut()) => {
                         match res {
                             Ok(0) => {
                                 warn!(display = %display_id, encoder = nv_enc, frames = aus_this_run, use_portal_fd = use_fd, "GPU PipeWire stream EOF");
@@ -865,7 +879,7 @@ async fn run_gstreamer_pipewire_capture(
                             }
                             Ok(n) => {
                                 stall_sleep.as_mut().reset(tokio::time::Instant::now() + STREAM_STALL_TIMEOUT);
-                                for au in splitter.push(&buf[..n]) {
+                                splitter.drain_ready(|au| {
                                     emit_desktop_au(
                                         au,
                                         cfg.codec,
@@ -880,8 +894,8 @@ async fn run_gstreamer_pipewire_capture(
                                         &display_id,
                                         Some("first GPU PipeWire desktop video frame transmitted to HMD"),
                                     );
-                                }
-                                flush_pending = splitter.has_pending();
+                                });
+                                flush_pending = n < read_spare && splitter.has_pending();
                                 if flush_pending {
                                     flush_sleep.as_mut().reset(tokio::time::Instant::now() + AU_IDLE_FLUSH);
                                 }
@@ -1084,7 +1098,6 @@ async fn run_gstreamer_pipewire_capture(
         }
 
         let mut splitter = VideoFrameSplitter::new(cfg.codec);
-        let mut buf = vec![0u8; 64 * 1024];
         let mut aus_this_run: u64 = 0;
         let mut frames_sent: u64 = 0;
         let mut last_sent_ch: u8 = 0;
@@ -1099,6 +1112,13 @@ async fn run_gstreamer_pipewire_capture(
         tokio::pin!(stall_sleep);
 
         loop {
+            let read_spare = {
+                let ib = splitter.input_buf_mut();
+                if ib.capacity() - ib.len() < 32 * 1024 {
+                    ib.reserve(64 * 1024);
+                }
+                ib.capacity() - ib.len()
+            };
             tokio::select! {
                 _ = &mut flush_sleep, if flush_pending => {
                     flush_pending = false;
@@ -1148,7 +1168,7 @@ async fn run_gstreamer_pipewire_capture(
                         break;
                     }
                 }
-                res = stdout.read(&mut buf) => {
+                res = stdout.read_buf(splitter.input_buf_mut()) => {
                     match res {
                         Ok(0) => {
                             warn!(display = %display_id, encoder = enc_name, frames = aus_this_run, use_portal_fd = use_fd, "PipeWire desktop ffmpeg EOF");
@@ -1156,7 +1176,7 @@ async fn run_gstreamer_pipewire_capture(
                         }
                         Ok(n) => {
                             stall_sleep.as_mut().reset(tokio::time::Instant::now() + STREAM_STALL_TIMEOUT);
-                            for au in splitter.push(&buf[..n]) {
+                            splitter.drain_ready(|au| {
                                 emit_desktop_au(
                                     au,
                                     cfg.codec,
@@ -1171,8 +1191,8 @@ async fn run_gstreamer_pipewire_capture(
                                     &display_id,
                                     Some("first PipeWire desktop video frame transmitted to HMD"),
                                 );
-                            }
-                            flush_pending = splitter.has_pending();
+                            });
+                            flush_pending = n < read_spare && splitter.has_pending();
                             if flush_pending {
                                 flush_sleep.as_mut().reset(tokio::time::Instant::now() + AU_IDLE_FLUSH);
                             }
@@ -1225,7 +1245,7 @@ mod direct_screencopy_tests {
             ("180", "900:h=1440", ",transpose_vaapi=dir=reversal"),
         ] {
             let args = dmabuf_args(&cfg, "DP-1", OutputTransform::parse(name).unwrap(), true);
-            assert!(args.contains(&format!("scale_vaapi=w={size}:format=nv12{rotate}")));
+            assert!(args.contains(&format!("scale_vaapi=w={size}:format=nv12:mode=fast{rotate}")));
             assert!(args.contains(&"h264_vaapi".into()));
             assert!(args.windows(2).any(|p| p == ["-p", "low_power=1"]));
             assert!(args.windows(2).any(|p| p == ["-p", "g=30"]));

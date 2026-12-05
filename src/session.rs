@@ -211,7 +211,7 @@ impl Default for ServerConfig {
             codec: VideoCodecType::KH265,
             encoder_backend: EncoderBackend::Auto,
             capture_source: CaptureSource::Auto,
-            desktop_fps: 0,
+            desktop_fps: 60,
             desktop_bitrate_kbps: 30_000,
             vr_width: 3840,
             vr_height: 3840,

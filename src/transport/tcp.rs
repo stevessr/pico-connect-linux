@@ -12,20 +12,24 @@
 //! IDR keyframe resync while keeping the configured encoder bitrate steady.
 
 use std::collections::{HashMap, VecDeque};
+use std::io::IoSlice;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, tcp::OwnedReadHalf, tcp::OwnedWriteHalf};
 use tokio::sync::{Notify, mpsc, watch};
 use tracing::{debug, info, trace, warn};
 use uuid::Uuid;
 
-use super::framing::{PacketDecoder, encode_packet, encode_reconnect_hello, parse_reconnect_hello};
+use super::framing::{
+    MAX_PACKET_LEN, PacketDecoder, encode_reconnect_hello, parse_reconnect_hello,
+};
 use super::{CHANNEL_RECONNECT_HELLO, TransportPacket};
 
 // Keep only a few frames per stream in app-space so each display drains fairly
@@ -36,6 +40,8 @@ const STALE_VIDEO_AGE: Duration = Duration::from_millis(100);
 const MAX_AUDIO_QUEUE_PACKETS: usize = 4;
 const STALE_AUDIO_AGE: Duration = Duration::from_millis(60);
 const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_TX_BATCH: usize = 8;
+const MAX_TX_BATCH_BYTES: usize = 128 * 1024;
 /// Linux TCP_NOTSENT_LOWAT: stop reporting the socket writable while more
 /// than this many bytes are still unsent in the kernel so interactive RPC/input
 /// and fresh frames never sit behind megabytes of stale video in kernel buffers.
@@ -247,6 +253,7 @@ pub struct QueuedVideoQueue {
     inner: Mutex<VideoQueueInner>,
     notify: Notify,
     closed: AtomicBool,
+    overflowed: AtomicBool,
 }
 
 impl QueuedVideoQueue {
@@ -255,7 +262,14 @@ impl QueuedVideoQueue {
             inner: Mutex::new(VideoQueueInner::default()),
             notify: Notify::new(),
             closed: AtomicBool::new(false),
+            overflowed: AtomicBool::new(false),
         }
+    }
+
+    /// True once since the last call if a channel overflowed and is now gated
+    /// until an IDR. The writer uses this to request an immediate keyframe.
+    pub fn take_overflowed(&self) -> bool {
+        self.overflowed.swap(false, Ordering::AcqRel)
     }
 
     pub fn push(&self, pkt: TransportPacket) -> bool {
@@ -307,6 +321,7 @@ impl QueuedVideoQueue {
             state.items.clear();
             state.total_bytes = 0;
             state.awaiting_keyframe = true;
+            self.overflowed.store(true, Ordering::Release);
             return false;
         }
         state.total_bytes += sz;
@@ -911,6 +926,136 @@ fn read_half_raw_fd(r: &OwnedReadHalf) -> std::os::unix::io::RawFd {
     r.as_ref().as_raw_fd()
 }
 
+async fn write_batch_vectored(
+    writer: &mut OwnedWriteHalf,
+    batch: &[TransportPacket],
+    headers: &mut [[u8; 5]; MAX_TX_BATCH],
+    cancel_rx: &mut watch::Receiver<bool>,
+    mut stall_sleep: Pin<&mut tokio::time::Sleep>,
+    peer_addr: &str,
+) -> std::io::Result<bool> {
+    debug_assert!(!batch.is_empty() && batch.len() <= MAX_TX_BATCH);
+    let n_pkts = batch.len();
+    for (i, pkt) in batch.iter().enumerate() {
+        headers[i][0] = pkt.channel;
+        headers[i][1..5].copy_from_slice(&(pkt.payload.len() as u32).to_be_bytes());
+    }
+
+    let total_segs = n_pkts * 2;
+    let mut seg_idx = 0usize;
+    let mut seg_off = 0usize;
+    let mut stall_armed = false;
+
+    loop {
+        while seg_idx < total_segs {
+            let seg_len = if seg_idx & 1 == 0 {
+                5
+            } else {
+                batch[seg_idx >> 1].payload.len()
+            };
+            if seg_off < seg_len {
+                break;
+            }
+            seg_idx += 1;
+            seg_off = 0;
+        }
+        if seg_idx >= total_segs {
+            return Ok(true);
+        }
+
+        let mut ios = [IoSlice::new(&[]); 2 * MAX_TX_BATCH];
+        let mut ios_len = 0usize;
+        for idx in seg_idx..total_segs {
+            let slice: &[u8] = if idx & 1 == 0 {
+                &headers[idx >> 1]
+            } else {
+                &batch[idx >> 1].payload
+            };
+            let start = if idx == seg_idx { seg_off } else { 0 };
+            if start < slice.len() {
+                ios[ios_len] = IoSlice::new(&slice[start..]);
+                ios_len += 1;
+            }
+        }
+        if ios_len == 0 {
+            return Ok(true);
+        }
+
+        match writer.try_write_vectored(&ios[..ios_len]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "TCP write returned 0 bytes",
+                ));
+            }
+            Ok(mut written) => {
+                while seg_idx < total_segs && written > 0 {
+                    let seg_len = if seg_idx & 1 == 0 {
+                        5
+                    } else {
+                        batch[seg_idx >> 1].payload.len()
+                    };
+                    let avail = seg_len.saturating_sub(seg_off);
+                    if written >= avail {
+                        written -= avail;
+                        seg_idx += 1;
+                        seg_off = 0;
+                    } else {
+                        seg_off += written;
+                        written = 0;
+                    }
+                }
+                while seg_idx < total_segs {
+                    let seg_len = if seg_idx & 1 == 0 {
+                        5
+                    } else {
+                        batch[seg_idx >> 1].payload.len()
+                    };
+                    if seg_off < seg_len {
+                        break;
+                    }
+                    seg_idx += 1;
+                    seg_off = 0;
+                }
+                if seg_idx >= total_segs {
+                    return Ok(true);
+                }
+                if !stall_armed {
+                    stall_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + WRITE_STALL_TIMEOUT);
+                    stall_armed = true;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if !stall_armed {
+                    stall_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + WRITE_STALL_TIMEOUT);
+                    stall_armed = true;
+                }
+                tokio::select! {
+                    biased;
+                    res = cancel_rx.changed() => {
+                        if res.is_err() || *cancel_rx.borrow() {
+                            debug!(peer = %peer_addr, "[reconnect-diag] cancelled in-flight TCP write");
+                            return Ok(false);
+                        }
+                    }
+                    _ = &mut stall_sleep => {
+                        warn!(peer = %peer_addr, timeout_s = WRITE_STALL_TIMEOUT.as_secs(), "TCP write stalled; closing socket");
+                        return Ok(false);
+                    }
+                    res = writer.writable() => {
+                        res?;
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 async fn run_writer_half(
     mut writer: OwnedWriteHalf,
     mut ctrl_rx: mpsc::Receiver<TransportPacket>,
@@ -921,7 +1066,10 @@ async fn run_writer_half(
     peer_addr: String,
 ) -> (mpsc::Receiver<TransportPacket>, bool) {
     let raw_fd = write_half_raw_fd(&writer);
-    let mut frame_buf = BytesMut::with_capacity(64 * 1024);
+    let mut batch: Vec<TransportPacket> = Vec::with_capacity(MAX_TX_BATCH);
+    let mut headers: [[u8; 5]; MAX_TX_BATCH] = [[0; 5]; MAX_TX_BATCH];
+    let stall_sleep = tokio::time::sleep(WRITE_STALL_TIMEOUT);
+    tokio::pin!(stall_sleep);
     let mut tcp_tick = tokio::time::interval(TCP_INFO_POLL_INTERVAL);
     tcp_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut prev_info: Option<TcpInfoSnapshot> = None;
@@ -929,7 +1077,7 @@ async fn run_writer_half(
     let mut session_closed = false;
 
     loop {
-        let pkt = tokio::select! {
+        let first_pkt = tokio::select! {
             biased;
             res = cancel_rx.changed() => {
                 if res.is_err() || *cancel_rx.borrow() {
@@ -952,6 +1100,15 @@ async fn run_writer_half(
                 }
             },
             _ = tcp_tick.tick() => {
+                // 0. An overflowed channel is gated until an IDR; ask the encoder
+                // now instead of waiting for its periodic GOP boundary.
+                if video_queue.take_overflowed()
+                    && last_purge.map_or(true, |t| t.elapsed() >= TCP_PURGE_COOLDOWN)
+                {
+                    warn!(peer = %peer_addr, "[ABR] video queue overflowed; requesting keyframe");
+                    last_purge = Some(Instant::now());
+                    bump_resync(&resync_tx);
+                }
                 // 1. Drop stale queued video per channel if head-of-queue aged past STALE_VIDEO_AGE
                 let (stale_cnt, stale_bytes, oldest_ms) = video_queue.purge_if_stale(STALE_VIDEO_AGE);
                 if stale_cnt > 0 {
@@ -1017,40 +1174,83 @@ async fn run_writer_half(
             },
         };
 
-        frame_buf.clear();
-        if let Err(e) = encode_packet(pkt.channel, &pkt.payload, &mut frame_buf) {
-            warn!(peer = %peer_addr, "encode error: {e}");
+        batch.clear();
+        let mut batch_bytes = 0usize;
+        if first_pkt.payload.len() > MAX_PACKET_LEN {
+            warn!(peer = %peer_addr, len = first_pkt.payload.len(), "encode error: packet exceeds MAX_PACKET_LEN");
             continue;
         }
-        trace!(
-            peer = %peer_addr,
-            channel = pkt.channel,
-            len = pkt.payload.len(),
-            "TCP TX"
-        );
+        batch_bytes += first_pkt.payload.len();
+        batch.push(first_pkt);
 
-        let write_res = tokio::select! {
-            biased;
-            res = cancel_rx.changed() => {
-                if res.is_err() || *cancel_rx.borrow() {
-                    debug!(peer = %peer_addr, "[reconnect-diag] cancelled in-flight TCP write");
+        // Coalesce additional already-queued packets into one writev() syscall in strict priority order.
+        while batch.len() < MAX_TX_BATCH && batch_bytes < MAX_TX_BATCH_BYTES {
+            let next_pkt = if let Ok(p) = ctrl_rx.try_recv() {
+                Some(p)
+            } else if let Some(p) = audio_queue.try_pop() {
+                Some(p)
+            } else {
+                let mut found = None;
+                while let Some(q) = video_queue.try_pop() {
+                    if q.enqueued_at.elapsed() > STALE_VIDEO_AGE {
+                        let ch = q.pkt.channel;
+                        let (extra, extra_bytes, _) = video_queue.purge_channel(ch);
+                        warn!(
+                            peer = %peer_addr,
+                            channel = ch,
+                            dropped = extra + 1,
+                            bytes = extra_bytes + q.pkt.payload.len(),
+                            oldest_age_ms = q.enqueued_at.elapsed().as_millis() as u64,
+                            "[ABR] dropped stale video frame(s) & requesting keyframe"
+                        );
+                        last_purge = Some(Instant::now());
+                        bump_resync(&resync_tx);
+                        continue;
+                    }
+                    found = Some(q.pkt);
                     break;
                 }
-                Ok(())
+                found
+            };
+
+            let Some(pkt) = next_pkt else {
+                break;
+            };
+            if pkt.payload.len() > MAX_PACKET_LEN {
+                warn!(peer = %peer_addr, len = pkt.payload.len(), "encode error: packet exceeds MAX_PACKET_LEN");
+                continue;
             }
-            res = tokio::time::timeout(WRITE_STALL_TIMEOUT, writer.write_all(&frame_buf)) => {
-                match res {
-                    Ok(r) => r,
-                    Err(_) => {
-                        warn!(peer = %peer_addr, timeout_s = WRITE_STALL_TIMEOUT.as_secs(), "TCP write stalled; closing socket");
-                        break;
-                    }
-                }
+            batch_bytes += pkt.payload.len();
+            batch.push(pkt);
+        }
+
+        if tracing::enabled!(tracing::Level::TRACE) {
+            for pkt in &batch {
+                trace!(
+                    peer = %peer_addr,
+                    channel = pkt.channel,
+                    len = pkt.payload.len(),
+                    "TCP TX"
+                );
             }
-        };
-        if let Err(e) = write_res {
-            debug!(peer = %peer_addr, "TCP write error: {e}");
-            break;
+        }
+
+        match write_batch_vectored(
+            &mut writer,
+            &batch,
+            &mut headers,
+            &mut cancel_rx,
+            stall_sleep.as_mut(),
+            &peer_addr,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => {
+                debug!(peer = %peer_addr, "TCP write error: {e}");
+                break;
+            }
         }
     }
 
@@ -1069,10 +1269,15 @@ async fn run_reader_half(
     #[cfg(target_os = "linux")]
     let raw_fd = read_half_raw_fd(&reader);
     let mut dec = PacketDecoder::new();
-    let mut tmp = vec![0u8; 64 * 1024];
     let mut session_closed = false;
 
     loop {
+        {
+            let b = dec.buf_mut();
+            if b.capacity() - b.len() < 16 * 1024 {
+                b.reserve(64 * 1024);
+            }
+        }
         let read_res = tokio::select! {
             biased;
             res = cancel_rx.changed() => {
@@ -1086,7 +1291,7 @@ async fn run_reader_half(
                 session_closed = true;
                 break;
             }
-            res = reader.read(&mut tmp) => res,
+            res = reader.read_buf(dec.buf_mut()) => res,
         };
 
         match read_res {
@@ -1094,10 +1299,9 @@ async fn run_reader_half(
                 debug!(peer = %peer_addr, "TCP peer closed connection");
                 break;
             }
-            Ok(n) => {
+            Ok(_n) => {
                 #[cfg(target_os = "linux")]
                 set_tcp_quickack(raw_fd);
-                dec.push(&tmp[..n]);
                 loop {
                     match dec.decode_next() {
                         Ok(Some(pkt)) => {
@@ -1407,7 +1611,9 @@ fn spawn_tcp_transport_internal(
 
 #[cfg(test)]
 mod tests {
+    use super::super::framing::encode_packet;
     use super::*;
+    use bytes::BytesMut;
     use tokio::net::TcpListener;
 
     #[test]
@@ -1495,6 +1701,8 @@ mod tests {
             assert!(q.push_frame(TransportPacket { channel: 5, payload: Bytes::from(vec![i; 16]) }, i == 0));
         }
         assert!(!q.push_frame(TransportPacket { channel: 5, payload: Bytes::from_static(b"5-overflow") }, false));
+        assert!(q.take_overflowed(), "overflow must request an immediate IDR");
+        assert!(!q.take_overflowed(), "overflow flag must be consumed once");
         assert!(!q.push_frame(TransportPacket { channel: 5, payload: Bytes::from_static(b"5-orphan-p") }, false));
         assert!(q.push_frame(TransportPacket { channel: 5, payload: Bytes::from_static(b"5-fresh-idr") }, true));
         assert_eq!(&q.try_pop().unwrap().pkt.payload[..], b"5-fresh-idr");
@@ -1675,5 +1883,55 @@ mod tests {
         configure_tcp_stream(&client);
         let info = read_tcp_info(client.as_raw_fd()).expect("TCP_INFO should succeed on Linux socket");
         assert!(info.snd_cwnd > 0);
+    }
+
+    #[tokio::test]
+    async fn vectored_batch_write_preserves_order_across_large_partial_writes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            spawn_tcp_transport(sock, addr)
+        });
+
+        let (tx, rx) = connect_tcp_with_prc1(addr, false).await.unwrap();
+        let (_srv_tx, mut srv_rx) = accept_task.await.unwrap();
+
+        // Enqueue mixed control, audio, and multi-channel large video payloads (> 512 KiB SNDBUF
+        // so writev exercises partial writes across header/payload segment boundaries).
+        let big_video = Bytes::from(vec![0xABu8; 256 * 1024]);
+        tx.send(1, Bytes::from_static(b"ctrl-first")).await.unwrap();
+        assert!(tx.try_send_audio(3, Bytes::from_static(b"pcm-audio")));
+        assert!(tx.try_send_video_frame(5, big_video.clone(), true));
+        assert!(tx.try_send_video_frame(6, big_video.clone(), true));
+        tx.send(1, Bytes::from_static(b"ctrl-second")).await.unwrap();
+
+        let mut received = Vec::new();
+        for _ in 0..5 {
+            let pkt = tokio::time::timeout(Duration::from_secs(3), srv_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            received.push((pkt.channel, pkt.payload));
+        }
+
+        // Control packets must both arrive intact alongside audio & both 256KiB video frames.
+        let ctrls: Vec<&[u8]> = received
+            .iter()
+            .filter(|(c, _)| *c == 1)
+            .map(|(_, p)| p.as_ref())
+            .collect();
+        assert_eq!(ctrls, vec![b"ctrl-first".as_slice(), b"ctrl-second".as_slice()]);
+        assert!(received.iter().any(|(c, p)| *c == 3 && p.as_ref() == b"pcm-audio"));
+        assert_eq!(
+            received
+                .iter()
+                .filter(|(c, p)| (*c == 5 || *c == 6) && *p == big_video)
+                .count(),
+            2
+        );
+
+        drop(tx);
+        drop(rx);
     }
 }

@@ -248,13 +248,74 @@ pub fn spawn_stderr_drain(stderr: tokio::process::ChildStderr, label: &'static s
     });
 }
 
+/// Read an AV1 OBU LEB128 size. Returns (value, bytes_consumed).
+fn av1_leb128(data: &[u8]) -> Option<(usize, usize)> {
+    let mut value = 0usize;
+    for (i, &byte) in data.iter().take(8).enumerate() {
+        value |= usize::from(byte & 0x7F) << (i * 7);
+        if byte & 0x80 == 0 {
+            return Some((value, i + 1));
+        }
+    }
+    None
+}
+
+/// Scan the OBUs in one AV1 frame for a sequence header (which precedes every
+/// keyframe) or a frame header whose type is KEY_FRAME. Temporal-delimiter and
+/// metadata OBUs mean the keyframe OBU is not necessarily first, and many
+/// encoders emit a temporal delimiter before the sequence header.
+fn av1_has_keyframe(au: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < au.len() {
+        let header = au[pos];
+        if header & 0x80 != 0 {
+            return false; // forbidden bit set: not an OBU stream
+        }
+        let obu_type = (header >> 3) & 0x0F;
+        let extension = header & 0x04 != 0;
+        let has_size = header & 0x02 != 0;
+        let payload = pos + 1 + usize::from(extension);
+        if payload > au.len() {
+            return false;
+        }
+        let Some((size, size_len)) = has_size.then(|| av1_leb128(&au[payload..])).flatten() else {
+            if has_size {
+                return false;
+            }
+            // No size field: this OBU extends to the end of the frame.
+            if matches!(obu_type, 3 | 6) {
+                let Some(&b) = au.get(payload) else { return false };
+                return b & 0x80 == 0 && ((b >> 5) & 0x03) == 0;
+            }
+            return obu_type == 1;
+        };
+        let body = payload + size_len;
+        let Some(end) = body.checked_add(size) else {
+            return false;
+        };
+        if end > au.len() {
+            return false;
+        }
+        match obu_type {
+            // A sequence header accompanies the first frame and every keyframe.
+            1 if body < end => return true,
+            3 | 6 if body < end => {
+                let b = au[body];
+                if b & 0x80 == 0 && ((b >> 5) & 0x03) == 0 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        pos = end;
+    }
+    false
+}
+
 /// Return true if an encoded Access Unit starts a keyframe / sync point (IDR / VPS+SPS).
 pub fn is_keyframe_au(codec: VideoCodecType, au: &[u8]) -> bool {
     match codec {
-        VideoCodecType::KAv1 => {
-            // In AV1 OBU streams, Sequence Header OBU (type 1) precedes every keyframe.
-            au.first().is_some_and(|&b| ((b >> 3) & 0x0F) == 1)
-        }
+        VideoCodecType::KAv1 => av1_has_keyframe(au),
         VideoCodecType::KH265 => {
             let mut pos = 0;
             while let Some((sc_pos, sc_len)) = find_start_code(au, pos) {
@@ -263,6 +324,10 @@ pub fn is_keyframe_au(codec: VideoCodecType, au: &[u8]) -> bool {
                     let nal_type = (au[hdr_idx] >> 1) & 0x3F;
                     if matches!(nal_type, 16..=21 | 32 | 33) {
                         return true;
+                    }
+                    // Exit immediately at the first non-IRAP VCL slice so P-frames never scan the payload.
+                    if nal_type <= 31 {
+                        return false;
                     }
                 }
                 pos = hdr_idx;
@@ -277,6 +342,10 @@ pub fn is_keyframe_au(codec: VideoCodecType, au: &[u8]) -> bool {
                     let nal_type = au[hdr_idx] & 0x1F;
                     if matches!(nal_type, 5 | 7) {
                         return true;
+                    }
+                    // Exit immediately at the first non-IDR VCL slice so P-frames never scan the payload.
+                    if matches!(nal_type, 1..=4) {
+                        return false;
                     }
                 }
                 pos = hdr_idx;
@@ -297,6 +366,20 @@ impl VideoFrameSplitter {
         match codec {
             VideoCodecType::KAv1 => Self::Ivf(IvfFrameSplitter::new()),
             _ => Self::AnnexB(AnnexBAuSplitter::new(codec)),
+        }
+    }
+
+    pub fn input_buf_mut(&mut self) -> &mut BytesMut {
+        match self {
+            Self::AnnexB(s) => s.input_buf_mut(),
+            Self::Ivf(s) => s.input_buf_mut(),
+        }
+    }
+
+    pub fn drain_ready(&mut self, emit: impl FnMut(Bytes)) {
+        match self {
+            Self::AnnexB(s) => s.drain_ready(emit),
+            Self::Ivf(s) => s.drain_ready(emit),
         }
     }
 
@@ -337,19 +420,20 @@ impl IvfFrameSplitter {
         }
     }
 
-    pub fn push(&mut self, data: &[u8]) -> Vec<Bytes> {
-        self.buf.extend_from_slice(data);
-        let mut out = Vec::new();
+    pub fn input_buf_mut(&mut self) -> &mut BytesMut {
+        &mut self.buf
+    }
 
+    pub fn drain_ready(&mut self, mut emit: impl FnMut(Bytes)) {
         if !self.header_skipped {
             if self.buf.len() < 32 {
-                return out;
+                return;
             }
             if &self.buf[..4] == b"DKIF" {
                 let hdr_len = u16::from_le_bytes([self.buf[6], self.buf[7]]) as usize;
                 let skip = hdr_len.max(32);
                 if self.buf.len() < skip {
-                    return out;
+                    return;
                 }
                 let _ = self.buf.split_to(skip);
             }
@@ -373,9 +457,15 @@ impl IvfFrameSplitter {
             let _ = self.buf.split_to(12);
             let frame = self.buf.split_to(frame_size).freeze();
             if !frame.is_empty() {
-                out.push(frame);
+                emit(frame);
             }
         }
+    }
+
+    pub fn push(&mut self, data: &[u8]) -> Vec<Bytes> {
+        self.buf.extend_from_slice(data);
+        let mut out = Vec::new();
+        self.drain_ready(|frame| out.push(frame));
         out
     }
 }
@@ -386,6 +476,7 @@ pub struct AnnexBAuSplitter {
     buf: BytesMut,
     pending_au: BytesMut,
     has_vcl_in_pending: bool,
+    scan_from: usize,
 }
 
 impl AnnexBAuSplitter {
@@ -395,12 +486,15 @@ impl AnnexBAuSplitter {
             buf: BytesMut::with_capacity(512 * 1024),
             pending_au: BytesMut::with_capacity(256 * 1024),
             has_vcl_in_pending: false,
+            scan_from: 0,
         }
     }
 
-    pub fn push(&mut self, data: &[u8]) -> Vec<Bytes> {
-        self.buf.extend_from_slice(data);
-        let mut out = Vec::new();
+    pub fn input_buf_mut(&mut self) -> &mut BytesMut {
+        &mut self.buf
+    }
+
+    pub fn drain_ready(&mut self, mut emit: impl FnMut(Bytes)) {
         let min_peek = if self.codec == VideoCodecType::KH265 {
             3
         } else {
@@ -409,19 +503,23 @@ impl AnnexBAuSplitter {
 
         loop {
             let Some((first_pos, first_len)) = find_start_code(&self.buf, 0) else {
+                self.scan_from = self.buf.len().saturating_sub(3);
                 break;
             };
             if first_pos > 0 {
                 let _ = self.buf.split_to(first_pos);
+                self.scan_from = self.scan_from.saturating_sub(first_pos);
             }
-            let Some((next_pos, next_sc_len)) = find_start_code(&self.buf, first_len) else {
+            let search_from = self.scan_from.max(first_len);
+            let Some((next_pos, next_sc_len)) = find_start_code(&self.buf, search_from) else {
+                self.scan_from = self.buf.len().saturating_sub(3).max(first_len);
                 if self.has_vcl_in_pending && self.buf.len() >= first_len + min_peek {
                     let b0 = self.buf[first_len];
                     let b1 = self.buf[first_len + 1];
                     let b2 = self.buf.get(first_len + 2).copied();
                     let (starts_new_au, _) = self.classify_nal(b0, b1, b2);
                     if starts_new_au && !self.pending_au.is_empty() {
-                        out.push(self.pending_au.split().freeze());
+                        emit(self.pending_au.split().freeze());
                         self.has_vcl_in_pending = false;
                     }
                 }
@@ -429,6 +527,7 @@ impl AnnexBAuSplitter {
             };
 
             let nal = self.buf.split_to(next_pos);
+            self.scan_from = 0;
             let sc_len = if nal.len() >= 4 && nal[0..4] == [0, 0, 0, 1] {
                 4
             } else {
@@ -441,28 +540,43 @@ impl AnnexBAuSplitter {
                 self.classify_nal(nal[sc_len], nal[sc_len + 1], nal.get(sc_len + 2).copied());
 
             if self.has_vcl_in_pending && starts_new_au && !self.pending_au.is_empty() {
-                out.push(self.pending_au.split().freeze());
+                emit(self.pending_au.split().freeze());
                 self.has_vcl_in_pending = false;
             }
 
-            self.pending_au.extend_from_slice(&nal);
+            let next_starts = self.buf.len() >= next_sc_len + min_peek
+                && self
+                    .classify_nal(
+                        self.buf[next_sc_len],
+                        self.buf[next_sc_len + 1],
+                        self.buf.get(next_sc_len + 2).copied(),
+                    )
+                    .0;
+
+            if self.pending_au.is_empty() {
+                if is_vcl && next_starts {
+                    emit(nal.freeze());
+                    continue;
+                }
+                self.pending_au = nal;
+            } else {
+                self.pending_au.extend_from_slice(&nal);
+            }
             if is_vcl {
                 self.has_vcl_in_pending = true;
             }
 
-            if self.has_vcl_in_pending && self.buf.len() >= next_sc_len + min_peek {
-                let (next_starts, _) = self.classify_nal(
-                    self.buf[next_sc_len],
-                    self.buf[next_sc_len + 1],
-                    self.buf.get(next_sc_len + 2).copied(),
-                );
-                if next_starts && !self.pending_au.is_empty() {
-                    out.push(self.pending_au.split().freeze());
-                    self.has_vcl_in_pending = false;
-                }
+            if self.has_vcl_in_pending && next_starts && !self.pending_au.is_empty() {
+                emit(self.pending_au.split().freeze());
+                self.has_vcl_in_pending = false;
             }
         }
+    }
 
+    pub fn push(&mut self, data: &[u8]) -> Vec<Bytes> {
+        self.buf.extend_from_slice(data);
+        let mut out = Vec::new();
+        self.drain_ready(|au| out.push(au));
         out
     }
 
@@ -492,6 +606,7 @@ impl AnnexBAuSplitter {
         if let Some((first_pos, first_len)) = find_start_code(&self.buf, 0) {
             if first_pos > 0 {
                 let _ = self.buf.split_to(first_pos);
+                self.scan_from = self.scan_from.saturating_sub(first_pos);
             }
             if self.buf.len() < first_len + min_peek {
                 return None;
@@ -507,6 +622,11 @@ impl AnnexBAuSplitter {
             }
             if self.has_vcl_in_pending || is_vcl {
                 let tail = self.buf.split();
+                self.scan_from = 0;
+                if self.pending_au.is_empty() {
+                    self.has_vcl_in_pending = false;
+                    return Some(tail.freeze());
+                }
                 self.pending_au.extend_from_slice(&tail);
                 self.has_vcl_in_pending = false;
                 return Some(self.pending_au.split().freeze());
@@ -553,15 +673,17 @@ impl AnnexBAuSplitter {
 fn find_start_code(buf: &[u8], from: usize) -> Option<(usize, usize)> {
     let mut i = from;
     while i + 3 <= buf.len() {
-        if buf[i] == 0 && buf[i + 1] == 0 {
-            if buf[i + 2] == 1 {
-                return Some((i, 3));
+        let rel = buf[i..buf.len() - 2].iter().position(|&b| b == 0)?;
+        let pos = i + rel;
+        if buf[pos + 1] == 0 {
+            if buf[pos + 2] == 1 {
+                return Some((pos, 3));
             }
-            if i + 4 <= buf.len() && buf[i + 2] == 0 && buf[i + 3] == 1 {
-                return Some((i, 4));
+            if pos + 4 <= buf.len() && buf[pos + 2] == 0 && buf[pos + 3] == 1 {
+                return Some((pos, 4));
             }
         }
-        i += 1;
+        i = pos + 1;
     }
     None
 }
@@ -770,6 +892,40 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
 mod tests {
     use super::*;
 
+    fn av1_obu(obu_type: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![(obu_type << 3) | 0x02];
+        let mut n = payload.len();
+        loop {
+            let mut byte = (n & 0x7F) as u8;
+            n >>= 7;
+            if n != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if n == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn av1_keyframe_detection_scans_obus_instead_of_first_byte() {
+        let mut key = av1_obu(2, &[]); // temporal delimiter
+        key.extend(av1_obu(1, &[0x00])); // sequence header, not reduced-still
+        key.extend(av1_obu(6, &[0x00])); // frame_type = KEY_FRAME
+        assert!(is_keyframe_au(VideoCodecType::KAv1, &key));
+
+        let mut inter = av1_obu(2, &[]);
+        inter.extend(av1_obu(6, &[0x20])); // frame_type = INTER_FRAME
+        assert!(!is_keyframe_au(VideoCodecType::KAv1, &inter));
+
+        let mut reduced = av1_obu(1, &[0x08]); // reduced_still_picture_header
+        reduced.extend(av1_obu(6, &[0x40])); // frame header bits irrelevant when reduced
+        assert!(is_keyframe_au(VideoCodecType::KAv1, &reduced));
+    }
+
     #[test]
     fn desktop_encoder_flushes_each_access_unit() {
         let cfg = VideoEncoderConfig::default();
@@ -873,5 +1029,28 @@ mod tests {
         assert!(s.push(&orphan_hdr).is_empty());
         assert!(!s.has_pending());
         assert!(s.flush_pending().is_none());
+    }
+
+    #[test]
+    fn incremental_1byte_split_and_fast_keyframe_check() {
+        let mut s = AnnexBAuSplitter::new(VideoCodecType::KH265);
+        let mut stream = Vec::new();
+        // AU 1: VPS + SPS + IDR (containing trailing zeros before payload)
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x40, 0x01, 0x0C]);
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x42, 0x01, 0x01]);
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01, 0x80, 0x00, 0x00, 0x00, 0x55]);
+        // AU 2: single-NAL P-frame (starts with TRAIL_R -> early false exit in is_keyframe_au)
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x02, 0x01, 0x80, 0x11, 0x22, 0x33]);
+        // AU 3: boundary marker to flush AU 2
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x02, 0x01, 0x80, 0x44]);
+
+        let mut aus = Vec::new();
+        for b in stream.chunks(1) {
+            aus.extend(s.push(b));
+        }
+        assert_eq!(aus.len(), 2);
+        assert!(is_keyframe_au(VideoCodecType::KH265, &aus[0]));
+        assert!(!is_keyframe_au(VideoCodecType::KH265, &aus[1]));
+        assert_eq!(&aus[1][..], &[0, 0, 0, 1, 0x02, 0x01, 0x80, 0x11, 0x22, 0x33]);
     }
 }

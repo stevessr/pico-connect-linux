@@ -23,7 +23,7 @@ use tracing::{debug, info, trace, warn};
 use crate::media::dynamic_packet::{
     VideoPacketFormat, DynamicExtension, PicoDynamicHeader, PoseHeader, serialize_dynamic_extension_packet,
 };
-use crate::media::encoder::{VideoEncoderConfig, spawn_raw_frame_encoder};
+use crate::media::encoder::{VideoEncoderConfig, is_keyframe_au, spawn_raw_frame_encoder};
 use crate::proto::ps_rpc::package_config::PackageType;
 use crate::proto::ps_rpc::{
     ControllerButtonEvent, ControllerStateEvent, DeviceBatteryVolumesEvent, DevicePose,
@@ -1293,7 +1293,9 @@ pub fn spawn_vr_stereo_streamer(
                                     "first zero-copy NVENC VR eye frame transmitted to HMD"
                                 );
                             }
-                            sender_c.try_send_video(tx_ch, pkt);
+                            // The transport queue gates a channel after overflow until
+                            // an IDR arrives; mark keyframes or VR would stall forever.
+                            sender_c.try_send_video_frame(tx_ch, pkt, (hdr.flags & 1) != 0);
                         }
                         debug!("driver_pico_linux.so disconnected from vr-encoded.sock");
                     }
@@ -1613,6 +1615,7 @@ fn spawn_eye_encode_and_send(
                     let frame_index = meta.frame_index;
                     fallback_frame_index = frame_index.wrapping_add(1).max(1);
 
+                    let is_kf = is_keyframe_au(cfg.codec, &au);
                     let pkt = match package_type.kind {
                         PackageType::KDynamicExtension => {
                             let exts = [
@@ -1659,7 +1662,7 @@ fn spawn_eye_encode_and_send(
                             "first VR eye video frame transmitted to HMD"
                         );
                     }
-                    sender.try_send_video(tx_ch, pkt);
+                    sender.try_send_video_frame(tx_ch, pkt, is_kf);
                 }
             }
         }
