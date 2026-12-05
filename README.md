@@ -79,6 +79,8 @@ Outbound TCP uses the channel-0 handshake for compatibility with PICO Connect 10
 
 On niri, headset clicks and drags are mapped to the selected output in compositor coordinates. Passive headset ray hover does not move the host mouse. Set `PICO_POINTER_HOVER=1` to opt in to moving the host pointer while hovering. Controller thumbsticks scroll the focused desktop window smoothly by default; set `PICO_JOYSTICK_SCROLL=0` to disable, `PICO_JOYSTICK_SCROLL_SPEED=1.5` to adjust speed, or `PICO_JOYSTICK_SCROLL_INVERT=0` to disable inverted vertical scrolling (inverted by default).
 
+The headset's on-screen keyboard is translated in full to Linux keys, both when the PC advertises Windows (virtual-key codes) and macOS (Carbon keycodes). A quick tap of the headset pointer is a left click, a drag is a left-button drag, and pressing and holding the pointer still for 450 ms then releasing it is a **right click**; set `PICO_LONG_PRESS_MS=600` to change the hold time.
+
 Desktop rates follow each output’s refresh rate with a default 60 fps ceiling to limit multi-monitor load. Use `--desktop-fps 0` to try native refresh up to 165 fps. Physical outputs are not upscaled above their current resolution.
 
 To opt in to native single-contact touch, set `PICO_TOUCH_OUTPUT=DP-1` and map touch to the same output in niri (global `input.touch.map-to-output`, or a per-device mapping for `PICO Connect Touchscreen`). Other outputs retain pointer input. The app does not edit niri settings.

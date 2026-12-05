@@ -147,7 +147,9 @@ pub struct BridgeTrackingPacket {
     pub enc_codec: u32,
     pub enc_bitrate_kbps: u32,
     pub enc_force_idr_seq: u32,
-    pub enc_pad: u32,
+    /// 1 = the headset cannot expand the ET-AADT foveated warp (e.g. PICO 4 Ultra), so the
+    /// driver must stream plain uniformly-sampled frames. Formerly the unused `enc_pad`.
+    pub enc_plain_copy: u32,
     pub left_gaze: [f32; 2],
     pub right_gaze: [f32; 2],
     pub left_fov: [f32; 4],  // left, right, up, down (tan or rad)
@@ -337,7 +339,7 @@ pub fn spawn_steamvr_driver_bridge(
                                             enc_codec: snap.enc_codec,
                                             enc_bitrate_kbps: snap.enc_bitrate_kbps,
                                             enc_force_idr_seq: snap.enc_force_idr_seq,
-                                            enc_pad: 0,
+                                            enc_plain_copy: snap.enc_plain_copy,
                                             left_gaze: snap.eye.left_gaze_2d,
                                             right_gaze: snap.eye.right_gaze_2d,
                                             left_fov: [

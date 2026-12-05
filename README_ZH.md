@@ -79,6 +79,8 @@ nix-shell -p gcc openvr vulkan-headers --run "./steamvr-driver/build.sh"
 
 niri 下，头显点击和拖动会按所选屏幕的逻辑坐标定位。默认仅悬停手柄射线不会移动宿主鼠标；若希望光标跟随射线，可设置 `PICO_POINTER_HOVER=1`。桌面模式下默认支持使用手柄摇杆平滑滚动页面；可设置 `PICO_JOYSTICK_SCROLL=0` 关闭、`PICO_JOYSTICK_SCROLL_SPEED=1.5` 调节速度或 `PICO_JOYSTICK_SCROLL_INVERT=0` 关闭默认反转滚动（默认向上推摇杆向上滚动）。
 
+头显虚拟键盘的按键会完整映射为 Linux 按键，无论电脑声明的是 Windows（虚拟键码）还是 macOS（Carbon 键码）。手柄射线快速点按为左键，拖动为左键拖拽；按住射线不动 450 ms 后松开即为**右键**，可用 `PICO_LONG_PRESS_MS=600` 调整长按时长。
+
 桌面帧率按各屏刷新率协商，默认上限 60 fps，避免多屏高刷压垮编码器和头显。要测试原生高刷可用 `--desktop-fps 0`（最高 165 fps）。采集不会把物理屏放大到超过当前分辨率。
 
 原生触摸可选：在 niri 的 `input { touch { map-to-output "DP-1" } }` 已映射对应屏幕时，用 `PICO_TOUCH_OUTPUT=DP-1 pico-connect-linux` 启动；若使用按设备配置，可将设备名 `PICO Connect Touchscreen` 映射到同一输出。应用不修改 niri 配置。仅该屏的按下、移动、抬起转为原生单指触摸；其他屏保留鼠标。

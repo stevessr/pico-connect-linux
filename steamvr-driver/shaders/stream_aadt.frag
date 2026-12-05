@@ -20,6 +20,7 @@ layout(push_constant) uniform StreamAadtPush {
     vec2 gaze;         // normalized 0..1 gaze point (0.5, 0.5 when fixed-foveated)
     int large_size;    // 1 if render_width >= 3000 else 0
     int decode_srgb;   // 1 if source view is UNORM holding sRGB values (needs sRGB->linear before SRGB RT)
+    int plain_copy;    // 1 = skip the foveated warp and sample linearly (headsets without ET-AADT support)
 } pc;
 
 layout(location = 0) in vec2 in_uv;
@@ -76,15 +77,21 @@ vec3 fetch_linear(vec2 uv) {
 }
 
 void main() {
-    vec2 g = clamp(pc.gaze, vec2(0.1875), vec2(0.8125));
-    vec2 mesh_uv = vec2(
-        inv_et_aadt(in_uv.x, g.x, pc.large_size),
-        inv_et_aadt(in_uv.y, g.y, pc.large_size)
-    );
-    vec2 screen_uv = vec2(
-        inv_fixed_aadt(clamp(mesh_uv.x, 0.0, 1.0)),
-        inv_fixed_aadt(clamp(mesh_uv.y, 0.0, 1.0))
-    );
+    vec2 screen_uv;
+    if (pc.plain_copy != 0) {
+        // No foveated warp: the frame is sent as a plain uniformly-sampled image.
+        screen_uv = in_uv;
+    } else {
+        vec2 g = clamp(pc.gaze, vec2(0.1875), vec2(0.8125));
+        vec2 mesh_uv = vec2(
+            inv_et_aadt(in_uv.x, g.x, pc.large_size),
+            inv_et_aadt(in_uv.y, g.y, pc.large_size)
+        );
+        screen_uv = vec2(
+            inv_fixed_aadt(clamp(mesh_uv.x, 0.0, 1.0)),
+            inv_fixed_aadt(clamp(mesh_uv.y, 0.0, 1.0))
+        );
+    }
     vec2 sample_uv = vec2(
         mix(pc.bounds.x, pc.bounds.y, clamp(screen_uv.x, 0.0, 1.0)),
         mix(pc.bounds.z, pc.bounds.w, clamp(screen_uv.y, 0.0, 1.0))

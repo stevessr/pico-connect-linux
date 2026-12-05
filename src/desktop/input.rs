@@ -217,6 +217,46 @@ const JOYSTICK_STALE_TIMEOUT: Duration = Duration::from_millis(300);
 const NATIVE_SCROLL_SUPPRESS: Duration = Duration::from_millis(500);
 const HOVER_AIM_MAX_AGE: Duration = Duration::from_secs(2);
 
+/// Press-and-hold on the headset that is released without dragging becomes a right click.
+/// The headset only forwards Android touch actions (down/move/up, see
+/// `DesktopGLSurfaceView.h()`) and never a button state, so a long press can only be
+/// recognised by timing here. Override the threshold with `PICO_LONG_PRESS_MS`.
+const LONG_PRESS_MIN: Duration = Duration::from_millis(450);
+/// Movement beyond this fraction of the display turns the press into a (left) drag. It is
+/// deliberately generous so controller jitter during a long press does not cancel it.
+const PRESS_SLOP: f32 = 0.01;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Press {
+    /// Button still held; becomes a right click if held long enough, otherwise left.
+    Pending,
+    /// Left button is down and was reported to the host.
+    LeftDown,
+}
+
+/// Clock used for the press gesture. Tests replace it to drive time deterministically.
+#[cfg(not(test))]
+fn input_now() -> Instant {
+    Instant::now()
+}
+
+#[cfg(test)]
+fn input_now() -> Instant {
+    TEST_NOW.with(|c| c.get())
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_NOW: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+}
+
+fn parse_long_press_ms(val: Option<&str>, default: Duration) -> Duration {
+    val.and_then(|s| s.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .filter(|d| !d.is_zero())
+        .unwrap_or(default)
+}
+
 fn map_joystick_axes(jx: f32, jy: f32, swapped_legacy: bool) -> (f32, f32) {
     if swapped_legacy {
         (-jy, -jx)
@@ -375,6 +415,9 @@ pub struct VirtualInputDevice {
     last_scroll_log: Option<(Instant, u8, i32, i32)>,
     touch: Option<Touchscreen>,
     touch_target: Option<(String, String)>,
+    /// Press-and-hold gesture recogniser for the headset pointer (`None` = no press).
+    press: Option<(Press, Instant, f32, f32)>,
+    long_press_min: Duration,
     /// Coalesce all events of one input report into a single uinput write.
     /// A click otherwise costs one write for the button, one per axis and one
     /// for SYN_REPORT, adding avoidable syscall latency to the control path.
@@ -415,6 +458,11 @@ impl VirtualInputDevice {
                 .then(|| Touchscreen::open().map_err(|e| warn!("native touch unavailable: {e}")).ok())
                 .flatten(),
             touch_target: None,
+            press: None,
+            long_press_min: parse_long_press_ms(
+                std::env::var("PICO_LONG_PRESS_MS").ok().as_deref(),
+                LONG_PRESS_MIN,
+            ),
         }
     }
 
@@ -689,6 +737,8 @@ impl VirtualInputDevice {
         self.last_hover = None;
         self.last_hover_aimed = false;
         self.reset_joystick_scroll();
+        // Forget any press still being classified so it cannot fire a click afterwards.
+        self.press = None;
         if let Some(touch) = &mut self.touch { touch.report(3, None); }
         for code in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
             self.emit(EV_KEY, code, 0);
@@ -869,12 +919,65 @@ impl VirtualInputDevice {
         }
 
         // Android MotionEvent action mapping: 0=DOWN, 1=UP, 2=MOVE, 7=HOVER_MOVE, 8=SCROLL
+        let now = input_now();
         match ev.action_event {
-            0 => self.emit(EV_KEY, BTN_LEFT, 1),
-            1 => self.emit(EV_KEY, BTN_LEFT, 0),
+            0 => self.press_begin(now, ev.normalized_x, ev.normalized_y),
+            1 => self.press_end(now),
+            2 => self.press_move(now, ev.normalized_x, ev.normalized_y),
             _ => {}
         }
         self.sync();
+    }
+
+    /// Pointer went down. The button is chosen when the intent is known: a quick tap or a
+    /// drag is the left button, a press that is held without moving and then released is the
+    /// right button.
+    fn press_begin(&mut self, now: Instant, x: f32, y: f32) {
+        // A second down without an up in between: keep whatever the host already sees.
+        if self.press.is_some() {
+            return;
+        }
+        self.press = Some((Press::Pending, now, x, y));
+    }
+
+    /// Resolve a pending press to a held left button once the pointer actually moves,
+    /// i.e. the gesture turned out to be a click or a drag rather than a long press.
+    fn commit_left(&mut self) {
+        if self.press.is_some_and(|(p, ..)| p == Press::Pending) {
+            self.emit(EV_KEY, BTN_LEFT, 1);
+            if let Some((p, ..)) = self.press.as_mut() {
+                *p = Press::LeftDown;
+            }
+        }
+    }
+
+    fn press_move(&mut self, _now: Instant, x: f32, y: f32) {
+        let Some((_, _, sx, sy)) = self.press else {
+            return;
+        };
+        // Only real movement makes this a drag. Stationary jitter must keep the press
+        // pending so a long press can still become a right click.
+        if (x - sx).abs() > PRESS_SLOP || (y - sy).abs() > PRESS_SLOP {
+            self.commit_left();
+        }
+    }
+
+    fn press_end(&mut self, now: Instant) {
+        let Some((state, started, ..)) = self.press.take() else {
+            return;
+        };
+        match state {
+            Press::Pending if now.saturating_duration_since(started) >= self.long_press_min => {
+                // Long press released: deliver a right click at the current pointer position.
+                self.emit(EV_KEY, BTN_RIGHT, 1);
+                self.emit(EV_KEY, BTN_RIGHT, 0);
+            }
+            Press::Pending => {
+                self.emit(EV_KEY, BTN_LEFT, 1);
+                self.emit(EV_KEY, BTN_LEFT, 0);
+            }
+            Press::LeftDown => self.emit(EV_KEY, BTN_LEFT, 0),
+        }
     }
 
     pub fn handle_multi_motion(&mut self, ev: &MultiMotionEvent) {
@@ -941,9 +1044,17 @@ impl VirtualInputDevice {
                 continue;
             }
 
+            // Same press gesture as `handle_motion`: a held, stationary press that is
+            // released becomes a right click; a tap or drag is the left button.
+            let now = input_now();
             match TouchEventType::try_from(t.event_type).ok() {
-                Some(TouchEventType::KTouchEventTypeDown) => self.emit(EV_KEY, BTN_LEFT, 1),
-                Some(TouchEventType::KTouchEventTypeUp) => self.emit(EV_KEY, BTN_LEFT, 0),
+                Some(TouchEventType::KTouchEventTypeDown) => {
+                    self.press_begin(now, t.pos_x, t.pos_y)
+                }
+                Some(TouchEventType::KTouchEventTypeUp) => self.press_end(now),
+                Some(TouchEventType::KTouchEventTypeMove) => {
+                    self.press_move(now, t.pos_x, t.pos_y)
+                }
                 _ => {}
             }
             self.sync();
@@ -1059,7 +1170,17 @@ impl Drop for VirtualInputDevice {
     }
 }
 
-/// Basic mapping for Android/Windows virtual keycodes to Linux evdev keycodes.
+/// Map the headset virtual keyboard's keycodes to Linux evdev keycodes.
+///
+/// The headset chooses the keyboard flavour from the OS the PC advertised in
+/// `PeerDeviceInfo.device_os_type`: `win32`/`Windows` makes the system IME (`PicoIME`,
+/// `m7/m.java` map `a`) send Windows virtual-key codes with
+/// `kInputDeviceKeyboardWindows`; any other OS makes it send macOS Carbon virtual
+/// keycodes (`PicoIME` map `b`) with `kInputDeviceKeyboardApple`
+/// (`DesktopActivity.isConnectedDeviceWindows()`). Only `kInputDeviceKeyboardUInput`
+/// carries raw Linux evdev codes and is used for the reverse (PC -> headset)
+/// direction. The two tables are the complete key sets of both IME maps, so every
+/// key the on-screen keyboard can send is translated.
 fn map_basic_keycode(dev_type: InputDeviceType, kc: i32) -> Option<u16> {
     match dev_type {
         InputDeviceType::KInputDeviceKeyboardAndroid => match kc {
@@ -1102,11 +1223,172 @@ fn map_basic_keycode(dev_type: InputDeviceType, kc: i32) -> Option<u16> {
             _ => None,
         },
         InputDeviceType::KInputDeviceKeyboardWindows => match kc {
-            0x08 => Some(14), // VK_BACK
-            0x09 => Some(15), // VK_TAB
-            0x0D => Some(28), // VK_RETURN
-            0x1B => Some(1),  // VK_ESCAPE
-            0x20 => Some(57), // VK_SPACE
+            0x08 => Some(14), // VK_BACK -> KEY_BACKSPACE
+            0x09 => Some(15), // VK_TAB -> KEY_TAB
+            0x0D => Some(28), // VK_ENTER -> KEY_ENTER
+            0x13 => Some(119), // VK_PAUSE BREAK -> KEY_PAUSE
+            0x14 => Some(58), // VK_CAPS LOCK -> KEY_CAPSLOCK
+            0x1B => Some(1), // VK_ESC -> KEY_ESC
+            0x20 => Some(57), // VK_SPACE -> KEY_SPACE
+            0x21 => Some(104), // VK_PAGE UP -> KEY_PAGEUP
+            0x22 => Some(109), // VK_PAGE DOWN -> KEY_PAGEDOWN
+            0x23 => Some(107), // VK_END -> KEY_END
+            0x24 => Some(102), // VK_HOME -> KEY_HOME
+            0x25 => Some(105), // VK_LEFT -> KEY_LEFT
+            0x26 => Some(103), // VK_UP -> KEY_UP
+            0x27 => Some(106), // VK_RIGHT -> KEY_RIGHT
+            0x28 => Some(108), // VK_DOWN -> KEY_DOWN
+            0x2C => Some(99), // VK_PRT SCRN -> KEY_SYSRQ
+            0x2D => Some(110), // VK_INSERT -> KEY_INSERT
+            0x2E => Some(111), // VK_DELETE -> KEY_DELETE
+            0x30 => Some(11), // VK_NORMAL -> KEY_0
+            0x31 => Some(2), // VK_TRUE -> KEY_1
+            0x32 => Some(3), // VK_2 -> KEY_2
+            0x33 => Some(4), // VK_3 -> KEY_3
+            0x34 => Some(5), // VK_4 -> KEY_4
+            0x35 => Some(6), // VK_5 -> KEY_5
+            0x36 => Some(7), // VK_6 -> KEY_6
+            0x37 => Some(8), // VK_7 -> KEY_7
+            0x38 => Some(9), // VK_8 -> KEY_8
+            0x39 => Some(10), // VK_9 -> KEY_9
+            0x41 => Some(30), // VK_A -> KEY_A
+            0x42 => Some(48), // VK_B -> KEY_B
+            0x43 => Some(46), // VK_C -> KEY_C
+            0x44 => Some(32), // VK_D -> KEY_D
+            0x45 => Some(18), // VK_E -> KEY_E
+            0x46 => Some(33), // VK_F -> KEY_F
+            0x47 => Some(34), // VK_G -> KEY_G
+            0x48 => Some(35), // VK_H -> KEY_H
+            0x49 => Some(23), // VK_I -> KEY_I
+            0x4A => Some(36), // VK_J -> KEY_J
+            0x4B => Some(37), // VK_K -> KEY_K
+            0x4C => Some(38), // VK_L -> KEY_L
+            0x4D => Some(50), // VK_M -> KEY_M
+            0x4E => Some(49), // VK_N -> KEY_N
+            0x4F => Some(24), // VK_O -> KEY_O
+            0x50 => Some(25), // VK_P -> KEY_P
+            0x51 => Some(16), // VK_Q -> KEY_Q
+            0x52 => Some(19), // VK_R -> KEY_R
+            0x53 => Some(31), // VK_S -> KEY_S
+            0x54 => Some(20), // VK_T -> KEY_T
+            0x55 => Some(22), // VK_U -> KEY_U
+            0x56 => Some(47), // VK_V -> KEY_V
+            0x57 => Some(17), // VK_W -> KEY_W
+            0x58 => Some(45), // VK_X -> KEY_X
+            0x59 => Some(21), // VK_Y -> KEY_Y
+            0x5A => Some(44), // VK_Z -> KEY_Z
+            0x5B => Some(125), // VK_L_WIN -> KEY_LEFTMETA
+            0x5C => Some(126), // VK_R_WIN -> KEY_RIGHTMETA
+            0x70 => Some(59), // VK_F1 -> KEY_F1
+            0x71 => Some(60), // VK_F2 -> KEY_F2
+            0x72 => Some(61), // VK_F3 -> KEY_F3
+            0x73 => Some(62), // VK_F4 -> KEY_F4
+            0x74 => Some(63), // VK_F5 -> KEY_F5
+            0x75 => Some(64), // VK_F6 -> KEY_F6
+            0x76 => Some(65), // VK_F7 -> KEY_F7
+            0x77 => Some(66), // VK_F8 -> KEY_F8
+            0x78 => Some(67), // VK_F9 -> KEY_F9
+            0x79 => Some(68), // VK_F10 -> KEY_F10
+            0x7A => Some(87), // VK_F11 -> KEY_F11
+            0x7B => Some(88), // VK_F12 -> KEY_F12
+            0x91 => Some(70), // VK_SCROLL LOCK -> KEY_SCROLLLOCK
+            0xA0 => Some(42), // VK_L_SHIFT -> KEY_LEFTSHIFT
+            0xA1 => Some(54), // VK_R_SHIFT -> KEY_RIGHTSHIFT
+            0xA2 => Some(29), // VK_L_CTRL -> KEY_LEFTCTRL
+            0xA3 => Some(97), // VK_R_CTRL -> KEY_RIGHTCTRL
+            0xA4 => Some(56), // VK_L_ALT -> KEY_LEFTALT
+            0xA5 => Some(100), // VK_R_ALT -> KEY_RIGHTALT
+            0xBA => Some(39), // VK_; -> KEY_SEMICOLON
+            0xBB => Some(13), // VK_= -> KEY_EQUAL
+            0xBC => Some(51), // VK_, -> KEY_COMMA
+            0xBD => Some(12), // VK_- -> KEY_MINUS
+            0xBE => Some(52), // VK_. -> KEY_DOT
+            0xBF => Some(53), // VK_/ -> KEY_SLASH
+            0xC0 => Some(41), // VK_` -> KEY_GRAVE
+            0xDB => Some(26), // VK_[ -> KEY_LEFTBRACE
+            0xDC => Some(43), // VK_\\ -> KEY_BACKSLASH
+            0xDD => Some(27), // VK_] -> KEY_RIGHTBRACE
+            0xDE => Some(40), // VK_OEM_7 (quote) -> KEY_APOSTROPHE
+            _ => None,
+        },
+        InputDeviceType::KInputDeviceKeyboardApple => match kc {
+            0x00 => Some(30), // kVK_A -> KEY_A
+            0x01 => Some(31), // kVK_S -> KEY_S
+            0x02 => Some(32), // kVK_D -> KEY_D
+            0x03 => Some(33), // kVK_F -> KEY_F
+            0x04 => Some(35), // kVK_H -> KEY_H
+            0x05 => Some(34), // kVK_G -> KEY_G
+            0x06 => Some(44), // kVK_Z -> KEY_Z
+            0x07 => Some(45), // kVK_X -> KEY_X
+            0x08 => Some(46), // kVK_C -> KEY_C
+            0x09 => Some(47), // kVK_V -> KEY_V
+            0x0B => Some(48), // kVK_B -> KEY_B
+            0x0C => Some(16), // kVK_Q -> KEY_Q
+            0x0D => Some(17), // kVK_W -> KEY_W
+            0x0E => Some(18), // kVK_E -> KEY_E
+            0x0F => Some(19), // kVK_R -> KEY_R
+            0x10 => Some(21), // kVK_Y -> KEY_Y
+            0x11 => Some(20), // kVK_T -> KEY_T
+            0x12 => Some(2), // kVK_true -> KEY_1
+            0x13 => Some(3), // kVK_2 -> KEY_2
+            0x14 => Some(4), // kVK_3 -> KEY_3
+            0x15 => Some(5), // kVK_4 -> KEY_4
+            0x16 => Some(7), // kVK_6 -> KEY_6
+            0x17 => Some(6), // kVK_5 -> KEY_5
+            0x18 => Some(13), // kVK_= -> KEY_EQUAL
+            0x19 => Some(10), // kVK_9 -> KEY_9
+            0x1A => Some(8), // kVK_7 -> KEY_7
+            0x1B => Some(12), // kVK_- -> KEY_MINUS
+            0x1C => Some(9), // kVK_8 -> KEY_8
+            0x1D => Some(11), // kVK_normal -> KEY_0
+            0x1E => Some(27), // kVK_] -> KEY_RIGHTBRACE
+            0x1F => Some(24), // kVK_O -> KEY_O
+            0x20 => Some(22), // kVK_U -> KEY_U
+            0x21 => Some(26), // kVK_[ -> KEY_LEFTBRACE
+            0x22 => Some(23), // kVK_I -> KEY_I
+            0x23 => Some(25), // kVK_P -> KEY_P
+            0x24 => Some(28), // kVK_Enter -> KEY_ENTER
+            0x25 => Some(38), // kVK_L -> KEY_L
+            0x26 => Some(36), // kVK_J -> KEY_J
+            0x27 => Some(40), // kVK_‘ -> KEY_APOSTROPHE
+            0x28 => Some(37), // kVK_K -> KEY_K
+            0x29 => Some(39), // kVK_; -> KEY_SEMICOLON
+            0x2A => Some(43), // kVK_\\ -> KEY_BACKSLASH
+            0x2B => Some(51), // kVK_, -> KEY_COMMA
+            0x2C => Some(53), // kVK_/ -> KEY_SLASH
+            0x2D => Some(49), // kVK_N -> KEY_N
+            0x2E => Some(50), // kVK_M -> KEY_M
+            0x2F => Some(52), // kVK_. -> KEY_DOT
+            0x30 => Some(15), // kVK_Tab -> KEY_TAB
+            0x31 => Some(57), // kVK_Space -> KEY_SPACE
+            0x32 => Some(41), // kVK_` -> KEY_GRAVE
+            0x33 => Some(111), // kVK_Delete -> KEY_DELETE
+            0x35 => Some(1), // kVK_Esc -> KEY_ESC
+            0x36 => Some(126), // kVK_R_Command -> KEY_RIGHTMETA
+            0x37 => Some(125), // kVK_L_Command -> KEY_LEFTMETA
+            0x38 => Some(42), // kVK_L_Shift -> KEY_LEFTSHIFT
+            0x39 => Some(58), // kVK_Caps Lock -> KEY_CAPSLOCK
+            0x3A => Some(56), // kVK_L_Option -> KEY_LEFTALT
+            0x3B => Some(29), // kVK_Control -> KEY_LEFTCTRL
+            0x3C => Some(54), // kVK_R_Shift -> KEY_RIGHTSHIFT
+            0x3D => Some(100), // kVK_R_Option -> KEY_RIGHTALT
+            0x60 => Some(63), // kVK_F5 -> KEY_F5
+            0x61 => Some(64), // kVK_F6 -> KEY_F6
+            0x62 => Some(65), // kVK_F7 -> KEY_F7
+            0x63 => Some(61), // kVK_F3 -> KEY_F3
+            0x64 => Some(66), // kVK_F8 -> KEY_F8
+            0x65 => Some(67), // kVK_F9 -> KEY_F9
+            0x67 => Some(87), // kVK_F11 -> KEY_F11
+            0x6D => Some(68), // kVK_F10 -> KEY_F10
+            0x6F => Some(88), // kVK_F12 -> KEY_F12
+            0x76 => Some(62), // kVK_F4 -> KEY_F4
+            0x78 => Some(60), // kVK_F2 -> KEY_F2
+            0x7A => Some(59), // kVK_F1 -> KEY_F1
+            0x7B => Some(105), // kVK_Left -> KEY_LEFT
+            0x7C => Some(106), // kVK_Right -> KEY_RIGHT
+            0x7D => Some(108), // kVK_Down -> KEY_DOWN
+            0x7E => Some(103), // kVK_Up -> KEY_UP
+            // kVK_Function (0x3F): KEY_FN (464) exceeds this uinput device's keybits.
             _ => None,
         },
         _ => None,
@@ -1273,6 +1555,8 @@ fn input_device_wheel_keycode_101_does_not_click_left_button() {
         last_scroll_log: None,
         touch: None,
         touch_target: None,
+        press: None,
+        long_press_min: LONG_PRESS_MIN,
         pending: Vec::new(),
     };
     let ev = InputDeviceEvent {
@@ -1285,6 +1569,387 @@ fn input_device_wheel_keycode_101_does_not_click_left_button() {
     dev.handle_input_device(&ev);
     assert!(dev.joystick.last_native_scroll.is_some());
     assert!(!dev.pending.iter().any(|e| e.type_ == EV_KEY && e.code == BTN_LEFT));
+}
+
+#[cfg(test)]
+/// Decode raw `input_event` bytes written to a uinput file into `(type, code, value)`.
+fn decode_reports(buf: &[u8]) -> impl Iterator<Item = (u16, u16, i32)> + '_ {
+    const SZ: usize = std::mem::size_of::<InputEvent>();
+    let (chunks, _rest) = buf.as_chunks::<SZ>();
+    chunks.iter().map(|c| {
+        let e = unsafe { std::ptr::read_unaligned(c.as_ptr().cast::<InputEvent>()) };
+        (e.type_, e.code, e.value)
+    })
+}
+
+#[cfg(test)]
+/// Feed events through a `VirtualInputDevice` whose uinput file is one end of a socket
+/// pair, and return the evdev reports it wrote as `(type, code, value)` triples, one
+/// group per `SYN_REPORT`. Nothing reaches a real virtual input device.
+fn emulate_events(events: &[InputDeviceEvent]) -> Vec<Vec<(u16, u16, i32)>> {
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+
+    let (tx, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut dev = VirtualInputDevice {
+        file: Some(unsafe { File::from_raw_fd(std::os::unix::io::IntoRawFd::into_raw_fd(tx)) }),
+        pointer: None,
+        outputs: HashMap::new(),
+        rects: HashMap::new(),
+        bounds: None,
+        passive_hover: false,
+        last_hover: None,
+        last_hover_aimed: false,
+        scroll_rem_x: 0.0,
+        scroll_rem_y: 0.0,
+        joystick: JoystickScroller::from_env(),
+        last_scroll_log: None,
+        touch: None,
+        touch_target: None,
+        press: None,
+        long_press_min: LONG_PRESS_MIN,
+        pending: Vec::new(),
+    };
+    for ev in events {
+        dev.handle_input_device(ev);
+    }
+    // Dropping the device closes the writer so `read_to_end` terminates.
+    drop(dev);
+    let mut buf = Vec::new();
+    rx.read_to_end(&mut buf).unwrap();
+    let events: Vec<(u16, u16, i32)> = decode_reports(&buf).collect();
+    let mut reports = Vec::new();
+    let mut current = Vec::new();
+    for e in events {
+        current.push(e);
+        if e.0 == EV_SYN {
+            reports.push(std::mem::take(&mut current));
+        }
+    }
+    reports
+}
+
+#[cfg(test)]
+fn key_event(kind: InputDeviceType, keycode: i32, down: bool) -> InputDeviceEvent {
+    InputDeviceEvent {
+        r#type: kind as i32,
+        keycode,
+        down,
+        relative: None,
+        absolute: None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn headset_windows_keyboard_keys_are_fully_translated() {
+    use crate::proto::ps_rpc::pico_connect::InputDeviceType as T;
+    // Spot-check the keycodes PicoIME emits for keys that were previously dropped.
+    let cases = [
+        (0x41, 30, "A"),
+        (0x5A, 44, "Z"),
+        (0x30, 11, "0"),
+        (0x39, 10, "9"),
+        (0x70, 59, "F1"),
+        (0x7B, 88, "F12"),
+        (0xA0, 42, "Left Shift"),
+        (0xA3, 97, "Right Ctrl"),
+        (0xA5, 100, "Right Alt"),
+        (0x5B, 125, "Left Win"),
+        (0x2E, 111, "Delete"),
+        (0x2D, 110, "Insert"),
+        (0x21, 104, "Page Up"),
+        (0x23, 107, "End"),
+        (0x2C, 99, "Print Screen"),
+        (0xBD, 12, "Minus"),
+        (0xC0, 41, "Grave"),
+        (0xDB, 26, "Left Bracket"),
+        (0xDC, 43, "Backslash"),
+        (0xDE, 40, "Quote"),
+    ];
+    for (kc, key, name) in cases {
+        assert_eq!(
+            map_basic_keycode(T::KInputDeviceKeyboardWindows, kc),
+            Some(key),
+            "Windows VK {kc:#x} ({name})"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn headset_apple_keyboard_keys_are_fully_translated() {
+    use crate::proto::ps_rpc::pico_connect::InputDeviceType as T;
+    let cases = [
+        (0x00, 30, "A"),
+        (0x0C, 16, "Q"),
+        (0x12, 2, "1"),
+        (0x1D, 11, "0"),
+        (0x24, 28, "Return"),
+        (0x33, 111, "Forward Delete"),
+        (0x35, 1, "Escape"),
+        (0x7A, 59, "F1"),
+        (0x6F, 88, "F12"),
+        (0x38, 42, "Left Shift"),
+        (0x3B, 29, "Control"),
+        (0x3A, 56, "Left Option"),
+        (0x3D, 100, "Right Option"),
+        (0x37, 125, "Left Command"),
+        (0x7B, 105, "Left Arrow"),
+        (0x7E, 103, "Up Arrow"),
+    ];
+    for (kc, key, name) in cases {
+        assert_eq!(
+            map_basic_keycode(T::KInputDeviceKeyboardApple, kc),
+            Some(key),
+            "macOS kVK {kc:#x} ({name})"
+        );
+    }
+    // Fn has no evdev code within this uinput device's keybits and must be ignored.
+    assert_eq!(map_basic_keycode(T::KInputDeviceKeyboardApple, 0x3F), None);
+}
+
+#[cfg(test)]
+#[test]
+fn every_key_the_headset_ime_can_send_maps_to_a_registered_uinput_key() {
+    use crate::proto::ps_rpc::pico_connect::InputDeviceType as T;
+    // The uinput device registers EV_KEY bits 1..=248 only (see `create_uinput`).
+    for kind in [T::KInputDeviceKeyboardWindows, T::KInputDeviceKeyboardApple] {
+        for kc in 0..256 {
+            if let Some(key) = map_basic_keycode(kind, kc) {
+                assert!(
+                    (1..=248).contains(&key),
+                    "{kind:?} keycode {kc:#x} -> {key} is outside the uinput keybit range"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn keyboard_event_is_emitted_as_evdev_key_press_and_release() {
+    use crate::proto::ps_rpc::pico_connect::InputDeviceType as T;
+    // Windows VK_A (0x41) -> KEY_A (30), macOS kVK_ANSI_Return (0x24) -> KEY_ENTER (28).
+    let reports = emulate_events(&[
+        key_event(T::KInputDeviceKeyboardWindows, 0x41, true),
+        key_event(T::KInputDeviceKeyboardWindows, 0x41, false),
+        key_event(T::KInputDeviceKeyboardApple, 0x24, true),
+    ]);
+    assert_eq!(
+        reports,
+        vec![
+            vec![(EV_KEY, 30, 1), (EV_SYN, SYN_REPORT, 0)],
+            vec![(EV_KEY, 30, 0), (EV_SYN, SYN_REPORT, 0)],
+            vec![(EV_KEY, 28, 1), (EV_SYN, SYN_REPORT, 0)],
+        ]
+    );
+}
+
+/// Drive `MotionEvent`s (down=0, move=2, up=1) through a device with a single mapped
+/// display and return the evdev button reports it wrote as `(code, value)`.
+#[cfg(test)]
+fn emulate_taps(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, i32)>> {
+    use crate::proto::ps_rpc::pico_connect::DisplayType;
+    use std::os::fd::{FromRawFd, IntoRawFd};
+
+    let t0 = Instant::now();
+    TEST_NOW.with(|c| c.set(t0));
+    let (tx, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut dev = VirtualInputDevice {
+        file: Some(unsafe { File::from_raw_fd(tx.into_raw_fd()) }),
+        pointer: None,
+        outputs: HashMap::from([("1".to_string(), "DP-1".to_string())]),
+        rects: HashMap::from([(
+            "DP-1".to_string(),
+            LogicalMonitorRect { x: 0, y: 0, width: 1920, height: 1080 },
+        )]),
+        bounds: LayoutBounds::from_rects(&HashMap::from([(
+            "DP-1".to_string(),
+            LogicalMonitorRect { x: 0, y: 0, width: 1920, height: 1080 },
+        )])),
+        passive_hover: false,
+        last_hover: None,
+        last_hover_aimed: false,
+        scroll_rem_x: 0.0,
+        scroll_rem_y: 0.0,
+        joystick: JoystickScroller::from_env(),
+        last_scroll_log: None,
+        touch: None,
+        touch_target: None,
+        press: None,
+        long_press_min: LONG_PRESS_MIN,
+        pending: Vec::new(),
+    };
+    dev.set_layout(&[DisplayInfo {
+        display_id: "1".to_string(),
+        display_type: DisplayType::KDisplayTypePhysical as i32,
+        display_name: "DP-1".to_string(),
+        current_resolution: Some(crate::proto::ps_rpc::pico_connect::Resolution {
+            width: 1920.0,
+            height: 1080.0,
+            scale: 1.0,
+        }),
+        ..Default::default()
+    }]);
+    for (at, action, x, y) in steps {
+        TEST_NOW.with(|c| c.set(t0 + *at));
+        dev.handle_motion(&MotionEvent {
+            display_id: "1".to_string(),
+            action_event: *action,
+            normalized_x: *x,
+            normalized_y: *y,
+            ..Default::default()
+        });
+    }
+    drop(dev);
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut rx, &mut buf).unwrap();
+    let mut reports = Vec::new();
+    let mut current = Vec::new();
+    for e in decode_reports(&buf) {
+        let (type_, code, value) = e;
+        if type_ == EV_KEY {
+            current.push((code, value));
+        } else if type_ == EV_SYN {
+            reports.push(std::mem::take(&mut current));
+        }
+    }
+    reports.into_iter().filter(|r| !r.is_empty()).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn quick_tap_is_a_left_click() {
+    // Down then up 50ms later: left press and release, never the right button.
+    let r = emulate_taps(&[(Duration::ZERO, 0, 0.5, 0.5), (Duration::from_millis(50), 1, 0.5, 0.5)]);
+    assert_eq!(r, vec![vec![(BTN_LEFT, 1), (BTN_LEFT, 0)]]);
+}
+
+#[cfg(test)]
+#[test]
+fn long_press_then_release_is_a_right_click() {
+    // Held still for 600ms (>= 450ms threshold) without moving, then released.
+    let r = emulate_taps(&[(Duration::ZERO, 0, 0.5, 0.5), (Duration::from_millis(600), 1, 0.5, 0.5)]);
+    assert_eq!(r, vec![vec![(BTN_RIGHT, 1), (BTN_RIGHT, 0)]]);
+    assert!(
+        !r.iter().flatten().any(|(c, _)| *c == BTN_LEFT),
+        "a long press must not also click the left button"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn press_that_moves_becomes_a_left_drag_not_a_right_click() {
+    // Held long, but dragged beyond the slop distance: it is a drag, so left button.
+    let r = emulate_taps(&[
+        (Duration::ZERO, 0, 0.5, 0.5),
+        (Duration::from_millis(100), 2, 0.6, 0.5),
+        (Duration::from_millis(700), 1, 0.6, 0.5),
+    ]);
+    assert_eq!(r, vec![vec![(BTN_LEFT, 1)], vec![(BTN_LEFT, 0)]]);
+}
+
+#[cfg(test)]
+#[test]
+fn stationary_move_events_do_not_turn_a_press_into_a_drag() {
+    // Tiny in-place jitter (well inside the slop distance) must not be treated as a drag:
+    // the press stays pending and is still delivered as one clean click.
+    let r = emulate_taps(&[
+        (Duration::ZERO, 0, 0.5, 0.5),
+        (Duration::from_millis(100), 2, 0.501, 0.5),
+        (Duration::from_millis(200), 2, 0.5, 0.501),
+        (Duration::from_millis(260), 1, 0.5, 0.5),
+    ]);
+    assert_eq!(r, vec![vec![(BTN_LEFT, 1), (BTN_LEFT, 0)]]);
+}
+
+#[cfg(test)]
+#[test]
+fn stationary_long_press_with_jitter_is_still_a_right_click() {
+    let r = emulate_taps(&[
+        (Duration::ZERO, 0, 0.5, 0.5),
+        (Duration::from_millis(200), 2, 0.503, 0.5),
+        (Duration::from_millis(400), 2, 0.5, 0.504),
+        (Duration::from_millis(600), 1, 0.5, 0.5),
+    ]);
+    assert_eq!(r, vec![vec![(BTN_RIGHT, 1), (BTN_RIGHT, 0)]]);
+}
+
+#[cfg(test)]
+#[test]
+fn cancelling_a_press_does_not_click() {
+    // ACTION_CANCEL (3) discards the press. The host only ever sees button *releases*
+    // (the existing safety behaviour of `release_buttons`), never a press.
+    let r = emulate_taps(&[(Duration::ZERO, 0, 0.5, 0.5), (Duration::from_millis(600), 3, 0.5, 0.5)]);
+    let pressed: Vec<_> = r.iter().flatten().filter(|(_, v)| *v == 1).collect();
+    assert!(pressed.is_empty(), "cancel must not press a button: {r:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn kde_uinput_path_carries_pointer_and_keyboard_together() {
+    use crate::proto::ps_rpc::pico_connect::{DisplayType, Resolution};
+    use std::os::fd::{FromRawFd, IntoRawFd};
+
+    // KDE / X11: no Wayland virtual pointer, so mouse *and* keyboard share one uinput device.
+    let (tx, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut dev = VirtualInputDevice {
+        file: Some(unsafe { File::from_raw_fd(tx.into_raw_fd()) }),
+        pointer: None,
+        outputs: HashMap::new(),
+        rects: HashMap::new(),
+        bounds: None,
+        passive_hover: true,
+        last_hover: None,
+        last_hover_aimed: false,
+        scroll_rem_x: 0.0,
+        scroll_rem_y: 0.0,
+        joystick: JoystickScroller::from_env(),
+        last_scroll_log: None,
+        touch: None,
+        touch_target: None,
+        press: None,
+        long_press_min: LONG_PRESS_MIN,
+        pending: Vec::new(),
+    };
+    dev.set_layout(&[DisplayInfo {
+        display_id: "1".to_string(),
+        display_type: DisplayType::KDisplayTypePhysical as i32,
+        display_name: "DP-1".to_string(),
+        current_resolution: Some(Resolution { width: 1920.0, height: 1080.0, scale: 1.0 }),
+        ..Default::default()
+    }]);
+    // Hover with an unknown display id must still move the pointer (unmapped uinput aim).
+    dev.handle_motion(&MotionEvent {
+        display_id: String::new(),
+        action_event: 7,
+        normalized_x: 0.25,
+        normalized_y: 0.75,
+        ..Default::default()
+    });
+    // A keyboard key must reach the same device.
+    dev.handle_input_device(&key_event(
+        InputDeviceType::KInputDeviceKeyboardWindows,
+        0x41,
+        true,
+    ));
+    drop(dev);
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut rx, &mut buf).unwrap();
+    let evs: Vec<(u16, u16, i32)> = decode_reports(&buf).collect();
+    assert!(
+        evs.contains(&(EV_ABS, ABS_X, (0.25 * ABS_MAX as f32) as i32)),
+        "pointer must move over uinput on KDE: {evs:?}"
+    );
+    assert!(
+        evs.contains(&(EV_ABS, ABS_Y, (0.75 * ABS_MAX as f32) as i32)),
+        "pointer must move over uinput on KDE: {evs:?}"
+    );
+    assert!(
+        evs.contains(&(EV_KEY, 30, 1)),
+        "keyboard must reach the same uinput device on KDE: {evs:?}"
+    );
 }
 
 #[cfg(test)]
@@ -1399,6 +2064,8 @@ fn kde_virtual_display_and_unmapped_uinput_aim_succeed() {
         last_scroll_log: None,
         touch: None,
         touch_target: None,
+        press: None,
+        long_press_min: LONG_PRESS_MIN,
         pending: Vec::new(),
     };
     assert!(uinput_dev.aim("", 0.5, 0.5));

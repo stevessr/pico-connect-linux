@@ -47,7 +47,7 @@ use crate::proto::ps_rpc::pico_connect::{
     DisconnectFromPeerDeviceRequest, DisconnectFromPeerDeviceResponse, DisplayInfo,
     DisplayStreamingParam, DynamicCommandEvent, GetSteamVrStateRequest,
     GetSteamVrStateResponse, InitializeSteamVrDriverRequest, InitializeSteamVrDriverResponse,
-    InputDeviceEvent, LaunchDisplayRequest, LaunchDisplayResponse, LaunchSteamVrRequest,
+    InputDeviceEvent, InputDeviceType, LaunchDisplayRequest, LaunchDisplayResponse, LaunchSteamVrRequest,
     LaunchSteamVrResponse, MotionEvent, MultiMotionEvent, MultipleTouchEvent,
     OperateGameEnvCheckEvent, PchActiveEvent,
     PchEnableEvent, PchRequestEvent, PchWindowMapEvent, PicoConnectAppInfo, PicoConnectStateType,
@@ -750,6 +750,20 @@ impl PeerSession {
             == "10.6.6"
     }
 
+    /// Headsets that cannot expand the ET-AADT foveated warp when displaying a stream.
+    ///
+    /// The PC pre-warps each eye (`driver_pico_linux.cpp` `stream_aadt.frag`) and relies on
+    /// the headset's `AADTModuleGLES` to invert it. PICO 4 Ultra (A9210) has no eye-tracked
+    /// foveated transport for streamed video, so the warp is never inverted and the picture
+    /// comes out stretched. Its 10.6.6 firmware is identified the same way as
+    /// `is_legacy_10_6_6`.
+    fn hmd_lacks_foveated_warp(&self) -> bool {
+        headset_lacks_foveated_warp(
+            self.cfg
+                .reported_app_version(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())),
+        )
+    }
+
     /// Run the session event loop until the peer disconnects.
     /// If `initiate_handshake` is true (e.g. outbound TCP connection), proactively sends
     /// `ConnectPeerServiceReq` on channel 0.
@@ -1025,6 +1039,23 @@ impl PeerSession {
         }
     }
 
+    /// Tell the headset to drop its PC-side virtual input device.
+    ///
+    /// The headset's `ps_engine::UInputDevice::ProcessEvent` closes its `/dev/uinput`
+    /// device when it receives `kInputDeviceNone`, which releases every key and button
+    /// that is still held. The official client does the same from
+    /// `DesktopActivity.resetPcKeyboard()`. Without this, keys or buttons that were
+    /// still down when PCH ended stay pressed on the headset.
+    async fn release_hmd_input_device(&mut self) {
+        let ev = InputDeviceEvent {
+            r#type: InputDeviceType::KInputDeviceNone as i32,
+            ..Default::default()
+        };
+        if let Err(e) = self.send_switch_notify(event_types::INPUT_DEVICE_EVENT, &ev).await {
+            warn!(?e, "failed to release headset input device after PCH");
+        }
+    }
+
     async fn return_pch_cursor_to_pc(&mut self, display_id: &str, norm_x: f32, norm_y: f32) {
         self.pch_requested_by_pc = false;
         self.pch_activated_at = None;
@@ -1040,6 +1071,7 @@ impl PeerSession {
         let _ = self
             .send_switch_notify(event_types::PCH_REQUEST, &req_ev)
             .await;
+        self.release_hmd_input_device().await;
 
         if let Some(st) = &self.status {
             if let Ok(mut guard) = st.write() {
@@ -1154,6 +1186,9 @@ impl PeerSession {
                 };
                 self.send_switch_notify(event_types::PCH_REQUEST, &req_ev)
                     .await?;
+                if !active {
+                    self.release_hmd_input_device().await;
+                }
                 if let Some(st) = &self.status {
                     if let Ok(mut guard) = st.write() {
                         guard.pch_active = active;
@@ -1182,6 +1217,9 @@ impl PeerSession {
                 };
                 self.send_switch_notify(event_types::PCH_REQUEST, &req_ev)
                     .await?;
+                if !active {
+                    self.release_hmd_input_device().await;
+                }
                 if let Some(st) = &self.status {
                     if let Ok(mut guard) = st.write() {
                         guard.pch_active = active;
@@ -3815,6 +3853,11 @@ impl PeerSession {
             ((raw + 31) & !63).max(320)
         };
         let (enc_w, enc_h) = (calc_aadt(render_w), calc_aadt(render_h));
+        // A headset without ET-AADT support cannot invert the foveated warp, so the driver
+        // streams plain frames. Keep the same encoded size (the headset still renders
+        // `render_width`, so the frame is a uniform downscale instead of a foveated one).
+        let plain_copy = self.hmd_lacks_foveated_warp();
+        self.vr_hub.set_stream_plain_copy(plain_copy);
         self.vr_driver_width = render_w;
         self.vr_driver_height = render_h;
         self.vr_hub.set_render_resolution(render_w, render_h);
@@ -3842,7 +3885,8 @@ impl PeerSession {
             codec = ?self.cfg.codec,
             per_eye_bitrate_kbps = per_eye_bitrate,
             direct_nvenc = use_direct_nvenc,
-            "negotiating ET-AADT VR stereo streams"
+            plain_copy,
+            "negotiating VR stereo streams"
         );
 
         // HMD VideoRenderOpenXR strictly validates SteamVR video stream_ids as "left_eye" & "right_eye";
@@ -3881,8 +3925,10 @@ impl PeerSession {
                     packet_type: self.cfg.media_package(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())).kind as i32,
                     rtp_param: None,
                 }),
-                render_width: self.vr_driver_width as i32,
-                render_height: self.vr_driver_height as i32,
+                // `render_width != effective_width` tells the headset the frame is
+                // ET-AADT pre-warped and must be expanded. Plain frames must not claim that.
+                render_width: if plain_copy { enc_w as i32 } else { self.vr_driver_width as i32 },
+                render_height: if plain_copy { enc_h as i32 } else { self.vr_driver_height as i32 },
                 effective_width: enc_w as i32,
                 effective_height: enc_h as i32,
                 alpha_extension: false,
@@ -4226,6 +4272,30 @@ mod headset_version_tests {
     }
 }
 
+
+/// Whether a headset reporting the given PICO Connect app version can expand the ET-AADT
+/// foveated warp when displaying a stream. `10.6.6` is the PICO 4 Ultra firmware, which
+/// has no eye-tracked foveated transport for streamed video.
+fn headset_lacks_foveated_warp(reported_app_version: &str) -> bool {
+    reported_app_version == "10.6.6"
+}
+
+#[cfg(test)]
+mod foveated_warp_tests {
+    use super::headset_lacks_foveated_warp;
+
+    #[test]
+    fn pico_4_ultra_gets_plain_frames() {
+        assert!(headset_lacks_foveated_warp("10.6.6"));
+    }
+
+    #[test]
+    fn other_headsets_keep_the_foveated_warp() {
+        assert!(!headset_lacks_foveated_warp(crate::session::DEFAULT_APP_VERSION));
+        assert!(!headset_lacks_foveated_warp(""));
+        assert!(!headset_lacks_foveated_warp("10.4.5"));
+    }
+}
 
 // Physical output refresh, not the headset's request, sets the cadence.
 // A host ceiling allows trading smoothness for encoder/network headroom.

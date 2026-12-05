@@ -487,6 +487,8 @@ pub struct VrTrackingState {
     pub enc_codec: u32,
     pub enc_bitrate_kbps: u32,
     pub enc_force_idr_seq: u32,
+    /// 1 = stream plain frames without the ET-AADT foveated warp.
+    pub enc_plain_copy: u32,
     pub hmd_battery_percent: i32,
     pub clock_offset_us: i64,
     pub face: FaceTrackingSnapshot,
@@ -529,6 +531,7 @@ impl Default for VrTrackingState {
             enc_codec: 0,
             enc_bitrate_kbps: 75_000,
             enc_force_idr_seq: 0,
+            enc_plain_copy: 0,
             hmd_battery_percent: 100,
             clock_offset_us: 0,
             face: FaceTrackingSnapshot::default(),
@@ -654,6 +657,16 @@ impl VrTrackingHub {
             st.enc_bitrate_kbps = per_eye_bitrate_kbps;
         }
         drop(st);
+        self.bridge_notify.notify_one();
+    }
+
+    /// Tell `driver_pico_linux.so` whether to skip the ET-AADT foveated warp.
+    ///
+    /// Only headsets whose `VideoPostProcessGLES` runs `AADTModuleGLES` can expand the
+    /// foveated warp; on any other headset the warped frame is displayed stretched, so plain
+    /// uniformly-sampled frames must be streamed instead.
+    pub fn set_stream_plain_copy(&self, plain_copy: bool) {
+        self.state.write().unwrap().enc_plain_copy = u32::from(plain_copy);
         self.bridge_notify.notify_one();
     }
 

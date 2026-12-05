@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -97,7 +98,7 @@ struct BridgeTrackingPacket {
     uint32_t enc_codec;        // 0 = SHM fallback, 1 = H264, 2 = H265, 3 = AV1
     uint32_t enc_bitrate_kbps; // per-eye bitrate in kbps
     uint32_t enc_force_idr_seq;
-    uint32_t enc_pad;
+    uint32_t enc_plain_copy;   // 1 = headset has no ET-AADT support; stream plain (un-warped) frames
     float left_gaze[2];
     float right_gaze[2];
     float left_fov[4];
@@ -188,8 +189,9 @@ struct StreamAadtPush {
     float gaze[2];       // normalized 0..1
     int32_t large_size;  // 1 if render_w >= 3000 else 0
     int32_t decode_srgb; // 1 if source is UNORM holding sRGB values
+    int32_t plain_copy;  // 1 = no foveated warp, plain linear sampling
 };
-static_assert(sizeof(StreamAadtPush) == 32, "StreamAadtPush must be 32 bytes");
+static_assert(sizeof(StreamAadtPush) == 36, "StreamAadtPush must be 36 bytes");
 
 // KeyStateBitmask from ps_common.pdb
 constexpr uint32_t kBtnAXClick = 1u << 0;
@@ -684,12 +686,16 @@ public:
 
     void SetStreamState(uint32_t enc_codec, uint32_t enc_bitrate_kbps, uint32_t fps,
                         uint32_t force_idr_seq, const float hmd_rot[4],
-                        const float hmd_pos[3], int64_t pose_ts_ns) {
+                        const float hmd_pos[3], int64_t pose_ts_ns,
+                        uint32_t plain_copy = 0) {
         if (fps >= 30 && fps <= 144) {
             SetRefreshRate(static_cast<float>(fps));
         }
         std::lock_guard<std::mutex> lk(dp_meta_mu_);
         enc_codec_ = enc_codec;
+        // Headsets without ET-AADT support (e.g. PICO 4 Ultra) cannot expand the foveated
+        // warp, so stream plain uniformly-sampled frames instead (see Present()).
+        enc_plain_copy_ = plain_copy ? 1u : 0u;
         if (enc_bitrate_kbps >= 2000) enc_bitrate_kbps_ = enc_bitrate_kbps;
         if (fps >= 30 && fps <= 144) enc_fps_ = fps;
         enc_force_idr_seq_ = force_idr_seq;
@@ -715,22 +721,35 @@ public:
         }
         return false;
     }
+    const char* GpuName() const { return gpu_name_; }
 
     void CreateSwapTextureSet(
         uint32_t unPid,
         const vr::IVRDriverDirectModeComponent::SwapTextureSetDesc_t* pDesc,
         vr::IVRDriverDirectModeComponent::SwapTextureSet_t* pOut) {
+        auto logf = [](const char* fmt, ...) {
+            if (auto* log = vr::VRDriverLog()) {
+                char msg[512];
+                va_list ap;
+                va_start(ap, fmt);
+                std::vsnprintf(msg, sizeof(msg), fmt, ap);
+                va_end(ap);
+                log->Log(msg);
+            }
+        };
         std::lock_guard<std::mutex> elk(enc_mu_);
         std::lock_guard<std::mutex> plk(present_mu_);
-        if (!ready_ || !pDesc || !pOut) return;
+        if (!pDesc || !pOut) return;
         for (int i = 0; i < 3; ++i) pOut->rSharedTextureHandles[i] = 0;
         pOut->unTextureFlags = 0;
+        if (!ready_) {
+            logf("[pico_linux] CreateSwapTextureSet: not ready (pid=%u)\n", unPid);
+            return;
+        }
 
         auto* ipc = vr::VRIPCResourceManager();
         if (!ipc) {
-            if (auto* log = vr::VRDriverLog()) {
-                log->Log("[pico_linux] CreateSwapTextureSet: VRIPCResourceManager() returned null\n");
-            }
+            logf("[pico_linux] CreateSwapTextureSet: VRIPCResourceManager() null (pid=%u)\n", unPid);
             return;
         }
 
@@ -740,6 +759,9 @@ public:
         set.pid = unPid;
         set.next_index = 0;
         bool all_ok = true;
+        logf("[pico_linux] CreateSwapTextureSet: pid=%u(%s) req %ux%u fmt=%u samples=%u -> vk=%d\n",
+             unPid, is_comp_owned ? "compositor" : "app", pDesc->nWidth, pDesc->nHeight,
+             pDesc->nFormat, pDesc->nSampleCount, static_cast<int>(vk_fmt));
 
         for (int i = 0; i < 3; ++i) {
             vr::SharedTextureHandle_t h = 0;
@@ -757,12 +779,18 @@ public:
                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                 &h);
             if (!ok || h == 0) {
+                logf("[pico_linux] CreateSwapTextureSet: NewSharedVulkanImage[%d] FAILED pid=%u %ux%u fmt=%u(vk=%d) h=0x%llx\n",
+                     i, unPid, pDesc->nWidth, pDesc->nHeight, pDesc->nFormat,
+                     static_cast<int>(vk_fmt), static_cast<unsigned long long>(h));
                 all_ok = false;
                 break;
             }
             uint64_t ipc_handle = 0;
             int fd = -1;
             if (!ipc->RefResource(h, &ipc_handle) || !ipc->ReceiveSharedFd(ipc_handle, &fd) || fd < 0) {
+                logf("[pico_linux] CreateSwapTextureSet: RefResource/ReceiveSharedFd[%d] FAILED pid=%u h=0x%llx ipc=0x%llx fd=%d\n",
+                     i, unPid, static_cast<unsigned long long>(h),
+                     static_cast<unsigned long long>(ipc_handle), fd);
                 if (fd >= 0) ::close(fd);
                 ipc->UnrefResource(h);
                 all_ok = false;
@@ -772,6 +800,8 @@ public:
             int sync_fd = ::dup(fd);
             ImportedTex tex{};
             if (!ImportOpaqueFdImageLocked(h, fd, pDesc->nWidth, pDesc->nHeight, vk_fmt, unPid, &tex)) {
+                logf("[pico_linux] CreateSwapTextureSet: ImportOpaqueFdImage[%d] FAILED pid=%u %ux%u vk=%d fd=%d (cross-GPU dma-buf import?)\n",
+                     i, unPid, pDesc->nWidth, pDesc->nHeight, static_cast<int>(vk_fmt), fd);
                 if (sync_fd >= 0) ::close(sync_fd);
                 if (fd >= 0) ::close(fd);
                 ipc->UnrefResource(h);
@@ -999,6 +1029,7 @@ public:
             uint32_t cur_enc_bitrate_kbps = 75000;
             uint32_t cur_enc_fps = 90;
             uint32_t cur_idr_seq = 0;
+            uint32_t cur_plain_copy = 0;
             {
                 std::lock_guard<std::mutex> dlk(dp_meta_mu_);
                 cur_dp_mode = dp_mode_;
@@ -1007,6 +1038,7 @@ public:
                 cur_enc_bitrate_kbps = enc_bitrate_kbps_;
                 cur_enc_fps = enc_fps_;
                 cur_idr_seq = enc_force_idr_seq_;
+                cur_plain_copy = enc_plain_copy_;
                 cur_meta_l = dp_meta_left_;
                 cur_meta_r = dp_meta_right_;
             }
@@ -1033,6 +1065,7 @@ public:
                 job.enc_bitrate_kbps = cur_enc_bitrate_kbps;
                 job.enc_fps = cur_enc_fps;
                 job.idr_seq = cur_idr_seq;
+                job.plain_copy = cur_plain_copy;
                 job.meta_l = cur_meta_l;
                 job.meta_r = cur_meta_r;
                 job.generation = swap_generation_;
@@ -1272,6 +1305,7 @@ private:
         uint32_t enc_bitrate_kbps = 75000;
         uint32_t enc_fps = 90;
         uint32_t idr_seq = 0;
+        uint32_t plain_copy = 0;  // 1 = no foveated warp (headset lacks ET-AADT support)
         pico_dp::DpEyeMetadata meta_l{};
         pico_dp::DpEyeMetadata meta_r{};
         uint64_t generation = 0;
@@ -1683,6 +1717,7 @@ private:
         const uint32_t cur_enc_bitrate_kbps = job.enc_bitrate_kbps;
         const uint32_t cur_enc_fps = job.enc_fps;
         const uint32_t cur_idr_seq = job.idr_seq;
+        const bool plain_copy = job.plain_copy != 0;
         const pico_dp::DpEyeMetadata& cur_meta_l = job.meta_l;
         const pico_dp::DpEyeMetadata& cur_meta_r = job.meta_r;
         const EncodeJob* active = &job;
@@ -1785,10 +1820,10 @@ private:
                 char msg[384];
                 std::snprintf(
                     msg, sizeof(msg),
-                    "[pico_linux] Present first frame: tl=%ux%u(fmt=%d) tr=%ux%u render=%ux%u eye=%ux%u aadt=%d(large=%d) nvenc=%d(codec=%u,%ukbps) blit=%d raw_gazeL=[%.3f,%.3f] raw_gazeR=[%.3f,%.3f]\n",
+                    "[pico_linux] Present first frame: tl=%ux%u(fmt=%d) tr=%ux%u render=%ux%u eye=%ux%u aadt=%d(large=%d) plain=%d nvenc=%d(codec=%u,%ukbps) blit=%d raw_gazeL=[%.3f,%.3f] raw_gazeR=[%.3f,%.3f]\n",
                     tl->width, tl->height, static_cast<int>(tl->format),
                     tr->width, tr->height, render_w, render_h, eye_w, eye_h,
-                    use_aadt ? 1 : 0, aadt_large ? 1 : 0,
+                    use_aadt ? 1 : 0, aadt_large ? 1 : 0, plain_copy ? 1 : 0,
                     use_nvenc ? 1 : 0, cur_enc_codec, cur_enc_bitrate_kbps, use_blit ? 1 : 0,
                     cur_meta_l.gaze[0], cur_meta_l.gaze[1], cur_meta_r.gaze[0], cur_meta_r.gaze[1]);
                 log->Log(msg);
@@ -1884,6 +1919,7 @@ private:
             pc_l.gaze[1] = used_gaze_l[1];
             pc_l.large_size = aadt_large ? 1 : 0;
             pc_l.decode_srgb = needs_srgb_decode(tl->format);
+            pc_l.plain_copy = plain_copy ? 1 : 0;
             pfn_cmd_push_const_(cmd_buf_, aadt_pipe_layout_, VK_SHADER_STAGE_FRAGMENT_BIT,
                                 0, sizeof(pc_l), &pc_l);
             pfn_cmd_draw_(cmd_buf_, 3, 1, 0, 0);
@@ -1906,6 +1942,7 @@ private:
             pc_r.gaze[1] = used_gaze_r[1];
             pc_r.large_size = aadt_large ? 1 : 0;
             pc_r.decode_srgb = needs_srgb_decode(tr->format);
+            pc_r.plain_copy = plain_copy ? 1 : 0;
             pfn_cmd_push_const_(cmd_buf_, aadt_pipe_layout_, VK_SHADER_STAGE_FRAGMENT_BIT,
                                 0, sizeof(pc_r), &pc_r);
             pfn_cmd_draw_(cmd_buf_, 3, 1, 0, 0);
@@ -2214,20 +2251,37 @@ private:
             }
         }
 
-        // Capture adapter LUID & UUID so vrcompositor & CUDA match our exact physical GPU
+        // Capture adapter LUID & UUID so vrcompositor & CUDA pick our exact physical GPU.
+        //
+        // Vulkan on Linux always reports deviceLUIDValid == VK_FALSE and leaves deviceLUID
+        // zeroed, yet SteamVR on Linux matches Prop_GraphicsAdapterLuid_Uint64 against the
+        // first 8 bytes of the Vulkan deviceUUID (this is exactly how Valve's vrlink driver
+        // logs "[HMDVulkan] VRSystem adapter LUID set to 0x..."). Without a LUID, vrcompositor
+        // starts on the first enumerated Vulkan device; on a hybrid Intel + NVIDIA laptop that
+        // is the Intel iGPU, which cannot import the dma-buf swapchain textures our NVIDIA
+        // device creates -> "Failed to start compositor:
+        // VRInitError_Compositor_CreateDriverDirectModeResolveTextures (475)".
         if (pfn_get_phys_props2_) {
+            VkPhysicalDeviceProperties dev_props{};
+            pfn_get_phys_props_(phys_, &dev_props);
+            std::snprintf(gpu_name_, sizeof(gpu_name_), "%s", dev_props.deviceName);
+
             VkPhysicalDeviceIDProperties id_props{};
             id_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
             VkPhysicalDeviceProperties2 props2{};
             props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
             props2.pNext = &id_props;
             pfn_get_phys_props2_(phys_, &props2);
+            std::memcpy(vk_uuid_, id_props.deviceUUID, 16);
+            has_uuid_ = true;
             if (id_props.deviceLUIDValid) {
                 std::memcpy(&adapter_luid_, id_props.deviceLUID, sizeof(adapter_luid_));
                 has_luid_ = true;
+            } else {
+                // Linux fallback: SteamVR's convention is the low 8 bytes of deviceUUID.
+                std::memcpy(&adapter_luid_, id_props.deviceUUID, sizeof(adapter_luid_));
+                has_luid_ = true;
             }
-            std::memcpy(vk_uuid_, id_props.deviceUUID, 16);
-            has_uuid_ = true;
         }
 
         pfn_get_mem_props_(phys_, &mem_props_);
@@ -3285,6 +3339,7 @@ private:
     uint64_t adapter_luid_ = 0;
     bool has_uuid_ = false;
     uint8_t vk_uuid_[16]{};
+    char gpu_name_[256]{};
 
     VkImage resolve_img_ = VK_NULL_HANDLE;
     VkDeviceMemory resolve_mem_ = VK_NULL_HANDLE;
@@ -3369,6 +3424,7 @@ private:
     uint32_t enc_bitrate_kbps_ = 75000;
     uint32_t enc_fps_ = 90;
     uint32_t enc_force_idr_seq_ = 0;
+    uint32_t enc_plain_copy_ = 0;  // guarded by dp_meta_mu_
     float cur_pose_rot_[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     float cur_pose_pos_[3] = {0.0f, 1.6f, 0.0f};
     int64_t cur_pose_ts_ns_ = 0;
@@ -3487,8 +3543,9 @@ public:
             bool has_dbg_luid = direct_vk_.HasAdapterLuid(&dbg_luid);
             char msg[256];
             std::snprintf(msg, sizeof(msg),
-                          "[pico_linux] Activate: direct_mode_enabled=%d has_luid=%d luid=0x%llx\n",
-                          direct_mode_enabled_ ? 1 : 0, has_dbg_luid ? 1 : 0,
+                          "[pico_linux] Activate: direct_mode_enabled=%d gpu='%s' has_luid=%d luid=0x%llx\n",
+                          direct_mode_enabled_ ? 1 : 0, direct_vk_.GpuName(),
+                          has_dbg_luid ? 1 : 0,
                           static_cast<unsigned long long>(dbg_luid));
             log->Log(msg);
         }
@@ -3628,7 +3685,8 @@ public:
                 pkt.enc_force_idr_seq,
                 pkt.hmd_rot,
                 pkt.hmd_pos,
-                pkt.timestamp_ns);
+                pkt.timestamp_ns,
+                pkt.enc_plain_copy);
         }
         if (ipd_changed) {
             vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_UserIpdMeters_Float, new_ipd);
