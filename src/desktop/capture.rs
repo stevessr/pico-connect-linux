@@ -1,6 +1,7 @@
 //! Linux Desktop Screen Capture & Streaming pipeline.
 //!
 //! Captures the Linux desktop via:
+//! - Wayland screencopy (`wf-recorder` with DMA-BUF/VA-API, SHM/NVENC, or raw NUT → FFmpeg) for named niri outputs.
 //! - PipeWire/GStreamer (`gst-launch-1.0 pipewiresrc ! ...`) for Wayland virtual displays
 //!   (by PipeWire `node_id`) or when `--capture pipewire` / `PICO_PW_NODE` is selected,
 //!   piped through the unified FFmpeg hardware/software encoder (`NVENC` / `VA-API` / Software,
@@ -85,11 +86,223 @@ fn package_desktop_au(package_type: PackageType, frame_index: u32, au: Bytes) ->
     }
 }
 
+/// niri provides zwlr_screencopy directly. Other Wayland desktops keep their
+/// portal default. An explicit PipeWire node also takes precedence in Auto.
+fn prefer_screencopy() -> bool {
+    super::niri::active()
+        && std::env::var_os("PICO_PW_NODE").is_none()
+        && std::env::var_os("PATH").is_some_and(|paths| {
+            use std::os::unix::fs::PermissionsExt;
+            std::env::split_paths(&paths).any(|dir| {
+                dir.join("wf-recorder")
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            })
+        })
+}
+
+pub(crate) fn needs_physical_portal(source: CaptureSource) -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && (source == CaptureSource::PipeWire
+            || (source == CaptureSource::Auto && !prefer_screencopy()))
+}
+
+// wf-recorder hardcodes /tmp/wf-recorder-shared-* for its mmap buffers.
+// With a disk-backed /tmp, compositor writes to those mappings can block even
+// the physical pointer on writeback. Isolate only the recorder's /tmp.
+fn screencopy_command() -> Command {
+    use std::sync::OnceLock;
+    static PRIVATE_TMP: OnceLock<bool> = OnceLock::new();
+    let private = *PRIVATE_TMP.get_or_init(|| {
+        let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: statfs initializes fs on success; the pathname is NUL terminated.
+        if unsafe { libc::statfs(c"/tmp".as_ptr(), fs.as_mut_ptr()) } == 0
+            && unsafe { fs.assume_init() }.f_type == libc::TMPFS_MAGIC
+        {
+            return false;
+        }
+        let ok = std::process::Command::new("bwrap")
+            .args([
+                "--bind", "/", "/", "--dev-bind", "/dev", "/dev", "--tmpfs", "/tmp", "--", "true",
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            warn!("disk-backed /tmp: install bubblewrap or mount /tmp on tmpfs to avoid screencopy writeback stalls; continuing without private /tmp");
+        }
+        ok
+    });
+    if private {
+        let mut cmd = Command::new("bwrap");
+        cmd.args([
+            "--die-with-parent",
+            "--bind",
+            "/",
+            "/",
+            "--dev-bind",
+            "/dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--",
+            "wf-recorder",
+        ]);
+        cmd
+    } else {
+        Command::new("wf-recorder")
+    }
+}
+
+// wf-recorder applies the output transform *after* our filters. Downsample before
+// rotating and feed NVENC here instead of piping full-size raw frames to ffmpeg.
+fn direct_nvenc_args(cfg: &VideoEncoderConfig, output: &str, swap: bool) -> Vec<String> {
+    let (w, h) = if swap {
+        (cfg.height, cfg.width)
+    } else {
+        (cfg.width, cfg.height)
+    };
+    let (codec, mux) = if cfg.codec == VideoCodecType::KH265 {
+        ("hevc_nvenc", "hevc")
+    } else {
+        ("h264_nvenc", "h264")
+    };
+    let rate = cfg.bitrate_kbps.max(500);
+    let mut args: Vec<String> = [
+        "-o",
+        output,
+        "--no-dmabuf",
+        "-D",
+        "-r",
+        &cfg.fps.to_string(),
+        "-F",
+        &format!("fps={},scale={w}:{h}:flags=fast_bilinear", cfg.fps),
+        "-x",
+        "nv12",
+        "-c",
+        codec,
+        "-b",
+        "0",
+        "-m",
+        mux,
+        "-f",
+        "pipe:1",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    for opt in [
+        "preset=p1".into(),
+        "tune=ull".into(),
+        "zerolatency=1".into(),
+        "delay=0".into(),
+        "rc-lookahead=0".into(),
+        "rc=cbr".into(),
+        format!("b={rate}k"),
+        format!("maxrate={rate}k"),
+        format!("bufsize={}k", rate.div_ceil(4)),
+        format!("g={}", (cfg.fps / 2).max(15)),
+    ] {
+        args.extend(["-p".into(), opt]);
+    }
+    args
+}
+
+// Rotation is applied after scaling, matching wf-recorder's SHM path. Specifying
+// transpose_vaapi explicitly also prevents wf-recorder appending a CPU transpose.
+#[derive(Clone, Copy, Debug)]
+struct OutputTransform {
+    swap: bool,
+    filters: &'static str,
+}
+
+impl OutputTransform {
+    fn parse(name: &str) -> Option<Self> {
+        let (swap, filters) = match name {
+            "Normal" => (false, ""),
+            "90" => (true, ",transpose_vaapi=dir=clock"),
+            "180" => (false, ",transpose_vaapi=dir=reversal"),
+            "270" => (true, ",transpose_vaapi=dir=cclock"),
+            "Flipped" => (false, ",transpose_vaapi=dir=hflip"),
+            "Flipped90" => (true, ",transpose_vaapi=dir=clock,transpose_vaapi=dir=hflip"),
+            "Flipped180" => (false, ",transpose_vaapi=dir=vflip"),
+            "Flipped270" => (true, ",transpose_vaapi=dir=cclock,transpose_vaapi=dir=hflip"),
+            _ => return None,
+        };
+        Some(Self { swap, filters })
+    }
+}
+
+fn vaapi_prefer_low_power() -> bool {
+    if let Ok(v) = std::env::var("PICO_VAAPI_LOW_POWER") {
+        return v != "0";
+    }
+    std::fs::read_to_string("/sys/class/drm/renderD128/device/vendor")
+        .map(|s| s.trim().eq_ignore_ascii_case("0x8086"))
+        .unwrap_or(false)
+}
+
+fn dmabuf_args(
+    cfg: &VideoEncoderConfig,
+    output: &str,
+    transform: OutputTransform,
+    low_power: bool,
+) -> Vec<String> {
+    // No hwupload/hwdownload: the VAAPI-only filter must accept a hardware frame
+    // or fail. Let wf-recorder select the compositor's DRM device on hybrid GPUs.
+    // Place scale_vaapi before wf-recorder's implicit trailing fps=<fps> filter
+    // so downscaling happens before rate pacing without stalling 3-display VDENC.
+    let (w, h) = if transform.swap {
+        (cfg.height, cfg.width)
+    } else {
+        (cfg.width, cfg.height)
+    };
+    let (enc, mux) = if cfg.codec == VideoCodecType::KH265 {
+        ("hevc_vaapi", "hevc")
+    } else {
+        ("h264_vaapi", "h264")
+    };
+    let rate = cfg.bitrate_kbps.max(500);
+    let gop = (cfg.fps / 2).max(15);
+    let filter = format!("scale_vaapi=w={w}:h={h}:format=nv12:mode=fast{}", transform.filters);
+    let mut args: Vec<String> = [
+        "-o",
+        output,
+        "-D",
+        "-r",
+        &cfg.fps.to_string(),
+        "-F",
+        &filter,
+        "-c",
+        enc,
+        "-b",
+        "0",
+        "-p",
+        "async_depth=1",
+        "-p",
+        &format!("g={gop}"),
+        "-p",
+        &format!("b={rate}k"),
+        "-p",
+        &format!("maxrate={rate}k"),
+        "-p",
+        &format!("bufsize={}k", rate.div_ceil(4)),
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    if low_power {
+        args.extend(["-p".into(), "low_power=1".into()]);
+    }
+    args.extend(["-m".into(), mux.into(), "-f".into(), "pipe:1".into()]);
+    args
+}
+
 /// Spawn a desktop video streaming task sending frames on `video_channel` (updated dynamically
 /// when the HMD returns its remote RX channel in `SetStreamingSessionParamResponse`).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_desktop_video_streamer(
     display_id: String,
+    physical_output: Option<String>,
     video_channel: Arc<AtomicU8>,
     package_type: PackageType,
     capture_source: CaptureSource,
@@ -106,6 +319,10 @@ pub fn spawn_desktop_video_streamer(
 
     tokio::spawn(async move {
         let resolved_capture = match capture_source {
+            CaptureSource::Auto if physical_output.is_some() && prefer_screencopy() => {
+                CaptureSource::Screencopy
+            }
+            CaptureSource::Screencopy if physical_output.is_none() => CaptureSource::PipeWire,
             CaptureSource::Auto => {
                 // On Wayland (e.g. KDE Plasma 6), WAYLAND_DISPLAY is set even when XWayland
                 // also sets DISPLAY=:0; always prefer PipeWire ScreenCast over X11 on Wayland!
@@ -180,15 +397,108 @@ pub fn spawn_desktop_video_streamer(
         let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
         let scale_filter = format!("scale={}:{}", cfg.width, cfg.height);
 
+        let mut transform = None;
+        if effective_capture == CaptureSource::Screencopy
+            && cfg.backend != EncoderBackend::Software
+            && !cfg.bit_depth_10
+            && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
+        {
+            let output = physical_output.clone().unwrap();
+            transform = tokio::task::spawn_blocking(move || {
+                OutputTransform::parse(super::niri::Layout::query().ok()?.output_transform(&output)?)
+            })
+            .await
+            .ok()
+            .flatten();
+        }
+
+        let mut dma = transform
+            .filter(|_| matches!(cfg.backend, EncoderBackend::Auto | EncoderBackend::Vaapi));
+        let mut nvenc = transform.filter(|_| backend == EncoderBackend::Nvenc);
+        let mut vaapi_low_power = vaapi_prefer_low_power();
+
         'encoder_loop: while !*stop_rx.borrow() {
-            let (enc_name, pre_input, post_input) =
+            let direct = dma.is_some() || nvenc.is_some();
+            let (mut enc_name, pre_input, post_input) =
                 build_ffmpeg_encoder_args(&cfg, backend, Some(&scale_filter));
             let size_arg = format!("{}x{}", cfg.width, cfg.height);
             let fps_arg = cfg.fps.to_string();
 
             let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
             args.extend(pre_input);
+            // Keep the producer in this iteration's scope: stream stop, IDR
+            // restarts and encoder fallback must also close the Wayland client.
+            let mut producer = None;
+            let mut stdin = Stdio::null();
+            let mut program = "ffmpeg";
             match effective_capture {
+                CaptureSource::Screencopy if dma.is_some() => {
+                    program = "wf-recorder";
+                    args = dmabuf_args(
+                        &cfg,
+                        physical_output.as_deref().unwrap(),
+                        dma.unwrap(),
+                        vaapi_low_power,
+                    );
+                    enc_name = if cfg.codec == VideoCodecType::KH265 {
+                        "hevc_vaapi"
+                    } else {
+                        "h264_vaapi"
+                    };
+                }
+                CaptureSource::Screencopy if nvenc.is_some() => {
+                    program = "wf-recorder";
+                    args = direct_nvenc_args(
+                        &cfg,
+                        physical_output.as_deref().unwrap(),
+                        nvenc.unwrap().swap,
+                    );
+                }
+                CaptureSource::Screencopy => {
+                    let output = physical_output.as_deref().expect("physical screencopy output");
+                    // wf-recorder handles wl_output transforms and shm stride. NUT
+                    // preserves frame dimensions/pixel format without a lossy encode.
+                    let proc = screencopy_command()
+                        .args([
+                            "-o", output, "--no-dmabuf", "-D", "-r", &fps_arg, "-c", "rawvideo",
+                            "-x", "yuv420p", "-m", "nut", "-f", "pipe:1",
+                        ])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .kill_on_drop(true)
+                        .spawn();
+                    let mut proc = match proc {
+                        Ok(proc) => proc,
+                        Err(e) => {
+                            warn!(%output, %e, "could not start wf-recorder");
+                            return;
+                        }
+                    };
+                    if let Some(stderr) = proc.stderr.take() {
+                        spawn_stderr_drain(stderr, "screencopy");
+                    }
+                    let Some(fd) = proc.stdout.take().and_then(|s| s.into_owned_fd().ok()) else {
+                        warn!(%output, "could not open screencopy frame pipe");
+                        return;
+                    };
+                    stdin = Stdio::from(fd);
+                    producer = Some(proc);
+                    args.extend([
+                        "-fflags".into(),
+                        "+nobuffer".into(),
+                        "-flags".into(),
+                        "low_delay".into(),
+                        "-f".into(),
+                        "nut".into(),
+                        "-analyzeduration".into(),
+                        "0".into(),
+                        "-probesize".into(),
+                        "32".into(),
+                        "-i".into(),
+                        "pipe:0".into(),
+                    ]);
+                }
                 CaptureSource::X11 => {
                     let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
                     args.extend([
@@ -206,12 +516,21 @@ pub fn spawn_desktop_video_streamer(
                     ]);
                 }
             }
-            args.extend(post_input);
+            if !direct && effective_capture == CaptureSource::Screencopy {
+                // NUT timestamps may have a much finer timebase than the
+                // requested rate. Do not let FFmpeg duplicate frames at 1 kHz.
+                args.extend(["-r".into(), cfg.fps.to_string()]);
+            }
+            if !direct {
+                args.extend(post_input);
+            }
 
             info!(
                 display = %display_id,
                 channel = video_channel.load(Ordering::Relaxed),
                 capture = ?effective_capture,
+                program,
+                dmabuf_requested = dma.is_some(),
                 encoder = enc_name,
                 width = cfg.width,
                 height = cfg.height,
@@ -220,8 +539,14 @@ pub fn spawn_desktop_video_streamer(
                 "starting desktop video stream"
             );
 
-            let mut child = match Command::new("ffmpeg")
+            let mut command = if direct {
+                screencopy_command()
+            } else {
+                Command::new(program)
+            };
+            let mut child = match command
                 .args(&args)
+                .stdin(stdin)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true)
@@ -229,6 +554,10 @@ pub fn spawn_desktop_video_streamer(
             {
                 Ok(c) => c,
                 Err(e) => {
+                    if dma.take().is_some() || nvenc.take().is_some() {
+                        warn!(%e, "direct screencopy unavailable; trying next capture path");
+                        continue;
+                    }
                     if backend != EncoderBackend::Software {
                         warn!(
                             display = %display_id,
@@ -253,7 +582,16 @@ pub fn spawn_desktop_video_streamer(
 
             let mut stdout = child.stdout.take().unwrap();
             if let Some(stderr) = child.stderr.take() {
-                spawn_stderr_drain(stderr, "desktop-ffmpeg");
+                spawn_stderr_drain(
+                    stderr,
+                    if dma.is_some() {
+                        "screencopy-dmabuf"
+                    } else if direct {
+                        "screencopy-nvenc"
+                    } else {
+                        "desktop-ffmpeg"
+                    },
+                );
             }
 
             let mut splitter = VideoFrameSplitter::new(cfg.codec);
@@ -261,8 +599,14 @@ pub fn spawn_desktop_video_streamer(
             let mut frames_this_run: u64 = 0;
             let mut restart_for_keyframe = false;
 
+            let startup = tokio::time::sleep(Duration::from_secs(5));
+            tokio::pin!(startup);
             loop {
                 tokio::select! {
+                    _ = &mut startup, if dma.is_some() && frames_this_run == 0 => {
+                        warn!(%display_id, "DMA-BUF capture timed out before first access unit");
+                        break;
+                    }
                     res = stop_rx.changed() => {
                         if res.is_err() || *stop_rx.borrow() {
                             info!(
@@ -275,7 +619,9 @@ pub fn spawn_desktop_video_streamer(
                         }
                     }
                     Some(()) = keyframe_rx.recv() => {
-                        if last_kf_restart.elapsed() >= Duration::from_millis(250) {
+                        // Direct stream emits an IDR every <=0.5s. Restarting the
+                        // capture client would take longer and interrupt every pending frame.
+                        if !direct && last_kf_restart.elapsed() >= Duration::from_millis(250) {
                             last_kf_restart = Instant::now();
                             debug!(display = %display_id, "keyframe requested by HMD -> restarting desktop encoder for immediate IDR");
                             restart_for_keyframe = true;
@@ -308,7 +654,17 @@ pub fn spawn_desktop_video_streamer(
 
             let _ = child.kill().await;
 
+            drop(producer);
             if restart_for_keyframe {
+                continue;
+            }
+            if frames_this_run == 0 && dma.is_some() && vaapi_low_power {
+                warn!(%display_id, "DMA-BUF low_power=1 produced 0 frames; retrying standard VA-API");
+                vaapi_low_power = false;
+                continue;
+            }
+            if dma.take().is_some() || nvenc.take().is_some() {
+                warn!(%display_id, frames_this_run, "direct screencopy stopped; trying next capture path");
                 continue;
             }
             if frames_this_run == 0 && backend != EncoderBackend::Software {
@@ -817,5 +1173,51 @@ async fn run_gstreamer_pipewire_capture(
             continue;
         }
         break;
+    }
+}
+
+#[cfg(test)]
+mod direct_screencopy_tests {
+    use super::*;
+
+    #[test]
+    fn dmabuf_pipeline_uses_only_gpu_filters_and_the_compositors_device() {
+        let cfg = VideoEncoderConfig {
+            width: 900,
+            height: 1440,
+            ..Default::default()
+        };
+        for (name, size, rotate) in [
+            ("Normal", "900:h=1440", ""),
+            ("90", "1440:h=900", ",transpose_vaapi=dir=clock"),
+            ("180", "900:h=1440", ",transpose_vaapi=dir=reversal"),
+        ] {
+            let args = dmabuf_args(&cfg, "DP-1", OutputTransform::parse(name).unwrap(), true);
+            assert!(args.contains(&format!("scale_vaapi=w={size}:format=nv12:mode=fast{rotate}")));
+            assert!(args.contains(&"h264_vaapi".into()));
+            assert!(args.windows(2).any(|p| p == ["-p", "low_power=1"]));
+            assert!(args.windows(2).any(|p| p == ["-p", "g=30"]));
+            assert!(!args.iter().any(|s| matches!(s.as_str(), "-d" | "--no-dmabuf")
+                || s.contains("hwupload") || s.contains("hwdownload")));
+        }
+        assert!(OutputTransform::parse("unknown").is_none());
+    }
+
+    #[test]
+    fn nvenc_scales_before_rotation_and_bounds_keyframe_wait() {
+        let cfg = VideoEncoderConfig {
+            width: 900,
+            height: 1440,
+            fps: 30,
+            codec: VideoCodecType::KH265,
+            ..Default::default()
+        };
+        for (swap, size) in [(true, "1440:900"), (false, "900:1440")] {
+            let args = direct_nvenc_args(&cfg, "DP-1", swap);
+            assert!(args.contains(&format!("fps=30,scale={size}:flags=fast_bilinear")));
+            for opt in ["g=15", "delay=0", "rc-lookahead=0"] {
+                assert!(args.windows(2).any(|p| p == ["-p", opt]));
+            }
+        }
     }
 }

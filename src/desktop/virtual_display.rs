@@ -21,7 +21,7 @@ use ashpd::desktop::{CreateSessionOptions, PersistMode, Session};
 use tokio::sync::{Mutex, Notify};
 use tracing::{info, warn};
 
-use crate::desktop::display::detect_kscreen_logical_rects;
+use crate::desktop::display::detect_logical_rects;
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, DisplayType, Resolution};
 
 /// Pixel margins to crop from a combined workspace PipeWire stream (GStreamer `videocrop`).
@@ -65,8 +65,8 @@ struct PhysicalPortalState {
     session: Session<Screencast>,
     /// Mapped `display_id` -> `(PipeWire node_id, optional workspace crop, native/cropped size)`.
     nodes: HashMap<String, (u32, Option<PipeWireCrop>, Option<(u32, u32)>)>,
-    /// Ordered fallback list of all granted PipeWire `node_id`s.
-    all_nodes: Vec<u32>,
+    /// Legacy fallback for compositors without per-monitor mapping; never use on niri.
+    fallback_node: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -208,7 +208,6 @@ impl VirtualDisplayManager {
             Ok(state) => {
                 info!(
                     mapped = ?state.nodes,
-                    total = state.all_nodes.len(),
                     "Wayland ScreenCast portal physical monitor capture active"
                 );
                 let mut guard = self.physical.lock().await;
@@ -268,20 +267,26 @@ impl VirtualDisplayManager {
             .iter()
             .filter(|d| d.display_type != DisplayType::KDisplayTypePicoVirtual as i32)
             .collect();
-        let logical_rects = tokio::task::spawn_blocking(detect_kscreen_logical_rects)
+        let logical_rects = tokio::task::spawn_blocking(detect_logical_rects)
             .await
             .unwrap_or_default();
 
         let mut nodes: HashMap<String, (u32, Option<PipeWireCrop>, Option<(u32, u32)>)> =
             HashMap::new();
-        let mut all_nodes = Vec::new();
+        let mut first_node = None;
         let mut used_display_ids = std::collections::HashSet::new();
 
         // Check whether KDE granted a single combined workspace stream covering all physical monitors
         // (e.g. `pos=None, size=Some((3000, 1920))`). If so, automatically compute per-monitor
         // `videocrop` rectangles so each display renders ONLY its own monitor with zero squishing!
         let mut mapped_via_workspace_crop = false;
-        if streams.len() == 1 && logical_rects.len() > 1 {
+        let niri = super::niri::active();
+        let cast_outputs = if niri {
+            tokio::task::spawn_blocking(super::niri::cast_outputs).await.unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+        if !niri && streams.len() == 1 && logical_rects.len() > 1 {
             let s = &streams[0];
             if s.position().is_none() {
                 if let Some((sw, sh)) = s.size() {
@@ -304,7 +309,7 @@ impl VirtualDisplayManager {
                         let sy = sh as f64 / bbox_h as f64;
                         if (sx - sy).abs() / sx.max(sy) < 0.15 {
                             let nid = s.pipe_wire_node_id();
-                            all_nodes.push(nid);
+                            first_node.get_or_insert(nid);
                             info!(
                                 pw_node = nid,
                                 stream_w = sw,
@@ -370,7 +375,7 @@ impl VirtualDisplayManager {
         if !mapped_via_workspace_crop {
             for s in streams {
                 let nid = s.pipe_wire_node_id();
-                all_nodes.push(nid);
+                first_node.get_or_insert(nid);
                 let pos = s.position();
                 let size = s.size();
                 info!(
@@ -382,7 +387,16 @@ impl VirtualDisplayManager {
 
                 // Match to DisplayInfo by exact logical (x, y) from kscreen-doctor first,
                 // falling back to DisplayInfo origin or orientation if pos is None.
-                let best = if let Some((px, py)) = pos {
+                let best = if niri {
+                    // Portal size is logical, not necessarily the encoded frame size.
+                    // Do not guess between two monitors of the same size/orientation.
+                    let name = cast_outputs.get(&nid);
+                    physical_displays.iter().copied().find(|d| {
+                        if let Some(name) = name { return &d.display_name == name; }
+                        physical_displays.len() == 1 || logical_rects.get(&d.display_name)
+                            .is_some_and(|r| Some((r.x, r.y)) == pos)
+                    })
+                } else if let Some((px, py)) = pos {
                     physical_displays
                         .iter()
                         .filter(|d| !used_display_ids.contains(&d.display_id))
@@ -428,16 +442,25 @@ impl VirtualDisplayManager {
                             None
                         }
                     });
+                    let cap_sz = if niri {
+                        d.current_resolution.as_ref().map(|r| (r.width as u32 & !1, r.height as u32 & !1))
+                    } else { cap_sz };
                     nodes.insert(d.display_id.clone(), (nid, None, cap_sz));
+                } else if niri {
+                    warn!(nid, ?pos, "could not identify the granted niri monitor");
                 }
             }
         }
 
+        if nodes.is_empty() && niri {
+            let _ = session.close().await;
+            anyhow::bail!("no granted niri monitor could be mapped; check niri msg --json casts");
+        }
         Ok(PhysicalPortalState {
             proxy,
             session,
             nodes,
-            all_nodes,
+            fallback_node: if niri { None } else { first_node },
         })
     }
 
@@ -532,7 +555,7 @@ impl VirtualDisplayManager {
             if let Some(&(nid, _, _)) = phys.nodes.get(display_id) {
                 return Some(nid);
             }
-            if let Some(&nid) = phys.all_nodes.first() {
+            if let Some(nid) = phys.fallback_node {
                 return Some(nid);
             }
         }
@@ -592,7 +615,7 @@ impl VirtualDisplayManager {
                     .nodes
                     .get(display_id)
                     .copied()
-                    .or_else(|| phys.all_nodes.first().copied().map(|n| (n, None, None)))?;
+                    .or_else(|| phys.fallback_node.map(|n| (n, None, None)))?;
                 let pw_fd = phys
                     .proxy
                     .open_pipe_wire_remote(&phys.session, OpenPipeWireRemoteOptions::default())

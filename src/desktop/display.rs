@@ -1,12 +1,6 @@
-//! Linux display enumeration & OS layout synchronization (`kscreen-doctor` / `xrandr` / DRM).
-//!
-//! Priority order for reading real desktop monitor positions & modes:
-//! 1. `kscreen-doctor -j` (KDE Plasma 6 Wayland — exact output names, pos, size, scale, Hz)
-//! 2. `xrandr --current` (X11)
-//! 3. `/sys/class/drm` connectors (headless / fallback)
-//!
-//! Also provides `apply_os_display_layout` to synchronize HMD/GUI layout changes back to
-//! the Linux desktop compositor (`kscreen-doctor` on KDE Wayland, `xrandr` on X11).
+//! Linux monitor detection and layout synchronization. In a niri session use
+//! compositor IPC rather than querying the Xwayland desktop. Other sessions
+//! retain the KScreen, XRandR and DRM detection order.
 
 use std::collections::HashMap;
 use std::fs;
@@ -94,7 +88,24 @@ pub fn detect_kscreen_logical_rects() -> HashMap<String, LogicalMonitorRect> {
     rects
 }
 
+/// Compositor-native coordinates for portal stream and input mapping.
+pub fn detect_logical_rects() -> HashMap<String, LogicalMonitorRect> {
+    if super::niri::active() {
+        return super::niri::Layout::query().map(|layout| layout.rects()).unwrap_or_default();
+    }
+    detect_kscreen_logical_rects()
+}
+
 pub fn detect_displays() -> Vec<DisplayInfo> {
+    if super::niri::active() {
+        return match super::niri::Layout::query() {
+            Ok(layout) => layout.displays(),
+            Err(e) => {
+                tracing::warn!("niri display detection failed: {e:#}; falling back to DRM");
+                detect_via_drm().unwrap_or_default()
+            }
+        };
+    }
     if let Some(displays) = detect_via_kscreen() {
         if !displays.is_empty() {
             return displays;
@@ -122,6 +133,10 @@ pub fn apply_os_display_layout(displays: &[DisplayInfo]) -> Result<String> {
         .collect();
     if physical.is_empty() {
         return Ok("No physical displays available to apply layout".to_string());
+    }
+
+    if super::niri::active() {
+        return super::niri::Layout::query()?.apply(&physical);
     }
 
     // Try KDE Plasma 6 `kscreen-doctor` first
@@ -366,7 +381,7 @@ fn default_display() -> DisplayInfo {
     }
 }
 
-fn standard_resolutions(cur_w: f32, cur_h: f32) -> Vec<Resolution> {
+pub(super) fn standard_resolutions(cur_w: f32, cur_h: f32) -> Vec<Resolution> {
     let mut res = vec![
         Resolution {
             width: cur_w,

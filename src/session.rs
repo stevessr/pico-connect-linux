@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::desktop::capture::spawn_desktop_video_streamer;
 use crate::desktop::display::{
-    apply_os_display_layout, detect_displays, detect_kscreen_logical_rects,
+    apply_os_display_layout, detect_displays, detect_logical_rects,
 };
 use crate::desktop::input::VirtualInputDevice;
 use crate::desktop::virtual_display::VirtualDisplayManager;
@@ -561,6 +561,8 @@ impl PeerSession {
             .as_ref()
             .and_then(|s| s.read().ok().map(|g| g.displays.clone()))
             .unwrap_or_default();
+        let mut input = VirtualInputDevice::try_open();
+        input.set_layout(&initial_displays);
         Self {
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             cfg,
@@ -576,7 +578,7 @@ impl PeerSession {
             pch_activated_at: None,
             pch_left_pc_window: false,
             stop_rx,
-            input: VirtualInputDevice::try_open(),
+            input,
             next_req_id: AtomicU32::new(1),
             next_channel: 1,
             local_switch_channel: None,
@@ -639,7 +641,8 @@ impl PeerSession {
         self
     }
 
-    fn sync_displays_to_runtime(&self) {
+    fn sync_displays_to_runtime(&mut self) {
+        self.input.set_layout(&self.displays);
         if let Some(st) = &self.status {
             if let Ok(mut guard) = st.write() {
                 guard.displays = self.displays.clone();
@@ -957,6 +960,7 @@ impl PeerSession {
     }
 
     fn release_pch_on_disconnect(&mut self) {
+        self.input.release_buttons();
         if self.pch_requested_by_pc {
             self.pch_requested_by_pc = false;
             self.pch_activated_at = None;
@@ -1001,7 +1005,7 @@ impl PeerSession {
             .iter()
             .find(|d| d.display_id == display_id)
             .and_then(|d| {
-                let rects = detect_kscreen_logical_rects();
+                let rects = detect_logical_rects();
                 rects.get(&d.display_name).map(|lr| {
                     let raw_x = lr.x as f64 + (norm_x.clamp(0.0, 1.0) as f64) * (lr.width as f64);
                     let raw_y = lr.y as f64 + (norm_y.clamp(0.0, 1.0) as f64) * (lr.height as f64);
@@ -1082,6 +1086,9 @@ impl PeerSession {
                 if !self.app_connected {
                     return Ok(());
                 }
+                if active {
+                    self.input.release_buttons();
+                }
                 self.pch_requested_by_pc = active;
                 self.pch_activated_at = if active { Some(Instant::now()) } else { None };
                 self.pch_left_pc_window = false;
@@ -1116,6 +1123,9 @@ impl PeerSession {
                 if !self.app_connected {
                     return Ok(());
                 }
+                if active {
+                    self.input.release_buttons();
+                }
                 self.pch_requested_by_pc = active;
                 self.pch_activated_at = if active { Some(Instant::now()) } else { None };
                 self.pch_left_pc_window = false;
@@ -1141,7 +1151,6 @@ impl PeerSession {
             }
             TrackingControlCmd::UpdateDisplayLayout(displays) => {
                 self.displays = displays.clone();
-                self.sync_displays_to_runtime();
                 if self.cfg.sync_layout_to_os {
                     let displays_for_os = displays.clone();
                     match tokio::task::spawn_blocking(move || {
@@ -1154,6 +1163,7 @@ impl PeerSession {
                         Err(e) => warn!("apply_os_display_layout task panicked: {e}"),
                     }
                 }
+                self.sync_displays_to_runtime();
                 let ev = UpdateDisplayLayoutEvent {
                     display_info: displays.clone(),
                 };
@@ -2628,7 +2638,6 @@ impl PeerSession {
                             d.origin_y = wl.origin_y;
                         }
                     }
-                    self.sync_displays_to_runtime();
                     if self.cfg.sync_layout_to_os {
                         let displays_for_os = self.displays.clone();
                         match tokio::task::spawn_blocking(move || {
@@ -2653,6 +2662,7 @@ impl PeerSession {
                         );
                     }
                     info!(count = ev.window_layouts.len(), "HMD updated display window layout");
+                    self.sync_displays_to_runtime();
                 }
             }
             event_types::PCH_ENABLE => {
@@ -2988,10 +2998,7 @@ impl PeerSession {
         // On Wayland, trigger physical monitor ScreenCast portal in the background if not already
         // pre-warmed at server startup. NEVER await the user's KDE dialog inside PeerSession::run(),
         // or KeepAliveReq replies will stall and the headset will drop the TCP link!
-        let use_wayland_portal = matches!(
-            self.cfg.capture_source,
-            CaptureSource::Auto | CaptureSource::PipeWire
-        ) && std::env::var("WAYLAND_DISPLAY").is_ok();
+        let use_wayland_portal = crate::desktop::capture::needs_physical_portal(self.cfg.capture_source);
         if use_wayland_portal {
             self.vdisp_mgr
                 .ensure_physical_monitors_bg(self.displays.clone());
@@ -3266,6 +3273,14 @@ impl PeerSession {
             let (d_stop_tx, d_stop_rx) = watch::channel(false);
             spawn_desktop_video_streamer(
                 pv.display_id.clone(),
+                self.displays
+                    .iter()
+                    .find(|d| {
+                        d.display_id == pv.display_id
+                            && d.display_type
+                                == crate::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePhysical as i32
+                    })
+                    .map(|d| d.display_name.clone()),
                 pv.tx_ch,
                 self.cfg.package_type,
                 self.cfg.capture_source,

@@ -4,6 +4,11 @@
 //! `MultipleTouchEvent`, `InputDeviceEvent`) into Linux kernel evdev events so pointer
 //! clicks, scrolling, and keyboard typing work on both Wayland (KDE Plasma) and X11!
 
+use super::{
+    display::LogicalMonitorRect,
+    pointer::{LayoutBounds, Pointer, point_with_bounds},
+};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -11,8 +16,8 @@ use std::os::fd::AsRawFd;
 use tracing::{debug, info, warn};
 
 use crate::proto::ps_rpc::pico_connect::{
-    InputDeviceEvent, InputDeviceType, MotionEvent, MultiMotionActionMasked, MultiMotionEvent,
-    MultipleTouchEvent, TouchEventType,
+    DisplayInfo, InputDeviceEvent, InputDeviceType, MotionEvent, MultiMotionActionMasked,
+    MultiMotionEvent, MultipleTouchEvent, TouchEventType,
 };
 
 // Linux evdev constants
@@ -86,23 +91,66 @@ struct InputEvent {
 
 pub struct VirtualInputDevice {
     file: Option<File>,
+    pointer: Option<Pointer>,
+    outputs: HashMap<String, String>,
+    rects: HashMap<String, LogicalMonitorRect>,
+    bounds: Option<LayoutBounds>,
+    passive_hover: bool,
 }
 
 impl VirtualInputDevice {
     pub fn try_open() -> Self {
-        match Self::create_uinput() {
-            Ok(f) => {
-                info!("created /dev/uinput virtual mouse & keyboard device");
-                Self { file: Some(f) }
-            }
-            Err(e) => {
-                warn!("uinput unavailable ({e}); desktop input events will be logged only (add user to `input` group or grant /dev/uinput access)");
-                Self { file: None }
-            }
+        let pointer = if super::niri::active() {
+            Pointer::open()
+                .map_err(|e| warn!("niri virtual pointer unavailable: {e}"))
+                .ok()
+        } else {
+            None
+        };
+        let file = Self::create_uinput(pointer.is_none())
+            .map_err(|e| warn!("uinput unavailable: {e}"))
+            .ok();
+        if pointer.is_some() {
+            info!("desktop mouse uses niri Wayland virtual pointer");
+        }
+        Self {
+            file,
+            pointer,
+            outputs: HashMap::new(),
+            rects: HashMap::new(),
+            bounds: None,
+            passive_hover: !super::niri::active()
+                || std::env::var("PICO_POINTER_HOVER").as_deref() == Ok("1"),
         }
     }
 
-    fn create_uinput() -> anyhow::Result<File> {
+    pub fn set_layout(&mut self, displays: &[DisplayInfo]) {
+        self.outputs = displays
+            .iter()
+            .map(|d| (d.display_id.clone(), d.display_name.clone()))
+            .collect();
+        self.rects = super::display::detect_logical_rects();
+        if self.rects.is_empty() && !super::niri::active() {
+            self.rects = displays
+                .iter()
+                .filter_map(|d| {
+                    let r = d.current_resolution.as_ref()?;
+                    Some((
+                        d.display_name.clone(),
+                        LogicalMonitorRect {
+                            x: d.origin_x.round() as i32,
+                            y: d.origin_y.round() as i32,
+                            width: r.width.round() as i32,
+                            height: r.height.round() as i32,
+                        },
+                    ))
+                })
+                .collect();
+        }
+        self.bounds = LayoutBounds::from_rects(&self.rects);
+    }
+
+    fn create_uinput(mouse: bool) -> anyhow::Result<File> {
         let file = OpenOptions::new().write(true).open("/dev/uinput")?;
         let fd = file.as_raw_fd();
 
@@ -116,42 +164,40 @@ impl VirtualInputDevice {
             };
 
             ioctl_u(UI_SET_EVBIT, EV_KEY as i32)?;
-            ioctl_u(UI_SET_EVBIT, EV_REL as i32)?;
-            ioctl_u(UI_SET_EVBIT, EV_ABS as i32)?;
             ioctl_u(UI_SET_EVBIT, EV_SYN as i32)?;
-
-            // Mouse buttons + full standard keyboard keys (1..=248)
-            ioctl_u(UI_SET_KEYBIT, BTN_LEFT as i32)?;
-            ioctl_u(UI_SET_KEYBIT, BTN_RIGHT as i32)?;
-            ioctl_u(UI_SET_KEYBIT, BTN_MIDDLE as i32)?;
             for key in 1..=248 {
                 let _ = ioctl_u(UI_SET_KEYBIT, key);
             }
+            if mouse {
+                ioctl_u(UI_SET_EVBIT, EV_REL as i32)?;
+                ioctl_u(UI_SET_EVBIT, EV_ABS as i32)?;
+                for code in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
+                    ioctl_u(UI_SET_KEYBIT, code as i32)?;
+                }
+                ioctl_u(UI_SET_RELBIT, REL_X as i32)?;
+                ioctl_u(UI_SET_RELBIT, REL_Y as i32)?;
+                ioctl_u(UI_SET_RELBIT, REL_WHEEL as i32)?;
 
-            ioctl_u(UI_SET_RELBIT, REL_X as i32)?;
-            ioctl_u(UI_SET_RELBIT, REL_Y as i32)?;
-            ioctl_u(UI_SET_RELBIT, REL_WHEEL as i32)?;
+                ioctl_u(UI_SET_ABSBIT, ABS_X as i32)?;
+                ioctl_u(UI_SET_ABSBIT, ABS_Y as i32)?;
 
-            ioctl_u(UI_SET_ABSBIT, ABS_X as i32)?;
-            ioctl_u(UI_SET_ABSBIT, ABS_Y as i32)?;
-
-            for code in [ABS_X, ABS_Y] {
-                let abs = UinputAbsSetup {
-                    code,
-                    absinfo: InputAbsinfo {
-                        value: 0,
-                        minimum: 0,
-                        maximum: ABS_MAX,
-                        fuzz: 0,
-                        flat: 0,
-                        resolution: 0,
-                    },
-                };
-                if libc::ioctl(fd, UI_ABS_SETUP, &abs as *const UinputAbsSetup) < 0 {
-                    return Err(std::io::Error::last_os_error().into());
+                for code in [ABS_X, ABS_Y] {
+                    let abs = UinputAbsSetup {
+                        code,
+                        absinfo: InputAbsinfo {
+                            value: 0,
+                            minimum: 0,
+                            maximum: ABS_MAX,
+                            fuzz: 0,
+                            flat: 0,
+                            resolution: 0,
+                        },
+                    };
+                    if libc::ioctl(fd, UI_ABS_SETUP, &abs as *const UinputAbsSetup) < 0 {
+                        return Err(std::io::Error::last_os_error().into());
+                    }
                 }
             }
-
             let mut name = [0u8; 80];
             let label = b"PICO Connect Virtual Input";
             name[..label.len()].copy_from_slice(label);
@@ -176,6 +222,27 @@ impl VirtualInputDevice {
     }
 
     fn emit(&mut self, type_: u16, code: u16, value: i32) {
+        if let Some(p) = self.pointer.as_mut() {
+            match (type_, code) {
+                (EV_KEY, BTN_LEFT | BTN_RIGHT | BTN_MIDDLE) => {
+                    p.button(code, value != 0);
+                    return;
+                }
+                (EV_REL, REL_WHEEL) => {
+                    p.scroll(value);
+                    return;
+                }
+                (EV_REL, REL_X) => {
+                    p.relative(value.into(), 0.);
+                    return;
+                }
+                (EV_REL, REL_Y) => {
+                    p.relative(0., value.into());
+                    return;
+                }
+                _ => {}
+            }
+        }
         let Some(ref mut f) = self.file else {
             return;
         };
@@ -196,14 +263,52 @@ impl VirtualInputDevice {
     }
 
     fn sync(&mut self) {
+        if let Some(p) = self.pointer.as_mut() {
+            p.frame();
+        }
         self.emit(EV_SYN, SYN_REPORT, 0);
     }
 
     fn move_abs_norm(&mut self, x_norm: f32, y_norm: f32) {
+        if !x_norm.is_finite() || !y_norm.is_finite() {
+            return;
+        }
+        if let Some(p) = self.pointer.as_mut() {
+            p.absolute(
+                (x_norm.clamp(0., 1.) * ABS_MAX as f32) as u32,
+                (y_norm.clamp(0., 1.) * ABS_MAX as f32) as u32,
+                ABS_MAX as u32 + 1,
+                ABS_MAX as u32 + 1,
+            );
+            return;
+        }
         let x = (x_norm.clamp(0.0, 1.0) * ABS_MAX as f32) as i32;
         let y = (y_norm.clamp(0.0, 1.0) * ABS_MAX as f32) as i32;
         self.emit(EV_ABS, ABS_X, x);
         self.emit(EV_ABS, ABS_Y, y);
+    }
+
+    fn aim(&mut self, id: &str, x: f32, y: f32) -> bool {
+        let Some((px, py, w, h)) = self
+            .outputs
+            .get(id)
+            .and_then(|o| point_with_bounds(&self.rects, self.bounds, o, x, y))
+        else {
+            return false;
+        };
+        if let Some(p) = self.pointer.as_mut() {
+            p.absolute(px, py, w, h);
+        } else {
+            self.move_abs_norm(px as f32 / w as f32, py as f32 / h as f32);
+        }
+        true
+    }
+
+    pub fn release_buttons(&mut self) {
+        for code in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
+            self.emit(EV_KEY, code, 0);
+        }
+        self.sync();
     }
 
     pub fn handle_motion(&mut self, ev: &MotionEvent) {
@@ -216,7 +321,19 @@ impl VirtualInputDevice {
             axis_value = ev.axis_value,
             "Desktop MotionEvent"
         );
-        self.move_abs_norm(ev.normalized_x, ev.normalized_y);
+        match ev.action_event {
+            3 => {
+                self.release_buttons();
+                return;
+            }
+            0 | 1 | 2 | 8 => {}
+            7 | 9 if self.passive_hover => {}
+            _ => return, // hover-exit/outside carries no actionable position
+        }
+        if !self.aim(&ev.display_id, ev.normalized_x, ev.normalized_y) && ev.action_event != 1 {
+            return;
+        }
+
         // Android MotionEvent action mapping: 0=DOWN, 1=UP, 2=MOVE, 7=HOVER_MOVE, 8=SCROLL
         match ev.action_event {
             0 => self.emit(EV_KEY, BTN_LEFT, 1),
@@ -232,8 +349,28 @@ impl VirtualInputDevice {
     }
 
     pub fn handle_multi_motion(&mut self, ev: &MultiMotionEvent) {
-        if let Some(p) = ev.pointers.first() {
-            self.move_abs_norm(p.x_norm, p.y_norm);
+        if ev.action_masked == 3 {
+            self.release_buttons();
+            return;
+        }
+        if !matches!(ev.action_masked, 0 | 1 | 2 | 5 | 6 | 11 | 12)
+            && !(self.passive_hover && matches!(ev.action_masked, 7 | 9))
+        {
+            return;
+        }
+        if matches!(ev.action_masked, 1 | 12) && ev.pointers.is_empty() {
+            self.release_buttons();
+            return;
+        }
+        if let Some(p) = usize::try_from(ev.action_index)
+            .ok()
+            .and_then(|i| ev.pointers.get(i))
+        {
+            if !self.aim(&ev.display_id, p.x_norm, p.y_norm) && !matches!(ev.action_masked, 1 | 12)
+            {
+                return;
+            }
+
             match MultiMotionActionMasked::try_from(ev.action_masked).ok() {
                 Some(MultiMotionActionMasked::KMultiMotionActionDown)
                 | Some(MultiMotionActionMasked::KMultiMotionActionButtonPress) => {
@@ -258,7 +395,21 @@ impl VirtualInputDevice {
 
     pub fn handle_touch(&mut self, ev: &MultipleTouchEvent) {
         for t in &ev.events {
-            self.move_abs_norm(t.pos_x, t.pos_y);
+            match TouchEventType::try_from(t.event_type) {
+                Ok(
+                    TouchEventType::KTouchEventTypeDown
+                    | TouchEventType::KTouchEventTypeUp
+                    | TouchEventType::KTouchEventTypeMove,
+                ) => {}
+                Ok(TouchEventType::KTouchEventTypeHover) if self.passive_hover => {}
+                _ => continue,
+            }
+            if !self.aim(&ev.display_id, t.pos_x, t.pos_y)
+                && t.event_type != TouchEventType::KTouchEventTypeUp as i32
+            {
+                continue;
+            }
+
             match TouchEventType::try_from(t.event_type).ok() {
                 Some(TouchEventType::KTouchEventTypeDown) => self.emit(EV_KEY, BTN_LEFT, 1),
                 Some(TouchEventType::KTouchEventTypeUp) => self.emit(EV_KEY, BTN_LEFT, 0),
@@ -269,22 +420,37 @@ impl VirtualInputDevice {
     }
 
     pub fn handle_input_device(&mut self, ev: &InputDeviceEvent) {
-        let dev_type = InputDeviceType::try_from(ev.r#type).unwrap_or(InputDeviceType::KInputDeviceNone);
-        debug!(?dev_type, keycode = ev.keycode, down = ev.down, "Desktop InputDeviceEvent");
+        let dev_type =
+            InputDeviceType::try_from(ev.r#type).unwrap_or(InputDeviceType::KInputDeviceNone);
+        debug!(
+            ?dev_type,
+            keycode = ev.keycode,
+            down = ev.down,
+            "Desktop InputDeviceEvent"
+        );
         match dev_type {
             InputDeviceType::KInputDeviceMouse => {
-                if let Some(rel) = &ev.relative {
-                    if rel.x != 0.0 {
-                        self.emit(EV_REL, REL_X, rel.x as i32);
-                    }
-                    if rel.y != 0.0 {
-                        self.emit(EV_REL, REL_Y, rel.y as i32);
+                if let Some(rel) = ev
+                    .relative
+                    .as_ref()
+                    .filter(|r| r.x != 0. || r.y != 0. || r.z != 0.)
+                {
+                    if let Some(p) = self.pointer.as_mut() {
+                        if rel.x.is_finite() && rel.y.is_finite() && (rel.x != 0. || rel.y != 0.) {
+                            p.relative(rel.x.into(), rel.y.into());
+                        }
+                    } else {
+                        if rel.x != 0.0 {
+                            self.emit(EV_REL, REL_X, rel.x as i32);
+                        }
+                        if rel.y != 0.0 {
+                            self.emit(EV_REL, REL_Y, rel.y as i32);
+                        }
                     }
                     if rel.z != 0.0 {
                         self.emit(EV_REL, REL_WHEEL, rel.z as i32);
                     }
-                }
-                if let Some(abs) = &ev.absolute {
+                } else if let Some(abs) = &ev.absolute {
                     self.move_abs_norm(abs.x, abs.y);
                 }
                 if ev.keycode > 0 {
@@ -342,13 +508,32 @@ fn map_basic_keycode(dev_type: InputDeviceType, kc: i32) -> Option<u16> {
             111 => Some(1),
             61 => Some(15),
             // AKEYCODE_A..Z (29..54)
-            29 => Some(30), 30 => Some(48), 31 => Some(46), 32 => Some(32),
-            33 => Some(18), 34 => Some(33), 35 => Some(34), 36 => Some(35),
-            37 => Some(23), 38 => Some(36), 39 => Some(37), 40 => Some(38),
-            41 => Some(50), 42 => Some(49), 43 => Some(24), 44 => Some(25),
-            45 => Some(16), 46 => Some(19), 47 => Some(31), 48 => Some(20),
-            49 => Some(22), 50 => Some(47), 51 => Some(17), 52 => Some(45),
-            53 => Some(21), 54 => Some(44),
+            29 => Some(30),
+            30 => Some(48),
+            31 => Some(46),
+            32 => Some(32),
+            33 => Some(18),
+            34 => Some(33),
+            35 => Some(34),
+            36 => Some(35),
+            37 => Some(23),
+            38 => Some(36),
+            39 => Some(37),
+            40 => Some(38),
+            41 => Some(50),
+            42 => Some(49),
+            43 => Some(24),
+            44 => Some(25),
+            45 => Some(16),
+            46 => Some(19),
+            47 => Some(31),
+            48 => Some(20),
+            49 => Some(22),
+            50 => Some(47),
+            51 => Some(17),
+            52 => Some(45),
+            53 => Some(21),
+            54 => Some(44),
             _ => None,
         },
         InputDeviceType::KInputDeviceKeyboardWindows => match kc {

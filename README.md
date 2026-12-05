@@ -71,6 +71,10 @@ Build outputs:
 - `steamvr-driver/build/driver_pico_linux.so` (primary OpenVR Direct-Mode driver)
 - `steamvr-driver/build/libpico_vulkan_layer.so` (optional legacy fallback Vulkan layer)
 
+On niri, headset clicks and drags are mapped to the selected output in compositor coordinates via `zwlr_virtual_pointer_v1`. Passive headset ray hover does not move the host mouse; set `PICO_POINTER_HOVER=1` to opt in to moving the host pointer while hovering.
+
+For physical niri outputs, `Auto` capture prefers Wayland screencopy (`wf-recorder`) with DMA-BUF → VA-API direct encode (`PICO_VAAPI_LOW_POWER=0` disables Intel `low_power=1`), falling back to SHM/NVENC, raw NUT → FFmpeg, or PipeWire. If `/tmp` is disk-backed, install `bubblewrap` so the recorder can isolate its mmap buffers in a private tmpfs instead of stalling compositor writeback.
+
 ### 2. Launch the Control Panel (`pico-connect-gui`)
 
 ```bash

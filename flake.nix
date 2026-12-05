@@ -28,6 +28,8 @@
             vulkan-loader
           ];
           runtimeBins = with pkgs'; [
+            wf-recorder
+            bubblewrap
             ffmpeg-full
             pipewire
             pulseaudio
@@ -207,6 +209,8 @@
           openvr
           vulkan-headers
           vulkan-loader
+          wf-recorder
+          bubblewrap
           ffmpeg-full
           pipewire
           gst_all_1.gstreamer

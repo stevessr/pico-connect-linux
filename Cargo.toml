@@ -14,6 +14,8 @@ name = "pico-connect-gui"
 path = "src/bin/gui.rs"
 
 [dependencies]
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 anyhow = "1.0"
 ashpd = { version = "0.14", features = ["input_capture", "screencast"] }
 bytes = "1.10"

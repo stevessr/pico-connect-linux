@@ -1,0 +1,314 @@
+//! niri IPC backend. Keep compositor-logical geometry separate from PICO's
+//! primary-relative pixel layout. Never use Xwayland output names on niri.
+use std::{
+    collections::{BTreeMap, HashMap},
+    process::Command,
+};
+
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+
+use super::display::LogicalMonitorRect;
+use crate::proto::ps_rpc::pico_connect::{DisplayInfo, DisplayType, Resolution};
+
+pub(super) fn active() -> bool {
+    std::env::var_os("NIRI_SOCKET").is_some_and(|s| !s.is_empty())
+        || std::env::var("XDG_CURRENT_DESKTOP")
+            .is_ok_and(|s| s.split(':').any(|d| d.eq_ignore_ascii_case("niri")))
+}
+
+#[derive(Deserialize)]
+struct Output {
+    current_mode: Option<usize>,
+    modes: Vec<Mode>,
+    logical: Option<Logical>,
+}
+
+#[derive(Deserialize)]
+struct Mode {
+    width: u32,
+    height: u32,
+    refresh_rate: i32, // millihertz, same as the wire field
+}
+
+#[derive(Deserialize)]
+struct Logical {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    transform: String,
+}
+
+pub(super) struct Layout {
+    outputs: BTreeMap<String, Output>,
+}
+
+/// Piecewise logical-to-pixel axis. Use a monitor's *actual* pixel span
+/// (including fractional-scale rounding); a single global scale would leave
+/// a dead gap between a 1x monitor and its adjacent 1.5x neighbor.
+struct Axis(Vec<(f64, f64)>);
+
+impl Axis {
+    fn new(spans: Vec<(f64, f64, f64)>) -> Self {
+        let mut edges: Vec<_> = spans.iter().flat_map(|&(a, b, _)| [a, b]).collect();
+        edges.sort_by(f64::total_cmp);
+        edges.dedup();
+        let mut pixel = 0.;
+        let mut points = Vec::new();
+        for (i, &edge) in edges.iter().enumerate() {
+            if i > 0 {
+                let prev = edges[i - 1];
+                let scale = spans
+                    .iter()
+                    .filter(|&&(a, b, _)| a <= prev && edge <= b)
+                    .map(|s| s.2)
+                    .max_by(f64::total_cmp)
+                    .unwrap_or(1.);
+                pixel += (edge - prev) * scale;
+            }
+            points.push((edge, pixel));
+        }
+        Self(points)
+    }
+
+    fn map(&self, value: f64, inverse: bool) -> f64 {
+        let pair = |&(l, p): &(f64, f64)| if inverse { (p, l) } else { (l, p) };
+        let mut prev = None;
+        for point in &self.0 {
+            let (x, y) = pair(point);
+            if value <= x {
+                return match prev {
+                    Some((px, py)) => py + (value - px) * (y - py) / (x - px),
+                    None => y + value - x,
+                };
+            }
+            prev = Some((x, y));
+        }
+        prev.map_or(value, |(x, y)| y + value - x)
+    }
+}
+
+impl Logical {
+    fn pixels(&self, m: &Mode) -> (u32, u32) {
+        if matches!(
+            self.transform.as_str(),
+            "90" | "270" | "Flipped90" | "Flipped270"
+        ) {
+            (m.height, m.width)
+        } else {
+            (m.width, m.height)
+        }
+    }
+}
+
+impl Layout {
+    pub(super) fn query() -> Result<Self> {
+        let result = Command::new("niri")
+            .args(["msg", "--json", "outputs"])
+            .output()
+            .context("running niri msg outputs")?;
+        ensure!(
+            result.status.success(),
+            "niri msg outputs: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok(Self {
+            outputs: serde_json::from_slice(&result.stdout).context("parsing niri outputs")?,
+        })
+    }
+
+    pub(super) fn output_transform(&self, output: &str) -> Option<&str> {
+        Some(&self.outputs.get(output)?.logical.as_ref()?.transform)
+    }
+
+    fn enabled(&self) -> impl Iterator<Item = (&String, &Logical, &Mode)> {
+        self.outputs.iter().filter_map(|(name, o)| {
+            Some((name, o.logical.as_ref()?, o.modes.get(o.current_mode?)?))
+        })
+    }
+
+    // niri has no primary output. Connector order, unlike focus/position, does
+    // not change when the user moves a window or rearranges their monitors.
+    fn axes(&self) -> (Axis, Axis, f64, f64) {
+        let axis = |horizontal| {
+            Axis::new(
+                self.enabled()
+                    .filter_map(|(_, l, m)| {
+                        let (w, h) = l.pixels(m);
+                        let (start, len, pixels) = if horizontal {
+                            (l.x, l.width, w)
+                        } else {
+                            (l.y, l.height, h)
+                        };
+                        (len > 0 && pixels > 0).then(|| {
+                            (
+                                f64::from(start),
+                                f64::from(start) + f64::from(len),
+                                f64::from(pixels) / f64::from(len),
+                            )
+                        })
+                    })
+                    .collect(),
+            )
+        };
+        let (x, y) = (axis(true), axis(false));
+        let (ax, ay) = self.enabled().next().map_or((0., 0.), |(_, l, _)| {
+            (x.map(l.x.into(), false), y.map(l.y.into(), false))
+        });
+        (x, y, ax, ay)
+    }
+
+    pub(super) fn displays(&self) -> Vec<DisplayInfo> {
+        let (x, y, ax, ay) = self.axes();
+        self.enabled()
+            .enumerate()
+            .map(|(idx, (name, l, m))| {
+                // The ScreenCast stream is already transformed by the compositor.
+                let (w, h) = l.pixels(m);
+                DisplayInfo {
+                    display_id: (idx + 1).to_string(),
+                    display_name: name.clone(),
+                    display_type: DisplayType::KDisplayTypePhysical as i32,
+                    connected: true,
+                    main_display: idx == 0,
+                    capturable: Some(true),
+                    refresh_rate_khz: m.refresh_rate,
+                    origin_x: (x.map(l.x.into(), false) - ax).round() as f32,
+                    origin_y: (y.map(l.y.into(), false) - ay).round() as f32,
+                    current_resolution: Some(Resolution {
+                        width: w as f32,
+                        height: h as f32,
+                        scale: 1.,
+                    }),
+                    resolution_list: super::display::standard_resolutions(w as f32, h as f32),
+                    rotation_clockwise_degree: 0,
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn rects(&self) -> HashMap<String, LogicalMonitorRect> {
+        self.enabled()
+            .map(|(n, l, _)| {
+                (
+                    n.clone(),
+                    LogicalMonitorRect {
+                        x: l.x,
+                        y: l.y,
+                        width: l.width,
+                        height: l.height,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn apply(&self, displays: &[&DisplayInfo]) -> Result<String> {
+        let (axis_x, axis_y, ax, ay) = self.axes();
+        let mut changes = Vec::new();
+        for d in displays {
+            let name = d.display_name.as_str();
+            let l = self
+                .outputs
+                .get(name)
+                .and_then(|o| o.logical.as_ref())
+                .with_context(|| format!("inactive or unknown niri output: {name}"))?;
+            let position = |origin: f32, axis: &Axis, anchor: f64| -> Result<i32> {
+                let v = axis.map(f64::from(origin) + anchor, true).round();
+                ensure!(
+                    (i32::MIN as f64..=i32::MAX as f64).contains(&v),
+                    "invalid niri output position"
+                );
+                Ok(v as i32)
+            };
+            let (x, y) = (
+                position(d.origin_x, &axis_x, ax)?,
+                position(d.origin_y, &axis_y, ay)?,
+            );
+            if (x, y) != (l.x, l.y) {
+                changes.push((name, x, y));
+            }
+        }
+        for (name, x, y) in changes {
+            let out = Command::new("niri")
+                .args([
+                    "msg",
+                    "output",
+                    name,
+                    "position",
+                    "set",
+                    "--",
+                    &x.to_string(),
+                    &y.to_string(),
+                ])
+                .output()
+                .context("setting niri output position")?;
+            ensure!(
+                out.status.success(),
+                "niri output {name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        Ok(format!("Synced {} display(s) via niri", displays.len()))
+    }
+}
+
+/// Newer niri versions expose the exact monitor for each portal PipeWire node.
+/// Older versions may lack "casts" or "pw_node_id"; portal positions still work.
+pub(super) fn cast_outputs() -> HashMap<u32, String> {
+    let Ok(out) = Command::new("niri")
+        .args(["msg", "--json", "casts"])
+        .output()
+    else {
+        return HashMap::new();
+    };
+    if !out.status.success() {
+        return HashMap::new();
+    }
+    parse_cast_outputs(&out.stdout)
+}
+
+fn parse_cast_outputs(data: &[u8]) -> HashMap<u32, String> {
+    let casts: Vec<serde_json::Value> = serde_json::from_slice(data).unwrap_or_default();
+    casts
+        .iter()
+        .filter_map(|c| {
+            Some((
+                c.get("pw_node_id")?.as_u64()?.try_into().ok()?,
+                c.pointer("/target/Output/name")?.as_str()?.to_owned(),
+            ))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mixed_scale_rotated_and_disabled_outputs() {
+        let layout = Layout {outputs:serde_json::from_str(r#"{
+            "DP-2":{"modes":[],"current_mode":null,"logical":null},
+            "eDP-1":{"modes":[{"width":2560,"height":1600,"refresh_rate":165002}],"current_mode":0,"logical":{"x":-1706,"y":-30,"width":1706,"height":1066,"scale":1.5,"transform":"Normal"}},
+            "DP-1":{"modes":[{"width":800,"height":600,"refresh_rate":60000},{"width":1920,"height":1200,"refresh_rate":59997}],"current_mode":1,"logical":{"x":0,"y":10,"width":1200,"height":1920,"scale":1.0,"transform":"Flipped90"}}
+        }"#).unwrap()};
+        let displays = layout.displays();
+        assert_eq!(displays.len(), 2);
+        let m = &displays[0];
+        assert!(m.main_display);
+        assert_eq!(
+            (&*m.display_id, &*m.display_name, m.refresh_rate_khz),
+            ("1", "DP-1", 59997)
+        );
+        let r = m.current_resolution.unwrap();
+        assert_eq!((r.width, r.height, r.scale), (1200., 1920., 1.));
+        assert_eq!((displays[1].origin_x, displays[1].origin_y), (-2560., -60.));
+        assert_eq!(layout.rects()["eDP-1"].x, -1706);
+        layout.apply(&displays.iter().collect::<Vec<_>>()).unwrap();
+    }
+    #[test]
+    fn cast_mapping_uses_granted_node_and_output_only() {
+        let mapping=parse_cast_outputs(br#"[{"pw_node_id":32,"target":{"Output":{"name":"DP-2"}}},{"pw_node_id":34,"target":{"Window":{"id":1}}},{"pw_node_id":null,"target":{"Output":{"name":"eDP-1"}}}]"#);
+        assert_eq!(mapping, HashMap::from([(32, String::from("DP-2"))]));
+    }
+}
