@@ -439,23 +439,7 @@ impl VirtualInputDevice {
             }
         } else {
             self.rects = super::display::detect_logical_rects();
-        }
-        if self.rects.is_empty() && !super::niri::active() {
-            self.rects = displays
-                .iter()
-                .filter_map(|d| {
-                    let r = d.current_resolution.as_ref()?;
-                    Some((
-                        d.display_name.clone(),
-                        LogicalMonitorRect {
-                            x: d.origin_x.round() as i32,
-                            y: d.origin_y.round() as i32,
-                            width: r.width.round() as i32,
-                            height: r.height.round() as i32,
-                        },
-                    ))
-                })
-                .collect();
+            fill_missing_display_rects(&mut self.rects, displays);
         }
         self.bounds = LayoutBounds::from_rects(&self.rects);
     }
@@ -617,11 +601,17 @@ impl VirtualInputDevice {
     }
 
     fn aim(&mut self, id: &str, x: f32, y: f32) -> bool {
-        let Some((px, py, w, h)) = self
+        let mapped = self
             .outputs
             .get(id)
-            .and_then(|o| point_with_bounds(&self.rects, self.bounds, o, x, y))
-        else {
+            .and_then(|o| point_with_bounds(&self.rects, self.bounds, o, x, y));
+        let Some((px, py, w, h)) = mapped else {
+            // Preserve upstream KDE/X11 direct uinput positioning when display_id is
+            // empty or the output rect wasn't mapped (e.g. X11 or early events).
+            if self.pointer.is_none() && x.is_finite() && y.is_finite() {
+                self.move_abs_norm(x, y);
+                return true;
+            }
             return false;
         };
         if let Some(p) = self.pointer.as_mut() {
@@ -824,7 +814,10 @@ impl VirtualInputDevice {
         if let Some((axis, steps)) = scroll_motion(ev.action_event, ev.axis_type, ev.axis_value) {
             // Scrolling is independent of hover/touch mode. Some packets carry only
             // the axis delta: do not require a usable absolute position in that case.
-            if self.outputs.contains_key(&ev.display_id) || ev.display_id.is_empty() {
+            if self.outputs.contains_key(&ev.display_id)
+                || ev.display_id.is_empty()
+                || self.pointer.is_none()
+            {
                 let has_pos = (0.0..=1.0).contains(&ev.normalized_x)
                     && (0.0..=1.0).contains(&ev.normalized_y)
                     && (ev.normalized_x != 0.0 || ev.normalized_y != 0.0);
@@ -901,6 +894,7 @@ impl VirtualInputDevice {
         if let Some(p) = usize::try_from(ev.action_index)
             .ok()
             .and_then(|i| ev.pointers.get(i))
+            .or_else(|| ev.pointers.first())
         {
             if !self.aim(&ev.display_id, p.x_norm, p.y_norm) && !matches!(ev.action_masked, 1 | 12)
             {
@@ -1119,6 +1113,29 @@ fn map_basic_keycode(dev_type: InputDeviceType, kc: i32) -> Option<u16> {
     }
 }
 
+fn fill_missing_display_rects(
+    rects: &mut HashMap<String, LogicalMonitorRect>,
+    displays: &[DisplayInfo],
+) {
+    for d in displays {
+        let Some(r) = d
+            .current_resolution
+            .as_ref()
+            .filter(|r| r.width.is_finite() && r.height.is_finite())
+        else {
+            continue;
+        };
+        rects
+            .entry(d.display_name.clone())
+            .or_insert(LogicalMonitorRect {
+                x: d.origin_x.round() as i32,
+                y: d.origin_y.round() as i32,
+                width: (r.width.round() as i32).max(1),
+                height: (r.height.round() as i32).max(1),
+            });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1312,4 +1329,78 @@ fn joystick_scroll_invert_defaults_to_true() {
     assert!(parse_joystick_invert(None));
     assert!(parse_joystick_invert(Some("1")));
     assert!(!parse_joystick_invert(Some("0")));
+}
+
+#[cfg(test)]
+#[test]
+fn kde_virtual_display_and_unmapped_uinput_aim_succeed() {
+    use crate::proto::ps_rpc::pico_connect::{DisplayType, Resolution};
+
+    let mut rects = HashMap::from([(
+        "DP-1".to_string(),
+        LogicalMonitorRect {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        },
+    )]);
+    let displays = vec![
+        DisplayInfo {
+            display_id: "1".to_string(),
+            display_type: DisplayType::KDisplayTypePhysical as i32,
+            display_name: "DP-1".to_string(),
+            origin_x: 100.0,
+            origin_y: 100.0,
+            current_resolution: Some(Resolution {
+                width: 1920.0,
+                height: 1080.0,
+                scale: 1.0,
+            }),
+            ..Default::default()
+        },
+        DisplayInfo {
+            display_id: "2".to_string(),
+            display_type: DisplayType::KDisplayTypePicoVirtual as i32,
+            display_name: "PICO Virtual (PW#42)".to_string(),
+            origin_x: 2560.0,
+            origin_y: 0.0,
+            current_resolution: Some(Resolution {
+                width: 1920.0,
+                height: 1080.0,
+                scale: 1.0,
+            }),
+            ..Default::default()
+        },
+    ];
+    fill_missing_display_rects(&mut rects, &displays);
+    assert_eq!(rects["DP-1"].x, 0);
+    assert_eq!(rects["DP-1"].width, 2560);
+    assert_eq!(rects["PICO Virtual (PW#42)"].x, 2560);
+    assert_eq!(rects["PICO Virtual (PW#42)"].width, 1920);
+    let bounds = LayoutBounds::from_rects(&rects);
+    assert_eq!(
+        point_with_bounds(&rects, bounds, "PICO Virtual (PW#42)", 0.5, 0.5),
+        Some((2560 + 960, 540, 4480, 1440))
+    );
+
+    let mut uinput_dev = VirtualInputDevice {
+        file: None,
+        pointer: None,
+        outputs: HashMap::new(),
+        rects,
+        bounds,
+        passive_hover: true,
+        last_hover: None,
+        last_hover_aimed: false,
+        scroll_rem_x: 0.0,
+        scroll_rem_y: 0.0,
+        joystick: JoystickScroller::from_env(),
+        last_scroll_log: None,
+        touch: None,
+        touch_target: None,
+        pending: Vec::new(),
+    };
+    assert!(uinput_dev.aim("", 0.5, 0.5));
+    assert!(uinput_dev.aim("unknown", 0.25, 0.75));
 }
