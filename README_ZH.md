@@ -77,7 +77,7 @@ nix-shell -p gcc openvr vulkan-headers --run "./steamvr-driver/build.sh"
 
 主动连接头显默认以通道 0 握手，兼容 PICO 互联 10.x。仅当确认头显支持首包 PRC1 重连令牌时，才设置 `PICO_TCP_PRC1=1`。
 
-niri 下，头显点击和拖动会按所选屏幕的逻辑坐标定位。默认仅悬停手柄射线不会移动宿主鼠标；若希望光标跟随射线，可设置 `PICO_POINTER_HOVER=1`。
+niri 下，头显点击和拖动会按所选屏幕的逻辑坐标定位。默认仅悬停手柄射线不会移动宿主鼠标；若希望光标跟随射线，可设置 `PICO_POINTER_HOVER=1`。桌面模式下默认支持使用手柄摇杆平滑滚动页面；可设置 `PICO_JOYSTICK_SCROLL=0` 关闭、`PICO_JOYSTICK_SCROLL_SPEED=1.5` 调节速度或 `PICO_JOYSTICK_SCROLL_INVERT=0` 关闭默认反转滚动（默认向上推摇杆向上滚动）。
 
 桌面帧率按各屏刷新率协商，默认上限 60 fps，避免多屏高刷压垮编码器和头显。要测试原生高刷可用 `--desktop-fps 0`（最高 165 fps）。采集不会把物理屏放大到超过当前分辨率。
 

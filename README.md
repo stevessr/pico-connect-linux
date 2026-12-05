@@ -77,7 +77,7 @@ PICO 4 Ultra is detected during the handshake: by default the host reports **10.
 
 Outbound TCP uses the channel-0 handshake for compatibility with PICO Connect 10.x. Only set `PICO_TCP_PRC1=1` for a headset known to accept an initial PRC1 reconnect token.
 
-On niri, headset clicks and drags are mapped to the selected output in compositor coordinates. Passive headset ray hover does not move the host mouse. Set `PICO_POINTER_HOVER=1` to opt in to moving the host pointer while hovering.
+On niri, headset clicks and drags are mapped to the selected output in compositor coordinates. Passive headset ray hover does not move the host mouse. Set `PICO_POINTER_HOVER=1` to opt in to moving the host pointer while hovering. Controller thumbsticks scroll the focused desktop window smoothly by default; set `PICO_JOYSTICK_SCROLL=0` to disable, `PICO_JOYSTICK_SCROLL_SPEED=1.5` to adjust speed, or `PICO_JOYSTICK_SCROLL_INVERT=0` to disable inverted vertical scrolling (inverted by default).
 
 Desktop rates follow each output’s refresh rate with a default 60 fps ceiling to limit multi-monitor load. Use `--desktop-fps 0` to try native refresh up to 165 fps. Physical outputs are not upscaled above their current resolution.
 

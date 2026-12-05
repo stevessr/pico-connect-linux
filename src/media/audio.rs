@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
@@ -40,7 +40,7 @@ pub fn spawn_audio_sender(
     mut stop_rx: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
-        let mut buf = vec![0u8; AUDIO_FRAME_BYTES];
+        let mut buf = BytesMut::with_capacity(AUDIO_FRAME_BYTES * 8);
         while !*stop_rx.borrow() && !sender.is_closed() {
             let child = Command::new("pw-cat")
                 .args([
@@ -67,6 +67,10 @@ pub fn spawn_audio_sender(
                     );
                     let mut stdout = proc.stdout.take().unwrap();
                     loop {
+                        if buf.capacity() < AUDIO_FRAME_BYTES {
+                            buf.reserve(AUDIO_FRAME_BYTES * 8);
+                        }
+                        buf.resize(AUDIO_FRAME_BYTES, 0);
                         tokio::select! {
                             res = stop_rx.changed() => {
                                 if res.is_err() || *stop_rx.borrow() {
@@ -74,7 +78,7 @@ pub fn spawn_audio_sender(
                                     return;
                                 }
                             }
-                            res = stdout.read_exact(&mut buf) => {
+                            res = stdout.read_exact(&mut buf[..AUDIO_FRAME_BYTES]) => {
                                 match res {
                                     Ok(_) => {
                                         if sender.is_closed() {
@@ -83,10 +87,14 @@ pub fn spawn_audio_sender(
                                         }
                                         let ch = channel.load(Ordering::Relaxed);
                                         if ch != 0 {
-                                            sender.try_send_audio(ch, Bytes::copy_from_slice(&buf));
+                                            let chunk = buf.split().freeze();
+                                            sender.try_send_audio(ch, chunk);
+                                        } else {
+                                            buf.clear();
                                         }
                                     }
                                     Err(e) => {
+                                        buf.clear();
                                         warn!(
                                             channel = channel.load(Ordering::Relaxed),
                                             "PipeWire audio capture ended ({e}); respawning"
@@ -127,63 +135,101 @@ pub fn spawn_audio_sender(
 
 /// Ensure a dedicated virtual microphone sink (`PICO_Headset_Mic`) exists in PipeWire-Pulse
 /// so HMD microphone audio never routes to the physical speakers (preventing echo loops)
-/// and appears as an input source (`PICO_Headset_Mic.monitor`) to Linux apps & VRChat.
+/// and expose a real microphone source (`PICO_Headset_Mic_Source`) to Linux apps & VRChat.
 async fn ensure_virtual_mic_sink() -> Option<String> {
     let sink_name = "PICO_Headset_Mic";
-    // Check if already loaded
+    let mut sink_exists = false;
     if let Ok(out) = Command::new("pactl")
         .args(["list", "short", "sinks"])
         .output()
         .await
     {
-        if String::from_utf8_lossy(&out.stdout).contains(sink_name) {
-            return Some(sink_name.to_string());
-        }
+        sink_exists = String::from_utf8_lossy(&out.stdout).contains(sink_name);
     }
-    let out = Command::new("pactl")
-        .args([
-            "load-module",
-            "module-null-sink",
-            "sink_name=PICO_Headset_Mic",
-            "sink_properties=device.description=PICO-Headset-Microphone",
-            "rate=48000",
-            "channels=2",
-        ])
+    if !sink_exists {
+        let out = Command::new("pactl")
+            .args([
+                "load-module",
+                "module-null-sink",
+                "sink_name=PICO_Headset_Mic",
+                "sink_properties=device.description=PICO-Headset-Microphone",
+                "rate=48000",
+                "channels=2",
+            ])
+            .output()
+            .await
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        info!("created PipeWire virtual mic sink PICO_Headset_Mic");
+    }
+
+    let source_name = "PICO_Headset_Mic_Source";
+    let source_exists = Command::new("pactl")
+        .args(["list", "short", "sources"])
         .output()
         .await
-        .ok()?;
-    if out.status.success() {
-        info!("created PipeWire virtual mic sink PICO_Headset_Mic");
-        Some(sink_name.to_string())
-    } else {
-        None
+        .ok()
+        .is_some_and(|out| String::from_utf8_lossy(&out.stdout).contains(source_name));
+    if !source_exists {
+        if let Ok(out) = Command::new("pactl")
+            .args([
+                "load-module",
+                "module-remap-source",
+                "master=PICO_Headset_Mic.monitor",
+                "source_name=PICO_Headset_Mic_Source",
+                "source_properties=device.description=PICO-Headset-Microphone",
+                "rate=48000",
+                "channels=2",
+            ])
+            .output()
+            .await
+        {
+            if out.status.success() {
+                info!("created PipeWire virtual mic source PICO_Headset_Mic_Source");
+            }
+        }
     }
+    Some(sink_name.to_string())
+}
+
+fn mic_playback_args(target_sink: &str) -> Vec<String> {
+    [
+        "--playback",
+        "--raw",
+        "--format=s16",
+        "--rate=48000",
+        "--channels=2",
+        "--latency=10ms",
+        "--target",
+        target_sink,
+        "-P",
+        "media.name=PICO-Headset-Mic",
+        "-P",
+        "node.dont-reconnect=true",
+        "-",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
 }
 
 fn spawn_mic_playback(target_sink: &str) -> Option<(Child, tokio::process::ChildStdin)> {
+    let args = mic_playback_args(target_sink);
     let child = Command::new("pw-cat")
-        .args([
-            "--playback",
-            "--raw",
-            "--format=s16",
-            "--rate=48000",
-            "--channels=2",
-            "--latency=10ms",
-            "--media-name=PICO-Headset-Mic",
-            "--target",
-            target_sink,
-            "-P",
-            "node.dont-reconnect=true",
-            "-",
-        ])
+        .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn();
 
     match child {
         Ok(mut p) => {
+            if let Some(stderr) = p.stderr.take() {
+                crate::media::encoder::spawn_stderr_drain(stderr, "pw-cat-mic");
+            }
             let stdin = p.stdin.take()?;
             info!(target = %target_sink, "started isolated PipeWire virtual mic receiver");
             Some((p, stdin))
@@ -238,11 +284,24 @@ pub fn spawn_audio_receiver(
                         None => break,
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
             }
         }
         if let Some((mut p, _)) = playback {
             let _ = p.kill().await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mic_playback_args_uses_valid_pw_cat_properties() {
+        let args = mic_playback_args("PICO_Headset_Mic");
+        assert!(!args.iter().any(|a| a.starts_with("--media-name")));
+        assert!(args.windows(2).any(|w| w == ["-P", "media.name=PICO-Headset-Mic"]));
+        assert!(args.windows(2).any(|w| w == ["-P", "node.dont-reconnect=true"]));
+        assert!(args.windows(2).any(|w| w == ["--target", "PICO_Headset_Mic"]));
+    }
 }

@@ -774,6 +774,8 @@ impl PeerSession {
             tokio::time::interval_at(now + Duration::from_millis(400), Duration::from_millis(800));
         let mut clocksync_tick =
             tokio::time::interval_at(now + Duration::from_secs(3), Duration::from_secs(3));
+        let mut joystick_scroll_tick = tokio::time::interval(Duration::from_millis(16));
+        joystick_scroll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut clock_seq: u32 = 1;
 
         let mut haptic_rx = self.haptic_rx.take();
@@ -928,6 +930,14 @@ impl PeerSession {
                             break;
                         }
                     }
+                }
+                _ = joystick_scroll_tick.tick(),
+                    if self.input.joystick_scroll_active()
+                        && self.active_vr.is_none()
+                        && !self.active_desktop.is_empty()
+                        && !self.pch_requested_by_pc =>
+                {
+                    self.input.tick_joystick_scroll();
                 }
                 _ = clocksync_tick.tick() => {
                     if self.peer_connected && !self.is_legacy_10_6_6() {
@@ -2196,7 +2206,19 @@ impl PeerSession {
             }
             event_types::CHANGE_DISPLAY_STREAMING_PARAM_REQ => {
                 let req = ChangeDisplayStreamingParamRequest::decode(em.contents.as_slice())?;
-                let applied = self.start_desktop_streaming(&req.streaming_params).await?;
+                info!(
+                    streams = req.streaming_params.len(),
+                    params = ?req.streaming_params.iter().map(|p| (
+                        &p.display_id,
+                        p.resolution.as_ref().map(|r| (r.width, r.height)),
+                        p.capture_resolution.as_ref().map(|r| (r.width, r.height)),
+                        p.frame_rate,
+                        p.bitrate_kbps,
+                        p.rotation_clockwise_degree
+                    )).collect::<Vec<_>>(),
+                    "ChangeDisplayStreamingParamRequest"
+                );
+                let applied = self.change_desktop_streaming_params(&req.streaming_params).await?;
                 let resp = ChangeDisplayStreamingParamResponse {
                     request_id: req.request_id,
                     result: ok_result(),
@@ -2235,8 +2257,9 @@ impl PeerSession {
                     } else {
                         StreamingContentType::KStreamingContentDesktop as i32
                     };
-                    let remaining_videos: Vec<VideoStream> =
+                    let mut remaining_videos: Vec<VideoStream> =
                         self.desktop_video_streams.values().cloned().collect();
+                    sort_video_streams_by_display(&mut remaining_videos);
                     let session_param = SessionParam {
                         session_id,
                         description: b"desktop".to_vec(),
@@ -2944,6 +2967,18 @@ impl PeerSession {
                     self.vr_hub.on_battery_volumes(&ev);
                 }
             }
+            event_types::CONTROLLER_BUTTON => {
+                if let Ok(ev) = ControllerButtonEvent::decode(em.contents.as_slice()) {
+                    self.vr_hub.on_controller_button(&ev);
+                    if self.active_vr.is_none()
+                        && !self.active_desktop.is_empty()
+                        && !self.pch_requested_by_pc
+                    {
+                        self.input
+                            .handle_controller_button(&ev, self.is_legacy_10_6_6());
+                    }
+                }
+            }
             other => {
                 info!(event_type = %other, len = em.contents.len(), "unhandled PICOConnect switch event");
             }
@@ -2973,6 +3008,13 @@ impl PeerSession {
             event_types::CONTROLLER_BUTTON => {
                 if let Ok(ev) = ControllerButtonEvent::decode(em.contents.as_slice()) {
                     self.vr_hub.on_controller_button(&ev);
+                    if self.active_vr.is_none()
+                        && !self.active_desktop.is_empty()
+                        && !self.pch_requested_by_pc
+                    {
+                        self.input
+                            .handle_controller_button(&ev, self.is_legacy_10_6_6());
+                    }
                 }
             }
             event_types::CONTROLLER_STATE => {
@@ -3101,43 +3143,7 @@ impl PeerSession {
                 },
             );
 
-            let display = self.displays.iter().find(|d| d.display_id == p.display_id);
-            // Aspect-preserving clamp to <= 4096 (and never upscale above actual PipeWire capture
-            // resolution, which wastes GPU/CPU bandwidth and adds latency with zero detail gain).
-            let (req_w, req_h) = p
-                .resolution
-                .as_ref()
-                .filter(|r| r.width.is_finite() && r.height.is_finite() && r.width > 0.0 && r.height > 0.0)
-                .map(|r| (r.width as f64, r.height as f64))
-                .unwrap_or((1920.0, 1080.0));
-            let (width, height) = if let Some((cw, ch)) =
-                self.vdisp_mgr.pipewire_capture_size(&p.display_id).await
-            {
-                (cw.clamp(320, 4096) & !1, ch.clamp(240, 4096) & !1)
-            } else {
-                let max_dim = 4096.0_f64;
-                let mut downscale = (max_dim / req_w).min(max_dim / req_h).min(1.0);
-                if let Some(r) = display.filter(|d| d.display_type == crate::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePhysical as i32)
-                    .and_then(|d| d.current_resolution.as_ref())
-                    .filter(|r| r.width.is_finite() && r.height.is_finite() && r.width > 0. && r.height > 0.)
-                {
-                    downscale = downscale.min(f64::from(r.width) / req_w)
-                        .min(f64::from(r.height) / req_h);
-                }
-                (
-                    ((req_w * downscale).round().clamp(320.0, max_dim) as u32) & !1,
-                    ((req_h * downscale).round().clamp(240.0, max_dim) as u32) & !1,
-                )
-            };
-            let refresh = display.map_or(0, |d| d.refresh_rate_khz);
-            let fps = desktop_stream_fps(refresh, p.frame_rate, self.cfg.desktop_fps);
-            // Cap per-display desktop bitrate at 60 Mbps (headset sends 204800 as max ceiling;
-            // saturating Wi-Fi TCP with 150 Mbps x 2 displays causes queueing latency).
-            let bitrate = if p.bitrate_kbps > 0 {
-                (p.bitrate_kbps as u32).clamp(4_000, 60_000)
-            } else {
-                self.cfg.desktop_bitrate_kbps.clamp(4_000, 60_000)
-            };
+            let (width, height, fps, bitrate, ap) = self.resolve_desktop_stream_params(p).await;
 
             let stream_id = Uuid::new_v4().to_string().into_bytes();
             let vs = VideoStream {
@@ -3174,16 +3180,7 @@ impl PeerSession {
             };
             new_video_streams.push((p.display_id.clone(), vs));
 
-            let enc_cfg = VideoEncoderConfig {
-                width,
-                height,
-                fps,
-                bitrate_kbps: bitrate,
-                codec: self.cfg.codec,
-                backend: self.cfg.encoder_backend,
-                gop: fps,
-                bit_depth_10: false,
-            };
+            let enc_cfg = self.desktop_encoder_config(width, height, fps, bitrate);
             pending_videos.push(PendingDesktopStream {
                 display_id: p.display_id.clone(),
                 stream_id,
@@ -3196,14 +3193,6 @@ impl PeerSession {
                 kf_rx,
             });
 
-            let mut ap = p.clone();
-            ap.frame_rate = if p.frame_rate > 1000 { (fps * 1000) as i32 } else { fps as i32 };
-            ap.resolution = Some(Resolution {
-                width: width as f32,
-                height: height as f32,
-                scale: 1.0,
-            });
-            ap.reason = ok_result();
             applied_params.push(ap);
         }
 
@@ -3267,6 +3256,7 @@ impl PeerSession {
         for (_, vs) in &new_video_streams {
             all_video_streams.push(vs.clone());
         }
+        sort_video_streams_by_display(&mut all_video_streams);
 
         let session_param = SessionParam {
             session_id,
@@ -3315,9 +3305,7 @@ impl PeerSession {
             let (d_stop_tx, d_stop_rx) = watch::channel(false);
             spawn_desktop_video_streamer(
                 pv.display_id.clone(),
-                self.displays.iter().find(|d| d.display_id == pv.display_id &&
-                    d.display_type == crate::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePhysical as i32)
-                    .map(|d| d.display_name.clone()),
+                self.physical_display_name(&pv.display_id),
                 pv.tx_ch,
                 self.cfg.media_package(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())),
                 self.cfg.capture_source,
@@ -3350,10 +3338,257 @@ impl PeerSession {
         Ok(applied_params)
     }
 
+    async fn resolve_desktop_stream_params(
+        &self,
+        p: &DisplayStreamingParam,
+    ) -> (u32, u32, u32, u32, DisplayStreamingParam) {
+        let display = self.displays.iter().find(|d| d.display_id == p.display_id);
+        // Aspect-preserving clamp to <= 4096 (and never upscale above actual PipeWire capture
+        // resolution, which wastes GPU/CPU bandwidth and adds latency with zero detail gain).
+        let (req_w, req_h) = p
+            .resolution
+            .as_ref()
+            .filter(|r| {
+                r.width.is_finite() && r.height.is_finite() && r.width > 0.0 && r.height > 0.0
+            })
+            .map(|r| (r.width as f64, r.height as f64))
+            .unwrap_or((1920.0, 1080.0));
+        let (width, height) = if let Some((cw, ch)) =
+            self.vdisp_mgr.pipewire_capture_size(&p.display_id).await
+        {
+            (cw.clamp(320, 4096) & !1, ch.clamp(240, 4096) & !1)
+        } else {
+            let max_dim = 4096.0_f64;
+            let mut downscale = (max_dim / req_w).min(max_dim / req_h).min(1.0);
+            if let Some(r) = display
+                .filter(|d| {
+                    d.display_type
+                        == crate::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePhysical
+                            as i32
+                })
+                .and_then(|d| d.current_resolution.as_ref())
+                .filter(|r| {
+                    r.width.is_finite() && r.height.is_finite() && r.width > 0. && r.height > 0.
+                })
+            {
+                downscale = downscale
+                    .min(f64::from(r.width) / req_w)
+                    .min(f64::from(r.height) / req_h);
+            }
+            (
+                ((req_w * downscale).round().clamp(320.0, max_dim) as u32) & !1,
+                ((req_h * downscale).round().clamp(240.0, max_dim) as u32) & !1,
+            )
+        };
+        let refresh = display.map_or(0, |d| d.refresh_rate_khz);
+        let fps = desktop_stream_fps(refresh, p.frame_rate, self.cfg.desktop_fps);
+        // Cap per-display desktop bitrate at 60 Mbps (headset sends 204800 as max ceiling;
+        // saturating Wi-Fi TCP with 150 Mbps x 2 displays causes queueing latency).
+        let bitrate = if p.bitrate_kbps > 0 {
+            (p.bitrate_kbps as u32).clamp(4_000, 60_000)
+        } else {
+            self.cfg.desktop_bitrate_kbps.clamp(4_000, 60_000)
+        };
+
+        let mut ap = p.clone();
+        ap.frame_rate = if p.frame_rate > 1000 {
+            (fps * 1000) as i32
+        } else {
+            fps as i32
+        };
+        ap.resolution = Some(Resolution {
+            width: width as f32,
+            height: height as f32,
+            scale: 1.0,
+        });
+        ap.reason = ok_result();
+        (width, height, fps, bitrate, ap)
+    }
+
+    fn desktop_encoder_config(
+        &self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+    ) -> VideoEncoderConfig {
+        VideoEncoderConfig {
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            codec: self.cfg.codec,
+            backend: self.cfg.encoder_backend,
+            gop: fps,
+            bit_depth_10: false,
+        }
+    }
+
+    fn physical_display_name(&self, display_id: &str) -> Option<String> {
+        self.displays
+            .iter()
+            .find(|d| {
+                d.display_id == display_id
+                    && d.display_type
+                        == crate::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePhysical
+                            as i32
+            })
+            .map(|d| d.display_name.clone())
+    }
+
+    /// Apply HMD `ChangeDisplayStreamingParamRequest` updates in-place for active displays.
+    ///
+    /// Replacing an active display's `stream_id` and sending a fresh
+    /// `SetStreamingSessionParamRequest` tears down its `MediaCodec` + `SurfaceTexture` while the
+    /// HMD `DesktopActivity` stays bound to the original texture, permanently freezing that
+    /// display window. Updating the encoder in-place preserves `stream_id`, local channel `vch`,
+    /// and the bound HMD remote channel `tx_ch`.
+    async fn change_desktop_streaming_params(
+        &mut self,
+        requested: &[DisplayStreamingParam],
+    ) -> anyhow::Result<Vec<DisplayStreamingParam>> {
+        if requested.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut applied_by_idx: Vec<Option<DisplayStreamingParam>> = vec![None; requested.len()];
+        let mut unstarted: Vec<(usize, DisplayStreamingParam)> = Vec::new();
+
+        for (idx, p) in requested.iter().enumerate() {
+            let active_info = self
+                .desktop_video_streams
+                .get(&p.display_id)
+                .and_then(|vs| {
+                    let vch = vs
+                        .connection_config
+                        .as_ref()
+                        .map(|c| c.channel as u8)
+                        .filter(|&c| c > 0)?;
+                    let codec_cfg = vs.video_codec_config.as_ref()?;
+                    let (tx_ch, _) = self.video_tx_channels.get(&vs.stream_id)?;
+                    if !self.active_desktop.contains_key(&p.display_id) {
+                        return None;
+                    }
+                    Some((
+                        vs.stream_id.clone(),
+                        vch,
+                        codec_cfg.width,
+                        codec_cfg.height,
+                        codec_cfg.fps,
+                        codec_cfg.bitrate_kbps,
+                        Arc::clone(tx_ch),
+                    ))
+                });
+
+            let Some((stream_id, vch, cur_w, cur_h, cur_fps, cur_bitrate, existing_tx_ch)) =
+                active_info
+            else {
+                unstarted.push((idx, p.clone()));
+                continue;
+            };
+
+            let (width, height, fps, bitrate, applied_param) =
+                self.resolve_desktop_stream_params(p).await;
+            let unchanged = cur_w == width as i32
+                && cur_h == height as i32
+                && cur_fps == fps as i32
+                && cur_bitrate == bitrate as i32;
+            if unchanged {
+                info!(
+                    display_id = %p.display_id,
+                    width,
+                    height,
+                    fps,
+                    bitrate,
+                    "ChangeDisplayStreamingParamRequest unchanged; keeping active desktop stream untouched"
+                );
+                applied_by_idx[idx] = Some(applied_param);
+                continue;
+            }
+
+            // Silence the old capture task BEFORE spawning the replacement so stale packets
+            // cannot race onto the preserved HMD remote channel during teardown.
+            let current_remote_ch = existing_tx_ch.swap(0, Ordering::Relaxed);
+            let new_tx_ch = Arc::new(AtomicU8::new(current_remote_ch));
+
+            if let Some(vs) = self.desktop_video_streams.get_mut(&p.display_id) {
+                if let Some(vcc) = vs.video_codec_config.as_mut() {
+                    vcc.width = width as i32;
+                    vcc.height = height as i32;
+                    vcc.bitrate_kbps = bitrate as i32;
+                    vcc.fps = fps as i32;
+                    vcc.gop = fps;
+                }
+                vs.render_width = width as i32;
+                vs.render_height = height as i32;
+                vs.effective_width = width as i32;
+                vs.effective_height = height as i32;
+            }
+
+            let (kf_tx, kf_rx) = mpsc::channel(8);
+            let (d_stop_tx, d_stop_rx) = watch::channel(false);
+            self.channel_roles.insert(
+                vch,
+                ChannelRole::VideoKeyframeFeedback {
+                    keyframe_tx: kf_tx.clone(),
+                },
+            );
+            self.video_tx_channels
+                .insert(stream_id.clone(), (Arc::clone(&new_tx_ch), kf_tx));
+            if let Some(prev) = self.active_desktop.insert(
+                p.display_id.clone(),
+                ActiveStreamGroup {
+                    stop_tx: d_stop_tx,
+                    channels: vec![vch],
+                },
+            ) {
+                let _ = prev.stop_tx.send(true);
+            }
+
+            info!(
+                display_id = %p.display_id,
+                stream_id = %String::from_utf8_lossy(&stream_id),
+                remote_ch = current_remote_ch,
+                width,
+                height,
+                fps,
+                bitrate,
+                "updating active desktop stream in-place (preserving stream_id)"
+            );
+            let enc_cfg = self.desktop_encoder_config(width, height, fps, bitrate);
+            spawn_desktop_video_streamer(
+                p.display_id.clone(),
+                self.physical_display_name(&p.display_id),
+                new_tx_ch,
+                self.cfg
+                    .media_package(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())),
+                self.cfg.capture_source,
+                self.vdisp_mgr.clone(),
+                enc_cfg,
+                self.sender.clone(),
+                kf_rx,
+                d_stop_rx,
+            );
+            applied_by_idx[idx] = Some(applied_param);
+        }
+
+        if !unstarted.is_empty() {
+            let unstarted_params: Vec<DisplayStreamingParam> =
+                unstarted.iter().map(|(_, p)| p.clone()).collect();
+            let started = self.start_desktop_streaming(&unstarted_params).await?;
+            for ((idx, _), ap) in unstarted.into_iter().zip(started.into_iter()) {
+                applied_by_idx[idx] = Some(ap);
+            }
+        }
+
+        Ok(applied_by_idx.into_iter().flatten().collect())
+    }
+
     async fn start_vr_streaming(
         &mut self,
         content_type: StreamingContentType,
     ) -> anyhow::Result<()> {
+        self.input.reset_joystick_scroll();
         self.stop_vr_streaming();
         let (stop_tx, stop_rx) = watch::channel(false);
         let mut owned_channels = Vec::new();
@@ -3916,6 +4151,7 @@ impl PeerSession {
     }
 
     fn stop_desktop_streaming(&mut self) {
+        self.input.reset_joystick_scroll();
         if let Some(ch) = self.desktop_event_channel.take() {
             self.channel_roles.remove(&ch);
         }
@@ -4004,6 +4240,18 @@ fn desktop_stream_fps(refresh_mhz: i32, request: i32, limit: u32) -> u32 {
         60
     };
     rate.clamp(15, if limit == 0 { 165 } else { limit.clamp(15, 165) })
+}
+
+fn sort_video_streams_by_display(streams: &mut [VideoStream]) {
+    streams.sort_by(|a, b| {
+        let a_num = std::str::from_utf8(&a.description)
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok());
+        let b_num = std::str::from_utf8(&b.description)
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok());
+        (a_num, &a.description).cmp(&(b_num, &b.description))
+    });
 }
 
 #[cfg(test)]

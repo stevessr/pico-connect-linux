@@ -9,11 +9,12 @@ use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
 use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
 use pico_connect_linux::proto::ps_rpc::pico_connect::{
     ApplyConnectPermissionRequest, ApplyConnectPermissionResponse, ChangeConfigEvent,
+    ChangeDisplayStreamingParamRequest, ChangeDisplayStreamingParamResponse,
     ChangeHalfFrameRateFlagEvent, ConnectToExternalDeviceRequest, ConnectToExternalDeviceResponse,
-    GetSteamVrStateRequest, GetSteamVrStateResponse, InitializeSteamVrDriverRequest,
-    InitializeSteamVrDriverResponse, PchActiveEvent, PchEnableEvent, PchRequestEvent,
-    PicoConnectStateType,
-    ResetConnectPermissionEvent, SetStreamingSessionParamRequest, StartDisplayDetectRequest,
+    DisplayStreamingParam, GetSteamVrStateRequest, GetSteamVrStateResponse,
+    InitializeSteamVrDriverRequest, InitializeSteamVrDriverResponse, PchActiveEvent,
+    PchEnableEvent, PchRequestEvent, PicoConnectStateType, ResetConnectPermissionEvent,
+    Resolution, SetStreamingSessionParamRequest, StartDisplayDetectRequest,
     StartDisplayDetectResponse, StartDisplayStreamingRequest, StartDisplayStreamingResponse,
     StartSteamVrStreamingRequest, StartSteamVrStreamingResponse, SteamVrState,
     StreamingContentType,
@@ -372,6 +373,13 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
     // Expect SetStreamingSessionParamRequest (desktop) + StartDisplayStreamingResponse (RAW EventMessage)
     let mut got_desktop_param = false;
     let mut got_desktop_resp = false;
+    let mut started_display_id = dr.display_infos[0].display_id.clone();
+    let mut started_fps = 30i32;
+    let mut started_res = Resolution {
+        width: 1920.0,
+        height: 1080.0,
+        scale: 1.0,
+    };
     let desk_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !(got_desktop_param && got_desktop_resp) {
         let rem = desk_deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -394,6 +402,15 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
                 let param = sp.session_param.unwrap();
                 assert_eq!(param.video_streams.len(), 1);
                 assert_eq!(param.audio_streams.len(), 2);
+                started_display_id = String::from_utf8_lossy(&param.video_streams[0].description).into_owned();
+                if let Some(vcc) = param.video_streams[0].video_codec_config.as_ref() {
+                    started_fps = vcc.fps;
+                    started_res = Resolution {
+                        width: vcc.width as f32,
+                        height: vcc.height as f32,
+                        scale: 1.0,
+                    };
+                }
                 got_desktop_param = true;
             }
             event_types::START_DISPLAY_STREAMING_RESP => {
@@ -402,6 +419,65 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
                 got_desktop_resp = true;
             }
             _ => {}
+        }
+    }
+
+    // 4b. ChangeDisplayStreamingParamRequest on an active display must update bitrate in-place
+    //     without sending a duplicate SetStreamingSessionParamRequest (which would orphan
+    //     SurfaceTexture on PICO 4 Ultra and freeze rendering).
+    for (req_id, bitrate_kbps) in [("chg-1", 4_000), ("chg-2", 4_000)] {
+        let chg_em = make_event_message(
+            event_types::CHANGE_DISPLAY_STREAMING_PARAM_REQ,
+            &ChangeDisplayStreamingParamRequest {
+                request_id: req_id.into(),
+                streaming_params: vec![DisplayStreamingParam {
+                    display_id: started_display_id.clone(),
+                    resolution: Some(started_res.clone()),
+                    frame_rate: started_fps,
+                    bitrate_kbps,
+                    reason: None,
+                    capture_resolution: None,
+                    rotation_clockwise_degree: 0,
+                }],
+            },
+        );
+        hmd_tx
+            .send(sw_ch, Bytes::from(chg_em.encode_to_vec()))
+            .await
+            .unwrap();
+
+        let chg_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let rem = chg_deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for ChangeDisplayStreamingParamResponse ({req_id})"
+            );
+            let pkt = tokio::time::timeout(rem, hmd_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if pkt.channel != 1 {
+                continue;
+            }
+            let em = EventMessage::decode(pkt.payload.as_ref()).unwrap();
+            match String::from_utf8_lossy(&em.event_type).as_ref() {
+                event_types::SET_STREAMING_SESSION_PARAM_REQ => {
+                    panic!(
+                        "ChangeDisplayStreamingParamRequest ({req_id}) must NOT send SetStreamingSessionParamRequest for an active display"
+                    );
+                }
+                event_types::CHANGE_DISPLAY_STREAMING_PARAM_RESP => {
+                    let resp =
+                        ChangeDisplayStreamingParamResponse::decode(em.contents.as_slice()).unwrap();
+                    assert_eq!(resp.request_id, req_id);
+                    assert_eq!(resp.result.unwrap().result_code, 0);
+                    assert_eq!(resp.streaming_params.len(), 1);
+                    assert_eq!(resp.streaming_params[0].display_id, started_display_id);
+                    break;
+                }
+                _ => {}
+            }
         }
     }
 
