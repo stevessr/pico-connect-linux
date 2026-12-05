@@ -26,14 +26,17 @@ No PICO account sign-in is required; all communication stays on the local networ
 | **USB** | USB Mode Features | ⚠️ Unstable (not recommended) |
 | **DP-VR** | DisplayPort Video with WiFi Controller (`5176×2804@90Hz`) | ✅ Working |
 
-Documentation: [desktop streaming, input & audio](docs/DESKTOP.md) · [DP-VR configuration, clarity modes & debugging](docs/DPVR.md).
+Documentation:
+
+- [Desktop streaming, input & audio](docs/DESKTOP.md)
+- [DP-VR configuration, clarity modes & debugging](docs/DPVR.md)
 
 ## System Support
 
 | | Supported |
 | :--- | :--- |
-| **Desktop environment** | KDE Plasma 6 (Wayland, full support) · niri · X11 (basic support) |
-| **Video encoding** | NVIDIA NVENC · VA-API (AMD / Intel) · software encoding |
+| **Desktop environment** | KDE Plasma 6 (Wayland, full support), niri, X11 (basic support) |
+| **Video encoding** | NVIDIA NVENC, VA-API (AMD / Intel), software encoding |
 | **VR runtime** | SteamVR (Linux) |
 | **DP-VR** | PICO Space Pro; GPU with DisplayPort 1.4 and DSC; KDE Plasma 6 requires the KWin patch ([`patches/kwin`](patches/kwin/README.md)); verified on RTX 4090 |
 | **Audio** | PipeWire |
@@ -82,7 +85,7 @@ programs.pico-connect-linux = {
 ### First Use
 
 1. Start the GUI: `pico-connect-gui` (`./target/release/pico-connect-gui` when built from source).
-2. On the **SteamVR & Logs** page, click **Install & Register SteamVR Driver** (required once).
+2. On the **SteamVR** page, click **Install** next to *Install and register driver* (required once).
 3. On the headset, open PICO Connect, select this PC and start desktop or SteamVR streaming.
    **"Private Access (same account only)"** in the headset's PICO Connect settings must stay disabled; otherwise the
    PC cannot be discovered without signing in.

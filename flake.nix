@@ -74,7 +74,17 @@
 
           cargoLock = {
             lockFile = ./Cargo.lock;
+            # The GUI's Rune crates are git dependencies pinned to one revision in Cargo.lock.
+            allowBuiltinFetchGit = true;
           };
+
+          # rune-text embeds Rune's default fonts by a path relative to the `rune` crate in the Rune
+          # repository (`../../../rune/assets`); recreate that sibling in the vendored crates.
+          preBuild = ''
+            vendor="$NIX_BUILD_TOP/cargo-vendor-dir"
+            chmod u+w "$vendor"
+            ln -sfn "$vendor/rune-0.0.1" "$vendor/rune"
+          '';
 
           nativeBuildInputs = with pkgs'; [
             protobuf

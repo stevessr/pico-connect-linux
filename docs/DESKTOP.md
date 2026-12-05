@@ -19,7 +19,7 @@ When keyboard & mouse sharing (PCH) ends, any keys or buttons still held on the 
 
 While streaming, PC audio plays only in the headset and the headset microphone becomes the default input
 ("PICO Headset" / "PICO Headset Microphone"). Both are restored when streaming stops.
-Use `--keep-pc-audio` / `--keep-pc-mic` (or the *Streaming Audio* card in the control panel) to keep the PC's
+Use `--keep-pc-audio` / `--keep-pc-mic` (or *Audio* on the GUI's *Streaming* page) to keep the PC's
 speakers / microphone.
 
 ## Options (environment variables)

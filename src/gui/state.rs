@@ -1,0 +1,223 @@
+//! GUI state: configuration being edited, live runtime snapshots and transient UI state.
+
+use std::sync::mpsc;
+use std::sync::{Arc, RwLock};
+
+use rune::TextEdit;
+use rune_kit::NumberFieldState;
+
+use pico_connect_linux::desktop::pch_portal::{PchEdge, PchPortalHandle};
+use pico_connect_linux::proto::ps_rpc::pico_connect::DisplayInfo;
+use pico_connect_linux::runtime::{RuntimeHandle, RuntimeState};
+use pico_connect_linux::session::ServerConfig;
+use pico_connect_linux::vr::session::{VrTrackingHub, VrTrackingState};
+use pico_connect_linux::vr::steamvr_install::SteamVrStatus;
+
+pub const DEFAULT_PORT: u16 = 56137;
+pub const TOAST_SECS: f64 = 4.0;
+pub const STEAMVR_POLL_SECS: f64 = 2.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lang {
+    Zh,
+    En,
+}
+
+impl Lang {
+    pub fn detect() -> Self {
+        let lang = std::env::var("LANG").unwrap_or_default().to_lowercase();
+        if lang.starts_with("zh") {
+            Lang::Zh
+        } else {
+            Lang::En
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Page {
+    Overview,
+    Stream,
+    DpVr,
+    Desktop,
+    Tracking,
+    SteamVr,
+    Logs,
+}
+
+impl Page {
+    pub const ALL: [Page; 7] = [
+        Page::Overview,
+        Page::Stream,
+        Page::DpVr,
+        Page::Desktop,
+        Page::Tracking,
+        Page::SteamVr,
+        Page::Logs,
+    ];
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        let (zh, en) = match self {
+            Page::Overview => ("概览", "Overview"),
+            Page::Stream => ("串流", "Streaming"),
+            Page::DpVr => ("DP-VR", "DP-VR"),
+            Page::Desktop => ("桌面与键鼠", "Desktop & Input"),
+            Page::Tracking => ("面部与眼动", "Face & Eyes"),
+            Page::SteamVr => ("SteamVR", "SteamVR"),
+            Page::Logs => ("日志", "Logs"),
+        };
+        if lang == Lang::Zh { zh } else { en }
+    }
+}
+
+/// Results from background work, drained on the UI thread every frame.
+pub enum Event {
+    SteamVr(SteamVrStatus),
+    Displays(Vec<DisplayInfo>),
+    Toast(String, bool),
+}
+
+pub struct Toast {
+    pub msg: String,
+    pub ok: bool,
+    pub at: f64,
+}
+
+/// Owns the tokio runtime and the server instance the GUI controls.
+pub struct Core {
+    pub rt: tokio::runtime::Runtime,
+    pub hub: Arc<VrTrackingHub>,
+    pub status: Arc<RwLock<RuntimeState>>,
+    pub handle: Option<RuntimeHandle>,
+    pub tx: mpsc::Sender<Event>,
+    pub rx: mpsc::Receiver<Event>,
+}
+
+pub struct Gui {
+    pub core: Core,
+    /// Headless snapshot or demo scene: the view shows fixed data and no service runs.
+    pub demo: bool,
+    pub lang: Lang,
+    pub page: Page,
+    /// Key of the open dropdown, if any.
+    pub open: Option<&'static str>,
+    pub now: f64,
+    pub toast: Option<Toast>,
+
+    pub cfg: ServerConfig,
+    pub bind_port: u16,
+    pub enable_usb: bool,
+    pub host_name: TextEdit,
+    pub osc_target: TextEdit,
+    pub port_field: NumberFieldState,
+    pub vr_w_field: NumberFieldState,
+    pub vr_h_field: NumberFieldState,
+
+    pub displays_edit: Vec<DisplayInfo>,
+    pub displays_rev: u64,
+    pub origin_fields: Vec<(NumberFieldState, NumberFieldState)>,
+
+    pub pch_edge: PchEdge,
+    pub pch_portal: Option<PchPortalHandle>,
+    pub pad_active: bool,
+    pub pad_last: (f32, f32),
+
+    pub st: RuntimeState,
+    pub vr: VrTrackingState,
+    pub captured: u64,
+    pub steamvr: SteamVrStatus,
+    pub steamvr_inflight: bool,
+    pub last_steamvr_poll: f64,
+}
+
+impl Gui {
+    pub fn new(demo: bool) -> Self {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let hub = {
+            let _g = rt.enter();
+            VrTrackingHub::new()
+        };
+        let (tx, rx) = mpsc::channel();
+        let cfg = ServerConfig::default();
+        let status = Arc::new(RwLock::new(RuntimeState::default()));
+        let st = status.read().map(|g| g.clone()).unwrap_or_default();
+        let mut gui = Gui {
+            core: Core {
+                rt,
+                hub,
+                status,
+                handle: None,
+                tx,
+                rx,
+            },
+            demo,
+            lang: Lang::detect(),
+            page: Page::Overview,
+            open: None,
+            now: 0.0,
+            toast: None,
+            host_name: TextEdit::new(cfg.device_name.clone()),
+            osc_target: TextEdit::new(cfg.osc_target.to_string()),
+            port_field: NumberFieldState::new(Some(DEFAULT_PORT as f64)),
+            vr_w_field: NumberFieldState::new(Some(cfg.vr_width as f64)),
+            vr_h_field: NumberFieldState::new(Some(cfg.vr_height as f64)),
+            cfg,
+            bind_port: DEFAULT_PORT,
+            enable_usb: true,
+            displays_edit: Vec::new(),
+            displays_rev: 0,
+            origin_fields: Vec::new(),
+            pch_edge: PchEdge::All,
+            pch_portal: None,
+            pad_active: false,
+            pad_last: (0.0, 0.0),
+            st,
+            vr: VrTrackingState::default(),
+            captured: 0,
+            steamvr: SteamVrStatus::default(),
+            steamvr_inflight: false,
+            last_steamvr_poll: -10.0,
+        };
+        gui.set_displays(gui.st.displays.clone(), gui.st.displays_revision);
+        gui
+    }
+
+    pub fn t<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
+        if self.lang == Lang::Zh { zh } else { en }
+    }
+
+    pub fn running(&self) -> bool {
+        self.core.handle.is_some() || (self.demo && self.st.running)
+    }
+
+    pub fn toast(&mut self, msg: impl Into<String>, ok: bool) {
+        self.toast = Some(Toast {
+            msg: msg.into(),
+            ok,
+            at: self.now,
+        });
+    }
+
+    /// Replace the editable display list (and the origin fields that edit it).
+    pub fn set_displays(&mut self, displays: Vec<DisplayInfo>, rev: u64) {
+        self.origin_fields = displays
+            .iter()
+            .map(|d| {
+                (
+                    NumberFieldState::new(Some(d.origin_x as f64)),
+                    NumberFieldState::new(Some(d.origin_y as f64)),
+                )
+            })
+            .collect();
+        self.displays_edit = displays;
+        self.displays_rev = rev;
+    }
+
+    pub fn sync_vr_fields(&mut self) {
+        self.vr_w_field.set_value(Some(self.cfg.vr_width as f64));
+        self.vr_h_field.set_value(Some(self.cfg.vr_height as f64));
+    }
+}

@@ -26,14 +26,17 @@ pico-connect-linux 是 PICO 互联（PICO Connect）PC 端的开源 Linux 实现
 | **USB** | USB 模式相关功能 | ⚠️ 不稳定（不推荐使用） |
 | **DP-VR** | DP 传输画面 + WiFi 控制（`5176×2804@90Hz`） | ✅ 正常 |
 
-详细说明：[桌面串流、输入与音频](docs/DESKTOP_ZH.md) · [DP-VR 配置、清晰度档位与调试](docs/DPVR_ZH.md)。
+详细说明：
+
+- [桌面串流、输入与音频](docs/DESKTOP_ZH.md)
+- [DP-VR 配置、清晰度档位与调试](docs/DPVR_ZH.md)
 
 ## 系统支持
 
 | | 支持情况 |
 | :--- | :--- |
-| **桌面环境** | KDE Plasma 6（Wayland，完整支持）· niri · X11（基础支持） |
-| **视频编码** | NVIDIA NVENC · VA-API（AMD / Intel）· 软件编码 |
+| **桌面环境** | KDE Plasma 6（Wayland，完整支持）、niri、X11（基础支持） |
+| **视频编码** | NVIDIA NVENC、VA-API（AMD / Intel）、软件编码 |
 | **VR 运行时** | SteamVR（Linux） |
 | **DP-VR** | PICO Space Pro；显卡需支持 DisplayPort 1.4 与 DSC；KDE Plasma 6 需应用 KWin 补丁（[`patches/kwin`](patches/kwin/README.md)）；已在 RTX 4090 上验证 |
 | **音频** | PipeWire |
@@ -82,7 +85,7 @@ programs.pico-connect-linux = {
 ### 首次使用
 
 1. 启动图形界面：`pico-connect-gui`（源码构建时为 `./target/release/pico-connect-gui`）。
-2. 在 **SteamVR 与日志** 页点击 **安装并注册 SteamVR 驱动**（仅需一次）。
+2. 在 **SteamVR** 页「安装并注册驱动」一项点击 **安装**（仅需一次）。
 3. 在头显中打开 PICO 互联，选择本机，开始桌面或 SteamVR 串流。
    头显 PICO 互联设置中的「**仅允许同一账号连接 / Private Access**」需保持关闭，否则未登录时无法发现主机。
 

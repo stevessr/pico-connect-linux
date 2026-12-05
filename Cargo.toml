@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [[bin]]
 name = "pico-connect-gui"
-path = "src/bin/gui.rs"
+path = "src/gui/main.rs"
 
 [dependencies]
 wayland-client = "0.31"
@@ -20,8 +20,9 @@ anyhow = "1.0"
 ashpd = { version = "0.14", features = ["input_capture", "screencast"] }
 bytes = "1.10"
 clap = { version = "4.5", features = ["derive"] }
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
-egui = "0.31"
+# GUI: Rune (pre-release, pinned to a `dev` revision; keep the [patch.crates-io] block below on the same rev).
+rune = { git = "https://github.com/anomalyco/rune", rev = "7e158f0a5db3a7845d274c82d29d51c23104c0e1" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "7e158f0a5db3a7845d274c82d29d51c23104c0e1", default-features = false }
 futures-util = "0.3"
 libc = "0.2"
 mdns-sd = "0.13"
@@ -40,3 +41,16 @@ uuid = { version = "1.15", features = ["v4"] }
 
 [build-dependencies]
 prost-build = "0.13"
+
+# Rune ships patched copies of these crates; Cargo does not inherit [patch] from a git dependency,
+# so every Rune app repeats this block at the same rev as the `rune` dependency above.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "7e158f0a5db3a7845d274c82d29d51c23104c0e1" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "7e158f0a5db3a7845d274c82d29d51c23104c0e1" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "7e158f0a5db3a7845d274c82d29d51c23104c0e1" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "7e158f0a5db3a7845d274c82d29d51c23104c0e1" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "7e158f0a5db3a7845d274c82d29d51c23104c0e1" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "7e158f0a5db3a7845d274c82d29d51c23104c0e1" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "7e158f0a5db3a7845d274c82d29d51c23104c0e1" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "7e158f0a5db3a7845d274c82d29d51c23104c0e1" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "7e158f0a5db3a7845d274c82d29d51c23104c0e1" }
