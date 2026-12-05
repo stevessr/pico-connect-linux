@@ -33,9 +33,16 @@ const MAX_LOG_LINES: usize = 250;
 /// Live control command sent from GUI/CLI to active connected HMD session(s).
 #[derive(Debug, Clone)]
 pub enum TrackingControlCmd {
-    SetFaceTracking { enable: bool, mode: FaceTrackingMode },
-    SetEyeTracking { enable: bool },
-    SetHandTracking { enable: bool },
+    SetFaceTracking {
+        enable: bool,
+        mode: FaceTrackingMode,
+    },
+    SetEyeTracking {
+        enable: bool,
+    },
+    SetHandTracking {
+        enable: bool,
+    },
     /// Push updated official `config_json` via `ChangeConfigEvent` (SR, sharpening, gamma, color, ASW, etc.)
     PushConfigJson(String),
     /// Toggle SSW / ASW half-frame-rate interpolation (`ChangeHalfFrameRateFlagEvent`)
@@ -43,7 +50,10 @@ pub enum TrackingControlCmd {
     /// Enable/disable PC-to-HMD reverse mouse/keyboard sharing (`PCHEnableEvent`)
     SetPchEnabled(bool),
     /// Activate/deactivate HMD cursor focus (`PCHRequestEvent` with exact exit display & edge coords)
-    SetPchActive { active: bool, show_cursor: bool },
+    SetPchActive {
+        active: bool,
+        show_cursor: bool,
+    },
     /// Request PCH edge handover to/from HMD (`PCHRequestEvent` only — no `PCHActiveEvent` bounce!)
     SetPchRequest {
         active: bool,
@@ -55,13 +65,18 @@ pub enum TrackingControlCmd {
     SendPchInput(InputDeviceEvent),
     /// Notify Wayland InputCapture portal to release cursor back to PC desktop (HMD returned focus).
     /// Optional `cursor_pos` is the Wayland logical `(x, y)` coordinate to warp the desktop cursor to.
-    ReleasePchCapture { cursor_pos: Option<(f64, f64)> },
+    ReleasePchCapture {
+        cursor_pos: Option<(f64, f64)>,
+    },
     /// Update PC monitor layout coordinates (`UpdateDisplayLayoutEvent` + `PCHWindowMapEvent`)
     UpdateDisplayLayout(Vec<DisplayInfo>),
     /// Toggle whether HMD/GUI layout changes are also applied to Linux desktop (`kscreen-doctor`/`xrandr`)
     SetSyncLayoutToOs(bool),
     /// Audio routing while streaming (applies to the next started audio stream pair)
-    SetAudioRouting { keep_pc_output: bool, keep_pc_mic: bool },
+    SetAudioRouting {
+        keep_pc_output: bool,
+        keep_pc_mic: bool,
+    },
     /// Notify active HMD session(s) when SteamVR `driver_pico_linux.so` connects or disconnects
     SteamVrDriverStateChanged(bool),
     /// Live sync VR resolution / refresh rate / DP-VR settings from GUI to active PeerSession(s)
@@ -153,10 +168,10 @@ impl RuntimeState {
 }
 
 pub fn push_runtime_log(status: &Option<Arc<RwLock<RuntimeState>>>, msg: impl Into<String>) {
-    if let Some(st) = status {
-        if let Ok(mut guard) = st.write() {
-            guard.push_log(msg);
-        }
+    if let Some(st) = status
+        && let Ok(mut guard) = st.write()
+    {
+        guard.push_log(msg);
     }
 }
 
@@ -168,7 +183,6 @@ pub struct RuntimeHandle {
     pub haptic_tx: broadcast::Sender<ControllerVibrationEvent>,
     pub tracking_cmd_tx: broadcast::Sender<TrackingControlCmd>,
     pub pch_input_tx: broadcast::Sender<InputDeviceEvent>,
-    pub manual_connect_tx: mpsc::Sender<SocketAddr>,
     live_cfg: Arc<RwLock<ServerConfig>>,
     auto_pch_portal: Mutex<Option<PchPortalHandle>>,
     stop_tx: watch::Sender<bool>,
@@ -178,10 +192,10 @@ impl RuntimeHandle {
     pub fn stop(&self) {
         let already_stopped = *self.stop_tx.borrow();
         let _ = self.stop_tx.send(true);
-        if let Ok(mut guard) = self.auto_pch_portal.lock() {
-            if let Some(h) = guard.take() {
-                h.stop();
-            }
+        if let Ok(mut guard) = self.auto_pch_portal.lock()
+            && let Some(h) = guard.take()
+        {
+            h.stop();
         }
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let mgr = self.vdisp_mgr.clone();
@@ -189,17 +203,16 @@ impl RuntimeHandle {
                 mgr.close_all().await;
             });
         }
-        if !already_stopped {
-            if let Ok(mut st) = self.status.write() {
-                st.running = false;
-                st.connected_peer = None;
-                let before = st.displays.len();
-                st.displays.retain(|d| !d.display_id.starts_with("virtual-"));
-                if st.displays.len() != before {
-                    st.displays_revision = st.displays_revision.wrapping_add(1);
-                }
-                st.push_log("PICO Connect service stopped");
+        if !already_stopped && let Ok(mut st) = self.status.write() {
+            st.running = false;
+            st.connected_peer = None;
+            let before = st.displays.len();
+            st.displays
+                .retain(|d| !d.display_id.starts_with("virtual-"));
+            if st.displays.len() != before {
+                st.displays_revision = st.displays_revision.wrapping_add(1);
             }
+            st.push_log("PICO Connect service stopped");
         }
     }
 
@@ -251,15 +264,11 @@ impl RuntimeHandle {
         });
     }
 
-    pub fn connect_peer(&self, addr: SocketAddr) {
-        let _ = self.manual_connect_tx.try_send(addr);
-    }
-
     pub fn start_pch_edge_barrier(&self, edge: PchEdge) -> PchPortalHandle {
-        if let Ok(mut guard) = self.auto_pch_portal.lock() {
-            if let Some(prev) = guard.take() {
-                prev.stop();
-            }
+        if let Ok(mut guard) = self.auto_pch_portal.lock()
+            && let Some(prev) = guard.take()
+        {
+            prev.stop();
         }
         spawn_wayland_pch_barrier(
             edge,
@@ -333,7 +342,6 @@ pub async fn start_server_runtime(
     let (haptic_tx, _) = broadcast::channel::<ControllerVibrationEvent>(64);
     let (tracking_cmd_tx, _) = broadcast::channel::<TrackingControlCmd>(64);
     let (pch_input_tx, _) = broadcast::channel::<InputDeviceEvent>(512);
-    let (manual_connect_tx, mut manual_connect_rx) = mpsc::channel::<SocketAddr>(16);
 
     if let Some(ipc_path) = vr_ipc_socket {
         vr_hub.spawn_ipc_server(ipc_path, stop_rx.clone());
@@ -402,18 +410,12 @@ pub async fn start_server_runtime(
         disc_tx.clone(),
         stop_rx.clone(),
     );
-    spawn_mdns_discovery(
-        cfg.service_id.clone(),
-        local_port,
-        disc_tx,
-        stop_rx.clone(),
-    );
+    spawn_mdns_discovery(cfg.service_id.clone(), local_port, disc_tx, stop_rx.clone());
 
     // Start USB bulk watcher
     let (usb_tx, mut usb_rx) = mpsc::channel(8);
     if enable_usb {
         spawn_usb_watcher(usb_tx, stop_rx.clone());
-
     }
 
     // DP-desktop keeper: KWin remembers the PICO DP output as disabled after a DP-VR lease
@@ -469,7 +471,6 @@ pub async fn start_server_runtime(
         haptic_tx: haptic_tx.clone(),
         tracking_cmd_tx: tracking_cmd_tx.clone(),
         pch_input_tx: pch_input_tx.clone(),
-        manual_connect_tx,
         live_cfg: Arc::clone(&live_cfg),
         auto_pch_portal: Mutex::new(auto_pch_handle),
         stop_tx: stop_tx.clone(),
@@ -560,42 +561,6 @@ pub async fn start_server_runtime(
                     .with_virtual_displays(vdisp_mgr.clone());
                     tokio::spawn(async move {
                         sess.run(usb_pkt_rx, true).await;
-                    });
-                }
-                Some(addr) = manual_connect_rx.recv() => {
-                    info!(addr = %addr, "initiating manual TCP connection to PICO HMD");
-                    push_runtime_log(&Some(Arc::clone(&status)), format!("Connecting to HMD {addr}..."));
-                    let c = live_cfg.read().unwrap().clone();
-                    let hub = Arc::clone(&vr_hub);
-                    let st = Arc::clone(&status);
-                    let h_rx = haptic_tx.subscribe();
-                    let t_tx = tracking_cmd_tx.clone();
-                    let t_rx = tracking_cmd_tx.subscribe();
-                    let p_rx = pch_input_tx.subscribe();
-                    let s_rx = stop_rx.clone();
-                    let vd = vdisp_mgr.clone();
-                    tokio::spawn(async move {
-                        match connect_tcp(addr).await {
-                            Ok((sender, rx)) => {
-                                let sess = PeerSession::with_runtime(
-                                    c,
-                                    sender,
-                                    hub,
-                                    Some(st),
-                                    Some(h_rx),
-                                    Some(t_rx),
-                                    Some(s_rx),
-                                )
-                                .with_pch_input(p_rx)
-                                .with_tracking_cmd_tx(t_tx)
-                                .with_virtual_displays(vd);
-                                sess.run(rx, true).await;
-                            }
-                            Err(e) => {
-                                warn!(addr = %addr, "manual connect failed: {e}");
-                                push_runtime_log(&Some(st), format!("Failed connecting to {addr}: {e}"));
-                            }
-                        }
                     });
                 }
                 Some(peer) = disc_rx.recv() => {

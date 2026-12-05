@@ -197,7 +197,7 @@ pub struct EncodedEyePacketHeader {
     pub width: u32,
     pub height: u32,
     pub payload_len: u32,
-    pub flags: u32,       // bit 0 = IDR
+    pub flags: u32, // bit 0 = IDR
     pub orientation: [f32; 4],
     pub position: [f32; 3],
     pub gaze: [f32; 2],
@@ -416,14 +416,13 @@ pub fn spawn_steamvr_driver_bridge(
             }
         }
         let _ = driver_connected_tx.send(false);
-        if let Some(id) = bound_id {
-            if std::fs::metadata(&sock_path)
+        if let Some(id) = bound_id
+            && std::fs::metadata(&sock_path)
                 .ok()
                 .map(|m| (m.dev(), m.ino()))
                 == Some(id)
-            {
-                let _ = std::fs::remove_file(&sock_path);
-            }
+        {
+            let _ = std::fs::remove_file(&sock_path);
         }
         debug!("SteamVR driver bridge stopped");
     });
@@ -437,6 +436,9 @@ pub struct SteamVrShmReader {
 }
 
 unsafe impl Send for SteamVrShmReader {}
+
+/// Left eye RGBA, right eye RGBA, frame timestamp (ns), left and right 2D gaze.
+pub type StereoRgba = (Vec<u8>, Vec<u8>, i64, [f32; 2], [f32; 2]);
 
 impl SteamVrShmReader {
     pub fn open_or_create() -> anyhow::Result<Self> {
@@ -474,11 +476,7 @@ impl SteamVrShmReader {
     /// `dst_w x dst_h` (4 bytes/px).
     /// When dimensions match (`eye_src_w == dst_w && src_h == dst_h && !is_bgra`),
     /// uses contiguous row `copy_from_slice` memcpys (~50x faster than pixel-wise RGB24).
-    pub fn try_read_stereo_rgba(
-        &mut self,
-        dst_w: usize,
-        dst_h: usize,
-    ) -> Option<(Vec<u8>, Vec<u8>, i64, [f32; 2], [f32; 2])> {
+    pub fn try_read_stereo_rgba(&mut self, dst_w: usize, dst_h: usize) -> Option<StereoRgba> {
         if dst_w == 0 || dst_h == 0 {
             return None;
         }
@@ -602,14 +600,16 @@ impl SteamVrShmReader {
         if src_w < 4
             || src_h < 4
             || stride < src_w.saturating_mul(4)
-            || stride.checked_mul(src_h).map(|n| n > SHM_SLOT_CAPACITY).unwrap_or(true)
+            || stride
+                .checked_mul(src_h)
+                .map(|n| n > SHM_SLOT_CAPACITY)
+                .unwrap_or(true)
         {
             return None;
         }
 
-        let pixels = unsafe {
-            std::slice::from_raw_parts(self.ptr.add(SHM_HEADER_SIZE), stride * src_h)
-        };
+        let pixels =
+            unsafe { std::slice::from_raw_parts(self.ptr.add(SHM_HEADER_SIZE), stride * src_h) };
         let eye_src_w = src_w / 2;
         let mut left = vec![0u8; dst_w * dst_h * 3];
         let mut right = vec![0u8; dst_w * dst_h * 3];

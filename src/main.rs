@@ -210,10 +210,6 @@ struct Args {
     #[arg(long)]
     no_usb: bool,
 
-    /// Manually connect to a PICO headset TCP address (e.g. 192.168.1.42:54321)
-    #[arg(long)]
-    connect: Option<SocketAddr>,
-
     /// Path for the local Unix socket streaming 6DoF + Face/Eye tracking JSON lines
     #[arg(long)]
     vr_ipc_socket: Option<PathBuf>,
@@ -243,14 +239,25 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
     if args.install_steamvr {
-        let dp_mode = if args.dpvr { args.dpvr_clarity.clamp(1, 3) } else { 0 };
+        let dp_mode = if args.dpvr {
+            args.dpvr_clarity.clamp(1, 3)
+        } else {
+            0
+        };
         let (eff_w, eff_h) = match dp_mode {
             1 => (2800, 2588),
             2 => (4200, 3882),
             3 => (5600, 5176),
-            _ => (args.vr_width.clamp(320, 8192) & !1, args.vr_height.clamp(320, 8192) & !1),
+            _ => (
+                args.vr_width.clamp(320, 8192) & !1,
+                args.vr_height.clamp(320, 8192) & !1,
+            ),
         };
-        let eff_fps = if dp_mode > 0 { 90 } else { args.vr_fps.clamp(30, 144) };
+        let eff_fps = if dp_mode > 0 {
+            90
+        } else {
+            args.vr_fps.clamp(30, 144)
+        };
         let _ = write_driver_full_config(eff_w, eff_h, eff_fps, dp_mode, args.dpvr_rotation);
         let msg = install_and_register_steamvr(args.with_vk_layer)?;
         println!("{msg}");
@@ -318,7 +325,11 @@ async fn main() -> anyhow::Result<()> {
         super_resolution: args.super_resolution,
         sharpen_rate: args.sharpen_rate.min(100),
         desktop_sharpen_rate: args.desktop_sharpen.min(100),
-        gamma: if args.gamma.is_finite() { args.gamma.clamp(0.5, 1.5) } else { 1.0 },
+        gamma: if args.gamma.is_finite() {
+            args.gamma.clamp(0.5, 1.5)
+        } else {
+            1.0
+        },
         color_mode: args.color_mode,
         auto_bitrate: args.auto_bitrate,
         frame_buffer: !args.no_frame_buffer,
@@ -370,10 +381,6 @@ async fn main() -> anyhow::Result<()> {
         status,
     )
     .await?;
-
-    if let Some(addr) = args.connect {
-        handle.connect_peer(addr);
-    }
 
     tokio::signal::ctrl_c().await?;
     info!("shutting down pico-connect-linux");

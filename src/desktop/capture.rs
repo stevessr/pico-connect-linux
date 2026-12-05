@@ -226,7 +226,10 @@ impl OutputTransform {
             "Flipped" => (false, ",transpose_vaapi=dir=hflip"),
             "Flipped90" => (true, ",transpose_vaapi=dir=clock,transpose_vaapi=dir=hflip"),
             "Flipped180" => (false, ",transpose_vaapi=dir=vflip"),
-            "Flipped270" => (true, ",transpose_vaapi=dir=cclock,transpose_vaapi=dir=hflip"),
+            "Flipped270" => (
+                true,
+                ",transpose_vaapi=dir=cclock,transpose_vaapi=dir=hflip",
+            ),
             _ => return None,
         };
         Some(Self { swap, filters })
@@ -264,7 +267,10 @@ fn dmabuf_args(
     };
     let rate = cfg.bitrate_kbps.max(500);
     let gop = (cfg.fps / 2).max(15);
-    let filter = format!("scale_vaapi=w={w}:h={h}:format=nv12:mode=fast{}", transform.filters);
+    let filter = format!(
+        "scale_vaapi=w={w}:h={h}:format=nv12:mode=fast{}",
+        transform.filters
+    );
     let mut args: Vec<String> = [
         "-o",
         output,
@@ -425,7 +431,8 @@ pub fn spawn_desktop_video_streamer(
             let size_arg = format!("{}x{}", cfg.width, cfg.height);
             let fps_arg = cfg.fps.to_string();
 
-            let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
+            let mut args: Vec<String> =
+                vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
             args.extend(pre_input);
             // Keep the producer in this iteration's scope: stream stop, IDR
             // restarts and encoder fallback must also close the Wayland client.
@@ -456,13 +463,27 @@ pub fn spawn_desktop_video_streamer(
                     );
                 }
                 CaptureSource::Screencopy => {
-                    let output = physical_output.as_deref().expect("physical screencopy output");
+                    let output = physical_output
+                        .as_deref()
+                        .expect("physical screencopy output");
                     // wf-recorder handles wl_output transforms and shm stride. NUT
                     // preserves frame dimensions/pixel format without a lossy encode.
                     let proc = screencopy_command()
                         .args([
-                            "-o", output, "--no-dmabuf", "-D", "-r", &fps_arg, "-c", "rawvideo",
-                            "-x", "yuv420p", "-m", "nut", "-f", "pipe:1",
+                            "-o",
+                            output,
+                            "--no-dmabuf",
+                            "-D",
+                            "-r",
+                            &fps_arg,
+                            "-c",
+                            "rawvideo",
+                            "-x",
+                            "yuv420p",
+                            "-m",
+                            "nut",
+                            "-f",
+                            "pipe:1",
                         ])
                         .stdin(Stdio::null())
                         .stdout(Stdio::piped())
@@ -503,17 +524,23 @@ pub fn spawn_desktop_video_streamer(
                 CaptureSource::X11 => {
                     let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
                     args.extend([
-                        "-f".into(), "x11grab".into(),
-                        "-framerate".into(), fps_arg,
-                        "-video_size".into(), size_arg,
-                        "-i".into(), display,
+                        "-f".into(),
+                        "x11grab".into(),
+                        "-framerate".into(),
+                        fps_arg,
+                        "-video_size".into(),
+                        size_arg,
+                        "-i".into(),
+                        display,
                     ]);
                 }
                 _ => {
                     args.extend([
                         "-re".into(),
-                        "-f".into(), "lavfi".into(),
-                        "-i".into(), format!("testsrc2=size={size_arg}:rate={fps_arg}"),
+                        "-f".into(),
+                        "lavfi".into(),
+                        "-i".into(),
+                        format!("testsrc2=size={size_arg}:rate={fps_arg}"),
                     ]);
                 }
             }
@@ -684,8 +711,14 @@ pub fn spawn_desktop_video_streamer(
 
 fn gst_nvenc_element(codec: VideoCodecType) -> Option<(&'static str, &'static str)> {
     let pair = match codec {
-        VideoCodecType::KH265 => ("nvh265enc", "video/x-h265,stream-format=byte-stream,alignment=au"),
-        VideoCodecType::KH264 => ("nvh264enc", "video/x-h264,stream-format=byte-stream,alignment=au"),
+        VideoCodecType::KH265 => (
+            "nvh265enc",
+            "video/x-h265,stream-format=byte-stream,alignment=au",
+        ),
+        VideoCodecType::KH264 => (
+            "nvh264enc",
+            "video/x-h264,stream-format=byte-stream,alignment=au",
+        ),
         _ => return None,
     };
     let ok = std::process::Command::new("gst-inspect-1.0")
@@ -703,6 +736,7 @@ fn gst_nvenc_element(codec: VideoCodecType) -> Option<(&'static str, &'static st
 ///   SINGLE-PROCESS 100% GPU pipeline directly from PipeWire BGRx/BGRA/NV12 into NVENC with ZERO
 ///   CPU color conversion, ZERO CPU scaling, and ZERO raw-pixel pipe copy (~2-4ms latency, 60-144fps!).
 /// - On AMD/Intel/Software or AV1, falls back to kernel-piped `gst-launch-1.0 -> ffmpeg`.
+///
 /// Opens a fresh exclusive `OpenPipeWireRemote` FD per launch so multi-display and IDR restarts
 /// never share or corrupt a PipeWire Unix socket.
 #[allow(clippy::too_many_arguments)]
@@ -810,17 +844,15 @@ async fn run_gstreamer_pipewire_capture(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
-            if use_fd {
-                if let Some(ref owned_fd) = pw.pw_fd {
-                    let raw_fd = owned_fd.as_raw_fd();
-                    unsafe {
-                        gst_cmd.pre_exec(move || {
-                            if libc::dup2(raw_fd, 3) < 0 {
-                                return Err(std::io::Error::last_os_error());
-                            }
-                            Ok(())
-                        });
-                    }
+            if use_fd && let Some(ref owned_fd) = pw.pw_fd {
+                let raw_fd = owned_fd.as_raw_fd();
+                unsafe {
+                    gst_cmd.pre_exec(move || {
+                        if libc::dup2(raw_fd, 3) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
                 }
             }
 
@@ -990,18 +1022,16 @@ async fn run_gstreamer_pipewire_capture(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if use_fd {
-            if let Some(ref owned_fd) = pw.pw_fd {
-                let raw_fd = owned_fd.as_raw_fd();
-                // SAFETY: `dup2` is async-signal-safe and clears `FD_CLOEXEC` on fd 3 for the child.
-                unsafe {
-                    gst_cmd.pre_exec(move || {
-                        if libc::dup2(raw_fd, 3) < 0 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        Ok(())
-                    });
-                }
+        if use_fd && let Some(ref owned_fd) = pw.pw_fd {
+            let raw_fd = owned_fd.as_raw_fd();
+            // SAFETY: `dup2` is async-signal-safe and clears `FD_CLOEXEC` on fd 3 for the child.
+            unsafe {
+                gst_cmd.pre_exec(move || {
+                    if libc::dup2(raw_fd, 3) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
             }
         }
 
@@ -1023,18 +1053,15 @@ async fn run_gstreamer_pipewire_capture(
         if let Some(stderr) = gst_child.stderr.take() {
             spawn_stderr_drain(stderr, "pipewire-gst");
         }
-        let gst_stdout_std: Stdio = match gst_child
-            .stdout
-            .take()
-            .and_then(|s| s.into_owned_fd().ok())
-        {
-            Some(fd) => Stdio::from(fd),
-            None => {
-                let _ = gst_child.kill().await;
-                warn!(display = %display_id, "failed to convert gst-launch stdout to raw fd");
-                return;
-            }
-        };
+        let gst_stdout_std: Stdio =
+            match gst_child.stdout.take().and_then(|s| s.into_owned_fd().ok()) {
+                Some(fd) => Stdio::from(fd),
+                None => {
+                    let _ = gst_child.kill().await;
+                    warn!(display = %display_id, "failed to convert gst-launch stdout to raw fd");
+                    return;
+                }
+            };
 
         let mut ff_cfg = cfg.clone();
         ff_cfg.width = enc_w;
@@ -1220,12 +1247,19 @@ mod direct_screencopy_tests {
             ("180", "900:h=1440", ",transpose_vaapi=dir=reversal"),
         ] {
             let args = dmabuf_args(&cfg, "DP-1", OutputTransform::parse(name).unwrap(), true);
-            assert!(args.contains(&format!("scale_vaapi=w={size}:format=nv12:mode=fast{rotate}")));
+            assert!(args.contains(&format!(
+                "scale_vaapi=w={size}:format=nv12:mode=fast{rotate}"
+            )));
             assert!(args.contains(&"h264_vaapi".into()));
             assert!(args.windows(2).any(|p| p == ["-p", "low_power=1"]));
             assert!(args.windows(2).any(|p| p == ["-p", "g=30"]));
-            assert!(!args.iter().any(|s| matches!(s.as_str(), "-d" | "--no-dmabuf")
-                || s.contains("hwupload") || s.contains("hwdownload")));
+            assert!(
+                !args
+                    .iter()
+                    .any(|s| matches!(s.as_str(), "-d" | "--no-dmabuf")
+                        || s.contains("hwupload")
+                        || s.contains("hwdownload"))
+            );
         }
         assert!(OutputTransform::parse("unknown").is_none());
     }

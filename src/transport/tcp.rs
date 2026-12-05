@@ -88,7 +88,8 @@ fn is_tcp_congested(prev: Option<TcpInfoSnapshot>, cur: TcpInfoSnapshot) -> bool
     }
     // High RTT (> 45 ms) combined with nearly saturated congestion window (>= 85% in-flight)
     let high_rtt = cur.rtt_us >= 45_000;
-    let saturated_cwnd = cur.snd_cwnd >= 4 && cur.unacked.saturating_mul(100) >= cur.snd_cwnd.saturating_mul(85);
+    let saturated_cwnd =
+        cur.snd_cwnd >= 4 && cur.unacked.saturating_mul(100) >= cur.snd_cwnd.saturating_mul(85);
     high_rtt && saturated_cwnd
 }
 
@@ -125,7 +126,9 @@ impl QueuedVideoQueue {
         }
         let sz = pkt.payload.len();
         let mut g = self.inner.lock().unwrap();
-        if g.items.len() >= MAX_VIDEO_QUEUE_PACKETS || g.total_bytes.saturating_add(sz) > MAX_VIDEO_QUEUE_BYTES {
+        if g.items.len() >= MAX_VIDEO_QUEUE_PACKETS
+            || g.total_bytes.saturating_add(sz) > MAX_VIDEO_QUEUE_BYTES
+        {
             return false;
         }
         g.total_bytes += sz;
@@ -511,7 +514,8 @@ pub async fn peek_reconnect_hello(stream: &mut TcpStream) -> Result<Option<u64>>
     if len != 12 {
         anyhow::bail!("invalid PRC1 reconnect hello length: {len}");
     }
-    let token = parse_reconnect_hello(&frame[5..17]).context("invalid PRC1 reconnect hello payload")?;
+    let token =
+        parse_reconnect_hello(&frame[5..17]).context("invalid PRC1 reconnect hello payload")?;
     Ok(Some(token))
 }
 
@@ -597,7 +601,9 @@ pub fn spawn_tcp_transport(
 }
 
 /// Dial an HMD's TCP service port with automatic 17-byte `PRC1` reconnect hello & 5s transparent recovery.
-pub async fn connect_tcp(addr: SocketAddr) -> Result<(PeerSender, mpsc::Receiver<TransportPacket>)> {
+pub async fn connect_tcp(
+    addr: SocketAddr,
+) -> Result<(PeerSender, mpsc::Receiver<TransportPacket>)> {
     let mut stream = TcpStream::connect(addr)
         .await
         .with_context(|| format!("connecting to PICO HMD at {addr}"))?;
@@ -689,7 +695,7 @@ async fn run_writer_half(
                 }
                 // 2. Poll Linux kernel TCP_INFO for RTT/cwnd saturation or retransmit spikes
                 if let Some(cur) = read_tcp_info(raw_fd) {
-                    let cooldown_ok = last_purge.map_or(true, |t| t.elapsed() >= TCP_PURGE_COOLDOWN);
+                    let cooldown_ok = last_purge.is_none_or(|t| t.elapsed() >= TCP_PURGE_COOLDOWN);
                     if is_tcp_congested(prev_info, cur) && cooldown_ok {
                         let (cnt, bytes, oldest) = video_queue.purge_all();
                         if cnt > 0 {
@@ -993,7 +999,9 @@ fn spawn_tcp_transport_internal(
             // Enter 5-second transparent recovery window (official TransportClientTcp3 / TransportSessionTcp3)
             match &mut mode {
                 ReconnectMode::Disabled => break,
-                ReconnectMode::Server { token, rebind_rx, .. } => {
+                ReconnectMode::Server {
+                    token, rebind_rx, ..
+                } => {
                     warn!(
                         peer = %addr_sup,
                         token = format_args!("{:#018x}", *token),
@@ -1032,7 +1040,8 @@ fn spawn_tcp_transport_internal(
                     let deadline = tokio::time::Instant::now() + RECOVERY_WINDOW;
                     let mut reconnected: Option<TcpStream> = None;
                     while tokio::time::Instant::now() < deadline && !cur_in_tx.is_closed() {
-                        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        let remain =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
                         let attempt_timeout = remain.min(CLIENT_RECONNECT_ATTEMPT_TIMEOUT);
                         if attempt_timeout.is_zero() {
                             break;
@@ -1192,10 +1201,11 @@ mod tests {
         encode_packet(0, b"msg-before-drop", &mut wire).unwrap();
         c1.write_all(&wire).await.unwrap();
 
-        let (srv_sender, mut srv_rx) = tokio::time::timeout(Duration::from_secs(2), srv_sess_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let (srv_sender, mut srv_rx) =
+            tokio::time::timeout(Duration::from_secs(2), srv_sess_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
         let mut resync_rx = srv_sender.subscribe_resync().unwrap();
         let p1 = tokio::time::timeout(Duration::from_secs(2), srv_rx.recv())
             .await
@@ -1223,7 +1233,10 @@ mod tests {
         assert!(*resync_rx.borrow_and_update() >= 1);
 
         // Server reply also arrives on client socket #2
-        srv_sender.send(0, Bytes::from_static(b"reply-on-c2")).await.unwrap();
+        srv_sender
+            .send(0, Bytes::from_static(b"reply-on-c2"))
+            .await
+            .unwrap();
         let mut dec = PacketDecoder::new();
         let mut buf = [0u8; 256];
         let n = tokio::time::timeout(Duration::from_secs(2), c2.read(&mut buf))
@@ -1251,7 +1264,10 @@ mod tests {
         // then accept the automatic reconnect socket with the SAME PRC1 token!
         let srv = tokio::spawn(async move {
             let (mut s1, _) = listener.accept().await.unwrap();
-            let tok1 = peek_reconnect_hello(&mut s1).await.unwrap().expect("initial PRC1 token");
+            let tok1 = peek_reconnect_hello(&mut s1)
+                .await
+                .unwrap()
+                .expect("initial PRC1 token");
             let mut dec = PacketDecoder::new();
             let mut buf = [0u8; 256];
             let n = s1.read(&mut buf).await.unwrap();
@@ -1265,7 +1281,10 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let tok2 = peek_reconnect_hello(&mut s2).await.unwrap().expect("reconnect PRC1 token");
+            let tok2 = peek_reconnect_hello(&mut s2)
+                .await
+                .unwrap()
+                .expect("reconnect PRC1 token");
             assert_eq!(tok1, tok2);
 
             let mut wire = BytesMut::new();
@@ -1276,7 +1295,10 @@ mod tests {
 
         let (client_tx, mut client_rx) = connect_tcp(addr).await.unwrap();
         let mut resync_rx = client_tx.subscribe_resync().unwrap();
-        client_tx.send(0, Bytes::from_static(b"hello-1")).await.unwrap();
+        client_tx
+            .send(0, Bytes::from_static(b"hello-1"))
+            .await
+            .unwrap();
 
         let back = tokio::time::timeout(Duration::from_secs(3), client_rx.recv())
             .await
@@ -1300,7 +1322,8 @@ mod tests {
         let (_server, _) = accept_task.await.unwrap();
 
         configure_tcp_stream(&client);
-        let info = read_tcp_info(client.as_raw_fd()).expect("TCP_INFO should succeed on Linux socket");
+        let info =
+            read_tcp_info(client.as_raw_fd()).expect("TCP_INFO should succeed on Linux socket");
         assert!(info.snd_cwnd > 0);
     }
 }

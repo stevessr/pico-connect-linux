@@ -168,7 +168,11 @@ async fn acquire_default(kind: DefaultKind, node: &str) {
     let mut state = load_routing_state();
     state.insert(
         kind.state_key().to_string(),
-        route.saved.clone().map(serde_json::Value::String).unwrap_or(serde_json::Value::Null),
+        route
+            .saved
+            .clone()
+            .map(serde_json::Value::String)
+            .unwrap_or(serde_json::Value::Null),
     );
     save_routing_state(&state);
     set_configured_default(kind, Some(node)).await;
@@ -349,7 +353,10 @@ pub fn spawn_audio_receiver(
             .spawn();
         let mut proc_opt = match child {
             Ok(p) => {
-                info!(default_input = !routing.keep_pc_mic, "started PICO headset microphone source");
+                info!(
+                    default_input = !routing.keep_pc_mic,
+                    "started PICO headset microphone source"
+                );
                 if !routing.keep_pc_mic {
                     acquire_default(DefaultKind::Source, HEADSET_MIC_NODE).await;
                 }
@@ -377,11 +384,10 @@ pub fn spawn_audio_receiver(
                                 info!(bytes = pcm.len(), "first headset microphone audio received");
                             }
                             mic_bytes += pcm.len() as u64;
-                            if let Some(stdin) = stdin_opt.as_mut() {
-                                if stdin.write_all(&pcm).await.is_err() {
+                            if let Some(stdin) = stdin_opt.as_mut()
+                                && stdin.write_all(&pcm).await.is_err() {
                                     stdin_opt = None;
                                 }
-                            }
                         }
                         None => break,
                     }

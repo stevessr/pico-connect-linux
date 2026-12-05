@@ -93,33 +93,40 @@ pub fn resolve_ffmpeg_encoder(
         (VideoCodecType::KH264, EncoderBackend::Nvenc) => (
             "h264_nvenc",
             vec![
-                "-preset", "p1",
-                "-tune", "ull",
-                "-zerolatency", "1",
-                "-rc", "cbr",
-                "-forced-idr", "1",
-                "-bf", "0",
+                "-preset",
+                "p1",
+                "-tune",
+                "ull",
+                "-zerolatency",
+                "1",
+                "-rc",
+                "cbr",
+                "-forced-idr",
+                "1",
+                "-bf",
+                "0",
             ],
         ),
         (VideoCodecType::KH265, EncoderBackend::Nvenc) => (
             "hevc_nvenc",
             vec![
-                "-preset", "p1",
-                "-tune", "ull",
-                "-zerolatency", "1",
-                "-rc", "cbr",
-                "-forced-idr", "1",
-                "-bf", "0",
+                "-preset",
+                "p1",
+                "-tune",
+                "ull",
+                "-zerolatency",
+                "1",
+                "-rc",
+                "cbr",
+                "-forced-idr",
+                "1",
+                "-bf",
+                "0",
             ],
         ),
         (VideoCodecType::KAv1, EncoderBackend::Nvenc) => (
             "av1_nvenc",
-            vec![
-                "-preset", "p1",
-                "-tune", "ull",
-                "-rc", "cbr",
-                "-bf", "0",
-            ],
+            vec!["-preset", "p1", "-tune", "ull", "-rc", "cbr", "-bf", "0"],
         ),
         (VideoCodecType::KH264, EncoderBackend::Vaapi) => (
             "h264_vaapi",
@@ -135,23 +142,35 @@ pub fn resolve_ffmpeg_encoder(
         ),
         (VideoCodecType::KAv1, _) => (
             "libsvtav1",
-            vec!["-preset", "10", "-svtav1-params", "pred-struct=1:low-delay=1"],
+            vec![
+                "-preset",
+                "10",
+                "-svtav1-params",
+                "pred-struct=1:low-delay=1",
+            ],
         ),
         (VideoCodecType::KH265, _) => (
             "libx265",
             vec![
-                "-preset", "ultrafast",
-                "-tune", "zerolatency",
-                "-x265-params", "repeat-headers=1:bframes=0",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-x265-params",
+                "repeat-headers=1:bframes=0",
             ],
         ),
         _ => (
             "libx264",
             vec![
-                "-preset", "ultrafast",
-                "-tune", "zerolatency",
-                "-profile:v", "baseline",
-                "-x264-params", "repeat-headers=1:bframes=0:scenecut=0",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-profile:v",
+                "baseline",
+                "-x264-params",
+                "repeat-headers=1:bframes=0:scenecut=0",
             ],
         ),
     }
@@ -198,10 +217,10 @@ pub fn build_ffmpeg_encoder_args(
         };
         post_input_args.extend(["-vf".into(), vf]);
     } else {
-        if let Some(pf) = pre_filter {
-            if !pf.is_empty() {
-                post_input_args.extend(["-vf".into(), pf.to_string()]);
-            }
+        if let Some(pf) = pre_filter
+            && !pf.is_empty()
+        {
+            post_input_args.extend(["-vf".into(), pf.to_string()]);
         }
         let pix_fmt = if is_hevc_10 {
             if enc_name.contains("nvenc") {
@@ -216,11 +235,16 @@ pub fn build_ffmpeg_encoder_args(
     }
 
     post_input_args.extend([
-        "-c:v".into(), enc_name.into(),
-        "-b:v".into(), br_arg.clone(),
-        "-maxrate".into(), br_arg,
-        "-bufsize".into(), buf_arg,
-        "-g".into(), gop_arg,
+        "-c:v".into(),
+        enc_name.into(),
+        "-b:v".into(),
+        br_arg.clone(),
+        "-maxrate".into(),
+        br_arg,
+        "-bufsize".into(),
+        buf_arg,
+        "-g".into(),
+        gop_arg,
     ]);
     if is_hevc_10 && !is_vaapi {
         post_input_args.extend(["-profile:v".into(), "main10".into()]);
@@ -325,6 +349,12 @@ impl IvfFrameSplitter {
     }
 }
 
+impl Default for IvfFrameSplitter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Incremental Annex-B Access Unit splitter for H.264 and H.265 (with multi-slice support).
 pub struct AnnexBAuSplitter {
     codec: VideoCodecType,
@@ -352,10 +382,7 @@ impl AnnexBAuSplitter {
             2
         };
 
-        loop {
-            let Some((first_pos, first_len)) = find_start_code(&self.buf, 0) else {
-                break;
-            };
+        while let Some((first_pos, first_len)) = find_start_code(&self.buf, 0) {
             if first_pos > 0 {
                 let _ = self.buf.split_to(first_pos);
             }
@@ -421,7 +448,7 @@ impl AnnexBAuSplitter {
                 let starts_new_au = if is_vcl {
                     b2.map(|x| (x & 0x80) != 0).unwrap_or(true)
                 } else {
-                    matches!(nal_type, 32 | 33 | 34 | 35) // VPS, SPS, PPS, AUD
+                    matches!(nal_type, 32..=35) // VPS, SPS, PPS, AUD
                 };
                 (starts_new_au, is_vcl)
             }
@@ -431,7 +458,7 @@ impl AnnexBAuSplitter {
                 let is_vcl = matches!(nal_type, 1..=5);
                 let first_mb_zero = (b1 & 0x80) != 0;
                 let starts_new_au = match nal_type {
-                    7 | 8 | 9 => true, // SPS, PPS, AUD
+                    7..=9 => true, // SPS, PPS, AUD
                     1..=5 => first_mb_zero,
                     _ => false,
                 };
@@ -509,14 +536,20 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
                 }
             }
 
-            let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "warning".into()];
+            let mut args: Vec<String> =
+                vec!["-hide_banner".into(), "-loglevel".into(), "warning".into()];
             args.extend(pre_args);
             args.extend([
-                "-f".into(), "rawvideo".into(),
-                "-pix_fmt".into(), input_pix_fmt.into(),
-                "-video_size".into(), size_arg,
-                "-framerate".into(), fps_arg,
-                "-i".into(), "pipe:0".into(),
+                "-f".into(),
+                "rawvideo".into(),
+                "-pix_fmt".into(),
+                input_pix_fmt.into(),
+                "-video_size".into(),
+                size_arg,
+                "-framerate".into(),
+                fps_arg,
+                "-i".into(),
+                "pipe:0".into(),
             ]);
             args.extend(post_args);
 
@@ -526,7 +559,11 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
                 height = cfg.height,
                 fps = cfg.fps,
                 bitrate_kbps = cfg.bitrate_kbps,
-                bit_depth = if cfg.bit_depth_10 && cfg.codec == VideoCodecType::KH265 { 10 } else { 8 },
+                bit_depth = if cfg.bit_depth_10 && cfg.codec == VideoCodecType::KH265 {
+                    10
+                } else {
+                    8
+                },
                 "spawning raw-frame FFmpeg encoder"
             );
 
@@ -540,7 +577,9 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
             {
                 Ok(c) => c,
                 Err(e) => {
-                    warn!("failed to spawn ffmpeg ({e}); run inside `nix develop` or install ffmpeg");
+                    warn!(
+                        "failed to spawn ffmpeg ({e}); run inside `nix develop` or install ffmpeg"
+                    );
                     return;
                 }
             };
@@ -602,14 +641,13 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
                                 } else {
                                     false
                                 };
-                                if finished {
-                                    if let Some((_, _, Some(meta))) = pending_write.take() {
+                                if finished
+                                    && let Some((_, _, Some(meta))) = pending_write.take() {
                                         if inflight_meta.len() >= 16 {
                                             inflight_meta.pop_front();
                                         }
                                         inflight_meta.push_back(meta);
                                     }
-                                }
                             }
                         }
                     }
@@ -644,7 +682,8 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
                 continue;
             }
             // Automatic fallback from hardware (NVENC/VA-API) to Software if HW failed with 0 frames
-            if frames_emitted == 0 && effective_backend(active_backend) != EncoderBackend::Software {
+            if frames_emitted == 0 && effective_backend(active_backend) != EncoderBackend::Software
+            {
                 warn!(
                     failed_encoder = enc_name,
                     "hardware encoder exited with 0 frames; falling back to Software encoder"

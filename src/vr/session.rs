@@ -293,7 +293,13 @@ impl HandSnapshot {
             let pos = pose
                 .position
                 .as_ref()
-                .map(|v| [sanitize_finite(v.x), sanitize_finite(v.y), sanitize_finite(v.z)])
+                .map(|v| {
+                    [
+                        sanitize_finite(v.x),
+                        sanitize_finite(v.y),
+                        sanitize_finite(v.z),
+                    ]
+                })
                 .unwrap_or([0.0; 3]);
             let rot = pose
                 .orientation
@@ -350,21 +356,24 @@ impl HandSnapshot {
             }
             // OpenXR XR_FB_hand_tracking_aim: bit 0 = COMPUTED, bit 1 = VALID (0x2).
             // Require VALID bit (0x2) so unvalidated/noisy computed rays never cause pointer jumps!
-            if let Some(p) = &aim.aim_pose {
-                if let Some(v) = &p.position {
-                    let apos = [sanitize_finite(v.x), sanitize_finite(v.y), sanitize_finite(v.z)];
-                    let non_zero = apos[0].abs() + apos[1].abs() + apos[2].abs() > 1e-6;
-                    let valid = ((aim.status & 0x2) != 0 && non_zero)
-                        || (aim.status == 0 && non_zero);
-                    if valid {
-                        self.aim_pos = apos;
-                        self.aim_rot = p
-                            .orientation
-                            .as_ref()
-                            .map(|q| sanitize_quat([q.x, q.y, q.z, q.w]))
-                            .unwrap_or([0.0, 0.0, 0.0, 1.0]);
-                        self.aim_valid = true;
-                    }
+            if let Some(p) = &aim.aim_pose
+                && let Some(v) = &p.position
+            {
+                let apos = [
+                    sanitize_finite(v.x),
+                    sanitize_finite(v.y),
+                    sanitize_finite(v.z),
+                ];
+                let non_zero = apos[0].abs() + apos[1].abs() + apos[2].abs() > 1e-6;
+                let valid = ((aim.status & 0x2) != 0 && non_zero) || (aim.status == 0 && non_zero);
+                if valid {
+                    self.aim_pos = apos;
+                    self.aim_rot = p
+                        .orientation
+                        .as_ref()
+                        .map(|q| sanitize_quat([q.x, q.y, q.z, q.w]))
+                        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                    self.aim_valid = true;
                 }
             }
         }
@@ -374,42 +383,50 @@ impl HandSnapshot {
                 if pinch.active || pinch.value > 0.01 {
                     self.pinch_index = self.pinch_index.max(sanitize_unit01(pinch.value));
                 }
-                if !self.aim_valid && pinch.pose_valid {
-                    if let Some(p) = &pinch.pose {
-                        if let Some(v) = &p.position {
-                            self.aim_pos = [sanitize_finite(v.x), sanitize_finite(v.y), sanitize_finite(v.z)];
-                            self.aim_rot = p
-                                .orientation
-                                .as_ref()
-                                .map(|q| sanitize_quat([q.x, q.y, q.z, q.w]))
-                                .unwrap_or([0.0, 0.0, 0.0, 1.0]);
-                            self.aim_valid = true;
-                        }
-                    }
+                if !self.aim_valid
+                    && pinch.pose_valid
+                    && let Some(p) = &pinch.pose
+                    && let Some(v) = &p.position
+                {
+                    self.aim_pos = [
+                        sanitize_finite(v.x),
+                        sanitize_finite(v.y),
+                        sanitize_finite(v.z),
+                    ];
+                    self.aim_rot = p
+                        .orientation
+                        .as_ref()
+                        .map(|q| sanitize_quat([q.x, q.y, q.z, q.w]))
+                        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                    self.aim_valid = true;
                 }
             }
             if let Some(aim_act) = &inter.aim_activate {
                 if aim_act.active || aim_act.value > 0.01 {
                     self.click_strength = self.click_strength.max(sanitize_unit01(aim_act.value));
                 }
-                if !self.aim_valid && aim_act.pose_valid {
-                    if let Some(p) = &aim_act.pose {
-                        if let Some(v) = &p.position {
-                            self.aim_pos = [sanitize_finite(v.x), sanitize_finite(v.y), sanitize_finite(v.z)];
-                            self.aim_rot = p
-                                .orientation
-                                .as_ref()
-                                .map(|q| sanitize_quat([q.x, q.y, q.z, q.w]))
-                                .unwrap_or([0.0, 0.0, 0.0, 1.0]);
-                            self.aim_valid = true;
-                        }
-                    }
+                if !self.aim_valid
+                    && aim_act.pose_valid
+                    && let Some(p) = &aim_act.pose
+                    && let Some(v) = &p.position
+                {
+                    self.aim_pos = [
+                        sanitize_finite(v.x),
+                        sanitize_finite(v.y),
+                        sanitize_finite(v.z),
+                    ];
+                    self.aim_rot = p
+                        .orientation
+                        .as_ref()
+                        .map(|q| sanitize_quat([q.x, q.y, q.z, q.w]))
+                        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                    self.aim_valid = true;
                 }
             }
-            if let Some(grasp) = &inter.grasp {
-                if grasp.active || grasp.value > 0.01 {
-                    self.grasp_value = sanitize_unit01(grasp.value);
-                }
+            if let Some(grasp) = &inter.grasp
+                && (grasp.active || grasp.value > 0.01)
+            {
+                self.grasp_value = sanitize_unit01(grasp.value);
             }
             if let Some(poke) = &inter.poke {
                 self.poke_active = poke.active && poke.value > 0.5;
@@ -431,15 +448,17 @@ impl HandSnapshot {
                     return 0.0;
                 }
                 let tip = self.joints[tip_idx].pos;
-                let tip_r = if self.joints[tip_idx].radius > 0.003 && self.joints[tip_idx].radius < 0.025 {
-                    self.joints[tip_idx].radius
-                } else {
-                    fallback_r
-                };
+                let tip_r =
+                    if self.joints[tip_idx].radius > 0.003 && self.joints[tip_idx].radius < 0.025 {
+                        self.joints[tip_idx].radius
+                    } else {
+                        fallback_r
+                    };
                 let dx = tip[0] - thumb[0];
                 let dy = tip[1] - thumb[1];
                 let dz = tip[2] - thumb[2];
-                let surface_dist = ((dx * dx + dy * dy + dz * dz).sqrt() - (thumb_r + tip_r)).max(0.0);
+                let surface_dist =
+                    ((dx * dx + dy * dy + dz * dz).sqrt() - (thumb_r + tip_r)).max(0.0);
                 // 2.8 cm surface gap -> 0.0 (open), 0.5 cm surface gap -> 1.0 (pinched)
                 ((0.028 - surface_dist) / (0.028 - 0.005)).clamp(0.0, 1.0)
             };
@@ -709,7 +728,8 @@ impl VrTrackingHub {
         static LAST_LOG_TS_NS: AtomicI64 = AtomicI64::new(0);
         static PREV_HEAD_TS_NS: AtomicI64 = AtomicI64::new(0);
         static PREV_HEAD_QY_BITS: AtomicU32 = AtomicU32::new(0);
-        let mut log_sample: Option<(i64, [f32; 4], Option<(i64, [f32; 4])>, u64)> = None;
+        type PoseLogSample = (i64, [f32; 4], Option<(i64, [f32; 4])>, u64);
+        let mut log_sample: Option<PoseLogSample> = None;
         {
             let mut st = self.state.write().unwrap();
             // HMD `NotifyUpdateDevicePose` packs both `KDeviceTypeHead` (primary predicted
@@ -720,7 +740,8 @@ impl VrTrackingHub {
             let mut primary_head: Option<PoseSnapshot> = None;
             let mut backup_head: Option<PoseSnapshot> = None;
             for p in &ev.pose_arr {
-                let dev = DeviceType::try_from(p.device_type).unwrap_or(DeviceType::KDeviceTypeUndef);
+                let dev =
+                    DeviceType::try_from(p.device_type).unwrap_or(DeviceType::KDeviceTypeUndef);
                 let side = p
                     .hand_side
                     .and_then(|s| SideType::try_from(s).ok())
@@ -731,7 +752,8 @@ impl VrTrackingHub {
                         let q = snap.orientation;
                         let norm2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
                         if p.active && norm2.is_finite() && norm2 >= 0.5 {
-                            let prev_ts = PREV_HEAD_TS_NS.swap(snap.timestamp_ns, Ordering::Relaxed);
+                            let prev_ts =
+                                PREV_HEAD_TS_NS.swap(snap.timestamp_ns, Ordering::Relaxed);
                             primary_dt_us = if prev_ts > 0 {
                                 (snap.timestamp_ns - prev_ts) / 1000
                             } else {
@@ -767,7 +789,9 @@ impl VrTrackingHub {
                 }
             }
             if let Some(ref ph) = primary_head {
-                let prev_qy = f32::from_bits(PREV_HEAD_QY_BITS.swap(ph.orientation[1].to_bits(), Ordering::Relaxed));
+                let prev_qy = f32::from_bits(
+                    PREV_HEAD_QY_BITS.swap(ph.orientation[1].to_bits(), Ordering::Relaxed),
+                );
                 let dqy = (ph.orientation[1] - prev_qy).abs();
                 let prev_log = LAST_LOG_TS_NS.load(Ordering::Relaxed);
                 if dqy > 0.008
@@ -782,10 +806,8 @@ impl VrTrackingHub {
                     log_sample = Some((primary_dt_us, ph.orientation, bk, ph.location_flags));
                 }
             }
-            if !saw_primary_head {
-                if let Some(bh) = backup_head {
-                    st.hmd = bh;
-                }
+            if !saw_primary_head && let Some(bh) = backup_head {
+                st.hmd = bh;
             }
         }
         if let Some((dt_us, rot, backup, flags)) = log_sample {
@@ -803,7 +825,11 @@ impl VrTrackingHub {
 
     pub fn on_view_locations(&self, ev: &ViewLocationsEvent) {
         if ev.pose_arr.len() < 2 {
-            trace!(views = ev.pose_arr.len(), ts = ev.timestamp_ns, "ViewLocationsEvent (< 2 views)");
+            trace!(
+                views = ev.pose_arr.len(),
+                ts = ev.timestamp_ns,
+                "ViewLocationsEvent (< 2 views)"
+            );
             return;
         }
         let mut left_pose: Option<PoseSnapshot> = None;
@@ -874,8 +900,12 @@ impl VrTrackingHub {
             let mut guard = self.state.write().unwrap();
             let st = &mut *guard;
             let (target, pose) = match SideType::try_from(ev.hand_side).ok() {
-                Some(SideType::KSideLeft) => (&mut st.left_controller, &mut st.left_controller_pose),
-                Some(SideType::KSideRight) => (&mut st.right_controller, &mut st.right_controller_pose),
+                Some(SideType::KSideLeft) => {
+                    (&mut st.left_controller, &mut st.left_controller_pose)
+                }
+                Some(SideType::KSideRight) => {
+                    (&mut st.right_controller, &mut st.right_controller_pose)
+                }
                 _ => return,
             };
             if ev.active {
@@ -1066,10 +1096,10 @@ impl VrTrackingHub {
     }
 
     fn broadcast_ipc(&self) {
-        if self.ipc_tx.receiver_count() > 0 {
-            if let Ok(line) = serde_json::to_string(&self.snapshot()) {
-                let _ = self.ipc_tx.send(line);
-            }
+        if self.ipc_tx.receiver_count() > 0
+            && let Ok(line) = serde_json::to_string(&self.snapshot())
+        {
+            let _ = self.ipc_tx.send(line);
         }
     }
 
@@ -1138,14 +1168,13 @@ impl VrTrackingHub {
                     }
                 }
             }
-            if let Some(id) = bound_id {
-                if std::fs::metadata(&sock_path)
+            if let Some(id) = bound_id
+                && std::fs::metadata(&sock_path)
                     .ok()
                     .map(|m| (m.dev(), m.ino()))
                     == Some(id)
-                {
-                    let _ = std::fs::remove_file(&sock_path);
-                }
+            {
+                let _ = std::fs::remove_file(&sock_path);
             }
             debug!("VR JSON IPC server stopped");
         });
@@ -1168,6 +1197,7 @@ struct FramePoseMeta {
 ///   bitstreams + exact render-time pose directly over `vr-encoded.sock` (ZERO FFmpeg, ZERO CPU copy!).
 /// - Automatic fallback: if no direct NVENC frames arrive within 2s (e.g. AMD/Intel GPU or `TestScene`),
 ///   transparently starts the legacy `vr-frames.shm` + VAAPI/SW fallback pipeline.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_vr_stereo_streamer(
     left_channel: Arc<AtomicU8>,
     right_channel: Arc<AtomicU8>,
@@ -1242,7 +1272,9 @@ pub fn spawn_vr_stereo_streamer(
                     return;
                 }
             };
-            let bound_id = std::fs::metadata(&sock_path).ok().map(|m| (m.dev(), m.ino()));
+            let bound_id = std::fs::metadata(&sock_path)
+                .ok()
+                .map(|m| (m.dev(), m.ino()));
             info!(path = %sock_path.display(), "zero-copy VR encoded stream socket listening");
 
             let mut logged_first_l = false;
@@ -1388,11 +1420,7 @@ pub fn spawn_vr_stereo_streamer(
                                     );
                                 }
                                 if last_stat_at.elapsed() >= Duration::from_secs(5) {
-                                    let avg_kb = if stat_frames_l > 0 {
-                                        (stat_bytes_l / stat_frames_l) / 1024
-                                    } else {
-                                        0
-                                    };
+                                    let avg_kb = stat_bytes_l.checked_div(stat_frames_l).unwrap_or(0) / 1024;
                                     info!(
                                         direct_nvenc_frames_5s = stat_frames_l,
                                         avg_eye_kb = avg_kb,
@@ -1424,14 +1452,13 @@ pub fn spawn_vr_stereo_streamer(
                 }
             }
 
-            if let Some(id) = bound_id {
-                if std::fs::metadata(&sock_path)
+            if let Some(id) = bound_id
+                && std::fs::metadata(&sock_path)
                     .ok()
                     .map(|m| (m.dev(), m.ino()))
                     == Some(id)
-                {
-                    let _ = std::fs::remove_file(&sock_path);
-                }
+            {
+                let _ = std::fs::remove_file(&sock_path);
             }
             debug!("zero-copy VR encoded receiver stopped");
         });
@@ -1555,8 +1582,8 @@ pub fn spawn_vr_stereo_streamer(
                     };
 
                     let mut pushed_real = false;
-                    if let Some(reader) = shm_reader.as_mut() {
-                        if let Some((left_rgba, right_rgba, shm_ts, shm_lg, shm_rg)) =
+                    if let Some(reader) = shm_reader.as_mut()
+                        && let Some((left_rgba, right_rgba, shm_ts, shm_lg, shm_rg)) =
                             reader.try_read_stereo_rgba(w, h)
                         {
                             let meta_ts = if shm_ts > 0 { shm_ts } else { capture_ns };
@@ -1601,7 +1628,6 @@ pub fn spawn_vr_stereo_streamer(
                             last_shm_frame_at = Instant::now();
                             pushed_real = true;
                         }
-                    }
                     if last_stat_at.elapsed() >= Duration::from_secs(5) {
                         info!(
                             shm_frames_5s = stat_shm_frames,
@@ -1616,8 +1642,7 @@ pub fn spawn_vr_stereo_streamer(
                     if !pushed_real
                         && frame_source != VrFrameSource::SteamVrOnly
                         && last_shm_frame_at.elapsed() > Duration::from_millis(500)
-                    {
-                        if left_raw_tx.capacity() > 0 && right_raw_tx.capacity() > 0 {
+                        && left_raw_tx.capacity() > 0 && right_raw_tx.capacity() > 0 {
                             let fidx = pair_frame_index;
                             pair_frame_index = pair_frame_index.wrapping_add(1).max(1);
                             let left_rgba =
@@ -1645,7 +1670,6 @@ pub fn spawn_vr_stereo_streamer(
                                 },
                             ));
                         }
-                    }
 
                     frame_no = frame_no.wrapping_add(1);
                     next_tick += frame_interval;
@@ -1678,7 +1702,14 @@ fn spawn_eye_encode_and_send(
         let (enc_tx, mut enc_rx) = mpsc::channel::<(Bytes, Option<FramePoseMeta>)>(8);
         // Use `rgb0` (4-byte RGBA ignoring alpha) so NVENC performs RGB->YUV420p directly in silicon
         // with zero CPU swscale overhead, while VAAPI/SW automatically convert `rgb0` -> `nv12`/`yuv420p`.
-        spawn_raw_frame_encoder(cfg.clone(), "rgb0", raw_rx, enc_tx, keyframe_rx, stop_rx.clone());
+        spawn_raw_frame_encoder(
+            cfg.clone(),
+            "rgb0",
+            raw_rx,
+            enc_tx,
+            keyframe_rx,
+            stop_rx.clone(),
+        );
 
         info!(
             eye = eye_name,
@@ -1894,8 +1925,17 @@ mod tests {
                 joint_locations: vec![HandJointLocation {
                     location_flags: 0x3,
                     pose: Some(Pose {
-                        position: Some(Vector { x: -0.2, y: 1.2, z: -0.3 }),
-                        orientation: Some(Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }),
+                        position: Some(Vector {
+                            x: -0.2,
+                            y: 1.2,
+                            z: -0.3,
+                        }),
+                        orientation: Some(Quaternion {
+                            x: 0.0,
+                            y: 0.0,
+                            z: 0.0,
+                            w: 1.0,
+                        }),
                     }),
                     radius: 0.01,
                 }],
@@ -1903,8 +1943,17 @@ mod tests {
                 aim_state: Some(HandAimState {
                     status: 0x3,
                     aim_pose: Some(Pose {
-                        position: Some(Vector { x: -0.2, y: 1.2, z: -0.3 }),
-                        orientation: Some(Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }),
+                        position: Some(Vector {
+                            x: -0.2,
+                            y: 1.2,
+                            z: -0.3,
+                        }),
+                        orientation: Some(Quaternion {
+                            x: 0.0,
+                            y: 0.0,
+                            z: 0.0,
+                            w: 1.0,
+                        }),
                     }),
                     pinch_strength_index: 0.8,
                     ..Default::default()

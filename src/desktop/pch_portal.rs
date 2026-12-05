@@ -128,7 +128,10 @@ pub fn spawn_wayland_pch_barrier(
             };
             let local = tokio::task::LocalSet::new();
             local.block_on(&rt, async move {
-                set_portal_status(&status, "Requesting Wayland InputCapture portal permission...");
+                set_portal_status(
+                    &status,
+                    "Requesting Wayland InputCapture portal permission...",
+                );
                 if let Err(e) = run_input_capture_loop(
                     edge,
                     cmd_tx,
@@ -241,15 +244,27 @@ fn build_edge_barriers(zones: &Zones, edge: PchEdge) -> (Vec<Barrier>, HashMap<u
                 push_barrier(BarrierPosition::new(rx0, ry0, rx1 - 1, ry0), PchEdge::Top);
             }
             if !has_bottom {
-                push_barrier(BarrierPosition::new(rx0, ry1, rx1 - 1, ry1), PchEdge::Bottom);
+                push_barrier(
+                    BarrierPosition::new(rx0, ry1, rx1 - 1, ry1),
+                    PchEdge::Bottom,
+                );
             }
         } else {
             // Place barrier only on outer segments matching the selected desktop edge
             let pos = match edge {
-                PchEdge::Right if rx1 == max_x => Some((BarrierPosition::new(rx1, ry0, rx1, ry1 - 1), PchEdge::Right)),
-                PchEdge::Left if rx0 == min_x => Some((BarrierPosition::new(rx0, ry0, rx0, ry1 - 1), PchEdge::Left)),
-                PchEdge::Top if ry0 == min_y => Some((BarrierPosition::new(rx0, ry0, rx1 - 1, ry0), PchEdge::Top)),
-                PchEdge::Bottom if ry1 == max_y => Some((BarrierPosition::new(rx0, ry1, rx1 - 1, ry1), PchEdge::Bottom)),
+                PchEdge::Right if rx1 == max_x => {
+                    Some((BarrierPosition::new(rx1, ry0, rx1, ry1 - 1), PchEdge::Right))
+                }
+                PchEdge::Left if rx0 == min_x => {
+                    Some((BarrierPosition::new(rx0, ry0, rx0, ry1 - 1), PchEdge::Left))
+                }
+                PchEdge::Top if ry0 == min_y => {
+                    Some((BarrierPosition::new(rx0, ry0, rx1 - 1, ry0), PchEdge::Top))
+                }
+                PchEdge::Bottom if ry1 == max_y => Some((
+                    BarrierPosition::new(rx0, ry1, rx1 - 1, ry1),
+                    PchEdge::Bottom,
+                )),
                 _ => None,
             };
             if let Some((p, dir)) = pos {
@@ -467,11 +482,10 @@ async fn run_input_capture_loop(
                     if let Some(aid) = activation_id {
                         ropts = ropts.set_activation_id(aid);
                     }
-                    if in_cooldown || portal_dialog_active {
-                        if let Some(pos) = safe_return_pos {
+                    if (in_cooldown || portal_dialog_active)
+                        && let Some(pos) = safe_return_pos {
                             ropts = ropts.set_cursor_position(pos);
                         }
-                    }
                     let _ = portal.release(&session, ropts).await;
                     continue;
                 }
@@ -613,8 +627,8 @@ async fn run_input_capture_loop(
                     right_alt_down = false;
                     let _ = cmd_tx.send(TrackingControlCmd::SetPchActive { active: false, show_cursor: false });
                 }
-                if let Ok(req) = portal.zones(&session, GetZonesOptions::default()).await {
-                    if let Ok(new_zones) = req.response() {
+                if let Ok(req) = portal.zones(&session, GetZonesOptions::default()).await
+                    && let Ok(new_zones) = req.response() {
                         let (new_barriers, new_edges) = build_edge_barriers(&new_zones, edge);
                         if !new_barriers.is_empty() {
                             barrier_edges = new_edges;
@@ -628,11 +642,10 @@ async fn run_input_capture_loop(
                                 .await
                             {
                                 Ok(req) => {
-                                    if let Ok(resp) = req.response() {
-                                        if !resp.failed_barriers().is_empty() {
+                                    if let Ok(resp) = req.response()
+                                        && !resp.failed_barriers().is_empty() {
                                             warn!(failed = ?resp.failed_barriers(), "some updated InputCapture barriers failed");
                                         }
-                                    }
                                     if let Err(e) = portal.enable(&session, EnableOptions::default()).await {
                                         warn!("failed to re-enable InputCapture after ZonesChanged: {e}");
                                         set_portal_status(&status, format!("Failed to re-arm barriers: {e}"));
@@ -646,7 +659,6 @@ async fn run_input_capture_loop(
                             }
                         }
                     }
-                }
             }
             Some(item) = ei_stream.next() => {
                 match item {

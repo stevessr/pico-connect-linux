@@ -42,7 +42,10 @@ pub fn detect_kscreen_logical_rects() -> HashMap<String, LogicalMonitorRect> {
         return rects;
     };
     for o in outputs {
-        let connected = o.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
+        let connected = o
+            .get("connected")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let enabled = o.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
         if !connected || !enabled {
             continue;
@@ -98,7 +101,9 @@ pub fn detect_logical_rects() -> HashMap<String, LogicalMonitorRect> {
 /// [`detect_logical_rects`] for latency-sensitive callers (the session event loop): give up
 /// after `timeout` and return the last known layout. `kscreen-doctor` can block for seconds
 /// while a DP hotplug (e.g. the HMD switching modes) is in progress.
-pub fn detect_logical_rects_bounded(timeout: std::time::Duration) -> HashMap<String, LogicalMonitorRect> {
+pub fn detect_logical_rects_bounded(
+    timeout: std::time::Duration,
+) -> HashMap<String, LogicalMonitorRect> {
     use std::sync::{Mutex, OnceLock, mpsc};
     static LAST: OnceLock<Mutex<HashMap<String, LogicalMonitorRect>>> = OnceLock::new();
     let last = LAST.get_or_init(|| Mutex::new(HashMap::new()));
@@ -114,7 +119,10 @@ pub fn detect_logical_rects_bounded(timeout: std::time::Duration) -> HashMap<Str
             rects
         }
         Err(_) => {
-            tracing::warn!(?timeout, "logical monitor layout query timed out; using the last known layout");
+            tracing::warn!(
+                ?timeout,
+                "logical monitor layout query timed out; using the last known layout"
+            );
             last.lock().map(|g| g.clone()).unwrap_or_default()
         }
     }
@@ -122,10 +130,10 @@ pub fn detect_logical_rects_bounded(timeout: std::time::Duration) -> HashMap<Str
 
 pub fn detect_displays() -> Vec<DisplayInfo> {
     for backend in super::backend::chain() {
-        if let Some(displays) = backend.detect_displays() {
-            if !displays.is_empty() {
-                return displays;
-            }
+        if let Some(displays) = backend.detect_displays()
+            && !displays.is_empty()
+        {
+            return displays;
         }
     }
     vec![default_display()]
@@ -154,68 +162,76 @@ pub fn apply_os_display_layout(displays: &[DisplayInfo]) -> Result<String> {
 /// KDE Plasma 6: apply logical positions with `kscreen-doctor` (`None` if it is unavailable).
 pub(super) fn apply_layout_kscreen(physical: &[&DisplayInfo]) -> Option<Result<String>> {
     // Try KDE Plasma 6 `kscreen-doctor` first
-    if let Ok(json_out) = Command::new("kscreen-doctor").arg("-j").output() {
-        if json_out.status.success() {
-            // Read current per-output scale factors so physical `origin_x/y` converts cleanly
-            // back to KDE's logical coordinate space (normalized so min_x == 0, min_y == 0).
-            let mut ref_scale = 1.0_f64;
-            if let Ok(root) = serde_json::from_slice::<serde_json::Value>(&json_out.stdout) {
-                if let Some(outputs) = root.get("outputs").and_then(|v| v.as_array()) {
-                    let main_name = physical
-                        .iter()
-                        .find(|d| d.main_display)
-                        .map(|d| d.display_name.as_str());
-                    for o in outputs {
-                        if o.get("name").and_then(|v| v.as_str()) == main_name {
-                            if let Some(s) = o.get("scale").and_then(|v| v.as_f64()) {
-                                ref_scale = s.max(0.25);
-                            }
-                            break;
-                        }
+    if let Ok(json_out) = Command::new("kscreen-doctor").arg("-j").output()
+        && json_out.status.success()
+    {
+        // Read current per-output scale factors so physical `origin_x/y` converts cleanly
+        // back to KDE's logical coordinate space (normalized so min_x == 0, min_y == 0).
+        let mut ref_scale = 1.0_f64;
+        if let Ok(root) = serde_json::from_slice::<serde_json::Value>(&json_out.stdout)
+            && let Some(outputs) = root.get("outputs").and_then(|v| v.as_array())
+        {
+            let main_name = physical
+                .iter()
+                .find(|d| d.main_display)
+                .map(|d| d.display_name.as_str());
+            for o in outputs {
+                if o.get("name").and_then(|v| v.as_str()) == main_name {
+                    if let Some(s) = o.get("scale").and_then(|v| v.as_f64()) {
+                        ref_scale = s.max(0.25);
                     }
+                    break;
                 }
             }
-            let logical_positions: Vec<(&str, i32, i32)> = physical
-                .iter()
-                .map(|d| {
-                    let output_name = d
-                        .display_id
-                        .strip_prefix("kscreen-")
-                        .or_else(|| d.display_id.strip_prefix("x11-"))
-                        .unwrap_or(&d.display_name);
-                    let lx = (d.origin_x as f64 / ref_scale).round() as i32;
-                    let ly = (d.origin_y as f64 / ref_scale).round() as i32;
-                    (output_name, lx, ly)
-                })
-                .collect();
-            let min_x = logical_positions.iter().map(|(_, x, _)| *x).min().unwrap_or(0);
-            let min_y = logical_positions.iter().map(|(_, _, y)| *y).min().unwrap_or(0);
-            let mut args: Vec<String> = Vec::new();
-            for (output_name, lx, ly) in logical_positions {
-                args.push(format!(
-                    "output.{output_name}.position.{},{}",
-                    lx - min_x,
-                    ly - min_y
-                ));
-            }
-            let out = match Command::new("kscreen-doctor")
-                .args(&args)
-                .output()
-                .context("running kscreen-doctor")
-            {
-                Ok(o) => o,
-                Err(e) => return Some(Err(e)),
-            };
-            if out.status.success() {
-                info!(args = ?args, "applied display layout via kscreen-doctor");
-                return Some(Ok(format!(
-                    "Synced {} display(s) via kscreen-doctor",
-                    physical.len()
-                )));
-            } else {
-                let err = String::from_utf8_lossy(&out.stderr);
-                return Some(Err(anyhow::anyhow!("kscreen-doctor failed: {err}")));
-            }
+        }
+        let logical_positions: Vec<(&str, i32, i32)> = physical
+            .iter()
+            .map(|d| {
+                let output_name = d
+                    .display_id
+                    .strip_prefix("kscreen-")
+                    .or_else(|| d.display_id.strip_prefix("x11-"))
+                    .unwrap_or(&d.display_name);
+                let lx = (d.origin_x as f64 / ref_scale).round() as i32;
+                let ly = (d.origin_y as f64 / ref_scale).round() as i32;
+                (output_name, lx, ly)
+            })
+            .collect();
+        let min_x = logical_positions
+            .iter()
+            .map(|(_, x, _)| *x)
+            .min()
+            .unwrap_or(0);
+        let min_y = logical_positions
+            .iter()
+            .map(|(_, _, y)| *y)
+            .min()
+            .unwrap_or(0);
+        let mut args: Vec<String> = Vec::new();
+        for (output_name, lx, ly) in logical_positions {
+            args.push(format!(
+                "output.{output_name}.position.{},{}",
+                lx - min_x,
+                ly - min_y
+            ));
+        }
+        let out = match Command::new("kscreen-doctor")
+            .args(&args)
+            .output()
+            .context("running kscreen-doctor")
+        {
+            Ok(o) => o,
+            Err(e) => return Some(Err(e)),
+        };
+        if out.status.success() {
+            info!(args = ?args, "applied display layout via kscreen-doctor");
+            return Some(Ok(format!(
+                "Synced {} display(s) via kscreen-doctor",
+                physical.len()
+            )));
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Some(Err(anyhow::anyhow!("kscreen-doctor failed: {err}")));
         }
     }
 
@@ -242,13 +258,20 @@ pub(super) fn apply_layout_xrandr(physical: &[&DisplayInfo]) -> Option<Result<St
                 d.origin_y.round() as i32
             ));
         }
-        let out = match Command::new("xrandr").args(&args).output().context("running xrandr") {
+        let out = match Command::new("xrandr")
+            .args(&args)
+            .output()
+            .context("running xrandr")
+        {
             Ok(o) => o,
             Err(e) => return Some(Err(e)),
         };
         if out.status.success() {
             info!(args = ?args, "applied display layout via xrandr");
-            return Some(Ok(format!("Synced {} display(s) via xrandr", physical.len())));
+            return Some(Ok(format!(
+                "Synced {} display(s) via xrandr",
+                physical.len()
+            )));
         }
         let err = String::from_utf8_lossy(&out.stderr);
         return Some(Err(anyhow::anyhow!("xrandr failed: {err}")));
@@ -270,10 +293,12 @@ fn is_pico_hmd_connector(name: &str) -> bool {
         if !s.starts_with("card") || !s.ends_with(&suffix) {
             continue;
         }
-        if let Ok(edid) = std::fs::read(ent.path().join("edid")) {
-            if edid.len() >= 10 && edid[8] == 0x41 && edid[9] == 0x32 {
-                return true;
-            }
+        if let Ok(edid) = std::fs::read(ent.path().join("edid"))
+            && edid.len() >= 10
+            && edid[8] == 0x41
+            && edid[9] == 0x32
+        {
+            return true;
         }
     }
     false
@@ -291,10 +316,12 @@ pub fn pico_hmd_connector_needs_enable() -> bool {
         if read("status").trim() != "connected" || read("enabled").trim() != "disabled" {
             continue;
         }
-        if let Ok(edid) = std::fs::read(path.join("edid")) {
-            if edid.len() >= 10 && edid[8] == 0x41 && edid[9] == 0x32 {
-                return true;
-            }
+        if let Ok(edid) = std::fs::read(path.join("edid"))
+            && edid.len() >= 10
+            && edid[8] == 0x41
+            && edid[9] == 0x32
+        {
+            return true;
         }
     }
     false
@@ -331,7 +358,10 @@ pub fn set_pico_hmd_outputs_enabled(enable: bool) -> Result<Vec<String>> {
         let Some(name) = o.get("name").and_then(|v| v.as_str()) else {
             continue;
         };
-        let connected = o.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
+        let connected = o
+            .get("connected")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let enabled = o.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
         if !connected || enabled == enable || !is_pico_hmd_connector(name) {
             continue;
@@ -369,7 +399,10 @@ pub(super) fn detect_via_kscreen() -> Option<Vec<DisplayInfo>> {
     let mut output_scales: Vec<f64> = Vec::new();
     let mut has_primary = false;
     for (idx, o) in outputs.iter().enumerate() {
-        let connected = o.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
+        let connected = o
+            .get("connected")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let enabled = o.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
         if !connected || !enabled {
             continue;
@@ -408,7 +441,10 @@ pub(super) fn detect_via_kscreen() -> Option<Vec<DisplayInfo>> {
             .unwrap_or(1.0)
             .max(0.25);
         let priority = o.get("priority").and_then(|v| v.as_i64()).unwrap_or(99);
-        let cur_mode_id = o.get("currentModeId").and_then(|v| v.as_str()).unwrap_or("");
+        let cur_mode_id = o
+            .get("currentModeId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
 
         let mut refresh_hz = 60.0f64;
         if let Some(modes) = o.get("modes").and_then(|m| m.as_array()) {
@@ -452,10 +488,8 @@ pub(super) fn detect_via_kscreen() -> Option<Vec<DisplayInfo>> {
             rotation_clockwise_degree: 0,
         });
     }
-    if !has_primary {
-        if let Some(first) = out.first_mut() {
-            first.main_display = true;
-        }
+    if !has_primary && let Some(first) = out.first_mut() {
+        first.main_display = true;
     }
 
     // KDE `kscreen-doctor -j` reports `pos` in LOGICAL pixels (divided by `scale`) while `size`
@@ -605,23 +639,21 @@ pub(super) fn detect_via_xrandr() -> Option<Vec<DisplayInfo>> {
             let main_display = line.contains(" primary ");
             let (mut w, mut h, mut x, mut y) = (1920.0f32, 1080.0f32, 0.0f32, 0.0f32);
             for tok in line.split_whitespace() {
-                if let Some((dim, off)) = tok.split_once('+') {
-                    if let (Some((ws, hs)), Some((xs, ys))) =
+                if let Some((dim, off)) = tok.split_once('+')
+                    && let (Some((ws, hs)), Some((xs, ys))) =
                         (dim.split_once('x'), off.split_once('+'))
-                    {
-                        if let (Ok(wv), Ok(hv), Ok(xv), Ok(yv)) = (
-                            ws.parse::<f32>(),
-                            hs.parse::<f32>(),
-                            xs.parse::<f32>(),
-                            ys.parse::<f32>(),
-                        ) {
-                            w = wv;
-                            h = hv;
-                            x = xv;
-                            y = yv;
-                            break;
-                        }
-                    }
+                    && let (Ok(wv), Ok(hv), Ok(xv), Ok(yv)) = (
+                        ws.parse::<f32>(),
+                        hs.parse::<f32>(),
+                        xs.parse::<f32>(),
+                        ys.parse::<f32>(),
+                    )
+                {
+                    w = wv;
+                    h = hv;
+                    x = xv;
+                    y = yv;
+                    break;
                 }
             }
             let idx = out.len();

@@ -98,7 +98,13 @@ pub(super) struct InputEvent {
 
 impl InputEvent {
     fn new(type_: u16, code: u16, value: i32) -> Self {
-        Self { tv_sec: 0, tv_usec: 0, type_, code, value }
+        Self {
+            tv_sec: 0,
+            tv_usec: 0,
+            type_,
+            code,
+            value,
+        }
     }
 }
 
@@ -122,8 +128,16 @@ impl PointerBackend for UinputPointer {
         if !x.is_finite() || !y.is_finite() {
             return;
         }
-        batch.push(InputEvent::new(EV_ABS, ABS_X, (x.clamp(0.0, 1.0) * ABS_MAX as f32) as i32));
-        batch.push(InputEvent::new(EV_ABS, ABS_Y, (y.clamp(0.0, 1.0) * ABS_MAX as f32) as i32));
+        batch.push(InputEvent::new(
+            EV_ABS,
+            ABS_X,
+            (x.clamp(0.0, 1.0) * ABS_MAX as f32) as i32,
+        ));
+        batch.push(InputEvent::new(
+            EV_ABS,
+            ABS_Y,
+            (y.clamp(0.0, 1.0) * ABS_MAX as f32) as i32,
+        ));
     }
     fn absolute(&mut self, batch: &mut Vec<InputEvent>, x: u32, y: u32, w: u32, h: u32) {
         self.absolute_norm(batch, x as f32 / w as f32, y as f32 / h as f32);
@@ -139,7 +153,13 @@ impl PointerBackend for UinputPointer {
     fn button(&mut self, batch: &mut Vec<InputEvent>, code: u16, down: bool) {
         batch.push(InputEvent::new(EV_KEY, code, i32::from(down)));
     }
-    fn scroll(&mut self, batch: &mut Vec<InputEvent>, horizontal: bool, ticks: f64, _continuous: bool) {
+    fn scroll(
+        &mut self,
+        batch: &mut Vec<InputEvent>,
+        horizontal: bool,
+        ticks: f64,
+        _continuous: bool,
+    ) {
         let (hi_code, lo_code) = if horizontal {
             (REL_HWHEEL_HI_RES, REL_HWHEEL)
         } else {
@@ -149,20 +169,30 @@ impl PointerBackend for UinputPointer {
         if hi_res != 0 {
             batch.push(InputEvent::new(EV_REL, hi_code, hi_res));
         }
-        let rem = if horizontal { &mut self.scroll_rem_x } else { &mut self.scroll_rem_y };
+        let rem = if horizontal {
+            &mut self.scroll_rem_x
+        } else {
+            &mut self.scroll_rem_y
+        };
         *rem += ticks;
         let whole = rem.trunc();
         if whole.abs() >= 1.0 {
             *rem -= whole;
-            batch.push(InputEvent::new(EV_REL, lo_code, (whole as i32).clamp(-120, 120)));
+            batch.push(InputEvent::new(
+                EV_REL,
+                lo_code,
+                (whole as i32).clamp(-120, 120),
+            ));
         }
     }
 }
 
 /// Borrow the report as the kernel ABI bytes, without allocating or copying.
 fn encode_report(events: &[InputEvent]) -> &[u8] {
-    const _: () = assert!(std::mem::size_of::<InputEvent>()
-        == std::mem::size_of::<libc::time_t>() + std::mem::size_of::<libc::suseconds_t>() + 8);
+    const _: () = assert!(
+        std::mem::size_of::<InputEvent>()
+            == std::mem::size_of::<libc::time_t>() + std::mem::size_of::<libc::suseconds_t>() + 8
+    );
     // SAFETY: repr(C), initialized integer fields and no padding (asserted above).
     unsafe { std::slice::from_raw_parts(events.as_ptr().cast(), std::mem::size_of_val(events)) }
 }
@@ -180,38 +210,79 @@ impl Touchscreen {
     fn open() -> std::io::Result<Self> {
         let file = OpenOptions::new().write(true).open("/dev/uinput")?;
         let fd = file.as_raw_fd();
-        let check = |rc| if rc < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) };
+        let check = |rc| {
+            if rc < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        };
         unsafe {
             check(libc::ioctl(fd, 0x4004_556e_u64, 1))?; // UI_SET_PROPBIT, INPUT_PROP_DIRECT
             for kind in [EV_KEY, EV_ABS] {
                 check(libc::ioctl(fd, UI_SET_EVBIT, i32::from(kind)))?;
             }
             check(libc::ioctl(fd, UI_SET_KEYBIT, 0x14a))?; // BTN_TOUCH
-            for (code, maximum) in [(ABS_X, ABS_MAX), (ABS_Y, ABS_MAX),
-                (0x2f, 0), (0x35, ABS_MAX), (0x36, ABS_MAX), (0x39, 65535)] {
-                let abs = UinputAbsSetup { code, absinfo: InputAbsinfo {
-                    value: 0, minimum: 0, maximum, fuzz: 0, flat: 0, resolution: 0,
-                }};
+            for (code, maximum) in [
+                (ABS_X, ABS_MAX),
+                (ABS_Y, ABS_MAX),
+                (0x2f, 0),
+                (0x35, ABS_MAX),
+                (0x36, ABS_MAX),
+                (0x39, 65535),
+            ] {
+                let abs = UinputAbsSetup {
+                    code,
+                    absinfo: InputAbsinfo {
+                        value: 0,
+                        minimum: 0,
+                        maximum,
+                        fuzz: 0,
+                        flat: 0,
+                        resolution: 0,
+                    },
+                };
                 check(libc::ioctl(fd, UI_SET_ABSBIT, i32::from(code)))?;
                 check(libc::ioctl(fd, UI_ABS_SETUP, &abs))?;
             }
             let mut name = [0; 80];
             let label = b"PICO Connect Touchscreen";
             name[..label.len()].copy_from_slice(label);
-            check(libc::ioctl(fd, UI_DEV_SETUP, &UinputSetup {
-                id: InputId { bustype: 3, vendor: 0x2d40, product: 2, version: 1 },
-                name, ff_effects_max: 0,
-            }))?;
+            check(libc::ioctl(
+                fd,
+                UI_DEV_SETUP,
+                &UinputSetup {
+                    id: InputId {
+                        bustype: 3,
+                        vendor: 0x2d40,
+                        product: 2,
+                        version: 1,
+                    },
+                    name,
+                    ff_effects_max: 0,
+                },
+            ))?;
             check(libc::ioctl(fd, UI_DEV_CREATE))?;
         }
-        Ok(Self { file, down: false, id: 0, events: Vec::with_capacity(7) })
+        Ok(Self {
+            file,
+            down: false,
+            id: 0,
+            events: Vec::with_capacity(7),
+        })
     }
 
     fn report(&mut self, action: i32, xy: Option<(f32, f32)>) {
         self.events.clear();
-        let mut push = |type_, code, value| self.events.push(InputEvent {
-            tv_sec: 0, tv_usec: 0, type_, code, value,
-        });
+        let mut push = |type_, code, value| {
+            self.events.push(InputEvent {
+                tv_sec: 0,
+                tv_usec: 0,
+                type_,
+                code,
+                value,
+            })
+        };
         match action {
             0 if !self.down && xy.is_some() => {
                 self.down = true;
@@ -241,7 +312,9 @@ impl Touchscreen {
 }
 
 fn panel_position(transform: &str, x: f32, y: f32) -> Option<(f32, f32)> {
-    if !x.is_finite() || !y.is_finite() { return None; }
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
     Some(match transform {
         "Normal" => (x, y),
         "90" => (y, 1. - x),
@@ -261,7 +334,10 @@ fn scroll_motion(action: i32, axis: i32, value: i32) -> Option<(u16, i32)> {
     if value == 0 || !(action == 8 || matches!(action, 2 | 7) && matches!(axis, 9 | 10)) {
         return None;
     }
-    Some((if axis == 10 { REL_HWHEEL } else { REL_WHEEL }, value.clamp(-120, 120)))
+    Some((
+        if axis == 10 { REL_HWHEEL } else { REL_WHEEL },
+        value.clamp(-120, 120),
+    ))
 }
 
 fn motion_scroll_ticks(value: i32) -> f64 {
@@ -321,11 +397,7 @@ fn parse_long_press_ms(val: Option<&str>, default: Duration) -> Duration {
 }
 
 fn map_joystick_axes(jx: f32, jy: f32, swapped_legacy: bool) -> (f32, f32) {
-    if swapped_legacy {
-        (-jy, -jx)
-    } else {
-        (jx, jy)
-    }
+    if swapped_legacy { (-jy, -jx) } else { (jx, jy) }
 }
 
 fn joystick_scroll_velocity(x: f32, y: f32, speed: f64, invert_y: bool) -> (f64, f64) {
@@ -490,7 +562,12 @@ impl VirtualInputDevice {
         let backend = super::backend::primary();
         let native = if backend.native_pointer() {
             Pointer::open()
-                .map_err(|e| warn!(backend = backend.name(), "Wayland virtual pointer unavailable: {e}"))
+                .map_err(|e| {
+                    warn!(
+                        backend = backend.name(),
+                        "Wayland virtual pointer unavailable: {e}"
+                    )
+                })
                 .ok()
         } else {
             None
@@ -500,7 +577,10 @@ impl VirtualInputDevice {
             .ok();
         let pointer: Box<dyn PointerBackend> = match native {
             Some(p) => {
-                info!(backend = backend.name(), "desktop mouse uses the Wayland virtual pointer");
+                info!(
+                    backend = backend.name(),
+                    "desktop mouse uses the Wayland virtual pointer"
+                );
                 Box::new(p)
             }
             None => Box::new(UinputPointer::default()),
@@ -520,7 +600,11 @@ impl VirtualInputDevice {
             last_scroll_log: None,
             pending: Vec::with_capacity(8),
             touch: (native_pointer && std::env::var_os("PICO_TOUCH_OUTPUT").is_some())
-                .then(|| Touchscreen::open().map_err(|e| warn!("native touch unavailable: {e}")).ok())
+                .then(|| {
+                    Touchscreen::open()
+                        .map_err(|e| warn!("native touch unavailable: {e}"))
+                        .ok()
+                })
                 .flatten(),
             touch_target: None,
             press: None,
@@ -560,9 +644,15 @@ impl VirtualInputDevice {
     }
 
     fn native_touch(&mut self, id: &str, action: i32, x: f32, y: f32) -> bool {
-        let Some((output, transform)) = &self.touch_target else { return false; };
-        if self.outputs.get(id) != Some(output) { return false; }
-        let Some(touch) = &mut self.touch else { return false; };
+        let Some((output, transform)) = &self.touch_target else {
+            return false;
+        };
+        if self.outputs.get(id) != Some(output) {
+            return false;
+        }
+        let Some(touch) = &mut self.touch else {
+            return false;
+        };
         touch.report(action, panel_position(transform, x, y));
         true
     }
@@ -645,10 +735,15 @@ impl VirtualInputDevice {
     /// into the uinput report.
     fn emit(&mut self, type_: u16, code: u16, value: i32) {
         match (type_, code) {
-            (EV_KEY, BTN_LEFT | BTN_RIGHT | BTN_MIDDLE) => self.pointer.button(&mut self.pending, code, value != 0),
-            (EV_REL, REL_HWHEEL | REL_WHEEL) => {
-                self.pointer.scroll(&mut self.pending, code == REL_HWHEEL, f64::from(value), false)
+            (EV_KEY, BTN_LEFT | BTN_RIGHT | BTN_MIDDLE) => {
+                self.pointer.button(&mut self.pending, code, value != 0)
             }
+            (EV_REL, REL_HWHEEL | REL_WHEEL) => self.pointer.scroll(
+                &mut self.pending,
+                code == REL_HWHEEL,
+                f64::from(value),
+                false,
+            ),
             (EV_REL, REL_X) => self.pointer.relative(&mut self.pending, value.into(), 0.),
             (EV_REL, REL_Y) => self.pointer.relative(&mut self.pending, 0., value.into()),
             _ => self.pending.push(InputEvent::new(type_, code, value)),
@@ -671,7 +766,8 @@ impl VirtualInputDevice {
     }
 
     fn move_abs_norm(&mut self, x_norm: f32, y_norm: f32) {
-        self.pointer.absolute_norm(&mut self.pending, x_norm, y_norm);
+        self.pointer
+            .absolute_norm(&mut self.pending, x_norm, y_norm);
     }
 
     fn aim(&mut self, id: &str, x: f32, y: f32) -> bool {
@@ -717,7 +813,8 @@ impl VirtualInputDevice {
         if !ticks.is_finite() || ticks.abs() < 1e-4 {
             return;
         }
-        self.pointer.scroll(&mut self.pending, horizontal, ticks, continuous);
+        self.pointer
+            .scroll(&mut self.pending, horizontal, ticks, continuous);
     }
 
     pub fn release_buttons(&mut self) {
@@ -726,7 +823,9 @@ impl VirtualInputDevice {
         self.reset_joystick_scroll();
         // Forget any press still being classified so it cannot fire a click afterwards.
         self.press = None;
-        if let Some(touch) = &mut self.touch { touch.report(3, None); }
+        if let Some(touch) = &mut self.touch {
+            touch.report(3, None);
+        }
         for code in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
             self.emit(EV_KEY, code, 0);
         }
@@ -756,7 +855,8 @@ impl VirtualInputDevice {
         };
         let swapped = self.joystick.swap_axes_override.unwrap_or(legacy_10_6_6);
         let (hx, vy) = map_joystick_axes(ev.joystick_x, ev.joystick_y, swapped);
-        if ev.active && (ev.joystick_x.abs() > 0.2 || ev.joystick_y.abs() > 0.2)
+        if ev.active
+            && (ev.joystick_x.abs() > 0.2 || ev.joystick_y.abs() > 0.2)
             && self.should_log_scroll(3, ev.hand_side, 0)
         {
             debug!(
@@ -794,7 +894,11 @@ impl VirtualInputDevice {
             let dt = self
                 .joystick
                 .last_tick
-                .map(|t| now.saturating_duration_since(t).as_secs_f64().clamp(0.001, 0.050))
+                .map(|t| {
+                    now.saturating_duration_since(t)
+                        .as_secs_f64()
+                        .clamp(0.001, 0.050)
+                })
                 .unwrap_or(0.016);
             self.joystick.last_tick = Some(now);
             self.aim_last_hover_if_fresh();
@@ -831,19 +935,19 @@ impl VirtualInputDevice {
             axis_value = ev.axis_value,
             "Desktop MotionEvent"
         );
-        if ev.action_event == 8 || ev.axis_type != 0 || ev.axis_value != 0 {
-            if self.should_log_scroll(1, ev.action_event, ev.axis_type) {
-                debug!(
-                    display = %ev.display_id,
-                    action = ev.action_event,
-                    axis_type = ev.axis_type,
-                    axis_value = ev.axis_value,
-                    x = ev.normalized_x,
-                    y = ev.normalized_y,
-                    mapped = ?scroll_motion(ev.action_event, ev.axis_type, ev.axis_value),
-                    "desktop scroll MotionEvent"
-                );
-            }
+        if (ev.action_event == 8 || ev.axis_type != 0 || ev.axis_value != 0)
+            && self.should_log_scroll(1, ev.action_event, ev.axis_type)
+        {
+            debug!(
+                display = %ev.display_id,
+                action = ev.action_event,
+                axis_type = ev.axis_type,
+                axis_value = ev.axis_value,
+                x = ev.normalized_x,
+                y = ev.normalized_y,
+                mapped = ?scroll_motion(ev.action_event, ev.axis_type, ev.axis_value),
+                "desktop scroll MotionEvent"
+            );
         }
         if let Some((axis, steps)) = scroll_motion(ev.action_event, ev.axis_type, ev.axis_value) {
             // Scrolling is independent of hover/touch mode. Some packets carry only
@@ -867,7 +971,12 @@ impl VirtualInputDevice {
             return;
         }
         if matches!(ev.action_event, 0..=3)
-            && self.native_touch(&ev.display_id, ev.action_event, ev.normalized_x, ev.normalized_y)
+            && self.native_touch(
+                &ev.display_id,
+                ev.action_event,
+                ev.normalized_x,
+                ev.normalized_y,
+            )
         {
             return;
         }
@@ -881,7 +990,7 @@ impl VirtualInputDevice {
                 self.last_hover_aimed = false;
                 return;
             }
-            0 | 1 | 2 => {}
+            0..=2 => {}
             7 | 9 => {
                 if self.outputs.contains_key(&ev.display_id) {
                     self.last_hover = Some((
@@ -1012,7 +1121,9 @@ impl VirtualInputDevice {
 
     pub fn handle_touch(&mut self, ev: &MultipleTouchEvent) {
         for t in &ev.events {
-            if self.native_touch(&ev.display_id, t.event_type, t.pos_x, t.pos_y) { continue; }
+            if self.native_touch(&ev.display_id, t.event_type, t.pos_x, t.pos_y) {
+                continue;
+            }
             match TouchEventType::try_from(t.event_type) {
                 Ok(
                     TouchEventType::KTouchEventTypeDown
@@ -1036,9 +1147,7 @@ impl VirtualInputDevice {
                     self.press_begin(now, t.pos_x, t.pos_y)
                 }
                 Some(TouchEventType::KTouchEventTypeUp) => self.press_end(now),
-                Some(TouchEventType::KTouchEventTypeMove) => {
-                    self.press_move(now, t.pos_x, t.pos_y)
-                }
+                Some(TouchEventType::KTouchEventTypeMove) => self.press_move(now, t.pos_x, t.pos_y),
                 _ => {}
             }
             self.sync();
@@ -1056,15 +1165,15 @@ impl VirtualInputDevice {
         );
         match dev_type {
             InputDeviceType::KInputDeviceMouse => {
-                if ev.keycode == 101 || ev.relative.as_ref().is_some_and(|r| r.z != 0.0) {
-                    if self.should_log_scroll(2, ev.keycode, 0) {
-                        debug!(
-                            keycode = ev.keycode,
-                            down = ev.down,
-                            rel = ?ev.relative,
-                            "desktop scroll InputDeviceEvent"
-                        );
-                    }
+                if (ev.keycode == 101 || ev.relative.as_ref().is_some_and(|r| r.z != 0.0))
+                    && self.should_log_scroll(2, ev.keycode, 0)
+                {
+                    debug!(
+                        keycode = ev.keycode,
+                        down = ev.down,
+                        rel = ?ev.relative,
+                        "desktop scroll InputDeviceEvent"
+                    );
                 }
                 if ev.keycode == 101 {
                     // Official PICO ReverseControlProcessor: keycode 101 = wheel (relative.x=hwheel, relative.y/z=vwheel)
@@ -1092,7 +1201,8 @@ impl VirtualInputDevice {
                     .as_ref()
                     .filter(|r| r.x != 0. || r.y != 0. || r.z != 0.)
                 {
-                    self.pointer.relative(&mut self.pending, rel.x.into(), rel.y.into());
+                    self.pointer
+                        .relative(&mut self.pending, rel.x.into(), rel.y.into());
                     if rel.z.is_finite() && rel.z != 0.0 {
                         self.joystick.note_native_scroll(Instant::now());
                         self.emit_scroll_ticks(false, f64::from(rel.z), false);
@@ -1196,13 +1306,13 @@ fn map_basic_keycode(dev_type: InputDeviceType, kc: i32) -> Option<u16> {
             _ => None,
         },
         InputDeviceType::KInputDeviceKeyboardWindows => match kc {
-            0x08 => Some(14), // VK_BACK -> KEY_BACKSPACE
-            0x09 => Some(15), // VK_TAB -> KEY_TAB
-            0x0D => Some(28), // VK_ENTER -> KEY_ENTER
+            0x08 => Some(14),  // VK_BACK -> KEY_BACKSPACE
+            0x09 => Some(15),  // VK_TAB -> KEY_TAB
+            0x0D => Some(28),  // VK_ENTER -> KEY_ENTER
             0x13 => Some(119), // VK_PAUSE BREAK -> KEY_PAUSE
-            0x14 => Some(58), // VK_CAPS LOCK -> KEY_CAPSLOCK
-            0x1B => Some(1), // VK_ESC -> KEY_ESC
-            0x20 => Some(57), // VK_SPACE -> KEY_SPACE
+            0x14 => Some(58),  // VK_CAPS LOCK -> KEY_CAPSLOCK
+            0x1B => Some(1),   // VK_ESC -> KEY_ESC
+            0x20 => Some(57),  // VK_SPACE -> KEY_SPACE
             0x21 => Some(104), // VK_PAGE UP -> KEY_PAGEUP
             0x22 => Some(109), // VK_PAGE DOWN -> KEY_PAGEDOWN
             0x23 => Some(107), // VK_END -> KEY_END
@@ -1211,152 +1321,152 @@ fn map_basic_keycode(dev_type: InputDeviceType, kc: i32) -> Option<u16> {
             0x26 => Some(103), // VK_UP -> KEY_UP
             0x27 => Some(106), // VK_RIGHT -> KEY_RIGHT
             0x28 => Some(108), // VK_DOWN -> KEY_DOWN
-            0x2C => Some(99), // VK_PRT SCRN -> KEY_SYSRQ
+            0x2C => Some(99),  // VK_PRT SCRN -> KEY_SYSRQ
             0x2D => Some(110), // VK_INSERT -> KEY_INSERT
             0x2E => Some(111), // VK_DELETE -> KEY_DELETE
-            0x30 => Some(11), // VK_NORMAL -> KEY_0
-            0x31 => Some(2), // VK_TRUE -> KEY_1
-            0x32 => Some(3), // VK_2 -> KEY_2
-            0x33 => Some(4), // VK_3 -> KEY_3
-            0x34 => Some(5), // VK_4 -> KEY_4
-            0x35 => Some(6), // VK_5 -> KEY_5
-            0x36 => Some(7), // VK_6 -> KEY_6
-            0x37 => Some(8), // VK_7 -> KEY_7
-            0x38 => Some(9), // VK_8 -> KEY_8
-            0x39 => Some(10), // VK_9 -> KEY_9
-            0x41 => Some(30), // VK_A -> KEY_A
-            0x42 => Some(48), // VK_B -> KEY_B
-            0x43 => Some(46), // VK_C -> KEY_C
-            0x44 => Some(32), // VK_D -> KEY_D
-            0x45 => Some(18), // VK_E -> KEY_E
-            0x46 => Some(33), // VK_F -> KEY_F
-            0x47 => Some(34), // VK_G -> KEY_G
-            0x48 => Some(35), // VK_H -> KEY_H
-            0x49 => Some(23), // VK_I -> KEY_I
-            0x4A => Some(36), // VK_J -> KEY_J
-            0x4B => Some(37), // VK_K -> KEY_K
-            0x4C => Some(38), // VK_L -> KEY_L
-            0x4D => Some(50), // VK_M -> KEY_M
-            0x4E => Some(49), // VK_N -> KEY_N
-            0x4F => Some(24), // VK_O -> KEY_O
-            0x50 => Some(25), // VK_P -> KEY_P
-            0x51 => Some(16), // VK_Q -> KEY_Q
-            0x52 => Some(19), // VK_R -> KEY_R
-            0x53 => Some(31), // VK_S -> KEY_S
-            0x54 => Some(20), // VK_T -> KEY_T
-            0x55 => Some(22), // VK_U -> KEY_U
-            0x56 => Some(47), // VK_V -> KEY_V
-            0x57 => Some(17), // VK_W -> KEY_W
-            0x58 => Some(45), // VK_X -> KEY_X
-            0x59 => Some(21), // VK_Y -> KEY_Y
-            0x5A => Some(44), // VK_Z -> KEY_Z
+            0x30 => Some(11),  // VK_NORMAL -> KEY_0
+            0x31 => Some(2),   // VK_TRUE -> KEY_1
+            0x32 => Some(3),   // VK_2 -> KEY_2
+            0x33 => Some(4),   // VK_3 -> KEY_3
+            0x34 => Some(5),   // VK_4 -> KEY_4
+            0x35 => Some(6),   // VK_5 -> KEY_5
+            0x36 => Some(7),   // VK_6 -> KEY_6
+            0x37 => Some(8),   // VK_7 -> KEY_7
+            0x38 => Some(9),   // VK_8 -> KEY_8
+            0x39 => Some(10),  // VK_9 -> KEY_9
+            0x41 => Some(30),  // VK_A -> KEY_A
+            0x42 => Some(48),  // VK_B -> KEY_B
+            0x43 => Some(46),  // VK_C -> KEY_C
+            0x44 => Some(32),  // VK_D -> KEY_D
+            0x45 => Some(18),  // VK_E -> KEY_E
+            0x46 => Some(33),  // VK_F -> KEY_F
+            0x47 => Some(34),  // VK_G -> KEY_G
+            0x48 => Some(35),  // VK_H -> KEY_H
+            0x49 => Some(23),  // VK_I -> KEY_I
+            0x4A => Some(36),  // VK_J -> KEY_J
+            0x4B => Some(37),  // VK_K -> KEY_K
+            0x4C => Some(38),  // VK_L -> KEY_L
+            0x4D => Some(50),  // VK_M -> KEY_M
+            0x4E => Some(49),  // VK_N -> KEY_N
+            0x4F => Some(24),  // VK_O -> KEY_O
+            0x50 => Some(25),  // VK_P -> KEY_P
+            0x51 => Some(16),  // VK_Q -> KEY_Q
+            0x52 => Some(19),  // VK_R -> KEY_R
+            0x53 => Some(31),  // VK_S -> KEY_S
+            0x54 => Some(20),  // VK_T -> KEY_T
+            0x55 => Some(22),  // VK_U -> KEY_U
+            0x56 => Some(47),  // VK_V -> KEY_V
+            0x57 => Some(17),  // VK_W -> KEY_W
+            0x58 => Some(45),  // VK_X -> KEY_X
+            0x59 => Some(21),  // VK_Y -> KEY_Y
+            0x5A => Some(44),  // VK_Z -> KEY_Z
             0x5B => Some(125), // VK_L_WIN -> KEY_LEFTMETA
             0x5C => Some(126), // VK_R_WIN -> KEY_RIGHTMETA
-            0x70 => Some(59), // VK_F1 -> KEY_F1
-            0x71 => Some(60), // VK_F2 -> KEY_F2
-            0x72 => Some(61), // VK_F3 -> KEY_F3
-            0x73 => Some(62), // VK_F4 -> KEY_F4
-            0x74 => Some(63), // VK_F5 -> KEY_F5
-            0x75 => Some(64), // VK_F6 -> KEY_F6
-            0x76 => Some(65), // VK_F7 -> KEY_F7
-            0x77 => Some(66), // VK_F8 -> KEY_F8
-            0x78 => Some(67), // VK_F9 -> KEY_F9
-            0x79 => Some(68), // VK_F10 -> KEY_F10
-            0x7A => Some(87), // VK_F11 -> KEY_F11
-            0x7B => Some(88), // VK_F12 -> KEY_F12
-            0x91 => Some(70), // VK_SCROLL LOCK -> KEY_SCROLLLOCK
-            0xA0 => Some(42), // VK_L_SHIFT -> KEY_LEFTSHIFT
-            0xA1 => Some(54), // VK_R_SHIFT -> KEY_RIGHTSHIFT
-            0xA2 => Some(29), // VK_L_CTRL -> KEY_LEFTCTRL
-            0xA3 => Some(97), // VK_R_CTRL -> KEY_RIGHTCTRL
-            0xA4 => Some(56), // VK_L_ALT -> KEY_LEFTALT
+            0x70 => Some(59),  // VK_F1 -> KEY_F1
+            0x71 => Some(60),  // VK_F2 -> KEY_F2
+            0x72 => Some(61),  // VK_F3 -> KEY_F3
+            0x73 => Some(62),  // VK_F4 -> KEY_F4
+            0x74 => Some(63),  // VK_F5 -> KEY_F5
+            0x75 => Some(64),  // VK_F6 -> KEY_F6
+            0x76 => Some(65),  // VK_F7 -> KEY_F7
+            0x77 => Some(66),  // VK_F8 -> KEY_F8
+            0x78 => Some(67),  // VK_F9 -> KEY_F9
+            0x79 => Some(68),  // VK_F10 -> KEY_F10
+            0x7A => Some(87),  // VK_F11 -> KEY_F11
+            0x7B => Some(88),  // VK_F12 -> KEY_F12
+            0x91 => Some(70),  // VK_SCROLL LOCK -> KEY_SCROLLLOCK
+            0xA0 => Some(42),  // VK_L_SHIFT -> KEY_LEFTSHIFT
+            0xA1 => Some(54),  // VK_R_SHIFT -> KEY_RIGHTSHIFT
+            0xA2 => Some(29),  // VK_L_CTRL -> KEY_LEFTCTRL
+            0xA3 => Some(97),  // VK_R_CTRL -> KEY_RIGHTCTRL
+            0xA4 => Some(56),  // VK_L_ALT -> KEY_LEFTALT
             0xA5 => Some(100), // VK_R_ALT -> KEY_RIGHTALT
-            0xBA => Some(39), // VK_; -> KEY_SEMICOLON
-            0xBB => Some(13), // VK_= -> KEY_EQUAL
-            0xBC => Some(51), // VK_, -> KEY_COMMA
-            0xBD => Some(12), // VK_- -> KEY_MINUS
-            0xBE => Some(52), // VK_. -> KEY_DOT
-            0xBF => Some(53), // VK_/ -> KEY_SLASH
-            0xC0 => Some(41), // VK_` -> KEY_GRAVE
-            0xDB => Some(26), // VK_[ -> KEY_LEFTBRACE
-            0xDC => Some(43), // VK_\\ -> KEY_BACKSLASH
-            0xDD => Some(27), // VK_] -> KEY_RIGHTBRACE
-            0xDE => Some(40), // VK_OEM_7 (quote) -> KEY_APOSTROPHE
+            0xBA => Some(39),  // VK_; -> KEY_SEMICOLON
+            0xBB => Some(13),  // VK_= -> KEY_EQUAL
+            0xBC => Some(51),  // VK_, -> KEY_COMMA
+            0xBD => Some(12),  // VK_- -> KEY_MINUS
+            0xBE => Some(52),  // VK_. -> KEY_DOT
+            0xBF => Some(53),  // VK_/ -> KEY_SLASH
+            0xC0 => Some(41),  // VK_` -> KEY_GRAVE
+            0xDB => Some(26),  // VK_[ -> KEY_LEFTBRACE
+            0xDC => Some(43),  // VK_\\ -> KEY_BACKSLASH
+            0xDD => Some(27),  // VK_] -> KEY_RIGHTBRACE
+            0xDE => Some(40),  // VK_OEM_7 (quote) -> KEY_APOSTROPHE
             _ => None,
         },
         InputDeviceType::KInputDeviceKeyboardApple => match kc {
-            0x00 => Some(30), // kVK_A -> KEY_A
-            0x01 => Some(31), // kVK_S -> KEY_S
-            0x02 => Some(32), // kVK_D -> KEY_D
-            0x03 => Some(33), // kVK_F -> KEY_F
-            0x04 => Some(35), // kVK_H -> KEY_H
-            0x05 => Some(34), // kVK_G -> KEY_G
-            0x06 => Some(44), // kVK_Z -> KEY_Z
-            0x07 => Some(45), // kVK_X -> KEY_X
-            0x08 => Some(46), // kVK_C -> KEY_C
-            0x09 => Some(47), // kVK_V -> KEY_V
-            0x0B => Some(48), // kVK_B -> KEY_B
-            0x0C => Some(16), // kVK_Q -> KEY_Q
-            0x0D => Some(17), // kVK_W -> KEY_W
-            0x0E => Some(18), // kVK_E -> KEY_E
-            0x0F => Some(19), // kVK_R -> KEY_R
-            0x10 => Some(21), // kVK_Y -> KEY_Y
-            0x11 => Some(20), // kVK_T -> KEY_T
-            0x12 => Some(2), // kVK_true -> KEY_1
-            0x13 => Some(3), // kVK_2 -> KEY_2
-            0x14 => Some(4), // kVK_3 -> KEY_3
-            0x15 => Some(5), // kVK_4 -> KEY_4
-            0x16 => Some(7), // kVK_6 -> KEY_6
-            0x17 => Some(6), // kVK_5 -> KEY_5
-            0x18 => Some(13), // kVK_= -> KEY_EQUAL
-            0x19 => Some(10), // kVK_9 -> KEY_9
-            0x1A => Some(8), // kVK_7 -> KEY_7
-            0x1B => Some(12), // kVK_- -> KEY_MINUS
-            0x1C => Some(9), // kVK_8 -> KEY_8
-            0x1D => Some(11), // kVK_normal -> KEY_0
-            0x1E => Some(27), // kVK_] -> KEY_RIGHTBRACE
-            0x1F => Some(24), // kVK_O -> KEY_O
-            0x20 => Some(22), // kVK_U -> KEY_U
-            0x21 => Some(26), // kVK_[ -> KEY_LEFTBRACE
-            0x22 => Some(23), // kVK_I -> KEY_I
-            0x23 => Some(25), // kVK_P -> KEY_P
-            0x24 => Some(28), // kVK_Enter -> KEY_ENTER
-            0x25 => Some(38), // kVK_L -> KEY_L
-            0x26 => Some(36), // kVK_J -> KEY_J
-            0x27 => Some(40), // kVK_‘ -> KEY_APOSTROPHE
-            0x28 => Some(37), // kVK_K -> KEY_K
-            0x29 => Some(39), // kVK_; -> KEY_SEMICOLON
-            0x2A => Some(43), // kVK_\\ -> KEY_BACKSLASH
-            0x2B => Some(51), // kVK_, -> KEY_COMMA
-            0x2C => Some(53), // kVK_/ -> KEY_SLASH
-            0x2D => Some(49), // kVK_N -> KEY_N
-            0x2E => Some(50), // kVK_M -> KEY_M
-            0x2F => Some(52), // kVK_. -> KEY_DOT
-            0x30 => Some(15), // kVK_Tab -> KEY_TAB
-            0x31 => Some(57), // kVK_Space -> KEY_SPACE
-            0x32 => Some(41), // kVK_` -> KEY_GRAVE
+            0x00 => Some(30),  // kVK_A -> KEY_A
+            0x01 => Some(31),  // kVK_S -> KEY_S
+            0x02 => Some(32),  // kVK_D -> KEY_D
+            0x03 => Some(33),  // kVK_F -> KEY_F
+            0x04 => Some(35),  // kVK_H -> KEY_H
+            0x05 => Some(34),  // kVK_G -> KEY_G
+            0x06 => Some(44),  // kVK_Z -> KEY_Z
+            0x07 => Some(45),  // kVK_X -> KEY_X
+            0x08 => Some(46),  // kVK_C -> KEY_C
+            0x09 => Some(47),  // kVK_V -> KEY_V
+            0x0B => Some(48),  // kVK_B -> KEY_B
+            0x0C => Some(16),  // kVK_Q -> KEY_Q
+            0x0D => Some(17),  // kVK_W -> KEY_W
+            0x0E => Some(18),  // kVK_E -> KEY_E
+            0x0F => Some(19),  // kVK_R -> KEY_R
+            0x10 => Some(21),  // kVK_Y -> KEY_Y
+            0x11 => Some(20),  // kVK_T -> KEY_T
+            0x12 => Some(2),   // kVK_true -> KEY_1
+            0x13 => Some(3),   // kVK_2 -> KEY_2
+            0x14 => Some(4),   // kVK_3 -> KEY_3
+            0x15 => Some(5),   // kVK_4 -> KEY_4
+            0x16 => Some(7),   // kVK_6 -> KEY_6
+            0x17 => Some(6),   // kVK_5 -> KEY_5
+            0x18 => Some(13),  // kVK_= -> KEY_EQUAL
+            0x19 => Some(10),  // kVK_9 -> KEY_9
+            0x1A => Some(8),   // kVK_7 -> KEY_7
+            0x1B => Some(12),  // kVK_- -> KEY_MINUS
+            0x1C => Some(9),   // kVK_8 -> KEY_8
+            0x1D => Some(11),  // kVK_normal -> KEY_0
+            0x1E => Some(27),  // kVK_] -> KEY_RIGHTBRACE
+            0x1F => Some(24),  // kVK_O -> KEY_O
+            0x20 => Some(22),  // kVK_U -> KEY_U
+            0x21 => Some(26),  // kVK_[ -> KEY_LEFTBRACE
+            0x22 => Some(23),  // kVK_I -> KEY_I
+            0x23 => Some(25),  // kVK_P -> KEY_P
+            0x24 => Some(28),  // kVK_Enter -> KEY_ENTER
+            0x25 => Some(38),  // kVK_L -> KEY_L
+            0x26 => Some(36),  // kVK_J -> KEY_J
+            0x27 => Some(40),  // kVK_‘ -> KEY_APOSTROPHE
+            0x28 => Some(37),  // kVK_K -> KEY_K
+            0x29 => Some(39),  // kVK_; -> KEY_SEMICOLON
+            0x2A => Some(43),  // kVK_\\ -> KEY_BACKSLASH
+            0x2B => Some(51),  // kVK_, -> KEY_COMMA
+            0x2C => Some(53),  // kVK_/ -> KEY_SLASH
+            0x2D => Some(49),  // kVK_N -> KEY_N
+            0x2E => Some(50),  // kVK_M -> KEY_M
+            0x2F => Some(52),  // kVK_. -> KEY_DOT
+            0x30 => Some(15),  // kVK_Tab -> KEY_TAB
+            0x31 => Some(57),  // kVK_Space -> KEY_SPACE
+            0x32 => Some(41),  // kVK_` -> KEY_GRAVE
             0x33 => Some(111), // kVK_Delete -> KEY_DELETE
-            0x35 => Some(1), // kVK_Esc -> KEY_ESC
+            0x35 => Some(1),   // kVK_Esc -> KEY_ESC
             0x36 => Some(126), // kVK_R_Command -> KEY_RIGHTMETA
             0x37 => Some(125), // kVK_L_Command -> KEY_LEFTMETA
-            0x38 => Some(42), // kVK_L_Shift -> KEY_LEFTSHIFT
-            0x39 => Some(58), // kVK_Caps Lock -> KEY_CAPSLOCK
-            0x3A => Some(56), // kVK_L_Option -> KEY_LEFTALT
-            0x3B => Some(29), // kVK_Control -> KEY_LEFTCTRL
-            0x3C => Some(54), // kVK_R_Shift -> KEY_RIGHTSHIFT
+            0x38 => Some(42),  // kVK_L_Shift -> KEY_LEFTSHIFT
+            0x39 => Some(58),  // kVK_Caps Lock -> KEY_CAPSLOCK
+            0x3A => Some(56),  // kVK_L_Option -> KEY_LEFTALT
+            0x3B => Some(29),  // kVK_Control -> KEY_LEFTCTRL
+            0x3C => Some(54),  // kVK_R_Shift -> KEY_RIGHTSHIFT
             0x3D => Some(100), // kVK_R_Option -> KEY_RIGHTALT
-            0x60 => Some(63), // kVK_F5 -> KEY_F5
-            0x61 => Some(64), // kVK_F6 -> KEY_F6
-            0x62 => Some(65), // kVK_F7 -> KEY_F7
-            0x63 => Some(61), // kVK_F3 -> KEY_F3
-            0x64 => Some(66), // kVK_F8 -> KEY_F8
-            0x65 => Some(67), // kVK_F9 -> KEY_F9
-            0x67 => Some(87), // kVK_F11 -> KEY_F11
-            0x6D => Some(68), // kVK_F10 -> KEY_F10
-            0x6F => Some(88), // kVK_F12 -> KEY_F12
-            0x76 => Some(62), // kVK_F4 -> KEY_F4
-            0x78 => Some(60), // kVK_F2 -> KEY_F2
-            0x7A => Some(59), // kVK_F1 -> KEY_F1
+            0x60 => Some(63),  // kVK_F5 -> KEY_F5
+            0x61 => Some(64),  // kVK_F6 -> KEY_F6
+            0x62 => Some(65),  // kVK_F7 -> KEY_F7
+            0x63 => Some(61),  // kVK_F3 -> KEY_F3
+            0x64 => Some(66),  // kVK_F8 -> KEY_F8
+            0x65 => Some(67),  // kVK_F9 -> KEY_F9
+            0x67 => Some(87),  // kVK_F11 -> KEY_F11
+            0x6D => Some(68),  // kVK_F10 -> KEY_F10
+            0x6F => Some(88),  // kVK_F12 -> KEY_F12
+            0x76 => Some(62),  // kVK_F4 -> KEY_F4
+            0x78 => Some(60),  // kVK_F2 -> KEY_F2
+            0x7A => Some(59),  // kVK_F1 -> KEY_F1
             0x7B => Some(105), // kVK_Left -> KEY_LEFT
             0x7C => Some(106), // kVK_Right -> KEY_RIGHT
             0x7D => Some(108), // kVK_Down -> KEY_DOWN
@@ -1407,10 +1517,7 @@ mod tests {
 
     #[test]
     fn one_report_is_serialized_as_one_contiguous_write() {
-        let events = [
-            event(EV_KEY, BTN_LEFT, 1),
-            event(EV_SYN, SYN_REPORT, 0),
-        ];
+        let events = [event(EV_KEY, BTN_LEFT, 1), event(EV_SYN, SYN_REPORT, 0)];
         let bytes = encode_report(&events);
         assert_eq!(bytes.len(), std::mem::size_of::<InputEvent>() * 2);
         let second = &bytes[std::mem::size_of::<InputEvent>()..];
@@ -1418,7 +1525,6 @@ mod tests {
         assert_eq!(&second[18..20], &SYN_REPORT.to_ne_bytes());
     }
 }
-
 
 #[cfg(test)]
 #[test]
@@ -1434,10 +1540,12 @@ fn native_touch_undoes_output_rotation() {
 #[ignore = "requires write access to /dev/uinput; creates a virtual touchscreen but sends no taps"]
 fn live_touchscreen_opens() {
     let _touch = Touchscreen::open().unwrap();
-    assert!(std::fs::read_to_string("/proc/bus/input/devices").unwrap()
-        .contains("PICO Connect Touchscreen"));
+    assert!(
+        std::fs::read_to_string("/proc/bus/input/devices")
+            .unwrap()
+            .contains("PICO Connect Touchscreen")
+    );
 }
-
 
 #[cfg(test)]
 #[test]
@@ -1463,7 +1571,10 @@ fn motion_scroll_normalizes_wheel_delta_and_detents() {
 #[test]
 fn joystick_scroll_velocity_respects_deadzone_dominance_speed_and_invert() {
     // Inside deadzone -> zero
-    assert_eq!(joystick_scroll_velocity(0.15, -0.19, 1.0, false), (0.0, 0.0));
+    assert_eq!(
+        joystick_scroll_velocity(0.15, -0.19, 1.0, false),
+        (0.0, 0.0)
+    );
     // Strong vertical push suppresses minor horizontal wobble
     let (vx, vy) = joystick_scroll_velocity(0.25, 1.0, 1.0, false);
     assert_eq!(vx, 0.0);
@@ -1499,14 +1610,20 @@ fn joystick_scroller_respects_native_suppression_and_staleness() {
 
     // Native scroll suppresses joystick scrolling for 500ms
     scroller.note_native_scroll(t0);
-    assert_eq!(scroller.pick_velocity(t0 + Duration::from_millis(100)), (0.0, 0.0));
+    assert_eq!(
+        scroller.pick_velocity(t0 + Duration::from_millis(100)),
+        (0.0, 0.0)
+    );
     assert!((scroller.pick_velocity(t0 + Duration::from_millis(600))).1 == 0.0); // > 300ms stale too!
 
     // Fresh update after native suppression expires resumes
     let t1 = t0 + Duration::from_millis(600);
     scroller.update_hand(SideType::KSideRight, true, 0.0, 1.0, t1);
     assert!(scroller.pick_velocity(t1).1 > 0.0);
-    assert_eq!(scroller.pick_velocity(t1 + Duration::from_millis(350)), (0.0, 0.0));
+    assert_eq!(
+        scroller.pick_velocity(t1 + Duration::from_millis(350)),
+        (0.0, 0.0)
+    );
 }
 
 #[cfg(test)]
@@ -1534,12 +1651,20 @@ fn input_device_wheel_keycode_101_does_not_click_left_button() {
         r#type: InputDeviceType::KInputDeviceMouse as i32,
         keycode: 101,
         down: true,
-        relative: Some(Vector { x: 0.0, y: -2.0, z: 0.0 }),
+        relative: Some(Vector {
+            x: 0.0,
+            y: -2.0,
+            z: 0.0,
+        }),
         absolute: None,
     };
     dev.handle_input_device(&ev);
     assert!(dev.joystick.last_native_scroll.is_some());
-    assert!(!dev.pending.iter().any(|e| e.type_ == EV_KEY && e.code == BTN_LEFT));
+    assert!(
+        !dev.pending
+            .iter()
+            .any(|e| e.type_ == EV_KEY && e.code == BTN_LEFT)
+    );
 }
 
 #[cfg(test)]
@@ -1731,11 +1856,21 @@ fn emulate_taps(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, i32)>> {
         outputs: HashMap::from([("1".to_string(), "DP-1".to_string())]),
         rects: HashMap::from([(
             "DP-1".to_string(),
-            LogicalMonitorRect { x: 0, y: 0, width: 1920, height: 1080 },
+            LogicalMonitorRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
         )]),
         bounds: LayoutBounds::from_rects(&HashMap::from([(
             "DP-1".to_string(),
-            LogicalMonitorRect { x: 0, y: 0, width: 1920, height: 1080 },
+            LogicalMonitorRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
         )])),
         passive_hover: false,
         last_hover: None,
@@ -1789,7 +1924,10 @@ fn emulate_taps(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, i32)>> {
 #[test]
 fn quick_tap_is_a_left_click() {
     // Down then up 50ms later: left press and release, never the right button.
-    let r = emulate_taps(&[(Duration::ZERO, 0, 0.5, 0.5), (Duration::from_millis(50), 1, 0.5, 0.5)]);
+    let r = emulate_taps(&[
+        (Duration::ZERO, 0, 0.5, 0.5),
+        (Duration::from_millis(50), 1, 0.5, 0.5),
+    ]);
     assert_eq!(r, vec![vec![(BTN_LEFT, 1), (BTN_LEFT, 0)]]);
 }
 
@@ -1797,7 +1935,10 @@ fn quick_tap_is_a_left_click() {
 #[test]
 fn long_press_then_release_is_a_right_click() {
     // Held still for 600ms (>= 450ms threshold) without moving, then released.
-    let r = emulate_taps(&[(Duration::ZERO, 0, 0.5, 0.5), (Duration::from_millis(600), 1, 0.5, 0.5)]);
+    let r = emulate_taps(&[
+        (Duration::ZERO, 0, 0.5, 0.5),
+        (Duration::from_millis(600), 1, 0.5, 0.5),
+    ]);
     assert_eq!(r, vec![vec![(BTN_RIGHT, 1), (BTN_RIGHT, 0)]]);
     assert!(
         !r.iter().flatten().any(|(c, _)| *c == BTN_LEFT),
@@ -1848,7 +1989,10 @@ fn stationary_long_press_with_jitter_is_still_a_right_click() {
 fn cancelling_a_press_does_not_click() {
     // ACTION_CANCEL (3) discards the press. The host only ever sees button *releases*
     // (the existing safety behaviour of `release_buttons`), never a press.
-    let r = emulate_taps(&[(Duration::ZERO, 0, 0.5, 0.5), (Duration::from_millis(600), 3, 0.5, 0.5)]);
+    let r = emulate_taps(&[
+        (Duration::ZERO, 0, 0.5, 0.5),
+        (Duration::from_millis(600), 3, 0.5, 0.5),
+    ]);
     let pressed: Vec<_> = r.iter().flatten().filter(|(_, v)| *v == 1).collect();
     assert!(pressed.is_empty(), "cancel must not press a button: {r:?}");
 }
@@ -1882,7 +2026,11 @@ fn kde_uinput_path_carries_pointer_and_keyboard_together() {
         display_id: "1".to_string(),
         display_type: DisplayType::KDisplayTypePhysical as i32,
         display_name: "DP-1".to_string(),
-        current_resolution: Some(Resolution { width: 1920.0, height: 1080.0, scale: 1.0 }),
+        current_resolution: Some(Resolution {
+            width: 1920.0,
+            height: 1080.0,
+            scale: 1.0,
+        }),
         ..Default::default()
     }]);
     // Hover with an unknown display id must still move the pointer (unmapped uinput aim).
