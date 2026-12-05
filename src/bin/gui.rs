@@ -240,9 +240,18 @@ impl PicoGuiApp {
     }
 
     fn push_config_live(&self) {
+        // Resolve headset-specific settings (e.g. ASW on PICO 4 Ultra) against the headset that
+        // is actually connected, so a live push never turns them back off.
+        let hmd_name = self
+            .status
+            .read()
+            .unwrap()
+            .connected_peer
+            .as_ref()
+            .map(|p| p.hmd_name.clone());
         if let Some(h) = &self.handle {
             h.send_tracking_cmd(TrackingControlCmd::PushConfigJson(
-                self.cfg.default_config_json(),
+                self.cfg.default_config_json(hmd_name.as_deref()),
             ));
         }
     }
