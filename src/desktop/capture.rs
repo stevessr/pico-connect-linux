@@ -148,15 +148,15 @@ pub(crate) fn needs_physical_portal(source: CaptureSource) -> bool {
 // wf-recorder hardcodes /tmp/wf-recorder-shared-* for its mmap buffers.
 // With a disk-backed /tmp, compositor writes to those mappings can block even
 // the physical pointer on writeback. Isolate only the recorder's /tmp.
-fn screencopy_command() -> Command {
+fn screencopy_command() -> Option<Command> {
     use std::sync::OnceLock;
-    static PRIVATE_TMP: OnceLock<bool> = OnceLock::new();
+    static PRIVATE_TMP: OnceLock<Option<bool>> = OnceLock::new();
     let private = *PRIVATE_TMP.get_or_init(|| {
         let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
         // SAFETY: statfs initializes fs on success; the pathname is NUL terminated.
         if unsafe { libc::statfs(c"/tmp".as_ptr(), fs.as_mut_ptr()) } == 0
             && unsafe { fs.assume_init() }.f_type == libc::TMPFS_MAGIC {
-            return false;
+            return Some(false);
         }
         let ok = std::process::Command::new("bwrap")
             .args(["--bind", "/", "/", "--dev-bind", "/dev", "/dev", "--tmpfs", "/tmp", "--", "true"])
@@ -164,14 +164,14 @@ fn screencopy_command() -> Command {
         if !ok {
             warn!("disk-backed /tmp: install bubblewrap or mount /tmp on tmpfs to avoid screencopy writeback stalls");
         }
-        ok
+        ok.then_some(true)
     });
-    if private {
+    if private? {
         let mut cmd = Command::new("bwrap");
         cmd.args(["--die-with-parent", "--bind", "/", "/", "--dev-bind", "/dev", "/dev", "--tmpfs", "/tmp", "--", "wf-recorder"]);
-        cmd
+        Some(cmd)
     } else {
-        Command::new("wf-recorder")
+        Some(Command::new("wf-recorder"))
     }
 }
 
@@ -275,7 +275,7 @@ pub fn spawn_desktop_video_streamer(
     // Normalize dimensions to valid even values
     cfg.width = (cfg.width.max(320)) & !1;
     cfg.height = (cfg.height.max(240)) & !1;
-    cfg.fps = cfg.fps.clamp(15, 144);
+    cfg.fps = cfg.fps.clamp(15, 165);
 
     tokio::spawn(async move {
         let resolved_capture = match capture_source {
@@ -396,7 +396,8 @@ pub fn spawn_desktop_video_streamer(
                     let output = physical_output.as_deref().expect("physical screencopy output");
                     // wf-recorder handles wl_output transforms and shm stride. NUT
                     // preserves frame dimensions/pixel format without a lossy encode.
-                    let proc = screencopy_command()
+                    let Some(mut command) = screencopy_command() else { return; };
+                    let proc = command
                         .args(["-o", output, "--no-dmabuf", "-D", "-r", &fps_arg,
                                "-c", "rawvideo", "-x", "yuv420p", "-m", "nut", "-f", "pipe:1"])
                         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
@@ -452,7 +453,12 @@ pub fn spawn_desktop_video_streamer(
                 "starting desktop video stream"
             );
 
-            let mut command = if direct { screencopy_command() } else { Command::new(program) };
+            let mut command = if direct {
+                let Some(command) = screencopy_command() else { return; };
+                command
+            } else {
+                Command::new(program)
+            };
             let mut child = match command
                 .args(&args)
                 .stdin(stdin)

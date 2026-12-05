@@ -722,7 +722,7 @@ impl PicoGuiApp {
 
                     ui.label(tr(lang, "桌面帧率 / 码率:", "Desktop FPS / Bitrate:"));
                     ui.horizontal(|ui| {
-                        ui.add(egui::Slider::new(&mut self.cfg.desktop_fps, 30..=120).suffix(" fps"));
+                        ui.add(egui::Slider::new(&mut self.cfg.desktop_fps, 0..=165).suffix(" fps (0 = Auto)"));
                         ui.add(
                             egui::Slider::new(&mut self.cfg.desktop_bitrate_kbps, 5_000..=100_000)
                                 .suffix(" kbps"),

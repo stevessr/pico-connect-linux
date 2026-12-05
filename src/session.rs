@@ -211,7 +211,7 @@ impl Default for ServerConfig {
             codec: VideoCodecType::KH265,
             encoder_backend: EncoderBackend::Auto,
             capture_source: CaptureSource::Auto,
-            desktop_fps: 60,
+            desktop_fps: 0,
             desktop_bitrate_kbps: 30_000,
             vr_width: 3840,
             vr_height: 3840,
@@ -3101,6 +3101,7 @@ impl PeerSession {
                 },
             );
 
+            let display = self.displays.iter().find(|d| d.display_id == p.display_id);
             // Aspect-preserving clamp to <= 4096 (and never upscale above actual PipeWire capture
             // resolution, which wastes GPU/CPU bandwidth and adds latency with zero detail gain).
             let (req_w, req_h) = p
@@ -3115,24 +3116,21 @@ impl PeerSession {
                 (cw.clamp(320, 4096) & !1, ch.clamp(240, 4096) & !1)
             } else {
                 let max_dim = 4096.0_f64;
-                let downscale = if req_w > max_dim || req_h > max_dim {
-                    (max_dim / req_w).min(max_dim / req_h)
-                } else {
-                    1.0
-                };
+                let mut downscale = (max_dim / req_w).min(max_dim / req_h).min(1.0);
+                if let Some(r) = display.filter(|d| d.display_type == crate::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePhysical as i32)
+                    .and_then(|d| d.current_resolution.as_ref())
+                    .filter(|r| r.width.is_finite() && r.height.is_finite() && r.width > 0. && r.height > 0.)
+                {
+                    downscale = downscale.min(f64::from(r.width) / req_w)
+                        .min(f64::from(r.height) / req_h);
+                }
                 (
                     ((req_w * downscale).round().clamp(320.0, max_dim) as u32) & !1,
                     ((req_h * downscale).round().clamp(240.0, max_dim) as u32) & !1,
                 )
             };
-            // `DisplayStreamingParam.frame_rate` may be in millihertz (e.g. 240000, 160006, 60000)
-            let fps = if p.frame_rate > 1000 {
-                ((p.frame_rate as u32 + 500) / 1000).clamp(15, 144)
-            } else if p.frame_rate > 0 {
-                (p.frame_rate as u32).clamp(15, 144)
-            } else {
-                self.cfg.desktop_fps.clamp(15, 144)
-            };
+            let refresh = display.map_or(0, |d| d.refresh_rate_khz);
+            let fps = desktop_stream_fps(refresh, p.frame_rate, self.cfg.desktop_fps);
             // Cap per-display desktop bitrate at 60 Mbps (headset sends 204800 as max ceiling;
             // saturating Wi-Fi TCP with 150 Mbps x 2 displays causes queueing latency).
             let bitrate = if p.bitrate_kbps > 0 {
@@ -3199,6 +3197,7 @@ impl PeerSession {
             });
 
             let mut ap = p.clone();
+            ap.frame_rate = if p.frame_rate > 1000 { (fps * 1000) as i32 } else { fps as i32 };
             ap.resolution = Some(Resolution {
                 width: width as f32,
                 height: height as f32,
@@ -3989,4 +3988,30 @@ mod headset_version_tests {
         cfg.app_version_name = Some(DEFAULT_APP_VERSION.to_owned());
         assert_eq!(cfg.app_info(Some("PICO 4 Ultra")).app_version_name, DEFAULT_APP_VERSION);
     }
+}
+
+
+// Physical output refresh, not the headset's request, sets the cadence.
+// A host ceiling allows trading smoothness for encoder/network headroom.
+fn desktop_stream_fps(refresh_mhz: i32, request: i32, limit: u32) -> u32 {
+    let rate = if refresh_mhz > 0 {
+        (refresh_mhz as u32 + 500) / 1000
+    } else if request > 1000 {
+        (request as u32 + 500) / 1000
+    } else if request > 0 {
+        request as u32
+    } else {
+        60
+    };
+    rate.clamp(15, if limit == 0 { 165 } else { limit.clamp(15, 165) })
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_rate_follows_output_with_optional_cap() {
+    assert_eq!(desktop_stream_fps(59_997, 30, 0), 60);
+    assert_eq!(desktop_stream_fps(165_002, 30, 0), 165);
+    assert_eq!(desktop_stream_fps(165_002, 30, 60), 60);
+    assert_eq!(desktop_stream_fps(0, 30_000, 0), 30);
+    assert_eq!(desktop_stream_fps(0, 0, 0), 60);
 }

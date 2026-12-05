@@ -95,8 +95,8 @@ struct Args {
     #[arg(long, value_enum, default_value_t = PackageArg::Auto)]
     package: PackageArg,
 
-    /// Desktop target FPS
-    #[arg(long, default_value_t = 60)]
+    /// Desktop FPS ceiling (0 = follow monitor, up to 165)
+    #[arg(long, default_value_t = 0)]
     desktop_fps: u32,
 
     /// Desktop target bitrate (kbps)

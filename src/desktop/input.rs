@@ -89,17 +89,100 @@ struct InputEvent {
     value: i32,
 }
 
-/// Serialize a complete evdev report (including SYN_REPORT) for one write.
-fn encode_report(events: &[InputEvent]) -> Vec<u8> {
-    let size = std::mem::size_of::<InputEvent>();
-    let mut out = Vec::with_capacity(size * events.len());
-    for ev in events {
-        // SAFETY: InputEvent is #[repr(C)] and contains only integers; reading its
-        // initialized bytes as u8 is valid for the lifetime of the borrow.
-        let bytes = unsafe { std::slice::from_raw_parts(ev as *const InputEvent as *const u8, size) };
-        out.extend_from_slice(bytes);
+/// Borrow the report as the kernel ABI bytes, without allocating or copying.
+fn encode_report(events: &[InputEvent]) -> &[u8] {
+    const _: () = assert!(std::mem::size_of::<InputEvent>()
+        == std::mem::size_of::<libc::time_t>() + std::mem::size_of::<libc::suseconds_t>() + 8);
+    // SAFETY: repr(C), initialized integer fields and no padding (asserted above).
+    unsafe { std::slice::from_raw_parts(events.as_ptr().cast(), std::mem::size_of_val(events)) }
+}
+
+// PICO's MultipleTouchEvent has no contact ID. Use a single native contact
+// rather than guessing identities from positions or event order.
+struct Touchscreen {
+    file: File,
+    down: bool,
+    id: i32,
+    events: Vec<InputEvent>,
+}
+
+impl Touchscreen {
+    fn open() -> std::io::Result<Self> {
+        let file = OpenOptions::new().write(true).open("/dev/uinput")?;
+        let fd = file.as_raw_fd();
+        let check = |rc| if rc < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) };
+        unsafe {
+            check(libc::ioctl(fd, 0x4004_556e_u64, 1))?; // UI_SET_PROPBIT, INPUT_PROP_DIRECT
+            for kind in [EV_KEY, EV_ABS] {
+                check(libc::ioctl(fd, UI_SET_EVBIT, i32::from(kind)))?;
+            }
+            check(libc::ioctl(fd, UI_SET_KEYBIT, 0x14a))?; // BTN_TOUCH
+            for (code, maximum) in [(ABS_X, ABS_MAX), (ABS_Y, ABS_MAX),
+                (0x2f, 0), (0x35, ABS_MAX), (0x36, ABS_MAX), (0x39, 65535)] {
+                let abs = UinputAbsSetup { code, absinfo: InputAbsinfo {
+                    value: 0, minimum: 0, maximum, fuzz: 0, flat: 0, resolution: 0,
+                }};
+                check(libc::ioctl(fd, UI_SET_ABSBIT, i32::from(code)))?;
+                check(libc::ioctl(fd, UI_ABS_SETUP, &abs))?;
+            }
+            let mut name = [0; 80];
+            let label = b"PICO Connect Touchscreen";
+            name[..label.len()].copy_from_slice(label);
+            check(libc::ioctl(fd, UI_DEV_SETUP, &UinputSetup {
+                id: InputId { bustype: 3, vendor: 0x2d40, product: 2, version: 1 },
+                name, ff_effects_max: 0,
+            }))?;
+            check(libc::ioctl(fd, UI_DEV_CREATE))?;
+        }
+        Ok(Self { file, down: false, id: 0, events: Vec::with_capacity(7) })
     }
-    out
+
+    fn report(&mut self, action: i32, xy: Option<(f32, f32)>) {
+        self.events.clear();
+        let mut push = |type_, code, value| self.events.push(InputEvent {
+            tv_sec: 0, tv_usec: 0, type_, code, value,
+        });
+        match action {
+            0 if !self.down && xy.is_some() => {
+                self.down = true;
+                self.id = (self.id + 1) & 65535;
+                push(EV_KEY, 0x14a, 1);
+                push(EV_ABS, 0x39, self.id);
+            }
+            1 | 3 if self.down => {
+                self.down = false;
+                push(EV_KEY, 0x14a, 0);
+                push(EV_ABS, 0x39, -1);
+            }
+            2 if self.down && xy.is_some() => {}
+            _ => return,
+        }
+        if let Some((x, y)) = xy.filter(|_| self.down) {
+            let axis = |v: f32| (v.clamp(0., 1.) * ABS_MAX as f32).round() as i32;
+            for (code, val) in [(0x35, x), (0x36, y), (ABS_X, x), (ABS_Y, y)] {
+                push(EV_ABS, code, axis(val));
+            }
+        }
+        push(EV_SYN, SYN_REPORT, 0);
+        if let Err(e) = self.file.write_all(encode_report(&self.events)) {
+            warn!("touch report failed: {e}");
+        }
+    }
+}
+
+fn panel_position(transform: &str, x: f32, y: f32) -> Option<(f32, f32)> {
+    if !x.is_finite() || !y.is_finite() { return None; }
+    Some(match transform {
+        "Normal" => (x, y),
+        "90" => (y, 1. - x),
+        "180" => (1. - x, 1. - y),
+        "270" => (1. - y, x),
+        "Flipped" => (1. - x, y),
+        "Flipped90" => (y, x),
+        "Flipped180" => (x, 1. - y),
+        "Flipped270" => (1. - y, 1. - x),
+        _ => return None,
+    })
 }
 
 pub struct VirtualInputDevice {
@@ -108,6 +191,8 @@ pub struct VirtualInputDevice {
     outputs: HashMap<String, String>,
     rects: HashMap<String, LogicalMonitorRect>,
     passive_hover: bool,
+    touch: Option<Touchscreen>,
+    touch_target: Option<(String, String)>,
     /// Coalesce all events of one input report into a single uinput write.
     /// A click otherwise costs one write for the button, one per axis and one
     /// for SYN_REPORT, adding avoidable syscall latency to the control path.
@@ -137,6 +222,10 @@ impl VirtualInputDevice {
             passive_hover: !super::niri::active()
                 || std::env::var("PICO_POINTER_HOVER").as_deref() == Ok("1"),
             pending: Vec::with_capacity(8),
+            touch: (super::niri::active() && std::env::var_os("PICO_TOUCH_OUTPUT").is_some())
+                .then(|| Touchscreen::open().map_err(|e| warn!("native touch unavailable: {e}")).ok())
+                .flatten(),
+            touch_target: None,
         }
     }
 
@@ -145,7 +234,21 @@ impl VirtualInputDevice {
             .iter()
             .map(|d| (d.display_id.clone(), d.display_name.clone()))
             .collect();
-        self.rects = super::display::detect_logical_rects();
+        if super::niri::active() {
+            let layout = super::niri::Layout::query().ok();
+            self.rects = layout.as_ref().map(|l| l.rects()).unwrap_or_default();
+            if let Some(touch) = &mut self.touch {
+                touch.report(3, None);
+                self.touch_target = (|| {
+                    let output = std::env::var("PICO_TOUCH_OUTPUT").ok()?;
+                    let transform = layout.as_ref()?.output_transform(&output)?;
+                    panel_position(transform, 0., 0.)?;
+                    Some((output, transform.into()))
+                })();
+            }
+        } else {
+            self.rects = super::display::detect_logical_rects();
+        }
         if self.rects.is_empty() && !super::niri::active() {
             self.rects = displays
                 .iter()
@@ -163,6 +266,14 @@ impl VirtualInputDevice {
                 })
                 .collect();
         }
+    }
+
+    fn native_touch(&mut self, id: &str, action: i32, x: f32, y: f32) -> bool {
+        let Some((output, transform)) = &self.touch_target else { return false; };
+        if self.outputs.get(id) != Some(output) { return false; }
+        let Some(touch) = &mut self.touch else { return false; };
+        touch.report(action, panel_position(transform, x, y));
+        true
     }
 
     fn create_uinput(mouse: bool) -> anyhow::Result<File> {
@@ -287,7 +398,7 @@ impl VirtualInputDevice {
             value: 0,
         });
         let report = encode_report(&self.pending);
-        let _ = f.write_all(&report);
+        let _ = f.write_all(report);
         self.pending.clear();
     }
 
@@ -327,6 +438,7 @@ impl VirtualInputDevice {
     }
 
     pub fn release_buttons(&mut self) {
+        if let Some(touch) = &mut self.touch { touch.report(3, None); }
         for code in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
             self.emit(EV_KEY, code, 0);
         }
@@ -343,6 +455,11 @@ impl VirtualInputDevice {
             axis_value = ev.axis_value,
             "Desktop MotionEvent"
         );
+        if matches!(ev.action_event, 0..=3)
+            && self.native_touch(&ev.display_id, ev.action_event, ev.normalized_x, ev.normalized_y)
+        {
+            return;
+        }
         match ev.action_event {
             3 => {
                 self.release_buttons();
@@ -417,6 +534,7 @@ impl VirtualInputDevice {
 
     pub fn handle_touch(&mut self, ev: &MultipleTouchEvent) {
         for t in &ev.events {
+            if self.native_touch(&ev.display_id, t.event_type, t.pos_x, t.pos_y) { continue; }
             match TouchEventType::try_from(t.event_type) {
                 Ok(
                     TouchEventType::KTouchEventTypeDown
@@ -596,4 +714,23 @@ mod tests {
         assert_eq!(&second[16..18], &EV_SYN.to_ne_bytes());
         assert_eq!(&second[18..20], &SYN_REPORT.to_ne_bytes());
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn native_touch_undoes_output_rotation() {
+    assert_eq!(panel_position("90", 0., 0.), Some((0., 1.)));
+    assert_eq!(panel_position("180", 1., 0.), Some((0., 1.)));
+    assert_eq!(panel_position("Flipped270", 1., 0.), Some((1., 0.)));
+    assert_eq!(panel_position("Normal", f32::NAN, 0.), None);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires write access to /dev/uinput; creates a virtual touchscreen but sends no taps"]
+fn live_touchscreen_opens() {
+    let _touch = Touchscreen::open().unwrap();
+    assert!(std::fs::read_to_string("/proc/bus/input/devices").unwrap()
+        .contains("PICO Connect Touchscreen"));
 }

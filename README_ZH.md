@@ -79,7 +79,11 @@ nix-shell -p gcc openvr vulkan-headers --run "./steamvr-driver/build.sh"
 
 niri 下，头显点击和拖动会按所选屏幕的逻辑坐标定位。默认仅悬停手柄射线不会移动宿主鼠标；若希望光标跟随射线，可设置 `PICO_POINTER_HOVER=1`。
 
-若 `/tmp` 在硬盘上，建议安装 `bubblewrap`：程序会为采集进程创建私有 tmpfs，避免三屏共享帧缓冲写盘拖慢整个桌面。
+桌面帧率默认按各屏刷新率协商（最高 165 fps），而不是照抄头显请求；三屏负载较高时可用 `--desktop-fps 60` 限帧。采集不会把物理屏放大到超过当前分辨率。
+
+原生触摸可选：在 niri 的 `input { touch { map-to-output "DP-1" } }` 已映射对应屏幕时，用 `PICO_TOUCH_OUTPUT=DP-1 pico-connect-linux` 启动；若使用按设备配置，可将设备名 `PICO Connect Touchscreen` 映射到同一输出。应用不修改 niri 配置。仅该屏的按下、移动、抬起转为原生单指触摸；其他屏保留鼠标。
+
+若 `/tmp` 在硬盘上，须安装 `bubblewrap`：程序会为采集进程创建私有 tmpfs，避免三屏共享帧缓冲写盘拖慢整个桌面。无法启用内存目录时，screencopy 不会回退到磁盘；可改用 `--capture pipewire`。
 
 niri 物理屏的 Auto 模式优先尝试 DMA-BUF → VA-API（8 位 H.264 / H.265）。在合成器所在 GPU 上缩放、旋转和编码，原始帧不读回 CPU。启动日志中 `dmabuf_requested=true` 表示正在尝试；看到 `enabled DMA-BUF capture`、持续出帧且没有回退才表示成功。不支持时自动回退，显式 `--encoder nvenc` 保留原 SHM/NVENC 路径。
 
