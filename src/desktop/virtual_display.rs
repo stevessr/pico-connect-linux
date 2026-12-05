@@ -67,6 +67,8 @@ struct PhysicalPortalState {
     nodes: HashMap<String, (u32, Option<PipeWireCrop>, Option<(u32, u32)>)>,
     /// Ordered fallback list of all granted PipeWire `node_id`s.
     all_nodes: Vec<u32>,
+    /// Displays the session was opened for (to re-open it when its streams end).
+    displays: Vec<DisplayInfo>,
 }
 
 #[derive(Clone)]
@@ -438,6 +440,7 @@ impl VirtualDisplayManager {
             session,
             nodes,
             all_nodes,
+            displays: displays.to_vec(),
         })
     }
 
@@ -585,28 +588,57 @@ impl VirtualDisplayManager {
                 }
             }
         }
-        {
-            let guard = self.physical.lock().await;
-            if let Some(phys) = guard.as_ref() {
+        for attempt in 0..2 {
+            {
+                let guard = self.physical.lock().await;
+                let Some(phys) = guard.as_ref() else {
+                    return None;
+                };
                 let (nid, crop, capture_size) = phys
                     .nodes
                     .get(display_id)
                     .copied()
                     .or_else(|| phys.all_nodes.first().copied().map(|n| (n, None, None)))?;
-                let pw_fd = phys
+                match phys
                     .proxy
                     .open_pipe_wire_remote(&phys.session, OpenPipeWireRemoteOptions::default())
                     .await
-                    .ok();
-                return Some(PipeWireSource {
-                    node_id: nid,
-                    pw_fd,
-                    crop,
-                    capture_size,
-                });
+                {
+                    Ok(fd) => {
+                        return Some(PipeWireSource {
+                            node_id: nid,
+                            pw_fd: Some(fd),
+                            crop,
+                            capture_size,
+                        });
+                    }
+                    Err(e) => {
+                        // The session is gone (its node ids may now belong to unrelated PipeWire
+                        // objects): never hand out a stale node id without the portal fd.
+                        warn!(display = %display_id, attempt, "ScreenCast portal remote unavailable: {e}");
+                    }
+                }
+            }
+            if attempt == 0 && !self.reopen_physical().await {
+                break;
             }
         }
         None
+    }
+
+    /// Drop the physical-monitor ScreenCast session (its streams can end when monitors are
+    /// disabled/enabled or KWin restarts the stream) and open a new one with the saved restore
+    /// token. Returns whether a session is active afterwards.
+    pub async fn reopen_physical(&self) -> bool {
+        let old = self.physical.lock().await.take();
+        let Some(old) = old else {
+            return false;
+        };
+        let displays = old.displays.clone();
+        let _ = old.session.close().await;
+        warn!("re-opening Wayland ScreenCast physical monitor session");
+        self.ensure_physical_monitors(&displays).await;
+        self.physical.lock().await.is_some()
     }
 
     /// Close all active virtual displays and their Wayland ScreenCast portal sessions.

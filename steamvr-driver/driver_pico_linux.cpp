@@ -360,6 +360,27 @@ bool ExtractRigidPoseFromHmdMatrix34(const vr::HmdMatrix34_t& m, float out_rot[4
     return true;
 }
 
+// DP-VR KMS "running start": SteamVR is told vsync happens `lead` before the real vblank (and
+// photons `lead` after it), so the compositor finishes just before the real vblank instead of
+// idling ~10 ms in the flip queue. The lead adapts to the measured compositor + present time.
+// `~/.local/share/pico-connect-linux/dp-lead-us`: absent/"auto" = adaptive, "0" = off,
+// 1000..10000 = fixed microseconds.
+int64_t KmsLeadMode() {
+    static const int64_t v = []() -> int64_t {
+        const char* home = std::getenv("HOME");
+        if (!home) return -1;
+        std::string f = std::string(home) + "/.local/share/pico-connect-linux/dp-lead-us";
+        FILE* fp = std::fopen(f.c_str(), "r");
+        if (!fp) return -1;
+        long x = -1;
+        if (std::fscanf(fp, "%ld", &x) != 1) x = -1;
+        std::fclose(fp);
+        if (x == 0) return 0;
+        return (x >= 1000 && x <= 10000) ? x : -1;
+    }();
+    return v;
+}
+
 vr::DriverPose_t MakePose(bool active, const float pos[3], const float rot[4],
                           const float lin[3], const float ang[3]) {
     vr::DriverPose_t pose{};
@@ -1381,6 +1402,9 @@ public:
                         dp_target_vblank_seq_ = (pt.pres_us > 25000) ? (dp_vblank_seq_ + 1u) : (pre_vb_seq + 1u);
                         dp_present_pending_ = true;
                     }
+                    if (dp_out_.IsKmsScanout() && KmsLeadMode() < 0) {
+                        UpdateAdaptiveLead(t_dp2);
+                    }
                     std::lock_guard<std::mutex> rlk(read_mu_);
                     queued_this_present_ = true;
                     hold_until_read_ = false;
@@ -1427,6 +1451,41 @@ public:
         // 11.1ms of scanout queue delay while staying 1:1 locked at 90.0 Hz!).
         {
             std::unique_lock<std::mutex> dvlk(dp_vblank_mu_);
+            if (dp_present_pending_ && dp_out_.IsKmsScanout()) {
+                // KMS: release the compositor exactly when our own flip lands (1 frame in flight).
+                dp_present_pending_ = false;
+                dvlk.unlock();
+                const auto max_wait = interval * 2u + std::chrono::milliseconds(5);
+                const bool landed = dp_out_.WaitPresentedFlip(
+                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(max_wait).count()));
+                // Running start (experimental, off by default): hold the compositor until `lead` us
+                // before the next vblank so its frame lands on that vblank instead of idling ~10 ms
+                // in the queue. KMS flips can't tear; set via the `dp-lead-us` flag file.
+                const int64_t kKmsLeadUs = CurrentLeadUs();
+                if (landed && kKmsLeadUs > 0 && throttle_frames == 0) {
+                    int64_t period_ns = 0;
+                    {
+                        std::lock_guard<std::mutex> plk(dp_vblank_mu_);
+                        period_ns = dp_hw_vblank_period_ns_;
+                    }
+                    if (period_ns < 5'000'000LL || period_ns > 25'000'000LL) {
+                        period_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(interval).count();
+                    }
+                    const auto wake = dp_out_.LastFlipTime() +
+                                      std::chrono::nanoseconds(period_ns - kKmsLeadUs * 1000LL);
+                    if (wake > std::chrono::steady_clock::now()) std::this_thread::sleep_until(wake);
+                }
+                if (throttle_frames > 0) {
+                    std::unique_lock<std::mutex> tlk(dp_vblank_mu_);
+                    const uint64_t wait_seq = dp_vblank_seq_ + static_cast<uint64_t>(throttle_frames);
+                    dp_vblank_cv_.wait_for(tlk, interval * throttle_frames + std::chrono::milliseconds(5),
+                                           [this, wait_seq] {
+                                               return dp_vblank_seq_ >= wait_seq ||
+                                                      vsync_stop_.load(std::memory_order_acquire) || worker_stop_;
+                                           });
+                }
+                return;
+            }
             if (dp_present_pending_) {
                 dp_present_pending_ = false;
                 const uint64_t wait_seq = dp_target_vblank_seq_ + static_cast<uint64_t>(throttle_frames);
@@ -1691,6 +1750,60 @@ private:
         if (dropped != 0) MarkRead(dropped);
     }
 
+public:
+    // Current running-start lead (0 unless KMS scanout is active).
+    int64_t CurrentLeadUs() const {
+        if (!dp_out_.IsKmsScanout()) return 0;
+        const int64_t mode = KmsLeadMode();
+        if (mode >= 0) return mode;
+        return dp_lead_us_.load(std::memory_order_acquire);
+    }
+
+private:
+    // `done`: when our page flip was committed. work = done - announced vsync covers the
+    // compositor and our render/copy; the flip must be committed before the real vblank, which
+    // is `lead` after the announced one.
+    void UpdateAdaptiveLead(std::chrono::steady_clock::time_point done) {
+        std::chrono::steady_clock::time_point ann{};
+        {
+            std::lock_guard<std::mutex> vlk(vsync_mu_);
+            if (!vsync_has_last_tick_) return;
+            ann = vsync_last_tick_;
+        }
+        int64_t period_us = 11119;
+        {
+            std::lock_guard<std::mutex> plk(dp_vblank_mu_);
+            if (dp_hw_vblank_period_ns_ > 5'000'000LL && dp_hw_vblank_period_ns_ < 25'000'000LL) {
+                period_us = dp_hw_vblank_period_ns_ / 1000LL;
+            }
+        }
+        const int64_t work = std::chrono::duration_cast<std::chrono::microseconds>(done - ann).count();
+        if (work < 0 || work > period_us) return;  // stale announcement / stalled frame
+        const int64_t lead = dp_lead_us_.load(std::memory_order_acquire);
+        constexpr int64_t kMin = 2500, kMax = 9000, kMargin = 1500;
+        auto set_lead = [&](int64_t nl, const char* why, int64_t ref) {
+            nl = std::clamp<int64_t>(nl, kMin, kMax);
+            if (nl == lead) return;
+            dp_lead_us_.store(nl, std::memory_order_release);
+            pico_dp::DpLog("[pico_dp] KMS lead %lld -> %lld us (%s, work=%lld us)\n", static_cast<long long>(lead),
+                           static_cast<long long>(nl), why, static_cast<long long>(ref));
+        };
+        if (work > lead - 500) {  // about to miss the real vblank: back off right away
+            set_lead(std::max(lead + kMargin, work + kMargin + 500), "near miss", work);
+            lead_hist_n_ = 0;
+            return;
+        }
+        lead_hist_[lead_hist_n_++] = work;
+        if (lead_hist_n_ >= kLeadHist) {
+            std::array<int64_t, kLeadHist> v = lead_hist_;
+            std::sort(v.begin(), v.end());
+            const int64_t p98 = v[(kLeadHist * 98) / 100];
+            const int64_t target = p98 + kMargin;
+            set_lead(target > lead ? target : std::max(target, lead - 250), "p98", p98);
+            lead_hist_n_ = 0;
+        }
+    }
+
     void VsyncAnnouncerLoop() {
         {
             std::lock_guard<std::mutex> vlk(vsync_mu_);
@@ -1743,12 +1856,24 @@ private:
                     }
                     dp_vblank_cv_.notify_all();
 
+                    // KMS running start: announce the vblank `lead` early (relative to the next one).
+                    auto announced = now;
+                    if (const int64_t lead_us = CurrentLeadUs(); lead_us > 0) {
+                        int64_t period_ns = 0;
+                        {
+                            std::lock_guard<std::mutex> plk(dp_vblank_mu_);
+                            period_ns = dp_hw_vblank_period_ns_;
+                        }
+                        announced = now + std::chrono::nanoseconds(period_ns - lead_us * 1000LL);
+                        std::this_thread::sleep_until(announced);
+                        if (vsync_stop_.load(std::memory_order_acquire)) break;
+                    }
                     if (auto* host = vr::VRServerDriverHost()) {
                         host->VsyncEvent(0.0);
                     }
                     {
                         std::lock_guard<std::mutex> vlk(vsync_mu_);
-                        vsync_last_tick_ = now;
+                        vsync_last_tick_ = announced;
                         vsync_has_last_tick_ = true;
                         vsync_next_ = now + interval;
                     }
@@ -3713,6 +3838,10 @@ private:
     bool dp_has_hw_vblank_tp_ = false;
     std::chrono::steady_clock::time_point dp_last_hw_vblank_tp_{};
     int64_t dp_hw_vblank_period_ns_ = 11'118'600LL; // 89.939 Hz PICO Space Pro default
+    static constexpr size_t kLeadHist = 180;  // 2 s at 90 Hz
+    std::atomic<int64_t> dp_lead_us_{5000};
+    std::array<int64_t, kLeadHist> lead_hist_{};
+    size_t lead_hist_n_ = 0;
     bool dp_has_prev_yaw_ = false;
     float dp_prev_yaw_sub_ = 0.0f;
     int64_t dp_prev_pose_ts_ns_ = 0;
@@ -3894,7 +4023,8 @@ public:
         // `Prop_SecondsFromVsyncToPhotons_Float = 0.0f` for direct DP-VR (HMD ATW handles scanout);
         // keep `1/fps` for Wi-Fi/USB streamed mode.
         const float vsync_to_photons =
-            (last_dp_mode_ > 0) ? 0.0f : ((fps_ > 0.0f) ? (1.0f / fps_) : (1.0f / 90.0f));
+            (last_dp_mode_ > 0) ? static_cast<float>(direct_vk_.CurrentLeadUs()) * 1e-6f
+                                : ((fps_ > 0.0f) ? (1.0f / fps_) : (1.0f / 90.0f));
         vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_SecondsFromVsyncToPhotons_Float,
                                              vsync_to_photons);
         vr::VRProperties()->SetUint64Property(prop_container_, vr::Prop_CurrentUniverseId_Uint64, 2);
@@ -4108,8 +4238,18 @@ public:
             direct_vk_.SetRefreshRate(new_fps);
             vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_DisplayFrequency_Float, new_fps);
             const float v2p =
-                (pkt.dp_mode > 0) ? 0.0f : ((new_fps > 0.0f) ? (1.0f / new_fps) : (1.0f / 90.0f));
+                (pkt.dp_mode > 0) ? static_cast<float>(direct_vk_.CurrentLeadUs()) * 1e-6f
+                                  : ((new_fps > 0.0f) ? (1.0f / new_fps) : (1.0f / 90.0f));
             vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_SecondsFromVsyncToPhotons_Float, v2p);
+            last_v2p_lead_us_ = (pkt.dp_mode > 0) ? direct_vk_.CurrentLeadUs() : -1;
+        } else if (pkt.dp_mode > 0) {
+            // Keep SteamVR's vsync->photons in step with the adaptive running-start lead.
+            const int64_t lead = direct_vk_.CurrentLeadUs();
+            if (last_v2p_lead_us_ < 0 || std::llabs(lead - last_v2p_lead_us_) >= 500) {
+                vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_SecondsFromVsyncToPhotons_Float,
+                                                     static_cast<float>(lead) * 1e-6f);
+                last_v2p_lead_us_ = lead;
+            }
         }
         if (fov_changed) {
             vr::HmdRect2_t rect_l{};
@@ -4300,6 +4440,7 @@ private:
     uint32_t last_throttle_frames_ = 0;
     uint32_t last_predict_frames_ = 0;
     LinuxDirectModeVulkan direct_vk_;
+    int64_t last_v2p_lead_us_ = -1;
 };
 
 struct Vec3 {

@@ -567,6 +567,18 @@ public:
 
     bool IsActive() const { return active_.load(std::memory_order_acquire); }
     void SetForeignQueueSupported(bool v) { kms_foreign_ = v; }
+    bool IsKmsScanout() const { return active_.load(std::memory_order_acquire) && kms_mode_; }
+
+    // KMS pacing: block until the page flip queued by the last PresentDirect() has landed (the
+    // frame is on screen). Pacing the compositor on *its own* flip keeps at most one frame in
+    // flight; pacing on "any flip event" let a 2-deep queue persist (+1 frame of latency).
+    std::chrono::steady_clock::time_point LastFlipTime() { return kms_.LastFlipTime(); }
+
+    bool WaitPresentedFlip(uint64_t timeout_ns) {
+        const uint64_t target = kms_flip_target_.load(std::memory_order_acquire);
+        if (!IsKmsScanout() || target == 0) return false;
+        return kms_.WaitFlipSeq(target, timeout_ns);
+    }
     uint32_t SwapWidth() const { return swap_w_; }
     uint32_t SwapHeight() const { return swap_h_; }
     uint32_t SwapImageCount() const { return static_cast<uint32_t>(swap_images_.size()); }
@@ -2024,6 +2036,7 @@ private:
         kms_next_ = 0;
         kms_flip_fails_ = 0;
         kms_flips_ = 0;
+        kms_flip_target_.store(0, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(vblank_mu_);
             active_display_ = VK_NULL_HANDLE;
@@ -2059,6 +2072,7 @@ private:
         if (!kms_.WaitFlipDone(40)) {
             DpLog("[pico_dp] KMS: previous page flip still pending after 40ms\n");
         }
+        const uint64_t flip_target = kms_.FlipSeq() + 1u;
         if (!kms_.Flip(fb, img_idx)) {
             const int err = errno;
             ++kms_flip_fails_;
@@ -2070,6 +2084,7 @@ private:
         }
         kms_flip_fails_ = 0;
         ++kms_flips_;
+        kms_flip_target_.store(flip_target, std::memory_order_release);
         return true;
     }
 
@@ -2391,6 +2406,7 @@ private:
     uint32_t kms_alloc_h_ = 0;
     bool kms_foreign_ = false;
     bool kms_linear_copy_ = false;
+    std::atomic<uint64_t> kms_flip_target_{0};
     uint64_t kms_flips_ = 0;
     std::vector<KmsBuf> kms_bufs_;
     DrmLeaseKms kms_;

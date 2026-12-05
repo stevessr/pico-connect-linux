@@ -402,12 +402,55 @@ public:
                 DpLog("[pico_dp] KMS: CRTC_QUEUE_SEQUENCE failed (errno=%d), using flip event as vblank\n", err);
             }
         }
-        return WaitNextFlip(timeout_ns);
+        return WaitSyntheticVBlank(timeout_ns);
+    }
+
+    // nvidia-drm has no CRTC sequence events, and flip events only exist while we flip every
+    // refresh. When the app is slower than the display, keep a steady vblank clock anyway:
+    // real flip completions re-anchor it, otherwise vblanks are predicted from the last real one
+    // using the exact mode period (SteamVR's frame pacing collapses without regular vsyncs).
+    bool WaitSyntheticVBlank(uint64_t timeout_ns) {
+        const int64_t period_ns = ModePeriodNs();
+        if (period_ns <= 0) return WaitNextFlip(timeout_ns);
+        std::unique_lock<std::mutex> lk(mu_);
+        const auto now = std::chrono::steady_clock::now();
+        auto anchor = (flip_seq_ > 0) ? last_flip_tp_ : now;
+        if (synth_last_ > anchor) anchor = synth_last_;
+        const auto per = std::chrono::nanoseconds(period_ns);
+        auto target = anchor + per;
+        while (target <= now) target += per;
+        // Don't report two vblanks closer than half a period.
+        if (target - synth_last_ < per / 2) target += per;
+        const uint64_t seq = flip_seq_;
+        const auto deadline = now + std::chrono::nanoseconds(timeout_ns);
+        if (target > deadline) return false;
+        const bool flipped = cv_.wait_until(lk, target, [this, seq] { return flip_seq_ != seq || stop_.load(); });
+        if (stop_.load()) return false;
+        synth_last_ = flipped ? last_flip_tp_ : target;
+        return true;
+    }
+
+    int64_t ModePeriodNs() const {
+        if (!mode_.clock || !mode_.htotal || !mode_.vtotal) return 0;
+        return static_cast<int64_t>(static_cast<uint64_t>(mode_.htotal) * mode_.vtotal * 1000000ull / mode_.clock);
     }
 
     std::chrono::steady_clock::time_point LastFlipTime() {
         std::lock_guard<std::mutex> lk(mu_);
         return last_flip_tp_;
+    }
+
+    uint64_t FlipSeq() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return flip_seq_;
+    }
+
+    // Wait until `target` page flips have completed in total (flip_seq_ >= target).
+    bool WaitFlipSeq(uint64_t target, uint64_t timeout_ns) {
+        std::unique_lock<std::mutex> lk(mu_);
+        return cv_.wait_for(lk, std::chrono::nanoseconds(timeout_ns),
+                            [this, target] { return flip_seq_ >= target || stop_.load(); }) &&
+               flip_seq_ >= target;
     }
 
     uint64_t LastFlipUserData() {
@@ -580,6 +623,7 @@ private:
     uint64_t flip_seq_ = 0;
     uint64_t last_user_data_ = 0;
     std::chrono::steady_clock::time_point last_flip_tp_{};
+    std::chrono::steady_clock::time_point synth_last_{};
     uint64_t seq_tag_ = 0;
     uint64_t seq_done_tag_ = 0;
     bool seq_unsupported_ = false;

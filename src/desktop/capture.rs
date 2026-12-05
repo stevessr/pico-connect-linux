@@ -363,6 +363,7 @@ async fn run_gstreamer_pipewire_capture(
     let mut frame_index: u32 = 1;
     let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
     let mut skip_portal_fd = false;
+    let mut portal_reopens: u32 = 0;
     let mut direct_gst_nvenc = if backend == EncoderBackend::Nvenc {
         gst_nvenc_element(cfg.codec)
     } else {
@@ -391,6 +392,11 @@ async fn run_gstreamer_pipewire_capture(
 
         let use_fd = pw.pw_fd.is_some() && !skip_portal_fd;
         let path_arg = format!("path={}", pw.node_id);
+        // Never let WirePlumber link a different source (e.g. a USB capture card / webcam) when
+        // the target node is gone: a stale portal node id must fail, not stream the wrong video.
+        let no_fallback_arg =
+            "stream-properties=props,node.dont-fallback=(boolean)true,node.dont-reconnect=(boolean)true"
+                .to_string();
 
         // ---- FAST PATH: Single-process GStreamer PipeWire -> CUDA -> NVENC (zero CPU convert/scale!) ----
         if let Some((nv_enc, out_caps)) = direct_gst_nvenc {
@@ -400,6 +406,7 @@ async fn run_gstreamer_pipewire_capture(
             }
             gst_args.extend([
                 path_arg.clone(),
+                no_fallback_arg.clone(),
                 "do-timestamp=true".into(),
                 "keepalive-time=16".into(),
                 "max-buffers=2".into(),
@@ -546,10 +553,19 @@ async fn run_gstreamer_pipewire_capture(
             }
 
             let _ = gst_child.kill().await;
+            if frames_this_run > 0 {
+                portal_reopens = 0;
+            }
             if restart_for_keyframe {
                 continue;
             }
             if frames_this_run == 0 {
+                if use_fd && portal_reopens == 0 {
+                    portal_reopens += 1;
+                    warn!(display = %display_id, "GPU PipeWire with portal fd=3 produced 0 frames; re-opening ScreenCast session");
+                    vdisp_mgr.reopen_physical().await;
+                    continue;
+                }
                 if use_fd {
                     warn!(display = %display_id, "GPU PipeWire with portal fd=3 produced 0 frames; retrying direct PipeWire socket");
                     skip_portal_fd = true;
@@ -577,6 +593,7 @@ async fn run_gstreamer_pipewire_capture(
         }
         gst_args.extend([
             path_arg,
+            no_fallback_arg,
             "do-timestamp=true".into(),
             "keepalive-time=16".into(),
             "max-buffers=2".into(),
@@ -795,8 +812,17 @@ async fn run_gstreamer_pipewire_capture(
 
         let _ = ff_child.kill().await;
         let _ = gst_child.kill().await;
+        if frames_this_run > 0 {
+            portal_reopens = 0;
+        }
 
         if restart_for_keyframe {
+            continue;
+        }
+        if frames_this_run == 0 && use_fd && portal_reopens == 0 {
+            portal_reopens += 1;
+            warn!(display = %display_id, "PipeWire capture with portal fd=3 produced 0 frames; re-opening ScreenCast session");
+            vdisp_mgr.reopen_physical().await;
             continue;
         }
         if frames_this_run == 0 && use_fd {
