@@ -1,0 +1,341 @@
+name: Release (Linux)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version / Git tag, e.g. v0.1.0 (a leading 'v' is added when omitted)"
+        required: true
+        type: string
+      draft:
+        description: "Create the release as a draft"
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: "Mark the release as a pre-release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-linux
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_TIMEOUT: "60"
+  PROTOC_VERSION: "27.3"
+  OPENVR_VERSION: "v2.15.6"
+
+jobs:
+  prepare:
+    name: Validate version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Validate version and tag
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          raw="$INPUT_VERSION"
+          if [[ -z "$raw" || "$raw" != "${raw//[[:space:]]/}" ]]; then
+            echo "::error::Version must be a non-empty string without whitespace."
+            exit 1
+          fi
+          version="${raw#[vV]}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid version '${raw}'; expected semver such as 0.1.0 or v0.1.0."
+            exit 1
+          fi
+          tag="v${version}"
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            tagged_sha="$(git rev-list -n1 "refs/tags/${tag}")"
+            if [[ "$tagged_sha" != "$GITHUB_SHA" ]]; then
+              echo "::error::Tag ${tag} already exists at ${tagged_sha}, but this workflow runs at ${GITHUB_SHA}."
+              exit 1
+            fi
+          fi
+          {
+            echo "tag=${tag}"
+            echo "version=${version}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Preparing release ${tag} from ${GITHUB_SHA}"
+
+  build:
+    name: Build x86_64 Linux bundle
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container:
+      image: ubuntu:22.04
+    env:
+      PROTOC: /usr/local/bin/protoc
+      OPENVR_INCLUDE: /opt/openvr/headers
+      VULKAN_INCLUDE: /usr/include
+    steps:
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            curl \
+            git \
+            pkg-config \
+            unzip \
+            xz-utils \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
+            libfontconfig1-dev \
+            libvulkan-dev
+
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 --retry 8 --retry-all-errors --retry-delay 3 -sSf \
+            https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install protoc
+        run: |
+          set -euo pipefail
+          curl --retry 8 --retry-all-errors --retry-delay 3 -fsSL -o /tmp/protoc.zip \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip"
+          unzip -q -o /tmp/protoc.zip -d /usr/local
+          protoc --version
+
+      - name: Install OpenVR headers
+        run: |
+          set -euo pipefail
+          mkdir -p "${OPENVR_INCLUDE}"
+          curl --retry 8 --retry-all-errors --retry-delay 3 -fsSL \
+            "https://raw.githubusercontent.com/ValveSoftware/openvr/${OPENVR_VERSION}/headers/openvr_driver.h" \
+            -o "${OPENVR_INCLUDE}/openvr_driver.h"
+          test -s "${OPENVR_INCLUDE}/openvr_driver.h"
+          grep -q "IVRDriverDirectModeComponent_009" "${OPENVR_INCLUDE}/openvr_driver.h"
+          grep -q "IVRIPCResourceManagerClient_003" "${OPENVR_INCLUDE}/openvr_driver.h"
+          test -f "${VULKAN_INCLUDE}/vulkan/vulkan.h"
+          test -f "${VULKAN_INCLUDE}/vulkan/vk_layer.h"
+
+      - name: Build Rust binaries
+        run: cargo build --release --locked --bins
+
+      - name: Run tests
+        run: cargo test --release --locked
+
+      - name: Build SteamVR Direct-Mode driver
+        run: bash steamvr-driver/build.sh
+
+      - name: Package release bundle
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          name="pico-connect-linux-${VERSION}-x86_64-linux"
+          root="dist/${name}"
+          mkdir -p "${root}/bin" "${root}/share/pico-connect-linux" "${root}/share/applications"
+
+          install -m755 target/release/pico-connect-linux "${root}/bin/pico-connect-linux"
+          install -m755 target/release/pico-connect-gui "${root}/bin/pico-connect-gui"
+          install -m755 steamvr-driver/build/driver_pico_linux.so "${root}/share/pico-connect-linux/driver_pico_linux.so"
+          install -m755 steamvr-driver/build/libpico_vulkan_layer.so "${root}/share/pico-connect-linux/libpico_vulkan_layer.so"
+          install -m644 packaging/linux/99-pico-connect.rules "${root}/share/pico-connect-linux/99-pico-connect.rules"
+          install -m644 packaging/linux/pico-connect-gui.desktop "${root}/share/applications/pico-connect-gui.desktop"
+          install -m755 packaging/linux/install.sh "${root}/install.sh"
+          install -m644 packaging/linux/INSTALL.md "${root}/INSTALL.md"
+          install -m644 README.md README_ZH.md LICENSE NOTICE "${root}/"
+
+          {
+            echo "version=${VERSION}"
+            echo "tag=${TAG}"
+            echo "commit=${GITHUB_SHA}"
+            echo "ref=${GITHUB_REF_NAME}"
+            echo "rustc=$(rustc --version)"
+            echo "protoc=$(protoc --version)"
+            echo "openvr=${OPENVR_VERSION}"
+            echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > "${root}/BUILD-INFO.txt"
+
+          tar -C dist --owner=0 --group=0 --numeric-owner -czf "dist/${name}.tar.gz" "${name}"
+          ( cd dist && sha256sum "${name}.tar.gz" > SHA256SUMS )
+          sha256="$(awk '{print $1}' dist/SHA256SUMS)"
+
+          cat > dist/RELEASE_NOTES.md <<'NOTES'
+          ## pico-connect-linux @@TAG@@
+
+          Portable **x86_64 Linux** release built from commit `@@COMMIT@@` on Ubuntu 22.04
+          (requires glibc 2.35+).
+
+          ### Contents
+
+          - `bin/pico-connect-linux` — headless streaming server (CLI)
+          - `bin/pico-connect-gui` — bilingual control panel
+          - `share/pico-connect-linux/driver_pico_linux.so` — SteamVR Linux Direct-Mode driver
+          - `share/pico-connect-linux/libpico_vulkan_layer.so` — optional legacy Vulkan capture layer
+          - `share/pico-connect-linux/99-pico-connect.rules` — udev rules for USB / uinput
+          - `install.sh`, `INSTALL.md`, READMEs and licenses
+
+          ### Install
+
+              tar xzf pico-connect-linux-@@VERSION@@-x86_64-linux.tar.gz
+              cd pico-connect-linux-@@VERSION@@-x86_64-linux
+              ./install.sh
+              pico-connect-gui
+
+          The installer defaults to `~/.local`; use `./install.sh --prefix /usr/local` for a
+          system-wide install. The GUI locates the driver through the adjacent
+          `share/pico-connect-linux` directory, so keep the bundle layout intact.
+
+          ### Runtime dependencies
+
+          Ubuntu / Debian:
+
+              sudo apt install ffmpeg pipewire pipewire-bin gstreamer1.0-tools gstreamer1.0-pipewire \
+                gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+                libvulkan1 libgl1 libxkbcommon0 libwayland-client0 libx11-6 libxcursor1 libxi6 \
+                libxrandr2 fontconfig fonts-noto-cjk
+
+          Arch Linux:
+
+              sudo pacman -S ffmpeg pipewire gstreamer gst-plugins-base gst-plugins-good \
+                gst-plugins-bad vulkan-icd-loader libglvnd libxkbcommon wayland libx11 \
+                libxcursor libxi libxrandr fontconfig noto-fonts-cjk
+
+          Fedora:
+
+              sudo dnf install ffmpeg pipewire gstreamer1-plugins-base gstreamer1-plugins-good \
+                gstreamer1-plugins-bad-free vulkan-loader libglvnd libxkbcommon wayland \
+                libX11 libXcursor libXi libXrandr fontconfig google-noto-sans-cjk-fonts
+
+          ### SteamVR Direct-Mode driver
+
+          Install it from the GUI (**SteamVR & Logs → Install & Register SteamVR Driver**) or run:
+
+              pico-connect-linux --install-steamvr
+
+          For USB / DP-VR mode install the udev rules once:
+
+              sudo install -Dm644 share/pico-connect-linux/99-pico-connect.rules /etc/udev/rules.d/99-pico-connect.rules
+              sudo udevadm control --reload-rules && sudo udevadm trigger
+              sudo modprobe uinput
+
+          ### NixOS
+
+              nix run github:stevessr/pico-connect-linux/@@TAG@@
+
+          or import the flake's `nixosModules.default` in your configuration.
+
+          ### Notes
+
+          - These binaries were built on Ubuntu 22.04 and need glibc 2.35+. On older
+            distributions, use the Nix flake or build from source.
+          - NVENC, VA-API, PipeWire, GStreamer and ffmpeg are detected at runtime; install the
+            drivers/tools for your GPU and desktop.
+
+          **SHA-256** of `pico-connect-linux-@@VERSION@@-x86_64-linux.tar.gz`:
+          `@@SHA256@@`
+
+          ### 中文说明
+
+          下载后解压并运行 `./install.sh`，默认安装到 `~/.local`。启动 `pico-connect-gui`，
+          在 **SteamVR & Logs** 页安装 SteamVR 直连驱动；USB/DP-VR 模式需要安装 udev 规则（见上）。
+          运行时依赖 `ffmpeg`、`pipewire`、GStreamer 和 Vulkan 驱动，各发行版安装命令见上方。
+          NOTES
+
+          sed -i \
+            -e "s|@@VERSION@@|${VERSION}|g" \
+            -e "s|@@TAG@@|${TAG}|g" \
+            -e "s|@@COMMIT@@|${GITHUB_SHA:0:12}|g" \
+            -e "s|@@SHA256@@|${sha256}|g" \
+            dist/RELEASE_NOTES.md
+
+          echo "Packaged ${name}"
+          ls -lh dist
+
+      - name: Upload release bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-bundle
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+            dist/RELEASE_NOTES.md
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Create GitHub release
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download release bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: release-bundle
+          path: dist
+
+      - name: Verify bundle checksum
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c SHA256SUMS
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          DRAFT: ${{ inputs.draft }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release ${TAG} already exists. Delete it or choose another version."
+            exit 1
+          fi
+          args=()
+          if [[ "$DRAFT" == "true" ]]; then args+=(--draft); fi
+          if [[ "$PRERELEASE" == "true" ]]; then args+=(--prerelease); fi
+          gh release create "$TAG" \
+            "dist/pico-connect-linux-${VERSION}-x86_64-linux.tar.gz" \
+            "dist/SHA256SUMS" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "pico-connect-linux ${TAG}" \
+            --notes-file "dist/RELEASE_NOTES.md" \
+            "${args[@]}"
+          echo "Published https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"

@@ -31,7 +31,7 @@ Based on protocol & shader analysis of the official `PICOConnect-v20.6.7.8` desk
   - Hardware encoders: NVIDIA **NVENC**, **VA-API**, and automatic CPU software fallback (`libx264` / `libx265` / `libsvtav1`)
   - 8 official VR per-eye resolution presets (`Smooth 1728²` → `Legend+ 5184²`, plus DP Max `5600×5176` and custom up to `8192×8192`), live hot-apply **SSW / ASW** frame interpolation, **Super Resolution**, **Sharpening**, **Gamma**, **Color Mode**, **Auto Bitrate**, **Frame Buffer**, and **Performance Panel**
 - **Desktop Streaming, Virtual Displays & Seamless PCH**:
-  - Multi-monitor detection & **bidirectional** layout synchronization (`kscreen-doctor` on KDE Wayland / `xrandr` on X11)
+  - Multi-monitor detection & **bidirectional** layout synchronization (`niri msg` on niri / `kscreen-doctor` on KDE Wayland / `xrandr` on X11)
   - Native KDE Plasma 6 Wayland **Virtual Displays** via `org.freedesktop.portal.ScreenCast` (`SourceType::Virtual`), piped directly into the unified PipeWire → NVENC/VA-API encoder
   - Native Wayland/KDE **Edge-Crossing Mouse & Keyboard Sharing (PCH)** via `org.freedesktop.portal.InputCapture` v2 + `reis` (EIS) — slide your physical mouse off the monitor edge directly into the PICO headset (slide back or press `Ctrl+Alt+Esc` to return)
   - `/dev/uinput` virtual input injection + PipeWire 48 kHz bidirectional audio (isolated virtual `PICO_Headset_Mic` sink to prevent acoustic feedback)
@@ -70,6 +70,18 @@ nix-shell -p gcc openvr vulkan-headers --run "./steamvr-driver/build.sh"
 Build outputs:
 - `steamvr-driver/build/driver_pico_linux.so` (primary OpenVR Direct-Mode driver)
 - `steamvr-driver/build/libpico_vulkan_layer.so` (optional legacy fallback Vulkan layer)
+
+On **niri**, start the app inside your niri session and check that `niri msg --json outputs` works. Physical display detection and temporary layout changes use niri IPC (no config file edits). With `wf-recorder` installed, Auto captures the requested physical monitor by connector name using Wayland screencopy, without a portal dialog. Use `--capture screencopy` to select it explicitly. Without the helper, Auto uses PipeWire; `--capture pipewire` also selects this permission-dialog path explicitly (requires `xdg-desktop-portal-gnome`). Virtual monitors and InputCapture edge crossing depend on compositor/portal support; they are not prerequisites for physical monitor streaming.
+
+PICO 4 Ultra is detected during the handshake: by default the host reports **10.6.6** and uses its 48-byte Dynamic video header. Other headsets keep the existing defaults. Use `--app-version` or `--package` to override automatic selection.
+
+Outbound TCP uses the channel-0 handshake for compatibility with PICO Connect 10.x. Only set `PICO_TCP_PRC1=1` for a headset known to accept an initial PRC1 reconnect token.
+
+On niri, headset clicks and drags are mapped to the selected output in compositor coordinates. Passive headset ray hover does not move the host mouse. Set `PICO_POINTER_HOVER=1` to opt in to moving the host pointer while hovering.
+
+If `/tmp` is disk-backed, install `bubblewrap` so the recorder can use a private tmpfs instead of stalling the compositor on framebuffer writeback.
+
+For physical niri outputs, Auto first tries DMA-BUF → VA-API for 8-bit H.264/H.265. Scaling, rotation and encoding stay on the compositor GPU without raw frame readback. Look for `enabled DMA-BUF capture` and ongoing frames without fallback; `dmabuf_requested=true` alone only indicates an attempt. Unsupported setups fall back; explicit `--encoder nvenc` keeps the SHM/NVENC path.
 
 ### 2. Launch the Control Panel (`pico-connect-gui`)
 

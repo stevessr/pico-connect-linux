@@ -1,0 +1,7 @@
+# PICO XR headsets (USB bulk streaming & DP-VR tracking/audio)
+SUBSYSTEM=="usb", ATTR{idVendor}=="2d40", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="05c6", ATTR{idProduct}=="9101", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="05c6", ATTR{idProduct}=="9102", MODE="0660", TAG+="uaccess"
+
+# Virtual mouse/keyboard injection for desktop streaming (PCH)
+KERNEL=="uinput", MODE="0660", TAG+="uaccess"

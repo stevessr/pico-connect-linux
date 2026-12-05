@@ -28,6 +28,16 @@
 use bytes::{BufMut, Bytes, BytesMut};
 use thiserror::Error;
 
+use crate::proto::ps_rpc::package_config::PackageType;
+
+/// Both generations advertise kDynamic, but 10.6.6 starts the encoded
+/// access unit at byte 48, not 60. Keep negotiation and serialization paired.
+#[derive(Debug, Clone, Copy)]
+pub struct VideoPacketFormat {
+    pub kind: PackageType,
+    pub legacy_dynamic: bool,
+}
+
 pub const DYNAMIC_HEADER_SIZE: usize = 60;
 pub const CONTROL_PACKET_MAGIC: u8 = 0xBD;
 pub const CONTROL_REQUEST_KEYFRAME: u8 = 1;
@@ -87,7 +97,12 @@ pub struct PicoDynamicHeader {
 
 impl PicoDynamicHeader {
     pub fn serialize(&self, encoded_frame: &[u8]) -> Bytes {
-        let mut buf = BytesMut::with_capacity(DYNAMIC_HEADER_SIZE + encoded_frame.len());
+        self.serialize_versioned(encoded_frame, false)
+    }
+
+    pub fn serialize_versioned(&self, encoded_frame: &[u8], legacy: bool) -> Bytes {
+        let header_size = if legacy { 48 } else { DYNAMIC_HEADER_SIZE };
+        let mut buf = BytesMut::with_capacity(header_size + encoded_frame.len());
         buf.put_u32(self.frame_index);
         for &v in &self.pose.orientation {
             buf.put_f32_le(v);
@@ -95,13 +110,17 @@ impl PicoDynamicHeader {
         for &v in &self.pose.position {
             buf.put_f32_le(v);
         }
-        buf.put_f32_le(self.gaze_x);
-        buf.put_f32_le(self.gaze_y);
+        if !legacy {
+            buf.put_f32_le(self.gaze_x);
+            buf.put_f32_le(self.gaze_y);
+        }
         buf.put_i64(self.timestamp_ns);
         buf.put_u32(self.stat_encode_start);
         buf.put_u32(self.stat_encode_finish);
-        buf.put_u32(self.stat_present_cost);
-        debug_assert_eq!(buf.len(), DYNAMIC_HEADER_SIZE);
+        if !legacy {
+            buf.put_u32(self.stat_present_cost);
+        }
+        debug_assert_eq!(buf.len(), header_size);
         buf.put_slice(encoded_frame);
         buf.freeze()
     }
@@ -312,6 +331,21 @@ pub fn serialize_control_packet(control_type: u8) -> Bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_dynamic_starts_annex_b_at_byte_48() {
+        let header = PicoDynamicHeader {
+            frame_index: 7, pose: PoseHeader::identity(), timestamp_ns: 42,
+            stat_encode_start: 11, stat_encode_finish: 13, ..Default::default()
+        };
+        let au = [0, 0, 0, 1, 0x40, 1];
+        let pkt = header.serialize_versioned(&au, true);
+        assert_eq!(&pkt[32..40], &42i64.to_be_bytes());
+        assert_eq!(&pkt[40..44], &11u32.to_be_bytes());
+        assert_eq!(&pkt[44..48], &13u32.to_be_bytes());
+        assert_eq!(&pkt[48..], &au);
+        assert_eq!(&header.serialize(&au)[60..], &au);
+    }
 
     #[test]
     fn roundtrip_dynamic_60byte_header() {

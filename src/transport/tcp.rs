@@ -569,12 +569,23 @@ pub fn spawn_tcp_transport(
     spawn_tcp_transport_internal(stream, peer_addr, ReconnectMode::Disabled)
 }
 
-/// Dial an HMD's TCP service port with automatic 17-byte `PRC1` reconnect hello & 5s transparent recovery.
+/// Default to a channel-0 RPC handshake: PICO Connect 10.x rejects channel
+/// 254 as the first packet. Only send PRC1 to a known compatible peer.
 pub async fn connect_tcp(addr: SocketAddr) -> Result<(PeerSender, mpsc::Receiver<TransportPacket>)> {
+    connect_tcp_with_prc1(addr, std::env::var("PICO_TCP_PRC1").as_deref() == Ok("1")).await
+}
+
+async fn connect_tcp_with_prc1(
+    addr: SocketAddr,
+    prc1: bool,
+) -> Result<(PeerSender, mpsc::Receiver<TransportPacket>)> {
     let mut stream = TcpStream::connect(addr)
         .await
         .with_context(|| format!("connecting to PICO HMD at {addr}"))?;
     configure_tcp_stream(&stream);
+    if !prc1 {
+        return Ok(spawn_tcp_transport(stream, addr));
+    }
     let token = generate_reconnect_token();
     write_reconnect_hello(&mut stream, token)
         .await
@@ -1216,6 +1227,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_hmd_receives_channel_zero_first() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tx, _rx) = connect_tcp_with_prc1(listener.local_addr().unwrap(), false).await.unwrap();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        tx.send(0, Bytes::from_static(b"handshake")).await.unwrap();
+        let mut expected = bytes::BytesMut::new();
+        encode_packet(0, b"handshake", &mut expected).unwrap();
+        let mut first = vec![0u8; expected.len()];
+        tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut first))
+            .await.unwrap().unwrap();
+        assert_eq!(first.as_slice(), expected.as_ref());
+    }
+
+    #[tokio::test]
     async fn client_connect_tcp_recovers_transparently_with_prc1() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1247,7 +1272,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         });
 
-        let (client_tx, mut client_rx) = connect_tcp(addr).await.unwrap();
+        let (client_tx, mut client_rx) = connect_tcp_with_prc1(addr, true).await.unwrap();
         let mut resync_rx = client_tx.subscribe_resync().unwrap();
         client_tx.send(0, Bytes::from_static(b"hello-1")).await.unwrap();
 

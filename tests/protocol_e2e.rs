@@ -76,7 +76,7 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
             gamma: 1.1,
             color_mode: "vivid".into(),
             pch_enabled: true,
-            package_type: PackageType::KDynamicExtension,
+            package_type: Some(PackageType::KDynamicExtension),
             vr_frame_source: VrFrameSource::TestScene,
             enable_face_tracking: true,
             face_tracking_mode: FaceTrackingMode::HybridFaceAndLips,

@@ -38,11 +38,13 @@ enum CaptureArg {
     Auto,
     X11,
     Pipewire,
+    Screencopy,
     Test,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum PackageArg {
+    Auto,
     DynamicExtension,
     Dynamic,
     Raw,
@@ -65,6 +67,10 @@ struct Args {
     #[arg(long)]
     name: Option<String>,
 
+    /// Advertised PICO Connect desktop application version (e.g. 10.6.6 for a 10.6.6 headset)
+    #[arg(long)]
+    app_version: Option<String>,
+
     /// Advertised OS type ("Windows" unlocks BOTH Desktop & VR modes on PICO headsets)
     #[arg(long, default_value = "Windows")]
     os_type: String,
@@ -86,7 +92,7 @@ struct Args {
     capture: CaptureArg,
 
     /// Video packetization mode
-    #[arg(long, value_enum, default_value_t = PackageArg::DynamicExtension)]
+    #[arg(long, value_enum, default_value_t = PackageArg::Auto)]
     package: PackageArg,
 
     /// Desktop target FPS
@@ -268,6 +274,7 @@ async fn main() -> anyhow::Result<()> {
         service_id: format!("xre_{}", &Uuid::new_v4().to_string()[..8]),
         device_id: Uuid::new_v4().to_string(),
         device_name: args.name.unwrap_or_else(default_device_name),
+        app_version_name: args.app_version,
         device_os_type: args.os_type,
         codec: match args.codec {
             CodecArg::H264 => VideoCodecType::KH264,
@@ -283,6 +290,7 @@ async fn main() -> anyhow::Result<()> {
         capture_source: match args.capture {
             CaptureArg::Auto => CaptureSource::Auto,
             CaptureArg::X11 => CaptureSource::X11,
+            CaptureArg::Screencopy => CaptureSource::Screencopy,
             CaptureArg::Pipewire => CaptureSource::PipeWire,
             CaptureArg::Test => CaptureSource::TestPattern,
         },
@@ -316,9 +324,10 @@ async fn main() -> anyhow::Result<()> {
         pch_enabled: !args.no_pch,
         sync_layout_to_os: true,
         package_type: match args.package {
-            PackageArg::DynamicExtension => PackageType::KDynamicExtension,
-            PackageArg::Dynamic => PackageType::KDynamic,
-            PackageArg::Raw => PackageType::KRaw,
+            PackageArg::Auto => None,
+            PackageArg::DynamicExtension => Some(PackageType::KDynamicExtension),
+            PackageArg::Dynamic => Some(PackageType::KDynamic),
+            PackageArg::Raw => Some(PackageType::KRaw),
         },
         vr_frame_source: match args.vr_source {
             VrSourceArg::Auto => VrFrameSource::Auto,

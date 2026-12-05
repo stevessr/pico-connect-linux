@@ -31,7 +31,7 @@
   - 编码后端：NVIDIA **NVENC**、**VA-API** 及硬件失败自动回退 CPU 软编（`libx264` / `libx265` / `libsvtav1`）
   - 官方 8 档 VR 单眼分辨率预设（`Smooth 1728²` → `Legend+ 5184²`，另含 `DP Max 5600×5176` 与最高 `8192×8192` 自定义），支持热生效 **SSW / ASW 补帧**、**超分辨率**、**锐化**、**Gamma**、**色彩模式**、**动态码率**、**帧缓冲** 与 **头显性能面板**
 - **桌面串流、KDE 原生虚拟屏与 Wayland 键鼠跨屏联动 (PCH)**：
-  - 多屏检测与 **双向** 显示器坐标同步（KDE Wayland `kscreen-doctor` / X11 `xrandr`）
+  - 多屏检测与 **双向** 显示器坐标同步（niri `niri msg` / KDE Wayland `kscreen-doctor` / X11 `xrandr`）
   - KDE Plasma 6 Wayland **原生虚拟显示器**：基于 `org.freedesktop.portal.ScreenCast`（`SourceType::Virtual`），零虚拟显卡模块直通 PipeWire → NVENC/VA-API 统一编码管线
   - Wayland/KDE **边缘跨屏键鼠联动 (PCH)**：基于 `org.freedesktop.portal.InputCapture` v2 + `reis`（EIS），物理鼠标滑出所选桌面边缘即无缝切入头显并转发完整键鼠输入（滑回边缘或按 `Ctrl+Alt+Esc` 返回桌面）
   - `/dev/uinput` 虚拟输入注入 + PipeWire 48kHz 双向音频（头显麦克风独立输出至虚拟 `PICO_Headset_Mic` Null Sink，杜绝声学回环）
@@ -70,6 +70,18 @@ nix-shell -p gcc openvr vulkan-headers --run "./steamvr-driver/build.sh"
 编译产物位于：
 - `steamvr-driver/build/driver_pico_linux.so`（主驱动，内置 OpenVR Direct-Mode 采集 API）
 - `steamvr-driver/build/libpico_vulkan_layer.so`（可选旧版兼容 Vulkan Layer）
+
+**niri 用户**：在 niri 会话里启动程序，先用 `niri msg --json outputs` 检查 IPC。物理显示器识别和布局同步使用 niri IPC，只修改当前布局，不写配置文件。安装 `wf-recorder` 后，Auto 会按接口名直接采集头显请求的物理屏，不弹共享选择框；也可以指定 `--capture screencopy`。没有该工具时 Auto 使用 PipeWire；若希望每次由 portal 管理授权，可显式指定 `--capture pipewire`，并安装 `xdg-desktop-portal-gnome`。虚拟屏和 InputCapture 边缘跨屏取决于合成器和 portal 的支持，不是物理屏串流的前提。
+
+程序在握手时自动识别 PICO 4 Ultra，默认上报 **10.6.6** 并使用该版本的 48 字节 Dynamic 视频包头。其他头显沿用原默认值；显式传入 `--app-version` 或 `--package` 时优先使用指定值。
+
+主动连接头显默认以通道 0 握手，兼容 PICO 互联 10.x。仅当确认头显支持首包 PRC1 重连令牌时，才设置 `PICO_TCP_PRC1=1`。
+
+niri 下，头显点击和拖动会按所选屏幕的逻辑坐标定位。默认仅悬停手柄射线不会移动宿主鼠标；若希望光标跟随射线，可设置 `PICO_POINTER_HOVER=1`。
+
+若 `/tmp` 在硬盘上，建议安装 `bubblewrap`：程序会为采集进程创建私有 tmpfs，避免三屏共享帧缓冲写盘拖慢整个桌面。
+
+niri 物理屏的 Auto 模式优先尝试 DMA-BUF → VA-API（8 位 H.264 / H.265）。在合成器所在 GPU 上缩放、旋转和编码，原始帧不读回 CPU。启动日志中 `dmabuf_requested=true` 表示正在尝试；看到 `enabled DMA-BUF capture`、持续出帧且没有回退才表示成功。不支持时自动回退，显式 `--encoder nvenc` 保留原 SHM/NVENC 路径。
 
 ### 2. 启动图形控制面板 (`pico-connect-gui`)
 

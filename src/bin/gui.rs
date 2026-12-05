@@ -672,22 +672,24 @@ impl PicoGuiApp {
                     ui.label(tr(lang, "媒体封装协议:", "Packet Format:"));
                     egui::ComboBox::from_id_salt("pkg_cb")
                         .selected_text(match self.cfg.package_type {
-                            PackageType::KDynamicExtension => "DynamicExtension (TLV)",
-                            PackageType::KDynamic => "Dynamic (60B Header)",
+                            None => "Auto",
+                            Some(PackageType::KDynamicExtension) => "DynamicExtension (TLV)",
+                            Some(PackageType::KDynamic) => "Dynamic (60B Header)",
                             _ => "Raw Annex-B",
                         })
                         .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.cfg.package_type, None, "Auto");
                             ui.selectable_value(
                                 &mut self.cfg.package_type,
-                                PackageType::KDynamicExtension,
+                                Some(PackageType::KDynamicExtension),
                                 tr(lang, "DynamicExtension (TLV, 支持眼追注视点)", "DynamicExtension (TLV, GazePoint2D)"),
                             );
                             ui.selectable_value(
                                 &mut self.cfg.package_type,
-                                PackageType::KDynamic,
+                                Some(PackageType::KDynamic),
                                 tr(lang, "Dynamic (60B 经典头)", "Dynamic (Classic 60B Header)"),
                             );
-                            ui.selectable_value(&mut self.cfg.package_type, PackageType::KRaw, "Raw Annex-B");
+                            ui.selectable_value(&mut self.cfg.package_type, Some(PackageType::KRaw), "Raw Annex-B");
                         });
                     ui.end_row();
                 });
@@ -708,6 +710,7 @@ impl PicoGuiApp {
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut self.cfg.capture_source, CaptureSource::Auto, "Auto");
                             ui.selectable_value(&mut self.cfg.capture_source, CaptureSource::X11, "X11 (x11grab)");
+                            ui.selectable_value(&mut self.cfg.capture_source, CaptureSource::Screencopy, "Wayland screencopy (wf-recorder)");
                             ui.selectable_value(&mut self.cfg.capture_source, CaptureSource::PipeWire, "PipeWire / Wayland");
                             ui.selectable_value(
                                 &mut self.cfg.capture_source,
@@ -1250,8 +1253,8 @@ impl PicoGuiApp {
                         &mut self.cfg.sync_layout_to_os,
                         tr(
                             lang,
-                            "双向同步修改 KDE/X11 真实桌面布局 (kscreen-doctor/xrandr)",
-                            "Bidirectional OS desktop layout sync (kscreen-doctor/xrandr)",
+                            "双向同步修改 niri/KDE/X11 真实桌面布局 (niri msg / kscreen-doctor / xrandr)",
+                            "Bidirectional OS desktop layout sync (niri msg / kscreen-doctor / xrandr)",
                         ),
                     )
                     .changed()
@@ -1391,7 +1394,7 @@ impl PicoGuiApp {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .button(tr(lang, "重新检测显示器 (kscreen-doctor)", "Rescan Displays"))
+                    .button(tr(lang, "重新检测显示器", "Rescan Displays"))
                     .clicked()
                 {
                     let tx = self.ui_tx.clone();
@@ -1434,7 +1437,7 @@ impl PicoGuiApp {
                     }
                 }
                 if ui
-                    .button(tr(lang, "立即应用坐标到 KDE/X11 桌面", "Apply to KDE/X11 Desktop"))
+                    .button(tr(lang, "立即应用坐标到 niri/KDE/X11 桌面", "Apply to niri/KDE/X11 Desktop"))
                     .clicked()
                 {
                     let displays = self.displays_edit.clone();

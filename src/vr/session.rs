@@ -21,7 +21,7 @@ use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tracing::{debug, info, trace, warn};
 
 use crate::media::dynamic_packet::{
-    DynamicExtension, PicoDynamicHeader, PoseHeader, serialize_dynamic_extension_packet,
+    VideoPacketFormat, DynamicExtension, PicoDynamicHeader, PoseHeader, serialize_dynamic_extension_packet,
 };
 use crate::media::encoder::{VideoEncoderConfig, spawn_raw_frame_encoder};
 use crate::proto::ps_rpc::package_config::PackageType;
@@ -1047,7 +1047,7 @@ struct FramePoseMeta {
 pub fn spawn_vr_stereo_streamer(
     left_channel: Arc<AtomicU8>,
     right_channel: Arc<AtomicU8>,
-    package_type: PackageType,
+    package_type: VideoPacketFormat,
     frame_source: VrFrameSource,
     mut per_eye_cfg: VideoEncoderConfig,
     hub: Arc<VrTrackingHub>,
@@ -1205,7 +1205,7 @@ pub fn spawn_vr_stereo_streamer(
                                 now_ns()
                             };
 
-                            let pkt = match package_type {
+                            let pkt = match package_type.kind {
                                 PackageType::KDynamicExtension => {
                                     let exts = [
                                         DynamicExtension::LayerInfo(pose),
@@ -1241,7 +1241,7 @@ pub fn spawn_vr_stereo_streamer(
                                         stat_encode_finish: 0,
                                         stat_present_cost: 0,
                                     };
-                                    ph.serialize(&payload_buf)
+                                    ph.serialize_versioned(&payload_buf, package_type.legacy_dynamic)
                                 }
                             };
 
@@ -1542,7 +1542,7 @@ fn spawn_eye_encode_and_send(
     eye_name: &'static str,
     is_left: bool,
     video_channel: Arc<AtomicU8>,
-    package_type: PackageType,
+    package_type: VideoPacketFormat,
     cfg: VideoEncoderConfig,
     hub: Arc<VrTrackingHub>,
     sender: PeerSender,
@@ -1613,7 +1613,7 @@ fn spawn_eye_encode_and_send(
                     let frame_index = meta.frame_index;
                     fallback_frame_index = frame_index.wrapping_add(1).max(1);
 
-                    let pkt = match package_type {
+                    let pkt = match package_type.kind {
                         PackageType::KDynamicExtension => {
                             let exts = [
                                 DynamicExtension::LayerInfo(meta.pose),
@@ -1645,7 +1645,7 @@ fn spawn_eye_encode_and_send(
                                 stat_encode_finish: 0,
                                 stat_present_cost: 0,
                             };
-                            hdr.serialize(&au)
+                            hdr.serialize_versioned(&au, package_type.legacy_dynamic)
                         }
                     };
                     let tx_ch = video_channel.load(Ordering::Relaxed);

@@ -27,14 +27,14 @@ use uuid::Uuid;
 
 use crate::desktop::capture::spawn_desktop_video_streamer;
 use crate::desktop::display::{
-    apply_os_display_layout, detect_displays, detect_kscreen_logical_rects,
+    apply_os_display_layout, detect_displays, detect_logical_rects,
 };
 use crate::desktop::input::VirtualInputDevice;
 use crate::desktop::virtual_display::VirtualDisplayManager;
 use crate::media::audio::{
     AUDIO_CHANNELS, AUDIO_SAMPLE_DEPTH, AUDIO_SAMPLE_RATE, spawn_audio_receiver, spawn_audio_sender,
 };
-use crate::media::dynamic_packet::{CONTROL_REQUEST_KEYFRAME, parse_control_packet};
+use crate::media::dynamic_packet::{VideoPacketFormat, CONTROL_REQUEST_KEYFRAME, parse_control_packet};
 use crate::media::encoder::{CaptureSource, EncoderBackend, VideoEncoderConfig};
 use crate::proto::ps_rpc::audio_codec_config::AudioCodecType;
 use crate::proto::ps_rpc::package_config::PackageType;
@@ -104,6 +104,7 @@ pub struct ServerConfig {
     pub service_id: String,
     pub device_id: String,
     pub device_name: String,
+    pub app_version_name: Option<String>,
     /// Advertised OS type (`"Windows"` enables BOTH Desktop & VR modes on PICO headsets).
     pub device_os_type: String,
     pub codec: VideoCodecType,
@@ -147,7 +148,7 @@ pub struct ServerConfig {
     /// When true, layout changes from HMD (`ChangeDisplayWindowLayoutEvent`) or GUI are also
     /// applied to the Linux desktop via `kscreen-doctor` (KDE Wayland) or `xrandr` (X11).
     pub sync_layout_to_os: bool,
-    pub package_type: PackageType,
+    pub package_type: Option<PackageType>,
     pub vr_frame_source: VrFrameSource,
     pub enable_face_tracking: bool,
     pub face_tracking_mode: FaceTrackingMode,
@@ -197,12 +198,15 @@ pub fn default_device_name() -> String {
     format!("{host} (Linux)")
 }
 
+pub const DEFAULT_APP_VERSION: &str = "20.6.7.8";
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             service_id: format!("xre_{}", &Uuid::new_v4().to_string()[..8]),
             device_id: Uuid::new_v4().to_string(),
             device_name: default_device_name(),
+            app_version_name: None,
             device_os_type: "Windows".to_string(),
             codec: VideoCodecType::KH265,
             encoder_backend: EncoderBackend::Auto,
@@ -226,7 +230,7 @@ impl Default for ServerConfig {
             performance_panel: false,
             pch_enabled: true,
             sync_layout_to_os: true,
-            package_type: PackageType::KDynamicExtension,
+            package_type: None,
             vr_frame_source: VrFrameSource::Auto,
             enable_face_tracking: true,
             face_tracking_mode: FaceTrackingMode::HybridFaceAndLips,
@@ -280,9 +284,34 @@ impl ServerConfig {
         }
     }
 
+    fn reported_app_version(&self, peer_name: Option<&str>) -> &str {
+        self.app_version_name.as_deref().unwrap_or_else(|| {
+            if peer_name.is_some_and(|s| ["PICO 4 Ultra", "A9210", "P4U"].iter()
+                .any(|name| s.trim().eq_ignore_ascii_case(name))) {
+                "10.6.6"
+            } else {
+                DEFAULT_APP_VERSION
+            }
+        })
+    }
+
+    fn media_package(&self, peer_name: Option<&str>) -> VideoPacketFormat {
+        let legacy_dynamic = self.reported_app_version(peer_name) == "10.6.6";
+        let kind = self.package_type.unwrap_or_else(|| {
+            // The 10.6.6 PackageConfig descriptor ends at kDynamic (3).
+            // Sending kDynamicExtension (4) leaves the decoder without a depacketizer.
+            if legacy_dynamic {
+                PackageType::KDynamic
+            } else {
+                PackageType::KDynamicExtension
+            }
+        });
+        VideoPacketFormat { kind, legacy_dynamic }
+    }
+
     /// Official PICO Connect v20.6.7 `PICOConnectAppInfo` schema (verified from Electron `app.asar`):
     /// `app_version_code: 10`, `platform_type: "win32" | "darwin"`, `memory_size: "<N> GB"`.
-    pub fn app_info(&self) -> PicoConnectAppInfo {
+    pub fn app_info(&self, peer_name: Option<&str>) -> PicoConnectAppInfo {
         let platform_type = if self.device_os_type.eq_ignore_ascii_case("Windows") {
             "win32".to_string()
         } else if self.device_os_type.eq_ignore_ascii_case("macOS")
@@ -294,7 +323,7 @@ impl ServerConfig {
         };
         PicoConnectAppInfo {
             app_version_code: 10,
-            app_version_name: "20.6.7.8".to_string(),
+            app_version_name: self.reported_app_version(peer_name).to_owned(),
             platform_type,
             platform_version_name: "10.0.22631".to_string(),
             cpu_model: "Linux x86_64".to_string(),
@@ -561,6 +590,8 @@ impl PeerSession {
             .as_ref()
             .and_then(|s| s.read().ok().map(|g| g.displays.clone()))
             .unwrap_or_default();
+        let mut input = VirtualInputDevice::try_open();
+        input.set_layout(&initial_displays);
         Self {
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             cfg,
@@ -576,7 +607,7 @@ impl PeerSession {
             pch_activated_at: None,
             pch_left_pc_window: false,
             stop_rx,
-            input: VirtualInputDevice::try_open(),
+            input,
             next_req_id: AtomicU32::new(1),
             next_channel: 1,
             local_switch_channel: None,
@@ -639,7 +670,8 @@ impl PeerSession {
         self
     }
 
-    fn sync_displays_to_runtime(&self) {
+    fn sync_displays_to_runtime(&mut self) {
+        self.input.set_layout(&self.displays);
         if let Some(st) = &self.status {
             if let Ok(mut guard) = st.write() {
                 guard.displays = self.displays.clone();
@@ -957,6 +989,7 @@ impl PeerSession {
     }
 
     fn release_pch_on_disconnect(&mut self) {
+        self.input.release_buttons();
         if self.pch_requested_by_pc {
             self.pch_requested_by_pc = false;
             self.pch_activated_at = None;
@@ -1001,7 +1034,7 @@ impl PeerSession {
             .iter()
             .find(|d| d.display_id == display_id)
             .and_then(|d| {
-                let rects = detect_kscreen_logical_rects();
+                let rects = detect_logical_rects();
                 rects.get(&d.display_name).map(|lr| {
                     let raw_x = lr.x as f64 + (norm_x.clamp(0.0, 1.0) as f64) * (lr.width as f64);
                     let raw_y = lr.y as f64 + (norm_y.clamp(0.0, 1.0) as f64) * (lr.height as f64);
@@ -1082,6 +1115,7 @@ impl PeerSession {
                 if !self.app_connected {
                     return Ok(());
                 }
+                if active { self.input.release_buttons(); }
                 self.pch_requested_by_pc = active;
                 self.pch_activated_at = if active { Some(Instant::now()) } else { None };
                 self.pch_left_pc_window = false;
@@ -1116,6 +1150,7 @@ impl PeerSession {
                 if !self.app_connected {
                     return Ok(());
                 }
+                if active { self.input.release_buttons(); }
                 self.pch_requested_by_pc = active;
                 self.pch_activated_at = if active { Some(Instant::now()) } else { None };
                 self.pch_left_pc_window = false;
@@ -1141,7 +1176,6 @@ impl PeerSession {
             }
             TrackingControlCmd::UpdateDisplayLayout(displays) => {
                 self.displays = displays.clone();
-                self.sync_displays_to_runtime();
                 if self.cfg.sync_layout_to_os {
                     let displays_for_os = displays.clone();
                     match tokio::task::spawn_blocking(move || {
@@ -1154,6 +1188,7 @@ impl PeerSession {
                         Err(e) => warn!("apply_os_display_layout task panicked: {e}"),
                     }
                 }
+                self.sync_displays_to_runtime();
                 let ev = UpdateDisplayLayoutEvent {
                     display_info: displays.clone(),
                 };
@@ -1831,7 +1866,7 @@ impl PeerSession {
                     device_info: Some(self.cfg.local_device_info()),
                     connection_type: self.connection_type() as i32,
                     state_type: PicoConnectStateType::KPicoConnectStateIdle as i32,
-                    app_info: Some(self.cfg.app_info()),
+                    app_info: Some(self.cfg.app_info(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()))),
                     config_json_string: self.cfg.default_config_json(),
                 };
                 self.reply_event(
@@ -2628,7 +2663,6 @@ impl PeerSession {
                             d.origin_y = wl.origin_y;
                         }
                     }
-                    self.sync_displays_to_runtime();
                     if self.cfg.sync_layout_to_os {
                         let displays_for_os = self.displays.clone();
                         match tokio::task::spawn_blocking(move || {
@@ -2653,6 +2687,7 @@ impl PeerSession {
                         );
                     }
                     info!(count = ev.window_layouts.len(), "HMD updated display window layout");
+                    self.sync_displays_to_runtime();
                 }
             }
             event_types::PCH_ENABLE => {
@@ -2988,10 +3023,7 @@ impl PeerSession {
         // On Wayland, trigger physical monitor ScreenCast portal in the background if not already
         // pre-warmed at server startup. NEVER await the user's KDE dialog inside PeerSession::run(),
         // or KeepAliveReq replies will stall and the headset will drop the TCP link!
-        let use_wayland_portal = matches!(
-            self.cfg.capture_source,
-            CaptureSource::Auto | CaptureSource::PipeWire
-        ) && std::env::var("WAYLAND_DISPLAY").is_ok();
+        let use_wayland_portal = crate::desktop::capture::needs_physical_portal(self.cfg.capture_source);
         if use_wayland_portal {
             self.vdisp_mgr
                 .ensure_physical_monitors_bg(self.displays.clone());
@@ -3115,7 +3147,7 @@ impl PeerSession {
                     channel: vch as u32,
                 }),
                 package_config: Some(PackageConfig {
-                    packet_type: self.cfg.package_type as i32,
+                    packet_type: self.cfg.media_package(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())).kind as i32,
                     rtp_param: None,
                 }),
                 render_width: width as i32,
@@ -3266,8 +3298,11 @@ impl PeerSession {
             let (d_stop_tx, d_stop_rx) = watch::channel(false);
             spawn_desktop_video_streamer(
                 pv.display_id.clone(),
+                self.displays.iter().find(|d| d.display_id == pv.display_id &&
+                    d.display_type == crate::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePhysical as i32)
+                    .map(|d| d.display_name.clone()),
                 pv.tx_ch,
-                self.cfg.package_type,
+                self.cfg.media_package(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())),
                 self.cfg.capture_source,
                 self.vdisp_mgr.clone(),
                 pv.enc_cfg,
@@ -3591,7 +3626,7 @@ impl PeerSession {
                     channel: vch as u32,
                 }),
                 package_config: Some(PackageConfig {
-                    packet_type: self.cfg.package_type as i32,
+                    packet_type: self.cfg.media_package(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())).kind as i32,
                     rtp_param: None,
                 }),
                 render_width: self.vr_driver_width as i32,
@@ -3690,7 +3725,7 @@ impl PeerSession {
         spawn_vr_stereo_streamer(
             left_tx_ch,
             right_tx_ch,
-            self.cfg.package_type,
+            self.cfg.media_package(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())),
             self.cfg.vr_frame_source,
             per_eye_enc_cfg,
             Arc::clone(&self.vr_hub),
@@ -3917,4 +3952,22 @@ struct PendingAudioStreams {
     mic_ch: u8,
     mic_rx: mpsc::Receiver<Bytes>,
     streams: Vec<AudioStream>,
+}
+
+#[cfg(test)]
+mod headset_version_tests {
+    use super::*;
+    #[test]
+    fn automatic_version_is_per_peer_and_explicit_version_wins() {
+        let mut cfg = ServerConfig::default();
+        assert_eq!(cfg.app_info(Some("PICO 4 Ultra")).app_version_name, "10.6.6");
+        assert_eq!(cfg.app_info(Some("PICO 4")).app_version_name, DEFAULT_APP_VERSION);
+        assert_eq!(cfg.app_info(None).app_version_name, DEFAULT_APP_VERSION);
+        assert_eq!(cfg.media_package(Some("PICO 4 Ultra")).kind, PackageType::KDynamic);
+        assert_eq!(cfg.media_package(None).kind, PackageType::KDynamicExtension);
+        cfg.package_type = Some(PackageType::KRaw);
+        assert_eq!(cfg.media_package(Some("PICO 4 Ultra")).kind, PackageType::KRaw);
+        cfg.app_version_name = Some(DEFAULT_APP_VERSION.to_owned());
+        assert_eq!(cfg.app_info(Some("PICO 4 Ultra")).app_version_name, DEFAULT_APP_VERSION);
+    }
 }
