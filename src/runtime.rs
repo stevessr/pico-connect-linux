@@ -60,6 +60,8 @@ pub enum TrackingControlCmd {
     UpdateDisplayLayout(Vec<DisplayInfo>),
     /// Toggle whether HMD/GUI layout changes are also applied to Linux desktop (`kscreen-doctor`/`xrandr`)
     SetSyncLayoutToOs(bool),
+    /// Audio routing while streaming (applies to the next started audio stream pair)
+    SetAudioRouting { keep_pc_output: bool, keep_pc_mic: bool },
     /// Notify active HMD session(s) when SteamVR `driver_pico_linux.so` connects or disconnects
     SteamVrDriverStateChanged(bool),
     /// Live sync VR resolution / refresh rate / DP-VR settings from GUI to active PeerSession(s)
@@ -285,6 +287,8 @@ pub async fn start_server_runtime(
     vr_hub: Arc<VrTrackingHub>,
     status: Arc<RwLock<RuntimeState>>,
 ) -> anyhow::Result<RuntimeHandle> {
+    // Undo audio default-device switching left behind by a server that exited while streaming.
+    crate::media::audio::recover_audio_routing().await;
     vr_hub.set_osc_config(cfg.osc_enabled, cfg.osc_target);
     vr_hub.set_vrcft_mode(cfg.vrcft_output_mode);
     let (eff_w, eff_h) = cfg.effective_vr_resolution();

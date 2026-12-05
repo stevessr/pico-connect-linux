@@ -33,7 +33,8 @@ use crate::desktop::display::{
 use crate::desktop::input::VirtualInputDevice;
 use crate::desktop::virtual_display::VirtualDisplayManager;
 use crate::media::audio::{
-    AUDIO_CHANNELS, AUDIO_SAMPLE_DEPTH, AUDIO_SAMPLE_RATE, spawn_audio_receiver, spawn_audio_sender,
+    AUDIO_CHANNELS, AUDIO_SAMPLE_DEPTH, AUDIO_SAMPLE_RATE, AudioRouting, spawn_audio_receiver,
+    spawn_audio_sender,
 };
 use crate::media::dynamic_packet::{CONTROL_REQUEST_KEYFRAME, parse_control_packet};
 use crate::media::encoder::{CaptureSource, EncoderBackend, VideoEncoderConfig};
@@ -169,6 +170,10 @@ pub struct ServerConfig {
     pub dpvr_rotation: u32,
     pub osc_enabled: bool,
     pub osc_target: SocketAddr,
+    /// While streaming, keep playing on the PC's own output too (default: headset only).
+    pub audio_keep_pc_output: bool,
+    /// While streaming, keep the PC's default microphone (default: switch to the headset mic).
+    pub audio_keep_pc_mic: bool,
 }
 
 /// Build the default advertised PC device name using the system hostname (e.g. `my-pc (Linux)`).
@@ -246,6 +251,8 @@ impl Default for ServerConfig {
             dpvr_rotation: 0,
             osc_enabled: true,
             osc_target: "127.0.0.1:9000".parse().unwrap(),
+            audio_keep_pc_output: false,
+            audio_keep_pc_mic: false,
         }
     }
 }
@@ -1369,6 +1376,11 @@ impl PeerSession {
             TrackingControlCmd::SetSyncLayoutToOs(enable) => {
                 self.cfg.sync_layout_to_os = enable;
                 info!(enable, "updated sync_layout_to_os");
+            }
+            TrackingControlCmd::SetAudioRouting { keep_pc_output, keep_pc_mic } => {
+                self.cfg.audio_keep_pc_output = keep_pc_output;
+                self.cfg.audio_keep_pc_mic = keep_pc_mic;
+                info!(keep_pc_output, keep_pc_mic, "updated audio routing (next stream start)");
             }
             TrackingControlCmd::SteamVrDriverStateChanged(connected) => {
                 if !connected && self.active_vr.is_some() {
@@ -4076,8 +4088,12 @@ impl PeerSession {
                 .insert(spk_stream.stream_id.clone(), Arc::clone(&spk_tx_ch));
         }
         self.active_audio_streams = pending.streams;
-        spawn_audio_sender(self.sender.clone(), spk_tx_ch, stop_rx.clone());
-        spawn_audio_receiver(pending.mic_rx, stop_rx);
+        let routing = AudioRouting {
+            keep_pc_output: self.cfg.audio_keep_pc_output,
+            keep_pc_mic: self.cfg.audio_keep_pc_mic,
+        };
+        spawn_audio_sender(self.sender.clone(), spk_tx_ch, stop_rx.clone(), routing);
+        spawn_audio_receiver(pending.mic_rx, stop_rx, routing);
         self.active_audio = Some(ActiveStreamGroup {
             stop_tx,
             channels: vec![pending.spk_ch, pending.mic_ch],

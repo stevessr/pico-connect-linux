@@ -1228,6 +1228,52 @@ impl PicoGuiApp {
 
         ui.add_space(10.0);
 
+        // Audio routing while streaming (desktop + VR)
+        card_frame().show(ui, |ui| {
+            ui.label(RichText::new(tr(lang, "串流音频", "Streaming Audio")).strong());
+            ui.horizontal_wrapped(|ui| {
+                let mut changed = ui
+                    .checkbox(
+                        &mut self.cfg.audio_keep_pc_output,
+                        tr(
+                            lang,
+                            "串流时电脑扬声器也播放（默认只在头显播放）",
+                            "Also play on PC speakers while streaming (default: headset only)",
+                        ),
+                    )
+                    .changed();
+                changed |= ui
+                    .checkbox(
+                        &mut self.cfg.audio_keep_pc_mic,
+                        tr(
+                            lang,
+                            "串流时保留电脑默认麦克风（默认切换到头显麦克风）",
+                            "Keep PC default microphone while streaming (default: headset microphone)",
+                        ),
+                    )
+                    .changed();
+                if changed {
+                    if let Some(h) = &self.handle {
+                        h.send_tracking_cmd(TrackingControlCmd::SetAudioRouting {
+                            keep_pc_output: self.cfg.audio_keep_pc_output,
+                            keep_pc_mic: self.cfg.audio_keep_pc_mic,
+                        });
+                    }
+                }
+            });
+            ui.label(
+                RichText::new(tr(
+                    lang,
+                    "下次开始串流时生效。头显设备显示为 “PICO Headset” / “PICO Headset Microphone”。",
+                    "Applies when the next stream starts. Devices appear as \"PICO Headset\" / \"PICO Headset Microphone\".",
+                ))
+                .size(12.0)
+                .color(TEXT_MUTED),
+            );
+        });
+
+        ui.add_space(10.0);
+
         // Card 1: Bidirectional Display Layout + Native KDE Virtual Display
         card_frame().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {

@@ -11,6 +11,7 @@
 | **WiFi** | Keyboard & Mouse Sharing (PCH) | ✅ Working |
 | **WiFi** | VR Streaming & Hand Tracking | ✅ Working |
 | **WiFi** | Built-in VRCFT Protocol (Face & Eye Tracking) | ✅ Working |
+| **WiFi** | Audio: headset speaker & microphone (PC audio routed to the headset only, headset mic as default input) | 🧪 To be verified |
 | **USB** | USB Mode Features | ⚠️ Unstable (not recommended) |
 | **DP-VR** | DisplayPort Video with WiFi Controller (`5176×2804@90Hz`) | ✅ Working |
 

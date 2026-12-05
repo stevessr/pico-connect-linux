@@ -83,6 +83,9 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
             enable_eye_tracking: true,
             enable_hand_tracking: false,
             osc_enabled: false,
+            // Never switch the developer's real default audio devices from a test.
+            audio_keep_pc_output: true,
+            audio_keep_pc_mic: true,
             ..ServerConfig::default()
         };
         let session = PeerSession::with_runtime(

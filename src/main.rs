@@ -197,6 +197,14 @@ struct Args {
     #[arg(long)]
     no_osc: bool,
 
+    /// While streaming, keep playing audio on the PC's own output too (default: headset only)
+    #[arg(long)]
+    keep_pc_audio: bool,
+
+    /// While streaming, keep the PC's default microphone (default: use the headset microphone)
+    #[arg(long)]
+    keep_pc_mic: bool,
+
     /// Disable automatic USB bulk watcher
     #[arg(long)]
     no_usb: bool,
@@ -336,6 +344,8 @@ async fn main() -> anyhow::Result<()> {
         dpvr_gamma: 1.0,
         dpvr_rotation: args.dpvr_rotation.min(3),
         osc_enabled: !args.no_osc,
+        audio_keep_pc_output: args.keep_pc_audio,
+        audio_keep_pc_mic: args.keep_pc_mic,
         osc_target: args.osc_target,
     };
 
