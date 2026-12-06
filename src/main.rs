@@ -2,10 +2,14 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
-use clap::{Parser, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use tracing::info;
 use uuid::Uuid;
 
+use pico_connect_linux::desktop::virtual_display::{
+    DEFAULT_MAX_VIRTUAL_DISPLAYS, VirtualDisplayManager,
+};
+use pico_connect_linux::i18n::Locale;
 use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
 use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
 use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
@@ -259,6 +263,167 @@ struct Args {
     /// Unregister SteamVR Linux OpenVR driver and exit
     #[arg(long)]
     unregister_steamvr: bool,
+
+    /// Maximum number of virtual displays allowed (default 3; can be raised up to 31)
+    #[arg(long, global = true, default_value_t = DEFAULT_MAX_VIRTUAL_DISPLAYS)]
+    max_virtual_displays: usize,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Manage niri virtual displays (list, create, delete)
+    #[command(alias = "vd")]
+    VirtualDisplay {
+        #[command(subcommand)]
+        action: VirtualDisplayCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum VirtualDisplayCmd {
+    /// List virtual displays and their current state
+    #[command(alias = "ls")]
+    List,
+    /// Create and enable a virtual display (optional WxH, defaults to 1920x1080)
+    Create {
+        /// Resolution as WxH (e.g. 2560x1440)
+        #[arg(value_name = "WxH", default_value = "1920x1080")]
+        resolution: String,
+    },
+    /// Delete a virtual display (e.g. Virtual-1), or all virtual displays if omitted
+    #[command(alias = "rm")]
+    Delete {
+        /// Optional output name (e.g. Virtual-1 or 1); omit to delete all
+        #[arg(value_name = "OUTPUT")]
+        output: Option<String>,
+    },
+}
+
+fn parse_resolution_arg(spec: &str, locale: Locale) -> anyhow::Result<(u32, u32)> {
+    let trimmed = spec.trim();
+    let (w_str, h_str) = trimmed.split_once(['x', 'X']).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{}",
+            match locale {
+                Locale::En => format!("invalid resolution '{spec}'; expected WxH (e.g. 1920x1080)"),
+                Locale::ZhCn => format!("无效分辨率 '{spec}'；应为 宽x高 格式（例如 1920x1080）"),
+            }
+        )
+    })?;
+    let w: u32 = w_str.trim().parse().map_err(|_| {
+        anyhow::anyhow!(
+            "{}",
+            match locale {
+                Locale::En => format!("invalid width in resolution '{spec}'"),
+                Locale::ZhCn => format!("分辨率 '{spec}' 中的宽度无效"),
+            }
+        )
+    })?;
+    let h: u32 = h_str.trim().parse().map_err(|_| {
+        anyhow::anyhow!(
+            "{}",
+            match locale {
+                Locale::En => format!("invalid height in resolution '{spec}'"),
+                Locale::ZhCn => format!("分辨率 '{spec}' 中的高度无效"),
+            }
+        )
+    })?;
+    anyhow::ensure!(
+        (320..=4096).contains(&w) && (240..=4096).contains(&h),
+        "{}",
+        match locale {
+            Locale::En => {
+                format!("resolution {w}x{h} out of supported range (320..=4096 x 240..=4096)")
+            }
+            Locale::ZhCn => {
+                format!("分辨率 {w}x{h} 超出支持范围 (320..=4096 x 240..=4096)")
+            }
+        }
+    );
+    Ok((w & !1, h & !1))
+}
+
+const ZH_CN_ARG_HELP: &[(&str, &str)] = &[
+    ("name", "在头显端 PICO 互联中显示的设备名称（默认为 `<主机名> (Linux)`）"),
+    ("app_version", "对外通告的 PICO 互联桌面端版本号（例如针对 10.6.6 头显使用 10.6.6）"),
+    ("os_type", "对外通告的操作系统类型（\"Windows\" 可在 PICO 头显上同时解锁桌面串流与 VR 模式）"),
+    ("port", "绑定的 TCP 服务端口（默认 56137，便于配置防火墙规则；0 = 由系统分配临时端口）"),
+    ("codec", "视频编码格式（默认 H.265 / HEVC，以获得清晰的高分辨率 VR 与桌面画质）"),
+    ("encoder", "硬件/软件编码器后端"),
+    ("capture", "桌面捕获后端"),
+    ("primary_display", "主显示器输出名称（例如 eDP-1、DP-1、HDMI-A-1；在 niri/DRM 上默认使用内置 eDP-* 显示器）"),
+    ("package", "视频分包模式"),
+    ("desktop_fps", "桌面串流帧率上限（0 = 跟随显示器，最高 165；默认 90 以匹配 90Hz 头显）"),
+    ("desktop_bitrate", "桌面串流目标码率（kbps）"),
+    ("vr_width", "VR 单眼宽度（最高 8192；3840 -> 1600 ET-AADT 原生 4K 级中心注视点清晰度）"),
+    ("vr_height", "VR 单眼高度（最高 8192；3840 -> 1600 ET-AADT 原生 4K 级中心注视点清晰度）"),
+    ("vr_fps", "VR 目标帧率（72 / 90 / 120）"),
+    ("vr_bitrate", "VR 双眼总码率（kbps；H.264 最高 1,000,000，H.265/AV1 最高 600,000）"),
+    ("bit_depth_10", "启用 10-bit HEVC 编码（仅在 --codec h265 时生效）"),
+    ("asw", "在头显端启用 SSW / ASW 半帧率插帧"),
+    ("super_resolution", "启用头显端超分辨率"),
+    ("sharpen_rate", "VR 锐化强度（0..100，默认 20 以保留清晰细节且避免微闪烁）"),
+    ("desktop_sharpen", "桌面锐化强度（0..100，官方默认 0）"),
+    ("gamma", "显示 Gamma（0.5..1.5，官方默认 1.0）"),
+    ("color_mode", "色彩模式（default、vivid、bright、natural）"),
+    ("auto_bitrate", "启用动态自动码率"),
+    ("frame_buffer", "启用头显端帧缓冲（默认关闭以避免 2 帧延迟与抖动）"),
+    ("no_frame_buffer", "禁用帧缓冲（仅为兼容保留；默认已关闭）"),
+    ("auto_headset_refresh", "通过 ADB 自动同步头显屏幕刷新率（`pico_window_suite`，需显式启用）"),
+    ("no_auto_headset_refresh", "禁用自动同步头显屏幕刷新率（仅为兼容保留；默认已关闭）"),
+    ("performance_panel", "显示头显性能统计浮窗"),
+    ("no_pch", "禁用 PC 到头显的反向键鼠共享（PCH）"),
+    ("no_edge_capture", "不启用 Wayland 屏幕边缘穿越（鼠标移出桌面边缘进入头显）"),
+    ("vr_source", "VR 画面源（auto = SteamVR 直连模式 / Vulkan 共享内存，失败时回退至 6DoF 测试场景）"),
+    ("no_face_tracking", "禁用 PICO 面部追踪"),
+    ("face_mode", "PICO 面部追踪模式（1=Face52, 2=混合面部+唇部+眼动, 4=面部+唇部, 8=仅唇部）"),
+    ("no_eye_tracking", "禁用 PICO 眼动追踪"),
+    ("no_hand_tracking", "禁用 PICO 手势追踪透传（针对 Space Pro / 无手柄模式默认启用）"),
+    ("no_hand_smoothing", "关闭 SteamVR 驱动中裸手及其射线的 One Euro 平滑防抖"),
+    ("no_hand_gestures", "关闭 SteamVR 驱动中的裸手手势（左手掌心朝上捏合打开菜单、稳定捏合点击、握拳作为握把）；改用头显自身的捏合值"),
+    ("dpvr", "启用无损 DisplayPort 直连模式（DP-VR：通过 Vulkan DRM Lease 输出 5176x2804@90Hz，无需视频编码）"),
+    ("dpvr_clarity", "DP-VR 清晰度档位（1 = 2800x2588, 2 = 4200x3882 AADT, 3 = 5600x5176 ET-AADT）"),
+    ("dpvr_rotation", "DP-VR 5176x2800 帧内单眼面板旋转方向（0 = 顺时针 90°, 1 = 逆时针 90°, 2 = 0°, 3 = 180°）"),
+    ("osc_target", "用于面部与眼动追踪的 VRChat OSC UDP 目标地址"),
+    ("no_osc", "禁用 VRChat OSC 转发"),
+    ("keep_pc_audio", "串流时同时保留电脑本机音频输出（默认仅头显输出）"),
+    ("keep_pc_mic", "串流时保留电脑默认麦克风（默认切换为头显麦克风）"),
+    ("no_usb", "禁用自动 USB 批量传输监听"),
+    ("vr_ipc_socket", "输出 6DoF 与面部/眼动追踪 JSON Lines 的本地 Unix 套接字路径"),
+    ("install_steamvr", "安装并注册 SteamVR Linux OpenVR 驱动后退出"),
+    ("with_vk_layer", "与 --install-steamvr 联用时，同时安装可选的传统 Vulkan 隐式捕获层"),
+    ("unregister_steamvr", "注销 SteamVR Linux OpenVR 驱动后退出"),
+    ("max_virtual_displays", "允许的最大虚拟显示器数量（默认 3，最高可设为 31）"),
+];
+
+fn build_command(locale: Locale) -> clap::Command {
+    let mut cmd = Args::command();
+    if locale != Locale::ZhCn {
+        return cmd;
+    }
+
+    cmd = cmd
+        .about("Linux 端 PICO 互联 (v20.6.7) 桌面串流、SteamVR 直连模式与面部追踪协议服务端")
+        .help_template("{about-with-newline}\n用法: {usage}\n\n{all-args}{after-help}")
+        .disable_help_flag(true)
+        .arg(
+            clap::Arg::new("help")
+                .short('h')
+                .long("help")
+                .global(true)
+                .action(clap::ArgAction::Help)
+                .help("打印帮助信息")
+                .help_heading("选项"),
+        );
+
+    for (id, help) in ZH_CN_ARG_HELP {
+        cmd = cmd.mut_arg(*id, |a| a.help(*help).help_heading("选项"));
+    }
+
+    cmd
 }
 
 #[tokio::main]
@@ -270,7 +435,9 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let args = Args::parse();
+    let locale = Locale::detect();
+    let matches = build_command(locale).get_matches();
+    let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
     if args.install_steamvr {
         let dp_mode = if args.dpvr {
@@ -294,15 +461,95 @@ async fn main() -> anyhow::Result<()> {
         };
         let _ = write_driver_full_config(eff_w, eff_h, eff_fps, dp_mode, args.dpvr_rotation);
         let msg = install_and_register_steamvr(args.with_vk_layer)?;
-        println!("{msg}");
+        match locale {
+            Locale::En => println!("{msg}"),
+            Locale::ZhCn => {
+                if msg.contains("Vulkan") {
+                    println!("SteamVR 驱动已安装并注册（同时安装了可选的回退 Vulkan 捕获层）");
+                } else {
+                    println!("SteamVR 驱动已安装并注册（内置原生直连模式 API）");
+                }
+            }
+        }
         let st = inspect_steamvr_status();
-        println!("Driver dir: {}", st.driver_dir.display());
-        println!("Registered: {}", st.driver_registered);
+        match locale {
+            Locale::En => {
+                println!("Driver dir: {}", st.driver_dir.display());
+                println!("Registered: {}", st.driver_registered);
+            }
+            Locale::ZhCn => {
+                println!("驱动目录: {}", st.driver_dir.display());
+                println!("已注册: {}", if st.driver_registered { "是" } else { "否" });
+            }
+        }
         return Ok(());
     }
     if args.unregister_steamvr {
         let msg = unregister_steamvr()?;
-        println!("{msg}");
+        match locale {
+            Locale::En => println!("{msg}"),
+            Locale::ZhCn => println!("已注销 SteamVR 驱动及 Vulkan 捕获层"),
+        }
+        return Ok(());
+    }
+    if let Some(Commands::VirtualDisplay { action }) = &args.command {
+        match action {
+            VirtualDisplayCmd::List => {
+                let items = VirtualDisplayManager::list_niri_virtual_displays()?;
+                if items.is_empty() {
+                    println!(
+                        "{}",
+                        locale.text("No virtual displays found in niri", "niri 中未找到虚拟显示器")
+                    );
+                } else {
+                    for (name, active) in items {
+                        match active {
+                            Some((w, h, mhz, x, y)) => {
+                                let hz = mhz as f64 / 1000.0;
+                                let state = locale.text("enabled", "已启用");
+                                println!("{name}\t{state}\t{w}x{h}@{hz:.3}Hz\tpos=({x},{y})");
+                            }
+                            None => {
+                                let state = locale.text("disabled", "已禁用");
+                                println!("{name}\t{state}");
+                            }
+                        }
+                    }
+                }
+            }
+            VirtualDisplayCmd::Create { resolution } => {
+                let (w, h) = parse_resolution_arg(resolution, locale)?;
+                let info = VirtualDisplayManager::create_niri_virtual_display_standalone(
+                    w,
+                    h,
+                    60,
+                    args.max_virtual_displays,
+                )
+                .await?;
+                match locale {
+                    Locale::En => {
+                        println!("Created virtual display: {} ({w}x{h})", info.display_name)
+                    }
+                    Locale::ZhCn => {
+                        println!("已创建虚拟显示器: {} ({w}x{h})", info.display_name)
+                    }
+                }
+            }
+            VirtualDisplayCmd::Delete { output } => {
+                let removed = VirtualDisplayManager::delete_niri_virtual_displays(output.as_deref())?;
+                if removed.is_empty() {
+                    println!(
+                        "{}",
+                        locale.text("No active virtual displays to delete", "没有可删除的活动虚拟显示器")
+                    );
+                } else {
+                    match locale {
+                        Locale::En => println!("Deleted virtual display(s): {}", removed.join(", ")),
+                        Locale::ZhCn => println!("已删除虚拟显示器: {}", removed.join(", ")),
+                    }
+                }
+            }
+        }
         return Ok(());
     }
 
@@ -407,6 +654,7 @@ async fn main() -> anyhow::Result<()> {
         audio_keep_pc_output: args.keep_pc_audio,
         audio_keep_pc_mic: args.keep_pc_mic,
         primary_display: args.primary_display,
+        max_virtual_displays: args.max_virtual_displays.clamp(1, 31),
         osc_target: args.osc_target,
     };
 
@@ -431,7 +679,102 @@ async fn main() -> anyhow::Result<()> {
     .await?;
 
     tokio::signal::ctrl_c().await?;
-    info!("shutting down pico-connect-linux");
+    info!(
+        "{}",
+        locale.text("shutting down pico-connect-linux", "正在关闭 pico-connect-linux")
+    );
     handle.stop();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_virtual_display_args_and_default_limit() {
+        let def = Args::try_parse_from(["pico-connect-linux"]).unwrap();
+        assert_eq!(def.max_virtual_displays, 3);
+        assert!(def.command.is_none());
+
+        let list = Args::try_parse_from(["pico-connect-linux", "vd", "ls"]).unwrap();
+        assert!(matches!(
+            list.command,
+            Some(Commands::VirtualDisplay {
+                action: VirtualDisplayCmd::List
+            })
+        ));
+
+        let del_all =
+            Args::try_parse_from(["pico-connect-linux", "virtual-display", "delete"]).unwrap();
+        assert!(matches!(
+            del_all.command,
+            Some(Commands::VirtualDisplay {
+                action: VirtualDisplayCmd::Delete { output: None }
+            })
+        ));
+
+        let del_one =
+            Args::try_parse_from(["pico-connect-linux", "vd", "rm", "Virtual-2"]).unwrap();
+        match del_one.command {
+            Some(Commands::VirtualDisplay {
+                action: VirtualDisplayCmd::Delete { output },
+            }) => assert_eq!(output.as_deref(), Some("Virtual-2")),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let create_def = Args::try_parse_from([
+            "pico-connect-linux",
+            "vd",
+            "create",
+            "--max-virtual-displays",
+            "6",
+        ])
+        .unwrap();
+        assert_eq!(create_def.max_virtual_displays, 6);
+        match create_def.command {
+            Some(Commands::VirtualDisplay {
+                action: VirtualDisplayCmd::Create { resolution },
+            }) => assert_eq!(resolution, "1920x1080"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let create_custom =
+            Args::try_parse_from(["pico-connect-linux", "virtual-display", "create", "2560x1440"])
+                .unwrap();
+        match create_custom.command {
+            Some(Commands::VirtualDisplay {
+                action: VirtualDisplayCmd::Create { resolution },
+            }) => assert_eq!(resolution, "2560x1440"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_resolution_arg_validates_and_aligns() {
+        assert_eq!(parse_resolution_arg("1920x1080", Locale::En).unwrap(), (1920, 1080));
+        assert_eq!(parse_resolution_arg("2561X1441", Locale::ZhCn).unwrap(), (2560, 1440));
+        assert!(parse_resolution_arg("100x100", Locale::En).is_err());
+        let zh_err = parse_resolution_arg("invalid", Locale::ZhCn)
+            .unwrap_err()
+            .to_string();
+        assert!(zh_err.contains("无效分辨率"));
+    }
+
+    #[test]
+    fn cli_help_is_localized_for_zh_cn() {
+        let mut zh_cmd = build_command(Locale::ZhCn);
+        let zh_help = zh_cmd.render_help().to_string();
+        assert!(zh_help.contains("Linux 端 PICO 互联"));
+        assert!(zh_help.contains("用法:"));
+        assert!(zh_help.contains("选项:"));
+        assert!(zh_help.contains("打印帮助信息"));
+        assert!(zh_help.contains("绑定的 TCP 服务端口"));
+
+        let mut en_cmd = build_command(Locale::En);
+        let en_help = en_cmd.render_help().to_string();
+        assert!(en_help.contains("Linux PICO Connect"));
+        assert!(en_help.contains("Usage:"));
+        assert!(en_help.contains("Options:"));
+    }
 }

@@ -1,5 +1,6 @@
 pub mod desktop;
 pub mod discovery;
+pub mod i18n;
 pub mod media;
 pub mod proto;
 pub mod refresh_rate;
