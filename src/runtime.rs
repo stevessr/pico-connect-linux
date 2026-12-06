@@ -154,11 +154,13 @@ impl RuntimeState {
         self.logs.push_back(line);
     }
 
+    /// Record a discovered headset. The HMD listens on a new port (and service id) every time it
+    /// restarts its service, so entries are keyed by IP and keep the latest announcement.
     pub fn add_discovered_peer(&mut self, peer: DiscoveredPeer) {
         if let Some(existing) = self
             .discovered_peers
             .iter_mut()
-            .find(|p| p.addr == peer.addr)
+            .find(|p| p.addr.ip() == peer.addr.ip())
         {
             *existing = peer;
         } else {
@@ -449,12 +451,16 @@ pub async fn start_server_runtime(
                         if res.is_err() || *keeper_stop.borrow() { break; }
                     }
                     _ = tick.tick() => {
-                        if crate::session::DPVR_OUTPUT_HELD.load(std::sync::atomic::Ordering::Relaxed)
-                            || !pico_hmd_connector_needs_enable()
-                        {
+                        if crate::session::dpvr_output_held() || !pico_hmd_connector_needs_enable() {
                             continue;
                         }
-                        match tokio::task::spawn_blocking(|| set_pico_hmd_outputs_enabled(true)).await {
+                        // `kscreen-doctor -j` can take a second while KWin handles a DP hotplug;
+                        // a DP-VR session may take the output meanwhile, so check again last thing.
+                        match tokio::task::spawn_blocking(|| {
+                            set_pico_hmd_outputs_enabled(true, crate::session::dpvr_output_held)
+                        })
+                        .await
+                        {
                             Ok(Ok(changed)) if !changed.is_empty() => {
                                 info!(outputs = ?changed, "re-enabled PICO DP output in KDE for DP desktop mode");
                             }
@@ -645,4 +651,25 @@ pub async fn start_server_runtime(
     });
 
     Ok(handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovered_peers_are_merged_by_ip() {
+        let mut st = RuntimeState::default();
+        let peer = |id: &str, addr: &str, method| DiscoveredPeer {
+            service_id: id.to_string(),
+            addr: addr.parse().unwrap(),
+            method,
+        };
+        st.add_discovered_peer(peer("hmd_a", "192.168.1.5:34621", "udp_broadcast"));
+        st.add_discovered_peer(peer("hmd_b", "192.168.1.5:40305", "mdns"));
+        st.add_discovered_peer(peer("hmd_c", "192.168.1.6:40305", "mdns"));
+        assert_eq!(st.discovered_peers.len(), 2);
+        assert_eq!(st.discovered_peers[0].service_id, "hmd_b");
+        assert_eq!(st.discovered_peers[0].addr.port(), 40305);
+    }
 }

@@ -690,9 +690,10 @@ public:
         if (!device_ || !HasRequiredProcs()) return false;
         auto now = std::chrono::steady_clock::now();
         if (has_tried_ &&
-            std::chrono::duration_cast<std::chrono::milliseconds>(now - last_try_).count() < 2000) {
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - last_try_).count() < retry_ms_) {
             return false;
         }
+        retry_ms_ = 2000;
         has_tried_ = true;
         last_try_ = now;
         bool ok = false;
@@ -704,7 +705,13 @@ public:
                 // KWin offers the lease only once the HMD output is disabled on the desktop (and not
                 // during its DP hotplug); keep retrying KMS instead of grabbing the display through
                 // VK_KHR_display, which duplicates the left half to both eyes.
-                if (lease_missing) return false;
+                // The HMD abandons a DP-VR start after ~6 s without a picture, and the lease only
+                // appears a few seconds in (after the HMD retrains its DP link and KDE drops the
+                // output), so poll for it quickly instead of every 2 s.
+                if (lease_missing) {
+                    retry_ms_ = 500;
+                    return false;
+                }
                 DpLog("[pico_dp] KMS scanout init failed, falling back to VK_KHR_display\n");
             }
         }
@@ -860,6 +867,11 @@ public:
         const VkSemaphore* wait_sems = nullptr,
         const uint64_t* wait_vals = nullptr,
         uint32_t wait_cnt = 0) {
+        if (kms_lost_.exchange(false, std::memory_order_acq_rel)) {
+            DpLog("[pico_dp] KMS: lease lost (page flips keep failing); releasing it and leasing again\n");
+            Shutdown();
+            return false;
+        }
         if (!active_.load(std::memory_order_acquire) || swap_w_ < 920 || swap_h_ < 8 ||
             !layers || layer_count == 0) {
             return false;
@@ -2252,6 +2264,8 @@ private:
         {
             std::lock_guard<std::mutex> lk(kq_mu_);
             kq_stop_ = false;
+            kms_flip_fails_ = 0;
+            kms_lost_.store(false, std::memory_order_release);
             kq_on_screen_ = -1;
             kq_queued_ = -1;
             kq_pending_ = KqPending{};
@@ -2406,9 +2420,16 @@ private:
                 kq_queued_ = p.buf;
                 kq_queued_present_ = p.present_tp;
                 kq_queued_frame_ = p.frame;
+                kms_flip_fails_ = 0;
                 ++kms_flips_;
-            } else if (++kms_flip_fails_ <= 3u || (kms_flip_fails_ % 100u) == 0u) {
-                DpLog("[pico_dp] KMS: async page flip failed errno=%d (fails=%u)\n", err, kms_flip_fails_);
+            } else {
+                if (++kms_flip_fails_ <= 3u || (kms_flip_fails_ % 100u) == 0u) {
+                    DpLog("[pico_dp] KMS: async page flip failed errno=%d (fails=%u)\n", err, kms_flip_fails_);
+                }
+                // ~1 s of failed flips: the compositor revoked the lease (e.g. KWin re-enabled the
+                // output). Let the present thread tear down and lease the connector again; this
+                // thread cannot do it because Shutdown() joins it.
+                if (kms_flip_fails_ == 90u) kms_lost_.store(true, std::memory_order_release);
             }
             kq_cv_.notify_all();
         }
@@ -2742,6 +2763,10 @@ private:
         std::chrono::steady_clock::time_point present_tp{};
     };
     bool kms_async_ = false;
+    // Set by the flip thread when flips keep failing; handled on the present thread.
+    std::atomic<bool> kms_lost_{false};
+    // Minimum time between EnsureActive() attempts (shorter while waiting for the DRM lease).
+    int64_t retry_ms_ = 2000;
     VkCommandPool kms_cmd_pool_ = VK_NULL_HANDLE;
     std::mutex kq_mu_;
     std::condition_variable kq_cv_;

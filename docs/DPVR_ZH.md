@@ -97,3 +97,6 @@ vrserver 环境变量：`PICO_DP_VK_DISPLAY=1`、`PICO_DP_KMS_TILED=1`（直接�
 - 眼动注视点有时长时间停在固定值；注视点的限制范围以图像中心为中心，而不是以每只眼平视的位置为中心。
 - 驱动的 `Present()` 没能及时返回时，`vrcompositor` 日志会出现 `WaitForAcquire timed out`。改成异步输出后，只有 GPU 严重落后时（比如重型地图加载中）才会出现。
 - USB 模式：DP 链路变化时头显的 USB 经常卡死，请使用 `--no-usb`。
+- 头显端 USB-C 插头的朝向有影响（在 PICO Space Pro 上遇到）。朝某一面插入时，头显照样进入 DP Alt Mode 并拉高 HPD，
+  但电脑始终检测不到显示器：`/sys/class/drm/card*-DP-*/status` 一直是 `disconnected`，驱动日志反复出现
+  `0 leasable connector(s)`。把插头翻过来插即可。目前还不确定是线材还是头显的问题。

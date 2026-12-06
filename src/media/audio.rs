@@ -13,13 +13,13 @@
 //!   - Both devices live exactly as long as the stream; previous defaults are restored on stop
 //!     (and on the next start if the server died while streaming).
 
+use std::os::fd::{AsRawFd, RawFd};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
@@ -225,6 +225,52 @@ pub async fn recover_audio_routing() {
     save_routing_state(&serde_json::Map::new());
 }
 
+/// Make a `pw-cat` child die with the server: its virtual device must not outlive us (e.g. when
+/// the GUI exits without dropping the runtime).
+fn die_with_parent(cmd: &mut Command) {
+    // SAFETY: only an async-signal-safe syscall runs between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Pipe capacity towards the headset microphone source: one page (~21 ms of audio). PipeWire does
+/// not run a source nobody records from, so `pw-cat` stops reading; a small pipe keeps the audio a
+/// recording app gets when it starts from being stale.
+const MIC_PIPE_BYTES: libc::c_int = 4096;
+
+/// Write PCM to the microphone pipe without ever blocking. Chunks of at most `PIPE_BUF` bytes
+/// (a multiple of the 4-byte stereo frame) are written atomically, so a full pipe drops whole
+/// chunks and never misaligns samples. Returns the bytes dropped, or an error if the pipe broke.
+fn write_mic_pcm(fd: RawFd, pcm: &[u8]) -> std::io::Result<usize> {
+    const CHUNK: usize = libc::PIPE_BUF;
+    let mut dropped = 0;
+    for chunk in pcm.chunks(CHUNK) {
+        loop {
+            // SAFETY: `chunk` is a valid buffer for its whole length.
+            let n = unsafe { libc::write(fd, chunk.as_ptr().cast(), chunk.len()) };
+            if n >= 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            match err.kind() {
+                std::io::ErrorKind::Interrupted => continue,
+                std::io::ErrorKind::WouldBlock => {
+                    dropped += chunk.len();
+                    break;
+                }
+                _ => return Err(err),
+            }
+        }
+    }
+    Ok(dropped)
+}
+
 /// Spawn desktop audio capture (PC -> HMD speaker) on `channel`.
 pub fn spawn_audio_sender(
     sender: PeerSender,
@@ -253,6 +299,7 @@ pub fn spawn_audio_sender(
                  node.nick=\"PICO Headset\" device.icon-name=audio-headset"
             ));
         }
+        die_with_parent(&mut cmd);
         let child = cmd
             .arg("-")
             .stdout(Stdio::piped())
@@ -330,8 +377,8 @@ pub fn spawn_audio_receiver(
     tokio::spawn(async move {
         // The playback stream itself is the `Audio/Source` device apps record from; it is never
         // linked to the PC speakers (no feedback loop).
-        let child = Command::new("pw-cat")
-            .args([
+        let mut cmd = Command::new("pw-cat");
+        cmd.args([
                 "--playback",
                 "--raw",
                 "--format=s16",
@@ -344,13 +391,14 @@ pub fn spawn_audio_receiver(
                      node.description=\"PICO Headset Microphone\" node.nick=\"PICO Headset Microphone\" \
                      device.icon-name=audio-input-microphone"
                 ),
-                "-",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn();
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+        die_with_parent(&mut cmd);
+        let child = cmd.spawn();
         let mut proc_opt = match child {
             Ok(p) => {
                 info!(
@@ -368,7 +416,20 @@ pub fn spawn_audio_receiver(
             }
         };
         let mut mic_bytes: u64 = 0;
-        let mut stdin_opt = proc_opt.as_mut().and_then(|p| p.stdin.take());
+        let mut dropped_bytes: u64 = 0;
+        // Written with non-blocking `write(2)` (see `write_mic_pcm`): an awaited write would hang
+        // once the pipe fills while nothing records, and this task would then never see `stop_rx`,
+        // leaking one `pw-cat` per session.
+        let stdin = proc_opt.as_mut().and_then(|p| p.stdin.take());
+        let mut mic_fd = stdin.as_ref().map(|s| s.as_raw_fd());
+        if let Some(fd) = mic_fd {
+            // SAFETY: plain fcntl calls on a pipe fd we own.
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                libc::fcntl(fd, libc::F_SETPIPE_SZ, MIC_PIPE_BYTES);
+            }
+        }
 
         loop {
             tokio::select! {
@@ -378,29 +439,65 @@ pub fn spawn_audio_receiver(
                     }
                 }
                 pkt = rx.recv() => {
-                    match pkt {
-                        Some(pcm) => {
-                            if mic_bytes == 0 {
-                                info!(bytes = pcm.len(), "first headset microphone audio received");
+                    let Some(pcm) = pkt else { break };
+                    if mic_bytes == 0 {
+                        info!(bytes = pcm.len(), "first headset microphone audio received");
+                    }
+                    mic_bytes += pcm.len() as u64;
+                    if let Some(fd) = mic_fd {
+                        match write_mic_pcm(fd, &pcm) {
+                            Ok(n) => dropped_bytes += n as u64,
+                            Err(e) => {
+                                debug!("headset microphone pipe closed: {e}");
+                                mic_fd = None;
                             }
-                            mic_bytes += pcm.len() as u64;
-                            if let Some(stdin) = stdin_opt.as_mut()
-                                && stdin.write_all(&pcm).await.is_err() {
-                                    stdin_opt = None;
-                                }
                         }
-                        None => break,
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
             }
         }
+        drop(stdin);
         if let Some(mut p) = proc_opt {
             if !routing.keep_pc_mic {
                 release_default(DefaultKind::Source, HEADSET_MIC_NODE).await;
             }
             let _ = p.kill().await;
         }
-        debug!(mic_bytes, "headset microphone receiver stopped");
+        debug!(
+            mic_bytes,
+            dropped_bytes, "headset microphone receiver stopped"
+        );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mic_writes_drop_whole_chunks_instead_of_blocking() {
+        let mut fds = [0; 2];
+        // SAFETY: plain pipe/fcntl calls on fds owned by this test.
+        unsafe {
+            assert_eq!(libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK), 0);
+            libc::fcntl(fds[1], libc::F_SETPIPE_SZ, MIC_PIPE_BYTES);
+        }
+        let pcm = vec![7u8; AUDIO_FRAME_BYTES];
+        let mut written = 0;
+        let mut dropped = 0;
+        // Nobody reads: the pipe fills up and later writes must drop, not block.
+        for _ in 0..64 {
+            let d = write_mic_pcm(fds[1], &pcm).unwrap();
+            written += pcm.len() - d;
+            dropped += d;
+        }
+        assert!(written > 0 && written <= MIC_PIPE_BYTES as usize);
+        assert!(dropped > 0);
+        assert_eq!(written % 4, 0, "stereo s16 frames stay aligned");
+        // SAFETY: closing our own fds.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
 }

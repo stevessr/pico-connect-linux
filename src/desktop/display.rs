@@ -333,8 +333,12 @@ pub fn pico_hmd_connector_needs_enable() -> bool {
 /// dual-mode HMD connector through `wp_drm_lease_v1` while it is disabled, and the HMD only
 /// accepts a DP-VR session once the driver drives it with the 5176x2804 DP-VR timing (the
 /// official service does the same via `ApplyLocalDpModeToDirectMode`). Enabling returns the
-/// connector to DP desktop mode. Returns the output names that actually changed.
-pub fn set_pico_hmd_outputs_enabled(enable: bool) -> Result<Vec<String>> {
+/// connector to DP desktop mode. `cancel` is checked right before switching (the JSON query can
+/// take a while), and nothing changes if it returns true. Returns the output names that changed.
+pub fn set_pico_hmd_outputs_enabled(
+    enable: bool,
+    cancel: impl Fn() -> bool,
+) -> Result<Vec<String>> {
     let out = Command::new("kscreen-doctor")
         .arg("-j")
         .output()
@@ -370,8 +374,8 @@ pub fn set_pico_hmd_outputs_enabled(enable: bool) -> Result<Vec<String>> {
         args.push(format!("output.{name}.{action}"));
         changed.push(name.to_string());
     }
-    if args.is_empty() {
-        return Ok(changed);
+    if args.is_empty() || cancel() {
+        return Ok(Vec::new());
     }
     let res = Command::new("kscreen-doctor")
         .args(&args)

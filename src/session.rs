@@ -179,11 +179,24 @@ pub struct ServerConfig {
     pub audio_keep_pc_mic: bool,
 }
 
-/// Build the default advertised PC device name using the system hostname (e.g. `my-pc (Linux)`).
-/// True while a DP-VR session owns the PICO DP output (KDE must keep it disabled for the lease).
-/// The runtime's DP-desktop keeper only re-enables the output in KDE while this is false.
-pub static DPVR_OUTPUT_HELD: AtomicBool = AtomicBool::new(false);
+/// Session id of the DP-VR session that owns the PICO DP output (0 = none). KDE must keep the
+/// output disabled while it is owned so the SteamVR driver can lease it, and the runtime's
+/// DP-desktop keeper only re-enables it while nobody owns it. Ownership is per session so that
+/// an old session finishing its cleanup cannot hand the output back to KDE under the lease of
+/// the session that replaced it.
+static DPVR_OUTPUT_OWNER: AtomicU64 = AtomicU64::new(0);
 
+/// True while a DP-VR session owns the PICO DP output.
+pub fn dpvr_output_held() -> bool {
+    DPVR_OUTPUT_OWNER.load(Ordering::Acquire) != 0
+}
+
+/// Give up the PICO DP output if `session_id` owns it.
+fn release_dpvr_output_owner(session_id: u64) {
+    let _ = DPVR_OUTPUT_OWNER.compare_exchange(session_id, 0, Ordering::AcqRel, Ordering::Acquire);
+}
+
+/// Build the default advertised PC device name using the system hostname (e.g. `my-pc (Linux)`).
 pub fn default_device_name() -> String {
     #[cfg(unix)]
     let host = {
@@ -1046,7 +1059,7 @@ impl PeerSession {
         // brings it back a few seconds after it is told `dpMode`, at which point KWin re-enables
         // DP-1 as a desktop monitor. Keep watching for a while and take it away from KDE as soon
         // as it (re)appears, so the driver can lease it.
-        DPVR_OUTPUT_HELD.store(true, Ordering::Relaxed);
+        DPVR_OUTPUT_OWNER.store(self.session_id, Ordering::Release);
         self.dp_watch_stop.store(true, Ordering::Relaxed);
         let stop = Arc::new(AtomicBool::new(false));
         self.dp_watch_stop = Arc::clone(&stop);
@@ -1055,7 +1068,9 @@ impl PeerSession {
         tokio::spawn(async move {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
             while !stop.load(Ordering::Relaxed) && tokio::time::Instant::now() < deadline {
-                match tokio::task::spawn_blocking(|| set_pico_hmd_outputs_enabled(false)).await {
+                match tokio::task::spawn_blocking(|| set_pico_hmd_outputs_enabled(false, || false))
+                    .await
+                {
                     Ok(Ok(changed)) if !changed.is_empty() => {
                         released.store(true, Ordering::Relaxed);
                         info!(outputs = ?changed, "released PICO DP output from KDE desktop for DP-VR lease");
@@ -1079,11 +1094,15 @@ impl PeerSession {
     /// Give the PICO DP connector back to the KDE desktop (DP desktop mode) if this session took it.
     async fn restore_dp_output(&mut self) {
         self.dp_watch_stop.store(true, Ordering::Relaxed);
-        DPVR_OUTPUT_HELD.store(false, Ordering::Relaxed);
+        release_dpvr_output_owner(self.session_id);
         if !self.dp_output_released.swap(false, Ordering::Relaxed) {
             return;
         }
-        match tokio::task::spawn_blocking(|| set_pico_hmd_outputs_enabled(true)).await {
+        // Another session (e.g. the one that replaced this one) may already be using the output
+        // for DP-VR; enabling it in KDE would revoke that session's lease.
+        match tokio::task::spawn_blocking(|| set_pico_hmd_outputs_enabled(true, dpvr_output_held))
+            .await
+        {
             Ok(Ok(changed)) => {
                 info!(outputs = ?changed, "restored PICO DP output to KDE desktop");
             }
@@ -4314,7 +4333,7 @@ impl PeerSession {
 
     fn stop_vr_streaming(&mut self) {
         if self.dpvr_session_param.is_some() {
-            DPVR_OUTPUT_HELD.store(false, Ordering::Relaxed);
+            release_dpvr_output_owner(self.session_id);
         }
         self.dp_watch_stop.store(true, Ordering::Relaxed);
         self.vr_event_channel = None;
