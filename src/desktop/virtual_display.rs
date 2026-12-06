@@ -11,7 +11,7 @@ use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -92,6 +92,9 @@ struct PhysicalPortalState {
     displays: Vec<DisplayInfo>,
 }
 
+/// Default maximum number of virtual displays allowed per session / CLI invocation.
+pub const DEFAULT_MAX_VIRTUAL_DISPLAYS: usize = 3;
+
 #[derive(Clone)]
 pub struct VirtualDisplayManager {
     inner: Arc<Mutex<HashMap<String, ActiveVirtualDisplay>>>,
@@ -100,6 +103,7 @@ pub struct VirtualDisplayManager {
     physical_in_flight: Arc<AtomicBool>,
     physical_notify: Arc<Notify>,
     niri_create_lock: Arc<Mutex<()>>,
+    max_displays: Arc<AtomicUsize>,
     next_id: Arc<AtomicU64>,
 }
 
@@ -112,6 +116,7 @@ impl Default for VirtualDisplayManager {
             physical_in_flight: Arc::new(AtomicBool::new(false)),
             physical_notify: Arc::new(Notify::new()),
             niri_create_lock: Arc::new(Mutex::new(())),
+            max_displays: Arc::new(AtomicUsize::new(DEFAULT_MAX_VIRTUAL_DISPLAYS)),
             next_id: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -155,6 +160,21 @@ impl VirtualDisplayManager {
         Self::default()
     }
 
+    pub fn with_max_displays(max_displays: usize) -> Self {
+        let mgr = Self::default();
+        mgr.set_max_displays(max_displays);
+        mgr
+    }
+
+    pub fn set_max_displays(&self, max_displays: usize) {
+        self.max_displays
+            .store(max_displays.clamp(1, 31), Ordering::Release);
+    }
+
+    pub fn max_displays(&self) -> usize {
+        self.max_displays.load(Ordering::Acquire).clamp(1, 31)
+    }
+
     /// Whether virtual display creation on the current desktop may show a desktop dialog
     /// (ScreenCast portal on KDE/GNOME, or `pkexec` on niri when `vkms` / configfs outputs must be created).
     pub fn needs_dialog_for_virtual() -> bool {
@@ -190,6 +210,13 @@ impl VirtualDisplayManager {
         height: u32,
         fps: u32,
     ) -> Result<(DisplayInfo, Option<u32>)> {
+        let current_count = self.inner.lock().await.len();
+        let max = self.max_displays();
+        anyhow::ensure!(
+            current_count < max,
+            "virtual display limit reached ({current_count}/{max}); raise with --max-virtual-displays"
+        );
+
         let idx = self.next_id.fetch_add(1, Ordering::Relaxed);
         let display_id = (1000 + idx).to_string();
 
@@ -229,34 +256,24 @@ impl VirtualDisplayManager {
         }
     }
 
-    async fn create_niri_virtual_display(
-        &self,
-        display_id: &str,
-        width: u32,
-        height: u32,
-        fps: u32,
-    ) -> Result<(DisplayInfo, Option<u32>)> {
-        let _create_guard = self.niri_create_lock.lock().await;
-        let managed_outputs: Vec<String> = self
-            .targets
-            .read()
-            .map(|t| t.values().map(|v| v.output_name.clone()).collect())
-            .unwrap_or_default();
+    fn ensure_niri_virtual_output_blocking(
+        exclude: &[String],
+        connector_count: usize,
+    ) -> Result<String> {
+        if let Some(name) = super::niri::find_available_virtual_output(exclude) {
+            return Ok(name);
+        }
+        let before_virtuals: Vec<String> = super::niri::list_virtual_outputs()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
 
-        let managed_for_lookup = managed_outputs.clone();
-        let output_name = tokio::task::spawn_blocking(move || -> Result<String> {
-            if let Some(name) = super::niri::find_available_virtual_output(&managed_for_lookup) {
-                return Ok(name);
-            }
-            let before_virtuals: Vec<String> = super::niri::list_virtual_outputs()
-                .into_iter()
-                .map(|(n, _)| n)
-                .collect();
-
-            let need_vkms_setup = !std::path::Path::new("/sys/module/vkms").exists()
-                || !std::path::Path::new("/sys/kernel/config/vkms/pico").exists();
-            if need_vkms_setup {
-                let script = r#"
+        let need_vkms_setup = !std::path::Path::new("/sys/module/vkms").exists()
+            || !std::path::Path::new("/sys/kernel/config/vkms/pico").exists();
+        if need_vkms_setup {
+            let max_idx = connector_count.clamp(1, 31) - 1;
+            let script = format!(
+                r#"
 set -e
 if [ ! -d /sys/module/vkms ]; then
   modprobe vkms create_default_dev=0 2>/dev/null || modprobe vkms
@@ -269,7 +286,8 @@ fi
 if [ -d /sys/kernel/config/vkms ] && [ ! -d /sys/kernel/config/vkms/pico ]; then
   DEV=/sys/kernel/config/vkms/pico
   mkdir -p "$DEV"
-  for i in 0 1 2 3 4; do
+  i=0
+  while [ "$i" -le {max_idx} ]; do
     n=$((i + 1))
     st=1
     for p in /sys/class/drm/card*-Virtual-"$n"/status; do
@@ -287,53 +305,57 @@ if [ -d /sys/kernel/config/vkms ] && [ ! -d /sys/kernel/config/vkms/pico ]; then
     mkdir -p "$DEV/connectors/conn$i"
     echo "$st" > "$DEV/connectors/conn$i/status"
     ln -s "$DEV/encoders/enc$i" "$DEV/connectors/conn$i/possible_encoders/enc$i"
+    i=$((i + 1))
   done
   echo 1 > "$DEV/enabled"
 fi
-"#;
-                let is_root = unsafe { libc::geteuid() } == 0;
-                let status = if is_root {
-                    Command::new("sh").args(["-c", script]).status()
-                } else {
-                    Command::new("pkexec").args(["sh", "-c", script]).status()
-                };
-                if let Ok(st) = status
-                    && st.success()
-                {
-                    let deadline = Instant::now() + Duration::from_secs(3);
-                    while Instant::now() < deadline {
-                        if let Some(chosen) =
-                            super::niri::find_available_virtual_output(&managed_for_lookup)
-                        {
-                            // Niri may auto-enable newly connected Virtual-* outputs; disable any
-                            // extra ones that were not requested so they stay idle until needed.
-                            for (vname, is_enabled) in super::niri::list_virtual_outputs() {
-                                if is_enabled
-                                    && vname != chosen
-                                    && !before_virtuals.contains(&vname)
-                                    && !managed_for_lookup.contains(&vname)
-                                {
-                                    let _ = super::niri::set_virtual_output_enabled(
-                                        &vname, false, 0, 0, 0, None,
-                                    );
-                                }
+"#
+            );
+            let is_root = unsafe { libc::geteuid() } == 0;
+            let status = if is_root {
+                Command::new("sh").args(["-c", &script]).status()
+            } else {
+                Command::new("pkexec").args(["sh", "-c", &script]).status()
+            };
+            if let Ok(st) = status
+                && st.success()
+            {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    if let Some(chosen) = super::niri::find_available_virtual_output(exclude) {
+                        // Niri may auto-enable newly connected Virtual-* outputs; disable any
+                        // extra ones that were not requested so they stay idle until needed.
+                        for (vname, is_enabled) in super::niri::list_virtual_outputs() {
+                            if is_enabled
+                                && vname != chosen
+                                && !before_virtuals.contains(&vname)
+                                && !exclude.contains(&vname)
+                            {
+                                let _ = super::niri::set_virtual_output_enabled(
+                                    &vname, false, 0, 0, 0, None,
+                                );
                             }
-                            return Ok(chosen);
                         }
-                        std::thread::sleep(Duration::from_millis(50));
+                        return Ok(chosen);
                     }
+                    std::thread::sleep(Duration::from_millis(50));
                 }
             }
-            super::niri::find_available_virtual_output(&managed_for_lookup).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no Virtual-* output available in niri; load `vkms` and ensure /sys/kernel/config/vkms is available so niri can provide multiple virtual displays"
-                )
-            })
+        }
+        super::niri::find_available_virtual_output(exclude).ok_or_else(|| {
+            anyhow::anyhow!(
+                "no Virtual-* output available in niri; load `vkms` and ensure /sys/kernel/config/vkms is available so niri can provide multiple virtual displays"
+            )
         })
-        .await
-        .context("niri Virtual output lookup panicked")??;
+    }
 
-        let out_for_pos = output_name.clone();
+    async fn enable_niri_virtual_output_right(
+        output_name: &str,
+        width: u32,
+        height: u32,
+        fps: u32,
+    ) -> Result<f32> {
+        let out_for_pos = output_name.to_string();
         let existing = tokio::task::spawn_blocking(detect_displays)
             .await
             .unwrap_or_default();
@@ -347,7 +369,7 @@ fi
             })
             .fold(0.0_f32, f32::max);
 
-        let out_c = output_name.clone();
+        let out_c = output_name.to_string();
         tokio::task::spawn_blocking(move || {
             let logical_right = super::niri::Layout::query()
                 .map(|l| {
@@ -370,6 +392,249 @@ fi
         })
         .await
         .context("niri Virtual output task panicked")??;
+        Ok(origin_x)
+    }
+
+    /// Create and enable a niri `Virtual-*` display from CLI without tying its lifetime to a session.
+    pub async fn create_niri_virtual_display_standalone(
+        width: u32,
+        height: u32,
+        fps: u32,
+        max_displays: usize,
+    ) -> Result<DisplayInfo> {
+        anyhow::ensure!(
+            super::niri::active(),
+            "CLI virtual display creation is only supported under niri"
+        );
+        let max = max_displays.clamp(1, 31);
+        let virtuals = tokio::task::spawn_blocking(super::niri::list_virtual_outputs)
+            .await
+            .context("listing niri virtual outputs panicked")?;
+        let active_virtuals: Vec<String> = virtuals
+            .into_iter()
+            .filter_map(|(name, enabled)| enabled.then_some(name))
+            .collect();
+        anyhow::ensure!(
+            active_virtuals.len() < max,
+            "virtual display limit reached ({}/{}); raise with --max-virtual-displays",
+            active_virtuals.len(),
+            max
+        );
+
+        let output_name = tokio::task::spawn_blocking(move || {
+            Self::ensure_niri_virtual_output_blocking(&active_virtuals, max.max(5))
+        })
+        .await
+        .context("niri Virtual output lookup panicked")??;
+
+        let origin_x =
+            Self::enable_niri_virtual_output_right(&output_name, width, height, fps).await?;
+
+        Ok(DisplayInfo {
+            display_id: output_name.clone(),
+            display_type: DisplayType::KDisplayTypePicoVirtual as i32,
+            display_name: output_name,
+            refresh_rate_khz: fps.max(60) as i32 * 1000,
+            main_display: false,
+            connected: true,
+            capturable: Some(true),
+            origin_x,
+            origin_y: 0.0,
+            current_resolution: Some(Resolution {
+                width: width as f32,
+                height: height as f32,
+                scale: 1.0,
+            }),
+            resolution_list: super::display::standard_resolutions(width as f32, height as f32),
+            rotation_clockwise_degree: 0,
+        })
+    }
+
+    /// List all niri `Virtual-*` outputs and their active geometry if enabled.
+    pub fn list_niri_virtual_displays()
+    -> Result<Vec<(String, Option<(u32, u32, i32, i32, i32)>)>> {
+        anyhow::ensure!(
+            super::niri::active(),
+            "CLI virtual display listing is only supported under niri"
+        );
+        super::niri::virtual_output_summaries()
+    }
+
+    /// Disable a specific niri `Virtual-*` output, or all enabled `Virtual-*` outputs when `target` is `None`/empty.
+    pub fn disable_niri_virtual_displays(target: Option<&str>) -> Result<Vec<String>> {
+        anyhow::ensure!(
+            super::niri::active(),
+            "CLI virtual display disable is only supported under niri"
+        );
+        let virtuals = super::niri::list_virtual_outputs();
+        let requested = target.map(str::trim).filter(|s| !s.is_empty());
+        let to_disable: Vec<String> = match requested {
+            None => virtuals
+                .into_iter()
+                .filter_map(|(name, enabled)| enabled.then_some(name))
+                .collect(),
+            Some(spec) => {
+                let normalized = if spec.chars().all(|c| c.is_ascii_digit()) {
+                    format!("Virtual-{spec}")
+                } else {
+                    spec.to_string()
+                };
+                let found = virtuals
+                    .into_iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(&normalized))
+                    .map(|(name, _)| name)
+                    .ok_or_else(|| anyhow::anyhow!("unknown niri virtual output: {spec}"))?;
+                vec![found]
+            }
+        };
+
+        for name in &to_disable {
+            super::niri::set_virtual_output_enabled(name, false, 0, 0, 0, None)?;
+        }
+        Ok(to_disable)
+    }
+
+    /// Delete a specific niri `Virtual-*` output (disconnecting its VKMS ConfigFS connector),
+    /// or delete all virtual displays when `target` is `None`/empty (tearing down `/sys/kernel/config/vkms/pico`
+    /// and unloading `vkms` if unused).
+    pub fn delete_niri_virtual_displays(target: Option<&str>) -> Result<Vec<String>> {
+        anyhow::ensure!(
+            super::niri::active(),
+            "CLI virtual display deletion is only supported under niri"
+        );
+        let virtuals = super::niri::list_virtual_outputs();
+        let requested = target.map(str::trim).filter(|s| !s.is_empty());
+
+        let targets_to_delete: Vec<String> = match requested {
+            None => virtuals.iter().map(|(name, _)| name.clone()).collect(),
+            Some(spec) => {
+                let normalized = if spec.chars().all(|c| c.is_ascii_digit()) {
+                    format!("Virtual-{spec}")
+                } else {
+                    spec.to_string()
+                };
+                let found = virtuals
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(&normalized))
+                    .map(|(name, _)| name.clone())
+                    .ok_or_else(|| anyhow::anyhow!("unknown niri virtual output: {spec}"))?;
+                vec![found]
+            }
+        };
+
+        for (name, enabled) in &virtuals {
+            if *enabled && targets_to_delete.contains(name) {
+                let _ = super::niri::set_virtual_output_enabled(name, false, 0, 0, 0, None);
+            }
+        }
+
+        let is_root = unsafe { libc::geteuid() } == 0;
+        let run_priv = |script: &str| -> Result<()> {
+            let status = if is_root {
+                Command::new("sh").args(["-c", script]).status()
+            } else {
+                Command::new("pkexec").args(["sh", "-c", script]).status()
+            }
+            .context("running privileged vkms cleanup")?;
+            anyhow::ensure!(status.success(), "vkms cleanup failed (exit {status})");
+            Ok(())
+        };
+
+        if requested.is_none() {
+            let has_configfs = std::path::Path::new("/sys/kernel/config/vkms/pico").exists();
+            let has_vkms = std::path::Path::new("/sys/module/vkms").exists();
+            if has_configfs || has_vkms {
+                let script = r#"
+set -e
+for DEV in /sys/kernel/config/vkms/*; do
+  [ -d "$DEV" ] || continue
+  if [ -e "$DEV/enabled" ]; then
+    echo 0 > "$DEV/enabled" 2>/dev/null || true
+  fi
+  rm -f "$DEV"/planes/*/possible_crtcs/* "$DEV"/encoders/*/possible_crtcs/* "$DEV"/connectors/*/possible_encoders/* 2>/dev/null || true
+  rmdir "$DEV"/connectors/* "$DEV"/encoders/* "$DEV"/planes/* "$DEV"/crtcs/* "$DEV" 2>/dev/null || true
+done
+modprobe -r vkms 2>/dev/null || true
+"#;
+                run_priv(script)?;
+            }
+            return Ok(targets_to_delete);
+        }
+
+        let target_name = &targets_to_delete[0];
+        let mut conn_idx: Option<usize> = None;
+        if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+            let mut pico_card: Option<String> = None;
+            for entry in entries.flatten() {
+                let fname = entry.file_name().to_string_lossy().to_string();
+                if fname.ends_with(&format!("-{target_name}"))
+                    && let Ok(link) = std::fs::read_link(entry.path())
+                    && link.to_string_lossy().contains("/faux/pico/")
+                {
+                    pico_card = fname.split('-').next().map(str::to_string);
+                    break;
+                }
+            }
+            if let Some(card) = pico_card {
+                let prefix = format!("{card}-Virtual-");
+                let mut nums: Vec<u32> = std::fs::read_dir("/sys/class/drm")
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|e| {
+                        let s = e.file_name().to_string_lossy().to_string();
+                        s.strip_prefix(&prefix)?.parse::<u32>().ok()
+                    })
+                    .collect();
+                nums.sort_unstable();
+                if let Some(target_num) = target_name
+                    .strip_prefix("Virtual-")
+                    .and_then(|s| s.parse::<u32>().ok())
+                {
+                    conn_idx = nums.iter().position(|&n| n == target_num);
+                }
+            }
+        }
+
+        if let Some(idx) = conn_idx {
+            let conn_status = format!("/sys/kernel/config/vkms/pico/connectors/conn{idx}/status");
+            if std::path::Path::new(&conn_status).exists() {
+                let script = format!("echo 2 > '{conn_status}'");
+                run_priv(&script)?;
+                return Ok(targets_to_delete);
+            }
+        }
+
+        anyhow::bail!(
+            "{target_name} belongs to the default vkms device and cannot be removed individually; use `virtual-display disable {target_name}` or `virtual-display delete` to remove all"
+        );
+    }
+
+    async fn create_niri_virtual_display(
+        &self,
+        display_id: &str,
+        width: u32,
+        height: u32,
+        fps: u32,
+    ) -> Result<(DisplayInfo, Option<u32>)> {
+        let _create_guard = self.niri_create_lock.lock().await;
+        let managed_outputs: Vec<String> = self
+            .targets
+            .read()
+            .map(|t| t.values().map(|v| v.output_name.clone()).collect())
+            .unwrap_or_default();
+
+        let connector_count = self.max_displays().max(5);
+        let managed_for_lookup = managed_outputs.clone();
+        let output_name = tokio::task::spawn_blocking(move || {
+            Self::ensure_niri_virtual_output_blocking(&managed_for_lookup, connector_count)
+        })
+        .await
+        .context("niri Virtual output lookup panicked")??;
+
+        let origin_x =
+            Self::enable_niri_virtual_output_right(&output_name, width, height, fps).await?;
 
         let info = DisplayInfo {
             display_id: display_id.to_string(),
@@ -1060,5 +1325,40 @@ fi
             .values()
             .map(|v| (v.info.clone(), v.pipewire_node_id))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn virtual_display_limit_defaults_to_three_and_can_be_raised() {
+        let mgr = VirtualDisplayManager::new();
+        assert_eq!(mgr.max_displays(), 3);
+
+        mgr.set_max_displays(5);
+        assert_eq!(mgr.max_displays(), 5);
+
+        let raised = VirtualDisplayManager::with_max_displays(8);
+        assert_eq!(raised.max_displays(), 8);
+
+        // Pre-fill 3 entries to verify create_virtual_display enforces the configured limit.
+        {
+            let mut inner = mgr.inner.lock().await;
+            for i in 1..=5 {
+                inner.insert(
+                    format!("100{i}"),
+                    ActiveVirtualDisplay {
+                        display_id: format!("100{i}"),
+                        pipewire_node_id: 0,
+                        info: DisplayInfo::default(),
+                        backend: None,
+                    },
+                );
+            }
+        }
+        let err = mgr.create_virtual_display(1920, 1080, 60).await.unwrap_err();
+        assert!(err.to_string().contains("5/5"));
     }
 }

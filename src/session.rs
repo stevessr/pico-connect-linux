@@ -186,6 +186,8 @@ pub struct ServerConfig {
     /// Optional primary display output name (e.g. `eDP-1`, `DP-1`, `HDMI-A-1`).
     /// When `None`, niri and DRM default to the first `eDP*` built-in panel if present.
     pub primary_display: Option<String>,
+    /// Maximum number of virtual displays allowed (default 3).
+    pub max_virtual_displays: usize,
 }
 
 /// Session id of the DP-VR session that owns the PICO DP output (0 = none). KDE must keep the
@@ -301,6 +303,7 @@ impl Default for ServerConfig {
             audio_keep_pc_output: false,
             audio_keep_pc_mic: false,
             primary_display: None,
+            max_virtual_displays: crate::desktop::virtual_display::DEFAULT_MAX_VIRTUAL_DISPLAYS,
         }
     }
 }
@@ -728,6 +731,7 @@ impl PeerSession {
         tracking_cmd_rx: Option<broadcast::Receiver<TrackingControlCmd>>,
         stop_rx: Option<watch::Receiver<bool>>,
     ) -> Self {
+        let max_virtual_displays = cfg.max_virtual_displays;
         let (eff_w, eff_h) = cfg.effective_vr_resolution();
         let vr_w = (eff_w.clamp(320, 8192)) & !1;
         let vr_h = (eff_h.clamp(320, 8192)) & !1;
@@ -746,7 +750,7 @@ impl PeerSession {
             sender,
             vr_hub,
             status,
-            vdisp_mgr: VirtualDisplayManager::new(),
+            vdisp_mgr: VirtualDisplayManager::with_max_displays(max_virtual_displays),
             vdisp_done_tx,
             vdisp_done_rx: Some(vdisp_done_rx),
             haptic_rx,

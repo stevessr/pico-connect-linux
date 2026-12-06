@@ -344,7 +344,7 @@ pub async fn start_server_runtime(
 
     let live_cfg = Arc::new(RwLock::new(cfg.clone()));
 
-    let vdisp_mgr = VirtualDisplayManager::new();
+    let vdisp_mgr = VirtualDisplayManager::with_max_displays(cfg.max_virtual_displays);
 
     // Populate initial display list off the Tokio async worker thread, and pre-warm
     // the Wayland ScreenCast portal in the background so KeepAlive is never blocked

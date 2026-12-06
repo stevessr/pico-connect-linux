@@ -353,6 +353,25 @@ pub(super) fn list_virtual_outputs() -> Vec<(String, bool)> {
         .collect()
 }
 
+/// Describe all `Virtual-*` outputs in niri as `(name, Option<(width, height, refresh_mhz, x, y)>)`.
+pub(super) fn virtual_output_summaries()
+-> Result<Vec<(String, Option<(u32, u32, i32, i32, i32)>)>> {
+    let layout = Layout::query()?;
+    Ok(layout
+        .outputs
+        .iter()
+        .filter(|(name, _)| name.starts_with("Virtual-"))
+        .map(|(name, o)| {
+            let active = o.logical.as_ref().and_then(|l| {
+                let m = o.modes.get(o.current_mode?)?;
+                let (w, h) = l.pixels(m);
+                Some((w, h, m.refresh_rate, l.x, l.y))
+            });
+            (name.clone(), active)
+        })
+        .collect())
+}
+
 /// Find an available `Virtual-*` output in niri (e.g. from `vkms`), preferring inactive ones
 /// first and falling back to an unmanaged enabled `Virtual-*` output.
 pub(super) fn find_available_virtual_output(exclude: &[String]) -> Option<String> {
