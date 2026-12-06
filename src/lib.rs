@@ -2,6 +2,7 @@ pub mod desktop;
 pub mod discovery;
 pub mod media;
 pub mod proto;
+pub mod refresh_rate;
 pub mod rpc;
 pub mod runtime;
 pub mod session;

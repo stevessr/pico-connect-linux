@@ -326,6 +326,13 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             ),
             item(
                 k,
+                s.t("头显刷新率同步", "Headset refresh sync"),
+                switch(k, c.auto_headset_refresh, |s| {
+                    s.cfg.auto_headset_refresh = !s.cfg.auto_headset_refresh
+                }),
+            ),
+            item(
+                k,
                 s.t("码率", "Bitrate"),
                 slider(
                     k,

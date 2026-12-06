@@ -143,6 +143,9 @@ pub struct ServerConfig {
     pub auto_bitrate: bool,
     /// Frame buffering for jitter smoothing (`game.frameBuffer`).
     pub frame_buffer: bool,
+    /// Automatically sync PICO headset refresh rate with the active scene via ADB
+    /// (`pico_window_suite`): 90 Hz for VR / high-refresh screens, 60 Hz for 60 Hz screens.
+    pub auto_headset_refresh: bool,
     /// Show headset performance overlay (`game.performancePanel`).
     pub performance_panel: bool,
     /// Enable PC-to-HMD reverse keyboard/mouse sharing (PCH / 鼠标跨屏联动).
@@ -225,7 +228,7 @@ impl Default for ServerConfig {
             codec: VideoCodecType::KH265,
             encoder_backend: EncoderBackend::Auto,
             capture_source: CaptureSource::Auto,
-            desktop_fps: 60,
+            desktop_fps: crate::refresh_rate::DEFAULT_DESKTOP_FPS,
             desktop_bitrate_kbps: 30_000,
             vr_width: 3840,
             vr_height: 3840,
@@ -240,7 +243,8 @@ impl Default for ServerConfig {
             gamma: 1.0,
             color_mode: "default".to_string(),
             auto_bitrate: false,
-            frame_buffer: true,
+            frame_buffer: false,
+            auto_headset_refresh: false,
             performance_panel: false,
             pch_enabled: true,
             pch_edge_capture: true,
@@ -454,6 +458,7 @@ impl ServerConfig {
             "colorMode": effective_color,
             "gamma": effective_gamma,
             "frameBuffer": self.frame_buffer,
+            "refreshRate": self.effective_vr_fps(),
             "asw": self.asw_enabled && !self.dpvr_mode,
             "superResolution": self.super_resolution,
             "dpMode": self.effective_dp_mode(),
@@ -639,6 +644,7 @@ pub struct PeerSession {
     /// Device name the panel resolution decision was last evaluated for.
     render_size_device: Option<String>,
     vr_driver_fps: u32,
+    refresh_ctl: crate::refresh_rate::HeadsetRefreshController,
     vr_config_dirty: bool,
     /// Dynamic TCP Wi-Fi ABR state for zero-copy NVENC streaming.
     vr_abr_target_per_eye_kbps: u32,
@@ -682,6 +688,7 @@ impl PeerSession {
         let vr_w = (eff_w.clamp(320, 8192)) & !1;
         let vr_h = (eff_h.clamp(320, 8192)) & !1;
         let vr_fps = cfg.effective_vr_fps();
+        let auto_headset_refresh = cfg.auto_headset_refresh;
         let initial_displays = status
             .as_ref()
             .and_then(|s| s.read().ok().map(|g| g.displays.clone()))
@@ -728,6 +735,9 @@ impl PeerSession {
             vr_driver_width: vr_w,
             vr_driver_height: vr_h,
             vr_driver_fps: vr_fps,
+            refresh_ctl: crate::refresh_rate::HeadsetRefreshController::new(
+                auto_headset_refresh,
+            ),
             vr_config_dirty: false,
             vr_abr_target_per_eye_kbps: 0,
             vr_abr_cur_per_eye_kbps: 0,
@@ -1204,6 +1214,7 @@ impl PeerSession {
         self.release_pch_on_disconnect();
         self.stop_desktop_streaming();
         self.stop_vr_streaming();
+        self.refresh_ctl.restore_and_shutdown().await;
         self.stop_audio_streams();
         self.restore_dp_output().await;
         self.vr_hub.set_stream_encoder(0, 0);
@@ -2982,7 +2993,14 @@ impl PeerSession {
                     if req.height > 0 {
                         self.vr_driver_height = (req.height as u32).clamp(320, 8192) & !1;
                     }
-                    if req.frame_rate > 0 {
+                    if self.cfg.auto_headset_refresh {
+                        self.refresh_ctl.set_target(Some(
+                            crate::refresh_rate::headset_hz_for_fps(self.cfg.effective_vr_fps()),
+                        ));
+                    }
+                    if self.cfg.auto_headset_refresh && self.refresh_ctl.is_active() {
+                        self.vr_driver_fps = self.cfg.effective_vr_fps();
+                    } else if req.frame_rate > 0 {
                         self.vr_driver_fps = (req.frame_rate as u32).clamp(30, 144);
                     }
                 }
@@ -3179,7 +3197,23 @@ impl PeerSession {
                             requested = ev.frame_rate,
                             "ignoring ChangeFrameRateEvent in DP-VR mode (pinned to 90Hz)"
                         );
+                    } else if self.cfg.auto_headset_refresh && self.refresh_ctl.is_active() {
+                        self.vr_driver_fps = self.cfg.effective_vr_fps();
+                        self.vr_hub.set_refresh_rate(self.vr_driver_fps as f32);
+                        self.refresh_ctl.set_target(Some(
+                            crate::refresh_rate::headset_hz_for_fps(self.vr_driver_fps),
+                        ));
+                        info!(
+                            requested = ev.frame_rate,
+                            pinned = self.vr_driver_fps,
+                            "keeping VR FPS pinned while auto headset refresh sync is active"
+                        );
                     } else if ev.frame_rate > 0 {
+                        if self.cfg.auto_headset_refresh {
+                            self.refresh_ctl.set_target(Some(
+                                crate::refresh_rate::headset_hz_for_fps(self.cfg.effective_vr_fps()),
+                            ));
+                        }
                         self.vr_driver_fps = (ev.frame_rate as u32).clamp(30, 144);
                         self.vr_hub.set_refresh_rate(self.vr_driver_fps as f32);
                         let _ = write_driver_full_config(
@@ -3676,6 +3710,8 @@ impl PeerSession {
             }
         }
 
+        let total_desktop_displays = self.desktop_video_streams.len() + params.len();
+
         for p in &params {
             let vch = match self.alloc_channel() {
                 Ok(ch) => ch,
@@ -3695,48 +3731,9 @@ impl PeerSession {
                 },
             );
 
-            // Aspect-preserving clamp to <= 4096 (and never upscale above actual PipeWire capture
-            // resolution, which wastes GPU/CPU bandwidth and adds latency with zero detail gain).
-            let (req_w, req_h) = p
-                .resolution
-                .as_ref()
-                .filter(|r| {
-                    r.width.is_finite() && r.height.is_finite() && r.width > 0.0 && r.height > 0.0
-                })
-                .map(|r| (r.width as f64, r.height as f64))
-                .unwrap_or((1920.0, 1080.0));
-            let (width, height) =
-                if let Some((cw, ch)) = self.vdisp_mgr.pipewire_capture_size(&p.display_id).await {
-                    (cw.clamp(320, 4096) & !1, ch.clamp(240, 4096) & !1)
-                } else {
-                    let max_dim = 4096.0_f64;
-                    let downscale = if req_w > max_dim || req_h > max_dim {
-                        (max_dim / req_w).min(max_dim / req_h)
-                    } else {
-                        1.0
-                    };
-                    (
-                        ((req_w * downscale).round().clamp(320.0, max_dim) as u32) & !1,
-                        ((req_h * downscale).round().clamp(240.0, max_dim) as u32) & !1,
-                    )
-                };
-            // `DisplayStreamingParam.frame_rate` may be in millihertz (e.g. 240000, 160006, 60000)
-            let fps = if p.frame_rate > 1000 {
-                ((p.frame_rate as u32 + 500) / 1000).clamp(15, 144)
-            } else if p.frame_rate > 0 {
-                (p.frame_rate as u32).clamp(15, 144)
-            } else {
-                self.cfg.desktop_fps.clamp(15, 144)
-            };
-            // Cap per-display desktop bitrate at 60 Mbps on Wi-Fi and 20 Mbps on USB
-            // (DP+USB-A adapter cables often link at USB 2.0; 60 Mbps saturates the gadget FIFO
-            // and stalls control packets like OperateGameEnvCheckEvent during VR transitions).
-            let max_desktop_kbps = if self.sender.is_usb() { 20_000 } else { 60_000 };
-            let bitrate = if p.bitrate_kbps > 0 {
-                (p.bitrate_kbps as u32).clamp(4_000, max_desktop_kbps)
-            } else {
-                self.cfg.desktop_bitrate_kbps.clamp(4_000, max_desktop_kbps)
-            };
+            let (width, height, fps, bitrate, ap) = self
+                .resolve_desktop_stream_params(p, total_desktop_displays)
+                .await;
 
             let desktop_codec = self.desktop_video_codec();
             if desktop_codec != self.cfg.codec {
@@ -3785,33 +3782,19 @@ impl PeerSession {
             };
             new_video_streams.push((p.display_id.clone(), vs));
 
-            let enc_cfg = VideoEncoderConfig {
-                width,
-                height,
-                fps,
-                bitrate_kbps: bitrate,
-                codec: desktop_codec,
-                backend: self.cfg.encoder_backend,
-                gop: fps,
-                bit_depth_10: false,
-            };
+            let enc_cfg = self.desktop_encoder_config(width, height, fps, bitrate);
             pending_videos.push(PendingDesktopStream {
                 display_id: p.display_id.clone(),
                 stream_id,
                 vch,
-                tx_ch: Arc::new(AtomicU8::new(vch)),
+                // Wait for HMD SetStreamingSessionParamResponse to bind remote_ch (prevents
+                // spraying video onto colliding local channel IDs like 2/6/7 before ACK).
+                tx_ch: Arc::new(AtomicU8::new(0)),
                 kf_tx,
                 enc_cfg,
                 kf_rx,
             });
 
-            let mut ap = p.clone();
-            ap.resolution = Some(Resolution {
-                width: width as f32,
-                height: height as f32,
-                scale: 1.0,
-            });
-            ap.reason = ok_result();
             applied_params.push(ap);
         }
 
@@ -3875,6 +3858,7 @@ impl PeerSession {
         for (_, vs) in &new_video_streams {
             all_video_streams.push(vs.clone());
         }
+        sort_video_streams_by_display(&mut all_video_streams);
 
         let session_param = SessionParam {
             session_id,
@@ -3962,16 +3946,40 @@ impl PeerSession {
             self.activate_pending_audio(pa);
         }
 
+        self.sync_headset_refresh_rate();
         self.app_connected = true;
         self.update_connected_status();
         push_runtime_log(&self.status, "Desktop streaming started");
         Ok(applied_params)
     }
 
+    fn sync_headset_refresh_rate(&mut self) {
+        let desktop_fps: Vec<u32> = self
+            .desktop_video_streams
+            .values()
+            .filter_map(|vs| vs.video_codec_config.as_ref().map(|c| c.fps as u32))
+            .filter(|&fps| fps > 0)
+            .collect();
+        let target = crate::refresh_rate::target_headset_hz(
+            self.active_vr.is_some(),
+            self.vr_driver_fps,
+            &desktop_fps,
+        );
+        if self.refresh_ctl.set_target(target) {
+            match target {
+                Some(hz) => {
+                    push_runtime_log(&self.status, format!("Headset refresh rate -> {hz}Hz"))
+                }
+                None => push_runtime_log(&self.status, "Headset refresh rate restored"),
+            }
+        }
+    }
+
 
     async fn resolve_desktop_stream_params(
         &self,
         p: &DisplayStreamingParam,
+        total_desktop_displays: usize,
     ) -> (u32, u32, u32, u32, DisplayStreamingParam) {
         let display = self.displays.iter().find(|d| d.display_id == p.display_id);
         // Aspect-preserving clamp to <= 4096 (and never upscale above actual PipeWire capture
@@ -4012,13 +4020,19 @@ impl PeerSession {
             )
         };
         let refresh = display.map_or(0, |d| d.refresh_rate_khz);
-        let fps = desktop_stream_fps(refresh, p.frame_rate, self.cfg.desktop_fps);
-        // Cap per-display desktop bitrate at 60 Mbps (headset sends 204800 as max ceiling;
-        // saturating Wi-Fi TCP with 150 Mbps x 2 displays causes queueing latency).
+        let fps_limit = crate::refresh_rate::effective_desktop_fps_limit(
+            self.cfg.desktop_fps,
+            total_desktop_displays,
+        );
+        let fps = desktop_stream_fps(refresh, p.frame_rate, fps_limit);
+        // Cap per-display desktop bitrate at 60 Mbps on Wi-Fi and 20 Mbps on USB
+        // (DP+USB-A adapter cables often link at USB 2.0; 60 Mbps saturates the gadget FIFO
+        // and stalls control packets like OperateGameEnvCheckEvent during VR transitions).
+        let max_desktop_kbps = if self.sender.is_usb() { 20_000 } else { 60_000 };
         let bitrate = if p.bitrate_kbps > 0 {
-            (p.bitrate_kbps as u32).clamp(4_000, 60_000)
+            (p.bitrate_kbps as u32).clamp(4_000, max_desktop_kbps)
         } else {
-            self.cfg.desktop_bitrate_kbps.clamp(4_000, 60_000)
+            self.cfg.desktop_bitrate_kbps.clamp(4_000, max_desktop_kbps)
         };
 
         let mut ap = p.clone();
@@ -4131,8 +4145,10 @@ impl PeerSession {
                 continue;
             };
 
-            let (width, height, fps, bitrate, applied_param) =
-                self.resolve_desktop_stream_params(p).await;
+            let total_desktop_displays = self.desktop_video_streams.len().max(1);
+            let (width, height, fps, bitrate, applied_param) = self
+                .resolve_desktop_stream_params(p, total_desktop_displays)
+                .await;
             let unchanged = cur_w == width as i32
                 && cur_h == height as i32
                 && cur_fps == fps as i32
@@ -4225,6 +4241,7 @@ impl PeerSession {
             }
         }
 
+        self.sync_headset_refresh_rate();
         Ok(applied_by_idx.into_iter().flatten().collect())
     }
 
@@ -4358,6 +4375,7 @@ impl PeerSession {
                 stop_tx,
                 channels: owned_channels,
             });
+            self.sync_headset_refresh_rate();
             self.app_connected = true;
             self.update_connected_status();
             push_runtime_log(
@@ -4651,6 +4669,7 @@ impl PeerSession {
             stop_tx,
             channels: owned_channels,
         });
+        self.sync_headset_refresh_rate();
         self.app_connected = true;
         self.update_connected_status();
         push_runtime_log(
@@ -4809,6 +4828,9 @@ impl PeerSession {
         if stopped_any && self.app_connected {
             self.update_connected_status();
         }
+        if stopped_any {
+            self.sync_headset_refresh_rate();
+        }
     }
 
     fn stop_desktop_streaming(&mut self) {
@@ -4835,6 +4857,7 @@ impl PeerSession {
                 self.update_connected_status();
             }
         }
+        self.sync_headset_refresh_rate();
     }
 
     fn stop_vr_streaming(&mut self) {
@@ -4867,6 +4890,7 @@ impl PeerSession {
                 self.update_connected_status();
             }
         }
+        self.sync_headset_refresh_rate();
         if self.vr_config_dirty {
             self.apply_cfg_to_vr_driver();
         }
@@ -5023,16 +5047,7 @@ mod foveated_warp_tests {
 // Physical output refresh, not the headset's request, sets the cadence.
 // A host ceiling allows trading smoothness for encoder/network headroom.
 fn desktop_stream_fps(refresh_mhz: i32, request: i32, limit: u32) -> u32 {
-    let rate = if refresh_mhz > 0 {
-        (refresh_mhz as u32 + 500) / 1000
-    } else if request > 1000 {
-        (request as u32 + 500) / 1000
-    } else if request > 0 {
-        request as u32
-    } else {
-        60
-    };
-    rate.clamp(15, if limit == 0 { 165 } else { limit.clamp(15, 165) })
+    crate::refresh_rate::desktop_target_fps(refresh_mhz, request, limit)
 }
 
 fn sort_video_streams_by_display(streams: &mut [VideoStream]) {

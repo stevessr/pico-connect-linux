@@ -75,17 +75,25 @@ fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u32, au: Byt
         }
         PackageType::KRaw => au,
         _ => {
+            // 10.6.6 headsets (PICO 4 Ultra) compute `(hmd_uptime_ns - timestamp_ns) / 1e6` at
+            // `0x20..0x28` and check both `0x28..0x30` stats `>= 1`. Never pass PC Unix epoch
+            // (~1.79e18 ns) or 0 stats here, or frames look expired / trigger invalid stats.
+            let (timestamp_ns, stat_encode_start, stat_encode_finish) =
+                if package_type.legacy_dynamic {
+                    (0, 1, 1)
+                } else {
+                    (t_ns, 0, 0)
+                };
             let hdr = PicoDynamicHeader {
                 frame_index,
                 pose: PoseHeader::identity(),
                 gaze_x: 0.5,
                 gaze_y: 0.5,
-                timestamp_ns: t_ns,
-                stat_encode_start: 0,
-                stat_encode_finish: 0,
+                timestamp_ns,
+                stat_encode_start,
+                stat_encode_finish,
                 stat_present_cost: 0,
             };
-            // 10.6.6 headsets (PICO 4 Ultra) read the access unit from byte 48, not 60.
             hdr.serialize_versioned(&au, package_type.legacy_dynamic)
         }
     }
@@ -798,11 +806,10 @@ pub fn spawn_desktop_video_streamer(
                                         None,
                                     );
                                 }
-                                // Only flush when the pipe was drained by this read (short read) on
-                                // non-screencopy pipelines; wf-recorder may write a large IDR in chunks.
-                                flush_pending = effective_capture != CaptureSource::Screencopy
-                                    && n < buf.len()
-                                    && splitter.has_pending();
+                                // Flush when the pipe was drained by this read (short read): `wf-recorder`
+                                // flushes each packet individually (multi-chunk IDRs fill `buf.len()`
+                                // on intermediate reads and arrive <0.2 ms apart, well below `AU_IDLE_FLUSH`).
+                                flush_pending = n < buf.len() && splitter.has_pending();
                                 if flush_pending {
                                     flush_sleep.as_mut().reset(tokio::time::Instant::now() + AU_IDLE_FLUSH);
                                 }
@@ -1517,5 +1524,23 @@ mod direct_screencopy_tests {
             VideoCodecType::KH265,
             false,
         ));
+    }
+
+    #[test]
+    fn desktop_legacy_dynamic_packet_zeros_timestamp_and_sets_min_stats() {
+        let au = [0u8, 0, 0, 1, 0x40, 1];
+        let pkt = package_desktop_au(
+            VideoPacketFormat {
+                kind: PackageType::KDynamic,
+                legacy_dynamic: true,
+            },
+            9,
+            Bytes::copy_from_slice(&au),
+        );
+        assert_eq!(&pkt[0..4], &9u32.to_be_bytes());
+        assert_eq!(&pkt[32..40], &0i64.to_be_bytes());
+        assert_eq!(&pkt[40..44], &1u32.to_be_bytes());
+        assert_eq!(&pkt[44..48], &1u32.to_be_bytes());
+        assert_eq!(&pkt[48..], &au);
     }
 }

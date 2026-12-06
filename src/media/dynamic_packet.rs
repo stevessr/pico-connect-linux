@@ -110,17 +110,20 @@ impl PicoDynamicHeader {
         for &v in &self.pose.position {
             buf.put_f32_le(v);
         }
-        buf.put_f32_le(self.gaze_x);
-        buf.put_f32_le(self.gaze_y);
-        buf.put_i64(self.timestamp_ns);
-        // The legacy header is the 60-byte header truncated right after the timestamp: the
-        // access unit starts at byte 48 and the three statistic fields are absent. The
-        // timestamp must therefore stay at 0x28..0x30. Writing the statistics here instead
-        // put a zero where the headset reads the pose timestamp, so it computed every frame as
-        // expired and dropped it.
         if !legacy {
-            buf.put_u32(self.stat_encode_start);
-            buf.put_u32(self.stat_encode_finish);
+            buf.put_f32_le(self.gaze_x);
+            buf.put_f32_le(self.gaze_y);
+        }
+        buf.put_i64(self.timestamp_ns);
+        // 10.6.6 `libstreaming_server.so` (`PicoDynamicPacket::Parse` at `0x513a58..0x513b24`)
+        // has NO gaze fields: `[0x20..0x28]` is `pose_generated_timestamp_ns` (HMD monotonic ns;
+        // desktop callers must pass `0` rather than PC Unix epoch), `[0x28..0x2c]` and
+        // `[0x2c..0x30]` are two big-endian `u32` stats (`game_render_time_cost` ms and
+        // `encode_time_cost` ms), and the access unit starts at byte 48. Only 60-byte
+        // `KDynamic` includes `gaze_x`/`gaze_y` at `0x20..0x28` plus `stat_present_cost` at `0x38..0x3c`.
+        buf.put_u32(self.stat_encode_start);
+        buf.put_u32(self.stat_encode_finish);
+        if !legacy {
             buf.put_u32(self.stat_present_cost);
         }
         debug_assert_eq!(buf.len(), header_size);
@@ -344,13 +347,15 @@ mod tests {
         };
         let au = [0, 0, 0, 1, 0x40, 1];
         let pkt = header.serialize_versioned(&au, true);
-        // Truncated 60-byte header: the timestamp keeps its 0x28..0x30 offset, gaze is present
-        // and the statistic fields are dropped, so the access unit starts at byte 48.
+        // 10.6.6 48-byte header: no gaze fields; timestamp sits at 0x20..0x28, followed by two
+        // u32 stats at 0x28..0x30, and the access unit starts at byte 48.
         assert_eq!(&pkt[0..4], &7u32.to_be_bytes());
-        assert_eq!(&pkt[32..36], &0.25f32.to_le_bytes());
-        assert_eq!(&pkt[36..40], &0.75f32.to_le_bytes());
-        assert_eq!(&pkt[40..48], &42i64.to_be_bytes());
+        assert_eq!(&pkt[32..40], &42i64.to_be_bytes());
+        assert_eq!(&pkt[40..44], &11u32.to_be_bytes());
+        assert_eq!(&pkt[44..48], &13u32.to_be_bytes());
         assert_eq!(&pkt[48..], &au);
+        assert_eq!(&header.serialize(&au)[32..36], &0.25f32.to_le_bytes());
+        assert_eq!(&header.serialize(&au)[36..40], &0.75f32.to_le_bytes());
         assert_eq!(&header.serialize(&au)[40..48], &42i64.to_be_bytes());
         assert_eq!(&header.serialize(&au)[48..52], &11u32.to_be_bytes());
         assert_eq!(&header.serialize(&au)[60..], &au);

@@ -1425,14 +1425,30 @@ pub fn spawn_vr_stereo_streamer(
                                 }
                                 PackageType::KRaw => Bytes::copy_from_slice(&payload_buf),
                                 _ => {
+                                    let (timestamp_ns, stat_encode_start, stat_encode_finish) =
+                                        if package_type.legacy_dynamic {
+                                            let ts = if hdr.pose_ts_ns > 0 {
+                                                hdr.pose_ts_ns
+                                            } else {
+                                                0
+                                            };
+                                            let enc_cost = hdr
+                                                .encode_finish_ms
+                                                .saturating_sub(hdr.encode_start_ms)
+                                                .clamp(1, 500)
+                                                as u32;
+                                            (ts, 1, enc_cost)
+                                        } else {
+                                            (pose_ts, 0, 0)
+                                        };
                                     let ph = PicoDynamicHeader {
                                         frame_index: hdr.frame_index,
                                         pose,
                                         gaze_x: hdr.gaze[0],
                                         gaze_y: hdr.gaze[1],
-                                        timestamp_ns: pose_ts,
-                                        stat_encode_start: 0,
-                                        stat_encode_finish: 0,
+                                        timestamp_ns,
+                                        stat_encode_start,
+                                        stat_encode_finish,
                                         stat_present_cost: 0,
                                     };
                                     ph.serialize_versioned(&payload_buf, package_type.legacy_dynamic)
@@ -1838,14 +1854,27 @@ fn spawn_eye_encode_and_send(
                         }
                         PackageType::KRaw => au,
                         _ => {
+                            let (timestamp_ns, stat_encode_start, stat_encode_finish) =
+                                if package_type.legacy_dynamic {
+                                    let ts = if meta.pose_ts > 0
+                                        && meta.pose_ts < 1_000_000_000_000_000_000
+                                    {
+                                        meta.pose_ts
+                                    } else {
+                                        0
+                                    };
+                                    (ts, 1, 1)
+                                } else {
+                                    (meta.pose_ts, 0, 0)
+                                };
                             let hdr = PicoDynamicHeader {
                                 frame_index,
                                 pose: meta.pose,
                                 gaze_x: meta.gaze[0],
                                 gaze_y: meta.gaze[1],
-                                timestamp_ns: meta.pose_ts,
-                                stat_encode_start: 0,
-                                stat_encode_finish: 0,
+                                timestamp_ns,
+                                stat_encode_start,
+                                stat_encode_finish,
                                 stat_present_cost: 0,
                             };
                             hdr.serialize_versioned(&au, package_type.legacy_dynamic)

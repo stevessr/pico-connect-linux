@@ -95,8 +95,8 @@ struct Args {
     #[arg(long, value_enum, default_value_t = PackageArg::Auto)]
     package: PackageArg,
 
-    /// Desktop FPS ceiling (0 = follow monitor, up to 165)
-    #[arg(long, default_value_t = 60)]
+    /// Desktop FPS ceiling (0 = follow monitor, up to 165; default 90 to match 90Hz HMD)
+    #[arg(long, default_value_t = pico_connect_linux::refresh_rate::DEFAULT_DESKTOP_FPS)]
     desktop_fps: u32,
 
     /// Desktop target bitrate (kbps)
@@ -151,9 +151,21 @@ struct Args {
     #[arg(long)]
     auto_bitrate: bool,
 
-    /// Disable frame buffering
+    /// Enable frame buffering on headset (off by default to avoid 2-frame latency/jitter)
+    #[arg(long)]
+    frame_buffer: bool,
+
+    /// Disable frame buffering (kept for compatibility; off is already default)
     #[arg(long)]
     no_frame_buffer: bool,
+
+    /// Enable automatic headset display refresh-rate sync via ADB (`pico_window_suite`, opt-in)
+    #[arg(long)]
+    auto_headset_refresh: bool,
+
+    /// Disable automatic headset display refresh-rate sync (kept for compatibility; off is default)
+    #[arg(long)]
+    no_auto_headset_refresh: bool,
 
     /// Show headset performance overlay panel
     #[arg(long)]
@@ -342,7 +354,8 @@ async fn main() -> anyhow::Result<()> {
         },
         color_mode: args.color_mode,
         auto_bitrate: args.auto_bitrate,
-        frame_buffer: !args.no_frame_buffer,
+        frame_buffer: args.frame_buffer && !args.no_frame_buffer,
+        auto_headset_refresh: args.auto_headset_refresh && !args.no_auto_headset_refresh,
         performance_panel: args.performance_panel,
         pch_enabled: !args.no_pch,
         pch_edge_capture: !args.no_edge_capture,

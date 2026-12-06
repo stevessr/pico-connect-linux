@@ -47,6 +47,7 @@ pub struct Settings {
     pub super_resolution: bool,
     pub auto_bitrate: bool,
     pub frame_buffer: bool,
+    pub auto_headset_refresh: bool,
     pub performance_panel: bool,
     pub sharpen_rate: u32,
     pub desktop_sharpen_rate: u32,
@@ -112,6 +113,7 @@ impl Settings {
             super_resolution: c.super_resolution,
             auto_bitrate: c.auto_bitrate,
             frame_buffer: c.frame_buffer,
+            auto_headset_refresh: c.auto_headset_refresh,
             performance_panel: c.performance_panel,
             sharpen_rate: c.sharpen_rate,
             desktop_sharpen_rate: c.desktop_sharpen_rate,
@@ -164,6 +166,7 @@ impl Settings {
         c.super_resolution = self.super_resolution;
         c.auto_bitrate = self.auto_bitrate;
         c.frame_buffer = self.frame_buffer;
+        c.auto_headset_refresh = self.auto_headset_refresh;
         c.performance_panel = self.performance_panel;
         c.sharpen_rate = self.sharpen_rate.min(100);
         c.desktop_sharpen_rate = self.desktop_sharpen_rate.min(100);

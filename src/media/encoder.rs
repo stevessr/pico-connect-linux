@@ -471,7 +471,7 @@ impl AnnexBAuSplitter {
                 let starts_new_au = if is_vcl {
                     b2.map(|x| (x & 0x80) != 0).unwrap_or(true)
                 } else {
-                    matches!(nal_type, 32..=35) // VPS, SPS, PPS, AUD
+                    matches!(nal_type, 32..=35 | 39) // VPS, SPS, PPS, AUD, PREFIX_SEI (keep 40 SUFFIX_SEI attached)
                 };
                 (starts_new_au, is_vcl)
             }
@@ -481,7 +481,7 @@ impl AnnexBAuSplitter {
                 let is_vcl = matches!(nal_type, 1..=5);
                 let first_mb_zero = (b1 & 0x80) != 0;
                 let starts_new_au = match nal_type {
-                    7..=9 => true, // SPS, PPS, AUD
+                    6..=9 => true, // SEI, SPS, PPS, AUD
                     1..=5 => first_mb_zero,
                     _ => false,
                 };
@@ -938,5 +938,69 @@ mod tests {
         assert!(s.push(&orphan_hdr).is_empty());
         assert!(!s.has_pending());
         assert!(s.flush_pending().is_none());
+    }
+
+    #[test]
+    fn splits_hevc_prefix_sei_as_new_au_and_keeps_suffix_sei_attached() {
+        let mut s = AnnexBAuSplitter::new(VideoCodecType::KH265);
+        let mut stream = Vec::new();
+        // Frame 1: PREFIX_SEI (nal_type 39 -> b0 = 0x4E) + IDR slice (nal_type 19 -> 0x26, b2 = 0x80)
+        //          + SUFFIX_SEI (nal_type 40 -> b0 = 0x50)
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x4E, 0x01, 0x01, 0x11]);
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01, 0x80, 0xAA]);
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x50, 0x01, 0x02, 0x22]);
+        // Frame 2: PREFIX_SEI (nal_type 39 -> 0x4E) + P slice (nal_type 1 -> 0x02, b2 = 0x80)
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x4E, 0x01, 0x01, 0x33]);
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x02, 0x01, 0x80, 0xBB]);
+        // Frame 3: PREFIX_SEI (nal_type 39) triggers flush of Frame 2 immediately!
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x4E, 0x01, 0x01, 0x44]);
+
+        let aus = s.push(&stream);
+        assert_eq!(aus.len(), 2);
+        // AU 0 starts with Frame 1 PREFIX_SEI, includes IDR + SUFFIX_SEI, and does NOT include Frame 2 PREFIX_SEI
+        assert_eq!(
+            &aus[0][..],
+            &[
+                0, 0, 0, 1, 0x4E, 0x01, 0x01, 0x11, // Frame 1 PREFIX_SEI
+                0, 0, 0, 1, 0x26, 0x01, 0x80, 0xAA, // Frame 1 IDR
+                0, 0, 0, 1, 0x50, 0x01, 0x02, 0x22, // Frame 1 SUFFIX_SEI
+            ]
+        );
+        // AU 1 starts with Frame 2 PREFIX_SEI + Frame 2 P slice
+        assert_eq!(
+            &aus[1][..],
+            &[
+                0, 0, 0, 1, 0x4E, 0x01, 0x01, 0x33, // Frame 2 PREFIX_SEI
+                0, 0, 0, 1, 0x02, 0x01, 0x80, 0xBB, // Frame 2 P slice
+            ]
+        );
+    }
+
+    #[test]
+    fn splits_h264_sei_as_new_au() {
+        let mut s = AnnexBAuSplitter::new(VideoCodecType::KH264);
+        let mut stream = Vec::new();
+        // Frame 1: SPS (0x67) + PPS (0x68) + SEI (nal_type 6 -> 0x06) + IDR (0x65)
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E]);
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80]);
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x06, 0x05, 0x01]);
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21]);
+        // Frame 2: SEI (0x06) + non-IDR (0x41, first_mb=0 -> 0x9A)
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x06, 0x05, 0x02]);
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9A, 0x01, 0x02]);
+        // Frame 3: SEI (0x06) triggers flush of Frame 2
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x06, 0x05, 0x03]);
+
+        let aus = s.push(&stream);
+        assert_eq!(aus.len(), 2);
+        assert!(aus[0].starts_with(&[0, 0, 0, 1, 0x67]));
+        assert!(!aus[0].ends_with(&[0x06, 0x05, 0x02]));
+        assert_eq!(
+            &aus[1][..],
+            &[
+                0, 0, 0, 1, 0x06, 0x05, 0x02, // Frame 2 SEI
+                0, 0, 0, 1, 0x41, 0x9A, 0x01, 0x02, // Frame 2 slice
+            ]
+        );
     }
 }
