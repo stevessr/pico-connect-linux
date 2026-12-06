@@ -160,6 +160,8 @@ pub struct ServerConfig {
     pub vrcft_output_mode: VrcftOutputMode,
     pub enable_eye_tracking: bool,
     pub enable_hand_tracking: bool,
+    /// Bare-hand input in the SteamVR driver.
+    pub hand_gestures: crate::vr::steamvr_install::HandGestures,
     /// Enable lossless DisplayPort Direct Mode (DP-VR: 5176x2804@90Hz via Vulkan DRM Lease,
     /// zero video channels over USB, 4-row in-frame metadata shader).
     pub dpvr_mode: bool,
@@ -262,6 +264,7 @@ impl Default for ServerConfig {
             vrcft_output_mode: VrcftOutputMode::VrcftStandalone,
             enable_eye_tracking: true,
             enable_hand_tracking: true,
+            hand_gestures: Default::default(),
             dpvr_mode: false,
             dpvr_clarity_mode: 3,
             dpvr_color_mode: "default".to_string(),

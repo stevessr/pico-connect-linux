@@ -80,6 +80,61 @@ pub fn write_driver_full_config(
     Ok(())
 }
 
+/// Bare-hand input switches for `driver_pico_linux.so` (gestures adapted from PICO Enhancements).
+/// The driver re-reads them within a second, so changes apply without restarting SteamVR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct HandGestures {
+    /// One Euro smoothing of the whole hand and its ray.
+    pub smoothing: bool,
+    /// Left palm up + index pinch held for 1 s opens the SteamVR Dashboard.
+    pub dashboard: bool,
+    /// Keep the ray where it was while a pinch click closes.
+    pub click_stabilize: bool,
+    /// A four-finger fist is the grip button.
+    pub fist_grip: bool,
+}
+
+impl Default for HandGestures {
+    fn default() -> Self {
+        HandGestures {
+            smoothing: true,
+            dashboard: true,
+            click_stabilize: true,
+            fist_grip: true,
+        }
+    }
+}
+
+pub fn hand_gestures_path() -> PathBuf {
+    pico_data_dir().join("hand-gestures.txt")
+}
+
+/// Write the hand switches for the driver (atomically, so it never reads half a file).
+pub fn write_hand_gestures(g: &HandGestures) -> Result<()> {
+    let path = hand_gestures_path();
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let body = format!(
+        "smoothing={}\ndashboard={}\nclick_stabilize={}\nfist_grip={}\n",
+        u8::from(g.smoothing),
+        u8::from(g.dashboard),
+        u8::from(g.click_stabilize),
+        u8::from(g.fist_grip),
+    );
+    if fs::read_to_string(&path).is_ok_and(|old| old == body) {
+        return Ok(());
+    }
+    let tmp = path.with_file_name(format!("hand-gestures.{}.tmp", std::process::id()));
+    fs::write(&tmp, body)?;
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 pub fn write_driver_display_config(eye_width: u32, eye_height: u32, fps: u32) -> Result<()> {
     write_driver_full_config(eye_width, eye_height, fps, 0, 0)
 }
@@ -385,6 +440,7 @@ const PICO_HAND_PROFILE_JSON: &str = r#"{
     "/input/pinky_pinch": { "type": "trigger", "value": true, "click": true, "order": 4 },
     "/input/grip": { "type": "trigger", "value": true, "click": true, "order": 5 },
     "/input/index_point": { "type": "trigger", "touch": true, "order": 6 },
+    "/input/system": { "type": "button", "click": true, "order": 7 },
     "/input/skeleton/left": { "type": "skeleton", "side": "left", "skeleton": "/skeleton/hand/left" },
     "/input/skeleton/right": { "type": "skeleton", "side": "right", "skeleton": "/skeleton/hand/right" },
     "/pose/raw": { "type": "pose" },
@@ -410,6 +466,20 @@ const PICO_HAND_VRCOMPOSITOR_BINDINGS_JSON: &str = r#"{
   "alias_info": {},
   "app_key": "openvr.component.vrcompositor",
   "bindings": {
+    "/actions/system": {
+      "sources": [
+        {
+          "inputs": { "click": { "output": "/actions/system/in/ToggleDashboard" } },
+          "mode": "button",
+          "path": "/user/hand/left/input/system"
+        },
+        {
+          "inputs": { "click": { "output": "/actions/system/in/ToggleDashboard" } },
+          "mode": "button",
+          "path": "/user/hand/right/input/system"
+        }
+      ]
+    },
     "/actions/dualanalog": {
       "sources": [
         {
@@ -439,21 +509,9 @@ const PICO_HAND_VRCOMPOSITOR_BINDINGS_JSON: &str = r#"{
           "path": "/user/hand/left/input/trigger"
         },
         {
-          "inputs": { "click": { "output": "/actions/lasermouse/in/LockMousePosition" } },
-          "mode": "button",
-          "parameters": { "click_activate_threshold": "0.15", "click_deactivate_threshold": "0.08", "haptic_amplitude": "0" },
-          "path": "/user/hand/left/input/trigger"
-        },
-        {
           "inputs": { "click": { "output": "/actions/lasermouse/in/LeftClick" } },
           "mode": "button",
           "parameters": { "click_activate_threshold": "0.65", "click_deactivate_threshold": "0.50" },
-          "path": "/user/hand/right/input/trigger"
-        },
-        {
-          "inputs": { "click": { "output": "/actions/lasermouse/in/LockMousePosition" } },
-          "mode": "button",
-          "parameters": { "click_activate_threshold": "0.15", "click_deactivate_threshold": "0.08", "haptic_amplitude": "0" },
           "path": "/user/hand/right/input/trigger"
         },
         {
@@ -549,3 +607,49 @@ const PICO_HAND_REMAPPING_JSON: &str = r#"{
   ]
 }
 "#;
+
+#[cfg(test)]
+mod input_profile_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_input_files_are_valid_json() {
+        for (name, body) in [
+            ("controller profile", PICO_CONTROLLER_PROFILE_JSON),
+            ("hand profile", PICO_HAND_PROFILE_JSON),
+            (
+                "hand compositor bindings",
+                PICO_HAND_VRCOMPOSITOR_BINDINGS_JSON,
+            ),
+            ("hand remapping", PICO_HAND_REMAPPING_JSON),
+        ] {
+            assert!(
+                serde_json::from_str::<serde_json::Value>(body).is_ok(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn hand_system_button_opens_the_dashboard() {
+        let profile: serde_json::Value = serde_json::from_str(PICO_HAND_PROFILE_JSON).unwrap();
+        assert!(profile["input_source"]["/input/system"]["click"].as_bool() == Some(true));
+        let bindings: serde_json::Value =
+            serde_json::from_str(PICO_HAND_VRCOMPOSITOR_BINDINGS_JSON).unwrap();
+        let sources = bindings["bindings"]["/actions/system"]["sources"]
+            .as_array()
+            .unwrap();
+        assert!(sources.iter().any(|s| {
+            s["path"] == "/user/hand/left/input/system"
+                && s["inputs"]["click"]["output"] == "/actions/system/in/ToggleDashboard"
+        }));
+    }
+
+    // A pinch drives the trigger straight to 1.0 and holds it there, so a "lock the mouse while
+    // the trigger is part-pressed" binding would keep the dashboard cursor frozen for the whole
+    // press and nothing could be dragged. The driver's click stabilisation does that job instead.
+    #[test]
+    fn hand_bindings_do_not_lock_the_laser_mouse() {
+        assert!(!PICO_HAND_VRCOMPOSITOR_BINDINGS_JSON.contains("LockMousePosition"));
+    }
+}

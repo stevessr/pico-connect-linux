@@ -14,7 +14,7 @@ use pico_connect_linux::session::{ServerConfig, default_device_name};
 use pico_connect_linux::vr::face_tracking::{FaceTrackingMode, VrcftOutputMode};
 use pico_connect_linux::vr::session::{VrFrameSource, VrTrackingHub};
 use pico_connect_linux::vr::steamvr_install::{
-    inspect_steamvr_status, install_and_register_steamvr, unregister_steamvr,
+    HandGestures, inspect_steamvr_status, install_and_register_steamvr, unregister_steamvr,
     write_driver_full_config,
 };
 
@@ -181,6 +181,15 @@ struct Args {
     /// Disable PICO Hand Tracking passthrough (enabled by default for Space Pro / controller-less mode)
     #[arg(long)]
     no_hand_tracking: bool,
+
+    /// Turn off One Euro smoothing of bare hands and their ray in the SteamVR driver
+    #[arg(long)]
+    no_hand_smoothing: bool,
+
+    /// Turn off the bare-hand gestures in the SteamVR driver (left palm-up pinch for the
+    /// Dashboard, steady pinch clicks, fist as grip); the headset's own pinch values are used
+    #[arg(long)]
+    no_hand_gestures: bool,
 
     /// Enable lossless DisplayPort Direct Mode (DP-VR: 5176x2804@90Hz via Vulkan DRM Lease, no video encoding)
     #[arg(long)]
@@ -357,6 +366,12 @@ async fn main() -> anyhow::Result<()> {
         vrcft_output_mode: VrcftOutputMode::VrcftStandalone,
         enable_eye_tracking: !args.no_eye_tracking,
         enable_hand_tracking: !args.no_hand_tracking,
+        hand_gestures: HandGestures {
+            smoothing: !args.no_hand_smoothing,
+            dashboard: !args.no_hand_gestures,
+            click_stabilize: !args.no_hand_gestures,
+            fist_grip: !args.no_hand_gestures,
+        },
         dpvr_mode: args.dpvr,
         dpvr_clarity_mode: args.dpvr_clarity.clamp(1, 3),
         dpvr_color_mode: "default".to_string(),

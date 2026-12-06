@@ -6,7 +6,7 @@ pico-connect-linux 是 PICO 互联（PICO Connect）PC 端的开源 Linux 实现
 主要基于 **PICO Space Pro** 开发与测试，兼容其他支持 PICO 互联的头显。
 
 - 桌面串流，支持虚拟显示器与键鼠共享（PCH）
-- SteamVR 串流，支持手柄与手势追踪
+- SteamVR 串流，支持手柄与手势追踪；裸手手势（左手掌心朝上捏合打开菜单、捏合点击防偏移、握拳当握把）与 One Euro 手部防抖
 - 面部与眼动追踪，内置 VRCFaceTracking 输出（适用于 VRChat）
 - **DP-VR**：经 DisplayPort 传输无压缩画面，低延迟（PICO Space Pro）
 - 中英双语图形界面与命令行服务端
@@ -21,8 +21,9 @@ pico-connect-linux 是 PICO 互联（PICO Connect）PC 端的开源 Linux 实现
 | **WiFi** | 虚拟显示器 | ✅ 正常 |
 | **WiFi** | 键鼠共享（PCH） | ✅ 正常 |
 | **WiFi** | VR 串流 & 手势追踪 | ✅ 正常 |
+| **WiFi** | SteamVR 手追优化（手势、捏合点击防偏移、防抖；来自 [PICO 手势与串流增强](https://github.com/doxtor6/pico-connect-enhancements)） | ✅ 正常 |
 | **WiFi** | VRCFT 集成协议（面捕 & 眼追） | ✅ 正常 |
-| **WiFi** | 音频：头显扬声器与麦克风（串流时电脑音频仅输出到头显，头显麦克风设为默认输入） | 🧪 待验证 |
+| **WiFi** | 音频：头显扬声器与麦克风（串流时电脑音频仅输出到头显，头显麦克风设为默认输入） | ✅ 正常 |
 | **USB** | USB 模式相关功能 | ⚠️ 不稳定（不推荐使用） |
 | **DP-VR** | DP 传输画面 + WiFi 控制（`5176×2804@90Hz`） | ✅ 正常 |
 
@@ -106,6 +107,19 @@ cargo test
 - 桌面环境相关逻辑通过抽象接口实现（`src/desktop/backend.rs`、`src/desktop/pointer.rs`），
   新增桌面环境支持时实现对应接口即可。
 - 欢迎提交 Issue 与 Pull Request。任何改动不得破坏已有功能与已支持的环境；请尽量补充测试，运行日志使用英文。
+
+## 致谢
+
+- **PICO**：感谢 PICO 的头显与 PICO 互联平台，本项目与之互通。
+- **[PICO 手势与串流增强](https://github.com/doxtor6/pico-connect-enhancements)**（MIT）：SteamVR 驱动中的裸手手势、
+  捏合点击防偏移与 One Euro 手部防抖移植自它的 `hand/` 代码（[`steamvr-driver/hand_gestures.h`](steamvr-driver/hand_gestures.h)）。
+- **[ALVR](https://github.com/alvr-org/ALVR)**：它的 SteamVR 驱动与 Vulkan 采集层为在 Linux 上串流 SteamVR 指明了路，
+  本项目的画面采集与提交时序沿用了它的做法。
+- **[Monado](https://monado.freedesktop.org/)**：感谢它为 Linux 构建开源 XR 生态。
+- **[Wayland](https://wayland.freedesktop.org/)** 以及各协议、门户与合成器的开发者（DRM 租用、ScreenCast 与
+  InputCapture 门户、KDE KWin、wlroots、niri），DP-VR、桌面采集与边缘穿越都建立在它们之上。
+- **Valve** 的 OpenVR 与 SteamVR，以及 **[VRCFaceTracking](https://github.com/benaclejames/VRCFaceTracking)**
+  提供的 VRChat 面捕协议。
 
 ## 开源协议与免责声明
 
