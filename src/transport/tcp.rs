@@ -752,7 +752,8 @@ pub async fn accept_tcp_with_reconnect(
                 info!(
                     peer = %peer_addr,
                     token = format_args!("{tok:#018x}"),
-                    "[reconnect-diag][server] transparently rebound TCP socket to existing session"
+                    "{}",
+                    crate::i18n::tr("[reconnect-diag][server] transparently rebound TCP socket to existing session", "[重连诊断][服务端] 已将 TCP 套接字无感重绑到现有会话")
                 );
                 return Ok(None);
             }
@@ -760,7 +761,8 @@ pub async fn accept_tcp_with_reconnect(
                 warn!(
                     peer = %peer_addr,
                     token = format_args!("{tok:#018x}"),
-                    "[reconnect-diag][server] reconnect burst dropped (rebind queue busy for active session)"
+                    "{}",
+                    crate::i18n::tr("[reconnect-diag][server] reconnect burst dropped (rebind queue busy for active session)", "[重连诊断][服务端] 丢弃突发重连请求（活动会话的重绑队列正忙）")
                 );
                 return Ok(None);
             }
@@ -903,7 +905,8 @@ async fn run_writer_half(
                 if video_queue.take_overflowed() && cooldown_ok {
                     warn!(
                         peer = %peer_addr,
-                        "[ABR] video queue overflowed; requesting keyframe"
+                        "{}",
+                        crate::i18n::tr("[ABR] video queue overflowed; requesting keyframe", "[ABR] 视频队列溢出；正在请求关键帧")
                     );
                     last_purge = Some(Instant::now());
                     bump_resync(&resync_tx);
@@ -918,7 +921,8 @@ async fn run_writer_half(
                             dropped = stale_cnt,
                             bytes = stale_bytes,
                             oldest_age_ms = oldest_ms,
-                            "[ABR] purged stale queued video frames"
+                            "{}",
+                            crate::i18n::tr("[ABR] purged stale queued video frames", "[ABR] 已清理队列中的过期视频帧")
                         );
                         last_purge = Some(Instant::now());
                         bump_resync(&resync_tx);
@@ -939,7 +943,8 @@ async fn run_writer_half(
                                 dropped = cnt,
                                 bytes,
                                 oldest_age_ms = oldest,
-                                "[ABR] TCP_INFO congestion detected; purged queued media & requesting keyframe"
+                                "{}",
+                                crate::i18n::tr("[ABR] TCP_INFO congestion detected; purged queued media & requesting keyframe", "[ABR] 检测到 TCP_INFO 拥塞；已清理排队媒体数据并请求关键帧")
                             );
                             last_purge = Some(Instant::now());
                             bump_resync(&resync_tx);
@@ -960,7 +965,8 @@ async fn run_writer_half(
                                 dropped = extra + 1,
                                 bytes = extra_bytes + q.pkt.payload.len(),
                                 oldest_age_ms = q.enqueued_at.elapsed().as_millis() as u64,
-                                "[ABR] dropped stale video frame(s) & requesting keyframe"
+                                "{}",
+                                crate::i18n::tr("[ABR] dropped stale video frame(s) & requesting keyframe", "[ABR] 已丢弃过期视频帧并请求关键帧")
                             );
                             last_purge = Some(Instant::now());
                             bump_resync(&resync_tx);
@@ -978,7 +984,7 @@ async fn run_writer_half(
 
         frame_buf.clear();
         if let Err(e) = encode_packet(pkt.channel, &pkt.payload, &mut frame_buf) {
-            warn!(peer = %peer_addr, "encode error: {e}");
+            warn!(peer = %peer_addr, err = %e, "{}", crate::i18n::tr("encode error", "编码错误"));
             continue;
         }
         trace!(
@@ -1077,7 +1083,7 @@ async fn run_reader_half(
                         }
                         Ok(None) => break,
                         Err(e) => {
-                            warn!(peer = %peer_addr, "TCP framing error: {e}");
+                            warn!(peer = %peer_addr, err = %e, "{}", crate::i18n::tr("TCP framing error", "TCP 帧解析错误"));
                             return (in_tx, false);
                         }
                     }
@@ -1200,7 +1206,8 @@ fn spawn_tcp_transport_internal(
                 warn!(
                     peer = %addr_sup,
                     streak = fast_fail_streak,
-                    "[reconnect-diag][client] peer immediately rejected PRC1 reconnect repeatedly; closing stale session"
+                    "{}",
+                    crate::i18n::tr("[reconnect-diag][client] peer immediately rejected PRC1 reconnect repeatedly; closing stale session", "[重连诊断][客户端] 对端连续立即拒绝 PRC1 重连；正在关闭失效会话")
                 );
                 break;
             }
@@ -1221,7 +1228,8 @@ fn spawn_tcp_transport_internal(
                 SocketLoopExit::Rebound(new_stream) => {
                     info!(
                         peer = %addr_sup,
-                        "[reconnect-diag][server] switched live session to proactive rebound socket"
+                        "{}",
+                        crate::i18n::tr("[reconnect-diag][server] switched live session to proactive rebound socket", "[重连诊断][服务端] 已将活动会话切换至主动重绑的套接字")
                     );
                     cur_stream = new_stream;
                     bump_resync(&resync_tx);
@@ -1239,7 +1247,8 @@ fn spawn_tcp_transport_internal(
                     warn!(
                         peer = %addr_sup,
                         token = format_args!("{:#018x}", *token),
-                        "[reconnect-diag][server] transient TCP error, waiting up to 5s for PRC1 rebind"
+                        "{}",
+                        crate::i18n::tr("[reconnect-diag][server] transient TCP error, waiting up to 5s for PRC1 rebind", "[重连诊断][服务端] 发生瞬态 TCP 错误，最多等待 5s 进行 PRC1 重绑")
                     );
                     let recovered = tokio::select! {
                         _ = cur_in_tx.closed() => None,
@@ -1251,7 +1260,8 @@ fn spawn_tcp_transport_internal(
                         info!(
                             peer = %addr_sup,
                             token = format_args!("{:#018x}", *token),
-                            "[reconnect-diag][server] transparent TCP recovery succeeded"
+                            "{}",
+                            crate::i18n::tr("[reconnect-diag][server] transparent TCP recovery succeeded", "[重连诊断][服务端] 无感 TCP 恢复成功")
                         );
                         cur_stream = new_stream;
                         bump_resync(&resync_tx);
@@ -1260,7 +1270,8 @@ fn spawn_tcp_transport_internal(
                         warn!(
                             peer = %addr_sup,
                             token = format_args!("{:#018x}", *token),
-                            "[reconnect-diag][server] 5s recovery window expired, closing session"
+                            "{}",
+                            crate::i18n::tr("[reconnect-diag][server] 5s recovery window expired, closing session", "[重连诊断][服务端] 5s 恢复窗口已超时，正在关闭会话")
                         );
                         break;
                     }
@@ -1269,7 +1280,8 @@ fn spawn_tcp_transport_internal(
                     warn!(
                         peer = %addr,
                         token = format_args!("{:#018x}", *token),
-                        "[reconnect-diag][client] transient TCP error, attempting PRC1 reconnect within 5s"
+                        "{}",
+                        crate::i18n::tr("[reconnect-diag][client] transient TCP error, attempting PRC1 reconnect within 5s", "[重连诊断][客户端] 发生瞬态 TCP 错误，正在 5s 内尝试 PRC1 重连")
                     );
                     let deadline = tokio::time::Instant::now() + RECOVERY_WINDOW;
                     let mut reconnected: Option<TcpStream> = None;
@@ -1314,7 +1326,8 @@ fn spawn_tcp_transport_internal(
                         info!(
                             peer = %addr,
                             token = format_args!("{:#018x}", *token),
-                            "[reconnect-diag][client] transparent TCP reconnect succeeded"
+                            "{}",
+                            crate::i18n::tr("[reconnect-diag][client] transparent TCP reconnect succeeded", "[重连诊断][客户端] 无感 TCP 重连成功")
                         );
                         cur_stream = new_stream;
                         bump_resync(&resync_tx);
@@ -1323,7 +1336,8 @@ fn spawn_tcp_transport_internal(
                         warn!(
                             peer = %addr,
                             token = format_args!("{:#018x}", *token),
-                            "[reconnect-diag][client] 5s recovery budget exhausted, closing session"
+                            "{}",
+                            crate::i18n::tr("[reconnect-diag][client] 5s recovery budget exhausted, closing session", "[重连诊断][客户端] 5s 恢复预算已耗尽，正在关闭会话")
                         );
                         break;
                     }

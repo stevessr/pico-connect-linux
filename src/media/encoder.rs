@@ -284,7 +284,7 @@ pub fn spawn_stderr_drain(stderr: tokio::process::ChildStderr, label: &'static s
                 || lower.contains("invalid "))
                 && !lower.contains("changing video frame properties on the fly");
             if is_err {
-                warn!(source = label, "subprocess stderr: {trimmed}");
+                warn!(source = label, stderr = %trimmed, "{}", crate::i18n::tr("subprocess stderr", "子进程标准错误输出"));
             } else {
                 tracing::debug!(source = label, "subprocess stderr: {trimmed}");
             }
@@ -709,7 +709,8 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
                 } else {
                     8
                 },
-                "spawning raw-frame FFmpeg encoder"
+                "{}",
+                crate::i18n::tr("spawning raw-frame FFmpeg encoder", "正在启动原始帧 FFmpeg 编码器")
             );
 
             let mut child = match Command::new("ffmpeg")
@@ -723,7 +724,12 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
                 Ok(c) => c,
                 Err(e) => {
                     warn!(
-                        "failed to spawn ffmpeg ({e}); run inside `nix develop` or install ffmpeg"
+                        err = %e,
+                        "{}",
+                        crate::i18n::tr(
+                            "failed to spawn ffmpeg; run inside `nix develop` or install ffmpeg",
+                            "启动 ffmpeg 失败；请在 `nix develop` 中运行或安装 ffmpeg",
+                        )
                     );
                     return;
                 }
@@ -831,7 +837,11 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
             {
                 warn!(
                     failed_encoder = enc_name,
-                    "hardware encoder exited with 0 frames; falling back to Software encoder"
+                    "{}",
+                    crate::i18n::tr(
+                        "hardware encoder exited with 0 frames; falling back to Software encoder",
+                        "硬件编码器未输出任何帧即退出；回退到软件编码器",
+                    )
                 );
                 active_backend = EncoderBackend::Software;
                 continue;

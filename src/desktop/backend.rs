@@ -68,7 +68,7 @@ impl DesktopBackend for Niri {
         match niri::Layout::query() {
             Ok(layout) => Some(layout.displays()),
             Err(e) => {
-                tracing::warn!("niri display detection failed: {e:#}; falling back to DRM");
+                tracing::warn!(err = %format!("{e:#}"), "{}", crate::i18n::tr("niri display detection failed; falling back to DRM", "niri 显示器检测失败；回退到 DRM"));
                 None
             }
         }
@@ -152,7 +152,8 @@ pub fn chain() -> &'static [&'static dyn DesktopBackend] {
         };
         tracing::info!(
             backends = ?chain.iter().map(|b| b.name()).collect::<Vec<_>>(),
-            "desktop backends"
+            "{}",
+            crate::i18n::tr("desktop backends", "桌面后端")
         );
         chain
     })

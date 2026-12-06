@@ -216,7 +216,7 @@ impl Settings {
         match serde_json::from_slice(&bytes) {
             Ok(s) => Some(s),
             Err(e) => {
-                tracing::warn!("ignoring unreadable GUI settings: {e}");
+                tracing::warn!(err = %e, "{}", pico_connect_linux::i18n::tr("ignoring unreadable GUI settings", "忽略无法读取的 GUI 设置"));
                 None
             }
         }
@@ -229,7 +229,7 @@ impl Settings {
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|_| std::fs::write(&p, serde_json::to_vec_pretty(self).unwrap_or_default()));
         if let Err(e) = res {
-            tracing::warn!(path = %p.display(), "failed to save GUI settings: {e}");
+            tracing::warn!(path = %p.display(), err = %e, "{}", pico_connect_linux::i18n::tr("failed to save GUI settings", "保存 GUI 设置失败"));
         }
     }
 }

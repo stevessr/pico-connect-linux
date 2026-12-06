@@ -111,7 +111,7 @@ pub fn spawn_usb_watcher(
                                     stop_rx.clone(),
                                 ) {
                                     Ok((sender, rx)) => {
-                                        info!(device = %label, "opened PICO USB bulk transport");
+                                        info!(device = %label, "{}", crate::i18n::tr("opened PICO USB bulk transport", "已打开 PICO USB 批量传输"));
                                         if new_conn_tx.send((sender, rx)).await.is_err() {
                                             return;
                                         }
@@ -197,7 +197,8 @@ fn open_pico_usb_bulk(
         rx_buf_size,
         ep_out = format_args!("0x{:02x}", ep_out),
         ep_out_mps,
-        "claimed PICO USB CSP interface"
+        "{}",
+        crate::i18n::tr("claimed PICO USB CSP interface", "已认领 PICO USB CSP 接口")
     );
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<TransportPacket>(256);
     let (video_tx, mut video_rx) = mpsc::channel::<TransportPacket>(2);
@@ -236,7 +237,7 @@ fn open_pico_usb_bulk(
 
             frame_buf.clear();
             if let Err(e) = encode_packet(pkt.channel, &pkt.payload, &mut frame_buf) {
-                warn!(device = %label_out, "USB encode error: {e}");
+                warn!(device = %label_out, err = %e, "{}", crate::i18n::tr("USB encode error", "USB 编码错误"));
                 continue;
             }
             // Chunk large frames (e.g. 200-400 KB IDR video frames) into 16 KiB USB bulk URBs
@@ -263,7 +264,8 @@ fn open_pico_usb_bulk(
                                 device = %label_out,
                                 ch = pkt.channel,
                                 bytes = frame_buf.len(),
-                                "USB bulk OUT chunk timed out (10s)"
+                                "{}",
+                                crate::i18n::tr("USB bulk OUT chunk timed out (10s)", "USB bulk OUT 分块发送超时 (10s)")
                             );
                             failed = true;
                             break None;
@@ -280,7 +282,7 @@ fn open_pico_usb_bulk(
                     }
                     if let Err(e) = c.status {
                         if matches!(e, TransferError::Stall) {
-                            warn!(device = %label_out, ch = pkt.channel, "USB bulk OUT stalled, clearing halt");
+                            warn!(device = %label_out, ch = pkt.channel, "{}", crate::i18n::tr("USB bulk OUT stalled, clearing halt", "USB bulk OUT 停滞，正在清除 halt 状态"));
                             let _ = out_queue.clear_halt();
                         } else {
                             debug!(device = %label_out, ch = pkt.channel, "USB bulk OUT stopped: {e}");
@@ -304,7 +306,8 @@ fn open_pico_usb_bulk(
                         tx_pkts,
                         tx_bytes,
                         max_chunk_ms,
-                        "USB bulk OUT slow chunk"
+                        "{}",
+                        crate::i18n::tr("USB bulk OUT slow chunk", "USB bulk OUT 分块发送过慢")
                     );
                 } else {
                     debug!(
@@ -417,7 +420,8 @@ fn open_pico_usb_bulk(
                             dec_hdr = ?dec_hdr,
                             stall_ms,
                             pending = in_queue.pending(),
-                            "USB bulk IN stall or large decoder backlog"
+                            "{}",
+                            crate::i18n::tr("USB bulk IN stall or large decoder backlog", "USB bulk IN 停滞或解码器积压过多")
                         );
                     } else if rx_urbs > 0 || dec_buf > 0 {
                         debug!(
@@ -456,11 +460,12 @@ fn open_pico_usb_bulk(
                             warn!(
                                 device = %label_in,
                                 stall_ms = last_rx.elapsed().as_millis() as u64,
-                                "USB bulk IN still dead after endpoint resets; resetting the USB device (re-enumeration)"
+                                "{}",
+                                crate::i18n::tr("USB bulk IN still dead after endpoint resets; resetting the USB device (re-enumeration)", "端点重置后 USB bulk IN 仍无响应；正在重置 USB 设备（重新枚举）")
                             );
                             in_queue.cancel_all();
                             if let Err(e) = device_for_reset.reset() {
-                                warn!(device = %label_in, "USB device reset failed: {e}");
+                                warn!(device = %label_in, err = %e, "{}", crate::i18n::tr("USB device reset failed", "USB 设备重置失败"));
                             }
                             break;
                         }
@@ -474,7 +479,8 @@ fn open_pico_usb_bulk(
                             active,
                             fast_resets,
                             total_rx_urbs,
-                            "USB bulk IN silent; resetting IN endpoint"
+                            "{}",
+                            crate::i18n::tr("USB bulk IN silent; resetting IN endpoint", "USB bulk IN 无数据；正在重置 IN 端点")
                         );
                         in_queue.cancel_all();
                         let drain_deadline = tokio::time::sleep(Duration::from_millis(300));
@@ -492,7 +498,7 @@ fn open_pico_usb_bulk(
                             }
                         }
                         if let Err(e) = in_queue.clear_halt() {
-                            warn!(device = %label_in, "USB bulk IN fast clear_halt failed: {e}");
+                            warn!(device = %label_in, err = %e, "{}", crate::i18n::tr("USB bulk IN fast clear_halt failed", "USB bulk IN 快速 clear_halt 失败"));
                             break;
                         }
                         for _ in 0..USB_IN_CONCURRENT {
@@ -548,7 +554,9 @@ fn open_pico_usb_bulk(
                                             device = %label_in,
                                             dec_buf = dec.buffered_len(),
                                             head_hex = %preview.join(" "),
-                                            "USB framing error: {e}; re-aligning stream"
+                                            err = %e,
+                                            "{}",
+                                            crate::i18n::tr("USB framing error; re-aligning stream", "USB 帧解析错误；正在重新对齐数据流")
                                         );
                                         dec.begin_resync();
                                         break;
@@ -560,7 +568,7 @@ fn open_pico_usb_bulk(
                             }
                         }
                         Err(TransferError::Stall) => {
-                            warn!(device = %label_in, "USB bulk IN stalled, clearing halt and re-priming queue");
+                            warn!(device = %label_in, "{}", crate::i18n::tr("USB bulk IN stalled, clearing halt and re-priming queue", "USB bulk IN 停滞，正在清除 halt 并重新填充接收队列"));
                             in_queue.cancel_all();
                             while in_queue.pending() > 0 {
                                 let c = in_queue.next_complete().await;
@@ -569,7 +577,7 @@ fn open_pico_usb_bulk(
                                 }
                             }
                             if let Err(e) = in_queue.clear_halt() {
-                                warn!(device = %label_in, "USB bulk IN clear_halt failed: {e}");
+                                warn!(device = %label_in, err = %e, "{}", crate::i18n::tr("USB bulk IN clear_halt failed", "USB bulk IN clear_halt 失败"));
                                 break;
                             }
                             for _ in 0..USB_IN_CONCURRENT {

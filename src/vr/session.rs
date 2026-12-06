@@ -829,7 +829,8 @@ impl VrTrackingHub {
                 rot = ?rot,
                 backup = ?backup,
                 flags,
-                "HMD moving DevicePose sample"
+                "{}",
+                crate::i18n::tr("HMD moving DevicePose sample", "头显移动 DevicePose 采样")
             );
         }
         self.bridge_notify.notify_one();
@@ -901,7 +902,8 @@ impl VrTrackingHub {
                 left_rot = ?lp.orientation,
                 right_pos = ?rp.position,
                 right_rot = ?rp.orientation,
-                "HMD ViewLocationsEvent (EyeToHead) updated"
+                "{}",
+                crate::i18n::tr("HMD ViewLocationsEvent (EyeToHead) updated", "头显 ViewLocationsEvent (EyeToHead) 已更新")
             );
             self.bridge_notify.notify_one();
             self.broadcast_ipc();
@@ -988,14 +990,14 @@ impl VrTrackingHub {
                 _ => {}
             }
         }
-        info!(left = ?st.left_fov, right = ?st.right_fov, "HMD FOV updated");
+        info!(left = ?st.left_fov, right = ?st.right_fov, "{}", crate::i18n::tr("HMD FOV updated", "头显 FOV 已更新"));
         drop(st);
         self.bridge_notify.notify_one();
     }
 
     pub fn on_ipd_changed(&self, ev: &IpdChangedEvent) {
         self.state.write().unwrap().ipd = ev.ipd;
-        info!(ipd_mm = ev.ipd * 1000.0, "HMD IPD updated");
+        info!(ipd_mm = ev.ipd * 1000.0, "{}", crate::i18n::tr("HMD IPD updated", "头显瞳距 IPD 已更新"));
         self.bridge_notify.notify_one();
     }
 
@@ -1024,7 +1026,8 @@ impl VrTrackingHub {
                     blink_l = st.face.weight(28),
                     blink_r = st.face.weight(38),
                     tongue_out = st.face.weight(51),
-                    "first HMD FacialSimulationDataEvent active"
+                    "{}",
+                    crate::i18n::tr("first HMD FacialSimulationDataEvent active", "首帧头显面部追踪 FacialSimulationDataEvent 已激活")
                 );
             }
         }
@@ -1045,7 +1048,8 @@ impl VrTrackingHub {
                     right_dir = ?st.eye.right_gaze_dir,
                     left_gaze = ?st.eye.left_gaze_2d,
                     right_gaze = ?st.eye.right_gaze_2d,
-                    "first HMD EyeTrackingDataEvent active"
+                    "{}",
+                    crate::i18n::tr("first HMD EyeTrackingDataEvent active", "首帧头显眼动追踪 EyeTrackingDataEvent 已激活")
                 );
             }
         }
@@ -1079,7 +1083,8 @@ impl VrTrackingHub {
                     right_wrist = ?st.right_hand.joints[1].pos,
                     right_aim_pos = ?st.right_hand.aim_pos,
                     right_ctrl_active = st.right_controller_pose.active,
-                    "first HMD HandJointLocationsEvent active"
+                    "{}",
+                    crate::i18n::tr("first HMD HandJointLocationsEvent active", "首帧头显手势追踪 HandJointLocationsEvent 已激活")
                 );
             }
         }
@@ -1128,14 +1133,14 @@ impl VrTrackingHub {
             let listener = match UnixListener::bind(&sock_path) {
                 Ok(l) => l,
                 Err(e) => {
-                    warn!(path = %sock_path.display(), "failed to bind VR JSON IPC socket: {e}");
+                    warn!(path = %sock_path.display(), err = %e, "{}", crate::i18n::tr("failed to bind VR JSON IPC socket", "绑定 VR JSON IPC 套接字失败"));
                     return;
                 }
             };
             let bound_id = std::fs::metadata(&sock_path)
                 .ok()
                 .map(|m| (m.dev(), m.ino()));
-            info!(path = %sock_path.display(), "VR 6DoF + Face/Eye tracking JSON IPC listening");
+            info!(path = %sock_path.display(), "{}", crate::i18n::tr("VR 6DoF + Face/Eye tracking JSON IPC listening", "VR 6DoF + 面部/眼动追踪 JSON IPC 正在监听"));
             loop {
                 tokio::select! {
                     res = stop_rx.changed() => {
@@ -1281,14 +1286,14 @@ pub fn spawn_vr_stereo_streamer(
             let listener = match UnixListener::bind(&sock_path) {
                 Ok(l) => l,
                 Err(e) => {
-                    warn!(path = %sock_path.display(), "failed to bind vr-encoded.sock ({e}); will use SHM fallback");
+                    warn!(path = %sock_path.display(), err = %e, "{}", crate::i18n::tr("failed to bind vr-encoded.sock; will use SHM fallback", "绑定 vr-encoded.sock 失败；将使用 SHM 回退管线"));
                     return;
                 }
             };
             let bound_id = std::fs::metadata(&sock_path)
                 .ok()
                 .map(|m| (m.dev(), m.ino()));
-            info!(path = %sock_path.display(), "zero-copy VR encoded stream socket listening");
+            info!(path = %sock_path.display(), "{}", crate::i18n::tr("zero-copy VR encoded stream socket listening", "零拷贝 VR 编码流套接字正在监听"));
 
             let mut logged_first_l = false;
             let mut logged_first_r = false;
@@ -1312,7 +1317,7 @@ pub fn spawn_vr_stereo_streamer(
                         let Ok((mut stream, _)) = accept_res else {
                             break;
                         };
-                        info!("driver_pico_linux.so connected to vr-encoded.sock (zero-copy NVENC active!)");
+                        info!("{}", crate::i18n::tr("driver_pico_linux.so connected to vr-encoded.sock (zero-copy NVENC active!)", "driver_pico_linux.so 已连接到 vr-encoded.sock（零拷贝 NVENC 已激活！）"));
                         hub_c.request_vr_keyframe();
                         let mut hdr_buf = [0u8; std::mem::size_of::<EncodedEyePacketHeader>()];
                         let mut payload_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
@@ -1336,7 +1341,7 @@ pub fn spawn_vr_stereo_streamer(
                                 || hdr.payload_len == 0
                                 || hdr.payload_len > 16 * 1024 * 1024
                             {
-                                warn!(magic = format_args!("{:#x}", hdr.magic), len = hdr.payload_len, "invalid vr-encoded.sock header");
+                                warn!(magic = format_args!("{:#x}", hdr.magic), len = hdr.payload_len, "{}", crate::i18n::tr("invalid vr-encoded.sock header", "无效的 vr-encoded.sock 帧头"));
                                 break;
                             }
                             payload_buf.resize(hdr.payload_len as usize, 0);
@@ -1470,7 +1475,8 @@ pub fn spawn_vr_stereo_streamer(
                                         codec = hdr.codec,
                                         bytes = pkt.len(),
                                         idr = (hdr.flags & 1) != 0,
-                                        "first zero-copy NVENC VR eye frame transmitted to HMD"
+                                        "{}",
+                                        crate::i18n::tr("first zero-copy NVENC VR eye frame transmitted to HMD", "已向头显发送首帧零拷贝 NVENC VR 画面")
                                     );
                                 }
                                 if last_stat_at.elapsed() >= Duration::from_secs(5) {
@@ -1479,7 +1485,8 @@ pub fn spawn_vr_stereo_streamer(
                                         direct_nvenc_frames_5s = stat_frames_l,
                                         avg_eye_kb = avg_kb,
                                         res = format_args!("{}x{}", hdr.width, hdr.height),
-                                        "zero-copy NVENC VR stats"
+                                        "{}",
+                                        crate::i18n::tr("zero-copy NVENC VR stats", "零拷贝 NVENC VR 统计")
                                     );
                                     stat_frames_l = 0;
                                     stat_bytes_l = 0;
@@ -1496,7 +1503,8 @@ pub fn spawn_vr_stereo_streamer(
                                     codec = hdr.codec,
                                     bytes = pkt.len(),
                                     idr = (hdr.flags & 1) != 0,
-                                    "first zero-copy NVENC VR eye frame transmitted to HMD"
+                                    "{}",
+                                    crate::i18n::tr("first zero-copy NVENC VR eye frame transmitted to HMD", "已向头显发送首帧零拷贝 NVENC VR 画面")
                                 );
                             }
                             if !sender_c.try_send_video_frame(tx_ch, pkt, is_idr) {
@@ -1541,7 +1549,7 @@ pub fn spawn_vr_stereo_streamer(
             if direct_active.load(Ordering::Acquire) || *stop_rx.borrow() || *fb_stop_rx.borrow() {
                 return;
             }
-            info!("direct NVENC not active after 2.5s -> starting SHM/FFmpeg VR fallback pipeline");
+            info!("{}", crate::i18n::tr("direct NVENC not active after 2.5s -> starting SHM/FFmpeg VR fallback pipeline", "2.5s 后直通 NVENC 仍未激活 -> 启动 SHM/FFmpeg VR 回退管线"));
         }
 
         let (left_raw_tx, left_raw_rx) = mpsc::channel::<(Vec<u8>, FramePoseMeta)>(3);
@@ -1584,7 +1592,7 @@ pub fn spawn_vr_stereo_streamer(
                     match SteamVrShmReader::open_or_create() {
                         Ok(r) => Some(r),
                         Err(e) => {
-                            warn!("failed to open SteamVR SHM frame buffer ({e}); falling back to test scene");
+                            warn!(err = %e, "{}", crate::i18n::tr("failed to open SteamVR SHM frame buffer; falling back to test scene", "打开 SteamVR SHM 帧缓冲失败；回退到测试画面"));
                             None
                         }
                     }
@@ -1614,7 +1622,8 @@ pub fn spawn_vr_stereo_streamer(
                             rot = ?snap.hmd.orientation,
                             eye_active = snap.eye.active,
                             left_gaze = ?snap.eye.left_gaze_2d,
-                            "first live HMD 6DoF pose received during VR streaming"
+                            "{}",
+                            crate::i18n::tr("first live HMD 6DoF pose received during VR streaming", "VR 串流期间已收到首帧头显实时 6DoF 位姿")
                         );
                     }
                     let capture_ns = now_ns();
@@ -1694,7 +1703,8 @@ pub fn spawn_vr_stereo_streamer(
                             shm_frames_5s = stat_shm_frames,
                             hmd_active = snap.hmd.active,
                             hmd_pos = ?snap.hmd.position,
-                            "VR capture stats"
+                            "{}",
+                            crate::i18n::tr("VR capture stats", "VR 采集统计")
                         );
                         stat_shm_frames = 0;
                         last_stat_at = Instant::now();
@@ -1779,7 +1789,8 @@ fn spawn_eye_encode_and_send(
             height = cfg.height,
             fps = cfg.fps,
             bitrate_kbps = cfg.bitrate_kbps,
-            "VR eye encoder pipeline active"
+            "{}",
+            crate::i18n::tr("VR eye encoder pipeline active", "VR 眼图编码管线已启动")
         );
 
         let mut fallback_frame_index: u32 = 1;
@@ -1790,7 +1801,7 @@ fn spawn_eye_encode_and_send(
             tokio::select! {
                 res = stop_rx.changed() => {
                     if res.is_err() || *stop_rx.borrow() {
-                        info!(eye = eye_name, channel = video_channel.load(Ordering::Relaxed), "stopping VR eye video stream");
+                        info!(eye = eye_name, channel = video_channel.load(Ordering::Relaxed), "{}", crate::i18n::tr("stopping VR eye video stream", "正在停止 VR 眼图视频流"));
                         break;
                     }
                 }
@@ -1901,7 +1912,8 @@ fn spawn_eye_encode_and_send(
                             channel = tx_ch,
                             frame_index,
                             bytes = pkt.len(),
-                            "first VR eye video frame transmitted to HMD"
+                            "{}",
+                            crate::i18n::tr("first VR eye video frame transmitted to HMD", "已向头显发送首帧 VR 眼图视频帧")
                         );
                     }
                     sender.try_send_video_frame(tx_ch, pkt, is_kf);

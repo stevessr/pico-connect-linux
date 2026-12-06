@@ -306,7 +306,7 @@ impl Touchscreen {
         }
         push(EV_SYN, SYN_REPORT, 0);
         if let Err(e) = self.file.write_all(encode_report(&self.events)) {
-            warn!("touch report failed: {e}");
+            warn!(err = %e, "{}", crate::i18n::tr("touch report failed", "触摸报告发送失败"));
         }
     }
 }
@@ -708,7 +708,9 @@ impl VirtualInputDevice {
                 .map_err(|e| {
                     warn!(
                         backend = backend.name(),
-                        "Wayland virtual pointer unavailable: {e}"
+                        err = %e,
+                        "{}",
+                        crate::i18n::tr("Wayland virtual pointer unavailable", "Wayland 虚拟指针不可用")
                     )
                 })
                 .ok()
@@ -716,13 +718,14 @@ impl VirtualInputDevice {
             None
         };
         let file = Self::create_uinput(native.is_none())
-            .map_err(|e| warn!("uinput unavailable: {e}"))
+            .map_err(|e| warn!(err = %e, "{}", crate::i18n::tr("uinput unavailable", "uinput 不可用")))
             .ok();
         let pointer: Box<dyn PointerBackend> = match native {
             Some(p) => {
                 info!(
                     backend = backend.name(),
-                    "desktop mouse uses the Wayland virtual pointer"
+                    "{}",
+                    crate::i18n::tr("desktop mouse uses the Wayland virtual pointer", "桌面鼠标使用 Wayland 虚拟指针")
                 );
                 Box::new(p)
             }
@@ -734,7 +737,11 @@ impl VirtualInputDevice {
         if want_touch && !native_pointer {
             warn!(
                 backend = backend.name(),
-                "native touch is only supported on compositor-native backends (niri); using mouse pointer"
+                "{}",
+                crate::i18n::tr(
+                    "native touch is only supported on compositor-native backends (niri); using mouse pointer",
+                    "原生触摸仅支持合成器原生后端 (niri)；改用鼠标指针",
+                )
             );
         }
         Self {
@@ -752,7 +759,7 @@ impl VirtualInputDevice {
             touch: (native_pointer && want_touch)
                 .then(|| {
                     Touchscreen::open()
-                        .map_err(|e| warn!("native touch unavailable: {e}"))
+                        .map_err(|e| warn!(err = %e, "{}", crate::i18n::tr("native touch unavailable", "原生触摸不可用")))
                         .ok()
                 })
                 .flatten(),
@@ -799,11 +806,16 @@ impl VirtualInputDevice {
                         Some((output, transform)) => info!(
                             output = %output,
                             transform = %transform,
-                            "native touch enabled for niri output"
+                            "{}",
+                            crate::i18n::tr("native touch enabled for niri output", "已为 niri 输出启用原生触摸")
                         ),
                         None if !displays.is_empty() => warn!(
                             configured = ?self.touch_config.output.as_deref().or(env_touch.as_deref()),
-                            "native touch enabled, but target niri output is unavailable; falling back to mouse pointer"
+                            "{}",
+                            crate::i18n::tr(
+                                "native touch enabled, but target niri output is unavailable; falling back to mouse pointer",
+                                "已启用原生触摸，但目标 niri 输出不可用；回退到鼠标指针",
+                            )
                         ),
                         None => {}
                     }

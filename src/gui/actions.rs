@@ -378,14 +378,18 @@ impl Gui {
                     Ok((info, node)) => {
                         g.displays.push(info.clone());
                         g.displays_revision = g.displays_revision.wrapping_add(1);
-                        g.push_log(format!(
+                        g.push_log(pico_connect_linux::tr_fmt!(
                             "Created virtual display {} (PipeWire node={node:?})",
+                            "已创建虚拟显示器 {} (PipeWire 节点={node:?})",
                             info.display_name
                         ));
                         let _ = cmd_tx
                             .send(TrackingControlCmd::UpdateDisplayLayout(g.displays.clone()));
                     }
-                    Err(e) => g.push_log(format!("Failed to create virtual display: {e}")),
+                    Err(e) => g.push_log(pico_connect_linux::tr_fmt!(
+                        "Failed to create virtual display: {e}",
+                        "创建虚拟显示器失败: {e}"
+                    )),
                 }
             }
         });
@@ -405,7 +409,10 @@ impl Gui {
             if let Ok(mut g) = status.write() {
                 g.displays.retain(|d| d.display_id != id);
                 g.displays_revision = g.displays_revision.wrapping_add(1);
-                g.push_log(format!("Closed virtual display {id}"));
+                g.push_log(pico_connect_linux::tr_fmt!(
+                    "Closed virtual display {id}",
+                    "已关闭虚拟显示器 {id}"
+                ));
                 let _ = cmd_tx.send(TrackingControlCmd::UpdateDisplayLayout(g.displays.clone()));
             }
         });

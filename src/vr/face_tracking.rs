@@ -1562,7 +1562,7 @@ async fn refresh_vrchat_oscquery(
             let target = SocketAddr::new(osc_ip, osc_port as u16);
             let mut d = discovery.write().unwrap();
             if d.vrchat_osc_target != Some(target) {
-                info!(vrchat_osc = %target, oscquery = %http_addr, "discovered VRChat OSC endpoint via OSCQuery");
+                info!(vrchat_osc = %target, oscquery = %http_addr, "{}", crate::i18n::tr("discovered VRChat OSC endpoint via OSCQuery", "已通过 OSCQuery 发现 VRChat OSC 端点"));
                 d.vrchat_osc_target = Some(target);
             }
         }
@@ -1588,7 +1588,11 @@ async fn refresh_vrchat_oscquery(
                 status_bools = map.status_bools.len(),
                 native_eye_gaze = !map.has_v2_eye_gaze,
                 native_eye_lid = !map.has_v2_eye_lid,
-                "VRCFT OSCQuery synced live VRChat avatar parameters"
+                "{}",
+                crate::i18n::tr(
+                    "VRCFT OSCQuery synced live VRChat avatar parameters",
+                    "VRCFT OSCQuery 已同步实时 VRChat 模型参数",
+                )
             );
             discovery.write().unwrap().avatar_params = Some(map);
         }
@@ -1765,7 +1769,11 @@ pub fn spawn_vrcft_oscquery_service(
         info!(
             http_port,
             osc_port = osc_rx_port,
-            "built-in VRCFT v5 OSCQuery HTTP/mDNS service active (server + VRChat client discovery)"
+            "{}",
+            crate::i18n::tr(
+                "built-in VRCFT v5 OSCQuery HTTP/mDNS service active (server + VRChat client discovery)",
+                "内置 VRCFT v5 OSCQuery HTTP/mDNS 服务已启动（服务端 + VRChat 客户端发现）",
+            )
         );
 
         let host_info = serde_json::json!({
@@ -1831,7 +1839,7 @@ pub fn spawn_vrcft_oscquery_service(
                 }
                 accept_res = listener.accept() => {
                     let Ok((mut stream, _)) = accept_res else {
-                        warn!("OSCQuery accept ended");
+                        warn!("{}", crate::i18n::tr("OSCQuery accept ended", "OSCQuery 连接接收已结束"));
                         break;
                     };
                     let hi = host_info.clone();

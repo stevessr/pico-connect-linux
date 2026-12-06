@@ -213,7 +213,10 @@ impl RuntimeHandle {
             if st.displays.len() != before {
                 st.displays_revision = st.displays_revision.wrapping_add(1);
             }
-            st.push_log("PICO Connect service stopped");
+            st.push_log(crate::i18n::tr(
+                "PICO Connect service stopped",
+                "PICO Connect 服务已停止",
+            ));
         }
     }
 
@@ -331,7 +334,7 @@ pub async fn start_server_runtime(
     vr_hub.set_dp_mode(dp_mode, cfg.dpvr_rotation);
     let _ = write_driver_full_config(eff_w, eff_h, eff_fps, dp_mode, cfg.dpvr_rotation);
     if let Err(e) = crate::vr::steamvr_install::write_hand_gestures(&cfg.hand_gestures) {
-        warn!("failed to write hand gesture settings for the SteamVR driver: {e}");
+        warn!(err = %e, "{}", crate::i18n::tr("failed to write hand gesture settings for the SteamVR driver", "写入 SteamVR 驱动手势设置失败"));
     }
     // The headset may start SteamVR itself; keep the installed input profiles current.
     if crate::vr::steamvr_install::installed_driver_dir()
@@ -339,7 +342,7 @@ pub async fn start_server_runtime(
         .exists()
         && let Err(e) = crate::vr::steamvr_install::ensure_driver_input_profiles()
     {
-        warn!("failed to refresh SteamVR input profiles: {e}");
+        warn!(err = %e, "{}", crate::i18n::tr("failed to refresh SteamVR input profiles", "刷新 SteamVR 输入配置文件失败"));
     }
 
     let live_cfg = Arc::new(RwLock::new(cfg.clone()));
@@ -386,14 +389,14 @@ pub async fn start_server_runtime(
     tokio::spawn(async {
         match tokio::task::spawn_blocking(ensure_steamvr_driver_ready).await {
             Ok(Ok(true)) => {
-                info!("SteamVR driver (driver_pico_linux.so) installed/registered/enabled cleanly");
+                info!("{}", crate::i18n::tr("SteamVR driver (driver_pico_linux.so) installed/registered/enabled cleanly", "SteamVR 驱动 (driver_pico_linux.so) 已完成安装、注册并启用"));
             }
             Ok(Ok(false)) => {}
             Ok(Err(e)) => {
-                warn!("SteamVR driver auto-setup skipped ({e}); run `./steamvr-driver/build.sh` if SteamVR cannot find PICO HMD");
+                warn!(err = %e, "{}", crate::i18n::tr("SteamVR driver auto-setup skipped; run `./steamvr-driver/build.sh` if SteamVR cannot find PICO HMD", "已跳过 SteamVR 驱动自动配置；若 SteamVR 找不到 PICO 头显请运行 `./steamvr-driver/build.sh`"));
             }
             Err(e) => {
-                warn!("SteamVR driver auto-setup task panicked: {e}");
+                warn!(err = %e, "{}", crate::i18n::tr("SteamVR driver auto-setup task panicked", "SteamVR 驱动自动配置任务发生异常"));
             }
         }
     });
@@ -422,9 +425,15 @@ pub async fn start_server_runtime(
                         if let Ok(mut guard) = st_c.write() {
                             guard.steamvr_driver_connected = connected;
                             guard.push_log(if connected {
-                                "SteamVR driver (driver_pico_linux.so) connected"
+                                crate::i18n::tr(
+                                    "SteamVR driver (driver_pico_linux.so) connected",
+                                    "SteamVR 驱动 (driver_pico_linux.so) 已连接",
+                                )
                             } else {
-                                "SteamVR driver disconnected"
+                                crate::i18n::tr(
+                                    "SteamVR driver disconnected",
+                                    "SteamVR 驱动已断开",
+                                )
                             });
                         }
                         let _ = cmd_c.send(TrackingControlCmd::SteamVrDriverStateChanged(connected));
@@ -442,14 +451,17 @@ pub async fn start_server_runtime(
         service_id = %cfg.service_id,
         name = %cfg.device_name,
         os_type = %cfg.device_os_type,
-        "PICO Connect Linux server listening on TCP"
+        "{}",
+        crate::i18n::tr("PICO Connect Linux server listening on TCP", "PICO Connect Linux 服务正在监听 TCP")
     );
     if let Ok(mut guard) = status.write() {
         guard.running = true;
         guard.listening_port = local_port;
-        guard.push_log(format!(
+        guard.push_log(crate::tr_fmt!(
             "Service started: TCP :{local_port} | name={} | OS={}",
-            cfg.device_name, cfg.device_os_type
+            "服务已启动: TCP :{local_port} | 名称={} | 系统={}",
+            cfg.device_name,
+            cfg.device_os_type
         ));
     }
 
@@ -494,7 +506,7 @@ pub async fn start_server_runtime(
                         .await
                         {
                             Ok(Ok(changed)) if !changed.is_empty() => {
-                                info!(outputs = ?changed, "re-enabled PICO DP output in KDE for DP desktop mode");
+                                info!(outputs = ?changed, "{}", crate::i18n::tr("re-enabled PICO DP output in KDE for DP desktop mode", "已在 KDE 中为 DP 桌面模式重新启用 PICO DP 输出"));
                             }
                             Ok(Ok(_)) => {}
                             Ok(Err(e)) => debug!("DP desktop keeper: {e}"),
@@ -540,14 +552,14 @@ pub async fn start_server_runtime(
             tokio::select! {
                 res = stop_rx.changed() => {
                     if res.is_err() || *stop_rx.borrow() {
-                        info!("stopping PICO Connect runtime loop");
+                        info!("{}", crate::i18n::tr("stopping PICO Connect runtime loop", "正在停止 PICO Connect 运行时主循环"));
                         break;
                     }
                 }
                 accept = listener.accept() => {
                     match accept {
                         Ok((stream, peer_addr)) => {
-                            info!(peer = %peer_addr, "accepted incoming TCP connection from HMD");
+                            info!(peer = %peer_addr, "{}", crate::i18n::tr("accepted incoming TCP connection from HMD", "已接收来自头显的 TCP 入站连接"));
                             let reg = tcp_reconnect_registry.clone();
                             let cfg_lock = Arc::clone(&live_cfg);
                             let hub = Arc::clone(&vr_hub);
@@ -579,12 +591,12 @@ pub async fn start_server_runtime(
                                         // Socket was transparently rebound to an existing PeerSession via PRC1 token
                                     }
                                     Err(e) => {
-                                        warn!(peer = %peer_addr, "incoming TCP handshake/peek failed: {e}");
+                                        warn!(peer = %peer_addr, err = %e, "{}", crate::i18n::tr("incoming TCP handshake/peek failed", "入站 TCP 握手/探测失败"));
                                     }
                                 }
                             });
                         }
-                        Err(e) => warn!("TCP accept error: {e}"),
+                        Err(e) => warn!(err = %e, "{}", crate::i18n::tr("TCP accept error", "TCP 接收连接出错")),
                     }
                 }
                 Some((usb_sender, usb_pkt_rx)) = usb_rx.recv() => {
@@ -601,7 +613,8 @@ pub async fn start_server_runtime(
                         peer = %usb_sender.peer_addr(),
                         service_id = %cur_cfg.service_id,
                         device_id = %cur_cfg.device_id,
-                        "starting USB session with fresh service_id & device_id"
+                        "{}",
+                        crate::i18n::tr("starting USB session with fresh service_id & device_id", "正在使用新的 service_id 与 device_id 启动 USB 会话")
                     );
                     let sess = PeerSession::with_runtime(
                         cur_cfg,
@@ -633,7 +646,8 @@ pub async fn start_server_runtime(
                             service_id = %peer.service_id,
                             addr = %peer.addr,
                             method = peer.method,
-                            "discovered PICO HMD, initiating peer connection"
+                            "{}",
+                            crate::i18n::tr("discovered PICO HMD, initiating peer connection", "已发现 PICO 头显，正在发起对等连接")
                         );
                         push_runtime_log(
                             &Some(Arc::clone(&status)),
@@ -667,7 +681,7 @@ pub async fn start_server_runtime(
                                     sess.run(rx, true).await;
                                 }
                                 Err(e) => {
-                                    warn!(addr = %peer.addr, "connect to discovered peer failed: {e}");
+                                    warn!(addr = %peer.addr, err = %e, "{}", crate::i18n::tr("connect to discovered peer failed", "连接已发现的头显节点失败"));
                                     // Brief cooldown before allowing auto-redial
                                     tokio::time::sleep(Duration::from_secs(3)).await;
                                 }

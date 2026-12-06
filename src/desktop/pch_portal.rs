@@ -145,9 +145,9 @@ pub fn spawn_wayland_pch_barrier(
                 {
                     let msg = format!("{e:#}");
                     if msg.contains("CreateSession failed") || super::niri::active() {
-                        info!("Wayland InputCapture PCH unavailable: {msg}");
+                        info!(reason = %msg, "{}", crate::i18n::tr("Wayland InputCapture PCH unavailable", "Wayland InputCapture PCH 不可用"));
                     } else {
-                        warn!("Wayland InputCapture PCH stopped: {msg}");
+                        warn!(reason = %msg, "{}", crate::i18n::tr("Wayland InputCapture PCH stopped", "Wayland InputCapture PCH 已停止"));
                     }
                     set_portal_status(&status, format!("Inactive: {e}"));
                     push_runtime_log(
@@ -350,7 +350,7 @@ async fn run_input_capture_loop(
         .context("SetPointerBarriers failed")?
         .response()?;
     if !barrier_resp.failed_barriers().is_empty() {
-        warn!(failed = ?barrier_resp.failed_barriers(), "some InputCapture pointer barriers failed");
+        warn!(failed = ?barrier_resp.failed_barriers(), "{}", crate::i18n::tr("some InputCapture pointer barriers failed", "部分 InputCapture 指针屏障创建失败"));
     }
 
     // Connect to KWin EIS (Emulated Input Server) socket
@@ -456,7 +456,7 @@ async fn run_input_capture_loop(
                     captured = false;
                     last_release_at = Some(Instant::now());
                     set_portal_status(&status, format!("Armed: {}", edge.label_en()));
-                    info!(?cursor_pos, "HMD returned cursor focus -> released Wayland InputCapture back to Linux desktop");
+                    info!(?cursor_pos, "{}", crate::i18n::tr("HMD returned cursor focus -> released Wayland InputCapture back to Linux desktop", "头显交还光标焦点 -> 已释放 Wayland InputCapture 回 Linux 桌面"));
                 }
             }
             Some(()) = release_rx.recv() => {
@@ -596,7 +596,7 @@ async fn run_input_capture_loop(
                     pos_y: exit_y,
                 });
                 set_portal_status(&status, "Active: cursor inside PICO HMD (move back onto PC window or press Ctrl+Alt+Esc to return)");
-                info!(aid = ?activation_id, edge = ?active_edge, display_id = exit_display_id, exit_x, exit_y, pos = ?act.cursor_position(), "PCH edge barrier triggered -> cursor entered HMD");
+                info!(aid = ?activation_id, edge = ?active_edge, display_id = exit_display_id, exit_x, exit_y, pos = ?act.cursor_position(), "{}", crate::i18n::tr("PCH edge barrier triggered -> cursor entered HMD", "触发 PCH 边缘屏障 -> 光标已进入头显"));
             }
             Some(_deact) = deactivated_stream.next() => {
                 if captured {
@@ -621,14 +621,14 @@ async fn run_input_capture_loop(
                     right_alt_down = false;
                     let _ = cmd_tx.send(TrackingControlCmd::SetPchActive { active: false, show_cursor: false });
                 }
-                warn!("Wayland InputCapture session was disabled by compositor; attempting to re-enable");
+                warn!("{}", crate::i18n::tr("Wayland InputCapture session was disabled by compositor; attempting to re-enable", "Wayland InputCapture 会话被合成器禁用；正在尝试重新启用"));
                 if let Err(e) = portal.enable(&session, EnableOptions::default()).await {
-                    warn!("failed to re-enable InputCapture after Disabled signal: {e}");
+                    warn!(err = %e, "{}", crate::i18n::tr("failed to re-enable InputCapture after Disabled signal", "收到 Disabled 信号后重新启用 InputCapture 失败"));
                     set_portal_status(&status, format!("Disabled by compositor: {e}"));
                     break;
                 }
                 set_portal_status(&status, format!("Armed: {}", edge.label_en()));
-                info!("re-enabled Wayland InputCapture barriers after Disabled signal");
+                info!("{}", crate::i18n::tr("re-enabled Wayland InputCapture barriers after Disabled signal", "收到 Disabled 信号后已重新启用 Wayland InputCapture 屏障"));
             }
             Some(_zc) = zones_changed_stream.next() => {
                 if captured {
@@ -657,10 +657,10 @@ async fn run_input_capture_loop(
                                 Ok(req) => {
                                     if let Ok(resp) = req.response()
                                         && !resp.failed_barriers().is_empty() {
-                                            warn!(failed = ?resp.failed_barriers(), "some updated InputCapture barriers failed");
+                                            warn!(failed = ?resp.failed_barriers(), "{}", crate::i18n::tr("some updated InputCapture barriers failed", "部分更新后的 InputCapture 屏障创建失败"));
                                         }
                                     if let Err(e) = portal.enable(&session, EnableOptions::default()).await {
-                                        warn!("failed to re-enable InputCapture after ZonesChanged: {e}");
+                                        warn!(err = %e, "{}", crate::i18n::tr("failed to re-enable InputCapture after ZonesChanged", "ZonesChanged 后重新启用 InputCapture 失败"));
                                         set_portal_status(&status, format!("Failed to re-arm barriers: {e}"));
                                         break;
                                     } else {
@@ -668,7 +668,7 @@ async fn run_input_capture_loop(
                                         debug!("updated and re-enabled InputCapture pointer barriers after monitor layout change");
                                     }
                                 }
-                                Err(e) => warn!("SetPointerBarriers after ZonesChanged failed: {e}"),
+                                Err(e) => warn!(err = %e, "{}", crate::i18n::tr("SetPointerBarriers after ZonesChanged failed", "ZonesChanged 后调用 SetPointerBarriers 失败")),
                             }
                         }
                     }
@@ -801,7 +801,7 @@ async fn run_input_capture_loop(
                             last_release_at = Some(Instant::now());
                             let _ = cmd_tx.send(TrackingControlCmd::SetPchActive { active: false, show_cursor: false });
                             set_portal_status(&status, format!("Armed: {}", edge.label_en()));
-                            info!("Ctrl+Alt+Esc emergency release pressed -> cursor returned to Linux desktop");
+                            info!("{}", crate::i18n::tr("Ctrl+Alt+Esc emergency release pressed -> cursor returned to Linux desktop", "按下 Ctrl+Alt+Esc 紧急释放快捷键 -> 光标已返回 Linux 桌面"));
                             continue;
                         }
                         if down {

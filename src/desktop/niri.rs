@@ -140,7 +140,11 @@ impl Layout {
             }
             tracing::warn!(
                 primary = target,
-                "configured primary display is not an active niri output; falling back to default"
+                "{}",
+                crate::i18n::tr(
+                    "configured primary display is not an active niri output; falling back to default",
+                    "配置的主显示器不是活动的 niri 输出；回退到默认输出",
+                )
             );
         }
         if let Some((name, _, _)) = self
@@ -461,7 +465,7 @@ pub(super) fn set_virtual_output_enabled(
         && height > 0
         && let Err(e) = set_output_resolution(name, width, height, fps)
     {
-        tracing::warn!(output = name, width, height, "set_output_resolution failed: {e}");
+        tracing::warn!(output = name, width, height, err = %e, "{}", crate::i18n::tr("set_output_resolution failed", "设置输出分辨率失败"));
     }
     if enable && let Some((x, y)) = pos {
         let pos_out = Command::new("niri")
@@ -483,8 +487,9 @@ pub(super) fn set_virtual_output_enabled(
                 output = name,
                 x,
                 y,
-                "niri virtual output position set failed: {}",
-                String::from_utf8_lossy(&po.stderr)
+                err = %String::from_utf8_lossy(&po.stderr),
+                "{}",
+                crate::i18n::tr("niri virtual output position set failed", "设置 niri 虚拟输出位置失败")
             );
         }
     }

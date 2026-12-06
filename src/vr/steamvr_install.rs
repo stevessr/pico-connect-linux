@@ -263,7 +263,7 @@ pub fn install_and_register_steamvr(install_vk_layer: bool) -> Result<String> {
 
     // Clear SteamVR Safe Mode block / disabled flag if present in steamvr.vrsettings
     if let Err(e) = ensure_driver_enabled_in_steamvr_settings() {
-        warn!(?e, "failed to check/unblock driver_pico_linux in steamvr.vrsettings");
+        warn!(?e, "{}", crate::i18n::tr("failed to check/unblock driver_pico_linux in steamvr.vrsettings", "检查或解除 steamvr.vrsettings 中的 driver_pico_linux 屏蔽失败"));
     }
 
     // Optionally install legacy ALVR-style Vulkan implicit capture layer
@@ -298,7 +298,7 @@ pub fn install_and_register_steamvr(install_vk_layer: bool) -> Result<String> {
         let _ = fs::remove_file(installed_vk_layer_json());
     }
 
-    info!(dir = %driver_dir.display(), "installed & registered PICO Linux SteamVR driver");
+    info!(dir = %driver_dir.display(), "{}", crate::i18n::tr("installed & registered PICO Linux SteamVR driver", "已安装并注册 PICO Linux SteamVR 驱动"));
     Ok(format!(
         "SteamVR driver installed and registered{layer_note}"
     ))
@@ -417,7 +417,12 @@ pub fn ensure_driver_enabled_in_steamvr_settings() -> Result<bool> {
         return Ok(false);
     }
     fs::write(&path, serde_json::to_string_pretty(&root)?)?;
-    info!(path = %path.display(), "cleared driver_pico_linux Safe Mode / disabled flag in steamvr.vrsettings");
+    if unblocked {
+        info!(path = %path.display(), "{}", crate::i18n::tr("cleared driver_pico_linux Safe Mode / disabled flag in steamvr.vrsettings", "已清除 steamvr.vrsettings 中的 driver_pico_linux 安全模式/禁用标志"));
+    }
+    if disabled_home {
+        warn!(path = %path.display(), "{}", crate::i18n::tr("disabled SteamVR Home (enableHomeApp=false) because Steam's legacy-run-stub.sh causes steamtours.sh to loop and block VR game launches", "已禁用 SteamVR Home（enableHomeApp=false），因为 Steam 的 legacy-run-stub.sh 会导致 steamtours.sh 死循环并阻塞 VR 游戏启动"));
+    }
     Ok(true)
 }
 
@@ -514,13 +519,13 @@ pub fn vrserver_has_pico_driver_loaded() -> Option<bool> {
 /// and launch SteamVR (`steam://rungameid/250820`).
 pub fn launch_or_restart_steamvr_for_driver() -> Result<bool> {
     if let Err(e) = ensure_steamvr_driver_ready() {
-        warn!(?e, "ensure_steamvr_driver_ready failed; attempting SteamVR launch anyway");
+        warn!(?e, "{}", crate::i18n::tr("ensure_steamvr_driver_ready failed; attempting SteamVR launch anyway", "准备 SteamVR 驱动失败；仍尝试启动 SteamVR"));
     }
     let _ = ensure_driver_input_profiles();
 
     let mut restarted = false;
     if vrserver_has_pico_driver_loaded() == Some(false) {
-        info!("detected running SteamVR vrserver without driver_pico_linux.so; restarting SteamVR");
+        info!("{}", crate::i18n::tr("detected running SteamVR vrserver without driver_pico_linux.so; restarting SteamVR", "检测到正在运行的 SteamVR vrserver 未加载 driver_pico_linux.so；正在重启 SteamVR"));
         let _ = Command::new("pkill").args(["-x", "vrserver"]).status();
         let _ = Command::new("pkill").args(["-x", "vrmonitor"]).status();
         for _ in 0..20 {

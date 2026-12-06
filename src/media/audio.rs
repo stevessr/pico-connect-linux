@@ -147,7 +147,7 @@ async fn set_configured_default(kind: DefaultKind, name: Option<&str>) {
         }
     };
     if let Err(e) = res {
-        warn!(key = kind.key(), "pw-metadata failed: {e}");
+        warn!(key = kind.key(), err = %e, "{}", crate::i18n::tr("pw-metadata failed", "pw-metadata 执行失败"));
     }
 }
 
@@ -176,7 +176,7 @@ async fn acquire_default(kind: DefaultKind, node: &str) {
     );
     save_routing_state(&state);
     set_configured_default(kind, Some(node)).await;
-    info!(key = kind.key(), node, previous = ?route.saved, "switched default audio device to headset");
+    info!(key = kind.key(), node, previous = ?route.saved, "{}", crate::i18n::tr("switched default audio device to headset", "已将默认音频设备切换至头显"));
 }
 
 /// Undo `acquire_default` when the last holder stops (only if the user didn't change it meanwhile).
@@ -195,7 +195,7 @@ async fn release_default(kind: DefaultKind, node: &str) {
     }
     if get_configured_default(kind).await.as_deref() == Some(node) {
         set_configured_default(kind, route.saved.as_deref()).await;
-        info!(key = kind.key(), restored = ?route.saved, "restored default audio device");
+        info!(key = kind.key(), restored = ?route.saved, "{}", crate::i18n::tr("restored default audio device", "已恢复默认音频设备"));
     }
     route.saved = None;
     let mut state = load_routing_state();
@@ -219,7 +219,7 @@ pub async fn recover_audio_routing() {
         };
         if get_configured_default(kind).await.as_deref() == Some(node) {
             set_configured_default(kind, saved.as_str()).await;
-            info!(key = kind.key(), restored = ?saved.as_str(), "recovered default audio device from a previous session");
+            info!(key = kind.key(), restored = ?saved.as_str(), "{}", crate::i18n::tr("recovered default audio device from a previous session", "已从上一次会话恢复默认音频设备"));
         }
     }
     save_routing_state(&serde_json::Map::new());
@@ -312,7 +312,11 @@ pub fn spawn_audio_sender(
                 info!(
                     channel = channel.load(Ordering::Relaxed),
                     headset_only = !routing.keep_pc_output,
-                    "started PipeWire desktop audio capture (48kHz s16le 2ch)"
+                    "{}",
+                    crate::i18n::tr(
+                        "started PipeWire desktop audio capture (48kHz s16le 2ch)",
+                        "已启动 PipeWire 桌面音频采集 (48kHz s16le 2ch)",
+                    )
                 );
                 if !routing.keep_pc_output {
                     acquire_default(DefaultKind::Sink, HEADSET_SPEAKER_NODE).await;
@@ -356,7 +360,9 @@ pub fn spawn_audio_sender(
             Err(e) => {
                 warn!(
                     channel = channel.load(Ordering::Relaxed),
-                    "pw-cat unavailable ({e}); audio sender idle"
+                    err = %e,
+                    "{}",
+                    crate::i18n::tr("pw-cat unavailable; audio sender idle", "pw-cat 不可用；音频发送器处于空闲状态")
                 );
                 while !*stop_rx.borrow() {
                     if stop_rx.changed().await.is_err() {
@@ -403,7 +409,8 @@ pub fn spawn_audio_receiver(
             Ok(p) => {
                 info!(
                     default_input = !routing.keep_pc_mic,
-                    "started PICO headset microphone source"
+                    "{}",
+                    crate::i18n::tr("started PICO headset microphone source", "已启动 PICO 头显麦克风输入源")
                 );
                 if !routing.keep_pc_mic {
                     acquire_default(DefaultKind::Source, HEADSET_MIC_NODE).await;
@@ -411,7 +418,7 @@ pub fn spawn_audio_receiver(
                 Some(p)
             }
             Err(e) => {
-                warn!("pw-cat playback unavailable ({e}); discarding HMD mic PCM");
+                warn!(err = %e, "{}", crate::i18n::tr("pw-cat playback unavailable; discarding HMD mic PCM", "pw-cat 播放不可用；丢弃头显麦克风 PCM 数据"));
                 None
             }
         };
@@ -441,7 +448,7 @@ pub fn spawn_audio_receiver(
                 pkt = rx.recv() => {
                     let Some(pcm) = pkt else { break };
                     if mic_bytes == 0 {
-                        info!(bytes = pcm.len(), "first headset microphone audio received");
+                        info!(bytes = pcm.len(), "{}", crate::i18n::tr("first headset microphone audio received", "已收到首包头显麦克风音频"));
                     }
                     mic_bytes += pcm.len() as u64;
                     if let Some(fd) = mic_fd {

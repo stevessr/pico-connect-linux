@@ -236,7 +236,8 @@ impl VirtualDisplayManager {
                     node_id,
                     w = info.current_resolution.as_ref().map(|r| r.width).unwrap_or(width as f32),
                     h = info.current_resolution.as_ref().map(|r| r.height).unwrap_or(height as f32),
-                    "created native Wayland/KDE virtual display via ScreenCast portal"
+                    "{}",
+                    crate::i18n::tr("created native Wayland/KDE virtual display via ScreenCast portal", "已通过 ScreenCast 门户创建原生 Wayland/KDE 虚拟显示器")
                 );
                 self.inner.lock().await.insert(
                     display_id.clone(),
@@ -250,7 +251,7 @@ impl VirtualDisplayManager {
                 Ok((info, Some(node_id)))
             }
             Err(e) => {
-                warn!("ScreenCast virtual display creation failed or rejected by user: {e}");
+                warn!(err = %e, "{}", crate::i18n::tr("ScreenCast virtual display creation failed or rejected by user", "ScreenCast 虚拟显示器创建失败或被用户拒绝"));
                 Err(e)
             }
         }
@@ -675,7 +676,7 @@ modprobe -r vkms 2>/dev/null || true
                 }),
             },
         );
-        info!(id = %display_id, output = %output_name, width, height, "enabled niri-controlled Virtual DRM output");
+        info!(id = %display_id, output = %output_name, width, height, "{}", crate::i18n::tr("enabled niri-controlled Virtual DRM output", "已启用 niri 控制的虚拟 DRM 输出"));
         Ok((info, None))
     }
 
@@ -721,7 +722,8 @@ modprobe -r vkms 2>/dev/null || true
             Ok(state) => {
                 info!(
                     mapped = ?state.nodes,
-                    "Wayland ScreenCast portal physical monitor capture active"
+                    "{}",
+                    crate::i18n::tr("Wayland ScreenCast portal physical monitor capture active", "Wayland ScreenCast 门户物理显示器采集已激活")
                 );
                 let mut guard = self.physical.lock().await;
                 if guard.is_none() {
@@ -731,7 +733,7 @@ modprobe -r vkms 2>/dev/null || true
                 }
             }
             Err(e) => {
-                warn!("Wayland ScreenCast physical monitor portal unavailable: {e}");
+                warn!(err = %e, "{}", crate::i18n::tr("Wayland ScreenCast physical monitor portal unavailable", "Wayland ScreenCast 物理显示器门户不可用"));
             }
         }
     }
@@ -834,7 +836,8 @@ modprobe -r vkms 2>/dev/null || true
                             stream_h = sh,
                             bbox_w,
                             bbox_h,
-                            "portal granted combined workspace PipeWire stream; splitting per monitor via videocrop"
+                            "{}",
+                            crate::i18n::tr("portal granted combined workspace PipeWire stream; splitting per monitor via videocrop", "门户授予了合并工作区 PipeWire 流；正在通过 videocrop 按显示器拆分")
                         );
                         for d in &physical_displays {
                             let Some(rect) = logical_rects.get(&d.display_name) else {
@@ -874,7 +877,8 @@ modprobe -r vkms 2>/dev/null || true
                                 bottom,
                                 crop_w = cw,
                                 crop_h = ch,
-                                "mapped physical monitor via combined workspace videocrop"
+                                "{}",
+                                crate::i18n::tr("mapped physical monitor via combined workspace videocrop", "已通过合并工作区 videocrop 映射物理显示器")
                             );
                             nodes.insert(
                                 d.display_id.clone(),
@@ -897,7 +901,8 @@ modprobe -r vkms 2>/dev/null || true
                     pw_node = nid,
                     pos = ?pos,
                     size = ?size,
-                    "portal granted physical monitor PipeWire stream"
+                    "{}",
+                    crate::i18n::tr("portal granted physical monitor PipeWire stream", "门户已授予物理显示器 PipeWire 流")
                 );
 
                 // Match to DisplayInfo by exact logical (x, y) from kscreen-doctor first,
@@ -981,7 +986,8 @@ modprobe -r vkms 2>/dev/null || true
                         nid,
                         ?pos,
                         backend = backend.name(),
-                        "could not identify the granted monitor"
+                        "{}",
+                        crate::i18n::tr("could not identify the granted monitor", "无法识别门户授予的显示器")
                     );
                 }
             }
@@ -1078,7 +1084,7 @@ modprobe -r vkms 2>/dev/null || true
         }
         if let Some(mut v) = self.inner.lock().await.remove(display_id) {
             Self::shutdown_backend(v.backend.take()).await;
-            info!(id = %display_id, "closed virtual display");
+            info!(id = %display_id, "{}", crate::i18n::tr("closed virtual display", "已关闭虚拟显示器"));
             true
         } else {
             false
@@ -1142,7 +1148,7 @@ modprobe -r vkms 2>/dev/null || true
         });
         v.info.resolution_list =
             super::display::standard_resolutions(width as f32, height as f32);
-        info!(id = %display_id, output = %output_name, width, height, "resized niri virtual display");
+        info!(id = %display_id, output = %output_name, width, height, "{}", crate::i18n::tr("resized niri virtual display", "已调整 niri 虚拟显示器分辨率"));
         Ok(v.info.clone())
     }
 
@@ -1273,7 +1279,7 @@ modprobe -r vkms 2>/dev/null || true
                     Err(e) => {
                         // The session is gone (its node ids may now belong to unrelated PipeWire
                         // objects): never hand out a stale node id without the portal fd.
-                        warn!(display = %display_id, attempt, "ScreenCast portal remote unavailable: {e}");
+                        warn!(display = %display_id, attempt, err = %e, "{}", crate::i18n::tr("ScreenCast portal remote unavailable", "ScreenCast 门户远端不可用"));
                     }
                 }
             }
@@ -1294,7 +1300,7 @@ modprobe -r vkms 2>/dev/null || true
         };
         let displays = old.displays.clone();
         let _ = old.session.close().await;
-        warn!("re-opening Wayland ScreenCast physical monitor session");
+        warn!("{}", crate::i18n::tr("re-opening Wayland ScreenCast physical monitor session", "正在重新打开 Wayland ScreenCast 物理显示器会话"));
         self.ensure_physical_monitors(&displays).await;
         self.physical.lock().await.is_some()
     }
@@ -1303,7 +1309,7 @@ modprobe -r vkms 2>/dev/null || true
     pub async fn close_all(&self) {
         if let Some(phys) = self.physical.lock().await.take() {
             let _ = phys.session.close().await;
-            info!("closed physical monitor ScreenCast portal session");
+            info!("{}", crate::i18n::tr("closed physical monitor ScreenCast portal session", "已关闭物理显示器 ScreenCast 门户会话"));
         }
         if let Ok(mut t) = self.targets.write() {
             t.clear();
@@ -1314,7 +1320,7 @@ modprobe -r vkms 2>/dev/null || true
         };
         for mut v in drained {
             Self::shutdown_backend(v.backend.take()).await;
-            info!(id = %v.display_id, "closed virtual display on shutdown");
+            info!(id = %v.display_id, "{}", crate::i18n::tr("closed virtual display on shutdown", "关闭时已关闭虚拟显示器"));
         }
     }
 

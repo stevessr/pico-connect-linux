@@ -22,7 +22,7 @@ pub fn spawn_mdns_discovery(
         let mdns = match ServiceDaemon::new() {
             Ok(d) => d,
             Err(e) => {
-                warn!("mDNS daemon failed to start (UDP broadcast still active): {e}");
+                warn!(err = %e, "{}", crate::i18n::tr("mDNS daemon failed to start (UDP broadcast still active)", "mDNS 守护进程启动失败（UDP 广播仍保持运行）"));
                 return;
             }
         };
@@ -38,27 +38,28 @@ pub fn spawn_mdns_discovery(
         ) {
             Ok(s) => s.enable_addr_auto(),
             Err(e) => {
-                warn!("mDNS ServiceInfo build failed: {e}");
+                warn!(err = %e, "{}", crate::i18n::tr("mDNS ServiceInfo build failed", "构建 mDNS ServiceInfo 失败"));
                 let _ = mdns.shutdown();
                 return;
             }
         };
 
         if let Err(e) = mdns.register(svc_info) {
-            warn!("mDNS register failed: {e}");
+            warn!(err = %e, "{}", crate::i18n::tr("mDNS register failed", "mDNS 注册失败"));
         } else {
             info!(
                 service_type = MDNS_SERVICE_TYPE,
                 instance = %local_service_id,
                 port = tcp_service_port,
-                "mDNS service registered"
+                "{}",
+                crate::i18n::tr("mDNS service registered", "mDNS 服务已注册")
             );
         }
 
         let receiver = match mdns.browse(MDNS_SERVICE_TYPE) {
             Ok(r) => r,
             Err(e) => {
-                warn!("mDNS browse failed: {e}");
+                warn!(err = %e, "{}", crate::i18n::tr("mDNS browse failed", "mDNS 浏览发现失败"));
                 let _ = mdns.shutdown();
                 return;
             }

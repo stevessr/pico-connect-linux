@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 /// Supported CLI locales.
 ///
 /// Currently only `ZhCn` (`zh_cn`) and default `En` are implemented.
@@ -7,7 +9,14 @@ pub enum Locale {
     ZhCn,
 }
 
+static CURRENT_LOCALE: OnceLock<Locale> = OnceLock::new();
+
 impl Locale {
+    /// Return the cached process locale (detected once from `LC_ALL`, `LC_MESSAGES`, and `LANG`).
+    pub fn current() -> Self {
+        *CURRENT_LOCALE.get_or_init(Self::detect)
+    }
+
     /// Detect the active locale from `LC_ALL`, `LC_MESSAGES`, and `LANG` in POSIX precedence order.
     pub fn detect() -> Self {
         Self::from_env(|key| std::env::var(key).ok())
@@ -52,6 +61,24 @@ impl Locale {
             Locale::ZhCn => zh_cn,
         }
     }
+}
+
+/// Return `zh_cn` when the active process locale is [`Locale::ZhCn`], otherwise `en`.
+#[inline]
+pub fn tr(en: &'static str, zh_cn: &'static str) -> &'static str {
+    Locale::current().text(en, zh_cn)
+}
+
+/// Format a localized string according to [`Locale::current`].
+#[macro_export]
+macro_rules! tr_fmt {
+    ($en:literal, $zh_cn:literal $(, $($arg:tt)*)?) => {{
+        if $crate::i18n::Locale::current() == $crate::i18n::Locale::ZhCn {
+            format!($zh_cn $(, $($arg)*)?)
+        } else {
+            format!($en $(, $($arg)*)?)
+        }
+    }};
 }
 
 #[cfg(test)]

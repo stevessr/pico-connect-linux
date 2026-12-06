@@ -156,7 +156,11 @@ pub fn detect_logical_rects_bounded(
         Err(_) => {
             tracing::warn!(
                 ?timeout,
-                "logical monitor layout query timed out; using the last known layout"
+                "{}",
+                crate::i18n::tr(
+                    "logical monitor layout query timed out; using the last known layout",
+                    "逻辑显示器布局查询超时；继续使用上次已知布局",
+                )
             );
             last.lock().map(|g| g.clone()).unwrap_or_default()
         }
@@ -299,7 +303,7 @@ pub(super) fn apply_layout_kscreen(physical: &[&DisplayInfo]) -> Option<Result<S
             Err(e) => return Some(Err(e)),
         };
         if out.status.success() {
-            info!(args = ?args, "applied display layout via kscreen-doctor");
+            info!(args = ?args, "{}", crate::i18n::tr("applied display layout via kscreen-doctor", "已通过 kscreen-doctor 应用显示器布局"));
             return Some(Ok(format!(
                 "Synced {} display(s) via kscreen-doctor",
                 physical.len()
@@ -342,7 +346,7 @@ pub(super) fn apply_layout_xrandr(physical: &[&DisplayInfo]) -> Option<Result<St
             Err(e) => return Some(Err(e)),
         };
         if out.status.success() {
-            info!(args = ?args, "applied display layout via xrandr");
+            info!(args = ?args, "{}", crate::i18n::tr("applied display layout via xrandr", "已通过 xrandr 应用显示器布局"));
             return Some(Ok(format!(
                 "Synced {} display(s) via xrandr",
                 physical.len()
@@ -462,7 +466,7 @@ pub fn set_pico_hmd_outputs_enabled(
             String::from_utf8_lossy(&res.stderr)
         ));
     }
-    info!(args = ?args, "switched PICO HMD DP output(s) via kscreen-doctor");
+    info!(args = ?args, "{}", crate::i18n::tr("switched PICO HMD DP output(s) via kscreen-doctor", "已通过 kscreen-doctor 切换 PICO 头显 DP 输出"));
     Ok(changed)
 }
 

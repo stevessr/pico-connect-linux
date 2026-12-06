@@ -82,7 +82,7 @@ pub fn spawn_udp_broadcast_discovery(
             let sock = match bind_reusable_udp(bcast_port) {
                 Ok(s) => s,
                 Err(e) => {
-                    warn!(port = bcast_port, "failed to bind UDP discovery port: {e}");
+                    warn!(port = bcast_port, err = %e, "{}", crate::i18n::tr("failed to bind UDP discovery port", "绑定 UDP 发现端口失败"));
                     return;
                 }
             };
@@ -90,7 +90,8 @@ pub fn spawn_udp_broadcast_discovery(
                 udp_port = bcast_port,
                 tcp_port = tcp_service_port,
                 service_id = %local_id,
-                "UDP broadcast discovery active"
+                "{}",
+                crate::i18n::tr("UDP broadcast discovery active", "UDP 广播发现已启动")
             );
 
             let announce = BroadcastMessage {

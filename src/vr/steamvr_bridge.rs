@@ -253,14 +253,14 @@ pub fn spawn_steamvr_driver_bridge(
         let listener = match UnixListener::bind(&sock_path) {
             Ok(l) => l,
             Err(e) => {
-                warn!(path = %sock_path.display(), "failed to bind SteamVR driver bridge socket: {e}");
+                warn!(path = %sock_path.display(), err = %e, "{}", crate::i18n::tr("failed to bind SteamVR driver bridge socket", "绑定 SteamVR 驱动桥接套接字失败"));
                 return;
             }
         };
         let bound_id = std::fs::metadata(&sock_path)
             .ok()
             .map(|m| (m.dev(), m.ino()));
-        info!(path = %sock_path.display(), "SteamVR OpenVR driver bridge socket listening");
+        info!(path = %sock_path.display(), "{}", crate::i18n::tr("SteamVR OpenVR driver bridge socket listening", "SteamVR OpenVR 驱动桥接套接字正在监听"));
 
         let conn_gen = Arc::new(AtomicU64::new(0));
 
@@ -275,7 +275,7 @@ pub fn spawn_steamvr_driver_bridge(
                     match accept_res {
                         Ok((stream, _)) => {
                             let my_gen = conn_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                            info!(gen = my_gen, "SteamVR driver_pico_linux.so connected!");
+                            info!(gen = my_gen, "{}", crate::i18n::tr("SteamVR driver_pico_linux.so connected!", "SteamVR driver_pico_linux.so 已连接！"));
                             let _ = driver_connected_tx.send(true);
                             let hub_c = Arc::clone(&hub);
                             let hap_c = haptic_tx.clone();
@@ -406,7 +406,7 @@ pub fn spawn_steamvr_driver_bridge(
                                 if gen_c.load(Ordering::Acquire) == my_gen {
                                     let _ = conn_tx.send(false);
                                 }
-                                info!(gen = my_gen, "SteamVR driver_pico_linux.so disconnected");
+                                info!(gen = my_gen, "{}", crate::i18n::tr("SteamVR driver_pico_linux.so disconnected", "SteamVR driver_pico_linux.so 已断开"));
                             });
                         }
                         Err(e) => {

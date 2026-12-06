@@ -332,11 +332,11 @@ async fn apply_or_restore(
         match backend {
             AdbBackend::Ready(serial) => {
                 active.store(true, Ordering::Release);
-                info!(serial = ?serial, "ADB headset refresh sync active (pico_window_suite)");
+                info!(serial = ?serial, "{}", crate::i18n::tr("ADB headset refresh sync active (pico_window_suite)", "ADB 头显刷新率同步已激活 (pico_window_suite)"));
             }
             AdbBackend::Unavailable => {
                 active.store(false, Ordering::Release);
-                info!("ADB headset refresh sync unavailable (no rooted PICO + pico_window_suite detected); continuing without panel switching");
+                info!("{}", crate::i18n::tr("ADB headset refresh sync unavailable (no rooted PICO + pico_window_suite detected); continuing without panel switching", "ADB 头显刷新率同步不可用（未检测到已 root 的 PICO 与 pico_window_suite）；继续运行但不切换面板刷新率"));
                 return;
             }
             AdbBackend::Unknown => return,
@@ -361,10 +361,10 @@ async fn apply_or_restore(
                     *last_applied = Some(hz);
                     active.store(true, Ordering::Release);
                     let readback = parse_pxrfps_val(&out);
-                    info!(target_hz = hz, readback = ?readback, "updated headset display refresh rate");
+                    info!(target_hz = hz, readback = ?readback, "{}", crate::i18n::tr("updated headset display refresh rate", "已更新头显屏幕刷新率"));
                 }
                 None => {
-                    warn!(target_hz = hz, "failed to apply headset refresh rate via ADB");
+                    warn!(target_hz = hz, "{}", crate::i18n::tr("failed to apply headset refresh rate via ADB", "通过 ADB 应用头显刷新率失败"));
                 }
             }
         }
@@ -379,10 +379,10 @@ async fn apply_or_restore(
                     *applied_any = false;
                     *last_applied = None;
                     let readback = parse_pxrfps_val(&out);
-                    info!(readback = ?readback, "restored headset display refresh rate config");
+                    info!(readback = ?readback, "{}", crate::i18n::tr("restored headset display refresh rate config", "已恢复头显屏幕刷新率配置"));
                 }
                 None => {
-                    warn!("failed to restore headset display refresh rate via ADB");
+                    warn!("{}", crate::i18n::tr("failed to restore headset display refresh rate via ADB", "通过 ADB 恢复头显刷新率失败"));
                 }
             }
         }

@@ -218,7 +218,7 @@ fn screencopy_command() -> Command {
             .status()
             .is_ok_and(|s| s.success());
         if !ok {
-            warn!("disk-backed /tmp: install bubblewrap or mount /tmp on tmpfs to avoid screencopy writeback stalls; continuing without private /tmp");
+            warn!("{}", crate::i18n::tr("disk-backed /tmp: install bubblewrap or mount /tmp on tmpfs to avoid screencopy writeback stalls; continuing without private /tmp", "磁盘后端的 /tmp：建议安装 bubblewrap 或将 /tmp 挂载为 tmpfs 以避免录屏回写卡顿；继续以无私有 /tmp 模式运行"));
         }
         ok
     });
@@ -476,7 +476,8 @@ pub fn spawn_desktop_video_streamer(
             {
                 info!(
                     display = %display_id,
-                    "waiting for Wayland ScreenCast portal approval in background..."
+                    "{}",
+                    crate::i18n::tr("waiting for Wayland ScreenCast portal approval in background...", "正在后台等待 Wayland ScreenCast 门户授权...")
                 );
                 tokio::select! {
                     _ = stop_rx.changed() => {
@@ -510,7 +511,8 @@ pub fn spawn_desktop_video_streamer(
             } else {
                 warn!(
                     display = %display_id,
-                    "no PipeWire node_id or PICO_PW_NODE available; falling back to testsrc2 pattern"
+                    "{}",
+                    crate::i18n::tr("no PipeWire node_id or PICO_PW_NODE available; falling back to testsrc2 pattern", "没有可用的 PipeWire node_id 或 PICO_PW_NODE；回退到 testsrc2 测试画面")
                 );
             }
         }
@@ -624,7 +626,7 @@ pub fn spawn_desktop_video_streamer(
                     let mut proc = match proc {
                         Ok(proc) => proc,
                         Err(e) => {
-                            warn!(%output, %e, "could not start wf-recorder");
+                            warn!(%output, %e, "{}", crate::i18n::tr("could not start wf-recorder", "无法启动 wf-recorder"));
                             return;
                         }
                     };
@@ -632,7 +634,7 @@ pub fn spawn_desktop_video_streamer(
                         spawn_stderr_drain(stderr, "screencopy");
                     }
                     let Some(fd) = proc.stdout.take().and_then(|s| s.into_owned_fd().ok()) else {
-                        warn!(%output, "could not open screencopy frame pipe");
+                        warn!(%output, "{}", crate::i18n::tr("could not open screencopy frame pipe", "无法打开录屏帧管道"));
                         return;
                     };
                     stdin = Stdio::from(fd);
@@ -695,7 +697,8 @@ pub fn spawn_desktop_video_streamer(
                 height = cfg.height,
                 fps = cfg.fps,
                 bitrate_kbps = cfg.bitrate_kbps,
-                "starting desktop video stream"
+                "{}",
+                crate::i18n::tr("starting desktop video stream", "正在启动桌面视频流")
             );
 
             let mut command = if direct {
@@ -715,21 +718,25 @@ pub fn spawn_desktop_video_streamer(
                 Ok(c) => c,
                 Err(e) => {
                     if dma.take().is_some() || nvenc.take().is_some() {
-                        warn!(%e, "direct screencopy unavailable; trying next capture path");
+                        warn!(%e, "{}", crate::i18n::tr("direct screencopy unavailable; trying next capture path", "直通录屏不可用；尝试下一个采集路径"));
                         continue;
                     }
                     if backend != EncoderBackend::Software {
                         warn!(
                             display = %display_id,
                             encoder = enc_name,
-                            "ffmpeg spawn failed ({e}); falling back to software encoder"
+                            err = %e,
+                            "{}",
+                            crate::i18n::tr("ffmpeg spawn failed; falling back to software encoder", "ffmpeg 启动失败；回退到软件编码器")
                         );
                         backend = EncoderBackend::Software;
                         continue;
                     }
                     warn!(
                         display = %display_id,
-                        "ffmpeg failed to spawn ({e}); waiting for stream stop"
+                        err = %e,
+                        "{}",
+                        crate::i18n::tr("ffmpeg failed to spawn; waiting for stream stop", "ffmpeg 启动失败；等待流停止")
                     );
                     while !*stop_rx.borrow() {
                         if stop_rx.changed().await.is_err() {
@@ -791,10 +798,10 @@ pub fn spawn_desktop_video_streamer(
                     }
                     _ = &mut stall_sleep => {
                         if frames_this_run == 0 && dma.is_some() {
-                            warn!(%display_id, "DMA-BUF capture timed out before first access unit");
+                            warn!(%display_id, "{}", crate::i18n::tr("DMA-BUF capture timed out before first access unit", "DMA-BUF 采集在首个编码单元前超时"));
                             break;
                         } else if frames_this_run > 0 {
-                            warn!(%display_id, aus = frames_this_run, "desktop video capture stalled; restarting stream");
+                            warn!(%display_id, aus = frames_this_run, "{}", crate::i18n::tr("desktop video capture stalled; restarting stream", "桌面视频采集卡顿；正在重启流"));
                             stalled = true;
                             break;
                         } else {
@@ -806,7 +813,8 @@ pub fn spawn_desktop_video_streamer(
                             info!(
                                 display = %display_id,
                                 channel = video_channel.load(Ordering::Relaxed),
-                                "stopping desktop video stream"
+                                "{}",
+                                crate::i18n::tr("stopping desktop video stream", "正在停止桌面视频流")
                             );
                             let _ = child.kill().await;
                             break 'encoder_loop;
@@ -870,29 +878,30 @@ pub fn spawn_desktop_video_streamer(
                 continue;
             }
             if stalled && dma.is_some() && vaapi_low_power {
-                warn!(%display_id, "low-power VA-API stalled mid-stream; trying standard VA-API");
+                warn!(%display_id, "{}", crate::i18n::tr("low-power VA-API stalled mid-stream; trying standard VA-API", "低功耗 VA-API 流中途卡顿；尝试标准 VA-API"));
                 vaapi_low_power = false;
                 continue;
             }
             if stalled && !direct && backend != EncoderBackend::Software {
-                warn!(%display_id, "hardware desktop encoder stalled mid-stream; trying software");
+                warn!(%display_id, "{}", crate::i18n::tr("hardware desktop encoder stalled mid-stream; trying software", "硬件桌面编码器中途卡顿；尝试软件编码"));
                 backend = EncoderBackend::Software;
                 continue;
             }
             if frames_this_run == 0 && dma.is_some() && vaapi_low_power {
-                warn!(%display_id, "DMA-BUF low_power=1 produced 0 frames; retrying standard VA-API");
+                warn!(%display_id, "{}", crate::i18n::tr("DMA-BUF low_power=1 produced 0 frames; retrying standard VA-API", "DMA-BUF low_power=1 未输出帧；重试标准 VA-API"));
                 vaapi_low_power = false;
                 continue;
             }
             if dma.take().is_some() || nvenc.take().is_some() {
-                warn!(%display_id, frames_this_run, "direct screencopy stopped; trying next capture path");
+                warn!(%display_id, frames_this_run, "{}", crate::i18n::tr("direct screencopy stopped; trying next capture path", "直通录屏已停止；尝试下一个采集路径"));
                 continue;
             }
             if frames_this_run == 0 && backend != EncoderBackend::Software {
                 warn!(
                     display = %display_id,
                     encoder = enc_name,
-                    "hardware desktop encoder produced 0 frames; falling back to software encoder"
+                    "{}",
+                    crate::i18n::tr("hardware desktop encoder produced 0 frames; falling back to software encoder", "硬件桌面编码器未输出任何帧；回退到软件编码器")
                 );
                 backend = EncoderBackend::Software;
                 continue;
@@ -937,7 +946,8 @@ impl FramePacing {
                 interval_avg_ms = format!("{:.1}", self.interval_sum_ms / f64::from(self.frames - 1)),
                 interval_max_ms = format!("{:.1}", self.interval_max_ms),
                 kbps = (self.bytes as f64 * 8.0 / 1000.0 / secs) as u64,
-                "desktop stream pacing"
+                "{}",
+                crate::i18n::tr("desktop stream pacing", "桌面视频流帧率统计")
             );
             *self = FramePacing {
                 last: self.last,
@@ -1630,13 +1640,14 @@ async fn run_gstreamer_pipewire_capture(
                 path = input.describe(),
                 max_fps = cfg.fps,
                 bitrate_kbps,
-                "starting NVENC desktop stream"
+                "{}",
+                crate::i18n::tr("starting NVENC desktop stream", "正在启动 NVENC 桌面视频流")
             );
 
             let mut gst_child = match gst_cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
-                    warn!(display = %display_id, "gst-launch-1.0 spawn failed ({e}); falling back to FFmpeg");
+                    warn!(display = %display_id, err = %e, "{}", crate::i18n::tr("gst-launch-1.0 spawn failed; falling back to FFmpeg", "gst-launch-1.0 启动失败；回退到 FFmpeg"));
                     direct_gst_nvenc = None;
                     continue;
                 }
@@ -1687,7 +1698,8 @@ async fn run_gstreamer_pipewire_capture(
                                 display = %display_id,
                                 channel = video_channel.load(Ordering::Relaxed),
                                 frames = frames_this_run,
-                                "stopping GPU PipeWire desktop video stream"
+                                "{}",
+                                crate::i18n::tr("stopping GPU PipeWire desktop video stream", "正在停止 GPU PipeWire 桌面视频流")
                             );
                             let _ = gst_child.kill().await;
                             break 'pipeline_loop;
@@ -1704,7 +1716,7 @@ async fn run_gstreamer_pipewire_capture(
                     res = stdout.read(&mut buf) => {
                         match res {
                             Ok(0) => {
-                                warn!(display = %display_id, encoder = encoder.element, frames = frames_this_run, use_portal_fd = use_fd, "GPU PipeWire stream EOF");
+                                warn!(display = %display_id, encoder = encoder.element, frames = frames_this_run, use_portal_fd = use_fd, "{}", crate::i18n::tr("GPU PipeWire stream EOF", "GPU PipeWire 流已结束 (EOF)"));
                                 break;
                             }
                             Ok(n) => {
@@ -1727,7 +1739,7 @@ async fn run_gstreamer_pipewire_capture(
                                         &mut last_sent_ch,
                                         &mut awaiting_initial_idr,
                                         &display_id,
-                                        Some("first GPU PipeWire desktop video frame transmitted to HMD"),
+                                        Some(crate::i18n::tr("first GPU PipeWire desktop video frame transmitted to HMD", "已向头显发送首帧 GPU PipeWire 桌面视频帧")),
                                     );
                                     pacing.frame(bytes, &display_id);
                                 }
@@ -1737,7 +1749,7 @@ async fn run_gstreamer_pipewire_capture(
                                 }
                             }
                             Err(e) => {
-                                warn!(display = %display_id, "GPU PipeWire read error: {e}");
+                                warn!(display = %display_id, err = %e, "{}", crate::i18n::tr("GPU PipeWire read error", "GPU PipeWire 读取错误"));
                                 break;
                             }
                         }
@@ -1754,22 +1766,22 @@ async fn run_gstreamer_pipewire_capture(
             }
             if frames_this_run == 0 {
                 if zero_copy {
-                    warn!(display = %display_id, "zero-copy DMA-BUF -> GL -> NVENC produced 0 frames; retrying with system-memory frames");
+                    warn!(display = %display_id, "{}", crate::i18n::tr("zero-copy DMA-BUF -> GL -> NVENC produced 0 frames; retrying with system-memory frames", "零拷贝 DMA-BUF -> GL -> NVENC 未输出帧；改用系统内存帧重试"));
                     nv_zero_copy = false;
                     continue;
                 }
                 if use_fd && portal_reopens == 0 {
                     portal_reopens += 1;
-                    warn!(display = %display_id, "GPU PipeWire with portal fd=3 produced 0 frames; re-opening ScreenCast session");
+                    warn!(display = %display_id, "{}", crate::i18n::tr("GPU PipeWire with portal fd=3 produced 0 frames; re-opening ScreenCast session", "使用门户 fd=3 的 GPU PipeWire 未输出帧；正在重新打开 ScreenCast 会话"));
                     vdisp_mgr.reopen_physical().await;
                     continue;
                 }
                 if use_fd {
-                    warn!(display = %display_id, "GPU PipeWire with portal fd=3 produced 0 frames; retrying direct PipeWire socket");
+                    warn!(display = %display_id, "{}", crate::i18n::tr("GPU PipeWire with portal fd=3 produced 0 frames; retrying direct PipeWire socket", "使用门户 fd=3 的 GPU PipeWire 未输出帧；重试直连 PipeWire 套接字"));
                     skip_portal_fd = true;
                     continue;
                 }
-                warn!(display = %display_id, "direct GStreamer NVENC produced 0 frames; falling back to PipeWire -> FFmpeg");
+                warn!(display = %display_id, "{}", crate::i18n::tr("direct GStreamer NVENC produced 0 frames; falling back to PipeWire -> FFmpeg", "直通 GStreamer NVENC 未输出帧；回退到 PipeWire -> FFmpeg"));
                 direct_gst_nvenc = None;
                 skip_portal_fd = false;
                 continue;
@@ -1848,7 +1860,7 @@ async fn run_gstreamer_pipewire_capture(
         let mut gst_child = match gst_cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                warn!(display = %display_id, "gst-launch-1.0 unavailable ({e})");
+                warn!(display = %display_id, err = %e, "{}", crate::i18n::tr("gst-launch-1.0 unavailable", "gst-launch-1.0 不可用"));
                 while !*stop_rx.borrow() {
                     if stop_rx.changed().await.is_err() {
                         break;
@@ -1868,7 +1880,7 @@ async fn run_gstreamer_pipewire_capture(
                 Some(fd) => Stdio::from(fd),
                 None => {
                     let _ = gst_child.kill().await;
-                    warn!(display = %display_id, "failed to convert gst-launch stdout to raw fd");
+                    warn!(display = %display_id, "{}", crate::i18n::tr("failed to convert gst-launch stdout to raw fd", "将 gst-launch 标准输出转换为原始 fd 失败"));
                     return;
                 }
             };
@@ -1915,7 +1927,8 @@ async fn run_gstreamer_pipewire_capture(
             height = enc_h,
             fps = cfg.fps,
             bitrate_kbps = cfg.bitrate_kbps,
-            "starting PipeWire -> FFmpeg desktop video stream"
+            "{}",
+            crate::i18n::tr("starting PipeWire -> FFmpeg desktop video stream", "正在启动 PipeWire -> FFmpeg 桌面视频流")
         );
 
         let mut ff_cmd = Command::new("ffmpeg");
@@ -1931,11 +1944,11 @@ async fn run_gstreamer_pipewire_capture(
             Err(e) => {
                 let _ = gst_child.kill().await;
                 if backend != EncoderBackend::Software {
-                    warn!(display = %display_id, encoder = enc_name, "ffmpeg spawn failed ({e}); falling back to software");
+                    warn!(display = %display_id, encoder = enc_name, err = %e, "{}", crate::i18n::tr("ffmpeg spawn failed; falling back to software", "ffmpeg 启动失败；回退到软件编码"));
                     backend = EncoderBackend::Software;
                     continue;
                 }
-                warn!(display = %display_id, "ffmpeg unavailable ({e})");
+                warn!(display = %display_id, err = %e, "{}", crate::i18n::tr("ffmpeg unavailable", "ffmpeg 不可用"));
                 return;
             }
         };
@@ -1983,7 +1996,8 @@ async fn run_gstreamer_pipewire_capture(
                             display = %display_id,
                             channel = video_channel.load(Ordering::Relaxed),
                             frames = frames_this_run,
-                            "stopping PipeWire desktop video stream"
+                            "{}",
+                            crate::i18n::tr("stopping PipeWire desktop video stream", "正在停止 PipeWire 桌面视频流")
                         );
                         let _ = ff_child.kill().await;
                         let _ = gst_child.kill().await;
@@ -2001,7 +2015,7 @@ async fn run_gstreamer_pipewire_capture(
                 res = stdout.read(&mut buf) => {
                     match res {
                         Ok(0) => {
-                            warn!(display = %display_id, encoder = enc_name, frames = frames_this_run, use_portal_fd = use_fd, "PipeWire desktop ffmpeg EOF");
+                            warn!(display = %display_id, encoder = enc_name, frames = frames_this_run, use_portal_fd = use_fd, "{}", crate::i18n::tr("PipeWire desktop ffmpeg EOF", "PipeWire 桌面 ffmpeg 流已结束 (EOF)"));
                             break;
                         }
                         Ok(n) => {
@@ -2018,7 +2032,7 @@ async fn run_gstreamer_pipewire_capture(
                                     &mut last_sent_ch,
                                     &mut awaiting_initial_idr,
                                     &display_id,
-                                    Some("first PipeWire desktop video frame transmitted to HMD"),
+                                    Some(crate::i18n::tr("first PipeWire desktop video frame transmitted to HMD", "已向头显发送首帧 PipeWire 桌面视频帧")),
                                 );
                             }
                             flush_pending = n < buf.len() && splitter.has_pending();
@@ -2027,7 +2041,7 @@ async fn run_gstreamer_pipewire_capture(
                             }
                         }
                         Err(e) => {
-                            warn!(display = %display_id, "PipeWire desktop ffmpeg read error: {e}");
+                            warn!(display = %display_id, err = %e, "{}", crate::i18n::tr("PipeWire desktop ffmpeg read error", "PipeWire 桌面 ffmpeg 读取错误"));
                             break;
                         }
                     }
@@ -2046,14 +2060,15 @@ async fn run_gstreamer_pipewire_capture(
         }
         if frames_this_run == 0 && use_fd && portal_reopens == 0 {
             portal_reopens += 1;
-            warn!(display = %display_id, "PipeWire capture with portal fd=3 produced 0 frames; re-opening ScreenCast session");
+            warn!(display = %display_id, "{}", crate::i18n::tr("PipeWire capture with portal fd=3 produced 0 frames; re-opening ScreenCast session", "使用门户 fd=3 的 PipeWire 采集未输出帧；正在重新打开 ScreenCast 会话"));
             vdisp_mgr.reopen_physical().await;
             continue;
         }
         if frames_this_run == 0 && use_fd {
             warn!(
                 display = %display_id,
-                "PipeWire capture with portal fd=3 produced 0 frames; retrying direct PipeWire socket"
+                "{}",
+                crate::i18n::tr("PipeWire capture with portal fd=3 produced 0 frames; retrying direct PipeWire socket", "使用门户 fd=3 的 PipeWire 采集未输出帧；重试直连 PipeWire 套接字")
             );
             skip_portal_fd = true;
             continue;
@@ -2062,7 +2077,8 @@ async fn run_gstreamer_pipewire_capture(
             warn!(
                 display = %display_id,
                 encoder = enc_name,
-                "PipeWire hardware encoder produced 0 frames; falling back to software encoder"
+                "{}",
+                crate::i18n::tr("PipeWire hardware encoder produced 0 frames; falling back to software encoder", "PipeWire 硬件编码器未输出帧；回退到软件编码器")
             );
             backend = EncoderBackend::Software;
             continue;
