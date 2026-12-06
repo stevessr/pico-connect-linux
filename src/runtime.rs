@@ -320,6 +320,7 @@ pub async fn start_server_runtime(
 ) -> anyhow::Result<RuntimeHandle> {
     // Undo audio default-device switching left behind by a server that exited while streaming.
     crate::media::audio::recover_audio_routing().await;
+    crate::desktop::display::set_primary_display(cfg.primary_display.clone());
     vr_hub.set_osc_config(cfg.osc_enabled, cfg.osc_target);
     vr_hub.set_vrcft_mode(cfg.vrcft_output_mode);
     let (eff_w, eff_h) = cfg.effective_vr_resolution();

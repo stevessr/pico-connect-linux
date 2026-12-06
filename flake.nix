@@ -33,8 +33,6 @@
           ];
           runtimeBins = with pkgs'; [
             wf-recorder
-            labwc
-            wlr-randr
             bubblewrap
             ffmpeg-full
             pipewire

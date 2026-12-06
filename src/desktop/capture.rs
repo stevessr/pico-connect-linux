@@ -446,16 +446,9 @@ pub fn spawn_desktop_video_streamer(
     cfg.fps = cfg.fps.clamp(15, 144);
 
     tokio::spawn(async move {
-        let vdisp_sc = vdisp_mgr.screencopy_target(&display_id);
-        let (screencopy_wayland_display, screencopy_output) = match vdisp_sc {
-            Some((wd, out)) => (wd, Some(out)),
-            None => (None, physical_output),
-        };
+        let screencopy_output = vdisp_mgr.screencopy_target(&display_id).or(physical_output);
         let resolved_capture = match capture_source {
-            CaptureSource::Auto
-                if screencopy_output.is_some()
-                    && (screencopy_wayland_display.is_some() || prefer_screencopy()) =>
-            {
+            CaptureSource::Auto if screencopy_output.is_some() && prefer_screencopy() => {
                 CaptureSource::Screencopy
             }
             CaptureSource::Screencopy if screencopy_output.is_none() => CaptureSource::PipeWire,
@@ -535,7 +528,6 @@ pub fn spawn_desktop_video_streamer(
 
         let mut transform = None;
         if effective_capture == CaptureSource::Screencopy
-            && screencopy_wayland_display.is_none()
             && cfg.backend != EncoderBackend::Software
             && !cfg.bit_depth_10
             && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
@@ -607,9 +599,6 @@ pub fn spawn_desktop_video_streamer(
                     // preserves frame dimensions/pixel format without a lossy encode.
                     let mut cmd = screencopy_command();
                     die_with_parent(&mut cmd);
-                    if let Some(ref wd) = screencopy_wayland_display {
-                        cmd.env("WAYLAND_DISPLAY", wd).env_remove("DISPLAY");
-                    }
                     let proc = cmd
                         .args([
                             "-o",

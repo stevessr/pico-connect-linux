@@ -1,39 +1,16 @@
 //! niri's virtual pointer accepts absolute positions within the bounding box
 //! of the *logical* output layout. PICO sends positions local to a display.
-use std::{
-    collections::{HashMap, HashSet},
-    os::fd::{AsFd, FromRawFd, OwnedFd},
-    os::unix::net::UnixStream,
-    path::PathBuf,
-    time::Instant,
-};
+use std::{collections::HashMap, time::Instant};
 
 use anyhow::{Context, Result};
 use wayland_client::{
     Connection, Dispatch, QueueHandle, delegate_noop,
     globals::{GlobalListContents, registry_queue_init},
-    protocol::{wl_keyboard, wl_pointer, wl_registry, wl_seat},
+    protocol::{wl_pointer, wl_registry},
 };
 use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
     zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
-};
-
-pub(super) mod virtual_keyboard_proto {
-    use wayland_client;
-    use wayland_client::protocol::*;
-    pub mod __interfaces {
-        use wayland_client::backend as wayland_backend;
-        use wayland_client::protocol::__interfaces::*;
-        wayland_scanner::generate_interfaces!("proto/virtual-keyboard-unstable-v1.xml");
-    }
-    use self::__interfaces::*;
-    wayland_scanner::generate_client_code!("proto/virtual-keyboard-unstable-v1.xml");
-}
-
-use virtual_keyboard_proto::{
-    zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
-    zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
 };
 
 use super::display::LogicalMonitorRect;
@@ -74,28 +51,6 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
 }
 delegate_noop!(State: ignore ZwlrVirtualPointerManagerV1);
 delegate_noop!(State: ignore ZwlrVirtualPointerV1);
-delegate_noop!(State: ignore wl_seat::WlSeat);
-delegate_noop!(State: ignore ZwpVirtualKeyboardManagerV1);
-delegate_noop!(State: ignore ZwpVirtualKeyboardV1);
-
-fn connect_wayland(wayland_display: Option<&str>) -> Result<Connection> {
-    match wayland_display {
-        None => Connection::connect_to_env().context("connecting to Wayland display from env"),
-        Some(name) => {
-            let path = if std::path::Path::new(name).is_absolute() {
-                PathBuf::from(name)
-            } else {
-                let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
-                    .context("XDG_RUNTIME_DIR not set for Wayland socket")?;
-                PathBuf::from(runtime_dir).join(name)
-            };
-            let stream = UnixStream::connect(&path)
-                .with_context(|| format!("connecting to Wayland socket {}", path.display()))?;
-            Connection::from_socket(stream)
-                .with_context(|| format!("initializing Wayland connection on {}", path.display()))
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct LayoutBounds {
@@ -142,14 +97,7 @@ pub(super) struct Pointer {
 
 impl Pointer {
     pub fn open() -> Result<Self> {
-        Self::open_connection(connect_wayland(None)?)
-    }
-
-    pub fn open_on(wayland_display: &str) -> Result<Self> {
-        Self::open_connection(connect_wayland(Some(wayland_display))?)
-    }
-
-    fn open_connection(connection: Connection) -> Result<Self> {
+        let connection = Connection::connect_to_env()?;
         let (globals, queue) = registry_queue_init::<State>(&connection)?;
         let manager: ZwlrVirtualPointerManagerV1 = globals
             .bind(&queue.handle(), 1..=2, ())
@@ -306,134 +254,6 @@ impl PointerBackend for Pointer {
 }
 
 impl Drop for Pointer {
-    fn drop(&mut self) {
-        self.release();
-        self.device.destroy();
-        let _ = self.connection.flush();
-    }
-}
-
-pub(super) struct VirtualKeyboard {
-    connection: Connection,
-    device: ZwpVirtualKeyboardV1,
-    xkb_state: xkbcommon::xkb::State,
-    start: Instant,
-    pressed: HashSet<u16>,
-}
-
-// `xkbcommon::xkb::State` wraps a raw pointer (`*mut xkb_state`) and isn't auto-Sync/Send,
-// though it is only mutated under `VirtualInputDevice`'s exclusive `&mut self`.
-unsafe impl Send for VirtualKeyboard {}
-unsafe impl Sync for VirtualKeyboard {}
-
-impl VirtualKeyboard {
-    pub fn open_on(wayland_display: &str) -> Result<Self> {
-        use std::io::Write;
-        use xkbcommon::xkb;
-
-        let connection = connect_wayland(Some(wayland_display))?;
-        let (globals, queue) = registry_queue_init::<State>(&connection)?;
-        let seat: wl_seat::WlSeat = globals
-            .bind(&queue.handle(), 1..=9, ())
-            .context("binding wl_seat")?;
-        let manager: ZwpVirtualKeyboardManagerV1 = globals
-            .bind(&queue.handle(), 1..=1, ())
-            .context("binding zwp_virtual_keyboard_manager_v1")?;
-        let device = manager.create_virtual_keyboard(&seat, &queue.handle(), ());
-
-        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-        let keymap = xkb::Keymap::new_from_names(
-            &ctx,
-            "",
-            "",
-            "us",
-            "",
-            None,
-            xkb::KEYMAP_COMPILE_NO_FLAGS,
-        )
-        .context("compiling default us XKB keymap")?;
-        let mut keymap_str = keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
-        keymap_str.push('\0');
-        let bytes = keymap_str.as_bytes();
-
-        let fd = unsafe {
-            let raw = libc::memfd_create(c"pico-xkb-keymap".as_ptr(), libc::MFD_CLOEXEC);
-            anyhow::ensure!(raw >= 0, "memfd_create failed");
-            OwnedFd::from_raw_fd(raw)
-        };
-        {
-            let mut f = std::fs::File::from(fd.try_clone()?);
-            f.write_all(bytes)?;
-        }
-        device.keymap(
-            wl_keyboard::KeymapFormat::XkbV1 as u32,
-            fd.as_fd(),
-            bytes.len() as u32,
-        );
-        connection.roundtrip()?;
-
-        let xkb_state = xkb::State::new(&keymap);
-        Ok(Self {
-            connection,
-            device,
-            xkb_state,
-            start: Instant::now(),
-            pressed: HashSet::new(),
-        })
-    }
-
-    fn time(&self) -> u32 {
-        self.start.elapsed().as_millis() as u32
-    }
-
-    pub fn key(&mut self, evdev_code: u16, down: bool) {
-        use xkbcommon::xkb;
-        if down {
-            if !self.pressed.insert(evdev_code) {
-                return;
-            }
-        } else if !self.pressed.remove(&evdev_code) {
-            return;
-        }
-        let dir = if down {
-            xkb::KeyDirection::Down
-        } else {
-            xkb::KeyDirection::Up
-        };
-        let state_val = if down {
-            wl_keyboard::KeyState::Pressed as u32
-        } else {
-            wl_keyboard::KeyState::Released as u32
-        };
-        self.device.key(self.time(), u32::from(evdev_code), state_val);
-        let changed = self
-            .xkb_state
-            .update_key(xkb::Keycode::new(u32::from(evdev_code) + 8), dir);
-        if changed
-            & (xkb::STATE_MODS_DEPRESSED
-                | xkb::STATE_MODS_LATCHED
-                | xkb::STATE_MODS_LOCKED
-                | xkb::STATE_LAYOUT_EFFECTIVE)
-            != 0
-        {
-            let depressed = self.xkb_state.serialize_mods(xkb::STATE_MODS_DEPRESSED);
-            let latched = self.xkb_state.serialize_mods(xkb::STATE_MODS_LATCHED);
-            let locked = self.xkb_state.serialize_mods(xkb::STATE_MODS_LOCKED);
-            let group = self.xkb_state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE);
-            self.device.modifiers(depressed, latched, locked, group);
-        }
-        let _ = self.connection.flush();
-    }
-
-    pub fn release(&mut self) {
-        let keys: Vec<u16> = self.pressed.iter().copied().collect();
-        for k in keys {
-            self.key(k, false);
-        }
-    }
-}
-
-impl Drop for VirtualKeyboard {
     fn drop(&mut self) {
         self.release();
         self.device.destroy();

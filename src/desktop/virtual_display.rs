@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -52,29 +52,12 @@ pub struct PipeWireSource {
     pub capture_size: Option<(u32, u32)>,
 }
 
-/// Screencopy target for a virtual display (either a headless compositor output or a
-/// compositor-managed virtual DRM output like `Virtual-1` on `vkms`).
+/// Screencopy target for a niri-managed virtual DRM output (e.g. `Virtual-1` via `vkms`).
 #[derive(Debug, Clone)]
 pub struct VirtualCaptureTarget {
-    pub wayland_display: Option<String>,
     pub output_name: String,
     pub width: u32,
     pub height: u32,
-}
-
-struct HeadlessCompositor {
-    child: Child,
-    wayland_display: String,
-    output_name: String,
-    config_dir: PathBuf,
-}
-
-impl Drop for HeadlessCompositor {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.config_dir);
-    }
 }
 
 enum ActiveVirtualBackend {
@@ -85,7 +68,6 @@ enum ActiveVirtualBackend {
     NiriDrmVirtual {
         output_name: String,
     },
-    HeadlessWayland(HeadlessCompositor),
 }
 
 pub struct ActiveVirtualDisplay {
@@ -172,7 +154,7 @@ impl VirtualDisplayManager {
     }
 
     /// Whether virtual display creation on the current desktop bypasses the Wayland ScreenCast
-    /// portal dialog (true on niri, which uses `Virtual-*` DRM outputs or headless `labwc`).
+    /// portal dialog (true on niri, which manages `Virtual-*` DRM outputs directly).
     pub fn uses_headless_on_current_desktop() -> bool {
         super::niri::active()
     }
@@ -180,8 +162,8 @@ impl VirtualDisplayManager {
     /// Create a virtual monitor.
     ///
     /// On niri (which does not implement `org.gnome.Mutter.ScreenCast.Session.RecordVirtual`),
-    /// prefers an inactive `Virtual-*` DRM output (e.g. `vkms`) if available, and otherwise
-    /// launches a headless `labwc` Wayland compositor with `zwlr_screencopy` + virtual input.
+    /// uses a niri-controlled `Virtual-*` DRM output (via `vkms`) so niri manages its layout,
+    /// windows, screencopy capture, and virtual pointer input natively.
     /// Elsewhere (KDE Plasma 6, GNOME), uses `org.freedesktop.portal.ScreenCast` (`SourceType::Virtual`).
     pub async fn create_virtual_display(
         &self,
@@ -238,19 +220,50 @@ impl VirtualDisplayManager {
         let managed_outputs: Vec<String> = self
             .targets
             .read()
-            .map(|t| {
-                t.values()
-                    .filter(|v| v.wayland_display.is_none())
-                    .map(|v| v.output_name.clone())
-                    .collect()
-            })
+            .map(|t| t.values().map(|v| v.output_name.clone()).collect())
             .unwrap_or_default();
 
+        let output_name = tokio::task::spawn_blocking(move || -> Result<String> {
+            if let Some(name) = super::niri::find_available_virtual_output(&managed_outputs) {
+                return Ok(name);
+            }
+            if !std::path::Path::new("/sys/module/vkms").exists() {
+                let is_root = unsafe { libc::geteuid() } == 0;
+                let status = if is_root {
+                    Command::new("modprobe").arg("vkms").status()
+                } else {
+                    Command::new("pkexec").args(["modprobe", "vkms"]).status()
+                };
+                if let Ok(st) = status
+                    && st.success()
+                {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < deadline {
+                        if let Some(name) =
+                            super::niri::find_available_virtual_output(&managed_outputs)
+                        {
+                            return Ok(name);
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+            super::niri::find_available_virtual_output(&managed_outputs).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no Virtual-* output available in niri; load the `vkms` kernel module (e.g. `sudo modprobe vkms` or `boot.kernelModules = [\"vkms\"]` on NixOS) so niri can control virtual displays"
+                )
+            })
+        })
+        .await
+        .context("niri Virtual output lookup panicked")??;
+
+        let out_for_pos = output_name.clone();
         let existing = tokio::task::spawn_blocking(detect_displays)
             .await
             .unwrap_or_default();
         let origin_x = existing
             .iter()
+            .filter(|d| d.display_name != out_for_pos)
             .filter_map(|d| {
                 d.current_resolution
                     .as_ref()
@@ -258,75 +271,34 @@ impl VirtualDisplayManager {
             })
             .fold(0.0_f32, f32::max);
 
-        if let Some(output_name) = tokio::task::spawn_blocking(move || {
-            super::niri::find_inactive_virtual_output(&managed_outputs)
+        let out_c = output_name.clone();
+        tokio::task::spawn_blocking(move || {
+            let logical_right = super::niri::Layout::query()
+                .map(|l| {
+                    l.rects()
+                        .into_iter()
+                        .filter(|(n, _)| n != &out_c)
+                        .map(|(_, r)| r.x + r.width)
+                        .max()
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            super::niri::set_virtual_output_enabled(
+                &out_c,
+                true,
+                width,
+                height,
+                fps,
+                Some((logical_right, 0)),
+            )
         })
         .await
-        .ok()
-        .flatten()
-        {
-            let out_c = output_name.clone();
-            tokio::task::spawn_blocking(move || {
-                super::niri::set_virtual_output_enabled(&out_c, true, width, height, fps)
-            })
-            .await
-            .context("niri Virtual output task panicked")??;
-
-            let info = DisplayInfo {
-                display_id: display_id.to_string(),
-                display_type: DisplayType::KDisplayTypePicoVirtual as i32,
-                display_name: output_name.clone(),
-                refresh_rate_khz: fps.max(60) as i32 * 1000,
-                main_display: false,
-                connected: true,
-                capturable: Some(true),
-                origin_x,
-                origin_y: 0.0,
-                current_resolution: Some(Resolution {
-                    width: width as f32,
-                    height: height as f32,
-                    scale: 1.0,
-                }),
-                resolution_list: super::display::standard_resolutions(width as f32, height as f32),
-                rotation_clockwise_degree: 0,
-            };
-            if let Ok(mut t) = self.targets.write() {
-                t.insert(
-                    display_id.to_string(),
-                    VirtualCaptureTarget {
-                        wayland_display: None,
-                        output_name: output_name.clone(),
-                        width,
-                        height,
-                    },
-                );
-            }
-            self.inner.lock().await.insert(
-                display_id.to_string(),
-                ActiveVirtualDisplay {
-                    display_id: display_id.to_string(),
-                    pipewire_node_id: 0,
-                    info: info.clone(),
-                    backend: Some(ActiveVirtualBackend::NiriDrmVirtual {
-                        output_name: output_name.clone(),
-                    }),
-                },
-            );
-            info!(id = %display_id, output = %output_name, width, height, "enabled niri Virtual DRM output");
-            return Ok((info, None));
-        }
-
-        let did = display_id.to_string();
-        let hc = tokio::task::spawn_blocking(move || {
-            spawn_headless_labwc(&did, width, height, fps)
-        })
-        .await
-        .context("headless labwc task panicked")??;
+        .context("niri Virtual output task panicked")??;
 
         let info = DisplayInfo {
             display_id: display_id.to_string(),
             display_type: DisplayType::KDisplayTypePicoVirtual as i32,
-            display_name: format!("PICO Virtual ({})", hc.wayland_display),
+            display_name: output_name.clone(),
             refresh_rate_khz: fps.max(60) as i32 * 1000,
             main_display: false,
             connected: true,
@@ -345,30 +317,24 @@ impl VirtualDisplayManager {
             t.insert(
                 display_id.to_string(),
                 VirtualCaptureTarget {
-                    wayland_display: Some(hc.wayland_display.clone()),
-                    output_name: hc.output_name.clone(),
+                    output_name: output_name.clone(),
                     width,
                     height,
                 },
             );
         }
-        info!(
-            id = %display_id,
-            wayland_display = %hc.wayland_display,
-            output = %hc.output_name,
-            width,
-            height,
-            "created headless Wayland virtual display (labwc) for niri"
-        );
         self.inner.lock().await.insert(
             display_id.to_string(),
             ActiveVirtualDisplay {
                 display_id: display_id.to_string(),
                 pipewire_node_id: 0,
                 info: info.clone(),
-                backend: Some(ActiveVirtualBackend::HeadlessWayland(hc)),
+                backend: Some(ActiveVirtualBackend::NiriDrmVirtual {
+                    output_name: output_name.clone(),
+                }),
             },
         );
+        info!(id = %display_id, output = %output_name, width, height, "enabled niri-controlled Virtual DRM output");
         Ok((info, None))
     }
 
@@ -785,38 +751,18 @@ impl VirtualDisplayManager {
             }
             Some(ActiveVirtualBackend::NiriDrmVirtual { output_name }) => {
                 let _ = tokio::task::spawn_blocking(move || {
-                    super::niri::set_virtual_output_enabled(&output_name, false, 0, 0, 0)
+                    super::niri::set_virtual_output_enabled(&output_name, false, 0, 0, 0, None)
                 })
                 .await;
-            }
-            Some(ActiveVirtualBackend::HeadlessWayland(hc)) => {
-                let _ = tokio::task::spawn_blocking(move || drop(hc)).await;
             }
             None => {}
         }
     }
 
-    /// Look up the screencopy target `(wayland_display_override, output_name)` for a
-    /// headless or DRM-virtual display managed by `VirtualDisplayManager`.
-    pub fn screencopy_target(&self, display_id: &str) -> Option<(Option<String>, String)> {
+    /// Look up the screencopy output name for a DRM-virtual display managed by `VirtualDisplayManager`.
+    pub fn screencopy_target(&self, display_id: &str) -> Option<String> {
         let t = self.targets.read().ok()?;
-        let entry = t.get(display_id)?;
-        Some((entry.wayland_display.clone(), entry.output_name.clone()))
-    }
-
-    /// List active headless Wayland virtual displays as `(display_id, wayland_display, w, h)`
-    /// for routing virtual pointer & keyboard events.
-    pub fn headless_displays(&self) -> Vec<(String, String, u32, u32)> {
-        let Ok(t) = self.targets.read() else {
-            return Vec::new();
-        };
-        t.iter()
-            .filter_map(|(id, v)| {
-                v.wayland_display
-                    .as_ref()
-                    .map(|wd| (id.clone(), wd.clone(), v.width, v.height))
-            })
-            .collect()
+        t.get(display_id).map(|e| e.output_name.clone())
     }
 
     /// Output names of DRM virtual displays managed by `VirtualDisplayManager` (so `detect_displays`
@@ -825,10 +771,7 @@ impl VirtualDisplayManager {
         let Ok(t) = self.targets.read() else {
             return Vec::new();
         };
-        t.values()
-            .filter(|v| v.wayland_display.is_none())
-            .map(|v| v.output_name.clone())
-            .collect()
+        t.values().map(|v| v.output_name.clone()).collect()
     }
 
     /// Look up the PipeWire node ID for an active virtual or physical portal display.
@@ -981,129 +924,4 @@ impl VirtualDisplayManager {
             .map(|v| (v.info.clone(), v.pipewire_node_id))
             .collect()
     }
-}
-
-fn spawn_headless_labwc(
-    display_id: &str,
-    width: u32,
-    height: u32,
-    fps: u32,
-) -> Result<HeadlessCompositor> {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let config_dir = base.join(format!("pico-vdisp-{}-{display_id}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&config_dir);
-    std::fs::create_dir_all(&config_dir)
-        .with_context(|| format!("creating virtual display config dir {}", config_dir.display()))?;
-
-    let menu_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<openbox_menu>
-  <menu id="root-menu" label="PICO Virtual Display">
-    <item label="Terminal">
-      <action name="Execute" command="sh -c 'for t in foot kitty alacritty wezterm konsole gnome-terminal xterm; do command -v $t >/dev/null && exec $t; done'" />
-    </item>
-    <item label="Launcher">
-      <action name="Execute" command="sh -c 'for l in fuzzel wofi rofi dmenu_run; do command -v $l >/dev/null && exec $l; done'" />
-    </item>
-    <separator />
-    <item label="Reconfigure">
-      <action name="Reconfigure" />
-    </item>
-  </menu>
-</openbox_menu>
-"#;
-    let rc_xml = r#"<?xml version="1.0"?>
-<labwc_config>
-  <core>
-    <decoration>server</decoration>
-  </core>
-</labwc_config>
-"#;
-    std::fs::write(config_dir.join("menu.xml"), menu_xml)?;
-    std::fs::write(config_dir.join("rc.xml"), rc_xml)?;
-
-    let marker = config_dir.join("wayland_display");
-    let startup_cmd = format!(
-        "sh -c 'printf \"%s\" \"$WAYLAND_DISPLAY\" > \"{}\"'",
-        marker.display()
-    );
-
-    let mut child = Command::new("labwc")
-        .arg("-C")
-        .arg(&config_dir)
-        .arg("-s")
-        .arg(&startup_cmd)
-        .env_remove("WAYLAND_DISPLAY")
-        .env_remove("DISPLAY")
-        .env("WLR_BACKENDS", "headless")
-        .env("WLR_HEADLESS_OUTPUTS", "1")
-        .env("WLR_LIBINPUT_NO_DEVICES", "1")
-        .env("XDG_CONFIG_HOME", &config_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("spawning headless labwc for niri virtual display (is labwc installed?)")?;
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut wayland_display = None;
-    while Instant::now() < deadline {
-        if let Ok(s) = std::fs::read_to_string(&marker) {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                wayland_display = Some(trimmed.to_string());
-                break;
-            }
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            let err = child
-                .stderr
-                .take()
-                .and_then(|mut s| {
-                    let mut buf = String::new();
-                    std::io::Read::read_to_string(&mut s, &mut buf).ok()?;
-                    Some(buf)
-                })
-                .unwrap_or_default();
-            let _ = std::fs::remove_dir_all(&config_dir);
-            anyhow::bail!("headless labwc exited early ({status}): {err}");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-
-    let Some(wayland_display) = wayland_display else {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = std::fs::remove_dir_all(&config_dir);
-        anyhow::bail!("timed out waiting for headless labwc WAYLAND_DISPLAY");
-    };
-
-    let output_name = "HEADLESS-1".to_string();
-    let mode_arg = format!("{width}x{height}@{fps}Hz");
-    match Command::new("wlr-randr")
-        .args(["--output", &output_name, "--custom-mode", &mode_arg])
-        .env("WAYLAND_DISPLAY", &wayland_display)
-        .env_remove("DISPLAY")
-        .output()
-    {
-        Ok(out) if !out.status.success() => {
-            warn!(
-                mode = %mode_arg,
-                stderr = %String::from_utf8_lossy(&out.stderr),
-                "wlr-randr custom-mode failed on headless labwc"
-            );
-        }
-        Err(e) => {
-            warn!("wlr-randr unavailable ({e}); headless virtual display stays at default size");
-        }
-        Ok(_) => {}
-    }
-
-    Ok(HeadlessCompositor {
-        child,
-        wayland_display,
-        output_name,
-        config_dir,
-    })
 }

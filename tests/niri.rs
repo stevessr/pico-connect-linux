@@ -271,10 +271,10 @@ fn live_niri_pointer() {
 }
 
 #[tokio::test]
-#[ignore = "requires an active niri session with labwc and wf-recorder"]
+#[ignore = "requires an active niri session with vkms Virtual-* output and wf-recorder"]
 async fn live_niri_virtual_display_stream_and_input() {
     use pico_connect_linux::{
-        desktop::{capture::spawn_desktop_video_streamer, input::VirtualInputDevice},
+        desktop::capture::spawn_desktop_video_streamer,
         media::dynamic_packet::VideoPacketFormat,
         media::encoder::{CaptureSource, EncoderBackend, VideoEncoderConfig},
         proto::ps_rpc::{package_config::PackageType, pico_connect::DisplayType},
@@ -291,21 +291,13 @@ async fn live_niri_virtual_display_stream_and_input() {
     let (vdisp, node_id) = mgr
         .create_virtual_display(1920, 1080, 60)
         .await
-        .expect("create niri virtual display");
+        .expect("create niri Virtual-* display (ensure vkms is loaded)");
     assert_eq!(
         vdisp.display_type,
         DisplayType::KDisplayTypePicoVirtual as i32
     );
     assert!(node_id.is_none());
-
-    let headless = mgr.headless_displays();
-    assert_eq!(headless.len(), 1);
-    assert_eq!(headless[0].0, vdisp.display_id);
-    assert_eq!((headless[0].2, headless[0].3), (1920, 1080));
-
-    let mut input = VirtualInputDevice::try_open();
-    input.set_headless_displays(&headless);
-    input.release_buttons();
+    assert!(vdisp.display_name.starts_with("Virtual-"));
 
     let (ctrl, _) = mpsc::channel(4);
     let (video, mut rx) = mpsc::channel(16);
@@ -349,5 +341,4 @@ async fn live_niri_virtual_display_stream_and_input() {
         "expected >= 5 encoded frames from niri virtual display, got {frames}"
     );
     assert!(mgr.close_virtual_display(&vdisp.display_id).await);
-    assert!(mgr.headless_displays().is_empty());
 }

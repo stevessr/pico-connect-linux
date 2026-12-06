@@ -91,6 +91,10 @@ struct Args {
     #[arg(long, value_enum, default_value_t = CaptureArg::Auto)]
     capture: CaptureArg,
 
+    /// Primary display output name (e.g. eDP-1, DP-1, HDMI-A-1; defaults to built-in eDP-* display on niri/DRM)
+    #[arg(long)]
+    primary_display: Option<String>,
+
     /// Video packetization mode
     #[arg(long, value_enum, default_value_t = PackageArg::Auto)]
     package: PackageArg,
@@ -402,6 +406,7 @@ async fn main() -> anyhow::Result<()> {
         osc_enabled: !args.no_osc,
         audio_keep_pc_output: args.keep_pc_audio,
         audio_keep_pc_mic: args.keep_pc_mic,
+        primary_display: args.primary_display,
         osc_target: args.osc_target,
     };
 

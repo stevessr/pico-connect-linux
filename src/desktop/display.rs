@@ -8,11 +8,46 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::{OnceLock, RwLock};
 
 use anyhow::{Context, Result};
 use tracing::info;
 
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, DisplayType, Resolution};
+
+static PRIMARY_DISPLAY: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+
+fn primary_lock() -> &'static RwLock<Option<String>> {
+    PRIMARY_DISPLAY.get_or_init(|| RwLock::new(None))
+}
+
+/// Set the user-configured primary display output name (e.g. from `--primary-display`).
+pub fn set_primary_display(name: Option<String>) {
+    let cleaned = name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if let Ok(mut g) = primary_lock().write() {
+        *g = cleaned;
+    }
+}
+
+/// Return the user-configured primary display output name, if any.
+pub fn primary_display() -> Option<String> {
+    primary_lock().read().ok().and_then(|g| g.clone())
+}
+
+fn apply_primary_override(displays: &mut [DisplayInfo], target: &str) {
+    let Some(idx) = displays
+        .iter()
+        .position(|d| d.display_name.eq_ignore_ascii_case(target))
+    else {
+        return;
+    };
+    let (ax, ay) = (displays[idx].origin_x, displays[idx].origin_y);
+    for (i, d) in displays.iter_mut().enumerate() {
+        d.main_display = i == idx;
+        d.origin_x -= ax;
+        d.origin_y -= ay;
+    }
+}
 
 /// Exact logical geometry of a physical monitor in the Wayland compositor coordinate space
 /// (matching KDE `kscreen-doctor -j` `pos` and `size / scale`).
@@ -129,10 +164,16 @@ pub fn detect_logical_rects_bounded(
 }
 
 pub fn detect_displays() -> Vec<DisplayInfo> {
+    let override_name = primary_display();
     for backend in super::backend::chain() {
-        if let Some(displays) = backend.detect_displays()
+        if let Some(mut displays) = backend.detect_displays()
             && !displays.is_empty()
         {
+            if backend.name() != "niri"
+                && let Some(ref target) = override_name
+            {
+                apply_primary_override(&mut displays, target);
+            }
             return displays;
         }
     }
@@ -142,9 +183,14 @@ pub fn detect_displays() -> Vec<DisplayInfo> {
 /// Apply display `origin_x`/`origin_y` coordinates back to the Linux desktop (niri IPC,
 /// `kscreen-doctor` on KDE Plasma, `xrandr` on X11 — first backend that can).
 pub fn apply_os_display_layout(displays: &[DisplayInfo]) -> Result<String> {
+    let on_niri = super::niri::active();
     let physical: Vec<&DisplayInfo> = displays
         .iter()
-        .filter(|d| d.display_type != DisplayType::KDisplayTypePicoVirtual as i32 && d.connected)
+        .filter(|d| {
+            d.connected
+                && (d.display_type != DisplayType::KDisplayTypePicoVirtual as i32
+                    || (on_niri && d.display_name.starts_with("Virtual-")))
+        })
         .collect();
     if physical.is_empty() {
         return Ok("No physical displays available to apply layout".to_string());
@@ -519,6 +565,18 @@ pub(super) fn detect_via_kscreen() -> Option<Vec<DisplayInfo>> {
         d.display_id = (idx + 1).to_string();
     }
 
+    if let Some(edp_idx) = out
+        .iter()
+        .position(|d| d.display_name.to_ascii_lowercase().contains("edp"))
+    {
+        let (ax, ay) = (out[edp_idx].origin_x, out[edp_idx].origin_y);
+        for (i, d) in out.iter_mut().enumerate() {
+            d.main_display = i == edp_idx;
+            d.origin_x -= ax;
+            d.origin_y -= ay;
+        }
+    }
+
     Some(out)
 }
 
@@ -627,6 +685,18 @@ pub(super) fn detect_via_drm() -> Option<Vec<DisplayInfo>> {
         origin_x += w;
     }
 
+    if let Some(edp_idx) = out
+        .iter()
+        .position(|d| d.display_name.to_ascii_lowercase().contains("edp"))
+    {
+        let (ax, ay) = (out[edp_idx].origin_x, out[edp_idx].origin_y);
+        for (i, d) in out.iter_mut().enumerate() {
+            d.main_display = i == edp_idx;
+            d.origin_x -= ax;
+            d.origin_y -= ay;
+        }
+    }
+
     Some(out)
 }
 
@@ -689,5 +759,17 @@ pub(super) fn detect_via_xrandr() -> Option<Vec<DisplayInfo>> {
     for (idx, d) in out.iter_mut().enumerate() {
         d.display_id = (idx + 1).to_string();
     }
+    if let Some(edp_idx) = out
+        .iter()
+        .position(|d| d.display_name.to_ascii_lowercase().contains("edp"))
+    {
+        let (ax, ay) = (out[edp_idx].origin_x, out[edp_idx].origin_y);
+        for (i, d) in out.iter_mut().enumerate() {
+            d.main_display = i == edp_idx;
+            d.origin_x -= ax;
+            d.origin_y -= ay;
+        }
+    }
+
     Some(out)
 }

@@ -128,9 +128,31 @@ impl Layout {
         })
     }
 
-    // niri has no primary output. Connector order, unlike focus/position, does
-    // not change when the user moves a window or rearranges their monitors.
-    fn axes(&self) -> (Axis, Axis, f64, f64) {
+    // niri has no primary output. Default to the first enabled built-in `eDP*` panel
+    // (or the user-configured `--primary-display`), falling back to connector order.
+    fn primary_output_name<'a>(&'a self, primary_override: Option<&str>) -> Option<&'a str> {
+        if let Some(target) = primary_override {
+            if let Some((name, _, _)) = self
+                .enabled()
+                .find(|(name, _, _)| name.eq_ignore_ascii_case(target))
+            {
+                return Some(name.as_str());
+            }
+            tracing::warn!(
+                primary = target,
+                "configured primary display is not an active niri output; falling back to default"
+            );
+        }
+        if let Some((name, _, _)) = self
+            .enabled()
+            .find(|(name, _, _)| name.to_ascii_lowercase().starts_with("edp"))
+        {
+            return Some(name.as_str());
+        }
+        self.enabled().next().map(|(name, _, _)| name.as_str())
+    }
+
+    fn axes(&self, primary_override: Option<&str>) -> (Axis, Axis, f64, f64) {
         let axis = |horizontal| {
             Axis::new(
                 self.enabled()
@@ -153,25 +175,36 @@ impl Layout {
             )
         };
         let (x, y) = (axis(true), axis(false));
-        let (ax, ay) = self.enabled().next().map_or((0., 0.), |(_, l, _)| {
+        let primary = self.primary_output_name(primary_override);
+        let anchor = primary
+            .and_then(|p| self.enabled().find(|(name, _, _)| name.as_str() == p))
+            .or_else(|| self.enabled().next());
+        let (ax, ay) = anchor.map_or((0., 0.), |(_, l, _)| {
             (x.map(l.x.into(), false), y.map(l.y.into(), false))
         });
         (x, y, ax, ay)
     }
 
     pub(super) fn displays(&self) -> Vec<DisplayInfo> {
-        let (x, y, ax, ay) = self.axes();
+        let primary_override = super::display::primary_display();
+        self.displays_with_primary(primary_override.as_deref())
+    }
+
+    pub(super) fn displays_with_primary(&self, primary_override: Option<&str>) -> Vec<DisplayInfo> {
+        let primary = self.primary_output_name(primary_override);
+        let (x, y, ax, ay) = self.axes(primary_override);
         self.enabled()
             .enumerate()
             .map(|(idx, (name, l, m))| {
                 // The ScreenCast stream is already transformed by the compositor.
                 let (w, h) = l.pixels(m);
+                let is_main = primary.is_some_and(|p| p == name.as_str());
                 DisplayInfo {
                     display_id: (idx + 1).to_string(),
                     display_name: name.clone(),
                     display_type: DisplayType::KDisplayTypePhysical as i32,
                     connected: true,
-                    main_display: idx == 0,
+                    main_display: is_main,
                     capturable: Some(true),
                     refresh_rate_khz: m.refresh_rate,
                     origin_x: (x.map(l.x.into(), false) - ax).round() as f32,
@@ -205,7 +238,16 @@ impl Layout {
     }
 
     pub(super) fn apply(&self, displays: &[&DisplayInfo]) -> Result<String> {
-        let (axis_x, axis_y, ax, ay) = self.axes();
+        let primary_override = super::display::primary_display();
+        self.apply_with_primary(displays, primary_override.as_deref())
+    }
+
+    pub(super) fn apply_with_primary(
+        &self,
+        displays: &[&DisplayInfo],
+        primary_override: Option<&str>,
+    ) -> Result<String> {
+        let (axis_x, axis_y, ax, ay) = self.axes(primary_override);
         let mut changes = Vec::new();
         for d in displays {
             let name = d.display_name.as_str();
@@ -269,8 +311,9 @@ pub(super) fn cast_outputs() -> HashMap<u32, String> {
     parse_cast_outputs(&out.stdout)
 }
 
-/// Find an inactive `Virtual-*` output in niri (e.g. from `vkms`), if present.
-pub(super) fn find_inactive_virtual_output(exclude: &[String]) -> Option<String> {
+/// Find an available `Virtual-*` output in niri (e.g. from `vkms`), preferring inactive ones
+/// first and falling back to an unmanaged enabled `Virtual-*` output.
+pub(super) fn find_available_virtual_output(exclude: &[String]) -> Option<String> {
     let layout = Layout::query().ok()?;
     layout
         .outputs
@@ -279,6 +322,12 @@ pub(super) fn find_inactive_virtual_output(exclude: &[String]) -> Option<String>
             name.starts_with("Virtual-")
                 && o.logical.is_none()
                 && !exclude.iter().any(|e| e == *name)
+        })
+        .or_else(|| {
+            layout
+                .outputs
+                .iter()
+                .find(|(name, _)| name.starts_with("Virtual-") && !exclude.iter().any(|e| e == *name))
         })
         .map(|(name, _)| name.clone())
 }
@@ -290,6 +339,7 @@ pub(super) fn set_virtual_output_enabled(
     width: u32,
     height: u32,
     fps: u32,
+    pos: Option<(i32, i32)>,
 ) -> Result<()> {
     let action = if enable { "on" } else { "off" };
     let out = Command::new("niri")
@@ -314,6 +364,31 @@ pub(super) fn set_virtual_output_enabled(
                 mode = %mode,
                 "niri custom-mode failed: {}",
                 String::from_utf8_lossy(&mo.stderr)
+            );
+        }
+    }
+    if enable && let Some((x, y)) = pos {
+        let pos_out = Command::new("niri")
+            .args([
+                "msg",
+                "output",
+                name,
+                "position",
+                "set",
+                "--",
+                &x.to_string(),
+                &y.to_string(),
+            ])
+            .output();
+        if let Ok(po) = pos_out
+            && !po.status.success()
+        {
+            tracing::warn!(
+                output = name,
+                x,
+                y,
+                "niri virtual output position set failed: {}",
+                String::from_utf8_lossy(&po.stderr)
             );
         }
     }
@@ -343,19 +418,36 @@ mod tests {
             "eDP-1":{"modes":[{"width":2560,"height":1600,"refresh_rate":165002}],"current_mode":0,"logical":{"x":-1706,"y":-30,"width":1706,"height":1066,"scale":1.5,"transform":"Normal"}},
             "DP-1":{"modes":[{"width":800,"height":600,"refresh_rate":60000},{"width":1920,"height":1200,"refresh_rate":59997}],"current_mode":1,"logical":{"x":0,"y":10,"width":1200,"height":1920,"scale":1.0,"transform":"Flipped90"}}
         }"#).unwrap()};
-        let displays = layout.displays();
+        let displays = layout.displays_with_primary(None);
         assert_eq!(displays.len(), 2);
-        let m = &displays[0];
-        assert!(m.main_display);
+        // Built-in eDP-1 is the default primary display when no override is given.
+        let m = displays.iter().find(|d| d.main_display).unwrap();
         assert_eq!(
             (&*m.display_id, &*m.display_name, m.refresh_rate_khz),
-            ("1", "DP-1", 59997)
+            ("2", "eDP-1", 165002)
         );
-        let r = m.current_resolution.unwrap();
+        assert_eq!((m.origin_x, m.origin_y), (0., 0.));
+        let dp = displays.iter().find(|d| d.display_name == "DP-1").unwrap();
+        assert!(!dp.main_display);
+        let r = dp.current_resolution.unwrap();
         assert_eq!((r.width, r.height, r.scale), (1200., 1920., 1.));
-        assert_eq!((displays[1].origin_x, displays[1].origin_y), (-2560., -60.));
+        assert_eq!((dp.origin_x, dp.origin_y), (2560., 60.));
         assert_eq!(layout.rects()["eDP-1"].x, -1706);
-        layout.apply(&displays.iter().collect::<Vec<_>>()).unwrap();
+        layout
+            .apply_with_primary(&displays.iter().collect::<Vec<_>>(), None)
+            .unwrap();
+
+        // Explicit --primary-display override selects DP-1 as primary.
+        let custom = layout.displays_with_primary(Some("DP-1"));
+        let dp_custom = custom.iter().find(|d| d.display_name == "DP-1").unwrap();
+        let edp_custom = custom.iter().find(|d| d.display_name == "eDP-1").unwrap();
+        assert!(dp_custom.main_display);
+        assert!(!edp_custom.main_display);
+        assert_eq!((dp_custom.origin_x, dp_custom.origin_y), (0., 0.));
+        assert_eq!((edp_custom.origin_x, edp_custom.origin_y), (-2560., -60.));
+        layout
+            .apply_with_primary(&custom.iter().collect::<Vec<_>>(), Some("DP-1"))
+            .unwrap();
     }
     #[test]
     fn cast_mapping_uses_granted_node_and_output_only() {

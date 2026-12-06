@@ -183,6 +183,9 @@ pub struct ServerConfig {
     pub audio_keep_pc_output: bool,
     /// While streaming, keep the PC's default microphone (default: switch to the headset mic).
     pub audio_keep_pc_mic: bool,
+    /// Optional primary display output name (e.g. `eDP-1`, `DP-1`, `HDMI-A-1`).
+    /// When `None`, niri and DRM default to the first `eDP*` built-in panel if present.
+    pub primary_display: Option<String>,
 }
 
 /// Session id of the DP-VR session that owns the PICO DP output (0 = none). KDE must keep the
@@ -297,6 +300,7 @@ impl Default for ServerConfig {
             osc_target: "127.0.0.1:9000".parse().unwrap(),
             audio_keep_pc_output: false,
             audio_keep_pc_mic: false,
+            primary_display: None,
         }
     }
 }
@@ -869,8 +873,6 @@ impl PeerSession {
 
     fn sync_displays_to_runtime(&mut self) {
         self.input.set_layout(&self.displays);
-        let headless = self.vdisp_mgr.headless_displays();
-        self.input.set_headless_displays(&headless);
         if let Some(st) = &self.status
             && let Ok(mut guard) = st.write()
         {
