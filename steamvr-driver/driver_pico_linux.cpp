@@ -4435,17 +4435,17 @@ public:
         }
         if (fov_changed) {
             vr::HmdRect2_t rect_l{};
-            // HmdRect2_t holds tangents of the half-angles, exactly like the values the headset
-            // reports, so they are copied straight through (no extra tan()).
-            rect_l.vTopLeft.v[0] = new_left_fov[0];
-            rect_l.vTopLeft.v[1] = -new_left_fov[2];
-            rect_l.vBottomRight.v[0] = new_left_fov[1];
-            rect_l.vBottomRight.v[1] = -new_left_fov[3];
+            // FOV arrives as half-angles in radians; HmdRect2_t (and GetProjectionRaw) use
+            // tangents, so the conversion is mandatory here.
+            rect_l.vTopLeft.v[0] = std::tan(new_left_fov[0]);
+            rect_l.vTopLeft.v[1] = std::tan(-new_left_fov[2]);
+            rect_l.vBottomRight.v[0] = std::tan(new_left_fov[1]);
+            rect_l.vBottomRight.v[1] = std::tan(-new_left_fov[3]);
             vr::HmdRect2_t rect_r{};
-            rect_r.vTopLeft.v[0] = new_right_fov[0];
-            rect_r.vTopLeft.v[1] = -new_right_fov[2];
-            rect_r.vBottomRight.v[0] = new_right_fov[1];
-            rect_r.vBottomRight.v[1] = -new_right_fov[3];
+            rect_r.vTopLeft.v[0] = std::tan(new_right_fov[0]);
+            rect_r.vTopLeft.v[1] = std::tan(-new_right_fov[2]);
+            rect_r.vBottomRight.v[0] = std::tan(new_right_fov[1]);
+            rect_r.vBottomRight.v[1] = std::tan(-new_right_fov[3]);
             vr::VRServerDriverHost()->SetDisplayProjectionRaw(object_id_, rect_l, rect_r);
             vr::VREvent_Data_t ev{};
             vr::VRServerDriverHost()->VendorSpecificEvent(
@@ -4499,15 +4499,16 @@ public:
 
     void GetProjectionRaw(vr::EVREye eEye, float* pfLeft, float* pfRight, float* pfTop, float* pfBottom) override {
         std::lock_guard<std::mutex> lk(mu_);
-        // fov_ang_* values are already tangents of half-angles: that is the unit the headset
-        // reports in FovChangedEvent::FovInfo (PICO 4 Ultra sends -0.9075..0.9075, i.e. 42.2 deg)
-        // and the unit the defaults use. Running them through tan() again served SteamVR a 52 deg
-        // half-FOV, stretching every rendered frame outward toward the edges.
+        // FovChangedEvent::FovInfo carries half-angles in radians; SteamVR wants tangents
+        // (PICO 4 Ultra reports 0.9075 rad = 52 deg half-FOV, i.e. the ~105 deg panel spec).
+        // Passing the radians through unconverted made SteamVR render an 85 deg FOV and the
+        // headset magnify it, which showed up as stretched picture towards the edges.
+        auto to_tan = [](float v) { return std::tan(v); };
         const float* f = (eEye == vr::Eye_Left) ? left_fov_ : right_fov_;
-        *pfLeft = std::min(f[0], -1e-4f);
-        *pfRight = std::max(f[1], 1e-4f);
-        *pfTop = std::max(-f[2], 1e-4f);
-        *pfBottom = std::min(-f[3], -1e-4f);
+        *pfLeft = std::min(to_tan(f[0]), -1e-4f);
+        *pfRight = std::max(to_tan(f[1]), 1e-4f);
+        *pfTop = std::max(to_tan(-f[2]), 1e-4f);
+        *pfBottom = std::min(to_tan(-f[3]), -1e-4f);
     }
 
     vr::DistortionCoordinates_t ComputeDistortion(vr::EVREye, float fU, float fV) override {
