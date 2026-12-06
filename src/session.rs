@@ -354,8 +354,7 @@ impl ServerConfig {
 
     fn reported_app_version(&self, peer_name: Option<&str>) -> &str {
         self.app_version_name.as_deref().unwrap_or_else(|| {
-            if peer_name.is_some_and(|s| ["PICO 4 Ultra", "A9210", "P4U"].iter()
-                .any(|name| s.trim().eq_ignore_ascii_case(name))) {
+            if peer_name.is_some_and(is_p4u_device_name) {
                 "10.6.6"
             } else {
                 DEFAULT_APP_VERSION
@@ -1033,11 +1032,19 @@ impl PeerSession {
     /// PICO Connect 10.6.6 (PICO 4 Ultra) reports swapped thumbstick axes in
     /// `ControllerButtonEvent`; the desktop joystick scroll compensates for it.
     fn is_legacy_10_6_6(&self) -> bool {
-        self.hmd_device_info.as_ref().is_some_and(|d| {
-            ["PICO 4 Ultra", "A9210", "P4U"]
-                .iter()
-                .any(|n| d.device_name.trim().eq_ignore_ascii_case(n))
-        })
+        self.hmd_device_info
+            .as_ref()
+            .is_some_and(|d| is_p4u_device_name(&d.device_name))
+    }
+
+    /// PICO 4 Ultra (10.6.6) has no eye-tracking hardware, so eye-tracking capability/state
+    /// must not be reported or enabled for it.
+    fn hmd_supports_eye_tracking(&self) -> bool {
+        device_supports_eye_tracking(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()))
+    }
+
+    fn should_enable_eye_tracking(&self) -> bool {
+        self.cfg.enable_eye_tracking && self.hmd_supports_eye_tracking()
     }
 
     /// Headsets running 10.6.6 (PICO 4 Ultra / A9210) whose `AADTModuleGLES` runs Fixed-AADT
@@ -1645,7 +1652,9 @@ impl PeerSession {
             }
             TrackingControlCmd::SetEyeTracking { enable } => {
                 self.cfg.enable_eye_tracking = enable;
-                self.send_eye_tracking_state(enable).await?;
+                if self.hmd_supports_eye_tracking() {
+                    self.send_eye_tracking_state(enable).await?;
+                }
             }
             TrackingControlCmd::SetHandTracking { enable } => {
                 self.cfg.enable_hand_tracking = enable;
@@ -3229,7 +3238,7 @@ impl PeerSession {
                             .send_face_tracking_state(true, self.cfg.face_tracking_mode)
                             .await;
                     }
-                    if self.cfg.enable_eye_tracking {
+                    if self.should_enable_eye_tracking() {
                         let _ = self.send_eye_tracking_state(true).await;
                     }
                     if self.cfg.enable_hand_tracking {
@@ -3607,7 +3616,7 @@ impl PeerSession {
                                     .send_face_tracking_state(true, self.cfg.face_tracking_mode)
                                     .await;
                             }
-                            if self.cfg.enable_eye_tracking {
+                            if self.should_enable_eye_tracking() {
                                 let _ = self.send_eye_tracking_state(true).await;
                             }
                             if self.cfg.enable_hand_tracking {
@@ -3736,7 +3745,9 @@ impl PeerSession {
                 }
             }
             event_types::EYE_TRACKING_DATA => {
-                if let Ok(ev) = EyeTrackingDataEvent::decode(em.contents.as_slice()) {
+                if self.hmd_supports_eye_tracking()
+                    && let Ok(ev) = EyeTrackingDataEvent::decode(em.contents.as_slice())
+                {
                     self.vr_hub.on_eye_tracking(&ev);
                 }
             }
@@ -4969,7 +4980,7 @@ impl PeerSession {
                 self.vr_driver_height,
                 self.vr_driver_fps,
                 self.cfg.enable_face_tracking,
-                self.cfg.enable_eye_tracking
+                self.should_enable_eye_tracking()
             ),
         );
         Ok(())
@@ -5216,6 +5227,16 @@ mod headset_version_tests {
         cfg.app_version_name = Some(DEFAULT_APP_VERSION.to_owned());
         assert_eq!(cfg.app_info(Some("PICO 4 Ultra")).app_version_name, DEFAULT_APP_VERSION);
     }
+
+    #[test]
+    fn p4u_does_not_report_eye_tracking_capability() {
+        assert!(!device_supports_eye_tracking(Some("PICO 4 Ultra")));
+        assert!(!device_supports_eye_tracking(Some(" A9210 ")));
+        assert!(!device_supports_eye_tracking(Some("p4u")));
+        assert!(device_supports_eye_tracking(Some("PICO 4")));
+        assert!(device_supports_eye_tracking(Some("PICO Space Pro")));
+        assert!(device_supports_eye_tracking(None));
+    }
 }
 
 
@@ -5242,6 +5263,16 @@ pub(crate) fn calc_fixed_aadt_dim(render_dim: u32, large_size: bool) -> u32 {
         (render_dim * 2) / 3
     };
     ((raw + 63) & !63).max(320)
+}
+
+fn is_p4u_device_name(name: &str) -> bool {
+    ["PICO 4 Ultra", "A9210", "P4U"]
+        .iter()
+        .any(|n| name.trim().eq_ignore_ascii_case(n))
+}
+
+fn device_supports_eye_tracking(peer_name: Option<&str>) -> bool {
+    !peer_name.is_some_and(is_p4u_device_name)
 }
 
 /// Whether a headset reporting the given PICO Connect app version uses Fixed-AADT expansion
