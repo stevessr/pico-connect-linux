@@ -110,14 +110,17 @@ impl PicoDynamicHeader {
         for &v in &self.pose.position {
             buf.put_f32_le(v);
         }
-        if !legacy {
-            buf.put_f32_le(self.gaze_x);
-            buf.put_f32_le(self.gaze_y);
-        }
+        buf.put_f32_le(self.gaze_x);
+        buf.put_f32_le(self.gaze_y);
         buf.put_i64(self.timestamp_ns);
-        buf.put_u32(self.stat_encode_start);
-        buf.put_u32(self.stat_encode_finish);
+        // The legacy header is the 60-byte header truncated right after the timestamp: the
+        // access unit starts at byte 48 and the three statistic fields are absent. The
+        // timestamp must therefore stay at 0x28..0x30. Writing the statistics here instead
+        // put a zero where the headset reads the pose timestamp, so it computed every frame as
+        // expired and dropped it.
         if !legacy {
+            buf.put_u32(self.stat_encode_start);
+            buf.put_u32(self.stat_encode_finish);
             buf.put_u32(self.stat_present_cost);
         }
         debug_assert_eq!(buf.len(), header_size);
@@ -335,15 +338,21 @@ mod tests {
     #[test]
     fn legacy_dynamic_starts_annex_b_at_byte_48() {
         let header = PicoDynamicHeader {
-            frame_index: 7, pose: PoseHeader::identity(), timestamp_ns: 42,
-            stat_encode_start: 11, stat_encode_finish: 13, ..Default::default()
+            frame_index: 7, pose: PoseHeader::identity(), gaze_x: 0.25, gaze_y: 0.75,
+            timestamp_ns: 42, stat_encode_start: 11, stat_encode_finish: 13,
+            stat_present_cost: 17,
         };
         let au = [0, 0, 0, 1, 0x40, 1];
         let pkt = header.serialize_versioned(&au, true);
-        assert_eq!(&pkt[32..40], &42i64.to_be_bytes());
-        assert_eq!(&pkt[40..44], &11u32.to_be_bytes());
-        assert_eq!(&pkt[44..48], &13u32.to_be_bytes());
+        // Truncated 60-byte header: the timestamp keeps its 0x28..0x30 offset, gaze is present
+        // and the statistic fields are dropped, so the access unit starts at byte 48.
+        assert_eq!(&pkt[0..4], &7u32.to_be_bytes());
+        assert_eq!(&pkt[32..36], &0.25f32.to_le_bytes());
+        assert_eq!(&pkt[36..40], &0.75f32.to_le_bytes());
+        assert_eq!(&pkt[40..48], &42i64.to_be_bytes());
         assert_eq!(&pkt[48..], &au);
+        assert_eq!(&header.serialize(&au)[40..48], &42i64.to_be_bytes());
+        assert_eq!(&header.serialize(&au)[48..52], &11u32.to_be_bytes());
         assert_eq!(&header.serialize(&au)[60..], &au);
     }
 
