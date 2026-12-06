@@ -421,21 +421,34 @@ public:
         const int64_t period_ns = ModePeriodNs();
         if (period_ns <= 0) return WaitNextFlip(timeout_ns);
         std::unique_lock<std::mutex> lk(mu_);
-        const auto now = std::chrono::steady_clock::now();
-        auto anchor = (flip_seq_ > 0) ? last_flip_tp_ : now;
-        if (synth_last_ > anchor) anchor = synth_last_;
         const auto per = std::chrono::nanoseconds(period_ns);
-        auto target = anchor + per;
-        while (target <= now) target += per;
-        // Don't report two vblanks closer than half a period.
-        if (target - synth_last_ < per / 2) target += per;
-        const uint64_t seq = flip_seq_;
-        const auto deadline = now + std::chrono::nanoseconds(timeout_ns);
-        if (target > deadline) return false;
-        const bool flipped = cv_.wait_until(lk, target, [this, seq] { return flip_seq_ != seq || stop_.load(); });
-        if (stop_.load()) return false;
-        synth_last_ = flipped ? last_flip_tp_ : target;
-        return true;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout_ns);
+        for (;;) {
+            const auto now = std::chrono::steady_clock::now();
+            auto anchor = (flip_seq_ > 0) ? last_flip_tp_ : now;
+            if (synth_last_ > anchor) anchor = synth_last_;
+            auto target = anchor + per;
+            while (target <= now) target += per;
+            // Don't report two vblanks closer than half a period.
+            if (target - synth_last_ < per / 2) target += per;
+            const uint64_t seq = flip_seq_;
+            if (target > deadline) return false;
+            const bool flipped =
+                cv_.wait_until(lk, target, [this, seq] { return flip_seq_ != seq || stop_.load(); });
+            if (stop_.load()) return false;
+            if (!flipped) {
+                synth_last_ = target;
+                return true;
+            }
+            // A flip completing within half a period of the last reported vblank is that same
+            // vblank (the predicted clock drifts against the real one): re-anchor on it, but do not
+            // report it again. Reporting both doubled vsyncs to SteamVR whenever the announcer was
+            // waiting here right after a predicted one (no running-start sleep in between).
+            const auto gap = last_flip_tp_ > synth_last_ ? last_flip_tp_ - synth_last_ : synth_last_ - last_flip_tp_;
+            const bool same_vblank = synth_last_.time_since_epoch().count() != 0 && gap < per / 2;
+            synth_last_ = last_flip_tp_;
+            if (!same_vblank) return true;
+        }
     }
 
     int64_t ModePeriodNs() const {

@@ -19,6 +19,7 @@
 
 #include "dp_direct_output.h"
 #include "nvenc_direct.h"
+#include "dp_lead.h"
 #include "hand_gestures.h"
 #include "stream_aadt_spv.h"
 
@@ -1434,7 +1435,14 @@ public:
                         dp_async_present_tp_ = t_dp0;
                     }
                     if (dp_out_.IsKmsScanout() && KmsLeadMode() < 0) {
-                        if (dp_out_.IsKmsAsync()) {
+                        if (TrackGpuBound()) {
+                            // Frames are late anyway: no running start, and drop the samples so
+                            // adaptation later starts from fresh ones.
+                            pico_dp::LinuxDpDirectOutput::LeadSample discard;
+                            while (dp_out_.PopLeadSample(&discard)) {
+                            }
+                            lead_hist_n_ = 0;
+                        } else if (dp_out_.IsKmsAsync()) {
                             UpdateAdaptiveLeadAsync();
                         } else {
                             UpdateAdaptiveLead(t_dp2);
@@ -1878,6 +1886,35 @@ private:
             set_lead(target > lead ? target : std::max(target, lead - 250), "p98", p98);
             lead_hist_n_ = 0;
         }
+    }
+
+    // Below the refresh rate (GPU-bound app) the running start is switched off: see dp_lead.h.
+    // Returns whether the app is GPU-bound now.
+    bool TrackGpuBound() {
+        const uint64_t now_ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                             std::chrono::steady_clock::now().time_since_epoch())
+                                             .count());
+        const auto interval_ns = GetVsyncInterval().count();
+        const double refresh_hz = interval_ns > 0 ? 1e9 / double(interval_ns) : 90.0;
+        const int64_t lead = dp_lead_us_.load(std::memory_order_acquire);
+        switch (gpu_bound_.OnFrame(now_ms, refresh_hz)) {
+            case pico_dp::GpuBoundDetector::Change::Entered:
+                dp_lead_us_.store(0, std::memory_order_release);
+                pico_dp::DpLog("[pico_dp] KMS lead %lld -> 0 us (app below refresh rate: %.1f of %.1f fps)\n",
+                               static_cast<long long>(lead), gpu_bound_.LastFps(), refresh_hz);
+                break;
+            case pico_dp::GpuBoundDetector::Change::Left:
+                dp_lead_us_.store(kLeadStartUs, std::memory_order_release);
+                lead_ok_frames_ = 0;
+                lead_min_margin_ = INT64_MAX;
+                lead_hist_n_ = 0;
+                pico_dp::DpLog("[pico_dp] KMS lead 0 -> %lld us (app back at %.1f of %.1f fps)\n",
+                               static_cast<long long>(kLeadStartUs), gpu_bound_.LastFps(), refresh_hz);
+                break;
+            case pico_dp::GpuBoundDetector::Change::None:
+                break;
+        }
+        return gpu_bound_.Bound();
     }
 
     // Async KMS: adapt the running-start lead from landed flips. Keep the GPU-done -> vblank margin
@@ -3951,7 +3988,9 @@ private:
     std::chrono::steady_clock::time_point dp_last_hw_vblank_tp_{};
     int64_t dp_hw_vblank_period_ns_ = 11'118'600LL; // 89.939 Hz PICO Space Pro default
     static constexpr size_t kLeadHist = 180;  // 2 s at 90 Hz
-    std::atomic<int64_t> dp_lead_us_{5000};
+    static constexpr int64_t kLeadStartUs = 5000;
+    std::atomic<int64_t> dp_lead_us_{kLeadStartUs};
+    pico_dp::GpuBoundDetector gpu_bound_{};
     std::array<int64_t, kLeadHist> lead_hist_{};
     size_t lead_hist_n_ = 0;
     uint32_t lead_ok_frames_ = 0;
