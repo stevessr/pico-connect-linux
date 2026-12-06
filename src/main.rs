@@ -200,6 +200,18 @@ struct Args {
     #[arg(long)]
     no_edge_capture: bool,
 
+    /// Enable native single-contact touch input on niri instead of mouse pointer
+    #[arg(long, conflicts_with = "no_touch")]
+    touch: bool,
+
+    /// Disable native touch input on niri and use mouse pointer (overrides PICO_TOUCH_OUTPUT)
+    #[arg(long, conflicts_with = "touch")]
+    no_touch: bool,
+
+    /// Target niri output name for native touch input (implies --touch, e.g. eDP-1, DP-1; defaults to primary display)
+    #[arg(long, value_name = "OUTPUT", conflicts_with = "no_touch")]
+    touch_output: Option<String>,
+
     /// VR frame source (auto = SteamVR Direct-Mode / Vulkan SHM with 6DoF test scene fallback)
     #[arg(long, value_enum, default_value_t = VrSourceArg::Auto)]
     vr_source: VrSourceArg,
@@ -401,6 +413,9 @@ const ZH_CN_ARG_HELP: &[(&str, &str)] = &[
     ("performance_panel", "显示头显性能统计浮窗"),
     ("no_pch", "禁用 PC 到头显的反向键鼠共享（PCH）"),
     ("no_edge_capture", "不启用 Wayland 屏幕边缘穿越（鼠标移出桌面边缘进入头显）"),
+    ("touch", "在 niri 下启用原生单指触摸输入替代鼠标指针"),
+    ("no_touch", "在 niri 下禁用原生触摸输入并改用鼠标指针（覆盖 PICO_TOUCH_OUTPUT）"),
+    ("touch_output", "指定 niri 下原生触摸输入的目标显示器输出名称（自动启用 --touch，例如 eDP-1、DP-1；默认为主显示器）"),
     ("vr_source", "VR 画面源（auto = SteamVR 直连模式 / Vulkan 共享内存，失败时回退至 6DoF 测试场景）"),
     ("no_face_tracking", "禁用 PICO 面部追踪"),
     ("face_mode", "PICO 面部追踪模式（1=Face52, 2=混合面部+唇部+眼动, 4=面部+唇部, 8=仅唇部）"),
@@ -717,6 +732,18 @@ async fn main() -> anyhow::Result<()> {
         audio_keep_pc_mic: args.keep_pc_mic,
         primary_display: args.primary_display,
         max_virtual_displays: args.max_virtual_displays.clamp(1, 31),
+        touch_enabled: if args.no_touch {
+            Some(false)
+        } else if args.touch || args.touch_output.is_some() {
+            Some(true)
+        } else {
+            None
+        },
+        touch_output: if args.no_touch {
+            None
+        } else {
+            args.touch_output
+        },
         osc_target: args.osc_target,
     };
 
@@ -856,6 +883,36 @@ mod tests {
         assert!(en_help.contains("Linux PICO Connect"));
         assert!(en_help.contains("Usage:"));
         assert!(en_help.contains("Options:"));
+    }
+
+    #[test]
+    fn cli_touch_flags_and_conflicts() {
+        let def = Args::try_parse_from(["pico-connect-linux"]).unwrap();
+        assert!(!def.touch);
+        assert!(!def.no_touch);
+        assert!(def.touch_output.is_none());
+
+        let on = Args::try_parse_from(["pico-connect-linux", "--touch"]).unwrap();
+        assert!(on.touch);
+        assert!(!on.no_touch);
+
+        let out = Args::try_parse_from(["pico-connect-linux", "--touch-output", "DP-1"]).unwrap();
+        assert_eq!(out.touch_output.as_deref(), Some("DP-1"));
+
+        let off = Args::try_parse_from(["pico-connect-linux", "--no-touch"]).unwrap();
+        assert!(off.no_touch);
+        assert!(!off.touch);
+
+        assert!(Args::try_parse_from(["pico-connect-linux", "--touch", "--no-touch"]).is_err());
+        assert!(
+            Args::try_parse_from([
+                "pico-connect-linux",
+                "--no-touch",
+                "--touch-output",
+                "DP-1"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

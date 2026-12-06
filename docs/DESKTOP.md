@@ -40,5 +40,8 @@ speakers / microphone.
   back to niri.
 - The pointer uses niri's virtual pointer, so clicks land exactly on the selected output, even with mixed scales
   and rotated screens.
+- Use `--touch` (or `--touch-output <OUTPUT>` / `PICO_TOUCH_OUTPUT=<OUTPUT>`) to pass single-contact native touch
+  instead of mouse clicks/drags on niri (defaults to the primary display if no output is specified; use `--no-touch`
+  to force mouse mode). Map `PICO Connect Touchscreen` to the same output in niri's `input.touch.map-to-output`.
 - In `Auto` capture mode niri outputs are captured with `wf-recorder` (GPU encoding where possible), falling back
   to PipeWire. If `/tmp` is not a tmpfs, install `bubblewrap` so the recorder's buffers don't stall the compositor.

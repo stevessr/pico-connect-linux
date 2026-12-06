@@ -37,5 +37,8 @@
 
 - 显示器、位置与缩放直接从 niri 读取；头显端调整的布局会同步至 niri。
 - 指针使用 niri 虚拟指针，在混合缩放与旋转屏幕下仍可准确定位到目标显示器。
+- 可通过 `--touch`（或 `--touch-output <OUTPUT>` / `PICO_TOUCH_OUTPUT=<OUTPUT>`）在 niri 下启用原生单指触摸输入
+  替代鼠标点击与拖动（未指定输出时默认为主显示器；`--no-touch` 可强制改回鼠标模式）。请在 niri 中将
+  `PICO Connect Touchscreen` 通过 `input.touch.map-to-output` 映射到同一输出。
 - `Auto` 采集模式下使用 `wf-recorder` 采集 niri 显示器（优先硬件编码），失败时回退至 PipeWire。
   若 `/tmp` 不是 tmpfs，请安装 `bubblewrap`，避免录制缓冲区阻塞合成器。

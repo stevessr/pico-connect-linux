@@ -534,6 +534,63 @@ impl JoystickScroller {
     }
 }
 
+/// Configuration for native single-contact touch input on compositor-native backends (niri).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TouchConfig {
+    /// `None` follows `PICO_TOUCH_OUTPUT`; `Some(true)` enables native touch on niri;
+    /// `Some(false)` disables native touch even if `PICO_TOUCH_OUTPUT` is set.
+    pub enabled: Option<bool>,
+    /// Optional target output name (e.g. `eDP-1`, `DP-1`). When `None` and touch is enabled,
+    /// falls back to `PICO_TOUCH_OUTPUT` or the primary display.
+    pub output: Option<String>,
+}
+
+impl TouchConfig {
+    fn should_enable(&self, env_touch_output: Option<&str>) -> bool {
+        match self.enabled {
+            Some(true) => true,
+            Some(false) => false,
+            None => {
+                self.output.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    || env_touch_output.is_some_and(|s| !s.trim().is_empty())
+            }
+        }
+    }
+
+    fn resolve_output(
+        &self,
+        env_touch_output: Option<&str>,
+        displays: &[DisplayInfo],
+    ) -> Option<String> {
+        if self.enabled == Some(false) {
+            return None;
+        }
+        let explicit = self
+            .output
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| env_touch_output.map(str::trim).filter(|s| !s.is_empty()));
+        if let Some(target) = explicit {
+            return Some(
+                displays
+                    .iter()
+                    .find(|d| d.display_name.eq_ignore_ascii_case(target))
+                    .map(|d| d.display_name.clone())
+                    .unwrap_or_else(|| target.to_string()),
+            );
+        }
+        if self.enabled == Some(true) {
+            return displays
+                .iter()
+                .find(|d| d.main_display)
+                .or_else(|| displays.first())
+                .map(|d| d.display_name.clone());
+        }
+        None
+    }
+}
+
 pub struct VirtualInputDevice {
     file: Option<File>,
     pointer: Box<dyn PointerBackend>,
@@ -547,6 +604,7 @@ pub struct VirtualInputDevice {
     last_aim: Option<(String, f32, f32)>,
     joystick: JoystickScroller,
     last_scroll_log: Option<(Instant, u8, i32, i32)>,
+    touch_config: TouchConfig,
     touch: Option<Touchscreen>,
     touch_target: Option<(String, String)>,
     /// Press-and-hold gesture recogniser for the headset pointer (`None` = no press).
@@ -560,6 +618,10 @@ pub struct VirtualInputDevice {
 
 impl VirtualInputDevice {
     pub fn try_open() -> Self {
+        Self::try_open_with_touch(TouchConfig::default())
+    }
+
+    pub fn try_open_with_touch(touch_config: TouchConfig) -> Self {
         let backend = super::backend::primary();
         let native = if backend.native_pointer() {
             Pointer::open()
@@ -587,6 +649,14 @@ impl VirtualInputDevice {
             None => Box::new(UinputPointer::default()),
         };
         let native_pointer = pointer.native();
+        let env_touch = std::env::var("PICO_TOUCH_OUTPUT").ok();
+        let want_touch = touch_config.should_enable(env_touch.as_deref());
+        if want_touch && !native_pointer {
+            warn!(
+                backend = backend.name(),
+                "native touch is only supported on compositor-native backends (niri); using mouse pointer"
+            );
+        }
         Self {
             file,
             pointer,
@@ -599,13 +669,14 @@ impl VirtualInputDevice {
             joystick: JoystickScroller::from_env(),
             last_scroll_log: None,
             pending: Vec::with_capacity(8),
-            touch: (native_pointer && std::env::var_os("PICO_TOUCH_OUTPUT").is_some())
+            touch: (native_pointer && want_touch)
                 .then(|| {
                     Touchscreen::open()
                         .map_err(|e| warn!("native touch unavailable: {e}"))
                         .ok()
                 })
                 .flatten(),
+            touch_config,
             touch_target: None,
             press: None,
             long_press_min: parse_long_press_ms(
@@ -634,12 +705,30 @@ impl VirtualInputDevice {
             self.rects = backend.logical_rects();
             if let Some(touch) = &mut self.touch {
                 touch.report(3, None);
-                self.touch_target = (|| {
-                    let output = std::env::var("PICO_TOUCH_OUTPUT").ok()?;
+                let env_touch = std::env::var("PICO_TOUCH_OUTPUT").ok();
+                let next_target = (|| {
+                    let output = self
+                        .touch_config
+                        .resolve_output(env_touch.as_deref(), displays)?;
                     let transform = backend.output_transform(&output)?;
                     panel_position(&transform, 0., 0.)?;
                     Some((output, transform))
                 })();
+                if next_target != self.touch_target {
+                    match &next_target {
+                        Some((output, transform)) => info!(
+                            output = %output,
+                            transform = %transform,
+                            "native touch enabled for niri output"
+                        ),
+                        None if !displays.is_empty() => warn!(
+                            configured = ?self.touch_config.output.as_deref().or(env_touch.as_deref()),
+                            "native touch enabled, but target niri output is unavailable; falling back to mouse pointer"
+                        ),
+                        None => {}
+                    }
+                    self.touch_target = next_target;
+                }
             }
         } else {
             // Runs on the session event loop: never let a slow kscreen-doctor stall it.
@@ -1657,6 +1746,7 @@ fn input_device_wheel_keycode_101_does_not_click_left_button() {
         last_aim: None,
         joystick: JoystickScroller::from_env(),
         last_scroll_log: None,
+        touch_config: TouchConfig::default(),
         touch: None,
         touch_target: None,
         press: None,
@@ -1713,6 +1803,7 @@ fn emulate_events(events: &[InputDeviceEvent]) -> Vec<Vec<(u16, u16, i32)>> {
         last_aim: None,
         joystick: JoystickScroller::from_env(),
         last_scroll_log: None,
+        touch_config: TouchConfig::default(),
         touch: None,
         touch_target: None,
         press: None,
@@ -1891,6 +1982,7 @@ fn emulate_taps(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, i32)>> {
         last_aim: None,
         joystick: JoystickScroller::from_env(),
         last_scroll_log: None,
+        touch_config: TouchConfig::default(),
         touch: None,
         touch_target: None,
         press: None,
@@ -2029,6 +2121,7 @@ fn kde_uinput_path_carries_pointer_and_keyboard_together() {
         last_aim: None,
         joystick: JoystickScroller::from_env(),
         last_scroll_log: None,
+        touch_config: TouchConfig::default(),
         touch: None,
         touch_target: None,
         press: None,
@@ -2185,6 +2278,7 @@ fn kde_virtual_display_and_unmapped_uinput_aim_succeed() {
         last_aim: None,
         joystick: JoystickScroller::from_env(),
         last_scroll_log: None,
+        touch_config: TouchConfig::default(),
         touch: None,
         touch_target: None,
         press: None,
@@ -2283,6 +2377,7 @@ fn niri_test_device() -> (
             scrolling: false,
         },
         last_scroll_log: None,
+        touch_config: TouchConfig::default(),
         touch: None,
         touch_target: None,
         press: None,
@@ -2539,4 +2634,68 @@ fn multi_motion_and_touch_hover_update_scroll_aim() {
             expected_touch.3
         )
     );
+}
+
+#[cfg(test)]
+#[test]
+fn touch_config_resolution_and_overrides() {
+    let displays = vec![
+        DisplayInfo {
+            display_id: "1".to_string(),
+            display_name: "eDP-1".to_string(),
+            main_display: true,
+            ..Default::default()
+        },
+        DisplayInfo {
+            display_id: "2".to_string(),
+            display_name: "DP-1".to_string(),
+            main_display: false,
+            ..Default::default()
+        },
+    ];
+
+    // Default: follows PICO_TOUCH_OUTPUT.
+    let def = TouchConfig::default();
+    assert!(!def.should_enable(None));
+    assert!(!def.should_enable(Some("   ")));
+    assert!(def.should_enable(Some("DP-1")));
+    assert_eq!(def.resolve_output(None, &displays), None);
+    assert_eq!(
+        def.resolve_output(Some("dp-1"), &displays).as_deref(),
+        Some("DP-1")
+    );
+
+    // Explicit --touch without --touch-output: falls back to PICO_TOUCH_OUTPUT or primary display.
+    let cli_on = TouchConfig {
+        enabled: Some(true),
+        output: None,
+    };
+    assert!(cli_on.should_enable(None));
+    assert_eq!(
+        cli_on.resolve_output(None, &displays).as_deref(),
+        Some("eDP-1")
+    );
+    assert_eq!(
+        cli_on.resolve_output(Some("DP-1"), &displays).as_deref(),
+        Some("DP-1")
+    );
+
+    // Explicit --touch-output: overrides PICO_TOUCH_OUTPUT and primary display.
+    let cli_out = TouchConfig {
+        enabled: Some(true),
+        output: Some("dp-1".to_string()),
+    };
+    assert!(cli_out.should_enable(None));
+    assert_eq!(
+        cli_out.resolve_output(Some("eDP-1"), &displays).as_deref(),
+        Some("DP-1")
+    );
+
+    // Explicit --no-touch: disables touch even when PICO_TOUCH_OUTPUT is set.
+    let cli_off = TouchConfig {
+        enabled: Some(false),
+        output: None,
+    };
+    assert!(!cli_off.should_enable(Some("DP-1")));
+    assert_eq!(cli_off.resolve_output(Some("DP-1"), &displays), None);
 }

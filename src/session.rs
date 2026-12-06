@@ -29,7 +29,7 @@ use crate::desktop::capture::spawn_desktop_video_streamer;
 use crate::desktop::display::{
     apply_os_display_layout, detect_displays, detect_logical_rects, set_pico_hmd_outputs_enabled,
 };
-use crate::desktop::input::VirtualInputDevice;
+use crate::desktop::input::{TouchConfig, VirtualInputDevice};
 use crate::desktop::pch_portal::PchEdge;
 use crate::desktop::virtual_display::VirtualDisplayManager;
 use crate::media::audio::{
@@ -188,6 +188,12 @@ pub struct ServerConfig {
     pub primary_display: Option<String>,
     /// Maximum number of virtual displays allowed (default 3).
     pub max_virtual_displays: usize,
+    /// Native single-contact touch input on niri instead of mouse clicks/drags (`None` = follow
+    /// `PICO_TOUCH_OUTPUT`, `Some(true)` = enable, `Some(false)` = disable).
+    pub touch_enabled: Option<bool>,
+    /// Target niri output name for native touch input (e.g. `eDP-1`, `DP-1`). When `None` and
+    /// touch is enabled, falls back to `PICO_TOUCH_OUTPUT` or the primary display.
+    pub touch_output: Option<String>,
 }
 
 /// Session id of the DP-VR session that owns the PICO DP output (0 = none). KDE must keep the
@@ -304,6 +310,8 @@ impl Default for ServerConfig {
             audio_keep_pc_mic: false,
             primary_display: None,
             max_virtual_displays: crate::desktop::virtual_display::DEFAULT_MAX_VIRTUAL_DISPLAYS,
+            touch_enabled: None,
+            touch_output: None,
         }
     }
 }
@@ -741,7 +749,10 @@ impl PeerSession {
             .as_ref()
             .and_then(|s| s.read().ok().map(|g| g.displays.clone()))
             .unwrap_or_default();
-        let mut input = VirtualInputDevice::try_open();
+        let mut input = VirtualInputDevice::try_open_with_touch(TouchConfig {
+            enabled: cfg.touch_enabled,
+            output: cfg.touch_output.clone(),
+        });
         input.set_layout(&initial_displays);
         let (vdisp_done_tx, vdisp_done_rx) = mpsc::unbounded_channel();
         Self {
