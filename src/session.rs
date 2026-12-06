@@ -164,6 +164,8 @@ pub struct ServerConfig {
     pub vrcft_output_mode: VrcftOutputMode,
     pub enable_eye_tracking: bool,
     pub enable_hand_tracking: bool,
+    /// Bare-hand input in the SteamVR driver.
+    pub hand_gestures: crate::vr::steamvr_install::HandGestures,
     /// Enable lossless DisplayPort Direct Mode (DP-VR: 5176x2804@90Hz via Vulkan DRM Lease,
     /// zero video channels over USB, 4-row in-frame metadata shader).
     pub dpvr_mode: bool,
@@ -183,11 +185,39 @@ pub struct ServerConfig {
     pub audio_keep_pc_mic: bool,
 }
 
-/// Build the default advertised PC device name using the system hostname (e.g. `my-pc (Linux)`).
-/// True while a DP-VR session owns the PICO DP output (KDE must keep it disabled for the lease).
-/// The runtime's DP-desktop keeper only re-enables the output in KDE while this is false.
-pub static DPVR_OUTPUT_HELD: AtomicBool = AtomicBool::new(false);
+/// Session id of the DP-VR session that owns the PICO DP output (0 = none). KDE must keep the
+/// output disabled while it is owned so the SteamVR driver can lease it, and the runtime's
+/// DP-desktop keeper only re-enables it while nobody owns it. Ownership is per session so that
+/// an old session finishing its cleanup cannot hand the output back to KDE under the lease of
+/// the session that replaced it.
+static DPVR_OUTPUT_OWNER: AtomicU64 = AtomicU64::new(0);
 
+/// True while a DP-VR session owns the PICO DP output.
+pub fn dpvr_output_held() -> bool {
+    DPVR_OUTPUT_OWNER.load(Ordering::Acquire) != 0
+}
+
+/// Give up the PICO DP output if `session_id` owns it.
+fn release_dpvr_output_owner(session_id: u64) {
+    let _ = DPVR_OUTPUT_OWNER.compare_exchange(session_id, 0, Ordering::AcqRel, Ordering::Acquire);
+}
+
+/// Cap each display's reported refresh rate (`refresh_rate_khz`, millihertz) at `fps`.
+fn cap_refresh_rates(displays: &[DisplayInfo], fps: u32) -> Vec<DisplayInfo> {
+    let cap = (fps.clamp(15, 240) * 1000) as i32;
+    displays
+        .iter()
+        .cloned()
+        .map(|mut d| {
+            if d.refresh_rate_khz <= 0 || d.refresh_rate_khz > cap {
+                d.refresh_rate_khz = cap;
+            }
+            d
+        })
+        .collect()
+}
+
+/// Build the default advertised PC device name using the system hostname (e.g. `my-pc (Linux)`).
 pub fn default_device_name() -> String {
     #[cfg(unix)]
     let host = {
@@ -257,6 +287,7 @@ impl Default for ServerConfig {
             vrcft_output_mode: VrcftOutputMode::VrcftStandalone,
             enable_eye_tracking: true,
             enable_hand_tracking: true,
+            hand_gestures: Default::default(),
             dpvr_mode: false,
             dpvr_clarity_mode: 3,
             dpvr_color_mode: "default".to_string(),
@@ -1251,7 +1282,7 @@ impl PeerSession {
         // brings it back a few seconds after it is told `dpMode`, at which point KWin re-enables
         // DP-1 as a desktop monitor. Keep watching for a while and take it away from KDE as soon
         // as it (re)appears, so the driver can lease it.
-        DPVR_OUTPUT_HELD.store(true, Ordering::Relaxed);
+        DPVR_OUTPUT_OWNER.store(self.session_id, Ordering::Release);
         self.dp_watch_stop.store(true, Ordering::Relaxed);
         let stop = Arc::new(AtomicBool::new(false));
         self.dp_watch_stop = Arc::clone(&stop);
@@ -1260,7 +1291,9 @@ impl PeerSession {
         tokio::spawn(async move {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
             while !stop.load(Ordering::Relaxed) && tokio::time::Instant::now() < deadline {
-                match tokio::task::spawn_blocking(|| set_pico_hmd_outputs_enabled(false)).await {
+                match tokio::task::spawn_blocking(|| set_pico_hmd_outputs_enabled(false, || false))
+                    .await
+                {
                     Ok(Ok(changed)) if !changed.is_empty() => {
                         released.store(true, Ordering::Relaxed);
                         info!(outputs = ?changed, "released PICO DP output from KDE desktop for DP-VR lease");
@@ -1284,11 +1317,15 @@ impl PeerSession {
     /// Give the PICO DP connector back to the KDE desktop (DP desktop mode) if this session took it.
     async fn restore_dp_output(&mut self) {
         self.dp_watch_stop.store(true, Ordering::Relaxed);
-        DPVR_OUTPUT_HELD.store(false, Ordering::Relaxed);
+        release_dpvr_output_owner(self.session_id);
         if !self.dp_output_released.swap(false, Ordering::Relaxed) {
             return;
         }
-        match tokio::task::spawn_blocking(|| set_pico_hmd_outputs_enabled(true)).await {
+        // Another session (e.g. the one that replaced this one) may already be using the output
+        // for DP-VR; enabling it in KDE would revoke that session's lease.
+        match tokio::task::spawn_blocking(|| set_pico_hmd_outputs_enabled(true, dpvr_output_held))
+            .await
+        {
             Ok(Ok(changed)) => {
                 info!(outputs = ?changed, "restored PICO DP output to KDE desktop");
             }
@@ -1637,7 +1674,7 @@ impl PeerSession {
                 }
                 self.sync_displays_to_runtime();
                 let ev = UpdateDisplayLayoutEvent {
-                    display_info: displays.clone(),
+                    display_info: self.displays_for_hmd(&displays),
                 };
                 self.send_switch_notify(event_types::UPDATE_DISPLAY_LAYOUT, &ev)
                     .await?;
@@ -2505,7 +2542,7 @@ impl PeerSession {
                 let resp = StartDisplayDetectResponse {
                     request_id: req.request_id,
                     result: ok_result(),
-                    display_infos: self.displays.clone(),
+                    display_infos: self.displays_for_hmd(&self.displays),
                 };
                 self.reply_event(
                     reply_req_id,
@@ -3767,7 +3804,11 @@ impl PeerSession {
                     fps: fps as i32,
                     slice_enabled: false,
                     gop: fps,
-                    bit_depth: VideoBitDepth::K8Bit as i32,
+                    bit_depth: if crate::desktop::capture::hdr_test_mode() {
+                        VideoBitDepth::K10Bit as i32
+                    } else {
+                        VideoBitDepth::K8Bit as i32
+                    },
                 }),
                 connection_config: Some(ConnectionConfig {
                     connection_type: conn_type,
@@ -4789,6 +4830,13 @@ impl PeerSession {
         });
     }
 
+    /// Displays as reported to the headset: the refresh rate is capped at the desktop frame rate
+    /// set in the GUI, so the headset asks for exactly that many frames per second and the
+    /// capture, the encoder and the headset run at one rate.
+    fn displays_for_hmd(&self, displays: &[DisplayInfo]) -> Vec<DisplayInfo> {
+        cap_refresh_rates(displays, self.cfg.desktop_fps)
+    }
+
     fn stop_audio_streams(&mut self) {
         for s in self.active_audio_streams.drain(..) {
             self.audio_tx_channels.remove(&s.stream_id);
@@ -4872,7 +4920,7 @@ impl PeerSession {
 
     fn stop_vr_streaming(&mut self) {
         if self.dpvr_session_param.is_some() {
-            DPVR_OUTPUT_HELD.store(false, Ordering::Relaxed);
+            release_dpvr_output_owner(self.session_id);
         }
         self.dp_watch_stop.store(true, Ordering::Relaxed);
         self.vr_event_channel = None;
@@ -5080,4 +5128,28 @@ fn desktop_rate_follows_output_with_optional_cap() {
     assert_eq!(desktop_stream_fps(165_002, 30, 60), 60);
     assert_eq!(desktop_stream_fps(0, 30_000, 0), 30);
     assert_eq!(desktop_stream_fps(0, 0, 0), 60);
+}
+
+#[cfg(test)]
+mod refresh_cap_tests {
+    use super::*;
+
+    fn display(id: &str, khz: i32) -> DisplayInfo {
+        DisplayInfo {
+            display_id: id.into(),
+            refresh_rate_khz: khz,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reported_refresh_rate_follows_the_desktop_frame_rate() {
+        let out = cap_refresh_rates(
+            &[display("1", 240_000), display("2", 60_000), display("3", 0)],
+            90,
+        );
+        let rates: Vec<i32> = out.iter().map(|d| d.refresh_rate_khz).collect();
+        assert_eq!(rates, [90_000, 60_000, 90_000]);
+        assert_eq!(out[0].display_id, "1");
+    }
 }

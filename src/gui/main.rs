@@ -229,6 +229,7 @@ fn init() -> Gui {
             saved.apply(&mut gui);
         }
         gui.saved_settings = Some(settings::Settings::capture(&gui));
+        gui.apply_hand_gestures();
         gui.poll_steamvr();
         gui.start_service();
     }

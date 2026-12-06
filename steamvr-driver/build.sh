@@ -30,4 +30,12 @@ g++ -O2 -std=c++20 -fPIC -shared -fvisibility=hidden \
   -lpthread \
   -o "${OUT_DIR}/libpico_vulkan_layer.so"
 
+echo "Running driver tests..."
+g++ -O2 -std=c++20 -Wall -Wextra -Werror \
+  "${SCRIPT_DIR}/tests/hand_gestures_test.cpp" -o "${OUT_DIR}/hand_gestures_test"
+"${OUT_DIR}/hand_gestures_test"
+g++ -O2 -std=c++20 -Wall -Wextra -Werror \
+  "${SCRIPT_DIR}/tests/dp_lead_test.cpp" -o "${OUT_DIR}/dp_lead_test"
+"${OUT_DIR}/dp_lead_test"
+
 ls -lh "${OUT_DIR}/driver_pico_linux.so" "${OUT_DIR}/libpico_vulkan_layer.so"

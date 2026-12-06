@@ -25,7 +25,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
-use crate::desktop::virtual_display::{PipeWireSource, VirtualDisplayManager};
+use crate::desktop::virtual_display::{PipeWireCrop, PipeWireSource, VirtualDisplayManager};
 use crate::media::dynamic_packet::{
     DynamicExtension, PicoDynamicHeader, PoseHeader, VideoPacketFormat,
     serialize_dynamic_extension_packet,
@@ -53,6 +53,42 @@ fn now_ns() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as i64
+}
+
+/// Drop a leading access unit delimiter (H.265 NAL type 35, H.264 type 9) from an Annex-B
+/// access unit. `h26xparse` inserts one in front of every frame, and the headset looks at the
+/// first NAL to find keyframes: with an AUD there, it took no frame for a keyframe, dropped
+/// everything as "not continuous" and kept asking for keyframes (a black desktop).
+pub fn strip_leading_aud(codec: VideoCodecType, au: Bytes) -> Bytes {
+    let start = if au.starts_with(&[0, 0, 0, 1]) {
+        4
+    } else if au.starts_with(&[0, 0, 1]) {
+        3
+    } else {
+        return au;
+    };
+    let Some(&header) = au.get(start) else {
+        return au;
+    };
+    let is_aud = match codec {
+        VideoCodecType::KH265 => (header >> 1) & 0x3f == 35,
+        VideoCodecType::KH264 => header & 0x1f == 9,
+        _ => false,
+    };
+    if !is_aud {
+        return au;
+    }
+    // The next start code begins the first real NAL unit.
+    match au[start..].windows(3).position(|w| w == [0, 0, 1]) {
+        Some(p) => {
+            let mut next = start + p;
+            if next > 0 && au[next - 1] == 0 {
+                next -= 1;
+            }
+            au.slice(next..)
+        }
+        None => au,
+    }
 }
 
 fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u32, au: Bytes) -> Bytes {
@@ -570,6 +606,7 @@ pub fn spawn_desktop_video_streamer(
                     // wf-recorder handles wl_output transforms and shm stride. NUT
                     // preserves frame dimensions/pixel format without a lossy encode.
                     let mut cmd = screencopy_command();
+                    die_with_parent(&mut cmd);
                     if let Some(ref wd) = screencopy_wayland_display {
                         cmd.env("WAYLAND_DISPLAY", wd).env_remove("DISPLAY");
                     }
@@ -677,6 +714,7 @@ pub fn spawn_desktop_video_streamer(
             } else {
                 Command::new(program)
             };
+            die_with_parent(&mut command);
             let mut child = match command
                 .args(&args)
                 .stdin(stdin)
@@ -875,32 +913,592 @@ pub fn spawn_desktop_video_streamer(
     });
 }
 
-fn gst_nvenc_element(codec: VideoCodecType) -> Option<(&'static str, &'static str)> {
-    let pair = match codec {
-        VideoCodecType::KH265 => (
-            "nvh265enc",
-            "video/x-h265,stream-format=byte-stream,alignment=au",
-        ),
-        VideoCodecType::KH264 => (
-            "nvh264enc",
-            "video/x-h264,stream-format=byte-stream,alignment=au",
-        ),
-        _ => return None,
+/// Frame pacing of an encoded desktop stream, logged every 10 s (compare with the headset's
+/// `[VIDEO_DECODE] input_interval_ms_*` statistics).
+#[derive(Default)]
+struct FramePacing {
+    window_start: Option<Instant>,
+    last: Option<Instant>,
+    frames: u32,
+    bytes: u64,
+    interval_sum_ms: f64,
+    interval_max_ms: f64,
+}
+
+impl FramePacing {
+    const WINDOW: Duration = Duration::from_secs(10);
+
+    fn frame(&mut self, bytes: usize, display_id: &str) {
+        let now = Instant::now();
+        let start = *self.window_start.get_or_insert(now);
+        if let Some(last) = self.last {
+            let ms = now.duration_since(last).as_secs_f64() * 1000.0;
+            self.interval_sum_ms += ms;
+            self.interval_max_ms = self.interval_max_ms.max(ms);
+        }
+        self.last = Some(now);
+        self.frames += 1;
+        self.bytes += bytes as u64;
+        let elapsed = now.duration_since(start);
+        if elapsed >= Self::WINDOW && self.frames > 1 {
+            let secs = elapsed.as_secs_f64();
+            info!(
+                display = %display_id,
+                fps = format!("{:.1}", f64::from(self.frames) / secs),
+                interval_avg_ms = format!("{:.1}", self.interval_sum_ms / f64::from(self.frames - 1)),
+                interval_max_ms = format!("{:.1}", self.interval_max_ms),
+                kbps = (self.bytes as f64 * 8.0 / 1000.0 / secs) as u64,
+                "desktop stream pacing"
+            );
+            *self = FramePacing {
+                last: self.last,
+                ..Default::default()
+            };
+        }
+    }
+}
+
+/// HDR test mode (`PICO_DESKTOP_HDR_TEST=1`): desktop streams send a synthetic PQ / BT.2020
+/// test chart as 10-bit HEVC instead of the screen, to check what the headset does with HDR.
+pub fn hdr_test_mode() -> bool {
+    std::env::var_os("PICO_DESKTOP_HDR_TEST").is_some_and(|v| v != "0")
+}
+
+/// Nits of the grey patches in the HDR test chart (top row, left to right).
+pub const HDR_TEST_GREYS: [f64; 12] = [
+    0.0, 0.5, 5.0, 50.0, 100.0, 203.0, 400.0, 600.0, 1000.0, 2000.0, 4000.0, 10000.0,
+];
+
+/// SMPTE ST 2084 (PQ) inverse EOTF: absolute luminance in nits -> signal in 0..=1.
+pub fn pq_encode(nits: f64) -> f64 {
+    const M1: f64 = 0.159_301_757_812_5;
+    const M2: f64 = 78.843_75;
+    const C1: f64 = 0.835_937_5;
+    const C2: f64 = 18.851_562_5;
+    const C3: f64 = 18.6875;
+    let l = (nits / 10_000.0).clamp(0.0, 1.0).powf(M1);
+    ((C1 + C2 * l) / (1.0 + C3 * l)).powf(M2)
+}
+
+/// BT.2020 non-constant-luminance Y'CbCr, 10-bit limited range, from PQ-encoded R'G'B'.
+fn bt2020_ycbcr10(r: f64, g: f64, b: f64) -> (u16, u16, u16) {
+    let y = 0.2627 * r + 0.6780 * g + 0.0593 * b;
+    let cb = (b - y) / 1.8814;
+    let cr = (r - y) / 1.4746;
+    let q = |v: f64| v.round().clamp(0.0, 1023.0) as u16;
+    (
+        q(64.0 + 876.0 * y),
+        q(512.0 + 896.0 * cb),
+        q(512.0 + 896.0 * cr),
+    )
+}
+
+/// Luminance (nits) of the patches in the HDR test chart's step row: one muted orange
+/// (`HDR_TEST_STEP_COLOUR`), only getting brighter, in small steps from below SDR white
+/// (203 nits) to 1000 nits, to find where the panel stops.
+pub const HDR_TEST_STEPS: [f64; 12] = [
+    80.0, 100.0, 125.0, 160.0, 203.0, 250.0, 300.0, 400.0, 500.0, 600.0, 800.0, 1000.0,
+];
+
+/// Linear BT.2020 RGB ratio of the step row's colour (scaled so its luminance is the step).
+pub const HDR_TEST_STEP_COLOUR: [f64; 3] = [1.0, 0.6, 0.35];
+
+/// 3x5 bitmap digits for the patch labels (bit 2 = left column).
+const DIGITS: [[u8; 5]; 10] = [
+    [7, 5, 5, 5, 7],
+    [2, 6, 2, 2, 7],
+    [7, 1, 7, 4, 7],
+    [7, 1, 7, 1, 7],
+    [5, 5, 7, 1, 1],
+    [7, 4, 7, 1, 7],
+    [7, 4, 7, 5, 7],
+    [7, 1, 1, 1, 1],
+    [7, 5, 7, 5, 7],
+    [7, 5, 7, 1, 7],
+];
+
+/// Whether `(x, y)` (relative to the label's top-left corner) is on the digits of `n`, drawn
+/// `scale` pixels per dot with one dot between digits.
+fn label_dot(n: f64, scale: usize, x: usize, y: usize) -> bool {
+    let text = if n.fract() == 0.0 {
+        format!("{n}")
+    } else {
+        format!("{n:.1}")
     };
-    let ok = std::process::Command::new("gst-inspect-1.0")
-        .arg(pair.0)
+    let (cx, cy) = (x / scale, y / scale);
+    if cy >= 5 {
+        return false;
+    }
+    let Some(ch) = text.chars().nth(cx / 4) else {
+        return false;
+    };
+    let col = cx % 4;
+    if col == 3 {
+        return false;
+    }
+    match ch.to_digit(10) {
+        Some(d) => DIGITS[d as usize][cy] >> (2 - col) & 1 == 1,
+        None => ch == '.' && cy == 4 && col == 1,
+    }
+}
+
+/// One P010 (10-bit 4:2:0, little-endian, value in the top bits) frame of the HDR test chart.
+/// Rows, top to bottom: grey patches (`HDR_TEST_GREYS`), colour steps (`HDR_TEST_STEPS`), a PQ
+/// ramp from 0 to 10000 nits, and BT.2020 pure red / green / blue at 203 then 1000 nits. Every
+/// patch of the first two rows is labelled with its nits.
+pub fn hdr_test_frame_p010(w: u32, h: u32) -> Vec<u8> {
+    let (w, h) = ((w & !1) as usize, (h & !1) as usize);
+    let row_h = h / 4;
+    let scale = (w / 12 / 24).max(1);
+    // Linear BT.2020 RGB in nits for pixel (x, y).
+    let rgb = |x: usize, y: usize| -> (f64, f64, f64) {
+        let row = (y / row_h.max(1)).min(3);
+        match row {
+            0 | 1 => {
+                let table: &[f64] = if row == 0 {
+                    &HDR_TEST_GREYS
+                } else {
+                    &HDR_TEST_STEPS
+                };
+                let i = (x * table.len() / w).min(table.len() - 1);
+                let n = table[i];
+                let (px, py) = (x - i * w / table.len(), y - row * row_h);
+                let (lx, ly) = (2 * scale, row_h.saturating_sub(7 * scale));
+                if px >= lx && py >= ly && label_dot(n, scale, px - lx, py - ly) {
+                    // Dark text on bright patches, 100-nit text on dark ones.
+                    let t = if n >= 50.0 { 0.0 } else { 100.0 };
+                    return (t, t, t);
+                }
+                if row == 1 {
+                    let [r, g, b] = HDR_TEST_STEP_COLOUR;
+                    let k = n / (0.2627 * r + 0.6780 * g + 0.0593 * b);
+                    return (k * r, k * g, k * b);
+                }
+                (n, n, n)
+            }
+            2 => {
+                // Even steps in PQ signal.
+                let n = pq_decode(x as f64 / (w - 1).max(1) as f64);
+                (n, n, n)
+            }
+            _ => {
+                let i = (x * 6 / w).min(5);
+                let n = if i < 3 { 203.0 } else { 1000.0 };
+                match i % 3 {
+                    0 => (n, 0.0, 0.0),
+                    1 => (0.0, n, 0.0),
+                    _ => (0.0, 0.0, n),
+                }
+            }
+        }
+    };
+    let mut out = vec![0u8; w * h * 3];
+    let (luma, chroma) = out.split_at_mut(w * h * 2);
+    for y in 0..h {
+        for x in 0..w {
+            let (r, g, b) = rgb(x, y);
+            let (yy, cb, cr) = bt2020_ycbcr10(pq_encode(r), pq_encode(g), pq_encode(b));
+            let i = (y * w + x) * 2;
+            luma[i..i + 2].copy_from_slice(&(yy << 6).to_le_bytes());
+            if x % 2 == 0 && y % 2 == 0 {
+                let j = ((y / 2) * (w / 2) + x / 2) * 4;
+                chroma[j..j + 2].copy_from_slice(&(cb << 6).to_le_bytes());
+                chroma[j + 2..j + 4].copy_from_slice(&(cr << 6).to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+/// PQ EOTF: signal in 0..=1 -> nits.
+pub fn pq_decode(signal: f64) -> f64 {
+    const M1: f64 = 0.159_301_757_812_5;
+    const M2: f64 = 78.843_75;
+    const C1: f64 = 0.835_937_5;
+    const C2: f64 = 18.851_562_5;
+    const C3: f64 = 18.6875;
+    let e = signal.clamp(0.0, 1.0).powf(1.0 / M2);
+    let l = ((e - C1).max(0.0) / (C2 - C3 * e)).powf(1.0 / M1);
+    l * 10_000.0
+}
+
+/// HDR10 static metadata sent with the HDR test chart. The headset's compositor tone maps PQ
+/// with a LUT spanning `max(MaxCLL, 500)` nits, so MaxCLL decides which input range is squeezed
+/// into the panel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HdrMetadata {
+    /// Brightest pixel of the content (CTA-861.3 MaxCLL), nits. Also the mastering display peak.
+    pub max_cll: u16,
+    /// Brightest frame average (MaxFALL), nits.
+    pub max_fall: u16,
+}
+
+/// HDR metadata for the test chart: `PICO_DESKTOP_HDR_MAXCLL` (default 1000, 0 = send none)
+/// and `PICO_DESKTOP_HDR_MAXFALL` (default min(MaxCLL, 400)).
+pub fn hdr_test_metadata() -> Option<HdrMetadata> {
+    let env = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+    };
+    let max_cll = env("PICO_DESKTOP_HDR_MAXCLL").unwrap_or(1000);
+    (max_cll > 0).then(|| HdrMetadata {
+        max_cll,
+        max_fall: env("PICO_DESKTOP_HDR_MAXFALL")
+            .unwrap_or(max_cll.min(400))
+            .min(max_cll),
+    })
+}
+
+/// GStreamer `mastering-display-info` for a BT.2020 mastering display (D65) peaking at
+/// `max_nits` (0.005 nits black); NVENC turns it into the mastering display colour volume SEI.
+fn bt2020_mastering_display_info(max_nits: u16) -> String {
+    // Chromaticity in 0.00002 units (R, G, B, white), luminance in 0.0001 nits.
+    format!(
+        "35400:14600:8500:39850:6550:2300:15635:16450:{}:50",
+        u32::from(max_nits) * 10_000
+    )
+}
+
+/// Insert an H.265 content light level SEI (payload 144: MaxCLL, MaxFALL) in front of the first
+/// slice of an Annex-B access unit. NVENC writes the mastering display SEI but not this one.
+pub fn insert_hevc_cll_sei(au: Bytes, max_cll: u16, max_fall: u16) -> Bytes {
+    // First VCL NAL (type < 32) after a start code.
+    let mut i = 0;
+    let mut slice = None;
+    while i + 3 < au.len() {
+        if au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1 {
+            if (au[i + 3] >> 1) & 0x3f < 32 {
+                slice = Some(if i > 0 && au[i - 1] == 0 { i - 1 } else { i });
+                break;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    let Some(at) = slice else {
+        return au;
+    };
+    let [c0, c1] = max_cll.to_be_bytes();
+    let [f0, f1] = max_fall.to_be_bytes();
+    let payload = [144u8, 4, c0, c1, f0, f1, 0x80];
+    let mut sei = vec![0, 0, 0, 1, 39 << 1, 1];
+    let mut zeros = 0;
+    for b in payload {
+        if zeros >= 2 && b <= 3 {
+            sei.push(3);
+            zeros = 0;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        sei.push(b);
+    }
+    let mut out = Vec::with_capacity(au.len() + sei.len());
+    out.extend_from_slice(&au[..at]);
+    out.extend_from_slice(&sei);
+    out.extend_from_slice(&au[at..]);
+    Bytes::from(out)
+}
+
+/// `gst-launch-1.0` arguments streaming the HDR test chart in `frame` (a P010 file written by
+/// `hdr_test_frame_p010`) as 10-bit HEVC tagged BT.2020 / PQ in the VUI, with the mastering
+/// display SEI when `meta` is set (the content light level SEI is added by
+/// `insert_hevc_cll_sei`).
+pub fn hdr_test_gst_args(
+    frame: &str,
+    w: u32,
+    h: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    meta: Option<HdrMetadata>,
+) -> Vec<String> {
+    // `capssetter` adds the HDR fields: the raw parser cannot produce them and a capsfilter
+    // only matches what is already there.
+    let mut caps = vec![
+        format!("video/x-raw,framerate={}/1", fps.clamp(15, 240)),
+        "!".into(),
+    ];
+    if let Some(m) = meta {
+        caps.extend([
+            "capssetter".into(),
+            format!(
+                "caps=video/x-raw,mastering-display-info=(string){},content-light-level=(string){}:{}",
+                bt2020_mastering_display_info(m.max_cll),
+                m.max_cll,
+                m.max_fall
+            ),
+            "!".into(),
+        ]);
+    }
+    let mut args: Vec<String> = vec![
+        "-q".into(),
+        "filesrc".into(),
+        format!("location={frame}"),
+        "!".into(),
+        "rawvideoparse".into(),
+        "format=p010-10le".into(),
+        format!("width={}", w & !1),
+        format!("height={}", h & !1),
+        format!("framerate={}/1", fps.clamp(15, 240)),
+        "colorimetry=bt2100-pq".into(),
+        "!".into(),
+        "imagefreeze".into(),
+        "is-live=true".into(),
+        "!".into(),
+        "CAPS".into(),
+        "cudaupload".into(),
+        "!".into(),
+        "nvautogpuh265enc".into(),
+        "preset=p1".into(),
+        "tune=low-latency".into(),
+        "zerolatency=true".into(),
+        "rc-mode=cbr".into(),
+        format!("bitrate={}", bitrate_kbps.clamp(4_000, 80_000)),
+        "gop-size=-1".into(),
+        "bframes=0".into(),
+        "aud=false".into(),
+        "!".into(),
+        "h265parse".into(),
+        "config-interval=-1".into(),
+        "!".into(),
+        "video/x-h265,stream-format=byte-stream,alignment=au".into(),
+        "!".into(),
+        "fdsink".into(),
+        "fd=1".into(),
+    ];
+    let at = args.iter().position(|a| a == "CAPS").expect("placeholder");
+    args.splice(at..=at, caps);
+    args
+}
+
+/// Make a capture child die with the server: a leftover `gst-launch-1.0` keeps the ScreenCast
+/// stream busy (the next one fails with "target not found").
+fn die_with_parent(cmd: &mut Command) {
+    // SAFETY: only an async-signal-safe syscall runs between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Whether a GStreamer element is installed (e.g. `cudaconvertscale`, which nvcodec only
+/// registers when NVIDIA's NVRTC is loadable).
+fn gst_element_available(name: &str) -> bool {
+    std::process::Command::new("gst-inspect-1.0")
+        .args(["--exists", name])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
-        .unwrap_or(false);
-    if ok { Some(pair) } else { None }
+        .unwrap_or(false)
+}
+
+/// The NVENC element for desktop streams and how its output is finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NvencEncoder {
+    pub element: &'static str,
+    /// Parser that re-inserts VPS/SPS/PPS before every keyframe (`nvautogpu*enc` has no
+    /// `repeat-sequence-header`); `None` for the older elements, which repeat headers themselves.
+    pub parser: Option<&'static str>,
+    pub out_caps: &'static str,
+}
+
+/// Pick the NVENC encoder for `codec`. Prefers `nvautogpuh26xenc`: it takes GL memory without
+/// stalling, while `nvh26xenc` held the GL frames long enough to starve the compositor of
+/// buffers (a 240 Hz desktop arrived at ~48 uneven fps; see `examples/capture_probe.rs`).
+pub fn nvenc_encoder(codec: VideoCodecType) -> Option<NvencEncoder> {
+    let (auto, legacy, parser, out_caps) = match codec {
+        VideoCodecType::KH265 => (
+            "nvautogpuh265enc",
+            "nvh265enc",
+            "h265parse",
+            "video/x-h265,stream-format=byte-stream,alignment=au",
+        ),
+        VideoCodecType::KH264 => (
+            "nvautogpuh264enc",
+            "nvh264enc",
+            "h264parse",
+            "video/x-h264,stream-format=byte-stream,alignment=au",
+        ),
+        _ => return None,
+    };
+    if gst_element_available(auto) && gst_element_available(parser) {
+        Some(NvencEncoder {
+            element: auto,
+            parser: Some(parser),
+            out_caps,
+        })
+    } else if gst_element_available(legacy) {
+        Some(NvencEncoder {
+            element: legacy,
+            parser: None,
+            out_caps,
+        })
+    } else {
+        None
+    }
+}
+
+/// How frames reach NVENC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NvencInput {
+    /// Compositor DMA-BUF imported as GL textures, converted and scaled on the GPU.
+    ZeroCopy,
+    /// System-memory frames uploaded to CUDA and scaled there (needs NVRTC).
+    CudaScale,
+    /// System-memory frames scaled on the CPU, then uploaded to CUDA.
+    CpuScale,
+}
+
+impl NvencInput {
+    pub fn describe(self) -> &'static str {
+        match self {
+            NvencInput::ZeroCopy => "DMA-BUF -> GL -> NVENC (zero-copy)",
+            NvencInput::CudaScale => "system memory -> CUDA scale -> NVENC",
+            NvencInput::CpuScale => "system memory -> CPU scale -> CUDA -> NVENC",
+        }
+    }
+}
+
+/// Everything that shapes the `gst-launch-1.0` NVENC desktop pipeline.
+#[derive(Debug, Clone)]
+pub struct NvencPipeline {
+    pub node_id: u32,
+    /// The ScreenCast portal's PipeWire remote is passed as fd 3.
+    pub portal_fd: bool,
+    pub input: NvencInput,
+    pub crop: Option<PipeWireCrop>,
+    /// Encoded size (exactly what the headset was told).
+    pub width: u32,
+    pub height: u32,
+    /// Most frames per second to take from the compositor (the rate the headset asked for).
+    pub max_fps: u32,
+    pub bitrate_kbps: u32,
+    pub encoder: NvencEncoder,
+}
+
+/// `gst-launch-1.0` arguments for an NVENC desktop stream writing Annex-B access units to stdout.
+pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
+    let mut a: Vec<String> = vec!["-q".into(), "pipewiresrc".into()];
+    if p.portal_fd {
+        a.push("fd=3".into());
+    }
+    a.extend([
+        format!("path={}", p.node_id),
+        // Never let WirePlumber link a different source (e.g. a USB capture card / webcam) when
+        // the target node is gone: a stale portal node id must fail, not stream the wrong video.
+        "stream-properties=props,node.dont-fallback=(boolean)true,node.dont-reconnect=(boolean)true"
+            .into(),
+        "do-timestamp=true".into(),
+        // No `keepalive-time`: to resend the last frame pipewiresrc holds the compositor's buffer
+        // until the next one. A static desktop simply sends no new frames.
+        "max-buffers=4".into(),
+    ]);
+    let fps = p.max_fps.clamp(15, 240);
+    let size =
+        |feature: &str| format!("video/x-raw{feature},width={},height={}", p.width, p.height);
+    let mut tail: Vec<String> = Vec::new();
+    match p.input {
+        NvencInput::ZeroCopy => {
+            // The compositor paces frames at `max-framerate` (as Sunshine negotiates), evenly
+            // instead of every vblank of a high-refresh desktop.
+            a.extend([
+                "!".into(),
+                format!("video/x-raw(memory:DMABuf),max-framerate={fps}/1"),
+            ]);
+            tail.extend([
+                "glupload".into(),
+                "!".into(),
+                "glcolorconvert".into(),
+                "!".into(),
+                "glcolorscale".into(),
+                "!".into(),
+                // NV12 (NVENC's native input, 3/8 of BGRA) is rendered into the pipeline's own
+                // texture, so the compositor's buffer is released right here.
+                "glcolorconvert".into(),
+                "!".into(),
+                format!("{},format=NV12", size("(memory:GLMemory)")),
+            ]);
+        }
+        NvencInput::CudaScale | NvencInput::CpuScale => {
+            if let Some(c) = p.crop.filter(|c| !c.is_empty()) {
+                tail.extend([
+                    "videocrop".into(),
+                    format!("left={}", c.left),
+                    format!("top={}", c.top),
+                    format!("right={}", c.right),
+                    format!("bottom={}", c.bottom),
+                    "!".into(),
+                ]);
+            }
+            if p.input == NvencInput::CudaScale {
+                tail.extend([
+                    "cudaupload".into(),
+                    "!".into(),
+                    "cudaconvertscale".into(),
+                    "!".into(),
+                    size("(memory:CUDAMemory)"),
+                ]);
+            } else {
+                tail.extend([
+                    "videoscale".into(),
+                    "!".into(),
+                    size(""),
+                    "!".into(),
+                    "cudaupload".into(),
+                ]);
+            }
+        }
+    }
+    a.extend([
+        "!".into(),
+        "queue".into(),
+        "max-size-buffers=2".into(),
+        "leaky=downstream".into(),
+        "!".into(),
+    ]);
+    a.extend(tail);
+    a.extend([
+        "!".into(),
+        p.encoder.element.into(),
+        "preset=p1".into(),
+        "tune=low-latency".into(),
+        "zerolatency=true".into(),
+        "rc-mode=cbr".into(),
+        format!("bitrate={}", p.bitrate_kbps.clamp(4_000, 80_000)),
+        // Keyframes only when the stream starts or the headset asks for one (as Moonlight /
+        // Sunshine do): a 4K keyframe is ~10x a normal frame and a GOP of one second made the
+        // picture stutter every second. The TCP link does not lose frames by itself.
+        "gop-size=-1".into(),
+        "bframes=0".into(),
+        "aud=false".into(),
+    ]);
+    match p.encoder.parser {
+        Some(parser) => a.extend(["!".into(), parser.into(), "config-interval=-1".into()]),
+        None => a.push("repeat-sequence-header=true".into()),
+    }
+    a.extend([
+        "!".into(),
+        p.encoder.out_caps.into(),
+        "!".into(),
+        "fdsink".into(),
+        "fd=1".into(),
+    ]);
+    a
 }
 
 /// Low-latency Wayland ScreenCast PipeWire capture & encode pipeline.
-/// - On NVIDIA GPUs with GStreamer `nvcodec` (`cudaupload` + `nvh265enc`/`nvh264enc`), runs a
-///   SINGLE-PROCESS 100% GPU pipeline directly from PipeWire BGRx/BGRA/NV12 into NVENC with ZERO
-///   CPU color conversion, ZERO CPU scaling, and ZERO raw-pixel pipe copy (~2-4ms latency, 60-144fps!).
+/// - On NVIDIA GPUs with GStreamer `nvcodec`, one `gst-launch-1.0` process encodes with NVENC.
+///   Preferred: the compositor's DMA-BUF frames are imported as GL textures (`glupload`), converted
+///   and scaled on the GPU and handed to NVENC as GL memory, so pixels never leave video memory.
+///   If that produces no frames (no DMA-BUF from the compositor, no EGL import), it falls back to
+///   system-memory frames uploaded with `cudaupload` (scaled by `cudaconvertscale` when NVRTC is
+///   available, else `videoscale`).
+///   Either way the encoded size is exactly the size announced to the headset.
 /// - On AMD/Intel/Software or AV1, falls back to kernel-piped `gst-launch-1.0 -> ffmpeg`.
 ///
 /// Opens a fresh exclusive `OpenPipeWireRemote` FD per launch so multi-display and IDR restarts
@@ -922,10 +1520,16 @@ async fn run_gstreamer_pipewire_capture(
     let mut skip_portal_fd = false;
     let mut portal_reopens: u32 = 0;
     let mut direct_gst_nvenc = if backend == EncoderBackend::Nvenc {
-        gst_nvenc_element(cfg.codec)
+        nvenc_encoder(cfg.codec)
     } else {
         None
     };
+    // GPU-resident DMA-BUF -> GL -> NVENC; turned off for this stream if it yields no frames.
+    let mut nv_zero_copy = direct_gst_nvenc.is_some();
+    let cuda_scale = direct_gst_nvenc.is_some() && gst_element_available("cudaconvertscale");
+    // The headset was told this size; the encoder always outputs exactly it.
+    let (out_w, out_h) = (cfg.width.max(2) & !1, cfg.height.max(2) & !1);
+    let mut hdr_test_frame: Option<std::path::PathBuf> = None;
 
     'pipeline_loop: while !*stop_rx.borrow() {
         let pw = match vdisp_mgr.open_pipewire_source(&display_id).await {
@@ -956,53 +1560,56 @@ async fn run_gstreamer_pipewire_capture(
                 .to_string();
 
         // ---- FAST PATH: Single-process GStreamer PipeWire -> CUDA -> NVENC (zero CPU convert/scale!) ----
-        if let Some((nv_enc, out_caps)) = direct_gst_nvenc {
-            let mut gst_args: Vec<String> = vec!["-q".into(), "pipewiresrc".into()];
-            if use_fd {
-                gst_args.push("fd=3".into());
+        if let Some(encoder) = direct_gst_nvenc {
+            // videocrop works on system memory only, so cropped streams skip the GL path.
+            let crop = pw.crop.filter(|c| !c.is_empty());
+            let zero_copy = nv_zero_copy && crop.is_none();
+            let input = if zero_copy {
+                NvencInput::ZeroCopy
+            } else if cuda_scale {
+                NvencInput::CudaScale
+            } else {
+                NvencInput::CpuScale
+            };
+            let hdr_test = hdr_test_mode() && cfg.codec == VideoCodecType::KH265;
+            if hdr_test && hdr_test_frame.is_none() {
+                let path =
+                    std::env::temp_dir().join(format!("pico-hdr-test-{}.p010", std::process::id()));
+                let frame = hdr_test_frame_p010(out_w, out_h);
+                match std::fs::write(&path, frame) {
+                    Ok(()) => hdr_test_frame = Some(path),
+                    Err(e) => warn!("HDR test chart not written: {e}"),
+                }
             }
-            gst_args.extend([
-                path_arg.clone(),
-                no_fallback_arg.clone(),
-                "do-timestamp=true".into(),
-                "keepalive-time=16".into(),
-                "max-buffers=2".into(),
-                "!".into(),
-                "queue".into(),
-                "max-size-buffers=2".into(),
-                "leaky=downstream".into(),
-            ]);
-            if let Some(crop) = pw.crop.filter(|c| !c.is_empty()) {
-                gst_args.extend([
-                    "!".into(),
-                    "videocrop".into(),
-                    format!("left={}", crop.left),
-                    format!("top={}", crop.top),
-                    format!("right={}", crop.right),
-                    format!("bottom={}", crop.bottom),
-                ]);
-            }
+            let hdr_meta = if hdr_test && hdr_test_frame.is_some() {
+                hdr_test_metadata()
+            } else {
+                None
+            };
+            let gst_args = if let (true, Some(frame)) = (hdr_test, hdr_test_frame.as_ref()) {
+                warn!(display = %display_id, metadata = ?hdr_meta, "HDR test mode: streaming a PQ / BT.2020 test chart instead of the desktop");
+                hdr_test_gst_args(
+                    &frame.to_string_lossy(),
+                    out_w,
+                    out_h,
+                    cfg.fps,
+                    cfg.bitrate_kbps,
+                    hdr_meta,
+                )
+            } else {
+                nvenc_gst_args(&NvencPipeline {
+                    node_id: pw.node_id,
+                    portal_fd: use_fd,
+                    input,
+                    crop,
+                    width: out_w,
+                    height: out_h,
+                    max_fps: cfg.fps,
+                    bitrate_kbps: cfg.bitrate_kbps,
+                    encoder,
+                })
+            };
             let bitrate_kbps = cfg.bitrate_kbps.clamp(4_000, 80_000);
-            gst_args.extend([
-                "!".into(),
-                "cudaupload".into(),
-                "!".into(),
-                nv_enc.into(),
-                "preset=p1".into(),
-                "tune=low-latency".into(),
-                "zerolatency=true".into(),
-                "rc-mode=cbr".into(),
-                format!("bitrate={bitrate_kbps}"),
-                format!("gop-size={}", cfg.gop.max(30)),
-                "repeat-sequence-header=true".into(),
-                "bframes=0".into(),
-                "aud=false".into(),
-                "!".into(),
-                out_caps.into(),
-                "!".into(),
-                "fdsink".into(),
-                "fd=1".into(),
-            ]);
 
             let mut gst_cmd = Command::new("gst-launch-1.0");
             gst_cmd
@@ -1010,6 +1617,7 @@ async fn run_gstreamer_pipewire_capture(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
+            die_with_parent(&mut gst_cmd);
             if use_fd && let Some(ref owned_fd) = pw.pw_fd {
                 let raw_fd = owned_fd.as_raw_fd();
                 unsafe {
@@ -1027,10 +1635,13 @@ async fn run_gstreamer_pipewire_capture(
                 channel = video_channel.load(Ordering::Relaxed),
                 pw_node = pw.node_id,
                 use_portal_fd = use_fd,
-                encoder = nv_enc,
+                encoder = encoder.element,
                 capture_size = ?pw.capture_size,
+                encoded_size = %format!("{out_w}x{out_h}"),
+                path = input.describe(),
+                max_fps = cfg.fps,
                 bitrate_kbps,
-                "starting direct GPU PipeWire -> CUDA -> NVENC desktop stream"
+                "starting NVENC desktop stream"
             );
 
             let mut gst_child = match gst_cmd.spawn() {
@@ -1058,6 +1669,7 @@ async fn run_gstreamer_pipewire_capture(
             let mut flush_pending = false;
             let flush_sleep = tokio::time::sleep(AU_IDLE_FLUSH);
             tokio::pin!(flush_sleep);
+            let mut pacing = FramePacing::default();
 
             loop {
                 tokio::select! {
@@ -1103,11 +1715,17 @@ async fn run_gstreamer_pipewire_capture(
                     res = stdout.read(&mut buf) => {
                         match res {
                             Ok(0) => {
-                                warn!(display = %display_id, encoder = nv_enc, frames = frames_this_run, use_portal_fd = use_fd, "GPU PipeWire stream EOF");
+                                warn!(display = %display_id, encoder = encoder.element, frames = frames_this_run, use_portal_fd = use_fd, "GPU PipeWire stream EOF");
                                 break;
                             }
                             Ok(n) => {
                                 for au in splitter.push(&buf[..n]) {
+                                    let au = strip_leading_aud(cfg.codec, au);
+                                    let au = match hdr_meta {
+                                        Some(m) => insert_hevc_cll_sei(au, m.max_cll, m.max_fall),
+                                        None => au,
+                                    };
+                                    let bytes = au.len();
                                     emit_desktop_au(
                                         au,
                                         cfg.codec,
@@ -1122,6 +1740,7 @@ async fn run_gstreamer_pipewire_capture(
                                         &display_id,
                                         Some("first GPU PipeWire desktop video frame transmitted to HMD"),
                                     );
+                                    pacing.frame(bytes, &display_id);
                                 }
                                 flush_pending = n < buf.len() && splitter.has_pending();
                                 if flush_pending {
@@ -1145,6 +1764,11 @@ async fn run_gstreamer_pipewire_capture(
                 continue;
             }
             if frames_this_run == 0 {
+                if zero_copy {
+                    warn!(display = %display_id, "zero-copy DMA-BUF -> GL -> NVENC produced 0 frames; retrying with system-memory frames");
+                    nv_zero_copy = false;
+                    continue;
+                }
                 if use_fd && portal_reopens == 0 {
                     portal_reopens += 1;
                     warn!(display = %display_id, "GPU PipeWire with portal fd=3 produced 0 frames; re-opening ScreenCast session");
@@ -1218,6 +1842,7 @@ async fn run_gstreamer_pipewire_capture(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        die_with_parent(&mut gst_cmd);
         if use_fd && let Some(ref owned_fd) = pw.pw_fd {
             let raw_fd = owned_fd.as_raw_fd();
             // SAFETY: `dup2` is async-signal-safe and clears `FD_CLOEXEC` on fd 3 for the child.
@@ -1304,14 +1929,15 @@ async fn run_gstreamer_pipewire_capture(
             "starting PipeWire -> FFmpeg desktop video stream"
         );
 
-        let mut ff_child = match Command::new("ffmpeg")
+        let mut ff_cmd = Command::new("ffmpeg");
+        ff_cmd
             .args(&ff_args)
             .stdin(gst_stdout_std)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-        {
+            .kill_on_drop(true);
+        die_with_parent(&mut ff_cmd);
+        let mut ff_child = match ff_cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 let _ = gst_child.kill().await;
@@ -1555,5 +2181,194 @@ mod direct_screencopy_tests {
         assert_eq!(&pkt[40..44], &1u32.to_be_bytes());
         assert_eq!(&pkt[44..48], &1u32.to_be_bytes());
         assert_eq!(&pkt[48..], &au);
+    }
+
+    fn pipeline(input: NvencInput, encoder: NvencEncoder) -> Vec<String> {
+        nvenc_gst_args(&NvencPipeline {
+            node_id: 42,
+            portal_fd: true,
+            input,
+            crop: Some(PipeWireCrop {
+                left: 8,
+                top: 0,
+                right: 8,
+                bottom: 0,
+            }),
+            width: 3840,
+            height: 2160,
+            max_fps: 300,
+            bitrate_kbps: 200_000,
+            encoder,
+        })
+    }
+
+    const AUTO: NvencEncoder = NvencEncoder {
+        element: "nvautogpuh265enc",
+        parser: Some("h265parse"),
+        out_caps: "video/x-h265,stream-format=byte-stream,alignment=au",
+    };
+    const LEGACY: NvencEncoder = NvencEncoder {
+        element: "nvh265enc",
+        parser: None,
+        ..AUTO
+    };
+
+    #[test]
+    fn zero_copy_pipeline_paces_and_stays_on_the_gpu() {
+        let a = pipeline(NvencInput::ZeroCopy, AUTO);
+        assert_eq!(&a[..4], ["-q", "pipewiresrc", "fd=3", "path=42"]);
+        assert!(
+            !a.iter().any(|x| x.starts_with("keepalive-time")),
+            "keepalive holds a compositor buffer"
+        );
+        assert!(
+            a.contains(&"video/x-raw(memory:DMABuf),max-framerate=240/1".to_string()),
+            "fps capped at 240"
+        );
+        assert!(a.contains(
+            &"video/x-raw(memory:GLMemory),width=3840,height=2160,format=NV12".to_string()
+        ));
+        assert!(!a.iter().any(|x| x == "videocrop" || x == "cudaupload"));
+        assert!(a.contains(&"bitrate=80000".to_string()));
+        assert!(
+            a.contains(&"gop-size=-1".to_string()),
+            "keyframes only on request"
+        );
+        let enc = a.iter().position(|x| x == "nvautogpuh265enc").unwrap();
+        assert_eq!(
+            a[a.len() - 7..],
+            [
+                "h265parse",
+                "config-interval=-1",
+                "!",
+                AUTO.out_caps,
+                "!",
+                "fdsink",
+                "fd=1"
+            ],
+            "every keyframe gets VPS/SPS/PPS from the parser"
+        );
+        assert!(!a[enc..].iter().any(|x| x == "repeat-sequence-header=true"));
+    }
+
+    #[test]
+    fn legacy_encoder_repeats_headers_itself() {
+        let a = pipeline(NvencInput::ZeroCopy, LEGACY);
+        assert!(a.contains(&"repeat-sequence-header=true".to_string()));
+        assert!(!a.iter().any(|x| x == "h265parse"));
+    }
+
+    #[test]
+    fn system_memory_pipelines_crop_and_scale_to_the_announced_size() {
+        let cuda = pipeline(NvencInput::CudaScale, AUTO);
+        let crop = cuda.iter().position(|x| x == "videocrop").unwrap();
+        let up = cuda.iter().position(|x| x == "cudaupload").unwrap();
+        assert!(crop < up && cuda.contains(&"cudaconvertscale".to_string()));
+        assert!(
+            cuda.contains(&"video/x-raw(memory:CUDAMemory),width=3840,height=2160".to_string())
+        );
+        assert!(!cuda.iter().any(|x| x.contains("memory:DMABuf")));
+        let cpu = pipeline(NvencInput::CpuScale, AUTO);
+        let scale = cpu.iter().position(|x| x == "videoscale").unwrap();
+        assert!(scale < cpu.iter().position(|x| x == "cudaupload").unwrap());
+        assert!(cpu.contains(&"video/x-raw,width=3840,height=2160".to_string()));
+    }
+
+    #[test]
+    fn leading_access_unit_delimiters_are_removed() {
+        // H.265: AUD (type 35) + VPS (type 32) + IDR (type 19)
+        let au = Bytes::from_static(&[
+            0, 0, 0, 1, 0x46, 0x01, 0x50, 0, 0, 0, 1, 0x40, 0x01, 0x0c, 0, 0, 1, 0x26, 0x01,
+        ]);
+        let out = strip_leading_aud(VideoCodecType::KH265, au);
+        assert_eq!(&out[..5], &[0, 0, 0, 1, 0x40], "starts with the VPS");
+        // 3-byte start code after the AUD
+        let au = Bytes::from_static(&[0, 0, 1, 0x46, 0x01, 0x50, 0, 0, 1, 0x02, 0x01]);
+        assert_eq!(
+            &strip_leading_aud(VideoCodecType::KH265, au)[..],
+            &[0, 0, 1, 0x02, 0x01]
+        );
+        // No AUD: unchanged
+        let au = Bytes::from_static(&[0, 0, 0, 1, 0x40, 0x01, 0, 0, 1, 0x26]);
+        assert_eq!(strip_leading_aud(VideoCodecType::KH265, au.clone()), au);
+        // H.264 AUD (type 9) before an IDR (type 5)
+        let au = Bytes::from_static(&[0, 0, 0, 1, 0x09, 0xf0, 0, 0, 0, 1, 0x65, 0x88]);
+        assert_eq!(
+            &strip_leading_aud(VideoCodecType::KH264, au)[..],
+            &[0, 0, 0, 1, 0x65, 0x88]
+        );
+    }
+
+    #[test]
+    fn pq_curve_matches_reference_values() {
+        assert!((pq_encode(100.0) - 0.5081).abs() < 1e-3);
+        assert!((pq_encode(203.0) - 0.5806).abs() < 1e-3);
+        assert!((pq_encode(1000.0) - 0.7518).abs() < 1e-3);
+        assert!((pq_encode(10_000.0) - 1.0).abs() < 1e-9);
+        assert!(pq_encode(0.0) < 1e-6, "black");
+        for nits in [0.5, 50.0, 400.0, 4000.0] {
+            assert!(
+                (pq_decode(pq_encode(nits)) - nits).abs() / nits < 1e-6,
+                "{nits}"
+            );
+        }
+    }
+
+    #[test]
+    fn hdr_test_chart_is_p010_with_pq_greys() {
+        let (w, h) = (240, 120);
+        let f = hdr_test_frame_p010(w, h);
+        assert_eq!(
+            f.len(),
+            240 * 120 * 3 / 2 * 2,
+            "P010: 2 bytes per sample, 4:2:0"
+        );
+        let luma = |x: usize, y: usize| {
+            u16::from_le_bytes([f[(y * 240 + x) * 2], f[(y * 240 + x) * 2 + 1]]) >> 6
+        };
+        // Top row: 12 patches of 20 px (labels at the bottom). Patch 4 = 100 nits, 11 = 10000.
+        assert_eq!(
+            luma(4 * 20 + 10, 5),
+            (64.0 + 876.0 * pq_encode(100.0)).round() as u16
+        );
+        assert_eq!(
+            luma(11 * 20 + 10, 5),
+            940,
+            "10000 nits = top of the limited range"
+        );
+        assert_eq!(luma(5, 5), 64, "0 nits = black");
+        // Second row (y 30..60): one colour (not grey), brighter with every patch.
+        let steps: Vec<u16> = (0..12).map(|i| luma(i * 20 + 10, 35)).collect();
+        assert!(steps.windows(2).all(|p| p[0] < p[1]), "{steps:?}");
+        let j = 240 * 120 * 2 + (17 * 120 + 5) * 4;
+        let cb2 = u16::from_le_bytes([f[j], f[j + 1]]) >> 6;
+        let cr2 = u16::from_le_bytes([f[j + 2], f[j + 3]]) >> 6;
+        assert!(cb2 < 512 && cr2 > 512, "orange: Cb {cb2} Cr {cr2}");
+        // Grey chroma sits at the neutral 512.
+        let cb = u16::from_le_bytes([f[240 * 120 * 2], f[240 * 120 * 2 + 1]]) >> 6;
+        assert_eq!(cb, 512);
+    }
+
+    #[test]
+    fn content_light_level_sei_goes_before_the_first_slice() {
+        // VPS, SPS, PPS, IDR slice.
+        let au = Bytes::from_static(&[
+            0, 0, 0, 1, 0x40, 1, 0xaa, 0, 0, 0, 1, 0x42, 1, 0xbb, 0, 0, 0, 1, 0x44, 1, 0xcc, 0, 0,
+            0, 1, 0x26, 1, 0xdd,
+        ]);
+        let out = insert_hevc_cll_sei(au, 1000, 400);
+        let sei = [0, 0, 0, 1, 0x4e, 1, 144, 4, 0x03, 0xe8, 0x01, 0x90, 0x80];
+        let at = out
+            .windows(sei.len())
+            .position(|w| w == sei)
+            .expect("SEI inserted");
+        assert_eq!(at, 21, "after the PPS");
+        assert_eq!(
+            &out[at + sei.len()..at + sei.len() + 5],
+            &[0, 0, 0, 1, 0x26]
+        );
+        // Emulation prevention: MaxCLL 0 / MaxFALL 1 would form 00 00 01.
+        let out = insert_hevc_cll_sei(Bytes::from_static(&[0, 0, 1, 0x26, 1]), 0, 1);
+        assert_eq!(&out[..12], &[0, 0, 0, 1, 0x4e, 1, 144, 4, 0, 0, 3, 0]);
     }
 }

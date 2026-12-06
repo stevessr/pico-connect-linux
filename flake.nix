@@ -13,9 +13,13 @@
         config.allowUnfree = true;
       };
 
-      mkPicoConnect = pkgs':
+      # `cudaSupport`: put NVIDIA's NVRTC (unfree, CUDA) on the library path so GStreamer's nvcodec
+      # registers its CUDA kernels (`cudaconvertscale`, ...) and NVENC streams can scale on the GPU.
+      # Without it NVIDIA still encodes on the GPU; only the system-memory fallback scales on the CPU.
+      mkPicoConnect = pkgs': { cudaSupport ? false }:
         let
           lib = pkgs'.lib;
+          cudaLibs = lib.optionals cudaSupport [ pkgs'.cudaPackages.cuda_nvrtc ];
           guiLibs = with pkgs'; [
             libGL
             libxkbcommon
@@ -124,7 +128,7 @@
                 --set PICO_CONNECT_DRIVER_DIR "$out/share/pico-connect-linux" \
                 --set PICO_CONNECT_CJK_FONT "${pkgs'.wqy_microhei}/share/fonts/truetype/wqy-microhei.ttc" \
                 --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${gstPluginPath}" \
-                --prefix LD_LIBRARY_PATH : "/run/opengl-driver/lib:${lib.makeLibraryPath guiLibs}" \
+                --prefix LD_LIBRARY_PATH : "/run/opengl-driver/lib:${lib.makeLibraryPath (guiLibs ++ cudaLibs)}" \
                 --prefix PATH : "${lib.makeBinPath runtimeBins}"
             done
           '';
@@ -148,13 +152,47 @@
         fontconfig
         vulkan-loader
       ];
+      mkDevShell = extraLibs: pkgs.mkShell {
+        packages = with pkgs; [
+          rustc
+          cargo
+          rustfmt
+          clippy
+          gcc
+          pkg-config
+          protobuf
+          openvr
+          vulkan-headers
+          vulkan-loader
+          wf-recorder
+          bubblewrap
+          ffmpeg-full
+          pipewire
+          gst_all_1.gstreamer
+          gst_all_1.gst-plugins-base
+          gst_all_1.gst-plugins-good
+          gst_all_1.gst-plugins-bad
+          gst_all_1.gst-plugins-ugly
+          gst_all_1.gst-libav
+          libusb1
+          noto-fonts-cjk-sans-static
+          wqy_microhei
+        ] ++ guiLibs;
+
+        PROTOC = "${pkgs.protobuf}/bin/protoc";
+        OPENVR_INCLUDE = "${pkgs.openvr}/include/openvr";
+        VULKAN_INCLUDE = "${pkgs.vulkan-headers}/include";
+        LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (guiLibs ++ extraLibs);
+      };
       mkKWinPicoDrmLease = pkgs': pkgs'.kdePackages.kwin.overrideAttrs (old: {
         patches = (old.patches or [ ]) ++ [ ./patches/kwin/kwin-pico-drm-lease.patch ];
       });
     in
     {
       packages.${system} = rec {
-        pico-connect-linux = mkPicoConnect pkgs;
+        pico-connect-linux = mkPicoConnect pkgs { };
+        # With NVIDIA CUDA (NVRTC) for GPU scaling in NVENC desktop streams.
+        pico-connect-linux-cuda = mkPicoConnect pkgs { cudaSupport = true; };
         default = pico-connect-linux;
         # KWin with the PICO DP-VR DRM-lease patch (see patches/kwin/README.md).
         kwin-pico-drm-lease = mkKWinPicoDrmLease pkgs;
@@ -168,9 +206,20 @@
           options.programs.pico-connect-linux = {
             enable = lib.mkEnableOption "PICO Connect Linux server, GUI & SteamVR Direct-Mode driver";
 
+            cudaSupport = lib.mkOption {
+              type = lib.types.bool;
+              default = lib.elem "nvidia" config.services.xserver.videoDrivers;
+              defaultText = lib.literalExpression ''lib.elem "nvidia" config.services.xserver.videoDrivers'';
+              description = ''
+                Ship NVIDIA's NVRTC (CUDA, unfree) so NVENC desktop streams can scale on the GPU.
+                Not needed on AMD/Intel. Requires `nixpkgs.config.allowUnfree`.
+              '';
+            };
+
             package = lib.mkOption {
               type = lib.types.package;
-              default = mkPicoConnect pkgs;
+              default = mkPicoConnect pkgs { inherit (cfg) cudaSupport; };
+              defaultText = lib.literalMD "pico-connect-linux built with `cudaSupport`";
               description = "The pico-connect-linux package to install.";
             };
 
@@ -228,37 +277,10 @@
           };
         };
 
-      devShells.${system}.default = pkgs.mkShell {
-        packages = with pkgs; [
-          rustc
-          cargo
-          rustfmt
-          clippy
-          gcc
-          pkg-config
-          protobuf
-          openvr
-          vulkan-headers
-          vulkan-loader
-          wf-recorder
-          bubblewrap
-          ffmpeg-full
-          pipewire
-          gst_all_1.gstreamer
-          gst_all_1.gst-plugins-base
-          gst_all_1.gst-plugins-good
-          gst_all_1.gst-plugins-bad
-          gst_all_1.gst-plugins-ugly
-          gst_all_1.gst-libav
-          libusb1
-          noto-fonts-cjk-sans-static
-          wqy_microhei
-        ] ++ guiLibs;
-
-        PROTOC = "${pkgs.protobuf}/bin/protoc";
-        OPENVR_INCLUDE = "${pkgs.openvr}/include/openvr";
-        VULKAN_INCLUDE = "${pkgs.vulkan-headers}/include";
-        LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath guiLibs;
+      devShells.${system} = rec {
+        default = mkDevShell [ ];
+        # NVIDIA: NVRTC on the library path, as in `pico-connect-linux-cuda`.
+        cuda = mkDevShell [ pkgs.cudaPackages.cuda_nvrtc ];
       };
     };
 }

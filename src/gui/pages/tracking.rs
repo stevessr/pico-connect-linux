@@ -5,6 +5,7 @@ use pico_connect_linux::vr::face_tracking::{
     FaceTrackingMode, PICO_BLENDSHAPE_NAMES, VrcftOutputMode,
 };
 use pico_connect_linux::vr::session::HandSnapshot;
+use pico_connect_linux::vr::steamvr_install::HandGestures;
 
 use crate::state::Gui;
 use crate::ui::{Tone, group, item, meter, mono, page, panel, pill, select, switch};
@@ -85,6 +86,54 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         s.t("追踪", "Tracking"),
         Some(crate::ui::tag(k, s.t("实时生效", "Live"))),
         rows,
+    );
+
+    // ---- Bare-hand input in the SteamVR driver ----------------------------------------
+    type Flag = fn(&mut HandGestures) -> &mut bool;
+    let flags: [(&str, &str, bool, Flag); 4] = [
+        (
+            "手部防抖",
+            "Hand smoothing",
+            c.hand_gestures.smoothing,
+            |g| &mut g.smoothing,
+        ),
+        (
+            "左手掌心朝上捏合 1 秒打开菜单",
+            "Left palm up, pinch 1 s: Dashboard",
+            c.hand_gestures.dashboard,
+            |g| &mut g.dashboard,
+        ),
+        (
+            "捏合点击防偏移",
+            "Steady pinch clicks",
+            c.hand_gestures.click_stabilize,
+            |g| &mut g.click_stabilize,
+        ),
+        (
+            "握拳当握把",
+            "Fist as grip",
+            c.hand_gestures.fist_grip,
+            |g| &mut g.fist_grip,
+        ),
+    ];
+    let gestures = group(
+        k,
+        s.t("手势", "Gestures"),
+        Some(crate::ui::tag(k, s.t("实时生效", "Live"))),
+        flags
+            .into_iter()
+            .map(|(zh, en, on, flag)| {
+                item(
+                    k,
+                    s.t(zh, en),
+                    switch(k, on, move |s| {
+                        let v = flag(&mut s.cfg.hand_gestures);
+                        *v = !*v;
+                        s.apply_hand_gestures();
+                    }),
+                )
+            })
+            .collect(),
     );
 
     // ---- VRCFT / OSC -------------------------------------------------------------------
@@ -284,6 +333,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         None,
         vec![
             tracking,
+            gestures,
             osc,
             row()
                 .w_full()

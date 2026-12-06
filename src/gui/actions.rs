@@ -14,7 +14,7 @@ use pico_connect_linux::proto::ps_rpc::{SideType, Vector};
 use pico_connect_linux::runtime::{TrackingControlCmd, start_server_runtime};
 use pico_connect_linux::vr::steamvr_install::{
     inspect_steamvr_status, install_and_register_steamvr, launch_steamvr, unregister_steamvr,
-    write_driver_full_config,
+    write_driver_full_config, write_hand_gestures,
 };
 
 use crate::state::{Event, Gui, STEAMVR_POLL_SECS, TOAST_SECS};
@@ -105,6 +105,17 @@ impl Gui {
             enable: self.cfg.enable_hand_tracking,
         });
         self.push_config();
+    }
+
+    /// Hand gesture switches go straight to the driver's file, server running or not.
+    pub fn apply_hand_gestures(&mut self) {
+        if let Err(e) = write_hand_gestures(&self.cfg.hand_gestures) {
+            let m = format!(
+                "{}: {e}",
+                self.t("手势设置写入失败", "Could not save gesture settings")
+            );
+            self.toast(m, false);
+        }
     }
 
     pub fn push_config_with_toast(&mut self) {

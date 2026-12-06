@@ -107,3 +107,7 @@ tiled buffers, broken on NVIDIA), `PICO_DP_LIVE_GAZE=0`, `PICO_DP_KMS_EDID_RATE=
 - `vrcompositor` logs `WaitForAcquire timed out` when the driver's `Present()` does not return in time. With the
   asynchronous present this only happens while the GPU is far behind (e.g. while a heavy world loads).
 - USB mode: the headset's USB link often stalls when the DP link changes; use `--no-usb`.
+- The USB-C plug's orientation at the headset matters (seen on a PICO Space Pro). Plugged in one way round,
+  the headset still enters DP Alt Mode and raises HPD, but the PC never detects the display:
+  `/sys/class/drm/card*-DP-*/status` stays `disconnected` and the driver keeps logging `0 leasable connector(s)`.
+  Turn the plug over. It is not yet known whether the cable or the headset is at fault.

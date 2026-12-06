@@ -16,6 +16,7 @@ use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
 use pico_connect_linux::session::ServerConfig;
 use pico_connect_linux::vr::face_tracking::{FaceTrackingMode, VrcftOutputMode};
 use pico_connect_linux::vr::session::VrFrameSource;
+use pico_connect_linux::vr::steamvr_install::HandGestures;
 
 use crate::state::{DEFAULT_PORT, Gui, Lang};
 
@@ -70,6 +71,7 @@ pub struct Settings {
     pub face_tracking_mode: FaceTrackingMode,
     pub eye_tracking: bool,
     pub hand_tracking: bool,
+    pub hand_gestures: HandGestures,
     pub vrcft_output_mode: VrcftOutputMode,
     pub osc_enabled: bool,
     pub osc_target: String,
@@ -132,6 +134,7 @@ impl Settings {
             face_tracking_mode: c.face_tracking_mode,
             eye_tracking: c.enable_eye_tracking,
             hand_tracking: c.enable_hand_tracking,
+            hand_gestures: c.hand_gestures,
             vrcft_output_mode: c.vrcft_output_mode,
             osc_enabled: c.osc_enabled,
             osc_target: c.osc_target.to_string(),
@@ -189,6 +192,7 @@ impl Settings {
         c.face_tracking_mode = self.face_tracking_mode;
         c.enable_eye_tracking = self.eye_tracking;
         c.enable_hand_tracking = self.hand_tracking;
+        c.hand_gestures = self.hand_gestures;
         c.vrcft_output_mode = self.vrcft_output_mode;
         c.osc_enabled = self.osc_enabled;
         c.osc_target = self

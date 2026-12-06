@@ -6,7 +6,8 @@ pico-connect-linux is an open-source, unofficial Linux implementation of the PIC
 It is developed and tested primarily on **PICO Space Pro** and is compatible with other headsets that support PICO Connect.
 
 - Desktop streaming with virtual displays and keyboard & mouse sharing (PCH)
-- SteamVR streaming with controllers and hand tracking
+- SteamVR streaming with controllers and hand tracking, with bare-hand gestures (left palm-up pinch opens the
+  Dashboard, steady pinch clicks, fist as grip) and One Euro hand smoothing
 - Face and eye tracking with built-in VRCFaceTracking output (for VRChat)
 - **DP-VR**: uncompressed, low-latency video over DisplayPort (PICO Space Pro)
 - Bilingual (English / Chinese) GUI and a command-line server
@@ -21,8 +22,9 @@ No PICO account sign-in is required; all communication stays on the local networ
 | **WiFi** | Virtual Displays | ✅ Working |
 | **WiFi** | Keyboard & Mouse Sharing (PCH) | ✅ Working |
 | **WiFi** | VR Streaming & Hand Tracking | ✅ Working |
+| **WiFi** | SteamVR Hand Tracking Enhancements (gestures, steady pinch clicks, smoothing; from [PICO Enhancements](https://github.com/doxtor6/pico-connect-enhancements)) | ✅ Working |
 | **WiFi** | Built-in VRCFT Protocol (Face & Eye Tracking) | ✅ Working |
-| **WiFi** | Audio: headset speaker & microphone (PC audio is output only to the headset while streaming; the headset microphone becomes the default input) | 🧪 To be verified |
+| **WiFi** | Audio: headset speaker & microphone (PC audio is output only to the headset while streaming; the headset microphone becomes the default input) | ✅ Working |
 | **USB** | USB Mode Features | ⚠️ Unstable (not recommended) |
 | **DP-VR** | DisplayPort Video with WiFi Controller (`5176×2804@90Hz`) | ✅ Working |
 
@@ -30,6 +32,7 @@ Documentation:
 
 - [Desktop streaming, input & audio](docs/DESKTOP.md)
 - [DP-VR configuration, clarity modes & debugging](docs/DPVR.md)
+- [HDR on the headset: behaviour, measurements & test mode](docs/HDR.md)
 
 ## System Support
 
@@ -57,6 +60,8 @@ imports = [ inputs.pico-connect-linux.nixosModules.default ];
 programs.pico-connect-linux = {
   enable = true;      # server, GUI, SteamVR driver, firewall ports and device permissions
   patchKWin = true;   # required only for DP-VR on KDE Plasma
+  # cudaSupport: NVIDIA NVRTC for GPU scaling of NVENC desktop streams (unfree).
+  # On by default when services.xserver.videoDrivers includes "nvidia"; AMD/Intel do not need it.
 };
 ```
 
@@ -108,6 +113,21 @@ cargo test
   `src/desktop/pointer.rs`); support for a new desktop environment is added by implementing them.
 - Issues and pull requests are welcome. A change must not break any existing feature or supported environment;
   please add tests where possible and keep runtime log messages in English.
+
+## Acknowledgements
+
+- **PICO**: for the headsets and the PICO Connect platform this project interoperates with.
+- **[PICO Enhancements](https://github.com/doxtor6/pico-connect-enhancements)** (MIT): the bare-hand
+  gestures, pinch click stabilisation and One Euro hand smoothing in the SteamVR driver are adapted from its
+  `hand/` code ([`steamvr-driver/hand_gestures.h`](steamvr-driver/hand_gestures.h)).
+- **[ALVR](https://github.com/alvr-org/ALVR)**: its SteamVR driver and Vulkan capture layer showed how to stream
+  SteamVR on Linux; the frame capture and present timing here follow its approach.
+- **[Monado](https://monado.freedesktop.org/)**: for building the open-source XR stack on Linux.
+- **[Wayland](https://wayland.freedesktop.org/)** and the protocol, portal and compositor developers
+  (DRM leasing, ScreenCast and InputCapture portals, KDE KWin, wlroots and niri), which make DP-VR, desktop
+  capture and edge crossing possible.
+- **Valve** for OpenVR and SteamVR, and **[VRCFaceTracking](https://github.com/benaclejames/VRCFaceTracking)**
+  for the face tracking protocol used with VRChat.
 
 ## License & Disclaimer
 

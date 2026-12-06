@@ -654,13 +654,20 @@ impl VirtualDisplayManager {
                             None
                         }
                     });
-                    let cap_sz = if exact {
-                        d.current_resolution
-                            .as_ref()
-                            .map(|r| (r.width as u32 & !1, r.height as u32 & !1))
-                    } else {
-                        cap_sz
-                    };
+                    // The portal reports the logical size (e.g. 1920x1080 for a 3840x2160 output
+                    // at 200%), but compositors stream outputs in physical pixels: announce and
+                    // encode the output's real resolution. Keep the portal's orientation in case
+                    // the detected mode is not rotated.
+                    let physical = d
+                        .current_resolution
+                        .as_ref()
+                        .map(|r| (r.width as u32 & !1, r.height as u32 & !1))
+                        .filter(|&(w, h)| w >= 320 && h >= 240)
+                        .map(|(w, h)| match cap_sz {
+                            Some((lw, lh)) if (lw > lh) != (w > h) => (h, w),
+                            _ => (w, h),
+                        });
+                    let cap_sz = if exact { physical } else { physical.or(cap_sz) };
                     nodes.insert(d.display_id.clone(), (nid, None, cap_sz));
                 } else if exact {
                     warn!(
