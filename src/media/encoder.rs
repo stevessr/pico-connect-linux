@@ -20,7 +20,8 @@ use tracing::{debug, info, warn};
 
 use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EncoderBackend {
     Auto,
     Nvenc,
@@ -28,7 +29,8 @@ pub enum EncoderBackend {
     Software,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CaptureSource {
     Auto,
     X11,
@@ -93,33 +95,40 @@ pub fn resolve_ffmpeg_encoder(
         (VideoCodecType::KH264, EncoderBackend::Nvenc) => (
             "h264_nvenc",
             vec![
-                "-preset", "p1",
-                "-tune", "ull",
-                "-zerolatency", "1",
-                "-rc", "cbr",
-                "-forced-idr", "1",
-                "-bf", "0",
+                "-preset",
+                "p1",
+                "-tune",
+                "ull",
+                "-zerolatency",
+                "1",
+                "-rc",
+                "cbr",
+                "-forced-idr",
+                "1",
+                "-bf",
+                "0",
             ],
         ),
         (VideoCodecType::KH265, EncoderBackend::Nvenc) => (
             "hevc_nvenc",
             vec![
-                "-preset", "p1",
-                "-tune", "ull",
-                "-zerolatency", "1",
-                "-rc", "cbr",
-                "-forced-idr", "1",
-                "-bf", "0",
+                "-preset",
+                "p1",
+                "-tune",
+                "ull",
+                "-zerolatency",
+                "1",
+                "-rc",
+                "cbr",
+                "-forced-idr",
+                "1",
+                "-bf",
+                "0",
             ],
         ),
         (VideoCodecType::KAv1, EncoderBackend::Nvenc) => (
             "av1_nvenc",
-            vec![
-                "-preset", "p1",
-                "-tune", "ull",
-                "-rc", "cbr",
-                "-bf", "0",
-            ],
+            vec!["-preset", "p1", "-tune", "ull", "-rc", "cbr", "-bf", "0"],
         ),
         (VideoCodecType::KH264, EncoderBackend::Vaapi) => (
             "h264_vaapi",
@@ -135,23 +144,35 @@ pub fn resolve_ffmpeg_encoder(
         ),
         (VideoCodecType::KAv1, _) => (
             "libsvtav1",
-            vec!["-preset", "10", "-svtav1-params", "pred-struct=1:low-delay=1"],
+            vec![
+                "-preset",
+                "10",
+                "-svtav1-params",
+                "pred-struct=1:low-delay=1",
+            ],
         ),
         (VideoCodecType::KH265, _) => (
             "libx265",
             vec![
-                "-preset", "ultrafast",
-                "-tune", "zerolatency",
-                "-x265-params", "repeat-headers=1:bframes=0",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-x265-params",
+                "repeat-headers=1:bframes=0",
             ],
         ),
         _ => (
             "libx264",
             vec![
-                "-preset", "ultrafast",
-                "-tune", "zerolatency",
-                "-profile:v", "baseline",
-                "-x264-params", "repeat-headers=1:bframes=0:scenecut=0",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-profile:v",
+                "baseline",
+                "-x264-params",
+                "repeat-headers=1:bframes=0:scenecut=0",
             ],
         ),
     }
@@ -198,10 +219,10 @@ pub fn build_ffmpeg_encoder_args(
         };
         post_input_args.extend(["-vf".into(), vf]);
     } else {
-        if let Some(pf) = pre_filter {
-            if !pf.is_empty() {
-                post_input_args.extend(["-vf".into(), pf.to_string()]);
-            }
+        if let Some(pf) = pre_filter
+            && !pf.is_empty()
+        {
+            post_input_args.extend(["-vf".into(), pf.to_string()]);
         }
         let pix_fmt = if is_hevc_10 {
             if enc_name.contains("nvenc") {
@@ -216,11 +237,16 @@ pub fn build_ffmpeg_encoder_args(
     }
 
     post_input_args.extend([
-        "-c:v".into(), enc_name.into(),
-        "-b:v".into(), br_arg.clone(),
-        "-maxrate".into(), br_arg,
-        "-bufsize".into(), buf_arg,
-        "-g".into(), gop_arg,
+        "-c:v".into(),
+        enc_name.into(),
+        "-b:v".into(),
+        br_arg.clone(),
+        "-maxrate".into(),
+        br_arg,
+        "-bufsize".into(),
+        buf_arg,
+        "-g".into(),
+        gop_arg,
     ]);
     if is_hevc_10 && !is_vaapi {
         post_input_args.extend(["-profile:v".into(), "main10".into()]);
@@ -228,10 +254,7 @@ pub fn build_ffmpeg_encoder_args(
     for a in extra_args {
         post_input_args.push(a.into());
     }
-    // Flush each access unit to the pipe immediately. The default muxer
-    // buffering can hold a completed frame until the next packet arrives,
-    // which shows up directly as end-to-end control latency.
-    post_input_args.extend(["-flush_packets".into(), "1".into(), "-f".into(), out_fmt.into(), "pipe:1".into()]);
+    post_input_args.extend(["-f".into(), out_fmt.into(), "pipe:1".into()]);
 
     (enc_name, pre_input_args, post_input_args)
 }
@@ -248,113 +271,6 @@ pub fn spawn_stderr_drain(stderr: tokio::process::ChildStderr, label: &'static s
     });
 }
 
-/// Read an AV1 OBU LEB128 size. Returns (value, bytes_consumed).
-fn av1_leb128(data: &[u8]) -> Option<(usize, usize)> {
-    let mut value = 0usize;
-    for (i, &byte) in data.iter().take(8).enumerate() {
-        value |= usize::from(byte & 0x7F) << (i * 7);
-        if byte & 0x80 == 0 {
-            return Some((value, i + 1));
-        }
-    }
-    None
-}
-
-/// Scan the OBUs in one AV1 frame for a sequence header (which precedes every
-/// keyframe) or a frame header whose type is KEY_FRAME. Temporal-delimiter and
-/// metadata OBUs mean the keyframe OBU is not necessarily first, and many
-/// encoders emit a temporal delimiter before the sequence header.
-fn av1_has_keyframe(au: &[u8]) -> bool {
-    let mut pos = 0usize;
-    while pos < au.len() {
-        let header = au[pos];
-        if header & 0x80 != 0 {
-            return false; // forbidden bit set: not an OBU stream
-        }
-        let obu_type = (header >> 3) & 0x0F;
-        let extension = header & 0x04 != 0;
-        let has_size = header & 0x02 != 0;
-        let payload = pos + 1 + usize::from(extension);
-        if payload > au.len() {
-            return false;
-        }
-        let Some((size, size_len)) = has_size.then(|| av1_leb128(&au[payload..])).flatten() else {
-            if has_size {
-                return false;
-            }
-            // No size field: this OBU extends to the end of the frame.
-            if matches!(obu_type, 3 | 6) {
-                let Some(&b) = au.get(payload) else { return false };
-                return b & 0x80 == 0 && ((b >> 5) & 0x03) == 0;
-            }
-            return obu_type == 1;
-        };
-        let body = payload + size_len;
-        let Some(end) = body.checked_add(size) else {
-            return false;
-        };
-        if end > au.len() {
-            return false;
-        }
-        match obu_type {
-            // A sequence header accompanies the first frame and every keyframe.
-            1 if body < end => return true,
-            3 | 6 if body < end => {
-                let b = au[body];
-                if b & 0x80 == 0 && ((b >> 5) & 0x03) == 0 {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-        pos = end;
-    }
-    false
-}
-
-/// Return true if an encoded Access Unit starts a keyframe / sync point (IDR / VPS+SPS).
-pub fn is_keyframe_au(codec: VideoCodecType, au: &[u8]) -> bool {
-    match codec {
-        VideoCodecType::KAv1 => av1_has_keyframe(au),
-        VideoCodecType::KH265 => {
-            let mut pos = 0;
-            while let Some((sc_pos, sc_len)) = find_start_code(au, pos) {
-                let hdr_idx = sc_pos + sc_len;
-                if hdr_idx < au.len() {
-                    let nal_type = (au[hdr_idx] >> 1) & 0x3F;
-                    if matches!(nal_type, 16..=21 | 32 | 33) {
-                        return true;
-                    }
-                    // Exit immediately at the first non-IRAP VCL slice so P-frames never scan the payload.
-                    if nal_type <= 31 {
-                        return false;
-                    }
-                }
-                pos = hdr_idx;
-            }
-            false
-        }
-        _ => {
-            let mut pos = 0;
-            while let Some((sc_pos, sc_len)) = find_start_code(au, pos) {
-                let hdr_idx = sc_pos + sc_len;
-                if hdr_idx < au.len() {
-                    let nal_type = au[hdr_idx] & 0x1F;
-                    if matches!(nal_type, 5 | 7) {
-                        return true;
-                    }
-                    // Exit immediately at the first non-IDR VCL slice so P-frames never scan the payload.
-                    if matches!(nal_type, 1..=4) {
-                        return false;
-                    }
-                }
-                pos = hdr_idx;
-            }
-            false
-        }
-    }
-}
-
 /// Unified frame splitter supporting Annex-B (H.264 / H.265) and IVF (AV1).
 pub enum VideoFrameSplitter {
     AnnexB(AnnexBAuSplitter),
@@ -369,38 +285,10 @@ impl VideoFrameSplitter {
         }
     }
 
-    pub fn input_buf_mut(&mut self) -> &mut BytesMut {
-        match self {
-            Self::AnnexB(s) => s.input_buf_mut(),
-            Self::Ivf(s) => s.input_buf_mut(),
-        }
-    }
-
-    pub fn drain_ready(&mut self, emit: impl FnMut(Bytes)) {
-        match self {
-            Self::AnnexB(s) => s.drain_ready(emit),
-            Self::Ivf(s) => s.drain_ready(emit),
-        }
-    }
-
     pub fn push(&mut self, data: &[u8]) -> Vec<Bytes> {
         match self {
             Self::AnnexB(s) => s.push(data),
             Self::Ivf(s) => s.push(data),
-        }
-    }
-
-    pub fn has_pending(&self) -> bool {
-        match self {
-            Self::AnnexB(s) => s.has_pending(),
-            Self::Ivf(_) => false,
-        }
-    }
-
-    pub fn flush_pending(&mut self) -> Option<Bytes> {
-        match self {
-            Self::AnnexB(s) => s.flush_pending(),
-            Self::Ivf(_) => None,
         }
     }
 }
@@ -420,20 +308,19 @@ impl IvfFrameSplitter {
         }
     }
 
-    pub fn input_buf_mut(&mut self) -> &mut BytesMut {
-        &mut self.buf
-    }
+    pub fn push(&mut self, data: &[u8]) -> Vec<Bytes> {
+        self.buf.extend_from_slice(data);
+        let mut out = Vec::new();
 
-    pub fn drain_ready(&mut self, mut emit: impl FnMut(Bytes)) {
         if !self.header_skipped {
             if self.buf.len() < 32 {
-                return;
+                return out;
             }
             if &self.buf[..4] == b"DKIF" {
                 let hdr_len = u16::from_le_bytes([self.buf[6], self.buf[7]]) as usize;
                 let skip = hdr_len.max(32);
                 if self.buf.len() < skip {
-                    return;
+                    return out;
                 }
                 let _ = self.buf.split_to(skip);
             }
@@ -457,16 +344,16 @@ impl IvfFrameSplitter {
             let _ = self.buf.split_to(12);
             let frame = self.buf.split_to(frame_size).freeze();
             if !frame.is_empty() {
-                emit(frame);
+                out.push(frame);
             }
         }
-    }
-
-    pub fn push(&mut self, data: &[u8]) -> Vec<Bytes> {
-        self.buf.extend_from_slice(data);
-        let mut out = Vec::new();
-        self.drain_ready(|frame| out.push(frame));
         out
+    }
+}
+
+impl Default for IvfFrameSplitter {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -476,7 +363,6 @@ pub struct AnnexBAuSplitter {
     buf: BytesMut,
     pending_au: BytesMut,
     has_vcl_in_pending: bool,
-    scan_from: usize,
 }
 
 impl AnnexBAuSplitter {
@@ -486,40 +372,30 @@ impl AnnexBAuSplitter {
             buf: BytesMut::with_capacity(512 * 1024),
             pending_au: BytesMut::with_capacity(256 * 1024),
             has_vcl_in_pending: false,
-            scan_from: 0,
         }
     }
 
-    pub fn input_buf_mut(&mut self) -> &mut BytesMut {
-        &mut self.buf
-    }
-
-    pub fn drain_ready(&mut self, mut emit: impl FnMut(Bytes)) {
+    pub fn push(&mut self, data: &[u8]) -> Vec<Bytes> {
+        self.buf.extend_from_slice(data);
+        let mut out = Vec::new();
         let min_peek = if self.codec == VideoCodecType::KH265 {
             3
         } else {
             2
         };
 
-        loop {
-            let Some((first_pos, first_len)) = find_start_code(&self.buf, 0) else {
-                self.scan_from = self.buf.len().saturating_sub(3);
-                break;
-            };
+        while let Some((first_pos, first_len)) = find_start_code(&self.buf, 0) {
             if first_pos > 0 {
                 let _ = self.buf.split_to(first_pos);
-                self.scan_from = self.scan_from.saturating_sub(first_pos);
             }
-            let search_from = self.scan_from.max(first_len);
-            let Some((next_pos, next_sc_len)) = find_start_code(&self.buf, search_from) else {
-                self.scan_from = self.buf.len().saturating_sub(3).max(first_len);
+            let Some((next_pos, next_sc_len)) = find_start_code(&self.buf, first_len) else {
                 if self.has_vcl_in_pending && self.buf.len() >= first_len + min_peek {
                     let b0 = self.buf[first_len];
                     let b1 = self.buf[first_len + 1];
                     let b2 = self.buf.get(first_len + 2).copied();
                     let (starts_new_au, _) = self.classify_nal(b0, b1, b2);
                     if starts_new_au && !self.pending_au.is_empty() {
-                        emit(self.pending_au.split().freeze());
+                        out.push(self.pending_au.split().freeze());
                         self.has_vcl_in_pending = false;
                     }
                 }
@@ -527,7 +403,6 @@ impl AnnexBAuSplitter {
             };
 
             let nal = self.buf.split_to(next_pos);
-            self.scan_from = 0;
             let sc_len = if nal.len() >= 4 && nal[0..4] == [0, 0, 0, 1] {
                 4
             } else {
@@ -540,104 +415,29 @@ impl AnnexBAuSplitter {
                 self.classify_nal(nal[sc_len], nal[sc_len + 1], nal.get(sc_len + 2).copied());
 
             if self.has_vcl_in_pending && starts_new_au && !self.pending_au.is_empty() {
-                emit(self.pending_au.split().freeze());
+                out.push(self.pending_au.split().freeze());
                 self.has_vcl_in_pending = false;
             }
 
-            let next_starts = self.buf.len() >= next_sc_len + min_peek
-                && self
-                    .classify_nal(
-                        self.buf[next_sc_len],
-                        self.buf[next_sc_len + 1],
-                        self.buf.get(next_sc_len + 2).copied(),
-                    )
-                    .0;
-
-            if self.pending_au.is_empty() {
-                if is_vcl && next_starts {
-                    emit(nal.freeze());
-                    continue;
-                }
-                self.pending_au = nal;
-            } else {
-                self.pending_au.extend_from_slice(&nal);
-            }
+            self.pending_au.extend_from_slice(&nal);
             if is_vcl {
                 self.has_vcl_in_pending = true;
             }
 
-            if self.has_vcl_in_pending && next_starts && !self.pending_au.is_empty() {
-                emit(self.pending_au.split().freeze());
-                self.has_vcl_in_pending = false;
-            }
-        }
-    }
-
-    pub fn push(&mut self, data: &[u8]) -> Vec<Bytes> {
-        self.buf.extend_from_slice(data);
-        let mut out = Vec::new();
-        self.drain_ready(|au| out.push(au));
-        out
-    }
-
-    pub fn has_pending(&self) -> bool {
-        if self.has_vcl_in_pending && !self.pending_au.is_empty() {
-            return true;
-        }
-        let min_peek = if self.codec == VideoCodecType::KH265 { 3 } else { 2 };
-        if let Some((pos, sc_len)) = find_start_code(&self.buf, 0) {
-            if self.buf.len() >= pos + sc_len + min_peek {
-                let (_, is_vcl) = self.classify_nal(
-                    self.buf[pos + sc_len],
-                    self.buf[pos + sc_len + 1],
-                    self.buf.get(pos + sc_len + 2).copied(),
+            if self.has_vcl_in_pending && self.buf.len() >= next_sc_len + min_peek {
+                let (next_starts, _) = self.classify_nal(
+                    self.buf[next_sc_len],
+                    self.buf[next_sc_len + 1],
+                    self.buf.get(next_sc_len + 2).copied(),
                 );
-                return is_vcl;
-            }
-        }
-        false
-    }
-
-    /// Flush a completed Access Unit held waiting for the next frame's start code.
-    /// Avoids a full 1-frame (16.7ms @ 60fps / 33.3ms @ 30fps) lookahead stall when
-    /// the encoder flushes one frame at a time on stdout.
-    pub fn flush_pending(&mut self) -> Option<Bytes> {
-        let min_peek = if self.codec == VideoCodecType::KH265 { 3 } else { 2 };
-        if let Some((first_pos, first_len)) = find_start_code(&self.buf, 0) {
-            if first_pos > 0 {
-                let _ = self.buf.split_to(first_pos);
-                self.scan_from = self.scan_from.saturating_sub(first_pos);
-            }
-            if self.buf.len() < first_len + min_peek {
-                return None;
-            }
-            let (starts_new_au, is_vcl) = self.classify_nal(
-                self.buf[first_len],
-                self.buf[first_len + 1],
-                self.buf.get(first_len + 2).copied(),
-            );
-            if self.has_vcl_in_pending && starts_new_au && !self.pending_au.is_empty() {
-                self.has_vcl_in_pending = false;
-                return Some(self.pending_au.split().freeze());
-            }
-            if self.has_vcl_in_pending || is_vcl {
-                let tail = self.buf.split();
-                self.scan_from = 0;
-                if self.pending_au.is_empty() {
+                if next_starts && !self.pending_au.is_empty() {
+                    out.push(self.pending_au.split().freeze());
                     self.has_vcl_in_pending = false;
-                    return Some(tail.freeze());
                 }
-                self.pending_au.extend_from_slice(&tail);
-                self.has_vcl_in_pending = false;
-                return Some(self.pending_au.split().freeze());
             }
-            None
-        } else if self.has_vcl_in_pending && !self.pending_au.is_empty() {
-            self.has_vcl_in_pending = false;
-            Some(self.pending_au.split().freeze())
-        } else {
-            None
         }
+
+        out
     }
 
     /// Returns `(starts_new_au, is_vcl)`.
@@ -650,7 +450,7 @@ impl AnnexBAuSplitter {
                 let starts_new_au = if is_vcl {
                     b2.map(|x| (x & 0x80) != 0).unwrap_or(true)
                 } else {
-                    matches!(nal_type, 32 | 33 | 34 | 35) // VPS, SPS, PPS, AUD
+                    matches!(nal_type, 32..=35) // VPS, SPS, PPS, AUD
                 };
                 (starts_new_au, is_vcl)
             }
@@ -660,7 +460,7 @@ impl AnnexBAuSplitter {
                 let is_vcl = matches!(nal_type, 1..=5);
                 let first_mb_zero = (b1 & 0x80) != 0;
                 let starts_new_au = match nal_type {
-                    7 | 8 | 9 => true, // SPS, PPS, AUD
+                    7..=9 => true, // SPS, PPS, AUD
                     1..=5 => first_mb_zero,
                     _ => false,
                 };
@@ -673,19 +473,60 @@ impl AnnexBAuSplitter {
 fn find_start_code(buf: &[u8], from: usize) -> Option<(usize, usize)> {
     let mut i = from;
     while i + 3 <= buf.len() {
-        let rel = buf[i..buf.len() - 2].iter().position(|&b| b == 0)?;
-        let pos = i + rel;
-        if buf[pos + 1] == 0 {
-            if buf[pos + 2] == 1 {
-                return Some((pos, 3));
+        if buf[i] == 0 && buf[i + 1] == 0 {
+            if buf[i + 2] == 1 {
+                return Some((i, 3));
             }
-            if pos + 4 <= buf.len() && buf[pos + 2] == 0 && buf[pos + 3] == 1 {
-                return Some((pos, 4));
+            if i + 4 <= buf.len() && buf[i + 2] == 0 && buf[i + 3] == 1 {
+                return Some((i, 4));
             }
         }
-        i = pos + 1;
+        i += 1;
     }
     None
+}
+
+/// Return true if an encoded Access Unit starts a keyframe / sync point (IDR / VPS+SPS).
+///
+/// Used to hold back VR frames until the headset has a decodable picture (stream gating).
+pub fn is_keyframe_au(codec: VideoCodecType, au: &[u8]) -> bool {
+    match codec {
+        VideoCodecType::KH265 => {
+            let mut pos = 0;
+            while let Some((sc_pos, sc_len)) = find_start_code(au, pos) {
+                let hdr_idx = sc_pos + sc_len;
+                if hdr_idx < au.len() {
+                    let nal_type = (au[hdr_idx] >> 1) & 0x3F;
+                    if matches!(nal_type, 16..=21 | 32 | 33) {
+                        return true;
+                    }
+                    // Exit at the first non-IRAP VCL slice so P-frames never scan the payload.
+                    if nal_type <= 31 {
+                        return false;
+                    }
+                }
+                pos = hdr_idx;
+            }
+            false
+        }
+        _ => {
+            let mut pos = 0;
+            while let Some((sc_pos, sc_len)) = find_start_code(au, pos) {
+                let hdr_idx = sc_pos + sc_len;
+                if hdr_idx < au.len() {
+                    let nal_type = au[hdr_idx] & 0x1F;
+                    if matches!(nal_type, 5 | 7) {
+                        return true;
+                    }
+                    if matches!(nal_type, 1..=4) {
+                        return false;
+                    }
+                }
+                pos = hdr_idx;
+            }
+            false
+        }
+    }
 }
 
 /// Spawn an FFmpeg raw-RGB24 stdin -> encoded Access Unit stdout pipeline with:
@@ -740,14 +581,20 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
                 }
             }
 
-            let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "warning".into()];
+            let mut args: Vec<String> =
+                vec!["-hide_banner".into(), "-loglevel".into(), "warning".into()];
             args.extend(pre_args);
             args.extend([
-                "-f".into(), "rawvideo".into(),
-                "-pix_fmt".into(), input_pix_fmt.into(),
-                "-video_size".into(), size_arg,
-                "-framerate".into(), fps_arg,
-                "-i".into(), "pipe:0".into(),
+                "-f".into(),
+                "rawvideo".into(),
+                "-pix_fmt".into(),
+                input_pix_fmt.into(),
+                "-video_size".into(),
+                size_arg,
+                "-framerate".into(),
+                fps_arg,
+                "-i".into(),
+                "pipe:0".into(),
             ]);
             args.extend(post_args);
 
@@ -757,7 +604,11 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
                 height = cfg.height,
                 fps = cfg.fps,
                 bitrate_kbps = cfg.bitrate_kbps,
-                bit_depth = if cfg.bit_depth_10 && cfg.codec == VideoCodecType::KH265 { 10 } else { 8 },
+                bit_depth = if cfg.bit_depth_10 && cfg.codec == VideoCodecType::KH265 {
+                    10
+                } else {
+                    8
+                },
                 "spawning raw-frame FFmpeg encoder"
             );
 
@@ -771,7 +622,9 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
             {
                 Ok(c) => c,
                 Err(e) => {
-                    warn!("failed to spawn ffmpeg ({e}); run inside `nix develop` or install ffmpeg");
+                    warn!(
+                        "failed to spawn ffmpeg ({e}); run inside `nix develop` or install ffmpeg"
+                    );
                     return;
                 }
             };
@@ -833,14 +686,13 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
                                 } else {
                                     false
                                 };
-                                if finished {
-                                    if let Some((_, _, Some(meta))) = pending_write.take() {
+                                if finished
+                                    && let Some((_, _, Some(meta))) = pending_write.take() {
                                         if inflight_meta.len() >= 16 {
                                             inflight_meta.pop_front();
                                         }
                                         inflight_meta.push_back(meta);
                                     }
-                                }
                             }
                         }
                     }
@@ -875,7 +727,8 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
                 continue;
             }
             // Automatic fallback from hardware (NVENC/VA-API) to Software if HW failed with 0 frames
-            if frames_emitted == 0 && effective_backend(active_backend) != EncoderBackend::Software {
+            if frames_emitted == 0 && effective_backend(active_backend) != EncoderBackend::Software
+            {
                 warn!(
                     failed_encoder = enc_name,
                     "hardware encoder exited with 0 frames; falling back to Software encoder"
@@ -891,52 +744,6 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn av1_obu(obu_type: u8, payload: &[u8]) -> Vec<u8> {
-        let mut out = vec![(obu_type << 3) | 0x02];
-        let mut n = payload.len();
-        loop {
-            let mut byte = (n & 0x7F) as u8;
-            n >>= 7;
-            if n != 0 {
-                byte |= 0x80;
-            }
-            out.push(byte);
-            if n == 0 {
-                break;
-            }
-        }
-        out.extend_from_slice(payload);
-        out
-    }
-
-    #[test]
-    fn av1_keyframe_detection_scans_obus_instead_of_first_byte() {
-        let mut key = av1_obu(2, &[]); // temporal delimiter
-        key.extend(av1_obu(1, &[0x00])); // sequence header, not reduced-still
-        key.extend(av1_obu(6, &[0x00])); // frame_type = KEY_FRAME
-        assert!(is_keyframe_au(VideoCodecType::KAv1, &key));
-
-        let mut inter = av1_obu(2, &[]);
-        inter.extend(av1_obu(6, &[0x20])); // frame_type = INTER_FRAME
-        assert!(!is_keyframe_au(VideoCodecType::KAv1, &inter));
-
-        let mut reduced = av1_obu(1, &[0x08]); // reduced_still_picture_header
-        reduced.extend(av1_obu(6, &[0x40])); // frame header bits irrelevant when reduced
-        assert!(is_keyframe_au(VideoCodecType::KAv1, &reduced));
-    }
-
-    #[test]
-    fn desktop_encoder_flushes_each_access_unit() {
-        let cfg = VideoEncoderConfig::default();
-        for backend in [EncoderBackend::Nvenc, EncoderBackend::Vaapi, EncoderBackend::Software] {
-            let (_, _, post) = build_ffmpeg_encoder_args(&cfg, backend, Some("scale=640:480"));
-            assert!(
-                post.windows(2).any(|w| w == ["-flush_packets", "1"]),
-                "missing -flush_packets for {backend:?}"
-            );
-        }
-    }
 
     #[test]
     fn splits_h264_annexb_access_units() {
@@ -997,60 +804,5 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert_eq!(&frames[0][..], &[0x12, 0x00, 0x00, 0x01, 0xAA]);
         assert_eq!(&frames[1][..], &[0x32, 0xBB, 0xCC]);
-    }
-
-    #[test]
-    fn flushes_single_hevc_idr_and_p_frame_without_lookahead() {
-        let mut s = VideoFrameSplitter::new(VideoCodecType::KH265);
-        // Complete single IDR frame: VPS + SPS + PPS + IDR_W_RADL (first_slice=1 -> 0x80)
-        let mut idr = Vec::new();
-        idr.extend_from_slice(&[0, 0, 0, 1, 0x40, 0x01, 0x0C]);
-        idr.extend_from_slice(&[0, 0, 0, 1, 0x42, 0x01, 0x01]);
-        idr.extend_from_slice(&[0, 0, 0, 1, 0x44, 0x01, 0xC0]);
-        idr.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01, 0x80, 0xAA, 0xBB]);
-
-        assert!(s.push(&idr).is_empty());
-        assert!(s.has_pending());
-        let flushed = s.flush_pending().expect("IDR AU should flush immediately");
-        assert_eq!(&flushed[..], &idr[..]);
-        assert!(!s.has_pending());
-        assert!(is_keyframe_au(VideoCodecType::KH265, &flushed));
-
-        // Single P-frame: TRAIL_R (nal_type=1 -> 0x02, first_slice=1 -> 0x80)
-        let p_frame = [0, 0, 0, 1, 0x02, 0x01, 0x80, 0x11, 0x22];
-        assert!(s.push(&p_frame).is_empty());
-        assert!(s.has_pending());
-        let flushed_p = s.flush_pending().expect("P-frame should flush");
-        assert_eq!(&flushed_p[..], &p_frame[..]);
-        assert!(!is_keyframe_au(VideoCodecType::KH265, &flushed_p));
-
-        // Orphan VPS+SPS without VCL slice yet must NOT flush prematurely
-        let orphan_hdr = [0, 0, 0, 1, 0x40, 0x01, 0x0C, 0, 0, 0, 1, 0x42, 0x01, 0x01];
-        assert!(s.push(&orphan_hdr).is_empty());
-        assert!(!s.has_pending());
-        assert!(s.flush_pending().is_none());
-    }
-
-    #[test]
-    fn incremental_1byte_split_and_fast_keyframe_check() {
-        let mut s = AnnexBAuSplitter::new(VideoCodecType::KH265);
-        let mut stream = Vec::new();
-        // AU 1: VPS + SPS + IDR (containing trailing zeros before payload)
-        stream.extend_from_slice(&[0, 0, 0, 1, 0x40, 0x01, 0x0C]);
-        stream.extend_from_slice(&[0, 0, 0, 1, 0x42, 0x01, 0x01]);
-        stream.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01, 0x80, 0x00, 0x00, 0x00, 0x55]);
-        // AU 2: single-NAL P-frame (starts with TRAIL_R -> early false exit in is_keyframe_au)
-        stream.extend_from_slice(&[0, 0, 0, 1, 0x02, 0x01, 0x80, 0x11, 0x22, 0x33]);
-        // AU 3: boundary marker to flush AU 2
-        stream.extend_from_slice(&[0, 0, 0, 1, 0x02, 0x01, 0x80, 0x44]);
-
-        let mut aus = Vec::new();
-        for b in stream.chunks(1) {
-            aus.extend(s.push(b));
-        }
-        assert_eq!(aus.len(), 2);
-        assert!(is_keyframe_au(VideoCodecType::KH265, &aus[0]));
-        assert!(!is_keyframe_au(VideoCodecType::KH265, &aus[1]));
-        assert_eq!(&aus[1][..], &[0, 0, 0, 1, 0x02, 0x01, 0x80, 0x11, 0x22, 0x33]);
     }
 }

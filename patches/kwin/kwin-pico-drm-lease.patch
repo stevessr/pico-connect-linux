@@ -1,0 +1,142 @@
+diff -ruN a/src/backends/drm/drm_backend.cpp b/src/backends/drm/drm_backend.cpp
+--- a/src/backends/drm/drm_backend.cpp	2026-11-10 15:26:36.000000000 +0800
++++ b/src/backends/drm/drm_backend.cpp	2026-12-05 14:25:03.401331632 +0800
+@@ -376,6 +376,13 @@
+                 continue;
+             }
+             if (const auto changeset = config.constChangeSet(output)) {
++                if (output->lease()) {
++                    if (changeset->enabled.value_or(output->isEnabled())) {
++                        Q_EMIT output->lease()->revokeRequested();
++                    } else {
++                        continue;
++                    }
++                }
+                 output->queueChanges(changeset);
+                 if (changeset->enabled.value_or(output->isEnabled())) {
+                     toBeEnabled << output;
+diff -ruN a/src/backends/drm/drm_gpu.cpp b/src/backends/drm/drm_gpu.cpp
+--- a/src/backends/drm/drm_gpu.cpp	2026-11-10 15:26:36.000000000 +0800
++++ b/src/backends/drm/drm_gpu.cpp	2026-12-05 14:25:03.400953350 +0800
+@@ -666,10 +666,10 @@
+ 
+ std::unique_ptr<DrmLease> DrmGpu::leaseOutputs(const QList<DrmOutput *> &outputs)
+ {
+-    const bool alreadyLeased = std::ranges::any_of(outputs, [](DrmOutput *output) {
+-        return output->lease();
++    const bool unavailable = std::ranges::any_of(outputs, [](DrmOutput *output) {
++        return output->lease() || (!output->isNonDesktop() && output->isEnabled());
+     });
+-    if (alreadyLeased) {
++    if (unavailable) {
+         return nullptr;
+     }
+ 
+diff -ruN a/src/wayland/drmlease_v1.cpp b/src/wayland/drmlease_v1.cpp
+--- a/src/wayland/drmlease_v1.cpp	2026-11-10 15:26:36.000000000 +0800
++++ b/src/wayland/drmlease_v1.cpp	2026-12-05 14:25:03.400524979 +0800
+@@ -18,6 +18,30 @@
+ 
+ static const quint32 s_version = 1;
+ 
++static bool isDualModeHmd(const DrmOutput *output)
++{
++    if (!output) {
++        return false;
++    }
++    const Edid &edid = output->edid();
++    if (edid.isValid() && edid.eisaId() == QByteArrayLiteral("PIR")) {
++        return true;
++    }
++    static const QStringList s_extraConnectors = []() {
++        const QString env = qEnvironmentVariable("KWIN_DRM_LEASE_CONNECTORS");
++        return env.isEmpty() ? QStringList{} : env.split(u',', Qt::SkipEmptyParts);
++    }();
++    return s_extraConnectors.contains(output->name());
++}
++
++static bool canOfferForLease(const DrmOutput *output)
++{
++    if (!output) {
++        return false;
++    }
++    return output->isNonDesktop() || (isDualModeHmd(output) && !output->isEnabled());
++}
++
+ DrmLeaseManagerV1::DrmLeaseManagerV1(DrmBackend *backend, Display *display, QObject *parent)
+     : QObject(parent)
+     , m_backend(backend)
+@@ -86,11 +110,43 @@
+ void DrmLeaseDeviceV1Interface::addOutput(BackendOutput *output)
+ {
+     DrmOutput *drmOutput = qobject_cast<DrmOutput *>(output);
+-    if (!drmOutput || !drmOutput->isNonDesktop()) {
++    if (!drmOutput || (!drmOutput->isNonDesktop() && !isDualModeHmd(drmOutput))) {
+         return;
+     }
+-    m_connectors[drmOutput] = std::make_unique<DrmLeaseConnectorV1Interface>(this, drmOutput);
+-    offerConnector(m_connectors[drmOutput].get());
++    auto connector = std::make_unique<DrmLeaseConnectorV1Interface>(this, drmOutput);
++    DrmLeaseConnectorV1Interface *connectorPtr = connector.get();
++    m_connectors[drmOutput] = std::move(connector);
++    if (!drmOutput->isNonDesktop()) {
++        connect(drmOutput, &BackendOutput::enabledChanged, this, [this, drmOutput]() {
++            const auto it = m_connectors.find(drmOutput);
++            if (it == m_connectors.end()) {
++                return;
++            }
++            DrmLeaseConnectorV1Interface *conn = it->second.get();
++            if (drmOutput->isEnabled()) {
++                conn->withdraw();
++                for (DrmLeaseV1Interface *lease : std::as_const(m_leases)) {
++                    if (lease->isGranted() && lease->hasConnector(conn)) {
++                        lease->revoke();
++                    }
++                }
++                for (DrmLeaseRequestV1Interface *req : std::as_const(m_leaseRequests)) {
++                    if (req->connectors().contains(conn)) {
++                        req->invalidate();
++                    }
++                }
++                done();
++            } else if (drmOutput->connector()->isConnected() && !isLeased(conn)) {
++                offerConnector(conn);
++                done();
++            }
++        });
++    }
++    if (canOfferForLease(drmOutput)) {
++        offerConnector(connectorPtr);
++    } else {
++        connectorPtr->withdraw();
++    }
+ }
+ 
+ void DrmLeaseDeviceV1Interface::removeOutput(BackendOutput *output)
+@@ -190,6 +246,7 @@
+     for (const auto &[output, connector] : m_connectors) {
+         if (connector->withdrawn()
+             && connector->output()->connector()->isConnected()
++            && canOfferForLease(connector->output())
+             && !isLeased(connector.get())) {
+             offerConnector(connector.get());
+         }
+@@ -417,8 +474,16 @@
+         send_finished();
+     }
+     m_lease.reset();
+-    // Connectors stay withdrawn; offerAvailableConnectors() will re-offer
+-    // them at the next outputsQueried if they are still connected.
++    // Re-offer on the next event loop turn if still connected and leasable
++    // (nvidia-drm may not emit a hotplug uevent on drmModeRevokeLease).
++    if (m_device && !m_device->isGlobalRemoved()) {
++        QMetaObject::invokeMethod(m_device, [device = QPointer<DrmLeaseDeviceV1Interface>(m_device)]() {
++            if (device && !device->isGlobalRemoved()) {
++                device->offerAvailableConnectors();
++                device->done();
++            }
++        }, Qt::QueuedConnection);
++    }
+ }
+ 
+ bool DrmLeaseV1Interface::isGranted() const

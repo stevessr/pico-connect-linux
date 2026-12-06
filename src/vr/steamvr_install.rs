@@ -88,19 +88,19 @@ pub fn write_driver_display_config(eye_width: u32, eye_height: u32, fps: u32) ->
 /// next to current executable, or in `./steamvr-driver/build/`.
 pub fn find_built_so(filename: &str) -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    if let Ok(env_dir) = std::env::var("PICO_CONNECT_DRIVER_DIR") {
-        if !env_dir.is_empty() {
-            candidates.push(PathBuf::from(env_dir).join(filename));
-        }
+    if let Ok(env_dir) = std::env::var("PICO_CONNECT_DRIVER_DIR")
+        && !env_dir.is_empty()
+    {
+        candidates.push(PathBuf::from(env_dir).join(filename));
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join(filename));
-            candidates.push(dir.join("../share/pico-connect-linux").join(filename));
-            candidates.push(dir.join("../lib/pico-connect-linux").join(filename));
-            candidates.push(dir.join("../steamvr-driver/build").join(filename));
-            candidates.push(dir.join("../../steamvr-driver/build").join(filename));
-        }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join(filename));
+        candidates.push(dir.join("../share/pico-connect-linux").join(filename));
+        candidates.push(dir.join("../lib/pico-connect-linux").join(filename));
+        candidates.push(dir.join("../steamvr-driver/build").join(filename));
+        candidates.push(dir.join("../../steamvr-driver/build").join(filename));
     }
     candidates.push(PathBuf::from("steamvr-driver/build").join(filename));
     candidates.push(pico_data_dir().join(filename));
@@ -244,7 +244,9 @@ pub fn install_and_register_steamvr(install_vk_layer: bool) -> Result<String> {
     }
 
     info!(dir = %driver_dir.display(), "installed & registered PICO Linux SteamVR driver");
-    Ok(format!("SteamVR driver installed and registered{layer_note}"))
+    Ok(format!(
+        "SteamVR driver installed and registered{layer_note}"
+    ))
 }
 
 /// Unregister driver from `openvrpaths.vrpath` and remove Vulkan capture layer manifest.
@@ -294,10 +296,10 @@ fn register_driver_in_openvrpaths(driver_dir: &Path) -> Result<()> {
         .context("openvrpaths root not object")?
         .entry("external_drivers")
         .or_insert_with(|| serde_json::json!([]));
-    if let Some(list) = arr.as_array_mut() {
-        if !list.iter().any(|x| x.as_str() == Some(driver_str.as_str())) {
-            list.push(serde_json::Value::String(driver_str));
-        }
+    if let Some(list) = arr.as_array_mut()
+        && !list.iter().any(|x| x.as_str() == Some(driver_str.as_str()))
+    {
+        list.push(serde_json::Value::String(driver_str));
     }
 
     fs::write(&vrpath, serde_json::to_string_pretty(&root)?)?;

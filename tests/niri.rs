@@ -82,6 +82,7 @@ async fn live_niri_monitor_frame() {
 async fn live_niri_screencopy_stream() {
     use pico_connect_linux::{
         desktop::capture::spawn_desktop_video_streamer,
+        media::dynamic_packet::VideoPacketFormat,
         media::encoder::{CaptureSource, EncoderBackend, VideoEncoderConfig},
         proto::ps_rpc::package_config::PackageType,
         transport::tcp::PeerSender,
@@ -119,10 +120,7 @@ async fn live_niri_screencopy_stream() {
             d.display_id,
             Some(d.display_name.clone()),
             Arc::new(AtomicU8::new(7)),
-            pico_connect_linux::media::dynamic_packet::VideoPacketFormat {
-                kind: PackageType::KRaw,
-                legacy_dynamic: false,
-            },
+            VideoPacketFormat { kind: PackageType::KRaw, legacy_dynamic: false },
             CaptureSource::Auto,
             VirtualDisplayManager::new(),
             VideoEncoderConfig {

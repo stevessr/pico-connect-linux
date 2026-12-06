@@ -60,13 +60,19 @@ pub struct ActiveVirtualDisplay {
     session: Option<Session<Screencast>>,
 }
 
+/// `(PipeWire node_id, optional workspace crop, native/cropped size)` of one mapped display.
+type NodeMapping = (u32, Option<PipeWireCrop>, Option<(u32, u32)>);
+
 struct PhysicalPortalState {
     proxy: Screencast,
     session: Session<Screencast>,
     /// Mapped `display_id` -> `(PipeWire node_id, optional workspace crop, native/cropped size)`.
-    nodes: HashMap<String, (u32, Option<PipeWireCrop>, Option<(u32, u32)>)>,
-    /// Legacy fallback for compositors without per-monitor mapping; never use on niri.
+    nodes: HashMap<String, NodeMapping>,
+    /// Legacy fallback for compositors without an exact per-monitor mapping (never used when
+    /// the backend maps ScreenCast streams exactly, e.g. niri).
     fallback_node: Option<u32>,
+    /// Displays the session was opened for (to re-open it when its streams end).
+    displays: Vec<DisplayInfo>,
 }
 
 #[derive(Clone)]
@@ -94,7 +100,10 @@ fn restore_token_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
-    Some(base.join("pico-connect-linux").join("screencast_restore_token"))
+    Some(
+        base.join("pico-connect-linux")
+            .join("screencast_restore_token"),
+    )
 }
 
 fn load_restore_token() -> Option<String> {
@@ -136,7 +145,10 @@ impl VirtualDisplayManager {
         let idx = self.next_id.fetch_add(1, Ordering::Relaxed);
         let display_id = (1000 + idx).to_string();
 
-        match self.try_create_portal_virtual(&display_id, width, height, fps).await {
+        match self
+            .try_create_portal_virtual(&display_id, width, height, fps)
+            .await
+        {
             Ok((info, node_id, proxy, session)) => {
                 info!(
                     id = %display_id,
@@ -158,9 +170,7 @@ impl VirtualDisplayManager {
                 Ok((info, Some(node_id)))
             }
             Err(e) => {
-                warn!(
-                    "ScreenCast virtual display creation failed or rejected by user: {e}"
-                );
+                warn!("ScreenCast virtual display creation failed or rejected by user: {e}");
                 Err(e)
             }
         }
@@ -260,7 +270,9 @@ impl VirtualDisplayManager {
         let streams = response.streams();
         if streams.is_empty() {
             let _ = session.close().await;
-            return Err(anyhow::anyhow!("ScreenCast portal returned 0 monitor streams"));
+            return Err(anyhow::anyhow!(
+                "ScreenCast portal returned 0 monitor streams"
+            ));
         }
 
         let physical_displays: Vec<&DisplayInfo> = displays
@@ -271,8 +283,7 @@ impl VirtualDisplayManager {
             .await
             .unwrap_or_default();
 
-        let mut nodes: HashMap<String, (u32, Option<PipeWireCrop>, Option<(u32, u32)>)> =
-            HashMap::new();
+        let mut nodes: HashMap<String, NodeMapping> = HashMap::new();
         let mut first_node = None;
         let mut used_display_ids = std::collections::HashSet::new();
 
@@ -280,93 +291,94 @@ impl VirtualDisplayManager {
         // (e.g. `pos=None, size=Some((3000, 1920))`). If so, automatically compute per-monitor
         // `videocrop` rectangles so each display renders ONLY its own monitor with zero squishing!
         let mut mapped_via_workspace_crop = false;
-        let niri = super::niri::active();
-        let cast_outputs = if niri {
-            tokio::task::spawn_blocking(super::niri::cast_outputs).await.unwrap_or_default()
-        } else {
-            HashMap::new()
-        };
-        if !niri && streams.len() == 1 && logical_rects.len() > 1 {
+        // Backends that know which output each ScreenCast stream shows (niri) map streams
+        // exactly; others (KDE) match by position/size and may crop a combined workspace stream.
+        let backend = super::backend::primary();
+        let cast_outputs = tokio::task::spawn_blocking(move || backend.screencast_outputs())
+            .await
+            .ok()
+            .flatten();
+        let exact = cast_outputs.is_some();
+        let cast_outputs = cast_outputs.unwrap_or_default();
+        if !exact && streams.len() == 1 && logical_rects.len() > 1 {
             let s = &streams[0];
-            if s.position().is_none() {
-                if let Some((sw, sh)) = s.size() {
-                    let min_x = logical_rects.values().map(|r| r.x).min().unwrap_or(0);
-                    let min_y = logical_rects.values().map(|r| r.y).min().unwrap_or(0);
-                    let max_x = logical_rects
-                        .values()
-                        .map(|r| r.x + r.width)
-                        .max()
-                        .unwrap_or(1);
-                    let max_y = logical_rects
-                        .values()
-                        .map(|r| r.y + r.height)
-                        .max()
-                        .unwrap_or(1);
-                    let bbox_w = (max_x - min_x).max(1);
-                    let bbox_h = (max_y - min_y).max(1);
-                    if sw >= bbox_w - 8 && sh >= bbox_h - 8 {
-                        let sx = sw as f64 / bbox_w as f64;
-                        let sy = sh as f64 / bbox_h as f64;
-                        if (sx - sy).abs() / sx.max(sy) < 0.15 {
-                            let nid = s.pipe_wire_node_id();
-                            first_node.get_or_insert(nid);
+            if s.position().is_none()
+                && let Some((sw, sh)) = s.size()
+            {
+                let min_x = logical_rects.values().map(|r| r.x).min().unwrap_or(0);
+                let min_y = logical_rects.values().map(|r| r.y).min().unwrap_or(0);
+                let max_x = logical_rects
+                    .values()
+                    .map(|r| r.x + r.width)
+                    .max()
+                    .unwrap_or(1);
+                let max_y = logical_rects
+                    .values()
+                    .map(|r| r.y + r.height)
+                    .max()
+                    .unwrap_or(1);
+                let bbox_w = (max_x - min_x).max(1);
+                let bbox_h = (max_y - min_y).max(1);
+                if sw >= bbox_w - 8 && sh >= bbox_h - 8 {
+                    let sx = sw as f64 / bbox_w as f64;
+                    let sy = sh as f64 / bbox_h as f64;
+                    if (sx - sy).abs() / sx.max(sy) < 0.15 {
+                        let nid = s.pipe_wire_node_id();
+                        first_node.get_or_insert(nid);
+                        info!(
+                            pw_node = nid,
+                            stream_w = sw,
+                            stream_h = sh,
+                            bbox_w,
+                            bbox_h,
+                            "portal granted combined workspace PipeWire stream; splitting per monitor via videocrop"
+                        );
+                        for d in &physical_displays {
+                            let Some(rect) = logical_rects.get(&d.display_name) else {
+                                continue;
+                            };
+                            let left =
+                                ((rect.x - min_x) as f64 * sx).round().clamp(0.0, sw as f64) as i32;
+                            let top =
+                                ((rect.y - min_y) as f64 * sy).round().clamp(0.0, sh as f64) as i32;
+                            let cw = (((rect.width as f64 * sx)
+                                .round()
+                                .clamp(2.0, (sw - left).max(2) as f64)
+                                as i32)
+                                & !1)
+                                .max(2);
+                            let ch = (((rect.height as f64 * sy)
+                                .round()
+                                .clamp(2.0, (sh - top).max(2) as f64)
+                                as i32)
+                                & !1)
+                                .max(2);
+                            let right = (sw - left - cw).max(0);
+                            let bottom = (sh - top - ch).max(0);
+                            let crop = PipeWireCrop {
+                                left,
+                                top,
+                                right,
+                                bottom,
+                            };
                             info!(
+                                display = %d.display_id,
+                                name = %d.display_name,
                                 pw_node = nid,
-                                stream_w = sw,
-                                stream_h = sh,
-                                bbox_w,
-                                bbox_h,
-                                "portal granted combined workspace PipeWire stream; splitting per monitor via videocrop"
+                                left,
+                                top,
+                                right,
+                                bottom,
+                                crop_w = cw,
+                                crop_h = ch,
+                                "mapped physical monitor via combined workspace videocrop"
                             );
-                            for d in &physical_displays {
-                                let Some(rect) = logical_rects.get(&d.display_name) else {
-                                    continue;
-                                };
-                                let left =
-                                    ((rect.x - min_x) as f64 * sx).round().clamp(0.0, sw as f64)
-                                        as i32;
-                                let top =
-                                    ((rect.y - min_y) as f64 * sy).round().clamp(0.0, sh as f64)
-                                        as i32;
-                                let cw = (((rect.width as f64 * sx)
-                                    .round()
-                                    .clamp(2.0, (sw - left).max(2) as f64)
-                                    as i32)
-                                    & !1)
-                                    .max(2);
-                                let ch = (((rect.height as f64 * sy)
-                                    .round()
-                                    .clamp(2.0, (sh - top).max(2) as f64)
-                                    as i32)
-                                    & !1)
-                                    .max(2);
-                                let right = (sw - left - cw).max(0);
-                                let bottom = (sh - top - ch).max(0);
-                                let crop = PipeWireCrop {
-                                    left,
-                                    top,
-                                    right,
-                                    bottom,
-                                };
-                                info!(
-                                    display = %d.display_id,
-                                    name = %d.display_name,
-                                    pw_node = nid,
-                                    left,
-                                    top,
-                                    right,
-                                    bottom,
-                                    crop_w = cw,
-                                    crop_h = ch,
-                                    "mapped physical monitor via combined workspace videocrop"
-                                );
-                                nodes.insert(
-                                    d.display_id.clone(),
-                                    (nid, Some(crop), Some((cw as u32, ch as u32))),
-                                );
-                            }
-                            mapped_via_workspace_crop = !nodes.is_empty();
+                            nodes.insert(
+                                d.display_id.clone(),
+                                (nid, Some(crop), Some((cw as u32, ch as u32))),
+                            );
                         }
+                        mapped_via_workspace_crop = !nodes.is_empty();
                     }
                 }
             }
@@ -387,14 +399,18 @@ impl VirtualDisplayManager {
 
                 // Match to DisplayInfo by exact logical (x, y) from kscreen-doctor first,
                 // falling back to DisplayInfo origin or orientation if pos is None.
-                let best = if niri {
+                let best = if exact {
                     // Portal size is logical, not necessarily the encoded frame size.
                     // Do not guess between two monitors of the same size/orientation.
                     let name = cast_outputs.get(&nid);
                     physical_displays.iter().copied().find(|d| {
-                        if let Some(name) = name { return &d.display_name == name; }
-                        physical_displays.len() == 1 || logical_rects.get(&d.display_name)
-                            .is_some_and(|r| Some((r.x, r.y)) == pos)
+                        if let Some(name) = name {
+                            return &d.display_name == name;
+                        }
+                        physical_displays.len() == 1
+                            || logical_rects
+                                .get(&d.display_name)
+                                .is_some_and(|r| Some((r.x, r.y)) == pos)
                     })
                 } else if let Some((px, py)) = pos {
                     physical_displays
@@ -442,25 +458,38 @@ impl VirtualDisplayManager {
                             None
                         }
                     });
-                    let cap_sz = if niri {
-                        d.current_resolution.as_ref().map(|r| (r.width as u32 & !1, r.height as u32 & !1))
-                    } else { cap_sz };
+                    let cap_sz = if exact {
+                        d.current_resolution
+                            .as_ref()
+                            .map(|r| (r.width as u32 & !1, r.height as u32 & !1))
+                    } else {
+                        cap_sz
+                    };
                     nodes.insert(d.display_id.clone(), (nid, None, cap_sz));
-                } else if niri {
-                    warn!(nid, ?pos, "could not identify the granted niri monitor");
+                } else if exact {
+                    warn!(
+                        nid,
+                        ?pos,
+                        backend = backend.name(),
+                        "could not identify the granted monitor"
+                    );
                 }
             }
         }
 
-        if nodes.is_empty() && niri {
+        if nodes.is_empty() && exact {
             let _ = session.close().await;
-            anyhow::bail!("no granted niri monitor could be mapped; check niri msg --json casts");
+            anyhow::bail!(
+                "no granted {} monitor could be mapped to a ScreenCast stream",
+                backend.name()
+            );
         }
         Ok(PhysicalPortalState {
             proxy,
             session,
             nodes,
-            fallback_node: if niri { None } else { first_node },
+            fallback_node: if exact { None } else { first_node },
+            displays: displays.to_vec(),
         })
     }
 
@@ -546,10 +575,10 @@ impl VirtualDisplayManager {
 
     /// Look up the PipeWire node ID for an active virtual or physical portal display.
     pub async fn pipewire_node_id(&self, display_id: &str) -> Option<u32> {
-        if let Some(v) = self.inner.lock().await.get(display_id) {
-            if v.pipewire_node_id > 0 {
-                return Some(v.pipewire_node_id);
-            }
+        if let Some(v) = self.inner.lock().await.get(display_id)
+            && v.pipewire_node_id > 0
+        {
+            return Some(v.pipewire_node_id);
         }
         if let Some(phys) = self.physical.lock().await.as_ref() {
             if let Some(&(nid, _, _)) = phys.nodes.get(display_id) {
@@ -564,19 +593,19 @@ impl VirtualDisplayManager {
 
     /// Look up the actual native (or post-crop) capture dimensions for a display if known.
     pub async fn pipewire_capture_size(&self, display_id: &str) -> Option<(u32, u32)> {
-        if let Some(v) = self.inner.lock().await.get(display_id) {
-            if let Some(res) = &v.info.current_resolution {
-                let w = (res.width.round() as u32) & !1;
-                let h = (res.height.round() as u32) & !1;
-                if w >= 320 && h >= 240 {
-                    return Some((w, h));
-                }
+        if let Some(v) = self.inner.lock().await.get(display_id)
+            && let Some(res) = &v.info.current_resolution
+        {
+            let w = (res.width.round() as u32) & !1;
+            let h = (res.height.round() as u32) & !1;
+            if w >= 320 && h >= 240 {
+                return Some((w, h));
             }
         }
-        if let Some(phys) = self.physical.lock().await.as_ref() {
-            if let Some(&(_, _, cap_sz)) = phys.nodes.get(display_id) {
-                return cap_sz;
-            }
+        if let Some(phys) = self.physical.lock().await.as_ref()
+            && let Some(&(_, _, cap_sz)) = phys.nodes.get(display_id)
+        {
+            return cap_sz;
         }
         None
     }
@@ -587,49 +616,79 @@ impl VirtualDisplayManager {
     pub async fn open_pipewire_source(&self, display_id: &str) -> Option<PipeWireSource> {
         {
             let map = self.inner.lock().await;
-            if let Some(v) = map.get(display_id) {
-                if v.pipewire_node_id > 0 {
-                    let pw_fd = match (&v.proxy, &v.session) {
-                        (Some(proxy), Some(sess)) => proxy
-                            .open_pipe_wire_remote(sess, OpenPipeWireRemoteOptions::default())
-                            .await
-                            .ok(),
-                        _ => None,
-                    };
-                    let capture_size = v.info.current_resolution.as_ref().map(|r| {
-                        (((r.width.round() as u32) & !1).max(320), ((r.height.round() as u32) & !1).max(240))
-                    });
-                    return Some(PipeWireSource {
-                        node_id: v.pipewire_node_id,
-                        pw_fd,
-                        crop: None,
-                        capture_size,
-                    });
-                }
+            if let Some(v) = map.get(display_id)
+                && v.pipewire_node_id > 0
+            {
+                let pw_fd = match (&v.proxy, &v.session) {
+                    (Some(proxy), Some(sess)) => proxy
+                        .open_pipe_wire_remote(sess, OpenPipeWireRemoteOptions::default())
+                        .await
+                        .ok(),
+                    _ => None,
+                };
+                let capture_size = v.info.current_resolution.as_ref().map(|r| {
+                    (
+                        ((r.width.round() as u32) & !1).max(320),
+                        ((r.height.round() as u32) & !1).max(240),
+                    )
+                });
+                return Some(PipeWireSource {
+                    node_id: v.pipewire_node_id,
+                    pw_fd,
+                    crop: None,
+                    capture_size,
+                });
             }
         }
-        {
-            let guard = self.physical.lock().await;
-            if let Some(phys) = guard.as_ref() {
+        for attempt in 0..2 {
+            {
+                let guard = self.physical.lock().await;
+                let phys = guard.as_ref()?;
                 let (nid, crop, capture_size) = phys
                     .nodes
                     .get(display_id)
                     .copied()
                     .or_else(|| phys.fallback_node.map(|n| (n, None, None)))?;
-                let pw_fd = phys
+                match phys
                     .proxy
                     .open_pipe_wire_remote(&phys.session, OpenPipeWireRemoteOptions::default())
                     .await
-                    .ok();
-                return Some(PipeWireSource {
-                    node_id: nid,
-                    pw_fd,
-                    crop,
-                    capture_size,
-                });
+                {
+                    Ok(fd) => {
+                        return Some(PipeWireSource {
+                            node_id: nid,
+                            pw_fd: Some(fd),
+                            crop,
+                            capture_size,
+                        });
+                    }
+                    Err(e) => {
+                        // The session is gone (its node ids may now belong to unrelated PipeWire
+                        // objects): never hand out a stale node id without the portal fd.
+                        warn!(display = %display_id, attempt, "ScreenCast portal remote unavailable: {e}");
+                    }
+                }
+            }
+            if attempt == 0 && !self.reopen_physical().await {
+                break;
             }
         }
         None
+    }
+
+    /// Drop the physical-monitor ScreenCast session (its streams can end when monitors are
+    /// disabled/enabled or KWin restarts the stream) and open a new one with the saved restore
+    /// token. Returns whether a session is active afterwards.
+    pub async fn reopen_physical(&self) -> bool {
+        let old = self.physical.lock().await.take();
+        let Some(old) = old else {
+            return false;
+        };
+        let displays = old.displays.clone();
+        let _ = old.session.close().await;
+        warn!("re-opening Wayland ScreenCast physical monitor session");
+        self.ensure_physical_monitors(&displays).await;
+        self.physical.lock().await.is_some()
     }
 
     /// Close all active virtual displays and their Wayland ScreenCast portal sessions.

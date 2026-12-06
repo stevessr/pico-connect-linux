@@ -14,6 +14,28 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 };
 
 use super::display::LogicalMonitorRect;
+use super::input::{ABS_MAX, InputEvent};
+
+/// Where the desktop pointer goes: a uinput absolute device (KDE / X11) or the compositor's
+/// virtual-pointer protocol (niri). `batch` collects uinput events of the shared virtual
+/// keyboard+mouse device and is flushed once per report; native pointers ignore it.
+pub(super) trait PointerBackend: Send + Sync {
+    /// Compositor-native pointer (absolute positions are in the compositor's logical layout).
+    fn native(&self) -> bool;
+    /// Absolute position as a fraction `0..=1` of the whole pointer space.
+    fn absolute_norm(&mut self, batch: &mut Vec<InputEvent>, x: f32, y: f32);
+    /// Absolute position `x`/`y` inside a `w`×`h` box spanning the whole logical layout.
+    fn absolute(&mut self, batch: &mut Vec<InputEvent>, x: u32, y: u32, w: u32, h: u32);
+    fn relative(&mut self, batch: &mut Vec<InputEvent>, dx: f64, dy: f64);
+    fn button(&mut self, batch: &mut Vec<InputEvent>, code: u16, down: bool);
+    /// Scroll by `ticks` wheel notches (fractional = smooth/hi-res; `continuous` = kinetic).
+    fn scroll(&mut self, batch: &mut Vec<InputEvent>, horizontal: bool, ticks: f64, continuous: bool);
+    fn stop_smooth_scroll(&mut self) {}
+    /// Forget fractional scroll carried between reports.
+    fn reset_scroll(&mut self) {}
+    /// End of one input report.
+    fn frame(&mut self) {}
+}
 
 struct State;
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
@@ -185,6 +207,49 @@ impl Pointer {
             self.button(code, false);
         }
         self.frame();
+    }
+}
+
+impl PointerBackend for Pointer {
+    fn native(&self) -> bool {
+        true
+    }
+    fn absolute_norm(&mut self, _batch: &mut Vec<InputEvent>, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        Pointer::absolute(
+            self,
+            (x.clamp(0., 1.) * ABS_MAX as f32) as u32,
+            (y.clamp(0., 1.) * ABS_MAX as f32) as u32,
+            ABS_MAX as u32 + 1,
+            ABS_MAX as u32 + 1,
+        );
+    }
+    fn absolute(&mut self, _batch: &mut Vec<InputEvent>, x: u32, y: u32, w: u32, h: u32) {
+        Pointer::absolute(self, x, y, w, h);
+    }
+    fn relative(&mut self, _batch: &mut Vec<InputEvent>, dx: f64, dy: f64) {
+        if dx.is_finite() && dy.is_finite() && (dx != 0. || dy != 0.) {
+            Pointer::relative(self, dx, dy);
+        }
+    }
+    fn button(&mut self, _batch: &mut Vec<InputEvent>, code: u16, down: bool) {
+        Pointer::button(self, code, down);
+    }
+    fn scroll(&mut self, _batch: &mut Vec<InputEvent>, horizontal: bool, ticks: f64, continuous: bool) {
+        if continuous || ticks.fract().abs() > 1e-3 {
+            self.scroll_smooth(horizontal, ticks * 15.0);
+        } else {
+            Pointer::stop_smooth_scroll(self);
+            self.scroll_axis(horizontal, (ticks.round() as i32).clamp(-120, 120));
+        }
+    }
+    fn stop_smooth_scroll(&mut self) {
+        Pointer::stop_smooth_scroll(self);
+    }
+    fn frame(&mut self) {
+        Pointer::frame(self);
     }
 }
 

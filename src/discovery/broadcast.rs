@@ -125,8 +125,8 @@ pub fn spawn_udp_broadcast_discovery(
                     recv = sock.recv_from(&mut buf) => {
                         match recv {
                             Ok((n, src_addr)) => {
-                                if let Ok(msg) = BroadcastMessage::decode(&buf[..n]) {
-                                    if msg.password == BROADCAST_PASSWORD
+                                if let Ok(msg) = BroadcastMessage::decode(&buf[..n])
+                                    && msg.password == BROADCAST_PASSWORD
                                         && msg.id != local_id
                                         && !msg.id.starts_with("xre_")
                                         && msg.port > 0
@@ -145,7 +145,6 @@ pub fn spawn_udp_broadcast_discovery(
                                             method: "udp_broadcast",
                                         });
                                     }
-                                }
                             }
                             Err(e) => {
                                 debug!(port = bcast_port, "UDP recv error: {e}");

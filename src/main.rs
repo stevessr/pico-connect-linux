@@ -163,6 +163,10 @@ struct Args {
     #[arg(long)]
     no_pch: bool,
 
+    /// Do not arm Wayland edge crossing (moving the mouse past a desktop edge into the headset)
+    #[arg(long)]
+    no_edge_capture: bool,
+
     /// VR frame source (auto = SteamVR Direct-Mode / Vulkan SHM with 6DoF test scene fallback)
     #[arg(long, value_enum, default_value_t = VrSourceArg::Auto)]
     vr_source: VrSourceArg,
@@ -203,13 +207,17 @@ struct Args {
     #[arg(long)]
     no_osc: bool,
 
+    /// While streaming, keep playing audio on the PC's own output too (default: headset only)
+    #[arg(long)]
+    keep_pc_audio: bool,
+
+    /// While streaming, keep the PC's default microphone (default: use the headset microphone)
+    #[arg(long)]
+    keep_pc_mic: bool,
+
     /// Disable automatic USB bulk watcher
     #[arg(long)]
     no_usb: bool,
-
-    /// Manually connect to a PICO headset TCP address (e.g. 192.168.1.42:54321)
-    #[arg(long)]
-    connect: Option<SocketAddr>,
 
     /// Path for the local Unix socket streaming 6DoF + Face/Eye tracking JSON lines
     #[arg(long)]
@@ -240,14 +248,25 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
     if args.install_steamvr {
-        let dp_mode = if args.dpvr { args.dpvr_clarity.clamp(1, 3) } else { 0 };
+        let dp_mode = if args.dpvr {
+            args.dpvr_clarity.clamp(1, 3)
+        } else {
+            0
+        };
         let (eff_w, eff_h) = match dp_mode {
             1 => (2800, 2588),
             2 => (4200, 3882),
             3 => (5600, 5176),
-            _ => (args.vr_width.clamp(320, 8192) & !1, args.vr_height.clamp(320, 8192) & !1),
+            _ => (
+                args.vr_width.clamp(320, 8192) & !1,
+                args.vr_height.clamp(320, 8192) & !1,
+            ),
         };
-        let eff_fps = if dp_mode > 0 { 90 } else { args.vr_fps.clamp(30, 144) };
+        let eff_fps = if dp_mode > 0 {
+            90
+        } else {
+            args.vr_fps.clamp(30, 144)
+        };
         let _ = write_driver_full_config(eff_w, eff_h, eff_fps, dp_mode, args.dpvr_rotation);
         let msg = install_and_register_steamvr(args.with_vk_layer)?;
         println!("{msg}");
@@ -316,18 +335,26 @@ async fn main() -> anyhow::Result<()> {
         super_resolution: args.super_resolution,
         sharpen_rate: args.sharpen_rate.min(100),
         desktop_sharpen_rate: args.desktop_sharpen.min(100),
-        gamma: if args.gamma.is_finite() { args.gamma.clamp(0.5, 1.5) } else { 1.0 },
+        gamma: if args.gamma.is_finite() {
+            args.gamma.clamp(0.5, 1.5)
+        } else {
+            1.0
+        },
         color_mode: args.color_mode,
         auto_bitrate: args.auto_bitrate,
         frame_buffer: !args.no_frame_buffer,
         performance_panel: args.performance_panel,
         pch_enabled: !args.no_pch,
+        pch_edge_capture: !args.no_edge_capture,
+        pch_edge: pico_connect_linux::desktop::pch_portal::PchEdge::All,
         sync_layout_to_os: true,
         package_type: match args.package {
-            PackageArg::Auto => None,
-            PackageArg::DynamicExtension => Some(PackageType::KDynamicExtension),
-            PackageArg::Dynamic => Some(PackageType::KDynamic),
-            PackageArg::Raw => Some(PackageType::KRaw),
+            // Auto: default to kDynamicExtension and let the session downgrade to kDynamic for
+            // headsets on the 10.6.6 protocol (see ServerConfig::headset_package_type).
+            PackageArg::Auto => PackageType::KDynamicExtension,
+            PackageArg::DynamicExtension => PackageType::KDynamicExtension,
+            PackageArg::Dynamic => PackageType::KDynamic,
+            PackageArg::Raw => PackageType::KRaw,
         },
         vr_frame_source: match args.vr_source {
             VrSourceArg::Auto => VrFrameSource::Auto,
@@ -345,6 +372,8 @@ async fn main() -> anyhow::Result<()> {
         dpvr_gamma: 1.0,
         dpvr_rotation: args.dpvr_rotation.min(3),
         osc_enabled: !args.no_osc,
+        audio_keep_pc_output: args.keep_pc_audio,
+        audio_keep_pc_mic: args.keep_pc_mic,
         osc_target: args.osc_target,
     };
 
@@ -367,10 +396,6 @@ async fn main() -> anyhow::Result<()> {
         status,
     )
     .await?;
-
-    if let Some(addr) = args.connect {
-        handle.connect_peer(addr);
-    }
 
     tokio::signal::ctrl_c().await?;
     info!("shutting down pico-connect-linux");

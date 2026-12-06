@@ -37,9 +37,10 @@
             procps
             gst_all_1.gstreamer
           ];
+          # Core elements (queue, fdsink, ...) live in gstreamer's `out` output; the default output is `bin`.
           gstPluginPath = lib.makeSearchPath "lib/gstreamer-1.0" (with pkgs'; [
             pipewire
-            gst_all_1.gstreamer
+            gst_all_1.gstreamer.out
             gst_all_1.gst-plugins-base
             gst_all_1.gst-plugins-good
             gst_all_1.gst-plugins-bad
@@ -74,7 +75,17 @@
 
           cargoLock = {
             lockFile = ./Cargo.lock;
+            # The GUI's Rune crates are git dependencies pinned to one revision in Cargo.lock.
+            allowBuiltinFetchGit = true;
           };
+
+          # rune-text embeds Rune's default fonts by a path relative to the `rune` crate in the Rune
+          # repository (`../../../rune/assets`); recreate that sibling in the vendored crates.
+          preBuild = ''
+            vendor="$NIX_BUILD_TOP/cargo-vendor-dir"
+            chmod u+w "$vendor"
+            ln -sfn "$vendor/rune-0.0.1" "$vendor/rune"
+          '';
 
           nativeBuildInputs = with pkgs'; [
             protobuf
@@ -135,11 +146,16 @@
         fontconfig
         vulkan-loader
       ];
+      mkKWinPicoDrmLease = pkgs': pkgs'.kdePackages.kwin.overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [ ./patches/kwin/kwin-pico-drm-lease.patch ];
+      });
     in
     {
       packages.${system} = rec {
         pico-connect-linux = mkPicoConnect pkgs;
         default = pico-connect-linux;
+        # KWin with the PICO DP-VR DRM-lease patch (see patches/kwin/README.md).
+        kwin-pico-drm-lease = mkKWinPicoDrmLease pkgs;
       };
 
       nixosModules.default = { config, lib, pkgs, ... }:
@@ -168,6 +184,16 @@
               description = "Default TCP service port advertised to PICO headsets (must match CLI --port / GUI bind port).";
             };
 
+            patchKWin = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = ''
+                Run a KWin built with patches/kwin/kwin-pico-drm-lease.patch so DP-VR can lease the PICO
+                DisplayPort output (its EDID is not marked non-desktop). Only the kwin_wayland compositor
+                binary is swapped (via its cap_sys_nice wrapper); the rest of Plasma keeps the stock KWin.
+              '';
+            };
+
             enableUdevRules = lib.mkOption {
               type = lib.types.bool;
               default = true;
@@ -177,6 +203,9 @@
 
           config = lib.mkIf cfg.enable {
             environment.systemPackages = [ cfg.package ];
+
+            security.wrappers.kwin_wayland.source =
+              lib.mkIf cfg.patchKWin (lib.mkForce "${mkKWinPicoDrmLease pkgs}/bin/kwin_wayland");
 
             networking.firewall = lib.mkIf cfg.openFirewall {
               allowedTCPPorts = [ cfg.tcpPort ];

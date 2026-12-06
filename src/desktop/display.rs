@@ -1,6 +1,8 @@
-//! Linux monitor detection and layout synchronization. In a niri session use
-//! compositor IPC rather than querying the Xwayland desktop. Other sessions
-//! retain the KScreen, XRandR and DRM detection order.
+//! Linux monitor detection and layout synchronization.
+//!
+//! The public entry points dispatch through the session's [`super::backend`] chain (niri IPC on
+//! niri; KScreen → XRandR → DRM elsewhere). This file holds the KScreen / XRandR / DRM
+//! implementations those backends use.
 
 use std::collections::HashMap;
 use std::fs;
@@ -40,7 +42,10 @@ pub fn detect_kscreen_logical_rects() -> HashMap<String, LogicalMonitorRect> {
         return rects;
     };
     for o in outputs {
-        let connected = o.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
+        let connected = o
+            .get("connected")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let enabled = o.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
         if !connected || !enabled {
             continue;
@@ -88,44 +93,54 @@ pub fn detect_kscreen_logical_rects() -> HashMap<String, LogicalMonitorRect> {
     rects
 }
 
-/// Compositor-native coordinates for portal stream and input mapping.
+/// Compositor-native logical coordinates (portal stream matching and input mapping).
 pub fn detect_logical_rects() -> HashMap<String, LogicalMonitorRect> {
-    if super::niri::active() {
-        return super::niri::Layout::query().map(|layout| layout.rects()).unwrap_or_default();
+    super::backend::primary().logical_rects()
+}
+
+/// [`detect_logical_rects`] for latency-sensitive callers (the session event loop): give up
+/// after `timeout` and return the last known layout. `kscreen-doctor` can block for seconds
+/// while a DP hotplug (e.g. the HMD switching modes) is in progress.
+pub fn detect_logical_rects_bounded(
+    timeout: std::time::Duration,
+) -> HashMap<String, LogicalMonitorRect> {
+    use std::sync::{Mutex, OnceLock, mpsc};
+    static LAST: OnceLock<Mutex<HashMap<String, LogicalMonitorRect>>> = OnceLock::new();
+    let last = LAST.get_or_init(|| Mutex::new(HashMap::new()));
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(detect_logical_rects());
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(rects) => {
+            if let Ok(mut g) = last.lock() {
+                *g = rects.clone();
+            }
+            rects
+        }
+        Err(_) => {
+            tracing::warn!(
+                ?timeout,
+                "logical monitor layout query timed out; using the last known layout"
+            );
+            last.lock().map(|g| g.clone()).unwrap_or_default()
+        }
     }
-    detect_kscreen_logical_rects()
 }
 
 pub fn detect_displays() -> Vec<DisplayInfo> {
-    if super::niri::active() {
-        return match super::niri::Layout::query() {
-            Ok(layout) => layout.displays(),
-            Err(e) => {
-                tracing::warn!("niri display detection failed: {e:#}; falling back to DRM");
-                detect_via_drm().unwrap_or_default()
-            }
-        };
-    }
-    if let Some(displays) = detect_via_kscreen() {
-        if !displays.is_empty() {
-            return displays;
-        }
-    }
-    if let Some(displays) = detect_via_xrandr() {
-        if !displays.is_empty() {
-            return displays;
-        }
-    }
-    if let Some(displays) = detect_via_drm() {
-        if !displays.is_empty() {
+    for backend in super::backend::chain() {
+        if let Some(displays) = backend.detect_displays()
+            && !displays.is_empty()
+        {
             return displays;
         }
     }
     vec![default_display()]
 }
 
-/// Apply display `origin_x`/`origin_y` coordinates back to the Linux desktop environment
-/// via `kscreen-doctor` (KDE Plasma Wayland) or `xrandr` (X11).
+/// Apply display `origin_x`/`origin_y` coordinates back to the Linux desktop (niri IPC,
+/// `kscreen-doctor` on KDE Plasma, `xrandr` on X11 — first backend that can).
 pub fn apply_os_display_layout(displays: &[DisplayInfo]) -> Result<String> {
     let physical: Vec<&DisplayInfo> = displays
         .iter()
@@ -134,77 +149,101 @@ pub fn apply_os_display_layout(displays: &[DisplayInfo]) -> Result<String> {
     if physical.is_empty() {
         return Ok("No physical displays available to apply layout".to_string());
     }
-
-    if super::niri::active() {
-        return super::niri::Layout::query()?.apply(&physical);
+    for backend in super::backend::chain() {
+        if let Some(res) = backend.apply_layout(&physical) {
+            return res;
+        }
     }
+    Err(anyhow::anyhow!(
+        "Neither kscreen-doctor nor xrandr found; cannot apply OS display layout"
+    ))
+}
 
+/// KDE Plasma 6: apply logical positions with `kscreen-doctor` (`None` if it is unavailable).
+pub(super) fn apply_layout_kscreen(physical: &[&DisplayInfo]) -> Option<Result<String>> {
     // Try KDE Plasma 6 `kscreen-doctor` first
-    if let Ok(json_out) = Command::new("kscreen-doctor").arg("-j").output() {
-        if json_out.status.success() {
-            // Read current per-output scale factors so physical `origin_x/y` converts cleanly
-            // back to KDE's logical coordinate space (normalized so min_x == 0, min_y == 0).
-            let mut ref_scale = 1.0_f64;
-            if let Ok(root) = serde_json::from_slice::<serde_json::Value>(&json_out.stdout) {
-                if let Some(outputs) = root.get("outputs").and_then(|v| v.as_array()) {
-                    let main_name = physical
-                        .iter()
-                        .find(|d| d.main_display)
-                        .map(|d| d.display_name.as_str());
-                    for o in outputs {
-                        if o.get("name").and_then(|v| v.as_str()) == main_name {
-                            if let Some(s) = o.get("scale").and_then(|v| v.as_f64()) {
-                                ref_scale = s.max(0.25);
-                            }
-                            break;
-                        }
+    if let Ok(json_out) = Command::new("kscreen-doctor").arg("-j").output()
+        && json_out.status.success()
+    {
+        // Read current per-output scale factors so physical `origin_x/y` converts cleanly
+        // back to KDE's logical coordinate space (normalized so min_x == 0, min_y == 0).
+        let mut ref_scale = 1.0_f64;
+        if let Ok(root) = serde_json::from_slice::<serde_json::Value>(&json_out.stdout)
+            && let Some(outputs) = root.get("outputs").and_then(|v| v.as_array())
+        {
+            let main_name = physical
+                .iter()
+                .find(|d| d.main_display)
+                .map(|d| d.display_name.as_str());
+            for o in outputs {
+                if o.get("name").and_then(|v| v.as_str()) == main_name {
+                    if let Some(s) = o.get("scale").and_then(|v| v.as_f64()) {
+                        ref_scale = s.max(0.25);
                     }
+                    break;
                 }
             }
-            let logical_positions: Vec<(&str, i32, i32)> = physical
-                .iter()
-                .map(|d| {
-                    let output_name = d
-                        .display_id
-                        .strip_prefix("kscreen-")
-                        .or_else(|| d.display_id.strip_prefix("x11-"))
-                        .unwrap_or(&d.display_name);
-                    let lx = (d.origin_x as f64 / ref_scale).round() as i32;
-                    let ly = (d.origin_y as f64 / ref_scale).round() as i32;
-                    (output_name, lx, ly)
-                })
-                .collect();
-            let min_x = logical_positions.iter().map(|(_, x, _)| *x).min().unwrap_or(0);
-            let min_y = logical_positions.iter().map(|(_, _, y)| *y).min().unwrap_or(0);
-            let mut args: Vec<String> = Vec::new();
-            for (output_name, lx, ly) in logical_positions {
-                args.push(format!(
-                    "output.{output_name}.position.{},{}",
-                    lx - min_x,
-                    ly - min_y
-                ));
-            }
-            let out = Command::new("kscreen-doctor")
-                .args(&args)
-                .output()
-                .context("running kscreen-doctor")?;
-            if out.status.success() {
-                info!(args = ?args, "applied display layout via kscreen-doctor");
-                return Ok(format!(
-                    "Synced {} display(s) via kscreen-doctor",
-                    physical.len()
-                ));
-            } else {
-                let err = String::from_utf8_lossy(&out.stderr);
-                return Err(anyhow::anyhow!("kscreen-doctor failed: {err}"));
-            }
+        }
+        let logical_positions: Vec<(&str, i32, i32)> = physical
+            .iter()
+            .map(|d| {
+                let output_name = d
+                    .display_id
+                    .strip_prefix("kscreen-")
+                    .or_else(|| d.display_id.strip_prefix("x11-"))
+                    .unwrap_or(&d.display_name);
+                let lx = (d.origin_x as f64 / ref_scale).round() as i32;
+                let ly = (d.origin_y as f64 / ref_scale).round() as i32;
+                (output_name, lx, ly)
+            })
+            .collect();
+        let min_x = logical_positions
+            .iter()
+            .map(|(_, x, _)| *x)
+            .min()
+            .unwrap_or(0);
+        let min_y = logical_positions
+            .iter()
+            .map(|(_, _, y)| *y)
+            .min()
+            .unwrap_or(0);
+        let mut args: Vec<String> = Vec::new();
+        for (output_name, lx, ly) in logical_positions {
+            args.push(format!(
+                "output.{output_name}.position.{},{}",
+                lx - min_x,
+                ly - min_y
+            ));
+        }
+        let out = match Command::new("kscreen-doctor")
+            .args(&args)
+            .output()
+            .context("running kscreen-doctor")
+        {
+            Ok(o) => o,
+            Err(e) => return Some(Err(e)),
+        };
+        if out.status.success() {
+            info!(args = ?args, "applied display layout via kscreen-doctor");
+            return Some(Ok(format!(
+                "Synced {} display(s) via kscreen-doctor",
+                physical.len()
+            )));
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Some(Err(anyhow::anyhow!("kscreen-doctor failed: {err}")));
         }
     }
 
+    None
+}
+
+/// X11: apply positions with `xrandr` (`None` if it is unavailable).
+pub(super) fn apply_layout_xrandr(physical: &[&DisplayInfo]) -> Option<Result<String>> {
     // Fallback to X11 `xrandr`
     if Command::new("xrandr").arg("--version").output().is_ok() {
         let mut args: Vec<String> = Vec::new();
-        for d in &physical {
+        for d in physical {
             let output_name = d
                 .display_id
                 .strip_prefix("x11-")
@@ -219,24 +258,136 @@ pub fn apply_os_display_layout(displays: &[DisplayInfo]) -> Result<String> {
                 d.origin_y.round() as i32
             ));
         }
-        let out = Command::new("xrandr")
+        let out = match Command::new("xrandr")
             .args(&args)
             .output()
-            .context("running xrandr")?;
+            .context("running xrandr")
+        {
+            Ok(o) => o,
+            Err(e) => return Some(Err(e)),
+        };
         if out.status.success() {
             info!(args = ?args, "applied display layout via xrandr");
-            return Ok(format!("Synced {} display(s) via xrandr", physical.len()));
+            return Some(Ok(format!(
+                "Synced {} display(s) via xrandr",
+                physical.len()
+            )));
         }
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(anyhow::anyhow!("xrandr failed: {err}"));
+        return Some(Err(anyhow::anyhow!("xrandr failed: {err}")));
     }
 
-    Err(anyhow::anyhow!(
-        "Neither kscreen-doctor nor xrandr found; cannot apply OS display layout"
-    ))
+    None
 }
 
-fn detect_via_kscreen() -> Option<Vec<DisplayInfo>> {
+/// Return true if DRM connector `name` has PICO HMD EDID manufacturer ID "PIR" (`0x41 0x32`).
+/// A dual-mode DP headset should never be exposed as a desktop monitor to stream back into itself.
+fn is_pico_hmd_connector(name: &str) -> bool {
+    let suffix = format!("-{name}");
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        let fname = ent.file_name();
+        let Some(s) = fname.to_str() else { continue };
+        if !s.starts_with("card") || !s.ends_with(&suffix) {
+            continue;
+        }
+        if let Ok(edid) = std::fs::read(ent.path().join("edid"))
+            && edid.len() >= 10
+            && edid[8] == 0x41
+            && edid[9] == 0x32
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// True if a PICO (`PIR` EDID) DRM connector is physically connected but not driven
+/// (sysfs `enabled == disabled`), i.e. KWin keeps it off and the HMD's DP desktop cannot come up.
+pub fn pico_hmd_connector_needs_enable() -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        let path = ent.path();
+        let read = |f: &str| std::fs::read_to_string(path.join(f)).unwrap_or_default();
+        if read("status").trim() != "connected" || read("enabled").trim() != "disabled" {
+            continue;
+        }
+        if let Ok(edid) = std::fs::read(path.join("edid"))
+            && edid.len() >= 10
+            && edid[8] == 0x41
+            && edid[9] == 0x32
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Enable or disable every connected KDE output whose DRM connector carries the PICO `PIR` EDID.
+///
+/// Disabling hands the DP input over to the SteamVR driver: the patched KWin only offers a
+/// dual-mode HMD connector through `wp_drm_lease_v1` while it is disabled, and the HMD only
+/// accepts a DP-VR session once the driver drives it with the 5176x2804 DP-VR timing (the
+/// official service does the same via `ApplyLocalDpModeToDirectMode`). Enabling returns the
+/// connector to DP desktop mode. Returns the output names that actually changed.
+pub fn set_pico_hmd_outputs_enabled(enable: bool) -> Result<Vec<String>> {
+    let out = Command::new("kscreen-doctor")
+        .arg("-j")
+        .output()
+        .context("running kscreen-doctor -j")?;
+    if !out.status.success() {
+        return Err(anyhow::anyhow!(
+            "kscreen-doctor -j failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let root: serde_json::Value =
+        serde_json::from_slice(&out.stdout).context("parsing kscreen-doctor -j")?;
+    let mut changed = Vec::new();
+    let mut args = Vec::new();
+    for o in root
+        .get("outputs")
+        .and_then(|v| v.as_array())
+        .map(|a| a.as_slice())
+        .unwrap_or_default()
+    {
+        let Some(name) = o.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let connected = o
+            .get("connected")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let enabled = o.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !connected || enabled == enable || !is_pico_hmd_connector(name) {
+            continue;
+        }
+        let action = if enable { "enable" } else { "disable" };
+        args.push(format!("output.{name}.{action}"));
+        changed.push(name.to_string());
+    }
+    if args.is_empty() {
+        return Ok(changed);
+    }
+    let res = Command::new("kscreen-doctor")
+        .args(&args)
+        .output()
+        .context("running kscreen-doctor")?;
+    if !res.status.success() {
+        return Err(anyhow::anyhow!(
+            "kscreen-doctor {args:?} failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        ));
+    }
+    info!(args = ?args, "switched PICO HMD DP output(s) via kscreen-doctor");
+    Ok(changed)
+}
+
+pub(super) fn detect_via_kscreen() -> Option<Vec<DisplayInfo>> {
     let output = Command::new("kscreen-doctor").arg("-j").output().ok()?;
     if !output.status.success() {
         return None;
@@ -248,7 +399,10 @@ fn detect_via_kscreen() -> Option<Vec<DisplayInfo>> {
     let mut output_scales: Vec<f64> = Vec::new();
     let mut has_primary = false;
     for (idx, o) in outputs.iter().enumerate() {
-        let connected = o.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
+        let connected = o
+            .get("connected")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let enabled = o.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
         if !connected || !enabled {
             continue;
@@ -258,6 +412,9 @@ fn detect_via_kscreen() -> Option<Vec<DisplayInfo>> {
             .and_then(|v| v.as_u64())
             .unwrap_or((idx + 1) as u64);
         let name = o.get("name").and_then(|v| v.as_str())?.to_string();
+        if is_pico_hmd_connector(&name) {
+            continue;
+        }
         let pos_x = o
             .get("pos")
             .and_then(|p| p.get("x"))
@@ -284,7 +441,10 @@ fn detect_via_kscreen() -> Option<Vec<DisplayInfo>> {
             .unwrap_or(1.0)
             .max(0.25);
         let priority = o.get("priority").and_then(|v| v.as_i64()).unwrap_or(99);
-        let cur_mode_id = o.get("currentModeId").and_then(|v| v.as_str()).unwrap_or("");
+        let cur_mode_id = o
+            .get("currentModeId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
 
         let mut refresh_hz = 60.0f64;
         if let Some(modes) = o.get("modes").and_then(|m| m.as_array()) {
@@ -328,10 +488,8 @@ fn detect_via_kscreen() -> Option<Vec<DisplayInfo>> {
             rotation_clockwise_degree: 0,
         });
     }
-    if !has_primary {
-        if let Some(first) = out.first_mut() {
-            first.main_display = true;
-        }
+    if !has_primary && let Some(first) = out.first_mut() {
+        first.main_display = true;
     }
 
     // KDE `kscreen-doctor -j` reports `pos` in LOGICAL pixels (divided by `scale`) while `size`
@@ -408,7 +566,7 @@ pub(super) fn standard_resolutions(cur_w: f32, cur_h: f32) -> Vec<Resolution> {
     res
 }
 
-fn detect_via_drm() -> Option<Vec<DisplayInfo>> {
+pub(super) fn detect_via_drm() -> Option<Vec<DisplayInfo>> {
     let drm = Path::new("/sys/class/drm");
     let entries = fs::read_dir(drm).ok()?;
     let mut out = Vec::new();
@@ -468,7 +626,7 @@ fn detect_via_drm() -> Option<Vec<DisplayInfo>> {
     Some(out)
 }
 
-fn detect_via_xrandr() -> Option<Vec<DisplayInfo>> {
+pub(super) fn detect_via_xrandr() -> Option<Vec<DisplayInfo>> {
     let output = Command::new("xrandr").arg("--current").output().ok()?;
     if !output.status.success() {
         return None;
@@ -481,23 +639,21 @@ fn detect_via_xrandr() -> Option<Vec<DisplayInfo>> {
             let main_display = line.contains(" primary ");
             let (mut w, mut h, mut x, mut y) = (1920.0f32, 1080.0f32, 0.0f32, 0.0f32);
             for tok in line.split_whitespace() {
-                if let Some((dim, off)) = tok.split_once('+') {
-                    if let (Some((ws, hs)), Some((xs, ys))) =
+                if let Some((dim, off)) = tok.split_once('+')
+                    && let (Some((ws, hs)), Some((xs, ys))) =
                         (dim.split_once('x'), off.split_once('+'))
-                    {
-                        if let (Ok(wv), Ok(hv), Ok(xv), Ok(yv)) = (
-                            ws.parse::<f32>(),
-                            hs.parse::<f32>(),
-                            xs.parse::<f32>(),
-                            ys.parse::<f32>(),
-                        ) {
-                            w = wv;
-                            h = hv;
-                            x = xv;
-                            y = yv;
-                            break;
-                        }
-                    }
+                    && let (Ok(wv), Ok(hv), Ok(xv), Ok(yv)) = (
+                        ws.parse::<f32>(),
+                        hs.parse::<f32>(),
+                        xs.parse::<f32>(),
+                        ys.parse::<f32>(),
+                    )
+                {
+                    w = wv;
+                    h = hv;
+                    x = xv;
+                    y = yv;
+                    break;
                 }
             }
             let idx = out.len();

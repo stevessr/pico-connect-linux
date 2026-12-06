@@ -3,24 +3,29 @@
 //! Verified from `BuildAudioStreamParam` & `AudioSenderDynamic::SendAudioData`:
 //! - Format: PCM (`kPcm = 1`), 48000 Hz, 16-bit signed little-endian (`s16le`), 2 channels (stereo).
 //! - Wire framing: raw PCM chunks sent directly over the allocated audio channel.
-//! - Linux integration:
-//!   - PC -> HMD speaker: captures default sink monitor via `pw-cat --record`.
-//!   - HMD mic -> PC virtual mic: routes into a dedicated virtual PipeWire/PulseAudio null-sink
-//!     (`PICO_Headset_Mic`) so it exposes a real Linux mic source (`PICO_Headset_Mic.monitor`)
-//!     WITHOUT ever playing out PC speakers (preventing acoustic feedback loops!).
+//! - Linux integration (PipeWire native tools only, no `pactl`):
+//!   - PC -> HMD speaker: by default a `pw-cat --record` stream is exposed as an `Audio/Sink`
+//!     device ("PICO Headset") and made the default output while streaming, so audio plays only in
+//!     the headset. With `keep_pc_output` it instead records the current default sink's monitor
+//!     (audio plays on both).
+//!   - HMD mic -> PC: a `pw-cat --playback` stream is exposed as an `Audio/Source` device
+//!     ("PICO Headset Microphone"), made the default input while streaming unless `keep_pc_mic`.
+//!   - Both devices live exactly as long as the stream; previous defaults are restored on stop
+//!     (and on the next start if the server died while streaming).
 
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::transport::tcp::PeerSender;
+use crate::vr::steamvr_bridge::pico_data_dir;
 
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u32 = 2;
@@ -28,234 +33,342 @@ pub const AUDIO_SAMPLE_DEPTH: u32 = 16;
 /// 10 ms frame = 480 samples * 2 ch * 2 bytes = 1920 bytes
 pub const AUDIO_FRAME_BYTES: usize = 1920;
 
-const AUDIO_RESPAWN_DELAY: Duration = Duration::from_millis(500);
-const MIC_RESPAWN_COOLDOWN: Duration = Duration::from_secs(2);
+/// PipeWire node names of the virtual headset devices.
+pub const HEADSET_SPEAKER_NODE: &str = "pico_headset_speaker";
+pub const HEADSET_MIC_NODE: &str = "pico_headset_mic";
+
+/// Where streamed audio goes while a session is active.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AudioRouting {
+    /// Keep playing on the PC's own output too (records the default sink's monitor instead of
+    /// switching the default output to the headset).
+    pub keep_pc_output: bool,
+    /// Keep the PC's default microphone instead of switching it to the headset microphone.
+    pub keep_pc_mic: bool,
+}
+
+// ---- default device switching (refcounted, crash-safe) -------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DefaultKind {
+    Sink,
+    Source,
+}
+
+impl DefaultKind {
+    fn key(self) -> &'static str {
+        match self {
+            DefaultKind::Sink => "default.configured.audio.sink",
+            DefaultKind::Source => "default.configured.audio.source",
+        }
+    }
+    fn state_key(self) -> &'static str {
+        match self {
+            DefaultKind::Sink => "sink",
+            DefaultKind::Source => "source",
+        }
+    }
+}
+
+#[derive(Default)]
+struct DefaultRoute {
+    refs: u32,
+    /// Previously configured default (`None` = there was no configured default).
+    saved: Option<String>,
+}
+
+struct Routes {
+    sink: DefaultRoute,
+    source: DefaultRoute,
+}
+
+fn routes() -> &'static tokio::sync::Mutex<Routes> {
+    static R: std::sync::OnceLock<tokio::sync::Mutex<Routes>> = std::sync::OnceLock::new();
+    R.get_or_init(|| {
+        tokio::sync::Mutex::new(Routes {
+            sink: DefaultRoute::default(),
+            source: DefaultRoute::default(),
+        })
+    })
+}
+
+fn routing_state_path() -> std::path::PathBuf {
+    pico_data_dir().join("audio-routing.json")
+}
+
+fn load_routing_state() -> serde_json::Map<String, serde_json::Value> {
+    std::fs::read(routing_state_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn save_routing_state(map: &serde_json::Map<String, serde_json::Value>) {
+    let path = routing_state_path();
+    if map.is_empty() {
+        let _ = std::fs::remove_file(path);
+    } else if let Ok(b) = serde_json::to_vec_pretty(map) {
+        let _ = std::fs::write(path, b);
+    }
+}
+
+/// Configured default node name from the PipeWire `default` metadata.
+async fn get_configured_default(kind: DefaultKind) -> Option<String> {
+    let out = Command::new("pw-metadata")
+        .args(["-n", "default", "0", kind.key()])
+        .output()
+        .await
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().find(|l| l.contains(kind.key()))?;
+    let v = line.split("value:'").nth(1)?.split("' type:").next()?;
+    serde_json::from_str::<serde_json::Value>(v)
+        .ok()?
+        .get("name")?
+        .as_str()
+        .map(str::to_string)
+}
+
+async fn set_configured_default(kind: DefaultKind, name: Option<&str>) {
+    let res = match name {
+        Some(n) => {
+            let value = serde_json::json!({ "name": n }).to_string();
+            Command::new("pw-metadata")
+                .args(["-n", "default", "0", kind.key(), &value, "Spa:String:JSON"])
+                .output()
+                .await
+        }
+        None => {
+            Command::new("pw-metadata")
+                .args(["-n", "default", "-d", "0", kind.key()])
+                .output()
+                .await
+        }
+    };
+    if let Err(e) = res {
+        warn!(key = kind.key(), "pw-metadata failed: {e}");
+    }
+}
+
+/// Make `node` the default output/input while at least one stream holds it.
+async fn acquire_default(kind: DefaultKind, node: &str) {
+    let mut r = routes().lock().await;
+    let route = match kind {
+        DefaultKind::Sink => &mut r.sink,
+        DefaultKind::Source => &mut r.source,
+    };
+    route.refs += 1;
+    if route.refs > 1 {
+        return;
+    }
+    let prev = get_configured_default(kind).await;
+    // Don't save ourselves (e.g. a crashed session left our node configured).
+    route.saved = prev.filter(|p| p != node);
+    let mut state = load_routing_state();
+    state.insert(
+        kind.state_key().to_string(),
+        route
+            .saved
+            .clone()
+            .map(serde_json::Value::String)
+            .unwrap_or(serde_json::Value::Null),
+    );
+    save_routing_state(&state);
+    set_configured_default(kind, Some(node)).await;
+    info!(key = kind.key(), node, previous = ?route.saved, "switched default audio device to headset");
+}
+
+/// Undo `acquire_default` when the last holder stops (only if the user didn't change it meanwhile).
+async fn release_default(kind: DefaultKind, node: &str) {
+    let mut r = routes().lock().await;
+    let route = match kind {
+        DefaultKind::Sink => &mut r.sink,
+        DefaultKind::Source => &mut r.source,
+    };
+    if route.refs == 0 {
+        return;
+    }
+    route.refs -= 1;
+    if route.refs > 0 {
+        return;
+    }
+    if get_configured_default(kind).await.as_deref() == Some(node) {
+        set_configured_default(kind, route.saved.as_deref()).await;
+        info!(key = kind.key(), restored = ?route.saved, "restored default audio device");
+    }
+    route.saved = None;
+    let mut state = load_routing_state();
+    state.remove(kind.state_key());
+    save_routing_state(&state);
+}
+
+/// Restore defaults left switched to the headset devices by a server that exited while
+/// streaming. Call once at startup.
+pub async fn recover_audio_routing() {
+    let state = load_routing_state();
+    if state.is_empty() {
+        return;
+    }
+    for (kind, node) in [
+        (DefaultKind::Sink, HEADSET_SPEAKER_NODE),
+        (DefaultKind::Source, HEADSET_MIC_NODE),
+    ] {
+        let Some(saved) = state.get(kind.state_key()) else {
+            continue;
+        };
+        if get_configured_default(kind).await.as_deref() == Some(node) {
+            set_configured_default(kind, saved.as_str()).await;
+            info!(key = kind.key(), restored = ?saved.as_str(), "recovered default audio device from a previous session");
+        }
+    }
+    save_routing_state(&serde_json::Map::new());
+}
 
 /// Spawn desktop audio capture (PC -> HMD speaker) on `channel`.
-/// Uses non-blocking `try_send_audio` with auto-respawn so PipeWire hiccups or
-/// Wi-Fi congestion never block control traffic or permanently kill audio.
 pub fn spawn_audio_sender(
     sender: PeerSender,
     channel: Arc<AtomicU8>,
     mut stop_rx: watch::Receiver<bool>,
+    routing: AudioRouting,
 ) {
     tokio::spawn(async move {
-        let mut buf = BytesMut::with_capacity(AUDIO_FRAME_BYTES * 8);
-        while !*stop_rx.borrow() && !sender.is_closed() {
-            let child = Command::new("pw-cat")
-                .args([
-                    "--record",
-                    "--raw",
-                    "--format=s16",
-                    "--rate=48000",
-                    "--channels=2",
-                    "--latency=10ms",
-                    "-P",
-                    "stream.capture.sink=true",
-                    "-",
-                ])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn();
+        let mut cmd = Command::new("pw-cat");
+        cmd.args([
+            "--record",
+            "--raw",
+            "--format=s16",
+            "--rate=48000",
+            "--channels=2",
+            "--latency=10ms",
+            "-P",
+        ]);
+        if routing.keep_pc_output {
+            // Mirror whatever the PC plays (default sink monitor); PC speakers keep playing.
+            cmd.arg("stream.capture.sink=true");
+        } else {
+            // Be the "PICO Headset" output device ourselves: apps play into this stream.
+            cmd.arg(format!(
+                "media.class=Audio/Sink node.name={HEADSET_SPEAKER_NODE} node.description=\"PICO Headset\" \
+                 node.nick=\"PICO Headset\" device.icon-name=audio-headset"
+            ));
+        }
+        let child = cmd
+            .arg("-")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
 
-            match child {
-                Ok(mut proc) => {
-                    info!(
-                        channel = channel.load(Ordering::Relaxed),
-                        "started PipeWire desktop audio capture (48kHz s16le 2ch)"
-                    );
-                    let mut stdout = proc.stdout.take().unwrap();
-                    loop {
-                        if buf.capacity() < AUDIO_FRAME_BYTES {
-                            buf.reserve(AUDIO_FRAME_BYTES * 8);
-                        }
-                        buf.resize(AUDIO_FRAME_BYTES, 0);
-                        tokio::select! {
-                            res = stop_rx.changed() => {
-                                if res.is_err() || *stop_rx.borrow() {
-                                    let _ = proc.kill().await;
-                                    return;
-                                }
+        match child {
+            Ok(mut proc) => {
+                info!(
+                    channel = channel.load(Ordering::Relaxed),
+                    headset_only = !routing.keep_pc_output,
+                    "started PipeWire desktop audio capture (48kHz s16le 2ch)"
+                );
+                if !routing.keep_pc_output {
+                    acquire_default(DefaultKind::Sink, HEADSET_SPEAKER_NODE).await;
+                }
+                let mut stdout = proc.stdout.take().unwrap();
+                let mut buf = vec![0u8; AUDIO_FRAME_BYTES];
+                loop {
+                    tokio::select! {
+                        res = stop_rx.changed() => {
+                            if res.is_err() || *stop_rx.borrow() {
+                                break;
                             }
-                            res = stdout.read_exact(&mut buf[..AUDIO_FRAME_BYTES]) => {
-                                match res {
-                                    Ok(_) => {
-                                        if sender.is_closed() {
-                                            let _ = proc.kill().await;
-                                            return;
-                                        }
-                                        let ch = channel.load(Ordering::Relaxed);
-                                        if ch != 0 {
-                                            let chunk = buf.split().freeze();
-                                            sender.try_send_audio(ch, chunk);
-                                        } else {
-                                            buf.clear();
-                                        }
-                                    }
-                                    Err(e) => {
-                                        buf.clear();
-                                        warn!(
-                                            channel = channel.load(Ordering::Relaxed),
-                                            "PipeWire audio capture ended ({e}); respawning"
-                                        );
+                        }
+                        res = stdout.read_exact(&mut buf) => {
+                            match res {
+                                Ok(_) => {
+                                    let ch = channel.load(Ordering::Relaxed);
+                                    if sender
+                                        .try_send_audio(ch, Bytes::copy_from_slice(&buf))
+                                        .is_err()
+                                    {
                                         break;
                                     }
                                 }
+                                Err(e) => {
+                                    debug!(
+                                        channel = channel.load(Ordering::Relaxed),
+                                        "PipeWire audio capture ended: {e}"
+                                    );
+                                    break;
+                                }
                             }
                         }
                     }
-                    let _ = proc.kill().await;
                 }
-                Err(e) => {
-                    warn!(
-                        channel = channel.load(Ordering::Relaxed),
-                        "pw-cat unavailable ({e}); audio sender idle"
-                    );
-                    while !*stop_rx.borrow() {
-                        if stop_rx.changed().await.is_err() {
-                            return;
-                        }
-                    }
-                    return;
+                if !routing.keep_pc_output {
+                    release_default(DefaultKind::Sink, HEADSET_SPEAKER_NODE).await;
                 }
+                let _ = proc.kill().await;
             }
-
-            tokio::select! {
-                res = stop_rx.changed() => {
-                    if res.is_err() || *stop_rx.borrow() {
-                        return;
+            Err(e) => {
+                warn!(
+                    channel = channel.load(Ordering::Relaxed),
+                    "pw-cat unavailable ({e}); audio sender idle"
+                );
+                while !*stop_rx.borrow() {
+                    if stop_rx.changed().await.is_err() {
+                        break;
                     }
                 }
-                _ = tokio::time::sleep(AUDIO_RESPAWN_DELAY) => {}
             }
         }
     });
 }
 
-/// Ensure a dedicated virtual microphone sink (`PICO_Headset_Mic`) exists in PipeWire-Pulse
-/// so HMD microphone audio never routes to the physical speakers (preventing echo loops)
-/// and expose a real microphone source (`PICO_Headset_Mic_Source`) to Linux apps & VRChat.
-async fn ensure_virtual_mic_sink() -> Option<String> {
-    let sink_name = "PICO_Headset_Mic";
-    let mut sink_exists = false;
-    if let Ok(out) = Command::new("pactl")
-        .args(["list", "short", "sinks"])
-        .output()
-        .await
-    {
-        sink_exists = String::from_utf8_lossy(&out.stdout).contains(sink_name);
-    }
-    if !sink_exists {
-        let out = Command::new("pactl")
-            .args([
-                "load-module",
-                "module-null-sink",
-                "sink_name=PICO_Headset_Mic",
-                "sink_properties=device.description=PICO-Headset-Microphone",
-                "rate=48000",
-                "channels=2",
-            ])
-            .output()
-            .await
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        info!("created PipeWire virtual mic sink PICO_Headset_Mic");
-    }
-
-    let source_name = "PICO_Headset_Mic_Source";
-    let source_exists = Command::new("pactl")
-        .args(["list", "short", "sources"])
-        .output()
-        .await
-        .ok()
-        .is_some_and(|out| String::from_utf8_lossy(&out.stdout).contains(source_name));
-    if !source_exists {
-        if let Ok(out) = Command::new("pactl")
-            .args([
-                "load-module",
-                "module-remap-source",
-                "master=PICO_Headset_Mic.monitor",
-                "source_name=PICO_Headset_Mic_Source",
-                "source_properties=device.description=PICO-Headset-Microphone",
-                "rate=48000",
-                "channels=2",
-            ])
-            .output()
-            .await
-        {
-            if out.status.success() {
-                info!("created PipeWire virtual mic source PICO_Headset_Mic_Source");
-            }
-        }
-    }
-    Some(sink_name.to_string())
-}
-
-fn mic_playback_args(target_sink: &str) -> Vec<String> {
-    [
-        "--playback",
-        "--raw",
-        "--format=s16",
-        "--rate=48000",
-        "--channels=2",
-        "--latency=10ms",
-        "--target",
-        target_sink,
-        "-P",
-        "media.name=PICO-Headset-Mic",
-        "-P",
-        "node.dont-reconnect=true",
-        "-",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect()
-}
-
-fn spawn_mic_playback(target_sink: &str) -> Option<(Child, tokio::process::ChildStdin)> {
-    let args = mic_playback_args(target_sink);
-    let child = Command::new("pw-cat")
-        .args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn();
-
-    match child {
-        Ok(mut p) => {
-            if let Some(stderr) = p.stderr.take() {
-                crate::media::encoder::spawn_stderr_drain(stderr, "pw-cat-mic");
-            }
-            let stdin = p.stdin.take()?;
-            info!(target = %target_sink, "started isolated PipeWire virtual mic receiver");
-            Some((p, stdin))
-        }
-        Err(e) => {
-            debug!("pw-cat playback unavailable ({e}); discarding HMD mic PCM");
-            None
-        }
-    }
-}
-
-/// Spawn headset microphone receiver (HMD mic -> isolated PipeWire virtual mic sink).
+/// Spawn headset microphone receiver (HMD mic -> "PICO Headset Microphone" input device).
 pub fn spawn_audio_receiver(
     mut rx: mpsc::Receiver<Bytes>,
     mut stop_rx: watch::Receiver<bool>,
+    routing: AudioRouting,
 ) {
     tokio::spawn(async move {
-        // Only play HMD mic audio into our isolated virtual mic sink (never default PC speakers!)
-        let target_sink_opt = ensure_virtual_mic_sink().await;
-        let mut playback = target_sink_opt
-            .as_deref()
-            .and_then(spawn_mic_playback);
-        if target_sink_opt.is_none() {
-            debug!("virtual mic sink unavailable; discarding HMD mic PCM to avoid speaker feedback");
-        }
-        let mut last_respawn_attempt = Instant::now() - MIC_RESPAWN_COOLDOWN;
+        // The playback stream itself is the `Audio/Source` device apps record from; it is never
+        // linked to the PC speakers (no feedback loop).
+        let child = Command::new("pw-cat")
+            .args([
+                "--playback",
+                "--raw",
+                "--format=s16",
+                "--rate=48000",
+                "--channels=2",
+                "--latency=10ms",
+                "-P",
+                &format!(
+                    "media.class=Audio/Source node.name={HEADSET_MIC_NODE} \
+                     node.description=\"PICO Headset Microphone\" node.nick=\"PICO Headset Microphone\" \
+                     device.icon-name=audio-input-microphone"
+                ),
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+        let mut proc_opt = match child {
+            Ok(p) => {
+                info!(
+                    default_input = !routing.keep_pc_mic,
+                    "started PICO headset microphone source"
+                );
+                if !routing.keep_pc_mic {
+                    acquire_default(DefaultKind::Source, HEADSET_MIC_NODE).await;
+                }
+                Some(p)
+            }
+            Err(e) => {
+                warn!("pw-cat playback unavailable ({e}); discarding HMD mic PCM");
+                None
+            }
+        };
+        let mut mic_bytes: u64 = 0;
+        let mut stdin_opt = proc_opt.as_mut().and_then(|p| p.stdin.take());
 
         loop {
             tokio::select! {
@@ -267,41 +380,27 @@ pub fn spawn_audio_receiver(
                 pkt = rx.recv() => {
                     match pkt {
                         Some(pcm) => {
-                            if playback.is_none() && last_respawn_attempt.elapsed() >= MIC_RESPAWN_COOLDOWN {
-                                last_respawn_attempt = Instant::now();
-                                if let Some(sink) = target_sink_opt.as_deref() {
-                                    playback = spawn_mic_playback(sink);
-                                }
+                            if mic_bytes == 0 {
+                                info!(bytes = pcm.len(), "first headset microphone audio received");
                             }
-                            if let Some((ref mut proc, ref mut stdin)) = playback {
-                                if stdin.write_all(&pcm).await.is_err() {
-                                    warn!("PipeWire virtual mic playback write failed; will respawn");
-                                    let _ = proc.kill().await;
-                                    playback = None;
+                            mic_bytes += pcm.len() as u64;
+                            if let Some(stdin) = stdin_opt.as_mut()
+                                && stdin.write_all(&pcm).await.is_err() {
+                                    stdin_opt = None;
                                 }
-                            }
                         }
                         None => break,
                     }
                 }
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
             }
         }
-        if let Some((mut p, _)) = playback {
+        if let Some(mut p) = proc_opt {
+            if !routing.keep_pc_mic {
+                release_default(DefaultKind::Source, HEADSET_MIC_NODE).await;
+            }
             let _ = p.kill().await;
         }
+        debug!(mic_bytes, "headset microphone receiver stopped");
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mic_playback_args_uses_valid_pw_cat_properties() {
-        let args = mic_playback_args("PICO_Headset_Mic");
-        assert!(!args.iter().any(|a| a.starts_with("--media-name")));
-        assert!(args.windows(2).any(|w| w == ["-P", "media.name=PICO-Headset-Mic"]));
-        assert!(args.windows(2).any(|w| w == ["-P", "node.dont-reconnect=true"]));
-        assert!(args.windows(2).any(|w| w == ["--target", "PICO_Headset_Mic"]));
-    }
 }

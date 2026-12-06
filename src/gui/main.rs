@@ -1,0 +1,254 @@
+//! PICO Connect control panel (Rune).
+
+mod actions;
+mod demo;
+mod pages;
+mod settings;
+mod state;
+mod ui;
+
+use std::time::Duration;
+
+use rune::{AppSpec, Cx, El, KeyEvent, ScrollSpec, Tx, col, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, Kit, SegmentedControl};
+
+use state::{Gui, Lang, Page};
+use ui::{
+    I_DESKTOP, I_DP, I_FACE, I_LOGS, I_MARK, I_OVERVIEW, I_POWER, I_STREAM, I_VR, dot, icon_el,
+    tone_color,
+};
+
+fn page_icon(p: Page) -> &'static rune::Icon {
+    match p {
+        Page::Overview => &I_OVERVIEW,
+        Page::Stream => &I_STREAM,
+        Page::DpVr => &I_DP,
+        Page::Desktop => &I_DESKTOP,
+        Page::Tracking => &I_FACE,
+        Page::SteamVr => &I_VR,
+        Page::Logs => &I_LOGS,
+    }
+}
+
+fn sidebar(s: &Gui, k: &Kit) -> El {
+    let (status, tone) = pages::overview::status_line(s);
+    let brand = row()
+        .gap(10.0)
+        .center_y()
+        .px(6.0)
+        .child(
+            row()
+                .size(30.0, 30.0)
+                .radius(9.0)
+                .center()
+                .linear_gradient(
+                    135.0,
+                    [(0.0, k.c.bg_accent), (1.0, k.c.bg_accent.alpha(0.7))],
+                )
+                .child(icon_el(&I_MARK, 18.0, rune::Color::WHITE)),
+        )
+        .child(
+            rune::col()
+                .gap(2.0)
+                .child(
+                    text("PICO Connect")
+                        .font(rune::tok::TextStyle::new(14.0, 640.0))
+                        .color(k.c.text_strong),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(dot(tone_color(k, tone), 6.0))
+                        .child(text(status).font(k.ty.small).color(k.c.text_muted)),
+                ),
+        );
+
+    let nav = rune::col()
+        .w_full()
+        .gap(2.0)
+        .children(Page::ALL.iter().map(|&p| {
+            let sel = s.page == p;
+            let ink = if sel { k.c.text_strong } else { k.c.text_muted };
+            row()
+                .w_full()
+                .h(34.0)
+                .px(10.0)
+                .gap(10.0)
+                .center_y()
+                .radius(8.0)
+                .fill(if sel {
+                    k.c.layer_03
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .hover_fill(if sel { k.c.layer_03 } else { k.c.hover })
+                .child(icon_el(
+                    page_icon(p),
+                    16.0,
+                    if sel { k.c.icon_accent } else { k.c.icon_muted },
+                ))
+                .child(
+                    text(p.label(s.lang))
+                        .font(if sel { k.ty.ui_medium } else { k.ty.ui })
+                        .color(ink),
+                )
+                .on_press(move |s: &mut Gui| {
+                    s.page = p;
+                    s.open = None;
+                })
+                .key(format!("nav-{p:?}"))
+        }));
+
+    let running = s.running();
+    let service = Button::new(if running {
+        s.t("停止服务", "Stop service")
+    } else {
+        s.t("启动服务", "Start service")
+    })
+    .variant(if running {
+        ButtonVariant::Outline
+    } else {
+        ButtonVariant::Submit
+    })
+    .icon(&I_POWER)
+    .on_press(|s: &mut Gui| {
+        if s.running() {
+            s.stop_service()
+        } else {
+            s.start_service()
+        }
+    })
+    .build(k)
+    .w_full()
+    .key("service");
+    let lang = SegmentedControl::new(
+        &["中文", "English"],
+        Some(if s.lang == Lang::Zh { 0 } else { 1 }),
+    )
+    .width(Some(204.0))
+    .on_pick(|s: &mut Gui, i, _: &mut Tx| s.lang = if i == 0 { Lang::Zh } else { Lang::En })
+    .build(k)
+    .key("lang");
+
+    rune::col()
+        .w(228.0)
+        .h_full()
+        .fill(k.c.bg_deep)
+        .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak)
+        .px(12.0)
+        .pt(22.0)
+        .pb(14.0)
+        .gap(6.0)
+        .child(brand)
+        .child(rune::el().h(18.0))
+        .child(nav)
+        .child(spacer())
+        .child(rune::col().w_full().gap(10.0).child(service).child(lang))
+}
+
+fn toast(s: &Gui, k: &Kit) -> Option<El> {
+    let t = s.toast.as_ref()?;
+    let c = if t.ok {
+        k.c.success.icon
+    } else {
+        k.c.danger.icon
+    };
+    Some(
+        row()
+            .pin(None, None, Some(24.0), Some(24.0))
+            .max_w(460.0)
+            .gap(10.0)
+            .center_y()
+            .px(14.0)
+            .py(11.0)
+            .radius(10.0)
+            .fill(k.c.bg_inverse)
+            .shadow(8.0, 24.0, rune::Color::BLACK.alpha(0.25))
+            .child(dot(c, 8.0))
+            .child(text(t.msg.clone()).font(k.ty.ui).color(k.c.text_inverse))
+            .key("toast"),
+    )
+}
+
+fn view(s: &Gui, cx: &mut Cx<Gui>) -> El {
+    let k = ui::kit(cx.system_dark());
+    let mut layer = Vec::new();
+    let body = match s.page {
+        Page::Overview => pages::overview::view(s, k),
+        Page::Stream => pages::stream::view(s, k, &mut layer),
+        Page::DpVr => pages::dpvr::view(s, k),
+        Page::Desktop => pages::desktop::view(s, k),
+        Page::Tracking => pages::tracking::view(s, k, &mut layer),
+        Page::SteamVr => pages::steamvr::view(s, k),
+        Page::Logs => pages::logs::view(s, k),
+    };
+    let main = if s.page == Page::Logs {
+        col().grow(1.0).h_full().min_w(0.0).child(body)
+    } else {
+        col()
+            .grow(1.0)
+            .h_full()
+            .min_w(0.0)
+            .scroll(ScrollSpec::default())
+            .child(col().w_full().items_center().child(body))
+            .key(format!("page-{:?}", s.page))
+    };
+    let shell = row()
+        .w_full()
+        .h_full()
+        .fill(k.c.bg_base)
+        .child(sidebar(s, k))
+        .child(main);
+    layer.extend(toast(s, k));
+    rune_kit::root(shell, layer)
+}
+
+fn poll(s: &mut Gui, t: f64, tx: &mut Tx) -> bool {
+    s.tick(t);
+    tx.wake_after(Duration::from_millis(100));
+    true
+}
+
+fn on_key(s: &mut Gui, ev: &KeyEvent, _: &mut Tx) -> bool {
+    pages::desktop::on_key(s, ev)
+}
+
+fn on_quit(s: &mut Gui, _: &mut Tx) {
+    s.shutdown();
+}
+
+fn init() -> Gui {
+    // `--snap` renders headless: show demo data and never start the server.
+    let demo = std::env::args().any(|a| a == "--snap" || a == "--demo");
+    let mut gui = Gui::new(demo);
+    if demo {
+        demo::fill(&mut gui);
+    } else {
+        if let Some(saved) = settings::Settings::load() {
+            saved.apply(&mut gui);
+        }
+        gui.saved_settings = Some(settings::Settings::capture(&gui));
+        gui.poll_steamvr();
+        gui.start_service();
+    }
+    gui
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("pico_connect_linux=info")),
+        )
+        .init();
+    rune::set_app_id("pico-connect-gui");
+    let spec = AppSpec {
+        min_size: Some((900.0, 600.0)),
+        scenes: demo::SCENES,
+        poll: Some(poll),
+        on_key: Some(on_key),
+        ..AppSpec::new("PICO Connect", (1120.0, 760.0), init, view)
+    };
+    rune::App::new(spec).on_quit(on_quit).run();
+}

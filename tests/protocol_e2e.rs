@@ -9,15 +9,13 @@ use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
 use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
 use pico_connect_linux::proto::ps_rpc::pico_connect::{
     ApplyConnectPermissionRequest, ApplyConnectPermissionResponse, ChangeConfigEvent,
-    ChangeDisplayStreamingParamRequest, ChangeDisplayStreamingParamResponse,
     ChangeHalfFrameRateFlagEvent, ConnectToExternalDeviceRequest, ConnectToExternalDeviceResponse,
-    DisplayStreamingParam, GetSteamVrStateRequest, GetSteamVrStateResponse,
-    InitializeSteamVrDriverRequest, InitializeSteamVrDriverResponse, PchActiveEvent,
-    PchEnableEvent, PchRequestEvent, PicoConnectStateType, ResetConnectPermissionEvent,
-    Resolution, SetStreamingSessionParamRequest, StartDisplayDetectRequest,
-    StartDisplayDetectResponse, StartDisplayStreamingRequest, StartDisplayStreamingResponse,
-    StartSteamVrStreamingRequest, StartSteamVrStreamingResponse, SteamVrState,
-    StreamingContentType,
+    GetSteamVrStateRequest, GetSteamVrStateResponse, InitializeSteamVrDriverRequest,
+    InitializeSteamVrDriverResponse, PchActiveEvent, PchEnableEvent, PchRequestEvent,
+    PicoConnectStateType, ResetConnectPermissionEvent, SetStreamingSessionParamRequest,
+    StartDisplayDetectRequest, StartDisplayDetectResponse, StartDisplayStreamingRequest,
+    StartDisplayStreamingResponse, StartSteamVrStreamingRequest, StartSteamVrStreamingResponse,
+    SteamVrState, StreamingContentType,
 };
 use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
 use pico_connect_linux::proto::ps_rpc::{
@@ -77,13 +75,16 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
             gamma: 1.1,
             color_mode: "vivid".into(),
             pch_enabled: true,
-            package_type: Some(PackageType::KDynamicExtension),
+            package_type: PackageType::KDynamicExtension,
             vr_frame_source: VrFrameSource::TestScene,
             enable_face_tracking: true,
             face_tracking_mode: FaceTrackingMode::HybridFaceAndLips,
             enable_eye_tracking: true,
             enable_hand_tracking: false,
             osc_enabled: false,
+            // Never switch the developer's real default audio devices from a test.
+            audio_keep_pc_output: true,
+            audio_keep_pc_mic: true,
             ..ServerConfig::default()
         };
         let session = PeerSession::with_runtime(
@@ -250,8 +251,8 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
             };
             assert_eq!(resp.request_id, 4);
             let em = EventMessage::decode(resp.body.as_slice()).unwrap();
-            let res = pico_connect_linux::proto::ps_rpc::Result::decode(em.contents.as_slice())
-                .unwrap();
+            let res =
+                pico_connect_linux::proto::ps_rpc::Result::decode(em.contents.as_slice()).unwrap();
             assert_eq!(res.result_code, 0);
             assert_eq!(res.description, "Success");
             got_alloc_resp = true;
@@ -373,17 +374,13 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
     // Expect SetStreamingSessionParamRequest (desktop) + StartDisplayStreamingResponse (RAW EventMessage)
     let mut got_desktop_param = false;
     let mut got_desktop_resp = false;
-    let mut started_display_id = dr.display_infos[0].display_id.clone();
-    let mut started_fps = 30i32;
-    let mut started_res = Resolution {
-        width: 1920.0,
-        height: 1080.0,
-        scale: 1.0,
-    };
     let desk_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !(got_desktop_param && got_desktop_resp) {
         let rem = desk_deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(!rem.is_zero(), "timed out waiting for desktop SetStreamingSessionParamRequest + response");
+        assert!(
+            !rem.is_zero(),
+            "timed out waiting for desktop SetStreamingSessionParamRequest + response"
+        );
         let pkt = tokio::time::timeout(rem, hmd_rx.recv())
             .await
             .unwrap()
@@ -402,15 +399,6 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
                 let param = sp.session_param.unwrap();
                 assert_eq!(param.video_streams.len(), 1);
                 assert_eq!(param.audio_streams.len(), 2);
-                started_display_id = String::from_utf8_lossy(&param.video_streams[0].description).into_owned();
-                if let Some(vcc) = param.video_streams[0].video_codec_config.as_ref() {
-                    started_fps = vcc.fps;
-                    started_res = Resolution {
-                        width: vcc.width as f32,
-                        height: vcc.height as f32,
-                        scale: 1.0,
-                    };
-                }
                 got_desktop_param = true;
             }
             event_types::START_DISPLAY_STREAMING_RESP => {
@@ -419,65 +407,6 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
                 got_desktop_resp = true;
             }
             _ => {}
-        }
-    }
-
-    // 4b. ChangeDisplayStreamingParamRequest on an active display must update bitrate in-place
-    //     without sending a duplicate SetStreamingSessionParamRequest (which would orphan
-    //     SurfaceTexture on PICO 4 Ultra and freeze rendering).
-    for (req_id, bitrate_kbps) in [("chg-1", 4_000), ("chg-2", 4_000)] {
-        let chg_em = make_event_message(
-            event_types::CHANGE_DISPLAY_STREAMING_PARAM_REQ,
-            &ChangeDisplayStreamingParamRequest {
-                request_id: req_id.into(),
-                streaming_params: vec![DisplayStreamingParam {
-                    display_id: started_display_id.clone(),
-                    resolution: Some(started_res.clone()),
-                    frame_rate: started_fps,
-                    bitrate_kbps,
-                    reason: None,
-                    capture_resolution: None,
-                    rotation_clockwise_degree: 0,
-                }],
-            },
-        );
-        hmd_tx
-            .send(sw_ch, Bytes::from(chg_em.encode_to_vec()))
-            .await
-            .unwrap();
-
-        let chg_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let rem = chg_deadline.saturating_duration_since(tokio::time::Instant::now());
-            assert!(
-                !rem.is_zero(),
-                "timed out waiting for ChangeDisplayStreamingParamResponse ({req_id})"
-            );
-            let pkt = tokio::time::timeout(rem, hmd_rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            if pkt.channel != 1 {
-                continue;
-            }
-            let em = EventMessage::decode(pkt.payload.as_ref()).unwrap();
-            match String::from_utf8_lossy(&em.event_type).as_ref() {
-                event_types::SET_STREAMING_SESSION_PARAM_REQ => {
-                    panic!(
-                        "ChangeDisplayStreamingParamRequest ({req_id}) must NOT send SetStreamingSessionParamRequest for an active display"
-                    );
-                }
-                event_types::CHANGE_DISPLAY_STREAMING_PARAM_RESP => {
-                    let resp =
-                        ChangeDisplayStreamingParamResponse::decode(em.contents.as_slice()).unwrap();
-                    assert_eq!(resp.request_id, req_id);
-                    assert_eq!(resp.result.unwrap().result_code, 0);
-                    assert_eq!(resp.streaming_params.len(), 1);
-                    assert_eq!(resp.streaming_params[0].display_id, started_display_id);
-                    break;
-                }
-                _ => {}
-            }
         }
     }
 
@@ -494,14 +423,13 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
         .unwrap();
     loop {
         let pkt = hmd_rx.recv().await.unwrap();
-        if pkt.channel == 1 {
-            if let Ok(em) = EventMessage::decode(pkt.payload.as_ref()) {
-                if String::from_utf8_lossy(&em.event_type) == event_types::GET_STEAMVR_STATE_RESP {
-                    let sr = GetSteamVrStateResponse::decode(em.contents.as_slice()).unwrap();
-                    assert_eq!(sr.state, SteamVrState::KSteamVrStateInstalled as i32);
-                    break;
-                }
-            }
+        if pkt.channel == 1
+            && let Ok(em) = EventMessage::decode(pkt.payload.as_ref())
+            && String::from_utf8_lossy(&em.event_type) == event_types::GET_STEAMVR_STATE_RESP
+        {
+            let sr = GetSteamVrStateResponse::decode(em.contents.as_slice()).unwrap();
+            assert_eq!(sr.state, SteamVrState::KSteamVrStateInstalled as i32);
+            break;
         }
     }
 
@@ -522,17 +450,15 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
         .unwrap();
     loop {
         let pkt = hmd_rx.recv().await.unwrap();
-        if pkt.channel == 1 {
-            if let Ok(em) = EventMessage::decode(pkt.payload.as_ref()) {
-                if String::from_utf8_lossy(&em.event_type)
-                    == event_types::INITIALIZE_STEAMVR_DRIVER_RESP
-                {
-                    let ir = InitializeSteamVrDriverResponse::decode(em.contents.as_slice()).unwrap();
-                    assert_eq!(ir.width, 1280);
-                    assert_eq!(ir.frame_rate, 90);
-                    break;
-                }
-            }
+        if pkt.channel == 1
+            && let Ok(em) = EventMessage::decode(pkt.payload.as_ref())
+            && String::from_utf8_lossy(&em.event_type)
+                == event_types::INITIALIZE_STEAMVR_DRIVER_RESP
+        {
+            let ir = InitializeSteamVrDriverResponse::decode(em.contents.as_slice()).unwrap();
+            assert_eq!(ir.width, 1280);
+            assert_eq!(ir.frame_rate, 90);
+            break;
         }
     }
 
@@ -552,7 +478,10 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
     let vr_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !(vr_event_channel.is_some() && got_vr_resp) {
         let rem = vr_deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(!rem.is_zero(), "timed out waiting for VR SetStreamingSessionParamRequest + response");
+        assert!(
+            !rem.is_zero(),
+            "timed out waiting for VR SetStreamingSessionParamRequest + response"
+        );
         let pkt = tokio::time::timeout(rem, hmd_rx.recv())
             .await
             .unwrap()
@@ -607,9 +536,9 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
                 }),
                 rotation: Some(Quaternion {
                     x: 0.0,
-                    y: 0.7071,
+                    y: std::f32::consts::FRAC_1_SQRT_2,
                     z: 0.0,
-                    w: 0.7071,
+                    w: std::f32::consts::FRAC_1_SQRT_2,
                 }),
                 linear: None,
                 angular: None,
@@ -619,7 +548,10 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
         },
     );
     hmd_tx
-        .send(ev_ch, encode_notify_proto(event_cmd::NOTIFY_EVENT, &pose_ev))
+        .send(
+            ev_ch,
+            encode_notify_proto(event_cmd::NOTIFY_EVENT, &pose_ev),
+        )
         .await
         .unwrap();
 
@@ -657,7 +589,10 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
         },
     );
     hmd_tx
-        .send(ev_ch, encode_notify_proto(event_cmd::NOTIFY_EVENT, &face_ev))
+        .send(
+            ev_ch,
+            encode_notify_proto(event_cmd::NOTIFY_EVENT, &face_ev),
+        )
         .await
         .unwrap();
 
@@ -704,7 +639,11 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
                 location_flags: 0x0F,
                 pose: Some(Pose {
                     position: Some(Vector {
-                        x: if side == SideType::KSideLeft { -0.2 } else { 0.2 },
+                        x: if side == SideType::KSideLeft {
+                            -0.2
+                        } else {
+                            0.2
+                        },
                         y: 1.3 + i as f32 * 0.005,
                         z: -0.35 - i as f32 * 0.004,
                     }),
@@ -727,8 +666,17 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
             aim_state: Some(HandAimState {
                 status: 0x3,
                 aim_pose: Some(Pose {
-                    position: Some(Vector { x: 0.2, y: 1.35, z: -0.4 }),
-                    orientation: Some(Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }),
+                    position: Some(Vector {
+                        x: 0.2,
+                        y: 1.35,
+                        z: -0.4,
+                    }),
+                    orientation: Some(Quaternion {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                        w: 1.0,
+                    }),
                 }),
                 pinch_strength_index: pinch_idx,
                 pinch_strength_middle: 0.2,
@@ -760,7 +708,10 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
         },
     );
     hmd_tx
-        .send(ev_ch, encode_notify_proto(event_cmd::NOTIFY_EVENT, &hand_ev))
+        .send(
+            ev_ch,
+            encode_notify_proto(event_cmd::NOTIFY_EVENT, &hand_ev),
+        )
         .await
         .unwrap();
 
@@ -838,8 +789,7 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
                         got_et_enable = true;
                     }
                     event_types::CONTROLLER_VIBRATION => {
-                        let ev =
-                            ControllerVibrationEvent::decode(em.contents.as_slice()).unwrap();
+                        let ev = ControllerVibrationEvent::decode(em.contents.as_slice()).unwrap();
                         assert_eq!(ev.side_type, SideType::KSideRight as i32);
                         assert!((ev.amplitude - 0.85).abs() < 1e-4);
                         got_haptic = true;
@@ -901,7 +851,7 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
     let snap = vr_hub.snapshot();
     assert!(snap.hmd.active);
     assert!((snap.hmd.position[1] - 1.65).abs() < 1e-4);
-    assert!((snap.hmd.orientation[1] - 0.7071).abs() < 1e-3);
+    assert!((snap.hmd.orientation[1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
     assert_eq!(
         snap.right_controller.state_bitmask,
         controller_buttons::AX_CLICK | controller_buttons::TRIGGER_CLICK

@@ -8,9 +8,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, watch};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
-use crate::desktop::display::detect_displays;
+use crate::desktop::display::{
+    detect_displays, pico_hmd_connector_needs_enable, set_pico_hmd_outputs_enabled,
+};
 use crate::desktop::pch_portal::{PchEdge, PchPortalHandle, spawn_wayland_pch_barrier};
 use crate::desktop::virtual_display::VirtualDisplayManager;
 use crate::discovery::DiscoveredPeer;
@@ -31,9 +33,16 @@ const MAX_LOG_LINES: usize = 250;
 /// Live control command sent from GUI/CLI to active connected HMD session(s).
 #[derive(Debug, Clone)]
 pub enum TrackingControlCmd {
-    SetFaceTracking { enable: bool, mode: FaceTrackingMode },
-    SetEyeTracking { enable: bool },
-    SetHandTracking { enable: bool },
+    SetFaceTracking {
+        enable: bool,
+        mode: FaceTrackingMode,
+    },
+    SetEyeTracking {
+        enable: bool,
+    },
+    SetHandTracking {
+        enable: bool,
+    },
     /// Push updated official `config_json` via `ChangeConfigEvent` (SR, sharpening, gamma, color, ASW, etc.)
     PushConfigJson(String),
     /// Toggle SSW / ASW half-frame-rate interpolation (`ChangeHalfFrameRateFlagEvent`)
@@ -41,7 +50,10 @@ pub enum TrackingControlCmd {
     /// Enable/disable PC-to-HMD reverse mouse/keyboard sharing (`PCHEnableEvent`)
     SetPchEnabled(bool),
     /// Activate/deactivate HMD cursor focus (`PCHRequestEvent` with exact exit display & edge coords)
-    SetPchActive { active: bool, show_cursor: bool },
+    SetPchActive {
+        active: bool,
+        show_cursor: bool,
+    },
     /// Request PCH edge handover to/from HMD (`PCHRequestEvent` only — no `PCHActiveEvent` bounce!)
     SetPchRequest {
         active: bool,
@@ -53,11 +65,18 @@ pub enum TrackingControlCmd {
     SendPchInput(InputDeviceEvent),
     /// Notify Wayland InputCapture portal to release cursor back to PC desktop (HMD returned focus).
     /// Optional `cursor_pos` is the Wayland logical `(x, y)` coordinate to warp the desktop cursor to.
-    ReleasePchCapture { cursor_pos: Option<(f64, f64)> },
+    ReleasePchCapture {
+        cursor_pos: Option<(f64, f64)>,
+    },
     /// Update PC monitor layout coordinates (`UpdateDisplayLayoutEvent` + `PCHWindowMapEvent`)
     UpdateDisplayLayout(Vec<DisplayInfo>),
     /// Toggle whether HMD/GUI layout changes are also applied to Linux desktop (`kscreen-doctor`/`xrandr`)
     SetSyncLayoutToOs(bool),
+    /// Audio routing while streaming (applies to the next started audio stream pair)
+    SetAudioRouting {
+        keep_pc_output: bool,
+        keep_pc_mic: bool,
+    },
     /// Notify active HMD session(s) when SteamVR `driver_pico_linux.so` connects or disconnects
     SteamVrDriverStateChanged(bool),
     /// Live sync VR resolution / refresh rate / DP-VR settings from GUI to active PeerSession(s)
@@ -149,10 +168,10 @@ impl RuntimeState {
 }
 
 pub fn push_runtime_log(status: &Option<Arc<RwLock<RuntimeState>>>, msg: impl Into<String>) {
-    if let Some(st) = status {
-        if let Ok(mut guard) = st.write() {
-            guard.push_log(msg);
-        }
+    if let Some(st) = status
+        && let Ok(mut guard) = st.write()
+    {
+        guard.push_log(msg);
     }
 }
 
@@ -164,9 +183,8 @@ pub struct RuntimeHandle {
     pub haptic_tx: broadcast::Sender<ControllerVibrationEvent>,
     pub tracking_cmd_tx: broadcast::Sender<TrackingControlCmd>,
     pub pch_input_tx: broadcast::Sender<InputDeviceEvent>,
-    pub manual_connect_tx: mpsc::Sender<SocketAddr>,
     live_cfg: Arc<RwLock<ServerConfig>>,
-    auto_pch_portal: Mutex<Option<PchPortalHandle>>,
+    edge_portal: Mutex<Option<PchPortalHandle>>,
     stop_tx: watch::Sender<bool>,
 }
 
@@ -174,28 +192,23 @@ impl RuntimeHandle {
     pub fn stop(&self) {
         let already_stopped = *self.stop_tx.borrow();
         let _ = self.stop_tx.send(true);
-        if let Ok(mut guard) = self.auto_pch_portal.lock() {
-            if let Some(h) = guard.take() {
-                h.stop();
-            }
-        }
+        self.set_edge_capture(None);
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let mgr = self.vdisp_mgr.clone();
             rt.spawn(async move {
                 mgr.close_all().await;
             });
         }
-        if !already_stopped {
-            if let Ok(mut st) = self.status.write() {
-                st.running = false;
-                st.connected_peer = None;
-                let before = st.displays.len();
-                st.displays.retain(|d| !d.display_id.starts_with("virtual-"));
-                if st.displays.len() != before {
-                    st.displays_revision = st.displays_revision.wrapping_add(1);
-                }
-                st.push_log("PICO Connect service stopped");
+        if !already_stopped && let Ok(mut st) = self.status.write() {
+            st.running = false;
+            st.connected_peer = None;
+            let before = st.displays.len();
+            st.displays
+                .retain(|d| !d.display_id.starts_with("virtual-"));
+            if st.displays.len() != before {
+                st.displays_revision = st.displays_revision.wrapping_add(1);
             }
+            st.push_log("PICO Connect service stopped");
         }
     }
 
@@ -247,22 +260,39 @@ impl RuntimeHandle {
         });
     }
 
-    pub fn connect_peer(&self, addr: SocketAddr) {
-        let _ = self.manual_connect_tx.try_send(addr);
+    /// Arm Wayland InputCapture edge crossing on `edge`, replacing any running barrier, or
+    /// disarm it with `None`.
+    pub fn set_edge_capture(&self, edge: Option<PchEdge>) {
+        let Ok(mut guard) = self.edge_portal.lock() else {
+            return;
+        };
+        if let Some(prev) = guard.take() {
+            prev.stop();
+        }
+        *guard = edge.map(|edge| {
+            spawn_wayland_pch_barrier(
+                edge,
+                self.tracking_cmd_tx.clone(),
+                self.pch_input_tx.clone(),
+                Arc::clone(&self.status),
+            )
+        });
     }
 
-    pub fn start_pch_edge_barrier(&self, edge: PchEdge) -> PchPortalHandle {
-        if let Ok(mut guard) = self.auto_pch_portal.lock() {
-            if let Some(prev) = guard.take() {
-                prev.stop();
-            }
+    /// Whether an edge-crossing barrier is armed (its portal session is still running).
+    pub fn edge_capture_active(&self) -> bool {
+        self.edge_portal
+            .lock()
+            .is_ok_and(|g| g.as_ref().is_some_and(PchPortalHandle::is_alive))
+    }
+
+    /// Hand the cursor back to the Linux desktop while it is in the headset.
+    pub fn release_edge_cursor(&self) {
+        if let Ok(guard) = self.edge_portal.lock()
+            && let Some(p) = guard.as_ref()
+        {
+            p.release_cursor();
         }
-        spawn_wayland_pch_barrier(
-            edge,
-            self.tracking_cmd_tx.clone(),
-            self.pch_input_tx.clone(),
-            Arc::clone(&self.status),
-        )
     }
 }
 
@@ -283,6 +313,8 @@ pub async fn start_server_runtime(
     vr_hub: Arc<VrTrackingHub>,
     status: Arc<RwLock<RuntimeState>>,
 ) -> anyhow::Result<RuntimeHandle> {
+    // Undo audio default-device switching left behind by a server that exited while streaming.
+    crate::media::audio::recover_audio_routing().await;
     vr_hub.set_osc_config(cfg.osc_enabled, cfg.osc_target);
     vr_hub.set_vrcft_mode(cfg.vrcft_output_mode);
     let (eff_w, eff_h) = cfg.effective_vr_resolution();
@@ -327,7 +359,6 @@ pub async fn start_server_runtime(
     let (haptic_tx, _) = broadcast::channel::<ControllerVibrationEvent>(64);
     let (tracking_cmd_tx, _) = broadcast::channel::<TrackingControlCmd>(64);
     let (pch_input_tx, _) = broadcast::channel::<InputDeviceEvent>(512);
-    let (manual_connect_tx, mut manual_connect_rx) = mpsc::channel::<SocketAddr>(16);
 
     if let Some(ipc_path) = vr_ipc_socket {
         vr_hub.spawn_ipc_server(ipc_path, stop_rx.clone());
@@ -413,12 +444,7 @@ pub async fn start_server_runtime(
         disc_tx.clone(),
         stop_rx.clone(),
     );
-    spawn_mdns_discovery(
-        cfg.service_id.clone(),
-        local_port,
-        disc_tx,
-        stop_rx.clone(),
-    );
+    spawn_mdns_discovery(cfg.service_id.clone(), local_port, disc_tx, stop_rx.clone());
 
     // Start USB bulk watcher
     let (usb_tx, mut usb_rx) = mpsc::channel(8);
@@ -426,18 +452,52 @@ pub async fn start_server_runtime(
         spawn_usb_watcher(usb_tx, stop_rx.clone());
     }
 
+    // DP-desktop keeper: KWin remembers the PICO DP output as disabled after a DP-VR lease
+    // (and the HMD usually drops DP before our session ends, so it cannot be restored then).
+    // While no DP-VR session holds it, re-enable it whenever it is connected but undriven,
+    // otherwise the HMD's DP desktop (needed to activate USB mode) never comes up.
+    if cfg.dpvr_mode {
+        let mut keeper_stop = stop_rx.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            loop {
+                tokio::select! {
+                    res = keeper_stop.changed() => {
+                        if res.is_err() || *keeper_stop.borrow() { break; }
+                    }
+                    _ = tick.tick() => {
+                        if crate::session::DPVR_OUTPUT_HELD.load(std::sync::atomic::Ordering::Relaxed)
+                            || !pico_hmd_connector_needs_enable()
+                        {
+                            continue;
+                        }
+                        match tokio::task::spawn_blocking(|| set_pico_hmd_outputs_enabled(true)).await {
+                            Ok(Ok(changed)) if !changed.is_empty() => {
+                                info!(outputs = ?changed, "re-enabled PICO DP output in KDE for DP desktop mode");
+                            }
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => debug!("DP desktop keeper: {e}"),
+                            Err(e) => debug!("DP desktop keeper task failed: {e}"),
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     // Automatically arm Wayland InputCapture edge barriers when PCH is enabled on Wayland
     // so both CLI and GUI users can slide the mouse off any desktop edge directly into the HMD.
-    let auto_pch_handle = if cfg.pch_enabled && std::env::var("WAYLAND_DISPLAY").is_ok() {
-        Some(spawn_wayland_pch_barrier(
-            PchEdge::All,
-            tracking_cmd_tx.clone(),
-            pch_input_tx.clone(),
-            Arc::clone(&status),
-        ))
-    } else {
-        None
-    };
+    let auto_pch_handle =
+        if cfg.pch_enabled && cfg.pch_edge_capture && std::env::var("WAYLAND_DISPLAY").is_ok() {
+            Some(spawn_wayland_pch_barrier(
+                cfg.pch_edge,
+                tracking_cmd_tx.clone(),
+                pch_input_tx.clone(),
+                Arc::clone(&status),
+            ))
+        } else {
+            None
+        };
 
     let handle = RuntimeHandle {
         status: Arc::clone(&status),
@@ -446,9 +506,8 @@ pub async fn start_server_runtime(
         haptic_tx: haptic_tx.clone(),
         tracking_cmd_tx: tracking_cmd_tx.clone(),
         pch_input_tx: pch_input_tx.clone(),
-        manual_connect_tx,
         live_cfg: Arc::clone(&live_cfg),
-        auto_pch_portal: Mutex::new(auto_pch_handle),
+        edge_portal: Mutex::new(auto_pch_handle),
         stop_tx: stop_tx.clone(),
     };
 
@@ -508,7 +567,21 @@ pub async fn start_server_runtime(
                     }
                 }
                 Some((usb_sender, usb_pkt_rx)) = usb_rx.recv() => {
-                    let cur_cfg = live_cfg.read().unwrap().clone();
+                    let mut cur_cfg = live_cfg.read().unwrap().clone();
+                    // Rotate BOTH `service_id` and `device_id` on every new USB session:
+                    // the headset's PICO Connect UI keys its USB PC entry & connection state by
+                    // `device_id`, so reusing an old `device_id` after a USB disconnect or
+                    // `00cb` -> `00c5` switch leaves the headset UI ignoring Connect clicks!
+                    let fresh_uuid = uuid::Uuid::new_v4();
+                    let short = fresh_uuid.simple().to_string();
+                    cur_cfg.service_id = format!("xre_{}", &short[..8]);
+                    cur_cfg.device_id = fresh_uuid.to_string();
+                    info!(
+                        peer = %usb_sender.peer_addr(),
+                        service_id = %cur_cfg.service_id,
+                        device_id = %cur_cfg.device_id,
+                        "starting USB session with fresh service_id & device_id"
+                    );
                     let sess = PeerSession::with_runtime(
                         cur_cfg,
                         usb_sender,
@@ -523,42 +596,6 @@ pub async fn start_server_runtime(
                     .with_virtual_displays(vdisp_mgr.clone());
                     tokio::spawn(async move {
                         sess.run(usb_pkt_rx, true).await;
-                    });
-                }
-                Some(addr) = manual_connect_rx.recv() => {
-                    info!(addr = %addr, "initiating manual TCP connection to PICO HMD");
-                    push_runtime_log(&Some(Arc::clone(&status)), format!("Connecting to HMD {addr}..."));
-                    let c = live_cfg.read().unwrap().clone();
-                    let hub = Arc::clone(&vr_hub);
-                    let st = Arc::clone(&status);
-                    let h_rx = haptic_tx.subscribe();
-                    let t_tx = tracking_cmd_tx.clone();
-                    let t_rx = tracking_cmd_tx.subscribe();
-                    let p_rx = pch_input_tx.subscribe();
-                    let s_rx = stop_rx.clone();
-                    let vd = vdisp_mgr.clone();
-                    tokio::spawn(async move {
-                        match connect_tcp(addr).await {
-                            Ok((sender, rx)) => {
-                                let sess = PeerSession::with_runtime(
-                                    c,
-                                    sender,
-                                    hub,
-                                    Some(st),
-                                    Some(h_rx),
-                                    Some(t_rx),
-                                    Some(s_rx),
-                                )
-                                .with_pch_input(p_rx)
-                                .with_tracking_cmd_tx(t_tx)
-                                .with_virtual_displays(vd);
-                                sess.run(rx, true).await;
-                            }
-                            Err(e) => {
-                                warn!(addr = %addr, "manual connect failed: {e}");
-                                push_runtime_log(&Some(st), format!("Failed connecting to {addr}: {e}"));
-                            }
-                        }
                     });
                 }
                 Some(peer) = disc_rx.recv() => {
