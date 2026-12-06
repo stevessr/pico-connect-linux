@@ -940,7 +940,7 @@ impl FramePacing {
         let elapsed = now.duration_since(start);
         if elapsed >= Self::WINDOW && self.frames > 1 {
             let secs = elapsed.as_secs_f64();
-            info!(
+            debug!(
                 display = %display_id,
                 fps = format!("{:.1}", f64::from(self.frames) / secs),
                 interval_avg_ms = format!("{:.1}", self.interval_sum_ms / f64::from(self.frames - 1)),

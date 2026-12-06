@@ -824,7 +824,7 @@ impl VrTrackingHub {
             }
         }
         if let Some((dt_us, rot, backup, flags)) = log_sample {
-            info!(
+            debug!(
                 dt_us,
                 rot = ?rot,
                 backup = ?backup,
@@ -897,7 +897,7 @@ impl VrTrackingHub {
             }
         }
         if first || changed {
-            info!(
+            debug!(
                 left_pos = ?lp.position,
                 left_rot = ?lp.orientation,
                 right_pos = ?rp.position,
@@ -990,14 +990,14 @@ impl VrTrackingHub {
                 _ => {}
             }
         }
-        info!(left = ?st.left_fov, right = ?st.right_fov, "{}", crate::i18n::tr("HMD FOV updated", "头显 FOV 已更新"));
+        debug!(left = ?st.left_fov, right = ?st.right_fov, "{}", crate::i18n::tr("HMD FOV updated", "头显 FOV 已更新"));
         drop(st);
         self.bridge_notify.notify_one();
     }
 
     pub fn on_ipd_changed(&self, ev: &IpdChangedEvent) {
         self.state.write().unwrap().ipd = ev.ipd;
-        info!(ipd_mm = ev.ipd * 1000.0, "{}", crate::i18n::tr("HMD IPD updated", "头显瞳距 IPD 已更新"));
+        debug!(ipd_mm = ev.ipd * 1000.0, "{}", crate::i18n::tr("HMD IPD updated", "头显瞳距 IPD 已更新"));
         self.bridge_notify.notify_one();
     }
 
@@ -1481,7 +1481,7 @@ pub fn spawn_vr_stereo_streamer(
                                 }
                                 if last_stat_at.elapsed() >= Duration::from_secs(5) {
                                     let avg_kb = stat_bytes_l.checked_div(stat_frames_l).unwrap_or(0) / 1024;
-                                    info!(
+                                    debug!(
                                         direct_nvenc_frames_5s = stat_frames_l,
                                         avg_eye_kb = avg_kb,
                                         res = format_args!("{}x{}", hdr.width, hdr.height),
@@ -1699,7 +1699,7 @@ pub fn spawn_vr_stereo_streamer(
                             pushed_real = true;
                         }
                     if last_stat_at.elapsed() >= Duration::from_secs(5) {
-                        info!(
+                        debug!(
                             shm_frames_5s = stat_shm_frames,
                             hmd_active = snap.hmd.active,
                             hmd_pos = ?snap.hmd.position,

@@ -1124,7 +1124,7 @@ impl PeerSession {
                                 }
                             }
                             if triggered > 0 {
-                                info!(
+                                debug!(
                                     peer = %self.sender.peer_addr(),
                                     streams = triggered,
                                     "{}",
@@ -1142,7 +1142,7 @@ impl PeerSession {
                                     self.vr_abr_cur_per_eye_kbps = next_kbps;
                                     self.vr_hub
                                         .set_stream_encoder(self.vr_abr_codec_id, next_kbps);
-                                    info!(
+                                    debug!(
                                         prev_per_eye_kbps = prev_kbps,
                                         next_per_eye_kbps = next_kbps,
                                         "{}",
@@ -1297,7 +1297,7 @@ impl PeerSession {
                             self.vr_abr_cur_per_eye_kbps = next_kbps;
                             self.vr_hub
                                 .set_stream_encoder(self.vr_abr_codec_id, next_kbps);
-                            info!(
+                            debug!(
                                 prev_per_eye_kbps = prev_kbps,
                                 next_per_eye_kbps = next_kbps,
                                 target_per_eye_kbps = self.vr_abr_target_per_eye_kbps,
@@ -1348,7 +1348,7 @@ impl PeerSession {
                             self.vr_abr_cur_per_eye_kbps = next_kbps;
                             self.vr_hub
                                 .set_stream_encoder(self.vr_abr_codec_id, next_kbps);
-                            info!(
+                            debug!(
                                 prev_per_eye_kbps = prev_kbps,
                                 next_per_eye_kbps = next_kbps,
                                 target_per_eye_kbps = self.vr_abr_target_per_eye_kbps,
@@ -3725,7 +3725,7 @@ impl PeerSession {
                 }
             }
             other => {
-                info!(event_type = %other, len = em.contents.len(), "{}", crate::i18n::tr("unhandled PICOConnect switch event", "未处理的 PICOConnect 开关事件"));
+                debug!(event_type = %other, len = em.contents.len(), "{}", crate::i18n::tr("unhandled PICOConnect switch event", "未处理的 PICOConnect 开关事件"));
             }
         }
         Ok(())
