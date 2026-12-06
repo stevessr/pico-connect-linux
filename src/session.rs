@@ -194,6 +194,9 @@ pub struct ServerConfig {
     /// Target niri output name for native touch input (e.g. `eDP-1`, `DP-1`). When `None` and
     /// touch is enabled, falls back to `PICO_TOUCH_OUTPUT` or the primary display.
     pub touch_output: Option<String>,
+    /// Linux evdev keycode mapped from the controller/HMD Back button (`XRShellInputButtonEvent`
+    /// with `button_id = 10001`) in desktop mode (`Some(1)` = `KEY_ESC` by default, `None` = disabled).
+    pub back_button_key: Option<u16>,
 }
 
 /// Session id of the DP-VR session that owns the PICO DP output (0 = none). KDE must keep the
@@ -312,6 +315,7 @@ impl Default for ServerConfig {
             max_virtual_displays: crate::desktop::virtual_display::DEFAULT_MAX_VIRTUAL_DISPLAYS,
             touch_enabled: None,
             touch_output: None,
+            back_button_key: Some(crate::desktop::input::DEFAULT_BACK_BUTTON_KEYCODE),
         }
     }
 }
@@ -752,6 +756,7 @@ impl PeerSession {
             enabled: cfg.touch_enabled,
             output: cfg.touch_output.clone(),
         });
+        input.set_back_button_key(cfg.back_button_key);
         input.set_layout(&initial_displays);
         let (vdisp_done_tx, vdisp_done_rx) = mpsc::unbounded_channel();
         Self {
@@ -3032,6 +3037,9 @@ impl PeerSession {
                         // HMD PSSDisplayRepository `inDisplayRegion false`: cursor left all PC display windows.
                         self.pch_left_pc_window = true;
                     }
+                    if !self.pch_requested_by_pc {
+                        self.input.handle_xr_shell_input_button(&ev);
+                    }
                 }
             }
             event_types::CLIPBOARD_UPDATE => {
@@ -4187,6 +4195,11 @@ impl PeerSession {
                 ((req_h * downscale).round().clamp(240.0, max_dim) as u32) & !1,
             )
         };
+        let width = align_desktop_stream_width(
+            width,
+            self.desktop_video_codec(),
+            self.cfg.encoder_backend,
+        );
         let refresh = display.map_or(0, |d| d.refresh_rate_khz);
         let fps_limit = crate::refresh_rate::effective_desktop_fps_limit(
             self.cfg.desktop_fps,
@@ -5422,6 +5435,19 @@ mod foveated_warp_tests {
     }
 }
 
+/// Align desktop stream width down to a multiple of 32 for NVENC HEVC so
+/// hardware CTU padding (`coded_width > width`, e.g. 1200 -> 1216 on portrait
+/// displays) does not introduce extra width on clients that ignore crop rects.
+fn align_desktop_stream_width(width: u32, codec: VideoCodecType, backend: EncoderBackend) -> u32 {
+    if codec == VideoCodecType::KH265
+        && crate::media::encoder::effective_backend(backend) == EncoderBackend::Nvenc
+    {
+        (width & !31).max(320)
+    } else {
+        width
+    }
+}
+
 // Physical output refresh, not the headset's request, sets the cadence.
 // A host ceiling allows trading smoothness for encoder/network headroom.
 fn desktop_stream_fps(refresh_mhz: i32, request: i32, limit: u32) -> u32 {
@@ -5471,5 +5497,29 @@ mod refresh_cap_tests {
         let rates: Vec<i32> = out.iter().map(|d| d.refresh_rate_khz).collect();
         assert_eq!(rates, [90_000, 60_000, 90_000]);
         assert_eq!(out[0].display_id, "1");
+    }
+
+    #[test]
+    fn nvenc_hevc_aligns_portrait_width_to_32() {
+        assert_eq!(
+            align_desktop_stream_width(1200, VideoCodecType::KH265, EncoderBackend::Nvenc),
+            1184
+        );
+        assert_eq!(
+            align_desktop_stream_width(1080, VideoCodecType::KH265, EncoderBackend::Nvenc),
+            1056
+        );
+        assert_eq!(
+            align_desktop_stream_width(1920, VideoCodecType::KH265, EncoderBackend::Nvenc),
+            1920
+        );
+        assert_eq!(
+            align_desktop_stream_width(1200, VideoCodecType::KH264, EncoderBackend::Nvenc),
+            1200
+        );
+        assert_eq!(
+            align_desktop_stream_width(1200, VideoCodecType::KH265, EncoderBackend::Vaapi),
+            1200
+        );
     }
 }

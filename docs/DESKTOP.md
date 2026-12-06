@@ -44,5 +44,8 @@ speakers / microphone.
 - Use `--touch` (or `--touch-output <OUTPUT>` / `PICO_TOUCH_OUTPUT=<OUTPUT>`) to pass single-contact native touch
   instead of mouse clicks/drags on niri (defaults to the primary display if no output is specified; use `--no-touch`
   to force mouse mode). Map `PICO Connect Touchscreen` to the same output in niri's `input.touch.map-to-output`.
+- Use `--back-button-key <KEY>` to map the controller Back button (`XRShellInputButtonEvent` `button_id = 10001`)
+  in desktop mode (defaults to `esc`; accepts key names like `esc`, `backspace`, `back`, `enter`, `f1`-`f12`,
+  numeric Linux evdev keycodes `1..=248`, or `none` to disable).
 - In `Auto` capture mode niri outputs are captured with `wf-recorder` (GPU encoding where possible), falling back
   to PipeWire. If `/tmp` is not a tmpfs, install `bubblewrap` so the recorder's buffers don't stall the compositor.

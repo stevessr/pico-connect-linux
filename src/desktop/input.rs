@@ -20,7 +20,7 @@ use crate::proto::ps_rpc::{
     ControllerButtonEvent, SideType,
     pico_connect::{
         DisplayInfo, InputDeviceEvent, InputDeviceType, MotionEvent, MultiMotionActionMasked,
-        MultiMotionEvent, MultipleTouchEvent, TouchEventType,
+        MultiMotionEvent, MultipleTouchEvent, TouchEventType, XrShellInputButtonEvent,
     },
 };
 
@@ -614,6 +614,135 @@ impl JoystickScroller {
     }
 }
 
+/// Default Linux evdev keycode for the controller/HMD Back button (`KEY_ESC`).
+pub const DEFAULT_BACK_BUTTON_KEYCODE: u16 = 1;
+
+/// `XRShellInputButtonEvent.button_id` for the controller/HMD Back button
+/// (`ButtonController::getName()` in `libxrshell.so`: 10000=confirm, 10001=back,
+/// 10002=menu, 10003=joystick, 10004=trigger, 10005=grip).
+pub const XR_SHELL_BUTTON_BACK: i32 = 10001;
+
+/// Parse a user-supplied key name or Linux evdev keycode for the controller Back button mapping.
+///
+/// Accepts `"esc"`/`"escape"` (default), `"none"`/`"off"`/`"disabled"` to disable, common key
+/// names (with or without a `KEY_` prefix, case-insensitive), or a numeric evdev keycode
+/// (`1..=248`).
+pub fn parse_back_button_key(raw: &str) -> Result<Option<u16>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("key name cannot be empty (use 'esc' or 'none')".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let norm = lower.strip_prefix("key_").unwrap_or(lower.as_str());
+    match norm {
+        "none" | "off" | "disable" | "disabled" => return Ok(None),
+        "esc" | "escape" => return Ok(Some(1)),
+        "backspace" => return Ok(Some(14)),
+        "tab" => return Ok(Some(15)),
+        "enter" | "return" => return Ok(Some(28)),
+        "space" => return Ok(Some(57)),
+        "capslock" => return Ok(Some(58)),
+        "back" | "browser_back" => return Ok(Some(158)),
+        "forward" => return Ok(Some(159)),
+        "home" => return Ok(Some(102)),
+        "end" => return Ok(Some(107)),
+        "pageup" | "pgup" => return Ok(Some(104)),
+        "pagedown" | "pgdn" => return Ok(Some(109)),
+        "insert" | "ins" => return Ok(Some(110)),
+        "delete" | "del" => return Ok(Some(111)),
+        "left" => return Ok(Some(105)),
+        "right" => return Ok(Some(106)),
+        "up" => return Ok(Some(103)),
+        "down" => return Ok(Some(108)),
+        "leftctrl" | "lctrl" | "ctrl" => return Ok(Some(29)),
+        "rightctrl" | "rctrl" => return Ok(Some(97)),
+        "leftshift" | "lshift" | "shift" => return Ok(Some(42)),
+        "rightshift" | "rshift" => return Ok(Some(54)),
+        "leftalt" | "lalt" | "alt" => return Ok(Some(56)),
+        "rightalt" | "ralt" => return Ok(Some(100)),
+        "leftmeta" | "lmeta" | "meta" | "super" | "win" => return Ok(Some(125)),
+        "rightmeta" | "rmeta" => return Ok(Some(126)),
+        "minus" | "-" => return Ok(Some(12)),
+        "equal" | "=" => return Ok(Some(13)),
+        "leftbrace" | "[" => return Ok(Some(26)),
+        "rightbrace" | "]" => return Ok(Some(27)),
+        "semicolon" | ";" => return Ok(Some(39)),
+        "apostrophe" | "'" => return Ok(Some(40)),
+        "grave" | "`" => return Ok(Some(41)),
+        "backslash" | "\\" => return Ok(Some(43)),
+        "comma" | "," => return Ok(Some(51)),
+        "dot" | "." => return Ok(Some(52)),
+        "slash" | "/" => return Ok(Some(53)),
+        "pause" => return Ok(Some(119)),
+        "sysrq" | "printscreen" => return Ok(Some(99)),
+        "scrolllock" => return Ok(Some(70)),
+        "f1" => return Ok(Some(59)),
+        "f2" => return Ok(Some(60)),
+        "f3" => return Ok(Some(61)),
+        "f4" => return Ok(Some(62)),
+        "f5" => return Ok(Some(63)),
+        "f6" => return Ok(Some(64)),
+        "f7" => return Ok(Some(65)),
+        "f8" => return Ok(Some(66)),
+        "f9" => return Ok(Some(67)),
+        "f10" => return Ok(Some(68)),
+        "f11" => return Ok(Some(87)),
+        "f12" => return Ok(Some(88)),
+        "a" => return Ok(Some(30)),
+        "b" => return Ok(Some(48)),
+        "c" => return Ok(Some(46)),
+        "d" => return Ok(Some(32)),
+        "e" => return Ok(Some(18)),
+        "f" => return Ok(Some(33)),
+        "g" => return Ok(Some(34)),
+        "h" => return Ok(Some(35)),
+        "i" => return Ok(Some(23)),
+        "j" => return Ok(Some(36)),
+        "k" => return Ok(Some(37)),
+        "l" => return Ok(Some(38)),
+        "m" => return Ok(Some(50)),
+        "n" => return Ok(Some(49)),
+        "o" => return Ok(Some(24)),
+        "p" => return Ok(Some(25)),
+        "q" => return Ok(Some(16)),
+        "r" => return Ok(Some(19)),
+        "s" => return Ok(Some(31)),
+        "t" => return Ok(Some(20)),
+        "u" => return Ok(Some(22)),
+        "v" => return Ok(Some(47)),
+        "w" => return Ok(Some(17)),
+        "x" => return Ok(Some(45)),
+        "y" => return Ok(Some(21)),
+        "z" => return Ok(Some(44)),
+        // Note: numeric "0".."9" are handled as evdev keycodes below if someone passes raw
+        // evdev numbers, so only "KEY_0".."KEY_9" map to digit keys here.
+        _ => {}
+    }
+    if let Some(digit) = lower.strip_prefix("key_") {
+        match digit {
+            "0" => return Ok(Some(11)),
+            "1" => return Ok(Some(2)),
+            "2" => return Ok(Some(3)),
+            "3" => return Ok(Some(4)),
+            "4" => return Ok(Some(5)),
+            "5" => return Ok(Some(6)),
+            "6" => return Ok(Some(7)),
+            "7" => return Ok(Some(8)),
+            "8" => return Ok(Some(9)),
+            "9" => return Ok(Some(10)),
+            _ => {}
+        }
+    }
+    if let Ok(code) = trimmed.parse::<u16>()
+        && (1..=248).contains(&code)
+    {
+        return Ok(Some(code));
+    }
+    Err(format!(
+        "unsupported back-button key '{trimmed}' (expected e.g. esc, backspace, back, enter, space, tab, f1-f12, a-z, KEY_0-KEY_9, evdev keycode 1..=248, or none)"
+    ))
+}
+
 /// Configuration for native single-contact touch input on compositor-native backends (niri).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TouchConfig {
@@ -690,6 +819,8 @@ pub struct VirtualInputDevice {
     /// Press-and-hold gesture recogniser for the headset pointer (`None` = no press).
     press: Option<(Press, Instant, f32, f32)>,
     long_press_min: Duration,
+    back_button_key: Option<u16>,
+    back_button_down: bool,
     /// Coalesce all events of one input report into a single uinput write.
     /// A click otherwise costs one write for the button, one per axis and one
     /// for SYN_REPORT, adding avoidable syscall latency to the control path.
@@ -770,7 +901,20 @@ impl VirtualInputDevice {
                 std::env::var("PICO_LONG_PRESS_MS").ok().as_deref(),
                 LONG_PRESS_MIN,
             ),
+            back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
+            back_button_down: false,
         }
+    }
+
+    pub fn set_back_button_key(&mut self, key: Option<u16>) {
+        if self.back_button_down && self.back_button_key != key {
+            if let Some(old_code) = self.back_button_key {
+                self.emit(EV_KEY, old_code, 0);
+                self.sync();
+            }
+            self.back_button_down = false;
+        }
+        self.back_button_key = key;
     }
 
     pub fn set_layout(&mut self, displays: &[DisplayInfo]) {
@@ -1022,6 +1166,34 @@ impl VirtualInputDevice {
         for code in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
             self.emit(EV_KEY, code, 0);
         }
+        if self.back_button_down {
+            if let Some(code) = self.back_button_key {
+                self.emit(EV_KEY, code, 0);
+            }
+            self.back_button_down = false;
+        }
+        self.sync();
+    }
+
+    pub fn handle_xr_shell_input_button(&mut self, ev: &XrShellInputButtonEvent) {
+        if ev.source_type == 99 || ev.button_id != XR_SHELL_BUTTON_BACK {
+            return;
+        }
+        let Some(code) = self.back_button_key else {
+            return;
+        };
+        if ev.active == self.back_button_down {
+            return;
+        }
+        self.back_button_down = ev.active;
+        debug!(
+            source_type = ev.source_type,
+            button_id = ev.button_id,
+            active = ev.active,
+            evdev_keycode = code,
+            "controller back button -> evdev key"
+        );
+        self.emit(EV_KEY, code, if ev.active { 1 } else { 0 });
         self.sync();
     }
 
@@ -1929,6 +2101,8 @@ fn input_device_wheel_keycode_101_does_not_click_left_button() {
         touch_target: None,
         press: None,
         long_press_min: LONG_PRESS_MIN,
+        back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
+        back_button_down: false,
         pending: Vec::new(),
     };
     let ev = InputDeviceEvent {
@@ -1986,6 +2160,8 @@ fn emulate_events(events: &[InputDeviceEvent]) -> Vec<Vec<(u16, u16, i32)>> {
         touch_target: None,
         press: None,
         long_press_min: LONG_PRESS_MIN,
+        back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
+        back_button_down: false,
         pending: Vec::new(),
     };
     for ev in events {
@@ -2165,6 +2341,8 @@ fn emulate_taps(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, i32)>> {
         touch_target: None,
         press: None,
         long_press_min: LONG_PRESS_MIN,
+        back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
+        back_button_down: false,
         pending: Vec::new(),
     };
     dev.set_layout(&[DisplayInfo {
@@ -2304,6 +2482,8 @@ fn kde_uinput_path_carries_pointer_and_keyboard_together() {
         touch_target: None,
         press: None,
         long_press_min: LONG_PRESS_MIN,
+        back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
+        back_button_down: false,
         pending: Vec::new(),
     };
     dev.set_layout(&[DisplayInfo {
@@ -2461,6 +2641,8 @@ fn kde_virtual_display_and_unmapped_uinput_aim_succeed() {
         touch_target: None,
         press: None,
         long_press_min: LONG_PRESS_MIN,
+        back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
+        back_button_down: false,
         pending: Vec::new(),
     };
     assert!(uinput_dev.aim("", 0.5, 0.5));
@@ -2563,6 +2745,8 @@ fn niri_test_device() -> (
         touch_target: None,
         press: None,
         long_press_min: LONG_PRESS_MIN,
+        back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
+        back_button_down: false,
         pending: Vec::new(),
     };
     (dev, ops)
@@ -2879,4 +3063,100 @@ fn touch_config_resolution_and_overrides() {
     };
     assert!(!cli_off.should_enable(Some("DP-1")));
     assert_eq!(cli_off.resolve_output(Some("DP-1"), &displays), None);
+}
+
+#[test]
+fn parse_back_button_key_supports_names_codes_and_disable() {
+    assert_eq!(parse_back_button_key("esc"), Ok(Some(1)));
+    assert_eq!(parse_back_button_key("Escape"), Ok(Some(1)));
+    assert_eq!(parse_back_button_key("KEY_ESC"), Ok(Some(1)));
+    assert_eq!(parse_back_button_key("back"), Ok(Some(158)));
+    assert_eq!(parse_back_button_key("KEY_BACK"), Ok(Some(158)));
+    assert_eq!(parse_back_button_key("backspace"), Ok(Some(14)));
+    assert_eq!(parse_back_button_key("f12"), Ok(Some(88)));
+    assert_eq!(parse_back_button_key("KEY_0"), Ok(Some(11)));
+    assert_eq!(parse_back_button_key("158"), Ok(Some(158)));
+    assert_eq!(parse_back_button_key("none"), Ok(None));
+    assert_eq!(parse_back_button_key("off"), Ok(None));
+    assert!(parse_back_button_key("").is_err());
+    assert!(parse_back_button_key("0").is_err());
+    assert!(parse_back_button_key("249").is_err());
+    assert!(parse_back_button_key("unknown_key").is_err());
+}
+
+#[test]
+fn xr_shell_back_button_tracks_press_release_and_ignores_other_buttons() {
+    let mut dev = VirtualInputDevice {
+        file: None,
+        pointer: Box::new(UinputPointer::default()),
+        outputs: HashMap::new(),
+        rects: HashMap::new(),
+        bounds: None,
+        passive_hover: false,
+        last_aim: None,
+        joystick: JoystickScroller::from_env(),
+        last_scroll_log: None,
+        touch_config: TouchConfig::default(),
+        touch: None,
+        touch_target: None,
+        press: None,
+        long_press_min: LONG_PRESS_MIN,
+        back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
+        back_button_down: false,
+        pending: Vec::new(),
+    };
+
+    // Synthetic inDisplayRegion event (source_type = 99) or other button_ids are ignored.
+    dev.handle_xr_shell_input_button(&XrShellInputButtonEvent {
+        timestamp_ms: 1,
+        source_type: 99,
+        button_id: XR_SHELL_BUTTON_BACK,
+        active: true,
+    });
+    assert!(!dev.back_button_down);
+
+    dev.handle_xr_shell_input_button(&XrShellInputButtonEvent {
+        timestamp_ms: 2,
+        source_type: 4,
+        button_id: 10004,
+        active: true,
+    });
+    assert!(!dev.back_button_down);
+
+    // Controller back button press/release updates state; release_buttons resets held state.
+    dev.handle_xr_shell_input_button(&XrShellInputButtonEvent {
+        timestamp_ms: 3,
+        source_type: 4,
+        button_id: XR_SHELL_BUTTON_BACK,
+        active: true,
+    });
+    assert!(dev.back_button_down);
+
+    dev.handle_xr_shell_input_button(&XrShellInputButtonEvent {
+        timestamp_ms: 4,
+        source_type: 4,
+        button_id: XR_SHELL_BUTTON_BACK,
+        active: false,
+    });
+    assert!(!dev.back_button_down);
+
+    dev.handle_xr_shell_input_button(&XrShellInputButtonEvent {
+        timestamp_ms: 5,
+        source_type: 2,
+        button_id: XR_SHELL_BUTTON_BACK,
+        active: true,
+    });
+    assert!(dev.back_button_down);
+    dev.release_buttons();
+    assert!(!dev.back_button_down);
+
+    // Disabled mapping does not latch back_button_down.
+    dev.set_back_button_key(None);
+    dev.handle_xr_shell_input_button(&XrShellInputButtonEvent {
+        timestamp_ms: 6,
+        source_type: 4,
+        button_id: XR_SHELL_BUTTON_BACK,
+        active: true,
+    });
+    assert!(!dev.back_button_down);
 }

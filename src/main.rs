@@ -8,6 +8,7 @@ use clap_complete_nushell::Nushell;
 use tracing::info;
 use uuid::Uuid;
 
+use pico_connect_linux::desktop::input::parse_back_button_key;
 use pico_connect_linux::desktop::virtual_display::{
     DEFAULT_MAX_VIRTUAL_DISPLAYS, VirtualDisplayManager,
 };
@@ -23,6 +24,13 @@ use pico_connect_linux::vr::steamvr_install::{
     HandGestures, inspect_steamvr_status, install_and_register_steamvr, unregister_steamvr,
     write_driver_full_config,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BackButtonKeyArg(Option<u16>);
+
+fn parse_back_button_key_arg(raw: &str) -> Result<BackButtonKeyArg, String> {
+    parse_back_button_key(raw).map(BackButtonKeyArg)
+}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CodecArg {
@@ -211,6 +219,10 @@ struct Args {
     /// Target niri output name for native touch input (implies --touch, e.g. eDP-1, DP-1; defaults to primary display)
     #[arg(long, value_name = "OUTPUT", conflicts_with = "no_touch")]
     touch_output: Option<String>,
+
+    /// Key mapped from the controller Back button in desktop mode (e.g. esc, backspace, back, enter, none, or evdev keycode 1..=248)
+    #[arg(long, value_name = "KEY", default_value = "esc", value_parser = parse_back_button_key_arg)]
+    back_button_key: BackButtonKeyArg,
 
     /// VR frame source (auto = SteamVR Direct-Mode / Vulkan SHM with 6DoF test scene fallback)
     #[arg(long, value_enum, default_value_t = VrSourceArg::Auto)]
@@ -416,6 +428,7 @@ const ZH_CN_ARG_HELP: &[(&str, &str)] = &[
     ("touch", "在 niri 下启用原生单指触摸输入替代鼠标指针"),
     ("no_touch", "在 niri 下禁用原生触摸输入并改用鼠标指针（覆盖 PICO_TOUCH_OUTPUT）"),
     ("touch_output", "指定 niri 下原生触摸输入的目标显示器输出名称（自动启用 --touch，例如 eDP-1、DP-1；默认为主显示器）"),
+    ("back_button_key", "桌面模式下手柄返回键映射的按键（如 esc、backspace、back、enter、none 或 evdev 键码 1..=248，默认为 esc）"),
     ("vr_source", "VR 画面源（auto = SteamVR 直连模式 / Vulkan 共享内存，失败时回退至 6DoF 测试场景）"),
     ("no_face_tracking", "禁用 PICO 面部追踪"),
     ("face_mode", "PICO 面部追踪模式（1=Face52, 2=混合面部+唇部+眼动, 4=面部+唇部, 8=仅唇部）"),
@@ -744,6 +757,7 @@ async fn main() -> anyhow::Result<()> {
         } else {
             args.touch_output
         },
+        back_button_key: args.back_button_key.0,
         osc_target: args.osc_target,
     };
 
@@ -912,6 +926,23 @@ mod tests {
                 "DP-1"
             ])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn cli_back_button_key_defaults_to_esc_and_accepts_overrides() {
+        let def = Args::try_parse_from(["pico-connect-linux"]).unwrap();
+        assert_eq!(def.back_button_key.0, Some(1));
+
+        let off = Args::try_parse_from(["pico-connect-linux", "--back-button-key", "none"]).unwrap();
+        assert_eq!(off.back_button_key.0, None);
+
+        let back = Args::try_parse_from(["pico-connect-linux", "--back-button-key", "KEY_BACK"])
+            .unwrap();
+        assert_eq!(back.back_button_key.0, Some(158));
+
+        assert!(
+            Args::try_parse_from(["pico-connect-linux", "--back-button-key", "not_a_key"]).is_err()
         );
     }
 
