@@ -153,10 +153,15 @@ impl VirtualDisplayManager {
         Self::default()
     }
 
-    /// Whether virtual display creation on the current desktop bypasses the Wayland ScreenCast
-    /// portal dialog (true on niri, which manages `Virtual-*` DRM outputs directly).
-    pub fn uses_headless_on_current_desktop() -> bool {
-        super::niri::active()
+    /// Whether virtual display creation on the current desktop may show a desktop dialog
+    /// (ScreenCast portal on KDE/GNOME, or `pkexec modprobe vkms` on niri when `vkms` is not yet loaded).
+    pub fn needs_dialog_for_virtual() -> bool {
+        if !super::niri::active() {
+            return true;
+        }
+        !std::path::Path::new("/sys/module/vkms").exists()
+            && unsafe { libc::geteuid() } != 0
+            && super::niri::find_available_virtual_output(&[]).is_none()
     }
 
     /// Create a virtual monitor.

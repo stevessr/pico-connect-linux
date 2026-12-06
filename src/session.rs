@@ -625,6 +625,13 @@ struct ActiveStreamGroup {
     channels: Vec<u8>,
 }
 
+struct AddVirtualDisplayDone {
+    request_id: String,
+    reply_req_id: Option<u32>,
+    channel: u8,
+    res: Result<(DisplayInfo, Option<u32>), String>,
+}
+
 /// Manages a single connected PICO XR headset over TCP or USB.
 pub struct PeerSession {
     session_id: u64,
@@ -633,6 +640,8 @@ pub struct PeerSession {
     vr_hub: Arc<VrTrackingHub>,
     status: Option<Arc<RwLock<RuntimeState>>>,
     vdisp_mgr: VirtualDisplayManager,
+    vdisp_done_tx: mpsc::UnboundedSender<AddVirtualDisplayDone>,
+    vdisp_done_rx: Option<mpsc::UnboundedReceiver<AddVirtualDisplayDone>>,
     haptic_rx: Option<broadcast::Receiver<ControllerVibrationEvent>>,
     tracking_cmd_rx: Option<broadcast::Receiver<TrackingControlCmd>>,
     tracking_cmd_tx: Option<broadcast::Sender<TrackingControlCmd>>,
@@ -730,6 +739,7 @@ impl PeerSession {
             .unwrap_or_default();
         let mut input = VirtualInputDevice::try_open();
         input.set_layout(&initial_displays);
+        let (vdisp_done_tx, vdisp_done_rx) = mpsc::unbounded_channel();
         Self {
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             cfg,
@@ -737,6 +747,8 @@ impl PeerSession {
             vr_hub,
             status,
             vdisp_mgr: VirtualDisplayManager::new(),
+            vdisp_done_tx,
+            vdisp_done_rx: Some(vdisp_done_rx),
             haptic_rx,
             tracking_cmd_rx,
             tracking_cmd_tx: None,
@@ -881,6 +893,65 @@ impl PeerSession {
         }
     }
 
+    async fn finish_add_virtual_display(&mut self, done: AddVirtualDisplayDone) -> anyhow::Result<()> {
+        let resp = match done.res {
+            Ok((vdisp, _node_id)) => {
+                let (w, h) = vdisp
+                    .current_resolution
+                    .as_ref()
+                    .map(|r| (r.width, r.height))
+                    .unwrap_or((1920.0, 1080.0));
+                let map_ev = PchWindowMapEvent {
+                    container_id: vdisp.display_id.clone(),
+                    display_id: vdisp.display_id.clone(),
+                    delete: false,
+                    desktop_origin_x: vdisp.origin_x,
+                    desktop_origin_y: vdisp.origin_y,
+                    desktop_width: w,
+                    desktop_height: h,
+                };
+                self.displays.push(vdisp.clone());
+                self.sync_displays_to_runtime();
+                push_runtime_log(
+                    &self.status,
+                    format!("Created virtual display: {}", vdisp.display_name),
+                );
+                if !self.is_legacy_10_6_6() {
+                    let _ = self
+                        .send_switch_notify(event_types::PCH_WINDOW_MAP, &map_ev)
+                        .await;
+                }
+                AddVirtualDisplayResponse {
+                    request_id: done.request_id,
+                    result: ok_result(),
+                    display_info: Some(vdisp),
+                }
+            }
+            Err(e) => {
+                warn!("AddVirtualDisplayRequest rejected or failed: {e}");
+                push_runtime_log(
+                    &self.status,
+                    format!("Virtual display creation cancelled/failed: {e}"),
+                );
+                AddVirtualDisplayResponse {
+                    request_id: done.request_id,
+                    result: err_result(
+                        -1,
+                        format!("Virtual display creation cancelled/failed: {e}"),
+                    ),
+                    display_info: None,
+                }
+            }
+        };
+        self.reply_event(
+            done.reply_req_id,
+            done.channel,
+            event_types::ADD_VIRTUAL_DISPLAY_RESP,
+            &resp,
+        )
+        .await
+    }
+
     fn update_connected_status(&self) {
         if !self.app_connected {
             return;
@@ -988,6 +1059,7 @@ impl PeerSession {
 
         let mut haptic_rx = self.haptic_rx.take();
         let mut tracking_cmd_rx = self.tracking_cmd_rx.take();
+        let mut vdisp_done_rx = self.vdisp_done_rx.take();
         let mut pch_input_rx = self.pch_input_rx.take();
         let mut stop_rx = self.stop_rx.take();
         let mut transport_resync_rx = self.sender.subscribe_resync();
@@ -1133,6 +1205,22 @@ impl PeerSession {
                         Err(broadcast::error::RecvError::Closed) => {
                             tracking_cmd_rx = None;
                         }
+                    }
+                }
+                done = async {
+                    if let Some(rx) = vdisp_done_rx.as_mut() {
+                        rx.recv().await
+                    } else {
+                        std::future::pending::<Option<AddVirtualDisplayDone>>().await
+                    }
+                } => {
+                    match done {
+                        Some(d) => {
+                            if let Err(e) = self.finish_add_virtual_display(d).await {
+                                warn!("AddVirtualDisplayResponse send failed: {e}");
+                            }
+                        }
+                        None => vdisp_done_rx = None,
                     }
                 }
                 _ = usb_retry_tick.tick(), if initiate_handshake && !self.peer_connected && self.sender.is_usb() => {
@@ -2614,70 +2702,32 @@ impl PeerSession {
             event_types::ADD_VIRTUAL_DISPLAY_REQ => {
                 let req = AddVirtualDisplayRequest::decode(em.contents.as_slice())?;
                 let fps = req.frame_rate.max(60) as u32;
-                // Opening a KDE ScreenCast portal dialog requires desktop pointer interaction:
-                // unconditionally release PCH capture first and suppress re-capture until closed.
-                let _portal_guard = if !crate::desktop::virtual_display::VirtualDisplayManager::uses_headless_on_current_desktop() {
+                let needs_dialog =
+                    crate::desktop::virtual_display::VirtualDisplayManager::needs_dialog_for_virtual();
+                if needs_dialog {
                     self.force_release_pch_to_pc().await;
-                    Some(PortalDialogGuard::new(self.status.clone()))
-                } else {
-                    None
-                };
-                let resp = match self.vdisp_mgr.create_virtual_display(1920, 1080, fps).await {
-                    Ok((vdisp, _node_id)) => {
-                        let (w, h) = vdisp
-                            .current_resolution
-                            .as_ref()
-                            .map(|r| (r.width, r.height))
-                            .unwrap_or((1920.0, 1080.0));
-                        let map_ev = PchWindowMapEvent {
-                            container_id: vdisp.display_id.clone(),
-                            display_id: vdisp.display_id.clone(),
-                            delete: false,
-                            desktop_origin_x: vdisp.origin_x,
-                            desktop_origin_y: vdisp.origin_y,
-                            desktop_width: w,
-                            desktop_height: h,
-                        };
-                        self.displays.push(vdisp.clone());
-                        self.sync_displays_to_runtime();
-                        push_runtime_log(
-                            &self.status,
-                            format!("Created virtual display: {}", vdisp.display_name),
-                        );
-                        if !self.is_legacy_10_6_6() {
-                            let _ = self
-                                .send_switch_notify(event_types::PCH_WINDOW_MAP, &map_ev)
-                                .await;
-                        }
-                        AddVirtualDisplayResponse {
-                            request_id: req.request_id,
-                            result: ok_result(),
-                            display_info: Some(vdisp),
-                        }
-                    }
-                    Err(e) => {
-                        warn!("AddVirtualDisplayRequest rejected or failed: {e}");
-                        push_runtime_log(
-                            &self.status,
-                            format!("Virtual display creation cancelled/failed: {e}"),
-                        );
-                        AddVirtualDisplayResponse {
-                            request_id: req.request_id,
-                            result: err_result(
-                                -1,
-                                format!("Virtual display creation cancelled or failed: {e}"),
-                            ),
-                            display_info: None,
-                        }
-                    }
-                };
-                self.reply_event(
-                    reply_req_id,
-                    channel,
-                    event_types::ADD_VIRTUAL_DISPLAY_RESP,
-                    &resp,
-                )
-                .await?;
+                }
+                let status = self.status.clone();
+                let vdisp_mgr = self.vdisp_mgr.clone();
+                let done_tx = self.vdisp_done_tx.clone();
+                let request_id = req.request_id;
+                tokio::spawn(async move {
+                    let _portal_guard = if needs_dialog {
+                        Some(PortalDialogGuard::new(status))
+                    } else {
+                        None
+                    };
+                    let res = vdisp_mgr
+                        .create_virtual_display(1920, 1080, fps)
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = done_tx.send(AddVirtualDisplayDone {
+                        request_id,
+                        reply_req_id,
+                        channel,
+                        res,
+                    });
+                });
             }
             event_types::CLOSE_DISPLAY_REQ => {
                 let req = CloseDisplayRequest::decode(em.contents.as_slice())?;
@@ -3459,7 +3509,7 @@ impl PeerSession {
                                 let remote_ch = cc.channel as u8;
                                 let desc = String::from_utf8_lossy(&vs.description);
                                 let sid = String::from_utf8_lossy(&vs.stream_id);
-                                info!(
+                                tracing::debug!(
                                     stream_id = %sid,
                                     desc = %desc,
                                     remote_ch,
@@ -3486,7 +3536,7 @@ impl PeerSession {
                         for aus in &sp.audio_streams {
                             if let Some(cc) = &aus.connection_config {
                                 let remote_ch = cc.channel as u8;
-                                info!(
+                                tracing::debug!(
                                     stream_id = %String::from_utf8_lossy(&aus.stream_id),
                                     remote_ch,
                                     dir = cc.direction,
@@ -3509,7 +3559,7 @@ impl PeerSession {
                         for es in &sp.event_streams {
                             if let Some(cc) = &es.connection_config {
                                 let remote_ch = cc.channel as u8;
-                                info!(
+                                tracing::debug!(
                                     stream_id = %String::from_utf8_lossy(&es.stream_id),
                                     remote_ch,
                                     dir = cc.direction,

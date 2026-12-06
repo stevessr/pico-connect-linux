@@ -143,7 +143,12 @@ pub fn spawn_wayland_pch_barrier(
                 )
                 .await
                 {
-                    warn!("Wayland InputCapture PCH stopped: {e:#}");
+                    let msg = format!("{e:#}");
+                    if msg.contains("CreateSession failed") || super::niri::active() {
+                        info!("Wayland InputCapture PCH unavailable: {msg}");
+                    } else {
+                        warn!("Wayland InputCapture PCH stopped: {msg}");
+                    }
                     set_portal_status(&status, format!("Inactive: {e}"));
                     push_runtime_log(
                         &Some(Arc::clone(&status)),

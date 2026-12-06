@@ -271,8 +271,22 @@ pub fn spawn_stderr_drain(stderr: tokio::process::ChildStderr, label: &'static s
     tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            if !line.trim().is_empty() {
-                warn!(source = label, "subprocess stderr: {line}");
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            let is_err = (lower.contains("error")
+                || lower.contains("failed")
+                || lower.contains("fatal")
+                || lower.contains("cannot ")
+                || lower.contains("unable to")
+                || lower.contains("invalid "))
+                && !lower.contains("changing video frame properties on the fly");
+            if is_err {
+                warn!(source = label, "subprocess stderr: {trimmed}");
+            } else {
+                tracing::debug!(source = label, "subprocess stderr: {trimmed}");
             }
         }
     });

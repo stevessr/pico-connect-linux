@@ -251,11 +251,12 @@ impl Layout {
         let mut changes = Vec::new();
         for d in displays {
             let name = d.display_name.as_str();
-            let l = self
-                .outputs
-                .get(name)
-                .and_then(|o| o.logical.as_ref())
-                .with_context(|| format!("inactive or unknown niri output: {name}"))?;
+            let Some(l) = self.outputs.get(name).and_then(|o| o.logical.as_ref()) else {
+                if d.display_type == DisplayType::KDisplayTypePicoVirtual as i32 {
+                    continue;
+                }
+                anyhow::bail!("inactive or unknown niri output: {name}");
+            };
             let position = |origin: f32, axis: &Axis, anchor: f64| -> Result<i32> {
                 let v = axis.map(f64::from(origin) + anchor, true).round();
                 ensure!(
@@ -359,12 +360,18 @@ pub(super) fn set_virtual_output_enabled(
         if let Ok(mo) = mode_out
             && !mo.status.success()
         {
-            tracing::warn!(
-                output = name,
-                mode = %mode,
-                "niri custom-mode failed: {}",
-                String::from_utf8_lossy(&mo.stderr)
-            );
+            let fallback_mode = format!("{width}x{height}");
+            let fb_out = Command::new("niri")
+                .args(["msg", "output", name, "mode", &fallback_mode])
+                .output();
+            if !matches!(fb_out, Ok(ref o) if o.status.success()) {
+                tracing::warn!(
+                    output = name,
+                    mode = %mode,
+                    "niri custom-mode failed: {}",
+                    String::from_utf8_lossy(&mo.stderr)
+                );
+            }
         }
     }
     if enable && let Some((x, y)) = pos {
