@@ -269,3 +269,85 @@ fn live_niri_pointer() {
         );
     }
 }
+
+#[tokio::test]
+#[ignore = "requires an active niri session with labwc and wf-recorder"]
+async fn live_niri_virtual_display_stream_and_input() {
+    use pico_connect_linux::{
+        desktop::{capture::spawn_desktop_video_streamer, input::VirtualInputDevice},
+        media::dynamic_packet::VideoPacketFormat,
+        media::encoder::{CaptureSource, EncoderBackend, VideoEncoderConfig},
+        proto::ps_rpc::{package_config::PackageType, pico_connect::DisplayType},
+        transport::tcp::PeerSender,
+    };
+    use std::{
+        sync::{Arc, atomic::AtomicU8},
+        time::Duration,
+    };
+    use tokio::sync::{mpsc, watch};
+
+    assert!(std::env::var_os("NIRI_SOCKET").is_some());
+    let mgr = VirtualDisplayManager::new();
+    let (vdisp, node_id) = mgr
+        .create_virtual_display(1920, 1080, 60)
+        .await
+        .expect("create niri virtual display");
+    assert_eq!(
+        vdisp.display_type,
+        DisplayType::KDisplayTypePicoVirtual as i32
+    );
+    assert!(node_id.is_none());
+
+    let headless = mgr.headless_displays();
+    assert_eq!(headless.len(), 1);
+    assert_eq!(headless[0].0, vdisp.display_id);
+    assert_eq!((headless[0].2, headless[0].3), (1920, 1080));
+
+    let mut input = VirtualInputDevice::try_open();
+    input.set_headless_displays(&headless);
+    input.release_buttons();
+
+    let (ctrl, _) = mpsc::channel(4);
+    let (video, mut rx) = mpsc::channel(16);
+    let (_key, key_rx) = mpsc::channel(4);
+    let (stop, stop_rx) = watch::channel(false);
+    let sender = PeerSender::new(ctrl, video, "virtual display smoke test".into(), false);
+    spawn_desktop_video_streamer(
+        vdisp.display_id.clone(),
+        None,
+        Arc::new(AtomicU8::new(1)),
+        VideoPacketFormat {
+            kind: PackageType::KDynamic,
+            legacy_dynamic: false,
+        },
+        CaptureSource::Auto,
+        mgr.clone(),
+        VideoEncoderConfig {
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            backend: EncoderBackend::Software,
+            ..Default::default()
+        },
+        sender,
+        key_rx,
+        stop_rx,
+    );
+
+    let mut frames = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while frames < 5 && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(pkt)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
+            && !pkt.payload.is_empty()
+        {
+            frames += 1;
+        }
+    }
+    let _ = stop.send(true);
+    assert!(
+        frames >= 5,
+        "expected >= 5 encoded frames from niri virtual display, got {frames}"
+    );
+    assert!(mgr.close_virtual_display(&vdisp.display_id).await);
+    assert!(mgr.headless_displays().is_empty());
+}

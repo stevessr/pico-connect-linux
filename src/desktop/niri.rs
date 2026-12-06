@@ -269,6 +269,57 @@ pub(super) fn cast_outputs() -> HashMap<u32, String> {
     parse_cast_outputs(&out.stdout)
 }
 
+/// Find an inactive `Virtual-*` output in niri (e.g. from `vkms`), if present.
+pub(super) fn find_inactive_virtual_output(exclude: &[String]) -> Option<String> {
+    let layout = Layout::query().ok()?;
+    layout
+        .outputs
+        .iter()
+        .find(|(name, o)| {
+            name.starts_with("Virtual-")
+                && o.logical.is_none()
+                && !exclude.iter().any(|e| e == *name)
+        })
+        .map(|(name, _)| name.clone())
+}
+
+/// Enable or disable a `Virtual-*` output in niri via `niri msg output`.
+pub(super) fn set_virtual_output_enabled(
+    name: &str,
+    enable: bool,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> Result<()> {
+    let action = if enable { "on" } else { "off" };
+    let out = Command::new("niri")
+        .args(["msg", "output", name, action])
+        .output()
+        .with_context(|| format!("running niri msg output {name} {action}"))?;
+    ensure!(
+        out.status.success(),
+        "niri output {name} {action}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if enable && width > 0 && height > 0 {
+        let mode = format!("{width}x{height}@{fps}.000");
+        let mode_out = Command::new("niri")
+            .args(["msg", "output", name, "custom-mode", &mode])
+            .output();
+        if let Ok(mo) = mode_out
+            && !mo.status.success()
+        {
+            tracing::warn!(
+                output = name,
+                mode = %mode,
+                "niri custom-mode failed: {}",
+                String::from_utf8_lossy(&mo.stderr)
+            );
+        }
+    }
+    Ok(())
+}
+
 fn parse_cast_outputs(data: &[u8]) -> HashMap<u32, String> {
     let casts: Vec<serde_json::Value> = serde_json::from_slice(data).unwrap_or_default();
     casts

@@ -203,8 +203,11 @@ impl RuntimeHandle {
             st.running = false;
             st.connected_peer = None;
             let before = st.displays.len();
-            st.displays
-                .retain(|d| !d.display_id.starts_with("virtual-"));
+            st.displays.retain(|d| {
+                d.display_type
+                    != crate::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePicoVirtual as i32
+                    && !d.display_id.starts_with("virtual-")
+            });
             if st.displays.len() != before {
                 st.displays_revision = st.displays_revision.wrapping_add(1);
             }

@@ -16,6 +16,8 @@ path = "src/gui/main.rs"
 [dependencies]
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-scanner = "0.31"
+xkbcommon = "0.9"
 anyhow = "1.0"
 ashpd = { version = "0.14", features = ["input_capture", "screencast"] }
 bytes = "1.10"

@@ -6,7 +6,7 @@
 
 use super::{
     display::LogicalMonitorRect,
-    pointer::{LayoutBounds, Pointer, PointerBackend, point_with_bounds},
+    pointer::{LayoutBounds, Pointer, PointerBackend, VirtualKeyboard, point_with_bounds},
 };
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -351,7 +351,28 @@ fn motion_scroll_ticks(value: i32) -> f64 {
 const JOYSTICK_DEADZONE: f64 = 0.20;
 const JOYSTICK_DOMINANT_THRESHOLD: f64 = 0.40;
 const JOYSTICK_CROSS_SUPPRESS: f64 = 0.35;
-const JOYSTICK_MAX_RATE_TICKS_PER_SEC: f64 = 18.0;
+/// Base scroll rate (ticks/s) at full deflection before hold-boost engages.
+const JOYSTICK_BASE_RATE_TICKS_PER_SEC: f64 = 18.0;
+/// Maximum speed multiplier reached when holding a large deflection smoothly.
+const JOYSTICK_MAX_BOOST: f64 = 3.5;
+/// Deflections at or below this normalized threshold stay at steady precision speed without boost.
+const JOYSTICK_BOOST_NORM_THRESHOLD: f64 = 0.35;
+/// Sustained hold time before the acceleration boost ramp begins.
+const JOYSTICK_BOOST_DELAY_SECS: f64 = 0.18;
+/// Duration of the smoothstep ramp from 1.0x up to `JOYSTICK_MAX_BOOST`.
+const JOYSTICK_BOOST_RAMP_SECS: f64 = 1.10;
+/// Rate at which accumulated boost hold decays when easing back into the fine-reading zone.
+const JOYSTICK_BOOST_DECAY_RATE: f64 = 3.0;
+/// Startup and speed-up acceleration limit (ticks/s²).
+const JOYSTICK_ACCEL_TICKS_PER_SEC2: f64 = 100.0;
+/// Deceleration rate when easing to a smaller deflection in the same direction (ticks/s²).
+const JOYSTICK_BRAKE_TICKS_PER_SEC2: f64 = 140.0;
+/// Exponential inertia time constant during release coast-down.
+const JOYSTICK_COAST_TAU_SECS: f64 = 0.075;
+/// Linear friction subtracted during release coast-down so scroll settles cleanly (ticks/s²).
+const JOYSTICK_COAST_FRICTION_TICKS_PER_SEC2: f64 = 12.0;
+/// Velocity below which inertial coast-down snaps to zero (ticks/s).
+const JOYSTICK_STOP_VELOCITY_TICKS_PER_SEC: f64 = 0.35;
 const JOYSTICK_STALE_TIMEOUT: Duration = Duration::from_millis(300);
 const NATIVE_SCROLL_SUPPRESS: Duration = Duration::from_millis(500);
 
@@ -399,7 +420,7 @@ fn map_joystick_axes(jx: f32, jy: f32, swapped_legacy: bool) -> (f32, f32) {
     if swapped_legacy { (-jy, -jx) } else { (jx, jy) }
 }
 
-fn joystick_scroll_velocity(x: f32, y: f32, speed: f64, invert_y: bool) -> (f64, f64) {
+fn joystick_scroll_norm(x: f32, y: f32, invert_y: bool) -> (f64, f64) {
     let mut ax = if x.is_finite() { f64::from(x) } else { 0.0 };
     let mut ay = if y.is_finite() { f64::from(y) } else { 0.0 };
     if ay.abs() > JOYSTICK_DOMINANT_THRESHOLD && ax.abs() < JOYSTICK_CROSS_SUPPRESS {
@@ -407,25 +428,113 @@ fn joystick_scroll_velocity(x: f32, y: f32, speed: f64, invert_y: bool) -> (f64,
     } else if ax.abs() > JOYSTICK_DOMINANT_THRESHOLD && ay.abs() < JOYSTICK_CROSS_SUPPRESS {
         ay = 0.0;
     }
-    let curve = |v: f64| -> f64 {
+    let normalize = |v: f64| -> f64 {
         let mag = v.abs();
         if mag <= JOYSTICK_DEADZONE {
             0.0
         } else {
             let norm = ((mag - JOYSTICK_DEADZONE) / (1.0 - JOYSTICK_DEADZONE)).clamp(0.0, 1.0);
-            v.signum() * norm.powf(1.6) * JOYSTICK_MAX_RATE_TICKS_PER_SEC * speed
+            v.signum() * norm
         }
     };
-    let vx = curve(ax);
-    let mut vy = curve(ay);
-    if invert_y {
-        vy = -vy;
+    let nx = normalize(ax);
+    let mut ny = normalize(ay);
+    if invert_y && ny != 0.0 {
+        ny = -ny;
     }
-    (vx, vy)
+    (nx, ny)
+}
+
+fn joystick_deflection_curve(norm: f64) -> f64 {
+    let a = norm.abs().clamp(0.0, 1.0);
+    if a == 0.0 {
+        0.0
+    } else {
+        norm.signum() * (0.15 * a + 0.85 * a * a)
+    }
+}
+
+#[cfg(test)]
+fn joystick_scroll_velocity(x: f32, y: f32, speed: f64, invert_y: bool) -> (f64, f64) {
+    let (nx, ny) = joystick_scroll_norm(x, y, invert_y);
+    let scale = JOYSTICK_BASE_RATE_TICKS_PER_SEC * speed;
+    (
+        joystick_deflection_curve(nx) * scale,
+        joystick_deflection_curve(ny) * scale,
+    )
 }
 
 fn parse_joystick_invert(val: Option<&str>) -> bool {
     val != Some("0")
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct JoystickAxisState {
+    vel: f64,
+    hold_secs: f64,
+}
+
+impl JoystickAxisState {
+    fn reset(&mut self) {
+        self.vel = 0.0;
+        self.hold_secs = 0.0;
+    }
+
+    fn step(&mut self, signed_norm: f64, speed: f64, dt: f64) -> f64 {
+        if signed_norm == 0.0 {
+            self.hold_secs = 0.0;
+            if self.vel == 0.0 {
+                return 0.0;
+            }
+            let sign = self.vel.signum();
+            let decayed = self.vel.abs() * (-dt / JOYSTICK_COAST_TAU_SECS).exp()
+                - JOYSTICK_COAST_FRICTION_TICKS_PER_SEC2 * speed * dt;
+            if decayed <= JOYSTICK_STOP_VELOCITY_TICKS_PER_SEC * speed.min(1.0) {
+                self.vel = 0.0;
+            } else {
+                self.vel = sign * decayed;
+            }
+            return self.vel;
+        }
+
+        // Direction reversal cancels opposing momentum & accumulated boost immediately.
+        if signed_norm * self.vel < 0.0 {
+            self.vel = 0.0;
+            self.hold_secs = 0.0;
+        }
+
+        let mag = signed_norm.abs().clamp(0.0, 1.0);
+        let boost_engage = ((mag - JOYSTICK_BOOST_NORM_THRESHOLD)
+            / (1.0 - JOYSTICK_BOOST_NORM_THRESHOLD))
+            .clamp(0.0, 1.0);
+        if boost_engage > 0.0 {
+            self.hold_secs = (self.hold_secs + dt * boost_engage)
+                .min(JOYSTICK_BOOST_DELAY_SECS + JOYSTICK_BOOST_RAMP_SECS);
+        } else {
+            self.hold_secs = (self.hold_secs - dt * JOYSTICK_BOOST_DECAY_RATE).max(0.0);
+        }
+
+        let u = ((self.hold_secs - JOYSTICK_BOOST_DELAY_SECS) / JOYSTICK_BOOST_RAMP_SECS)
+            .clamp(0.0, 1.0);
+        let smooth_u = u * u * (3.0 - 2.0 * u);
+        let boost = 1.0 + (JOYSTICK_MAX_BOOST - 1.0) * smooth_u * boost_engage;
+
+        let target =
+            joystick_deflection_curve(signed_norm) * JOYSTICK_BASE_RATE_TICKS_PER_SEC * speed * boost;
+        let diff = target - self.vel;
+        let rate = if target.abs() >= self.vel.abs() {
+            JOYSTICK_ACCEL_TICKS_PER_SEC2 * speed
+        } else {
+            JOYSTICK_BRAKE_TICKS_PER_SEC2 * speed
+        };
+        let max_step = rate * dt;
+        if diff.abs() <= max_step {
+            self.vel = target;
+        } else {
+            self.vel += diff.signum() * max_step;
+        }
+        self.vel
+    }
 }
 
 struct JoystickScroller {
@@ -435,6 +544,8 @@ struct JoystickScroller {
     swap_axes_override: Option<bool>,
     left: Option<(f32, f32, Instant)>,
     right: Option<(f32, f32, Instant)>,
+    axis_x: JoystickAxisState,
+    axis_y: JoystickAxisState,
     last_tick: Option<Instant>,
     last_native_scroll: Option<Instant>,
     scrolling: bool,
@@ -463,14 +574,40 @@ impl JoystickScroller {
             swap_axes_override,
             left: None,
             right: None,
+            axis_x: JoystickAxisState::default(),
+            axis_y: JoystickAxisState::default(),
             last_tick: None,
             last_native_scroll: None,
             scrolling: false,
         }
     }
 
+    #[cfg(test)]
+    fn for_test(enabled: bool, speed: f64, invert_y: bool) -> Self {
+        Self {
+            enabled,
+            speed,
+            invert_y,
+            swap_axes_override: None,
+            left: None,
+            right: None,
+            axis_x: JoystickAxisState::default(),
+            axis_y: JoystickAxisState::default(),
+            last_tick: None,
+            last_native_scroll: None,
+            scrolling: false,
+        }
+    }
+
+    fn is_native_suppressed(&self, now: Instant) -> bool {
+        self.last_native_scroll
+            .is_some_and(|t| now.saturating_duration_since(t) < NATIVE_SCROLL_SUPPRESS)
+    }
+
     fn note_native_scroll(&mut self, now: Instant) {
         self.last_native_scroll = Some(now);
+        self.axis_x.reset();
+        self.axis_y.reset();
     }
 
     fn update_hand(&mut self, hand: SideType, active: bool, x: f32, y: f32, now: Instant) {
@@ -486,14 +623,8 @@ impl JoystickScroller {
         }
     }
 
-    fn pick_velocity(&self, now: Instant) -> (f64, f64) {
-        if !self.enabled {
-            return (0.0, 0.0);
-        }
-        if self
-            .last_native_scroll
-            .is_some_and(|t| now.saturating_duration_since(t) < NATIVE_SCROLL_SUPPRESS)
-        {
+    fn pick_norm(&self, now: Instant) -> (f64, f64) {
+        if !self.enabled || self.is_native_suppressed(now) {
             return (0.0, 0.0);
         }
         let fresh = |slot: Option<(f32, f32, Instant)>| {
@@ -511,32 +642,83 @@ impl JoystickScroller {
             (l, r) => l.or(r),
         };
         match best {
-            Some((x, y)) => joystick_scroll_velocity(x, y, self.speed, self.invert_y),
+            Some((x, y)) => joystick_scroll_norm(x, y, self.invert_y),
             None => (0.0, 0.0),
         }
+    }
+
+    #[cfg(test)]
+    fn pick_velocity(&self, now: Instant) -> (f64, f64) {
+        let (nx, ny) = self.pick_norm(now);
+        let scale = JOYSTICK_BASE_RATE_TICKS_PER_SEC * self.speed;
+        (
+            joystick_deflection_curve(nx) * scale,
+            joystick_deflection_curve(ny) * scale,
+        )
+    }
+
+    fn step(&mut self, now: Instant) -> Option<(f64, f64)> {
+        if !self.enabled || self.is_native_suppressed(now) {
+            self.axis_x.reset();
+            self.axis_y.reset();
+            self.last_tick = None;
+            return None;
+        }
+        let (nx, ny) = self.pick_norm(now);
+        if nx == 0.0 && ny == 0.0 && self.axis_x.vel == 0.0 && self.axis_y.vel == 0.0 {
+            self.last_tick = None;
+            return None;
+        }
+        let dt = self
+            .last_tick
+            .map(|t| {
+                now.saturating_duration_since(t)
+                    .as_secs_f64()
+                    .clamp(0.001, 0.050)
+            })
+            .unwrap_or(0.016);
+        self.last_tick = Some(now);
+        let vx = self.axis_x.step(nx, self.speed, dt);
+        let vy = self.axis_y.step(ny, self.speed, dt);
+        if vx == 0.0 && vy == 0.0 {
+            self.last_tick = None;
+            return None;
+        }
+        Some((vx * dt, vy * dt))
     }
 
     fn is_active_at(&self, now: Instant) -> bool {
         if !self.enabled {
             return false;
         }
-        if self.scrolling {
+        if self.scrolling || self.axis_x.vel != 0.0 || self.axis_y.vel != 0.0 {
             return true;
         }
-        let (vx, vy) = self.pick_velocity(now);
-        vx != 0.0 || vy != 0.0
+        let (nx, ny) = self.pick_norm(now);
+        nx != 0.0 || ny != 0.0
     }
 
     fn clear_sticks(&mut self) {
         self.left = None;
         self.right = None;
         self.last_tick = None;
+        self.axis_x.reset();
+        self.axis_y.reset();
     }
+}
+
+struct HeadlessWaylandInput {
+    wayland_display: String,
+    width: u32,
+    height: u32,
+    pointer: Pointer,
+    keyboard: Option<VirtualKeyboard>,
 }
 
 pub struct VirtualInputDevice {
     file: Option<File>,
     pointer: Box<dyn PointerBackend>,
+    headless_inputs: HashMap<String, HeadlessWaylandInput>,
     outputs: HashMap<String, String>,
     rects: HashMap<String, LogicalMonitorRect>,
     bounds: Option<LayoutBounds>,
@@ -590,6 +772,7 @@ impl VirtualInputDevice {
         Self {
             file,
             pointer,
+            headless_inputs: HashMap::new(),
             outputs: HashMap::new(),
             rects: HashMap::new(),
             bounds: None,
@@ -613,6 +796,55 @@ impl VirtualInputDevice {
                 LONG_PRESS_MIN,
             ),
         }
+    }
+
+    pub fn set_headless_displays(&mut self, headless: &[(String, String, u32, u32)]) {
+        self.headless_inputs.retain(|id, entry| {
+            headless
+                .iter()
+                .any(|(hid, wd, _, _)| hid == id && wd == &entry.wayland_display)
+        });
+        for (id, wd, w, h) in headless {
+            if let Some(existing) = self.headless_inputs.get_mut(id) {
+                existing.width = *w;
+                existing.height = *h;
+                continue;
+            }
+            let pointer = match Pointer::open_on(wd) {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!(display_id = %id, wayland_display = %wd, "headless virtual pointer unavailable: {e}");
+                    continue;
+                }
+            };
+            let keyboard = VirtualKeyboard::open_on(wd)
+                .map_err(|e| {
+                    warn!(display_id = %id, wayland_display = %wd, "headless virtual keyboard unavailable: {e}");
+                    e
+                })
+                .ok();
+            info!(
+                display_id = %id,
+                wayland_display = %wd,
+                has_keyboard = keyboard.is_some(),
+                "attached headless Wayland virtual input"
+            );
+            self.headless_inputs.insert(
+                id.clone(),
+                HeadlessWaylandInput {
+                    wayland_display: wd.clone(),
+                    width: *w,
+                    height: *h,
+                    pointer,
+                    keyboard,
+                },
+            );
+        }
+    }
+
+    fn active_headless_id(&self) -> Option<String> {
+        let (id, _, _) = self.last_aim.as_ref()?;
+        self.headless_inputs.contains_key(id).then(|| id.clone())
     }
 
     pub fn set_layout(&mut self, displays: &[DisplayInfo]) {
@@ -740,6 +972,35 @@ impl VirtualInputDevice {
     /// Queue one event: pointer events go to the pointer backend, everything else (keyboard)
     /// into the uinput report.
     fn emit(&mut self, type_: u16, code: u16, value: i32) {
+        if let Some(hid) = self.active_headless_id()
+            && let Some(hi) = self.headless_inputs.get_mut(&hid)
+        {
+            match (type_, code) {
+                (EV_KEY, BTN_LEFT | BTN_RIGHT | BTN_MIDDLE) => {
+                    PointerBackend::button(&mut hi.pointer, &mut self.pending, code, value != 0);
+                }
+                (EV_KEY, key_code) => {
+                    if let Some(kb) = &mut hi.keyboard {
+                        kb.key(key_code, value != 0);
+                    }
+                }
+                (EV_REL, REL_HWHEEL | REL_WHEEL) => PointerBackend::scroll(
+                    &mut hi.pointer,
+                    &mut self.pending,
+                    code == REL_HWHEEL,
+                    f64::from(value),
+                    false,
+                ),
+                (EV_REL, REL_X) => {
+                    PointerBackend::relative(&mut hi.pointer, &mut self.pending, value.into(), 0.);
+                }
+                (EV_REL, REL_Y) => {
+                    PointerBackend::relative(&mut hi.pointer, &mut self.pending, 0., value.into());
+                }
+                _ => {}
+            }
+            return;
+        }
         match (type_, code) {
             (EV_KEY, BTN_LEFT | BTN_RIGHT | BTN_MIDDLE) => {
                 self.pointer.button(&mut self.pending, code, value != 0)
@@ -758,6 +1019,9 @@ impl VirtualInputDevice {
 
     fn sync(&mut self) {
         self.pointer.frame();
+        for hi in self.headless_inputs.values_mut() {
+            hi.pointer.frame();
+        }
         if self.pending.is_empty() {
             return;
         }
@@ -788,6 +1052,18 @@ impl VirtualInputDevice {
     }
 
     fn aim(&mut self, id: &str, x: f32, y: f32) -> bool {
+        if let Some(hi) = self.headless_inputs.get_mut(id) {
+            if !x.is_finite() || !y.is_finite() {
+                return false;
+            }
+            let w = hi.width.max(1);
+            let h = hi.height.max(1);
+            let px = (x.clamp(0., 1.) * (w - 1) as f32).round() as u32;
+            let py = (y.clamp(0., 1.) * (h - 1) as f32).round() as u32;
+            PointerBackend::absolute(&mut hi.pointer, &mut self.pending, px, py, w, h);
+            self.last_aim = Some((id.to_owned(), x, y));
+            return true;
+        }
         let mapped = self
             .outputs
             .get(id)
@@ -820,15 +1096,27 @@ impl VirtualInputDevice {
     }
 
     fn stop_smooth_scroll(&mut self) {
-        self.pointer.stop_smooth_scroll();
+        if let Some(hid) = self.active_headless_id()
+            && let Some(hi) = self.headless_inputs.get_mut(&hid)
+        {
+            PointerBackend::stop_smooth_scroll(&mut hi.pointer);
+        } else {
+            self.pointer.stop_smooth_scroll();
+        }
     }
 
     fn emit_scroll_ticks(&mut self, horizontal: bool, ticks: f64, continuous: bool) {
         if !ticks.is_finite() || ticks.abs() < 1e-4 {
             return;
         }
-        self.pointer
-            .scroll(&mut self.pending, horizontal, ticks, continuous);
+        if let Some(hid) = self.active_headless_id()
+            && let Some(hi) = self.headless_inputs.get_mut(&hid)
+        {
+            PointerBackend::scroll(&mut hi.pointer, &mut self.pending, horizontal, ticks, continuous);
+        } else {
+            self.pointer
+                .scroll(&mut self.pending, horizontal, ticks, continuous);
+        }
     }
 
     pub fn release_buttons(&mut self) {
@@ -837,6 +1125,12 @@ impl VirtualInputDevice {
         self.press = None;
         if let Some(touch) = &mut self.touch {
             touch.report(3, None);
+        }
+        for hi in self.headless_inputs.values_mut() {
+            hi.pointer.release();
+            if let Some(kb) = &mut hi.keyboard {
+                kb.release();
+            }
         }
         for code in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
             self.emit(EV_KEY, code, 0);
@@ -881,43 +1175,22 @@ impl VirtualInputDevice {
                 "desktop joystick ControllerButtonEvent"
             );
         }
-        let now = Instant::now();
+        let now = input_now();
         self.joystick.update_hand(hand, ev.active, hx, vy, now);
-        if self.joystick.scrolling {
-            let (vx, vy) = self.joystick.pick_velocity(now);
-            if vx == 0.0 && vy == 0.0 {
-                self.stop_smooth_scroll();
-                self.pointer.reset_scroll();
-                self.sync();
-                self.joystick.scrolling = false;
-                self.joystick.last_tick = None;
-            }
-        }
     }
 
     pub fn joystick_scroll_active(&self) -> bool {
-        self.joystick.is_active_at(Instant::now())
+        self.joystick.is_active_at(input_now())
     }
 
     pub fn tick_joystick_scroll(&mut self) {
-        let now = Instant::now();
-        let (vx, vy) = self.joystick.pick_velocity(now);
-        if vx != 0.0 || vy != 0.0 {
-            let dt = self
-                .joystick
-                .last_tick
-                .map(|t| {
-                    now.saturating_duration_since(t)
-                        .as_secs_f64()
-                        .clamp(0.001, 0.050)
-                })
-                .unwrap_or(0.016);
-            self.joystick.last_tick = Some(now);
+        let now = input_now();
+        if let Some((dx_ticks, dy_ticks)) = self.joystick.step(now) {
             // Re-assert the pointer position on every tick: scroll events are delivered to
             // whatever sits under the desktop cursor, so keep it under the user's aim.
             self.reaim_last_position();
-            self.emit_scroll_ticks(false, vy * dt, true);
-            self.emit_scroll_ticks(true, vx * dt, true);
+            self.emit_scroll_ticks(false, dy_ticks, true);
+            self.emit_scroll_ticks(true, dx_ticks, true);
             self.sync();
             self.joystick.scrolling = true;
         } else if self.joystick.scrolling {
@@ -978,7 +1251,7 @@ impl VirtualInputDevice {
                 } else {
                     self.reaim_last_position();
                 }
-                self.joystick.note_native_scroll(Instant::now());
+                self.joystick.note_native_scroll(input_now());
                 self.emit_scroll_ticks(axis == REL_HWHEEL, motion_scroll_ticks(steps), false);
                 self.sync();
             }
@@ -1207,7 +1480,7 @@ impl VirtualInputDevice {
                             scrolled = true;
                         }
                         if scrolled {
-                            self.joystick.note_native_scroll(Instant::now());
+                            self.joystick.note_native_scroll(input_now());
                             self.sync();
                         }
                     }
@@ -1221,7 +1494,7 @@ impl VirtualInputDevice {
                     self.pointer
                         .relative(&mut self.pending, rel.x.into(), rel.y.into());
                     if rel.z.is_finite() && rel.z != 0.0 {
-                        self.joystick.note_native_scroll(Instant::now());
+                        self.joystick.note_native_scroll(input_now());
                         self.emit_scroll_ticks(false, f64::from(rel.z), false);
                     }
                 } else if let Some(abs) = &ev.absolute {
@@ -1608,17 +1881,7 @@ fn joystick_scroll_velocity_respects_deadzone_dominance_speed_and_invert() {
 #[cfg(test)]
 #[test]
 fn joystick_scroller_respects_native_suppression_and_staleness() {
-    let mut scroller = JoystickScroller {
-        enabled: true,
-        speed: 1.0,
-        invert_y: false,
-        swap_axes_override: None,
-        left: None,
-        right: None,
-        last_tick: None,
-        last_native_scroll: None,
-        scrolling: false,
-    };
+    let mut scroller = JoystickScroller::for_test(true, 1.0, false);
     let t0 = Instant::now();
     scroller.update_hand(SideType::KSideRight, true, 0.0, -0.8, t0);
     assert!(scroller.is_active_at(t0));
@@ -1650,6 +1913,7 @@ fn input_device_wheel_keycode_101_does_not_click_left_button() {
     let mut dev = VirtualInputDevice {
         file: None,
         pointer: Box::new(UinputPointer::default()),
+        headless_inputs: HashMap::new(),
         outputs: HashMap::new(),
         rects: HashMap::new(),
         bounds: None,
@@ -1706,6 +1970,7 @@ fn emulate_events(events: &[InputDeviceEvent]) -> Vec<Vec<(u16, u16, i32)>> {
     let mut dev = VirtualInputDevice {
         file: Some(unsafe { File::from_raw_fd(std::os::unix::io::IntoRawFd::into_raw_fd(tx)) }),
         pointer: Box::new(UinputPointer::default()),
+        headless_inputs: HashMap::new(),
         outputs: HashMap::new(),
         rects: HashMap::new(),
         bounds: None,
@@ -1868,6 +2133,7 @@ fn emulate_taps(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, i32)>> {
     let mut dev = VirtualInputDevice {
         file: Some(unsafe { File::from_raw_fd(tx.into_raw_fd()) }),
         pointer: Box::new(UinputPointer::default()),
+        headless_inputs: HashMap::new(),
         outputs: HashMap::from([("1".to_string(), "DP-1".to_string())]),
         rects: HashMap::from([(
             "DP-1".to_string(),
@@ -2022,6 +2288,7 @@ fn kde_uinput_path_carries_pointer_and_keyboard_together() {
     let mut dev = VirtualInputDevice {
         file: Some(unsafe { File::from_raw_fd(tx.into_raw_fd()) }),
         pointer: Box::new(UinputPointer::default()),
+        headless_inputs: HashMap::new(),
         outputs: HashMap::new(),
         rects: HashMap::new(),
         bounds: None,
@@ -2178,6 +2445,7 @@ fn kde_virtual_display_and_unmapped_uinput_aim_succeed() {
     let mut uinput_dev = VirtualInputDevice {
         file: None,
         pointer: Box::new(UinputPointer::default()),
+        headless_inputs: HashMap::new(),
         outputs: HashMap::new(),
         rects,
         bounds,
@@ -2263,6 +2531,7 @@ fn niri_test_device() -> (
     let dev = VirtualInputDevice {
         file: None,
         pointer: Box::new(RecordingPointer(ops.clone())),
+        headless_inputs: HashMap::new(),
         outputs: HashMap::from([
             ("1".to_string(), "DP-1".to_string()),
             ("2".to_string(), "HDMI-A-1".to_string()),
@@ -2271,17 +2540,7 @@ fn niri_test_device() -> (
         bounds,
         passive_hover: false,
         last_aim: None,
-        joystick: JoystickScroller {
-            enabled: true,
-            speed: 1.0,
-            invert_y: false,
-            swap_axes_override: None,
-            left: None,
-            right: None,
-            last_tick: None,
-            last_native_scroll: None,
-            scrolling: false,
-        },
+        joystick: JoystickScroller::for_test(true, 1.0, false),
         last_scroll_log: None,
         touch: None,
         touch_target: None,
@@ -2539,4 +2798,134 @@ fn multi_motion_and_touch_hover_update_scroll_aim() {
             expected_touch.3
         )
     );
+}
+
+#[cfg(test)]
+#[test]
+fn joystick_scroll_accelerates_smoothly_and_boosts_on_sustained_hold() {
+    let mut scroller = JoystickScroller::for_test(true, 1.0, false);
+    let t0 = Instant::now();
+    let dt = Duration::from_millis(16);
+
+    // Full upward deflection ramps up gently first, passes base 18 ticks/s around 0.18s,
+    // and then accelerates smoothly up to ~63 ticks/s (18 * 3.5) under sustained hold.
+    let mut now = t0;
+    scroller.update_hand(SideType::KSideRight, true, 0.0, 1.0, now);
+    let first = scroller.step(now);
+    let first_rate = first.unwrap().1 / 0.016;
+    assert!(
+        first_rate > 0.5 && first_rate < 5.0,
+        "initial rate should start gentle for precision control, got {first_rate}"
+    );
+
+    let mut prev_rate = first_rate;
+    let mut rate_at_200ms = 0.0;
+    for i in 1..=90 {
+        now += dt;
+        scroller.update_hand(SideType::KSideRight, true, 0.0, 1.0, now);
+        let (_, dy) = scroller.step(now).unwrap();
+        let rate = dy / 0.016;
+        assert!(
+            rate >= prev_rate - 1e-6,
+            "rate should be monotonically non-decreasing while held (step {i}: {prev_rate} -> {rate})"
+        );
+        prev_rate = rate;
+        if i == 12 {
+            rate_at_200ms = rate;
+        }
+    }
+    assert!(
+        rate_at_200ms >= 17.5,
+        "should reach base speed (~18 ticks/s) by ~200ms, got {rate_at_200ms}"
+    );
+    assert!(
+        (scroller.axis_y.vel - JOYSTICK_BASE_RATE_TICKS_PER_SEC * JOYSTICK_MAX_BOOST).abs() < 0.5,
+        "sustained full deflection should reach boosted top speed ~63 ticks/s, got {}",
+        scroller.axis_y.vel
+    );
+
+    // Gentle tilt (norm = 0.25 <= JOYSTICK_BOOST_NORM_THRESHOLD) stays steady without runaway boost.
+    let mut fine = JoystickScroller::for_test(true, 1.0, false);
+    let mut t_fine = t0;
+    for _ in 0..95 {
+        t_fine += dt;
+        fine.update_hand(SideType::KSideRight, true, 0.0, 0.40, t_fine);
+        let _ = fine.step(t_fine);
+    }
+    let expected_fine = joystick_deflection_curve(0.25) * JOYSTICK_BASE_RATE_TICKS_PER_SEC;
+    assert!(
+        (fine.axis_y.vel - expected_fine).abs() < 0.05,
+        "gentle tilt must stay steady at {expected_fine}, got {}",
+        fine.axis_y.vel
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn joystick_scroll_coasts_to_stop_on_release_and_cancels_on_reversal() {
+    let mut scroller = JoystickScroller::for_test(true, 1.0, false);
+    let dt = Duration::from_millis(16);
+    let mut now = Instant::now();
+
+    // Ramp up upward scrolling for ~0.64s.
+    for _ in 0..40 {
+        now += dt;
+        scroller.update_hand(SideType::KSideRight, true, 0.0, 1.0, now);
+        let _ = scroller.step(now);
+    }
+    let peak_vel = scroller.axis_y.vel;
+    assert!(peak_vel > 25.0, "expected boosted velocity, got {peak_vel}");
+
+    // Release stick -> inertial coast-down emits decreasing deltas, then settles cleanly to 0 within 0.4s.
+    now += dt;
+    scroller.update_hand(SideType::KSideRight, false, 0.0, 0.0, now);
+    let first_coast = scroller.step(now).expect("should coast for at least 1 tick");
+    assert!(first_coast.1 > 0.0 && first_coast.1 / 0.016 < peak_vel);
+
+    let mut settled = false;
+    let mut prev_dy = first_coast.1;
+    for _ in 0..25 {
+        now += dt;
+        match scroller.step(now) {
+            Some((_, dy)) => {
+                assert!(dy > 0.0 && dy < prev_dy);
+                prev_dy = dy;
+            }
+            None => {
+                settled = true;
+                break;
+            }
+        }
+    }
+    assert!(settled, "coast-down should settle within 0.4s");
+    assert_eq!(scroller.axis_y.vel, 0.0);
+
+    // Ramp up again, then reverse stick immediately -> opposing momentum & boost cancel at once.
+    for _ in 0..45 {
+        now += dt;
+        scroller.update_hand(SideType::KSideRight, true, 0.0, 1.0, now);
+        let _ = scroller.step(now);
+    }
+    assert!(scroller.axis_y.vel > 30.0);
+    now += dt;
+    scroller.update_hand(SideType::KSideRight, true, 0.0, -1.0, now);
+    let (_, rev_dy) = scroller.step(now).unwrap();
+    let rev_rate = rev_dy / 0.016;
+    assert!(
+        rev_rate < 0.0 && rev_rate.abs() < 5.0,
+        "reversal should cancel prior momentum and start gently in opposite direction, got {rev_rate}"
+    );
+    assert_eq!(scroller.axis_y.hold_secs, 0.016);
+
+    // note_native_scroll and clear_sticks cancel velocity immediately without coast-down.
+    scroller.note_native_scroll(now);
+    assert_eq!(scroller.axis_y.vel, 0.0);
+    assert_eq!(scroller.axis_x.vel, 0.0);
+
+    now += Duration::from_millis(600);
+    scroller.update_hand(SideType::KSideRight, true, 0.0, 1.0, now);
+    assert!(scroller.step(now).is_some());
+    scroller.clear_sticks();
+    assert_eq!(scroller.axis_y.vel, 0.0);
+    assert!(scroller.step(now + dt).is_none());
 }

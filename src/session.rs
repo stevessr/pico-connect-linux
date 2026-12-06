@@ -838,6 +838,8 @@ impl PeerSession {
 
     fn sync_displays_to_runtime(&mut self) {
         self.input.set_layout(&self.displays);
+        let headless = self.vdisp_mgr.headless_displays();
+        self.input.set_headless_displays(&headless);
         if let Some(st) = &self.status
             && let Ok(mut guard) = st.write()
         {
@@ -2478,6 +2480,10 @@ impl PeerSession {
                         }
                     }
                 };
+                let managed_outputs = self.vdisp_mgr.managed_output_names();
+                if !managed_outputs.is_empty() {
+                    displays.retain(|d| !managed_outputs.contains(&d.display_name));
+                }
                 for (vinfo, _) in self.vdisp_mgr.list_virtual_displays().await {
                     if !displays.iter().any(|d| d.display_id == vinfo.display_id) {
                         displays.push(vinfo);
@@ -2571,8 +2577,12 @@ impl PeerSession {
                 let fps = req.frame_rate.max(60) as u32;
                 // Opening a KDE ScreenCast portal dialog requires desktop pointer interaction:
                 // unconditionally release PCH capture first and suppress re-capture until closed.
-                self.force_release_pch_to_pc().await;
-                let _portal_guard = PortalDialogGuard::new(self.status.clone());
+                let _portal_guard = if !crate::desktop::virtual_display::VirtualDisplayManager::uses_headless_on_current_desktop() {
+                    self.force_release_pch_to_pc().await;
+                    Some(PortalDialogGuard::new(self.status.clone()))
+                } else {
+                    None
+                };
                 let resp = match self.vdisp_mgr.create_virtual_display(1920, 1080, fps).await {
                     Ok((vdisp, _node_id)) => {
                         let (w, h) = vdisp

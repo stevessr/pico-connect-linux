@@ -353,10 +353,14 @@ impl Gui {
         let status = Arc::clone(&self.core.status);
         let cmd_tx = h.tracking_cmd_tx.clone();
         self.core.rt.spawn(async move {
-            if let Ok(mut g) = status.write() {
-                g.portal_dialog_active = true;
+            let uses_portal =
+                !pico_connect_linux::desktop::virtual_display::VirtualDisplayManager::uses_headless_on_current_desktop();
+            if uses_portal {
+                if let Ok(mut g) = status.write() {
+                    g.portal_dialog_active = true;
+                }
+                let _ = cmd_tx.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None });
             }
-            let _ = cmd_tx.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None });
             let res = mgr.create_virtual_display(1920, 1080, 60).await;
             if let Ok(mut g) = status.write() {
                 g.portal_dialog_active = false;

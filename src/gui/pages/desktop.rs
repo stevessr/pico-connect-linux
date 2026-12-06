@@ -110,7 +110,10 @@ pub fn view(s: &Gui, k: &Kit) -> El {
             .current_resolution
             .as_ref()
             .map_or((1920, 1080), |r| (r.width as u32, r.height as u32));
-        let virt = d.display_id.starts_with("virtual-");
+        let virt = d.display_type
+            == pico_connect_linux::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePicoVirtual
+                as i32
+            || d.display_id.starts_with("virtual-");
         let Some((fx, fy)) = s.origin_fields.get(i) else {
             continue;
         };
@@ -339,7 +342,10 @@ fn layout_preview(s: &Gui, k: &Kit) -> El {
         .fill(k.c.layer_02);
     for d in &s.displays_edit {
         let (w, h) = size(d);
-        let virt = d.display_id.starts_with("virtual-");
+        let virt = d.display_type
+            == pico_connect_linux::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePicoVirtual
+                as i32
+            || d.display_id.starts_with("virtual-");
         canvas = canvas.child(
             col()
                 .absolute(

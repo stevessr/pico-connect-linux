@@ -410,11 +410,19 @@ pub fn spawn_desktop_video_streamer(
     cfg.fps = cfg.fps.clamp(15, 144);
 
     tokio::spawn(async move {
+        let vdisp_sc = vdisp_mgr.screencopy_target(&display_id);
+        let (screencopy_wayland_display, screencopy_output) = match vdisp_sc {
+            Some((wd, out)) => (wd, Some(out)),
+            None => (None, physical_output),
+        };
         let resolved_capture = match capture_source {
-            CaptureSource::Auto if physical_output.is_some() && prefer_screencopy() => {
+            CaptureSource::Auto
+                if screencopy_output.is_some()
+                    && (screencopy_wayland_display.is_some() || prefer_screencopy()) =>
+            {
                 CaptureSource::Screencopy
             }
-            CaptureSource::Screencopy if physical_output.is_none() => CaptureSource::PipeWire,
+            CaptureSource::Screencopy if screencopy_output.is_none() => CaptureSource::PipeWire,
             CaptureSource::Auto => {
                 // On Wayland (e.g. KDE Plasma 6), WAYLAND_DISPLAY is set even when XWayland
                 // also sets DISPLAY=:0; always prefer PipeWire ScreenCast over X11 on Wayland!
@@ -491,11 +499,12 @@ pub fn spawn_desktop_video_streamer(
 
         let mut transform = None;
         if effective_capture == CaptureSource::Screencopy
+            && screencopy_wayland_display.is_none()
             && cfg.backend != EncoderBackend::Software
             && !cfg.bit_depth_10
             && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
+            && let Some(output) = screencopy_output.clone()
         {
-            let output = physical_output.clone().unwrap();
             transform = tokio::task::spawn_blocking(move || {
                 OutputTransform::parse(&super::backend::primary().output_transform(&output)?)
             })
@@ -536,7 +545,7 @@ pub fn spawn_desktop_video_streamer(
                     program = "wf-recorder";
                     args = dmabuf_args(
                         &cfg,
-                        physical_output.as_deref().unwrap(),
+                        screencopy_output.as_deref().unwrap(),
                         dma.unwrap(),
                         vaapi_low_power,
                     );
@@ -550,17 +559,21 @@ pub fn spawn_desktop_video_streamer(
                     program = "wf-recorder";
                     args = direct_nvenc_args(
                         &cfg,
-                        physical_output.as_deref().unwrap(),
+                        screencopy_output.as_deref().unwrap(),
                         nvenc.unwrap().swap,
                     );
                 }
                 CaptureSource::Screencopy => {
-                    let output = physical_output
+                    let output = screencopy_output
                         .as_deref()
                         .expect("physical screencopy output");
                     // wf-recorder handles wl_output transforms and shm stride. NUT
                     // preserves frame dimensions/pixel format without a lossy encode.
-                    let proc = screencopy_command()
+                    let mut cmd = screencopy_command();
+                    if let Some(ref wd) = screencopy_wayland_display {
+                        cmd.env("WAYLAND_DISPLAY", wd).env_remove("DISPLAY");
+                    }
+                    let proc = cmd
                         .args([
                             "-o",
                             output,
