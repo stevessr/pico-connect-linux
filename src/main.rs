@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use clap_complete::{Shell as ClapShell, generate};
+use clap_complete_nushell::Nushell;
 use tracing::info;
 use uuid::Uuid;
 
@@ -59,6 +61,17 @@ enum VrSourceArg {
     Auto,
     Steamvr,
     Test,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CompletionShellArg {
+    Bash,
+    Zsh,
+    Fish,
+    #[value(alias = "nu", alias = "nsh")]
+    Nushell,
+    Powershell,
+    Elvish,
 }
 
 #[derive(Debug, Parser)]
@@ -268,6 +281,10 @@ struct Args {
     #[arg(long, global = true, default_value_t = DEFAULT_MAX_VIRTUAL_DISPLAYS)]
     max_virtual_displays: usize,
 
+    /// Generate shell completions (bash, zsh, fish, nushell/nsh, powershell, elvish) and exit
+    #[arg(long, value_enum, value_name = "SHELL")]
+    completions: Option<CompletionShellArg>,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -293,10 +310,17 @@ enum VirtualDisplayCmd {
         #[arg(value_name = "WxH", default_value = "1920x1080")]
         resolution: String,
     },
-    /// Delete a virtual display (e.g. Virtual-1), or all virtual displays if omitted
+    /// Disable a virtual display (e.g. Virtual-1), or all active virtual displays if omitted
+    #[command(alias = "off")]
+    Disable {
+        /// Optional output name (e.g. Virtual-1 or 1); omit to disable all
+        #[arg(value_name = "OUTPUT")]
+        output: Option<String>,
+    },
+    /// Delete a virtual display (e.g. Virtual-3), or remove all virtual displays if omitted
     #[command(alias = "rm")]
     Delete {
-        /// Optional output name (e.g. Virtual-1 or 1); omit to delete all
+        /// Optional output name (e.g. Virtual-3 or 3); omit to delete all
         #[arg(value_name = "OUTPUT")]
         output: Option<String>,
     },
@@ -397,7 +421,24 @@ const ZH_CN_ARG_HELP: &[(&str, &str)] = &[
     ("with_vk_layer", "与 --install-steamvr 联用时，同时安装可选的传统 Vulkan 隐式捕获层"),
     ("unregister_steamvr", "注销 SteamVR Linux OpenVR 驱动后退出"),
     ("max_virtual_displays", "允许的最大虚拟显示器数量（默认 3，最高可设为 31）"),
+    ("completions", "生成指定 Shell 的自动补全脚本（bash、zsh、fish、nushell/nsh、powershell、elvish）后退出"),
 ];
+
+fn generate_completions<W: std::io::Write>(
+    shell: CompletionShellArg,
+    cmd: &mut clap::Command,
+    out: &mut W,
+) {
+    let bin_name = "pico-connect-linux";
+    match shell {
+        CompletionShellArg::Bash => generate(ClapShell::Bash, cmd, bin_name, out),
+        CompletionShellArg::Zsh => generate(ClapShell::Zsh, cmd, bin_name, out),
+        CompletionShellArg::Fish => generate(ClapShell::Fish, cmd, bin_name, out),
+        CompletionShellArg::Powershell => generate(ClapShell::PowerShell, cmd, bin_name, out),
+        CompletionShellArg::Elvish => generate(ClapShell::Elvish, cmd, bin_name, out),
+        CompletionShellArg::Nushell => generate(Nushell, cmd, bin_name, out),
+    }
+}
 
 fn build_command(locale: Locale) -> clap::Command {
     let mut cmd = Args::command();
@@ -438,6 +479,12 @@ async fn main() -> anyhow::Result<()> {
     let locale = Locale::detect();
     let matches = build_command(locale).get_matches();
     let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+
+    if let Some(shell) = args.completions {
+        let mut cmd = build_command(locale);
+        generate_completions(shell, &mut cmd, &mut std::io::stdout());
+        return Ok(());
+    }
 
     if args.install_steamvr {
         let dp_mode = if args.dpvr {
@@ -532,6 +579,21 @@ async fn main() -> anyhow::Result<()> {
                     }
                     Locale::ZhCn => {
                         println!("已创建虚拟显示器: {} ({w}x{h})", info.display_name)
+                    }
+                }
+            }
+            VirtualDisplayCmd::Disable { output } => {
+                let disabled =
+                    VirtualDisplayManager::disable_niri_virtual_displays(output.as_deref())?;
+                if disabled.is_empty() {
+                    println!(
+                        "{}",
+                        locale.text("No active virtual displays to disable", "没有可禁用的活动虚拟显示器")
+                    );
+                } else {
+                    match locale {
+                        Locale::En => println!("Disabled virtual display(s): {}", disabled.join(", ")),
+                        Locale::ZhCn => println!("已禁用虚拟显示器: {}", disabled.join(", ")),
                     }
                 }
             }
@@ -705,6 +767,24 @@ mod tests {
             })
         ));
 
+        let dis_all =
+            Args::try_parse_from(["pico-connect-linux", "vd", "disable"]).unwrap();
+        assert!(matches!(
+            dis_all.command,
+            Some(Commands::VirtualDisplay {
+                action: VirtualDisplayCmd::Disable { output: None }
+            })
+        ));
+
+        let dis_one =
+            Args::try_parse_from(["pico-connect-linux", "vd", "off", "Virtual-1"]).unwrap();
+        match dis_one.command {
+            Some(Commands::VirtualDisplay {
+                action: VirtualDisplayCmd::Disable { output },
+            }) => assert_eq!(output.as_deref(), Some("Virtual-1")),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
         let del_all =
             Args::try_parse_from(["pico-connect-linux", "virtual-display", "delete"]).unwrap();
         assert!(matches!(
@@ -776,5 +856,32 @@ mod tests {
         assert!(en_help.contains("Linux PICO Connect"));
         assert!(en_help.contains("Usage:"));
         assert!(en_help.contains("Options:"));
+    }
+
+    #[test]
+    fn shell_completions_generate_for_all_supported_shells() {
+        let nsh = Args::try_parse_from(["pico-connect-linux", "--completions", "nsh"]).unwrap();
+        assert_eq!(nsh.completions, Some(CompletionShellArg::Nushell));
+
+        let nu = Args::try_parse_from(["pico-connect-linux", "--completions", "nu"]).unwrap();
+        assert_eq!(nu.completions, Some(CompletionShellArg::Nushell));
+
+        for shell in [
+            CompletionShellArg::Bash,
+            CompletionShellArg::Zsh,
+            CompletionShellArg::Fish,
+            CompletionShellArg::Nushell,
+            CompletionShellArg::Powershell,
+            CompletionShellArg::Elvish,
+        ] {
+            let mut cmd = build_command(Locale::ZhCn);
+            let mut buf = Vec::new();
+            generate_completions(shell, &mut cmd, &mut buf);
+            let script = String::from_utf8(buf).expect("completions should be valid UTF-8");
+            assert!(
+                script.contains("pico-connect-linux"),
+                "completion script for {shell:?} missing binary name"
+            );
+        }
     }
 }
