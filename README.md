@@ -59,6 +59,8 @@ imports = [ inputs.pico-connect-linux.nixosModules.default ];
 programs.pico-connect-linux = {
   enable = true;      # server, GUI, SteamVR driver, firewall ports and device permissions
   patchKWin = true;   # required only for DP-VR on KDE Plasma
+  # cudaSupport: NVIDIA NVRTC for GPU scaling of NVENC desktop streams (unfree).
+  # On by default when services.xserver.videoDrivers includes "nvidia"; AMD/Intel do not need it.
 };
 ```
 

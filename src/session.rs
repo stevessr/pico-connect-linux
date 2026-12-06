@@ -198,6 +198,21 @@ fn release_dpvr_output_owner(session_id: u64) {
     let _ = DPVR_OUTPUT_OWNER.compare_exchange(session_id, 0, Ordering::AcqRel, Ordering::Acquire);
 }
 
+/// Cap each display's reported refresh rate (`refresh_rate_khz`, millihertz) at `fps`.
+fn cap_refresh_rates(displays: &[DisplayInfo], fps: u32) -> Vec<DisplayInfo> {
+    let cap = (fps.clamp(15, 240) * 1000) as i32;
+    displays
+        .iter()
+        .cloned()
+        .map(|mut d| {
+            if d.refresh_rate_khz <= 0 || d.refresh_rate_khz > cap {
+                d.refresh_rate_khz = cap;
+            }
+            d
+        })
+        .collect()
+}
+
 /// Build the default advertised PC device name using the system hostname (e.g. `my-pc (Linux)`).
 pub fn default_device_name() -> String {
     #[cfg(unix)]
@@ -1454,7 +1469,7 @@ impl PeerSession {
                 }
                 self.sync_displays_to_runtime();
                 let ev = UpdateDisplayLayoutEvent {
-                    display_info: displays.clone(),
+                    display_info: self.displays_for_hmd(&displays),
                 };
                 self.send_switch_notify(event_types::UPDATE_DISPLAY_LAYOUT, &ev)
                     .await?;
@@ -2315,7 +2330,7 @@ impl PeerSession {
                 let resp = StartDisplayDetectResponse {
                     request_id: req.request_id,
                     result: ok_result(),
-                    display_infos: self.displays.clone(),
+                    display_infos: self.displays_for_hmd(&self.displays),
                 };
                 self.reply_event(
                     reply_req_id,
@@ -3516,13 +3531,17 @@ impl PeerSession {
                     )
                 };
             // `DisplayStreamingParam.frame_rate` may be in millihertz (e.g. 240000, 160006, 60000)
+            // Never above the user's desktop frame rate (the headset asks for the refresh rate we
+            // reported, which is capped to it already; older clients may still ask for more).
+            let fps_cap = self.cfg.desktop_fps.clamp(15, 240);
             let fps = if p.frame_rate > 1000 {
-                ((p.frame_rate as u32 + 500) / 1000).clamp(15, 144)
+                (p.frame_rate as u32 + 500) / 1000
             } else if p.frame_rate > 0 {
-                (p.frame_rate as u32).clamp(15, 144)
+                p.frame_rate as u32
             } else {
-                self.cfg.desktop_fps.clamp(15, 144)
-            };
+                fps_cap
+            }
+            .clamp(15, fps_cap);
             // Cap per-display desktop bitrate at 60 Mbps on Wi-Fi and 20 Mbps on USB
             // (DP+USB-A adapter cables often link at USB 2.0; 60 Mbps saturates the gadget FIFO
             // and stalls control packets like OperateGameEnvCheckEvent during VR transitions).
@@ -4257,6 +4276,13 @@ impl PeerSession {
         });
     }
 
+    /// Displays as reported to the headset: the refresh rate is capped at the desktop frame rate
+    /// set in the GUI, so the headset asks for exactly that many frames per second and the
+    /// capture, the encoder and the headset run at one rate.
+    fn displays_for_hmd(&self, displays: &[DisplayInfo]) -> Vec<DisplayInfo> {
+        cap_refresh_rates(displays, self.cfg.desktop_fps)
+    }
+
     fn stop_audio_streams(&mut self) {
         for s in self.active_audio_streams.drain(..) {
             self.audio_tx_channels.remove(&s.stream_id);
@@ -4371,4 +4397,28 @@ struct PendingAudioStreams {
     mic_ch: u8,
     mic_rx: mpsc::Receiver<Bytes>,
     streams: Vec<AudioStream>,
+}
+
+#[cfg(test)]
+mod refresh_cap_tests {
+    use super::*;
+
+    fn display(id: &str, khz: i32) -> DisplayInfo {
+        DisplayInfo {
+            display_id: id.into(),
+            refresh_rate_khz: khz,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reported_refresh_rate_follows_the_desktop_frame_rate() {
+        let out = cap_refresh_rates(
+            &[display("1", 240_000), display("2", 60_000), display("3", 0)],
+            90,
+        );
+        let rates: Vec<i32> = out.iter().map(|d| d.refresh_rate_khz).collect();
+        assert_eq!(rates, [90_000, 60_000, 90_000]);
+        assert_eq!(out[0].display_id, "1");
+    }
 }

@@ -58,6 +58,8 @@ imports = [ inputs.pico-connect-linux.nixosModules.default ];
 programs.pico-connect-linux = {
   enable = true;      # 服务端、图形界面、SteamVR 驱动、防火墙端口与设备权限
   patchKWin = true;   # 仅 KDE Plasma 上使用 DP-VR 时需要
+  # cudaSupport：附带 NVIDIA NVRTC，让 NVENC 桌面串流在 GPU 上缩放（非自由软件）。
+  # services.xserver.videoDrivers 含 "nvidia" 时默认开启；AMD/Intel 不需要。
 };
 ```
 
