@@ -53,7 +53,7 @@
 namespace {
 
 constexpr uint32_t kBridgeMagic = 0x5049434Fu; // "PICO"
-constexpr uint32_t kBridgeVersion = 6u;
+constexpr uint32_t kBridgeVersion = 7u;
 constexpr uint32_t kShmMagic = 0x50564B46u;    // "PVKF"
 constexpr uint32_t kEncodedMagic = 0x50454E43u; // "PENC"
 constexpr size_t kShmHeaderSize = 128;
@@ -63,6 +63,19 @@ constexpr size_t kShmSlotCapacity = 256u * 1024u * 1024u;
 constexpr size_t kShmTotalSize = kShmHeaderSize + kShmSlotCapacity;
 constexpr size_t kHandJointCount = 26;
 constexpr size_t kOpenVrBoneCount = 31;
+constexpr size_t kBodyTrackerCount = 8;
+
+// Must match `BridgeBodyTrackerData` in `src/vr/steamvr_bridge.rs` (64 bytes).
+struct BridgeBodyTrackerData {
+    uint32_t active;
+    uint32_t joint_type;
+    float pos[3];
+    float rot[4]; // x, y, z, w
+    float lin_vel[3];
+    float ang_vel[3];
+    uint32_t pad;
+};
+static_assert(sizeof(BridgeBodyTrackerData) == 64, "BridgeBodyTrackerData must be 64 bytes");
 
 // Must match `BridgeHandData` in `src/vr/steamvr_bridge.rs` (792 bytes).
 struct BridgeHandData {
@@ -134,8 +147,11 @@ struct BridgeTrackingPacket {
     float left_eye_rot[4]; // x, y, z, w
     float right_eye_pos[3];
     float right_eye_rot[4]; // x, y, z, w
+    uint32_t tracking_origin;
+    float local_space_height;
+    BridgeBodyTrackerData body_trackers[kBodyTrackerCount];
 };
-static_assert(sizeof(BridgeTrackingPacket) == 1960, "BridgeTrackingPacket must be 1960 bytes");
+static_assert(sizeof(BridgeTrackingPacket) == 2480, "BridgeTrackingPacket must be 2480 bytes");
 
 // Wire header sent over `vr-encoded.sock` (followed immediately by `payload_len` NAL/OBU bytes).
 // Must match `EncodedEyePacketHeader` in `src/vr/steamvr_bridge.rs` (104 bytes).
@@ -5569,6 +5585,74 @@ private:
     vr::VRInputComponentHandle_t skeleton_ = vr::k_ulInvalidInputComponentHandle;
 };
 
+class PicoBodyTrackerDevice : public vr::ITrackedDeviceServerDriver {
+public:
+    PicoBodyTrackerDevice(size_t slot, const char* serial, const char* controller_type)
+        : slot_(slot), serial_(serial), controller_type_(controller_type) {
+        pose_ = MakePose(false, nullptr, nullptr, nullptr, nullptr);
+    }
+
+    vr::EVRInitError Activate(vr::TrackedDeviceIndex_t unObjectId) override {
+        object_id_ = unObjectId;
+        prop_container_ = vr::VRProperties()->TrackedDeviceToPropertyContainer(unObjectId);
+
+        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_SerialNumber_String, serial_);
+        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ModelNumber_String, "PICO Motion Tracker");
+        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ManufacturerName_String, "PICO");
+        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ControllerType_String, controller_type_);
+        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_InputProfilePath_String,
+                                              "{htc}/input/vive_tracker_profile.json");
+        vr::VRProperties()->SetInt32Property(prop_container_, vr::Prop_ControllerRoleHint_Int32,
+                                             vr::TrackedControllerRole_OptOut);
+        vr::VRProperties()->SetInt32Property(prop_container_, vr::Prop_DeviceClass_Int32,
+                                             vr::TrackedDeviceClass_GenericTracker);
+        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_NeverTracked_Bool, false);
+        return vr::VRInitError_None;
+    }
+
+    void Deactivate() override { object_id_ = vr::k_unTrackedDeviceIndexInvalid; }
+    void EnterStandby() override {}
+    void* GetComponent(const char*) override { return nullptr; }
+    void DebugRequest(const char*, char* pchResponseBuffer, uint32_t unResponseBufferSize) override {
+        if (unResponseBufferSize > 0) pchResponseBuffer[0] = '\0';
+    }
+    vr::DriverPose_t GetPose() override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return pose_;
+    }
+
+    void UpdateFromBridge(const BridgeBodyTrackerData& t) {
+        if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
+        const bool active = t.active != 0;
+        vr::DriverPose_t p = MakePose(active, t.pos, t.rot, t.lin_vel, t.ang_vel);
+        if (!active) {
+            p.deviceIsConnected = false;
+            p.poseIsValid = false;
+            p.result = vr::TrackingResult_Running_OutOfRange;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pose_ = p;
+        }
+        if (active || was_connected_) {
+            vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, p, sizeof(vr::DriverPose_t));
+            was_connected_ = active;
+        }
+    }
+
+    size_t slot() const { return slot_; }
+
+private:
+    size_t slot_;
+    const char* serial_;
+    const char* controller_type_;
+    bool was_connected_ = false;
+    uint32_t object_id_ = vr::k_unTrackedDeviceIndexInvalid;
+    vr::PropertyContainerHandle_t prop_container_ = vr::k_ulInvalidPropertyContainer;
+    std::mutex mu_;
+    vr::DriverPose_t pose_{};
+};
+
 class PicoServerDriverProvider : public vr::IServerTrackedDeviceProvider {
 public:
     vr::EVRInitError Init(vr::IVRDriverContext* pDriverContext) override {
@@ -5593,6 +5677,32 @@ public:
         vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_HAND_L_LINUX", vr::TrackedDeviceClass_Controller, left_hand_);
         vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_HAND_R_LINUX", vr::TrackedDeviceClass_Controller, right_hand_);
 
+        static constexpr const char* kTrackerSerials[kBodyTrackerCount] = {
+            "PICO_TRACKER_WAIST_LINUX",
+            "PICO_TRACKER_CHEST_LINUX",
+            "PICO_TRACKER_LFOOT_LINUX",
+            "PICO_TRACKER_RFOOT_LINUX",
+            "PICO_TRACKER_LKNEE_LINUX",
+            "PICO_TRACKER_RKNEE_LINUX",
+            "PICO_TRACKER_LELBOW_LINUX",
+            "PICO_TRACKER_RELBOW_LINUX",
+        };
+        static constexpr const char* kTrackerRoles[kBodyTrackerCount] = {
+            "vive_tracker_waist",
+            "vive_tracker_chest",
+            "vive_tracker_left_foot",
+            "vive_tracker_right_foot",
+            "vive_tracker_left_knee",
+            "vive_tracker_right_knee",
+            "vive_tracker_left_elbow",
+            "vive_tracker_right_elbow",
+        };
+        for (size_t i = 0; i < kBodyTrackerCount; ++i) {
+            body_trackers_[i] = new PicoBodyTrackerDevice(i, kTrackerSerials[i], kTrackerRoles[i]);
+            vr::VRServerDriverHost()->TrackedDeviceAdded(
+                kTrackerSerials[i], vr::TrackedDeviceClass_GenericTracker, body_trackers_[i]);
+        }
+
         running_.store(true);
         io_thread_ = std::thread(&PicoServerDriverProvider::BridgeLoop, this);
         return vr::VRInitError_None;
@@ -5613,12 +5723,26 @@ public:
         delete right_ctrl_; right_ctrl_ = nullptr;
         delete left_hand_; left_hand_ = nullptr;
         delete right_hand_; right_hand_ = nullptr;
+        for (size_t i = 0; i < kBodyTrackerCount; ++i) {
+            delete body_trackers_[i];
+            body_trackers_[i] = nullptr;
+        }
         VR_CLEANUP_SERVER_DRIVER_CONTEXT();
     }
 
     const char* const* GetInterfaceVersions() override { return vr::k_InterfaceVersions; }
 
     void RunFrame() override {
+        if (want_left_hand_add_.exchange(false, std::memory_order_acq_rel) &&
+            !left_hand_added_.load(std::memory_order_acquire) && left_hand_) {
+            vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_HAND_L_LINUX", vr::TrackedDeviceClass_Controller, left_hand_);
+            left_hand_added_.store(true, std::memory_order_release);
+        }
+        if (want_right_hand_add_.exchange(false, std::memory_order_acq_rel) &&
+            !right_hand_added_.load(std::memory_order_acquire) && right_hand_) {
+            vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_HAND_R_LINUX", vr::TrackedDeviceClass_Controller, right_hand_);
+            right_hand_added_.store(true, std::memory_order_release);
+        }
         vr::VREvent_t ev{};
         while (vr::VRServerDriverHost()->PollNextEvent(&ev, sizeof(ev))) {
             if (ev.eventType == vr::VREvent_Input_HapticVibration) {
@@ -5696,6 +5820,11 @@ private:
                 if (right_hand_) {
                     right_hand_->UpdateFromBridge(pkt.right_active != 0, pkt.right_hand);
                 }
+                for (size_t i = 0; i < kBodyTrackerCount; ++i) {
+                    if (body_trackers_[i]) {
+                        body_trackers_[i]->UpdateFromBridge(pkt.body_trackers[i]);
+                    }
+                }
             }
 
             {
@@ -5711,6 +5840,7 @@ private:
     PicoControllerDevice* right_ctrl_ = nullptr;
     PicoHandDevice* left_hand_ = nullptr;
     PicoHandDevice* right_hand_ = nullptr;
+    PicoBodyTrackerDevice* body_trackers_[kBodyTrackerCount]{};
     std::atomic<bool> running_{false};
     std::thread io_thread_;
     std::mutex sock_mu_;

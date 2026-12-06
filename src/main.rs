@@ -256,6 +256,18 @@ struct Args {
     #[arg(long)]
     no_hand_smoothing: bool,
 
+    /// Enable PICO Body Tracking (Motion Tracker 24-joint FBT -> 8 SteamVR generic trackers)
+    #[arg(long)]
+    body_tracking: bool,
+
+    /// Tracking origin level (eye, floor, stage)
+    #[arg(long, value_name = "ORIGIN", default_value = "floor")]
+    tracking_origin: String,
+
+    /// VR play-space height offset in meters
+    #[arg(long, default_value_t = 0.0)]
+    height_offset: f32,
+
     /// Turn off the bare-hand gestures in the SteamVR driver (left palm-up pinch for the
     /// Dashboard, steady pinch clicks, fist as grip); the headset's own pinch values are used
     #[arg(long)]
@@ -742,6 +754,21 @@ async fn main() -> anyhow::Result<()> {
         vrcft_output_mode: VrcftOutputMode::VrcftStandalone,
         enable_eye_tracking: !args.no_eye_tracking,
         enable_hand_tracking: !args.no_hand_tracking,
+        enable_body_tracking: args.body_tracking,
+        body_tracking_alg_mode: 1,
+        body_tracker_mask: 0xFF,
+        tracking_origin: match args.tracking_origin.trim().to_ascii_lowercase().as_str() {
+            "eye" | "eye_level" => pico_connect_linux::vr::session::TrackingOriginLevel::EyeLevel,
+            "stage" | "stage_level" => {
+                pico_connect_linux::vr::session::TrackingOriginLevel::StageLevel
+            }
+            _ => pico_connect_linux::vr::session::TrackingOriginLevel::FloorLevel,
+        },
+        local_space_height: 0.0,
+        height_offset_m: args.height_offset.clamp(-2.0, 2.0),
+        hmd_pose_adjustment: Default::default(),
+        left_ctrl_pose_adjustment: Default::default(),
+        right_ctrl_pose_adjustment: Default::default(),
         hand_gestures: HandGestures {
             smoothing: !args.no_hand_smoothing,
             dashboard: !args.no_hand_gestures,

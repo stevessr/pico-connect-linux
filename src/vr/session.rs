@@ -25,10 +25,14 @@ use crate::media::dynamic_packet::{
 };
 use crate::media::encoder::{VideoEncoderConfig, is_keyframe_au, spawn_raw_frame_encoder};
 use crate::proto::ps_rpc::package_config::PackageType;
+use crate::proto::ps_rpc::pico_connect::{DevicePoseAdjustment, DevicePoseAdjustmentEvent};
 use crate::proto::ps_rpc::{
-    ControllerButtonEvent, ControllerStateEvent, DeviceBatteryVolumesEvent, DevicePose,
-    DevicePoseEvent, DeviceType, EyeTrackingDataEvent, FacialSimulationDataEvent, FovChangedEvent,
-    HandJointLocations, HandJointLocationsEvent, IpdChangedEvent, SideType, ViewLocationsEvent,
+    BodyJointLocationsEvent, ControllerButtonEvent, ControllerStateEvent,
+    DeviceBatteryVolumesEvent, DevicePose, DevicePoseEvent, DeviceTrackingOriginEvent,
+    DeviceType, EyeTrackingDataEvent, FacialSimulationDataEvent, FovChangedEvent,
+    HandJointLocations, HandJointLocationsEvent, IpdChangedEvent, SideType,
+    UpdateBodyTrackerStateEvent, UpdateBodyTrackingStateEvent, UpdateLocalSpaceHeightEvent,
+    ViewLocationsEvent,
 };
 use crate::transport::tcp::PeerSender;
 use crate::vr::face_tracking::{
@@ -51,6 +55,304 @@ fn now_ns() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as i64
+}
+
+fn sanitize_f32(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// Tracking universe / origin level (`ps_rpc.DeviceTrackingOriginEvent.TrackingOriginLevelType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[repr(u32)]
+pub enum TrackingOriginLevel {
+    Undefined = 0,
+    EyeLevel = 1,
+    #[default]
+    FloorLevel = 2,
+    StageLevel = 3,
+}
+
+impl TrackingOriginLevel {
+    pub fn from_proto(v: i32) -> Self {
+        match v {
+            1 => Self::EyeLevel,
+            2 => Self::FloorLevel,
+            3 => Self::StageLevel,
+            _ => Self::Undefined,
+        }
+    }
+}
+
+/// Per-device local pose calibration offset (`ps_rpc.pico_connect.DevicePoseAdjustment`).
+/// Translation `(x, y, z)` is in meters and rotation `(pitch, yaw, roll)` is in degrees.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PoseAdjustment {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub pitch: f32,
+    pub yaw: f32,
+    pub roll: f32,
+}
+
+impl PoseAdjustment {
+    pub fn is_zero(&self) -> bool {
+        self.x.abs() < 1e-6
+            && self.y.abs() < 1e-6
+            && self.z.abs() < 1e-6
+            && self.pitch.abs() < 1e-4
+            && self.yaw.abs() < 1e-4
+            && self.roll.abs() < 1e-4
+    }
+
+    pub fn from_proto(p: &DevicePoseAdjustment) -> Self {
+        Self {
+            x: sanitize_f32(p.x as f32),
+            y: sanitize_f32(p.y as f32),
+            z: sanitize_f32(p.z as f32),
+            pitch: sanitize_f32(p.pitch as f32),
+            yaw: sanitize_f32(p.yaw as f32),
+            roll: sanitize_f32(p.roll as f32),
+        }
+    }
+
+    pub fn to_proto(&self, device_type: DeviceType, hand_side: Option<SideType>) -> DevicePoseAdjustment {
+        DevicePoseAdjustment {
+            device_type: device_type as i32,
+            hand_side: hand_side.map(|s| s as i32),
+            x: self.x as f64,
+            y: self.y as f64,
+            z: self.z as f64,
+            pitch: self.pitch as f64,
+            yaw: self.yaw as f64,
+            roll: self.roll as f64,
+        }
+    }
+
+    pub fn apply_to_pose(&self, pos: &mut [f32; 3], rot: &mut [f32; 4]) {
+        if self.is_zero() {
+            return;
+        }
+        let rotated_offset = quat_rotate_vec(*rot, [self.x, self.y, self.z]);
+        pos[0] += rotated_offset[0];
+        pos[1] += rotated_offset[1];
+        pos[2] += rotated_offset[2];
+        let q_off = euler_deg_to_quat(self.pitch, self.yaw, self.roll);
+        *rot = sanitize_quat(quat_mul(*rot, q_off));
+    }
+}
+
+/// Global VR play-space calibration (yaw recenter + XZ/Y origin offset).
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SpaceCalibration {
+    pub yaw_offset_rad: f32,
+    pub pos_offset: [f32; 3],
+    pub height_offset_m: f32,
+}
+
+impl SpaceCalibration {
+    pub fn is_identity(&self) -> bool {
+        self.yaw_offset_rad.abs() < 1e-6
+            && self.pos_offset[0].abs() < 1e-6
+            && self.pos_offset[1].abs() < 1e-6
+            && self.pos_offset[2].abs() < 1e-6
+            && self.height_offset_m.abs() < 1e-6
+    }
+
+    pub fn apply_to_point_and_rot(
+        &self,
+        pos: &mut [f32; 3],
+        rot: Option<&mut [f32; 4]>,
+        lin_vel: Option<&mut [f32; 3]>,
+    ) {
+        if self.is_identity() {
+            return;
+        }
+        let shifted = [
+            pos[0] + self.pos_offset[0],
+            pos[1] + self.pos_offset[1] + self.height_offset_m,
+            pos[2] + self.pos_offset[2],
+        ];
+        let q_yaw = [
+            0.0,
+            (0.5 * self.yaw_offset_rad).sin(),
+            0.0,
+            (0.5 * self.yaw_offset_rad).cos(),
+        ];
+        *pos = quat_rotate_vec(q_yaw, shifted);
+        if let Some(r) = rot {
+            *r = sanitize_quat(quat_mul(q_yaw, *r));
+        }
+        if let Some(v) = lin_vel {
+            *v = quat_rotate_vec(q_yaw, *v);
+        }
+    }
+}
+
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+fn quat_rotate_vec(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let qv = [v[0], v[1], v[2], 0.0];
+    let q_conj = [-q[0], -q[1], -q[2], q[3]];
+    let res = quat_mul(quat_mul(q, qv), q_conj);
+    [res[0], res[1], res[2]]
+}
+
+fn euler_deg_to_quat(pitch_deg: f32, yaw_deg: f32, roll_deg: f32) -> [f32; 4] {
+    let (sp, cp) = (0.5 * pitch_deg.to_radians()).sin_cos();
+    let (sy, cy) = (0.5 * yaw_deg.to_radians()).sin_cos();
+    let (sr, cr) = (0.5 * roll_deg.to_radians()).sin_cos();
+    let qy = [0.0, sy, 0.0, cy];
+    let qx = [sp, 0.0, 0.0, cp];
+    let qz = [0.0, 0.0, sr, cr];
+    sanitize_quat(quat_mul(qy, quat_mul(qx, qz)))
+}
+
+fn extract_yaw_rad(q: [f32; 4]) -> f32 {
+    // Forward vector is -Z in OpenXR/SteamVR: rotate [0, 0, -1] by q
+    let fwd = quat_rotate_vec(q, [0.0, 0.0, -1.0]);
+    (-fwd[0]).atan2(-fwd[2])
+}
+
+/// PICO Motion Tracker / OpenXR body skeleton joint count (`OpenXrProgramImpl::GetBodyTrackingData`).
+pub const BODY_JOINT_COUNT: usize = 24;
+/// Standard SteamVR FBT tracker joint indices within the 24-joint PICO body skeleton:
+/// Pelvis(0), Spine3/Chest(9), LeftFoot(10), RightFoot(11), LeftKnee(4), RightKnee(5),
+/// LeftElbow(18), RightElbow(19).
+pub const BODY_TRACKER_JOINTS: [usize; 8] = [0, 9, 10, 11, 4, 5, 18, 19];
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct BodyJointSnapshot {
+    pub valid: bool,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4], // x, y, z, w
+    pub lin_vel: [f32; 3],
+    pub ang_vel: [f32; 3],
+}
+
+impl Default for BodyJointSnapshot {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            pos: [0.0; 3],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            lin_vel: [0.0; 3],
+            ang_vel: [0.0; 3],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BodyTrackingSnapshot {
+    pub active: bool,
+    pub calibrated: bool,
+    pub motion_tracker_mode: i32,
+    pub tracking_state_code: i32,
+    pub tracking_status_code: i32,
+    pub connected_tracker_ids: Vec<u32>,
+    pub connected_tracker_sns: Vec<String>,
+    /// Bitmask of enabled slots in `BODY_TRACKER_JOINTS` (default: all 8 enabled = `0xFF`).
+    pub enabled_tracker_mask: u32,
+    #[serde(skip_serializing)]
+    pub last_updated: Option<Instant>,
+    pub joints: [BodyJointSnapshot; BODY_JOINT_COUNT],
+}
+
+impl Default for BodyTrackingSnapshot {
+    fn default() -> Self {
+        Self {
+            active: false,
+            calibrated: false,
+            motion_tracker_mode: 0,
+            tracking_state_code: 0,
+            tracking_status_code: 0,
+            connected_tracker_ids: Vec::new(),
+            connected_tracker_sns: Vec::new(),
+            enabled_tracker_mask: 0xFF,
+            last_updated: None,
+            joints: [BodyJointSnapshot::default(); BODY_JOINT_COUNT],
+        }
+    }
+}
+
+impl BodyTrackingSnapshot {
+    pub fn expire_if_stale(&mut self, now: Instant) -> bool {
+        if self.active
+            && self
+                .last_updated
+                .is_some_and(|t| now.saturating_duration_since(t) > Duration::from_millis(500))
+        {
+            self.active = false;
+            for j in &mut self.joints {
+                j.valid = false;
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn update_from_proto(&mut self, ev: &BodyJointLocationsEvent) {
+        if !ev.is_active {
+            self.active = false;
+            for j in &mut self.joints {
+                j.valid = false;
+            }
+            return;
+        }
+        self.active = true;
+        self.last_updated = Some(Instant::now());
+        for (i, j) in self.joints.iter_mut().enumerate() {
+            let loc = ev.joint_locations.get(i);
+            let gp = ev.global_pose.get(i);
+            let pose_opt = gp.or_else(|| loc.and_then(|l| l.pose.as_ref()));
+            let flags_ok = loc
+                .map(|l| l.location_flags == 0 || (l.location_flags & 0x03) != 0)
+                .unwrap_or(gp.is_some());
+            if flags_ok && let Some(pose) = pose_opt {
+                let p = pose.position.as_ref();
+                let o = pose.orientation.as_ref();
+                let pos = [
+                    sanitize_f32(p.map_or(0.0, |v| v.x)),
+                    sanitize_f32(p.map_or(0.0, |v| v.y)),
+                    sanitize_f32(p.map_or(0.0, |v| v.z)),
+                ];
+                let raw_q = [
+                    o.map_or(0.0, |q| q.x),
+                    o.map_or(0.0, |q| q.y),
+                    o.map_or(0.0, |q| q.z),
+                    o.map_or(1.0, |q| q.w),
+                ];
+                let qn2 = raw_q[0] * raw_q[0]
+                    + raw_q[1] * raw_q[1]
+                    + raw_q[2] * raw_q[2]
+                    + raw_q[3] * raw_q[3];
+                if qn2.is_finite() && qn2 >= 0.5 {
+                    j.valid = true;
+                    j.pos = pos;
+                    j.rot = sanitize_quat(raw_q);
+                } else {
+                    j.valid = false;
+                }
+            } else {
+                j.valid = false;
+            }
+            if let Some(vel) = ev.joint_velocities.get(i) {
+                if let Some(lv) = &vel.linear_velocity {
+                    j.lin_vel = [sanitize_f32(lv.x), sanitize_f32(lv.y), sanitize_f32(lv.z)];
+                }
+                if let Some(av) = &vel.angular_velocity {
+                    j.ang_vel = [sanitize_f32(av.x), sanitize_f32(av.y), sanitize_f32(av.z)];
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -521,6 +823,13 @@ pub struct VrTrackingState {
     pub hand_tracking_active: bool,
     pub left_hand: HandSnapshot,
     pub right_hand: HandSnapshot,
+    pub body_tracking: BodyTrackingSnapshot,
+    pub tracking_origin: TrackingOriginLevel,
+    pub local_space_height: f32,
+    pub hmd_adjustment: PoseAdjustment,
+    pub left_ctrl_adjustment: PoseAdjustment,
+    pub right_ctrl_adjustment: PoseAdjustment,
+    pub space_calibration: SpaceCalibration,
 }
 
 impl Default for VrTrackingState {
@@ -569,6 +878,13 @@ impl Default for VrTrackingState {
             hand_tracking_active: false,
             left_hand: HandSnapshot::default(),
             right_hand: HandSnapshot::default(),
+            body_tracking: BodyTrackingSnapshot::default(),
+            tracking_origin: TrackingOriginLevel::FloorLevel,
+            local_space_height: 0.0,
+            hmd_adjustment: PoseAdjustment::default(),
+            left_ctrl_adjustment: PoseAdjustment::default(),
+            right_ctrl_adjustment: PoseAdjustment::default(),
+            space_calibration: SpaceCalibration::default(),
         }
     }
 }
@@ -727,7 +1043,81 @@ impl VrTrackingHub {
         }
         snap.left_hand.expire_if_stale(now);
         snap.right_hand.expire_if_stale(now);
+        snap.body_tracking.expire_if_stale(now);
         snap.hand_tracking_active = snap.left_hand.active || snap.right_hand.active;
+
+        // Apply per-device pose calibration offsets
+        if snap.hmd.active {
+            snap.hmd_adjustment
+                .apply_to_pose(&mut snap.hmd.position, &mut snap.hmd.orientation);
+        }
+        if snap.left_controller_pose.active {
+            snap.left_ctrl_adjustment.apply_to_pose(
+                &mut snap.left_controller_pose.position,
+                &mut snap.left_controller_pose.orientation,
+            );
+        }
+        if snap.right_controller_pose.active {
+            snap.right_ctrl_adjustment.apply_to_pose(
+                &mut snap.right_controller_pose.position,
+                &mut snap.right_controller_pose.orientation,
+            );
+        }
+
+        // Apply eye-level local space height lift + global VR space calibration
+        let mut eff_cal = snap.space_calibration;
+        if snap.tracking_origin == TrackingOriginLevel::EyeLevel && snap.local_space_height > 0.1 {
+            eff_cal.height_offset_m += snap.local_space_height;
+        }
+        if !eff_cal.is_identity() {
+            eff_cal.apply_to_point_and_rot(
+                &mut snap.hmd.position,
+                Some(&mut snap.hmd.orientation),
+                Some(&mut snap.hmd.linear_velocity),
+            );
+            if snap.left_controller_pose.active {
+                eff_cal.apply_to_point_and_rot(
+                    &mut snap.left_controller_pose.position,
+                    Some(&mut snap.left_controller_pose.orientation),
+                    Some(&mut snap.left_controller_pose.linear_velocity),
+                );
+            }
+            if snap.right_controller_pose.active {
+                eff_cal.apply_to_point_and_rot(
+                    &mut snap.right_controller_pose.position,
+                    Some(&mut snap.right_controller_pose.orientation),
+                    Some(&mut snap.right_controller_pose.linear_velocity),
+                );
+            }
+            for hand in [&mut snap.left_hand, &mut snap.right_hand] {
+                if !hand.active {
+                    continue;
+                }
+                if hand.aim_valid {
+                    eff_cal.apply_to_point_and_rot(
+                        &mut hand.aim_pos,
+                        Some(&mut hand.aim_rot),
+                        None,
+                    );
+                }
+                for j in &mut hand.joints {
+                    if j.valid {
+                        eff_cal.apply_to_point_and_rot(&mut j.pos, Some(&mut j.rot), None);
+                    }
+                }
+            }
+            if snap.body_tracking.active {
+                for j in &mut snap.body_tracking.joints {
+                    if j.valid {
+                        eff_cal.apply_to_point_and_rot(
+                            &mut j.pos,
+                            Some(&mut j.rot),
+                            Some(&mut j.lin_vel),
+                        );
+                    }
+                }
+            }
+        }
         snap
     }
 
@@ -1101,6 +1491,183 @@ impl VrTrackingHub {
         }
     }
 
+    pub fn on_body_tracking(&self, ev: &BodyJointLocationsEvent) {
+        {
+            let mut st = self.state.write().unwrap();
+            let was_active = st.body_tracking.active;
+            st.body_tracking.update_from_proto(ev);
+            if !was_active && st.body_tracking.active {
+                let valid_joints = st.body_tracking.joints.iter().filter(|j| j.valid).count();
+                info!(
+                    valid_joints,
+                    pelvis = ?st.body_tracking.joints[0].pos,
+                    "{}",
+                    crate::i18n::tr(
+                        "first HMD BodyJointLocationsEvent active",
+                        "首帧头显体感追踪 BodyJointLocationsEvent 已激活"
+                    )
+                );
+            }
+        }
+        self.bridge_notify.notify_one();
+        self.broadcast_ipc();
+    }
+
+    pub fn on_body_tracker_state(&self, ev: &UpdateBodyTrackerStateEvent) {
+        {
+            let mut st = self.state.write().unwrap();
+            st.body_tracking.calibrated = ev.calibrate_flag;
+            st.body_tracking.motion_tracker_mode = ev.motion_tracker_mode;
+            st.body_tracking.connected_tracker_ids = ev.connected_tracker_id.clone();
+            st.body_tracking.connected_tracker_sns = ev.connected_tracker_sn.clone();
+        }
+        debug!(
+            calibrated = ev.calibrate_flag,
+            mode = ev.motion_tracker_mode,
+            trackers = ?ev.connected_tracker_id,
+            "HMD UpdateBodyTrackerStateEvent"
+        );
+        self.broadcast_ipc();
+    }
+
+    pub fn on_body_tracking_state(&self, ev: &UpdateBodyTrackingStateEvent) {
+        {
+            let mut st = self.state.write().unwrap();
+            st.body_tracking.tracking_state_code = ev.state_code;
+            st.body_tracking.tracking_status_code = ev.status_code;
+        }
+        debug!(
+            state_code = ev.state_code,
+            status_code = ev.status_code,
+            error_code = ev.error_code,
+            bands = ev.connect_band_count,
+            "HMD UpdateBodyTrackingStateEvent"
+        );
+    }
+
+    pub fn set_body_tracking_active(&self, active: bool) {
+        {
+            let mut st = self.state.write().unwrap();
+            st.body_tracking.active = active;
+            if !active {
+                for j in &mut st.body_tracking.joints {
+                    j.valid = false;
+                }
+            }
+        }
+        self.bridge_notify.notify_one();
+    }
+
+    pub fn set_body_tracker_enabled_mask(&self, mask: u32) {
+        self.state.write().unwrap().body_tracking.enabled_tracker_mask = mask;
+        self.bridge_notify.notify_one();
+    }
+
+    pub fn on_tracking_origin(&self, ev: &DeviceTrackingOriginEvent) {
+        let level = TrackingOriginLevel::from_proto(ev.level);
+        self.state.write().unwrap().tracking_origin = level;
+        info!(origin = ?level, "HMD DeviceTrackingOriginEvent updated");
+        self.bridge_notify.notify_one();
+        self.broadcast_ipc();
+    }
+
+    pub fn set_tracking_origin(&self, level: TrackingOriginLevel) {
+        self.state.write().unwrap().tracking_origin = level;
+        self.bridge_notify.notify_one();
+        self.broadcast_ipc();
+    }
+
+    pub fn on_local_space_height(&self, ev: &UpdateLocalSpaceHeightEvent) {
+        let h = sanitize_f32(ev.height).clamp(-3.0, 5.0);
+        self.state.write().unwrap().local_space_height = h;
+        info!(height_m = h, "HMD UpdateLocalSpaceHeightEvent updated");
+        self.bridge_notify.notify_one();
+        self.broadcast_ipc();
+    }
+
+    pub fn set_local_space_height(&self, height: f32) {
+        let h = sanitize_f32(height).clamp(-3.0, 5.0);
+        self.state.write().unwrap().local_space_height = h;
+        self.bridge_notify.notify_one();
+        self.broadcast_ipc();
+    }
+
+    pub fn set_height_offset(&self, offset_m: f32) {
+        let h = sanitize_f32(offset_m).clamp(-2.0, 2.0);
+        self.state.write().unwrap().space_calibration.height_offset_m = h;
+        self.bridge_notify.notify_one();
+        self.broadcast_ipc();
+    }
+
+    pub fn on_device_pose_adjustment(&self, ev: &DevicePoseAdjustmentEvent) {
+        {
+            let mut st = self.state.write().unwrap();
+            for adj in &ev.data_arr {
+                let val = PoseAdjustment::from_proto(adj);
+                match (
+                    DeviceType::try_from(adj.device_type).ok(),
+                    adj.hand_side.and_then(|s| SideType::try_from(s).ok()),
+                ) {
+                    (Some(DeviceType::KDeviceTypeHead), _) => st.hmd_adjustment = val,
+                    (Some(DeviceType::KDeviceTypeHandController), Some(SideType::KSideLeft)) => {
+                        st.left_ctrl_adjustment = val
+                    }
+                    (Some(DeviceType::KDeviceTypeHandController), Some(SideType::KSideRight)) => {
+                        st.right_ctrl_adjustment = val
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.bridge_notify.notify_one();
+        self.broadcast_ipc();
+    }
+
+    pub fn set_pose_adjustments(
+        &self,
+        hmd: PoseAdjustment,
+        left_ctrl: PoseAdjustment,
+        right_ctrl: PoseAdjustment,
+    ) {
+        {
+            let mut st = self.state.write().unwrap();
+            st.hmd_adjustment = hmd;
+            st.left_ctrl_adjustment = left_ctrl;
+            st.right_ctrl_adjustment = right_ctrl;
+        }
+        self.bridge_notify.notify_one();
+        self.broadcast_ipc();
+    }
+
+    pub fn recenter_vr_space(&self) {
+        {
+            let mut st = self.state.write().unwrap();
+            let raw_pos = st.hmd.position;
+            let raw_yaw = extract_yaw_rad(st.hmd.orientation);
+            st.space_calibration.pos_offset = [-raw_pos[0], 0.0, -raw_pos[2]];
+            st.space_calibration.yaw_offset_rad = -raw_yaw;
+            info!(
+                yaw_deg = (-raw_yaw).to_degrees(),
+                pos_offset = ?st.space_calibration.pos_offset,
+                "VR play space recentered to current HMD pose"
+            );
+        }
+        self.bridge_notify.notify_one();
+        self.broadcast_ipc();
+    }
+
+    pub fn reset_space_calibration(&self) {
+        {
+            let mut st = self.state.write().unwrap();
+            st.space_calibration = SpaceCalibration::default();
+            st.hmd_adjustment = PoseAdjustment::default();
+            st.left_ctrl_adjustment = PoseAdjustment::default();
+            st.right_ctrl_adjustment = PoseAdjustment::default();
+        }
+        self.bridge_notify.notify_one();
+        self.broadcast_ipc();
+    }
+
     /// Clear transient VR controller & hand tracking active flags (called on VR stop or disconnect).
     pub fn reset_tracking_inputs(&self) {
         let mut st = self.state.write().unwrap();
@@ -1111,6 +1678,10 @@ impl VrTrackingHub {
         st.hand_tracking_active = false;
         st.left_hand.clear_active();
         st.right_hand.clear_active();
+        st.body_tracking.active = false;
+        for j in &mut st.body_tracking.joints {
+            j.valid = false;
+        }
     }
 
     fn broadcast_ipc(&self) {
@@ -2093,5 +2664,103 @@ mod tests {
         });
         let s4 = hub.snapshot();
         assert!(s4.left_controller_pose.active);
+    }
+
+    #[test]
+    fn body_tracking_origin_height_and_pose_calibration() {
+        let hub = VrTrackingHub::new();
+
+        // 1. Body tracking 24 joints
+        let mut joints = Vec::with_capacity(BODY_JOINT_COUNT);
+        for i in 0..BODY_JOINT_COUNT {
+            joints.push(crate::proto::ps_rpc::BodyJointLocation {
+                location_flags: 0x3,
+                pose: Some(Pose {
+                    position: Some(Vector {
+                        x: i as f32 * 0.01,
+                        y: 1.0,
+                        z: 0.0,
+                    }),
+                    orientation: Some(Quaternion {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                        w: 1.0,
+                    }),
+                }),
+                radius: 0.05,
+            });
+        }
+        hub.on_body_tracking(&BodyJointLocationsEvent {
+            timestamp_ns: 100,
+            is_active: true,
+            joint_locations: joints,
+            ..Default::default()
+        });
+        hub.on_body_tracker_state(&UpdateBodyTrackerStateEvent {
+            calibrate_flag: true,
+            motion_tracker_mode: 1,
+            connected_tracker_id: vec![1, 2, 3],
+            connected_tracker_sn: vec!["SN1".into()],
+        });
+
+        let s1 = hub.snapshot();
+        assert!(s1.body_tracking.active);
+        assert!(s1.body_tracking.calibrated);
+        assert_eq!(s1.body_tracking.connected_tracker_ids, vec![1, 2, 3]);
+        assert!((s1.body_tracking.joints[10].pos[0] - 0.10).abs() < 1e-5);
+
+        // 2. Tracking origin EyeLevel + LocalSpaceHeight lifts poses
+        hub.on_tracking_origin(&DeviceTrackingOriginEvent {
+            level: TrackingOriginLevel::EyeLevel as i32,
+        });
+        hub.on_local_space_height(&UpdateLocalSpaceHeightEvent { height: 1.65 });
+        hub.on_device_pose(&DevicePoseEvent {
+            timestamp_ns: 200,
+            pose_arr: vec![DevicePose {
+                device_type: DeviceType::KDeviceTypeHead as i32,
+                active: true,
+                position: Some(Vector {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 2.0,
+                }),
+                rotation: Some(Quaternion {
+                    x: 0.0,
+                    y: std::f32::consts::FRAC_1_SQRT_2,
+                    z: 0.0,
+                    w: std::f32::consts::FRAC_1_SQRT_2,
+                }),
+                ..Default::default()
+            }],
+        });
+
+        let s2 = hub.snapshot();
+        assert_eq!(s2.tracking_origin, TrackingOriginLevel::EyeLevel);
+        assert!((s2.hmd.position[1] - 1.65).abs() < 1e-4);
+
+        // 3. Per-device pose adjustment + space recenter
+        hub.on_device_pose_adjustment(&DevicePoseAdjustmentEvent {
+            data_arr: vec![DevicePoseAdjustment {
+                device_type: DeviceType::KDeviceTypeHead as i32,
+                hand_side: None,
+                x: 0.0,
+                y: 0.1,
+                z: 0.0,
+                pitch: 0.0,
+                yaw: 0.0,
+                roll: 0.0,
+            }],
+        });
+        hub.recenter_vr_space();
+        let s3 = hub.snapshot();
+        assert!(s3.hmd.position[0].abs() < 1e-4);
+        assert!(s3.hmd.position[2].abs() < 1e-4);
+        assert!((s3.hmd.position[1] - 1.75).abs() < 1e-4);
+
+        hub.reset_space_calibration();
+        let s4 = hub.snapshot();
+        assert!((s4.hmd.position[0] - 1.0).abs() < 1e-4);
+        assert!((s4.hmd.position[2] - 2.0).abs() < 1e-4);
     }
 }

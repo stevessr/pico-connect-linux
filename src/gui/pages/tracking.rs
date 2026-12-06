@@ -4,7 +4,7 @@ use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 use pico_connect_linux::vr::face_tracking::{
     FaceTrackingMode, PICO_BLENDSHAPE_NAMES, VrcftOutputMode,
 };
-use pico_connect_linux::vr::session::HandSnapshot;
+use pico_connect_linux::vr::session::{HandSnapshot, TrackingOriginLevel};
 use pico_connect_linux::vr::steamvr_install::HandGestures;
 
 use crate::state::Gui;
@@ -81,6 +81,53 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             s.push_tracking();
         }),
     ));
+    rows.push(item(
+        k,
+        s.t("体感追踪 (Motion Tracker)", "Body tracking (Motion Tracker)"),
+        switch(k, c.enable_body_tracking, |s| {
+            s.cfg.enable_body_tracking = !s.cfg.enable_body_tracking;
+            s.push_tracking();
+        }),
+    ));
+    if c.enable_body_tracking {
+        let alg_modes = [
+            ("swift", 0i32, s.t("低功耗模式", "Swift / low power")),
+            ("full", 1i32, s.t("高精度全身", "High accuracy")),
+        ];
+        let alg_id = alg_modes
+            .iter()
+            .find(|m| m.1 == c.body_tracking_alg_mode)
+            .map_or("full", |m| m.0);
+        let alg_ids = alg_modes.map(|m| (m.0, m.1));
+        rows.push(item(
+            k,
+            s.t("体感算法模式", "Body tracking mode"),
+            select(
+                s,
+                k,
+                layer,
+                "body-alg",
+                alg_modes.iter().map(|m| (m.0, m.2.to_owned())).collect(),
+                alg_id,
+                move |s, v| {
+                    if let Some(m) = alg_ids.iter().find(|m| m.0 == v) {
+                        s.cfg.body_tracking_alg_mode = m.1;
+                        s.push_tracking();
+                    }
+                },
+            ),
+        ));
+        rows.push(item(
+            k,
+            s.t("头显体感校准", "Body tracker calibration"),
+            Button::new(s.t("启动头显校准", "Launch calib app"))
+                .variant(ButtonVariant::Outline)
+                .on_press(|s: &mut Gui| {
+                    s.start_body_calib(1);
+                })
+                .build(k),
+        ));
+    }
     let tracking = group(
         k,
         s.t("追踪", "Tracking"),
@@ -327,6 +374,119 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                 .child(hand(s.t("右手", "Right"), &vr.right_hand)),
         );
 
+    // ---- VR Space, Tracking Origin & Pose Calibration -----------------------------------
+    let origin_modes = [
+        ("floor", TrackingOriginLevel::FloorLevel, s.t("地面原点 (Floor)", "Floor level")),
+        ("eye", TrackingOriginLevel::EyeLevel, s.t("眼平原点 (Eye)", "Eye level")),
+        ("stage", TrackingOriginLevel::StageLevel, s.t("舞台边界 (Stage)", "Stage level")),
+    ];
+    let origin_id = origin_modes
+        .iter()
+        .find(|m| m.1 == c.tracking_origin)
+        .map_or("floor", |m| m.0);
+    let origin_ids = origin_modes.map(|m| (m.0, m.1));
+    let space_group = group(
+        k,
+        s.t("VR 空间与校准", "VR Space & Calibration"),
+        Some(crate::ui::tag(k, s.t("实时生效", "Live"))),
+        vec![
+            item(
+                k,
+                s.t("追踪原点", "Tracking origin"),
+                select(
+                    s,
+                    k,
+                    layer,
+                    "tracking-origin",
+                    origin_modes.iter().map(|m| (m.0, m.2.to_owned())).collect(),
+                    origin_id,
+                    move |s, v| {
+                        if let Some(m) = origin_ids.iter().find(|m| m.0 == v) {
+                            s.cfg.tracking_origin = m.1;
+                            s.push_space_calibration();
+                        }
+                    },
+                ),
+            ),
+            item(
+                k,
+                s.t(
+                    "地面高度微调 (m)",
+                    "Height offset (m)",
+                ),
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        Button::new("-0.05")
+                            .variant(ButtonVariant::Outline)
+                            .on_press(|s: &mut Gui| {
+                                s.cfg.height_offset_m = (s.cfg.height_offset_m - 0.05).clamp(-1.5, 1.5);
+                                s.push_space_calibration();
+                            })
+                            .build(k),
+                    )
+                    .child(mono(k, format!("{:+.2} m", c.height_offset_m)))
+                    .child(
+                        Button::new("+0.05")
+                            .variant(ButtonVariant::Outline)
+                            .on_press(|s: &mut Gui| {
+                                s.cfg.height_offset_m = (s.cfg.height_offset_m + 0.05).clamp(-1.5, 1.5);
+                                s.push_space_calibration();
+                            })
+                            .build(k),
+                    ),
+            ),
+            item(
+                k,
+                s.t("空间重置 / 居前", "Recenter / reset VR space"),
+                row()
+                    .gap(8.0)
+                    .child(
+                        Button::new(s.t("以当前朝向居前", "Recenter here"))
+                            .variant(ButtonVariant::Outline)
+                            .on_press(|s: &mut Gui| {
+                                s.recenter_vr_space();
+                            })
+                            .build(k),
+                    )
+                    .child(
+                        Button::new(s.t("清除校准", "Reset calibration"))
+                            .variant(ButtonVariant::Outline)
+                            .on_press(|s: &mut Gui| {
+                                s.reset_vr_space_calibration();
+                            })
+                            .build(k),
+                    ),
+            ),
+        ],
+    );
+
+    let body_valid = vr
+        .body_tracking
+        .joints
+        .iter()
+        .filter(|j| j.valid)
+        .count();
+    let body_card = panel(k)
+        .w_full()
+        .child(card_head(
+            k,
+            s.t("体感追踪 (24 关节 / 8 追踪器)", "Body Tracking (24 joints / 8 trackers)"),
+            live(vr.body_tracking.active),
+        ))
+        .child(mono(
+            k,
+            format!(
+                "joints {}/24 · calibrated={} · trackers={:?} · origin={:?} ({:+.2}m)",
+                body_valid,
+                vr.body_tracking.calibrated,
+                vr.body_tracking.connected_tracker_ids,
+                vr.tracking_origin,
+                vr.local_space_height,
+            ),
+        ));
+
     page(
         k,
         s.t("面部与眼动", "Face & Eyes"),
@@ -334,6 +494,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         vec![
             tracking,
             gestures,
+            space_group,
             osc,
             row()
                 .w_full()
@@ -342,6 +503,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                 .child(face)
                 .child(eyes),
             hands,
+            body_card,
         ],
     )
 }

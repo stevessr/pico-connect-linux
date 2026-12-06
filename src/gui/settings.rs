@@ -16,7 +16,9 @@ use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
 use pico_connect_linux::runtime::NetworkPriority;
 use pico_connect_linux::session::ServerConfig;
 use pico_connect_linux::vr::face_tracking::{FaceTrackingMode, VrcftOutputMode};
-use pico_connect_linux::vr::session::VrFrameSource;
+use pico_connect_linux::vr::session::{
+    PoseAdjustment, TrackingOriginLevel, VrFrameSource,
+};
 use pico_connect_linux::vr::steamvr_install::HandGestures;
 
 use crate::state::{DEFAULT_PORT, Gui, Lang};
@@ -73,6 +75,15 @@ pub struct Settings {
     pub face_tracking_mode: FaceTrackingMode,
     pub eye_tracking: bool,
     pub hand_tracking: bool,
+    pub body_tracking: bool,
+    pub body_tracking_alg_mode: i32,
+    pub body_tracker_mask: u32,
+    pub tracking_origin: TrackingOriginLevel,
+    pub local_space_height: f32,
+    pub height_offset_m: f32,
+    pub hmd_pose_adjustment: PoseAdjustment,
+    pub left_ctrl_pose_adjustment: PoseAdjustment,
+    pub right_ctrl_pose_adjustment: PoseAdjustment,
     pub hand_gestures: HandGestures,
     pub vrcft_output_mode: VrcftOutputMode,
     pub osc_enabled: bool,
@@ -137,6 +148,15 @@ impl Settings {
             face_tracking_mode: c.face_tracking_mode,
             eye_tracking: c.enable_eye_tracking,
             hand_tracking: c.enable_hand_tracking,
+            body_tracking: c.enable_body_tracking,
+            body_tracking_alg_mode: c.body_tracking_alg_mode,
+            body_tracker_mask: c.body_tracker_mask,
+            tracking_origin: c.tracking_origin,
+            local_space_height: c.local_space_height,
+            height_offset_m: c.height_offset_m,
+            hmd_pose_adjustment: c.hmd_pose_adjustment,
+            left_ctrl_pose_adjustment: c.left_ctrl_pose_adjustment,
+            right_ctrl_pose_adjustment: c.right_ctrl_pose_adjustment,
             hand_gestures: c.hand_gestures,
             vrcft_output_mode: c.vrcft_output_mode,
             osc_enabled: c.osc_enabled,
@@ -195,6 +215,20 @@ impl Settings {
         c.face_tracking_mode = self.face_tracking_mode;
         c.enable_eye_tracking = self.eye_tracking;
         c.enable_hand_tracking = self.hand_tracking;
+        c.enable_body_tracking = self.body_tracking;
+        c.network_priority = if !self.usb && self.network_priority == NetworkPriority::WiredFirst {
+            NetworkPriority::WirelessOnly
+        } else {
+            self.network_priority
+        };
+        c.body_tracking_alg_mode = self.body_tracking_alg_mode;
+        c.body_tracker_mask = self.body_tracker_mask;
+        c.tracking_origin = self.tracking_origin;
+        c.local_space_height = self.local_space_height;
+        c.height_offset_m = self.height_offset_m;
+        c.hmd_pose_adjustment = self.hmd_pose_adjustment;
+        c.left_ctrl_pose_adjustment = self.left_ctrl_pose_adjustment;
+        c.right_ctrl_pose_adjustment = self.right_ctrl_pose_adjustment;
         c.hand_gestures = self.hand_gestures;
         c.vrcft_output_mode = self.vrcft_output_mode;
         c.osc_enabled = self.osc_enabled;
@@ -215,20 +249,6 @@ impl Settings {
     }
 
     pub fn load() -> Option<Self> {
-        c.enable_body_tracking = self.body_tracking;
-        c.network_priority = if !self.usb && self.network_priority == NetworkPriority::WiredFirst {
-            NetworkPriority::WirelessOnly
-        } else {
-            self.network_priority
-        };
-        c.body_tracking_alg_mode = self.body_tracking_alg_mode;
-        c.body_tracker_mask = self.body_tracker_mask;
-        c.tracking_origin = self.tracking_origin;
-        c.local_space_height = self.local_space_height;
-        c.height_offset_m = self.height_offset_m;
-        c.hmd_pose_adjustment = self.hmd_pose_adjustment;
-        c.left_ctrl_pose_adjustment = self.left_ctrl_pose_adjustment;
-        c.right_ctrl_pose_adjustment = self.right_ctrl_pose_adjustment;
         let bytes = std::fs::read(path()?).ok()?;
         match serde_json::from_slice(&bytes) {
             Ok(s) => Some(s),

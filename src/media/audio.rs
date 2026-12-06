@@ -16,7 +16,7 @@
 use std::os::fd::{AsRawFd, RawFd};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use bytes::Bytes;
 use tokio::io::AsyncReadExt;
@@ -275,6 +275,7 @@ fn write_mic_pcm(fd: RawFd, pcm: &[u8]) -> std::io::Result<usize> {
 pub fn spawn_audio_sender(
     sender: PeerSender,
     channel: Arc<AtomicU8>,
+    paused: Arc<AtomicBool>,
     mut stop_rx: watch::Receiver<bool>,
     routing: AudioRouting,
 ) {
@@ -333,6 +334,9 @@ pub fn spawn_audio_sender(
                         res = stdout.read_exact(&mut buf) => {
                             match res {
                                 Ok(_) => {
+                                    if paused.load(Ordering::Relaxed) {
+                                        continue;
+                                    }
                                     let ch = channel.load(Ordering::Relaxed);
                                     if sender
                                         .try_send_audio(ch, Bytes::copy_from_slice(&buf))

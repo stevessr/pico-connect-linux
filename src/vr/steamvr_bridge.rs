@@ -21,10 +21,12 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::proto::ps_rpc::{ControllerVibrationEvent, SideType};
-use crate::vr::session::{HAND_JOINT_COUNT, HandSnapshot, VrTrackingHub};
+use crate::vr::session::{
+    BODY_TRACKER_JOINTS, HAND_JOINT_COUNT, HandSnapshot, VrTrackingHub,
+};
 
 pub const BRIDGE_MAGIC: u32 = 0x5049_434F; // "PICO"
-pub const BRIDGE_VERSION: u32 = 6;
+pub const BRIDGE_VERSION: u32 = 7;
 pub const SHM_MAGIC: u32 = 0x5056_4B46; // "PVKF" (PICO Vulkan Frame)
 pub const ENCODED_MAGIC: u32 = 0x5045_4E43; // "PENC" (Zero-copy NVENC encoded eye frame)
 pub const SHM_MAX_W: usize = 16384;
@@ -122,7 +124,36 @@ impl From<&HandSnapshot> for BridgeHandData {
     }
 }
 
-/// Binary tracking packet sent from Rust server -> C++ `driver_pico_linux.so` over `vr-bridge.sock` (1960 bytes).
+pub const BODY_TRACKER_COUNT: usize = 8;
+
+/// Binary SteamVR generic tracker payload sent per body tracker in `BridgeTrackingPacket` (64 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct BridgeBodyTrackerData {
+    pub active: u32,
+    pub joint_type: u32,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4], // x, y, z, w
+    pub lin_vel: [f32; 3],
+    pub ang_vel: [f32; 3],
+    pub pad: u32,
+}
+
+impl Default for BridgeBodyTrackerData {
+    fn default() -> Self {
+        Self {
+            active: 0,
+            joint_type: 0,
+            pos: [0.0; 3],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            lin_vel: [0.0; 3],
+            ang_vel: [0.0; 3],
+            pad: 0,
+        }
+    }
+}
+
+/// Binary tracking packet sent from Rust server -> C++ `driver_pico_linux.so` over `vr-bridge.sock` (2480 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BridgeTrackingPacket {
@@ -186,6 +217,11 @@ pub struct BridgeTrackingPacket {
     pub left_eye_rot: [f32; 4], // x, y, z, w
     pub right_eye_pos: [f32; 3],
     pub right_eye_rot: [f32; 4], // x, y, z, w
+    // Tracking origin (0=undef, 1=eye, 2=floor, 3=stage) & local space height (m)
+    pub tracking_origin: u32,
+    pub local_space_height: f32,
+    // 8-slot Full-Body Tracking (PICO Motion Tracker)
+    pub body_trackers: [BridgeBodyTrackerData; BODY_TRACKER_COUNT],
 }
 
 /// Wire header sent from `driver_pico_linux.so` zero-copy NVENC over `vr-encoded.sock` (104 bytes).
@@ -210,7 +246,8 @@ pub struct EncodedEyePacketHeader {
     pub encode_finish_ms: i64,
 }
 
-const _: () = assert!(std::mem::size_of::<BridgeTrackingPacket>() == 1960);
+const _: () = assert!(std::mem::size_of::<BridgeBodyTrackerData>() == 64);
+const _: () = assert!(std::mem::size_of::<BridgeTrackingPacket>() == 2480);
 const _: () = assert!(std::mem::size_of::<EncodedEyePacketHeader>() == 104);
 
 /// Binary haptic feedback packet sent from C++ `driver_pico_linux.so` -> Rust server.
@@ -389,6 +426,27 @@ pub fn spawn_steamvr_driver_bridge(
                                             left_eye_rot: snap.left_eye_rot,
                                             right_eye_pos: snap.right_eye_pos,
                                             right_eye_rot: snap.right_eye_rot,
+                                            tracking_origin: snap.tracking_origin as u32,
+                                            local_space_height: snap.local_space_height,
+                                            body_trackers: std::array::from_fn(|slot| {
+                                                let j_idx = BODY_TRACKER_JOINTS[slot];
+                                                let enabled = (snap.body_tracking.enabled_tracker_mask
+                                                    & (1u32 << slot))
+                                                    != 0;
+                                                let j = snap.body_tracking.joints[j_idx];
+                                                let active = snap.body_tracking.active
+                                                    && enabled
+                                                    && j.valid;
+                                                BridgeBodyTrackerData {
+                                                    active: u32::from(active),
+                                                    joint_type: j_idx as u32,
+                                                    pos: j.pos,
+                                                    rot: j.rot,
+                                                    lin_vel: j.lin_vel,
+                                                    ang_vel: j.ang_vel,
+                                                    pad: 0,
+                                                }
+                                            }),
                                         };
                                         let bytes = unsafe {
                                             std::slice::from_raw_parts(
@@ -677,7 +735,8 @@ mod tests {
     #[test]
     fn bridge_abi_struct_sizes_match_cpp() {
         assert_eq!(std::mem::size_of::<BridgeHandData>(), 792);
-        assert_eq!(std::mem::size_of::<BridgeTrackingPacket>(), 1960);
+        assert_eq!(std::mem::size_of::<BridgeBodyTrackerData>(), 64);
+        assert_eq!(std::mem::size_of::<BridgeTrackingPacket>(), 2480);
         assert_eq!(std::mem::size_of::<EncodedEyePacketHeader>(), 104);
         assert_eq!(std::mem::size_of::<BridgeHapticPacket>(), 20);
         assert_eq!(std::mem::size_of::<ShmFrameHeader>(), 128);

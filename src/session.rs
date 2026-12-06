@@ -26,6 +26,7 @@ use tracing::{debug, info, trace, warn};
 use uuid::Uuid;
 
 use crate::desktop::capture::spawn_desktop_video_streamer;
+use crate::desktop::cursor::CursorStyleObserver;
 use crate::desktop::display::{
     apply_os_display_layout, detect_displays, detect_logical_rects, set_pico_hmd_outputs_enabled,
 };
@@ -42,42 +43,47 @@ use crate::proto::ps_rpc::audio_codec_config::AudioCodecType;
 use crate::proto::ps_rpc::package_config::PackageType;
 use crate::proto::ps_rpc::pico_connect::{
     AddVirtualDisplayRequest, AddVirtualDisplayResponse, ApplyConnectPermissionRequest,
-    ApplyConnectPermissionResponse, ChangeConfigEvent, ChangeDisplayStreamingParamRequest,
-    ChangeDisplayStreamingParamResponse, ChangeDisplayWindowLayoutEvent, ChangeFrameRateEvent,
-    ChangeHalfFrameRateFlagEvent, ClipboardUpdateEvent, CloseDisplayRequest, CloseDisplayResponse,
+    ApplyConnectPermissionResponse, BodyTrackerConfig, ChangeAudioPauseStateEvent,
+    ChangeAudioStreamParamEvent, ChangeBodyTrackerConfigEvent, ChangeConfigEvent,
+    ChangeDisplayStreamingParamRequest, ChangeDisplayStreamingParamResponse,
+    ChangeDisplayWindowLayoutEvent, ChangeFrameRateEvent, ChangeHalfFrameRateFlagEvent,
+    ClipboardUpdateEvent, CloseDisplayRequest, CloseDisplayResponse,
     ConnectToExternalDeviceRequest, ConnectToExternalDeviceResponse, DesktopStreamingHmdEvent,
-    DisconnectFromPeerDeviceRequest, DisconnectFromPeerDeviceResponse, DisplayInfo,
-    DisplayStreamingParam, DisplayType, DynamicCommandEvent, GetSteamVrStateRequest,
+    DevicePoseAdjustmentEvent, DisconnectFromPeerDeviceRequest, DisconnectFromPeerDeviceResponse,
+    DisplayInfo, DisplayStreamingParam, DisplayType, DynamicCommandEvent, GetSteamVrStateRequest,
     GetSteamVrStateResponse, InitializeSteamVrDriverRequest, InitializeSteamVrDriverResponse,
     InputDeviceEvent, InputDeviceType, LaunchDisplayRequest, LaunchDisplayResponse,
-    LaunchSteamVrRequest, LaunchSteamVrResponse, MotionEvent, MultiMotionEvent, MultipleTouchEvent,
-    OperateGameEnvCheckEvent, PchActiveEvent, PchEnableEvent, PchRequestEvent, PchWindowMapEvent,
-    PicoConnectAppInfo, PicoConnectStateType, ResetConnectPermissionEvent, Resolution,
-    SetDisplayResolutionRequest, SetDisplayResolutionResponse, SetPrivacyModeRequest,
-    SetPrivacyModeResponse, SetStreamingSessionParamRequest, SetStreamingSessionParamResponse,
-    StartDisplayDetectRequest, StartDisplayDetectResponse, StartDisplayStreamingRequest,
-    StartDisplayStreamingResponse, StartSteamVrDriverRequest, StartSteamVrDriverResponse,
-    StartSteamVrStreamingRequest, StartSteamVrStreamingResponse, SteamVrState,
-    StopDisplayDetectRequest, StopDisplayDetectResponse, StopDisplayStreamingRequest,
-    StopDisplayStreamingResponse, StopSteamVrDriverRequest, StopSteamVrDriverResponse,
-    StopSteamVrStreamingRequest, StopSteamVrStreamingResponse, StreamingContentType,
-    UpdateDesktopStreamingStatisticsEvent, UpdateDeviceStateEvent, UpdateDisplayLayoutEvent,
-    UpdateGameEnvStateEvent, UpdateSteamVrStateEvent, UpdateStreamingStatisticsEvent,
-    XrShellInputButtonEvent,
+    LaunchSteamVrRequest, LaunchSteamVrResponse, MotionEvent, MouseCursorStyle,
+    MouseCursorStyleEvent, MultiMotionEvent, MultipleTouchEvent, OperateGameEnvCheckEvent,
+    PchActiveEvent, PchEnableEvent, PchRequestEvent, PchWindowMapEvent, PicoConnectAppInfo,
+    PicoConnectStateType, ResetConnectPermissionEvent, Resolution, SetDisplayResolutionRequest,
+    SetDisplayResolutionResponse, SetPrivacyModeRequest, SetPrivacyModeResponse,
+    SetStreamingSessionParamRequest, SetStreamingSessionParamResponse, StartDisplayDetectRequest,
+    StartDisplayDetectResponse, StartDisplayStreamingRequest, StartDisplayStreamingResponse,
+    StartSteamVrDriverRequest, StartSteamVrDriverResponse, StartSteamVrStreamingRequest,
+    StartSteamVrStreamingResponse, SteamVrState, StopDisplayDetectRequest,
+    StopDisplayDetectResponse, StopDisplayStreamingRequest, StopDisplayStreamingResponse,
+    StopSteamVrDriverRequest, StopSteamVrDriverResponse, StopSteamVrStreamingRequest,
+    StopSteamVrStreamingResponse, StreamingContentType, UpdateDesktopStreamingStatisticsEvent,
+    UpdateDeviceStateEvent, UpdateDisplayLayoutEvent, UpdateGameEnvStateEvent,
+    UpdateSteamVrStateEvent, UpdateStreamingStatisticsEvent, XrShellInputButtonEvent,
 };
 use crate::proto::ps_rpc::video_codec_config::{VideoBitDepth, VideoCodecType};
 use crate::proto::ps_rpc::{
-    AllocateSwitchChannelEvent, AudioCodecConfig, AudioStream, ChangeEyeTrackingStateEvent,
-    ChangeFaceTrackingStateEvent, ChangeHandTrackingStateEvent, ClockSyncReq, ClockSyncResp,
-    CompatibleConnectPeerServiceReq, CompatibleConnectPeerServiceResp,
-    CompatibleServiceEventNotify, ConnectPeerServiceReq, ConnectPeerServiceResp, ConnectionConfig,
-    ConnectionType, ControllerButtonEvent, ControllerStateEvent, ControllerVibrationEvent,
-    CreateSessionReq, CreateSessionResp, DeviceBatteryVolumesEvent, DeviceInfo, DevicePoseEvent,
-    Direction, DisconnectPeerServiceReq, DisconnectPeerServiceResp, EventMessage, EventStream,
-    EyeTrackingDataEvent, FacialSimulationDataEvent, FovChangedEvent, HandJointLocationsEvent,
-    IpdChangedEvent, KeepAliveReq, KeepAliveResp, PackageConfig, ReleaseSwitchChannelEvent,
-    ServiceInfo, SessionParam, StreamingServiceType, UpdateSessionStateReq, UpdateSessionStateResp,
-    VideoCodecConfig, VideoStream, ViewLocationsEvent,
+    AllocateSwitchChannelEvent, AudioCodecConfig, AudioStream, BodyJointLocationsEvent,
+    ChangeBodyTrackingStateEvent, ChangeEyeTrackingStateEvent, ChangeFaceTrackingStateEvent,
+    ChangeHandTrackingStateEvent, ClockSyncReq, ClockSyncResp, CompatibleConnectPeerServiceReq,
+    CompatibleConnectPeerServiceResp, CompatibleServiceEventNotify, ConnectPeerServiceReq,
+    ConnectPeerServiceResp, ConnectionConfig, ConnectionType, ControllerButtonEvent,
+    ControllerStateEvent, ControllerVibrationEvent, CreateSessionReq, CreateSessionResp,
+    DeviceBatteryVolumesEvent, DeviceInfo, DevicePoseEvent, DeviceTrackingOriginEvent,
+    DeviceType, Direction, DisconnectPeerServiceReq, DisconnectPeerServiceResp, EventMessage,
+    EventStream, EyeTrackingDataEvent, FacialSimulationDataEvent, FovChangedEvent,
+    HandJointLocationsEvent, IpdChangedEvent, KeepAliveReq, KeepAliveResp, PackageConfig,
+    ReleaseSwitchChannelEvent, ServiceInfo, SessionParam, SideType,
+    StartBodyTrackingCalibAppEvent, StreamingServiceType, UpdateBodyTrackerStateEvent,
+    UpdateBodyTrackingStateEvent, UpdateLocalSpaceHeightEvent, UpdateSessionStateReq,
+    UpdateSessionStateResp, VideoCodecConfig, VideoStream, ViewLocationsEvent,
 };
 use crate::proto::{err_result, event_types, make_event_message, ok_result};
 use crate::rpc::wire::{
@@ -87,7 +93,10 @@ use crate::rpc::wire::{
 use crate::runtime::{ConnectedPeerInfo, RuntimeState, TrackingControlCmd, push_runtime_log};
 use crate::transport::{CHANNEL_RPC_MAIN, TransportPacket, tcp::PeerSender};
 use crate::vr::face_tracking::{FaceTrackingMode, VrcftOutputMode};
-use crate::vr::session::{VrFrameSource, VrTrackingHub, spawn_vr_stereo_streamer};
+use crate::vr::session::{
+    BODY_TRACKER_JOINTS, PoseAdjustment, TrackingOriginLevel, VrFrameSource, VrTrackingHub,
+    spawn_vr_stereo_streamer,
+};
 use crate::vr::steamvr_install::{launch_or_restart_steamvr_for_driver, write_driver_full_config};
 
 fn now_us() -> i64 {
@@ -164,6 +173,15 @@ pub struct ServerConfig {
     pub vrcft_output_mode: VrcftOutputMode,
     pub enable_eye_tracking: bool,
     pub enable_hand_tracking: bool,
+    pub enable_body_tracking: bool,
+    pub body_tracking_alg_mode: i32,
+    pub body_tracker_mask: u32,
+    pub tracking_origin: TrackingOriginLevel,
+    pub local_space_height: f32,
+    pub height_offset_m: f32,
+    pub hmd_pose_adjustment: PoseAdjustment,
+    pub left_ctrl_pose_adjustment: PoseAdjustment,
+    pub right_ctrl_pose_adjustment: PoseAdjustment,
     /// Bare-hand input in the SteamVR driver.
     pub hand_gestures: crate::vr::steamvr_install::HandGestures,
     /// Enable lossless DisplayPort Direct Mode (DP-VR: 5176x2804@90Hz via Vulkan DRM Lease,
@@ -303,6 +321,15 @@ impl Default for ServerConfig {
             vrcft_output_mode: VrcftOutputMode::VrcftStandalone,
             enable_eye_tracking: true,
             enable_hand_tracking: true,
+            enable_body_tracking: false,
+            body_tracking_alg_mode: 1,
+            body_tracker_mask: 0xFF,
+            tracking_origin: TrackingOriginLevel::FloorLevel,
+            local_space_height: 0.0,
+            height_offset_m: 0.0,
+            hmd_pose_adjustment: PoseAdjustment::default(),
+            left_ctrl_pose_adjustment: PoseAdjustment::default(),
+            right_ctrl_pose_adjustment: PoseAdjustment::default(),
             hand_gestures: Default::default(),
             dpvr_mode: false,
             dpvr_clarity_mode: 3,
@@ -491,7 +518,14 @@ impl ServerConfig {
         };
         let body_joints = [0, 1, 2, 4, 5, 9, 10, 11, 16, 17, 18, 19, 20, 21]
             .into_iter()
-            .map(|jt| serde_json::json!({ "jointType": jt, "enableFlag": false }))
+            .map(|jt| {
+                let enabled = self.enable_body_tracking
+                    && BODY_TRACKER_JOINTS
+                        .iter()
+                        .enumerate()
+                        .any(|(slot, &j)| j == jt && (self.body_tracker_mask & (1u32 << slot)) != 0);
+                serde_json::json!({ "jointType": jt, "enableFlag": enabled })
+            })
             .collect::<Vec<_>>();
 
         serde_json::json!({
@@ -537,8 +571,22 @@ impl ServerConfig {
             },
             "bodyTracker": body_joints,
             "controllerOffset": {
-                "left": { "x": 0, "y": 0, "z": 0, "pitch": 0, "yaw": 0, "roll": 0 },
-                "right": { "x": 0, "y": 0, "z": 0, "pitch": 0, "yaw": 0, "roll": 0 }
+                "left": {
+                    "x": self.left_ctrl_pose_adjustment.x,
+                    "y": self.left_ctrl_pose_adjustment.y,
+                    "z": self.left_ctrl_pose_adjustment.z,
+                    "pitch": self.left_ctrl_pose_adjustment.pitch,
+                    "yaw": self.left_ctrl_pose_adjustment.yaw,
+                    "roll": self.left_ctrl_pose_adjustment.roll
+                },
+                "right": {
+                    "x": self.right_ctrl_pose_adjustment.x,
+                    "y": self.right_ctrl_pose_adjustment.y,
+                    "z": self.right_ctrl_pose_adjustment.z,
+                    "pitch": self.right_ctrl_pose_adjustment.pitch,
+                    "yaw": self.right_ctrl_pose_adjustment.yaw,
+                    "roll": self.right_ctrl_pose_adjustment.roll
+                }
             }
         })
     }
@@ -677,6 +725,12 @@ pub struct PeerSession {
     local_switch_channel: Option<u8>,
     /// Remote TX switch channel HMD allocated & announced to us (`AllocateSwitchChannelEvent`).
     remote_switch_channel: Option<u8>,
+    /// Remote TX switch channel the HMD allocated for its `"PDC"` switch device. The headset
+    /// routes every switch event by the connection it arrives on, and tracking-state events
+    /// (`ChangeHandTrackingStateEvent`, `ChangeFaceTrackingStateEvent`, ...) are handled by
+    /// `SwitchPDCDevice` only: sent on the PICO Connect channel the 10.6.6 app drops them with
+    /// `switch_pico_connect_device.cpp: NotifyReceiveSwitchEvent: invalid event type=`.
+    remote_pdc_channel: Option<u8>,
     desktop_event_channel: Option<u8>,
     remote_event_channel: Option<u8>,
     desktop_session_id: Option<Vec<u8>>,
@@ -692,6 +746,8 @@ pub struct PeerSession {
     active_vr: Option<ActiveStreamGroup>,
     active_audio: Option<ActiveStreamGroup>,
     active_audio_streams: Vec<AudioStream>,
+    audio_paused: Arc<AtomicBool>,
+    cursor_observer: Option<CursorStyleObserver>,
     /// Remote TX channel handles keyed by `stream_id`, updated when `SetStreamingSessionParamResponse`
     /// returns the HMD's allocated remote RX channel numbers.
     video_tx_channels: HashMap<Vec<u8>, (Arc<AtomicU8>, mpsc::Sender<()>)>,
@@ -784,6 +840,7 @@ impl PeerSession {
             next_channel: 1,
             local_switch_channel: None,
             remote_switch_channel: None,
+            remote_pdc_channel: None,
             desktop_event_channel: None,
             remote_event_channel: None,
             desktop_session_id: None,
@@ -799,6 +856,8 @@ impl PeerSession {
             active_vr: None,
             active_audio: None,
             active_audio_streams: Vec::new(),
+            audio_paused: Arc::new(AtomicBool::new(false)),
+            cursor_observer: CursorStyleObserver::try_open(),
             video_tx_channels: HashMap::new(),
             audio_tx_channels: HashMap::new(),
             vr_driver_width: vr_w,
@@ -1086,6 +1145,8 @@ impl PeerSession {
             tokio::time::interval_at(now + Duration::from_secs(3), Duration::from_secs(3));
         let mut joystick_scroll_tick = tokio::time::interval(Duration::from_millis(16));
         joystick_scroll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut cursor_style_tick = tokio::time::interval(Duration::from_millis(66));
+        cursor_style_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut clock_seq: u32 = 1;
 
         let mut haptic_rx = self.haptic_rx.take();
@@ -1322,6 +1383,16 @@ impl PeerSession {
                         && !self.pch_requested_by_pc =>
                 {
                     self.input.tick_joystick_scroll();
+                }
+                _ = cursor_style_tick.tick(),
+                    if self.cursor_observer.is_some()
+                        && self.active_vr.is_none()
+                        && !self.active_desktop.is_empty()
+                        && !self.pch_requested_by_pc =>
+                {
+                    if let Some(style) = self.cursor_observer.as_mut().and_then(|o| o.poll_changed()) {
+                        let _ = self.send_mouse_cursor_style(style).await;
+                    }
                 }
                 _ = clocksync_tick.tick() => {
                     if self.peer_connected && !self.is_legacy_10_6_6() {
@@ -1681,6 +1752,67 @@ impl PeerSession {
                 }
                 self.send_hand_tracking_state(enable).await?;
             }
+            TrackingControlCmd::SetBodyTracking {
+                enable,
+                alg_mode,
+                tracker_mask,
+            } => {
+                self.cfg.enable_body_tracking = enable;
+                self.cfg.body_tracking_alg_mode = alg_mode;
+                self.cfg.body_tracker_mask = tracker_mask;
+                self.vr_hub.set_body_tracker_enabled_mask(tracker_mask);
+                if !enable {
+                    self.vr_hub.set_body_tracking_active(false);
+                }
+                self.send_body_tracking_state(enable, alg_mode, 1).await?;
+                self.send_body_tracker_config(enable, tracker_mask).await?;
+            }
+            TrackingControlCmd::StartBodyTrackingCalib { calib_mode } => {
+                self.send_start_body_tracking_calib_app(calib_mode, true)
+                    .await?;
+            }
+            TrackingControlCmd::SetTrackingOrigin { level } => {
+                self.cfg.tracking_origin = level;
+                self.vr_hub.set_tracking_origin(level);
+                self.send_tracking_origin(level).await?;
+            }
+            TrackingControlCmd::SetLocalSpaceHeight { height } => {
+                self.cfg.local_space_height = height;
+                self.vr_hub.set_local_space_height(height);
+                self.send_local_space_height(height).await?;
+            }
+            TrackingControlCmd::SetHeightOffset { offset_m } => {
+                self.cfg.height_offset_m = offset_m;
+                self.vr_hub.set_height_offset(offset_m);
+            }
+            TrackingControlCmd::SetPoseAdjustment {
+                hmd,
+                left_ctrl,
+                right_ctrl,
+            } => {
+                self.cfg.hmd_pose_adjustment = hmd;
+                self.cfg.left_ctrl_pose_adjustment = left_ctrl;
+                self.cfg.right_ctrl_pose_adjustment = right_ctrl;
+                self.vr_hub.set_pose_adjustments(hmd, left_ctrl, right_ctrl);
+                self.send_device_pose_adjustment(hmd, left_ctrl, right_ctrl)
+                    .await?;
+            }
+            TrackingControlCmd::RecenterVrSpace => {
+                self.vr_hub.recenter_vr_space();
+            }
+            TrackingControlCmd::ResetVrSpaceCalibration => {
+                self.cfg.hmd_pose_adjustment = PoseAdjustment::default();
+                self.cfg.left_ctrl_pose_adjustment = PoseAdjustment::default();
+                self.cfg.right_ctrl_pose_adjustment = PoseAdjustment::default();
+                self.cfg.height_offset_m = 0.0;
+                self.vr_hub.reset_space_calibration();
+                self.send_device_pose_adjustment(
+                    PoseAdjustment::default(),
+                    PoseAdjustment::default(),
+                    PoseAdjustment::default(),
+                )
+                .await?;
+            }
             TrackingControlCmd::PushConfigJson(contents) => {
                 let ev = ChangeConfigEvent { contents };
                 self.send_switch_notify(event_types::CHANGE_CONFIG, &ev)
@@ -1854,6 +1986,18 @@ impl PeerSession {
                     keep_pc_mic, "{}", crate::i18n::tr("updated audio routing (next stream start)", "已更新音频路由（下次串流启动时生效）")
                 );
             }
+            TrackingControlCmd::SetAudioPaused(paused) => {
+                self.audio_paused.store(paused, Ordering::Relaxed);
+                let ev = ChangeAudioPauseStateEvent { pause_flag: paused };
+                self.send_switch_notify(event_types::CHANGE_AUDIO_PAUSE_STATE, &ev)
+                    .await?;
+                info!(paused, "sent ChangeAudioPauseStateEvent on Switch channel");
+            }
+            TrackingControlCmd::SetMouseCursorStyle(style_raw) => {
+                let style = MouseCursorStyle::try_from(style_raw)
+                    .unwrap_or(MouseCursorStyle::KMouseCursorStyleDefault);
+                self.send_mouse_cursor_style(style).await?;
+            }
             TrackingControlCmd::SteamVrDriverStateChanged(connected) => {
                 if !connected && self.active_vr.is_some() {
                     self.stop_vr_streaming();
@@ -1943,9 +2087,10 @@ impl PeerSession {
             enable_flag: enable,
             facial_simulation_mode: if enable { mode as i32 } else { 0 },
         };
-        // Verified against HMD `SwitchPicoConnectDevice::ProcessPeerChangeFaceTrackingStateEvent`:
-        // state toggle events MUST be sent on the PICO Connect Switch channel (not VR EventStream).
-        self.send_switch_notify(event_types::CHANGE_FACE_TRACKING_STATE, &ev)
+        // HMD `SwitchPDCDevice::ProcessPeerChangeFaceTrackingStateEvent` handles this on the PDC
+        // switch connection (not the PICO Connect channel, which rejects it as an invalid event
+        // type, and not the VR EventStream).
+        self.send_tracking_notify(event_types::CHANGE_FACE_TRACKING_STATE, &ev)
             .await?;
         info!(
             enable,
@@ -1961,8 +2106,9 @@ impl PeerSession {
         let ev = ChangeEyeTrackingStateEvent {
             enable_flag: enable,
         };
-        // Verified against HMD `SwitchPicoConnectDevice::ProcessPeerChangeEyeTrackingStateEvent`.
-        self.send_switch_notify(event_types::CHANGE_EYE_TRACKING_STATE, &ev)
+        // HMD `SwitchPDCDevice::ProcessPeerChangeEyeTrackingStateEvent` handles this on the PDC
+        // switch connection.
+        self.send_tracking_notify(event_types::CHANGE_EYE_TRACKING_STATE, &ev)
             .await?;
         info!(enable, "{}", crate::i18n::tr("sent ChangeEyeTrackingStateEvent on Switch channel", "已在 Switch 通道发送 ChangeEyeTrackingStateEvent"));
         Ok(())
@@ -1972,14 +2118,133 @@ impl PeerSession {
         let ev = ChangeHandTrackingStateEvent {
             enable_flag: enable,
         };
-        // Verified against HMD `SwitchPicoConnectDevice::ProcessPeerChangeHandTrackingStateEvent`.
-        self.send_switch_notify(event_types::CHANGE_HAND_TRACKING_STATE, &ev)
+        // HMD `SwitchPDCDevice::ProcessPeerChangeHandTrackingStateEvent` handles this on the PDC
+        // switch connection.
+        self.send_tracking_notify(event_types::CHANGE_HAND_TRACKING_STATE, &ev)
             .await?;
         info!(
             enable,
             "{}",
             crate::i18n::tr("sent ChangeHandTrackingStateEvent on Switch channel", "已在 Switch 通道发送 ChangeHandTrackingStateEvent")
         );
+        Ok(())
+    }
+
+    async fn send_body_tracking_state(
+        &mut self,
+        enable: bool,
+        alg_mode: i32,
+        body_joint_set: i32,
+    ) -> anyhow::Result<()> {
+        let ev = ChangeBodyTrackingStateEvent {
+            enable_flag: enable,
+            body_joint_set,
+            bone_length: None,
+            alg_mode,
+        };
+        // HMD `SwitchPDCDevice::ProcessPeerChangeBodyTrackingStateEvent` handles this on the PDC
+        // switch connection.
+        self.send_tracking_notify(event_types::CHANGE_BODY_TRACKING_STATE, &ev)
+            .await?;
+        info!(
+            enable,
+            alg_mode,
+            body_joint_set,
+            "sent ChangeBodyTrackingStateEvent on Switch channel"
+        );
+        Ok(())
+    }
+
+    async fn send_body_tracker_config(
+        &mut self,
+        enable: bool,
+        tracker_mask: u32,
+    ) -> anyhow::Result<()> {
+        let config = [0, 1, 2, 4, 5, 9, 10, 11, 16, 17, 18, 19, 20, 21]
+            .into_iter()
+            .map(|jt| {
+                let on = enable
+                    && BODY_TRACKER_JOINTS
+                        .iter()
+                        .enumerate()
+                        .any(|(slot, &j)| j == jt && (tracker_mask & (1u32 << slot)) != 0);
+                BodyTrackerConfig {
+                    joint_type: jt as i32,
+                    enable_flag: on,
+                }
+            })
+            .collect();
+        let ev = ChangeBodyTrackerConfigEvent { config };
+        self.send_switch_notify(event_types::CHANGE_BODY_TRACKER_CONFIG, &ev)
+            .await?;
+        Ok(())
+    }
+
+    async fn send_start_body_tracking_calib_app(
+        &mut self,
+        calib_mode: i32,
+        show_prompt: bool,
+    ) -> anyhow::Result<()> {
+        let ev = StartBodyTrackingCalibAppEvent {
+            calib_flag_string: b"pico_connect_linux".to_vec(),
+            calib_mode,
+            show_prompt,
+        };
+        self.send_switch_notify(event_types::START_BODY_TRACKING_CALIB_APP, &ev)
+            .await?;
+        info!(
+            calib_mode,
+            show_prompt,
+            "sent StartBodyTrackingCalibAppEvent on Switch channel"
+        );
+        Ok(())
+    }
+
+    async fn send_tracking_origin(&mut self, level: TrackingOriginLevel) -> anyhow::Result<()> {
+        let ev = DeviceTrackingOriginEvent { level: level as i32 };
+        self.send_switch_notify(event_types::DEVICE_TRACKING_ORIGIN, &ev)
+            .await?;
+        info!(origin = ?level, "sent DeviceTrackingOriginEvent on Switch channel");
+        Ok(())
+    }
+
+    async fn send_local_space_height(&mut self, height: f32) -> anyhow::Result<()> {
+        let ev = UpdateLocalSpaceHeightEvent { height };
+        self.send_switch_notify(event_types::UPDATE_LOCAL_SPACE_HEIGHT, &ev)
+            .await?;
+        info!(height, "sent UpdateLocalSpaceHeightEvent on Switch channel");
+        Ok(())
+    }
+
+    async fn send_mouse_cursor_style(&mut self, style: MouseCursorStyle) -> anyhow::Result<()> {
+        let ev = MouseCursorStyleEvent {
+            style: style as i32,
+        };
+        self.send_switch_notify(event_types::MOUSE_CURSOR_STYLE, &ev)
+            .await?;
+        tracing::trace!(?style, "sent MouseCursorStyleEvent on Switch channel");
+        Ok(())
+    }
+
+    async fn send_device_pose_adjustment(
+        &mut self,
+        hmd: PoseAdjustment,
+        left_ctrl: PoseAdjustment,
+        right_ctrl: PoseAdjustment,
+    ) -> anyhow::Result<()> {
+        let ev = DevicePoseAdjustmentEvent {
+            data_arr: vec![
+                hmd.to_proto(DeviceType::KDeviceTypeHead, None),
+                left_ctrl.to_proto(DeviceType::KDeviceTypeHandController, Some(SideType::KSideLeft)),
+                right_ctrl.to_proto(
+                    DeviceType::KDeviceTypeHandController,
+                    Some(SideType::KSideRight),
+                ),
+            ],
+        };
+        self.send_switch_notify(event_types::DEVICE_POSE_ADJUSTMENT, &ev)
+            .await?;
+        debug!("sent DevicePoseAdjustmentEvent on Switch channel");
         Ok(())
     }
 
@@ -2035,6 +2300,31 @@ impl PeerSession {
         self.ensure_switch_channel_allocated().await
     }
 
+    /// TX channel for tracking-state events. The headset registers
+    /// `SwitchPDCDevice::ProcessPeer{ChangeHand,Face,Eye,Body}TrackingStateEvent` on its `"PDC"`
+    /// switch connection and dispatches switch events per connection. Sent on the PICO Connect
+    /// channel the 10.6.6 app drops them: `switch_pico_connect_device.cpp:779
+    /// NotifyReceiveSwitchEvent: invalid event type= ChangeHandTrackingStateEvent`. The VR runtime
+    /// still enabled hand tracking from the `"handTracking"` field of `SetStreamingSessionParam`,
+    /// which is why only live toggles appeared broken. Fall back to the PICO Connect channel for
+    /// headset apps that do not allocate a PDC switch device.
+    async fn tx_tracking_channel(&mut self) -> anyhow::Result<u8> {
+        if let Some(ch) = self.remote_pdc_channel {
+            return Ok(ch);
+        }
+        self.tx_switch_channel().await
+    }
+
+    async fn send_tracking_notify<M: Message>(
+        &mut self,
+        event_type: &str,
+        payload: &M,
+    ) -> anyhow::Result<()> {
+        let ch = self.tx_tracking_channel().await?;
+        let em = make_event_message(event_type, payload);
+        self.sender.send(ch, Bytes::from(em.encode_to_vec())).await
+    }
+
     /// Official `SwitchPicoConnectExternal::AllocateRemoteChannel -> SendPeerResetConnectPermission`:
     /// Once the HMD allocates its remote `"PICOConnect"` switch channel, the PC MUST send a raw
     /// `ResetConnectPermissionEvent` on that channel so the headset recognizes the PC app is ready
@@ -2082,9 +2372,26 @@ impl PeerSession {
                     .switch_type
                     .eq_ignore_ascii_case(event_types::SWITCH_TYPE_PICO_CONNECT)
                     || ev.switch_type.eq_ignore_ascii_case("pico_connect");
-                if is_pico_connect && ev.channel_id > 0 && ev.channel_id < 254 {
-                    self.remote_switch_channel = Some(ev.channel_id as u8);
-                    return Ok(true);
+                let is_pdc = ev
+                    .switch_type
+                    .eq_ignore_ascii_case(event_types::SWITCH_TYPE_PDC)
+                    || ev.switch_type.eq_ignore_ascii_case("pdc");
+                if ev.channel_id > 0 && ev.channel_id < 254 {
+                    if is_pico_connect {
+                        self.remote_switch_channel = Some(ev.channel_id as u8);
+                        return Ok(true);
+                    }
+                    if is_pdc {
+                        self.remote_pdc_channel = Some(ev.channel_id as u8);
+                        info!(
+                            channel = ev.channel_id,
+                            "{}",
+                            crate::i18n::tr(
+                                "HMD allocated remote PDC switch channel (tracking state events)",
+                                "头显已分配远端 PDC 开关通道（追踪状态事件）"
+                            )
+                        );
+                    }
                 }
             }
             event_types::RELEASE_SWITCH_CHANNEL => {
@@ -2099,6 +2406,9 @@ impl PeerSession {
                     let ch = ev.channel_id as u8;
                     if self.remote_switch_channel == Some(ch) {
                         self.remote_switch_channel = None;
+                    }
+                    if self.remote_pdc_channel == Some(ch) {
+                        self.remote_pdc_channel = None;
                     }
                 }
             }
@@ -3288,6 +3598,22 @@ impl PeerSession {
                     if self.cfg.enable_hand_tracking {
                         let _ = self.send_hand_tracking_state(true).await;
                     }
+                    if self.cfg.enable_body_tracking {
+                        self.vr_hub
+                            .set_body_tracker_enabled_mask(self.cfg.body_tracker_mask);
+                        let _ = self
+                            .send_body_tracking_state(true, self.cfg.body_tracking_alg_mode, 1)
+                            .await;
+                    }
+                    self.vr_hub.set_tracking_origin(self.cfg.tracking_origin);
+                    self.vr_hub
+                        .set_local_space_height(self.cfg.local_space_height);
+                    self.vr_hub.set_height_offset(self.cfg.height_offset_m);
+                    self.vr_hub.set_pose_adjustments(
+                        self.cfg.hmd_pose_adjustment,
+                        self.cfg.left_ctrl_pose_adjustment,
+                        self.cfg.right_ctrl_pose_adjustment,
+                    );
                 }
             }
             event_types::STOP_STEAMVR_STREAMING_REQ => {
@@ -3677,6 +4003,15 @@ impl PeerSession {
                             if self.cfg.enable_hand_tracking {
                                 let _ = self.send_hand_tracking_state(true).await;
                             }
+                            if self.cfg.enable_body_tracking {
+                                let _ = self
+                                    .send_body_tracking_state(
+                                        true,
+                                        self.cfg.body_tracking_alg_mode,
+                                        1,
+                                    )
+                                    .await;
+                            }
                         }
                     }
                 }
@@ -3733,6 +4068,33 @@ impl PeerSession {
                         self.input
                             .handle_controller_button(&ev, self.is_legacy_10_6_6());
                     }
+                }
+            }
+            event_types::CHANGE_AUDIO_PAUSE_STATE => {
+                if let Ok(ev) = ChangeAudioPauseStateEvent::decode(em.contents.as_slice()) {
+                    self.audio_paused.store(ev.pause_flag, Ordering::Relaxed);
+                    info!(
+                        paused = ev.pause_flag,
+                        "HMD ChangeAudioPauseStateEvent updated"
+                    );
+                }
+            }
+            event_types::CHANGE_AUDIO_STREAM_PARAM => {
+                if let Ok(ev) = ChangeAudioStreamParamEvent::decode(em.contents.as_slice()) {
+                    for aus in &ev.audio_streams {
+                        if let Some(cc) = &aus.connection_config {
+                            let remote_ch = cc.channel as u8;
+                            if remote_ch > 0
+                                && let Some(tx_ch) = self.audio_tx_channels.get(&aus.stream_id)
+                            {
+                                tx_ch.store(remote_ch, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    info!(
+                        streams = ev.audio_streams.len(),
+                        "HMD ChangeAudioStreamParamEvent updated"
+                    );
                 }
             }
             other => {
@@ -3809,6 +4171,36 @@ impl PeerSession {
             event_types::HAND_TRACKING_DATA => {
                 if let Ok(ev) = HandJointLocationsEvent::decode(em.contents.as_slice()) {
                     self.vr_hub.on_hand_tracking(&ev);
+                }
+            }
+            event_types::BODY_JOINT_LOCATIONS => {
+                if let Ok(ev) = BodyJointLocationsEvent::decode(em.contents.as_slice()) {
+                    self.vr_hub.on_body_tracking(&ev);
+                }
+            }
+            event_types::UPDATE_BODY_TRACKER_STATE => {
+                if let Ok(ev) = UpdateBodyTrackerStateEvent::decode(em.contents.as_slice()) {
+                    self.vr_hub.on_body_tracker_state(&ev);
+                }
+            }
+            event_types::UPDATE_BODY_TRACKING_STATE => {
+                if let Ok(ev) = UpdateBodyTrackingStateEvent::decode(em.contents.as_slice()) {
+                    self.vr_hub.on_body_tracking_state(&ev);
+                }
+            }
+            event_types::DEVICE_TRACKING_ORIGIN => {
+                if let Ok(ev) = DeviceTrackingOriginEvent::decode(em.contents.as_slice()) {
+                    self.vr_hub.on_tracking_origin(&ev);
+                }
+            }
+            event_types::UPDATE_LOCAL_SPACE_HEIGHT => {
+                if let Ok(ev) = UpdateLocalSpaceHeightEvent::decode(em.contents.as_slice()) {
+                    self.vr_hub.on_local_space_height(&ev);
+                }
+            }
+            event_types::DEVICE_POSE_ADJUSTMENT => {
+                if let Ok(ev) = DevicePoseAdjustmentEvent::decode(em.contents.as_slice()) {
+                    self.vr_hub.on_device_pose_adjustment(&ev);
                 }
             }
             other => {
@@ -4126,6 +4518,9 @@ impl PeerSession {
         }
 
         self.sync_headset_refresh_rate();
+        let _ = self
+            .send_mouse_cursor_style(MouseCursorStyle::KMouseCursorStyleDefault)
+            .await;
         self.app_connected = true;
         self.update_connected_status();
         push_runtime_log(&self.status, "Desktop streaming started");
@@ -5037,6 +5432,9 @@ impl PeerSession {
             channels: owned_channels,
         });
         self.sync_headset_refresh_rate();
+        let _ = self
+            .send_mouse_cursor_style(MouseCursorStyle::KMouseCursorStyleDefault)
+            .await;
         self.app_connected = true;
         self.update_connected_status();
         push_runtime_log(
@@ -5138,7 +5536,13 @@ impl PeerSession {
             keep_pc_output: self.cfg.audio_keep_pc_output,
             keep_pc_mic: self.cfg.audio_keep_pc_mic,
         };
-        spawn_audio_sender(self.sender.clone(), spk_tx_ch, stop_rx.clone(), routing);
+        spawn_audio_sender(
+            self.sender.clone(),
+            spk_tx_ch,
+            Arc::clone(&self.audio_paused),
+            stop_rx.clone(),
+            routing,
+        );
         spawn_audio_receiver(pending.mic_rx, stop_rx, routing);
         self.active_audio = Some(ActiveStreamGroup {
             stop_tx,

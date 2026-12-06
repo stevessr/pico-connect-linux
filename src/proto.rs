@@ -30,6 +30,11 @@ pub mod event_types {
 
     // Switch type string for PICO Connect (`SwitchPicoConnectExternal::GetSwitchType()`)
     pub const SWITCH_TYPE_PICO_CONNECT: &str = "PICOConnect";
+    // Switch type string for the headset's PDC switch device. Tracking-state events
+    // (`ChangeFaceTrackingStateEvent`, `ChangeEyeTrackingStateEvent`,
+    // `ChangeHandTrackingStateEvent`, `ChangeBodyTrackingStateEvent`) are handled by
+    // `SwitchPDCDevice` and must arrive on this connection.
+    pub const SWITCH_TYPE_PDC: &str = "PDC";
 
     // PICO Connect handshake & session control
     pub const INITIALIZE_PICO_CONNECT_INFO: &str = "InitializePICOConnectInfoEvent";
@@ -116,6 +121,7 @@ pub mod event_types {
     pub const CHANGE_HALF_FRAME_RATE_FLAG: &str = "ChangeHalfFrameRateFlagEvent";
     pub const CHANGE_HAND_INTERACTIVE_FLAG: &str = "ChangeHandInteractiveFlagEvent";
     pub const DEVICE_POSE_ADJUSTMENT: &str = "DevicePoseAdjustmentEvent";
+    pub const MOTION_TRACKER_ADJUSTMENT: &str = "MotionTrackerAdjustmentEvent";
     pub const START_OPENXR_STREAMING: &str = "StartOpenXRStreaming";
     pub const STOP_OPENXR_STREAMING: &str = "StopOpenXRStreaming";
 
@@ -138,6 +144,10 @@ pub mod event_types {
     pub const CHANGE_FACE_TRACKING_STATE: &str = "ChangeFaceTrackingStateEvent";
     pub const BODY_JOINT_LOCATIONS: &str = "BodyJointLocationsEvent";
     pub const CHANGE_BODY_TRACKING_STATE: &str = "ChangeBodyTrackingStateEvent";
+    pub const UPDATE_BODY_TRACKER_STATE: &str = "UpdateBodyTrackerStateEvent";
+    pub const UPDATE_BODY_TRACKING_STATE: &str = "UpdateBodyTrackingStateEvent";
+    pub const START_BODY_TRACKING_CALIB_APP: &str = "StartBodyTrackingCalibAppEvent";
+    pub const CHANGE_BODY_TRACKER_CONFIG: &str = "ChangeBodyTrackerConfigEvent";
     pub const SYNC_MANAGER_STATS: &str = "SyncManagerStatsEvent";
 }
 

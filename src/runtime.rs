@@ -28,7 +28,7 @@ use crate::transport::tcp::{
 };
 use crate::transport::usb::spawn_usb_watcher;
 use crate::vr::face_tracking::FaceTrackingMode;
-use crate::vr::session::VrTrackingHub;
+use crate::vr::session::{PoseAdjustment, TrackingOriginLevel, VrTrackingHub};
 use crate::vr::steamvr_bridge::spawn_steamvr_driver_bridge;
 use crate::vr::steamvr_install::{ensure_steamvr_driver_ready, write_driver_full_config};
 
@@ -129,6 +129,30 @@ pub enum TrackingControlCmd {
     SetHandTracking {
         enable: bool,
     },
+    SetBodyTracking {
+        enable: bool,
+        alg_mode: i32,
+        tracker_mask: u32,
+    },
+    StartBodyTrackingCalib {
+        calib_mode: i32,
+    },
+    SetTrackingOrigin {
+        level: TrackingOriginLevel,
+    },
+    SetLocalSpaceHeight {
+        height: f32,
+    },
+    SetHeightOffset {
+        offset_m: f32,
+    },
+    SetPoseAdjustment {
+        hmd: PoseAdjustment,
+        left_ctrl: PoseAdjustment,
+        right_ctrl: PoseAdjustment,
+    },
+    RecenterVrSpace,
+    ResetVrSpaceCalibration,
     /// Push updated official `config_json` via `ChangeConfigEvent` (SR, sharpening, gamma, color, ASW, etc.)
     PushConfigJson(String),
     /// Toggle SSW / ASW half-frame-rate interpolation (`ChangeHalfFrameRateFlagEvent`)
@@ -163,6 +187,10 @@ pub enum TrackingControlCmd {
         keep_pc_output: bool,
         keep_pc_mic: bool,
     },
+    /// Pause/resume headset speaker audio (`ChangeAudioPauseStateEvent`)
+    SetAudioPaused(bool),
+    /// Send Wayland/desktop mouse cursor style (`MouseCursorStyleEvent`) to HMD
+    SetMouseCursorStyle(i32),
     /// Notify active HMD session(s) when SteamVR `driver_pico_linux.so` connects or disconnects
     SteamVrDriverStateChanged(bool),
     /// Live sync VR resolution / refresh rate / DP-VR settings from GUI to active PeerSession(s)

@@ -104,6 +104,45 @@ impl Gui {
         self.send(TrackingControlCmd::SetHandTracking {
             enable: self.cfg.enable_hand_tracking,
         });
+        self.send(TrackingControlCmd::SetBodyTracking {
+            enable: self.cfg.enable_body_tracking,
+            alg_mode: self.cfg.body_tracking_alg_mode,
+            tracker_mask: self.cfg.body_tracker_mask,
+        });
+        self.push_config();
+    }
+
+    pub fn start_body_calib(&self, calib_mode: i32) {
+        self.send(TrackingControlCmd::StartBodyTrackingCalib { calib_mode });
+    }
+
+    pub fn recenter_vr_space(&self) {
+        self.send(TrackingControlCmd::RecenterVrSpace);
+    }
+
+    pub fn reset_vr_space_calibration(&mut self) {
+        self.cfg.height_offset_m = 0.0;
+        self.cfg.hmd_pose_adjustment = Default::default();
+        self.cfg.left_ctrl_pose_adjustment = Default::default();
+        self.cfg.right_ctrl_pose_adjustment = Default::default();
+        self.send(TrackingControlCmd::ResetVrSpaceCalibration);
+    }
+
+    pub fn push_space_calibration(&self) {
+        self.send(TrackingControlCmd::SetTrackingOrigin {
+            level: self.cfg.tracking_origin,
+        });
+        self.send(TrackingControlCmd::SetLocalSpaceHeight {
+            height: self.cfg.local_space_height,
+        });
+        self.send(TrackingControlCmd::SetHeightOffset {
+            offset_m: self.cfg.height_offset_m,
+        });
+        self.send(TrackingControlCmd::SetPoseAdjustment {
+            hmd: self.cfg.hmd_pose_adjustment,
+            left_ctrl: self.cfg.left_ctrl_pose_adjustment,
+            right_ctrl: self.cfg.right_ctrl_pose_adjustment,
+        });
         self.push_config();
     }
 
