@@ -98,7 +98,7 @@ struct BridgeTrackingPacket {
     uint32_t enc_codec;        // 0 = SHM fallback, 1 = H264, 2 = H265, 3 = AV1
     uint32_t enc_bitrate_kbps; // per-eye bitrate in kbps
     uint32_t enc_force_idr_seq;
-    uint32_t enc_plain_copy;   // 1 = headset has no ET-AADT support; stream plain (un-warped) frames
+    uint32_t enc_aadt_mode;    // 0 = ET-AADT + Fixed-AADT Curve 1, 1 = Fixed-AADT only (10.6.6 Curve 1/2), 2 = plain copy
     float left_gaze[2];
     float right_gaze[2];
     float left_fov[4];
@@ -185,9 +185,18 @@ inline uint32_t Align64(uint32_t v) {
     return std::max<uint32_t>(320u, (v + 31u) & ~63u);
 }
 
+inline uint32_t AlignUp64(uint32_t v) {
+    return std::max<uint32_t>(320u, (v + 63u) & ~63u);
+}
+
 inline uint32_t CalcStreamAadtDim(uint32_t render_dim, bool large_size) {
     uint32_t raw = large_size ? (render_dim * 5u) / 12u : (render_dim / 2u);
     return Align64(raw);
+}
+
+inline uint32_t CalcFixedAadtDim(uint32_t render_dim, bool large_size) {
+    uint32_t raw = large_size ? ((render_dim * 11u) / 20u) : ((render_dim * 2u) / 3u);
+    return AlignUp64(raw);
 }
 
 struct StreamAadtPush {
@@ -195,7 +204,7 @@ struct StreamAadtPush {
     float gaze[2];       // normalized 0..1
     int32_t large_size;  // 1 if render_w >= 3000 else 0
     int32_t decode_srgb; // 1 if source is UNORM holding sRGB values
-    int32_t plain_copy;  // 1 = no foveated warp, plain linear sampling
+    int32_t aadt_mode;   // 0 = ET+Fixed, 1 = Fixed only (10.6.6 Curve 1/2), 2 = plain copy
 };
 static_assert(sizeof(StreamAadtPush) == 36, "StreamAadtPush must be 36 bytes");
 
@@ -719,15 +728,14 @@ public:
     void SetStreamState(uint32_t enc_codec, uint32_t enc_bitrate_kbps, uint32_t fps,
                         uint32_t force_idr_seq, const float hmd_rot[4],
                         const float hmd_pos[3], const float hmd_ang_vel[3],
-                        int64_t pose_ts_ns, uint32_t plain_copy = 0) {
+                        int64_t pose_ts_ns, uint32_t aadt_mode = 0) {
         if (fps >= 30 && fps <= 144) {
             SetRefreshRate(static_cast<float>(fps));
         }
         std::lock_guard<std::mutex> lk(dp_meta_mu_);
         enc_codec_ = enc_codec;
-        // Headsets without ET-AADT support (e.g. PICO 4 Ultra) cannot expand the foveated
-        // warp, so stream plain uniformly-sampled frames instead (see Present()).
-        enc_plain_copy_ = plain_copy ? 1u : 0u;
+        // 0 = ET-AADT + Fixed Curve 1 (20.6.7+), 1 = Fixed-AADT Curve 1/2 (10.6.6 / PICO 4 Ultra), 2 = plain copy
+        enc_aadt_mode_ = (aadt_mode <= 2u) ? aadt_mode : 0u;
         if (enc_bitrate_kbps >= 2000) enc_bitrate_kbps_ = enc_bitrate_kbps;
         if (fps >= 30 && fps <= 144) enc_fps_ = fps;
         enc_force_idr_seq_ = force_idr_seq;
@@ -1098,7 +1106,7 @@ public:
             uint32_t cur_enc_bitrate_kbps = 75000;
             uint32_t cur_enc_fps = 90;
             uint32_t cur_idr_seq = 0;
-            uint32_t cur_plain_copy = 0;
+            uint32_t cur_aadt_mode = 0;
             {
                 std::lock_guard<std::mutex> dlk(dp_meta_mu_);
                 cur_dp_mode = dp_mode_;
@@ -1107,7 +1115,7 @@ public:
                 cur_enc_bitrate_kbps = enc_bitrate_kbps_;
                 cur_enc_fps = enc_fps_;
                 cur_idr_seq = enc_force_idr_seq_;
-                cur_plain_copy = enc_plain_copy_;
+                cur_aadt_mode = enc_aadt_mode_;
                 cur_meta_l = dp_meta_left_;
                 cur_meta_r = dp_meta_right_;
             }
@@ -1133,7 +1141,7 @@ public:
                 job.enc_bitrate_kbps = cur_enc_bitrate_kbps;
                 job.enc_fps = cur_enc_fps;
                 job.idr_seq = cur_idr_seq;
-                job.plain_copy = cur_plain_copy;
+                job.aadt_mode = cur_aadt_mode;
                 job.meta_l = cur_meta_l;
                 job.meta_r = cur_meta_r;
                 job.generation = swap_generation_;
@@ -1691,7 +1699,7 @@ private:
         uint32_t enc_bitrate_kbps = 75000;
         uint32_t enc_fps = 90;
         uint32_t idr_seq = 0;
-        uint32_t plain_copy = 0;  // 1 = no foveated warp (headset lacks ET-AADT support)
+        uint32_t aadt_mode = 0;  // 0 = ET+Fixed, 1 = Fixed only (10.6.6), 2 = plain copy
         pico_dp::DpEyeMetadata meta_l{};
         pico_dp::DpEyeMetadata meta_r{};
         uint64_t generation = 0;
@@ -2290,7 +2298,7 @@ private:
         const uint32_t cur_enc_bitrate_kbps = job.enc_bitrate_kbps;
         const uint32_t cur_enc_fps = job.enc_fps;
         const uint32_t cur_idr_seq = job.idr_seq;
-        const bool plain_copy = job.plain_copy != 0;
+        const uint32_t aadt_mode = (job.aadt_mode <= 2u) ? job.aadt_mode : 0u;
         const pico_dp::DpEyeMetadata& cur_meta_l = job.meta_l;
         const pico_dp::DpEyeMetadata& cur_meta_r = job.meta_r;
         const EncodeJob* active = &job;
@@ -2320,14 +2328,14 @@ private:
         const bool aadt_large = (render_w >= kAadtHighResThreshold);
         const bool can_aadt = has_graphics_queue_ && EnsureStreamAadtPipelineLocked();
 
-        // Headsets without ET-AADT support (PICO 4 Ultra) cannot expand a foveated frame, so the
-        // eye is encoded at the render size itself (no AADT downscale) and the headset displays
-        // the received image 1:1 at its physical panel resolution.
         uint32_t eye_w;
         uint32_t eye_h;
-        if (plain_copy && can_aadt) {
+        if (aadt_mode == 2u && can_aadt) {
             eye_w = render_w;
             eye_h = render_h;
+        } else if (aadt_mode == 1u && can_aadt) {
+            eye_w = CalcFixedAadtDim(render_w, aadt_large);
+            eye_h = CalcFixedAadtDim(render_h, aadt_large);
         } else {
             eye_w = can_aadt ? CalcStreamAadtDim(render_w, aadt_large) : src_eye_w;
             eye_h = can_aadt ? CalcStreamAadtDim(render_h, aadt_large) : src_eye_h;
@@ -2403,10 +2411,10 @@ private:
                 char msg[384];
                 std::snprintf(
                     msg, sizeof(msg),
-                    "[pico_linux] Present first frame: tl=%ux%u(fmt=%d) tr=%ux%u render=%ux%u eye=%ux%u aadt=%d(large=%d) plain=%d nvenc=%d(codec=%u,%ukbps) blit=%d raw_gazeL=[%.3f,%.3f] raw_gazeR=[%.3f,%.3f]\n",
+                    "[pico_linux] Present first frame: tl=%ux%u(fmt=%d) tr=%ux%u render=%ux%u eye=%ux%u aadt=%d(large=%d) aadt_mode=%u nvenc=%d(codec=%u,%ukbps) blit=%d raw_gazeL=[%.3f,%.3f] raw_gazeR=[%.3f,%.3f]\n",
                     tl->width, tl->height, static_cast<int>(tl->format),
                     tr->width, tr->height, render_w, render_h, eye_w, eye_h,
-                    use_aadt ? 1 : 0, aadt_large ? 1 : 0, plain_copy ? 1 : 0,
+                    use_aadt ? 1 : 0, aadt_large ? 1 : 0, aadt_mode,
                     use_nvenc ? 1 : 0, cur_enc_codec, cur_enc_bitrate_kbps, use_blit ? 1 : 0,
                     cur_meta_l.gaze[0], cur_meta_l.gaze[1], cur_meta_r.gaze[0], cur_meta_r.gaze[1]);
                 log->Log(msg);
@@ -2502,7 +2510,7 @@ private:
             pc_l.gaze[1] = used_gaze_l[1];
             pc_l.large_size = aadt_large ? 1 : 0;
             pc_l.decode_srgb = needs_srgb_decode(tl->format);
-            pc_l.plain_copy = plain_copy ? 1 : 0;
+            pc_l.aadt_mode = static_cast<int32_t>(aadt_mode);
             pfn_cmd_push_const_(cmd_buf_, aadt_pipe_layout_, VK_SHADER_STAGE_FRAGMENT_BIT,
                                 0, sizeof(pc_l), &pc_l);
             pfn_cmd_draw_(cmd_buf_, 3, 1, 0, 0);
@@ -2525,7 +2533,7 @@ private:
             pc_r.gaze[1] = used_gaze_r[1];
             pc_r.large_size = aadt_large ? 1 : 0;
             pc_r.decode_srgb = needs_srgb_decode(tr->format);
-            pc_r.plain_copy = plain_copy ? 1 : 0;
+            pc_r.aadt_mode = static_cast<int32_t>(aadt_mode);
             pfn_cmd_push_const_(cmd_buf_, aadt_pipe_layout_, VK_SHADER_STAGE_FRAGMENT_BIT,
                                 0, sizeof(pc_r), &pc_r);
             pfn_cmd_draw_(cmd_buf_, 3, 1, 0, 0);
@@ -3649,8 +3657,13 @@ private:
         if (nvenc_disabled_) return false;
         if (nvenc_.IsReady() && nvenc_.Width() == eye_w && nvenc_.Height() == eye_h &&
             nvenc_.Codec() == codec && nvenc_.Fps() == fps &&
-            nvenc_.BitrateKbps() == bitrate_kbps && nvenc_export_buf_ != VK_NULL_HANDLE) {
-            return true;
+            nvenc_export_buf_ != VK_NULL_HANDLE) {
+            if (nvenc_.BitrateKbps() == bitrate_kbps) {
+                return true;
+            }
+            if (nvenc_.ReconfigureBitrate(bitrate_kbps)) {
+                return true;
+            }
         }
         DestroyNvencExportLocked();
         if (!device_ || !pfn_get_mem_fd_ || !pfn_create_buf_ || !pfn_alloc_mem_ || !pfn_bind_buf_mem_) {
@@ -4067,7 +4080,7 @@ private:
     uint32_t enc_bitrate_kbps_ = 75000;
     uint32_t enc_fps_ = 90;
     uint32_t enc_force_idr_seq_ = 0;
-    uint32_t enc_plain_copy_ = 0;  // guarded by dp_meta_mu_
+    uint32_t enc_aadt_mode_ = 0;  // guarded by dp_meta_mu_
     float cur_pose_rot_[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     float cur_pose_pos_[3] = {0.0f, 1.6f, 0.0f};
     float cur_pose_ang_vel_[3] = {0.0f, 0.0f, 0.0f};
@@ -4394,7 +4407,7 @@ public:
                 pkt.hmd_pos,
                 pkt.hmd_ang_vel,
                 pkt.timestamp_ns,
-                pkt.enc_plain_copy);
+                pkt.enc_aadt_mode);
         }
         if (ipd_changed) {
             vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_UserIpdMeters_Float, new_ipd);
@@ -4507,8 +4520,8 @@ public:
         const float* f = (eEye == vr::Eye_Left) ? left_fov_ : right_fov_;
         *pfLeft = std::min(to_tan(f[0]), -1e-4f);
         *pfRight = std::max(to_tan(f[1]), 1e-4f);
-        *pfTop = std::max(to_tan(-f[2]), 1e-4f);
-        *pfBottom = std::min(to_tan(-f[3]), -1e-4f);
+        *pfTop = std::min(to_tan(-f[2]), -1e-4f);
+        *pfBottom = std::max(to_tan(-f[3]), 1e-4f);
     }
 
     vr::DistortionCoordinates_t ComputeDistortion(vr::EVREye, float fU, float fV) override {

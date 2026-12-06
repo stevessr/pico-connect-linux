@@ -254,7 +254,14 @@ pub fn build_ffmpeg_encoder_args(
     for a in extra_args {
         post_input_args.push(a.into());
     }
-    post_input_args.extend(["-f".into(), out_fmt.into(), "pipe:1".into()]);
+    // Flush each access unit to the pipe immediately so muxer buffering never stalls a completed frame.
+    post_input_args.extend([
+        "-flush_packets".into(),
+        "1".into(),
+        "-f".into(),
+        out_fmt.into(),
+        "pipe:1".into(),
+    ]);
 
     (enc_name, pre_input_args, post_input_args)
 }
@@ -289,6 +296,20 @@ impl VideoFrameSplitter {
         match self {
             Self::AnnexB(s) => s.push(data),
             Self::Ivf(s) => s.push(data),
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        match self {
+            Self::AnnexB(s) => s.has_pending(),
+            Self::Ivf(_) => false,
+        }
+    }
+
+    pub fn flush_pending(&mut self) -> Option<Bytes> {
+        match self {
+            Self::AnnexB(s) => s.flush_pending(),
+            Self::Ivf(_) => None,
         }
     }
 }
@@ -466,6 +487,71 @@ impl AnnexBAuSplitter {
                 };
                 (starts_new_au, is_vcl)
             }
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        if self.has_vcl_in_pending && !self.pending_au.is_empty() {
+            return true;
+        }
+        let min_peek = if self.codec == VideoCodecType::KH265 {
+            3
+        } else {
+            2
+        };
+        if let Some((pos, sc_len)) = find_start_code(&self.buf, 0)
+            && self.buf.len() >= pos + sc_len + min_peek
+        {
+            let (_, is_vcl) = self.classify_nal(
+                self.buf[pos + sc_len],
+                self.buf[pos + sc_len + 1],
+                self.buf.get(pos + sc_len + 2).copied(),
+            );
+            return is_vcl;
+        }
+        false
+    }
+
+    /// Flush a completed Access Unit held waiting for the next frame's start code.
+    /// Avoids a full 1-frame lookahead stall when an encoder flushes one frame at a time.
+    pub fn flush_pending(&mut self) -> Option<Bytes> {
+        let min_peek = if self.codec == VideoCodecType::KH265 {
+            3
+        } else {
+            2
+        };
+        if let Some((first_pos, first_len)) = find_start_code(&self.buf, 0) {
+            if first_pos > 0 {
+                let _ = self.buf.split_to(first_pos);
+            }
+            if self.buf.len() < first_len + min_peek {
+                return None;
+            }
+            let (starts_new_au, is_vcl) = self.classify_nal(
+                self.buf[first_len],
+                self.buf[first_len + 1],
+                self.buf.get(first_len + 2).copied(),
+            );
+            if self.has_vcl_in_pending && starts_new_au && !self.pending_au.is_empty() {
+                self.has_vcl_in_pending = false;
+                return Some(self.pending_au.split().freeze());
+            }
+            if self.has_vcl_in_pending || is_vcl {
+                let tail = self.buf.split();
+                if self.pending_au.is_empty() {
+                    self.has_vcl_in_pending = false;
+                    return Some(tail.freeze());
+                }
+                self.pending_au.extend_from_slice(&tail);
+                self.has_vcl_in_pending = false;
+                return Some(self.pending_au.split().freeze());
+            }
+            None
+        } else if self.has_vcl_in_pending && !self.pending_au.is_empty() {
+            self.has_vcl_in_pending = false;
+            Some(self.pending_au.split().freeze())
+        } else {
+            None
         }
     }
 }
@@ -804,5 +890,53 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert_eq!(&frames[0][..], &[0x12, 0x00, 0x00, 0x01, 0xAA]);
         assert_eq!(&frames[1][..], &[0x32, 0xBB, 0xCC]);
+    }
+
+    #[test]
+    fn desktop_encoder_flushes_each_access_unit() {
+        let cfg = VideoEncoderConfig::default();
+        for backend in [
+            EncoderBackend::Nvenc,
+            EncoderBackend::Vaapi,
+            EncoderBackend::Software,
+        ] {
+            let (_, _, post) = build_ffmpeg_encoder_args(&cfg, backend, Some("scale=640:480"));
+            assert!(
+                post.windows(2).any(|w| w == ["-flush_packets", "1"]),
+                "missing -flush_packets for {backend:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn flushes_single_hevc_idr_and_p_frame_without_lookahead() {
+        let mut s = VideoFrameSplitter::new(VideoCodecType::KH265);
+        // Complete single IDR frame: VPS + SPS + PPS + IDR_W_RADL (first_slice=1 -> 0x80)
+        let mut idr = Vec::new();
+        idr.extend_from_slice(&[0, 0, 0, 1, 0x40, 0x01, 0x0C]);
+        idr.extend_from_slice(&[0, 0, 0, 1, 0x42, 0x01, 0x01]);
+        idr.extend_from_slice(&[0, 0, 0, 1, 0x44, 0x01, 0xC0]);
+        idr.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01, 0x80, 0xAA, 0xBB]);
+
+        assert!(s.push(&idr).is_empty());
+        assert!(s.has_pending());
+        let flushed = s.flush_pending().expect("IDR AU should flush immediately");
+        assert_eq!(&flushed[..], &idr[..]);
+        assert!(!s.has_pending());
+        assert!(is_keyframe_au(VideoCodecType::KH265, &flushed));
+
+        // Single P-frame: TRAIL_R (nal_type=1 -> 0x02, first_slice=1 -> 0x80)
+        let p_frame = [0, 0, 0, 1, 0x02, 0x01, 0x80, 0x11, 0x22];
+        assert!(s.push(&p_frame).is_empty());
+        assert!(s.has_pending());
+        let flushed_p = s.flush_pending().expect("P-frame should flush");
+        assert_eq!(&flushed_p[..], &p_frame[..]);
+        assert!(!is_keyframe_au(VideoCodecType::KH265, &flushed_p));
+
+        // Orphan VPS+SPS without VCL slice yet must NOT flush prematurely
+        let orphan_hdr = [0, 0, 0, 1, 0x40, 0x01, 0x0C, 0, 0, 0, 1, 0x42, 0x01, 0x01];
+        assert!(s.push(&orphan_hdr).is_empty());
+        assert!(!s.has_pending());
+        assert!(s.flush_pending().is_none());
     }
 }

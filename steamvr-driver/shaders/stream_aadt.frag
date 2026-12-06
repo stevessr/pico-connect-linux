@@ -20,7 +20,7 @@ layout(push_constant) uniform StreamAadtPush {
     vec2 gaze;         // normalized 0..1 gaze point (0.5, 0.5 when fixed-foveated)
     int large_size;    // 1 if render_width >= 3000 else 0
     int decode_srgb;   // 1 if source view is UNORM holding sRGB values (needs sRGB->linear before SRGB RT)
-    int plain_copy;    // 1 = skip the foveated warp and sample linearly (headsets without ET-AADT support)
+    int aadt_mode;     // 0 = ET-AADT + Fixed-AADT Curve 1, 1 = Fixed-AADT only (10.6.6 Curve 1/2), 2 = plain copy
 } pc;
 
 layout(location = 0) in vec2 in_uv;
@@ -62,6 +62,21 @@ float inv_fixed_aadt(float v) {
     }
 }
 
+float inv_fixed_aadt_curve2(float v) {
+    // Exact inverse of 10.6.6 MeshUtils::CalculateExpansionUVCurve2:
+    // lo = 0.325, hi = 0.675, y_lo = 2/11, y_hi = 9/11, a = (2/11) / 0.325^2 = 1.7213555675
+    const float y_lo = 0.1818181872367859;
+    const float y_hi = 0.8181818127632141;
+    const float inv_a = 0.5809375047683716; // 0.325 * 0.325 * 5.5
+    if (v <= y_lo) {
+        return sqrt(max(v * inv_a, 0.0));
+    } else if (v <= y_hi) {
+        return (v - y_lo) * 0.55 + 0.325;
+    } else {
+        return 1.0 - sqrt(max((1.0 - v) * inv_a, 0.0));
+    }
+}
+
 vec3 srgb_to_linear(vec3 c) {
     vec3 lo = c / 12.92;
     vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
@@ -78,9 +93,22 @@ vec3 fetch_linear(vec2 uv) {
 
 void main() {
     vec2 screen_uv;
-    if (pc.plain_copy != 0) {
-        // No foveated warp: the frame is sent as a plain uniformly-sampled image.
+    if (pc.aadt_mode == 2) {
+        // Plain copy: uniformly-sampled frame with no AADT warp.
         screen_uv = in_uv;
+    } else if (pc.aadt_mode == 1) {
+        // Fixed-AADT only (10.6.6 / PICO 4 Ultra): Curve 1 (< 3000) or Curve 2 (>= 3000).
+        if (pc.large_size != 0) {
+            screen_uv = vec2(
+                inv_fixed_aadt_curve2(clamp(in_uv.x, 0.0, 1.0)),
+                inv_fixed_aadt_curve2(clamp(in_uv.y, 0.0, 1.0))
+            );
+        } else {
+            screen_uv = vec2(
+                inv_fixed_aadt(clamp(in_uv.x, 0.0, 1.0)),
+                inv_fixed_aadt(clamp(in_uv.y, 0.0, 1.0))
+            );
+        }
     } else {
         vec2 g = clamp(pc.gaze, vec2(0.1875), vec2(0.8125));
         vec2 mesh_uv = vec2(

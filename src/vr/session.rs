@@ -512,8 +512,8 @@ pub struct VrTrackingState {
     pub enc_codec: u32,
     pub enc_bitrate_kbps: u32,
     pub enc_force_idr_seq: u32,
-    /// 1 = stream plain frames without the ET-AADT foveated warp.
-    pub enc_plain_copy: u32,
+    /// 0 = ET-AADT + Fixed Curve 1 (20.6.7+), 1 = Fixed-AADT Curve 1/2 (10.6.6 / PICO 4 Ultra), 2 = plain copy.
+    pub enc_aadt_mode: u32,
     pub hmd_battery_percent: i32,
     pub clock_offset_us: i64,
     pub face: FaceTrackingSnapshot,
@@ -561,7 +561,7 @@ impl Default for VrTrackingState {
             enc_codec: 0,
             enc_bitrate_kbps: 75_000,
             enc_force_idr_seq: 0,
-            enc_plain_copy: 0,
+            enc_aadt_mode: 0,
             hmd_battery_percent: 100,
             clock_offset_us: 0,
             face: FaceTrackingSnapshot::default(),
@@ -690,13 +690,12 @@ impl VrTrackingHub {
         self.bridge_notify.notify_one();
     }
 
-    /// Tell `driver_pico_linux.so` whether to skip the ET-AADT foveated warp.
-    ///
-    /// Only headsets whose `VideoPostProcessGLES` runs `AADTModuleGLES` can expand the
-    /// foveated warp; on any other headset the warped frame is displayed stretched, so plain
-    /// uniformly-sampled frames must be streamed instead.
-    pub fn set_stream_plain_copy(&self, plain_copy: bool) {
-        self.state.write().unwrap().enc_plain_copy = u32::from(plain_copy);
+    /// Configure `driver_pico_linux.so` AADT warp mode:
+    /// `0` = ET-AADT + Fixed-AADT Curve 1 (`20.6.7+`),
+    /// `1` = Fixed-AADT Curve 1/2 only (`10.6.6` / PICO 4 Ultra),
+    /// `2` = plain copy (no warp).
+    pub fn set_stream_aadt_mode(&self, aadt_mode: u32) {
+        self.state.write().unwrap().enc_aadt_mode = aadt_mode.min(2);
         self.bridge_notify.notify_one();
     }
 
@@ -1297,6 +1296,7 @@ pub fn spawn_vr_stereo_streamer(
             let mut last_sent_ch_r: u8 = 0;
             let mut awaiting_idr_l = true;
             let mut awaiting_idr_r = true;
+            let mut last_drop_kf_req = Instant::now() - Duration::from_secs(10);
             let mut stat_frames_l: u64 = 0;
             let mut stat_bytes_l: u64 = 0;
             let mut last_stat_at = Instant::now();
@@ -1483,9 +1483,14 @@ pub fn spawn_vr_stereo_streamer(
                                     "first zero-copy NVENC VR eye frame transmitted to HMD"
                                 );
                             }
-                            // The transport queue gates a channel after overflow until
-                            // an IDR arrives; mark keyframes or VR would stall forever.
-                            sender_c.try_send_video(tx_ch, pkt);
+                            if !sender_c.try_send_video_frame(tx_ch, pkt, is_idr) {
+                                awaiting_idr_l = true;
+                                awaiting_idr_r = true;
+                                if last_drop_kf_req.elapsed() >= Duration::from_millis(500) {
+                                    last_drop_kf_req = Instant::now();
+                                    hub_c.request_vr_keyframe();
+                                }
+                            }
                         }
                         debug!("driver_pico_linux.so disconnected from vr-encoded.sock");
                     }
@@ -1870,7 +1875,7 @@ fn spawn_eye_encode_and_send(
                             "first VR eye video frame transmitted to HMD"
                         );
                     }
-                    sender.try_send_video(tx_ch, pkt);
+                    sender.try_send_video_frame(tx_ch, pkt, is_kf);
                 }
             }
         }

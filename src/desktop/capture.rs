@@ -32,11 +32,14 @@ use crate::media::dynamic_packet::{
 };
 use crate::media::encoder::{
     CaptureSource, EncoderBackend, VideoEncoderConfig, VideoFrameSplitter,
-    build_ffmpeg_encoder_args, effective_backend, spawn_stderr_drain,
+    build_ffmpeg_encoder_args, effective_backend, is_keyframe_au, spawn_stderr_drain,
 };
 use crate::proto::ps_rpc::package_config::PackageType;
 use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
 use crate::transport::tcp::PeerSender;
+
+const AU_IDLE_FLUSH: Duration = Duration::from_millis(2);
+const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -86,6 +89,46 @@ fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u32, au: Byt
             hdr.serialize_versioned(&au, package_type.legacy_dynamic)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_desktop_au(
+    au: Bytes,
+    codec: VideoCodecType,
+    package_type: VideoPacketFormat,
+    frame_index: &mut u32,
+    aus_this_run: &mut u64,
+    frames_sent: &mut u64,
+    video_channel: &AtomicU8,
+    sender: &PeerSender,
+    last_sent_ch: &mut u8,
+    awaiting_initial_idr: &mut bool,
+    display_id: &str,
+    first_tx_msg: Option<&str>,
+) {
+    *aus_this_run += 1;
+    let ch = video_channel.load(Ordering::Relaxed);
+    if ch == 0 {
+        return;
+    }
+    if ch != *last_sent_ch {
+        *last_sent_ch = ch;
+        *awaiting_initial_idr = true;
+    }
+    let is_kf = is_keyframe_au(codec, &au);
+    if *awaiting_initial_idr && !is_kf {
+        return;
+    }
+    *awaiting_initial_idr = false;
+    let pkt = package_desktop_au(package_type, *frame_index, au);
+    if *frames_sent == 0
+        && let Some(msg) = first_tx_msg
+    {
+        info!(display = %display_id, channel = ch, bytes = pkt.len(), "{msg}");
+    }
+    sender.try_send_video_frame(ch, pkt, is_kf);
+    *frame_index = frame_index.wrapping_add(1);
+    *frames_sent += 1;
 }
 
 /// Backends with good wlr-screencopy support (niri) prefer it in Auto when `wf-recorder` is
@@ -170,12 +213,14 @@ fn direct_nvenc_args(cfg: &VideoEncoderConfig, output: &str, swap: bool) -> Vec<
         ("h264_nvenc", "h264")
     };
     let rate = cfg.bitrate_kbps.max(500);
+    // Pass -B instead of -r so wf-recorder sets codec/buffer framerate without
+    // appending a second trailing `,fps=<fps>` after our leading `fps=` filter.
     let mut args: Vec<String> = [
         "-o",
         output,
         "--no-dmabuf",
         "-D",
-        "-r",
+        "-B",
         &cfg.fps.to_string(),
         "-F",
         &format!("fps={},scale={w}:{h}:flags=fast_bilinear", cfg.fps),
@@ -200,6 +245,7 @@ fn direct_nvenc_args(cfg: &VideoEncoderConfig, output: &str, swap: bool) -> Vec<
         "delay=0".into(),
         "rc-lookahead=0".into(),
         "rc=cbr".into(),
+        "forced-idr=1".into(),
         format!("b={rate}k"),
         format!("maxrate={rate}k"),
         format!("bufsize={}k", rate.div_ceil(4)),
@@ -238,13 +284,40 @@ impl OutputTransform {
     }
 }
 
+/// Returns true when the primary DRM render node is an Intel GPU.
+pub(crate) fn is_intel_vaapi_render_node() -> bool {
+    std::fs::read_to_string("/sys/class/drm/renderD128/device/vendor")
+        .map(|s| s.trim().eq_ignore_ascii_case("0x8086"))
+        .unwrap_or(false)
+}
+
+/// Intel iHD `hevc_vaapi` emits HEVC B-slices (`slice_type = 0`, `has_b_frames = 1`) for every
+/// inter-frame even with `-bf 0`, which stalls low-latency mobile decoders. Set `PICO_VAAPI_HEVC=1`
+/// to opt back in on Intel hardware.
+pub(crate) fn vaapi_hevc_lacks_pframes() -> bool {
+    if std::env::var("PICO_VAAPI_HEVC").is_ok_and(|v| v == "1") {
+        return false;
+    }
+    is_intel_vaapi_render_node()
+}
+
+fn should_skip_dmabuf_for_intel_hevc(
+    backend_pref: EncoderBackend,
+    resolved_backend: EncoderBackend,
+    codec: VideoCodecType,
+    intel_hevc_no_pframes: bool,
+) -> bool {
+    backend_pref == EncoderBackend::Auto
+        && codec == VideoCodecType::KH265
+        && resolved_backend == EncoderBackend::Nvenc
+        && intel_hevc_no_pframes
+}
+
 fn vaapi_prefer_low_power() -> bool {
     if let Ok(v) = std::env::var("PICO_VAAPI_LOW_POWER") {
         return v != "0";
     }
-    std::fs::read_to_string("/sys/class/drm/renderD128/device/vendor")
-        .map(|s| s.trim().eq_ignore_ascii_case("0x8086"))
-        .unwrap_or(false)
+    is_intel_vaapi_render_node()
 }
 
 fn dmabuf_args(
@@ -287,6 +360,8 @@ fn dmabuf_args(
         "0",
         "-p",
         "async_depth=1",
+        "-p",
+        "rc_mode=CBR",
         "-p",
         &format!("g={gop}"),
         "-p",
@@ -421,8 +496,15 @@ pub fn spawn_desktop_video_streamer(
             .flatten();
         }
 
-        let mut dma = transform
-            .filter(|_| matches!(cfg.backend, EncoderBackend::Auto | EncoderBackend::Vaapi));
+        let skip_vaapi_hevc = should_skip_dmabuf_for_intel_hevc(
+            cfg.backend,
+            backend,
+            cfg.codec,
+            vaapi_hevc_lacks_pframes(),
+        );
+        let mut dma = transform.filter(|_| {
+            matches!(cfg.backend, EncoderBackend::Auto | EncoderBackend::Vaapi) && !skip_vaapi_hevc
+        });
         let mut nvenc = transform.filter(|_| backend == EncoderBackend::Nvenc);
         let mut vaapi_low_power = vaapi_prefer_low_power();
 
@@ -627,15 +709,49 @@ pub fn spawn_desktop_video_streamer(
             let mut splitter = VideoFrameSplitter::new(cfg.codec);
             let mut buf = vec![0u8; 64 * 1024];
             let mut frames_this_run: u64 = 0;
+            let mut frames_sent: u64 = 0;
+            let mut last_sent_ch: u8 = 0;
+            let mut awaiting_initial_idr = true;
             let mut restart_for_keyframe = false;
+            let mut stalled = false;
+            let mut flush_pending = false;
 
-            let startup = tokio::time::sleep(Duration::from_secs(5));
-            tokio::pin!(startup);
+            let stall_sleep = tokio::time::sleep(STREAM_STALL_TIMEOUT);
+            tokio::pin!(stall_sleep);
+            let flush_sleep = tokio::time::sleep(AU_IDLE_FLUSH);
+            tokio::pin!(flush_sleep);
             loop {
                 tokio::select! {
-                    _ = &mut startup, if dma.is_some() && frames_this_run == 0 => {
-                        warn!(%display_id, "DMA-BUF capture timed out before first access unit");
-                        break;
+                    _ = &mut flush_sleep, if flush_pending => {
+                        flush_pending = false;
+                        if let Some(au) = splitter.flush_pending() {
+                            emit_desktop_au(
+                                au,
+                                cfg.codec,
+                                package_type,
+                                &mut frame_index,
+                                &mut frames_this_run,
+                                &mut frames_sent,
+                                &video_channel,
+                                &sender,
+                                &mut last_sent_ch,
+                                &mut awaiting_initial_idr,
+                                &display_id,
+                                None,
+                            );
+                        }
+                    }
+                    _ = &mut stall_sleep => {
+                        if frames_this_run == 0 && dma.is_some() {
+                            warn!(%display_id, "DMA-BUF capture timed out before first access unit");
+                            break;
+                        } else if frames_this_run > 0 {
+                            warn!(%display_id, aus = frames_this_run, "desktop video capture stalled; restarting stream");
+                            stalled = true;
+                            break;
+                        } else {
+                            stall_sleep.as_mut().reset(tokio::time::Instant::now() + STREAM_STALL_TIMEOUT);
+                        }
                     }
                     res = stop_rx.changed() => {
                         if res.is_err() || *stop_rx.borrow() {
@@ -665,12 +781,30 @@ pub fn spawn_desktop_video_streamer(
                                 break;
                             }
                             Ok(n) => {
+                                stall_sleep.as_mut().reset(tokio::time::Instant::now() + STREAM_STALL_TIMEOUT);
                                 for au in splitter.push(&buf[..n]) {
-                                    let pkt = package_desktop_au(package_type, frame_index, au);
-                                    let ch = video_channel.load(Ordering::Relaxed);
-                                    sender.try_send_video(ch, pkt);
-                                    frame_index = frame_index.wrapping_add(1);
-                                    frames_this_run += 1;
+                                    emit_desktop_au(
+                                        au,
+                                        cfg.codec,
+                                        package_type,
+                                        &mut frame_index,
+                                        &mut frames_this_run,
+                                        &mut frames_sent,
+                                        &video_channel,
+                                        &sender,
+                                        &mut last_sent_ch,
+                                        &mut awaiting_initial_idr,
+                                        &display_id,
+                                        None,
+                                    );
+                                }
+                                // Only flush when the pipe was drained by this read (short read) on
+                                // non-screencopy pipelines; wf-recorder may write a large IDR in chunks.
+                                flush_pending = effective_capture != CaptureSource::Screencopy
+                                    && n < buf.len()
+                                    && splitter.has_pending();
+                                if flush_pending {
+                                    flush_sleep.as_mut().reset(tokio::time::Instant::now() + AU_IDLE_FLUSH);
                                 }
                             }
                             Err(e) => {
@@ -686,6 +820,16 @@ pub fn spawn_desktop_video_streamer(
 
             drop(producer);
             if restart_for_keyframe {
+                continue;
+            }
+            if stalled && dma.is_some() && vaapi_low_power {
+                warn!(%display_id, "low-power VA-API stalled mid-stream; trying standard VA-API");
+                vaapi_low_power = false;
+                continue;
+            }
+            if stalled && !direct && backend != EncoderBackend::Software {
+                warn!(%display_id, "hardware desktop encoder stalled mid-stream; trying software");
+                backend = EncoderBackend::Software;
                 continue;
             }
             if frames_this_run == 0 && dma.is_some() && vaapi_low_power {
@@ -887,10 +1031,35 @@ async fn run_gstreamer_pipewire_capture(
             let mut splitter = VideoFrameSplitter::new(cfg.codec);
             let mut buf = vec![0u8; 64 * 1024];
             let mut frames_this_run: u64 = 0;
+            let mut frames_sent: u64 = 0;
+            let mut last_sent_ch: u8 = 0;
+            let mut awaiting_initial_idr = true;
             let mut restart_for_keyframe = false;
+            let mut flush_pending = false;
+            let flush_sleep = tokio::time::sleep(AU_IDLE_FLUSH);
+            tokio::pin!(flush_sleep);
 
             loop {
                 tokio::select! {
+                    _ = &mut flush_sleep, if flush_pending => {
+                        flush_pending = false;
+                        if let Some(au) = splitter.flush_pending() {
+                            emit_desktop_au(
+                                au,
+                                cfg.codec,
+                                package_type,
+                                &mut frame_index,
+                                &mut frames_this_run,
+                                &mut frames_sent,
+                                &video_channel,
+                                &sender,
+                                &mut last_sent_ch,
+                                &mut awaiting_initial_idr,
+                                &display_id,
+                                Some("first GPU PipeWire desktop video frame transmitted to HMD"),
+                            );
+                        }
+                    }
                     res = stop_rx.changed() => {
                         if res.is_err() || *stop_rx.borrow() {
                             info!(
@@ -919,19 +1088,24 @@ async fn run_gstreamer_pipewire_capture(
                             }
                             Ok(n) => {
                                 for au in splitter.push(&buf[..n]) {
-                                    let pkt = package_desktop_au(package_type, frame_index, au);
-                                    let ch = video_channel.load(Ordering::Relaxed);
-                                    if frames_this_run == 0 {
-                                        info!(
-                                            display = %display_id,
-                                            channel = ch,
-                                            bytes = pkt.len(),
-                                            "first GPU PipeWire desktop video frame transmitted to HMD"
-                                        );
-                                    }
-                                    sender.try_send_video(ch, pkt);
-                                    frame_index = frame_index.wrapping_add(1);
-                                    frames_this_run += 1;
+                                    emit_desktop_au(
+                                        au,
+                                        cfg.codec,
+                                        package_type,
+                                        &mut frame_index,
+                                        &mut frames_this_run,
+                                        &mut frames_sent,
+                                        &video_channel,
+                                        &sender,
+                                        &mut last_sent_ch,
+                                        &mut awaiting_initial_idr,
+                                        &display_id,
+                                        Some("first GPU PipeWire desktop video frame transmitted to HMD"),
+                                    );
+                                }
+                                flush_pending = n < buf.len() && splitter.has_pending();
+                                if flush_pending {
+                                    flush_sleep.as_mut().reset(tokio::time::Instant::now() + AU_IDLE_FLUSH);
                                 }
                             }
                             Err(e) => {
@@ -1139,10 +1313,35 @@ async fn run_gstreamer_pipewire_capture(
         let mut splitter = VideoFrameSplitter::new(cfg.codec);
         let mut buf = vec![0u8; 64 * 1024];
         let mut frames_this_run: u64 = 0;
+        let mut frames_sent: u64 = 0;
+        let mut last_sent_ch: u8 = 0;
+        let mut awaiting_initial_idr = true;
         let mut restart_for_keyframe = false;
+        let mut flush_pending = false;
+        let flush_sleep = tokio::time::sleep(AU_IDLE_FLUSH);
+        tokio::pin!(flush_sleep);
 
         loop {
             tokio::select! {
+                _ = &mut flush_sleep, if flush_pending => {
+                    flush_pending = false;
+                    if let Some(au) = splitter.flush_pending() {
+                        emit_desktop_au(
+                            au,
+                            cfg.codec,
+                            package_type,
+                            &mut frame_index,
+                            &mut frames_this_run,
+                            &mut frames_sent,
+                            &video_channel,
+                            &sender,
+                            &mut last_sent_ch,
+                            &mut awaiting_initial_idr,
+                            &display_id,
+                            Some("first PipeWire desktop video frame transmitted to HMD"),
+                        );
+                    }
+                }
                 res = stop_rx.changed() => {
                     if res.is_err() || *stop_rx.borrow() {
                         info!(
@@ -1172,19 +1371,24 @@ async fn run_gstreamer_pipewire_capture(
                         }
                         Ok(n) => {
                             for au in splitter.push(&buf[..n]) {
-                                let pkt = package_desktop_au(package_type, frame_index, au);
-                                let ch = video_channel.load(Ordering::Relaxed);
-                                if frames_this_run == 0 {
-                                    info!(
-                                        display = %display_id,
-                                        channel = ch,
-                                        bytes = pkt.len(),
-                                        "first PipeWire desktop video frame transmitted to HMD"
-                                    );
-                                }
-                                sender.try_send_video(ch, pkt);
-                                frame_index = frame_index.wrapping_add(1);
-                                frames_this_run += 1;
+                                emit_desktop_au(
+                                    au,
+                                    cfg.codec,
+                                    package_type,
+                                    &mut frame_index,
+                                    &mut frames_this_run,
+                                    &mut frames_sent,
+                                    &video_channel,
+                                    &sender,
+                                    &mut last_sent_ch,
+                                    &mut awaiting_initial_idr,
+                                    &display_id,
+                                    Some("first PipeWire desktop video frame transmitted to HMD"),
+                                );
+                            }
+                            flush_pending = n < buf.len() && splitter.has_pending();
+                            if flush_pending {
+                                flush_sleep.as_mut().reset(tokio::time::Instant::now() + AU_IDLE_FLUSH);
                             }
                         }
                         Err(e) => {
@@ -1254,6 +1458,7 @@ mod direct_screencopy_tests {
             )));
             assert!(args.contains(&"h264_vaapi".into()));
             assert!(args.windows(2).any(|p| p == ["-p", "low_power=1"]));
+            assert!(args.windows(2).any(|p| p == ["-p", "rc_mode=CBR"]));
             assert!(args.windows(2).any(|p| p == ["-p", "g=30"]));
             assert!(
                 !args
@@ -1277,10 +1482,40 @@ mod direct_screencopy_tests {
         };
         for (swap, size) in [(true, "1440:900"), (false, "900:1440")] {
             let args = direct_nvenc_args(&cfg, "DP-1", swap);
+            assert!(args.windows(2).any(|p| p == ["-B", "30"]));
+            assert!(!args.iter().any(|s| s == "-r"));
             assert!(args.contains(&format!("fps=30,scale={size}:flags=fast_bilinear")));
-            for opt in ["g=15", "delay=0", "rc-lookahead=0"] {
+            for opt in ["g=15", "delay=0", "rc-lookahead=0", "forced-idr=1"] {
                 assert!(args.windows(2).any(|p| p == ["-p", opt]));
             }
         }
+    }
+
+    #[test]
+    fn skips_intel_hevc_dmabuf_when_nvenc_available() {
+        assert!(should_skip_dmabuf_for_intel_hevc(
+            EncoderBackend::Auto,
+            EncoderBackend::Nvenc,
+            VideoCodecType::KH265,
+            true,
+        ));
+        assert!(!should_skip_dmabuf_for_intel_hevc(
+            EncoderBackend::Auto,
+            EncoderBackend::Nvenc,
+            VideoCodecType::KH264,
+            true,
+        ));
+        assert!(!should_skip_dmabuf_for_intel_hevc(
+            EncoderBackend::Vaapi,
+            EncoderBackend::Vaapi,
+            VideoCodecType::KH265,
+            true,
+        ));
+        assert!(!should_skip_dmabuf_for_intel_hevc(
+            EncoderBackend::Auto,
+            EncoderBackend::Nvenc,
+            VideoCodecType::KH265,
+            false,
+        ));
     }
 }

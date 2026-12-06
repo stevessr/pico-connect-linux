@@ -187,6 +187,52 @@ public:
         return true;
     }
 
+    // Zero-stall live bitrate adjustment via nvEncReconfigureEncoder (used by TCP Wi-Fi ABR).
+    bool ReconfigureBitrate(uint32_t new_per_eye_bitrate_kbps) {
+        if (new_per_eye_bitrate_kbps == bitrate_kbps_) return true;
+        if (!ready_ || !nv_fns_.nvEncReconfigureEncoder || new_per_eye_bitrate_kbps < 2000u) {
+            return false;
+        }
+        if (!PushCtx()) return false;
+
+        const uint32_t safe_fps = fps_ > 0 ? fps_ : 90;
+        for (int eye = 0; eye < 2; ++eye) {
+            auto& s = eyes_[eye];
+            if (!s.encoder) {
+                PopCtx();
+                return false;
+            }
+            NV_ENC_CONFIG new_cfg = s.enc_cfg;
+            new_cfg.version = NV_ENC_CONFIG_VER;
+            new_cfg.rcParams.averageBitRate = new_per_eye_bitrate_kbps * 1000u;
+            new_cfg.rcParams.maxBitRate = new_per_eye_bitrate_kbps * 1000u;
+            new_cfg.rcParams.vbvBufferSize = (new_per_eye_bitrate_kbps * 1000u * 2u) / safe_fps;
+            new_cfg.rcParams.vbvInitialDelay = new_cfg.rcParams.vbvBufferSize;
+
+            NV_ENC_INITIALIZE_PARAMS new_init = s.init_params;
+            new_init.version = NV_ENC_INITIALIZE_PARAMS_VER;
+            new_init.encodeConfig = &new_cfg;
+
+            NV_ENC_RECONFIGURE_PARAMS reconf{};
+            reconf.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+            reconf.reInitEncodeParams = new_init;
+            reconf.resetEncoder = 0;
+            reconf.forceIDR = 0;
+
+            if (nv_fns_.nvEncReconfigureEncoder(s.encoder, &reconf) != NV_ENC_SUCCESS) {
+                PopCtx();
+                return false;
+            }
+            s.enc_cfg = new_cfg;
+            s.init_params = new_init;
+            s.init_params.encodeConfig = &s.enc_cfg;
+        }
+
+        PopCtx();
+        bitrate_kbps_ = new_per_eye_bitrate_kbps;
+        return true;
+    }
+
     // Synchronously encode one eye directly from VRAM into `out_nal`.
     // `out_is_idr` is set true when NVENC emitted an IDR/I-frame with SPS/PPS headers.
     bool EncodeEye(int eye, bool force_idr, std::vector<uint8_t>& out_nal, bool& out_is_idr) {
@@ -294,6 +340,8 @@ private:
         NV_ENC_REGISTERED_PTR registered = nullptr;
         NV_ENC_OUTPUT_PTR bitstream = nullptr;
         uint32_t frame_idx = 0;
+        NV_ENC_CONFIG enc_cfg{};
+        NV_ENC_INITIALIZE_PARAMS init_params{};
     };
 
     bool PushCtx() {
@@ -444,7 +492,11 @@ private:
         init_params.maxEncodeHeight = h;
         init_params.tuningInfo = tuning;
 
-        st = nv_fns_.nvEncInitializeEncoder(s.encoder, &init_params);
+        s.enc_cfg = enc_cfg;
+        s.init_params = init_params;
+        s.init_params.encodeConfig = &s.enc_cfg;
+
+        st = nv_fns_.nvEncInitializeEncoder(s.encoder, &s.init_params);
         if (st != NV_ENC_SUCCESS) {
             if (err_out) {
                 char buf[96];

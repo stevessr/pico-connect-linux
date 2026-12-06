@@ -632,14 +632,20 @@ pub struct PeerSession {
     audio_tx_channels: HashMap<Vec<u8>, Arc<AtomicU8>>,
     vr_driver_width: u32,
     vr_driver_height: u32,
-    /// Per-eye size a headset without ET-AADT support must be rendered at (its physical panel
-    /// resolution), or `None` for the configured resolution. Set as soon as the HMD identifies
-    /// itself so SteamVR allocates matching render targets instead of the Space Pro default.
-    plain_copy_resolution: Option<(u32, u32)>,
+    /// Per-eye size for headsets with a fixed panel cap (e.g. PICO 4 Ultra 2160x2160), or `None`
+    /// for the configured resolution. Evaluated as soon as the HMD identifies itself so SteamVR
+    /// allocates matching render targets instead of the Space Pro default.
+    headset_render_resolution: Option<(u32, u32)>,
     /// Device name the panel resolution decision was last evaluated for.
     render_size_device: Option<String>,
     vr_driver_fps: u32,
     vr_config_dirty: bool,
+    /// Dynamic TCP Wi-Fi ABR state for zero-copy NVENC streaming.
+    vr_abr_target_per_eye_kbps: u32,
+    vr_abr_cur_per_eye_kbps: u32,
+    vr_abr_codec_id: u32,
+    vr_abr_last_congestion: Option<Instant>,
+    vr_abr_last_step_up: Instant,
     /// Stage 1: Channel 0 `ConnectPeerService` discovery/standby link is active.
     peer_connected: bool,
     /// Stage 2: Headset actually connected via `ConnectToExternalDeviceRequest` (or active stream).
@@ -723,7 +729,12 @@ impl PeerSession {
             vr_driver_height: vr_h,
             vr_driver_fps: vr_fps,
             vr_config_dirty: false,
-            plain_copy_resolution: None,
+            vr_abr_target_per_eye_kbps: 0,
+            vr_abr_cur_per_eye_kbps: 0,
+            vr_abr_codec_id: 0,
+            vr_abr_last_congestion: None,
+            vr_abr_last_step_up: Instant::now(),
+            headset_render_resolution: None,
             render_size_device: None,
             peer_connected: false,
             app_connected: false,
@@ -736,8 +747,8 @@ impl PeerSession {
         }
     }
 
-    /// Fix the driver's render size to the headset's physical panel resolution when it cannot
-    /// expand the ET-AADT foveated warp.
+    /// Fix the driver's render size to the headset's physical panel resolution when it uses
+    /// Fixed-AADT only (10.6.6 / PICO 4 Ultra) rather than Space Pro's ET-AADT high-res target.
     ///
     /// SteamVR asks the driver for the recommended render target size once, when the HMD is
     /// activated, and never again. Deciding the size only when streaming starts therefore
@@ -756,28 +767,28 @@ impl PeerSession {
             return;
         }
         self.render_size_device = device;
-        if !self.hmd_lacks_foveated_warp() {
+        if !self.hmd_uses_fixed_aadt_only() {
             return;
         }
         let size = (P4U_PER_EYE_RES, P4U_PER_EYE_RES);
-        if self.plain_copy_resolution == Some(size) {
+        if self.headset_render_resolution == Some(size) {
             return;
         }
-        self.plain_copy_resolution = Some(size);
+        self.headset_render_resolution = Some(size);
         info!(
             per_eye_w = size.0,
             per_eye_h = size.1,
-            "headset without ET-AADT support: using its physical panel resolution per eye"
+            "10.6.6 Fixed-AADT headset detected: using its physical panel render resolution per eye"
         );
         if self.active_vr.is_none() {
             self.apply_cfg_to_vr_driver();
         }
     }
 
-    /// Per-eye render size for the connected headset: headsets that cannot expand the
-    /// ET-AADT foveated warp (PICO 4 Ultra) are rendered at their physical panel resolution.
+    /// Per-eye render size for the connected headset: Fixed-AADT headsets (PICO 4 Ultra)
+    /// render at their physical panel resolution before Fixed-AADT compression.
     fn session_vr_resolution(&self) -> (u32, u32) {
-        match self.plain_copy_resolution {
+        match self.headset_render_resolution {
             Some(size) => size,
             None => self.cfg.effective_vr_resolution(),
         }
@@ -898,15 +909,12 @@ impl PeerSession {
         })
     }
 
-    /// Headsets that cannot expand the ET-AADT foveated warp when displaying a stream.
-    ///
-    /// The PC pre-warps each eye (`driver_pico_linux.cpp` `stream_aadt.frag`) and relies on
-    /// the headset's `AADTModuleGLES` to invert it. PICO 4 Ultra (A9210) has no eye-tracked
-    /// foveated transport for streamed video, so the warp is never inverted and the picture
-    /// comes out stretched.
-    fn hmd_lacks_foveated_warp(&self) -> bool {
+    /// Headsets running 10.6.6 (PICO 4 Ultra / A9210) whose `AADTModuleGLES` runs Fixed-AADT
+    /// expansion (`PipeConfig[0] = 1` Curve 1 for `< 3000`, `3` Curve 2 for `>= 3000`) without
+    /// eye-tracked ET-AADT support.
+    fn hmd_uses_fixed_aadt_only(&self) -> bool {
         self.is_legacy_10_6_6()
-            || headset_lacks_foveated_warp(self.cfg.reported_app_version(
+            || headset_uses_fixed_aadt_only(self.cfg.reported_app_version(
                 self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
             ))
     }
@@ -981,6 +989,24 @@ impl PeerSession {
                                     streams = triggered,
                                     "triggered IDR keyframe resync after TCP congestion purge or reconnect"
                                 );
+                            }
+                            if self.active_vr.is_some()
+                                && !self.sender.is_usb()
+                                && self.vr_abr_cur_per_eye_kbps > 0
+                            {
+                                let prev_kbps = self.vr_abr_cur_per_eye_kbps;
+                                let next_kbps = ((prev_kbps * 4) / 5).max(15_000);
+                                self.vr_abr_last_congestion = Some(Instant::now());
+                                if next_kbps < prev_kbps {
+                                    self.vr_abr_cur_per_eye_kbps = next_kbps;
+                                    self.vr_hub
+                                        .set_stream_encoder(self.vr_abr_codec_id, next_kbps);
+                                    info!(
+                                        prev_per_eye_kbps = prev_kbps,
+                                        next_per_eye_kbps = next_kbps,
+                                        "[ABR] stepping down VR per-eye bitrate after TCP congestion"
+                                    );
+                                }
                             }
                         }
                         Err(_) => {
@@ -1096,6 +1122,31 @@ impl PeerSession {
                             break;
                         }
                     }
+                    if self.active_vr.is_some()
+                        && !self.sender.is_usb()
+                        && self.vr_abr_cur_per_eye_kbps > 0
+                        && self.vr_abr_cur_per_eye_kbps < self.vr_abr_target_per_eye_kbps
+                        && self
+                            .vr_abr_last_congestion
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                        && self.vr_abr_last_step_up.elapsed() >= Duration::from_secs(5)
+                    {
+                        let prev_kbps = self.vr_abr_cur_per_eye_kbps;
+                        let step = (prev_kbps / 10).max(2_000);
+                        let next_kbps = (prev_kbps + step).min(self.vr_abr_target_per_eye_kbps);
+                        self.vr_abr_last_step_up = Instant::now();
+                        if next_kbps > prev_kbps {
+                            self.vr_abr_cur_per_eye_kbps = next_kbps;
+                            self.vr_hub
+                                .set_stream_encoder(self.vr_abr_codec_id, next_kbps);
+                            info!(
+                                prev_per_eye_kbps = prev_kbps,
+                                next_per_eye_kbps = next_kbps,
+                                target_per_eye_kbps = self.vr_abr_target_per_eye_kbps,
+                                "[ABR] stepping up VR per-eye bitrate on clean TCP link"
+                            );
+                        }
+                    }
                 }
                 _ = joystick_scroll_tick.tick(),
                     if self.input.joystick_scroll_active()
@@ -1121,6 +1172,31 @@ impl PeerSession {
                             break;
                         }
                     }
+                    if self.active_vr.is_some()
+                        && !self.sender.is_usb()
+                        && self.vr_abr_cur_per_eye_kbps > 0
+                        && self.vr_abr_cur_per_eye_kbps < self.vr_abr_target_per_eye_kbps
+                        && self
+                            .vr_abr_last_congestion
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                        && self.vr_abr_last_step_up.elapsed() >= Duration::from_secs(5)
+                    {
+                        let prev_kbps = self.vr_abr_cur_per_eye_kbps;
+                        let step = (prev_kbps / 10).max(2_000);
+                        let next_kbps = (prev_kbps + step).min(self.vr_abr_target_per_eye_kbps);
+                        self.vr_abr_last_step_up = Instant::now();
+                        if next_kbps > prev_kbps {
+                            self.vr_abr_cur_per_eye_kbps = next_kbps;
+                            self.vr_hub
+                                .set_stream_encoder(self.vr_abr_codec_id, next_kbps);
+                            info!(
+                                prev_per_eye_kbps = prev_kbps,
+                                next_per_eye_kbps = next_kbps,
+                                target_per_eye_kbps = self.vr_abr_target_per_eye_kbps,
+                                "[ABR] stepping up VR per-eye bitrate on clean TCP link"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1132,6 +1208,10 @@ impl PeerSession {
         self.restore_dp_output().await;
         self.vr_hub.set_stream_encoder(0, 0);
         self.vr_hub.reset_tracking_inputs();
+        self.vr_abr_target_per_eye_kbps = 0;
+        self.vr_abr_cur_per_eye_kbps = 0;
+        self.vr_abr_codec_id = 0;
+        self.vr_abr_last_congestion = None;
         if let Some(st) = &self.status
             && let Ok(mut guard) = st.write()
             && guard.connected_peer.as_ref().map(|p| p.session_id) == Some(self.session_id)
@@ -3658,12 +3738,22 @@ impl PeerSession {
                 self.cfg.desktop_bitrate_kbps.clamp(4_000, max_desktop_kbps)
             };
 
+            let desktop_codec = self.desktop_video_codec();
+            if desktop_codec != self.cfg.codec {
+                info!(
+                    display = %p.display_id,
+                    requested_codec = ?self.cfg.codec,
+                    selected_codec = ?desktop_codec,
+                    "downgrading desktop stream from HEVC to H.264 on Intel-only VA-API to avoid B-slice-only hevc_vaapi"
+                );
+            }
+
             let stream_id = Uuid::new_v4().to_string().into_bytes();
             let vs = VideoStream {
                 stream_id: stream_id.clone(),
                 description: p.display_id.as_bytes().to_vec(),
                 video_codec_config: Some(VideoCodecConfig {
-                    video_codec_type: self.cfg.codec as i32,
+                    video_codec_type: desktop_codec as i32,
                     width: width as i32,
                     height: height as i32,
                     bitrate_kbps: bitrate as i32,
@@ -3700,7 +3790,7 @@ impl PeerSession {
                 height,
                 fps,
                 bitrate_kbps: bitrate,
-                codec: self.cfg.codec,
+                codec: desktop_codec,
                 backend: self.cfg.encoder_backend,
                 gop: fps,
                 bit_depth_10: false,
@@ -3946,6 +4036,19 @@ impl PeerSession {
         (width, height, fps, bitrate, ap)
     }
 
+    fn desktop_video_codec(&self) -> VideoCodecType {
+        if self.cfg.codec == VideoCodecType::KH265
+            && self.cfg.encoder_backend == EncoderBackend::Auto
+            && crate::media::encoder::effective_backend(self.cfg.encoder_backend)
+                == EncoderBackend::Vaapi
+            && crate::desktop::capture::vaapi_hevc_lacks_pframes()
+        {
+            VideoCodecType::KH264
+        } else {
+            self.cfg.codec
+        }
+    }
+
     fn desktop_encoder_config(
         &self,
         width: u32,
@@ -3958,7 +4061,7 @@ impl PeerSession {
             height,
             fps,
             bitrate_kbps,
-            codec: self.cfg.codec,
+            codec: self.desktop_video_codec(),
             backend: self.cfg.encoder_backend,
             gop: fps,
             bit_depth_10: false,
@@ -4281,7 +4384,12 @@ impl PeerSession {
         );
 
         // Allocate dual-eye video channels: "left_eye" & "right_eye" (verified from BuildSteamVRVideoStreamParam!)
-        let clamped_vr_bitrate = self.cfg.vr_bitrate_kbps.min(self.cfg.max_vr_bitrate_kbps());
+        let mut clamped_vr_bitrate = self.cfg.vr_bitrate_kbps.min(self.cfg.max_vr_bitrate_kbps());
+        if self.hmd_uses_fixed_aadt_only() && !self.sender.is_usb() {
+            // Over Wi-Fi TCP on PICO 4 Ultra (10.6.6), cap the initial VR bitrate to 120 Mbps
+            // (60 Mbps/eye) to avoid immediate congestion purges & IDR storms; ABR scales up/down.
+            clamped_vr_bitrate = clamped_vr_bitrate.min(P4U_TCP_DEFAULT_MAX_BITRATE_KBPS);
+        }
         let per_eye_bitrate = (clamped_vr_bitrate / 2).max(5_000);
         let encode_fps = if self.cfg.asw_enabled {
             (self.vr_driver_fps / 2).max(36)
@@ -4333,36 +4441,26 @@ impl PeerSession {
             },
         );
 
-        // Official PICO Connect ET-AADT streaming resolution (`AADTProcessorHelper::CalculateAADTResolution`
-        // + `AlignValue(..., 64)`), matching `driver_pico_linux.cpp` `CalcStreamAadtDim`:
-        //   - render_w < 3000:  enc = align64(render / 2)       (e.g. 2592 -> 1280)
-        //   - render_w >= 3000: enc = align64(render * 5 / 12)  (e.g. 3840 -> 1600, 4320 -> 1792)
-        // HMD `AADTModuleGLES` (`PipeConfig[0] = 4`) checks `render_width >= 3000` for `large_size_et_aadt`
-        // and expands the encoded `effective_width` back to `render_width` with 1:1 foveal sharpness.
-        let aadt_large_orig = (self.vr_driver_width.clamp(320, 8192) & !1) >= 3000;
-        let calc_aadt = |dim: u32| -> u32 {
-            let raw = if aadt_large_orig {
-                (dim * 5) / 12
-            } else {
-                dim / 2
-            };
-            ((raw + 31) & !63).max(320)
-        };
-        // A headset without ET-AADT support (PICO 4 Ultra) cannot expand a foveated frame, so:
-        //   - render at its own physical panel resolution instead of the Space Pro default, and
-        //   - encode at exactly that resolution (no AADT downscale), so the headset displays the
-        //     received frame 1:1 with no extra magnification.
-        // The panel size was fixed when the headset connected (see `apply_headset_render_resolution`),
-        // so the driver's recommended size and the encoder agree with what SteamVR allocated.
+        // Negotiate encoded VR dimensions:
+        //   - Modern 20.6.7+ headsets (aadt_mode = 0): ET-AADT + Fixed-AADT Curve 1
+        //   - PICO 4 Ultra 10.6.6 (aadt_mode = 1): Fixed-AADT Curve 1 (< 3000) or Curve 2 (>= 3000)
         self.apply_headset_render_resolution();
-        let plain_copy = self.hmd_lacks_foveated_warp();
+        let fixed_aadt_only = self.hmd_uses_fixed_aadt_only();
+        let aadt_mode = if fixed_aadt_only { 1u32 } else { 0u32 };
         let (render_w, render_h) = self.session_vr_resolution();
-        let (enc_w, enc_h) = if plain_copy {
-            (render_w, render_h)
+        let aadt_large = render_w >= 3000;
+        let (enc_w, enc_h) = if aadt_mode == 1 {
+            (
+                calc_fixed_aadt_dim(render_w, aadt_large),
+                calc_fixed_aadt_dim(render_h, aadt_large),
+            )
         } else {
-            (calc_aadt(render_w), calc_aadt(render_h))
+            (
+                calc_et_aadt_dim(render_w, aadt_large),
+                calc_et_aadt_dim(render_h, aadt_large),
+            )
         };
-        self.vr_hub.set_stream_plain_copy(plain_copy);
+        self.vr_hub.set_stream_aadt_mode(aadt_mode);
         self.vr_driver_width = render_w;
         self.vr_driver_height = render_h;
         self.vr_hub.set_render_resolution(render_w, render_h);
@@ -4376,21 +4474,24 @@ impl PeerSession {
             self.cfg.encoder_backend,
             EncoderBackend::Auto | EncoderBackend::Nvenc
         );
-        self.vr_hub.set_stream_encoder(
-            if use_direct_nvenc { enc_codec_id } else { 4 },
-            per_eye_bitrate,
-        );
+        let hub_codec_id = if use_direct_nvenc { enc_codec_id } else { 4 };
+        self.vr_hub.set_stream_encoder(hub_codec_id, per_eye_bitrate);
+        self.vr_abr_target_per_eye_kbps = per_eye_bitrate;
+        self.vr_abr_cur_per_eye_kbps = per_eye_bitrate;
+        self.vr_abr_codec_id = hub_codec_id;
+        self.vr_abr_last_congestion = None;
+        self.vr_abr_last_step_up = Instant::now();
         self.vr_hub.request_vr_keyframe();
         info!(
             render_w,
             render_h,
             enc_w,
             enc_h,
-            aadt_large = render_w >= 3000,
+            aadt_large,
+            aadt_mode,
             codec = ?self.cfg.codec,
             per_eye_bitrate_kbps = per_eye_bitrate,
             direct_nvenc = use_direct_nvenc,
-            plain_copy,
             "negotiating VR stereo streams"
         );
 
@@ -4434,10 +4535,10 @@ impl PeerSession {
                     ) as i32,
                     rtp_param: None,
                 }),
-                // `render_width != effective_width` tells the headset the frame is
-                // ET-AADT pre-warped and must be expanded. Plain frames must not claim that.
-                render_width: if plain_copy { enc_w as i32 } else { self.vr_driver_width as i32 },
-                render_height: if plain_copy { enc_h as i32 } else { self.vr_driver_height as i32 },
+                // HMD `VideoPostProcessGLES` uses `render_width` (>= 3000 threshold) and `effective_width`
+                // to configure `AADTModuleGLES` expansion (Curve 1 vs Curve 2 on 10.6.6, ET+Fixed on 20.6.7+).
+                render_width: render_w as i32,
+                render_height: render_h as i32,
                 effective_width: enc_w as i32,
                 effective_height: enc_h as i32,
                 alpha_extension: false,
@@ -4750,6 +4851,10 @@ impl PeerSession {
         }
         self.vr_hub.set_stream_encoder(0, 0);
         self.vr_hub.reset_tracking_inputs();
+        self.vr_abr_target_per_eye_kbps = 0;
+        self.vr_abr_cur_per_eye_kbps = 0;
+        self.vr_abr_codec_id = 0;
+        self.vr_abr_last_congestion = None;
         if let Some(grp) = self.active_vr.take() {
             let _ = grp.stop_tx.send(true);
             for ch in grp.channels {
@@ -4796,28 +4901,122 @@ mod headset_version_tests {
 
 /// PICO 4 Ultra per-eye physical panel resolution (its 4320x2160 display split across two eyes).
 pub const P4U_PER_EYE_RES: u32 = 2160;
+const P4U_TCP_DEFAULT_MAX_BITRATE_KBPS: u32 = 120_000;
 
-/// Whether a headset reporting the given PICO Connect app version can expand the ET-AADT
-/// foveated warp when displaying a stream. `10.6.6` is the PICO 4 Ultra firmware, which
-/// has no eye-tracked foveated transport for streamed video.
-fn headset_lacks_foveated_warp(reported_app_version: &str) -> bool {
+/// Compute ET-AADT + Fixed-AADT encoded dimension for modern 20.6.7+ headsets.
+pub(crate) fn calc_et_aadt_dim(render_dim: u32, large_size: bool) -> u32 {
+    let raw = if large_size {
+        (render_dim * 5) / 12
+    } else {
+        render_dim / 2
+    };
+    ((raw + 31) & !63).max(320)
+}
+
+/// Compute Fixed-AADT encoded dimension for 10.6.6 (PICO 4 Ultra) headsets, matching
+/// `AADTProcessorHelper::CalculateAADTResolution` + `AlignValue(..., 64)`.
+pub(crate) fn calc_fixed_aadt_dim(render_dim: u32, large_size: bool) -> u32 {
+    let raw = if large_size {
+        (render_dim * 11) / 20
+    } else {
+        (render_dim * 2) / 3
+    };
+    ((raw + 63) & !63).max(320)
+}
+
+/// Whether a headset reporting the given PICO Connect app version uses Fixed-AADT expansion
+/// (`PipeConfig[0] = 1` / `3`) without ET-AADT (`10.6.6` / PICO 4 Ultra).
+fn headset_uses_fixed_aadt_only(reported_app_version: &str) -> bool {
     reported_app_version == "10.6.6"
 }
 
 #[cfg(test)]
 mod foveated_warp_tests {
-    use super::headset_lacks_foveated_warp;
+    use super::{calc_et_aadt_dim, calc_fixed_aadt_dim, headset_uses_fixed_aadt_only};
 
-    #[test]
-    fn pico_4_ultra_gets_plain_frames() {
-        assert!(headset_lacks_foveated_warp("10.6.6"));
+    fn fwd_c1(u: f32) -> f32 {
+        if u < 0.25 {
+            2.0 * u * u
+        } else if u <= 0.75 {
+            1.5 * (u - 0.25) + 0.125
+        } else {
+            let t = 1.0 - u;
+            1.0 - 2.0 * t * t
+        }
+    }
+
+    fn inv_c1(v: f32) -> f32 {
+        if v <= 0.125 {
+            (v * 0.5).max(0.0).sqrt()
+        } else if v <= 0.875 {
+            (v - 0.125) * (2.0 / 3.0) + 0.25
+        } else {
+            1.0 - ((1.0 - v) * 0.5).max(0.0).sqrt()
+        }
+    }
+
+    fn fwd_c2(u: f32) -> f32 {
+        let a = (2.0f32 / 11.0) / (0.325 * 0.325);
+        if u < 0.325 {
+            a * u * u
+        } else if u <= 0.675 {
+            (u - 0.325) * (20.0 / 11.0) + (2.0 / 11.0)
+        } else {
+            let t = 1.0 - u;
+            1.0 - a * t * t
+        }
+    }
+
+    fn inv_c2(v: f32) -> f32 {
+        let y_lo = 2.0f32 / 11.0;
+        let y_hi = 9.0f32 / 11.0;
+        let inv_a = 0.325f32 * 0.325 * 5.5;
+        if v <= y_lo {
+            (v * inv_a).max(0.0).sqrt()
+        } else if v <= y_hi {
+            (v - y_lo) * 0.55 + 0.325
+        } else {
+            1.0 - ((1.0 - v) * inv_a).max(0.0).sqrt()
+        }
     }
 
     #[test]
-    fn other_headsets_keep_the_foveated_warp() {
-        assert!(!headset_lacks_foveated_warp(crate::session::DEFAULT_APP_VERSION));
-        assert!(!headset_lacks_foveated_warp(""));
-        assert!(!headset_lacks_foveated_warp("10.4.5"));
+    fn pico_4_ultra_uses_fixed_aadt_only() {
+        assert!(headset_uses_fixed_aadt_only("10.6.6"));
+        assert!(!headset_uses_fixed_aadt_only(crate::session::DEFAULT_APP_VERSION));
+        assert!(!headset_uses_fixed_aadt_only(""));
+        assert!(!headset_uses_fixed_aadt_only("10.4.5"));
+    }
+
+    #[test]
+    fn fixed_aadt_dimensions_match_10_6_6_alignment() {
+        assert_eq!(calc_fixed_aadt_dim(2160, false), 1472);
+        assert_eq!(calc_fixed_aadt_dim(2208, false), 1472);
+        assert_eq!(calc_fixed_aadt_dim(2592, false), 1728);
+        assert_eq!(calc_fixed_aadt_dim(3120, true), 1728);
+        assert_eq!(calc_fixed_aadt_dim(3480, true), 1920);
+        assert_eq!(calc_fixed_aadt_dim(3840, true), 2112);
+
+        // Modern ET-AADT dimensions remain unchanged
+        assert_eq!(calc_et_aadt_dim(2592, false), 1280);
+        assert_eq!(calc_et_aadt_dim(3840, true), 1600);
+    }
+
+    #[test]
+    fn fixed_aadt_curves_invert_cleanly() {
+        for i in 0..=1000 {
+            let u = i as f32 / 1000.0;
+            let rt1 = inv_c1(fwd_c1(u));
+            assert!(
+                (rt1 - u).abs() < 1e-5,
+                "Curve 1 round-trip mismatch at u={u}: got {rt1}"
+            );
+            let rt2 = inv_c2(fwd_c2(u));
+            assert!(
+                (rt2 - u).abs() < 1e-5,
+                "Curve 2 round-trip mismatch at u={u}: got {rt2}"
+            );
+        }
     }
 }
 
