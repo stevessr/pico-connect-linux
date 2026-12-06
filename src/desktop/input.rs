@@ -354,7 +354,6 @@ const JOYSTICK_CROSS_SUPPRESS: f64 = 0.35;
 const JOYSTICK_MAX_RATE_TICKS_PER_SEC: f64 = 18.0;
 const JOYSTICK_STALE_TIMEOUT: Duration = Duration::from_millis(300);
 const NATIVE_SCROLL_SUPPRESS: Duration = Duration::from_millis(500);
-const HOVER_AIM_MAX_AGE: Duration = Duration::from_secs(2);
 
 /// Press-and-hold on the headset that is released without dragging becomes a right click.
 /// The headset only forwards Android touch actions (down/move/up, see
@@ -542,10 +541,9 @@ pub struct VirtualInputDevice {
     rects: HashMap<String, LogicalMonitorRect>,
     bounds: Option<LayoutBounds>,
     passive_hover: bool,
-    last_hover: Option<(String, f32, f32, Instant)>,
-    last_hover_aimed: bool,
-    /// Last position the pointer was placed at by the headset (display id + normalized x/y).
-    /// Unlike `last_hover` it never expires: it is where a joystick scroll must act.
+    /// Latest valid position aimed by the headset (display id + normalized x/y).
+    /// Updated from hover events even when `passive_hover` is `false`, so joystick scrolling
+    /// tracks the headset ray without moving the host cursor during passive hover.
     last_aim: Option<(String, f32, f32)>,
     joystick: JoystickScroller,
     last_scroll_log: Option<(Instant, u8, i32, i32)>,
@@ -597,8 +595,6 @@ impl VirtualInputDevice {
             bounds: None,
             passive_hover: !native_pointer
                 || std::env::var("PICO_POINTER_HOVER").as_deref() == Ok("1"),
-            last_hover: None,
-            last_hover_aimed: false,
             last_aim: None,
             joystick: JoystickScroller::from_env(),
             last_scroll_log: None,
@@ -624,8 +620,14 @@ impl VirtualInputDevice {
             .iter()
             .map(|d| (d.display_id.clone(), d.display_name.clone()))
             .collect();
-        self.last_hover = None;
-        self.last_hover_aimed = false;
+        if self.pointer.native()
+            && self
+                .last_aim
+                .as_ref()
+                .is_some_and(|(id, _, _)| !self.outputs.contains_key(id))
+        {
+            self.last_aim = None;
+        }
         let backend = super::backend::primary();
         if self.pointer.native() {
             // Compositor-native pointer: positions live in the compositor's logical layout.
@@ -774,6 +776,17 @@ impl VirtualInputDevice {
             .absolute_norm(&mut self.pending, x_norm, y_norm);
     }
 
+    fn record_aim(&mut self, id: &str, x: f32, y: f32) -> bool {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        if self.outputs.contains_key(id) || !self.pointer.native() {
+            self.last_aim = Some((id.to_owned(), x, y));
+            return true;
+        }
+        false
+    }
+
     fn aim(&mut self, id: &str, x: f32, y: f32) -> bool {
         let mapped = self
             .outputs
@@ -794,35 +807,16 @@ impl VirtualInputDevice {
         true
     }
 
-    /// Put the pointer back where the headset last placed it. A compositor-native pointer
-    /// carries no position of its own: without this, wheel events emitted for a joystick
-    /// scroll land wherever the desktop pointer currently is, which is not necessarily the
-    /// window the user is looking at.
+    /// Put the pointer where the headset ray is currently pointing (or last pointed).
+    /// `ControllerButtonEvent` carries thumbstick axes without cursor coordinates; the APK
+    /// streams the live cursor position separately via hover `MotionEvent`s (action 7/9).
+    /// Re-aiming on every scroll tick keeps the host cursor tracking the headset ray even
+    /// when `passive_hover` is off (niri default).
     fn reaim_last_position(&mut self) -> bool {
         let Some((id, x, y)) = self.last_aim.clone() else {
-            // No headset position yet: fall back to a recent hover.
-            return self.aim_last_hover_if_fresh();
+            return false;
         };
         self.aim(&id, x, y)
-    }
-
-    fn aim_last_hover_if_fresh(&mut self) -> bool {
-        if self.last_hover_aimed {
-            return true;
-        }
-        let Some((id, x, y, ts)) = self.last_hover.as_ref() else {
-            return false;
-        };
-        if ts.elapsed() >= HOVER_AIM_MAX_AGE {
-            self.last_hover = None;
-            return false;
-        }
-        let (id, x, y) = (id.clone(), *x, *y);
-        if self.aim(&id, x, y) {
-            self.last_hover_aimed = true;
-            return true;
-        }
-        false
     }
 
     fn stop_smooth_scroll(&mut self) {
@@ -838,8 +832,6 @@ impl VirtualInputDevice {
     }
 
     pub fn release_buttons(&mut self) {
-        self.last_hover = None;
-        self.last_hover_aimed = false;
         self.reset_joystick_scroll();
         // Forget any press still being classified so it cannot fire a click afterwards.
         self.press = None;
@@ -984,7 +976,7 @@ impl VirtualInputDevice {
                 if has_pos {
                     self.aim(&ev.display_id, ev.normalized_x, ev.normalized_y);
                 } else {
-                    self.aim_last_hover_if_fresh();
+                    self.reaim_last_position();
                 }
                 self.joystick.note_native_scroll(Instant::now());
                 self.emit_scroll_ticks(axis == REL_HWHEEL, motion_scroll_ticks(steps), false);
@@ -1007,22 +999,10 @@ impl VirtualInputDevice {
                 self.release_buttons();
                 return;
             }
-            10 => {
-                self.last_hover = None;
-                self.last_hover_aimed = false;
-                return;
-            }
+            10 => return,
             0..=2 => {}
             7 | 9 => {
-                if self.outputs.contains_key(&ev.display_id) {
-                    self.last_hover = Some((
-                        ev.display_id.clone(),
-                        ev.normalized_x,
-                        ev.normalized_y,
-                        Instant::now(),
-                    ));
-                    self.last_hover_aimed = self.passive_hover;
-                }
+                self.record_aim(&ev.display_id, ev.normalized_x, ev.normalized_y);
                 if !self.passive_hover {
                     return;
                 }
@@ -1100,6 +1080,16 @@ impl VirtualInputDevice {
             self.release_buttons();
             return;
         }
+        if matches!(ev.action_masked, 7 | 9) && !self.passive_hover {
+            if let Some(p) = usize::try_from(ev.action_index)
+                .ok()
+                .and_then(|i| ev.pointers.get(i))
+                .or_else(|| ev.pointers.first())
+            {
+                self.record_aim(&ev.display_id, p.x_norm, p.y_norm);
+            }
+            return;
+        }
         if !matches!(ev.action_masked, 0 | 1 | 2 | 5 | 6 | 11 | 12)
             && !(self.passive_hover && matches!(ev.action_masked, 7 | 9))
         {
@@ -1152,7 +1142,12 @@ impl VirtualInputDevice {
                     | TouchEventType::KTouchEventTypeUp
                     | TouchEventType::KTouchEventTypeMove,
                 ) => {}
-                Ok(TouchEventType::KTouchEventTypeHover) if self.passive_hover => {}
+                Ok(TouchEventType::KTouchEventTypeHover) => {
+                    self.record_aim(&ev.display_id, t.pos_x, t.pos_y);
+                    if !self.passive_hover {
+                        continue;
+                    }
+                }
                 _ => continue,
             }
             if !self.aim(&ev.display_id, t.pos_x, t.pos_y)
@@ -1659,8 +1654,6 @@ fn input_device_wheel_keycode_101_does_not_click_left_button() {
         rects: HashMap::new(),
         bounds: None,
         passive_hover: false,
-        last_hover: None,
-        last_hover_aimed: false,
         last_aim: None,
         joystick: JoystickScroller::from_env(),
         last_scroll_log: None,
@@ -1717,8 +1710,6 @@ fn emulate_events(events: &[InputDeviceEvent]) -> Vec<Vec<(u16, u16, i32)>> {
         rects: HashMap::new(),
         bounds: None,
         passive_hover: false,
-        last_hover: None,
-        last_hover_aimed: false,
         last_aim: None,
         joystick: JoystickScroller::from_env(),
         last_scroll_log: None,
@@ -1897,8 +1888,6 @@ fn emulate_taps(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, i32)>> {
             },
         )])),
         passive_hover: false,
-        last_hover: None,
-        last_hover_aimed: false,
         last_aim: None,
         joystick: JoystickScroller::from_env(),
         last_scroll_log: None,
@@ -2037,8 +2026,6 @@ fn kde_uinput_path_carries_pointer_and_keyboard_together() {
         rects: HashMap::new(),
         bounds: None,
         passive_hover: true,
-        last_hover: None,
-        last_hover_aimed: false,
         last_aim: None,
         joystick: JoystickScroller::from_env(),
         last_scroll_log: None,
@@ -2195,8 +2182,6 @@ fn kde_virtual_display_and_unmapped_uinput_aim_succeed() {
         rects,
         bounds,
         passive_hover: true,
-        last_hover: None,
-        last_hover_aimed: false,
         last_aim: None,
         joystick: JoystickScroller::from_env(),
         last_scroll_log: None,
@@ -2208,4 +2193,350 @@ fn kde_virtual_display_and_unmapped_uinput_aim_succeed() {
     };
     assert!(uinput_dev.aim("", 0.5, 0.5));
     assert!(uinput_dev.aim("unknown", 0.25, 0.75));
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+enum PointerOp {
+    Absolute(u32, u32, u32, u32),
+    Scroll { horizontal: bool, continuous: bool },
+}
+
+#[cfg(test)]
+struct RecordingPointer(std::sync::Arc<std::sync::Mutex<Vec<PointerOp>>>);
+
+#[cfg(test)]
+impl PointerBackend for RecordingPointer {
+    fn native(&self) -> bool {
+        true
+    }
+    fn absolute_norm(&mut self, _batch: &mut Vec<InputEvent>, _x: f32, _y: f32) {}
+    fn absolute(&mut self, _batch: &mut Vec<InputEvent>, x: u32, y: u32, w: u32, h: u32) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(PointerOp::Absolute(x, y, w, h));
+    }
+    fn relative(&mut self, _batch: &mut Vec<InputEvent>, _dx: f64, _dy: f64) {}
+    fn button(&mut self, _batch: &mut Vec<InputEvent>, _code: u16, _down: bool) {}
+    fn scroll(
+        &mut self,
+        _batch: &mut Vec<InputEvent>,
+        horizontal: bool,
+        _ticks: f64,
+        continuous: bool,
+    ) {
+        self.0.lock().unwrap().push(PointerOp::Scroll {
+            horizontal,
+            continuous,
+        });
+    }
+}
+
+#[cfg(test)]
+fn niri_test_device() -> (
+    VirtualInputDevice,
+    std::sync::Arc<std::sync::Mutex<Vec<PointerOp>>>,
+) {
+    let ops = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rects = HashMap::from([
+        (
+            "DP-1".to_string(),
+            LogicalMonitorRect {
+                x: 0,
+                y: 0,
+                width: 1200,
+                height: 1920,
+            },
+        ),
+        (
+            "HDMI-A-1".to_string(),
+            LogicalMonitorRect {
+                x: 1200,
+                y: 0,
+                width: 1706,
+                height: 1066,
+            },
+        ),
+    ]);
+    let bounds = LayoutBounds::from_rects(&rects);
+    let dev = VirtualInputDevice {
+        file: None,
+        pointer: Box::new(RecordingPointer(ops.clone())),
+        outputs: HashMap::from([
+            ("1".to_string(), "DP-1".to_string()),
+            ("2".to_string(), "HDMI-A-1".to_string()),
+        ]),
+        rects,
+        bounds,
+        passive_hover: false,
+        last_aim: None,
+        joystick: JoystickScroller {
+            enabled: true,
+            speed: 1.0,
+            invert_y: false,
+            swap_axes_override: None,
+            left: None,
+            right: None,
+            last_tick: None,
+            last_native_scroll: None,
+            scrolling: false,
+        },
+        last_scroll_log: None,
+        touch: None,
+        touch_target: None,
+        press: None,
+        long_press_min: LONG_PRESS_MIN,
+        pending: Vec::new(),
+    };
+    (dev, ops)
+}
+
+#[cfg(test)]
+#[test]
+fn joystick_scroll_tracks_latest_hover_after_click_and_while_scrolling() {
+    let (mut dev, ops) = niri_test_device();
+
+    // 1. Click on display "1" (0.2, 0.2) -> sets last_aim via aim().
+    for action in [0, 1] {
+        dev.handle_motion(&MotionEvent {
+            display_id: "1".to_string(),
+            action_event: action,
+            normalized_x: 0.2,
+            normalized_y: 0.2,
+            ..Default::default()
+        });
+    }
+    let click_aim = point_with_bounds(&dev.rects, dev.bounds, "DP-1", 0.2, 0.2).unwrap();
+    assert!(ops.lock().unwrap().iter().any(|op| {
+        *op == PointerOp::Absolute(click_aim.0, click_aim.1, click_aim.2, click_aim.3)
+    }));
+    ops.lock().unwrap().clear();
+
+    // 2. Hover on display "2" (0.5, 0.5) with passive_hover = false -> zero pointer moves emitted.
+    for action in [9, 7] {
+        dev.handle_motion(&MotionEvent {
+            display_id: "2".to_string(),
+            action_event: action,
+            normalized_x: 0.5,
+            normalized_y: 0.5,
+            ..Default::default()
+        });
+    }
+    assert!(
+        ops.lock().unwrap().is_empty(),
+        "passive_hover=false must not move the cursor on hover alone"
+    );
+
+    // 3. Deflect thumbstick and tick -> cursor moves to display "2" (0.5, 0.5) and scrolls.
+    dev.handle_controller_button(
+        &ControllerButtonEvent {
+            hand_side: SideType::KSideRight as i32,
+            active: true,
+            joystick_y: -0.8,
+            ..Default::default()
+        },
+        false,
+    );
+    dev.tick_joystick_scroll();
+    let aim_d2_a = point_with_bounds(&dev.rects, dev.bounds, "HDMI-A-1", 0.5, 0.5).unwrap();
+    {
+        let log = ops.lock().unwrap();
+        assert_eq!(
+            log[0],
+            PointerOp::Absolute(aim_d2_a.0, aim_d2_a.1, aim_d2_a.2, aim_d2_a.3)
+        );
+        assert!(log.iter().any(|op| matches!(
+            op,
+            PointerOp::Scroll {
+                horizontal: false,
+                continuous: true
+            }
+        )));
+    }
+    ops.lock().unwrap().clear();
+
+    // 4. Move hover while scrolling -> subsequent ticks follow the new ray positions across displays.
+    dev.handle_motion(&MotionEvent {
+        display_id: "2".to_string(),
+        action_event: 7,
+        normalized_x: 0.8,
+        normalized_y: 0.3,
+        ..Default::default()
+    });
+    assert!(ops.lock().unwrap().is_empty());
+    dev.tick_joystick_scroll();
+    let aim_d2_b = point_with_bounds(&dev.rects, dev.bounds, "HDMI-A-1", 0.8, 0.3).unwrap();
+    assert_eq!(
+        ops.lock().unwrap()[0],
+        PointerOp::Absolute(aim_d2_b.0, aim_d2_b.1, aim_d2_b.2, aim_d2_b.3)
+    );
+    ops.lock().unwrap().clear();
+
+    dev.handle_motion(&MotionEvent {
+        display_id: "1".to_string(),
+        action_event: 7,
+        normalized_x: 0.6,
+        normalized_y: 0.7,
+        ..Default::default()
+    });
+    dev.tick_joystick_scroll();
+    let aim_d1 = point_with_bounds(&dev.rects, dev.bounds, "DP-1", 0.6, 0.7).unwrap();
+    assert_eq!(
+        ops.lock().unwrap()[0],
+        PointerOp::Absolute(aim_d1.0, aim_d1.1, aim_d1.2, aim_d1.3)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn joystick_scroll_keeps_aim_after_hover_exit() {
+    let (mut dev, ops) = niri_test_device();
+    dev.handle_motion(&MotionEvent {
+        display_id: "2".to_string(),
+        action_event: 7,
+        normalized_x: 0.4,
+        normalized_y: 0.6,
+        ..Default::default()
+    });
+    dev.handle_motion(&MotionEvent {
+        display_id: "2".to_string(),
+        action_event: 10,
+        normalized_x: 0.4,
+        normalized_y: 0.6,
+        ..Default::default()
+    });
+    assert!(ops.lock().unwrap().is_empty());
+
+    dev.handle_controller_button(
+        &ControllerButtonEvent {
+            hand_side: SideType::KSideRight as i32,
+            active: true,
+            joystick_y: -0.8,
+            ..Default::default()
+        },
+        false,
+    );
+    dev.tick_joystick_scroll();
+    let expected = point_with_bounds(&dev.rects, dev.bounds, "HDMI-A-1", 0.4, 0.6).unwrap();
+    let log = ops.lock().unwrap();
+    assert_eq!(
+        log[0],
+        PointerOp::Absolute(expected.0, expected.1, expected.2, expected.3)
+    );
+    assert!(log.iter().any(|op| matches!(
+        op,
+        PointerOp::Scroll {
+            horizontal: false,
+            continuous: true
+        }
+    )));
+}
+
+#[cfg(test)]
+#[test]
+fn axis_only_motion_scroll_uses_latest_hover() {
+    let (mut dev, ops) = niri_test_device();
+    for action in [0, 1] {
+        dev.handle_motion(&MotionEvent {
+            display_id: "1".to_string(),
+            action_event: action,
+            normalized_x: 0.2,
+            normalized_y: 0.2,
+            ..Default::default()
+        });
+    }
+    dev.handle_motion(&MotionEvent {
+        display_id: "2".to_string(),
+        action_event: 7,
+        normalized_x: 0.5,
+        normalized_y: 0.5,
+        ..Default::default()
+    });
+    ops.lock().unwrap().clear();
+
+    dev.handle_motion(&MotionEvent {
+        display_id: "2".to_string(),
+        action_event: 8,
+        axis_type: 9,
+        axis_value: -1,
+        normalized_x: 0.0,
+        normalized_y: 0.0,
+        ..Default::default()
+    });
+    let expected = point_with_bounds(&dev.rects, dev.bounds, "HDMI-A-1", 0.5, 0.5).unwrap();
+    let log = ops.lock().unwrap();
+    assert_eq!(
+        log[0],
+        PointerOp::Absolute(expected.0, expected.1, expected.2, expected.3)
+    );
+    assert!(log.iter().any(|op| matches!(
+        op,
+        PointerOp::Scroll {
+            horizontal: false,
+            continuous: false
+        }
+    )));
+}
+
+#[cfg(test)]
+#[test]
+fn multi_motion_and_touch_hover_update_scroll_aim() {
+    use crate::proto::ps_rpc::pico_connect::{MultiMotionPointer, TouchEvent};
+
+    let (mut dev, ops) = niri_test_device();
+    dev.handle_multi_motion(&MultiMotionEvent {
+        display_id: "2".to_string(),
+        action_masked: 7,
+        action_index: 0,
+        pointer_count: 1,
+        pointers: vec![MultiMotionPointer {
+            pointer_id: 0,
+            x_norm: 0.25,
+            y_norm: 0.75,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    assert!(ops.lock().unwrap().is_empty());
+
+    dev.handle_controller_button(
+        &ControllerButtonEvent {
+            hand_side: SideType::KSideRight as i32,
+            active: true,
+            joystick_y: -0.8,
+            ..Default::default()
+        },
+        false,
+    );
+    dev.tick_joystick_scroll();
+    let expected_mm = point_with_bounds(&dev.rects, dev.bounds, "HDMI-A-1", 0.25, 0.75).unwrap();
+    assert_eq!(
+        ops.lock().unwrap()[0],
+        PointerOp::Absolute(expected_mm.0, expected_mm.1, expected_mm.2, expected_mm.3)
+    );
+    ops.lock().unwrap().clear();
+
+    dev.handle_touch(&MultipleTouchEvent {
+        display_id: "1".to_string(),
+        events: vec![TouchEvent {
+            timestamp: 1,
+            event_type: TouchEventType::KTouchEventTypeHover as i32,
+            pos_x: 0.7,
+            pos_y: 0.4,
+        }],
+    });
+    assert!(ops.lock().unwrap().is_empty());
+
+    dev.tick_joystick_scroll();
+    let expected_touch = point_with_bounds(&dev.rects, dev.bounds, "DP-1", 0.7, 0.4).unwrap();
+    assert_eq!(
+        ops.lock().unwrap()[0],
+        PointerOp::Absolute(
+            expected_touch.0,
+            expected_touch.1,
+            expected_touch.2,
+            expected_touch.3
+        )
+    );
 }
