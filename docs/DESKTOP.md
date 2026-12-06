@@ -29,6 +29,7 @@ speakers / microphone.
 | `PICO_LONG_PRESS_MS=600` | Hold time for the long-press right click, in milliseconds |
 | `PICO_JOYSTICK_SCROLL=0` | Disable thumbstick scrolling |
 | `PICO_JOYSTICK_SCROLL_SPEED=1.5` | Thumbstick scroll speed |
+| `PICO_JOYSTICK_SCROLL_ACCEL=5.0` | Max thumbstick hold-acceleration multiplier (default `5.0`, `1.0` disables) |
 | `PICO_JOYSTICK_SCROLL_INVERT=…` / `PICO_JOYSTICK_SWAP_AXES=…` | Invert / swap thumbstick axes |
 | `PICO_POINTER_HOVER=1` | niri: also move the host pointer while the headset ray only hovers |
 | `PICO_VAAPI_LOW_POWER=0` | niri screencopy: disable Intel `low_power` VA-API encoding |

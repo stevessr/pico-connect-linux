@@ -28,6 +28,7 @@
 | `PICO_LONG_PRESS_MS=600` | 长按右键的按住时长（毫秒） |
 | `PICO_JOYSTICK_SCROLL=0` | 关闭摇杆滚动 |
 | `PICO_JOYSTICK_SCROLL_SPEED=1.5` | 摇杆滚动速度 |
+| `PICO_JOYSTICK_SCROLL_ACCEL=5.0` | 摇杆持续推动的最大加速倍率（默认 `5.0`，设为 `1.0` 关闭加速） |
 | `PICO_JOYSTICK_SCROLL_INVERT=…` / `PICO_JOYSTICK_SWAP_AXES=…` | 反转 / 交换摇杆方向 |
 | `PICO_POINTER_HOVER=1` | niri：射线悬停时同步移动主机指针 |
 | `PICO_VAAPI_LOW_POWER=0` | niri 屏幕采集：禁用 Intel VA-API 的 `low_power` 模式 |

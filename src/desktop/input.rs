@@ -352,6 +352,10 @@ const JOYSTICK_DEADZONE: f64 = 0.20;
 const JOYSTICK_DOMINANT_THRESHOLD: f64 = 0.40;
 const JOYSTICK_CROSS_SUPPRESS: f64 = 0.35;
 const JOYSTICK_MAX_RATE_TICKS_PER_SEC: f64 = 18.0;
+const JOYSTICK_ACCEL_DELAY_SECS: f64 = 0.15;
+const JOYSTICK_ACCEL_RAMP_SECS: f64 = 1.15;
+const JOYSTICK_ACCEL_MAX_DEFAULT: f64 = 5.0;
+const JOYSTICK_ACCEL_DEFLECTION_THRESHOLD: f64 = 0.30;
 const JOYSTICK_STALE_TIMEOUT: Duration = Duration::from_millis(300);
 const NATIVE_SCROLL_SUPPRESS: Duration = Duration::from_millis(500);
 
@@ -399,7 +403,12 @@ fn map_joystick_axes(jx: f32, jy: f32, swapped_legacy: bool) -> (f32, f32) {
     if swapped_legacy { (-jy, -jx) } else { (jx, jy) }
 }
 
-fn joystick_scroll_velocity(x: f32, y: f32, speed: f64, invert_y: bool) -> (f64, f64) {
+fn joystick_scroll_velocity_with_norm(
+    x: f32,
+    y: f32,
+    speed: f64,
+    invert_y: bool,
+) -> (f64, f64, f64) {
     let mut ax = if x.is_finite() { f64::from(x) } else { 0.0 };
     let mut ay = if y.is_finite() { f64::from(y) } else { 0.0 };
     if ay.abs() > JOYSTICK_DOMINANT_THRESHOLD && ax.abs() < JOYSTICK_CROSS_SUPPRESS {
@@ -407,21 +416,47 @@ fn joystick_scroll_velocity(x: f32, y: f32, speed: f64, invert_y: bool) -> (f64,
     } else if ax.abs() > JOYSTICK_DOMINANT_THRESHOLD && ay.abs() < JOYSTICK_CROSS_SUPPRESS {
         ay = 0.0;
     }
-    let curve = |v: f64| -> f64 {
+    let curve = |v: f64| -> (f64, f64) {
         let mag = v.abs();
         if mag <= JOYSTICK_DEADZONE {
-            0.0
+            (0.0, 0.0)
         } else {
             let norm = ((mag - JOYSTICK_DEADZONE) / (1.0 - JOYSTICK_DEADZONE)).clamp(0.0, 1.0);
-            v.signum() * norm.powf(1.6) * JOYSTICK_MAX_RATE_TICKS_PER_SEC * speed
+            let vel = v.signum() * norm.powf(1.6) * JOYSTICK_MAX_RATE_TICKS_PER_SEC * speed;
+            (vel, norm)
         }
     };
-    let vx = curve(ax);
-    let mut vy = curve(ay);
+    let (vx, nx) = curve(ax);
+    let (mut vy, ny) = curve(ay);
     if invert_y {
         vy = -vy;
     }
+    (vx, vy, nx.max(ny))
+}
+
+#[cfg(test)]
+fn joystick_scroll_velocity(x: f32, y: f32, speed: f64, invert_y: bool) -> (f64, f64) {
+    let (vx, vy, _) = joystick_scroll_velocity_with_norm(x, y, speed, invert_y);
     (vx, vy)
+}
+
+fn joystick_accel_multiplier(hold_secs: f64, norm: f64, accel_max: f64) -> f64 {
+    if !hold_secs.is_finite()
+        || !norm.is_finite()
+        || !accel_max.is_finite()
+        || accel_max <= 1.0
+        || hold_secs <= JOYSTICK_ACCEL_DELAY_SECS
+        || norm <= JOYSTICK_ACCEL_DEFLECTION_THRESHOLD
+    {
+        return 1.0;
+    }
+    let deflection_weight = ((norm - JOYSTICK_ACCEL_DEFLECTION_THRESHOLD)
+        / (1.0 - JOYSTICK_ACCEL_DEFLECTION_THRESHOLD))
+        .clamp(0.0, 1.0);
+    let progress =
+        ((hold_secs - JOYSTICK_ACCEL_DELAY_SECS) / JOYSTICK_ACCEL_RAMP_SECS).clamp(0.0, 1.0);
+    let smooth = progress * progress * (3.0 - 2.0 * progress);
+    1.0 + (accel_max - 1.0) * deflection_weight * smooth
 }
 
 fn parse_joystick_invert(val: Option<&str>) -> bool {
@@ -431,11 +466,14 @@ fn parse_joystick_invert(val: Option<&str>) -> bool {
 struct JoystickScroller {
     enabled: bool,
     speed: f64,
+    accel_max: f64,
     invert_y: bool,
     swap_axes_override: Option<bool>,
     left: Option<(f32, f32, Instant)>,
     right: Option<(f32, f32, Instant)>,
     last_tick: Option<Instant>,
+    accel_started: Option<Instant>,
+    last_dir: Option<(f64, f64)>,
     last_native_scroll: Option<Instant>,
     scrolling: bool,
 }
@@ -449,6 +487,12 @@ impl JoystickScroller {
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.1, 5.0))
             .unwrap_or(1.0);
+        let accel_max = std::env::var("PICO_JOYSTICK_SCROLL_ACCEL")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(1.0, 10.0))
+            .unwrap_or(JOYSTICK_ACCEL_MAX_DEFAULT);
         let invert_y =
             parse_joystick_invert(std::env::var("PICO_JOYSTICK_SCROLL_INVERT").ok().as_deref());
         let swap_axes_override = match std::env::var("PICO_JOYSTICK_SWAP_AXES").as_deref() {
@@ -459,11 +503,14 @@ impl JoystickScroller {
         Self {
             enabled,
             speed,
+            accel_max,
             invert_y,
             swap_axes_override,
             left: None,
             right: None,
             last_tick: None,
+            accel_started: None,
+            last_dir: None,
             last_native_scroll: None,
             scrolling: false,
         }
@@ -471,6 +518,12 @@ impl JoystickScroller {
 
     fn note_native_scroll(&mut self, now: Instant) {
         self.last_native_scroll = Some(now);
+        self.reset_accel();
+    }
+
+    fn reset_accel(&mut self) {
+        self.accel_started = None;
+        self.last_dir = None;
     }
 
     fn update_hand(&mut self, hand: SideType, active: bool, x: f32, y: f32, now: Instant) {
@@ -486,15 +539,15 @@ impl JoystickScroller {
         }
     }
 
-    fn pick_velocity(&self, now: Instant) -> (f64, f64) {
+    fn pick_velocity_with_norm(&self, now: Instant) -> (f64, f64, f64) {
         if !self.enabled {
-            return (0.0, 0.0);
+            return (0.0, 0.0, 0.0);
         }
         if self
             .last_native_scroll
             .is_some_and(|t| now.saturating_duration_since(t) < NATIVE_SCROLL_SUPPRESS)
         {
-            return (0.0, 0.0);
+            return (0.0, 0.0, 0.0);
         }
         let fresh = |slot: Option<(f32, f32, Instant)>| {
             slot.filter(|&(_, _, ts)| now.saturating_duration_since(ts) < JOYSTICK_STALE_TIMEOUT)
@@ -511,9 +564,35 @@ impl JoystickScroller {
             (l, r) => l.or(r),
         };
         match best {
-            Some((x, y)) => joystick_scroll_velocity(x, y, self.speed, self.invert_y),
-            None => (0.0, 0.0),
+            Some((x, y)) => joystick_scroll_velocity_with_norm(x, y, self.speed, self.invert_y),
+            None => (0.0, 0.0, 0.0),
         }
+    }
+
+    fn pick_velocity(&self, now: Instant) -> (f64, f64) {
+        let (vx, vy, _) = self.pick_velocity_with_norm(now);
+        (vx, vy)
+    }
+
+    fn tick_velocity(&mut self, now: Instant) -> (f64, f64) {
+        let (vx, vy, norm) = self.pick_velocity_with_norm(now);
+        if vx == 0.0 && vy == 0.0 {
+            self.reset_accel();
+            return (0.0, 0.0);
+        }
+        let reversed = self
+            .last_dir
+            .is_some_and(|(px, py)| vx * px + vy * py <= 0.0);
+        if self.accel_started.is_none() || reversed {
+            self.accel_started = Some(now);
+        }
+        self.last_dir = Some((vx, vy));
+        let hold_secs = self
+            .accel_started
+            .map(|t| now.saturating_duration_since(t).as_secs_f64())
+            .unwrap_or(0.0);
+        let mult = joystick_accel_multiplier(hold_secs, norm, self.accel_max);
+        (vx * mult, vy * mult)
     }
 
     fn is_active_at(&self, now: Instant) -> bool {
@@ -531,6 +610,7 @@ impl JoystickScroller {
         self.left = None;
         self.right = None;
         self.last_tick = None;
+        self.reset_accel();
     }
 }
 
@@ -972,9 +1052,10 @@ impl VirtualInputDevice {
         }
         let now = Instant::now();
         self.joystick.update_hand(hand, ev.active, hx, vy, now);
-        if self.joystick.scrolling {
-            let (vx, vy) = self.joystick.pick_velocity(now);
-            if vx == 0.0 && vy == 0.0 {
+        let (vx, vy) = self.joystick.pick_velocity(now);
+        if vx == 0.0 && vy == 0.0 {
+            self.joystick.reset_accel();
+            if self.joystick.scrolling {
                 self.stop_smooth_scroll();
                 self.pointer.reset_scroll();
                 self.sync();
@@ -990,7 +1071,7 @@ impl VirtualInputDevice {
 
     pub fn tick_joystick_scroll(&mut self) {
         let now = Instant::now();
-        let (vx, vy) = self.joystick.pick_velocity(now);
+        let (vx, vy) = self.joystick.tick_velocity(now);
         if vx != 0.0 || vy != 0.0 {
             let dt = self
                 .joystick
@@ -1700,11 +1781,14 @@ fn joystick_scroller_respects_native_suppression_and_staleness() {
     let mut scroller = JoystickScroller {
         enabled: true,
         speed: 1.0,
+        accel_max: JOYSTICK_ACCEL_MAX_DEFAULT,
         invert_y: false,
         swap_axes_override: None,
         left: None,
         right: None,
         last_tick: None,
+        accel_started: None,
+        last_dir: None,
         last_native_scroll: None,
         scrolling: false,
     };
@@ -1730,6 +1814,88 @@ fn joystick_scroller_respects_native_suppression_and_staleness() {
         scroller.pick_velocity(t1 + Duration::from_millis(350)),
         (0.0, 0.0)
     );
+}
+
+#[cfg(test)]
+#[test]
+fn joystick_accel_multiplier_ramps_smoothly_and_respects_gentle_tilt() {
+    // Initial precision window stays at 1.0x
+    assert_eq!(joystick_accel_multiplier(0.0, 1.0, 5.0), 1.0);
+    assert_eq!(
+        joystick_accel_multiplier(JOYSTICK_ACCEL_DELAY_SECS, 1.0, 5.0),
+        1.0
+    );
+    // Gentle tilt stays at 1.0x even after holding for a long time
+    assert_eq!(joystick_accel_multiplier(5.0, 0.25, 5.0), 1.0);
+    // Disabled acceleration (accel_max = 1.0) stays at 1.0x
+    assert_eq!(joystick_accel_multiplier(5.0, 1.0, 1.0), 1.0);
+    // Midpoint of ramp at full deflection -> 3.0x
+    let mid_t = JOYSTICK_ACCEL_DELAY_SECS + JOYSTICK_ACCEL_RAMP_SECS * 0.5;
+    assert!((joystick_accel_multiplier(mid_t, 1.0, 5.0) - 3.0).abs() < 1e-6);
+    // Full ramp -> 5.0x
+    let full_t = JOYSTICK_ACCEL_DELAY_SECS + JOYSTICK_ACCEL_RAMP_SECS;
+    assert!((joystick_accel_multiplier(full_t, 1.0, 5.0) - 5.0).abs() < 1e-6);
+    assert!((joystick_accel_multiplier(full_t + 2.0, 1.0, 5.0) - 5.0).abs() < 1e-6);
+}
+
+#[cfg(test)]
+#[test]
+fn joystick_scroller_accelerates_on_hold_and_resets_on_reversal_or_release() {
+    let mut scroller = JoystickScroller {
+        enabled: true,
+        speed: 1.0,
+        accel_max: 5.0,
+        invert_y: false,
+        swap_axes_override: None,
+        left: None,
+        right: None,
+        last_tick: None,
+        accel_started: None,
+        last_dir: None,
+        last_native_scroll: None,
+        scrolling: false,
+    };
+    let t0 = Instant::now();
+    scroller.update_hand(SideType::KSideRight, true, 0.0, 1.0, t0);
+    let (_, v0) = scroller.tick_velocity(t0);
+    assert!((v0 - 18.0).abs() < 1e-6);
+
+    // Keep feeding fresh stick updates while holding down for 1.5s -> ramps to 5x (90 ticks/s)
+    let mut t = t0;
+    for _ in 0..6 {
+        t += Duration::from_millis(250);
+        scroller.update_hand(SideType::KSideRight, true, 0.0, 1.0, t);
+        scroller.tick_velocity(t);
+    }
+    let (_, v_held) = scroller.tick_velocity(t);
+    assert!((v_held - 90.0).abs() < 1e-6);
+
+    // Reversing direction immediately resets acceleration back to 1.0x
+    let t_rev = t + Duration::from_millis(16);
+    scroller.update_hand(SideType::KSideRight, true, 0.0, -1.0, t_rev);
+    let (_, v_rev) = scroller.tick_velocity(t_rev);
+    assert!((v_rev + 18.0).abs() < 1e-6);
+
+    // Ramp up again, then switch to horizontal axis -> resets back to 1.0x
+    let mut t2 = t_rev;
+    for _ in 0..6 {
+        t2 += Duration::from_millis(250);
+        scroller.update_hand(SideType::KSideRight, true, 0.0, -1.0, t2);
+        scroller.tick_velocity(t2);
+    }
+    assert!((scroller.tick_velocity(t2).1 + 90.0).abs() < 1e-6);
+
+    let t_horiz = t2 + Duration::from_millis(16);
+    scroller.update_hand(SideType::KSideRight, true, 1.0, 0.0, t_horiz);
+    let (vx_horiz, vy_horiz) = scroller.tick_velocity(t_horiz);
+    assert!((vx_horiz - 18.0).abs() < 1e-6);
+    assert_eq!(vy_horiz, 0.0);
+
+    // Release stick -> resets accel so next push starts at 1.0x
+    let t_rel = t_horiz + Duration::from_millis(16);
+    scroller.update_hand(SideType::KSideRight, false, 0.0, 0.0, t_rel);
+    assert_eq!(scroller.tick_velocity(t_rel), (0.0, 0.0));
+    assert!(scroller.accel_started.is_none());
 }
 
 #[cfg(test)]
@@ -2368,11 +2534,14 @@ fn niri_test_device() -> (
         joystick: JoystickScroller {
             enabled: true,
             speed: 1.0,
+            accel_max: JOYSTICK_ACCEL_MAX_DEFAULT,
             invert_y: false,
             swap_axes_override: None,
             left: None,
             right: None,
             last_tick: None,
+            accel_started: None,
+            last_dir: None,
             last_native_scroll: None,
             scrolling: false,
         },
