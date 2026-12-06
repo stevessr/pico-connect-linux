@@ -215,6 +215,8 @@ pub fn dpvr_output_held() -> bool {
 fn release_dpvr_output_owner(session_id: u64) {
     let _ = DPVR_OUTPUT_OWNER.compare_exchange(session_id, 0, Ordering::AcqRel, Ordering::Acquire);
 }
+    /// Connection priority between wired USB and wireless TCP/Wi-Fi (default: wired-first).
+    pub network_priority: crate::runtime::NetworkPriority,
 
 /// Cap each display's reported refresh rate (`refresh_rate_khz`, millihertz) at `fps`.
 fn cap_refresh_rates(displays: &[DisplayInfo], fps: u32) -> Vec<DisplayInfo> {
@@ -343,6 +345,7 @@ impl ServerConfig {
             device_id: self.device_id.clone(),
             device_name: self.device_name.clone(),
             device_os_type: self.device_os_type.clone(),
+            network_priority: crate::runtime::NetworkPriority::WiredFirst,
             device_version: "10.0.22631".to_string(),
         }
     }

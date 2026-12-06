@@ -16,7 +16,7 @@ use pico_connect_linux::i18n::Locale;
 use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
 use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
 use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
-use pico_connect_linux::runtime::{RuntimeState, start_server_runtime};
+use pico_connect_linux::runtime::{NetworkPriority, RuntimeState, start_server_runtime};
 use pico_connect_linux::session::{ServerConfig, default_device_name};
 use pico_connect_linux::vr::face_tracking::{FaceTrackingMode, VrcftOutputMode};
 use pico_connect_linux::vr::session::{VrFrameSource, VrTrackingHub};
@@ -69,6 +69,14 @@ enum VrSourceArg {
     Auto,
     Steamvr,
     Test,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum NetworkPriorityArg {
+    WiredFirst,
+    WirelessFirst,
+    WiredOnly,
+    WirelessOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -297,6 +305,10 @@ struct Args {
     #[arg(long)]
     with_vk_layer: bool,
 
+    /// Network priority policy between wired USB and wireless Wi-Fi/TCP (default: wired-first)
+    #[arg(long, value_enum, default_value_t = NetworkPriorityArg::WiredFirst)]
+    network_priority: NetworkPriorityArg,
+
     /// Unregister SteamVR Linux OpenVR driver and exit
     #[arg(long)]
     unregister_steamvr: bool,
@@ -456,6 +468,7 @@ fn generate_completions<W: std::io::Write>(
     shell: CompletionShellArg,
     cmd: &mut clap::Command,
     out: &mut W,
+    ("network_priority", "有线 USB 与无线 Wi-Fi/TCP 的网络优先策略（默认 wired-first：有线优先）"),
 ) {
     let bin_name = "pico-connect-linux";
     match shell {
@@ -785,6 +798,16 @@ async fn main() -> anyhow::Result<()> {
     info!(
         "{}",
         locale.text("shutting down pico-connect-linux", "正在关闭 pico-connect-linux")
+        network_priority: if args.no_usb {
+            NetworkPriority::WirelessOnly
+        } else {
+            match args.network_priority {
+                NetworkPriorityArg::WiredFirst => NetworkPriority::WiredFirst,
+                NetworkPriorityArg::WirelessFirst => NetworkPriority::WirelessFirst,
+                NetworkPriorityArg::WiredOnly => NetworkPriority::WiredOnly,
+                NetworkPriorityArg::WirelessOnly => NetworkPriority::WirelessOnly,
+            }
+        },
     );
     handle.stop();
     Ok(())

@@ -13,6 +13,7 @@ use pico_connect_linux::desktop::pch_portal::PchEdge;
 use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
 use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
 use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
+use pico_connect_linux::runtime::NetworkPriority;
 use pico_connect_linux::session::ServerConfig;
 use pico_connect_linux::vr::face_tracking::{FaceTrackingMode, VrcftOutputMode};
 use pico_connect_linux::vr::session::VrFrameSource;
@@ -31,6 +32,7 @@ pub struct Settings {
     pub usb: bool,
     // Encoding and streaming
     pub codec: i32,
+    pub network_priority: NetworkPriority,
     pub bit_depth_10: bool,
     pub encoder_backend: EncoderBackend,
     pub package_type: i32,
@@ -109,6 +111,7 @@ impl Settings {
             vr_height: c.vr_height,
             vr_fps: c.vr_fps,
             vr_bitrate_kbps: c.vr_bitrate_kbps,
+            network_priority: c.network_priority,
             vr_resolution_preset: c.vr_resolution_preset.clone(),
             vr_frame_source: c.vr_frame_source,
             asw_enabled: c.asw_enabled,
@@ -202,7 +205,7 @@ impl Settings {
         g.clamp_bitrate();
 
         g.bind_port = self.port;
-        g.enable_usb = self.usb;
+        g.enable_usb = g.cfg.network_priority != NetworkPriority::WirelessOnly && self.usb;
         match self.lang.as_deref() {
             Some("zh") => g.lang = Lang::Zh,
             Some("en") => g.lang = Lang::En,
@@ -212,6 +215,20 @@ impl Settings {
     }
 
     pub fn load() -> Option<Self> {
+        c.enable_body_tracking = self.body_tracking;
+        c.network_priority = if !self.usb && self.network_priority == NetworkPriority::WiredFirst {
+            NetworkPriority::WirelessOnly
+        } else {
+            self.network_priority
+        };
+        c.body_tracking_alg_mode = self.body_tracking_alg_mode;
+        c.body_tracker_mask = self.body_tracker_mask;
+        c.tracking_origin = self.tracking_origin;
+        c.local_space_height = self.local_space_height;
+        c.height_offset_m = self.height_offset_m;
+        c.hmd_pose_adjustment = self.hmd_pose_adjustment;
+        c.left_ctrl_pose_adjustment = self.left_ctrl_pose_adjustment;
+        c.right_ctrl_pose_adjustment = self.right_ctrl_pose_adjustment;
         let bytes = std::fs::read(path()?).ok()?;
         match serde_json::from_slice(&bytes) {
             Ok(s) => Some(s),

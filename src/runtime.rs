@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
@@ -21,7 +22,10 @@ use crate::discovery::mdns::spawn_mdns_discovery;
 use crate::proto::ps_rpc::ControllerVibrationEvent;
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, InputDeviceEvent};
 use crate::session::{PeerSession, ServerConfig};
-use crate::transport::tcp::{TcpReconnectRegistry, accept_tcp_with_reconnect, connect_tcp};
+use crate::transport::TransportPacket;
+use crate::transport::tcp::{
+    PeerSender, TcpReconnectRegistry, accept_tcp_with_reconnect, connect_tcp,
+};
 use crate::transport::usb::spawn_usb_watcher;
 use crate::vr::face_tracking::FaceTrackingMode;
 use crate::vr::session::VrTrackingHub;
@@ -29,6 +33,88 @@ use crate::vr::steamvr_bridge::spawn_steamvr_driver_bridge;
 use crate::vr::steamvr_install::{ensure_steamvr_driver_ready, write_driver_full_config};
 
 const MAX_LOG_LINES: usize = 250;
+
+/// Connection transport priority between wired USB and wireless TCP/Wi-Fi.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NetworkPriority {
+    /// Prefer wired (USB) connection; fall back to wireless (TCP/Wi-Fi) if no USB session is active,
+    /// and preempt an active wireless session if USB connects.
+    #[default]
+    WiredFirst,
+    /// Prefer wireless (TCP/Wi-Fi) connection; fall back to USB if no wireless session is active,
+    /// and preempt an active USB session if wireless connects.
+    WirelessFirst,
+    /// Allow wired (USB) connections only; reject incoming TCP and disable Wi-Fi auto-dial.
+    WiredOnly,
+    /// Allow wireless (TCP/Wi-Fi) connections only; disable USB watcher and reject USB connections.
+    WirelessOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransportKind {
+    Usb,
+    Tcp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectionAction {
+    Accept,
+    Replace,
+    Reject,
+}
+
+pub(crate) fn decide_connection_action(
+    priority: NetworkPriority,
+    active: Option<TransportKind>,
+    incoming: TransportKind,
+) -> ConnectionAction {
+    match (priority, incoming) {
+        (NetworkPriority::WiredOnly, TransportKind::Tcp) => return ConnectionAction::Reject,
+        (NetworkPriority::WirelessOnly, TransportKind::Usb) => return ConnectionAction::Reject,
+        _ => {}
+    }
+
+    match (active, incoming, priority) {
+        (None, _, _) => ConnectionAction::Accept,
+        (Some(TransportKind::Usb), TransportKind::Tcp, NetworkPriority::WiredFirst) => {
+            ConnectionAction::Reject
+        }
+        (Some(TransportKind::Tcp), TransportKind::Usb, NetworkPriority::WirelessFirst) => {
+            ConnectionAction::Reject
+        }
+        (Some(_), _, _) => ConnectionAction::Replace,
+    }
+}
+
+pub(crate) fn should_auto_dial_discovered(
+    priority: NetworkPriority,
+    active: Option<TransportKind>,
+) -> bool {
+    match priority {
+        NetworkPriority::WiredOnly => false,
+        NetworkPriority::WiredFirst => active.is_none(),
+        NetworkPriority::WirelessFirst => !matches!(active, Some(TransportKind::Tcp)),
+        NetworkPriority::WirelessOnly => !matches!(active, Some(TransportKind::Tcp)),
+    }
+}
+
+struct ActiveSession {
+    kind: TransportKind,
+    stop_tx: watch::Sender<bool>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+async fn preempt_active_session(active: &mut Option<ActiveSession>) {
+    if let Some(prev) = active.take() {
+        if !prev.join.is_finished() {
+            let _ = prev.stop_tx.send(true);
+            let _ = tokio::time::timeout(Duration::from_secs(3), prev.join).await;
+        } else {
+            let _ = prev.join.await;
+        }
+    }
+}
 
 /// Live control command sent from GUI/CLI to active connected HMD session(s).
 #[derive(Debug, Clone)]
@@ -477,7 +563,7 @@ pub async fn start_server_runtime(
 
     // Start USB bulk watcher
     let (usb_tx, mut usb_rx) = mpsc::channel(8);
-    if enable_usb {
+    if enable_usb && cfg.network_priority != NetworkPriority::WirelessOnly {
         spawn_usb_watcher(usb_tx, stop_rx.clone());
     }
 
@@ -547,59 +633,64 @@ pub async fn start_server_runtime(
     tokio::spawn(async move {
         let dialed_peers = Arc::new(Mutex::new(HashSet::<SocketAddr>::new()));
         let tcp_reconnect_registry = TcpReconnectRegistry::new();
+        let (tcp_ready_tx, mut tcp_ready_rx) =
+            mpsc::channel::<(PeerSender, mpsc::Receiver<TransportPacket>, bool, Option<SocketAddr>)>(16);
+        let mut active_session: Option<ActiveSession> = None;
+
+        let refresh_active = |active: &mut Option<ActiveSession>| -> Option<TransportKind> {
+            if let Some(s) = active.as_ref()
+                && s.join.is_finished()
+            {
+                let _ = active.take();
+            }
+            active.as_ref().map(|s| s.kind)
+        };
+
+        let effective_priority = |cfg_lock: &Arc<RwLock<ServerConfig>>| -> NetworkPriority {
+            let p = cfg_lock.read().unwrap().network_priority;
+            if !enable_usb {
+                NetworkPriority::WirelessOnly
+            } else {
+                p
+            }
+        };
 
         loop {
             tokio::select! {
+                biased;
                 res = stop_rx.changed() => {
                     if res.is_err() || *stop_rx.borrow() {
                         info!("{}", crate::i18n::tr("stopping PICO Connect runtime loop", "正在停止 PICO Connect 运行时主循环"));
+                        if let Some(prev) = active_session.take() {
+                            let _ = prev.stop_tx.send(true);
+                        }
                         break;
                     }
                 }
-                accept = listener.accept() => {
-                    match accept {
-                        Ok((stream, peer_addr)) => {
-                            info!(peer = %peer_addr, "{}", crate::i18n::tr("accepted incoming TCP connection from HMD", "已接收来自头显的 TCP 入站连接"));
-                            let reg = tcp_reconnect_registry.clone();
-                            let cfg_lock = Arc::clone(&live_cfg);
-                            let hub = Arc::clone(&vr_hub);
-                            let st = Arc::clone(&status);
-                            let h_tx = haptic_tx.clone();
-                            let t_tx = tracking_cmd_tx.clone();
-                            let p_tx = pch_input_tx.clone();
-                            let s_rx = stop_rx.clone();
-                            let vd = vdisp_mgr.clone();
-                            tokio::spawn(async move {
-                                match accept_tcp_with_reconnect(stream, peer_addr, reg).await {
-                                    Ok(Some((sender, rx))) => {
-                                        let cur_cfg = cfg_lock.read().unwrap().clone();
-                                        let sess = PeerSession::with_runtime(
-                                            cur_cfg,
-                                            sender,
-                                            hub,
-                                            Some(st),
-                                            Some(h_tx.subscribe()),
-                                            Some(t_tx.subscribe()),
-                                            Some(s_rx),
-                                        )
-                                        .with_pch_input(p_tx.subscribe())
-                                        .with_tracking_cmd_tx(t_tx)
-                                        .with_virtual_displays(vd);
-                                        sess.run(rx, false).await;
-                                    }
-                                    Ok(None) => {
-                                        // Socket was transparently rebound to an existing PeerSession via PRC1 token
-                                    }
-                                    Err(e) => {
-                                        warn!(peer = %peer_addr, err = %e, "{}", crate::i18n::tr("incoming TCP handshake/peek failed", "入站 TCP 握手/探测失败"));
-                                    }
-                                }
-                            });
-                        }
-                        Err(e) => warn!(err = %e, "{}", crate::i18n::tr("TCP accept error", "TCP 接收连接出错")),
-                    }
-                }
                 Some((usb_sender, usb_pkt_rx)) = usb_rx.recv() => {
+                    let priority = effective_priority(&live_cfg);
+                    let active_kind = refresh_active(&mut active_session);
+                    match decide_connection_action(priority, active_kind, TransportKind::Usb) {
+                        ConnectionAction::Reject => {
+                            info!(
+                                peer = %usb_sender.peer_addr(),
+                                ?priority,
+                                "{}",
+                                crate::i18n::tr("ignoring USB connection due to network priority policy", "根据网络优先策略忽略 USB 连接")
+                            );
+                            continue;
+                        }
+                        ConnectionAction::Replace => {
+                            info!(
+                                peer = %usb_sender.peer_addr(),
+                                "{}",
+                                crate::i18n::tr("switching active session to wired USB connection", "正在将当前会话切换至有线 USB 连接")
+                            );
+                            preempt_active_session(&mut active_session).await;
+                        }
+                        ConnectionAction::Accept => {}
+                    }
+
                     let mut cur_cfg = live_cfg.read().unwrap().clone();
                     // Rotate BOTH `service_id` and `device_id` on every new USB session:
                     // the headset's PICO Connect UI keys its USB PC entry & connection state by
@@ -616,6 +707,7 @@ pub async fn start_server_runtime(
                         "{}",
                         crate::i18n::tr("starting USB session with fresh service_id & device_id", "正在使用新的 service_id 与 device_id 启动 USB 会话")
                     );
+                    let (sess_stop_tx, sess_stop_rx) = watch::channel(false);
                     let sess = PeerSession::with_runtime(
                         cur_cfg,
                         usb_sender,
@@ -623,20 +715,116 @@ pub async fn start_server_runtime(
                         Some(Arc::clone(&status)),
                         Some(haptic_tx.subscribe()),
                         Some(tracking_cmd_tx.subscribe()),
-                        Some(stop_rx.clone()),
+                        Some(sess_stop_rx),
                     )
                     .with_pch_input(pch_input_tx.subscribe())
                     .with_tracking_cmd_tx(tracking_cmd_tx.clone())
                     .with_virtual_displays(vdisp_mgr.clone());
-                    tokio::spawn(async move {
+                    let join = tokio::spawn(async move {
                         sess.run(usb_pkt_rx, true).await;
                     });
+                    active_session = Some(ActiveSession {
+                        kind: TransportKind::Usb,
+                        stop_tx: sess_stop_tx,
+                        join,
+                    });
+                }
+                Some((tcp_sender, tcp_rx, initiate_handshake, dialed_addr)) = tcp_ready_rx.recv() => {
+                    let priority = effective_priority(&live_cfg);
+                    let active_kind = refresh_active(&mut active_session);
+                    match decide_connection_action(priority, active_kind, TransportKind::Tcp) {
+                        ConnectionAction::Reject => {
+                            info!(
+                                peer = %tcp_sender.peer_addr(),
+                                ?priority,
+                                "{}",
+                                crate::i18n::tr("ignoring wireless TCP connection due to network priority policy", "根据网络优先策略忽略无线 TCP 连接")
+                            );
+                            if let Some(addr) = dialed_addr
+                                && let Ok(mut set) = dialed_peers.lock()
+                            {
+                                set.remove(&addr);
+                            }
+                            continue;
+                        }
+                        ConnectionAction::Replace => {
+                            if active_kind == Some(TransportKind::Usb) {
+                                info!(
+                                    peer = %tcp_sender.peer_addr(),
+                                    "{}",
+                                    crate::i18n::tr("switching active session to wireless TCP connection", "正在将当前会话切换至无线 TCP 连接")
+                                );
+                            }
+                            preempt_active_session(&mut active_session).await;
+                        }
+                        ConnectionAction::Accept => {}
+                    }
+
+                    let cur_cfg = live_cfg.read().unwrap().clone();
+                    let (sess_stop_tx, sess_stop_rx) = watch::channel(false);
+                    let sess = PeerSession::with_runtime(
+                        cur_cfg,
+                        tcp_sender,
+                        Arc::clone(&vr_hub),
+                        Some(Arc::clone(&status)),
+                        Some(haptic_tx.subscribe()),
+                        Some(tracking_cmd_tx.subscribe()),
+                        Some(sess_stop_rx),
+                    )
+                    .with_pch_input(pch_input_tx.subscribe())
+                    .with_tracking_cmd_tx(tracking_cmd_tx.clone())
+                    .with_virtual_displays(vdisp_mgr.clone());
+                    let dialed = Arc::clone(&dialed_peers);
+                    let join = tokio::spawn(async move {
+                        sess.run(tcp_rx, initiate_handshake).await;
+                        if let Some(addr) = dialed_addr
+                            && let Ok(mut set) = dialed.lock()
+                        {
+                            set.remove(&addr);
+                        }
+                    });
+                    active_session = Some(ActiveSession {
+                        kind: TransportKind::Tcp,
+                        stop_tx: sess_stop_tx,
+                        join,
+                    });
+                }
+                accept = listener.accept() => {
+                    match accept {
+                        Ok((stream, peer_addr)) => {
+                            let priority = effective_priority(&live_cfg);
+                            if priority == NetworkPriority::WiredOnly {
+                                debug!(peer = %peer_addr, "ignoring incoming TCP connection in wired-only mode");
+                                continue;
+                            }
+                            info!(peer = %peer_addr, "{}", crate::i18n::tr("accepted incoming TCP connection from HMD", "已接收来自头显的 TCP 入站连接"));
+                            let reg = tcp_reconnect_registry.clone();
+                            let ready_tx = tcp_ready_tx.clone();
+                            tokio::spawn(async move {
+                                match accept_tcp_with_reconnect(stream, peer_addr, reg).await {
+                                    Ok(Some((sender, rx))) => {
+                                        let _ = ready_tx.send((sender, rx, false, None)).await;
+                                    }
+                                    Ok(None) => {
+                                        // Socket was transparently rebound to an existing PeerSession via PRC1 token
+                                    }
+                                    Err(e) => {
+                                        warn!(peer = %peer_addr, err = %e, "{}", crate::i18n::tr("incoming TCP handshake/peek failed", "入站 TCP 握手/探测失败"));
+                                    }
+                                }
+                            });
+                        }
+                        Err(e) => warn!(err = %e, "{}", crate::i18n::tr("TCP accept error", "TCP 接收连接出错")),
+                    }
                 }
                 Some(peer) = disc_rx.recv() => {
                     if let Ok(mut guard) = status.write() {
                         guard.add_discovered_peer(peer.clone());
                     }
+                    let priority = effective_priority(&live_cfg);
+                    let active_kind = refresh_active(&mut active_session);
                     let should_dial = auto_dial_discovered
+                        && should_auto_dial_discovered(priority, active_kind)
                         && dialed_peers
                             .lock()
                             .map(|mut set| set.insert(peer.addr))
@@ -653,41 +841,25 @@ pub async fn start_server_runtime(
                             &Some(Arc::clone(&status)),
                             format!("Discovered HMD {} ({}, {})", peer.addr, peer.service_id, peer.method),
                         );
-                        let c = live_cfg.read().unwrap().clone();
-                        let hub = Arc::clone(&vr_hub);
-                        let st = Arc::clone(&status);
-                        let h_rx = haptic_tx.subscribe();
-                        let t_tx = tracking_cmd_tx.clone();
-                        let t_rx = tracking_cmd_tx.subscribe();
-                        let p_rx = pch_input_tx.subscribe();
-                        let s_rx = stop_rx.clone();
-                        let vd = vdisp_mgr.clone();
+                        let ready_tx = tcp_ready_tx.clone();
                         let dialed = Arc::clone(&dialed_peers);
                         tokio::spawn(async move {
                             match connect_tcp(peer.addr).await {
                                 Ok((sender, rx)) => {
-                                    let sess = PeerSession::with_runtime(
-                                        c,
-                                        sender,
-                                        hub,
-                                        Some(st),
-                                        Some(h_rx),
-                                        Some(t_rx),
-                                        Some(s_rx),
-                                    )
-                                    .with_pch_input(p_rx)
-                                    .with_tracking_cmd_tx(t_tx)
-                                    .with_virtual_displays(vd);
-                                    sess.run(rx, true).await;
+                                    if ready_tx.send((sender, rx, true, Some(peer.addr))).await.is_err()
+                                        && let Ok(mut set) = dialed.lock()
+                                    {
+                                        set.remove(&peer.addr);
+                                    }
                                 }
                                 Err(e) => {
                                     warn!(addr = %peer.addr, err = %e, "{}", crate::i18n::tr("connect to discovered peer failed", "连接已发现的头显节点失败"));
                                     // Brief cooldown before allowing auto-redial
                                     tokio::time::sleep(Duration::from_secs(3)).await;
+                                    if let Ok(mut set) = dialed.lock() {
+                                        set.remove(&peer.addr);
+                                    }
                                 }
-                            }
-                            if let Ok(mut set) = dialed.lock() {
-                                set.remove(&peer.addr);
                             }
                         });
                     }
@@ -717,5 +889,40 @@ mod tests {
         assert_eq!(st.discovered_peers.len(), 2);
         assert_eq!(st.discovered_peers[0].service_id, "hmd_b");
         assert_eq!(st.discovered_peers[0].addr.port(), 40305);
+    }
+
+    #[test]
+    fn network_priority_defaults_to_wired_first() {
+        assert_eq!(NetworkPriority::default(), NetworkPriority::WiredFirst);
+    }
+
+    #[test]
+    fn network_priority_connection_decisions() {
+        use ConnectionAction::*;
+        use NetworkPriority::*;
+        use TransportKind::*;
+
+        // WiredFirst: USB preempts TCP; TCP rejected while USB active; TCP allowed when idle.
+        assert_eq!(decide_connection_action(WiredFirst, None, Usb), Accept);
+        assert_eq!(decide_connection_action(WiredFirst, None, Tcp), Accept);
+        assert_eq!(decide_connection_action(WiredFirst, Some(Tcp), Usb), Replace);
+        assert_eq!(decide_connection_action(WiredFirst, Some(Usb), Tcp), Reject);
+        assert!(!should_auto_dial_discovered(WiredFirst, Some(Usb)));
+        assert!(!should_auto_dial_discovered(WiredFirst, Some(Tcp)));
+        assert!(should_auto_dial_discovered(WiredFirst, None));
+
+        // WirelessFirst: TCP preempts USB; USB rejected while TCP active.
+        assert_eq!(decide_connection_action(WirelessFirst, Some(Usb), Tcp), Replace);
+        assert_eq!(decide_connection_action(WirelessFirst, Some(Tcp), Usb), Reject);
+        assert!(should_auto_dial_discovered(WirelessFirst, Some(Usb)));
+        assert!(!should_auto_dial_discovered(WirelessFirst, Some(Tcp)));
+
+        // WiredOnly / WirelessOnly
+        assert_eq!(decide_connection_action(WiredOnly, None, Tcp), Reject);
+        assert_eq!(decide_connection_action(WiredOnly, None, Usb), Accept);
+        assert!(!should_auto_dial_discovered(WiredOnly, None));
+        assert_eq!(decide_connection_action(WirelessOnly, None, Usb), Reject);
+        assert_eq!(decide_connection_action(WirelessOnly, None, Tcp), Accept);
+        assert!(should_auto_dial_discovered(WirelessOnly, None));
     }
 }

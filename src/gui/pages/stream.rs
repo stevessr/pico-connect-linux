@@ -4,6 +4,7 @@ use rune_kit::{Button, ButtonVariant, Kit, NumberField, TextInput};
 use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
 use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
 use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
+use pico_connect_linux::runtime::NetworkPriority;
 use pico_connect_linux::vr::session::VrFrameSource;
 
 use crate::actions::VrChange;
@@ -529,8 +530,44 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             ),
             item(
                 k,
+                s.t("网络优先策略", "Network priority"),
+                seg(
+                    k,
+                    &[
+                        s.t("有线优先", "Wired first"),
+                        s.t("无线优先", "Wireless first"),
+                        s.t("仅限有线", "Wired only"),
+                        s.t("仅限无线", "Wireless only"),
+                    ],
+                    Some(match c.network_priority {
+                        NetworkPriority::WiredFirst => 0,
+                        NetworkPriority::WirelessFirst => 1,
+                        NetworkPriority::WiredOnly => 2,
+                        NetworkPriority::WirelessOnly => 3,
+                    }),
+                    |s, i| {
+                        let p = match i {
+                            1 => NetworkPriority::WirelessFirst,
+                            2 => NetworkPriority::WiredOnly,
+                            3 => NetworkPriority::WirelessOnly,
+                            _ => NetworkPriority::WiredFirst,
+                        };
+                        s.cfg.network_priority = p;
+                        s.enable_usb = p != NetworkPriority::WirelessOnly;
+                    },
+                ),
+            ),
+            item(
+                k,
                 s.t("USB 连接", "USB connection"),
-                switch(k, s.enable_usb, |s| s.enable_usb = !s.enable_usb),
+                switch(k, s.enable_usb, |s| {
+                    s.enable_usb = !s.enable_usb;
+                    if !s.enable_usb {
+                        s.cfg.network_priority = NetworkPriority::WirelessOnly;
+                    } else if s.cfg.network_priority == NetworkPriority::WirelessOnly {
+                        s.cfg.network_priority = NetworkPriority::WiredFirst;
+                    }
+                }),
             ),
         ],
     );
