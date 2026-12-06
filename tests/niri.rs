@@ -340,5 +340,17 @@ async fn live_niri_virtual_display_stream_and_input() {
         frames >= 5,
         "expected >= 5 encoded frames from niri virtual display, got {frames}"
     );
+
+    let resized = mgr
+        .resize_virtual_display(&vdisp.display_id, 1280, 720)
+        .await
+        .expect("resize niri Virtual-* display");
+    let res = resized.current_resolution.unwrap();
+    assert_eq!((res.width, res.height), (1280.0, 720.0));
+    assert_eq!(
+        mgr.pipewire_capture_size(&vdisp.display_id).await,
+        Some((1280, 720))
+    );
+
     assert!(mgr.close_virtual_display(&vdisp.display_id).await);
 }

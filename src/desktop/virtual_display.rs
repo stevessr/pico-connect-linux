@@ -99,6 +99,7 @@ pub struct VirtualDisplayManager {
     physical: Arc<Mutex<Option<PhysicalPortalState>>>,
     physical_in_flight: Arc<AtomicBool>,
     physical_notify: Arc<Notify>,
+    niri_create_lock: Arc<Mutex<()>>,
     next_id: Arc<AtomicU64>,
 }
 
@@ -110,6 +111,7 @@ impl Default for VirtualDisplayManager {
             physical: Arc::new(Mutex::new(None)),
             physical_in_flight: Arc::new(AtomicBool::new(false)),
             physical_notify: Arc::new(Notify::new()),
+            niri_create_lock: Arc::new(Mutex::new(())),
             next_id: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -154,14 +156,26 @@ impl VirtualDisplayManager {
     }
 
     /// Whether virtual display creation on the current desktop may show a desktop dialog
-    /// (ScreenCast portal on KDE/GNOME, or `pkexec modprobe vkms` on niri when `vkms` is not yet loaded).
+    /// (ScreenCast portal on KDE/GNOME, or `pkexec` on niri when `vkms` / configfs outputs must be created).
     pub fn needs_dialog_for_virtual() -> bool {
+        Self::needs_dialog_for_outputs(&[])
+    }
+
+    /// Instance-aware check that accounts for `Virtual-*` outputs already managed by this manager.
+    pub fn needs_dialog(&self) -> bool {
+        let managed = self.managed_output_names();
+        Self::needs_dialog_for_outputs(&managed)
+    }
+
+    fn needs_dialog_for_outputs(managed_outputs: &[String]) -> bool {
         if !super::niri::active() {
             return true;
         }
-        !std::path::Path::new("/sys/module/vkms").exists()
-            && unsafe { libc::geteuid() } != 0
-            && super::niri::find_available_virtual_output(&[]).is_none()
+        let is_non_root = unsafe { libc::geteuid() } != 0;
+        is_non_root
+            && super::niri::find_available_virtual_output(managed_outputs).is_none()
+            && (!std::path::Path::new("/sys/module/vkms").exists()
+                || !std::path::Path::new("/sys/kernel/config/vkms/pico").exists())
     }
 
     /// Create a virtual monitor.
@@ -222,40 +236,97 @@ impl VirtualDisplayManager {
         height: u32,
         fps: u32,
     ) -> Result<(DisplayInfo, Option<u32>)> {
+        let _create_guard = self.niri_create_lock.lock().await;
         let managed_outputs: Vec<String> = self
             .targets
             .read()
             .map(|t| t.values().map(|v| v.output_name.clone()).collect())
             .unwrap_or_default();
 
+        let managed_for_lookup = managed_outputs.clone();
         let output_name = tokio::task::spawn_blocking(move || -> Result<String> {
-            if let Some(name) = super::niri::find_available_virtual_output(&managed_outputs) {
+            if let Some(name) = super::niri::find_available_virtual_output(&managed_for_lookup) {
                 return Ok(name);
             }
-            if !std::path::Path::new("/sys/module/vkms").exists() {
+            let before_virtuals: Vec<String> = super::niri::list_virtual_outputs()
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect();
+
+            let need_vkms_setup = !std::path::Path::new("/sys/module/vkms").exists()
+                || !std::path::Path::new("/sys/kernel/config/vkms/pico").exists();
+            if need_vkms_setup {
+                let script = r#"
+set -e
+if [ ! -d /sys/module/vkms ]; then
+  modprobe vkms create_default_dev=0 2>/dev/null || modprobe vkms
+  i=0
+  while [ ! -d /sys/kernel/config/vkms ] && [ "$i" -lt 20 ]; do
+    sleep 0.05
+    i=$((i + 1))
+  done
+fi
+if [ -d /sys/kernel/config/vkms ] && [ ! -d /sys/kernel/config/vkms/pico ]; then
+  DEV=/sys/kernel/config/vkms/pico
+  mkdir -p "$DEV"
+  for i in 0 1 2 3 4; do
+    n=$((i + 1))
+    st=1
+    for p in /sys/class/drm/card*-Virtual-"$n"/status; do
+      if [ -e "$p" ]; then st=2; break; fi
+    done
+    mkdir -p "$DEV/crtcs/crtc$i"
+    mkdir -p "$DEV/planes/primary$i"
+    echo 1 > "$DEV/planes/primary$i/type"
+    ln -s "$DEV/crtcs/crtc$i" "$DEV/planes/primary$i/possible_crtcs/crtc$i"
+    mkdir -p "$DEV/planes/cursor$i"
+    echo 2 > "$DEV/planes/cursor$i/type"
+    ln -s "$DEV/crtcs/crtc$i" "$DEV/planes/cursor$i/possible_crtcs/crtc$i"
+    mkdir -p "$DEV/encoders/enc$i"
+    ln -s "$DEV/crtcs/crtc$i" "$DEV/encoders/enc$i/possible_crtcs/crtc$i"
+    mkdir -p "$DEV/connectors/conn$i"
+    echo "$st" > "$DEV/connectors/conn$i/status"
+    ln -s "$DEV/encoders/enc$i" "$DEV/connectors/conn$i/possible_encoders/enc$i"
+  done
+  echo 1 > "$DEV/enabled"
+fi
+"#;
                 let is_root = unsafe { libc::geteuid() } == 0;
                 let status = if is_root {
-                    Command::new("modprobe").arg("vkms").status()
+                    Command::new("sh").args(["-c", script]).status()
                 } else {
-                    Command::new("pkexec").args(["modprobe", "vkms"]).status()
+                    Command::new("pkexec").args(["sh", "-c", script]).status()
                 };
                 if let Ok(st) = status
                     && st.success()
                 {
-                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let deadline = Instant::now() + Duration::from_secs(3);
                     while Instant::now() < deadline {
-                        if let Some(name) =
-                            super::niri::find_available_virtual_output(&managed_outputs)
+                        if let Some(chosen) =
+                            super::niri::find_available_virtual_output(&managed_for_lookup)
                         {
-                            return Ok(name);
+                            // Niri may auto-enable newly connected Virtual-* outputs; disable any
+                            // extra ones that were not requested so they stay idle until needed.
+                            for (vname, is_enabled) in super::niri::list_virtual_outputs() {
+                                if is_enabled
+                                    && vname != chosen
+                                    && !before_virtuals.contains(&vname)
+                                    && !managed_for_lookup.contains(&vname)
+                                {
+                                    let _ = super::niri::set_virtual_output_enabled(
+                                        &vname, false, 0, 0, 0, None,
+                                    );
+                                }
+                            }
+                            return Ok(chosen);
                         }
                         std::thread::sleep(Duration::from_millis(50));
                     }
                 }
             }
-            super::niri::find_available_virtual_output(&managed_outputs).ok_or_else(|| {
+            super::niri::find_available_virtual_output(&managed_for_lookup).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "no Virtual-* output available in niri; load the `vkms` kernel module (e.g. `sudo modprobe vkms` or `boot.kernelModules = [\"vkms\"]` on NixOS) so niri can control virtual displays"
+                    "no Virtual-* output available in niri; load `vkms` and ensure /sys/kernel/config/vkms is available so niri can provide multiple virtual displays"
                 )
             })
         })
@@ -747,6 +818,67 @@ impl VirtualDisplayManager {
         } else {
             false
         }
+    }
+
+    /// Returns whether `display_id` is an active virtual display managed by this manager.
+    pub async fn is_virtual_display(&self, display_id: &str) -> bool {
+        self.inner.lock().await.contains_key(display_id)
+    }
+
+    /// Resize an active virtual display (currently supported for niri-managed `Virtual-*` outputs).
+    pub async fn resize_virtual_display(
+        &self,
+        display_id: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<DisplayInfo> {
+        let width = (width.clamp(320, 4096)) & !1;
+        let height = (height.clamp(240, 4096)) & !1;
+        let (output_name, fps) = {
+            let guard = self.inner.lock().await;
+            let v = guard
+                .get(display_id)
+                .with_context(|| format!("unknown virtual display: {display_id}"))?;
+            let fps = (v.info.refresh_rate_khz.max(60_000) / 1000) as u32;
+            match &v.backend {
+                Some(ActiveVirtualBackend::NiriDrmVirtual { output_name }) => {
+                    (output_name.clone(), fps)
+                }
+                Some(ActiveVirtualBackend::Portal { .. }) | None => {
+                    anyhow::bail!(
+                        "live resolution change is not supported for ScreenCast portal virtual displays"
+                    );
+                }
+            }
+        };
+
+        let out_c = output_name.clone();
+        tokio::task::spawn_blocking(move || {
+            super::niri::set_output_resolution(&out_c, width, height, fps)
+        })
+        .await
+        .context("niri virtual output resize task panicked")??;
+
+        if let Ok(mut t) = self.targets.write()
+            && let Some(entry) = t.get_mut(display_id)
+        {
+            entry.width = width;
+            entry.height = height;
+        }
+
+        let mut guard = self.inner.lock().await;
+        let v = guard
+            .get_mut(display_id)
+            .with_context(|| format!("virtual display {display_id} closed during resize"))?;
+        v.info.current_resolution = Some(Resolution {
+            width: width as f32,
+            height: height as f32,
+            scale: 1.0,
+        });
+        v.info.resolution_list =
+            super::display::standard_resolutions(width as f32, height as f32);
+        info!(id = %display_id, output = %output_name, width, height, "resized niri virtual display");
+        Ok(v.info.clone())
     }
 
     async fn shutdown_backend(backend: Option<ActiveVirtualBackend>) {

@@ -12,7 +12,8 @@ use pico_connect_linux::proto::ps_rpc::pico_connect::{
     ChangeHalfFrameRateFlagEvent, ConnectToExternalDeviceRequest, ConnectToExternalDeviceResponse,
     GetSteamVrStateRequest, GetSteamVrStateResponse, InitializeSteamVrDriverRequest,
     InitializeSteamVrDriverResponse, PchActiveEvent, PchEnableEvent, PchRequestEvent,
-    PicoConnectStateType, ResetConnectPermissionEvent, SetStreamingSessionParamRequest,
+    PicoConnectStateType, ResetConnectPermissionEvent, Resolution,
+    SetDisplayResolutionRequest, SetDisplayResolutionResponse, SetStreamingSessionParamRequest,
     StartDisplayDetectRequest, StartDisplayDetectResponse, StartDisplayStreamingRequest,
     StartDisplayStreamingResponse, StartSteamVrStreamingRequest, StartSteamVrStreamingResponse,
     SteamVrState, StreamingContentType,
@@ -870,4 +871,43 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
     assert!((snap.left_hand.grasp_value - 0.85).abs() < 1e-4);
     assert!((snap.right_hand.pinch_index - 0.92).abs() < 1e-4);
     assert!(snap.right_hand.aim_valid);
+
+    // 10. SetDisplayResolutionRequest rejects invalid resolution and unknown display_id
+    for (req_id, display_id, w, h) in [
+        ("res-bad-size", "1", 100.0, 100.0),
+        ("res-bad-id", "nonexistent-9999", 1280.0, 720.0),
+    ] {
+        let em = make_event_message(
+            event_types::SET_DISPLAY_RESOLUTION_REQ,
+            &SetDisplayResolutionRequest {
+                request_id: req_id.into(),
+                display_id: display_id.into(),
+                resolution: Some(Resolution {
+                    width: w,
+                    height: h,
+                    scale: 1.0,
+                }),
+            },
+        );
+        hmd_tx
+            .send(sw_ch, Bytes::from(em.encode_to_vec()))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut got_resp = false;
+        while tokio::time::Instant::now() < deadline && !got_resp {
+            if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(500), hmd_rx.recv()).await
+                && msg.channel == sw_ch
+                && let Ok(resp_em) = EventMessage::decode(msg.payload.as_ref())
+                && String::from_utf8_lossy(&resp_em.event_type)
+                    == event_types::SET_DISPLAY_RESOLUTION_RESP
+            {
+                let resp = SetDisplayResolutionResponse::decode(resp_em.contents.as_slice()).unwrap();
+                assert_eq!(resp.request_id, req_id);
+                assert_ne!(resp.result.as_ref().map(|x| x.result_code).unwrap_or(0), 0);
+                got_resp = true;
+            }
+        }
+        assert!(got_resp, "expected SetDisplayResolutionResponse for {req_id}");
+    }
 }

@@ -364,8 +364,7 @@ impl Gui {
         let status = Arc::clone(&self.core.status);
         let cmd_tx = h.tracking_cmd_tx.clone();
         self.core.rt.spawn(async move {
-            let needs_dialog =
-                pico_connect_linux::desktop::virtual_display::VirtualDisplayManager::needs_dialog_for_virtual();
+            let needs_dialog = mgr.needs_dialog();
             if needs_dialog {
                 if let Ok(mut g) = status.write() {
                     g.portal_dialog_active = true;

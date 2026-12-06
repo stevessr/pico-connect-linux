@@ -205,6 +205,35 @@ pub fn apply_os_display_layout(displays: &[DisplayInfo]) -> Result<String> {
     ))
 }
 
+/// Change a display output's resolution on the active desktop compositor/display server.
+pub fn set_os_display_resolution(
+    output_name: &str,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> Result<()> {
+    if super::niri::active() {
+        return super::niri::set_output_resolution(output_name, width, height, fps);
+    }
+    if let Ok(out) = Command::new("kscreen-doctor")
+        .arg(format!("output.{output_name}.mode.{width}x{height}"))
+        .output()
+        && out.status.success()
+    {
+        return Ok(());
+    }
+    if let Ok(out) = Command::new("xrandr")
+        .args(["--output", output_name, "--mode", &format!("{width}x{height}")])
+        .output()
+        && out.status.success()
+    {
+        return Ok(());
+    }
+    Err(anyhow::anyhow!(
+        "Cannot change resolution of output {output_name} to {width}x{height} on this desktop"
+    ))
+}
+
 /// KDE Plasma 6: apply logical positions with `kscreen-doctor` (`None` if it is unavailable).
 pub(super) fn apply_layout_kscreen(physical: &[&DisplayInfo]) -> Option<Result<String>> {
     // Try KDE Plasma 6 `kscreen-doctor` first

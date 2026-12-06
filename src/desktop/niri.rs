@@ -199,6 +199,34 @@ impl Layout {
                 // The ScreenCast stream is already transformed by the compositor.
                 let (w, h) = l.pixels(m);
                 let is_main = primary.is_some_and(|p| p == name.as_str());
+                let resolution_list = if name.starts_with("Virtual-") {
+                    super::display::standard_resolutions(w as f32, h as f32)
+                } else {
+                    let mut modes = vec![Resolution {
+                        width: w as f32,
+                        height: h as f32,
+                        scale: 1.,
+                    }];
+                    if let Some(output) = self.outputs.get(name) {
+                        for mode in &output.modes {
+                            let (mw, mh) = l.pixels(mode);
+                            if mw >= 320
+                                && mh >= 240
+                                && !modes.iter().any(|r| {
+                                    (r.width - mw as f32).abs() < 1.0
+                                        && (r.height - mh as f32).abs() < 1.0
+                                })
+                            {
+                                modes.push(Resolution {
+                                    width: mw as f32,
+                                    height: mh as f32,
+                                    scale: 1.,
+                                });
+                            }
+                        }
+                    }
+                    modes
+                };
                 DisplayInfo {
                     display_id: (idx + 1).to_string(),
                     display_name: name.clone(),
@@ -214,7 +242,7 @@ impl Layout {
                         height: h as f32,
                         scale: 1.,
                     }),
-                    resolution_list: super::display::standard_resolutions(w as f32, h as f32),
+                    resolution_list,
                     rotation_clockwise_degree: 0,
                 }
             })
@@ -312,6 +340,19 @@ pub(super) fn cast_outputs() -> HashMap<u32, String> {
     parse_cast_outputs(&out.stdout)
 }
 
+/// List all `Virtual-*` outputs known to niri as `(name, is_enabled)`.
+pub(super) fn list_virtual_outputs() -> Vec<(String, bool)> {
+    let Ok(layout) = Layout::query() else {
+        return Vec::new();
+    };
+    layout
+        .outputs
+        .iter()
+        .filter(|(name, _)| name.starts_with("Virtual-"))
+        .map(|(name, o)| (name.clone(), o.logical.is_some()))
+        .collect()
+}
+
 /// Find an available `Virtual-*` output in niri (e.g. from `vkms`), preferring inactive ones
 /// first and falling back to an unmanaged enabled `Virtual-*` output.
 pub(super) fn find_available_virtual_output(exclude: &[String]) -> Option<String> {
@@ -333,6 +374,50 @@ pub(super) fn find_available_virtual_output(exclude: &[String]) -> Option<String
         .map(|(name, _)| name.clone())
 }
 
+/// Set the mode/resolution of a niri output via `niri msg output`.
+/// For `Virtual-*` outputs, tries `custom-mode` first so arbitrary resolutions work, then
+/// falls back to `mode`. For physical outputs, uses `mode` directly.
+pub(super) fn set_output_resolution(name: &str, width: u32, height: u32, fps: u32) -> Result<()> {
+    ensure!(
+        width >= 320 && height >= 240,
+        "invalid output resolution {width}x{height}"
+    );
+    let mode_arg = format!("{width}x{height}");
+    if name.starts_with("Virtual-") {
+        let fps = fps.max(60);
+        let custom = format!("{width}x{height}@{fps}.000");
+        let custom_out = Command::new("niri")
+            .args(["msg", "output", name, "custom-mode", &custom])
+            .output()
+            .with_context(|| format!("running niri msg output {name} custom-mode {custom}"))?;
+        if custom_out.status.success() {
+            return Ok(());
+        }
+        let fb_out = Command::new("niri")
+            .args(["msg", "output", name, "mode", &mode_arg])
+            .output()
+            .with_context(|| format!("running niri msg output {name} mode {mode_arg}"))?;
+        ensure!(
+            fb_out.status.success(),
+            "niri output {name} custom-mode ({}) and mode ({}) failed",
+            String::from_utf8_lossy(&custom_out.stderr).trim(),
+            String::from_utf8_lossy(&fb_out.stderr).trim(),
+        );
+        return Ok(());
+    }
+
+    let out = Command::new("niri")
+        .args(["msg", "output", name, "mode", &mode_arg])
+        .output()
+        .with_context(|| format!("running niri msg output {name} mode {mode_arg}"))?;
+    ensure!(
+        out.status.success(),
+        "niri output {name} mode {mode_arg}: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(())
+}
+
 /// Enable or disable a `Virtual-*` output in niri via `niri msg output`.
 pub(super) fn set_virtual_output_enabled(
     name: &str,
@@ -352,27 +437,12 @@ pub(super) fn set_virtual_output_enabled(
         "niri output {name} {action}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    if enable && width > 0 && height > 0 {
-        let mode = format!("{width}x{height}@{fps}.000");
-        let mode_out = Command::new("niri")
-            .args(["msg", "output", name, "custom-mode", &mode])
-            .output();
-        if let Ok(mo) = mode_out
-            && !mo.status.success()
-        {
-            let fallback_mode = format!("{width}x{height}");
-            let fb_out = Command::new("niri")
-                .args(["msg", "output", name, "mode", &fallback_mode])
-                .output();
-            if !matches!(fb_out, Ok(ref o) if o.status.success()) {
-                tracing::warn!(
-                    output = name,
-                    mode = %mode,
-                    "niri custom-mode failed: {}",
-                    String::from_utf8_lossy(&mo.stderr)
-                );
-            }
-        }
+    if enable
+        && width > 0
+        && height > 0
+        && let Err(e) = set_output_resolution(name, width, height, fps)
+    {
+        tracing::warn!(output = name, width, height, "set_output_resolution failed: {e}");
     }
     if enable && let Some((x, y)) = pos {
         let pos_out = Command::new("niri")
@@ -460,5 +530,35 @@ mod tests {
     fn cast_mapping_uses_granted_node_and_output_only() {
         let mapping=parse_cast_outputs(br#"[{"pw_node_id":32,"target":{"Output":{"name":"DP-2"}}},{"pw_node_id":34,"target":{"Window":{"id":1}}},{"pw_node_id":null,"target":{"Output":{"name":"eDP-1"}}}]"#);
         assert_eq!(mapping, HashMap::from([(32, String::from("DP-2"))]));
+    }
+
+    #[test]
+    fn resolution_list_uses_hardware_modes_for_physical_and_standard_for_virtual() {
+        let layout = Layout {
+            outputs: serde_json::from_str(
+                r#"{
+                    "eDP-1":{"modes":[{"width":2560,"height":1600,"refresh_rate":165002},{"width":2560,"height":1600,"refresh_rate":60001}],"current_mode":0,"logical":{"x":0,"y":0,"width":1706,"height":1066,"scale":1.5,"transform":"Normal"}},
+                    "Virtual-1":{"modes":[{"width":1920,"height":1080,"refresh_rate":60000}],"current_mode":0,"logical":{"x":1706,"y":0,"width":1920,"height":1080,"scale":1.0,"transform":"Normal"}}
+                }"#,
+            )
+            .unwrap(),
+        };
+        let displays = layout.displays_with_primary(None);
+        let edp = displays.iter().find(|d| d.display_name == "eDP-1").unwrap();
+        assert_eq!(edp.resolution_list.len(), 1);
+        assert_eq!(
+            (edp.resolution_list[0].width, edp.resolution_list[0].height),
+            (2560.0, 1600.0)
+        );
+        let virt = displays
+            .iter()
+            .find(|d| d.display_name == "Virtual-1")
+            .unwrap();
+        assert!(virt.resolution_list.len() >= 3);
+    }
+
+    #[test]
+    fn set_output_resolution_rejects_too_small_dimensions() {
+        assert!(set_output_resolution("Virtual-1", 100, 100, 60).is_err());
     }
 }
