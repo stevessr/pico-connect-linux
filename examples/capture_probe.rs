@@ -6,6 +6,7 @@
 //! animating on that monitor (e.g. a UFO test in a browser) while it runs.
 //!
 //!   cargo run --release --example capture_probe -- [seconds per variant] [variant ...]
+//!   cargo run --release --example capture_probe -- hdr=out.h265   # encode the HDR test chart
 //!
 //! Variants: prod[FPS] (the server's zero-copy NVENC pipeline, capped at FPS), raw (frames dropped
 //! right away), glonly (GL import + NV12, no encoding), gl / gl2cuda / auto / auto90 (encoder
@@ -17,7 +18,8 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use pico_connect_linux::desktop::capture::{
-    NvencInput, NvencPipeline, nvenc_encoder, nvenc_gst_args, strip_leading_aud,
+    NvencInput, NvencPipeline, hdr_test_frame_p010, hdr_test_gst_args, hdr_test_metadata,
+    insert_hevc_cll_sei, nvenc_encoder, nvenc_gst_args, strip_leading_aud,
 };
 use pico_connect_linux::desktop::display::detect_displays;
 use pico_connect_linux::desktop::virtual_display::VirtualDisplayManager;
@@ -248,8 +250,65 @@ async fn run_variant(
     }
 }
 
+/// Encode the HDR test chart for `secs` seconds into `out` (Annex-B HEVC) and report its NALs.
+async fn run_hdr_chart(out: &str, secs: u64) {
+    let (w, h) = (3840, 2160);
+    let frame = std::env::temp_dir().join("pico-hdr-probe.p010");
+    std::fs::write(&frame, hdr_test_frame_p010(w, h)).expect("write chart");
+    let meta = hdr_test_metadata();
+    let args = hdr_test_gst_args(&frame.to_string_lossy(), w, h, 90, 60_000, meta);
+    let mut child = Command::new("gst-launch-1.0")
+        .args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("gst-launch-1.0");
+    let mut stdout = child.stdout.take().unwrap();
+    let mut data = Vec::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    while let Ok(Ok(n)) = tokio::time::timeout_at(deadline, stdout.read(&mut buf)).await {
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..n]);
+    }
+    let _ = child.kill().await;
+    let mut splitter = VideoFrameSplitter::new(VideoCodecType::KH265);
+    let aus: Vec<_> = splitter
+        .push(&data)
+        .into_iter()
+        .map(|au| strip_leading_aud(VideoCodecType::KH265, au))
+        .map(|au| match meta {
+            Some(m) => insert_hevc_cll_sei(au, m.max_cll, m.max_fall),
+            None => au,
+        })
+        .collect();
+    let mut file = Vec::new();
+    for au in &aus {
+        file.extend_from_slice(au);
+    }
+    std::fs::write(out, &file).expect("write stream");
+    println!(
+        "hdr chart: {} access units, {} bytes -> {out}",
+        aus.len(),
+        file.len()
+    );
+    if let Some(first) = aus.first() {
+        println!("  first AU NAL types {:?}", hevc_nal_types(first));
+    }
+}
+
 #[tokio::main]
 async fn main() {
+    if let Some(out) = std::env::args()
+        .nth(1)
+        .and_then(|a| a.strip_prefix("hdr=").map(String::from))
+    {
+        run_hdr_chart(&out, 2).await;
+        return;
+    }
     let mut args = std::env::args().skip(1);
     let secs: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(8);
     let mut variants: Vec<String> = args.collect();

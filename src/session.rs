@@ -3564,7 +3564,11 @@ impl PeerSession {
                     fps: fps as i32,
                     slice_enabled: false,
                     gop: fps,
-                    bit_depth: VideoBitDepth::K8Bit as i32,
+                    bit_depth: if crate::desktop::capture::hdr_test_mode() {
+                        VideoBitDepth::K10Bit as i32
+                    } else {
+                        VideoBitDepth::K8Bit as i32
+                    },
                 }),
                 connection_config: Some(ConnectionConfig {
                     connection_type: conn_type,
