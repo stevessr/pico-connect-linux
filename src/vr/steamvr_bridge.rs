@@ -26,7 +26,7 @@ use crate::vr::session::{
 };
 
 pub const BRIDGE_MAGIC: u32 = 0x5049_434F; // "PICO"
-pub const BRIDGE_VERSION: u32 = 7;
+pub const BRIDGE_VERSION: u32 = 8;
 pub const SHM_MAGIC: u32 = 0x5056_4B46; // "PVKF" (PICO Vulkan Frame)
 pub const ENCODED_MAGIC: u32 = 0x5045_4E43; // "PENC" (Zero-copy NVENC encoded eye frame)
 pub const SHM_MAX_W: usize = 16384;
@@ -153,7 +153,7 @@ impl Default for BridgeBodyTrackerData {
     }
 }
 
-/// Binary tracking packet sent from Rust server -> C++ `driver_pico_linux.so` over `vr-bridge.sock` (2480 bytes).
+/// Binary tracking packet sent from Rust server -> C++ `driver_pico_linux.so` over `vr-bridge.sock` (2496 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BridgeTrackingPacket {
@@ -220,6 +220,11 @@ pub struct BridgeTrackingPacket {
     // Tracking origin (0=undef, 1=eye, 2=floor, 3=stage) & local space height (m)
     pub tracking_origin: u32,
     pub local_space_height: f32,
+    // Normalized battery levels [0.0, 1.0] for HMD and controllers
+    pub hmd_battery: f32,
+    pub left_battery: f32,
+    pub right_battery: f32,
+    pub battery_pad: u32,
     // 8-slot Full-Body Tracking (PICO Motion Tracker)
     pub body_trackers: [BridgeBodyTrackerData; BODY_TRACKER_COUNT],
 }
@@ -247,7 +252,7 @@ pub struct EncodedEyePacketHeader {
 }
 
 const _: () = assert!(std::mem::size_of::<BridgeBodyTrackerData>() == 64);
-const _: () = assert!(std::mem::size_of::<BridgeTrackingPacket>() == 2480);
+const _: () = assert!(std::mem::size_of::<BridgeTrackingPacket>() == 2496);
 const _: () = assert!(std::mem::size_of::<EncodedEyePacketHeader>() == 104);
 
 /// Binary haptic feedback packet sent from C++ `driver_pico_linux.so` -> Rust server.
@@ -428,6 +433,10 @@ pub fn spawn_steamvr_driver_bridge(
                                             right_eye_rot: snap.right_eye_rot,
                                             tracking_origin: snap.tracking_origin as u32,
                                             local_space_height: snap.local_space_height,
+                                            hmd_battery: (snap.hmd_battery_percent.clamp(0, 100) as f32) / 100.0,
+                                            left_battery: (snap.left_controller.battery_percent.clamp(0, 100) as f32) / 100.0,
+                                            right_battery: (snap.right_controller.battery_percent.clamp(0, 100) as f32) / 100.0,
+                                            battery_pad: 0,
                                             body_trackers: std::array::from_fn(|slot| {
                                                 let j_idx = BODY_TRACKER_JOINTS[slot];
                                                 let enabled = (snap.body_tracking.enabled_tracker_mask
@@ -736,7 +745,7 @@ mod tests {
     fn bridge_abi_struct_sizes_match_cpp() {
         assert_eq!(std::mem::size_of::<BridgeHandData>(), 792);
         assert_eq!(std::mem::size_of::<BridgeBodyTrackerData>(), 64);
-        assert_eq!(std::mem::size_of::<BridgeTrackingPacket>(), 2480);
+        assert_eq!(std::mem::size_of::<BridgeTrackingPacket>(), 2496);
         assert_eq!(std::mem::size_of::<EncodedEyePacketHeader>(), 104);
         assert_eq!(std::mem::size_of::<BridgeHapticPacket>(), 20);
         assert_eq!(std::mem::size_of::<ShmFrameHeader>(), 128);

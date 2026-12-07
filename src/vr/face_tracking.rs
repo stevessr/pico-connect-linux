@@ -423,7 +423,11 @@ pub fn evaluate_unified_frame(
     let mut out = UnifiedFrame::default();
     let has_face = face.active && face.weights.len() >= 52;
     let has_eye_sensor = eye.active;
-    let eye_active = has_eye_sensor || has_face;
+    let has_face_eye_data = has_face
+        && [0usize, 2, 11, 12, 26, 28, 31, 35, 38, 41, 44, 45, 46, 47]
+            .iter()
+            .any(|&i| face.weight(i).abs() > 1e-4);
+    let eye_active = has_eye_sensor || has_face_eye_data;
 
     out.bools.insert("EyeTrackingActive", eye_active);
     out.bools.insert("LipTrackingActive", has_face);
@@ -2073,5 +2077,21 @@ mod tests {
         assert!((eye.left_gaze_2d[1] - 0.5).abs() < 1e-6);
         assert!(eye.right_gaze_2d[0].abs() < 1e-6);
         assert!(eye.right_gaze_2d[1].abs() < 1e-6);
+    }
+
+    #[test]
+    fn audio_lipsync_without_eye_sensor_does_not_report_eye_tracking_active() {
+        let mut face = FaceTrackingSnapshot {
+            active: true,
+            ..Default::default()
+        };
+        face.weights[7] = 0.6; // JawOpen only
+        let eye = EyeTrackingSnapshot::default();
+        let mut cal = PicoSpaceProCalibration::default();
+        let frame = evaluate_unified_frame(&face, &eye, &mut cal);
+        assert_eq!(frame.bools.get("LipTrackingActive"), Some(&true));
+        assert_eq!(frame.bools.get("ExpressionTrackingActive"), Some(&true));
+        assert_eq!(frame.bools.get("EyeTrackingActive"), Some(&false));
+        assert!(frame.native_eye_lr_pitch_yaw.is_none());
     }
 }

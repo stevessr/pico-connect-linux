@@ -482,8 +482,20 @@ impl ServerConfig {
     /// `updateDPMode` reads a top-level `dpMode` (verified in the headset's
     /// `libstreaming_server.so`); with the nested form it sees `dp_mode == 0` and rejects a
     /// video-less DP-VR session with "Invalid Param".
+    pub fn effective_codec_for(&self, peer_name: Option<&str>) -> VideoCodecType {
+        if self.codec == VideoCodecType::KAv1 && !device_supports_av1(peer_name) {
+            VideoCodecType::KH265
+        } else {
+            self.codec
+        }
+    }
+
     pub fn default_game_config_value(&self) -> serde_json::Value {
-        let codec_str = match self.codec {
+        self.default_game_config_value_for(None)
+    }
+
+    pub fn default_game_config_value_for(&self, peer_name: Option<&str>) -> serde_json::Value {
+        let codec_str = match self.effective_codec_for(peer_name) {
             VideoCodecType::KH265 => "hevc",
             VideoCodecType::KAv1 => "av1",
             _ => "avc",
@@ -606,6 +618,10 @@ impl ServerConfig {
     /// Flat `game` config for SteamVR `SetStreamingSessionParamRequest.config_json`.
     pub fn default_game_config_json(&self) -> String {
         self.default_game_config_value().to_string()
+    }
+
+    pub fn default_game_config_json_for(&self, peer_name: Option<&str>) -> String {
+        self.default_game_config_value_for(peer_name).to_string()
     }
 
     /// Full config for connection-level events (`ApplyConnectPermissionResponse`,
@@ -4644,7 +4660,9 @@ impl PeerSession {
     }
 
     fn desktop_video_codec(&self) -> VideoCodecType {
-        if self.cfg.codec == VideoCodecType::KH265
+        let peer_name = self.hmd_device_info.as_ref().map(|d| d.device_name.as_str());
+        let base_codec = self.cfg.effective_codec_for(peer_name);
+        if base_codec == VideoCodecType::KH265
             && self.cfg.encoder_backend == EncoderBackend::Auto
             && crate::media::encoder::effective_backend(self.cfg.encoder_backend)
                 == EncoderBackend::Vaapi
@@ -4652,7 +4670,7 @@ impl PeerSession {
         {
             VideoCodecType::KH264
         } else {
-            self.cfg.codec
+            base_codec
         }
     }
 
@@ -5271,7 +5289,9 @@ impl PeerSession {
         self.vr_driver_width = render_w;
         self.vr_driver_height = render_h;
         self.vr_hub.set_render_resolution(render_w, render_h);
-        let enc_codec_id = match self.cfg.codec {
+        let peer_name = self.hmd_device_info.as_ref().map(|d| d.device_name.as_str());
+        let vr_codec = self.cfg.effective_codec_for(peer_name);
+        let enc_codec_id = match vr_codec {
             VideoCodecType::KH264 => 1u32,
             VideoCodecType::KH265 => 2u32,
             VideoCodecType::KAv1 => 3u32,
@@ -5296,7 +5316,7 @@ impl PeerSession {
             enc_h,
             aadt_large,
             aadt_mode,
-            codec = ?self.cfg.codec,
+            codec = ?vr_codec,
             per_eye_bitrate_kbps = per_eye_bitrate,
             direct_nvenc = use_direct_nvenc,
             "{}",
@@ -5321,7 +5341,7 @@ impl PeerSession {
                 stream_id,
                 description: eye_name.as_bytes().to_vec(),
                 video_codec_config: Some(VideoCodecConfig {
-                    video_codec_type: self.cfg.codec as i32,
+                    video_codec_type: vr_codec as i32,
                     width: enc_w as i32,
                     height: enc_h as i32,
                     bitrate_kbps: per_eye_bitrate as i32,
@@ -5392,7 +5412,12 @@ impl PeerSession {
             request_id: Uuid::new_v4().to_string().into_bytes(),
             content_type: content_type as i32,
             session_param: Some(session_param),
-            config_json: self.cfg.default_game_config_json().into_bytes(),
+            config_json: self
+                .cfg
+                .default_game_config_json_for(
+                    self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
+                )
+                .into_bytes(),
             audio_config: Vec::new(),
         };
         if let Err(e) = self
@@ -5731,13 +5756,34 @@ mod headset_version_tests {
     }
 
     #[test]
-    fn p4u_does_not_report_eye_tracking_capability() {
+    fn headset_capability_mappings_match_hardware() {
         assert!(!device_supports_eye_tracking(Some("PICO 4 Ultra")));
         assert!(!device_supports_eye_tracking(Some(" A9210 ")));
         assert!(!device_supports_eye_tracking(Some("p4u")));
-        assert!(device_supports_eye_tracking(Some("PICO 4")));
+        assert!(!device_supports_eye_tracking(Some("PICO 4")));
+        assert!(!device_supports_eye_tracking(Some("A8110")));
+        assert!(!device_supports_eye_tracking(Some("PICO Neo 3")));
+        assert!(!device_supports_eye_tracking(Some("PICO Neo 3 Link")));
+        assert!(!device_supports_eye_tracking(Some("A7H10")));
+        assert!(device_supports_eye_tracking(Some("PICO 4 Pro")));
+        assert!(device_supports_eye_tracking(Some("PICO 4 Enterprise")));
+        assert!(device_supports_eye_tracking(Some("PICO Neo 3 Pro Eye")));
         assert!(device_supports_eye_tracking(Some("PICO Space Pro")));
         assert!(device_supports_eye_tracking(None));
+
+        assert!(!device_supports_av1(Some("PICO Neo 3")));
+        assert!(!device_supports_av1(Some("PICO 4")));
+        assert!(!device_supports_av1(Some("PICO 4 Pro")));
+        assert!(!device_supports_av1(Some("PICO 4 Enterprise")));
+        assert!(device_supports_av1(Some("PICO 4 Ultra")));
+        assert!(device_supports_av1(Some("A9210")));
+        assert!(device_supports_av1(Some("PICO Space Pro")));
+        assert!(device_supports_av1(None));
+
+        let mut cfg = ServerConfig::default();
+        cfg.codec = VideoCodecType::KAv1;
+        assert_eq!(cfg.effective_codec_for(Some("PICO 4 Pro")), VideoCodecType::KH265);
+        assert_eq!(cfg.effective_codec_for(Some("PICO 4 Ultra")), VideoCodecType::KAv1);
     }
 }
 
@@ -5774,7 +5820,41 @@ fn is_p4u_device_name(name: &str) -> bool {
 }
 
 fn device_supports_eye_tracking(peer_name: Option<&str>) -> bool {
-    !peer_name.is_some_and(is_p4u_device_name)
+    let Some(raw) = peer_name else {
+        return true;
+    };
+    let n = raw.trim();
+    if is_p4u_device_name(n) {
+        return false;
+    }
+    // PICO 4 (non-Pro/Enterprise) and PICO Neo 3 (non-Pro Eye) lack eye-tracking cameras.
+    ![
+        "PICO 4",
+        "A8110",
+        "PICO Neo 3",
+        "PICO Neo 3 Link",
+        "PICO Neo 3 Pro",
+        "A7H10",
+    ]
+    .iter()
+    .any(|m| n.eq_ignore_ascii_case(m))
+}
+
+/// Official PICO Connect (`DeviceUtil.c().ordinal() >= PICO4S_SERIES`) restricts AV1 decode to
+/// PICO 4 Ultra (`PICO4S_SERIES`) and newer (`PICO Space Pro`); older Neo 3 / PICO 4 / 4 Pro
+/// headsets do not support AV1 streaming.
+fn device_supports_av1(peer_name: Option<&str>) -> bool {
+    let Some(raw) = peer_name else {
+        return true;
+    };
+    let n = raw.trim().to_ascii_lowercase();
+    if n.starts_with("pico neo 3") || n == "a7h10" || n == "a8110" {
+        return false;
+    }
+    if n == "pico 4" || n == "pico 4 pro" || n == "pico 4 enterprise" {
+        return false;
+    }
+    true
 }
 
 /// Whether a headset reporting the given PICO Connect app version uses Fixed-AADT expansion
