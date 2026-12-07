@@ -216,6 +216,10 @@ struct Args {
     #[arg(long)]
     no_edge_capture: bool,
 
+    /// [Experimental] Enable PC-to-HMD reverse keyboard/mouse sharing on niri (prefers Wayland native Plan A, falls back to evdev EVIOCGRAB Plan B)
+    #[arg(long, alias = "niri-pch")]
+    experimental_niri_pch: bool,
+
     /// Enable native single-contact touch input on niri instead of mouse pointer (default on niri)
     #[arg(long, conflicts_with = "no_touch")]
     touch: bool,
@@ -449,6 +453,7 @@ const ZH_CN_ARG_HELP: &[(&str, &str)] = &[
     ("performance_panel", "显示头显性能统计浮窗"),
     ("no_pch", "禁用 PC 到头显的反向键鼠共享（PCH）"),
     ("no_edge_capture", "不启用 Wayland 屏幕边缘穿越（鼠标移出桌面边缘进入头显）"),
+    ("experimental_niri_pch", "实验性开启 niri 下的 PC 到头显键鼠反向共享（优先 Wayland 原生方案 A，失败时退化为 evdev 方案 B）"),
     ("touch", "在 niri 下启用原生单指触摸输入替代鼠标指针（niri 下默认启用）"),
     ("no_touch", "在 niri 下禁用原生触摸输入并改用鼠标指针（覆盖默认行为及 PICO_TOUCH_OUTPUT）"),
     ("touch_output", "指定 niri 下原生触摸输入的目标显示器输出名称（自动启用 --touch，例如 eDP-1、DP-1；默认为主显示器）"),
@@ -735,6 +740,7 @@ async fn main() -> anyhow::Result<()> {
         pch_enabled: !args.no_pch,
         pch_edge_capture: !args.no_edge_capture,
         pch_edge: pico_connect_linux::desktop::pch_portal::PchEdge::All,
+        experimental_niri_pch: args.experimental_niri_pch,
         sync_layout_to_os: true,
         package_type: match args.package {
             // Auto: default to kDynamicExtension and let the session downgrade to kDynamic for

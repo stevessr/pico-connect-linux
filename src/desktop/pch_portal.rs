@@ -77,6 +77,18 @@ pub struct PchPortalHandle {
 }
 
 impl PchPortalHandle {
+    pub(crate) fn from_parts(
+        stop_tx: watch::Sender<bool>,
+        release_tx: tokio::sync::mpsc::Sender<()>,
+        alive: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            stop_tx,
+            release_tx,
+            alive,
+        }
+    }
+
     pub fn stop(&self) {
         let _ = self.stop_tx.send(true);
     }
@@ -171,7 +183,7 @@ pub fn spawn_wayland_pch_barrier(
     }
 }
 
-fn set_portal_status(status: &Arc<RwLock<RuntimeState>>, msg: impl Into<String>) {
+pub(crate) fn set_portal_status(status: &Arc<RwLock<RuntimeState>>, msg: impl Into<String>) {
     if let Ok(mut guard) = status.write() {
         guard.pch_portal_status = msg.into();
     }

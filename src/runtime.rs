@@ -14,6 +14,7 @@ use tracing::{debug, info, warn};
 use crate::desktop::display::{
     detect_displays, pico_hmd_connector_needs_enable, set_pico_hmd_outputs_enabled,
 };
+use crate::desktop::niri_pch::spawn_experimental_niri_pch;
 use crate::desktop::pch_portal::{PchEdge, PchPortalHandle, spawn_wayland_pch_barrier};
 use crate::desktop::virtual_display::VirtualDisplayManager;
 use crate::discovery::DiscoveredPeer;
@@ -391,13 +392,26 @@ impl RuntimeHandle {
         if let Some(prev) = guard.take() {
             prev.stop();
         }
+        let exp_niri = self
+            .live_cfg
+            .read()
+            .is_ok_and(|c| c.experimental_niri_pch);
         *guard = edge.map(|edge| {
-            spawn_wayland_pch_barrier(
-                edge,
-                self.tracking_cmd_tx.clone(),
-                self.pch_input_tx.clone(),
-                Arc::clone(&self.status),
-            )
+            if exp_niri {
+                spawn_experimental_niri_pch(
+                    edge,
+                    self.tracking_cmd_tx.clone(),
+                    self.pch_input_tx.clone(),
+                    Arc::clone(&self.status),
+                )
+            } else {
+                spawn_wayland_pch_barrier(
+                    edge,
+                    self.tracking_cmd_tx.clone(),
+                    self.pch_input_tx.clone(),
+                    Arc::clone(&self.status),
+                )
+            }
         });
     }
 
@@ -635,7 +649,14 @@ pub async fn start_server_runtime(
     // Automatically arm Wayland InputCapture edge barriers when PCH is enabled on Wayland
     // so both CLI and GUI users can slide the mouse off any desktop edge directly into the HMD.
     let auto_pch_handle =
-        if cfg.pch_enabled && cfg.pch_edge_capture && std::env::var("WAYLAND_DISPLAY").is_ok() {
+        if cfg.pch_enabled && cfg.pch_edge_capture && cfg.experimental_niri_pch {
+            Some(spawn_experimental_niri_pch(
+                cfg.pch_edge,
+                tracking_cmd_tx.clone(),
+                pch_input_tx.clone(),
+                Arc::clone(&status),
+            ))
+        } else if cfg.pch_enabled && cfg.pch_edge_capture && std::env::var("WAYLAND_DISPLAY").is_ok() {
             Some(spawn_wayland_pch_barrier(
                 cfg.pch_edge,
                 tracking_cmd_tx.clone(),

@@ -163,6 +163,9 @@ pub struct ServerConfig {
     pub pch_edge_capture: bool,
     /// Desktop edge that moves the cursor into the headset.
     pub pch_edge: PchEdge,
+    /// Experimental: enable niri PC-to-HMD reverse keyboard/mouse sharing (Plan A Wayland native,
+    /// falling back to Plan B evdev EVIOCGRAB).
+    pub experimental_niri_pch: bool,
     /// When true, layout changes from HMD (`ChangeDisplayWindowLayoutEvent`) or GUI are also
     /// applied to the Linux desktop via `kscreen-doctor` (KDE Wayland) or `xrandr` (X11).
     pub sync_layout_to_os: bool,
@@ -314,6 +317,7 @@ impl Default for ServerConfig {
             pch_enabled: true,
             pch_edge_capture: true,
             pch_edge: PchEdge::All,
+            experimental_niri_pch: false,
             sync_layout_to_os: true,
             package_type: PackageType::KDynamicExtension,
             vr_frame_source: VrFrameSource::Auto,
@@ -1250,8 +1254,20 @@ impl PeerSession {
                     }
                 } => {
                     match pinp {
-                        Ok(ev) => {
+                        Ok(mut ev) => {
                             if self.app_connected && self.pch_requested_by_pc {
+                                // PICO Connect 10.6.6 `UInputDevice::ProcessEvent` reads `relative.x`
+                                // for `REL_WHEEL` (keycode 101), whereas v20.6.7+ uses `relative.y`.
+                                if self.is_legacy_10_6_6()
+                                    && ev.r#type == InputDeviceType::KInputDeviceMouse as i32
+                                    && ev.keycode == 101
+                                    && let Some(ref mut rel) = ev.relative
+                                    && rel.x == 0.0
+                                    && rel.y != 0.0
+                                {
+                                    rel.x = rel.y;
+                                    rel.y = 0.0;
+                                }
                                 let _ = self.send_switch_notify(event_types::INPUT_DEVICE_EVENT, &ev).await;
                             }
                         }
