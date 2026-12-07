@@ -1722,12 +1722,16 @@ async fn run_gstreamer_pipewire_capture(
     let (out_w, out_h) = (cfg.width.max(2) & !1, cfg.height.max(2) & !1);
     let mut hdr_test_frame: Option<std::path::PathBuf> = None;
     #[cfg(native_desktop)]
-    let mut try_native = std::env::var_os("PICO_NATIVE_DESKTOP").is_some_and(|v| v == "1")
+    let try_native = std::env::var_os("PICO_NATIVE_DESKTOP").is_some_and(|v| v == "1")
         && backend == EncoderBackend::Nvenc && !cfg.bit_depth_10 && !hdr_test_mode()
         && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
         && physical_output.as_ref().is_some_and(|name| {
             super::backend::primary().output_transform(name).as_deref() == Some("Normal")
-        });
+        }) && (cfg.codec != VideoCodecType::KH265 || cfg.width.is_multiple_of(32));
+    #[cfg(native_desktop)]
+    let mut native_attempts = if try_native {
+        if std::env::var_os("PICO_NATIVE_DMABUF").is_none_or(|v| v != "0") { 2 } else { 1 }
+    } else { 0 };
 
     'pipeline_loop: while !*stop_rx.borrow() {
         let pw = match vdisp_mgr.open_pipewire_source(&display_id).await {
@@ -1750,11 +1754,12 @@ async fn run_gstreamer_pipewire_capture(
         };
 
         #[cfg(native_desktop)]
-        if try_native && pw.crop.is_none_or(|c| c.is_empty()) {
-            try_native = false;
-            info!(display = %display_id, "trying native PipeWire / Vulkan / NVENC desktop (mapped RGB input)");
+        if native_attempts > 0 && pw.crop.is_none_or(|c| c.is_empty()) {
+            let dma = native_attempts == 2;
+            native_attempts -= 1;
+            info!(display = %display_id, dma, "trying native PipeWire / Vulkan / NVENC desktop");
             frame_index = super::native_desktop::run(pw, cfg.clone(), sender.clone(), video_channel.clone(),
-                package_type, stop_rx, keyframe_rx, frame_index).await;
+                package_type, stop_rx, keyframe_rx, frame_index, dma).await;
             if *stop_rx.borrow() { return false; }
             // Native consumed its exclusive remote; reopen a fresh portal connection.
             continue;

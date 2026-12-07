@@ -14,6 +14,8 @@ const BGRA_TO_NV12_SPV: &[u8] = include_bytes!("shaders/bgra_to_nv12.spv");
 const VK_SUCCESS: i32 = 0;
 const VK_API_VERSION_1_2: u32 = (1 << 22) | (2 << 12);
 const VK_QUEUE_FAMILY_IGNORED: u32 = u32::MAX;
+const VK_QUEUE_FAMILY_EXTERNAL: u32 = u32::MAX - 1;
+const VK_QUEUE_FAMILY_FOREIGN: u32 = u32::MAX - 2;
 const VK_WHOLE_SIZE: u64 = u64::MAX;
 
 const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
@@ -170,7 +172,7 @@ struct VkDeviceCreateInfo {
     p_enabled_features: *const c_void,
 }
 
-#[repr(C)]
+#[repr(C, align(8))]
 #[derive(Clone, Copy)]
 struct VkPhysicalDeviceProperties {
     raw: [u8; 824],
@@ -604,6 +606,34 @@ struct VkImageMemoryBarrier {
 
 #[repr(C)]
 #[derive(Default)]
+struct VkBufferMemoryBarrier {
+    s_type: i32, p_next: *const c_void,
+    src_access_mask: u32, dst_access_mask: u32,
+    src_queue_family_index: u32, dst_queue_family_index: u32,
+    buffer: VkBuffer, offset: u64, size: u64,
+}
+
+#[repr(C)]
+struct VkExtensionProperties { name: [c_char; 256], spec_version: u32 }
+#[repr(C)]
+#[derive(Default)]
+struct VkFormatProperties2 {
+    s_type: i32, p_next: *mut c_void, properties: [u32; 3],
+}
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct VkDrmModifierProperties {
+    modifier: u64, plane_count: u32, features: u32,
+}
+#[repr(C)]
+#[derive(Default)]
+struct VkDrmModifierList {
+    s_type: i32, p_next: *mut c_void,
+    count: u32, properties: *mut VkDrmModifierProperties,
+}
+
+#[repr(C)]
+#[derive(Default)]
 struct VkMemoryBarrier {
     s_type: i32,
     p_next: *const c_void,
@@ -897,6 +927,8 @@ pub struct VulkanNv12Context {
     queue_family: u32,
     mem_props: VkPhysicalDeviceMemoryProperties,
     pub device_uuid: [u8; 16],
+    bgra_modifiers: Vec<u64>,
+    rgba_modifiers: Vec<u64>,
     sampler: VkSampler,
     set_layout: VkDescriptorSetLayout,
     pipeline_layout: VkPipelineLayout,
@@ -1070,12 +1102,50 @@ impl VulkanNv12Context {
                 p_queue_priorities: &prio,
                 ..Default::default()
             };
-            let dev_exts = [
-                c"VK_KHR_external_memory".as_ptr(),
-                c"VK_KHR_external_memory_fd".as_ptr(),
-                c"VK_EXT_external_memory_dma_buf".as_ptr(),
-                c"VK_EXT_image_drm_format_modifier".as_ptr(),
-            ];
+            let enumerate_ext: unsafe extern "C" fn(VkPhysicalDevice, *const c_char,
+                *mut u32, *mut VkExtensionProperties) -> i32 =
+                iproc!(c"vkEnumerateDeviceExtensionProperties");
+            let mut ext_count = 0;
+            if enumerate_ext(phys, std::ptr::null(), &mut ext_count, std::ptr::null_mut()) != VK_SUCCESS {
+                destroy_instance(instance, std::ptr::null());
+                bail!("cannot query Vulkan device extensions");
+            }
+            let mut extensions: Vec<VkExtensionProperties> = (0..ext_count).map(|_| VkExtensionProperties {
+                name: [0; 256], spec_version: 0,
+            }).collect();
+            if enumerate_ext(phys, std::ptr::null(), &mut ext_count, extensions.as_mut_ptr()) != VK_SUCCESS {
+                destroy_instance(instance, std::ptr::null());
+                bail!("cannot enumerate Vulkan device extensions");
+            }
+            let dma_exts = [c"VK_EXT_external_memory_dma_buf", c"VK_EXT_image_drm_format_modifier",
+                c"VK_EXT_queue_family_foreign"];
+            let supports_dma = dma_exts.iter().all(|name| extensions.iter().any(|e|
+                CStr::from_ptr(e.name.as_ptr()) == *name));
+            let mut dev_exts = vec![c"VK_KHR_external_memory".as_ptr(), c"VK_KHR_external_memory_fd".as_ptr()];
+            if supports_dma { dev_exts.extend(dma_exts.iter().map(|e| e.as_ptr())); }
+            let get_format_properties: unsafe extern "C" fn(VkPhysicalDevice, u32, *mut VkFormatProperties2) =
+                iproc!(c"vkGetPhysicalDeviceFormatProperties2");
+            let modifiers = |format| {
+                if !supports_dma { return Vec::new(); }
+                let mut list = VkDrmModifierList { s_type: 1000158000, ..Default::default() };
+                let mut props = VkFormatProperties2 { s_type: 1000059002,
+                    p_next: (&mut list as *mut VkDrmModifierList).cast(), ..Default::default() };
+                get_format_properties(phys, format, &mut props);
+                if list.count == 0 || list.count > 4096 { return Vec::new(); }
+                let mut items = vec![VkDrmModifierProperties::default(); list.count as usize];
+                list.properties = items.as_mut_ptr();
+                get_format_properties(phys, format, &mut props);
+                items.truncate(list.count as usize);
+                // The importer handles packed single-plane RGB only. Sampling and
+                // linear-filter support are required by the compute shader.
+                let mut result: Vec<u64> = items.into_iter().filter(|m|
+                    m.plane_count == 1 && m.features & 0x1001 == 0x1001)
+                    .map(|m| m.modifier).collect();
+                result.truncate(32);
+                result
+            };
+            let bgra_modifiers = modifiers(VK_FORMAT_B8G8R8A8_UNORM);
+            let rgba_modifiers = modifiers(VK_FORMAT_R8G8B8A8_UNORM);
             let dci = VkDeviceCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                 queue_create_info_count: 1,
@@ -1296,6 +1366,8 @@ impl VulkanNv12Context {
                 queue_family,
                 mem_props,
                 device_uuid: id_props.device_uuid,
+                bgra_modifiers,
+                rgba_modifiers,
                 sampler,
                 set_layout,
                 pipeline_layout,
@@ -1303,6 +1375,10 @@ impl VulkanNv12Context {
                 pipeline,
             })
         }
+    }
+
+    pub fn dma_modifiers(&self) -> (&[u64], &[u64]) {
+        (&self.bgra_modifiers, &self.rgba_modifiers)
     }
 
     fn find_memory_type(&self, type_bits: u32, required: u32) -> Option<u32> {
@@ -1355,6 +1431,7 @@ pub struct VulkanNv12Stream {
     cmd_pool: VkCommandPool,
     cmd_buf: VkCommandBuffer,
     fence: VkFence,
+    output_external: std::cell::Cell<bool>,
     slots: Vec<ImportedImage>,
     shm_staging: Option<(VkBuffer, VkDeviceMemory, *mut u8, u64, u32, u32, u32)>,
 }
@@ -1531,6 +1608,7 @@ impl VulkanNv12Stream {
                     cmd_pool,
                     cmd_buf,
                     fence,
+                    output_external: std::cell::Cell::new(false),
                     slots: Vec::new(),
                     shm_staging: None,
                 },
@@ -1545,6 +1623,7 @@ impl VulkanNv12Stream {
         src_w: u32,
         src_h: u32,
         stride: u32,
+        offset: u32,
         modifier: u64,
         vk_format: u32,
     ) -> Result<usize> {
@@ -1554,7 +1633,7 @@ impl VulkanNv12Stream {
                 bail!("fcntl(F_DUPFD_CLOEXEC) on dmabuf failed");
             }
             let layout = VkSubresourceLayout {
-                offset: 0,
+                offset: u64::from(offset),
                 size: 0,
                 row_pitch: u64::from(stride),
                 array_pitch: 0,
@@ -1622,6 +1701,14 @@ impl VulkanNv12Stream {
                 bail!("no compatible memory type for imported DMA-BUF");
             }
             let mt = comb.trailing_zeros();
+            // Linux DMA-BUFs expose allocation size through SEEK_END.
+            let allocation = libc::lseek(dup_fd, 0, libc::SEEK_END);
+            if allocation < 0 || (allocation as u64) < req.size {
+                (self.ctx.fns.destroy_image)(self.ctx.device, image, std::ptr::null());
+                libc::close(dup_fd);
+                bail!("invalid DMA-BUF allocation size");
+            }
+            let _ = libc::lseek(dup_fd, 0, libc::SEEK_SET);
 
             let import_fd = VkImportMemoryFdInfoKHR {
                 s_type: VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
@@ -1638,7 +1725,7 @@ impl VulkanNv12Stream {
             let mai = VkMemoryAllocateInfo {
                 s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
                 p_next: (&ded as *const VkMemoryDedicatedAllocateInfo).cast(),
-                allocation_size: req.size,
+                allocation_size: allocation as u64,
                 memory_type_index: mt,
             };
             let mut memory: VkDeviceMemory = 0;
@@ -1684,7 +1771,7 @@ impl VulkanNv12Stream {
                 memory,
                 view,
                 desc_set,
-                layout: VK_IMAGE_LAYOUT_UNDEFINED,
+                layout: VK_IMAGE_LAYOUT_GENERAL,
             });
             Ok(self.slots.len() - 1)
         }
@@ -1911,7 +1998,7 @@ impl VulkanNv12Stream {
         let image = slot.image;
         let desc_set = slot.desc_set;
         let old_layout = slot.layout;
-        slot.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        slot.layout = VK_IMAGE_LAYOUT_GENERAL;
 
         self.dispatch_convert(
             image,
@@ -1991,6 +2078,20 @@ impl VulkanNv12Stream {
                 bail!("vkBeginCommandBuffer failed: {rc}");
             }
 
+            if self.output_external.get() {
+                // NVENC completed synchronously before this submission. Acquire
+                // the exported CUDA/Vulkan buffer before overwriting its contents.
+                let acquire = VkBufferMemoryBarrier {
+                    s_type: 44, dst_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+                    src_queue_family_index: VK_QUEUE_FAMILY_EXTERNAL,
+                    dst_queue_family_index: self.ctx.queue_family,
+                    buffer: self.dst_buffer, size: VK_WHOLE_SIZE, ..Default::default()
+                };
+                (self.ctx.fns.cmd_pipeline_barrier)(self.cmd_buf,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                    0, std::ptr::null(), 1, (&acquire as *const VkBufferMemoryBarrier).cast(),
+                    0, std::ptr::null());
+            }
             if let Some((buf, w, h, stride)) = shm_upload {
                 let to_dst = VkImageMemoryBarrier {
                     s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -2078,8 +2179,8 @@ impl VulkanNv12Stream {
                     dst_access_mask: VK_ACCESS_SHADER_READ_BIT,
                     old_layout,
                     new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                    dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                    src_queue_family_index: VK_QUEUE_FAMILY_FOREIGN,
+                    dst_queue_family_index: self.ctx.queue_family,
                     image,
                     subresource_range: VkImageSubresourceRange {
                         aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
@@ -2130,24 +2231,35 @@ impl VulkanNv12Stream {
                 1,
             );
 
-            let mem_barrier = VkMemoryBarrier {
-                s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
-                dst_access_mask: VK_ACCESS_MEMORY_READ_BIT,
-                ..Default::default()
+            // Return the captured image to the foreign producer and the NV12
+            // output to CUDA; the caller waits for this fence before returning
+            // the PipeWire buffer or invoking NVENC.
+            if shm_upload.is_none() {
+                let release = VkImageMemoryBarrier {
+                    s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                    src_access_mask: VK_ACCESS_SHADER_READ_BIT,
+                    old_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    new_layout: VK_IMAGE_LAYOUT_GENERAL,
+                    src_queue_family_index: self.ctx.queue_family,
+                    dst_queue_family_index: VK_QUEUE_FAMILY_FOREIGN,
+                    image, subresource_range: VkImageSubresourceRange {
+                        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT, base_mip_level: 0,
+                        level_count: 1, base_array_layer: 0, layer_count: 1,
+                    }, ..Default::default()
+                };
+                (self.ctx.fns.cmd_pipeline_barrier)(self.cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, std::ptr::null(),
+                    0, std::ptr::null(), 1, &release);
+            }
+            let release = VkBufferMemoryBarrier {
+                s_type: 44, src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+                src_queue_family_index: self.ctx.queue_family,
+                dst_queue_family_index: VK_QUEUE_FAMILY_EXTERNAL,
+                buffer: self.dst_buffer, size: VK_WHOLE_SIZE, ..Default::default()
             };
-            (self.ctx.fns.cmd_pipeline_barrier)(
-                self.cmd_buf,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                0,
-                1,
-                &mem_barrier,
-                0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-            );
+            (self.ctx.fns.cmd_pipeline_barrier)(self.cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, std::ptr::null(),
+                1, (&release as *const VkBufferMemoryBarrier).cast(), 0, std::ptr::null());
 
             let rc = (self.ctx.fns.end_command_buffer)(self.cmd_buf);
             if rc != VK_SUCCESS {
@@ -2171,6 +2283,7 @@ impl VulkanNv12Stream {
             if rc != VK_SUCCESS {
                 bail!("vkWaitForFences failed: {rc}");
             }
+            self.output_external.set(true);
             Ok(())
         }
     }
@@ -2178,17 +2291,18 @@ impl VulkanNv12Stream {
     pub fn clear_slots(&mut self) {
         unsafe {
             if !self.slots.is_empty() {
+                let _queue = self.ctx.queue.lock().unwrap();
                 let _ = (self.ctx.fns.device_wait_idle)(self.ctx.device);
             }
             for slot in self.slots.drain(..) {
                 (self.ctx.fns.destroy_image_view)(self.ctx.device, slot.view, std::ptr::null());
-                (self.ctx.fns.free_memory)(self.ctx.device, slot.memory, std::ptr::null());
                 (self.ctx.fns.destroy_image)(self.ctx.device, slot.image, std::ptr::null());
+                (self.ctx.fns.free_memory)(self.ctx.device, slot.memory, std::ptr::null());
             }
             if let Some((buf, mem, _, _, _, _, _)) = self.shm_staging.take() {
                 (self.ctx.fns.unmap_memory)(self.ctx.device, mem);
-                (self.ctx.fns.free_memory)(self.ctx.device, mem, std::ptr::null());
                 (self.ctx.fns.destroy_buffer)(self.ctx.device, buf, std::ptr::null());
+                (self.ctx.fns.free_memory)(self.ctx.device, mem, std::ptr::null());
             }
         }
     }
@@ -2198,12 +2312,13 @@ impl Drop for VulkanNv12Stream {
     fn drop(&mut self) {
         self.clear_slots();
         unsafe {
+            let _queue = self.ctx.queue.lock().unwrap();
             let _ = (self.ctx.fns.device_wait_idle)(self.ctx.device);
             (self.ctx.fns.destroy_fence)(self.ctx.device, self.fence, std::ptr::null());
             (self.ctx.fns.destroy_command_pool)(self.ctx.device, self.cmd_pool, std::ptr::null());
             (self.ctx.fns.destroy_descriptor_pool)(self.ctx.device, self.desc_pool, std::ptr::null());
-            (self.ctx.fns.free_memory)(self.ctx.device, self.dst_memory, std::ptr::null());
             (self.ctx.fns.destroy_buffer)(self.ctx.device, self.dst_buffer, std::ptr::null());
+            (self.ctx.fns.free_memory)(self.ctx.device, self.dst_memory, std::ptr::null());
         }
     }
 }

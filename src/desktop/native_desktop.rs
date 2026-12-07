@@ -2,7 +2,8 @@
 //! A dedicated blocking worker owns every FFI object. No raw frames cross a
 //! Tokio channel, no encoder child process or Annex-B splitting is needed.
 use std::ffi::c_void;
-use std::os::fd::IntoRawFd;
+use std::os::fd::{IntoRawFd, BorrowedFd};
+use std::collections::HashMap;
 use std::sync::{Arc, atomic::{AtomicBool, AtomicU8, Ordering}};
 use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
@@ -18,10 +19,11 @@ use super::{capture::package_desktop_au, desktop_adaptation::{DesktopAbr, Damage
 #[repr(C)]
 struct PwFrame {
     pixels: *const u8, len: usize, width: u32, height: u32,
-    stride: u32, fourcc: u32, damage: i32,
+    stride: u32, fourcc: u32, modifier: u64, offset: u32, fd: i32, damage: i32,
 }
 unsafe extern "C" {
-    fn pico_pw_open(fd: i32, node: u32, fps: u32) -> *mut c_void;
+    fn pico_pw_open(fd: i32, node: u32, fps: u32,
+        bgra: *const u64, bgra_count: usize, rgba: *const u64, rgba_count: usize) -> *mut c_void;
     fn pico_pw_next(p: *mut c_void, timeout: i32, frame: *mut PwFrame) -> i32;
     fn pico_pw_release(p: *mut c_void);
     fn pico_pw_close(p: *mut c_void);
@@ -39,7 +41,7 @@ impl Drop for Encoder { fn drop(&mut self) { unsafe { pico_nvenc_close(self.0) }
 struct Worker {
     pw: PipeWireSource, cfg: VideoEncoderConfig, sender: PeerSender,
     channel: Arc<AtomicU8>, package: VideoPacketFormat, stop: watch::Receiver<bool>,
-    force: Arc<AtomicBool>, frame_index: u32,
+    force: Arc<AtomicBool>, frame_index: u32, dma: bool,
 }
 impl Worker {
     fn run(&mut self) -> Result<()> {
@@ -53,7 +55,9 @@ impl Worker {
             self.cfg.fps, codec, abr.current) });
         if enc.0.is_null() { std::mem::forget(enc); bail!("native NVENC initialization failed"); }
         let fd = self.pw.pw_fd.take().map_or(-1, IntoRawFd::into_raw_fd);
-        let cap = Capture(unsafe { pico_pw_open(fd, self.pw.node_id, self.cfg.fps) });
+        let (bgra, rgba) = if self.dma { ctx.dma_modifiers() } else { (&[][..], &[][..]) };
+        let cap = Capture(unsafe { pico_pw_open(fd, self.pw.node_id, self.cfg.fps,
+            bgra.as_ptr(), bgra.len(), rgba.as_ptr(), rgba.len()) });
         if cap.0.is_null() { bail!("native PipeWire connection failed"); }
         let started = Instant::now();
         let mut last_encode = started - Duration::from_secs(2);
@@ -65,6 +69,7 @@ impl Worker {
         let mut need_idr = true;
         let mut last_channel = 0;
         let mut format = None;
+        let mut imported = HashMap::new();
         let mut skipped: u64 = 0;
         let mut sent: u64 = 0;
         let mut report_at = started;
@@ -72,19 +77,46 @@ impl Worker {
         let abr_enabled = std::env::var_os("PICO_DESKTOP_ABR").is_none_or(|v| v != "0");
         while !*self.stop.borrow() && self.stop.has_changed().is_ok() {
             let mut frame = PwFrame { pixels: std::ptr::null(), len: 0, width: 0,
-                height: 0, stride: 0, fourcc: 0, damage: -1 };
+                height: 0, stride: 0, fourcc: 0, modifier: 0, offset: 0, fd: -1, damage: -1 };
             let rc = unsafe { pico_pw_next(cap.0, 10, &mut frame) };
             if rc < 0 { bail!("native PipeWire stopped or negotiated unsupported buffer"); }
             if rc == 1 {
-                let shape = (frame.width, frame.height, frame.stride, frame.fourcc);
+                let shape = (frame.width, frame.height, frame.stride, frame.fourcc, frame.modifier, frame.fd >= 0);
                 if format.is_some_and(|f| f != shape) { bail!("native capture format changed"); }
+                if format.is_none() {
+                    info!(path = if frame.fd >= 0 { "DMA-BUF" } else { "SHM" }, modifier = frame.modifier,
+                        width = frame.width, height = frame.height, "native desktop input negotiated");
+                }
                 format = Some(shape);
                 let changed = damage.changed(frame.damage);
                 if !cached || !damage_enabled || changed {
                     let (fmt, swap) = drm_fourcc_to_vk(frame.fourcc).ok_or_else(|| anyhow::anyhow!("unsupported RGB format"))?;
-                    if frame.pixels.is_null() { bail!("null PipeWire buffer"); }
-                    let pixels = unsafe { std::slice::from_raw_parts(frame.pixels, frame.len) };
-                    vk.convert_shm(pixels, frame.width, frame.height, frame.stride, fmt, 0, false, swap)?;
+                    if frame.fd >= 0 {
+                        // Without SyncTimeline negotiation this is implicit DMA-BUF
+                        // fencing. Hold the PipeWire buffer until Vulkan has finished.
+                        let mut pollfd = libc::pollfd { fd: frame.fd, events: libc::POLLIN, revents: 0 };
+                        if unsafe { libc::poll(&mut pollfd, 1, 20) } != 1 ||
+                            pollfd.revents & libc::POLLIN == 0 ||
+                            pollfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                            bail!("DMA-BUF acquire fence not ready");
+                        }
+                        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                        if unsafe { libc::fstat(frame.fd, &mut st) } != 0 { bail!("DMA-BUF fstat failed"); }
+                        let key = (st.st_dev, st.st_ino, frame.offset);
+                        let slot = if let Some(&slot) = imported.get(&key) { slot } else {
+                            if imported.len() >= 8 { bail!("PipeWire DMA-BUF pool changed"); }
+                            let fd = unsafe { BorrowedFd::borrow_raw(frame.fd) };
+                            let slot = vk.add_dmabuf_slot(fd, frame.width, frame.height,
+                                frame.stride, frame.offset, frame.modifier, fmt)?;
+                            imported.insert(key, slot);
+                            slot
+                        };
+                        vk.convert_dmabuf(slot, 0, false, swap)?;
+                    } else {
+                        if frame.pixels.is_null() { bail!("null PipeWire buffer"); }
+                        let pixels = unsafe { std::slice::from_raw_parts(frame.pixels, frame.len) };
+                        vk.convert_shm(pixels, frame.width, frame.height, frame.stride, fmt, 0, false, swap)?;
+                    }
                     cached = true;
                     dirty = true;
                 } else { skipped += 1; }
@@ -147,10 +179,10 @@ impl Worker {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run(pw: PipeWireSource, cfg: VideoEncoderConfig, sender: PeerSender,
     channel: Arc<AtomicU8>, package: VideoPacketFormat, stop: &mut watch::Receiver<bool>,
-    keyframe: &mut mpsc::Receiver<()>, index: u32) -> u32 {
+    keyframe: &mut mpsc::Receiver<()>, index: u32, dma: bool) -> u32 {
     let force = Arc::new(AtomicBool::new(true));
     let mut worker = Worker { pw, cfg, sender, channel, package, stop: stop.clone(),
-        force: force.clone(), frame_index: index };
+        force: force.clone(), frame_index: index, dma };
     let mut join = tokio::task::spawn_blocking(move || {
         let res = worker.run();
         (worker.frame_index, res)

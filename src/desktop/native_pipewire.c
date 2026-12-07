@@ -1,6 +1,5 @@
-/* Native PipeWire consumer. Only mapped packed RGB is negotiated here:
- * modifier-aware DMA-BUF import requires explicit producer/GPU synchronization.
- * All PipeWire functions execute on one dedicated, non-RT worker.
+/* Native PipeWire consumer. Prefer negotiated single-plane DMA-BUFs, with
+ * mapped packed RGB as fallback. All PipeWire calls run on one non-RT worker.
  */
 #include <pipewire/pipewire.h>
 #include <spa/param/video/format-utils.h>
@@ -13,11 +12,16 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <limits.h>
+#include <spa/pod/iter.h>
 
 struct pico_pw_frame {
     const uint8_t *pixels;
     size_t len;
     uint32_t width, height, stride, fourcc;
+    uint64_t modifier;
+    uint32_t offset;
+    int fd;
     int damage; /* -1 unknown, 0 unchanged, 1 changed */
 };
 struct capture {
@@ -28,7 +32,7 @@ struct capture {
     struct spa_hook listener;
     struct spa_video_info_raw fmt;
     struct pw_buffer *held;
-    int failed, entered, ready;
+    int failed, entered, ready, dma;
 };
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
 static void init_pw(void) { pw_init(NULL, NULL); }
@@ -40,17 +44,27 @@ static void state(void *arg, enum pw_stream_state old, enum pw_stream_state now,
 static void format(void *arg, uint32_t id, const struct spa_pod *param) {
     struct capture *c = arg;
     if (id != SPA_PARAM_Format || !param) return;
+    const struct spa_pod_prop *mod = spa_pod_find_prop(param, NULL, SPA_FORMAT_VIDEO_modifier);
+    if (mod && (mod->flags & SPA_POD_PROP_FLAG_DONT_FIXATE)) return;
+    int dma = mod != NULL;
     struct spa_video_info_raw f = {0};
     if (spa_format_video_raw_parse(param, &f) < 0 || !f.size.width || !f.size.height ||
         f.size.width > 8192 || f.size.height > 8192) { c->failed = 1; return; }
     if (c->ready && (c->fmt.size.width != f.size.width || c->fmt.size.height != f.size.height ||
-        c->fmt.format != f.format)) { c->failed = 1; return; }
+        c->fmt.format != f.format || c->dma != dma ||
+        (dma && c->fmt.modifier != f.modifier))) { c->failed = 1; return; }
     c->fmt = f;
+    c->dma = dma;
     c->ready = 1;
     uint8_t storage[1024];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(storage, sizeof(storage));
     const struct spa_pod *params[2];
-    params[0] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
+    if (dma) {
+        params[0] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
+            SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(2, 2, 4),
+            SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
+            SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(1 << SPA_DATA_DmaBuf));
+    } else params[0] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
         SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(2, 2, 4),
         SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
         SPA_PARAM_BUFFERS_size, SPA_POD_Int(f.size.width * f.size.height * 4),
@@ -78,7 +92,29 @@ void pico_pw_close(void *ptr) {
     if (c->loop) pw_main_loop_destroy(c->loop);
     free(c);
 }
-void *pico_pw_open(int fd, uint32_t node, uint32_t fps) {
+static const struct spa_pod *dma_format(struct spa_pod_builder *b, uint32_t fmt,
+        const uint64_t *mods, size_t count, uint32_t fps) {
+    struct spa_pod_frame object, choice;
+    spa_pod_builder_push_object(b, &object, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
+    spa_pod_builder_add(b, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+        SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+        SPA_FORMAT_VIDEO_format, SPA_POD_Id(fmt), 0);
+    spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_modifier,
+        SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE);
+    spa_pod_builder_push_choice(b, &choice, SPA_CHOICE_Enum, 0);
+    spa_pod_builder_long(b, (int64_t)mods[0]);
+    for (size_t i = 0; i < count; i++) spa_pod_builder_long(b, (int64_t)mods[i]);
+    spa_pod_builder_pop(b, &choice);
+    spa_pod_builder_add(b, SPA_FORMAT_VIDEO_size,
+        SPA_POD_CHOICE_RANGE_Rectangle(&SPA_RECTANGLE(1920,1080), &SPA_RECTANGLE(1,1), &SPA_RECTANGLE(8192,8192)),
+        SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&SPA_FRACTION(0,1),
+        &SPA_FRACTION(0,1), &SPA_FRACTION(fps,1)),
+        SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_Fraction(&SPA_FRACTION(fps,1)), 0);
+    return spa_pod_builder_pop(b, &object);
+}
+
+void *pico_pw_open(int fd, uint32_t node, uint32_t fps,
+        const uint64_t *bgra, size_t bgra_count, const uint64_t *rgba, size_t rgba_count) {
     pthread_once(&init_once, init_pw);
     struct capture *c = calloc(1, sizeof(*c));
     if (!c) { if (fd >= 0) close(fd); return NULL; }
@@ -97,9 +133,19 @@ void *pico_pw_open(int fd, uint32_t node, uint32_t fps) {
         "node.dont-reconnect", "true", NULL));
     if (!c->stream) goto fail;
     pw_stream_add_listener(c->stream, &c->listener, &events, c);
-    uint8_t storage[1024];
+    uint8_t storage[8192];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(storage, sizeof(storage));
-    const struct spa_pod *param = spa_pod_builder_add_object(&b,
+    const struct spa_pod *params[5];
+    uint32_t count = 0;
+    if (bgra_count) {
+        params[count++] = dma_format(&b, SPA_VIDEO_FORMAT_BGRx, bgra, bgra_count, fps);
+        params[count++] = dma_format(&b, SPA_VIDEO_FORMAT_BGRA, bgra, bgra_count, fps);
+    }
+    if (rgba_count) {
+        params[count++] = dma_format(&b, SPA_VIDEO_FORMAT_RGBx, rgba, rgba_count, fps);
+        params[count++] = dma_format(&b, SPA_VIDEO_FORMAT_RGBA, rgba, rgba_count, fps);
+    }
+    params[count++] = spa_pod_builder_add_object(&b,
         SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
         SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
         SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
@@ -111,7 +157,7 @@ void *pico_pw_open(int fd, uint32_t node, uint32_t fps) {
             &SPA_FRACTION(0,1), &SPA_FRACTION(fps,1)),
         SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_Fraction(&SPA_FRACTION(fps,1)));
     if (pw_stream_connect(c->stream, PW_DIRECTION_INPUT, node,
-        PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, &param, 1) < 0) goto fail;
+        PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, params, count) < 0) goto fail;
     return c;
 fail:
     if (fd >= 0) close(fd);
@@ -138,7 +184,7 @@ int pico_pw_next(void *ptr, int timeout, struct pico_pw_frame *out) {
     if (!c->ready) return 0;
     int dirty = 0;
     struct pw_buffer *b;
-    while ((b = pw_stream_dequeue_buffer(c->stream))) {
+    for (int i = 0; i < 8 && (b = pw_stream_dequeue_buffer(c->stream)); ++i) {
         int d = damage(b->buffer);
         if (d != 0) dirty = d == 1 || dirty == 1 ? 1 : -1;
         if (c->held) pw_stream_queue_buffer(c->stream, c->held);
@@ -148,12 +194,24 @@ int pico_pw_next(void *ptr, int timeout, struct pico_pw_frame *out) {
     struct spa_buffer *buf = c->held->buffer;
     if (buf->n_datas != 1) return -1;
     struct spa_data *d = &buf->datas[0];
-    if (!d->data || !d->chunk || d->chunk->stride <= 0) return -1;
+    if (!d->chunk || d->chunk->stride <= 0) return -1;
     uint32_t w = c->fmt.size.width, h = c->fmt.size.height;
     uint32_t stride = d->chunk->stride, off = d->chunk->offset;
     size_t len = (size_t)stride * h;
-    if (stride < w * 4 || stride % 4 || off > d->maxsize ||
-        len > d->maxsize - off || len > d->chunk->size) return -1;
+    if (stride < w * 4 || stride % 4) return -1;
+    int fd = -1;
+    const uint8_t *pixels = NULL;
+    if (c->dma) {
+        if (d->type != SPA_DATA_DmaBuf || d->fd < 0 || d->fd > INT_MAX ||
+            d->mapoffset > UINT32_MAX - off) return -1;
+        fd = (int)d->fd;
+        off += d->mapoffset;
+    } else {
+        if ((d->type != SPA_DATA_MemFd && d->type != SPA_DATA_MemPtr) ||
+            !d->data || off > d->maxsize || len > d->maxsize - off ||
+            len > d->chunk->size) return -1;
+        pixels = (const uint8_t*)d->data + off;
+    }
     uint32_t fourcc;
     switch (c->fmt.format) {
         case SPA_VIDEO_FORMAT_BGRx: fourcc = 0x34325258; break; /* XR24 */
@@ -162,6 +220,7 @@ int pico_pw_next(void *ptr, int timeout, struct pico_pw_frame *out) {
         case SPA_VIDEO_FORMAT_RGBA: fourcc = 0x34324241; break; /* AB24 */
         default: return -1;
     }
-    *out = (struct pico_pw_frame){(const uint8_t*)d->data + off, len, w, h, stride, fourcc, dirty};
+    *out = (struct pico_pw_frame){pixels, len, w, h, stride, fourcc,
+        c->fmt.modifier, off, fd, dirty};
     return 1;
 }
