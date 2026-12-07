@@ -207,6 +207,19 @@ struct Touchscreen {
 }
 
 impl Touchscreen {
+    /// The kernel's name for the device (`inputNN`), from `UI_GET_SYSNAME`.
+    fn sysname(&self) -> Option<String> {
+        let mut buf = [0u8; 64];
+        // _IOC(_IOC_READ, 'U', 44, 64)
+        let req: libc::c_ulong = (2 << 30) | (64 << 16) | (0x55 << 8) | 44;
+        // SAFETY: the kernel writes at most 64 bytes into `buf`.
+        if unsafe { libc::ioctl(self.file.as_raw_fd(), req, buf.as_mut_ptr()) } < 0 {
+            return None;
+        }
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8(buf[..len].to_vec()).ok()
+    }
+
     fn open() -> std::io::Result<Self> {
         let file = OpenOptions::new().write(true).open("/dev/uinput")?;
         let fd = file.as_raw_fd();
@@ -309,6 +322,44 @@ impl Touchscreen {
             warn!("touch report failed: {e}");
         }
     }
+}
+
+/// Bind the virtual touchscreen `inputNN` to `output` in KWin (`InputDevice.outputName`).
+fn bind_touchscreen_to_output(sysname: &str, output: &str) {
+    for _ in 0..30 {
+        let event = std::fs::read_dir(format!("/sys/devices/virtual/input/{sysname}"))
+            .ok()
+            .and_then(|dir| {
+                dir.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .find(|n| n.starts_with("event"))
+            });
+        if let Some(event) = event {
+            let ok = std::process::Command::new("busctl")
+                .args([
+                    "--user",
+                    "set-property",
+                    "org.kde.KWin",
+                    &format!("/org/kde/KWin/InputDevice/{event}"),
+                    "org.kde.KWin.InputDevice",
+                    "outputName",
+                    "s",
+                    output,
+                ])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                info!(device = %event, output, "virtual touchscreen bound to its output");
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    warn!(
+        sysname,
+        output, "could not bind the virtual touchscreen to its output (KWin DBus)"
+    );
 }
 
 fn panel_position(transform: &str, x: f32, y: f32) -> Option<(f32, f32)> {
@@ -592,6 +643,11 @@ pub struct VirtualInputDevice {
     click_release: Option<(u16, Instant)>,
     /// A / X held per hand (bit 0 left, bit 1 right): the right mouse button.
     ax_held: u8,
+    /// Touch input mode (KDE): presses become touches, on one virtual touchscreen per output
+    /// (KWin maps a touchscreen to a single output), keyed by output name with the output's
+    /// transform. The ray's hover does not move the mouse then (the headset draws its own).
+    /// `None` when off.
+    kde_touch: Option<HashMap<String, (Touchscreen, String)>>,
     long_press_min: Duration,
     /// Coalesce all events of one input report into a single uinput write.
     /// A click otherwise costs one write for the button, one per axis and one
@@ -652,6 +708,7 @@ impl VirtualInputDevice {
             press: None,
             click_release: None,
             ax_held: 0,
+            kde_touch: None,
             long_press_min: parse_long_press_ms(
                 std::env::var("PICO_LONG_PRESS_MS").ok().as_deref(),
                 LONG_PRESS_MIN,
@@ -685,9 +742,76 @@ impl VirtualInputDevice {
             fill_missing_display_rects(&mut self.rects, displays);
         }
         self.bounds = LayoutBounds::from_rects(&self.rects);
+        self.refresh_touchscreens();
+    }
+
+    /// Turn touch input mode on or off (uinput backends, i.e. KDE; niri uses
+    /// `PICO_TOUCH_OUTPUT`).
+    pub fn set_touch_mode(&mut self, on: bool) {
+        if self.pointer.native() || on == self.kde_touch.is_some() {
+            return;
+        }
+        if on {
+            self.kde_touch = Some(HashMap::new());
+            self.refresh_touchscreens();
+            info!("desktop touch input on");
+        } else {
+            for (touch, _) in self
+                .kde_touch
+                .take()
+                .into_iter()
+                .flat_map(|m| m.into_values())
+            {
+                let mut touch = touch;
+                touch.report(3, None);
+            }
+            info!("desktop touch input off");
+        }
+    }
+
+    /// One touchscreen per output of the current layout, bound to it in KWin.
+    fn refresh_touchscreens(&mut self) {
+        let Some(screens) = self.kde_touch.as_mut() else {
+            return;
+        };
+        let wanted: std::collections::HashSet<String> = self.outputs.values().cloned().collect();
+        screens.retain(|name, _| wanted.contains(name));
+        let backend = super::backend::primary();
+        for name in wanted {
+            let transform = backend
+                .output_transform(&name)
+                .unwrap_or_else(|| "Normal".into());
+            if let Some(entry) = screens.get_mut(&name) {
+                entry.1 = transform;
+                continue;
+            }
+            match Touchscreen::open() {
+                Ok(touch) => {
+                    if let Some(sys) = touch.sysname() {
+                        let output = name.clone();
+                        std::thread::spawn(move || bind_touchscreen_to_output(&sys, &output));
+                    }
+                    screens.insert(name, (touch, transform));
+                }
+                Err(e) => warn!(output = %name, "virtual touchscreen unavailable: {e}"),
+            }
+        }
     }
 
     fn native_touch(&mut self, id: &str, action: i32, x: f32, y: f32) -> bool {
+        if let Some(screens) = self.kde_touch.as_mut() {
+            // A pointer press while A / X is held is the headset's select for that button.
+            if action == 0 && self.ax_held != 0 {
+                return true;
+            }
+            let Some((touch, transform)) = self.outputs.get(id).and_then(|o| screens.get_mut(o))
+            else {
+                return false;
+            };
+            // KWin maps touch positions on the panel's native orientation.
+            touch.report(action, panel_position(transform, x, y));
+            return true;
+        }
         let Some((output, transform)) = &self.touch_target else {
             return false;
         };
@@ -870,6 +994,9 @@ impl VirtualInputDevice {
         self.click_release = None;
         self.ax_held = 0;
         if let Some(touch) = &mut self.touch {
+            touch.report(3, None);
+        }
+        for (touch, _) in self.kde_touch.iter_mut().flat_map(|m| m.values_mut()) {
             touch.report(3, None);
         }
         for code in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
@@ -1081,9 +1208,9 @@ impl VirtualInputDevice {
                         ev.normalized_y,
                         Instant::now(),
                     ));
-                    self.last_hover_aimed = self.passive_hover;
+                    self.last_hover_aimed = self.passive_hover && self.kde_touch.is_none();
                 }
-                if !self.passive_hover {
+                if !self.passive_hover || self.kde_touch.is_some() {
                     return;
                 }
             }
@@ -1782,6 +1909,7 @@ fn input_device_wheel_keycode_101_does_not_click_left_button() {
         press: None,
         click_release: None,
         ax_held: 0,
+        kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
         pending: Vec::new(),
     };
@@ -1841,6 +1969,7 @@ fn emulate_events(events: &[InputDeviceEvent]) -> Vec<Vec<(u16, u16, i32)>> {
         press: None,
         click_release: None,
         ax_held: 0,
+        kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
         pending: Vec::new(),
     };
@@ -2038,6 +2167,7 @@ fn emulate_frames(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, u16, i32
         press: None,
         click_release: None,
         ax_held: 0,
+        kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
         pending: Vec::new(),
     };
@@ -2182,6 +2312,7 @@ fn kde_uinput_path_carries_pointer_and_keyboard_together() {
         press: None,
         click_release: None,
         ax_held: 0,
+        kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
         pending: Vec::new(),
     };
@@ -2341,6 +2472,7 @@ fn kde_virtual_display_and_unmapped_uinput_aim_succeed() {
         press: None,
         click_release: None,
         ax_held: 0,
+        kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
         pending: Vec::new(),
     };
@@ -2412,4 +2544,13 @@ fn stick_scrolls_whole_wheel_notches_starting_at_once() {
     assert_eq!(JoystickScroller::take_notches(&mut acc, -10.0, 0.016), -1.0);
     assert_eq!(JoystickScroller::take_notches(&mut acc, 0.0, 0.016), 0.0);
     assert_eq!(acc, 0.0);
+}
+
+#[cfg(test)]
+#[test]
+fn kscreen_rotation_names_match_kwin_transforms() {
+    // A portrait monitor turned left: a tap at the top-left of what the headset shows lands at
+    // the panel's bottom-left before KWin's 90 degree transform.
+    assert_eq!(panel_position("90", 0.0, 0.0), Some((0.0, 1.0)));
+    assert_eq!(panel_position("Normal", 0.25, 0.75), Some((0.25, 0.75)));
 }

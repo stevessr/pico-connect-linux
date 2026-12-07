@@ -146,6 +146,13 @@ impl Gui {
         self.apply_edge_capture();
     }
 
+    pub fn push_touch_input(&self) {
+        if let Some(h) = &self.core.handle {
+            h.set_live_config(&self.cfg);
+        }
+        self.send(TrackingControlCmd::SetTouchInput(self.cfg.desktop_touch));
+    }
+
     pub fn push_sync_layout_to_os(&self) {
         self.send(TrackingControlCmd::SetSyncLayoutToOs(
             self.cfg.sync_layout_to_os,

@@ -16,6 +16,19 @@
 
 When keyboard & mouse sharing (PCH) ends, any keys or buttons still held on the headset are released.
 
+## Touch input (KDE)
+
+*Touch input* on the GUI's *Desktop* page (`--touch-input`) turns trigger / pinch presses into touches:
+dragging scrolls web pages and lists with momentum, and a long press opens the application's own menu.
+The ray's hover no longer moves the mouse, because the headset draws its own cursor. A / X (right
+button) and the thumbstick (wheel) still use the mouse, moved to where the ray points first.
+
+Each monitor gets its own virtual touchscreen, bound to it in KWin. KWin maps a touchscreen to one
+output and ignores "map to workspace" for touch. Rotated monitors are handled.
+
+Multi-touch (pinch zoom with two controllers) is not possible: the headset app only ever sends one
+pointer to the PC.
+
 ## Choosing monitors (KDE)
 
 On KDE, the system screen-sharing dialog decides which monitors the headset can stream. The headset only

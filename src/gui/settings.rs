@@ -59,6 +59,7 @@ pub struct Settings {
     // Desktop and input
     pub pch_enabled: bool,
     pub sync_layout_to_os: bool,
+    pub desktop_touch: bool,
     pub edge_capture: bool,
     pub edge: PchEdge,
     // DP-VR
@@ -123,6 +124,7 @@ impl Settings {
             audio_keep_pc_mic: c.audio_keep_pc_mic,
             pch_enabled: c.pch_enabled,
             sync_layout_to_os: c.sync_layout_to_os,
+            desktop_touch: c.desktop_touch,
             edge_capture: c.pch_edge_capture,
             edge: c.pch_edge,
             dpvr_mode: c.dpvr_mode,
@@ -180,6 +182,7 @@ impl Settings {
         c.audio_keep_pc_mic = self.audio_keep_pc_mic;
         c.pch_enabled = self.pch_enabled;
         c.sync_layout_to_os = self.sync_layout_to_os;
+        c.desktop_touch = self.desktop_touch;
         c.pch_edge_capture = self.edge_capture;
         c.pch_edge = self.edge;
         c.dpvr_mode = self.dpvr_mode;

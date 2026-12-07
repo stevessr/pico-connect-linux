@@ -118,6 +118,10 @@ struct Args {
     #[arg(long)]
     bit_depth_10: bool,
 
+    /// Desktop touch input: headset presses become touches (KDE)
+    #[arg(long)]
+    touch_input: bool,
+
     /// Enable SSW / ASW half-frame-rate interpolation on headset
     #[arg(long)]
     asw: bool,
@@ -334,6 +338,7 @@ async fn main() -> anyhow::Result<()> {
         }
         .to_string(),
         bit_depth_10: args.bit_depth_10,
+        desktop_touch: args.touch_input,
         asw_enabled: args.asw,
         super_resolution: args.super_resolution,
         sharpen_rate: args.sharpen_rate.min(100),

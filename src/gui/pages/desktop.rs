@@ -93,6 +93,17 @@ pub fn view(s: &Gui, k: &Kit) -> El {
         ),
         item(
             k,
+            s.t(
+                "触屏输入（扳机 / 捏合按触摸处理）",
+                "Touch input (trigger / pinch act as touch)",
+            ),
+            switch(k, s.cfg.desktop_touch, |s| {
+                s.cfg.desktop_touch = !s.cfg.desktop_touch;
+                s.push_touch_input();
+            }),
+        ),
+        item(
+            k,
             s.t("同步系统显示布局", "Sync system display layout"),
             switch(k, s.cfg.sync_layout_to_os, |s| {
                 s.cfg.sync_layout_to_os = !s.cfg.sync_layout_to_os;

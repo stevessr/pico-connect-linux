@@ -122,6 +122,9 @@ pub struct ServerConfig {
     pub vr_resolution_preset: String,
     /// Enable 10-bit HEVC encoding (`VideoBitDepth::K10Bit`, only active when codec is H.265).
     pub bit_depth_10: bool,
+    /// Desktop touch input mode: headset presses become touches (KDE), hover does not move
+    /// the mouse.
+    pub desktop_touch: bool,
     /// Enable SSW / ASW half-frame-rate interpolation on headset (`game.asw` + `half_frame_rate_flag`).
     pub asw_enabled: bool,
     /// Enable headset-side Super Resolution (`game.superResolution` + `lab.superResolution`).
@@ -259,6 +262,7 @@ impl Default for ServerConfig {
             vr_bitrate_kbps: 200_000,
             vr_resolution_preset: "uhdplus".to_string(),
             bit_depth_10: false,
+            desktop_touch: false,
             asw_enabled: false,
             super_resolution: false,
             sharpen_rate: 20,
@@ -669,6 +673,7 @@ impl PeerSession {
             .unwrap_or_default();
         let mut input = VirtualInputDevice::try_open();
         input.set_layout(&initial_displays);
+        input.set_touch_mode(cfg.desktop_touch);
         Self {
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             cfg,
@@ -1500,6 +1505,10 @@ impl PeerSession {
                     count = displays.len(),
                     "pushed display layout + PCHWindowMapEvent"
                 );
+            }
+            TrackingControlCmd::SetTouchInput(enable) => {
+                self.cfg.desktop_touch = enable;
+                self.input.set_touch_mode(enable);
             }
             TrackingControlCmd::SetSyncLayoutToOs(enable) => {
                 self.cfg.sync_layout_to_os = enable;

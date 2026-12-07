@@ -72,6 +72,8 @@ pub enum TrackingControlCmd {
     UpdateDisplayLayout(Vec<DisplayInfo>),
     /// Toggle whether HMD/GUI layout changes are also applied to Linux desktop (`kscreen-doctor`/`xrandr`)
     SetSyncLayoutToOs(bool),
+    /// Desktop touch input mode (presses become touches)
+    SetTouchInput(bool),
     /// Audio routing while streaming (applies to the next started audio stream pair)
     SetAudioRouting {
         keep_pc_output: bool,
@@ -219,6 +221,13 @@ impl RuntimeHandle {
     }
 
     /// Update live server config for future sessions and push VR/DP-VR settings to active session(s).
+    /// Use `cfg` for the next headset sessions (the running one gets a command).
+    pub fn set_live_config(&self, cfg: &ServerConfig) {
+        if let Ok(mut guard) = self.live_cfg.write() {
+            *guard = cfg.clone();
+        }
+    }
+
     pub fn update_vr_config(&self, cfg: &ServerConfig) {
         if let Ok(mut guard) = self.live_cfg.write() {
             *guard = cfg.clone();
