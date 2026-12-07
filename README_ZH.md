@@ -21,7 +21,9 @@ pico-connect-linux 是 PICO 互联（PICO Connect）PC 端的开源 Linux 实现
 | **WiFi** | 虚拟显示器 | ✅ 正常 |
 | **WiFi** | 键鼠共享（PCH） | ✅ 正常 |
 | **WiFi** | VR 串流 & 手势追踪 | ✅ 正常 |
+| **WiFi** | VR 注视点串流（眼动追踪） | ✅ 正常 |
 | **WiFi** | SteamVR 手追优化（手势、捏合点击防偏移、防抖；来自 [PICO 手势与串流增强](https://github.com/doxtor6/pico-connect-enhancements)） | ✅ 正常 |
+| **WiFi** | 手柄（桌面输入与 SteamVR） | ✅ 正常 |
 | **WiFi** | VRCFT 集成协议（面捕 & 眼追） | ✅ 正常 |
 | **WiFi** | 音频：头显扬声器与麦克风（串流时电脑音频仅输出到头显，头显麦克风设为默认输入） | ✅ 正常 |
 | **USB** | USB 模式相关功能 | ⚠️ 不稳定（不推荐使用） |
@@ -95,6 +97,10 @@ programs.pico-connect-linux = {
 
 命令行方式：`pico-connect-linux --install-steamvr` 注册驱动，`pico-connect-linux` 启动服务端，
 `pico-connect-linux --help` 查看全部选项。DP-VR 配置见 [docs/DPVR_ZH.md](docs/DPVR_ZH.md)。
+
+驱动安装过一次之后，服务端（图形界面或命令行）每次启动、以及每次启动 SteamVR 前，都会自动把它更新到当前版本。
+这是因为驱动和服务端版本不一致时，驱动会丢掉所有追踪数据，头显里只能看到一张卡住的首帧画面。
+日志提示时请重启 SteamVR。设置 `PICO_NO_DRIVER_AUTO_UPDATE=1` 可以保留已安装的驱动、不自动更新。
 
 ## 开发与贡献
 

@@ -371,6 +371,14 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             ),
             item(
                 k,
+                s.t("注视点串流", "Foveated streaming"),
+                switch(k, c.stream_live_gaze, |s| {
+                    s.cfg.stream_live_gaze = !s.cfg.stream_live_gaze;
+                    s.apply_stream_live_gaze();
+                }),
+            ),
+            item(
+                k,
                 s.t("超分辨率", "Super resolution"),
                 live_switch(c.super_resolution, |s| {
                     s.cfg.super_resolution = !s.cfg.super_resolution

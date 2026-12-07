@@ -22,7 +22,9 @@ No PICO account sign-in is required; all communication stays on the local networ
 | **WiFi** | Virtual Displays | ✅ Working |
 | **WiFi** | Keyboard & Mouse Sharing (PCH) | ✅ Working |
 | **WiFi** | VR Streaming & Hand Tracking | ✅ Working |
+| **WiFi** | VR Foveated Streaming (eye-tracked) | ✅ Working |
 | **WiFi** | SteamVR Hand Tracking Enhancements (gestures, steady pinch clicks, smoothing; from [PICO Enhancements](https://github.com/doxtor6/pico-connect-enhancements)) | ✅ Working |
+| **WiFi** | Controllers (desktop input & SteamVR) | ✅ Working |
 | **WiFi** | Built-in VRCFT Protocol (Face & Eye Tracking) | ✅ Working |
 | **WiFi** | Audio: headset speaker & microphone (PC audio is output only to the headset while streaming; the headset microphone becomes the default input) | ✅ Working |
 | **USB** | USB Mode Features | ⚠️ Unstable (not recommended) |
@@ -97,6 +99,11 @@ programs.pico-connect-linux = {
 
 Command line: `pico-connect-linux --install-steamvr` registers the driver, `pico-connect-linux` starts the server, and
 `pico-connect-linux --help` lists all options. DP-VR configuration: [docs/DPVR.md](docs/DPVR.md).
+
+Once installed, the SteamVR driver is updated automatically whenever the server (GUI or command line) starts or
+launches SteamVR, because a driver from another build drops every tracking packet and the headset then shows only a
+frozen first frame. Restart SteamVR when the log says so. Set `PICO_NO_DRIVER_AUTO_UPDATE=1` to keep the installed
+driver.
 
 ## Development & Contributing
 

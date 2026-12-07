@@ -89,7 +89,10 @@ impl DesktopBackend for Niri {
         true
     }
     fn output_transform(&self, output: &str) -> Option<String> {
-        niri::Layout::query().ok()?.output_transform(output).map(str::to_string)
+        niri::Layout::query()
+            .ok()?
+            .output_transform(output)
+            .map(str::to_string)
     }
 }
 
@@ -108,6 +111,9 @@ impl DesktopBackend for KScreen {
     }
     fn apply_layout(&self, physical: &[&DisplayInfo]) -> Option<Result<String>> {
         display::apply_layout_kscreen(physical)
+    }
+    fn output_transform(&self, output: &str) -> Option<String> {
+        display::kscreen_output_transform(output)
     }
 }
 

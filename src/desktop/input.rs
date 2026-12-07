@@ -207,6 +207,19 @@ struct Touchscreen {
 }
 
 impl Touchscreen {
+    /// The kernel's name for the device (`inputNN`), from `UI_GET_SYSNAME`.
+    fn sysname(&self) -> Option<String> {
+        let mut buf = [0u8; 64];
+        // _IOC(_IOC_READ, 'U', 44, 64)
+        let req: libc::c_ulong = (2 << 30) | (64 << 16) | (0x55 << 8) | 44;
+        // SAFETY: the kernel writes at most 64 bytes into `buf`.
+        if unsafe { libc::ioctl(self.file.as_raw_fd(), req, buf.as_mut_ptr()) } < 0 {
+            return None;
+        }
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8(buf[..len].to_vec()).ok()
+    }
+
     fn open() -> std::io::Result<Self> {
         let file = OpenOptions::new().write(true).open("/dev/uinput")?;
         let fd = file.as_raw_fd();
@@ -311,6 +324,44 @@ impl Touchscreen {
     }
 }
 
+/// Bind the virtual touchscreen `inputNN` to `output` in KWin (`InputDevice.outputName`).
+fn bind_touchscreen_to_output(sysname: &str, output: &str) {
+    for _ in 0..30 {
+        let event = std::fs::read_dir(format!("/sys/devices/virtual/input/{sysname}"))
+            .ok()
+            .and_then(|dir| {
+                dir.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .find(|n| n.starts_with("event"))
+            });
+        if let Some(event) = event {
+            let ok = std::process::Command::new("busctl")
+                .args([
+                    "--user",
+                    "set-property",
+                    "org.kde.KWin",
+                    &format!("/org/kde/KWin/InputDevice/{event}"),
+                    "org.kde.KWin.InputDevice",
+                    "outputName",
+                    "s",
+                    output,
+                ])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                info!(device = %event, output, "virtual touchscreen bound to its output");
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    warn!(
+        sysname,
+        output, "could not bind the virtual touchscreen to its output (KWin DBus)"
+    );
+}
+
 fn panel_position(transform: &str, x: f32, y: f32) -> Option<(f32, f32)> {
     if !x.is_finite() || !y.is_finite() {
         return None;
@@ -349,6 +400,8 @@ fn motion_scroll_ticks(value: i32) -> f64 {
 }
 
 const JOYSTICK_DEADZONE: f64 = 0.20;
+/// `ControllerButtonEvent.state` bit of the A / X button (as the SteamVR driver reads it).
+const CONTROLLER_AX_CLICK: u32 = 1 << 0;
 const JOYSTICK_DOMINANT_THRESHOLD: f64 = 0.40;
 const JOYSTICK_CROSS_SUPPRESS: f64 = 0.35;
 const JOYSTICK_MAX_RATE_TICKS_PER_SEC: f64 = 18.0;
@@ -364,9 +417,25 @@ const NATIVE_SCROLL_SUPPRESS: Duration = Duration::from_millis(500);
 /// `DesktopGLSurfaceView.h()`) and never a button state, so a long press can only be
 /// recognised by timing here. Override the threshold with `PICO_LONG_PRESS_MS`.
 const LONG_PRESS_MIN: Duration = Duration::from_millis(450);
-/// Movement beyond this fraction of the display turns the press into a (left) drag. It is
-/// deliberately generous so controller jitter during a long press does not cancel it.
-const PRESS_SLOP: f32 = 0.01;
+/// Movement beyond this fraction of the display turns the press into a (left) drag. Pulling
+/// a controller trigger or pinching jerks the ray by 1-4 % of the panel (measured), so the
+/// first moments of a press allow more before a click becomes a drag.
+const PRESS_SLOP: f32 = 0.025;
+const PRESS_SLOP_EARLY: f32 = 0.05;
+const PRESS_SLOP_EARLY_FOR: Duration = Duration::from_millis(150);
+/// A synthesized click keeps the button down this long. Press and release in the same input
+/// frame (a zero-length click) is dropped by KDE: quick trigger taps never clicked.
+const CLICK_HOLD: Duration = Duration::from_millis(40);
+
+/// Whether a press that moved `(dx, dy)` (display fractions) `held` after going down is a drag.
+fn beyond_slop(held: Duration, dx: f32, dy: f32) -> bool {
+    let slop = if held < PRESS_SLOP_EARLY_FOR {
+        PRESS_SLOP_EARLY
+    } else {
+        PRESS_SLOP
+    };
+    dx.abs() > slop || dy.abs() > slop
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Press {
@@ -476,6 +545,9 @@ struct JoystickScroller {
     last_dir: Option<(f64, f64)>,
     last_native_scroll: Option<Instant>,
     scrolling: bool,
+    /// Wheel notches owed per axis (horizontal, vertical): the stick scrolls like a mouse
+    /// wheel, whole notches at a rate set by how far it is pushed.
+    wheel_acc: (f64, f64),
 }
 
 impl JoystickScroller {
@@ -513,7 +585,24 @@ impl JoystickScroller {
             last_dir: None,
             last_native_scroll: None,
             scrolling: false,
+            wheel_acc: (0.0, 0.0),
         }
+    }
+
+    /// Whole wheel notches to send for velocity `v` (notches/s) over `dt` seconds on one axis.
+    /// The first notch of a push is sent at once, the rest at the stick's rate.
+    fn take_notches(acc: &mut f64, v: f64, dt: f64) -> f64 {
+        if v == 0.0 {
+            *acc = 0.0;
+            return 0.0;
+        }
+        if *acc == 0.0 || acc.signum() != v.signum() {
+            *acc = v.signum() * 0.999;
+        }
+        *acc += v * dt;
+        let n = acc.trunc();
+        *acc -= n;
+        n
     }
 
     fn note_native_scroll(&mut self, now: Instant) {
@@ -838,6 +927,15 @@ pub struct VirtualInputDevice {
     touch_target: Option<(String, String)>,
     /// Press-and-hold gesture recogniser for the headset pointer (`None` = no press).
     press: Option<(Press, Instant, f32, f32)>,
+    /// Button of a synthesized click still held, and when to release it.
+    click_release: Option<(u16, Instant)>,
+    /// A / X held per hand (bit 0 left, bit 1 right): the right mouse button.
+    ax_held: u8,
+    /// Touch input mode (KDE): presses become touches, on one virtual touchscreen per output
+    /// (KWin maps a touchscreen to a single output), keyed by output name with the output's
+    /// transform. The ray's hover does not move the mouse then (the headset draws its own).
+    /// `None` when off.
+    kde_touch: Option<HashMap<String, (Touchscreen, String)>>,
     long_press_min: Duration,
     back_button_key: Option<u16>,
     back_button_down: bool,
@@ -918,6 +1016,9 @@ impl VirtualInputDevice {
             touch_config,
             touch_target: None,
             press: None,
+            click_release: None,
+            ax_held: 0,
+            kde_touch: None,
             long_press_min: parse_long_press_ms(
                 std::env::var("PICO_LONG_PRESS_MS").ok().as_deref(),
                 LONG_PRESS_MIN,
@@ -996,6 +1097,60 @@ impl VirtualInputDevice {
             fill_missing_display_rects(&mut self.rects, displays);
         }
         self.bounds = LayoutBounds::from_rects(&self.rects);
+        self.refresh_touchscreens();
+    }
+
+    /// Turn touch input mode on or off (uinput backends, i.e. KDE; niri uses
+    /// `PICO_TOUCH_OUTPUT`).
+    pub fn set_touch_mode(&mut self, on: bool) {
+        if self.pointer.native() || on == self.kde_touch.is_some() {
+            return;
+        }
+        if on {
+            self.kde_touch = Some(HashMap::new());
+            self.refresh_touchscreens();
+            info!("desktop touch input on");
+        } else {
+            for (touch, _) in self
+                .kde_touch
+                .take()
+                .into_iter()
+                .flat_map(|m| m.into_values())
+            {
+                let mut touch = touch;
+                touch.report(3, None);
+            }
+            info!("desktop touch input off");
+        }
+    }
+
+    /// One touchscreen per output of the current layout, bound to it in KWin.
+    fn refresh_touchscreens(&mut self) {
+        let Some(screens) = self.kde_touch.as_mut() else {
+            return;
+        };
+        let wanted: std::collections::HashSet<String> = self.outputs.values().cloned().collect();
+        screens.retain(|name, _| wanted.contains(name));
+        let backend = super::backend::primary();
+        for name in wanted {
+            let transform = backend
+                .output_transform(&name)
+                .unwrap_or_else(|| "Normal".into());
+            if let Some(entry) = screens.get_mut(&name) {
+                entry.1 = transform;
+                continue;
+            }
+            match Touchscreen::open() {
+                Ok(touch) => {
+                    if let Some(sys) = touch.sysname() {
+                        let output = name.clone();
+                        std::thread::spawn(move || bind_touchscreen_to_output(&sys, &output));
+                    }
+                    screens.insert(name, (touch, transform));
+                }
+                Err(e) => warn!(output = %name, "virtual touchscreen unavailable: {e}"),
+            }
+        }
     }
 
     /// Record right-side black padding on a streamed display so normalized HMD
@@ -1058,6 +1213,19 @@ impl VirtualInputDevice {
     }
 
     fn native_touch(&mut self, id: &str, action: i32, x: f32, y: f32) -> bool {
+        if let Some(screens) = self.kde_touch.as_mut() {
+            // A pointer press while A / X is held is the headset's select for that button.
+            if action == 0 && self.ax_held != 0 {
+                return true;
+            }
+            let Some((touch, transform)) = self.outputs.get(id).and_then(|o| screens.get_mut(o))
+            else {
+                return false;
+            };
+            // KWin maps touch positions on the panel's native orientation.
+            touch.report(action, panel_position(transform, x, y));
+            return true;
+        }
         let Some((output, transform)) = &self.touch_target else {
             return false;
         };
@@ -1243,7 +1411,12 @@ impl VirtualInputDevice {
         self.reset_joystick_scroll();
         // Forget any press still being classified so it cannot fire a click afterwards.
         self.press = None;
+        self.click_release = None;
+        self.ax_held = 0;
         if let Some(touch) = &mut self.touch {
+            touch.report(3, None);
+        }
+        for (touch, _) in self.kde_touch.iter_mut().flat_map(|m| m.values_mut()) {
             touch.report(3, None);
         }
         for code in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
@@ -1301,6 +1474,7 @@ impl VirtualInputDevice {
         let Ok(hand) = SideType::try_from(ev.hand_side) else {
             return;
         };
+        // Retain the fork's per-firmware axis convention; environment override wins.
         let swapped = self.joystick.swap_axes_override.unwrap_or(legacy_10_6_6);
         let (hx, vy) = map_joystick_axes(ev.joystick_x, ev.joystick_y, swapped);
         if ev.active
@@ -1317,6 +1491,35 @@ impl VirtualInputDevice {
                 "desktop joystick ControllerButtonEvent"
             );
         }
+        // A / X is the right mouse button, held as long as the button is.
+        let bit = if hand == SideType::KSideLeft { 1 } else { 2 };
+        let ax = ev.active && ev.state & CONTROLLER_AX_CLICK != 0;
+        if ax != (self.ax_held & bit != 0) {
+            debug!(
+                hand = ev.hand_side,
+                down = ax,
+                state = ev.state,
+                "desktop A/X -> right button"
+            );
+            if ax {
+                self.ax_held |= bit;
+                // The headset also reports A / X as a select (a pointer press, like the
+                // trigger): that click must not follow the right click.
+                if self.press.is_some_and(|(p, ..)| p == Press::Pending) {
+                    self.press = None;
+                }
+                if self.ax_held == bit {
+                    self.reaim_last_position();
+                    self.emit(EV_KEY, BTN_RIGHT, 1);
+                }
+            } else {
+                self.ax_held &= !bit;
+                if self.ax_held == 0 {
+                    self.emit(EV_KEY, BTN_RIGHT, 0);
+                }
+            }
+            self.sync();
+        }
         let now = Instant::now();
         self.joystick.update_hand(hand, ev.active, hx, vy, now);
         let (vx, vy) = self.joystick.pick_velocity(now);
@@ -1327,6 +1530,7 @@ impl VirtualInputDevice {
                 self.pointer.reset_scroll();
                 self.sync();
                 self.joystick.scrolling = false;
+                self.joystick.wheel_acc = (0.0, 0.0);
                 self.joystick.last_tick = None;
             }
         }
@@ -1340,21 +1544,18 @@ impl VirtualInputDevice {
         let now = Instant::now();
         let (vx, vy) = self.joystick.tick_velocity(now);
         if vx != 0.0 || vy != 0.0 {
-            let dt = self
-                .joystick
-                .last_tick
-                .map(|t| {
-                    now.saturating_duration_since(t)
-                        .as_secs_f64()
-                        .clamp(0.001, 0.050)
-                })
-                .unwrap_or(0.016);
+            let dt = self.joystick.last_tick.map(|t| now.saturating_duration_since(t).as_secs_f64().clamp(0.001, 0.050)).unwrap_or(0.016);
             self.joystick.last_tick = Some(now);
-            // Re-assert the pointer position on every tick: scroll events are delivered to
-            // whatever sits under the desktop cursor, so keep it under the user's aim.
             self.reaim_last_position();
-            self.emit_scroll_ticks(false, vy * dt, true);
-            self.emit_scroll_ticks(true, vx * dt, true);
+            if self.pointer.native() {
+                self.emit_scroll_ticks(false, vy * dt, true);
+                self.emit_scroll_ticks(true, vx * dt, true);
+            } else {
+                let ny = JoystickScroller::take_notches(&mut self.joystick.wheel_acc.1, vy, dt);
+                let nx = JoystickScroller::take_notches(&mut self.joystick.wheel_acc.0, vx, dt);
+                self.emit_scroll_ticks(false, ny, false);
+                self.emit_scroll_ticks(true, nx, false);
+            }
             self.sync();
             self.joystick.scrolling = true;
         } else if self.joystick.scrolling {
@@ -1362,6 +1563,7 @@ impl VirtualInputDevice {
             self.pointer.reset_scroll();
             self.sync();
             self.joystick.scrolling = false;
+            self.joystick.wheel_acc = (0.0, 0.0);
             self.joystick.last_tick = None;
         }
     }
@@ -1371,6 +1573,7 @@ impl VirtualInputDevice {
         self.pointer.reset_scroll();
         if self.joystick.scrolling {
             self.joystick.scrolling = false;
+            self.joystick.wheel_acc = (0.0, 0.0);
             self.stop_smooth_scroll();
             self.sync();
         }
@@ -1436,25 +1639,93 @@ impl VirtualInputDevice {
             0..=2 => {}
             7 | 9 => {
                 self.record_aim(&ev.display_id, x, ev.normalized_y);
-                if !self.passive_hover {
+                if !self.passive_hover || self.kde_touch.is_some() {
                     return;
                 }
             }
             _ => return, // outside carries no actionable position
         }
-        if !self.aim(&ev.display_id, x, ev.normalized_y) && ev.action_event != 1 {
+        if matches!(ev.action_event, 0..=2) {
+            self.pointer_press(&ev.display_id, ev.action_event, x, ev.normalized_y);
+        } else if self.aim(&ev.display_id, x, ev.normalized_y) {
+            self.sync();
+        }
+    }
+
+    /// One step of a press gesture (Android action 0 = down, 1 = up, 2 = move) at `(x, y)`
+    /// on display `id`. A quick press is a left click, a press held still is a right click and
+    /// a press that moves is a left drag. Until that is known the pointer stays where the
+    /// press went down, so trigger / pinch jitter neither moves the click nor starts a drag.
+    fn pointer_press(&mut self, id: &str, action: i32, x: f32, y: f32) {
+        let now = input_now();
+        // A new press must not overlap the previous click's release.
+        if action == 0 {
+            self.flush_click_release(None);
+        }
+        // A pointer press while A / X is held is the headset's select for that button: the
+        // right click already handles it, so only move the pointer.
+        if action == 0 && self.ax_held != 0 {
+            if self.aim(id, x, y) {
+                self.sync();
+            }
             return;
         }
-
-        // Android MotionEvent action mapping: 0=DOWN, 1=UP, 2=MOVE, 7=HOVER_MOVE, 8=SCROLL
-        let now = input_now();
-        match ev.action_event {
-            0 => self.press_begin(now, x, ev.normalized_y),
+        let pending = self.press.is_some_and(|(p, ..)| p == Press::Pending);
+        let within_slop = self.press.is_some_and(|(_, started, sx, sy)| {
+            !beyond_slop(now.saturating_duration_since(started), x - sx, y - sy)
+        });
+        if pending && within_slop && matches!(action, 1 | 2) {
+            if action == 1 {
+                self.press_end(now);
+            }
+            self.sync();
+            return;
+        }
+        // A press that just left the slop becomes a drag starting where it went down.
+        if pending && action == 2 {
+            self.commit_left();
+            self.sync();
+        }
+        if !self.aim(id, x, y) && action != 1 {
+            return;
+        }
+        match action {
+            0 => self.press_begin(now, x, y),
             1 => self.press_end(now),
-            2 => self.press_move(now, x, ev.normalized_y),
             _ => {}
         }
         self.sync();
+    }
+
+    /// Press `code` now (in its own input frame) and release it `CLICK_HOLD` later, from
+    /// `flush_click_release`.
+    fn click(&mut self, code: u16, now: Instant) {
+        self.flush_click_release(None);
+        self.emit(EV_KEY, code, 1);
+        self.sync();
+        self.click_release = Some((code, now + CLICK_HOLD));
+    }
+
+    /// Release a synthesized click's button if it is due at `now` (always with `None`).
+    fn flush_click_release(&mut self, now: Option<Instant>) {
+        let Some((code, due)) = self.click_release else {
+            return;
+        };
+        if now.is_some_and(|n| n < due) {
+            return;
+        }
+        self.click_release = None;
+        self.emit(EV_KEY, code, 0);
+        self.sync();
+    }
+
+    /// Whether a click still waits for its button release (drive `tick_click_release`).
+    pub fn click_release_pending(&self) -> bool {
+        self.click_release.is_some()
+    }
+
+    pub fn tick_click_release(&mut self) {
+        self.flush_click_release(Some(input_now()));
     }
 
     /// Pointer went down. The button is chosen when the intent is known: a quick tap or a
@@ -1479,31 +1750,16 @@ impl VirtualInputDevice {
         }
     }
 
-    fn press_move(&mut self, _now: Instant, x: f32, y: f32) {
-        let Some((_, _, sx, sy)) = self.press else {
-            return;
-        };
-        // Only real movement makes this a drag. Stationary jitter must keep the press
-        // pending so a long press can still become a right click.
-        if (x - sx).abs() > PRESS_SLOP || (y - sy).abs() > PRESS_SLOP {
-            self.commit_left();
-        }
-    }
-
     fn press_end(&mut self, now: Instant) {
         let Some((state, started, ..)) = self.press.take() else {
             return;
         };
         match state {
             Press::Pending if now.saturating_duration_since(started) >= self.long_press_min => {
-                // Long press released: deliver a right click at the current pointer position.
-                self.emit(EV_KEY, BTN_RIGHT, 1);
-                self.emit(EV_KEY, BTN_RIGHT, 0);
+                // Long press released: a right click where the press went down.
+                self.click(BTN_RIGHT, now);
             }
-            Press::Pending => {
-                self.emit(EV_KEY, BTN_LEFT, 1);
-                self.emit(EV_KEY, BTN_LEFT, 0);
-            }
+            Press::Pending => self.click(BTN_LEFT, now),
             Press::LeftDown => self.emit(EV_KEY, BTN_LEFT, 0),
         }
     }
@@ -1571,36 +1827,20 @@ impl VirtualInputDevice {
             if self.native_touch(&ev.display_id, t.event_type, x, t.pos_y) {
                 continue;
             }
-            match TouchEventType::try_from(t.event_type) {
-                Ok(
-                    TouchEventType::KTouchEventTypeDown
-                    | TouchEventType::KTouchEventTypeUp
-                    | TouchEventType::KTouchEventTypeMove,
-                ) => {}
-                Ok(TouchEventType::KTouchEventTypeHover) => {
+            let action = match TouchEventType::try_from(t.event_type).ok() {
+                Some(TouchEventType::KTouchEventTypeDown) => 0,
+                Some(TouchEventType::KTouchEventTypeUp) => 1,
+                Some(TouchEventType::KTouchEventTypeMove) => 2,
+                Some(TouchEventType::KTouchEventTypeHover) => {
                     self.record_aim(&ev.display_id, x, t.pos_y);
-                    if !self.passive_hover {
-                        continue;
+                    if self.passive_hover && self.kde_touch.is_none() && self.aim(&ev.display_id, x, t.pos_y) {
+                        self.sync();
                     }
+                    continue;
                 }
                 _ => continue,
-            }
-            if !self.aim(&ev.display_id, x, t.pos_y)
-                && t.event_type != TouchEventType::KTouchEventTypeUp as i32
-            {
-                continue;
-            }
-
-            // Same press gesture as `handle_motion`: a held, stationary press that is
-            // released becomes a right click; a tap or drag is the left button.
-            let now = input_now();
-            match TouchEventType::try_from(t.event_type).ok() {
-                Some(TouchEventType::KTouchEventTypeDown) => self.press_begin(now, x, t.pos_y),
-                Some(TouchEventType::KTouchEventTypeUp) => self.press_end(now),
-                Some(TouchEventType::KTouchEventTypeMove) => self.press_move(now, x, t.pos_y),
-                _ => {}
-            }
-            self.sync();
+            };
+            self.pointer_press(&ev.display_id, action, x, t.pos_y);
         }
     }
 
@@ -2054,6 +2294,7 @@ fn joystick_scroller_respects_native_suppression_and_staleness() {
         last_dir: None,
         last_native_scroll: None,
         scrolling: false,
+        wheel_acc: (0.0, 0.0),
     };
     let t0 = Instant::now();
     scroller.update_hand(SideType::KSideRight, true, 0.0, -0.8, t0);
@@ -2117,6 +2358,7 @@ fn joystick_scroller_accelerates_on_hold_and_resets_on_reversal_or_release() {
         last_dir: None,
         last_native_scroll: None,
         scrolling: false,
+        wheel_acc: (0.0, 0.0),
     };
     let t0 = Instant::now();
     scroller.update_hand(SideType::KSideRight, true, 0.0, 1.0, t0);
@@ -2179,6 +2421,9 @@ fn input_device_wheel_keycode_101_does_not_click_left_button() {
         touch: None,
         touch_target: None,
         press: None,
+        click_release: None,
+        ax_held: 0,
+        kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
         back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
         back_button_down: false,
@@ -2239,6 +2484,9 @@ fn emulate_events(events: &[InputDeviceEvent]) -> Vec<Vec<(u16, u16, i32)>> {
         touch: None,
         touch_target: None,
         press: None,
+        click_release: None,
+        ax_held: 0,
+        kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
         back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
         back_button_down: false,
@@ -2385,6 +2633,22 @@ fn keyboard_event_is_emitted_as_evdev_key_press_and_release() {
 /// display and return the evdev button reports it wrote as `(code, value)`.
 #[cfg(test)]
 fn emulate_taps(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, i32)>> {
+    emulate_frames(steps)
+        .into_iter()
+        .map(|f| {
+            f.into_iter()
+                .filter(|e| e.0 == EV_KEY)
+                .map(|e| (e.1, e.2))
+                .collect::<Vec<_>>()
+        })
+        .filter(|r: &Vec<_>| !r.is_empty())
+        .collect()
+}
+
+/// Feed `steps` (time, action, x, y) as MotionEvents and return every uinput frame
+/// (type, code, value) written, including the delayed release of a click.
+#[cfg(test)]
+fn emulate_frames(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, u16, i32)>> {
     use crate::proto::ps_rpc::pico_connect::DisplayType;
     use std::os::fd::{FromRawFd, IntoRawFd};
 
@@ -2421,6 +2685,9 @@ fn emulate_taps(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, i32)>> {
         touch: None,
         touch_target: None,
         press: None,
+        click_release: None,
+        ax_held: 0,
+        kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
         back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
         back_button_down: false,
@@ -2448,17 +2715,20 @@ fn emulate_taps(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, i32)>> {
             ..Default::default()
         });
     }
+    // The session tick releases a synthesized click's button once it has been held.
+    let last = steps.last().map_or(Duration::ZERO, |s| s.0);
+    TEST_NOW.with(|c| c.set(t0 + last + CLICK_HOLD));
+    dev.tick_click_release();
     drop(dev);
     let mut buf = Vec::new();
     std::io::Read::read_to_end(&mut rx, &mut buf).unwrap();
     let mut reports = Vec::new();
     let mut current = Vec::new();
-    for e in decode_reports(&buf) {
-        let (type_, code, value) = e;
-        if type_ == EV_KEY {
-            current.push((code, value));
-        } else if type_ == EV_SYN {
+    for (type_, code, value) in decode_reports(&buf) {
+        if type_ == EV_SYN {
             reports.push(std::mem::take(&mut current));
+        } else {
+            current.push((type_, code, value));
         }
     }
     reports.into_iter().filter(|r| !r.is_empty()).collect()
@@ -2472,7 +2742,7 @@ fn quick_tap_is_a_left_click() {
         (Duration::ZERO, 0, 0.5, 0.5),
         (Duration::from_millis(50), 1, 0.5, 0.5),
     ]);
-    assert_eq!(r, vec![vec![(BTN_LEFT, 1), (BTN_LEFT, 0)]]);
+    assert_eq!(r, vec![vec![(BTN_LEFT, 1)], vec![(BTN_LEFT, 0)]]);
 }
 
 #[cfg(test)]
@@ -2483,7 +2753,7 @@ fn long_press_then_release_is_a_right_click() {
         (Duration::ZERO, 0, 0.5, 0.5),
         (Duration::from_millis(600), 1, 0.5, 0.5),
     ]);
-    assert_eq!(r, vec![vec![(BTN_RIGHT, 1), (BTN_RIGHT, 0)]]);
+    assert_eq!(r, vec![vec![(BTN_RIGHT, 1)], vec![(BTN_RIGHT, 0)]]);
     assert!(
         !r.iter().flatten().any(|(c, _)| *c == BTN_LEFT),
         "a long press must not also click the left button"
@@ -2513,7 +2783,7 @@ fn stationary_move_events_do_not_turn_a_press_into_a_drag() {
         (Duration::from_millis(200), 2, 0.5, 0.501),
         (Duration::from_millis(260), 1, 0.5, 0.5),
     ]);
-    assert_eq!(r, vec![vec![(BTN_LEFT, 1), (BTN_LEFT, 0)]]);
+    assert_eq!(r, vec![vec![(BTN_LEFT, 1)], vec![(BTN_LEFT, 0)]]);
 }
 
 #[cfg(test)]
@@ -2525,7 +2795,7 @@ fn stationary_long_press_with_jitter_is_still_a_right_click() {
         (Duration::from_millis(400), 2, 0.5, 0.504),
         (Duration::from_millis(600), 1, 0.5, 0.5),
     ]);
-    assert_eq!(r, vec![vec![(BTN_RIGHT, 1), (BTN_RIGHT, 0)]]);
+    assert_eq!(r, vec![vec![(BTN_RIGHT, 1)], vec![(BTN_RIGHT, 0)]]);
 }
 
 #[cfg(test)]
@@ -2563,6 +2833,9 @@ fn kde_uinput_path_carries_pointer_and_keyboard_together() {
         touch: None,
         touch_target: None,
         press: None,
+        click_release: None,
+        ax_held: 0,
+        kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
         back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
         back_button_down: false,
@@ -2723,6 +2996,9 @@ fn kde_virtual_display_and_unmapped_uinput_aim_succeed() {
         touch: None,
         touch_target: None,
         press: None,
+        click_release: None,
+        ax_held: 0,
+        kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
         back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
         back_button_down: false,
@@ -2822,12 +3098,16 @@ fn niri_test_device() -> (
             last_dir: None,
             last_native_scroll: None,
             scrolling: false,
+            wheel_acc: (0.0, 0.0),
         },
         last_scroll_log: None,
         touch_config: TouchConfig::default(),
         touch: None,
         touch_target: None,
         press: None,
+        click_release: None,
+        ax_held: 0,
+        kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
         back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
         back_button_down: false,
@@ -3202,6 +3482,9 @@ fn xr_shell_back_button_tracks_press_release_and_ignores_other_buttons() {
         touch: None,
         touch_target: None,
         press: None,
+        click_release: None,
+        ax_held: 0,
+        kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
         back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
         back_button_down: false,
@@ -3352,4 +3635,79 @@ fn padded_stream_x_unpads_pointer_and_touch_coordinates() {
     dev.clear_display_stream_x_scale("1");
     assert!(dev.last_aim.is_none());
     assert_eq!(dev.unpad_x("1", center_x), center_x);
+}
+
+#[cfg(test)]
+#[test]
+fn trigger_jitter_neither_moves_nor_cancels_a_quick_click() {
+    // Measured: a 130 ms trigger pull jerked the ray by 0.04 of the panel. It is still a
+    // click, at the position where the trigger went down.
+    let frames = emulate_frames(&[
+        (Duration::ZERO, 0, 0.5, 0.5),
+        (Duration::from_millis(60), 2, 0.52, 0.53),
+        (Duration::from_millis(130), 1, 0.54, 0.54),
+    ]);
+    let keys: Vec<_> = frames
+        .iter()
+        .flatten()
+        .filter(|e| e.0 == EV_KEY)
+        .map(|e| (e.1, e.2))
+        .collect();
+    assert_eq!(keys, vec![(BTN_LEFT, 1), (BTN_LEFT, 0)]);
+    let down = frames
+        .iter()
+        .position(|f| f.iter().any(|e| e.0 == EV_KEY))
+        .unwrap();
+    assert!(
+        frames[down..].iter().flatten().all(|e| e.0 != EV_ABS),
+        "the pointer must not move between press and release: {frames:?}"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn a_drag_starts_where_the_press_went_down() {
+    let frames = emulate_frames(&[
+        (Duration::ZERO, 0, 0.5, 0.5),
+        (Duration::from_millis(300), 2, 0.6, 0.5),
+        (Duration::from_millis(400), 1, 0.6, 0.5),
+    ]);
+    let down = frames
+        .iter()
+        .position(|f| f.contains(&(EV_KEY, BTN_LEFT, 1)))
+        .expect("left button pressed");
+    assert!(
+        frames[down].iter().all(|e| e.0 != EV_ABS),
+        "press before moving: {frames:?}"
+    );
+    assert!(
+        frames[down + 1..].iter().flatten().any(|e| e.0 == EV_ABS),
+        "then the drag moves"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn stick_scrolls_whole_wheel_notches_starting_at_once() {
+    let mut acc = 0.0;
+    // 10 notches/s, ticked every 16 ms: the first tick already scrolls one notch...
+    assert_eq!(JoystickScroller::take_notches(&mut acc, 10.0, 0.016), 1.0);
+    // ...then one notch per 100 ms.
+    let total: f64 = (0..30)
+        .map(|_| JoystickScroller::take_notches(&mut acc, 10.0, 0.016))
+        .sum();
+    assert!((4.0..=5.0).contains(&total), "{total}");
+    // Reversing scrolls the other way immediately; releasing forgets the remainder.
+    assert_eq!(JoystickScroller::take_notches(&mut acc, -10.0, 0.016), -1.0);
+    assert_eq!(JoystickScroller::take_notches(&mut acc, 0.0, 0.016), 0.0);
+    assert_eq!(acc, 0.0);
+}
+
+#[cfg(test)]
+#[test]
+fn kscreen_rotation_names_match_kwin_transforms() {
+    // A portrait monitor turned left: a tap at the top-left of what the headset shows lands at
+    // the panel's bottom-left before KWin's 90 degree transform.
+    assert_eq!(panel_position("90", 0.0, 0.0), Some((0.0, 1.0)));
+    assert_eq!(panel_position("Normal", 0.25, 0.75), Some((0.25, 0.75)));
 }

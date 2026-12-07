@@ -26,7 +26,7 @@ use crate::vr::session::{
 };
 
 pub const BRIDGE_MAGIC: u32 = 0x5049_434F; // "PICO"
-pub const BRIDGE_VERSION: u32 = 8;
+pub const BRIDGE_VERSION: u32 = 9;
 pub const SHM_MAGIC: u32 = 0x5056_4B46; // "PVKF" (PICO Vulkan Frame)
 pub const ENCODED_MAGIC: u32 = 0x5045_4E43; // "PENC" (Zero-copy NVENC encoded eye frame)
 pub const SHM_MAX_W: usize = 16384;
@@ -153,7 +153,7 @@ impl Default for BridgeBodyTrackerData {
     }
 }
 
-/// Binary tracking packet sent from Rust server -> C++ `driver_pico_linux.so` over `vr-bridge.sock` (2496 bytes).
+/// Binary tracking packet sent from Rust server -> C++ `driver_pico_linux.so` over `vr-bridge.sock` (2520 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BridgeTrackingPacket {
@@ -225,6 +225,8 @@ pub struct BridgeTrackingPacket {
     pub left_battery: f32,
     pub right_battery: f32,
     pub battery_pad: u32,
+    pub left_lin_acc: [f32; 3],
+    pub right_lin_acc: [f32; 3],
     // 8-slot Full-Body Tracking (PICO Motion Tracker)
     pub body_trackers: [BridgeBodyTrackerData; BODY_TRACKER_COUNT],
 }
@@ -252,7 +254,7 @@ pub struct EncodedEyePacketHeader {
 }
 
 const _: () = assert!(std::mem::size_of::<BridgeBodyTrackerData>() == 64);
-const _: () = assert!(std::mem::size_of::<BridgeTrackingPacket>() == 2496);
+const _: () = assert!(std::mem::size_of::<BridgeTrackingPacket>() == 2520);
 const _: () = assert!(std::mem::size_of::<EncodedEyePacketHeader>() == 104);
 
 /// Binary haptic feedback packet sent from C++ `driver_pico_linux.so` -> Rust server.
@@ -370,6 +372,12 @@ pub fn spawn_steamvr_driver_bridge(
                                     }
                                     {
                                         let snap = hub_c.snapshot();
+                                        // The official driver's controller origin (render models and bindings expect it).
+                                        let model = hub_c.controller_model();
+                                        let (mut left_pos, mut left_rot) = (snap.left_controller_pose.position, snap.left_controller_pose.orientation);
+                                        let (mut right_pos, mut right_rot) = (snap.right_controller_pose.position, snap.right_controller_pose.orientation);
+                                        crate::vr::controller_offset::apply(&model.offset(true), &mut left_pos, &mut left_rot);
+                                        crate::vr::controller_offset::apply(&model.offset(false), &mut right_pos, &mut right_rot);
                                         let pkt = BridgeTrackingPacket {
                                             magic: BRIDGE_MAGIC,
                                             version: BRIDGE_VERSION,
@@ -404,8 +412,8 @@ pub fn spawn_steamvr_driver_bridge(
                                                 snap.right_fov.down,
                                             ],
                                             left_active: u32::from(snap.left_controller_pose.active),
-                                            left_pos: snap.left_controller_pose.position,
-                                            left_rot: snap.left_controller_pose.orientation,
+                                            left_pos,
+                                            left_rot,
                                             left_lin_vel: snap.left_controller_pose.linear_velocity,
                                             left_ang_vel: snap.left_controller_pose.angular_velocity,
                                             left_buttons: snap.left_controller.state_bitmask,
@@ -414,8 +422,8 @@ pub fn spawn_steamvr_driver_bridge(
                                             left_trigger: snap.left_controller.trigger,
                                             left_grip: snap.left_controller.grip,
                                             right_active: u32::from(snap.right_controller_pose.active),
-                                            right_pos: snap.right_controller_pose.position,
-                                            right_rot: snap.right_controller_pose.orientation,
+                                            right_pos,
+                                            right_rot,
                                             right_lin_vel: snap.right_controller_pose.linear_velocity,
                                             right_ang_vel: snap.right_controller_pose.angular_velocity,
                                             right_buttons: snap.right_controller.state_bitmask,
@@ -437,6 +445,8 @@ pub fn spawn_steamvr_driver_bridge(
                                             left_battery: (snap.left_controller.battery_percent.clamp(0, 100) as f32) / 100.0,
                                             right_battery: (snap.right_controller.battery_percent.clamp(0, 100) as f32) / 100.0,
                                             battery_pad: 0,
+                                            left_lin_acc: snap.left_controller_pose.linear_acceleration,
+                                            right_lin_acc: snap.right_controller_pose.linear_acceleration,
                                             body_trackers: std::array::from_fn(|slot| {
                                                 let j_idx = BODY_TRACKER_JOINTS[slot];
                                                 let enabled = (snap.body_tracking.enabled_tracker_mask
@@ -745,7 +755,7 @@ mod tests {
     fn bridge_abi_struct_sizes_match_cpp() {
         assert_eq!(std::mem::size_of::<BridgeHandData>(), 792);
         assert_eq!(std::mem::size_of::<BridgeBodyTrackerData>(), 64);
-        assert_eq!(std::mem::size_of::<BridgeTrackingPacket>(), 2496);
+        assert_eq!(std::mem::size_of::<BridgeTrackingPacket>(), 2520);
         assert_eq!(std::mem::size_of::<EncodedEyePacketHeader>(), 104);
         assert_eq!(std::mem::size_of::<BridgeHapticPacket>(), 20);
         assert_eq!(std::mem::size_of::<ShmFrameHeader>(), 128);

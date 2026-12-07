@@ -62,6 +62,29 @@ pub struct LogicalMonitorRect {
 /// Query KDE Plasma 6 logical monitor rectangles keyed by output `name` (e.g. `"HDMI-A-1"`, `"DP-4"`).
 /// Used to match `xdg-desktop-portal-kde` stream positions and to crop individual monitors
 /// out of a combined workspace ScreenCast stream.
+/// KWin's transform of output `name` in the names `panel_position` takes (`Normal`, `90`,
+/// `180`, `270`), from `kscreen-doctor -j` `rotation` (1 none, 2 left, 4 inverted, 8 right).
+pub fn kscreen_output_transform(name: &str) -> Option<String> {
+    let output = Command::new("kscreen-doctor").arg("-j").output().ok()?;
+    let root: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let o = root
+        .get("outputs")?
+        .as_array()?
+        .iter()
+        .find(|o| o.get("name").and_then(|v| v.as_str()) == Some(name))?;
+    kscreen_rotation_transform(o.get("rotation")?.as_u64()?).map(str::to_string)
+}
+
+fn kscreen_rotation_transform(rotation: u64) -> Option<&'static str> {
+    Some(match rotation {
+        1 => "Normal",
+        2 => "90",
+        4 => "180",
+        8 => "270",
+        _ => return None,
+    })
+}
+
 pub fn detect_kscreen_logical_rects() -> HashMap<String, LogicalMonitorRect> {
     let mut rects = HashMap::new();
     let Ok(output) = Command::new("kscreen-doctor").arg("-j").output() else {

@@ -11,8 +11,12 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'build.rs'
-      - 'steamvr-driver/nvenc_direct.h'
-      - 'steamvr-driver/third_party/nvEncodeAPI.h'
+      - 'steamvr-driver/**'
+      - 'src/vr/**'
+      - 'src/gui/**'
+      - 'src/headset.rs'
+      - 'src/main.rs'
+      - 'src/lib.rs'
       - 'proto/**'
       - '.github/workflows/desktop-check.yml'
   workflow_dispatch:
@@ -45,3 +49,15 @@ jobs:
           cargo +stable test --locked --lib transport::tcp::tests
           cargo +stable test --locked --lib media::encoder::
           cargo +stable test --locked --lib session::refresh_cap_tests
+          cargo +stable test --locked --lib vr::
+          cargo +stable check --locked --bins
+      - name: Validate SteamVR driver and generated shader
+        env:
+          OPENVR_VERSION: v2.15.6
+          VULKAN_INCLUDE: /usr/include
+        run: |
+          set -euo pipefail
+          export OPENVR_INCLUDE="$RUNNER_TEMP/openvr-headers"
+          mkdir -p "$OPENVR_INCLUDE"
+          curl --retry 5 --retry-all-errors -fsSL "https://raw.githubusercontent.com/ValveSoftware/openvr/${OPENVR_VERSION}/headers/openvr_driver.h" -o "$OPENVR_INCLUDE/openvr_driver.h"
+          bash steamvr-driver/build.sh
