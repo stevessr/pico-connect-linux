@@ -83,12 +83,12 @@ vec3 srgb_to_linear(vec3 c) {
     return mix(lo, hi, step(vec3(0.04045), c));
 }
 
-vec3 fetch_linear(vec2 uv) {
-    vec3 rgb = clamp(texture(u_eye_tex, uv).rgb, vec3(0.0), vec3(1.0));
+vec4 fetch_linear(vec2 uv) {
+    vec4 rgba = clamp(texture(u_eye_tex, uv), vec4(0.0), vec4(1.0));
     if (pc.decode_srgb != 0) {
-        rgb = srgb_to_linear(rgb);
+        rgba.rgb = srgb_to_linear(rgba.rgb);
     }
-    return rgb;
+    return rgba;
 }
 
 void main() {
@@ -131,7 +131,7 @@ void main() {
     vec2 tex_sz = vec2(textureSize(u_eye_tex, 0));
     float max_span = max(length(dx * tex_sz), length(dy * tex_sz));
 
-    vec3 acc = vec3(0.0);
+    vec4 acc = vec4(0.0);
     if (max_span <= 1.25) {
         // Near 1:1 native sampling in fovea center: single hardware bilinear tap preserves maximum sharpness
         acc = fetch_linear(sample_uv);
@@ -155,5 +155,5 @@ void main() {
         acc *= 0.0625;
     }
 
-    out_color = vec4(acc, 1.0);
+    out_color = acc;
 }
