@@ -483,7 +483,7 @@ pub async fn start_server_runtime(
     {
         let st_c = Arc::clone(&status);
         let mgr_c = vdisp_mgr.clone();
-        let prewarm_portal = crate::desktop::capture::needs_physical_portal(cfg.capture_source);
+        let prewarm_portal = crate::desktop::capture::needs_physical_portal(cfg.capture_source, cfg.encoder_backend);
         tokio::spawn(async move {
             let mut displays = tokio::task::spawn_blocking(detect_displays)
                 .await

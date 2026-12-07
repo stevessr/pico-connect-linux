@@ -67,3 +67,12 @@ is not currently usable for two-handed desktop input:
   with `pointerCount = 1` and tracks a single window-level `EventWindow` state (`mLastAction`, `mDownTime`,
   `mDownX`/`mDownY`) rather than per-`deviceId` state, so simultaneous two-handed presses on the same
   desktop window overwrite each other's action state before reaching PICO Connect.
+
+### Experimental native desktop pipeline
+
+Build with PipeWire development headers, then set `PICO_NATIVE_DESKTOP=1` and select PipeWire/NVENC. The in-process worker consumes the latest negotiated single-plane DMA-BUF (or mapped RGB fallback), converts it to NV12 via Vulkan and passes the exported VRAM to a single CUDA/NVENC session. Native DMA-BUF modifiers are queried from NVIDIA Vulkan; implicit acquire fences and Vulkan external ownership transfers are used. Explicit SyncTimeline and multi-plane imports are not supported. Set `PICO_NATIVE_DMABUF=0` to force mapped RGB. Existing GStreamer and screencopy paths remain available. When PipeWire supplies reliable damage metadata, static frames skip conversion and encoding, with a periodic recovery frame. Disable with `PICO_DESKTOP_DAMAGE=0`. The native encoder adapts bitrate in place using TCP RTT, retransmits, and per-channel queue drops/age; disable with `PICO_DESKTOP_ABR=0`.
+
+
+### Portrait stream geometry
+
+Native niri HEVC keeps the full 1200×1920 active image, encoded at 1216×1920 with 16 black pixels on the right (NV12 pitch 1280 bytes). Codec/effective dimensions describe the padded texture, while render dimensions and applied display resolution describe the active image. Input defaults to compensation for coded-texture-normalized APK coordinates, with inverse mapping for reverse-control handoff. Set `PICO_DESKTOP_CODED_INPUT=0` if the headset already normalizes against the active image, or `PICO_DESKTOP_LEGACY_PADDING=1` for the original padded render geometry. Reconnect the headset to renegotiate; firmware behavior must be verified on hardware.

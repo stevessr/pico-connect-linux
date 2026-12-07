@@ -16,9 +16,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <dlfcn.h>
 #include <unistd.h>
 #include <vector>
+#include <string>
 
 namespace pico_nvenc {
 
@@ -90,8 +92,9 @@ public:
               int& ext_mem_fd, uint64_t ext_mem_size, uint64_t buf_size,
               uint32_t eye_w, uint32_t eye_h, uint32_t fps,
               uint32_t codec, uint32_t per_eye_bitrate_kbps,
-              std::string* err_out = nullptr) {
+              std::string* err_out = nullptr, uint32_t desktop_pitch = 0) {
         Shutdown();
+        desktop_pitch_ = desktop_pitch;
 
         auto fail = [&](const char* msg) -> bool {
             if (err_out) *err_out = msg;
@@ -115,6 +118,7 @@ public:
         if (pfn_cu_dev_get_(&chosen_dev, 0) != CUDA_SUCCESS) {
             return fail("cuDeviceGet(0) failed");
         }
+        bool matched_uuid = false;
         if (has_uuid && pfn_cu_dev_uuid_) {
             for (int i = 0; i < dev_count; ++i) {
                 CUdevice d = 0;
@@ -123,10 +127,13 @@ public:
                     pfn_cu_dev_uuid_(&u, d) == CUDA_SUCCESS &&
                     std::memcmp(u.bytes, vk_uuid, 16) == 0) {
                     chosen_dev = d;
+                    matched_uuid = true;
                     break;
                 }
             }
         }
+
+        if (desktop_pitch_ && (!has_uuid || !matched_uuid)) return fail("Vulkan/CUDA GPU UUID mismatch");
 
         // Create dedicated CUDA context (CU_CTX_SCHED_AUTO = 0)
         if (pfn_cu_ctx_create_(&cu_ctx_, 0, chosen_dev) != CUDA_SUCCESS || !cu_ctx_) {
@@ -138,7 +145,7 @@ public:
         hd.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD;
         hd.handle.fd = ext_mem_fd;
         hd.size = ext_mem_size;
-        hd.flags = 0;
+        hd.flags = desktop_pitch_ ? 1u : 0u; // CUDA dedicated external memory
         if (pfn_cu_import_ext_mem_(&ext_mem_, &hd) != CUDA_SUCCESS) {
             PopCtx();
             return fail("cuImportExternalMemory(OPAQUE_FD) failed");
@@ -162,13 +169,14 @@ public:
             return fail("NvEncodeAPICreateInstance failed");
         }
 
-        const uint64_t eye_stride_bytes = static_cast<uint64_t>(eye_w) * static_cast<uint64_t>(eye_h) * 4ULL;
-        if (buf_size < eye_stride_bytes * 2ULL) {
+        const uint64_t eye_stride_bytes = desktop_pitch_ ? uint64_t(desktop_pitch_) * eye_h * 3 / 2 : uint64_t(eye_w) * eye_h * 4;
+        const int session_count = desktop_pitch_ ? 1 : 2;
+        if (buf_size < eye_stride_bytes * session_count) {
             PopCtx();
-            return fail("external buffer smaller than 2x eye RGBA");
+            return fail("external buffer smaller than encoder input");
         }
 
-        for (int eye = 0; eye < 2; ++eye) {
+        for (int eye = 0; eye < session_count; ++eye) {
             CUdeviceptr eye_ptr = dev_ptr_ + static_cast<CUdeviceptr>(eye) * eye_stride_bytes;
             if (!InitEyeSession(eye, eye_ptr, eye_w, eye_h, fps, codec, per_eye_bitrate_kbps, err_out)) {
                 PopCtx();
@@ -196,7 +204,7 @@ public:
         if (!PushCtx()) return false;
 
         const uint32_t safe_fps = fps_ > 0 ? fps_ : 90;
-        for (int eye = 0; eye < 2; ++eye) {
+        for (int eye = 0; eye < (desktop_pitch_ ? 1 : 2); ++eye) {
             auto& s = eyes_[eye];
             if (!s.encoder) {
                 PopCtx();
@@ -206,7 +214,7 @@ public:
             new_cfg.version = NV_ENC_CONFIG_VER;
             new_cfg.rcParams.averageBitRate = new_per_eye_bitrate_kbps * 1000u;
             new_cfg.rcParams.maxBitRate = new_per_eye_bitrate_kbps * 1000u;
-            new_cfg.rcParams.vbvBufferSize = (new_per_eye_bitrate_kbps * 1000u * 2u) / safe_fps;
+            new_cfg.rcParams.vbvBufferSize = (new_per_eye_bitrate_kbps * 1000u * (desktop_pitch_ ? 3u : 2u)) / safe_fps;
             new_cfg.rcParams.vbvInitialDelay = new_cfg.rcParams.vbvBufferSize;
 
             NV_ENC_INITIALIZE_PARAMS new_init = s.init_params;
@@ -256,7 +264,7 @@ public:
         pic.version = NV_ENC_PIC_PARAMS_VER;
         pic.inputWidth = width_;
         pic.inputHeight = height_;
-        pic.inputPitch = width_ * 4u;
+        pic.inputPitch = desktop_pitch_ ? desktop_pitch_ : width_ * 4u;
         pic.encodePicFlags = force_idr ? (NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS) : 0u;
         pic.frameIdx = s.frame_idx++;
         pic.inputTimeStamp = s.frame_idx;
@@ -412,7 +420,14 @@ private:
         }
         // P1 + ULTRA_LOW_LATENCY finishes 2x 1600x1600 HEVC eyes in ~3.8 ms (rock-solid 90.0 FPS);
         // P4 + Spatial AQ took ~9.7 ms for 2 eyes, blowing the 11.1 ms 90 Hz budget and dropping to 84 FPS.
-        GUID preset_guid = NV_ENC_PRESET_P1_GUID;
+        GUID preset_guid = desktop_pitch_ ? NV_ENC_PRESET_P3_GUID : NV_ENC_PRESET_P1_GUID;
+        // Keep P3 as the quality default; latency/power-sensitive desktops may
+        // explicitly pick P2 or P1. Never affect the SteamVR preset.
+        if (desktop_pitch_) {
+            const char* preset = std::getenv("PICO_DESKTOP_NVENC_PRESET");
+            if (preset && std::strcmp(preset, "p1") == 0) preset_guid = NV_ENC_PRESET_P1_GUID;
+            else if (preset && std::strcmp(preset, "p2") == 0) preset_guid = NV_ENC_PRESET_P2_GUID;
+        }
         NV_ENC_TUNING_INFO tuning = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
 
         NV_ENC_PRESET_CONFIG preset_cfg{};
@@ -438,15 +453,23 @@ private:
         enc_cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
         enc_cfg.rcParams.averageBitRate = bitrate_kbps * 1000u;
         enc_cfg.rcParams.maxBitRate = bitrate_kbps * 1000u;
-        enc_cfg.rcParams.vbvBufferSize = (bitrate_kbps * 1000u * 2u) / safe_fps;
+        enc_cfg.rcParams.vbvBufferSize = (bitrate_kbps * 1000u * (desktop_pitch_ ? 3u : 2u)) / safe_fps;
         enc_cfg.rcParams.vbvInitialDelay = enc_cfg.rcParams.vbvBufferSize;
         enc_cfg.rcParams.zeroReorderDelay = 1;
         enc_cfg.rcParams.lowDelayKeyFrameScale = 2;
+        if (desktop_pitch_) {
+            enc_cfg.rcParams.enableLookahead = 0;
+            enc_cfg.rcParams.lookaheadDepth = 0;
+            enc_cfg.rcParams.enableAQ = 1;
+            enc_cfg.rcParams.aqStrength = 6;
+            enc_cfg.rcParams.enableTemporalAQ = 0;
+        }
 
         if (codec == kCodecH264) {
             enc_cfg.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
             enc_cfg.encodeCodecConfig.h264Config.idrPeriod = enc_cfg.gopLength;
             enc_cfg.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
+            if (desktop_pitch_) enc_cfg.encodeCodecConfig.h264Config.enableFillerDataInsertion = 0;
             enc_cfg.encodeCodecConfig.h264Config.chromaFormatIDC = 1; // YUV 4:2:0
             enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.colourDescriptionPresentFlag = 1;
             enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
@@ -458,6 +481,7 @@ private:
             enc_cfg.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
             enc_cfg.encodeCodecConfig.hevcConfig.idrPeriod = enc_cfg.gopLength;
             enc_cfg.encodeCodecConfig.hevcConfig.repeatSPSPPS = 1;
+            if (desktop_pitch_) enc_cfg.encodeCodecConfig.hevcConfig.enableFillerDataInsertion = 0;
             enc_cfg.encodeCodecConfig.hevcConfig.chromaFormatIDC = 1; // YUV 4:2:0
             enc_cfg.encodeCodecConfig.hevcConfig.pixelBitDepthMinus8 = 0; // 8-bit
             enc_cfg.encodeCodecConfig.hevcConfig.hevcVUIParameters.colourDescriptionPresentFlag = 1;
@@ -512,9 +536,9 @@ private:
         reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
         reg.width = w;
         reg.height = h;
-        reg.pitch = w * 4u;
+        reg.pitch = desktop_pitch_ ? desktop_pitch_ : w * 4u;
         reg.resourceToRegister = reinterpret_cast<void*>(eye_ptr);
-        reg.bufferFormat = NV_ENC_BUFFER_FORMAT_ABGR;
+        reg.bufferFormat = desktop_pitch_ ? NV_ENC_BUFFER_FORMAT_NV12 : NV_ENC_BUFFER_FORMAT_ABGR;
         reg.bufferUsage = NV_ENC_INPUT_IMAGE;
         st = nv_fns_.nvEncRegisterResource(s.encoder, &reg);
         if (st != NV_ENC_SUCCESS) {
@@ -586,6 +610,7 @@ private:
     uint32_t fps_ = 0;
     uint32_t codec_ = 0;
     uint32_t bitrate_kbps_ = 0;
+    uint32_t desktop_pitch_ = 0;
 };
 
 } // namespace pico_nvenc

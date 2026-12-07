@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,17 @@ const MAX_PER_CHANNEL_VIDEO_BYTES: usize = 2 * 1024 * 1024;
 /// stutter that repeats exactly at the keyframe interval.
 const MAX_KEYFRAME_BYTES: usize = 4 * 1024 * 1024;
 const STALE_VIDEO_AGE: Duration = Duration::from_millis(100);
+
+// Keep compatibility mode available for congested wireless links. Cache once so
+// the frame hot path does not read the process environment on every packet.
+pub(crate) fn desktop_low_buffer() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("PICO_DESKTOP_LOW_BUFFER").is_none_or(|v| v != "0"))
+}
+
+fn desktop_frame_age(fps: u32) -> Duration {
+    Duration::from_micros((2_000_000 / u64::from(fps.clamp(15, 144))).clamp(12_000, 40_000))
+}
 const TCP_INFO_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const TCP_PURGE_COOLDOWN: Duration = Duration::from_millis(1000);
 const RECOVERY_WINDOW: Duration = Duration::from_secs(5);
@@ -53,6 +64,17 @@ const RECONNECT_HELLO_PEEK_TIMEOUT: Duration = Duration::from_millis(150);
 const RECONNECT_HELLO_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const CLIENT_RECONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1500);
 const CLIENT_RECONNECT_BACKOFF: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DesktopNetworkFeedback {
+    pub rtt_us: u32,
+    pub retrans: u32,
+    pub dropped: u64,
+    pub queue_age_us: u32,
+    pub unsent_bytes: u32,
+    pub pending_frames: usize,
+    pub needs_idr: bool,
+}
 
 /// Linux kernel `TCP_INFO` telemetry snapshot used for congestion detection on Wi-Fi links.
 #[derive(Debug, Clone, Copy, Default)]
@@ -93,6 +115,18 @@ pub fn read_tcp_info(_fd: i32) -> Option<TcpInfoSnapshot> {
     None
 }
 
+// SIOCOUTQNSD reports bytes not yet sent, unlike SIOCOUTQ which also
+// counts unacknowledged bytes. This exposes kernel-side bufferbloat.
+#[cfg(target_os = "linux")]
+fn tcp_unsent_bytes(fd: i32) -> u32 {
+    let mut bytes: libc::c_int = 0;
+    if unsafe { libc::ioctl(fd, 0x894B as libc::c_ulong, &mut bytes) } == 0 {
+        bytes.max(0) as u32
+    } else { 0 }
+}
+#[cfg(not(target_os = "linux"))]
+fn tcp_unsent_bytes(_fd: i32) -> u32 { 0 }
+
 /// Evaluate whether a `TCP_INFO` sample indicates severe Wi-Fi congestion warranting a stale-frame purge.
 fn is_tcp_congested(prev: Option<TcpInfoSnapshot>, cur: TcpInfoSnapshot) -> bool {
     let retrans_delta = prev
@@ -111,6 +145,8 @@ fn is_tcp_congested(prev: Option<TcpInfoSnapshot>, cur: TcpInfoSnapshot) -> bool
 struct QueuedVideoPacket {
     pkt: TransportPacket,
     enqueued_at: Instant,
+    max_age: Duration,
+    is_keyframe: bool,
 }
 
 #[derive(Default)]
@@ -119,6 +155,8 @@ struct ChannelVideoState {
     total_bytes: usize,
     keyframe_gated: bool,
     awaiting_keyframe: bool,
+    dropped: u64,
+    native_desktop: bool,
 }
 
 #[derive(Default)]
@@ -148,6 +186,7 @@ impl VideoQueueInner {
         state.items.clear();
         state.total_bytes = 0;
         if mark_awaiting_kf && count > 0 && state.keyframe_gated {
+            state.dropped = state.dropped.saturating_add(count as u64);
             state.awaiting_keyframe = true;
         }
         (count, bytes, oldest_ms)
@@ -161,6 +200,9 @@ pub struct QueuedVideoQueue {
     notify: Notify,
     closed: AtomicBool,
     overflowed: AtomicBool,
+    rtt_us: AtomicU32,
+    retrans: AtomicU32,
+    unsent_bytes: AtomicU32,
 }
 
 impl QueuedVideoQueue {
@@ -170,6 +212,9 @@ impl QueuedVideoQueue {
             notify: Notify::new(),
             closed: AtomicBool::new(false),
             overflowed: AtomicBool::new(false),
+            rtt_us: AtomicU32::new(0),
+            retrans: AtomicU32::new(0),
+            unsent_bytes: AtomicU32::new(0),
         }
     }
 
@@ -179,14 +224,18 @@ impl QueuedVideoQueue {
     }
 
     pub fn push(&self, pkt: TransportPacket) -> bool {
-        self.push_internal(pkt, false, false)
+        self.push_internal(pkt, false, false, None)
     }
 
     pub fn push_frame(&self, pkt: TransportPacket, is_keyframe: bool) -> bool {
-        self.push_internal(pkt, is_keyframe, true)
+        self.push_internal(pkt, is_keyframe, true, None)
     }
 
-    fn push_internal(&self, pkt: TransportPacket, is_keyframe: bool, keyframe_gated: bool) -> bool {
+    fn push_desktop_frame(&self, pkt: TransportPacket, is_keyframe: bool, fps: u32) -> bool {
+        self.push_internal(pkt, is_keyframe, true, Some(desktop_frame_age(fps)))
+    }
+
+    fn push_internal(&self, pkt: TransportPacket, is_keyframe: bool, keyframe_gated: bool, desktop_age: Option<Duration>) -> bool {
         if self.closed.load(Ordering::Acquire) {
             return false;
         }
@@ -208,15 +257,20 @@ impl QueuedVideoQueue {
                 state.items.clear();
                 state.total_bytes = 0;
             }
-            state.awaiting_keyframe = false;
-            // Keyframes get their own, larger budget instead of the per-frame P-frame limit.
+            // Dropping an oversized IDR also invalidates its dependent P-frames.
             if sz > MAX_KEYFRAME_BYTES {
+                state.dropped = state.dropped.saturating_add(1);
+                state.awaiting_keyframe = state.keyframe_gated;
+                if !state.native_desktop { self.overflowed.store(true, Ordering::Release); }
                 return false;
             }
+            state.awaiting_keyframe = false;
             state.total_bytes += sz;
             state.items.push_back(QueuedVideoPacket {
                 pkt,
                 enqueued_at: now,
+                max_age: STALE_VIDEO_AGE,
+                is_keyframe: true,
             });
             g.ensure_rr(ch);
             drop(g);
@@ -238,14 +292,27 @@ impl QueuedVideoQueue {
         } else {
             MAX_PER_CHANNEL_VIDEO_BYTES
         };
-        if state.items.len() >= MAX_PER_CHANNEL_VIDEO_PACKETS
+        // Desktop normally has one waiting P-frame; permit an additional frame
+        // behind an IDR so the decoder can recover without immediately dropping it.
+        let packet_limit = if desktop_age.is_some() {
+            if state.items.front().is_some_and(|q| q.is_keyframe) { 2 } else { 1 }
+        } else {
+            MAX_PER_CHANNEL_VIDEO_PACKETS
+        };
+        if state.items.len() >= packet_limit
             || state.total_bytes.saturating_add(sz) > byte_limit
         {
             if state.keyframe_gated {
-                state.items.clear();
-                state.total_bytes = 0;
+                state.dropped = state.dropped.saturating_add(1);
+                // Preserve a queued recovery IDR and its first dependent frame.
+                // The rejected P-frame breaks the chain; accept nothing else until an IDR.
+                if !state.native_desktop && (desktop_age.is_none() || !state.items.front().is_some_and(|q| q.is_keyframe)) {
+                    state.dropped = state.dropped.saturating_add(state.items.len() as u64);
+                    state.items.clear();
+                    state.total_bytes = 0;
+                }
                 state.awaiting_keyframe = true;
-                self.overflowed.store(true, Ordering::Release);
+                if !state.native_desktop { self.overflowed.store(true, Ordering::Release); }
             }
             return false;
         }
@@ -253,6 +320,8 @@ impl QueuedVideoQueue {
         state.items.push_back(QueuedVideoPacket {
             pkt,
             enqueued_at: now,
+            max_age: desktop_age.unwrap_or(STALE_VIDEO_AGE),
+            is_keyframe: false,
         });
         g.ensure_rr(ch);
         drop(g);
@@ -297,9 +366,12 @@ impl QueuedVideoQueue {
 
     /// Purge all queued video packets (matches official `DropQueuedMediaData`).
     /// Returns `(dropped_packets, dropped_bytes, oldest_age_ms)`.
-    pub fn purge_all(&self) -> (usize, usize, u64) {
+    pub fn purge_all(&self) -> (usize, usize, u64) { self.purge_channels(true) }
+
+    fn purge_channels(&self, include_native: bool) -> (usize, usize, u64) {
         let mut g = self.inner.lock().unwrap();
-        let keys: Vec<u8> = g.channels.keys().copied().collect();
+        let keys: Vec<u8> = g.channels.iter().filter_map(|(&ch, s)|
+            (include_native || !s.native_desktop).then_some(ch)).collect();
         let mut total_cnt = 0usize;
         let mut total_bytes = 0usize;
         let mut max_oldest = 0u64;
@@ -309,12 +381,29 @@ impl QueuedVideoQueue {
             total_bytes += b;
             max_oldest = max_oldest.max(oldest);
         }
-        g.rr_order.clear();
+        if include_native { g.rr_order.clear(); }
+        else { let pending: std::collections::HashSet<u8> = g.channels.iter().filter_map(|(&ch, s)| (!s.items.is_empty()).then_some(ch)).collect(); g.rr_order.retain(|ch| pending.contains(ch)); }
         (total_cnt, total_bytes, max_oldest)
     }
 
+    // A popped frame was discarded before writing: even if the queue is now empty,
+    // the next inter-frame depends on the dropped frame. Gate only this channel.
+    fn purge_after_dropped_frame(&self, channel: u8) -> (usize, usize, u64, bool) {
+        let mut g = self.inner.lock().unwrap();
+        let dropped = g.clear_channel(channel, true);
+        let mut native = false;
+        if let Some(state) = g.channels.get_mut(&channel) {
+            state.awaiting_keyframe = state.keyframe_gated;
+            state.dropped = state.dropped.saturating_add(1);
+            native = state.native_desktop;
+        }
+        g.rr_order.retain(|&ch| ch != channel);
+        if !native { self.overflowed.store(true, Ordering::Release); }
+        (dropped.0, dropped.1, dropped.2, !native)
+    }
+
     /// If a channel's head-of-queue video packet is older than `max_age`, purge that channel.
-    pub fn purge_if_stale(&self, max_age: Duration) -> (usize, usize, u64) {
+    pub fn purge_if_stale(&self, max_age: Duration) -> (usize, usize, u64, bool) {
         let now = Instant::now();
         let mut g = self.inner.lock().unwrap();
         let stale_channels: Vec<u8> = g
@@ -322,19 +411,40 @@ impl QueuedVideoQueue {
             .iter()
             .filter_map(|(&ch, st)| {
                 let front = st.items.front()?;
-                (now.saturating_duration_since(front.enqueued_at) > max_age).then_some(ch)
+                (now.saturating_duration_since(front.enqueued_at) > max_age.min(front.max_age)).then_some(ch)
             })
             .collect();
         let mut total_cnt = 0usize;
         let mut total_bytes = 0usize;
         let mut max_oldest = 0u64;
+        let mut needs_global_resync = false;
         for ch in stale_channels {
+            needs_global_resync |= g.channels.get(&ch).is_some_and(|s| !s.native_desktop);
             let (c, b, oldest) = g.clear_channel(ch, true);
             total_cnt += c;
             total_bytes += b;
             max_oldest = max_oldest.max(oldest);
         }
-        (total_cnt, total_bytes, max_oldest)
+        (total_cnt, total_bytes, max_oldest, needs_global_resync)
+    }
+
+    // Register the native producer before encoding, not after its first packet.
+    // It can skip unencoded frames when the queue is occupied and repair its own
+    // reference chain; transport-wide congestion must not flush its valid frames.
+    fn native_desktop_feedback(&self, channel: u8) -> DesktopNetworkFeedback {
+        let mut g = self.inner.lock().unwrap();
+        let state = g.channels.entry(channel).or_default();
+        state.native_desktop = true;
+        let state = Some(&*state);
+        DesktopNetworkFeedback {
+            rtt_us: self.rtt_us.load(Ordering::Relaxed),
+            retrans: self.retrans.load(Ordering::Relaxed),
+            unsent_bytes: self.unsent_bytes.load(Ordering::Relaxed),
+            dropped: state.map_or(0, |s| s.dropped),
+            pending_frames: state.map_or(0, |s| s.items.len()),
+            needs_idr: state.is_some_and(|s| s.awaiting_keyframe),
+            queue_age_us: state.and_then(|s| s.items.front()).map_or(0, |q| q.enqueued_at.elapsed().as_micros().min(u128::from(u32::MAX)) as u32),
+        }
     }
 
     pub fn close(&self) {
@@ -396,6 +506,13 @@ impl PeerSender {
             peer_addr,
             is_usb: false,
             resync_rx: Some(resync_rx),
+        }
+    }
+
+    pub(crate) fn desktop_network_feedback(&self, channel: u8) -> Option<DesktopNetworkFeedback> {
+        match &self.video_tx {
+            VideoTx::Managed(q) => Some(q.native_desktop_feedback(channel)),
+            VideoTx::Mpsc(_) => None,
         }
     }
 
@@ -496,6 +613,25 @@ impl PeerSender {
         match &self.video_tx {
             VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
             VideoTx::Managed(q) => q.push(TransportPacket { channel, payload }),
+        }
+    }
+
+    /// Desktop-specific low-buffer path; VR and generic video retain their queue policy.
+    pub fn try_send_desktop_frame(&self, channel: u8, payload: Bytes, is_keyframe: bool, fps: u32) -> bool {
+        if let VideoTx::Managed(q) = &self.video_tx {
+            if let Some(s) = q.inner.lock().unwrap().channels.get_mut(&channel) { s.native_desktop = false; }
+        }
+        self.try_send_native_desktop_frame(channel, payload, is_keyframe, fps)
+    }
+
+    pub(crate) fn try_send_native_desktop_frame(&self, channel: u8, payload: Bytes, is_keyframe: bool, fps: u32) -> bool {
+        if !desktop_low_buffer() {
+            return self.try_send_video_frame(channel, payload, is_keyframe);
+        }
+        Self::dump_video_packet(channel, &payload);
+        match &self.video_tx {
+            VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
+            VideoTx::Managed(q) => q.push_desktop_frame(TransportPacket { channel, payload }, is_keyframe, fps),
         }
     }
 
@@ -892,6 +1028,9 @@ async fn run_writer_half(
     peer_addr: String,
 ) -> (mpsc::Receiver<TransportPacket>, bool) {
     let raw_fd = write_half_raw_fd(&writer);
+    video_queue.rtt_us.store(0, Ordering::Relaxed);
+    video_queue.retrans.store(0, Ordering::Relaxed);
+    video_queue.unsent_bytes.store(0, Ordering::Relaxed);
     let mut frame_buf = BytesMut::with_capacity(64 * 1024);
     let mut tcp_tick = tokio::time::interval(TCP_INFO_POLL_INTERVAL);
     tcp_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -922,8 +1061,14 @@ async fn run_writer_half(
             // is idle - a burst of "purged stale video" drops is exactly the visible stutter.
             _ = tcp_tick.tick(), if last_tick_at.is_none_or(|t: Instant| t.elapsed() >= TCP_INFO_POLL_INTERVAL) => {
                 last_tick_at = Some(Instant::now());
+                let tcp_info = read_tcp_info(raw_fd);
+                video_queue.unsent_bytes.store(tcp_unsent_bytes(raw_fd), Ordering::Relaxed);
+                if let Some(cur) = tcp_info {
+                    video_queue.rtt_us.store(cur.rtt_us, Ordering::Relaxed);
+                    video_queue.retrans.store(cur.total_retrans, Ordering::Relaxed);
+                }
                 let cooldown_ok = last_purge.is_none_or(|t| t.elapsed() >= TCP_PURGE_COOLDOWN);
-                if video_queue.take_overflowed() && cooldown_ok {
+                if cooldown_ok && video_queue.take_overflowed() {
                     warn!(
                         peer = %peer_addr,
                         "{}",
@@ -934,9 +1079,9 @@ async fn run_writer_half(
                     continue;
                 }
                 // 1. Drop stale queued video if head-of-queue aged past STALE_VIDEO_AGE
-                let (stale_cnt, stale_bytes, oldest_ms) = video_queue.purge_if_stale(STALE_VIDEO_AGE);
+                let (stale_cnt, stale_bytes, oldest_ms, global_resync) = video_queue.purge_if_stale(STALE_VIDEO_AGE);
                 if stale_cnt > 0 {
-                    if cooldown_ok {
+                    if cooldown_ok && global_resync {
                         warn!(
                             peer = %peer_addr,
                             dropped = stale_cnt,
@@ -951,9 +1096,9 @@ async fn run_writer_half(
                     continue;
                 }
                 // 2. Poll Linux kernel TCP_INFO for RTT/cwnd saturation or retransmit spikes
-                if let Some(cur) = read_tcp_info(raw_fd) {
+                if let Some(cur) = tcp_info {
                     if is_tcp_congested(prev_info, cur) && cooldown_ok {
-                        let (cnt, bytes, oldest) = video_queue.purge_all();
+                        let (cnt, bytes, oldest) = video_queue.purge_channels(false);
                         if cnt > 0 {
                             warn!(
                                 peer = %peer_addr,
@@ -977,10 +1122,10 @@ async fn run_writer_half(
             }
             v = video_queue.pop_async() => match v {
                 Some(q) => {
-                    if q.enqueued_at.elapsed() > STALE_VIDEO_AGE {
-                        let (extra, extra_bytes, _) = video_queue.purge_all();
+                    if q.enqueued_at.elapsed() > q.max_age {
+                        let (extra, extra_bytes, _, global_resync) = video_queue.purge_after_dropped_frame(q.pkt.channel);
                         let cooldown_ok = last_purge.is_none_or(|t| t.elapsed() >= TCP_PURGE_COOLDOWN);
-                        if cooldown_ok {
+                        if cooldown_ok && global_resync {
                             warn!(
                                 peer = %peer_addr,
                                 dropped = extra + 1,
@@ -1012,14 +1157,14 @@ async fn run_writer_half(
             peer = %peer_addr,
             channel = pkt.channel,
             len = pkt.payload.len(),
-            "TCP TX"
+            "{}", crate::i18n::tr("TCP TX", "TCP 发送")
         );
 
         let write_res = tokio::select! {
             biased;
             res = cancel_rx.changed() => {
                 if res.is_err() || *cancel_rx.borrow() {
-                    debug!(peer = %peer_addr, "[reconnect-diag] cancelled in-flight TCP write");
+                    debug!(peer = %peer_addr, "{}", crate::i18n::tr("[reconnect-diag] cancelled in-flight TCP write", "[reconnect-diag] 已取消进行中的 TCP 写入"));
                     break;
                 }
                 Ok(())
@@ -1027,7 +1172,7 @@ async fn run_writer_half(
             res = writer.write_all(&frame_buf) => res,
         };
         if let Err(e) = write_res {
-            debug!(peer = %peer_addr, "TCP write error: {e}");
+            debug!(peer = %peer_addr, "{}", crate::tr_fmt!("TCP write error: {e}", "TCP 写入错误：{e}"));
             break;
         }
     }
@@ -1058,7 +1203,7 @@ async fn run_reader_half(
                 continue;
             }
             _ = in_tx.closed() => {
-                debug!(peer = %peer_addr, "TCP session dropped receiver, closing reader");
+                debug!(peer = %peer_addr, "{}", crate::i18n::tr("TCP session dropped receiver, closing reader", "TCP 会话接收端已释放；正在关闭读取端"));
                 session_closed = true;
                 break;
             }
@@ -1067,7 +1212,7 @@ async fn run_reader_half(
 
         match read_res {
             Ok(0) => {
-                debug!(peer = %peer_addr, "TCP peer closed connection");
+                debug!(peer = %peer_addr, "{}", crate::i18n::tr("TCP peer closed connection", "TCP 对端已关闭连接"));
                 break;
             }
             Ok(n) => {
@@ -1111,7 +1256,7 @@ async fn run_reader_half(
                 }
             }
             Err(e) => {
-                debug!(peer = %peer_addr, "TCP read error: {e}");
+                debug!(peer = %peer_addr, "{}", crate::tr_fmt!("TCP read error: {e}", "TCP 读取错误：{e}"));
                 break;
             }
         }
@@ -1326,10 +1471,10 @@ fn spawn_tcp_transport_internal(
                                 }
                             }
                             Ok(Err(e)) => {
-                                debug!(peer = %addr, "reconnect attempt failed: {e}");
+                                debug!(peer = %addr, "{}", crate::tr_fmt!("reconnect attempt failed: {e}", "重连尝试失败：{e}"));
                             }
                             Err(_) => {
-                                debug!(peer = %addr, "reconnect attempt timed out");
+                                debug!(peer = %addr, "{}", crate::i18n::tr("reconnect attempt timed out", "重连尝试超时"));
                             }
                         }
                         let sleep_dur = CLIENT_RECONNECT_BACKOFF
@@ -1460,6 +1605,83 @@ mod tests {
         assert_eq!(&head.pkt.payload[..1], &[5]);
         let next = q.try_pop().expect("P-frame after IDR");
         assert_eq!(&next.pkt.payload[..1], &[6]);
+    }
+
+    #[test]
+    fn dropped_popped_frame_gates_only_its_channel_even_when_empty() {
+        let q = QueuedVideoQueue::new();
+        let pkt = |channel| TransportPacket {
+            channel,
+            payload: Bytes::from_static(b"frame"),
+        };
+        assert!(q.push_frame(pkt(3), true));
+        assert!(q.push_frame(pkt(4), true));
+        assert_eq!(q.try_pop().unwrap().pkt.channel, 3);
+        assert_eq!(q.purge_after_dropped_frame(3).0, 0);
+        assert!(!q.push_frame(pkt(3), false));
+        assert!(q.push_frame(pkt(4), false));
+        assert!(q.take_overflowed());
+        assert!(q.push_frame(pkt(3), true));
+        assert!(q.push_frame(pkt(3), false));
+    }
+
+    #[test]
+    fn native_desktop_congestion_preserves_reference_prefix_and_other_displays() {
+        let q = QueuedVideoQueue::new();
+        let pkt = |channel| TransportPacket { channel, payload: Bytes::from_static(b"frame") };
+        q.native_desktop_feedback(3);
+        q.native_desktop_feedback(4);
+        assert!(q.push_desktop_frame(pkt(3), true, 90));
+        assert!(q.try_pop().unwrap().is_keyframe);
+        assert!(q.push_desktop_frame(pkt(3), false, 90));
+        assert_eq!(q.native_desktop_feedback(3).pending_frames, 1);
+        assert!(!q.push_desktop_frame(pkt(3), false, 90));
+        assert!(q.native_desktop_feedback(3).needs_idr);
+        assert!(q.push_desktop_frame(pkt(4), true, 90));
+        assert_eq!(q.purge_channels(false).0, 0);
+        assert_eq!(q.try_pop().unwrap().pkt.channel, 3);
+        assert_eq!(q.try_pop().unwrap().pkt.channel, 4);
+        assert!(!q.take_overflowed());
+        assert!(q.push_desktop_frame(pkt(3), true, 90));
+        assert!(!q.purge_after_dropped_frame(3).3);
+        assert!(q.native_desktop_feedback(3).needs_idr);
+        assert!(!q.take_overflowed());
+    }
+
+    #[test]
+    fn desktop_queue_has_one_pending_p_frame_and_protects_recovery_idr() {
+        let q = QueuedVideoQueue::new();
+        let pkt = |channel| TransportPacket { channel, payload: Bytes::from_static(b"frame") };
+        assert!(q.push_desktop_frame(pkt(3), true, 90));
+        assert!(q.push_desktop_frame(pkt(3), false, 90));
+        assert!(!q.push_desktop_frame(pkt(3), false, 90));
+        assert!(q.try_pop().unwrap().is_keyframe);
+        assert!(!q.try_pop().unwrap().is_keyframe);
+        assert!(!q.push_desktop_frame(pkt(3), false, 90));
+        assert!(q.push_desktop_frame(pkt(3), true, 90));
+        assert!(q.try_pop().unwrap().is_keyframe);
+        assert!(q.push_desktop_frame(pkt(3), false, 90));
+        assert!(!q.push_desktop_frame(pkt(3), false, 90));
+        assert!(q.try_pop().is_none());
+        // Normal VR queue is unchanged.
+        assert!(q.push_frame(pkt(4), true));
+        for _ in 0..3 { assert!(q.push_frame(pkt(4), false)); }
+    }
+
+    #[test]
+    fn desktop_frame_expiry_tracks_refresh_rate() {
+        assert_eq!(desktop_frame_age(60), Duration::from_micros(33_333));
+        assert_eq!(desktop_frame_age(90), Duration::from_micros(22_222));
+        let q = QueuedVideoQueue::new();
+        let pkt = TransportPacket { channel: 3, payload: Bytes::from_static(b"frame") };
+        assert!(q.push_desktop_frame(pkt, false, 90));
+        {
+            let mut g = q.inner.lock().unwrap();
+            g.channels.get_mut(&3).unwrap().items.front_mut().unwrap().enqueued_at =
+                Instant::now() - Duration::from_millis(30);
+        }
+        assert_eq!(q.purge_if_stale(STALE_VIDEO_AGE).0, 1);
+        assert!(q.try_pop().is_none());
     }
 
     #[test]

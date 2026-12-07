@@ -114,7 +114,8 @@ jobs:
             libgl1-mesa-dev \
             libegl1-mesa-dev \
             libfontconfig1-dev \
-            libvulkan-dev
+            libvulkan-dev \
+            libpipewire-0.3-dev glslang-tools spirv-tools
 
       - name: Check out repository
         uses: actions/checkout@v7

@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    build_desktop_shader()?;
+    build_native_desktop()?;
     let proto_root = PathBuf::from("proto");
     let protos = [
         "proto/service_detector/broadcast_message.proto",
@@ -37,5 +39,79 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut config = prost_build::Config::new();
     config.compile_protos(&protos, &[&proto_root])?;
+    Ok(())
+}
+
+fn build_native_desktop() -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+    println!("cargo:rustc-check-cfg=cfg(native_desktop)");
+    for path in ["src/desktop/native_pipewire.c", "src/desktop/native_nvenc.cpp",
+        "steamvr-driver/nvenc_direct.h", "steamvr-driver/third_party/nvEncodeAPI.h"] {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    println!("cargo:rerun-if-env-changed=PICO_REQUIRE_NATIVE_DESKTOP");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") { return Ok(()); }
+    let flags = Command::new("pkg-config").args(["--cflags", "libpipewire-0.3"]).output();
+    let Ok(flags) = flags else {
+        if std::env::var_os("PICO_REQUIRE_NATIVE_DESKTOP").is_some() { return Err("pkg-config required".into()); }
+        return Ok(());
+    };
+    if !flags.status.success() {
+        if std::env::var_os("PICO_REQUIRE_NATIVE_DESKTOP").is_some() { return Err("PipeWire development headers required".into()); }
+        println!("cargo:warning=native desktop disabled: install PipeWire development headers");
+        return Ok(());
+    }
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR missing")?);
+    let c = out.join("native_pipewire.o");
+    let cpp = out.join("native_nvenc.o");
+    let lib = out.join("libpico_native_desktop.a");
+    let cflags = String::from_utf8(flags.stdout)?;
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let cxx = std::env::var("CXX").unwrap_or_else(|_| "c++".into());
+    let ar = std::env::var("AR").unwrap_or_else(|_| "ar".into());
+    if !Command::new(cc).args(["-std=gnu11", "-O2", "-fPIC", "-c", "src/desktop/native_pipewire.c", "-o"])
+        .arg(&c).args(cflags.split_whitespace()).status()?.success() { return Err("native PipeWire build failed".into()); }
+    if !Command::new(cxx).args(["-std=c++17", "-O2", "-fPIC", "-c", "src/desktop/native_nvenc.cpp", "-o"])
+        .arg(&cpp).status()?.success() { return Err("native NVENC build failed".into()); }
+    if !Command::new(ar).arg("crs").arg(&lib).arg(&c).arg(&cpp).status()?.success() { return Err("native archive failed".into()); }
+    let libs = Command::new("pkg-config").args(["--libs", "libpipewire-0.3"]).output()?;
+    if !libs.status.success() { return Err("PipeWire linker flags unavailable".into()); }
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=pico_native_desktop");
+    for flag in String::from_utf8(libs.stdout)?.split_whitespace() {
+        if let Some(path) = flag.strip_prefix("-L") { println!("cargo:rustc-link-search=native={path}"); }
+        if let Some(lib) = flag.strip_prefix("-l") { println!("cargo:rustc-link-lib={lib}"); }
+    }
+    println!("cargo:rustc-link-lib=stdc++");
+    println!("cargo:rustc-link-lib=dl");
+    println!("cargo:rustc-cfg=native_desktop");
+    Ok(())
+}
+
+fn build_desktop_shader() -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+    let source = "src/desktop/shaders/bgra_to_nv12.comp";
+    let baseline = "src/desktop/shaders/bgra_to_nv12.spv";
+    println!("cargo:rerun-if-changed={source}");
+    println!("cargo:rerun-if-changed={baseline}");
+    println!("cargo:rerun-if-env-changed=PICO_REQUIRE_OPT_SHADER");
+    println!("cargo:rerun-if-env-changed=GLSLANG_VALIDATOR");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR missing")?)
+        .join("bgra_to_nv12_opt.spv");
+    let compiler = std::env::var_os("GLSLANG_VALIDATOR").unwrap_or_else(|| "glslangValidator".into());
+    match Command::new(compiler).args(["-V", "--target-env", "vulkan1.2", "-Os", "-o"])
+        .arg(&out).arg(source).status() {
+        Ok(status) if status.success() => {
+            if let Ok(status) = Command::new("spirv-val").args(["--target-env", "vulkan1.2"]).arg(&out).status() {
+                if !status.success() { return Err("optimized desktop shader validation failed".into()); }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            && std::env::var_os("PICO_REQUIRE_OPT_SHADER").is_none() => {
+            std::fs::copy(baseline, &out)?;
+            println!("cargo:warning=glslangValidator unavailable; using baseline desktop shader");
+        }
+        _ => return Err("optimized desktop shader compilation failed".into()),
+    }
     Ok(())
 }

@@ -58,3 +58,39 @@
   （`100000` 头显、`100001` 左手柄、`100002` 右手柄、`100003` 左裸手、`100004` 右裸手），但
   `XRShell` 的 `EventDispatcher` 在向窗口注入时固定使用 `pointerCount = 1`，且 `EventWindow` 仅维护
   单个窗口级状态（`mLastAction`、`mDownTime`、`mDownX`/`mDownY`），未按 `deviceId` 隔离；双手同时按在同一桌面窗口上时，状态会在 `XRShell` 注入层互相覆盖。
+
+### niri + NVIDIA 混合显卡低延迟模式
+
+自动采集模式下，NVENC 可用且物理输出未旋转、不需要 HEVC 右侧填充时，优先尝试 PipeWire / DMA-BUF / GL / NVENC；如果无法取得门户节点或 GPU 管线初始化失败，保留 wf-recorder 回退。虚拟 DRM 输出、旋转与填充输出继续使用原路径。若门户或跨 GPU 导入不稳定，可设置 `PICO_NIRI_PIPEWIRE=0` 或显式选择 `--capture screencopy`。建议先以 1920×1080、60 FPS 测试，然后比较 90 FPS；检查日志中的采集路径、实际帧率以及编码器，不能只凭检测到 NVIDIA 设备就认定零拷贝成功。
+
+默认启用桌面极低缓冲模式（`PICO_DESKTOP_LOW_BUFFER=0` 可回退）：NVENC 单帧 VBV、零 lookahead、普通 TCP 视频帧最多一帧等待发送，IDR 后允许额外一帧；普通帧过期阈值约两个刷新周期（60 FPS 为 33 ms，90 FPS 为 22 ms），IDR 保留原 100 ms 上限。拥塞时跳帧并等待 IDR 恢复，可能降低画质或短暂冻结；不会破坏 TCP 报文边界。VR 传输策略不变。
+
+### 原生桌面实验路径与 Wi-Fi 6 ABR
+
+安装 PipeWire 开发头文件后构建（Arch/CachyOS: `pipewire`；Ubuntu: `libpipewire-0.3-dev`）。用 `PICO_NATIVE_DESKTOP=1 pico-connect-linux --capture pipewire --encoder nvenc` 试用。不使用 gst-launch/FFmpeg 子进程；Vulkan 转换为 NV12，CUDA 导入 Vulkan 输出显存，单路 NVENC 同步编码。优先尝试由 NVIDIA Vulkan 查询的可采样单平面 DMA-BUF modifier，使用隐式 DMA-BUF fence 和 Vulkan 外部队列所有权同步；不支持多平面或 SyncTimeline，导入失败重新打开独占门户 FD 并回退原生映射 RGB（一次 CPU 到 GPU 上传），再回退 GStreamer。设置 `PICO_NATIVE_DMABUF=0` 强制原生 SHM。混合显卡下必须实测与已有 GL 路径的性能差异。只支持未旋转、无裁剪的 H.264/HEVC 物理输出；故障回到原路径。原生路径中 Damage 元数据可用时跳过无变化画面，静态画面每秒保留恢复帧；`PICO_DESKTOP_DAMAGE=0` 禁用。Wi-Fi ABR 每 250ms 读取 TCP RTT、重传、内核未发送字节（SIOCOUTQNSD）、该显示器视频丢弃与排队年龄，拥塞降低 10%/25%，稳定约 2 秒后小步恢复，不超过协商码率；`PICO_DESKTOP_ABR=0` 禁用。AX1800 是 PHY 等级，非可用视频吞吐；建议从 1080p90 25–40 Mbps 开始。
+
+原生日志每 5 秒报告转换/编码平均耗时、发送帧数和跳过帧数；这些仅为主机侧指标，不包含头显解码与呈现。
+### 多显示器屏幕共享授权
+
+默认在后台一次申请物理显示器多选授权，勾选全部显示器与“记住该选择”，首次点击分享后由门户发放 restore token；之后复用授权。应用不能代替用户确认 GNOME ScreenCast 门户。编码失败只切换采集/编码路径，不重启其他显示器共用的门户会话；只有门户远端连接实际失败时才尝试恢复会话。若只授权部分显示器，记录未映射的显示器，不替用户修改门户的授权范围。
+
+### niri 免门户原生采集（默认 Auto）
+
+原生支持构建且 NVIDIA NVENC 可用时，niri Auto 默认尝试 wlr-screencopy v3 → DMA-BUF/SHM → Vulkan → NVENC，按输出名处理物理及新建 DRM 虚拟显示器，不预先请求 ScreenCast Portal。每屏仅一个可复用原始缓冲和一个进行中的采集；静态画面通过 copy_with_damage 等待更新。支持旋转及 HEVC 右填充。DMA-BUF 导入不兼容则重试 SHM，再回退旧 wf-recorder。`PICO_NATIVE_DESKTOP=0` 禁用原生；`PICO_NATIVE_DMABUF=0` 禁用 DMA-BUF；优先使用 compositor 的 linux-dmabuf feedback 所报告的主 GPU 分配 GBM 缓冲；`PICO_SCREENCOPY_RENDER_NODE=/dev/dri/renderD129` 可手动指定分配设备。显式 `--capture pipewire` 或 `PICO_NIRI_PIPEWIRE=1` 保留一次授权及 restore token 的 Portal 路径。只有实际被头显请求串流的显示器才开始采集。当前使用 wlr-screencopy v3，尚未实现 ext-image-copy-capture。
+
+### 原生桌面画质与抗闪烁调整
+
+原生编码采用 P3、空间 AQ、三帧大小的虚拟 VBV（不增加原始帧队列）、4 秒 GOP、无 B 帧及无 lookahead。拥塞先在编码前跳过新帧，保留待发送的参考帧链；独立检测每屏的 IDR 恢复。ABR 不再把整个连接的未发送数据按单屏码率换算为积压时间；在稳定约一秒后增加 10%（最多 6 Mbps），持续拥塞才显著降低，画质下限为目标的一半或 12 Mbps（不超过目标）。原生 Wi-Fi 桌面将主机 `--desktop-bitrate` 作为至少达到的初始目标，与头显请求取较高值，上限 80 Mbps/屏；USB 保持原上限。建议三屏先用 35–45 Mbps/屏，避免同时高动态画面挤满无线链路。
+### 竖屏与多屏 GPU 调度
+
+1200×1920 HEVC 仍协商 1216×1920 编码尺寸，但 NV12 显存行跨度独立对齐为 1280 字节，避免把协议尺寸和 GPU 内存布局混为一谈。最多使用 4 个实际可用 Vulkan 计算队列，逐屏等待自己的 GPU fence，不在正常资源回收时等待整个设备。输出日志包含物理输入尺寸/stride、旋转、编码尺寸、NV12 pitch、实际发送码率、IDR、拒绝帧与转换峰值耗时。若单屏仍闪烁，可设置 `PICO_NATIVE_SHM_OUTPUTS=DP-1`（替换为实际竖屏名称，逗号分隔多个）仅对此屏使用原生 SHM + Vulkan/NVENC，其他屏保持 DMA-BUF，无门户弹窗。
+
+### GPU 自适应与局部 Damage 转换
+
+默认开启独立于网络 ABR 的 GPU 自适应帧率：仅按实际转换+编码耗时采样，持续超过帧预算的 82% 时降档，恢复余量后逐步升回协商帧率（最多 144 FPS，通常最低 30 FPS，不超过原目标）。不会仅因为静态桌面或网络等待而降低 GPU 帧率。原生 Wayland 未旋转、未反转、1:1 DMA-BUF 支持局部 NV12 转换，合并 Damage 区域并按 32×16 工作组及色度边界扩展，使用 vkCmdDispatchBase 复用已编译 Shader；首帧、未知/大区域、旋转、缩放、SHM 及周期刷新仍全帧转换。`PICO_DESKTOP_GPU_ADAPTIVE=0` 禁用 GPU 调速；`PICO_DESKTOP_PARTIAL_DAMAGE=0` 禁用局部转换；`PICO_DESKTOP_NVENC_PRESET=p2` 或 `p1` 可优先降低编码成本（默认 P3 保持画质）。常规 ABR 与五秒性能统计已降为 DEBUG，使用 `RUST_LOG=pico_connect_linux::desktop::native_desktop=debug` 查看。局部转换不等于局部传输或 ROI 编码。
+
+新增像素精确 Shader 快速路径（含竖屏、镜像、Y 翻转）：原始尺寸匹配时用整数坐标 `texelFetch`，不需要归一化 UV 与双线性插值；真正缩放时保留原采样。Arch/CachyOS 安装 `glslang` 与 `spirv-tools` 后重新构建；CI/Release/Nix 已补编译依赖。未安装 glslangValidator 时使用内置原始 SPIR-V；`PICO_DESKTOP_FAST_SHADER=0` 可在运行时切回原始 Shader 进行 A/B 对照。PTX 并不直接加速 NVENC 硬件编码；当前优先避免 Intel/NVIDIA 跨 GPU 的额外导入与复制，尚未启用手写 CUDA PTX 转换路径。
+
+### 竖屏触控与编码尺寸
+
+原生 niri HEVC 保留实际有效画面分辨率：1200×1920 内容仍以 1216×1920 编码，右侧 16 像素黑边及 1280 字节 NV12 pitch 保留，不做对齐缩放。串流协议中的 VideoCodecConfig.width 与 effective_width 为 1216，render_width 与 DisplayStreamingParam.resolution.width 为 1200；布局与触控仍以实际逻辑输出为准。默认按 APK 的编码纹理归一化输入进行横向补偿：x_active=clamp(x_apk×1216/1200,0,1)，黑边夹紧在实际输出边缘，反向控制使用逆变换。无填充显示器保持 1:1。若头显固件已经将坐标归一化到有效画面，设置 PICO_DESKTOP_CODED_INPUT=0 禁用分离几何模式的补偿，避免重复校正。PICO_DESKTOP_LEGACY_PADDING=1 恢复旧的全部尺寸报告及输入补偿。需要重新连接头显验证其裁切和交互行为。其他采集后端保持原兼容逻辑。

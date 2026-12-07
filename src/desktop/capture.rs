@@ -91,7 +91,7 @@ pub fn strip_leading_aud(codec: VideoCodecType, au: Bytes) -> Bytes {
     }
 }
 
-fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u32, au: Bytes) -> Bytes {
+pub(super) fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u32, au: Bytes) -> Bytes {
     let t_ms = now_ms();
     let t_ns = now_ns();
     match package_type.kind {
@@ -139,6 +139,7 @@ fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u32, au: Byt
 fn emit_desktop_au(
     au: Bytes,
     codec: VideoCodecType,
+    fps: u32,
     package_type: VideoPacketFormat,
     frame_index: &mut u32,
     aus_this_run: &mut u64,
@@ -170,9 +171,14 @@ fn emit_desktop_au(
     {
         info!(display = %display_id, channel = ch, bytes = pkt.len(), "{msg}");
     }
-    sender.try_send_video_frame(ch, pkt, is_kf);
+    let accepted = sender.try_send_desktop_frame(ch, pkt, is_kf, fps);
     *frame_index = frame_index.wrapping_add(1);
-    *frames_sent += 1;
+    if accepted {
+        *frames_sent += 1;
+    } else if sender.is_usb() {
+        // USB has a plain bounded queue, not TCP's reference-aware recovery.
+        *awaiting_initial_idr = true;
+    }
 }
 
 /// Backends with good wlr-screencopy support (niri) prefer it in Auto when `wf-recorder` is
@@ -191,10 +197,67 @@ fn prefer_screencopy() -> bool {
         })
 }
 
-pub(crate) fn needs_physical_portal(source: CaptureSource) -> bool {
+// On hybrid NVIDIA laptops niri's PipeWire DMA-BUF path avoids wf-recorder's
+// SHM/NVENC path. Keep explicit capture choices and a compatibility opt-out.
+fn native_desktop_requested() -> bool {
+    cfg!(native_desktop) && std::env::var_os("PICO_NATIVE_DESKTOP").is_some_and(|v| v == "1")
+}
+
+fn prefer_niri_pipewire(backend: EncoderBackend) -> bool {
+    super::niri::active()
+        && effective_backend(backend) == EncoderBackend::Nvenc
+        && std::env::var_os("PICO_NIRI_PIPEWIRE").is_some_and(|v| v == "1")
+}
+
+pub(crate) fn native_desktop_quality_enabled(source: CaptureSource, backend: EncoderBackend) -> bool {
+    (matches!(source, CaptureSource::Auto | CaptureSource::Screencopy) && prefer_native_screencopy(backend))
+        || (source == CaptureSource::PipeWire && native_desktop_requested() && effective_backend(backend) == EncoderBackend::Nvenc)
+}
+
+/// Keep encoder padding separate from the desktop's advertised render geometry.
+/// The legacy setting retains the old padded render size for incompatible peers.
+pub(crate) fn native_desktop_separate_geometry(source: CaptureSource, backend: EncoderBackend) -> bool {
+    matches!(source, CaptureSource::Auto | CaptureSource::Screencopy)
+        && prefer_native_screencopy(backend)
+        && !hdr_test_mode()
+        && std::env::var_os("PICO_DESKTOP_LEGACY_PADDING").is_none_or(|v| v != "1")
+}
+
+fn prefer_native_screencopy(backend: EncoderBackend) -> bool {
+    cfg!(native_desktop) && super::niri::active()
+        && std::env::var_os("PICO_NATIVE_DESKTOP").is_none_or(|v| v != "0")
+        && effective_backend(backend) == EncoderBackend::Nvenc
+        && !prefer_niri_pipewire(backend)
+        && std::env::var_os("PICO_PW_NODE").is_none()
+}
+
+#[cfg(native_desktop)]
+fn native_transform(name: &str) -> Option<u32> {
+    Some(match name {
+        "Normal" => 0, "90" => 1, "180" => 2, "270" => 3,
+        "Flipped" => 4, "Flipped90" => 5, "Flipped180" => 6, "Flipped270" => 7,
+        _ => return None,
+    })
+}
+
+fn niri_gpu_candidate(
+    physical: bool,
+    managed_virtual: bool,
+    pad_right: u32,
+    cfg: &VideoEncoderConfig,
+) -> bool {
+    physical
+        && !managed_virtual
+        && pad_right == 0
+        && !cfg.bit_depth_10
+        && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
+}
+
+pub(crate) fn needs_physical_portal(source: CaptureSource, backend: EncoderBackend) -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some()
         && (source == CaptureSource::PipeWire
-            || (source == CaptureSource::Auto && !prefer_screencopy()))
+            || (source == CaptureSource::Auto
+                && (prefer_niri_pipewire(backend) || (!prefer_screencopy() && !prefer_native_screencopy(backend)))))
 }
 
 // wf-recorder hardcodes /tmp/wf-recorder-shared-* for its mmap buffers.
@@ -520,9 +583,59 @@ pub fn spawn_desktop_video_streamer(
     cfg.fps = cfg.fps.clamp(15, 144);
 
     tokio::spawn(async move {
-        let screencopy_output = vdisp_mgr.screencopy_target(&display_id).or(physical_output);
+        let managed_target = vdisp_mgr.screencopy_target(&display_id);
+        let niri_gpu = capture_source == CaptureSource::Auto
+            && prefer_niri_pipewire(cfg.backend)
+            && niri_gpu_candidate(
+                physical_output.is_some(),
+                managed_target.is_some(),
+                pad_right,
+                &cfg,
+            );
+        // Rotated outputs and HEVC widths requiring padding retain the proven
+        // screencopy path until the GL pipeline supports their exact geometry.
+        let niri_gpu = if niri_gpu {
+            let output = physical_output.clone().unwrap_or_default();
+            let codec = cfg.codec;
+            tokio::task::spawn_blocking(move || {
+                super::backend::primary().output_transform(&output).as_deref() == Some("Normal")
+                    && (native_desktop_requested() || nvenc_encoder(codec).is_some())
+            })
+            .await
+            .unwrap_or(false)
+        } else {
+            false
+        };
+        let screencopy_output = managed_target.or(physical_output);
+        let mut frame_index: u32 = 1;
+        #[cfg(native_desktop)]
+        if matches!(capture_source, CaptureSource::Auto | CaptureSource::Screencopy)
+            && prefer_native_screencopy(cfg.backend) && !cfg.bit_depth_10
+            && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
+            && let Some(output) = screencopy_output.as_ref() {
+            let name = output.clone();
+            let transform = tokio::task::spawn_blocking(move || {
+                native_transform(&super::backend::primary().output_transform(&name)?)
+            }).await.ok().flatten();
+            if let Some(transform) = transform {
+                let dma = std::env::var_os("PICO_NATIVE_DMABUF").is_none_or(|v| v != "0")
+                    && !std::env::var("PICO_NATIVE_SHM_OUTPUTS").is_ok_and(|names|
+                        names.split(',').any(|name| name.trim() == output.as_str()));
+                for use_dma in [true, false] {
+                    if use_dma && !dma { continue; }
+                    info!(%display_id, %output, use_dma, transform, pad_right, width = cfg.width, height = cfg.height, fps = cfg.fps, bitrate_kbps = cfg.bitrate_kbps, "{}", crate::i18n::tr("trying portal-free native niri screencopy / Vulkan / NVENC", "正在尝试免门户的原生 niri 屏幕采集 / Vulkan / NVENC"));
+                    frame_index = super::native_desktop::run_source(
+                        super::native_desktop::Source::Wayland(output.clone()), cfg.clone(), sender.clone(),
+                        video_channel.clone(), package_type, &mut stop_rx, &mut keyframe_rx,
+                        frame_index, use_dma, pad_right, transform).await;
+                    if *stop_rx.borrow() || stop_rx.has_changed().is_err() { return; }
+                }
+                warn!(%display_id, "{}", crate::i18n::tr("native niri capture failed; falling back to existing screencopy", "原生 niri 采集失败；正在回退至原有屏幕采集路径"));
+            }
+        }
         let resolved_capture = match capture_source {
-            CaptureSource::Auto if screencopy_output.is_some() && prefer_screencopy() => {
+            CaptureSource::Auto if niri_gpu => CaptureSource::PipeWire,
+            CaptureSource::Auto if screencopy_output.is_some() && (prefer_screencopy() || prefer_native_screencopy(cfg.backend)) => {
                 CaptureSource::Screencopy
             }
             CaptureSource::Screencopy if screencopy_output.is_none() => CaptureSource::PipeWire,
@@ -570,36 +683,43 @@ pub fn spawn_desktop_video_streamer(
                     .is_some();
 
             if has_pw {
-                run_gstreamer_pipewire_capture(
-                    display_id,
-                    vdisp_mgr,
+                let retry_screencopy = run_gstreamer_pipewire_capture(
+                    display_id.clone(),
+                    vdisp_mgr.clone(),
                     screencopy_output.clone(),
-                    video_channel,
+                    video_channel.clone(),
                     package_type,
-                    cfg,
-                    sender,
-                    keyframe_rx,
-                    stop_rx,
+                    cfg.clone(),
+                    sender.clone(),
+                    &mut keyframe_rx,
+                    &mut stop_rx,
+                    niri_gpu && prefer_screencopy(),
                 )
                 .await;
-                return;
+                if !retry_screencopy || *stop_rx.borrow() {
+                    return;
+                }
+                warn!(display = %display_id, "{}", crate::i18n::tr("GPU PipeWire initialization failed; falling back to niri screencopy", "GPU PipeWire 初始化失败；正在回退至 niri 屏幕采集"));
             } else {
                 warn!(
                     display = %display_id,
                     "{}",
-                    crate::i18n::tr("no PipeWire node_id or PICO_PW_NODE available; falling back to testsrc2 pattern", "没有可用的 PipeWire node_id 或 PICO_PW_NODE；回退到 testsrc2 测试画面")
+                    crate::i18n::tr("no PipeWire node available; trying capture fallback", "没有可用的 PipeWire 节点；尝试备用采集路径")
                 );
             }
         }
 
         let effective_capture = if resolved_capture == CaptureSource::PipeWire {
-            CaptureSource::TestPattern
+            if niri_gpu && screencopy_output.is_some() && prefer_screencopy() {
+                CaptureSource::Screencopy
+            } else {
+                CaptureSource::TestPattern
+            }
         } else {
             resolved_capture
         };
 
         let mut backend = effective_backend(cfg.backend);
-        let mut frame_index: u32 = 1;
         let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
         let scale_filter = if pad_right > 0 {
             format!(
@@ -869,6 +989,7 @@ pub fn spawn_desktop_video_streamer(
                             emit_desktop_au(
                                 au,
                                 cfg.codec,
+                                cfg.fps,
                                 package_type,
                                 &mut frame_index,
                                 &mut frames_this_run,
@@ -911,7 +1032,7 @@ pub fn spawn_desktop_video_streamer(
                         // capture client would take longer and interrupt every pending frame.
                         if !direct && last_kf_restart.elapsed() >= Duration::from_millis(250) {
                             last_kf_restart = Instant::now();
-                            debug!(display = %display_id, "keyframe requested by HMD -> restarting desktop encoder for immediate IDR");
+                            debug!(display = %display_id, "{}", crate::i18n::tr("keyframe requested by HMD -> restarting desktop encoder for immediate IDR", "头显请求关键帧；正在重启桌面编码器以立即生成 IDR"));
                             restart_for_keyframe = true;
                             break;
                         }
@@ -919,7 +1040,7 @@ pub fn spawn_desktop_video_streamer(
                     res = stdout.read(&mut buf) => {
                         match res {
                             Ok(0) => {
-                                debug!(display = %display_id, encoder = enc_name, frames = frames_this_run, "ffmpeg desktop stream EOF");
+                                debug!(display = %display_id, encoder = enc_name, frames = frames_this_run, "{}", crate::i18n::tr("ffmpeg desktop stream EOF", "FFmpeg 桌面视频流已结束"));
                                 break;
                             }
                             Ok(n) => {
@@ -928,6 +1049,7 @@ pub fn spawn_desktop_video_streamer(
                                     emit_desktop_au(
                                         au,
                                         cfg.codec,
+                                        cfg.fps,
                                         package_type,
                                         &mut frame_index,
                                         &mut frames_this_run,
@@ -940,31 +1062,15 @@ pub fn spawn_desktop_video_streamer(
                                         None,
                                     );
                                 }
-                                // Deliver every completed access unit right away. Waiting for a
-                                // "short read" to prove the pipe is drained lets a completed frame
-                                // sit in the splitter until the next read (up to a whole frame at
-                                // steady capture rates), which shows up as uneven pacing in the
-                                // headset. `flush_pending` only releases units the splitter already
-                                // knows are finished, so calling it here cannot split a frame.
-                                if let Some(au) = splitter.flush_pending() {
-                                    emit_desktop_au(
-                                        au,
-                                        cfg.codec,
-                                        package_type,
-                                        &mut frame_index,
-                                        &mut frames_this_run,
-                                        &mut frames_sent,
-                                        &video_channel,
-                                        &sender,
-                                        &mut last_sent_ch,
-                                        &mut awaiting_initial_idr,
-                                        &display_id,
-                                        None,
-                                    );
+                                // Reads may split large NALs. Flush the trailing data only
+                                // after the pipe has been quiet, rather than after every read.
+                                flush_pending = splitter.has_pending();
+                                if flush_pending {
+                                    flush_sleep.as_mut().reset(tokio::time::Instant::now() + AU_IDLE_FLUSH);
                                 }
                             }
                             Err(e) => {
-                                debug!(display = %display_id, "ffmpeg read error: {e}");
+                                debug!(display = %display_id, "{}", crate::tr_fmt!("ffmpeg read error: {e}", "FFmpeg 读取错误：{e}"));
                                 break;
                             }
                         }
@@ -1481,14 +1587,11 @@ pub struct NvencPipeline {
     pub encoder: NvencEncoder,
 }
 
-/// VBV/rate-control buffer in kbps for a CBR stream, sized to about two frames.
-///
-/// The buffer bounds how far one picture may exceed the average frame budget. With a quarter
-/// second of buffer a single frame could swallow hundreds of KB and still "fit" the average,
-/// which the headset receives as a burst followed by a stall; two frames is enough headroom for
-/// an IDR without letting the encoder run that far ahead.
+/// Desktop rate-control budget: one frame, or two with the compatibility switch.
+/// This is a virtual rate-control buffer, not a physical frame queue.
 fn vbv_kbps(rate_kbps: u32, fps: u32) -> u32 {
-    (rate_kbps * 2 / fps.max(1)).max(100)
+    let frames = if crate::transport::tcp::desktop_low_buffer() { 1 } else { 2 };
+    (rate_kbps.saturating_mul(frames) / fps.max(1)).max(100)
 }
 
 /// Frames between encoder IDRs in the streaming pipelines.
@@ -1548,6 +1651,8 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
             ]);
         }
         NvencInput::CudaScale | NvencInput::CpuScale => {
+            // Cap capture before any CPU crop/scale or CUDA upload as well.
+            a.extend(["!".into(), format!("video/x-raw,max-framerate={fps}/1")]);
             if let Some(c) = p.crop.filter(|c| !c.is_empty()) {
                 tail.extend([
                     "videocrop".into(),
@@ -1580,7 +1685,7 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
     a.extend([
         "!".into(),
         "queue".into(),
-        "max-size-buffers=2".into(),
+        "max-size-buffers=1".into(),
         // Only the buffer count may bound this queue. GStreamer's defaults additionally cap
         // it by time (1 s) and bytes (10 MB), which a 4K frame hits immediately; a queue
         // bounded by size counts effectively stops being leaky and buffers frames instead.
@@ -1594,7 +1699,13 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
         "!".into(),
         p.encoder.element.into(),
         "preset=p1".into(),
-        "tune=low-latency".into(),
+        if crate::transport::tcp::desktop_low_buffer() {
+            "tune=ultra-low-latency".into()
+        } else {
+            "tune=low-latency".into()
+        },
+        "rc-lookahead=0".into(),
+        format!("vbv-buffer-size={}", vbv_kbps(p.bitrate_kbps.clamp(4_000, 80_000), fps)),
         "zerolatency=true".into(),
         "rc-mode=cbr".into(),
         format!("bitrate={}", p.bitrate_kbps.clamp(4_000, 80_000)),
@@ -1611,16 +1722,8 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
     match p.encoder.parser {
         Some(parser) => a.extend(["!".into(), parser.into(), "config-interval=-1".into()]),
         None => {
-            // `nvautogpuh265enc` wraps the real encoder, so the shape/latency props have to be
-            // forwarded to it explicitly instead of being set on the element.
-            a.extend([
-                "-p".into(),
-                format!("gop-size={}", keyframe_interval(fps)),
-                "-p".into(),
-                "i-adapt=false".into(),
-                "-p".into(),
-                "aud=false".into(),
-            ]);
+            // gst-launch accepts element properties directly, not wf-recorder's -p flags.
+            // GOP, i-adapt and AUD were already set above.
             a.push("repeat-sequence-header=true".into());
         }
     }
@@ -1630,6 +1733,8 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
         "!".into(),
         "fdsink".into(),
         "fd=1".into(),
+        "sync=false".into(),
+        "async=false".into(),
     ]);
     a
 }
@@ -1656,14 +1761,14 @@ async fn run_gstreamer_pipewire_capture(
     package_type: VideoPacketFormat,
     cfg: VideoEncoderConfig,
     sender: PeerSender,
-    mut keyframe_rx: mpsc::Receiver<()>,
-    mut stop_rx: watch::Receiver<bool>,
-) {
+    keyframe_rx: &mut mpsc::Receiver<()>,
+    stop_rx: &mut watch::Receiver<bool>,
+    fallback_screencopy: bool,
+) -> bool {
     let mut backend = effective_backend(cfg.backend);
     let mut frame_index: u32 = 1;
     let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
     let mut skip_portal_fd = false;
-    let mut portal_reopens: u32 = 0;
     let mut direct_gst_nvenc = if backend == EncoderBackend::Nvenc {
         nvenc_encoder(cfg.codec)
     } else {
@@ -1675,6 +1780,17 @@ async fn run_gstreamer_pipewire_capture(
     // The headset was told this size; the encoder always outputs exactly it.
     let (out_w, out_h) = (cfg.width.max(2) & !1, cfg.height.max(2) & !1);
     let mut hdr_test_frame: Option<std::path::PathBuf> = None;
+    #[cfg(native_desktop)]
+    let try_native = native_desktop_requested()
+        && backend == EncoderBackend::Nvenc && !cfg.bit_depth_10 && !hdr_test_mode()
+        && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
+        && physical_output.as_ref().is_some_and(|name| {
+            super::backend::primary().output_transform(name).as_deref() == Some("Normal")
+        }) && (cfg.codec != VideoCodecType::KH265 || cfg.width.is_multiple_of(32));
+    #[cfg(native_desktop)]
+    let mut native_attempts = if try_native {
+        if std::env::var_os("PICO_NATIVE_DMABUF").is_none_or(|v| v != "0") { 2 } else { 1 }
+    } else { 0 };
 
     'pipeline_loop: while !*stop_rx.borrow() {
         let pw = match vdisp_mgr.open_pipewire_source(&display_id).await {
@@ -1690,12 +1806,23 @@ async fn run_gstreamer_pipewire_capture(
                     capture_size: None,
                 },
                 None => {
-                    warn!(display = %display_id, "PipeWire source unavailable on pipeline launch");
-                    break;
+                    warn!(display = %display_id, "{}", crate::i18n::tr("PipeWire source unavailable on pipeline launch", "启动管线时 PipeWire 采集源不可用"));
+                    return fallback_screencopy && frame_index == 1;
                 }
             },
         };
 
+        #[cfg(native_desktop)]
+        if native_attempts > 0 && pw.crop.is_none_or(|c| c.is_empty()) {
+            let dma = native_attempts == 2;
+            native_attempts -= 1;
+            info!(display = %display_id, dma, "{}", crate::i18n::tr("trying native PipeWire / Vulkan / NVENC desktop", "正在尝试原生 PipeWire / Vulkan / NVENC 桌面串流"));
+            frame_index = super::native_desktop::run(pw, cfg.clone(), sender.clone(), video_channel.clone(),
+                package_type, stop_rx, keyframe_rx, frame_index, dma).await;
+            if *stop_rx.borrow() { return false; }
+            // Native consumed its exclusive remote; reopen a fresh portal connection.
+            continue;
+        }
         let use_fd = pw.pw_fd.is_some() && !skip_portal_fd;
         let path_arg = format!("path={}", pw.node_id);
         // Never let WirePlumber link a different source (e.g. a USB capture card / webcam) when
@@ -1723,7 +1850,7 @@ async fn run_gstreamer_pipewire_capture(
                 let frame = hdr_test_frame_p010(out_w, out_h);
                 match std::fs::write(&path, frame) {
                     Ok(()) => hdr_test_frame = Some(path),
-                    Err(e) => warn!("HDR test chart not written: {e}"),
+                    Err(e) => warn!("{}", crate::tr_fmt!("HDR test chart not written: {e}", "HDR 测试图写入失败：{e}")),
                 }
             }
             let hdr_meta = if hdr_test && hdr_test_frame.is_some() {
@@ -1732,7 +1859,7 @@ async fn run_gstreamer_pipewire_capture(
                 None
             };
             let gst_args = if let (true, Some(frame)) = (hdr_test, hdr_test_frame.as_ref()) {
-                warn!(display = %display_id, metadata = ?hdr_meta, "HDR test mode: streaming a PQ / BT.2020 test chart instead of the desktop");
+                warn!(display = %display_id, metadata = ?hdr_meta, "{}", crate::i18n::tr("HDR test mode: streaming a PQ / BT.2020 test chart instead of the desktop", "HDR 测试模式：正在串流 PQ / BT.2020 测试图而非桌面"));
                 hdr_test_gst_args(
                     &frame.to_string_lossy(),
                     out_w,
@@ -1794,6 +1921,9 @@ async fn run_gstreamer_pipewire_capture(
                 Ok(c) => c,
                 Err(e) => {
                     warn!(display = %display_id, err = %e, "{}", crate::i18n::tr("gst-launch-1.0 spawn failed; falling back to FFmpeg", "gst-launch-1.0 启动失败；回退到 FFmpeg"));
+                    if fallback_screencopy && frame_index == 1 {
+                        return true;
+                    }
                     direct_gst_nvenc = None;
                     continue;
                 }
@@ -1816,15 +1946,28 @@ async fn run_gstreamer_pipewire_capture(
             let flush_sleep = tokio::time::sleep(AU_IDLE_FLUSH);
             tokio::pin!(flush_sleep);
             let mut pacing = FramePacing::default();
+            let startup_timeout = tokio::time::sleep(STREAM_STALL_TIMEOUT);
+            tokio::pin!(startup_timeout);
 
             loop {
                 tokio::select! {
+                    _ = &mut startup_timeout, if frames_this_run == 0 => {
+                        warn!(display = %display_id, "{}", crate::i18n::tr("GPU PipeWire startup stalled; trying fallback", "GPU PipeWire 启动超时；正在尝试备用路径"));
+                        break;
+                    }
                     _ = &mut flush_sleep, if flush_pending => {
                         flush_pending = false;
-                        if let Some(au) = splitter.flush_pending() {
+                        while let Some(au) = splitter.flush_pending() {
+                            let au = strip_leading_aud(cfg.codec, au);
+                            let au = match hdr_meta {
+                                Some(m) => insert_hevc_cll_sei(au, m.max_cll, m.max_fall),
+                                None => au,
+                            };
+                            let bytes = au.len();
                             emit_desktop_au(
                                 au,
                                 cfg.codec,
+                                cfg.fps,
                                 package_type,
                                 &mut frame_index,
                                 &mut frames_this_run,
@@ -1834,8 +1977,9 @@ async fn run_gstreamer_pipewire_capture(
                                 &mut last_sent_ch,
                                 &mut awaiting_initial_idr,
                                 &display_id,
-                                Some("first GPU PipeWire desktop video frame transmitted to HMD"),
+                                Some(crate::i18n::tr("first GPU PipeWire desktop video frame transmitted to HMD", "已向头显发送首帧 GPU PipeWire 桌面视频帧")),
                             );
+                            pacing.frame(bytes, &display_id);
                         }
                     }
                     res = stop_rx.changed() => {
@@ -1852,9 +1996,11 @@ async fn run_gstreamer_pipewire_capture(
                         }
                     }
                     Some(()) = keyframe_rx.recv() => {
-                        if last_kf_restart.elapsed() >= Duration::from_millis(250) {
+                        // Let startup finish and avoid a restart storm on repeated feedback.
+                        // The encoder also produces periodic IDRs, about once per second.
+                        if frames_this_run > 0 && last_kf_restart.elapsed() >= Duration::from_secs(1) {
                             last_kf_restart = Instant::now();
-                            debug!(display = %display_id, "keyframe requested -> restarting GPU PipeWire encoder for immediate IDR");
+                            debug!(display = %display_id, "{}", crate::i18n::tr("keyframe requested -> restarting GPU PipeWire encoder for immediate IDR", "收到关键帧请求；正在重启 GPU PipeWire 编码器以立即生成 IDR"));
                             restart_for_keyframe = true;
                             break;
                         }
@@ -1876,6 +2022,7 @@ async fn run_gstreamer_pipewire_capture(
                                     emit_desktop_au(
                                         au,
                                         cfg.codec,
+                                        cfg.fps,
                                         package_type,
                                         &mut frame_index,
                                         &mut frames_this_run,
@@ -1889,30 +2036,11 @@ async fn run_gstreamer_pipewire_capture(
                                     );
                                     pacing.frame(bytes, &display_id);
                                 }
-                                // Same as the wf-recorder path: release finished units immediately
-                                // instead of waiting for the next read or the idle timeout.
-                                while let Some(au) = splitter.flush_pending() {
-                                    let au = strip_leading_aud(cfg.codec, au);
-                                    let au = match hdr_meta {
-                                        Some(m) => insert_hevc_cll_sei(au, m.max_cll, m.max_fall),
-                                        None => au,
-                                    };
-                                    let bytes = au.len();
-                                    emit_desktop_au(
-                                        au,
-                                        cfg.codec,
-                                        package_type,
-                                        &mut frame_index,
-                                        &mut frames_this_run,
-                                        &mut frames_sent,
-                                        &video_channel,
-                                        &sender,
-                                        &mut last_sent_ch,
-                                        &mut awaiting_initial_idr,
-                                        &display_id,
-                                        None,
-                                    );
-                                    pacing.frame(bytes, &display_id);
+                                // A pipe read is not an access-unit boundary. Wait for a
+                                // short quiet period before flushing the trailing NAL.
+                                flush_pending = splitter.has_pending();
+                                if flush_pending {
+                                    flush_sleep.as_mut().reset(tokio::time::Instant::now() + AU_IDLE_FLUSH);
                                 }
                             }
                             Err(e) => {
@@ -1925,9 +2053,6 @@ async fn run_gstreamer_pipewire_capture(
             }
 
             let _ = gst_child.kill().await;
-            if frames_this_run > 0 {
-                portal_reopens = 0;
-            }
             if restart_for_keyframe {
                 continue;
             }
@@ -1937,11 +2062,8 @@ async fn run_gstreamer_pipewire_capture(
                     nv_zero_copy = false;
                     continue;
                 }
-                if use_fd && portal_reopens == 0 {
-                    portal_reopens += 1;
-                    warn!(display = %display_id, "{}", crate::i18n::tr("GPU PipeWire with portal fd=3 produced 0 frames; re-opening ScreenCast session", "使用门户 fd=3 的 GPU PipeWire 未输出帧；正在重新打开 ScreenCast 会话"));
-                    vdisp_mgr.reopen_physical().await;
-                    continue;
+                if fallback_screencopy && frame_index == 1 {
+                    return true;
                 }
                 if use_fd {
                     warn!(display = %display_id, "{}", crate::i18n::tr("GPU PipeWire with portal fd=3 produced 0 frames; retrying direct PipeWire socket", "使用门户 fd=3 的 GPU PipeWire 未输出帧；重试直连 PipeWire 套接字"));
@@ -1974,13 +2096,13 @@ async fn run_gstreamer_pipewire_capture(
             path_arg,
             no_fallback_arg,
             "do-timestamp=true".into(),
-            "keepalive-time=16".into(),
-            // Minimal source buffering (see the NVENC pipeline above); the fallback needs the
-            // keepalive because it re-timestamps here, not to hold frames.
+            format!("keepalive-time={}", (1000 / cfg.fps.max(1)).max(1)),
             "max-buffers=1".into(),
             "!".into(),
+            format!("video/x-raw,max-framerate={}/1", cfg.fps),
+            "!".into(),
             "queue".into(),
-            "max-size-buffers=2".into(),
+            "max-size-buffers=1".into(),
             "max-size-time=0".into(),
             "max-size-bytes=0".into(),
             "leaky=downstream".into(),
@@ -2058,7 +2180,7 @@ async fn run_gstreamer_pipewire_capture(
                 gst_caps,
             ]);
         }
-        gst_args.extend(["!".into(), "fdsink".into(), "fd=1".into()]);
+        gst_args.extend(["!".into(), "fdsink".into(), "fd=1".into(), "sync=false".into()]);
 
         let mut gst_cmd = Command::new("gst-launch-1.0");
         gst_cmd
@@ -2089,7 +2211,7 @@ async fn run_gstreamer_pipewire_capture(
                         break;
                     }
                 }
-                return;
+                return false;
             }
         };
         // Drop parent's copy of the exclusive PipeWire remote fd now that the child inherited fd 3.
@@ -2104,7 +2226,7 @@ async fn run_gstreamer_pipewire_capture(
                 None => {
                     let _ = gst_child.kill().await;
                     warn!(display = %display_id, "{}", crate::i18n::tr("failed to convert gst-launch stdout to raw fd", "将 gst-launch 标准输出转换为原始 fd 失败"));
-                    return;
+                    return false;
                 }
             };
 
@@ -2172,7 +2294,7 @@ async fn run_gstreamer_pipewire_capture(
                     continue;
                 }
                 warn!(display = %display_id, err = %e, "{}", crate::i18n::tr("ffmpeg unavailable", "ffmpeg 不可用"));
-                return;
+                return false;
             }
         };
 
@@ -2200,6 +2322,7 @@ async fn run_gstreamer_pipewire_capture(
                         emit_desktop_au(
                             au,
                             cfg.codec,
+                            cfg.fps,
                             package_type,
                             &mut frame_index,
                             &mut frames_this_run,
@@ -2209,7 +2332,7 @@ async fn run_gstreamer_pipewire_capture(
                             &mut last_sent_ch,
                             &mut awaiting_initial_idr,
                             &display_id,
-                            Some("first PipeWire desktop video frame transmitted to HMD"),
+                            Some(crate::i18n::tr("first PipeWire desktop video frame transmitted to HMD", "已向头显发送首帧 PipeWire 桌面视频帧")),
                         );
                     }
                 }
@@ -2230,7 +2353,7 @@ async fn run_gstreamer_pipewire_capture(
                 Some(()) = keyframe_rx.recv() => {
                     if last_kf_restart.elapsed() >= Duration::from_millis(250) {
                         last_kf_restart = Instant::now();
-                        debug!(display = %display_id, "keyframe requested -> restarting PipeWire encoder for immediate IDR");
+                        debug!(display = %display_id, "{}", crate::i18n::tr("keyframe requested -> restarting PipeWire encoder for immediate IDR", "收到关键帧请求；正在重启 PipeWire 编码器以立即生成 IDR"));
                         restart_for_keyframe = true;
                         break;
                     }
@@ -2246,6 +2369,7 @@ async fn run_gstreamer_pipewire_capture(
                                 emit_desktop_au(
                                     au,
                                     cfg.codec,
+                                    cfg.fps,
                                     package_type,
                                     &mut frame_index,
                                     &mut frames_this_run,
@@ -2258,7 +2382,7 @@ async fn run_gstreamer_pipewire_capture(
                                     Some(crate::i18n::tr("first PipeWire desktop video frame transmitted to HMD", "已向头显发送首帧 PipeWire 桌面视频帧")),
                                 );
                             }
-                            flush_pending = n < buf.len() && splitter.has_pending();
+                            flush_pending = splitter.has_pending();
                             if flush_pending {
                                 flush_sleep.as_mut().reset(tokio::time::Instant::now() + AU_IDLE_FLUSH);
                             }
@@ -2274,17 +2398,8 @@ async fn run_gstreamer_pipewire_capture(
 
         let _ = ff_child.kill().await;
         let _ = gst_child.kill().await;
-        if frames_this_run > 0 {
-            portal_reopens = 0;
-        }
 
         if restart_for_keyframe {
-            continue;
-        }
-        if frames_this_run == 0 && use_fd && portal_reopens == 0 {
-            portal_reopens += 1;
-            warn!(display = %display_id, "{}", crate::i18n::tr("PipeWire capture with portal fd=3 produced 0 frames; re-opening ScreenCast session", "使用门户 fd=3 的 PipeWire 采集未输出帧；正在重新打开 ScreenCast 会话"));
-            vdisp_mgr.reopen_physical().await;
             continue;
         }
         if frames_this_run == 0 && use_fd {
@@ -2308,11 +2423,26 @@ async fn run_gstreamer_pipewire_capture(
         }
         break;
     }
+    false
 }
 
 #[cfg(test)]
 mod direct_screencopy_tests {
     use super::*;
+
+    #[test]
+    fn niri_gpu_route_preserves_virtual_and_padded_output_geometry() {
+        let cfg = VideoEncoderConfig {
+            codec: VideoCodecType::KH265,
+            ..Default::default()
+        };
+        assert!(niri_gpu_candidate(true, false, 0, &cfg));
+        assert!(!niri_gpu_candidate(false, false, 0, &cfg));
+        assert!(!niri_gpu_candidate(true, true, 0, &cfg));
+        assert!(!niri_gpu_candidate(true, false, 16, &cfg));
+        let hdr = VideoEncoderConfig { bit_depth_10: true, ..cfg };
+        assert!(!niri_gpu_candidate(true, false, 0, &hdr));
+    }
 
     #[test]
     fn dmabuf_pipeline_uses_only_gpu_filters_and_the_compositors_device() {
@@ -2491,6 +2621,8 @@ mod direct_screencopy_tests {
         ));
         assert!(!a.iter().any(|x| x == "videocrop" || x == "cudaupload"));
         assert!(a.contains(&"bitrate=80000".to_string()));
+        assert!(a.contains(&"rc-lookahead=0".to_string()));
+        assert!(a.contains(&format!("vbv-buffer-size={}", vbv_kbps(80_000, 240))));
         // A finite GOP is the decoder's only resync point after any dropped frame.
         assert!(
             a.contains(&format!("gop-size={}", keyframe_interval(240))),
@@ -2501,10 +2633,10 @@ mod direct_screencopy_tests {
         assert!(a.contains(&"i-adapt=false".to_string()));
         assert!(a.contains(&"max-buffers=1".to_string()), "minimal source buffering");
         let q = a.iter().position(|x| x == "queue").unwrap();
-        assert_eq!(&a[q..q + 5], ["queue", "max-size-buffers=2", "max-size-time=0", "max-size-bytes=0", "leaky=downstream"]);
+        assert_eq!(&a[q..q + 5], ["queue", "max-size-buffers=1", "max-size-time=0", "max-size-bytes=0", "leaky=downstream"]);
         let enc = a.iter().position(|x| x == "nvautogpuh265enc").unwrap();
         assert_eq!(
-            a[a.len() - 7..],
+            a[a.len() - 9..],
             [
                 "h265parse",
                 "config-interval=-1",
@@ -2512,7 +2644,9 @@ mod direct_screencopy_tests {
                 AUTO.out_caps,
                 "!",
                 "fdsink",
-                "fd=1"
+                "fd=1",
+                "sync=false",
+                "async=false"
             ],
             "every keyframe gets VPS/SPS/PPS from the parser"
         );
@@ -2545,7 +2679,7 @@ mod direct_screencopy_tests {
     fn legacy_encoder_repeats_headers_itself() {
         let a = pipeline(NvencInput::ZeroCopy, LEGACY);
         assert!(a.contains(&"repeat-sequence-header=true".to_string()));
-        assert!(!a.iter().any(|x| x == "h265parse"));
+        assert!(!a.iter().any(|x| x == "h265parse" || x == "-p"));
     }
 
     #[test]
@@ -2558,6 +2692,8 @@ mod direct_screencopy_tests {
             cuda.contains(&"video/x-raw(memory:CUDAMemory),width=3840,height=2160".to_string())
         );
         assert!(!cuda.iter().any(|x| x.contains("memory:DMABuf")));
+        assert!(cuda.contains(&"video/x-raw,max-framerate=240/1".to_string()));
+        assert!(cuda.contains(&"sync=false".to_string()));
         let cpu = pipeline(NvencInput::CpuScale, AUTO);
         let scale = cpu.iter().position(|x| x == "videoscale").unwrap();
         assert!(scale < cpu.iter().position(|x| x == "cudaupload").unwrap());
