@@ -139,6 +139,7 @@ fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u32, au: Byt
 fn emit_desktop_au(
     au: Bytes,
     codec: VideoCodecType,
+    fps: u32,
     package_type: VideoPacketFormat,
     frame_index: &mut u32,
     aus_this_run: &mut u64,
@@ -170,9 +171,14 @@ fn emit_desktop_au(
     {
         info!(display = %display_id, channel = ch, bytes = pkt.len(), "{msg}");
     }
-    sender.try_send_video_frame(ch, pkt, is_kf);
+    let accepted = sender.try_send_desktop_frame(ch, pkt, is_kf, fps);
     *frame_index = frame_index.wrapping_add(1);
-    *frames_sent += 1;
+    if accepted {
+        *frames_sent += 1;
+    } else if sender.is_usb() {
+        // USB has a plain bounded queue, not TCP's reference-aware recovery.
+        *awaiting_initial_idr = true;
+    }
 }
 
 /// Backends with good wlr-screencopy support (niri) prefer it in Auto when `wf-recorder` is
@@ -923,6 +929,7 @@ pub fn spawn_desktop_video_streamer(
                             emit_desktop_au(
                                 au,
                                 cfg.codec,
+                                cfg.fps,
                                 package_type,
                                 &mut frame_index,
                                 &mut frames_this_run,
@@ -982,6 +989,7 @@ pub fn spawn_desktop_video_streamer(
                                     emit_desktop_au(
                                         au,
                                         cfg.codec,
+                                        cfg.fps,
                                         package_type,
                                         &mut frame_index,
                                         &mut frames_this_run,
@@ -1519,14 +1527,11 @@ pub struct NvencPipeline {
     pub encoder: NvencEncoder,
 }
 
-/// VBV/rate-control buffer in kbps for a CBR stream, sized to about two frames.
-///
-/// The buffer bounds how far one picture may exceed the average frame budget. With a quarter
-/// second of buffer a single frame could swallow hundreds of KB and still "fit" the average,
-/// which the headset receives as a burst followed by a stall; two frames is enough headroom for
-/// an IDR without letting the encoder run that far ahead.
+/// Desktop rate-control budget: one frame, or two with the compatibility switch.
+/// This is a virtual rate-control buffer, not a physical frame queue.
 fn vbv_kbps(rate_kbps: u32, fps: u32) -> u32 {
-    (rate_kbps * 2 / fps.max(1)).max(100)
+    let frames = if crate::transport::tcp::desktop_low_buffer() { 1 } else { 2 };
+    (rate_kbps.saturating_mul(frames) / fps.max(1)).max(100)
 }
 
 /// Frames between encoder IDRs in the streaming pipelines.
@@ -1634,7 +1639,13 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
         "!".into(),
         p.encoder.element.into(),
         "preset=p1".into(),
-        "tune=low-latency".into(),
+        if crate::transport::tcp::desktop_low_buffer() {
+            "tune=ultra-low-latency".into()
+        } else {
+            "tune=low-latency".into()
+        },
+        "rc-lookahead=0".into(),
+        format!("vbv-buffer-size={}", vbv_kbps(p.bitrate_kbps.clamp(4_000, 80_000), fps)),
         "zerolatency=true".into(),
         "rc-mode=cbr".into(),
         format!("bitrate={}", p.bitrate_kbps.clamp(4_000, 80_000)),
@@ -1663,6 +1674,7 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
         "fdsink".into(),
         "fd=1".into(),
         "sync=false".into(),
+        "async=false".into(),
     ]);
     a
 }
@@ -1874,6 +1886,7 @@ async fn run_gstreamer_pipewire_capture(
                             emit_desktop_au(
                                 au,
                                 cfg.codec,
+                                cfg.fps,
                                 package_type,
                                 &mut frame_index,
                                 &mut frames_this_run,
@@ -1928,6 +1941,7 @@ async fn run_gstreamer_pipewire_capture(
                                     emit_desktop_au(
                                         au,
                                         cfg.codec,
+                                        cfg.fps,
                                         package_type,
                                         &mut frame_index,
                                         &mut frames_this_run,
@@ -2236,6 +2250,7 @@ async fn run_gstreamer_pipewire_capture(
                         emit_desktop_au(
                             au,
                             cfg.codec,
+                            cfg.fps,
                             package_type,
                             &mut frame_index,
                             &mut frames_this_run,
@@ -2282,6 +2297,7 @@ async fn run_gstreamer_pipewire_capture(
                                 emit_desktop_au(
                                     au,
                                     cfg.codec,
+                                    cfg.fps,
                                     package_type,
                                     &mut frame_index,
                                     &mut frames_this_run,
@@ -2542,6 +2558,8 @@ mod direct_screencopy_tests {
         ));
         assert!(!a.iter().any(|x| x == "videocrop" || x == "cudaupload"));
         assert!(a.contains(&"bitrate=80000".to_string()));
+        assert!(a.contains(&"rc-lookahead=0".to_string()));
+        assert!(a.contains(&format!("vbv-buffer-size={}", vbv_kbps(80_000, 240))));
         // A finite GOP is the decoder's only resync point after any dropped frame.
         assert!(
             a.contains(&format!("gop-size={}", keyframe_interval(240))),
@@ -2555,7 +2573,7 @@ mod direct_screencopy_tests {
         assert_eq!(&a[q..q + 5], ["queue", "max-size-buffers=1", "max-size-time=0", "max-size-bytes=0", "leaky=downstream"]);
         let enc = a.iter().position(|x| x == "nvautogpuh265enc").unwrap();
         assert_eq!(
-            a[a.len() - 8..],
+            a[a.len() - 9..],
             [
                 "h265parse",
                 "config-interval=-1",
@@ -2564,7 +2582,8 @@ mod direct_screencopy_tests {
                 "!",
                 "fdsink",
                 "fd=1",
-                "sync=false"
+                "sync=false",
+                "async=false"
             ],
             "every keyframe gets VPS/SPS/PPS from the parser"
         );

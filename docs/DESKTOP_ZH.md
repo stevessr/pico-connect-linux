@@ -62,3 +62,5 @@
 ### niri + NVIDIA 混合显卡低延迟模式
 
 自动采集模式下，NVENC 可用且物理输出未旋转、不需要 HEVC 右侧填充时，优先尝试 PipeWire / DMA-BUF / GL / NVENC；如果无法取得门户节点或 GPU 管线初始化失败，保留 wf-recorder 回退。虚拟 DRM 输出、旋转与填充输出继续使用原路径。若门户或跨 GPU 导入不稳定，可设置 `PICO_NIRI_PIPEWIRE=0` 或显式选择 `--capture screencopy`。建议先以 1920×1080、60 FPS 测试，然后比较 90 FPS；检查日志中的采集路径、实际帧率以及编码器，不能只凭检测到 NVIDIA 设备就认定零拷贝成功。
+
+默认启用桌面极低缓冲模式（`PICO_DESKTOP_LOW_BUFFER=0` 可回退）：NVENC 单帧 VBV、零 lookahead、普通 TCP 视频帧最多一帧等待发送，IDR 后允许额外一帧；普通帧过期阈值约两个刷新周期（60 FPS 为 33 ms，90 FPS 为 22 ms），IDR 保留原 100 ms 上限。拥塞时跳帧并等待 IDR 恢复，可能降低画质或短暂冻结；不会破坏 TCP 报文边界。VR 传输策略不变。

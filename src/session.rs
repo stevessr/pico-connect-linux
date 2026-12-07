@@ -4329,7 +4329,7 @@ impl PeerSession {
                 }
             };
             owned_channels.push(vch);
-            let (kf_tx, kf_rx) = mpsc::channel(8);
+            let (kf_tx, kf_rx) = mpsc::channel(1);
             self.channel_roles.insert(
                 vch,
                 ChannelRole::VideoKeyframeFeedback {
@@ -4786,7 +4786,7 @@ impl PeerSession {
             vs.effective_height = height as i32;
         }
 
-        let (kf_tx, kf_rx) = mpsc::channel(8);
+        let (kf_tx, kf_rx) = mpsc::channel(1);
         let (d_stop_tx, d_stop_rx) = watch::channel(false);
         self.channel_roles.insert(
             vch,

@@ -46,6 +46,17 @@ const MAX_PER_CHANNEL_VIDEO_BYTES: usize = 2 * 1024 * 1024;
 /// stutter that repeats exactly at the keyframe interval.
 const MAX_KEYFRAME_BYTES: usize = 4 * 1024 * 1024;
 const STALE_VIDEO_AGE: Duration = Duration::from_millis(100);
+
+// Keep compatibility mode available for congested wireless links. Cache once so
+// the frame hot path does not read the process environment on every packet.
+pub(crate) fn desktop_low_buffer() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("PICO_DESKTOP_LOW_BUFFER").is_none_or(|v| v != "0"))
+}
+
+fn desktop_frame_age(fps: u32) -> Duration {
+    Duration::from_micros((2_000_000 / u64::from(fps.clamp(15, 144))).clamp(12_000, 40_000))
+}
 const TCP_INFO_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const TCP_PURGE_COOLDOWN: Duration = Duration::from_millis(1000);
 const RECOVERY_WINDOW: Duration = Duration::from_secs(5);
@@ -111,6 +122,8 @@ fn is_tcp_congested(prev: Option<TcpInfoSnapshot>, cur: TcpInfoSnapshot) -> bool
 struct QueuedVideoPacket {
     pkt: TransportPacket,
     enqueued_at: Instant,
+    max_age: Duration,
+    is_keyframe: bool,
 }
 
 #[derive(Default)]
@@ -179,14 +192,18 @@ impl QueuedVideoQueue {
     }
 
     pub fn push(&self, pkt: TransportPacket) -> bool {
-        self.push_internal(pkt, false, false)
+        self.push_internal(pkt, false, false, None)
     }
 
     pub fn push_frame(&self, pkt: TransportPacket, is_keyframe: bool) -> bool {
-        self.push_internal(pkt, is_keyframe, true)
+        self.push_internal(pkt, is_keyframe, true, None)
     }
 
-    fn push_internal(&self, pkt: TransportPacket, is_keyframe: bool, keyframe_gated: bool) -> bool {
+    fn push_desktop_frame(&self, pkt: TransportPacket, is_keyframe: bool, fps: u32) -> bool {
+        self.push_internal(pkt, is_keyframe, true, Some(desktop_frame_age(fps)))
+    }
+
+    fn push_internal(&self, pkt: TransportPacket, is_keyframe: bool, keyframe_gated: bool, desktop_age: Option<Duration>) -> bool {
         if self.closed.load(Ordering::Acquire) {
             return false;
         }
@@ -219,6 +236,8 @@ impl QueuedVideoQueue {
             state.items.push_back(QueuedVideoPacket {
                 pkt,
                 enqueued_at: now,
+                max_age: STALE_VIDEO_AGE,
+                is_keyframe: true,
             });
             g.ensure_rr(ch);
             drop(g);
@@ -240,12 +259,23 @@ impl QueuedVideoQueue {
         } else {
             MAX_PER_CHANNEL_VIDEO_BYTES
         };
-        if state.items.len() >= MAX_PER_CHANNEL_VIDEO_PACKETS
+        // Desktop normally has one waiting P-frame; permit an additional frame
+        // behind an IDR so the decoder can recover without immediately dropping it.
+        let packet_limit = if desktop_age.is_some() {
+            if state.items.front().is_some_and(|q| q.is_keyframe) { 2 } else { 1 }
+        } else {
+            MAX_PER_CHANNEL_VIDEO_PACKETS
+        };
+        if state.items.len() >= packet_limit
             || state.total_bytes.saturating_add(sz) > byte_limit
         {
             if state.keyframe_gated {
-                state.items.clear();
-                state.total_bytes = 0;
+                // Preserve a queued recovery IDR and its first dependent frame.
+                // The rejected P-frame breaks the chain; accept nothing else until an IDR.
+                if desktop_age.is_none() || !state.items.front().is_some_and(|q| q.is_keyframe) {
+                    state.items.clear();
+                    state.total_bytes = 0;
+                }
                 state.awaiting_keyframe = true;
                 self.overflowed.store(true, Ordering::Release);
             }
@@ -255,6 +285,8 @@ impl QueuedVideoQueue {
         state.items.push_back(QueuedVideoPacket {
             pkt,
             enqueued_at: now,
+            max_age: desktop_age.unwrap_or(STALE_VIDEO_AGE),
+            is_keyframe: false,
         });
         g.ensure_rr(ch);
         drop(g);
@@ -337,7 +369,7 @@ impl QueuedVideoQueue {
             .iter()
             .filter_map(|(&ch, st)| {
                 let front = st.items.front()?;
-                (now.saturating_duration_since(front.enqueued_at) > max_age).then_some(ch)
+                (now.saturating_duration_since(front.enqueued_at) > max_age.min(front.max_age)).then_some(ch)
             })
             .collect();
         let mut total_cnt = 0usize;
@@ -511,6 +543,18 @@ impl PeerSender {
         match &self.video_tx {
             VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
             VideoTx::Managed(q) => q.push(TransportPacket { channel, payload }),
+        }
+    }
+
+    /// Desktop-specific low-buffer path; VR and generic video retain their queue policy.
+    pub fn try_send_desktop_frame(&self, channel: u8, payload: Bytes, is_keyframe: bool, fps: u32) -> bool {
+        if !desktop_low_buffer() {
+            return self.try_send_video_frame(channel, payload, is_keyframe);
+        }
+        Self::dump_video_packet(channel, &payload);
+        match &self.video_tx {
+            VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
+            VideoTx::Managed(q) => q.push_desktop_frame(TransportPacket { channel, payload }, is_keyframe, fps),
         }
     }
 
@@ -992,7 +1036,7 @@ async fn run_writer_half(
             }
             v = video_queue.pop_async() => match v {
                 Some(q) => {
-                    if q.enqueued_at.elapsed() > STALE_VIDEO_AGE {
+                    if q.enqueued_at.elapsed() > q.max_age {
                         let (extra, extra_bytes, _) = video_queue.purge_after_dropped_frame(q.pkt.channel);
                         let cooldown_ok = last_purge.is_none_or(|t| t.elapsed() >= TCP_PURGE_COOLDOWN);
                         if cooldown_ok {
@@ -1493,6 +1537,42 @@ mod tests {
         assert!(q.take_overflowed());
         assert!(q.push_frame(pkt(3), true));
         assert!(q.push_frame(pkt(3), false));
+    }
+
+    #[test]
+    fn desktop_queue_has_one_pending_p_frame_and_protects_recovery_idr() {
+        let q = QueuedVideoQueue::new();
+        let pkt = |channel| TransportPacket { channel, payload: Bytes::from_static(b"frame") };
+        assert!(q.push_desktop_frame(pkt(3), true, 90));
+        assert!(q.push_desktop_frame(pkt(3), false, 90));
+        assert!(!q.push_desktop_frame(pkt(3), false, 90));
+        assert!(q.try_pop().unwrap().is_keyframe);
+        assert!(!q.try_pop().unwrap().is_keyframe);
+        assert!(!q.push_desktop_frame(pkt(3), false, 90));
+        assert!(q.push_desktop_frame(pkt(3), true, 90));
+        assert!(q.try_pop().unwrap().is_keyframe);
+        assert!(q.push_desktop_frame(pkt(3), false, 90));
+        assert!(!q.push_desktop_frame(pkt(3), false, 90));
+        assert!(q.try_pop().is_none());
+        // Normal VR queue is unchanged.
+        assert!(q.push_frame(pkt(4), true));
+        for _ in 0..3 { assert!(q.push_frame(pkt(4), false)); }
+    }
+
+    #[test]
+    fn desktop_frame_expiry_tracks_refresh_rate() {
+        assert_eq!(desktop_frame_age(60), Duration::from_micros(33_333));
+        assert_eq!(desktop_frame_age(90), Duration::from_micros(22_222));
+        let q = QueuedVideoQueue::new();
+        let pkt = TransportPacket { channel: 3, payload: Bytes::from_static(b"frame") };
+        assert!(q.push_desktop_frame(pkt, false, 90));
+        {
+            let mut g = q.inner.lock().unwrap();
+            g.channels.get_mut(&3).unwrap().items.front_mut().unwrap().enqueued_at =
+                Instant::now() - Duration::from_millis(30);
+        }
+        assert_eq!(q.purge_if_stale(STALE_VIDEO_AGE).0, 1);
+        assert!(q.try_pop().is_none());
     }
 
     #[test]
