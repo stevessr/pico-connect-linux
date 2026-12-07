@@ -305,6 +305,10 @@ struct Args {
     #[arg(long)]
     no_usb: bool,
 
+    /// Network priority policy between wired USB and wireless Wi-Fi/TCP (default: wired-first)
+    #[arg(long, value_enum, default_value_t = NetworkPriorityArg::WiredFirst)]
+    network_priority: NetworkPriorityArg,
+
     /// Path for the local Unix socket streaming 6DoF + Face/Eye tracking JSON lines
     #[arg(long)]
     vr_ipc_socket: Option<PathBuf>,
@@ -316,10 +320,6 @@ struct Args {
     /// Also install optional legacy Vulkan implicit capture layer when used with --install-steamvr
     #[arg(long)]
     with_vk_layer: bool,
-
-    /// Network priority policy between wired USB and wireless Wi-Fi/TCP (default: wired-first)
-    #[arg(long, value_enum, default_value_t = NetworkPriorityArg::WiredFirst)]
-    network_priority: NetworkPriorityArg,
 
     /// Unregister SteamVR Linux OpenVR driver and exit
     #[arg(long)]
@@ -468,6 +468,7 @@ const ZH_CN_ARG_HELP: &[(&str, &str)] = &[
     ("keep_pc_audio", "串流时同时保留电脑本机音频输出（默认仅头显输出）"),
     ("keep_pc_mic", "串流时保留电脑默认麦克风（默认切换为头显麦克风）"),
     ("no_usb", "禁用自动 USB 批量传输监听"),
+    ("network_priority", "有线 USB 与无线 Wi-Fi/TCP 的网络优先策略（默认 wired-first：有线优先）"),
     ("vr_ipc_socket", "输出 6DoF 与面部/眼动追踪 JSON Lines 的本地 Unix 套接字路径"),
     ("install_steamvr", "安装并注册 SteamVR Linux OpenVR 驱动后退出"),
     ("with_vk_layer", "与 --install-steamvr 联用时，同时安装可选的传统 Vulkan 隐式捕获层"),
@@ -480,7 +481,6 @@ fn generate_completions<W: std::io::Write>(
     shell: CompletionShellArg,
     cmd: &mut clap::Command,
     out: &mut W,
-    ("network_priority", "有线 USB 与无线 Wi-Fi/TCP 的网络优先策略（默认 wired-first：有线优先）"),
 ) {
     let bin_name = "pico-connect-linux";
     match shell {
@@ -798,6 +798,16 @@ async fn main() -> anyhow::Result<()> {
             args.touch_output
         },
         back_button_key: args.back_button_key.0,
+        network_priority: if args.no_usb {
+            NetworkPriority::WirelessOnly
+        } else {
+            match args.network_priority {
+                NetworkPriorityArg::WiredFirst => NetworkPriority::WiredFirst,
+                NetworkPriorityArg::WirelessFirst => NetworkPriority::WirelessFirst,
+                NetworkPriorityArg::WiredOnly => NetworkPriority::WiredOnly,
+                NetworkPriorityArg::WirelessOnly => NetworkPriority::WirelessOnly,
+            }
+        },
         osc_target: args.osc_target,
     };
 
@@ -825,16 +835,6 @@ async fn main() -> anyhow::Result<()> {
     info!(
         "{}",
         locale.text("shutting down pico-connect-linux", "正在关闭 pico-connect-linux")
-        network_priority: if args.no_usb {
-            NetworkPriority::WirelessOnly
-        } else {
-            match args.network_priority {
-                NetworkPriorityArg::WiredFirst => NetworkPriority::WiredFirst,
-                NetworkPriorityArg::WirelessFirst => NetworkPriority::WirelessFirst,
-                NetworkPriorityArg::WiredOnly => NetworkPriority::WiredOnly,
-                NetworkPriorityArg::WirelessOnly => NetworkPriority::WirelessOnly,
-            }
-        },
     );
     handle.stop();
     Ok(())

@@ -245,11 +245,21 @@ fn screencopy_command() -> Command {
 
 // wf-recorder applies the output transform *after* our filters. Downsample before
 // rotating and feed NVENC here instead of piping full-size raw frames to ffmpeg.
-fn direct_nvenc_args(cfg: &VideoEncoderConfig, output: &str, swap: bool) -> Vec<String> {
-    let (w, h) = if swap {
+fn direct_nvenc_args(
+    cfg: &VideoEncoderConfig,
+    output: &str,
+    transform: OutputTransform,
+    pad_right: u32,
+) -> Vec<String> {
+    let (w, h) = if transform.swap {
         (cfg.height, cfg.width)
     } else {
         (cfg.width, cfg.height)
+    };
+    let pad = if pad_right > 0 {
+        transform.pad_filter(w, h, pad_right)
+    } else {
+        String::new()
     };
     let (codec, mux) = if cfg.codec == VideoCodecType::KH265 {
         ("hevc_nvenc", "hevc")
@@ -267,7 +277,7 @@ fn direct_nvenc_args(cfg: &VideoEncoderConfig, output: &str, swap: bool) -> Vec<
         "-B",
         &cfg.fps.to_string(),
         "-F",
-        &format!("fps={},scale={w}:{h}:flags=fast_bilinear", cfg.fps),
+        &format!("fps={},scale={w}:{h}:flags=fast_bilinear{pad}", cfg.fps),
         "-x",
         "nv12",
         "-c",
@@ -300,31 +310,56 @@ fn direct_nvenc_args(cfg: &VideoEncoderConfig, output: &str, swap: bool) -> Vec<
     args
 }
 
+// Where pre-rotation black padding must sit so it lands on the right edge after
+// wf-recorder applies the output transform.
+#[derive(Clone, Copy, Debug)]
+enum PadPlacement {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
 // Rotation is applied after scaling, matching wf-recorder's SHM path. Specifying
 // transpose_vaapi explicitly also prevents wf-recorder appending a CPU transpose.
 #[derive(Clone, Copy, Debug)]
 struct OutputTransform {
     swap: bool,
     filters: &'static str,
+    pad: PadPlacement,
 }
 
 impl OutputTransform {
     fn parse(name: &str) -> Option<Self> {
-        let (swap, filters) = match name {
-            "Normal" => (false, ""),
-            "90" => (true, ",transpose_vaapi=dir=clock"),
-            "180" => (false, ",transpose_vaapi=dir=reversal"),
-            "270" => (true, ",transpose_vaapi=dir=cclock"),
-            "Flipped" => (false, ",transpose_vaapi=dir=hflip"),
-            "Flipped90" => (true, ",transpose_vaapi=dir=clock,transpose_vaapi=dir=hflip"),
-            "Flipped180" => (false, ",transpose_vaapi=dir=vflip"),
+        let (swap, filters, pad) = match name {
+            "Normal" => (false, "", PadPlacement::Right),
+            "90" => (true, ",transpose_vaapi=dir=clock", PadPlacement::Top),
+            "180" => (false, ",transpose_vaapi=dir=reversal", PadPlacement::Left),
+            "270" => (true, ",transpose_vaapi=dir=cclock", PadPlacement::Bottom),
+            "Flipped" => (false, ",transpose_vaapi=dir=hflip", PadPlacement::Left),
+            "Flipped90" => (
+                true,
+                ",transpose_vaapi=dir=clock,transpose_vaapi=dir=hflip",
+                PadPlacement::Bottom,
+            ),
+            "Flipped180" => (false, ",transpose_vaapi=dir=vflip", PadPlacement::Right),
             "Flipped270" => (
                 true,
                 ",transpose_vaapi=dir=cclock,transpose_vaapi=dir=hflip",
+                PadPlacement::Top,
             ),
             _ => return None,
         };
-        Some(Self { swap, filters })
+        Some(Self { swap, filters, pad })
+    }
+
+    fn pad_filter(self, w: u32, h: u32, pad: u32) -> String {
+        match self.pad {
+            PadPlacement::Right => format!(",pad={}:{h}:0:0:black", w + pad),
+            PadPlacement::Left => format!(",pad={}:{h}:{pad}:0:black", w + pad),
+            PadPlacement::Bottom => format!(",pad={w}:{}:0:0:black", h + pad),
+            PadPlacement::Top => format!(",pad={w}:{}:0:{pad}:black", h + pad),
+        }
     }
 }
 
@@ -436,6 +471,7 @@ pub fn spawn_desktop_video_streamer(
     capture_source: CaptureSource,
     vdisp_mgr: VirtualDisplayManager,
     mut cfg: VideoEncoderConfig,
+    pad_right: u32,
     sender: PeerSender,
     mut keyframe_rx: mpsc::Receiver<()>,
     mut stop_rx: watch::Receiver<bool>,
@@ -526,7 +562,17 @@ pub fn spawn_desktop_video_streamer(
         let mut backend = effective_backend(cfg.backend);
         let mut frame_index: u32 = 1;
         let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
-        let scale_filter = format!("scale={}:{}", cfg.width, cfg.height);
+        let scale_filter = if pad_right > 0 {
+            format!(
+                "scale={}:{}:flags=fast_bilinear,pad={}:{}:0:0:black",
+                cfg.width,
+                cfg.height,
+                cfg.width + pad_right,
+                cfg.height
+            )
+        } else {
+            format!("scale={}:{}", cfg.width, cfg.height)
+        };
 
         let mut transform = None;
         if effective_capture == CaptureSource::Screencopy
@@ -590,7 +636,8 @@ pub fn spawn_desktop_video_streamer(
                     args = direct_nvenc_args(
                         &cfg,
                         screencopy_output.as_deref().unwrap(),
-                        nvenc.unwrap().swap,
+                        nvenc.unwrap(),
+                        pad_right,
                     );
                 }
                 CaptureSource::Screencopy => {
@@ -2131,8 +2178,9 @@ mod direct_screencopy_tests {
             codec: VideoCodecType::KH265,
             ..Default::default()
         };
-        for (swap, size) in [(true, "1440:900"), (false, "900:1440")] {
-            let args = direct_nvenc_args(&cfg, "DP-1", swap);
+        for (name, size) in [("90", "1440:900"), ("Normal", "900:1440")] {
+            let tf = OutputTransform::parse(name).unwrap();
+            let args = direct_nvenc_args(&cfg, "DP-1", tf, 0);
             assert!(args.windows(2).any(|p| p == ["-B", "30"]));
             assert!(!args.iter().any(|s| s == "-r"));
             assert!(args.contains(&format!("fps=30,scale={size}:flags=fast_bilinear")));
@@ -2140,6 +2188,22 @@ mod direct_screencopy_tests {
                 assert!(args.windows(2).any(|p| p == ["-p", opt]));
             }
         }
+        let portrait_cfg = VideoEncoderConfig {
+            width: 1200,
+            height: 1920,
+            fps: 60,
+            codec: VideoCodecType::KH265,
+            ..Default::default()
+        };
+        let args = direct_nvenc_args(
+            &portrait_cfg,
+            "DP-1",
+            OutputTransform::parse("90").unwrap(),
+            16,
+        );
+        assert!(args.contains(
+            &"fps=60,scale=1920:1200:flags=fast_bilinear,pad=1920:1216:0:16:black".to_string()
+        ));
     }
 
     #[test]

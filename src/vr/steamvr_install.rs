@@ -406,6 +406,50 @@ fn unblock_driver_in_settings_json(root: &mut serde_json::Value) -> bool {
     true
 }
 
+/// Returns `true` when Steam's legacy `scout` runtime `run.sh` has been replaced by
+/// `legacy-run-stub.sh`, which does not set `STEAM_RUNTIME`.
+///
+/// SteamVR Home (`steamtours.sh`) re-execs `~/.steam/bin/steam-runtime/run.sh` whenever
+/// `STEAM_RUNTIME` is unset, causing an infinite exec loop that leaves `vrserver` stuck in
+/// `LaunchingApp_Key` for `openvr.tool.steamvr_environments` and makes Steam VR game launches
+/// (such as VRChat) fail at `WaitingOpenVRAppQuit` with error `111`.
+fn legacy_steam_runtime_is_stubbed(home: &Path) -> bool {
+    [
+        home.join(".steam/bin/steam-runtime/run.sh"),
+        home.join(".local/share/Steam/ubuntu12_32/steam-runtime/run.sh"),
+    ]
+    .into_iter()
+    .any(|p| {
+        let target = fs::read_link(&p).ok();
+        let resolved = fs::canonicalize(&p).ok();
+        [target.as_deref(), resolved.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|path| {
+                path.file_name().and_then(|n| n.to_str()) == Some("legacy-run-stub.sh")
+            })
+    })
+}
+
+/// Disable SteamVR Home (`steamvr.enableHomeApp = false`) so `vrserver` does not get stuck
+/// launching `steamtours.sh`. Returns `true` if `root` was modified.
+fn disable_broken_home_app_in_settings_json(root: &mut serde_json::Value) -> bool {
+    let Some(root_obj) = root.as_object_mut() else {
+        return false;
+    };
+    let steamvr_obj = root_obj
+        .entry("steamvr")
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(steamvr_cfg) = steamvr_obj.as_object_mut() else {
+        return false;
+    };
+    if steamvr_cfg.get("enableHomeApp").and_then(|v| v.as_bool()) == Some(false) {
+        return false;
+    }
+    steamvr_cfg.insert("enableHomeApp".to_string(), serde_json::json!(false));
+    true
+}
+
 pub fn ensure_driver_enabled_in_steamvr_settings() -> Result<bool> {
     let Some(path) = steamvr_settings_file() else {
         return Ok(false);
@@ -413,7 +457,32 @@ pub fn ensure_driver_enabled_in_steamvr_settings() -> Result<bool> {
     let raw = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let mut root: serde_json::Value =
         serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
-    if !unblock_driver_in_settings_json(&mut root) {
+    let unblocked = unblock_driver_in_settings_json(&mut root);
+    let home = home_dir();
+    let legacy_runtime_run = home.join(".local/share/Steam/steamapps/common/LegacySteamRuntime/steam-runtime/run.sh");
+    let steamtours = home.join(".local/share/Steam/steamapps/common/SteamVR/tools/steamvr_environments/game/steamtours.sh");
+    let mut fixed_steamtours = false;
+    if legacy_runtime_run.exists() && steamtours.exists() {
+        if let Ok(sh) = fs::read_to_string(&steamtours) {
+            let needle = "exec \"$HOME/.steam/bin/steam-runtime/run.sh\" \"$0\" \"$@\"";
+            if sh.contains(needle) && !sh.contains("LegacySteamRuntime/steam-runtime/run.sh") {
+                let replacement = "SCOUT_RUN=\"${STEAM_BASE_FOLDER}/steamapps/common/LegacySteamRuntime/steam-runtime/run.sh\"\n\tif [ ! -x \"$SCOUT_RUN\" ]; then\n\t\tSCOUT_RUN=\"$HOME/.steam/bin/steam-runtime/run.sh\"\n\tfi\n\texec \"$SCOUT_RUN\" \"$0\" \"$@\"";
+                let updated = sh.replace(needle, replacement);
+                if fs::write(&steamtours, updated).is_ok() {
+                    fixed_steamtours = true;
+                    info!(path = %steamtours.display(), "patched steamtours.sh to use LegacySteamRuntime");
+                }
+            } else if sh.contains("LegacySteamRuntime/steam-runtime/run.sh") {
+                fixed_steamtours = true;
+            }
+        }
+    }
+    let disabled_home = if legacy_steam_runtime_is_stubbed(&home) && !fixed_steamtours {
+        disable_broken_home_app_in_settings_json(&mut root)
+    } else {
+        false
+    };
+    if !unblocked && !disabled_home {
         return Ok(false);
     }
     fs::write(&path, serde_json::to_string_pretty(&root)?)?;
@@ -577,6 +646,18 @@ pub fn ensure_driver_input_profiles() -> Result<()> {
         PICO_CONTROLLER_PROFILE_JSON,
     )?;
     fs::write(
+        input_dir.join("pico_controller_remapping.json"),
+        PICO_CONTROLLER_REMAPPING_JSON,
+    )?;
+    fs::write(
+        input_dir.join("vrcompositor_bindings_pico_controller.json"),
+        PICO_CONTROLLER_VRCOMPOSITOR_BINDINGS_JSON,
+    )?;
+    fs::write(
+        input_dir.join("legacy_bindings_pico_controller.json"),
+        PICO_CONTROLLER_LEGACY_BINDINGS_JSON,
+    )?;
+    fs::write(
         input_dir.join("pico_hand_profile.json"),
         PICO_HAND_PROFILE_JSON,
     )?;
@@ -596,23 +677,276 @@ const PICO_CONTROLLER_PROFILE_JSON: &str = r#"{
   "controller_type": "pico_controller",
   "device_class": "TrackedDeviceClass_Controller",
   "resource_root": "pico_linux",
+  "driver_name": "pico_linux",
+  "legacy_binding": "{pico_linux}/input/legacy_bindings_pico_controller.json",
+  "remapping": "{pico_linux}/input/pico_controller_remapping.json",
   "input_bindingui_mode": "controller_handed",
   "should_show_binding_errors": true,
+  "input_bindingui_left": {
+    "image": "{vrlink}/icons/pico4ultracontroller_left.svg"
+  },
+  "input_bindingui_right": {
+    "image": "{vrlink}/icons/pico4ultracontroller_right.svg"
+  },
   "input_source": {
-    "/input/a": { "type": "button", "click": true, "touch": true, "order": 1 },
-    "/input/b": { "type": "button", "click": true, "touch": true, "order": 2 },
-    "/input/x": { "type": "button", "click": true, "touch": true, "order": 3 },
-    "/input/y": { "type": "button", "click": true, "touch": true, "order": 4 },
-    "/input/system": { "type": "button", "click": true, "order": 5 },
-    "/input/application_menu": { "type": "button", "click": true, "order": 6 },
-    "/input/trigger": { "type": "trigger", "value": true, "click": true, "touch": true, "order": 7 },
-    "/input/grip": { "type": "trigger", "value": true, "click": true, "order": 8 },
-    "/input/joystick": { "type": "joystick", "click": true, "touch": true, "order": 9 },
-    "/input/thumbrest": { "type": "button", "touch": true, "order": 10 },
-    "/input/skeleton/left": { "type": "skeleton", "skeleton": "/skeleton/hand/left", "side": "left", "order": 11 },
-    "/input/skeleton/right": { "type": "skeleton", "skeleton": "/skeleton/hand/right", "side": "right", "order": 12 },
+    "/input/a": { "type": "button", "side": "right", "click": true, "touch": true, "order": 1 },
+    "/input/b": { "type": "button", "side": "right", "click": true, "touch": true, "order": 2 },
+    "/input/x": { "type": "button", "side": "left", "click": true, "touch": true, "order": 3 },
+    "/input/y": { "type": "button", "side": "left", "click": true, "touch": true, "order": 4 },
+    "/input/system": { "type": "button", "click": true, "touch": true, "order": 5 },
+    "/input/trigger": { "type": "trigger", "value": true, "click": true, "touch": true, "order": 6 },
+    "/input/grip": { "type": "trigger", "value": true, "click": true, "touch": true, "order": 7 },
+    "/input/joystick": { "type": "joystick", "click": true, "touch": true, "order": 8 },
+    "/input/thumbrest": { "type": "button", "touch": true, "order": 9 },
+    "/input/skeleton/left": { "type": "skeleton", "skeleton": "/skeleton/hand/left", "side": "left", "order": 10 },
+    "/input/skeleton/right": { "type": "skeleton", "skeleton": "/skeleton/hand/right", "side": "right", "order": 11 },
     "/pose/raw": { "type": "pose" },
+    "/pose/base": { "type": "pose" },
+    "/pose/handgrip": { "type": "pose" },
+    "/pose/tip": { "type": "pose" },
+    "/pose/openxr_aim": { "type": "pose" },
     "/output/haptic": { "type": "vibration" }
+  },
+  "default_bindings": [
+    {
+      "app_key": "openvr.component.vrcompositor",
+      "binding_url": "vrcompositor_bindings_pico_controller.json"
+    }
+  ]
+}
+"#;
+
+const PICO_CONTROLLER_REMAPPING_JSON: &str = r#"{
+  "to_controller_type": "pico_controller",
+  "layouts": [
+    {
+      "priority": 100,
+      "from_controller_type": "khr_generic_controller",
+      "simulate_controller_type": false,
+      "simulate_render_model": false,
+      "simulate_HMD": false,
+      "autoremappings": [
+        { "from": "/user/hand/right/input/grip", "to": "/user/hand/right/input/grip" },
+        { "from": "/user/hand/right/input/trigger", "to": "/user/hand/right/input/trigger" },
+        { "from": "/user/hand/right/input/thumbstick", "to": "/user/hand/right/input/joystick" },
+        { "from": "/user/hand/left/input/primary", "to": "/user/hand/left/input/x", "mirror": false },
+        { "from": "/user/hand/left/input/secondary", "to": "/user/hand/left/input/y", "mirror": false },
+        { "from": "/user/hand/right/input/primary", "to": "/user/hand/right/input/a", "mirror": false },
+        { "from": "/user/hand/right/input/secondary", "to": "/user/hand/right/input/b", "mirror": false }
+      ]
+    },
+    {
+      "priority": 95,
+      "from_controller_type": "oculus_touch",
+      "simulate_controller_type": true,
+      "simulate_render_model": true,
+      "simulate_HMD": true,
+      "autoremappings": [
+        { "from": "/user/hand/right/input/grip", "to": "/user/hand/right/input/grip" },
+        { "from": "/user/hand/right/input/trigger", "to": "/user/hand/right/input/trigger" },
+        { "from": "/user/hand/right/input/joystick", "to": "/user/hand/right/input/joystick" },
+        { "from": "/user/hand/right/input/thumbrest", "to": "/user/hand/right/input/thumbrest" },
+        { "from": "/user/hand/left/input/x", "to": "/user/hand/left/input/x", "mirror": false },
+        { "from": "/user/hand/left/input/y", "to": "/user/hand/left/input/y", "mirror": false },
+        { "from": "/user/hand/right/input/a", "to": "/user/hand/right/input/a", "mirror": false },
+        { "from": "/user/hand/right/input/b", "to": "/user/hand/right/input/b", "mirror": false }
+      ]
+    },
+    {
+      "priority": 90,
+      "from_controller_type": "knuckles",
+      "simulate_controller_type": true,
+      "simulate_render_model": true,
+      "simulate_HMD": true,
+      "autoremappings": [
+        {
+          "from": "/user/hand/right/input/grip",
+          "to": "/user/hand/right/input/grip",
+          "parameters": {
+            "click_activate_threshold": "0.7",
+            "click_deactivate_threshold": "0.65",
+            "touch_activate_threshold": "0.05",
+            "touch_deactivate_threshold": "0.02"
+          }
+        },
+        { "from": "/user/hand/right/input/thumbstick", "to": "/user/hand/right/input/joystick" },
+        { "from": "/user/hand/right/input/pinch", "to": "/user/hand/right/input/trigger" },
+        { "from": "/user/hand/left/input/a", "to": "/user/hand/left/input/x", "mirror": false },
+        { "from": "/user/hand/left/input/b", "to": "/user/hand/left/input/y", "mirror": false }
+      ]
+    },
+    {
+      "priority": 70,
+      "from_controller_type": "hand_interaction_ext",
+      "simulate_controller_type": false,
+      "simulate_render_model": false,
+      "simulate_HMD": false,
+      "autoremappings": [
+        { "from": "/user/hand/right/input/grasp_ext", "to": "/user/hand/right/input/grip" },
+        { "from": "/user/hand/right/input/pinch_ext", "to": "/user/hand/right/input/trigger" },
+        { "from": "/user/hand/right/input/aim_activate_ext", "to": "/user/hand/right/input/trigger" }
+      ]
+    },
+    {
+      "priority": 20,
+      "from_controller_type": "vive_controller",
+      "simulate_controller_type": true,
+      "simulate_render_model": true,
+      "simulate_HMD": true,
+      "autoremappings": [
+        {
+          "from": "/user/hand/right/input/grip",
+          "to": "/user/hand/right/input/grip",
+          "parameters": {
+            "click_activate_threshold": "0.7",
+            "click_deactivate_threshold": "0.65",
+            "touch_activate_threshold": "0.05",
+            "touch_deactivate_threshold": "0.02"
+          }
+        },
+        { "from": "/user/hand/right/input/trackpad", "to": "/user/hand/right/input/joystick" },
+        { "from": "/user/hand/right/input/application_menu", "to": "/user/hand/right/input/a", "mirror": false },
+        { "from": "/user/hand/left/input/application_menu", "to": "/user/hand/left/input/x", "mirror": false }
+      ]
+    },
+    {
+      "priority": 10,
+      "from_controller_type": "khr_simple_controller",
+      "simulate_controller_type": false,
+      "simulate_render_model": false,
+      "simulate_HMD": false,
+      "autoremappings": [
+        { "from": "/user/hand/right/input/select", "to": "/user/hand/right/input/trigger" },
+        { "from": "/user/hand/right/input/menu", "to": "/user/hand/right/input/a", "mirror": false },
+        { "from": "/user/hand/left/input/menu", "to": "/user/hand/left/input/x", "mirror": false }
+      ]
+    }
+  ]
+}
+"#;
+
+const PICO_CONTROLLER_VRCOMPOSITOR_BINDINGS_JSON: &str = r#"{
+  "action_manifest_version": 0,
+  "alias_info": {},
+  "app_key": "openvr.component.vrcompositor",
+  "bindings": {
+    "/actions/dualanalog": {
+      "sources": [
+        { "inputs": { "click": { "output": "/actions/dualanalog/in/leftclick" } }, "mode": "button", "path": "/user/hand/left/input/trigger" },
+        { "inputs": { "click": { "output": "/actions/dualanalog/in/leftclick" }, "position": { "output": "/actions/dualanalog/in/leftvalue" }, "touch": { "output": "/actions/dualanalog/in/lefttouch" } }, "mode": "joystick", "path": "/user/hand/left/input/joystick" },
+        { "inputs": { "click": { "output": "/actions/dualanalog/in/modeswitch1" } }, "mode": "button", "path": "/user/hand/left/input/grip" },
+        { "inputs": { "click": { "output": "/actions/dualanalog/in/rightclick" }, "position": { "output": "/actions/dualanalog/in/rightvalue" }, "touch": { "output": "/actions/dualanalog/in/righttouch" } }, "mode": "joystick", "path": "/user/hand/right/input/joystick" },
+        { "inputs": { "click": { "output": "/actions/dualanalog/in/modeswitch2" } }, "mode": "button", "path": "/user/hand/right/input/grip" },
+        { "inputs": { "click": { "output": "/actions/dualanalog/in/rightclick" } }, "mode": "button", "path": "/user/hand/right/input/trigger" }
+      ]
+    },
+    "/actions/lasermouse": {
+      "haptics": [
+        { "output": "/actions/lasermouse/out/haptic", "path": "/user/hand/left/output/haptic" },
+        { "output": "/actions/lasermouse/out/haptic", "path": "/user/hand/right/output/haptic" }
+      ],
+      "poses": [
+        { "output": "/actions/lasermouse/in/Pointer", "path": "/user/hand/left/pose/tip" },
+        { "output": "/actions/lasermouse/in/Pointer", "path": "/user/hand/right/pose/tip" }
+      ],
+      "sources": [
+        { "inputs": { "click": { "output": "/actions/lasermouse/in/leftclick" } }, "mode": "button", "parameters": { "click_activate_threshold": "0.65", "click_deactivate_threshold": "0.6" }, "path": "/user/hand/left/input/trigger" },
+        { "inputs": { "click": { "output": "/actions/lasermouse/in/LockMousePosition" } }, "mode": "button", "parameters": { "click_activate_threshold": "0.1", "click_deactivate_threshold": "0.05", "haptic_amplitude": "0" }, "path": "/user/hand/left/input/trigger" },
+        { "inputs": { "click": { "output": "/actions/lasermouse/in/leftclick" } }, "mode": "button", "parameters": { "click_activate_threshold": "0.65", "click_deactivate_threshold": "0.6" }, "path": "/user/hand/right/input/trigger" },
+        { "inputs": { "click": { "output": "/actions/lasermouse/in/LockMousePosition" } }, "mode": "button", "parameters": { "click_activate_threshold": "0.1", "click_deactivate_threshold": "0.05", "haptic_amplitude": "0" }, "path": "/user/hand/right/input/trigger" },
+        { "inputs": { "click": { "output": "/actions/lasermouse/in/rightclick" } }, "mode": "button", "path": "/user/hand/left/input/x" },
+        { "inputs": { "click": { "output": "/actions/lasermouse/in/home" } }, "mode": "button", "path": "/user/hand/left/input/y" },
+        { "inputs": { "click": { "output": "/actions/lasermouse/in/rightclick" } }, "mode": "button", "path": "/user/hand/right/input/a" },
+        { "inputs": { "click": { "output": "/actions/lasermouse/in/home" } }, "mode": "button", "path": "/user/hand/right/input/b" },
+        { "inputs": { "position": { "output": "/actions/lasermouse/in/trackpadvalue" }, "touch": { "output": "/actions/lasermouse/in/trackpadtouch" } }, "mode": "joystick", "path": "/user/hand/left/input/joystick" }
+      ]
+    },
+    "/actions/lasermouse_secondary": {
+      "sources": [
+        { "inputs": { "click": { "output": "/actions/lasermouse_secondary/in/switchlaserhand" } }, "mode": "button", "parameters": { "click_activate_threshold": "0.7", "click_deactivate_threshold": "0.65", "haptic_amplitude": "0" }, "path": "/user/hand/left/input/trigger" },
+        { "inputs": { "click": { "output": "/actions/lasermouse_secondary/in/switchlaserhand" } }, "mode": "button", "parameters": { "click_activate_threshold": "0.7", "click_deactivate_threshold": "0.65", "haptic_amplitude": "0" }, "path": "/user/hand/right/input/trigger" }
+      ]
+    },
+    "/actions/scroll_discrete": {
+      "sources": [
+        { "inputs": { "scroll": { "output": "/actions/scroll_discrete/in/scroll" } }, "mode": "scroll", "path": "/user/hand/left/input/joystick" },
+        { "inputs": { "scroll": { "output": "/actions/scroll_discrete/in/scroll" } }, "mode": "scroll", "path": "/user/hand/right/input/joystick" }
+      ]
+    },
+    "/actions/scroll_smooth": {
+      "sources": [
+        { "inputs": { "scroll": { "output": "/actions/scroll_smooth/in/scroll" } }, "mode": "scroll", "parameters": { "scroll_mode": "smooth" }, "path": "/user/hand/left/input/joystick" },
+        { "inputs": { "scroll": { "output": "/actions/scroll_smooth/in/scroll" } }, "mode": "scroll", "parameters": { "scroll_mode": "smooth" }, "path": "/user/hand/right/input/joystick" }
+      ]
+    },
+    "/actions/system": {
+      "chords": [
+        {
+          "inputs": [
+            [ "/user/hand/left/input/system", "held" ],
+            [ "/user/hand/left/input/trigger", "click" ]
+          ],
+          "output": "/actions/system/in/TakeScreenshot"
+        }
+      ],
+      "sources": [
+        {
+          "inputs": {
+            "single": { "output": "/actions/system/in/toggledashboard" }
+          },
+          "mode": "complex_button",
+          "path": "/user/hand/left/input/system"
+        },
+        {
+          "inputs": {},
+          "mode": "none",
+          "path": "/user/hand/right/input/system"
+        }
+      ]
+    }
+  },
+  "category": "steamvr_input",
+  "controller_type": "pico_controller",
+  "description": "Default VR Dashboard bindings for PICO Connect Linux Controller",
+  "name": "PICO Connect Linux Dashboard Bindings",
+  "options": {},
+  "simulated_actions": []
+}
+"#;
+
+const PICO_CONTROLLER_LEGACY_BINDINGS_JSON: &str = r#"{
+  "bindings": {
+    "/actions/legacy": {
+      "haptics": [
+        { "output": "/actions/legacy/out/left_haptic", "path": "/user/hand/left/output/haptic" },
+        { "output": "/actions/legacy/out/right_haptic", "path": "/user/hand/right/output/haptic" }
+      ],
+      "poses": [
+        { "output": "/actions/legacy/in/Left_Pose", "path": "/user/hand/left/pose/raw" },
+        { "output": "/actions/legacy/in/Right_Pose", "path": "/user/hand/right/pose/raw" }
+      ],
+      "sources": [
+        { "inputs": { "click": { "output": "/actions/legacy/in/left_axis1_press" }, "pull": { "output": "/actions/legacy/in/left_axis1_value" }, "touch": { "output": "/actions/legacy/in/left_axis1_touch" } }, "parameters": { "haptic_amplitude": "0" }, "mode": "trigger", "path": "/user/hand/left/input/trigger" },
+        { "inputs": { "click": { "output": "/actions/legacy/in/left_axis0_press" }, "position": { "output": "/actions/legacy/in/left_axis0_value" }, "touch": { "output": "/actions/legacy/in/left_axis0_touch" } }, "mode": "joystick", "path": "/user/hand/left/input/joystick" },
+        { "inputs": { "click": { "output": "/actions/legacy/in/left_axis2_press" }, "pull": { "output": "/actions/legacy/in/left_axis2_value1" }, "touch": { "output": "/actions/legacy/in/left_axis2_touch" } }, "parameters": { "haptic_amplitude": "0" }, "mode": "trigger", "path": "/user/hand/left/input/grip" },
+        { "inputs": { "click": { "output": "/actions/legacy/in/left_grip_press" }, "touch": { "output": "/actions/legacy/in/left_grip_touch" } }, "parameters": { "haptic_amplitude": "0" }, "mode": "button", "path": "/user/hand/left/input/grip" },
+        { "inputs": { "click": { "output": "/actions/legacy/in/left_a_press" }, "touch": { "output": "/actions/legacy/in/left_a_touch" } }, "mode": "button", "path": "/user/hand/left/input/x" },
+        { "inputs": { "click": { "output": "/actions/legacy/in/left_applicationmenu_press" }, "touch": { "output": "/actions/legacy/in/left_applicationmenu_touch" } }, "mode": "button", "path": "/user/hand/left/input/y" },
+        { "inputs": { "click": { "output": "/actions/legacy/in/right_axis1_press" }, "pull": { "output": "/actions/legacy/in/right_axis1_value" }, "touch": { "output": "/actions/legacy/in/right_axis1_touch" } }, "parameters": { "haptic_amplitude": "0" }, "mode": "trigger", "path": "/user/hand/right/input/trigger" },
+        { "inputs": { "click": { "output": "/actions/legacy/in/right_axis0_press" }, "position": { "output": "/actions/legacy/in/right_axis0_value" }, "touch": { "output": "/actions/legacy/in/right_axis0_touch" } }, "mode": "joystick", "path": "/user/hand/right/input/joystick" },
+        { "inputs": { "click": { "output": "/actions/legacy/in/right_axis2_press" }, "pull": { "output": "/actions/legacy/in/right_axis2_value1" }, "touch": { "output": "/actions/legacy/in/right_axis2_touch" } }, "parameters": { "haptic_amplitude": "0" }, "mode": "trigger", "path": "/user/hand/right/input/grip" },
+        { "inputs": { "click": { "output": "/actions/legacy/in/right_grip_press" }, "touch": { "output": "/actions/legacy/in/right_grip_touch" } }, "parameters": { "haptic_amplitude": "0" }, "mode": "button", "path": "/user/hand/right/input/grip" },
+        { "inputs": { "click": { "output": "/actions/legacy/in/right_a_press" }, "touch": { "output": "/actions/legacy/in/right_a_touch" } }, "mode": "button", "path": "/user/hand/right/input/a" },
+        { "inputs": { "click": { "output": "/actions/legacy/in/right_applicationmenu_press" }, "touch": { "output": "/actions/legacy/in/right_applicationmenu_touch" } }, "mode": "button", "path": "/user/hand/right/input/b" }
+      ]
+    }
+  },
+  "controller_type": "pico_controller",
+  "description": "Default mapping for PICO Connect Linux controllers into the legacy interface.",
+  "name": "PICO Controller Legacy Bindings",
+  "options": {
+    "simulated_controller_type": "oculus_touch",
+    "simulate_rendermodel": true
   }
 }
 "#;
@@ -635,7 +969,7 @@ const PICO_HAND_PROFILE_JSON: &str = r#"{
     "image": "{vrlink}/icons/handtracking_right.svg"
   },
   "input_source": {
-    "/input/trigger": { "type": "trigger", "value": true, "touch": true, "order": 0 },
+    "/input/trigger": { "type": "trigger", "value": true, "click": true, "touch": true, "order": 0 },
     "/input/index_pinch": { "type": "trigger", "value": true, "click": true, "order": 1 },
     "/input/middle_pinch": { "type": "trigger", "value": true, "click": true, "order": 2 },
     "/input/ring_pinch": { "type": "trigger", "value": true, "click": true, "order": 3 },
@@ -647,6 +981,7 @@ const PICO_HAND_PROFILE_JSON: &str = r#"{
     "/input/skeleton/right": { "type": "skeleton", "side": "right", "skeleton": "/skeleton/hand/right" },
     "/pose/raw": { "type": "pose" },
     "/pose/grip": { "type": "pose" },
+    "/pose/handgrip": { "type": "pose" },
     "/pose/tip": { "type": "pose" },
     "/output/haptic": { "type": "vibration" }
   },
@@ -777,6 +1112,8 @@ const PICO_HAND_REMAPPING_JSON: &str = r#"{
       "autoremappings": [
         { "from": "/user/hand/right/input/trigger", "to": "/user/hand/right/input/trigger" },
         { "from": "/user/hand/right/input/grip", "to": "/user/hand/right/input/grip" },
+        { "from": "/user/hand/right/input/a", "to": "/user/hand/right/input/middle_pinch", "mirror": false },
+        { "from": "/user/hand/left/input/x", "to": "/user/hand/left/input/middle_pinch", "mirror": false },
         { "from": "/user/hand/right/input/b", "to": "/user/hand/right/input/pinky_pinch", "mirror": false },
         { "from": "/user/hand/left/input/y", "to": "/user/hand/left/input/pinky_pinch", "mirror": false }
       ]
@@ -790,6 +1127,8 @@ const PICO_HAND_REMAPPING_JSON: &str = r#"{
       "autoremappings": [
         { "from": "/user/hand/right/input/trigger", "to": "/user/hand/right/input/trigger" },
         { "from": "/user/hand/right/input/grip", "to": "/user/hand/right/input/grip" },
+        { "from": "/user/hand/right/input/a", "to": "/user/hand/right/input/middle_pinch", "mirror": false },
+        { "from": "/user/hand/left/input/a", "to": "/user/hand/left/input/middle_pinch", "mirror": false },
         { "from": "/user/hand/right/input/b", "to": "/user/hand/right/input/pinky_pinch", "mirror": false },
         { "from": "/user/hand/left/input/b", "to": "/user/hand/left/input/pinky_pinch", "mirror": false }
       ]
@@ -798,7 +1137,7 @@ const PICO_HAND_REMAPPING_JSON: &str = r#"{
       "priority": 80,
       "from_controller_type": "hand_interaction_ext",
       "simulate_controller_type": false,
-      "simulate_render_model": "full",
+      "simulate_render_model": false,
       "simulate_HMD": false,
       "autoremappings": [
         { "from": "/user/hand/right/input/pinch_ext", "to": "/user/hand/right/input/index_pinch" },
@@ -833,6 +1172,39 @@ mod tests {
         assert_eq!(root["steamvr"]["preferredRefreshRate"], 90);
         // Idempotent once already unblocked/enabled
         assert!(!unblock_driver_in_settings_json(&mut root));
+    }
+
+    #[test]
+    fn disable_broken_home_app_sets_false_and_is_idempotent() {
+        let mut root = serde_json::json!({
+            "steamvr": {
+                "enableHomeApp": true,
+                "preferredRefreshRate": 90
+            }
+        });
+        assert!(disable_broken_home_app_in_settings_json(&mut root));
+        assert_eq!(root["steamvr"]["enableHomeApp"], false);
+        assert_eq!(root["steamvr"]["preferredRefreshRate"], 90);
+        assert!(!disable_broken_home_app_in_settings_json(&mut root));
+    }
+
+    #[test]
+    fn legacy_steam_runtime_is_stubbed_detects_symlink() {
+        let base = std::env::temp_dir().join(format!(
+            "pico-connect-stub-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let rt_dir = base.join(".steam/bin/steam-runtime");
+        fs::create_dir_all(&rt_dir).unwrap();
+        let stub = base.join(".steam/bin/legacy-run-stub.sh");
+        fs::write(&stub, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../legacy-run-stub.sh", rt_dir.join("run.sh")).unwrap();
+
+        assert!(legacy_steam_runtime_is_stubbed(&base));
+        let _ = fs::remove_dir_all(&base);
+        assert!(!legacy_steam_runtime_is_stubbed(&base));
     }
 
     /// Temp dir that cleans itself up; avoids adding a dependency on `tempfile`.
@@ -932,6 +1304,15 @@ mod input_profile_tests {
     fn embedded_input_files_are_valid_json() {
         for (name, body) in [
             ("controller profile", PICO_CONTROLLER_PROFILE_JSON),
+            ("controller remapping", PICO_CONTROLLER_REMAPPING_JSON),
+            (
+                "controller compositor bindings",
+                PICO_CONTROLLER_VRCOMPOSITOR_BINDINGS_JSON,
+            ),
+            (
+                "controller legacy bindings",
+                PICO_CONTROLLER_LEGACY_BINDINGS_JSON,
+            ),
             ("hand profile", PICO_HAND_PROFILE_JSON),
             (
                 "hand compositor bindings",

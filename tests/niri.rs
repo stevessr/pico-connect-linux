@@ -130,6 +130,7 @@ async fn live_niri_screencopy_stream() {
                 backend: EncoderBackend::Software,
                 ..Default::default()
             },
+            0,
             sender,
             key_rx,
             stop_rx,
@@ -321,6 +322,7 @@ async fn live_niri_virtual_display_stream_and_input() {
             backend: EncoderBackend::Software,
             ..Default::default()
         },
+        0,
         sender,
         key_rx,
         stop_rx,

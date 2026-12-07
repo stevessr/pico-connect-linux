@@ -215,6 +215,8 @@ pub struct ServerConfig {
     /// Linux evdev keycode mapped from the controller/HMD Back button (`XRShellInputButtonEvent`
     /// with `button_id = 10001`) in desktop mode (`Some(1)` = `KEY_ESC` by default, `None` = disabled).
     pub back_button_key: Option<u16>,
+    /// Connection priority between wired USB and wireless TCP/Wi-Fi (default: wired-first).
+    pub network_priority: crate::runtime::NetworkPriority,
 }
 
 /// Session id of the DP-VR session that owns the PICO DP output (0 = none). KDE must keep the
@@ -233,8 +235,6 @@ pub fn dpvr_output_held() -> bool {
 fn release_dpvr_output_owner(session_id: u64) {
     let _ = DPVR_OUTPUT_OWNER.compare_exchange(session_id, 0, Ordering::AcqRel, Ordering::Acquire);
 }
-    /// Connection priority between wired USB and wireless TCP/Wi-Fi (default: wired-first).
-    pub network_priority: crate::runtime::NetworkPriority,
 
 /// Cap each display's reported refresh rate (`refresh_rate_khz`, millihertz) at `fps`.
 fn cap_refresh_rates(displays: &[DisplayInfo], fps: u32) -> Vec<DisplayInfo> {
@@ -345,6 +345,7 @@ impl Default for ServerConfig {
             touch_enabled: None,
             touch_output: None,
             back_button_key: Some(crate::desktop::input::DEFAULT_BACK_BUTTON_KEYCODE),
+            network_priority: crate::runtime::NetworkPriority::WiredFirst,
         }
     }
 }
@@ -372,7 +373,6 @@ impl ServerConfig {
             device_id: self.device_id.clone(),
             device_name: self.device_name.clone(),
             device_os_type: self.device_os_type.clone(),
-            network_priority: crate::runtime::NetworkPriority::WiredFirst,
             device_version: "10.0.22631".to_string(),
         }
     }
@@ -1740,9 +1740,11 @@ impl PeerSession {
                 self.send_face_tracking_state(enable, mode).await?;
             }
             TrackingControlCmd::SetEyeTracking { enable } => {
-                self.cfg.enable_eye_tracking = enable;
                 if self.hmd_supports_eye_tracking() {
+                    self.cfg.enable_eye_tracking = enable;
                     self.send_eye_tracking_state(enable).await?;
+                } else {
+                    self.cfg.enable_eye_tracking = false;
                 }
             }
             TrackingControlCmd::SetHandTracking { enable } => {
@@ -2878,6 +2880,9 @@ impl PeerSession {
                 );
                 if req.hmd_device_info.is_some() {
                     self.hmd_device_info = req.hmd_device_info;
+                }
+                if !self.hmd_supports_eye_tracking() {
+                    self.cfg.enable_eye_tracking = false;
                 }
                 self.app_connected = true;
                 self.update_connected_status();
@@ -4225,6 +4230,7 @@ impl PeerSession {
             tx_ch: Arc<AtomicU8>,
             kf_tx: mpsc::Sender<()>,
             enc_cfg: VideoEncoderConfig,
+            pad_right: u32,
             kf_rx: mpsc::Receiver<()>,
         }
         let mut pending_videos: Vec<PendingDesktopStream> = Vec::new();
@@ -4297,7 +4303,7 @@ impl PeerSession {
                 },
             );
 
-            let (width, height, fps, bitrate, ap) = self
+            let (width, height, fps, bitrate, mut ap) = self
                 .resolve_desktop_stream_params(p, total_desktop_displays)
                 .await;
 
@@ -4311,6 +4317,11 @@ impl PeerSession {
                     crate::i18n::tr("downgrading desktop stream from HEVC to H.264 on Intel-only VA-API to avoid B-slice-only hevc_vaapi", "在纯 Intel VA-API 上将桌面流从 HEVC 降级为 H.264，以避免仅支持 B 帧的 hevc_vaapi")
                 );
             }
+            let pad_right = nvenc_hevc_pad_right(width, desktop_codec, self.cfg.encoder_backend);
+            let stream_width = width + pad_right;
+            if let Some(res) = ap.resolution.as_mut() {
+                res.width = stream_width as f32;
+            }
 
             let stream_id = Uuid::new_v4().to_string().into_bytes();
             let vs = VideoStream {
@@ -4318,7 +4329,7 @@ impl PeerSession {
                 description: p.display_id.as_bytes().to_vec(),
                 video_codec_config: Some(VideoCodecConfig {
                     video_codec_type: desktop_codec as i32,
-                    width: width as i32,
+                    width: stream_width as i32,
                     height: height as i32,
                     bitrate_kbps: bitrate as i32,
                     fps: fps as i32,
@@ -4343,9 +4354,9 @@ impl PeerSession {
                     ) as i32,
                     rtp_param: None,
                 }),
-                render_width: width as i32,
+                render_width: stream_width as i32,
                 render_height: height as i32,
-                effective_width: width as i32,
+                effective_width: stream_width as i32,
                 effective_height: height as i32,
                 alpha_extension: false,
                 depth_layout_mode: 0,
@@ -4363,6 +4374,7 @@ impl PeerSession {
                 tx_ch: Arc::new(AtomicU8::new(0)),
                 kf_tx,
                 enc_cfg,
+                pad_right,
                 kf_rx,
             });
 
@@ -4496,6 +4508,7 @@ impl PeerSession {
                 self.cfg.capture_source,
                 self.vdisp_mgr.clone(),
                 pv.enc_cfg,
+                pv.pad_right,
                 self.sender.clone(),
                 pv.kf_rx,
                 d_stop_rx,
@@ -4593,11 +4606,6 @@ impl PeerSession {
                 ((req_h * downscale).round().clamp(240.0, max_dim) as u32) & !1,
             )
         };
-        let width = align_desktop_stream_width(
-            width,
-            self.desktop_video_codec(),
-            self.cfg.encoder_backend,
-        );
         let refresh = display.map_or(0, |d| d.refresh_rate_khz);
         let fps_limit = crate::refresh_rate::effective_desktop_fps_limit(
             self.cfg.desktop_fps,
@@ -4706,7 +4714,11 @@ impl PeerSession {
                 ))
             })?;
 
-        let unchanged = cur_w == width as i32
+        let pad_right =
+            nvenc_hevc_pad_right(width, self.desktop_video_codec(), self.cfg.encoder_backend);
+        let stream_width = width + pad_right;
+
+        let unchanged = cur_w == stream_width as i32
             && cur_h == height as i32
             && cur_fps == fps as i32
             && cur_bitrate == bitrate as i32;
@@ -4721,15 +4733,15 @@ impl PeerSession {
 
         if let Some(vs) = self.desktop_video_streams.get_mut(display_id) {
             if let Some(vcc) = vs.video_codec_config.as_mut() {
-                vcc.width = width as i32;
+                vcc.width = stream_width as i32;
                 vcc.height = height as i32;
                 vcc.bitrate_kbps = bitrate as i32;
                 vcc.fps = fps as i32;
                 vcc.gop = fps;
             }
-            vs.render_width = width as i32;
+            vs.render_width = stream_width as i32;
             vs.render_height = height as i32;
-            vs.effective_width = width as i32;
+            vs.effective_width = stream_width as i32;
             vs.effective_height = height as i32;
         }
 
@@ -4774,6 +4786,7 @@ impl PeerSession {
             self.cfg.capture_source,
             self.vdisp_mgr.clone(),
             enc_cfg,
+            pad_right,
             self.sender.clone(),
             kf_rx,
             d_stop_rx,
@@ -4968,9 +4981,16 @@ impl PeerSession {
             }
 
             let total_desktop_displays = self.desktop_video_streams.len().max(1);
-            let (width, height, fps, bitrate, applied_param) = self
+            let (width, height, fps, bitrate, mut applied_param) = self
                 .resolve_desktop_stream_params(p, total_desktop_displays)
                 .await;
+            let pad_right =
+                nvenc_hevc_pad_right(width, self.desktop_video_codec(), self.cfg.encoder_backend);
+            if pad_right > 0
+                && let Some(res) = applied_param.resolution.as_mut()
+            {
+                res.width = (width + pad_right) as f32;
+            }
             match self.restart_active_desktop_stream(&p.display_id, width, height, fps, bitrate) {
                 Some(false) => {
                     info!(
@@ -5842,16 +5862,16 @@ mod foveated_warp_tests {
     }
 }
 
-/// Align desktop stream width down to a multiple of 32 for NVENC HEVC so
-/// hardware CTU padding (`coded_width > width`, e.g. 1200 -> 1216 on portrait
-/// displays) does not introduce extra width on clients that ignore crop rects.
-fn align_desktop_stream_width(width: u32, codec: VideoCodecType, backend: EncoderBackend) -> u32 {
+/// Compute right-side black padding (in pixels) for NVENC HEVC so `coded_width`
+/// is 32px-aligned without scaling the desktop content or smearing the right edge.
+fn nvenc_hevc_pad_right(width: u32, codec: VideoCodecType, backend: EncoderBackend) -> u32 {
     if codec == VideoCodecType::KH265
         && crate::media::encoder::effective_backend(backend) == EncoderBackend::Nvenc
+        && !width.is_multiple_of(32)
     {
-        (width & !31).max(320)
+        ((width + 31) & !31) - width
     } else {
-        width
+        0
     }
 }
 
@@ -5907,26 +5927,26 @@ mod refresh_cap_tests {
     }
 
     #[test]
-    fn nvenc_hevc_aligns_portrait_width_to_32() {
+    fn nvenc_hevc_pads_non_32_aligned_portrait_width_to_32() {
         assert_eq!(
-            align_desktop_stream_width(1200, VideoCodecType::KH265, EncoderBackend::Nvenc),
-            1184
+            nvenc_hevc_pad_right(1200, VideoCodecType::KH265, EncoderBackend::Nvenc),
+            16
         );
         assert_eq!(
-            align_desktop_stream_width(1080, VideoCodecType::KH265, EncoderBackend::Nvenc),
-            1056
+            nvenc_hevc_pad_right(1080, VideoCodecType::KH265, EncoderBackend::Nvenc),
+            8
         );
         assert_eq!(
-            align_desktop_stream_width(1920, VideoCodecType::KH265, EncoderBackend::Nvenc),
-            1920
+            nvenc_hevc_pad_right(1920, VideoCodecType::KH265, EncoderBackend::Nvenc),
+            0
         );
         assert_eq!(
-            align_desktop_stream_width(1200, VideoCodecType::KH264, EncoderBackend::Nvenc),
-            1200
+            nvenc_hevc_pad_right(1200, VideoCodecType::KH264, EncoderBackend::Nvenc),
+            0
         );
         assert_eq!(
-            align_desktop_stream_width(1200, VideoCodecType::KH265, EncoderBackend::Vaapi),
-            1200
+            nvenc_hevc_pad_right(1200, VideoCodecType::KH265, EncoderBackend::Vaapi),
+            0
         );
     }
 }

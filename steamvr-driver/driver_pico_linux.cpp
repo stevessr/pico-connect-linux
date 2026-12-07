@@ -95,7 +95,13 @@ struct BridgeHandData {
 };
 static_assert(sizeof(BridgeHandData) == 792, "BridgeHandData must be 792 bytes");
 
-// Must match `BridgeTrackingPacket` in `src/vr/steamvr_bridge.rs` (1960 bytes).
+// The headset only reports live hand joints while its active input device is hands, so a valid
+// wrist/palm joint is the input-mode signal (not "controllers inactive", see `hg::HandPriority`).
+inline bool HandDataLive(const BridgeHandData& hand) {
+    return hand.active != 0 && (hand.joint_valid_mask & ((1u << 0) | (1u << 1))) != 0;
+}
+
+// Must match `BridgeTrackingPacket` in `src/vr/steamvr_bridge.rs` (2480 bytes).
 struct BridgeTrackingPacket {
     uint32_t magic;
     uint32_t version;
@@ -4915,6 +4921,108 @@ void BuildOpenVrSkeleton(bool is_left, const float dev_pos[3], const float dev_r
     }
 }
 
+// Build a valid 31-bone OpenVR controller hand skeleton driven by trigger, grip, and thumb touch.
+// Uses Valve's OpenVR hand-skeleton bone axes (+X distal on left, -X distal on right, +Z curl)
+// and the PICO controller wrist transform relative to /pose/raw from official driver_pico.dll.
+void BuildControllerOpenVrSkeleton(bool is_left, float trig, float grip, bool thumb_touch,
+                                   vr::VRBoneTransform_t out[kOpenVrBoneCount]) {
+    auto rot_z = [](float rad) -> Quat {
+        float h = rad * 0.5f;
+        return {std::cos(h), 0.0f, 0.0f, std::sin(h)};
+    };
+    auto set_bone = [&](size_t idx, float px, float py, float pz, Quat q) {
+        q = QNorm(q);
+        out[idx].position = {{px, py, pz, 1.0f}};
+        out[idx].orientation = {q.w, q.x, q.y, q.z};
+    };
+
+    const float dir = is_left ? 1.0f : -1.0f;
+    const float idx_curl = 0.08f + 0.85f * std::clamp(trig, 0.0f, 1.0f);
+    const float grp_curl = 0.08f + 0.90f * std::clamp(grip, 0.0f, 1.0f);
+    const float thm_curl = thumb_touch ? 0.55f : 0.10f;
+
+    // 0: Root (identity in /pose/raw controller space)
+    set_bone(0, 0.0f, 0.0f, 0.0f, {1.0f, 0.0f, 0.0f, 0.0f});
+
+    // 1: Wrist (PICO controller grip wrist pose relative to /pose/raw)
+    if (is_left) {
+        set_bone(1, -0.034038f, 0.036503f, 0.164722f,
+                 {-0.055147f, -0.078608f, -0.920279f, 0.379296f});
+    } else {
+        set_bone(1, 0.034038f, 0.036503f, 0.164722f,
+                 {-0.055147f, -0.078608f, 0.920279f, -0.379296f});
+    }
+
+    // 2..5: Thumb (base, proximal, distal, tip)
+    const Quat thumb_meta_q = is_left ? Quat{0.27639f, 0.54119f, 0.18203f, 0.77304f}
+                                      : Quat{0.54119f, -0.27639f, 0.77304f, -0.18203f};
+    set_bone(2, -0.018f * dir, 0.029f, 0.025f, thumb_meta_q);
+    set_bone(3, 0.040f * dir, 0.0f, 0.0f, rot_z(0.15f + thm_curl * 0.50f));
+    set_bone(4, 0.033f * dir, 0.0f, 0.0f, rot_z(0.10f + thm_curl * 0.65f));
+    set_bone(5, 0.030f * dir, 0.0f, 0.0f, {1.0f, 0.0f, 0.0f, 0.0f});
+
+    // 6..25: Index, Middle, Ring, Pinky (metacarpal + 3 phalanges + tip)
+    struct FingerSpec {
+        size_t base;
+        float mx, my, mz;
+        Quat meta_l;
+        Quat meta_r;
+        float l0, l1, l2, l3;
+        float curl;
+    };
+    const FingerSpec fingers[4] = {
+        {6, -0.002f, 0.021f, 0.015f,
+         {0.55075f, 0.53106f, -0.35143f, 0.53958f},
+         {0.53106f, -0.55075f, 0.53958f, 0.35143f},
+         0.074f, 0.043f, 0.028f, 0.023f, idx_curl},
+        {11, 0.002f, 0.007f, 0.016f,
+         {0.53342f, 0.56175f, -0.41974f, 0.47299f},
+         {0.56175f, -0.53342f, 0.47299f, 0.41974f},
+         0.071f, 0.043f, 0.033f, 0.026f, grp_curl},
+        {16, 0.001f, -0.007f, 0.016f,
+         {0.51669f, 0.55014f, -0.49555f, 0.42989f},
+         {0.55014f, -0.51669f, 0.42989f, 0.49555f},
+         0.066f, 0.040f, 0.028f, 0.022f, grp_curl},
+        {21, -0.002f, -0.019f, 0.015f,
+         {-0.48576f, -0.51533f, 0.61502f, -0.34675f},
+         {0.51533f, -0.48576f, 0.34675f, 0.61502f},
+         0.063f, 0.030f, 0.018f, 0.018f, grp_curl},
+    };
+    for (const auto& f : fingers) {
+        set_bone(f.base, f.mx * dir, f.my, f.mz, is_left ? f.meta_l : f.meta_r);
+        set_bone(f.base + 1, f.l0 * dir, 0.0f, 0.0f, rot_z(0.15f + f.curl * 0.90f));
+        set_bone(f.base + 2, f.l1 * dir, 0.0f, 0.0f, rot_z(0.12f + f.curl * 1.15f));
+        set_bone(f.base + 3, f.l2 * dir, 0.0f, 0.0f, rot_z(0.08f + f.curl * 0.80f));
+        set_bone(f.base + 4, f.l3 * dir, 0.0f, 0.0f, {1.0f, 0.0f, 0.0f, 0.0f});
+    }
+
+    // 26..30: Aux bones (children of Root, matching fingertip transforms in Root space)
+    static constexpr int kParent[26] = {
+        -1, 0,
+        1, 2, 3, 4,
+        1, 6, 7, 8, 9,
+        1, 11, 12, 13, 14,
+        1, 16, 17, 18, 19,
+        1, 21, 22, 23, 24,
+    };
+    static constexpr size_t kAuxSrc[5] = {5, 10, 15, 20, 25};
+    WorldTransform fk[26]{};
+    fk[0].pos = {0.0f, 0.0f, 0.0f};
+    fk[0].rot = {1.0f, 0.0f, 0.0f, 0.0f};
+    for (size_t b = 1; b < 26; ++b) {
+        const WorldTransform& par = fk[kParent[b]];
+        const Vec3 lp{out[b].position.v[0], out[b].position.v[1], out[b].position.v[2]};
+        const Quat lq{out[b].orientation.w, out[b].orientation.x, out[b].orientation.y, out[b].orientation.z};
+        const Vec3 rp = QRot(par.rot, lp);
+        fk[b].pos = {par.pos.x + rp.x, par.pos.y + rp.y, par.pos.z + rp.z};
+        fk[b].rot = QNorm(QMul(par.rot, lq));
+    }
+    for (size_t a = 0; a < 5; ++a) {
+        const WorldTransform& tip = fk[kAuxSrc[a]];
+        set_bone(26 + a, tip.pos.x, tip.pos.y, tip.pos.z, tip.rot);
+    }
+}
+
 class PicoControllerDevice : public vr::ITrackedDeviceServerDriver {
 public:
     explicit PicoControllerDevice(bool is_left) : is_left_(is_left) {
@@ -4936,7 +5044,7 @@ public:
         vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ManufacturerName_String, "PICO");
         vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ControllerType_String, "pico_controller");
         vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_InputProfilePath_String,
-                                              "{vrlink}/input/pico_controller_profile.json");
+                                              "{pico_linux}/input/pico_controller_profile.json");
         vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_RenderModelName_String,
                                               is_left_ ? "{vrlink}pico_4_ultra_controller_left"
                                                        : "{vrlink}pico_4_ultra_controller_right");
@@ -4945,6 +5053,23 @@ public:
                                                       : vr::TrackedControllerRole_RightHand);
         // Physical controllers take priority (0) over optical hand tracking (-1) when active.
         vr::VRProperties()->SetInt32Property(prop_container_, vr::Prop_ControllerHandSelectionPriority_Int32, 0);
+        vr::VRProperties()->SetUint64Property(prop_container_, vr::Prop_SupportedButtons_Uint64,
+                                              0xFFFFFFFFFFFFFFFFULL);
+
+        const char* side_str = is_left_ ? "left" : "right";
+        auto set_icon = [&](vr::ETrackedDeviceProperty prop, const char* suffix) {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "{vrlink}/icons/%s_pico4u_%s", side_str, suffix);
+            vr::VRProperties()->SetStringProperty(prop_container_, prop, buf);
+        };
+        set_icon(vr::Prop_NamedIconPathDeviceOff_String, "off.png");
+        set_icon(vr::Prop_NamedIconPathDeviceSearching_String, "searching.gif");
+        set_icon(vr::Prop_NamedIconPathDeviceSearchingAlert_String, "searching.gif");
+        set_icon(vr::Prop_NamedIconPathDeviceReady_String, "ready.png");
+        set_icon(vr::Prop_NamedIconPathDeviceReadyAlert_String, "info.png");
+        set_icon(vr::Prop_NamedIconPathDeviceNotReady_String, "off.png");
+        set_icon(vr::Prop_NamedIconPathDeviceStandby_String, "off.png");
+        set_icon(vr::Prop_NamedIconPathDeviceAlertLow_String, "ready_low.png");
 
         auto* inp = vr::VRDriverInput();
         if (is_left_) {
@@ -4975,13 +5100,24 @@ public:
                                    vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
         inp->CreateScalarComponent(prop_container_, "/input/joystick/y", &joy_y_,
                                    vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
+        inp->CreateBooleanComponent(prop_container_, "/input/thumbrest/touch", &thumbrest_touch_);
         inp->CreateHapticComponent(prop_container_, "/output/haptic", &haptic_);
+        inp->CreateSkeletonComponent(
+            prop_container_,
+            is_left_ ? "/input/skeleton/left" : "/input/skeleton/right",
+            is_left_ ? "/skeleton/hand/left" : "/skeleton/hand/right",
+            "/pose/raw",
+            vr::VRSkeletalTracking_Estimated,
+            nullptr,
+            0,
+            &skeleton_);
         // Immediately notify SteamVR that physical controllers start disconnected until active.
         vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, pose_, sizeof(vr::DriverPose_t));
         return vr::VRInitError_None;
     }
 
     void Deactivate() override {
+        skeleton_ = vr::k_ulInvalidInputComponentHandle;
         object_id_ = vr::k_unTrackedDeviceIndexInvalid;
     }
     void EnterStandby() override {}
@@ -5012,7 +5148,8 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             pose_ = p;
         }
-        if (ctrl_active || was_connected_) {
+        const bool prev_connected = was_connected_;
+        if (ctrl_active || prev_connected) {
             vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, p, sizeof(vr::DriverPose_t));
             was_connected_ = ctrl_active;
         }
@@ -5033,11 +5170,43 @@ public:
             inp->UpdateBooleanComponent(joy_touch_, (btns & kBtnRockerTouch) != 0, 0.0);
             inp->UpdateScalarComponent(joy_x_, jx, 0.0);
             inp->UpdateScalarComponent(joy_y_, jy, 0.0);
+            const bool thumb_t = (btns & (kBtnThumbrestTouch | kBtnRockerTouch | kBtnAXTouch | kBtnBYTouch)) != 0;
+            inp->UpdateBooleanComponent(thumbrest_touch_, (btns & kBtnThumbrestTouch) != 0, 0.0);
             if (is_left_) {
                 inp->UpdateBooleanComponent(menu_click_, (btns & kBtnMenuClick) != 0, 0.0);
                 inp->UpdateBooleanComponent(menu_touch_, (btns & kBtnMenuClick) != 0, 0.0);
             } else {
                 inp->UpdateBooleanComponent(home_click_, (btns & kBtnHomeClick) != 0, 0.0);
+            }
+            if (skeleton_ != vr::k_ulInvalidInputComponentHandle) {
+                vr::VRBoneTransform_t bones[kOpenVrBoneCount]{};
+                BuildControllerOpenVrSkeleton(is_left_, trig, grip, thumb_t, bones);
+                inp->UpdateSkeletonComponent(skeleton_, vr::VRSkeletalMotionRange_WithController,
+                                             bones, kOpenVrBoneCount);
+                inp->UpdateSkeletonComponent(skeleton_, vr::VRSkeletalMotionRange_WithoutController,
+                                             bones, kOpenVrBoneCount);
+            }
+        } else if (prev_connected) {
+            inp->UpdateBooleanComponent(ax_click_, false, 0.0);
+            inp->UpdateBooleanComponent(ax_touch_, false, 0.0);
+            inp->UpdateBooleanComponent(by_click_, false, 0.0);
+            inp->UpdateBooleanComponent(by_touch_, false, 0.0);
+            inp->UpdateBooleanComponent(trig_click_, false, 0.0);
+            inp->UpdateBooleanComponent(trig_touch_, false, 0.0);
+            inp->UpdateScalarComponent(trig_val_, 0.0f, 0.0);
+            inp->UpdateBooleanComponent(grip_click_, false, 0.0);
+            inp->UpdateBooleanComponent(grip_touch_, false, 0.0);
+            inp->UpdateScalarComponent(grip_val_, 0.0f, 0.0);
+            inp->UpdateBooleanComponent(joy_click_, false, 0.0);
+            inp->UpdateBooleanComponent(joy_touch_, false, 0.0);
+            inp->UpdateScalarComponent(joy_x_, 0.0f, 0.0);
+            inp->UpdateScalarComponent(joy_y_, 0.0f, 0.0);
+            inp->UpdateBooleanComponent(thumbrest_touch_, false, 0.0);
+            if (is_left_) {
+                inp->UpdateBooleanComponent(menu_click_, false, 0.0);
+                inp->UpdateBooleanComponent(menu_touch_, false, 0.0);
+            } else {
+                inp->UpdateBooleanComponent(home_click_, false, 0.0);
             }
         }
     }
@@ -5054,7 +5223,9 @@ private:
     vr::VRInputComponentHandle_t trig_click_{}, trig_touch_{}, trig_val_{};
     vr::VRInputComponentHandle_t grip_click_{}, grip_touch_{}, grip_val_{};
     vr::VRInputComponentHandle_t joy_click_{}, joy_touch_{}, joy_x_{}, joy_y_{};
+    vr::VRInputComponentHandle_t thumbrest_touch_{};
     vr::VRInputComponentHandle_t menu_click_{}, menu_touch_{}, home_click_{}, haptic_{};
+    vr::VRInputComponentHandle_t skeleton_ = vr::k_ulInvalidInputComponentHandle;
 };
 
 // Native SteamVR 2.19 Hand Tracking Device (`svl_hand_interaction_augmented`):
@@ -5110,6 +5281,7 @@ public:
         auto* inp = vr::VRDriverInput();
         inp->CreateScalarComponent(prop_container_, "/input/trigger/value", &trigger_val_,
                                    vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
+        inp->CreateBooleanComponent(prop_container_, "/input/trigger/click", &trigger_click_);
         inp->CreateBooleanComponent(prop_container_, "/input/trigger/touch", &trigger_touch_);
         auto rc_val = inp->CreateScalarComponent(prop_container_, "/input/index_pinch/value", &index_pinch_,
                                                  vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
@@ -5136,6 +5308,7 @@ public:
         inp->CreateBooleanComponent(prop_container_, "/input/index_point/touch", &index_point_);
         inp->CreateBooleanComponent(prop_container_, "/input/system/click", &system_click_);
         inp->CreatePoseComponent(prop_container_, "/pose/grip", &pose_grip_);
+        inp->CreatePoseComponent(prop_container_, "/pose/handgrip", &pose_handgrip_);
         inp->CreatePoseComponent(prop_container_, "/pose/tip", &pose_tip_);
         inp->CreateHapticComponent(prop_container_, "/output/haptic", &haptic_);
         inp->CreateSkeletonComponent(
@@ -5155,6 +5328,7 @@ public:
         skeleton_ = vr::k_ulInvalidInputComponentHandle;
         system_click_ = vr::k_ulInvalidInputComponentHandle;
         pose_grip_ = vr::k_ulInvalidInputComponentHandle;
+        pose_handgrip_ = vr::k_ulInvalidInputComponentHandle;
         pose_tip_ = vr::k_ulInvalidInputComponentHandle;
         object_id_ = vr::k_unTrackedDeviceIndexInvalid;
     }
@@ -5169,11 +5343,14 @@ public:
         return pose_;
     }
 
-    void UpdateFromBridge(bool ctrl_active, const BridgeHandData& hand) {
+    void UpdateFromBridge(const BridgeHandData& hand) {
         if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
 
-        const bool want_active = (!ctrl_active) && (hand.active != 0) &&
-                                 ((hand.joint_valid_mask & ((1u << 1) | (1u << 0))) != 0);
+        // Live hand joints are only reported while the headset's active input device is hands, so
+        // they alone decide whether this device is active; the controllers are muted by the bridge
+        // loop instead (PICO 4 Ultra keeps their poses valid in hand mode).
+        const bool want_active =
+            (hand.active != 0) && ((hand.joint_valid_mask & ((1u << 1) | (1u << 0))) != 0);
         if (!want_active) {
             if (was_connected_) {
                 vr::DriverPose_t p = MakePose(false, nullptr, nullptr, nullptr, nullptr);
@@ -5401,12 +5578,19 @@ public:
                                      Quat{float(lr.w), float(lr.x), float(lr.y), float(lr.z)});
         };
 
-        // `/pose/grip`: the palm as measured relative to the wrist.
-        if (pose_grip_ != vr::k_ulInvalidInputComponentHandle && (hand.joint_valid_mask & 1u) != 0) {
+        // `/pose/grip` and `/pose/handgrip`: the palm as measured relative to the wrist.
+        if ((pose_grip_ != vr::k_ulInvalidInputComponentHandle ||
+             pose_handgrip_ != vr::k_ulInvalidInputComponentHandle) &&
+            (hand.joint_valid_mask & 1u) != 0) {
             hg::Pose palm = joint_pose(0);
             if (hg::Usable(palm)) {
                 vr::HmdMatrix34_t mg = to_device(palm, raw_wrist);
-                inp->UpdatePoseComponent(pose_grip_, &mg, 0.0);
+                if (pose_grip_ != vr::k_ulInvalidInputComponentHandle) {
+                    inp->UpdatePoseComponent(pose_grip_, &mg, 0.0);
+                }
+                if (pose_handgrip_ != vr::k_ulInvalidInputComponentHandle) {
+                    inp->UpdatePoseComponent(pose_handgrip_, &mg, 0.0);
+                }
             }
         }
         // `/pose/tip`: the (anchored while clicking) ray, before the button so a press lands on it.
@@ -5425,6 +5609,7 @@ public:
         const bool pnk_c = Latch(pnk_latched_, pnk_v, 0.70f, 0.50f);
 
         inp->UpdateScalarComponent(trigger_val_, idx_v, 0.0);
+        inp->UpdateBooleanComponent(trigger_click_, idx_c, 0.0);
         // Keep `/input/trigger/touch` active while aiming or pinching so overlays that move a
         // laser cursor on touch keep tracking it.
         inp->UpdateBooleanComponent(trigger_touch_, aim_ok || idx_v >= 0.10f, 0.0);
@@ -5477,6 +5662,7 @@ private:
         if (trig_out_ || grip_out_) {
             auto* inp = vr::VRDriverInput();
             inp->UpdateScalarComponent(trigger_val_, 0.0f, 0.0);
+            inp->UpdateBooleanComponent(trigger_click_, false, 0.0);
             inp->UpdateBooleanComponent(index_pinch_click_, false, 0.0);
             inp->UpdateScalarComponent(index_pinch_, 0.0f, 0.0);
             inp->UpdateScalarComponent(grip_val_, 0.0f, 0.0);
@@ -5575,12 +5761,13 @@ private:
     uint32_t ray_diag_count_ = 0;
     bool have_tip_ = false;
 
-    vr::VRInputComponentHandle_t trigger_val_{}, trigger_touch_{};
+    vr::VRInputComponentHandle_t trigger_val_{}, trigger_click_{}, trigger_touch_{};
     vr::VRInputComponentHandle_t index_pinch_{}, middle_pinch_{}, ring_pinch_{}, pinky_pinch_{};
     vr::VRInputComponentHandle_t index_pinch_click_{}, middle_pinch_click_{}, ring_pinch_click_{}, pinky_pinch_click_{};
     vr::VRInputComponentHandle_t grip_val_{}, grip_click_{}, index_point_{}, haptic_{};
     vr::VRInputComponentHandle_t system_click_ = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t pose_grip_ = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t pose_handgrip_ = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t pose_tip_ = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t skeleton_ = vr::k_ulInvalidInputComponentHandle;
 };
@@ -5607,6 +5794,7 @@ public:
         vr::VRProperties()->SetInt32Property(prop_container_, vr::Prop_DeviceClass_Int32,
                                              vr::TrackedDeviceClass_GenericTracker);
         vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_NeverTracked_Bool, false);
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, pose_, sizeof(vr::DriverPose_t));
         return vr::VRInitError_None;
     }
 
@@ -5674,33 +5862,13 @@ public:
         vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_HMD_LINUX", vr::TrackedDeviceClass_HMD, hmd_);
         vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_CTRL_L_LINUX", vr::TrackedDeviceClass_Controller, left_ctrl_);
         vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_CTRL_R_LINUX", vr::TrackedDeviceClass_Controller, right_ctrl_);
-        vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_HAND_L_LINUX", vr::TrackedDeviceClass_Controller, left_hand_);
-        vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_HAND_R_LINUX", vr::TrackedDeviceClass_Controller, right_hand_);
+        // Register PICO_HAND_L/R_LINUX lazily when bare-hand tracking actually activates so
+        // physical-controller sessions (e.g. VRChat) do not see 4 oculus_touch devices.
 
-        static constexpr const char* kTrackerSerials[kBodyTrackerCount] = {
-            "PICO_TRACKER_WAIST_LINUX",
-            "PICO_TRACKER_CHEST_LINUX",
-            "PICO_TRACKER_LFOOT_LINUX",
-            "PICO_TRACKER_RFOOT_LINUX",
-            "PICO_TRACKER_LKNEE_LINUX",
-            "PICO_TRACKER_RKNEE_LINUX",
-            "PICO_TRACKER_LELBOW_LINUX",
-            "PICO_TRACKER_RELBOW_LINUX",
-        };
-        static constexpr const char* kTrackerRoles[kBodyTrackerCount] = {
-            "vive_tracker_waist",
-            "vive_tracker_chest",
-            "vive_tracker_left_foot",
-            "vive_tracker_right_foot",
-            "vive_tracker_left_knee",
-            "vive_tracker_right_knee",
-            "vive_tracker_left_elbow",
-            "vive_tracker_right_elbow",
-        };
+        // Register body trackers lazily only when pkt.body_trackers[i].active != 0 so
+        // normal controller/hand sessions do not show 8 spurious tracker icons in SteamVR.
         for (size_t i = 0; i < kBodyTrackerCount; ++i) {
             body_trackers_[i] = new PicoBodyTrackerDevice(i, kTrackerSerials[i], kTrackerRoles[i]);
-            vr::VRServerDriverHost()->TrackedDeviceAdded(
-                kTrackerSerials[i], vr::TrackedDeviceClass_GenericTracker, body_trackers_[i]);
         }
 
         running_.store(true);
@@ -5742,6 +5910,14 @@ public:
             !right_hand_added_.load(std::memory_order_acquire) && right_hand_) {
             vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_HAND_R_LINUX", vr::TrackedDeviceClass_Controller, right_hand_);
             right_hand_added_.store(true, std::memory_order_release);
+        }
+        for (size_t i = 0; i < kBodyTrackerCount; ++i) {
+            if (want_body_tracker_add_[i].exchange(false, std::memory_order_acq_rel) &&
+                !body_tracker_added_[i].load(std::memory_order_acquire) && body_trackers_[i]) {
+                vr::VRServerDriverHost()->TrackedDeviceAdded(
+                    kTrackerSerials[i], vr::TrackedDeviceClass_GenericTracker, body_trackers_[i]);
+                body_tracker_added_[i].store(true, std::memory_order_release);
+            }
         }
         vr::VREvent_t ev{};
         while (vr::VRServerDriverHost()->PollNextEvent(&ev, sizeof(ev))) {
@@ -5804,29 +5980,60 @@ private:
                 if (pkt.magic != kBridgeMagic || pkt.version != kBridgeVersion) continue;
 
                 if (hmd_) hmd_->UpdateFromBridge(pkt);
+                // Hands decide the input mode. PICO 4 Ultra keeps the controllers tracked while the
+                // headset's active input device is hands, so live hand joints must mute the
+                // controllers instead of the controllers gating the hands.
+                const uint64_t hand_now_ms = SteadyMs();
+                // Pressing a controller is the explicit way back to controllers: suppress the hand
+                // for a moment so the first click is never swallowed by the hand hold.
+                constexpr uint64_t kControllerOverrideMs = 500;
+                if (pkt.left_buttons != 0 || pkt.left_trigger > 0.05f || pkt.left_grip > 0.05f) {
+                    left_ctrl_override_until_ = hand_now_ms + kControllerOverrideMs;
+                }
+                if (pkt.right_buttons != 0 || pkt.right_trigger > 0.05f || pkt.right_grip > 0.05f) {
+                    right_ctrl_override_until_ = hand_now_ms + kControllerOverrideMs;
+                }
+                const bool left_hands = left_hand_prio_.Update(
+                    HandDataLive(pkt.left_hand) && hand_now_ms >= left_ctrl_override_until_, hand_now_ms);
+                const bool right_hands = right_hand_prio_.Update(
+                    HandDataLive(pkt.right_hand) && hand_now_ms >= right_ctrl_override_until_, hand_now_ms);
                 if (left_ctrl_) {
-                    left_ctrl_->UpdateFromBridge(pkt.left_active != 0, pkt.left_pos, pkt.left_rot,
+                    left_ctrl_->UpdateFromBridge(pkt.left_active != 0 && !left_hands, pkt.left_pos, pkt.left_rot,
                                                  pkt.left_lin_vel, pkt.left_ang_vel, pkt.left_buttons,
                                                  pkt.left_joy_x, pkt.left_joy_y, pkt.left_trigger, pkt.left_grip);
                 }
                 if (right_ctrl_) {
-                    right_ctrl_->UpdateFromBridge(pkt.right_active != 0, pkt.right_pos, pkt.right_rot,
+                    right_ctrl_->UpdateFromBridge(pkt.right_active != 0 && !right_hands, pkt.right_pos, pkt.right_rot,
                                                   pkt.right_lin_vel, pkt.right_ang_vel, pkt.right_buttons,
                                                   pkt.right_joy_x, pkt.right_joy_y, pkt.right_trigger, pkt.right_grip);
                 }
                 if (left_hand_) {
-                    left_hand_->UpdateFromBridge(pkt.left_active != 0, pkt.left_hand);
+                    if (left_hand_added_.load(std::memory_order_acquire)) {
+                        left_hand_->UpdateFromBridge(pkt.left_hand);
+                    } else if (HandDataLive(pkt.left_hand)) {
+                        want_left_hand_add_.store(true, std::memory_order_release);
+                    }
                 }
                 if (right_hand_) {
-                    right_hand_->UpdateFromBridge(pkt.right_active != 0, pkt.right_hand);
+                    if (right_hand_added_.load(std::memory_order_acquire)) {
+                        right_hand_->UpdateFromBridge(pkt.right_hand);
+                    } else if (HandDataLive(pkt.right_hand)) {
+                        want_right_hand_add_.store(true, std::memory_order_release);
+                    }
                 }
                 for (size_t i = 0; i < kBodyTrackerCount; ++i) {
                     if (body_trackers_[i]) {
-                        body_trackers_[i]->UpdateFromBridge(pkt.body_trackers[i]);
+                        if (body_tracker_added_[i].load(std::memory_order_acquire)) {
+                            body_trackers_[i]->UpdateFromBridge(pkt.body_trackers[i]);
+                        } else if (pkt.body_trackers[i].active != 0) {
+                            want_body_tracker_add_[i].store(true, std::memory_order_release);
+                        }
                     }
                 }
             }
 
+            left_hand_prio_.Reset();
+            right_hand_prio_.Reset();
             {
                 std::lock_guard<std::mutex> lk(sock_mu_);
                 if (sock_fd_ == fd) sock_fd_ = -1;
@@ -5840,7 +6047,37 @@ private:
     PicoControllerDevice* right_ctrl_ = nullptr;
     PicoHandDevice* left_hand_ = nullptr;
     PicoHandDevice* right_hand_ = nullptr;
+    std::atomic<bool> left_hand_added_{false};
+    std::atomic<bool> right_hand_added_{false};
+    std::atomic<bool> want_left_hand_add_{false};
+    std::atomic<bool> want_right_hand_add_{false};
+    hg::HandPriority left_hand_prio_;
+    hg::HandPriority right_hand_prio_;
+    uint64_t left_ctrl_override_until_ = 0;
+    uint64_t right_ctrl_override_until_ = 0;
+    static constexpr const char* kTrackerSerials[kBodyTrackerCount] = {
+        "PICO_TRACKER_WAIST_LINUX",
+        "PICO_TRACKER_CHEST_LINUX",
+        "PICO_TRACKER_LFOOT_LINUX",
+        "PICO_TRACKER_RFOOT_LINUX",
+        "PICO_TRACKER_LKNEE_LINUX",
+        "PICO_TRACKER_RKNEE_LINUX",
+        "PICO_TRACKER_LELBOW_LINUX",
+        "PICO_TRACKER_RELBOW_LINUX",
+    };
+    static constexpr const char* kTrackerRoles[kBodyTrackerCount] = {
+        "vive_tracker_waist",
+        "vive_tracker_chest",
+        "vive_tracker_left_foot",
+        "vive_tracker_right_foot",
+        "vive_tracker_left_knee",
+        "vive_tracker_right_knee",
+        "vive_tracker_left_elbow",
+        "vive_tracker_right_elbow",
+    };
     PicoBodyTrackerDevice* body_trackers_[kBodyTrackerCount]{};
+    std::atomic<bool> body_tracker_added_[kBodyTrackerCount]{};
+    std::atomic<bool> want_body_tracker_add_[kBodyTrackerCount]{};
     std::atomic<bool> running_{false};
     std::thread io_thread_;
     std::mutex sock_mu_;

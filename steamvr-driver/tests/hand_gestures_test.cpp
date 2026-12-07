@@ -185,11 +185,27 @@ static void FilterTests() {
     check(lag < 0.02, "1 m/s motion lags less than 2 cm");
 }
 
+// Live hand data switches the driver to hands; a short tracking dropout keeps them active so the
+// controller does not come back for a single frame, and a real hand exit releases them.
+static void HandPriorityTests() {
+    HandPriority hp;
+    check(!hp.Update(false, 1000), "hands start inactive");
+    check(hp.Update(true, 1000), "live hand data activates hands");
+    check(hp.Update(false, 1100), "a 100 ms dropout keeps hands active");
+    check(hp.Update(false, 1300), "the hold still covers a 300 ms dropout");
+    check(!hp.Update(false, 1301), "hands release after the hold expires");
+    check(hp.Update(true, 1400), "hands can activate again");
+    hp.Reset();
+    check(!hp.Update(false, 1500), "Reset clears the hold");
+    check(hp.Update(true, 1600) && hp.Update(false, 1601), "a fresh hold starts on new data");
+}
+
 int main() {
     GeometryTests();
     PinchTests();
     StabilizerTests();
     FilterTests();
+    HandPriorityTests();
     std::printf("hand_gestures: %d checks passed\n", checks);
     return 0;
 }
