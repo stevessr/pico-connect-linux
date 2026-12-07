@@ -91,7 +91,7 @@ pub fn strip_leading_aud(codec: VideoCodecType, au: Bytes) -> Bytes {
     }
 }
 
-fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u32, au: Bytes) -> Bytes {
+pub(super) fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u32, au: Bytes) -> Bytes {
     let t_ms = now_ms();
     let t_ns = now_ns();
     match package_type.kind {
@@ -1721,6 +1721,13 @@ async fn run_gstreamer_pipewire_capture(
     // The headset was told this size; the encoder always outputs exactly it.
     let (out_w, out_h) = (cfg.width.max(2) & !1, cfg.height.max(2) & !1);
     let mut hdr_test_frame: Option<std::path::PathBuf> = None;
+    #[cfg(native_desktop)]
+    let mut try_native = std::env::var_os("PICO_NATIVE_DESKTOP").is_some_and(|v| v == "1")
+        && backend == EncoderBackend::Nvenc && !cfg.bit_depth_10 && !hdr_test_mode()
+        && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
+        && physical_output.as_ref().is_some_and(|name| {
+            super::backend::primary().output_transform(name).as_deref() == Some("Normal")
+        });
 
     'pipeline_loop: while !*stop_rx.borrow() {
         let pw = match vdisp_mgr.open_pipewire_source(&display_id).await {
@@ -1742,6 +1749,16 @@ async fn run_gstreamer_pipewire_capture(
             },
         };
 
+        #[cfg(native_desktop)]
+        if try_native && pw.crop.is_none_or(|c| c.is_empty()) {
+            try_native = false;
+            info!(display = %display_id, "trying native PipeWire / Vulkan / NVENC desktop (mapped RGB input)");
+            frame_index = super::native_desktop::run(pw, cfg.clone(), sender.clone(), video_channel.clone(),
+                package_type, stop_rx, keyframe_rx, frame_index).await;
+            if *stop_rx.borrow() { return false; }
+            // Native consumed its exclusive remote; reopen a fresh portal connection.
+            continue;
+        }
         let use_fd = pw.pw_fd.is_some() && !skip_portal_fd;
         let path_arg = format!("path={}", pw.node_id);
         // Never let WirePlumber link a different source (e.g. a USB capture card / webcam) when

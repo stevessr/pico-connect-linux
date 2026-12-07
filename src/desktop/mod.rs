@@ -9,3 +9,12 @@ pub mod pch_portal;
 pub mod virtual_display;
 mod niri;
 mod pointer;
+
+#[cfg(native_desktop)]
+mod native_desktop;
+#[cfg(native_desktop)]
+mod vulkan_nv12;
+#[cfg(native_desktop)]
+mod gbm;
+#[cfg(any(native_desktop, test))]
+mod desktop_adaptation;

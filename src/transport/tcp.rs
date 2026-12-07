@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -64,6 +64,14 @@ const RECONNECT_HELLO_PEEK_TIMEOUT: Duration = Duration::from_millis(150);
 const RECONNECT_HELLO_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const CLIENT_RECONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1500);
 const CLIENT_RECONNECT_BACKOFF: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DesktopNetworkFeedback {
+    pub rtt_us: u32,
+    pub retrans: u32,
+    pub dropped: u64,
+    pub queue_age_us: u32,
+}
 
 /// Linux kernel `TCP_INFO` telemetry snapshot used for congestion detection on Wi-Fi links.
 #[derive(Debug, Clone, Copy, Default)]
@@ -132,6 +140,7 @@ struct ChannelVideoState {
     total_bytes: usize,
     keyframe_gated: bool,
     awaiting_keyframe: bool,
+    dropped: u64,
 }
 
 #[derive(Default)]
@@ -161,6 +170,7 @@ impl VideoQueueInner {
         state.items.clear();
         state.total_bytes = 0;
         if mark_awaiting_kf && count > 0 && state.keyframe_gated {
+            state.dropped = state.dropped.saturating_add(count as u64);
             state.awaiting_keyframe = true;
         }
         (count, bytes, oldest_ms)
@@ -174,6 +184,8 @@ pub struct QueuedVideoQueue {
     notify: Notify,
     closed: AtomicBool,
     overflowed: AtomicBool,
+    rtt_us: AtomicU32,
+    retrans: AtomicU32,
 }
 
 impl QueuedVideoQueue {
@@ -183,6 +195,8 @@ impl QueuedVideoQueue {
             notify: Notify::new(),
             closed: AtomicBool::new(false),
             overflowed: AtomicBool::new(false),
+            rtt_us: AtomicU32::new(0),
+            retrans: AtomicU32::new(0),
         }
     }
 
@@ -227,6 +241,7 @@ impl QueuedVideoQueue {
             }
             // Dropping an oversized IDR also invalidates its dependent P-frames.
             if sz > MAX_KEYFRAME_BYTES {
+                state.dropped = state.dropped.saturating_add(1);
                 state.awaiting_keyframe = state.keyframe_gated;
                 self.overflowed.store(true, Ordering::Release);
                 return false;
@@ -270,9 +285,11 @@ impl QueuedVideoQueue {
             || state.total_bytes.saturating_add(sz) > byte_limit
         {
             if state.keyframe_gated {
+                state.dropped = state.dropped.saturating_add(1);
                 // Preserve a queued recovery IDR and its first dependent frame.
                 // The rejected P-frame breaks the chain; accept nothing else until an IDR.
                 if desktop_age.is_none() || !state.items.front().is_some_and(|q| q.is_keyframe) {
+                    state.dropped = state.dropped.saturating_add(state.items.len() as u64);
                     state.items.clear();
                     state.total_bytes = 0;
                 }
@@ -354,6 +371,7 @@ impl QueuedVideoQueue {
         let dropped = g.clear_channel(channel, true);
         if let Some(state) = g.channels.get_mut(&channel) {
             state.awaiting_keyframe = state.keyframe_gated;
+            state.dropped = state.dropped.saturating_add(1);
         }
         g.rr_order.retain(|&ch| ch != channel);
         self.overflowed.store(true, Ordering::Release);
@@ -382,6 +400,17 @@ impl QueuedVideoQueue {
             max_oldest = max_oldest.max(oldest);
         }
         (total_cnt, total_bytes, max_oldest)
+    }
+
+    fn desktop_feedback(&self, channel: u8) -> DesktopNetworkFeedback {
+        let g = self.inner.lock().unwrap();
+        let state = g.channels.get(&channel);
+        DesktopNetworkFeedback {
+            rtt_us: self.rtt_us.load(Ordering::Relaxed),
+            retrans: self.retrans.load(Ordering::Relaxed),
+            dropped: state.map_or(0, |s| s.dropped),
+            queue_age_us: state.and_then(|s| s.items.front()).map_or(0, |q| q.enqueued_at.elapsed().as_micros().min(u128::from(u32::MAX)) as u32),
+        }
     }
 
     pub fn close(&self) {
@@ -443,6 +472,13 @@ impl PeerSender {
             peer_addr,
             is_usb: false,
             resync_rx: Some(resync_rx),
+        }
+    }
+
+    pub(crate) fn desktop_network_feedback(&self, channel: u8) -> Option<DesktopNetworkFeedback> {
+        match &self.video_tx {
+            VideoTx::Managed(q) => Some(q.desktop_feedback(channel)),
+            VideoTx::Mpsc(_) => None,
         }
     }
 
@@ -951,6 +987,8 @@ async fn run_writer_half(
     peer_addr: String,
 ) -> (mpsc::Receiver<TransportPacket>, bool) {
     let raw_fd = write_half_raw_fd(&writer);
+    video_queue.rtt_us.store(0, Ordering::Relaxed);
+    video_queue.retrans.store(0, Ordering::Relaxed);
     let mut frame_buf = BytesMut::with_capacity(64 * 1024);
     let mut tcp_tick = tokio::time::interval(TCP_INFO_POLL_INTERVAL);
     tcp_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -981,6 +1019,11 @@ async fn run_writer_half(
             // is idle - a burst of "purged stale video" drops is exactly the visible stutter.
             _ = tcp_tick.tick(), if last_tick_at.is_none_or(|t: Instant| t.elapsed() >= TCP_INFO_POLL_INTERVAL) => {
                 last_tick_at = Some(Instant::now());
+                let tcp_info = read_tcp_info(raw_fd);
+                if let Some(cur) = tcp_info {
+                    video_queue.rtt_us.store(cur.rtt_us, Ordering::Relaxed);
+                    video_queue.retrans.store(cur.total_retrans, Ordering::Relaxed);
+                }
                 let cooldown_ok = last_purge.is_none_or(|t| t.elapsed() >= TCP_PURGE_COOLDOWN);
                 if cooldown_ok && video_queue.take_overflowed() {
                     warn!(
@@ -1010,7 +1053,7 @@ async fn run_writer_half(
                     continue;
                 }
                 // 2. Poll Linux kernel TCP_INFO for RTT/cwnd saturation or retransmit spikes
-                if let Some(cur) = read_tcp_info(raw_fd) {
+                if let Some(cur) = tcp_info {
                     if is_tcp_congested(prev_info, cur) && cooldown_ok {
                         let (cnt, bytes, oldest) = video_queue.purge_all();
                         if cnt > 0 {

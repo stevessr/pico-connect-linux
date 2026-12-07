@@ -67,3 +67,7 @@ is not currently usable for two-handed desktop input:
   with `pointerCount = 1` and tracks a single window-level `EventWindow` state (`mLastAction`, `mDownTime`,
   `mDownX`/`mDownY`) rather than per-`deviceId` state, so simultaneous two-handed presses on the same
   desktop window overwrite each other's action state before reaching PICO Connect.
+
+### Experimental native desktop pipeline
+
+Build with PipeWire development headers, then set `PICO_NATIVE_DESKTOP=1` and select PipeWire/NVENC. The in-process worker consumes the latest mapped RGB buffer, converts it to NV12 via Vulkan and passes the exported VRAM to a single CUDA/NVENC session. Native DMA-BUF modifier negotiation and explicit synchronization are not yet supported; existing GStreamer and screencopy paths remain available. When PipeWire supplies reliable damage metadata, static frames skip conversion and encoding, with a periodic recovery frame. Disable with `PICO_DESKTOP_DAMAGE=0`. The native encoder adapts bitrate in place using TCP RTT, retransmits, and per-channel queue drops/age; disable with `PICO_DESKTOP_ABR=0`.
