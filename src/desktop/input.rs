@@ -939,6 +939,7 @@ impl VirtualInputDevice {
     }
 
     pub fn set_layout(&mut self, displays: &[DisplayInfo]) {
+        let previous_outputs = std::mem::take(&mut self.outputs);
         self.outputs = displays
             .iter()
             .map(|d| (d.display_id.clone(), d.display_name.clone()))
@@ -947,12 +948,12 @@ impl VirtualInputDevice {
             && self
                 .last_aim
                 .as_ref()
-                .is_some_and(|(id, _, _)| !self.outputs.contains_key(id))
+                .is_some_and(|(id, _, _)| self.outputs.get(id).is_none() || previous_outputs.get(id) != self.outputs.get(id))
         {
             self.last_aim = None;
         }
         self.stream_x_scales
-            .retain(|id, _| self.outputs.contains_key(id));
+            .retain(|id, _| self.outputs.get(id).is_some() && previous_outputs.get(id) == self.outputs.get(id));
         let backend = super::backend::primary();
         if self.pointer.native() {
             // Compositor-native pointer: positions live in the compositor's logical layout.

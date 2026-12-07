@@ -310,6 +310,23 @@ mod tests {
         }
     }
     #[test]
+    fn portrait_left_of_two_landscape_outputs_never_crosses_right_edge() {
+        let r = HashMap::from([
+            ("DP-1".into(), rect(-1200, -1600, 1200, 1920)),
+            ("HDMI-A-1".into(), rect(0, -1600, 2560, 1600)),
+            ("eDP-1".into(), rect(0, 0, 2560, 1600)),
+        ]);
+        for y in [0., 0.25, 0.5, 0.75, 1.] {
+            for x in [0., 0.5, 0.9999, 1., 1.02] {
+                let (px, py, w, h) = point(&r, "DP-1", x, y).unwrap();
+                assert!(px < 1200 && py < 1920);
+                assert_eq!((w, h), (3760, 3200));
+            }
+        }
+        assert_eq!(point(&r, "HDMI-A-1", 0., 0.), Some((1200, 0, 3760, 3200)));
+        assert_eq!(point(&r, "eDP-1", 0., 0.), Some((1200, 1600, 3760, 3200)));
+    }
+    #[test]
     fn scaled_rotated_outputs_and_negative_origins() {
         let r = HashMap::from([
             ("portrait".into(), rect(-1200, 0, 1200, 1920)),

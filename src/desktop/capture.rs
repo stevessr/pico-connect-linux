@@ -214,6 +214,15 @@ pub(crate) fn native_desktop_quality_enabled(source: CaptureSource, backend: Enc
         || (source == CaptureSource::PipeWire && native_desktop_requested() && effective_backend(backend) == EncoderBackend::Nvenc)
 }
 
+/// Native screencopy can resize directly on the GPU, so it does not need
+/// visible right padding to satisfy the headset's HEVC width alignment.
+pub(crate) fn native_desktop_aligned_content(source: CaptureSource, backend: EncoderBackend) -> bool {
+    matches!(source, CaptureSource::Auto | CaptureSource::Screencopy)
+        && prefer_native_screencopy(backend)
+        && !hdr_test_mode()
+        && std::env::var_os("PICO_DESKTOP_LEGACY_PADDING").is_none_or(|v| v != "1")
+}
+
 fn prefer_native_screencopy(backend: EncoderBackend) -> bool {
     cfg!(native_desktop) && super::niri::active()
         && std::env::var_os("PICO_NATIVE_DESKTOP").is_none_or(|v| v != "0")

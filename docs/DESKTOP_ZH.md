@@ -90,3 +90,7 @@
 默认开启独立于网络 ABR 的 GPU 自适应帧率：仅按实际转换+编码耗时采样，持续超过帧预算的 82% 时降档，恢复余量后逐步升回协商帧率（最多 144 FPS，通常最低 30 FPS，不超过原目标）。不会仅因为静态桌面或网络等待而降低 GPU 帧率。原生 Wayland 未旋转、未反转、1:1 DMA-BUF 支持局部 NV12 转换，合并 Damage 区域并按 32×16 工作组及色度边界扩展，使用 vkCmdDispatchBase 复用已编译 Shader；首帧、未知/大区域、旋转、缩放、SHM 及周期刷新仍全帧转换。`PICO_DESKTOP_GPU_ADAPTIVE=0` 禁用 GPU 调速；`PICO_DESKTOP_PARTIAL_DAMAGE=0` 禁用局部转换；`PICO_DESKTOP_NVENC_PRESET=p2` 或 `p1` 可优先降低编码成本（默认 P3 保持画质）。常规 ABR 与五秒性能统计已降为 DEBUG，使用 `RUST_LOG=pico_connect_linux::desktop::native_desktop=debug` 查看。局部转换不等于局部传输或 ROI 编码。
 
 新增像素精确 Shader 快速路径（含竖屏、镜像、Y 翻转）：原始尺寸匹配时用整数坐标 `texelFetch`，不需要归一化 UV 与双线性插值；真正缩放时保留原采样。Arch/CachyOS 安装 `glslang` 与 `spirv-tools` 后重新构建；CI/Release/Nix 已补编译依赖。未安装 glslangValidator 时使用内置原始 SPIR-V；`PICO_DESKTOP_FAST_SHADER=0` 可在运行时切回原始 Shader 进行 A/B 对照。PTX 并不直接加速 NVENC 硬件编码；当前优先避免 Intel/NVIDIA 跨 GPU 的额外导入与复制，尚未启用手写 CUDA PTX 转换路径。
+
+### 竖屏触控与编码尺寸
+
+原生 niri HEVC 默认将画面按实际旋转后的宽高比缩放至 32 像素对齐的编码宽度、偶数高度；1200×1920 输出使用约 1184×1894 的视频流，物理显示器布局仍为 1200×1920。这样不需要对头显报告带右侧黑边的 1216 像素宽度，避免交互区域误用编码填充尺寸；无填充时输入不做横向补偿。相同协商尺寸反复请求不会持续缩小。`PICO_DESKTOP_LEGACY_PADDING=1` 恢复原始编码填充策略。其他采集后端保持兼容逻辑。输入映射仍使用 niri 逻辑矩形而非编码宽度，布局 ID 被重用时清除旧输入补偿。

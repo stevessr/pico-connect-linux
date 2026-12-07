@@ -4618,7 +4618,7 @@ impl PeerSession {
             })
             .map(|r| (r.width as f64, r.height as f64))
             .unwrap_or((1920.0, 1080.0));
-        let (width, height) = if let Some((cw, ch)) =
+        let (mut width, mut height) = if let Some((cw, ch)) =
             self.vdisp_mgr.pipewire_capture_size(&p.display_id).await
         {
             (cw.clamp(320, 4096) & !1, ch.clamp(240, 4096) & !1)
@@ -4645,6 +4645,24 @@ impl PeerSession {
                 ((req_h * downscale).round().clamp(240.0, max_dim) as u32) & !1,
             )
         };
+        if self.desktop_video_codec() == VideoCodecType::KH265
+            && crate::desktop::capture::native_desktop_aligned_content(self.cfg.capture_source, self.cfg.encoder_backend)
+        {
+            // Fit inside the requested and actual rotated output dimensions.
+            // Treat a previously echoed padded resolution as a bound, not an
+            // aspect ratio. No visible padding, so HMD input remains 1:1.
+            let native = display.and_then(|d| d.current_resolution.as_ref())
+                .filter(|r| r.width.is_finite() && r.height.is_finite() && r.width > 0. && r.height > 0.)
+                .map(|r| (r.width as u32, r.height as u32));
+            let old = (width, height);
+            (width, height) = aligned_desktop_content(width, height, native);
+            if old != (width, height) {
+                debug!(display = %p.display_id, old_width = old.0, old_height = old.1,
+                    width, height, "{}", crate::i18n::tr(
+                        "aligned desktop video content without visible padding",
+                        "桌面视频内容已对齐，无可见填充边缘"));
+            }
+        }
         let refresh = display.map_or(0, |d| d.refresh_rate_khz);
         let fps_limit = crate::refresh_rate::effective_desktop_fps_limit(
             self.cfg.desktop_fps,
@@ -5973,6 +5991,25 @@ mod foveated_warp_tests {
     }
 }
 
+/// Select a 32-pixel aligned encoded width with an even height, fitting inside
+/// the requested envelope and preserving the actual rotated monitor aspect.
+fn aligned_desktop_content(width: u32, height: u32, native: Option<(u32, u32)>) -> (u32, u32) {
+    let (nw, nh) = native.filter(|&(w, h)| w > 0 && h > 0).unwrap_or((width, height));
+    if nw == 0 || nh == 0 { return (width, height); }
+    let bound_w = width.min(nw);
+    let bound_h = height.min(nh);
+    let fit_w = u64::from(bound_w).min((u64::from(bound_h) * u64::from(nw) + u64::from(nw).saturating_sub(1)) / u64::from(nh));
+    let aligned_w = (fit_w as u32) & !31;
+    // Do not create an invalid size for very small/nonstandard displays;
+    // the existing encoder-padding path handles these as before.
+    if aligned_w < 320 { return (width, height); }
+    let exact_h = u64::from(aligned_w) * u64::from(nh);
+    let aligned_h = (((exact_h + u64::from(nw)) / (2 * u64::from(nw))) * 2)
+        .min(u64::from(bound_h & !1)) as u32;
+    if aligned_h < 240 { return (width, height); }
+    (aligned_w, aligned_h)
+}
+
 /// Compute right-side black padding (in pixels) for NVENC HEVC so `coded_width`
 /// is 32px-aligned without scaling the desktop content or smearing the right edge.
 fn nvenc_hevc_pad_right(width: u32, codec: VideoCodecType, backend: EncoderBackend) -> u32 {
@@ -6035,6 +6072,18 @@ mod refresh_cap_tests {
         let rates: Vec<i32> = out.iter().map(|d| d.refresh_rate_khz).collect();
         assert_eq!(rates, [90_000, 60_000, 90_000]);
         assert_eq!(out[0].display_id, "1");
+    }
+
+    #[test]
+    fn native_aligned_content_has_no_hitbox_padding_or_geometry_drift() {
+        assert_eq!(aligned_desktop_content(1200, 1920, Some((1200, 1920))), (1184, 1894));
+        assert_eq!(aligned_desktop_content(1216, 1920, Some((1200, 1920))), (1184, 1894));
+        assert_eq!(aligned_desktop_content(1184, 1894, Some((1200, 1920))), (1184, 1894));
+        assert_eq!(aligned_desktop_content(2560, 1600, Some((2560, 1600))), (2560, 1600));
+        assert_eq!(aligned_desktop_content(1920, 1200, Some((1200, 1920))), (736, 1178));
+        let (w, h) = aligned_desktop_content(1200, 1920, Some((1200, 1920)));
+        assert_eq!(nvenc_hevc_pad_right(w, VideoCodecType::KH265, EncoderBackend::Nvenc), 0);
+        assert!((f64::from(w) / f64::from(h) - 0.625).abs() < 0.001);
     }
 
     #[test]
