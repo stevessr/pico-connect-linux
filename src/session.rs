@@ -4265,6 +4265,7 @@ impl PeerSession {
             kf_tx: mpsc::Sender<()>,
             enc_cfg: VideoEncoderConfig,
             pad_right: u32,
+            input_pad: u32,
             kf_rx: mpsc::Receiver<()>,
         }
         let mut pending_videos: Vec<PendingDesktopStream> = Vec::new();
@@ -4351,11 +4352,15 @@ impl PeerSession {
                     crate::i18n::tr("downgrading desktop stream from HEVC to H.264 on Intel-only VA-API to avoid B-slice-only hevc_vaapi", "在纯 Intel VA-API 上将桌面流从 HEVC 降级为 H.264，以避免仅支持 B 帧的 hevc_vaapi")
                 );
             }
-            let pad_right = nvenc_hevc_pad_right(width, desktop_codec, self.cfg.encoder_backend);
-            let stream_width = width + pad_right;
+            let geometry = self.desktop_stream_geometry(width);
+            let pad_right = geometry.pad_right;
+            let stream_width = geometry.coded_width;
             if let Some(res) = ap.resolution.as_mut() {
-                res.width = stream_width as f32;
+                res.width = geometry.render_width as f32;
             }
+            debug!(display = %p.display_id, content_width = width, coded_width = stream_width,
+                render_width = geometry.render_width, height, input_pad = geometry.input_pad,
+                "{}", crate::i18n::tr("desktop stream geometry negotiated", "桌面串流几何尺寸协商完成"));
 
             let stream_id = Uuid::new_v4().to_string().into_bytes();
             let vs = VideoStream {
@@ -4388,7 +4393,7 @@ impl PeerSession {
                     ) as i32,
                     rtp_param: None,
                 }),
-                render_width: stream_width as i32,
+                render_width: geometry.render_width as i32,
                 render_height: height as i32,
                 effective_width: stream_width as i32,
                 effective_height: height as i32,
@@ -4409,6 +4414,7 @@ impl PeerSession {
                 kf_tx,
                 enc_cfg,
                 pad_right,
+                input_pad: geometry.input_pad,
                 kf_rx,
             });
 
@@ -4525,7 +4531,7 @@ impl PeerSession {
             self.input.set_display_stream_x_scale(
                 &pv.display_id,
                 pv.enc_cfg.width,
-                pv.pad_right,
+                pv.input_pad,
             );
             self.video_tx_channels
                 .insert(pv.stream_id, (Arc::clone(&pv.tx_ch), pv.kf_tx));
@@ -4645,22 +4651,13 @@ impl PeerSession {
                 ((req_h * downscale).round().clamp(240.0, max_dim) as u32) & !1,
             )
         };
-        if self.desktop_video_codec() == VideoCodecType::KH265
-            && crate::desktop::capture::native_desktop_aligned_content(self.cfg.capture_source, self.cfg.encoder_backend)
-        {
-            // Fit inside the requested and actual rotated output dimensions.
-            // Treat a previously echoed padded resolution as a bound, not an
-            // aspect ratio. No visible padding, so HMD input remains 1:1.
-            let native = display.and_then(|d| d.current_resolution.as_ref())
+        if self.separate_desktop_geometry() {
+            // A previously echoed coded width (e.g. 1216) is a bound, not a
+            // reason to shrink the active 1200x1920 desktop or change its aspect.
+            if let Some(r) = display.and_then(|d| d.current_resolution.as_ref())
                 .filter(|r| r.width.is_finite() && r.height.is_finite() && r.width > 0. && r.height > 0.)
-                .map(|r| (r.width as u32, r.height as u32));
-            let old = (width, height);
-            (width, height) = aligned_desktop_content(width, height, native);
-            if old != (width, height) {
-                debug!(display = %p.display_id, old_width = old.0, old_height = old.1,
-                    width, height, "{}", crate::i18n::tr(
-                        "aligned desktop video content without visible padding",
-                        "桌面视频内容已对齐，无可见填充边缘"));
+            {
+                (width, height) = fit_desktop_content(req_w, req_h, r.width as u32, r.height as u32);
             }
         }
         let refresh = display.map_or(0, |d| d.refresh_rate_khz);
@@ -4695,6 +4692,21 @@ impl PeerSession {
         ap.bitrate_kbps = bitrate as i32;
         ap.reason = ok_result();
         (width, height, fps, bitrate, ap)
+    }
+
+    fn separate_desktop_geometry(&self) -> bool {
+        self.desktop_video_codec() == VideoCodecType::KH265
+            && crate::desktop::capture::native_desktop_separate_geometry(
+                self.cfg.capture_source, self.cfg.encoder_backend)
+    }
+
+    fn desktop_stream_geometry(&self, width: u32) -> DesktopStreamGeometry {
+        DesktopStreamGeometry::new(
+            width,
+            nvenc_hevc_pad_right(width, self.desktop_video_codec(), self.cfg.encoder_backend),
+            self.separate_desktop_geometry(),
+            std::env::var_os("PICO_DESKTOP_CODED_INPUT").is_some_and(|v| v == "1"),
+        )
     }
 
     fn desktop_video_codec(&self) -> VideoCodecType {
@@ -4776,15 +4788,20 @@ impl PeerSession {
                 ))
             })?;
 
-        let pad_right =
-            nvenc_hevc_pad_right(width, self.desktop_video_codec(), self.cfg.encoder_backend);
-        let stream_width = width + pad_right;
+        let geometry = self.desktop_stream_geometry(width);
+        let pad_right = geometry.pad_right;
+        let stream_width = geometry.coded_width;
 
         let unchanged = cur_w == stream_width as i32
             && cur_h == height as i32
             && cur_fps == fps as i32
             && cur_bitrate == bitrate as i32;
         if unchanged {
+            if let Some(vs) = self.desktop_video_streams.get_mut(display_id) {
+                vs.render_width = geometry.render_width as i32;
+                vs.effective_width = geometry.coded_width as i32;
+            }
+            self.input.set_display_stream_x_scale(display_id, width, geometry.input_pad);
             return Some(false);
         }
 
@@ -4801,7 +4818,7 @@ impl PeerSession {
                 vcc.fps = fps as i32;
                 vcc.gop = fps;
             }
-            vs.render_width = stream_width as i32;
+            vs.render_width = geometry.render_width as i32;
             vs.render_height = height as i32;
             vs.effective_width = stream_width as i32;
             vs.effective_height = height as i32;
@@ -4840,7 +4857,7 @@ impl PeerSession {
         );
         let enc_cfg = self.desktop_encoder_config(width, height, fps, bitrate);
         self.input
-            .set_display_stream_x_scale(display_id, width, pad_right);
+            .set_display_stream_x_scale(display_id, width, geometry.input_pad);
         spawn_desktop_video_streamer(
             display_id.to_string(),
             self.physical_display_name(display_id),
@@ -5048,12 +5065,9 @@ impl PeerSession {
             let (width, height, fps, bitrate, mut applied_param) = self
                 .resolve_desktop_stream_params(p, total_desktop_displays)
                 .await;
-            let pad_right =
-                nvenc_hevc_pad_right(width, self.desktop_video_codec(), self.cfg.encoder_backend);
-            if pad_right > 0
-                && let Some(res) = applied_param.resolution.as_mut()
-            {
-                res.width = (width + pad_right) as f32;
+            let geometry = self.desktop_stream_geometry(width);
+            if let Some(res) = applied_param.resolution.as_mut() {
+                res.width = geometry.render_width as f32;
             }
             match self.restart_active_desktop_stream(&p.display_id, width, height, fps, bitrate) {
                 Some(false) => {
@@ -5991,23 +6005,35 @@ mod foveated_warp_tests {
     }
 }
 
-/// Select a 32-pixel aligned encoded width with an even height, fitting inside
-/// the requested envelope and preserving the actual rotated monitor aspect.
-fn aligned_desktop_content(width: u32, height: u32, native: Option<(u32, u32)>) -> (u32, u32) {
-    let (nw, nh) = native.filter(|&(w, h)| w > 0 && h > 0).unwrap_or((width, height));
-    if nw == 0 || nh == 0 { return (width, height); }
-    let bound_w = width.min(nw);
-    let bound_h = height.min(nh);
-    let fit_w = u64::from(bound_w).min((u64::from(bound_h) * u64::from(nw) + u64::from(nw).saturating_sub(1)) / u64::from(nh));
-    let aligned_w = (fit_w as u32) & !31;
-    // Do not create an invalid size for very small/nonstandard displays;
-    // the existing encoder-padding path handles these as before.
-    if aligned_w < 320 { return (width, height); }
-    let exact_h = u64::from(aligned_w) * u64::from(nh);
-    let aligned_h = (((exact_h + u64::from(nw)) / (2 * u64::from(nw))) * 2)
-        .min(u64::from(bound_h & !1)) as u32;
-    if aligned_h < 240 { return (width, height); }
-    (aligned_w, aligned_h)
+/// Fit the active video to the requested envelope without changing the
+/// rotated monitor's aspect ratio. Codec alignment is handled independently.
+fn fit_desktop_content(req_w: f64, req_h: f64, native_w: u32, native_h: u32) -> (u32, u32) {
+    let nw = f64::from(native_w.max(1));
+    let nh = f64::from(native_h.max(1));
+    let scale = (req_w / nw).min(req_h / nh).min(4096.0 / nw).min(4096.0 / nh).min(1.0);
+    let even = |v: f64, min: f64| ((v / 2.0).round() * 2.0).clamp(min, 4096.0) as u32;
+    (even(nw * scale, 320.0), even(nh * scale, 240.0))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DesktopStreamGeometry {
+    coded_width: u32,
+    render_width: u32,
+    pad_right: u32,
+    input_pad: u32,
+}
+impl DesktopStreamGeometry {
+    fn new(width: u32, pad_right: u32, separate: bool, coded_input: bool) -> Self {
+        let coded_width = width + pad_right;
+        Self {
+            coded_width,
+            render_width: if separate { width } else { coded_width },
+            pad_right,
+            // Render-local input is normalized against the active image.
+            // Some older peers may instead normalize across the coded texture.
+            input_pad: if !separate || coded_input { pad_right } else { 0 },
+        }
+    }
 }
 
 /// Compute right-side black padding (in pixels) for NVENC HEVC so `coded_width`
@@ -6075,15 +6101,23 @@ mod refresh_cap_tests {
     }
 
     #[test]
-    fn native_aligned_content_has_no_hitbox_padding_or_geometry_drift() {
-        assert_eq!(aligned_desktop_content(1200, 1920, Some((1200, 1920))), (1184, 1894));
-        assert_eq!(aligned_desktop_content(1216, 1920, Some((1200, 1920))), (1184, 1894));
-        assert_eq!(aligned_desktop_content(1184, 1894, Some((1200, 1920))), (1184, 1894));
-        assert_eq!(aligned_desktop_content(2560, 1600, Some((2560, 1600))), (2560, 1600));
-        assert_eq!(aligned_desktop_content(1920, 1200, Some((1200, 1920))), (736, 1178));
-        let (w, h) = aligned_desktop_content(1200, 1920, Some((1200, 1920)));
-        assert_eq!(nvenc_hevc_pad_right(w, VideoCodecType::KH265, EncoderBackend::Nvenc), 0);
-        assert!((f64::from(w) / f64::from(h) - 0.625).abs() < 0.001);
+    fn native_portrait_geometry_keeps_all_pixels_and_black_padding() {
+        for requested in [1200., 1216.] {
+            assert_eq!(fit_desktop_content(requested, 1920., 1200, 1920), (1200, 1920));
+        }
+        assert_eq!(fit_desktop_content(600., 960., 1200, 1920), (600, 960));
+        assert_eq!(fit_desktop_content(2560., 1600., 2560, 1600), (2560, 1600));
+        let pad = nvenc_hevc_pad_right(1200, VideoCodecType::KH265, EncoderBackend::Nvenc);
+        assert_eq!(DesktopStreamGeometry::new(1200, pad, true, false), DesktopStreamGeometry {
+            coded_width: 1216, render_width: 1200, pad_right: 16, input_pad: 0,
+        });
+        assert_eq!(DesktopStreamGeometry::new(1200, pad, true, true).input_pad, 16);
+        assert_eq!(DesktopStreamGeometry::new(1200, pad, false, false), DesktopStreamGeometry {
+            coded_width: 1216, render_width: 1216, pad_right: 16, input_pad: 16,
+        });
+        assert_eq!(DesktopStreamGeometry::new(2560, 0, true, false), DesktopStreamGeometry {
+            coded_width: 2560, render_width: 2560, pad_right: 0, input_pad: 0,
+        });
     }
 
     #[test]

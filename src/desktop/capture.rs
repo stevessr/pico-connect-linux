@@ -214,9 +214,9 @@ pub(crate) fn native_desktop_quality_enabled(source: CaptureSource, backend: Enc
         || (source == CaptureSource::PipeWire && native_desktop_requested() && effective_backend(backend) == EncoderBackend::Nvenc)
 }
 
-/// Native screencopy can resize directly on the GPU, so it does not need
-/// visible right padding to satisfy the headset's HEVC width alignment.
-pub(crate) fn native_desktop_aligned_content(source: CaptureSource, backend: EncoderBackend) -> bool {
+/// Keep encoder padding separate from the desktop's advertised render geometry.
+/// The legacy setting retains the old padded render size for incompatible peers.
+pub(crate) fn native_desktop_separate_geometry(source: CaptureSource, backend: EncoderBackend) -> bool {
     matches!(source, CaptureSource::Auto | CaptureSource::Screencopy)
         && prefer_native_screencopy(backend)
         && !hdr_test_mode()
