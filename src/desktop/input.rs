@@ -568,6 +568,24 @@ impl DesktopInputTuning {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn desktop_input_tuning_bounds_and_defaults() {
+    let defaults = DesktopInputTuning::default();
+    assert_eq!(defaults.scroll_speed, 1.0);
+    assert_eq!(defaults.swap_axes, None);
+    assert_eq!(defaults.long_press_ms, 450);
+    let tuning = DesktopInputTuning {
+        scroll_speed: f64::NAN,
+        scroll_acceleration: 99.0,
+        long_press_ms: 0,
+        ..defaults.clone()
+    }.normalized();
+    assert_eq!(tuning.scroll_speed, defaults.scroll_speed);
+    assert_eq!(tuning.scroll_acceleration, 10.0);
+    assert_eq!(tuning.long_press_ms, 100);
+}
+
 struct JoystickScroller {
     enabled: bool,
     speed: f64,
@@ -3492,6 +3510,9 @@ fn touch_config_resolution_and_overrides() {
     assert!(!cli_off.should_enable(true, Some("DP-1")));
     assert!(!cli_off.is_explicitly_requested(Some("DP-1")));
     assert_eq!(cli_off.resolve_output(Some("DP-1"), &displays), None);
+    let off_with_saved_output = TouchConfig { enabled: Some(false), output: Some("DP-1".into()) };
+    assert!(!off_with_saved_output.should_enable(true, None));
+    assert_eq!(off_with_saved_output.resolve_output(None, &displays), None);
 }
 
 #[test]

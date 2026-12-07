@@ -337,6 +337,9 @@ mod tests {
         assert_eq!(s.vr_fps, 120);
         assert!(s.edge_capture);
         assert_eq!(s.edge, PchEdge::All);
+        assert_eq!(s.p4u_tcp_max_bitrate_kbps, 120_000);
+        assert_eq!(s.touch_enabled, None);
+        assert_eq!(s.desktop_input_tuning, None);
         assert!(serde_json::from_str::<Settings>(r#"{"edge": "diagonal"}"#).is_err());
     }
 }

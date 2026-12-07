@@ -20,6 +20,16 @@ pub const SCENES: &[Scene] = &[
         s.page = Page::Overview;
     }),
     ("stream", |s| s.page = Page::Stream),
+    ("p4u", |s| {
+        s.page = Page::P4u;
+        if let Some(peer) = &mut s.st.connected_peer {
+            peer.hmd_name = "PICO 4 Ultra".into();
+            peer.hmd_model = pico_connect_linux::headset::HeadsetModel::Pico4Ultra;
+        }
+        s.vr.eye.active = false;
+        s.vr.face.active = false;
+        s.cfg.desktop_input_tuning = Some(Default::default());
+    }),
     ("dpvr", |s| {
         s.cfg.dpvr_mode = true;
         s.cfg.dpvr_clarity_mode = 3;
