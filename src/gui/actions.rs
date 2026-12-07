@@ -108,6 +108,21 @@ impl Gui {
     }
 
     /// Hand gesture switches go straight to the driver's file, server running or not.
+    pub fn apply_stream_live_gaze(&mut self) {
+        if let Some(h) = &self.core.handle {
+            h.set_live_config(&self.cfg);
+        }
+        if let Err(e) = pico_connect_linux::vr::steamvr_install::write_stream_live_gaze(
+            self.cfg.stream_live_gaze,
+        ) {
+            let m = format!(
+                "{}: {e}",
+                self.t("设置写入失败", "Could not save the setting")
+            );
+            self.toast(m, false);
+        }
+    }
+
     pub fn apply_hand_gestures(&mut self) {
         if let Err(e) = write_hand_gestures(&self.cfg.hand_gestures) {
             let m = format!(

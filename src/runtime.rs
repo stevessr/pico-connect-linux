@@ -338,6 +338,9 @@ pub async fn start_server_runtime(
     vr_hub.set_render_resolution(eff_w, eff_h);
     vr_hub.set_dp_mode(dp_mode, cfg.dpvr_rotation);
     let _ = write_driver_full_config(eff_w, eff_h, eff_fps, dp_mode, cfg.dpvr_rotation);
+    if let Err(e) = crate::vr::steamvr_install::write_stream_live_gaze(cfg.stream_live_gaze) {
+        warn!("failed to write the streaming gaze setting for the SteamVR driver: {e}");
+    }
     if let Err(e) = crate::vr::steamvr_install::write_hand_gestures(&cfg.hand_gestures) {
         warn!("failed to write hand gesture settings for the SteamVR driver: {e}");
     }

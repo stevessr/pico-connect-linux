@@ -243,6 +243,87 @@ std::string GetShmFramePath() { return GetDataDir() + "/vr-frames.shm"; }
 std::string GetEncodedSocketPath() { return GetDataDir() + "/vr-encoded.sock"; }
 std::string GetDriverConfigPath() { return GetDataDir() + "/driver-config.txt"; }
 
+// Wi-Fi streaming ET-AADT follows the eye-tracking gaze unless `PICO_STREAM_LIVE_GAZE=0` or the
+// `stream-live-gaze` file (written by the GUI / CLI) holds 0. The file is re-read at most once a
+// second, so switching it needs no SteamVR restart.
+bool StreamLiveGazeEnabled() {
+    if (const char* env = std::getenv("PICO_STREAM_LIVE_GAZE")) return env[0] != '0';
+    static std::atomic<int64_t> next_check_ns{0};
+    static std::atomic<bool> enabled{true};
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    if (now >= next_check_ns.load(std::memory_order_relaxed)) {
+        next_check_ns.store(now + 1000000000LL, std::memory_order_relaxed);
+        int v = 1;
+        if (FILE* fp = std::fopen((GetDataDir() + "/stream-live-gaze").c_str(), "r")) {
+            if (std::fscanf(fp, "%d", &v) != 1) v = 1;
+            std::fclose(fp);
+        }
+        enabled.store(v != 0, std::memory_order_relaxed);
+    }
+    return enabled.load(std::memory_order_relaxed);
+}
+
+// Keep the previous streaming gaze until the new one moves more than the deadband.
+// With `PICO_STREAM_GAZE_TRACE=1`: one vrserver.txt line per move of the streaming foveation
+// centre (at most 10 a second), with the direction relative to straight ahead, to check that the
+// sharp region follows the eyes.
+void LogStreamGazeMove(const float used_l[2], const float used_r[2], const float raw_l[2],
+                       const float raw_r[2]) {
+    static const bool trace = [] {
+        const char* env = std::getenv("PICO_STREAM_GAZE_TRACE");
+        return env && env[0] == '1';
+    }();
+    if (!trace) return;
+    static std::chrono::steady_clock::time_point last{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::milliseconds(100)) return;
+    last = now;
+    auto* log = vr::VRDriverLog();
+    if (!log) return;
+    // Straight ahead is about (0.5986, 0.5) / (0.4014, 0.5) per eye, so the mean is ~(0.5, 0.5);
+    // y grows downwards.
+    const float dx = (raw_l[0] + raw_r[0]) * 0.5f - 0.5f;
+    const float dy = (raw_l[1] + raw_r[1]) * 0.5f - 0.5f;
+    const char* dir = "centre";
+    if (std::max(std::fabs(dx), std::fabs(dy)) > 0.04f) {
+        dir = std::fabs(dx) >= std::fabs(dy) ? (dx > 0 ? "right" : "left") : (dy > 0 ? "down" : "up");
+    }
+    char msg[256];
+    std::snprintf(msg, sizeof(msg),
+                  "[pico_linux] Gaze move: dir=%s used L=[%.3f,%.3f] R=[%.3f,%.3f] raw L=[%.3f,%.3f] "
+                  "R=[%.3f,%.3f]\n",
+                  dir, used_l[0], used_l[1], used_r[0], used_r[1], raw_l[0], raw_l[1], raw_r[0],
+                  raw_r[1]);
+    log->Log(msg);
+}
+
+// Returns whether the held gaze moved.
+bool HoldStreamGaze(float held[2], float gaze[2]) {
+    constexpr float kDeadband = 0.02f;
+    if (std::fabs(gaze[0] - held[0]) > kDeadband || std::fabs(gaze[1] - held[1]) > kDeadband) {
+        held[0] = gaze[0];
+        held[1] = gaze[1];
+        return true;
+    }
+    gaze[0] = held[0];
+    gaze[1] = held[1];
+    return false;
+}
+
+// Live gaze for the streaming ET-AADT warp: the centre without eye data (0, 0 / NaN), else
+// clamped to [0.375, 0.625] like the official PICO Connect, which keeps the warp borders
+// inside the image.
+void SanitizeStreamGaze(const float in[2], float out[2]) {
+    if (!std::isfinite(in[0]) || !std::isfinite(in[1]) || (in[0] == 0.0f && in[1] == 0.0f)) {
+        out[0] = out[1] = 0.5f;
+        return;
+    }
+    out[0] = std::clamp(in[0], 0.375f, 0.625f);
+    out[1] = std::clamp(in[1], 0.375f, 0.625f);
+}
+
 // The headset model the server recognised (`headset-model.txt`, first line), e.g. "PICO Space Pro".
 std::string LoadHeadsetModelName() {
     std::string name = "PICO";
@@ -2275,13 +2356,17 @@ private:
                         const int64_t avg_tl = stat_tl_used ? (stat_tl_wait_us_sum / stat_tl_used) : 0;
                         const int64_t avg_aadt = stat_enc ? (stat_aadt_us_sum / stat_enc) : 0;
                         const int64_t avg_nvenc = stat_enc ? (stat_nvenc_us_sum / stat_enc) : 0;
-                        char msg[256];
+                        char msg[384];
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus hist=%u/%u comp=%u\n",
+                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus hist=%u/%u comp=%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
                             stat_enc, stat_skip_age, stat_skip_tl, stat_tl_used,
                             static_cast<long long>(avg_tl), static_cast<long long>(avg_aadt),
-                            static_cast<long long>(avg_nvenc), stat_hist_hit, stat_enc, stat_comp);
+                            static_cast<long long>(avg_nvenc), stat_hist_hit, stat_enc, stat_comp,
+                            StreamLiveGazeEnabled() ? "live" : "locked",
+                            stream_gaze_hold_l_[0], stream_gaze_hold_l_[1],
+                            stream_gaze_hold_r_[0], stream_gaze_hold_r_[1],
+                            stream_gaze_moves_.exchange(0, std::memory_order_relaxed));
                         log->Log(msg);
                     }
                 }
@@ -2370,11 +2455,25 @@ private:
         uint32_t stride = total_w * 4u;
         if (eye_w < 4 || eye_h < 4 || bytes > kShmSlotCapacity) return false;
 
-        // Lock ET-AADT warp center to exact (0.5, 0.5), where near_gaze_border=0.3125 (k=12)
-        // and far_gaze_border=0.6875 (k=20) align identically with HMD `MeshUtils` 32x32 vertices
-        // (zero mesh seam error and zero eye-tracker latency/swimming distortion).
-        const float used_gaze_l[2] = {0.5f, 0.5f};
-        const float used_gaze_r[2] = {0.5f, 0.5f};
+        // ET-AADT warp centre. Following the eye-tracking gaze keeps whatever the user looks at
+        // at full detail, as the official PICO Connect does; locked to (0.5, 0.5) the sharp
+        // region stays in the middle and looking elsewhere shows the ~4x compressed periphery.
+        // The same gaze goes into the frame header (GazePoint2D), so the headset expands with it.
+        float used_gaze_l[2] = {0.5f, 0.5f};
+        float used_gaze_r[2] = {0.5f, 0.5f};
+        if (StreamLiveGazeEnabled()) {
+            SanitizeStreamGaze(cur_meta_l.gaze, used_gaze_l);
+            SanitizeStreamGaze(cur_meta_r.gaze, used_gaze_r);
+            // Ignore eye-tracker noise and microsaccades (~2 deg): the sharp region is far wider,
+            // and re-warping on every small wobble only makes the periphery shimmer and costs
+            // bitrate as inter prediction breaks.
+            const bool moved_l = HoldStreamGaze(stream_gaze_hold_l_, used_gaze_l);
+            const bool moved_r = HoldStreamGaze(stream_gaze_hold_r_, used_gaze_r);
+            if (moved_l || moved_r) {
+                stream_gaze_moves_.fetch_add(1, std::memory_order_relaxed);
+                LogStreamGazeMove(used_gaze_l, used_gaze_r, cur_meta_l.gaze, cur_meta_r.gaze);
+            }
+        }
 
         // Zero-copy in-VRAM Vulkan -> CUDA -> NVENC direct hardware encoding path!
         // Eliminates FFmpeg subprocesses, OS pipes, and all 6 CPU pixel copies.
@@ -4081,6 +4180,10 @@ private:
     PoseHistoryEntry pose_ring_[kPoseRingSize]{};
     uint32_t pose_ring_head_ = 0;
     pico_dp::DpEyeMetadata dp_meta_left_{};
+    // Streaming ET-AADT gaze last sent per eye (deadband, see HoldStreamGaze).
+    float stream_gaze_hold_l_[2] = {0.5f, 0.5f};
+    float stream_gaze_hold_r_[2] = {0.5f, 0.5f};
+    std::atomic<uint32_t> stream_gaze_moves_{0};
     pico_dp::DpEyeMetadata dp_meta_right_{};
     pico_dp::LinuxDpDirectOutput dp_out_;
 

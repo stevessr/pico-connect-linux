@@ -45,6 +45,7 @@ pub struct Settings {
     pub vr_frame_source: VrFrameSource,
     // Picture
     pub asw_enabled: bool,
+    pub stream_live_gaze: bool,
     pub super_resolution: bool,
     pub auto_bitrate: bool,
     pub frame_buffer: bool,
@@ -112,6 +113,7 @@ impl Settings {
             vr_resolution_preset: c.vr_resolution_preset.clone(),
             vr_frame_source: c.vr_frame_source,
             asw_enabled: c.asw_enabled,
+            stream_live_gaze: c.stream_live_gaze,
             super_resolution: c.super_resolution,
             auto_bitrate: c.auto_bitrate,
             frame_buffer: c.frame_buffer,
@@ -166,6 +168,7 @@ impl Settings {
         c.vr_resolution_preset = self.vr_resolution_preset.clone();
         c.vr_frame_source = self.vr_frame_source;
         c.asw_enabled = self.asw_enabled;
+        c.stream_live_gaze = self.stream_live_gaze;
         c.super_resolution = self.super_resolution;
         c.auto_bitrate = self.auto_bitrate;
         c.frame_buffer = self.frame_buffer;

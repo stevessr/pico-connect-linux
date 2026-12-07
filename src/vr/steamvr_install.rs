@@ -122,6 +122,17 @@ pub fn write_headset_model(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether Wi-Fi streaming foveation follows the gaze (`stream-live-gaze`, 1 or 0). The driver
+/// re-reads it every second.
+pub fn write_stream_live_gaze(on: bool) -> Result<()> {
+    let path = pico_data_dir().join("stream-live-gaze");
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(path, if on { "1\n" } else { "0\n" })?;
+    Ok(())
+}
+
 pub fn hand_gestures_path() -> PathBuf {
     pico_data_dir().join("hand-gestures.txt")
 }

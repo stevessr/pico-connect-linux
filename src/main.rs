@@ -126,6 +126,10 @@ struct Args {
     #[arg(long)]
     asw: bool,
 
+    /// Wi-Fi VR: keep the sharp (foveated) region in the centre instead of following the gaze
+    #[arg(long)]
+    no_stream_live_gaze: bool,
+
     /// Enable headset-side Super Resolution
     #[arg(long)]
     super_resolution: bool,
@@ -340,6 +344,7 @@ async fn main() -> anyhow::Result<()> {
         bit_depth_10: args.bit_depth_10,
         desktop_touch: args.touch_input,
         asw_enabled: args.asw,
+        stream_live_gaze: !args.no_stream_live_gaze,
         super_resolution: args.super_resolution,
         sharpen_rate: args.sharpen_rate.min(100),
         desktop_sharpen_rate: args.desktop_sharpen.min(100),

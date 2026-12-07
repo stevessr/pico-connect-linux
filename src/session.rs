@@ -127,6 +127,9 @@ pub struct ServerConfig {
     pub desktop_touch: bool,
     /// Enable SSW / ASW half-frame-rate interpolation on headset (`game.asw` + `half_frame_rate_flag`).
     pub asw_enabled: bool,
+    /// Wi-Fi VR streaming: the ET-AADT sharp region follows the eye-tracking gaze (else it stays
+    /// in the centre).
+    pub stream_live_gaze: bool,
     /// Enable headset-side Super Resolution (`game.superResolution` + `lab.superResolution`).
     pub super_resolution: bool,
     /// VR sharpening intensity `0..=100` (official default: 75).
@@ -264,6 +267,7 @@ impl Default for ServerConfig {
             bit_depth_10: false,
             desktop_touch: false,
             asw_enabled: false,
+            stream_live_gaze: true,
             super_resolution: false,
             sharpen_rate: 20,
             desktop_sharpen_rate: 0,

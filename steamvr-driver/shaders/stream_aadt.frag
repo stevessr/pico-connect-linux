@@ -2,16 +2,20 @@
 
 // PICO Connect Linux Streaming ET-AADT Forward Compression Shader
 //
-// Exact mathematical inverse of HMD `AADTModuleGLES` (`PipeConfig[0] = 4`):
-//   1. Vertex shader `VS 0x3387be` (ET-AADT piecewise-linear warp around `gaze`)
-//      - large_size == 0 (render_w < 3000):  center slope 4/3, outer slope 4/5  -> effective = render / 2
-//      - large_size == 1 (render_w >= 3000): center slope 8/5, outer slope 16/25 -> effective = render * 5 / 12
-//   2. Mesh `MeshUtils::CalculateExpansionUV` (fixed-foveated quadratic+linear warp)
-//      - center [0.25..0.75] slope 3/2, outer [0..0.25] & [0.75..1] quadratic 2*u^2
+// Inverse of the headset's ET-AADT expansion (`AADTModuleGLES`, `PipeConfig[0] = 4`).
 //
-// Uses analytic Jacobian-adaptive 4x4 supersampled box filtering (`dFdx`/`dFdy`) over each
-// output pixel's exact warped footprint in the high-res SteamVR eye texture (e.g. 4056x4056 or
-// 5292x5292 -> 1472x1472/1600x1600 without mipmaps) to eliminate periphery/floor aliasing shimmer.
+// The headset does not evaluate the warp per pixel: it draws a mesh (`MeshUtils::Init`, 32x32
+// cells with grid lines 1 and 31 dropped -> 31x31 vertices at k/32, k = 0,2,3..30,32) whose
+// vertex UVs are `CalculateExpansionUV` (fixed-foveated: 2u^2 below 0.25, slope 3/2 in the
+// middle) followed by the ET-AADT vertex shader around the gaze (`large_size == 1`: slope 8/5
+// inside gaze +/- 0.1875, 16/25 outside; else 4/3 and 4/5). Between vertices the GPU
+// interpolates linearly, so per axis the headset maps screen position s to image UV by the
+// piecewise-linear curve through the vertex values. We invert exactly that curve: with the
+// gaze off the vertex grid, the warp's kinks fall inside a cell, and inverting the analytic
+// warp instead displaces that cell by up to ~40 px and makes it ripple as the gaze moves.
+//
+// Each output pixel is box-filtered over its footprint in the high-res SteamVR eye texture
+// (`dFdx`/`dFdy`, 1 / 2x2 / 4x4 taps) since SteamVR swapchains have no mipmaps.
 
 layout(set = 0, binding = 0) uniform sampler2D u_eye_tex;
 
@@ -25,40 +29,47 @@ layout(push_constant) uniform StreamAadtPush {
 layout(location = 0) in vec2 in_uv;
 layout(location = 0) out vec4 out_color;
 
-float inv_et_aadt(float y, float g, int large_size) {
-    float lo = g - 0.1875;
-    float hi = g + 0.1875;
+// Headset ET-AADT vertex shader, one axis.
+float et_aadt(float u, float g, int large_size) {
+    float near_b = g - 0.1875;
+    float far_b = near_b + 0.375;
     if (large_size != 0) {
-        float y_lo = 0.64 * lo;
-        float y_hi = y_lo + 0.6;
-        if (y < y_lo) {
-            return y * 1.5625;
-        } else if (y <= y_hi) {
-            return lo + (y - y_lo) * 0.625;
-        } else {
-            return hi + (y - y_hi) * 1.5625;
-        }
-    } else {
-        float y_lo = 0.8 * lo;
-        float y_hi = y_lo + 0.5;
-        if (y < y_lo) {
-            return y * 1.25;
-        } else if (y <= y_hi) {
-            return lo + (y - y_lo) * 0.75;
-        } else {
-            return hi + (y - y_hi) * 1.25;
-        }
+        if (u < near_b) return u * 0.64;
+        if (u < far_b) return near_b * 0.64 + (u - near_b) * 1.6;
+        return near_b * 0.64 + 0.6 + (u - far_b) * 0.64;
     }
+    if (u < near_b) return u * 0.8;
+    if (u < far_b) return near_b * 0.8 + (u - near_b) * (4.0 / 3.0);
+    return near_b * 0.8 + 0.5 + (u - far_b) * 0.8;
 }
 
-float inv_fixed_aadt(float v) {
-    if (v <= 0.125) {
-        return sqrt(max(v * 0.5, 0.0));
-    } else if (v <= 0.875) {
-        return (v - 0.125) * 0.6666666865348816 + 0.25;
-    } else {
-        return 1.0 - sqrt(max((1.0 - v) * 0.5, 0.0));
+// `MeshUtils::CalculateExpansionUV`, one axis.
+float fixed_aadt(float s) {
+    if (s < 0.25) return 2.0 * s * s;
+    if (s > 0.75) return 1.0 - 2.0 * (1.0 - s) * (1.0 - s);
+    return (s - 0.25) * 1.5 + 0.125;
+}
+
+// Screen position of vertex i (0..30) of the headset mesh: k/32 for k = 0,2,3..30,32.
+float mesh_node(int i) {
+    int k = (i == 0) ? 0 : ((i == 30) ? 32 : i + 1);
+    return float(k) / 32.0;
+}
+
+// Screen position s whose image UV on the headset is y.
+float inv_mesh(float y, float g, int large_size) {
+    float s0 = 0.0;
+    float v0 = et_aadt(fixed_aadt(0.0), g, large_size);
+    for (int i = 1; i <= 30; ++i) {
+        float s1 = mesh_node(i);
+        float v1 = et_aadt(fixed_aadt(s1), g, large_size);
+        if (y <= v1 || i == 30) {
+            return clamp(s0 + (y - v0) / max(v1 - v0, 1e-6) * (s1 - s0), 0.0, 1.0);
+        }
+        s0 = s1;
+        v0 = v1;
     }
+    return 1.0;
 }
 
 vec3 srgb_to_linear(vec3 c) {
@@ -76,14 +87,10 @@ vec3 fetch_linear(vec2 uv) {
 }
 
 void main() {
-    vec2 g = clamp(pc.gaze, vec2(0.1875), vec2(0.8125));
-    vec2 mesh_uv = vec2(
-        inv_et_aadt(in_uv.x, g.x, pc.large_size),
-        inv_et_aadt(in_uv.y, g.y, pc.large_size)
-    );
+    vec2 g = clamp(pc.gaze, vec2(0.375), vec2(0.625));
     vec2 screen_uv = vec2(
-        inv_fixed_aadt(clamp(mesh_uv.x, 0.0, 1.0)),
-        inv_fixed_aadt(clamp(mesh_uv.y, 0.0, 1.0))
+        inv_mesh(in_uv.x, g.x, pc.large_size),
+        inv_mesh(in_uv.y, g.y, pc.large_size)
     );
     vec2 sample_uv = vec2(
         mix(pc.bounds.x, pc.bounds.y, clamp(screen_uv.x, 0.0, 1.0)),
