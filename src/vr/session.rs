@@ -375,6 +375,8 @@ pub struct PoseSnapshot {
     pub position: [f32; 3],
     pub orientation: [f32; 4], // x, y, z, w
     pub linear_velocity: [f32; 3],
+    /// Linear acceleration (m/s^2); SteamVR uses it for prediction like the official driver.
+    pub linear_acceleration: [f32; 3],
     pub angular_velocity: [f32; 3],
     pub location_flags: u64,
 }
@@ -404,6 +406,7 @@ impl From<&DevicePose> for PoseSnapshot {
         let rot = p.rotation.as_ref();
         let lin = p.linear.as_ref().and_then(|m| m.velocity.as_ref());
         let ang = p.angular.as_ref().and_then(|m| m.velocity.as_ref());
+        let lin_acc = p.linear.as_ref().and_then(|m| m.acceleration.as_ref());
         Self {
             active: p.active,
             timestamp_ns: p.timestamp_ns,
@@ -413,6 +416,7 @@ impl From<&DevicePose> for PoseSnapshot {
                 .map(|q| [q.x, q.y, q.z, q.w])
                 .unwrap_or([0.0, 0.0, 0.0, 1.0]),
             linear_velocity: lin.map(|v| [v.x, v.y, v.z]).unwrap_or([0.0; 3]),
+            linear_acceleration: lin_acc.map(|v| [v.x, v.y, v.z]).unwrap_or([0.0; 3]),
             angular_velocity: ang.map(|v| [v.x, v.y, v.z]).unwrap_or([0.0; 3]),
             location_flags: p.location_flags,
         }
@@ -900,6 +904,13 @@ pub struct VrTrackingHub {
     osc_target: RwLock<SocketAddr>,
     vrcft_mode: RwLock<VrcftOutputMode>,
     pub steamvr_frames_captured: AtomicU64,
+    /// Controller pose diagnostics (left, right).
+    pose_stats: std::sync::Mutex<[crate::vr::pose_stats::ControllerPoseStats; 2]>,
+    /// The connected headset and the controller family for the official pose offsets.
+    headset: RwLock<(
+        crate::headset::HeadsetModel,
+        crate::vr::controller_offset::ControllerModel,
+    )>,
 }
 
 impl Drop for VrTrackingHub {
@@ -925,6 +936,11 @@ impl VrTrackingHub {
             osc_target: RwLock::new(default_osc),
             vrcft_mode: RwLock::new(VrcftOutputMode::VrcftStandalone),
             steamvr_frames_captured: AtomicU64::new(0),
+            pose_stats: Default::default(),
+            headset: RwLock::new((
+                crate::headset::HeadsetModel::Unknown,
+                crate::vr::controller_offset::ControllerModel::Pico4S,
+            )),
         });
 
         // Background VRCFT / OSC forwarder + bidirectional OSCQuery mDNS discovery
@@ -1121,6 +1137,34 @@ impl VrTrackingHub {
         snap
     }
 
+    /// Recognise the headset from its `device_name`: picks the controller pose offsets and
+    /// tells the SteamVR driver the model name (read when SteamVR activates the headset).
+    pub fn set_hmd_device_name(&self, device_name: &str) {
+        let headset = crate::headset::HeadsetModel::from_device_name(device_name);
+        let controllers = headset.controller_model(device_name);
+        if let Ok(mut h) = self.headset.write()
+            && *h != (headset, controllers)
+        {
+            info!(device_name, ?headset, ?controllers, "headset recognised");
+            *h = (headset, controllers);
+            if let Err(e) = crate::vr::steamvr_install::write_headset_model(headset.display_name())
+            {
+                warn!("could not save the headset model for the SteamVR driver: {e}");
+            }
+        }
+    }
+
+    pub fn headset_model(&self) -> crate::headset::HeadsetModel {
+        self.headset.read().map(|h| h.0).unwrap_or_default()
+    }
+
+    pub fn controller_model(&self) -> crate::vr::controller_offset::ControllerModel {
+        self.headset
+            .read()
+            .map(|h| h.1)
+            .unwrap_or(crate::vr::controller_offset::ControllerModel::Pico4S)
+    }
+
     pub fn update_clock_offset(&self, offset_us: i64) {
         self.state.write().unwrap().clock_offset_us = offset_us;
     }
@@ -1178,12 +1222,22 @@ impl VrTrackingHub {
                     }
                     (DeviceType::KDeviceTypeHandController, SideType::KSideLeft) => {
                         st.left_controller_pose = PoseSnapshot::from(p);
+                        if let Ok(mut stats) = self.pose_stats.lock() {
+                            stats[0].observe("left", &st.left_controller_pose, st.clock_offset_us);
+                        }
                         if !p.active {
                             st.left_controller.clear_inputs();
                         }
                     }
                     (DeviceType::KDeviceTypeHandController, SideType::KSideRight) => {
                         st.right_controller_pose = PoseSnapshot::from(p);
+                        if let Ok(mut stats) = self.pose_stats.lock() {
+                            stats[1].observe(
+                                "right",
+                                &st.right_controller_pose,
+                                st.clock_offset_us,
+                            );
+                        }
                         if !p.active {
                             st.right_controller.clear_inputs();
                         }
