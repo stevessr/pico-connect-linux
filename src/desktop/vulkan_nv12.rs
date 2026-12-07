@@ -55,7 +55,6 @@ const VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: u32 = 8192;
 const VK_ACCESS_SHADER_READ_BIT: u32 = 32;
 const VK_ACCESS_SHADER_WRITE_BIT: u32 = 64;
 const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 4096;
-const VK_ACCESS_MEMORY_READ_BIT: u32 = 32768;
 
 const VK_QUEUE_COMPUTE_BIT: u32 = 2;
 const VK_FILTER_LINEAR: u32 = 1;
@@ -89,7 +88,6 @@ const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: i32 = 39;
 const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: i32 = 40;
 const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: i32 = 42;
 const VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER: i32 = 45;
-const VK_STRUCTURE_TYPE_MEMORY_BARRIER: i32 = 46;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: i32 = 1000059001;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES: i32 = 1000071004;
 const VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO: i32 = 1000072000;
@@ -720,29 +718,8 @@ struct PushParams {
 }
 
 struct VkFns {
-    get_instance_proc_addr:
-        unsafe extern "C" fn(VkInstance, *const c_char) -> *const c_void,
-    create_instance:
-        unsafe extern "C" fn(*const VkInstanceCreateInfo, *const c_void, *mut VkInstance) -> i32,
     destroy_instance: unsafe extern "C" fn(VkInstance, *const c_void),
-    enumerate_physical_devices:
-        unsafe extern "C" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> i32,
-    get_physical_device_properties:
-        unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties),
-    get_physical_device_properties2:
-        unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties2),
-    get_physical_device_queue_family_properties:
-        unsafe extern "C" fn(VkPhysicalDevice, *mut u32, *mut VkQueueFamilyProperties),
-    get_physical_device_memory_properties:
-        unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties),
-    create_device: unsafe extern "C" fn(
-        VkPhysicalDevice,
-        *const VkDeviceCreateInfo,
-        *const c_void,
-        *mut VkDevice,
-    ) -> i32,
     destroy_device: unsafe extern "C" fn(VkDevice, *const c_void),
-    get_device_proc_addr: unsafe extern "C" fn(VkDevice, *const c_char) -> *const c_void,
     get_device_queue: unsafe extern "C" fn(VkDevice, u32, u32, *mut VkQueue),
     create_image: unsafe extern "C" fn(
         VkDevice,
@@ -1167,17 +1144,8 @@ impl VulkanNv12Context {
                 };
             }
             let fns = VkFns {
-                get_instance_proc_addr: gipa,
-                create_instance,
                 destroy_instance,
-                enumerate_physical_devices,
-                get_physical_device_properties,
-                get_physical_device_properties2,
-                get_physical_device_queue_family_properties,
-                get_physical_device_memory_properties,
-                create_device,
                 destroy_device: dproc!(c"vkDestroyDevice"),
-                get_device_proc_addr,
                 get_device_queue: dproc!(c"vkGetDeviceQueue"),
                 create_image: dproc!(c"vkCreateImage"),
                 destroy_image: dproc!(c"vkDestroyImage"),
