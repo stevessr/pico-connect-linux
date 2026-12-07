@@ -52,7 +52,7 @@
 namespace {
 
 constexpr uint32_t kBridgeMagic = 0x5049434Fu; // "PICO"
-constexpr uint32_t kBridgeVersion = 6u;
+constexpr uint32_t kBridgeVersion = 7u;
 constexpr uint32_t kShmMagic = 0x50564B46u;    // "PVKF"
 constexpr uint32_t kEncodedMagic = 0x50454E43u; // "PENC"
 constexpr size_t kShmHeaderSize = 128;
@@ -87,7 +87,7 @@ inline bool HandDataLive(const BridgeHandData& hand) {
     return hand.active != 0 && (hand.joint_valid_mask & ((1u << 0) | (1u << 1))) != 0;
 }
 
-// Must match `BridgeTrackingPacket` in `src/vr/steamvr_bridge.rs` (1960 bytes).
+// Must match `BridgeTrackingPacket` in `src/vr/steamvr_bridge.rs` (1976 bytes).
 struct BridgeTrackingPacket {
     uint32_t magic;
     uint32_t version;
@@ -139,8 +139,13 @@ struct BridgeTrackingPacket {
     float left_eye_rot[4]; // x, y, z, w
     float right_eye_pos[3];
     float right_eye_rot[4]; // x, y, z, w
+    // Battery levels in [0.0, 1.0] for the headset and the controllers.
+    float hmd_battery;
+    float left_battery;
+    float right_battery;
+    uint32_t battery_pad;
 };
-static_assert(sizeof(BridgeTrackingPacket) == 1960, "BridgeTrackingPacket must be 1960 bytes");
+static_assert(sizeof(BridgeTrackingPacket) == 1976, "BridgeTrackingPacket must be 1976 bytes");
 
 // Wire header sent over `vr-encoded.sock` (followed immediately by `payload_len` NAL/OBU bytes).
 // Must match `EncodedEyePacketHeader` in `src/vr/steamvr_bridge.rs` (104 bytes).
@@ -4175,6 +4180,21 @@ public:
         }
 
         vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ModelNumber_String, "PICO Space Pro (Linux)");
+        auto set_hmd_icon = [&](vr::ETrackedDeviceProperty prop, const char* suffix) {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "{vrlink}/icons/headset_pico4_%s", suffix);
+            vr::VRProperties()->SetStringProperty(prop_container_, prop, buf);
+        };
+        set_hmd_icon(vr::Prop_NamedIconPathDeviceOff_String, "off.png");
+        set_hmd_icon(vr::Prop_NamedIconPathDeviceSearching_String, "searching.gif");
+        set_hmd_icon(vr::Prop_NamedIconPathDeviceSearchingAlert_String, "searching.gif");
+        set_hmd_icon(vr::Prop_NamedIconPathDeviceReady_String, "ready.png");
+        set_hmd_icon(vr::Prop_NamedIconPathDeviceReadyAlert_String, "info.png");
+        set_hmd_icon(vr::Prop_NamedIconPathDeviceNotReady_String, "off.png");
+        set_hmd_icon(vr::Prop_NamedIconPathDeviceStandby_String, "off.png");
+        set_hmd_icon(vr::Prop_NamedIconPathDeviceAlertLow_String, "ready_low.png");
+        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DeviceProvidesBatteryStatus_Bool, true);
+        vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_DeviceBatteryPercentage_Float, last_battery_);
         vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ManufacturerName_String, "PICO");
         vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_RenderModelName_String, "generic_hmd");
         vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_UserIpdMeters_Float, last_ipd_);
@@ -4237,6 +4257,11 @@ public:
 
     void UpdateFromBridge(const BridgeTrackingPacket& pkt) {
         if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
+        const float hmd_bat = std::clamp(pkt.hmd_battery, 0.0f, 1.0f);
+        if (std::isfinite(pkt.hmd_battery) && std::fabs(hmd_bat - last_battery_) >= 0.01f) {
+            last_battery_ = hmd_bat;
+            vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_DeviceBatteryPercentage_Float, hmd_bat);
+        }
         const float pkt_qn2 = pkt.hmd_rot[0] * pkt.hmd_rot[0] + pkt.hmd_rot[1] * pkt.hmd_rot[1] +
                               pkt.hmd_rot[2] * pkt.hmd_rot[2] + pkt.hmd_rot[3] * pkt.hmd_rot[3];
         const bool valid_hmd_quat = (pkt.hmd_active != 0) && std::isfinite(pkt_qn2) && (pkt_qn2 >= 0.5f);
@@ -4581,6 +4606,7 @@ private:
     float fps_;
     uint32_t last_dp_mode_ = 0;
     float last_ipd_ = 0.064f;
+    float last_battery_ = 1.0f;
     bool has_eye_to_head_ = false;
     float last_left_eye_pos_[3] = {-0.032f, 0.0f, 0.0f};
     float last_left_eye_rot_[4] = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -4952,6 +4978,8 @@ public:
         vr::VRProperties()->SetInt32Property(prop_container_, vr::Prop_ControllerHandSelectionPriority_Int32, 0);
         vr::VRProperties()->SetUint64Property(prop_container_, vr::Prop_SupportedButtons_Uint64,
                                               0xFFFFFFFFFFFFFFFFULL);
+        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DeviceProvidesBatteryStatus_Bool, true);
+        vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_DeviceBatteryPercentage_Float, last_battery_);
 
         const char* side_str = is_left_ ? "left" : "right";
         auto set_icon = [&](vr::ETrackedDeviceProperty prop, const char* suffix) {
@@ -5032,8 +5060,13 @@ public:
 
     void UpdateFromBridge(bool ctrl_active, const float pos[3], const float rot[4],
                           const float lin[3], const float ang[3], uint32_t btns,
-                          float jx, float jy, float trig, float grip) {
+                          float jx, float jy, float trig, float grip, float battery) {
         if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
+        const float bat = std::clamp(battery, 0.0f, 1.0f);
+        if (std::isfinite(battery) && std::fabs(bat - last_battery_) >= 0.01f) {
+            last_battery_ = bat;
+            vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_DeviceBatteryPercentage_Float, bat);
+        }
 
         vr::DriverPose_t p = MakePose(ctrl_active, pos, rot, lin, ang);
         if (!ctrl_active) {
@@ -5110,6 +5143,7 @@ public:
 
 private:
     bool is_left_;
+    float last_battery_ = 1.0f;
     bool was_connected_ = false;
     uint32_t object_id_ = vr::k_unTrackedDeviceIndexInvalid;
     vr::PropertyContainerHandle_t prop_container_ = vr::k_ulInvalidPropertyContainer;
@@ -5810,12 +5844,14 @@ private:
                 if (left_ctrl_) {
                     left_ctrl_->UpdateFromBridge(pkt.left_active != 0 && !left_hands, pkt.left_pos, pkt.left_rot,
                                                  pkt.left_lin_vel, pkt.left_ang_vel, pkt.left_buttons,
-                                                 pkt.left_joy_x, pkt.left_joy_y, pkt.left_trigger, pkt.left_grip);
+                                                 pkt.left_joy_x, pkt.left_joy_y, pkt.left_trigger, pkt.left_grip,
+                                                 pkt.left_battery);
                 }
                 if (right_ctrl_) {
                     right_ctrl_->UpdateFromBridge(pkt.right_active != 0 && !right_hands, pkt.right_pos, pkt.right_rot,
                                                   pkt.right_lin_vel, pkt.right_ang_vel, pkt.right_buttons,
-                                                  pkt.right_joy_x, pkt.right_joy_y, pkt.right_trigger, pkt.right_grip);
+                                                  pkt.right_joy_x, pkt.right_joy_y, pkt.right_trigger, pkt.right_grip,
+                                                  pkt.right_battery);
                 }
                 if (left_hand_) {
                     if (left_hand_added_.load(std::memory_order_acquire)) {
