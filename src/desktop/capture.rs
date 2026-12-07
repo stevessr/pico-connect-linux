@@ -1713,7 +1713,6 @@ async fn run_gstreamer_pipewire_capture(
     let mut frame_index: u32 = 1;
     let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
     let mut skip_portal_fd = false;
-    let mut portal_reopens: u32 = 0;
     let mut direct_gst_nvenc = if backend == EncoderBackend::Nvenc {
         nvenc_encoder(cfg.codec)
     } else {
@@ -1998,9 +1997,6 @@ async fn run_gstreamer_pipewire_capture(
             }
 
             let _ = gst_child.kill().await;
-            if frames_this_run > 0 {
-                portal_reopens = 0;
-            }
             if restart_for_keyframe {
                 continue;
             }
@@ -2008,12 +2004,6 @@ async fn run_gstreamer_pipewire_capture(
                 if zero_copy {
                     warn!(display = %display_id, "{}", crate::i18n::tr("zero-copy DMA-BUF -> GL -> NVENC produced 0 frames; retrying with system-memory frames", "零拷贝 DMA-BUF -> GL -> NVENC 未输出帧；改用系统内存帧重试"));
                     nv_zero_copy = false;
-                    continue;
-                }
-                if use_fd && portal_reopens == 0 {
-                    portal_reopens += 1;
-                    warn!(display = %display_id, "{}", crate::i18n::tr("GPU PipeWire with portal fd=3 produced 0 frames; re-opening ScreenCast session", "使用门户 fd=3 的 GPU PipeWire 未输出帧；正在重新打开 ScreenCast 会话"));
-                    vdisp_mgr.reopen_physical().await;
                     continue;
                 }
                 if fallback_screencopy && frame_index == 1 {
@@ -2352,17 +2342,8 @@ async fn run_gstreamer_pipewire_capture(
 
         let _ = ff_child.kill().await;
         let _ = gst_child.kill().await;
-        if frames_this_run > 0 {
-            portal_reopens = 0;
-        }
 
         if restart_for_keyframe {
-            continue;
-        }
-        if frames_this_run == 0 && use_fd && portal_reopens == 0 {
-            portal_reopens += 1;
-            warn!(display = %display_id, "{}", crate::i18n::tr("PipeWire capture with portal fd=3 produced 0 frames; re-opening ScreenCast session", "使用门户 fd=3 的 PipeWire 采集未输出帧；正在重新打开 ScreenCast 会话"));
-            vdisp_mgr.reopen_physical().await;
             continue;
         }
         if frames_this_run == 0 && use_fd {

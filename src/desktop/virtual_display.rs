@@ -100,6 +100,8 @@ pub struct VirtualDisplayManager {
     inner: Arc<Mutex<HashMap<String, ActiveVirtualDisplay>>>,
     targets: Arc<std::sync::RwLock<HashMap<String, VirtualCaptureTarget>>>,
     physical: Arc<Mutex<Option<PhysicalPortalState>>>,
+    physical_request: Arc<Mutex<()>>,
+    physical_generation: Arc<AtomicU64>,
     physical_in_flight: Arc<AtomicBool>,
     physical_notify: Arc<Notify>,
     niri_create_lock: Arc<Mutex<()>>,
@@ -113,6 +115,8 @@ impl Default for VirtualDisplayManager {
             inner: Arc::new(Mutex::new(HashMap::new())),
             targets: Arc::new(std::sync::RwLock::new(HashMap::new())),
             physical: Arc::new(Mutex::new(None)),
+            physical_request: Arc::new(Mutex::new(())),
+            physical_generation: Arc::new(AtomicU64::new(0)),
             physical_in_flight: Arc::new(AtomicBool::new(false)),
             physical_notify: Arc::new(Notify::new()),
             niri_create_lock: Arc::new(Mutex::new(())),
@@ -151,7 +155,18 @@ fn save_restore_token(token: &str) {
         if let Some(parent) = p.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(p, token);
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp = p.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        let result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+            file.write_all(token.as_bytes())?;
+            std::fs::rename(&tmp, &p)
+        })();
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&tmp);
+            warn!(err = %e, "could not persist ScreenCast restore token");
+        }
     }
 }
 
@@ -715,6 +730,11 @@ modprobe -r vkms 2>/dev/null || true
     /// session for physical desktop displays. Uses `PersistMode::ExplicitlyRevoked` + restore token
     /// so the KDE/GNOME permission dialog is shown at most once.
     pub async fn ensure_physical_monitors(&self, displays: &[DisplayInfo]) {
+        let _request = self.physical_request.lock().await;
+        self.ensure_physical_monitors_locked(displays).await;
+    }
+
+    async fn ensure_physical_monitors_locked(&self, displays: &[DisplayInfo]) {
         if self.physical.lock().await.is_some() {
             return;
         }
@@ -728,6 +748,7 @@ modprobe -r vkms 2>/dev/null || true
                 let mut guard = self.physical.lock().await;
                 if guard.is_none() {
                     *guard = Some(state);
+                    self.physical_generation.fetch_add(1, Ordering::AcqRel);
                 } else {
                     let _ = state.session.close().await;
                 }
@@ -748,6 +769,7 @@ modprobe -r vkms 2>/dev/null || true
             .context("ScreenCast CreateSession")?;
 
         let saved_token = load_restore_token();
+        info!(restore = saved_token.is_some(), "requesting one persistent ScreenCast session for all physical monitors");
         let select_opts = SelectSourcesOptions::default()
             .set_cursor_mode(CursorMode::EMBEDDED)
             .set_sources(SourceType::MONITOR)
@@ -770,6 +792,11 @@ modprobe -r vkms 2>/dev/null || true
 
         if let Some(tok) = response.restore_token() {
             save_restore_token(tok);
+        } else {
+            if let Some(path) = restore_token_path() {
+                let _ = std::fs::remove_file(path);
+            }
+            info!("ScreenCast portal did not grant persistent authorization");
         }
 
         let streams = response.streams();
@@ -999,6 +1026,11 @@ modprobe -r vkms 2>/dev/null || true
                 "no granted {} monitor could be mapped to a ScreenCast stream",
                 backend.name()
             );
+        }
+        let missing: Vec<_> = physical_displays.iter().filter(|d| !nodes.contains_key(&d.display_id))
+            .map(|d| d.display_name.as_str()).collect();
+        if !missing.is_empty() {
+            warn!(?missing, "not all physical monitors mapped to authorized streams; preserving the user's selection");
         }
         Ok(PhysicalPortalState {
             proxy,
@@ -1255,9 +1287,11 @@ modprobe -r vkms 2>/dev/null || true
             }
         }
         for attempt in 0..2 {
+            let failed_generation;
             {
                 let guard = self.physical.lock().await;
                 let phys = guard.as_ref()?;
+                failed_generation = self.physical_generation.load(Ordering::Acquire);
                 let (nid, crop, capture_size) = phys
                     .nodes
                     .get(display_id)
@@ -1283,7 +1317,7 @@ modprobe -r vkms 2>/dev/null || true
                     }
                 }
             }
-            if attempt == 0 && !self.reopen_physical().await {
+            if attempt == 0 && !self.reopen_physical(failed_generation).await {
                 break;
             }
         }
@@ -1293,7 +1327,11 @@ modprobe -r vkms 2>/dev/null || true
     /// Drop the physical-monitor ScreenCast session (its streams can end when monitors are
     /// disabled/enabled or KWin restarts the stream) and open a new one with the saved restore
     /// token. Returns whether a session is active afterwards.
-    pub async fn reopen_physical(&self) -> bool {
+    async fn reopen_physical(&self, failed_generation: u64) -> bool {
+        let _request = self.physical_request.lock().await;
+        if self.physical_generation.load(Ordering::Acquire) != failed_generation {
+            return self.physical.lock().await.is_some();
+        }
         let old = self.physical.lock().await.take();
         let Some(old) = old else {
             return false;
@@ -1301,7 +1339,7 @@ modprobe -r vkms 2>/dev/null || true
         let displays = old.displays.clone();
         let _ = old.session.close().await;
         warn!("{}", crate::i18n::tr("re-opening Wayland ScreenCast physical monitor session", "正在重新打开 Wayland ScreenCast 物理显示器会话"));
-        self.ensure_physical_monitors(&displays).await;
+        self.ensure_physical_monitors_locked(&displays).await;
         self.physical.lock().await.is_some()
     }
 
