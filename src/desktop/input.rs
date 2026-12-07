@@ -746,9 +746,9 @@ pub fn parse_back_button_key(raw: &str) -> Result<Option<u16>, String> {
 /// Configuration for native single-contact touch input on compositor-native backends (niri).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TouchConfig {
-    /// `None` enables native touch by default on compositor-native backends (niri);
+    /// `None` leaves native touch off (mouse pointer mode) even on compositor-native backends;
     /// `Some(true)` forces native touch on (and warns if the backend is not compositor-native);
-    /// `Some(false)` disables native touch even on niri or when `PICO_TOUCH_OUTPUT` is set.
+    /// `Some(false)` disables native touch even when `PICO_TOUCH_OUTPUT` is set.
     pub enabled: Option<bool>,
     /// Optional target output name (e.g. `eDP-1`, `DP-1`). When `None` and touch is enabled,
     /// falls back to `PICO_TOUCH_OUTPUT` or the primary display.
@@ -769,12 +769,11 @@ impl TouchConfig {
         }
     }
 
-    fn should_enable(&self, native_pointer: bool, env_touch_output: Option<&str>) -> bool {
-        match self.enabled {
-            Some(true) => true,
-            Some(false) => false,
-            None => native_pointer || self.has_explicit_output(env_touch_output),
-        }
+    /// Native touch is opt-in: only `--touch` / `--touch-output` (`Some(true)`) enables it.
+    /// `PICO_TOUCH_OUTPUT` only picks the target output and no longer switches touch on by
+    /// itself, so a leftover variable can never hijack the mouse pointer unexpectedly.
+    fn should_enable(&self, _native_pointer: bool, _env_touch_output: Option<&str>) -> bool {
+        self.enabled == Some(true) || self.has_explicit_output(None)
     }
 
     fn resolve_output(
@@ -782,7 +781,7 @@ impl TouchConfig {
         env_touch_output: Option<&str>,
         displays: &[DisplayInfo],
     ) -> Option<String> {
-        if self.enabled == Some(false) {
+        if !self.should_enable(true, env_touch_output) {
             return None;
         }
         let explicit = self
@@ -800,11 +799,19 @@ impl TouchConfig {
                     .unwrap_or_else(|| target.to_string()),
             );
         }
-        displays
+        let primary = displays
             .iter()
             .find(|d| d.main_display)
             .or_else(|| displays.first())
-            .map(|d| d.display_name.clone())
+            .map(|d| d.display_name.clone());
+        if primary.is_none() && !displays.is_empty() {
+            warn!(
+                outputs = ?displays.iter().map(|d| d.display_name.as_str()).collect::<Vec<_>>(),
+                "{}",
+                crate::i18n::tr("native touch enabled but no output reports main_display; falling back to the first output", "已启用原生触摸，但没有输出被标记为主显示器；回退到第一个输出")
+            );
+        }
+        primary
     }
 }
 
@@ -3072,21 +3079,29 @@ fn touch_config_resolution_and_overrides() {
         },
     ];
 
-    // Default: enabled on compositor-native backends (niri), falling back to PICO_TOUCH_OUTPUT
-    // or the primary display; on non-native backends only enabled if explicitly requested.
+    // Default is OFF even on compositor-native backends (mouse pointer mode). A stray
+    // PICO_TOUCH_OUTPUT must not switch touch on by itself either.
     let def = TouchConfig::default();
-    assert!(def.should_enable(true, None));
+    assert!(!def.should_enable(true, None));
     assert!(!def.should_enable(false, None));
     assert!(!def.should_enable(false, Some("   ")));
-    assert!(def.should_enable(false, Some("DP-1")));
+    assert!(!def.should_enable(false, Some("DP-1")));
+    assert!(!def.should_enable(true, Some("DP-1")));
+    // is_explicitly_requested only answers whether this config asks for touch at all;
+    // the environment variable must never be the thing that requests it.
     assert!(!def.is_explicitly_requested(None));
-    assert!(def.is_explicitly_requested(Some("DP-1")));
+    // With touch disabled nothing is resolved onto an output.
+    assert_eq!(def.resolve_output(None, &displays), None);
+    assert_eq!(def.resolve_output(Some("dp-1"), &displays), None);
+
+    // A config that only names an output (no explicit enable) is treated as opt-in.
+    let out_only = TouchConfig {
+        enabled: None,
+        output: Some("DP-1".to_string()),
+    };
+    assert!(out_only.should_enable(false, None));
     assert_eq!(
-        def.resolve_output(None, &displays).as_deref(),
-        Some("eDP-1")
-    );
-    assert_eq!(
-        def.resolve_output(Some("dp-1"), &displays).as_deref(),
+        out_only.resolve_output(None, &displays).as_deref(),
         Some("DP-1")
     );
 

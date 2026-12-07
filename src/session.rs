@@ -209,12 +209,13 @@ pub struct ServerConfig {
     pub primary_display: Option<String>,
     /// Maximum number of virtual displays allowed (default 3).
     pub max_virtual_displays: usize,
-    /// Native single-contact touch input on niri instead of mouse clicks/drags (`None` = enable by
-    /// default on compositor-native backends like niri, `Some(true)` = force enable,
-    /// `Some(false)` = disable).
+    /// Native single-contact touch input on niri instead of mouse clicks/drags. Opt-in: `None` /
+    /// `Some(false)` keep the mouse pointer (the default), `Some(true)` (`--touch` /
+    /// `--touch-output`) enables native touch on compositor-native backends like niri.
     pub touch_enabled: Option<bool>,
     /// Target niri output name for native touch input (e.g. `eDP-1`, `DP-1`). When `None` and
-    /// touch is enabled, falls back to `PICO_TOUCH_OUTPUT` or the primary display.
+    /// touch is enabled, falls back to `PICO_TOUCH_OUTPUT` or the primary display. Setting a CLI
+    /// output implies native touch even when `touch_enabled` is `None`.
     pub touch_output: Option<String>,
     /// Linux evdev keycode mapped from the controller/HMD Back button (`XRShellInputButtonEvent`
     /// with `button_id = 10001`) in desktop mode (`Some(1)` = `KEY_ESC` by default, `None` = disabled).

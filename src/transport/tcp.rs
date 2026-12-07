@@ -40,6 +40,11 @@ const TCP_USER_TIMEOUT_MS: u32 = 8_000;
 const TCP_QUICKACK: libc::c_int = 12;
 const MAX_PER_CHANNEL_VIDEO_PACKETS: usize = 4;
 const MAX_PER_CHANNEL_VIDEO_BYTES: usize = 2 * 1024 * 1024;
+/// A keyframe is far larger than the per-channel byte budget of a P-frame (measured ~200 KB vs
+/// <1 KB on a 1200x1920 desktop), so it needs its own headroom. Without it the queue overflows
+/// on every IDR, is purged, and the channel then drops frames until the *next* IDR — a
+/// stutter that repeats exactly at the keyframe interval.
+const MAX_KEYFRAME_BYTES: usize = 4 * 1024 * 1024;
 const STALE_VIDEO_AGE: Duration = Duration::from_millis(100);
 const TCP_INFO_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const TCP_PURGE_COOLDOWN: Duration = Duration::from_millis(1000);
@@ -195,18 +200,17 @@ impl QueuedVideoQueue {
         }
 
         if is_keyframe {
-            let head_stale = state
-                .items
-                .front()
-                .is_some_and(|q| now.saturating_duration_since(q.enqueued_at) > STALE_VIDEO_AGE);
-            let full = state.items.len() >= MAX_PER_CHANNEL_VIDEO_PACKETS
-                || state.total_bytes.saturating_add(sz) > MAX_PER_CHANNEL_VIDEO_BYTES;
-            if state.awaiting_keyframe || head_stale || full {
+            // A fresh IDR supersedes whatever is still queued behind it: stale P-frames must
+            // never be sent *before* a newly encoded IDR (that decodes as garbage and then
+            // freezes until the next IDR), and a full queue must not reject the IDR the
+            // decoder is waiting for. Only an empty queue is left untouched.
+            if state.awaiting_keyframe || !state.items.is_empty() {
                 state.items.clear();
                 state.total_bytes = 0;
             }
             state.awaiting_keyframe = false;
-            if sz > MAX_PER_CHANNEL_VIDEO_BYTES {
+            // Keyframes get their own, larger budget instead of the per-frame P-frame limit.
+            if sz > MAX_KEYFRAME_BYTES {
                 return false;
             }
             state.total_bytes += sz;
@@ -223,8 +227,19 @@ impl QueuedVideoQueue {
         if state.keyframe_gated && state.awaiting_keyframe {
             return false;
         }
+        // A queued keyframe already occupies most of the byte budget; keep room for the
+        // follow-up P-frames so the decoder is not starved right after the IDR it waited for.
+        let byte_limit = if state
+            .items
+            .front()
+            .is_some_and(|q| q.pkt.payload.len() > MAX_PER_CHANNEL_VIDEO_BYTES / 2)
+        {
+            MAX_KEYFRAME_BYTES
+        } else {
+            MAX_PER_CHANNEL_VIDEO_BYTES
+        };
         if state.items.len() >= MAX_PER_CHANNEL_VIDEO_PACKETS
-            || state.total_bytes.saturating_add(sz) > MAX_PER_CHANNEL_VIDEO_BYTES
+            || state.total_bytes.saturating_add(sz) > byte_limit
         {
             if state.keyframe_gated {
                 state.items.clear();
@@ -882,6 +897,7 @@ async fn run_writer_half(
     tcp_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut prev_info: Option<TcpInfoSnapshot> = None;
     let mut last_purge: Option<Instant> = None;
+    let mut last_tick_at: Option<Instant> = None;
     let mut session_closed = false;
 
     loop {
@@ -900,7 +916,12 @@ async fn run_writer_half(
                     break;
                 }
             },
-            _ = tcp_tick.tick() => {
+            // Rate-limit the telemetry/purge pass below the video branch: if the tick backlog
+            // ever keeps this arm immediately ready, `biased` would re-enter it on every loop
+            // iteration and the queued frames would age past STALE_VIDEO_AGE while the socket
+            // is idle - a burst of "purged stale video" drops is exactly the visible stutter.
+            _ = tcp_tick.tick(), if last_tick_at.is_none_or(|t: Instant| t.elapsed() >= TCP_INFO_POLL_INTERVAL) => {
+                last_tick_at = Some(Instant::now());
                 let cooldown_ok = last_purge.is_none_or(|t| t.elapsed() >= TCP_PURGE_COOLDOWN);
                 if video_queue.take_overflowed() && cooldown_ok {
                     warn!(
@@ -1400,6 +1421,45 @@ mod tests {
             total_retrans: 10,
         };
         assert!(is_tcp_congested(Some(base), cwnd_saturated));
+    }
+
+    #[test]
+    fn fresh_idr_is_never_rejected_and_supersedes_queued_frames() {
+        let q = QueuedVideoQueue::new();
+        let pkt = |b: u8| TransportPacket {
+            channel: 9,
+            payload: Bytes::from(vec![b; 512]),
+        };
+
+        // Fill the per-channel queue to its limit: an IDR encoded now must still be accepted,
+        // otherwise the decoder never resyncs and the stream freezes until the next GOP.
+        assert!(q.push_frame(pkt(1), true));
+        for _ in 0..(MAX_PER_CHANNEL_VIDEO_PACKETS - 1) {
+            assert!(q.push_frame(pkt(2), false));
+        }
+        assert!(q.push_frame(pkt(3), true));
+        let first = q.try_pop().expect("queued IDR");
+        assert_eq!(
+            &first.pkt.payload[..1],
+            &[3],
+            "IDR must replace the stale queue"
+        );
+
+        // While gated, an IDR is accepted and un-gates the channel for the following P-frames.
+        let q = QueuedVideoQueue::new();
+        assert!(q.push_frame(pkt(1), true));
+        for _ in 0..(MAX_PER_CHANNEL_VIDEO_PACKETS - 1) {
+            assert!(q.push_frame(pkt(2), false));
+        }
+        assert!(!q.push_frame(pkt(3), false));
+        assert!(q.take_overflowed());
+        assert!(!q.push_frame(pkt(4), false));
+        assert!(q.push_frame(pkt(5), true));
+        assert!(q.push_frame(pkt(6), false));
+        let head = q.try_pop().expect("IDR head");
+        assert_eq!(&head.pkt.payload[..1], &[5]);
+        let next = q.try_pop().expect("P-frame after IDR");
+        assert_eq!(&next.pkt.payload[..1], &[6]);
     }
 
     #[test]

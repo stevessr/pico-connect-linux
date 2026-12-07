@@ -197,7 +197,13 @@ pub fn build_ffmpeg_encoder_args(
     let is_vaapi = enc_name.ends_with("_vaapi");
     let is_hevc_10 = cfg.bit_depth_10 && cfg.codec == VideoCodecType::KH265;
     let br_arg = format!("{}k", cfg.bitrate_kbps.max(500));
-    let buf_arg = format!("{}k", (cfg.bitrate_kbps / 2).max(1_000));
+    // About two frames of VBV (was half a second). A large buffer lets single pictures exceed
+    // the average budget by hundreds of KB, which the headset receives as a burst of late
+    // frames; two frames keeps the encoder honest without starving an IDR.
+    let buf_arg = format!(
+        "{}k",
+        (cfg.bitrate_kbps.saturating_mul(2) / cfg.fps.max(1)).max(1_000)
+    );
     let gop_arg = cfg.gop.max(1).to_string();
     let out_fmt = ffmpeg_output_format(cfg.codec);
 
@@ -307,9 +313,16 @@ impl VideoFrameSplitter {
     }
 
     pub fn push(&mut self, data: &[u8]) -> Vec<Bytes> {
+        let mut out = Vec::new();
+        self.push_into(data, &mut out);
+        out
+    }
+
+    pub fn push_into(&mut self, data: &[u8], out: &mut Vec<Bytes>) {
+        out.clear();
         match self {
-            Self::AnnexB(s) => s.push(data),
-            Self::Ivf(s) => s.push(data),
+            Self::AnnexB(s) => s.push_into(data, out),
+            Self::Ivf(s) => s.push_into(data, out),
         }
     }
 
@@ -344,20 +357,26 @@ impl IvfFrameSplitter {
     }
 
     pub fn push(&mut self, data: &[u8]) -> Vec<Bytes> {
-        self.buf.extend_from_slice(data);
         let mut out = Vec::new();
+        self.push_into(data, &mut out);
+        out
+    }
+
+    pub fn push_into(&mut self, data: &[u8], out: &mut Vec<Bytes>) {
+        use bytes::Buf as _;
+        self.buf.extend_from_slice(data);
 
         if !self.header_skipped {
             if self.buf.len() < 32 {
-                return out;
+                return;
             }
             if &self.buf[..4] == b"DKIF" {
                 let hdr_len = u16::from_le_bytes([self.buf[6], self.buf[7]]) as usize;
                 let skip = hdr_len.max(32);
                 if self.buf.len() < skip {
-                    return out;
+                    return;
                 }
-                let _ = self.buf.split_to(skip);
+                self.buf.advance(skip);
             }
             self.header_skipped = true;
         }
@@ -376,13 +395,12 @@ impl IvfFrameSplitter {
             if self.buf.len() < 12 + frame_size {
                 break;
             }
-            let _ = self.buf.split_to(12);
-            let frame = self.buf.split_to(frame_size).freeze();
-            if !frame.is_empty() {
-                out.push(frame);
+            self.buf.advance(12);
+            if frame_size > 0 {
+                out.push(Bytes::copy_from_slice(&self.buf[..frame_size]));
+                self.buf.advance(frame_size);
             }
         }
-        out
     }
 }
 
@@ -398,6 +416,8 @@ pub struct AnnexBAuSplitter {
     buf: BytesMut,
     pending_au: BytesMut,
     has_vcl_in_pending: bool,
+    /// Offset in `buf` where the next start-code search should resume, avoiding O(N^2) rescans.
+    scan_offset: usize,
 }
 
 impl AnnexBAuSplitter {
@@ -407,12 +427,26 @@ impl AnnexBAuSplitter {
             buf: BytesMut::with_capacity(512 * 1024),
             pending_au: BytesMut::with_capacity(256 * 1024),
             has_vcl_in_pending: false,
+            scan_offset: 0,
         }
     }
 
+    #[inline]
+    fn take_pending_au(&mut self) -> Bytes {
+        let out = Bytes::copy_from_slice(&self.pending_au);
+        self.pending_au.clear();
+        out
+    }
+
     pub fn push(&mut self, data: &[u8]) -> Vec<Bytes> {
-        self.buf.extend_from_slice(data);
         let mut out = Vec::new();
+        self.push_into(data, &mut out);
+        out
+    }
+
+    pub fn push_into(&mut self, data: &[u8], out: &mut Vec<Bytes>) {
+        use bytes::Buf as _;
+        self.buf.extend_from_slice(data);
         let min_peek = if self.codec == VideoCodecType::KH265 {
             3
         } else {
@@ -421,43 +455,67 @@ impl AnnexBAuSplitter {
 
         while let Some((first_pos, first_len)) = find_start_code(&self.buf, 0) {
             if first_pos > 0 {
-                let _ = self.buf.split_to(first_pos);
+                self.buf.advance(first_pos);
+                self.scan_offset = 0;
             }
-            let Some((next_pos, next_sc_len)) = find_start_code(&self.buf, first_len) else {
+            let search_from = self.scan_offset.max(first_len);
+            let Some((next_pos, next_sc_len)) = find_start_code(&self.buf, search_from) else {
                 if self.has_vcl_in_pending && self.buf.len() >= first_len + min_peek {
                     let b0 = self.buf[first_len];
                     let b1 = self.buf[first_len + 1];
                     let b2 = self.buf.get(first_len + 2).copied();
                     let (starts_new_au, _) = self.classify_nal(b0, b1, b2);
                     if starts_new_au && !self.pending_au.is_empty() {
-                        out.push(self.pending_au.split().freeze());
+                        out.push(self.take_pending_au());
                         self.has_vcl_in_pending = false;
                     }
                 }
+                self.scan_offset = self.buf.len().saturating_sub(3).max(first_len);
                 break;
             };
 
-            let nal = self.buf.split_to(next_pos);
-            let sc_len = if nal.len() >= 4 && nal[0..4] == [0, 0, 0, 1] {
-                4
-            } else {
-                3
-            };
-            if nal.len() <= sc_len + 1 {
+            if next_pos <= first_len + 1 {
+                self.buf.advance(next_pos);
+                self.scan_offset = 0;
                 continue;
             }
+            let b2 = if first_len + 2 < next_pos {
+                Some(self.buf[first_len + 2])
+            } else {
+                None
+            };
             let (starts_new_au, is_vcl) =
-                self.classify_nal(nal[sc_len], nal[sc_len + 1], nal.get(sc_len + 2).copied());
+                self.classify_nal(self.buf[first_len], self.buf[first_len + 1], b2);
 
             if self.has_vcl_in_pending && starts_new_au && !self.pending_au.is_empty() {
-                out.push(self.pending_au.split().freeze());
+                out.push(self.take_pending_au());
                 self.has_vcl_in_pending = false;
             }
 
-            self.pending_au.extend_from_slice(&nal);
+            // Fast path for single-NAL access units (typical P-frame): skip copying into pending_au.
+            if self.pending_au.is_empty()
+                && is_vcl
+                && self.buf.len() >= next_pos + next_sc_len + min_peek
+            {
+                let (next_starts, _) = self.classify_nal(
+                    self.buf[next_pos + next_sc_len],
+                    self.buf[next_pos + next_sc_len + 1],
+                    self.buf.get(next_pos + next_sc_len + 2).copied(),
+                );
+                if next_starts {
+                    out.push(Bytes::copy_from_slice(&self.buf[..next_pos]));
+                    self.buf.advance(next_pos);
+                    self.scan_offset = 0;
+                    continue;
+                }
+            }
+
+            self.pending_au.extend_from_slice(&self.buf[..next_pos]);
             if is_vcl {
                 self.has_vcl_in_pending = true;
             }
+            self.buf.advance(next_pos);
+            self.scan_offset = 0;
 
             if self.has_vcl_in_pending && self.buf.len() >= next_sc_len + min_peek {
                 let (next_starts, _) = self.classify_nal(
@@ -466,13 +524,11 @@ impl AnnexBAuSplitter {
                     self.buf.get(next_sc_len + 2).copied(),
                 );
                 if next_starts && !self.pending_au.is_empty() {
-                    out.push(self.pending_au.split().freeze());
+                    out.push(self.take_pending_au());
                     self.has_vcl_in_pending = false;
                 }
             }
         }
-
-        out
     }
 
     /// Returns `(starts_new_au, is_vcl)`.
@@ -529,6 +585,7 @@ impl AnnexBAuSplitter {
     /// Flush a completed Access Unit held waiting for the next frame's start code.
     /// Avoids a full 1-frame lookahead stall when an encoder flushes one frame at a time.
     pub fn flush_pending(&mut self) -> Option<Bytes> {
+        use bytes::Buf as _;
         let min_peek = if self.codec == VideoCodecType::KH265 {
             3
         } else {
@@ -536,9 +593,22 @@ impl AnnexBAuSplitter {
         };
         if let Some((first_pos, first_len)) = find_start_code(&self.buf, 0) {
             if first_pos > 0 {
-                let _ = self.buf.split_to(first_pos);
+                self.buf.advance(first_pos);
+                self.scan_offset = 0;
             }
             if self.buf.len() < first_len + min_peek {
+                // A trailing prefix shorter than a slice header is not a frame: hand it out as
+                // soon as a complete access unit is pending, otherwise the last frame of a
+                // short burst is stuck behind a NAL that will never grow.
+                if self.has_vcl_in_pending && !self.pending_au.is_empty() {
+                    self.has_vcl_in_pending = false;
+                    if !self.buf.is_empty() {
+                        self.pending_au.extend_from_slice(&self.buf);
+                        self.buf.clear();
+                        self.scan_offset = 0;
+                    }
+                    return Some(self.take_pending_au());
+                }
                 return None;
             }
             let (starts_new_au, is_vcl) = self.classify_nal(
@@ -548,36 +618,60 @@ impl AnnexBAuSplitter {
             );
             if self.has_vcl_in_pending && starts_new_au && !self.pending_au.is_empty() {
                 self.has_vcl_in_pending = false;
-                return Some(self.pending_au.split().freeze());
+                return Some(self.take_pending_au());
             }
             if self.has_vcl_in_pending || is_vcl {
-                let tail = self.buf.split();
-                if self.pending_au.is_empty() {
-                    self.has_vcl_in_pending = false;
-                    return Some(tail.freeze());
-                }
-                self.pending_au.extend_from_slice(&tail);
                 self.has_vcl_in_pending = false;
-                return Some(self.pending_au.split().freeze());
+                self.scan_offset = 0;
+                if self.pending_au.is_empty() {
+                    let out = Bytes::copy_from_slice(&self.buf);
+                    self.buf.clear();
+                    return Some(out);
+                }
+                self.pending_au.extend_from_slice(&self.buf);
+                self.buf.clear();
+                return Some(self.take_pending_au());
             }
             None
         } else if self.has_vcl_in_pending && !self.pending_au.is_empty() {
             self.has_vcl_in_pending = false;
-            Some(self.pending_au.split().freeze())
+            Some(self.take_pending_au())
         } else {
             None
         }
     }
 }
 
-fn find_start_code(buf: &[u8], from: usize) -> Option<(usize, usize)> {
+pub(crate) fn find_start_code(buf: &[u8], from: usize) -> Option<(usize, usize)> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let len = buf.len();
     let mut i = from;
-    while i + 3 <= buf.len() {
+    while i + 10 <= len {
+        // Little-endian SWAR zero-byte scan: skips 8 non-zero bytes per iteration.
+        let w = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
+        let has_zero = w.wrapping_sub(LO) & !w & HI;
+        if has_zero == 0 {
+            i += 8;
+            continue;
+        }
+        i += (has_zero.trailing_zeros() as usize) >> 3;
+        if i + 3 <= len && buf[i] == 0 && buf[i + 1] == 0 {
+            if buf[i + 2] == 1 {
+                return Some((i, 3));
+            }
+            if i + 4 <= len && buf[i + 2] == 0 && buf[i + 3] == 1 {
+                return Some((i, 4));
+            }
+        }
+        i += if i + 1 < len && buf[i + 1] != 0 { 2 } else { 1 };
+    }
+    while i + 3 <= len {
         if buf[i] == 0 && buf[i + 1] == 0 {
             if buf[i + 2] == 1 {
                 return Some((i, 3));
             }
-            if i + 4 <= buf.len() && buf[i + 2] == 0 && buf[i + 3] == 1 {
+            if i + 4 <= len && buf[i + 2] == 0 && buf[i + 3] == 1 {
                 return Some((i, 4));
             }
         }
@@ -737,12 +831,21 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
 
             let mut stdin = child.stdin.take().unwrap();
             let mut stdout = child.stdout.take().unwrap();
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                unsafe {
+                    libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 1024 * 1024);
+                    libc::fcntl(stdout.as_raw_fd(), libc::F_SETPIPE_SZ, 512 * 1024);
+                }
+            }
             if let Some(stderr) = child.stderr.take() {
                 spawn_stderr_drain(stderr, enc_name);
             }
 
             let mut splitter = VideoFrameSplitter::new(cfg.codec);
-            let mut buf = vec![0u8; 64 * 1024];
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut aus = Vec::with_capacity(8);
             let mut frames_emitted: u64 = 0;
             let mut restart_for_keyframe = false;
             let mut input_closed = false;
@@ -806,11 +909,21 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
                         match res {
                             Ok(0) => break,
                             Ok(n) => {
-                                for au in splitter.push(&buf[..n]) {
+                                splitter.push_into(&buf[..n], &mut aus);
+                                for au in aus.drain(..) {
                                     frames_emitted += 1;
                                     let meta = inflight_meta.pop_front();
                                     if encoded_tx.try_send((au, meta)).is_err() {
                                         debug!("dropped encoded AU due to consumer backpressure");
+                                    }
+                                }
+                                if n < buf.len() {
+                                    while let Some(au) = splitter.flush_pending() {
+                                        frames_emitted += 1;
+                                        let meta = inflight_meta.pop_front();
+                                        if encoded_tx.try_send((au, meta)).is_err() {
+                                            debug!("dropped encoded AU due to consumer backpressure");
+                                        }
                                     }
                                 }
                             }
@@ -1026,5 +1139,70 @@ mod tests {
                 0, 0, 0, 1, 0x41, 0x9A, 0x01, 0x02, // Frame 2 slice
             ]
         );
+    }
+
+    #[test]
+    fn flush_pending_releases_frame_stuck_behind_a_short_prefix() {
+        // A complete access unit followed by a truncated start code: nothing more will ever
+        // arrive for it, so the pending frame must not be held back.
+        let mut s = AnnexBAuSplitter::new(VideoCodecType::KH264);
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21]); // IDR slice
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9A, 0x01, 0x02]); // P slice
+        stream.extend_from_slice(&[0, 0]); // trailing prefix that can never become a NAL
+        let out = s.push(&stream);
+        // The IDR is emitted as soon as the next slice starts a new unit; only the P slice plus
+        // the truncated prefix stay behind.
+        assert_eq!(out.len(), 1, "IDR must be delivered immediately");
+        assert!(s.has_pending());
+
+        let flushed = s.flush_pending().expect("pending frame is released");
+        assert!(
+            flushed.windows(6).any(|w| w == [0, 0, 0, 1, 0x41, 0x9A]),
+            "flushed unit must carry the P slice"
+        );
+        assert!(
+            flushed.ends_with(&[0, 0]),
+            "the unterminated prefix stays attached to no frame"
+        );
+        assert!(!s.has_pending());
+        assert!(s.flush_pending().is_none());
+    }
+
+    #[test]
+    fn fast_start_code_matches_scalar_reference() {
+        fn scalar(buf: &[u8], from: usize) -> Option<(usize, usize)> {
+            let mut i = from;
+            while i + 3 <= buf.len() {
+                if buf[i] == 0 && buf[i + 1] == 0 {
+                    if buf[i + 2] == 1 {
+                        return Some((i, 3));
+                    }
+                    if i + 4 <= buf.len() && buf[i + 2] == 0 && buf[i + 3] == 1 {
+                        return Some((i, 4));
+                    }
+                }
+                i += 1;
+            }
+            None
+        }
+
+        let samples: &[&[u8]] = &[
+            &[],
+            &[0],
+            &[0, 0],
+            &[0, 0, 1],
+            &[0, 0, 0, 1],
+            &[0, 0, 0, 0, 1, 0x65],
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 1, 0xAA],
+            &[0x11, 0, 0x22, 0, 0, 0x33, 0, 0, 0, 1, 0x44, 0, 0, 1],
+            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            &[0x80, 0x81, 0x01, 0xFF, 0x00, 0x00, 0x02, 0x00, 0x00, 0x01],
+        ];
+        for buf in samples {
+            for from in 0..=buf.len() {
+                assert_eq!(find_start_code(buf, from), scalar(buf, from));
+            }
+        }
     }
 }

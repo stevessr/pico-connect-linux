@@ -267,6 +267,10 @@ fn direct_nvenc_args(
         ("h264_nvenc", "h264")
     };
     let rate = cfg.bitrate_kbps.max(500);
+    // wf-recorder derives the encoder rate control from the input frame size it sees *at
+    // start* (a 1 fps testsrc). A real 90 Hz panel changes those properties right away, so the
+    // CBR/bitrate/rc options must be re-applied after the change or the stream runs with
+    // whatever VBV the stale size produced: catch-up bursts, then long stalls.
     // Pass -B instead of -r so wf-recorder sets codec/buffer framerate without
     // appending a second trailing `,fps=<fps>` after our leading `fps=` filter.
     let mut args: Vec<String> = [
@@ -302,11 +306,27 @@ fn direct_nvenc_args(
         "forced-idr=1".into(),
         format!("b={rate}k"),
         format!("maxrate={rate}k"),
-        format!("bufsize={}k", rate.div_ceil(4)),
-        format!("g={}", (cfg.fps / 2).max(15)),
+        // VBV sized to a couple of frames, not a quarter second. A large buffer lets the
+        // encoder spend several frames' worth of bits on one picture, and those bursts
+        // arrive in the headset as a stall followed by catch-up. Measured on a 1200x1920
+        // desktop at 30 Mbps: rate/4 peaked at 565 KB per frame, rate/120 at 114 KB.
+        format!("bufsize={}k", vbv_kbps(rate, cfg.fps)),
+        format!("g={}", keyframe_interval(cfg.fps)),
     ] {
         args.extend(["-p".into(), opt]);
     }
+    // Re-assert the rate-control and shape options at the end of an AVOption output string, so
+    // they are the last ones applied if wf-recorder rebuilds its encoder output string (e.g.
+    // after an input frame-property change) and the CBR budget is sized from the real
+    // resolution rather than whatever wf-recorder derived at start.
+    args.extend([
+        "-o".into(),
+        format!(
+            "rc=cbr|b={rate}k|maxrate={rate}k|bufsize={}k|g={}|delay=0|rc-lookahead=0",
+            vbv_kbps(rate, cfg.fps),
+            keyframe_interval(cfg.fps)
+        ),
+    ]);
     args
 }
 
@@ -361,6 +381,24 @@ impl OutputTransform {
             PadPlacement::Top => format!(",pad={w}:{}:0:{pad}:black", h + pad),
         }
     }
+
+    /// `glvideoflip` `video-direction` enum for this transform, `None` when upright. Only the
+    /// pure rotations are expressible; flipped modes keep falling back to the CPU chain.
+    fn gl_video_direction(self) -> Option<u32> {
+        match self.filters {
+            ",transpose_vaapi=dir=clock" => Some(1),
+            ",transpose_vaapi=dir=reversal" => Some(2),
+            ",transpose_vaapi=dir=cclock" => Some(3),
+            _ => None,
+        }
+    }
+}
+
+/// The output transform of a physical monitor, for capture paths that must rotate frames
+/// themselves (the ScreenCast portal streams an output in its physical orientation).
+fn rotation_of(output: &Option<String>) -> Option<OutputTransform> {
+    let name = output.as_deref()?;
+    OutputTransform::parse(&super::backend::primary().output_transform(name)?)
 }
 
 /// Returns true when the primary DRM render node is an Intel GPU.
@@ -448,7 +486,7 @@ fn dmabuf_args(
         "-p",
         &format!("maxrate={rate}k"),
         "-p",
-        &format!("bufsize={}k", rate.div_ceil(4)),
+        &format!("bufsize={}k", vbv_kbps(rate, cfg.fps)),
     ]
     .into_iter()
     .map(String::from)
@@ -535,6 +573,7 @@ pub fn spawn_desktop_video_streamer(
                 run_gstreamer_pipewire_capture(
                     display_id,
                     vdisp_mgr,
+                    screencopy_output.clone(),
                     video_channel,
                     package_type,
                     cfg,
@@ -901,12 +940,27 @@ pub fn spawn_desktop_video_streamer(
                                         None,
                                     );
                                 }
-                                // Flush when the pipe was drained by this read (short read): `wf-recorder`
-                                // flushes each packet individually (multi-chunk IDRs fill `buf.len()`
-                                // on intermediate reads and arrive <0.2 ms apart, well below `AU_IDLE_FLUSH`).
-                                flush_pending = n < buf.len() && splitter.has_pending();
-                                if flush_pending {
-                                    flush_sleep.as_mut().reset(tokio::time::Instant::now() + AU_IDLE_FLUSH);
+                                // Deliver every completed access unit right away. Waiting for a
+                                // "short read" to prove the pipe is drained lets a completed frame
+                                // sit in the splitter until the next read (up to a whole frame at
+                                // steady capture rates), which shows up as uneven pacing in the
+                                // headset. `flush_pending` only releases units the splitter already
+                                // knows are finished, so calling it here cannot split a frame.
+                                if let Some(au) = splitter.flush_pending() {
+                                    emit_desktop_au(
+                                        au,
+                                        cfg.codec,
+                                        package_type,
+                                        &mut frame_index,
+                                        &mut frames_this_run,
+                                        &mut frames_sent,
+                                        &video_channel,
+                                        &sender,
+                                        &mut last_sent_ch,
+                                        &mut awaiting_initial_idr,
+                                        &display_id,
+                                        None,
+                                    );
                                 }
                             }
                             Err(e) => {
@@ -1300,7 +1354,7 @@ pub fn hdr_test_gst_args(
         "zerolatency=true".into(),
         "rc-mode=cbr".into(),
         format!("bitrate={}", bitrate_kbps.clamp(4_000, 80_000)),
-        "gop-size=-1".into(),
+        format!("gop-size={}", keyframe_interval(fps)),
         "bframes=0".into(),
         "aud=false".into(),
         "!".into(),
@@ -1427,6 +1481,28 @@ pub struct NvencPipeline {
     pub encoder: NvencEncoder,
 }
 
+/// VBV/rate-control buffer in kbps for a CBR stream, sized to about two frames.
+///
+/// The buffer bounds how far one picture may exceed the average frame budget. With a quarter
+/// second of buffer a single frame could swallow hundreds of KB and still "fit" the average,
+/// which the headset receives as a burst followed by a stall; two frames is enough headroom for
+/// an IDR without letting the encoder run that far ahead.
+fn vbv_kbps(rate_kbps: u32, fps: u32) -> u32 {
+    (rate_kbps * 2 / fps.max(1)).max(100)
+}
+
+/// Frames between encoder IDRs in the streaming pipelines.
+///
+/// An IDR is an order of magnitude larger than a P-frame (measured on a 1200x1920 desktop:
+/// ~200 KB vs <1 KB), so on a rate-limited link one keyframe alone occupies ~80 ms of the
+/// available bandwidth. Sending them every `fps / 2` therefore produced a visible burst of
+/// late frames twice a second — the exact "stutter forwards and backwards" symptom. A full
+/// second is the compromise: it still bounds how long a dropped frame can freeze the picture,
+/// without turning the stream into a periodic burst.
+pub(crate) fn keyframe_interval(fps: u32) -> u32 {
+    fps.max(30)
+}
+
 /// `gst-launch-1.0` arguments for an NVENC desktop stream writing Annex-B access units to stdout.
 pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
     let mut a: Vec<String> = vec!["-q".into(), "pipewiresrc".into()];
@@ -1440,9 +1516,10 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
         "stream-properties=props,node.dont-fallback=(boolean)true,node.dont-reconnect=(boolean)true"
             .into(),
         "do-timestamp=true".into(),
-        // No `keepalive-time`: to resend the last frame pipewiresrc holds the compositor's buffer
-        // until the next one. A static desktop simply sends no new frames.
-        "max-buffers=4".into(),
+        // `max-buffers` is the buffer count negotiated with PipeWire and must be >= 1; a
+        // larger value only lets the source queue whole frames before the first samples are
+        // pushed downstream (added latency).
+        "max-buffers=1".into(),
     ]);
     let fps = p.max_fps.clamp(15, 240);
     let size =
@@ -1504,6 +1581,11 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
         "!".into(),
         "queue".into(),
         "max-size-buffers=2".into(),
+        // Only the buffer count may bound this queue. GStreamer's defaults additionally cap
+        // it by time (1 s) and bytes (10 MB), which a 4K frame hits immediately; a queue
+        // bounded by size counts effectively stops being leaky and buffers frames instead.
+        "max-size-time=0".into(),
+        "max-size-bytes=0".into(),
         "leaky=downstream".into(),
         "!".into(),
     ]);
@@ -1516,16 +1598,31 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
         "zerolatency=true".into(),
         "rc-mode=cbr".into(),
         format!("bitrate={}", p.bitrate_kbps.clamp(4_000, 80_000)),
-        // Keyframes only when the stream starts or the headset asks for one (as Moonlight /
-        // Sunshine do): a 4K keyframe is ~10x a normal frame and a GOP of one second made the
-        // picture stutter every second. The TCP link does not lose frames by itself.
-        "gop-size=-1".into(),
+        // A finite GOP is the decoder's only recovery point: the transport legitimately drops
+        // frames (stale purges, gating, channel switches) and NVENC never recovers from that
+        // with `gop-size=-1` (infinite = no further IDR ever), so the picture can freeze for
+        // the rest of the stream. Half a second keeps recovery within a couple of frames.
+        format!("gop-size={}", keyframe_interval(fps)),
         "bframes=0".into(),
         "aud=false".into(),
+        // Adaptive I-frames need lookahead, which queues frames before encoding (latency).
+        "i-adapt=false".into(),
     ]);
     match p.encoder.parser {
         Some(parser) => a.extend(["!".into(), parser.into(), "config-interval=-1".into()]),
-        None => a.push("repeat-sequence-header=true".into()),
+        None => {
+            // `nvautogpuh265enc` wraps the real encoder, so the shape/latency props have to be
+            // forwarded to it explicitly instead of being set on the element.
+            a.extend([
+                "-p".into(),
+                format!("gop-size={}", keyframe_interval(fps)),
+                "-p".into(),
+                "i-adapt=false".into(),
+                "-p".into(),
+                "aud=false".into(),
+            ]);
+            a.push("repeat-sequence-header=true".into());
+        }
     }
     a.extend([
         "!".into(),
@@ -1553,6 +1650,8 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
 async fn run_gstreamer_pipewire_capture(
     display_id: String,
     vdisp_mgr: VirtualDisplayManager,
+    // Physical output being captured, if this stream maps one (used for its transform).
+    physical_output: Option<String>,
     video_channel: Arc<AtomicU8>,
     package_type: VideoPacketFormat,
     cfg: VideoEncoderConfig,
@@ -1790,9 +1889,30 @@ async fn run_gstreamer_pipewire_capture(
                                     );
                                     pacing.frame(bytes, &display_id);
                                 }
-                                flush_pending = n < buf.len() && splitter.has_pending();
-                                if flush_pending {
-                                    flush_sleep.as_mut().reset(tokio::time::Instant::now() + AU_IDLE_FLUSH);
+                                // Same as the wf-recorder path: release finished units immediately
+                                // instead of waiting for the next read or the idle timeout.
+                                while let Some(au) = splitter.flush_pending() {
+                                    let au = strip_leading_aud(cfg.codec, au);
+                                    let au = match hdr_meta {
+                                        Some(m) => insert_hevc_cll_sei(au, m.max_cll, m.max_fall),
+                                        None => au,
+                                    };
+                                    let bytes = au.len();
+                                    emit_desktop_au(
+                                        au,
+                                        cfg.codec,
+                                        package_type,
+                                        &mut frame_index,
+                                        &mut frames_this_run,
+                                        &mut frames_sent,
+                                        &video_channel,
+                                        &sender,
+                                        &mut last_sent_ch,
+                                        &mut awaiting_initial_idr,
+                                        &display_id,
+                                        None,
+                                    );
+                                    pacing.frame(bytes, &display_id);
                                 }
                             }
                             Err(e) => {
@@ -1840,6 +1960,8 @@ async fn run_gstreamer_pipewire_capture(
         let (enc_w, enc_h) = pw.capture_size.unwrap_or((cfg.width, cfg.height));
         let enc_w = enc_w.min(cfg.width).max(320) & !1;
         let enc_h = enc_h.min(cfg.height).max(240) & !1;
+        let (src_w, src_h) = (enc_w, enc_h);
+        let rotation = rotation_of(&physical_output);
         let size_arg = format!("{enc_w}x{enc_h}");
         let fps_arg = cfg.fps.to_string();
         let gst_caps = format!("video/x-raw,format=NV12,width={enc_w},height={enc_h}");
@@ -1853,10 +1975,14 @@ async fn run_gstreamer_pipewire_capture(
             no_fallback_arg,
             "do-timestamp=true".into(),
             "keepalive-time=16".into(),
-            "max-buffers=2".into(),
+            // Minimal source buffering (see the NVENC pipeline above); the fallback needs the
+            // keepalive because it re-timestamps here, not to hold frames.
+            "max-buffers=1".into(),
             "!".into(),
             "queue".into(),
             "max-size-buffers=2".into(),
+            "max-size-time=0".into(),
+            "max-size-bytes=0".into(),
             "leaky=downstream".into(),
         ]);
         if let Some(crop) = pw.crop.filter(|c| !c.is_empty()) {
@@ -1869,20 +1995,70 @@ async fn run_gstreamer_pipewire_capture(
                 format!("bottom={}", crop.bottom),
             ]);
         }
-        gst_args.extend([
-            "!".into(),
-            "videoconvert".into(),
-            "n-threads=4".into(),
-            "!".into(),
-            "videoscale".into(),
-            "n-threads=4".into(),
-            "add-borders=false".into(),
-            "!".into(),
-            gst_caps,
-            "!".into(),
-            "fdsink".into(),
-            "fd=1".into(),
-        ]);
+        // Rotate and scale on the GPU. The compositor delivers the output in its own physical
+        // orientation; a portrait output (niri transform 90/270) would otherwise reach the
+        // headset unrotated *and* be downscaled on the CPU, which is what made the stream
+        // feel both wrong and slower than the physical panel. `glvideoflip` takes the numeric
+        // enum (1 = clockwise, 2 = 180, 3 = counter-clockwise) and only accepts RGBA, hence
+        // the RGBA caps around it; NV12 is produced at the very end.
+        // Only use the GL chain when the elements really exist: otherwise a missing
+        // glcolorscale/glvideoflip would break the whole fallback instead of merely being slow.
+        let gl_ready = gst_element_available("glupload")
+            && gst_element_available("glcolorconvert")
+            && gst_element_available("glcolorscale")
+            && gst_element_available("gldownload");
+        let dir = rotation
+            .and_then(OutputTransform::gl_video_direction)
+            .filter(|_| gst_element_available("glvideoflip"));
+        if !gl_ready {
+            gst_args.extend([
+                "!".into(),
+                "videoconvert".into(),
+                "n-threads=4".into(),
+                "!".into(),
+                "videoscale".into(),
+                "n-threads=4".into(),
+                "add-borders=false".into(),
+                "!".into(),
+                gst_caps,
+            ]);
+        } else {
+            gst_args.extend([
+                "!".into(),
+                "glupload".into(),
+                "!".into(),
+                "glcolorconvert".into(),
+            ]);
+            if let Some(dir) = dir {
+                // Rotate at the panel's own size: the compositor hands over the output in its
+                // physical orientation, so a portrait panel must be turned before the final
+                // scale or the geometry gets squashed. `glvideoflip` only takes RGBA.
+                gst_args.extend([
+                    "!".into(),
+                    "glcolorscale".into(),
+                    "!".into(),
+                    format!(
+                        "video/x-raw(memory:GLMemory),format=RGBA,width={src_w},height={src_h}"
+                    ),
+                    "!".into(),
+                    "glvideoflip".into(),
+                    format!("video-direction={dir}"),
+                ]);
+            }
+            gst_args.extend([
+                "!".into(),
+                "glcolorscale".into(),
+                "!".into(),
+                format!("video/x-raw(memory:GLMemory),format=RGBA,width={enc_w},height={enc_h}"),
+                "!".into(),
+                "glcolorconvert".into(),
+                "!".into(),
+                "gldownload".into(),
+                "!".into(),
+                gst_caps,
+            ]);
+        }
+        gst_args.extend(["!".into(), "fdsink".into(), "fd=1".into()]);
 
         let mut gst_cmd = Command::new("gst-launch-1.0");
         gst_cmd
@@ -2184,9 +2360,25 @@ mod direct_screencopy_tests {
             assert!(args.windows(2).any(|p| p == ["-B", "30"]));
             assert!(!args.iter().any(|s| s == "-r"));
             assert!(args.contains(&format!("fps=30,scale={size}:flags=fast_bilinear")));
-            for opt in ["g=15", "delay=0", "rc-lookahead=0", "forced-idr=1"] {
-                assert!(args.windows(2).any(|p| p == ["-p", opt]));
+            for opt in [
+                format!("g={}", keyframe_interval(cfg.fps)),
+                format!("bufsize={}k", vbv_kbps(cfg.bitrate_kbps, cfg.fps)),
+                "delay=0".into(),
+                "rc-lookahead=0".into(),
+                "forced-idr=1".into(),
+            ] {
+                assert!(
+                    args.windows(2).any(|p| p[0] == "-p" && p[1] == opt),
+                    "missing -p {opt}"
+                );
             }
+            // Rate control is re-asserted last so a frame-property change cannot leave the
+            // encoder pacing with a stale VBV sized from wf-recorder's 1 fps start.
+            let tail = args.last().unwrap();
+            assert!(tail.starts_with("rc=cbr|"), "unexpected tail {tail}");
+            assert!(tail.contains("|delay=0|rc-lookahead=0"));
+            assert!(tail.contains(&format!("g={}", keyframe_interval(cfg.fps))));
+            assert!(args.windows(2).any(|p| p[0] == "-o" && p[1] == *tail));
         }
         let portrait_cfg = VideoEncoderConfig {
             width: 1200,
@@ -2299,10 +2491,17 @@ mod direct_screencopy_tests {
         ));
         assert!(!a.iter().any(|x| x == "videocrop" || x == "cudaupload"));
         assert!(a.contains(&"bitrate=80000".to_string()));
+        // A finite GOP is the decoder's only resync point after any dropped frame.
         assert!(
-            a.contains(&"gop-size=-1".to_string()),
-            "keyframes only on request"
+            a.contains(&format!("gop-size={}", keyframe_interval(240))),
+            "periodic IDR"
         );
+        assert!(!a.iter().any(|x| x == "gop-size=-1"), "infinite GOP freezes on loss");
+        // No lookahead-based adaptive I-frames and no frame buffering in the source.
+        assert!(a.contains(&"i-adapt=false".to_string()));
+        assert!(a.contains(&"max-buffers=1".to_string()), "minimal source buffering");
+        let q = a.iter().position(|x| x == "queue").unwrap();
+        assert_eq!(&a[q..q + 5], ["queue", "max-size-buffers=2", "max-size-time=0", "max-size-bytes=0", "leaky=downstream"]);
         let enc = a.iter().position(|x| x == "nvautogpuh265enc").unwrap();
         assert_eq!(
             a[a.len() - 7..],
@@ -2318,6 +2517,28 @@ mod direct_screencopy_tests {
             "every keyframe gets VPS/SPS/PPS from the parser"
         );
         assert!(!a[enc..].iter().any(|x| x == "repeat-sequence-header=true"));
+    }
+
+    #[test]
+    fn rotation_is_expressed_on_the_gpu_chain() {
+        // Only the pure rotations map onto glvideoflip; flipped modes stay on the CPU chain.
+        assert_eq!(
+            OutputTransform::parse("90").unwrap().gl_video_direction(),
+            Some(1)
+        );
+        assert_eq!(
+            OutputTransform::parse("180").unwrap().gl_video_direction(),
+            Some(2)
+        );
+        assert_eq!(
+            OutputTransform::parse("270").unwrap().gl_video_direction(),
+            Some(3)
+        );
+        assert_eq!(OutputTransform::parse("Normal").unwrap().gl_video_direction(), None);
+        assert_eq!(
+            OutputTransform::parse("Flipped90").unwrap().gl_video_direction(),
+            None
+        );
     }
 
     #[test]

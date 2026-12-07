@@ -41,10 +41,12 @@ speakers / microphone.
   back to niri.
 - The pointer uses niri's virtual pointer, so clicks land exactly on the selected output, even with mixed scales
   and rotated screens.
-- Single-contact native touch input is enabled by default on niri instead of mouse clicks/drags
-  (targeting `--touch-output <OUTPUT>` / `PICO_TOUCH_OUTPUT=<OUTPUT>`, or the primary display by default;
-  use `--no-touch` to switch back to mouse pointer mode). Map `PICO Connect Touchscreen` to the same output
-  in niri's `input.touch.map-to-output`.
+- The mouse pointer is the default input mode, also on niri. Native single-contact touch input is
+  opt-in: pass `--touch` (primary display) or `--touch-output <OUTPUT>` to switch that output to native
+  touch instead of mouse clicks/drags. `PICO_TOUCH_OUTPUT=<OUTPUT>` only picks the target output of an
+  already enabled touch mode; it no longer turns touch on by itself, and `--no-touch` forces mouse
+  pointer mode regardless of the variable. Map `PICO Connect Touchscreen` to the same output in niri's
+  `input.touch.map-to-output`.
 - Use `--back-button-key <KEY>` to map the controller Back button (`XRShellInputButtonEvent` `button_id = 10001`)
   in desktop mode (defaults to `esc`; accepts key names like `esc`, `backspace`, `back`, `enter`, `f1`-`f12`,
   numeric Linux evdev keycodes `1..=248`, or `none` to disable).

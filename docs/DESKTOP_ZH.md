@@ -38,8 +38,9 @@
 
 - 显示器、位置与缩放直接从 niri 读取；头显端调整的布局会同步至 niri。
 - 指针使用 niri 虚拟指针，在混合缩放与旋转屏幕下仍可准确定位到目标显示器。
-- niri 下默认启用原生单指触摸输入替代鼠标点击与拖动（可通过 `--touch-output <OUTPUT>` 或
-  `PICO_TOUCH_OUTPUT=<OUTPUT>` 指定目标输出，未指定时默认为主显示器；`--no-touch` 可改回鼠标指针模式）。
+- 默认使用鼠标指针模式（niri 下同样如此）。原生单指触摸输入需要主动开启：使用 `--touch`（主显示器）
+  或 `--touch-output <OUTPUT>` 将该输出改为原生触摸，替代鼠标点击与拖动。`PICO_TOUCH_OUTPUT=<OUTPUT>`
+  仅为已开启的触摸模式指定目标输出，不再自动开启触摸；`--no-touch` 会强制回到鼠标指针模式并忽略该变量。
   请在 niri 中将 `PICO Connect Touchscreen` 通过 `input.touch.map-to-output` 映射到同一输出。
 - 可通过 `--back-button-key <KEY>` 配置桌面模式下手柄返回键（`XRShellInputButtonEvent` 的 `button_id = 10001`）
   映射的按键，默认映射到 `esc`（支持 `esc`、`backspace`、`back`、`enter`、`f1`-`f12` 等键名、`1..=248` 的 Linux evdev 键码，或 `none` 禁用）。

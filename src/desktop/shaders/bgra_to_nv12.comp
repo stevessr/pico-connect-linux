@@ -1,0 +1,114 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D srcTex;
+layout(std430, binding = 1) writeonly buffer DstBuf {
+    uint dst[];
+};
+
+layout(push_constant) uniform Params {
+    uint dst_w;      // active (unpadded) width
+    uint dst_h;      // height (even)
+    uint padded_w;   // dst_w + pad_right
+    uint y_stride;   // bytes per row (multiple of 4)
+    uint transform;  // 0..7 matching wl_output_transform
+    uint y_invert;   // 0 or 1
+    uint swap_rb;    // 0 for B8G8R8A8_UNORM (XR24/AR24), 1 if R/B swapped
+} p;
+
+vec2 map_uv(float x, float y) {
+    float u = (x + 0.5) / float(p.dst_w);
+    float v = (y + 0.5) / float(p.dst_h);
+    vec2 suv;
+    uint tf = p.transform & 7u;
+    if (tf == 0u) {
+        suv = vec2(u, v);
+    } else if (tf == 1u) {
+        // 90 deg CCW output transform -> rotate source 90 deg CW
+        suv = vec2(v, 1.0 - u);
+    } else if (tf == 2u) {
+        // 180 deg
+        suv = vec2(1.0 - u, 1.0 - v);
+    } else if (tf == 3u) {
+        // 270 deg CCW output transform -> rotate source 90 deg CCW
+        suv = vec2(1.0 - v, u);
+    } else if (tf == 4u) {
+        // Flipped (horizontal)
+        suv = vec2(1.0 - u, v);
+    } else if (tf == 5u) {
+        // Flipped 90
+        suv = vec2(v, u);
+    } else if (tf == 6u) {
+        // Flipped 180 (vertical)
+        suv = vec2(u, 1.0 - v);
+    } else {
+        // Flipped 270
+        suv = vec2(1.0 - v, 1.0 - u);
+    }
+    if (p.y_invert != 0u) {
+        suv.y = 1.0 - suv.y;
+    }
+    return suv;
+}
+
+vec3 sample_rgb(uint x, uint y) {
+    if (x >= p.dst_w || y >= p.dst_h) {
+        return vec3(0.0);
+    }
+    vec4 c = textureLod(srcTex, map_uv(float(x), float(y)), 0.0);
+    return (p.swap_rb != 0u) ? c.bgr : c.rgb;
+}
+
+uint luma_byte(vec3 rgb) {
+    // BT.709 full range [0, 255]
+    float y = (0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b) * 255.0;
+    return uint(clamp(round(y), 0.0, 255.0));
+}
+
+uint uv_bytes(vec3 rgb) {
+    // BT.709 full range Cb, Cr [0, 255]
+    float cb = 128.0 + (-0.114572 * rgb.r - 0.385428 * rgb.g + 0.500000 * rgb.b) * 255.0;
+    float cr = 128.0 + ( 0.500000 * rgb.r - 0.454153 * rgb.g - 0.045847 * rgb.b) * 255.0;
+    uint u8 = uint(clamp(round(cb), 0.0, 255.0));
+    uint v8 = uint(clamp(round(cr), 0.0, 255.0));
+    return u8 | (v8 << 8);
+}
+
+void main() {
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    uint x0 = gx * 4u;
+    uint y0 = gy * 2u;
+    if (x0 >= p.padded_w || y0 >= p.dst_h) {
+        return;
+    }
+
+    vec3 r00 = sample_rgb(x0 + 0u, y0);
+    vec3 r01 = sample_rgb(x0 + 1u, y0);
+    vec3 r02 = sample_rgb(x0 + 2u, y0);
+    vec3 r03 = sample_rgb(x0 + 3u, y0);
+
+    vec3 r10 = sample_rgb(x0 + 0u, y0 + 1u);
+    vec3 r11 = sample_rgb(x0 + 1u, y0 + 1u);
+    vec3 r12 = sample_rgb(x0 + 2u, y0 + 1u);
+    vec3 r13 = sample_rgb(x0 + 3u, y0 + 1u);
+
+    uint w_stride = p.y_stride >> 2;
+    uint y_word0 = luma_byte(r00)
+                 | (luma_byte(r01) << 8)
+                 | (luma_byte(r02) << 16)
+                 | (luma_byte(r03) << 24);
+    uint y_word1 = luma_byte(r10)
+                 | (luma_byte(r11) << 8)
+                 | (luma_byte(r12) << 16)
+                 | (luma_byte(r13) << 24);
+
+    dst[y0 * w_stride + gx] = y_word0;
+    dst[(y0 + 1u) * w_stride + gx] = y_word1;
+
+    uint uv0 = uv_bytes((r00 + r01 + r10 + r11) * 0.25);
+    uint uv1 = uv_bytes((r02 + r03 + r12 + r13) * 0.25);
+    uint uv_base = p.dst_h * w_stride;
+    dst[uv_base + gy * w_stride + gx] = uv0 | (uv1 << 16);
+}
