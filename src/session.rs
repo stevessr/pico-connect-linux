@@ -132,8 +132,14 @@ pub struct ServerConfig {
     pub vr_resolution_preset: String,
     /// Enable 10-bit HEVC encoding (`VideoBitDepth::K10Bit`, only active when codec is H.265).
     pub bit_depth_10: bool,
+    /// Desktop touch input mode: headset presses become touches (KDE), hover does not move
+    /// the mouse.
+    pub desktop_touch: bool,
     /// Enable SSW / ASW half-frame-rate interpolation on headset (`game.asw` + `half_frame_rate_flag`).
     pub asw_enabled: bool,
+    /// Wi-Fi VR streaming: the ET-AADT sharp region follows the eye-tracking gaze (else it stays
+    /// in the centre).
+    pub stream_live_gaze: bool,
     /// Enable headset-side Super Resolution (`game.superResolution` + `lab.superResolution`).
     pub super_resolution: bool,
     /// VR sharpening intensity `0..=100` (official default: 75).
@@ -305,7 +311,9 @@ impl Default for ServerConfig {
             vr_bitrate_kbps: 200_000,
             vr_resolution_preset: "uhdplus".to_string(),
             bit_depth_10: false,
+            desktop_touch: false,
             asw_enabled: false,
+            stream_live_gaze: true,
             super_resolution: false,
             sharpen_rate: 20,
             desktop_sharpen_rate: 0,
@@ -839,6 +847,7 @@ impl PeerSession {
         });
         input.set_back_button_key(cfg.back_button_key);
         input.set_layout(&initial_displays);
+        input.set_touch_mode(cfg.desktop_touch);
         let (vdisp_done_tx, vdisp_done_rx) = mpsc::unbounded_channel();
         Self {
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
@@ -1068,9 +1077,11 @@ impl PeerSession {
                 .as_ref()
                 .map(|d| (d.device_name.clone(), d.device_os_type.clone()))
                 .unwrap_or_else(|| ("PICO HMD".to_string(), "Android".to_string()));
+            let hmd_model = crate::headset::HeadsetModel::from_device_name(&hmd_name);
             guard.connected_peer = Some(ConnectedPeerInfo {
                 session_id: self.session_id,
                 hmd_name,
+                hmd_model,
                 hmd_os,
                 peer_addr: self.sender.peer_addr().to_string(),
                 is_usb: self.sender.is_usb(),
@@ -1109,6 +1120,13 @@ impl PeerSession {
             }
         }
         Err(anyhow::anyhow!("no free dynamic channels available"))
+    }
+
+    /// Tell the VR hub the headset model (controller pose offsets follow it).
+    fn sync_controller_model(&self) {
+        if let Some(d) = &self.hmd_device_info {
+            self.vr_hub.set_hmd_device_name(&d.device_name);
+        }
     }
 
     fn connection_type(&self) -> ConnectionType {
@@ -1166,6 +1184,7 @@ impl PeerSession {
         let mut clocksync_tick =
             tokio::time::interval_at(now + Duration::from_secs(3), Duration::from_secs(3));
         let mut joystick_scroll_tick = tokio::time::interval(Duration::from_millis(16));
+        let mut shared_monitors = self.vdisp_mgr.subscribe_shared();
         joystick_scroll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut cursor_style_tick = tokio::time::interval(Duration::from_millis(66));
         cursor_style_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1410,12 +1429,25 @@ impl PeerSession {
                         }
                     }
                 }
+                Ok(()) = shared_monitors.changed() => {
+                    // The user (re)chose the monitors to share: update the headset's list.
+                    if self.peer_connected && !self.displays.is_empty() {
+                        let ev = UpdateDisplayLayoutEvent {
+                            display_info: self.displays_for_hmd(&self.displays),
+                        };
+                        info!(shared = ?self.vdisp_mgr.shared_physical(), "shared monitors changed: updating the headset's display list");
+                        if let Err(e) = self.send_switch_notify(event_types::UPDATE_DISPLAY_LAYOUT, &ev).await {
+                            warn!("UpdateDisplayLayoutEvent: {e}");
+                        }
+                    }
+                }
                 _ = joystick_scroll_tick.tick(),
-                    if self.input.joystick_scroll_active()
+                    if (self.input.joystick_scroll_active() || self.input.click_release_pending())
                         && self.active_vr.is_none()
                         && !self.active_desktop.is_empty()
                         && !self.pch_requested_by_pc =>
                 {
+                    self.input.tick_click_release();
                     self.input.tick_joystick_scroll();
                 }
                 _ = cursor_style_tick.tick(),
@@ -2009,6 +2041,10 @@ impl PeerSession {
                     crate::i18n::tr("pushed display layout + PCHWindowMapEvent", "已推送显示器布局与 PCHWindowMapEvent")
                 );
             }
+            TrackingControlCmd::SetTouchInput(enable) => {
+                self.cfg.desktop_touch = enable;
+                self.input.set_touch_mode(enable);
+            }
             TrackingControlCmd::SetSyncLayoutToOs(enable) => {
                 self.cfg.sync_layout_to_os = enable;
                 info!(enable, "{}", crate::i18n::tr("updated sync_layout_to_os", "已更新 sync_layout_to_os 设置"));
@@ -2549,6 +2585,7 @@ impl PeerSession {
                             return Ok(());
                         }
                         self.hmd_device_info = c.device_info;
+                        self.sync_controller_model();
                         if !c.connection_id.is_empty() {
                             self.connection_id = c.connection_id.clone();
                         }
@@ -2584,6 +2621,7 @@ impl PeerSession {
                             device_os_type: c.device_os_type,
                             device_version: c.service_version,
                         });
+                        self.sync_controller_model();
                         self.peer_connected = true;
                         self.apply_headset_render_resolution();
                         let resp = CompatibleConnectPeerServiceResp {
@@ -2735,6 +2773,7 @@ impl PeerSession {
                         crate::i18n::tr("ConnectPeerServiceResp accepted (standby discovery link ready)", "ConnectPeerServiceResp 已接受（待命发现链路就绪）")
                     );
                     self.hmd_device_info = c.device_info;
+                    self.sync_controller_model();
                     self.peer_connected = true;
                     push_runtime_log(
                         &self.status,
@@ -2878,6 +2917,7 @@ impl PeerSession {
                 );
                 if req.device_info.is_some() {
                     self.hmd_device_info = req.device_info;
+                    self.sync_controller_model();
                 }
                 push_runtime_log(
                     &self.status,
@@ -2916,6 +2956,7 @@ impl PeerSession {
                 );
                 if req.hmd_device_info.is_some() {
                     self.hmd_device_info = req.hmd_device_info;
+                    self.sync_controller_model();
                 }
                 if !self.hmd_supports_eye_tracking() {
                     self.cfg.enable_eye_tracking = false;
@@ -3477,6 +3518,10 @@ impl PeerSession {
                         .send_switch_notify(event_types::UPDATE_STEAMVR_STATE, &ev)
                         .await;
                 } else {
+                    if let Some(msg) = crate::vr::steamvr_install::refresh_installed_driver_logged()
+                    {
+                        push_runtime_log(&self.status, msg);
+                    }
                     // Ensure driver readiness, restart any stale vrserver running without
                     // driver_pico_linux.so, and launch SteamVR in the background; when it
                     // connects to `vr-bridge.sock`, `SteamVrDriverStateChanged(true)` pushes
@@ -5659,8 +5704,22 @@ impl PeerSession {
     /// Displays as reported to the headset: the refresh rate is capped at the desktop frame rate
     /// set in the GUI, so the headset asks for exactly that many frames per second and the
     /// capture, the encoder and the headset run at one rate.
+    /// The display list for the headset: monitors not shared in the ScreenCast dialog are
+    /// left out (they could only show a placeholder), and refresh rates are capped.
     fn displays_for_hmd(&self, displays: &[DisplayInfo]) -> Vec<DisplayInfo> {
-        cap_refresh_rates(displays, self.cfg.desktop_fps)
+        let shared = self.vdisp_mgr.shared_physical();
+        let visible: Vec<DisplayInfo> = displays
+            .iter()
+            .filter(|d| {
+                d.display_type
+                    != crate::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePhysical as i32
+                    || shared
+                        .as_ref()
+                        .is_none_or(|ids| ids.contains(&d.display_id))
+            })
+            .cloned()
+            .collect();
+        cap_refresh_rates(&visible, self.cfg.desktop_fps)
     }
 
     fn stop_audio_streams(&mut self) {
