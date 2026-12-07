@@ -38,10 +38,22 @@
 
 - 显示器、位置与缩放直接从 niri 读取；头显端调整的布局会同步至 niri。
 - 指针使用 niri 虚拟指针，在混合缩放与旋转屏幕下仍可准确定位到目标显示器。
-- 可通过 `--touch`（或 `--touch-output <OUTPUT>` / `PICO_TOUCH_OUTPUT=<OUTPUT>`）在 niri 下启用原生单指触摸输入
-  替代鼠标点击与拖动（未指定输出时默认为主显示器；`--no-touch` 可强制改回鼠标模式）。请在 niri 中将
-  `PICO Connect Touchscreen` 通过 `input.touch.map-to-output` 映射到同一输出。
+- niri 下默认启用原生单指触摸输入替代鼠标点击与拖动（可通过 `--touch-output <OUTPUT>` 或
+  `PICO_TOUCH_OUTPUT=<OUTPUT>` 指定目标输出，未指定时默认为主显示器；`--no-touch` 可改回鼠标指针模式）。
+  请在 niri 中将 `PICO Connect Touchscreen` 通过 `input.touch.map-to-output` 映射到同一输出。
 - 可通过 `--back-button-key <KEY>` 配置桌面模式下手柄返回键（`XRShellInputButtonEvent` 的 `button_id = 10001`）
   映射的按键，默认映射到 `esc`（支持 `esc`、`backspace`、`back`、`enter`、`f1`-`f12` 等键名、`1..=248` 的 Linux evdev 键码，或 `none` 禁用）。
 - `Auto` 采集模式下使用 `wf-recorder` 采集 niri 显示器（优先硬件编码），失败时回退至 PipeWire。
   若 `/tmp` 不是 tmpfs，请安装 `bubblewrap`，避免录制缓冲区阻塞合成器。
+
+### 多点触摸限制（头显端协议与系统注入层）
+
+尽管 `ps_rpc.pico_connect` 中定义了 `MultiMotionEvent` 与 `MultipleTouchEvent`，但对 PICO 互联 APK
+（`DesktopGLSurfaceView`）与系统服务 `XRShell`（`EventDispatcher`）的逆向分析表明，目前无法可靠实现双手同时触发的原生多点触摸：
+
+- **APK 仅发送单点事件**：`DesktopGLSurfaceView` 仅将 `MotionEvent` 封装为单点的 `PssMotionEvent`
+  （即 `ps_rpc.pico_connect.MotionEvent`）发送，未使用 `MultiMotionEvent` 或 `MultipleTouchEvent`。
+- **`device_id` 可区分左右手，但 `XRShell` 窗口状态未隔离**：`MotionEvent.device_id` 虽能区分输入源
+  （`100000` 头显、`100001` 左手柄、`100002` 右手柄、`100003` 左裸手、`100004` 右裸手），但
+  `XRShell` 的 `EventDispatcher` 在向窗口注入时固定使用 `pointerCount = 1`，且 `EventWindow` 仅维护
+  单个窗口级状态（`mLastAction`、`mDownTime`、`mDownX`/`mDownY`），未按 `deviceId` 隔离；双手同时按在同一桌面窗口上时，状态会在 `XRShell` 注入层互相覆盖。

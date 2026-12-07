@@ -216,11 +216,11 @@ struct Args {
     #[arg(long)]
     no_edge_capture: bool,
 
-    /// Enable native single-contact touch input on niri instead of mouse pointer
+    /// Enable native single-contact touch input on niri instead of mouse pointer (default on niri)
     #[arg(long, conflicts_with = "no_touch")]
     touch: bool,
 
-    /// Disable native touch input on niri and use mouse pointer (overrides PICO_TOUCH_OUTPUT)
+    /// Disable native touch input on niri and use mouse pointer (overrides default and PICO_TOUCH_OUTPUT)
     #[arg(long, conflicts_with = "touch")]
     no_touch: bool,
 
@@ -449,8 +449,8 @@ const ZH_CN_ARG_HELP: &[(&str, &str)] = &[
     ("performance_panel", "显示头显性能统计浮窗"),
     ("no_pch", "禁用 PC 到头显的反向键鼠共享（PCH）"),
     ("no_edge_capture", "不启用 Wayland 屏幕边缘穿越（鼠标移出桌面边缘进入头显）"),
-    ("touch", "在 niri 下启用原生单指触摸输入替代鼠标指针"),
-    ("no_touch", "在 niri 下禁用原生触摸输入并改用鼠标指针（覆盖 PICO_TOUCH_OUTPUT）"),
+    ("touch", "在 niri 下启用原生单指触摸输入替代鼠标指针（niri 下默认启用）"),
+    ("no_touch", "在 niri 下禁用原生触摸输入并改用鼠标指针（覆盖默认行为及 PICO_TOUCH_OUTPUT）"),
     ("touch_output", "指定 niri 下原生触摸输入的目标显示器输出名称（自动启用 --touch，例如 eDP-1、DP-1；默认为主显示器）"),
     ("back_button_key", "桌面模式下手柄返回键映射的按键（如 esc、backspace、back、enter、none 或 evdev 键码 1..=248，默认为 esc）"),
     ("vr_source", "VR 画面源（auto = SteamVR 直连模式 / Vulkan 共享内存，失败时回退至 6DoF 测试场景）"),

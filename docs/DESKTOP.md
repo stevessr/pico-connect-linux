@@ -41,11 +41,27 @@ speakers / microphone.
   back to niri.
 - The pointer uses niri's virtual pointer, so clicks land exactly on the selected output, even with mixed scales
   and rotated screens.
-- Use `--touch` (or `--touch-output <OUTPUT>` / `PICO_TOUCH_OUTPUT=<OUTPUT>`) to pass single-contact native touch
-  instead of mouse clicks/drags on niri (defaults to the primary display if no output is specified; use `--no-touch`
-  to force mouse mode). Map `PICO Connect Touchscreen` to the same output in niri's `input.touch.map-to-output`.
+- Single-contact native touch input is enabled by default on niri instead of mouse clicks/drags
+  (targeting `--touch-output <OUTPUT>` / `PICO_TOUCH_OUTPUT=<OUTPUT>`, or the primary display by default;
+  use `--no-touch` to switch back to mouse pointer mode). Map `PICO Connect Touchscreen` to the same output
+  in niri's `input.touch.map-to-output`.
 - Use `--back-button-key <KEY>` to map the controller Back button (`XRShellInputButtonEvent` `button_id = 10001`)
   in desktop mode (defaults to `esc`; accepts key names like `esc`, `backspace`, `back`, `enter`, `f1`-`f12`,
   numeric Linux evdev keycodes `1..=248`, or `none` to disable).
 - In `Auto` capture mode niri outputs are captured with `wf-recorder` (GPU encoding where possible), falling back
   to PipeWire. If `/tmp` is not a tmpfs, install `bubblewrap` so the recorder's buffers don't stall the compositor.
+
+### Multi-touch limitation (headset protocol)
+
+Although `ps_rpc.pico_connect` defines `MultiMotionEvent` and `MultipleTouchEvent`, reverse-engineering the
+PICO Connect Android APK (`DesktopGLSurfaceView`) and `XRShell` (`EventDispatcher`) shows that multi-touch
+is not currently usable for two-handed desktop input:
+
+- **Single-pointer view path**: `DesktopGLSurfaceView` only forwards single-pointer `PssMotionEvent`
+  (`ps_rpc.pico_connect.MotionEvent`) messages and does not emit `MultiMotionEvent` or `MultipleTouchEvent`.
+- **Per-hand `device_id` exists, but `XRShell` merges window state**: `MotionEvent.device_id` distinguishes
+  input sources (`100000` HMD, `100001` left controller, `100002` right controller, `100003` left bare hand,
+  `100004` right bare hand). However, `XRShell`'s `EventDispatcher` always builds Android `MotionEvent`s
+  with `pointerCount = 1` and tracks a single window-level `EventWindow` state (`mLastAction`, `mDownTime`,
+  `mDownX`/`mDownY`) rather than per-`deviceId` state, so simultaneous two-handed presses on the same
+  desktop window overwrite each other's action state before reaching PICO Connect.
