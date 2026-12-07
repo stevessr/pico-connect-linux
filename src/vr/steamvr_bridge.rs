@@ -331,6 +331,12 @@ pub fn spawn_steamvr_driver_bridge(
                                     }
                                     {
                                         let snap = hub_c.snapshot();
+                                        // The official driver's controller origin (render models and bindings expect it).
+                                        let model = hub_c.controller_model();
+                                        let (mut left_pos, mut left_rot) = (snap.left_controller_pose.position, snap.left_controller_pose.orientation);
+                                        let (mut right_pos, mut right_rot) = (snap.right_controller_pose.position, snap.right_controller_pose.orientation);
+                                        crate::vr::controller_offset::apply(&model.offset(true), &mut left_pos, &mut left_rot);
+                                        crate::vr::controller_offset::apply(&model.offset(false), &mut right_pos, &mut right_rot);
                                         let pkt = BridgeTrackingPacket {
                                             magic: BRIDGE_MAGIC,
                                             version: BRIDGE_VERSION,
@@ -365,8 +371,8 @@ pub fn spawn_steamvr_driver_bridge(
                                                 snap.right_fov.down,
                                             ],
                                             left_active: u32::from(snap.left_controller_pose.active),
-                                            left_pos: snap.left_controller_pose.position,
-                                            left_rot: snap.left_controller_pose.orientation,
+                                            left_pos,
+                                            left_rot,
                                             left_lin_vel: snap.left_controller_pose.linear_velocity,
                                             left_ang_vel: snap.left_controller_pose.angular_velocity,
                                             left_buttons: snap.left_controller.state_bitmask,
@@ -375,8 +381,8 @@ pub fn spawn_steamvr_driver_bridge(
                                             left_trigger: snap.left_controller.trigger,
                                             left_grip: snap.left_controller.grip,
                                             right_active: u32::from(snap.right_controller_pose.active),
-                                            right_pos: snap.right_controller_pose.position,
-                                            right_rot: snap.right_controller_pose.orientation,
+                                            right_pos,
+                                            right_rot,
                                             right_lin_vel: snap.right_controller_pose.linear_velocity,
                                             right_ang_vel: snap.right_controller_pose.angular_velocity,
                                             right_buttons: snap.right_controller.state_bitmask,

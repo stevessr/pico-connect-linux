@@ -1,5 +1,6 @@
 pub mod desktop;
 pub mod discovery;
+pub mod headset;
 pub mod media;
 pub mod proto;
 pub mod rpc;

@@ -106,6 +106,22 @@ impl Default for HandGestures {
     }
 }
 
+/// The headset model name the SteamVR driver reports (`Prop_ModelNumber_String`).
+pub fn headset_model_path() -> PathBuf {
+    pico_data_dir().join("headset-model.txt")
+}
+
+pub fn write_headset_model(name: &str) -> Result<()> {
+    let path = headset_model_path();
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("txt.tmp");
+    fs::write(&tmp, format!("{name}\n"))?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
 pub fn hand_gestures_path() -> PathBuf {
     pico_data_dir().join("hand-gestures.txt")
 }
@@ -481,6 +497,74 @@ pub fn ensure_driver_input_profiles() -> Result<()> {
         input_dir.join("pico_hand_remapping.json"),
         PICO_HAND_REMAPPING_JSON,
     )?;
+    if let Err(e) = ensure_controller_render_models() {
+        warn!("controller render models not set up (using the Steam Link ones): {e:#}");
+    }
+    Ok(())
+}
+
+/// The official PICO driver's `tip` (aim) component for its PICO 4S / 4 Ultra controller
+/// models (`pico_4s_{left,right}controller.json`): origin and `rotate_xyz` in degrees. The Steam
+/// Link models share the official geometry but aim ~12 degrees off in yaw.
+const OFFICIAL_CONTROLLER_TIP: [(&str, [f64; 3], [f64; 3]); 2] = [
+    ("left", [0.0, -0.022, 0.02], [-30.082, 3.8, 0.0]),
+    ("right", [0.0, -0.025, 0.02], [-29.282, -4.0, 0.0]),
+];
+
+/// SteamVR's install directory (from `openvrpaths.vrpath`, else Steam's default library).
+fn steamvr_runtime_dir() -> PathBuf {
+    fs::read_to_string(openvr_paths_file())
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| {
+            v.get("runtime")?
+                .as_array()?
+                .iter()
+                .filter_map(|p| p.as_str().map(PathBuf::from))
+                .find(|p| p.exists())
+        })
+        .unwrap_or_else(|| home_dir().join(".local/share/Steam/steamapps/common/SteamVR"))
+}
+
+/// `pico_linux_controller_{left,right}`: the Steam Link PICO 4 Ultra controller model (meshes
+/// and textures symlinked from the local SteamVR install, nothing copied or shipped) with the
+/// official driver's `tip` pose, so laser pointers and aim follow the official orientation.
+pub fn ensure_controller_render_models() -> Result<()> {
+    let src_root = steamvr_runtime_dir().join("drivers/vrlink/resources/rendermodels");
+    let dst_root = installed_driver_dir().join("resources/rendermodels");
+    for (side, origin, rotate) in OFFICIAL_CONTROLLER_TIP {
+        let src = src_root.join(format!("pico_4_ultra_controller_{side}"));
+        let src_json = src.join(format!("pico_4_ultra_controller_{side}.json"));
+        let name = format!("pico_linux_controller_{side}");
+        let dst = dst_root.join(&name);
+        let raw = fs::read_to_string(&src_json)
+            .with_context(|| format!("reading {}", src_json.display()))?;
+        let mut model: serde_json::Value = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing {}", src_json.display()))?;
+        let tip = model
+            .pointer_mut("/components/tip")
+            .and_then(|t| t.as_object_mut())
+            .context("no tip component")?;
+        tip.insert(
+            "component_local".into(),
+            serde_json::json!({ "origin": origin, "rotate_xyz": rotate }),
+        );
+        let _ = fs::remove_dir_all(&dst);
+        fs::create_dir_all(&dst)?;
+        for entry in fs::read_dir(&src)? {
+            let path = entry?.path();
+            if path == src_json {
+                continue;
+            }
+            if let Some(file) = path.file_name() {
+                std::os::unix::fs::symlink(&path, dst.join(file))?;
+            }
+        }
+        fs::write(
+            dst.join(format!("{name}.json")),
+            serde_json::to_string_pretty(&model)?,
+        )?;
+    }
     Ok(())
 }
 
@@ -958,8 +1042,14 @@ mod input_profile_tests {
         for (name, body) in [
             ("controller profile", PICO_CONTROLLER_PROFILE_JSON),
             ("controller remapping", PICO_CONTROLLER_REMAPPING_JSON),
-            ("controller dashboard bindings", PICO_CONTROLLER_VRCOMPOSITOR_BINDINGS_JSON),
-            ("controller legacy bindings", PICO_CONTROLLER_LEGACY_BINDINGS_JSON),
+            (
+                "controller dashboard bindings",
+                PICO_CONTROLLER_VRCOMPOSITOR_BINDINGS_JSON,
+            ),
+            (
+                "controller legacy bindings",
+                PICO_CONTROLLER_LEGACY_BINDINGS_JSON,
+            ),
             ("hand profile", PICO_HAND_PROFILE_JSON),
             (
                 "hand compositor bindings",

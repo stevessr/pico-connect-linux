@@ -240,6 +240,21 @@ std::string GetShmFramePath() { return GetDataDir() + "/vr-frames.shm"; }
 std::string GetEncodedSocketPath() { return GetDataDir() + "/vr-encoded.sock"; }
 std::string GetDriverConfigPath() { return GetDataDir() + "/driver-config.txt"; }
 
+// The headset model the server recognised (`headset-model.txt`, first line), e.g. "PICO Space Pro".
+std::string LoadHeadsetModelName() {
+    std::string name = "PICO";
+    FILE* f = std::fopen((GetDataDir() + "/headset-model.txt").c_str(), "r");
+    if (!f) return name;
+    char line[128]{};
+    if (std::fgets(line, sizeof(line), f)) {
+        std::string s(line);
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+        if (!s.empty()) name = s;
+    }
+    std::fclose(f);
+    return name;
+}
+
 int64_t NowEpochMs() {
     auto now = std::chrono::system_clock::now().time_since_epoch();
     return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
@@ -4179,7 +4194,9 @@ public:
             log->Log(msg);
         }
 
-        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ModelNumber_String, "PICO Space Pro (Linux)");
+        const std::string model = LoadHeadsetModelName();
+        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ModelNumber_String, model.c_str());
+        vr::VRDriverLog()->Log(("[pico_linux] headset model: " + model + "\n").c_str());
         auto set_hmd_icon = [&](vr::ETrackedDeviceProperty prop, const char* suffix) {
             char buf[128];
             std::snprintf(buf, sizeof(buf), "{vrlink}/icons/headset_pico4_%s", suffix);
@@ -4968,9 +4985,18 @@ public:
         vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ControllerType_String, "pico_controller");
         vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_InputProfilePath_String,
                                               "{pico_linux}/input/pico_controller_profile.json");
+        // Our own copy of the Steam Link model with the official PICO driver's tip (aim) pose,
+        // made by the server from the local SteamVR install; else the Steam Link model itself.
+        const char* own_model = is_left_ ? "pico_linux_controller_left" : "pico_linux_controller_right";
+        const std::string own_json = GetDataDir() + "/driver/resources/rendermodels/" + own_model + "/" +
+                                     own_model + ".json";
+        const std::string render_model =
+            ::access(own_json.c_str(), R_OK) == 0
+                ? std::string("{pico_linux}") + own_model
+                : std::string(is_left_ ? "{vrlink}pico_4_ultra_controller_left"
+                                       : "{vrlink}pico_4_ultra_controller_right");
         vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_RenderModelName_String,
-                                              is_left_ ? "{vrlink}pico_4_ultra_controller_left"
-                                                       : "{vrlink}pico_4_ultra_controller_right");
+                                              render_model.c_str());
         vr::VRProperties()->SetInt32Property(prop_container_, vr::Prop_ControllerRoleHint_Int32,
                                              is_left_ ? vr::TrackedControllerRole_LeftHand
                                                       : vr::TrackedControllerRole_RightHand);
@@ -5079,9 +5105,21 @@ public:
             pose_ = p;
         }
         const bool prev_connected = was_connected_;
-        if (ctrl_active || prev_connected) {
+        // Bridge packets also go out for head poses, buttons and hands, each carrying the last
+        // controller pose. SteamVR takes every update as "the pose now" and extrapolates it with
+        // the velocity, so re-sending a pose that is a few ms old makes a moving controller jump
+        // back and forth. Only a new pose (or a connection change) is submitted, as the official
+        // driver does.
+        const bool same_pose = ctrl_active && prev_connected &&
+                               std::memcmp(pos, last_pos_, sizeof(last_pos_)) == 0 &&
+                               std::memcmp(rot, last_rot_, sizeof(last_rot_)) == 0;
+        if ((ctrl_active || prev_connected) && !same_pose) {
             vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, p, sizeof(vr::DriverPose_t));
             was_connected_ = ctrl_active;
+            if (ctrl_active) {
+                std::memcpy(last_pos_, pos, sizeof(last_pos_));
+                std::memcpy(last_rot_, rot, sizeof(last_rot_));
+            }
         }
 
         auto* inp = vr::VRDriverInput();
@@ -5144,6 +5182,8 @@ public:
 private:
     bool is_left_;
     float last_battery_ = 1.0f;
+    float last_pos_[3]{};
+    float last_rot_[4]{};
     bool was_connected_ = false;
     uint32_t object_id_ = vr::k_unTrackedDeviceIndexInvalid;
     vr::PropertyContainerHandle_t prop_container_ = vr::k_ulInvalidPropertyContainer;

@@ -780,9 +780,11 @@ impl PeerSession {
                 .as_ref()
                 .map(|d| (d.device_name.clone(), d.device_os_type.clone()))
                 .unwrap_or_else(|| ("PICO HMD".to_string(), "Android".to_string()));
+            let hmd_model = crate::headset::HeadsetModel::from_device_name(&hmd_name);
             guard.connected_peer = Some(ConnectedPeerInfo {
                 session_id: self.session_id,
                 hmd_name,
+                hmd_model,
                 hmd_os,
                 peer_addr: self.sender.peer_addr().to_string(),
                 is_usb: self.sender.is_usb(),
@@ -821,6 +823,13 @@ impl PeerSession {
             }
         }
         Err(anyhow::anyhow!("no free dynamic channels available"))
+    }
+
+    /// Tell the VR hub the headset model (controller pose offsets follow it).
+    fn sync_controller_model(&self) {
+        if let Some(d) = &self.hmd_device_info {
+            self.vr_hub.set_hmd_device_name(&d.device_name);
+        }
     }
 
     fn connection_type(&self) -> ConnectionType {
@@ -1865,6 +1874,7 @@ impl PeerSession {
                             return Ok(());
                         }
                         self.hmd_device_info = c.device_info;
+                        self.sync_controller_model();
                         if !c.connection_id.is_empty() {
                             self.connection_id = c.connection_id.clone();
                         }
@@ -1900,6 +1910,7 @@ impl PeerSession {
                             device_os_type: c.device_os_type,
                             device_version: c.service_version,
                         });
+                        self.sync_controller_model();
                         self.peer_connected = true;
                         let resp = CompatibleConnectPeerServiceResp {
                             result: ok_result(),
@@ -2049,6 +2060,7 @@ impl PeerSession {
                         "ConnectPeerServiceResp accepted (standby discovery link ready)"
                     );
                     self.hmd_device_info = c.device_info;
+                    self.sync_controller_model();
                     self.peer_connected = true;
                     push_runtime_log(
                         &self.status,
@@ -2191,6 +2203,7 @@ impl PeerSession {
                 );
                 if req.device_info.is_some() {
                     self.hmd_device_info = req.device_info;
+                    self.sync_controller_model();
                 }
                 push_runtime_log(
                     &self.status,
@@ -2228,6 +2241,7 @@ impl PeerSession {
                 );
                 if req.hmd_device_info.is_some() {
                     self.hmd_device_info = req.hmd_device_info;
+                    self.sync_controller_model();
                 }
                 self.app_connected = true;
                 self.update_connected_status();

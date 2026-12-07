@@ -97,7 +97,10 @@ pub enum TrackingControlCmd {
 #[derive(Debug, Clone)]
 pub struct ConnectedPeerInfo {
     pub session_id: u64,
+    /// The device name the headset reports (a codename such as "swan").
     pub hmd_name: String,
+    /// The headset recognised from `hmd_name`.
+    pub hmd_model: crate::headset::HeadsetModel,
     pub hmd_os: String,
     pub peer_addr: String,
     pub is_usb: bool,
