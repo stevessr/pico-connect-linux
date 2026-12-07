@@ -372,10 +372,14 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             item(
                 k,
                 s.t("注视点串流", "Foveated streaming"),
-                switch(k, c.stream_live_gaze, |s| {
-                    s.cfg.stream_live_gaze = !s.cfg.stream_live_gaze;
-                    s.apply_stream_live_gaze();
-                }),
+                if s.st.connected_peer.as_ref().is_some_and(|p| p.hmd_model == pico_connect_linux::headset::HeadsetModel::Pico4Ultra) {
+                    crate::ui::muted(k, s.t("Fixed-AADT（无眼动）", "Fixed-AADT (no eye tracking)"))
+                } else {
+                    switch(k, c.stream_live_gaze, |s| {
+                        s.cfg.stream_live_gaze = !s.cfg.stream_live_gaze;
+                        s.apply_stream_live_gaze();
+                    })
+                },
             ),
             item(
                 k,

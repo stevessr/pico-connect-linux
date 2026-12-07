@@ -37,6 +37,7 @@ impl Lang {
 pub enum Page {
     Overview,
     Stream,
+    P4u,
     DpVr,
     Desktop,
     Tracking,
@@ -45,9 +46,10 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 7] = [
+    pub const ALL: [Page; 8] = [
         Page::Overview,
         Page::Stream,
+        Page::P4u,
         Page::DpVr,
         Page::Desktop,
         Page::Tracking,
@@ -59,6 +61,7 @@ impl Page {
         let (zh, en) = match self {
             Page::Overview => ("概览", "Overview"),
             Page::Stream => ("串流", "Streaming"),
+            Page::P4u => ("PICO 4 Ultra", "PICO 4 Ultra"),
             Page::DpVr => ("DP-VR", "DP-VR"),
             Page::Desktop => ("桌面与键鼠", "Desktop & Input"),
             Page::Tracking => ("面部与眼动", "Face & Eyes"),
@@ -107,6 +110,9 @@ pub struct Gui {
     pub bind_port: u16,
     pub enable_usb: bool,
     pub host_name: TextEdit,
+    pub p4u_app_version: TextEdit,
+    pub primary_output: TextEdit,
+    pub native_touch_output: TextEdit,
     pub osc_target: TextEdit,
     pub port_field: NumberFieldState,
     pub vr_w_field: NumberFieldState,
@@ -163,6 +169,9 @@ impl Gui {
             now: 0.0,
             toast: None,
             host_name: TextEdit::new(cfg.device_name.clone()),
+            p4u_app_version: TextEdit::new(cfg.app_version_name.clone().unwrap_or_default()),
+            primary_output: TextEdit::new(cfg.primary_display.clone().unwrap_or_default()),
+            native_touch_output: TextEdit::new(cfg.touch_output.clone().unwrap_or_default()),
             osc_target: TextEdit::new(cfg.osc_target.to_string()),
             port_field: NumberFieldState::new(Some(DEFAULT_PORT as f64)),
             vr_w_field: NumberFieldState::new(Some(cfg.vr_width as f64)),
@@ -229,6 +238,9 @@ impl Gui {
     pub fn sync_fields(&mut self) {
         self.sync_vr_fields();
         self.host_name = TextEdit::new(self.cfg.device_name.clone());
+        self.p4u_app_version = TextEdit::new(self.cfg.app_version_name.clone().unwrap_or_default());
+        self.primary_output = TextEdit::new(self.cfg.primary_display.clone().unwrap_or_default());
+        self.native_touch_output = TextEdit::new(self.cfg.touch_output.clone().unwrap_or_default());
         self.osc_target = TextEdit::new(self.cfg.osc_target.to_string());
         self.port_field.set_value(Some(self.bind_port as f64));
     }

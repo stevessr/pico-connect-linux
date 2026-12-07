@@ -532,6 +532,42 @@ fn parse_joystick_invert(val: Option<&str>) -> bool {
     val != Some("0")
 }
 
+/// Optional GUI override of the existing environment-based desktop input tuning.
+/// When absent, the CLI and GUI keep the original environment/default behavior.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct DesktopInputTuning {
+    pub scroll_enabled: bool,
+    pub scroll_speed: f64,
+    pub scroll_acceleration: f64,
+    pub invert_scroll_y: bool,
+    pub swap_axes: Option<bool>,
+    pub long_press_ms: u64,
+}
+
+impl Default for DesktopInputTuning {
+    fn default() -> Self {
+        Self {
+            scroll_enabled: true,
+            scroll_speed: 1.0,
+            scroll_acceleration: JOYSTICK_ACCEL_MAX_DEFAULT,
+            invert_scroll_y: true,
+            swap_axes: None,
+            long_press_ms: LONG_PRESS_MIN.as_millis() as u64,
+        }
+    }
+}
+
+impl DesktopInputTuning {
+    pub fn normalized(mut self) -> Self {
+        let defaults = Self::default();
+        self.scroll_speed = if self.scroll_speed.is_finite() { self.scroll_speed.clamp(0.1, 5.0) } else { defaults.scroll_speed };
+        self.scroll_acceleration = if self.scroll_acceleration.is_finite() { self.scroll_acceleration.clamp(1.0, 10.0) } else { defaults.scroll_acceleration };
+        self.long_press_ms = self.long_press_ms.clamp(100, 2000);
+        self
+    }
+}
+
 struct JoystickScroller {
     enabled: bool,
     speed: f64,
@@ -850,11 +886,11 @@ impl TouchConfig {
             || env_touch_output.is_some_and(|s| !s.trim().is_empty())
     }
 
-    fn is_explicitly_requested(&self, env_touch_output: Option<&str>) -> bool {
+    fn is_explicitly_requested(&self, _env_touch_output: Option<&str>) -> bool {
         match self.enabled {
             Some(true) => true,
             Some(false) => false,
-            None => self.has_explicit_output(env_touch_output),
+            None => self.has_explicit_output(None),
         }
     }
 
@@ -862,7 +898,7 @@ impl TouchConfig {
     /// `PICO_TOUCH_OUTPUT` only picks the target output and no longer switches touch on by
     /// itself, so a leftover variable can never hijack the mouse pointer unexpectedly.
     fn should_enable(&self, _native_pointer: bool, _env_touch_output: Option<&str>) -> bool {
-        self.enabled == Some(true) || self.has_explicit_output(None)
+        match self.enabled { Some(true) => true, Some(false) => false, None => self.has_explicit_output(None) }
     }
 
     fn resolve_output(
@@ -1026,6 +1062,17 @@ impl VirtualInputDevice {
             back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
             back_button_down: false,
         }
+    }
+
+    /// Called at session creation, before any input can be held.
+    pub fn apply_input_tuning(&mut self, tuning: &DesktopInputTuning) {
+        let tuning = tuning.clone().normalized();
+        self.joystick.enabled = tuning.scroll_enabled;
+        self.joystick.speed = tuning.scroll_speed;
+        self.joystick.accel_max = tuning.scroll_acceleration;
+        self.joystick.invert_y = tuning.invert_scroll_y;
+        self.joystick.swap_axes_override = tuning.swap_axes;
+        self.long_press_min = Duration::from_millis(tuning.long_press_ms);
     }
 
     pub fn set_back_button_key(&mut self, key: Option<u16>) {

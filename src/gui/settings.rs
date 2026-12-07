@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use pico_connect_linux::desktop::pch_portal::PchEdge;
+use pico_connect_linux::desktop::input::DesktopInputTuning;
 use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
 use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
 use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
@@ -29,6 +30,7 @@ pub struct Settings {
     pub lang: Option<String>,
     // Host
     pub device_name: String,
+    pub app_version_name: Option<String>,
     pub device_os_type: String,
     pub port: u16,
     pub usb: bool,
@@ -45,6 +47,7 @@ pub struct Settings {
     pub vr_height: u32,
     pub vr_fps: u32,
     pub vr_bitrate_kbps: u32,
+    pub p4u_tcp_max_bitrate_kbps: u32,
     pub vr_resolution_preset: String,
     pub vr_frame_source: VrFrameSource,
     // Picture
@@ -66,6 +69,13 @@ pub struct Settings {
     pub pch_enabled: bool,
     pub sync_layout_to_os: bool,
     pub desktop_touch: bool,
+    pub primary_display: Option<String>,
+    pub max_virtual_displays: usize,
+    pub touch_enabled: Option<bool>,
+    pub touch_output: Option<String>,
+    pub back_button_key: Option<u16>,
+    pub experimental_niri_pch: bool,
+    pub desktop_input_tuning: Option<DesktopInputTuning>,
     pub edge_capture: bool,
     pub edge: PchEdge,
     // DP-VR
@@ -110,6 +120,7 @@ impl Settings {
         Settings {
             lang: lang.map(|l| if l == Lang::Zh { "zh" } else { "en" }.to_owned()),
             device_name: c.device_name.clone(),
+            app_version_name: c.app_version_name.clone(),
             device_os_type: c.device_os_type.clone(),
             port,
             usb,
@@ -125,6 +136,7 @@ impl Settings {
             vr_height: c.vr_height,
             vr_fps: c.vr_fps,
             vr_bitrate_kbps: c.vr_bitrate_kbps,
+            p4u_tcp_max_bitrate_kbps: c.p4u_tcp_max_bitrate_kbps,
             vr_resolution_preset: c.vr_resolution_preset.clone(),
             vr_frame_source: c.vr_frame_source,
             asw_enabled: c.asw_enabled,
@@ -143,6 +155,13 @@ impl Settings {
             pch_enabled: c.pch_enabled,
             sync_layout_to_os: c.sync_layout_to_os,
             desktop_touch: c.desktop_touch,
+            primary_display: c.primary_display.clone(),
+            max_virtual_displays: c.max_virtual_displays,
+            touch_enabled: c.touch_enabled,
+            touch_output: c.touch_output.clone(),
+            back_button_key: c.back_button_key,
+            experimental_niri_pch: c.experimental_niri_pch,
+            desktop_input_tuning: c.desktop_input_tuning.clone(),
             edge_capture: c.pch_edge_capture,
             edge: c.pch_edge,
             dpvr_mode: c.dpvr_mode,
@@ -178,6 +197,7 @@ impl Settings {
         let d = ServerConfig::default();
         let c = &mut g.cfg;
         c.device_name = self.device_name.clone();
+        c.app_version_name = self.app_version_name.as_ref().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
         c.device_os_type = self.device_os_type.clone();
         c.codec = VideoCodecType::try_from(self.codec).unwrap_or(d.codec);
         c.bit_depth_10 = self.bit_depth_10;
@@ -190,6 +210,7 @@ impl Settings {
         c.vr_height = self.vr_height.clamp(320, 8192) & !1;
         c.vr_fps = self.vr_fps;
         c.vr_bitrate_kbps = self.vr_bitrate_kbps.max(20_000);
+        c.p4u_tcp_max_bitrate_kbps = self.p4u_tcp_max_bitrate_kbps.clamp(20_000, 600_000);
         c.vr_resolution_preset = self.vr_resolution_preset.clone();
         c.vr_frame_source = self.vr_frame_source;
         c.asw_enabled = self.asw_enabled;
@@ -212,6 +233,13 @@ impl Settings {
         c.pch_enabled = self.pch_enabled;
         c.sync_layout_to_os = self.sync_layout_to_os;
         c.desktop_touch = self.desktop_touch;
+        c.primary_display = self.primary_display.as_ref().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        c.max_virtual_displays = self.max_virtual_displays.clamp(1, 31);
+        c.touch_enabled = self.touch_enabled;
+        c.touch_output = self.touch_output.as_ref().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        c.back_button_key = self.back_button_key.filter(|v| (1..=248).contains(v));
+        c.experimental_niri_pch = self.experimental_niri_pch;
+        c.desktop_input_tuning = self.desktop_input_tuning.clone().map(DesktopInputTuning::normalized);
         c.pch_edge_capture = self.edge_capture;
         c.pch_edge = self.edge;
         c.dpvr_mode = self.dpvr_mode;
@@ -288,6 +316,13 @@ mod tests {
             face_tracking_mode: FaceTrackingMode::LipsOnly,
             capture_source: CaptureSource::PipeWire,
             codec: VideoCodecType::KAv1 as i32,
+            app_version_name: Some("10.6.6".into()),
+            p4u_tcp_max_bitrate_kbps: 90_000,
+            max_virtual_displays: 10,
+            touch_enabled: Some(true),
+            touch_output: Some("DP-1".into()),
+            back_button_key: None,
+            desktop_input_tuning: Some(DesktopInputTuning { scroll_speed: 1.7, ..Default::default() }),
             ..Default::default()
         };
         let json = serde_json::to_string(&s).unwrap();
