@@ -101,6 +101,7 @@
             openvr
             vulkan-headers
             libusb1
+            pipewire.dev
           ]);
 
           PROTOC = "${pkgs'.protobuf}/bin/protoc";
