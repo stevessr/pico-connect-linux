@@ -9,11 +9,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use bytes::Bytes;
 use tokio::sync::{mpsc, watch};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use crate::media::{dynamic_packet::VideoPacketFormat, encoder::{VideoEncoderConfig, is_keyframe_au}};
 use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
 use crate::transport::tcp::PeerSender;
-use super::{capture::package_desktop_au, desktop_adaptation::{DesktopAbr, DamageTracker},
+use super::{capture::package_desktop_au, desktop_adaptation::{DesktopAbr, DamageTracker, GpuPacing},
     virtual_display::PipeWireSource, vulkan_nv12::{VulkanNv12Context, VulkanNv12Stream, drm_fourcc_to_vk}};
 
 #[repr(C)]
@@ -103,11 +103,17 @@ impl Worker {
         let mut rejected = 0u64;
         let mut bytes_sent = 0u64;
         let mut capture_deferred = 0u64;
+        let mut partial_frames = 0u64;
+        let mut last_full = started;
+        let mut recent_convert_us = 0u64;
+        let mut pacing = GpuPacing::new(self.cfg.fps);
         let mut convert_us = 0u128;
         let mut encoded = 0u64;
         let mut encode_us = 0u128;
         let damage_enabled = std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0");
         let abr_enabled = std::env::var_os("PICO_DESKTOP_ABR").is_none_or(|v| v != "0");
+        let adaptive_gpu = std::env::var_os("PICO_DESKTOP_GPU_ADAPTIVE").is_none_or(|v| v != "0");
+        let partial_damage = damage_enabled && std::env::var_os("PICO_DESKTOP_PARTIAL_DAMAGE").is_none_or(|v| v != "0");
         while !*self.stop.borrow() && self.stop.has_changed().is_ok() {
             let mut frame = PwFrame { pixels: std::ptr::null(), len: 0, width: 0,
                 height: 0, stride: 0, fourcc: 0, modifier: 0, offset: 0, fd: -1, damage: -1 };
@@ -164,13 +170,26 @@ impl Worker {
                             imported.insert(key, slot);
                             slot
                         };
-                        vk.convert_dmabuf(slot, self.transform, inverted, swap)?;
+                        // Only 1:1 upright DMA-BUFs use damage coordinates directly.
+                        // Rotated, inverted, resized and first frames take the full path.
+                        // Periodically refresh the entire image to bound damage drift.
+                        let groups = if partial_damage && cached && self.transform == 0 && !inverted
+                            && frame.width == vk.dst_w && frame.height == vk.dst_h
+                            && last_full.elapsed() < Duration::from_secs(2) {
+                            match &cap { ActiveCapture::Wayland(w) => w.damage_rect()
+                                .and_then(|r| r.workgroups(vk.dst_w, vk.dst_h)), _ => None }
+                        } else { None };
+                        let groups = groups.filter(|g| u64::from(g[2]) * u64::from(g[3]) * 4
+                            < u64::from(vk.padded_w.div_ceil(32)) * u64::from(vk.dst_h.div_ceil(16)) * 3);
+                        if groups.is_some() { partial_frames += 1; } else { last_full = Instant::now(); }
+                        vk.convert_dmabuf(slot, self.transform, inverted, swap, groups)?;
                     } else {
                         if frame.pixels.is_null() { bail!("{}", crate::i18n::tr("null PipeWire buffer", "PipeWire 缓冲区为空")); }
                         let pixels = unsafe { std::slice::from_raw_parts(frame.pixels, frame.len) };
                         vk.convert_shm(pixels, frame.width, frame.height, frame.stride, fmt, self.transform, inverted, swap)?;
                     }
                     let elapsed = convert_start.elapsed().as_micros();
+                    recent_convert_us = elapsed.min(u128::from(u64::MAX)) as u64;
                     convert_us += elapsed;
                     convert_max_us = convert_max_us.max(elapsed);
                     converted += 1;
@@ -205,7 +224,7 @@ impl Worker {
                     let previous = abr.current;
                     if let Some(next) = abr.update_with_pressure(feedback, queue_skips) {
                         if unsafe { pico_nvenc_bitrate(enc.0, next) } != 0 {
-                            info!(channel, kbps = next, rtt_us = feedback.rtt_us, queue_us = feedback.queue_age_us, unsent_bytes = feedback.unsent_bytes, "{}", crate::i18n::tr("native desktop Wi-Fi ABR", "原生桌面 Wi-Fi 动态码率调整"));
+                            debug!(%output, channel, kbps = next, rtt_us = feedback.rtt_us, queue_us = feedback.queue_age_us, unsent_bytes = feedback.unsent_bytes, "{}", crate::i18n::tr("native desktop Wi-Fi ABR", "原生桌面 Wi-Fi 动态码率调整"));
                         } else { abr.applied(previous); }
                     }
                 }
@@ -228,7 +247,14 @@ impl Worker {
                 ptr.is_null() || len == 0 || len > 16 * 1024 * 1024 {
                 bail!("{}", crate::i18n::tr("native NVENC failed to produce a complete access unit", "原生 NVENC 未能生成完整访问单元"));
             }
-            encode_us += encode_start.elapsed().as_micros();
+            let encode_elapsed = encode_start.elapsed().as_micros();
+            encode_us += encode_elapsed;
+            if adaptive_gpu && ready && dirty && let ActiveCapture::Wayland(w) = &mut cap {
+                if let Some(fps) = pacing.sample(recent_convert_us.saturating_add(encode_elapsed.min(u128::from(u64::MAX)) as u64)) {
+                    w.set_fps(fps);
+                    debug!(%output, fps, max_fps = self.cfg.fps, "{}", crate::i18n::tr("adaptive desktop GPU pacing", "桌面 GPU 自适应帧率调整"));
+                }
+            }
             encoded += 1;
             let au = Bytes::copy_from_slice(unsafe { std::slice::from_raw_parts(ptr, len) });
             let keyframe = is_keyframe_au(self.cfg.codec, &au);
@@ -243,7 +269,8 @@ impl Worker {
             dirty = false;
             if accepted { sent += 1; bytes_sent += packet_bytes; } else { rejected += 1; }
             if report_at.elapsed() >= Duration::from_secs(5) {
-                info!(%output, channel, sent, skipped, preencode_skipped, capture_deferred, idrs, rejected,
+                debug!(%output, channel, sent, skipped, preencode_skipped, capture_deferred, idrs, rejected,
+                    partial_frames, capture_fps = pacing.fps,
                     kbps = abr.current, target_kbps = self.cfg.bitrate_kbps,
                     actual_kbps = (bytes_sent * 8) / report_at.elapsed().as_millis().max(1) as u64,
                     convert_max_us = convert_max_us as u64,
@@ -252,7 +279,7 @@ impl Worker {
                     "{}", crate::i18n::tr("native desktop capture/encode statistics (5s interval)", "原生桌面采集与编码统计（5 秒周期）"));
                 report_at = Instant::now();
                 sent = 0; skipped = 0; preencode_skipped = 0; converted = 0; convert_us = 0; encoded = 0; encode_us = 0;
-                convert_max_us = 0; idrs = 0; rejected = 0; bytes_sent = 0; capture_deferred = 0;
+                convert_max_us = 0; idrs = 0; rejected = 0; bytes_sent = 0; capture_deferred = 0; partial_frames = 0;
             }
         }
         Ok(())

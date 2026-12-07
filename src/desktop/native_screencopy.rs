@@ -12,7 +12,7 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{zwp_linux_dmabuf_v1::ZwpL
 use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
     zwlr_screencopy_frame_v1::{self as frame, ZwlrScreencopyFrameV1}};
-use super::{gbm::{self, GbmBo, GbmDevice}, native_desktop::PwFrame};
+use super::{gbm::{self, GbmBo, GbmDevice}, native_desktop::PwFrame, desktop_adaptation::DamageRect};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ShmSpec { format: wl_shm::Format, width: u32, height: u32, stride: u32 }
@@ -25,6 +25,8 @@ struct State {
     enumerated: bool, ready: bool, failed: bool, inverted: bool,
     created: Option<wl_buffer::WlBuffer>, create_failed: bool,
     main_device: Option<u64>,
+    damage_rect: Option<DamageRect>,
+    invalid_damage: bool,
 }
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event,
@@ -46,6 +48,12 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
                 s.dma = Some(DmaSpec { fourcc: format, width, height }),
             frame::Event::BufferDone => s.enumerated = true,
             frame::Event::Flags { flags: WEnum::Value(flags) } => s.inverted = flags.contains(frame::Flags::YInvert),
+            frame::Event::Damage { x, y, width, height } => {
+                match DamageRect::from_xywh(x, y, width, height) {
+                    Some(r) => s.damage_rect = Some(s.damage_rect.map_or(r, |old| old.union(r))),
+                    None => s.invalid_damage = true,
+                }
+            }
             frame::Event::Ready { .. } => s.ready = true,
             frame::Event::Failed => s.failed = true,
             _ => {}
@@ -120,6 +128,7 @@ pub(super) struct Capture {
     pending: Option<ZwlrScreencopyFrameV1>, copied: bool, previous: bool,
     damage: bool, last_request: Instant, pending_since: Instant, interval: Duration,
     linear_bgra: bool, linear_rgba: bool,
+    damage_copy: bool,
 }
 impl Capture {
     pub(super) fn open(name: &str, fps: u32, linear_bgra: bool, linear_rgba: bool) -> Result<Self> {
@@ -152,7 +161,7 @@ impl Capture {
             pending: None, copied: false, previous: false,
             damage: std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0"),
             last_request: Instant::now() - interval, pending_since: Instant::now(), interval,
-            linear_bgra, linear_rgba })
+            linear_bgra, linear_rgba, damage_copy: false })
     }
     fn dispatch(&mut self, timeout: i32) -> Result<()> {
         let dispatched = self.queue.dispatch_pending(&mut self.state)?;
@@ -220,17 +229,24 @@ impl Capture {
             } {
             if matches!(&self.buffer, Some(Buffer::Dma(b)) if b.spec == spec) { return Ok(()); }
             match self.make_dma(spec) {
-                Ok(b) => { self.buffer = Some(Buffer::Dma(b)); return Ok(()); }
+                Ok(b) => { self.buffer = Some(Buffer::Dma(b)); self.previous = false; return Ok(()); }
                 Err(e) => { tracing::warn!(err=%e, "{}", crate::i18n::tr("native screencopy DMA-BUF allocation failed; using SHM", "原生屏幕采集 DMA-BUF 分配失败；正在使用共享内存")); self.device = None; }
             }
         }
         let spec = self.state.shm.context(crate::i18n::tr("compositor did not offer SHM capture", "合成器未提供共享内存采集"))?;
         if !matches!(&self.buffer, Some(Buffer::Shm(b)) if b.spec == spec) {
             self.buffer = Some(Buffer::Shm(self.make_shm(spec)?));
+            self.previous = false;
         }
         Ok(())
     }
     pub(super) fn inverted(&self) -> bool { self.state.inverted }
+    pub(super) fn damage_rect(&self) -> Option<DamageRect> {
+        if self.damage_copy && !self.state.invalid_damage { self.state.damage_rect } else { None }
+    }
+    pub(super) fn set_fps(&mut self, fps: u32) {
+        self.interval = Duration::from_micros(1_000_000 / u64::from(fps.clamp(1, 144)));
+    }
     pub(super) fn next(&mut self, out: &mut PwFrame) -> Result<bool> {
         if self.pending.is_none() {
             if self.last_request.elapsed() < self.interval {
@@ -240,6 +256,9 @@ impl Capture {
             self.state.shm = None; self.state.dma = None; self.state.enumerated = false;
             self.state.ready = false; self.state.failed = false; self.state.inverted = false;
             self.copied = false;
+            self.damage_copy = false;
+            self.state.damage_rect = None;
+            self.state.invalid_damage = false;
             self.pending = Some(self.manager.capture_output(1, &self.output, &self.queue.handle(), ()));
             self.last_request = Instant::now(); self.pending_since = self.last_request;
         }
@@ -249,7 +268,8 @@ impl Capture {
             self.select_buffer()?;
             let pending = self.pending.as_ref().unwrap();
             let buffer = self.buffer.as_ref().unwrap().wl();
-            if self.previous && self.damage { pending.copy_with_damage(buffer); }
+            self.damage_copy = self.previous && self.damage;
+            if self.damage_copy { pending.copy_with_damage(buffer); }
             else { pending.copy(buffer); }
             self.copied = true;
             self.conn.flush()?;

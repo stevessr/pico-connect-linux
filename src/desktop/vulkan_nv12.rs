@@ -847,6 +847,7 @@ struct VkFns {
     cmd_push_constants:
         unsafe extern "C" fn(VkCommandBuffer, VkPipelineLayout, u32, u32, u32, *const c_void),
     cmd_dispatch: unsafe extern "C" fn(VkCommandBuffer, u32, u32, u32),
+    cmd_dispatch_base: unsafe extern "C" fn(VkCommandBuffer, u32, u32, u32, u32, u32, u32),
     cmd_copy_buffer_to_image: unsafe extern "C" fn(
         VkCommandBuffer,
         VkBuffer,
@@ -1192,6 +1193,7 @@ impl VulkanNv12Context {
                 cmd_bind_descriptor_sets: dproc!(c"vkCmdBindDescriptorSets"),
                 cmd_push_constants: dproc!(c"vkCmdPushConstants"),
                 cmd_dispatch: dproc!(c"vkCmdDispatch"),
+                cmd_dispatch_base: dproc!(c"vkCmdDispatchBase"),
                 cmd_copy_buffer_to_image: dproc!(c"vkCmdCopyBufferToImage"),
                 create_fence: dproc!(c"vkCreateFence"),
                 destroy_fence: dproc!(c"vkDestroyFence"),
@@ -1310,6 +1312,7 @@ impl VulkanNv12Context {
 
             let cp_ci = VkComputePipelineCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                flags: 0x10, // VK_PIPELINE_CREATE_DISPATCH_BASE_BIT
                 stage: VkPipelineShaderStageCreateInfo {
                     s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                     stage: VK_SHADER_STAGE_COMPUTE_BIT,
@@ -1983,6 +1986,7 @@ impl VulkanNv12Stream {
         transform: u32,
         y_invert: bool,
         swap_rb: bool,
+        groups: Option<[u32; 4]>,
     ) -> Result<()> {
         let slot = self
             .slots
@@ -2001,6 +2005,7 @@ impl VulkanNv12Stream {
             transform,
             y_invert,
             swap_rb,
+            groups,
         )
     }
 
@@ -2038,6 +2043,7 @@ impl VulkanNv12Stream {
             transform,
             y_invert,
             swap_rb,
+            None,
         )
     }
 
@@ -2051,6 +2057,7 @@ impl VulkanNv12Stream {
         transform: u32,
         y_invert: bool,
         swap_rb: bool,
+        groups: Option<[u32; 4]>,
     ) -> Result<()> {
         let params = PushParams {
             dst_w: self.dst_w,
@@ -2220,12 +2227,16 @@ impl VulkanNv12Stream {
                 std::mem::size_of::<PushParams>() as u32,
                 (&params as *const PushParams).cast(),
             );
-            (self.ctx.fns.cmd_dispatch)(
-                self.cmd_buf,
-                self.padded_w.div_ceil(32),
-                self.dst_h.div_ceil(16),
-                1,
-            );
+            let full_x = self.padded_w.div_ceil(32);
+            let full_y = self.dst_h.div_ceil(16);
+            // Partial writes are safe only once the complete NV12 image exists.
+            if let Some([x, y, nx, ny]) = groups.filter(|[x, y, nx, ny]|
+                self.output_external.get() && *nx > 0 && *ny > 0 &&
+                x.saturating_add(*nx) <= full_x && y.saturating_add(*ny) <= full_y) {
+                (self.ctx.fns.cmd_dispatch_base)(self.cmd_buf, x, y, 0, nx, ny, 1);
+            } else {
+                (self.ctx.fns.cmd_dispatch)(self.cmd_buf, full_x, full_y, 1);
+            }
 
             // Return the captured image to the foreign producer and the NV12
             // output to CUDA; the caller waits for this fence before returning

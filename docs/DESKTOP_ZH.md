@@ -84,3 +84,7 @@
 ### 竖屏与多屏 GPU 调度
 
 1200×1920 HEVC 仍协商 1216×1920 编码尺寸，但 NV12 显存行跨度独立对齐为 1280 字节，避免把协议尺寸和 GPU 内存布局混为一谈。最多使用 4 个实际可用 Vulkan 计算队列，逐屏等待自己的 GPU fence，不在正常资源回收时等待整个设备。输出日志包含物理输入尺寸/stride、旋转、编码尺寸、NV12 pitch、实际发送码率、IDR、拒绝帧与转换峰值耗时。若单屏仍闪烁，可设置 `PICO_NATIVE_SHM_OUTPUTS=DP-1`（替换为实际竖屏名称，逗号分隔多个）仅对此屏使用原生 SHM + Vulkan/NVENC，其他屏保持 DMA-BUF，无门户弹窗。
+
+### GPU 自适应与局部 Damage 转换
+
+默认开启独立于网络 ABR 的 GPU 自适应帧率：仅按实际转换+编码耗时采样，持续超过帧预算的 82% 时降档，恢复余量后逐步升回协商帧率（最多 144 FPS，通常最低 30 FPS，不超过原目标）。不会仅因为静态桌面或网络等待而降低 GPU 帧率。原生 Wayland 未旋转、未反转、1:1 DMA-BUF 支持局部 NV12 转换，合并 Damage 区域并按 32×16 工作组及色度边界扩展，使用 vkCmdDispatchBase 复用已编译 Shader；首帧、未知/大区域、旋转、缩放、SHM 及周期刷新仍全帧转换。`PICO_DESKTOP_GPU_ADAPTIVE=0` 禁用 GPU 调速；`PICO_DESKTOP_PARTIAL_DAMAGE=0` 禁用局部转换；`PICO_DESKTOP_NVENC_PRESET=p2` 或 `p1` 可优先降低编码成本（默认 P3 保持画质）。常规 ABR 与五秒性能统计已降为 DEBUG，使用 `RUST_LOG=pico_connect_linux::desktop::native_desktop=debug` 查看。局部转换不等于局部传输或 ROI 编码。

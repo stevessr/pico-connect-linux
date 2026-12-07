@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <dlfcn.h>
 #include <unistd.h>
 #include <vector>
@@ -420,6 +421,13 @@ private:
         // P1 + ULTRA_LOW_LATENCY finishes 2x 1600x1600 HEVC eyes in ~3.8 ms (rock-solid 90.0 FPS);
         // P4 + Spatial AQ took ~9.7 ms for 2 eyes, blowing the 11.1 ms 90 Hz budget and dropping to 84 FPS.
         GUID preset_guid = desktop_pitch_ ? NV_ENC_PRESET_P3_GUID : NV_ENC_PRESET_P1_GUID;
+        // Keep P3 as the quality default; latency/power-sensitive desktops may
+        // explicitly pick P2 or P1. Never affect the SteamVR preset.
+        if (desktop_pitch_) {
+            const char* preset = std::getenv("PICO_DESKTOP_NVENC_PRESET");
+            if (preset && std::strcmp(preset, "p1") == 0) preset_guid = NV_ENC_PRESET_P1_GUID;
+            else if (preset && std::strcmp(preset, "p2") == 0) preset_guid = NV_ENC_PRESET_P2_GUID;
+        }
         NV_ENC_TUNING_INFO tuning = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
 
         NV_ENC_PRESET_CONFIG preset_cfg{};

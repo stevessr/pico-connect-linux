@@ -55,6 +55,75 @@ impl DesktopAbr {
     pub(super) fn applied(&mut self, actual: u32) { self.current = actual; }
 }
 
+/// GPU-side frame budget control. Only real converted+encoded frames are
+/// sampled; a static desktop or a network stall is not GPU overload.
+pub(super) struct GpuPacing {
+    max: u32,
+    pub(super) fps: u32,
+    ema_us: u64,
+    busy: u8,
+    healthy: u8,
+}
+impl GpuPacing {
+    pub(super) fn new(fps: u32) -> Self {
+        let max = fps.clamp(1, 144);
+        Self { max, fps: max, ema_us: 0, busy: 0, healthy: 0 }
+    }
+    pub(super) fn sample(&mut self, processing_us: u64) -> Option<u32> {
+        if processing_us == 0 { return None; }
+        self.ema_us = if self.ema_us == 0 { processing_us } else {
+            (self.ema_us * 7 + processing_us) / 8
+        };
+        let budget = 1_000_000 / u64::from(self.fps);
+        let old = self.fps;
+        if self.ema_us * 100 > budget * 82 {
+            self.busy = self.busy.saturating_add(1);
+            self.healthy = 0;
+            if self.busy >= 8 {
+                let floor = self.max.min(30);
+                self.fps = ((old * 4 / 5).max(floor)).min(old);
+                self.busy = 0;
+            }
+        } else if self.ema_us * 100 < budget * 55 {
+            self.busy = 0;
+            self.healthy = self.healthy.saturating_add(1);
+            if self.healthy >= 32 {
+                self.fps = (old + (old / 8).max(5)).min(self.max);
+                self.healthy = 0;
+            }
+        } else { self.busy = 0; self.healthy = 0; }
+        (old != self.fps).then_some(self.fps)
+    }
+}
+
+/// Bounding box of buffer-space damage. Reject malformed rectangles rather
+/// than risking a stale NV12 tile. Coordinates are exclusive on the far edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DamageRect { pub x0: u32, pub y0: u32, pub x1: u32, pub y1: u32 }
+impl DamageRect {
+    pub(super) fn from_xywh(x: u32, y: u32, w: u32, h: u32) -> Option<Self> {
+        if w == 0 || h == 0 { return None; }
+        Some(Self { x0: x, y0: y, x1: x.checked_add(w)?, y1: y.checked_add(h)? })
+    }
+    pub(super) fn union(self, other: Self) -> Self {
+        Self { x0: self.x0.min(other.x0), y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1), y1: self.y1.max(other.y1) }
+    }
+    /// One existing shader workgroup covers 32x16 output pixels. Align outwards
+    /// to preserve 2x2 chroma blocks and packed 4-byte stores.
+    pub(super) fn workgroups(self, width: u32, height: u32) -> Option<[u32; 4]> {
+        if self.x0 >= self.x1 || self.y0 >= self.y1 || self.x1 > width || self.y1 > height {
+            return None;
+        }
+        // Include one adjacent pixel for bilinear filtering at pixel centres.
+        let x = self.x0.saturating_sub(1) / 32;
+        let y = self.y0.saturating_sub(1) / 16;
+        let end_x = self.x1.saturating_add(1).min(width).div_ceil(32);
+        let end_y = self.y1.saturating_add(1).min(height).div_ceil(16);
+        Some([x, y, end_x - x, end_y - y])
+    }
+}
+
 /// Never trust an empty allocated damage meta until the producer has sent a
 /// positive region. Unknown metadata is always treated as changed.
 #[derive(Default)]
@@ -90,6 +159,26 @@ mod tests {
         let f = DesktopNetworkFeedback { rtt_us: 3_000, unsent_bytes: 300_000, ..Default::default() };
         assert_eq!(a.update_with_pressure(f, 0), None);
         assert_eq!(a.update_with_pressure(f, 0), Some(38_000));
+    }
+    #[test]
+    fn gpu_pacing_reduces_overload_then_recovers_without_changing_bitrate() {
+        let mut p = GpuPacing::new(90);
+        for _ in 0..8 { p.sample(13_000); }
+        assert_eq!(p.fps, 72);
+        for _ in 0..100 { p.sample(2_000); }
+        assert_eq!(p.fps, 90);
+        let mut p = GpuPacing::new(24);
+        for _ in 0..100 { p.sample(50_000); }
+        assert_eq!(p.fps, 24);
+    }
+    #[test]
+    fn damage_workgroups_include_chroma_and_filter_margin() {
+        let a = DamageRect::from_xywh(32, 16, 1, 1).unwrap();
+        assert_eq!(a.workgroups(1920, 1080), Some([0, 0, 2, 2]));
+        let b = DamageRect::from_xywh(100, 100, 4, 4).unwrap();
+        assert_eq!(a.union(b).workgroups(1920, 1080), Some([0, 0, 4, 7]));
+        assert!(DamageRect::from_xywh(u32::MAX, 0, 2, 2).is_none());
+        assert!(b.workgroups(100, 100).is_none());
     }
     #[test]
     fn damage_requires_positive_evidence_and_unknown_is_dirty() {
