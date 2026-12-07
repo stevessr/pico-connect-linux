@@ -22,7 +22,7 @@ No PICO account sign-in is required; all communication stays on the local networ
 | **WiFi** | Virtual Displays | ✅ Working |
 | **WiFi** | Keyboard & Mouse Sharing (PCH) | ✅ Working |
 | **WiFi** | VR Streaming & Hand Tracking | ✅ Working |
-| **WiFi** | VR Foveated Streaming (eye-tracked) | ✅ Working |
+| **WiFi** | VR Foveated Streaming (eye-tracked) + VR Foveated Rendering (SteamVR OpenXR + OpenVR) | ✅ Working |
 | **WiFi** | SteamVR Hand Tracking Enhancements (gestures, steady pinch clicks, smoothing; from [PICO Enhancements](https://github.com/doxtor6/pico-connect-enhancements)) | ✅ Working |
 | **WiFi** | Controllers (desktop input & SteamVR) | ✅ Working |
 | **WiFi** | Built-in VRCFT Protocol (Face & Eye Tracking) | ✅ Working |
