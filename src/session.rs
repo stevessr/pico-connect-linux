@@ -4763,7 +4763,7 @@ impl PeerSession {
         fps: u32,
         bitrate: u32,
     ) -> Option<bool> {
-        let (stream_id, vch, cur_w, cur_h, cur_fps, cur_bitrate, existing_tx_ch) = self
+        let (stream_id, vch, cur_w, cur_h, cur_fps, cur_bitrate, cur_render_w, existing_tx_ch) = self
             .desktop_video_streams
             .get(display_id)
             .and_then(|vs| {
@@ -4784,6 +4784,7 @@ impl PeerSession {
                     codec_cfg.height,
                     codec_cfg.fps,
                     codec_cfg.bitrate_kbps,
+                    vs.render_width,
                     Arc::clone(tx_ch),
                 ))
             })?;
@@ -4793,14 +4794,11 @@ impl PeerSession {
         let stream_width = geometry.coded_width;
 
         let unchanged = cur_w == stream_width as i32
+            && cur_render_w == geometry.render_width as i32
             && cur_h == height as i32
             && cur_fps == fps as i32
             && cur_bitrate == bitrate as i32;
         if unchanged {
-            if let Some(vs) = self.desktop_video_streams.get_mut(display_id) {
-                vs.render_width = geometry.render_width as i32;
-                vs.effective_width = geometry.coded_width as i32;
-            }
             self.input.set_display_stream_x_scale(display_id, width, geometry.input_pad);
             return Some(false);
         }
