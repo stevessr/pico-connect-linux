@@ -826,16 +826,6 @@ impl PeerSession {
         }
     }
 
-    /// PICO Connect 10.6.6 (PICO 4 Ultra) reports swapped thumbstick axes in
-    /// `ControllerButtonEvent`; the desktop joystick scroll compensates for it.
-    fn is_legacy_10_6_6(&self) -> bool {
-        self.hmd_device_info.as_ref().is_some_and(|d| {
-            ["PICO 4 Ultra", "A9210", "P4U"]
-                .iter()
-                .any(|n| d.device_name.trim().eq_ignore_ascii_case(n))
-        })
-    }
-
     /// Run the session event loop until the peer disconnects.
     /// If `initiate_handshake` is true (e.g. outbound TCP connection), proactively sends
     /// `ConnectPeerServiceReq` on channel 0.
@@ -855,6 +845,7 @@ impl PeerSession {
         let mut clocksync_tick =
             tokio::time::interval_at(now + Duration::from_secs(3), Duration::from_secs(3));
         let mut joystick_scroll_tick = tokio::time::interval(Duration::from_millis(16));
+        let mut shared_monitors = self.vdisp_mgr.subscribe_shared();
         joystick_scroll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut clock_seq: u32 = 1;
 
@@ -1016,12 +1007,25 @@ impl PeerSession {
                         }
                     }
                 }
+                Ok(()) = shared_monitors.changed() => {
+                    // The user (re)chose the monitors to share: update the headset's list.
+                    if self.peer_connected && !self.displays.is_empty() {
+                        let ev = UpdateDisplayLayoutEvent {
+                            display_info: self.displays_for_hmd(&self.displays),
+                        };
+                        info!(shared = ?self.vdisp_mgr.shared_physical(), "shared monitors changed: updating the headset's display list");
+                        if let Err(e) = self.send_switch_notify(event_types::UPDATE_DISPLAY_LAYOUT, &ev).await {
+                            warn!("UpdateDisplayLayoutEvent: {e}");
+                        }
+                    }
+                }
                 _ = joystick_scroll_tick.tick(),
-                    if self.input.joystick_scroll_active()
+                    if (self.input.joystick_scroll_active() || self.input.click_release_pending())
                         && self.active_vr.is_none()
                         && !self.active_desktop.is_empty()
                         && !self.pch_requested_by_pc =>
                 {
+                    self.input.tick_click_release();
                     self.input.tick_joystick_scroll();
                 }
                 _ = clocksync_tick.tick() => {
@@ -3373,8 +3377,7 @@ impl PeerSession {
                         && !self.active_desktop.is_empty()
                         && !self.pch_requested_by_pc
                     {
-                        self.input
-                            .handle_controller_button(&ev, self.is_legacy_10_6_6());
+                        self.input.handle_controller_button(&ev);
                     }
                 }
             }
@@ -4283,8 +4286,22 @@ impl PeerSession {
     /// Displays as reported to the headset: the refresh rate is capped at the desktop frame rate
     /// set in the GUI, so the headset asks for exactly that many frames per second and the
     /// capture, the encoder and the headset run at one rate.
+    /// The display list for the headset: monitors not shared in the ScreenCast dialog are
+    /// left out (they could only show a placeholder), and refresh rates are capped.
     fn displays_for_hmd(&self, displays: &[DisplayInfo]) -> Vec<DisplayInfo> {
-        cap_refresh_rates(displays, self.cfg.desktop_fps)
+        let shared = self.vdisp_mgr.shared_physical();
+        let visible: Vec<DisplayInfo> = displays
+            .iter()
+            .filter(|d| {
+                d.display_type
+                    != crate::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePhysical as i32
+                    || shared
+                        .as_ref()
+                        .is_none_or(|ids| ids.contains(&d.display_id))
+            })
+            .cloned()
+            .collect();
+        cap_refresh_rates(&visible, self.cfg.desktop_fps)
     }
 
     fn stop_audio_streams(&mut self) {

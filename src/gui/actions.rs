@@ -331,6 +331,34 @@ impl Gui {
         });
     }
 
+    /// Show the system dialog to choose which monitors the headset may stream.
+    pub fn reselect_monitors(&mut self) {
+        let Some(mgr) = self.core.handle.as_ref().map(|h| h.vdisp_mgr.clone()) else {
+            let m = self.t("请先启动服务", "Start the service first").to_owned();
+            self.toast(m, false);
+            return;
+        };
+        let tx = self.core.tx.clone();
+        let (ok_zh, ok_en) = ("已更新共享的显示器", "Shared monitors updated");
+        let fail = self
+            .t("未更改共享的显示器", "Shared monitors unchanged")
+            .to_owned();
+        let ok = self.t(ok_zh, ok_en).to_owned();
+        self.core.rt.spawn(async move {
+            let displays = tokio::task::spawn_blocking(detect_displays)
+                .await
+                .unwrap_or_default();
+            match mgr.reselect_physical_monitors(displays).await {
+                Ok(ids) => {
+                    let _ = tx.send(Event::Toast(format!("{ok}: {}", ids.join(", ")), true));
+                }
+                Err(e) => {
+                    let _ = tx.send(Event::Toast(format!("{fail} ({e})"), false));
+                }
+            }
+        });
+    }
+
     pub fn sync_layout_to_hmd(&mut self) {
         if self.core.handle.is_some() {
             self.send(TrackingControlCmd::UpdateDisplayLayout(

@@ -18,7 +18,7 @@ use ashpd::desktop::screencast::{
     StartCastOptions,
 };
 use ashpd::desktop::{CreateSessionOptions, PersistMode, Session};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, watch};
 use tracing::{info, warn};
 
 use crate::desktop::display::detect_logical_rects;
@@ -82,6 +82,9 @@ pub struct VirtualDisplayManager {
     physical_in_flight: Arc<AtomicBool>,
     physical_notify: Arc<Notify>,
     next_id: Arc<AtomicU64>,
+    /// Physical display ids shared in the ScreenCast dialog; `None` while unknown (no session
+    /// yet, or a compositor whose streams cannot be matched to monitors).
+    shared: Arc<watch::Sender<Option<Vec<String>>>>,
 }
 
 impl Default for VirtualDisplayManager {
@@ -91,6 +94,7 @@ impl Default for VirtualDisplayManager {
             physical: Arc::new(Mutex::new(None)),
             physical_in_flight: Arc::new(AtomicBool::new(false)),
             physical_notify: Arc::new(Notify::new()),
+            shared: Arc::new(watch::channel(None).0),
             next_id: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -214,7 +218,7 @@ impl VirtualDisplayManager {
         if self.physical.lock().await.is_some() {
             return;
         }
-        match Self::open_physical_portal(displays).await {
+        match Self::open_physical_portal(displays, false).await {
             Ok(state) => {
                 info!(
                     mapped = ?state.nodes,
@@ -222,6 +226,7 @@ impl VirtualDisplayManager {
                 );
                 let mut guard = self.physical.lock().await;
                 if guard.is_none() {
+                    self.publish_shared(&state);
                     *guard = Some(state);
                 } else {
                     let _ = state.session.close().await;
@@ -233,7 +238,12 @@ impl VirtualDisplayManager {
         }
     }
 
-    async fn open_physical_portal(displays: &[DisplayInfo]) -> Result<PhysicalPortalState> {
+    /// Open the physical-monitor ScreenCast session. With `ask_again` the saved restore token
+    /// is not used, so the portal shows its monitor dialog.
+    async fn open_physical_portal(
+        displays: &[DisplayInfo],
+        ask_again: bool,
+    ) -> Result<PhysicalPortalState> {
         let proxy = Screencast::new()
             .await
             .context("connecting to org.freedesktop.portal.ScreenCast")?;
@@ -242,7 +252,11 @@ impl VirtualDisplayManager {
             .await
             .context("ScreenCast CreateSession")?;
 
-        let saved_token = load_restore_token();
+        let saved_token = if ask_again {
+            None
+        } else {
+            load_restore_token()
+        };
         let select_opts = SelectSourcesOptions::default()
             .set_cursor_mode(CursorMode::EMBEDDED)
             .set_sources(SourceType::MONITOR)
@@ -491,11 +505,18 @@ impl VirtualDisplayManager {
                 backend.name()
             );
         }
+        // Only when no stream could be matched to a monitor at all: a monitor the user did not
+        // share must not stream another monitor's picture (squeezed into its size).
+        let fallback_node = if exact || !nodes.is_empty() {
+            None
+        } else {
+            first_node
+        };
         Ok(PhysicalPortalState {
             proxy,
             session,
             nodes,
-            fallback_node: if exact { None } else { first_node },
+            fallback_node,
             displays: displays.to_vec(),
         })
     }
@@ -681,6 +702,55 @@ impl VirtualDisplayManager {
             }
         }
         None
+    }
+
+    fn publish_shared(&self, state: &PhysicalPortalState) {
+        let shared = state.fallback_node.is_none().then(|| {
+            let mut ids: Vec<String> = state.nodes.keys().cloned().collect();
+            ids.sort();
+            ids
+        });
+        self.shared.send_if_modified(|cur| {
+            let changed = *cur != shared;
+            *cur = shared;
+            changed
+        });
+    }
+
+    /// Physical display ids the user shared (`None` while unknown: then show every monitor).
+    pub fn shared_physical(&self) -> Option<Vec<String>> {
+        self.shared.borrow().clone()
+    }
+
+    /// Notified whenever the set of shared physical monitors changes.
+    pub fn subscribe_shared(&self) -> watch::Receiver<Option<Vec<String>>> {
+        self.shared.subscribe()
+    }
+
+    /// Show the ScreenCast monitor dialog again (ignoring the saved choice) so the user can
+    /// change which monitors are shared. Returns the shared display ids. If the dialog is
+    /// cancelled the previous choice is restored.
+    pub async fn reselect_physical_monitors(
+        &self,
+        displays: Vec<DisplayInfo>,
+    ) -> Result<Vec<String>> {
+        if let Some(old) = self.physical.lock().await.take() {
+            let _ = old.session.close().await;
+        }
+        match Self::open_physical_portal(&displays, true).await {
+            Ok(state) => {
+                info!(mapped = ?state.nodes, "Wayland ScreenCast physical monitors re-selected");
+                self.publish_shared(&state);
+                let mut ids: Vec<String> = state.nodes.keys().cloned().collect();
+                ids.sort();
+                *self.physical.lock().await = Some(state);
+                Ok(ids)
+            }
+            Err(e) => {
+                self.ensure_physical_monitors(&displays).await;
+                Err(e)
+            }
+        }
     }
 
     /// Drop the physical-monitor ScreenCast session (its streams can end when monitors are

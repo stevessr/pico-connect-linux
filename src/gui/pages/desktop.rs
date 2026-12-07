@@ -190,6 +190,12 @@ pub fn view(s: &Gui, k: &Kit) -> El {
                     .on_press(|s: &mut Gui| s.rescan_displays())
                     .build(k),
             )
+            .child(
+                Button::new(s.t("选择共享的显示器", "Choose shared monitors"))
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut Gui| s.reselect_monitors())
+                    .build(k),
+            )
             .child(spacer())
             .child(
                 Button::new(s.t("新建虚拟显示器", "New virtual display"))

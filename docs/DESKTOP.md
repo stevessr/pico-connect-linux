@@ -7,13 +7,20 @@
 | Headset action | On the PC |
 | :--- | :--- |
 | Point at the screen | The mouse cursor follows (on niri only with `PICO_POINTER_HOVER=1`, see below) |
-| Quick tap / pinch | Left click |
-| Press and move | Left-button drag |
+| Quick tap / pinch / trigger | Left click (the pointer stays put while you press, so trigger jitter does not turn it into a drag) |
+| Press and move | Left-button drag, starting where the press went down |
 | Press and hold still, then release | Right click (default hold time 450 ms) |
-| Controller thumbstick | Scrolls the window under the pointer |
+| Controller A / X | Right button (held as long as the button) |
+| Controller thumbstick | Mouse wheel: whole notches, faster the further it is pushed |
 | Headset keyboard | Typed on the PC (full key mapping) |
 
 When keyboard & mouse sharing (PCH) ends, any keys or buttons still held on the headset are released.
+
+## Choosing monitors (KDE)
+
+On KDE, the system screen-sharing dialog decides which monitors the headset can stream. The headset only
+lists monitors shared there. To share another monitor later, press *Choose shared monitors* on the GUI's
+*Desktop* page. The dialog opens again and the headset's list updates without reconnecting.
 
 ## Audio
 
@@ -29,7 +36,8 @@ speakers / microphone.
 | `PICO_LONG_PRESS_MS=600` | Hold time for the long-press right click, in milliseconds |
 | `PICO_JOYSTICK_SCROLL=0` | Disable thumbstick scrolling |
 | `PICO_JOYSTICK_SCROLL_SPEED=1.5` | Thumbstick scroll speed |
-| `PICO_JOYSTICK_SCROLL_INVERT=…` / `PICO_JOYSTICK_SWAP_AXES=…` | Invert / swap thumbstick axes |
+| `PICO_JOYSTICK_SCROLL_INVERT=…` | Invert the thumbstick's vertical scroll direction |
+| `PICO_JOYSTICK_SWAP_AXES=0` | The headset reports the stick with swapped axes, so this is compensated by default; `0` turns the compensation off |
 | `PICO_POINTER_HOVER=1` | niri: also move the host pointer while the headset ray only hovers |
 | `PICO_VAAPI_LOW_POWER=0` | niri screencopy: disable Intel `low_power` VA-API encoding |
 | `PICO_PW_NODE=<id>` | Capture a specific PipeWire node instead of the detected monitor |
