@@ -453,4 +453,30 @@ public:
     }
 };
 
+// ---- Hand / controller priority --------------------------------------------------------------
+// The headset only reports live hand joints while its active input device is hands, so live hand
+// data is the input-mode signal. PICO 4 Ultra keeps the controllers tracked (poses valid) in that
+// mode too - they are usually still lying on the desk - so "controllers inactive" cannot be used
+// as the switch. A short hold keeps a one-frame hand tracking dropout (an occluded finger) from
+// flapping the controller and hand devices.
+struct HandPriority {
+    bool hands = false;
+    uint64_t lastLiveMs = 0;
+
+    bool Update(bool handLiveNow, uint64_t now, uint64_t holdMs = 300) {
+        if (handLiveNow) {
+            lastLiveMs = now;
+            hands = true;
+        } else if (hands && (now < lastLiveMs || now - lastLiveMs > holdMs)) {
+            hands = false;
+        }
+        return hands;
+    }
+
+    void Reset() {
+        hands = false;
+        lastLiveMs = 0;
+    }
+};
+
 }  // namespace hg
