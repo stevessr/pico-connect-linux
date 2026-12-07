@@ -1698,6 +1698,7 @@ impl PeerSession {
 
     fn release_pch_on_disconnect(&mut self) {
         self.input.release_buttons();
+        self.input.release_headset_keys();
         if self.pch_requested_by_pc {
             self.pch_requested_by_pc = false;
             self.pch_activated_at = None;
@@ -1924,6 +1925,7 @@ impl PeerSession {
                 }
                 if active {
                     self.input.release_buttons();
+        self.input.release_headset_keys();
                 }
                 self.pch_requested_by_pc = active;
                 self.pch_activated_at = if active { Some(Instant::now()) } else { None };
@@ -1964,6 +1966,7 @@ impl PeerSession {
                 }
                 if active {
                     self.input.release_buttons();
+        self.input.release_headset_keys();
                 }
                 self.pch_requested_by_pc = active;
                 self.pch_activated_at = if active { Some(Instant::now()) } else { None };
@@ -2043,7 +2046,7 @@ impl PeerSession {
             }
             TrackingControlCmd::SetTouchInput(enable) => {
                 self.cfg.desktop_touch = enable;
-                self.input.set_touch_mode(enable);
+                self.input.switch_touch_mode(enable, &self.displays);
             }
             TrackingControlCmd::SetSyncLayoutToOs(enable) => {
                 self.cfg.sync_layout_to_os = enable;
