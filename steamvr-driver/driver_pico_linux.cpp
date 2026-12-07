@@ -53,7 +53,7 @@
 namespace {
 
 constexpr uint32_t kBridgeMagic = 0x5049434Fu; // "PICO"
-constexpr uint32_t kBridgeVersion = 8u;
+constexpr uint32_t kBridgeVersion = 9u;
 constexpr uint32_t kShmMagic = 0x50564B46u;    // "PVKF"
 constexpr uint32_t kEncodedMagic = 0x50454E43u; // "PENC"
 constexpr size_t kShmHeaderSize = 128;
@@ -101,7 +101,7 @@ inline bool HandDataLive(const BridgeHandData& hand) {
     return hand.active != 0 && (hand.joint_valid_mask & ((1u << 0) | (1u << 1))) != 0;
 }
 
-// Must match `BridgeTrackingPacket` in `src/vr/steamvr_bridge.rs` (2496 bytes).
+// Must match `BridgeTrackingPacket` in `src/vr/steamvr_bridge.rs` (2520 bytes).
 struct BridgeTrackingPacket {
     uint32_t magic;
     uint32_t version;
@@ -159,9 +159,11 @@ struct BridgeTrackingPacket {
     float left_battery;
     float right_battery;
     uint32_t battery_pad;
+    float left_lin_acc[3];
+    float right_lin_acc[3];
     BridgeBodyTrackerData body_trackers[kBodyTrackerCount];
 };
-static_assert(sizeof(BridgeTrackingPacket) == 2496, "BridgeTrackingPacket must be 2496 bytes");
+static_assert(sizeof(BridgeTrackingPacket) == 2520, "BridgeTrackingPacket must be 2520 bytes");
 
 // Wire header sent over `vr-encoded.sock` (followed immediately by `payload_len` NAL/OBU bytes).
 // Must match `EncodedEyePacketHeader` in `src/vr/steamvr_bridge.rs` (104 bytes).
@@ -265,6 +267,102 @@ std::string GetBridgeSocketPath() { return GetDataDir() + "/vr-bridge.sock"; }
 std::string GetShmFramePath() { return GetDataDir() + "/vr-frames.shm"; }
 std::string GetEncodedSocketPath() { return GetDataDir() + "/vr-encoded.sock"; }
 std::string GetDriverConfigPath() { return GetDataDir() + "/driver-config.txt"; }
+
+// Wi-Fi streaming ET-AADT follows the eye-tracking gaze unless `PICO_STREAM_LIVE_GAZE=0` or the
+// `stream-live-gaze` file (written by the GUI / CLI) holds 0. The file is re-read at most once a
+// second, so switching it needs no SteamVR restart.
+bool StreamLiveGazeEnabled() {
+    if (const char* env = std::getenv("PICO_STREAM_LIVE_GAZE")) return env[0] != '0';
+    static std::atomic<int64_t> next_check_ns{0};
+    static std::atomic<bool> enabled{true};
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    if (now >= next_check_ns.load(std::memory_order_relaxed)) {
+        next_check_ns.store(now + 1000000000LL, std::memory_order_relaxed);
+        int v = 1;
+        if (FILE* fp = std::fopen((GetDataDir() + "/stream-live-gaze").c_str(), "r")) {
+            if (std::fscanf(fp, "%d", &v) != 1) v = 1;
+            std::fclose(fp);
+        }
+        enabled.store(v != 0, std::memory_order_relaxed);
+    }
+    return enabled.load(std::memory_order_relaxed);
+}
+
+// Keep the previous streaming gaze until the new one moves more than the deadband.
+// With `PICO_STREAM_GAZE_TRACE=1`: one vrserver.txt line per move of the streaming foveation
+// centre (at most 10 a second), with the direction relative to straight ahead, to check that the
+// sharp region follows the eyes.
+void LogStreamGazeMove(const float used_l[2], const float used_r[2], const float raw_l[2],
+                       const float raw_r[2]) {
+    static const bool trace = [] {
+        const char* env = std::getenv("PICO_STREAM_GAZE_TRACE");
+        return env && env[0] == '1';
+    }();
+    if (!trace) return;
+    static std::chrono::steady_clock::time_point last{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::milliseconds(100)) return;
+    last = now;
+    auto* log = vr::VRDriverLog();
+    if (!log) return;
+    // Straight ahead is about (0.5986, 0.5) / (0.4014, 0.5) per eye, so the mean is ~(0.5, 0.5);
+    // y grows downwards.
+    const float dx = (raw_l[0] + raw_r[0]) * 0.5f - 0.5f;
+    const float dy = (raw_l[1] + raw_r[1]) * 0.5f - 0.5f;
+    const char* dir = "centre";
+    if (std::max(std::fabs(dx), std::fabs(dy)) > 0.04f) {
+        dir = std::fabs(dx) >= std::fabs(dy) ? (dx > 0 ? "right" : "left") : (dy > 0 ? "down" : "up");
+    }
+    char msg[256];
+    std::snprintf(msg, sizeof(msg),
+                  "[pico_linux] Gaze move: dir=%s used L=[%.3f,%.3f] R=[%.3f,%.3f] raw L=[%.3f,%.3f] "
+                  "R=[%.3f,%.3f]\n",
+                  dir, used_l[0], used_l[1], used_r[0], used_r[1], raw_l[0], raw_l[1], raw_r[0],
+                  raw_r[1]);
+    log->Log(msg);
+}
+
+// Returns whether the held gaze moved.
+bool HoldStreamGaze(float held[2], float gaze[2]) {
+    constexpr float kDeadband = 0.02f;
+    if (std::fabs(gaze[0] - held[0]) > kDeadband || std::fabs(gaze[1] - held[1]) > kDeadband) {
+        held[0] = gaze[0];
+        held[1] = gaze[1];
+        return true;
+    }
+    gaze[0] = held[0];
+    gaze[1] = held[1];
+    return false;
+}
+
+// Live gaze for the streaming ET-AADT warp: the centre without eye data (0, 0 / NaN), else
+// clamped to [0.375, 0.625] like the official PICO Connect, which keeps the warp borders
+// inside the image.
+void SanitizeStreamGaze(const float in[2], float out[2]) {
+    if (!std::isfinite(in[0]) || !std::isfinite(in[1]) || (in[0] == 0.0f && in[1] == 0.0f)) {
+        out[0] = out[1] = 0.5f;
+        return;
+    }
+    out[0] = std::clamp(in[0], 0.375f, 0.625f);
+    out[1] = std::clamp(in[1], 0.375f, 0.625f);
+}
+
+// The headset model the server recognised (`headset-model.txt`, first line), e.g. "PICO Space Pro".
+std::string LoadHeadsetModelName() {
+    std::string name = "PICO";
+    FILE* f = std::fopen((GetDataDir() + "/headset-model.txt").c_str(), "r");
+    if (!f) return name;
+    char line[128]{};
+    if (std::fgets(line, sizeof(line), f)) {
+        std::string s(line);
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+        if (!s.empty()) name = s;
+    }
+    std::fclose(f);
+    return name;
+}
 
 int64_t NowEpochMs() {
     auto now = std::chrono::system_clock::now().time_since_epoch();
@@ -2326,13 +2424,17 @@ private:
                         const int64_t avg_tl = stat_tl_used ? (stat_tl_wait_us_sum / stat_tl_used) : 0;
                         const int64_t avg_aadt = stat_enc ? (stat_aadt_us_sum / stat_enc) : 0;
                         const int64_t avg_nvenc = stat_enc ? (stat_nvenc_us_sum / stat_enc) : 0;
-                        char msg[256];
+                        char msg[384];
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus hist=%u/%u comp=%u\n",
+                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus hist=%u/%u comp=%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
                             stat_enc, stat_skip_age, stat_skip_tl, stat_tl_used,
                             static_cast<long long>(avg_tl), static_cast<long long>(avg_aadt),
-                            static_cast<long long>(avg_nvenc), stat_hist_hit, stat_enc, stat_comp);
+                            static_cast<long long>(avg_nvenc), stat_hist_hit, stat_enc, stat_comp,
+                            StreamLiveGazeEnabled() ? "live" : "locked",
+                            stream_gaze_hold_l_[0], stream_gaze_hold_l_[1],
+                            stream_gaze_hold_r_[0], stream_gaze_hold_r_[1],
+                            stream_gaze_moves_.exchange(0, std::memory_order_relaxed));
                         log->Log(msg);
                     }
                 }
@@ -2450,11 +2552,25 @@ private:
         uint32_t stride = total_w * 4u;
         if (eye_w < 4 || eye_h < 4 || bytes > kShmSlotCapacity) return false;
 
-        // Lock ET-AADT warp center to exact (0.5, 0.5), where near_gaze_border=0.3125 (k=12)
-        // and far_gaze_border=0.6875 (k=20) align identically with HMD `MeshUtils` 32x32 vertices
-        // (zero mesh seam error and zero eye-tracker latency/swimming distortion).
-        const float used_gaze_l[2] = {0.5f, 0.5f};
-        const float used_gaze_r[2] = {0.5f, 0.5f};
+        // ET-AADT warp centre. Following the eye-tracking gaze keeps whatever the user looks at
+        // at full detail, as the official PICO Connect does; locked to (0.5, 0.5) the sharp
+        // region stays in the middle and looking elsewhere shows the ~4x compressed periphery.
+        // The same gaze goes into the frame header (GazePoint2D), so the headset expands with it.
+        float used_gaze_l[2] = {0.5f, 0.5f};
+        float used_gaze_r[2] = {0.5f, 0.5f};
+        if (StreamLiveGazeEnabled()) {
+            SanitizeStreamGaze(cur_meta_l.gaze, used_gaze_l);
+            SanitizeStreamGaze(cur_meta_r.gaze, used_gaze_r);
+            // Ignore eye-tracker noise and microsaccades (~2 deg): the sharp region is far wider,
+            // and re-warping on every small wobble only makes the periphery shimmer and costs
+            // bitrate as inter prediction breaks.
+            const bool moved_l = HoldStreamGaze(stream_gaze_hold_l_, used_gaze_l);
+            const bool moved_r = HoldStreamGaze(stream_gaze_hold_r_, used_gaze_r);
+            if (moved_l || moved_r) {
+                stream_gaze_moves_.fetch_add(1, std::memory_order_relaxed);
+                LogStreamGazeMove(used_gaze_l, used_gaze_r, cur_meta_l.gaze, cur_meta_r.gaze);
+            }
+        }
 
         // Zero-copy in-VRAM Vulkan -> CUDA -> NVENC direct hardware encoding path!
         // Eliminates FFmpeg subprocesses, OS pipes, and all 6 CPU pixel copies.
@@ -4254,6 +4370,10 @@ private:
     PoseHistoryEntry pose_ring_[kPoseRingSize]{};
     uint32_t pose_ring_head_ = 0;
     pico_dp::DpEyeMetadata dp_meta_left_{};
+    // Streaming ET-AADT gaze last sent per eye (deadband, see HoldStreamGaze).
+    float stream_gaze_hold_l_[2] = {0.5f, 0.5f};
+    float stream_gaze_hold_r_[2] = {0.5f, 0.5f};
+    std::atomic<uint32_t> stream_gaze_moves_{0};
     pico_dp::DpEyeMetadata dp_meta_right_{};
     pico_dp::LinuxDpDirectOutput dp_out_;
 
@@ -4371,7 +4491,9 @@ public:
             log->Log(msg);
         }
 
-        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ModelNumber_String, "PICO 4 Ultra");
+        const std::string model = LoadHeadsetModelName();
+        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ModelNumber_String, model.c_str());
+        vr::VRDriverLog()->Log(("[pico_linux] headset model: " + model + "\n").c_str());
         vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ManufacturerName_String, "PICO");
         vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_RenderModelName_String, "generic_hmd");
         auto set_hmd_icon = [&](vr::ETrackedDeviceProperty prop, const char* suffix) {
@@ -5167,9 +5289,18 @@ public:
         vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ControllerType_String, "pico_controller");
         vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_InputProfilePath_String,
                                               "{pico_linux}/input/pico_controller_profile.json");
+        // Our own copy of the Steam Link model with the official PICO driver's tip (aim) pose,
+        // made by the server from the local SteamVR install; else the Steam Link model itself.
+        const char* own_model = is_left_ ? "pico_linux_controller_left" : "pico_linux_controller_right";
+        const std::string own_json = GetDataDir() + "/driver/resources/rendermodels/" + own_model + "/" +
+                                     own_model + ".json";
+        const std::string render_model =
+            ::access(own_json.c_str(), R_OK) == 0
+                ? std::string("{pico_linux}") + own_model
+                : std::string(is_left_ ? "{vrlink}pico_4_ultra_controller_left"
+                                       : "{vrlink}pico_4_ultra_controller_right");
         vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_RenderModelName_String,
-                                              is_left_ ? "{vrlink}pico_4_ultra_controller_left"
-                                                       : "{vrlink}pico_4_ultra_controller_right");
+                                              render_model.c_str());
         vr::VRProperties()->SetInt32Property(prop_container_, vr::Prop_ControllerRoleHint_Int32,
                                              is_left_ ? vr::TrackedControllerRole_LeftHand
                                                       : vr::TrackedControllerRole_RightHand);
@@ -5177,6 +5308,8 @@ public:
         vr::VRProperties()->SetInt32Property(prop_container_, vr::Prop_ControllerHandSelectionPriority_Int32, 0);
         vr::VRProperties()->SetUint64Property(prop_container_, vr::Prop_SupportedButtons_Uint64,
                                               0xFFFFFFFFFFFFFFFFULL);
+        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DeviceProvidesBatteryStatus_Bool, true);
+        vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_DeviceBatteryPercentage_Float, last_battery_);
 
         const char* side_str = is_left_ ? "left" : "right";
         auto set_icon = [&](vr::ETrackedDeviceProperty prop, const char* suffix) {
@@ -5257,10 +5390,14 @@ public:
 
     void UpdateFromBridge(bool ctrl_active, const float pos[3], const float rot[4],
                           const float lin[3], const float ang[3], uint32_t btns,
-                          float jx, float jy, float trig, float grip, float battery) {
+                          float jx, float jy, float trig, float grip, float battery, const float acc[3]) {
         if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
 
         vr::DriverPose_t p = MakePose(ctrl_active, pos, rot, lin, ang);
+        // Like the official driver: the headset's linear acceleration too (angular stays 0).
+        if (ctrl_active && acc) {
+            for (int i = 0; i < 3; ++i) p.vecAcceleration[i] = std::isfinite(acc[i]) ? acc[i] : 0.0;
+        }
         if (!ctrl_active) {
             p.deviceIsConnected = false;
             p.poseIsValid = false;
@@ -5271,9 +5408,21 @@ public:
             pose_ = p;
         }
         const bool prev_connected = was_connected_;
-        if (ctrl_active || prev_connected) {
+        // Bridge packets also go out for head poses, buttons and hands, each carrying the last
+        // controller pose. SteamVR takes every update as "the pose now" and extrapolates it with
+        // the velocity, so re-sending a pose that is a few ms old makes a moving controller jump
+        // back and forth. Only a new pose (or a connection change) is submitted, as the official
+        // driver does.
+        const bool same_pose = ctrl_active && prev_connected &&
+                               std::memcmp(pos, last_pos_, sizeof(last_pos_)) == 0 &&
+                               std::memcmp(rot, last_rot_, sizeof(last_rot_)) == 0;
+        if ((ctrl_active || prev_connected) && !same_pose) {
             vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, p, sizeof(vr::DriverPose_t));
             was_connected_ = ctrl_active;
+            if (ctrl_active) {
+                std::memcpy(last_pos_, pos, sizeof(last_pos_));
+                std::memcpy(last_rot_, rot, sizeof(last_rot_));
+            }
         }
 
         auto* inp = vr::VRDriverInput();
@@ -5340,8 +5489,10 @@ public:
 
 private:
     bool is_left_;
-    bool was_connected_ = false;
     float last_battery_ = 1.0f;
+    float last_pos_[3]{};
+    float last_rot_[4]{};
+    bool was_connected_ = false;
     uint32_t object_id_ = vr::k_unTrackedDeviceIndexInvalid;
     vr::PropertyContainerHandle_t prop_container_ = vr::k_ulInvalidPropertyContainer;
     std::mutex mu_;
@@ -6129,13 +6280,13 @@ private:
                     left_ctrl_->UpdateFromBridge(pkt.left_active != 0 && !left_hands, pkt.left_pos, pkt.left_rot,
                                                  pkt.left_lin_vel, pkt.left_ang_vel, pkt.left_buttons,
                                                  pkt.left_joy_x, pkt.left_joy_y, pkt.left_trigger, pkt.left_grip,
-                                                 pkt.left_battery);
+                                                 pkt.left_battery, pkt.left_lin_acc);
                 }
                 if (right_ctrl_) {
                     right_ctrl_->UpdateFromBridge(pkt.right_active != 0 && !right_hands, pkt.right_pos, pkt.right_rot,
                                                   pkt.right_lin_vel, pkt.right_ang_vel, pkt.right_buttons,
                                                   pkt.right_joy_x, pkt.right_joy_y, pkt.right_trigger, pkt.right_grip,
-                                                  pkt.right_battery);
+                                                  pkt.right_battery, pkt.right_lin_acc);
                 }
                 if (left_hand_) {
                     if (left_hand_added_.load(std::memory_order_acquire)) {
