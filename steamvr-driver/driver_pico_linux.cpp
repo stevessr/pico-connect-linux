@@ -53,7 +53,7 @@
 namespace {
 
 constexpr uint32_t kBridgeMagic = 0x5049434Fu; // "PICO"
-constexpr uint32_t kBridgeVersion = 9u;
+constexpr uint32_t kBridgeVersion = 10u;
 constexpr uint32_t kShmMagic = 0x50564B46u;    // "PVKF"
 constexpr uint32_t kEncodedMagic = 0x50454E43u; // "PENC"
 constexpr size_t kShmHeaderSize = 128;
@@ -101,7 +101,7 @@ inline bool HandDataLive(const BridgeHandData& hand) {
     return hand.active != 0 && (hand.joint_valid_mask & ((1u << 0) | (1u << 1))) != 0;
 }
 
-// Must match `BridgeTrackingPacket` in `src/vr/steamvr_bridge.rs` (2520 bytes).
+// Must match `BridgeTrackingPacket` in `src/vr/steamvr_bridge.rs` (2536 bytes).
 struct BridgeTrackingPacket {
     uint32_t magic;
     uint32_t version;
@@ -161,9 +161,11 @@ struct BridgeTrackingPacket {
     uint32_t battery_pad;
     float left_lin_acc[3];
     float right_lin_acc[3];
+    uint32_t gaze_valid;
+    float gaze_dir[3];
     BridgeBodyTrackerData body_trackers[kBodyTrackerCount];
 };
-static_assert(sizeof(BridgeTrackingPacket) == 2520, "BridgeTrackingPacket must be 2520 bytes");
+static_assert(sizeof(BridgeTrackingPacket) == 2536, "BridgeTrackingPacket must be 2536 bytes");
 
 // Wire header sent over `vr-encoded.sock` (followed immediately by `payload_len` NAL/OBU bytes).
 // Must match `EncodedEyePacketHeader` in `src/vr/steamvr_bridge.rs` (104 bytes).
@@ -267,6 +269,13 @@ std::string GetBridgeSocketPath() { return GetDataDir() + "/vr-bridge.sock"; }
 std::string GetShmFramePath() { return GetDataDir() + "/vr-frames.shm"; }
 std::string GetEncodedSocketPath() { return GetDataDir() + "/vr-encoded.sock"; }
 std::string GetDriverConfigPath() { return GetDataDir() + "/driver-config.txt"; }
+
+// Eye gaze is offered to SteamVR apps unless `PICO_STEAMVR_EYE_TRACKING=0` (read once, at HMD
+// activation).
+bool SteamVrEyeTrackingEnabled() {
+    const char* env = std::getenv("PICO_STEAMVR_EYE_TRACKING");
+    return !(env && env[0] == '0');
+}
 
 // Wi-Fi streaming ET-AADT follows the eye-tracking gaze unless `PICO_STREAM_LIVE_GAZE=0` or the
 // `stream-live-gaze` file (written by the GUI / CLI) holds 0. The file is re-read at most once a
@@ -4509,6 +4518,21 @@ public:
         set_hmd_icon(vr::Prop_NamedIconPathDeviceNotReady_String, "off.png");
         set_hmd_icon(vr::Prop_NamedIconPathDeviceStandby_String, "off.png");
         set_hmd_icon(vr::Prop_NamedIconPathDeviceAlertLow_String, "ready_low.png");
+        // Eye gaze for apps (OpenXR XR_EXT_eye_gaze_interaction, eye-tracked foveated rendering),
+        // declared like Valve's Steam Link driver does: the property plus an `/eyetracking`
+        // component on the HMD.
+        if (SteamVrEyeTrackingEnabled() && model != "PICO 4 Ultra") {
+            if (auto* inp = vr::VRDriverInput()) {
+                const vr::EVRInputError err =
+                    inp->CreateEyeTrackingComponent(prop_container_, "/eyetracking", &eye_tracking_);
+                char msg[128];
+                std::snprintf(msg, sizeof(msg), "[pico_linux] /eyetracking component: err=%d\n",
+                              static_cast<int>(err));
+                vr::VRDriverLog()->Log(msg);
+                if (err != vr::VRInputError_None) eye_tracking_ = vr::k_ulInvalidInputComponentHandle;
+                else vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_SupportsXrEyeGazeInteraction_Bool, true);
+            }
+        }
         vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_UserIpdMeters_Float, last_ipd_);
         vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_UserHeadToEyeDepthMeters_Float, 0.0f);
         vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_DisplayFrequency_Float, fps_);
@@ -4569,8 +4593,26 @@ public:
         return pose_;
     }
 
+    // Same shape as Valve's Steam Link driver: origin at the head, target along the gaze
+    // direction; all flags off (target straight ahead) while the eyes are not tracked.
+    void UpdateEyeTracking(const BridgeTrackingPacket& pkt) {
+        if (eye_tracking_ == vr::k_ulInvalidInputComponentHandle) return;
+        vr::VREyeTrackingData_t d{};
+        d.vGazeTarget = {0.0f, 0.0f, -1.0f};
+        const float n2 = pkt.gaze_dir[0] * pkt.gaze_dir[0] + pkt.gaze_dir[1] * pkt.gaze_dir[1] +
+                         pkt.gaze_dir[2] * pkt.gaze_dir[2];
+        const bool valid = pkt.gaze_valid != 0 && std::isfinite(n2) && n2 > 0.25f;
+        if (valid) {
+            const float inv = 1.0f / std::sqrt(n2);
+            d.bActive = d.bValid = d.bTracked = true;
+            d.vGazeTarget = {pkt.gaze_dir[0] * inv, pkt.gaze_dir[1] * inv, pkt.gaze_dir[2] * inv};
+        }
+        vr::VRDriverInput()->UpdateEyeTrackingComponent(eye_tracking_, &d, 0.0);
+    }
+
     void UpdateFromBridge(const BridgeTrackingPacket& pkt) {
         if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
+        UpdateEyeTracking(pkt);
         const float pkt_qn2 = pkt.hmd_rot[0] * pkt.hmd_rot[0] + pkt.hmd_rot[1] * pkt.hmd_rot[1] +
                               pkt.hmd_rot[2] * pkt.hmd_rot[2] + pkt.hmd_rot[3] * pkt.hmd_rot[3];
         const bool valid_hmd_quat = (pkt.hmd_active != 0) && std::isfinite(pkt_qn2) && (pkt_qn2 >= 0.5f);
@@ -4927,6 +4969,7 @@ private:
     float fps_;
     uint32_t last_dp_mode_ = 0;
     float last_ipd_ = 0.064f;
+    vr::VRInputComponentHandle_t eye_tracking_ = vr::k_ulInvalidInputComponentHandle;
     bool has_eye_to_head_ = false;
     float last_left_eye_pos_[3] = {-0.032f, 0.0f, 0.0f};
     float last_left_eye_rot_[4] = {0.0f, 0.0f, 0.0f, 1.0f};
