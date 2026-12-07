@@ -22,6 +22,7 @@ pico-connect-linux 是 PICO 互联（PICO Connect）PC 端的开源 Linux 实现
 | **WiFi** | 键鼠共享（PCH） | ✅ 正常 |
 | **WiFi** | VR 串流 & 手势追踪 | ✅ 正常 |
 | **WiFi** | SteamVR 手追优化（手势、捏合点击防偏移、防抖；来自 [PICO 手势与串流增强](https://github.com/doxtor6/pico-connect-enhancements)） | ✅ 正常 |
+| **WiFi** | 手柄（桌面输入与 SteamVR） | ✅ 正常 |
 | **WiFi** | VRCFT 集成协议（面捕 & 眼追） | ✅ 正常 |
 | **WiFi** | 音频：头显扬声器与麦克风（串流时电脑音频仅输出到头显，头显麦克风设为默认输入） | ✅ 正常 |
 | **USB** | USB 模式相关功能 | ⚠️ 不稳定（不推荐使用） |

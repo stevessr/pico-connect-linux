@@ -23,6 +23,7 @@ No PICO account sign-in is required; all communication stays on the local networ
 | **WiFi** | Keyboard & Mouse Sharing (PCH) | ✅ Working |
 | **WiFi** | VR Streaming & Hand Tracking | ✅ Working |
 | **WiFi** | SteamVR Hand Tracking Enhancements (gestures, steady pinch clicks, smoothing; from [PICO Enhancements](https://github.com/doxtor6/pico-connect-enhancements)) | ✅ Working |
+| **WiFi** | Controllers (desktop input & SteamVR) | ✅ Working |
 | **WiFi** | Built-in VRCFT Protocol (Face & Eye Tracking) | ✅ Working |
 | **WiFi** | Audio: headset speaker & microphone (PC audio is output only to the headset while streaming; the headset microphone becomes the default input) | ✅ Working |
 | **USB** | USB Mode Features | ⚠️ Unstable (not recommended) |
