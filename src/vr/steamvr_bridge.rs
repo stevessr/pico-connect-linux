@@ -24,7 +24,7 @@ use crate::proto::ps_rpc::{ControllerVibrationEvent, SideType};
 use crate::vr::session::{HAND_JOINT_COUNT, HandSnapshot, VrTrackingHub};
 
 pub const BRIDGE_MAGIC: u32 = 0x5049_434F; // "PICO"
-pub const BRIDGE_VERSION: u32 = 7;
+pub const BRIDGE_VERSION: u32 = 8;
 pub const SHM_MAGIC: u32 = 0x5056_4B46; // "PVKF" (PICO Vulkan Frame)
 pub const ENCODED_MAGIC: u32 = 0x5045_4E43; // "PENC" (Zero-copy NVENC encoded eye frame)
 pub const SHM_MAX_W: usize = 16384;
@@ -122,7 +122,7 @@ impl From<&HandSnapshot> for BridgeHandData {
     }
 }
 
-/// Binary tracking packet sent from Rust server -> C++ `driver_pico_linux.so` over `vr-bridge.sock` (1976 bytes).
+/// Binary tracking packet sent from Rust server -> C++ `driver_pico_linux.so` over `vr-bridge.sock` (2000 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BridgeTrackingPacket {
@@ -189,6 +189,9 @@ pub struct BridgeTrackingPacket {
     pub left_battery: f32,
     pub right_battery: f32,
     pub battery_pad: u32,
+    // Controller linear acceleration (m/s^2), filled into the SteamVR pose like the official driver.
+    pub left_lin_acc: [f32; 3],
+    pub right_lin_acc: [f32; 3],
 }
 
 /// Wire header sent from `driver_pico_linux.so` zero-copy NVENC over `vr-encoded.sock` (104 bytes).
@@ -213,7 +216,7 @@ pub struct EncodedEyePacketHeader {
     pub encode_finish_ms: i64,
 }
 
-const _: () = assert!(std::mem::size_of::<BridgeTrackingPacket>() == 1976);
+const _: () = assert!(std::mem::size_of::<BridgeTrackingPacket>() == 2000);
 const _: () = assert!(std::mem::size_of::<EncodedEyePacketHeader>() == 104);
 
 /// Binary haptic feedback packet sent from C++ `driver_pico_linux.so` -> Rust server.
@@ -402,6 +405,8 @@ pub fn spawn_steamvr_driver_bridge(
                                             left_battery: (snap.left_controller.battery_percent.clamp(0, 100) as f32) / 100.0,
                                             right_battery: (snap.right_controller.battery_percent.clamp(0, 100) as f32) / 100.0,
                                             battery_pad: 0,
+                                            left_lin_acc: snap.left_controller_pose.linear_acceleration,
+                                            right_lin_acc: snap.right_controller_pose.linear_acceleration,
                                         };
                                         let bytes = unsafe {
                                             std::slice::from_raw_parts(
@@ -690,7 +695,7 @@ mod tests {
     #[test]
     fn bridge_abi_struct_sizes_match_cpp() {
         assert_eq!(std::mem::size_of::<BridgeHandData>(), 792);
-        assert_eq!(std::mem::size_of::<BridgeTrackingPacket>(), 1976);
+        assert_eq!(std::mem::size_of::<BridgeTrackingPacket>(), 2000);
         assert_eq!(std::mem::size_of::<EncodedEyePacketHeader>(), 104);
         assert_eq!(std::mem::size_of::<BridgeHapticPacket>(), 20);
         assert_eq!(std::mem::size_of::<ShmFrameHeader>(), 128);

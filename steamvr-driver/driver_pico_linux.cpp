@@ -52,7 +52,7 @@
 namespace {
 
 constexpr uint32_t kBridgeMagic = 0x5049434Fu; // "PICO"
-constexpr uint32_t kBridgeVersion = 7u;
+constexpr uint32_t kBridgeVersion = 8u;
 constexpr uint32_t kShmMagic = 0x50564B46u;    // "PVKF"
 constexpr uint32_t kEncodedMagic = 0x50454E43u; // "PENC"
 constexpr size_t kShmHeaderSize = 128;
@@ -87,7 +87,7 @@ inline bool HandDataLive(const BridgeHandData& hand) {
     return hand.active != 0 && (hand.joint_valid_mask & ((1u << 0) | (1u << 1))) != 0;
 }
 
-// Must match `BridgeTrackingPacket` in `src/vr/steamvr_bridge.rs` (1976 bytes).
+// Must match `BridgeTrackingPacket` in `src/vr/steamvr_bridge.rs` (2000 bytes).
 struct BridgeTrackingPacket {
     uint32_t magic;
     uint32_t version;
@@ -144,8 +144,11 @@ struct BridgeTrackingPacket {
     float left_battery;
     float right_battery;
     uint32_t battery_pad;
+    // Controller linear acceleration (m/s^2), filled into the SteamVR pose like the official driver.
+    float left_lin_acc[3];
+    float right_lin_acc[3];
 };
-static_assert(sizeof(BridgeTrackingPacket) == 1976, "BridgeTrackingPacket must be 1976 bytes");
+static_assert(sizeof(BridgeTrackingPacket) == 2000, "BridgeTrackingPacket must be 2000 bytes");
 
 // Wire header sent over `vr-encoded.sock` (followed immediately by `payload_len` NAL/OBU bytes).
 // Must match `EncodedEyePacketHeader` in `src/vr/steamvr_bridge.rs` (104 bytes).
@@ -5086,7 +5089,7 @@ public:
 
     void UpdateFromBridge(bool ctrl_active, const float pos[3], const float rot[4],
                           const float lin[3], const float ang[3], uint32_t btns,
-                          float jx, float jy, float trig, float grip, float battery) {
+                          float jx, float jy, float trig, float grip, float battery, const float acc[3]) {
         if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
         const float bat = std::clamp(battery, 0.0f, 1.0f);
         if (std::isfinite(battery) && std::fabs(bat - last_battery_) >= 0.01f) {
@@ -5095,6 +5098,10 @@ public:
         }
 
         vr::DriverPose_t p = MakePose(ctrl_active, pos, rot, lin, ang);
+        // Like the official driver: the headset's linear acceleration too (angular stays 0).
+        if (ctrl_active && acc) {
+            for (int i = 0; i < 3; ++i) p.vecAcceleration[i] = std::isfinite(acc[i]) ? acc[i] : 0.0;
+        }
         if (!ctrl_active) {
             p.deviceIsConnected = false;
             p.poseIsValid = false;
@@ -5885,13 +5892,13 @@ private:
                     left_ctrl_->UpdateFromBridge(pkt.left_active != 0 && !left_hands, pkt.left_pos, pkt.left_rot,
                                                  pkt.left_lin_vel, pkt.left_ang_vel, pkt.left_buttons,
                                                  pkt.left_joy_x, pkt.left_joy_y, pkt.left_trigger, pkt.left_grip,
-                                                 pkt.left_battery);
+                                                 pkt.left_battery, pkt.left_lin_acc);
                 }
                 if (right_ctrl_) {
                     right_ctrl_->UpdateFromBridge(pkt.right_active != 0 && !right_hands, pkt.right_pos, pkt.right_rot,
                                                   pkt.right_lin_vel, pkt.right_ang_vel, pkt.right_buttons,
                                                   pkt.right_joy_x, pkt.right_joy_y, pkt.right_trigger, pkt.right_grip,
-                                                  pkt.right_battery);
+                                                  pkt.right_battery, pkt.right_lin_acc);
                 }
                 if (left_hand_) {
                     if (left_hand_added_.load(std::memory_order_acquire)) {

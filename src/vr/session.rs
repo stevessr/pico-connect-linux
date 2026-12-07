@@ -73,6 +73,8 @@ pub struct PoseSnapshot {
     pub position: [f32; 3],
     pub orientation: [f32; 4], // x, y, z, w
     pub linear_velocity: [f32; 3],
+    /// Linear acceleration (m/s^2); SteamVR uses it for prediction like the official driver.
+    pub linear_acceleration: [f32; 3],
     pub angular_velocity: [f32; 3],
     pub location_flags: u64,
 }
@@ -102,6 +104,7 @@ impl From<&DevicePose> for PoseSnapshot {
         let rot = p.rotation.as_ref();
         let lin = p.linear.as_ref().and_then(|m| m.velocity.as_ref());
         let ang = p.angular.as_ref().and_then(|m| m.velocity.as_ref());
+        let lin_acc = p.linear.as_ref().and_then(|m| m.acceleration.as_ref());
         Self {
             active: p.active,
             timestamp_ns: p.timestamp_ns,
@@ -111,6 +114,7 @@ impl From<&DevicePose> for PoseSnapshot {
                 .map(|q| [q.x, q.y, q.z, q.w])
                 .unwrap_or([0.0, 0.0, 0.0, 1.0]),
             linear_velocity: lin.map(|v| [v.x, v.y, v.z]).unwrap_or([0.0; 3]),
+            linear_acceleration: lin_acc.map(|v| [v.x, v.y, v.z]).unwrap_or([0.0; 3]),
             angular_velocity: ang.map(|v| [v.x, v.y, v.z]).unwrap_or([0.0; 3]),
             location_flags: p.location_flags,
         }
