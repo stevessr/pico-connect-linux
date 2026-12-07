@@ -4654,12 +4654,14 @@ impl PeerSession {
         // Cap per-display desktop bitrate at 60 Mbps on Wi-Fi and 20 Mbps on USB
         // (DP+USB-A adapter cables often link at USB 2.0; 60 Mbps saturates the gadget FIFO
         // and stalls control packets like OperateGameEnvCheckEvent during VR transitions).
-        let max_desktop_kbps = if self.sender.is_usb() { 20_000 } else { 60_000 };
-        let bitrate = if p.bitrate_kbps > 0 {
-            (p.bitrate_kbps as u32).clamp(4_000, max_desktop_kbps)
-        } else {
-            self.cfg.desktop_bitrate_kbps.clamp(4_000, max_desktop_kbps)
-        };
+        let native_wifi = !self.sender.is_usb()
+            && crate::desktop::capture::native_desktop_quality_enabled(self.cfg.capture_source, self.cfg.encoder_backend);
+        let max_desktop_kbps = if self.sender.is_usb() { 20_000 } else if native_wifi { 80_000 } else { 60_000 };
+        let requested = if p.bitrate_kbps > 0 { p.bitrate_kbps as u32 } else { self.cfg.desktop_bitrate_kbps };
+        // On the native local desktop route the host setting is a quality target,
+        // not overridden by a lower headset default. Announce the chosen rate.
+        let bitrate = if native_wifi { requested.max(self.cfg.desktop_bitrate_kbps) } else { requested }
+            .clamp(4_000, max_desktop_kbps);
 
         let mut ap = p.clone();
         ap.frame_rate = if p.frame_rate > 1000 {
@@ -4672,6 +4674,7 @@ impl PeerSession {
             height: height as f32,
             scale: 1.0,
         });
+        ap.bitrate_kbps = bitrate as i32;
         ap.reason = ok_result();
         (width, height, fps, bitrate, ap)
     }

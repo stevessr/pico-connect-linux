@@ -77,3 +77,7 @@
 ### niri 免门户原生采集（默认 Auto）
 
 原生支持构建且 NVIDIA NVENC 可用时，niri Auto 默认尝试 wlr-screencopy v3 → DMA-BUF/SHM → Vulkan → NVENC，按输出名处理物理及新建 DRM 虚拟显示器，不预先请求 ScreenCast Portal。每屏仅一个可复用原始缓冲和一个进行中的采集；静态画面通过 copy_with_damage 等待更新。支持旋转及 HEVC 右填充。DMA-BUF 导入不兼容则重试 SHM，再回退旧 wf-recorder。`PICO_NATIVE_DESKTOP=0` 禁用原生；`PICO_NATIVE_DMABUF=0` 禁用 DMA-BUF；优先使用 compositor 的 linux-dmabuf feedback 所报告的主 GPU 分配 GBM 缓冲；`PICO_SCREENCOPY_RENDER_NODE=/dev/dri/renderD129` 可手动指定分配设备。显式 `--capture pipewire` 或 `PICO_NIRI_PIPEWIRE=1` 保留一次授权及 restore token 的 Portal 路径。只有实际被头显请求串流的显示器才开始采集。当前使用 wlr-screencopy v3，尚未实现 ext-image-copy-capture。
+
+### 原生桌面画质与抗闪烁调整
+
+原生编码采用 P3、空间 AQ、三帧大小的虚拟 VBV（不增加原始帧队列）、4 秒 GOP、无 B 帧及无 lookahead。拥塞先在编码前跳过新帧，保留待发送的参考帧链；独立检测每屏的 IDR 恢复。ABR 不再把整个连接的未发送数据按单屏码率换算为积压时间；在稳定约一秒后增加 10%（最多 6 Mbps），持续拥塞才显著降低，画质下限为目标的一半或 12 Mbps（不超过目标）。原生 Wi-Fi 桌面将主机 `--desktop-bitrate` 作为至少达到的初始目标，与头显请求取较高值，上限 80 Mbps/屏；USB 保持原上限。建议三屏先用 35–45 Mbps/屏，避免同时高动态画面挤满无线链路。

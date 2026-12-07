@@ -72,6 +72,8 @@ pub(crate) struct DesktopNetworkFeedback {
     pub dropped: u64,
     pub queue_age_us: u32,
     pub unsent_bytes: u32,
+    pub pending_frames: usize,
+    pub needs_idr: bool,
 }
 
 /// Linux kernel `TCP_INFO` telemetry snapshot used for congestion detection on Wi-Fi links.
@@ -154,6 +156,7 @@ struct ChannelVideoState {
     keyframe_gated: bool,
     awaiting_keyframe: bool,
     dropped: u64,
+    native_desktop: bool,
 }
 
 #[derive(Default)]
@@ -258,7 +261,7 @@ impl QueuedVideoQueue {
             if sz > MAX_KEYFRAME_BYTES {
                 state.dropped = state.dropped.saturating_add(1);
                 state.awaiting_keyframe = state.keyframe_gated;
-                self.overflowed.store(true, Ordering::Release);
+                if !state.native_desktop { self.overflowed.store(true, Ordering::Release); }
                 return false;
             }
             state.awaiting_keyframe = false;
@@ -303,13 +306,13 @@ impl QueuedVideoQueue {
                 state.dropped = state.dropped.saturating_add(1);
                 // Preserve a queued recovery IDR and its first dependent frame.
                 // The rejected P-frame breaks the chain; accept nothing else until an IDR.
-                if desktop_age.is_none() || !state.items.front().is_some_and(|q| q.is_keyframe) {
+                if !state.native_desktop && (desktop_age.is_none() || !state.items.front().is_some_and(|q| q.is_keyframe)) {
                     state.dropped = state.dropped.saturating_add(state.items.len() as u64);
                     state.items.clear();
                     state.total_bytes = 0;
                 }
                 state.awaiting_keyframe = true;
-                self.overflowed.store(true, Ordering::Release);
+                if !state.native_desktop { self.overflowed.store(true, Ordering::Release); }
             }
             return false;
         }
@@ -363,9 +366,12 @@ impl QueuedVideoQueue {
 
     /// Purge all queued video packets (matches official `DropQueuedMediaData`).
     /// Returns `(dropped_packets, dropped_bytes, oldest_age_ms)`.
-    pub fn purge_all(&self) -> (usize, usize, u64) {
+    pub fn purge_all(&self) -> (usize, usize, u64) { self.purge_channels(true) }
+
+    fn purge_channels(&self, include_native: bool) -> (usize, usize, u64) {
         let mut g = self.inner.lock().unwrap();
-        let keys: Vec<u8> = g.channels.keys().copied().collect();
+        let keys: Vec<u8> = g.channels.iter().filter_map(|(&ch, s)|
+            (include_native || !s.native_desktop).then_some(ch)).collect();
         let mut total_cnt = 0usize;
         let mut total_bytes = 0usize;
         let mut max_oldest = 0u64;
@@ -375,7 +381,8 @@ impl QueuedVideoQueue {
             total_bytes += b;
             max_oldest = max_oldest.max(oldest);
         }
-        g.rr_order.clear();
+        if include_native { g.rr_order.clear(); }
+        else { let pending: std::collections::HashSet<u8> = g.channels.iter().filter_map(|(&ch, s)| (!s.items.is_empty()).then_some(ch)).collect(); g.rr_order.retain(|ch| pending.contains(ch)); }
         (total_cnt, total_bytes, max_oldest)
     }
 
@@ -384,12 +391,14 @@ impl QueuedVideoQueue {
     fn purge_after_dropped_frame(&self, channel: u8) -> (usize, usize, u64) {
         let mut g = self.inner.lock().unwrap();
         let dropped = g.clear_channel(channel, true);
+        let mut native = false;
         if let Some(state) = g.channels.get_mut(&channel) {
             state.awaiting_keyframe = state.keyframe_gated;
             state.dropped = state.dropped.saturating_add(1);
+            native = state.native_desktop;
         }
         g.rr_order.retain(|&ch| ch != channel);
-        self.overflowed.store(true, Ordering::Release);
+        if !native { self.overflowed.store(true, Ordering::Release); }
         dropped
     }
 
@@ -417,6 +426,14 @@ impl QueuedVideoQueue {
         (total_cnt, total_bytes, max_oldest)
     }
 
+    // Register the native producer before encoding, not after its first packet.
+    // It can skip unencoded frames when the queue is occupied and repair its own
+    // reference chain; transport-wide congestion must not flush its valid frames.
+    fn native_desktop_feedback(&self, channel: u8) -> DesktopNetworkFeedback {
+        self.inner.lock().unwrap().channels.entry(channel).or_default().native_desktop = true;
+        self.desktop_feedback(channel)
+    }
+
     fn desktop_feedback(&self, channel: u8) -> DesktopNetworkFeedback {
         let g = self.inner.lock().unwrap();
         let state = g.channels.get(&channel);
@@ -425,6 +442,8 @@ impl QueuedVideoQueue {
             retrans: self.retrans.load(Ordering::Relaxed),
             unsent_bytes: self.unsent_bytes.load(Ordering::Relaxed),
             dropped: state.map_or(0, |s| s.dropped),
+            pending_frames: state.map_or(0, |s| s.items.len()),
+            needs_idr: state.is_some_and(|s| s.awaiting_keyframe),
             queue_age_us: state.and_then(|s| s.items.front()).map_or(0, |q| q.enqueued_at.elapsed().as_micros().min(u128::from(u32::MAX)) as u32),
         }
     }
@@ -493,7 +512,7 @@ impl PeerSender {
 
     pub(crate) fn desktop_network_feedback(&self, channel: u8) -> Option<DesktopNetworkFeedback> {
         match &self.video_tx {
-            VideoTx::Managed(q) => Some(q.desktop_feedback(channel)),
+            VideoTx::Managed(q) => Some(q.native_desktop_feedback(channel)),
             VideoTx::Mpsc(_) => None,
         }
     }
@@ -1073,7 +1092,7 @@ async fn run_writer_half(
                 // 2. Poll Linux kernel TCP_INFO for RTT/cwnd saturation or retransmit spikes
                 if let Some(cur) = tcp_info {
                     if is_tcp_congested(prev_info, cur) && cooldown_ok {
-                        let (cnt, bytes, oldest) = video_queue.purge_all();
+                        let (cnt, bytes, oldest) = video_queue.purge_channels(false);
                         if cnt > 0 {
                             warn!(
                                 peer = %peer_addr,
@@ -1598,6 +1617,25 @@ mod tests {
         assert!(q.take_overflowed());
         assert!(q.push_frame(pkt(3), true));
         assert!(q.push_frame(pkt(3), false));
+    }
+
+    #[test]
+    fn native_desktop_congestion_preserves_reference_prefix_and_other_displays() {
+        let q = QueuedVideoQueue::new();
+        let pkt = |channel| TransportPacket { channel, payload: Bytes::from_static(b"frame") };
+        q.native_desktop_feedback(3);
+        q.native_desktop_feedback(4);
+        assert!(q.push_desktop_frame(pkt(3), true, 90));
+        assert!(q.try_pop().unwrap().is_keyframe);
+        assert!(q.push_desktop_frame(pkt(3), false, 90));
+        assert_eq!(q.native_desktop_feedback(3).pending_frames, 1);
+        assert!(!q.push_desktop_frame(pkt(3), false, 90));
+        assert!(q.native_desktop_feedback(3).needs_idr);
+        assert!(q.push_desktop_frame(pkt(4), true, 90));
+        assert_eq!(q.purge_channels(false).0, 0);
+        assert_eq!(q.try_pop().unwrap().pkt.channel, 3);
+        assert_eq!(q.try_pop().unwrap().pkt.channel, 4);
+        assert!(!q.take_overflowed());
     }
 
     #[test]

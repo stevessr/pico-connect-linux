@@ -209,6 +209,11 @@ fn prefer_niri_pipewire(backend: EncoderBackend) -> bool {
         && std::env::var_os("PICO_NIRI_PIPEWIRE").is_some_and(|v| v == "1")
 }
 
+pub(crate) fn native_desktop_quality_enabled(source: CaptureSource, backend: EncoderBackend) -> bool {
+    (matches!(source, CaptureSource::Auto | CaptureSource::Screencopy) && prefer_native_screencopy(backend))
+        || (source == CaptureSource::PipeWire && native_desktop_requested() && effective_backend(backend) == EncoderBackend::Nvenc)
+}
+
 fn prefer_native_screencopy(backend: EncoderBackend) -> bool {
     cfg!(native_desktop) && super::niri::active()
         && std::env::var_os("PICO_NATIVE_DESKTOP").is_none_or(|v| v != "0")

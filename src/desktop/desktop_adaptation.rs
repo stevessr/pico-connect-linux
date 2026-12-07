@@ -14,37 +14,37 @@ pub(super) struct DesktopAbr {
 impl DesktopAbr {
     pub(super) fn new(requested: u32) -> Self {
         let ceiling = requested.clamp(2_000, 80_000);
-        Self { ceiling, floor: ceiling.min(8_000).max(2_000), current: ceiling,
+        Self { ceiling, floor: (ceiling / 2).max(12_000).min(ceiling), current: ceiling,
             prev: None, base_rtt: 0, healthy: 0 }
     }
-    /// One sample per 250 ms. Drops or rising queue age outweigh average throughput.
-    /// Missing RTT alone is not evidence of congestion.
-    pub(super) fn update(&mut self, f: DesktopNetworkFeedback) -> Option<u32> {
+    /// One sample per 250 ms. Connection-wide backlog is not a per-screen
+    /// serialization delay; judge it together with RTT and sustained pressure.
+    pub(super) fn update_with_pressure(&mut self, f: DesktopNetworkFeedback, skipped: u32) -> Option<u32> {
         let prev = self.prev.replace(f);
         if f.rtt_us != 0 {
             self.base_rtt = if self.base_rtt == 0 { f.rtt_us } else { self.base_rtt.min(f.rtt_us) };
         }
         let drops = prev.is_some_and(|p| f.dropped > p.dropped);
         let retrans = prev.map_or(0, |p| f.retrans.saturating_sub(p.retrans));
-        let inflated = f.rtt_us > self.base_rtt.saturating_add(12_000).max(18_000);
-        // Approximate queued serialization time at the current target bitrate.
-        // This is a pressure indicator, not a measurement of Wi-Fi capacity.
-        let kernel_us = u64::from(f.unsent_bytes) * 8_000 / u64::from(self.current.max(1));
-        let severe = drops || retrans >= 4 || f.queue_age_us >= 18_000 || kernel_us >= 20_000;
-        let mild = f.queue_age_us >= 8_000 || kernel_us >= 8_000 || (inflated && retrans > 0) || f.rtt_us >= 45_000;
+        let inflated = f.rtt_us > self.base_rtt.saturating_add(10_000).max(18_000);
+        let busy = skipped >= 4 || f.queue_age_us >= 18_000;
+        let backlog = f.unsent_bytes >= 256 * 1024;
+        let persistent = prev.is_some_and(|p| p.unsent_bytes >= 256 * 1024);
+        let severe = (drops && (inflated || busy)) || retrans >= 4 ||
+            (backlog && persistent && (inflated || busy)) || f.rtt_us >= 70_000;
+        let mild = drops || (busy && inflated) || (backlog && persistent) ||
+            (inflated && retrans > 0) || f.rtt_us >= 45_000;
         let old = self.current;
         if severe || mild {
             self.healthy = 0;
-            self.current = (old * if severe { 75 } else { 90 } / 100).max(self.floor);
-        } else if f.rtt_us > 0 && !inflated && retrans == 0 && f.queue_age_us < 4_000 && kernel_us < 4_000 {
+            self.current = (old * if severe { 80 } else { 95 } / 100).max(self.floor);
+        } else if f.rtt_us > 0 && !inflated && retrans == 0 && !backlog && !busy {
             self.healthy = self.healthy.saturating_add(1);
-            if self.healthy >= 8 {
+            if self.healthy >= 4 {
                 self.healthy = 0;
-                self.current = old.saturating_add((old / 20).clamp(500, 2_000)).min(self.ceiling);
+                self.current = old.saturating_add((old / 10).clamp(1_000, 6_000)).min(self.ceiling);
             }
-        } else {
-            self.healthy = 0;
-        }
+        } else { self.healthy = 0; }
         (old != self.current).then_some(self.current)
     }
     pub(super) fn applied(&mut self, actual: u32) { self.current = actual; }
@@ -65,23 +65,26 @@ impl DamageTracker {
 mod tests {
     use super::*;
     #[test]
-    fn wifi_abr_fast_backoff_slow_recovery_and_ceiling() {
+    fn wifi_abr_quality_floor_and_fast_recovery() {
         let mut a = DesktopAbr::new(40_000);
         let healthy = DesktopNetworkFeedback { rtt_us: 3_000, ..Default::default() };
-        assert_eq!(a.update(healthy), None);
-        let lost = DesktopNetworkFeedback { dropped: 1, ..healthy };
-        assert_eq!(a.update(lost), Some(30_000));
-        for _ in 0..7 { assert_eq!(a.update(lost), None); }
-        assert_eq!(a.update(lost), Some(31_500));
-        for _ in 0..200 { a.update(lost); }
+        assert_eq!(a.update_with_pressure(healthy, 0), None);
+        let lost = DesktopNetworkFeedback { dropped: 1, rtt_us: 30_000, ..healthy };
+        assert_eq!(a.update_with_pressure(lost, 5), Some(32_000));
+        let recovered = DesktopNetworkFeedback { dropped: 1, ..healthy };
+        for _ in 0..3 { assert_eq!(a.update_with_pressure(recovered, 0), None); }
+        assert_eq!(a.update_with_pressure(recovered, 0), Some(35_200));
+        for _ in 0..20 { a.update_with_pressure(recovered, 0); }
         assert_eq!(a.current, 40_000);
-        for i in 2..100 { a.update(DesktopNetworkFeedback { dropped: i, ..lost }); }
-        assert_eq!(a.current, 8_000);
+        for i in 2..100 { a.update_with_pressure(DesktopNetworkFeedback { dropped: i, ..lost }, 5); }
+        assert_eq!(a.current, 20_000);
     }
     #[test]
-    fn wifi_abr_detects_kernel_backlog_without_packet_loss() {
+    fn wifi_abr_ignores_single_multiscreen_kernel_burst() {
         let mut a = DesktopAbr::new(40_000);
-        assert_eq!(a.update(DesktopNetworkFeedback { rtt_us: 3_000, unsent_bytes: 120_000, ..Default::default() }), Some(30_000));
+        let f = DesktopNetworkFeedback { rtt_us: 3_000, unsent_bytes: 300_000, ..Default::default() };
+        assert_eq!(a.update_with_pressure(f, 0), None);
+        assert_eq!(a.update_with_pressure(f, 0), Some(38_000));
     }
     #[test]
     fn damage_requires_positive_evidence_and_unknown_is_dirty() {

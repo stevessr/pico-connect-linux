@@ -86,6 +86,9 @@ impl Worker {
         let mut skipped: u64 = 0;
         let mut sent: u64 = 0;
         let mut report_at = started;
+        let mut preencode_skipped = 0u64;
+        let mut queue_skips = 0u32;
+        let mut last_channel_feedback = 0u64;
         let mut converted = 0u64;
         let mut convert_us = 0u128;
         let mut encoded = 0u64;
@@ -155,27 +158,41 @@ impl Worker {
                 last_channel = channel;
                 need_idr = true;
                 abr = DesktopAbr::new(self.cfg.bitrate_kbps);
+                last_channel_feedback = 0;
+                queue_skips = 0;
                 // Reapply the current rate on channel changes to avoid stale controller state.
                 if unsafe { pico_nvenc_bitrate(enc.0, abr.current) } == 0 { bail!("NVENC bitrate reset failed"); }
             }
             if self.force.swap(false, Ordering::AcqRel) { need_idr = true; }
+            // Check the actual per-channel queue before NVENC creates a reference.
+            // Keep the most recent converted image, and let the previous AU drain.
+            let feedback = if channel != 0 { self.sender.desktop_network_feedback(channel) } else { None };
+            if let Some(f) = feedback {
+                if f.needs_idr || f.dropped > last_channel_feedback { need_idr = true; }
+                last_channel_feedback = f.dropped;
+            }
             if abr_enabled && channel != 0 && last_abr.elapsed() >= Duration::from_millis(250) {
                 last_abr = Instant::now();
-                if let Some(feedback) = self.sender.desktop_network_feedback(channel) {
+                if let Some(feedback) = feedback {
                     let previous = abr.current;
-                    if let Some(next) = abr.update(feedback) {
+                    if let Some(next) = abr.update_with_pressure(feedback, queue_skips) {
                         if unsafe { pico_nvenc_bitrate(enc.0, next) } != 0 {
                             info!(channel, kbps = next, rtt_us = feedback.rtt_us, queue_us = feedback.queue_age_us, unsent_bytes = feedback.unsent_bytes, "native desktop Wi-Fi ABR");
                         } else { abr.applied(previous); }
                     }
                 }
+                queue_skips = 0;
             }
             if !cached || channel == 0 { continue; }
+            if feedback.is_some_and(|f| f.pending_frames > 0) {
+                if dirty || need_idr { preencode_skipped += 1; queue_skips = queue_skips.saturating_add(1); }
+                continue;
+            }
             // Avoid encoding frames that cannot repair a broken reference chain.
             // A forced IDR can use cached NV12 even when the desktop is static.
             if need_idr && last_idr.elapsed() < Duration::from_millis(100) { continue; }
             if !dirty && !need_idr && last_encode.elapsed() < Duration::from_secs(1) { continue; }
-            let force_idr = need_idr || last_idr.elapsed() >= Duration::from_secs(1);
+            let force_idr = need_idr || last_idr.elapsed() >= Duration::from_secs(4);
             let encode_start = Instant::now();
             let mut ptr = std::ptr::null();
             let mut len = 0;
@@ -197,12 +214,12 @@ impl Worker {
             dirty = false;
             if accepted { sent += 1; }
             if report_at.elapsed() >= Duration::from_secs(5) {
-                info!(channel, sent, skipped, kbps = abr.current,
+                info!(channel, sent, skipped, preencode_skipped, kbps = abr.current,
                     convert_avg_us = (convert_us / u128::from(converted.max(1))) as u64,
                     encode_avg_us = (encode_us / u128::from(encoded.max(1))) as u64,
                     "native desktop capture/encode statistics (5s interval)");
                 report_at = Instant::now();
-                sent = 0; skipped = 0; converted = 0; convert_us = 0; encoded = 0; encode_us = 0;
+                sent = 0; skipped = 0; preencode_skipped = 0; converted = 0; convert_us = 0; encoded = 0; encode_us = 0;
             }
         }
         Ok(())

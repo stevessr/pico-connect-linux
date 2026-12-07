@@ -213,7 +213,7 @@ public:
             new_cfg.version = NV_ENC_CONFIG_VER;
             new_cfg.rcParams.averageBitRate = new_per_eye_bitrate_kbps * 1000u;
             new_cfg.rcParams.maxBitRate = new_per_eye_bitrate_kbps * 1000u;
-            new_cfg.rcParams.vbvBufferSize = (new_per_eye_bitrate_kbps * 1000u * (desktop_pitch_ ? 1u : 2u)) / safe_fps;
+            new_cfg.rcParams.vbvBufferSize = (new_per_eye_bitrate_kbps * 1000u * (desktop_pitch_ ? 3u : 2u)) / safe_fps;
             new_cfg.rcParams.vbvInitialDelay = new_cfg.rcParams.vbvBufferSize;
 
             NV_ENC_INITIALIZE_PARAMS new_init = s.init_params;
@@ -419,7 +419,7 @@ private:
         }
         // P1 + ULTRA_LOW_LATENCY finishes 2x 1600x1600 HEVC eyes in ~3.8 ms (rock-solid 90.0 FPS);
         // P4 + Spatial AQ took ~9.7 ms for 2 eyes, blowing the 11.1 ms 90 Hz budget and dropping to 84 FPS.
-        GUID preset_guid = NV_ENC_PRESET_P1_GUID;
+        GUID preset_guid = desktop_pitch_ ? NV_ENC_PRESET_P3_GUID : NV_ENC_PRESET_P1_GUID;
         NV_ENC_TUNING_INFO tuning = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
 
         NV_ENC_PRESET_CONFIG preset_cfg{};
@@ -440,18 +440,21 @@ private:
         const uint32_t safe_fps = fps > 0 ? fps : 90;
         // 4s GOP (on-demand force-IDR handles packet loss instantly) + 2-frame VBV prevents
         // 1 Hz IDR QP pulsing/blurring on detailed VR floors while keeping latency < 1 frame.
-        enc_cfg.gopLength = desktop_pitch_ ? safe_fps : safe_fps * 4u;
+        enc_cfg.gopLength = safe_fps * 4u;
         enc_cfg.frameIntervalP = 1; // zero B-frames (I/P only -> zero reordering latency)
         enc_cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
         enc_cfg.rcParams.averageBitRate = bitrate_kbps * 1000u;
         enc_cfg.rcParams.maxBitRate = bitrate_kbps * 1000u;
-        enc_cfg.rcParams.vbvBufferSize = (bitrate_kbps * 1000u * (desktop_pitch_ ? 1u : 2u)) / safe_fps;
+        enc_cfg.rcParams.vbvBufferSize = (bitrate_kbps * 1000u * (desktop_pitch_ ? 3u : 2u)) / safe_fps;
         enc_cfg.rcParams.vbvInitialDelay = enc_cfg.rcParams.vbvBufferSize;
         enc_cfg.rcParams.zeroReorderDelay = 1;
         enc_cfg.rcParams.lowDelayKeyFrameScale = 2;
         if (desktop_pitch_) {
             enc_cfg.rcParams.enableLookahead = 0;
             enc_cfg.rcParams.lookaheadDepth = 0;
+            enc_cfg.rcParams.enableAQ = 1;
+            enc_cfg.rcParams.aqStrength = 6;
+            enc_cfg.rcParams.enableTemporalAQ = 0;
         }
 
         if (codec == kCodecH264) {
