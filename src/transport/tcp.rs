@@ -388,7 +388,7 @@ impl QueuedVideoQueue {
 
     // A popped frame was discarded before writing: even if the queue is now empty,
     // the next inter-frame depends on the dropped frame. Gate only this channel.
-    fn purge_after_dropped_frame(&self, channel: u8) -> (usize, usize, u64) {
+    fn purge_after_dropped_frame(&self, channel: u8) -> (usize, usize, u64, bool) {
         let mut g = self.inner.lock().unwrap();
         let dropped = g.clear_channel(channel, true);
         let mut native = false;
@@ -399,11 +399,11 @@ impl QueuedVideoQueue {
         }
         g.rr_order.retain(|&ch| ch != channel);
         if !native { self.overflowed.store(true, Ordering::Release); }
-        dropped
+        (dropped.0, dropped.1, dropped.2, !native)
     }
 
     /// If a channel's head-of-queue video packet is older than `max_age`, purge that channel.
-    pub fn purge_if_stale(&self, max_age: Duration) -> (usize, usize, u64) {
+    pub fn purge_if_stale(&self, max_age: Duration) -> (usize, usize, u64, bool) {
         let now = Instant::now();
         let mut g = self.inner.lock().unwrap();
         let stale_channels: Vec<u8> = g
@@ -417,13 +417,15 @@ impl QueuedVideoQueue {
         let mut total_cnt = 0usize;
         let mut total_bytes = 0usize;
         let mut max_oldest = 0u64;
+        let mut needs_global_resync = false;
         for ch in stale_channels {
+            needs_global_resync |= g.channels.get(&ch).is_some_and(|s| !s.native_desktop);
             let (c, b, oldest) = g.clear_channel(ch, true);
             total_cnt += c;
             total_bytes += b;
             max_oldest = max_oldest.max(oldest);
         }
-        (total_cnt, total_bytes, max_oldest)
+        (total_cnt, total_bytes, max_oldest, needs_global_resync)
     }
 
     // Register the native producer before encoding, not after its first packet.
@@ -619,6 +621,13 @@ impl PeerSender {
 
     /// Desktop-specific low-buffer path; VR and generic video retain their queue policy.
     pub fn try_send_desktop_frame(&self, channel: u8, payload: Bytes, is_keyframe: bool, fps: u32) -> bool {
+        if let VideoTx::Managed(q) = &self.video_tx {
+            if let Some(s) = q.inner.lock().unwrap().channels.get_mut(&channel) { s.native_desktop = false; }
+        }
+        self.try_send_native_desktop_frame(channel, payload, is_keyframe, fps)
+    }
+
+    pub(crate) fn try_send_native_desktop_frame(&self, channel: u8, payload: Bytes, is_keyframe: bool, fps: u32) -> bool {
         if !desktop_low_buffer() {
             return self.try_send_video_frame(channel, payload, is_keyframe);
         }
@@ -1073,9 +1082,9 @@ async fn run_writer_half(
                     continue;
                 }
                 // 1. Drop stale queued video if head-of-queue aged past STALE_VIDEO_AGE
-                let (stale_cnt, stale_bytes, oldest_ms) = video_queue.purge_if_stale(STALE_VIDEO_AGE);
+                let (stale_cnt, stale_bytes, oldest_ms, global_resync) = video_queue.purge_if_stale(STALE_VIDEO_AGE);
                 if stale_cnt > 0 {
-                    if cooldown_ok {
+                    if cooldown_ok && global_resync {
                         warn!(
                             peer = %peer_addr,
                             dropped = stale_cnt,
@@ -1117,9 +1126,9 @@ async fn run_writer_half(
             v = video_queue.pop_async() => match v {
                 Some(q) => {
                     if q.enqueued_at.elapsed() > q.max_age {
-                        let (extra, extra_bytes, _) = video_queue.purge_after_dropped_frame(q.pkt.channel);
+                        let (extra, extra_bytes, _, global_resync) = video_queue.purge_after_dropped_frame(q.pkt.channel);
                         let cooldown_ok = last_purge.is_none_or(|t| t.elapsed() >= TCP_PURGE_COOLDOWN);
-                        if cooldown_ok {
+                        if cooldown_ok && global_resync {
                             warn!(
                                 peer = %peer_addr,
                                 dropped = extra + 1,
@@ -1635,6 +1644,10 @@ mod tests {
         assert_eq!(q.purge_channels(false).0, 0);
         assert_eq!(q.try_pop().unwrap().pkt.channel, 3);
         assert_eq!(q.try_pop().unwrap().pkt.channel, 4);
+        assert!(!q.take_overflowed());
+        assert!(q.push_desktop_frame(pkt(3), true, 90));
+        assert!(!q.purge_after_dropped_frame(3).3);
+        assert!(q.native_desktop_feedback(3).needs_idr);
         assert!(!q.take_overflowed());
     }
 

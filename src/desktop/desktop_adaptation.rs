@@ -10,12 +10,13 @@ pub(super) struct DesktopAbr {
     prev: Option<DesktopNetworkFeedback>,
     base_rtt: u32,
     healthy: u8,
+    severe_streak: u8,
 }
 impl DesktopAbr {
     pub(super) fn new(requested: u32) -> Self {
         let ceiling = requested.clamp(2_000, 80_000);
         Self { ceiling, floor: (ceiling / 2).max(12_000).min(ceiling), current: ceiling,
-            prev: None, base_rtt: 0, healthy: 0 }
+            prev: None, base_rtt: 0, healthy: 0, severe_streak: 0 }
     }
     /// One sample per 250 ms. Connection-wide backlog is not a per-screen
     /// serialization delay; judge it together with RTT and sustained pressure.
@@ -35,9 +36,13 @@ impl DesktopAbr {
         let mild = drops || (busy && inflated) || (backlog && persistent) ||
             (inflated && retrans > 0) || f.rtt_us >= 45_000;
         let old = self.current;
+        self.severe_streak = if severe { self.severe_streak.saturating_add(1) } else { 0 };
         if severe || mild {
             self.healthy = 0;
-            self.current = (old * if severe { 80 } else { 95 } / 100).max(self.floor);
+            // The quality floor is soft: a genuinely saturated link must still
+            // recover rather than stay stuck at a rate it cannot carry.
+            let floor = if self.severe_streak >= 8 || old < self.floor { self.floor.min(8_000) } else { self.floor };
+            self.current = (old * if severe { 80 } else { 95 } / 100).max(floor);
         } else if f.rtt_us > 0 && !inflated && retrans == 0 && !backlog && !busy {
             self.healthy = self.healthy.saturating_add(1);
             if self.healthy >= 4 {
@@ -77,7 +82,7 @@ mod tests {
         for _ in 0..20 { a.update_with_pressure(recovered, 0); }
         assert_eq!(a.current, 40_000);
         for i in 2..100 { a.update_with_pressure(DesktopNetworkFeedback { dropped: i, ..lost }, 5); }
-        assert_eq!(a.current, 20_000);
+        assert_eq!(a.current, 8_000);
     }
     #[test]
     fn wifi_abr_ignores_single_multiscreen_kernel_burst() {

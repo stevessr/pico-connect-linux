@@ -4651,7 +4651,7 @@ impl PeerSession {
             total_desktop_displays,
         );
         let fps = desktop_stream_fps(refresh, p.frame_rate, fps_limit);
-        // Cap per-display desktop bitrate at 60 Mbps on Wi-Fi and 20 Mbps on USB
+        // Native local desktop can negotiate up to 80 Mbps; legacy Wi-Fi stays at 60 and USB at 20
         // (DP+USB-A adapter cables often link at USB 2.0; 60 Mbps saturates the gadget FIFO
         // and stalls control packets like OperateGameEnvCheckEvent during VR transitions).
         let native_wifi = !self.sender.is_usb()

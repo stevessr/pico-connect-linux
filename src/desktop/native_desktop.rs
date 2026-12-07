@@ -185,7 +185,7 @@ impl Worker {
             }
             if !cached || channel == 0 { continue; }
             if feedback.is_some_and(|f| f.pending_frames > 0) {
-                if dirty || need_idr { preencode_skipped += 1; queue_skips = queue_skips.saturating_add(1); }
+                if ready && dirty { preencode_skipped += 1; queue_skips = queue_skips.saturating_add(1); }
                 continue;
             }
             // Avoid encoding frames that cannot repair a broken reference chain.
@@ -209,7 +209,7 @@ impl Worker {
             last_encode = Instant::now();
             let pkt = package_desktop_au(self.package, self.frame_index, au);
             self.frame_index = self.frame_index.wrapping_add(1);
-            let accepted = self.sender.try_send_desktop_frame(channel, pkt, keyframe, self.cfg.fps);
+            let accepted = self.sender.try_send_native_desktop_frame(channel, pkt, keyframe, self.cfg.fps);
             need_idr = !accepted;
             dirty = false;
             if accepted { sent += 1; }
