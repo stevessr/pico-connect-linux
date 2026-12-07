@@ -880,26 +880,19 @@ const PICO_CONTROLLER_VRCOMPOSITOR_BINDINGS_JSON: &str = r#"{
       ]
     },
     "/actions/system": {
-      "chords": [
-        {
-          "inputs": [
-            [ "/user/hand/left/input/system", "held" ],
-            [ "/user/hand/left/input/trigger", "click" ]
-          ],
-          "output": "/actions/system/in/TakeScreenshot"
-        }
-      ],
       "sources": [
         {
           "inputs": {
-            "single": { "output": "/actions/system/in/toggledashboard" }
+            "click": { "output": "/actions/system/in/ToggleDashboard" }
           },
-          "mode": "complex_button",
+          "mode": "button",
           "path": "/user/hand/left/input/system"
         },
         {
-          "inputs": {},
-          "mode": "none",
+          "inputs": {
+            "click": { "output": "/actions/system/in/ToggleDashboard" }
+          },
+          "mode": "button",
           "path": "/user/hand/right/input/system"
         }
       ]
