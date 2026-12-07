@@ -68,8 +68,8 @@ impl Worker {
             }
             Source::Wayland(output) => {
                 let (bgra, rgba) = ctx.dma_modifiers();
-                let dma = self.dma && bgra.contains(&0) && rgba.contains(&0);
-                ActiveCapture::Wayland(super::native_screencopy::Capture::open(output, self.cfg.fps, dma)?)
+                ActiveCapture::Wayland(super::native_screencopy::Capture::open(output, self.cfg.fps,
+                    self.dma && bgra.contains(&0), self.dma && rgba.contains(&0))?)
             }
         };
         let started = Instant::now();

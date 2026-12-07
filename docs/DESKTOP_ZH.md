@@ -76,4 +76,4 @@
 
 ### niri 免门户原生采集（默认 Auto）
 
-原生支持构建且 NVIDIA NVENC 可用时，niri Auto 默认尝试 wlr-screencopy v3 → DMA-BUF/SHM → Vulkan → NVENC，按输出名处理物理及新建 DRM 虚拟显示器，不预先请求 ScreenCast Portal。每屏仅一个可复用原始缓冲和一个进行中的采集；静态画面通过 copy_with_damage 等待更新。支持旋转及 HEVC 右填充。DMA-BUF 导入不兼容则重试 SHM，再回退旧 wf-recorder。`PICO_NATIVE_DESKTOP=0` 禁用原生；`PICO_NATIVE_DMABUF=0` 禁用 DMA-BUF；`PICO_SCREENCOPY_RENDER_NODE=/dev/dri/renderD129` 可指定 GBM 分配设备。显式 `--capture pipewire` 或 `PICO_NIRI_PIPEWIRE=1` 保留一次授权及 restore token 的 Portal 路径。只有实际被头显请求串流的显示器才开始采集。当前使用 wlr-screencopy v3，尚未实现 ext-image-copy-capture。
+原生支持构建且 NVIDIA NVENC 可用时，niri Auto 默认尝试 wlr-screencopy v3 → DMA-BUF/SHM → Vulkan → NVENC，按输出名处理物理及新建 DRM 虚拟显示器，不预先请求 ScreenCast Portal。每屏仅一个可复用原始缓冲和一个进行中的采集；静态画面通过 copy_with_damage 等待更新。支持旋转及 HEVC 右填充。DMA-BUF 导入不兼容则重试 SHM，再回退旧 wf-recorder。`PICO_NATIVE_DESKTOP=0` 禁用原生；`PICO_NATIVE_DMABUF=0` 禁用 DMA-BUF；优先使用 compositor 的 linux-dmabuf feedback 所报告的主 GPU 分配 GBM 缓冲；`PICO_SCREENCOPY_RENDER_NODE=/dev/dri/renderD129` 可手动指定分配设备。显式 `--capture pipewire` 或 `PICO_NIRI_PIPEWIRE=1` 保留一次授权及 restore token 的 Portal 路径。只有实际被头显请求串流的显示器才开始采集。当前使用 wlr-screencopy v3，尚未实现 ext-image-copy-capture。

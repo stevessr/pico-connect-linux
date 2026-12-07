@@ -142,9 +142,10 @@ unsafe impl Send for GbmDevice {}
 impl GbmDevice {
     pub fn open_for_dev(dev: Option<u64>) -> Result<Self> {
         let api = gbm_api()?;
-        let path = dev
-            .and_then(drm_path_from_dev_t)
-            .unwrap_or_else(|| PathBuf::from("/dev/dri/renderD128"));
+        let path = match dev {
+            Some(dev) => drm_path_from_dev_t(dev).context("compositor DRM render node not found")?,
+            None => PathBuf::from("/dev/dri/renderD128"),
+        };
         let file = OpenOptions::new()
             .read(true)
             .write(true)

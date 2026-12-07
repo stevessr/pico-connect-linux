@@ -7,7 +7,8 @@ use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum
     globals::{GlobalListContents, registry_queue_init},
     protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool}};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
-    zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1}};
+    zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1},
+    zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1}};
 use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
     zwlr_screencopy_frame_v1::{self as frame, ZwlrScreencopyFrameV1}};
@@ -23,6 +24,7 @@ struct State {
     shm: Option<ShmSpec>, dma: Option<DmaSpec>,
     enumerated: bool, ready: bool, failed: bool, inverted: bool,
     created: Option<wl_buffer::WlBuffer>, create_failed: bool,
+    main_device: Option<u64>,
 }
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event,
@@ -62,6 +64,16 @@ impl Dispatch<ZwpLinuxBufferParamsV1, ()> for State {
     wayland_client::event_created_child!(State, ZwpLinuxBufferParamsV1, [
         zwp_linux_buffer_params_v1::EVT_CREATED_OPCODE => (wl_buffer::WlBuffer, ())
     ]);
+}
+impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for State {
+    fn event(s: &mut Self, _: &ZwpLinuxDmabufFeedbackV1, e: zwp_linux_dmabuf_feedback_v1::Event,
+        _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let zwp_linux_dmabuf_feedback_v1::Event::MainDevice { device } = e {
+            if let Ok(bytes) = <[u8; std::mem::size_of::<libc::dev_t>()]>::try_from(device.as_slice()) {
+                s.main_device = Some(libc::dev_t::from_ne_bytes(bytes) as u64);
+            }
+        }
+    }
 }
 delegate_noop!(State: ignore wl_shm::WlShm);
 delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
@@ -107,38 +119,45 @@ pub(super) struct Capture {
     buffer: Option<Buffer>, device: Option<GbmDevice>,
     pending: Option<ZwlrScreencopyFrameV1>, copied: bool, previous: bool,
     damage: bool, last_request: Instant, pending_since: Instant, interval: Duration,
+    linear_bgra: bool, linear_rgba: bool,
 }
 impl Capture {
-    pub(super) fn open(name: &str, fps: u32, dma: bool) -> Result<Self> {
+    pub(super) fn open(name: &str, fps: u32, linear_bgra: bool, linear_rgba: bool) -> Result<Self> {
+        let dma = linear_bgra || linear_rgba;
         let conn = Connection::connect_to_env()?;
         let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
         let qh = queue.handle();
         let manager = globals.bind::<ZwlrScreencopyManagerV1, _, _>(&qh, 3..=3, ())
             .context("wlr-screencopy v3 unavailable")?;
         let shm = globals.bind::<wl_shm::WlShm, _, _>(&qh, 1..=1, ())?;
-        let dmabuf = if dma { globals.bind::<ZwpLinuxDmabufV1, _, _>(&qh, 2..=3, ()).ok() } else { None };
+        let dmabuf = if dma { globals.bind::<ZwpLinuxDmabufV1, _, _>(&qh, 2..=4, ()).ok() } else { None };
         // Explicit output names, never guess from size or select another display.
         for g in globals.contents().clone_list() {
             if g.interface == "wl_output" && g.version >= 4 {
                 globals.registry().bind::<wl_output::WlOutput, _, _>(g.name, 4, &qh, ());
             }
         }
+        let feedback = dmabuf.as_ref().filter(|d| d.version() >= 4)
+            .map(|d| d.get_default_feedback(&qh, ()));
         let mut state = State::default();
         queue.roundtrip(&mut state)?;
+        if let Some(feedback) = feedback { feedback.destroy(); }
         let output = state.outputs.get(name).cloned().context("named Wayland output not found")?;
         let device = if dmabuf.is_some() {
             std::env::var("PICO_SCREENCOPY_RENDER_NODE").ok()
-                .map_or_else(|| GbmDevice::open_for_dev(None), |p| GbmDevice::open_path(&p)).ok()
+                .map_or_else(|| GbmDevice::open_for_dev(state.main_device), |p| GbmDevice::open_path(&p)).ok()
         } else { None };
         let interval = Duration::from_micros(1_000_000 / u64::from(fps.clamp(15, 144)));
         Ok(Self { conn, queue, state, manager, output, shm, dmabuf, buffer: None, device,
             pending: None, copied: false, previous: false,
             damage: std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0"),
-            last_request: Instant::now() - interval, pending_since: Instant::now(), interval })
+            last_request: Instant::now() - interval, pending_since: Instant::now(), interval,
+            linear_bgra, linear_rgba })
     }
     fn dispatch(&mut self, timeout: i32) -> Result<()> {
-        self.queue.dispatch_pending(&mut self.state)?;
+        let dispatched = self.queue.dispatch_pending(&mut self.state)?;
         self.conn.flush()?;
+        if dispatched > 0 { return Ok(()); }
         if let Some(guard) = self.queue.prepare_read() {
             let mut fd = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
             let rc = unsafe { libc::poll(&mut fd, 1, timeout) };
@@ -193,7 +212,12 @@ impl Capture {
         Ok(Dma { buffer, bo, spec })
     }
     fn select_buffer(&mut self) -> Result<()> {
-        if let Some(spec) = self.state.dma && self.device.is_some() {
+        if let Some(spec) = self.state.dma && self.device.is_some()
+            && match spec.fourcc {
+                gbm::DRM_FORMAT_XRGB8888 | gbm::DRM_FORMAT_ARGB8888 => self.linear_bgra,
+                gbm::DRM_FORMAT_XBGR8888 | gbm::DRM_FORMAT_ABGR8888 => self.linear_rgba,
+                _ => false,
+            } {
             if matches!(&self.buffer, Some(Buffer::Dma(b)) if b.spec == spec) { return Ok(()); }
             match self.make_dma(spec) {
                 Ok(b) => { self.buffer = Some(Buffer::Dma(b)); return Ok(()); }
