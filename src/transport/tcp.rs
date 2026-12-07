@@ -208,11 +208,13 @@ impl QueuedVideoQueue {
                 state.items.clear();
                 state.total_bytes = 0;
             }
-            state.awaiting_keyframe = false;
-            // Keyframes get their own, larger budget instead of the per-frame P-frame limit.
+            // Dropping an oversized IDR also invalidates its dependent P-frames.
             if sz > MAX_KEYFRAME_BYTES {
+                state.awaiting_keyframe = state.keyframe_gated;
+                self.overflowed.store(true, Ordering::Release);
                 return false;
             }
+            state.awaiting_keyframe = false;
             state.total_bytes += sz;
             state.items.push_back(QueuedVideoPacket {
                 pkt,
@@ -311,6 +313,19 @@ impl QueuedVideoQueue {
         }
         g.rr_order.clear();
         (total_cnt, total_bytes, max_oldest)
+    }
+
+    // A popped frame was discarded before writing: even if the queue is now empty,
+    // the next inter-frame depends on the dropped frame. Gate only this channel.
+    fn purge_after_dropped_frame(&self, channel: u8) -> (usize, usize, u64) {
+        let mut g = self.inner.lock().unwrap();
+        let dropped = g.clear_channel(channel, true);
+        if let Some(state) = g.channels.get_mut(&channel) {
+            state.awaiting_keyframe = state.keyframe_gated;
+        }
+        g.rr_order.retain(|&ch| ch != channel);
+        self.overflowed.store(true, Ordering::Release);
+        dropped
     }
 
     /// If a channel's head-of-queue video packet is older than `max_age`, purge that channel.
@@ -923,7 +938,7 @@ async fn run_writer_half(
             _ = tcp_tick.tick(), if last_tick_at.is_none_or(|t: Instant| t.elapsed() >= TCP_INFO_POLL_INTERVAL) => {
                 last_tick_at = Some(Instant::now());
                 let cooldown_ok = last_purge.is_none_or(|t| t.elapsed() >= TCP_PURGE_COOLDOWN);
-                if video_queue.take_overflowed() && cooldown_ok {
+                if cooldown_ok && video_queue.take_overflowed() {
                     warn!(
                         peer = %peer_addr,
                         "{}",
@@ -978,7 +993,7 @@ async fn run_writer_half(
             v = video_queue.pop_async() => match v {
                 Some(q) => {
                     if q.enqueued_at.elapsed() > STALE_VIDEO_AGE {
-                        let (extra, extra_bytes, _) = video_queue.purge_all();
+                        let (extra, extra_bytes, _) = video_queue.purge_after_dropped_frame(q.pkt.channel);
                         let cooldown_ok = last_purge.is_none_or(|t| t.elapsed() >= TCP_PURGE_COOLDOWN);
                         if cooldown_ok {
                             warn!(
@@ -1460,6 +1475,24 @@ mod tests {
         assert_eq!(&head.pkt.payload[..1], &[5]);
         let next = q.try_pop().expect("P-frame after IDR");
         assert_eq!(&next.pkt.payload[..1], &[6]);
+    }
+
+    #[test]
+    fn dropped_popped_frame_gates_only_its_channel_even_when_empty() {
+        let q = QueuedVideoQueue::new();
+        let pkt = |channel| TransportPacket {
+            channel,
+            payload: Bytes::from_static(b"frame"),
+        };
+        assert!(q.push_frame(pkt(3), true));
+        assert!(q.push_frame(pkt(4), true));
+        assert_eq!(q.try_pop().unwrap().pkt.channel, 3);
+        assert_eq!(q.purge_after_dropped_frame(3).0, 0);
+        assert!(!q.push_frame(pkt(3), false));
+        assert!(q.push_frame(pkt(4), false));
+        assert!(q.take_overflowed());
+        assert!(q.push_frame(pkt(3), true));
+        assert!(q.push_frame(pkt(3), false));
     }
 
     #[test]

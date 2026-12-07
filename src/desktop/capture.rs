@@ -616,19 +616,23 @@ pub fn spawn_desktop_video_streamer(
                     .is_some();
 
             if has_pw {
-                run_gstreamer_pipewire_capture(
-                    display_id,
-                    vdisp_mgr,
+                let retry_screencopy = run_gstreamer_pipewire_capture(
+                    display_id.clone(),
+                    vdisp_mgr.clone(),
                     screencopy_output.clone(),
-                    video_channel,
+                    video_channel.clone(),
                     package_type,
-                    cfg,
-                    sender,
-                    keyframe_rx,
-                    stop_rx,
+                    cfg.clone(),
+                    sender.clone(),
+                    &mut keyframe_rx,
+                    &mut stop_rx,
+                    niri_gpu && prefer_screencopy(),
                 )
                 .await;
-                return;
+                if !retry_screencopy || *stop_rx.borrow() {
+                    return;
+                }
+                warn!(display = %display_id, "GPU PipeWire initialization failed; falling back to niri screencopy");
             } else {
                 warn!(
                     display = %display_id,
@@ -990,27 +994,11 @@ pub fn spawn_desktop_video_streamer(
                                         None,
                                     );
                                 }
-                                // Deliver every completed access unit right away. Waiting for a
-                                // "short read" to prove the pipe is drained lets a completed frame
-                                // sit in the splitter until the next read (up to a whole frame at
-                                // steady capture rates), which shows up as uneven pacing in the
-                                // headset. `flush_pending` only releases units the splitter already
-                                // knows are finished, so calling it here cannot split a frame.
-                                if let Some(au) = splitter.flush_pending() {
-                                    emit_desktop_au(
-                                        au,
-                                        cfg.codec,
-                                        package_type,
-                                        &mut frame_index,
-                                        &mut frames_this_run,
-                                        &mut frames_sent,
-                                        &video_channel,
-                                        &sender,
-                                        &mut last_sent_ch,
-                                        &mut awaiting_initial_idr,
-                                        &display_id,
-                                        None,
-                                    );
+                                // Reads may split large NALs. Flush the trailing data only
+                                // after the pipe has been quiet, rather than after every read.
+                                flush_pending = splitter.has_pending();
+                                if flush_pending {
+                                    flush_sleep.as_mut().reset(tokio::time::Instant::now() + AU_IDLE_FLUSH);
                                 }
                             }
                             Err(e) => {
@@ -1701,9 +1689,10 @@ async fn run_gstreamer_pipewire_capture(
     package_type: VideoPacketFormat,
     cfg: VideoEncoderConfig,
     sender: PeerSender,
-    mut keyframe_rx: mpsc::Receiver<()>,
-    mut stop_rx: watch::Receiver<bool>,
-) {
+    keyframe_rx: &mut mpsc::Receiver<()>,
+    stop_rx: &mut watch::Receiver<bool>,
+    fallback_screencopy: bool,
+) -> bool {
     let mut backend = effective_backend(cfg.backend);
     let mut frame_index: u32 = 1;
     let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
@@ -1736,7 +1725,7 @@ async fn run_gstreamer_pipewire_capture(
                 },
                 None => {
                     warn!(display = %display_id, "PipeWire source unavailable on pipeline launch");
-                    break;
+                    return fallback_screencopy && frame_index == 1;
                 }
             },
         };
@@ -1839,6 +1828,9 @@ async fn run_gstreamer_pipewire_capture(
                 Ok(c) => c,
                 Err(e) => {
                     warn!(display = %display_id, err = %e, "{}", crate::i18n::tr("gst-launch-1.0 spawn failed; falling back to FFmpeg", "gst-launch-1.0 启动失败；回退到 FFmpeg"));
+                    if fallback_screencopy && frame_index == 1 {
+                        return true;
+                    }
                     direct_gst_nvenc = None;
                     continue;
                 }
@@ -1983,6 +1975,9 @@ async fn run_gstreamer_pipewire_capture(
                     warn!(display = %display_id, "{}", crate::i18n::tr("GPU PipeWire with portal fd=3 produced 0 frames; re-opening ScreenCast session", "使用门户 fd=3 的 GPU PipeWire 未输出帧；正在重新打开 ScreenCast 会话"));
                     vdisp_mgr.reopen_physical().await;
                     continue;
+                }
+                if fallback_screencopy && frame_index == 1 {
+                    return true;
                 }
                 if use_fd {
                     warn!(display = %display_id, "{}", crate::i18n::tr("GPU PipeWire with portal fd=3 produced 0 frames; retrying direct PipeWire socket", "使用门户 fd=3 的 GPU PipeWire 未输出帧；重试直连 PipeWire 套接字"));
@@ -2130,7 +2125,7 @@ async fn run_gstreamer_pipewire_capture(
                         break;
                     }
                 }
-                return;
+                return false;
             }
         };
         // Drop parent's copy of the exclusive PipeWire remote fd now that the child inherited fd 3.
@@ -2145,7 +2140,7 @@ async fn run_gstreamer_pipewire_capture(
                 None => {
                     let _ = gst_child.kill().await;
                     warn!(display = %display_id, "{}", crate::i18n::tr("failed to convert gst-launch stdout to raw fd", "将 gst-launch 标准输出转换为原始 fd 失败"));
-                    return;
+                    return false;
                 }
             };
 
@@ -2213,7 +2208,7 @@ async fn run_gstreamer_pipewire_capture(
                     continue;
                 }
                 warn!(display = %display_id, err = %e, "{}", crate::i18n::tr("ffmpeg unavailable", "ffmpeg 不可用"));
-                return;
+                return false;
             }
         };
 
@@ -2299,7 +2294,7 @@ async fn run_gstreamer_pipewire_capture(
                                     Some(crate::i18n::tr("first PipeWire desktop video frame transmitted to HMD", "已向头显发送首帧 PipeWire 桌面视频帧")),
                                 );
                             }
-                            flush_pending = n < buf.len() && splitter.has_pending();
+                            flush_pending = splitter.has_pending();
                             if flush_pending {
                                 flush_sleep.as_mut().reset(tokio::time::Instant::now() + AU_IDLE_FLUSH);
                             }
@@ -2349,6 +2344,7 @@ async fn run_gstreamer_pipewire_capture(
         }
         break;
     }
+    false
 }
 
 #[cfg(test)]
