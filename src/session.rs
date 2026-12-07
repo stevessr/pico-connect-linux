@@ -1646,7 +1646,7 @@ impl PeerSession {
                 .unwrap_or(1);
             let req_ev = PchRequestEvent {
                 cursor_screen_object_id: main_display_id,
-                mouse_position_x: 0.5,
+                mouse_position_x: self.input.pad_x(&main_display_id.to_string(), 0.5),
                 mouse_position_y: 0.5,
                 active: false,
             };
@@ -1726,6 +1726,7 @@ impl PeerSession {
 
         // Map `(display_id, norm_x, norm_y)` back to Wayland logical `(x, y)` inset by 24px
         // from all outer monitor edges so releasing InputCapture doesn't bounce back into a 1px barrier.
+        let desktop_x = self.input.unpad_x(display_id, norm_x);
         let cursor_pos = self
             .displays
             .iter()
@@ -1733,7 +1734,7 @@ impl PeerSession {
             .and_then(|d| {
                 let rects = detect_logical_rects();
                 rects.get(&d.display_name).map(|lr| {
-                    let raw_x = lr.x as f64 + (norm_x.clamp(0.0, 1.0) as f64) * (lr.width as f64);
+                    let raw_x = lr.x as f64 + (desktop_x.clamp(0.0, 1.0) as f64) * (lr.width as f64);
                     let raw_y = lr.y as f64 + (norm_y.clamp(0.0, 1.0) as f64) * (lr.height as f64);
                     let inset_x = (24.0_f64).min((lr.width as f64) * 0.25);
                     let inset_y = (24.0_f64).min((lr.height as f64) * 0.25);
@@ -1747,6 +1748,7 @@ impl PeerSession {
         info!(
             display_id,
             norm_x,
+            desktop_x,
             norm_y,
             ?cursor_pos,
             "{}",
@@ -1903,7 +1905,7 @@ impl PeerSession {
                     .unwrap_or(1);
                 let req_ev = PchRequestEvent {
                     cursor_screen_object_id: main_display_id,
-                    mouse_position_x: 1.0,
+                    mouse_position_x: self.input.pad_x(&main_display_id.to_string(), 1.0),
                     mouse_position_y: 0.5,
                     active,
                 };
@@ -1936,7 +1938,7 @@ impl PeerSession {
                 self.pch_left_pc_window = false;
                 let req_ev = PchRequestEvent {
                     cursor_screen_object_id: display_id,
-                    mouse_position_x: pos_x,
+                    mouse_position_x: self.input.pad_x(&display_id.to_string(), pos_x),
                     mouse_position_y: pos_y,
                     active,
                 };
@@ -3338,8 +3340,9 @@ impl PeerSession {
                             let grace_ok = self
                                 .pch_activated_at
                                 .is_some_and(|t| t.elapsed() >= Duration::from_millis(250));
-                            let well_inside = ev.normalized_x > 0.03
-                                && ev.normalized_x < 0.97
+                            let desktop_x = self.input.unpad_x(&ev.display_id, ev.normalized_x);
+                            let well_inside = desktop_x > 0.03
+                                && desktop_x < 0.97
                                 && ev.normalized_y > 0.03
                                 && ev.normalized_y < 0.97;
                             if grace_ok && (self.pch_left_pc_window || well_inside) {
@@ -3851,7 +3854,7 @@ impl PeerSession {
                             // PCHRequestEvent(active=true) is accepted immediately.
                             let reset_req = PchRequestEvent {
                                 cursor_screen_object_id: 1,
-                                mouse_position_x: 0.5,
+                                mouse_position_x: self.input.pad_x("1", 0.5),
                                 mouse_position_y: 0.5,
                                 active: false,
                             };
@@ -4705,7 +4708,7 @@ impl PeerSession {
             width,
             nvenc_hevc_pad_right(width, self.desktop_video_codec(), self.cfg.encoder_backend),
             self.separate_desktop_geometry(),
-            std::env::var_os("PICO_DESKTOP_CODED_INPUT").is_some_and(|v| v == "1"),
+            desktop_coded_input(std::env::var_os("PICO_DESKTOP_CODED_INPUT").as_deref()),
         )
     }
 
@@ -6013,6 +6016,13 @@ fn fit_desktop_content(req_w: f64, req_h: f64, native_w: u32, native_h: u32) -> 
     (even(nw * scale, 320.0), even(nh * scale, 240.0))
 }
 
+// PICO's APK can normalize input across the entire padded decoder texture.
+// Default to correcting this; users of firmware that already normalizes to
+// the cropped active content can explicitly disable the extra correction.
+fn desktop_coded_input(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct DesktopStreamGeometry {
     coded_width: u32,
@@ -6027,8 +6037,9 @@ impl DesktopStreamGeometry {
             coded_width,
             render_width: if separate { width } else { coded_width },
             pad_right,
-            // Render-local input is normalized against the active image.
-            // Some older peers may instead normalize across the coded texture.
+            // Keep input geometry independent of render geometry: PICO may
+            // report coordinates in the padded texture even when rendering the
+            // active image. Only apply compensation if actual padding exists.
             input_pad: if !separate || coded_input { pad_right } else { 0 },
         }
     }
@@ -6096,6 +6107,19 @@ mod refresh_cap_tests {
         let rates: Vec<i32> = out.iter().map(|d| d.refresh_rate_khz).collect();
         assert_eq!(rates, [90_000, 60_000, 90_000]);
         assert_eq!(out[0].display_id, "1");
+    }
+
+    #[test]
+    fn padded_input_compensation_is_default_and_independent_of_render_geometry() {
+        use std::ffi::OsStr;
+        assert!(desktop_coded_input(None));
+        assert!(desktop_coded_input(Some(OsStr::new("1"))));
+        assert!(!desktop_coded_input(Some(OsStr::new("0"))));
+        let geometry = DesktopStreamGeometry::new(1200, 16, true, desktop_coded_input(None));
+        assert_eq!(geometry.render_width, 1200);
+        assert_eq!(geometry.coded_width, 1216);
+        assert_eq!(geometry.input_pad, 16);
+        assert_eq!(DesktopStreamGeometry::new(2560, 0, true, desktop_coded_input(None)).input_pad, 0);
     }
 
     #[test]

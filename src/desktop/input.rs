@@ -1007,28 +1007,52 @@ impl VirtualInputDevice {
         content_width: u32,
         pad_right: u32,
     ) {
-        if pad_right > 0 && content_width > 0 {
-            let scale = (content_width + pad_right) as f32 / content_width as f32;
+        let previous = self.stream_x_scales.get(display_id).copied();
+        let next = if pad_right > 0 && content_width > 0 {
+            let scale = (f64::from(content_width) + f64::from(pad_right)) / f64::from(content_width);
+            Some(scale as f32)
+        } else { None };
+        if previous == next { return; }
+        // Cached positions have already been compensated using the previous
+        // geometry. Never replay them after changing the coordinate space.
+        if self.last_aim.as_ref().is_some_and(|(id, _, _)| id == display_id) {
+            self.last_aim = None;
+        }
+        if let Some(scale) = next {
             self.stream_x_scales.insert(display_id.to_string(), scale);
+            debug!(display = %display_id, content_width, coded_width = u64::from(content_width) + u64::from(pad_right),
+                scale, "{}", crate::i18n::tr("desktop input alignment compensation enabled", "已启用桌面输入对齐补偿"));
         } else {
             self.stream_x_scales.remove(display_id);
         }
     }
 
     pub fn clear_display_stream_x_scale(&mut self, display_id: &str) {
-        self.stream_x_scales.remove(display_id);
+        self.set_display_stream_x_scale(display_id, 0, 0);
     }
 
     pub fn clear_all_display_stream_x_scales(&mut self) {
+        if self.last_aim.as_ref().is_some_and(|(id, _, _)| self.stream_x_scales.contains_key(id)) {
+            self.last_aim = None;
+        }
         self.stream_x_scales.clear();
     }
 
-    fn unpad_x(&self, display_id: &str, x: f32) -> f32 {
+    pub(crate) fn unpad_x(&self, display_id: &str, x: f32) -> f32 {
         if !x.is_finite() || !(0.0..=1.0).contains(&x) {
             return x;
         }
         match self.stream_x_scales.get(display_id) {
             Some(&scale) => (x * scale).clamp(0.0, 1.0),
+            None => x,
+        }
+    }
+
+    /// Inverse map used when handing a host-local cursor back to the APK.
+    pub(crate) fn pad_x(&self, display_id: &str, x: f32) -> f32 {
+        if !x.is_finite() || !(0.0..=1.0).contains(&x) { return x; }
+        match self.stream_x_scales.get(display_id) {
+            Some(&scale) => x / scale,
             None => x,
         }
     }
@@ -3315,7 +3339,17 @@ fn padded_stream_x_unpads_pointer_and_touch_coordinates() {
     // Out-of-range sentinel (e.g. -1.0) is preserved rather than clamped to 0.0.
     assert_eq!(dev.unpad_x("1", -1.0), -1.0);
 
-    // Clearing the scale restores 1:1 mapping.
+    // The reverse-control handoff uses the inverse transform. Normal screens
+    // remain unaffected and the last active column never maps into padding.
+    for x in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        assert!((dev.unpad_x("1", dev.pad_x("1", x)) - x).abs() < 1e-6);
+        assert_eq!(dev.pad_x("2", x), x);
+        assert_eq!(dev.unpad_x("2", x), x);
+    }
+    assert!((dev.pad_x("1", 1.0) - 1200.0 / 1216.0).abs() < 1e-6);
+    assert_eq!(dev.pad_x("1", -1.0), -1.0);
+    // Clearing the scale restores 1:1 mapping and invalidates cached aim.
     dev.clear_display_stream_x_scale("1");
+    assert!(dev.last_aim.is_none());
     assert_eq!(dev.unpad_x("1", center_x), center_x);
 }

@@ -93,4 +93,4 @@
 
 ### 竖屏触控与编码尺寸
 
-原生 niri HEVC 保留实际有效画面分辨率：1200×1920 内容仍以 1216×1920 编码，右侧 16 像素黑边及 1280 字节 NV12 pitch 保留，不做对齐缩放。串流协议中的 VideoCodecConfig.width 与 effective_width 为 1216，render_width 与 DisplayStreamingParam.resolution.width 为 1200；布局与触控仍以实际逻辑输出为准。默认按有效画面归一化输入，不重复补偿；若头显固件仍按编码纹理归一化输入，设置 PICO_DESKTOP_CODED_INPUT=1 仅恢复输入横向补偿。PICO_DESKTOP_LEGACY_PADDING=1 恢复旧的全部尺寸报告及输入补偿。需要重新连接头显验证其裁切和交互行为。其他采集后端保持原兼容逻辑。
+原生 niri HEVC 保留实际有效画面分辨率：1200×1920 内容仍以 1216×1920 编码，右侧 16 像素黑边及 1280 字节 NV12 pitch 保留，不做对齐缩放。串流协议中的 VideoCodecConfig.width 与 effective_width 为 1216，render_width 与 DisplayStreamingParam.resolution.width 为 1200；布局与触控仍以实际逻辑输出为准。默认按 APK 的编码纹理归一化输入进行横向补偿：x_active=clamp(x_apk×1216/1200,0,1)，黑边夹紧在实际输出边缘，反向控制使用逆变换。无填充显示器保持 1:1。若头显固件已经将坐标归一化到有效画面，设置 PICO_DESKTOP_CODED_INPUT=0 禁用分离几何模式的补偿，避免重复校正。PICO_DESKTOP_LEGACY_PADDING=1 恢复旧的全部尺寸报告及输入补偿。需要重新连接头显验证其裁切和交互行为。其他采集后端保持原兼容逻辑。
