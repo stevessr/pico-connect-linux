@@ -847,7 +847,9 @@ impl PeerSession {
         });
         input.set_back_button_key(cfg.back_button_key);
         input.set_layout(&initial_displays);
-        input.set_touch_mode(cfg.desktop_touch);
+        if cfg.desktop_touch {
+            input.switch_touch_mode(true, &initial_displays);
+        }
         let (vdisp_done_tx, vdisp_done_rx) = mpsc::unbounded_channel();
         Self {
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
@@ -1925,7 +1927,7 @@ impl PeerSession {
                 }
                 if active {
                     self.input.release_buttons();
-        self.input.release_headset_keys();
+                    self.input.release_headset_keys();
                 }
                 self.pch_requested_by_pc = active;
                 self.pch_activated_at = if active { Some(Instant::now()) } else { None };
@@ -1966,7 +1968,7 @@ impl PeerSession {
                 }
                 if active {
                     self.input.release_buttons();
-        self.input.release_headset_keys();
+                    self.input.release_headset_keys();
                 }
                 self.pch_requested_by_pc = active;
                 self.pch_activated_at = if active { Some(Instant::now()) } else { None };
