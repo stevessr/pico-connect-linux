@@ -206,7 +206,24 @@ fn native_desktop_requested() -> bool {
 fn prefer_niri_pipewire(backend: EncoderBackend) -> bool {
     super::niri::active()
         && effective_backend(backend) == EncoderBackend::Nvenc
-        && std::env::var_os("PICO_NIRI_PIPEWIRE").is_none_or(|v| v != "0")
+        && std::env::var_os("PICO_NIRI_PIPEWIRE").is_some_and(|v| v == "1")
+}
+
+fn prefer_native_screencopy(backend: EncoderBackend) -> bool {
+    cfg!(native_desktop) && super::niri::active()
+        && std::env::var_os("PICO_NATIVE_DESKTOP").is_none_or(|v| v != "0")
+        && effective_backend(backend) == EncoderBackend::Nvenc
+        && !prefer_niri_pipewire(backend)
+        && std::env::var_os("PICO_PW_NODE").is_none()
+}
+
+#[cfg(native_desktop)]
+fn native_transform(name: &str) -> Option<u32> {
+    Some(match name {
+        "Normal" => 0, "90" => 1, "180" => 2, "270" => 3,
+        "Flipped" => 4, "Flipped90" => 5, "Flipped180" => 6, "Flipped270" => 7,
+        _ => return None,
+    })
 }
 
 fn niri_gpu_candidate(
@@ -226,7 +243,7 @@ pub(crate) fn needs_physical_portal(source: CaptureSource, backend: EncoderBacke
     std::env::var_os("WAYLAND_DISPLAY").is_some()
         && (source == CaptureSource::PipeWire
             || (source == CaptureSource::Auto
-                && (!prefer_screencopy() || prefer_niri_pipewire(backend))))
+                && (prefer_niri_pipewire(backend) || (!prefer_screencopy() && !prefer_native_screencopy(backend)))))
 }
 
 // wf-recorder hardcodes /tmp/wf-recorder-shared-* for its mmap buffers.
@@ -576,9 +593,33 @@ pub fn spawn_desktop_video_streamer(
             false
         };
         let screencopy_output = managed_target.or(physical_output);
+        let mut frame_index: u32 = 1;
+        #[cfg(native_desktop)]
+        if matches!(capture_source, CaptureSource::Auto | CaptureSource::Screencopy)
+            && prefer_native_screencopy(cfg.backend) && !cfg.bit_depth_10
+            && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
+            && let Some(output) = screencopy_output.as_ref() {
+            let name = output.clone();
+            let transform = tokio::task::spawn_blocking(move || {
+                native_transform(&super::backend::primary().output_transform(&name)?)
+            }).await.ok().flatten();
+            if let Some(transform) = transform {
+                let dma = std::env::var_os("PICO_NATIVE_DMABUF").is_none_or(|v| v != "0");
+                for use_dma in [true, false] {
+                    if use_dma && !dma { continue; }
+                    info!(%display_id, %output, use_dma, "trying portal-free native niri screencopy / Vulkan / NVENC");
+                    frame_index = super::native_desktop::run_source(
+                        super::native_desktop::Source::Wayland(output.clone()), cfg.clone(), sender.clone(),
+                        video_channel.clone(), package_type, &mut stop_rx, &mut keyframe_rx,
+                        frame_index, use_dma, pad_right, transform).await;
+                    if *stop_rx.borrow() || stop_rx.has_changed().is_err() { return; }
+                }
+                warn!(%display_id, "native niri capture failed; falling back to existing screencopy");
+            }
+        }
         let resolved_capture = match capture_source {
             CaptureSource::Auto if niri_gpu => CaptureSource::PipeWire,
-            CaptureSource::Auto if screencopy_output.is_some() && prefer_screencopy() => {
+            CaptureSource::Auto if screencopy_output.is_some() && (prefer_screencopy() || prefer_native_screencopy(cfg.backend)) => {
                 CaptureSource::Screencopy
             }
             CaptureSource::Screencopy if screencopy_output.is_none() => CaptureSource::PipeWire,
@@ -663,7 +704,6 @@ pub fn spawn_desktop_video_streamer(
         };
 
         let mut backend = effective_backend(cfg.backend);
-        let mut frame_index: u32 = 1;
         let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
         let scale_filter = if pad_right > 0 {
             format!(

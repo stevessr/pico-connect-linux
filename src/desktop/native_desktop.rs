@@ -17,9 +17,10 @@ use super::{capture::package_desktop_au, desktop_adaptation::{DesktopAbr, Damage
     virtual_display::PipeWireSource, vulkan_nv12::{VulkanNv12Context, VulkanNv12Stream, drm_fourcc_to_vk}};
 
 #[repr(C)]
-struct PwFrame {
-    pixels: *const u8, len: usize, width: u32, height: u32,
-    stride: u32, fourcc: u32, modifier: u64, offset: u32, fd: i32, damage: i32,
+pub(super) struct PwFrame {
+    pub(super) pixels: *const u8, pub(super) len: usize, pub(super) width: u32, pub(super) height: u32,
+    pub(super) stride: u32, pub(super) fourcc: u32, pub(super) modifier: u64, pub(super) offset: u32,
+    pub(super) fd: i32, pub(super) damage: i32,
 }
 unsafe extern "C" {
     fn pico_pw_open(fd: i32, node: u32, fps: u32,
@@ -38,15 +39,17 @@ impl Drop for Capture { fn drop(&mut self) { unsafe { pico_pw_close(self.0) } } 
 struct Encoder(*mut c_void);
 impl Drop for Encoder { fn drop(&mut self) { unsafe { pico_nvenc_close(self.0) } } }
 
+pub(super) enum Source { PipeWire(PipeWireSource), Wayland(String) }
+enum ActiveCapture { PipeWire(Capture), Wayland(super::native_screencopy::Capture) }
 struct Worker {
-    pw: PipeWireSource, cfg: VideoEncoderConfig, sender: PeerSender,
+    source: Source, cfg: VideoEncoderConfig, sender: PeerSender,
     channel: Arc<AtomicU8>, package: VideoPacketFormat, stop: watch::Receiver<bool>,
-    force: Arc<AtomicBool>, frame_index: u32, dma: bool,
+    force: Arc<AtomicBool>, frame_index: u32, dma: bool, pad: u32, transform: u32,
 }
 impl Worker {
     fn run(&mut self) -> Result<()> {
         let ctx = VulkanNv12Context::shared_nvidia()?;
-        let (mut vk, fd) = VulkanNv12Stream::new(ctx.clone(), self.cfg.width, self.cfg.height, 0)?;
+        let (mut vk, fd) = VulkanNv12Stream::new(ctx.clone(), self.cfg.width, self.cfg.height, self.pad)?;
         let codec = match self.cfg.codec { VideoCodecType::KH264 => 1, VideoCodecType::KH265 => 2,
             _ => bail!("native desktop supports H.264/HEVC") };
         let mut abr = DesktopAbr::new(self.cfg.bitrate_kbps);
@@ -54,11 +57,21 @@ impl Worker {
             vk.mem_alloc_size, vk.buf_size, vk.padded_w, vk.dst_h, vk.y_stride,
             self.cfg.fps, codec, abr.current) });
         if enc.0.is_null() { std::mem::forget(enc); bail!("native NVENC initialization failed"); }
-        let fd = self.pw.pw_fd.take().map_or(-1, IntoRawFd::into_raw_fd);
-        let (bgra, rgba) = if self.dma { ctx.dma_modifiers() } else { (&[][..], &[][..]) };
-        let cap = Capture(unsafe { pico_pw_open(fd, self.pw.node_id, self.cfg.fps,
-            bgra.as_ptr(), bgra.len(), rgba.as_ptr(), rgba.len()) });
-        if cap.0.is_null() { bail!("native PipeWire connection failed"); }
+        let mut cap = match &mut self.source {
+            Source::PipeWire(pw) => {
+                let fd = pw.pw_fd.take().map_or(-1, IntoRawFd::into_raw_fd);
+                let (bgra, rgba) = if self.dma { ctx.dma_modifiers() } else { (&[][..], &[][..]) };
+                let cap = Capture(unsafe { pico_pw_open(fd, pw.node_id, self.cfg.fps,
+                    bgra.as_ptr(), bgra.len(), rgba.as_ptr(), rgba.len()) });
+                if cap.0.is_null() { bail!("native PipeWire connection failed"); }
+                ActiveCapture::PipeWire(cap)
+            }
+            Source::Wayland(output) => {
+                let (bgra, rgba) = ctx.dma_modifiers();
+                let dma = self.dma && bgra.contains(&0) && rgba.contains(&0);
+                ActiveCapture::Wayland(super::native_screencopy::Capture::open(output, self.cfg.fps, dma)?)
+            }
+        };
         let started = Instant::now();
         let mut last_encode = started - Duration::from_secs(2);
         let mut last_idr = last_encode;
@@ -82,9 +95,15 @@ impl Worker {
         while !*self.stop.borrow() && self.stop.has_changed().is_ok() {
             let mut frame = PwFrame { pixels: std::ptr::null(), len: 0, width: 0,
                 height: 0, stride: 0, fourcc: 0, modifier: 0, offset: 0, fd: -1, damage: -1 };
-            let rc = unsafe { pico_pw_next(cap.0, 10, &mut frame) };
-            if rc < 0 { bail!("native PipeWire stopped or negotiated unsupported buffer"); }
-            if rc == 1 {
+            let (ready, inverted) = match &mut cap {
+                ActiveCapture::PipeWire(p) => {
+                    let rc = unsafe { pico_pw_next(p.0, 10, &mut frame) };
+                    if rc < 0 { bail!("native PipeWire stopped or negotiated unsupported buffer"); }
+                    (rc == 1, false)
+                }
+                ActiveCapture::Wayland(w) => (w.next(&mut frame)?, w.inverted()),
+            };
+            if ready {
                 let shape = (frame.width, frame.height, frame.stride, frame.fourcc, frame.modifier, frame.fd >= 0);
                 if format.is_some_and(|f| f != shape) { bail!("native capture format changed"); }
                 if format.is_none() {
@@ -116,11 +135,11 @@ impl Worker {
                             imported.insert(key, slot);
                             slot
                         };
-                        vk.convert_dmabuf(slot, 0, false, swap)?;
+                        vk.convert_dmabuf(slot, self.transform, inverted, swap)?;
                     } else {
                         if frame.pixels.is_null() { bail!("null PipeWire buffer"); }
                         let pixels = unsafe { std::slice::from_raw_parts(frame.pixels, frame.len) };
-                        vk.convert_shm(pixels, frame.width, frame.height, frame.stride, fmt, 0, false, swap)?;
+                        vk.convert_shm(pixels, frame.width, frame.height, frame.stride, fmt, self.transform, inverted, swap)?;
                     }
                     convert_us += convert_start.elapsed().as_micros();
                     converted += 1;
@@ -128,9 +147,9 @@ impl Worker {
                     dirty = true;
                 } else { skipped += 1; }
                 // Release source immediately after conversion, before encode or network send.
-                unsafe { pico_pw_release(cap.0) };
+                if let ActiveCapture::PipeWire(p) = &cap { unsafe { pico_pw_release(p.0) }; }
             }
-            if !cached && started.elapsed() > Duration::from_secs(5) { bail!("native PipeWire startup timed out"); }
+            if !cached && started.elapsed() > Duration::from_secs(5) { bail!("native desktop capture startup timed out"); }
             let channel = self.channel.load(Ordering::Relaxed);
             if channel != last_channel {
                 last_channel = channel;
@@ -194,9 +213,16 @@ impl Worker {
 pub(super) async fn run(pw: PipeWireSource, cfg: VideoEncoderConfig, sender: PeerSender,
     channel: Arc<AtomicU8>, package: VideoPacketFormat, stop: &mut watch::Receiver<bool>,
     keyframe: &mut mpsc::Receiver<()>, index: u32, dma: bool) -> u32 {
+    run_source(Source::PipeWire(pw), cfg, sender, channel, package, stop, keyframe, index, dma, 0, 0).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_source(source: Source, cfg: VideoEncoderConfig, sender: PeerSender,
+    channel: Arc<AtomicU8>, package: VideoPacketFormat, stop: &mut watch::Receiver<bool>,
+    keyframe: &mut mpsc::Receiver<()>, index: u32, dma: bool, pad: u32, transform: u32) -> u32 {
     let force = Arc::new(AtomicBool::new(true));
-    let mut worker = Worker { pw, cfg, sender, channel, package, stop: stop.clone(),
-        force: force.clone(), frame_index: index, dma };
+    let mut worker = Worker { source, cfg, sender, channel, package, stop: stop.clone(),
+        force: force.clone(), frame_index: index, dma, pad, transform };
     let mut join = tokio::task::spawn_blocking(move || {
         let res = worker.run();
         (worker.frame_index, res)

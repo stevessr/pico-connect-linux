@@ -73,3 +73,7 @@
 ### 多显示器屏幕共享授权
 
 默认在后台一次申请物理显示器多选授权，勾选全部显示器与“记住该选择”，首次点击分享后由门户发放 restore token；之后复用授权。应用不能代替用户确认 GNOME ScreenCast 门户。编码失败只切换采集/编码路径，不重启其他显示器共用的门户会话；只有门户远端连接实际失败时才尝试恢复会话。若只授权部分显示器，记录未映射的显示器，不替用户修改门户的授权范围。
+
+### niri 免门户原生采集（默认 Auto）
+
+原生支持构建且 NVIDIA NVENC 可用时，niri Auto 默认尝试 wlr-screencopy v3 → DMA-BUF/SHM → Vulkan → NVENC，按输出名处理物理及新建 DRM 虚拟显示器，不预先请求 ScreenCast Portal。每屏仅一个可复用原始缓冲和一个进行中的采集；静态画面通过 copy_with_damage 等待更新。支持旋转及 HEVC 右填充。DMA-BUF 导入不兼容则重试 SHM，再回退旧 wf-recorder。`PICO_NATIVE_DESKTOP=0` 禁用原生；`PICO_NATIVE_DMABUF=0` 禁用 DMA-BUF；`PICO_SCREENCOPY_RENDER_NODE=/dev/dri/renderD129` 可指定 GBM 分配设备。显式 `--capture pipewire` 或 `PICO_NIRI_PIPEWIRE=1` 保留一次授权及 restore token 的 Portal 路径。只有实际被头显请求串流的显示器才开始采集。当前使用 wlr-screencopy v3，尚未实现 ext-image-copy-capture。

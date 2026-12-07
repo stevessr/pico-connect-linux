@@ -1,0 +1,269 @@
+//! Portal-free native capture via the compositor's advertised wlr-screencopy v3.
+//! A single reusable buffer and at most one outstanding capture. The worker
+//! waits for Ready before reading and waits for Vulkan before reusing it.
+use anyhow::{Context, Result, bail};
+use std::{collections::HashMap, ffi::c_void, os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd}, time::{Duration, Instant}};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop,
+    globals::{GlobalListContents, registry_queue_init},
+    protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool}};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+    zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1}};
+use wayland_protocols_wlr::screencopy::v1::client::{
+    zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
+    zwlr_screencopy_frame_v1::{self as frame, ZwlrScreencopyFrameV1}};
+use super::{gbm::{self, GbmBo, GbmDevice}, native_desktop::PwFrame};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShmSpec { format: wl_shm::Format, width: u32, height: u32, stride: u32 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DmaSpec { fourcc: u32, width: u32, height: u32 }
+#[derive(Default)]
+struct State {
+    outputs: HashMap<String, wl_output::WlOutput>,
+    shm: Option<ShmSpec>, dma: Option<DmaSpec>,
+    enumerated: bool, ready: bool, failed: bool, inverted: bool,
+    created: Option<wl_buffer::WlBuffer>, create_failed: bool,
+}
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+    fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event,
+        _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
+}
+impl Dispatch<wl_output::WlOutput, ()> for State {
+    fn event(s: &mut Self, output: &wl_output::WlOutput, event: wl_output::Event,
+        _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wl_output::Event::Name { name } = event { s.outputs.insert(name, output.clone()); }
+    }
+}
+impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
+    fn event(s: &mut Self, _: &ZwlrScreencopyFrameV1, e: frame::Event,
+        _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match e {
+            frame::Event::Buffer { format: WEnum::Value(format), width, height, stride } =>
+                s.shm = Some(ShmSpec { format, width, height, stride }),
+            frame::Event::LinuxDmabuf { format, width, height } =>
+                s.dma = Some(DmaSpec { fourcc: format, width, height }),
+            frame::Event::BufferDone => s.enumerated = true,
+            frame::Event::Flags { flags: WEnum::Value(flags) } => s.inverted = flags.contains(frame::Flags::YInvert),
+            frame::Event::Ready { .. } => s.ready = true,
+            frame::Event::Failed => s.failed = true,
+            _ => {}
+        }
+    }
+}
+impl Dispatch<ZwpLinuxBufferParamsV1, ()> for State {
+    fn event(s: &mut Self, _: &ZwpLinuxBufferParamsV1, e: zwp_linux_buffer_params_v1::Event,
+        _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match e {
+            zwp_linux_buffer_params_v1::Event::Created { buffer } => s.created = Some(buffer),
+            zwp_linux_buffer_params_v1::Event::Failed => s.create_failed = true,
+            _ => {}
+        }
+    }
+    wayland_client::event_created_child!(State, ZwpLinuxBufferParamsV1, [
+        zwp_linux_buffer_params_v1::EVT_CREATED_OPCODE => (wl_buffer::WlBuffer, ())
+    ]);
+}
+delegate_noop!(State: ignore wl_shm::WlShm);
+delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(State: ignore wl_buffer::WlBuffer);
+delegate_noop!(State: ignore ZwpLinuxDmabufV1);
+delegate_noop!(State: ignore ZwlrScreencopyManagerV1);
+
+struct Shm {
+    ptr: *mut c_void, len: usize, spec: ShmSpec, buffer: wl_buffer::WlBuffer,
+}
+impl Drop for Shm {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+        unsafe { libc::munmap(self.ptr, self.len); }
+    }
+}
+struct Dma { buffer: wl_buffer::WlBuffer, bo: GbmBo, spec: DmaSpec }
+impl Drop for Dma { fn drop(&mut self) { self.buffer.destroy(); } }
+enum Buffer { Shm(Shm), Dma(Dma) }
+impl Buffer {
+    fn wl(&self) -> &wl_buffer::WlBuffer {
+        match self { Self::Shm(b) => &b.buffer, Self::Dma(b) => &b.buffer }
+    }
+}
+fn fourcc(format: wl_shm::Format) -> Option<u32> {
+    match format {
+        wl_shm::Format::Xrgb8888 => Some(gbm::DRM_FORMAT_XRGB8888),
+        wl_shm::Format::Argb8888 => Some(gbm::DRM_FORMAT_ARGB8888),
+        wl_shm::Format::Xbgr8888 => Some(gbm::DRM_FORMAT_XBGR8888),
+        wl_shm::Format::Abgr8888 => Some(gbm::DRM_FORMAT_ABGR8888),
+        _ => None,
+    }
+}
+fn valid_size(w: u32, h: u32, stride: u32) -> Option<usize> {
+    if w == 0 || h == 0 || w > 8192 || h > 8192 || stride < w * 4 || stride % 4 != 0 { return None; }
+    let len = u64::from(stride) * u64::from(h);
+    (len <= 512 * 1024 * 1024).then_some(len as usize)
+}
+pub(super) struct Capture {
+    conn: Connection, queue: EventQueue<State>, state: State,
+    manager: ZwlrScreencopyManagerV1, output: wl_output::WlOutput,
+    shm: wl_shm::WlShm, dmabuf: Option<ZwpLinuxDmabufV1>,
+    buffer: Option<Buffer>, device: Option<GbmDevice>,
+    pending: Option<ZwlrScreencopyFrameV1>, copied: bool, previous: bool,
+    damage: bool, last_request: Instant, pending_since: Instant, interval: Duration,
+}
+impl Capture {
+    pub(super) fn open(name: &str, fps: u32, dma: bool) -> Result<Self> {
+        let conn = Connection::connect_to_env()?;
+        let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
+        let qh = queue.handle();
+        let manager = globals.bind::<ZwlrScreencopyManagerV1, _, _>(&qh, 3..=3, ())
+            .context("wlr-screencopy v3 unavailable")?;
+        let shm = globals.bind::<wl_shm::WlShm, _, _>(&qh, 1..=1, ())?;
+        let dmabuf = if dma { globals.bind::<ZwpLinuxDmabufV1, _, _>(&qh, 2..=3, ()).ok() } else { None };
+        // Explicit output names, never guess from size or select another display.
+        for g in globals.contents().clone_list() {
+            if g.interface == "wl_output" && g.version >= 4 {
+                globals.registry().bind::<wl_output::WlOutput, _, _>(g.name, 4, &qh, ());
+            }
+        }
+        let mut state = State::default();
+        queue.roundtrip(&mut state)?;
+        let output = state.outputs.get(name).cloned().context("named Wayland output not found")?;
+        let device = if dmabuf.is_some() {
+            std::env::var("PICO_SCREENCOPY_RENDER_NODE").ok()
+                .map_or_else(|| GbmDevice::open_for_dev(None), |p| GbmDevice::open_path(&p)).ok()
+        } else { None };
+        let interval = Duration::from_micros(1_000_000 / u64::from(fps.clamp(15, 144)));
+        Ok(Self { conn, queue, state, manager, output, shm, dmabuf, buffer: None, device,
+            pending: None, copied: false, previous: false,
+            damage: std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0"),
+            last_request: Instant::now() - interval, pending_since: Instant::now(), interval })
+    }
+    fn dispatch(&mut self, timeout: i32) -> Result<()> {
+        self.queue.dispatch_pending(&mut self.state)?;
+        self.conn.flush()?;
+        if let Some(guard) = self.queue.prepare_read() {
+            let mut fd = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let rc = unsafe { libc::poll(&mut fd, 1, timeout) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { return Ok(()); }
+                bail!("Wayland poll failed");
+            }
+            if fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 { bail!("Wayland connection closed"); }
+            if rc > 0 && fd.revents & libc::POLLIN != 0 { guard.read()?; }
+        }
+        self.queue.dispatch_pending(&mut self.state)?;
+        Ok(())
+    }
+    fn make_shm(&self, spec: ShmSpec) -> Result<Shm> {
+        fourcc(spec.format).context("unsupported Wayland SHM format")?;
+        let len = valid_size(spec.width, spec.height, spec.stride).context("invalid Wayland SHM dimensions")?;
+        let raw = unsafe { libc::memfd_create(c"pico-desktop".as_ptr(), libc::MFD_CLOEXEC) };
+        if raw < 0 { bail!("memfd_create failed"); }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        if unsafe { libc::ftruncate(raw, len as libc::off_t) } != 0 { bail!("ftruncate failed"); }
+        let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED, raw, 0) };
+        if ptr == libc::MAP_FAILED { bail!("mmap failed"); }
+        let qh = self.queue.handle();
+        let pool = self.shm.create_pool(fd.as_fd(), len as i32, &qh, ());
+        let buffer = pool.create_buffer(0, spec.width as i32, spec.height as i32,
+            spec.stride as i32, spec.format, &qh, ());
+        pool.destroy();
+        Ok(Shm { ptr, len, spec, buffer })
+    }
+    fn make_dma(&mut self, spec: DmaSpec) -> Result<Dma> {
+        let dev = self.device.as_ref().context("no GBM device")?;
+        if spec.width == 0 || spec.height == 0 || spec.width > 8192 || spec.height > 8192 ||
+            super::vulkan_nv12::drm_fourcc_to_vk(spec.fourcc).is_none() { bail!("unsupported DMA-BUF dimensions/format"); }
+        let bo = dev.alloc_linear(spec.width, spec.height, spec.fourcc)?;
+        if bo.modifier != 0 || bo.offset != 0 || bo.planes != 1 || valid_size(spec.width, spec.height, bo.stride).is_none() {
+            bail!("GBM buffer is not a single-plane linear RGB image");
+        }
+        let qh = self.queue.handle();
+        let params = self.dmabuf.as_ref().context("linux-dmabuf unavailable")?.create_params(&qh, ());
+        params.add(bo.fd.as_fd(), 0, 0, bo.stride, 0, 0);
+        self.state.created = None;
+        self.state.create_failed = false;
+        // Async creation is important: an unsupported import must not kill the Wayland connection.
+        params.create(spec.width as i32, spec.height as i32, spec.fourcc, zwp_linux_buffer_params_v1::Flags::empty());
+        let start = Instant::now();
+        while self.state.created.is_none() && !self.state.create_failed && start.elapsed() < Duration::from_millis(500) {
+            self.dispatch(10)?;
+        }
+        params.destroy();
+        let buffer = self.state.created.take().context("compositor rejected GBM DMA-BUF")?;
+        Ok(Dma { buffer, bo, spec })
+    }
+    fn select_buffer(&mut self) -> Result<()> {
+        if let Some(spec) = self.state.dma && self.device.is_some() {
+            if matches!(&self.buffer, Some(Buffer::Dma(b)) if b.spec == spec) { return Ok(()); }
+            match self.make_dma(spec) {
+                Ok(b) => { self.buffer = Some(Buffer::Dma(b)); return Ok(()); }
+                Err(e) => { tracing::warn!(err=%e, "native screencopy DMA-BUF allocation failed; using SHM"); self.device = None; }
+            }
+        }
+        let spec = self.state.shm.context("compositor did not offer SHM capture")?;
+        if !matches!(&self.buffer, Some(Buffer::Shm(b)) if b.spec == spec) {
+            self.buffer = Some(Buffer::Shm(self.make_shm(spec)?));
+        }
+        Ok(())
+    }
+    pub(super) fn inverted(&self) -> bool { self.state.inverted }
+    pub(super) fn next(&mut self, out: &mut PwFrame) -> Result<bool> {
+        if self.pending.is_none() {
+            if self.last_request.elapsed() < self.interval {
+                std::thread::sleep((self.interval - self.last_request.elapsed().min(self.interval)).min(Duration::from_millis(10)));
+                return Ok(false);
+            }
+            self.state.shm = None; self.state.dma = None; self.state.enumerated = false;
+            self.state.ready = false; self.state.failed = false; self.state.inverted = false;
+            self.copied = false;
+            self.pending = Some(self.manager.capture_output(1, &self.output, &self.queue.handle(), ()));
+            self.last_request = Instant::now(); self.pending_since = self.last_request;
+        }
+        self.dispatch(10)?;
+        if self.state.failed { bail!("compositor rejected screencopy frame"); }
+        if !self.copied && self.state.enumerated {
+            self.select_buffer()?;
+            let pending = self.pending.as_ref().unwrap();
+            let buffer = self.buffer.as_ref().unwrap().wl();
+            if self.previous && self.damage { pending.copy_with_damage(buffer); }
+            else { pending.copy(buffer); }
+            self.copied = true;
+            self.conn.flush()?;
+        }
+        if !self.state.ready {
+            // A damage-wait capture is allowed to remain pending on a static screen.
+            if (!self.copied || !self.previous || !self.damage) && self.pending_since.elapsed() > Duration::from_secs(3) {
+                bail!("screencopy frame timed out");
+            }
+            return Ok(false);
+        }
+        if let Some(p) = self.pending.take() { p.destroy(); }
+        self.previous = true;
+        *out = match self.buffer.as_ref().context("ready without buffer")? {
+            Buffer::Shm(b) => PwFrame { pixels: b.ptr.cast(), len: b.len, width: b.spec.width, height: b.spec.height,
+                stride: b.spec.stride, fourcc: fourcc(b.spec.format).unwrap(), modifier: 0, offset: 0, fd: -1, damage: 1 },
+            Buffer::Dma(b) => PwFrame { pixels: std::ptr::null(), len: 0, width: b.spec.width, height: b.spec.height,
+                stride: b.bo.stride, fourcc: b.spec.fourcc, modifier: b.bo.modifier, offset: 0, fd: b.bo.fd.as_raw_fd(), damage: 1 },
+        };
+        Ok(true)
+    }
+}
+impl Drop for Capture {
+    fn drop(&mut self) {
+        if let Some(p) = self.pending.take() { p.destroy(); }
+        self.buffer.take();
+        self.manager.destroy();
+        let _ = self.conn.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn rejects_invalid_shm_stride_and_size() {
+        assert_eq!(valid_size(1920,1080,7680), Some(8_294_400));
+        assert!(valid_size(1920,1080,7679).is_none());
+        assert!(valid_size(9000,1080,36000).is_none());
+        assert_eq!(fourcc(wl_shm::Format::Xrgb8888), Some(gbm::DRM_FORMAT_XRGB8888));
+    }
+}

@@ -18,3 +18,6 @@ mod vulkan_nv12;
 mod gbm;
 #[cfg(any(native_desktop, test))]
 mod desktop_adaptation;
+
+#[cfg(native_desktop)]
+mod native_screencopy;

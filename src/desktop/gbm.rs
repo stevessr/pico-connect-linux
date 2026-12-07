@@ -27,6 +27,8 @@ struct GbmApi {
     bo_get_fd: unsafe extern "C" fn(*mut c_void) -> c_int,
     bo_get_stride: unsafe extern "C" fn(*mut c_void) -> u32,
     bo_get_modifier: Option<unsafe extern "C" fn(*mut c_void) -> u64>,
+    bo_get_plane_count: unsafe extern "C" fn(*mut c_void) -> c_int,
+    bo_get_offset: unsafe extern "C" fn(*mut c_void, c_int) -> u32,
 }
 
 // SAFETY: `libgbm` function pointers are process-global immutable symbols.
@@ -76,6 +78,8 @@ fn gbm_api() -> Result<&'static GbmApi> {
             bo_get_fd,
             bo_get_stride,
             bo_get_modifier,
+            bo_get_plane_count: std::mem::transmute(sym(c"gbm_bo_get_plane_count")?),
+            bo_get_offset: std::mem::transmute(sym(c"gbm_bo_get_offset")?),
         })
     });
     res.as_ref().map_err(|e| anyhow::anyhow!("{e}"))
@@ -228,6 +232,8 @@ impl GbmDevice {
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
             stride,
             modifier,
+            planes: unsafe { (self.api.bo_get_plane_count)(raw) },
+            offset: unsafe { (self.api.bo_get_offset)(raw, 0) },
         })
     }
 }
@@ -247,6 +253,8 @@ pub struct GbmBo {
     pub fd: OwnedFd,
     pub stride: u32,
     pub modifier: u64,
+    pub planes: c_int,
+    pub offset: u32,
 }
 
 unsafe impl Send for GbmBo {}
