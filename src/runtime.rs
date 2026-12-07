@@ -183,6 +183,8 @@ pub enum TrackingControlCmd {
     UpdateDisplayLayout(Vec<DisplayInfo>),
     /// Toggle whether HMD/GUI layout changes are also applied to Linux desktop (`kscreen-doctor`/`xrandr`)
     SetSyncLayoutToOs(bool),
+    /// Desktop touch input mode (presses become touches)
+    SetTouchInput(bool),
     /// Audio routing while streaming (applies to the next started audio stream pair)
     SetAudioRouting {
         keep_pc_output: bool,
@@ -210,7 +212,10 @@ pub enum TrackingControlCmd {
 #[derive(Debug, Clone)]
 pub struct ConnectedPeerInfo {
     pub session_id: u64,
+    /// The device name the headset reports (a codename such as "swan").
     pub hmd_name: String,
+    /// The headset recognised from `hmd_name`.
+    pub hmd_model: crate::headset::HeadsetModel,
     pub hmd_os: String,
     pub peer_addr: String,
     pub is_usb: bool,
@@ -340,6 +345,13 @@ impl RuntimeHandle {
     }
 
     /// Update live server config for future sessions and push VR/DP-VR settings to active session(s).
+    /// Use `cfg` for the next headset sessions (the running one gets a command).
+    pub fn set_live_config(&self, cfg: &ServerConfig) {
+        if let Ok(mut guard) = self.live_cfg.write() {
+            *guard = cfg.clone();
+        }
+    }
+
     pub fn update_vr_config(&self, cfg: &ServerConfig) {
         if let Ok(mut guard) = self.live_cfg.write() {
             *guard = cfg.clone();
@@ -461,8 +473,17 @@ pub async fn start_server_runtime(
     vr_hub.set_render_resolution(eff_w, eff_h);
     vr_hub.set_dp_mode(dp_mode, cfg.dpvr_rotation);
     let _ = write_driver_full_config(eff_w, eff_h, eff_fps, dp_mode, cfg.dpvr_rotation);
+    if let Err(e) = crate::vr::steamvr_install::write_stream_live_gaze(cfg.stream_live_gaze) {
+        warn!("failed to write the streaming gaze setting for the SteamVR driver: {e}");
+    }
     if let Err(e) = crate::vr::steamvr_install::write_hand_gestures(&cfg.hand_gestures) {
         warn!(err = %e, "{}", crate::i18n::tr("failed to write hand gesture settings for the SteamVR driver", "写入 SteamVR 驱动手势设置失败"));
+    }
+    // Keep an installed driver in sync with this build (a stale one drops every tracking packet).
+    if let Some(msg) = crate::vr::steamvr_install::refresh_installed_driver_logged()
+        && let Ok(mut guard) = status.write()
+    {
+        guard.push_log(msg);
     }
     // The headset may start SteamVR itself; keep the installed input profiles current.
     if crate::vr::steamvr_install::installed_driver_dir()

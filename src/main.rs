@@ -160,9 +160,17 @@ struct Args {
     #[arg(long)]
     bit_depth_10: bool,
 
+    /// Desktop touch input: headset presses become touches (KDE)
+    #[arg(long)]
+    touch_input: bool,
+
     /// Enable SSW / ASW half-frame-rate interpolation on headset
     #[arg(long)]
     asw: bool,
+
+    /// Wi-Fi VR: keep the sharp (foveated) region in the centre instead of following the gaze
+    #[arg(long)]
+    no_stream_live_gaze: bool,
 
     /// Enable headset-side Super Resolution
     #[arg(long)]
@@ -723,7 +731,9 @@ async fn main() -> anyhow::Result<()> {
         }
         .to_string(),
         bit_depth_10: args.bit_depth_10,
+        desktop_touch: args.touch_input,
         asw_enabled: args.asw,
+        stream_live_gaze: !args.no_stream_live_gaze,
         super_resolution: args.super_resolution,
         sharpen_rate: args.sharpen_rate.min(100),
         desktop_sharpen_rate: args.desktop_sharpen.min(100),
