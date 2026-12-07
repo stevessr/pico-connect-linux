@@ -1160,14 +1160,14 @@ async fn run_writer_half(
             peer = %peer_addr,
             channel = pkt.channel,
             len = pkt.payload.len(),
-            "TCP TX"
+            "{}", crate::i18n::tr("TCP TX", "TCP 发送")
         );
 
         let write_res = tokio::select! {
             biased;
             res = cancel_rx.changed() => {
                 if res.is_err() || *cancel_rx.borrow() {
-                    debug!(peer = %peer_addr, "[reconnect-diag] cancelled in-flight TCP write");
+                    debug!(peer = %peer_addr, "{}", crate::i18n::tr("[reconnect-diag] cancelled in-flight TCP write", "[reconnect-diag] 已取消进行中的 TCP 写入"));
                     break;
                 }
                 Ok(())
@@ -1175,7 +1175,7 @@ async fn run_writer_half(
             res = writer.write_all(&frame_buf) => res,
         };
         if let Err(e) = write_res {
-            debug!(peer = %peer_addr, "TCP write error: {e}");
+            debug!(peer = %peer_addr, "{}", crate::tr_fmt!("TCP write error: {e}", "TCP 写入错误：{e}"));
             break;
         }
     }
@@ -1206,7 +1206,7 @@ async fn run_reader_half(
                 continue;
             }
             _ = in_tx.closed() => {
-                debug!(peer = %peer_addr, "TCP session dropped receiver, closing reader");
+                debug!(peer = %peer_addr, "{}", crate::i18n::tr("TCP session dropped receiver, closing reader", "TCP 会话接收端已释放；正在关闭读取端"));
                 session_closed = true;
                 break;
             }
@@ -1215,7 +1215,7 @@ async fn run_reader_half(
 
         match read_res {
             Ok(0) => {
-                debug!(peer = %peer_addr, "TCP peer closed connection");
+                debug!(peer = %peer_addr, "{}", crate::i18n::tr("TCP peer closed connection", "TCP 对端已关闭连接"));
                 break;
             }
             Ok(n) => {
@@ -1259,7 +1259,7 @@ async fn run_reader_half(
                 }
             }
             Err(e) => {
-                debug!(peer = %peer_addr, "TCP read error: {e}");
+                debug!(peer = %peer_addr, "{}", crate::tr_fmt!("TCP read error: {e}", "TCP 读取错误：{e}"));
                 break;
             }
         }
@@ -1474,10 +1474,10 @@ fn spawn_tcp_transport_internal(
                                 }
                             }
                             Ok(Err(e)) => {
-                                debug!(peer = %addr, "reconnect attempt failed: {e}");
+                                debug!(peer = %addr, "{}", crate::tr_fmt!("reconnect attempt failed: {e}", "重连尝试失败：{e}"));
                             }
                             Err(_) => {
-                                debug!(peer = %addr, "reconnect attempt timed out");
+                                debug!(peer = %addr, "{}", crate::i18n::tr("reconnect attempt timed out", "重连尝试超时"));
                             }
                         }
                         let sleep_dur = CLIENT_RECONNECT_BACKOFF

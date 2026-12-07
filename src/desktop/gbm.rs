@@ -39,11 +39,11 @@ fn gbm_api() -> Result<&'static GbmApi> {
     static API: OnceLock<std::result::Result<GbmApi, String>> = OnceLock::new();
     let res = API.get_or_init(|| unsafe {
         let lib = load_lib(&[c"libgbm.so.1", c"libgbm.so"])
-            .ok_or_else(|| "libgbm.so.1 unavailable".to_string())?;
+            .ok_or_else(|| crate::i18n::tr("libgbm.so.1 unavailable", "libgbm.so.1 不可用").to_string())?;
         let sym = |name: &CStr| -> std::result::Result<*mut c_void, String> {
             let p = libc::dlsym(lib, name.as_ptr());
             if p.is_null() {
-                Err(format!("missing symbol {}", name.to_string_lossy()))
+                Err(crate::tr_fmt!("missing symbol {}", "缺少符号 {}", name.to_string_lossy()))
             } else {
                 Ok(p)
             }
@@ -143,17 +143,17 @@ impl GbmDevice {
     pub fn open_for_dev(dev: Option<u64>) -> Result<Self> {
         let api = gbm_api()?;
         let path = match dev {
-            Some(dev) => drm_path_from_dev_t(dev).context("compositor DRM render node not found")?,
+            Some(dev) => drm_path_from_dev_t(dev).context(crate::i18n::tr("compositor DRM render node not found", "未找到合成器的 DRM 渲染节点"))?,
             None => PathBuf::from("/dev/dri/renderD128"),
         };
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(&path)
-            .with_context(|| format!("opening DRM device {}", path.display()))?;
+            .with_context(|| crate::tr_fmt!("opening DRM device {}", "正在打开 DRM 设备 {}", path.display()))?;
         let raw = unsafe { (api.create_device)(file.as_raw_fd()) };
         if raw.is_null() {
-            bail!("gbm_create_device({}) failed", path.display());
+            bail!("{}", crate::tr_fmt!("gbm_create_device({}) failed", "gbm_create_device({}) 调用失败", path.display()));
         }
         Ok(Self {
             api,
@@ -170,10 +170,10 @@ impl GbmDevice {
             .read(true)
             .write(true)
             .open(path)
-            .with_context(|| format!("opening DRM device {path}"))?;
+            .with_context(|| crate::tr_fmt!("opening DRM device {path}", "正在打开 DRM 设备 {path}"))?;
         let raw = unsafe { (api.create_device)(file.as_raw_fd()) };
         if raw.is_null() {
-            bail!("gbm_create_device({path}) failed");
+            bail!("{}", crate::tr_fmt!("gbm_create_device({path}) failed", "gbm_create_device({path}) 调用失败"));
         }
         Ok(Self {
             api,
@@ -213,13 +213,13 @@ impl GbmDevice {
         };
         if raw.is_null() {
             bail!(
-                "gbm_bo_create({width}x{height}, fourcc=0x{fourcc:08x}) failed"
+                "{}", crate::tr_fmt!("gbm_bo_create({width}x{height}, fourcc=0x{fourcc:08x}) failed", "gbm_bo_create({width}x{height}, fourcc=0x{fourcc:08x}) 调用失败")
             );
         }
         let fd = unsafe { (self.api.bo_get_fd)(raw) };
         if fd < 0 {
             unsafe { (self.api.bo_destroy)(raw) };
-            bail!("gbm_bo_get_fd failed");
+            bail!("{}", crate::i18n::tr("gbm_bo_get_fd failed", "gbm_bo_get_fd 调用失败"));
         }
         let stride = unsafe { (self.api.bo_get_stride)(raw) };
         let modifier = self

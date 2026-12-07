@@ -612,14 +612,14 @@ pub fn spawn_desktop_video_streamer(
                 let dma = std::env::var_os("PICO_NATIVE_DMABUF").is_none_or(|v| v != "0");
                 for use_dma in [true, false] {
                     if use_dma && !dma { continue; }
-                    info!(%display_id, %output, use_dma, "trying portal-free native niri screencopy / Vulkan / NVENC");
+                    info!(%display_id, %output, use_dma, "{}", crate::i18n::tr("trying portal-free native niri screencopy / Vulkan / NVENC", "正在尝试免门户的原生 niri 屏幕采集 / Vulkan / NVENC"));
                     frame_index = super::native_desktop::run_source(
                         super::native_desktop::Source::Wayland(output.clone()), cfg.clone(), sender.clone(),
                         video_channel.clone(), package_type, &mut stop_rx, &mut keyframe_rx,
                         frame_index, use_dma, pad_right, transform).await;
                     if *stop_rx.borrow() || stop_rx.has_changed().is_err() { return; }
                 }
-                warn!(%display_id, "native niri capture failed; falling back to existing screencopy");
+                warn!(%display_id, "{}", crate::i18n::tr("native niri capture failed; falling back to existing screencopy", "原生 niri 采集失败；正在回退至原有屏幕采集路径"));
             }
         }
         let resolved_capture = match capture_source {
@@ -688,7 +688,7 @@ pub fn spawn_desktop_video_streamer(
                 if !retry_screencopy || *stop_rx.borrow() {
                     return;
                 }
-                warn!(display = %display_id, "GPU PipeWire initialization failed; falling back to niri screencopy");
+                warn!(display = %display_id, "{}", crate::i18n::tr("GPU PipeWire initialization failed; falling back to niri screencopy", "GPU PipeWire 初始化失败；正在回退至 niri 屏幕采集"));
             } else {
                 warn!(
                     display = %display_id,
@@ -1021,7 +1021,7 @@ pub fn spawn_desktop_video_streamer(
                         // capture client would take longer and interrupt every pending frame.
                         if !direct && last_kf_restart.elapsed() >= Duration::from_millis(250) {
                             last_kf_restart = Instant::now();
-                            debug!(display = %display_id, "keyframe requested by HMD -> restarting desktop encoder for immediate IDR");
+                            debug!(display = %display_id, "{}", crate::i18n::tr("keyframe requested by HMD -> restarting desktop encoder for immediate IDR", "头显请求关键帧；正在重启桌面编码器以立即生成 IDR"));
                             restart_for_keyframe = true;
                             break;
                         }
@@ -1029,7 +1029,7 @@ pub fn spawn_desktop_video_streamer(
                     res = stdout.read(&mut buf) => {
                         match res {
                             Ok(0) => {
-                                debug!(display = %display_id, encoder = enc_name, frames = frames_this_run, "ffmpeg desktop stream EOF");
+                                debug!(display = %display_id, encoder = enc_name, frames = frames_this_run, "{}", crate::i18n::tr("ffmpeg desktop stream EOF", "FFmpeg 桌面视频流已结束"));
                                 break;
                             }
                             Ok(n) => {
@@ -1059,7 +1059,7 @@ pub fn spawn_desktop_video_streamer(
                                 }
                             }
                             Err(e) => {
-                                debug!(display = %display_id, "ffmpeg read error: {e}");
+                                debug!(display = %display_id, "{}", crate::tr_fmt!("ffmpeg read error: {e}", "FFmpeg 读取错误：{e}"));
                                 break;
                             }
                         }
@@ -1795,7 +1795,7 @@ async fn run_gstreamer_pipewire_capture(
                     capture_size: None,
                 },
                 None => {
-                    warn!(display = %display_id, "PipeWire source unavailable on pipeline launch");
+                    warn!(display = %display_id, "{}", crate::i18n::tr("PipeWire source unavailable on pipeline launch", "启动管线时 PipeWire 采集源不可用"));
                     return fallback_screencopy && frame_index == 1;
                 }
             },
@@ -1805,7 +1805,7 @@ async fn run_gstreamer_pipewire_capture(
         if native_attempts > 0 && pw.crop.is_none_or(|c| c.is_empty()) {
             let dma = native_attempts == 2;
             native_attempts -= 1;
-            info!(display = %display_id, dma, "trying native PipeWire / Vulkan / NVENC desktop");
+            info!(display = %display_id, dma, "{}", crate::i18n::tr("trying native PipeWire / Vulkan / NVENC desktop", "正在尝试原生 PipeWire / Vulkan / NVENC 桌面串流"));
             frame_index = super::native_desktop::run(pw, cfg.clone(), sender.clone(), video_channel.clone(),
                 package_type, stop_rx, keyframe_rx, frame_index, dma).await;
             if *stop_rx.borrow() { return false; }
@@ -1839,7 +1839,7 @@ async fn run_gstreamer_pipewire_capture(
                 let frame = hdr_test_frame_p010(out_w, out_h);
                 match std::fs::write(&path, frame) {
                     Ok(()) => hdr_test_frame = Some(path),
-                    Err(e) => warn!("HDR test chart not written: {e}"),
+                    Err(e) => warn!("{}", crate::tr_fmt!("HDR test chart not written: {e}", "HDR 测试图写入失败：{e}")),
                 }
             }
             let hdr_meta = if hdr_test && hdr_test_frame.is_some() {
@@ -1848,7 +1848,7 @@ async fn run_gstreamer_pipewire_capture(
                 None
             };
             let gst_args = if let (true, Some(frame)) = (hdr_test, hdr_test_frame.as_ref()) {
-                warn!(display = %display_id, metadata = ?hdr_meta, "HDR test mode: streaming a PQ / BT.2020 test chart instead of the desktop");
+                warn!(display = %display_id, metadata = ?hdr_meta, "{}", crate::i18n::tr("HDR test mode: streaming a PQ / BT.2020 test chart instead of the desktop", "HDR 测试模式：正在串流 PQ / BT.2020 测试图而非桌面"));
                 hdr_test_gst_args(
                     &frame.to_string_lossy(),
                     out_w,
@@ -1941,7 +1941,7 @@ async fn run_gstreamer_pipewire_capture(
             loop {
                 tokio::select! {
                     _ = &mut startup_timeout, if frames_this_run == 0 => {
-                        warn!(display = %display_id, "GPU PipeWire startup stalled; trying fallback");
+                        warn!(display = %display_id, "{}", crate::i18n::tr("GPU PipeWire startup stalled; trying fallback", "GPU PipeWire 启动超时；正在尝试备用路径"));
                         break;
                     }
                     _ = &mut flush_sleep, if flush_pending => {
@@ -1966,7 +1966,7 @@ async fn run_gstreamer_pipewire_capture(
                                 &mut last_sent_ch,
                                 &mut awaiting_initial_idr,
                                 &display_id,
-                                Some("first GPU PipeWire desktop video frame transmitted to HMD"),
+                                Some(crate::i18n::tr("first GPU PipeWire desktop video frame transmitted to HMD", "已向头显发送首帧 GPU PipeWire 桌面视频帧")),
                             );
                             pacing.frame(bytes, &display_id);
                         }
@@ -1989,7 +1989,7 @@ async fn run_gstreamer_pipewire_capture(
                         // The encoder also produces periodic IDRs, about once per second.
                         if frames_this_run > 0 && last_kf_restart.elapsed() >= Duration::from_secs(1) {
                             last_kf_restart = Instant::now();
-                            debug!(display = %display_id, "keyframe requested -> restarting GPU PipeWire encoder for immediate IDR");
+                            debug!(display = %display_id, "{}", crate::i18n::tr("keyframe requested -> restarting GPU PipeWire encoder for immediate IDR", "收到关键帧请求；正在重启 GPU PipeWire 编码器以立即生成 IDR"));
                             restart_for_keyframe = true;
                             break;
                         }
@@ -2321,7 +2321,7 @@ async fn run_gstreamer_pipewire_capture(
                             &mut last_sent_ch,
                             &mut awaiting_initial_idr,
                             &display_id,
-                            Some("first PipeWire desktop video frame transmitted to HMD"),
+                            Some(crate::i18n::tr("first PipeWire desktop video frame transmitted to HMD", "已向头显发送首帧 PipeWire 桌面视频帧")),
                         );
                     }
                 }
@@ -2342,7 +2342,7 @@ async fn run_gstreamer_pipewire_capture(
                 Some(()) = keyframe_rx.recv() => {
                     if last_kf_restart.elapsed() >= Duration::from_millis(250) {
                         last_kf_restart = Instant::now();
-                        debug!(display = %display_id, "keyframe requested -> restarting PipeWire encoder for immediate IDR");
+                        debug!(display = %display_id, "{}", crate::i18n::tr("keyframe requested -> restarting PipeWire encoder for immediate IDR", "收到关键帧请求；正在重启 PipeWire 编码器以立即生成 IDR"));
                         restart_for_keyframe = true;
                         break;
                     }

@@ -8,7 +8,7 @@ struct DesktopEncoder {
 extern "C" {
 void* pico_nvenc_open(const uint8_t* uuid, int fd, uint64_t allocation, uint64_t size,
                       uint32_t width, uint32_t height, uint32_t pitch, uint32_t fps,
-                      uint32_t codec, uint32_t kbps) noexcept {
+                      uint32_t codec, uint32_t kbps, char* error_out, size_t error_len) noexcept {
     // The bridge always consumes the passed descriptor, including on failure.
     DesktopEncoder* d = nullptr;
     try {
@@ -16,8 +16,10 @@ void* pico_nvenc_open(const uint8_t* uuid, int fd, uint64_t allocation, uint64_t
         std::string error;
         if (d->encoder.Init(uuid, true, fd, allocation, size, width, height, fps,
                             codec, kbps, &error, pitch)) return d;
-        std::fprintf(stderr, "desktop NVENC: %s\n", error.c_str());
-    } catch (...) {}
+        if (error_out && error_len) std::snprintf(error_out, error_len, "%s", error.c_str());
+    } catch (...) {
+        if (error_out && error_len) std::snprintf(error_out, error_len, "%s", "native encoder exception");
+    }
     if (fd >= 0) ::close(fd);
     delete d;
     return nullptr;

@@ -878,7 +878,7 @@ unsafe fn get_inst_proc(
 ) -> Result<*const c_void> {
     let p = unsafe { gipa(inst, name.as_ptr()) };
     if p.is_null() {
-        bail!("missing Vulkan instance proc {}", name.to_string_lossy());
+        bail!("{}", crate::tr_fmt!("missing Vulkan instance proc {}", "缺少 Vulkan 实例函数 {}", name.to_string_lossy()));
     }
     Ok(p)
 }
@@ -890,7 +890,7 @@ unsafe fn get_dev_proc(
 ) -> Result<*const c_void> {
     let p = unsafe { gdpa(dev, name.as_ptr()) };
     if p.is_null() {
-        bail!("missing Vulkan device proc {}", name.to_string_lossy());
+        bail!("{}", crate::tr_fmt!("missing Vulkan device proc {}", "缺少 Vulkan 设备函数 {}", name.to_string_lossy()));
     }
     Ok(p)
 }
@@ -938,11 +938,11 @@ impl VulkanNv12Context {
                     let h = libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
                     (!h.is_null()).then_some(h)
                 })
-                .ok_or_else(|| anyhow::anyhow!("libvulkan.so.1 unavailable"))?;
+                .ok_or_else(|| anyhow::anyhow!("{}", crate::i18n::tr("libvulkan.so.1 unavailable", "libvulkan.so.1 不可用")))?;
 
             let sym = libc::dlsym(lib, c"vkGetInstanceProcAddr".as_ptr());
             if sym.is_null() {
-                bail!("missing vkGetInstanceProcAddr");
+                bail!("{}", crate::i18n::tr("missing vkGetInstanceProcAddr", "缺少 vkGetInstanceProcAddr"));
             }
             let gipa: unsafe extern "C" fn(VkInstance, *const c_char) -> *const c_void =
                 std::mem::transmute(sym);
@@ -978,7 +978,7 @@ impl VulkanNv12Context {
             let mut instance: VkInstance = std::ptr::null_mut();
             let rc = create_instance(&ici, std::ptr::null(), &mut instance);
             if rc != VK_SUCCESS || instance.is_null() {
-                bail!("vkCreateInstance failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkCreateInstance failed: {rc}", "vkCreateInstance 调用失败：{rc}"));
             }
 
             macro_rules! iproc {
@@ -1025,7 +1025,7 @@ impl VulkanNv12Context {
             enumerate_physical_devices(instance, &mut dev_count, std::ptr::null_mut());
             if dev_count == 0 {
                 destroy_instance(instance, std::ptr::null());
-                bail!("no Vulkan physical devices found");
+                bail!("{}", crate::i18n::tr("no Vulkan physical devices found", "未找到 Vulkan 物理设备"));
             }
             let mut pds = vec![std::ptr::null_mut(); dev_count as usize];
             enumerate_physical_devices(instance, &mut dev_count, pds.as_mut_ptr());
@@ -1041,7 +1041,7 @@ impl VulkanNv12Context {
             }
             let Some((phys, dev_name)) = chosen else {
                 destroy_instance(instance, std::ptr::null());
-                bail!("no NVIDIA Vulkan GPU found");
+                bail!("{}", crate::i18n::tr("no NVIDIA Vulkan GPU found", "未找到 NVIDIA Vulkan GPU"));
             };
 
             let mut id_props = VkPhysicalDeviceIDProperties {
@@ -1065,7 +1065,7 @@ impl VulkanNv12Context {
                 .map(|i| i as u32)
                 .ok_or_else(|| {
                     destroy_instance(instance, std::ptr::null());
-                    anyhow::anyhow!("no Vulkan compute queue family on {dev_name}")
+                    anyhow::anyhow!("{}", crate::tr_fmt!("no Vulkan compute queue family on {dev_name}", "{dev_name} 上没有 Vulkan 计算队列族"))
                 })?;
 
             let mut mem_props = VkPhysicalDeviceMemoryProperties::default();
@@ -1085,14 +1085,14 @@ impl VulkanNv12Context {
             let mut ext_count = 0;
             if enumerate_ext(phys, std::ptr::null(), &mut ext_count, std::ptr::null_mut()) != VK_SUCCESS {
                 destroy_instance(instance, std::ptr::null());
-                bail!("cannot query Vulkan device extensions");
+                bail!("{}", crate::i18n::tr("cannot query Vulkan device extensions", "无法查询 Vulkan 设备扩展"));
             }
             let mut extensions: Vec<VkExtensionProperties> = (0..ext_count).map(|_| VkExtensionProperties {
                 name: [0; 256], spec_version: 0,
             }).collect();
             if enumerate_ext(phys, std::ptr::null(), &mut ext_count, extensions.as_mut_ptr()) != VK_SUCCESS {
                 destroy_instance(instance, std::ptr::null());
-                bail!("cannot enumerate Vulkan device extensions");
+                bail!("{}", crate::i18n::tr("cannot enumerate Vulkan device extensions", "无法枚举 Vulkan 设备扩展"));
             }
             let dma_exts = [c"VK_EXT_external_memory_dma_buf", c"VK_EXT_image_drm_format_modifier",
                 c"VK_EXT_queue_family_foreign"];
@@ -1135,7 +1135,7 @@ impl VulkanNv12Context {
             let rc = create_device(phys, &dci, std::ptr::null(), &mut device);
             if rc != VK_SUCCESS || device.is_null() {
                 destroy_instance(instance, std::ptr::null());
-                bail!("vkCreateDevice({dev_name}) failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkCreateDevice({dev_name}) failed: {rc}", "vkCreateDevice({dev_name}) 调用失败：{rc}"));
             }
 
             macro_rules! dproc {
@@ -1216,7 +1216,7 @@ impl VulkanNv12Context {
             if rc != VK_SUCCESS {
                 (fns.destroy_device)(device, std::ptr::null());
                 destroy_instance(instance, std::ptr::null());
-                bail!("vkCreateSampler failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkCreateSampler failed: {rc}", "vkCreateSampler 调用失败：{rc}"));
             }
 
             let bindings = [
@@ -1248,7 +1248,7 @@ impl VulkanNv12Context {
                 (fns.destroy_sampler)(device, sampler, std::ptr::null());
                 (fns.destroy_device)(device, std::ptr::null());
                 destroy_instance(instance, std::ptr::null());
-                bail!("vkCreateDescriptorSetLayout failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkCreateDescriptorSetLayout failed: {rc}", "vkCreateDescriptorSetLayout 调用失败：{rc}"));
             }
 
             let pc_range = VkPushConstantRange {
@@ -1276,7 +1276,7 @@ impl VulkanNv12Context {
                 (fns.destroy_sampler)(device, sampler, std::ptr::null());
                 (fns.destroy_device)(device, std::ptr::null());
                 destroy_instance(instance, std::ptr::null());
-                bail!("vkCreatePipelineLayout failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkCreatePipelineLayout failed: {rc}", "vkCreatePipelineLayout 调用失败：{rc}"));
             }
 
             let spv_words: Vec<u32> = BGRA_TO_NV12_SPV
@@ -1297,7 +1297,7 @@ impl VulkanNv12Context {
                 (fns.destroy_sampler)(device, sampler, std::ptr::null());
                 (fns.destroy_device)(device, std::ptr::null());
                 destroy_instance(instance, std::ptr::null());
-                bail!("vkCreateShaderModule failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkCreateShaderModule failed: {rc}", "vkCreateShaderModule 调用失败：{rc}"));
             }
 
             let cp_ci = VkComputePipelineCreateInfo {
@@ -1322,10 +1322,10 @@ impl VulkanNv12Context {
                 (fns.destroy_sampler)(device, sampler, std::ptr::null());
                 (fns.destroy_device)(device, std::ptr::null());
                 destroy_instance(instance, std::ptr::null());
-                bail!("vkCreateComputePipelines failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkCreateComputePipelines failed: {rc}", "vkCreateComputePipelines 调用失败：{rc}"));
             }
 
-            tracing::debug!(gpu = %dev_name, "initialized headless Vulkan NV12 compute context");
+            tracing::debug!(gpu = %dev_name, "{}", crate::i18n::tr("initialized headless Vulkan NV12 compute context", "已初始化无窗口 Vulkan NV12 计算上下文"));
             Ok(Self {
                 fns,
                 instance,
@@ -1435,14 +1435,14 @@ impl VulkanNv12Stream {
             let mut dst_buffer: VkBuffer = 0;
             let rc = (ctx.fns.create_buffer)(ctx.device, &buf_ci, std::ptr::null(), &mut dst_buffer);
             if rc != VK_SUCCESS {
-                bail!("vkCreateBuffer(NV12) failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkCreateBuffer(NV12) failed: {rc}", "vkCreateBuffer(NV12) 调用失败：{rc}"));
             }
 
             let mut req = VkMemoryRequirements::default();
             (ctx.fns.get_buffer_memory_requirements)(ctx.device, dst_buffer, &mut req);
             let Some(mt) = ctx.find_memory_type(req.memory_type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) else {
                 (ctx.fns.destroy_buffer)(ctx.device, dst_buffer, std::ptr::null());
-                bail!("no DEVICE_LOCAL memory type for NV12 buffer");
+                bail!("{}", crate::i18n::tr("no DEVICE_LOCAL memory type for NV12 buffer", "NV12 缓冲区没有 DEVICE_LOCAL 内存类型"));
             };
             let export_ai = VkExportMemoryAllocateInfo {
                 s_type: VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
@@ -1465,13 +1465,13 @@ impl VulkanNv12Stream {
             let rc = (ctx.fns.allocate_memory)(ctx.device, &mai, std::ptr::null(), &mut dst_memory);
             if rc != VK_SUCCESS {
                 (ctx.fns.destroy_buffer)(ctx.device, dst_buffer, std::ptr::null());
-                bail!("vkAllocateMemory(NV12) failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkAllocateMemory(NV12) failed: {rc}", "vkAllocateMemory(NV12) 调用失败：{rc}"));
             }
             let rc = (ctx.fns.bind_buffer_memory)(ctx.device, dst_buffer, dst_memory, 0);
             if rc != VK_SUCCESS {
                 (ctx.fns.free_memory)(ctx.device, dst_memory, std::ptr::null());
                 (ctx.fns.destroy_buffer)(ctx.device, dst_buffer, std::ptr::null());
-                bail!("vkBindBufferMemory(NV12) failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkBindBufferMemory(NV12) failed: {rc}", "vkBindBufferMemory(NV12) 调用失败：{rc}"));
             }
 
             let get_fd_info = VkMemoryGetFdInfoKHR {
@@ -1485,7 +1485,7 @@ impl VulkanNv12Stream {
             if rc != VK_SUCCESS || raw_fd < 0 {
                 (ctx.fns.free_memory)(ctx.device, dst_memory, std::ptr::null());
                 (ctx.fns.destroy_buffer)(ctx.device, dst_buffer, std::ptr::null());
-                bail!("vkGetMemoryFdKHR(OPAQUE_FD) failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkGetMemoryFdKHR(OPAQUE_FD) failed: {rc}", "vkGetMemoryFdKHR(OPAQUE_FD) 调用失败：{rc}"));
             }
             let opaque_fd = OwnedFd::from_raw_fd(raw_fd);
 
@@ -1512,7 +1512,7 @@ impl VulkanNv12Stream {
             if rc != VK_SUCCESS {
                 (ctx.fns.free_memory)(ctx.device, dst_memory, std::ptr::null());
                 (ctx.fns.destroy_buffer)(ctx.device, dst_buffer, std::ptr::null());
-                bail!("vkCreateDescriptorPool failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkCreateDescriptorPool failed: {rc}", "vkCreateDescriptorPool 调用失败：{rc}"));
             }
 
             let cp_ci = VkCommandPoolCreateInfo {
@@ -1527,7 +1527,7 @@ impl VulkanNv12Stream {
                 (ctx.fns.destroy_descriptor_pool)(ctx.device, desc_pool, std::ptr::null());
                 (ctx.fns.free_memory)(ctx.device, dst_memory, std::ptr::null());
                 (ctx.fns.destroy_buffer)(ctx.device, dst_buffer, std::ptr::null());
-                bail!("vkCreateCommandPool failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkCreateCommandPool failed: {rc}", "vkCreateCommandPool 调用失败：{rc}"));
             }
 
             let cb_ai = VkCommandBufferAllocateInfo {
@@ -1544,7 +1544,7 @@ impl VulkanNv12Stream {
                 (ctx.fns.destroy_descriptor_pool)(ctx.device, desc_pool, std::ptr::null());
                 (ctx.fns.free_memory)(ctx.device, dst_memory, std::ptr::null());
                 (ctx.fns.destroy_buffer)(ctx.device, dst_buffer, std::ptr::null());
-                bail!("vkAllocateCommandBuffers failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkAllocateCommandBuffers failed: {rc}", "vkAllocateCommandBuffers 调用失败：{rc}"));
             }
 
             let f_ci = VkFenceCreateInfo {
@@ -1558,7 +1558,7 @@ impl VulkanNv12Stream {
                 (ctx.fns.destroy_descriptor_pool)(ctx.device, desc_pool, std::ptr::null());
                 (ctx.fns.free_memory)(ctx.device, dst_memory, std::ptr::null());
                 (ctx.fns.destroy_buffer)(ctx.device, dst_buffer, std::ptr::null());
-                bail!("vkCreateFence failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkCreateFence failed: {rc}", "vkCreateFence 调用失败：{rc}"));
             }
 
             Ok((
@@ -1598,7 +1598,7 @@ impl VulkanNv12Stream {
         unsafe {
             let dup_fd = libc::fcntl(dmabuf_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0);
             if dup_fd < 0 {
-                bail!("fcntl(F_DUPFD_CLOEXEC) on dmabuf failed");
+                bail!("{}", crate::i18n::tr("fcntl(F_DUPFD_CLOEXEC) on dmabuf failed", "DMA-BUF 的 fcntl(F_DUPFD_CLOEXEC) 调用失败"));
             }
             let layout = VkSubresourceLayout {
                 offset: u64::from(offset),
@@ -1642,7 +1642,7 @@ impl VulkanNv12Stream {
             let rc = (self.ctx.fns.create_image)(self.ctx.device, &ici, std::ptr::null(), &mut image);
             if rc != VK_SUCCESS {
                 libc::close(dup_fd);
-                bail!("vkCreateImage(DMABUF) failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkCreateImage(DMABUF) failed: {rc}", "vkCreateImage(DMABUF) 调用失败：{rc}"));
             }
 
             let mut req = VkMemoryRequirements::default();
@@ -1660,13 +1660,13 @@ impl VulkanNv12Stream {
             if rc != VK_SUCCESS {
                 (self.ctx.fns.destroy_image)(self.ctx.device, image, std::ptr::null());
                 libc::close(dup_fd);
-                bail!("vkGetMemoryFdPropertiesKHR(DMABUF) failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkGetMemoryFdPropertiesKHR(DMABUF) failed: {rc}", "vkGetMemoryFdPropertiesKHR(DMABUF) 调用失败：{rc}"));
             }
             let comb = req.memory_type_bits & fd_props.memory_type_bits;
             if comb == 0 {
                 (self.ctx.fns.destroy_image)(self.ctx.device, image, std::ptr::null());
                 libc::close(dup_fd);
-                bail!("no compatible memory type for imported DMA-BUF");
+                bail!("{}", crate::i18n::tr("no compatible memory type for imported DMA-BUF", "导入的 DMA-BUF 没有兼容的内存类型"));
             }
             let mt = comb.trailing_zeros();
             // Linux DMA-BUFs expose allocation size through SEEK_END.
@@ -1674,7 +1674,7 @@ impl VulkanNv12Stream {
             if allocation < 0 || (allocation as u64) < req.size {
                 (self.ctx.fns.destroy_image)(self.ctx.device, image, std::ptr::null());
                 libc::close(dup_fd);
-                bail!("invalid DMA-BUF allocation size");
+                bail!("{}", crate::i18n::tr("invalid DMA-BUF allocation size", "DMA-BUF 分配大小无效"));
             }
             let _ = libc::lseek(dup_fd, 0, libc::SEEK_SET);
 
@@ -1701,14 +1701,14 @@ impl VulkanNv12Stream {
             if rc != VK_SUCCESS {
                 (self.ctx.fns.destroy_image)(self.ctx.device, image, std::ptr::null());
                 libc::close(dup_fd);
-                bail!("vkAllocateMemory(DMABUF import) failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkAllocateMemory(DMABUF import) failed: {rc}", "vkAllocateMemory(DMABUF import) 调用失败：{rc}"));
             }
             // Note: successful vkAllocateMemory with VK_IMPORT_MEMORY_FD_INFO_KHR takes ownership of dup_fd!
             let rc = (self.ctx.fns.bind_image_memory)(self.ctx.device, image, memory, 0);
             if rc != VK_SUCCESS {
                 (self.ctx.fns.free_memory)(self.ctx.device, memory, std::ptr::null());
                 (self.ctx.fns.destroy_image)(self.ctx.device, image, std::ptr::null());
-                bail!("vkBindImageMemory(DMABUF) failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkBindImageMemory(DMABUF) failed: {rc}", "vkBindImageMemory(DMABUF) 调用失败：{rc}"));
             }
 
             let iv_ci = VkImageViewCreateInfo {
@@ -1730,7 +1730,7 @@ impl VulkanNv12Stream {
             if rc != VK_SUCCESS {
                 (self.ctx.fns.free_memory)(self.ctx.device, memory, std::ptr::null());
                 (self.ctx.fns.destroy_image)(self.ctx.device, image, std::ptr::null());
-                bail!("vkCreateImageView failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkCreateImageView failed: {rc}", "vkCreateImageView 调用失败：{rc}"));
             }
 
             let desc_set = self.alloc_and_bind_desc(view)?;
@@ -1766,7 +1766,7 @@ impl VulkanNv12Stream {
             let mut buf: VkBuffer = 0;
             let rc = (self.ctx.fns.create_buffer)(self.ctx.device, &bci, std::ptr::null(), &mut buf);
             if rc != VK_SUCCESS {
-                bail!("vkCreateBuffer(SHM staging) failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkCreateBuffer(SHM staging) failed: {rc}", "vkCreateBuffer(SHM staging) 调用失败：{rc}"));
             }
             let mut req = VkMemoryRequirements::default();
             (self.ctx.fns.get_buffer_memory_requirements)(self.ctx.device, buf, &mut req);
@@ -1776,7 +1776,7 @@ impl VulkanNv12Stream {
                     req.memory_type_bits,
                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                 )
-                .ok_or_else(|| anyhow::anyhow!("no host-visible memory type"))?;
+                .ok_or_else(|| anyhow::anyhow!("{}", crate::i18n::tr("no host-visible memory type", "没有主机可见的内存类型")))?;
             let mai = VkMemoryAllocateInfo {
                 s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
                 allocation_size: req.size,
@@ -1787,20 +1787,20 @@ impl VulkanNv12Stream {
             let rc = (self.ctx.fns.allocate_memory)(self.ctx.device, &mai, std::ptr::null(), &mut mem);
             if rc != VK_SUCCESS {
                 (self.ctx.fns.destroy_buffer)(self.ctx.device, buf, std::ptr::null());
-                bail!("vkAllocateMemory(SHM staging) failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkAllocateMemory(SHM staging) failed: {rc}", "vkAllocateMemory(SHM staging) 调用失败：{rc}"));
             }
             let rc = (self.ctx.fns.bind_buffer_memory)(self.ctx.device, buf, mem, 0);
             if rc != VK_SUCCESS {
                 (self.ctx.fns.free_memory)(self.ctx.device, mem, std::ptr::null());
                 (self.ctx.fns.destroy_buffer)(self.ctx.device, buf, std::ptr::null());
-                bail!("vkBindBufferMemory(SHM staging) failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkBindBufferMemory(SHM staging) failed: {rc}", "vkBindBufferMemory(SHM staging) 调用失败：{rc}"));
             }
             let mut ptr: *mut c_void = std::ptr::null_mut();
             let rc = (self.ctx.fns.map_memory)(self.ctx.device, mem, 0, staging_bytes, 0, &mut ptr);
             if rc != VK_SUCCESS || ptr.is_null() {
                 (self.ctx.fns.free_memory)(self.ctx.device, mem, std::ptr::null());
                 (self.ctx.fns.destroy_buffer)(self.ctx.device, buf, std::ptr::null());
-                bail!("vkMapMemory(SHM staging) failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkMapMemory(SHM staging) failed: {rc}", "vkMapMemory(SHM staging) 调用失败：{rc}"));
             }
 
             let ici = VkImageCreateInfo {
@@ -1827,14 +1827,14 @@ impl VulkanNv12Stream {
                 (self.ctx.fns.unmap_memory)(self.ctx.device, mem);
                 (self.ctx.fns.free_memory)(self.ctx.device, mem, std::ptr::null());
                 (self.ctx.fns.destroy_buffer)(self.ctx.device, buf, std::ptr::null());
-                bail!("vkCreateImage(SHM tex) failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkCreateImage(SHM tex) failed: {rc}", "vkCreateImage(SHM tex) 调用失败：{rc}"));
             }
             let mut ireq = VkMemoryRequirements::default();
             (self.ctx.fns.get_image_memory_requirements)(self.ctx.device, image, &mut ireq);
             let imt = self
                 .ctx
                 .find_memory_type(ireq.memory_type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-                .ok_or_else(|| anyhow::anyhow!("no device-local memory for SHM tex"))?;
+                .ok_or_else(|| anyhow::anyhow!("{}", crate::i18n::tr("no device-local memory for SHM tex", "共享内存纹理没有设备本地内存")))?;
             let imai = VkMemoryAllocateInfo {
                 s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
                 allocation_size: ireq.size,
@@ -1848,7 +1848,7 @@ impl VulkanNv12Stream {
                 (self.ctx.fns.unmap_memory)(self.ctx.device, mem);
                 (self.ctx.fns.free_memory)(self.ctx.device, mem, std::ptr::null());
                 (self.ctx.fns.destroy_buffer)(self.ctx.device, buf, std::ptr::null());
-                bail!("vkAllocateMemory(SHM tex) failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkAllocateMemory(SHM tex) failed: {rc}", "vkAllocateMemory(SHM tex) 调用失败：{rc}"));
             }
             let rc = (self.ctx.fns.bind_image_memory)(self.ctx.device, image, imem, 0);
             if rc != VK_SUCCESS {
@@ -1857,7 +1857,7 @@ impl VulkanNv12Stream {
                 (self.ctx.fns.unmap_memory)(self.ctx.device, mem);
                 (self.ctx.fns.free_memory)(self.ctx.device, mem, std::ptr::null());
                 (self.ctx.fns.destroy_buffer)(self.ctx.device, buf, std::ptr::null());
-                bail!("vkBindImageMemory(SHM tex) failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkBindImageMemory(SHM tex) failed: {rc}", "vkBindImageMemory(SHM tex) 调用失败：{rc}"));
             }
             let iv_ci = VkImageViewCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -1881,7 +1881,7 @@ impl VulkanNv12Stream {
                 (self.ctx.fns.unmap_memory)(self.ctx.device, mem);
                 (self.ctx.fns.free_memory)(self.ctx.device, mem, std::ptr::null());
                 (self.ctx.fns.destroy_buffer)(self.ctx.device, buf, std::ptr::null());
-                bail!("vkCreateImageView(SHM tex) failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkCreateImageView(SHM tex) failed: {rc}", "vkCreateImageView(SHM tex) 调用失败：{rc}"));
             }
             let desc_set = self.alloc_and_bind_desc(view)?;
             self.slots.push(ImportedImage {
@@ -1907,7 +1907,7 @@ impl VulkanNv12Stream {
         let mut desc_set: VkDescriptorSet = 0;
         let rc = unsafe { (self.ctx.fns.allocate_descriptor_sets)(self.ctx.device, &ds_ai, &mut desc_set) };
         if rc != VK_SUCCESS {
-            bail!("vkAllocateDescriptorSets failed: {rc}");
+            bail!("{}", crate::tr_fmt!("vkAllocateDescriptorSets failed: {rc}", "vkAllocateDescriptorSets 调用失败：{rc}"));
         }
         let img_info = VkDescriptorImageInfo {
             sampler: self.ctx.sampler,
@@ -1962,7 +1962,7 @@ impl VulkanNv12Stream {
         let slot = self
             .slots
             .get_mut(slot_idx)
-            .ok_or_else(|| anyhow::anyhow!("invalid DMA-BUF slot {slot_idx}"))?;
+            .ok_or_else(|| anyhow::anyhow!("{}", crate::tr_fmt!("invalid DMA-BUF slot {slot_idx}", "无效的 DMA-BUF 槽位 {slot_idx}")))?;
         let image = slot.image;
         let desc_set = slot.desc_set;
         let old_layout = slot.layout;
@@ -2043,7 +2043,7 @@ impl VulkanNv12Stream {
             };
             let rc = (self.ctx.fns.begin_command_buffer)(self.cmd_buf, &bi);
             if rc != VK_SUCCESS {
-                bail!("vkBeginCommandBuffer failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkBeginCommandBuffer failed: {rc}", "vkBeginCommandBuffer 调用失败：{rc}"));
             }
 
             if self.output_external.get() {
@@ -2231,7 +2231,7 @@ impl VulkanNv12Stream {
 
             let rc = (self.ctx.fns.end_command_buffer)(self.cmd_buf);
             if rc != VK_SUCCESS {
-                bail!("vkEndCommandBuffer failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkEndCommandBuffer failed: {rc}", "vkEndCommandBuffer 调用失败：{rc}"));
             }
 
             let si = VkSubmitInfo {
@@ -2244,12 +2244,12 @@ impl VulkanNv12Stream {
                 let q = self.ctx.queue.lock().unwrap();
                 let rc = (self.ctx.fns.queue_submit)(*q, 1, &si, self.fence);
                 if rc != VK_SUCCESS {
-                    bail!("vkQueueSubmit failed: {rc}");
+                    bail!("{}", crate::tr_fmt!("vkQueueSubmit failed: {rc}", "vkQueueSubmit 调用失败：{rc}"));
                 }
             }
             let rc = (self.ctx.fns.wait_for_fences)(self.ctx.device, 1, &self.fence, 1, u64::MAX);
             if rc != VK_SUCCESS {
-                bail!("vkWaitForFences failed: {rc}");
+                bail!("{}", crate::tr_fmt!("vkWaitForFences failed: {rc}", "vkWaitForFences 调用失败：{rc}"));
             }
             self.output_external.set(true);
             Ok(())

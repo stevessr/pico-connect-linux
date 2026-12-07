@@ -165,7 +165,7 @@ fn save_restore_token(token: &str) {
         })();
         if let Err(e) = result {
             let _ = std::fs::remove_file(&tmp);
-            warn!(err = %e, "could not persist ScreenCast restore token");
+            warn!(err = %e, "{}", crate::i18n::tr("could not persist ScreenCast restore token", "无法保存 ScreenCast 授权恢复令牌"));
         }
     }
 }
@@ -769,7 +769,7 @@ modprobe -r vkms 2>/dev/null || true
             .context("ScreenCast CreateSession")?;
 
         let saved_token = load_restore_token();
-        info!(restore = saved_token.is_some(), "requesting one persistent ScreenCast session for all physical monitors");
+        info!(restore = saved_token.is_some(), "{}", crate::i18n::tr("requesting one persistent ScreenCast session for all physical monitors", "正在为所有物理显示器申请统一的持久 ScreenCast 会话"));
         let select_opts = SelectSourcesOptions::default()
             .set_cursor_mode(CursorMode::EMBEDDED)
             .set_sources(SourceType::MONITOR)
@@ -796,7 +796,7 @@ modprobe -r vkms 2>/dev/null || true
             if let Some(path) = restore_token_path() {
                 let _ = std::fs::remove_file(path);
             }
-            info!("ScreenCast portal did not grant persistent authorization");
+            info!("{}", crate::i18n::tr("ScreenCast portal did not grant persistent authorization", "ScreenCast 门户未授予持久授权"));
         }
 
         let streams = response.streams();
@@ -1030,7 +1030,7 @@ modprobe -r vkms 2>/dev/null || true
         let missing: Vec<_> = physical_displays.iter().filter(|d| !nodes.contains_key(&d.display_id))
             .map(|d| d.display_name.as_str()).collect();
         if !missing.is_empty() {
-            warn!(?missing, "not all physical monitors mapped to authorized streams; preserving the user's selection");
+            warn!(?missing, "{}", crate::i18n::tr("not all physical monitors mapped to authorized streams; preserving the user's selection", "部分物理显示器未映射到已授权视频流；保留用户的选择"));
         }
         Ok(PhysicalPortalState {
             proxy,

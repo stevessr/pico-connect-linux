@@ -29,7 +29,8 @@ unsafe extern "C" {
     fn pico_pw_release(p: *mut c_void);
     fn pico_pw_close(p: *mut c_void);
     fn pico_nvenc_open(uuid: *const u8, fd: i32, alloc: u64, size: u64,
-        width: u32, height: u32, pitch: u32, fps: u32, codec: u32, kbps: u32) -> *mut c_void;
+        width: u32, height: u32, pitch: u32, fps: u32, codec: u32, kbps: u32,
+        error: *mut std::ffi::c_char, error_len: usize) -> *mut c_void;
     fn pico_nvenc_bitrate(p: *mut c_void, kbps: u32) -> i32;
     fn pico_nvenc_frame(p: *mut c_void, idr: i32, data: *mut *const u8, len: *mut usize) -> i32;
     fn pico_nvenc_close(p: *mut c_void);
@@ -51,19 +52,25 @@ impl Worker {
         let ctx = VulkanNv12Context::shared_nvidia()?;
         let (mut vk, fd) = VulkanNv12Stream::new(ctx.clone(), self.cfg.width, self.cfg.height, self.pad)?;
         let codec = match self.cfg.codec { VideoCodecType::KH264 => 1, VideoCodecType::KH265 => 2,
-            _ => bail!("native desktop supports H.264/HEVC") };
+            _ => bail!("{}", crate::i18n::tr("native desktop supports H.264/HEVC", "原生桌面仅支持 H.264/HEVC")) };
         let mut abr = DesktopAbr::new(self.cfg.bitrate_kbps);
+        let mut error = [0 as std::ffi::c_char; 512];
         let enc = Encoder(unsafe { pico_nvenc_open(ctx.device_uuid.as_ptr(), fd.into_raw_fd(),
             vk.mem_alloc_size, vk.buf_size, vk.padded_w, vk.dst_h, vk.y_stride,
-            self.cfg.fps, codec, abr.current) });
-        if enc.0.is_null() { std::mem::forget(enc); bail!("native NVENC initialization failed"); }
+            self.cfg.fps, codec, abr.current, error.as_mut_ptr(), error.len()) });
+        if enc.0.is_null() {
+            std::mem::forget(enc);
+            let detail = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
+            warn!(detail = %detail, "{}", crate::i18n::tr("native NVENC initialization failed", "原生 NVENC 初始化失败"));
+            bail!("{}", crate::i18n::tr("native NVENC initialization failed", "原生 NVENC 初始化失败"));
+        }
         let mut cap = match &mut self.source {
             Source::PipeWire(pw) => {
                 let fd = pw.pw_fd.take().map_or(-1, IntoRawFd::into_raw_fd);
                 let (bgra, rgba) = if self.dma { ctx.dma_modifiers() } else { (&[][..], &[][..]) };
                 let cap = Capture(unsafe { pico_pw_open(fd, pw.node_id, self.cfg.fps,
                     bgra.as_ptr(), bgra.len(), rgba.as_ptr(), rgba.len()) });
-                if cap.0.is_null() { bail!("native PipeWire connection failed"); }
+                if cap.0.is_null() { bail!("{}", crate::i18n::tr("native PipeWire connection failed", "原生 PipeWire 连接失败")); }
                 ActiveCapture::PipeWire(cap)
             }
             Source::Wayland(output) => {
@@ -101,23 +108,23 @@ impl Worker {
             let (ready, inverted) = match &mut cap {
                 ActiveCapture::PipeWire(p) => {
                     let rc = unsafe { pico_pw_next(p.0, 10, &mut frame) };
-                    if rc < 0 { bail!("native PipeWire stopped or negotiated unsupported buffer"); }
+                    if rc < 0 { bail!("{}", crate::i18n::tr("native PipeWire stopped or negotiated unsupported buffer", "原生 PipeWire 已停止或协商出不支持的缓冲区")); }
                     (rc == 1, false)
                 }
                 ActiveCapture::Wayland(w) => (w.next(&mut frame)?, w.inverted()),
             };
             if ready {
                 let shape = (frame.width, frame.height, frame.stride, frame.fourcc, frame.modifier, frame.fd >= 0);
-                if format.is_some_and(|f| f != shape) { bail!("native capture format changed"); }
+                if format.is_some_and(|f| f != shape) { bail!("{}", crate::i18n::tr("native capture format changed", "原生采集格式已变更")); }
                 if format.is_none() {
                     info!(path = if frame.fd >= 0 { "DMA-BUF" } else { "SHM" }, modifier = frame.modifier,
-                        width = frame.width, height = frame.height, "native desktop input negotiated");
+                        width = frame.width, height = frame.height, "{}", crate::i18n::tr("native desktop input negotiated", "原生桌面采集格式协商完成"));
                 }
                 format = Some(shape);
                 let changed = damage.changed(frame.damage);
                 if !cached || !damage_enabled || changed {
                     let convert_start = Instant::now();
-                    let (fmt, swap) = drm_fourcc_to_vk(frame.fourcc).ok_or_else(|| anyhow::anyhow!("unsupported RGB format"))?;
+                    let (fmt, swap) = drm_fourcc_to_vk(frame.fourcc).ok_or_else(|| anyhow::anyhow!("{}", crate::i18n::tr("unsupported RGB format", "不支持的 RGB 格式")))?;
                     if frame.fd >= 0 {
                         // Without SyncTimeline negotiation this is implicit DMA-BUF
                         // fencing. Hold the PipeWire buffer until Vulkan has finished.
@@ -125,13 +132,13 @@ impl Worker {
                         if unsafe { libc::poll(&mut pollfd, 1, 20) } != 1 ||
                             pollfd.revents & libc::POLLIN == 0 ||
                             pollfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                            bail!("DMA-BUF acquire fence not ready");
+                            bail!("{}", crate::i18n::tr("DMA-BUF acquire fence not ready", "DMA-BUF 获取同步栅栏未就绪"));
                         }
                         let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                        if unsafe { libc::fstat(frame.fd, &mut st) } != 0 { bail!("DMA-BUF fstat failed"); }
+                        if unsafe { libc::fstat(frame.fd, &mut st) } != 0 { bail!("{}", crate::i18n::tr("DMA-BUF fstat failed", "DMA-BUF fstat 调用失败")); }
                         let key = (st.st_dev, st.st_ino, frame.offset);
                         let slot = if let Some(&slot) = imported.get(&key) { slot } else {
-                            if imported.len() >= 8 { bail!("PipeWire DMA-BUF pool changed"); }
+                            if imported.len() >= 8 { bail!("{}", crate::i18n::tr("PipeWire DMA-BUF pool changed", "PipeWire DMA-BUF 缓冲池已变更")); }
                             let fd = unsafe { BorrowedFd::borrow_raw(frame.fd) };
                             let slot = vk.add_dmabuf_slot(fd, frame.width, frame.height,
                                 frame.stride, frame.offset, frame.modifier, fmt)?;
@@ -140,7 +147,7 @@ impl Worker {
                         };
                         vk.convert_dmabuf(slot, self.transform, inverted, swap)?;
                     } else {
-                        if frame.pixels.is_null() { bail!("null PipeWire buffer"); }
+                        if frame.pixels.is_null() { bail!("{}", crate::i18n::tr("null PipeWire buffer", "PipeWire 缓冲区为空")); }
                         let pixels = unsafe { std::slice::from_raw_parts(frame.pixels, frame.len) };
                         vk.convert_shm(pixels, frame.width, frame.height, frame.stride, fmt, self.transform, inverted, swap)?;
                     }
@@ -152,7 +159,7 @@ impl Worker {
                 // Release source immediately after conversion, before encode or network send.
                 if let ActiveCapture::PipeWire(p) = &cap { unsafe { pico_pw_release(p.0) }; }
             }
-            if !cached && started.elapsed() > Duration::from_secs(5) { bail!("native desktop capture startup timed out"); }
+            if !cached && started.elapsed() > Duration::from_secs(5) { bail!("{}", crate::i18n::tr("native desktop capture startup timed out", "原生桌面采集启动超时")); }
             let channel = self.channel.load(Ordering::Relaxed);
             if channel != last_channel {
                 last_channel = channel;
@@ -161,7 +168,7 @@ impl Worker {
                 last_channel_feedback = 0;
                 queue_skips = 0;
                 // Reapply the current rate on channel changes to avoid stale controller state.
-                if unsafe { pico_nvenc_bitrate(enc.0, abr.current) } == 0 { bail!("NVENC bitrate reset failed"); }
+                if unsafe { pico_nvenc_bitrate(enc.0, abr.current) } == 0 { bail!("{}", crate::i18n::tr("NVENC bitrate reset failed", "NVENC 码率重置失败")); }
             }
             if self.force.swap(false, Ordering::AcqRel) { need_idr = true; }
             // Check the actual per-channel queue before NVENC creates a reference.
@@ -177,7 +184,7 @@ impl Worker {
                     let previous = abr.current;
                     if let Some(next) = abr.update_with_pressure(feedback, queue_skips) {
                         if unsafe { pico_nvenc_bitrate(enc.0, next) } != 0 {
-                            info!(channel, kbps = next, rtt_us = feedback.rtt_us, queue_us = feedback.queue_age_us, unsent_bytes = feedback.unsent_bytes, "native desktop Wi-Fi ABR");
+                            info!(channel, kbps = next, rtt_us = feedback.rtt_us, queue_us = feedback.queue_age_us, unsent_bytes = feedback.unsent_bytes, "{}", crate::i18n::tr("native desktop Wi-Fi ABR", "原生桌面 Wi-Fi 动态码率调整"));
                         } else { abr.applied(previous); }
                     }
                 }
@@ -198,13 +205,13 @@ impl Worker {
             let mut len = 0;
             if unsafe { pico_nvenc_frame(enc.0, i32::from(force_idr), &mut ptr, &mut len) } == 0 ||
                 ptr.is_null() || len == 0 || len > 16 * 1024 * 1024 {
-                bail!("native NVENC failed to produce a complete access unit");
+                bail!("{}", crate::i18n::tr("native NVENC failed to produce a complete access unit", "原生 NVENC 未能生成完整访问单元"));
             }
             encode_us += encode_start.elapsed().as_micros();
             encoded += 1;
             let au = Bytes::copy_from_slice(unsafe { std::slice::from_raw_parts(ptr, len) });
             let keyframe = is_keyframe_au(self.cfg.codec, &au);
-            if force_idr && !keyframe { bail!("NVENC failed forced IDR"); }
+            if force_idr && !keyframe { bail!("{}", crate::i18n::tr("NVENC failed forced IDR", "NVENC 未能生成强制 IDR 帧")); }
             if keyframe { last_idr = Instant::now(); }
             last_encode = Instant::now();
             let pkt = package_desktop_au(self.package, self.frame_index, au);
@@ -217,7 +224,7 @@ impl Worker {
                 info!(channel, sent, skipped, preencode_skipped, kbps = abr.current,
                     convert_avg_us = (convert_us / u128::from(converted.max(1))) as u64,
                     encode_avg_us = (encode_us / u128::from(encoded.max(1))) as u64,
-                    "native desktop capture/encode statistics (5s interval)");
+                    "{}", crate::i18n::tr("native desktop capture/encode statistics (5s interval)", "原生桌面采集与编码统计（5 秒周期）"));
                 report_at = Instant::now();
                 sent = 0; skipped = 0; preencode_skipped = 0; converted = 0; convert_us = 0; encoded = 0; encode_us = 0;
             }
@@ -249,10 +256,10 @@ pub(super) async fn run_source(source: Source, cfg: VideoEncoderConfig, sender: 
             result = &mut join => {
                 return match result {
                     Ok((next, res)) => {
-                        if let Err(e) = res { warn!(err = %e, "native desktop failed; falling back"); }
+                        if let Err(e) = res { warn!(err = %e, "{}", crate::i18n::tr("native desktop failed; falling back", "原生桌面串流失败；正在切换备用路径")); }
                         next
                     }
-                    Err(e) => { warn!(err = %e, "native desktop worker failed"); index }
+                    Err(e) => { warn!(err = %e, "{}", crate::i18n::tr("native desktop worker failed", "原生桌面工作线程失败")); index }
                 };
             }
             Some(()) = keyframe.recv() => { force.store(true, Ordering::Release); }

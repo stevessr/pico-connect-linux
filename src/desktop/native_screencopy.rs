@@ -128,7 +128,7 @@ impl Capture {
         let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
         let qh = queue.handle();
         let manager = globals.bind::<ZwlrScreencopyManagerV1, _, _>(&qh, 3..=3, ())
-            .context("wlr-screencopy v3 unavailable")?;
+            .context(crate::i18n::tr("wlr-screencopy v3 unavailable", "wlr-screencopy v3 不可用"))?;
         let shm = globals.bind::<wl_shm::WlShm, _, _>(&qh, 1..=1, ())?;
         let dmabuf = if dma { globals.bind::<ZwpLinuxDmabufV1, _, _>(&qh, 2..=4, ()).ok() } else { None };
         // Explicit output names, never guess from size or select another display.
@@ -142,7 +142,7 @@ impl Capture {
         let mut state = State::default();
         queue.roundtrip(&mut state)?;
         if let Some(feedback) = feedback { feedback.destroy(); }
-        let output = state.outputs.get(name).cloned().context("named Wayland output not found")?;
+        let output = state.outputs.get(name).cloned().context(crate::i18n::tr("named Wayland output not found", "未找到指定名称的 Wayland 输出"))?;
         let device = if dmabuf.is_some() {
             std::env::var("PICO_SCREENCOPY_RENDER_NODE").ok()
                 .map_or_else(|| GbmDevice::open_for_dev(state.main_device), |p| GbmDevice::open_path(&p)).ok()
@@ -163,24 +163,24 @@ impl Capture {
             let rc = unsafe { libc::poll(&mut fd, 1, timeout) };
             if rc < 0 {
                 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { return Ok(()); }
-                bail!("Wayland poll failed");
+                bail!("{}", crate::i18n::tr("Wayland poll failed", "Wayland 事件轮询失败"));
             }
-            if fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 { bail!("Wayland connection closed"); }
+            if fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 { bail!("{}", crate::i18n::tr("Wayland connection closed", "Wayland 连接已关闭")); }
             if rc > 0 && fd.revents & libc::POLLIN != 0 { guard.read()?; }
         }
         self.queue.dispatch_pending(&mut self.state)?;
         Ok(())
     }
     fn make_shm(&self, spec: ShmSpec) -> Result<Shm> {
-        fourcc(spec.format).context("unsupported Wayland SHM format")?;
-        let len = valid_size(spec.width, spec.height, spec.stride).context("invalid Wayland SHM dimensions")?;
+        fourcc(spec.format).context(crate::i18n::tr("unsupported Wayland SHM format", "不支持的 Wayland 共享内存格式"))?;
+        let len = valid_size(spec.width, spec.height, spec.stride).context(crate::i18n::tr("invalid Wayland SHM dimensions", "Wayland 共享内存尺寸无效"))?;
         let raw = unsafe { libc::memfd_create(c"pico-desktop".as_ptr(), libc::MFD_CLOEXEC) };
-        if raw < 0 { bail!("memfd_create failed"); }
+        if raw < 0 { bail!("{}", crate::i18n::tr("memfd_create failed", "memfd_create 调用失败")); }
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        if unsafe { libc::ftruncate(raw, len as libc::off_t) } != 0 { bail!("ftruncate failed"); }
+        if unsafe { libc::ftruncate(raw, len as libc::off_t) } != 0 { bail!("{}", crate::i18n::tr("ftruncate failed", "ftruncate 调用失败")); }
         let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_SHARED, raw, 0) };
-        if ptr == libc::MAP_FAILED { bail!("mmap failed"); }
+        if ptr == libc::MAP_FAILED { bail!("{}", crate::i18n::tr("mmap failed", "mmap 调用失败")); }
         let qh = self.queue.handle();
         let pool = self.shm.create_pool(fd.as_fd(), len as i32, &qh, ());
         let buffer = pool.create_buffer(0, spec.width as i32, spec.height as i32,
@@ -189,15 +189,15 @@ impl Capture {
         Ok(Shm { ptr, len, spec, buffer })
     }
     fn make_dma(&mut self, spec: DmaSpec) -> Result<Dma> {
-        let dev = self.device.as_ref().context("no GBM device")?;
+        let dev = self.device.as_ref().context(crate::i18n::tr("no GBM device", "没有可用的 GBM 设备"))?;
         if spec.width == 0 || spec.height == 0 || spec.width > 8192 || spec.height > 8192 ||
-            super::vulkan_nv12::drm_fourcc_to_vk(spec.fourcc).is_none() { bail!("unsupported DMA-BUF dimensions/format"); }
+            super::vulkan_nv12::drm_fourcc_to_vk(spec.fourcc).is_none() { bail!("{}", crate::i18n::tr("unsupported DMA-BUF dimensions/format", "不支持的 DMA-BUF 尺寸或格式")); }
         let bo = dev.alloc_linear(spec.width, spec.height, spec.fourcc)?;
         if bo.modifier != 0 || bo.offset != 0 || bo.planes != 1 || valid_size(spec.width, spec.height, bo.stride).is_none() {
-            bail!("GBM buffer is not a single-plane linear RGB image");
+            bail!("{}", crate::i18n::tr("GBM buffer is not a single-plane linear RGB image", "GBM 缓冲区不是单平面线性 RGB 图像"));
         }
         let qh = self.queue.handle();
-        let params = self.dmabuf.as_ref().context("linux-dmabuf unavailable")?.create_params(&qh, ());
+        let params = self.dmabuf.as_ref().context(crate::i18n::tr("linux-dmabuf unavailable", "linux-dmabuf 不可用"))?.create_params(&qh, ());
         params.add(bo.fd.as_fd(), 0, 0, bo.stride, 0, 0);
         self.state.created = None;
         self.state.create_failed = false;
@@ -208,7 +208,7 @@ impl Capture {
             self.dispatch(10)?;
         }
         params.destroy();
-        let buffer = self.state.created.take().context("compositor rejected GBM DMA-BUF")?;
+        let buffer = self.state.created.take().context(crate::i18n::tr("compositor rejected GBM DMA-BUF", "合成器拒绝 GBM DMA-BUF"))?;
         Ok(Dma { buffer, bo, spec })
     }
     fn select_buffer(&mut self) -> Result<()> {
@@ -221,10 +221,10 @@ impl Capture {
             if matches!(&self.buffer, Some(Buffer::Dma(b)) if b.spec == spec) { return Ok(()); }
             match self.make_dma(spec) {
                 Ok(b) => { self.buffer = Some(Buffer::Dma(b)); return Ok(()); }
-                Err(e) => { tracing::warn!(err=%e, "native screencopy DMA-BUF allocation failed; using SHM"); self.device = None; }
+                Err(e) => { tracing::warn!(err=%e, "{}", crate::i18n::tr("native screencopy DMA-BUF allocation failed; using SHM", "原生屏幕采集 DMA-BUF 分配失败；正在使用共享内存")); self.device = None; }
             }
         }
-        let spec = self.state.shm.context("compositor did not offer SHM capture")?;
+        let spec = self.state.shm.context(crate::i18n::tr("compositor did not offer SHM capture", "合成器未提供共享内存采集"))?;
         if !matches!(&self.buffer, Some(Buffer::Shm(b)) if b.spec == spec) {
             self.buffer = Some(Buffer::Shm(self.make_shm(spec)?));
         }
@@ -244,7 +244,7 @@ impl Capture {
             self.last_request = Instant::now(); self.pending_since = self.last_request;
         }
         self.dispatch(10)?;
-        if self.state.failed { bail!("compositor rejected screencopy frame"); }
+        if self.state.failed { bail!("{}", crate::i18n::tr("compositor rejected screencopy frame", "合成器拒绝屏幕采集帧")); }
         if !self.copied && self.state.enumerated {
             self.select_buffer()?;
             let pending = self.pending.as_ref().unwrap();
@@ -257,13 +257,13 @@ impl Capture {
         if !self.state.ready {
             // A damage-wait capture is allowed to remain pending on a static screen.
             if (!self.copied || !self.previous || !self.damage) && self.pending_since.elapsed() > Duration::from_secs(3) {
-                bail!("screencopy frame timed out");
+                bail!("{}", crate::i18n::tr("screencopy frame timed out", "屏幕采集帧超时"));
             }
             return Ok(false);
         }
         if let Some(p) = self.pending.take() { p.destroy(); }
         self.previous = true;
-        *out = match self.buffer.as_ref().context("ready without buffer")? {
+        *out = match self.buffer.as_ref().context(crate::i18n::tr("ready without buffer", "采集帧已就绪但没有缓冲区"))? {
             Buffer::Shm(b) => PwFrame { pixels: b.ptr.cast(), len: b.len, width: b.spec.width, height: b.spec.height,
                 stride: b.spec.stride, fourcc: fourcc(b.spec.format).unwrap(), modifier: 0, offset: 0, fd: -1, damage: 1 },
             Buffer::Dma(b) => PwFrame { pixels: std::ptr::null(), len: 0, width: b.spec.width, height: b.spec.height,
