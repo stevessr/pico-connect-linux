@@ -27,13 +27,16 @@ impl DesktopAbr {
         let drops = prev.is_some_and(|p| f.dropped > p.dropped);
         let retrans = prev.map_or(0, |p| f.retrans.saturating_sub(p.retrans));
         let inflated = f.rtt_us > self.base_rtt.saturating_add(12_000).max(18_000);
-        let severe = drops || retrans >= 4 || f.queue_age_us >= 18_000;
-        let mild = f.queue_age_us >= 8_000 || (inflated && retrans > 0) || f.rtt_us >= 45_000;
+        // Approximate queued serialization time at the current target bitrate.
+        // This is a pressure indicator, not a measurement of Wi-Fi capacity.
+        let kernel_us = u64::from(f.unsent_bytes) * 8_000 / u64::from(self.current.max(1));
+        let severe = drops || retrans >= 4 || f.queue_age_us >= 18_000 || kernel_us >= 20_000;
+        let mild = f.queue_age_us >= 8_000 || kernel_us >= 8_000 || (inflated && retrans > 0) || f.rtt_us >= 45_000;
         let old = self.current;
         if severe || mild {
             self.healthy = 0;
             self.current = (old * if severe { 75 } else { 90 } / 100).max(self.floor);
-        } else if f.rtt_us > 0 && !inflated && retrans == 0 && f.queue_age_us < 4_000 {
+        } else if f.rtt_us > 0 && !inflated && retrans == 0 && f.queue_age_us < 4_000 && kernel_us < 4_000 {
             self.healthy = self.healthy.saturating_add(1);
             if self.healthy >= 8 {
                 self.healthy = 0;
@@ -74,6 +77,11 @@ mod tests {
         assert_eq!(a.current, 40_000);
         for i in 2..100 { a.update(DesktopNetworkFeedback { dropped: i, ..lost }); }
         assert_eq!(a.current, 8_000);
+    }
+    #[test]
+    fn wifi_abr_detects_kernel_backlog_without_packet_loss() {
+        let mut a = DesktopAbr::new(40_000);
+        assert_eq!(a.update(DesktopNetworkFeedback { rtt_us: 3_000, unsent_bytes: 120_000, ..Default::default() }), Some(30_000));
     }
     #[test]
     fn damage_requires_positive_evidence_and_unknown_is_dirty() {

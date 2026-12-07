@@ -24,6 +24,7 @@ struct pico_pw_frame {
     int fd;
     int damage; /* -1 unknown, 0 unchanged, 1 changed */
 };
+size_t pico_pw_frame_size(void) { return sizeof(struct pico_pw_frame); }
 struct capture {
     struct pw_main_loop *loop;
     struct pw_context *context;

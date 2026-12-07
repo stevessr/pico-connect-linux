@@ -199,6 +199,10 @@ fn prefer_screencopy() -> bool {
 
 // On hybrid NVIDIA laptops niri's PipeWire DMA-BUF path avoids wf-recorder's
 // SHM/NVENC path. Keep explicit capture choices and a compatibility opt-out.
+fn native_desktop_requested() -> bool {
+    cfg!(native_desktop) && std::env::var_os("PICO_NATIVE_DESKTOP").is_some_and(|v| v == "1")
+}
+
 fn prefer_niri_pipewire(backend: EncoderBackend) -> bool {
     super::niri::active()
         && effective_backend(backend) == EncoderBackend::Nvenc
@@ -564,7 +568,7 @@ pub fn spawn_desktop_video_streamer(
             let codec = cfg.codec;
             tokio::task::spawn_blocking(move || {
                 super::backend::primary().output_transform(&output).as_deref() == Some("Normal")
-                    && nvenc_encoder(codec).is_some()
+                    && (native_desktop_requested() || nvenc_encoder(codec).is_some())
             })
             .await
             .unwrap_or(false)
@@ -1722,7 +1726,7 @@ async fn run_gstreamer_pipewire_capture(
     let (out_w, out_h) = (cfg.width.max(2) & !1, cfg.height.max(2) & !1);
     let mut hdr_test_frame: Option<std::path::PathBuf> = None;
     #[cfg(native_desktop)]
-    let try_native = std::env::var_os("PICO_NATIVE_DESKTOP").is_some_and(|v| v == "1")
+    let try_native = native_desktop_requested()
         && backend == EncoderBackend::Nvenc && !cfg.bit_depth_10 && !hdr_test_mode()
         && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
         && physical_output.as_ref().is_some_and(|name| {

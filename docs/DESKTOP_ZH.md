@@ -67,4 +67,6 @@
 
 ### 原生桌面实验路径与 Wi-Fi 6 ABR
 
-安装 PipeWire 开发头文件后构建（Arch/CachyOS: `pipewire`；Ubuntu: `libpipewire-0.3-dev`）。用 `PICO_NATIVE_DESKTOP=1 pico-connect-linux --capture pipewire --encoder nvenc` 试用。不使用 gst-launch/FFmpeg 子进程；Vulkan 转换为 NV12，CUDA 导入 Vulkan 输出显存，单路 NVENC 同步编码。优先尝试由 NVIDIA Vulkan 查询的可采样单平面 DMA-BUF modifier，使用隐式 DMA-BUF fence 和 Vulkan 外部队列所有权同步；不支持多平面或 SyncTimeline，导入失败重新打开独占门户 FD 并回退原生映射 RGB（一次 CPU 到 GPU 上传），再回退 GStreamer。设置 `PICO_NATIVE_DMABUF=0` 强制原生 SHM。混合显卡下必须实测与已有 GL 路径的性能差异。只支持未旋转、无裁剪的 H.264/HEVC 物理输出；故障回到原路径。原生路径中 Damage 元数据可用时跳过无变化画面，静态画面每秒保留恢复帧；`PICO_DESKTOP_DAMAGE=0` 禁用。Wi-Fi ABR 每 250ms 读取 TCP RTT、重传、该显示器视频丢弃与排队年龄，拥塞降低 10%/25%，稳定约 2 秒后小步恢复，不超过协商码率；`PICO_DESKTOP_ABR=0` 禁用。AX1800 是 PHY 等级，非可用视频吞吐；建议从 1080p90 25–40 Mbps 开始。
+安装 PipeWire 开发头文件后构建（Arch/CachyOS: `pipewire`；Ubuntu: `libpipewire-0.3-dev`）。用 `PICO_NATIVE_DESKTOP=1 pico-connect-linux --capture pipewire --encoder nvenc` 试用。不使用 gst-launch/FFmpeg 子进程；Vulkan 转换为 NV12，CUDA 导入 Vulkan 输出显存，单路 NVENC 同步编码。优先尝试由 NVIDIA Vulkan 查询的可采样单平面 DMA-BUF modifier，使用隐式 DMA-BUF fence 和 Vulkan 外部队列所有权同步；不支持多平面或 SyncTimeline，导入失败重新打开独占门户 FD 并回退原生映射 RGB（一次 CPU 到 GPU 上传），再回退 GStreamer。设置 `PICO_NATIVE_DMABUF=0` 强制原生 SHM。混合显卡下必须实测与已有 GL 路径的性能差异。只支持未旋转、无裁剪的 H.264/HEVC 物理输出；故障回到原路径。原生路径中 Damage 元数据可用时跳过无变化画面，静态画面每秒保留恢复帧；`PICO_DESKTOP_DAMAGE=0` 禁用。Wi-Fi ABR 每 250ms 读取 TCP RTT、重传、内核未发送字节（SIOCOUTQNSD）、该显示器视频丢弃与排队年龄，拥塞降低 10%/25%，稳定约 2 秒后小步恢复，不超过协商码率；`PICO_DESKTOP_ABR=0` 禁用。AX1800 是 PHY 等级，非可用视频吞吐；建议从 1080p90 25–40 Mbps 开始。
+
+原生日志每 5 秒报告转换/编码平均耗时、发送帧数和跳过帧数；这些仅为主机侧指标，不包含头显解码与呈现。

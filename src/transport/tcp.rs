@@ -71,6 +71,7 @@ pub(crate) struct DesktopNetworkFeedback {
     pub retrans: u32,
     pub dropped: u64,
     pub queue_age_us: u32,
+    pub unsent_bytes: u32,
 }
 
 /// Linux kernel `TCP_INFO` telemetry snapshot used for congestion detection on Wi-Fi links.
@@ -111,6 +112,18 @@ pub fn read_tcp_info(fd: std::os::unix::io::RawFd) -> Option<TcpInfoSnapshot> {
 pub fn read_tcp_info(_fd: i32) -> Option<TcpInfoSnapshot> {
     None
 }
+
+// SIOCOUTQNSD reports bytes not yet sent, unlike SIOCOUTQ which also
+// counts unacknowledged bytes. This exposes kernel-side bufferbloat.
+#[cfg(target_os = "linux")]
+fn tcp_unsent_bytes(fd: i32) -> u32 {
+    let mut bytes: libc::c_int = 0;
+    if unsafe { libc::ioctl(fd, 0x894B as libc::c_ulong, &mut bytes) } == 0 {
+        bytes.max(0) as u32
+    } else { 0 }
+}
+#[cfg(not(target_os = "linux"))]
+fn tcp_unsent_bytes(_fd: i32) -> u32 { 0 }
 
 /// Evaluate whether a `TCP_INFO` sample indicates severe Wi-Fi congestion warranting a stale-frame purge.
 fn is_tcp_congested(prev: Option<TcpInfoSnapshot>, cur: TcpInfoSnapshot) -> bool {
@@ -186,6 +199,7 @@ pub struct QueuedVideoQueue {
     overflowed: AtomicBool,
     rtt_us: AtomicU32,
     retrans: AtomicU32,
+    unsent_bytes: AtomicU32,
 }
 
 impl QueuedVideoQueue {
@@ -197,6 +211,7 @@ impl QueuedVideoQueue {
             overflowed: AtomicBool::new(false),
             rtt_us: AtomicU32::new(0),
             retrans: AtomicU32::new(0),
+            unsent_bytes: AtomicU32::new(0),
         }
     }
 
@@ -408,6 +423,7 @@ impl QueuedVideoQueue {
         DesktopNetworkFeedback {
             rtt_us: self.rtt_us.load(Ordering::Relaxed),
             retrans: self.retrans.load(Ordering::Relaxed),
+            unsent_bytes: self.unsent_bytes.load(Ordering::Relaxed),
             dropped: state.map_or(0, |s| s.dropped),
             queue_age_us: state.and_then(|s| s.items.front()).map_or(0, |q| q.enqueued_at.elapsed().as_micros().min(u128::from(u32::MAX)) as u32),
         }
@@ -989,6 +1005,7 @@ async fn run_writer_half(
     let raw_fd = write_half_raw_fd(&writer);
     video_queue.rtt_us.store(0, Ordering::Relaxed);
     video_queue.retrans.store(0, Ordering::Relaxed);
+    video_queue.unsent_bytes.store(0, Ordering::Relaxed);
     let mut frame_buf = BytesMut::with_capacity(64 * 1024);
     let mut tcp_tick = tokio::time::interval(TCP_INFO_POLL_INTERVAL);
     tcp_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1020,6 +1037,7 @@ async fn run_writer_half(
             _ = tcp_tick.tick(), if last_tick_at.is_none_or(|t: Instant| t.elapsed() >= TCP_INFO_POLL_INTERVAL) => {
                 last_tick_at = Some(Instant::now());
                 let tcp_info = read_tcp_info(raw_fd);
+                video_queue.unsent_bytes.store(tcp_unsent_bytes(raw_fd), Ordering::Relaxed);
                 if let Some(cur) = tcp_info {
                     video_queue.rtt_us.store(cur.rtt_us, Ordering::Relaxed);
                     video_queue.retrans.store(cur.total_retrans, Ordering::Relaxed);

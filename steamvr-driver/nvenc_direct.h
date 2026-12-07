@@ -458,6 +458,7 @@ private:
             enc_cfg.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
             enc_cfg.encodeCodecConfig.h264Config.idrPeriod = enc_cfg.gopLength;
             enc_cfg.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
+            if (desktop_pitch_) enc_cfg.encodeCodecConfig.h264Config.enableFillerDataInsertion = 0;
             enc_cfg.encodeCodecConfig.h264Config.chromaFormatIDC = 1; // YUV 4:2:0
             enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.colourDescriptionPresentFlag = 1;
             enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
@@ -469,6 +470,7 @@ private:
             enc_cfg.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
             enc_cfg.encodeCodecConfig.hevcConfig.idrPeriod = enc_cfg.gopLength;
             enc_cfg.encodeCodecConfig.hevcConfig.repeatSPSPPS = 1;
+            if (desktop_pitch_) enc_cfg.encodeCodecConfig.hevcConfig.enableFillerDataInsertion = 0;
             enc_cfg.encodeCodecConfig.hevcConfig.chromaFormatIDC = 1; // YUV 4:2:0
             enc_cfg.encodeCodecConfig.hevcConfig.pixelBitDepthMinus8 = 0; // 8-bit
             enc_cfg.encodeCodecConfig.hevcConfig.hevcVUIParameters.colourDescriptionPresentFlag = 1;

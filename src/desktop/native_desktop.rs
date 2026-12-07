@@ -73,6 +73,10 @@ impl Worker {
         let mut skipped: u64 = 0;
         let mut sent: u64 = 0;
         let mut report_at = started;
+        let mut converted = 0u64;
+        let mut convert_us = 0u128;
+        let mut encoded = 0u64;
+        let mut encode_us = 0u128;
         let damage_enabled = std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0");
         let abr_enabled = std::env::var_os("PICO_DESKTOP_ABR").is_none_or(|v| v != "0");
         while !*self.stop.borrow() && self.stop.has_changed().is_ok() {
@@ -90,6 +94,7 @@ impl Worker {
                 format = Some(shape);
                 let changed = damage.changed(frame.damage);
                 if !cached || !damage_enabled || changed {
+                    let convert_start = Instant::now();
                     let (fmt, swap) = drm_fourcc_to_vk(frame.fourcc).ok_or_else(|| anyhow::anyhow!("unsupported RGB format"))?;
                     if frame.fd >= 0 {
                         // Without SyncTimeline negotiation this is implicit DMA-BUF
@@ -117,6 +122,8 @@ impl Worker {
                         let pixels = unsafe { std::slice::from_raw_parts(frame.pixels, frame.len) };
                         vk.convert_shm(pixels, frame.width, frame.height, frame.stride, fmt, 0, false, swap)?;
                     }
+                    convert_us += convert_start.elapsed().as_micros();
+                    converted += 1;
                     cached = true;
                     dirty = true;
                 } else { skipped += 1; }
@@ -139,7 +146,7 @@ impl Worker {
                     let previous = abr.current;
                     if let Some(next) = abr.update(feedback) {
                         if unsafe { pico_nvenc_bitrate(enc.0, next) } != 0 {
-                            info!(channel, kbps = next, rtt_us = feedback.rtt_us, queue_us = feedback.queue_age_us, "native desktop Wi-Fi ABR");
+                            info!(channel, kbps = next, rtt_us = feedback.rtt_us, queue_us = feedback.queue_age_us, unsent_bytes = feedback.unsent_bytes, "native desktop Wi-Fi ABR");
                         } else { abr.applied(previous); }
                     }
                 }
@@ -150,12 +157,15 @@ impl Worker {
             if need_idr && last_idr.elapsed() < Duration::from_millis(100) { continue; }
             if !dirty && !need_idr && last_encode.elapsed() < Duration::from_secs(1) { continue; }
             let force_idr = need_idr || last_idr.elapsed() >= Duration::from_secs(1);
+            let encode_start = Instant::now();
             let mut ptr = std::ptr::null();
             let mut len = 0;
             if unsafe { pico_nvenc_frame(enc.0, i32::from(force_idr), &mut ptr, &mut len) } == 0 ||
                 ptr.is_null() || len == 0 || len > 16 * 1024 * 1024 {
                 bail!("native NVENC failed to produce a complete access unit");
             }
+            encode_us += encode_start.elapsed().as_micros();
+            encoded += 1;
             let au = Bytes::copy_from_slice(unsafe { std::slice::from_raw_parts(ptr, len) });
             let keyframe = is_keyframe_au(self.cfg.codec, &au);
             if force_idr && !keyframe { bail!("NVENC failed forced IDR"); }
@@ -168,8 +178,12 @@ impl Worker {
             dirty = false;
             if accepted { sent += 1; }
             if report_at.elapsed() >= Duration::from_secs(5) {
-                info!(channel, sent, skipped, kbps = abr.current, "native desktop capture/encode statistics");
+                info!(channel, sent, skipped, kbps = abr.current,
+                    convert_avg_us = (convert_us / u128::from(converted.max(1))) as u64,
+                    encode_avg_us = (encode_us / u128::from(encoded.max(1))) as u64,
+                    "native desktop capture/encode statistics (5s interval)");
                 report_at = Instant::now();
+                sent = 0; skipped = 0; converted = 0; convert_us = 0; encoded = 0; encode_us = 0;
             }
         }
         Ok(())
@@ -200,5 +214,15 @@ pub(super) async fn run(pw: PipeWireSource, cfg: VideoEncoderConfig, sender: Pee
             }
             Some(()) = keyframe.recv() => { force.store(true, Ordering::Release); }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    unsafe extern "C" { fn pico_pw_frame_size() -> usize; }
+    #[test]
+    fn pipewire_frame_ffi_layout() {
+        assert_eq!(std::mem::size_of::<PwFrame>(), unsafe { pico_pw_frame_size() });
     }
 }

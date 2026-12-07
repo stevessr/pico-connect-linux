@@ -2334,3 +2334,29 @@ pub fn drm_fourcc_to_vk(fourcc: u32) -> Option<(u32, bool)> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod abi_tests {
+    use super::*;
+    unsafe extern "C" { fn pico_vk_abi_size(id: u32) -> usize; }
+    #[test]
+    fn native_vulkan_ffi_layout_matches_installed_headers() {
+        let sizes = [
+            std::mem::size_of::<VkPhysicalDeviceProperties>(),
+            std::mem::size_of::<VkPhysicalDeviceProperties2>(),
+            std::mem::size_of::<VkPhysicalDeviceMemoryProperties>(),
+            std::mem::size_of::<VkPhysicalDeviceIDProperties>(),
+            std::mem::size_of::<VkFormatProperties2>(),
+            std::mem::size_of::<VkDrmModifierProperties>(),
+            std::mem::size_of::<VkDrmModifierList>(),
+            std::mem::size_of::<VkBufferMemoryBarrier>(),
+            std::mem::size_of::<VkImageMemoryBarrier>(),
+            std::mem::size_of::<VkImageCreateInfo>(),
+            std::mem::size_of::<VkMemoryAllocateInfo>(),
+        ];
+        for (i, size) in sizes.into_iter().enumerate() {
+            let native = unsafe { pico_vk_abi_size(i as u32) };
+            if native != 0 { assert_eq!(size, native, "Vulkan ABI struct {i}"); }
+        }
+    }
+}
