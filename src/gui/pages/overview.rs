@@ -54,7 +54,7 @@ pub fn view(s: &Gui, k: &Kit) -> El {
                         s.t("时钟偏移", "Clock offset"),
                     )),
             );
-            card = card.child(muted(k, peer.peer_addr.clone()));
+            card = card.child(muted(k, format!("{} · {}", peer.hmd_name, peer.peer_addr)));
         } else if s.running() {
             card = card.child(muted(
                 k,
@@ -200,6 +200,9 @@ pub fn status_line(s: &Gui) -> (String, Tone) {
 
 fn hero_title(s: &Gui) -> String {
     match &s.st.connected_peer {
+        Some(p) if p.hmd_model != pico_connect_linux::headset::HeadsetModel::Unknown => {
+            p.hmd_model.display_name().to_owned()
+        }
         Some(p) => p.hmd_name.clone(),
         None if s.st.running => format!("TCP {}", s.st.listening_port),
         None => "PICO Connect".to_owned(),

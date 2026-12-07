@@ -86,7 +86,7 @@ pub fn view(s: &Gui, k: &Kit) -> El {
                 .key(format!("clarity-{mode}"));
             if mode == 3 {
                 t = t.child(
-                    text(s.t("眼动注视点渲染", "Eye-tracked foveation").to_owned())
+                    text(s.t("注视点增强", "Foveated enhancement").to_owned())
                         .font(k.ty.small)
                         .color(k.c.text_accent),
                 );
