@@ -242,6 +242,24 @@ impl Default for EyeTrackingSnapshot {
 }
 
 impl EyeTrackingSnapshot {
+    /// Gaze direction for SteamVR's `/eyetracking` input (head space, -Z forward, +Y up): the
+    /// headset's combined gaze, else the mean of the two eyes; `None` while the eyes are not
+    /// tracked (headset off, eyes closed).
+    pub fn steamvr_gaze_dir(&self) -> Option<[f32; 3]> {
+        if !self.active || self.left_openness.max(self.right_openness) < 0.1 {
+            return None;
+        }
+        let unit = |v: [f32; 3]| -> Option<[f32; 3]> {
+            let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            (n.is_finite() && n > 0.5).then(|| [v[0] / n, v[1] / n, v[2] / n])
+        };
+        unit(self.combined_gaze_dir).or_else(|| {
+            let l = unit(self.left_gaze_dir)?;
+            let r = unit(self.right_gaze_dir)?;
+            unit([l[0] + r[0], l[1] + r[1], l[2] + r[2]])
+        })
+    }
+
     pub fn update_from_proto(&mut self, ev: &EyeTrackingDataEvent) {
         self.timestamp_ns = ev.timestamp_ns;
         self.active = ev.et_pico_available && ev.et_pico.is_some();
