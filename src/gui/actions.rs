@@ -147,6 +147,21 @@ impl Gui {
     }
 
     /// Hand gesture switches go straight to the driver's file, server running or not.
+    pub fn apply_stream_live_gaze(&mut self) {
+        if let Some(h) = &self.core.handle {
+            h.set_live_config(&self.cfg);
+        }
+        if let Err(e) = pico_connect_linux::vr::steamvr_install::write_stream_live_gaze(
+            self.cfg.stream_live_gaze,
+        ) {
+            let m = format!(
+                "{}: {e}",
+                self.t("设置写入失败", "Could not save the setting")
+            );
+            self.toast(m, false);
+        }
+    }
+
     pub fn apply_hand_gestures(&mut self) {
         if let Err(e) = write_hand_gestures(&self.cfg.hand_gestures) {
             let m = format!(
@@ -183,6 +198,13 @@ impl Gui {
         self.send(TrackingControlCmd::SetPchEnabled(self.cfg.pch_enabled));
         self.push_config();
         self.apply_edge_capture();
+    }
+
+    pub fn push_touch_input(&self) {
+        if let Some(h) = &self.core.handle {
+            h.set_live_config(&self.cfg);
+        }
+        self.send(TrackingControlCmd::SetTouchInput(self.cfg.desktop_touch));
     }
 
     pub fn push_sync_layout_to_os(&self) {
@@ -367,6 +389,34 @@ impl Gui {
             }
             let _ = tx.send(Event::Displays(displays));
             let _ = tx.send(Event::Toast(done, true));
+        });
+    }
+
+    /// Show the system dialog to choose which monitors the headset may stream.
+    pub fn reselect_monitors(&mut self) {
+        let Some(mgr) = self.core.handle.as_ref().map(|h| h.vdisp_mgr.clone()) else {
+            let m = self.t("请先启动服务", "Start the service first").to_owned();
+            self.toast(m, false);
+            return;
+        };
+        let tx = self.core.tx.clone();
+        let (ok_zh, ok_en) = ("已更新共享的显示器", "Shared monitors updated");
+        let fail = self
+            .t("未更改共享的显示器", "Shared monitors unchanged")
+            .to_owned();
+        let ok = self.t(ok_zh, ok_en).to_owned();
+        self.core.rt.spawn(async move {
+            let displays = tokio::task::spawn_blocking(detect_displays)
+                .await
+                .unwrap_or_default();
+            match mgr.reselect_physical_monitors(displays).await {
+                Ok(ids) => {
+                    let _ = tx.send(Event::Toast(format!("{ok}: {}", ids.join(", ")), true));
+                }
+                Err(e) => {
+                    let _ = tx.send(Event::Toast(format!("{fail} ({e})"), false));
+                }
+            }
         });
     }
 
