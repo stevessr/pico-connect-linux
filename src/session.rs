@@ -4273,7 +4273,7 @@ impl PeerSession {
         // pre-warmed at server startup. NEVER await the user's KDE dialog inside PeerSession::run(),
         // or KeepAliveReq replies will stall and the headset will drop the TCP link!
         let use_wayland_portal =
-            crate::desktop::capture::needs_physical_portal(self.cfg.capture_source);
+            crate::desktop::capture::needs_physical_portal(self.cfg.capture_source, self.cfg.encoder_backend);
         if use_wayland_portal {
             self.vdisp_mgr
                 .ensure_physical_monitors_bg(self.displays.clone());

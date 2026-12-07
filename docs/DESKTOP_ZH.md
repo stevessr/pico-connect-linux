@@ -58,3 +58,7 @@
   （`100000` 头显、`100001` 左手柄、`100002` 右手柄、`100003` 左裸手、`100004` 右裸手），但
   `XRShell` 的 `EventDispatcher` 在向窗口注入时固定使用 `pointerCount = 1`，且 `EventWindow` 仅维护
   单个窗口级状态（`mLastAction`、`mDownTime`、`mDownX`/`mDownY`），未按 `deviceId` 隔离；双手同时按在同一桌面窗口上时，状态会在 `XRShell` 注入层互相覆盖。
+
+### niri + NVIDIA 混合显卡低延迟模式
+
+自动采集模式下，NVENC 可用且物理输出未旋转、不需要 HEVC 右侧填充时，优先尝试 PipeWire / DMA-BUF / GL / NVENC；如果无法取得门户节点，保留 wf-recorder 回退。虚拟 DRM 输出、旋转与填充输出继续使用原路径。若门户或跨 GPU 导入不稳定，可设置 `PICO_NIRI_PIPEWIRE=0` 或显式选择 `--capture screencopy`。建议先以 1920×1080、60 FPS 测试，然后比较 90 FPS；检查日志中的采集路径、实际帧率以及编码器，不能只凭检测到 NVIDIA 设备就认定零拷贝成功。

@@ -191,10 +191,32 @@ fn prefer_screencopy() -> bool {
         })
 }
 
-pub(crate) fn needs_physical_portal(source: CaptureSource) -> bool {
+// On hybrid NVIDIA laptops niri's PipeWire DMA-BUF path avoids wf-recorder's
+// SHM/NVENC path. Keep explicit capture choices and a compatibility opt-out.
+fn prefer_niri_pipewire(backend: EncoderBackend) -> bool {
+    super::niri::active()
+        && effective_backend(backend) == EncoderBackend::Nvenc
+        && std::env::var_os("PICO_NIRI_PIPEWIRE").is_none_or(|v| v != "0")
+}
+
+fn niri_gpu_candidate(
+    physical: bool,
+    managed_virtual: bool,
+    pad_right: u32,
+    cfg: &VideoEncoderConfig,
+) -> bool {
+    physical
+        && !managed_virtual
+        && pad_right == 0
+        && !cfg.bit_depth_10
+        && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
+}
+
+pub(crate) fn needs_physical_portal(source: CaptureSource, backend: EncoderBackend) -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some()
         && (source == CaptureSource::PipeWire
-            || (source == CaptureSource::Auto && !prefer_screencopy()))
+            || (source == CaptureSource::Auto
+                && (!prefer_screencopy() || prefer_niri_pipewire(backend))))
 }
 
 // wf-recorder hardcodes /tmp/wf-recorder-shared-* for its mmap buffers.
@@ -520,8 +542,32 @@ pub fn spawn_desktop_video_streamer(
     cfg.fps = cfg.fps.clamp(15, 144);
 
     tokio::spawn(async move {
-        let screencopy_output = vdisp_mgr.screencopy_target(&display_id).or(physical_output);
+        let managed_target = vdisp_mgr.screencopy_target(&display_id);
+        let niri_gpu = capture_source == CaptureSource::Auto
+            && prefer_niri_pipewire(cfg.backend)
+            && niri_gpu_candidate(
+                physical_output.is_some(),
+                managed_target.is_some(),
+                pad_right,
+                &cfg,
+            );
+        // Rotated outputs and HEVC widths requiring padding retain the proven
+        // screencopy path until the GL pipeline supports their exact geometry.
+        let niri_gpu = if niri_gpu {
+            let output = physical_output.clone().unwrap_or_default();
+            let codec = cfg.codec;
+            tokio::task::spawn_blocking(move || {
+                super::backend::primary().output_transform(&output).as_deref() == Some("Normal")
+                    && nvenc_encoder(codec).is_some()
+            })
+            .await
+            .unwrap_or(false)
+        } else {
+            false
+        };
+        let screencopy_output = managed_target.or(physical_output);
         let resolved_capture = match capture_source {
+            CaptureSource::Auto if niri_gpu => CaptureSource::PipeWire,
             CaptureSource::Auto if screencopy_output.is_some() && prefer_screencopy() => {
                 CaptureSource::Screencopy
             }
@@ -587,13 +633,17 @@ pub fn spawn_desktop_video_streamer(
                 warn!(
                     display = %display_id,
                     "{}",
-                    crate::i18n::tr("no PipeWire node_id or PICO_PW_NODE available; falling back to testsrc2 pattern", "没有可用的 PipeWire node_id 或 PICO_PW_NODE；回退到 testsrc2 测试画面")
+                    crate::i18n::tr("no PipeWire node available; trying capture fallback", "没有可用的 PipeWire 节点；尝试备用采集路径")
                 );
             }
         }
 
         let effective_capture = if resolved_capture == CaptureSource::PipeWire {
-            CaptureSource::TestPattern
+            if niri_gpu && screencopy_output.is_some() && prefer_screencopy() {
+                CaptureSource::Screencopy
+            } else {
+                CaptureSource::TestPattern
+            }
         } else {
             resolved_capture
         };
@@ -1548,6 +1598,8 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
             ]);
         }
         NvencInput::CudaScale | NvencInput::CpuScale => {
+            // Cap capture before any CPU crop/scale or CUDA upload as well.
+            a.extend(["!".into(), format!("video/x-raw,max-framerate={fps}/1")]);
             if let Some(c) = p.crop.filter(|c| !c.is_empty()) {
                 tail.extend([
                     "videocrop".into(),
@@ -1580,7 +1632,7 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
     a.extend([
         "!".into(),
         "queue".into(),
-        "max-size-buffers=2".into(),
+        "max-size-buffers=1".into(),
         // Only the buffer count may bound this queue. GStreamer's defaults additionally cap
         // it by time (1 s) and bytes (10 MB), which a 4K frame hits immediately; a queue
         // bounded by size counts effectively stops being leaky and buffers frames instead.
@@ -1611,16 +1663,8 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
     match p.encoder.parser {
         Some(parser) => a.extend(["!".into(), parser.into(), "config-interval=-1".into()]),
         None => {
-            // `nvautogpuh265enc` wraps the real encoder, so the shape/latency props have to be
-            // forwarded to it explicitly instead of being set on the element.
-            a.extend([
-                "-p".into(),
-                format!("gop-size={}", keyframe_interval(fps)),
-                "-p".into(),
-                "i-adapt=false".into(),
-                "-p".into(),
-                "aud=false".into(),
-            ]);
+            // gst-launch accepts element properties directly, not wf-recorder's -p flags.
+            // GOP, i-adapt and AUD were already set above.
             a.push("repeat-sequence-header=true".into());
         }
     }
@@ -1630,6 +1674,7 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
         "!".into(),
         "fdsink".into(),
         "fd=1".into(),
+        "sync=false".into(),
     ]);
     a
 }
@@ -1816,12 +1861,24 @@ async fn run_gstreamer_pipewire_capture(
             let flush_sleep = tokio::time::sleep(AU_IDLE_FLUSH);
             tokio::pin!(flush_sleep);
             let mut pacing = FramePacing::default();
+            let startup_timeout = tokio::time::sleep(STREAM_STALL_TIMEOUT);
+            tokio::pin!(startup_timeout);
 
             loop {
                 tokio::select! {
+                    _ = &mut startup_timeout, if frames_this_run == 0 => {
+                        warn!(display = %display_id, "GPU PipeWire startup stalled; trying fallback");
+                        break;
+                    }
                     _ = &mut flush_sleep, if flush_pending => {
                         flush_pending = false;
-                        if let Some(au) = splitter.flush_pending() {
+                        while let Some(au) = splitter.flush_pending() {
+                            let au = strip_leading_aud(cfg.codec, au);
+                            let au = match hdr_meta {
+                                Some(m) => insert_hevc_cll_sei(au, m.max_cll, m.max_fall),
+                                None => au,
+                            };
+                            let bytes = au.len();
                             emit_desktop_au(
                                 au,
                                 cfg.codec,
@@ -1836,6 +1893,7 @@ async fn run_gstreamer_pipewire_capture(
                                 &display_id,
                                 Some("first GPU PipeWire desktop video frame transmitted to HMD"),
                             );
+                            pacing.frame(bytes, &display_id);
                         }
                     }
                     res = stop_rx.changed() => {
@@ -1852,7 +1910,9 @@ async fn run_gstreamer_pipewire_capture(
                         }
                     }
                     Some(()) = keyframe_rx.recv() => {
-                        if last_kf_restart.elapsed() >= Duration::from_millis(250) {
+                        // Let startup finish and avoid a restart storm on repeated feedback.
+                        // The encoder also produces periodic IDRs, about once per second.
+                        if frames_this_run > 0 && last_kf_restart.elapsed() >= Duration::from_secs(1) {
                             last_kf_restart = Instant::now();
                             debug!(display = %display_id, "keyframe requested -> restarting GPU PipeWire encoder for immediate IDR");
                             restart_for_keyframe = true;
@@ -1889,30 +1949,11 @@ async fn run_gstreamer_pipewire_capture(
                                     );
                                     pacing.frame(bytes, &display_id);
                                 }
-                                // Same as the wf-recorder path: release finished units immediately
-                                // instead of waiting for the next read or the idle timeout.
-                                while let Some(au) = splitter.flush_pending() {
-                                    let au = strip_leading_aud(cfg.codec, au);
-                                    let au = match hdr_meta {
-                                        Some(m) => insert_hevc_cll_sei(au, m.max_cll, m.max_fall),
-                                        None => au,
-                                    };
-                                    let bytes = au.len();
-                                    emit_desktop_au(
-                                        au,
-                                        cfg.codec,
-                                        package_type,
-                                        &mut frame_index,
-                                        &mut frames_this_run,
-                                        &mut frames_sent,
-                                        &video_channel,
-                                        &sender,
-                                        &mut last_sent_ch,
-                                        &mut awaiting_initial_idr,
-                                        &display_id,
-                                        None,
-                                    );
-                                    pacing.frame(bytes, &display_id);
+                                // A pipe read is not an access-unit boundary. Wait for a
+                                // short quiet period before flushing the trailing NAL.
+                                flush_pending = splitter.has_pending();
+                                if flush_pending {
+                                    flush_sleep.as_mut().reset(tokio::time::Instant::now() + AU_IDLE_FLUSH);
                                 }
                             }
                             Err(e) => {
@@ -1974,13 +2015,13 @@ async fn run_gstreamer_pipewire_capture(
             path_arg,
             no_fallback_arg,
             "do-timestamp=true".into(),
-            "keepalive-time=16".into(),
-            // Minimal source buffering (see the NVENC pipeline above); the fallback needs the
-            // keepalive because it re-timestamps here, not to hold frames.
+            format!("keepalive-time={}", (1000 / cfg.fps.max(1)).max(1)),
             "max-buffers=1".into(),
             "!".into(),
+            format!("video/x-raw,max-framerate={}/1", cfg.fps),
+            "!".into(),
             "queue".into(),
-            "max-size-buffers=2".into(),
+            "max-size-buffers=1".into(),
             "max-size-time=0".into(),
             "max-size-bytes=0".into(),
             "leaky=downstream".into(),
@@ -2058,7 +2099,7 @@ async fn run_gstreamer_pipewire_capture(
                 gst_caps,
             ]);
         }
-        gst_args.extend(["!".into(), "fdsink".into(), "fd=1".into()]);
+        gst_args.extend(["!".into(), "fdsink".into(), "fd=1".into(), "sync=false".into()]);
 
         let mut gst_cmd = Command::new("gst-launch-1.0");
         gst_cmd
@@ -2315,6 +2356,20 @@ mod direct_screencopy_tests {
     use super::*;
 
     #[test]
+    fn niri_gpu_route_preserves_virtual_and_padded_output_geometry() {
+        let cfg = VideoEncoderConfig {
+            codec: VideoCodecType::KH265,
+            ..Default::default()
+        };
+        assert!(niri_gpu_candidate(true, false, 0, &cfg));
+        assert!(!niri_gpu_candidate(false, false, 0, &cfg));
+        assert!(!niri_gpu_candidate(true, true, 0, &cfg));
+        assert!(!niri_gpu_candidate(true, false, 16, &cfg));
+        let hdr = VideoEncoderConfig { bit_depth_10: true, ..cfg };
+        assert!(!niri_gpu_candidate(true, false, 0, &hdr));
+    }
+
+    #[test]
     fn dmabuf_pipeline_uses_only_gpu_filters_and_the_compositors_device() {
         let cfg = VideoEncoderConfig {
             width: 900,
@@ -2501,10 +2556,10 @@ mod direct_screencopy_tests {
         assert!(a.contains(&"i-adapt=false".to_string()));
         assert!(a.contains(&"max-buffers=1".to_string()), "minimal source buffering");
         let q = a.iter().position(|x| x == "queue").unwrap();
-        assert_eq!(&a[q..q + 5], ["queue", "max-size-buffers=2", "max-size-time=0", "max-size-bytes=0", "leaky=downstream"]);
+        assert_eq!(&a[q..q + 5], ["queue", "max-size-buffers=1", "max-size-time=0", "max-size-bytes=0", "leaky=downstream"]);
         let enc = a.iter().position(|x| x == "nvautogpuh265enc").unwrap();
         assert_eq!(
-            a[a.len() - 7..],
+            a[a.len() - 8..],
             [
                 "h265parse",
                 "config-interval=-1",
@@ -2512,7 +2567,8 @@ mod direct_screencopy_tests {
                 AUTO.out_caps,
                 "!",
                 "fdsink",
-                "fd=1"
+                "fd=1",
+                "sync=false"
             ],
             "every keyframe gets VPS/SPS/PPS from the parser"
         );
@@ -2545,7 +2601,7 @@ mod direct_screencopy_tests {
     fn legacy_encoder_repeats_headers_itself() {
         let a = pipeline(NvencInput::ZeroCopy, LEGACY);
         assert!(a.contains(&"repeat-sequence-header=true".to_string()));
-        assert!(!a.iter().any(|x| x == "h265parse"));
+        assert!(!a.iter().any(|x| x == "h265parse" || x == "-p"));
     }
 
     #[test]
@@ -2558,6 +2614,8 @@ mod direct_screencopy_tests {
             cuda.contains(&"video/x-raw(memory:CUDAMemory),width=3840,height=2160".to_string())
         );
         assert!(!cuda.iter().any(|x| x.contains("memory:DMABuf")));
+        assert!(cuda.contains(&"video/x-raw,max-framerate=240/1".to_string()));
+        assert!(cuda.contains(&"sync=false".to_string()));
         let cpu = pipeline(NvencInput::CpuScale, AUTO);
         let scale = cpu.iter().position(|x| x == "videoscale").unwrap();
         assert!(scale < cpu.iter().position(|x| x == "cudaupload").unwrap());
