@@ -746,8 +746,9 @@ pub fn parse_back_button_key(raw: &str) -> Result<Option<u16>, String> {
 /// Configuration for native single-contact touch input on compositor-native backends (niri).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TouchConfig {
-    /// `None` follows `PICO_TOUCH_OUTPUT`; `Some(true)` enables native touch on niri;
-    /// `Some(false)` disables native touch even if `PICO_TOUCH_OUTPUT` is set.
+    /// `None` enables native touch by default on compositor-native backends (niri);
+    /// `Some(true)` forces native touch on (and warns if the backend is not compositor-native);
+    /// `Some(false)` disables native touch even on niri or when `PICO_TOUCH_OUTPUT` is set.
     pub enabled: Option<bool>,
     /// Optional target output name (e.g. `eDP-1`, `DP-1`). When `None` and touch is enabled,
     /// falls back to `PICO_TOUCH_OUTPUT` or the primary display.
@@ -755,14 +756,24 @@ pub struct TouchConfig {
 }
 
 impl TouchConfig {
-    fn should_enable(&self, env_touch_output: Option<&str>) -> bool {
+    fn has_explicit_output(&self, env_touch_output: Option<&str>) -> bool {
+        self.output.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || env_touch_output.is_some_and(|s| !s.trim().is_empty())
+    }
+
+    fn is_explicitly_requested(&self, env_touch_output: Option<&str>) -> bool {
         match self.enabled {
             Some(true) => true,
             Some(false) => false,
-            None => {
-                self.output.as_deref().is_some_and(|s| !s.trim().is_empty())
-                    || env_touch_output.is_some_and(|s| !s.trim().is_empty())
-            }
+            None => self.has_explicit_output(env_touch_output),
+        }
+    }
+
+    fn should_enable(&self, native_pointer: bool, env_touch_output: Option<&str>) -> bool {
+        match self.enabled {
+            Some(true) => true,
+            Some(false) => false,
+            None => native_pointer || self.has_explicit_output(env_touch_output),
         }
     }
 
@@ -789,14 +800,11 @@ impl TouchConfig {
                     .unwrap_or_else(|| target.to_string()),
             );
         }
-        if self.enabled == Some(true) {
-            return displays
-                .iter()
-                .find(|d| d.main_display)
-                .or_else(|| displays.first())
-                .map(|d| d.display_name.clone());
-        }
-        None
+        displays
+            .iter()
+            .find(|d| d.main_display)
+            .or_else(|| displays.first())
+            .map(|d| d.display_name.clone())
     }
 }
 
@@ -806,6 +814,11 @@ pub struct VirtualInputDevice {
     outputs: HashMap<String, String>,
     rects: HashMap<String, LogicalMonitorRect>,
     bounds: Option<LayoutBounds>,
+    /// Per-display horizontal scale (`(content_w + pad_right) / content_w`) applied
+    /// when the encoded video stream has right-side black padding for encoder CTU
+    /// alignment, so HMD `[0, 1]` stream coordinates map back to `[0, 1]` on the
+    /// unpadded desktop/panel.
+    stream_x_scales: HashMap<String, f32>,
     passive_hover: bool,
     /// Latest valid position aimed by the headset (display id + normalized x/y).
     /// Updated from hover events even when `passive_hover` is `false`, so joystick scrolling
@@ -864,8 +877,8 @@ impl VirtualInputDevice {
         };
         let native_pointer = pointer.native();
         let env_touch = std::env::var("PICO_TOUCH_OUTPUT").ok();
-        let want_touch = touch_config.should_enable(env_touch.as_deref());
-        if want_touch && !native_pointer {
+        let want_touch = touch_config.should_enable(native_pointer, env_touch.as_deref());
+        if touch_config.is_explicitly_requested(env_touch.as_deref()) && !native_pointer {
             warn!(
                 backend = backend.name(),
                 "{}",
@@ -881,6 +894,7 @@ impl VirtualInputDevice {
             outputs: HashMap::new(),
             rects: HashMap::new(),
             bounds: None,
+            stream_x_scales: HashMap::new(),
             passive_hover: !native_pointer
                 || std::env::var("PICO_POINTER_HOVER").as_deref() == Ok("1"),
             last_aim: None,
@@ -930,6 +944,8 @@ impl VirtualInputDevice {
         {
             self.last_aim = None;
         }
+        self.stream_x_scales
+            .retain(|id, _| self.outputs.contains_key(id));
         let backend = super::backend::primary();
         if self.pointer.native() {
             // Compositor-native pointer: positions live in the compositor's logical layout.
@@ -972,6 +988,41 @@ impl VirtualInputDevice {
             fill_missing_display_rects(&mut self.rects, displays);
         }
         self.bounds = LayoutBounds::from_rects(&self.rects);
+    }
+
+    /// Record right-side black padding on a streamed display so normalized HMD
+    /// coordinates (`0..=1` across `content_width + pad_right`) map back to the
+    /// unpadded desktop (`0..=1` across `content_width`).
+    pub fn set_display_stream_x_scale(
+        &mut self,
+        display_id: &str,
+        content_width: u32,
+        pad_right: u32,
+    ) {
+        if pad_right > 0 && content_width > 0 {
+            let scale = (content_width + pad_right) as f32 / content_width as f32;
+            self.stream_x_scales.insert(display_id.to_string(), scale);
+        } else {
+            self.stream_x_scales.remove(display_id);
+        }
+    }
+
+    pub fn clear_display_stream_x_scale(&mut self, display_id: &str) {
+        self.stream_x_scales.remove(display_id);
+    }
+
+    pub fn clear_all_display_stream_x_scales(&mut self) {
+        self.stream_x_scales.clear();
+    }
+
+    fn unpad_x(&self, display_id: &str, x: f32) -> f32 {
+        if !x.is_finite() || !(0.0..=1.0).contains(&x) {
+            return x;
+        }
+        match self.stream_x_scales.get(display_id) {
+            Some(&scale) => (x * scale).clamp(0.0, 1.0),
+            None => x,
+        }
     }
 
     fn native_touch(&mut self, id: &str, action: i32, x: f32, y: f32) -> bool {
@@ -1317,6 +1368,7 @@ impl VirtualInputDevice {
                 "desktop scroll MotionEvent"
             );
         }
+        let x = self.unpad_x(&ev.display_id, ev.normalized_x);
         if let Some((axis, steps)) = scroll_motion(ev.action_event, ev.axis_type, ev.axis_value) {
             // Scrolling is independent of hover/touch mode. Some packets carry only
             // the axis delta: do not require a usable absolute position in that case.
@@ -1324,11 +1376,11 @@ impl VirtualInputDevice {
                 || ev.display_id.is_empty()
                 || !self.pointer.native()
             {
-                let has_pos = (0.0..=1.0).contains(&ev.normalized_x)
+                let has_pos = (0.0..=1.0).contains(&x)
                     && (0.0..=1.0).contains(&ev.normalized_y)
-                    && (ev.normalized_x != 0.0 || ev.normalized_y != 0.0);
+                    && (x != 0.0 || ev.normalized_y != 0.0);
                 if has_pos {
-                    self.aim(&ev.display_id, ev.normalized_x, ev.normalized_y);
+                    self.aim(&ev.display_id, x, ev.normalized_y);
                 } else {
                     self.reaim_last_position();
                 }
@@ -1339,12 +1391,7 @@ impl VirtualInputDevice {
             return;
         }
         if matches!(ev.action_event, 0..=3)
-            && self.native_touch(
-                &ev.display_id,
-                ev.action_event,
-                ev.normalized_x,
-                ev.normalized_y,
-            )
+            && self.native_touch(&ev.display_id, ev.action_event, x, ev.normalized_y)
         {
             return;
         }
@@ -1356,23 +1403,23 @@ impl VirtualInputDevice {
             10 => return,
             0..=2 => {}
             7 | 9 => {
-                self.record_aim(&ev.display_id, ev.normalized_x, ev.normalized_y);
+                self.record_aim(&ev.display_id, x, ev.normalized_y);
                 if !self.passive_hover {
                     return;
                 }
             }
             _ => return, // outside carries no actionable position
         }
-        if !self.aim(&ev.display_id, ev.normalized_x, ev.normalized_y) && ev.action_event != 1 {
+        if !self.aim(&ev.display_id, x, ev.normalized_y) && ev.action_event != 1 {
             return;
         }
 
         // Android MotionEvent action mapping: 0=DOWN, 1=UP, 2=MOVE, 7=HOVER_MOVE, 8=SCROLL
         let now = input_now();
         match ev.action_event {
-            0 => self.press_begin(now, ev.normalized_x, ev.normalized_y),
+            0 => self.press_begin(now, x, ev.normalized_y),
             1 => self.press_end(now),
-            2 => self.press_move(now, ev.normalized_x, ev.normalized_y),
+            2 => self.press_move(now, x, ev.normalized_y),
             _ => {}
         }
         self.sync();
@@ -1440,7 +1487,8 @@ impl VirtualInputDevice {
                 .and_then(|i| ev.pointers.get(i))
                 .or_else(|| ev.pointers.first())
             {
-                self.record_aim(&ev.display_id, p.x_norm, p.y_norm);
+                let x = self.unpad_x(&ev.display_id, p.x_norm);
+                self.record_aim(&ev.display_id, x, p.y_norm);
             }
             return;
         }
@@ -1458,8 +1506,8 @@ impl VirtualInputDevice {
             .and_then(|i| ev.pointers.get(i))
             .or_else(|| ev.pointers.first())
         {
-            if !self.aim(&ev.display_id, p.x_norm, p.y_norm) && !matches!(ev.action_masked, 1 | 12)
-            {
+            let x = self.unpad_x(&ev.display_id, p.x_norm);
+            if !self.aim(&ev.display_id, x, p.y_norm) && !matches!(ev.action_masked, 1 | 12) {
                 return;
             }
 
@@ -1487,7 +1535,8 @@ impl VirtualInputDevice {
 
     pub fn handle_touch(&mut self, ev: &MultipleTouchEvent) {
         for t in &ev.events {
-            if self.native_touch(&ev.display_id, t.event_type, t.pos_x, t.pos_y) {
+            let x = self.unpad_x(&ev.display_id, t.pos_x);
+            if self.native_touch(&ev.display_id, t.event_type, x, t.pos_y) {
                 continue;
             }
             match TouchEventType::try_from(t.event_type) {
@@ -1497,14 +1546,14 @@ impl VirtualInputDevice {
                     | TouchEventType::KTouchEventTypeMove,
                 ) => {}
                 Ok(TouchEventType::KTouchEventTypeHover) => {
-                    self.record_aim(&ev.display_id, t.pos_x, t.pos_y);
+                    self.record_aim(&ev.display_id, x, t.pos_y);
                     if !self.passive_hover {
                         continue;
                     }
                 }
                 _ => continue,
             }
-            if !self.aim(&ev.display_id, t.pos_x, t.pos_y)
+            if !self.aim(&ev.display_id, x, t.pos_y)
                 && t.event_type != TouchEventType::KTouchEventTypeUp as i32
             {
                 continue;
@@ -1514,11 +1563,9 @@ impl VirtualInputDevice {
             // released becomes a right click; a tap or drag is the left button.
             let now = input_now();
             match TouchEventType::try_from(t.event_type).ok() {
-                Some(TouchEventType::KTouchEventTypeDown) => {
-                    self.press_begin(now, t.pos_x, t.pos_y)
-                }
+                Some(TouchEventType::KTouchEventTypeDown) => self.press_begin(now, x, t.pos_y),
                 Some(TouchEventType::KTouchEventTypeUp) => self.press_end(now),
-                Some(TouchEventType::KTouchEventTypeMove) => self.press_move(now, t.pos_x, t.pos_y),
+                Some(TouchEventType::KTouchEventTypeMove) => self.press_move(now, x, t.pos_y),
                 _ => {}
             }
             self.sync();
@@ -2103,6 +2150,7 @@ fn input_device_wheel_keycode_101_does_not_click_left_button() {
         long_press_min: LONG_PRESS_MIN,
         back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
         back_button_down: false,
+        stream_x_scales: HashMap::new(),
         pending: Vec::new(),
     };
     let ev = InputDeviceEvent {
@@ -2162,6 +2210,7 @@ fn emulate_events(events: &[InputDeviceEvent]) -> Vec<Vec<(u16, u16, i32)>> {
         long_press_min: LONG_PRESS_MIN,
         back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
         back_button_down: false,
+        stream_x_scales: HashMap::new(),
         pending: Vec::new(),
     };
     for ev in events {
@@ -2343,6 +2392,7 @@ fn emulate_taps(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, i32)>> {
         long_press_min: LONG_PRESS_MIN,
         back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
         back_button_down: false,
+        stream_x_scales: HashMap::new(),
         pending: Vec::new(),
     };
     dev.set_layout(&[DisplayInfo {
@@ -2484,6 +2534,7 @@ fn kde_uinput_path_carries_pointer_and_keyboard_together() {
         long_press_min: LONG_PRESS_MIN,
         back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
         back_button_down: false,
+        stream_x_scales: HashMap::new(),
         pending: Vec::new(),
     };
     dev.set_layout(&[DisplayInfo {
@@ -2643,6 +2694,7 @@ fn kde_virtual_display_and_unmapped_uinput_aim_succeed() {
         long_press_min: LONG_PRESS_MIN,
         back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
         back_button_down: false,
+        stream_x_scales: HashMap::new(),
         pending: Vec::new(),
     };
     assert!(uinput_dev.aim("", 0.5, 0.5));
@@ -2747,6 +2799,7 @@ fn niri_test_device() -> (
         long_press_min: LONG_PRESS_MIN,
         back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
         back_button_down: false,
+        stream_x_scales: HashMap::new(),
         pending: Vec::new(),
     };
     (dev, ops)
@@ -3019,12 +3072,19 @@ fn touch_config_resolution_and_overrides() {
         },
     ];
 
-    // Default: follows PICO_TOUCH_OUTPUT.
+    // Default: enabled on compositor-native backends (niri), falling back to PICO_TOUCH_OUTPUT
+    // or the primary display; on non-native backends only enabled if explicitly requested.
     let def = TouchConfig::default();
-    assert!(!def.should_enable(None));
-    assert!(!def.should_enable(Some("   ")));
-    assert!(def.should_enable(Some("DP-1")));
-    assert_eq!(def.resolve_output(None, &displays), None);
+    assert!(def.should_enable(true, None));
+    assert!(!def.should_enable(false, None));
+    assert!(!def.should_enable(false, Some("   ")));
+    assert!(def.should_enable(false, Some("DP-1")));
+    assert!(!def.is_explicitly_requested(None));
+    assert!(def.is_explicitly_requested(Some("DP-1")));
+    assert_eq!(
+        def.resolve_output(None, &displays).as_deref(),
+        Some("eDP-1")
+    );
     assert_eq!(
         def.resolve_output(Some("dp-1"), &displays).as_deref(),
         Some("DP-1")
@@ -3035,7 +3095,8 @@ fn touch_config_resolution_and_overrides() {
         enabled: Some(true),
         output: None,
     };
-    assert!(cli_on.should_enable(None));
+    assert!(cli_on.should_enable(false, None));
+    assert!(cli_on.is_explicitly_requested(None));
     assert_eq!(
         cli_on.resolve_output(None, &displays).as_deref(),
         Some("eDP-1")
@@ -3050,18 +3111,19 @@ fn touch_config_resolution_and_overrides() {
         enabled: Some(true),
         output: Some("dp-1".to_string()),
     };
-    assert!(cli_out.should_enable(None));
+    assert!(cli_out.should_enable(false, None));
     assert_eq!(
         cli_out.resolve_output(Some("eDP-1"), &displays).as_deref(),
         Some("DP-1")
     );
 
-    // Explicit --no-touch: disables touch even when PICO_TOUCH_OUTPUT is set.
+    // Explicit --no-touch: disables touch even on niri and when PICO_TOUCH_OUTPUT is set.
     let cli_off = TouchConfig {
         enabled: Some(false),
         output: None,
     };
-    assert!(!cli_off.should_enable(Some("DP-1")));
+    assert!(!cli_off.should_enable(true, Some("DP-1")));
+    assert!(!cli_off.is_explicitly_requested(Some("DP-1")));
     assert_eq!(cli_off.resolve_output(Some("DP-1"), &displays), None);
 }
 
@@ -3103,6 +3165,7 @@ fn xr_shell_back_button_tracks_press_release_and_ignores_other_buttons() {
         long_press_min: LONG_PRESS_MIN,
         back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
         back_button_down: false,
+        stream_x_scales: HashMap::new(),
         pending: Vec::new(),
     };
 
@@ -3159,4 +3222,84 @@ fn xr_shell_back_button_tracks_press_release_and_ignores_other_buttons() {
         active: true,
     });
     assert!(!dev.back_button_down);
+}
+
+#[test]
+fn padded_stream_x_unpads_pointer_and_touch_coordinates() {
+    let (mut dev, ops) = niri_test_device();
+    dev.set_display_stream_x_scale("1", 1200, 16);
+
+    // Center of 1200px desktop inside 1216px padded stream (600 / 1216) -> 0.5 on DP-1.
+    let center_x = 600.0 / 1216.0;
+    dev.handle_motion(&MotionEvent {
+        timestamp_ms: 1,
+        action_event: 0,
+        normalized_x: center_x,
+        normalized_y: 0.5,
+        display_id: "1".into(),
+        ..Default::default()
+    });
+    let expected_center = point_with_bounds(&dev.rects, dev.bounds, "DP-1", 0.5, 0.5).unwrap();
+    assert_eq!(
+        ops.lock().unwrap().as_slice(),
+        &[PointerOp::Absolute(
+            expected_center.0,
+            expected_center.1,
+            expected_center.2,
+            expected_center.3,
+        )]
+    );
+
+    // Right edge of 1200px desktop (1200 / 1216) and black padding (1.0) both clamp to 1.0.
+    ops.lock().unwrap().clear();
+    let right_edge_x = 1200.0 / 1216.0;
+    for stream_x in [right_edge_x, 1.0] {
+        dev.handle_multi_motion(&MultiMotionEvent {
+            display_id: "1".into(),
+            action_masked: 2,
+            action_index: 0,
+            pointers: vec![crate::proto::ps_rpc::pico_connect::MultiMotionPointer {
+                pointer_id: 0,
+                x_norm: stream_x,
+                y_norm: 0.25,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    }
+    let expected_edge = point_with_bounds(&dev.rects, dev.bounds, "DP-1", 1.0, 0.25).unwrap();
+    let expected_op = PointerOp::Absolute(
+        expected_edge.0,
+        expected_edge.1,
+        expected_edge.2,
+        expected_edge.3,
+    );
+    assert_eq!(ops.lock().unwrap().as_slice(), &[expected_op.clone(), expected_op]);
+
+    // MultipleTouchEvent hover updates last_aim using unpadded coordinates.
+    dev.handle_touch(&MultipleTouchEvent {
+        display_id: "1".into(),
+        events: vec![crate::proto::ps_rpc::pico_connect::TouchEvent {
+            event_type: TouchEventType::KTouchEventTypeHover as i32,
+            pos_x: center_x,
+            pos_y: 0.4,
+            ..Default::default()
+        }],
+    });
+    let (_, aim_x, aim_y) = dev.last_aim.clone().unwrap();
+    assert!((aim_x - 0.5).abs() < 1e-5);
+    assert!((aim_y - 0.4).abs() < 1e-5);
+
+    // Native touch panel_position receives unpadded x before rotation.
+    let unpadded = dev.unpad_x("1", center_x);
+    let (px, py) = panel_position("90", unpadded, 0.4).unwrap();
+    assert!((px - 0.4).abs() < 1e-5);
+    assert!((py - 0.5).abs() < 1e-5);
+
+    // Out-of-range sentinel (e.g. -1.0) is preserved rather than clamped to 0.0.
+    assert_eq!(dev.unpad_x("1", -1.0), -1.0);
+
+    // Clearing the scale restores 1:1 mapping.
+    dev.clear_display_stream_x_scale("1");
+    assert_eq!(dev.unpad_x("1", center_x), center_x);
 }

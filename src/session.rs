@@ -206,8 +206,9 @@ pub struct ServerConfig {
     pub primary_display: Option<String>,
     /// Maximum number of virtual displays allowed (default 3).
     pub max_virtual_displays: usize,
-    /// Native single-contact touch input on niri instead of mouse clicks/drags (`None` = follow
-    /// `PICO_TOUCH_OUTPUT`, `Some(true)` = enable, `Some(false)` = disable).
+    /// Native single-contact touch input on niri instead of mouse clicks/drags (`None` = enable by
+    /// default on compositor-native backends like niri, `Some(true)` = force enable,
+    /// `Some(false)` = disable).
     pub touch_enabled: Option<bool>,
     /// Target niri output name for native touch input (e.g. `eDP-1`, `DP-1`). When `None` and
     /// touch is enabled, falls back to `PICO_TOUCH_OUTPUT` or the primary display.
@@ -4488,6 +4489,11 @@ impl PeerSession {
 
         // Spawn video & audio pipelines after SetStreamingSessionParamRequest succeeds
         for pv in pending_videos {
+            self.input.set_display_stream_x_scale(
+                &pv.display_id,
+                pv.enc_cfg.width,
+                pv.pad_right,
+            );
             self.video_tx_channels
                 .insert(pv.stream_id, (Arc::clone(&pv.tx_ch), pv.kf_tx));
             let (d_stop_tx, d_stop_rx) = watch::channel(false);
@@ -4777,6 +4783,8 @@ impl PeerSession {
             crate::i18n::tr("updating active desktop stream in-place (preserving stream_id)", "正在原地更新活动桌面流（保留 stream_id）")
         );
         let enc_cfg = self.desktop_encoder_config(width, height, fps, bitrate);
+        self.input
+            .set_display_stream_x_scale(display_id, width, pad_right);
         spawn_desktop_video_streamer(
             display_id.to_string(),
             self.physical_display_name(display_id),
@@ -5598,6 +5606,7 @@ impl PeerSession {
         match display_ids {
             Some(ids) => {
                 for id in ids {
+                    self.input.clear_display_stream_x_scale(id);
                     if let Some(vs) = self.desktop_video_streams.remove(id) {
                         self.video_tx_channels.remove(&vs.stream_id);
                     }
@@ -5611,6 +5620,7 @@ impl PeerSession {
                 }
             }
             None => {
+                self.input.clear_all_display_stream_x_scales();
                 for (_, vs) in self.desktop_video_streams.drain() {
                     self.video_tx_channels.remove(&vs.stream_id);
                 }
@@ -5633,6 +5643,7 @@ impl PeerSession {
 
     fn stop_desktop_streaming(&mut self) {
         self.input.reset_joystick_scroll();
+        self.input.clear_all_display_stream_x_scales();
         if let Some(ch) = self.desktop_event_channel.take() {
             self.channel_roles.remove(&ch);
         }
