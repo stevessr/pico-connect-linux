@@ -12,7 +12,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
-use tracing::info;
+use tracing::{info, warn};
 
 use super::steamvr_bridge::pico_data_dir;
 
@@ -356,7 +356,90 @@ fn register_driver_in_openvrpaths(driver_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What `refresh_installed_driver` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriverRefresh {
+    /// `PICO_NO_DRIVER_AUTO_UPDATE=1`.
+    Disabled,
+    /// The driver was never installed (installing stays an explicit step).
+    NotInstalled,
+    /// No built driver to install from.
+    NoBuild,
+    UpToDate,
+    /// The installed driver was replaced; a running SteamVR keeps the old one until restarted.
+    Updated {
+        steamvr_running: bool,
+    },
+}
+
+/// Keep an installed `driver_pico_linux.so` (and its input profiles) in sync with the one
+/// shipped with this build. The driver and the server exchange a versioned binary packet, so
+/// a stale driver silently drops every tracking packet: the headset then only shows the first
+/// frame. Set `PICO_NO_DRIVER_AUTO_UPDATE=1` to leave the installed driver alone.
+pub fn refresh_installed_driver() -> Result<DriverRefresh> {
+    if std::env::var("PICO_NO_DRIVER_AUTO_UPDATE").is_ok_and(|v| !v.is_empty() && v != "0") {
+        return Ok(DriverRefresh::Disabled);
+    }
+    let driver_dir = installed_driver_dir();
+    let installed = driver_dir.join("bin/linux64/driver_pico_linux.so");
+    if !driver_dir.join("driver.vrdrivermanifest").exists() || !installed.exists() {
+        return Ok(DriverRefresh::NotInstalled);
+    }
+    let Some(built) = find_built_so("driver_pico_linux.so") else {
+        return Ok(DriverRefresh::NoBuild);
+    };
+    if fs::canonicalize(&built).ok() == fs::canonicalize(&installed).ok() {
+        return Ok(DriverRefresh::UpToDate);
+    }
+    ensure_driver_input_profiles()?;
+    let same = match (fs::read(&built), fs::read(&installed)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if same {
+        return Ok(DriverRefresh::UpToDate);
+    }
+    copy_writable_so(&built, &installed)?;
+    let steamvr_running = inspect_steamvr_status().vrserver_running;
+    Ok(DriverRefresh::Updated { steamvr_running })
+}
+
+/// `refresh_installed_driver`, logged loudly when the driver changed. Returns the message
+/// worth showing to the user, if any.
+pub fn refresh_installed_driver_logged() -> Option<String> {
+    let banner = "============================================================";
+    match refresh_installed_driver() {
+        Ok(DriverRefresh::Updated { steamvr_running }) => {
+            let msg = if steamvr_running {
+                "SteamVR driver updated to this build. SteamVR is running the old one: RESTART STEAMVR, \
+                 or VR streaming shows only a frozen first frame"
+            } else {
+                "SteamVR driver updated to this build"
+            };
+            warn!("{banner}");
+            warn!("{msg}");
+            warn!("(set PICO_NO_DRIVER_AUTO_UPDATE=1 to keep the installed driver)");
+            warn!("{banner}");
+            Some(msg.to_string())
+        }
+        Ok(DriverRefresh::Disabled) => {
+            info!("SteamVR driver auto-update disabled (PICO_NO_DRIVER_AUTO_UPDATE)");
+            None
+        }
+        Ok(_) => None,
+        Err(e) => {
+            warn!("{banner}");
+            warn!("could not update the installed SteamVR driver: {e:#}");
+            warn!("{banner}");
+            Some(format!(
+                "could not update the installed SteamVR driver: {e:#}"
+            ))
+        }
+    }
+}
+
 pub fn launch_steamvr() -> Result<()> {
+    let _ = refresh_installed_driver_logged();
     let _ = ensure_driver_input_profiles();
     Command::new("xdg-open")
         .arg("steam://rungameid/250820")

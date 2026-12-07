@@ -338,6 +338,12 @@ pub async fn start_server_runtime(
     if let Err(e) = crate::vr::steamvr_install::write_hand_gestures(&cfg.hand_gestures) {
         warn!("failed to write hand gesture settings for the SteamVR driver: {e}");
     }
+    // Keep an installed driver in sync with this build (a stale one drops every tracking packet).
+    if let Some(msg) = crate::vr::steamvr_install::refresh_installed_driver_logged()
+        && let Ok(mut guard) = status.write()
+    {
+        guard.push_log(msg);
+    }
     // The headset may start SteamVR itself; keep the installed input profiles current.
     if crate::vr::steamvr_install::installed_driver_dir()
         .join("driver.vrdrivermanifest")

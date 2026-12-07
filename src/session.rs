@@ -2792,6 +2792,10 @@ impl PeerSession {
                         .send_switch_notify(event_types::UPDATE_STEAMVR_STATE, &ev)
                         .await;
                 } else {
+                    if let Some(msg) = crate::vr::steamvr_install::refresh_installed_driver_logged()
+                    {
+                        push_runtime_log(&self.status, msg);
+                    }
                     // Launch SteamVR on Linux in the background; when `driver_pico_linux.so`
                     // connects to `vr-bridge.sock`, `SteamVrDriverStateChanged(true)` will push
                     // `UpdateSteamVRStateEvent(Connected)` to the headset automatically.

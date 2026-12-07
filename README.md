@@ -98,6 +98,11 @@ programs.pico-connect-linux = {
 Command line: `pico-connect-linux --install-steamvr` registers the driver, `pico-connect-linux` starts the server, and
 `pico-connect-linux --help` lists all options. DP-VR configuration: [docs/DPVR.md](docs/DPVR.md).
 
+Once installed, the SteamVR driver is updated automatically whenever the server (GUI or command line) starts or
+launches SteamVR, because a driver from another build drops every tracking packet and the headset then shows only a
+frozen first frame. Restart SteamVR when the log says so. Set `PICO_NO_DRIVER_AUTO_UPDATE=1` to keep the installed
+driver.
+
 ## Development & Contributing
 
 ```bash
