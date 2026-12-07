@@ -44,3 +44,4 @@ jobs:
           cargo +stable test --locked --lib desktop::
           cargo +stable test --locked --lib transport::tcp::tests
           cargo +stable test --locked --lib media::encoder::
+          cargo +stable test --locked --lib session::refresh_cap_tests
