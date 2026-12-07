@@ -156,7 +156,7 @@ impl Capture {
             std::env::var("PICO_SCREENCOPY_RENDER_NODE").ok()
                 .map_or_else(|| GbmDevice::open_for_dev(state.main_device), |p| GbmDevice::open_path(&p)).ok()
         } else { None };
-        let interval = Duration::from_micros(1_000_000 / u64::from(fps.clamp(15, 144)));
+        let interval = Duration::from_micros(1_000_000 / u64::from(fps.clamp(1, 144)));
         Ok(Self { conn, queue, state, manager, output, shm, dmabuf, buffer: None, device,
             pending: None, copied: false, previous: false,
             damage: std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0"),

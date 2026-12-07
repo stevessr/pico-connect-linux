@@ -33,12 +33,13 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config protobuf-compiler libprotobuf-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libvulkan-dev libpipewire-0.3-dev
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config protobuf-compiler libprotobuf-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libvulkan-dev libpipewire-0.3-dev glslang-tools spirv-tools
       - name: Update stable Rust
         run: rustup update stable
       - name: Run desktop and TCP regression tests
         env:
           PICO_REQUIRE_NATIVE_DESKTOP: '1'
+          PICO_REQUIRE_OPT_SHADER: '1'
         run: |
           cargo +stable test --locked --lib desktop::
           cargo +stable test --locked --lib transport::tcp::tests

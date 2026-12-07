@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    build_desktop_shader()?;
     build_native_desktop()?;
     let proto_root = PathBuf::from("proto");
     let protos = [
@@ -84,5 +85,33 @@ fn build_native_desktop() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rustc-link-lib=stdc++");
     println!("cargo:rustc-link-lib=dl");
     println!("cargo:rustc-cfg=native_desktop");
+    Ok(())
+}
+
+fn build_desktop_shader() -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+    let source = "src/desktop/shaders/bgra_to_nv12.comp";
+    let baseline = "src/desktop/shaders/bgra_to_nv12.spv";
+    println!("cargo:rerun-if-changed={source}");
+    println!("cargo:rerun-if-changed={baseline}");
+    println!("cargo:rerun-if-env-changed=PICO_REQUIRE_OPT_SHADER");
+    println!("cargo:rerun-if-env-changed=GLSLANG_VALIDATOR");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR missing")?)
+        .join("bgra_to_nv12_opt.spv");
+    let compiler = std::env::var_os("GLSLANG_VALIDATOR").unwrap_or_else(|| "glslangValidator".into());
+    match Command::new(compiler).args(["-V", "--target-env", "vulkan1.2", "-Os", "-o"])
+        .arg(&out).arg(source).status() {
+        Ok(status) if status.success() => {
+            if let Ok(status) = Command::new("spirv-val").args(["--target-env", "vulkan1.2"]).arg(&out).status() {
+                if !status.success() { return Err("optimized desktop shader validation failed".into()); }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            && std::env::var_os("PICO_REQUIRE_OPT_SHADER").is_none() => {
+            std::fs::copy(baseline, &out)?;
+            println!("cargo:warning=glslangValidator unavailable; using baseline desktop shader");
+        }
+        _ => return Err("optimized desktop shader compilation failed".into()),
+    }
     Ok(())
 }

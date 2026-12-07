@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak, atomic::{AtomicUsize, Ordering}};
 use anyhow::{Result, bail};
 
 const BGRA_TO_NV12_SPV: &[u8] = include_bytes!("shaders/bgra_to_nv12.spv");
+const BGRA_TO_NV12_OPT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bgra_to_nv12_opt.spv"));
 
 const VK_SUCCESS: i32 = 0;
 const VK_API_VERSION_1_2: u32 = (1 << 22) | (2 << 12);
@@ -1289,7 +1290,9 @@ impl VulkanNv12Context {
                 bail!("{}", crate::tr_fmt!("vkCreatePipelineLayout failed: {rc}", "vkCreatePipelineLayout 调用失败：{rc}"));
             }
 
-            let spv_words: Vec<u32> = BGRA_TO_NV12_SPV
+            let optimized_shader = std::env::var_os("PICO_DESKTOP_FAST_SHADER").is_none_or(|v| v != "0");
+            let shader_bytes = if optimized_shader { BGRA_TO_NV12_OPT_SPV } else { BGRA_TO_NV12_SPV };
+            let spv_words: Vec<u32> = shader_bytes
                 .chunks_exact(4)
                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();

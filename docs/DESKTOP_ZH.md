@@ -88,3 +88,5 @@
 ### GPU 自适应与局部 Damage 转换
 
 默认开启独立于网络 ABR 的 GPU 自适应帧率：仅按实际转换+编码耗时采样，持续超过帧预算的 82% 时降档，恢复余量后逐步升回协商帧率（最多 144 FPS，通常最低 30 FPS，不超过原目标）。不会仅因为静态桌面或网络等待而降低 GPU 帧率。原生 Wayland 未旋转、未反转、1:1 DMA-BUF 支持局部 NV12 转换，合并 Damage 区域并按 32×16 工作组及色度边界扩展，使用 vkCmdDispatchBase 复用已编译 Shader；首帧、未知/大区域、旋转、缩放、SHM 及周期刷新仍全帧转换。`PICO_DESKTOP_GPU_ADAPTIVE=0` 禁用 GPU 调速；`PICO_DESKTOP_PARTIAL_DAMAGE=0` 禁用局部转换；`PICO_DESKTOP_NVENC_PRESET=p2` 或 `p1` 可优先降低编码成本（默认 P3 保持画质）。常规 ABR 与五秒性能统计已降为 DEBUG，使用 `RUST_LOG=pico_connect_linux::desktop::native_desktop=debug` 查看。局部转换不等于局部传输或 ROI 编码。
+
+新增像素精确 Shader 快速路径（含竖屏、镜像、Y 翻转）：原始尺寸匹配时用整数坐标 `texelFetch`，不需要归一化 UV 与双线性插值；真正缩放时保留原采样。Arch/CachyOS 安装 `glslang` 与 `spirv-tools` 后重新构建；CI/Release/Nix 已补编译依赖。未安装 glslangValidator 时使用内置原始 SPIR-V；`PICO_DESKTOP_FAST_SHADER=0` 可在运行时切回原始 Shader 进行 A/B 对照。PTX 并不直接加速 NVENC 硬件编码；当前优先避免 Intel/NVIDIA 跨 GPU 的额外导入与复制，尚未启用手写 CUDA PTX 转换路径。
