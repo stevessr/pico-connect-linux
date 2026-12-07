@@ -49,6 +49,7 @@ struct Worker {
 }
 impl Worker {
     fn run(&mut self) -> Result<()> {
+        let output = match &self.source { Source::Wayland(name) => name.clone(), Source::PipeWire(pw) => format!("pipewire:{}", pw.node_id) };
         let ctx = VulkanNv12Context::shared_nvidia()?;
         let (mut vk, fd) = VulkanNv12Stream::new(ctx.clone(), self.cfg.width, self.cfg.height, self.pad)?;
         let codec = match self.cfg.codec { VideoCodecType::KH264 => 1, VideoCodecType::KH265 => 2,
@@ -97,6 +98,11 @@ impl Worker {
         let mut queue_skips = 0u32;
         let mut last_channel_feedback = 0u64;
         let mut converted = 0u64;
+        let mut convert_max_us = 0u128;
+        let mut idrs = 0u64;
+        let mut rejected = 0u64;
+        let mut bytes_sent = 0u64;
+        let mut capture_deferred = 0u64;
         let mut convert_us = 0u128;
         let mut encoded = 0u64;
         let mut encode_us = 0u128;
@@ -105,20 +111,33 @@ impl Worker {
         while !*self.stop.borrow() && self.stop.has_changed().is_ok() {
             let mut frame = PwFrame { pixels: std::ptr::null(), len: 0, width: 0,
                 height: 0, stride: 0, fourcc: 0, modifier: 0, offset: 0, fd: -1, damage: -1 };
-            let (ready, inverted) = match &mut cap {
+            // If the previously converted latest frame is waiting for the sender,
+            // don't spend GPU bandwidth converting yet another frame. A pending
+            // screencopy buffer stays owned by the capture object until consumed.
+            let channel_before = self.channel.load(Ordering::Relaxed);
+            let pending_before = channel_before != 0 && self.sender.desktop_network_feedback(channel_before)
+                .is_some_and(|f| f.pending_frames > 0);
+            let (ready, inverted) = if dirty && pending_before {
+                capture_deferred += 1;
+                std::thread::sleep(Duration::from_millis(1));
+                (false, false)
+            } else { match &mut cap {
                 ActiveCapture::PipeWire(p) => {
                     let rc = unsafe { pico_pw_next(p.0, 10, &mut frame) };
                     if rc < 0 { bail!("{}", crate::i18n::tr("native PipeWire stopped or negotiated unsupported buffer", "原生 PipeWire 已停止或协商出不支持的缓冲区")); }
                     (rc == 1, false)
                 }
                 ActiveCapture::Wayland(w) => (w.next(&mut frame)?, w.inverted()),
-            };
+            } };
             if ready {
                 let shape = (frame.width, frame.height, frame.stride, frame.fourcc, frame.modifier, frame.fd >= 0);
                 if format.is_some_and(|f| f != shape) { bail!("{}", crate::i18n::tr("native capture format changed", "原生采集格式已变更")); }
                 if format.is_none() {
-                    info!(path = if frame.fd >= 0 { "DMA-BUF" } else { "SHM" }, modifier = frame.modifier,
-                        width = frame.width, height = frame.height, "{}", crate::i18n::tr("native desktop input negotiated", "原生桌面采集格式协商完成"));
+                    info!(%output, path = if frame.fd >= 0 { "DMA-BUF" } else { "SHM" }, modifier = frame.modifier,
+                        width = frame.width, height = frame.height, input_stride = frame.stride,
+                        active_width = vk.dst_w, coded_width = vk.padded_w, coded_height = vk.dst_h,
+                        nv12_pitch = vk.y_stride, transform = self.transform, y_invert = inverted,
+                        "{}", crate::i18n::tr("native desktop input negotiated", "原生桌面采集格式协商完成"));
                 }
                 format = Some(shape);
                 let changed = damage.changed(frame.damage);
@@ -151,7 +170,9 @@ impl Worker {
                         let pixels = unsafe { std::slice::from_raw_parts(frame.pixels, frame.len) };
                         vk.convert_shm(pixels, frame.width, frame.height, frame.stride, fmt, self.transform, inverted, swap)?;
                     }
-                    convert_us += convert_start.elapsed().as_micros();
+                    let elapsed = convert_start.elapsed().as_micros();
+                    convert_us += elapsed;
+                    convert_max_us = convert_max_us.max(elapsed);
                     converted += 1;
                     cached = true;
                     dirty = true;
@@ -212,21 +233,26 @@ impl Worker {
             let au = Bytes::copy_from_slice(unsafe { std::slice::from_raw_parts(ptr, len) });
             let keyframe = is_keyframe_au(self.cfg.codec, &au);
             if force_idr && !keyframe { bail!("{}", crate::i18n::tr("NVENC failed forced IDR", "NVENC 未能生成强制 IDR 帧")); }
-            if keyframe { last_idr = Instant::now(); }
+            if keyframe { last_idr = Instant::now(); idrs += 1; }
             last_encode = Instant::now();
             let pkt = package_desktop_au(self.package, self.frame_index, au);
             self.frame_index = self.frame_index.wrapping_add(1);
+            let packet_bytes = pkt.len() as u64;
             let accepted = self.sender.try_send_native_desktop_frame(channel, pkt, keyframe, self.cfg.fps);
             need_idr = !accepted;
             dirty = false;
-            if accepted { sent += 1; }
+            if accepted { sent += 1; bytes_sent += packet_bytes; } else { rejected += 1; }
             if report_at.elapsed() >= Duration::from_secs(5) {
-                info!(channel, sent, skipped, preencode_skipped, kbps = abr.current,
+                info!(%output, channel, sent, skipped, preencode_skipped, capture_deferred, idrs, rejected,
+                    kbps = abr.current, target_kbps = self.cfg.bitrate_kbps,
+                    actual_kbps = (bytes_sent * 8) / report_at.elapsed().as_millis().max(1) as u64,
+                    convert_max_us = convert_max_us as u64,
                     convert_avg_us = (convert_us / u128::from(converted.max(1))) as u64,
                     encode_avg_us = (encode_us / u128::from(encoded.max(1))) as u64,
                     "{}", crate::i18n::tr("native desktop capture/encode statistics (5s interval)", "原生桌面采集与编码统计（5 秒周期）"));
                 report_at = Instant::now();
                 sent = 0; skipped = 0; preencode_skipped = 0; converted = 0; convert_us = 0; encoded = 0; encode_us = 0;
+                convert_max_us = 0; idrs = 0; rejected = 0; bytes_sent = 0; capture_deferred = 0;
             }
         }
         Ok(())

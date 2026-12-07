@@ -5,7 +5,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak, atomic::{AtomicUsize, Ordering}};
 
 use anyhow::{Result, bail};
 
@@ -900,7 +900,8 @@ pub struct VulkanNv12Context {
     fns: VkFns,
     instance: VkInstance,
     device: VkDevice,
-    queue: Mutex<VkQueue>,
+    queues: Vec<Mutex<VkQueue>>,
+    next_queue: AtomicUsize,
     queue_family: u32,
     mem_props: VkPhysicalDeviceMemoryProperties,
     pub device_uuid: [u8; 16],
@@ -1071,12 +1072,15 @@ impl VulkanNv12Context {
             let mut mem_props = VkPhysicalDeviceMemoryProperties::default();
             get_physical_device_memory_properties(phys, &mut mem_props);
 
-            let prio = 1.0f32;
+            // Independent displays can submit on independent queues when the
+            // GPU exposes them; all use the same compute queue family.
+            let queue_count = qfs[queue_family as usize].queue_count.clamp(1, 4);
+            let priorities = [1.0f32; 4];
             let qci = VkDeviceQueueCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
                 queue_family_index: queue_family,
-                queue_count: 1,
-                p_queue_priorities: &prio,
+                queue_count,
+                p_queue_priorities: priorities.as_ptr(),
                 ..Default::default()
             };
             let enumerate_ext: unsafe extern "C" fn(VkPhysicalDevice, *const c_char,
@@ -1197,8 +1201,12 @@ impl VulkanNv12Context {
                 device_wait_idle: dproc!(c"vkDeviceWaitIdle"),
             };
 
-            let mut queue: VkQueue = std::ptr::null_mut();
-            (fns.get_device_queue)(device, queue_family, 0, &mut queue);
+            let mut queues = Vec::with_capacity(queue_count as usize);
+            for index in 0..queue_count {
+                let mut queue: VkQueue = std::ptr::null_mut();
+                (fns.get_device_queue)(device, queue_family, index, &mut queue);
+                queues.push(Mutex::new(queue));
+            }
 
             let sci = VkSamplerCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -1325,12 +1333,13 @@ impl VulkanNv12Context {
                 bail!("{}", crate::tr_fmt!("vkCreateComputePipelines failed: {rc}", "vkCreateComputePipelines 调用失败：{rc}"));
             }
 
-            tracing::debug!(gpu = %dev_name, "{}", crate::i18n::tr("initialized headless Vulkan NV12 compute context", "已初始化无窗口 Vulkan NV12 计算上下文"));
+            tracing::debug!(gpu = %dev_name, queue_count, "{}", crate::i18n::tr("initialized headless Vulkan NV12 compute context", "已初始化无窗口 Vulkan NV12 计算上下文"));
             Ok(Self {
                 fns,
                 instance,
                 device,
-                queue: Mutex::new(queue),
+                queues,
+                next_queue: AtomicUsize::new(0),
                 queue_family,
                 mem_props,
                 device_uuid: id_props.device_uuid,
@@ -1387,6 +1396,7 @@ struct ImportedImage {
 /// Per-stream Vulkan NV12 converter holding an `OPAQUE_FD` VRAM output buffer and imported input image(s).
 pub struct VulkanNv12Stream {
     ctx: Arc<VulkanNv12Context>,
+    queue_index: usize,
     pub dst_w: u32,
     pub dst_h: u32,
     pub padded_w: u32,
@@ -1399,12 +1409,25 @@ pub struct VulkanNv12Stream {
     cmd_pool: VkCommandPool,
     cmd_buf: VkCommandBuffer,
     fence: VkFence,
+    submitted: std::cell::Cell<bool>,
     output_external: std::cell::Cell<bool>,
     slots: Vec<ImportedImage>,
     shm_staging: Option<(VkBuffer, VkDeviceMemory, *mut u8, u64, u32, u32, u32)>,
 }
 
 unsafe impl Send for VulkanNv12Stream {}
+
+// The coded width is a protocol property, while the device pitch is an
+// internal byte stride. Align the latter independently for GPU memory access.
+fn nv12_geometry(width: u32, height: u32, pad: u32) -> Result<(u32, u32, u64)> {
+    let coded = width.checked_add(pad).unwrap_or(0);
+    if width == 0 || height == 0 || coded == 0 || coded > 8192 || height > 8192
+        || !coded.is_multiple_of(2) || !height.is_multiple_of(2) {
+        bail!("{}", crate::i18n::tr("invalid NV12 dimensions", "NV12 尺寸无效"));
+    }
+    let pitch = coded.next_multiple_of(256);
+    Ok((coded, pitch, u64::from(pitch) * u64::from(height) * 3 / 2))
+}
 
 impl VulkanNv12Stream {
     /// Allocate an `OPAQUE_FD` NV12 output buffer in GPU VRAM and return `(stream, opaque_fd)`.
@@ -1414,9 +1437,8 @@ impl VulkanNv12Stream {
         dst_h: u32,
         pad_right: u32,
     ) -> Result<(Self, OwnedFd)> {
-        let padded_w = dst_w + pad_right;
-        let y_stride = (padded_w + 3) & !3;
-        let buf_size = u64::from(y_stride) * u64::from(dst_h) * 3 / 2;
+        let (padded_w, y_stride, buf_size) = nv12_geometry(dst_w, dst_h, pad_right)?;
+        let queue_index = ctx.next_queue.fetch_add(1, Ordering::Relaxed) % ctx.queues.len();
 
         unsafe {
             let ext_buf_ci = VkExternalMemoryBufferCreateInfo {
@@ -1564,6 +1586,7 @@ impl VulkanNv12Stream {
             Ok((
                 Self {
                     ctx,
+                    queue_index,
                     dst_w,
                     dst_h,
                     padded_w,
@@ -1576,6 +1599,7 @@ impl VulkanNv12Stream {
                     cmd_pool,
                     cmd_buf,
                     fence,
+                    submitted: std::cell::Cell::new(false),
                     output_external: std::cell::Cell::new(false),
                     slots: Vec::new(),
                     shm_staging: None,
@@ -1746,10 +1770,11 @@ impl VulkanNv12Stream {
     }
 
     pub fn ensure_shm_slot(&mut self, src_w: u32, src_h: u32, stride: u32, vk_format: u32) -> Result<usize> {
-        if let Some((_, _, _, _, sw, sh, fmt)) = self.shm_staging
+        if let Some((_, _, _, bytes, sw, sh, fmt)) = self.shm_staging
             && sw == src_w
             && sh == src_h
             && fmt == vk_format
+            && bytes == u64::from(stride) * u64::from(src_h)
         {
             return Ok(0);
         }
@@ -1993,7 +2018,10 @@ impl VulkanNv12Stream {
     ) -> Result<()> {
         self.ensure_shm_slot(src_w, src_h, stride, vk_format)?;
         let (buf, _, ptr, staging_bytes, _, _, _) = self.shm_staging.unwrap();
-        let copy_len = pixels.len().min(staging_bytes as usize);
+        if pixels.len() < staging_bytes as usize {
+            bail!("{}", crate::i18n::tr("incomplete SHM frame", "共享内存画面数据不完整"));
+        }
+        let copy_len = staging_bytes as usize;
         unsafe {
             std::ptr::copy_nonoverlapping(pixels.as_ptr(), ptr, copy_len);
         }
@@ -2241,16 +2269,18 @@ impl VulkanNv12Stream {
                 ..Default::default()
             };
             {
-                let q = self.ctx.queue.lock().unwrap();
+                let q = self.ctx.queues[self.queue_index].lock().unwrap();
                 let rc = (self.ctx.fns.queue_submit)(*q, 1, &si, self.fence);
                 if rc != VK_SUCCESS {
                     bail!("{}", crate::tr_fmt!("vkQueueSubmit failed: {rc}", "vkQueueSubmit 调用失败：{rc}"));
                 }
+                self.submitted.set(true);
             }
             let rc = (self.ctx.fns.wait_for_fences)(self.ctx.device, 1, &self.fence, 1, u64::MAX);
             if rc != VK_SUCCESS {
                 bail!("{}", crate::tr_fmt!("vkWaitForFences failed: {rc}", "vkWaitForFences 调用失败：{rc}"));
             }
+            self.submitted.set(false);
             self.output_external.set(true);
             Ok(())
         }
@@ -2258,9 +2288,11 @@ impl VulkanNv12Stream {
 
     pub fn clear_slots(&mut self) {
         unsafe {
-            if !self.slots.is_empty() {
-                let _queue = self.ctx.queue.lock().unwrap();
-                let _ = (self.ctx.fns.device_wait_idle)(self.ctx.device);
+            // All conversions normally wait on their own fence before returning.
+            // A failed wait must not allow an in-flight buffer to be destroyed.
+            if self.submitted.get() {
+                let _ = (self.ctx.fns.wait_for_fences)(self.ctx.device, 1, &self.fence, 1, u64::MAX);
+                self.submitted.set(false);
             }
             for slot in self.slots.drain(..) {
                 (self.ctx.fns.destroy_image_view)(self.ctx.device, slot.view, std::ptr::null());
@@ -2280,8 +2312,6 @@ impl Drop for VulkanNv12Stream {
     fn drop(&mut self) {
         self.clear_slots();
         unsafe {
-            let _queue = self.ctx.queue.lock().unwrap();
-            let _ = (self.ctx.fns.device_wait_idle)(self.ctx.device);
             (self.ctx.fns.destroy_fence)(self.ctx.device, self.fence, std::ptr::null());
             (self.ctx.fns.destroy_command_pool)(self.ctx.device, self.cmd_pool, std::ptr::null());
             (self.ctx.fns.destroy_descriptor_pool)(self.ctx.device, self.desc_pool, std::ptr::null());
@@ -2307,6 +2337,13 @@ pub fn drm_fourcc_to_vk(fourcc: u32) -> Option<(u32, bool)> {
 mod abi_tests {
     use super::*;
     unsafe extern "C" { fn pico_vk_abi_size(id: u32) -> usize; }
+    #[test]
+    fn portrait_nv12_pitch_is_independent_of_coded_width() {
+        assert_eq!(nv12_geometry(1200, 1920, 16).unwrap(), (1216, 1280, 3_686_400));
+        assert_eq!(nv12_geometry(2560, 1600, 0).unwrap(), (2560, 2560, 6_144_000));
+        assert_eq!(nv12_geometry(1200, 1920, 0).unwrap().1, 1280);
+        assert!(nv12_geometry(1200, 1919, 16).is_err());
+    }
     #[test]
     fn native_vulkan_ffi_layout_matches_installed_headers() {
         let sizes = [

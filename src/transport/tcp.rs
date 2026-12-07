@@ -432,13 +432,10 @@ impl QueuedVideoQueue {
     // It can skip unencoded frames when the queue is occupied and repair its own
     // reference chain; transport-wide congestion must not flush its valid frames.
     fn native_desktop_feedback(&self, channel: u8) -> DesktopNetworkFeedback {
-        self.inner.lock().unwrap().channels.entry(channel).or_default().native_desktop = true;
-        self.desktop_feedback(channel)
-    }
-
-    fn desktop_feedback(&self, channel: u8) -> DesktopNetworkFeedback {
-        let g = self.inner.lock().unwrap();
-        let state = g.channels.get(&channel);
+        let mut g = self.inner.lock().unwrap();
+        let state = g.channels.entry(channel).or_default();
+        state.native_desktop = true;
+        let state = Some(&*state);
         DesktopNetworkFeedback {
             rtt_us: self.rtt_us.load(Ordering::Relaxed),
             retrans: self.retrans.load(Ordering::Relaxed),

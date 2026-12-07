@@ -609,10 +609,12 @@ pub fn spawn_desktop_video_streamer(
                 native_transform(&super::backend::primary().output_transform(&name)?)
             }).await.ok().flatten();
             if let Some(transform) = transform {
-                let dma = std::env::var_os("PICO_NATIVE_DMABUF").is_none_or(|v| v != "0");
+                let dma = std::env::var_os("PICO_NATIVE_DMABUF").is_none_or(|v| v != "0")
+                    && !std::env::var("PICO_NATIVE_SHM_OUTPUTS").is_ok_and(|names|
+                        names.split(',').any(|name| name.trim() == output.as_str()));
                 for use_dma in [true, false] {
                     if use_dma && !dma { continue; }
-                    info!(%display_id, %output, use_dma, "{}", crate::i18n::tr("trying portal-free native niri screencopy / Vulkan / NVENC", "正在尝试免门户的原生 niri 屏幕采集 / Vulkan / NVENC"));
+                    info!(%display_id, %output, use_dma, transform, pad_right, width = cfg.width, height = cfg.height, fps = cfg.fps, bitrate_kbps = cfg.bitrate_kbps, "{}", crate::i18n::tr("trying portal-free native niri screencopy / Vulkan / NVENC", "正在尝试免门户的原生 niri 屏幕采集 / Vulkan / NVENC"));
                     frame_index = super::native_desktop::run_source(
                         super::native_desktop::Source::Wayland(output.clone()), cfg.clone(), sender.clone(),
                         video_channel.clone(), package_type, &mut stop_rx, &mut keyframe_rx,
