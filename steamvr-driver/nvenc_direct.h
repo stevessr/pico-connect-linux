@@ -257,19 +257,63 @@ public:
     // Submit both independent eye sessions before waiting for either bitstream.
     // The encoder owns a single shared CUDA context; no worker threads or pixel copies.
     bool EncodeStereo(bool force_idr, std::vector<uint8_t>& left, std::vector<uint8_t>& right,
-                      bool& idr_l, bool& idr_r) {
+                      bool& idr_l, bool& idr_r, unsigned slot=0) {
         left.clear();
         right.clear();
         idr_l = idr_r = false;
-        if (!ready_ || desktop_pitch_ || !PushCtx()) return false;
+        if (!ready_ || desktop_pitch_ || slot>1 || (slot && !stereo_second_ptr_) || !PushCtx()) return false;
         PendingEye l{}, r{};
-        const bool submitted_l = SubmitEye(0, force_idr, l);
-        const bool submitted_r = SubmitEye(1, force_idr, r);
+        const bool submitted_l = SubmitEye(0, force_idr, l, false, slot);
+        const bool submitted_r = SubmitEye(1, force_idr, r, false, slot);
         // Always retire both mappings, even if one eye fails.
         const bool ok_l = FinishEye(0, l, submitted_l, left, idr_l);
         const bool ok_r = FinishEye(1, r, submitted_r, right, idr_r);
         PopCtx();
         return ok_l && ok_r;
+    }
+
+    // A second dedicated Vulkan allocation, registered with the SAME stereo sessions.
+    // No duplicated encoder sessions and no device-to-device pixel copy.
+    bool EnableStereoSecondSlot(int& fd, uint64_t allocation, uint64_t bytes) {
+        if (!ready_ || desktop_pitch_ || !stereo_nv12_pitch_ || stereo_second_ptr_ ||
+            fd<0 || bytes!=uint64_t(stereo_nv12_pitch_)*height_*3u || allocation<bytes || !PushCtx())
+            return false;
+        auto cleanup=[&] {
+            for(auto& eye:eyes_) {
+                if(eye.second_registered) nv_fns_.nvEncUnregisterResource(eye.encoder,eye.second_registered);
+                eye.second_registered=nullptr;
+            }
+            if(stereo_second_ptr_) pfn_cu_mem_free_(stereo_second_ptr_);
+            stereo_second_ptr_=0;
+            if(stereo_second_mem_) pfn_cu_destroy_ext_mem_(stereo_second_mem_);
+            stereo_second_mem_=nullptr;
+            PopCtx();
+            return false;
+        };
+        CUDA_EXTERNAL_MEMORY_HANDLE_DESC hd{};
+        hd.type=CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD;
+        hd.handle.fd=fd; hd.size=allocation; hd.flags=1u;
+        if(pfn_cu_import_ext_mem_(&stereo_second_mem_,&hd)!=CUDA_SUCCESS) {
+            stereo_second_mem_=nullptr; PopCtx(); return false;
+        }
+        fd=-1;
+        CUDA_EXTERNAL_MEMORY_BUFFER_DESC bd{};
+        bd.size=bytes;
+        if(pfn_cu_ext_mem_map_buf_(&stereo_second_ptr_,stereo_second_mem_,&bd)!=CUDA_SUCCESS || !stereo_second_ptr_)
+            return cleanup();
+        for(unsigned eye=0;eye<2;++eye) {
+            NV_ENC_REGISTER_RESOURCE reg{};
+            reg.version=NV_ENC_REGISTER_RESOURCE_VER;
+            reg.resourceType=NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
+            reg.width=width_;reg.height=height_;reg.pitch=stereo_nv12_pitch_;
+            reg.resourceToRegister=reinterpret_cast<void*>(stereo_second_ptr_+eye*(bytes/2));
+            reg.bufferFormat=NV_ENC_BUFFER_FORMAT_NV12;reg.bufferUsage=NV_ENC_INPUT_IMAGE;
+            if(nv_fns_.nvEncRegisterResource(eyes_[eye].encoder,&reg)!=NV_ENC_SUCCESS)
+                return cleanup();
+            eyes_[eye].second_registered=reg.registeredResource;
+        }
+        PopCtx();
+        return true;
     }
 
     // Synchronous single-eye path (also used by the native desktop encoder).
@@ -364,6 +408,8 @@ public:
         for (int eye = 0; eye < 2; ++eye) {
             auto& s = eyes_[eye];
             if (s.encoder) {
+                if (s.second_registered && nv_fns_.nvEncUnregisterResource)
+                    nv_fns_.nvEncUnregisterResource(s.encoder,s.second_registered);
                 if (s.registered && nv_fns_.nvEncUnregisterResource) {
                     nv_fns_.nvEncUnregisterResource(s.encoder, s.registered);
                 }
@@ -376,6 +422,10 @@ public:
             }
             s = {};
         }
+        if(stereo_second_ptr_) pfn_cu_mem_free_(stereo_second_ptr_);
+        stereo_second_ptr_=0;
+        if(stereo_second_mem_) pfn_cu_destroy_ext_mem_(stereo_second_mem_);
+        stereo_second_mem_=nullptr;
         if (dev_ptr_ && pfn_cu_mem_free_) {
             pfn_cu_mem_free_(dev_ptr_);
             dev_ptr_ = 0;
@@ -417,6 +467,7 @@ private:
     struct EyeSession {
         void* encoder = nullptr;
         NV_ENC_REGISTERED_PTR registered = nullptr;
+        NV_ENC_REGISTERED_PTR second_registered = nullptr;
         NV_ENC_OUTPUT_PTR bitstream = nullptr;
         uint32_t frame_idx = 0;
         NV_ENC_CONFIG enc_cfg{};
@@ -428,12 +479,13 @@ private:
     };
 
     // Caller holds the CUDA context until FinishEye retires the mapping.
-    bool SubmitEye(int eye, bool force_idr, PendingEye& pending, bool snapshot=false) {
+    bool SubmitEye(int eye, bool force_idr, PendingEye& pending, bool snapshot=false, unsigned slot=0) {
         auto& s = eyes_[eye];
         if (!s.encoder || !s.registered || !s.bitstream) return false;
         NV_ENC_MAP_INPUT_RESOURCE map_params{};
         map_params.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
-        map_params.registeredResource = snapshot ? snapshot_registered_ : s.registered;
+        map_params.registeredResource = snapshot ? snapshot_registered_ : (slot ? s.second_registered : s.registered);
+        if(!map_params.registeredResource) return false;
         if (nv_fns_.nvEncMapInputResource(s.encoder, &map_params) != NV_ENC_SUCCESS)
             return false;
         pending.mapped = map_params.mappedResource;
@@ -729,6 +781,8 @@ private:
     CUcontext cu_ctx_ = nullptr;
     CUexternalMemory ext_mem_ = nullptr;
     CUdeviceptr dev_ptr_ = 0;
+    CUdeviceptr stereo_second_ptr_=0;
+    CUexternalMemory stereo_second_mem_=nullptr;
     CUdeviceptr snapshot_ptr_=0;
     CUexternalMemory snapshot_ext_mem_=nullptr;
     NV_ENC_REGISTERED_PTR snapshot_registered_=nullptr;

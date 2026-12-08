@@ -25,6 +25,8 @@
 #include "stream_aadt_spv.h"
 #include <stream_aadt_nv12_generated.h>
 #include "stereo_nv12_layout.h"
+#include "single_flight_worker.h"
+#include <array>
 
 #include <algorithm>
 #include <atomic>
@@ -2496,10 +2498,10 @@ private:
                         char msg[384];
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
+                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
                             stat_enc, stat_skip_age, stat_skip_tl, stat_tl_used,
                             static_cast<long long>(avg_tl), static_cast<long long>(avg_aadt),
-                            static_cast<long long>(avg_nvenc), stat_hist_hit, stat_enc, stat_comp,
+                            static_cast<long long>(avg_nvenc), static_cast<long long>(async_wait_us_), stat_hist_hit, stat_enc, stat_comp,
                             stat_enc?stat_layers_min:0u,stat_layers_max,
                             StreamLiveGazeEnabled() ? "live" : "locked",
                             stream_gaze_hold_l_[0], stream_gaze_hold_l_[1],
@@ -2682,6 +2684,10 @@ private:
         const bool try_nvenc = use_fused ||
             (can_aadt && (cur_enc_codec >= 1 && cur_enc_codec <= 3) &&
             EnsureNvencExportLocked(eye_w, eye_h, cur_enc_fps, cur_enc_codec, cur_enc_bitrate_kbps));
+        const bool use_async = use_fused && nvenc_second_buf_ != VK_NULL_HANDLE;
+        if (!use_async) { DrainAsyncNvencLocked(); async_wait_us_=0; }
+        const unsigned encode_slot = use_async ? next_nvenc_slot_ : 0u;
+        const VkBuffer fused_buffer = encode_slot ? nvenc_second_buf_ : nvenc_export_buf_;
         const uint32_t res_w = try_nvenc ? eye_w : total_w;
         const uint32_t res_h = try_nvenc ? (eye_h * 2u) : eye_h;
 
@@ -2848,17 +2854,17 @@ private:
         uint32_t out_shm_format = 1u; // RGBA8
         if (use_fused) {
             // Acquire shared storage after the preceding synchronous NVENC encode.
-            if (fused_external_owned_) {
+            if (fused_external_owned_[encode_slot]) {
                 VkBufferMemoryBarrier acquire{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
                 acquire.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
                 acquire.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
                 acquire.dstQueueFamilyIndex = queue_family_;
-                acquire.buffer = nvenc_export_buf_;
+                acquire.buffer = fused_buffer;
                 acquire.size = VK_WHOLE_SIZE;
                 pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &acquire, 0, nullptr);
             }
-            VkDescriptorBufferInfo storage{nvenc_export_buf_, 0, VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo storage{fused_buffer, 0, VK_WHOLE_SIZE};
             VkDescriptorImageInfo images[2][kFusedNv12Layers]{};
             VkWriteDescriptorSet writes[4]{};
             for (uint32_t eye = 0; eye < 2; ++eye) {
@@ -2916,7 +2922,7 @@ private:
             release.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
             release.srcQueueFamilyIndex = queue_family_;
             release.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-            release.buffer = nvenc_export_buf_;
+            release.buffer = fused_buffer;
             release.size = VK_WHOLE_SIZE;
             pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 1, &release, 0, nullptr);
@@ -3126,7 +3132,7 @@ private:
         auto t_submit = std::chrono::steady_clock::now();
         if (pfn_queue_submit_(queue_, 1, &si, fence_) != VK_SUCCESS) return false;
         fence_in_flight_ = true;
-        if (use_fused) fused_external_owned_ = true;
+        if (use_fused) fused_external_owned_[encode_slot] = true;
 
         if (pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, 200'000'000ULL) != VK_SUCCESS) {
             // Keep fence_in_flight_ = true so next Present waits UINT64_MAX before resetting!
@@ -3139,54 +3145,36 @@ private:
         auto t_fenced = std::chrono::steady_clock::now();
 
         if (use_nvenc) {
-            if (!EnsureEncodedSockLocked()) return false;
-            const int64_t cap_ns = NowNs();
-            const int64_t vk_aadt_us =
-                std::chrono::duration_cast<std::chrono::microseconds>(t_fenced - t_submit).count();
-            const int64_t enc_start_ms = NowEpochMs();
-            auto t_enc_begin = std::chrono::steady_clock::now();
-            bool need_idr = (cur_idr_seq != last_idr_seq_) || (enc_frame_index_ == 0) || enc_sock_reconnected_;
-            last_idr_seq_ = cur_idr_seq;
-            enc_sock_reconnected_ = false;
-            uint32_t fidx = ++enc_frame_index_;
-            if (fidx == 0) fidx = ++enc_frame_index_;
-
-            bool idr_l = false, idr_r = false;
-            const bool ok = nvenc_.EncodeStereo(need_idr, nal_buf_l_, nal_buf_r_, idr_l, idr_r);
-            // A dropped stereo pair invalidates the remote prediction chain.
-            if (!ok) {
-                enc_sock_reconnected_ = true;
-                if (use_fused) fused_failed_ = true; // next frame returns to ABGR
-            }
-            const int64_t enc_finish_ms = NowEpochMs();
-            auto t_enc_end = std::chrono::steady_clock::now();
-            const int64_t enc_us =
-                std::chrono::duration_cast<std::chrono::microseconds>(t_enc_end - t_enc_begin).count();
-            if (out_aadt_us) *out_aadt_us = vk_aadt_us;
-            if (out_nvenc_us) *out_nvenc_us = enc_us;
-
-            if (ok) {
-                SendEncodedEyeLocked(0, fidx, cur_enc_codec, eye_w, eye_h, idr_l,
-                                     job.pose_rot, job.pose_pos, used_gaze_l,
-                                     job.pose_ts_ns, cap_ns, enc_start_ms, enc_finish_ms,
-                                     nal_buf_l_);
-                SendEncodedEyeLocked(1, fidx, cur_enc_codec, eye_w, eye_h, idr_r,
-                                     job.pose_rot, job.pose_pos, used_gaze_r,
-                                     job.pose_ts_ns, cap_ns, enc_start_ms, enc_finish_ms,
-                                     nal_buf_r_);
-            }
-            if (timing_log_count_ < 5) {
-                ++timing_log_count_;
-                if (auto* log = vr::VRDriverLog()) {
-                    char msg[224];
-                    std::snprintf(msg, sizeof(msg),
-                                  "[pico_linux] Direct NVENC #%u (Worker): vk_aadt=%lldus nvenc_2eye=%lldus L=%zuB R=%zuB idr=%d\n",
-                                  timing_log_count_, static_cast<long long>(vk_aadt_us),
-                                  static_cast<long long>(enc_us), nal_buf_l_.size(), nal_buf_r_.size(),
-                                  (idr_l || idr_r) ? 1 : 0);
-                    log->Log(msg);
+            const int64_t cap_ns=NowNs();
+            const int64_t vk_aadt_us=std::chrono::duration_cast<std::chrono::microseconds>(
+                t_fenced-t_submit).count();
+            if(out_aadt_us) *out_aadt_us=vk_aadt_us;
+            if(use_async) {
+                // Vulkan has finished slot N while NVENC may still own the other slot.
+                // Retire the preceding encode before reusing the session/bitstream.
+                const auto wait_start=std::chrono::steady_clock::now();
+                if(!DrainAsyncNvencLocked()) return false;
+                async_wait_us_=std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now()-wait_start).count();
+                if(out_nvenc_us) *out_nvenc_us=async_last_us_;
+                const std::array<float,2> gl{used_gaze_l[0],used_gaze_l[1]};
+                const std::array<float,2> gr{used_gaze_r[0],used_gaze_r[1]};
+                async_encode_ok_=false;
+                async_encode_us_=0;
+                if(async_nvenc_worker_.Submit([this,job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,gl,gr,
+                                               cap_ns,vk_aadt_us,encode_slot] {
+                    async_encode_ok_=RunEncodedFrame(job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
+                        gl.data(),gr.data(),cap_ns,vk_aadt_us,encode_slot,&async_encode_us_);
+                })) {
+                    async_outstanding_=true;
+                    next_nvenc_slot_=1u-encode_slot;
+                    return true;
                 }
+                // Thread startup failure: synchronous encode of the already rendered slot.
             }
+            const bool ok=RunEncodedFrame(job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
+                used_gaze_l,used_gaze_r,cap_ns,vk_aadt_us,encode_slot,out_nvenc_us);
+            if(!ok && use_fused) fused_failed_=true;
             return ok;
         }
 
@@ -3519,6 +3507,7 @@ private:
         fence_in_flight_ = false;
         dp_out_.Shutdown();
         DestroyNvencExportLocked();
+        async_nvenc_worker_.Stop();
         CloseEncodedSockLocked();
         DestroyAllTimelineSemsLocked();
         DestroyAllTexturesLocked();
@@ -4200,6 +4189,108 @@ private:
         staging_size_ = 0;
     }
 
+    bool RunEncodedFrame(const EncodeJob& job,uint32_t eye_w,uint32_t eye_h,
+                         uint32_t cur_enc_codec,uint32_t cur_idr_seq,
+                         const float used_gaze_l[2],const float used_gaze_r[2],
+                         int64_t cap_ns,int64_t vk_aadt_us,unsigned encode_slot,int64_t* out_nvenc_us) {
+            // Connection unavailability is not an encoder failure.
+            if (!EnsureEncodedSockLocked()) return true;
+            const int64_t enc_start_ms = NowEpochMs();
+            auto t_enc_begin = std::chrono::steady_clock::now();
+            bool need_idr = (cur_idr_seq != last_idr_seq_) || (enc_frame_index_ == 0) || enc_sock_reconnected_;
+            last_idr_seq_ = cur_idr_seq;
+            enc_sock_reconnected_ = false;
+            uint32_t fidx = ++enc_frame_index_;
+            if (fidx == 0) fidx = ++enc_frame_index_;
+
+            bool idr_l = false, idr_r = false;
+            const bool ok = nvenc_.EncodeStereo(need_idr, nal_buf_l_, nal_buf_r_, idr_l, idr_r, encode_slot);
+            // A dropped stereo pair invalidates the remote prediction chain.
+            if (!ok) {
+                enc_sock_reconnected_ = true;
+            }
+            const int64_t enc_finish_ms = NowEpochMs();
+            auto t_enc_end = std::chrono::steady_clock::now();
+            const int64_t enc_us =
+                std::chrono::duration_cast<std::chrono::microseconds>(t_enc_end - t_enc_begin).count();
+            if (out_nvenc_us) *out_nvenc_us = enc_us;
+
+            if (ok) {
+                SendEncodedEyeLocked(0, fidx, cur_enc_codec, eye_w, eye_h, idr_l,
+                                     job.pose_rot, job.pose_pos, used_gaze_l,
+                                     job.pose_ts_ns, cap_ns, enc_start_ms, enc_finish_ms,
+                                     nal_buf_l_);
+                SendEncodedEyeLocked(1, fidx, cur_enc_codec, eye_w, eye_h, idr_r,
+                                     job.pose_rot, job.pose_pos, used_gaze_r,
+                                     job.pose_ts_ns, cap_ns, enc_start_ms, enc_finish_ms,
+                                     nal_buf_r_);
+            }
+            if (timing_log_count_ < 5) {
+                ++timing_log_count_;
+                if (auto* log = vr::VRDriverLog()) {
+                    char msg[224];
+                    std::snprintf(msg, sizeof(msg),
+                                  "[pico_linux] Direct NVENC #%u (Worker): vk_aadt=%lldus nvenc_2eye=%lldus L=%zuB R=%zuB idr=%d\n",
+                                  timing_log_count_, static_cast<long long>(vk_aadt_us),
+                                  static_cast<long long>(enc_us), nal_buf_l_.size(), nal_buf_r_.size(),
+                                  (idr_l || idr_r) ? 1 : 0);
+                    log->Log(msg);
+                }
+            }
+            return ok;
+    }
+
+    bool DrainAsyncNvencLocked() {
+        if(!async_outstanding_) return true;
+        async_nvenc_worker_.Wait();
+        async_outstanding_=false;
+        async_last_us_=async_encode_us_;
+        if(!async_encode_ok_) {
+            fused_failed_=true;
+            enc_sock_reconnected_=true;
+            return false;
+        }
+        return true;
+    }
+
+    bool TryEnableAsyncNvencLocked(uint64_t bytes) {
+        const char* env=std::getenv("PICO_VR_ASYNC_NVENC");
+        if(!env || std::strcmp(env,"1")!=0 || !bytes || bytes>64ULL*1024u*1024u) return false;
+        VkBuffer buf=VK_NULL_HANDLE;
+        VkDeviceMemory mem=VK_NULL_HANDLE;
+        int fd=-1;
+        auto fail=[&] {
+            if(fd>=0) ::close(fd);
+            if(buf) pfn_destroy_buf_(device_,buf,nullptr);
+            if(mem) pfn_free_mem_(device_,mem,nullptr);
+            return false;
+        };
+        VkExternalMemoryBufferCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+        ext.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        info.pNext=&ext;info.size=bytes;info.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        info.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+        if(pfn_create_buf_(device_,&info,nullptr,&buf)!=VK_SUCCESS)return fail();
+        VkMemoryRequirements req{};
+        pfn_get_buf_mem_reqs_(device_,buf,&req);
+        const uint32_t type=FindMemoryType(req.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if(type==UINT32_MAX)return fail();
+        VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+        dedicated.buffer=buf;
+        VkExportMemoryAllocateInfo export_info{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+        export_info.pNext=&dedicated;export_info.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        alloc.pNext=&export_info;alloc.allocationSize=req.size;alloc.memoryTypeIndex=type;
+        if(pfn_alloc_mem_(device_,&alloc,nullptr,&mem)!=VK_SUCCESS ||
+            pfn_bind_buf_mem_(device_,buf,mem,0)!=VK_SUCCESS)return fail();
+        VkMemoryGetFdInfoKHR get{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+        get.memory=mem;get.handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        if(pfn_get_mem_fd_(device_,&get,&fd)!=VK_SUCCESS || fd<0)return fail();
+        if(!nvenc_.EnableStereoSecondSlot(fd,req.size,bytes))return fail();
+        nvenc_second_buf_=buf;nvenc_second_mem_=mem;
+        return true;
+    }
+
     bool EnsureNvencExportLocked(uint32_t eye_w, uint32_t eye_h, uint32_t fps,
                                  uint32_t codec, uint32_t bitrate_kbps, uint32_t nv12_pitch = 0) {
         if (nvenc_disabled_) return false;
@@ -4209,6 +4300,7 @@ private:
             if (nvenc_.BitrateKbps() == bitrate_kbps) {
                 return true;
             }
+            if (!DrainAsyncNvencLocked()) return false;
             if (nvenc_.ReconfigureBitrate(bitrate_kbps)) {
                 return true;
             }
@@ -4295,17 +4387,19 @@ private:
 
         nvenc_export_pitch_ = nv12_pitch;
         enc_frame_index_ = 0;
+        const bool async_enabled=nv12_pitch && TryEnableAsyncNvencLocked(buf_bytes);
         if (auto* log = vr::VRDriverLog()) {
             char msg[224];
             std::snprintf(msg, sizeof(msg),
-                          "[pico_linux] Zero-copy Vulkan->CUDA->NVENC active: 2x %ux%u@%ufps codec=%u bitrate=%ukbps/eye fused_nv12=%d\n",
-                          eye_w, eye_h, fps, codec, bitrate_kbps, nv12_pitch ? 1 : 0);
+                          "[pico_linux] Zero-copy Vulkan->CUDA->NVENC active: 2x %ux%u@%ufps codec=%u bitrate=%ukbps/eye fused_nv12=%d async_nvenc=%d\n",
+                          eye_w, eye_h, fps, codec, bitrate_kbps, nv12_pitch ? 1 : 0, async_enabled ? 1 : 0);
             log->Log(msg);
         }
         return true;
     }
 
     void DestroyNvencExportLocked() {
+        DrainAsyncNvencLocked();
         nvenc_.Shutdown();
         if (device_) {
             if (nvenc_export_buf_ && pfn_destroy_buf_)
@@ -4313,10 +4407,14 @@ private:
             if (nvenc_export_mem_ && pfn_free_mem_)
                 pfn_free_mem_(device_, nvenc_export_mem_, nullptr);
         }
+        if(device_ && nvenc_second_buf_) pfn_destroy_buf_(device_,nvenc_second_buf_,nullptr);
+        if(device_ && nvenc_second_mem_) pfn_free_mem_(device_,nvenc_second_mem_,nullptr);
+        nvenc_second_buf_=VK_NULL_HANDLE;nvenc_second_mem_=VK_NULL_HANDLE;
+        next_nvenc_slot_=0;
         nvenc_export_buf_ = VK_NULL_HANDLE;
         nvenc_export_mem_ = VK_NULL_HANDLE;
         nvenc_export_pitch_ = 0;
-        fused_external_owned_ = false;
+        fused_external_owned_[0]=fused_external_owned_[1]=false;
     }
 
     void CloseEncodedSockLocked() {
@@ -4536,7 +4634,13 @@ private:
     std::unordered_map<VkImage, VkImageView> stream_eye_views_;
 
     bool fused_failed_ = false;
-    bool fused_external_owned_ = false;
+    bool fused_external_owned_[2]{};
+    VkBuffer nvenc_second_buf_=VK_NULL_HANDLE;
+    VkDeviceMemory nvenc_second_mem_=VK_NULL_HANDLE;
+    unsigned next_nvenc_slot_=0;
+    pico_nv12::SingleFlightWorker async_nvenc_worker_;
+    bool async_outstanding_=false,async_encode_ok_=false;
+    int64_t async_encode_us_=0,async_last_us_=0,async_wait_us_=0;
     std::chrono::steady_clock::time_point fused_retry_after_{};
     VkDescriptorSetLayout fused_dsl_ = VK_NULL_HANDLE;
     VkDescriptorPool fused_pool_ = VK_NULL_HANDLE;
