@@ -35,6 +35,7 @@
 #include "aadt_axis_table.h"
 #include "sampling_quality.h"
 #include "tile_tuner.h"
+#include "vr_perf_cache.h"
 #include "stereo_nv12_layout.h"
 #include "single_flight_worker.h"
 #include "encoded_socket_write.h"
@@ -2728,12 +2729,20 @@ private:
         const bool tune_frame=autotune_tiles_ && timestamp_pool_ && use_fused && resolved_cnt==1 &&
             aadt_mode<3 && SelectAlternateFusedPipelineLocked(aadt_mode)!=VK_NULL_HANDLE;
         // Compare like-for-like geometry and source formats; reset on session changes.
-        const std::array<uint32_t,12> tune_key{eye_w,eye_h,src_eye_w,src_eye_h,cur_enc_fps,aadt_mode,
+        const std::array<uint32_t,16> tune_key{eye_w,eye_h,src_eye_w,src_eye_h,cur_enc_fps,aadt_mode,
+            uint32_t(aadt_large),uint32_t(use_async),uint32_t(fused_lut_pipe_!=VK_NULL_HANDLE),
+            uint32_t(aadt_mode<3 && fused_mode_pipes_[aadt_mode]!=VK_NULL_HANDLE),
             static_cast<uint32_t>(tl->format),static_cast<uint32_t>(tr->format),
             static_cast<uint32_t>(tl->width),static_cast<uint32_t>(tl->height),
             static_cast<uint32_t>(tr->width),static_cast<uint32_t>(tr->height)};
         if(tune_frame && tune_key!=tile_tune_key_) {
             tile_tuner_.Reset();tile_tune_key_=tune_key;sampling_quality_.Reset();
+            tile_record_key_=pico_nv12::CacheHash(tune_key.data(),sizeof(tune_key));
+            pico_nv12::TuneRecord saved{};
+            if(tile_cache_.Find(tile_record_key_,saved)) {
+                tile_tuner_.Restore(saved.choice,saved.primary,saved.alternate);
+                if(auto* log=vr::VRDriverLog())log->Log("[pico_linux] Tile autotune: restored cached result\n");
+            }
         }
         const bool tuning=tune_frame && !tile_tuner_.Done();
         const bool alt_tile=tune_frame && tile_tuner_.Choice()==1u;
@@ -3280,9 +3289,10 @@ private:
                     gpu_us_sum_+=static_cast<uint64_t>(gpu_us+0.5);
                     if(tuning) {
                         if(tile_tuner_.Observe(gpu_us)) {
+                            tile_cache_.Store({tile_record_key_,tile_tuner_.Median(0),tile_tuner_.Median(1),tile_tuner_.Choice(),0});
                             if(auto* log=vr::VRDriverLog()) {
                                 char msg[224];
-                                std::snprintf(msg,sizeof(msg),"[pico_linux] Tile autotune: primary=%s %.1fus alternate=%s %.1fus selected=%s\\n",
+                                std::snprintf(msg,sizeof(msg),"[pico_linux] Tile autotune: primary=%s %.1fus alternate=%s %.1fus selected=%s\n",
                                     fused_primary_wide_?"64x8":"32x16",tile_tuner_.Median(0),
                                     fused_primary_wide_?"32x16":"64x8",tile_tuner_.Median(1),
                                     (fused_primary_wide_!=(tile_tuner_.Choice()==1u))?"64x8":"32x16");
@@ -3517,6 +3527,7 @@ private:
         VkPhysicalDeviceProperties timing_props{};
         pfn_get_phys_props_(phys_,&timing_props);
         timestamp_period_ns_=timing_props.limits.timestampPeriod;
+        perf_device_props_=timing_props;
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -3679,6 +3690,8 @@ private:
         adaptive_sampling_=adapt && std::strcmp(adapt,"1")==0;
         const char* tune=std::getenv("PICO_VR_AUTOTUNE");
         autotune_tiles_=tune && std::strcmp(tune,"1")==0;
+        const char* cache=std::getenv("PICO_VR_PIPELINE_CACHE");
+        perf_cache_enabled_=!(cache && std::strcmp(cache,"0")==0);
         if(((profile && std::strcmp(profile,"1")==0)||adaptive_sampling_||autotune_tiles_) && timestamp_bits_ &&
            pfn_create_query_pool_ && pfn_destroy_query_pool_ && pfn_reset_query_pool_cmd_ &&
            pfn_write_timestamp_ && pfn_get_query_results_) {
@@ -3710,6 +3723,8 @@ private:
         DestroyStreamAadtLocked();
         DestroyStagingLocked();
         if (device_) {
+            tile_cache_.Save();
+            SavePipelineCacheLocked();
             if(timestamp_pool_ && pfn_destroy_query_pool_)pfn_destroy_query_pool_(device_,timestamp_pool_,nullptr);
             timestamp_pool_=VK_NULL_HANDLE;
             if (fence_ && pfn_destroy_fence_) pfn_destroy_fence_(device_, fence_, nullptr);
@@ -3897,6 +3912,69 @@ private:
         for(auto& slot:fused_desc_cache_)for(auto& entry:slot)entry={};
     }
 
+    void EnsurePipelineCacheLocked() {
+        if(!perf_cache_enabled_ || perf_pipeline_cache_ || !pfn_create_pipeline_cache_ ||
+            !pfn_get_pipeline_cache_ || !pfn_destroy_pipeline_cache_)return;
+        // Vulkan's version-one cache header identifies compatible driver data.
+        const auto& p=perf_device_props_;
+        char name[96];
+        std::snprintf(name,sizeof(name),"/vr-pipeline-%08x-%08x-%08x.bin",p.vendorID,p.deviceID,p.driverVersion);
+        pipeline_cache_path_=GetDataDir()+name;
+        auto bytes=pico_nv12::ReadCache(pipeline_cache_path_,16u*1024u*1024u);
+        if(bytes.size()>=32) {
+            uint32_t v[4]{};std::memcpy(v,bytes.data(),sizeof(v));
+            if(v[0]<32||v[0]>bytes.size()||v[1]!=VK_PIPELINE_CACHE_HEADER_VERSION_ONE||
+               v[2]!=p.vendorID||v[3]!=p.deviceID||
+               std::memcmp(bytes.data()+16,p.pipelineCacheUUID,VK_UUID_SIZE)!=0)bytes.clear();
+        } else bytes.clear();
+        VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        ci.initialDataSize=bytes.size();ci.pInitialData=bytes.empty()?nullptr:bytes.data();
+        if(pfn_create_pipeline_cache_(device_,&ci,nullptr,&perf_pipeline_cache_)!=VK_SUCCESS) {
+            perf_pipeline_cache_=VK_NULL_HANDLE;ci.initialDataSize=0;ci.pInitialData=nullptr;
+            if(pfn_create_pipeline_cache_(device_,&ci,nullptr,&perf_pipeline_cache_)!=VK_SUCCESS)
+                perf_pipeline_cache_=VK_NULL_HANDLE;
+        }
+    }
+
+    void SavePipelineCacheLocked() {
+        if(!perf_pipeline_cache_)return;
+        size_t bytes=0;
+        if(pfn_get_pipeline_cache_(device_,perf_pipeline_cache_,&bytes,nullptr)==VK_SUCCESS &&
+           bytes>0 && bytes<=16u*1024u*1024u) {
+            std::vector<uint8_t> blob(bytes);
+            if(pfn_get_pipeline_cache_(device_,perf_pipeline_cache_,&bytes,blob.data())==VK_SUCCESS)
+                pico_nv12::WriteCache(pipeline_cache_path_,blob.data(),bytes);
+        }
+        pfn_destroy_pipeline_cache_(device_,perf_pipeline_cache_,nullptr);
+        perf_pipeline_cache_=VK_NULL_HANDLE;
+    }
+
+    void LoadTileCacheLocked() {
+        if(!autotune_tiles_)return;
+        const auto& p=perf_device_props_;
+        uint64_t fingerprint=pico_nv12::CacheHash(p.pipelineCacheUUID,VK_UUID_SIZE);
+        if(has_uuid_)fingerprint=pico_nv12::CacheHash(vk_uuid_,16,fingerprint);
+        const uint32_t flags[]{p.vendorID,p.deviceID,p.driverVersion,
+            uint32_t(fused_primary_wide_),uint32_t(fused_half_active_),uint32_t(fused_warp_active_),
+            uint32_t(fused_merge_taps_),uint32_t(fused_anisotropic_),uint32_t(fused_lut_pipe_!=VK_NULL_HANDLE)};
+        fingerprint=pico_nv12::CacheHash(flags,sizeof(flags),fingerprint);
+        // Binary content invalidates prior measurements after shader changes.
+        const auto hash=[&](const void* ptr,size_t bytes){fingerprint=pico_nv12::CacheHash(ptr,bytes,fingerprint);};
+        hash(kStreamAadtNv12Spv,kStreamAadtNv12SpvSize);
+        hash(kStreamAadtNv12WideSpv,kStreamAadtNv12WideSpvSize);
+        hash(kStreamAadtNv12LutSpv,kStreamAadtNv12LutSpvSize);
+        hash(kStreamAadtNv12HalfSpv,kStreamAadtNv12HalfSpvSize);
+        hash(kStreamAadtNv12HalfWideSpv,kStreamAadtNv12HalfWideSpvSize);
+        hash(kStreamAadtNv12WarpSpv,kStreamAadtNv12WarpSpvSize);
+        hash(kStreamAadtNv12WarpWideSpv,kStreamAadtNv12WarpWideSpvSize);
+        hash(kStreamAadtNv12HalfWarpSpv,kStreamAadtNv12HalfWarpSpvSize);
+        hash(kStreamAadtNv12HalfWarpWideSpv,kStreamAadtNv12HalfWarpWideSpvSize);
+        const char* disable=std::getenv("PICO_VR_TUNE_CACHE");
+        if(disable && std::strcmp(disable,"0")==0){tile_cache_.Load("",fingerprint);return;}
+        char name[64];std::snprintf(name,sizeof(name),"/vr-tune-%016llx.bin",static_cast<unsigned long long>(fingerprint));
+        tile_cache_.Load(GetDataDir()+name,fingerprint);
+    }
+
     VkPipeline SelectFusedPipelineLocked(uint32_t layers,uint32_t mode) const {
         if(layers==1 && mode<3 && fused_mode_pipes_[mode])return fused_mode_pipes_[mode];
         return layers==1 && fused_single_pipe_?fused_single_pipe_:fused_pipe_;
@@ -3913,6 +3991,7 @@ private:
         for(auto& p:fused_alt_mode_pipes_) {if(p)pfn_destroy_pipe_(device_,p,nullptr);p=VK_NULL_HANDLE;}
         if(fused_alt_single_pipe_)pfn_destroy_pipe_(device_,fused_alt_single_pipe_,nullptr);
         fused_alt_single_pipe_=VK_NULL_HANDLE;
+        tile_cache_.Save();
         tile_tuner_.Reset();tile_tune_key_={};
         for(auto& p:fused_mode_pipes_) {if(p)pfn_destroy_pipe_(device_,p,nullptr);p=VK_NULL_HANDLE;}
         if(fused_lut_pipe_)pfn_destroy_pipe_(device_,fused_lut_pipe_,nullptr);
@@ -3938,6 +4017,7 @@ private:
         if (fused_failed_ || !has_compute_queue_ || !pfn_create_compute_pipes_ || !pfn_cmd_dispatch_)
             return false;
         auto fail = [&] { DestroyFusedNv12Locked(); fused_failed_ = true; return false; };
+        EnsurePipelineCacheLocked();
         // Tiny GPU-local axis table, one fixed aligned region per eye.
         VkBufferCreateInfo axis_buf{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         axis_buf.size=2u*pico_nv12::kAxisBytes;axis_buf.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
@@ -4015,7 +4095,7 @@ private:
             const Spec data{layers,mode,fused_merge_taps_?1u:0u};
             const VkSpecializationInfo spec{3,entries,sizeof(data),&data};
             pipe.stage.pSpecializationInfo=&spec;
-            const VkResult rc=pfn_create_compute_pipes_(device_,VK_NULL_HANDLE,1,&pipe,nullptr,target);
+            const VkResult rc=pfn_create_compute_pipes_(device_,perf_pipeline_cache_,1,&pipe,nullptr,target);
             if(rc!=VK_SUCCESS && *target){pfn_destroy_pipe_(device_,*target,nullptr);*target=VK_NULL_HANDLE;}
             return rc;
         };
@@ -4066,13 +4146,14 @@ private:
             VkShaderModule ls=VK_NULL_HANDLE;
             if(pfn_create_shader_(device_,&lm,nullptr,&ls)==VK_SUCCESS) {
                 pipe.stage.module=ls;pipe.stage.pSpecializationInfo=nullptr;
-                if(pfn_create_compute_pipes_(device_,VK_NULL_HANDLE,1,&pipe,nullptr,&fused_lut_pipe_)!=VK_SUCCESS) {
+                if(pfn_create_compute_pipes_(device_,perf_pipeline_cache_,1,&pipe,nullptr,&fused_lut_pipe_)!=VK_SUCCESS) {
                     if(fused_lut_pipe_)pfn_destroy_pipe_(device_,fused_lut_pipe_,nullptr);
                     fused_lut_pipe_=VK_NULL_HANDLE;
                 }
                 pfn_destroy_shader_(device_,ls,nullptr);
             }
         }
+        LoadTileCacheLocked();
         return true;
     }
 
@@ -4853,6 +4934,9 @@ private:
 
     void LoadDeviceProcs() {
         LoadDev(pfn_destroy_device_, "vkDestroyDevice");
+        LoadDev(pfn_create_pipeline_cache_,"vkCreatePipelineCache");
+        LoadDev(pfn_destroy_pipeline_cache_,"vkDestroyPipelineCache");
+        LoadDev(pfn_get_pipeline_cache_,"vkGetPipelineCacheData");
         LoadDev(pfn_dev_wait_idle_, "vkDeviceWaitIdle");
         LoadDev(pfn_get_dev_queue_, "vkGetDeviceQueue");
         LoadDev(pfn_create_image_, "vkCreateImage");
@@ -5005,7 +5089,13 @@ private:
     VkPipeline fused_alt_single_pipe_=VK_NULL_HANDLE,fused_alt_mode_pipes_[3]{};
     bool autotune_tiles_=false,fused_primary_wide_=false;
     pico_nv12::TileTuner tile_tuner_;
-    std::array<uint32_t,12> tile_tune_key_{};
+    std::array<uint32_t,16> tile_tune_key_{};
+    uint64_t tile_record_key_=0;
+    pico_nv12::TuneCache tile_cache_;
+    VkPhysicalDeviceProperties perf_device_props_{};
+    VkPipelineCache perf_pipeline_cache_=VK_NULL_HANDLE;
+    bool perf_cache_enabled_=true;
+    std::string pipeline_cache_path_;
     bool fused_merge_taps_=false;
     bool fused_half_supported_=false,fused_warp_supported_=false;
     bool fused_half_active_=false,fused_warp_active_=false;
@@ -5210,6 +5300,9 @@ private:
     PFN_vkCreatePipelineLayout pfn_create_pipe_layout_ = nullptr;
     PFN_vkDestroyPipelineLayout pfn_destroy_pipe_layout_ = nullptr;
     PFN_vkCreateGraphicsPipelines pfn_create_gfx_pipes_ = nullptr;
+    PFN_vkCreatePipelineCache pfn_create_pipeline_cache_=nullptr;
+    PFN_vkDestroyPipelineCache pfn_destroy_pipeline_cache_=nullptr;
+    PFN_vkGetPipelineCacheData pfn_get_pipeline_cache_=nullptr;
     PFN_vkCreateComputePipelines pfn_create_compute_pipes_ = nullptr;
     PFN_vkCmdDispatch pfn_cmd_dispatch_ = nullptr;
     PFN_vkDestroyPipeline pfn_destroy_pipe_ = nullptr;

@@ -17,6 +17,7 @@ public:
         return (block==1 || block==2)?1u:0u;
     }
     unsigned Frames()const{return frame_;}
+    void Restore(unsigned choice,double a,double b){Reset();frame_=kTotal;winner_=choice;med_[0]=a;med_[1]=b;}
     double Median(unsigned i)const{return i<2?med_[i]:0;}
     bool Observe(double us) {
         if(Done()||!std::isfinite(us)||us<=0||us>1e6)return false;

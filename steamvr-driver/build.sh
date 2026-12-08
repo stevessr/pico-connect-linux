@@ -226,4 +226,8 @@ g++ -O2 -std=c++20 -Wall -Wextra -Werror \
   "${SCRIPT_DIR}/tests/tile_tuner_test.cpp" -o "${OUT_DIR}/tile_tuner_test"
 "${OUT_DIR}/tile_tuner_test"
 
+g++ -O2 -std=c++20 -Wall -Wextra -Werror \
+  "${SCRIPT_DIR}/tests/vr_perf_cache_test.cpp" -o "${OUT_DIR}/vr_perf_cache_test"
+"${OUT_DIR}/vr_perf_cache_test"
+
 ls -lh "${OUT_DIR}/driver_pico_linux.so" "${OUT_DIR}/libpico_vulkan_layer.so"
