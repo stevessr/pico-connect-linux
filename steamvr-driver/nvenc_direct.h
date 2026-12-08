@@ -21,6 +21,7 @@
 #include <unistd.h>
 #include <vector>
 #include <string>
+#include <span>
 
 namespace pico_nvenc {
 
@@ -254,22 +255,45 @@ public:
         return true;
     }
 
-    // Submit both independent eye sessions before waiting for either bitstream.
-    // The encoder owns a single shared CUDA context; no worker threads or pixel copies.
-    bool EncodeStereo(bool force_idr, std::vector<uint8_t>& left, std::vector<uint8_t>& right,
-                      bool& idr_l, bool& idr_r, unsigned slot=0) {
-        left.clear();
-        right.clear();
-        idr_l = idr_r = false;
-        if (!ready_ || desktop_pitch_ || slot>1 || (slot && !stereo_second_ptr_) || !PushCtx()) return false;
-        PendingEye l{}, r{};
-        const bool submitted_l = SubmitEye(0, force_idr, l, false, slot);
-        const bool submitted_r = SubmitEye(1, force_idr, r, false, slot);
-        // Always retire both mappings, even if one eye fails.
-        const bool ok_l = FinishEye(0, l, submitted_l, left, idr_l);
-        const bool ok_r = FinishEye(1, r, submitted_r, right, idr_r);
+    struct BitstreamView {
+        std::span<const uint8_t> bytes;
+        bool idr=false;
+    };
+
+    // The callback borrows both host-visible NVENC bitstreams. It must finish
+    // consuming them before returning and must not retain pointers or reenter
+    // the encoder. Both output locks and input mappings are always retired.
+    template<class Consumer>
+    bool WithStereoBitstreams(bool force_idr,unsigned slot,Consumer&& consume) {
+        if(!ready_ || desktop_pitch_ || slot>1 || (slot && !stereo_second_ptr_) || !PushCtx())
+            return false;
+        PendingEye l{},r{};
+        const bool submitted_l=SubmitEye(0,force_idr,l,false,slot);
+        const bool submitted_r=SubmitEye(1,force_idr,r,false,slot);
+        LockedEye left{},right{};
+        const bool ok_l=LockEye(0,submitted_l,left);
+        const bool ok_r=LockEye(1,submitted_r,right);
+        bool ok=ok_l && ok_r;
+        if(ok) {
+            try { consume(left.view,right.view); }
+            catch(...) { ok=false; }
+        }
+        // Even when one eye fails or the consumer throws, retire both.
+        const bool retired_l=RetireEye(0,l,left);
+        const bool retired_r=RetireEye(1,r,right);
         PopCtx();
-        return ok_l && ok_r;
+        return ok && retired_l && retired_r;
+    }
+
+    // Compatibility API for callers requiring an owning byte buffer.
+    bool EncodeStereo(bool force_idr,std::vector<uint8_t>& left,std::vector<uint8_t>& right,
+                      bool& idr_l,bool& idr_r,unsigned slot=0) {
+        left.clear();right.clear();idr_l=idr_r=false;
+        return WithStereoBitstreams(force_idr,slot,[&](BitstreamView l,BitstreamView r) {
+            left.assign(l.bytes.begin(),l.bytes.end());
+            right.assign(r.bytes.begin(),r.bytes.end());
+            idr_l=l.idr;idr_r=r.idr;
+        });
     }
 
     // A second dedicated Vulkan allocation, registered with the SAME stereo sessions.
@@ -506,30 +530,52 @@ private:
         return nv_fns_.nvEncEncodePicture(s.encoder, &pic) == NV_ENC_SUCCESS;
     }
 
-    bool FinishEye(int eye, PendingEye& pending, bool submitted,
-                   std::vector<uint8_t>& out_nal, bool& out_is_idr) {
-        auto& s = eyes_[eye];
-        bool ok = false;
-        if (submitted) {
-            NV_ENC_LOCK_BITSTREAM lock{};
-            lock.version = NV_ENC_LOCK_BITSTREAM_VER;
-            lock.outputBitstream = s.bitstream;
-            if (nv_fns_.nvEncLockBitstream(s.encoder, &lock) == NV_ENC_SUCCESS) {
-                if (lock.bitstreamSizeInBytes > 0 && lock.bitstreamBufferPtr) {
-                    const auto* ptr = static_cast<const uint8_t*>(lock.bitstreamBufferPtr);
-                    out_nal.assign(ptr, ptr + lock.bitstreamSizeInBytes);
-                    out_is_idr = (lock.pictureType == NV_ENC_PIC_TYPE_IDR ||
-                                  lock.pictureType == NV_ENC_PIC_TYPE_I);
-                    ok = true;
-                }
-                nv_fns_.nvEncUnlockBitstream(s.encoder, s.bitstream);
-            }
+    struct LockedEye {
+        BitstreamView view{};
+        bool locked=false;
+    };
+
+    bool LockEye(int eye,bool submitted,LockedEye& out) {
+        if(!submitted)return false;
+        auto& s=eyes_[eye];
+        NV_ENC_LOCK_BITSTREAM lock{};
+        lock.version=NV_ENC_LOCK_BITSTREAM_VER;
+        lock.outputBitstream=s.bitstream;
+        if(nv_fns_.nvEncLockBitstream(s.encoder,&lock)!=NV_ENC_SUCCESS)return false;
+        out.locked=true;
+        if(!lock.bitstreamSizeInBytes || !lock.bitstreamBufferPtr)return false;
+        out.view.bytes={static_cast<const uint8_t*>(lock.bitstreamBufferPtr),lock.bitstreamSizeInBytes};
+        out.view.idr=lock.pictureType==NV_ENC_PIC_TYPE_IDR || lock.pictureType==NV_ENC_PIC_TYPE_I;
+        return true;
+    }
+
+    bool RetireEye(int eye,PendingEye& pending,LockedEye& out) {
+        auto& s=eyes_[eye];
+        bool ok=true;
+        if(out.locked) {
+            ok=nv_fns_.nvEncUnlockBitstream(s.encoder,s.bitstream)==NV_ENC_SUCCESS;
+            out={};
         }
-        if (pending.mapped) {
-            nv_fns_.nvEncUnmapInputResource(s.encoder, pending.mapped);
-            pending.mapped = nullptr;
+        if(pending.mapped) {
+            const bool unmapped=nv_fns_.nvEncUnmapInputResource(s.encoder,pending.mapped)==NV_ENC_SUCCESS;
+            pending.mapped=nullptr;
+            ok=ok && unmapped;
         }
         return ok;
+    }
+
+    bool FinishEye(int eye,PendingEye& pending,bool submitted,
+                   std::vector<uint8_t>& out_nal,bool& out_is_idr) {
+        LockedEye locked{};
+        bool ok=LockEye(eye,submitted,locked);
+        if(ok) {
+            try {
+                out_nal.assign(locked.view.bytes.begin(),locked.view.bytes.end());
+                out_is_idr=locked.view.idr;
+            } catch(...) { ok=false; }
+        }
+        const bool retired=RetireEye(eye,pending,locked);
+        return ok && retired;
     }
 
     bool PushCtx() {

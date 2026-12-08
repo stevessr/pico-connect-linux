@@ -46,6 +46,7 @@
 #include <mutex>
 #include <poll.h>
 #include <string>
+#include <span>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -4308,30 +4309,38 @@ private:
             uint32_t fidx = ++enc_frame_index_;
             if (fidx == 0) fidx = ++enc_frame_index_;
 
-            bool idr_l = false, idr_r = false;
-            const bool ok = nvenc_.EncodeStereo(need_idr, nal_buf_l_, nal_buf_r_, idr_l, idr_r, encode_slot);
-            // A dropped stereo pair invalidates the remote prediction chain.
-            if (!ok) {
-                enc_sock_reconnected_ = true;
-            }
-            const int64_t enc_finish_ms = NowEpochMs();
-            auto t_enc_end = std::chrono::steady_clock::now();
-            const int64_t enc_us =
-                std::chrono::duration_cast<std::chrono::microseconds>(t_enc_end - t_enc_begin).count();
-            if (out_nvenc_us) *out_nvenc_us = enc_us;
-            const auto send_begin=std::chrono::steady_clock::now();
-            bool sent=false;
-            if (ok) {
+            bool sent=false, idr_l=false,idr_r=false;
+            size_t size_l=0,size_r=0;
+            int64_t enc_us=0;
+            // Consume NVENC's host-visible bytes before unlocking; sendmsg
+            // copies directly into the kernel, without an owning NAL vector.
+            const auto send_pair=[&](pico_nvenc::DirectStereoNvenc::BitstreamView l,
+                                     pico_nvenc::DirectStereoNvenc::BitstreamView r) {
+                const int64_t enc_finish_ms=NowEpochMs();
+                const auto send_begin=std::chrono::steady_clock::now();
+                enc_us=std::chrono::duration_cast<std::chrono::microseconds>(send_begin-t_enc_begin).count();
+                size_l=l.bytes.size();size_r=r.bytes.size();idr_l=l.idr;idr_r=r.idr;
                 sent=SendEncodedStereoLocked(fidx,cur_enc_codec,eye_w,eye_h,idr_l,idr_r,
                     job.pose_rot,job.pose_pos,used_gaze_l,used_gaze_r,job.pose_ts_ns,
-                    cap_ns,enc_start_ms,enc_finish_ms,nal_buf_l_,nal_buf_r_);
-            }
-            if(ok) {
-                const auto send_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-send_begin).count();
+                    cap_ns,enc_start_ms,enc_finish_ms,l.bytes,r.bytes);
+                const auto send_us=std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now()-send_begin).count();
                 socket_us_sum_.fetch_add(static_cast<uint64_t>(send_us),std::memory_order_relaxed);
                 ++socket_samples_;
                 if(sent) ++sent_pairs_; else ++socket_skips_;
-            } else ++encode_failures_;
+            };
+            bool ok=false;
+            if(const char* copy=std::getenv("PICO_VR_COPY_BITSTREAM");copy && std::strcmp(copy,"1")==0) {
+                ok=nvenc_.EncodeStereo(need_idr,nal_buf_l_,nal_buf_r_,idr_l,idr_r,encode_slot);
+                if(ok)send_pair({nal_buf_l_,idr_l},{nal_buf_r_,idr_r});
+            } else {
+                ok=nvenc_.WithStereoBitstreams(need_idr,encode_slot,send_pair);
+            }
+            if(!ok) {
+                enc_sock_reconnected_=true;
+                ++encode_failures_;
+            }
+            if(out_nvenc_us) *out_nvenc_us=enc_us;
             if (timing_log_count_ < 5) {
                 ++timing_log_count_;
                 if (auto* log = vr::VRDriverLog()) {
@@ -4339,7 +4348,7 @@ private:
                     std::snprintf(msg, sizeof(msg),
                                   "[pico_linux] Direct NVENC #%u (Worker): vk_aadt=%lldus nvenc_2eye=%lldus L=%zuB R=%zuB idr=%d\n",
                                   timing_log_count_, static_cast<long long>(vk_aadt_us),
-                                  static_cast<long long>(enc_us), nal_buf_l_.size(), nal_buf_r_.size(),
+                                  static_cast<long long>(enc_us), size_l, size_r,
                                   (idr_l || idr_r) ? 1 : 0);
                     log->Log(msg);
                 }
@@ -4563,17 +4572,17 @@ private:
                                  bool idr_l,bool idr_r,const float rot[4],const float pos[3],
                                  const float gaze_l[2],const float gaze_r[2],int64_t pose_ts_ns,
                                  int64_t cap_ts_ns,int64_t enc_start_ms,int64_t enc_finish_ms,
-                                 const std::vector<uint8_t>& left,const std::vector<uint8_t>& right) {
+                                 std::span<const uint8_t> left,std::span<const uint8_t> right) {
         if(left.empty() || right.empty() || enc_sock_fd_<0)return false;
         EncodedEyePacketHeader headers[2]{};
-        const std::vector<uint8_t>* payloads[2]{&left,&right};
+        const std::span<const uint8_t> payloads[2]{left,right};
         const float* gazes[2]{gaze_l,gaze_r};
         const bool idrs[2]{idr_l,idr_r};
         iovec vec[4]{};
         for(uint32_t eye=0;eye<2;++eye){
             auto& hdr=headers[eye];
             hdr.magic=kEncodedMagic;hdr.eye=eye;hdr.frame_index=frame_index;hdr.codec=codec;
-            hdr.width=width;hdr.height=height;hdr.payload_len=static_cast<uint32_t>(payloads[eye]->size());
+            hdr.width=width;hdr.height=height;hdr.payload_len=static_cast<uint32_t>(payloads[eye].size());
             hdr.flags=idrs[eye]?1u:0u;
             for(int i=0;i<4;++i)hdr.orientation[i]=rot[i];
             for(int i=0;i<3;++i)hdr.position[i]=pos[i];
@@ -4581,10 +4590,11 @@ private:
             hdr.pose_ts_ns=pose_ts_ns;hdr.capture_ts_ns=cap_ts_ns;
             hdr.encode_start_ms=enc_start_ms;hdr.encode_finish_ms=enc_finish_ms;
             vec[eye*2]={&hdr,sizeof(hdr)};
-            vec[eye*2+1]={const_cast<uint8_t*>(payloads[eye]->data()),payloads[eye]->size()};
+            vec[eye*2+1]={const_cast<uint8_t*>(payloads[eye].data()),payloads[eye].size()};
         }
         // Same wire byte order, normally one syscall for both eyes.
         // A partial pair is fatal to framing: close and force IDR on reconnect.
+        // Borrowed NVENC locks must not be held across a long blocked send.
         const int budget_ms=nvenc_second_buf_ ? 8 : 100;
         if(!pico_nv12::SendVectors(enc_sock_fd_,vec,4,budget_ms)){
             CloseEncodedSockLocked();
