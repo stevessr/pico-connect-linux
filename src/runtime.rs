@@ -245,6 +245,7 @@ pub struct RuntimeState {
     pub displays: Vec<DisplayInfo>,
     pub displays_revision: u64,
     pub logs: VecDeque<String>,
+    pub motion_tracker_connections: std::collections::BTreeMap<u64, bool>,
     pub stream_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::UpdateStreamingStatisticsEvent)>,
     pub desktop_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent)>,
     pub link_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::DesktopStreamingHmdEvent)>,
@@ -264,6 +265,7 @@ impl Default for RuntimeState {
             displays: Vec::new(),
             displays_revision: 0,
             logs: VecDeque::new(),
+            motion_tracker_connections: Default::default(),
             stream_telemetry: None,
             desktop_telemetry: None,
             link_telemetry: None,
@@ -273,9 +275,15 @@ impl Default for RuntimeState {
 
 impl RuntimeState {
     pub fn clear_telemetry(&mut self) {
+        self.motion_tracker_connections.clear();
         self.stream_telemetry = None;
         self.desktop_telemetry = None;
         self.link_telemetry = None;
+    }
+    pub fn record_tracker_connection(&mut self, id: u64, state: i32) {
+        if !(0..=1).contains(&state) { return; }
+        if self.motion_tracker_connections.len() >= 64 && !self.motion_tracker_connections.contains_key(&id) { return; }
+        self.motion_tracker_connections.insert(id, state == 1);
     }
     pub fn push_log(&mut self, msg: impl Into<String>) {
         let secs = SystemTime::now()
@@ -1017,4 +1025,19 @@ mod tests {
         assert_eq!(decide_connection_action(WirelessOnly, None, Tcp), Accept);
         assert!(should_auto_dial_discovered(WirelessOnly, None));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn tracker_status_and_telemetry_are_session_local() {
+    let mut state = RuntimeState::default();
+    state.record_tracker_connection(17, 1);
+    state.record_tracker_connection(23, 0);
+    state.record_tracker_connection(17, 99);
+    assert_eq!(state.motion_tracker_connections.get(&17), Some(&true));
+    assert_eq!(state.motion_tracker_connections.get(&23), Some(&false));
+    state.clear_telemetry();
+    assert!(state.motion_tracker_connections.is_empty());
+    assert!(state.desktop_telemetry.is_none());
+    assert!(state.stream_telemetry.is_none());
 }

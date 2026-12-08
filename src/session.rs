@@ -4279,6 +4279,11 @@ impl PeerSession {
                     self.record_telemetry(|st| st.link_telemetry = Some((Instant::now(), ev)));
                 }
             }
+            event_types::MOTION_TRACKER_CONNECTION_STATE => {
+                if let Ok(ev) = crate::proto::ps_rpc::MotionTrackerConnectionStateChangedEvent::decode(em.contents.as_slice()) {
+                    self.record_telemetry(|st| st.record_tracker_connection(ev.tracker_id, ev.state));
+                }
+            }
             event_types::UPDATE_STREAMING_STATISTICS => {
                 if let Ok(ev) = UpdateStreamingStatisticsEvent::decode(em.contents.as_slice()) {
                     trace!(ts = ev.timestamp_ms, "UpdateStreamingStatisticsEvent");
@@ -4363,6 +4368,11 @@ impl PeerSession {
         let raw_etype = String::from_utf8_lossy(&em.event_type);
         let etype = raw_etype.rsplit('.').next().unwrap_or(raw_etype.as_ref());
         match etype {
+            event_types::MOTION_TRACKER_CONNECTION_STATE => {
+                if let Ok(ev) = crate::proto::ps_rpc::MotionTrackerConnectionStateChangedEvent::decode(em.contents.as_slice()) {
+                    self.record_telemetry(|st| st.record_tracker_connection(ev.tracker_id, ev.state));
+                }
+            }
             event_types::UPDATE_STREAMING_STATISTICS => {
                 if let Ok(ev) = UpdateStreamingStatisticsEvent::decode(em.contents.as_slice()) {
                     self.record_telemetry(|st| st.stream_telemetry = Some((Instant::now(), ev)));

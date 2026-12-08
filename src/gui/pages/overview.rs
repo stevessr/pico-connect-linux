@@ -168,7 +168,14 @@ pub fn view(s: &Gui, k: &Kit) -> El {
     let mut body = vec![hero];
     body.extend(discovered);
     body.push(tracking);
-    if st.connected_peer.is_some() { body.push(telemetry(s, k)); }
+    if st.connected_peer.is_some() {
+        body.push(telemetry(s, k));
+        if !st.motion_tracker_connections.is_empty() {
+            body.push(group(k, s.t("体感追踪器", "Motion trackers"), None, st.motion_tracker_connections.iter().map(|(id, connected)| {
+                ui::item(k, &format!("Tracker {id}"), muted(k, if *connected { s.t("在线 · 电量未知", "Connected · battery unknown") } else { s.t("离线", "Disconnected") }))
+            }).collect()));
+        }
+    }
     page(k, s.t("概览", "Overview"), None, body)
 }
 
