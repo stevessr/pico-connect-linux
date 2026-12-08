@@ -65,8 +65,101 @@ struct AdaConverter {
     Result (*stream_sync)(void*) = nullptr;
     Result (*download)(void*, DevicePtr, size_t) = nullptr;
 
+    // Graph is an optional, separately measured path: pinned host staging
+    // allows HtoDAsync and the conversion kernel to be captured together.
+    void* pinned = nullptr;
+    void* graph = nullptr;
+    void* graph_exec = nullptr;
+    bool graph_enabled = false;
+    size_t pinned_bytes = 0;
+    struct GraphKey {
+        DevicePtr input, output;
+        uint32_t w, coded, h, sp, dp, rgb, inv;
+        int32_t origin, dx, dy;
+        bool vector;
+        bool operator==(const GraphKey& b) const {
+            return input==b.input && output==b.output && w==b.w && coded==b.coded
+                && h==b.h && sp==b.sp && dp==b.dp && rgb==b.rgb && inv==b.inv
+                && origin==b.origin && dx==b.dx && dy==b.dy && vector==b.vector;
+        }
+    } graph_key{};
+    Result (*host_alloc)(void**, size_t, unsigned) = nullptr;
+    Result (*host_free)(void*) = nullptr;
+    Result (*upload_async)(DevicePtr, const void*, size_t, void*) = nullptr;
+    Result (*begin_capture)(void*, int) = nullptr;
+    Result (*end_capture)(void*, void**) = nullptr;
+    Result (*instantiate)(void**, void*, unsigned long long) = nullptr;
+    Result (*graph_launch)(void*, void*) = nullptr;
+    Result (*graph_destroy)(void*) = nullptr;
+    Result (*exec_destroy)(void*) = nullptr;
+
+    void clear_graph() {
+        if (graph_exec && exec_destroy) exec_destroy(graph_exec);
+        if (graph && graph_destroy) graph_destroy(graph);
+        graph_exec=nullptr; graph=nullptr;
+    }
+    void release_graph() {
+        clear_graph();
+        if (pinned && host_free) host_free(pinned);
+        pinned=nullptr; pinned_bytes=0; graph_enabled=false;
+    }
+
+    void init_graph(void* lib, size_t bytes) {
+        const char* setting=std::getenv("PICO_DESKTOP_CUDA_GRAPH");
+        if (!setting || std::strcmp(setting,"1")!=0) return;
+        // Limit extra pinned system RAM per screen to 128 MiB.
+        if (!bytes || bytes>128u*1024u*1024u) return;
+        host_alloc=reinterpret_cast<decltype(host_alloc)>(::dlsym(lib,"cuMemHostAlloc"));
+        host_free=reinterpret_cast<decltype(host_free)>(::dlsym(lib,"cuMemFreeHost"));
+        upload_async=reinterpret_cast<decltype(upload_async)>(::dlsym(lib,"cuMemcpyHtoDAsync_v2"));
+        begin_capture=reinterpret_cast<decltype(begin_capture)>(::dlsym(lib,"cuStreamBeginCapture_v2"));
+        end_capture=reinterpret_cast<decltype(end_capture)>(::dlsym(lib,"cuStreamEndCapture"));
+        instantiate=reinterpret_cast<decltype(instantiate)>(::dlsym(lib,"cuGraphInstantiateWithFlags"));
+        graph_launch=reinterpret_cast<decltype(graph_launch)>(::dlsym(lib,"cuGraphLaunch"));
+        graph_destroy=reinterpret_cast<decltype(graph_destroy)>(::dlsym(lib,"cuGraphDestroy"));
+        exec_destroy=reinterpret_cast<decltype(exec_destroy)>(::dlsym(lib,"cuGraphExecDestroy"));
+        if (!host_alloc || !host_free || !upload_async || !begin_capture || !end_capture
+            || !instantiate || !graph_launch || !graph_destroy || !exec_destroy) return;
+        if (host_alloc(&pinned,bytes,0)!=0) return;
+        pinned_bytes=bytes;
+        graph_enabled=true;
+    }
+
+    // Build once for stable buffers and geometry, not once per frame.
+    // 0: unsupported graph setup, safe to use direct path; -1: submitted
+    // graph failed, surface state cannot be trusted; 1: completed.
+    int run_graph(const uint8_t* pixels, size_t bytes, const GraphKey& key) {
+        if (!graph_enabled || bytes!=pinned_bytes) return 0;
+        if (!graph_exec || !(graph_key==key)) {
+            clear_graph();
+            if (begin_capture(stream,2)!=0) { release_graph(); return 0; } // RELAXED
+            const Result uploaded=upload_async(key.input,pinned,bytes,stream);
+            auto input=key.input, output=key.output;
+            auto w=key.w,coded=key.coded,h=key.h,sp=key.sp,dp=key.dp,rgb=key.rgb,inv=key.inv;
+            auto origin=key.origin,dx=key.dx,dy=key.dy;
+            void* args[]={&input,&output,&w,&coded,&h,&sp,&dp,&rgb,&inv,&origin,&dx,&dy};
+            const Result launched=uploaded==0 ? launch(key.vector?kernel:affine_kernel,
+                (coded+127)/128,(h+7)/8,1,32,4,1,0,stream,args,nullptr) : uploaded;
+            const Result ended=end_capture(stream,&graph);
+            if (ended!=0) {
+                // EndCapture errors can indicate an invalidated capture;
+                // never submit direct work to a stream of uncertain state.
+                return -1;
+            }
+            if (uploaded!=0 || launched!=0 || !graph || instantiate(&graph_exec,graph,0)!=0) {
+                release_graph(); return 0;
+            }
+            graph_key=key;
+        }
+        std::memcpy(pinned,pixels,bytes);
+        const Result submitted=graph_launch(graph_exec,stream);
+        const Result completed=stream_sync(stream);
+        return submitted==0 && completed==0 ? 1 : -1;
+    }
+
     void release() {
         if (stream && stream_sync) stream_sync(stream);
+        release_graph();
         if (staging && free_mem) free_mem(staging);
         if (module && unload) unload(module);
         if (stream && stream_destroy) stream_destroy(stream);
@@ -108,6 +201,7 @@ struct AdaConverter {
             release();
             return false;
         }
+        init_graph(lib,bytes);
         available = true;
         return true;
     }
@@ -205,9 +299,15 @@ struct AdaConverter {
         if (!available || bytes != capacity) return 0;
         // A runtime failure after launch is fatal to this native worker. Do not
         // reuse a potentially corrupted CUDA/Vulkan shared surface.
+        const bool vector_path=transform==0 && src_pitch%16==0;
+        const GraphKey key{staging,output,active_w,coded_w,h,src_pitch,dst_pitch,is_rgb,invert_y,
+                           map.origin,map.dx,map.dy,vector_path};
+        const int graph_result=run_graph(pixels,bytes,key);
+        if (graph_result<0) return -1;
+        if (graph_result>0) return 2;
         if (upload(staging, pixels, bytes) != 0) return -1;
         return run(staging,output,active_w,coded_w,h,src_pitch,dst_pitch,is_rgb,invert_y,
-                   map,transform==0 && src_pitch%16==0) ? 1 : -1;
+                   map,vector_path) ? 1 : -1;
     }
 };
 } // namespace
@@ -242,7 +342,7 @@ void* pico_nvenc_open(const uint8_t* uuid, int fd, uint64_t allocation, uint64_t
     delete d;
     return nullptr;
 }
-// Returns 1 on success, 0 on unsupported device/geometry/JIT and -1 on
+// Returns 2 for graph, 1 for direct success, 0 on unsupported device/geometry/JIT and -1 on
 // a runtime fault. Caller must already have released Vulkan ownership.
 int pico_nvenc_ada_convert(void* ptr, const uint8_t* pixels, size_t len,
                           uint32_t active_w, uint32_t src_w, uint32_t src_h,
