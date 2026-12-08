@@ -2254,19 +2254,20 @@ impl PeerSession {
                     crate::i18n::tr("pushed display layout + PCHWindowMapEvent", "已推送显示器布局与 PCHWindowMapEvent")
                 );
             }
-            TrackingControlCmd::ResizeVirtualDisplay { session_id, display_id, resolution } => {
+            TrackingControlCmd::ResizeVirtualDisplay { session_id, display_id, resolution, fps } => {
                 if session_id != self.session_id || !self.app_connected { return Ok(()); }
                 if !self.vdisp_mgr.is_virtual_display(&display_id).await { 
                     self.record_telemetry(|st| st.display_resize_result = Some(("Virtual display no longer exists".into(), false)));
                     return Ok(());
                 }
-                let resp = self.handle_set_display_resolution(SetDisplayResolutionRequest {
+                let resp = self.handle_set_display_mode(SetDisplayResolutionRequest {
                     request_id: Uuid::new_v4().to_string(), display_id, resolution: Some(resolution),
-                }).await;
+                }, fps).await;
                 let ok = resp.result.as_ref().is_some_and(|r| r.result_code == 0);
                 let message = if ok {
                     let r = resp.resolution.as_ref().unwrap_or(&resolution);
-                    format!("{}: {}×{}", resp.display_id, r.width, r.height)
+                    let hz = self.displays.iter().find(|d| d.display_id == resp.display_id).map_or(0.0, |d| d.refresh_rate_khz as f32/1000.0);
+                    format!("{}: {}×{} @ {:.1} Hz", resp.display_id, r.width, r.height, hz)
                 } else { resp.result.map(|r| r.description).unwrap_or_else(|| "Resize failed".into()) };
                 self.record_telemetry(|st| st.display_resize_result = Some((message, ok)));
             }
@@ -5235,6 +5236,10 @@ impl PeerSession {
         &mut self,
         req: SetDisplayResolutionRequest,
     ) -> SetDisplayResolutionResponse {
+        self.handle_set_display_mode(req, None).await
+    }
+
+    async fn handle_set_display_mode(&mut self, req: SetDisplayResolutionRequest, requested_fps: Option<u32>) -> SetDisplayResolutionResponse {
         let Some(r) = req.resolution.filter(|r| {
             r.width.is_finite()
                 && r.height.is_finite()
@@ -5262,7 +5267,7 @@ impl PeerSession {
         let is_virtual = self.vdisp_mgr.is_virtual_display(&req.display_id).await;
         let resize_res: anyhow::Result<Option<DisplayInfo>> = if is_virtual {
             self.vdisp_mgr
-                .resize_virtual_display(&req.display_id, target_w, target_h)
+                .resize_virtual_display_mode(&req.display_id, target_w, target_h, requested_fps)
                 .await
                 .map(Some)
         } else if let Some(d) = self.displays.iter().find(|d| d.display_id == req.display_id) {
@@ -5322,6 +5327,8 @@ impl PeerSession {
                 d.current_resolution = Some(applied_res);
                 if let Ok(Some(vinfo)) = &resize_res {
                     d.resolution_list = vinfo.resolution_list.clone();
+                    d.refresh_rate_khz = vinfo.refresh_rate_khz;
+                    d.current_resolution = vinfo.current_resolution;
                 } else if !d.resolution_list.iter().any(|m| {
                     (m.width - applied_res.width).abs() < 1.0
                         && (m.height - applied_res.height).abs() < 1.0
@@ -5366,7 +5373,9 @@ impl PeerSession {
             .and_then(|vs| vs.video_codec_config.as_ref())
             .map(|vcc| (vcc.fps.max(15) as u32, vcc.bitrate_kbps.max(4_000) as u32))
         {
-            self.restart_active_desktop_stream(&req.display_id, target_w, target_h, fps, bitrate);
+            let actual_hz = self.displays.iter().find(|d| d.display_id == req.display_id).map_or(fps, |d| ((d.refresh_rate_khz + 500)/1000).max(15) as u32);
+            let stream_fps = fps.min(actual_hz);
+            self.restart_active_desktop_stream(&req.display_id, target_w, target_h, stream_fps, bitrate);
         }
 
         push_runtime_log(

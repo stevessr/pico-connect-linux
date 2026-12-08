@@ -1136,6 +1136,7 @@ modprobe -r vkms 2>/dev/null || true
     /// Close and destroy an active virtual display (closes KWin's portal session,
     /// disables a niri `Virtual-*` output, or stops the headless `labwc` compositor).
     pub async fn close_virtual_display(&self, display_id: &str) -> bool {
+        let _operation = self.create_lock.lock().await;
         if let Ok(mut t) = self.targets.write() {
             t.remove(display_id);
         }
@@ -1160,14 +1161,18 @@ modprobe -r vkms 2>/dev/null || true
         width: u32,
         height: u32,
     ) -> Result<DisplayInfo> {
-        let width = (width.clamp(320, 4096)) & !1;
-        let height = (height.clamp(240, 4096)) & !1;
+        self.resize_virtual_display_mode(display_id, width, height, None).await
+    }
+
+    /// Change an existing virtual output mode and read the compositor's actual applied mode.
+    pub async fn resize_virtual_display_mode(&self, display_id: &str, width: u32, height: u32, requested_fps: Option<u32>) -> Result<DisplayInfo> {
+        let _operation = self.create_lock.lock().await;
         let (output_name, fps) = {
             let guard = self.inner.lock().await;
             let v = guard
                 .get(display_id)
                 .with_context(|| format!("unknown virtual display: {display_id}"))?;
-            let fps = (v.info.refresh_rate_khz.max(60_000) / 1000) as u32;
+            let fps = requested_fps.unwrap_or((v.info.refresh_rate_khz.max(60_000) / 1000) as u32);
             match &v.backend {
                 Some(ActiveVirtualBackend::NiriDrmVirtual { output_name }) => {
                     (output_name.clone(), fps)
@@ -1180,9 +1185,22 @@ modprobe -r vkms 2>/dev/null || true
             }
         };
 
+        let (width,height,fps) = validate_virtual_mode(width,height,fps)?;
         let out_c = output_name.clone();
-        tokio::task::spawn_blocking(move || {
-            super::niri::set_output_resolution(&out_c, width, height, fps)
+        let actual = tokio::task::spawn_blocking(move || -> Result<DisplayInfo> {
+            super::niri::set_output_resolution(&out_c, width, height, fps)?;
+            // niri custom-mode can fall back to a resolution-only mode. Verify the result.
+            for attempt in 0..5 {
+                if let Ok(layout) = super::niri::Layout::query()
+                    && let Some(d) = layout.displays().into_iter().find(|d| d.display_name == out_c)
+                    && d.current_resolution.as_ref().is_some_and(|r| r.width as u32 == width && r.height as u32 == height)
+                    && (d.refresh_rate_khz - fps as i32 * 1000).abs() <= 1500
+                {
+                    return Ok(d);
+                }
+                if attempt < 4 { std::thread::sleep(std::time::Duration::from_millis(100)); }
+            }
+            anyhow::bail!("niri did not confirm requested {width}x{height}@{fps} mode; rescan for actual mode")
         })
         .await
         .context("niri virtual output resize task panicked")??;
@@ -1198,11 +1216,10 @@ modprobe -r vkms 2>/dev/null || true
         let v = guard
             .get_mut(display_id)
             .with_context(|| format!("virtual display {display_id} closed during resize"))?;
-        v.info.current_resolution = Some(Resolution {
-            width: width as f32,
-            height: height as f32,
-            scale: 1.0,
-        });
+        v.info.current_resolution = actual.current_resolution;
+        v.info.refresh_rate_khz = actual.refresh_rate_khz;
+        v.info.origin_x = actual.origin_x;
+        v.info.origin_y = actual.origin_y;
         v.info.resolution_list =
             super::display::standard_resolutions(width as f32, height as f32);
         info!(id = %display_id, output = %output_name, width, height, "{}", crate::i18n::tr("resized niri virtual display", "已调整 niri 虚拟显示器分辨率"));

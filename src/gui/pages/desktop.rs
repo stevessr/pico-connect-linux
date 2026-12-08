@@ -420,11 +420,21 @@ pub fn display_manager(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             modes.retain(|(id,_)| seen.insert(id.clone()));
             let current = target.current_resolution.as_ref().map(|r| format!("{}×{}", r.width as u32, r.height as u32)).unwrap_or_default();
             let target_id = target.display_id.clone();
+            let refresh_target = target_id.clone();
             disp_rows.push(item(k, s.t("分辨率（选择后应用）", "Resolution (apply on selection)"), select_owned(s,k,layer,"resize-virtual-mode",modes,&current,move |s,id| {
                 if let Some((w,h)) = id.split_once('×') && let (Ok(w),Ok(h)) = (w.parse::<u32>(), h.parse::<u32>()) {
                     s.resize_virtual_display(target_id.clone(),w,h);
                 }
             })));
+            if let Some(r) = target.current_resolution {
+                let (w,h) = (r.width as u32,r.height as u32);
+                let current_hz = ((target.refresh_rate_khz+500)/1000).max(1).to_string();
+                let mut rates: Vec<(String,String)> = [60,72,75,80,90,100,120].into_iter().map(|n|(n.to_string(),format!("{n} Hz"))).collect();
+                if !rates.iter().any(|(id,_)| id == &current_hz) { rates.push((current_hz.clone(), format!("{current_hz} Hz"))); }
+                disp_rows.push(item(k,s.t("已有虚拟屏刷新率", "Existing virtual refresh rate"),select_owned(s,k,layer,"resize-virtual-refresh",rates,&current_hz,move |s,id| {
+                    if let Ok(hz) = id.parse::<u32>() { s.resize_virtual_display_mode(refresh_target.clone(),w,h,Some(hz)); }
+                })));
+            }
         }
     }
     if let Some((msg, ok)) = &s.st.display_resize_result {

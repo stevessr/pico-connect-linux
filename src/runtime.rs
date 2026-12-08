@@ -184,7 +184,7 @@ pub enum TrackingControlCmd {
     UpdateDisplayLayout(Vec<DisplayInfo>),
     /// Observed compositor/manager state, not an instruction to change OS geometry.
     RefreshDisplayList(Vec<DisplayInfo>),
-    ResizeVirtualDisplay { session_id: u64, display_id: String, resolution: crate::proto::ps_rpc::pico_connect::Resolution },
+    ResizeVirtualDisplay { session_id: u64, display_id: String, resolution: crate::proto::ps_rpc::pico_connect::Resolution, fps: Option<u32> },
     /// Toggle whether HMD/GUI layout changes are also applied to Linux desktop (`kscreen-doctor`/`xrandr`)
     SetSyncLayoutToOs(bool),
     /// Desktop touch input mode (presses become touches)
