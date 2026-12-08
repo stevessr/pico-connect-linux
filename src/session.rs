@@ -30,7 +30,7 @@ use crate::desktop::cursor::CursorStyleObserver;
 use crate::desktop::display::{
     apply_os_display_layout, detect_displays, detect_logical_rects, set_pico_hmd_outputs_enabled,
 };
-use crate::desktop::input::{TouchConfig, VirtualInputDevice};
+use crate::desktop::input::{TouchConfig, VirtualInputDevice, is_headset_keyboard, is_input_reset};
 use crate::desktop::pch_portal::PchEdge;
 use crate::desktop::virtual_display::VirtualDisplayManager;
 use crate::media::audio::{
@@ -743,6 +743,10 @@ pub struct PeerSession {
     pch_input_rx: Option<broadcast::Receiver<InputDeviceEvent>>,
     /// True while PC's Wayland InputCapture holds the cursor and requested PCH handover to HMD.
     pch_requested_by_pc: bool,
+    // Do not inject a desktop IME event into an exclusive PCH capture. Replay it only
+    // after the capture backend acknowledges that Linux owns keyboard focus again.
+    pch_keyboard_pending: Vec<InputDeviceEvent>,
+    pch_keyboard_releasing: bool,
     /// Timestamp when the current PCH reverse-control handover started (grace period against initial edge hover).
     pch_activated_at: Option<Instant>,
     /// True once the HMD cursor has exited the PC desktop window (`HOVER_EXIT` or `inDisplayRegion=false`).
@@ -865,6 +869,8 @@ impl PeerSession {
             tracking_cmd_tx: None,
             pch_input_rx: None,
             pch_requested_by_pc: false,
+            pch_keyboard_pending: Vec::new(),
+            pch_keyboard_releasing: false,
             pch_activated_at: None,
             pch_left_pc_window: false,
             stop_rx,
@@ -1699,6 +1705,8 @@ impl PeerSession {
     }
 
     fn release_pch_on_disconnect(&mut self) {
+        self.pch_keyboard_pending.clear();
+        self.pch_keyboard_releasing = false;
         self.input.release_buttons();
         self.input.release_headset_keys();
         if self.pch_requested_by_pc {
@@ -1791,6 +1799,45 @@ impl PeerSession {
         );
         if let Some(tx) = &self.tracking_cmd_tx {
             let _ = tx.send(TrackingControlCmd::ReleasePchCapture { cursor_pos });
+        }
+    }
+
+    fn route_headset_input_device(&mut self, ev: InputDeviceEvent) {
+        if is_input_reset(&ev) {
+            self.pch_keyboard_pending.clear();
+            // On activation all injected keys were released. Do not send an artificial
+            // mouse or keyboard release into an active compositor capture.
+            if !self.pch_requested_by_pc && !self.pch_keyboard_releasing {
+                self.input.handle_input_device(&ev);
+            }
+            return;
+        }
+        if self.pch_requested_by_pc || self.pch_keyboard_releasing {
+            if !is_headset_keyboard(&ev) {
+                return;
+            }
+            if !self.pch_keyboard_releasing {
+                let Some(tx) = &self.tracking_cmd_tx else { return; };
+                if tx.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None }).is_err() {
+                    return;
+                }
+                self.pch_keyboard_releasing = true;
+            }
+            // Bound the queue even if a capture backend fails to acknowledge release.
+            if self.pch_keyboard_pending.len() < 256 {
+                self.pch_keyboard_pending.push(ev);
+            } else {
+                self.pch_keyboard_pending.clear();
+            }
+            return;
+        }
+        self.input.handle_input_device(&ev);
+    }
+
+    fn finish_pch_keyboard_release(&mut self) {
+        self.pch_keyboard_releasing = false;
+        for ev in std::mem::take(&mut self.pch_keyboard_pending) {
+            self.input.handle_input_device(&ev);
         }
     }
 
@@ -1949,6 +1996,7 @@ impl PeerSession {
                     .await?;
                 if !active {
                     self.release_hmd_input_device().await;
+                    self.finish_pch_keyboard_release();
                 }
                 if let Some(st) = &self.status
                     && let Ok(mut guard) = st.write()
@@ -1983,6 +2031,7 @@ impl PeerSession {
                     .await?;
                 if !active {
                     self.release_hmd_input_device().await;
+                    self.finish_pch_keyboard_release();
                 }
                 if let Some(st) = &self.status
                     && let Ok(mut guard) = st.write()
@@ -3420,10 +3469,8 @@ impl PeerSession {
                 }
             }
             event_types::INPUT_DEVICE_EVENT => {
-                if !self.pch_requested_by_pc
-                    && let Ok(ev) = InputDeviceEvent::decode(em.contents.as_slice())
-                {
-                    self.input.handle_input_device(&ev);
+                if let Ok(ev) = InputDeviceEvent::decode(em.contents.as_slice()) {
+                    self.route_headset_input_device(ev);
                 }
             }
             event_types::XR_SHELL_INPUT_BUTTON => {
