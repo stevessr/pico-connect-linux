@@ -69,7 +69,7 @@ jobs:
           set -euo pipefail
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_DRIVER_FILES"
-          bash steamvr-driver/bench-nv12.sh 66 34 4 0
+          PICO_VR_BENCH_EXTENDED=1 bash steamvr-driver/bench-nv12.sh 66 34 4 0
           steamvr-driver/build/nv12_gpu_bench 66 34 4 1
           steamvr-driver/build/nv12_gpu_bench 66 34 4 2
       - name: Validate current OpenVR SDK compatibility

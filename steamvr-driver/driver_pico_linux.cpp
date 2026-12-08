@@ -3296,6 +3296,7 @@ private:
         if(early_timeline_dispatch_ && use_async && timeline &&
             (!async_outstanding_ || async_nvenc_worker_.Ready())) {
             async_failed=!DrainAsyncNvencLocked();
+            async_wait_us_=0;
             if(out_nvenc_us)*out_nvenc_us=async_last_us_;
             if(!async_failed && !IsEncodeJobStale(job)) {
                 const std::array<float,2> gl{used_gaze_l[0],used_gaze_l[1]};

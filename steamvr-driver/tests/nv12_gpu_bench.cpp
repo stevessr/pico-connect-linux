@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -166,9 +167,9 @@ struct Bench {
         VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(Push)};
         VkPipelineLayoutCreateInfo l{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};l.setLayoutCount=1;l.pSetLayouts=&dsl;l.pushConstantRangeCount=1;l.pPushConstantRanges=&range;check(vkCreatePipelineLayout(dev,&l,nullptr,&layout),"pipeline layout");
     }
-    VkPipeline pipeline(const uint32_t* code,size_t size,int mode,bool lut=false){
+    VkPipeline pipeline(const uint32_t* code,size_t size,int mode,bool lut=false,bool merge=false){
         VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};sm.pCode=code;sm.codeSize=size;VkShaderModule module{};check(vkCreateShaderModule(dev,&sm,nullptr,&module),"shader module");
-        uint32_t data[3]{1u,uint32_t(mode),0u};VkSpecializationMapEntry entries[3]{{0,0,4},{1,4,4},{2,8,4}};VkSpecializationInfo spec{3,entries,sizeof(data),data};
+        uint32_t data[3]{1u,uint32_t(mode),uint32_t(merge)};VkSpecializationMapEntry entries[3]{{0,0,4},{1,4,4},{2,8,4}};VkSpecializationInfo spec{3,entries,sizeof(data),data};
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};ci.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;ci.stage.module=module;ci.stage.pName="main";ci.stage.pSpecializationInfo=lut?nullptr:&spec;ci.layout=layout;
         VkPipeline p{};VkResult rc=vkCreateComputePipelines(dev,VK_NULL_HANDLE,1,&ci,nullptr,&p);vkDestroyShaderModule(dev,module,nullptr);if(p)pipes.push_back(p);check(rc,"compute pipeline");return p;
     }
@@ -213,8 +214,8 @@ int main(int argc,char** argv){
         auto host=b.buffer(nv.bytes,VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         auto axis=b.buffer(2*pico_nv12::kAxisBytes,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);b.descriptors(out,axis);
         Push pc{};for(auto& bounds:pc.bounds){bounds[1]=1;bounds[3]=1;}pc.gaze[1]=0.5f;pc.width=w;pc.height=h;pc.pitch=nv.pitch;pc.layers=1;pc.mode=int(mode);pc.large=1;
-        struct V{const char* name;const uint32_t* code;size_t bytes;bool wide,half,warp,lut;};
-        const V variants[]{
+        struct V{const char* name;const uint32_t* code;size_t bytes;bool wide,half,warp,lut;bool cached=false,merge=false,axis=false;uint32_t quality=0;};
+        std::vector<V> variants{
             {"fp32",kStreamAadtNv12Spv,kStreamAadtNv12SpvSize,0,0,0,0},
             {"fp32-wide",kStreamAadtNv12WideSpv,kStreamAadtNv12WideSpvSize,1,0,0,0},
             {"fp32-warp",kStreamAadtNv12WarpSpv,kStreamAadtNv12WarpSpvSize,0,0,1,0},
@@ -225,27 +226,46 @@ int main(int argc,char** argv){
             {"fp16-warp",kStreamAadtNv12HalfWarpSpv,kStreamAadtNv12HalfWarpSpvSize,0,1,1,0},
             {"fp16-warp-wide",kStreamAadtNv12HalfWarpWideSpv,kStreamAadtNv12HalfWarpWideSpvSize,1,1,1,0}
         };
+        if(const char* e=std::getenv("PICO_VR_BENCH_EXTENDED");e&&std::strcmp(e,"1")==0) {
+            variants.push_back({"fp32-lut-cached",kStreamAadtNv12Spv,kStreamAadtNv12SpvSize,0,0,0,1,1});
+            variants.push_back({"fp32-warp-lut-cached",kStreamAadtNv12WarpSpv,kStreamAadtNv12WarpSpvSize,0,0,1,1,1});
+            variants.push_back({"fp32-tap-merge",kStreamAadtNv12Spv,kStreamAadtNv12SpvSize,0,0,0,0,0,1});
+            variants.push_back({"fp32-axis",kStreamAadtNv12Spv,kStreamAadtNv12SpvSize,0,0,0,0,0,0,1});
+            variants.push_back({"fp32-q1",kStreamAadtNv12Spv,kStreamAadtNv12SpvSize,0,0,0,0,0,0,0,1});
+            variants.push_back({"fp32-q2",kStreamAadtNv12Spv,kStreamAadtNv12SpvSize,0,0,0,0,0,0,0,2});
+            variants.push_back({"fp32-axis-merge",kStreamAadtNv12Spv,kStreamAadtNv12SpvSize,0,0,0,0,0,1,1});
+        }
         auto lut=b.pipeline(kStreamAadtNv12LutSpv,kStreamAadtNv12LutSpvSize,int(mode),true);
         std::vector<uint8_t> reference;bool pass=true;
-        std::printf("%ux%u stereo mode=%u samples=%u\nvariant,median_us,p95_us,max_byte_delta,bytes_over_1\n",w,h,mode,count);
+        std::printf("%ux%u stereo mode=%u samples=%u\nvariant,median_us,p95_us,max_byte_delta,bytes_over_1,y_rmse,uv_rmse\n",w,h,mode,count);
         for(const auto& v:variants){
             if((v.half&&!b.half)||(v.warp&&!b.warp))continue;
-            auto p=b.pipeline(v.code,v.bytes,int(mode));pc.lut=v.lut;
-            auto run=[&](bool timing){return b.dispatch(p,v.lut?lut:VK_NULL_HANDLE,pc,v.wide?64:32,v.wide?8:16,nv.eye_words,axis,timing);};
-            for(int i=0;i<4;++i)run(false);
-            std::vector<double> times;for(unsigned i=0;i<count;++i){double t=run(true);if(t<0)throw std::runtime_error("invalid GPU timestamp");times.push_back(t);}
+            auto p=b.pipeline(v.code,v.bytes,int(mode),false,v.merge);pc.lut=v.lut;
+            pc.axis=v.axis;pc.quality=v.quality;
+            auto run=[&](bool timing,bool build_lut){return b.dispatch(p,build_lut?lut:VK_NULL_HANDLE,pc,v.wide?64:32,v.wide?8:16,nv.eye_words,axis,timing);};
+            for(int i=0;i<4;++i)run(false,v.lut&&(!v.cached||i==0));
+            std::vector<double> times;for(unsigned i=0;i<count;++i){double t=run(true,v.lut&&!v.cached);if(t<0)throw std::runtime_error("invalid GPU timestamp");times.push_back(t);}
             std::sort(times.begin(),times.end());
             auto bytes=b.read(out,host);
             if(reference.empty())reference=bytes;
-            unsigned maxdiff=0;uint64_t over=0;
+            unsigned maxdiff=0;uint64_t over=0,y_squared=0,uv_squared=0;
+            unsigned min_y=255,max_y=0;
             for(unsigned eye=0;eye<2;++eye)for(uint32_t row=0;row<h+h/2;++row)for(uint32_t x=0;x<w;++x){
                 auto off=uint64_t(eye)*nv.eye_words*4+uint64_t(row)*nv.pitch+x;
                 unsigned diff=unsigned(std::abs(int(bytes[off])-int(reference[off])));
                 maxdiff=std::max(maxdiff,diff);over+=diff>1;
+                if(row<h){y_squared+=uint64_t(diff)*diff;min_y=std::min(min_y,unsigned(bytes[off]));max_y=std::max(max_y,unsigned(bytes[off]));}
+                else uv_squared+=uint64_t(diff)*diff;
             }
-            std::printf("%s,%.3f,%.3f,%u,%llu\n",v.name,times[count/2],times[(count*95+99)/100-1],maxdiff,static_cast<unsigned long long>(over));
-            // FP16 is intentionally lossy; report differences but only gate equivalent FP32 paths.
-            if(!v.half&&over)pass=false;
+            const double median=(times[(count-1)/2]+times[count/2])*0.5;
+            const double y_rmse=std::sqrt(double(y_squared)/(2.0*w*h));
+            const double uv_rmse=std::sqrt(double(uv_squared)/(double(w)*h));
+            std::printf("%s,%.3f,%.3f,%u,%llu,%.6f,%.6f\n",v.name,median,times[(count*95+99)/100-1],maxdiff,static_cast<unsigned long long>(over),y_rmse,uv_rmse);
+            // Guard against a trivially constant/unwritten reference. Approximate
+            // filters and hardware rounding-sensitive tap merging are reported
+            // separately rather than misrepresented as exact equivalence.
+            if(max_y<=min_y)pass=false;
+            if(!v.half&&!v.axis&&!v.quality&&!v.merge&&over)pass=false;
         }
         return pass?0:2;
     }catch(const std::exception& e){std::fprintf(stderr,"nv12_bench: %s\n",e.what());return 1;}
