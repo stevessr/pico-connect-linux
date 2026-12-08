@@ -128,7 +128,7 @@ struct Args {
     #[arg(long)]
     primary_display: Option<String>,
 
-    /// Video packetization mode
+    /// Video packetization mode (explicit dynamic-extension opts into experimental TLV for --app-version 10.6.7)
     #[arg(long, value_enum, default_value_t = PackageArg::Auto)]
     package: PackageArg,
 
@@ -756,12 +756,13 @@ async fn main() -> anyhow::Result<()> {
         sync_layout_to_os: true,
         package_type: match args.package {
             // Auto: default to kDynamicExtension and let the session downgrade to kDynamic for
-            // headsets on the 10.6.6 protocol (see ServerConfig::headset_package_type).
+            // 10.x headsets unless 10.6.7 DynamicExtension is explicitly selected.
             PackageArg::Auto => PackageType::KDynamicExtension,
             PackageArg::DynamicExtension => PackageType::KDynamicExtension,
             PackageArg::Dynamic => PackageType::KDynamic,
             PackageArg::Raw => PackageType::KRaw,
         },
+        experimental_1067_dynamic_extension: matches!(args.package, PackageArg::DynamicExtension),
         vr_frame_source: match args.vr_source {
             VrSourceArg::Auto => VrFrameSource::Auto,
             VrSourceArg::Steamvr => VrFrameSource::SteamVrOnly,

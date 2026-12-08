@@ -35,7 +35,16 @@ use crate::proto::ps_rpc::package_config::PackageType;
 #[derive(Debug, Clone, Copy)]
 pub struct VideoPacketFormat {
     pub kind: PackageType,
+    /// 10.x media constraints (also true for the experimental SDK 10.6.7 extension path).
     pub legacy_dynamic: bool,
+}
+
+impl VideoPacketFormat {
+    /// The 10.6.7 SDK profile only emits the common layer/timing/codec extensions.
+    /// No unverified gaze, depth or compositing data is sent on that profile.
+    pub fn serialize_extensions(self, frame_index: u32, extensions: &[DynamicExtension], encoded_frame: &[u8]) -> Bytes {
+        serialize_extensions_filtered(frame_index, extensions, encoded_frame, self.legacy_dynamic)
+    }
 }
 
 pub const DYNAMIC_HEADER_SIZE: usize = 60;
@@ -262,10 +271,33 @@ pub fn serialize_dynamic_extension_packet(
     extensions: &[DynamicExtension],
     encoded_frame: &[u8],
 ) -> Bytes {
-    let mut out = BytesMut::with_capacity(5 + extensions.len() * 34 + encoded_frame.len());
+    serialize_extensions_filtered(frame_index, extensions, encoded_frame, false)
+}
+
+fn serialize_extensions_filtered(
+    frame_index: u32,
+    extensions: &[DynamicExtension],
+    encoded_frame: &[u8],
+    sdk_1067: bool,
+) -> Bytes {
+    let selected = extensions.iter().filter(|ext| !sdk_1067 || matches!(ext,
+        DynamicExtension::LayerInfo(_) | DynamicExtension::TimeStatics { .. } | DynamicExtension::CodecInfo { .. }
+    )).take(u8::MAX as usize);
+    // Exact reservation avoids growth when large raw extensions are present.
+    let (count, size) = selected.clone().fold((0usize, 5usize), |(count, size), ext| {
+        let len = match ext {
+            DynamicExtension::LayerInfo(_) => 28,
+            DynamicExtension::TimeStatics { .. } => 24,
+            DynamicExtension::CodecInfo { .. } => 16,
+            DynamicExtension::GazePoint2D { .. } => 8,
+            DynamicExtension::Raw { data, .. } => data.len(),
+        };
+        (count + 1, size + 6 + len)
+    });
+    let mut out = BytesMut::with_capacity(size + encoded_frame.len());
     out.put_u32(frame_index);
-    out.put_u8(extensions.len().min(255) as u8);
-    for ext in extensions.iter().take(255) {
+    out.put_u8(count as u8);
+    for ext in selected {
         ext.write_tlv(&mut out);
     }
     out.put_slice(encoded_frame);
@@ -443,6 +475,38 @@ mod tests {
         assert_eq!(idx, 77);
         assert_eq!(parsed_exts, exts);
         assert_eq!(payload, nal);
+    }
+
+    #[test]
+    fn sdk_1067_extension_golden_header_and_filtering() {
+        let format = VideoPacketFormat { kind: PackageType::KDynamicExtension, legacy_dynamic: true };
+        let exts = [
+            DynamicExtension::LayerInfo(PoseHeader::identity()),
+            DynamicExtension::TimeStatics {
+                pose_generated_timestamp_ns: 1,
+                capture_start_timestamp_ns: 2,
+                present_time_cost_ns: 3,
+            },
+            DynamicExtension::CodecInfo { start_timestamp_ms: 4, finish_timestamp_ms: 5 },
+            DynamicExtension::GazePoint2D { x: 0.5, y: 0.5 },
+            DynamicExtension::Raw { ext_type: 8, data: vec![0; 20] },
+        ];
+        let au = [0, 0, 0, 1, 0x40, 1];
+        let pkt = format.serialize_extensions(0x01020304, &exts, &au);
+        assert_eq!(&pkt[..11], &[1, 2, 3, 4, 3, 0, 1, 0, 0, 0, 28]);
+        assert_eq!(&pkt[23..27], &[0, 0, 128, 63]); // identity quaternion w, LE f32
+        assert_eq!(&pkt[39..45], &[0, 2, 0, 0, 0, 24]);
+        assert_eq!(&pkt[45..53], &1i64.to_be_bytes());
+        assert_eq!(&pkt[69..75], &[0, 3, 0, 0, 0, 16]);
+        assert_eq!(&pkt[91..], &au);
+        let (index, parsed, payload) = parse_dynamic_extension_packet(&pkt).unwrap();
+        assert_eq!(index, 0x01020304);
+        assert_eq!(parsed.as_slice(), &exts[..3]);
+        assert_eq!(payload, &au);
+        for len in 0..91 {
+            assert!(parse_dynamic_extension_packet(&pkt[..len]).is_err());
+        }
+        assert_eq!(serialize_dynamic_extension_packet(1, &exts, &au)[4], 5);
     }
 
     #[test]

@@ -178,6 +178,8 @@ pub struct ServerConfig {
     /// applied to the Linux desktop via `kscreen-doctor` (KDE Wayland) or `xrandr` (X11).
     pub sync_layout_to_os: bool,
     pub package_type: PackageType,
+    /// Explicit opt-in to the descriptor-backed but headset-unverified 10.6.7 TLV format.
+    pub experimental_1067_dynamic_extension: bool,
     pub vr_frame_source: VrFrameSource,
     pub enable_face_tracking: bool,
     pub face_tracking_mode: FaceTrackingMode,
@@ -358,6 +360,7 @@ impl Default for ServerConfig {
             experimental_niri_pch: false,
             sync_layout_to_os: true,
             package_type: PackageType::KDynamicExtension,
+            experimental_1067_dynamic_extension: false,
             vr_frame_source: VrFrameSource::Auto,
             enable_face_tracking: true,
             face_tracking_mode: FaceTrackingMode::HybridFaceAndLips,
@@ -465,14 +468,21 @@ impl ServerConfig {
     /// The 10.6.6 PackageConfig descriptor ends at kDynamic (3); sending kDynamicExtension (4)
     /// leaves its decoder without a depacketizer.
     pub fn headset_package_type(&self, peer_name: Option<&str>) -> PackageType {
+        let profile = self.protocol_profile(peer_name);
         match self.package_type {
             PackageType::KDynamicExtension
-                if !self.protocol_profile(peer_name).modern() =>
+                if !profile.modern()
+                    && !(profile == ProtocolProfile::Sdk1067 && self.experimental_1067_dynamic_extension) =>
             {
                 PackageType::KDynamic
             }
             other => other,
         }
+    }
+
+    fn uses_experimental_1067_extension(&self, peer_name: Option<&str>) -> bool {
+        self.protocol_profile(peer_name) == ProtocolProfile::Sdk1067
+            && self.headset_package_type(peer_name) == PackageType::KDynamicExtension
     }
 
     fn media_package(&self, peer_name: Option<&str>) -> VideoPacketFormat {
@@ -4234,10 +4244,26 @@ impl PeerSession {
                             );
                         }
                     }
+                    let experimental_extension = self.cfg.uses_experimental_1067_extension(
+                        self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
+                    );
+                    if experimental_extension && resp.result.as_ref().is_some_and(|r| r.result_code != 0) {
+                        warn!(result = ?resp.result, "10.6.7 experimental DynamicExtension rejected; no video channels bound");
+                        push_runtime_log(&self.status, "10.6.7 DynamicExtension rejected by headset; stop streaming and select Dynamic (48 B) before retrying".to_owned());
+                        return Ok(());
+                    }
                     if let Some(sp) = resp.session_param {
                         for vs in &sp.video_streams {
+                            if experimental_extension && vs.package_config.as_ref().is_some_and(|pc| pc.packet_type != PackageType::KDynamicExtension as i32) {
+                                warn!(stream_id = ?vs.stream_id, "10.6.7 headset returned a different packet format; refusing to bind this video stream");
+                                push_runtime_log(&self.status, "10.6.7 packet format mismatch; stop streaming and select Dynamic (48 B) before retrying".to_owned());
+                                continue;
+                            }
                             if let Some(cc) = &vs.connection_config {
-                                let remote_ch = cc.channel as u8;
+                                let Ok(remote_ch) = u8::try_from(cc.channel) else {
+                                    warn!(channel = cc.channel, "headset video channel exceeds transport channel range");
+                                    continue;
+                                };
                                 let desc = String::from_utf8_lossy(&vs.description);
                                 let sid = String::from_utf8_lossy(&vs.stream_id);
                                 tracing::debug!(
@@ -6261,6 +6287,31 @@ mod headset_version_tests {
         assert_eq!(cfg.protocol_profile(Some("PICO Space Pro")), ProtocolProfile::Sdk1067);
         assert!(cfg.protocol_profile(Some("PICO Space Pro")).sdk_dynamic_extension());
         assert!(!ProtocolProfile::from_version("10.6.6").sdk_dynamic_extension());
+    }
+
+    #[test]
+    fn sdk_1067_extension_is_explicit_and_never_enabled_for_1066() {
+        let mut cfg = ServerConfig::default();
+        cfg.app_version_name = Some("10.6.7".into());
+        assert_eq!(cfg.headset_package_type(None), PackageType::KDynamic);
+        cfg.experimental_1067_dynamic_extension = true;
+        assert!(cfg.uses_experimental_1067_extension(None));
+        let format = cfg.media_package(None);
+        assert_eq!(format.kind, PackageType::KDynamicExtension);
+        assert!(format.legacy_dynamic); // still applies all 10.x media capability restrictions
+        cfg.package_type = PackageType::KRaw;
+        assert!(!cfg.uses_experimental_1067_extension(None));
+        assert_eq!(cfg.media_package(None).kind, PackageType::KRaw);
+        cfg.package_type = PackageType::KDynamic;
+        assert_eq!(cfg.media_package(None).kind, PackageType::KDynamic);
+        cfg.package_type = PackageType::KDynamicExtension;
+        cfg.app_version_name = Some("10.6.6".into());
+        assert_eq!(cfg.media_package(None).kind, PackageType::KDynamic);
+        cfg.app_version_name = Some("10.6.7.1".into());
+        assert!(cfg.uses_experimental_1067_extension(None));
+        cfg.app_version_name = Some(DEFAULT_APP_VERSION.into());
+        assert!(!cfg.uses_experimental_1067_extension(None));
+        assert_eq!(cfg.media_package(None).kind, PackageType::KDynamicExtension);
     }
 
     #[test]

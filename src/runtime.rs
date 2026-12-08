@@ -435,8 +435,13 @@ impl RuntimeHandle {
     pub fn set_live_config(&self, cfg: &ServerConfig) {
         if let Ok(mut guard) = self.live_cfg.write() {
             let running_version = guard.app_version_name.clone();
+            let running_package = guard.package_type;
+            let running_experimental = guard.experimental_1067_dynamic_extension;
             *guard = cfg.clone();
             guard.app_version_name = running_version;
+            // Packetization is a restart-bound setting, never a live stream mutation.
+            guard.package_type = running_package;
+            guard.experimental_1067_dynamic_extension = running_experimental;
             guard.restrict_protocol_features(None);
         }
     }

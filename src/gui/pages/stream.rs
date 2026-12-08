@@ -38,6 +38,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     let restart = tag(k, s.t("重启服务后生效", "Applies on restart"));
     let live = tag(k, s.t("实时生效", "Live"));
     let modern = s.modern_protocol();
+    let sdk1067 = c.protocol_profile(s.peer_name()) == pico_connect_linux::session::ProtocolProfile::Sdk1067;
 
 
     // ---- Encoding -------------------------------------------------------------------
@@ -92,26 +93,37 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             k,
             layer,
             "packet",
-            if modern { vec![("ext", "DynamicExtension".into()), ("dyn", "Dynamic".into()), ("raw", "Raw Annex-B".into())] } else { vec![("dyn", "Dynamic · 48 B".into()), ("raw", "Raw Annex-B".into())] },
+            if modern {
+                vec![("ext", "DynamicExtension".into()), ("dyn", "Dynamic".into()), ("raw", "Raw Annex-B".into())]
+            } else if sdk1067 {
+                vec![("dyn", "Dynamic · 48 B".into()), ("ext1067", s.t("DynamicExtension · 实验", "DynamicExtension · experimental").into()), ("raw", "Raw Annex-B".into())]
+            } else {
+                vec![("dyn", "Dynamic · 48 B".into()), ("raw", "Raw Annex-B".into())]
+            },
             match c.headset_package_type(s.peer_name()) {
+                PackageType::KDynamicExtension if sdk1067 => "ext1067",
                 PackageType::KDynamicExtension => "ext",
                 PackageType::KDynamic => "dyn",
                 _ => "raw",
             },
             |s, v| {
+                s.cfg.experimental_1067_dynamic_extension = v == "ext1067";
                 s.cfg.package_type = match v {
-                    "ext" => PackageType::KDynamicExtension,
+                    "ext" | "ext1067" => PackageType::KDynamicExtension,
                     "dyn" => PackageType::KDynamic,
                     _ => PackageType::KRaw,
                 }
             },
         ),
     ));
-    if c.protocol_profile(s.peer_name()) == pico_connect_linux::session::ProtocolProfile::Sdk1067 {
-        enc_rows.push(row_pad(muted(k, s.t(
-            "10.6.7 兼容模式：使用 8-bit 和旧版 48 字节 Dynamic 封包；新版扩展封包待头显验证。编码器仍使用本地 GOP 设置。",
-            "10.6.7 compatibility: 8-bit and legacy 48-byte Dynamic framing; extension framing awaits headset verification. The local encoder retains its GOP."
-        ))));
+    if sdk1067 {
+        enc_rows.push(row_pad(muted(k, if c.experimental_1067_dynamic_extension && c.package_type == PackageType::KDynamicExtension {
+            s.t("10.6.7 原生扩展封包实验模式：8-bit、基础 TLV。若头显拒绝或黑屏，停止串流并切回 Dynamic 48 B，再重启服务。",
+                "10.6.7 experimental extension framing: 8-bit, basic TLVs. If rejected or black-screened, stop streaming, select Dynamic 48 B and restart.")
+        } else {
+            s.t("10.6.7 兼容模式：8-bit，默认 Dynamic 48 B。可显式选择实验性 DynamicExtension。",
+                "10.6.7 compatibility: 8-bit, default Dynamic 48 B. Experimental DynamicExtension is available by explicit selection.")
+        })));
     }
     let encoding = group(k, s.t("编码", "Encoding"), Some(restart.clone()), enc_rows);
 
@@ -629,6 +641,7 @@ fn apply_profile(s: &mut Gui) {
     s.cfg.bit_depth_10 = false;
     s.cfg.encoder_backend = EncoderBackend::Auto;
     s.cfg.package_type = PackageType::KDynamicExtension; // Automatically falls back on 10.6.6 / 10.6.7.
+    s.cfg.experimental_1067_dynamic_extension = false;
     s.cfg.vr_width = pico_connect_linux::session::P4U_PER_EYE_RES;
     s.cfg.vr_height = pico_connect_linux::session::P4U_PER_EYE_RES;
     s.cfg.vr_resolution_preset = "p4u".into();

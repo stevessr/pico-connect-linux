@@ -21,7 +21,7 @@ use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tracing::{debug, info, trace, warn};
 
 use crate::media::dynamic_packet::{
-    VideoPacketFormat, DynamicExtension, PicoDynamicHeader, PoseHeader, serialize_dynamic_extension_packet,
+    VideoPacketFormat, DynamicExtension, PicoDynamicHeader, PoseHeader,
 };
 use crate::media::encoder::{VideoEncoderConfig, is_keyframe_au, spawn_raw_frame_encoder};
 use crate::proto::ps_rpc::package_config::PackageType;
@@ -48,6 +48,12 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+// 10.x expects HMD-domain pose timestamps. Do not turn a missing pose into
+// a PC Unix epoch timestamp; the capture clock mapping has not been verified.
+fn sdk_1067_pose_timestamp(ts: i64) -> i64 {
+    if ts > 0 && ts < 1_000_000_000_000_000_000 { ts } else { 0 }
 }
 
 fn now_ns() -> i64 {
@@ -2173,8 +2179,8 @@ pub fn spawn_vr_stereo_streamer(
                                     let exts = [
                                         DynamicExtension::LayerInfo(pose),
                                         DynamicExtension::TimeStatics {
-                                            pose_generated_timestamp_ns: pose_ts,
-                                            capture_start_timestamp_ns: cap_ts,
+                                            pose_generated_timestamp_ns: if package_type.legacy_dynamic { sdk_1067_pose_timestamp(hdr.pose_ts_ns) } else { pose_ts },
+                                            capture_start_timestamp_ns: if package_type.legacy_dynamic { 0 } else { cap_ts },
                                             present_time_cost_ns: 0,
                                         },
                                         DynamicExtension::CodecInfo {
@@ -2186,7 +2192,7 @@ pub fn spawn_vr_stereo_streamer(
                                             y: hdr.gaze[1],
                                         },
                                     ];
-                                    serialize_dynamic_extension_packet(
+                                    package_type.serialize_extensions(
                                         hdr.frame_index,
                                         &exts,
                                         &payload_buf,
@@ -2612,8 +2618,8 @@ fn spawn_eye_encode_and_send(
                             let exts = [
                                 DynamicExtension::LayerInfo(meta.pose),
                                 DynamicExtension::TimeStatics {
-                                    pose_generated_timestamp_ns: meta.pose_ts,
-                                    capture_start_timestamp_ns: meta.capture_ns,
+                                    pose_generated_timestamp_ns: if package_type.legacy_dynamic { sdk_1067_pose_timestamp(meta.pose_ts) } else { meta.pose_ts },
+                                    capture_start_timestamp_ns: if package_type.legacy_dynamic { 0 } else { meta.capture_ns },
                                     present_time_cost_ns: 0,
                                 },
                                 DynamicExtension::CodecInfo {
@@ -2625,7 +2631,7 @@ fn spawn_eye_encode_and_send(
                                     y: meta.gaze[1],
                                 },
                             ];
-                            serialize_dynamic_extension_packet(frame_index, &exts, &au)
+                            package_type.serialize_extensions(frame_index, &exts, &au)
                         }
                         PackageType::KRaw => au,
                         _ => {

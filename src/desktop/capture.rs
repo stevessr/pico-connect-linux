@@ -28,7 +28,6 @@ use tracing::{debug, info, warn};
 use crate::desktop::virtual_display::{PipeWireCrop, PipeWireSource, VirtualDisplayManager};
 use crate::media::dynamic_packet::{
     DynamicExtension, PicoDynamicHeader, PoseHeader, VideoPacketFormat,
-    serialize_dynamic_extension_packet,
 };
 use crate::media::encoder::{
     CaptureSource, EncoderBackend, VideoEncoderConfig, VideoFrameSplitter,
@@ -92,10 +91,11 @@ pub fn strip_leading_aud(codec: VideoCodecType, au: Bytes) -> Bytes {
 }
 
 pub(super) fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u32, au: Bytes) -> Bytes {
-    let t_ms = now_ms();
-    let t_ns = now_ns();
     match package_type.kind {
         PackageType::KDynamicExtension => {
+            // No tracked pose or capture/encode timestamp is available here for a
+            // desktop AU. On 10.6.7 don't substitute a PC epoch for HMD time.
+            let (t_ns, t_ms) = if package_type.legacy_dynamic { (0, 0) } else { (now_ns(), now_ms()) };
             let exts = [
                 DynamicExtension::TimeStatics {
                     pose_generated_timestamp_ns: t_ns,
@@ -107,7 +107,7 @@ pub(super) fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u
                     finish_timestamp_ms: t_ms,
                 },
             ];
-            serialize_dynamic_extension_packet(frame_index, &exts, &au)
+            package_type.serialize_extensions(frame_index, &exts, &au)
         }
         PackageType::KRaw => au,
         _ => {
@@ -118,7 +118,7 @@ pub(super) fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u
                 if package_type.legacy_dynamic {
                     (0, 1, 1)
                 } else {
-                    (t_ns, 0, 0)
+                    (now_ns(), 0, 0)
                 };
             let hdr = PicoDynamicHeader {
                 frame_index,
@@ -2556,6 +2556,22 @@ mod direct_screencopy_tests {
             VideoCodecType::KH265,
             false,
         ));
+    }
+
+    #[test]
+    fn desktop_sdk_1067_extension_uses_common_tlvs_and_preserves_access_unit() {
+        use crate::media::dynamic_packet::parse_dynamic_extension_packet;
+        let au = Bytes::from_static(&[0, 0, 0, 1, 0x40, 1]);
+        let packet = package_desktop_au(VideoPacketFormat {
+            kind: PackageType::KDynamicExtension, legacy_dynamic: true,
+        }, 19, au.clone());
+        let (index, exts, payload) = parse_dynamic_extension_packet(&packet).unwrap();
+        assert_eq!(index, 19);
+        assert_eq!(exts, vec![
+            DynamicExtension::TimeStatics { pose_generated_timestamp_ns: 0, capture_start_timestamp_ns: 0, present_time_cost_ns: 0 },
+            DynamicExtension::CodecInfo { start_timestamp_ms: 0, finish_timestamp_ms: 0 },
+        ]);
+        assert_eq!(payload, au.as_ref());
     }
 
     #[test]
