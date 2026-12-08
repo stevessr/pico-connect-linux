@@ -1961,24 +1961,12 @@ private:
 
     // Import (once) SteamVR's OPAQUE_FD timeline semaphore for GPU- or CPU-side waits.
     VkSemaphore ImportTimelineLocked(uint64_t sem_handle) {
-        if (!has_timeline_sem_ || !device_ || !pfn_create_sem_ || !pfn_import_sem_fd_) return VK_NULL_HANDLE;
-        auto it = timeline_sems_.find(sem_handle);
-        if (it != timeline_sems_.end()) return it->second;
-        if (!pfn_wait_sems_) return VK_NULL_HANDLE;
-        // Reuse the import path below via a zero-timeout wait on value 0 (always reached).
-        WaitTimelineLocked(sem_handle, 0, 0);
-        it = timeline_sems_.find(sem_handle);
-        return (it != timeline_sems_.end()) ? it->second : VK_NULL_HANDLE;
-    }
-
-    TimelineWaitResult WaitTimelineLocked(uint64_t sem_handle, uint64_t target_value, uint64_t timeout_ns) {
-        if (!has_timeline_sem_ || !device_ || !pfn_create_sem_ || !pfn_import_sem_fd_ || !pfn_wait_sems_) {
-            return TimelineWaitResult::NotImportable;
-        }
+        if(!has_timeline_sem_ || !device_ || !pfn_create_sem_ || !pfn_import_sem_fd_ || !pfn_wait_sems_)
+            return VK_NULL_HANDLE;
         auto it = timeline_sems_.find(sem_handle);
         if (it == timeline_sems_.end()) {
             int fd = steamvr_sync_.DupFd(sem_handle);
-            if (fd < 0) return TimelineWaitResult::NotImportable;
+            if (fd < 0) return VK_NULL_HANDLE;
             VkSemaphoreTypeCreateInfo stci{};
             stci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
             stci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
@@ -1989,7 +1977,7 @@ private:
             VkSemaphore sem = VK_NULL_HANDLE;
             if (pfn_create_sem_(device_, &sci, nullptr, &sem) != VK_SUCCESS || sem == VK_NULL_HANDLE) {
                 ::close(fd);
-                return TimelineWaitResult::NotImportable;
+                return VK_NULL_HANDLE;
             }
             VkImportSemaphoreFdInfoKHR isi{};
             isi.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
@@ -2000,19 +1988,45 @@ private:
             if (pfn_import_sem_fd_(device_, &isi) != VK_SUCCESS) {
                 ::close(fd);
                 if (pfn_destroy_sem_) pfn_destroy_sem_(device_, sem, nullptr);
-                return TimelineWaitResult::NotImportable;
+                return VK_NULL_HANDLE;
             }
             // Vulkan now owns `fd` on successful import.
             it = timeline_sems_.emplace(sem_handle, sem).first;
         }
-        VkSemaphoreWaitInfo wi{};
-        wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
-        wi.flags = 0;
-        wi.semaphoreCount = 1;
-        wi.pSemaphores = &it->second;
-        wi.pValues = &target_value;
-        VkResult r = pfn_wait_sems_(device_, &wi, timeout_ns);
-        return (r == VK_SUCCESS) ? TimelineWaitResult::Reached : TimelineWaitResult::TimedOut;
+        return it->second;
+    }
+
+    TimelineWaitResult WaitTimelineLocked(uint64_t sem_handle,uint64_t target_value,uint64_t timeout_ns) {
+        VkSemaphore sem=ImportTimelineLocked(sem_handle);
+        if(!sem)return TimelineWaitResult::NotImportable;
+        return WaitEncodeTimeline(sem,target_value,timeout_ns)?TimelineWaitResult::Reached:TimelineWaitResult::TimedOut;
+    }
+
+    // Host timeline waits can run concurrently with the capture fence wait.
+    // The caller must retain the semaphore and device until this call returns.
+    bool WaitEncodeTimeline(VkSemaphore sem,uint64_t value,uint64_t timeout) const {
+        if(!sem||!device_||!pfn_wait_sems_)return false;
+        VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        wi.semaphoreCount=1;wi.pSemaphores=&sem;wi.pValues=&value;
+        return pfn_wait_sems_(device_,&wi,timeout)==VK_SUCCESS;
+    }
+
+    TimelineWaitResult WaitWriterTimelinesLocked(const EncodeJob& job,uint64_t timeout) {
+        VkSemaphore sems[EncodeJob::kMaxTlSems]{};
+        uint64_t values[EncodeJob::kMaxTlSems]{};
+        unsigned n=0;
+        for(unsigned i=0;i<job.tl_wait_count && i<EncodeJob::kMaxTlSems;++i) {
+            VkSemaphore sem=ImportTimelineLocked(job.tl_sems[i]);
+            if(!sem)return TimelineWaitResult::NotImportable;
+            unsigned k=0;while(k<n&&sems[k]!=sem)++k;
+            if(k==n){sems[n]=sem;values[n]=job.tl_vals[i];++n;}
+            else values[k]=std::max(values[k],job.tl_vals[i]);
+        }
+        if(!n)return TimelineWaitResult::NotImportable;
+        VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        wi.semaphoreCount=n;wi.pSemaphores=sems;wi.pValues=values;
+        return pfn_wait_sems_(device_,&wi,timeout)==VK_SUCCESS?
+            TimelineWaitResult::Reached:TimelineWaitResult::TimedOut;
     }
 
     void DestroyTimelineSemLocked(uint64_t sem_handle) {
@@ -2404,30 +2418,15 @@ private:
                 // Exact SteamVR per-texture Vulkan timeline semaphore wait (ALVR PR #3425):
                 // shared budget across both eyes (4 frame intervals ~44ms), zero blind guard sleep!
                 const auto t_tl0 = std::chrono::steady_clock::now();
-                const auto deadline = t_tl0 + interval * 4;
-                bool confirmed = true;
-                for (uint32_t k = 0; k < job.tl_wait_count; ++k) {
-                    const auto rem_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        deadline - std::chrono::steady_clock::now()).count();
-                    const uint64_t timeout_ns = (rem_ns > 0) ? static_cast<uint64_t>(rem_ns) : 0ULL;
-                    auto res = WaitTimelineLocked(job.tl_sems[k], job.tl_vals[k], timeout_ns);
-                    if (res != TimelineWaitResult::Reached) {
-                        confirmed = false;
-                        if (tl_fail_log_count_ < 8) {
-                            ++tl_fail_log_count_;
-                            if (auto* log = vr::VRDriverLog()) {
-                                char msg[192];
-                                std::snprintf(
-                                    msg, sizeof(msg),
-                                    "[pico_linux] Timeline wait failed (#%u): sem=0x%llx val=%llu res=%d\n",
-                                    tl_fail_log_count_,
-                                    static_cast<unsigned long long>(job.tl_sems[k]),
-                                    static_cast<unsigned long long>(job.tl_vals[k]),
-                                    static_cast<int>(res));
-                                log->Log(msg);
-                            }
-                        }
-                        break;
+                const auto res=WaitWriterTimelinesLocked(job,static_cast<uint64_t>((interval*4).count()));
+                const bool confirmed=res==TimelineWaitResult::Reached;
+                if(!confirmed && tl_fail_log_count_<8) {
+                    ++tl_fail_log_count_;
+                    if(auto* log=vr::VRDriverLog()){
+                        char msg[192];
+                        std::snprintf(msg,sizeof(msg),"[pico_linux] Batched writer timeline wait failed (#%u): count=%u res=%d\n",
+                            tl_fail_log_count_,job.tl_wait_count,static_cast<int>(res));
+                        log->Log(msg);
                     }
                 }
                 tl_wait_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -2516,7 +2515,7 @@ private:
             const auto now_tp = std::chrono::steady_clock::now();
             if (now_tp - stat_window_start >= std::chrono::seconds(5)) {
                 if (stat_enc > 0 || stat_skip_age > 0 || stat_skip_tl > 0 || gpu_samples_ ||
-                    late_encode_drops_.load() || socket_skips_.load() || encode_failures_.load() || read_hold_timeouts_.load() || encode_backpressure_drops_.load()) {
+                    late_encode_drops_.load() || socket_skips_.load() || encode_failures_.load() || read_hold_timeouts_.load() || encode_backpressure_drops_.load() || early_timeline_timeouts_.load()) {
                     if (auto* log = vr::VRDriverLog()) {
                         const int64_t avg_tl = stat_tl_used ? (stat_tl_wait_us_sum / stat_tl_used) : 0;
                         const int64_t avg_aadt = stat_enc ? (stat_aadt_us_sum / stat_enc) : 0;
@@ -2536,12 +2535,12 @@ private:
                         gpu_samples_=gpu_us_sum_=0;
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) fused_gpu=%lluus(n=%llu) read_timeout=%u backpressure_drop=%u socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d fp16=%d warp=%d tune=%u/%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
+                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) fused_gpu=%lluus(n=%llu) read_timeout=%u backpressure_drop=%u early_tl=%u/%u socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d fp16=%d warp=%d tune=%u/%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
                             stat_enc, stat_skip_age, stat_skip_tl, stat_tl_used,
                             static_cast<long long>(avg_tl), static_cast<long long>(avg_aadt),
                             static_cast<long long>(avg_nvenc), static_cast<long long>(async_wait_us_),
                             static_cast<unsigned long long>(gpu_avg),static_cast<unsigned long long>(gpu_samples),
-                            static_cast<unsigned long long>(fused_avg),static_cast<unsigned long long>(fused_samples),read_hold_timeouts_.exchange(0),encode_backpressure_drops_.exchange(0),
+                            static_cast<unsigned long long>(fused_avg),static_cast<unsigned long long>(fused_samples),read_hold_timeouts_.exchange(0),encode_backpressure_drops_.exchange(0),early_timeline_dispatches_.exchange(0),early_timeline_timeouts_.exchange(0),
                             static_cast<unsigned long long>(socket_samples?socket_sum/socket_samples:0),static_cast<unsigned long long>(socket_samples),
                             sent,late,skips,failures,fused_desc_writes_,sampling_quality_.Level(),fused_tile_w_,fused_tile_h_,axis_lut_builds_,axis_lut_hits_,fused_anisotropic_?1:0,fused_merge_taps_?1:0,fused_half_active_?1:0,fused_frame_warp_?1:0,tile_tuner_.Frames(),autotune_tiles_?tile_tuner_.Total():0u,stat_hist_hit, stat_enc, stat_comp,
                             stat_enc?stat_layers_min:0u,stat_layers_max,
@@ -3290,6 +3289,34 @@ private:
         capture_fence_frame_=job.frame;
         if (use_nvenc) nvenc_external_owned_[encode_slot] = true;
 
+        // Optional early consumer dispatch. A bounded Vulkan host wait is
+        // required before issuing CUDA's external wait, since the latter has
+        // no timeout if a GPU/driver fails to produce the ready signal.
+        bool early_encoded=false,async_failed=false,async_stale=false;
+        if(early_timeline_dispatch_ && use_async && timeline &&
+            (!async_outstanding_ || async_nvenc_worker_.Ready())) {
+            async_failed=!DrainAsyncNvencLocked();
+            if(out_nvenc_us)*out_nvenc_us=async_last_us_;
+            if(!async_failed && !IsEncodeJobStale(job)) {
+                const std::array<float,2> gl{used_gaze_l[0],used_gaze_l[1]};
+                const std::array<float,2> gr{used_gaze_r[0],used_gaze_r[1]};
+                async_encode_result_=EncodeFrameResult::Failed;async_encode_us_=0;
+                if(async_nvenc_worker_.Submit([this,job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
+                    gl,gr,encode_slot,timeline,ready_value,t_submit] {
+                    if(!WaitEncodeTimeline(timeline,ready_value,200'000'000ULL)){
+                        ++early_timeline_timeouts_;return;
+                    }
+                    const auto ready=std::chrono::steady_clock::now();
+                    const auto elapsed=std::chrono::duration_cast<std::chrono::microseconds>(ready-t_submit).count();
+                    async_encode_result_=RunEncodedFrame(job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
+                        gl.data(),gr.data(),NowNs(),elapsed,encode_slot,&async_encode_us_,ready_value);
+                })) {
+                    async_outstanding_=true;next_nvenc_slot_=1u-encode_slot;early_encoded=true;
+                    ++early_timeline_dispatches_;
+                }
+            }
+        }
+
         if(!RetireCaptureFenceLocked(200'000'000ULL)) {
             // The worker may have no later jobs. Strict hold must not depend
             // on a future Present to retire a timed-out capture.
@@ -3299,8 +3326,7 @@ private:
         auto t_fenced = std::chrono::steady_clock::now();
         const int64_t cap_ns=NowNs();
         const int64_t vk_aadt_us=std::chrono::duration_cast<std::chrono::microseconds>(t_fenced-t_submit).count();
-        bool early_encoded=false,async_failed=false,async_stale=false;
-        if(use_async) {
+        if(use_async && !early_encoded && !async_failed) {
             const auto wait_start=std::chrono::steady_clock::now();
             if(nonblocking_encode_ && async_outstanding_ && !async_nvenc_worker_.Ready()) {
                 // Keep the current capture slot free for the next frame. The
@@ -3727,6 +3753,8 @@ private:
         strict_read_hold_=strict && std::strcmp(strict,"1")==0;
         const char* nonblock=std::getenv("PICO_VR_NONBLOCKING_ENCODE");
         nonblocking_encode_=nonblock && std::strcmp(nonblock,"1")==0;
+        const char* early=std::getenv("PICO_VR_EARLY_TIMELINE_DISPATCH");
+        early_timeline_dispatch_=early && std::strcmp(early,"1")==0;
         const char* tune=std::getenv("PICO_VR_AUTOTUNE");
         autotune_tiles_=(tune && std::strcmp(tune,"1")==0)||autotune_variants_;
         const char* cache=std::getenv("PICO_VR_PIPELINE_CACHE");
@@ -5247,7 +5275,8 @@ private:
     std::condition_variable read_cv_;
     uint64_t last_queued_frame_ = 0;
     pico_nv12::FrameReadTracker read_tracker_;
-    bool strict_read_hold_=false,nonblocking_encode_=false;
+    bool strict_read_hold_=false,nonblocking_encode_=false,early_timeline_dispatch_=false;
+    std::atomic<uint32_t> early_timeline_dispatches_{0},early_timeline_timeouts_{0};
     std::atomic<uint32_t> encode_backpressure_drops_{0};
     std::atomic<uint32_t> read_hold_timeouts_{0};
     bool hold_until_read_ = false;
