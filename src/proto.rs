@@ -56,6 +56,8 @@ pub mod event_types {
     pub const DESKTOP_STREAMING_HMD: &str = "DesktopStreamingHmdEvent";
     pub const UPDATE_STREAMING_STATISTICS: &str = "UpdateStreamingStatisticsEvent";
     pub const UPDATE_DESKTOP_STREAMING_STATISTICS: &str = "UpdateDesktopStreamingStatisticsEvent";
+    pub const UPDATE_PERFORMANCE_PANEL_STATE: &str = "UpdatePerformancePanelStateEvent";
+    pub const UPDATE_PERFORMANCE_PANEL_DATA: &str = "UpdatePerformancePanelDataEvent";
     pub const CLIPBOARD_UPDATE: &str = "ClipboardUpdateEvent";
     pub const UPDATE_ACCOUNT_LOGIN_INFO: &str = "UpdateAccountLoginInfoEvent";
     pub const UPDATE_PICO_CONNECT_APP_INFO: &str = "UpdatePICOConnectAppInfoEvent";

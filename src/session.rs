@@ -1156,6 +1156,17 @@ impl PeerSession {
         }
     }
 
+    async fn push_performance_panel(&mut self) -> anyhow::Result<()> {
+        let payload = self.status.as_ref().and_then(|st| st.read().ok()).and_then(|st| {
+            if st.connected_peer.as_ref().map(|p| p.session_id) != Some(self.session_id) { return None; }
+            performance_panel_from_telemetry(&st, Instant::now())
+        });
+        if let Some(payload) = payload {
+            self.send_switch_notify(event_types::UPDATE_PERFORMANCE_PANEL_DATA, &payload).await?;
+        }
+        Ok(())
+    }
+
     fn record_telemetry(&self, update: impl FnOnce(&mut crate::runtime::RuntimeState)) {
         if let Some(st) = &self.status
             && let Ok(mut guard) = st.write()
@@ -1261,6 +1272,8 @@ impl PeerSession {
         let mut cursor_style_tick = tokio::time::interval(Duration::from_millis(66));
         cursor_style_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut clock_seq: u32 = 1;
+        let mut panel_tick = tokio::time::interval(Duration::from_secs(1));
+        panel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let mut haptic_rx = self.haptic_rx.take();
         let mut tracking_cmd_rx = self.tracking_cmd_rx.take();
@@ -1531,6 +1544,9 @@ impl PeerSession {
                     if let Some(style) = self.cursor_observer.as_mut().and_then(|o| o.poll_changed()) {
                         let _ = self.send_mouse_cursor_style(style).await;
                     }
+                }
+                _ = panel_tick.tick(), if self.app_connected && self.cfg.performance_panel => {
+                    if let Err(e) = self.push_performance_panel().await { debug!(err = %e, "performance panel update failed"); }
                 }
                 _ = clocksync_tick.tick() => {
                     if self.peer_connected && !self.uses_legacy_protocol() {
@@ -2004,6 +2020,9 @@ impl PeerSession {
                 .await?;
             }
             TrackingControlCmd::PushConfigJson(mut contents) => {
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&contents) && let Some(open) = json["game"]["performancePanel"].as_bool() {
+                    self.cfg.performance_panel = open;
+                }
                 if self.uses_legacy_protocol() && let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&contents) {
                     if let Some(game) = json.get_mut("game").and_then(|v| v.as_object_mut()) {
                         game.insert("dpMode".into(), serde_json::json!(0));
@@ -4303,6 +4322,12 @@ impl PeerSession {
                     self.vr_hub.on_body_tracking_state(&ev);
                 }
             }
+            event_types::UPDATE_PERFORMANCE_PANEL_STATE => {
+                if let Ok(ev) = crate::proto::ps_rpc::pico_connect::UpdatePerformancePanelStateEvent::decode(em.contents.as_slice()) {
+                    self.cfg.performance_panel = ev.open_flag;
+                    self.record_telemetry(|st| st.peer_performance_panel = Some(ev.open_flag));
+                }
+            }
             event_types::DESKTOP_STREAMING_HMD => {
                 if let Ok(ev) = DesktopStreamingHmdEvent::decode(em.contents.as_slice()) {
                     debug!(
@@ -6550,4 +6575,39 @@ fn display_membership_and_connection_changes_are_distinct() {
     assert_eq!(changed.iter().map(|d| (d.display_id.as_str(), d.connected)).collect::<Vec<_>>(), vec![("4", false)]);
     let (removed, added, changed) = display_change_sets(&new, &new);
     assert!(removed.is_empty() && added.is_empty() && changed.is_empty());
+}
+
+fn performance_panel_from_telemetry(st: &crate::runtime::RuntimeState, now: Instant) -> Option<crate::proto::ps_rpc::pico_connect::UpdatePerformancePanelDataEvent> {
+    use crate::proto::ps_rpc::pico_connect::{PerformancePanelItem, UpdatePerformancePanelDataEvent};
+    let mut items = Vec::new();
+    let mut push = |name: &str, value: String| items.push(PerformancePanelItem { item_name: name.to_owned(), item_value: value });
+    let fresh = |at: &Instant| now.saturating_duration_since(*at) < Duration::from_secs(5);
+    // Display labels are provisional until the headset's localized renderer is tested.
+    // Do not send fake metrics or configuration targets as measured data.
+    if let Some((at, ev)) = &st.desktop_telemetry && fresh(at) {
+        if ev.frame_rate > 0 { push("Desktop FPS", ev.frame_rate.to_string()); }
+        if ev.bitrate_kbps > 0 { push("Desktop bitrate", format!("{:.1} Mbps", ev.bitrate_kbps as f64 / 1000.0)); }
+        if ev.total_delay > 0 { push("Desktop latency", format!("{} ms", ev.total_delay)); }
+    }
+    if let Some((at, ev)) = &st.stream_telemetry && fresh(at) {
+        for (i, stream) in ev.video_stream_stats.iter().take(8).enumerate() {
+            if stream.frame_rate > 0 { push(&format!("Stream {} FPS", i+1), stream.frame_rate.to_string()); }
+            if stream.bitrate_kbps > 0 { push(&format!("Stream {} bitrate", i+1), format!("{:.1} Mbps", stream.bitrate_kbps as f64 / 1000.0)); }
+            if stream.total_delay > 0 { push(&format!("Stream {} latency", i+1), format!("{} ms", stream.total_delay)); }
+        }
+    }
+    if items.is_empty() { None } else { Some(UpdatePerformancePanelDataEvent { timestamp_ms: now_ms(), items }) }
+}
+
+#[cfg(test)]
+#[test]
+fn performance_panel_does_not_report_stale_or_unmeasured_values() {
+    let mut st = crate::runtime::RuntimeState::default();
+    let now = Instant::now();
+    assert!(performance_panel_from_telemetry(&st, now).is_none());
+    st.desktop_telemetry = Some((now, UpdateDesktopStreamingStatisticsEvent { frame_rate: 90, bitrate_kbps: 30000, ..Default::default() }));
+    let panel = performance_panel_from_telemetry(&st, now).unwrap();
+    assert_eq!(panel.items.len(), 2);
+    assert_eq!(panel.items[0].item_value, "90");
+    assert!(performance_panel_from_telemetry(&st, now + Duration::from_secs(6)).is_none());
 }

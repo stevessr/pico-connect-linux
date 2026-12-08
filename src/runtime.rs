@@ -248,6 +248,7 @@ pub struct RuntimeState {
     pub displays: Vec<DisplayInfo>,
     pub displays_revision: u64,
     pub display_resize_result: Option<(String, bool)>,
+    pub peer_performance_panel: Option<bool>,
     pub logs: VecDeque<String>,
     pub motion_tracker_connections: std::collections::BTreeMap<u64, bool>,
     pub motion_tracker_locations: std::collections::BTreeMap<u32, (std::time::Instant, crate::proto::ps_rpc::MotionTrackerSpaceLocation)>,
@@ -270,6 +271,7 @@ impl Default for RuntimeState {
             displays: Vec::new(),
             displays_revision: 0,
             display_resize_result: None,
+            peer_performance_panel: None,
             logs: VecDeque::new(),
             motion_tracker_connections: Default::default(),
             motion_tracker_locations: Default::default(),
@@ -283,6 +285,7 @@ impl Default for RuntimeState {
 impl RuntimeState {
     pub fn clear_telemetry(&mut self) {
         self.display_resize_result = None;
+        self.peer_performance_panel = None;
         self.motion_tracker_connections.clear();
         self.motion_tracker_locations.clear();
         self.stream_telemetry = None;

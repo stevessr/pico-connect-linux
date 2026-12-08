@@ -413,6 +413,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                     s.cfg.performance_panel = !s.cfg.performance_panel
                 }),
             ),
+            item(k, s.t("头显性能面板状态", "Headset overlay status"), muted(k, match s.st.peer_performance_panel { Some(true) => s.t("头显报告已打开", "Peer reports open"), Some(false) => s.t("头显报告已关闭", "Peer reports closed"), None => s.t("尚无头显状态回传", "Awaiting peer state") })),
             item(
                 k,
                 s.t("VR 锐化", "VR sharpening"),
