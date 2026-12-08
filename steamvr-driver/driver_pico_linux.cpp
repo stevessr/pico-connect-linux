@@ -323,6 +323,39 @@ bool HoldStreamGaze(float held[2], float gaze[2]) {
     return false;
 }
 
+// PipeWire node ids and names of the headset audio devices, published by the GUI in
+// `audio-nodes.txt` while audio streams ("playback=<id> <name>", "recording=<id> <name>"; absent or
+// 0 when not streaming).
+struct AudioNodes {
+    int32_t playback = 0;
+    int32_t recording = 0;
+    std::string playback_name;
+    std::string recording_name;
+    bool operator==(const AudioNodes&) const = default;
+};
+
+AudioNodes ReadAudioNodes() {
+    AudioNodes n;
+    if (FILE* fp = std::fopen((GetDataDir() + "/audio-nodes.txt").c_str(), "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), fp)) {
+            int id = 0;
+            char name[200] = {};
+            if (std::sscanf(line, "playback=%d %199s", &id, name) >= 1) {
+                n.playback = id;
+                n.playback_name = name;
+            } else if (std::sscanf(line, "recording=%d %199s", &id, name) >= 1) {
+                n.recording = id;
+                n.recording_name = name;
+            }
+        }
+        std::fclose(fp);
+    }
+    if (n.playback <= 0) n.playback_name.clear();
+    if (n.recording <= 0) n.recording_name.clear();
+    return n;
+}
+
 // Live gaze for the streaming ET-AADT warp: the centre without eye data (0, 0 / NaN), else
 // clamped to [0.375, 0.625] like the official PICO Connect, which keeps the warp borders
 // inside the image.
@@ -4421,9 +4454,33 @@ public:
         vr::VRDriverInput()->UpdateEyeTrackingComponent(eye_tracking_, &d, 0.0);
     }
 
+    // Report the headset's PipeWire audio devices, which SteamVR plays its own sounds (dashboard,
+    // UI) to and makes the default while it runs. Re-read once a second: the GUI recreates them
+    // when the audio streams restart.
+    void UpdateAudioDevices() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_audio_check_) return;
+        next_audio_check_ = now + std::chrono::seconds(1);
+        const AudioNodes n = ReadAudioNodes();
+        if (n == audio_nodes_) return;
+        audio_nodes_ = n;
+        auto* props = vr::VRProperties();
+        props->SetInt32Property(prop_container_, vr::Prop_Audio_PipewirePlaybackNode_Int32, n.playback);
+        props->SetInt32Property(prop_container_, vr::Prop_Audio_PipewireRecordingNode_Int32, n.recording);
+        props->SetStringProperty(prop_container_, vr::Prop_Audio_DefaultPlaybackDeviceId_String,
+                                 n.playback_name.c_str());
+        props->SetStringProperty(prop_container_, vr::Prop_Audio_DefaultRecordingDeviceId_String,
+                                 n.recording_name.c_str());
+        char msg[256];
+        std::snprintf(msg, sizeof(msg), "[pico_linux] HMD audio devices: playback=%d %s recording=%d %s\n",
+                      n.playback, n.playback_name.c_str(), n.recording, n.recording_name.c_str());
+        vr::VRDriverLog()->Log(msg);
+    }
+
     void UpdateFromBridge(const BridgeTrackingPacket& pkt) {
         if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
         UpdateEyeTracking(pkt);
+        UpdateAudioDevices();
         const float hmd_bat = std::clamp(pkt.hmd_battery, 0.0f, 1.0f);
         if (std::isfinite(pkt.hmd_battery) && std::fabs(hmd_bat - last_battery_) >= 0.01f) {
             last_battery_ = hmd_bat;
@@ -4775,6 +4832,8 @@ private:
     float last_ipd_ = 0.064f;
     float last_battery_ = 1.0f;
     vr::VRInputComponentHandle_t eye_tracking_ = vr::k_ulInvalidInputComponentHandle;
+    AudioNodes audio_nodes_;
+    std::chrono::steady_clock::time_point next_audio_check_{};
     bool has_eye_to_head_ = false;
     float last_left_eye_pos_[3] = {-0.032f, 0.0f, 0.0f};
     float last_left_eye_rot_[4] = {0.0f, 0.0f, 0.0f, 1.0f};

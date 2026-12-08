@@ -1540,7 +1540,9 @@ impl PeerSession {
             }
             TrackingControlCmd::SteamVrDriverStateChanged(connected) => {
                 if !connected && self.active_vr.is_some() {
-                    self.stop_vr_streaming();
+                    // SteamVR quit, not the headset: its audio streams are still open, and a
+                    // restarted SteamVR reuses them, so the audio keeps running.
+                    self.stop_vr_streaming_keep_audio(true);
                 }
                 if self.app_connected {
                     let state = if !connected {
@@ -2971,7 +2973,11 @@ impl PeerSession {
             event_types::STOP_STEAMVR_STREAMING_REQ => {
                 let req = StopSteamVrStreamingRequest::decode(em.contents.as_slice())?;
                 info!("StopSteamVRStreamingRequest");
-                self.stop_vr_streaming();
+                // Keep the audio streams in the session parameters below: removing them makes the
+                // headset drop its audio receive stream, and its player stays on the removed
+                // stream after the desktop re-adds one, so the headset is silent from then on.
+                // The desktop streaming that follows reuses them.
+                self.stop_vr_streaming_keep_audio(true);
                 self.announce_dp_mode(false).await;
                 if let Some(session_id) = self.desktop_session_id.clone() {
                     let session_param = SessionParam {
@@ -4413,6 +4419,10 @@ impl PeerSession {
     }
 
     fn stop_vr_streaming(&mut self) {
+        self.stop_vr_streaming_keep_audio(false);
+    }
+
+    fn stop_vr_streaming_keep_audio(&mut self, keep_audio: bool) {
         if self.dpvr_session_param.is_some() {
             release_dpvr_output_owner(self.session_id);
         }
@@ -4431,7 +4441,7 @@ impl PeerSession {
             for ch in grp.channels {
                 self.channel_roles.remove(&ch);
             }
-            if self.active_desktop.is_empty() {
+            if self.active_desktop.is_empty() && !keep_audio {
                 self.stop_audio_streams();
             }
             if self.app_connected {
