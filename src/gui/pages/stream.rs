@@ -9,7 +9,7 @@ use pico_connect_linux::vr::session::VrFrameSource;
 
 use crate::actions::VrChange;
 use crate::state::Gui;
-use crate::ui::{group, item, item_block, page, seg, select, slider, switch, tag};
+use crate::ui::{group, item, item_block, muted, page, row_pad, seg, select, slider, switch, tag};
 
 /// Per-eye render presets: (preset id, name, width, height).
 pub const VR_PRESETS: [(&str, &str, u32, u32); 10] = [

@@ -1492,6 +1492,8 @@ mod tests {
         assert_eq!((v.origin_x, v.origin_y), (2561.0, -1067.0));
         assert!(merged.iter().any(|d| d.display_name == "Virtual-2"));
         assert!(!merged.iter().any(|d| d.display_id == "1"));
+        let canonical = v.clone();
+        assert_eq!(merge_display_lists(merged.clone(), vec![canonical]), merged);
     }
 
     #[tokio::test]

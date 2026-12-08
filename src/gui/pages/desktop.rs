@@ -102,7 +102,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             primary_options.push((primary_current.clone(), format!("{} · {}", name, s.t("未检测到", "Not detected"))));
         }
     }
-    let settings = group(k, s.t("多屏与触控", "Multiple displays & touch"), Some(restart()), vec![
+    let mut settings_rows = vec![
         item(k, s.t("虚拟显示器数量上限", "Maximum virtual displays"),
             slider(k, "p4u-vdisp-max", c.max_virtual_displays as f32, 1.0..=31.0, 1.0, format!("{}", c.max_virtual_displays), |s, v, _| s.cfg.max_virtual_displays = v as usize)),
         row_pad(muted(k, s.t("这是服务端上限，头显应用与合成器实际支持的数量可能更低。", "Server-side limit; headset and compositor limits may be lower."))),
@@ -117,9 +117,10 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             TextInput::new(&s.native_touch_output).on_edit(|s: &mut Gui| &mut s.native_touch_output)
                 .on_change(|s: &mut Gui, _| s.cfg.touch_output = { let value = s.native_touch_output.text.trim(); (!value.is_empty()).then(|| value.to_owned()) })
                 .width(Some(250.0)).build(k).key("p4u-touch-output")),
-        item(k, s.t("实验性 Niri 反向键鼠共享", "Experimental Niri reverse input"), if s.modern_protocol() { switch(k, c.experimental_niri_pch, |s| s.cfg.experimental_niri_pch = !s.cfg.experimental_niri_pch) } else { muted(k, s.t("仅 20.6.x 已验证", "Verified on 20.6.x only")) }),
-        row_pad(muted(k, s.t("Niri 与 KDE 的触摸实现独立；现有竖屏编码黑边补偿始终保留。", "Niri and KDE touch modes are independent; portrait stream padding compensation remains active."))),
-    ]);
+    ];
+    if pico_connect_linux::desktop::backend::primary().name() != "niri" { settings_rows.truncate(3); }
+    else if s.modern_protocol() { settings_rows.push(item(k, s.t("实验性 Niri 反向键鼠共享", "Experimental Niri reverse input"), switch(k, c.experimental_niri_pch, |s| s.cfg.experimental_niri_pch = !s.cfg.experimental_niri_pch))); }
+    let settings = group(k, s.t("多屏与触控", "Multiple displays & touch"), Some(restart()), settings_rows);
     let keys = [("none", None, s.t("禁用", "Disabled")), ("esc", Some(1), "Esc"), ("backspace", Some(14), "Backspace"), ("enter", Some(28), "Enter"), ("tab", Some(15), "Tab"), ("back", Some(158), "Back")];
     let key_id = keys.iter().find(|v| v.1 == c.back_button_key).map_or("custom", |v| v.0);
     let mut options: Vec<(&'static str, String)> = keys.iter().map(|v| (v.0, v.2.to_owned())).collect();

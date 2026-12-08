@@ -174,7 +174,7 @@ pub fn primary() -> &'static dyn DesktopBackend {
 pub fn session_name() -> String {
     static NAME: OnceLock<String> = OnceLock::new();
     NAME.get_or_init(|| {
-        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok().filter(|v| !v.trim().is_empty()).or_else(|| std::env::var("XDG_SESSION_DESKTOP").ok()).unwrap_or_default();
         let lower = desktop.to_ascii_lowercase();
         let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
             || std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s.eq_ignore_ascii_case("wayland"));
