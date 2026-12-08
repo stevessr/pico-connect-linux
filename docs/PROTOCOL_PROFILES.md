@@ -45,3 +45,31 @@ Both uploaded SDK descriptor sets define RequestMotionTrackerDevice (tracker_cou
 ### Passive tracker inventory and power diagnostics
 
 The descriptor defines `MotionConnectState` (int32 count, repeated string serials) and the 20.6.7 main-service descriptor adds `MotionTrackerPowerKeyEvent` (uint64 ID, bool long click). Accept either message if received as a named event on existing control or VR event streams; their network routing is not established by the descriptor. Display aggregate inventory separately from numeric IDs; a reported count or serial is not evidence of a live pose or role. Power-key reports are transient diagnostic information only and never trigger host actions. Both are cleared on session replacement. No battery request is sent and no battery value is attributed to a tracker without verified correlation.
+
+
+## Binary cross-check: DynamicExtension and Motion Tracker (2026-12-08)
+
+Re-inspected original uploaded APK, external SDK, Windows service and SteamVR driver archive without executing them. SHA-256: APK `0f90890b1005fda07c1ac8bfde48ce977d29b3dd173b90c4f42e1f368b1b6dcb`; External SDK `8429111fffe4e445b96ae59061775cc175a18945261aed8135a6b1ca4b5de9c6`; 20.6.7 service `25cefcd83c69cfc555aed33c575a3e2b82e3f8d13e28e7ac596a958dd9479cc9`. Addresses below are static virtual addresses for these exact binaries, not runtime addresses.
+
+### DynamicExtension framing (Windows 20.6.7)
+
+Log-string cross-references identify Parse at VA 0x140370320 and Serialize at 0x140372600. Parse at 0x1403705dd requires at least five bytes; 0x140370865–0x140370899 reads BE32 frame_index (confirmed by imported VideoFrame::mutable_frame_index) and u8 extension count. At 0x1403708b0–0x1403708e9 it loops over count entries, each with at least six bytes. At 0x140371950–0x140371990, type is BE16, length is BE32 and consumed size is length+6. Remaining bytes become the image DataBuffer (0x140370d64–0x140370d78). Serialize writes frame_index at 0x140372ad9, reserves a byte for the count, visits the extension list and backfills count at 0x140372ba6 before appending encoded image bytes. This is an inner media-frame format, not evidence of outer network transport framing.
+
+| Type | Handler VA | Payload layout inferred from imported setters and byte reads |
+| --- | --- | --- |
+| 1 | 0x140371d20 | minimum 28 bytes: LE f32 quaternion x,y,z,w then position x,y,z |
+| 2 | 0x1403721b0 | minimum 24 bytes: BE64 pose_generated_tm_ns, capture_start_tm_ns, gpu_render_time_ns |
+| 3 | 0x140371160 | minimum 16 bytes: BE64 start_timestamp_ms, finish_timestamp_ms |
+| 4, 5 | 0x1403719e8 | rejected by this parser |
+| 6 | 0x140370db0 | minimum 17 bytes: BE64 environment_blend_mode, composition_layer_flags, u8 boolean use_alpha_blend_fb_extension |
+| 7 | 0x1403720c0 | BE32 count then count BE64 passthrough-layer identifiers (Create/add_passthroughlayer imports) |
+| 8 | 0x140371530 | minimum 20 bytes: LE f32 near_z, far_z, minz, maxz; BE32 rawdata length followed by that many bytes |
+| 9 | 0x140371a10 | minimum 8 bytes: LE f32 gaze x,y |
+
+All floats above are raw little-endian 32-bit values on this binary (helper 0x1403725f0). Linux should independently validate every length, count, overflow and remaining input before reading; do not reproduce unchecked length arithmetic or partial parsing of the original. These findings do not confirm negotiation or decoder support on the supplied APK 10.6.6 or the 10.6.7 headset. Keep legacy Dynamic enabled by default.
+
+### APK legacy Dynamic and tracker path
+
+APK `libstreaming_server.so` exposes PicoDynamicPacket::Serialize 0x5139a4 and Parse 0x513a58. The ARM64 routines read/write 48 bytes: BE32 at offset 0, seven LE f32 quaternion/position values at offsets 4–31, BE64 at 32, BE32 at 40 and 44. Semantic names of the trailing integers are not established by this pass. No DynamicExtension parser symbol was located in the supplied APK.
+
+In the APK, VideoRenderOpenXR::NotifyUpdateBodyTrackerState at 0x4b5fe0 explicitly constructs UpdateBodyTrackerStateEvent, calls Convert(ConnectedBodyTrackerPICO, ...) at 0x4b6408 and DispatchEventToSession at 0x4b6414. BodyJointLocationsEvent has DispatchEventToSession at 0x4b5cd4. ProcessPeerStartBodyTrackingCalibAppEvent at 0x47c44c and OpenXRModuleImpl::CreateBodyTracker/DestroyBodyTracker at 0x58e55c/0x58e7d0 exist. GetBodyTrackerBattery(int,int&) at 0x58f1b0 is a local OpenXR method, not evidence of a remote battery RPC. Driver SDK extracted from 1ssda.7z contains diagnostic function names ProcessLocateMotionTrackerData, ProcessMotionTrackerConnectionStateChangedEvent, ProcessChangeBodyTrackerConfigEvent and ProcessUpdateBodyTrackerStateEvent. The Windows main service contains SendMotionTrackerPoseAdjustToDriver. These are driver-side evidence; no verified headset network dispatch for RequestMotionTrackerDevice, StartMotionTracker, StopMotionTracker or GetMotionTrackerBatteryStatePICO was located. Do not activate those requests solely based on descriptors. Native privacy remains out of scope.
