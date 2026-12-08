@@ -796,6 +796,7 @@ pub struct PeerSession {
     // Do not inject a desktop IME event into an exclusive PCH capture. Replay it only
     // after the capture backend acknowledges that Linux owns keyboard focus again.
     pch_keyboard_pending: Vec<InputDeviceEvent>,
+    screen_keyboard: crate::desktop::keyboard::ScreenKeyboard,
     pch_keyboard_releasing: bool,
     /// Timestamp when the current PCH reverse-control handover started (grace period against initial edge hover).
     pch_activated_at: Option<Instant>,
@@ -921,6 +922,7 @@ impl PeerSession {
             pch_input_rx: None,
             pch_requested_by_pc: false,
             pch_keyboard_pending: Vec::new(),
+            screen_keyboard: Default::default(),
             pch_keyboard_releasing: false,
             pch_activated_at: None,
             pch_left_pc_window: false,
@@ -1770,6 +1772,7 @@ impl PeerSession {
     }
 
     fn release_pch_on_disconnect(&mut self) {
+        self.screen_keyboard.close_owned();
         self.pch_keyboard_pending.clear();
         self.pch_keyboard_releasing = false;
         self.input.release_buttons();
@@ -2142,6 +2145,7 @@ impl PeerSession {
                     .await?;
             }
             TrackingControlCmd::UpdateDisplayLayout(displays) => {
+                let previous = self.displays_for_hmd(&self.displays);
                 self.displays = displays.clone();
                 if self.cfg.sync_layout_to_os {
                     let displays_for_os = displays.clone();
@@ -2161,6 +2165,7 @@ impl PeerSession {
                 };
                 self.send_switch_notify(event_types::UPDATE_DISPLAY_LAYOUT, &ev)
                     .await?;
+                self.notify_display_changes(&previous, &ev.display_info).await;
                 if !self.uses_legacy_protocol() {
                     for d in &displays {
                         let (w, h) = d
@@ -3495,7 +3500,7 @@ impl PeerSession {
                 let resp = SetPrivacyModeResponse {
                     request_id: req.request_id,
                     result: err_result(-1, "Privacy mode is not implemented on this capture backend"),
-                    privacy_mode: false,
+                    privacy_mode: 0,
                 };
                 self.reply_event(
                     reply_req_id,
@@ -3552,6 +3557,17 @@ impl PeerSession {
                     && let Ok(ev) = MultipleTouchEvent::decode(em.contents.as_slice())
                 {
                     self.input.handle_touch(&ev);
+                }
+            }
+            event_types::TOGGLE_VIRTUAL_KEYBOARD => {
+                if let Ok(ev) = crate::proto::ps_rpc::pico_connect::ToggleVirtualKeyboardEvent::decode(em.contents.as_slice())
+                    && ev.state == 1 && self.app_connected && !self.active_desktop.is_empty() && !self.pch_requested_by_pc && !self.pch_keyboard_releasing
+                {
+                    self.input.release_headset_keys();
+                    match self.screen_keyboard.toggle().await {
+                        Ok(message) => push_runtime_log(&self.status, message),
+                        Err(e) => push_runtime_log(&self.status, format!("Screen keyboard unavailable: {e:#}")),
+                    }
                 }
             }
             event_types::INPUT_DEVICE_EVENT => {
@@ -5862,6 +5878,24 @@ impl PeerSession {
     /// capture, the encoder and the headset run at one rate.
     /// The display list for the headset: monitors not shared in the ScreenCast dialog are
     /// left out (they could only show a placeholder), and refresh rates are capped.
+    /// APK forwards these notifications from PC to headset. Only emit changes,
+    /// retaining the canonical managed display ID instead of trusting an OS alias.
+    async fn notify_display_changes(&mut self, old: &[DisplayInfo], new: &[DisplayInfo]) {
+        use crate::proto::ps_rpc::pico_connect::{UpdateDisplayConnectedStateEvent, UpdateMainDisplayEvent};
+        for d in old.iter().filter(|d| d.connected && !new.iter().any(|n| n.display_id == d.display_id && n.connected)) {
+            let mut removed = d.clone();
+            removed.connected = false;
+            let _ = self.send_switch_notify(event_types::UPDATE_DISPLAY_CONNECTED_STATE, &UpdateDisplayConnectedStateEvent { display_info: Some(removed) }).await;
+        }
+        for d in new.iter().filter(|d| d.connected && !old.iter().any(|o| o.display_id == d.display_id && o.connected)) {
+            let _ = self.send_switch_notify(event_types::UPDATE_DISPLAY_CONNECTED_STATE, &UpdateDisplayConnectedStateEvent { display_info: Some(d.clone()) }).await;
+        }
+        let primary = |ds: &[DisplayInfo]| ds.iter().find(|d| d.main_display && d.connected).map(|d| d.display_id.clone());
+        if primary(old) != primary(new) {
+            let _ = self.send_switch_notify(event_types::UPDATE_MAIN_DISPLAY, &UpdateMainDisplayEvent { display_info: new.to_vec() }).await;
+        }
+    }
+
     fn displays_for_hmd(&self, displays: &[DisplayInfo]) -> Vec<DisplayInfo> {
         let shared = self.vdisp_mgr.shared_physical();
         let visible: Vec<DisplayInfo> = displays

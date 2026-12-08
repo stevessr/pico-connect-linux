@@ -145,6 +145,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     } else {
         input.push(row_pad(muted(k, s.t("关闭时保留 PICO_JOYSTICK_* / PICO_LONG_PRESS_MS 环境配置。", "When off, PICO_JOYSTICK_* / PICO_LONG_PRESS_MS environment settings remain in effect."))));
     }
+    input.push(row_pad(muted(k, s.t("头显请求屏幕键盘：KWin 使用系统输入法，niri / wlroots 使用已安装的 wvkbd。未安装时保持普通键盘透传。", "Headset screen-keyboard requests use KWin input method or installed wvkbd on niri/wlroots. Normal keyboard passthrough remains available without an OSK."))));
     let input = group(k, s.t("手柄与鼠标", "Controller & mouse"), Some(restart()), input);
     let displays = display_manager(s, k);
 

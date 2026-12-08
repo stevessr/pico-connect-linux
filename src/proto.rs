@@ -82,6 +82,8 @@ pub mod event_types {
     pub const SET_DISPLAY_RESOLUTION_RESP: &str = "SetDisplayResolutionResponse";
     pub const CHANGE_DISPLAY_WINDOW_LAYOUT: &str = "ChangeDisplayWindowLayoutEvent";
     pub const UPDATE_DISPLAY_LAYOUT: &str = "UpdateDisplayLayoutEvent";
+    pub const UPDATE_MAIN_DISPLAY: &str = "UpdateMainDisplayEvent";
+    pub const UPDATE_DISPLAY_CONNECTED_STATE: &str = "UpdateDisplayConnectedStateEvent";
     pub const CHANGE_AUDIO_PAUSE_STATE: &str = "ChangeAudioPauseStateEvent";
     pub const MOTION_EVENT: &str = "MotionEvent";
     pub const MULTI_MOTION_EVENT: &str = "MultiMotionEvent";
