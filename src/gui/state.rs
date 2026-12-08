@@ -114,6 +114,7 @@ pub struct Gui {
     pub vr_h_field: NumberFieldState,
 
     pub displays_edit: Vec<DisplayInfo>,
+    pub resize_target: Option<String>,
     pub displays_rev: u64,
     pub origin_fields: Vec<(NumberFieldState, NumberFieldState)>,
 
@@ -173,6 +174,7 @@ impl Gui {
             bind_port: DEFAULT_PORT,
             enable_usb: true,
             displays_edit: Vec::new(),
+            resize_target: None,
             displays_rev: 0,
             origin_fields: Vec::new(),
             edge_armed: false,

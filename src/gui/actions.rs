@@ -496,6 +496,32 @@ impl Gui {
         self.toast(m, true);
     }
 
+    pub fn resize_virtual_display(&mut self, id: String, width: u32, height: u32) {
+        let Some(h) = &self.core.handle else {
+            self.toast(self.t("请先启动服务", "Start the service first").to_owned(), false);
+            return;
+        };
+        let resolution = pico_connect_linux::proto::ps_rpc::pico_connect::Resolution { width: width as f32, height: height as f32, scale: 1.0 };
+        if let Some(peer) = &self.st.connected_peer {
+            if let Ok(mut st) = self.core.status.write() { st.display_resize_result = None; }
+            h.send_tracking_cmd(TrackingControlCmd::ResizeVirtualDisplay { session_id: peer.session_id, display_id: id, resolution });
+            return;
+        }
+        let mgr = h.vdisp_mgr.clone();
+        let tx = self.core.tx.clone();
+        self.core.rt.spawn(async move {
+            match mgr.resize_virtual_display(&id, width, height).await {
+                Ok(_) => {
+                    let detected = tokio::task::spawn_blocking(detect_displays).await.unwrap_or_default();
+                    let displays = mgr.merge_detected_displays(detected).await;
+                    let _ = tx.send(Event::Displays(displays));
+                    let _ = tx.send(Event::Toast(format!("{id}: {width}×{height}"), true));
+                }
+                Err(e) => { let _ = tx.send(Event::Toast(format!("{e:#}"), false)); }
+            }
+        });
+    }
+
     pub fn close_virtual_display(&self, id: String) {
         let Some(h) = &self.core.handle else { return };
         let mgr = h.vdisp_mgr.clone();

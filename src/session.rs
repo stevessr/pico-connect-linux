@@ -2163,6 +2163,7 @@ impl PeerSession {
                     }
                 }
                 self.sync_displays_to_runtime();
+                if !self.app_connected { return Ok(()); }
                 let ev = UpdateDisplayLayoutEvent {
                     display_info: self.displays_for_hmd(&displays),
                 };
@@ -2195,6 +2196,22 @@ impl PeerSession {
                     "{}",
                     crate::i18n::tr("pushed display layout + PCHWindowMapEvent", "已推送显示器布局与 PCHWindowMapEvent")
                 );
+            }
+            TrackingControlCmd::ResizeVirtualDisplay { session_id, display_id, resolution } => {
+                if session_id != self.session_id || !self.app_connected { return Ok(()); }
+                if !self.vdisp_mgr.is_virtual_display(&display_id).await { 
+                    self.record_telemetry(|st| st.display_resize_result = Some(("Virtual display no longer exists".into(), false)));
+                    return Ok(());
+                }
+                let resp = self.handle_set_display_resolution(SetDisplayResolutionRequest {
+                    request_id: Uuid::new_v4().to_string(), display_id, resolution: Some(resolution),
+                }).await;
+                let ok = resp.result.as_ref().is_some_and(|r| r.result_code == 0);
+                let message = if ok {
+                    let r = resp.resolution.as_ref().unwrap_or(&resolution);
+                    format!("{}: {}×{}", resp.display_id, r.width, r.height)
+                } else { resp.result.map(|r| r.description).unwrap_or_else(|| "Resize failed".into()) };
+                self.record_telemetry(|st| st.display_resize_result = Some((message, ok)));
             }
             TrackingControlCmd::SetTouchInput(enable) => {
                 self.cfg.desktop_touch = enable;
@@ -5918,13 +5935,15 @@ impl PeerSession {
     /// APK forwards these notifications from PC to headset. Only emit changes,
     /// retaining the canonical managed display ID instead of trusting an OS alias.
     async fn notify_display_changes(&mut self, old: &[DisplayInfo], new: &[DisplayInfo]) {
-        use crate::proto::ps_rpc::pico_connect::{UpdateDisplayConnectedStateEvent, UpdateMainDisplayEvent};
+        use crate::proto::ps_rpc::pico_connect::{UpdateDisplayConnectedStateEvent, UpdateDisplayEvent, UpdateMainDisplayEvent};
         for d in old.iter().filter(|d| d.connected && !new.iter().any(|n| n.display_id == d.display_id && n.connected)) {
             let mut removed = d.clone();
             removed.connected = false;
-            let _ = self.send_switch_notify(event_types::UPDATE_DISPLAY_CONNECTED_STATE, &UpdateDisplayConnectedStateEvent { display_info: Some(removed) }).await;
+            let _ = self.send_switch_notify(event_types::UPDATE_DISPLAY_CONNECTED_STATE, &UpdateDisplayConnectedStateEvent { display_info: Some(removed.clone()) }).await;
+            let _ = self.send_switch_notify(event_types::UPDATE_DISPLAY, &UpdateDisplayEvent { add_flag: false, display_info: Some(removed) }).await;
         }
         for d in new.iter().filter(|d| d.connected && !old.iter().any(|o| o.display_id == d.display_id && o.connected)) {
+            let _ = self.send_switch_notify(event_types::UPDATE_DISPLAY, &UpdateDisplayEvent { add_flag: true, display_info: Some(d.clone()) }).await;
             let _ = self.send_switch_notify(event_types::UPDATE_DISPLAY_CONNECTED_STATE, &UpdateDisplayConnectedStateEvent { display_info: Some(d.clone()) }).await;
         }
         let primary = |ds: &[DisplayInfo]| ds.iter().find(|d| d.main_display && d.connected).map(|d| d.display_id.clone());
@@ -5996,6 +6015,9 @@ impl PeerSession {
                     stopped_any = true;
                 }
             }
+        }
+        if stopped_any && self.active_desktop.is_empty() {
+            self.record_telemetry(|st| st.desktop_telemetry = None);
         }
         if stopped_any && self.app_connected {
             self.update_connected_status();

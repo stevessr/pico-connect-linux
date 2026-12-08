@@ -147,7 +147,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     input.push(row_pad(muted(k, s.t("头显请求屏幕键盘：KWin 使用系统输入法，niri / wlroots 使用已安装的 wvkbd。未安装时保持普通键盘透传。", "Headset screen-keyboard requests use KWin input method or installed wvkbd on niri/wlroots. Normal keyboard passthrough remains available without an OSK."))));
     let input = group(k, s.t("手柄与鼠标", "Controller & mouse"), Some(restart()), input);
-    let displays = display_manager(s, k);
+    let displays = display_manager(s, k, layer);
 
     // ---- Touch pad ---------------------------------------------------------------------
     let pad = col()
@@ -262,7 +262,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 /// Unified physical and virtual display management.
-pub fn display_manager(s: &Gui, k: &Kit) -> El {
+pub fn display_manager(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut disp_rows = vec![
         item(
             k,
@@ -398,6 +398,31 @@ pub fn display_manager(s: &Gui, k: &Kit) -> El {
                 .child(Button::new("2560×1440").variant(ButtonVariant::Outline).on_press(move |s: &mut Gui| s.create_virtual_display_with_mode(2560, 1440, fps)).build(k))
                 .child(Button::new("2160×2160").variant(ButtonVariant::Outline).on_press(move |s: &mut Gui| s.create_virtual_display_with_mode(2160, 2160, fps)).build(k)),
         ));
+    }
+    // Only niri-controlled virtual DRM outputs support live resizing in the current backend.
+    if pico_connect_linux::desktop::backend::primary().name() == "niri" {
+        let virtuals: Vec<_> = s.displays_edit.iter().filter(|d| d.connected && d.display_name.starts_with("Virtual-") && d.display_type == pico_connect_linux::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePicoVirtual as i32).collect();
+        if let Some(target) = virtuals.iter().copied().find(|d| Some(d.display_id.as_str()) == s.resize_target.as_deref()).or_else(|| virtuals.first().copied()) {
+            let choices = virtuals.iter().map(|d| (d.display_id.clone(), format!("{} · {}", d.display_name, d.display_id))).collect();
+            disp_rows.push(item(k, s.t("调整虚拟显示器", "Resize virtual display"), select_owned(s, k, layer, "resize-virtual-target", choices, &target.display_id, |s,id| s.resize_target = Some(id.to_owned()))));
+            let mut modes: Vec<(String,String)> = target.resolution_list.iter().filter(|r| r.width.is_finite() && r.height.is_finite() && r.width >= 320.0 && r.width <= 4096.0 && r.height >= 240.0 && r.height <= 4096.0).map(|r| {
+                let label = format!("{}×{}", r.width as u32, r.height as u32);
+                (label.clone(), label)
+            }).collect();
+            for (w,h) in [(1920,1080),(1200,1920),(2560,1440),(2160,2160)] { let label = format!("{w}×{h}"); if !modes.iter().any(|(id,_)| id == &label) { modes.push((label.clone(),label)); } }
+            let mut seen = std::collections::HashSet::new();
+            modes.retain(|(id,_)| seen.insert(id.clone()));
+            let current = target.current_resolution.as_ref().map(|r| format!("{}×{}", r.width as u32, r.height as u32)).unwrap_or_default();
+            let target_id = target.display_id.clone();
+            disp_rows.push(item(k, s.t("分辨率（选择后应用）", "Resolution (apply on selection)"), select_owned(s,k,layer,"resize-virtual-mode",modes,&current,move |s,id| {
+                if let Some((w,h)) = id.split_once('×') && let (Ok(w),Ok(h)) = (w.parse::<u32>(), h.parse::<u32>()) {
+                    s.resize_virtual_display(target_id.clone(),w,h);
+                }
+            })));
+        }
+    }
+    if let Some((msg, ok)) = &s.st.display_resize_result {
+        disp_rows.push(row_pad(muted(k, format!("{}: {msg}", if *ok { s.t("已应用", "Applied") } else { s.t("失败", "Failed") }))));
     }
     group(k, s.t("显示器管理", "Display management"), None, disp_rows)
 }

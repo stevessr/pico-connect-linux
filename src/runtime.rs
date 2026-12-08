@@ -183,6 +183,7 @@ pub enum TrackingControlCmd {
     UpdateDisplayLayout(Vec<DisplayInfo>),
     /// Observed compositor/manager state, not an instruction to change OS geometry.
     RefreshDisplayList(Vec<DisplayInfo>),
+    ResizeVirtualDisplay { session_id: u64, display_id: String, resolution: crate::proto::ps_rpc::pico_connect::Resolution },
     /// Toggle whether HMD/GUI layout changes are also applied to Linux desktop (`kscreen-doctor`/`xrandr`)
     SetSyncLayoutToOs(bool),
     /// Desktop touch input mode (presses become touches)
@@ -246,6 +247,7 @@ pub struct RuntimeState {
     pub portal_dialog_active: bool,
     pub displays: Vec<DisplayInfo>,
     pub displays_revision: u64,
+    pub display_resize_result: Option<(String, bool)>,
     pub logs: VecDeque<String>,
     pub motion_tracker_connections: std::collections::BTreeMap<u64, bool>,
     pub motion_tracker_locations: std::collections::BTreeMap<u32, (std::time::Instant, crate::proto::ps_rpc::MotionTrackerSpaceLocation)>,
@@ -267,6 +269,7 @@ impl Default for RuntimeState {
             portal_dialog_active: false,
             displays: Vec::new(),
             displays_revision: 0,
+            display_resize_result: None,
             logs: VecDeque::new(),
             motion_tracker_connections: Default::default(),
             motion_tracker_locations: Default::default(),
@@ -279,6 +282,7 @@ impl Default for RuntimeState {
 
 impl RuntimeState {
     pub fn clear_telemetry(&mut self) {
+        self.display_resize_result = None;
         self.motion_tracker_connections.clear();
         self.motion_tracker_locations.clear();
         self.stream_telemetry = None;
