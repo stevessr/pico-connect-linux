@@ -36,12 +36,20 @@ struct Bench {
     VkCommandPool pool{};VkCommandBuffer cmd{};VkFence fence{};VkQueryPool queries{};
     VkImage image{};VkDeviceMemory imem{};VkImageView view{};VkSampler sampler{};
     VkDescriptorSetLayout dsl{};VkDescriptorPool dpool{};VkDescriptorSet sets[2]{};
-    VkPipelineLayout layout{};std::vector<VkPipeline> pipes;
+    VkPipelineLayout layout{};
+    struct ComputePipeline {
+        const uint32_t* code;
+        size_t size;
+        int mode;
+        bool lut, merge;
+        VkPipeline handle;
+    };
+    std::vector<ComputePipeline> compute_pipelines;
     std::vector<Buffer> buffers;
     ~Bench(){
         if(dev){
             vkDeviceWaitIdle(dev);
-            for(auto p:pipes)vkDestroyPipeline(dev,p,nullptr);
+            for(const auto& p:compute_pipelines)vkDestroyPipeline(dev,p.handle,nullptr);
             if(dpool)vkDestroyDescriptorPool(dev,dpool,nullptr);
             if(layout)vkDestroyPipelineLayout(dev,layout,nullptr);
             if(dsl)vkDestroyDescriptorSetLayout(dev,dsl,nullptr);
@@ -168,10 +176,15 @@ struct Bench {
         VkPipelineLayoutCreateInfo l{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};l.setLayoutCount=1;l.pSetLayouts=&dsl;l.pushConstantRangeCount=1;l.pPushConstantRanges=&range;check(vkCreatePipelineLayout(dev,&l,nullptr,&layout),"pipeline layout");
     }
     VkPipeline pipeline(const uint32_t* code,size_t size,int mode,bool lut=false,bool merge=false){
+        // LUT access, axis tables and sampling quality are push constants.
+        // Reuse only when the module and all specialization inputs match.
+        for(const auto& p:compute_pipelines)
+            if(p.code==code&&p.size==size&&p.mode==mode&&p.lut==lut&&p.merge==merge)
+                return p.handle;
         VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};sm.pCode=code;sm.codeSize=size;VkShaderModule module{};check(vkCreateShaderModule(dev,&sm,nullptr,&module),"shader module");
         uint32_t data[3]{1u,uint32_t(mode),uint32_t(merge)};VkSpecializationMapEntry entries[3]{{0,0,4},{1,4,4},{2,8,4}};VkSpecializationInfo spec{3,entries,sizeof(data),data};
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};ci.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;ci.stage.module=module;ci.stage.pName="main";ci.stage.pSpecializationInfo=lut?nullptr:&spec;ci.layout=layout;
-        VkPipeline p{};VkResult rc=vkCreateComputePipelines(dev,VK_NULL_HANDLE,1,&ci,nullptr,&p);vkDestroyShaderModule(dev,module,nullptr);if(p)pipes.push_back(p);check(rc,"compute pipeline");return p;
+        VkPipeline p{};VkResult rc=vkCreateComputePipelines(dev,VK_NULL_HANDLE,1,&ci,nullptr,&p);vkDestroyShaderModule(dev,module,nullptr);if(p)compute_pipelines.push_back({code,size,mode,lut,merge,p});check(rc,"compute pipeline");return p;
     }
     double dispatch(VkPipeline p,VkPipeline lut,Push pc,uint32_t tilew,uint32_t tileh,uint32_t eye_words,Buffer axis,bool timing){
         begin();if(timing){vkCmdResetQueryPool(cmd,queries,0,2);vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,queries,0);}

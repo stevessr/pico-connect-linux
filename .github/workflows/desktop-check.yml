@@ -56,7 +56,8 @@ jobs:
           cargo +stable check --locked --bins
   steamvr:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Software Vulkan pipeline compilation can take several minutes per mode.
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
       - name: Install native driver and software Vulkan dependencies
