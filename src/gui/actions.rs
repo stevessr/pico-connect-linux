@@ -384,11 +384,7 @@ impl Gui {
                 .await
                 .unwrap_or_default();
             if let Some(mgr) = mgr {
-                for (v, _) in mgr.list_virtual_displays().await {
-                    if !displays.iter().any(|d| d.display_id == v.display_id) {
-                        displays.push(v);
-                    }
-                }
+                displays = mgr.merge_detected_displays(displays).await;
             }
             let _ = tx.send(Event::Displays(displays));
             let _ = tx.send(Event::Toast(done, true));
@@ -412,6 +408,8 @@ impl Gui {
             let displays = tokio::task::spawn_blocking(detect_displays)
                 .await
                 .unwrap_or_default();
+            let managed = mgr.managed_output_names();
+            let displays = displays.into_iter().filter(|d| !managed.contains(&d.display_name)).collect();
             match mgr.reselect_physical_monitors(displays).await {
                 Ok(ids) => {
                     let _ = tx.send(Event::Toast(format!("{ok}: {}", ids.join(", ")), true));
@@ -475,7 +473,7 @@ impl Gui {
                 g.portal_dialog_active = false;
                 match res {
                     Ok((info, node)) => {
-                        g.displays.push(info.clone());
+                        g.displays = pico_connect_linux::desktop::virtual_display::merge_display_lists(std::mem::take(&mut g.displays), vec![info.clone()]);
                         g.displays_revision = g.displays_revision.wrapping_add(1);
                         g.push_log(pico_connect_linux::tr_fmt!(
                             "Created virtual display {} (PipeWire node={node:?})",
@@ -504,7 +502,7 @@ impl Gui {
         let status = Arc::clone(&self.core.status);
         let cmd_tx = h.tracking_cmd_tx.clone();
         self.core.rt.spawn(async move {
-            mgr.close_virtual_display(&id).await;
+            if !mgr.close_virtual_display(&id).await { return; }
             if let Ok(mut g) = status.write() {
                 g.displays.retain(|d| d.display_id != id);
                 g.displays_revision = g.displays_revision.wrapping_add(1);

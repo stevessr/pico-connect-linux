@@ -623,7 +623,7 @@ fn apply_profile(s: &mut Gui) {
     s.cfg.encoder_backend = EncoderBackend::Auto;
     s.cfg.package_type = PackageType::KDynamicExtension; // Automatically falls back on 10.6.6.
     s.cfg.vr_width = pico_connect_linux::session::P4U_PER_EYE_RES;
-    s.cfg.vr_height = P4U_PER_EYE_RES;
+    s.cfg.vr_height = pico_connect_linux::session::P4U_PER_EYE_RES;
     s.cfg.vr_resolution_preset = "p4u".into();
     s.cfg.vr_fps = 90;
     s.cfg.vr_bitrate_kbps = pico_connect_linux::session::P4U_TCP_DEFAULT_MAX_BITRATE_KBPS;

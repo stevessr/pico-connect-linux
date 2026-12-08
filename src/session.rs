@@ -1080,7 +1080,7 @@ impl PeerSession {
                     desktop_width: w,
                     desktop_height: h,
                 };
-                self.displays.push(vdisp.clone());
+                self.displays = crate::desktop::virtual_display::merge_display_lists(std::mem::take(&mut self.displays), vec![vdisp.clone()]);
                 self.sync_displays_to_runtime();
                 push_runtime_log(
                     &self.status,
@@ -3172,7 +3172,7 @@ impl PeerSession {
                     .cloned()
                     .collect();
                 let detect = tokio::task::spawn_blocking(detect_displays);
-                let mut displays = if cached.is_empty() {
+                let displays = if cached.is_empty() {
                     detect.await.unwrap_or_default()
                 } else {
                     match tokio::time::timeout(Duration::from_secs(1), detect).await {
@@ -3188,16 +3188,7 @@ impl PeerSession {
                         }
                     }
                 };
-                let managed_outputs = self.vdisp_mgr.managed_output_names();
-                if !managed_outputs.is_empty() {
-                    displays.retain(|d| !managed_outputs.contains(&d.display_name));
-                }
-                for (vinfo, _) in self.vdisp_mgr.list_virtual_displays().await {
-                    if !displays.iter().any(|d| d.display_id == vinfo.display_id) {
-                        displays.push(vinfo);
-                    }
-                }
-                self.displays = displays;
+                self.displays = self.vdisp_mgr.merge_detected_displays(displays).await;
                 self.sync_displays_to_runtime();
                 info!(
                     count = self.displays.len(),

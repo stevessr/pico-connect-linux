@@ -523,11 +523,7 @@ pub async fn start_server_runtime(
             let mut displays = tokio::task::spawn_blocking(detect_displays)
                 .await
                 .unwrap_or_default();
-            for (vinfo, _) in mgr_c.list_virtual_displays().await {
-                if !displays.iter().any(|d| d.display_id == vinfo.display_id) {
-                    displays.push(vinfo);
-                }
-            }
+            displays = mgr_c.merge_detected_displays(displays).await;
             if let Ok(mut guard) = st_c.write() {
                 guard.displays = displays.clone();
                 guard.displays_revision = guard.displays_revision.wrapping_add(1);
