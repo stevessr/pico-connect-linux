@@ -19,7 +19,6 @@
 
 #include "dp_direct_output.h"
 #include "nvenc_direct.h"
-#include "dp_lead.h"
 #include "hand_gestures.h"
 #include "stream_aadt_spv.h"
 
@@ -1588,15 +1587,12 @@ public:
                         dp_async_frame_ = fidx;
                         dp_async_present_tp_ = t_dp0;
                     }
+                    // The lead keeps adapting while the app runs below the refresh rate. Switching it
+                    // off then (a87379a) only saved a little pose latency in GPU-bound apps, but
+                    // without it every frame misses its vblank on this path, so an app that merely
+                    // hitched (a loading screen) was held at half the refresh rate for good.
                     if (dp_out_.IsKmsScanout() && KmsLeadMode() < 0) {
-                        if (TrackGpuBound()) {
-                            // Frames are late anyway: no running start, and drop the samples so
-                            // adaptation later starts from fresh ones.
-                            pico_dp::LinuxDpDirectOutput::LeadSample discard;
-                            while (dp_out_.PopLeadSample(&discard)) {
-                            }
-                            lead_hist_n_ = 0;
-                        } else if (dp_out_.IsKmsAsync()) {
+                        if (dp_out_.IsKmsAsync()) {
                             UpdateAdaptiveLeadAsync();
                         } else {
                             UpdateAdaptiveLead(t_dp2);
@@ -2018,7 +2014,8 @@ private:
         const int64_t work = std::chrono::duration_cast<std::chrono::microseconds>(done - ann).count();
         if (work < 0 || work > period_us) return;  // stale announcement / stalled frame
         const int64_t lead = dp_lead_us_.load(std::memory_order_acquire);
-        constexpr int64_t kMin = 2500, kMax = 9000, kMargin = 1500;
+        constexpr int64_t kMin = 2500, kMargin = 1500;
+        const int64_t kMax = LeadCapUs();
         auto set_lead = [&](int64_t nl, const char* why, int64_t ref) {
             nl = std::clamp<int64_t>(nl, kMin, kMax);
             if (nl == lead) return;
@@ -2042,33 +2039,18 @@ private:
         }
     }
 
-    // Below the refresh rate (GPU-bound app) the running start is switched off: see dp_lead.h.
-    // Returns whether the app is GPU-bound now.
-    bool TrackGpuBound() {
-        const uint64_t now_ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                             std::chrono::steady_clock::now().time_since_epoch())
-                                             .count());
-        const auto interval_ns = GetVsyncInterval().count();
-        const double refresh_hz = interval_ns > 0 ? 1e9 / double(interval_ns) : 90.0;
-        const int64_t lead = dp_lead_us_.load(std::memory_order_acquire);
-        switch (gpu_bound_.OnFrame(now_ms, refresh_hz)) {
-            case pico_dp::GpuBoundDetector::Change::Entered:
-                dp_lead_us_.store(0, std::memory_order_release);
-                pico_dp::DpLog("[pico_dp] KMS lead %lld -> 0 us (app below refresh rate: %.1f of %.1f fps)\n",
-                               static_cast<long long>(lead), gpu_bound_.LastFps(), refresh_hz);
-                break;
-            case pico_dp::GpuBoundDetector::Change::Left:
-                dp_lead_us_.store(kLeadStartUs, std::memory_order_release);
-                lead_ok_frames_ = 0;
-                lead_min_margin_ = INT64_MAX;
-                lead_hist_n_ = 0;
-                pico_dp::DpLog("[pico_dp] KMS lead 0 -> %lld us (app back at %.1f of %.1f fps)\n",
-                               static_cast<long long>(kLeadStartUs), gpu_bound_.LastFps(), refresh_hz);
-                break;
-            case pico_dp::GpuBoundDetector::Change::None:
-                break;
+    // Largest running-start lead: just under one refresh period (~10.4 ms at 90 Hz). A fixed 9 ms
+    // cap was too low under game load: compositor + copy + flip then took slightly longer, every
+    // frame missed its vblank by a hair and SteamVR sat at half the refresh rate.
+    int64_t LeadCapUs() {
+        int64_t period_us = 11111;
+        {
+            std::lock_guard<std::mutex> plk(dp_vblank_mu_);
+            if (dp_hw_vblank_period_ns_ > 5'000'000LL && dp_hw_vblank_period_ns_ < 25'000'000LL) {
+                period_us = dp_hw_vblank_period_ns_ / 1000LL;
+            }
         }
-        return gpu_bound_.Bound();
+        return std::max<int64_t>(3000, period_us - 700);
     }
 
     // Async KMS: adapt the running-start lead from landed flips. Keep the GPU-done -> vblank margin
@@ -2077,7 +2059,8 @@ private:
         pico_dp::LinuxDpDirectOutput::LeadSample smp;
         while (dp_out_.PopLeadSample(&smp)) {
             const int64_t lead = dp_lead_us_.load(std::memory_order_acquire);
-            constexpr int64_t kMin = 2500, kMax = 9000;
+            constexpr int64_t kMin = 2500;
+            const int64_t kMax = LeadCapUs();
             auto set_lead = [&](int64_t nl, const char* why) {
                 nl = std::clamp<int64_t>(nl, kMin, kMax);
                 if (nl == lead) return;
@@ -4162,7 +4145,6 @@ private:
     static constexpr size_t kLeadHist = 180;  // 2 s at 90 Hz
     static constexpr int64_t kLeadStartUs = 5000;
     std::atomic<int64_t> dp_lead_us_{kLeadStartUs};
-    pico_dp::GpuBoundDetector gpu_bound_{};
     std::array<int64_t, kLeadHist> lead_hist_{};
     size_t lead_hist_n_ = 0;
     uint32_t lead_ok_frames_ = 0;
