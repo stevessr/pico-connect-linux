@@ -1,0 +1,354 @@
+#version 450
+#ifdef HALF_ACC
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define ACC_TYPE f16vec4
+#else
+#define ACC_TYPE vec4
+#endif
+#ifdef WARP_COORD
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+// Fused AADT sampling and BT.709 full-range NV12, two independent stereo regions.
+// One invocation owns 4x2 luma pixels and two UV pairs: no atomics or byte-store races.
+#ifndef WG_X
+#define WG_X 8
+#endif
+#ifndef WG_Y
+#define WG_Y 8
+#endif
+#ifdef LUT_PASS
+layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
+#else
+layout(local_size_x=WG_X, local_size_y=WG_Y, local_size_z=1) in;
+#endif
+layout(set=0,binding=0) uniform sampler2D u_eye_tex[4];
+layout(std430,set=0,binding=1) writeonly buffer Nv12Output { uint words[]; } output_nv12;
+layout(std430,set=0,binding=2) buffer AxisTable { float coord[]; } axis_table;
+layout(push_constant) uniform Params {
+    vec4 bounds[4];
+    ivec4 decode_srgb;
+    vec2 gaze;
+    int large_size;
+    int aadt_mode;
+    uint width;
+    uint height;
+    uint pitch;
+    uint base_words;
+    uint layer_count;
+    uint sample_quality; // 0=full; 1=cap strong minification at 9 taps; 2=cap at 4
+    uint use_lut;
+    uint anisotropic;
+} pc;
+
+// Single-layer pipelines specialize away overlay sampling and blend branches.
+layout(constant_id=0) const uint kLayerLimit=4u;
+layout(constant_id=1) const int kWarpMode=-1;
+layout(constant_id=2) const uint kMergeTaps=0u;
+shared float group_x[WG_X*4];
+shared float group_y[WG_Y*2];
+
+float et_aadt(float u, float g, int large_size) {
+    float near_b = g - 0.1875;
+    float far_b = near_b + 0.375;
+    if (large_size != 0) {
+        if (u < near_b) return u * 0.64;
+        if (u < far_b) return near_b * 0.64 + (u - near_b) * 1.6;
+        return near_b * 0.64 + 0.6 + (u - far_b) * 0.64;
+    }
+    if (u < near_b) return u * 0.8;
+    if (u < far_b) return near_b * 0.8 + (u - near_b) * (4.0 / 3.0);
+    return near_b * 0.8 + 0.5 + (u - far_b) * 0.8;
+}
+
+// `MeshUtils::CalculateExpansionUV`, one axis.
+float fixed_aadt(float s) {
+    if (s < 0.25) return 2.0 * s * s;
+    if (s > 0.75) return 1.0 - 2.0 * (1.0 - s) * (1.0 - s);
+    return (s - 0.25) * 1.5 + 0.125;
+}
+
+// Screen position of vertex i (0..30) of the headset mesh: k/32 for k = 0,2,3..30,32.
+float mesh_node(int i) {
+    int k = (i == 0) ? 0 : ((i == 30) ? 32 : i + 1);
+    return float(k) / 32.0;
+}
+
+// Screen position s whose image UV on the headset is y.
+float inv_mesh(float y, float g, int large_size) {
+    int lo = 0, hi = 30;
+    // Monotonic 31-node mesh: at most five comparisons, same interpolation.
+    for (int i = 0; i < 5; ++i) {
+        if (hi - lo <= 1) break;
+        int mid = (lo + hi) / 2;
+        float v = et_aadt(fixed_aadt(mesh_node(mid)), g, large_size);
+        if (y <= v) hi = mid; else lo = mid;
+    }
+    float s0 = mesh_node(lo), s1 = mesh_node(hi);
+    float v0 = et_aadt(fixed_aadt(s0), g, large_size);
+    float v1 = et_aadt(fixed_aadt(s1), g, large_size);
+    return clamp(s0 + (y - v0) / max(v1 - v0, 1e-6) * (s1 - s0), 0.0, 1.0);
+}
+
+float inv_fixed_aadt(float v) {
+    if (v <= 0.125) {
+        return sqrt(max(v * 0.5, 0.0));
+    } else if (v <= 0.875) {
+        return (v - 0.125) * 0.6666666865348816 + 0.25;
+    } else {
+        return 1.0 - sqrt(max((1.0 - v) * 0.5, 0.0));
+    }
+}
+
+float inv_fixed_aadt_curve2(float v) {
+    // Exact inverse of 10.6.6 MeshUtils::CalculateExpansionUVCurve2:
+    // lo = 0.325, hi = 0.675, y_lo = 2/11, y_hi = 9/11, a = (2/11) / 0.325^2 = 1.7213555675
+    const float y_lo = 0.1818181872367859;
+    const float y_hi = 0.8181818127632141;
+    const float inv_a = 0.5809375047683716; // 0.325 * 0.325 * 5.5
+    if (v <= y_lo) {
+        return sqrt(max(v * inv_a, 0.0));
+    } else if (v <= y_hi) {
+        return (v - y_lo) * 0.55 + 0.325;
+    } else {
+        return 1.0 - sqrt(max((1.0 - v) * inv_a, 0.0));
+    }
+}
+
+vec3 srgb_to_linear(vec3 c) {
+    vec3 lo = c / 12.92;
+    vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+    return mix(lo, hi, step(vec3(0.04045), c));
+}
+
+
+vec4 fetch_linear(sampler2D tex, int decode, vec2 uv) {
+    vec4 rgba = clamp(textureLod(tex, uv, 0.0), vec4(0.0), vec4(1.0));
+    if (decode != 0) rgba.rgb = srgb_to_linear(rgba.rgb);
+    return rgba;
+}
+// AADT is separable: four horizontal and two vertical inversions per tile,
+// instead of re-evaluating both axes for every pixel.
+float map_axis(float u, float gaze) {
+    float v;
+    int mode=kWarpMode<0?pc.aadt_mode:kWarpMode;
+    if (mode == 2) v=u;
+    else if (mode == 1)
+        v=pc.large_size!=0 ? inv_fixed_aadt_curve2(clamp(u,0.0,1.0)) : inv_fixed_aadt(clamp(u,0.0,1.0));
+    else v=inv_mesh(u,clamp(gaze,0.375,0.625),pc.large_size);
+    return clamp(v,0.0,1.0);
+}
+vec3 linear_to_srgb(vec3 c) {
+    c = clamp(c, vec3(0.0), vec3(1.0));
+    return mix(c*12.92, 1.055*pow(c,vec3(1.0/2.4))-0.055, step(vec3(0.0031308),c));
+}
+// Within one bilinear interpolation cell, the average of two equally
+// weighted samples equals the midpoint sample (up to sampler precision).
+// Never merge across texel boundaries or after manual nonlinear decoding.
+int axis_cell(float u,float size) {
+    return int(floor(clamp(u,0.0,1.0)*size-0.5));
+}
+int make_taps(float center,float step_uv,float size,int count,out float pos[4],out float weight[4]) {
+    int n=0;
+    for(int i=0;i<count;) {
+        float a=clamp(center+step_uv*((float(i)+0.5)/float(count)-0.5),0.0,1.0);
+        float b=clamp(center+step_uv*((float(i+1)+0.5)/float(count)-0.5),0.0,1.0);
+        bool merge=i+1<count && axis_cell(a,size)==axis_cell(b,size);
+        pos[n]=merge?(a+b)*0.5:a;
+        weight[n]=merge?2.0:1.0;
+        ++n;i+=merge?2:1;
+    }
+    return n;
+}
+vec4 merged_linear(sampler2D tex,vec2 uv,vec2 dx,vec2 dy,vec2 sz,int nx,int ny) {
+    float xs[4],ys[4],wx[4],wy[4];
+    int cx=make_taps(uv.x,dx.x,sz.x,nx,xs,wx);
+    int cy=make_taps(uv.y,dy.y,sz.y,ny,ys,wy);
+    vec4 sum=vec4(0.0);
+    for(int j=0;j<cy;++j)for(int i=0;i<cx;++i)
+        sum+=fetch_linear(tex,0,vec2(xs[i],ys[j]))*(wx[i]*wy[j]);
+    return sum/float(nx*ny);
+}
+vec4 sample_linear(sampler2D tex, int decode, vec2 sample_uv, vec2 dx, vec2 dy) {
+    vec2 tex_sz = vec2(textureSize(tex, 0));
+    // Axis-aligned separable warp: one nonzero component per derivative.
+    float max_span = max(abs(dx.x)*tex_sz.x, abs(dy.y)*tex_sz.y);
+
+    ACC_TYPE acc = ACC_TYPE(0.0);
+    if(max_span<=1.25) return fetch_linear(tex,decode,sample_uv);
+    if(kMergeTaps!=0u && decode==0) {
+        int cap=pc.sample_quality==0u?4:pc.sample_quality==1u?3:2;
+        vec2 footprint=vec2(abs(dx.x)*tex_sz.x,abs(dy.y)*tex_sz.y);
+        int nx=min(cap,(pc.anisotropic!=0u?footprint.x:max_span)<=1.25?1:(pc.anisotropic!=0u?footprint.x:max_span)<=2.75?2:4);
+        int ny=min(cap,(pc.anisotropic!=0u?footprint.y:max_span)<=1.25?1:(pc.anisotropic!=0u?footprint.y:max_span)<=2.75?2:4);
+        return merged_linear(tex,sample_uv,dx,dy,tex_sz,nx,ny);
+    }
+    if(pc.anisotropic!=0u) {
+        // Sample independently along each axis. Keep the same per-axis thresholds
+        // and symmetric footprint; avoid over-filtering the sharper axis.
+        vec2 footprint=vec2(abs(dx.x)*tex_sz.x,abs(dy.y)*tex_sz.y);
+        int cap=pc.sample_quality==0u?4:pc.sample_quality==1u?3:2;
+        int nx=min(cap,footprint.x<=1.25?1:footprint.x<=2.75?2:4);
+        int ny=min(cap,footprint.y<=1.25?1:footprint.y<=2.75?2:4);
+        for(int j=0;j<ny;++j)for(int i=0;i<nx;++i) {
+            float ox=(float(i)+0.5)/float(nx)-0.5;
+            float oy=(float(j)+0.5)/float(ny)-0.5;
+            acc+=ACC_TYPE(fetch_linear(tex,decode,clamp(sample_uv+dx*ox+dy*oy,vec2(0.0),vec2(1.0))));
+        }
+        return vec4(acc)/float(nx*ny);
+    }
+    if (max_span <= 2.75 || pc.sample_quality >= 2u) {
+        // Moderate minification (1.25x..2.75x): 2x2 stratified supersampling (+/-0.25 px)
+        const float o[2] = float[2](-0.25, 0.25);
+        for (int j = 0; j < 2; ++j) {
+            for (int i = 0; i < 2; ++i) {
+                acc += ACC_TYPE(fetch_linear(tex, decode, clamp(sample_uv + dx * o[i] + dy * o[j], vec2(0.0), vec2(1.0))));
+            }
+        }
+        return vec4(acc)*0.25;
+    } else if(pc.sample_quality==1u) {
+        // Intermediate peripheral filter: 3x3 box, same symmetric footprint.
+        for(int j=-1;j<=1;++j)for(int i=-1;i<=1;++i)
+            acc+=ACC_TYPE(fetch_linear(tex,decode,clamp(sample_uv+dx*(float(i)/3.0)+dy*(float(j)/3.0),vec2(0.0),vec2(1.0))));
+        return vec4(acc)*(1.0/9.0);
+    } else {
+        // Strong minification in outer periphery/floor (2.75x..16x): 4x4 stratified box filter
+        const float o[4] = float[4](-0.375, -0.125, 0.125, 0.375);
+        for (int j = 0; j < 4; ++j) {
+            for (int i = 0; i < 4; ++i) {
+                acc += ACC_TYPE(fetch_linear(tex, decode, clamp(sample_uv + dx * o[i] + dy * o[j], vec2(0.0), vec2(1.0))));
+            }
+        }
+        return vec4(acc)*0.0625;
+    }
+
+    return vec4(acc);
+}
+// Constant sampler indices avoid requiring shaderSampledImageArrayDynamicIndexing.
+vec4 layer_sample(uint layer, vec2 uv, vec2 dx, vec2 dy) {
+    vec4 b = pc.bounds[layer];
+    vec2 span = vec2(b.y-b.x,b.w-b.z);
+    vec2 pos = vec2(b.x,b.z)+uv*span;
+    dx*=span; dy*=span;
+    switch(layer) {
+    case 0u: return sample_linear(u_eye_tex[0],pc.decode_srgb[0],pos,dx,dy);
+    case 1u: return sample_linear(u_eye_tex[1],pc.decode_srgb[1],pos,dx,dy);
+    case 2u: return sample_linear(u_eye_tex[2],pc.decode_srgb[2],pos,dx,dy);
+    default: return sample_linear(u_eye_tex[3],pc.decode_srgb[3],pos,dx,dy);
+    }
+}
+vec3 composite_rgb(vec2 uv, vec2 dx, vec2 dy) {
+    // Single UNORM tap: decoding and then encoding sRGB cancel. This is
+    // valid only without linear-light averaging or alpha composition.
+    if(kLayerLimit==1u && pc.decode_srgb[0]!=0) {
+        vec4 b=pc.bounds[0];
+        vec2 span=vec2(b.y-b.x,b.w-b.z);
+        vec2 sz=vec2(textureSize(u_eye_tex[0],0));
+        float footprint=max(abs(dx.x*span.x)*sz.x,abs(dy.y*span.y)*sz.y);
+        if(footprint<=1.25)
+            return clamp(textureLod(u_eye_tex[0],vec2(b.x,b.z)+uv*span,0.0).rgb,vec3(0.0),vec3(1.0));
+    }
+    vec3 rgb=layer_sample(0u,uv,dx,dy).rgb;
+    // Match the graphics pipeline's straight-alpha source-over blend in linear light.
+    for(uint layer=1u; layer<min(pc.layer_count,kLayerLimit); ++layer) {
+        vec4 over=layer_sample(layer,uv,dx,dy);
+        rgb=mix(rgb,over.rgb,over.a);
+    }
+    return linear_to_srgb(rgb);
+}
+vec3 rgb_to_yuv(vec3 rgb) {
+    float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+    return vec3(y, (rgb.b-y)/1.8556 + 128.0/255.0, (rgb.r-y)/1.5748 + 128.0/255.0);
+}
+uint byte_value(float x) { return uint(round(clamp(x,0.0,1.0)*255.0)); }
+uint pack4(vec4 x) {
+    return byte_value(x.x) | (byte_value(x.y)<<8u) | (byte_value(x.z)<<16u) | (byte_value(x.w)<<24u);
+}
+#ifdef LUT_PASS
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if(i<pc.width)
+        axis_table.coord[i]=map_axis((float(i)+0.5)/float(pc.width),pc.gaze.x);
+    else if(i<pc.width+pc.height) {
+        uint y=i-pc.width;
+        axis_table.coord[i]=map_axis((float(y)+0.5)/float(pc.height),pc.gaze.y);
+    }
+}
+#else
+void main() {
+    uvec2 group_origin=gl_WorkGroupID.xy*uvec2(WG_X*4,WG_Y*2);
+    uvec2 logical=gl_LocalInvocationID.xy;
+    float xs[4],ys[2];
+#ifdef WARP_COORD
+    // Do not assume local invocation indices equal subgroup lane indices.
+    // Assign output ownership using the subgroup's logical lane instead.
+    if(gl_SubgroupSize==32u && gl_NumSubgroups==2u) {
+        uint lane=gl_SubgroupInvocationID;
+        uint idx=gl_SubgroupID*32u+lane;
+        logical=uvec2(idx%uint(WG_X),idx/uint(WG_X));
+        uint x=min(group_origin.x+lane,pc.width-1u);
+        float xa=pc.use_lut!=0u?axis_table.coord[x]:map_axis((float(x)+0.5)/float(pc.width),pc.gaze.x);
+#if WG_X == 16
+        uint x2=min(group_origin.x+lane+32u,pc.width-1u);
+        float xb=pc.use_lut!=0u?axis_table.coord[x2]:map_axis((float(x2)+0.5)/float(pc.width),pc.gaze.x);
+#endif
+        uint rows=32u/uint(WG_X);
+        uint y=min(group_origin.y+gl_SubgroupID*rows*2u+min(lane,rows*2u-1u),pc.height-1u);
+        float ya=pc.use_lut!=0u?axis_table.coord[pc.width+y]:map_axis((float(y)+0.5)/float(pc.height),pc.gaze.y);
+        for(uint k=0u;k<4u;++k) {
+            uint src=logical.x*4u+k;
+            float v=subgroupShuffle(xa,src%32u);
+#if WG_X == 16
+            float w=subgroupShuffle(xb,src%32u);
+            xs[k]=src<32u?v:w;
+#else
+            xs[k]=v;
+#endif
+        }
+        for(uint k=0u;k<2u;++k)ys[k]=subgroupShuffle(ya,(logical.y%rows)*2u+k);
+    } else
+#endif
+    {
+        uint lane=gl_LocalInvocationIndex;
+        if(lane<uint(WG_X*4)) {
+            uint x=min(group_origin.x+lane,pc.width-1u);
+            group_x[lane]=pc.use_lut!=0u?axis_table.coord[x]:
+                map_axis((float(x)+0.5)/float(pc.width),pc.gaze.x);
+        }
+        if(lane<uint(WG_Y*2)) {
+            uint y=min(group_origin.y+lane,pc.height-1u);
+            group_y[lane]=pc.use_lut!=0u?axis_table.coord[pc.width+y]:
+                map_axis((float(y)+0.5)/float(pc.height),pc.gaze.y);
+        }
+        barrier();
+        for(uint k=0u;k<4u;++k)xs[k]=group_x[logical.x*4u+k];
+        for(uint k=0u;k<2u;++k)ys[k]=group_y[logical.y*2u+k];
+    }
+    uvec2 origin=group_origin+logical*uvec2(4,2);
+    if(origin.x>=pc.width||origin.y>=pc.height)return;
+    uint row_words=pc.pitch/4u;
+    uint luma=pc.base_words+origin.y*row_words+origin.x/4u;
+    uint chroma=pc.base_words+pc.height*row_words+(origin.y/2u)*row_words+origin.x/4u;
+    uint top=0u,bottom=0u,uv_word=0u;
+    float y0=ys[0], y1=ys[1];
+    vec2 dy=vec2(0.0,y1-y0);
+    // Keep one 2x2 quad live at a time, rather than eight RGB/YUV triples.
+    for(uint pair=0u;pair<2u;++pair) {
+        uint k=pair*2u;
+        float x0=xs[k],x1=xs[k+1u];
+        vec2 dx=vec2(x1-x0,0.0);
+        vec3 a=rgb_to_yuv(composite_rgb(vec2(x0,y0),dx,dy));
+        vec3 b=rgb_to_yuv(composite_rgb(vec2(x1,y0),dx,dy));
+        vec3 c=rgb_to_yuv(composite_rgb(vec2(x0,y1),dx,dy));
+        vec3 e=rgb_to_yuv(composite_rgb(vec2(x1,y1),dx,dy));
+        vec2 uv=(a.yz+b.yz+c.yz+e.yz)*0.25;
+        uint shift=pair*16u;
+        top|=(byte_value(a.x)|(byte_value(b.x)<<8u))<<shift;
+        bottom|=(byte_value(c.x)|(byte_value(e.x)<<8u))<<shift;
+        uv_word|=(byte_value(uv.x)|(byte_value(uv.y)<<8u))<<shift;
+    }
+    output_nv12.words[luma]=top;
+    output_nv12.words[luma+row_words]=bottom;
+    output_nv12.words[chroma]=uv_word;
+}
+#endif

@@ -12,6 +12,7 @@
 #pragma once
 
 #include "third_party/nvEncodeAPI.h"
+#include "cuda_timeline_abi.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -21,6 +22,7 @@
 #include <unistd.h>
 #include <vector>
 #include <string>
+#include <cstddef>
 
 namespace pico_nvenc {
 
@@ -92,10 +94,12 @@ public:
               int& ext_mem_fd, uint64_t ext_mem_size, uint64_t buf_size,
               uint32_t eye_w, uint32_t eye_h, uint32_t fps,
               uint32_t codec, uint32_t per_eye_bitrate_kbps,
-              std::string* err_out = nullptr, uint32_t desktop_pitch = 0, bool desktop_limited = false) {
+              std::string* err_out = nullptr, uint32_t desktop_pitch = 0, bool desktop_limited = false, uint32_t stereo_nv12_pitch = 0) {
         Shutdown();
         desktop_pitch_ = desktop_pitch;
         desktop_limited_ = desktop_pitch != 0 && desktop_limited;
+        stereo_nv12_pitch_ = desktop_pitch ? 0u : stereo_nv12_pitch;
+        if (stereo_nv12_pitch_ && ((eye_w | eye_h | stereo_nv12_pitch_) & 1u || stereo_nv12_pitch_ < eye_w)) return false;
 
         auto fail = [&](const char* msg) -> bool {
             if (err_out) *err_out = msg;
@@ -134,7 +138,7 @@ public:
             }
         }
 
-        if (desktop_pitch_ && (!has_uuid || !matched_uuid)) return fail("Vulkan/CUDA GPU UUID mismatch");
+        if (!has_uuid || !matched_uuid) return fail("Vulkan/CUDA GPU UUID mismatch");
 
         // Explicit CUDA driver scheduling policy for mobile NVIDIA desktops.
         // Default AUTO remains unchanged; blocking reduces CPU polling at a
@@ -155,7 +159,7 @@ public:
         hd.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD;
         hd.handle.fd = ext_mem_fd;
         hd.size = ext_mem_size;
-        hd.flags = desktop_pitch_ ? 1u : 0u; // CUDA dedicated external memory
+        hd.flags = 1u; // CUDA dedicated external memory (both Vulkan exporters use dedicated allocations)
         if (pfn_cu_import_ext_mem_(&ext_mem_, &hd) != CUDA_SUCCESS) {
             PopCtx();
             return fail("cuImportExternalMemory(OPAQUE_FD) failed");
@@ -179,7 +183,8 @@ public:
             return fail("NvEncodeAPICreateInstance failed");
         }
 
-        const uint64_t eye_stride_bytes = desktop_pitch_ ? uint64_t(desktop_pitch_) * eye_h * 3 / 2 : uint64_t(eye_w) * eye_h * 4;
+        const uint32_t nv12_pitch = desktop_pitch_ ? desktop_pitch_ : stereo_nv12_pitch_;
+        const uint64_t eye_stride_bytes = nv12_pitch ? uint64_t(nv12_pitch) * eye_h * 3 / 2 : uint64_t(eye_w) * eye_h * 4;
         const int session_count = desktop_pitch_ ? 1 : 2;
         if (buf_size < eye_stride_bytes * session_count) {
             PopCtx();
@@ -251,59 +256,135 @@ public:
         return true;
     }
 
-    // Synchronously encode one eye directly from VRAM into `out_nal`.
-    // `out_is_idr` is set true when NVENC emitted an IDR/I-frame with SPS/PPS headers.
+    struct BitstreamView {
+        const uint8_t* data=nullptr;
+        size_t size=0;
+        bool idr=false;
+    };
+
+    // The callback borrows both host-visible NVENC bitstreams. It must finish
+    // consuming them before returning and must not retain pointers or reenter
+    // the encoder. Both output locks and input mappings are always retired.
+    template<class Consumer>
+    bool WithStereoBitstreams(bool force_idr,unsigned slot,Consumer&& consume) {
+        if(!ready_ || desktop_pitch_ || slot>1 || (slot && !stereo_second_ptr_) || !PushCtx())
+            return false;
+        PendingEye l{},r{};
+        const bool submitted_l=SubmitEye(0,force_idr,l,false,slot);
+        const bool submitted_r=SubmitEye(1,force_idr,r,false,slot);
+        LockedEye left{},right{};
+        const bool ok_l=LockEye(0,submitted_l,left);
+        const bool ok_r=LockEye(1,submitted_r,right);
+        bool ok=ok_l && ok_r;
+        if(ok) {
+            try { consume(left.view,right.view); }
+            catch(...) { ok=false; }
+        }
+        // Even when one eye fails or the consumer throws, retire both.
+        const bool retired_l=RetireEye(0,l,left);
+        const bool retired_r=RetireEye(1,r,right);
+        PopCtx();
+        return ok && retired_l && retired_r;
+    }
+
+    // Compatibility API for callers requiring an owning byte buffer.
+    bool EncodeStereo(bool force_idr,std::vector<uint8_t>& left,std::vector<uint8_t>& right,
+                      bool& idr_l,bool& idr_r,unsigned slot=0) {
+        left.clear();right.clear();idr_l=idr_r=false;
+        return WithStereoBitstreams(force_idr,slot,[&](BitstreamView l,BitstreamView r) {
+            left.assign(l.data,l.data+l.size);
+            right.assign(r.data,r.data+r.size);
+            idr_l=l.idr;idr_r=r.idr;
+        });
+    }
+
+    // A second dedicated Vulkan allocation, registered with the SAME stereo sessions.
+    // No duplicated encoder sessions and no device-to-device pixel copy.
+    bool EnableStereoSecondSlot(int& fd, uint64_t allocation, uint64_t bytes) {
+        if (!ready_ || desktop_pitch_ || !stereo_nv12_pitch_ || stereo_second_ptr_ ||
+            fd<0 || bytes!=uint64_t(stereo_nv12_pitch_)*height_*3u || allocation<bytes || !PushCtx())
+            return false;
+        auto cleanup=[&] {
+            for(auto& eye:eyes_) {
+                if(eye.second_registered) nv_fns_.nvEncUnregisterResource(eye.encoder,eye.second_registered);
+                eye.second_registered=nullptr;
+            }
+            if(stereo_second_ptr_) pfn_cu_mem_free_(stereo_second_ptr_);
+            stereo_second_ptr_=0;
+            if(stereo_second_mem_) pfn_cu_destroy_ext_mem_(stereo_second_mem_);
+            stereo_second_mem_=nullptr;
+            PopCtx();
+            return false;
+        };
+        CUDA_EXTERNAL_MEMORY_HANDLE_DESC hd{};
+        hd.type=CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD;
+        hd.handle.fd=fd; hd.size=allocation; hd.flags=1u;
+        if(pfn_cu_import_ext_mem_(&stereo_second_mem_,&hd)!=CUDA_SUCCESS) {
+            stereo_second_mem_=nullptr; PopCtx(); return false;
+        }
+        fd=-1;
+        CUDA_EXTERNAL_MEMORY_BUFFER_DESC bd{};
+        bd.size=bytes;
+        if(pfn_cu_ext_mem_map_buf_(&stereo_second_ptr_,stereo_second_mem_,&bd)!=CUDA_SUCCESS || !stereo_second_ptr_)
+            return cleanup();
+        for(unsigned eye=0;eye<2;++eye) {
+            NV_ENC_REGISTER_RESOURCE reg{};
+            reg.version=NV_ENC_REGISTER_RESOURCE_VER;
+            reg.resourceType=NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
+            reg.width=width_;reg.height=height_;reg.pitch=stereo_nv12_pitch_;
+            reg.resourceToRegister=reinterpret_cast<void*>(stereo_second_ptr_+eye*(bytes/2));
+            reg.bufferFormat=NV_ENC_BUFFER_FORMAT_NV12;reg.bufferUsage=NV_ENC_INPUT_IMAGE;
+            if(nv_fns_.nvEncRegisterResource(eyes_[eye].encoder,&reg)!=NV_ENC_SUCCESS)
+                return cleanup();
+            eyes_[eye].second_registered=reg.registeredResource;
+        }
+        PopCtx();
+        return true;
+    }
+
+    // Import timeline semaphores in the encoder's existing CUDA context.
+    // CUDA takes ownership of fd on successful import.
+    bool ImportStereoTimeline(unsigned slot,int& fd) {
+        if(!ready_||desktop_pitch_||slot>1||fd<0||stereo_timeline_[slot]||!PushCtx())return false;
+        timeline_import_=reinterpret_cast<decltype(timeline_import_)>(::dlsym(cuda_lib_,"cuImportExternalSemaphore"));
+        timeline_wait_=reinterpret_cast<decltype(timeline_wait_)>(::dlsym(cuda_lib_,"cuWaitExternalSemaphoresAsync"));
+        timeline_signal_=reinterpret_cast<decltype(timeline_signal_)>(::dlsym(cuda_lib_,"cuSignalExternalSemaphoresAsync"));
+        timeline_destroy_=reinterpret_cast<decltype(timeline_destroy_)>(::dlsym(cuda_lib_,"cuDestroyExternalSemaphore"));
+        timeline_sync_=reinterpret_cast<decltype(timeline_sync_)>(::dlsym(cuda_lib_,"cuStreamSynchronize"));
+        bool ok=false;
+        if(timeline_import_&&timeline_wait_&&timeline_signal_&&timeline_destroy_&&timeline_sync_) {
+            TimelineHandleDesc desc{};desc.type=kTimelineFdType;desc.handle.fd=fd;
+            ok=timeline_import_(&stereo_timeline_[slot],&desc)==CUDA_SUCCESS;
+            if(ok)fd=-1;else stereo_timeline_[slot]=nullptr;
+        }
+        PopCtx();return ok;
+    }
+    bool WaitStereoTimeline(unsigned slot,uint64_t value) {
+        if(slot>1||!value||!stereo_timeline_[slot]||!PushCtx())return false;
+        TimelineWaitParams params{};params.params.value=value;
+        // NVENC is a separate engine, not an ordinary CUDA stream kernel.
+        // Complete the CUDA wait before mapping/submitting an encoder input.
+        bool ok=timeline_wait_(&stereo_timeline_[slot],&params,1,nullptr)==CUDA_SUCCESS;
+        if(ok)ok=timeline_sync_(nullptr)==CUDA_SUCCESS;
+        PopCtx();return ok;
+    }
+    bool SignalStereoTimeline(unsigned slot,uint64_t value) {
+        if(slot>1||!value||!stereo_timeline_[slot]||!PushCtx())return false;
+        TimelineSignalParams params{};params.params.value=value;
+        bool ok=timeline_signal_(&stereo_timeline_[slot],&params,1,nullptr)==CUDA_SUCCESS;
+        if(ok)ok=timeline_sync_(nullptr)==CUDA_SUCCESS;
+        PopCtx();return ok;
+    }
+
+    // Synchronous single-eye path (also used by the native desktop encoder).
     bool EncodeEye(int eye, bool force_idr, std::vector<uint8_t>& out_nal, bool& out_is_idr, bool snapshot=false) {
         out_nal.clear();
         out_is_idr = false;
-        if (!ready_ || (eye != 0 && eye != 1)) return false;
-        auto& s = eyes_[eye];
-        if (!s.encoder || !s.registered || !s.bitstream) return false;
-
-        if (!PushCtx()) return false;
-
-        NV_ENC_MAP_INPUT_RESOURCE map_params{};
-        map_params.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
-        if (snapshot && (!desktop_pitch_ || eye!=0 || !snapshot_registered_)) {PopCtx();return false;}
-        map_params.registeredResource = snapshot ? snapshot_registered_ : s.registered;
-        if (nv_fns_.nvEncMapInputResource(s.encoder, &map_params) != NV_ENC_SUCCESS) {
-            PopCtx();
-            return false;
-        }
-
-        NV_ENC_PIC_PARAMS pic{};
-        pic.version = NV_ENC_PIC_PARAMS_VER;
-        pic.inputWidth = width_;
-        pic.inputHeight = height_;
-        pic.inputPitch = desktop_pitch_ ? desktop_pitch_ : width_ * 4u;
-        pic.encodePicFlags = force_idr ? (NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS) : 0u;
-        pic.frameIdx = s.frame_idx++;
-        pic.inputTimeStamp = s.frame_idx;
-        pic.inputDuration = 1;
-        pic.inputBuffer = map_params.mappedResource;
-        pic.outputBitstream = s.bitstream;
-        pic.bufferFmt = map_params.mappedBufferFmt;
-        pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
-
-        NVENCSTATUS enc_rc = nv_fns_.nvEncEncodePicture(s.encoder, &pic);
-        bool ok = false;
-        if (enc_rc == NV_ENC_SUCCESS) {
-            NV_ENC_LOCK_BITSTREAM lock{};
-            lock.version = NV_ENC_LOCK_BITSTREAM_VER;
-            lock.outputBitstream = s.bitstream;
-            if (nv_fns_.nvEncLockBitstream(s.encoder, &lock) == NV_ENC_SUCCESS) {
-                if (lock.bitstreamSizeInBytes > 0 && lock.bitstreamBufferPtr) {
-                    const auto* ptr = static_cast<const uint8_t*>(lock.bitstreamBufferPtr);
-                    out_nal.assign(ptr, ptr + lock.bitstreamSizeInBytes);
-                    out_is_idr = (lock.pictureType == NV_ENC_PIC_TYPE_IDR ||
-                                  lock.pictureType == NV_ENC_PIC_TYPE_I);
-                    ok = true;
-                }
-                nv_fns_.nvEncUnlockBitstream(s.encoder, s.bitstream);
-            }
-        }
-
-        nv_fns_.nvEncUnmapInputResource(s.encoder, map_params.mappedResource);
+        if (!ready_ || (eye != 0 && eye != 1) ||
+            (snapshot && (!desktop_pitch_ || eye != 0 || !snapshot_registered_)) || !PushCtx()) return false;
+        PendingEye pending{};
+        const bool submitted = SubmitEye(eye, force_idr, pending, snapshot);
+        const bool ok = FinishEye(eye, pending, submitted, out_nal, out_is_idr);
         PopCtx();
         return ok;
     }
@@ -377,6 +458,7 @@ public:
         if (cu_ctx_ && pfn_cu_ctx_push_) {
             pfn_cu_ctx_push_(cu_ctx_);
         }
+        for(auto& sem:stereo_timeline_) {if(sem && timeline_destroy_)timeline_destroy_(sem);sem=nullptr;}
         if(snapshot_registered_ && eyes_[0].encoder && nv_fns_.nvEncUnregisterResource)
             nv_fns_.nvEncUnregisterResource(eyes_[0].encoder,snapshot_registered_);
         snapshot_registered_=nullptr;
@@ -387,6 +469,8 @@ public:
         for (int eye = 0; eye < 2; ++eye) {
             auto& s = eyes_[eye];
             if (s.encoder) {
+                if (s.second_registered && nv_fns_.nvEncUnregisterResource)
+                    nv_fns_.nvEncUnregisterResource(s.encoder,s.second_registered);
                 if (s.registered && nv_fns_.nvEncUnregisterResource) {
                     nv_fns_.nvEncUnregisterResource(s.encoder, s.registered);
                 }
@@ -399,6 +483,10 @@ public:
             }
             s = {};
         }
+        if(stereo_second_ptr_) pfn_cu_mem_free_(stereo_second_ptr_);
+        stereo_second_ptr_=0;
+        if(stereo_second_mem_) pfn_cu_destroy_ext_mem_(stereo_second_mem_);
+        stereo_second_mem_=nullptr;
         if (dev_ptr_ && pfn_cu_mem_free_) {
             pfn_cu_mem_free_(dev_ptr_);
             dev_ptr_ = 0;
@@ -440,11 +528,93 @@ private:
     struct EyeSession {
         void* encoder = nullptr;
         NV_ENC_REGISTERED_PTR registered = nullptr;
+        NV_ENC_REGISTERED_PTR second_registered = nullptr;
         NV_ENC_OUTPUT_PTR bitstream = nullptr;
         uint32_t frame_idx = 0;
         NV_ENC_CONFIG enc_cfg{};
         NV_ENC_INITIALIZE_PARAMS init_params{};
     };
+
+    struct PendingEye {
+        NV_ENC_INPUT_PTR mapped = nullptr;
+    };
+
+    // Caller holds the CUDA context until FinishEye retires the mapping.
+    bool SubmitEye(int eye, bool force_idr, PendingEye& pending, bool snapshot=false, unsigned slot=0) {
+        auto& s = eyes_[eye];
+        if (!s.encoder || !s.registered || !s.bitstream) return false;
+        NV_ENC_MAP_INPUT_RESOURCE map_params{};
+        map_params.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
+        map_params.registeredResource = snapshot ? snapshot_registered_ : (slot ? s.second_registered : s.registered);
+        if(!map_params.registeredResource) return false;
+        if (nv_fns_.nvEncMapInputResource(s.encoder, &map_params) != NV_ENC_SUCCESS)
+            return false;
+        pending.mapped = map_params.mappedResource;
+
+        NV_ENC_PIC_PARAMS pic{};
+        pic.version = NV_ENC_PIC_PARAMS_VER;
+        pic.inputWidth = width_;
+        pic.inputHeight = height_;
+        pic.inputPitch = desktop_pitch_ ? desktop_pitch_ : (stereo_nv12_pitch_ ? stereo_nv12_pitch_ : width_ * 4u);
+        pic.encodePicFlags = force_idr ? (NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS) : 0u;
+        pic.frameIdx = s.frame_idx++;
+        pic.inputTimeStamp = s.frame_idx;
+        pic.inputDuration = 1;
+        pic.inputBuffer = pending.mapped;
+        pic.outputBitstream = s.bitstream;
+        pic.bufferFmt = map_params.mappedBufferFmt;
+        pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
+        return nv_fns_.nvEncEncodePicture(s.encoder, &pic) == NV_ENC_SUCCESS;
+    }
+
+    struct LockedEye {
+        BitstreamView view{};
+        bool locked=false;
+    };
+
+    bool LockEye(int eye,bool submitted,LockedEye& out) {
+        if(!submitted)return false;
+        auto& s=eyes_[eye];
+        NV_ENC_LOCK_BITSTREAM lock{};
+        lock.version=NV_ENC_LOCK_BITSTREAM_VER;
+        lock.outputBitstream=s.bitstream;
+        if(nv_fns_.nvEncLockBitstream(s.encoder,&lock)!=NV_ENC_SUCCESS)return false;
+        out.locked=true;
+        if(!lock.bitstreamSizeInBytes || !lock.bitstreamBufferPtr)return false;
+        out.view.data=static_cast<const uint8_t*>(lock.bitstreamBufferPtr);
+        out.view.size=lock.bitstreamSizeInBytes;
+        out.view.idr=lock.pictureType==NV_ENC_PIC_TYPE_IDR || lock.pictureType==NV_ENC_PIC_TYPE_I;
+        return true;
+    }
+
+    bool RetireEye(int eye,PendingEye& pending,LockedEye& out) {
+        auto& s=eyes_[eye];
+        bool ok=true;
+        if(out.locked) {
+            ok=nv_fns_.nvEncUnlockBitstream(s.encoder,s.bitstream)==NV_ENC_SUCCESS;
+            out={};
+        }
+        if(pending.mapped) {
+            const bool unmapped=nv_fns_.nvEncUnmapInputResource(s.encoder,pending.mapped)==NV_ENC_SUCCESS;
+            pending.mapped=nullptr;
+            ok=ok && unmapped;
+        }
+        return ok;
+    }
+
+    bool FinishEye(int eye,PendingEye& pending,bool submitted,
+                   std::vector<uint8_t>& out_nal,bool& out_is_idr) {
+        LockedEye locked{};
+        bool ok=LockEye(eye,submitted,locked);
+        if(ok) {
+            try {
+                out_nal.assign(locked.view.data,locked.view.data+locked.view.size);
+                out_is_idr=locked.view.idr;
+            } catch(...) { ok=false; }
+        }
+        const bool retired=RetireEye(eye,pending,locked);
+        return ok && retired;
+    }
 
     bool PushCtx() {
         return cu_ctx_ && pfn_cu_ctx_push_ && (pfn_cu_ctx_push_(cu_ctx_) == CUDA_SUCCESS);
@@ -630,9 +800,9 @@ private:
         reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
         reg.width = w;
         reg.height = h;
-        reg.pitch = desktop_pitch_ ? desktop_pitch_ : w * 4u;
+        reg.pitch = desktop_pitch_ ? desktop_pitch_ : (stereo_nv12_pitch_ ? stereo_nv12_pitch_ : w * 4u);
         reg.resourceToRegister = reinterpret_cast<void*>(eye_ptr);
-        reg.bufferFormat = desktop_pitch_ ? NV_ENC_BUFFER_FORMAT_NV12 : NV_ENC_BUFFER_FORMAT_ABGR;
+        reg.bufferFormat = (desktop_pitch_ || stereo_nv12_pitch_) ? NV_ENC_BUFFER_FORMAT_NV12 : NV_ENC_BUFFER_FORMAT_ABGR;
         reg.bufferUsage = NV_ENC_INPUT_IMAGE;
         st = nv_fns_.nvEncRegisterResource(s.encoder, &reg);
         if (st != NV_ENC_SUCCESS) {
@@ -674,6 +844,12 @@ private:
     using PFN_cuMemFree = CUresult (*)(CUdeviceptr);
     using PFN_NvEncodeAPICreateInstance = NVENCSTATUS (*)(NV_ENCODE_API_FUNCTION_LIST*);
 
+    void* stereo_timeline_[2]{};
+    CUresult (*timeline_import_)(void**,const TimelineHandleDesc*)=nullptr;
+    CUresult (*timeline_wait_)(void* const*,const TimelineWaitParams*,unsigned,void*)=nullptr;
+    CUresult (*timeline_signal_)(void* const*,const TimelineSignalParams*,unsigned,void*)=nullptr;
+    CUresult (*timeline_destroy_)(void*)=nullptr;
+    CUresult (*timeline_sync_)(void*)=nullptr;
     void* cuda_lib_ = nullptr;
     void* nvenc_lib_ = nullptr;
     bool libs_loaded_ = false;
@@ -695,6 +871,8 @@ private:
     CUcontext cu_ctx_ = nullptr;
     CUexternalMemory ext_mem_ = nullptr;
     CUdeviceptr dev_ptr_ = 0;
+    CUdeviceptr stereo_second_ptr_=0;
+    CUexternalMemory stereo_second_mem_=nullptr;
     CUdeviceptr snapshot_ptr_=0;
     CUexternalMemory snapshot_ext_mem_=nullptr;
     NV_ENC_REGISTERED_PTR snapshot_registered_=nullptr;
@@ -711,6 +889,7 @@ private:
     uint32_t codec_ = 0;
     uint32_t bitrate_kbps_ = 0;
     uint32_t desktop_pitch_ = 0;
+    uint32_t stereo_nv12_pitch_ = 0;
     bool desktop_limited_ = false;
 };
 

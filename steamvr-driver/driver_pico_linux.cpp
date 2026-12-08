@@ -23,6 +23,28 @@
 #include "hand_gestures.h"
 #include "swap_index.h"
 #include "stream_aadt_spv.h"
+#include <stream_aadt_nv12_generated.h>
+#include <stream_aadt_nv12_wide_generated.h>
+#include <stream_aadt_nv12_lut_generated.h>
+#include <stream_aadt_nv12_half_generated.h>
+#include <stream_aadt_nv12_halfwide_generated.h>
+#include <stream_aadt_nv12_warp_generated.h>
+#include <stream_aadt_nv12_warpwide_generated.h>
+#include <stream_aadt_nv12_halfwarp_generated.h>
+#include <stream_aadt_nv12_halfwarpwide_generated.h>
+#include "aadt_axis_table.h"
+#include "sampling_quality.h"
+#include "tile_tuner.h"
+#include "external_timeline_slot.h"
+#include "frame_read_tracker.h"
+#include "capture_completion.h"
+#include "vr_perf_options.h"
+#include "vr_perf_cache.h"
+#include "stereo_nv12_layout.h"
+#include "single_flight_worker.h"
+#include "encoded_socket_write.h"
+#include "gpu_timestamp.h"
+#include <array>
 
 #include <algorithm>
 #include <atomic>
@@ -40,6 +62,7 @@
 #include <mutex>
 #include <poll.h>
 #include <string>
+#include <span>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -241,6 +264,19 @@ struct StreamAadtPush {
     int32_t aadt_mode;   // 0 = ET+Fixed, 1 = Fixed only (10.6.6 Curve 1/2), 2 = plain copy
 };
 static_assert(sizeof(StreamAadtPush) == 36, "StreamAadtPush must be 36 bytes");
+constexpr uint32_t kFusedNv12Layers = 4;
+struct StreamNv12Push {
+    float bounds[kFusedNv12Layers][4];
+    int32_t decode_srgb[kFusedNv12Layers];
+    float gaze[2];
+    int32_t large_size, aadt_mode;
+    uint32_t width, height, pitch, base_words, layer_count, sample_quality, use_lut, anisotropic;
+};
+static_assert(sizeof(StreamNv12Push) == 128, "StreamNv12Push ABI");
+static_assert(offsetof(StreamNv12Push, gaze)==80 && offsetof(StreamNv12Push, width)==96 &&
+              offsetof(StreamNv12Push, layer_count)==112 && offsetof(StreamNv12Push,sample_quality)==116 && offsetof(StreamNv12Push,use_lut)==120 &&
+              offsetof(StreamNv12Push,anisotropic)==124, "StreamNv12Push offsets");
+
 
 // KeyStateBitmask from ps_common.pdb
 constexpr uint32_t kBtnAXClick = 1u << 0;
@@ -1049,10 +1085,7 @@ public:
         std::lock_guard<std::mutex> elk(enc_mu_);
         std::lock_guard<std::mutex> plk(present_mu_);
         ++swap_generation_;
-        if (fence_in_flight_ && device_ && fence_ && pfn_wait_fences_) {
-            pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
-            fence_in_flight_ = false;
-        }
+        if(!RetireCaptureFenceLocked(UINT64_MAX))return;
         auto it = std::find_if(swap_sets_.begin(), swap_sets_.end(), [h](const SwapSet& s) {
             return s.handles[0] == h || s.handles[1] == h || s.handles[2] == h;
         });
@@ -1068,10 +1101,7 @@ public:
         std::lock_guard<std::mutex> elk(enc_mu_);
         std::lock_guard<std::mutex> plk(present_mu_);
         ++swap_generation_;
-        if (fence_in_flight_ && device_ && fence_ && pfn_wait_fences_) {
-            pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
-            fence_in_flight_ = false;
-        }
+        if(!RetireCaptureFenceLocked(UINT64_MAX))return;
         for (auto it = swap_sets_.begin(); it != swap_sets_.end();) {
             if (it->pid == pid) {
                 for (auto sh : it->handles) {
@@ -1391,6 +1421,7 @@ public:
             uint64_t dp_tl_vals[kMaxTlSems]{};
             uint32_t dp_tl_cnt = 0;
             std::lock_guard<std::mutex> elk(enc_mu_);
+            DrainAsyncNvencLocked();
             pico_dp::LinuxDpDirectOutput::DpEyeLayerInput dp_inputs[pico_dp::LinuxDpDirectOutput::kMaxDpLayers]{};
             uint32_t dp_input_cnt = 0;
             bool primary_comp_owned = false;
@@ -1435,12 +1466,7 @@ public:
                 }
             }
             if (dp_input_cnt == 0) return;
-            if (fence_in_flight_) {
-                if (pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
-                    return;
-                }
-                fence_in_flight_ = false;
-            }
+            if(!RetireCaptureFenceLocked(UINT64_MAX))return;
             // Wait on SteamVR's per-texture timeline semaphore before sampling in dp_pack.frag
             // (with guard-sleep fallback if timeline sync is unavailable on this GPU/SteamVR).
             const auto t_dp0 = std::chrono::steady_clock::now();
@@ -1690,18 +1716,19 @@ public:
                     CloseWaitFds(pending_job_.wait_fds);
                     replaced_frame = pending_job_.frame;
                 }
+                // Register the read before publishing the job to the consumer.
+                {
+                    std::lock_guard<std::mutex> rlk(read_mu_);
+                    read_tracker_.Queue(job.frame);
+                    read_tracker_.Retire(replaced_frame);
+                    last_queued_frame_ = job.frame;
+                    hold_until_read_ = job.compositor_owned;
+                    queued_this_present_ = true;
+                }
                 pending_job_ = job;
                 job_pending_ = true;
             }
-            if (replaced_frame != 0) {
-                MarkRead(replaced_frame);
-            }
-            {
-                std::lock_guard<std::mutex> rlk(read_mu_);
-                last_queued_frame_ = job.frame;
-                hold_until_read_ = job.compositor_owned;
-                queued_this_present_ = true;
-            }
+            if(replaced_frame)read_cv_.notify_all();
             job_cv_.notify_one();
         }
     }
@@ -1835,9 +1862,9 @@ public:
         if (queued && throttle_frames == 0) {
             if (hold_read && wait_frame != 0) {
                 std::unique_lock<std::mutex> rlk(read_mu_);
-                read_cv_.wait_for(rlk, interval, [this, wait_frame] {
-                    return last_read_frame_ >= wait_frame || worker_stop_;
-                });
+                const auto complete=[this,wait_frame]{return read_tracker_.CompleteThrough(wait_frame)||worker_stop_;};
+                if(strict_read_hold_)read_cv_.wait(rlk,complete);
+                else if(!read_cv_.wait_for(rlk,interval,complete))++read_hold_timeouts_;
             }
             return;
         }
@@ -1914,37 +1941,101 @@ private:
         NotImportable,
     };
 
+    void CollectCaptureProfileLocked(const pico_nv12::AxisKey* axis_pending,const bool* axis_generated,
+                                    bool use_fused,bool tuning,bool adapt_frame,unsigned variant_mask) {
+        for(unsigned eye=0;eye<2;++eye)if(axis_generated[eye])fused_axis_keys_[eye]=axis_pending[eye];
+        if(timestamp_pool_) {
+            uint64_t ticks[4]{};
+            const uint32_t count=use_fused?4u:2u;
+            if(pfn_get_query_results_(device_,timestamp_pool_,0,count,count*sizeof(uint64_t),ticks,sizeof(uint64_t),
+                    VK_QUERY_RESULT_64_BIT)==VK_SUCCESS) {
+                const double gpu_us=pico_nv12::TimestampMicros(ticks[0],ticks[1],timestamp_bits_,timestamp_period_ns_);
+                if(gpu_us>=0 && gpu_us<1e7) {
+                    ++gpu_samples_;
+                    gpu_us_sum_+=static_cast<uint64_t>(gpu_us+0.5);
+                    double fused_us=-1;
+                    if(use_fused) {
+                        fused_us=pico_nv12::TimestampMicros(ticks[2],ticks[3],timestamp_bits_,timestamp_period_ns_);
+                        if(fused_us>0 && fused_us<1e7){++fused_gpu_samples_;fused_gpu_us_sum_+=static_cast<uint64_t>(fused_us+.5);}
+                    }
+                    if(tuning) {
+                        if(tile_tuner_.Observe(fused_us)) {
+                            tile_cache_.Store({tile_record_key_,tile_tuner_.Median(0),tile_tuner_.BestAlternate(),tile_tuner_.Choice(),0});
+                            if(auto* log=vr::VRDriverLog()) {
+                                char msg[224];
+                                const unsigned winner=tile_tuner_.Choice();
+                                std::snprintf(msg,sizeof(msg),"[pico_linux] Variant autotune: mask=%x medians=[%.1f,%.1f,%.1f,%.1f]us selected=%u tile=%s warp=%d\n",
+                                    variant_mask,tile_tuner_.Median(0),tile_tuner_.Median(1),tile_tuner_.Median(2),tile_tuner_.Median(3),
+                                    winner,(fused_primary_wide_!=bool(winner&1u))?"64x8":"32x16",
+                                    int(fused_warp_active_!=bool(winner&2u)));
+                                log->Log(msg);
+                            }
+                        }
+                    } else if(adapt_frame) sampling_quality_.Observe(gpu_us,GetVsyncInterval().count()/1000.0);
+                }
+            }
+        }
+
+    }
+
+    struct DeferredCaptureProfile {
+        pico_nv12::AxisKey axis[2]{};
+        bool generated[2]{};
+        bool tuning=false,adapt=false;
+        unsigned mask=1;
+        std::chrono::steady_clock::time_point submitted{};
+    };
+
+    bool RetireCaptureFenceLocked(uint64_t timeout) {
+        if(!fence_in_flight_)return !capture_device_lost_;
+        if(!device_||!fence_||!pfn_wait_fences_)return false;
+        VkResult result=VK_NOT_READY;
+        if(deferred_retire_outstanding_) {
+            pico_nv12::CaptureCompletion::Result completed{};
+            if(!capture_completion_.Get(completed,timeout!=0))return false;
+            deferred_retire_outstanding_=false;
+            result=static_cast<VkResult>(completed.status);
+            deferred_retire_time_=completed.time;
+        }
+        if(result!=VK_SUCCESS && result!=VK_ERROR_DEVICE_LOST) {
+            result=pfn_wait_fences_(device_,1,&fence_,VK_TRUE,timeout);
+            if(result==VK_SUCCESS)deferred_retire_time_=std::chrono::steady_clock::now();
+        }
+        if(result!=VK_SUCCESS && result!=VK_ERROR_DEVICE_LOST)return false;
+        fence_in_flight_=false;
+        const auto frame=capture_fence_frame_;capture_fence_frame_=0;
+        MarkRead(frame);
+        if(deferred_profile_pending_) {
+            if(result==VK_SUCCESS) {
+                const auto& p=deferred_capture_profile_;
+                ++deferred_capture_samples_;
+                deferred_capture_us_sum_+=static_cast<uint64_t>(std::max<int64_t>(0,
+                    std::chrono::duration_cast<std::chrono::microseconds>(deferred_retire_time_-p.submitted).count()));
+                CollectCaptureProfileLocked(p.axis,p.generated,true,p.tuning,p.adapt,p.mask);
+            }
+            deferred_profile_pending_=false;
+        }
+        if(result==VK_ERROR_DEVICE_LOST)capture_device_lost_=true;
+        return result==VK_SUCCESS;
+    }
+
     void MarkRead(uint64_t frame) {
         if (frame == 0) return;
         {
             std::lock_guard<std::mutex> rlk(read_mu_);
-            if (frame > last_read_frame_) {
-                last_read_frame_ = frame;
-            }
+            read_tracker_.Retire(frame);
         }
         read_cv_.notify_all();
     }
 
     // Import (once) SteamVR's OPAQUE_FD timeline semaphore for GPU- or CPU-side waits.
     VkSemaphore ImportTimelineLocked(uint64_t sem_handle) {
-        if (!has_timeline_sem_ || !device_ || !pfn_create_sem_ || !pfn_import_sem_fd_) return VK_NULL_HANDLE;
-        auto it = timeline_sems_.find(sem_handle);
-        if (it != timeline_sems_.end()) return it->second;
-        if (!pfn_wait_sems_) return VK_NULL_HANDLE;
-        // Reuse the import path below via a zero-timeout wait on value 0 (always reached).
-        WaitTimelineLocked(sem_handle, 0, 0);
-        it = timeline_sems_.find(sem_handle);
-        return (it != timeline_sems_.end()) ? it->second : VK_NULL_HANDLE;
-    }
-
-    TimelineWaitResult WaitTimelineLocked(uint64_t sem_handle, uint64_t target_value, uint64_t timeout_ns) {
-        if (!has_timeline_sem_ || !device_ || !pfn_create_sem_ || !pfn_import_sem_fd_ || !pfn_wait_sems_) {
-            return TimelineWaitResult::NotImportable;
-        }
+        if(!has_timeline_sem_ || !device_ || !pfn_create_sem_ || !pfn_import_sem_fd_ || !pfn_wait_sems_)
+            return VK_NULL_HANDLE;
         auto it = timeline_sems_.find(sem_handle);
         if (it == timeline_sems_.end()) {
             int fd = steamvr_sync_.DupFd(sem_handle);
-            if (fd < 0) return TimelineWaitResult::NotImportable;
+            if (fd < 0) return VK_NULL_HANDLE;
             VkSemaphoreTypeCreateInfo stci{};
             stci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
             stci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
@@ -1955,7 +2046,7 @@ private:
             VkSemaphore sem = VK_NULL_HANDLE;
             if (pfn_create_sem_(device_, &sci, nullptr, &sem) != VK_SUCCESS || sem == VK_NULL_HANDLE) {
                 ::close(fd);
-                return TimelineWaitResult::NotImportable;
+                return VK_NULL_HANDLE;
             }
             VkImportSemaphoreFdInfoKHR isi{};
             isi.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
@@ -1966,19 +2057,45 @@ private:
             if (pfn_import_sem_fd_(device_, &isi) != VK_SUCCESS) {
                 ::close(fd);
                 if (pfn_destroy_sem_) pfn_destroy_sem_(device_, sem, nullptr);
-                return TimelineWaitResult::NotImportable;
+                return VK_NULL_HANDLE;
             }
             // Vulkan now owns `fd` on successful import.
             it = timeline_sems_.emplace(sem_handle, sem).first;
         }
-        VkSemaphoreWaitInfo wi{};
-        wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
-        wi.flags = 0;
-        wi.semaphoreCount = 1;
-        wi.pSemaphores = &it->second;
-        wi.pValues = &target_value;
-        VkResult r = pfn_wait_sems_(device_, &wi, timeout_ns);
-        return (r == VK_SUCCESS) ? TimelineWaitResult::Reached : TimelineWaitResult::TimedOut;
+        return it->second;
+    }
+
+    TimelineWaitResult WaitTimelineLocked(uint64_t sem_handle,uint64_t target_value,uint64_t timeout_ns) {
+        VkSemaphore sem=ImportTimelineLocked(sem_handle);
+        if(!sem)return TimelineWaitResult::NotImportable;
+        return WaitEncodeTimeline(sem,target_value,timeout_ns)?TimelineWaitResult::Reached:TimelineWaitResult::TimedOut;
+    }
+
+    // Host timeline waits can run concurrently with the capture fence wait.
+    // The caller must retain the semaphore and device until this call returns.
+    bool WaitEncodeTimeline(VkSemaphore sem,uint64_t value,uint64_t timeout) const {
+        if(!sem||!device_||!pfn_wait_sems_)return false;
+        VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        wi.semaphoreCount=1;wi.pSemaphores=&sem;wi.pValues=&value;
+        return pfn_wait_sems_(device_,&wi,timeout)==VK_SUCCESS;
+    }
+
+    TimelineWaitResult WaitWriterTimelinesLocked(const EncodeJob& job,uint64_t timeout) {
+        VkSemaphore sems[EncodeJob::kMaxTlSems]{};
+        uint64_t values[EncodeJob::kMaxTlSems]{};
+        unsigned n=0;
+        for(unsigned i=0;i<job.tl_wait_count && i<EncodeJob::kMaxTlSems;++i) {
+            VkSemaphore sem=ImportTimelineLocked(job.tl_sems[i]);
+            if(!sem)return TimelineWaitResult::NotImportable;
+            unsigned k=0;while(k<n&&sems[k]!=sem)++k;
+            if(k==n){sems[n]=sem;values[n]=job.tl_vals[i];++n;}
+            else values[k]=std::max(values[k],job.tl_vals[i]);
+        }
+        if(!n)return TimelineWaitResult::NotImportable;
+        VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        wi.semaphoreCount=n;wi.pSemaphores=sems;wi.pValues=values;
+        return pfn_wait_sems_(device_,&wi,timeout)==VK_SUCCESS?
+            TimelineWaitResult::Reached:TimelineWaitResult::TimedOut;
     }
 
     void DestroyTimelineSemLocked(uint64_t sem_handle) {
@@ -2322,6 +2439,7 @@ private:
         uint32_t stat_tl_used = 0;
         int64_t stat_tl_wait_us_sum = 0;
         int64_t stat_aadt_us_sum = 0;
+        uint32_t stat_aadt_samples=0;
         int64_t stat_nvenc_us_sum = 0;
 
         while (true) {
@@ -2352,6 +2470,14 @@ private:
             if (dp_out_.IsActive()) {
                 dp_out_.Shutdown();
             }
+            // Deferred capture never waits for a busy fence on the frame path.
+            // It is safe to drop this job; no GPU command references it yet.
+            if(capture_device_lost_ || (deferred_profile_pending_ && !RetireCaptureFenceLocked(0))) {
+                CloseWaitFds(job.wait_fds);
+                MarkRead(job.frame);
+                ++capture_backpressure_drops_;
+                continue;
+            }
 
             bool generation_ok = false;
             {
@@ -2370,30 +2496,15 @@ private:
                 // Exact SteamVR per-texture Vulkan timeline semaphore wait (ALVR PR #3425):
                 // shared budget across both eyes (4 frame intervals ~44ms), zero blind guard sleep!
                 const auto t_tl0 = std::chrono::steady_clock::now();
-                const auto deadline = t_tl0 + interval * 4;
-                bool confirmed = true;
-                for (uint32_t k = 0; k < job.tl_wait_count; ++k) {
-                    const auto rem_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        deadline - std::chrono::steady_clock::now()).count();
-                    const uint64_t timeout_ns = (rem_ns > 0) ? static_cast<uint64_t>(rem_ns) : 0ULL;
-                    auto res = WaitTimelineLocked(job.tl_sems[k], job.tl_vals[k], timeout_ns);
-                    if (res != TimelineWaitResult::Reached) {
-                        confirmed = false;
-                        if (tl_fail_log_count_ < 8) {
-                            ++tl_fail_log_count_;
-                            if (auto* log = vr::VRDriverLog()) {
-                                char msg[192];
-                                std::snprintf(
-                                    msg, sizeof(msg),
-                                    "[pico_linux] Timeline wait failed (#%u): sem=0x%llx val=%llu res=%d\n",
-                                    tl_fail_log_count_,
-                                    static_cast<unsigned long long>(job.tl_sems[k]),
-                                    static_cast<unsigned long long>(job.tl_vals[k]),
-                                    static_cast<int>(res));
-                                log->Log(msg);
-                            }
-                        }
-                        break;
+                const auto res=WaitWriterTimelinesLocked(job,static_cast<uint64_t>((interval*4).count()));
+                const bool confirmed=res==TimelineWaitResult::Reached;
+                if(!confirmed && tl_fail_log_count_<8) {
+                    ++tl_fail_log_count_;
+                    if(auto* log=vr::VRDriverLog()){
+                        char msg[192];
+                        std::snprintf(msg,sizeof(msg),"[pico_linux] Batched writer timeline wait failed (#%u): count=%u res=%d\n",
+                            tl_fail_log_count_,job.tl_wait_count,static_cast<int>(res));
+                        log->Log(msg);
                     }
                 }
                 tl_wait_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -2454,6 +2565,12 @@ private:
                 }
             }
 
+            // The writer wait or lock acquisition can consume the entire age budget.
+            if(std::chrono::steady_clock::now()-job.enqueue_tp>age_limit) {
+                MarkRead(job.frame);
+                ++stat_skip_age;
+                continue;
+            }
             int64_t aadt_us = 0;
             int64_t nvenc_us = 0;
             if (ProcessEncodeJobLocked(job, &aadt_us, &nvenc_us)) {
@@ -2466,32 +2583,57 @@ private:
                 if (job.compositor_owned) ++stat_comp;
                 stat_layers_min=std::min(stat_layers_min,job.layer_count);
                 stat_layers_max=std::max(stat_layers_max,job.layer_count);
-                stat_aadt_us_sum += aadt_us;
+                if(aadt_us>0){stat_aadt_us_sum+=aadt_us;++stat_aadt_samples;}
                 stat_nvenc_us_sum += nvenc_us;
             }
-            // Safety net: ensure PostPresent is always released even if ProcessEncodeJobLocked exited early.
-            MarkRead(job.frame);
+            // An early error before submit retires immediately; an in-flight
+            // capture is retired only after its actual GPU fence completes.
+            if(capture_fence_frame_!=job.frame)MarkRead(job.frame);
 
             const auto now_tp = std::chrono::steady_clock::now();
             if (now_tp - stat_window_start >= std::chrono::seconds(5)) {
-                if (stat_enc > 0 || stat_skip_age > 0 || stat_skip_tl > 0) {
+                if (stat_enc > 0 || stat_skip_age > 0 || stat_skip_tl > 0 || gpu_samples_ ||
+                    late_encode_drops_.load() || socket_skips_.load() || encode_failures_.load() || read_hold_timeouts_.load() || encode_backpressure_drops_.load() || early_timeline_timeouts_.load() || deferred_capture_submits_ || capture_backpressure_drops_) {
                     if (auto* log = vr::VRDriverLog()) {
                         const int64_t avg_tl = stat_tl_used ? (stat_tl_wait_us_sum / stat_tl_used) : 0;
-                        const int64_t avg_aadt = stat_enc ? (stat_aadt_us_sum / stat_enc) : 0;
+                        const int64_t avg_aadt = stat_aadt_samples ? (stat_aadt_us_sum / stat_aadt_samples) : 0;
                         const int64_t avg_nvenc = stat_enc ? (stat_nvenc_us_sum / stat_enc) : 0;
-                        char msg[384];
+                        char msg[896];
+                        const auto gpu_samples=gpu_samples_;
+                        const auto gpu_avg=gpu_samples?gpu_us_sum_/gpu_samples:0;
+                        const auto deferred_avg=deferred_capture_samples_?deferred_capture_us_sum_/deferred_capture_samples_:0;
+                        const auto fused_samples=fused_gpu_samples_;
+                        const auto fused_avg=fused_samples?fused_gpu_us_sum_/fused_samples:0;
+                        fused_gpu_samples_=fused_gpu_us_sum_=0;
+                        const auto socket_samples=socket_samples_.exchange(0);
+                        const auto socket_sum=socket_us_sum_.exchange(0);
+                        const auto sent=sent_pairs_.exchange(0);
+                        const auto late=late_encode_drops_.exchange(0);
+                        const auto skips=socket_skips_.exchange(0);
+                        const auto failures=encode_failures_.exchange(0);
+                        gpu_samples_=gpu_us_sum_=0;
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
+                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) fused_gpu=%lluus(n=%llu) read_timeout=%u backpressure_drop=%u early_tl=%u/%u deferred=%u/%llu(avg=%lluus) capture_drop=%u socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d fp16=%d warp=%d tune=%u/%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
                             stat_enc, stat_skip_age, stat_skip_tl, stat_tl_used,
                             static_cast<long long>(avg_tl), static_cast<long long>(avg_aadt),
-                            static_cast<long long>(avg_nvenc), stat_hist_hit, stat_enc, stat_comp,
+                            static_cast<long long>(avg_nvenc), static_cast<long long>(async_wait_us_),
+                            static_cast<unsigned long long>(gpu_avg),static_cast<unsigned long long>(gpu_samples),
+                            static_cast<unsigned long long>(fused_avg),static_cast<unsigned long long>(fused_samples),read_hold_timeouts_.exchange(0),encode_backpressure_drops_.exchange(0),early_timeline_dispatches_.exchange(0),early_timeline_timeouts_.exchange(0),
+                            deferred_capture_submits_,static_cast<unsigned long long>(deferred_capture_samples_),
+                            static_cast<unsigned long long>(deferred_avg),capture_backpressure_drops_,
+                            static_cast<unsigned long long>(socket_samples?socket_sum/socket_samples:0),static_cast<unsigned long long>(socket_samples),
+                            sent,late,skips,failures,fused_desc_writes_,sampling_quality_.Level(),fused_tile_w_,fused_tile_h_,axis_lut_builds_,axis_lut_hits_,fused_anisotropic_?1:0,fused_merge_taps_?1:0,fused_half_active_?1:0,fused_frame_warp_?1:0,tile_tuner_.Frames(),autotune_tiles_?tile_tuner_.Total():0u,stat_hist_hit, stat_enc, stat_comp,
                             stat_enc?stat_layers_min:0u,stat_layers_max,
                             StreamLiveGazeEnabled() ? "live" : "locked",
                             stream_gaze_hold_l_[0], stream_gaze_hold_l_[1],
                             stream_gaze_hold_r_[0], stream_gaze_hold_r_[1],
                             stream_gaze_moves_.exchange(0, std::memory_order_relaxed));
                         log->Log(msg);
+                        deferred_capture_submits_=capture_backpressure_drops_=0;
+                        deferred_capture_us_sum_=deferred_capture_samples_=0;
+                        fused_desc_writes_=0;
+                        axis_lut_builds_=axis_lut_hits_=0;
                     }
                 }
                 stat_window_start = now_tp;
@@ -2503,7 +2645,7 @@ private:
                 stat_layers_min=UINT32_MAX;stat_layers_max=0;
                 stat_tl_used = 0;
                 stat_tl_wait_us_sum = 0;
-                stat_aadt_us_sum = 0;
+                stat_aadt_us_sum = 0;stat_aadt_samples=0;
                 stat_nvenc_us_sum = 0;
             }
         }
@@ -2539,12 +2681,7 @@ private:
             }
             if (resolved_cnt == 0) return false;
         }
-        if (fence_in_flight_) {
-            if (pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
-                return false;
-            }
-            fence_in_flight_ = false;
-        }
+        if(!RetireCaptureFenceLocked(UINT64_MAX))return false;
         const ImportedTex* tl = &resolved_layers[0].tl;
         const ImportedTex* tr = &resolved_layers[0].tr;
 
@@ -2631,9 +2768,77 @@ private:
 
         // Zero-copy in-VRAM Vulkan -> CUDA -> NVENC direct hardware encoding path!
         // Eliminates FFmpeg subprocesses, OS pipes, and all 6 CPU pixel copies.
-        const bool try_nvenc =
-            can_aadt && (cur_enc_codec >= 1 && cur_enc_codec <= 3) &&
-            EnsureNvencExportLocked(eye_w, eye_h, cur_enc_fps, cur_enc_codec, cur_enc_bitrate_kbps);
+        const auto fused_now = std::chrono::steady_clock::now();
+        const bool layer_count_supported = resolved_cnt == job.layer_count &&
+            resolved_cnt > 0 && resolved_cnt <= kFusedNv12Layers;
+        if (!layer_count_supported)
+            fused_retry_after_ = fused_now + std::chrono::seconds(3);
+        VkImageView fused_views[2][kFusedNv12Layers]{};
+        const auto supported_fused_format = [](VkFormat f) {
+            return f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_B8G8R8A8_SRGB ||
+                   f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_B8G8R8A8_UNORM ||
+                   f == VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+        };
+        const auto fused_layout = pico_nv12::MakeStereoLayout(eye_w, eye_h);
+        bool want_fused = perf_options_.fused &&
+            !fused_failed_ && fused_now >= fused_retry_after_ && can_aadt &&
+            layer_count_supported &&
+            (cur_enc_codec == 1 || cur_enc_codec == 2) && fused_layout &&
+            EnsureFusedNv12PipelineLocked();
+        if (want_fused) {
+            for (uint32_t li=0;li<resolved_cnt;++li) {
+                const auto& layer=resolved_layers[li];
+                if (!supported_fused_format(layer.tl.format) || !supported_fused_format(layer.tr.format)) {
+                    want_fused=false; break;
+                }
+                fused_views[0][li]=GetOrCreateStreamEyeViewLocked(layer.tl.image,layer.tl.format);
+                fused_views[1][li]=GetOrCreateStreamEyeViewLocked(layer.tr.image,layer.tr.format);
+                if (!fused_views[0][li] || !fused_views[1][li]) {want_fused=false;break;}
+            }
+            if (!want_fused) fused_retry_after_=fused_now+std::chrono::seconds(3);
+        }
+        const uint32_t fused_pitch = fused_layout.pitch;
+        bool use_fused = want_fused &&
+            EnsureNvencExportLocked(eye_w, eye_h, cur_enc_fps, cur_enc_codec, cur_enc_bitrate_kbps, fused_pitch);
+        if (want_fused && !use_fused) fused_failed_ = true;
+        const bool try_nvenc = use_fused ||
+            (can_aadt && (cur_enc_codec >= 1 && cur_enc_codec <= 3) &&
+            EnsureNvencExportLocked(eye_w, eye_h, cur_enc_fps, cur_enc_codec, cur_enc_bitrate_kbps));
+        const bool use_async = use_fused && nvenc_second_buf_ != VK_NULL_HANDLE;
+        const bool adapt_frame=adaptive_sampling_ && timestamp_pool_ && use_fused && resolved_cnt==1;
+        const std::array<uint32_t,5> quality_key{eye_w,eye_h,cur_enc_fps,aadt_mode,resolved_cnt};
+        if(!adapt_frame || quality_key!=quality_key_) { sampling_quality_.Reset();quality_key_=quality_key; }
+        const unsigned variant_mask=use_fused && resolved_cnt==1 && aadt_mode<3?
+            FusedVariantMaskLocked(aadt_mode):1u;
+        const bool tune_frame=autotune_tiles_ && timestamp_pool_ && variant_mask!=1u;
+        // Compare like-for-like geometry and source formats; reset on session changes.
+        const std::array<uint32_t,17> tune_key{variant_mask,eye_w,eye_h,src_eye_w,src_eye_h,cur_enc_fps,aadt_mode,
+            uint32_t(aadt_large),uint32_t(use_async),uint32_t(fused_lut_pipe_!=VK_NULL_HANDLE),
+            uint32_t(aadt_mode<3 && fused_mode_pipes_[aadt_mode]!=VK_NULL_HANDLE),
+            static_cast<uint32_t>(tl->format),static_cast<uint32_t>(tr->format),
+            static_cast<uint32_t>(tl->width),static_cast<uint32_t>(tl->height),
+            static_cast<uint32_t>(tr->width),static_cast<uint32_t>(tr->height)};
+        if(tune_frame && tune_key!=tile_tune_key_) {
+            tile_tuner_.Reset(variant_mask);tile_tune_key_=tune_key;sampling_quality_.Reset();
+            tile_record_key_=pico_nv12::CacheHash(tune_key.data(),sizeof(tune_key));
+            pico_nv12::TuneRecord saved{};
+            if(tile_cache_.Find(tile_record_key_,saved) && (variant_mask&(1u<<saved.choice))) {
+                tile_tuner_.Restore(saved.choice,saved.primary,saved.alternate);
+                if(auto* log=vr::VRDriverLog())log->Log("[pico_linux] Tile autotune: restored cached result\n");
+            }
+        }
+        const bool tuning=tune_frame && !tile_tuner_.Done();
+        const unsigned frame_variant=tune_frame?tile_tuner_.Choice():0u;
+        const bool frame_wide=fused_primary_wide_!=bool(frame_variant&1u);
+        fused_frame_warp_=fused_warp_active_!=bool(frame_variant&2u);
+        fused_tile_w_=frame_wide?64u:32u;fused_tile_h_=frame_wide?8u:16u;
+        // Hold full sampling quality during measurement; adaptation resumes after selection.
+        const unsigned sample_quality=adapt_frame && !tuning?sampling_quality_.Level():0u;
+        pico_nv12::AxisKey axis_pending[2]{};
+        bool axis_generated[2]{};
+        if (!use_async) { DrainAsyncNvencLocked(); async_wait_us_=0; }
+        const unsigned encode_slot = use_async ? next_nvenc_slot_ : 0u;
+        const VkBuffer fused_buffer = encode_slot ? nvenc_second_buf_ : nvenc_export_buf_;
         const uint32_t res_w = try_nvenc ? eye_w : total_w;
         const uint32_t res_h = try_nvenc ? (eye_h * 2u) : eye_h;
 
@@ -2647,9 +2852,17 @@ private:
         const bool same_image = (tl->image == tr->image);
         const bool resized = (eye_w != src_eye_w) || (eye_h != src_eye_h);
 
+        // Plain-copy mode can bypass the intermediate render target entirely.
+        // Only exact, full-size RGBA8 sRGB eyes with no overlays or crop qualify.
+        const bool direct_eye_copy = try_nvenc && !use_fused && aadt_mode == 2u &&
+            resolved_cnt == 1u && !same_image && !resized &&
+            tl->width == eye_w && tl->height == eye_h &&
+            tr->width == eye_w && tr->height == eye_h &&
+            tl->format == VK_FORMAT_R8G8B8A8_SRGB && tr->format == VK_FORMAT_R8G8B8A8_SRGB &&
+            is_identity_bounds(active->left_bounds) && is_identity_bounds(active->right_bounds);
         bool use_aadt = false;
         uint32_t aadt_layer_cnt = 0;
-        if (can_aadt && EnsureResolveImageLocked(res_w, res_h) && resolve_fb_ != VK_NULL_HANDLE) {
+        if (!use_fused && !direct_eye_copy && can_aadt && EnsureResolveImageLocked(res_w, res_h) && resolve_fb_ != VK_NULL_HANDLE) {
             for (uint32_t li = 0; li < resolved_cnt; ++li) {
                 VkImageView vl = GetOrCreateStreamEyeViewLocked(
                     resolved_layers[li].tl.image, resolved_layers[li].tl.format);
@@ -2671,10 +2884,11 @@ private:
             }
             use_aadt = (aadt_layer_cnt > 0);
         }
-        const bool use_nvenc = try_nvenc && use_aadt;
+        const bool use_nvenc = try_nvenc && (use_fused || use_aadt || direct_eye_copy);
+        if (!use_nvenc && !shm_ptr_) return false;
 
         const bool need_blit =
-            !use_aadt &&
+            !use_fused && !use_aadt && !direct_eye_copy &&
             (same_image || resized ||
              !Is4BppFormat(tl->format) || !Is4BppFormat(tr->format) ||
              (IsBgraFormat(tl->format) != IsBgraFormat(tr->format)) ||
@@ -2682,10 +2896,10 @@ private:
 
         const bool use_blit = need_blit && has_graphics_queue_ && pfn_cmd_blit_img_ &&
                               EnsureResolveImageLocked(total_w, eye_h);
-        if (!use_aadt && !use_blit && (resized || !Is4BppFormat(tl->format) || !Is4BppFormat(tr->format))) {
+        if (!use_fused && !use_aadt && !use_blit && (resized || !Is4BppFormat(tl->format) || !Is4BppFormat(tr->format))) {
             return false;
         }
-        if (!use_aadt && !use_blit && (eye_w > tl->width || eye_h > tl->height || eye_w > tr->width || eye_h > tr->height)) {
+        if (!use_fused && !use_aadt && !use_blit && (eye_w > tl->width || eye_h > tl->height || eye_w > tr->width || eye_h > tr->height)) {
             return false;
         }
 
@@ -2695,11 +2909,12 @@ private:
                 char msg[384];
                 std::snprintf(
                     msg, sizeof(msg),
-                    "[pico_linux] Present first frame: tl=%ux%u(fmt=%d) tr=%ux%u render=%ux%u eye=%ux%u aadt=%d(large=%d) aadt_mode=%u nvenc=%d(codec=%u,%ukbps) blit=%d raw_gazeL=[%.3f,%.3f] raw_gazeR=[%.3f,%.3f]\n",
+                    "[pico_linux] Present first frame: tl=%ux%u(fmt=%d) tr=%ux%u render=%ux%u eye=%ux%u aadt=%d(large=%d) aadt_mode=%u nvenc=%d(codec=%u,%ukbps) blit=%d direct_copy=%d fused_nv12=%d fused_layers=%u raw_gazeL=[%.3f,%.3f] raw_gazeR=[%.3f,%.3f]\n",
                     tl->width, tl->height, static_cast<int>(tl->format),
                     tr->width, tr->height, render_w, render_h, eye_w, eye_h,
                     use_aadt ? 1 : 0, aadt_large ? 1 : 0, aadt_mode,
                     use_nvenc ? 1 : 0, cur_enc_codec, cur_enc_bitrate_kbps, use_blit ? 1 : 0,
+                    direct_eye_copy ? 1 : 0, use_fused ? 1 : 0, use_fused ? resolved_cnt : 0u,
                     cur_meta_l.gaze[0], cur_meta_l.gaze[1], cur_meta_r.gaze[0], cur_meta_r.gaze[1]);
                 log->Log(msg);
             }
@@ -2733,13 +2948,17 @@ private:
             pfn_update_desc_(device_, aadt_layer_cnt * 2u, writes, 0, nullptr);
         }
 
-        pfn_reset_fences_(device_, 1, &fence_);
-        pfn_reset_cmd_buf_(cmd_buf_, 0);
+        if(pfn_reset_fences_(device_,1,&fence_)!=VK_SUCCESS ||
+           pfn_reset_cmd_buf_(cmd_buf_,0)!=VK_SUCCESS)return false;
 
         VkCommandBufferBeginInfo bi{};
         bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        pfn_begin_cmd_buf_(cmd_buf_, &bi);
+        if(pfn_begin_cmd_buf_(cmd_buf_,&bi)!=VK_SUCCESS)return false;
+        if(timestamp_pool_) {
+            pfn_reset_query_pool_cmd_(cmd_buf_,timestamp_pool_,0,4);
+            pfn_write_timestamp_(cmd_buf_,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,timestamp_pool_,0);
+        }
 
         // Cross-process OPAQUE_FD acquire + transition for sampling or transfer
         VkImage unique_imgs[kMaxStreamLayers * 2u]{};
@@ -2753,8 +2972,9 @@ private:
                 unique_imgs[barrier_count++] = img;
             }
         };
-        if (use_aadt) {
-            for (uint32_t li = 0; li < aadt_layer_cnt; ++li) {
+        if (use_aadt || use_fused) {
+            const uint32_t layers = use_fused ? resolved_cnt : aadt_layer_cnt;
+            for (uint32_t li = 0; li < layers; ++li) {
                 push_unique_img(resolved_layers[li].tl.image);
                 push_unique_img(resolved_layers[li].tr.image);
             }
@@ -2764,11 +2984,12 @@ private:
         }
 
         const VkImageLayout work_layout =
-            use_aadt ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            (use_aadt || use_fused) ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         const VkAccessFlags work_access =
-            use_aadt ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_TRANSFER_READ_BIT;
+            (use_aadt || use_fused) ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_TRANSFER_READ_BIT;
         const VkPipelineStageFlags work_stage =
-            use_aadt ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT;
+            use_fused ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT :
+            (use_aadt ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT);
 
         VkImageMemoryBarrier to_src[kMaxStreamLayers * 2u]{};
         for (uint32_t i = 0; i < barrier_count; ++i) {
@@ -2786,7 +3007,148 @@ private:
                          work_stage, 0, 0, nullptr, 0, nullptr, barrier_count, to_src);
 
         uint32_t out_shm_format = 1u; // RGBA8
-        if (use_aadt) {
+        if(use_nvenc && !use_fused && nvenc_external_owned_[0]) {
+            VkBufferMemoryBarrier acquire{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+            acquire.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+            acquire.srcQueueFamilyIndex=VK_QUEUE_FAMILY_EXTERNAL;acquire.dstQueueFamilyIndex=queue_family_;
+            acquire.buffer=nvenc_export_buf_;acquire.size=VK_WHOLE_SIZE;
+            pfn_cmd_barrier_(cmd_buf_,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0,0,nullptr,1,&acquire,0,nullptr);
+        }
+        if (use_fused) {
+            // Acquire shared storage after the preceding synchronous NVENC encode.
+            if (nvenc_external_owned_[encode_slot]) {
+                VkBufferMemoryBarrier acquire{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+                acquire.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                acquire.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+                acquire.dstQueueFamilyIndex = queue_family_;
+                acquire.buffer = fused_buffer;
+                acquire.size = VK_WHOLE_SIZE;
+                pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &acquire, 0, nullptr);
+            }
+            // Per-slot descriptors: the output buffer binding stays fixed across frames.
+            // Image bindings only change when SteamVR rotates swapchain views.
+            VkDescriptorBufferInfo storage{fused_buffer,0,VK_WHOLE_SIZE};
+            VkDescriptorImageInfo images[2][kFusedNv12Layers]{};
+            VkWriteDescriptorSet writes[6]{};
+            VkDescriptorBufferInfo axes[2]{};
+            uint32_t write_count=0;
+            for(uint32_t eye=0;eye<2;++eye) {
+                auto& cached=fused_desc_cache_[encode_slot][eye];
+                bool image_changed=!cached.valid;
+                VkImageView views[kFusedNv12Layers]{};
+                for(uint32_t li=0;li<kFusedNv12Layers;++li) {
+                    views[li]=fused_views[eye][li<resolved_cnt?li:0];
+                    images[eye][li]={aadt_sampler_,views[li],VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                    image_changed |= cached.views[li]!=views[li];
+                }
+                if(image_changed) {
+                    auto& w=writes[write_count++];
+                    w.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    w.dstSet=fused_sets_[encode_slot][eye];w.dstBinding=0;
+                    w.descriptorCount=kFusedNv12Layers;
+                    w.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                    w.pImageInfo=images[eye];
+                    std::copy_n(views,kFusedNv12Layers,cached.views);
+                }
+                if(!cached.valid || cached.buffer!=fused_buffer) {
+                    auto& w=writes[write_count++];
+                    w.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    w.dstSet=fused_sets_[encode_slot][eye];w.dstBinding=1;
+                    w.descriptorCount=1;w.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    w.pBufferInfo=&storage;
+                    cached.buffer=fused_buffer;
+                }
+                if(!cached.valid) {
+                    axes[eye]={fused_axis_buf_,VkDeviceSize(eye)*pico_nv12::kAxisBytes,pico_nv12::kAxisBytes};
+                    auto& w=writes[write_count++];w.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    w.dstSet=fused_sets_[encode_slot][eye];w.dstBinding=2;
+                    w.descriptorCount=1;w.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;w.pBufferInfo=&axes[eye];
+                }
+                cached.valid=true;
+            }
+            if(write_count) {
+                pfn_update_desc_(device_,write_count,writes,0,nullptr);
+                fused_desc_writes_+=write_count;
+            }
+            if(timestamp_pool_)pfn_write_timestamp_(cmd_buf_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,timestamp_pool_,2);
+            const VkPipeline sample_pipe=frame_variant?SelectFusedVariantLocked(aadt_mode,frame_variant):
+                SelectFusedPipelineLocked(resolved_cnt,aadt_mode);
+            pfn_cmd_bind_pipe_(cmd_buf_,VK_PIPELINE_BIND_POINT_COMPUTE,sample_pipe);
+            for (uint32_t eye = 0; eye < 2; ++eye) {
+                const float* gaze = eye ? used_gaze_r : used_gaze_l;
+                StreamNv12Push pc{};
+                for(uint32_t li=0;li<resolved_cnt;++li) {
+                    const auto& layer=resolved_layers[li];
+                    const auto& bounds=eye?layer.right_bounds:layer.left_bounds;
+                    const auto format=eye?layer.tr.format:layer.tl.format;
+                    bool u=std::fabs(bounds.uMax-bounds.uMin)>1e-4f;
+                    bool v=std::fabs(bounds.vMax-bounds.vMin)>1e-4f;
+                    pc.bounds[li][0]=u?bounds.uMin:0.0f;
+                    pc.bounds[li][1]=u?bounds.uMax:1.0f;
+                    pc.bounds[li][2]=v?bounds.vMin:0.0f;
+                    pc.bounds[li][3]=v?bounds.vMax:1.0f;
+                    pc.decode_srgb[li]=(format==VK_FORMAT_R8G8B8A8_UNORM ||
+                        format==VK_FORMAT_B8G8R8A8_UNORM || format==VK_FORMAT_A8B8G8R8_UNORM_PACK32)?1:0;
+                }
+                pc.gaze[0]=gaze[0]; pc.gaze[1]=gaze[1];
+                pc.large_size=aadt_large?1:0;
+                pc.aadt_mode=static_cast<int32_t>(aadt_mode);
+                pc.layer_count=resolved_cnt;
+                pc.sample_quality=sample_quality;
+                pc.anisotropic=fused_anisotropic_?1u:0u;
+                pc.width = eye_w; pc.height = eye_h; pc.pitch = fused_pitch;
+                pc.base_words = eye * fused_layout.eye_words;
+                axis_pending[eye]=pico_nv12::AxisKey::Make(eye_w,eye_h,aadt_mode,pc.large_size,pc.gaze[0],pc.gaze[1]);
+                pc.use_lut=fused_lut_pipe_ && axis_pending[eye].Valid() && aadt_mode!=2;
+                pfn_cmd_bind_desc_(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, fused_layout_,
+                    0, 1, &fused_sets_[encode_slot][eye], 0, nullptr);
+                pfn_cmd_push_const_(cmd_buf_, fused_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                if(pc.use_lut && !(axis_pending[eye]==fused_axis_keys_[eye])) {
+                    // The preceding frame's fence has retired reads of this eye's table.
+                    VkBufferMemoryBarrier before{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+                    before.srcAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
+                    before.dstAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
+                    before.srcQueueFamilyIndex=before.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+                    before.buffer=fused_axis_buf_;before.offset=VkDeviceSize(eye)*pico_nv12::kAxisBytes;
+                    before.size=pico_nv12::kAxisBytes;
+                    pfn_cmd_barrier_(cmd_buf_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0,0,nullptr,1,&before,0,nullptr);
+                    pfn_cmd_bind_pipe_(cmd_buf_,VK_PIPELINE_BIND_POINT_COMPUTE,fused_lut_pipe_);
+                    pfn_cmd_dispatch_(cmd_buf_,(eye_w+eye_h+63u)/64u,1,1);
+                    before.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;before.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
+                    pfn_cmd_barrier_(cmd_buf_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0,0,nullptr,1,&before,0,nullptr);
+                    fused_axis_keys_[eye]={}; // publish only after successful fence
+                    axis_generated[eye]=true;
+                    ++axis_lut_builds_;
+                    pfn_cmd_bind_pipe_(cmd_buf_,VK_PIPELINE_BIND_POINT_COMPUTE,sample_pipe);
+                } else if(pc.use_lut) ++axis_lut_hits_;
+                pfn_cmd_dispatch_(cmd_buf_, (eye_w+fused_tile_w_-1u)/fused_tile_w_,
+                    (eye_h+fused_tile_h_-1u)/fused_tile_h_, 1);
+            }
+            if(timestamp_pool_)pfn_write_timestamp_(cmd_buf_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,timestamp_pool_,3);
+            VkBufferMemoryBarrier release{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+            release.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            release.srcQueueFamilyIndex = queue_family_;
+            release.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+            release.buffer = fused_buffer;
+            release.size = VK_WHOLE_SIZE;
+            pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 1, &release, 0, nullptr);
+        } else if (direct_eye_copy) {
+            VkBufferImageCopy eye{};
+            eye.bufferRowLength = eye_w;
+            eye.bufferImageHeight = eye_h;
+            eye.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            eye.imageExtent = {eye_w, eye_h, 1};
+            pfn_cmd_copy_img_to_buf_(cmd_buf_, tl->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                     nvenc_export_buf_, 1, &eye);
+            eye.bufferOffset = static_cast<VkDeviceSize>(eye_w) * eye_h * 4u;
+            pfn_cmd_copy_img_to_buf_(cmd_buf_, tr->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                     nvenc_export_buf_, 1, &eye);
+        } else if (use_aadt) {
             auto needs_srgb_decode = [](VkFormat f) -> int32_t {
                 // UNORM 8-bit images hold sRGB bytes directly; convert to linear before SRGB RT
                 return (f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_B8G8R8A8_UNORM ||
@@ -2956,6 +3318,15 @@ private:
             out_shm_format = IsBgraFormat(tl->format) ? 2u : 1u;
         }
 
+        if(use_nvenc && !use_fused) {
+            VkBufferMemoryBarrier release{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+            release.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+            release.srcQueueFamilyIndex=queue_family_;release.dstQueueFamilyIndex=VK_QUEUE_FAMILY_EXTERNAL;
+            release.buffer=nvenc_export_buf_;release.size=VK_WHOLE_SIZE;
+            pfn_cmd_barrier_(cmd_buf_,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                0,0,nullptr,1,&release,0,nullptr);
+        }
+
         // Release back to VK_QUEUE_FAMILY_EXTERNAL / GENERAL layout for vrcompositor
         VkImageMemoryBarrier to_gen[kMaxStreamLayers * 2u]{};
         for (uint32_t i = 0; i < barrier_count; ++i) {
@@ -2972,72 +3343,140 @@ private:
         pfn_cmd_barrier_(cmd_buf_, work_stage,
                          VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, barrier_count, to_gen);
 
-        pfn_end_cmd_buf_(cmd_buf_);
+        if(timestamp_pool_)pfn_write_timestamp_(cmd_buf_,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,timestamp_pool_,1);
+        if(pfn_end_cmd_buf_(cmd_buf_)!=VK_SUCCESS)return false;
 
         VkSubmitInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmd_buf_;
+        const VkSemaphore timeline=use_fused?encode_timeline_[encode_slot]:VK_NULL_HANDLE;
+        auto& timeline_state=encode_timeline_state_[encode_slot];
+        const uint64_t ready_value=timeline?timeline_state.NextReady():0;
+        const uint64_t returned_value=timeline?timeline_state.WaitBeforeWrite():0;
+        VkTimelineSemaphoreSubmitInfo timeline_info{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+        const VkPipelineStageFlags wait_stage=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        if(timeline) {
+            timeline_info.signalSemaphoreValueCount=1;timeline_info.pSignalSemaphoreValues=&ready_value;
+            si.pNext=&timeline_info;si.signalSemaphoreCount=1;si.pSignalSemaphores=&timeline;
+            if(returned_value) {
+                timeline_info.waitSemaphoreValueCount=1;timeline_info.pWaitSemaphoreValues=&returned_value;
+                si.waitSemaphoreCount=1;si.pWaitSemaphores=&timeline;si.pWaitDstStageMask=&wait_stage;
+            }
+        }
         auto t_submit = std::chrono::steady_clock::now();
         if (pfn_queue_submit_(queue_, 1, &si, fence_) != VK_SUCCESS) return false;
+        if(timeline)timeline_state.Submitted(ready_value);
         fence_in_flight_ = true;
+        capture_fence_frame_=job.frame;
+        if (use_nvenc) nvenc_external_owned_[encode_slot] = true;
 
-        if (pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, 200'000'000ULL) != VK_SUCCESS) {
-            // Keep fence_in_flight_ = true so next Present waits UINT64_MAX before resetting!
-            return false;
-        }
-        fence_in_flight_ = false;
-        // GPU has finished reading SteamVR's eye textures into `nvenc_export_buf_` / `staging_buf_`!
-        // Release any held PostPresent BEFORE NVENC encoding begins (ALVR PR #3425 afterRead).
-        MarkRead(job.frame);
-        auto t_fenced = std::chrono::steady_clock::now();
-
-        if (use_nvenc) {
-            if (!EnsureEncodedSockLocked()) return false;
-            const int64_t cap_ns = NowNs();
-            const int64_t vk_aadt_us =
-                std::chrono::duration_cast<std::chrono::microseconds>(t_fenced - t_submit).count();
-            const int64_t enc_start_ms = NowEpochMs();
-            auto t_enc_begin = std::chrono::steady_clock::now();
-            bool need_idr = (cur_idr_seq != last_idr_seq_) || (enc_frame_index_ == 0) || enc_sock_reconnected_;
-            last_idr_seq_ = cur_idr_seq;
-            enc_sock_reconnected_ = false;
-            uint32_t fidx = ++enc_frame_index_;
-            if (fidx == 0) fidx = ++enc_frame_index_;
-
-            bool idr_l = false, idr_r = false;
-            bool ok_l = nvenc_.EncodeEye(0, need_idr, nal_buf_l_, idr_l);
-            bool ok_r = ok_l && nvenc_.EncodeEye(1, need_idr, nal_buf_r_, idr_r);
-            const int64_t enc_finish_ms = NowEpochMs();
-            auto t_enc_end = std::chrono::steady_clock::now();
-            const int64_t enc_us =
-                std::chrono::duration_cast<std::chrono::microseconds>(t_enc_end - t_enc_begin).count();
-            if (out_aadt_us) *out_aadt_us = vk_aadt_us;
-            if (out_nvenc_us) *out_nvenc_us = enc_us;
-
-            if (ok_l && ok_r) {
-                SendEncodedEyeLocked(0, fidx, cur_enc_codec, eye_w, eye_h, idr_l,
-                                     job.pose_rot, job.pose_pos, used_gaze_l,
-                                     job.pose_ts_ns, cap_ns, enc_start_ms, enc_finish_ms,
-                                     nal_buf_l_);
-                SendEncodedEyeLocked(1, fidx, cur_enc_codec, eye_w, eye_h, idr_r,
-                                     job.pose_rot, job.pose_pos, used_gaze_r,
-                                     job.pose_ts_ns, cap_ns, enc_start_ms, enc_finish_ms,
-                                     nal_buf_r_);
-            }
-            if (timing_log_count_ < 5) {
-                ++timing_log_count_;
-                if (auto* log = vr::VRDriverLog()) {
-                    char msg[224];
-                    std::snprintf(msg, sizeof(msg),
-                                  "[pico_linux] Direct NVENC #%u (Worker): vk_aadt=%lldus nvenc_2eye=%lldus L=%zuB R=%zuB idr=%d\n",
-                                  timing_log_count_, static_cast<long long>(vk_aadt_us),
-                                  static_cast<long long>(enc_us), nal_buf_l_.size(), nal_buf_r_.size(),
-                                  (idr_l || idr_r) ? 1 : 0);
-                    log->Log(msg);
+        // Optional early consumer dispatch. A bounded Vulkan host wait is
+        // required before issuing CUDA's external wait, since the latter has
+        // no timeout if a GPU/driver fails to produce the ready signal.
+        bool early_encoded=false,async_failed=false,async_stale=false;
+        if(early_timeline_dispatch_ && use_async && (timeline || deferred_capture_) &&
+            (!async_outstanding_ || async_nvenc_worker_.Ready())) {
+            async_failed=!DrainAsyncNvencLocked();
+            async_wait_us_=0;
+            if(out_nvenc_us)*out_nvenc_us=async_last_us_;
+            if(!async_failed && !IsEncodeJobStale(job)) {
+                const std::array<float,2> gl{used_gaze_l[0],used_gaze_l[1]};
+                const std::array<float,2> gr{used_gaze_r[0],used_gaze_r[1]};
+                async_encode_result_=EncodeFrameResult::Failed;async_encode_us_=0;
+                const bool defer=deferred_capture_;
+                const uint64_t timeout=strict_read_hold_?UINT64_MAX:200'000'000ULL;
+                if(defer)capture_completion_.Reset();
+                if(async_nvenc_worker_.Submit([this,job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
+                    gl,gr,encode_slot,timeline,ready_value,t_submit,defer,timeout] {
+                    if(defer) {
+                        // A single bounded fence wait serves BOTH capture retirement
+                        // and encoder readiness. Do not hold the completion latch
+                        // until NVENC or socket transmission finishes.
+                        const VkResult result=pfn_wait_fences_(device_,1,&fence_,VK_TRUE,timeout);
+                        const auto completed_at=std::chrono::steady_clock::now();
+                        if(result==VK_SUCCESS || result==VK_ERROR_DEVICE_LOST)MarkRead(job.frame);
+                        capture_completion_.Publish(result,completed_at);
+                        if(result!=VK_SUCCESS){++early_timeline_timeouts_;return;}
+                    } else if(!WaitEncodeTimeline(timeline,ready_value,200'000'000ULL)){
+                        ++early_timeline_timeouts_;return;
+                    }
+                    const auto ready=std::chrono::steady_clock::now();
+                    const auto elapsed=std::chrono::duration_cast<std::chrono::microseconds>(ready-t_submit).count();
+                    async_encode_result_=RunEncodedFrame(job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
+                        gl.data(),gr.data(),NowNs(),elapsed,encode_slot,&async_encode_us_,ready_value);
+                })) {
+                    async_outstanding_=true;next_nvenc_slot_=1u-encode_slot;early_encoded=true;
+                    ++early_timeline_dispatches_;
                 }
             }
-            return ok_l && ok_r;
+        }
+
+        if(deferred_capture_ && early_encoded) {
+            for(unsigned eye=0;eye<2;++eye){
+                deferred_capture_profile_.axis[eye]=axis_pending[eye];
+                deferred_capture_profile_.generated[eye]=axis_generated[eye];
+            }
+            deferred_capture_profile_.tuning=tuning;
+            deferred_capture_profile_.adapt=adapt_frame;
+            deferred_capture_profile_.mask=variant_mask;
+            deferred_capture_profile_.submitted=t_submit;
+            deferred_retire_outstanding_=true;
+            deferred_profile_pending_=true;
+            ++deferred_capture_submits_;
+            // The encoder worker owns the fence wait until it publishes the
+            // completion milestone. It can continue encoding independently.
+            return true;
+        }
+
+        if(!RetireCaptureFenceLocked(200'000'000ULL)) {
+            // The worker may have no later jobs. Strict hold must not depend
+            // on a future Present to retire a timed-out capture.
+            if(strict_read_hold_ && fence_in_flight_)RetireCaptureFenceLocked(UINT64_MAX);
+            return false;
+        }
+        auto t_fenced = std::chrono::steady_clock::now();
+        const int64_t cap_ns=NowNs();
+        const int64_t vk_aadt_us=std::chrono::duration_cast<std::chrono::microseconds>(t_fenced-t_submit).count();
+        if(use_async && !early_encoded && !async_failed) {
+            const auto wait_start=std::chrono::steady_clock::now();
+            if(nonblocking_encode_ && async_outstanding_ && !async_nvenc_worker_.Ready()) {
+                // Keep the current capture slot free for the next frame. The
+                // other slot remains exclusively owned by the active consumer.
+                ++encode_backpressure_drops_;async_stale=true;
+            } else async_failed=!DrainAsyncNvencLocked();
+            async_wait_us_=std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now()-wait_start).count();
+            if(out_nvenc_us)*out_nvenc_us=async_last_us_;
+            if(!async_failed && !async_stale) {
+                if(IsEncodeJobStale(job)){++late_encode_drops_;async_stale=true;}
+                else {
+                    const std::array<float,2> gl{used_gaze_l[0],used_gaze_l[1]};
+                    const std::array<float,2> gr{used_gaze_r[0],used_gaze_r[1]};
+                    async_encode_result_=EncodeFrameResult::Failed;async_encode_us_=0;
+                    // Start NVENC before CPU reads timestamp results or runs
+                    // adaptation/cache bookkeeping; capture fence is already retired.
+                    if(async_nvenc_worker_.Submit([this,job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,gl,gr,
+                                                   cap_ns,vk_aadt_us,encode_slot,ready_value] {
+                        async_encode_result_=RunEncodedFrame(job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
+                            gl.data(),gr.data(),cap_ns,vk_aadt_us,encode_slot,&async_encode_us_,ready_value);
+                    })) {
+                        async_outstanding_=true;next_nvenc_slot_=1u-encode_slot;early_encoded=true;
+                    }
+                }
+            }
+        }
+        CollectCaptureProfileLocked(axis_pending,axis_generated,use_fused,tuning,adapt_frame,variant_mask);
+
+        if (use_nvenc) {
+            if(out_aadt_us)*out_aadt_us=vk_aadt_us;
+            if(async_failed||async_stale)return false;
+            if(early_encoded)return true;
+            // Thread startup failure: encode the completed slot synchronously.
+            const auto result=RunEncodedFrame(job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
+                used_gaze_l,used_gaze_r,cap_ns,vk_aadt_us,encode_slot,out_nvenc_us,ready_value);
+            if(result==EncodeFrameResult::Failed && use_fused) fused_failed_=true;
+            return result==EncodeFrameResult::Encoded;
         }
 
         // Fallback SHM path (non-NVIDIA GPUs)
@@ -3080,6 +3519,10 @@ private:
         return true;
     }
     bool InitLocked() {
+        perf_options_=pico_nv12::PerfOptions::FromEnv();
+        if(auto* log=vr::VRDriverLog()) {
+            char msg[256];std::snprintf(msg,sizeof(msg),"[pico_linux] VR profile=%s requested fused=%d async=%d deferred=%d nonblock=%d external=%d fp16=%d adaptive=%d\\n",perf_options_.name,int(perf_options_.fused),int(perf_options_.async),int(perf_options_.deferred),int(perf_options_.nonblocking),int(perf_options_.external),int(perf_options_.half),int(perf_options_.adaptive));log->Log(msg);
+        }
         OpenShm();
 
         vk_lib_ = ::dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -3205,10 +3648,12 @@ private:
         pfn_get_qf_props_(phys_, &qf_count, qfs.data());
         queue_family_ = 0;
         has_graphics_queue_ = false;
+        has_compute_queue_ = false;
         for (uint32_t i = 0; i < qf_count; ++i) {
             if (qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
                 queue_family_ = i;
                 has_graphics_queue_ = true;
+                has_compute_queue_ = (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0;
                 break;
             }
         }
@@ -3221,6 +3666,11 @@ private:
             }
         }
 
+        timestamp_bits_=qfs.empty()?0:qfs[queue_family_].timestampValidBits;
+        VkPhysicalDeviceProperties timing_props{};
+        pfn_get_phys_props_(phys_,&timing_props);
+        timestamp_period_ns_=timing_props.limits.timestampPeriod;
+        perf_device_props_=timing_props;
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -3301,25 +3751,49 @@ private:
             }
         }
 
+        VkPhysicalDeviceShaderFloat16Int8Features half_feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+        bool want_half=false;
+        if(vk12_inst && timing_props.apiVersion>=VK_API_VERSION_1_2 && pfn_get_phys_feats2_ &&
+           perf_options_.half) {
+            VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            f.pNext=&half_feat;pfn_get_phys_feats2_(phys_,&f);
+            want_half=half_feat.shaderFloat16;
+            half_feat.shaderInt8=VK_FALSE;
+        }
+        autotune_variants_=perf_options_.joint;
+        fused_warp_requested_=perf_options_.warp;
+        fused_warp_supported_=false;
+        if(vk12_inst && timing_props.apiVersion>=VK_API_VERSION_1_1 && pfn_get_phys_props2_ &&
+           (fused_warp_requested_ || autotune_variants_)) {
+            VkPhysicalDeviceSubgroupProperties sub{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+            VkPhysicalDeviceProperties2 p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            p.pNext=&sub;pfn_get_phys_props2_(phys_,&p);
+            fused_warp_supported_=sub.subgroupSize==32 &&
+                (sub.supportedStages&VK_SHADER_STAGE_COMPUTE_BIT) &&
+                (sub.supportedOperations&VK_SUBGROUP_FEATURE_SHUFFLE_BIT) &&
+                (sub.supportedOperations&VK_SUBGROUP_FEATURE_BASIC_BIT);
+        }
+        half_feat.pNext=want_timeline?&tl_feat:nullptr;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-        dci.pNext = want_timeline ? &tl_feat : nullptr;
+        dci.pNext = want_half?static_cast<const void*>(&half_feat):
+                    want_timeline?static_cast<const void*>(&tl_feat):nullptr;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.enabledExtensionCount = static_cast<uint32_t>(dev_exts.size());
         dci.ppEnabledExtensionNames = dev_exts.data();
 
-        if (pfn_create_device_(phys_, &dci, nullptr, &device_) != VK_SUCCESS) {
-            if (want_timeline) {
-                want_timeline = false;
-                dci.pNext = nullptr;
-                if (pfn_create_device_(phys_, &dci, nullptr, &device_) != VK_SUCCESS) {
-                    return false;
-                }
-            } else {
-                return false;
-            }
+        VkResult device_result=pfn_create_device_(phys_,&dci,nullptr,&device_);
+        if(device_result!=VK_SUCCESS && want_half) {
+            want_half=false;dci.pNext=want_timeline?&tl_feat:nullptr;
+            device_result=pfn_create_device_(phys_,&dci,nullptr,&device_);
         }
+        if(device_result!=VK_SUCCESS && want_timeline) {
+            want_timeline=false;dci.pNext=nullptr;
+            device_result=pfn_create_device_(phys_,&dci,nullptr,&device_);
+        }
+        if(device_result!=VK_SUCCESS)return false;
+        fused_half_supported_=want_half;
 
         LoadDeviceProcs();
         has_timeline_sem_ =
@@ -3353,6 +3827,22 @@ private:
             return false;
         }
 
+        // Optional profiling, no extra GPU submission or query WAIT flag.
+        adaptive_sampling_=perf_options_.adaptive;
+        strict_read_hold_=perf_options_.strict;
+        nonblocking_encode_=perf_options_.nonblocking;
+        early_timeline_dispatch_=perf_options_.early;
+        deferred_capture_=perf_options_.deferred;
+        autotune_tiles_=perf_options_.tune;
+        perf_cache_enabled_=perf_options_.pipeline_cache;
+        if((perf_options_.timing||adaptive_sampling_||autotune_tiles_) && timestamp_bits_ &&
+           pfn_create_query_pool_ && pfn_destroy_query_pool_ && pfn_reset_query_pool_cmd_ &&
+           pfn_write_timestamp_ && pfn_get_query_results_) {
+            VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qi.queryType=VK_QUERY_TYPE_TIMESTAMP;qi.queryCount=4;
+            if(pfn_create_query_pool_(device_,&qi,nullptr,&timestamp_pool_)!=VK_SUCCESS)
+                timestamp_pool_=VK_NULL_HANDLE;
+        }
         dp_out_.SetForeignQueueSupported(has_qf_foreign);
         dp_out_.BindVulkan(instance_, phys_, device_, queue_, queue_family_, mem_props_,
                            pfn_get_inst_, pfn_get_dev_proc_);
@@ -3361,19 +3851,32 @@ private:
     }
 
     void ShutdownLocked() {
+        // No worker may retain a VkFence/device after destruction.
+        if(deferred_profile_pending_)RetireCaptureFenceLocked(UINT64_MAX);
         if (device_ && pfn_dev_wait_idle_) {
             pfn_dev_wait_idle_(device_);
         }
         fence_in_flight_ = false;
+        capture_fence_frame_=0;
+        deferred_retire_outstanding_=deferred_profile_pending_=false;
+        capture_device_lost_=false;
+        {std::lock_guard<std::mutex> lock(read_mu_);read_tracker_.Clear();}
+        read_cv_.notify_all();
         dp_out_.Shutdown();
         DestroyNvencExportLocked();
+        async_nvenc_worker_.Stop();
         CloseEncodedSockLocked();
         DestroyAllTimelineSemsLocked();
         DestroyAllTexturesLocked();
         DestroyResolveImageLocked();
+        DestroyFusedNv12Locked();
         DestroyStreamAadtLocked();
         DestroyStagingLocked();
         if (device_) {
+            tile_cache_.Save();
+            SavePipelineCacheLocked();
+            if(timestamp_pool_ && pfn_destroy_query_pool_)pfn_destroy_query_pool_(device_,timestamp_pool_,nullptr);
+            timestamp_pool_=VK_NULL_HANDLE;
             if (fence_ && pfn_destroy_fence_) pfn_destroy_fence_(device_, fence_, nullptr);
             if (cmd_pool_ && pfn_destroy_cmd_pool_) pfn_destroy_cmd_pool_(device_, cmd_pool_, nullptr);
             if (pfn_destroy_device_) pfn_destroy_device_(device_, nullptr);
@@ -3553,6 +4056,256 @@ private:
         }
         textures_.clear();
         swap_sets_.clear();
+    }
+
+    void InvalidateFusedDescriptorsLocked() {
+        for(auto& slot:fused_desc_cache_)for(auto& entry:slot)entry={};
+    }
+
+    void EnsurePipelineCacheLocked() {
+        if(!perf_cache_enabled_ || perf_pipeline_cache_ || !pfn_create_pipeline_cache_ ||
+            !pfn_get_pipeline_cache_ || !pfn_destroy_pipeline_cache_)return;
+        // Vulkan's version-one cache header identifies compatible driver data.
+        const auto& p=perf_device_props_;
+        char name[96];
+        std::snprintf(name,sizeof(name),"/vr-pipeline-%08x-%08x-%08x.bin",p.vendorID,p.deviceID,p.driverVersion);
+        pipeline_cache_path_=GetDataDir()+name;
+        auto bytes=pico_nv12::ReadCache(pipeline_cache_path_,16u*1024u*1024u);
+        if(bytes.size()>=32) {
+            uint32_t v[4]{};std::memcpy(v,bytes.data(),sizeof(v));
+            if(v[0]<32||v[0]>bytes.size()||v[1]!=VK_PIPELINE_CACHE_HEADER_VERSION_ONE||
+               v[2]!=p.vendorID||v[3]!=p.deviceID||
+               std::memcmp(bytes.data()+16,p.pipelineCacheUUID,VK_UUID_SIZE)!=0)bytes.clear();
+        } else bytes.clear();
+        VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        ci.initialDataSize=bytes.size();ci.pInitialData=bytes.empty()?nullptr:bytes.data();
+        if(pfn_create_pipeline_cache_(device_,&ci,nullptr,&perf_pipeline_cache_)!=VK_SUCCESS) {
+            perf_pipeline_cache_=VK_NULL_HANDLE;ci.initialDataSize=0;ci.pInitialData=nullptr;
+            if(pfn_create_pipeline_cache_(device_,&ci,nullptr,&perf_pipeline_cache_)!=VK_SUCCESS)
+                perf_pipeline_cache_=VK_NULL_HANDLE;
+        }
+    }
+
+    void SavePipelineCacheLocked() {
+        if(!perf_pipeline_cache_)return;
+        size_t bytes=0;
+        if(pfn_get_pipeline_cache_(device_,perf_pipeline_cache_,&bytes,nullptr)==VK_SUCCESS &&
+           bytes>0 && bytes<=16u*1024u*1024u) {
+            std::vector<uint8_t> blob(bytes);
+            if(pfn_get_pipeline_cache_(device_,perf_pipeline_cache_,&bytes,blob.data())==VK_SUCCESS)
+                pico_nv12::WriteCache(pipeline_cache_path_,blob.data(),bytes);
+        }
+        pfn_destroy_pipeline_cache_(device_,perf_pipeline_cache_,nullptr);
+        perf_pipeline_cache_=VK_NULL_HANDLE;
+    }
+
+    void LoadTileCacheLocked() {
+        if(!autotune_tiles_)return;
+        const auto& p=perf_device_props_;
+        uint64_t fingerprint=pico_nv12::CacheHash(p.pipelineCacheUUID,VK_UUID_SIZE);
+        if(has_uuid_)fingerprint=pico_nv12::CacheHash(vk_uuid_,16,fingerprint);
+        const uint32_t flags[]{p.vendorID,p.deviceID,p.driverVersion,
+            uint32_t(fused_primary_wide_),uint32_t(fused_half_active_),uint32_t(fused_warp_active_),
+            uint32_t(fused_merge_taps_),uint32_t(fused_anisotropic_),uint32_t(fused_lut_pipe_!=VK_NULL_HANDLE)};
+        fingerprint=pico_nv12::CacheHash(flags,sizeof(flags),fingerprint);
+        // Binary content invalidates prior measurements after shader changes.
+        const auto hash=[&](const void* ptr,size_t bytes){fingerprint=pico_nv12::CacheHash(ptr,bytes,fingerprint);};
+        hash(kStreamAadtNv12Spv,kStreamAadtNv12SpvSize);
+        hash(kStreamAadtNv12WideSpv,kStreamAadtNv12WideSpvSize);
+        hash(kStreamAadtNv12LutSpv,kStreamAadtNv12LutSpvSize);
+        hash(kStreamAadtNv12HalfSpv,kStreamAadtNv12HalfSpvSize);
+        hash(kStreamAadtNv12HalfWideSpv,kStreamAadtNv12HalfWideSpvSize);
+        hash(kStreamAadtNv12WarpSpv,kStreamAadtNv12WarpSpvSize);
+        hash(kStreamAadtNv12WarpWideSpv,kStreamAadtNv12WarpWideSpvSize);
+        hash(kStreamAadtNv12HalfWarpSpv,kStreamAadtNv12HalfWarpSpvSize);
+        hash(kStreamAadtNv12HalfWarpWideSpv,kStreamAadtNv12HalfWarpWideSpvSize);
+        if(!perf_options_.tune_cache){tile_cache_.Load("",fingerprint);return;}
+        char name[64];std::snprintf(name,sizeof(name),"/vr-tune-%016llx.bin",static_cast<unsigned long long>(fingerprint));
+        tile_cache_.Load(GetDataDir()+name,fingerprint);
+    }
+
+    VkPipeline SelectFusedPipelineLocked(uint32_t layers,uint32_t mode) const {
+        if(layers==1 && mode<3 && fused_mode_pipes_[mode])return fused_mode_pipes_[mode];
+        return layers==1 && fused_single_pipe_?fused_single_pipe_:fused_pipe_;
+    }
+
+    VkPipeline SelectFusedVariantLocked(uint32_t mode,unsigned variant) const {
+        if(mode>=3 || variant<1 || variant>3)return VK_NULL_HANDLE;
+        // Require the same specialization for every candidate.
+        return fused_mode_pipes_[mode]?fused_alt_mode_pipes_[variant-1][mode]:
+            fused_single_pipe_?fused_alt_single_pipe_[variant-1]:VK_NULL_HANDLE;
+    }
+
+    unsigned FusedVariantMaskLocked(uint32_t mode) const {
+        unsigned mask=1;
+        for(unsigned i=1;i<4;++i)if(SelectFusedVariantLocked(mode,i))mask|=1u<<i;
+        return mask;
+    }
+
+    void DestroyFusedNv12Locked() {
+        for(auto& row:fused_alt_mode_pipes_)for(auto& p:row) {if(p)pfn_destroy_pipe_(device_,p,nullptr);p=VK_NULL_HANDLE;}
+        for(auto& p:fused_alt_single_pipe_) {if(p)pfn_destroy_pipe_(device_,p,nullptr);p=VK_NULL_HANDLE;}
+        tile_cache_.Save();
+        tile_tuner_.Reset();tile_tune_key_={};
+        for(auto& p:fused_mode_pipes_) {if(p)pfn_destroy_pipe_(device_,p,nullptr);p=VK_NULL_HANDLE;}
+        if(fused_lut_pipe_)pfn_destroy_pipe_(device_,fused_lut_pipe_,nullptr);
+        fused_lut_pipe_=VK_NULL_HANDLE;
+        if (fused_single_pipe_) pfn_destroy_pipe_(device_, fused_single_pipe_, nullptr);
+        if (fused_pipe_) pfn_destroy_pipe_(device_, fused_pipe_, nullptr);
+        if (fused_layout_) pfn_destroy_pipe_layout_(device_, fused_layout_, nullptr);
+        if (fused_pool_) pfn_destroy_desc_pool_(device_, fused_pool_, nullptr);
+        if (fused_dsl_) pfn_destroy_dsl_(device_, fused_dsl_, nullptr);
+        fused_single_pipe_ = VK_NULL_HANDLE;
+        fused_pipe_ = VK_NULL_HANDLE; fused_layout_ = VK_NULL_HANDLE;
+        fused_pool_ = VK_NULL_HANDLE; fused_dsl_ = VK_NULL_HANDLE;
+        for(auto& slot:fused_sets_) for(auto& set:slot) set=VK_NULL_HANDLE;
+        InvalidateFusedDescriptorsLocked();
+        if(fused_axis_buf_)pfn_destroy_buf_(device_,fused_axis_buf_,nullptr);
+        if(fused_axis_mem_)pfn_free_mem_(device_,fused_axis_mem_,nullptr);
+        fused_axis_buf_=VK_NULL_HANDLE;fused_axis_mem_=VK_NULL_HANDLE;
+        fused_axis_keys_[0]=fused_axis_keys_[1]={};
+    }
+
+    bool EnsureFusedNv12PipelineLocked() {
+        if (fused_pipe_) return true;
+        if (fused_failed_ || !has_compute_queue_ || !pfn_create_compute_pipes_ || !pfn_cmd_dispatch_)
+            return false;
+        auto fail = [&] { DestroyFusedNv12Locked(); fused_failed_ = true; return false; };
+        EnsurePipelineCacheLocked();
+        // Tiny GPU-local axis table, one fixed aligned region per eye.
+        VkBufferCreateInfo axis_buf{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        axis_buf.size=2u*pico_nv12::kAxisBytes;axis_buf.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        axis_buf.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+        if(pfn_create_buf_(device_,&axis_buf,nullptr,&fused_axis_buf_)!=VK_SUCCESS)return fail();
+        VkMemoryRequirements axis_req{};
+        pfn_get_buf_mem_reqs_(device_,fused_axis_buf_,&axis_req);
+        uint32_t axis_type=FindMemoryType(axis_req.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if(axis_type==UINT32_MAX)return fail();
+        VkMemoryAllocateInfo axis_mem{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        axis_mem.allocationSize=axis_req.size;axis_mem.memoryTypeIndex=axis_type;
+        if(pfn_alloc_mem_(device_,&axis_mem,nullptr,&fused_axis_mem_)!=VK_SUCCESS ||
+           pfn_bind_buf_mem_(device_,fused_axis_buf_,fused_axis_mem_,0)!=VK_SUCCESS)return fail();
+        fused_anisotropic_=perf_options_.axis;
+        VkDescriptorSetLayoutBinding bindings[3]{};
+        bindings[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kFusedNv12Layers, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        bindings[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        bindings[2]={2,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+        dsl.bindingCount = 3; dsl.pBindings = bindings;
+        if (pfn_create_dsl_(device_, &dsl, nullptr, &fused_dsl_) != VK_SUCCESS) return fail();
+        VkDescriptorPoolSize sizes[2]{{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,4*kFusedNv12Layers},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,8}};
+        VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pool.maxSets=4; pool.poolSizeCount=2; pool.pPoolSizes=sizes;
+        if (pfn_create_desc_pool_(device_, &pool, nullptr, &fused_pool_) != VK_SUCCESS) return fail();
+        VkDescriptorSetLayout layouts[4]{fused_dsl_,fused_dsl_,fused_dsl_,fused_dsl_};
+        VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        alloc.descriptorPool=fused_pool_; alloc.descriptorSetCount=4; alloc.pSetLayouts=layouts;
+        VkDescriptorSet sets[4]{};
+        if (pfn_alloc_desc_(device_, &alloc, sets) != VK_SUCCESS) return fail();
+        for(unsigned slot=0;slot<2;++slot)for(unsigned eye=0;eye<2;++eye)fused_sets_[slot][eye]=sets[slot*2+eye];
+        VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(StreamNv12Push)};
+        VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        layout.setLayoutCount=1; layout.pSetLayouts=&fused_dsl_;
+        layout.pushConstantRangeCount=1; layout.pPushConstantRanges=&range;
+        if (pfn_create_pipe_layout_(device_, &layout, nullptr, &fused_layout_) != VK_SUCCESS) return fail();
+        VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        const bool use_wide=perf_options_.wide;
+        fused_primary_wide_=use_wide;
+        fused_tile_w_=use_wide?64u:32u;fused_tile_h_=use_wide?8u:16u;
+        sm.codeSize=use_wide?kStreamAadtNv12WideSpvSize:kStreamAadtNv12SpvSize;
+        sm.pCode=use_wide?kStreamAadtNv12WideSpv:kStreamAadtNv12Spv;
+        const auto base_code=sm.pCode;const auto base_size=sm.codeSize;
+        fused_half_active_=fused_half_supported_;
+        fused_warp_active_=fused_warp_supported_ && fused_warp_requested_;
+        if(fused_half_active_ && fused_warp_active_) {
+            sm.pCode=use_wide?kStreamAadtNv12HalfWarpWideSpv:kStreamAadtNv12HalfWarpSpv;
+            sm.codeSize=use_wide?kStreamAadtNv12HalfWarpWideSpvSize:kStreamAadtNv12HalfWarpSpvSize;
+        } else if(fused_half_active_) {
+            sm.pCode=use_wide?kStreamAadtNv12HalfWideSpv:kStreamAadtNv12HalfSpv;
+            sm.codeSize=use_wide?kStreamAadtNv12HalfWideSpvSize:kStreamAadtNv12HalfSpvSize;
+        } else if(fused_warp_active_) {
+            sm.pCode=use_wide?kStreamAadtNv12WarpWideSpv:kStreamAadtNv12WarpSpv;
+            sm.codeSize=use_wide?kStreamAadtNv12WarpWideSpvSize:kStreamAadtNv12WarpSpvSize;
+        }
+        VkShaderModule shader=VK_NULL_HANDLE;
+        if(pfn_create_shader_(device_,&sm,nullptr,&shader)!=VK_SUCCESS) {
+            fused_half_active_=fused_warp_active_=false;
+            sm.pCode=base_code;sm.codeSize=base_size;
+            if(pfn_create_shader_(device_,&sm,nullptr,&shader)!=VK_SUCCESS)return fail();
+        }
+        VkComputePipelineCreateInfo pipe{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pipe.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        pipe.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT; pipe.stage.module=shader; pipe.stage.pName="main";
+        pipe.layout=fused_layout_;
+        fused_merge_taps_=perf_options_.merge;
+        const bool specialize_modes=perf_options_.specialize;
+        struct Spec {uint32_t layers;int32_t mode;uint32_t merge;};
+        const VkSpecializationMapEntry entries[3]{{0,offsetof(Spec,layers),4},{1,offsetof(Spec,mode),4},{2,offsetof(Spec,merge),4}};
+        const auto make=[&](uint32_t layers,int32_t mode,VkPipeline* target) {
+            const Spec data{layers,mode,fused_merge_taps_?1u:0u};
+            const VkSpecializationInfo spec{3,entries,sizeof(data),&data};
+            pipe.stage.pSpecializationInfo=&spec;
+            const VkResult rc=pfn_create_compute_pipes_(device_,perf_pipeline_cache_,1,&pipe,nullptr,target);
+            if(rc!=VK_SUCCESS && *target){pfn_destroy_pipe_(device_,*target,nullptr);*target=VK_NULL_HANDLE;}
+            return rc;
+        };
+        VkResult result=make(4,-1,&fused_pipe_);
+        if(result!=VK_SUCCESS && (fused_half_active_||fused_warp_active_)) {
+            pfn_destroy_shader_(device_,shader,nullptr);shader=VK_NULL_HANDLE;
+            fused_half_active_=fused_warp_active_=false;
+            sm.pCode=base_code;sm.codeSize=base_size;
+            if(pfn_create_shader_(device_,&sm,nullptr,&shader)!=VK_SUCCESS)return fail();
+            pipe.stage.module=shader;
+            result=make(4,-1,&fused_pipe_);
+        }
+        if(result==VK_SUCCESS) {
+            make(1,-1,&fused_single_pipe_);
+            if(specialize_modes)for(int32_t mode=0;mode<3;++mode)make(1,mode,&fused_mode_pipes_[mode]);
+        }
+        pfn_destroy_shader_(device_, shader, nullptr);
+        if (result != VK_SUCCESS) return fail();
+        if(autotune_tiles_ && timestamp_pool_ && fused_single_pipe_) for(unsigned variant=1;variant<4;++variant) {
+            if((variant&2u) && !(autotune_variants_ && fused_warp_supported_))continue;
+            const bool w=use_wide!=bool(variant&1u);
+            const bool shuffle=fused_warp_active_!=bool(variant&2u);
+            VkShaderModuleCreateInfo alt{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            if(fused_half_active_ && shuffle) {
+                alt.pCode=w?kStreamAadtNv12HalfWarpWideSpv:kStreamAadtNv12HalfWarpSpv;
+                alt.codeSize=w?kStreamAadtNv12HalfWarpWideSpvSize:kStreamAadtNv12HalfWarpSpvSize;
+            } else if(fused_half_active_) {
+                alt.pCode=w?kStreamAadtNv12HalfWideSpv:kStreamAadtNv12HalfSpv;
+                alt.codeSize=w?kStreamAadtNv12HalfWideSpvSize:kStreamAadtNv12HalfSpvSize;
+            } else if(shuffle) {
+                alt.pCode=w?kStreamAadtNv12WarpWideSpv:kStreamAadtNv12WarpSpv;
+                alt.codeSize=w?kStreamAadtNv12WarpWideSpvSize:kStreamAadtNv12WarpSpvSize;
+            } else {
+                alt.pCode=w?kStreamAadtNv12WideSpv:kStreamAadtNv12Spv;
+                alt.codeSize=w?kStreamAadtNv12WideSpvSize:kStreamAadtNv12SpvSize;
+            }
+            VkShaderModule module=VK_NULL_HANDLE;
+            if(pfn_create_shader_(device_,&alt,nullptr,&module)==VK_SUCCESS) {
+                pipe.stage.module=module;
+                make(1,-1,&fused_alt_single_pipe_[variant-1]);
+                for(int32_t mode=0;mode<3;++mode)
+                    if(fused_mode_pipes_[mode])make(1,mode,&fused_alt_mode_pipes_[variant-1][mode]);
+                pfn_destroy_shader_(device_,module,nullptr);
+            }
+        }
+        if(perf_options_.lut) {
+            VkShaderModuleCreateInfo lm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            lm.codeSize=kStreamAadtNv12LutSpvSize;lm.pCode=kStreamAadtNv12LutSpv;
+            VkShaderModule ls=VK_NULL_HANDLE;
+            if(pfn_create_shader_(device_,&lm,nullptr,&ls)==VK_SUCCESS) {
+                pipe.stage.module=ls;pipe.stage.pSpecializationInfo=nullptr;
+                if(pfn_create_compute_pipes_(device_,perf_pipeline_cache_,1,&pipe,nullptr,&fused_lut_pipe_)!=VK_SUCCESS) {
+                    if(fused_lut_pipe_)pfn_destroy_pipe_(device_,fused_lut_pipe_,nullptr);
+                    fused_lut_pipe_=VK_NULL_HANDLE;
+                }
+                pfn_destroy_shader_(device_,ls,nullptr);
+            }
+        }
+        LoadTileCacheLocked();
+        return true;
     }
 
     bool EnsureStreamAadtPipelineLocked() {
@@ -3800,6 +4553,8 @@ private:
     void DestroyStreamEyeViewLocked(VkImage img) {
         auto it = stream_eye_views_.find(img);
         if (it != stream_eye_views_.end()) {
+            // Vulkan may recycle numeric handles; never reuse stale descriptor contents.
+            InvalidateFusedDescriptorsLocked();
             if (device_ && it->second && pfn_destroy_img_view_) {
                 pfn_destroy_img_view_(device_, it->second, nullptr);
             }
@@ -3986,26 +4741,173 @@ private:
         staging_size_ = 0;
     }
 
+    bool IsEncodeJobStale(const EncodeJob& job) const {
+        const auto budget=std::chrono::duration<double,std::nano>(GetVsyncInterval().count()*kJobAgeLimitFrames);
+        return std::chrono::steady_clock::now()-job.enqueue_tp>budget;
+    }
+
+    enum class EncodeFrameResult { Skipped, Encoded, Failed };
+
+    EncodeFrameResult RunEncodedFrame(const EncodeJob& job,uint32_t eye_w,uint32_t eye_h,
+                         uint32_t cur_enc_codec,uint32_t cur_idr_seq,
+                         const float used_gaze_l[2],const float used_gaze_r[2],
+                         int64_t cap_ns,int64_t vk_aadt_us,unsigned encode_slot,int64_t* out_nvenc_us,
+                         uint64_t ready_value) {
+        if(ready_value && !nvenc_.WaitStereoTimeline(encode_slot,ready_value)) {
+            ++encode_failures_;return EncodeFrameResult::Failed;
+        }
+        const auto result=RunEncodedFrameImpl(job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
+            used_gaze_l,used_gaze_r,cap_ns,vk_aadt_us,encode_slot,out_nvenc_us);
+        // Both NVENC inputs have been retired on success, or never consumed.
+        // Do not publish a return dependency if CUDA/NVENC failed.
+        if(ready_value && result!=EncodeFrameResult::Failed) {
+            const uint64_t done=ready_value+1u;
+            if(!nvenc_.SignalStereoTimeline(encode_slot,done) ||
+               !encode_timeline_state_[encode_slot].Returned(done)) {
+                ++encode_failures_;return EncodeFrameResult::Failed;
+            }
+        }
+        return result;
+    }
+
+    EncodeFrameResult RunEncodedFrameImpl(const EncodeJob& job,uint32_t eye_w,uint32_t eye_h,
+                         uint32_t cur_enc_codec,uint32_t cur_idr_seq,
+                         const float used_gaze_l[2],const float used_gaze_r[2],
+                         int64_t cap_ns,int64_t vk_aadt_us,unsigned encode_slot,int64_t* out_nvenc_us) {
+            // Recheck at consumer entry. Dropping an unencoded frame preserves reference state.
+            if(IsEncodeJobStale(job)) { ++late_encode_drops_; return EncodeFrameResult::Skipped; }
+            // Connection unavailability is not an encoder failure.
+            if (!EnsureEncodedSockLocked()) { ++socket_skips_; return EncodeFrameResult::Skipped; }
+            const int64_t enc_start_ms = NowEpochMs();
+            auto t_enc_begin = std::chrono::steady_clock::now();
+            bool need_idr = (cur_idr_seq != last_idr_seq_) || (enc_frame_index_ == 0) || enc_sock_reconnected_;
+            last_idr_seq_ = cur_idr_seq;
+            enc_sock_reconnected_ = false;
+            uint32_t fidx = ++enc_frame_index_;
+            if (fidx == 0) fidx = ++enc_frame_index_;
+
+            bool sent=false, idr_l=false,idr_r=false;
+            size_t size_l=0,size_r=0;
+            int64_t enc_us=0;
+            // Consume NVENC's host-visible bytes before unlocking; sendmsg
+            // copies directly into the kernel, without an owning NAL vector.
+            const auto send_pair=[&](pico_nvenc::DirectStereoNvenc::BitstreamView l,
+                                     pico_nvenc::DirectStereoNvenc::BitstreamView r) {
+                const int64_t enc_finish_ms=NowEpochMs();
+                const auto send_begin=std::chrono::steady_clock::now();
+                enc_us=std::chrono::duration_cast<std::chrono::microseconds>(send_begin-t_enc_begin).count();
+                size_l=l.size;size_r=r.size;idr_l=l.idr;idr_r=r.idr;
+                sent=SendEncodedStereoLocked(fidx,cur_enc_codec,eye_w,eye_h,idr_l,idr_r,
+                    job.pose_rot,job.pose_pos,used_gaze_l,used_gaze_r,job.pose_ts_ns,
+                    cap_ns,enc_start_ms,enc_finish_ms,{l.data,l.size},{r.data,r.size});
+                const auto send_us=std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now()-send_begin).count();
+                socket_us_sum_.fetch_add(static_cast<uint64_t>(send_us),std::memory_order_relaxed);
+                ++socket_samples_;
+                if(sent) ++sent_pairs_; else ++socket_skips_;
+            };
+            bool ok=false;
+            if(perf_options_.copy) {
+                ok=nvenc_.EncodeStereo(need_idr,nal_buf_l_,nal_buf_r_,idr_l,idr_r,encode_slot);
+                if(ok)send_pair({nal_buf_l_.data(),nal_buf_l_.size(),idr_l},
+                                {nal_buf_r_.data(),nal_buf_r_.size(),idr_r});
+            } else {
+                ok=nvenc_.WithStereoBitstreams(need_idr,encode_slot,send_pair);
+            }
+            if(!sent)enc_sock_reconnected_=true;
+            if(!ok) {
+                ++encode_failures_;
+                if(!enc_us)enc_us=std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now()-t_enc_begin).count();
+            }
+            if(out_nvenc_us) *out_nvenc_us=enc_us;
+            if (timing_log_count_ < 5) {
+                ++timing_log_count_;
+                if (auto* log = vr::VRDriverLog()) {
+                    char msg[224];
+                    std::snprintf(msg, sizeof(msg),
+                                  "[pico_linux] Direct NVENC #%u (Worker): vk_aadt=%lldus nvenc_2eye=%lldus L=%zuB R=%zuB idr=%d\n",
+                                  timing_log_count_, static_cast<long long>(vk_aadt_us),
+                                  static_cast<long long>(enc_us), size_l, size_r,
+                                  (idr_l || idr_r) ? 1 : 0);
+                    log->Log(msg);
+                }
+            }
+            return !ok ? EncodeFrameResult::Failed : (sent ? EncodeFrameResult::Encoded : EncodeFrameResult::Skipped);
+    }
+
+    bool DrainAsyncNvencLocked() {
+        if(!async_outstanding_) return true;
+        async_nvenc_worker_.Wait();
+        async_outstanding_=false;
+        async_last_us_=async_encode_us_;
+        if(async_encode_result_==EncodeFrameResult::Failed) {
+            fused_failed_=true;
+            enc_sock_reconnected_=true;
+            return false;
+        }
+        return true;
+    }
+
+    bool TryEnableAsyncNvencLocked(uint64_t bytes) {
+        if(!perf_options_.async || !bytes || bytes>64ULL*1024u*1024u) return false;
+        VkBuffer buf=VK_NULL_HANDLE;
+        VkDeviceMemory mem=VK_NULL_HANDLE;
+        int fd=-1;
+        auto fail=[&] {
+            if(fd>=0) ::close(fd);
+            if(buf) pfn_destroy_buf_(device_,buf,nullptr);
+            if(mem) pfn_free_mem_(device_,mem,nullptr);
+            return false;
+        };
+        VkExternalMemoryBufferCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+        ext.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        info.pNext=&ext;info.size=bytes;info.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        info.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+        if(pfn_create_buf_(device_,&info,nullptr,&buf)!=VK_SUCCESS)return fail();
+        VkMemoryRequirements req{};
+        pfn_get_buf_mem_reqs_(device_,buf,&req);
+        const uint32_t type=FindMemoryType(req.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if(type==UINT32_MAX)return fail();
+        VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+        dedicated.buffer=buf;
+        VkExportMemoryAllocateInfo export_info{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+        export_info.pNext=&dedicated;export_info.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        alloc.pNext=&export_info;alloc.allocationSize=req.size;alloc.memoryTypeIndex=type;
+        if(pfn_alloc_mem_(device_,&alloc,nullptr,&mem)!=VK_SUCCESS ||
+            pfn_bind_buf_mem_(device_,buf,mem,0)!=VK_SUCCESS)return fail();
+        VkMemoryGetFdInfoKHR get{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+        get.memory=mem;get.handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        if(pfn_get_mem_fd_(device_,&get,&fd)!=VK_SUCCESS || fd<0)return fail();
+        if(!nvenc_.EnableStereoSecondSlot(fd,req.size,bytes))return fail();
+        nvenc_second_buf_=buf;nvenc_second_mem_=mem;
+        return true;
+    }
+
     bool EnsureNvencExportLocked(uint32_t eye_w, uint32_t eye_h, uint32_t fps,
-                                 uint32_t codec, uint32_t bitrate_kbps) {
+                                 uint32_t codec, uint32_t bitrate_kbps, uint32_t nv12_pitch = 0) {
         if (nvenc_disabled_) return false;
         if (nvenc_.IsReady() && nvenc_.Width() == eye_w && nvenc_.Height() == eye_h &&
             nvenc_.Codec() == codec && nvenc_.Fps() == fps &&
-            nvenc_export_buf_ != VK_NULL_HANDLE) {
+            nvenc_export_buf_ != VK_NULL_HANDLE && nvenc_export_pitch_ == nv12_pitch) {
             if (nvenc_.BitrateKbps() == bitrate_kbps) {
                 return true;
             }
+            if (!DrainAsyncNvencLocked()) return false;
             if (nvenc_.ReconfigureBitrate(bitrate_kbps)) {
                 return true;
             }
         }
         DestroyNvencExportLocked();
         if (!device_ || !pfn_get_mem_fd_ || !pfn_create_buf_ || !pfn_alloc_mem_ || !pfn_bind_buf_mem_) {
-            nvenc_disabled_ = true;
+            if (!nv12_pitch) nvenc_disabled_ = true;
             return false;
         }
 
-        const uint64_t buf_bytes = static_cast<uint64_t>(eye_w) * static_cast<uint64_t>(eye_h) * 4ULL * 2ULL;
+        const uint64_t buf_bytes = nv12_pitch ? uint64_t(nv12_pitch) * eye_h * 3ULL :
+            uint64_t(eye_w) * eye_h * 8ULL;
         VkExternalMemoryBufferCreateInfo emb{};
         emb.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
         emb.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
@@ -4014,10 +4916,10 @@ private:
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bci.pNext = &emb;
         bci.size = buf_bytes;
-        bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | (nv12_pitch ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0u);
         bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         if (pfn_create_buf_(device_, &bci, nullptr, &nvenc_export_buf_) != VK_SUCCESS) {
-            nvenc_disabled_ = true;
+            if (!nv12_pitch) nvenc_disabled_ = true;
             return false;
         }
 
@@ -4026,7 +4928,7 @@ private:
         uint32_t mem_type = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         if (mem_type == UINT32_MAX) {
             DestroyNvencExportLocked();
-            nvenc_disabled_ = true;
+            if (!nv12_pitch) nvenc_disabled_ = true;
             return false;
         }
 
@@ -4047,7 +4949,7 @@ private:
         if (pfn_alloc_mem_(device_, &mai, nullptr, &nvenc_export_mem_) != VK_SUCCESS ||
             pfn_bind_buf_mem_(device_, nvenc_export_buf_, nvenc_export_mem_, 0) != VK_SUCCESS) {
             DestroyNvencExportLocked();
-            nvenc_disabled_ = true;
+            if (!nv12_pitch) nvenc_disabled_ = true;
             return false;
         }
 
@@ -4058,13 +4960,13 @@ private:
         int fd = -1;
         if (pfn_get_mem_fd_(device_, &fg, &fd) != VK_SUCCESS || fd < 0) {
             DestroyNvencExportLocked();
-            nvenc_disabled_ = true;
+            if (!nv12_pitch) nvenc_disabled_ = true;
             return false;
         }
 
         std::string err;
         if (!nvenc_.Init(vk_uuid_, has_uuid_, fd, req.size, buf_bytes,
-                         eye_w, eye_h, fps, codec, bitrate_kbps, &err)) {
+                         eye_w, eye_h, fps, codec, bitrate_kbps, &err, 0, false, nv12_pitch)) {
             if (fd >= 0) ::close(fd);
             if (auto* log = vr::VRDriverLog()) {
                 char msg[256];
@@ -4074,31 +4976,76 @@ private:
                 log->Log(msg);
             }
             DestroyNvencExportLocked();
-            nvenc_disabled_ = true;
+            if (!nv12_pitch) nvenc_disabled_ = true;
             return false;
         }
 
+        nvenc_export_pitch_ = nv12_pitch;
         enc_frame_index_ = 0;
+        const bool async_enabled=nv12_pitch && TryEnableAsyncNvencLocked(buf_bytes);
+        if(nv12_pitch)TryEnableEncodeTimelineLocked(async_enabled?2u:1u);
         if (auto* log = vr::VRDriverLog()) {
             char msg[224];
             std::snprintf(msg, sizeof(msg),
-                          "[pico_linux] Zero-copy Vulkan->CUDA->NVENC active: 2x %ux%u@%ufps codec=%u bitrate=%ukbps/eye\n",
-                          eye_w, eye_h, fps, codec, bitrate_kbps);
+                          "[pico_linux] Zero-copy Vulkan->CUDA->NVENC active: 2x %ux%u@%ufps codec=%u bitrate=%ukbps/eye fused_nv12=%d async_nvenc=%d\n",
+                          eye_w, eye_h, fps, codec, bitrate_kbps, nv12_pitch ? 1 : 0, async_enabled ? 1 : 0);
             log->Log(msg);
         }
         return true;
     }
 
+    void TryEnableEncodeTimelineLocked(unsigned count) {
+        if(!perf_options_.external||!has_timeline_sem_||!pfn_get_sem_fd_)return;
+        auto props=reinterpret_cast<PFN_vkGetPhysicalDeviceExternalSemaphoreProperties>(pfn_get_inst_(instance_,"vkGetPhysicalDeviceExternalSemaphoreProperties"));
+        if(!props)return;
+        VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};type.semaphoreType=VK_SEMAPHORE_TYPE_TIMELINE;
+        VkPhysicalDeviceExternalSemaphoreInfo query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO};
+        query.pNext=&type;query.handleType=VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+        VkExternalSemaphoreProperties support{VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};props(phys_,&query,&support);
+        if(!(support.externalSemaphoreFeatures&VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT))return;
+        for(unsigned slot=0;slot<count;++slot){
+            VkExportSemaphoreCreateInfo ext{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
+            ext.handleTypes=VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+            type.pNext=&ext;
+            VkSemaphoreCreateInfo ci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};ci.pNext=&type;
+            VkSemaphore sem=VK_NULL_HANDLE;
+            if(pfn_create_sem_(device_,&ci,nullptr,&sem)!=VK_SUCCESS)continue;
+            VkSemaphoreGetFdInfoKHR get{VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR};get.semaphore=sem;get.handleType=VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+            int fd=-1;
+            if(pfn_get_sem_fd_(device_,&get,&fd)==VK_SUCCESS && fd>=0 && nvenc_.ImportStereoTimeline(slot,fd)) {
+                encode_timeline_[slot]=sem;
+            } else {
+                if(fd>=0)::close(fd);
+                pfn_destroy_sem_(device_,sem,nullptr);
+            }
+        }
+        if(auto* log=vr::VRDriverLog()) {
+            char msg[128];std::snprintf(msg,sizeof(msg),"[pico_linux] External encode timeline: slots=%d,%d\n",int(encode_timeline_[0]!=VK_NULL_HANDLE),int(encode_timeline_[1]!=VK_NULL_HANDLE));log->Log(msg);
+        }
+    }
+
     void DestroyNvencExportLocked() {
+        DrainAsyncNvencLocked();
+        InvalidateFusedDescriptorsLocked();
         nvenc_.Shutdown();
+        for(unsigned slot=0;slot<2;++slot){
+            if(device_&&encode_timeline_[slot])pfn_destroy_sem_(device_,encode_timeline_[slot],nullptr);
+            encode_timeline_[slot]=VK_NULL_HANDLE;encode_timeline_state_[slot]={};
+        }
         if (device_) {
             if (nvenc_export_buf_ && pfn_destroy_buf_)
                 pfn_destroy_buf_(device_, nvenc_export_buf_, nullptr);
             if (nvenc_export_mem_ && pfn_free_mem_)
                 pfn_free_mem_(device_, nvenc_export_mem_, nullptr);
         }
+        if(device_ && nvenc_second_buf_) pfn_destroy_buf_(device_,nvenc_second_buf_,nullptr);
+        if(device_ && nvenc_second_mem_) pfn_free_mem_(device_,nvenc_second_mem_,nullptr);
+        nvenc_second_buf_=VK_NULL_HANDLE;nvenc_second_mem_=VK_NULL_HANDLE;
+        next_nvenc_slot_=0;
         nvenc_export_buf_ = VK_NULL_HANDLE;
         nvenc_export_mem_ = VK_NULL_HANDLE;
+        nvenc_export_pitch_ = 0;
+        nvenc_external_owned_[0]=nvenc_external_owned_[1]=false;
     }
 
     void CloseEncodedSockLocked() {
@@ -4114,7 +5061,7 @@ private:
         if (now - last_enc_sock_try_ < std::chrono::milliseconds(200)) return false;
         last_enc_sock_try_ = now;
 
-        int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         if (fd < 0) return false;
         sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
@@ -4130,53 +5077,45 @@ private:
         }
         int sndbuf = 4 * 1024 * 1024;
         ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
-        timeval tv{0, 100000}; // 100ms send timeout so vrcompositor never deadlocks
-        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         enc_sock_fd_ = fd;
         enc_sock_reconnected_ = true;
         return true;
     }
 
-    static bool SendAll(int fd, const void* data, size_t len) {
-        const auto* p = static_cast<const uint8_t*>(data);
-        size_t sent = 0;
-        while (sent < len) {
-            ssize_t n = ::send(fd, p + sent, len - sent, MSG_NOSIGNAL);
-            if (n <= 0) return false;
-            sent += static_cast<size_t>(n);
+    bool SendEncodedStereoLocked(uint32_t frame_index,uint32_t codec,uint32_t width,uint32_t height,
+                                 bool idr_l,bool idr_r,const float rot[4],const float pos[3],
+                                 const float gaze_l[2],const float gaze_r[2],int64_t pose_ts_ns,
+                                 int64_t cap_ts_ns,int64_t enc_start_ms,int64_t enc_finish_ms,
+                                 std::span<const uint8_t> left,std::span<const uint8_t> right) {
+        if(left.empty() || right.empty() || enc_sock_fd_<0)return false;
+        EncodedEyePacketHeader headers[2]{};
+        const std::span<const uint8_t> payloads[2]{left,right};
+        const float* gazes[2]{gaze_l,gaze_r};
+        const bool idrs[2]{idr_l,idr_r};
+        iovec vec[4]{};
+        for(uint32_t eye=0;eye<2;++eye){
+            auto& hdr=headers[eye];
+            hdr.magic=kEncodedMagic;hdr.eye=eye;hdr.frame_index=frame_index;hdr.codec=codec;
+            hdr.width=width;hdr.height=height;hdr.payload_len=static_cast<uint32_t>(payloads[eye].size());
+            hdr.flags=idrs[eye]?1u:0u;
+            for(int i=0;i<4;++i)hdr.orientation[i]=rot[i];
+            for(int i=0;i<3;++i)hdr.position[i]=pos[i];
+            hdr.gaze[0]=gazes[eye][0];hdr.gaze[1]=gazes[eye][1];
+            hdr.pose_ts_ns=pose_ts_ns;hdr.capture_ts_ns=cap_ts_ns;
+            hdr.encode_start_ms=enc_start_ms;hdr.encode_finish_ms=enc_finish_ms;
+            vec[eye*2]={&hdr,sizeof(hdr)};
+            vec[eye*2+1]={const_cast<uint8_t*>(payloads[eye].data()),payloads[eye].size()};
+        }
+        // Same wire byte order, normally one syscall for both eyes.
+        // A partial pair is fatal to framing: close and force IDR on reconnect.
+        // Borrowed NVENC locks must not be held across a long blocked send.
+        const int budget_ms=nvenc_second_buf_ ? 8 : 100;
+        if(!pico_nv12::SendVectors(enc_sock_fd_,vec,4,budget_ms)){
+            CloseEncodedSockLocked();
+            enc_sock_reconnected_=true;
+            return false;
         }
         return true;
-    }
-
-    void SendEncodedEyeLocked(uint32_t eye, uint32_t frame_index, uint32_t codec,
-                              uint32_t width, uint32_t height, bool is_idr,
-                              const float rot[4], const float pos[3], const float gaze[2],
-                              int64_t pose_ts_ns, int64_t cap_ts_ns,
-                              int64_t enc_start_ms, int64_t enc_finish_ms,
-                              const std::vector<uint8_t>& payload) {
-        if (payload.empty() || !EnsureEncodedSockLocked()) return;
-        EncodedEyePacketHeader hdr{};
-        hdr.magic = kEncodedMagic;
-        hdr.eye = eye;
-        hdr.frame_index = frame_index;
-        hdr.codec = codec;
-        hdr.width = width;
-        hdr.height = height;
-        hdr.payload_len = static_cast<uint32_t>(payload.size());
-        hdr.flags = is_idr ? 1u : 0u;
-        for (int i = 0; i < 4; ++i) hdr.orientation[i] = rot[i];
-        for (int i = 0; i < 3; ++i) hdr.position[i] = pos[i];
-        hdr.gaze[0] = gaze[0];
-        hdr.gaze[1] = gaze[1];
-        hdr.pad = 0;
-        hdr.pose_ts_ns = pose_ts_ns;
-        hdr.capture_ts_ns = cap_ts_ns;
-        hdr.encode_start_ms = enc_start_ms;
-        hdr.encode_finish_ms = enc_finish_ms;
-        if (!SendAll(enc_sock_fd_, &hdr, sizeof(hdr)) ||
-            !SendAll(enc_sock_fd_, payload.data(), payload.size())) {
-            CloseEncodedSockLocked();
-        }
     }
 
     template <typename T>
@@ -4202,6 +5141,9 @@ private:
 
     void LoadDeviceProcs() {
         LoadDev(pfn_destroy_device_, "vkDestroyDevice");
+        LoadDev(pfn_create_pipeline_cache_,"vkCreatePipelineCache");
+        LoadDev(pfn_destroy_pipeline_cache_,"vkDestroyPipelineCache");
+        LoadDev(pfn_get_pipeline_cache_,"vkGetPipelineCacheData");
         LoadDev(pfn_dev_wait_idle_, "vkDeviceWaitIdle");
         LoadDev(pfn_get_dev_queue_, "vkGetDeviceQueue");
         LoadDev(pfn_create_image_, "vkCreateImage");
@@ -4230,6 +5172,11 @@ private:
         LoadDev(pfn_reset_fences_, "vkResetFences");
         LoadDev(pfn_wait_fences_, "vkWaitForFences");
         LoadDev(pfn_queue_submit_, "vkQueueSubmit");
+        LoadDev(pfn_create_query_pool_,"vkCreateQueryPool");
+        LoadDev(pfn_destroy_query_pool_,"vkDestroyQueryPool");
+        LoadDev(pfn_reset_query_pool_cmd_,"vkCmdResetQueryPool");
+        LoadDev(pfn_write_timestamp_,"vkCmdWriteTimestamp");
+        LoadDev(pfn_get_query_results_,"vkGetQueryPoolResults");
         LoadDev(pfn_create_img_view_, "vkCreateImageView");
         LoadDev(pfn_destroy_img_view_, "vkDestroyImageView");
         LoadDev(pfn_create_sampler_, "vkCreateSampler");
@@ -4249,6 +5196,8 @@ private:
         LoadDev(pfn_create_pipe_layout_, "vkCreatePipelineLayout");
         LoadDev(pfn_destroy_pipe_layout_, "vkDestroyPipelineLayout");
         LoadDev(pfn_create_gfx_pipes_, "vkCreateGraphicsPipelines");
+        LoadDev(pfn_create_compute_pipes_, "vkCreateComputePipelines");
+        LoadDev(pfn_cmd_dispatch_, "vkCmdDispatch");
         LoadDev(pfn_destroy_pipe_, "vkDestroyPipeline");
         LoadDev(pfn_cmd_begin_rp_, "vkCmdBeginRenderPass");
         LoadDev(pfn_cmd_end_rp_, "vkCmdEndRenderPass");
@@ -4263,6 +5212,7 @@ private:
         LoadDev(pfn_destroy_sem_, "vkDestroySemaphore");
         LoadDev(pfn_wait_sems_, "vkWaitSemaphores");
         LoadDev(pfn_import_sem_fd_, "vkImportSemaphoreFdKHR");
+        LoadDev(pfn_get_sem_fd_,"vkGetSemaphoreFdKHR");
     }
 
     // Lock ordering: enc_mu_ -> present_mu_ -> dp_meta_mu_ (job_mu_ and vsync_mu_ are leaf locks).
@@ -4271,8 +5221,24 @@ private:
     std::mutex enc_mu_;
     std::mutex present_mu_;
     bool ready_ = false;
+    pico_nv12::PerfOptions perf_options_{};
     bool has_graphics_queue_ = false;
+    bool has_compute_queue_ = false;
     bool fence_in_flight_ = false;
+    uint64_t capture_fence_frame_=0;
+    bool deferred_capture_=false,capture_device_lost_=false;
+    bool deferred_retire_outstanding_=false,deferred_profile_pending_=false;
+    pico_nv12::CaptureCompletion capture_completion_;
+    std::chrono::steady_clock::time_point deferred_retire_time_{};
+    DeferredCaptureProfile deferred_capture_profile_;
+    uint64_t deferred_capture_us_sum_=0,deferred_capture_samples_=0;
+    uint32_t deferred_capture_submits_=0,capture_backpressure_drops_=0;
+    VkQueryPool timestamp_pool_=VK_NULL_HANDLE;
+    uint32_t timestamp_bits_=0;
+    double timestamp_period_ns_=0;
+    uint64_t gpu_us_sum_=0,gpu_samples_=0,fused_gpu_us_sum_=0,fused_gpu_samples_=0;
+    std::atomic<uint64_t> socket_us_sum_{0},socket_samples_{0};
+    std::atomic<uint32_t> sent_pairs_{0},late_encode_drops_{0},socket_skips_{0},encode_failures_{0};
     bool logged_first_present_ = false;
     uint32_t timing_log_count_ = 0;
     uint32_t submit_pose_log_count_ = 0;
@@ -4314,6 +5280,56 @@ private:
     VkPipeline aadt_blend_pipe_ = VK_NULL_HANDLE;
     std::unordered_map<VkImage, VkImageView> stream_eye_views_;
 
+    bool fused_failed_ = false;
+    bool nvenc_external_owned_[2]{};
+    VkSemaphore encode_timeline_[2]{};
+    pico_nv12::ExternalTimelineSlot encode_timeline_state_[2]{};
+    VkBuffer nvenc_second_buf_=VK_NULL_HANDLE;
+    VkDeviceMemory nvenc_second_mem_=VK_NULL_HANDLE;
+    unsigned next_nvenc_slot_=0;
+    pico_nv12::SingleFlightWorker async_nvenc_worker_;
+    bool async_outstanding_=false;
+    EncodeFrameResult async_encode_result_=EncodeFrameResult::Skipped;
+    int64_t async_encode_us_=0,async_last_us_=0,async_wait_us_=0;
+    std::chrono::steady_clock::time_point fused_retry_after_{};
+    VkDescriptorSetLayout fused_dsl_ = VK_NULL_HANDLE;
+    VkDescriptorPool fused_pool_ = VK_NULL_HANDLE;
+    VkDescriptorSet fused_sets_[2][2]{};
+    struct FusedDescriptorCache {
+        bool valid=false;
+        VkImageView views[kFusedNv12Layers]{};
+        VkBuffer buffer=VK_NULL_HANDLE;
+    } fused_desc_cache_[2][2]{};
+    uint32_t fused_desc_writes_=0;
+    VkPipelineLayout fused_layout_ = VK_NULL_HANDLE;
+    VkPipeline fused_pipe_ = VK_NULL_HANDLE;
+    VkPipeline fused_single_pipe_ = VK_NULL_HANDLE;
+    VkPipeline fused_mode_pipes_[3]{};
+    VkPipeline fused_alt_single_pipe_[3]{},fused_alt_mode_pipes_[3][3]{};
+    bool autotune_variants_=false,fused_warp_requested_=false,fused_frame_warp_=false;
+    bool autotune_tiles_=false,fused_primary_wide_=false;
+    pico_nv12::TileTuner tile_tuner_;
+    std::array<uint32_t,17> tile_tune_key_{};
+    uint64_t tile_record_key_=0;
+    pico_nv12::TuneCache tile_cache_;
+    VkPhysicalDeviceProperties perf_device_props_{};
+    VkPipelineCache perf_pipeline_cache_=VK_NULL_HANDLE;
+    bool perf_cache_enabled_=true;
+    std::string pipeline_cache_path_;
+    bool fused_merge_taps_=false;
+    bool fused_half_supported_=false,fused_warp_supported_=false;
+    bool fused_half_active_=false,fused_warp_active_=false;
+    VkPipeline fused_lut_pipe_=VK_NULL_HANDLE;
+    VkBuffer fused_axis_buf_=VK_NULL_HANDLE;
+    VkDeviceMemory fused_axis_mem_=VK_NULL_HANDLE;
+    pico_nv12::AxisKey fused_axis_keys_[2]{};
+    bool fused_anisotropic_=false;
+    uint32_t axis_lut_builds_=0,axis_lut_hits_=0;
+    uint32_t fused_tile_w_=32,fused_tile_h_=16;
+    bool adaptive_sampling_=false;
+    pico_nv12::SamplingQuality sampling_quality_;
+    std::array<uint32_t,5> quality_key_{};
+    uint32_t nvenc_export_pitch_ = 0;
     bool nvenc_disabled_ = false;
     VkBuffer nvenc_export_buf_ = VK_NULL_HANDLE;
     VkDeviceMemory nvenc_export_mem_ = VK_NULL_HANDLE;
@@ -4338,7 +5354,11 @@ private:
     std::mutex read_mu_;
     std::condition_variable read_cv_;
     uint64_t last_queued_frame_ = 0;
-    uint64_t last_read_frame_ = 0;
+    pico_nv12::FrameReadTracker read_tracker_;
+    bool strict_read_hold_=false,nonblocking_encode_=false,early_timeline_dispatch_=false;
+    std::atomic<uint32_t> early_timeline_dispatches_{0},early_timeline_timeouts_{0};
+    std::atomic<uint32_t> encode_backpressure_drops_{0};
+    std::atomic<uint32_t> read_hold_timeouts_{0};
     bool hold_until_read_ = false;
     bool queued_this_present_ = false;
 
@@ -4395,7 +5415,7 @@ private:
     std::condition_variable job_cv_;
     EncodeJob pending_job_{};
     bool job_pending_ = false;
-    bool worker_stop_ = false;
+    std::atomic<bool> worker_stop_{false};
     uint32_t gpu_wait_consec_timeouts_ = 0;
     bool gpu_wait_poll_disarmed_ = false;
 
@@ -4480,6 +5500,11 @@ private:
     PFN_vkResetFences pfn_reset_fences_ = nullptr;
     PFN_vkWaitForFences pfn_wait_fences_ = nullptr;
     PFN_vkQueueSubmit pfn_queue_submit_ = nullptr;
+    PFN_vkCreateQueryPool pfn_create_query_pool_=nullptr;
+    PFN_vkDestroyQueryPool pfn_destroy_query_pool_=nullptr;
+    PFN_vkCmdResetQueryPool pfn_reset_query_pool_cmd_=nullptr;
+    PFN_vkCmdWriteTimestamp pfn_write_timestamp_=nullptr;
+    PFN_vkGetQueryPoolResults pfn_get_query_results_=nullptr;
     PFN_vkCreateImageView pfn_create_img_view_ = nullptr;
     PFN_vkDestroyImageView pfn_destroy_img_view_ = nullptr;
     PFN_vkCreateSampler pfn_create_sampler_ = nullptr;
@@ -4499,6 +5524,11 @@ private:
     PFN_vkCreatePipelineLayout pfn_create_pipe_layout_ = nullptr;
     PFN_vkDestroyPipelineLayout pfn_destroy_pipe_layout_ = nullptr;
     PFN_vkCreateGraphicsPipelines pfn_create_gfx_pipes_ = nullptr;
+    PFN_vkCreatePipelineCache pfn_create_pipeline_cache_=nullptr;
+    PFN_vkDestroyPipelineCache pfn_destroy_pipeline_cache_=nullptr;
+    PFN_vkGetPipelineCacheData pfn_get_pipeline_cache_=nullptr;
+    PFN_vkCreateComputePipelines pfn_create_compute_pipes_ = nullptr;
+    PFN_vkCmdDispatch pfn_cmd_dispatch_ = nullptr;
     PFN_vkDestroyPipeline pfn_destroy_pipe_ = nullptr;
     PFN_vkCmdBeginRenderPass pfn_cmd_begin_rp_ = nullptr;
     PFN_vkCmdEndRenderPass pfn_cmd_end_rp_ = nullptr;
@@ -4513,6 +5543,7 @@ private:
     PFN_vkDestroySemaphore pfn_destroy_sem_ = nullptr;
     PFN_vkWaitSemaphores pfn_wait_sems_ = nullptr;
     PFN_vkImportSemaphoreFdKHR pfn_import_sem_fd_ = nullptr;
+    PFN_vkGetSemaphoreFdKHR pfn_get_sem_fd_=nullptr;
 };
 
 class PicoHmdDevice : public vr::ITrackedDeviceServerDriver,
