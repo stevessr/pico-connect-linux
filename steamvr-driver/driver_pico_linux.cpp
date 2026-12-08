@@ -21,6 +21,7 @@
 #include "nvenc_direct.h"
 #include "dp_lead.h"
 #include "hand_gestures.h"
+#include "swap_index.h"
 #include "stream_aadt_spv.h"
 
 #include <algorithm>
@@ -665,6 +666,15 @@ public:
         auto sit = sem_of_.find(tex_handle);
         if (sit != sem_of_.end()) {
             sem_out = sit->second;
+            sem_of_.erase(sit);
+            // Several images can share a timeline semaphore. Retire it only
+            // after the last known texture association has been removed.
+            const bool still_used=std::any_of(sem_of_.begin(),sem_of_.end(),
+                [sem_out](const auto& entry){return entry.second==sem_out;});
+            if(still_used){
+                UnmapLocked(tex_handle);
+                return 0;
+            }
             UnmapLocked(sem_out);
             auto fit = fds_.find(sem_out);
             if (fit != fds_.end()) {
@@ -676,7 +686,6 @@ public:
                 }
                 fds_.erase(fit);
             }
-            sem_of_.erase(sit);
         }
         UnmapLocked(tex_handle);
         return sem_out;
@@ -1078,22 +1087,16 @@ public:
     void GetNextSwapTextureSetIndex(vr::SharedTextureHandle_t handles[2], uint32_t (*pIndices)[2]) {
         std::lock_guard<std::mutex> plk(present_mu_);
         if (!pIndices) return;
-        for (int eye = 0; eye < 2; ++eye) {
-            if (handles[eye] == 0) {
-                (*pIndices)[eye] = 0;
-                continue;
-            }
-            uint32_t idx = 0;
-            for (auto& s : swap_sets_) {
-                if (s.handles[0] == handles[eye] || s.handles[1] == handles[eye] ||
-                    s.handles[2] == handles[eye]) {
-                    idx = s.next_index;
-                    s.next_index = (s.next_index + 1) % 3;
-                    break;
+        SwapSet* sets[2]{};
+        for(int eye=0;eye<2;++eye){
+            if(!handles[eye])continue;
+            for(auto& s:swap_sets_){
+                if(s.handles[0]==handles[eye] || s.handles[1]==handles[eye] || s.handles[2]==handles[eye]){
+                    sets[eye]=&s;break;
                 }
             }
-            (*pIndices)[eye] = idx;
         }
+        NextStereoSwapIndices(sets[0],sets[1],*pIndices);
     }
 
     void SubmitLayer(const vr::IVRDriverDirectModeComponent::SubmitLayerPerEye_t (&perEye)[2]) {
@@ -1252,9 +1255,10 @@ public:
             // Rate-limit diagnostics; topology changes reveal whether the
             // Dashboard reaches SubmitLayer or is lost before compositing.
             const auto layer_now=std::chrono::steady_clock::now();
-            if ((dp_layers_cnt!=last_submitted_count_ || dp_valid_layers!=last_valid_count_
-                 || missing_layers!=last_missing_count_ || any_compositor_owned!=last_comp_owned_)
-                 && layer_now-last_layer_log_>=std::chrono::seconds(2)) {
+            const bool layer_changed=dp_layers_cnt!=last_submitted_count_ || dp_valid_layers!=last_valid_count_
+                || missing_layers!=last_missing_count_ || any_compositor_owned!=last_comp_owned_;
+            if ((layer_changed && layer_now-last_layer_log_>=std::chrono::seconds(2))
+                || layer_now-last_layer_log_>=std::chrono::seconds(10)) {
                 last_layer_log_=layer_now;
                 last_submitted_count_=dp_layers_cnt;last_valid_count_=dp_valid_layers;
                 last_missing_count_=missing_layers;last_comp_owned_=any_compositor_owned;
@@ -2314,6 +2318,7 @@ private:
         uint32_t stat_skip_tl = 0;
         uint32_t stat_hist_hit = 0;
         uint32_t stat_comp = 0;
+        uint32_t stat_layers_min=UINT32_MAX,stat_layers_max=0;
         uint32_t stat_tl_used = 0;
         int64_t stat_tl_wait_us_sum = 0;
         int64_t stat_aadt_us_sum = 0;
@@ -2459,6 +2464,8 @@ private:
                 }
                 if (job.pose_matched_history) ++stat_hist_hit;
                 if (job.compositor_owned) ++stat_comp;
+                stat_layers_min=std::min(stat_layers_min,job.layer_count);
+                stat_layers_max=std::max(stat_layers_max,job.layer_count);
                 stat_aadt_us_sum += aadt_us;
                 stat_nvenc_us_sum += nvenc_us;
             }
@@ -2475,10 +2482,11 @@ private:
                         char msg[384];
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus hist=%u/%u comp=%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
+                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
                             stat_enc, stat_skip_age, stat_skip_tl, stat_tl_used,
                             static_cast<long long>(avg_tl), static_cast<long long>(avg_aadt),
                             static_cast<long long>(avg_nvenc), stat_hist_hit, stat_enc, stat_comp,
+                            stat_enc?stat_layers_min:0u,stat_layers_max,
                             StreamLiveGazeEnabled() ? "live" : "locked",
                             stream_gaze_hold_l_[0], stream_gaze_hold_l_[1],
                             stream_gaze_hold_r_[0], stream_gaze_hold_r_[1],
@@ -2492,6 +2500,7 @@ private:
                 stat_skip_tl = 0;
                 stat_hist_hit = 0;
                 stat_comp = 0;
+                stat_layers_min=UINT32_MAX;stat_layers_max=0;
                 stat_tl_used = 0;
                 stat_tl_wait_us_sum = 0;
                 stat_aadt_us_sum = 0;
@@ -4522,6 +4531,9 @@ public:
     vr::EVRInitError Activate(uint32_t unObjectId) override {
         object_id_ = unObjectId;
         prop_container_ = vr::VRProperties()->TrackedDeviceToPropertyContainer(unObjectId);
+        if(auto* log=vr::VRDriverLog()){
+            log->Log("[pico_linux] driver build: stereo-swap-overlay-diagnostics-v2\n");
+        }
 
         // Initialize our Vulkan Direct Mode importer here, but do NOT call vr::VRIPCResourceManager()
         // inside Activate()! On SteamVR 2.19+, GetGenericInterface(IVRIPCResourceManagerClient)
