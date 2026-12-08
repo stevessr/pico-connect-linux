@@ -2523,13 +2523,13 @@ private:
                         gpu_samples_=gpu_us_sum_=0;
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
+                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
                             stat_enc, stat_skip_age, stat_skip_tl, stat_tl_used,
                             static_cast<long long>(avg_tl), static_cast<long long>(avg_aadt),
                             static_cast<long long>(avg_nvenc), static_cast<long long>(async_wait_us_),
                             static_cast<unsigned long long>(gpu_avg),static_cast<unsigned long long>(gpu_samples),
                             static_cast<unsigned long long>(socket_samples?socket_sum/socket_samples:0),static_cast<unsigned long long>(socket_samples),
-                            sent,late,skips,failures,fused_desc_writes_,sampling_quality_.Level(),fused_tile_w_,fused_tile_h_,axis_lut_builds_,axis_lut_hits_,fused_anisotropic_?1:0,stat_hist_hit, stat_enc, stat_comp,
+                            sent,late,skips,failures,fused_desc_writes_,sampling_quality_.Level(),fused_tile_w_,fused_tile_h_,axis_lut_builds_,axis_lut_hits_,fused_anisotropic_?1:0,fused_merge_taps_?1:0,stat_hist_hit, stat_enc, stat_comp,
                             stat_enc?stat_layers_min:0u,stat_layers_max,
                             StreamLiveGazeEnabled() ? "live" : "locked",
                             stream_gaze_hold_l_[0], stream_gaze_hold_l_[1],
@@ -2957,8 +2957,8 @@ private:
                 pfn_update_desc_(device_,write_count,writes,0,nullptr);
                 fused_desc_writes_+=write_count;
             }
-            pfn_cmd_bind_pipe_(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE,
-                resolved_cnt==1 && fused_single_pipe_ ? fused_single_pipe_ : fused_pipe_);
+            const VkPipeline sample_pipe=SelectFusedPipelineLocked(resolved_cnt,aadt_mode);
+            pfn_cmd_bind_pipe_(cmd_buf_,VK_PIPELINE_BIND_POINT_COMPUTE,sample_pipe);
             for (uint32_t eye = 0; eye < 2; ++eye) {
                 const float* gaze = eye ? used_gaze_r : used_gaze_l;
                 StreamNv12Push pc{};
@@ -3006,8 +3006,7 @@ private:
                     fused_axis_keys_[eye]={}; // publish only after successful fence
                     axis_generated[eye]=true;
                     ++axis_lut_builds_;
-                    pfn_cmd_bind_pipe_(cmd_buf_,VK_PIPELINE_BIND_POINT_COMPUTE,
-                        resolved_cnt==1 && fused_single_pipe_?fused_single_pipe_:fused_pipe_);
+                    pfn_cmd_bind_pipe_(cmd_buf_,VK_PIPELINE_BIND_POINT_COMPUTE,sample_pipe);
                 } else if(pc.use_lut) ++axis_lut_hits_;
                 pfn_cmd_dispatch_(cmd_buf_, (eye_w+fused_tile_w_-1u)/fused_tile_w_,
                     (eye_h+fused_tile_h_-1u)/fused_tile_h_, 1);
@@ -3838,7 +3837,13 @@ private:
         for(auto& slot:fused_desc_cache_)for(auto& entry:slot)entry={};
     }
 
+    VkPipeline SelectFusedPipelineLocked(uint32_t layers,uint32_t mode) const {
+        if(layers==1 && mode<3 && fused_mode_pipes_[mode])return fused_mode_pipes_[mode];
+        return layers==1 && fused_single_pipe_?fused_single_pipe_:fused_pipe_;
+    }
+
     void DestroyFusedNv12Locked() {
+        for(auto& p:fused_mode_pipes_) {if(p)pfn_destroy_pipe_(device_,p,nullptr);p=VK_NULL_HANDLE;}
         if(fused_lut_pipe_)pfn_destroy_pipe_(device_,fused_lut_pipe_,nullptr);
         fused_lut_pipe_=VK_NULL_HANDLE;
         if (fused_single_pipe_) pfn_destroy_pipe_(device_, fused_single_pipe_, nullptr);
@@ -3911,17 +3916,24 @@ private:
         pipe.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         pipe.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT; pipe.stage.module=shader; pipe.stage.pName="main";
         pipe.layout=fused_layout_;
-        const VkResult result=pfn_create_compute_pipes_(device_, VK_NULL_HANDLE, 1, &pipe, nullptr, &fused_pipe_);
-        if (result == VK_SUCCESS) {
-            const uint32_t one=1;
-            const VkSpecializationMapEntry entry{0,0,sizeof(one)};
-            const VkSpecializationInfo spec{1,&entry,sizeof(one),&one};
+        const char* merge=std::getenv("PICO_VR_MERGE_TAPS");
+        fused_merge_taps_=merge && std::strcmp(merge,"1")==0;
+        const char* specialize=std::getenv("PICO_VR_SPECIALIZE_AADT");
+        const bool specialize_modes=specialize && std::strcmp(specialize,"1")==0;
+        struct Spec {uint32_t layers;int32_t mode;uint32_t merge;};
+        const VkSpecializationMapEntry entries[3]{{0,offsetof(Spec,layers),4},{1,offsetof(Spec,mode),4},{2,offsetof(Spec,merge),4}};
+        const auto make=[&](uint32_t layers,int32_t mode,VkPipeline* target) {
+            const Spec data{layers,mode,fused_merge_taps_?1u:0u};
+            const VkSpecializationInfo spec{3,entries,sizeof(data),&data};
             pipe.stage.pSpecializationInfo=&spec;
-            // Optional optimization: if specialization fails, the generic pipeline is valid.
-            if(pfn_create_compute_pipes_(device_,VK_NULL_HANDLE,1,&pipe,nullptr,&fused_single_pipe_)!=VK_SUCCESS) {
-                if(fused_single_pipe_) pfn_destroy_pipe_(device_,fused_single_pipe_,nullptr);
-                fused_single_pipe_=VK_NULL_HANDLE;
-            }
+            const VkResult rc=pfn_create_compute_pipes_(device_,VK_NULL_HANDLE,1,&pipe,nullptr,target);
+            if(rc!=VK_SUCCESS && *target){pfn_destroy_pipe_(device_,*target,nullptr);*target=VK_NULL_HANDLE;}
+            return rc;
+        };
+        const VkResult result=make(4,-1,&fused_pipe_);
+        if(result==VK_SUCCESS) {
+            make(1,-1,&fused_single_pipe_);
+            if(specialize_modes)for(int32_t mode=0;mode<3;++mode)make(1,mode,&fused_mode_pipes_[mode]);
         }
         pfn_destroy_shader_(device_, shader, nullptr);
         if (result != VK_SUCCESS) return fail();
@@ -4867,6 +4879,8 @@ private:
     VkPipelineLayout fused_layout_ = VK_NULL_HANDLE;
     VkPipeline fused_pipe_ = VK_NULL_HANDLE;
     VkPipeline fused_single_pipe_ = VK_NULL_HANDLE;
+    VkPipeline fused_mode_pipes_[3]{};
+    bool fused_merge_taps_=false;
     VkPipeline fused_lut_pipe_=VK_NULL_HANDLE;
     VkBuffer fused_axis_buf_=VK_NULL_HANDLE;
     VkDeviceMemory fused_axis_mem_=VK_NULL_HANDLE;
