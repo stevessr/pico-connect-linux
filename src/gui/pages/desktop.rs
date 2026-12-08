@@ -399,6 +399,12 @@ pub fn display_manager(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                 .child(Button::new("2160×2160").variant(ButtonVariant::Outline).on_press(move |s: &mut Gui| s.create_virtual_display_with_mode(2160, 2160, fps)).build(k)),
         ));
     }
+    if pico_connect_linux::desktop::backend::primary().name() == "niri" {
+        disp_rows.push(item(k, s.t("自定义虚拟屏宽度", "Custom virtual width"), slider(k, "virtual-width", s.virtual_width as f32, 320.0..=4096.0, 2.0, format!("{} px", s.virtual_width), |s,v,_| s.virtual_width = v as u32)));
+        disp_rows.push(item(k, s.t("自定义虚拟屏高度", "Custom virtual height"), slider(k, "virtual-height", s.virtual_height as f32, 240.0..=4096.0, 2.0, format!("{} px", s.virtual_height), |s,v,_| s.virtual_height = v as u32)));
+        disp_rows.push(item(k, s.t("独立刷新率", "Virtual refresh rate"), slider(k, "virtual-refresh", s.virtual_fps as f32, 60.0..=120.0, 1.0, format!("{} Hz", s.virtual_fps), |s,v,_| s.virtual_fps = v as u32)));
+        disp_rows.push(row_pad(Button::new(s.t("创建自定义虚拟屏", "Create custom virtual display")).variant(ButtonVariant::Outline).on_press(|s: &mut Gui| s.create_virtual_display()).build(k)));
+    }
     // Only niri-controlled virtual DRM outputs support live resizing in the current backend.
     if pico_connect_linux::desktop::backend::primary().name() == "niri" {
         let virtuals: Vec<_> = s.displays_edit.iter().filter(|d| d.connected && d.display_name.starts_with("Virtual-") && d.display_type == pico_connect_linux::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePicoVirtual as i32).collect();

@@ -449,10 +449,14 @@ impl Gui {
     }
 
     pub fn create_virtual_display(&mut self) {
-        self.create_virtual_display_with_mode(1920, 1080, 60);
+        self.create_virtual_display_with_mode(self.virtual_width, self.virtual_height, self.virtual_fps);
     }
 
     pub fn create_virtual_display_with_mode(&mut self, width: u32, height: u32, fps: u32) {
+        let (width,height,fps) = match pico_connect_linux::desktop::virtual_display::validate_virtual_mode(width,height,fps) {
+            Ok(mode) => mode,
+            Err(e) => { self.toast(e.to_string(), false); return; }
+        };
         let Some(h) = &self.core.handle else {
             self.toast(self.t("请先启动服务", "Start the service first").to_owned(), false);
             return;
@@ -460,6 +464,7 @@ impl Gui {
         let mgr = h.vdisp_mgr.clone();
         let status = Arc::clone(&self.core.status);
         let cmd_tx = h.tracking_cmd_tx.clone();
+        let tx = self.core.tx.clone();
         self.core.rt.spawn(async move {
             let needs_dialog = mgr.needs_dialog();
             if needs_dialog {
@@ -483,10 +488,7 @@ impl Gui {
                         let _ = cmd_tx
                             .send(TrackingControlCmd::RefreshDisplayList(g.displays.clone()));
                     }
-                    Err(e) => g.push_log(pico_connect_linux::tr_fmt!(
-                        "Failed to create virtual display: {e}",
-                        "创建虚拟显示器失败: {e}"
-                    )),
+                    Err(e) => { g.push_log(format!("Failed to create virtual display: {e}")); let _ = tx.send(Event::Toast(format!("{e:#}"), false)); },
                 }
             }
         });

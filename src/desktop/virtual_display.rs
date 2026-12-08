@@ -105,6 +105,7 @@ pub struct VirtualDisplayManager {
     physical_in_flight: Arc<AtomicBool>,
     physical_notify: Arc<Notify>,
     niri_create_lock: Arc<Mutex<()>>,
+    create_lock: Arc<Mutex<()>>,
     max_displays: Arc<AtomicUsize>,
     next_id: Arc<AtomicU64>,
     /// Physical display ids shared in the ScreenCast dialog; `None` while unknown (no session
@@ -123,6 +124,7 @@ impl Default for VirtualDisplayManager {
             physical_in_flight: Arc::new(AtomicBool::new(false)),
             physical_notify: Arc::new(Notify::new()),
             niri_create_lock: Arc::new(Mutex::new(())),
+            create_lock: Arc::new(Mutex::new(())),
             max_displays: Arc::new(AtomicUsize::new(DEFAULT_MAX_VIRTUAL_DISPLAYS)),
             shared: Arc::new(watch::channel(None).0),
             next_id: Arc::new(AtomicU64::new(1)),
@@ -229,6 +231,8 @@ impl VirtualDisplayManager {
         height: u32,
         fps: u32,
     ) -> Result<(DisplayInfo, Option<u32>)> {
+        let (width, height, fps) = validate_virtual_mode(width, height, fps)?;
+        let _creation = self.create_lock.lock().await;
         let current_count = self.inner.lock().await.len();
         let max = self.max_displays();
         anyhow::ensure!(
@@ -1525,4 +1529,19 @@ mod tests {
         let err = mgr.create_virtual_display(1920, 1080, 60).await.unwrap_err();
         assert!(err.to_string().contains("5/5"));
     }
+}
+
+/// Validate before allocating a compositor resource, including encoder alignment.
+pub fn validate_virtual_mode(width: u32, height: u32, fps: u32) -> anyhow::Result<(u32,u32,u32)> {
+    anyhow::ensure!((320..=4096).contains(&width) && (240..=4096).contains(&height) && width % 2 == 0 && height % 2 == 0, "virtual display requires even dimensions within 320×240–4096×4096");
+    anyhow::ensure!((1..=144).contains(&fps), "virtual display refresh must be 1–144 Hz");
+    Ok((width,height,fps.max(60)))
+}
+#[cfg(test)]
+#[test]
+fn custom_virtual_mode_validation() {
+    assert_eq!(validate_virtual_mode(1200,1920,90).unwrap(), (1200,1920,90));
+    assert!(validate_virtual_mode(1201,1920,90).is_err());
+    assert!(validate_virtual_mode(4098,1920,90).is_err());
+    assert!(validate_virtual_mode(1920,1080,0).is_err());
 }
