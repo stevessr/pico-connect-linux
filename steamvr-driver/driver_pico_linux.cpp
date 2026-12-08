@@ -2541,7 +2541,7 @@ private:
                             static_cast<unsigned long long>(gpu_avg),static_cast<unsigned long long>(gpu_samples),
                             static_cast<unsigned long long>(fused_avg),static_cast<unsigned long long>(fused_samples),
                             static_cast<unsigned long long>(socket_samples?socket_sum/socket_samples:0),static_cast<unsigned long long>(socket_samples),
-                            sent,late,skips,failures,fused_desc_writes_,sampling_quality_.Level(),fused_tile_w_,fused_tile_h_,axis_lut_builds_,axis_lut_hits_,fused_anisotropic_?1:0,fused_merge_taps_?1:0,fused_half_active_?1:0,fused_warp_active_?1:0,tile_tuner_.Frames(),autotune_tiles_?pico_nv12::TileTuner::kTotal:0u,stat_hist_hit, stat_enc, stat_comp,
+                            sent,late,skips,failures,fused_desc_writes_,sampling_quality_.Level(),fused_tile_w_,fused_tile_h_,axis_lut_builds_,axis_lut_hits_,fused_anisotropic_?1:0,fused_merge_taps_?1:0,fused_half_active_?1:0,fused_frame_warp_?1:0,tile_tuner_.Frames(),autotune_tiles_?tile_tuner_.Total():0u,stat_hist_hit, stat_enc, stat_comp,
                             stat_enc?stat_layers_min:0u,stat_layers_max,
                             StreamLiveGazeEnabled() ? "live" : "locked",
                             stream_gaze_hold_l_[0], stream_gaze_hold_l_[1],
@@ -2730,27 +2730,29 @@ private:
         const bool adapt_frame=adaptive_sampling_ && timestamp_pool_ && use_fused && resolved_cnt==1;
         const std::array<uint32_t,5> quality_key{eye_w,eye_h,cur_enc_fps,aadt_mode,resolved_cnt};
         if(!adapt_frame || quality_key!=quality_key_) { sampling_quality_.Reset();quality_key_=quality_key; }
-        const bool tune_frame=autotune_tiles_ && timestamp_pool_ && use_fused && resolved_cnt==1 &&
-            aadt_mode<3 && SelectAlternateFusedPipelineLocked(aadt_mode)!=VK_NULL_HANDLE;
+        const unsigned variant_mask=use_fused && resolved_cnt==1 && aadt_mode<3?
+            FusedVariantMaskLocked(aadt_mode):1u;
+        const bool tune_frame=autotune_tiles_ && timestamp_pool_ && variant_mask!=1u;
         // Compare like-for-like geometry and source formats; reset on session changes.
-        const std::array<uint32_t,16> tune_key{eye_w,eye_h,src_eye_w,src_eye_h,cur_enc_fps,aadt_mode,
+        const std::array<uint32_t,17> tune_key{variant_mask,eye_w,eye_h,src_eye_w,src_eye_h,cur_enc_fps,aadt_mode,
             uint32_t(aadt_large),uint32_t(use_async),uint32_t(fused_lut_pipe_!=VK_NULL_HANDLE),
             uint32_t(aadt_mode<3 && fused_mode_pipes_[aadt_mode]!=VK_NULL_HANDLE),
             static_cast<uint32_t>(tl->format),static_cast<uint32_t>(tr->format),
             static_cast<uint32_t>(tl->width),static_cast<uint32_t>(tl->height),
             static_cast<uint32_t>(tr->width),static_cast<uint32_t>(tr->height)};
         if(tune_frame && tune_key!=tile_tune_key_) {
-            tile_tuner_.Reset();tile_tune_key_=tune_key;sampling_quality_.Reset();
+            tile_tuner_.Reset(variant_mask);tile_tune_key_=tune_key;sampling_quality_.Reset();
             tile_record_key_=pico_nv12::CacheHash(tune_key.data(),sizeof(tune_key));
             pico_nv12::TuneRecord saved{};
-            if(tile_cache_.Find(tile_record_key_,saved)) {
+            if(tile_cache_.Find(tile_record_key_,saved) && (variant_mask&(1u<<saved.choice))) {
                 tile_tuner_.Restore(saved.choice,saved.primary,saved.alternate);
                 if(auto* log=vr::VRDriverLog())log->Log("[pico_linux] Tile autotune: restored cached result\n");
             }
         }
         const bool tuning=tune_frame && !tile_tuner_.Done();
-        const bool alt_tile=tune_frame && tile_tuner_.Choice()==1u;
-        const bool frame_wide=fused_primary_wide_!=alt_tile;
+        const unsigned frame_variant=tune_frame?tile_tuner_.Choice():0u;
+        const bool frame_wide=fused_primary_wide_!=bool(frame_variant&1u);
+        fused_frame_warp_=fused_warp_active_!=bool(frame_variant&2u);
         fused_tile_w_=frame_wide?64u:32u;fused_tile_h_=frame_wide?8u:16u;
         // Hold full sampling quality during measurement; adaptation resumes after selection.
         const unsigned sample_quality=adapt_frame && !tuning?sampling_quality_.Level():0u;
@@ -2993,7 +2995,7 @@ private:
                 fused_desc_writes_+=write_count;
             }
             if(timestamp_pool_)pfn_write_timestamp_(cmd_buf_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,timestamp_pool_,2);
-            const VkPipeline sample_pipe=alt_tile?SelectAlternateFusedPipelineLocked(aadt_mode):
+            const VkPipeline sample_pipe=frame_variant?SelectFusedVariantLocked(aadt_mode,frame_variant):
                 SelectFusedPipelineLocked(resolved_cnt,aadt_mode);
             pfn_cmd_bind_pipe_(cmd_buf_,VK_PIPELINE_BIND_POINT_COMPUTE,sample_pipe);
             for (uint32_t eye = 0; eye < 2; ++eye) {
@@ -3301,13 +3303,14 @@ private:
                     }
                     if(tuning) {
                         if(tile_tuner_.Observe(fused_us)) {
-                            tile_cache_.Store({tile_record_key_,tile_tuner_.Median(0),tile_tuner_.Median(1),tile_tuner_.Choice(),0});
+                            tile_cache_.Store({tile_record_key_,tile_tuner_.Median(0),tile_tuner_.BestAlternate(),tile_tuner_.Choice(),0});
                             if(auto* log=vr::VRDriverLog()) {
                                 char msg[224];
-                                std::snprintf(msg,sizeof(msg),"[pico_linux] Tile autotune: primary=%s %.1fus alternate=%s %.1fus selected=%s\n",
-                                    fused_primary_wide_?"64x8":"32x16",tile_tuner_.Median(0),
-                                    fused_primary_wide_?"32x16":"64x8",tile_tuner_.Median(1),
-                                    (fused_primary_wide_!=(tile_tuner_.Choice()==1u))?"64x8":"32x16");
+                                const unsigned winner=tile_tuner_.Choice();
+                                std::snprintf(msg,sizeof(msg),"[pico_linux] Variant autotune: mask=%x medians=[%.1f,%.1f,%.1f,%.1f]us selected=%u tile=%s warp=%d\n",
+                                    variant_mask,tile_tuner_.Median(0),tile_tuner_.Median(1),tile_tuner_.Median(2),tile_tuner_.Median(3),
+                                    winner,(fused_primary_wide_!=bool(winner&1u))?"64x8":"32x16",
+                                    int(fused_warp_active_!=bool(winner&2u)));
                                 log->Log(msg);
                             }
                         }
@@ -3631,9 +3634,12 @@ private:
             half_feat.shaderInt8=VK_FALSE;
         }
         const char* warp=std::getenv("PICO_VR_WARP_COORD");
+        const char* joint=std::getenv("PICO_VR_AUTOTUNE_VARIANTS");
+        autotune_variants_=joint && std::strcmp(joint,"1")==0;
+        fused_warp_requested_=warp && std::strcmp(warp,"1")==0;
         fused_warp_supported_=false;
         if(vk12_inst && timing_props.apiVersion>=VK_API_VERSION_1_1 && pfn_get_phys_props2_ &&
-           warp && std::strcmp(warp,"1")==0) {
+           (fused_warp_requested_ || autotune_variants_)) {
             VkPhysicalDeviceSubgroupProperties sub{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
             VkPhysicalDeviceProperties2 p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
             p.pNext=&sub;pfn_get_phys_props2_(phys_,&p);
@@ -3701,7 +3707,7 @@ private:
         const char* adapt=std::getenv("PICO_VR_ADAPTIVE_SAMPLING");
         adaptive_sampling_=adapt && std::strcmp(adapt,"1")==0;
         const char* tune=std::getenv("PICO_VR_AUTOTUNE");
-        autotune_tiles_=tune && std::strcmp(tune,"1")==0;
+        autotune_tiles_=(tune && std::strcmp(tune,"1")==0)||autotune_variants_;
         const char* cache=std::getenv("PICO_VR_PIPELINE_CACHE");
         perf_cache_enabled_=!(cache && std::strcmp(cache,"0")==0);
         if(((profile && std::strcmp(profile,"1")==0)||adaptive_sampling_||autotune_tiles_) && timestamp_bits_ &&
@@ -3992,17 +3998,22 @@ private:
         return layers==1 && fused_single_pipe_?fused_single_pipe_:fused_pipe_;
     }
 
-    VkPipeline SelectAlternateFusedPipelineLocked(uint32_t mode) const {
-        if(mode>=3)return VK_NULL_HANDLE;
-        // Match the primary specialization exactly, or do not benchmark.
-        return fused_mode_pipes_[mode]?fused_alt_mode_pipes_[mode]:
-            fused_single_pipe_?fused_alt_single_pipe_:VK_NULL_HANDLE;
+    VkPipeline SelectFusedVariantLocked(uint32_t mode,unsigned variant) const {
+        if(mode>=3 || variant<1 || variant>3)return VK_NULL_HANDLE;
+        // Require the same specialization for every candidate.
+        return fused_mode_pipes_[mode]?fused_alt_mode_pipes_[variant-1][mode]:
+            fused_single_pipe_?fused_alt_single_pipe_[variant-1]:VK_NULL_HANDLE;
+    }
+
+    unsigned FusedVariantMaskLocked(uint32_t mode) const {
+        unsigned mask=1;
+        for(unsigned i=1;i<4;++i)if(SelectFusedVariantLocked(mode,i))mask|=1u<<i;
+        return mask;
     }
 
     void DestroyFusedNv12Locked() {
-        for(auto& p:fused_alt_mode_pipes_) {if(p)pfn_destroy_pipe_(device_,p,nullptr);p=VK_NULL_HANDLE;}
-        if(fused_alt_single_pipe_)pfn_destroy_pipe_(device_,fused_alt_single_pipe_,nullptr);
-        fused_alt_single_pipe_=VK_NULL_HANDLE;
+        for(auto& row:fused_alt_mode_pipes_)for(auto& p:row) {if(p)pfn_destroy_pipe_(device_,p,nullptr);p=VK_NULL_HANDLE;}
+        for(auto& p:fused_alt_single_pipe_) {if(p)pfn_destroy_pipe_(device_,p,nullptr);p=VK_NULL_HANDLE;}
         tile_cache_.Save();
         tile_tuner_.Reset();tile_tune_key_={};
         for(auto& p:fused_mode_pipes_) {if(p)pfn_destroy_pipe_(device_,p,nullptr);p=VK_NULL_HANDLE;}
@@ -4076,7 +4087,7 @@ private:
         sm.pCode=use_wide?kStreamAadtNv12WideSpv:kStreamAadtNv12Spv;
         const auto base_code=sm.pCode;const auto base_size=sm.codeSize;
         fused_half_active_=fused_half_supported_;
-        fused_warp_active_=fused_warp_supported_;
+        fused_warp_active_=fused_warp_supported_ && fused_warp_requested_;
         if(fused_half_active_ && fused_warp_active_) {
             sm.pCode=use_wide?kStreamAadtNv12HalfWarpWideSpv:kStreamAadtNv12HalfWarpSpv;
             sm.codeSize=use_wide?kStreamAadtNv12HalfWarpWideSpvSize:kStreamAadtNv12HalfWarpSpvSize;
@@ -4126,16 +4137,18 @@ private:
         }
         pfn_destroy_shader_(device_, shader, nullptr);
         if (result != VK_SUCCESS) return fail();
-        if(autotune_tiles_ && timestamp_pool_ && fused_single_pipe_) {
-            const bool w=!use_wide;
+        if(autotune_tiles_ && timestamp_pool_ && fused_single_pipe_) for(unsigned variant=1;variant<4;++variant) {
+            if((variant&2u) && !(autotune_variants_ && fused_warp_supported_))continue;
+            const bool w=use_wide!=bool(variant&1u);
+            const bool shuffle=fused_warp_active_!=bool(variant&2u);
             VkShaderModuleCreateInfo alt{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-            if(fused_half_active_ && fused_warp_active_) {
+            if(fused_half_active_ && shuffle) {
                 alt.pCode=w?kStreamAadtNv12HalfWarpWideSpv:kStreamAadtNv12HalfWarpSpv;
                 alt.codeSize=w?kStreamAadtNv12HalfWarpWideSpvSize:kStreamAadtNv12HalfWarpSpvSize;
             } else if(fused_half_active_) {
                 alt.pCode=w?kStreamAadtNv12HalfWideSpv:kStreamAadtNv12HalfSpv;
                 alt.codeSize=w?kStreamAadtNv12HalfWideSpvSize:kStreamAadtNv12HalfSpvSize;
-            } else if(fused_warp_active_) {
+            } else if(shuffle) {
                 alt.pCode=w?kStreamAadtNv12WarpWideSpv:kStreamAadtNv12WarpSpv;
                 alt.codeSize=w?kStreamAadtNv12WarpWideSpvSize:kStreamAadtNv12WarpSpvSize;
             } else {
@@ -4145,9 +4158,9 @@ private:
             VkShaderModule module=VK_NULL_HANDLE;
             if(pfn_create_shader_(device_,&alt,nullptr,&module)==VK_SUCCESS) {
                 pipe.stage.module=module;
-                make(1,-1,&fused_alt_single_pipe_);
+                make(1,-1,&fused_alt_single_pipe_[variant-1]);
                 for(int32_t mode=0;mode<3;++mode)
-                    if(fused_mode_pipes_[mode])make(1,mode,&fused_alt_mode_pipes_[mode]);
+                    if(fused_mode_pipes_[mode])make(1,mode,&fused_alt_mode_pipes_[variant-1][mode]);
                 pfn_destroy_shader_(device_,module,nullptr);
             }
         }
@@ -5098,10 +5111,11 @@ private:
     VkPipeline fused_pipe_ = VK_NULL_HANDLE;
     VkPipeline fused_single_pipe_ = VK_NULL_HANDLE;
     VkPipeline fused_mode_pipes_[3]{};
-    VkPipeline fused_alt_single_pipe_=VK_NULL_HANDLE,fused_alt_mode_pipes_[3]{};
+    VkPipeline fused_alt_single_pipe_[3]{},fused_alt_mode_pipes_[3][3]{};
+    bool autotune_variants_=false,fused_warp_requested_=false,fused_frame_warp_=false;
     bool autotune_tiles_=false,fused_primary_wide_=false;
     pico_nv12::TileTuner tile_tuner_;
-    std::array<uint32_t,16> tile_tune_key_{};
+    std::array<uint32_t,17> tile_tune_key_{};
     uint64_t tile_record_key_=0;
     pico_nv12::TuneCache tile_cache_;
     VkPhysicalDeviceProperties perf_device_props_{};

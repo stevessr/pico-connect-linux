@@ -91,11 +91,11 @@ public:
     }
 private:
     static bool Valid(const TuneRecord& r){
-        return r.choice<=1 && r.reserved==0 && std::isfinite(r.primary)&&std::isfinite(r.alternate)&&
+        return r.choice<=3 && r.reserved==0 && std::isfinite(r.primary)&&std::isfinite(r.alternate)&&
             r.primary>0&&r.alternate>0&&r.primary<=1e6&&r.alternate<=1e6&&
-            r.choice==unsigned(r.alternate<r.primary*.95);
+            (r.choice!=0)==(r.alternate<r.primary*.95);
     }
-    static constexpr uint64_t kMagic=0x5049434f54554e32ull;
+    static constexpr uint64_t kMagic=0x5049434f54554e33ull;
     std::vector<TuneRecord> records_;
     std::string path_;
     uint64_t fingerprint_=0;
