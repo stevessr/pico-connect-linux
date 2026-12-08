@@ -253,6 +253,7 @@ pub struct RuntimeState {
     pub logs: VecDeque<String>,
     pub motion_tracker_connections: std::collections::BTreeMap<u64, bool>,
     pub motion_tracker_locations: std::collections::BTreeMap<u32, (std::time::Instant, crate::proto::ps_rpc::MotionTrackerSpaceLocation)>,
+    pub host_stream_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::UpdateStreamingStatisticsEvent)>,
     pub stream_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::UpdateStreamingStatisticsEvent)>,
     pub desktop_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent)>,
     pub link_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::DesktopStreamingHmdEvent)>,
@@ -276,6 +277,7 @@ impl Default for RuntimeState {
             logs: VecDeque::new(),
             motion_tracker_connections: Default::default(),
             motion_tracker_locations: Default::default(),
+            host_stream_telemetry: None,
             stream_telemetry: None,
             desktop_telemetry: None,
             link_telemetry: None,
@@ -289,6 +291,7 @@ impl RuntimeState {
         self.peer_performance_panel = None;
         self.motion_tracker_connections.clear();
         self.motion_tracker_locations.clear();
+        self.host_stream_telemetry = None;
         self.stream_telemetry = None;
         self.desktop_telemetry = None;
         self.link_telemetry = None;

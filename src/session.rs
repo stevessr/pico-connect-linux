@@ -822,6 +822,7 @@ pub struct PeerSession {
     desktop_event_stream: Option<EventStream>,
     desktop_video_streams: HashMap<String, VideoStream>,
     vr_video_stream_ids: Vec<Vec<u8>>,
+    video_sample: Option<(Instant, HashMap<Vec<u8>, (u8,u64,u64)>)>,
     vr_event_channel: Option<u8>,
     connection_id: String,
     hmd_device_info: Option<DeviceInfo>,
@@ -939,6 +940,7 @@ impl PeerSession {
             desktop_event_stream: None,
             desktop_video_streams: HashMap::new(),
             vr_video_stream_ids: Vec::new(),
+            video_sample: None,
             vr_event_channel: None,
             connection_id: Uuid::new_v4().to_string(),
             hmd_device_info: None,
@@ -1156,13 +1158,45 @@ impl PeerSession {
         }
     }
 
-    async fn push_performance_panel(&mut self) -> anyhow::Result<()> {
-        let payload = self.status.as_ref().and_then(|st| st.read().ok()).and_then(|st| {
-            if st.connected_peer.as_ref().map(|p| p.session_id) != Some(self.session_id) { return None; }
-            performance_panel_from_telemetry(&st, Instant::now())
-        });
-        if let Some(payload) = payload {
-            self.send_switch_notify(event_types::UPDATE_PERFORMANCE_PANEL_DATA, &payload).await?;
+    fn publish_stream_statistics(&mut self) -> anyhow::Result<()> {
+        use crate::proto::ps_rpc::pico_connect::VideoStreamStatisticData;
+        let now = Instant::now();
+        if !self.app_connected || (self.active_vr.is_none() && self.active_desktop.is_empty()) {
+            self.video_sample = None;
+            self.record_telemetry(|st| st.host_stream_telemetry = None);
+            return Ok(());
+        }
+        let current: HashMap<_,_> = self.video_tx_channels.iter().filter_map(|(id,(ch,_))| {
+            let ch = ch.load(Ordering::Relaxed);
+            if ch == 0 { return None; }
+            let (frames, bytes) = self.sender.video_counts(ch);
+            Some((id.clone(), (ch,frames,bytes)))
+        }).collect();
+        let Some((previous_at, previous)) = self.video_sample.replace((now,current.clone())) else { return Ok(()); };
+        let seconds = now.saturating_duration_since(previous_at).as_secs_f64();
+        if seconds < 0.25 || seconds > 5.0 { return Ok(()); }
+        let mut reports = Vec::new();
+        for (id,(ch,frames,bytes)) in current {
+            let Some(&(old_ch,old_frames,old_bytes)) = previous.get(&id) else { continue; };
+            if old_ch != ch { continue; }
+            let (fps,kbps) = sampled_video_rate(old_frames,old_bytes,frames,bytes,seconds);
+            let description = self.desktop_video_streams.iter().find(|(_,v)| v.stream_id == id).map(|(name,_)| format!("Desktop {name}"))
+                .or_else(|| self.vr_video_stream_ids.iter().position(|v| v == &id).map(|i| format!("VR eye {}",i+1)))
+                .unwrap_or_else(|| format!("Video channel {ch}"));
+            reports.push(VideoStreamStatisticData { description: description.into_bytes(), frame_rate: fps, bitrate_kbps: kbps, ..Default::default() });
+        }
+        reports.sort_by(|a,b| a.description.cmp(&b.description));
+        if reports.is_empty() { return Ok(()); }
+        let payload = UpdateStreamingStatisticsEvent {
+            timestamp_ms: now_ms(), auto_bitrate: self.cfg.auto_bitrate, enable_interpolated_frame: self.cfg.asw_enabled,
+            use_wire_network_flag: self.sender.is_usb(), video_stream_stats: reports, ..Default::default()
+        };
+        self.record_telemetry(|st| st.host_stream_telemetry = Some((now,payload.clone())));
+        // APK ProcessPeerUpdateStreamingStatisticsEvent is the verified network handler.
+        // UpdatePerformancePanelDataEvent is handled by a local client interface instead.
+        if let Some(ch) = self.remote_switch_channel {
+            let em = make_event_message(event_types::UPDATE_STREAMING_STATISTICS, &payload);
+            let _ = self.sender.try_send_ctrl(ch, Bytes::from(em.encode_to_vec()))?;
         }
         Ok(())
     }
@@ -1545,8 +1579,8 @@ impl PeerSession {
                         let _ = self.send_mouse_cursor_style(style).await;
                     }
                 }
-                _ = panel_tick.tick(), if self.app_connected && self.cfg.performance_panel => {
-                    if let Err(e) = self.push_performance_panel().await { debug!(err = %e, "performance panel update failed"); }
+                _ = panel_tick.tick() => {
+                    if let Err(e) = self.publish_stream_statistics() { debug!(err = %e, "stream statistics update failed"); }
                 }
                 _ = clocksync_tick.tick() => {
                     if self.peer_connected && !self.uses_legacy_protocol() {
@@ -6644,4 +6678,16 @@ fn performance_panel_does_not_report_stale_or_unmeasured_values() {
     assert_eq!(panel.items[7].item_value, "90");
     assert_eq!(panel.items[0].item_value, "30.0 Mbps");
     assert_eq!(performance_panel_from_telemetry(&st, now + Duration::from_secs(6)).unwrap().items[7].item_value, "--");
+}
+
+fn sampled_video_rate(old_frames:u64,old_bytes:u64,frames:u64,bytes:u64,seconds:f64)->(i64,i64) {
+    if !seconds.is_finite() || seconds <= 0.0 { return (0,0); }
+    ((frames.saturating_sub(old_frames) as f64 / seconds).round() as i64, (bytes.saturating_sub(old_bytes) as f64 * 0.008 / seconds).round() as i64)
+}
+#[cfg(test)]
+#[test]
+fn measured_video_rate_is_delta_not_configured_target() {
+    assert_eq!(sampled_video_rate(100,1000,190,15_001_000,1.0),(90,120000));
+    assert_eq!(sampled_video_rate(100,1000,100,1000,1.0),(0,0));
+    assert_eq!(sampled_video_rate(100,1000,1,1,1.0),(0,0));
 }

@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -476,6 +476,7 @@ pub struct PeerSender {
     peer_addr: String,
     is_usb: bool,
     resync_rx: Option<watch::Receiver<u64>>,
+    video_counters: Arc<[(AtomicU64, AtomicU64); 256]>,
 }
 
 impl PeerSender {
@@ -491,6 +492,7 @@ impl PeerSender {
             peer_addr,
             is_usb,
             resync_rx: None,
+            video_counters: Arc::new(std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0)))),
         }
     }
 
@@ -506,6 +508,7 @@ impl PeerSender {
             peer_addr,
             is_usb: false,
             resync_rx: Some(resync_rx),
+            video_counters: Arc::new(std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0)))),
         }
     }
 
@@ -607,13 +610,31 @@ impl PeerSender {
         let _ = f.write_all(payload);
     }
 
+    /// Cumulative encoded packets/bytes accepted by the video queue, not network ACKs.
+    pub(crate) fn video_counts(&self, channel: u8) -> (u64,u64) {
+        let (frames, bytes) = &self.video_counters[channel as usize];
+        (frames.load(Ordering::Relaxed), bytes.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn account_video(&self, channel: u8, len: usize, accepted: bool) -> bool {
+        if accepted {
+            let (frames, bytes) = &self.video_counters[channel as usize];
+            frames.fetch_add(1, Ordering::Relaxed);
+            bytes.fetch_add(len as u64, Ordering::Relaxed);
+        }
+        accepted
+    }
+
     /// Non-blocking send on the small bounded video queue (drops stale frame under congestion).
     pub fn try_send_video(&self, channel: u8, payload: Bytes) -> bool {
         Self::dump_video_packet(channel, &payload);
-        match &self.video_tx {
+        let len = payload.len();
+        let accepted = match &self.video_tx {
             VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
             VideoTx::Managed(q) => q.push(TransportPacket { channel, payload }),
-        }
+        };
+        self.account_video(channel, len, accepted)
     }
 
     /// Desktop-specific low-buffer path; VR and generic video retain their queue policy.
@@ -629,10 +650,12 @@ impl PeerSender {
             return self.try_send_video_frame(channel, payload, is_keyframe);
         }
         Self::dump_video_packet(channel, &payload);
-        match &self.video_tx {
+        let len = payload.len();
+        let accepted = match &self.video_tx {
             VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
             VideoTx::Managed(q) => q.push_desktop_frame(TransportPacket { channel, payload }, is_keyframe, fps),
-        }
+        };
+        self.account_video(channel, len, accepted)
     }
 
     /// Non-blocking keyframe-aware send on the bounded video queue.
@@ -641,10 +664,12 @@ impl PeerSender {
     /// dropped until `is_keyframe == true` arrives so decoders do not stall waiting for the GOP.
     pub fn try_send_video_frame(&self, channel: u8, payload: Bytes, is_keyframe: bool) -> bool {
         Self::dump_video_packet(channel, &payload);
-        match &self.video_tx {
+        let len = payload.len();
+        let accepted = match &self.video_tx {
             VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
             VideoTx::Managed(q) => q.push_frame(TransportPacket { channel, payload }, is_keyframe),
-        }
+        };
+        self.account_video(channel, len, accepted)
     }
 }
 

@@ -50,6 +50,7 @@ jobs:
           cargo +stable test --locked --lib media::encoder::
           cargo +stable test --locked --lib session::refresh_cap_tests
           cargo +stable test --locked --lib session::performance_panel_does_not_report_stale_or_unmeasured_values
+          cargo +stable test --locked --lib session::measured_video_rate_is_delta_not_configured_target
           cargo +stable test --locked --lib runtime::tracker_status_and_telemetry_are_session_local
           cargo +stable test --locked --lib vr::
           cargo +stable check --locked --bins

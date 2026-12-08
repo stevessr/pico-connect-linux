@@ -254,6 +254,13 @@ fn telemetry(s: &Gui, k: &Kit) -> El {
                 [v.game_render_time_cost, v.encode_time_cost, v.decode_time_cost, v.transport_delay].map(|x| number(x, "ms")).join(" / ")),
         ]);
     }
+    if let Some((t, v)) = &st.host_stream_telemetry && fresh(t) {
+        rows.push(row_pad(muted(k, s.t("主机编码队列 · 实测，不等于头显解码 FPS", "Host video queue · measured, not headset decode FPS"))));
+        for stream in &v.video_stream_stats {
+            let name = String::from_utf8_lossy(&stream.description);
+            rows.push(line(&name, format!("{} fps / {:.1} Mbps", stream.frame_rate, stream.bitrate_kbps as f64 / 1000.0)));
+        }
+    }
     if let Some((t, v)) = &st.stream_telemetry && fresh(t) {
         rows.push(row_pad(muted(k, s.t("串流统计 · 对端报告", "Streaming statistics · peer report"))));
         if !v.gpu_device_type.is_empty() { rows.push(line("GPU", v.gpu_device_type.clone())); }
