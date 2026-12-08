@@ -92,10 +92,12 @@ public:
               int& ext_mem_fd, uint64_t ext_mem_size, uint64_t buf_size,
               uint32_t eye_w, uint32_t eye_h, uint32_t fps,
               uint32_t codec, uint32_t per_eye_bitrate_kbps,
-              std::string* err_out = nullptr, uint32_t desktop_pitch = 0, bool desktop_limited = false) {
+              std::string* err_out = nullptr, uint32_t desktop_pitch = 0, bool desktop_limited = false, uint32_t stereo_nv12_pitch = 0) {
         Shutdown();
         desktop_pitch_ = desktop_pitch;
         desktop_limited_ = desktop_pitch != 0 && desktop_limited;
+        stereo_nv12_pitch_ = desktop_pitch ? 0u : stereo_nv12_pitch;
+        if (stereo_nv12_pitch_ && ((eye_w | eye_h | stereo_nv12_pitch_) & 1u || stereo_nv12_pitch_ < eye_w)) return false;
 
         auto fail = [&](const char* msg) -> bool {
             if (err_out) *err_out = msg;
@@ -179,7 +181,8 @@ public:
             return fail("NvEncodeAPICreateInstance failed");
         }
 
-        const uint64_t eye_stride_bytes = desktop_pitch_ ? uint64_t(desktop_pitch_) * eye_h * 3 / 2 : uint64_t(eye_w) * eye_h * 4;
+        const uint32_t nv12_pitch = desktop_pitch_ ? desktop_pitch_ : stereo_nv12_pitch_;
+        const uint64_t eye_stride_bytes = nv12_pitch ? uint64_t(nv12_pitch) * eye_h * 3 / 2 : uint64_t(eye_w) * eye_h * 4;
         const int session_count = desktop_pitch_ ? 1 : 2;
         if (buf_size < eye_stride_bytes * session_count) {
             PopCtx();
@@ -439,7 +442,7 @@ private:
         pic.version = NV_ENC_PIC_PARAMS_VER;
         pic.inputWidth = width_;
         pic.inputHeight = height_;
-        pic.inputPitch = desktop_pitch_ ? desktop_pitch_ : width_ * 4u;
+        pic.inputPitch = desktop_pitch_ ? desktop_pitch_ : (stereo_nv12_pitch_ ? stereo_nv12_pitch_ : width_ * 4u);
         pic.encodePicFlags = force_idr ? (NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS) : 0u;
         pic.frameIdx = s.frame_idx++;
         pic.inputTimeStamp = s.frame_idx;
@@ -661,9 +664,9 @@ private:
         reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
         reg.width = w;
         reg.height = h;
-        reg.pitch = desktop_pitch_ ? desktop_pitch_ : w * 4u;
+        reg.pitch = desktop_pitch_ ? desktop_pitch_ : (stereo_nv12_pitch_ ? stereo_nv12_pitch_ : w * 4u);
         reg.resourceToRegister = reinterpret_cast<void*>(eye_ptr);
-        reg.bufferFormat = desktop_pitch_ ? NV_ENC_BUFFER_FORMAT_NV12 : NV_ENC_BUFFER_FORMAT_ABGR;
+        reg.bufferFormat = (desktop_pitch_ || stereo_nv12_pitch_) ? NV_ENC_BUFFER_FORMAT_NV12 : NV_ENC_BUFFER_FORMAT_ABGR;
         reg.bufferUsage = NV_ENC_INPUT_IMAGE;
         st = nv_fns_.nvEncRegisterResource(s.encoder, &reg);
         if (st != NV_ENC_SUCCESS) {
@@ -742,6 +745,7 @@ private:
     uint32_t codec_ = 0;
     uint32_t bitrate_kbps_ = 0;
     uint32_t desktop_pitch_ = 0;
+    uint32_t stereo_nv12_pitch_ = 0;
     bool desktop_limited_ = false;
 };
 

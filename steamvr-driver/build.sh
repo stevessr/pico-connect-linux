@@ -19,6 +19,17 @@ spirv-val --target-env vulkan1.0 "${OUT_DIR}/stream_aadt.spv"
   printf '};\nstatic constexpr size_t kStreamAadtFragSpvSize = sizeof(kStreamAadtFragSpv);\n'
 } > "${OUT_DIR}/stream_aadt_generated.h.tmp"
 mv "${OUT_DIR}/stream_aadt_generated.h.tmp" "${OUT_DIR}/stream_aadt_generated.h"
+"${GLSLANG_VALIDATOR}" -V --target-env vulkan1.0 -Os \
+  -o "${OUT_DIR}/stream_aadt_nv12.spv" "${SCRIPT_DIR}/shaders/stream_aadt_nv12.comp"
+spirv-val --target-env vulkan1.0 "${OUT_DIR}/stream_aadt_nv12.spv"
+{
+  printf '#pragma once\n#include <cstddef>\n#include <cstdint>\n\n'
+  printf 'static constexpr uint32_t kStreamAadtNv12Spv[] = {\n'
+  LC_ALL=C od -An -v -t x4 --endian=little "${OUT_DIR}/stream_aadt_nv12.spv" | \
+    awk '{ printf "    "; for (i = 1; i <= NF; i++) printf "0x%su, ", $i; printf "\n" }'
+  printf '};\nstatic constexpr size_t kStreamAadtNv12SpvSize = sizeof(kStreamAadtNv12Spv);\n'
+} > "${OUT_DIR}/stream_aadt_nv12_generated.h.tmp"
+mv "${OUT_DIR}/stream_aadt_nv12_generated.h.tmp" "${OUT_DIR}/stream_aadt_nv12_generated.h"
 
 OPENVR_INC="${OPENVR_INCLUDE:-}"
 VULKAN_INC="${VULKAN_INCLUDE:-}"

@@ -23,6 +23,7 @@
 #include "hand_gestures.h"
 #include "swap_index.h"
 #include "stream_aadt_spv.h"
+#include <stream_aadt_nv12_generated.h>
 
 #include <algorithm>
 #include <atomic>
@@ -241,6 +242,12 @@ struct StreamAadtPush {
     int32_t aadt_mode;   // 0 = ET+Fixed, 1 = Fixed only (10.6.6 Curve 1/2), 2 = plain copy
 };
 static_assert(sizeof(StreamAadtPush) == 36, "StreamAadtPush must be 36 bytes");
+struct StreamNv12Push {
+    StreamAadtPush aadt;
+    uint32_t width, height, pitch, base_words;
+};
+static_assert(sizeof(StreamNv12Push) == 52, "StreamNv12Push ABI");
+
 
 // KeyStateBitmask from ps_common.pdb
 constexpr uint32_t kBtnAXClick = 1u << 0;
@@ -2631,9 +2638,34 @@ private:
 
         // Zero-copy in-VRAM Vulkan -> CUDA -> NVENC direct hardware encoding path!
         // Eliminates FFmpeg subprocesses, OS pipes, and all 6 CPU pixel copies.
-        const bool try_nvenc =
-            can_aadt && (cur_enc_codec >= 1 && cur_enc_codec <= 3) &&
-            EnsureNvencExportLocked(eye_w, eye_h, cur_enc_fps, cur_enc_codec, cur_enc_bitrate_kbps);
+        const auto fused_now = std::chrono::steady_clock::now();
+        if (job.layer_count != 1 || resolved_cnt != 1)
+            fused_retry_after_ = fused_now + std::chrono::seconds(3);
+        VkImageView fused_views[2]{};
+        const auto supported_fused_format = [](VkFormat f) {
+            return f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_B8G8R8A8_SRGB ||
+                   f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_B8G8R8A8_UNORM ||
+                   f == VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+        };
+        const char* fused_env = std::getenv("PICO_VR_FUSED_NV12");
+        bool want_fused = fused_env && std::strcmp(fused_env, "1") == 0 &&
+            !fused_failed_ && fused_now >= fused_retry_after_ && can_aadt &&
+            job.layer_count == 1 && resolved_cnt == 1 &&
+            (cur_enc_codec == 1 || cur_enc_codec == 2) && ((eye_w | eye_h) & 1u) == 0 &&
+            supported_fused_format(tl->format) && supported_fused_format(tr->format) &&
+            EnsureFusedNv12PipelineLocked();
+        if (want_fused) {
+            fused_views[0] = GetOrCreateStreamEyeViewLocked(tl->image, tl->format);
+            fused_views[1] = GetOrCreateStreamEyeViewLocked(tr->image, tr->format);
+            want_fused = fused_views[0] && fused_views[1];
+        }
+        const uint32_t fused_pitch = (eye_w + 127u) & ~127u;
+        bool use_fused = want_fused &&
+            EnsureNvencExportLocked(eye_w, eye_h, cur_enc_fps, cur_enc_codec, cur_enc_bitrate_kbps, fused_pitch);
+        if (want_fused && !use_fused) fused_failed_ = true;
+        const bool try_nvenc = use_fused ||
+            (can_aadt && (cur_enc_codec >= 1 && cur_enc_codec <= 3) &&
+            EnsureNvencExportLocked(eye_w, eye_h, cur_enc_fps, cur_enc_codec, cur_enc_bitrate_kbps));
         const uint32_t res_w = try_nvenc ? eye_w : total_w;
         const uint32_t res_h = try_nvenc ? (eye_h * 2u) : eye_h;
 
@@ -2649,7 +2681,7 @@ private:
 
         // Plain-copy mode can bypass the intermediate render target entirely.
         // Only exact, full-size RGBA8 sRGB eyes with no overlays or crop qualify.
-        const bool direct_eye_copy = try_nvenc && aadt_mode == 2u &&
+        const bool direct_eye_copy = try_nvenc && !use_fused && aadt_mode == 2u &&
             resolved_cnt == 1u && !same_image && !resized &&
             tl->width == eye_w && tl->height == eye_h &&
             tr->width == eye_w && tr->height == eye_h &&
@@ -2657,7 +2689,7 @@ private:
             is_identity_bounds(active->left_bounds) && is_identity_bounds(active->right_bounds);
         bool use_aadt = false;
         uint32_t aadt_layer_cnt = 0;
-        if (!direct_eye_copy && can_aadt && EnsureResolveImageLocked(res_w, res_h) && resolve_fb_ != VK_NULL_HANDLE) {
+        if (!use_fused && !direct_eye_copy && can_aadt && EnsureResolveImageLocked(res_w, res_h) && resolve_fb_ != VK_NULL_HANDLE) {
             for (uint32_t li = 0; li < resolved_cnt; ++li) {
                 VkImageView vl = GetOrCreateStreamEyeViewLocked(
                     resolved_layers[li].tl.image, resolved_layers[li].tl.format);
@@ -2679,11 +2711,11 @@ private:
             }
             use_aadt = (aadt_layer_cnt > 0);
         }
-        const bool use_nvenc = try_nvenc && (use_aadt || direct_eye_copy);
+        const bool use_nvenc = try_nvenc && (use_fused || use_aadt || direct_eye_copy);
         if (!use_nvenc && !shm_ptr_) return false;
 
         const bool need_blit =
-            !use_aadt && !direct_eye_copy &&
+            !use_fused && !use_aadt && !direct_eye_copy &&
             (same_image || resized ||
              !Is4BppFormat(tl->format) || !Is4BppFormat(tr->format) ||
              (IsBgraFormat(tl->format) != IsBgraFormat(tr->format)) ||
@@ -2691,10 +2723,10 @@ private:
 
         const bool use_blit = need_blit && has_graphics_queue_ && pfn_cmd_blit_img_ &&
                               EnsureResolveImageLocked(total_w, eye_h);
-        if (!use_aadt && !use_blit && (resized || !Is4BppFormat(tl->format) || !Is4BppFormat(tr->format))) {
+        if (!use_fused && !use_aadt && !use_blit && (resized || !Is4BppFormat(tl->format) || !Is4BppFormat(tr->format))) {
             return false;
         }
-        if (!use_aadt && !use_blit && (eye_w > tl->width || eye_h > tl->height || eye_w > tr->width || eye_h > tr->height)) {
+        if (!use_fused && !use_aadt && !use_blit && (eye_w > tl->width || eye_h > tl->height || eye_w > tr->width || eye_h > tr->height)) {
             return false;
         }
 
@@ -2704,12 +2736,12 @@ private:
                 char msg[384];
                 std::snprintf(
                     msg, sizeof(msg),
-                    "[pico_linux] Present first frame: tl=%ux%u(fmt=%d) tr=%ux%u render=%ux%u eye=%ux%u aadt=%d(large=%d) aadt_mode=%u nvenc=%d(codec=%u,%ukbps) blit=%d direct_copy=%d raw_gazeL=[%.3f,%.3f] raw_gazeR=[%.3f,%.3f]\n",
+                    "[pico_linux] Present first frame: tl=%ux%u(fmt=%d) tr=%ux%u render=%ux%u eye=%ux%u aadt=%d(large=%d) aadt_mode=%u nvenc=%d(codec=%u,%ukbps) blit=%d direct_copy=%d fused_nv12=%d raw_gazeL=[%.3f,%.3f] raw_gazeR=[%.3f,%.3f]\n",
                     tl->width, tl->height, static_cast<int>(tl->format),
                     tr->width, tr->height, render_w, render_h, eye_w, eye_h,
                     use_aadt ? 1 : 0, aadt_large ? 1 : 0, aadt_mode,
                     use_nvenc ? 1 : 0, cur_enc_codec, cur_enc_bitrate_kbps, use_blit ? 1 : 0,
-                    direct_eye_copy ? 1 : 0,
+                    direct_eye_copy ? 1 : 0, use_fused ? 1 : 0,
                     cur_meta_l.gaze[0], cur_meta_l.gaze[1], cur_meta_r.gaze[0], cur_meta_r.gaze[1]);
                 log->Log(msg);
             }
@@ -2774,11 +2806,12 @@ private:
         }
 
         const VkImageLayout work_layout =
-            use_aadt ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            (use_aadt || use_fused) ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         const VkAccessFlags work_access =
-            use_aadt ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_TRANSFER_READ_BIT;
+            (use_aadt || use_fused) ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_TRANSFER_READ_BIT;
         const VkPipelineStageFlags work_stage =
-            use_aadt ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT;
+            use_fused ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT :
+            (use_aadt ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT);
 
         VkImageMemoryBarrier to_src[kMaxStreamLayers * 2u]{};
         for (uint32_t i = 0; i < barrier_count; ++i) {
@@ -2796,7 +2829,72 @@ private:
                          work_stage, 0, 0, nullptr, 0, nullptr, barrier_count, to_src);
 
         uint32_t out_shm_format = 1u; // RGBA8
-        if (direct_eye_copy) {
+        if (use_fused) {
+            // Acquire shared storage after the preceding synchronous NVENC encode.
+            if (fused_external_owned_) {
+                VkBufferMemoryBarrier acquire{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+                acquire.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                acquire.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+                acquire.dstQueueFamilyIndex = queue_family_;
+                acquire.buffer = nvenc_export_buf_;
+                acquire.size = VK_WHOLE_SIZE;
+                pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &acquire, 0, nullptr);
+            }
+            VkDescriptorBufferInfo storage{nvenc_export_buf_, 0, VK_WHOLE_SIZE};
+            VkDescriptorImageInfo images[2]{};
+            VkWriteDescriptorSet writes[4]{};
+            for (uint32_t eye = 0; eye < 2; ++eye) {
+                images[eye] = {aadt_sampler_, fused_views[eye], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                auto& image = writes[eye*2];
+                image.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                image.dstSet = fused_sets_[eye];
+                image.dstBinding = 0;
+                image.descriptorCount = 1;
+                image.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                image.pImageInfo = &images[eye];
+                auto& buffer = writes[eye*2+1];
+                buffer.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                buffer.dstSet = fused_sets_[eye];
+                buffer.dstBinding = 1;
+                buffer.descriptorCount = 1;
+                buffer.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                buffer.pBufferInfo = &storage;
+            }
+            pfn_update_desc_(device_, 4, writes, 0, nullptr);
+            pfn_cmd_bind_pipe_(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, fused_pipe_);
+            for (uint32_t eye = 0; eye < 2; ++eye) {
+                const auto& bounds = eye ? active->right_bounds : active->left_bounds;
+                const auto format = eye ? tr->format : tl->format;
+                const float* gaze = eye ? used_gaze_r : used_gaze_l;
+                StreamNv12Push pc{};
+                bool u = std::fabs(bounds.uMax-bounds.uMin)>1e-4f;
+                bool v = std::fabs(bounds.vMax-bounds.vMin)>1e-4f;
+                pc.aadt.bounds[0] = u ? bounds.uMin : 0.0f;
+                pc.aadt.bounds[1] = u ? bounds.uMax : 1.0f;
+                pc.aadt.bounds[2] = v ? bounds.vMin : 0.0f;
+                pc.aadt.bounds[3] = v ? bounds.vMax : 1.0f;
+                pc.aadt.gaze[0] = gaze[0]; pc.aadt.gaze[1] = gaze[1];
+                pc.aadt.large_size = aadt_large ? 1 : 0;
+                pc.aadt.decode_srgb = (format == VK_FORMAT_R8G8B8A8_UNORM ||
+                    format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_A8B8G8R8_UNORM_PACK32) ? 1 : 0;
+                pc.aadt.aadt_mode = static_cast<int32_t>(aadt_mode);
+                pc.width = eye_w; pc.height = eye_h; pc.pitch = fused_pitch;
+                pc.base_words = eye * (fused_pitch * eye_h * 3u / 8u);
+                pfn_cmd_bind_desc_(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, fused_layout_,
+                    0, 1, &fused_sets_[eye], 0, nullptr);
+                pfn_cmd_push_const_(cmd_buf_, fused_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                pfn_cmd_dispatch_(cmd_buf_, (eye_w+31u)/32u, (eye_h+15u)/16u, 1);
+            }
+            VkBufferMemoryBarrier release{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+            release.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            release.srcQueueFamilyIndex = queue_family_;
+            release.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+            release.buffer = nvenc_export_buf_;
+            release.size = VK_WHOLE_SIZE;
+            pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 1, &release, 0, nullptr);
+        } else if (direct_eye_copy) {
             VkBufferImageCopy eye{};
             eye.bufferRowLength = eye_w;
             eye.bufferImageHeight = eye_h;
@@ -3002,6 +3100,7 @@ private:
         auto t_submit = std::chrono::steady_clock::now();
         if (pfn_queue_submit_(queue_, 1, &si, fence_) != VK_SUCCESS) return false;
         fence_in_flight_ = true;
+        if (use_fused) fused_external_owned_ = true;
 
         if (pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, 200'000'000ULL) != VK_SUCCESS) {
             // Keep fence_in_flight_ = true so next Present waits UINT64_MAX before resetting!
@@ -3029,7 +3128,10 @@ private:
             bool idr_l = false, idr_r = false;
             const bool ok = nvenc_.EncodeStereo(need_idr, nal_buf_l_, nal_buf_r_, idr_l, idr_r);
             // A dropped stereo pair invalidates the remote prediction chain.
-            if (!ok) enc_sock_reconnected_ = true;
+            if (!ok) {
+                enc_sock_reconnected_ = true;
+                if (use_fused) fused_failed_ = true; // next frame returns to ABGR
+            }
             const int64_t enc_finish_ms = NowEpochMs();
             auto t_enc_end = std::chrono::steady_clock::now();
             const int64_t enc_us =
@@ -3227,10 +3329,12 @@ private:
         pfn_get_qf_props_(phys_, &qf_count, qfs.data());
         queue_family_ = 0;
         has_graphics_queue_ = false;
+        has_compute_queue_ = false;
         for (uint32_t i = 0; i < qf_count; ++i) {
             if (qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
                 queue_family_ = i;
                 has_graphics_queue_ = true;
+                has_compute_queue_ = (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0;
                 break;
             }
         }
@@ -3393,6 +3497,7 @@ private:
         DestroyAllTimelineSemsLocked();
         DestroyAllTexturesLocked();
         DestroyResolveImageLocked();
+        DestroyFusedNv12Locked();
         DestroyStreamAadtLocked();
         DestroyStagingLocked();
         if (device_) {
@@ -3575,6 +3680,54 @@ private:
         }
         textures_.clear();
         swap_sets_.clear();
+    }
+
+    void DestroyFusedNv12Locked() {
+        if (fused_pipe_) pfn_destroy_pipe_(device_, fused_pipe_, nullptr);
+        if (fused_layout_) pfn_destroy_pipe_layout_(device_, fused_layout_, nullptr);
+        if (fused_pool_) pfn_destroy_desc_pool_(device_, fused_pool_, nullptr);
+        if (fused_dsl_) pfn_destroy_dsl_(device_, fused_dsl_, nullptr);
+        fused_pipe_ = VK_NULL_HANDLE; fused_layout_ = VK_NULL_HANDLE;
+        fused_pool_ = VK_NULL_HANDLE; fused_dsl_ = VK_NULL_HANDLE;
+        fused_sets_[0] = fused_sets_[1] = VK_NULL_HANDLE;
+    }
+
+    bool EnsureFusedNv12PipelineLocked() {
+        if (fused_pipe_) return true;
+        if (fused_failed_ || !has_compute_queue_ || !pfn_create_compute_pipes_ || !pfn_cmd_dispatch_)
+            return false;
+        auto fail = [&] { DestroyFusedNv12Locked(); fused_failed_ = true; return false; };
+        VkDescriptorSetLayoutBinding bindings[2]{};
+        bindings[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        bindings[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        dsl.bindingCount = 2; dsl.pBindings = bindings;
+        if (pfn_create_dsl_(device_, &dsl, nullptr, &fused_dsl_) != VK_SUCCESS) return fail();
+        VkDescriptorPoolSize sizes[2]{{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,2},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2}};
+        VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pool.maxSets=2; pool.poolSizeCount=2; pool.pPoolSizes=sizes;
+        if (pfn_create_desc_pool_(device_, &pool, nullptr, &fused_pool_) != VK_SUCCESS) return fail();
+        VkDescriptorSetLayout layouts[2]{fused_dsl_,fused_dsl_};
+        VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        alloc.descriptorPool=fused_pool_; alloc.descriptorSetCount=2; alloc.pSetLayouts=layouts;
+        if (pfn_alloc_desc_(device_, &alloc, fused_sets_) != VK_SUCCESS) return fail();
+        VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(StreamNv12Push)};
+        VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        layout.setLayoutCount=1; layout.pSetLayouts=&fused_dsl_;
+        layout.pushConstantRangeCount=1; layout.pPushConstantRanges=&range;
+        if (pfn_create_pipe_layout_(device_, &layout, nullptr, &fused_layout_) != VK_SUCCESS) return fail();
+        VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        sm.codeSize=kStreamAadtNv12SpvSize; sm.pCode=kStreamAadtNv12Spv;
+        VkShaderModule shader=VK_NULL_HANDLE;
+        if (pfn_create_shader_(device_, &sm, nullptr, &shader) != VK_SUCCESS) return fail();
+        VkComputePipelineCreateInfo pipe{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pipe.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        pipe.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT; pipe.stage.module=shader; pipe.stage.pName="main";
+        pipe.layout=fused_layout_;
+        const VkResult result=pfn_create_compute_pipes_(device_, VK_NULL_HANDLE, 1, &pipe, nullptr, &fused_pipe_);
+        pfn_destroy_shader_(device_, shader, nullptr);
+        if (result != VK_SUCCESS) return fail();
+        return true;
     }
 
     bool EnsureStreamAadtPipelineLocked() {
@@ -4009,11 +4162,11 @@ private:
     }
 
     bool EnsureNvencExportLocked(uint32_t eye_w, uint32_t eye_h, uint32_t fps,
-                                 uint32_t codec, uint32_t bitrate_kbps) {
+                                 uint32_t codec, uint32_t bitrate_kbps, uint32_t nv12_pitch = 0) {
         if (nvenc_disabled_) return false;
         if (nvenc_.IsReady() && nvenc_.Width() == eye_w && nvenc_.Height() == eye_h &&
             nvenc_.Codec() == codec && nvenc_.Fps() == fps &&
-            nvenc_export_buf_ != VK_NULL_HANDLE) {
+            nvenc_export_buf_ != VK_NULL_HANDLE && nvenc_export_pitch_ == nv12_pitch) {
             if (nvenc_.BitrateKbps() == bitrate_kbps) {
                 return true;
             }
@@ -4023,11 +4176,12 @@ private:
         }
         DestroyNvencExportLocked();
         if (!device_ || !pfn_get_mem_fd_ || !pfn_create_buf_ || !pfn_alloc_mem_ || !pfn_bind_buf_mem_) {
-            nvenc_disabled_ = true;
+            if (!nv12_pitch) nvenc_disabled_ = true;
             return false;
         }
 
-        const uint64_t buf_bytes = static_cast<uint64_t>(eye_w) * static_cast<uint64_t>(eye_h) * 4ULL * 2ULL;
+        const uint64_t buf_bytes = nv12_pitch ? uint64_t(nv12_pitch) * eye_h * 3ULL :
+            uint64_t(eye_w) * eye_h * 8ULL;
         VkExternalMemoryBufferCreateInfo emb{};
         emb.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
         emb.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
@@ -4036,10 +4190,10 @@ private:
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bci.pNext = &emb;
         bci.size = buf_bytes;
-        bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | (nv12_pitch ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0u);
         bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         if (pfn_create_buf_(device_, &bci, nullptr, &nvenc_export_buf_) != VK_SUCCESS) {
-            nvenc_disabled_ = true;
+            if (!nv12_pitch) nvenc_disabled_ = true;
             return false;
         }
 
@@ -4048,7 +4202,7 @@ private:
         uint32_t mem_type = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         if (mem_type == UINT32_MAX) {
             DestroyNvencExportLocked();
-            nvenc_disabled_ = true;
+            if (!nv12_pitch) nvenc_disabled_ = true;
             return false;
         }
 
@@ -4069,7 +4223,7 @@ private:
         if (pfn_alloc_mem_(device_, &mai, nullptr, &nvenc_export_mem_) != VK_SUCCESS ||
             pfn_bind_buf_mem_(device_, nvenc_export_buf_, nvenc_export_mem_, 0) != VK_SUCCESS) {
             DestroyNvencExportLocked();
-            nvenc_disabled_ = true;
+            if (!nv12_pitch) nvenc_disabled_ = true;
             return false;
         }
 
@@ -4080,13 +4234,13 @@ private:
         int fd = -1;
         if (pfn_get_mem_fd_(device_, &fg, &fd) != VK_SUCCESS || fd < 0) {
             DestroyNvencExportLocked();
-            nvenc_disabled_ = true;
+            if (!nv12_pitch) nvenc_disabled_ = true;
             return false;
         }
 
         std::string err;
         if (!nvenc_.Init(vk_uuid_, has_uuid_, fd, req.size, buf_bytes,
-                         eye_w, eye_h, fps, codec, bitrate_kbps, &err)) {
+                         eye_w, eye_h, fps, codec, bitrate_kbps, &err, 0, false, nv12_pitch)) {
             if (fd >= 0) ::close(fd);
             if (auto* log = vr::VRDriverLog()) {
                 char msg[256];
@@ -4096,16 +4250,17 @@ private:
                 log->Log(msg);
             }
             DestroyNvencExportLocked();
-            nvenc_disabled_ = true;
+            if (!nv12_pitch) nvenc_disabled_ = true;
             return false;
         }
 
+        nvenc_export_pitch_ = nv12_pitch;
         enc_frame_index_ = 0;
         if (auto* log = vr::VRDriverLog()) {
             char msg[224];
             std::snprintf(msg, sizeof(msg),
-                          "[pico_linux] Zero-copy Vulkan->CUDA->NVENC active: 2x %ux%u@%ufps codec=%u bitrate=%ukbps/eye\n",
-                          eye_w, eye_h, fps, codec, bitrate_kbps);
+                          "[pico_linux] Zero-copy Vulkan->CUDA->NVENC active: 2x %ux%u@%ufps codec=%u bitrate=%ukbps/eye fused_nv12=%d\n",
+                          eye_w, eye_h, fps, codec, bitrate_kbps, nv12_pitch ? 1 : 0);
             log->Log(msg);
         }
         return true;
@@ -4121,6 +4276,8 @@ private:
         }
         nvenc_export_buf_ = VK_NULL_HANDLE;
         nvenc_export_mem_ = VK_NULL_HANDLE;
+        nvenc_export_pitch_ = 0;
+        fused_external_owned_ = false;
     }
 
     void CloseEncodedSockLocked() {
@@ -4271,6 +4428,8 @@ private:
         LoadDev(pfn_create_pipe_layout_, "vkCreatePipelineLayout");
         LoadDev(pfn_destroy_pipe_layout_, "vkDestroyPipelineLayout");
         LoadDev(pfn_create_gfx_pipes_, "vkCreateGraphicsPipelines");
+        LoadDev(pfn_create_compute_pipes_, "vkCreateComputePipelines");
+        LoadDev(pfn_cmd_dispatch_, "vkCmdDispatch");
         LoadDev(pfn_destroy_pipe_, "vkDestroyPipeline");
         LoadDev(pfn_cmd_begin_rp_, "vkCmdBeginRenderPass");
         LoadDev(pfn_cmd_end_rp_, "vkCmdEndRenderPass");
@@ -4294,6 +4453,7 @@ private:
     std::mutex present_mu_;
     bool ready_ = false;
     bool has_graphics_queue_ = false;
+    bool has_compute_queue_ = false;
     bool fence_in_flight_ = false;
     bool logged_first_present_ = false;
     uint32_t timing_log_count_ = 0;
@@ -4336,6 +4496,15 @@ private:
     VkPipeline aadt_blend_pipe_ = VK_NULL_HANDLE;
     std::unordered_map<VkImage, VkImageView> stream_eye_views_;
 
+    bool fused_failed_ = false;
+    bool fused_external_owned_ = false;
+    std::chrono::steady_clock::time_point fused_retry_after_{};
+    VkDescriptorSetLayout fused_dsl_ = VK_NULL_HANDLE;
+    VkDescriptorPool fused_pool_ = VK_NULL_HANDLE;
+    VkDescriptorSet fused_sets_[2]{};
+    VkPipelineLayout fused_layout_ = VK_NULL_HANDLE;
+    VkPipeline fused_pipe_ = VK_NULL_HANDLE;
+    uint32_t nvenc_export_pitch_ = 0;
     bool nvenc_disabled_ = false;
     VkBuffer nvenc_export_buf_ = VK_NULL_HANDLE;
     VkDeviceMemory nvenc_export_mem_ = VK_NULL_HANDLE;
@@ -4521,6 +4690,8 @@ private:
     PFN_vkCreatePipelineLayout pfn_create_pipe_layout_ = nullptr;
     PFN_vkDestroyPipelineLayout pfn_destroy_pipe_layout_ = nullptr;
     PFN_vkCreateGraphicsPipelines pfn_create_gfx_pipes_ = nullptr;
+    PFN_vkCreateComputePipelines pfn_create_compute_pipes_ = nullptr;
+    PFN_vkCmdDispatch pfn_cmd_dispatch_ = nullptr;
     PFN_vkDestroyPipeline pfn_destroy_pipe_ = nullptr;
     PFN_vkCmdBeginRenderPass pfn_cmd_begin_rp_ = nullptr;
     PFN_vkCmdEndRenderPass pfn_cmd_end_rp_ = nullptr;
