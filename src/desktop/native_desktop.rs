@@ -36,12 +36,77 @@ unsafe extern "C" {
         is_rgb: u32, invert_y: u32) -> i32;
     fn pico_nvenc_bitrate(p: *mut c_void, kbps: u32) -> i32;
     fn pico_nvenc_frame(p: *mut c_void, idr: i32, data: *mut *const u8, len: *mut usize) -> i32;
+    fn pico_nvenc_enable_snapshot(p:*mut c_void)->i32;
+    fn pico_nvenc_copy_snapshot(p:*mut c_void)->i32;
+    fn pico_nvenc_snapshot_frame(p:*mut c_void,idr:i32,data:*mut *const u8,len:*mut usize)->i32;
     fn pico_nvenc_close(p: *mut c_void);
 }
 struct Capture(*mut c_void);
 impl Drop for Capture { fn drop(&mut self) { unsafe { pico_pw_close(self.0) } } }
 struct Encoder(*mut c_void);
 impl Drop for Encoder { fn drop(&mut self) { unsafe { pico_nvenc_close(self.0) } } }
+
+// One job and one completion per active screen. The reader owns the
+// immutable snapshot until completion; the capture worker owns the other
+// surface. The guard joins before the Encoder is destroyed.
+struct EncodeJob {channel:u8,idr:bool,index:u32,fps:u32,conversion_us:Option<u64>}
+struct EncodeDone {channel:u8,keyframe:bool,accepted:bool,bytes:u64,elapsed_us:u64,conversion_us:Option<u64>}
+struct Pipeline {
+    jobs:Option<std::sync::mpsc::SyncSender<EncodeJob>>,
+    done:std::sync::mpsc::Receiver<Result<EncodeDone>>,
+    thread:Option<std::thread::JoinHandle<()>>,
+}
+impl Pipeline {
+    fn start(enc:&Encoder,sender:PeerSender,channel:Arc<AtomicU8>,stop:watch::Receiver<bool>,
+             package:VideoPacketFormat,codec:VideoCodecType)->Result<Self>{
+        let(tx,rx)=std::sync::mpsc::sync_channel::<EncodeJob>(1);
+        // At most one pending job, so completion never blocks teardown.
+        let(done_tx,done)=std::sync::mpsc::channel();
+        let address=enc.0 as usize;
+        let thread=std::thread::Builder::new().name("pico-nvenc-reader".into()).spawn(move||{
+            let ptr=address as *mut c_void;
+            while let Ok(job)=rx.recv(){
+                let start=Instant::now();
+                let mut data=std::ptr::null();let mut len=0;
+                let rc=unsafe{pico_nvenc_snapshot_frame(ptr,i32::from(job.idr),&mut data,&mut len)};
+                let elapsed_us=start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                let result=if rc==0 || data.is_null() || len==0 || len>16*1024*1024 {
+                    Err(anyhow::anyhow!("NVENC snapshot failed"))
+                }else{
+                    let au=unsafe{std::slice::from_raw_parts(data,len)};
+                    let keyframe=is_keyframe_au(codec,au);
+                    if job.idr && !keyframe {Err(anyhow::anyhow!("NVENC snapshot did not emit forced IDR"))}
+                    else {
+                        let pkt=package_desktop_au_slice(package,job.index,au);
+                        let bytes=pkt.len() as u64;
+                        let accepted=!*stop.borrow() && channel.load(Ordering::Acquire)==job.channel &&
+                            sender.try_send_native_desktop_frame(job.channel,pkt,keyframe,job.fps);
+                        Ok(EncodeDone{channel:job.channel,keyframe,accepted,bytes,elapsed_us,conversion_us:job.conversion_us})
+                    }
+                };
+                if done_tx.send(result).is_err(){break;}
+            }
+        })?;
+        Ok(Self{jobs:Some(tx),done,thread:Some(thread)})
+    }
+    fn submit(&self,job:EncodeJob)->Result<()>{
+        self.jobs.as_ref().ok_or_else(||anyhow::anyhow!("pipeline closed"))?
+            .try_send(job).map_err(|_|anyhow::anyhow!("pipeline slot occupied"))
+    }
+    fn poll(&self)->Result<Option<EncodeDone>>{
+        match self.done.try_recv(){
+            Ok(r)=>r.map(Some),
+            Err(std::sync::mpsc::TryRecvError::Empty)=>Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)=>bail!("NVENC reader stopped"),
+        }
+    }
+}
+impl Drop for Pipeline {
+    fn drop(&mut self){
+        self.jobs.take();
+        if let Some(thread)=self.thread.take(){let _=thread.join();}
+    }
+}
 
 pub(super) enum Source { PipeWire(PipeWireSource), Wayland(String) }
 enum ActiveCapture { PipeWire(Capture), Wayland(super::native_screencopy::Capture) }
@@ -84,6 +149,16 @@ impl Worker {
             warn!(detail = %detail, "{}", crate::i18n::tr("native NVENC initialization failed", "原生 NVENC 初始化失败"));
             bail!("{}", crate::i18n::tr("native NVENC initialization failed", "原生 NVENC 初始化失败"));
         }
+        // Per active screen: one conversion slot, one registered encode
+        // snapshot, one codec session. Experimental opt-in.
+        let pipeline=if std::env::var_os("PICO_DESKTOP_PIPELINE").is_some_and(|v|v=="1")
+            && unsafe{pico_nvenc_enable_snapshot(enc.0)}!=0 {
+            match Pipeline::start(&enc,self.sender.clone(),self.channel.clone(),self.stop.clone(),self.package,self.cfg.codec){
+                Ok(p)=>{info!(%output,slots=2,"native desktop overlapping pipeline");Some(p)}
+                Err(e)=>{warn!(%output,err=%e,"NVENC reader unavailable; serial fallback");None}
+            }
+        }else{None};
+        let mut in_flight=false;
         let mut cap = match &mut self.source {
             Source::PipeWire(pw) => {
                 let fd = pw.pw_fd.take().map_or(-1, IntoRawFd::into_raw_fd);
@@ -184,7 +259,7 @@ impl Worker {
                 .is_some_and(|f| f.pending_frames > 0);
             // Warm one frame, then wait for the actual media channel. Avoid
             // hammering the compositor/GPU while negotiation is pending.
-            if channel_before == 0 && cached {
+            if channel_before == 0 && cached && !in_flight {
                 last_channel=0;
                 need_idr=true;
                 unbound_deferred += 1;
@@ -194,7 +269,7 @@ impl Worker {
             let pacing_delay = if (adaptive_gpu || dynamic_refresh) && cached && matches!(&cap, ActiveCapture::PipeWire(_)) {
                 pacing.capture_delay(last_conversion_start.elapsed(), shared_cap)
             } else { Duration::ZERO };
-            let (ready, inverted) = if dirty && pending_before {
+            let (ready, inverted) = if dirty && (pending_before || in_flight) {
                 capture_deferred += 1;
                 std::thread::sleep(Duration::from_millis(1));
                 (false, false)
@@ -204,11 +279,11 @@ impl Worker {
                 (false, false)
             } else { match &mut cap {
                 ActiveCapture::PipeWire(p) => {
-                    let rc = unsafe { pico_pw_next(p.0, 10, &mut frame) };
+                    let rc = unsafe { pico_pw_next(p.0, if in_flight {1}else{10}, &mut frame) };
                     if rc < 0 { bail!("{}", crate::i18n::tr("native PipeWire stopped or negotiated unsupported buffer", "原生 PipeWire 已停止或协商出不支持的缓冲区")); }
                     (rc == 1, false)
                 }
-                ActiveCapture::Wayland(w) => (w.next(&mut frame)?, w.inverted()),
+                ActiveCapture::Wayland(w) => (w.next_with_timeout(&mut frame,if in_flight {1}else{10})?, w.inverted()),
             } };
             if ready {
                 let detected = match &cap {
@@ -326,6 +401,29 @@ impl Worker {
                 if let ActiveCapture::PipeWire(p) = &cap { unsafe { pico_pw_release(p.0) }; }
             }
             if !cached && started.elapsed() > Duration::from_secs(5) { bail!("{}", crate::i18n::tr("native desktop capture startup timed out", "原生桌面采集启动超时")); }
+            if in_flight {
+                let Some(done)=pipeline.as_ref().expect("pipeline active").poll()? else {continue;};
+                in_flight=false;
+                encoded+=1;encode_us+=u128::from(done.elapsed_us);
+                if let Some(us)=done.conversion_us {
+                    if adaptive_gpu {let _=pacing.sample(us.saturating_add(done.elapsed_us));}
+                }
+                if done.keyframe {last_idr=Instant::now();idrs+=1;}
+                last_encode=Instant::now();
+                need_idr=!done.accepted || self.channel.load(Ordering::Relaxed)!=done.channel;
+                if done.accepted {sent+=1;bytes_sent+=done.bytes;}else{rejected+=1;}
+                if report_at.elapsed()>=Duration::from_secs(5){
+                    debug!(%output,slots=2,sent,rejected,converted,encoded,partial_frames,ada_frames,
+                        capture_fps=effective_fps,budget_percent,
+                        convert_avg_us=(convert_us/u128::from(converted.max(1))) as u64,
+                        encode_avg_us=(encode_us/u128::from(encoded.max(1))) as u64,
+                        "native desktop overlapping pipeline statistics");
+                    report_at=Instant::now();sent=0;rejected=0;converted=0;encoded=0;
+                    convert_us=0;encode_us=0;bytes_sent=0;partial_frames=0;ada_frames=0;
+                    skipped=0;preencode_skipped=0;capture_deferred=0;idrs=0;convert_max_us=0;
+                    gpu_deferred=0;unbound_deferred=0;ada_graph_frames=0;ada_scaled_frames=0;
+                }
+            }
             let channel = self.channel.load(Ordering::Relaxed);
             if channel != last_channel {
                 last_channel = channel;
@@ -370,6 +468,14 @@ impl Worker {
             if need_idr && last_idr.elapsed() < Duration::from_millis(100) { continue; }
             if !dirty && !need_idr && last_encode.elapsed() < Duration::from_secs(1) { continue; }
             let force_idr = need_idr || last_idr.elapsed() >= Duration::from_secs(4);
+            if let Some(p)=&pipeline {
+                // Never copy over the snapshot while NVENC is reading it.
+                if unsafe{pico_nvenc_copy_snapshot(enc.0)}==0 {bail!("NVENC snapshot copy failed");}
+                p.submit(EncodeJob{channel,idr:force_idr,index:self.frame_index,fps:effective_fps,
+                    conversion_us:pending_conversion_us.take()})?;
+                self.frame_index=self.frame_index.wrapping_add(1);
+                dirty=false;in_flight=true;continue;
+            }
             let encode_start = Instant::now();
             let mut ptr = std::ptr::null();
             let mut len = 0;

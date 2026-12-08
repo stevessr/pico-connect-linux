@@ -456,6 +456,20 @@ int pico_nvenc_frame(void* ptr, int idr, const uint8_t** data, size_t* len) noex
         return 1;
     } catch (...) { return 0; }
 }
+int pico_nvenc_enable_snapshot(void* ptr) noexcept {
+    try{return static_cast<DesktopEncoder*>(ptr)->encoder.EnableDesktopSnapshot();}catch(...){return 0;}
+}
+int pico_nvenc_copy_snapshot(void* ptr) noexcept {
+    try{return static_cast<DesktopEncoder*>(ptr)->encoder.CopyDesktopSnapshot();}catch(...){return 0;}
+}
+int pico_nvenc_snapshot_frame(void* ptr,int idr,const uint8_t** data,size_t* len) noexcept {
+    try{
+        auto* d=static_cast<DesktopEncoder*>(ptr);
+        bool keyframe=false;
+        if(!d->encoder.EncodeEye(0,idr!=0,d->au,keyframe,true))return 0;
+        *data=d->au.data();*len=d->au.size();return 1;
+    }catch(...){return 0;}
+}
 void pico_nvenc_close(void* ptr) noexcept { delete static_cast<DesktopEncoder*>(ptr); }
 }
 
