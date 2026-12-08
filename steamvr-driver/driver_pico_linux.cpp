@@ -1232,6 +1232,8 @@ public:
             const SubmittedLayer* active = nullptr;
             const ImportedTex* tl = nullptr;
             const ImportedTex* tr = nullptr;
+            bool any_compositor_owned=false;
+            uint32_t missing_layers=0;
             for (const auto& layer : layers) {
                 auto it_l = textures_.find(layer.left);
                 auto it_r = textures_.find(layer.right);
@@ -1243,6 +1245,34 @@ public:
                     }
                     if (dp_valid_layers < pico_dp::LinuxDpDirectOutput::kMaxDpLayers) {
                         dp_layers[dp_valid_layers++] = layer;
+                        any_compositor_owned |= it_l->second.compositor_owned || it_r->second.compositor_owned;
+                    }
+                } else {++missing_layers;}
+            }
+            // Rate-limit diagnostics; topology changes reveal whether the
+            // Dashboard reaches SubmitLayer or is lost before compositing.
+            const auto layer_now=std::chrono::steady_clock::now();
+            if ((dp_layers_cnt!=last_submitted_count_ || dp_valid_layers!=last_valid_count_
+                 || missing_layers!=last_missing_count_ || any_compositor_owned!=last_comp_owned_)
+                 && layer_now-last_layer_log_>=std::chrono::seconds(2)) {
+                last_layer_log_=layer_now;
+                last_submitted_count_=dp_layers_cnt;last_valid_count_=dp_valid_layers;
+                last_missing_count_=missing_layers;last_comp_owned_=any_compositor_owned;
+                if (auto* log=vr::VRDriverLog()){
+                    char msg[256];
+                    std::snprintf(msg,sizeof(msg),
+                        "[pico_linux] Layer topology: submitted=%u valid=%u missing=%u compositor_owned=%d\n",
+                        dp_layers_cnt,dp_valid_layers,missing_layers,any_compositor_owned?1:0);
+                    log->Log(msg);
+                    for (uint32_t i=0;i<dp_valid_layers;++i){
+                        const auto& layer=dp_layers[i];
+                        const auto& l=textures_.at(layer.left);const auto& r=textures_.at(layer.right);
+                        std::snprintf(msg,sizeof(msg),
+                            "[pico_linux] Layer %u: L=%ux%u fmt=%d R=%ux%u fmt=%d comp=%d boundsL=[%.3f %.3f %.3f %.3f]\n",
+                            i,l.width,l.height,int(l.format),r.width,r.height,int(r.format),
+                            (l.compositor_owned||r.compositor_owned)?1:0,
+                            layer.left_bounds.uMin,layer.left_bounds.uMax,layer.left_bounds.vMin,layer.left_bounds.vMax);
+                        log->Log(msg);
                     }
                 }
             }
@@ -1285,7 +1315,8 @@ public:
                 for (int i = 0; i < 3; ++i) job.pose_pos[i] = active->pose_pos[i];
                 job.pose_ts_ns = active->pose_ts_ns;
                 job.pose_matched_history = active->pose_matched_history;
-                job.compositor_owned = tl->compositor_owned || tr->compositor_owned;
+                // Dashboard can be a later compositor-owned layer over an app scene.
+                job.compositor_owned = any_compositor_owned;
                 job.enc_codec = cur_enc_codec;
                 job.enc_bitrate_kbps = cur_enc_bitrate_kbps;
                 job.enc_fps = cur_enc_fps;
@@ -1374,9 +1405,7 @@ public:
                     dst.right_img = it_r->second.image;
                     dst.right_fmt = it_r->second.format;
                     dst.right_bounds = dp_layers[li].right_bounds;
-                    if (dp_input_cnt == 1u) {
-                        primary_comp_owned = it_l->second.compositor_owned || it_r->second.compositor_owned;
-                    }
+                    primary_comp_owned |= it_l->second.compositor_owned || it_r->second.compositor_owned;
                     if (has_timeline_sem_) {
                         const uint64_t handles[2] = {dp_layers[li].left, dp_layers[li].right};
                         for (int e = 0; e < 2; ++e) {
@@ -4399,6 +4428,9 @@ private:
     std::unordered_map<vr::SharedTextureHandle_t, ImportedTex> textures_;
     std::vector<SwapSet> swap_sets_;
     std::vector<SubmittedLayer> submitted_layers_;
+    uint32_t last_submitted_count_=UINT32_MAX,last_valid_count_=UINT32_MAX,last_missing_count_=UINT32_MAX;
+    bool last_comp_owned_=false;
+    std::chrono::steady_clock::time_point last_layer_log_{};
 
     // Vulkan function pointers
     PFN_vkDestroyInstance pfn_destroy_instance_ = nullptr;
@@ -4700,7 +4732,7 @@ public:
                 }
             }
             if (pkt.eye_to_head_valid != 0) {
-                bool diff = !has_eye_to_head_;
+                bool diff = !has_eye_to_head_ || ipd_changed;
                 for (int i = 0; i < 3 && !diff; ++i) {
                     if (std::fabs(pkt.left_eye_pos[i] - last_left_eye_pos_[i]) > 1e-4f ||
                         std::fabs(pkt.right_eye_pos[i] - last_right_eye_pos_[i]) > 1e-4f) {
@@ -4727,6 +4759,14 @@ public:
                     build_eye_mat(pkt.right_eye_pos, pkt.right_eye_rot, new_eye_r);
                     eye_to_head_changed = true;
                 }
+            } else if (!has_eye_to_head_ || ipd_changed) {
+                // Older peers may send IPD without explicit eye poses.
+                last_left_eye_pos_[0]=-last_ipd_*0.5f;
+                last_right_eye_pos_[0]=last_ipd_*0.5f;
+                build_eye_mat(last_left_eye_pos_,last_left_eye_rot_,new_eye_l);
+                build_eye_mat(last_right_eye_pos_,last_right_eye_rot_,new_eye_r);
+                eye_to_head_changed=true;
+                has_eye_to_head_=true;
             }
         }
         {
@@ -4779,15 +4819,19 @@ public:
         }
         if (eye_to_head_changed) {
             vr::VRServerDriverHost()->SetDisplayEyeToHead(object_id_, new_eye_l, new_eye_r);
+            if (ipd_changed) {
+                vr::VREvent_Data_t ev{};
+                ev.ipd.ipdMeters=new_ipd;
+                vr::VRServerDriverHost()->VendorSpecificEvent(object_id_,vr::VREvent_IpdChanged,ev,0.0);
+            }
             if (auto* log = vr::VRDriverLog()) {
                 char msg[256];
                 std::snprintf(
                     msg, sizeof(msg),
-                    "[pico_linux] SetDisplayEyeToHead: L_pos=[%.4f,%.4f,%.4f] L_rot=[%.4f,%.4f,%.4f,%.4f] R_pos=[%.4f,%.4f,%.4f] R_rot=[%.4f,%.4f,%.4f,%.4f]\n",
-                    pkt.left_eye_pos[0], pkt.left_eye_pos[1], pkt.left_eye_pos[2],
-                    pkt.left_eye_rot[0], pkt.left_eye_rot[1], pkt.left_eye_rot[2], pkt.left_eye_rot[3],
-                    pkt.right_eye_pos[0], pkt.right_eye_pos[1], pkt.right_eye_pos[2],
-                    pkt.right_eye_rot[0], pkt.right_eye_rot[1], pkt.right_eye_rot[2], pkt.right_eye_rot[3]);
+                    "[pico_linux] SetDisplayEyeToHead: ipd=%.2fmm explicit=%u L_pos=[%.4f,%.4f,%.4f] R_pos=[%.4f,%.4f,%.4f]\n",
+                    last_ipd_*1000.0f,pkt.eye_to_head_valid,
+                    new_eye_l.m[0][3],new_eye_l.m[1][3],new_eye_l.m[2][3],
+                    new_eye_r.m[0][3],new_eye_r.m[1][3],new_eye_r.m[2][3]);
                 log->Log(msg);
             }
         }
