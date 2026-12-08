@@ -245,6 +245,9 @@ pub struct RuntimeState {
     pub displays: Vec<DisplayInfo>,
     pub displays_revision: u64,
     pub logs: VecDeque<String>,
+    pub stream_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::UpdateStreamingStatisticsEvent)>,
+    pub desktop_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent)>,
+    pub link_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::DesktopStreamingHmdEvent)>,
 }
 
 impl Default for RuntimeState {
@@ -261,11 +264,19 @@ impl Default for RuntimeState {
             displays: Vec::new(),
             displays_revision: 0,
             logs: VecDeque::new(),
+            stream_telemetry: None,
+            desktop_telemetry: None,
+            link_telemetry: None,
         }
     }
 }
 
 impl RuntimeState {
+    pub fn clear_telemetry(&mut self) {
+        self.stream_telemetry = None;
+        self.desktop_telemetry = None;
+        self.link_telemetry = None;
+    }
     pub fn push_log(&mut self, msg: impl Into<String>) {
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -331,6 +342,7 @@ impl RuntimeHandle {
         if !already_stopped && let Ok(mut st) = self.status.write() {
             st.running = false;
             st.connected_peer = None;
+            st.clear_telemetry();
             let before = st.displays.len();
             st.displays.retain(|d| {
                 d.display_type

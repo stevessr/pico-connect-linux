@@ -168,6 +168,7 @@ pub fn view(s: &Gui, k: &Kit) -> El {
     let mut body = vec![hero];
     body.extend(discovered);
     body.push(tracking);
+    if st.connected_peer.is_some() { body.push(telemetry(s, k)); }
     page(k, s.t("概览", "Overview"), None, body)
 }
 
@@ -216,4 +217,50 @@ fn hero_title(s: &Gui) -> String {
 
 fn battery_label(percent: i32) -> String {
     if (0..=100).contains(&percent) { format!("{percent}%") } else { "—".into() }
+}
+
+fn telemetry(s: &Gui, k: &Kit) -> El {
+    let st = &s.st;
+    let mut rows = Vec::new();
+    let fresh = |t: &std::time::Instant| t.elapsed().as_secs() < 10;
+    let number = |n: i64, suffix: &str| if n > 0 { format!("{n} {suffix}") } else { "—".into() };
+    let rate = |n: i64| if n > 0 { format!("{:.1} Mbps", n as f64 / 1000.0) } else { "—".into() };
+    let line = |label: &str, value: String| ui::item(k, label, muted(k, value));
+    if let Some((t, v)) = &st.link_telemetry && fresh(t) {
+        let val = |x: &str| if x.is_empty() { "—".into() } else { x.to_owned() };
+        rows.extend([
+            line(s.t("无线信道", "Wi-Fi channel"), val(&v.wireless_channel)),
+            line(s.t("无线信号", "Wi-Fi signal"), val(&v.wireless_rssi)),
+            line(s.t("无线链路速率", "Wi-Fi link speed"), val(&v.wireless_speed)),
+            line(s.t("无线频率", "Wi-Fi frequency"), val(&v.wireless_frequency)),
+            line(s.t("USB 类型", "USB type"), val(&v.usb_type)),
+            line(s.t("USB 速率", "USB speed"), val(&v.usb_speed)),
+        ]);
+    }
+    if let Some((t, v)) = &st.desktop_telemetry && fresh(t) {
+        rows.push(row_pad(muted(k, s.t("桌面串流 · 头显回传", "Desktop stream · peer telemetry"))));
+        rows.extend([
+            line(s.t("实际码率", "Reported bitrate"), rate(v.bitrate_kbps)),
+            line(s.t("实际帧率", "Reported frame rate"), number(v.frame_rate, "fps")),
+            line(s.t("总延迟", "Total latency"), number(v.total_delay, "ms")),
+            line(s.t("渲染 / 编码 / 解码 / 传输", "Render / encode / decode / transport"),
+                [v.game_render_time_cost, v.encode_time_cost, v.decode_time_cost, v.transport_delay].map(|x| number(x, "ms")).join(" / ")),
+        ]);
+    }
+    if let Some((t, v)) = &st.stream_telemetry && fresh(t) {
+        rows.push(row_pad(muted(k, s.t("串流统计 · 对端报告", "Streaming statistics · peer report"))));
+        if !v.gpu_device_type.is_empty() { rows.push(line("GPU", v.gpu_device_type.clone())); }
+        for (i, stream) in v.video_stream_stats.iter().enumerate() {
+            let name = String::from_utf8_lossy(&stream.description);
+            rows.push(row_pad(muted(k, format!("{} {} · {}", s.t("视频流", "Video stream"), i+1, name))));
+            rows.extend([
+                line(s.t("分辨率", "Resolution"), if stream.width > 0 && stream.height > 0 { format!("{} × {}", stream.width, stream.height) } else { "—".into() }),
+                line(s.t("码率 / 帧率", "Bitrate / FPS"), format!("{} / {}", rate(stream.bitrate_kbps), number(stream.frame_rate, "fps"))),
+                line(s.t("总延迟", "Total latency"), number(stream.total_delay, "ms")),
+                line(s.t("渲染 / 编码 / 解码 / 传输", "Render / encode / decode / transport"), [stream.game_render_time_cost, stream.encode_time_cost, stream.decode_time_cost, stream.transport_delay].map(|x| number(x, "ms")).join(" / ")),
+            ]);
+        }
+    }
+    if rows.is_empty() { rows.push(row_pad(muted(k, s.t("尚未收到有效遥测，或最近数据已过期。", "No fresh peer telemetry received.")))); }
+    group(k, s.t("串流与连接遥测", "Streaming & link telemetry"), None, rows)
 }

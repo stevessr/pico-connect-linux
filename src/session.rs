@@ -296,15 +296,17 @@ pub fn default_device_name() -> String {
 
 pub const DEFAULT_APP_VERSION: &str = "20.6.7.8";
 
-/// Protocol family, independent of physical headset capabilities. 10.6.7 uses the
-/// conservative 10.6.6 baseline until its own binary is verified.
+/// Protocol evidence is independent of hardware. 10.6.7 SDK descriptors include
+/// DynamicExtension but do not establish headset wire support or packet header length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProtocolProfile { Legacy10, Modern20 }
+pub enum ProtocolProfile { Legacy10, Sdk1067, Modern20 }
 impl ProtocolProfile {
     pub fn from_version(version: &str) -> Self {
-        if version.starts_with("10.") { Self::Legacy10 } else { Self::Modern20 }
+        if version == "10.6.7" || version.starts_with("10.6.7.") { Self::Sdk1067 }
+        else if version.starts_with("10.") { Self::Legacy10 } else { Self::Modern20 }
     }
     pub fn modern(self) -> bool { self == Self::Modern20 }
+    pub fn sdk_dynamic_extension(self) -> bool { self != Self::Legacy10 }
 }
 
 impl Default for ServerConfig {
@@ -1135,6 +1137,9 @@ impl PeerSession {
                 .map(|d| (d.device_name.clone(), d.device_os_type.clone()))
                 .unwrap_or_else(|| ("PICO HMD".to_string(), "Android".to_string()));
             let hmd_model = crate::headset::HeadsetModel::from_device_name(&hmd_name);
+            if guard.connected_peer.as_ref().map(|p| p.session_id) != Some(self.session_id) {
+                guard.clear_telemetry();
+            }
             guard.connected_peer = Some(ConnectedPeerInfo {
                 session_id: self.session_id,
                 protocol_version: self.cfg.reported_app_version(Some(&hmd_name)).to_owned(),
@@ -1149,12 +1154,22 @@ impl PeerSession {
         }
     }
 
+    fn record_telemetry(&self, update: impl FnOnce(&mut crate::runtime::RuntimeState)) {
+        if let Some(st) = &self.status
+            && let Ok(mut guard) = st.write()
+            && guard.connected_peer.as_ref().map(|p| p.session_id) == Some(self.session_id)
+        {
+            update(&mut guard);
+        }
+    }
+
     fn clear_connected_status(&self) {
         if let Some(st) = &self.status
             && let Ok(mut guard) = st.write()
             && guard.connected_peer.as_ref().map(|p| p.session_id) == Some(self.session_id)
         {
             guard.connected_peer = None;
+            guard.clear_telemetry();
         }
     }
 
@@ -1579,6 +1594,7 @@ impl PeerSession {
             && guard.connected_peer.as_ref().map(|p| p.session_id) == Some(self.session_id)
         {
             guard.connected_peer = None;
+            guard.clear_telemetry();
         }
     }
 
@@ -3478,8 +3494,8 @@ impl PeerSession {
                 let req = SetPrivacyModeRequest::decode(em.contents.as_slice())?;
                 let resp = SetPrivacyModeResponse {
                     request_id: req.request_id,
-                    result: ok_result(),
-                    privacy_mode: req.privacy_mode,
+                    result: err_result(-1, "Privacy mode is not implemented on this capture backend"),
+                    privacy_mode: false,
                 };
                 self.reply_event(
                     reply_req_id,
@@ -4244,11 +4260,13 @@ impl PeerSession {
                         speed = %ev.wireless_speed,
                         "DesktopStreamingHmdEvent"
                     );
+                    self.record_telemetry(|st| st.link_telemetry = Some((Instant::now(), ev)));
                 }
             }
             event_types::UPDATE_STREAMING_STATISTICS => {
                 if let Ok(ev) = UpdateStreamingStatisticsEvent::decode(em.contents.as_slice()) {
                     trace!(ts = ev.timestamp_ms, "UpdateStreamingStatisticsEvent");
+                    self.record_telemetry(|st| st.stream_telemetry = Some((Instant::now(), ev)));
                 }
             }
             event_types::UPDATE_DESKTOP_STREAMING_STATISTICS => {
@@ -4261,6 +4279,7 @@ impl PeerSession {
                         delay_ms = ev.total_delay,
                         "UpdateDesktopStreamingStatisticsEvent"
                     );
+                    self.record_telemetry(|st| st.desktop_telemetry = Some((Instant::now(), ev)));
                 }
             }
             event_types::DEVICE_BATTERY_VOLUMES => {
@@ -4328,6 +4347,16 @@ impl PeerSession {
         let raw_etype = String::from_utf8_lossy(&em.event_type);
         let etype = raw_etype.rsplit('.').next().unwrap_or(raw_etype.as_ref());
         match etype {
+            event_types::UPDATE_STREAMING_STATISTICS => {
+                if let Ok(ev) = UpdateStreamingStatisticsEvent::decode(em.contents.as_slice()) {
+                    self.record_telemetry(|st| st.stream_telemetry = Some((Instant::now(), ev)));
+                }
+            }
+            event_types::UPDATE_DESKTOP_STREAMING_STATISTICS => {
+                if let Ok(ev) = UpdateDesktopStreamingStatisticsEvent::decode(em.contents.as_slice()) {
+                    self.record_telemetry(|st| st.desktop_telemetry = Some((Instant::now(), ev)));
+                }
+            }
             event_types::DEVICE_POSE => {
                 if let Ok(ev) = DevicePoseEvent::decode(em.contents.as_slice()) {
                     self.vr_hub.on_device_pose(&ev);
@@ -5906,6 +5935,7 @@ impl PeerSession {
     }
 
     fn stop_desktop_streaming(&mut self) {
+        self.record_telemetry(|st| st.desktop_telemetry = None);
         self.input.reset_joystick_scroll();
         self.input.clear_all_display_stream_x_scales();
         if let Some(ch) = self.desktop_event_channel.take() {
@@ -5934,6 +5964,7 @@ impl PeerSession {
     }
 
     fn stop_vr_streaming(&mut self) {
+        self.record_telemetry(|st| st.stream_telemetry = None);
         if self.dpvr_session_param.is_some() {
             release_dpvr_output_owner(self.session_id);
         }
@@ -5999,6 +6030,9 @@ mod headset_version_tests {
         assert_eq!(cfg.media_package(Some("PICO Space Pro")).kind, PackageType::KDynamic);
         assert!(cfg.media_package(Some("PICO Space Pro")).legacy_dynamic);
         assert!(!cfg.protocol_profile(Some("PICO Space Pro")).modern());
+        assert_eq!(cfg.protocol_profile(Some("PICO Space Pro")), ProtocolProfile::Sdk1067);
+        assert!(cfg.protocol_profile(Some("PICO Space Pro")).sdk_dynamic_extension());
+        assert!(!ProtocolProfile::from_version("10.6.6").sdk_dynamic_extension());
     }
 
     #[test]

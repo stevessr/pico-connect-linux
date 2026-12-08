@@ -10,7 +10,7 @@ pub fn selector(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut options = vec![
         ("auto".to_owned(), s.t("自动识别", "Auto detect").to_owned()),
         ("10.6.6".to_owned(), "10.6.6 · Legacy".into()),
-        ("10.6.7".to_owned(), "10.6.7 · Legacy".into()),
+        ("10.6.7".to_owned(), "10.6.7 · SDK".into()),
         ("20.6.7.8".to_owned(), "20.6.7.8 · Modern".into()),
     ];
     if !options.iter().any(|(id, _)| id == current) {
@@ -21,7 +21,7 @@ pub fn selector(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     let detail = match active {
         Some(v) if v != version => format!("{}: {v} · {}", s.t("运行中", "Active"), s.t("需重启", "Restart required")),
         _ if current == "auto" => format!("{}: {version}", s.t("自动目标", "Auto target")),
-        _ if current == "10.6.7" => s.t("10.6.6 兼容基线", "10.6.6 compatibility baseline").into(),
+        _ if current == "10.6.7" => s.t("SDK 已核验 · 兼容封包", "SDK verified · safe packets").into(),
         _ => s.t("重启服务后生效", "Applies on restart").into(),
     };
     col().w_full().gap(4.0)
