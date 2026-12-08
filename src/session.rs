@@ -1525,6 +1525,7 @@ impl PeerSession {
         self.restore_dp_output().await;
         self.vr_hub.set_stream_encoder(0, 0);
         self.vr_hub.reset_tracking_inputs();
+        self.vr_hub.reset_device_batteries();
         self.vr_abr_target_per_eye_kbps = 0;
         self.vr_abr_cur_per_eye_kbps = 0;
         self.vr_abr_codec_id = 0;
@@ -4205,6 +4206,11 @@ impl PeerSession {
             event_types::DEVICE_BATTERY_VOLUMES => {
                 if let Ok(ev) = DeviceBatteryVolumesEvent::decode(em.contents.as_slice()) {
                     self.vr_hub.on_battery_volumes(&ev);
+                }
+            }
+            event_types::CONTROLLER_STATE => {
+                if let Ok(ev) = ControllerStateEvent::decode(em.contents.as_slice()) {
+                    self.vr_hub.on_controller_state(&ev);
                 }
             }
             event_types::CONTROLLER_BUTTON => {
