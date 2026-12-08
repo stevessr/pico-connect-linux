@@ -2516,7 +2516,7 @@ private:
             const auto now_tp = std::chrono::steady_clock::now();
             if (now_tp - stat_window_start >= std::chrono::seconds(5)) {
                 if (stat_enc > 0 || stat_skip_age > 0 || stat_skip_tl > 0 || gpu_samples_ ||
-                    late_encode_drops_.load() || socket_skips_.load() || encode_failures_.load() || read_hold_timeouts_.load()) {
+                    late_encode_drops_.load() || socket_skips_.load() || encode_failures_.load() || read_hold_timeouts_.load() || encode_backpressure_drops_.load()) {
                     if (auto* log = vr::VRDriverLog()) {
                         const int64_t avg_tl = stat_tl_used ? (stat_tl_wait_us_sum / stat_tl_used) : 0;
                         const int64_t avg_aadt = stat_enc ? (stat_aadt_us_sum / stat_enc) : 0;
@@ -2536,12 +2536,12 @@ private:
                         gpu_samples_=gpu_us_sum_=0;
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) fused_gpu=%lluus(n=%llu) read_timeout=%u socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d fp16=%d warp=%d tune=%u/%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
+                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) fused_gpu=%lluus(n=%llu) read_timeout=%u backpressure_drop=%u socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d fp16=%d warp=%d tune=%u/%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
                             stat_enc, stat_skip_age, stat_skip_tl, stat_tl_used,
                             static_cast<long long>(avg_tl), static_cast<long long>(avg_aadt),
                             static_cast<long long>(avg_nvenc), static_cast<long long>(async_wait_us_),
                             static_cast<unsigned long long>(gpu_avg),static_cast<unsigned long long>(gpu_samples),
-                            static_cast<unsigned long long>(fused_avg),static_cast<unsigned long long>(fused_samples),read_hold_timeouts_.exchange(0),
+                            static_cast<unsigned long long>(fused_avg),static_cast<unsigned long long>(fused_samples),read_hold_timeouts_.exchange(0),encode_backpressure_drops_.exchange(0),
                             static_cast<unsigned long long>(socket_samples?socket_sum/socket_samples:0),static_cast<unsigned long long>(socket_samples),
                             sent,late,skips,failures,fused_desc_writes_,sampling_quality_.Level(),fused_tile_w_,fused_tile_h_,axis_lut_builds_,axis_lut_hits_,fused_anisotropic_?1:0,fused_merge_taps_?1:0,fused_half_active_?1:0,fused_frame_warp_?1:0,tile_tuner_.Frames(),autotune_tiles_?tile_tuner_.Total():0u,stat_hist_hit, stat_enc, stat_comp,
                             stat_enc?stat_layers_min:0u,stat_layers_max,
@@ -3302,11 +3302,15 @@ private:
         bool early_encoded=false,async_failed=false,async_stale=false;
         if(use_async) {
             const auto wait_start=std::chrono::steady_clock::now();
-            async_failed=!DrainAsyncNvencLocked();
+            if(nonblocking_encode_ && async_outstanding_ && !async_nvenc_worker_.Ready()) {
+                // Keep the current capture slot free for the next frame. The
+                // other slot remains exclusively owned by the active consumer.
+                ++encode_backpressure_drops_;async_stale=true;
+            } else async_failed=!DrainAsyncNvencLocked();
             async_wait_us_=std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now()-wait_start).count();
             if(out_nvenc_us)*out_nvenc_us=async_last_us_;
-            if(!async_failed) {
+            if(!async_failed && !async_stale) {
                 if(IsEncodeJobStale(job)){++late_encode_drops_;async_stale=true;}
                 else {
                     const std::array<float,2> gl{used_gaze_l[0],used_gaze_l[1]};
@@ -3721,6 +3725,8 @@ private:
         adaptive_sampling_=adapt && std::strcmp(adapt,"1")==0;
         const char* strict=std::getenv("PICO_VR_STRICT_READ_HOLD");
         strict_read_hold_=strict && std::strcmp(strict,"1")==0;
+        const char* nonblock=std::getenv("PICO_VR_NONBLOCKING_ENCODE");
+        nonblocking_encode_=nonblock && std::strcmp(nonblock,"1")==0;
         const char* tune=std::getenv("PICO_VR_AUTOTUNE");
         autotune_tiles_=(tune && std::strcmp(tune,"1")==0)||autotune_variants_;
         const char* cache=std::getenv("PICO_VR_PIPELINE_CACHE");
@@ -5241,7 +5247,8 @@ private:
     std::condition_variable read_cv_;
     uint64_t last_queued_frame_ = 0;
     pico_nv12::FrameReadTracker read_tracker_;
-    bool strict_read_hold_=false;
+    bool strict_read_hold_=false,nonblocking_encode_=false;
+    std::atomic<uint32_t> encode_backpressure_drops_{0};
     std::atomic<uint32_t> read_hold_timeouts_{0};
     bool hold_until_read_ = false;
     bool queued_this_present_ = false;

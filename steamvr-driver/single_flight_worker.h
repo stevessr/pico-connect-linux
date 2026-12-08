@@ -26,6 +26,11 @@ public:
         cv_.notify_all();
         return true;
     }
+    // Acquiring the lock observes the completed task's result without blocking on it.
+    bool Ready() {
+        std::lock_guard<std::mutex> lock(mu_);
+        return !busy_;
+    }
     void Wait() {
         std::unique_lock<std::mutex> lock(mu_);
         cv_.wait(lock,[this]{return !busy_;});
