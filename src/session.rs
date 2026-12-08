@@ -307,6 +307,17 @@ impl ProtocolProfile {
     }
     pub fn modern(self) -> bool { self == Self::Modern20 }
     pub fn sdk_dynamic_extension(self) -> bool { self != Self::Legacy10 }
+
+    /// Both supplied 10.6.7 SDKs define VideoCodecConfig fields 1–6 only.
+    /// Prost omits default scalar values, so clear modern-only tags 7/8 without
+    /// changing the local encoder's GOP or the saved configuration.
+    fn wire_video_codec_config(self, mut codec: VideoCodecConfig) -> VideoCodecConfig {
+        if !self.modern() {
+            codec.gop = 0;
+            codec.bit_depth = VideoBitDepth::K8Bit as i32;
+        }
+        codec
+    }
 }
 
 impl Default for ServerConfig {
@@ -4749,7 +4760,7 @@ impl PeerSession {
             let vs = VideoStream {
                 stream_id: stream_id.clone(),
                 description: p.display_id.as_bytes().to_vec(),
-                video_codec_config: Some(VideoCodecConfig {
+                video_codec_config: Some(self.cfg.protocol_profile(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())).wire_video_codec_config(VideoCodecConfig {
                     video_codec_type: desktop_codec as i32,
                     width: stream_width as i32,
                     height: height as i32,
@@ -4757,12 +4768,15 @@ impl PeerSession {
                     fps: fps as i32,
                     slice_enabled: false,
                     gop: fps,
-                    bit_depth: if crate::desktop::capture::hdr_test_mode() {
+                    bit_depth: if !self.uses_legacy_protocol()
+                        && desktop_codec == VideoCodecType::KH265
+                        && crate::desktop::capture::hdr_test_mode()
+                    {
                         VideoBitDepth::K10Bit as i32
                     } else {
                         VideoBitDepth::K8Bit as i32
                     },
-                }),
+                })),
                 connection_config: Some(ConnectionConfig {
                     connection_type: conn_type,
                     addr: Vec::new(),
@@ -5191,6 +5205,7 @@ impl PeerSession {
         let current_remote_ch = existing_tx_ch.swap(0, Ordering::Relaxed);
         let new_tx_ch = Arc::new(AtomicU8::new(current_remote_ch));
 
+        let profile = self.cfg.protocol_profile(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()));
         if let Some(vs) = self.desktop_video_streams.get_mut(display_id) {
             if let Some(vcc) = vs.video_codec_config.as_mut() {
                 vcc.width = stream_width as i32;
@@ -5198,6 +5213,7 @@ impl PeerSession {
                 vcc.bitrate_kbps = bitrate as i32;
                 vcc.fps = fps as i32;
                 vcc.gop = fps;
+                *vcc = profile.wire_video_codec_config(vcc.clone());
             }
             vs.render_width = geometry.render_width as i32;
             vs.render_height = height as i32;
@@ -5780,7 +5796,7 @@ impl PeerSession {
             video_streams.push(VideoStream {
                 stream_id,
                 description: eye_name.as_bytes().to_vec(),
-                video_codec_config: Some(VideoCodecConfig {
+                video_codec_config: Some(self.cfg.protocol_profile(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())).wire_video_codec_config(VideoCodecConfig {
                     video_codec_type: vr_codec as i32,
                     width: enc_w as i32,
                     height: enc_h as i32,
@@ -5789,7 +5805,7 @@ impl PeerSession {
                     slice_enabled: false,
                     gop: encode_fps,
                     bit_depth: bit_depth_proto,
-                }),
+                })),
                 connection_config: Some(ConnectionConfig {
                     connection_type: conn_type,
                     addr: Vec::new(),
@@ -6245,6 +6261,33 @@ mod headset_version_tests {
         assert_eq!(cfg.protocol_profile(Some("PICO Space Pro")), ProtocolProfile::Sdk1067);
         assert!(cfg.protocol_profile(Some("PICO Space Pro")).sdk_dynamic_extension());
         assert!(!ProtocolProfile::from_version("10.6.6").sdk_dynamic_extension());
+    }
+
+    #[test]
+    fn sdk_1067_video_codec_config_omits_modern_wire_tags() {
+        let codec = VideoCodecConfig {
+            video_codec_type: VideoCodecType::KH265 as i32,
+            width: 1920,
+            height: 1080,
+            bitrate_kbps: 30_000,
+            fps: 90,
+            slice_enabled: false,
+            gop: 90,
+            bit_depth: VideoBitDepth::K10Bit as i32,
+        };
+        let expected = VideoCodecConfig {
+            gop: 0, bit_depth: 0, ..codec.clone()
+        }.encode_to_vec();
+        for version in ["10.6.6", "10.6.7", "10.6.7.1"] {
+            let legacy = ProtocolProfile::from_version(version).wire_video_codec_config(codec.clone());
+            assert_eq!(legacy.encode_to_vec(), expected);
+            assert_eq!(legacy.gop, 0);
+            assert_eq!(legacy.bit_depth, 0);
+        }
+        let modern = ProtocolProfile::Modern20.wire_video_codec_config(codec.clone());
+        assert_eq!(modern, codec);
+        assert_ne!(modern.encode_to_vec(), expected);
+        assert_eq!(codec.gop, 90);
     }
 
     #[test]

@@ -107,6 +107,12 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             },
         ),
     ));
+    if c.protocol_profile(s.peer_name()) == pico_connect_linux::session::ProtocolProfile::Sdk1067 {
+        enc_rows.push(row_pad(muted(k, s.t(
+            "10.6.7 兼容模式：使用 8-bit 和旧版 48 字节 Dynamic 封包；新版扩展封包待头显验证。编码器仍使用本地 GOP 设置。",
+            "10.6.7 compatibility: 8-bit and legacy 48-byte Dynamic framing; extension framing awaits headset verification. The local encoder retains its GOP."
+        ))));
+    }
     let encoding = group(k, s.t("编码", "Encoding"), Some(restart.clone()), enc_rows);
 
     // ---- VR ---------------------------------------------------------------------------
@@ -622,7 +628,7 @@ fn apply_profile(s: &mut Gui) {
     s.cfg.codec = VideoCodecType::KH265;
     s.cfg.bit_depth_10 = false;
     s.cfg.encoder_backend = EncoderBackend::Auto;
-    s.cfg.package_type = PackageType::KDynamicExtension; // Automatically falls back on 10.6.6.
+    s.cfg.package_type = PackageType::KDynamicExtension; // Automatically falls back on 10.6.6 / 10.6.7.
     s.cfg.vr_width = pico_connect_linux::session::P4U_PER_EYE_RES;
     s.cfg.vr_height = pico_connect_linux::session::P4U_PER_EYE_RES;
     s.cfg.vr_resolution_preset = "p4u".into();

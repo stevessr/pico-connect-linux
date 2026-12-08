@@ -1782,7 +1782,7 @@ async fn run_gstreamer_pipewire_capture(
     let mut hdr_test_frame: Option<std::path::PathBuf> = None;
     #[cfg(native_desktop)]
     let try_native = native_desktop_requested()
-        && backend == EncoderBackend::Nvenc && !cfg.bit_depth_10 && !hdr_test_mode()
+        && backend == EncoderBackend::Nvenc && !cfg.bit_depth_10 && (package_type.legacy_dynamic || !hdr_test_mode())
         && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
         && physical_output.as_ref().is_some_and(|name| {
             super::backend::primary().output_transform(name).as_deref() == Some("Normal")
@@ -1843,7 +1843,9 @@ async fn run_gstreamer_pipewire_capture(
             } else {
                 NvencInput::CpuScale
             };
-            let hdr_test = hdr_test_mode() && cfg.codec == VideoCodecType::KH265;
+            // The 10.6.7 descriptor has no 10-bit codec field. Never send the
+            // synthetic Main10 test chart to a legacy-profile peer.
+            let hdr_test = !package_type.legacy_dynamic && hdr_test_mode() && cfg.codec == VideoCodecType::KH265;
             if hdr_test && hdr_test_frame.is_none() {
                 let path =
                     std::env::temp_dir().join(format!("pico-hdr-test-{}.p010", std::process::id()));

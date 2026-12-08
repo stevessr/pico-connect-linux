@@ -39,6 +39,7 @@ pub struct VideoPacketFormat {
 }
 
 pub const DYNAMIC_HEADER_SIZE: usize = 60;
+pub const LEGACY_DYNAMIC_HEADER_SIZE: usize = 48;
 pub const CONTROL_PACKET_MAGIC: u8 = 0xBD;
 pub const CONTROL_REQUEST_KEYFRAME: u8 = 1;
 
@@ -101,7 +102,7 @@ impl PicoDynamicHeader {
     }
 
     pub fn serialize_versioned(&self, encoded_frame: &[u8], legacy: bool) -> Bytes {
-        let header_size = if legacy { 48 } else { DYNAMIC_HEADER_SIZE };
+        let header_size = if legacy { LEGACY_DYNAMIC_HEADER_SIZE } else { DYNAMIC_HEADER_SIZE };
         let mut buf = BytesMut::with_capacity(header_size + encoded_frame.len());
         buf.put_u32(self.frame_index);
         for &v in &self.pose.orientation {
@@ -132,7 +133,14 @@ impl PicoDynamicHeader {
     }
 
     pub fn parse(data: &[u8]) -> Result<(Self, &[u8]), MediaPacketError> {
-        if data.len() < DYNAMIC_HEADER_SIZE {
+        Self::parse_versioned(data, false)
+    }
+
+    /// Use the negotiated profile, never infer the header from the packet length:
+    /// an encoded access unit can make a legacy packet longer than 60 bytes.
+    pub fn parse_versioned(data: &[u8], legacy: bool) -> Result<(Self, &[u8]), MediaPacketError> {
+        let header_size = if legacy { LEGACY_DYNAMIC_HEADER_SIZE } else { DYNAMIC_HEADER_SIZE };
+        if data.len() < header_size {
             return Err(MediaPacketError::TooShort(data.len()));
         }
         let frame_index = u32::from_be_bytes(data[0..4].try_into().unwrap());
@@ -147,12 +155,18 @@ impl PicoDynamicHeader {
             f32::from_le_bytes(data[24..28].try_into().unwrap()),
             f32::from_le_bytes(data[28..32].try_into().unwrap()),
         ];
-        let gaze_x = f32::from_le_bytes(data[32..36].try_into().unwrap());
-        let gaze_y = f32::from_le_bytes(data[36..40].try_into().unwrap());
-        let timestamp_ns = i64::from_be_bytes(data[40..48].try_into().unwrap());
-        let stat_encode_start = u32::from_be_bytes(data[48..52].try_into().unwrap());
-        let stat_encode_finish = u32::from_be_bytes(data[52..56].try_into().unwrap());
-        let stat_present_cost = u32::from_be_bytes(data[56..60].try_into().unwrap());
+        let (gaze_x, gaze_y, tail) = if legacy {
+            (0.0, 0.0, 32)
+        } else {
+            (f32::from_le_bytes(data[32..36].try_into().unwrap()),
+             f32::from_le_bytes(data[36..40].try_into().unwrap()), 40)
+        };
+        let timestamp_ns = i64::from_be_bytes(data[tail..tail+8].try_into().unwrap());
+        let stat_encode_start = u32::from_be_bytes(data[tail+8..tail+12].try_into().unwrap());
+        let stat_encode_finish = u32::from_be_bytes(data[tail+12..tail+16].try_into().unwrap());
+        let stat_present_cost = if legacy { 0 } else {
+            u32::from_be_bytes(data[tail+16..tail+20].try_into().unwrap())
+        };
         Ok((
             Self {
                 frame_index,
@@ -167,7 +181,7 @@ impl PicoDynamicHeader {
                 stat_encode_finish,
                 stat_present_cost,
             },
-            &data[DYNAMIC_HEADER_SIZE..],
+            &data[header_size..],
         ))
     }
 }
@@ -359,6 +373,28 @@ mod tests {
         assert_eq!(&header.serialize(&au)[40..48], &42i64.to_be_bytes());
         assert_eq!(&header.serialize(&au)[48..52], &11u32.to_be_bytes());
         assert_eq!(&header.serialize(&au)[60..], &au);
+    }
+
+    #[test]
+    fn sdk_1067_legacy_dynamic_parse_preserves_long_access_units() {
+        let hdr = PicoDynamicHeader {
+            frame_index: 0x12345678,
+            pose: PoseHeader::identity(),
+            timestamp_ns: 0x102030405060708,
+            stat_encode_start: 11,
+            stat_encode_finish: 13,
+            ..Default::default()
+        };
+        let mut nal = vec![0, 0, 0, 1, 0x40, 1];
+        nal.extend_from_slice(&[0xAB; 128]);
+        let pkt = hdr.serialize_versioned(&nal, true);
+        let (parsed, payload) = PicoDynamicHeader::parse_versioned(&pkt, true).unwrap();
+        assert_eq!(parsed, hdr);
+        assert_eq!(payload, nal.as_slice());
+        for len in 0..LEGACY_DYNAMIC_HEADER_SIZE {
+            assert!(PicoDynamicHeader::parse_versioned(&pkt[..len], true).is_err());
+        }
+        assert!(PicoDynamicHeader::parse_versioned(&pkt[..LEGACY_DYNAMIC_HEADER_SIZE], true).unwrap().1.is_empty());
     }
 
     #[test]
