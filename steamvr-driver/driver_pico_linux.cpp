@@ -38,6 +38,7 @@
 #include "external_timeline_slot.h"
 #include "frame_read_tracker.h"
 #include "capture_completion.h"
+#include "vr_perf_options.h"
 #include "vr_perf_cache.h"
 #include "stereo_nv12_layout.h"
 #include "single_flight_worker.h"
@@ -2779,8 +2780,7 @@ private:
                    f == VK_FORMAT_A8B8G8R8_UNORM_PACK32;
         };
         const auto fused_layout = pico_nv12::MakeStereoLayout(eye_w, eye_h);
-        const char* fused_env = std::getenv("PICO_VR_FUSED_NV12");
-        bool want_fused = fused_env && std::strcmp(fused_env, "1") == 0 &&
+        bool want_fused = perf_options_.fused &&
             !fused_failed_ && fused_now >= fused_retry_after_ && can_aadt &&
             layer_count_supported &&
             (cur_enc_codec == 1 || cur_enc_codec == 2) && fused_layout &&
@@ -3519,6 +3519,10 @@ private:
         return true;
     }
     bool InitLocked() {
+        perf_options_=pico_nv12::PerfOptions::FromEnv();
+        if(auto* log=vr::VRDriverLog()) {
+            char msg[256];std::snprintf(msg,sizeof(msg),"[pico_linux] VR profile=%s requested fused=%d async=%d deferred=%d nonblock=%d external=%d fp16=%d adaptive=%d\\n",perf_options_.name,int(perf_options_.fused),int(perf_options_.async),int(perf_options_.deferred),int(perf_options_.nonblocking),int(perf_options_.external),int(perf_options_.half),int(perf_options_.adaptive));log->Log(msg);
+        }
         OpenShm();
 
         vk_lib_ = ::dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -3747,20 +3751,17 @@ private:
             }
         }
 
-        const char* half=std::getenv("PICO_VR_FP16_SAMPLING");
         VkPhysicalDeviceShaderFloat16Int8Features half_feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
         bool want_half=false;
         if(vk12_inst && timing_props.apiVersion>=VK_API_VERSION_1_2 && pfn_get_phys_feats2_ &&
-           half && std::strcmp(half,"1")==0) {
+           perf_options_.half) {
             VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
             f.pNext=&half_feat;pfn_get_phys_feats2_(phys_,&f);
             want_half=half_feat.shaderFloat16;
             half_feat.shaderInt8=VK_FALSE;
         }
-        const char* warp=std::getenv("PICO_VR_WARP_COORD");
-        const char* joint=std::getenv("PICO_VR_AUTOTUNE_VARIANTS");
-        autotune_variants_=joint && std::strcmp(joint,"1")==0;
-        fused_warp_requested_=warp && std::strcmp(warp,"1")==0;
+        autotune_variants_=perf_options_.joint;
+        fused_warp_requested_=perf_options_.warp;
         fused_warp_supported_=false;
         if(vk12_inst && timing_props.apiVersion>=VK_API_VERSION_1_1 && pfn_get_phys_props2_ &&
            (fused_warp_requested_ || autotune_variants_)) {
@@ -3827,23 +3828,14 @@ private:
         }
 
         // Optional profiling, no extra GPU submission or query WAIT flag.
-        const char* profile=std::getenv("PICO_VR_GPU_TIMING");
-        const char* adapt=std::getenv("PICO_VR_ADAPTIVE_SAMPLING");
-        adaptive_sampling_=adapt && std::strcmp(adapt,"1")==0;
-        const char* strict=std::getenv("PICO_VR_STRICT_READ_HOLD");
-        strict_read_hold_=strict && std::strcmp(strict,"1")==0;
-        const char* nonblock=std::getenv("PICO_VR_NONBLOCKING_ENCODE");
-        nonblocking_encode_=nonblock && std::strcmp(nonblock,"1")==0;
-        const char* early=std::getenv("PICO_VR_EARLY_TIMELINE_DISPATCH");
-        early_timeline_dispatch_=early && std::strcmp(early,"1")==0;
-        const char* defer=std::getenv("PICO_VR_DEFERRED_CAPTURE");
-        deferred_capture_=defer && std::strcmp(defer,"1")==0;
-        if(deferred_capture_)early_timeline_dispatch_=true;
-        const char* tune=std::getenv("PICO_VR_AUTOTUNE");
-        autotune_tiles_=(tune && std::strcmp(tune,"1")==0)||autotune_variants_;
-        const char* cache=std::getenv("PICO_VR_PIPELINE_CACHE");
-        perf_cache_enabled_=!(cache && std::strcmp(cache,"0")==0);
-        if(((profile && std::strcmp(profile,"1")==0)||adaptive_sampling_||autotune_tiles_) && timestamp_bits_ &&
+        adaptive_sampling_=perf_options_.adaptive;
+        strict_read_hold_=perf_options_.strict;
+        nonblocking_encode_=perf_options_.nonblocking;
+        early_timeline_dispatch_=perf_options_.early;
+        deferred_capture_=perf_options_.deferred;
+        autotune_tiles_=perf_options_.tune;
+        perf_cache_enabled_=perf_options_.pipeline_cache;
+        if((perf_options_.timing||adaptive_sampling_||autotune_tiles_) && timestamp_bits_ &&
            pfn_create_query_pool_ && pfn_destroy_query_pool_ && pfn_reset_query_pool_cmd_ &&
            pfn_write_timestamp_ && pfn_get_query_results_) {
             VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
@@ -4127,8 +4119,7 @@ private:
         hash(kStreamAadtNv12WarpWideSpv,kStreamAadtNv12WarpWideSpvSize);
         hash(kStreamAadtNv12HalfWarpSpv,kStreamAadtNv12HalfWarpSpvSize);
         hash(kStreamAadtNv12HalfWarpWideSpv,kStreamAadtNv12HalfWarpWideSpvSize);
-        const char* disable=std::getenv("PICO_VR_TUNE_CACHE");
-        if(disable && std::strcmp(disable,"0")==0){tile_cache_.Load("",fingerprint);return;}
+        if(!perf_options_.tune_cache){tile_cache_.Load("",fingerprint);return;}
         char name[64];std::snprintf(name,sizeof(name),"/vr-tune-%016llx.bin",static_cast<unsigned long long>(fingerprint));
         tile_cache_.Load(GetDataDir()+name,fingerprint);
     }
@@ -4194,8 +4185,7 @@ private:
         axis_mem.allocationSize=axis_req.size;axis_mem.memoryTypeIndex=axis_type;
         if(pfn_alloc_mem_(device_,&axis_mem,nullptr,&fused_axis_mem_)!=VK_SUCCESS ||
            pfn_bind_buf_mem_(device_,fused_axis_buf_,fused_axis_mem_,0)!=VK_SUCCESS)return fail();
-        const char* aniso=std::getenv("PICO_VR_AXIS_SAMPLING");
-        fused_anisotropic_=aniso && std::strcmp(aniso,"1")==0;
+        fused_anisotropic_=perf_options_.axis;
         VkDescriptorSetLayoutBinding bindings[3]{};
         bindings[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kFusedNv12Layers, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         bindings[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -4219,8 +4209,7 @@ private:
         layout.pushConstantRangeCount=1; layout.pPushConstantRanges=&range;
         if (pfn_create_pipe_layout_(device_, &layout, nullptr, &fused_layout_) != VK_SUCCESS) return fail();
         VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        const char* wide=std::getenv("PICO_VR_WIDE_WORKGROUP");
-        const bool use_wide=wide && std::strcmp(wide,"1")==0;
+        const bool use_wide=perf_options_.wide;
         fused_primary_wide_=use_wide;
         fused_tile_w_=use_wide?64u:32u;fused_tile_h_=use_wide?8u:16u;
         sm.codeSize=use_wide?kStreamAadtNv12WideSpvSize:kStreamAadtNv12SpvSize;
@@ -4248,10 +4237,8 @@ private:
         pipe.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         pipe.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT; pipe.stage.module=shader; pipe.stage.pName="main";
         pipe.layout=fused_layout_;
-        const char* merge=std::getenv("PICO_VR_MERGE_TAPS");
-        fused_merge_taps_=merge && std::strcmp(merge,"1")==0;
-        const char* specialize=std::getenv("PICO_VR_SPECIALIZE_AADT");
-        const bool specialize_modes=specialize && std::strcmp(specialize,"1")==0;
+        fused_merge_taps_=perf_options_.merge;
+        const bool specialize_modes=perf_options_.specialize;
         struct Spec {uint32_t layers;int32_t mode;uint32_t merge;};
         const VkSpecializationMapEntry entries[3]{{0,offsetof(Spec,layers),4},{1,offsetof(Spec,mode),4},{2,offsetof(Spec,merge),4}};
         const auto make=[&](uint32_t layers,int32_t mode,VkPipeline* target) {
@@ -4304,8 +4291,7 @@ private:
                 pfn_destroy_shader_(device_,module,nullptr);
             }
         }
-        const char* lut=std::getenv("PICO_VR_AADT_LUT");
-        if(lut && std::strcmp(lut,"1")==0) {
+        if(perf_options_.lut) {
             VkShaderModuleCreateInfo lm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
             lm.codeSize=kStreamAadtNv12LutSpvSize;lm.pCode=kStreamAadtNv12LutSpv;
             VkShaderModule ls=VK_NULL_HANDLE;
@@ -4821,7 +4807,7 @@ private:
                 if(sent) ++sent_pairs_; else ++socket_skips_;
             };
             bool ok=false;
-            if(const char* copy=std::getenv("PICO_VR_COPY_BITSTREAM");copy && std::strcmp(copy,"1")==0) {
+            if(perf_options_.copy) {
                 ok=nvenc_.EncodeStereo(need_idr,nal_buf_l_,nal_buf_r_,idr_l,idr_r,encode_slot);
                 if(ok)send_pair({nal_buf_l_.data(),nal_buf_l_.size(),idr_l},
                                 {nal_buf_r_.data(),nal_buf_r_.size(),idr_r});
@@ -4864,8 +4850,7 @@ private:
     }
 
     bool TryEnableAsyncNvencLocked(uint64_t bytes) {
-        const char* env=std::getenv("PICO_VR_ASYNC_NVENC");
-        if(!env || std::strcmp(env,"1")!=0 || !bytes || bytes>64ULL*1024u*1024u) return false;
+        if(!perf_options_.async || !bytes || bytes>64ULL*1024u*1024u) return false;
         VkBuffer buf=VK_NULL_HANDLE;
         VkDeviceMemory mem=VK_NULL_HANDLE;
         int fd=-1;
@@ -5010,8 +4995,7 @@ private:
     }
 
     void TryEnableEncodeTimelineLocked(unsigned count) {
-        const char* env=std::getenv("PICO_VR_EXTERNAL_TIMELINE");
-        if(!env||std::strcmp(env,"1")!=0||!has_timeline_sem_||!pfn_get_sem_fd_)return;
+        if(!perf_options_.external||!has_timeline_sem_||!pfn_get_sem_fd_)return;
         auto props=reinterpret_cast<PFN_vkGetPhysicalDeviceExternalSemaphoreProperties>(pfn_get_inst_(instance_,"vkGetPhysicalDeviceExternalSemaphoreProperties"));
         if(!props)return;
         VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};type.semaphoreType=VK_SEMAPHORE_TYPE_TIMELINE;
@@ -5237,6 +5221,7 @@ private:
     std::mutex enc_mu_;
     std::mutex present_mu_;
     bool ready_ = false;
+    pico_nv12::PerfOptions perf_options_{};
     bool has_graphics_queue_ = false;
     bool has_compute_queue_ = false;
     bool fence_in_flight_ = false;
