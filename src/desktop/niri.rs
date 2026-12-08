@@ -191,7 +191,11 @@ impl Layout {
 
     pub(super) fn displays(&self) -> Vec<DisplayInfo> {
         let primary_override = super::display::primary_display();
-        self.displays_with_primary(primary_override.as_deref())
+        let mut displays = self.displays_with_primary(primary_override.as_deref());
+        static IDS: std::sync::OnceLock<std::sync::Mutex<HashMap<String,u32>>> = std::sync::OnceLock::new();
+        let mut ids = IDS.get_or_init(|| std::sync::Mutex::new(HashMap::new())).lock().unwrap();
+        assign_stable_output_ids(&mut displays, &mut ids);
+        displays
     }
 
     pub(super) fn displays_with_primary(&self, primary_override: Option<&str>) -> Vec<DisplayInfo> {
@@ -585,4 +589,29 @@ mod tests {
     fn set_output_resolution_rejects_too_small_dimensions() {
         assert!(set_output_resolution("Virtual-1", 100, 100, 60).is_err());
     }
+}
+
+// Preserve a connector's numeric ID for the process lifetime; the 1000+ range is reserved for managed virtual displays.
+fn assign_stable_output_ids(displays: &mut [DisplayInfo], ids: &mut HashMap<String,u32>) {
+    let mut next = ids.values().copied().max().unwrap_or(0) + 1;
+    for d in displays {
+        let id = *ids.entry(d.display_name.clone()).or_insert_with(|| { let id = next; next += 1; id });
+        // Normal connector counts are far below 1000. Keep the numeric namespace disjoint even for unusual long-lived sessions.
+        d.display_id = if id < 1000 { id.to_string() } else { (1_000_000u64 + u64::from(id)).to_string() };
+    }
+}
+#[cfg(test)]
+#[test]
+fn hotplug_keeps_numeric_output_identity() {
+    let d = |name: &str| DisplayInfo { display_name: name.into(), ..Default::default() };
+    let mut ids = HashMap::new();
+    let mut first = vec![d("DP-1"),d("eDP-1")];
+    assign_stable_output_ids(&mut first,&mut ids);
+    let mut later = vec![d("eDP-1"),d("Virtual-1")];
+    assign_stable_output_ids(&mut later,&mut ids);
+    assert_eq!(later[0].display_id,first[1].display_id);
+    assert_ne!(later[1].display_id,first[0].display_id);
+    let mut again = vec![d("DP-1")];
+    assign_stable_output_ids(&mut again,&mut ids);
+    assert_eq!(again[0].display_id,first[0].display_id);
 }

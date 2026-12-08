@@ -252,6 +252,7 @@ pub struct RuntimeState {
     pub peer_performance_panel: Option<bool>,
     pub logs: VecDeque<String>,
     pub motion_tracker_connections: std::collections::BTreeMap<u64, bool>,
+    pub motion_tracker_request: Option<crate::proto::ps_rpc::RequestMotionTrackerCompleteEvent>,
     pub motion_tracker_locations: std::collections::BTreeMap<u32, (std::time::Instant, crate::proto::ps_rpc::MotionTrackerSpaceLocation)>,
     pub host_stream_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::UpdateStreamingStatisticsEvent)>,
     pub stream_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::UpdateStreamingStatisticsEvent)>,
@@ -276,6 +277,7 @@ impl Default for RuntimeState {
             peer_performance_panel: None,
             logs: VecDeque::new(),
             motion_tracker_connections: Default::default(),
+            motion_tracker_request: None,
             motion_tracker_locations: Default::default(),
             host_stream_telemetry: None,
             stream_telemetry: None,
@@ -290,6 +292,7 @@ impl RuntimeState {
         self.display_resize_result = None;
         self.peer_performance_panel = None;
         self.motion_tracker_connections.clear();
+        self.motion_tracker_request = None;
         self.motion_tracker_locations.clear();
         self.host_stream_telemetry = None;
         self.stream_telemetry = None;
@@ -584,6 +587,45 @@ pub async fn start_server_runtime(
     let (haptic_tx, _) = broadcast::channel::<ControllerVibrationEvent>(64);
     let (tracking_cmd_tx, _) = broadcast::channel::<TrackingControlCmd>(64);
     let (pch_input_tx, _) = broadcast::channel::<InputDeviceEvent>(512);
+
+    // Use only successful native niri enumeration, never a synthetic fallback monitor.
+    // Debounce two identical snapshots and reject results racing an explicit display edit.
+    if crate::desktop::backend::primary().name() == "niri" {
+        let st = Arc::clone(&status);
+        let manager = vdisp_mgr.clone();
+        let commands = tracking_cmd_tx.clone();
+        let mut stop = stop_rx.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut candidate: Option<Vec<DisplayInfo>> = None;
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    _ = tick.tick() => {
+                        let revision = st.read().map(|g| g.displays_revision).unwrap_or_default();
+                        let detected = tokio::task::spawn_blocking(|| crate::desktop::backend::primary().detect_displays()).await.ok().flatten();
+                        let Some(mut detected) = detected else { candidate = None; continue; };
+                        // A transient empty scan must not tear down all active streams.
+                        if detected.is_empty() { candidate = None; continue; }
+                        let managed_names = manager.managed_output_names();
+                        let observed: std::collections::HashSet<_> = detected.iter().map(|d| d.display_name.clone()).collect();
+                        detected = manager.merge_detected_displays(detected).await;
+                        for d in &mut detected {
+                            if managed_names.contains(&d.display_name) && !observed.contains(&d.display_name) { d.connected = false; }
+                        }
+                        if candidate.as_ref() != Some(&detected) { candidate = Some(detected); continue; }
+                        if let Ok(mut g) = st.write() {
+                            if g.displays_revision != revision || g.portal_dialog_active || g.displays == detected { continue; }
+                            g.displays = detected.clone();
+                            g.displays_revision = g.displays_revision.wrapping_add(1);
+                            let _ = commands.send(TrackingControlCmd::RefreshDisplayList(detected));
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     if let Some(ipc_path) = vr_ipc_socket {
         vr_hub.spawn_ipc_server(ipc_path, stop_rx.clone());

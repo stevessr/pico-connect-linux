@@ -4376,6 +4376,14 @@ impl PeerSession {
                     self.record_telemetry(|st| st.link_telemetry = Some((Instant::now(), ev)));
                 }
             }
+            event_types::REQUEST_MOTION_TRACKER_COMPLETE => {
+                if let Ok(ev) = crate::proto::ps_rpc::RequestMotionTrackerCompleteEvent::decode(em.contents.as_slice()) {
+                    // SDK completion is distinct from connected state. Never infer that every granted ID is online.
+                    if ev.tracker_ids.len() <= 64 {
+                        self.record_telemetry(|st| st.motion_tracker_request = Some(ev));
+                    }
+                }
+            }
             event_types::LOCATE_MOTION_TRACKER_DATA => {
                 if let Ok(ev) = crate::proto::ps_rpc::LocateMotionTrackerData::decode(em.contents.as_slice()) {
                     self.record_telemetry(|st| st.record_tracker_locations(&ev));
@@ -4472,6 +4480,14 @@ impl PeerSession {
         let raw_etype = String::from_utf8_lossy(&em.event_type);
         let etype = raw_etype.rsplit('.').next().unwrap_or(raw_etype.as_ref());
         match etype {
+            event_types::REQUEST_MOTION_TRACKER_COMPLETE => {
+                if let Ok(ev) = crate::proto::ps_rpc::RequestMotionTrackerCompleteEvent::decode(em.contents.as_slice()) {
+                    // SDK completion is distinct from connected state. Never infer that every granted ID is online.
+                    if ev.tracker_ids.len() <= 64 {
+                        self.record_telemetry(|st| st.motion_tracker_request = Some(ev));
+                    }
+                }
+            }
             event_types::LOCATE_MOTION_TRACKER_DATA => {
                 if let Ok(ev) = crate::proto::ps_rpc::LocateMotionTrackerData::decode(em.contents.as_slice()) {
                     self.record_telemetry(|st| st.record_tracker_locations(&ev));
