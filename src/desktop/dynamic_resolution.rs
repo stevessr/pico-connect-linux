@@ -16,6 +16,11 @@ pub(crate) fn ladder(d:&DisplayInfo,baseline:Size)->Vec<Size> {
     if !d.connected || !valid(baseline) {return vec![];}
     let Some(r)=d.current_resolution.as_ref() else{return vec![];};
     if !r.width.is_finite() || !r.height.is_finite() || r.width<baseline.0 as f32 || r.height<baseline.1 as f32 {return vec![];}
+    // If the monitor rotated or changed aspect outside the session, do not
+    // reinterpret stale stream dimensions as an eligible resolution ladder.
+    let a=f64::from(r.width)*f64::from(baseline.1);
+    let b=f64::from(r.height)*f64::from(baseline.0);
+    if (a-b).abs()>b*0.01 {return vec![];}
     let mut modes=vec![baseline];
     for r in &d.resolution_list {
         if !r.width.is_finite() || !r.height.is_finite() || r.width.fract()!=0.0 || r.height.fract()!=0.0 {continue;}

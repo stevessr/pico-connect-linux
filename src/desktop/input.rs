@@ -1151,13 +1151,21 @@ impl VirtualInputDevice {
         self.long_press_min = Duration::from_millis(tuning.long_press_ms);
     }
 
+    // Keyboard ownership across physical mappings, XR Back and the HMD
+    // keyboard. Never release a key still owned by another input source.
+    fn keyboard_owned(&self, code:u16)->bool {
+        self.headset_keys.contains(&code)
+            || (self.back_button_down && self.back_button_key==Some(code))
+            || self.controller_held.iter().flatten().any(|v|*v==Some(code))
+    }
+
     pub fn set_back_button_key(&mut self, key: Option<u16>) {
         if self.back_button_down && self.back_button_key != key {
+            self.back_button_down = false;
             if let Some(old_code) = self.back_button_key {
-                self.emit(EV_KEY, old_code, 0);
+                if !self.keyboard_owned(old_code) {self.emit(EV_KEY, old_code, 0);}
                 self.sync();
             }
-            self.back_button_down = false;
         }
         self.back_button_key = key;
     }
@@ -1570,7 +1578,7 @@ impl VirtualInputDevice {
         self.ax_held = 0;
         let mapped = std::mem::replace(&mut self.controller_held, [[None;7];2]);
         let keys: std::collections::HashSet<u16> = mapped.into_iter().flatten().flatten().collect();
-        for code in keys { if !(272..=274).contains(&code) { self.emit(EV_KEY,code,0); } }
+        for code in keys { if !(272..=274).contains(&code) && !self.keyboard_owned(code) { self.emit(EV_KEY,code,0); } }
         if let Some(touch) = &mut self.touch {
             touch.report(3, None);
         }
@@ -1581,10 +1589,10 @@ impl VirtualInputDevice {
             self.emit(EV_KEY, code, 0);
         }
         if self.back_button_down {
-            if let Some(code) = self.back_button_key {
-                self.emit(EV_KEY, code, 0);
-            }
             self.back_button_down = false;
+            if let Some(code) = self.back_button_key {
+                if !self.keyboard_owned(code) {self.emit(EV_KEY, code, 0);}
+            }
         }
         self.sync();
     }
@@ -1592,7 +1600,7 @@ impl VirtualInputDevice {
     pub fn release_headset_keys(&mut self) {
         let keys = std::mem::take(&mut self.headset_keys);
         for code in keys {
-            self.emit(EV_KEY, code, 0);
+            if !self.keyboard_owned(code) {self.emit(EV_KEY, code, 0);}
         }
         self.sync();
     }
@@ -1607,6 +1615,7 @@ impl VirtualInputDevice {
         if ev.active == self.back_button_down {
             return;
         }
+        let was_owned=self.keyboard_owned(code);
         self.back_button_down = ev.active;
         debug!(
             source_type = ev.source_type,
@@ -1615,7 +1624,8 @@ impl VirtualInputDevice {
             evdev_keycode = code,
             "controller back button -> evdev key"
         );
-        self.emit(EV_KEY, code, if ev.active { 1 } else { 0 });
+        let owned=self.keyboard_owned(code);
+        if owned!=was_owned {self.emit(EV_KEY,code,i32::from(owned));}
         self.sync();
     }
 
@@ -1674,13 +1684,13 @@ impl VirtualInputDevice {
             let next=if down && code!=0 {Some(code)} else {None};
             let old=self.controller_held[side][slot];
             if old==next {continue;}
+            let next_was_owned=next.is_some_and(|code|self.keyboard_owned(code));
             self.controller_held[side][slot]=next;
             if let Some(old)=old {
-                if !self.controller_held.iter().flatten().any(|v| *v==Some(old)) {self.emit(EV_KEY,old,0);}
+                if !self.keyboard_owned(old) {self.emit(EV_KEY,old,0);}
             }
             if let Some(new)=next {
-                let owners=self.controller_held.iter().flatten().filter(|v| **v==Some(new)).count();
-                if owners==1 {
+                if !next_was_owned {
                     if (272..=274).contains(&new) {self.reaim_last_position();}
                     self.emit(EV_KEY,new,1);
                 }
@@ -2034,13 +2044,12 @@ impl VirtualInputDevice {
     }
 
     fn headset_key(&mut self, code: u16, down: bool) {
-        let value = if down {
-            if self.headset_keys.insert(code) { 1 } else { 2 }
-        } else {
-            self.headset_keys.remove(&code);
-            0
-        };
-        self.emit(EV_KEY, code, value);
+        let before=self.keyboard_owned(code);
+        let repeat=down && self.headset_keys.contains(&code);
+        if down {self.headset_keys.insert(code);} else {self.headset_keys.remove(&code);}
+        let after=self.keyboard_owned(code);
+        if before!=after {self.emit(EV_KEY,code,i32::from(after));}
+        else if repeat {self.emit(EV_KEY,code,2);}
         self.sync();
     }
 
@@ -4150,4 +4159,25 @@ fn joystick_custom_curve_deadzone_and_hand_enable_are_effective() {
     let (vx,vy)=scroller.pick_velocity(now);
     assert!((vx-JOYSTICK_MAX_RATE_TICKS_PER_SEC*0.5).abs()<1e-5);
     assert_eq!(vy,0.0);
+}
+
+#[cfg(test)]
+#[test]
+fn shared_keyboard_owner_survives_controller_back_and_headset_release() {
+    use std::io::Read;
+    use std::os::fd::{FromRawFd,IntoRawFd};
+    let (mut dev,_)=niri_test_device();
+    let (tx,mut rx)=std::os::unix::net::UnixStream::pair().unwrap();
+    dev.file=Some(unsafe{File::from_raw_fd(tx.into_raw_fd())});
+    let mut t=DesktopInputTuning::default();t.left_buttons[0]=1;dev.apply_input_tuning(&t);
+    dev.set_back_button_key(Some(1));
+    dev.headset_key(1,true);
+    dev.handle_controller_button(&ControllerButtonEvent{hand_side:SideType::KSideLeft as i32,state:1,active:true,..Default::default()},false);
+    dev.handle_xr_shell_input_button(&XrShellInputButtonEvent{timestamp_ms:1,source_type:4,button_id:XR_SHELL_BUTTON_BACK,active:true});
+    dev.release_headset_keys();assert!(dev.keyboard_owned(1));
+    dev.handle_controller_button(&ControllerButtonEvent{hand_side:SideType::KSideLeft as i32,active:false,..Default::default()},false);
+    assert!(dev.keyboard_owned(1));dev.set_back_button_key(None);assert!(!dev.keyboard_owned(1));
+    drop(dev.file.take());let mut buf=Vec::new();rx.read_to_end(&mut buf).unwrap();
+    let v:Vec<_>=decode_reports(&buf).filter(|(ty,c,_)|*ty==EV_KEY && *c==1).map(|(_,_,v)|v).collect();
+    assert_eq!(v,vec![1,0]);
 }
