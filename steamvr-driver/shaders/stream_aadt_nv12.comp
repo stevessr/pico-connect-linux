@@ -1,7 +1,13 @@
 #version 450
 // Fused AADT sampling and BT.709 full-range NV12, two independent stereo regions.
 // One invocation owns 4x2 luma pixels and two UV pairs: no atomics or byte-store races.
-layout(local_size_x=8, local_size_y=8, local_size_z=1) in;
+#ifndef WG_X
+#define WG_X 8
+#endif
+#ifndef WG_Y
+#define WG_Y 8
+#endif
+layout(local_size_x=WG_X, local_size_y=WG_Y, local_size_z=1) in;
 layout(set=0,binding=0) uniform sampler2D u_eye_tex[4];
 layout(std430,set=0,binding=1) writeonly buffer Nv12Output { uint words[]; } output_nv12;
 layout(push_constant) uniform Params {
@@ -15,12 +21,13 @@ layout(push_constant) uniform Params {
     uint pitch;
     uint base_words;
     uint layer_count;
+    uint sample_quality; // 0=full; 1=cap strong minification at 9 taps; 2=cap at 4
 } pc;
 
 // Single-layer pipelines specialize away overlay sampling and blend branches.
 layout(constant_id=0) const uint kLayerLimit=4u;
-shared float group_x[32];
-shared float group_y[16];
+shared float group_x[WG_X*4];
+shared float group_y[WG_Y*2];
 
 float et_aadt(float u, float g, int large_size) {
     float near_b = g - 0.1875;
@@ -117,13 +124,14 @@ vec3 linear_to_srgb(vec3 c) {
 }
 vec4 sample_linear(sampler2D tex, int decode, vec2 sample_uv, vec2 dx, vec2 dy) {
     vec2 tex_sz = vec2(textureSize(tex, 0));
-    float max_span = max(length(dx * tex_sz), length(dy * tex_sz));
+    // Axis-aligned separable warp: one nonzero component per derivative.
+    float max_span = max(abs(dx.x)*tex_sz.x, abs(dy.y)*tex_sz.y);
 
     vec4 acc = vec4(0.0);
     if (max_span <= 1.25) {
         // Near 1:1 native sampling in fovea center: single hardware bilinear tap preserves maximum sharpness
         acc = fetch_linear(tex, decode, sample_uv);
-    } else if (max_span <= 2.75) {
+    } else if (max_span <= 2.75 || pc.sample_quality >= 2u) {
         // Moderate minification (1.25x..2.75x): 2x2 stratified supersampling (+/-0.25 px)
         const float o[2] = float[2](-0.25, 0.25);
         for (int j = 0; j < 2; ++j) {
@@ -132,6 +140,11 @@ vec4 sample_linear(sampler2D tex, int decode, vec2 sample_uv, vec2 dx, vec2 dy) 
             }
         }
         acc *= 0.25;
+    } else if(pc.sample_quality==1u) {
+        // Intermediate peripheral filter: 3x3 box, same symmetric footprint.
+        for(int j=-1;j<=1;++j)for(int i=-1;i<=1;++i)
+            acc+=fetch_linear(tex,decode,clamp(sample_uv+dx*(float(i)/3.0)+dy*(float(j)/3.0),vec2(0.0),vec2(1.0)));
+        acc*=1.0/9.0;
     } else {
         // Strong minification in outer periphery/floor (2.75x..16x): 4x4 stratified box filter
         const float o[4] = float[4](-0.375, -0.125, 0.125, 0.375);
@@ -178,35 +191,37 @@ uint pack4(vec4 x) {
 void main() {
     uvec2 origin = gl_GlobalInvocationID.xy * uvec2(4,2);
     uint lane=gl_LocalInvocationIndex;
-    uvec2 group_origin=gl_WorkGroupID.xy*uvec2(32,16);
-    // Compute each normalized axis coordinate once per 32x16 output block.
+    uvec2 group_origin=gl_WorkGroupID.xy*uvec2(WG_X*4,WG_Y*2);
+    // Compute each normalized axis coordinate once per workgroup output block.
     // All lanes must reach the barrier, including partial edge workgroups.
-    if(lane<32u) group_x[lane]=map_axis(
+    if(lane<uint(WG_X*4)) group_x[lane]=map_axis(
         (float(min(group_origin.x+lane,pc.width-1u))+0.5)/float(pc.width),pc.gaze.x);
-    if(lane<16u) group_y[lane]=map_axis(
+    if(lane<uint(WG_Y*2)) group_y[lane]=map_axis(
         (float(min(group_origin.y+lane,pc.height-1u))+0.5)/float(pc.height),pc.gaze.y);
     barrier();
     if (origin.x >= pc.width || origin.y >= pc.height) return;
-    vec3 yuv[8];
-    float sx[4], sy[2];
-    for(uint k=0u;k<4u;++k) sx[k]=group_x[gl_LocalInvocationID.x*4u+k];
-    for(uint k=0u;k<2u;++k) sy[k]=group_y[gl_LocalInvocationID.y*2u+k];
-    // Preserve the legacy quad footprint and replicate the rightmost padding pixels.
-    vec2 dy=vec2(0.0,sy[1]-sy[0]);
-    for (uint pair=0u;pair<2u;++pair) {
-        uint k=pair*2u;
-        vec2 dx=vec2(sx[k+1u]-sx[k],0.0);
-        yuv[k]=rgb_to_yuv(composite_rgb(vec2(sx[k],sy[0]),dx,dy));
-        yuv[k+1u]=rgb_to_yuv(composite_rgb(vec2(sx[k+1u],sy[0]),dx,dy));
-        yuv[k+4u]=rgb_to_yuv(composite_rgb(vec2(sx[k],sy[1]),dx,dy));
-        yuv[k+5u]=rgb_to_yuv(composite_rgb(vec2(sx[k+1u],sy[1]),dx,dy));
-    }
     uint row_words=pc.pitch/4u;
     uint luma=pc.base_words+origin.y*row_words+origin.x/4u;
-    output_nv12.words[luma]=pack4(vec4(yuv[0].x,yuv[1].x,yuv[2].x,yuv[3].x));
-    output_nv12.words[luma+row_words]=pack4(vec4(yuv[4].x,yuv[5].x,yuv[6].x,yuv[7].x));
-    vec2 uv0=(yuv[0].yz+yuv[1].yz+yuv[4].yz+yuv[5].yz)*0.25;
-    vec2 uv1=(yuv[2].yz+yuv[3].yz+yuv[6].yz+yuv[7].yz)*0.25;
     uint chroma=pc.base_words+pc.height*row_words+(origin.y/2u)*row_words+origin.x/4u;
-    output_nv12.words[chroma]=pack4(vec4(uv0,uv1));
+    uint top=0u,bottom=0u,uv_word=0u;
+    float y0=group_y[gl_LocalInvocationID.y*2u], y1=group_y[gl_LocalInvocationID.y*2u+1u];
+    vec2 dy=vec2(0.0,y1-y0);
+    // Keep one 2x2 quad live at a time, rather than eight RGB/YUV triples.
+    for(uint pair=0u;pair<2u;++pair) {
+        uint k=gl_LocalInvocationID.x*4u+pair*2u;
+        float x0=group_x[k],x1=group_x[k+1u];
+        vec2 dx=vec2(x1-x0,0.0);
+        vec3 a=rgb_to_yuv(composite_rgb(vec2(x0,y0),dx,dy));
+        vec3 b=rgb_to_yuv(composite_rgb(vec2(x1,y0),dx,dy));
+        vec3 c=rgb_to_yuv(composite_rgb(vec2(x0,y1),dx,dy));
+        vec3 e=rgb_to_yuv(composite_rgb(vec2(x1,y1),dx,dy));
+        vec2 uv=(a.yz+b.yz+c.yz+e.yz)*0.25;
+        uint shift=pair*16u;
+        top|=(byte_value(a.x)|(byte_value(b.x)<<8u))<<shift;
+        bottom|=(byte_value(c.x)|(byte_value(e.x)<<8u))<<shift;
+        uv_word|=(byte_value(uv.x)|(byte_value(uv.y)<<8u))<<shift;
+    }
+    output_nv12.words[luma]=top;
+    output_nv12.words[luma+row_words]=bottom;
+    output_nv12.words[chroma]=uv_word;
 }

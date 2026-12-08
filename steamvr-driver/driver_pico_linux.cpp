@@ -24,6 +24,8 @@
 #include "swap_index.h"
 #include "stream_aadt_spv.h"
 #include <stream_aadt_nv12_generated.h>
+#include <stream_aadt_nv12_wide_generated.h>
+#include "sampling_quality.h"
 #include "stereo_nv12_layout.h"
 #include "single_flight_worker.h"
 #include "encoded_socket_write.h"
@@ -254,11 +256,11 @@ struct StreamNv12Push {
     int32_t decode_srgb[kFusedNv12Layers];
     float gaze[2];
     int32_t large_size, aadt_mode;
-    uint32_t width, height, pitch, base_words, layer_count;
+    uint32_t width, height, pitch, base_words, layer_count, sample_quality;
 };
-static_assert(sizeof(StreamNv12Push) == 116, "StreamNv12Push ABI");
+static_assert(sizeof(StreamNv12Push) == 120, "StreamNv12Push ABI");
 static_assert(offsetof(StreamNv12Push, gaze)==80 && offsetof(StreamNv12Push, width)==96 &&
-              offsetof(StreamNv12Push, layer_count)==112, "StreamNv12Push offsets");
+              offsetof(StreamNv12Push, layer_count)==112 && offsetof(StreamNv12Push,sample_quality)==116, "StreamNv12Push offsets");
 
 
 // KeyStateBitmask from ps_common.pdb
@@ -2518,13 +2520,13 @@ private:
                         gpu_samples_=gpu_us_sum_=0;
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
+                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
                             stat_enc, stat_skip_age, stat_skip_tl, stat_tl_used,
                             static_cast<long long>(avg_tl), static_cast<long long>(avg_aadt),
                             static_cast<long long>(avg_nvenc), static_cast<long long>(async_wait_us_),
                             static_cast<unsigned long long>(gpu_avg),static_cast<unsigned long long>(gpu_samples),
                             static_cast<unsigned long long>(socket_samples?socket_sum/socket_samples:0),static_cast<unsigned long long>(socket_samples),
-                            sent,late,skips,failures,fused_desc_writes_,stat_hist_hit, stat_enc, stat_comp,
+                            sent,late,skips,failures,fused_desc_writes_,sampling_quality_.Level(),fused_tile_w_,fused_tile_h_,stat_hist_hit, stat_enc, stat_comp,
                             stat_enc?stat_layers_min:0u,stat_layers_max,
                             StreamLiveGazeEnabled() ? "live" : "locked",
                             stream_gaze_hold_l_[0], stream_gaze_hold_l_[1],
@@ -2709,6 +2711,10 @@ private:
             (can_aadt && (cur_enc_codec >= 1 && cur_enc_codec <= 3) &&
             EnsureNvencExportLocked(eye_w, eye_h, cur_enc_fps, cur_enc_codec, cur_enc_bitrate_kbps));
         const bool use_async = use_fused && nvenc_second_buf_ != VK_NULL_HANDLE;
+        const bool adapt_frame=adaptive_sampling_ && timestamp_pool_ && use_fused && resolved_cnt==1;
+        const std::array<uint32_t,5> quality_key{eye_w,eye_h,cur_enc_fps,aadt_mode,resolved_cnt};
+        if(!adapt_frame || quality_key!=quality_key_) { sampling_quality_.Reset();quality_key_=quality_key; }
+        const unsigned sample_quality=adapt_frame?sampling_quality_.Level():0u;
         if (!use_async) { DrainAsyncNvencLocked(); async_wait_us_=0; }
         const unsigned encode_slot = use_async ? next_nvenc_slot_ : 0u;
         const VkBuffer fused_buffer = encode_slot ? nvenc_second_buf_ : nvenc_export_buf_;
@@ -2960,12 +2966,14 @@ private:
                 pc.large_size=aadt_large?1:0;
                 pc.aadt_mode=static_cast<int32_t>(aadt_mode);
                 pc.layer_count=resolved_cnt;
+                pc.sample_quality=sample_quality;
                 pc.width = eye_w; pc.height = eye_h; pc.pitch = fused_pitch;
                 pc.base_words = eye * fused_layout.eye_words;
                 pfn_cmd_bind_desc_(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, fused_layout_,
                     0, 1, &fused_sets_[encode_slot][eye], 0, nullptr);
                 pfn_cmd_push_const_(cmd_buf_, fused_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-                pfn_cmd_dispatch_(cmd_buf_, (eye_w+31u)/32u, (eye_h+15u)/16u, 1);
+                pfn_cmd_dispatch_(cmd_buf_, (eye_w+fused_tile_w_-1u)/fused_tile_w_,
+                    (eye_h+fused_tile_h_-1u)/fused_tile_h_, 1);
             }
             VkBufferMemoryBarrier release{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
             release.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -3210,6 +3218,7 @@ private:
                 if(gpu_us>=0 && gpu_us<1e7) {
                     ++gpu_samples_;
                     gpu_us_sum_+=static_cast<uint64_t>(gpu_us+0.5);
+                    if(adapt_frame) sampling_quality_.Observe(gpu_us,GetVsyncInterval().count()/1000.0);
                 }
             }
         }
@@ -3571,7 +3580,9 @@ private:
 
         // Optional profiling, no extra GPU submission or query WAIT flag.
         const char* profile=std::getenv("PICO_VR_GPU_TIMING");
-        if(profile && std::strcmp(profile,"1")==0 && timestamp_bits_ &&
+        const char* adapt=std::getenv("PICO_VR_ADAPTIVE_SAMPLING");
+        adaptive_sampling_=adapt && std::strcmp(adapt,"1")==0;
+        if(((profile && std::strcmp(profile,"1")==0)||adaptive_sampling_) && timestamp_bits_ &&
            pfn_create_query_pool_ && pfn_destroy_query_pool_ && pfn_reset_query_pool_cmd_ &&
            pfn_write_timestamp_ && pfn_get_query_results_) {
             VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
@@ -3829,7 +3840,11 @@ private:
         layout.pushConstantRangeCount=1; layout.pPushConstantRanges=&range;
         if (pfn_create_pipe_layout_(device_, &layout, nullptr, &fused_layout_) != VK_SUCCESS) return fail();
         VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        sm.codeSize=kStreamAadtNv12SpvSize; sm.pCode=kStreamAadtNv12Spv;
+        const char* wide=std::getenv("PICO_VR_WIDE_WORKGROUP");
+        const bool use_wide=wide && std::strcmp(wide,"1")==0;
+        fused_tile_w_=use_wide?64u:32u;fused_tile_h_=use_wide?8u:16u;
+        sm.codeSize=use_wide?kStreamAadtNv12WideSpvSize:kStreamAadtNv12SpvSize;
+        sm.pCode=use_wide?kStreamAadtNv12WideSpv:kStreamAadtNv12Spv;
         VkShaderModule shader=VK_NULL_HANDLE;
         if (pfn_create_shader_(device_, &sm, nullptr, &shader) != VK_SUCCESS) return fail();
         VkComputePipelineCreateInfo pipe{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
@@ -4778,6 +4793,10 @@ private:
     VkPipelineLayout fused_layout_ = VK_NULL_HANDLE;
     VkPipeline fused_pipe_ = VK_NULL_HANDLE;
     VkPipeline fused_single_pipe_ = VK_NULL_HANDLE;
+    uint32_t fused_tile_w_=32,fused_tile_h_=16;
+    bool adaptive_sampling_=false;
+    pico_nv12::SamplingQuality sampling_quality_;
+    std::array<uint32_t,5> quality_key_{};
     uint32_t nvenc_export_pitch_ = 0;
     bool nvenc_disabled_ = false;
     VkBuffer nvenc_export_buf_ = VK_NULL_HANDLE;
