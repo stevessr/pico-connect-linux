@@ -3949,3 +3949,47 @@ fn unknown_input_device_is_not_a_reset() {
     assert!(!is_input_reset(&ev));
     assert!(is_input_reset(&InputDeviceEvent::default()));
 }
+
+#[cfg(test)]
+#[test]
+fn native_touch_hover_does_not_cancel_contact() {
+    use crate::proto::ps_rpc::pico_connect::{MultiMotionPointer, TouchEvent};
+    use std::os::fd::{FromRawFd, IntoRawFd};
+    let (mut dev, _) = niri_test_device();
+    let (tx, _rx) = std::os::unix::net::UnixStream::pair().unwrap();
+    dev.touch = Some(Touchscreen {
+        file: unsafe { File::from_raw_fd(tx.into_raw_fd()) },
+        down: false,
+        id: 0,
+        events: Vec::new(),
+    });
+    dev.touch_target = Some(("DP-1".into(), "Normal".into()));
+    dev.handle_multi_motion(&MultiMotionEvent {
+        display_id: "1".into(),
+        action_masked: 0,
+        pointer_count: 1,
+        pointers: vec![MultiMotionPointer {
+            tool_type: 1,
+            x_norm: 0.4,
+            y_norm: 0.5,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    assert!(dev.touch.as_ref().unwrap().down);
+    for (event_type, expected_down) in [
+        (TouchEventType::KTouchEventTypeHover as i32, true),
+        (TouchEventType::KTouchEventTypeUp as i32, false),
+    ] {
+        dev.handle_touch(&MultipleTouchEvent {
+            display_id: "1".into(),
+            events: vec![TouchEvent {
+                timestamp: 1,
+                event_type,
+                pos_x: 0.4,
+                pos_y: 0.5,
+            }],
+        });
+        assert_eq!(dev.touch.as_ref().unwrap().down, expected_down);
+    }
+}
