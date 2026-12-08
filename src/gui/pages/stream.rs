@@ -9,7 +9,7 @@ use pico_connect_linux::vr::session::VrFrameSource;
 
 use crate::actions::VrChange;
 use crate::state::Gui;
-use crate::ui::{group, item, item_block, muted, page, row_pad, seg, select, slider, switch, tag};
+use crate::ui::{group, item, item_block, muted, page, row_pad, seg, select, select_owned, slider, switch, tag};
 
 /// Per-eye render presets: (preset id, name, width, height).
 pub const VR_PRESETS: [(&str, &str, u32, u32); 10] = [
@@ -260,15 +260,13 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             item(
                 k,
                 s.t("刷新率", "Refresh rate"),
-                seg(
-                    k,
-                    &["72 Hz", "90 Hz", "120 Hz"],
-                    REFRESH.iter().position(|f| *f == c.vr_fps),
-                    |s, i| {
-                        s.cfg.vr_fps = REFRESH[i];
-                        s.apply_vr(VrChange::RefreshRate);
-                    },
-                ),
+                select_owned(s, k, layer, "vr-refresh",
+                    REFRESH.iter().map(|f| (f.to_string(), format!("{f} Hz"))).collect(),
+                    &c.vr_fps.to_string(), |s, id| {
+                        if let Ok(fps) = id.parse::<u32>() {
+                            if REFRESH.contains(&fps) { s.cfg.vr_fps = fps; s.apply_vr(VrChange::RefreshRate); }
+                        }
+                    }),
             ),
             item_block(k, s.t("码率", "Bitrate"), None, bitrate),
             item(
@@ -340,16 +338,16 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             ),
             item(
                 k,
-                s.t("帧率", "Frame rate"),
-                slider(
-                    k,
-                    "desk-fps",
-                    c.desktop_fps as f32,
-                    30.0..=120.0,
-                    1.0,
-                    format!("{} fps", c.desktop_fps),
-                    |s, v, _| s.cfg.desktop_fps = v as u32,
-                ),
+                s.t("刷新率上限", "Refresh rate limit"),
+                {
+                    let mut options = vec![("0".to_owned(), s.t("自动（跟随屏幕）", "Auto (follow display)").to_owned())];
+                    options.extend([30u32,45,60,72,90,120].into_iter().map(|f| (f.to_string(),format!("{f} Hz"))));
+                    let current = c.desktop_fps.to_string();
+                    if !options.iter().any(|(id,_)| id == &current) { options.push((current.clone(),format!("{} Hz",c.desktop_fps))); }
+                    select_owned(s,k,layer,"desk-fps",options,&current,|s,id| {
+                        if let Ok(fps)=id.parse::<u32>() { s.cfg.desktop_fps=if fps==0 {0} else {fps.clamp(30,120)}; }
+                    })
+                },
             ),
             item(
                 k,

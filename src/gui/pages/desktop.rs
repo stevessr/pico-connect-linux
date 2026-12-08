@@ -1,5 +1,5 @@
 use rune::{Drag, El, Phase, Tx, col, el, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Kit, NumberField, TextInput};
+use rune_kit::{Button, ButtonVariant, Kit, NumberField};
 use pico_connect_linux::desktop::input::DesktopInputTuning;
 
 use pico_connect_linux::desktop::pch_portal::PchEdge;
@@ -102,9 +102,30 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             primary_options.push((primary_current.clone(), format!("{} · {}", name, s.t("未检测到", "Not detected"))));
         }
     }
+    let mut count_options: Vec<(String,String)> = [1usize,2,3,4,5,6,8,10,12,16,24,31]
+        .into_iter().map(|n| (n.to_string(), n.to_string())).collect();
+    let count_current = c.max_virtual_displays.to_string();
+    if !count_options.iter().any(|(id,_)| id == &count_current) {
+        count_options.push((count_current.clone(), count_current.clone()));
+    }
+    let mut touch_options = vec![
+        ("adaptive".to_owned(), s.t("按屏幕自适应", "Adapt to target display").to_owned()),
+        ("primary".to_owned(), s.t("主显示器 / 环境变量", "Primary / environment").to_owned()),
+    ];
+    touch_options.extend(primary_options.iter().filter(|(id,_)| id.starts_with("output:")).cloned());
+    let touch_current = match c.touch_output.as_deref() {
+        Some(v) if v.eq_ignore_ascii_case("auto") => "adaptive".to_owned(),
+        Some(v) if !v.trim().is_empty() => format!("output:{v}"),
+        _ => "primary".to_owned(),
+    };
+    if !touch_options.iter().any(|(id,_)| id == &touch_current) {
+        touch_options.push((touch_current.clone(), format!("{} · {}", c.touch_output.as_deref().unwrap_or_default(), s.t("未检测到", "Not detected"))));
+    }
     let mut settings_rows = vec![
         item(k, s.t("虚拟显示器数量上限", "Maximum virtual displays"),
-            slider(k, "p4u-vdisp-max", c.max_virtual_displays as f32, 1.0..=31.0, 1.0, format!("{}", c.max_virtual_displays), |s, v, _| s.cfg.max_virtual_displays = v as usize)),
+            select_owned(s, k, layer, "p4u-vdisp-max", count_options, &count_current, |s, id| {
+                if let Ok(n) = id.parse::<usize>() { s.cfg.max_virtual_displays = n.clamp(1,31); }
+            })),
         row_pad(muted(k, s.t("这是服务端上限，头显应用与合成器实际支持的数量可能更低。", "Server-side limit; headset and compositor limits may be lower."))),
         item(k, s.t("主显示器", "Primary output"),
             select_owned(s, k, layer, "p4u-primary-output", primary_options, &primary_current, |s, id| {
@@ -113,10 +134,15 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             })),
         item(k, s.t("Niri 原生触摸", "Niri native touch"), seg(k, &[s.t("自动", "Auto"), s.t("鼠标", "Mouse"), s.t("触摸", "Touch")],
             Some(match c.touch_enabled { None => 0, Some(false) => 1, Some(true) => 2 }), |s, i| s.cfg.touch_enabled = match i { 1 => Some(false), 2 => Some(true), _ => None })),
-        item(k, s.t("原生触摸输出（空为主屏）", "Native touch output (empty = primary)"),
-            TextInput::new(&s.native_touch_output).on_edit(|s: &mut Gui| &mut s.native_touch_output)
-                .on_change(|s: &mut Gui, _| s.cfg.touch_output = { let value = s.native_touch_output.text.trim(); (!value.is_empty()).then(|| value.to_owned()) })
-                .width(Some(250.0)).build(k).key("p4u-touch-output")),
+        item(k, s.t("原生触摸输出", "Native touch output"),
+            select_owned(s, k, layer, "p4u-touch-output", touch_options, &touch_current, |s, id| {
+                s.cfg.touch_output = if id == "adaptive" { Some("auto".into()) }
+                    else { id.strip_prefix("output:").map(str::to_owned) };
+                // Selecting an output is an explicit opt-in, unless the user
+                // has explicitly disabled native touch.
+                if id != "primary" && s.cfg.touch_enabled.is_none() { s.cfg.touch_enabled = Some(true); }
+            })),
+        row_pad(muted(k, s.t("自适应：Niri 单屏使用原生触摸，多屏按目标屏幕使用指针；指定输出需与 Niri 的 touch map-to-output 一致。", "Adaptive: native touch on one Niri output, target-aware pointer on multiple outputs; fixed output must match Niri touch map-to-output."))),
     ];
     if pico_connect_linux::desktop::backend::primary().name() != "niri" { settings_rows.truncate(3); }
     else if s.modern_protocol() { settings_rows.push(item(k, s.t("实验性 Niri 反向键鼠共享", "Experimental Niri reverse input"), switch(k, c.experimental_niri_pch, |s| s.cfg.experimental_niri_pch = !s.cfg.experimental_niri_pch))); }
@@ -389,7 +415,7 @@ pub fn display_manager(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             ),
     ));
     {
-        let fps = s.cfg.desktop_fps.clamp(30, 120);
+        let fps = if s.cfg.desktop_fps == 0 { 60 } else { s.cfg.desktop_fps.clamp(30, 120) };
         disp_rows.push(row_pad(muted(k, format!("{} · {fps} Hz", s.t("快速创建虚拟显示器", "Quick-create virtual displays")))));
         disp_rows.push(row_pad(
             row().gap(8.0)

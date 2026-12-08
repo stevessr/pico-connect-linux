@@ -70,8 +70,16 @@ fn build_native_desktop() -> Result<(), Box<dyn std::error::Error>> {
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
     let cxx = std::env::var("CXX").unwrap_or_else(|_| "c++".into());
     let ar = std::env::var("AR").unwrap_or_else(|_| "ar".into());
-    if !Command::new(cc).args(["-std=gnu11", "-O2", "-fPIC", "-c", "src/desktop/native_pipewire.c", "-o"])
-        .arg(&c).args(cflags.split_whitespace()).status()?.success() { return Err("native PipeWire build failed".into()); }
+    // Probe enum availability rather than assuming a PipeWire version. Old
+    // SPA headers (including Ubuntu 24.04) omit these HDR transfer IDs.
+    let probe = out.join("spa_hdr_probe.c");
+    std::fs::write(&probe, "#include <spa/param/video/color.h>\nint a = SPA_VIDEO_TRANSFER_SMPTE2084;\nint b = SPA_VIDEO_TRANSFER_ARIB_STD_B67;\n")?;
+    let hdr = Command::new(&cc).args(cflags.split_whitespace()).arg("-fsyntax-only").arg(&probe).output()?.status.success();
+    let mut compile_c = Command::new(&cc);
+    compile_c.args(["-std=gnu11", "-O2", "-fPIC", "-c", "src/desktop/native_pipewire.c", "-o"])
+        .arg(&c).args(cflags.split_whitespace());
+    if hdr { compile_c.arg("-DPICO_SPA_HDR_TRANSFER=1"); }
+    if !compile_c.status()?.success() { return Err("native PipeWire build failed".into()); }
     if !Command::new(cxx).args(["-std=c++17", "-O2", "-fPIC", "-c", "src/desktop/native_nvenc.cpp", "-o"])
         .arg(&cpp).status()?.success() { return Err("native NVENC build failed".into()); }
     if !Command::new(ar).arg("crs").arg(&lib).arg(&c).arg(&cpp).status()?.success() { return Err("native archive failed".into()); }

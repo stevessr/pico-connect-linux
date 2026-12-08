@@ -223,9 +223,9 @@ pub struct ServerConfig {
     /// `Some(false)` keep the mouse pointer (the default), `Some(true)` (`--touch` /
     /// `--touch-output`) enables native touch on compositor-native backends like niri.
     pub touch_enabled: Option<bool>,
-    /// Target niri output name for native touch input (e.g. `eDP-1`, `DP-1`). When `None` and
-    /// touch is enabled, falls back to `PICO_TOUCH_OUTPUT` or the primary display. Setting a CLI
-    /// output implies native touch even when `touch_enabled` is `None`.
+    /// Target niri output name or "auto" for adaptive single-screen touch /
+    /// multi-screen pointer routing. None preserves environment/primary behavior.
+    /// Setting a CLI output implies touch even when touch_enabled is None.
     pub touch_output: Option<String>,
     /// Linux evdev keycode mapped from the controller/HMD Back button (`XRShellInputButtonEvent`
     /// with `button_id = 10001`) in desktop mode (`Some(1)` = `KEY_ESC` by default, `None` = disabled).

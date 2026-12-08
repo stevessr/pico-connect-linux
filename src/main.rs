@@ -236,7 +236,7 @@ struct Args {
     #[arg(long, conflicts_with = "touch")]
     no_touch: bool,
 
-    /// Target niri output name for native touch input (implies --touch, e.g. eDP-1, DP-1; defaults to primary display)
+    /// Target niri output for native touch (e.g. eDP-1, DP-1, or auto for adaptive routing; implies --touch)
     #[arg(long, value_name = "OUTPUT", conflicts_with = "no_touch")]
     touch_output: Option<String>,
 

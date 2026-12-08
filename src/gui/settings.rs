@@ -207,7 +207,7 @@ impl Settings {
         c.package_type = PackageType::try_from(self.package_type).unwrap_or(d.package_type);
         c.experimental_1067_dynamic_extension = self.experimental_1067_dynamic_extension;
         c.capture_source = self.capture_source;
-        c.desktop_fps = self.desktop_fps.clamp(30, 120);
+        c.desktop_fps = if self.desktop_fps == 0 { 0 } else { self.desktop_fps.clamp(30, 120) };
         c.desktop_bitrate_kbps = self.desktop_bitrate_kbps.clamp(5_000, 100_000);
         c.vr_width = self.vr_width.clamp(320, 8192) & !1;
         c.vr_height = self.vr_height.clamp(320, 8192) & !1;

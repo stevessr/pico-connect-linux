@@ -179,10 +179,16 @@ static int damage(struct spa_buffer *b) {
 uint32_t pico_pw_input_color(void *ptr) {
     struct capture *c = ptr;
     uint32_t range = c->fmt.color_range == SPA_VIDEO_COLOR_RANGE_16_235 ? 4 : 0;
+#ifdef PICO_SPA_HDR_TRANSFER
     if (c->fmt.transfer_function != SPA_VIDEO_TRANSFER_SMPTE2084 &&
         c->fmt.transfer_function != SPA_VIDEO_TRANSFER_ARIB_STD_B67) return range;
     if (c->fmt.color_primaries != SPA_VIDEO_COLOR_PRIMARIES_BT2020) return range | 3;
     return range | (c->fmt.transfer_function == SPA_VIDEO_TRANSFER_SMPTE2084 ? 1 : 2);
+#else
+    /* Old headers do not describe HDR transfer IDs. Manual input override
+     * remains available; do not guess from primaries alone. */
+    return range;
+#endif
 }
 void pico_pw_release(void *ptr) {
     struct capture *c = ptr;

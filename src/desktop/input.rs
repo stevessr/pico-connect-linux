@@ -893,8 +893,8 @@ pub struct TouchConfig {
     /// `Some(true)` forces native touch on (and warns if the backend is not compositor-native);
     /// `Some(false)` disables native touch even when `PICO_TOUCH_OUTPUT` is set.
     pub enabled: Option<bool>,
-    /// Optional target output name (e.g. `eDP-1`, `DP-1`). When `None` and touch is enabled,
-    /// falls back to `PICO_TOUCH_OUTPUT` or the primary display.
+    /// Optional target output name (e.g. `eDP-1`, `DP-1`), or `auto` for
+    /// adaptive routing. None preserves the environment/primary behavior.
     pub output: Option<String>,
 }
 
@@ -919,6 +919,12 @@ impl TouchConfig {
         self.enabled.unwrap_or_else(|| self.has_explicit_output(None))
     }
 
+    fn adaptive(&self, env: Option<&str>) -> bool {
+        self.output.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            .or_else(|| env.map(str::trim).filter(|s| !s.is_empty()))
+            .is_some_and(|s| s.eq_ignore_ascii_case("auto"))
+    }
+
     fn resolve_output(
         &self,
         env_touch_output: Option<&str>,
@@ -926,6 +932,14 @@ impl TouchConfig {
     ) -> Option<String> {
         if !self.should_enable(true, env_touch_output) {
             return None;
+        }
+        if self.adaptive(env_touch_output) {
+            // Niri's output_for_touch() uses one configured output or the
+            // first output; it does not support a global touchscreen union.
+            // Native touch is safe only when there is exactly one output.
+            let mut names = displays.iter().map(|d| d.display_name.as_str()).filter(|n| !n.is_empty());
+            let first = names.next()?;
+            return names.all(|n| n == first).then(|| first.to_owned());
         }
         let explicit = self
             .output
@@ -1145,6 +1159,9 @@ impl VirtualInputDevice {
                             "{}",
                             crate::i18n::tr("native touch enabled for niri output", "已为 niri 输出启用原生触摸")
                         ),
+                        None if self.touch_config.adaptive(env_touch.as_deref()) => info!(
+                            "adaptive touch: multi-output Niri uses display-aware pointer input"
+                        ),
                         None if !displays.is_empty() => warn!(
                             configured = ?self.touch_config.output.as_deref().or(env_touch.as_deref()),
                             "{}",
@@ -1317,12 +1334,19 @@ impl VirtualInputDevice {
         let Some((output, transform)) = &self.touch_target else {
             return false;
         };
-        if self.outputs.get(id) != Some(output) {
-            return false;
-        }
         let Some(touch) = &mut self.touch else {
             return false;
         };
+        if self.outputs.get(id) != Some(output) {
+            // Never leak a contact to another screen or leave a touch down
+            // when the headset sends its release on a different display.
+            if touch.down && action != 0 {
+                if action == 1 || action == 3 { touch.report(3,None); }
+                return true;
+            }
+            if touch.down { touch.report(3,None); }
+            return false;
+        }
         touch.report(action, panel_position(transform, x, y));
         true
     }
@@ -3635,6 +3659,11 @@ fn touch_config_resolution_and_overrides() {
     );
 
     // Explicit --no-touch: disables touch even on niri and when PICO_TOUCH_OUTPUT is set.
+    let adaptive = TouchConfig { enabled: Some(true), output: Some("auto".into()) };
+    assert!(adaptive.adaptive(None));
+    assert_eq!(adaptive.resolve_output(None, &displays), None);
+    assert_eq!(adaptive.resolve_output(None, &displays[..1]), Some(displays[0].display_name.clone()));
+    assert_eq!(adaptive.resolve_output(None, &[]), None);
     let cli_off = TouchConfig {
         enabled: Some(false),
         output: None,
