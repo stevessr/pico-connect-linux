@@ -2599,9 +2599,17 @@ private:
         const bool same_image = (tl->image == tr->image);
         const bool resized = (eye_w != src_eye_w) || (eye_h != src_eye_h);
 
+        // Plain-copy mode can bypass the intermediate render target entirely.
+        // Only exact, full-size RGBA8 sRGB eyes with no overlays or crop qualify.
+        const bool direct_eye_copy = try_nvenc && aadt_mode == 2u &&
+            resolved_cnt == 1u && !same_image && !resized &&
+            tl->width == eye_w && tl->height == eye_h &&
+            tr->width == eye_w && tr->height == eye_h &&
+            tl->format == VK_FORMAT_R8G8B8A8_SRGB && tr->format == VK_FORMAT_R8G8B8A8_SRGB &&
+            is_identity_bounds(active->left_bounds) && is_identity_bounds(active->right_bounds);
         bool use_aadt = false;
         uint32_t aadt_layer_cnt = 0;
-        if (can_aadt && EnsureResolveImageLocked(res_w, res_h) && resolve_fb_ != VK_NULL_HANDLE) {
+        if (!direct_eye_copy && can_aadt && EnsureResolveImageLocked(res_w, res_h) && resolve_fb_ != VK_NULL_HANDLE) {
             for (uint32_t li = 0; li < resolved_cnt; ++li) {
                 VkImageView vl = GetOrCreateStreamEyeViewLocked(
                     resolved_layers[li].tl.image, resolved_layers[li].tl.format);
@@ -2623,10 +2631,11 @@ private:
             }
             use_aadt = (aadt_layer_cnt > 0);
         }
-        const bool use_nvenc = try_nvenc && use_aadt;
+        const bool use_nvenc = try_nvenc && (use_aadt || direct_eye_copy);
+        if (!use_nvenc && !shm_ptr_) return false;
 
         const bool need_blit =
-            !use_aadt &&
+            !use_aadt && !direct_eye_copy &&
             (same_image || resized ||
              !Is4BppFormat(tl->format) || !Is4BppFormat(tr->format) ||
              (IsBgraFormat(tl->format) != IsBgraFormat(tr->format)) ||
@@ -2647,11 +2656,12 @@ private:
                 char msg[384];
                 std::snprintf(
                     msg, sizeof(msg),
-                    "[pico_linux] Present first frame: tl=%ux%u(fmt=%d) tr=%ux%u render=%ux%u eye=%ux%u aadt=%d(large=%d) aadt_mode=%u nvenc=%d(codec=%u,%ukbps) blit=%d raw_gazeL=[%.3f,%.3f] raw_gazeR=[%.3f,%.3f]\n",
+                    "[pico_linux] Present first frame: tl=%ux%u(fmt=%d) tr=%ux%u render=%ux%u eye=%ux%u aadt=%d(large=%d) aadt_mode=%u nvenc=%d(codec=%u,%ukbps) blit=%d direct_copy=%d raw_gazeL=[%.3f,%.3f] raw_gazeR=[%.3f,%.3f]\n",
                     tl->width, tl->height, static_cast<int>(tl->format),
                     tr->width, tr->height, render_w, render_h, eye_w, eye_h,
                     use_aadt ? 1 : 0, aadt_large ? 1 : 0, aadt_mode,
                     use_nvenc ? 1 : 0, cur_enc_codec, cur_enc_bitrate_kbps, use_blit ? 1 : 0,
+                    direct_eye_copy ? 1 : 0,
                     cur_meta_l.gaze[0], cur_meta_l.gaze[1], cur_meta_r.gaze[0], cur_meta_r.gaze[1]);
                 log->Log(msg);
             }
@@ -2738,7 +2748,18 @@ private:
                          work_stage, 0, 0, nullptr, 0, nullptr, barrier_count, to_src);
 
         uint32_t out_shm_format = 1u; // RGBA8
-        if (use_aadt) {
+        if (direct_eye_copy) {
+            VkBufferImageCopy eye{};
+            eye.bufferRowLength = eye_w;
+            eye.bufferImageHeight = eye_h;
+            eye.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            eye.imageExtent = {eye_w, eye_h, 1};
+            pfn_cmd_copy_img_to_buf_(cmd_buf_, tl->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                     nvenc_export_buf_, 1, &eye);
+            eye.bufferOffset = static_cast<VkDeviceSize>(eye_w) * eye_h * 4u;
+            pfn_cmd_copy_img_to_buf_(cmd_buf_, tr->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                     nvenc_export_buf_, 1, &eye);
+        } else if (use_aadt) {
             auto needs_srgb_decode = [](VkFormat f) -> int32_t {
                 // UNORM 8-bit images hold sRGB bytes directly; convert to linear before SRGB RT
                 return (f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_B8G8R8A8_UNORM ||
@@ -2958,8 +2979,9 @@ private:
             if (fidx == 0) fidx = ++enc_frame_index_;
 
             bool idr_l = false, idr_r = false;
-            bool ok_l = nvenc_.EncodeEye(0, need_idr, nal_buf_l_, idr_l);
-            bool ok_r = ok_l && nvenc_.EncodeEye(1, need_idr, nal_buf_r_, idr_r);
+            const bool ok = nvenc_.EncodeStereo(need_idr, nal_buf_l_, nal_buf_r_, idr_l, idr_r);
+            // A dropped stereo pair invalidates the remote prediction chain.
+            if (!ok) enc_sock_reconnected_ = true;
             const int64_t enc_finish_ms = NowEpochMs();
             auto t_enc_end = std::chrono::steady_clock::now();
             const int64_t enc_us =
@@ -2967,7 +2989,7 @@ private:
             if (out_aadt_us) *out_aadt_us = vk_aadt_us;
             if (out_nvenc_us) *out_nvenc_us = enc_us;
 
-            if (ok_l && ok_r) {
+            if (ok) {
                 SendEncodedEyeLocked(0, fidx, cur_enc_codec, eye_w, eye_h, idr_l,
                                      job.pose_rot, job.pose_pos, used_gaze_l,
                                      job.pose_ts_ns, cap_ns, enc_start_ms, enc_finish_ms,
@@ -2989,7 +3011,7 @@ private:
                     log->Log(msg);
                 }
             }
-            return ok_l && ok_r;
+            return ok;
         }
 
         // Fallback SHM path (non-NVIDIA GPUs)
