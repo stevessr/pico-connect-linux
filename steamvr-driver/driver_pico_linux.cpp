@@ -771,8 +771,27 @@ inline void QuatXyzwToMat33(const float q[4], float m[3][3]) {
     m[2][2] = 1.0f - 2.0f * (xx + yy);
 }
 
+// OpenVR IPC resource manager _004 adds bDepthStencil and bMutable.
+ // Resolve the signature at compile time, never cast across interface ABIs.
+template<class IPC>
+static bool NewSharedColorImage(IPC* ipc, uint32_t format, uint32_t width,
+                                uint32_t height, uint32_t usage,
+                                vr::SharedTextureHandle_t* handle) {
+    if constexpr (requires {
+        ipc->NewSharedVulkanImage(format,width,height,true,false,false,false,false,
+                                  1u,1u,0u,usage,handle);
+    }) {
+        // Renderable color image: no mapping, depth/stencil, compute or mutable format.
+        return ipc->NewSharedVulkanImage(format,width,height,true,false,false,false,false,
+                                         1u,1u,0u,usage,handle);
+    } else {
+        return ipc->NewSharedVulkanImage(format,width,height,true,false,false,
+                                         1u,1u,0u,usage,handle);
+    }
+}
+
 // Lightweight Vulkan importer + stereo frame copier for SteamVR Linux Direct Mode
-// (`IVRDriverDirectModeComponent_009` + `IVRIPCResourceManagerClient_003`).
+// (IVRDriverDirectModeComponent_009 + SDK-selected IPC resource manager).
 class LinuxDirectModeVulkan {
 public:
     struct ImportedTex {
@@ -949,19 +968,10 @@ public:
 
         for (int i = 0; i < 3; ++i) {
             vr::SharedTextureHandle_t h = 0;
-            bool ok = ipc->NewSharedVulkanImage(
-                static_cast<uint32_t>(vk_fmt),
-                pDesc->nWidth,
-                pDesc->nHeight,
-                true,  // bRenderable
-                false, // bMappable
-                false, // bComputeAccess
-                1,     // unMipLevels
-                1,     // unArrayLayerCount
-                0,     // unAdditionalVkCreateFlags
+            bool ok = NewSharedColorImage(ipc, static_cast<uint32_t>(vk_fmt),
+                pDesc->nWidth, pDesc->nHeight,
                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                &h);
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &h);
             if (!ok || h == 0) {
                 logf("[pico_linux] CreateSwapTextureSet: NewSharedVulkanImage[%d] FAILED pid=%u %ux%u fmt=%u(vk=%d) h=0x%llx\n",
                      i, unPid, pDesc->nWidth, pDesc->nHeight, pDesc->nFormat,
