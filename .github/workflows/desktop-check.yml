@@ -64,3 +64,12 @@ jobs:
           mkdir -p "$OPENVR_INCLUDE"
           curl --retry 5 --retry-all-errors -fsSL "https://raw.githubusercontent.com/ValveSoftware/openvr/${OPENVR_VERSION}/headers/openvr_driver.h" -o "$OPENVR_INCLUDE/openvr_driver.h"
           bash steamvr-driver/build.sh
+      - name: Validate current OpenVR SDK compatibility
+        env:
+          VULKAN_INCLUDE: /usr/include
+        run: |
+          set -euo pipefail
+          export OPENVR_INCLUDE="$RUNNER_TEMP/openvr-current"
+          mkdir -p "$OPENVR_INCLUDE"
+          curl --retry 5 --retry-all-errors -fsSL "https://raw.githubusercontent.com/ValveSoftware/openvr/master/headers/openvr_driver.h" -o "$OPENVR_INCLUDE/openvr_driver.h"
+          bash steamvr-driver/build.sh

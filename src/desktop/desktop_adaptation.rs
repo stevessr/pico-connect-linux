@@ -107,6 +107,51 @@ impl GpuPacing {
     }
 }
 
+/// Native capture cadence governor. Physical mode rates are additional
+/// preferred targets; a fixed-refresh monitor can also be sampled slower.
+pub(super) struct RefreshGovernor { rates:Vec<u32>, current:u32, busy:u8, healthy:u8 }
+impl RefreshGovernor {
+    pub(super) fn new(max:u32,hardware:&[u32])->Self{
+        let max=max.clamp(1,144);
+        let mut rates=vec![max,max.min(15)];
+        rates.extend([24,30,40,45,48,50,60,72,75,80,90,100,120,144].into_iter().filter(|&v|v<=max));
+        rates.extend(hardware.iter().copied().filter(|&v|v>=15 && v<=max));
+        rates.sort_unstable();rates.dedup();
+        Self{rates,current:max,busy:0,healthy:0}
+    }
+    pub(super) fn update(&mut self,cap:u32,congested:bool,healthy:bool)->u32{
+        let ceiling=cap.max(1);
+        let allowed=self.rates.iter().copied().filter(|&r|r<=ceiling).max().unwrap_or(ceiling);
+        if self.current>allowed {self.current=allowed;self.busy=0;self.healthy=0;}
+        if congested {
+            self.healthy=0;self.busy=self.busy.saturating_add(1);
+            if self.busy>=4 {
+                self.current=self.rates.iter().copied().filter(|&r|r<self.current && r>=15).max().unwrap_or(self.current);
+                self.busy=0;
+            }
+        } else if healthy {
+            self.busy=0;self.healthy=self.healthy.saturating_add(1);
+            if self.healthy>=12 {
+                self.current=self.rates.iter().copied().find(|&r|r>self.current && r<=allowed).unwrap_or(self.current);
+                self.healthy=0;
+            }
+        } else {self.busy=0;self.healthy=0;}
+        self.current
+    }
+}
+#[cfg(test)]
+#[test]
+fn refresh_governor_caps_and_recovers_without_flapping(){
+    let mut g=RefreshGovernor::new(90,&[60,72,90,165]);
+    assert_eq!(g.update(90,false,true),90);
+    assert_eq!(g.update(75,false,true),75);
+    for _ in 0..3{assert_eq!(g.update(90,true,false),75);}
+    assert_eq!(g.update(90,true,false),72);
+    for _ in 0..11{assert_eq!(g.update(90,false,true),72);}
+    assert_eq!(g.update(90,false,true),75);
+    for _ in 0..20{assert_eq!(g.update(90,false,false),75);}
+}
+
 /// Bounding box of buffer-space damage. Reject malformed rectangles rather
 /// than risking a stale NV12 tile. Coordinates are exclusive on the far edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

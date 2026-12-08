@@ -247,10 +247,10 @@ impl Capture {
     pub(super) fn set_fps(&mut self, fps: u32) {
         self.interval = Duration::from_micros(1_000_000 / u64::from(fps.clamp(1, 144)));
     }
-    pub(super) fn next(&mut self, out: &mut PwFrame) -> Result<bool> {
+    pub(super) fn next_with_timeout(&mut self, out: &mut PwFrame, timeout:i32) -> Result<bool> {
         if self.pending.is_none() {
             if self.last_request.elapsed() < self.interval {
-                std::thread::sleep((self.interval - self.last_request.elapsed().min(self.interval)).min(Duration::from_millis(10)));
+                std::thread::sleep((self.interval - self.last_request.elapsed().min(self.interval)).min(Duration::from_millis(timeout.max(1) as u64)));
                 return Ok(false);
             }
             self.state.shm = None; self.state.dma = None; self.state.enumerated = false;
@@ -262,7 +262,7 @@ impl Capture {
             self.pending = Some(self.manager.capture_output(1, &self.output, &self.queue.handle(), ()));
             self.last_request = Instant::now(); self.pending_since = self.last_request;
         }
-        self.dispatch(10)?;
+        self.dispatch(timeout)?;
         if self.state.failed { bail!("{}", crate::i18n::tr("compositor rejected screencopy frame", "合成器拒绝屏幕采集帧")); }
         if !self.copied && self.state.enumerated {
             self.select_buffer()?;

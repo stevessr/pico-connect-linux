@@ -170,8 +170,19 @@ fail:
 static int damage(struct spa_buffer *b) {
     struct spa_meta *m = spa_buffer_find_meta(b, SPA_META_VideoDamage);
     if (!m || !m->data || m->size < sizeof(struct spa_meta_region)) return -1;
-    struct spa_meta_region *r = m->data;
-    return (r->region.size.width && r->region.size.height) ? 1 : 0;
+    if (m->size % sizeof(struct spa_meta_region)) return -1;
+    const struct spa_meta_region *r = m->data;
+    size_t n = m->size / sizeof(*r);
+    if (n > 64) return -1;
+    // Conservatively examine all advertised entries. Empty entries are
+    // harmless; malformed half-empty rectangles mean unknown damage.
+    int dirty = 0;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t w = r[i].region.size.width, h = r[i].region.size.height;
+        if (w && h) dirty = 1;
+        else if (w || h) return -1;
+    }
+    return dirty;
 }
 /* Low two bits: 0 SDR/unknown, 1 PQ BT.2020, 2 HLG BT.2020, 3 HDR
  * with unsupported/unknown primaries. Bit 2: limited RGB input.

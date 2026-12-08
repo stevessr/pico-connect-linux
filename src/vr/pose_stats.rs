@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tracing::info;
+use tracing::debug;
 
 use crate::vr::session::PoseSnapshot;
 
@@ -111,7 +111,7 @@ impl ControllerPoseStats {
 
         let elapsed = now.saturating_duration_since(start);
         if elapsed >= REPORT_EVERY {
-            info!(
+            debug!(
                 hand,
                 rate_hz = format!("{:.1}", f64::from(self.poses) / elapsed.as_secs_f64()),
                 duplicates = self.duplicates,

@@ -136,6 +136,10 @@ struct Args {
     #[arg(long, default_value_t = pico_connect_linux::refresh_rate::DEFAULT_DESKTOP_FPS)]
     desktop_fps: u32,
 
+    /// Experimental adaptive encoded desktop resolution
+    #[arg(long)]
+    desktop_dynamic_resolution: bool,
+
     /// Desktop target bitrate (kbps)
     #[arg(long, default_value_t = 25_000)]
     desktop_bitrate: u32,
@@ -714,6 +718,7 @@ async fn main() -> anyhow::Result<()> {
             CaptureArg::Test => CaptureSource::TestPattern,
         },
         desktop_fps: args.desktop_fps,
+        desktop_dynamic_resolution: args.desktop_dynamic_resolution,
         desktop_bitrate_kbps: args.desktop_bitrate,
         vr_width: args.vr_width,
         vr_height: args.vr_height,

@@ -24,11 +24,38 @@ OPENVR_INC="${OPENVR_INCLUDE:-}"
 VULKAN_INC="${VULKAN_INCLUDE:-}"
 
 if [ -z "${OPENVR_INC}" ]; then
-  OPENVR_INC="$(dirname "$(find /nix/store -maxdepth 4 -name 'openvr_driver.h' 2>/dev/null | head -n 1)")"
+  # Common distro, local SDK, and Nix layouts. Explicit overrides still win.
+  for inc in "${HOME:-/nonexistent}/openvr-sdk/headers" /usr/include/openvr /usr/include /usr/local/include/openvr /usr/local/include; do
+    if [ -f "$inc/openvr_driver.h" ]; then OPENVR_INC="$inc"; break; fi
+  done
+  if [ -z "$OPENVR_INC" ] && command -v pkg-config >/dev/null 2>&1; then
+    while IFS= read -r inc; do
+      if [ -f "$inc/openvr_driver.h" ]; then OPENVR_INC="$inc"; break; fi
+    done < <(pkg-config --cflags-only-I openvr 2>/dev/null | tr ' ' '\n' | sed -n 's/^-I//p' || true)
+  fi
+  if [ -z "$OPENVR_INC" ] && [ -d /nix/store ]; then
+    header="$(find /nix/store -maxdepth 4 -name openvr_driver.h -print -quit 2>/dev/null || true)"
+    if [ -n "$header" ]; then OPENVR_INC="$(dirname "$header")"; fi
+  fi
 fi
 if [ -z "${VULKAN_INC}" ]; then
-  VULKAN_INC="$(dirname "$(dirname "$(find /nix/store -maxdepth 4 -path '*/vulkan/vulkan.h' 2>/dev/null | head -n 1)")")"
+  for inc in /usr/include /usr/local/include "${VULKAN_SDK:-/nonexistent}/include"; do
+    if [ -f "$inc/vulkan/vulkan.h" ]; then VULKAN_INC="$inc"; break; fi
+  done
+  if [ -z "$VULKAN_INC" ] && [ -d /nix/store ]; then
+    header="$(find /nix/store -maxdepth 4 -path '*/vulkan/vulkan.h' -print -quit 2>/dev/null || true)"
+    if [ -n "$header" ]; then VULKAN_INC="$(dirname "$(dirname "$header")")"; fi
+  fi
 fi
+if [ ! -f "$OPENVR_INC/openvr_driver.h" ] || [ -z "$OPENVR_INC" ]; then
+  echo "OpenVR headers not found. Use OPENVR_INCLUDE=/path/to/openvr/headers (recommended SDK v2.15.6 for IPC _003)." >&2
+  exit 1
+fi
+if [ ! -f "$VULKAN_INC/vulkan/vulkan.h" ] || [ -z "$VULKAN_INC" ]; then
+  echo "Vulkan headers not found. Install vulkan-headers or set VULKAN_INCLUDE=/path/to/include." >&2
+  exit 1
+fi
+echo "OpenVR IPC interface: $(grep -m1 'IVRIPCResourceManagerClient_Version =' "$OPENVR_INC/openvr_driver.h" || true)"
 
 echo "Building driver_pico_linux.so (OPENVR_INC=${OPENVR_INC}, VULKAN_INC=${VULKAN_INC})..."
 g++ -O2 -std=c++20 -fPIC -shared -fvisibility=hidden \
@@ -53,5 +80,9 @@ g++ -O2 -std=c++20 -Wall -Wextra -Werror \
 g++ -O2 -std=c++20 -Wall -Wextra -Werror \
   "${SCRIPT_DIR}/tests/dp_lead_test.cpp" -o "${OUT_DIR}/dp_lead_test"
 "${OUT_DIR}/dp_lead_test"
+
+g++ -O2 -std=c++20 -Wall -Wextra -Werror \
+  "${SCRIPT_DIR}/tests/swap_index_test.cpp" -o "${OUT_DIR}/swap_index_test"
+"${OUT_DIR}/swap_index_test"
 
 ls -lh "${OUT_DIR}/driver_pico_linux.so" "${OUT_DIR}/libpico_vulkan_layer.so"

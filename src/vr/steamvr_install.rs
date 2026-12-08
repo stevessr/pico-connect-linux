@@ -633,21 +633,8 @@ pub fn launch_or_restart_steamvr_for_driver() -> Result<bool> {
         restarted = true;
     }
 
-    use std::process::Stdio;
-    if Command::new("steam")
-        .arg("steam://rungameid/250820")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_err()
-    {
-        Command::new("xdg-open")
-            .arg("steam://rungameid/250820")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+    if super::steamvr_logs::launch("steam",true).is_err() {
+        super::steamvr_logs::launch("xdg-open",true)
             .context("launching SteamVR via steam / xdg-open")?;
     }
     Ok(restarted)
@@ -739,10 +726,12 @@ pub fn launch_steamvr() -> Result<()> {
     let _ = ensure_steamvr_driver_ready();
     let _ = refresh_installed_driver_logged();
     let _ = ensure_driver_input_profiles();
-    Command::new("xdg-open")
-        .arg("steam://rungameid/250820")
-        .spawn()
-        .context("launching SteamVR via steam://rungameid/250820")?;
+    // Prefer the Steam launcher so GUI capture can retain its diagnostics.
+    // Keep xdg-open for environments without a steam executable.
+    if super::steamvr_logs::launch("steam",false).is_err(){
+        super::steamvr_logs::launch("xdg-open",false)
+            .context("launching SteamVR via steam://rungameid/250820")?;
+    }
     Ok(())
 }
 
