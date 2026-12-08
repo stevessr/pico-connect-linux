@@ -49,8 +49,8 @@ impl Drop for Encoder { fn drop(&mut self) { unsafe { pico_nvenc_close(self.0) }
 // One job and one completion per active screen. The reader owns the
 // immutable snapshot until completion; the capture worker owns the other
 // surface. The guard joins before the Encoder is destroyed.
-struct EncodeJob {channel:u8,idr:bool,index:u32,fps:u32,conversion_us:Option<u64>}
-struct EncodeDone {channel:u8,keyframe:bool,accepted:bool,bytes:u64,elapsed_us:u64,conversion_us:Option<u64>}
+struct EncodeJob {channel:u8,idr:bool,index:u32,fps:u32,conversion_us:Option<u64>,snapshot_us:u64}
+struct EncodeDone {channel:u8,keyframe:bool,accepted:bool,bytes:u64,elapsed_us:u64,conversion_us:Option<u64>,snapshot_us:u64}
 struct Pipeline {
     jobs:Option<std::sync::mpsc::SyncSender<EncodeJob>>,
     done:std::sync::mpsc::Receiver<Result<EncodeDone>>,
@@ -81,7 +81,7 @@ impl Pipeline {
                         let bytes=pkt.len() as u64;
                         let accepted=!*stop.borrow() && channel.load(Ordering::Acquire)==job.channel &&
                             sender.try_send_native_desktop_frame(job.channel,pkt,keyframe,job.fps);
-                        Ok(EncodeDone{channel:job.channel,keyframe,accepted,bytes,elapsed_us,conversion_us:job.conversion_us})
+                        Ok(EncodeDone{channel:job.channel,keyframe,accepted,bytes,elapsed_us,conversion_us:job.conversion_us,snapshot_us:job.snapshot_us})
                     }
                 };
                 if done_tx.send(result).is_err(){break;}
@@ -103,7 +103,7 @@ impl Pipeline {
 }
 impl Drop for Pipeline {
     fn drop(&mut self){
-        self.jobs.take();
+        drop(self.jobs.take());
         if let Some(thread)=self.thread.take(){let _=thread.join();}
     }
 }
@@ -159,6 +159,8 @@ impl Worker {
             }
         }else{None};
         let mut in_flight=false;
+        let mut snapshot_total_us=0u128;
+        let mut overlap_frames=0u64;
         let mut cap = match &mut self.source {
             Source::PipeWire(pw) => {
                 let fd = pw.pw_fd.take().map_or(-1, IntoRawFd::into_raw_fd);
@@ -394,6 +396,7 @@ impl Worker {
                     convert_us += elapsed;
                     convert_max_us = convert_max_us.max(elapsed);
                     converted += 1;
+                    if in_flight {overlap_frames+=1;}
                     cached = true;
                     dirty = true;
                 } else { skipped += 1; }
@@ -405,21 +408,26 @@ impl Worker {
                 let Some(done)=pipeline.as_ref().expect("pipeline active").poll()? else {continue;};
                 in_flight=false;
                 encoded+=1;encode_us+=u128::from(done.elapsed_us);
+                snapshot_total_us+=u128::from(done.snapshot_us);
                 if let Some(us)=done.conversion_us {
-                    if adaptive_gpu {let _=pacing.sample(us.saturating_add(done.elapsed_us));}
+                    // Throughput budget is the slower stage plus the serialized snapshot copy.
+                    // This is an estimate, not end-to-end frame latency.
+                    if adaptive_gpu {let _=pacing.sample(us.max(done.elapsed_us).saturating_add(done.snapshot_us));}
                 }
                 if done.keyframe {last_idr=Instant::now();idrs+=1;}
                 last_encode=Instant::now();
                 need_idr=!done.accepted || self.channel.load(Ordering::Relaxed)!=done.channel;
                 if done.accepted {sent+=1;bytes_sent+=done.bytes;}else{rejected+=1;}
                 if report_at.elapsed()>=Duration::from_secs(5){
-                    debug!(%output,slots=2,sent,rejected,converted,encoded,partial_frames,ada_frames,
+                    debug!(%output,slots=2,sent,rejected,converted,encoded,partial_frames,ada_frames,overlap_frames,
+                        snapshot_avg_us=(snapshot_total_us/u128::from(encoded.max(1))) as u64,
                         capture_fps=effective_fps,budget_percent,
                         convert_avg_us=(convert_us/u128::from(converted.max(1))) as u64,
                         encode_avg_us=(encode_us/u128::from(encoded.max(1))) as u64,
                         "native desktop overlapping pipeline statistics");
                     report_at=Instant::now();sent=0;rejected=0;converted=0;encoded=0;
                     convert_us=0;encode_us=0;bytes_sent=0;partial_frames=0;ada_frames=0;
+                    snapshot_total_us=0;overlap_frames=0;
                     skipped=0;preencode_skipped=0;capture_deferred=0;idrs=0;convert_max_us=0;
                     gpu_deferred=0;unbound_deferred=0;ada_graph_frames=0;ada_scaled_frames=0;
                 }
@@ -470,9 +478,11 @@ impl Worker {
             let force_idr = need_idr || last_idr.elapsed() >= Duration::from_secs(4);
             if let Some(p)=&pipeline {
                 // Never copy over the snapshot while NVENC is reading it.
+                let snapshot_start=Instant::now();
                 if unsafe{pico_nvenc_copy_snapshot(enc.0)}==0 {bail!("NVENC snapshot copy failed");}
+                let snapshot_us=snapshot_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
                 p.submit(EncodeJob{channel,idr:force_idr,index:self.frame_index,fps:effective_fps,
-                    conversion_us:pending_conversion_us.take()})?;
+                    conversion_us:pending_conversion_us.take(),snapshot_us})?;
                 self.frame_index=self.frame_index.wrapping_add(1);
                 dirty=false;in_flight=true;continue;
             }

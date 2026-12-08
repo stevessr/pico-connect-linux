@@ -153,3 +153,5 @@ Native capture cadence adapts by default (PICO_DESKTOP_DYNAMIC_REFRESH=0 disable
 ### Experimental overlapping two-slot desktop pipeline
 
 PICO_DESKTOP_PIPELINE=1 enables a second NV12 slot (up to 64 MiB extra VRAM per native screen) registered in the existing NVENC session. A synchronized GPU-to-GPU snapshot lets a dedicated reader encode and send while the capture worker converts the next frame into the original Vulkan/CUDA surface. One job in flight, one latest conversion, no duplicate encoder sessions. No reconfiguration while a job is outstanding; join reader before destroying encoder. Initialization failure uses serial encoding. No physical GPU validation yet; zero-copy external semaphore ping-pong remains future work.
+
+Pipeline telemetry reports the number of conversions occurring while an encode job is in flight, and measured device snapshot copy time. Throughput pacing estimates the maximum of conversion/encode stage times plus the serialized copy, rather than adding both overlapped stages; this is not a measured end-to-end latency.
