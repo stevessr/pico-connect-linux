@@ -607,7 +607,7 @@ fn controller_map(s:&Gui,k:&Kit,layer:&mut Vec<El>,t:&DesktopInputTuning,left:bo
         let current=codes[slot].to_string();
         if !options.iter().any(|(id,_)|id==&current) {options.push((current.clone(),format!("evdev {}",codes[slot])));}
         let label=if pressed & CONTROLLER_BUTTON_MASKS[slot]!=0 {format!("● {}",labels[slot])} else {labels[slot].to_owned()};
-        body=body.child(item(k,label,crate::ui::select_owned_width(s,k,layer,ids[slot],options,&current,150.0,move |s,id| {
+        body=body.child(item(k,&label,crate::ui::select_owned_width(s,k,layer,ids[slot],options,&current,150.0,move |s,id| {
             if let Ok(code)=id.parse::<u16>() {
                 let t=s.cfg.desktop_input_tuning.get_or_insert_with(DesktopInputTuning::default);
                 if left {t.left_buttons[slot]=code;} else {t.right_buttons[slot]=code;}
