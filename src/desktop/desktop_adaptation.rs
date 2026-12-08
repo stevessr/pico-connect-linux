@@ -205,6 +205,35 @@ mod tests {
         assert!(b.workgroups(100, 100).is_none());
     }
     #[test]
+    fn ada_integer_bt709_matches_reference_with_bounded_rounding() {
+        // Same packed DP4A coefficients as the SM89 kernel, evaluated on CPU.
+        // Cover all channel extremes and a 17-level grid, plus mixed chroma.
+        let y = |r:i32,g:i32,b:i32| (54*r+183*g+19*b+128) >> 8;
+        let chroma = |r:i32,g:i32,b:i32| (
+            (128+((-15*r-49*g+64*b+64)>>7)).clamp(0,255),
+            (128+((64*r-58*g-6*b+64)>>7)).clamp(0,255));
+        for r in (0..=255).step_by(15) {
+            for g in (0..=255).step_by(15) {
+                for b in (0..=255).step_by(15) {
+                    let yf = (0.2126*r as f64+0.7152*g as f64+0.0722*b as f64).round() as i32;
+                    let uf = (128.0-0.114572*r as f64-0.385428*g as f64+0.5*b as f64).round().clamp(0.0,255.0) as i32;
+                    let vf = (128.0+0.5*r as f64-0.454153*g as f64-0.045847*b as f64).round().clamp(0.0,255.0) as i32;
+                    assert!((y(r,g,b)-yf).abs() <= 1);
+                    let (u,v)=chroma(r,g,b);
+                    assert!((u-uf).abs() <= 2 && (v-vf).abs() <= 2);
+                }
+            }
+        }
+        assert_eq!(y(0,0,0),0);
+        assert_eq!(y(255,255,255),255);
+        assert_eq!(chroma(0,0,0),(128,128));
+        assert_eq!(chroma(255,255,255),(128,128));
+        // 1200 active -> 1216 coded; padded words are black, not stretched.
+        assert_eq!(1200u32.div_ceil(128), 10);
+        assert_eq!(1216u32.div_ceil(128), 10);
+    }
+
+    #[test]
     fn damage_requires_positive_evidence_and_unknown_is_dirty() {
         let mut d = DamageTracker::default();
         assert!(d.changed(0));

@@ -306,6 +306,19 @@ public:
         return ok;
     }
 
+    // Optional native desktop kernel runs inside this encoder's existing CUDA
+    // context and writes the same imported NV12 buffer. Never expose the
+    // device pointer to a different context or allow VR callers to use it.
+    template <typename Fn>
+    int WithDesktopCuda(Fn&& fn) {
+        if (!ready_ || !desktop_pitch_ || !PushCtx()) return -1;
+        struct PopGuard {
+            DirectStereoNvenc* self;
+            ~PopGuard() { self->PopCtx(); }
+        } guard{this};
+        return fn(cuda_lib_, dev_ptr_, width_, height_, desktop_pitch_);
+    }
+
     void Shutdown() {
         if (cu_ctx_ && pfn_cu_ctx_push_) {
             pfn_cu_ctx_push_(cu_ctx_);

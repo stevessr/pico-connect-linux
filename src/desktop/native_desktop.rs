@@ -30,6 +30,8 @@ unsafe extern "C" {
     fn pico_nvenc_open(uuid: *const u8, fd: i32, alloc: u64, size: u64,
         width: u32, height: u32, pitch: u32, fps: u32, codec: u32, kbps: u32,
         error: *mut std::ffi::c_char, error_len: usize) -> *mut c_void;
+    fn pico_nvenc_ada_convert(p: *mut c_void, pixels: *const u8, len: usize,
+        active_w: u32, src_pitch: u32, is_rgb: u32, invert_y: u32) -> i32;
     fn pico_nvenc_bitrate(p: *mut c_void, kbps: u32) -> i32;
     fn pico_nvenc_frame(p: *mut c_void, idr: i32, data: *mut *const u8, len: *mut usize) -> i32;
     fn pico_nvenc_close(p: *mut c_void);
@@ -85,6 +87,11 @@ impl Worker {
         let mut last_abr = started;
         let mut damage = DamageTracker::default();
         let mut cached = false;
+        // Hardware validation is pending: explicitly opt in. The first frame
+        // uses Vulkan to establish external ownership of the exported buffer.
+        let mut ada_ptx = std::env::var_os("PICO_DESKTOP_CUDA_PTX").is_some_and(|v| v == "1");
+        let mut ada_logged = false;
+        let mut ada_frames = 0u64;
         let mut dirty = false;
         let mut need_idr = true;
         let mut last_channel = 0;
@@ -219,7 +226,33 @@ impl Worker {
                     } else {
                         if frame.pixels.is_null() { bail!("{}", crate::i18n::tr("null PipeWire buffer", "PipeWire 缓冲区为空")); }
                         let pixels = unsafe { std::slice::from_raw_parts(frame.pixels, frame.len) };
-                        vk.convert_shm(pixels, frame.width, frame.height, frame.stride, fmt, self.transform, inverted, swap)?;
+                        // DMA-BUF stays on its zero-copy Vulkan import path. Use
+                        // CUDA only for unscaled, upright SHM with packed RGBX.
+                        // Preserve portrait geometry and padded black bars.
+                        let rgb = matches!(frame.fourcc, super::gbm::DRM_FORMAT_XBGR8888 | super::gbm::DRM_FORMAT_ABGR8888);
+                        let eligible = ada_ptx && cached && self.transform == 0 && !swap
+                            && frame.width == vk.dst_w && frame.height == vk.dst_h
+                            && frame.width % 4 == 0 && frame.stride % 16 == 0;
+                        let converted_by_ada = if eligible {
+                            let rc = unsafe { pico_nvenc_ada_convert(enc.0, pixels.as_ptr(), pixels.len(),
+                                vk.dst_w, frame.stride, u32::from(rgb), u32::from(inverted)) };
+                            if rc < 0 { bail!("Ada PTX conversion failed; restart on a fallback capture path"); }
+                            if rc == 0 {
+                                ada_ptx = false;
+                                debug!(%output, "Ada PTX unavailable; retaining Vulkan conversion");
+                                false
+                            } else {
+                                ada_frames += 1;
+                                if !ada_logged {
+                                    ada_logged = true;
+                                    info!(%output, "Ada SM 8.9 PTX NV12 converter active");
+                                }
+                                true
+                            }
+                        } else { false };
+                        if !converted_by_ada {
+                            vk.convert_shm(pixels, frame.width, frame.height, frame.stride, fmt, self.transform, inverted, swap)?;
+                        }
                     }
                     let elapsed = convert_start.elapsed().as_micros();
                     pending_conversion_us = Some(elapsed.min(u128::from(u64::MAX)) as u64);
@@ -314,7 +347,7 @@ impl Worker {
             if accepted { sent += 1; bytes_sent += packet_bytes; } else { rejected += 1; }
             if report_at.elapsed() >= Duration::from_secs(5) {
                 debug!(%output, channel, sent, skipped, preencode_skipped, capture_deferred, idrs, rejected,
-                    partial_frames, gpu_deferred, unbound_deferred, capture_fps = effective_fps, local_fps = pacing.fps, budget_percent,
+                    partial_frames, ada_frames, gpu_deferred, unbound_deferred, capture_fps = effective_fps, local_fps = pacing.fps, budget_percent,
                     kbps = abr.current, target_kbps = self.cfg.bitrate_kbps,
                     actual_kbps = (bytes_sent * 8) / report_at.elapsed().as_millis().max(1) as u64,
                     convert_max_us = convert_max_us as u64,
@@ -324,7 +357,7 @@ impl Worker {
                 report_at = Instant::now();
                 sent = 0; skipped = 0; preencode_skipped = 0; converted = 0; convert_us = 0; encoded = 0; encode_us = 0;
                 convert_max_us = 0; idrs = 0; rejected = 0; bytes_sent = 0; capture_deferred = 0; partial_frames = 0;
-                gpu_deferred = 0; unbound_deferred = 0;
+                gpu_deferred = 0; unbound_deferred = 0; ada_frames = 0;
             }
         }
         Ok(())
