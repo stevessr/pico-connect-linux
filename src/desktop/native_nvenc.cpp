@@ -233,6 +233,11 @@ struct AdaConverter {
         return launched==0 && completed==0;
     }
 
+    // Pageable synchronous HtoD may return before DMA completes on the
+    // default stream. Explicitly order it before the nonblocking kernel.
+    bool upload_ready(DevicePtr dst,const void* src,size_t bytes) {
+        return upload(dst,src,bytes)==0 && stream_sync(nullptr)==0;
+    }
     bool self_test() {
         // Non-square source catches swapped axes, distinct colors catch channel
         // order, and nonzero alpha catches accidental use of the fourth byte.
@@ -254,7 +259,7 @@ struct AdaConverter {
                 const uint8_t r=(i*67+11)%256, g=(i*43+79)%256, b=(i*97+5)%256;
                 input[i*4]=rgb?r:b; input[i*4+1]=g; input[i*4+2]=rgb?b:r; input[i*4+3]=0xff;
             }
-            ok=upload(test_input, input, sizeof(input))==0;
+            ok=upload_ready(test_input, input, sizeof(input));
             for (uint32_t tf=0; tf<8 && ok; ++tf) for (uint32_t inv=0; inv<2 && ok; ++inv) {
                 const uint32_t w=(tf&1)?sh:sw, h=(tf&1)?sw:sh, coded=w+4;
                 Affine map{};
@@ -310,7 +315,7 @@ struct AdaConverter {
                 input[i*4]=(i*67+11)%256; input[i*4+1]=(i*43+79)%256;
                 input[i*4+2]=(i*97+5)%256; input[i*4+3]=255;
             }
-            ok=upload(test_input,input,sizeof(input))==0;
+            ok=upload_ready(test_input,input,sizeof(input));
             for(uint32_t tf=0;tf<8 && ok;++tf) for(uint32_t inv=0;inv<2 && ok;++inv) {
                 constexpr uint32_t w=4,h=6,coded=8;
                 const uint32_t lw=(tf&1)?sh:sw,lh=(tf&1)?sw:sh;
@@ -377,7 +382,7 @@ struct AdaConverter {
         // The scaled kernel retains direct submission; graph acceleration
         // is only used for stable exact-size vector/affine conversions.
         if (scaled) {
-            if (upload(staging,pixels,bytes)!=0) return -1;
+            if (!upload_ready(staging,pixels,bytes)) return -1;
             return run_scaled(staging,output,active_w,coded_w,h,src_pitch,dst_pitch,is_rgb,invert_y,map,lw,lh)?3:-1;
         }
         const bool vector_path=transform==0 && src_pitch%16==0;
@@ -386,7 +391,7 @@ struct AdaConverter {
         const int graph_result=run_graph(pixels,bytes,key);
         if (graph_result<0) return -1;
         if (graph_result>0) return 2;
-        if (upload(staging, pixels, bytes) != 0) return -1;
+        if (!upload_ready(staging,pixels,bytes)) return -1;
         return run(staging,output,active_w,coded_w,h,src_pitch,dst_pitch,is_rgb,invert_y,
                    map,vector_path) ? 1 : -1;
     }

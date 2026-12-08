@@ -108,6 +108,7 @@ impl Worker {
         // Hardware validation is pending: explicitly opt in. The first frame
         // uses Vulkan to establish external ownership of the exported buffer.
         let mut ada_ptx = std::env::var_os("PICO_DESKTOP_CUDA_PTX").is_some_and(|v| v == "1");
+        let scale_enabled = std::env::var_os("PICO_DESKTOP_CUDA_SCALE").is_some_and(|v| v == "1");
         let mut ada_logged = false;
         let mut ada_frames = 0u64;
         let mut ada_graph_frames = 0u64;
@@ -171,6 +172,8 @@ impl Worker {
             // Warm one frame, then wait for the actual media channel. Avoid
             // hammering the compositor/GPU while negotiation is pending.
             if channel_before == 0 && cached {
+                last_channel=0;
+                need_idr=true;
                 unbound_deferred += 1;
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
@@ -272,7 +275,6 @@ impl Worker {
                         } else {
                             frame.width == vk.dst_w && frame.height == vk.dst_h
                         };
-                        let scale_enabled = std::env::var_os("PICO_DESKTOP_CUDA_SCALE").is_some_and(|v| v == "1");
                         let eligible = ada_ptx && cached && color_flags == 0 && self.transform <= 7 && !swap && (exact || scale_enabled)
                             && vk.dst_w % 4 == 0 && frame.stride % 4 == 0;
                         let converted_by_ada = if eligible {

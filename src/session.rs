@@ -122,6 +122,7 @@ pub struct ServerConfig {
     pub encoder_backend: EncoderBackend,
     pub capture_source: CaptureSource,
     pub desktop_fps: u32,
+    pub desktop_dynamic_resolution: bool,
     pub desktop_bitrate_kbps: u32,
     pub vr_width: u32,
     pub vr_height: u32,
@@ -334,6 +335,7 @@ impl Default for ServerConfig {
             encoder_backend: EncoderBackend::Auto,
             capture_source: CaptureSource::Auto,
             desktop_fps: crate::refresh_rate::DEFAULT_DESKTOP_FPS,
+            desktop_dynamic_resolution: false,
             desktop_bitrate_kbps: 30_000,
             vr_width: 3840,
             vr_height: 3840,
@@ -847,6 +849,8 @@ pub struct PeerSession {
     desktop_session_id: Option<Vec<u8>>,
     desktop_event_stream: Option<EventStream>,
     desktop_video_streams: HashMap<String, VideoStream>,
+    adaptive_resolutions: HashMap<String, crate::desktop::dynamic_resolution::AdaptiveResolution>,
+    adaptive_resolution_last_change: Option<Instant>,
     vr_video_stream_ids: Vec<Vec<u8>>,
     /// The exact negotiated coded dimensions/codec, not the SteamVR render target.
     vr_video_codec_config: Option<VideoCodecConfig>,
@@ -968,6 +972,8 @@ impl PeerSession {
             desktop_session_id: None,
             desktop_event_stream: None,
             desktop_video_streams: HashMap::new(),
+            adaptive_resolutions: HashMap::new(),
+            adaptive_resolution_last_change: None,
             vr_video_stream_ids: Vec::new(),
             vr_video_codec_config: None,
             video_sample: None,
@@ -1630,6 +1636,7 @@ impl PeerSession {
                 }
                 _ = panel_tick.tick() => {
                     if let Err(e) = self.publish_stream_statistics() { debug!(err = %e, "stream statistics update failed"); }
+                    self.adapt_desktop_resolution();
                 }
                 _ = clocksync_tick.tick() => {
                     if self.peer_connected && !self.uses_legacy_protocol() {
@@ -4762,6 +4769,7 @@ impl PeerSession {
                     self.channel_roles.remove(&ch);
                 }
             }
+            self.adaptive_resolutions.remove(&p.display_id);
             if let Some(old_vs) = self.desktop_video_streams.remove(&p.display_id) {
                 self.video_tx_channels.remove(&old_vs.stream_id);
             }
@@ -4981,6 +4989,7 @@ impl PeerSession {
 
         // Spawn video & audio pipelines after SetStreamingSessionParamRequest succeeds
         for pv in pending_videos {
+            self.adaptive_resolutions.insert(pv.display_id.clone(), crate::desktop::dynamic_resolution::AdaptiveResolution::new((pv.enc_cfg.width,pv.enc_cfg.height),Instant::now()));
             self.input.set_display_stream_x_scale(
                 &pv.display_id,
                 pv.enc_cfg.width,
@@ -5036,6 +5045,48 @@ impl PeerSession {
         self.update_connected_status();
         push_runtime_log(&self.status, "Desktop streaming started");
         Ok(applied_params)
+    }
+
+    fn adapt_desktop_resolution(&mut self) {
+        use crate::desktop::dynamic_resolution::{Pressure,ladder};
+        if !self.cfg.desktop_dynamic_resolution || !self.app_connected || self.active_vr.is_some()
+            || !self.separate_desktop_geometry() {return;}
+        let now=Instant::now();
+        let gpu=crate::desktop::nvidia_budget::latest_unique();
+        let gpu_busy=gpu.as_ref().is_some_and(|g|g.desktop_budget_percent<=70);
+        let gpu_healthy=gpu.as_ref().is_some_and(|g|g.desktop_budget_percent>=90
+            && g.gpu_percent.is_some_and(|v|v<=75) && g.encoder_percent.is_none_or(|v|v<=70));
+        let mut candidates=Vec::new();
+        for (id,state) in &mut self.adaptive_resolutions {
+            if !self.active_desktop.contains_key(id){continue;}
+            let Some(d)=self.displays.iter().find(|d|&d.display_id==id) else{continue;};
+            let Some(vs)=self.desktop_video_streams.get(id) else{continue;};
+            let Some(vcc)=vs.video_codec_config.as_ref() else{continue;};
+            let Some((tx,_))=self.video_tx_channels.get(&vs.stream_id) else{continue;};
+            let ch=tx.load(Ordering::Relaxed);
+            if ch==0 {continue;}
+            let modes=ladder(d,state.baseline);
+            if modes.len()<2 {continue;}
+            let net=self.sender.desktop_network_feedback(ch);
+            let congested=net.is_some_and(|n| n.pending_frames>0 && (n.queue_age_us>=30_000 || n.rtt_us>=45_000));
+            let net_healthy=net.is_some_and(|n| n.rtt_us>0 && n.rtt_us<18_000 && n.queue_age_us<10_000 && n.pending_frames==0);
+            let pressure=if gpu_busy || congested {Pressure::Busy}
+                else if gpu_healthy && (self.sender.is_usb() || net_healthy) {Pressure::Healthy}
+                else {Pressure::Unknown};
+            if let Some(next)=state.observe(&modes,pressure,now){
+                let pixels=u64::from(state.current.0)*u64::from(state.current.1);
+                candidates.push((id.clone(),next,vcc.fps.max(15) as u32,vcc.bitrate_kbps.max(4000) as u32,pressure==Pressure::Busy,pixels));
+            }
+        }
+        if self.adaptive_resolution_last_change.is_some_and(|t|now.saturating_duration_since(t)<Duration::from_secs(10)){return;}
+        candidates.sort_by_key(|c|(!c.4,if c.4{u64::MAX-c.5}else{c.5},c.0.clone()));
+        if let Some((id,(w,h),fps,bitrate,_,_))=candidates.into_iter().next(){
+            if self.restart_active_desktop_stream(&id,w,h,fps,bitrate)==Some(true){
+                if let Some(state)=self.adaptive_resolutions.get_mut(&id){state.applied((w,h),now);}
+                self.adaptive_resolution_last_change=Some(now);
+                push_runtime_log(&self.status,format!("Adaptive desktop resolution: {id} -> {w}x{h}"));
+            }
+        }
     }
 
     fn sync_headset_refresh_rate(&mut self) {
@@ -5474,6 +5525,7 @@ impl PeerSession {
             let actual_hz = self.displays.iter().find(|d| d.display_id == req.display_id).map_or(fps, |d| ((d.refresh_rate_khz + 500)/1000).max(15) as u32);
             let stream_fps = fps.min(actual_hz);
             self.restart_active_desktop_stream(&req.display_id, target_w, target_h, stream_fps, bitrate);
+            self.adaptive_resolutions.insert(req.display_id.clone(),crate::desktop::dynamic_resolution::AdaptiveResolution::new((target_w,target_h),Instant::now()));
         }
 
         push_runtime_log(
@@ -5532,6 +5584,7 @@ impl PeerSession {
             if let Some(res) = applied_param.resolution.as_mut() {
                 res.width = geometry.render_width as f32;
             }
+            self.adaptive_resolutions.insert(p.display_id.clone(),crate::desktop::dynamic_resolution::AdaptiveResolution::new((width,height),Instant::now()));
             match self.restart_active_desktop_stream(&p.display_id, width, height, fps, bitrate) {
                 Some(false) => {
                     info!(
@@ -6187,6 +6240,7 @@ impl PeerSession {
         match display_ids {
             Some(ids) => {
                 for id in ids {
+                    self.adaptive_resolutions.remove(id);
                     self.input.clear_display_stream_x_scale(id);
                     if let Some(vs) = self.desktop_video_streams.remove(id) {
                         self.video_tx_channels.remove(&vs.stream_id);
@@ -6201,6 +6255,7 @@ impl PeerSession {
                 }
             }
             None => {
+                self.adaptive_resolutions.clear();
                 self.input.clear_all_display_stream_x_scales();
                 for (_, vs) in self.desktop_video_streams.drain() {
                     self.video_tx_channels.remove(&vs.stream_id);
@@ -6226,6 +6281,8 @@ impl PeerSession {
     }
 
     fn stop_desktop_streaming(&mut self) {
+        self.adaptive_resolutions.clear();
+        self.adaptive_resolution_last_change=None;
         self.record_telemetry(|st| st.desktop_telemetry = None);
         self.input.reset_joystick_scroll();
         self.input.clear_all_display_stream_x_scales();

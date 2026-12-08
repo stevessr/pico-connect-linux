@@ -139,3 +139,7 @@ Desktop GUI stores independent left/right physical button maps in the existing o
 ### Physical controller illustration
 
 The desktop controller preview uses original theme-aware Rune vector outlines and fixed overlay coordinates based on the PICO front/side controller reference (https://developer-cn.picoxr.com/document/unreal/input-mappings/). The left menu and right physical capture keys are distinct; the right raw menu-event binding remains separate since its correspondence to the capture key is unverified. Side inset indicates trigger/grip; live button highlights and raw joystick displacement reset when the controller is inactive. No external image assets or changes to wire masks.
+
+### Experimental dynamic desktop resolution
+
+Enable `--desktop-dynamic-resolution` or the GUI streaming setting and restart. Native Niri/NVENC with separate geometry uses advertised same-aspect modes within the initial stream size. Five busy samples, twenty healthy samples, per-screen 15s cooldown, global 10s spacing, largest busy stream first. GPU budget <=70% or sustained congestion lowers resolution; measured healthy GPU/link allows recovery. No OS mode change; preserve stream ID/channel, restart encoder and update input padding. Suspend during VR; unknown telemetry never counts as healthy. No compatible modes means no change. Experimental: unsolicited decoder dimension changes need real 10.6.7 tests. Also explicitly synchronize pageable CUDA uploads before nonblocking dispatch, refresh IDR on rebind and cache scale setting.
