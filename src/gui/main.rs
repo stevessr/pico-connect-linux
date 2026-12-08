@@ -22,6 +22,7 @@ fn page_icon(p: Page) -> &'static rune::Icon {
     match p {
         Page::Overview => &I_OVERVIEW,
         Page::Stream => &I_STREAM,
+        Page::P4u => &I_VR,
         Page::DpVr => &I_DP,
         Page::Desktop => &I_DESKTOP,
         Page::Tracking => &I_FACE,
@@ -177,6 +178,7 @@ fn view(s: &Gui, cx: &mut Cx<Gui>) -> El {
     let body = match s.page {
         Page::Overview => pages::overview::view(s, k),
         Page::Stream => pages::stream::view(s, k, &mut layer),
+        Page::P4u => pages::p4u::view(s, k, &mut layer),
         Page::DpVr => pages::dpvr::view(s, k),
         Page::Desktop => pages::desktop::view(s, k),
         Page::Tracking => pages::tracking::view(s, k, &mut layer),

@@ -30,7 +30,7 @@ use crate::desktop::cursor::CursorStyleObserver;
 use crate::desktop::display::{
     apply_os_display_layout, detect_displays, detect_logical_rects, set_pico_hmd_outputs_enabled,
 };
-use crate::desktop::input::{TouchConfig, VirtualInputDevice, is_headset_keyboard, is_input_reset};
+use crate::desktop::input::{DesktopInputTuning, TouchConfig, VirtualInputDevice, is_headset_keyboard, is_input_reset};
 use crate::desktop::pch_portal::PchEdge;
 use crate::desktop::virtual_display::VirtualDisplayManager;
 use crate::media::audio::{
@@ -127,6 +127,8 @@ pub struct ServerConfig {
     pub vr_height: u32,
     pub vr_fps: u32,
     pub vr_bitrate_kbps: u32,
+    /// Initial total VR bitrate ceiling for 10.6.6 Fixed-AADT headsets over Wi-Fi TCP.
+    pub p4u_tcp_max_bitrate_kbps: u32,
     /// Official PICO Connect VR resolution preset key (`"smooth"`, `"sd"`, `"hd"`, `"ultra"`,
     /// `"uhd"`, `"uhdplus"`, `"legend"`, `"legendplus"`).
     pub vr_resolution_preset: String,
@@ -226,6 +228,8 @@ pub struct ServerConfig {
     /// Linux evdev keycode mapped from the controller/HMD Back button (`XRShellInputButtonEvent`
     /// with `button_id = 10001`) in desktop mode (`Some(1)` = `KEY_ESC` by default, `None` = disabled).
     pub back_button_key: Option<u16>,
+    /// Optional explicit input settings; None preserves environment defaults.
+    pub desktop_input_tuning: Option<DesktopInputTuning>,
     /// Connection priority between wired USB and wireless TCP/Wi-Fi (default: wired-first).
     pub network_priority: crate::runtime::NetworkPriority,
 }
@@ -309,6 +313,7 @@ impl Default for ServerConfig {
             vr_height: 3840,
             vr_fps: 90,
             vr_bitrate_kbps: 200_000,
+            p4u_tcp_max_bitrate_kbps: P4U_TCP_DEFAULT_MAX_BITRATE_KBPS,
             vr_resolution_preset: "uhdplus".to_string(),
             bit_depth_10: false,
             desktop_touch: false,
@@ -359,6 +364,7 @@ impl Default for ServerConfig {
             touch_enabled: None,
             touch_output: None,
             back_button_key: Some(crate::desktop::input::DEFAULT_BACK_BUTTON_KEYCODE),
+            desktop_input_tuning: None,
             network_priority: crate::runtime::NetworkPriority::WiredFirst,
         }
     }
@@ -849,6 +855,7 @@ impl PeerSession {
             enabled: cfg.touch_enabled,
             output: cfg.touch_output.clone(),
         });
+        if let Some(tuning) = &cfg.desktop_input_tuning { input.apply_input_tuning(tuning); }
         input.set_back_button_key(cfg.back_button_key);
         input.set_layout(&initial_displays);
         if cfg.desktop_touch {
@@ -5361,9 +5368,8 @@ impl PeerSession {
         // Allocate dual-eye video channels: "left_eye" & "right_eye" (verified from BuildSteamVRVideoStreamParam!)
         let mut clamped_vr_bitrate = self.cfg.vr_bitrate_kbps.min(self.cfg.max_vr_bitrate_kbps());
         if self.hmd_uses_fixed_aadt_only() && !self.sender.is_usb() {
-            // Over Wi-Fi TCP on PICO 4 Ultra (10.6.6), cap the initial VR bitrate to 120 Mbps
-            // (60 Mbps/eye) to avoid immediate congestion purges & IDR storms; ABR scales up/down.
-            clamped_vr_bitrate = clamped_vr_bitrate.min(P4U_TCP_DEFAULT_MAX_BITRATE_KBPS);
+            // Cap the initial total bitrate on legacy Fixed-AADT Wi-Fi sessions.
+            clamped_vr_bitrate = clamped_vr_bitrate.min(self.cfg.p4u_tcp_max_bitrate_kbps.clamp(20_000, 600_000));
         }
         let per_eye_bitrate = (clamped_vr_bitrate / 2).max(5_000);
         let encode_fps = if self.cfg.asw_enabled {
@@ -5954,7 +5960,7 @@ mod headset_version_tests {
 
 /// PICO 4 Ultra per-eye physical panel resolution (its 4320x2160 display split across two eyes).
 pub const P4U_PER_EYE_RES: u32 = 2160;
-const P4U_TCP_DEFAULT_MAX_BITRATE_KBPS: u32 = 120_000;
+pub const P4U_TCP_DEFAULT_MAX_BITRATE_KBPS: u32 = 120_000;
 
 /// Compute ET-AADT + Fixed-AADT encoded dimension for modern 20.6.7+ headsets.
 pub(crate) fn calc_et_aadt_dim(render_dim: u32, large_size: bool) -> u32 {

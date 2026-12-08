@@ -719,6 +719,7 @@ async fn main() -> anyhow::Result<()> {
         vr_height: args.vr_height,
         vr_fps: args.vr_fps,
         vr_bitrate_kbps: args.vr_bitrate,
+        p4u_tcp_max_bitrate_kbps: pico_connect_linux::session::P4U_TCP_DEFAULT_MAX_BITRATE_KBPS,
         vr_resolution_preset: match args.vr_width {
             0..=1800 => "smooth",
             1801..=2050 => "sd",
@@ -814,6 +815,7 @@ async fn main() -> anyhow::Result<()> {
             args.touch_output
         },
         back_button_key: args.back_button_key.0,
+        desktop_input_tuning: None,
         network_priority: if args.no_usb {
             NetworkPriority::WirelessOnly
         } else {
