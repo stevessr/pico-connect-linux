@@ -843,6 +843,8 @@ pub struct PeerSession {
     desktop_event_stream: Option<EventStream>,
     desktop_video_streams: HashMap<String, VideoStream>,
     vr_video_stream_ids: Vec<Vec<u8>>,
+    /// The exact negotiated coded dimensions/codec, not the SteamVR render target.
+    vr_video_codec_config: Option<VideoCodecConfig>,
     video_sample: Option<(Instant, HashMap<Vec<u8>, (u8,u64,u64)>)>,
     vr_event_channel: Option<u8>,
     connection_id: String,
@@ -961,6 +963,7 @@ impl PeerSession {
             desktop_event_stream: None,
             desktop_video_streams: HashMap::new(),
             vr_video_stream_ids: Vec::new(),
+            vr_video_codec_config: None,
             video_sample: None,
             vr_event_channel: None,
             connection_id: Uuid::new_v4().to_string(),
@@ -1201,10 +1204,16 @@ impl PeerSession {
             let Some(&(old_ch,old_frames,old_bytes)) = previous.get(&id) else { continue; };
             if old_ch != ch { continue; }
             let (fps,kbps) = sampled_video_rate(old_frames,old_bytes,frames,bytes,seconds);
-            let description = self.desktop_video_streams.iter().find(|(_,v)| v.stream_id == id).map(|(name,_)| format!("Desktop {name}"))
-                .or_else(|| self.vr_video_stream_ids.iter().position(|v| v == &id).map(|i| format!("VR eye {}",i+1)))
-                .unwrap_or_else(|| format!("Video channel {ch}"));
-            reports.push(VideoStreamStatisticData { description: description.into_bytes(), frame_rate: fps, bitrate_kbps: kbps, ..Default::default() });
+            let (description, codec) = if let Some((name, stream)) = self.desktop_video_streams.iter().find(|(_,v)| v.stream_id == id) {
+                (format!("Desktop {name}"), stream.video_codec_config.as_ref())
+            } else if let Some(i) = self.vr_video_stream_ids.iter().position(|v| v == &id) {
+                (format!("VR eye {}", i + 1), self.vr_video_codec_config.as_ref())
+            } else {
+                (format!("Video channel {ch}"), None)
+            };
+            let mut report = VideoStreamStatisticData { description: description.into_bytes(), frame_rate: fps, bitrate_kbps: kbps, ..Default::default() };
+            apply_stream_codec_statistics(&mut report, codec);
+            reports.push(report);
         }
         reports.sort_by(|a,b| a.description.cmp(&b.description));
         if reports.is_empty() { return Ok(()); }
@@ -5229,6 +5238,8 @@ impl PeerSession {
         // Silence the old capture task BEFORE spawning the replacement so stale packets
         // cannot race onto the preserved HMD remote channel during teardown.
         let current_remote_ch = existing_tx_ch.swap(0, Ordering::Relaxed);
+        // Do not attribute a sampling interval spanning an encoder reconfiguration to its new mode.
+        self.video_sample = None;
         let new_tx_ch = Arc::new(AtomicU8::new(current_remote_ch));
 
         let profile = self.cfg.protocol_profile(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()));
@@ -5879,6 +5890,7 @@ impl PeerSession {
             }
         };
 
+        let vr_video_codec_config = video_streams.first().and_then(|s| s.video_codec_config.clone());
         let session_param = SessionParam {
             session_id,
             description: b"steamvr".to_vec(),
@@ -5933,6 +5945,8 @@ impl PeerSession {
             (Arc::clone(&right_tx_ch), right_kf_tx),
         );
         self.vr_video_stream_ids = vec![left_stream_id, right_stream_id];
+        self.vr_video_codec_config = vr_video_codec_config;
+        self.video_sample = None;
 
         // Only spawn encoders & audio after SetStreamingSessionParamRequest is transmitted
         let per_eye_enc_cfg = VideoEncoderConfig {
@@ -5940,7 +5954,7 @@ impl PeerSession {
             height: enc_h,
             fps: encode_fps,
             bitrate_kbps: per_eye_bitrate,
-            codec: self.cfg.codec,
+            codec: vr_codec,
             backend: self.cfg.encoder_backend,
             gop: encode_fps,
             bit_depth_10: is_10bit,
@@ -6227,6 +6241,8 @@ impl PeerSession {
         self.dpvr_session_param = None;
         self.dpvr_param_retry_at = None;
         self.dpvr_param_retries = 0;
+        self.vr_video_codec_config = None;
+        self.video_sample = None;
         for sid in self.vr_video_stream_ids.drain(..) {
             self.video_tx_channels.remove(&sid);
         }
@@ -6821,6 +6837,35 @@ fn performance_panel_does_not_report_stale_or_unmeasured_values() {
     assert_eq!(panel.items[7].item_value, "90");
     assert_eq!(panel.items[0].item_value, "30.0 Mbps");
     assert_eq!(performance_panel_from_telemetry(&st, now + Duration::from_secs(6)).unwrap().items[7].item_value, "--");
+}
+
+fn apply_stream_codec_statistics(
+    report: &mut crate::proto::ps_rpc::pico_connect::VideoStreamStatisticData,
+    codec: Option<&VideoCodecConfig>,
+) {
+    if let Some(codec) = codec {
+        report.width = i64::from(codec.width.max(0));
+        report.height = i64::from(codec.height.max(0));
+        report.video_codec_type = codec.video_codec_type;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sdk_1067_statistics_use_negotiated_coded_size_and_codec() {
+    let mut report = crate::proto::ps_rpc::pico_connect::VideoStreamStatisticData {
+        frame_rate: 83, bitrate_kbps: 29100, ..Default::default()
+    };
+    apply_stream_codec_statistics(&mut report, None);
+    assert_eq!((report.width, report.height, report.video_codec_type), (0, 0, 0));
+    apply_stream_codec_statistics(&mut report, Some(&VideoCodecConfig {
+        width: 1216, height: 1920, video_codec_type: VideoCodecType::KH265 as i32, fps: 90,
+        ..Default::default()
+    }));
+    assert_eq!((report.width, report.height), (1216, 1920));
+    assert_eq!(report.video_codec_type, VideoCodecType::KH265 as i32);
+    assert_eq!((report.frame_rate, report.bitrate_kbps), (83, 29100));
+    assert_eq!(report.total_delay, 0);
 }
 
 fn sampled_video_rate(old_frames:u64,old_bytes:u64,frames:u64,bytes:u64,seconds:f64)->(i64,i64) {

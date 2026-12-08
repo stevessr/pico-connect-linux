@@ -523,11 +523,12 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         }
     }
 
-    if s.st.connected_peer.is_some() && (!s.st.motion_tracker_connections.is_empty() || !s.st.motion_tracker_locations.is_empty() || s.st.motion_tracker_request.is_some() || vr.motion_trackers.roles.iter().any(Option::is_some)) {
+    if s.st.connected_peer.is_some() && (!s.st.motion_tracker_connections.is_empty() || !s.st.motion_tracker_locations.is_empty() || s.st.motion_tracker_request.is_some() || !vr.body_tracking.connected_tracker_ids.is_empty() || vr.motion_trackers.roles.iter().any(Option::is_some)) {
         let keys = ["motion-waist","motion-chest","motion-lfoot","motion-rfoot","motion-lknee","motion-rknee","motion-lelbow","motion-relbow"];
         let labels = [s.t("腰部", "Waist"),s.t("胸部", "Chest"),s.t("左脚", "Left foot"),s.t("右脚", "Right foot"),s.t("左膝", "Left knee"),s.t("右膝", "Right knee"),s.t("左肘", "Left elbow"),s.t("右肘", "Right elbow")];
         let mut ids: std::collections::BTreeSet<u32> = s.st.motion_tracker_connections.keys().filter_map(|id| u32::try_from(*id).ok()).collect();
         ids.extend(s.st.motion_tracker_locations.keys().copied());
+        ids.extend(vr.body_tracking.connected_tracker_ids.iter().copied());
         if let Some(req) = &s.st.motion_tracker_request { ids.extend(req.tracker_ids.iter().filter_map(|id| u32::try_from(*id).ok())); }
         ids.extend(vr.motion_trackers.roles.iter().flatten().copied());
         body_card = body_card.child(mono(k,s.t("实验性实体追踪器映射：仅在 VR 与体感追踪开启时生效；坐标系待实机确认。","Experimental physical tracker mapping: active only during VR and body tracking; coordinate convention requires hardware validation.")));
@@ -537,6 +538,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                 let status = match s.st.motion_tracker_connections.get(&u64::from(*id)) {
                     Some(true) => s.t("已连接", "Connected"),
                     Some(false) => s.t("已断开", "Disconnected"),
+                    None if vr.body_tracking.connected_tracker_ids.contains(id) => s.t("身体追踪清单", "Body tracker inventory"),
                     None => s.t("连接状态未知", "Connection unknown"),
                 };
                 choices.push((id.to_string(), format!("Tracker {id} · {status}")));

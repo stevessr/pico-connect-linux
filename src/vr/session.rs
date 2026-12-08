@@ -1709,11 +1709,22 @@ impl VrTrackingHub {
     }
 
     pub fn on_body_tracker_state(&self, ev: &UpdateBodyTrackerStateEvent) {
+        // The SDK has independent repeated ID and serial fields. Do not zip them
+        // into an identity mapping without a verified converter contract.
+        if ev.connected_tracker_id.len() > 64 || ev.connected_tracker_sn.len() > 64
+            || ev.connected_tracker_sn.iter().any(|sn| sn.len() > 256 || sn.chars().any(char::is_control))
+        {
+            debug!("ignoring invalid UpdateBodyTrackerStateEvent inventory");
+            return;
+        }
         {
             let mut st = self.state.write().unwrap();
             st.body_tracking.calibrated = ev.calibrate_flag;
             st.body_tracking.motion_tracker_mode = ev.motion_tracker_mode;
-            st.body_tracking.connected_tracker_ids = ev.connected_tracker_id.clone();
+            let mut ids = ev.connected_tracker_id.clone();
+            ids.sort_unstable();
+            ids.dedup();
+            st.body_tracking.connected_tracker_ids = ids;
             st.body_tracking.connected_tracker_sns = ev.connected_tracker_sn.clone();
         }
         debug!(
@@ -2907,6 +2918,21 @@ mod tests {
         assert!(s1.body_tracking.active);
         assert!(s1.body_tracking.calibrated);
         assert_eq!(s1.body_tracking.connected_tracker_ids, vec![1, 2, 3]);
+        hub.on_body_tracker_state(&UpdateBodyTrackerStateEvent {
+            calibrate_flag: false, motion_tracker_mode: 2,
+            connected_tracker_id: vec![3, 1, 3, 2],
+            connected_tracker_sn: vec!["SN1".into()],
+        });
+        assert_eq!(hub.snapshot().body_tracking.connected_tracker_ids, vec![1, 2, 3]);
+        hub.on_body_tracker_state(&UpdateBodyTrackerStateEvent {
+            connected_tracker_id: vec![0; 65], ..Default::default()
+        });
+        assert_eq!(hub.snapshot().body_tracking.connected_tracker_ids, vec![1, 2, 3]);
+        // Restore calibrated state for the subsequent origin/recenter assertions.
+        hub.on_body_tracker_state(&UpdateBodyTrackerStateEvent {
+            calibrate_flag: true, motion_tracker_mode: 1,
+            connected_tracker_id: vec![1, 2, 3], connected_tracker_sn: vec!["SN1".into()],
+        });
         assert!((s1.body_tracking.joints[10].pos[0] - 0.10).abs() < 1e-5);
 
         // 2. Tracking origin EyeLevel + LocalSpaceHeight lifts poses
