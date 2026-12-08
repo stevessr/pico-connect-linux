@@ -1,0 +1,52 @@
+name: Ada PTX assembly
+
+on:
+  pull_request:
+    paths:
+      - 'src/desktop/shaders/ada_nv12_ptx.inc'
+      - 'src/desktop/native_nvenc.cpp'
+      - 'build.rs'
+      - '.github/workflows/ada-ptx.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'src/desktop/shaders/ada_nv12_ptx.inc'
+      - 'src/desktop/native_nvenc.cpp'
+      - 'build.rs'
+      - '.github/workflows/ada-ptx.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ada-ptx-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  assemble:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned NVIDIA assembler (no GPU required)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ada-ptx"
+          "$RUNNER_TEMP/ada-ptx/bin/python" -m pip install --disable-pip-version-check --no-deps 'nvidia-cuda-nvcc-cu12==12.8.93'
+          ptxas="$(find "$RUNNER_TEMP/ada-ptx" -type f -name ptxas -print -quit)"
+          test -n "$ptxas" && test -x "$ptxas"
+          echo "PTXAS=$ptxas" >> "$GITHUB_ENV"
+      - name: Assemble actual embedded SM 8.9 kernels
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          raw = Path('src/desktop/shaders/ada_nv12_ptx.inc').read_text()
+          ptx = raw.split('R"ptx(', 1)[1].rsplit(')ptx"', 1)[0]
+          assert '.target sm_89' in ptx
+          assert '.entry pico_ada_rgb_to_nv12(' in ptx
+          assert '.entry pico_ada_affine_to_nv12(' in ptx
+          Path('/tmp/ada_nv12.ptx').write_text(ptx)
+          PY
+          "$PTXAS" --version
+          "$PTXAS" -arch=sm_89 -O3 -v /tmp/ada_nv12.ptx -o /tmp/ada_nv12.cubin
+          test -s /tmp/ada_nv12.cubin
