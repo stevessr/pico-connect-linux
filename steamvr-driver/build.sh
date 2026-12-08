@@ -234,4 +234,8 @@ g++ -O2 -std=c++20 -Wall -Wextra -Werror \
   "${SCRIPT_DIR}/tests/variant_tuner_test.cpp" -o "${OUT_DIR}/variant_tuner_test"
 "${OUT_DIR}/variant_tuner_test"
 
+g++ -O2 -std=c++20 -Wall -Wextra -Werror \
+  "${SCRIPT_DIR}/tests/external_timeline_test.cpp" -o "${OUT_DIR}/external_timeline_test"
+"${OUT_DIR}/external_timeline_test"
+
 ls -lh "${OUT_DIR}/driver_pico_linux.so" "${OUT_DIR}/libpico_vulkan_layer.so"

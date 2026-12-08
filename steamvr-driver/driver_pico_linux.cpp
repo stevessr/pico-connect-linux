@@ -35,6 +35,7 @@
 #include "aadt_axis_table.h"
 #include "sampling_quality.h"
 #include "tile_tuner.h"
+#include "external_timeline_slot.h"
 #include "vr_perf_cache.h"
 #include "stereo_nv12_layout.h"
 #include "single_flight_worker.h"
@@ -3272,8 +3273,23 @@ private:
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmd_buf_;
+        const VkSemaphore timeline=use_fused?encode_timeline_[encode_slot]:VK_NULL_HANDLE;
+        auto& timeline_state=encode_timeline_state_[encode_slot];
+        const uint64_t ready_value=timeline?timeline_state.NextReady():0;
+        const uint64_t returned_value=timeline?timeline_state.WaitBeforeWrite():0;
+        VkTimelineSemaphoreSubmitInfo timeline_info{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+        const VkPipelineStageFlags wait_stage=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        if(timeline) {
+            timeline_info.signalSemaphoreValueCount=1;timeline_info.pSignalSemaphoreValues=&ready_value;
+            si.pNext=&timeline_info;si.signalSemaphoreCount=1;si.pSignalSemaphores=&timeline;
+            if(returned_value) {
+                timeline_info.waitSemaphoreValueCount=1;timeline_info.pWaitSemaphoreValues=&returned_value;
+                si.waitSemaphoreCount=1;si.pWaitSemaphores=&timeline;si.pWaitDstStageMask=&wait_stage;
+            }
+        }
         auto t_submit = std::chrono::steady_clock::now();
         if (pfn_queue_submit_(queue_, 1, &si, fence_) != VK_SUCCESS) return false;
+        if(timeline)timeline_state.Submitted(ready_value);
         fence_in_flight_ = true;
         if (use_nvenc) nvenc_external_owned_[encode_slot] = true;
 
@@ -3339,9 +3355,9 @@ private:
                 async_encode_result_=EncodeFrameResult::Failed;
                 async_encode_us_=0;
                 if(async_nvenc_worker_.Submit([this,job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,gl,gr,
-                                               cap_ns,vk_aadt_us,encode_slot] {
+                                               cap_ns,vk_aadt_us,encode_slot,ready_value] {
                     async_encode_result_=RunEncodedFrame(job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
-                        gl.data(),gr.data(),cap_ns,vk_aadt_us,encode_slot,&async_encode_us_);
+                        gl.data(),gr.data(),cap_ns,vk_aadt_us,encode_slot,&async_encode_us_,ready_value);
                 })) {
                     async_outstanding_=true;
                     next_nvenc_slot_=1u-encode_slot;
@@ -3350,7 +3366,7 @@ private:
                 // Thread startup failure: synchronous encode of the already rendered slot.
             }
             const auto result=RunEncodedFrame(job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
-                used_gaze_l,used_gaze_r,cap_ns,vk_aadt_us,encode_slot,out_nvenc_us);
+                used_gaze_l,used_gaze_r,cap_ns,vk_aadt_us,encode_slot,out_nvenc_us,ready_value);
             if(result==EncodeFrameResult::Failed && use_fused) fused_failed_=true;
             return result==EncodeFrameResult::Encoded;
         }
@@ -4625,6 +4641,28 @@ private:
     EncodeFrameResult RunEncodedFrame(const EncodeJob& job,uint32_t eye_w,uint32_t eye_h,
                          uint32_t cur_enc_codec,uint32_t cur_idr_seq,
                          const float used_gaze_l[2],const float used_gaze_r[2],
+                         int64_t cap_ns,int64_t vk_aadt_us,unsigned encode_slot,int64_t* out_nvenc_us,
+                         uint64_t ready_value) {
+        if(ready_value && !nvenc_.WaitStereoTimeline(encode_slot,ready_value)) {
+            ++encode_failures_;return EncodeFrameResult::Failed;
+        }
+        const auto result=RunEncodedFrameImpl(job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
+            used_gaze_l,used_gaze_r,cap_ns,vk_aadt_us,encode_slot,out_nvenc_us);
+        // Both NVENC inputs have been retired on success, or never consumed.
+        // Do not publish a return dependency if CUDA/NVENC failed.
+        if(ready_value && result!=EncodeFrameResult::Failed) {
+            const uint64_t done=ready_value+1u;
+            if(!nvenc_.SignalStereoTimeline(encode_slot,done) ||
+               !encode_timeline_state_[encode_slot].Returned(done)) {
+                ++encode_failures_;return EncodeFrameResult::Failed;
+            }
+        }
+        return result;
+    }
+
+    EncodeFrameResult RunEncodedFrameImpl(const EncodeJob& job,uint32_t eye_w,uint32_t eye_h,
+                         uint32_t cur_enc_codec,uint32_t cur_idr_seq,
+                         const float used_gaze_l[2],const float used_gaze_r[2],
                          int64_t cap_ns,int64_t vk_aadt_us,unsigned encode_slot,int64_t* out_nvenc_us) {
             // Recheck at consumer entry. Dropping an unencoded frame preserves reference state.
             if(IsEncodeJobStale(job)) { ++late_encode_drops_; return EncodeFrameResult::Skipped; }
@@ -4836,6 +4874,7 @@ private:
         nvenc_export_pitch_ = nv12_pitch;
         enc_frame_index_ = 0;
         const bool async_enabled=nv12_pitch && TryEnableAsyncNvencLocked(buf_bytes);
+        if(nv12_pitch)TryEnableEncodeTimelineLocked(async_enabled?2u:1u);
         if (auto* log = vr::VRDriverLog()) {
             char msg[224];
             std::snprintf(msg, sizeof(msg),
@@ -4846,10 +4885,45 @@ private:
         return true;
     }
 
+    void TryEnableEncodeTimelineLocked(unsigned count) {
+        const char* env=std::getenv("PICO_VR_EXTERNAL_TIMELINE");
+        if(!env||std::strcmp(env,"1")!=0||!has_timeline_sem_||!pfn_get_sem_fd_)return;
+        auto props=reinterpret_cast<PFN_vkGetPhysicalDeviceExternalSemaphoreProperties>(pfn_get_inst_(instance_,"vkGetPhysicalDeviceExternalSemaphoreProperties"));
+        if(!props)return;
+        VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};type.semaphoreType=VK_SEMAPHORE_TYPE_TIMELINE;
+        VkPhysicalDeviceExternalSemaphoreInfo query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO};
+        query.pNext=&type;query.handleType=VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+        VkExternalSemaphoreProperties support{VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};props(phys_,&query,&support);
+        if(!(support.externalSemaphoreFeatures&VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT))return;
+        for(unsigned slot=0;slot<count;++slot){
+            VkExportSemaphoreCreateInfo ext{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
+            ext.handleTypes=VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+            type.pNext=&ext;
+            VkSemaphoreCreateInfo ci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};ci.pNext=&type;
+            VkSemaphore sem=VK_NULL_HANDLE;
+            if(pfn_create_sem_(device_,&ci,nullptr,&sem)!=VK_SUCCESS)continue;
+            VkSemaphoreGetFdInfoKHR get{VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR};get.semaphore=sem;get.handleType=VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+            int fd=-1;
+            if(pfn_get_sem_fd_(device_,&get,&fd)==VK_SUCCESS && fd>=0 && nvenc_.ImportStereoTimeline(slot,fd)) {
+                encode_timeline_[slot]=sem;
+            } else {
+                if(fd>=0)::close(fd);
+                pfn_destroy_sem_(device_,sem,nullptr);
+            }
+        }
+        if(auto* log=vr::VRDriverLog()) {
+            char msg[128];std::snprintf(msg,sizeof(msg),"[pico_linux] External encode timeline: slots=%d,%d\n",int(encode_timeline_[0]!=VK_NULL_HANDLE),int(encode_timeline_[1]!=VK_NULL_HANDLE));log->Log(msg);
+        }
+    }
+
     void DestroyNvencExportLocked() {
         DrainAsyncNvencLocked();
         InvalidateFusedDescriptorsLocked();
         nvenc_.Shutdown();
+        for(unsigned slot=0;slot<2;++slot){
+            if(device_&&encode_timeline_[slot])pfn_destroy_sem_(device_,encode_timeline_[slot],nullptr);
+            encode_timeline_[slot]=VK_NULL_HANDLE;encode_timeline_state_[slot]={};
+        }
         if (device_) {
             if (nvenc_export_buf_ && pfn_destroy_buf_)
                 pfn_destroy_buf_(device_, nvenc_export_buf_, nullptr);
@@ -5030,6 +5104,7 @@ private:
         LoadDev(pfn_destroy_sem_, "vkDestroySemaphore");
         LoadDev(pfn_wait_sems_, "vkWaitSemaphores");
         LoadDev(pfn_import_sem_fd_, "vkImportSemaphoreFdKHR");
+        LoadDev(pfn_get_sem_fd_,"vkGetSemaphoreFdKHR");
     }
 
     // Lock ordering: enc_mu_ -> present_mu_ -> dp_meta_mu_ (job_mu_ and vsync_mu_ are leaf locks).
@@ -5090,6 +5165,8 @@ private:
 
     bool fused_failed_ = false;
     bool nvenc_external_owned_[2]{};
+    VkSemaphore encode_timeline_[2]{};
+    pico_nv12::ExternalTimelineSlot encode_timeline_state_[2]{};
     VkBuffer nvenc_second_buf_=VK_NULL_HANDLE;
     VkDeviceMemory nvenc_second_mem_=VK_NULL_HANDLE;
     unsigned next_nvenc_slot_=0;
@@ -5345,6 +5422,7 @@ private:
     PFN_vkDestroySemaphore pfn_destroy_sem_ = nullptr;
     PFN_vkWaitSemaphores pfn_wait_sems_ = nullptr;
     PFN_vkImportSemaphoreFdKHR pfn_import_sem_fd_ = nullptr;
+    PFN_vkGetSemaphoreFdKHR pfn_get_sem_fd_=nullptr;
 };
 
 class PicoHmdDevice : public vr::ITrackedDeviceServerDriver,

@@ -12,6 +12,7 @@
 #pragma once
 
 #include "third_party/nvEncodeAPI.h"
+#include "cuda_timeline_abi.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -341,6 +342,40 @@ public:
         return true;
     }
 
+    // Import timeline semaphores in the encoder's existing CUDA context.
+    // CUDA takes ownership of fd on successful import.
+    bool ImportStereoTimeline(unsigned slot,int& fd) {
+        if(!ready_||desktop_pitch_||slot>1||fd<0||stereo_timeline_[slot]||!PushCtx())return false;
+        timeline_import_=reinterpret_cast<decltype(timeline_import_)>(::dlsym(cuda_lib_,"cuImportExternalSemaphore"));
+        timeline_wait_=reinterpret_cast<decltype(timeline_wait_)>(::dlsym(cuda_lib_,"cuWaitExternalSemaphoresAsync"));
+        timeline_signal_=reinterpret_cast<decltype(timeline_signal_)>(::dlsym(cuda_lib_,"cuSignalExternalSemaphoresAsync"));
+        timeline_destroy_=reinterpret_cast<decltype(timeline_destroy_)>(::dlsym(cuda_lib_,"cuDestroyExternalSemaphore"));
+        timeline_sync_=reinterpret_cast<decltype(timeline_sync_)>(::dlsym(cuda_lib_,"cuStreamSynchronize"));
+        bool ok=false;
+        if(timeline_import_&&timeline_wait_&&timeline_signal_&&timeline_destroy_&&timeline_sync_) {
+            TimelineHandleDesc desc{};desc.type=kTimelineFdType;desc.handle.fd=fd;
+            ok=timeline_import_(&stereo_timeline_[slot],&desc)==CUDA_SUCCESS;
+            if(ok)fd=-1;else stereo_timeline_[slot]=nullptr;
+        }
+        PopCtx();return ok;
+    }
+    bool WaitStereoTimeline(unsigned slot,uint64_t value) {
+        if(slot>1||!value||!stereo_timeline_[slot]||!PushCtx())return false;
+        TimelineWaitParams params{};params.params.value=value;
+        // NVENC is a separate engine, not an ordinary CUDA stream kernel.
+        // Complete the CUDA wait before mapping/submitting an encoder input.
+        bool ok=timeline_wait_(&stereo_timeline_[slot],&params,1,nullptr)==CUDA_SUCCESS;
+        if(ok)ok=timeline_sync_(nullptr)==CUDA_SUCCESS;
+        PopCtx();return ok;
+    }
+    bool SignalStereoTimeline(unsigned slot,uint64_t value) {
+        if(slot>1||!value||!stereo_timeline_[slot]||!PushCtx())return false;
+        TimelineSignalParams params{};params.params.value=value;
+        bool ok=timeline_signal_(&stereo_timeline_[slot],&params,1,nullptr)==CUDA_SUCCESS;
+        if(ok)ok=timeline_sync_(nullptr)==CUDA_SUCCESS;
+        PopCtx();return ok;
+    }
+
     // Synchronous single-eye path (also used by the native desktop encoder).
     bool EncodeEye(int eye, bool force_idr, std::vector<uint8_t>& out_nal, bool& out_is_idr, bool snapshot=false) {
         out_nal.clear();
@@ -423,6 +458,7 @@ public:
         if (cu_ctx_ && pfn_cu_ctx_push_) {
             pfn_cu_ctx_push_(cu_ctx_);
         }
+        for(auto& sem:stereo_timeline_) {if(sem && timeline_destroy_)timeline_destroy_(sem);sem=nullptr;}
         if(snapshot_registered_ && eyes_[0].encoder && nv_fns_.nvEncUnregisterResource)
             nv_fns_.nvEncUnregisterResource(eyes_[0].encoder,snapshot_registered_);
         snapshot_registered_=nullptr;
@@ -808,6 +844,12 @@ private:
     using PFN_cuMemFree = CUresult (*)(CUdeviceptr);
     using PFN_NvEncodeAPICreateInstance = NVENCSTATUS (*)(NV_ENCODE_API_FUNCTION_LIST*);
 
+    void* stereo_timeline_[2]{};
+    CUresult (*timeline_import_)(void**,const TimelineHandleDesc*)=nullptr;
+    CUresult (*timeline_wait_)(void* const*,const TimelineWaitParams*,unsigned,void*)=nullptr;
+    CUresult (*timeline_signal_)(void* const*,const TimelineSignalParams*,unsigned,void*)=nullptr;
+    CUresult (*timeline_destroy_)(void*)=nullptr;
+    CUresult (*timeline_sync_)(void*)=nullptr;
     void* cuda_lib_ = nullptr;
     void* nvenc_lib_ = nullptr;
     bool libs_loaded_ = false;
