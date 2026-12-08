@@ -1,5 +1,6 @@
 //! Desktop adaptation policy, independent of the capture backend.
 use crate::transport::tcp::DesktopNetworkFeedback;
+use std::time::Duration;
 
 /// Fast backoff / slow recovery for low-RTT local Wi-Fi. The requested
 /// bitrate is a hard ceiling, not the advertised PHY link rate.
@@ -69,6 +70,15 @@ impl GpuPacing {
         let max = fps.clamp(1, 144);
         Self { max, fps: max, ema_us: 0, busy: 0, healthy: 0 }
     }
+    /// PipeWire cannot renegotiate its producer FPS cheaply. When the measured
+    /// GPU budget reduces our target, defer draining until the next capture
+    /// slot. The C capture helper drains to newest and merges discarded damage.
+    /// Do not pace healthy streams twice: their producer already limits FPS.
+    pub(super) fn capture_delay(&self, elapsed: Duration) -> Duration {
+        if self.fps >= self.max { return Duration::ZERO; }
+        Duration::from_micros(1_000_000 / u64::from(self.fps)).saturating_sub(elapsed)
+    }
+
     pub(super) fn sample(&mut self, processing_us: u64) -> Option<u32> {
         if processing_us == 0 { return None; }
         self.ema_us = if self.ema_us == 0 { processing_us } else {
@@ -171,6 +181,18 @@ mod tests {
         for _ in 0..100 { p.sample(50_000); }
         assert_eq!(p.fps, 24);
     }
+    #[test]
+    fn pipewire_gpu_pacing_only_defers_when_overloaded() {
+        let mut p = GpuPacing::new(90);
+        assert_eq!(p.capture_delay(Duration::ZERO), Duration::ZERO);
+        for _ in 0..8 { p.sample(13_000); }
+        assert_eq!(p.fps, 72);
+        assert_eq!(p.capture_delay(Duration::from_millis(10)), Duration::from_micros(3888));
+        assert_eq!(p.capture_delay(Duration::from_millis(14)), Duration::ZERO);
+        for _ in 0..100 { p.sample(2000); }
+        assert_eq!(p.capture_delay(Duration::ZERO), Duration::ZERO);
+    }
+
     #[test]
     fn damage_workgroups_include_chroma_and_filter_margin() {
         let a = DamageRect::from_xywh(32, 16, 1, 1).unwrap();

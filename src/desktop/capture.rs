@@ -91,6 +91,14 @@ pub fn strip_leading_aud(codec: VideoCodecType, au: Bytes) -> Bytes {
 }
 
 pub(super) fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u32, au: Bytes) -> Bytes {
+    // Preserve existing zero-copy ownership transfer for Raw fallback encoders.
+    if package_type.kind == PackageType::KRaw { return au; }
+    package_desktop_au_slice(package_type, frame_index, &au)
+}
+
+/// Native NVENC lends its access unit until the next encode. Copy it directly
+/// into the final packet instead of allocating a second intermediate Bytes.
+pub(super) fn package_desktop_au_slice(package_type: VideoPacketFormat, frame_index: u32, au: &[u8]) -> Bytes {
     match package_type.kind {
         PackageType::KDynamicExtension => {
             // No tracked pose or capture/encode timestamp is available here for a
@@ -107,9 +115,9 @@ pub(super) fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u
                     finish_timestamp_ms: t_ms,
                 },
             ];
-            package_type.serialize_extensions(frame_index, &exts, &au)
+            package_type.serialize_extensions(frame_index, &exts, au)
         }
-        PackageType::KRaw => au,
+        PackageType::KRaw => Bytes::copy_from_slice(au),
         _ => {
             // 10.6.6 headsets (PICO 4 Ultra) compute `(hmd_uptime_ns - timestamp_ns) / 1e6` at
             // `0x20..0x28` and check both `0x28..0x30` stats `>= 1`. Never pass PC Unix epoch
@@ -130,7 +138,7 @@ pub(super) fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u
                 stat_encode_finish,
                 stat_present_cost: 0,
             };
-            hdr.serialize_versioned(&au, package_type.legacy_dynamic)
+            hdr.serialize_versioned(au, package_type.legacy_dynamic)
         }
     }
 }
@@ -2556,6 +2564,17 @@ mod direct_screencopy_tests {
             VideoCodecType::KH265,
             false,
         ));
+    }
+
+    #[test]
+    fn borrowed_native_access_unit_matches_owned_packet_for_10x() {
+        let au = Bytes::from_static(&[0, 0, 0, 1, 0x40, 1, 0xAB]);
+        for kind in [PackageType::KDynamic, PackageType::KDynamicExtension, PackageType::KRaw] {
+            let format = VideoPacketFormat { kind, legacy_dynamic: true };
+            assert_eq!(package_desktop_au_slice(format, 42, &au), package_desktop_au(format, 42, au.clone()));
+        }
+        let raw = VideoPacketFormat { kind: PackageType::KRaw, legacy_dynamic: true };
+        assert_eq!(package_desktop_au(raw, 42, au.clone()).as_ptr(), au.as_ptr());
     }
 
     #[test]

@@ -7,13 +7,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, atomic::{AtomicBool, AtomicU8, Ordering}};
 use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
-use bytes::Bytes;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 use crate::media::{dynamic_packet::VideoPacketFormat, encoder::{VideoEncoderConfig, is_keyframe_au}};
 use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
 use crate::transport::tcp::PeerSender;
-use super::{capture::package_desktop_au, desktop_adaptation::{DesktopAbr, DamageTracker, GpuPacing},
+use super::{capture::package_desktop_au_slice, desktop_adaptation::{DesktopAbr, DamageTracker, GpuPacing},
     virtual_display::PipeWireSource, vulkan_nv12::{VulkanNv12Context, VulkanNv12Stream, drm_fourcc_to_vk}};
 
 #[repr(C)]
@@ -105,7 +104,10 @@ impl Worker {
         let mut capture_deferred = 0u64;
         let mut partial_frames = 0u64;
         let mut last_full = started;
-        let mut recent_convert_us = 0u64;
+        let mut pending_conversion_us: Option<u64> = None;
+        let mut last_conversion_start = last_encode;
+        let mut gpu_deferred = 0u64;
+        let mut unbound_deferred = 0u64;
         let mut pacing = GpuPacing::new(self.cfg.fps);
         let mut convert_us = 0u128;
         let mut encoded = 0u64;
@@ -123,9 +125,23 @@ impl Worker {
             let channel_before = self.channel.load(Ordering::Relaxed);
             let pending_before = channel_before != 0 && self.sender.desktop_network_feedback(channel_before)
                 .is_some_and(|f| f.pending_frames > 0);
+            // Warm one frame, then wait for the actual media channel. Avoid
+            // hammering the compositor/GPU while negotiation is pending.
+            if channel_before == 0 && cached {
+                unbound_deferred += 1;
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            let pacing_delay = if adaptive_gpu && cached && matches!(&cap, ActiveCapture::PipeWire(_)) {
+                pacing.capture_delay(last_conversion_start.elapsed())
+            } else { Duration::ZERO };
             let (ready, inverted) = if dirty && pending_before {
                 capture_deferred += 1;
                 std::thread::sleep(Duration::from_millis(1));
+                (false, false)
+            } else if !pacing_delay.is_zero() {
+                gpu_deferred += 1;
+                std::thread::sleep(pacing_delay.min(Duration::from_millis(5)));
                 (false, false)
             } else { match &mut cap {
                 ActiveCapture::PipeWire(p) => {
@@ -149,6 +165,7 @@ impl Worker {
                 let changed = damage.changed(frame.damage);
                 if !cached || !damage_enabled || changed {
                     let convert_start = Instant::now();
+                    last_conversion_start = convert_start;
                     let (fmt, swap) = drm_fourcc_to_vk(frame.fourcc).ok_or_else(|| anyhow::anyhow!("{}", crate::i18n::tr("unsupported RGB format", "不支持的 RGB 格式")))?;
                     if frame.fd >= 0 {
                         // Without SyncTimeline negotiation this is implicit DMA-BUF
@@ -189,7 +206,7 @@ impl Worker {
                         vk.convert_shm(pixels, frame.width, frame.height, frame.stride, fmt, self.transform, inverted, swap)?;
                     }
                     let elapsed = convert_start.elapsed().as_micros();
-                    recent_convert_us = elapsed.min(u128::from(u64::MAX)) as u64;
+                    pending_conversion_us = Some(elapsed.min(u128::from(u64::MAX)) as u64);
                     convert_us += elapsed;
                     convert_max_us = convert_max_us.max(elapsed);
                     converted += 1;
@@ -204,11 +221,15 @@ impl Worker {
             if channel != last_channel {
                 last_channel = channel;
                 need_idr = true;
+                let previous_rate = abr.current;
                 abr = DesktopAbr::new(self.cfg.bitrate_kbps);
                 last_channel_feedback = 0;
                 queue_skips = 0;
-                // Reapply the current rate on channel changes to avoid stale controller state.
-                if unsafe { pico_nvenc_bitrate(enc.0, abr.current) } == 0 { bail!("{}", crate::i18n::tr("NVENC bitrate reset failed", "NVENC 码率重置失败")); }
+                // Initial channel binding already uses the requested rate. Avoid
+                // a redundant NVENC reconfigure (and possible driver stall).
+                if previous_rate != abr.current && unsafe { pico_nvenc_bitrate(enc.0, abr.current) } == 0 {
+                    bail!("{}", crate::i18n::tr("NVENC bitrate reset failed", "NVENC 码率重置失败"));
+                }
             }
             if self.force.swap(false, Ordering::AcqRel) { need_idr = true; }
             // Check the actual per-channel queue before NVENC creates a reference.
@@ -249,28 +270,34 @@ impl Worker {
             }
             let encode_elapsed = encode_start.elapsed().as_micros();
             encode_us += encode_elapsed;
-            if adaptive_gpu && ready && dirty && let ActiveCapture::Wayland(w) = &mut cap {
-                if let Some(fps) = pacing.sample(recent_convert_us.saturating_add(encode_elapsed.min(u128::from(u64::MAX)) as u64)) {
-                    w.set_fps(fps);
-                    debug!(%output, fps, max_fps = self.cfg.fps, "{}", crate::i18n::tr("adaptive desktop GPU pacing", "桌面 GPU 自适应帧率调整"));
-                }
+            // Sample only when the encoded surface contains a new conversion,
+            // including cached frames delayed by transport. Static heartbeat/IDR
+            // and wait time are not processing work. Both capture backends adapt.
+            if let Some(convert_us) = pending_conversion_us.take()
+                && adaptive_gpu
+                && let Some(fps) = pacing.sample(convert_us.saturating_add(encode_elapsed.min(u128::from(u64::MAX)) as u64))
+            {
+                if let ActiveCapture::Wayland(w) = &mut cap { w.set_fps(fps); }
+                debug!(%output, fps, max_fps = self.cfg.fps, "{}", crate::i18n::tr("adaptive desktop GPU pacing", "桌面 GPU 自适应帧率调整"));
             }
             encoded += 1;
-            let au = Bytes::copy_from_slice(unsafe { std::slice::from_raw_parts(ptr, len) });
-            let keyframe = is_keyframe_au(self.cfg.codec, &au);
+            // NVENC's C++ access-unit storage remains valid until the next
+            // encode. Only the final owned transport packet escapes this scope.
+            let au = unsafe { std::slice::from_raw_parts(ptr, len) };
+            let keyframe = is_keyframe_au(self.cfg.codec, au);
             if force_idr && !keyframe { bail!("{}", crate::i18n::tr("NVENC failed forced IDR", "NVENC 未能生成强制 IDR 帧")); }
             if keyframe { last_idr = Instant::now(); idrs += 1; }
             last_encode = Instant::now();
-            let pkt = package_desktop_au(self.package, self.frame_index, au);
+            let pkt = package_desktop_au_slice(self.package, self.frame_index, au);
             self.frame_index = self.frame_index.wrapping_add(1);
             let packet_bytes = pkt.len() as u64;
-            let accepted = self.sender.try_send_native_desktop_frame(channel, pkt, keyframe, self.cfg.fps);
+            let accepted = self.sender.try_send_native_desktop_frame(channel, pkt, keyframe, pacing.fps);
             need_idr = !accepted;
             dirty = false;
             if accepted { sent += 1; bytes_sent += packet_bytes; } else { rejected += 1; }
             if report_at.elapsed() >= Duration::from_secs(5) {
                 debug!(%output, channel, sent, skipped, preencode_skipped, capture_deferred, idrs, rejected,
-                    partial_frames, capture_fps = pacing.fps,
+                    partial_frames, gpu_deferred, unbound_deferred, capture_fps = pacing.fps,
                     kbps = abr.current, target_kbps = self.cfg.bitrate_kbps,
                     actual_kbps = (bytes_sent * 8) / report_at.elapsed().as_millis().max(1) as u64,
                     convert_max_us = convert_max_us as u64,
@@ -280,6 +307,7 @@ impl Worker {
                 report_at = Instant::now();
                 sent = 0; skipped = 0; preencode_skipped = 0; converted = 0; convert_us = 0; encoded = 0; encode_us = 0;
                 convert_max_us = 0; idrs = 0; rejected = 0; bytes_sent = 0; capture_deferred = 0; partial_frames = 0;
+                gpu_deferred = 0; unbound_deferred = 0;
             }
         }
         Ok(())
