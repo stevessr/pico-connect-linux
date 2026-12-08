@@ -37,6 +37,7 @@
 #include "tile_tuner.h"
 #include "external_timeline_slot.h"
 #include "frame_read_tracker.h"
+#include "capture_completion.h"
 #include "vr_perf_cache.h"
 #include "stereo_nv12_layout.h"
 #include "single_flight_worker.h"
@@ -1989,10 +1990,11 @@ private:
         if(!device_||!fence_||!pfn_wait_fences_)return false;
         VkResult result=VK_NOT_READY;
         if(deferred_retire_outstanding_) {
-            if(timeout==0 && !capture_retire_worker_.Ready())return false;
-            capture_retire_worker_.Wait();
+            pico_nv12::CaptureCompletion::Result completed{};
+            if(!capture_completion_.Get(completed,timeout!=0))return false;
             deferred_retire_outstanding_=false;
-            result=deferred_retire_result_;
+            result=static_cast<VkResult>(completed.status);
+            deferred_retire_time_=completed.time;
         }
         if(result!=VK_SUCCESS && result!=VK_ERROR_DEVICE_LOST) {
             result=pfn_wait_fences_(device_,1,&fence_,VK_TRUE,timeout);
@@ -3373,7 +3375,7 @@ private:
         // required before issuing CUDA's external wait, since the latter has
         // no timeout if a GPU/driver fails to produce the ready signal.
         bool early_encoded=false,async_failed=false,async_stale=false;
-        if(early_timeline_dispatch_ && use_async && timeline &&
+        if(early_timeline_dispatch_ && use_async && (timeline || deferred_capture_) &&
             (!async_outstanding_ || async_nvenc_worker_.Ready())) {
             async_failed=!DrainAsyncNvencLocked();
             async_wait_us_=0;
@@ -3382,9 +3384,20 @@ private:
                 const std::array<float,2> gl{used_gaze_l[0],used_gaze_l[1]};
                 const std::array<float,2> gr{used_gaze_r[0],used_gaze_r[1]};
                 async_encode_result_=EncodeFrameResult::Failed;async_encode_us_=0;
+                const bool defer=deferred_capture_;
+                const uint64_t timeout=strict_read_hold_?UINT64_MAX:200'000'000ULL;
+                if(defer)capture_completion_.Reset();
                 if(async_nvenc_worker_.Submit([this,job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
-                    gl,gr,encode_slot,timeline,ready_value,t_submit] {
-                    if(!WaitEncodeTimeline(timeline,ready_value,200'000'000ULL)){
+                    gl,gr,encode_slot,timeline,ready_value,t_submit,defer,timeout] {
+                    if(defer) {
+                        // A single bounded fence wait serves BOTH capture retirement
+                        // and encoder readiness. Do not hold the completion latch
+                        // until NVENC or socket transmission finishes.
+                        const VkResult result=pfn_wait_fences_(device_,1,&fence_,VK_TRUE,timeout);
+                        capture_completion_.Publish(result,std::chrono::steady_clock::now());
+                        if(result==VK_SUCCESS || result==VK_ERROR_DEVICE_LOST)MarkRead(job.frame);
+                        if(result!=VK_SUCCESS){++early_timeline_timeouts_;return;}
+                    } else if(!WaitEncodeTimeline(timeline,ready_value,200'000'000ULL)){
                         ++early_timeline_timeouts_;return;
                     }
                     const auto ready=std::chrono::steady_clock::now();
@@ -3408,22 +3421,12 @@ private:
             deferred_capture_profile_.adapt=adapt_frame;
             deferred_capture_profile_.mask=variant_mask;
             deferred_capture_profile_.submitted=t_submit;
-            deferred_retire_result_=VK_NOT_READY;
-            const auto frame=job.frame;
-            const auto timeout=strict_read_hold_?UINT64_MAX:200'000'000ULL;
-            if(capture_retire_worker_.Submit([this,frame,timeout]{
-                deferred_retire_result_=pfn_wait_fences_(device_,1,&fence_,VK_TRUE,timeout);
-                deferred_retire_time_=std::chrono::steady_clock::now();
-                if(deferred_retire_result_==VK_SUCCESS || deferred_retire_result_==VK_ERROR_DEVICE_LOST)
-                    MarkRead(frame);
-            })) {
-                deferred_retire_outstanding_=true;
-                deferred_profile_pending_=true;
-                ++deferred_capture_submits_;
-                // Capture fence/profile now belongs to the completion path.
-                // The command buffer and descriptors are not reusable yet.
-                return true;
-            }
+            deferred_retire_outstanding_=true;
+            deferred_profile_pending_=true;
+            ++deferred_capture_submits_;
+            // The encoder worker owns the fence wait until it publishes the
+            // completion milestone. It can continue encoding independently.
+            return true;
         }
 
         if(!RetireCaptureFenceLocked(200'000'000ULL)) {
@@ -3857,9 +3860,7 @@ private:
 
     void ShutdownLocked() {
         // No worker may retain a VkFence/device after destruction.
-        if(deferred_retire_outstanding_)capture_retire_worker_.Wait();
         if(deferred_profile_pending_)RetireCaptureFenceLocked(UINT64_MAX);
-        capture_retire_worker_.Stop();
         if (device_ && pfn_dev_wait_idle_) {
             pfn_dev_wait_idle_(device_);
         }
@@ -5242,8 +5243,7 @@ private:
     uint64_t capture_fence_frame_=0;
     bool deferred_capture_=false,capture_device_lost_=false;
     bool deferred_retire_outstanding_=false,deferred_profile_pending_=false;
-    pico_nv12::SingleFlightWorker capture_retire_worker_;
-    VkResult deferred_retire_result_=VK_NOT_READY;
+    pico_nv12::CaptureCompletion capture_completion_;
     std::chrono::steady_clock::time_point deferred_retire_time_{};
     DeferredCaptureProfile deferred_capture_profile_;
     uint64_t deferred_capture_us_sum_=0,deferred_capture_samples_=0;
