@@ -1000,6 +1000,30 @@ impl Drop for VrTrackingHub {
     }
 }
 
+// PICO firmware reports IPD in metres; also accept an unambiguous
+// millimetre representation, never arbitrary scaling.
+fn normalize_ipd(raw:f32)->Option<f32>{
+    if !raw.is_finite(){return None;}
+    let m=if (40.0..=90.0).contains(&raw){raw*0.001}else{raw};
+    (0.04..=0.09).contains(&m).then_some(m)
+}
+fn eye_pair_ipd(l:[f32;3],r:[f32;3])->Option<f32>{
+    if !l.iter().chain(r.iter()).all(|v|v.is_finite() && v.abs()<=0.25) || l[0]>=r[0]{return None;}
+    let d=(0..3).map(|i|(r[i]-l[i]).powi(2)).sum::<f32>().sqrt();
+    (0.04..=0.09).contains(&d).then_some(d)
+}
+fn rescale_eye_pair(l:[f32;3],r:[f32;3],ipd:f32)->([f32;3],[f32;3]){
+    if let Some(old)=eye_pair_ipd(l,r){
+        let mut a=[0.;3];let mut b=[0.;3];
+        for i in 0..3{
+            let center=(l[i]+r[i])*0.5;
+            let half=(r[i]-l[i])*0.5*ipd/old;
+            a[i]=center-half;b[i]=center+half;
+        }
+        (a,b)
+    }else{([-ipd*0.5,0.,0.],[ipd*0.5,0.,0.])}
+}
+
 impl VrTrackingHub {
     pub fn new() -> Arc<Self> {
         let (ipc_tx, _) = broadcast::channel(128);
@@ -1400,9 +1424,19 @@ impl VrTrackingHub {
                 }
             }
         }
-        let (Some(lp), Some(rp)) = (left_pose, right_pose) else {
+        let (Some(mut lp), Some(mut rp)) = (left_pose, right_pose) else {
             return;
         };
+        // Eye locations must be local to the head, in metres, and form a
+        // plausible stereo pair. Never forward world-space or empty poses.
+        let Some(ipd)=eye_pair_ipd(lp.position,rp.position) else {
+            debug!(left=?lp.position,right=?rp.position,"Rejected invalid eye-to-head geometry");
+            return;
+        };
+        for q in [&mut lp.orientation,&mut rp.orientation] {
+            let len=q.iter().map(|v|v*v).sum::<f32>().sqrt();
+            for v in q.iter_mut(){*v/=len;}
+        }
         let mut changed = false;
         let mut first = false;
         {
@@ -1411,6 +1445,7 @@ impl VrTrackingHub {
                 a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > 1e-4)
             };
             if !st.eye_to_head_valid
+                || (st.ipd-ipd).abs()>1e-4
                 || diff(&st.left_eye_pos, &lp.position)
                 || diff(&st.left_eye_rot, &lp.orientation)
                 || diff(&st.right_eye_pos, &rp.position)
@@ -1418,6 +1453,7 @@ impl VrTrackingHub {
             {
                 first = !st.eye_to_head_valid;
                 st.eye_to_head_valid = true;
+                st.ipd=ipd;
                 st.left_eye_pos = lp.position;
                 st.left_eye_rot = lp.orientation;
                 st.right_eye_pos = rp.position;
@@ -1427,6 +1463,7 @@ impl VrTrackingHub {
         }
         if first || changed {
             debug!(
+                ipd_mm=ipd*1000.0,
                 left_pos = ?lp.position,
                 left_rot = ?lp.orientation,
                 right_pos = ?rp.position,
@@ -1525,9 +1562,26 @@ impl VrTrackingHub {
     }
 
     pub fn on_ipd_changed(&self, ev: &IpdChangedEvent) {
-        self.state.write().unwrap().ipd = ev.ipd;
-        debug!(ipd_mm = ev.ipd * 1000.0, "{}", crate::i18n::tr("HMD IPD updated", "头显瞳距 IPD 已更新"));
+        let Some(ipd)=normalize_ipd(ev.ipd) else {
+            debug!(raw_ipd=ev.ipd,"Rejected invalid HMD IPD");
+            return;
+        };
+        {
+            let mut st=self.state.write().unwrap();
+            if (st.ipd-ipd).abs()<=1e-4 && st.eye_to_head_valid{return;}
+            // Preserve the measured midpoint and baseline direction if available.
+            // An IPD-only event is sufficient to establish symmetric eye offsets.
+            let (l,r)=rescale_eye_pair(st.left_eye_pos,st.right_eye_pos,ipd);
+            if !st.eye_to_head_valid {
+                st.left_eye_rot=[0.,0.,0.,1.];
+                st.right_eye_rot=[0.,0.,0.,1.];
+            }
+            st.left_eye_pos=l;st.right_eye_pos=r;
+            st.eye_to_head_valid=true;st.ipd=ipd;
+        }
+        debug!(ipd_mm = ipd * 1000.0, "{}", crate::i18n::tr("HMD IPD updated", "头显瞳距 IPD 已更新"));
         self.bridge_notify.notify_one();
+        self.broadcast_ipc();
     }
 
     pub fn on_battery_volumes(&self, ev: &DeviceBatteryVolumesEvent) {
@@ -2759,6 +2813,26 @@ fn render_vr_horizon_frame(
 mod tests {
     use super::*;
     use crate::proto::ps_rpc::{HandAimState, HandJointLocation, Pose, Quaternion, Vector};
+
+    #[test]
+    fn ipd_only_updates_both_eye_transforms_and_rejects_invalid_values(){
+        let hub=VrTrackingHub::new();
+        hub.on_ipd_changed(&IpdChangedEvent{ipd:68.0,..Default::default()});
+        let snap=hub.snapshot();
+        assert!(snap.eye_to_head_valid);
+        assert!((snap.ipd-0.068).abs()<1e-6);
+        assert!((snap.left_eye_pos[0]+0.034).abs()<1e-6);
+        assert!((snap.right_eye_pos[0]-0.034).abs()<1e-6);
+        hub.on_ipd_changed(&IpdChangedEvent{ipd:f32::NAN,..Default::default()});
+        assert!((hub.snapshot().ipd-0.068).abs()<1e-6);
+        assert_eq!(normalize_ipd(0.0),None);
+        assert_eq!(eye_pair_ipd([0.;3],[0.;3]),None);
+        assert_eq!(eye_pair_ipd([1.,0.,0.],[1.064,0.,0.]),None);
+        let (l,r)=rescale_eye_pair([-0.030,0.01,0.02],[0.034,0.01,0.02],0.070);
+        assert!((eye_pair_ipd(l,r).unwrap()-0.070).abs()<1e-6);
+        assert!(((l[0]+r[0])*0.5-0.002).abs()<1e-6);
+        assert_eq!(l[1],0.01);
+    }
 
     #[test]
     fn seamless_controller_to_hand_and_back_switch() {

@@ -2,6 +2,7 @@ pub mod capture;
 pub mod backend;
 pub mod cursor;
 pub mod display;
+pub(crate) mod dynamic_resolution;
 pub mod evdev_pch;
 pub mod input;
 pub mod keyboard;

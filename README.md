@@ -79,6 +79,12 @@ programs.pico-connect-linux = {
    cargo build --release
    ./steamvr-driver/build.sh
    ```
+
+   On Arch/CachyOS the driver script detects `~/openvr-sdk/headers` and standard system include directories.
+   OpenVR v2.15.6 is the pinned baseline for SteamVR IPC resource manager `_003`.
+   Newer SDK headers exposing `_004` are also accepted at compile time, but the running SteamVR
+   must expose that exact interface version. For maximum runtime compatibility use v2.15.6.
+   Explicit `OPENVR_INCLUDE` and `VULKAN_INCLUDE` override discovery.
 3. Grant access to input devices and the headset's USB device with the following udev rules (effective after re-login):
 
    ```text

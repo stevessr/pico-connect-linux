@@ -12,7 +12,7 @@ use tracing::{debug, info, warn};
 use crate::media::{dynamic_packet::VideoPacketFormat, encoder::{VideoEncoderConfig, is_keyframe_au}};
 use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
 use crate::transport::tcp::PeerSender;
-use super::{capture::package_desktop_au_slice, desktop_adaptation::{DesktopAbr, DamageTracker, GpuPacing},
+use super::{capture::package_desktop_au_slice, desktop_adaptation::{DesktopAbr, DamageTracker, GpuPacing, RefreshGovernor},
     virtual_display::PipeWireSource, vulkan_nv12::{VulkanNv12Context, VulkanNv12Stream, drm_fourcc_to_vk}};
 
 #[repr(C)]
@@ -33,15 +33,84 @@ unsafe extern "C" {
         error: *mut std::ffi::c_char, error_len: usize) -> *mut c_void;
     fn pico_nvenc_ada_convert(p: *mut c_void, pixels: *const u8, len: usize,
         active_w: u32, src_w: u32, src_h: u32, src_pitch: u32, transform: u32,
-        is_rgb: u32, invert_y: u32) -> i32;
+        is_rgb: u32, invert_y: u32, slot:u32) -> i32;
     fn pico_nvenc_bitrate(p: *mut c_void, kbps: u32) -> i32;
     fn pico_nvenc_frame(p: *mut c_void, idr: i32, data: *mut *const u8, len: *mut usize) -> i32;
+    fn pico_nvenc_import_slot(p:*mut c_void,fd:i32,allocation:u64,bytes:u64)->i32;
+    fn pico_nvenc_enable_snapshot(p:*mut c_void)->i32;
+    fn pico_nvenc_copy_snapshot(p:*mut c_void)->i32;
+    fn pico_nvenc_slot_frame(p:*mut c_void,slot:u32,idr:i32,data:*mut *const u8,len:*mut usize)->i32;
     fn pico_nvenc_close(p: *mut c_void);
 }
 struct Capture(*mut c_void);
 impl Drop for Capture { fn drop(&mut self) { unsafe { pico_pw_close(self.0) } } }
 struct Encoder(*mut c_void);
 impl Drop for Encoder { fn drop(&mut self) { unsafe { pico_nvenc_close(self.0) } } }
+
+// One job and one completion per active screen. In zero-copy mode the
+// reader owns the selected shared surface until completion; the capture
+// worker may write only the other surface. Join before releasing GPU memory.
+struct EncodeJob {channel:u8,idr:bool,index:u32,fps:u32,conversion_us:Option<u64>,snapshot_us:u64,slot:usize}
+fn conversion_slot(zero_copy:bool,in_flight:bool,encoding_slot:usize,latest_slot:usize)->usize{
+    if !zero_copy {0} else if in_flight {1-encoding_slot} else {latest_slot}
+}
+struct EncodeDone {channel:u8,keyframe:bool,accepted:bool,bytes:u64,elapsed_us:u64,conversion_us:Option<u64>,snapshot_us:u64}
+struct Pipeline {
+    jobs:Option<std::sync::mpsc::SyncSender<EncodeJob>>,
+    done:std::sync::mpsc::Receiver<Result<EncodeDone>>,
+    thread:Option<std::thread::JoinHandle<()>>,
+}
+impl Pipeline {
+    fn start(enc:&Encoder,sender:PeerSender,channel:Arc<AtomicU8>,stop:watch::Receiver<bool>,
+             package:VideoPacketFormat,codec:VideoCodecType)->Result<Self>{
+        let(tx,rx)=std::sync::mpsc::sync_channel::<EncodeJob>(1);
+        // At most one pending job, so completion never blocks teardown.
+        let(done_tx,done)=std::sync::mpsc::channel();
+        let address=enc.0 as usize;
+        let thread=std::thread::Builder::new().name("pico-nvenc-reader".into()).spawn(move||{
+            let ptr=address as *mut c_void;
+            while let Ok(job)=rx.recv(){
+                let start=Instant::now();
+                let mut data=std::ptr::null();let mut len=0;
+                let rc=unsafe{pico_nvenc_slot_frame(ptr,job.slot as u32,i32::from(job.idr),&mut data,&mut len)};
+                let elapsed_us=start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                let result=if rc==0 || data.is_null() || len==0 || len>16*1024*1024 {
+                    Err(anyhow::anyhow!("NVENC slot encode failed"))
+                }else{
+                    let au=unsafe{std::slice::from_raw_parts(data,len)};
+                    let keyframe=is_keyframe_au(codec,au);
+                    if job.idr && !keyframe {Err(anyhow::anyhow!("NVENC slot did not emit forced IDR"))}
+                    else {
+                        let pkt=package_desktop_au_slice(package,job.index,au);
+                        let bytes=pkt.len() as u64;
+                        let accepted=!*stop.borrow() && channel.load(Ordering::Acquire)==job.channel &&
+                            sender.try_send_native_desktop_frame(job.channel,pkt,keyframe,job.fps);
+                        Ok(EncodeDone{channel:job.channel,keyframe,accepted,bytes,elapsed_us,conversion_us:job.conversion_us,snapshot_us:job.snapshot_us})
+                    }
+                };
+                if done_tx.send(result).is_err(){break;}
+            }
+        })?;
+        Ok(Self{jobs:Some(tx),done,thread:Some(thread)})
+    }
+    fn submit(&self,job:EncodeJob)->Result<()>{
+        self.jobs.as_ref().ok_or_else(||anyhow::anyhow!("pipeline closed"))?
+            .try_send(job).map_err(|_|anyhow::anyhow!("pipeline slot occupied"))
+    }
+    fn poll(&self)->Result<Option<EncodeDone>>{
+        match self.done.try_recv(){
+            Ok(r)=>r.map(Some),
+            Err(std::sync::mpsc::TryRecvError::Empty)=>Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)=>bail!("NVENC reader stopped"),
+        }
+    }
+}
+impl Drop for Pipeline {
+    fn drop(&mut self){
+        drop(self.jobs.take());
+        if let Some(thread)=self.thread.take(){let _=thread.join();}
+    }
+}
 
 pub(super) enum Source { PipeWire(PipeWireSource), Wayland(String) }
 enum ActiveCapture { PipeWire(Capture), Wayland(super::native_screencopy::Capture) }
@@ -74,6 +143,9 @@ impl Worker {
         };
         let mut input_color = None;
         let mut abr = DesktopAbr::new(self.cfg.bitrate_kbps);
+        // Declared before Encoder: the imported allocation must outlive
+        // CUDA/NVENC registration. Pipeline is declared after Encoder and joins first.
+        let mut secondary_vk:Option<VulkanNv12Stream>=None;
         let mut error = [0 as std::ffi::c_char; 512];
         let enc = Encoder(unsafe { pico_nvenc_open(ctx.device_uuid.as_ptr(), fd.into_raw_fd(),
             vk.mem_alloc_size, vk.buf_size, vk.padded_w, vk.dst_h, vk.y_stride,
@@ -84,6 +156,37 @@ impl Worker {
             warn!(detail = %detail, "{}", crate::i18n::tr("native NVENC initialization failed", "原生 NVENC 初始化失败"));
             bail!("{}", crate::i18n::tr("native NVENC initialization failed", "原生 NVENC 初始化失败"));
         }
+        // Two independent Vulkan/CUDA/NVENC allocations, no GPU snapshot
+        // copy. If external import fails, retain the existing copied pipeline.
+        // "copy" permits A/B tests; disabled remains the established serial path.
+        let mode=std::env::var("PICO_DESKTOP_PIPELINE").unwrap_or_default();
+        let want_pipeline=mode=="1" || mode=="zero-copy" || mode=="copy";
+        if want_pipeline && mode!="copy" && vk.buf_size<=64*1024*1024 {
+            match VulkanNv12Stream::new(ctx.clone(),self.cfg.width,self.cfg.height,self.pad) {
+                Ok((mut second,fd))=>{
+                    if second.padded_w==vk.padded_w && second.dst_h==vk.dst_h && second.y_stride==vk.y_stride
+                        && unsafe{pico_nvenc_import_slot(enc.0,fd.into_raw_fd(),second.mem_alloc_size,second.buf_size)}!=0 {
+                        second.color_flags=vk.color_flags;
+                        secondary_vk=Some(second);
+                    }else{warn!(%output,"second external NV12 import failed; trying copied pipeline");}
+                }
+                Err(e)=>warn!(%output,err=%e,"second Vulkan NV12 allocation failed; trying copied pipeline"),
+            }
+        }
+        let external_registered=secondary_vk.is_some();
+        let pipeline=if want_pipeline && (external_registered || unsafe{pico_nvenc_enable_snapshot(enc.0)}!=0) {
+            match Pipeline::start(&enc,self.sender.clone(),self.channel.clone(),self.stop.clone(),self.package,self.cfg.codec){
+                Ok(p)=>{info!(%output,slots=2,zero_copy=external_registered,"native desktop overlapping pipeline");Some(p)}
+                Err(e)=>{warn!(%output,err=%e,"NVENC reader unavailable; serial fallback");None}
+            }
+        }else{None};
+        let zero_copy=external_registered && pipeline.is_some();
+        let mut latest_slot=0usize;
+        let mut encoding_slot=0usize;
+        let mut slot_cached=[false;2];
+        let mut in_flight=false;
+        let mut snapshot_total_us=0u128;
+        let mut overlap_frames=0u64;
         let mut cap = match &mut self.source {
             Source::PipeWire(pw) => {
                 let fd = pw.pw_fd.take().map_or(-1, IntoRawFd::into_raw_fd);
@@ -108,6 +211,7 @@ impl Worker {
         // Hardware validation is pending: explicitly opt in. The first frame
         // uses Vulkan to establish external ownership of the exported buffer.
         let mut ada_ptx = std::env::var_os("PICO_DESKTOP_CUDA_PTX").is_some_and(|v| v == "1");
+        let scale_enabled = std::env::var_os("PICO_DESKTOP_CUDA_SCALE").is_some_and(|v| v == "1");
         let mut ada_logged = false;
         let mut ada_frames = 0u64;
         let mut ada_graph_frames = 0u64;
@@ -116,7 +220,7 @@ impl Worker {
         let mut need_idr = true;
         let mut last_channel = 0;
         let mut format = None;
-        let mut imported = HashMap::new();
+        let mut imported = [HashMap::new(),HashMap::new()];
         let mut skipped: u64 = 0;
         let mut sent: u64 = 0;
         let mut report_at = started;
@@ -146,14 +250,27 @@ impl Worker {
         let mut shared_cap = self.cfg.fps;
         let mut effective_fps = self.cfg.fps;
         let mut budget_percent = 100;
-        let mut budget_checked = started - Duration::from_secs(1);
+        let mut budget_checked = started.checked_sub(Duration::from_secs(1)).unwrap_or(started);
+        let dynamic_refresh=std::env::var_os("PICO_DESKTOP_DYNAMIC_REFRESH").is_none_or(|v|v!="0");
+        let (rates,vrr_supported,vrr_enabled)=match &self.source{
+            Source::Wayland(name)=>super::niri::Layout::query().ok().and_then(|l|l.refresh_capabilities(name)).unwrap_or_default(),
+            Source::PipeWire(_)=>(vec![],false,false),
+        };
+        let mut refresh=RefreshGovernor::new(self.cfg.fps,&rates);
+        debug!(%output,?rates,vrr_supported,vrr_enabled,dynamic_refresh,"desktop refresh capabilities");
         let partial_damage = damage_enabled && std::env::var_os("PICO_DESKTOP_PARTIAL_DAMAGE").is_none_or(|v| v != "0");
         while !*self.stop.borrow() && self.stop.has_changed().is_ok() {
-            if adaptive_gpu && budget_checked.elapsed() >= Duration::from_millis(250) {
+            if (adaptive_gpu || dynamic_refresh) && budget_checked.elapsed() >= Duration::from_millis(250) {
                 budget_checked = Instant::now();
-                budget_percent = monitor.as_ref().map_or(100, |m| m.budget_percent());
-                shared_cap = super::nvidia_budget::desktop_fps_cap(self.cfg.fps, budget_percent);
-                let next = pacing.fps.min(shared_cap);
+                budget_percent=if adaptive_gpu{monitor.as_ref().map_or(100,|m|m.budget_percent())}else{100};
+                let gpu_cap=super::nvidia_budget::desktop_fps_cap(self.cfg.fps,budget_percent);
+                let ceiling=pacing.fps.min(gpu_cap);
+                let ch=self.channel.load(Ordering::Relaxed);
+                let feedback=if ch!=0{self.sender.desktop_network_feedback(ch)}else{None};
+                let congested=feedback.is_some_and(|f|f.pending_frames>0 && (f.queue_age_us>=18_000 || f.rtt_us>=45_000));
+                let healthy=ch!=0 && (self.sender.is_usb() || feedback.is_some_and(|f|f.rtt_us>0 && f.rtt_us<18_000 && f.pending_frames==0 && f.queue_age_us<10_000));
+                let next=if dynamic_refresh{refresh.update(ceiling,congested,healthy)}else{ceiling};
+                shared_cap=next;
                 if effective_fps != next {
                     effective_fps = next;
                     if let ActiveCapture::Wayland(w) = &mut cap { w.set_fps(next); }
@@ -170,15 +287,17 @@ impl Worker {
                 .is_some_and(|f| f.pending_frames > 0);
             // Warm one frame, then wait for the actual media channel. Avoid
             // hammering the compositor/GPU while negotiation is pending.
-            if channel_before == 0 && cached {
+            if channel_before == 0 && cached && !in_flight {
+                last_channel=0;
+                need_idr=true;
                 unbound_deferred += 1;
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
-            let pacing_delay = if adaptive_gpu && cached && matches!(&cap, ActiveCapture::PipeWire(_)) {
+            let pacing_delay = if (adaptive_gpu || dynamic_refresh) && cached && matches!(&cap, ActiveCapture::PipeWire(_)) {
                 pacing.capture_delay(last_conversion_start.elapsed(), shared_cap)
             } else { Duration::ZERO };
-            let (ready, inverted) = if dirty && pending_before {
+            let (ready, inverted) = if dirty && (pending_before || in_flight) {
                 capture_deferred += 1;
                 std::thread::sleep(Duration::from_millis(1));
                 (false, false)
@@ -188,13 +307,16 @@ impl Worker {
                 (false, false)
             } else { match &mut cap {
                 ActiveCapture::PipeWire(p) => {
-                    let rc = unsafe { pico_pw_next(p.0, 10, &mut frame) };
+                    let rc = unsafe { pico_pw_next(p.0, if in_flight {1}else{10}, &mut frame) };
                     if rc < 0 { bail!("{}", crate::i18n::tr("native PipeWire stopped or negotiated unsupported buffer", "原生 PipeWire 已停止或协商出不支持的缓冲区")); }
                     (rc == 1, false)
                 }
-                ActiveCapture::Wayland(w) => (w.next(&mut frame)?, w.inverted()),
+                ActiveCapture::Wayland(w) => (w.next_with_timeout(&mut frame,if in_flight {1}else{10})?, w.inverted()),
             } };
             if ready {
+                let target_slot=conversion_slot(zero_copy,in_flight,encoding_slot,latest_slot);
+                let vk=if target_slot==1 {secondary_vk.as_mut().expect("external slot")}else{&mut vk};
+                let imported=&mut imported[target_slot];
                 let detected = match &cap {
                     ActiveCapture::PipeWire(p) => unsafe { pico_pw_input_color(p.0) },
                     ActiveCapture::Wayland(_) => 0, // no color metadata on wlr-screencopy
@@ -206,9 +328,9 @@ impl Worker {
                     bail!("HDR capture requires supported BT.2020 primaries and the compiled color shader");
                 }
                 let color_changed = input_color != Some(color_flags);
+                vk.color_flags = (if limited { 2 } else { 0 }) | color_flags;
                 if color_changed {
                     input_color = Some(color_flags);
-                    vk.color_flags = (if limited { 2 } else { 0 }) | color_flags;
                     info!(%output, limited, input_limited, input_color = color, detected_color = detected,
                         "Desktop color pipeline (0=SDR, 1=PQ, 2=HLG)");
                 }
@@ -250,7 +372,10 @@ impl Worker {
                         // Only 1:1 upright DMA-BUFs use damage coordinates directly.
                         // Rotated, inverted, resized and first frames take the full path.
                         // Periodically refresh the entire image to bound damage drift.
-                        let groups = if partial_damage && cached && !color_changed && self.transform == 0 && !inverted
+                        // Different ping-pong slots may have missed different
+                        // damage rectangles. Full conversion until per-slot damage
+                        // history is implemented; static-frame skipping still works.
+                        let groups = if partial_damage && !zero_copy && cached && !color_changed && self.transform == 0 && !inverted
                             && frame.width == vk.dst_w && frame.height == vk.dst_h
                             && last_full.elapsed() < Duration::from_secs(2) {
                             match &cap { ActiveCapture::Wayland(w) => w.damage_rect()
@@ -272,13 +397,12 @@ impl Worker {
                         } else {
                             frame.width == vk.dst_w && frame.height == vk.dst_h
                         };
-                        let scale_enabled = std::env::var_os("PICO_DESKTOP_CUDA_SCALE").is_some_and(|v| v == "1");
-                        let eligible = ada_ptx && cached && color_flags == 0 && self.transform <= 7 && !swap && (exact || scale_enabled)
+                        let eligible = ada_ptx && slot_cached[target_slot] && color_flags == 0 && self.transform <= 7 && !swap && (exact || scale_enabled)
                             && vk.dst_w % 4 == 0 && frame.stride % 4 == 0;
                         let converted_by_ada = if eligible {
                             let rc = unsafe { pico_nvenc_ada_convert(enc.0, pixels.as_ptr(), pixels.len(),
                                 vk.dst_w, frame.width, frame.height, frame.stride, self.transform,
-                                u32::from(rgb) | (u32::from(limited) << 1), u32::from(inverted)) };
+                                u32::from(rgb) | (u32::from(limited) << 1), u32::from(inverted),target_slot as u32) };
                             if rc < 0 { bail!("Ada PTX conversion failed; restart on a fallback capture path"); }
                             if rc == 0 {
                                 ada_ptx = false;
@@ -304,6 +428,9 @@ impl Worker {
                     convert_us += elapsed;
                     convert_max_us = convert_max_us.max(elapsed);
                     converted += 1;
+                    if in_flight {overlap_frames+=1;}
+                    slot_cached[target_slot]=true;
+                    latest_slot=target_slot;
                     cached = true;
                     dirty = true;
                 } else { skipped += 1; }
@@ -311,6 +438,34 @@ impl Worker {
                 if let ActiveCapture::PipeWire(p) = &cap { unsafe { pico_pw_release(p.0) }; }
             }
             if !cached && started.elapsed() > Duration::from_secs(5) { bail!("{}", crate::i18n::tr("native desktop capture startup timed out", "原生桌面采集启动超时")); }
+            if in_flight {
+                let Some(done)=pipeline.as_ref().expect("pipeline active").poll()? else {continue;};
+                in_flight=false;
+                encoded+=1;encode_us+=u128::from(done.elapsed_us);
+                snapshot_total_us+=u128::from(done.snapshot_us);
+                if let Some(us)=done.conversion_us {
+                    // Throughput budget is the slower stage plus the serialized snapshot copy.
+                    // This is an estimate, not end-to-end frame latency.
+                    if adaptive_gpu {let _=pacing.sample(us.max(done.elapsed_us).saturating_add(done.snapshot_us));}
+                }
+                if done.keyframe {last_idr=Instant::now();idrs+=1;}
+                last_encode=Instant::now();
+                need_idr=!done.accepted || self.channel.load(Ordering::Relaxed)!=done.channel;
+                if done.accepted {sent+=1;bytes_sent+=done.bytes;}else{rejected+=1;}
+                if report_at.elapsed()>=Duration::from_secs(5){
+                    debug!(%output,slots=2,zero_copy,sent,rejected,converted,encoded,partial_frames,ada_frames,overlap_frames,
+                        snapshot_avg_us=(snapshot_total_us/u128::from(encoded.max(1))) as u64,
+                        capture_fps=effective_fps,budget_percent,
+                        convert_avg_us=(convert_us/u128::from(converted.max(1))) as u64,
+                        encode_avg_us=(encode_us/u128::from(encoded.max(1))) as u64,
+                        "native desktop overlapping pipeline statistics");
+                    report_at=Instant::now();sent=0;rejected=0;converted=0;encoded=0;
+                    convert_us=0;encode_us=0;bytes_sent=0;partial_frames=0;ada_frames=0;
+                    snapshot_total_us=0;overlap_frames=0;
+                    skipped=0;preencode_skipped=0;capture_deferred=0;idrs=0;convert_max_us=0;
+                    gpu_deferred=0;unbound_deferred=0;ada_graph_frames=0;ada_scaled_frames=0;
+                }
+            }
             let channel = self.channel.load(Ordering::Relaxed);
             if channel != last_channel {
                 last_channel = channel;
@@ -355,6 +510,20 @@ impl Worker {
             if need_idr && last_idr.elapsed() < Duration::from_millis(100) { continue; }
             if !dirty && !need_idr && last_encode.elapsed() < Duration::from_secs(1) { continue; }
             let force_idr = need_idr || last_idr.elapsed() >= Duration::from_secs(4);
+            if let Some(p)=&pipeline {
+                // On the external-memory path the latest completed conversion
+                // is already registered; hand it directly to the reader.
+                let (slot,snapshot_us)=if zero_copy{(latest_slot,0)}else{
+                    let start=Instant::now();
+                    if unsafe{pico_nvenc_copy_snapshot(enc.0)}==0 {bail!("NVENC snapshot copy failed");}
+                    (1,start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64)
+                };
+                p.submit(EncodeJob{channel,idr:force_idr,index:self.frame_index,fps:effective_fps,
+                    conversion_us:pending_conversion_us.take(),snapshot_us,slot})?;
+                encoding_slot=slot;
+                self.frame_index=self.frame_index.wrapping_add(1);
+                dirty=false;in_flight=true;continue;
+            }
             let encode_start = Instant::now();
             let mut ptr = std::ptr::null();
             let mut len = 0;
@@ -450,5 +619,20 @@ mod tests {
     #[test]
     fn pipewire_frame_ffi_layout() {
         assert_eq!(std::mem::size_of::<PwFrame>(), unsafe { pico_pw_frame_size() });
+    }
+}
+
+#[cfg(test)]
+mod slot_tests{
+    use super::conversion_slot;
+    #[test]
+    fn never_overwrite_in_flight_external_slot(){
+        for active in 0..2{
+            for latest in 0..2{
+                assert_eq!(conversion_slot(true,true,active,latest),1-active);
+                assert_eq!(conversion_slot(true,false,active,latest),latest);
+                assert_eq!(conversion_slot(false,true,active,latest),0);
+            }
+        }
     }
 }

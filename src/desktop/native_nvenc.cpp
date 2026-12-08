@@ -233,6 +233,11 @@ struct AdaConverter {
         return launched==0 && completed==0;
     }
 
+    // Pageable synchronous HtoD may return before DMA completes on the
+    // default stream. Explicitly order it before the nonblocking kernel.
+    bool upload_ready(DevicePtr dst,const void* src,size_t bytes) {
+        return upload(dst,src,bytes)==0 && stream_sync(nullptr)==0;
+    }
     bool self_test() {
         // Non-square source catches swapped axes, distinct colors catch channel
         // order, and nonzero alpha catches accidental use of the fourth byte.
@@ -254,7 +259,7 @@ struct AdaConverter {
                 const uint8_t r=(i*67+11)%256, g=(i*43+79)%256, b=(i*97+5)%256;
                 input[i*4]=rgb?r:b; input[i*4+1]=g; input[i*4+2]=rgb?b:r; input[i*4+3]=0xff;
             }
-            ok=upload(test_input, input, sizeof(input))==0;
+            ok=upload_ready(test_input, input, sizeof(input));
             for (uint32_t tf=0; tf<8 && ok; ++tf) for (uint32_t inv=0; inv<2 && ok; ++inv) {
                 const uint32_t w=(tf&1)?sh:sw, h=(tf&1)?sw:sh, coded=w+4;
                 Affine map{};
@@ -310,7 +315,7 @@ struct AdaConverter {
                 input[i*4]=(i*67+11)%256; input[i*4+1]=(i*43+79)%256;
                 input[i*4+2]=(i*97+5)%256; input[i*4+3]=255;
             }
-            ok=upload(test_input,input,sizeof(input))==0;
+            ok=upload_ready(test_input,input,sizeof(input));
             for(uint32_t tf=0;tf<8 && ok;++tf) for(uint32_t inv=0;inv<2 && ok;++inv) {
                 constexpr uint32_t w=4,h=6,coded=8;
                 const uint32_t lw=(tf&1)?sh:sw,lh=(tf&1)?sw:sh;
@@ -360,7 +365,8 @@ struct AdaConverter {
 
     int convert(void* lib, DevicePtr output, uint32_t coded_w, uint32_t h, uint32_t dst_pitch,
                 const uint8_t* pixels, size_t len, uint32_t active_w, uint32_t src_w, uint32_t src_h,
-                uint32_t src_pitch, uint32_t transform, uint32_t is_rgb, uint32_t invert_y) {
+                uint32_t src_pitch, uint32_t transform, uint32_t is_rgb, uint32_t invert_y,
+                bool allow_graph) {
         Affine map{};
         const uint32_t lw=(transform&1)?src_h:src_w, lh=(transform&1)?src_w:src_h;
         const bool scaled=lw!=active_w || lh!=h;
@@ -377,16 +383,18 @@ struct AdaConverter {
         // The scaled kernel retains direct submission; graph acceleration
         // is only used for stable exact-size vector/affine conversions.
         if (scaled) {
-            if (upload(staging,pixels,bytes)!=0) return -1;
+            if (!upload_ready(staging,pixels,bytes)) return -1;
             return run_scaled(staging,output,active_w,coded_w,h,src_pitch,dst_pitch,is_rgb,invert_y,map,lw,lh)?3:-1;
         }
         const bool vector_path=transform==0 && src_pitch%16==0;
         const GraphKey key{staging,output,active_w,coded_w,h,src_pitch,dst_pitch,is_rgb,invert_y,
                            map.origin,map.dx,map.dy,vector_path};
-        const int graph_result=run_graph(pixels,bytes,key);
+        // Keep the first slot's graph cached. The second slot uses direct
+        // kernel submission, avoiding graph destruction/recreation on alternation.
+        const int graph_result=allow_graph?run_graph(pixels,bytes,key):0;
         if (graph_result<0) return -1;
         if (graph_result>0) return 2;
-        if (upload(staging, pixels, bytes) != 0) return -1;
+        if (!upload_ready(staging,pixels,bytes)) return -1;
         return run(staging,output,active_w,coded_w,h,src_pitch,dst_pitch,is_rgb,invert_y,
                    map,vector_path) ? 1 : -1;
     }
@@ -428,13 +436,14 @@ void* pico_nvenc_open(const uint8_t* uuid, int fd, uint64_t allocation, uint64_t
 int pico_nvenc_ada_convert(void* ptr, const uint8_t* pixels, size_t len,
                           uint32_t active_w, uint32_t src_w, uint32_t src_h,
                           uint32_t src_pitch, uint32_t transform, uint32_t is_rgb,
-                          uint32_t invert_y) noexcept {
+                          uint32_t invert_y, uint32_t slot) noexcept {
     try {
+        if(slot>1)return -1;
         auto* d = static_cast<DesktopEncoder*>(ptr);
         return d->encoder.WithDesktopCuda([&](void* lib, DevicePtr dst, uint32_t w, uint32_t h, uint32_t pitch) {
             return d->ada.convert(lib, dst, w, h, pitch, pixels, len, active_w, src_w, src_h,
-                                  src_pitch, transform, is_rgb, invert_y);
-        });
+                                  src_pitch, transform, is_rgb, invert_y, slot==0);
+        },slot==1);
     } catch (...) { return -1; }
 }
 int pico_nvenc_bitrate(void* ptr, uint32_t kbps) noexcept {
@@ -450,6 +459,28 @@ int pico_nvenc_frame(void* ptr, int idr, const uint8_t** data, size_t* len) noex
         *len = d->au.size();
         return 1;
     } catch (...) { return 0; }
+}
+int pico_nvenc_import_slot(void* ptr,int fd,uint64_t allocation,uint64_t bytes) noexcept {
+    int result=0;
+    try{result=static_cast<DesktopEncoder*>(ptr)->encoder.EnableDesktopExternalSlot(fd,allocation,bytes);}
+    catch(...){}
+    if(fd>=0)::close(fd);
+    return result;
+}
+int pico_nvenc_enable_snapshot(void* ptr) noexcept {
+    try{return static_cast<DesktopEncoder*>(ptr)->encoder.EnableDesktopSnapshot();}catch(...){return 0;}
+}
+int pico_nvenc_copy_snapshot(void* ptr) noexcept {
+    try{return static_cast<DesktopEncoder*>(ptr)->encoder.CopyDesktopSnapshot();}catch(...){return 0;}
+}
+int pico_nvenc_slot_frame(void* ptr,uint32_t slot,int idr,const uint8_t** data,size_t* len) noexcept {
+    try{
+        if(slot>1)return 0;
+        auto* d=static_cast<DesktopEncoder*>(ptr);
+        bool keyframe=false;
+        if(!d->encoder.EncodeEye(0,idr!=0,d->au,keyframe,slot==1))return 0;
+        *data=d->au.data();*len=d->au.size();return 1;
+    }catch(...){return 0;}
 }
 void pico_nvenc_close(void* ptr) noexcept { delete static_cast<DesktopEncoder*>(ptr); }
 }

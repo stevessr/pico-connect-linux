@@ -43,6 +43,7 @@ pub struct Settings {
     pub experimental_1067_dynamic_extension: bool,
     pub capture_source: CaptureSource,
     pub desktop_fps: u32,
+    pub desktop_dynamic_resolution: bool,
     pub desktop_bitrate_kbps: u32,
     pub vr_width: u32,
     pub vr_height: u32,
@@ -133,6 +134,7 @@ impl Settings {
             experimental_1067_dynamic_extension: c.experimental_1067_dynamic_extension,
             capture_source: c.capture_source,
             desktop_fps: c.desktop_fps,
+            desktop_dynamic_resolution: c.desktop_dynamic_resolution,
             desktop_bitrate_kbps: c.desktop_bitrate_kbps,
             vr_width: c.vr_width,
             vr_height: c.vr_height,
@@ -208,6 +210,7 @@ impl Settings {
         c.experimental_1067_dynamic_extension = self.experimental_1067_dynamic_extension;
         c.capture_source = self.capture_source;
         c.desktop_fps = if self.desktop_fps == 0 { 0 } else { self.desktop_fps.clamp(30, 120) };
+        c.desktop_dynamic_resolution=self.desktop_dynamic_resolution;
         c.desktop_bitrate_kbps = self.desktop_bitrate_kbps.clamp(5_000, 100_000);
         c.vr_width = self.vr_width.clamp(320, 8192) & !1;
         c.vr_height = self.vr_height.clamp(320, 8192) & !1;

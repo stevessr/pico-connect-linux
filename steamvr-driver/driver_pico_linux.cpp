@@ -21,6 +21,7 @@
 #include "nvenc_direct.h"
 #include "dp_lead.h"
 #include "hand_gestures.h"
+#include "swap_index.h"
 #include "stream_aadt_spv.h"
 
 #include <algorithm>
@@ -665,6 +666,15 @@ public:
         auto sit = sem_of_.find(tex_handle);
         if (sit != sem_of_.end()) {
             sem_out = sit->second;
+            sem_of_.erase(sit);
+            // Several images can share a timeline semaphore. Retire it only
+            // after the last known texture association has been removed.
+            const bool still_used=std::any_of(sem_of_.begin(),sem_of_.end(),
+                [sem_out](const auto& entry){return entry.second==sem_out;});
+            if(still_used){
+                UnmapLocked(tex_handle);
+                return 0;
+            }
             UnmapLocked(sem_out);
             auto fit = fds_.find(sem_out);
             if (fit != fds_.end()) {
@@ -676,7 +686,6 @@ public:
                 }
                 fds_.erase(fit);
             }
-            sem_of_.erase(sit);
         }
         UnmapLocked(tex_handle);
         return sem_out;
@@ -771,8 +780,27 @@ inline void QuatXyzwToMat33(const float q[4], float m[3][3]) {
     m[2][2] = 1.0f - 2.0f * (xx + yy);
 }
 
+// OpenVR IPC resource manager _004 adds bDepthStencil and bMutable.
+ // Resolve the signature at compile time, never cast across interface ABIs.
+template<class IPC>
+static bool NewSharedColorImage(IPC* ipc, uint32_t format, uint32_t width,
+                                uint32_t height, uint32_t usage,
+                                vr::SharedTextureHandle_t* handle) {
+    if constexpr (requires {
+        ipc->NewSharedVulkanImage(format,width,height,true,false,false,false,false,
+                                  1u,1u,0u,usage,handle);
+    }) {
+        // Renderable color image: no mapping, depth/stencil, compute or mutable format.
+        return ipc->NewSharedVulkanImage(format,width,height,true,false,false,false,false,
+                                         1u,1u,0u,usage,handle);
+    } else {
+        return ipc->NewSharedVulkanImage(format,width,height,true,false,false,
+                                         1u,1u,0u,usage,handle);
+    }
+}
+
 // Lightweight Vulkan importer + stereo frame copier for SteamVR Linux Direct Mode
-// (`IVRDriverDirectModeComponent_009` + `IVRIPCResourceManagerClient_003`).
+// (IVRDriverDirectModeComponent_009 + SDK-selected IPC resource manager).
 class LinuxDirectModeVulkan {
 public:
     struct ImportedTex {
@@ -949,19 +977,10 @@ public:
 
         for (int i = 0; i < 3; ++i) {
             vr::SharedTextureHandle_t h = 0;
-            bool ok = ipc->NewSharedVulkanImage(
-                static_cast<uint32_t>(vk_fmt),
-                pDesc->nWidth,
-                pDesc->nHeight,
-                true,  // bRenderable
-                false, // bMappable
-                false, // bComputeAccess
-                1,     // unMipLevels
-                1,     // unArrayLayerCount
-                0,     // unAdditionalVkCreateFlags
+            bool ok = NewSharedColorImage(ipc, static_cast<uint32_t>(vk_fmt),
+                pDesc->nWidth, pDesc->nHeight,
                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                &h);
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &h);
             if (!ok || h == 0) {
                 logf("[pico_linux] CreateSwapTextureSet: NewSharedVulkanImage[%d] FAILED pid=%u %ux%u fmt=%u(vk=%d) h=0x%llx\n",
                      i, unPid, pDesc->nWidth, pDesc->nHeight, pDesc->nFormat,
@@ -1068,22 +1087,16 @@ public:
     void GetNextSwapTextureSetIndex(vr::SharedTextureHandle_t handles[2], uint32_t (*pIndices)[2]) {
         std::lock_guard<std::mutex> plk(present_mu_);
         if (!pIndices) return;
-        for (int eye = 0; eye < 2; ++eye) {
-            if (handles[eye] == 0) {
-                (*pIndices)[eye] = 0;
-                continue;
-            }
-            uint32_t idx = 0;
-            for (auto& s : swap_sets_) {
-                if (s.handles[0] == handles[eye] || s.handles[1] == handles[eye] ||
-                    s.handles[2] == handles[eye]) {
-                    idx = s.next_index;
-                    s.next_index = (s.next_index + 1) % 3;
-                    break;
+        SwapSet* sets[2]{};
+        for(int eye=0;eye<2;++eye){
+            if(!handles[eye])continue;
+            for(auto& s:swap_sets_){
+                if(s.handles[0]==handles[eye] || s.handles[1]==handles[eye] || s.handles[2]==handles[eye]){
+                    sets[eye]=&s;break;
                 }
             }
-            (*pIndices)[eye] = idx;
         }
+        NextStereoSwapIndices(sets[0],sets[1],*pIndices);
     }
 
     void SubmitLayer(const vr::IVRDriverDirectModeComponent::SubmitLayerPerEye_t (&perEye)[2]) {
@@ -1222,6 +1235,8 @@ public:
             const SubmittedLayer* active = nullptr;
             const ImportedTex* tl = nullptr;
             const ImportedTex* tr = nullptr;
+            bool any_compositor_owned=false;
+            uint32_t missing_layers=0;
             for (const auto& layer : layers) {
                 auto it_l = textures_.find(layer.left);
                 auto it_r = textures_.find(layer.right);
@@ -1233,6 +1248,35 @@ public:
                     }
                     if (dp_valid_layers < pico_dp::LinuxDpDirectOutput::kMaxDpLayers) {
                         dp_layers[dp_valid_layers++] = layer;
+                        any_compositor_owned |= it_l->second.compositor_owned || it_r->second.compositor_owned;
+                    }
+                } else {++missing_layers;}
+            }
+            // Rate-limit diagnostics; topology changes reveal whether the
+            // Dashboard reaches SubmitLayer or is lost before compositing.
+            const auto layer_now=std::chrono::steady_clock::now();
+            const bool layer_changed=dp_layers_cnt!=last_submitted_count_ || dp_valid_layers!=last_valid_count_
+                || missing_layers!=last_missing_count_ || any_compositor_owned!=last_comp_owned_;
+            if ((layer_changed && layer_now-last_layer_log_>=std::chrono::seconds(2))
+                || layer_now-last_layer_log_>=std::chrono::seconds(10)) {
+                last_layer_log_=layer_now;
+                last_submitted_count_=dp_layers_cnt;last_valid_count_=dp_valid_layers;
+                last_missing_count_=missing_layers;last_comp_owned_=any_compositor_owned;
+                if (auto* log=vr::VRDriverLog()){
+                    char msg[256];
+                    std::snprintf(msg,sizeof(msg),
+                        "[pico_linux] Layer topology: submitted=%u valid=%u missing=%u compositor_owned=%d\n",
+                        dp_layers_cnt,dp_valid_layers,missing_layers,any_compositor_owned?1:0);
+                    log->Log(msg);
+                    for (uint32_t i=0;i<dp_valid_layers;++i){
+                        const auto& layer=dp_layers[i];
+                        const auto& l=textures_.at(layer.left);const auto& r=textures_.at(layer.right);
+                        std::snprintf(msg,sizeof(msg),
+                            "[pico_linux] Layer %u: L=%ux%u fmt=%d R=%ux%u fmt=%d comp=%d boundsL=[%.3f %.3f %.3f %.3f]\n",
+                            i,l.width,l.height,int(l.format),r.width,r.height,int(r.format),
+                            (l.compositor_owned||r.compositor_owned)?1:0,
+                            layer.left_bounds.uMin,layer.left_bounds.uMax,layer.left_bounds.vMin,layer.left_bounds.vMax);
+                        log->Log(msg);
                     }
                 }
             }
@@ -1275,7 +1319,8 @@ public:
                 for (int i = 0; i < 3; ++i) job.pose_pos[i] = active->pose_pos[i];
                 job.pose_ts_ns = active->pose_ts_ns;
                 job.pose_matched_history = active->pose_matched_history;
-                job.compositor_owned = tl->compositor_owned || tr->compositor_owned;
+                // Dashboard can be a later compositor-owned layer over an app scene.
+                job.compositor_owned = any_compositor_owned;
                 job.enc_codec = cur_enc_codec;
                 job.enc_bitrate_kbps = cur_enc_bitrate_kbps;
                 job.enc_fps = cur_enc_fps;
@@ -1364,9 +1409,7 @@ public:
                     dst.right_img = it_r->second.image;
                     dst.right_fmt = it_r->second.format;
                     dst.right_bounds = dp_layers[li].right_bounds;
-                    if (dp_input_cnt == 1u) {
-                        primary_comp_owned = it_l->second.compositor_owned || it_r->second.compositor_owned;
-                    }
+                    primary_comp_owned |= it_l->second.compositor_owned || it_r->second.compositor_owned;
                     if (has_timeline_sem_) {
                         const uint64_t handles[2] = {dp_layers[li].left, dp_layers[li].right};
                         for (int e = 0; e < 2; ++e) {
@@ -2275,6 +2318,7 @@ private:
         uint32_t stat_skip_tl = 0;
         uint32_t stat_hist_hit = 0;
         uint32_t stat_comp = 0;
+        uint32_t stat_layers_min=UINT32_MAX,stat_layers_max=0;
         uint32_t stat_tl_used = 0;
         int64_t stat_tl_wait_us_sum = 0;
         int64_t stat_aadt_us_sum = 0;
@@ -2420,6 +2464,8 @@ private:
                 }
                 if (job.pose_matched_history) ++stat_hist_hit;
                 if (job.compositor_owned) ++stat_comp;
+                stat_layers_min=std::min(stat_layers_min,job.layer_count);
+                stat_layers_max=std::max(stat_layers_max,job.layer_count);
                 stat_aadt_us_sum += aadt_us;
                 stat_nvenc_us_sum += nvenc_us;
             }
@@ -2436,10 +2482,11 @@ private:
                         char msg[384];
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus hist=%u/%u comp=%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
+                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
                             stat_enc, stat_skip_age, stat_skip_tl, stat_tl_used,
                             static_cast<long long>(avg_tl), static_cast<long long>(avg_aadt),
                             static_cast<long long>(avg_nvenc), stat_hist_hit, stat_enc, stat_comp,
+                            stat_enc?stat_layers_min:0u,stat_layers_max,
                             StreamLiveGazeEnabled() ? "live" : "locked",
                             stream_gaze_hold_l_[0], stream_gaze_hold_l_[1],
                             stream_gaze_hold_r_[0], stream_gaze_hold_r_[1],
@@ -2453,6 +2500,7 @@ private:
                 stat_skip_tl = 0;
                 stat_hist_hit = 0;
                 stat_comp = 0;
+                stat_layers_min=UINT32_MAX;stat_layers_max=0;
                 stat_tl_used = 0;
                 stat_tl_wait_us_sum = 0;
                 stat_aadt_us_sum = 0;
@@ -4389,6 +4437,9 @@ private:
     std::unordered_map<vr::SharedTextureHandle_t, ImportedTex> textures_;
     std::vector<SwapSet> swap_sets_;
     std::vector<SubmittedLayer> submitted_layers_;
+    uint32_t last_submitted_count_=UINT32_MAX,last_valid_count_=UINT32_MAX,last_missing_count_=UINT32_MAX;
+    bool last_comp_owned_=false;
+    std::chrono::steady_clock::time_point last_layer_log_{};
 
     // Vulkan function pointers
     PFN_vkDestroyInstance pfn_destroy_instance_ = nullptr;
@@ -4480,6 +4531,9 @@ public:
     vr::EVRInitError Activate(uint32_t unObjectId) override {
         object_id_ = unObjectId;
         prop_container_ = vr::VRProperties()->TrackedDeviceToPropertyContainer(unObjectId);
+        if(auto* log=vr::VRDriverLog()){
+            log->Log("[pico_linux] driver build: stereo-swap-overlay-diagnostics-v2\n");
+        }
 
         // Initialize our Vulkan Direct Mode importer here, but do NOT call vr::VRIPCResourceManager()
         // inside Activate()! On SteamVR 2.19+, GetGenericInterface(IVRIPCResourceManagerClient)
@@ -4690,7 +4744,7 @@ public:
                 }
             }
             if (pkt.eye_to_head_valid != 0) {
-                bool diff = !has_eye_to_head_;
+                bool diff = !has_eye_to_head_ || ipd_changed;
                 for (int i = 0; i < 3 && !diff; ++i) {
                     if (std::fabs(pkt.left_eye_pos[i] - last_left_eye_pos_[i]) > 1e-4f ||
                         std::fabs(pkt.right_eye_pos[i] - last_right_eye_pos_[i]) > 1e-4f) {
@@ -4717,6 +4771,14 @@ public:
                     build_eye_mat(pkt.right_eye_pos, pkt.right_eye_rot, new_eye_r);
                     eye_to_head_changed = true;
                 }
+            } else if (!has_eye_to_head_ || ipd_changed) {
+                // Older peers may send IPD without explicit eye poses.
+                last_left_eye_pos_[0]=-last_ipd_*0.5f;
+                last_right_eye_pos_[0]=last_ipd_*0.5f;
+                build_eye_mat(last_left_eye_pos_,last_left_eye_rot_,new_eye_l);
+                build_eye_mat(last_right_eye_pos_,last_right_eye_rot_,new_eye_r);
+                eye_to_head_changed=true;
+                has_eye_to_head_=true;
             }
         }
         {
@@ -4769,15 +4831,19 @@ public:
         }
         if (eye_to_head_changed) {
             vr::VRServerDriverHost()->SetDisplayEyeToHead(object_id_, new_eye_l, new_eye_r);
+            if (ipd_changed) {
+                vr::VREvent_Data_t ev{};
+                ev.ipd.ipdMeters=new_ipd;
+                vr::VRServerDriverHost()->VendorSpecificEvent(object_id_,vr::VREvent_IpdChanged,ev,0.0);
+            }
             if (auto* log = vr::VRDriverLog()) {
                 char msg[256];
                 std::snprintf(
                     msg, sizeof(msg),
-                    "[pico_linux] SetDisplayEyeToHead: L_pos=[%.4f,%.4f,%.4f] L_rot=[%.4f,%.4f,%.4f,%.4f] R_pos=[%.4f,%.4f,%.4f] R_rot=[%.4f,%.4f,%.4f,%.4f]\n",
-                    pkt.left_eye_pos[0], pkt.left_eye_pos[1], pkt.left_eye_pos[2],
-                    pkt.left_eye_rot[0], pkt.left_eye_rot[1], pkt.left_eye_rot[2], pkt.left_eye_rot[3],
-                    pkt.right_eye_pos[0], pkt.right_eye_pos[1], pkt.right_eye_pos[2],
-                    pkt.right_eye_rot[0], pkt.right_eye_rot[1], pkt.right_eye_rot[2], pkt.right_eye_rot[3]);
+                    "[pico_linux] SetDisplayEyeToHead: ipd=%.2fmm explicit=%u L_pos=[%.4f,%.4f,%.4f] R_pos=[%.4f,%.4f,%.4f]\n",
+                    last_ipd_*1000.0f,pkt.eye_to_head_valid,
+                    new_eye_l.m[0][3],new_eye_l.m[1][3],new_eye_l.m[2][3],
+                    new_eye_r.m[0][3],new_eye_r.m[1][3],new_eye_r.m[2][3]);
                 log->Log(msg);
             }
         }

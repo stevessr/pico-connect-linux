@@ -349,6 +349,9 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                     })
                 },
             ),
+            item(k,s.t("动态分辨率（实验性）","Dynamic resolution (experimental)"),
+                switch(k,c.desktop_dynamic_resolution,|s|s.cfg.desktop_dynamic_resolution=!s.cfg.desktop_dynamic_resolution)),
+            row_pad(muted(k,s.t("仅原生 Niri/NVENC，使用支持的同宽高比模式；不改变系统显示模式，重启生效。","Native Niri/NVENC only; supported same-aspect modes, unchanged OS mode. Restart to apply."))),
             item(
                 k,
                 s.t("头显刷新率同步", "Headset refresh sync"),

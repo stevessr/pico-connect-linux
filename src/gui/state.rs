@@ -72,6 +72,7 @@ impl Page {
 /// Results from background work, drained on the UI thread every frame.
 pub enum Event {
     SteamVr(SteamVrStatus),
+    SteamVrLogs(Vec<pico_connect_linux::vr::steamvr_logs::SteamVrLogSource>),
     Displays(Vec<DisplayInfo>),
     Toast(String, bool),
 }
@@ -129,6 +130,8 @@ pub struct Gui {
     pub vr: VrTrackingState,
     pub captured: u64,
     pub steamvr: SteamVrStatus,
+    pub steamvr_logs: Vec<pico_connect_linux::vr::steamvr_logs::SteamVrLogSource>,
+    pub steamvr_log_source: usize,
     pub steamvr_inflight: bool,
     pub last_steamvr_poll: f64,
 
@@ -188,6 +191,8 @@ impl Gui {
             vr: VrTrackingState::default(),
             captured: 0,
             steamvr: SteamVrStatus::default(),
+            steamvr_logs: Vec::new(),
+            steamvr_log_source: 0,
             steamvr_inflight: false,
             last_steamvr_poll: -10.0,
             saved_settings: None,
