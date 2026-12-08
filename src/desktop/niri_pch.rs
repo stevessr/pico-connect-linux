@@ -1086,6 +1086,8 @@ async fn run_wayland_niri_pch(
                         cursor_pos.or(safe_return_pos),
                     );
                     set_portal_status(&status, armed_msg.clone());
+                    // Acknowledge the completed release before replaying headset IME input.
+                    let _ = cmd_tx.send(TrackingControlCmd::SetPchActive { active: false, show_cursor: false });
                 }
             }
             Some(()) = release_rx.recv() => {
