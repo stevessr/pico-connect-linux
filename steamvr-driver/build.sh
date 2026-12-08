@@ -96,4 +96,8 @@ g++ -O2 -std=c++20 -Wall -Wextra -Werror \
   "${SCRIPT_DIR}/tests/swap_index_test.cpp" -o "${OUT_DIR}/swap_index_test"
 "${OUT_DIR}/swap_index_test"
 
+g++ -O2 -std=c++20 -Wall -Wextra -Werror \
+  "${SCRIPT_DIR}/tests/stereo_nv12_layout_test.cpp" -o "${OUT_DIR}/stereo_nv12_layout_test"
+"${OUT_DIR}/stereo_nv12_layout_test"
+
 ls -lh "${OUT_DIR}/driver_pico_linux.so" "${OUT_DIR}/libpico_vulkan_layer.so"

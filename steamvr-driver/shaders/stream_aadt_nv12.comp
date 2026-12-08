@@ -95,36 +95,15 @@ vec4 fetch_linear(vec2 uv) {
     if (pc.decode_srgb != 0) rgba.rgb = srgb_to_linear(rgba.rgb);
     return rgba;
 }
-vec2 map_uv(vec2 in_uv) {
-    vec2 screen_uv;
-    if (pc.aadt_mode == 2) {
-        // Plain copy: uniformly-sampled frame with no AADT warp.
-        screen_uv = in_uv;
-    } else if (pc.aadt_mode == 1) {
-        // Fixed-AADT only (10.6.6 / PICO 4 Ultra): Curve 1 (< 3000) or Curve 2 (>= 3000).
-        if (pc.large_size != 0) {
-            screen_uv = vec2(
-                inv_fixed_aadt_curve2(clamp(in_uv.x, 0.0, 1.0)),
-                inv_fixed_aadt_curve2(clamp(in_uv.y, 0.0, 1.0))
-            );
-        } else {
-            screen_uv = vec2(
-                inv_fixed_aadt(clamp(in_uv.x, 0.0, 1.0)),
-                inv_fixed_aadt(clamp(in_uv.y, 0.0, 1.0))
-            );
-        }
-    } else {
-        vec2 g = clamp(pc.gaze, vec2(0.375), vec2(0.625));
-        screen_uv = vec2(
-            inv_mesh(in_uv.x, g.x, pc.large_size),
-            inv_mesh(in_uv.y, g.y, pc.large_size)
-        );
-    }
-    return vec2(
-        mix(pc.bounds.x, pc.bounds.y, clamp(screen_uv.x, 0.0, 1.0)),
-        mix(pc.bounds.z, pc.bounds.w, clamp(screen_uv.y, 0.0, 1.0))
-    );
-
+// AADT is separable: four horizontal and two vertical inversions per tile,
+// instead of re-evaluating both axes for every pixel.
+float map_axis(float u, float gaze, float min_bound, float max_bound) {
+    float v;
+    if (pc.aadt_mode == 2) v=u;
+    else if (pc.aadt_mode == 1)
+        v=pc.large_size!=0 ? inv_fixed_aadt_curve2(clamp(u,0.0,1.0)) : inv_fixed_aadt(clamp(u,0.0,1.0));
+    else v=inv_mesh(u,clamp(gaze,0.375,0.625),pc.large_size);
+    return mix(min_bound,max_bound,clamp(v,0.0,1.0));
 }
 vec3 linear_to_srgb(vec3 c) {
     c = clamp(c, vec3(0.0), vec3(1.0));
@@ -172,20 +151,22 @@ void main() {
     uvec2 origin = gl_GlobalInvocationID.xy * uvec2(4,2);
     if (origin.x >= pc.width || origin.y >= pc.height) return;
     vec3 yuv[8];
-    vec2 size = vec2(pc.width,pc.height);
-    // Reconstruct the fragment shader's quad derivatives, with edge replication for padding.
-    for (uint pair=0u; pair<2u; ++pair) {
-        uint x = origin.x + pair*2u;
-        vec2 uv00 = map_uv((vec2(min(x,pc.width-1u), origin.y)+0.5)/size);
-        vec2 uv10 = map_uv((vec2(min(x+1u,pc.width-1u), origin.y)+0.5)/size);
-        vec2 uv01 = map_uv((vec2(min(x,pc.width-1u), origin.y+1u)+0.5)/size);
-        vec2 uv11 = map_uv((vec2(min(x+1u,pc.width-1u), origin.y+1u)+0.5)/size);
-        vec2 dx = uv10-uv00, dy = uv01-uv00;
+    float sx[4], sy[2];
+    for (uint k=0u;k<4u;++k)
+        sx[k]=map_axis((float(min(origin.x+k,pc.width-1u))+0.5)/float(pc.width),
+            pc.gaze.x,pc.bounds.x,pc.bounds.y);
+    for (uint k=0u;k<2u;++k)
+        sy[k]=map_axis((float(origin.y+k)+0.5)/float(pc.height),
+            pc.gaze.y,pc.bounds.z,pc.bounds.w);
+    // Preserve the legacy quad footprint and replicate the rightmost padding pixels.
+    vec2 dy=vec2(0.0,sy[1]-sy[0]);
+    for (uint pair=0u;pair<2u;++pair) {
         uint k=pair*2u;
-        yuv[k] = rgb_to_yuv(sample_rgb(uv00,dx,dy));
-        yuv[k+1u] = rgb_to_yuv(sample_rgb(uv10,dx,dy));
-        yuv[k+4u] = rgb_to_yuv(sample_rgb(uv01,dx,dy));
-        yuv[k+5u] = rgb_to_yuv(sample_rgb(uv11,dx,dy));
+        vec2 dx=vec2(sx[k+1u]-sx[k],0.0);
+        yuv[k]=rgb_to_yuv(sample_rgb(vec2(sx[k],sy[0]),dx,dy));
+        yuv[k+1u]=rgb_to_yuv(sample_rgb(vec2(sx[k+1u],sy[0]),dx,dy));
+        yuv[k+4u]=rgb_to_yuv(sample_rgb(vec2(sx[k],sy[1]),dx,dy));
+        yuv[k+5u]=rgb_to_yuv(sample_rgb(vec2(sx[k+1u],sy[1]),dx,dy));
     }
     uint row_words=pc.pitch/4u;
     uint luma=pc.base_words+origin.y*row_words+origin.x/4u;

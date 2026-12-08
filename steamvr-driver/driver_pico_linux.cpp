@@ -24,6 +24,7 @@
 #include "swap_index.h"
 #include "stream_aadt_spv.h"
 #include <stream_aadt_nv12_generated.h>
+#include "stereo_nv12_layout.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2647,11 +2648,12 @@ private:
                    f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_B8G8R8A8_UNORM ||
                    f == VK_FORMAT_A8B8G8R8_UNORM_PACK32;
         };
+        const auto fused_layout = pico_nv12::MakeStereoLayout(eye_w, eye_h);
         const char* fused_env = std::getenv("PICO_VR_FUSED_NV12");
         bool want_fused = fused_env && std::strcmp(fused_env, "1") == 0 &&
             !fused_failed_ && fused_now >= fused_retry_after_ && can_aadt &&
             job.layer_count == 1 && resolved_cnt == 1 &&
-            (cur_enc_codec == 1 || cur_enc_codec == 2) && ((eye_w | eye_h) & 1u) == 0 &&
+            (cur_enc_codec == 1 || cur_enc_codec == 2) && fused_layout &&
             supported_fused_format(tl->format) && supported_fused_format(tr->format) &&
             EnsureFusedNv12PipelineLocked();
         if (want_fused) {
@@ -2659,7 +2661,7 @@ private:
             fused_views[1] = GetOrCreateStreamEyeViewLocked(tr->image, tr->format);
             want_fused = fused_views[0] && fused_views[1];
         }
-        const uint32_t fused_pitch = (eye_w + 127u) & ~127u;
+        const uint32_t fused_pitch = fused_layout.pitch;
         bool use_fused = want_fused &&
             EnsureNvencExportLocked(eye_w, eye_h, cur_enc_fps, cur_enc_codec, cur_enc_bitrate_kbps, fused_pitch);
         if (want_fused && !use_fused) fused_failed_ = true;
@@ -2880,7 +2882,7 @@ private:
                     format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_A8B8G8R8_UNORM_PACK32) ? 1 : 0;
                 pc.aadt.aadt_mode = static_cast<int32_t>(aadt_mode);
                 pc.width = eye_w; pc.height = eye_h; pc.pitch = fused_pitch;
-                pc.base_words = eye * (fused_pitch * eye_h * 3u / 8u);
+                pc.base_words = eye * fused_layout.eye_words;
                 pfn_cmd_bind_desc_(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, fused_layout_,
                     0, 1, &fused_sets_[eye], 0, nullptr);
                 pfn_cmd_push_const_(cmd_buf_, fused_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
