@@ -1086,7 +1086,9 @@ async fn run_wayland_niri_pch(
                         cursor_pos.or(safe_return_pos),
                     );
                     set_portal_status(&status, armed_msg.clone());
-                    // Acknowledge the completed release before replaying headset IME input.
+                    // Synchronize the layer surface's keyboard interactivity change with
+                    // the compositor before the session injects queued headset keys.
+                    queue.roundtrip(&mut state)?;
                     let _ = cmd_tx.send(TrackingControlCmd::SetPchActive { active: false, show_cursor: false });
                 }
             }
