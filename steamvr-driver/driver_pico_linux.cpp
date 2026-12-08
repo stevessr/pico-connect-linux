@@ -36,6 +36,7 @@
 #include "sampling_quality.h"
 #include "tile_tuner.h"
 #include "external_timeline_slot.h"
+#include "frame_read_tracker.h"
 #include "vr_perf_cache.h"
 #include "stereo_nv12_layout.h"
 #include "single_flight_worker.h"
@@ -1082,10 +1083,7 @@ public:
         std::lock_guard<std::mutex> elk(enc_mu_);
         std::lock_guard<std::mutex> plk(present_mu_);
         ++swap_generation_;
-        if (fence_in_flight_ && device_ && fence_ && pfn_wait_fences_) {
-            pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
-            fence_in_flight_ = false;
-        }
+        if(!RetireCaptureFenceLocked(UINT64_MAX))return;
         auto it = std::find_if(swap_sets_.begin(), swap_sets_.end(), [h](const SwapSet& s) {
             return s.handles[0] == h || s.handles[1] == h || s.handles[2] == h;
         });
@@ -1101,10 +1099,7 @@ public:
         std::lock_guard<std::mutex> elk(enc_mu_);
         std::lock_guard<std::mutex> plk(present_mu_);
         ++swap_generation_;
-        if (fence_in_flight_ && device_ && fence_ && pfn_wait_fences_) {
-            pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
-            fence_in_flight_ = false;
-        }
+        if(!RetireCaptureFenceLocked(UINT64_MAX))return;
         for (auto it = swap_sets_.begin(); it != swap_sets_.end();) {
             if (it->pid == pid) {
                 for (auto sh : it->handles) {
@@ -1469,12 +1464,7 @@ public:
                 }
             }
             if (dp_input_cnt == 0) return;
-            if (fence_in_flight_) {
-                if (pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
-                    return;
-                }
-                fence_in_flight_ = false;
-            }
+            if(!RetireCaptureFenceLocked(UINT64_MAX))return;
             // Wait on SteamVR's per-texture timeline semaphore before sampling in dp_pack.frag
             // (with guard-sleep fallback if timeline sync is unavailable on this GPU/SteamVR).
             const auto t_dp0 = std::chrono::steady_clock::now();
@@ -1724,18 +1714,19 @@ public:
                     CloseWaitFds(pending_job_.wait_fds);
                     replaced_frame = pending_job_.frame;
                 }
+                // Register the read before publishing the job to the consumer.
+                {
+                    std::lock_guard<std::mutex> rlk(read_mu_);
+                    read_tracker_.Queue(job.frame);
+                    read_tracker_.Retire(replaced_frame);
+                    last_queued_frame_ = job.frame;
+                    hold_until_read_ = job.compositor_owned;
+                    queued_this_present_ = true;
+                }
                 pending_job_ = job;
                 job_pending_ = true;
             }
-            if (replaced_frame != 0) {
-                MarkRead(replaced_frame);
-            }
-            {
-                std::lock_guard<std::mutex> rlk(read_mu_);
-                last_queued_frame_ = job.frame;
-                hold_until_read_ = job.compositor_owned;
-                queued_this_present_ = true;
-            }
+            if(replaced_frame)read_cv_.notify_all();
             job_cv_.notify_one();
         }
     }
@@ -1869,9 +1860,9 @@ public:
         if (queued && throttle_frames == 0) {
             if (hold_read && wait_frame != 0) {
                 std::unique_lock<std::mutex> rlk(read_mu_);
-                read_cv_.wait_for(rlk, interval, [this, wait_frame] {
-                    return last_read_frame_ >= wait_frame || worker_stop_;
-                });
+                const auto complete=[this,wait_frame]{return read_tracker_.CompleteThrough(wait_frame)||worker_stop_;};
+                if(strict_read_hold_)read_cv_.wait(rlk,complete);
+                else if(!read_cv_.wait_for(rlk,interval,complete))++read_hold_timeouts_;
             }
             return;
         }
@@ -1948,13 +1939,22 @@ private:
         NotImportable,
     };
 
+    bool RetireCaptureFenceLocked(uint64_t timeout) {
+        if(!fence_in_flight_)return true;
+        if(!device_||!fence_||!pfn_wait_fences_)return false;
+        const VkResult result=pfn_wait_fences_(device_,1,&fence_,VK_TRUE,timeout);
+        if(result!=VK_SUCCESS && result!=VK_ERROR_DEVICE_LOST)return false;
+        fence_in_flight_=false;
+        const auto frame=capture_fence_frame_;capture_fence_frame_=0;
+        MarkRead(frame);
+        return result==VK_SUCCESS;
+    }
+
     void MarkRead(uint64_t frame) {
         if (frame == 0) return;
         {
             std::lock_guard<std::mutex> rlk(read_mu_);
-            if (frame > last_read_frame_) {
-                last_read_frame_ = frame;
-            }
+            read_tracker_.Retire(frame);
         }
         read_cv_.notify_all();
     }
@@ -2509,13 +2509,14 @@ private:
                 stat_aadt_us_sum += aadt_us;
                 stat_nvenc_us_sum += nvenc_us;
             }
-            // Safety net: ensure PostPresent is always released even if ProcessEncodeJobLocked exited early.
-            MarkRead(job.frame);
+            // An early error before submit retires immediately; an in-flight
+            // capture is retired only after its actual GPU fence completes.
+            if(capture_fence_frame_!=job.frame)MarkRead(job.frame);
 
             const auto now_tp = std::chrono::steady_clock::now();
             if (now_tp - stat_window_start >= std::chrono::seconds(5)) {
                 if (stat_enc > 0 || stat_skip_age > 0 || stat_skip_tl > 0 || gpu_samples_ ||
-                    late_encode_drops_.load() || socket_skips_.load() || encode_failures_.load()) {
+                    late_encode_drops_.load() || socket_skips_.load() || encode_failures_.load() || read_hold_timeouts_.load()) {
                     if (auto* log = vr::VRDriverLog()) {
                         const int64_t avg_tl = stat_tl_used ? (stat_tl_wait_us_sum / stat_tl_used) : 0;
                         const int64_t avg_aadt = stat_enc ? (stat_aadt_us_sum / stat_enc) : 0;
@@ -2535,12 +2536,12 @@ private:
                         gpu_samples_=gpu_us_sum_=0;
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) fused_gpu=%lluus(n=%llu) socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d fp16=%d warp=%d tune=%u/%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
+                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) fused_gpu=%lluus(n=%llu) read_timeout=%u socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d fp16=%d warp=%d tune=%u/%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
                             stat_enc, stat_skip_age, stat_skip_tl, stat_tl_used,
                             static_cast<long long>(avg_tl), static_cast<long long>(avg_aadt),
                             static_cast<long long>(avg_nvenc), static_cast<long long>(async_wait_us_),
                             static_cast<unsigned long long>(gpu_avg),static_cast<unsigned long long>(gpu_samples),
-                            static_cast<unsigned long long>(fused_avg),static_cast<unsigned long long>(fused_samples),
+                            static_cast<unsigned long long>(fused_avg),static_cast<unsigned long long>(fused_samples),read_hold_timeouts_.exchange(0),
                             static_cast<unsigned long long>(socket_samples?socket_sum/socket_samples:0),static_cast<unsigned long long>(socket_samples),
                             sent,late,skips,failures,fused_desc_writes_,sampling_quality_.Level(),fused_tile_w_,fused_tile_h_,axis_lut_builds_,axis_lut_hits_,fused_anisotropic_?1:0,fused_merge_taps_?1:0,fused_half_active_?1:0,fused_frame_warp_?1:0,tile_tuner_.Frames(),autotune_tiles_?tile_tuner_.Total():0u,stat_hist_hit, stat_enc, stat_comp,
                             stat_enc?stat_layers_min:0u,stat_layers_max,
@@ -2598,12 +2599,7 @@ private:
             }
             if (resolved_cnt == 0) return false;
         }
-        if (fence_in_flight_) {
-            if (pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
-                return false;
-            }
-            fence_in_flight_ = false;
-        }
+        if(!RetireCaptureFenceLocked(UINT64_MAX))return false;
         const ImportedTex* tl = &resolved_layers[0].tl;
         const ImportedTex* tr = &resolved_layers[0].tr;
 
@@ -3291,17 +3287,43 @@ private:
         if (pfn_queue_submit_(queue_, 1, &si, fence_) != VK_SUCCESS) return false;
         if(timeline)timeline_state.Submitted(ready_value);
         fence_in_flight_ = true;
+        capture_fence_frame_=job.frame;
         if (use_nvenc) nvenc_external_owned_[encode_slot] = true;
 
-        if (pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, 200'000'000ULL) != VK_SUCCESS) {
-            // Keep fence_in_flight_ = true so next Present waits UINT64_MAX before resetting!
+        if(!RetireCaptureFenceLocked(200'000'000ULL)) {
+            // The worker may have no later jobs. Strict hold must not depend
+            // on a future Present to retire a timed-out capture.
+            if(strict_read_hold_ && fence_in_flight_)RetireCaptureFenceLocked(UINT64_MAX);
             return false;
         }
-        fence_in_flight_ = false;
-        // GPU has finished reading SteamVR's eye textures into `nvenc_export_buf_` / `staging_buf_`!
-        // Release any held PostPresent BEFORE NVENC encoding begins (ALVR PR #3425 afterRead).
-        MarkRead(job.frame);
         auto t_fenced = std::chrono::steady_clock::now();
+        const int64_t cap_ns=NowNs();
+        const int64_t vk_aadt_us=std::chrono::duration_cast<std::chrono::microseconds>(t_fenced-t_submit).count();
+        bool early_encoded=false,async_failed=false,async_stale=false;
+        if(use_async) {
+            const auto wait_start=std::chrono::steady_clock::now();
+            async_failed=!DrainAsyncNvencLocked();
+            async_wait_us_=std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now()-wait_start).count();
+            if(out_nvenc_us)*out_nvenc_us=async_last_us_;
+            if(!async_failed) {
+                if(IsEncodeJobStale(job)){++late_encode_drops_;async_stale=true;}
+                else {
+                    const std::array<float,2> gl{used_gaze_l[0],used_gaze_l[1]};
+                    const std::array<float,2> gr{used_gaze_r[0],used_gaze_r[1]};
+                    async_encode_result_=EncodeFrameResult::Failed;async_encode_us_=0;
+                    // Start NVENC before CPU reads timestamp results or runs
+                    // adaptation/cache bookkeeping; capture fence is already retired.
+                    if(async_nvenc_worker_.Submit([this,job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,gl,gr,
+                                                   cap_ns,vk_aadt_us,encode_slot,ready_value] {
+                        async_encode_result_=RunEncodedFrame(job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
+                            gl.data(),gr.data(),cap_ns,vk_aadt_us,encode_slot,&async_encode_us_,ready_value);
+                    })) {
+                        async_outstanding_=true;next_nvenc_slot_=1u-encode_slot;early_encoded=true;
+                    }
+                }
+            }
+        }
         for(unsigned eye=0;eye<2;++eye)if(axis_generated[eye])fused_axis_keys_[eye]=axis_pending[eye];
         if(timestamp_pool_) {
             uint64_t ticks[4]{};
@@ -3336,35 +3358,10 @@ private:
         }
 
         if (use_nvenc) {
-            const int64_t cap_ns=NowNs();
-            const int64_t vk_aadt_us=std::chrono::duration_cast<std::chrono::microseconds>(
-                t_fenced-t_submit).count();
-            if(out_aadt_us) *out_aadt_us=vk_aadt_us;
-            if(use_async) {
-                // Vulkan has finished slot N while NVENC may still own the other slot.
-                // Retire the preceding encode before reusing the session/bitstream.
-                const auto wait_start=std::chrono::steady_clock::now();
-                if(!DrainAsyncNvencLocked()) return false;
-                async_wait_us_=std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now()-wait_start).count();
-                if(out_nvenc_us) *out_nvenc_us=async_last_us_;
-                // If backpressure aged the rendered frame, do not feed it into the prediction chain.
-                if(IsEncodeJobStale(job)) { ++late_encode_drops_; return false; }
-                const std::array<float,2> gl{used_gaze_l[0],used_gaze_l[1]};
-                const std::array<float,2> gr{used_gaze_r[0],used_gaze_r[1]};
-                async_encode_result_=EncodeFrameResult::Failed;
-                async_encode_us_=0;
-                if(async_nvenc_worker_.Submit([this,job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,gl,gr,
-                                               cap_ns,vk_aadt_us,encode_slot,ready_value] {
-                    async_encode_result_=RunEncodedFrame(job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
-                        gl.data(),gr.data(),cap_ns,vk_aadt_us,encode_slot,&async_encode_us_,ready_value);
-                })) {
-                    async_outstanding_=true;
-                    next_nvenc_slot_=1u-encode_slot;
-                    return true;
-                }
-                // Thread startup failure: synchronous encode of the already rendered slot.
-            }
+            if(out_aadt_us)*out_aadt_us=vk_aadt_us;
+            if(async_failed||async_stale)return false;
+            if(early_encoded)return true;
+            // Thread startup failure: encode the completed slot synchronously.
             const auto result=RunEncodedFrame(job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
                 used_gaze_l,used_gaze_r,cap_ns,vk_aadt_us,encode_slot,out_nvenc_us,ready_value);
             if(result==EncodeFrameResult::Failed && use_fused) fused_failed_=true;
@@ -3722,6 +3719,8 @@ private:
         const char* profile=std::getenv("PICO_VR_GPU_TIMING");
         const char* adapt=std::getenv("PICO_VR_ADAPTIVE_SAMPLING");
         adaptive_sampling_=adapt && std::strcmp(adapt,"1")==0;
+        const char* strict=std::getenv("PICO_VR_STRICT_READ_HOLD");
+        strict_read_hold_=strict && std::strcmp(strict,"1")==0;
         const char* tune=std::getenv("PICO_VR_AUTOTUNE");
         autotune_tiles_=(tune && std::strcmp(tune,"1")==0)||autotune_variants_;
         const char* cache=std::getenv("PICO_VR_PIPELINE_CACHE");
@@ -3746,6 +3745,9 @@ private:
             pfn_dev_wait_idle_(device_);
         }
         fence_in_flight_ = false;
+        capture_fence_frame_=0;
+        {std::lock_guard<std::mutex> lock(read_mu_);read_tracker_.Clear();}
+        read_cv_.notify_all();
         dp_out_.Shutdown();
         DestroyNvencExportLocked();
         async_nvenc_worker_.Stop();
@@ -5116,6 +5118,7 @@ private:
     bool has_graphics_queue_ = false;
     bool has_compute_queue_ = false;
     bool fence_in_flight_ = false;
+    uint64_t capture_fence_frame_=0;
     VkQueryPool timestamp_pool_=VK_NULL_HANDLE;
     uint32_t timestamp_bits_=0;
     double timestamp_period_ns_=0;
@@ -5237,7 +5240,9 @@ private:
     std::mutex read_mu_;
     std::condition_variable read_cv_;
     uint64_t last_queued_frame_ = 0;
-    uint64_t last_read_frame_ = 0;
+    pico_nv12::FrameReadTracker read_tracker_;
+    bool strict_read_hold_=false;
+    std::atomic<uint32_t> read_hold_timeouts_{0};
     bool hold_until_read_ = false;
     bool queued_this_present_ = false;
 
@@ -5294,7 +5299,7 @@ private:
     std::condition_variable job_cv_;
     EncodeJob pending_job_{};
     bool job_pending_ = false;
-    bool worker_stop_ = false;
+    std::atomic<bool> worker_stop_{false};
     uint32_t gpu_wait_consec_timeouts_ = 0;
     bool gpu_wait_poll_disarmed_ = false;
 
