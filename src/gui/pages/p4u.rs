@@ -67,7 +67,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         item(k, s.t("桌面码率", "Desktop bitrate"), slider(k, "p4u-desktop-br", (c.desktop_bitrate_kbps / 1000) as f32, 5.0..=100.0, 1.0, format!("{} Mbps", c.desktop_bitrate_kbps / 1000), |s, v, _| s.cfg.desktop_bitrate_kbps = v as u32 * 1000)),
         item(k, s.t("自动同步头显刷新率（ADB）", "Sync headset refresh via ADB"), switch(k, c.auto_headset_refresh, |s| s.cfg.auto_headset_refresh = !s.cfg.auto_headset_refresh)),
     ];
-    if s.modern_protocol() && !p4u { drop(video_rows.drain(1..3)); }
+    if s.modern_protocol() && !p4u && (c.app_version_name.is_some() || s.peer_name().is_some()) { drop(video_rows.drain(1..3)); }
     let video = group(k, s.t("P4U 串流参数", "P4U streaming"), Some(restart()), video_rows);
     let mut primary_options = vec![("auto".to_owned(), s.t("自动（系统主屏）", "Auto (system primary)").to_owned())];
     for d in &s.displays_edit {

@@ -220,9 +220,11 @@ impl Gui {
             h.update_vr_config(&self.cfg);
             return;
         }
-        let (w, h) = self.cfg.effective_vr_resolution();
-        let fps = self.cfg.effective_vr_fps();
-        let dm = self.cfg.effective_dp_mode();
+        let mut cfg = self.cfg.clone();
+        cfg.restrict_protocol_features(self.peer_name());
+        let (w, h) = cfg.effective_vr_resolution();
+        let fps = cfg.effective_vr_fps();
+        let dm = cfg.effective_dp_mode();
         let hub = &self.core.hub;
         match change {
             VrChange::Resolution => hub.set_render_resolution(w, h),

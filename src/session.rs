@@ -704,10 +704,12 @@ impl ServerConfig {
 
     pub fn default_config_json_for(&self, peer_name: Option<&str>) -> String {
         let modern = self.protocol_profile(peer_name).modern();
+        let mut wire_cfg = self.clone();
+        wire_cfg.restrict_protocol_features(peer_name);
         let desk_sharpen = (self.desktop_sharpen_rate.min(95) as f64) / 100.0;
 
         serde_json::json!({
-            "game": self.default_game_config_value_for(peer_name),
+            "game": wire_cfg.default_game_config_value_for(peer_name),
             "desktop": {
                 "sharpenRate": desk_sharpen,
                 "mipmapBias": -0.25,
@@ -1084,7 +1086,7 @@ impl PeerSession {
                     &self.status,
                     format!("Created virtual display: {}", vdisp.display_name),
                 );
-                if !self.is_legacy_10_6_6() {
+                if !self.uses_legacy_protocol() {
                     let _ = self
                         .send_switch_notify(event_types::PCH_WINDOW_MAP, &map_ev)
                         .await;
@@ -1196,9 +1198,8 @@ impl PeerSession {
         }
     }
 
-    /// PICO Connect 10.6.6 (PICO 4 Ultra) reports swapped thumbstick axes in
-    /// `ControllerButtonEvent`; the desktop joystick scroll compensates for it.
-    fn is_legacy_10_6_6(&self) -> bool {
+    /// The selected or auto-resolved 10.x wire profile (not the headset model).
+    fn uses_legacy_protocol(&self) -> bool {
         !self.cfg.protocol_profile(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())).modern()
     }
 
@@ -1332,7 +1333,7 @@ impl PeerSession {
                             if self.app_connected && self.pch_requested_by_pc && !self.pch_keyboard_releasing {
                                 // PICO Connect 10.6.6 `UInputDevice::ProcessEvent` reads `relative.x`
                                 // for `REL_WHEEL` (keycode 101), whereas v20.6.7+ uses `relative.y`.
-                                if self.is_legacy_10_6_6()
+                                if self.uses_legacy_protocol()
                                     && ev.r#type == InputDeviceType::KInputDeviceMouse as i32
                                     && ev.keycode == 101
                                     && let Some(ref mut rel) = ev.relative
@@ -1515,7 +1516,7 @@ impl PeerSession {
                     }
                 }
                 _ = clocksync_tick.tick() => {
-                    if self.peer_connected && !self.is_legacy_10_6_6() {
+                    if self.peer_connected && !self.uses_legacy_protocol() {
                         let req = ClockSyncReq {
                             sequence: clock_seq,
                             t1_us: now_us(),
@@ -1983,7 +1984,7 @@ impl PeerSession {
                 .await?;
             }
             TrackingControlCmd::PushConfigJson(mut contents) => {
-                if self.is_legacy_10_6_6() && let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&contents) {
+                if self.uses_legacy_protocol() && let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&contents) {
                     if let Some(game) = json.get_mut("game").and_then(|v| v.as_object_mut()) {
                         game.insert("dpMode".into(), serde_json::json!(0));
                         game.insert("bitDepth".into(), serde_json::json!(8));
@@ -2018,7 +2019,7 @@ impl PeerSession {
             }
             TrackingControlCmd::SetPchEnabled(enable) => {
                 self.cfg.pch_enabled = enable;
-                if self.is_legacy_10_6_6() { return Ok(()); }
+                if self.uses_legacy_protocol() { return Ok(()); }
                 let ev = PchEnableEvent { enable };
                 self.send_switch_notify(event_types::PCH_ENABLE, &ev)
                     .await?;
@@ -2032,7 +2033,7 @@ impl PeerSession {
                 active,
                 show_cursor: _,
             } => {
-                if self.is_legacy_10_6_6() {
+                if self.uses_legacy_protocol() {
                     if active { if let Some(tx) = &self.tracking_cmd_tx { let _ = tx.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None }); } }
                     return Ok(());
                 }
@@ -2080,7 +2081,7 @@ impl PeerSession {
                 pos_x,
                 pos_y,
             } => {
-                if self.is_legacy_10_6_6() {
+                if self.uses_legacy_protocol() {
                     if active { if let Some(tx) = &self.tracking_cmd_tx { let _ = tx.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None }); } }
                     return Ok(());
                 }
@@ -2120,7 +2121,7 @@ impl PeerSession {
             }
             TrackingControlCmd::ReleasePchCapture { .. } => {}
             TrackingControlCmd::SendPchInput(ev) => {
-                if self.is_legacy_10_6_6() { return Ok(()); }
+                if self.uses_legacy_protocol() { return Ok(()); }
                 self.send_switch_notify(event_types::INPUT_DEVICE_EVENT, &ev)
                     .await?;
             }
@@ -2144,7 +2145,7 @@ impl PeerSession {
                 };
                 self.send_switch_notify(event_types::UPDATE_DISPLAY_LAYOUT, &ev)
                     .await?;
-                if !self.is_legacy_10_6_6() {
+                if !self.uses_legacy_protocol() {
                     for d in &displays {
                         let (w, h) = d
                             .current_resolution
@@ -2233,7 +2234,7 @@ impl PeerSession {
                 vr_height,
                 vr_fps,
             } => {
-                self.cfg.dpvr_mode = dpvr_mode && !self.is_legacy_10_6_6();
+                self.cfg.dpvr_mode = dpvr_mode && !self.uses_legacy_protocol();
                 self.cfg.dpvr_clarity_mode = dpvr_clarity_mode.clamp(1, 3);
                 self.cfg.dpvr_rotation = dpvr_rotation.min(3);
                 self.cfg.dpvr_color_mode = dpvr_color_mode;
@@ -2421,7 +2422,7 @@ impl PeerSession {
     }
 
     async fn send_mouse_cursor_style(&mut self, style: MouseCursorStyle) -> anyhow::Result<()> {
-        if self.is_legacy_10_6_6() { return Ok(()); }
+        if self.uses_legacy_protocol() { return Ok(()); }
         let ev = MouseCursorStyleEvent {
             style: style as i32,
         };
@@ -3223,7 +3224,7 @@ impl PeerSession {
                 )
                 .await?;
                 // Also register each display's desktop bounds for PCH edge-crossing mouse sharing
-                if !self.is_legacy_10_6_6() {
+                if !self.uses_legacy_protocol() {
                     for d in &self.displays.clone() {
                         let (w, h) = d
                             .current_resolution
@@ -4289,7 +4290,7 @@ impl PeerSession {
                         && !self.pch_requested_by_pc
                     {
                         self.input
-                            .handle_controller_button(&ev, self.is_legacy_10_6_6());
+                            .handle_controller_button(&ev, self.uses_legacy_protocol());
                     }
                 }
             }
@@ -4355,7 +4356,7 @@ impl PeerSession {
                         && !self.pch_requested_by_pc
                     {
                         self.input
-                            .handle_controller_button(&ev, self.is_legacy_10_6_6());
+                            .handle_controller_button(&ev, self.uses_legacy_protocol());
                     }
                 }
             }
@@ -5164,7 +5165,7 @@ impl PeerSession {
         let _ = self
             .send_switch_notify(event_types::UPDATE_DISPLAY_LAYOUT, &layout_ev)
             .await;
-        if !self.is_legacy_10_6_6() {
+        if !self.uses_legacy_protocol() {
             for d in &self.displays.clone() {
                 let (w, h) = d
                     .current_resolution
@@ -5454,7 +5455,7 @@ impl PeerSession {
         } else {
             self.vr_driver_fps
         };
-        let is_10bit = !self.is_legacy_10_6_6() && self.cfg.effective_bit_depth() == 10;
+        let is_10bit = !self.uses_legacy_protocol() && self.cfg.effective_bit_depth() == 10;
         let bit_depth_proto = if is_10bit {
             VideoBitDepth::K10Bit as i32
         } else {
@@ -6007,6 +6008,31 @@ mod headset_version_tests {
         assert_eq!(cfg.media_package(Some("PICO Space Pro")).kind, PackageType::KDynamic);
         assert!(cfg.media_package(Some("PICO Space Pro")).legacy_dynamic);
         assert!(!cfg.protocol_profile(Some("PICO Space Pro")).modern());
+    }
+
+    #[test]
+    fn legacy_profile_gates_wire_features_without_erasing_saved_settings() {
+        let mut cfg = ServerConfig::default();
+        cfg.app_version_name = Some("10.6.7".into());
+        cfg.dpvr_mode = true;
+        cfg.bit_depth_10 = true;
+        cfg.pch_enabled = true;
+        cfg.pch_edge_capture = true;
+        cfg.stream_live_gaze = true;
+        let json: serde_json::Value = serde_json::from_str(&cfg.connection_config_json_for(true, Some("swan"))).unwrap();
+        assert_eq!(json["game"]["dpMode"], 0);
+        assert_eq!(json["game"]["bitDepth"], 8);
+        assert_eq!(json["connect"]["autoKmReverseControl"], false);
+        assert_eq!(json["desktop"]["clipboard"], false);
+        assert!(cfg.dpvr_mode && cfg.bit_depth_10 && cfg.pch_enabled && cfg.stream_live_gaze);
+        let mut runtime = cfg.clone();
+        runtime.restrict_protocol_features(Some("swan"));
+        assert!(!runtime.dpvr_mode && !runtime.bit_depth_10 && !runtime.pch_enabled && !runtime.pch_edge_capture && !runtime.stream_live_gaze);
+        cfg.app_version_name = Some(DEFAULT_APP_VERSION.into());
+        let json: serde_json::Value = serde_json::from_str(&cfg.connection_config_json_for(true, Some("swan"))).unwrap();
+        assert_eq!(json["connect"]["autoKmReverseControl"], true);
+        assert_eq!(json["desktop"]["clipboard"], true);
+        assert_ne!(json["game"]["dpMode"], 0);
     }
 
     #[test]
