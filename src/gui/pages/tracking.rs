@@ -65,12 +65,12 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             }),
         ));
     }
-    let p4u = s.st.connected_peer.as_ref().is_some_and(|p| p.hmd_model == pico_connect_linux::headset::HeadsetModel::Pico4Ultra);
+    let eye_supported = c.supports_eye_tracking(s.peer_name());
     rows.push(item(
         k,
         s.t("眼动追踪", "Eye tracking"),
-        if p4u {
-            crate::ui::muted(k, s.t("PICO 4 Ultra 无眼动硬件", "PICO 4 Ultra has no eye-tracking hardware"))
+        if !eye_supported {
+            crate::ui::muted(k, s.t("当前头显无眼动硬件", "Connected headset has no eye-tracking hardware"))
         } else {
             switch(k, c.enable_eye_tracking, |s| {
                 s.cfg.enable_eye_tracking = !s.cfg.enable_eye_tracking;

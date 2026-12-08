@@ -191,21 +191,13 @@ pub fn view(s: &Gui, k: &Kit) -> El {
         k,
         s.t("桌面与键鼠", "Desktop & Input"),
         None,
-        vec![edge, displays, touch],
+        if s.modern_protocol() { vec![edge, displays, touch] } else { vec![displays, group(k, s.t("跨屏联动", "Reverse input"), None, vec![row_pad(muted(k, s.t("10.6.x 不包含新版 PCH 握手；头显到电脑的键鼠与触摸仍可用。", "10.6.x lacks modern PCH handshake; headset-to-PC input remains available.")))])] },
     )
 }
 
 /// Shared display management panel used by Desktop & Input and P4U.
 pub fn display_manager(s: &Gui, k: &Kit, include_input: bool) -> El {
     let mut disp_rows = if include_input { vec![
-        item(
-            k,
-            s.t("键鼠共享", "Keyboard & mouse sharing"),
-            switch(k, s.cfg.pch_enabled, |s| {
-                s.cfg.pch_enabled = !s.cfg.pch_enabled;
-                s.push_pch_enabled();
-            }),
-        ),
         item(
             k,
             s.t(
@@ -226,6 +218,7 @@ pub fn display_manager(s: &Gui, k: &Kit, include_input: bool) -> El {
             }),
         ),
     ] } else { Vec::new() };
+    if include_input && s.modern_protocol() { disp_rows.insert(0, item(k, s.t("键鼠共享", "Keyboard & mouse sharing"), switch(k, s.cfg.pch_enabled, |s| { s.cfg.pch_enabled = !s.cfg.pch_enabled; s.push_pch_enabled(); }))); }
     disp_rows.push(row().w_full().padding(16.0).justify_center().child(layout_preview(s, k)));
     for (i, d) in s.displays_edit.iter().enumerate() {
         let (w, h) = d

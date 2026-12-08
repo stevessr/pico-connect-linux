@@ -202,6 +202,25 @@ impl Gui {
         if self.lang == Lang::Zh { zh } else { en }
     }
 
+    pub fn peer_name(&self) -> Option<&str> {
+        self.st.connected_peer.as_ref().map(|p| p.hmd_name.as_str())
+    }
+
+    pub fn modern_protocol(&self) -> bool {
+        self.cfg.protocol_profile(self.peer_name()).modern()
+    }
+
+    pub fn select_protocol_version(&mut self, id: &str) {
+        self.cfg.app_version_name = match id {
+            "auto" => None,
+            "10.6.6" | "10.6.7" | "20.6.7.8" => Some(id.to_owned()),
+            _ => return,
+        };
+        self.sync_fields();
+        let msg = self.t("协议版本已选择，应用并重启服务后生效", "Protocol selected; apply and restart the service").to_owned();
+        self.toast(msg, true);
+    }
+
     pub fn running(&self) -> bool {
         self.core.handle.is_some() || (self.demo && self.st.running)
     }

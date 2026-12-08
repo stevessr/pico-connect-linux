@@ -37,6 +37,8 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = &s.cfg;
     let restart = tag(k, s.t("重启服务后生效", "Applies on restart"));
     let live = tag(k, s.t("实时生效", "Live"));
+    let modern = s.modern_protocol();
+    let protocol = super::p4u::protocol_selector(s, k, layer);
 
     // ---- Encoding -------------------------------------------------------------------
     let codecs = [
@@ -57,7 +59,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             },
         ),
     )];
-    if c.codec == VideoCodecType::KH265 {
+    if modern && c.codec == VideoCodecType::KH265 {
         enc_rows.push(item(
             k,
             "10-bit",
@@ -90,12 +92,8 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             k,
             layer,
             "packet",
-            vec![
-                ("ext", "DynamicExtension".into()),
-                ("dyn", "Dynamic".into()),
-                ("raw", "Raw Annex-B".into()),
-            ],
-            match c.package_type {
+            if modern { vec![("ext", "DynamicExtension".into()), ("dyn", "Dynamic".into()), ("raw", "Raw Annex-B".into())] } else { vec![("dyn", "Dynamic · 48 B".into()), ("raw", "Raw Annex-B".into())] },
+            match c.headset_package_type(s.peer_name()) {
                 PackageType::KDynamicExtension => "ext",
                 PackageType::KDynamic => "dyn",
                 _ => "raw",
@@ -374,7 +372,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             item(
                 k,
                 s.t("注视点串流", "Foveated streaming"),
-                if s.st.connected_peer.as_ref().is_some_and(|p| p.hmd_model == pico_connect_linux::headset::HeadsetModel::Pico4Ultra) {
+                if c.uses_fixed_aadt(s.peer_name()) || !c.supports_eye_tracking(s.peer_name()) {
                     crate::ui::muted(k, s.t("Fixed-AADT（无眼动）", "Fixed-AADT (no eye tracking)"))
                 } else {
                     switch(k, c.stream_live_gaze, |s| {
@@ -605,6 +603,6 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         k,
         s.t("串流", "Streaming"),
         Some(actions),
-        vec![vr, encoding, desktop, picture, audio, host],
+        vec![protocol, vr, encoding, desktop, picture, audio, host],
     )
 }

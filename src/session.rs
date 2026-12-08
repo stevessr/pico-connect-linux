@@ -296,6 +296,17 @@ pub fn default_device_name() -> String {
 
 pub const DEFAULT_APP_VERSION: &str = "20.6.7.8";
 
+/// Protocol family, independent of physical headset capabilities. 10.6.7 uses the
+/// conservative 10.6.6 baseline until its own binary is verified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProtocolProfile { Legacy10, Modern20 }
+impl ProtocolProfile {
+    pub fn from_version(version: &str) -> Self {
+        if version.starts_with("10.") { Self::Legacy10 } else { Self::Modern20 }
+    }
+    pub fn modern(self) -> bool { self == Self::Modern20 }
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -402,7 +413,7 @@ impl ServerConfig {
         }
     }
 
-    fn reported_app_version(&self, peer_name: Option<&str>) -> &str {
+    pub fn reported_app_version(&self, peer_name: Option<&str>) -> &str {
         self.app_version_name.as_deref().unwrap_or_else(|| {
             if peer_name.is_some_and(is_p4u_device_name) {
                 "10.6.6"
@@ -412,14 +423,27 @@ impl ServerConfig {
         })
     }
 
+    pub fn protocol_profile(&self, peer_name: Option<&str>) -> ProtocolProfile {
+        ProtocolProfile::from_version(self.reported_app_version(peer_name))
+    }
+
+    pub fn supports_eye_tracking(&self, peer_name: Option<&str>) -> bool {
+        device_supports_eye_tracking(peer_name)
+    }
+
+    pub fn uses_fixed_aadt(&self, peer_name: Option<&str>) -> bool {
+        peer_name.is_some_and(is_p4u_device_name)
+            || headset_uses_fixed_aadt_only(self.reported_app_version(peer_name))
+    }
+
     /// Wire packet type for the connected headset.
     ///
     /// The 10.6.6 PackageConfig descriptor ends at kDynamic (3); sending kDynamicExtension (4)
     /// leaves its decoder without a depacketizer.
-    fn headset_package_type(&self, peer_name: Option<&str>) -> PackageType {
+    pub fn headset_package_type(&self, peer_name: Option<&str>) -> PackageType {
         match self.package_type {
             PackageType::KDynamicExtension
-                if self.reported_app_version(peer_name) == "10.6.6" =>
+                if !self.protocol_profile(peer_name).modern() =>
             {
                 PackageType::KDynamic
             }
@@ -428,7 +452,7 @@ impl ServerConfig {
     }
 
     fn media_package(&self, peer_name: Option<&str>) -> VideoPacketFormat {
-        let legacy_dynamic = self.reported_app_version(peer_name) == "10.6.6";
+        let legacy_dynamic = !self.protocol_profile(peer_name).modern();
         VideoPacketFormat {
             kind: self.headset_package_type(peer_name),
             legacy_dynamic,
@@ -517,7 +541,7 @@ impl ServerConfig {
         };
         let (vr_w, vr_h) = self.effective_vr_resolution();
         let mbps = (self.vr_bitrate_kbps / 1000).clamp(20, self.max_vr_bitrate_kbps() / 1000);
-        let bit_depth = self.effective_bit_depth();
+        let bit_depth = if self.protocol_profile(peer_name).modern() { self.effective_bit_depth() } else { 8 };
         let sharpen = (self.sharpen_rate.min(95) as f64) / 100.0;
         let gamma = if self.gamma.is_finite() {
             self.gamma.clamp(0.5, 1.5)
@@ -947,7 +971,7 @@ impl PeerSession {
             return;
         }
         self.render_size_device = device;
-        if !self.hmd_uses_fixed_aadt_only() {
+        if !self.hmd_device_info.as_ref().is_some_and(|d| is_p4u_device_name(&d.device_name)) {
             return;
         }
         let size = (P4U_PER_EYE_RES, P4U_PER_EYE_RES);
@@ -1151,9 +1175,7 @@ impl PeerSession {
     /// PICO Connect 10.6.6 (PICO 4 Ultra) reports swapped thumbstick axes in
     /// `ControllerButtonEvent`; the desktop joystick scroll compensates for it.
     fn is_legacy_10_6_6(&self) -> bool {
-        self.hmd_device_info
-            .as_ref()
-            .is_some_and(|d| is_p4u_device_name(&d.device_name))
+        !self.cfg.protocol_profile(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())).modern()
     }
 
     /// PICO 4 Ultra (10.6.6) has no eye-tracking hardware, so eye-tracking capability/state
@@ -1170,10 +1192,7 @@ impl PeerSession {
     /// expansion (`PipeConfig[0] = 1` Curve 1 for `< 3000`, `3` Curve 2 for `>= 3000`) without
     /// eye-tracked ET-AADT support.
     fn hmd_uses_fixed_aadt_only(&self) -> bool {
-        self.is_legacy_10_6_6()
-            || headset_uses_fixed_aadt_only(self.cfg.reported_app_version(
-                self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
-            ))
+        self.cfg.uses_fixed_aadt(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()))
     }
 
     /// Run the session event loop until the peer disconnects.
@@ -1962,6 +1981,7 @@ impl PeerSession {
             }
             TrackingControlCmd::SetPchEnabled(enable) => {
                 self.cfg.pch_enabled = enable;
+                if self.is_legacy_10_6_6() { return Ok(()); }
                 let ev = PchEnableEvent { enable };
                 self.send_switch_notify(event_types::PCH_ENABLE, &ev)
                     .await?;
@@ -1975,6 +1995,10 @@ impl PeerSession {
                 active,
                 show_cursor: _,
             } => {
+                if self.is_legacy_10_6_6() {
+                    if active { if let Some(tx) = &self.tracking_cmd_tx { let _ = tx.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None }); } }
+                    return Ok(());
+                }
                 if !self.app_connected {
                     return Ok(());
                 }
@@ -2019,6 +2043,10 @@ impl PeerSession {
                 pos_x,
                 pos_y,
             } => {
+                if self.is_legacy_10_6_6() {
+                    if active { if let Some(tx) = &self.tracking_cmd_tx { let _ = tx.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None }); } }
+                    return Ok(());
+                }
                 if !self.app_connected {
                     return Ok(());
                 }
@@ -2055,6 +2083,7 @@ impl PeerSession {
             }
             TrackingControlCmd::ReleasePchCapture { .. } => {}
             TrackingControlCmd::SendPchInput(ev) => {
+                if self.is_legacy_10_6_6() { return Ok(()); }
                 self.send_switch_notify(event_types::INPUT_DEVICE_EVENT, &ev)
                     .await?;
             }
@@ -2355,6 +2384,7 @@ impl PeerSession {
     }
 
     async fn send_mouse_cursor_style(&mut self, style: MouseCursorStyle) -> anyhow::Result<()> {
+        if self.is_legacy_10_6_6() { return Ok(()); }
         let ev = MouseCursorStyleEvent {
             style: style as i32,
         };
@@ -3061,6 +3091,7 @@ impl PeerSession {
                 self.release_pch_on_disconnect();
                 self.stop_desktop_streaming();
                 self.stop_vr_streaming();
+                self.vr_hub.reset_device_batteries();
                 self.clear_connected_status();
                 push_runtime_log(
                     &self.status,
@@ -5386,7 +5417,7 @@ impl PeerSession {
         } else {
             self.vr_driver_fps
         };
-        let is_10bit = self.cfg.effective_bit_depth() == 10;
+        let is_10bit = !self.is_legacy_10_6_6() && self.cfg.effective_bit_depth() == 10;
         let bit_depth_proto = if is_10bit {
             VideoBitDepth::K10Bit as i32
         } else {
@@ -5932,6 +5963,13 @@ mod headset_version_tests {
         assert_eq!(cfg.media_package(Some("PICO 4 Ultra")).kind, PackageType::KRaw);
         cfg.app_version_name = Some(DEFAULT_APP_VERSION.to_owned());
         assert_eq!(cfg.app_info(Some("PICO 4 Ultra")).app_version_name, DEFAULT_APP_VERSION);
+        assert!(cfg.protocol_profile(Some("PICO 4 Ultra")).modern());
+        assert!(cfg.uses_fixed_aadt(Some("PICO 4 Ultra"))); // hardware independent of version
+        cfg.package_type = PackageType::KDynamicExtension;
+        cfg.app_version_name = Some("10.6.7".into());
+        assert_eq!(cfg.media_package(Some("PICO Space Pro")).kind, PackageType::KDynamic);
+        assert!(cfg.media_package(Some("PICO Space Pro")).legacy_dynamic);
+        assert!(!cfg.protocol_profile(Some("PICO Space Pro")).modern());
     }
 
     #[test]
@@ -6041,7 +6079,7 @@ fn device_supports_av1(peer_name: Option<&str>) -> bool {
 /// Whether a headset reporting the given PICO Connect app version uses Fixed-AADT expansion
 /// (`PipeConfig[0] = 1` / `3`) without ET-AADT (`10.6.6` / PICO 4 Ultra).
 fn headset_uses_fixed_aadt_only(reported_app_version: &str) -> bool {
-    reported_app_version == "10.6.6"
+    reported_app_version.starts_with("10.6.")
 }
 
 #[cfg(test)]

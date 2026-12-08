@@ -461,6 +461,15 @@ pub async fn start_server_runtime(
     vr_hub: Arc<VrTrackingHub>,
     status: Arc<RwLock<RuntimeState>>,
 ) -> anyhow::Result<RuntimeHandle> {
+    let mut cfg = cfg;
+    // Keep saved GUI preferences intact; enforce the selected legacy profile on the runtime copy.
+    if !cfg.protocol_profile(None).modern() {
+        cfg.pch_enabled = false;
+        cfg.pch_edge_capture = false;
+        cfg.dpvr_mode = false;
+        cfg.bit_depth_10 = false;
+        cfg.stream_live_gaze = false;
+    }
     // Undo audio default-device switching left behind by a server that exited while streaming.
     crate::media::audio::recover_audio_routing().await;
     crate::desktop::display::set_primary_display(cfg.primary_display.clone());
