@@ -207,7 +207,8 @@ mod tests {
     #[test]
     fn ada_integer_bt709_matches_reference_with_bounded_rounding() {
         // Same packed DP4A coefficients as the SM89 kernel, evaluated on CPU.
-        // Cover all channel extremes and a 17-level grid, plus mixed chroma.
+        // Cover channel extremes and a regular 18-level grid. Real GPU
+        // vector/affine transforms and mixed chroma are checked by the C++ self-test.
         let y = |r:i32,g:i32,b:i32| (54*r+183*g+19*b+128) >> 8;
         let chroma = |r:i32,g:i32,b:i32| (
             (128+((-15*r-49*g+64*b+64)>>7)).clamp(0,255),

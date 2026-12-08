@@ -8,11 +8,48 @@ constexpr const char* kAdaPtx =
 #include "shaders/ada_nv12_ptx.inc"
 ;
 
+// Byte-address affine map matching bgra_to_nv12.comp's map_texel.
+// Only exact-size transforms are accepted. The four corners prove bounds.
+struct Affine {
+    int32_t origin, dx, dy;
+};
+bool affine_map(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh,
+                uint32_t pitch, uint32_t transform, uint32_t invert_y, Affine& out) {
+    if (!sw || !sh || !dw || !dh || sw > 8192 || sh > 8192 ||
+        dw > 8192 || dh > 8192 || pitch > 65536 || pitch < sw * 4 ||
+        (pitch % 4) || transform > 7 || invert_y > 1) return false;
+    if ((transform & 1) ? (sw != dh || sh != dw) : (sw != dw || sh != dh)) return false;
+    const int32_t w = int32_t(sw - 1), h = int32_t(sh - 1), p = int32_t(pitch);
+    switch (transform) {
+        case 0: out = {0, 4, p}; break;
+        case 1: out = {h*p, -p, 4}; break;
+        case 2: out = {h*p + w*4, -4, -p}; break;
+        case 3: out = {w*4, p, -4}; break;
+        case 4: out = {w*4, -4, p}; break;
+        case 5: out = {0, p, 4}; break;
+        case 6: out = {h*p, 4, -p}; break;
+        default: out = {h*p + w*4, -p, -4}; break;
+    }
+    if (invert_y) {
+        // Decompose signed row/pixel steps; the row contribution is +/-pitch.
+        out.origin = (h - out.origin / p) * p + out.origin % p;
+        if (out.dx == p || out.dx == -p) out.dx = -out.dx;
+        if (out.dy == p || out.dy == -p) out.dy = -out.dy;
+    }
+    for (uint32_t x : {0u, dw-1}) for (uint32_t y : {0u, dh-1}) {
+        const int64_t at = int64_t(out.origin) + int64_t(x)*out.dx + int64_t(y)*out.dy;
+        if (at < 0 || at >= int64_t(pitch)*sh || at % pitch > int64_t(sw-1)*4) return false;
+    }
+    return true;
+}
+
 // All methods are invoked with the NVENC-owned CUDA context current.
 // No CUDA toolkit, NVRTC, or extra context is needed.
 struct AdaConverter {
     void* module = nullptr;
     void* kernel = nullptr;
+    void* affine_kernel = nullptr;
+    void* stream = nullptr;
     DevicePtr staging = 0;
     size_t capacity = 0;
     bool attempted = false;
@@ -23,12 +60,18 @@ struct AdaConverter {
     Result (*upload)(DevicePtr, const void*, size_t) = nullptr;
     Result (*launch)(void*, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
                      unsigned, void*, void**, void**) = nullptr;
-    Result (*sync)() = nullptr;
+    Result (*stream_create)(void**, unsigned) = nullptr;
+    Result (*stream_destroy)(void*) = nullptr;
+    Result (*stream_sync)(void*) = nullptr;
+    Result (*download)(void*, DevicePtr, size_t) = nullptr;
 
     void release() {
+        if (stream && stream_sync) stream_sync(stream);
         if (staging && free_mem) free_mem(staging);
         if (module && unload) unload(module);
-        staging = 0; module = nullptr; kernel = nullptr; capacity = 0; available = false;
+        if (stream && stream_destroy) stream_destroy(stream);
+        staging = 0; module = nullptr; kernel = nullptr; affine_kernel = nullptr;
+        stream = nullptr; capacity = 0; available = false;
     }
 
     bool init(void* lib, size_t bytes) {
@@ -42,43 +85,129 @@ struct AdaConverter {
         alloc = reinterpret_cast<decltype(alloc)>(::dlsym(lib, "cuMemAlloc_v2"));
         upload = reinterpret_cast<decltype(upload)>(::dlsym(lib, "cuMemcpyHtoD_v2"));
         launch = reinterpret_cast<decltype(launch)>(::dlsym(lib, "cuLaunchKernel"));
-        sync = reinterpret_cast<decltype(sync)>(::dlsym(lib, "cuCtxSynchronize"));
+        stream_create = reinterpret_cast<decltype(stream_create)>(::dlsym(lib, "cuStreamCreate"));
+        stream_destroy = reinterpret_cast<decltype(stream_destroy)>(::dlsym(lib, "cuStreamDestroy_v2"));
+        stream_sync = reinterpret_cast<decltype(stream_sync)>(::dlsym(lib, "cuStreamSynchronize"));
+        download = reinterpret_cast<decltype(download)>(::dlsym(lib, "cuMemcpyDtoH_v2"));
         if (!get_device || !get_attr || !load || !get_fn || !unload || !free_mem ||
-            !alloc || !upload || !launch || !sync) return false;
+            !alloc || !upload || !launch || !stream_create || !stream_destroy || !stream_sync || !download) return false;
         int device = 0, major = 0, minor = 0;
         // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR/MINOR.
         if (get_device(&device) != 0 || get_attr(&major, 75, device) != 0 ||
             get_attr(&minor, 76, device) != 0 || major != 8 || minor != 9) return false;
         if (load(&module, kAdaPtx) != 0 || get_fn(&kernel, module, "pico_ada_rgb_to_nv12") != 0 ||
-            alloc(&staging, bytes) != 0) {
+            get_fn(&affine_kernel, module, "pico_ada_affine_to_nv12") != 0 ||
+            stream_create(&stream, 1) != 0 || alloc(&staging, bytes) != 0) {
             release();
             return false;
         }
         capacity = bytes;
+        // Check real GPU output before modifying the encoder-owned surface.
+        // Return to Vulkan if JIT, channel order, padding or rotations disagree.
+        if (!self_test()) {
+            release();
+            return false;
+        }
         available = true;
         return true;
     }
 
+    bool run(DevicePtr input, DevicePtr output, uint32_t active_w, uint32_t coded_w, uint32_t h,
+             uint32_t src_pitch, uint32_t dst_pitch, uint32_t is_rgb, uint32_t invert_y,
+             const Affine& map, bool vector_path) {
+        int32_t origin = map.origin, dx = map.dx, dy = map.dy;
+        void* args[] = {&input, &output, &active_w, &coded_w, &h, &src_pitch,
+                        &dst_pitch, &is_rgb, &invert_y, &origin, &dx, &dy};
+        const Result launched = launch(vector_path ? kernel : affine_kernel,
+            (coded_w + 127) / 128, (h + 7) / 8, 1, 32, 4, 1, 0, stream, args, nullptr);
+        const Result completed = stream_sync(stream);
+        return launched == 0 && completed == 0;
+    }
+
+    bool self_test() {
+        // Non-square source catches swapped axes, distinct colors catch channel
+        // order, and nonzero alpha catches accidental use of the fourth byte.
+        constexpr uint32_t sw=8, sh=4, sp=32, dp=16;
+        uint8_t input[sp*sh]{};
+        DevicePtr test_input=0, test_output=0;
+        if (alloc(&test_input, sizeof(input)) != 0) return false;
+        if (alloc(&test_output, dp*8*3/2) != 0) { free_mem(test_input); return false; }
+        bool ok=true;
+        auto clamp = [](int n) { return n<0 ? 0 : n>255 ? 255 : n; };
+        for (uint32_t rgb=0; rgb<2 && ok; ++rgb) {
+            for (uint32_t i=0; i<sw*sh; ++i) {
+                const uint8_t r=(i*67+11)%256, g=(i*43+79)%256, b=(i*97+5)%256;
+                input[i*4]=rgb?r:b; input[i*4+1]=g; input[i*4+2]=rgb?b:r; input[i*4+3]=0xff;
+            }
+            ok=upload(test_input, input, sizeof(input))==0;
+            for (uint32_t tf=0; tf<8 && ok; ++tf) for (uint32_t inv=0; inv<2 && ok; ++inv) {
+                const uint32_t w=(tf&1)?sh:sw, h=(tf&1)?sw:sh, coded=w+4;
+                Affine map{};
+                if (!affine_map(sw,sh,w,h,sp,tf,inv,map)) { ok=false; break; }
+                uint8_t actual[dp*8*3/2]{};
+                uint8_t expected[dp*8*3/2]{};
+                auto color = [&](uint32_t x,uint32_t y,int& r,int& g,int& b) {
+                    if (x>=w) {r=g=b=0;return;}
+                    // Independent coordinate reference, not the affine address
+                    // calculation used by the kernel.
+                    uint32_t sx=0,sy=0;
+                    switch(tf) {
+                        case 0:sx=x;sy=y;break;
+                        case 1:sx=y;sy=sh-1-x;break;
+                        case 2:sx=sw-1-x;sy=sh-1-y;break;
+                        case 3:sx=sw-1-y;sy=x;break;
+                        case 4:sx=sw-1-x;sy=y;break;
+                        case 5:sx=y;sy=x;break;
+                        case 6:sx=x;sy=sh-1-y;break;
+                        default:sx=sw-1-y;sy=sh-1-x;break;
+                    }
+                    if(inv)sy=sh-1-sy;
+                    const auto* p=input+sy*sp+sx*4;
+                    r=p[rgb?0:2];g=p[1];b=p[rgb?2:0];
+                };
+                for(uint32_t y=0;y<h;++y)for(uint32_t x=0;x<coded;++x){
+                    int r,g,b;color(x,y,r,g,b);
+                    expected[y*dp+x]=uint8_t((54*r+183*g+19*b+128)>>8);
+                }
+                for(uint32_t y=0;y<h;y+=2)for(uint32_t x=0;x<coded;x+=2){
+                    int su=0,sv=0;
+                    for(uint32_t j=0;j<2;++j)for(uint32_t i=0;i<2;++i){
+                        int r,g,b;color(x+i,y+j,r,g,b);
+                        su+=-15*r-49*g+64*b;sv+=64*r-58*g-6*b;
+                    }
+                    expected[h*dp+(y/2)*dp+x]=uint8_t(clamp(128+((su+256)>>9)));
+                    expected[h*dp+(y/2)*dp+x+1]=uint8_t(clamp(128+((sv+256)>>9)));
+                }
+                // Validate both vector and affine implementations on upright frames.
+                for(int vector=0;vector<=(tf==0?1:0) && ok;++vector){
+                    ok=run(test_input,test_output,w,coded,h,sp,dp,rgb,inv,map,vector!=0)
+                        && download(actual,test_output,dp*h*3/2)==0;
+                    for(uint32_t y=0;y<h*3/2 && ok;++y)
+                        ok=std::memcmp(actual+y*dp,expected+y*dp,coded)==0;
+                }
+            }
+        }
+        free_mem(test_output); free_mem(test_input);
+        return ok;
+    }
+
     int convert(void* lib, DevicePtr output, uint32_t coded_w, uint32_t h, uint32_t dst_pitch,
-                const uint8_t* pixels, size_t len, uint32_t active_w, uint32_t src_pitch,
-                uint32_t is_rgb, uint32_t invert_y) {
+                const uint8_t* pixels, size_t len, uint32_t active_w, uint32_t src_w, uint32_t src_h,
+                uint32_t src_pitch, uint32_t transform, uint32_t is_rgb, uint32_t invert_y) {
+        Affine map{};
         if (!pixels || !active_w || !h || h % 2 || active_w % 4 ||
             coded_w % 4 || coded_w < active_w || dst_pitch < coded_w || dst_pitch % 4 ||
-            uint64_t(src_pitch) < uint64_t(active_w) * 4 || src_pitch % 16 ||
-            coded_w > 8192 || h > 8192 || src_pitch > 65536 ||
-            uint64_t(src_pitch) * h > len) return 0;
-        const size_t bytes = size_t(src_pitch) * h;
+            coded_w > 8192 || h > 8192 || is_rgb > 1 ||
+            !affine_map(src_w,src_h,active_w,h,src_pitch,transform,invert_y,map) ||
+            uint64_t(src_pitch)*src_h > len) return 0;
+        const size_t bytes = size_t(src_pitch) * src_h;
         if (!attempted && !init(lib, bytes)) return 0;
         if (!available || bytes != capacity) return 0;
         // A runtime failure after launch is fatal to this native worker. Do not
         // reuse a potentially corrupted CUDA/Vulkan shared surface.
         if (upload(staging, pixels, bytes) != 0) return -1;
-        void* args[] = {&staging, &output, &active_w, &coded_w, &h, &src_pitch,
-                        &dst_pitch, &is_rgb, &invert_y};
-        const Result launched = launch(kernel, (coded_w + 127) / 128, (h + 7) / 8, 1,
-                                       32, 4, 1, 0, nullptr, args, nullptr);
-        const Result completed = sync();
-        return launched == 0 && completed == 0 ? 1 : -1;
+        return run(staging,output,active_w,coded_w,h,src_pitch,dst_pitch,is_rgb,invert_y,
+                   map,transform==0 && src_pitch%16==0) ? 1 : -1;
     }
 };
 } // namespace
@@ -116,12 +245,14 @@ void* pico_nvenc_open(const uint8_t* uuid, int fd, uint64_t allocation, uint64_t
 // Returns 1 on success, 0 on unsupported device/geometry/JIT and -1 on
 // a runtime fault. Caller must already have released Vulkan ownership.
 int pico_nvenc_ada_convert(void* ptr, const uint8_t* pixels, size_t len,
-                          uint32_t active_w, uint32_t src_pitch, uint32_t is_rgb,
+                          uint32_t active_w, uint32_t src_w, uint32_t src_h,
+                          uint32_t src_pitch, uint32_t transform, uint32_t is_rgb,
                           uint32_t invert_y) noexcept {
     try {
         auto* d = static_cast<DesktopEncoder*>(ptr);
         return d->encoder.WithDesktopCuda([&](void* lib, DevicePtr dst, uint32_t w, uint32_t h, uint32_t pitch) {
-            return d->ada.convert(lib, dst, w, h, pitch, pixels, len, active_w, src_pitch, is_rgb, invert_y);
+            return d->ada.convert(lib, dst, w, h, pitch, pixels, len, active_w, src_w, src_h,
+                                  src_pitch, transform, is_rgb, invert_y);
         });
     } catch (...) { return -1; }
 }

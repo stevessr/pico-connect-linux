@@ -31,7 +31,8 @@ unsafe extern "C" {
         width: u32, height: u32, pitch: u32, fps: u32, codec: u32, kbps: u32,
         error: *mut std::ffi::c_char, error_len: usize) -> *mut c_void;
     fn pico_nvenc_ada_convert(p: *mut c_void, pixels: *const u8, len: usize,
-        active_w: u32, src_pitch: u32, is_rgb: u32, invert_y: u32) -> i32;
+        active_w: u32, src_w: u32, src_h: u32, src_pitch: u32, transform: u32,
+        is_rgb: u32, invert_y: u32) -> i32;
     fn pico_nvenc_bitrate(p: *mut c_void, kbps: u32) -> i32;
     fn pico_nvenc_frame(p: *mut c_void, idr: i32, data: *mut *const u8, len: *mut usize) -> i32;
     fn pico_nvenc_close(p: *mut c_void);
@@ -227,15 +228,21 @@ impl Worker {
                         if frame.pixels.is_null() { bail!("{}", crate::i18n::tr("null PipeWire buffer", "PipeWire 缓冲区为空")); }
                         let pixels = unsafe { std::slice::from_raw_parts(frame.pixels, frame.len) };
                         // DMA-BUF stays on its zero-copy Vulkan import path. Use
-                        // CUDA only for unscaled, upright SHM with packed RGBX.
-                        // Preserve portrait geometry and padded black bars.
+                        // CUDA for pixel-exact SHM transforms with packed RGBX.
+                        // Rescaling keeps Vulkan's bilinear sampling. Preserve
+                        // portrait geometry and padded black bars.
                         let rgb = matches!(frame.fourcc, super::gbm::DRM_FORMAT_XBGR8888 | super::gbm::DRM_FORMAT_ABGR8888);
-                        let eligible = ada_ptx && cached && self.transform == 0 && !swap
-                            && frame.width == vk.dst_w && frame.height == vk.dst_h
-                            && frame.width % 4 == 0 && frame.stride % 16 == 0;
+                        let exact = if self.transform & 1 != 0 {
+                            frame.width == vk.dst_h && frame.height == vk.dst_w
+                        } else {
+                            frame.width == vk.dst_w && frame.height == vk.dst_h
+                        };
+                        let eligible = ada_ptx && cached && self.transform <= 7 && !swap && exact
+                            && vk.dst_w % 4 == 0 && frame.stride % 4 == 0;
                         let converted_by_ada = if eligible {
                             let rc = unsafe { pico_nvenc_ada_convert(enc.0, pixels.as_ptr(), pixels.len(),
-                                vk.dst_w, frame.stride, u32::from(rgb), u32::from(inverted)) };
+                                vk.dst_w, frame.width, frame.height, frame.stride, self.transform,
+                                u32::from(rgb), u32::from(inverted)) };
                             if rc < 0 { bail!("Ada PTX conversion failed; restart on a fallback capture path"); }
                             if rc == 0 {
                                 ada_ptx = false;
@@ -245,7 +252,7 @@ impl Worker {
                                 ada_frames += 1;
                                 if !ada_logged {
                                     ada_logged = true;
-                                    info!(%output, "Ada SM 8.9 PTX NV12 converter active");
+                                    info!(%output, transform = self.transform, "Ada SM 8.9 PTX NV12 converter active (GPU self-test passed)");
                                 }
                                 true
                             }
