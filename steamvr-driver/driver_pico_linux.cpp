@@ -2499,7 +2499,8 @@ private:
 
             const auto now_tp = std::chrono::steady_clock::now();
             if (now_tp - stat_window_start >= std::chrono::seconds(5)) {
-                if (stat_enc > 0 || stat_skip_age > 0 || stat_skip_tl > 0) {
+                if (stat_enc > 0 || stat_skip_age > 0 || stat_skip_tl > 0 || gpu_samples_ ||
+                    late_encode_drops_.load() || socket_skips_.load() || encode_failures_.load()) {
                     if (auto* log = vr::VRDriverLog()) {
                         const int64_t avg_tl = stat_tl_used ? (stat_tl_wait_us_sum / stat_tl_used) : 0;
                         const int64_t avg_aadt = stat_enc ? (stat_aadt_us_sum / stat_enc) : 0;
@@ -2516,19 +2517,20 @@ private:
                         gpu_samples_=gpu_us_sum_=0;
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
+                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
                             stat_enc, stat_skip_age, stat_skip_tl, stat_tl_used,
                             static_cast<long long>(avg_tl), static_cast<long long>(avg_aadt),
                             static_cast<long long>(avg_nvenc), static_cast<long long>(async_wait_us_),
                             static_cast<unsigned long long>(gpu_avg),static_cast<unsigned long long>(gpu_samples),
                             static_cast<unsigned long long>(socket_samples?socket_sum/socket_samples:0),static_cast<unsigned long long>(socket_samples),
-                            sent,late,skips,failures,stat_hist_hit, stat_enc, stat_comp,
+                            sent,late,skips,failures,fused_desc_writes_,stat_hist_hit, stat_enc, stat_comp,
                             stat_enc?stat_layers_min:0u,stat_layers_max,
                             StreamLiveGazeEnabled() ? "live" : "locked",
                             stream_gaze_hold_l_[0], stream_gaze_hold_l_[1],
                             stream_gaze_hold_r_[0], stream_gaze_hold_r_[1],
                             stream_gaze_moves_.exchange(0, std::memory_order_relaxed));
                         log->Log(msg);
+                        fused_desc_writes_=0;
                     }
                 }
                 stat_window_start = now_tp;
@@ -2877,9 +2879,17 @@ private:
                          work_stage, 0, 0, nullptr, 0, nullptr, barrier_count, to_src);
 
         uint32_t out_shm_format = 1u; // RGBA8
+        if(use_nvenc && !use_fused && nvenc_external_owned_[0]) {
+            VkBufferMemoryBarrier acquire{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+            acquire.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+            acquire.srcQueueFamilyIndex=VK_QUEUE_FAMILY_EXTERNAL;acquire.dstQueueFamilyIndex=queue_family_;
+            acquire.buffer=nvenc_export_buf_;acquire.size=VK_WHOLE_SIZE;
+            pfn_cmd_barrier_(cmd_buf_,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0,0,nullptr,1,&acquire,0,nullptr);
+        }
         if (use_fused) {
             // Acquire shared storage after the preceding synchronous NVENC encode.
-            if (fused_external_owned_[encode_slot]) {
+            if (nvenc_external_owned_[encode_slot]) {
                 VkBufferMemoryBarrier acquire{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
                 acquire.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
                 acquire.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
@@ -2889,31 +2899,44 @@ private:
                 pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &acquire, 0, nullptr);
             }
-            VkDescriptorBufferInfo storage{fused_buffer, 0, VK_WHOLE_SIZE};
+            // Per-slot descriptors: the output buffer binding stays fixed across frames.
+            // Image bindings only change when SteamVR rotates swapchain views.
+            VkDescriptorBufferInfo storage{fused_buffer,0,VK_WHOLE_SIZE};
             VkDescriptorImageInfo images[2][kFusedNv12Layers]{};
             VkWriteDescriptorSet writes[4]{};
-            for (uint32_t eye = 0; eye < 2; ++eye) {
+            uint32_t write_count=0;
+            for(uint32_t eye=0;eye<2;++eye) {
+                auto& cached=fused_desc_cache_[encode_slot][eye];
+                bool image_changed=!cached.valid;
+                VkImageView views[kFusedNv12Layers]{};
                 for(uint32_t li=0;li<kFusedNv12Layers;++li) {
-                    // Bind valid descriptors in all array entries without partially-bound features.
-                    images[eye][li]={aadt_sampler_,fused_views[eye][li<resolved_cnt?li:0],
-                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                    views[li]=fused_views[eye][li<resolved_cnt?li:0];
+                    images[eye][li]={aadt_sampler_,views[li],VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                    image_changed |= cached.views[li]!=views[li];
                 }
-                auto& image = writes[eye*2];
-                image.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                image.dstSet = fused_sets_[eye];
-                image.dstBinding = 0;
-                image.descriptorCount = kFusedNv12Layers;
-                image.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                image.pImageInfo = images[eye];
-                auto& buffer = writes[eye*2+1];
-                buffer.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                buffer.dstSet = fused_sets_[eye];
-                buffer.dstBinding = 1;
-                buffer.descriptorCount = 1;
-                buffer.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                buffer.pBufferInfo = &storage;
+                if(image_changed) {
+                    auto& w=writes[write_count++];
+                    w.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    w.dstSet=fused_sets_[encode_slot][eye];w.dstBinding=0;
+                    w.descriptorCount=kFusedNv12Layers;
+                    w.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                    w.pImageInfo=images[eye];
+                    std::copy_n(views,kFusedNv12Layers,cached.views);
+                }
+                if(!cached.valid || cached.buffer!=fused_buffer) {
+                    auto& w=writes[write_count++];
+                    w.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    w.dstSet=fused_sets_[encode_slot][eye];w.dstBinding=1;
+                    w.descriptorCount=1;w.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    w.pBufferInfo=&storage;
+                    cached.buffer=fused_buffer;
+                }
+                cached.valid=true;
             }
-            pfn_update_desc_(device_, 4, writes, 0, nullptr);
+            if(write_count) {
+                pfn_update_desc_(device_,write_count,writes,0,nullptr);
+                fused_desc_writes_+=write_count;
+            }
             pfn_cmd_bind_pipe_(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE,
                 resolved_cnt==1 && fused_single_pipe_ ? fused_single_pipe_ : fused_pipe_);
             for (uint32_t eye = 0; eye < 2; ++eye) {
@@ -2939,7 +2962,7 @@ private:
                 pc.width = eye_w; pc.height = eye_h; pc.pitch = fused_pitch;
                 pc.base_words = eye * fused_layout.eye_words;
                 pfn_cmd_bind_desc_(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, fused_layout_,
-                    0, 1, &fused_sets_[eye], 0, nullptr);
+                    0, 1, &fused_sets_[encode_slot][eye], 0, nullptr);
                 pfn_cmd_push_const_(cmd_buf_, fused_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
                 pfn_cmd_dispatch_(cmd_buf_, (eye_w+31u)/32u, (eye_h+15u)/16u, 1);
             }
@@ -3132,6 +3155,15 @@ private:
             out_shm_format = IsBgraFormat(tl->format) ? 2u : 1u;
         }
 
+        if(use_nvenc && !use_fused) {
+            VkBufferMemoryBarrier release{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+            release.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+            release.srcQueueFamilyIndex=queue_family_;release.dstQueueFamilyIndex=VK_QUEUE_FAMILY_EXTERNAL;
+            release.buffer=nvenc_export_buf_;release.size=VK_WHOLE_SIZE;
+            pfn_cmd_barrier_(cmd_buf_,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                0,0,nullptr,1,&release,0,nullptr);
+        }
+
         // Release back to VK_QUEUE_FAMILY_EXTERNAL / GENERAL layout for vrcompositor
         VkImageMemoryBarrier to_gen[kMaxStreamLayers * 2u]{};
         for (uint32_t i = 0; i < barrier_count; ++i) {
@@ -3158,7 +3190,7 @@ private:
         auto t_submit = std::chrono::steady_clock::now();
         if (pfn_queue_submit_(queue_, 1, &si, fence_) != VK_SUCCESS) return false;
         fence_in_flight_ = true;
-        if (use_fused) fused_external_owned_[encode_slot] = true;
+        if (use_nvenc) nvenc_external_owned_[encode_slot] = true;
 
         if (pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, 200'000'000ULL) != VK_SUCCESS) {
             // Keep fence_in_flight_ = true so next Present waits UINT64_MAX before resetting!
@@ -3752,6 +3784,10 @@ private:
         swap_sets_.clear();
     }
 
+    void InvalidateFusedDescriptorsLocked() {
+        for(auto& slot:fused_desc_cache_)for(auto& entry:slot)entry={};
+    }
+
     void DestroyFusedNv12Locked() {
         if (fused_single_pipe_) pfn_destroy_pipe_(device_, fused_single_pipe_, nullptr);
         if (fused_pipe_) pfn_destroy_pipe_(device_, fused_pipe_, nullptr);
@@ -3761,7 +3797,8 @@ private:
         fused_single_pipe_ = VK_NULL_HANDLE;
         fused_pipe_ = VK_NULL_HANDLE; fused_layout_ = VK_NULL_HANDLE;
         fused_pool_ = VK_NULL_HANDLE; fused_dsl_ = VK_NULL_HANDLE;
-        fused_sets_[0] = fused_sets_[1] = VK_NULL_HANDLE;
+        for(auto& slot:fused_sets_) for(auto& set:slot) set=VK_NULL_HANDLE;
+        InvalidateFusedDescriptorsLocked();
     }
 
     bool EnsureFusedNv12PipelineLocked() {
@@ -3775,14 +3812,16 @@ private:
         VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         dsl.bindingCount = 2; dsl.pBindings = bindings;
         if (pfn_create_dsl_(device_, &dsl, nullptr, &fused_dsl_) != VK_SUCCESS) return fail();
-        VkDescriptorPoolSize sizes[2]{{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,2*kFusedNv12Layers},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2}};
+        VkDescriptorPoolSize sizes[2]{{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,4*kFusedNv12Layers},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,4}};
         VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        pool.maxSets=2; pool.poolSizeCount=2; pool.pPoolSizes=sizes;
+        pool.maxSets=4; pool.poolSizeCount=2; pool.pPoolSizes=sizes;
         if (pfn_create_desc_pool_(device_, &pool, nullptr, &fused_pool_) != VK_SUCCESS) return fail();
-        VkDescriptorSetLayout layouts[2]{fused_dsl_,fused_dsl_};
+        VkDescriptorSetLayout layouts[4]{fused_dsl_,fused_dsl_,fused_dsl_,fused_dsl_};
         VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        alloc.descriptorPool=fused_pool_; alloc.descriptorSetCount=2; alloc.pSetLayouts=layouts;
-        if (pfn_alloc_desc_(device_, &alloc, fused_sets_) != VK_SUCCESS) return fail();
+        alloc.descriptorPool=fused_pool_; alloc.descriptorSetCount=4; alloc.pSetLayouts=layouts;
+        VkDescriptorSet sets[4]{};
+        if (pfn_alloc_desc_(device_, &alloc, sets) != VK_SUCCESS) return fail();
+        for(unsigned slot=0;slot<2;++slot)for(unsigned eye=0;eye<2;++eye)fused_sets_[slot][eye]=sets[slot*2+eye];
         VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(StreamNv12Push)};
         VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         layout.setLayoutCount=1; layout.pSetLayouts=&fused_dsl_;
@@ -4058,6 +4097,8 @@ private:
     void DestroyStreamEyeViewLocked(VkImage img) {
         auto it = stream_eye_views_.find(img);
         if (it != stream_eye_views_.end()) {
+            // Vulkan may recycle numeric handles; never reuse stale descriptor contents.
+            InvalidateFusedDescriptorsLocked();
             if (device_ && it->second && pfn_destroy_img_view_) {
                 pfn_destroy_img_view_(device_, it->second, nullptr);
             }
@@ -4466,6 +4507,7 @@ private:
 
     void DestroyNvencExportLocked() {
         DrainAsyncNvencLocked();
+        InvalidateFusedDescriptorsLocked();
         nvenc_.Shutdown();
         if (device_) {
             if (nvenc_export_buf_ && pfn_destroy_buf_)
@@ -4480,7 +4522,7 @@ private:
         nvenc_export_buf_ = VK_NULL_HANDLE;
         nvenc_export_mem_ = VK_NULL_HANDLE;
         nvenc_export_pitch_ = 0;
-        fused_external_owned_[0]=fused_external_owned_[1]=false;
+        nvenc_external_owned_[0]=nvenc_external_owned_[1]=false;
     }
 
     void CloseEncodedSockLocked() {
@@ -4702,7 +4744,7 @@ private:
     std::unordered_map<VkImage, VkImageView> stream_eye_views_;
 
     bool fused_failed_ = false;
-    bool fused_external_owned_[2]{};
+    bool nvenc_external_owned_[2]{};
     VkBuffer nvenc_second_buf_=VK_NULL_HANDLE;
     VkDeviceMemory nvenc_second_mem_=VK_NULL_HANDLE;
     unsigned next_nvenc_slot_=0;
@@ -4713,7 +4755,13 @@ private:
     std::chrono::steady_clock::time_point fused_retry_after_{};
     VkDescriptorSetLayout fused_dsl_ = VK_NULL_HANDLE;
     VkDescriptorPool fused_pool_ = VK_NULL_HANDLE;
-    VkDescriptorSet fused_sets_[2]{};
+    VkDescriptorSet fused_sets_[2][2]{};
+    struct FusedDescriptorCache {
+        bool valid=false;
+        VkImageView views[kFusedNv12Layers]{};
+        VkBuffer buffer=VK_NULL_HANDLE;
+    } fused_desc_cache_[2][2]{};
+    uint32_t fused_desc_writes_=0;
     VkPipelineLayout fused_layout_ = VK_NULL_HANDLE;
     VkPipeline fused_pipe_ = VK_NULL_HANDLE;
     VkPipeline fused_single_pipe_ = VK_NULL_HANDLE;
