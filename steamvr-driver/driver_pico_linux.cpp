@@ -3394,8 +3394,9 @@ private:
                         // and encoder readiness. Do not hold the completion latch
                         // until NVENC or socket transmission finishes.
                         const VkResult result=pfn_wait_fences_(device_,1,&fence_,VK_TRUE,timeout);
-                        capture_completion_.Publish(result,std::chrono::steady_clock::now());
+                        const auto completed_at=std::chrono::steady_clock::now();
                         if(result==VK_SUCCESS || result==VK_ERROR_DEVICE_LOST)MarkRead(job.frame);
+                        capture_completion_.Publish(result,completed_at);
                         if(result!=VK_SUCCESS){++early_timeline_timeouts_;return;}
                     } else if(!WaitEncodeTimeline(timeline,ready_value,200'000'000ULL)){
                         ++early_timeline_timeouts_;return;
@@ -3412,7 +3413,6 @@ private:
         }
 
         if(deferred_capture_ && early_encoded) {
-            deferred_capture_profile_={};
             for(unsigned eye=0;eye<2;++eye){
                 deferred_capture_profile_.axis[eye]=axis_pending[eye];
                 deferred_capture_profile_.generated[eye]=axis_generated[eye];

@@ -37,7 +37,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config protobuf-compiler libprotobuf-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libvulkan-dev libpipewire-0.3-dev glslang-tools spirv-tools mesa-vulkan-drivers
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config protobuf-compiler libprotobuf-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libvulkan-dev libpipewire-0.3-dev glslang-tools spirv-tools
       - name: Update stable Rust
         run: rustup update stable
       - name: Run desktop and TCP regression tests
@@ -54,6 +54,15 @@ jobs:
           cargo +stable test --locked --lib runtime::tracker_status_and_telemetry_are_session_local
           cargo +stable test --locked --lib vr::
           cargo +stable check --locked --bins
+  steamvr:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install native driver and software Vulkan dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential curl libvulkan-dev glslang-tools spirv-tools mesa-vulkan-drivers
       - name: Validate SteamVR driver and generated shader
         env:
           OPENVR_VERSION: v2.15.6
@@ -68,6 +77,7 @@ jobs:
         run: |
           set -euo pipefail
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          export VK_ICD_FILENAMES="$VK_DRIVER_FILES"
           test -n "$VK_DRIVER_FILES"
           PICO_VR_BENCH_EXTENDED=1 bash steamvr-driver/bench-nv12.sh 66 34 4 0
           steamvr-driver/build/nv12_gpu_bench 66 34 4 1
