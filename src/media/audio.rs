@@ -225,6 +225,54 @@ pub async fn recover_audio_routing() {
     save_routing_state(&serde_json::Map::new());
 }
 
+/// `audio-nodes.txt`: the PipeWire node ids of the headset devices, for the SteamVR driver to
+/// report as the HMD's audio devices (`Prop_Audio_Pipewire{Playback,Recording}Node_Int32`).
+/// SteamVR plays its own sounds (dashboard, UI) only to the HMD's devices.
+fn audio_nodes_path() -> std::path::PathBuf {
+    pico_data_dir().join("audio-nodes.txt")
+}
+
+/// Look up the headset devices' node ids (`pw-dump`) and write `audio-nodes.txt`. The nodes
+/// register asynchronously after `pw-cat` starts, so this retries for a moment.
+async fn publish_audio_nodes() {
+    let mut ids = (0u64, 0u64);
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let Ok(out) = Command::new("pw-dump").output().await else {
+            return;
+        };
+        let Ok(objs) = serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout) else {
+            continue;
+        };
+        let id_of = |name: &str| {
+            objs.iter()
+                .find(|o| {
+                    o["type"].as_str() == Some("PipeWire:Interface:Node")
+                        && o["info"]["props"]["node.name"].as_str() == Some(name)
+                })
+                .and_then(|o| o["id"].as_u64())
+                .unwrap_or(0)
+        };
+        ids = (id_of(HEADSET_SPEAKER_NODE), id_of(HEADSET_MIC_NODE));
+        if ids.0 != 0 && ids.1 != 0 {
+            break;
+        }
+    }
+    let body = format!(
+        "playback={} {HEADSET_SPEAKER_NODE}\nrecording={} {HEADSET_MIC_NODE}\n",
+        ids.0, ids.1
+    );
+    let path = audio_nodes_path();
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+        info!(
+            playback = ids.0,
+            recording = ids.1,
+            "published headset audio node ids for SteamVR"
+        );
+    }
+}
+
 /// Make a `pw-cat` child die with the server: its virtual device must not outlive us (e.g. when
 /// the GUI exits without dropping the runtime).
 fn die_with_parent(cmd: &mut Command) {
@@ -322,44 +370,55 @@ pub fn spawn_audio_sender(
                 if !routing.keep_pc_output {
                     acquire_default(DefaultKind::Sink, HEADSET_SPEAKER_NODE).await;
                 }
+                tokio::spawn(publish_audio_nodes());
                 let mut stdout = proc.stdout.take().unwrap();
                 let mut buf = vec![0u8; AUDIO_FRAME_BYTES];
-                loop {
+                // Frames the transport had no room for are dropped (audio keeps headroom in the
+                // control queue for RPC); count them, since drops sound like a dull, gritty stream.
+                let (mut sent, mut dropped) = (0u64, 0u64);
+                let mut window = std::time::Instant::now();
+                let reason = loop {
                     tokio::select! {
                         res = stop_rx.changed() => {
                             if res.is_err() || *stop_rx.borrow() {
-                                break;
+                                break "stopped";
                             }
                         }
                         res = stdout.read_exact(&mut buf) => {
-                            match res {
-                                Ok(_) => {
-                                    if paused.load(Ordering::Relaxed) {
-                                        continue;
-                                    }
-                                    let ch = channel.load(Ordering::Relaxed);
-                                    if sender
-                                        .try_send_audio(ch, Bytes::copy_from_slice(&buf))
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
+                            if let Err(e) = res {
+                                debug!("PipeWire audio capture read failed: {e}");
+                                break "pw-cat capture ended";
+                            }
+                            if paused.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            let ch = channel.load(Ordering::Relaxed);
+                            match sender.try_send_audio(ch, Bytes::copy_from_slice(&buf)) {
+                                Ok(true) => sent += 1,
+                                Ok(false) => dropped += 1,
+                                Err(_) => break "transport closed",
+                            }
+                            if window.elapsed() >= std::time::Duration::from_secs(10) {
+                                if dropped > 0 {
+                                    warn!(channel = ch, sent, dropped, "desktop audio frames dropped in the last 10 s");
+                                } else {
+                                    debug!(channel = ch, sent, "desktop audio frames sent in the last 10 s");
                                 }
-                                Err(e) => {
-                                    debug!(
-                                        channel = channel.load(Ordering::Relaxed),
-                                        "PipeWire audio capture ended: {e}"
-                                    );
-                                    break;
-                                }
+                                (sent, dropped) = (0, 0);
+                                window = std::time::Instant::now();
                             }
                         }
                     }
-                }
+                };
+                info!(
+                    channel = channel.load(Ordering::Relaxed),
+                    reason, "PipeWire desktop audio capture stopped"
+                );
                 if !routing.keep_pc_output {
                     release_default(DefaultKind::Sink, HEADSET_SPEAKER_NODE).await;
                 }
                 let _ = proc.kill().await;
+                let _ = std::fs::remove_file(audio_nodes_path());
             }
             Err(e) => {
                 warn!(
