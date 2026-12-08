@@ -2522,6 +2522,9 @@ private:
                         char msg[640];
                         const auto gpu_samples=gpu_samples_;
                         const auto gpu_avg=gpu_samples?gpu_us_sum_/gpu_samples:0;
+                        const auto fused_samples=fused_gpu_samples_;
+                        const auto fused_avg=fused_samples?fused_gpu_us_sum_/fused_samples:0;
+                        fused_gpu_samples_=fused_gpu_us_sum_=0;
                         const auto socket_samples=socket_samples_.exchange(0);
                         const auto socket_sum=socket_us_sum_.exchange(0);
                         const auto sent=sent_pairs_.exchange(0);
@@ -2531,11 +2534,12 @@ private:
                         gpu_samples_=gpu_us_sum_=0;
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d fp16=%d warp=%d tune=%u/%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
+                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) fused_gpu=%lluus(n=%llu) socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d fp16=%d warp=%d tune=%u/%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
                             stat_enc, stat_skip_age, stat_skip_tl, stat_tl_used,
                             static_cast<long long>(avg_tl), static_cast<long long>(avg_aadt),
                             static_cast<long long>(avg_nvenc), static_cast<long long>(async_wait_us_),
                             static_cast<unsigned long long>(gpu_avg),static_cast<unsigned long long>(gpu_samples),
+                            static_cast<unsigned long long>(fused_avg),static_cast<unsigned long long>(fused_samples),
                             static_cast<unsigned long long>(socket_samples?socket_sum/socket_samples:0),static_cast<unsigned long long>(socket_samples),
                             sent,late,skips,failures,fused_desc_writes_,sampling_quality_.Level(),fused_tile_w_,fused_tile_h_,axis_lut_builds_,axis_lut_hits_,fused_anisotropic_?1:0,fused_merge_taps_?1:0,fused_half_active_?1:0,fused_warp_active_?1:0,tile_tuner_.Frames(),autotune_tiles_?pico_nv12::TileTuner::kTotal:0u,stat_hist_hit, stat_enc, stat_comp,
                             stat_enc?stat_layers_min:0u,stat_layers_max,
@@ -2872,7 +2876,7 @@ private:
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         if(pfn_begin_cmd_buf_(cmd_buf_,&bi)!=VK_SUCCESS)return false;
         if(timestamp_pool_) {
-            pfn_reset_query_pool_cmd_(cmd_buf_,timestamp_pool_,0,2);
+            pfn_reset_query_pool_cmd_(cmd_buf_,timestamp_pool_,0,4);
             pfn_write_timestamp_(cmd_buf_,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,timestamp_pool_,0);
         }
 
@@ -2988,6 +2992,7 @@ private:
                 pfn_update_desc_(device_,write_count,writes,0,nullptr);
                 fused_desc_writes_+=write_count;
             }
+            if(timestamp_pool_)pfn_write_timestamp_(cmd_buf_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,timestamp_pool_,2);
             const VkPipeline sample_pipe=alt_tile?SelectAlternateFusedPipelineLocked(aadt_mode):
                 SelectFusedPipelineLocked(resolved_cnt,aadt_mode);
             pfn_cmd_bind_pipe_(cmd_buf_,VK_PIPELINE_BIND_POINT_COMPUTE,sample_pipe);
@@ -3043,6 +3048,7 @@ private:
                 pfn_cmd_dispatch_(cmd_buf_, (eye_w+fused_tile_w_-1u)/fused_tile_w_,
                     (eye_h+fused_tile_h_-1u)/fused_tile_h_, 1);
             }
+            if(timestamp_pool_)pfn_write_timestamp_(cmd_buf_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,timestamp_pool_,3);
             VkBufferMemoryBarrier release{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
             release.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
             release.srcQueueFamilyIndex = queue_family_;
@@ -3280,15 +3286,21 @@ private:
         auto t_fenced = std::chrono::steady_clock::now();
         for(unsigned eye=0;eye<2;++eye)if(axis_generated[eye])fused_axis_keys_[eye]=axis_pending[eye];
         if(timestamp_pool_) {
-            uint64_t ticks[2]{};
-            if(pfn_get_query_results_(device_,timestamp_pool_,0,2,sizeof(ticks),ticks,sizeof(uint64_t),
+            uint64_t ticks[4]{};
+            const uint32_t count=use_fused?4u:2u;
+            if(pfn_get_query_results_(device_,timestamp_pool_,0,count,count*sizeof(uint64_t),ticks,sizeof(uint64_t),
                     VK_QUERY_RESULT_64_BIT)==VK_SUCCESS) {
                 const double gpu_us=pico_nv12::TimestampMicros(ticks[0],ticks[1],timestamp_bits_,timestamp_period_ns_);
                 if(gpu_us>=0 && gpu_us<1e7) {
                     ++gpu_samples_;
                     gpu_us_sum_+=static_cast<uint64_t>(gpu_us+0.5);
+                    double fused_us=-1;
+                    if(use_fused) {
+                        fused_us=pico_nv12::TimestampMicros(ticks[2],ticks[3],timestamp_bits_,timestamp_period_ns_);
+                        if(fused_us>0 && fused_us<1e7){++fused_gpu_samples_;fused_gpu_us_sum_+=static_cast<uint64_t>(fused_us+.5);}
+                    }
                     if(tuning) {
-                        if(tile_tuner_.Observe(gpu_us)) {
+                        if(tile_tuner_.Observe(fused_us)) {
                             tile_cache_.Store({tile_record_key_,tile_tuner_.Median(0),tile_tuner_.Median(1),tile_tuner_.Choice(),0});
                             if(auto* log=vr::VRDriverLog()) {
                                 char msg[224];
@@ -3696,7 +3708,7 @@ private:
            pfn_create_query_pool_ && pfn_destroy_query_pool_ && pfn_reset_query_pool_cmd_ &&
            pfn_write_timestamp_ && pfn_get_query_results_) {
             VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-            qi.queryType=VK_QUERY_TYPE_TIMESTAMP;qi.queryCount=2;
+            qi.queryType=VK_QUERY_TYPE_TIMESTAMP;qi.queryCount=4;
             if(pfn_create_query_pool_(device_,&qi,nullptr,&timestamp_pool_)!=VK_SUCCESS)
                 timestamp_pool_=VK_NULL_HANDLE;
         }
@@ -5019,7 +5031,7 @@ private:
     VkQueryPool timestamp_pool_=VK_NULL_HANDLE;
     uint32_t timestamp_bits_=0;
     double timestamp_period_ns_=0;
-    uint64_t gpu_us_sum_=0,gpu_samples_=0;
+    uint64_t gpu_us_sum_=0,gpu_samples_=0,fused_gpu_us_sum_=0,fused_gpu_samples_=0;
     std::atomic<uint64_t> socket_us_sum_{0},socket_samples_{0};
     std::atomic<uint32_t> sent_pairs_{0},late_encode_drops_{0},socket_skips_{0},encode_failures_{0};
     bool logged_first_present_ = false;

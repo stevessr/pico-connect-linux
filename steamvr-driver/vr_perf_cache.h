@@ -4,6 +4,8 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <string>
@@ -93,7 +95,7 @@ private:
             r.primary>0&&r.alternate>0&&r.primary<=1e6&&r.alternate<=1e6&&
             r.choice==unsigned(r.alternate<r.primary*.95);
     }
-    static constexpr uint64_t kMagic=0x5049434f54554e31ull;
+    static constexpr uint64_t kMagic=0x5049434f54554e32ull;
     std::vector<TuneRecord> records_;
     std::string path_;
     uint64_t fingerprint_=0;
