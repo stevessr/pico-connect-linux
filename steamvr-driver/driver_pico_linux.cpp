@@ -26,6 +26,12 @@
 #include <stream_aadt_nv12_generated.h>
 #include <stream_aadt_nv12_wide_generated.h>
 #include <stream_aadt_nv12_lut_generated.h>
+#include <stream_aadt_nv12_half_generated.h>
+#include <stream_aadt_nv12_halfwide_generated.h>
+#include <stream_aadt_nv12_warp_generated.h>
+#include <stream_aadt_nv12_warpwide_generated.h>
+#include <stream_aadt_nv12_halfwarp_generated.h>
+#include <stream_aadt_nv12_halfwarpwide_generated.h>
 #include "aadt_axis_table.h"
 #include "sampling_quality.h"
 #include "stereo_nv12_layout.h"
@@ -2523,13 +2529,13 @@ private:
                         gpu_samples_=gpu_us_sum_=0;
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
+                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d fp16=%d warp=%d hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
                             stat_enc, stat_skip_age, stat_skip_tl, stat_tl_used,
                             static_cast<long long>(avg_tl), static_cast<long long>(avg_aadt),
                             static_cast<long long>(avg_nvenc), static_cast<long long>(async_wait_us_),
                             static_cast<unsigned long long>(gpu_avg),static_cast<unsigned long long>(gpu_samples),
                             static_cast<unsigned long long>(socket_samples?socket_sum/socket_samples:0),static_cast<unsigned long long>(socket_samples),
-                            sent,late,skips,failures,fused_desc_writes_,sampling_quality_.Level(),fused_tile_w_,fused_tile_h_,axis_lut_builds_,axis_lut_hits_,fused_anisotropic_?1:0,fused_merge_taps_?1:0,stat_hist_hit, stat_enc, stat_comp,
+                            sent,late,skips,failures,fused_desc_writes_,sampling_quality_.Level(),fused_tile_w_,fused_tile_h_,axis_lut_builds_,axis_lut_hits_,fused_anisotropic_?1:0,fused_merge_taps_?1:0,fused_half_active_?1:0,fused_warp_active_?1:0,stat_hist_hit, stat_enc, stat_comp,
                             stat_enc?stat_layers_min:0u,stat_layers_max,
                             StreamLiveGazeEnabled() ? "live" : "locked",
                             stream_gaze_hold_l_[0], stream_gaze_hold_l_[1],
@@ -3563,25 +3569,49 @@ private:
             }
         }
 
+        const char* half=std::getenv("PICO_VR_FP16_SAMPLING");
+        VkPhysicalDeviceShaderFloat16Int8Features half_feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+        bool want_half=false;
+        if(vk12_inst && timing_props.apiVersion>=VK_API_VERSION_1_2 && pfn_get_phys_feats2_ &&
+           half && std::strcmp(half,"1")==0) {
+            VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            f.pNext=&half_feat;pfn_get_phys_feats2_(phys_,&f);
+            want_half=half_feat.shaderFloat16;
+            half_feat.shaderInt8=VK_FALSE;
+        }
+        const char* warp=std::getenv("PICO_VR_WARP_COORD");
+        fused_warp_supported_=false;
+        if(vk12_inst && timing_props.apiVersion>=VK_API_VERSION_1_1 && pfn_get_phys_props2_ &&
+           warp && std::strcmp(warp,"1")==0) {
+            VkPhysicalDeviceSubgroupProperties sub{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+            VkPhysicalDeviceProperties2 p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            p.pNext=&sub;pfn_get_phys_props2_(phys_,&p);
+            fused_warp_supported_=sub.subgroupSize==32 &&
+                (sub.supportedStages&VK_SHADER_STAGE_COMPUTE_BIT) &&
+                (sub.supportedOperations&VK_SUBGROUP_FEATURE_SHUFFLE_BIT) &&
+                (sub.supportedOperations&VK_SUBGROUP_FEATURE_BASIC_BIT);
+        }
+        half_feat.pNext=want_timeline?&tl_feat:nullptr;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-        dci.pNext = want_timeline ? &tl_feat : nullptr;
+        dci.pNext = want_half?static_cast<const void*>(&half_feat):
+                    want_timeline?static_cast<const void*>(&tl_feat):nullptr;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.enabledExtensionCount = static_cast<uint32_t>(dev_exts.size());
         dci.ppEnabledExtensionNames = dev_exts.data();
 
-        if (pfn_create_device_(phys_, &dci, nullptr, &device_) != VK_SUCCESS) {
-            if (want_timeline) {
-                want_timeline = false;
-                dci.pNext = nullptr;
-                if (pfn_create_device_(phys_, &dci, nullptr, &device_) != VK_SUCCESS) {
-                    return false;
-                }
-            } else {
-                return false;
-            }
+        VkResult device_result=pfn_create_device_(phys_,&dci,nullptr,&device_);
+        if(device_result!=VK_SUCCESS && want_half) {
+            want_half=false;dci.pNext=want_timeline?&tl_feat:nullptr;
+            device_result=pfn_create_device_(phys_,&dci,nullptr,&device_);
         }
+        if(device_result!=VK_SUCCESS && want_timeline) {
+            want_timeline=false;dci.pNext=nullptr;
+            device_result=pfn_create_device_(phys_,&dci,nullptr,&device_);
+        }
+        if(device_result!=VK_SUCCESS)return false;
+        fused_half_supported_=want_half;
 
         LoadDeviceProcs();
         has_timeline_sem_ =
@@ -3910,8 +3940,25 @@ private:
         fused_tile_w_=use_wide?64u:32u;fused_tile_h_=use_wide?8u:16u;
         sm.codeSize=use_wide?kStreamAadtNv12WideSpvSize:kStreamAadtNv12SpvSize;
         sm.pCode=use_wide?kStreamAadtNv12WideSpv:kStreamAadtNv12Spv;
+        const auto base_code=sm.pCode;const auto base_size=sm.codeSize;
+        fused_half_active_=fused_half_supported_;
+        fused_warp_active_=fused_warp_supported_;
+        if(fused_half_active_ && fused_warp_active_) {
+            sm.pCode=use_wide?kStreamAadtNv12HalfWarpWideSpv:kStreamAadtNv12HalfWarpSpv;
+            sm.codeSize=use_wide?kStreamAadtNv12HalfWarpWideSpvSize:kStreamAadtNv12HalfWarpSpvSize;
+        } else if(fused_half_active_) {
+            sm.pCode=use_wide?kStreamAadtNv12HalfWideSpv:kStreamAadtNv12HalfSpv;
+            sm.codeSize=use_wide?kStreamAadtNv12HalfWideSpvSize:kStreamAadtNv12HalfSpvSize;
+        } else if(fused_warp_active_) {
+            sm.pCode=use_wide?kStreamAadtNv12WarpWideSpv:kStreamAadtNv12WarpSpv;
+            sm.codeSize=use_wide?kStreamAadtNv12WarpWideSpvSize:kStreamAadtNv12WarpSpvSize;
+        }
         VkShaderModule shader=VK_NULL_HANDLE;
-        if (pfn_create_shader_(device_, &sm, nullptr, &shader) != VK_SUCCESS) return fail();
+        if(pfn_create_shader_(device_,&sm,nullptr,&shader)!=VK_SUCCESS) {
+            fused_half_active_=fused_warp_active_=false;
+            sm.pCode=base_code;sm.codeSize=base_size;
+            if(pfn_create_shader_(device_,&sm,nullptr,&shader)!=VK_SUCCESS)return fail();
+        }
         VkComputePipelineCreateInfo pipe{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         pipe.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         pipe.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT; pipe.stage.module=shader; pipe.stage.pName="main";
@@ -3930,7 +3977,15 @@ private:
             if(rc!=VK_SUCCESS && *target){pfn_destroy_pipe_(device_,*target,nullptr);*target=VK_NULL_HANDLE;}
             return rc;
         };
-        const VkResult result=make(4,-1,&fused_pipe_);
+        VkResult result=make(4,-1,&fused_pipe_);
+        if(result!=VK_SUCCESS && (fused_half_active_||fused_warp_active_)) {
+            pfn_destroy_shader_(device_,shader,nullptr);shader=VK_NULL_HANDLE;
+            fused_half_active_=fused_warp_active_=false;
+            sm.pCode=base_code;sm.codeSize=base_size;
+            if(pfn_create_shader_(device_,&sm,nullptr,&shader)!=VK_SUCCESS)return fail();
+            pipe.stage.module=shader;
+            result=make(4,-1,&fused_pipe_);
+        }
         if(result==VK_SUCCESS) {
             make(1,-1,&fused_single_pipe_);
             if(specialize_modes)for(int32_t mode=0;mode<3;++mode)make(1,mode,&fused_mode_pipes_[mode]);
@@ -4881,6 +4936,8 @@ private:
     VkPipeline fused_single_pipe_ = VK_NULL_HANDLE;
     VkPipeline fused_mode_pipes_[3]{};
     bool fused_merge_taps_=false;
+    bool fused_half_supported_=false,fused_warp_supported_=false;
+    bool fused_half_active_=false,fused_warp_active_=false;
     VkPipeline fused_lut_pipe_=VK_NULL_HANDLE;
     VkBuffer fused_axis_buf_=VK_NULL_HANDLE;
     VkDeviceMemory fused_axis_mem_=VK_NULL_HANDLE;

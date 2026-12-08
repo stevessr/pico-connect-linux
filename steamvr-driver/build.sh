@@ -52,6 +52,74 @@ spirv-val --target-env vulkan1.0 "${OUT_DIR}/stream_aadt_nv12_lut.spv"
   printf '};\nstatic constexpr size_t kStreamAadtNv12LutSpvSize = sizeof(kStreamAadtNv12LutSpv);\n'
 } > "${OUT_DIR}/stream_aadt_nv12_lut_generated.h.tmp"
 mv "${OUT_DIR}/stream_aadt_nv12_lut_generated.h.tmp" "${OUT_DIR}/stream_aadt_nv12_lut_generated.h"
+# Optional capabilities are compiled separately; baseline stays Vulkan 1.0.
+"${GLSLANG_VALIDATOR}" -V --target-env vulkan1.2 -Os -DHALF_ACC=1 \
+  -o "${OUT_DIR}/stream_aadt_nv12_half.spv" "${SCRIPT_DIR}/shaders/stream_aadt_nv12.comp"
+spirv-val --target-env vulkan1.2 "${OUT_DIR}/stream_aadt_nv12_half.spv"
+{
+  printf '#pragma once\n#include <cstddef>\n#include <cstdint>\n\n'
+  printf 'static constexpr uint32_t kStreamAadtNv12HalfSpv[] = {\n'
+  LC_ALL=C od -An -v -t x4 --endian=little "${OUT_DIR}/stream_aadt_nv12_half.spv" | \
+    awk '{ printf "    "; for (i = 1; i <= NF; i++) printf "0x%su, ", $i; printf "\n" }'
+  printf '};\nstatic constexpr size_t kStreamAadtNv12HalfSpvSize = sizeof(kStreamAadtNv12HalfSpv);\n'
+} > "${OUT_DIR}/stream_aadt_nv12_half_generated.h.tmp"
+mv "${OUT_DIR}/stream_aadt_nv12_half_generated.h.tmp" "${OUT_DIR}/stream_aadt_nv12_half_generated.h"
+"${GLSLANG_VALIDATOR}" -V --target-env vulkan1.2 -Os -DHALF_ACC=1 -DWG_X=16 -DWG_Y=4 \
+  -o "${OUT_DIR}/stream_aadt_nv12_halfwide.spv" "${SCRIPT_DIR}/shaders/stream_aadt_nv12.comp"
+spirv-val --target-env vulkan1.2 "${OUT_DIR}/stream_aadt_nv12_halfwide.spv"
+{
+  printf '#pragma once\n#include <cstddef>\n#include <cstdint>\n\n'
+  printf 'static constexpr uint32_t kStreamAadtNv12HalfWideSpv[] = {\n'
+  LC_ALL=C od -An -v -t x4 --endian=little "${OUT_DIR}/stream_aadt_nv12_halfwide.spv" | \
+    awk '{ printf "    "; for (i = 1; i <= NF; i++) printf "0x%su, ", $i; printf "\n" }'
+  printf '};\nstatic constexpr size_t kStreamAadtNv12HalfWideSpvSize = sizeof(kStreamAadtNv12HalfWideSpv);\n'
+} > "${OUT_DIR}/stream_aadt_nv12_halfwide_generated.h.tmp"
+mv "${OUT_DIR}/stream_aadt_nv12_halfwide_generated.h.tmp" "${OUT_DIR}/stream_aadt_nv12_halfwide_generated.h"
+"${GLSLANG_VALIDATOR}" -V --target-env vulkan1.1 -Os -DWARP_COORD=1 \
+  -o "${OUT_DIR}/stream_aadt_nv12_warp.spv" "${SCRIPT_DIR}/shaders/stream_aadt_nv12.comp"
+spirv-val --target-env vulkan1.1 "${OUT_DIR}/stream_aadt_nv12_warp.spv"
+{
+  printf '#pragma once\n#include <cstddef>\n#include <cstdint>\n\n'
+  printf 'static constexpr uint32_t kStreamAadtNv12WarpSpv[] = {\n'
+  LC_ALL=C od -An -v -t x4 --endian=little "${OUT_DIR}/stream_aadt_nv12_warp.spv" | \
+    awk '{ printf "    "; for (i = 1; i <= NF; i++) printf "0x%su, ", $i; printf "\n" }'
+  printf '};\nstatic constexpr size_t kStreamAadtNv12WarpSpvSize = sizeof(kStreamAadtNv12WarpSpv);\n'
+} > "${OUT_DIR}/stream_aadt_nv12_warp_generated.h.tmp"
+mv "${OUT_DIR}/stream_aadt_nv12_warp_generated.h.tmp" "${OUT_DIR}/stream_aadt_nv12_warp_generated.h"
+"${GLSLANG_VALIDATOR}" -V --target-env vulkan1.1 -Os -DWARP_COORD=1 -DWG_X=16 -DWG_Y=4 \
+  -o "${OUT_DIR}/stream_aadt_nv12_warpwide.spv" "${SCRIPT_DIR}/shaders/stream_aadt_nv12.comp"
+spirv-val --target-env vulkan1.1 "${OUT_DIR}/stream_aadt_nv12_warpwide.spv"
+{
+  printf '#pragma once\n#include <cstddef>\n#include <cstdint>\n\n'
+  printf 'static constexpr uint32_t kStreamAadtNv12WarpWideSpv[] = {\n'
+  LC_ALL=C od -An -v -t x4 --endian=little "${OUT_DIR}/stream_aadt_nv12_warpwide.spv" | \
+    awk '{ printf "    "; for (i = 1; i <= NF; i++) printf "0x%su, ", $i; printf "\n" }'
+  printf '};\nstatic constexpr size_t kStreamAadtNv12WarpWideSpvSize = sizeof(kStreamAadtNv12WarpWideSpv);\n'
+} > "${OUT_DIR}/stream_aadt_nv12_warpwide_generated.h.tmp"
+mv "${OUT_DIR}/stream_aadt_nv12_warpwide_generated.h.tmp" "${OUT_DIR}/stream_aadt_nv12_warpwide_generated.h"
+"${GLSLANG_VALIDATOR}" -V --target-env vulkan1.2 -Os -DHALF_ACC=1 -DWARP_COORD=1 \
+  -o "${OUT_DIR}/stream_aadt_nv12_halfwarp.spv" "${SCRIPT_DIR}/shaders/stream_aadt_nv12.comp"
+spirv-val --target-env vulkan1.2 "${OUT_DIR}/stream_aadt_nv12_halfwarp.spv"
+{
+  printf '#pragma once\n#include <cstddef>\n#include <cstdint>\n\n'
+  printf 'static constexpr uint32_t kStreamAadtNv12HalfWarpSpv[] = {\n'
+  LC_ALL=C od -An -v -t x4 --endian=little "${OUT_DIR}/stream_aadt_nv12_halfwarp.spv" | \
+    awk '{ printf "    "; for (i = 1; i <= NF; i++) printf "0x%su, ", $i; printf "\n" }'
+  printf '};\nstatic constexpr size_t kStreamAadtNv12HalfWarpSpvSize = sizeof(kStreamAadtNv12HalfWarpSpv);\n'
+} > "${OUT_DIR}/stream_aadt_nv12_halfwarp_generated.h.tmp"
+mv "${OUT_DIR}/stream_aadt_nv12_halfwarp_generated.h.tmp" "${OUT_DIR}/stream_aadt_nv12_halfwarp_generated.h"
+"${GLSLANG_VALIDATOR}" -V --target-env vulkan1.2 -Os -DHALF_ACC=1 -DWARP_COORD=1 -DWG_X=16 -DWG_Y=4 \
+  -o "${OUT_DIR}/stream_aadt_nv12_halfwarpwide.spv" "${SCRIPT_DIR}/shaders/stream_aadt_nv12.comp"
+spirv-val --target-env vulkan1.2 "${OUT_DIR}/stream_aadt_nv12_halfwarpwide.spv"
+{
+  printf '#pragma once\n#include <cstddef>\n#include <cstdint>\n\n'
+  printf 'static constexpr uint32_t kStreamAadtNv12HalfWarpWideSpv[] = {\n'
+  LC_ALL=C od -An -v -t x4 --endian=little "${OUT_DIR}/stream_aadt_nv12_halfwarpwide.spv" | \
+    awk '{ printf "    "; for (i = 1; i <= NF; i++) printf "0x%su, ", $i; printf "\n" }'
+  printf '};\nstatic constexpr size_t kStreamAadtNv12HalfWarpWideSpvSize = sizeof(kStreamAadtNv12HalfWarpWideSpv);\n'
+} > "${OUT_DIR}/stream_aadt_nv12_halfwarpwide_generated.h.tmp"
+mv "${OUT_DIR}/stream_aadt_nv12_halfwarpwide_generated.h.tmp" "${OUT_DIR}/stream_aadt_nv12_halfwarpwide_generated.h"
+
 
 OPENVR_INC="${OPENVR_INCLUDE:-}"
 VULKAN_INC="${VULKAN_INCLUDE:-}"
@@ -149,5 +217,9 @@ g++ -O2 -std=c++20 -Wall -Wextra -Werror \
 g++ -O2 -std=c++20 -Wall -Wextra -Werror \
   "${SCRIPT_DIR}/tests/bilinear_merge_test.cpp" -o "${OUT_DIR}/bilinear_merge_test"
 "${OUT_DIR}/bilinear_merge_test"
+
+g++ -O2 -std=c++20 -Wall -Wextra -Werror \
+  "${SCRIPT_DIR}/tests/warp_coord_test.cpp" -o "${OUT_DIR}/warp_coord_test"
+"${OUT_DIR}/warp_coord_test"
 
 ls -lh "${OUT_DIR}/driver_pico_linux.so" "${OUT_DIR}/libpico_vulkan_layer.so"
