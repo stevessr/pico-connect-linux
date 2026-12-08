@@ -2167,6 +2167,7 @@ impl PeerSession {
                 let ev = UpdateDisplayLayoutEvent {
                     display_info: self.displays_for_hmd(&displays),
                 };
+                if !apply_os_layout && previous == ev.display_info { return Ok(()); }
                 self.send_switch_notify(event_types::UPDATE_DISPLAY_LAYOUT, &ev)
                     .await?;
                 self.notify_display_changes(&previous, &ev.display_info).await;
@@ -5936,15 +5937,18 @@ impl PeerSession {
     /// retaining the canonical managed display ID instead of trusting an OS alias.
     async fn notify_display_changes(&mut self, old: &[DisplayInfo], new: &[DisplayInfo]) {
         use crate::proto::ps_rpc::pico_connect::{UpdateDisplayConnectedStateEvent, UpdateDisplayEvent, UpdateMainDisplayEvent};
-        for d in old.iter().filter(|d| d.connected && !new.iter().any(|n| n.display_id == d.display_id && n.connected)) {
-            let mut removed = d.clone();
-            removed.connected = false;
-            let _ = self.send_switch_notify(event_types::UPDATE_DISPLAY_CONNECTED_STATE, &UpdateDisplayConnectedStateEvent { display_info: Some(removed.clone()) }).await;
-            let _ = self.send_switch_notify(event_types::UPDATE_DISPLAY, &UpdateDisplayEvent { add_flag: false, display_info: Some(removed) }).await;
+        let (removed, added, connection_changes) = display_change_sets(old, new);
+        for mut d in removed {
+            d.connected = false;
+            let _ = self.send_switch_notify(event_types::UPDATE_DISPLAY, &UpdateDisplayEvent { add_flag: false, display_info: Some(d.clone()) }).await;
+            let _ = self.send_switch_notify(event_types::UPDATE_DISPLAY_CONNECTED_STATE, &UpdateDisplayConnectedStateEvent { display_info: Some(d) }).await;
         }
-        for d in new.iter().filter(|d| d.connected && !old.iter().any(|o| o.display_id == d.display_id && o.connected)) {
+        for d in added {
             let _ = self.send_switch_notify(event_types::UPDATE_DISPLAY, &UpdateDisplayEvent { add_flag: true, display_info: Some(d.clone()) }).await;
-            let _ = self.send_switch_notify(event_types::UPDATE_DISPLAY_CONNECTED_STATE, &UpdateDisplayConnectedStateEvent { display_info: Some(d.clone()) }).await;
+            let _ = self.send_switch_notify(event_types::UPDATE_DISPLAY_CONNECTED_STATE, &UpdateDisplayConnectedStateEvent { display_info: Some(d) }).await;
+        }
+        for d in connection_changes {
+            let _ = self.send_switch_notify(event_types::UPDATE_DISPLAY_CONNECTED_STATE, &UpdateDisplayConnectedStateEvent { display_info: Some(d) }).await;
         }
         let primary = |ds: &[DisplayInfo]| ds.iter().find(|d| d.main_display && d.connected).map(|d| d.display_id.clone());
         if primary(old) != primary(new) {
@@ -6524,3 +6528,26 @@ mod refresh_cap_tests {
     }
 }
 
+
+/// Membership changes are different from a connected-state transition of an existing output.
+/// Stable protocol IDs (not list positions) define identity.
+fn display_change_sets(old: &[DisplayInfo], new: &[DisplayInfo]) -> (Vec<DisplayInfo>, Vec<DisplayInfo>, Vec<DisplayInfo>) {
+    let removed = old.iter().filter(|o| !new.iter().any(|n| n.display_id == o.display_id)).cloned().collect();
+    let added = new.iter().filter(|n| !old.iter().any(|o| o.display_id == n.display_id)).cloned().collect();
+    let changed = new.iter().filter(|n| old.iter().any(|o| o.display_id == n.display_id && o.connected != n.connected)).cloned().collect();
+    (removed, added, changed)
+}
+
+#[cfg(test)]
+#[test]
+fn display_membership_and_connection_changes_are_distinct() {
+    let d = |id: &str, connected| DisplayInfo { display_id: id.into(), connected, ..Default::default() };
+    let old = vec![d("2", true), d("1003", true), d("4", true)];
+    let new = vec![d("1004", true), d("2", true), d("4", false)];
+    let (removed, added, changed) = display_change_sets(&old, &new);
+    assert_eq!(removed.iter().map(|d| d.display_id.as_str()).collect::<Vec<_>>(), vec!["1003"]);
+    assert_eq!(added.iter().map(|d| d.display_id.as_str()).collect::<Vec<_>>(), vec!["1004"]);
+    assert_eq!(changed.iter().map(|d| (d.display_id.as_str(), d.connected)).collect::<Vec<_>>(), vec![("4", false)]);
+    let (removed, added, changed) = display_change_sets(&new, &new);
+    assert!(removed.is_empty() && added.is_empty() && changed.is_empty());
+}
