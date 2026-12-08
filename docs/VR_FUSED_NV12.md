@@ -8,3 +8,5 @@ Up to four resolved layers are composited in linear light using straight-alpha s
 Plain-copy and software fallback remain available. This does not change desktop NVENC or AV1.
 
 Look for `Zero-copy ... fused_nv12=1`, compare `aadt`, `nvenc`, `skip_age` in Worker logs with the flag off/on. Verify color bars, eye orientation, gaze, fixed-AADT, overlay transitions, and IDR recovery. Vulkan still uses a host fence before NVENC and waits for both encodes before reusing the buffer. No hardware speedup is claimed before testing.
+
+Single-layer scenes select an optional specialization-constant pipeline to eliminate overlay branches. Both pipelines share descriptor layout and encoder state. The CPU mesh regression compares the old linear search against the new binary search across gaze positions and partial workgroup edges; it is not a GPU image comparison.

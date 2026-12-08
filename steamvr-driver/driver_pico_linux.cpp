@@ -2883,7 +2883,8 @@ private:
                 buffer.pBufferInfo = &storage;
             }
             pfn_update_desc_(device_, 4, writes, 0, nullptr);
-            pfn_cmd_bind_pipe_(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, fused_pipe_);
+            pfn_cmd_bind_pipe_(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE,
+                resolved_cnt==1 && fused_single_pipe_ ? fused_single_pipe_ : fused_pipe_);
             for (uint32_t eye = 0; eye < 2; ++eye) {
                 const float* gaze = eye ? used_gaze_r : used_gaze_l;
                 StreamNv12Push pc{};
@@ -3708,10 +3709,12 @@ private:
     }
 
     void DestroyFusedNv12Locked() {
+        if (fused_single_pipe_) pfn_destroy_pipe_(device_, fused_single_pipe_, nullptr);
         if (fused_pipe_) pfn_destroy_pipe_(device_, fused_pipe_, nullptr);
         if (fused_layout_) pfn_destroy_pipe_layout_(device_, fused_layout_, nullptr);
         if (fused_pool_) pfn_destroy_desc_pool_(device_, fused_pool_, nullptr);
         if (fused_dsl_) pfn_destroy_dsl_(device_, fused_dsl_, nullptr);
+        fused_single_pipe_ = VK_NULL_HANDLE;
         fused_pipe_ = VK_NULL_HANDLE; fused_layout_ = VK_NULL_HANDLE;
         fused_pool_ = VK_NULL_HANDLE; fused_dsl_ = VK_NULL_HANDLE;
         fused_sets_[0] = fused_sets_[1] = VK_NULL_HANDLE;
@@ -3750,6 +3753,17 @@ private:
         pipe.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT; pipe.stage.module=shader; pipe.stage.pName="main";
         pipe.layout=fused_layout_;
         const VkResult result=pfn_create_compute_pipes_(device_, VK_NULL_HANDLE, 1, &pipe, nullptr, &fused_pipe_);
+        if (result == VK_SUCCESS) {
+            const uint32_t one=1;
+            const VkSpecializationMapEntry entry{0,0,sizeof(one)};
+            const VkSpecializationInfo spec{1,&entry,sizeof(one),&one};
+            pipe.stage.pSpecializationInfo=&spec;
+            // Optional optimization: if specialization fails, the generic pipeline is valid.
+            if(pfn_create_compute_pipes_(device_,VK_NULL_HANDLE,1,&pipe,nullptr,&fused_single_pipe_)!=VK_SUCCESS) {
+                if(fused_single_pipe_) pfn_destroy_pipe_(device_,fused_single_pipe_,nullptr);
+                fused_single_pipe_=VK_NULL_HANDLE;
+            }
+        }
         pfn_destroy_shader_(device_, shader, nullptr);
         if (result != VK_SUCCESS) return fail();
         return true;
@@ -4529,6 +4543,7 @@ private:
     VkDescriptorSet fused_sets_[2]{};
     VkPipelineLayout fused_layout_ = VK_NULL_HANDLE;
     VkPipeline fused_pipe_ = VK_NULL_HANDLE;
+    VkPipeline fused_single_pipe_ = VK_NULL_HANDLE;
     uint32_t nvenc_export_pitch_ = 0;
     bool nvenc_disabled_ = false;
     VkBuffer nvenc_export_buf_ = VK_NULL_HANDLE;

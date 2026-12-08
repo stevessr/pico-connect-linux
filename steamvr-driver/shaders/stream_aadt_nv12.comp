@@ -17,6 +17,8 @@ layout(push_constant) uniform Params {
     uint layer_count;
 } pc;
 
+// Single-layer pipelines specialize away overlay sampling and blend branches.
+layout(constant_id=0) const uint kLayerLimit=4u;
 shared float group_x[32];
 shared float group_y[16];
 
@@ -159,7 +161,7 @@ vec4 layer_sample(uint layer, vec2 uv, vec2 dx, vec2 dy) {
 vec3 composite_rgb(vec2 uv, vec2 dx, vec2 dy) {
     vec3 rgb=layer_sample(0u,uv,dx,dy).rgb;
     // Match the graphics pipeline's straight-alpha source-over blend in linear light.
-    for(uint layer=1u; layer<pc.layer_count; ++layer) {
+    for(uint layer=1u; layer<min(pc.layer_count,kLayerLimit); ++layer) {
         vec4 over=layer_sample(layer,uv,dx,dy);
         rgb=mix(rgb,over.rgb,over.a);
     }
