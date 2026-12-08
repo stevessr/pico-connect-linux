@@ -97,12 +97,14 @@ fn build_desktop_shader() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed={baseline}");
     println!("cargo:rerun-if-env-changed=PICO_REQUIRE_OPT_SHADER");
     println!("cargo:rerun-if-env-changed=GLSLANG_VALIDATOR");
+    println!("cargo:rustc-check-cfg=cfg(desktop_color_shader)");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR missing")?)
         .join("bgra_to_nv12_opt.spv");
     let compiler = std::env::var_os("GLSLANG_VALIDATOR").unwrap_or_else(|| "glslangValidator".into());
     match Command::new(compiler).args(["-V", "--target-env", "vulkan1.2", "-Os", "-o"])
         .arg(&out).arg(source).status() {
         Ok(status) if status.success() => {
+            println!("cargo:rustc-cfg=desktop_color_shader");
             if let Ok(status) = Command::new("spirv-val").args(["--target-env", "vulkan1.2"]).arg(&out).status() {
                 if !status.success() { return Err("optimized desktop shader validation failed".into()); }
             }

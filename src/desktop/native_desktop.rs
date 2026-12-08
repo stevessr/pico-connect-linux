@@ -26,9 +26,10 @@ unsafe extern "C" {
         bgra: *const u64, bgra_count: usize, rgba: *const u64, rgba_count: usize) -> *mut c_void;
     fn pico_pw_next(p: *mut c_void, timeout: i32, frame: *mut PwFrame) -> i32;
     fn pico_pw_release(p: *mut c_void);
+    fn pico_pw_input_color(p: *mut c_void) -> u32;
     fn pico_pw_close(p: *mut c_void);
     fn pico_nvenc_open(uuid: *const u8, fd: i32, alloc: u64, size: u64,
-        width: u32, height: u32, pitch: u32, fps: u32, codec: u32, kbps: u32,
+        width: u32, height: u32, pitch: u32, fps: u32, codec: u32, kbps: u32, limited: u32,
         error: *mut std::ffi::c_char, error_len: usize) -> *mut c_void;
     fn pico_nvenc_ada_convert(p: *mut c_void, pixels: *const u8, len: usize,
         active_w: u32, src_w: u32, src_h: u32, src_pitch: u32, transform: u32,
@@ -56,11 +57,27 @@ impl Worker {
         let (mut vk, fd) = VulkanNv12Stream::new(ctx.clone(), self.cfg.width, self.cfg.height, self.pad)?;
         let codec = match self.cfg.codec { VideoCodecType::KH264 => 1, VideoCodecType::KH265 => 2,
             _ => bail!("{}", crate::i18n::tr("native desktop supports H.264/HEVC", "原生桌面仅支持 H.264/HEVC")) };
+        // Prefer legal-range SDR for 10.x; the old full-range path can be
+        // forced for comparison. Baseline SPIR-V only supports full range.
+        let requested_limited = match std::env::var("PICO_DESKTOP_COLOR_RANGE").as_deref() {
+            Ok("limited") => true,
+            Ok("full") => false,
+            _ => self.package.legacy_dynamic,
+        };
+        let limited = requested_limited && ctx.color_shader;
+        if requested_limited && !limited {
+            warn!(%output, "Limited range requested but baseline shader is active; retaining matched full-range conversion/VUI");
+        }
+        vk.color_flags = if limited { 2 } else { 0 };
+        let input_override = match std::env::var("PICO_DESKTOP_INPUT_COLOR").as_deref() {
+            Ok("sdr") => Some(0u32), Ok("pq") => Some(1), Ok("hlg") => Some(2), _ => None,
+        };
+        let mut input_color = None;
         let mut abr = DesktopAbr::new(self.cfg.bitrate_kbps);
         let mut error = [0 as std::ffi::c_char; 512];
         let enc = Encoder(unsafe { pico_nvenc_open(ctx.device_uuid.as_ptr(), fd.into_raw_fd(),
             vk.mem_alloc_size, vk.buf_size, vk.padded_w, vk.dst_h, vk.y_stride,
-            self.cfg.fps, codec, abr.current, error.as_mut_ptr(), error.len()) });
+            self.cfg.fps, codec, abr.current, u32::from(limited), error.as_mut_ptr(), error.len()) });
         if enc.0.is_null() {
             std::mem::forget(enc);
             let detail = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
@@ -178,6 +195,21 @@ impl Worker {
                 ActiveCapture::Wayland(w) => (w.next(&mut frame)?, w.inverted()),
             } };
             if ready {
+                let detected = match &cap {
+                    ActiveCapture::PipeWire(p) => unsafe { pico_pw_input_color(p.0) },
+                    ActiveCapture::Wayland(_) => 0, // no color metadata on wlr-screencopy
+                };
+                let color = input_override.unwrap_or(detected);
+                if color > 2 || (color != 0 && !ctx.color_shader) {
+                    bail!("HDR capture requires supported BT.2020 primaries and the compiled color shader");
+                }
+                let color_changed = input_color != Some(color);
+                if color_changed {
+                    input_color = Some(color);
+                    vk.color_flags = (if limited { 2 } else { 0 }) | (color << 2);
+                    info!(%output, limited, input_color = color, detected_color = detected,
+                        "Desktop color pipeline (0=SDR, 1=PQ, 2=HLG)");
+                }
                 let shape = (frame.width, frame.height, frame.stride, frame.fourcc, frame.modifier, frame.fd >= 0);
                 if format.is_some_and(|f| f != shape) { bail!("{}", crate::i18n::tr("native capture format changed", "原生采集格式已变更")); }
                 if format.is_none() {
@@ -189,7 +221,7 @@ impl Worker {
                 }
                 format = Some(shape);
                 let changed = damage.changed(frame.damage);
-                if !cached || !damage_enabled || changed {
+                if !cached || !damage_enabled || changed || color_changed {
                     let convert_start = Instant::now();
                     last_conversion_start = convert_start;
                     let (fmt, swap) = drm_fourcc_to_vk(frame.fourcc).ok_or_else(|| anyhow::anyhow!("{}", crate::i18n::tr("unsupported RGB format", "不支持的 RGB 格式")))?;
@@ -216,7 +248,7 @@ impl Worker {
                         // Only 1:1 upright DMA-BUFs use damage coordinates directly.
                         // Rotated, inverted, resized and first frames take the full path.
                         // Periodically refresh the entire image to bound damage drift.
-                        let groups = if partial_damage && cached && self.transform == 0 && !inverted
+                        let groups = if partial_damage && cached && !color_changed && self.transform == 0 && !inverted
                             && frame.width == vk.dst_w && frame.height == vk.dst_h
                             && last_full.elapsed() < Duration::from_secs(2) {
                             match &cap { ActiveCapture::Wayland(w) => w.damage_rect()
@@ -239,12 +271,12 @@ impl Worker {
                             frame.width == vk.dst_w && frame.height == vk.dst_h
                         };
                         let scale_enabled = std::env::var_os("PICO_DESKTOP_CUDA_SCALE").is_some_and(|v| v == "1");
-                        let eligible = ada_ptx && cached && self.transform <= 7 && !swap && (exact || scale_enabled)
+                        let eligible = ada_ptx && cached && color == 0 && self.transform <= 7 && !swap && (exact || scale_enabled)
                             && vk.dst_w % 4 == 0 && frame.stride % 4 == 0;
                         let converted_by_ada = if eligible {
                             let rc = unsafe { pico_nvenc_ada_convert(enc.0, pixels.as_ptr(), pixels.len(),
                                 vk.dst_w, frame.width, frame.height, frame.stride, self.transform,
-                                u32::from(rgb), u32::from(inverted)) };
+                                u32::from(rgb) | (u32::from(limited) << 1), u32::from(inverted)) };
                             if rc < 0 { bail!("Ada PTX conversion failed; restart on a fallback capture path"); }
                             if rc == 0 {
                                 ada_ptx = false;

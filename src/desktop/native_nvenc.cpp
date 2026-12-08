@@ -357,7 +357,7 @@ struct AdaConverter {
         const bool scaled=lw!=active_w || lh!=h;
         if (!pixels || !active_w || !h || h % 2 || active_w % 4 ||
             coded_w % 4 || coded_w < active_w || dst_pitch < coded_w || dst_pitch % 4 ||
-            coded_w > 8192 || h > 8192 || is_rgb > 1 ||
+            coded_w > 8192 || h > 8192 || is_rgb > 3 ||
             !affine_map(src_w,src_h,lw,lh,src_pitch,transform,invert_y,map) ||
             uint64_t(src_pitch)*src_h > len) return 0;
         const size_t bytes = size_t(src_pitch) * src_h;
@@ -398,14 +398,14 @@ struct DesktopEncoder {
 extern "C" {
 void* pico_nvenc_open(const uint8_t* uuid, int fd, uint64_t allocation, uint64_t size,
                       uint32_t width, uint32_t height, uint32_t pitch, uint32_t fps,
-                      uint32_t codec, uint32_t kbps, char* error_out, size_t error_len) noexcept {
+                      uint32_t codec, uint32_t kbps, uint32_t limited, char* error_out, size_t error_len) noexcept {
     // The bridge always consumes the passed descriptor, including on failure.
     DesktopEncoder* d = nullptr;
     try {
         d = new DesktopEncoder;
         std::string error;
         if (d->encoder.Init(uuid, true, fd, allocation, size, width, height, fps,
-                            codec, kbps, &error, pitch)) return d;
+                            codec, kbps, &error, pitch, limited != 0)) return d;
         if (error_out && error_len) std::snprintf(error_out, error_len, "%s", error.c_str());
     } catch (...) {
         if (error_out && error_len) std::snprintf(error_out, error_len, "%s", "native encoder exception");

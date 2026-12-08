@@ -92,9 +92,10 @@ public:
               int& ext_mem_fd, uint64_t ext_mem_size, uint64_t buf_size,
               uint32_t eye_w, uint32_t eye_h, uint32_t fps,
               uint32_t codec, uint32_t per_eye_bitrate_kbps,
-              std::string* err_out = nullptr, uint32_t desktop_pitch = 0) {
+              std::string* err_out = nullptr, uint32_t desktop_pitch = 0, bool desktop_limited = false) {
         Shutdown();
         desktop_pitch_ = desktop_pitch;
+        desktop_limited_ = desktop_pitch != 0 && desktop_limited;
 
         auto fail = [&](const char* msg) -> bool {
             if (err_out) *err_out = msg;
@@ -498,7 +499,7 @@ private:
             enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
             enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
             enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.videoSignalTypePresentFlag = 1;
-            enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.videoFullRangeFlag = 1;
+            enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.videoFullRangeFlag = desktop_limited_ ? 0 : 1;
         } else if (codec == kCodecH265) {
             enc_cfg.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
             enc_cfg.encodeCodecConfig.hevcConfig.idrPeriod = enc_cfg.gopLength;
@@ -511,7 +512,7 @@ private:
             enc_cfg.encodeCodecConfig.hevcConfig.hevcVUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
             enc_cfg.encodeCodecConfig.hevcConfig.hevcVUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
             enc_cfg.encodeCodecConfig.hevcConfig.hevcVUIParameters.videoSignalTypePresentFlag = 1;
-            enc_cfg.encodeCodecConfig.hevcConfig.hevcVUIParameters.videoFullRangeFlag = 1;
+            enc_cfg.encodeCodecConfig.hevcConfig.hevcVUIParameters.videoFullRangeFlag = desktop_limited_ ? 0 : 1;
         } else if (codec == kCodecAv1) {
             enc_cfg.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
             enc_cfg.encodeCodecConfig.av1Config.idrPeriod = enc_cfg.gopLength;
@@ -633,6 +634,7 @@ private:
     uint32_t codec_ = 0;
     uint32_t bitrate_kbps_ = 0;
     uint32_t desktop_pitch_ = 0;
+    bool desktop_limited_ = false;
 };
 
 } // namespace pico_nvenc

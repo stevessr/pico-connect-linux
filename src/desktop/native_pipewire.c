@@ -53,6 +53,8 @@ static void format(void *arg, uint32_t id, const struct spa_pod *param) {
         f.size.width > 8192 || f.size.height > 8192) { c->failed = 1; return; }
     if (c->ready && (c->fmt.size.width != f.size.width || c->fmt.size.height != f.size.height ||
         c->fmt.format != f.format || c->dma != dma ||
+        c->fmt.transfer_function != f.transfer_function || c->fmt.color_primaries != f.color_primaries ||
+        c->fmt.color_range != f.color_range ||
         (dma && c->fmt.modifier != f.modifier))) { c->failed = 1; return; }
     c->fmt = f;
     c->dma = dma;
@@ -170,6 +172,15 @@ static int damage(struct spa_buffer *b) {
     if (!m || !m->data || m->size < sizeof(struct spa_meta_region)) return -1;
     struct spa_meta_region *r = m->data;
     return (r->region.size.width && r->region.size.height) ? 1 : 0;
+}
+/* 0: SDR/unknown, 1: PQ BT.2020, 2: HLG BT.2020, 3: HDR with
+ * unsupported/unknown primaries. Do not infer HDR from display capability. */
+uint32_t pico_pw_input_color(void *ptr) {
+    struct capture *c = ptr;
+    if (c->fmt.transfer_function != SPA_VIDEO_TRANSFER_SMPTE2084 &&
+        c->fmt.transfer_function != SPA_VIDEO_TRANSFER_ARIB_STD_B67) return 0;
+    if (c->fmt.color_primaries != SPA_VIDEO_COLOR_PRIMARIES_BT2020) return 3;
+    return c->fmt.transfer_function == SPA_VIDEO_TRANSFER_SMPTE2084 ? 1 : 2;
 }
 void pico_pw_release(void *ptr) {
     struct capture *c = ptr;

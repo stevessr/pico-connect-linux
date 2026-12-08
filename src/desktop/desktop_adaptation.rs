@@ -235,6 +235,19 @@ mod tests {
     }
 
     #[test]
+    fn limited_range_integer_mapping_preserves_legal_black_white_and_neutral() {
+        let round255 = |n: u32| { let t = n + 128; (t + (t >> 8)) >> 8 };
+        let y = |v: u32| 16 + round255(v*219);
+        let uv = |v: i32| { let d=v-128; 128 + d.signum() * round255(d.unsigned_abs()*224) as i32 };
+        assert_eq!((y(0), y(255), uv(0), uv(128), uv(255)), (16,235,16,128,240));
+        for v in 0..=255 {
+            assert_eq!(round255(v*219), (v*219+127)/255);
+            assert!((16..=235).contains(&y(v)));
+            assert!((16..=240).contains(&uv(v as i32)));
+        }
+    }
+
+    #[test]
     fn damage_requires_positive_evidence_and_unknown_is_dirty() {
         let mut d = DamageTracker::default();
         assert!(d.changed(0));
