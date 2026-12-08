@@ -1026,7 +1026,7 @@ impl VirtualInputDevice {
             ),
             back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
             back_button_down: false,
-        headset_keys: Default::default(),
+            headset_keys: Default::default(),
         }
     }
 
@@ -1658,9 +1658,8 @@ impl VirtualInputDevice {
             }
             return;
         }
-        if matches!(ev.action_event, 0..=3)
-            && self.native_touch(&ev.display_id, ev.action_event, x, ev.normalized_y)
-        {
+        if matches!(ev.action_event, 0..=2) {
+            self.route_contact(&ev.display_id, ev.action_event, x, ev.normalized_y);
             return;
         }
         match ev.action_event {
@@ -1678,9 +1677,7 @@ impl VirtualInputDevice {
             }
             _ => return, // outside carries no actionable position
         }
-        if matches!(ev.action_event, 0..=2) {
-            self.pointer_press(&ev.display_id, ev.action_event, x, ev.normalized_y);
-        } else if self.aim(&ev.display_id, x, ev.normalized_y) {
+        if self.aim(&ev.display_id, x, ev.normalized_y) {
             self.sync();
         }
     }
@@ -1689,6 +1686,12 @@ impl VirtualInputDevice {
     /// on display `id`. A quick press is a left click, a press held still is a right click and
     /// a press that moves is a left drag. Until that is known the pointer stays where the
     /// press went down, so trigger / pinch jitter neither moves the click nor starts a drag.
+    fn route_contact(&mut self, id: &str, action: i32, x: f32, y: f32) {
+        if !self.native_touch(id, action, x, y) {
+            self.pointer_press(id, action, x, y);
+        }
+    }
+
     fn pointer_press(&mut self, id: &str, action: i32, x: f32, y: f32) {
         let now = input_now();
         // A new press must not overlap the previous click's release.
@@ -1828,6 +1831,18 @@ impl VirtualInputDevice {
             .or_else(|| ev.pointers.first())
         {
             let x = self.unpad_x(&ev.display_id, p.x_norm);
+            let is_mouse = p.tool_type == 3 || (ev.source & 0x2002) == 0x2002;
+            if !is_mouse && matches!(p.tool_type, 1 | 2 | 4) {
+                if matches!(ev.action_masked, 0..=2) {
+                    // MOVE uses the first contact, not a secondary action index.
+                    let primary = ev.pointers.first().unwrap_or(p);
+                    self.route_contact(&ev.display_id, ev.action_masked, self.unpad_x(&ev.display_id, primary.x_norm), primary.y_norm);
+                    return;
+                }
+                if matches!(ev.action_masked, 5 | 6) {
+                    return;
+                }
+            }
             if !self.aim(&ev.display_id, x, p.y_norm) && !matches!(ev.action_masked, 1 | 12) {
                 return;
             }
@@ -1857,9 +1872,6 @@ impl VirtualInputDevice {
     pub fn handle_touch(&mut self, ev: &MultipleTouchEvent) {
         for t in &ev.events {
             let x = self.unpad_x(&ev.display_id, t.pos_x);
-            if self.native_touch(&ev.display_id, t.event_type, x, t.pos_y) {
-                continue;
-            }
             let action = match TouchEventType::try_from(t.event_type).ok() {
                 Some(TouchEventType::KTouchEventTypeDown) => 0,
                 Some(TouchEventType::KTouchEventTypeUp) => 1,
@@ -1873,7 +1885,7 @@ impl VirtualInputDevice {
                 }
                 _ => continue,
             };
-            self.pointer_press(&ev.display_id, action, x, t.pos_y);
+            self.route_contact(&ev.display_id, action, x, t.pos_y);
         }
     }
 
@@ -1889,8 +1901,17 @@ impl VirtualInputDevice {
     }
 
     pub fn handle_input_device(&mut self, ev: &InputDeviceEvent) {
-        let dev_type =
-            InputDeviceType::try_from(ev.r#type).unwrap_or(InputDeviceType::KInputDeviceNone);
+        let Ok(dev_type) = InputDeviceType::try_from(ev.r#type) else {
+            debug!(device_type = ev.r#type, "unknown headset input device type");
+            return;
+        };
+        if is_input_reset(ev) {
+            self.release_headset_keys();
+            if dev_type == InputDeviceType::KInputDeviceNone {
+                self.release_buttons();
+            }
+            return;
+        }
         debug!(
             ?dev_type,
             keycode = ev.keycode,
@@ -1997,6 +2018,19 @@ impl Drop for VirtualInputDevice {
 /// carries raw Linux evdev codes and is used for the reverse (PC -> headset)
 /// direction. The two tables are the complete key sets of both IME maps, so every
 /// key the on-screen keyboard can send is translated.
+pub(crate) fn is_headset_keyboard(ev: &InputDeviceEvent) -> bool {
+    matches!(InputDeviceType::try_from(ev.r#type),
+        Ok(InputDeviceType::KInputDeviceKeyboardApple
+            | InputDeviceType::KInputDeviceKeyboardWindows
+            | InputDeviceType::KInputDeviceKeyboardUInput
+            | InputDeviceType::KInputDeviceKeyboardAndroid))
+}
+
+pub(crate) fn is_input_reset(ev: &InputDeviceEvent) -> bool {
+    ev.r#type == InputDeviceType::KInputDeviceNone as i32
+        || (is_headset_keyboard(ev) && ev.keycode == -1 && !ev.down)
+}
+
 fn map_basic_keycode(dev_type: InputDeviceType, kc: i32) -> Option<u16> {
     match dev_type {
         InputDeviceType::KInputDeviceKeyboardAndroid => match kc {
@@ -2718,6 +2752,7 @@ fn keyboard_event_is_emitted_as_evdev_key_press_and_release() {
             vec![(EV_KEY, 30, 1), (EV_SYN, SYN_REPORT, 0)],
             vec![(EV_KEY, 30, 0), (EV_SYN, SYN_REPORT, 0)],
             vec![(EV_KEY, 28, 1), (EV_SYN, SYN_REPORT, 0)],
+            vec![(EV_KEY, 28, 0), (EV_SYN, SYN_REPORT, 0)],
         ]
     );
 }
@@ -3817,4 +3852,32 @@ fn android_physical_keyboard_extended_keys() {
     for (android, linux) in [(19, 103), (59, 42), (113, 29), (114, 97), (124, 110), (131, 59), (142, 88), (160, 96)] {
         assert_eq!(map_basic_keycode(kind, android), Some(linux));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn headset_keyboard_reset_and_repeat_are_protocol_events() {
+    use InputDeviceType as T;
+    let reports = emulate_events(&[
+        key_event(T::KInputDeviceKeyboardWindows, 0xA2, true),
+        key_event(T::KInputDeviceKeyboardWindows, 0xA2, true),
+        key_event(T::KInputDeviceKeyboardWindows, -1, false),
+        key_event(T::KInputDeviceKeyboardApple, 0, true),
+        key_event(T::KInputDeviceKeyboardApple, -1, false),
+    ]);
+    assert_eq!(reports, vec![
+        vec![(EV_KEY, 29, 1), (EV_SYN, SYN_REPORT, 0)],
+        vec![(EV_KEY, 29, 2), (EV_SYN, SYN_REPORT, 0)],
+        vec![(EV_KEY, 29, 0), (EV_SYN, SYN_REPORT, 0)],
+        vec![(EV_KEY, 30, 1), (EV_SYN, SYN_REPORT, 0)],
+        vec![(EV_KEY, 30, 0), (EV_SYN, SYN_REPORT, 0)],
+    ]);
+}
+
+#[cfg(test)]
+#[test]
+fn unknown_input_device_is_not_a_reset() {
+    let ev = InputDeviceEvent { r#type: 999, keycode: -1, ..Default::default() };
+    assert!(!is_input_reset(&ev));
+    assert!(is_input_reset(&InputDeviceEvent::default()));
 }
