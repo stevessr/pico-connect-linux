@@ -108,4 +108,8 @@ g++ -O2 -std=c++20 -Wall -Wextra -Werror -pthread \
   "${SCRIPT_DIR}/tests/single_flight_worker_test.cpp" -o "${OUT_DIR}/single_flight_worker_test"
 "${OUT_DIR}/single_flight_worker_test"
 
+g++ -O2 -std=c++20 -Wall -Wextra -Werror -pthread \
+  "${SCRIPT_DIR}/tests/encoded_socket_write_test.cpp" -o "${OUT_DIR}/encoded_socket_write_test"
+"${OUT_DIR}/encoded_socket_write_test"
+
 ls -lh "${OUT_DIR}/driver_pico_linux.so" "${OUT_DIR}/libpico_vulkan_layer.so"

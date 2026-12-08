@@ -26,6 +26,7 @@
 #include <stream_aadt_nv12_generated.h>
 #include "stereo_nv12_layout.h"
 #include "single_flight_worker.h"
+#include "encoded_socket_write.h"
 #include <array>
 
 #include <algorithm>
@@ -3159,11 +3160,11 @@ private:
                 if(out_nvenc_us) *out_nvenc_us=async_last_us_;
                 const std::array<float,2> gl{used_gaze_l[0],used_gaze_l[1]};
                 const std::array<float,2> gr{used_gaze_r[0],used_gaze_r[1]};
-                async_encode_ok_=false;
+                async_encode_result_=EncodeFrameResult::Failed;
                 async_encode_us_=0;
                 if(async_nvenc_worker_.Submit([this,job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,gl,gr,
                                                cap_ns,vk_aadt_us,encode_slot] {
-                    async_encode_ok_=RunEncodedFrame(job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
+                    async_encode_result_=RunEncodedFrame(job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
                         gl.data(),gr.data(),cap_ns,vk_aadt_us,encode_slot,&async_encode_us_);
                 })) {
                     async_outstanding_=true;
@@ -3172,10 +3173,10 @@ private:
                 }
                 // Thread startup failure: synchronous encode of the already rendered slot.
             }
-            const bool ok=RunEncodedFrame(job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
+            const auto result=RunEncodedFrame(job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
                 used_gaze_l,used_gaze_r,cap_ns,vk_aadt_us,encode_slot,out_nvenc_us);
-            if(!ok && use_fused) fused_failed_=true;
-            return ok;
+            if(result==EncodeFrameResult::Failed && use_fused) fused_failed_=true;
+            return result==EncodeFrameResult::Encoded;
         }
 
         // Fallback SHM path (non-NVIDIA GPUs)
@@ -4189,12 +4190,14 @@ private:
         staging_size_ = 0;
     }
 
-    bool RunEncodedFrame(const EncodeJob& job,uint32_t eye_w,uint32_t eye_h,
+    enum class EncodeFrameResult { Skipped, Encoded, Failed };
+
+    EncodeFrameResult RunEncodedFrame(const EncodeJob& job,uint32_t eye_w,uint32_t eye_h,
                          uint32_t cur_enc_codec,uint32_t cur_idr_seq,
                          const float used_gaze_l[2],const float used_gaze_r[2],
                          int64_t cap_ns,int64_t vk_aadt_us,unsigned encode_slot,int64_t* out_nvenc_us) {
             // Connection unavailability is not an encoder failure.
-            if (!EnsureEncodedSockLocked()) return true;
+            if (!EnsureEncodedSockLocked()) return EncodeFrameResult::Skipped;
             const int64_t enc_start_ms = NowEpochMs();
             auto t_enc_begin = std::chrono::steady_clock::now();
             bool need_idr = (cur_idr_seq != last_idr_seq_) || (enc_frame_index_ == 0) || enc_sock_reconnected_;
@@ -4215,15 +4218,11 @@ private:
                 std::chrono::duration_cast<std::chrono::microseconds>(t_enc_end - t_enc_begin).count();
             if (out_nvenc_us) *out_nvenc_us = enc_us;
 
+            bool sent=false;
             if (ok) {
-                SendEncodedEyeLocked(0, fidx, cur_enc_codec, eye_w, eye_h, idr_l,
-                                     job.pose_rot, job.pose_pos, used_gaze_l,
-                                     job.pose_ts_ns, cap_ns, enc_start_ms, enc_finish_ms,
-                                     nal_buf_l_);
-                SendEncodedEyeLocked(1, fidx, cur_enc_codec, eye_w, eye_h, idr_r,
-                                     job.pose_rot, job.pose_pos, used_gaze_r,
-                                     job.pose_ts_ns, cap_ns, enc_start_ms, enc_finish_ms,
-                                     nal_buf_r_);
+                sent=SendEncodedStereoLocked(fidx,cur_enc_codec,eye_w,eye_h,idr_l,idr_r,
+                    job.pose_rot,job.pose_pos,used_gaze_l,used_gaze_r,job.pose_ts_ns,
+                    cap_ns,enc_start_ms,enc_finish_ms,nal_buf_l_,nal_buf_r_);
             }
             if (timing_log_count_ < 5) {
                 ++timing_log_count_;
@@ -4237,7 +4236,7 @@ private:
                     log->Log(msg);
                 }
             }
-            return ok;
+            return !ok ? EncodeFrameResult::Failed : (sent ? EncodeFrameResult::Encoded : EncodeFrameResult::Skipped);
     }
 
     bool DrainAsyncNvencLocked() {
@@ -4245,7 +4244,7 @@ private:
         async_nvenc_worker_.Wait();
         async_outstanding_=false;
         async_last_us_=async_encode_us_;
-        if(!async_encode_ok_) {
+        if(async_encode_result_==EncodeFrameResult::Failed) {
             fused_failed_=true;
             enc_sock_reconnected_=true;
             return false;
@@ -4453,46 +4452,39 @@ private:
         return true;
     }
 
-    static bool SendAll(int fd, const void* data, size_t len) {
-        const auto* p = static_cast<const uint8_t*>(data);
-        size_t sent = 0;
-        while (sent < len) {
-            ssize_t n = ::send(fd, p + sent, len - sent, MSG_NOSIGNAL);
-            if (n <= 0) return false;
-            sent += static_cast<size_t>(n);
+    bool SendEncodedStereoLocked(uint32_t frame_index,uint32_t codec,uint32_t width,uint32_t height,
+                                 bool idr_l,bool idr_r,const float rot[4],const float pos[3],
+                                 const float gaze_l[2],const float gaze_r[2],int64_t pose_ts_ns,
+                                 int64_t cap_ts_ns,int64_t enc_start_ms,int64_t enc_finish_ms,
+                                 const std::vector<uint8_t>& left,const std::vector<uint8_t>& right) {
+        if(left.empty() || right.empty() || enc_sock_fd_<0)return false;
+        EncodedEyePacketHeader headers[2]{};
+        const std::vector<uint8_t>* payloads[2]{&left,&right};
+        const float* gazes[2]{gaze_l,gaze_r};
+        const bool idrs[2]{idr_l,idr_r};
+        iovec vec[4]{};
+        for(uint32_t eye=0;eye<2;++eye){
+            auto& hdr=headers[eye];
+            hdr.magic=kEncodedMagic;hdr.eye=eye;hdr.frame_index=frame_index;hdr.codec=codec;
+            hdr.width=width;hdr.height=height;hdr.payload_len=static_cast<uint32_t>(payloads[eye]->size());
+            hdr.flags=idrs[eye]?1u:0u;
+            for(int i=0;i<4;++i)hdr.orientation[i]=rot[i];
+            for(int i=0;i<3;++i)hdr.position[i]=pos[i];
+            hdr.gaze[0]=gazes[eye][0];hdr.gaze[1]=gazes[eye][1];
+            hdr.pose_ts_ns=pose_ts_ns;hdr.capture_ts_ns=cap_ts_ns;
+            hdr.encode_start_ms=enc_start_ms;hdr.encode_finish_ms=enc_finish_ms;
+            vec[eye*2]={&hdr,sizeof(hdr)};
+            vec[eye*2+1]={const_cast<uint8_t*>(payloads[eye]->data()),payloads[eye]->size()};
+        }
+        // Same wire byte order, normally one syscall for both eyes.
+        // A partial pair is fatal to framing: close and force IDR on reconnect.
+        const int budget_ms=nvenc_second_buf_ ? 8 : 100;
+        if(!pico_nv12::SendVectors(enc_sock_fd_,vec,4,budget_ms)){
+            CloseEncodedSockLocked();
+            enc_sock_reconnected_=true;
+            return false;
         }
         return true;
-    }
-
-    void SendEncodedEyeLocked(uint32_t eye, uint32_t frame_index, uint32_t codec,
-                              uint32_t width, uint32_t height, bool is_idr,
-                              const float rot[4], const float pos[3], const float gaze[2],
-                              int64_t pose_ts_ns, int64_t cap_ts_ns,
-                              int64_t enc_start_ms, int64_t enc_finish_ms,
-                              const std::vector<uint8_t>& payload) {
-        if (payload.empty() || !EnsureEncodedSockLocked()) return;
-        EncodedEyePacketHeader hdr{};
-        hdr.magic = kEncodedMagic;
-        hdr.eye = eye;
-        hdr.frame_index = frame_index;
-        hdr.codec = codec;
-        hdr.width = width;
-        hdr.height = height;
-        hdr.payload_len = static_cast<uint32_t>(payload.size());
-        hdr.flags = is_idr ? 1u : 0u;
-        for (int i = 0; i < 4; ++i) hdr.orientation[i] = rot[i];
-        for (int i = 0; i < 3; ++i) hdr.position[i] = pos[i];
-        hdr.gaze[0] = gaze[0];
-        hdr.gaze[1] = gaze[1];
-        hdr.pad = 0;
-        hdr.pose_ts_ns = pose_ts_ns;
-        hdr.capture_ts_ns = cap_ts_ns;
-        hdr.encode_start_ms = enc_start_ms;
-        hdr.encode_finish_ms = enc_finish_ms;
-        if (!SendAll(enc_sock_fd_, &hdr, sizeof(hdr)) ||
-            !SendAll(enc_sock_fd_, payload.data(), payload.size())) {
-            CloseEncodedSockLocked();
-        }
     }
 
     template <typename T>
@@ -4639,7 +4631,8 @@ private:
     VkDeviceMemory nvenc_second_mem_=VK_NULL_HANDLE;
     unsigned next_nvenc_slot_=0;
     pico_nv12::SingleFlightWorker async_nvenc_worker_;
-    bool async_outstanding_=false,async_encode_ok_=false;
+    bool async_outstanding_=false;
+    EncodeFrameResult async_encode_result_=EncodeFrameResult::Skipped;
     int64_t async_encode_us_=0,async_last_us_=0,async_wait_us_=0;
     std::chrono::steady_clock::time_point fused_retry_after_{};
     VkDescriptorSetLayout fused_dsl_ = VK_NULL_HANDLE;
