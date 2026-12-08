@@ -481,7 +481,7 @@ impl Gui {
                             info.display_name
                         ));
                         let _ = cmd_tx
-                            .send(TrackingControlCmd::UpdateDisplayLayout(g.displays.clone()));
+                            .send(TrackingControlCmd::RefreshDisplayList(g.displays.clone()));
                     }
                     Err(e) => g.push_log(pico_connect_linux::tr_fmt!(
                         "Failed to create virtual display: {e}",
@@ -510,7 +510,7 @@ impl Gui {
                     "Closed virtual display {id}",
                     "已关闭虚拟显示器 {id}"
                 ));
-                let _ = cmd_tx.send(TrackingControlCmd::UpdateDisplayLayout(g.displays.clone()));
+                let _ = cmd_tx.send(TrackingControlCmd::RefreshDisplayList(g.displays.clone()));
             }
         });
     }
@@ -607,6 +607,7 @@ impl Gui {
                         g.displays_revision = g.displays_revision.wrapping_add(1);
                         rev = g.displays_revision;
                     }
+                    self.send(TrackingControlCmd::RefreshDisplayList(d.clone()));
                     self.set_displays(d, rev);
                 }
                 Event::Toast(msg, ok) => self.toast(msg, ok),

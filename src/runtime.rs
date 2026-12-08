@@ -181,6 +181,8 @@ pub enum TrackingControlCmd {
     },
     /// Update PC monitor layout coordinates (`UpdateDisplayLayoutEvent` + `PCHWindowMapEvent`)
     UpdateDisplayLayout(Vec<DisplayInfo>),
+    /// Observed compositor/manager state, not an instruction to change OS geometry.
+    RefreshDisplayList(Vec<DisplayInfo>),
     /// Toggle whether HMD/GUI layout changes are also applied to Linux desktop (`kscreen-doctor`/`xrandr`)
     SetSyncLayoutToOs(bool),
     /// Desktop touch input mode (presses become touches)
@@ -246,6 +248,7 @@ pub struct RuntimeState {
     pub displays_revision: u64,
     pub logs: VecDeque<String>,
     pub motion_tracker_connections: std::collections::BTreeMap<u64, bool>,
+    pub motion_tracker_locations: std::collections::BTreeMap<u32, (std::time::Instant, crate::proto::ps_rpc::MotionTrackerSpaceLocation)>,
     pub stream_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::UpdateStreamingStatisticsEvent)>,
     pub desktop_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent)>,
     pub link_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::DesktopStreamingHmdEvent)>,
@@ -266,6 +269,7 @@ impl Default for RuntimeState {
             displays_revision: 0,
             logs: VecDeque::new(),
             motion_tracker_connections: Default::default(),
+            motion_tracker_locations: Default::default(),
             stream_telemetry: None,
             desktop_telemetry: None,
             link_telemetry: None,
@@ -276,6 +280,7 @@ impl Default for RuntimeState {
 impl RuntimeState {
     pub fn clear_telemetry(&mut self) {
         self.motion_tracker_connections.clear();
+        self.motion_tracker_locations.clear();
         self.stream_telemetry = None;
         self.desktop_telemetry = None;
         self.link_telemetry = None;
@@ -284,6 +289,16 @@ impl RuntimeState {
         if !(0..=1).contains(&state) { return; }
         if self.motion_tracker_connections.len() >= 64 && !self.motion_tracker_connections.contains_key(&id) { return; }
         self.motion_tracker_connections.insert(id, state == 1);
+        if state == 0 && let Ok(id32) = u32::try_from(id) { self.motion_tracker_locations.remove(&id32); }
+    }
+    pub fn record_tracker_locations(&mut self, event: &crate::proto::ps_rpc::LocateMotionTrackerData) {
+        let now = std::time::Instant::now();
+        self.motion_tracker_locations.retain(|_, (at, _)| now.duration_since(*at).as_secs() < 5);
+        for loc in event.tracker_locations.iter().take(64) {
+            if self.motion_tracker_connections.get(&u64::from(loc.tracker_id)) == Some(&false) { continue; }
+            if self.motion_tracker_locations.len() >= 64 && !self.motion_tracker_locations.contains_key(&loc.tracker_id) { continue; }
+            self.motion_tracker_locations.insert(loc.tracker_id, (now, loc.clone()));
+        }
     }
     pub fn push_log(&mut self, msg: impl Into<String>) {
         let secs = SystemTime::now()
@@ -1036,6 +1051,15 @@ fn tracker_status_and_telemetry_are_session_local() {
     state.record_tracker_connection(17, 99);
     assert_eq!(state.motion_tracker_connections.get(&17), Some(&true));
     assert_eq!(state.motion_tracker_connections.get(&23), Some(&false));
+    use crate::proto::ps_rpc::{LocateMotionTrackerData, MotionTrackerSpaceLocation};
+    state.record_tracker_locations(&LocateMotionTrackerData { timestamp_ns: 1, tracker_locations: vec![
+        MotionTrackerSpaceLocation { tracker_id: 17, location_flags: 3, ..Default::default() },
+        MotionTrackerSpaceLocation { tracker_id: 23, location_flags: 3, ..Default::default() },
+    ] });
+    assert!(state.motion_tracker_locations.contains_key(&17));
+    assert!(!state.motion_tracker_locations.contains_key(&23));
+    state.record_tracker_connection(17, 0);
+    assert!(state.motion_tracker_locations.is_empty());
     state.clear_telemetry();
     assert!(state.motion_tracker_connections.is_empty());
     assert!(state.desktop_telemetry.is_none());

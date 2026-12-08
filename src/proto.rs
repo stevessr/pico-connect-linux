@@ -133,6 +133,7 @@ pub mod event_types {
     pub const CONTROLLER_BUTTON: &str = "ControllerButtonEvent";
     pub const CONTROLLER_STATE: &str = "ControllerStateEvent";
     pub const MOTION_TRACKER_CONNECTION_STATE: &str = "MotionTrackerConnectionStateChangedEvent";
+    pub const LOCATE_MOTION_TRACKER_DATA: &str = "LocateMotionTrackerData";
     pub const CONTROLLER_VIBRATION: &str = "ControllerVibrationEvent";
     pub const FOV_CHANGED: &str = "FovChangedEvent";
     pub const IPD_CHANGED: &str = "IpdChangedEvent";

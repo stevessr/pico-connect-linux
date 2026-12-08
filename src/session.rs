@@ -1920,6 +1920,7 @@ impl PeerSession {
     }
 
     async fn apply_tracking_cmd(&mut self, cmd: TrackingControlCmd) -> anyhow::Result<()> {
+        let apply_os_layout = matches!(&cmd, TrackingControlCmd::UpdateDisplayLayout(_));
         match cmd {
             TrackingControlCmd::SetFaceTracking { enable, mode } => {
                 self.cfg.enable_face_tracking = enable;
@@ -2144,10 +2145,12 @@ impl PeerSession {
                 self.send_switch_notify(event_types::INPUT_DEVICE_EVENT, &ev)
                     .await?;
             }
-            TrackingControlCmd::UpdateDisplayLayout(displays) => {
+            TrackingControlCmd::UpdateDisplayLayout(displays) | TrackingControlCmd::RefreshDisplayList(displays) => {
                 let previous = self.displays_for_hmd(&self.displays);
+                let removed: Vec<String> = self.displays.iter().filter(|d| !displays.iter().any(|n| n.display_id == d.display_id && n.connected)).map(|d| d.display_id.clone()).collect();
+                self.stop_desktop_video_only(Some(&removed));
                 self.displays = displays.clone();
-                if self.cfg.sync_layout_to_os {
+                if apply_os_layout && self.cfg.sync_layout_to_os {
                     let displays_for_os = displays.clone();
                     match tokio::task::spawn_blocking(move || {
                         apply_os_display_layout(&displays_for_os)
@@ -3324,21 +3327,23 @@ impl PeerSession {
             }
             event_types::CLOSE_DISPLAY_REQ => {
                 let req = CloseDisplayRequest::decode(em.contents.as_slice())?;
-                let mut closed_any = false;
+                let previous = self.displays_for_hmd(&self.displays);
+                let mut closed_ids = Vec::new();
                 for did in &req.display_id {
                     if self.vdisp_mgr.close_virtual_display(did).await {
                         self.displays.retain(|d| d.display_id != *did);
-                        closed_any = true;
+                        closed_ids.push(did.clone());
                         push_runtime_log(&self.status, format!("Closed virtual display: {did}"));
                     }
                 }
-                if closed_any {
+                if !closed_ids.is_empty() {
+                    self.stop_desktop_video_only(Some(&closed_ids));
                     self.sync_displays_to_runtime();
                 }
                 let resp = CloseDisplayResponse {
                     request_id: req.request_id,
-                    result: ok_result(),
-                    display_id: req.display_id,
+                    result: if closed_ids.len() == req.display_id.len() { ok_result() } else { err_result(-1, "One or more virtual displays could not be closed") },
+                    display_id: closed_ids,
                 };
                 self.reply_event(
                     reply_req_id,
@@ -3347,6 +3352,8 @@ impl PeerSession {
                     &resp,
                 )
                 .await?;
+                let current = self.displays_for_hmd(&self.displays);
+                self.notify_display_changes(&previous, &current).await;
             }
             event_types::SET_DISPLAY_RESOLUTION_REQ => {
                 let req = SetDisplayResolutionRequest::decode(em.contents.as_slice())?;
@@ -4268,6 +4275,16 @@ impl PeerSession {
                     debug!(cmd = %ev.command, "HMD DynamicCommandEvent");
                 }
             }
+            event_types::UPDATE_BODY_TRACKER_STATE => {
+                if let Ok(ev) = UpdateBodyTrackerStateEvent::decode(em.contents.as_slice()) {
+                    self.vr_hub.on_body_tracker_state(&ev);
+                }
+            }
+            event_types::UPDATE_BODY_TRACKING_STATE => {
+                if let Ok(ev) = UpdateBodyTrackingStateEvent::decode(em.contents.as_slice()) {
+                    self.vr_hub.on_body_tracking_state(&ev);
+                }
+            }
             event_types::DESKTOP_STREAMING_HMD => {
                 if let Ok(ev) = DesktopStreamingHmdEvent::decode(em.contents.as_slice()) {
                     debug!(
@@ -4277,6 +4294,11 @@ impl PeerSession {
                         "DesktopStreamingHmdEvent"
                     );
                     self.record_telemetry(|st| st.link_telemetry = Some((Instant::now(), ev)));
+                }
+            }
+            event_types::LOCATE_MOTION_TRACKER_DATA => {
+                if let Ok(ev) = crate::proto::ps_rpc::LocateMotionTrackerData::decode(em.contents.as_slice()) {
+                    self.record_telemetry(|st| st.record_tracker_locations(&ev));
                 }
             }
             event_types::MOTION_TRACKER_CONNECTION_STATE => {
@@ -4368,6 +4390,11 @@ impl PeerSession {
         let raw_etype = String::from_utf8_lossy(&em.event_type);
         let etype = raw_etype.rsplit('.').next().unwrap_or(raw_etype.as_ref());
         match etype {
+            event_types::LOCATE_MOTION_TRACKER_DATA => {
+                if let Ok(ev) = crate::proto::ps_rpc::LocateMotionTrackerData::decode(em.contents.as_slice()) {
+                    self.record_telemetry(|st| st.record_tracker_locations(&ev));
+                }
+            }
             event_types::MOTION_TRACKER_CONNECTION_STATE => {
                 if let Ok(ev) = crate::proto::ps_rpc::MotionTrackerConnectionStateChangedEvent::decode(em.contents.as_slice()) {
                     self.record_telemetry(|st| st.record_tracker_connection(ev.tracker_id, ev.state));
@@ -6008,7 +6035,7 @@ impl PeerSession {
     }
 
     fn stop_vr_streaming(&mut self) {
-        self.record_telemetry(|st| st.stream_telemetry = None);
+        self.record_telemetry(|st| { st.stream_telemetry = None; st.motion_tracker_locations.clear(); });
         if self.dpvr_session_param.is_some() {
             release_dpvr_output_owner(self.session_id);
         }
