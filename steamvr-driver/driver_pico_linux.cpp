@@ -6007,7 +6007,13 @@ public:
                 if (left_ctrl_ && h.componentHandle == left_ctrl_->haptic_handle()) side = 1;
                 else if (right_ctrl_ && h.componentHandle == right_ctrl_->haptic_handle()) side = 2;
                 if (side != 0) {
-                    BridgeHapticPacket pkt{kBridgeMagic, side, h.fAmplitude, h.fDurationSeconds, h.fFrequency};
+                    // Like the official driver (PicoDriverProvider::RunFrame): pulses shorter than
+                    // 40 ms become 40 ms and the frequency is at least 5 Hz. SteamVR UI ticks and
+                    // legacy TriggerHapticPulse() are a few ms, which the headset's motors (driven
+                    // through xrApplyHapticFeedback) do not render perceptibly.
+                    const float duration = h.fDurationSeconds < 0.04f ? 0.04f : h.fDurationSeconds;
+                    const float frequency = std::max(h.fFrequency, 5.0f);
+                    BridgeHapticPacket pkt{kBridgeMagic, side, h.fAmplitude, duration, frequency};
                     std::lock_guard<std::mutex> lk(sock_mu_);
                     if (sock_fd_ >= 0) {
                         ssize_t ignored = ::send(sock_fd_, &pkt, sizeof(pkt), MSG_NOSIGNAL);
