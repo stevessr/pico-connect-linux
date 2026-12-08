@@ -28,3 +28,9 @@ Android native symbols also identify UpdateMainDisplayEvent and UpdateDisplayCon
 UpdateStreamingStatisticsEvent is shared across all three samples; individual per-stream metrics are exposed only on receipt. Extended desktop/link metrics and tracker connection notifications are accepted if received. No tracker battery query is initiated: its response carries no tracker ID, so correlation and battery units require further validation. Privacy mode currently returns unsupported rather than false success.
 
 Real hardware validation remains necessary, including 10.6.7 network framing, compositor OSK behavior, telemetry cadence/units and Motion Tracker event routing.
+
+## Performance panel renderer contract
+
+10.6.6 APK libstreaming_server.so: VideoRenderOpenXR::UpdatePerformanceData at 0x4ba54c, count check at 0x4ba59c against 0x17. Exactly 23 items required: first 20 names/values are positional; final 3 values are footer text (TranslateOtherLanguage at 0x57af40). The headset replaces value slot 4 with no-repeat FPS at 0x4ba910. Linux provides its own labels with actual peer data or "--" for unknown/stale metrics; original Windows ordering/labels and 10.6.7 renderer compatibility require real headset testing. No GPU counter or bitrate is fabricated.
+
+Raw Motion Tracker poses are routed into the existing SteamVR body-role bridge only when explicitly assigned in GUI and VR/body tracking is enabled. No assumed role ordering. The OpenXR-style flag and coordinate convention are experimental pending real-device comparison. Battery response association and start/stop/request commands are not verified for the 10.6.7 headset.

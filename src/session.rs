@@ -6584,26 +6584,50 @@ fn display_membership_and_connection_changes_are_distinct() {
     assert!(removed.is_empty() && added.is_empty() && changed.is_empty());
 }
 
+// APK VideoRenderOpenXR::UpdatePerformanceData @ 0x4ba54c compares the
+// repeated-item count against 0x17, and translates 20 labels plus 3 footer values.
+// Slot 4 is overwritten by the HMD's own no-repeat FPS counter at 0x4ba910.
+// The other labels are ours, arranged around the renderer's positional warnings;
+// they are not claimed to be the original Windows panel's labels.
 fn performance_panel_from_telemetry(st: &crate::runtime::RuntimeState, now: Instant) -> Option<crate::proto::ps_rpc::pico_connect::UpdatePerformancePanelDataEvent> {
     use crate::proto::ps_rpc::pico_connect::{PerformancePanelItem, UpdatePerformancePanelDataEvent};
-    let mut items = Vec::new();
-    let mut push = |name: &str, value: String| items.push(PerformancePanelItem { item_name: name.to_owned(), item_value: value });
     let fresh = |at: &Instant| now.saturating_duration_since(*at) < Duration::from_secs(5);
-    // Display labels are provisional until the headset's localized renderer is tested.
-    // Do not send fake metrics or configuration targets as measured data.
-    if let Some((at, ev)) = &st.desktop_telemetry && fresh(at) {
-        if ev.frame_rate > 0 { push("Desktop FPS", ev.frame_rate.to_string()); }
-        if ev.bitrate_kbps > 0 { push("Desktop bitrate", format!("{:.1} Mbps", ev.bitrate_kbps as f64 / 1000.0)); }
-        if ev.total_delay > 0 { push("Desktop latency", format!("{} ms", ev.total_delay)); }
-    }
-    if let Some((at, ev)) = &st.stream_telemetry && fresh(at) {
-        for (i, stream) in ev.video_stream_stats.iter().take(8).enumerate() {
-            if stream.frame_rate > 0 { push(&format!("Stream {} FPS", i+1), stream.frame_rate.to_string()); }
-            if stream.bitrate_kbps > 0 { push(&format!("Stream {} bitrate", i+1), format!("{:.1} Mbps", stream.bitrate_kbps as f64 / 1000.0)); }
-            if stream.total_delay > 0 { push(&format!("Stream {} latency", i+1), format!("{} ms", stream.total_delay)); }
-        }
-    }
-    if items.is_empty() { None } else { Some(UpdatePerformancePanelDataEvent { timestamp_ms: now_ms(), items }) }
+    let desktop = st.desktop_telemetry.as_ref().filter(|(at,_)| fresh(at)).map(|(_,ev)| ev);
+    let stats = st.stream_telemetry.as_ref().filter(|(at,_)| fresh(at)).map(|(_,ev)| ev);
+    let stream = stats.and_then(|ev| ev.video_stream_stats.first());
+    let link = st.link_telemetry.as_ref().filter(|(at,_)| fresh(at)).map(|(_,ev)| ev);
+    let unknown = || "--".to_owned();
+    let number = |n: Option<i64>, suffix: &str| n.filter(|n| *n > 0).map(|n| format!("{n}{suffix}")).unwrap_or_else(unknown);
+    let metric = |d: Option<i64>, v: Option<i64>| d.or(v);
+    let bitrate = metric(desktop.map(|d| d.bitrate_kbps), stream.map(|v| v.bitrate_kbps));
+    let fps = metric(desktop.map(|d| d.frame_rate),stream.map(|v| v.frame_rate));
+    let gpu = stats.map(|v| v.gpu_device_type.as_str()).filter(|v| !v.is_empty()).unwrap_or("--");
+    let entries = [
+        ("Bitrate", bitrate.filter(|v| *v>0).map(|v|format!("{:.1} Mbps",v as f64/1000.0)).unwrap_or_else(unknown)),
+        ("Total latency", number(metric(desktop.map(|d|d.total_delay),stream.map(|v|v.total_delay))," ms")),
+        ("Video streams", stats.map(|s|s.video_stream_stats.len().to_string()).unwrap_or_else(unknown)),
+        ("Resolution", stream.filter(|s|s.width>0&&s.height>0).map(|s|format!("{}x{}",s.width,s.height)).unwrap_or_else(unknown)),
+        ("HMD FPS", unknown()), // HMD replaces locally
+        ("Render", number(metric(desktop.map(|d|d.game_render_time_cost),stream.map(|v|v.game_render_time_cost))," ms")),
+        ("Link speed", link.map(|l|if l.wireless_speed.is_empty(){l.usb_speed.clone()}else{l.wireless_speed.clone()}).filter(|s|!s.is_empty()).unwrap_or_else(unknown)),
+        ("Reported FPS", number(fps,"")),
+        ("Network", link.map(|l|l.wireless_channel.clone()).filter(|s|!s.is_empty()).unwrap_or_else(unknown)),
+        ("Encode", number(metric(desktop.map(|d|d.encode_time_cost),stream.map(|v|v.encode_time_cost))," ms")),
+        ("GPU usage", number(stats.map(|s|i64::from(s.gpu_total_usage)).filter(|v|*v<=100),"%")),
+        ("Wi-Fi frequency",link.map(|l|l.wireless_frequency.clone()).filter(|s|!s.is_empty()).unwrap_or_else(unknown)),
+        ("USB type",link.map(|l|l.usb_type.clone()).filter(|s|!s.is_empty()).unwrap_or_else(unknown)),
+        ("Transport", number(metric(desktop.map(|d|d.transport_delay),stream.map(|v|v.transport_delay))," ms")),
+        ("GPU memory", number(stats.map(|s|i64::from(s.gpu_memory_usage)).filter(|v|*v<=100),"%")),
+        ("USB speed",link.map(|l|l.usb_speed.clone()).filter(|s|!s.is_empty()).unwrap_or_else(unknown)),
+        ("Wi-Fi RSSI",link.map(|l|l.wireless_rssi.clone()).filter(|s|!s.is_empty()).unwrap_or_else(unknown)),
+        ("Decode", number(metric(desktop.map(|d|d.decode_time_cost),stream.map(|v|v.decode_time_cost))," ms")),
+        ("GPU encode", number(stats.map(|s|i64::from(s.gpu_encode_usage)).filter(|v|*v<=100),"%")),
+        ("Source", if desktop.is_some() {"Desktop".into()} else if stream.is_some() {"Video stream 1".into()} else {unknown()}),
+        ("Footer 1", format!("GPU: {gpu}")),
+        ("Footer 2", "PICO Connect Linux".into()),
+        ("Footer 3", if desktop.is_some() || stream.is_some() {"Peer telemetry".into()} else {"Waiting for telemetry".into()}),
+    ];
+    Some(UpdatePerformancePanelDataEvent { timestamp_ms: now_ms(), items: entries.into_iter().map(|(name,value)| PerformancePanelItem { item_name: name.into(), item_value: value }).collect() })
 }
 
 #[cfg(test)]
@@ -6611,10 +6635,13 @@ fn performance_panel_from_telemetry(st: &crate::runtime::RuntimeState, now: Inst
 fn performance_panel_does_not_report_stale_or_unmeasured_values() {
     let mut st = crate::runtime::RuntimeState::default();
     let now = Instant::now();
-    assert!(performance_panel_from_telemetry(&st, now).is_none());
+    let empty = performance_panel_from_telemetry(&st, now).unwrap();
+    assert_eq!(empty.items.len(), 23);
+    assert_eq!(empty.items[7].item_value, "--");
     st.desktop_telemetry = Some((now, UpdateDesktopStreamingStatisticsEvent { frame_rate: 90, bitrate_kbps: 30000, ..Default::default() }));
     let panel = performance_panel_from_telemetry(&st, now).unwrap();
-    assert_eq!(panel.items.len(), 2);
-    assert_eq!(panel.items[0].item_value, "90");
-    assert!(performance_panel_from_telemetry(&st, now + Duration::from_secs(6)).is_none());
+    assert_eq!(panel.items.len(), 23);
+    assert_eq!(panel.items[7].item_value, "90");
+    assert_eq!(panel.items[0].item_value, "30.0 Mbps");
+    assert_eq!(performance_panel_from_telemetry(&st, now + Duration::from_secs(6)).unwrap().items[7].item_value, "--");
 }
