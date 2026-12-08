@@ -1,6 +1,6 @@
 use rune::{Drag, El, Phase, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Kit, NumberField};
-use pico_connect_linux::desktop::input::DesktopInputTuning;
+use pico_connect_linux::desktop::input::{DesktopInputTuning, BUTTON_NATIVE};
 
 use pico_connect_linux::desktop::pch_portal::PchEdge;
 
@@ -152,16 +152,28 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut options: Vec<(&'static str, String)> = keys.iter().map(|v| (v.0, v.2.to_owned())).collect();
     if key_id == "custom" { options.push(("custom", format!("evdev {}", c.back_button_key.unwrap_or_default()))); }
     let mut input = vec![
-        item(k, s.t("返回键映射", "Controller Back key"), select(s, k, layer, "p4u-back-key", options, key_id, |s, id| {
+        item(k, s.t("系统返回键映射", "System Back key"), select(s, k, layer, "p4u-back-key", options, key_id, |s, id| {
             if id != "custom" { if let Ok(key) = pico_connect_linux::desktop::input::parse_back_button_key(id) { s.cfg.back_button_key = key; } }
         })),
         item(k, s.t("GUI 覆盖输入参数", "Override input tuning in GUI"), switch(k, c.desktop_input_tuning.is_some(), |s| {
             s.cfg.desktop_input_tuning = if s.cfg.desktop_input_tuning.is_some() { None } else { Some(DesktopInputTuning::default()) };
         })),
     ];
+    // Controller map is shown even with environment defaults; choosing a
+    // binding enables the saved GUI override.
+    let fallback = DesktopInputTuning::default();
+    let t = c.desktop_input_tuning.as_ref().unwrap_or(&fallback);
+    input.push(row_pad(row().w_full().gap(12.0).items_start()
+        .child(controller_map(s,k,layer,t,true))
+        .child(controller_map(s,k,layer,t,false))));
+    input.push(row_pad(muted(k,s.t("系统保留键只有头显实际转发时才能映射；默认保留原始行为。", "System-reserved buttons can only be mapped if forwarded by the headset; Native preserves original behavior."))));
     if let Some(t) = &c.desktop_input_tuning {
         input.extend([
             item(k, s.t("摇杆滚动", "Stick scrolling"), switch(k, t.scroll_enabled, |s| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_enabled = !t.scroll_enabled; } })),
+            item(k, s.t("左摇杆滚动", "Left stick scrolling"), switch(k,t.left_stick_enabled,|s| {if let Some(t)=&mut s.cfg.desktop_input_tuning {t.left_stick_enabled=!t.left_stick_enabled;}})),
+            item(k, s.t("右摇杆滚动", "Right stick scrolling"), switch(k,t.right_stick_enabled,|s| {if let Some(t)=&mut s.cfg.desktop_input_tuning {t.right_stick_enabled=!t.right_stick_enabled;}})),
+            item(k, s.t("摇杆死区", "Stick deadzone"), slider(k,"p4u-stick-deadzone",t.stick_deadzone as f32,0.0..=0.8,0.05,format!("{:.0}%",t.stick_deadzone*100.0),|s,v,_| {if let Some(t)=&mut s.cfg.desktop_input_tuning {t.stick_deadzone=v as f64;}})),
+            item(k, s.t("响应曲线", "Response curve"), slider(k,"p4u-stick-curve",t.stick_curve as f32,0.5..=3.0,0.1,format!("{:.1}",t.stick_curve),|s,v,_| {if let Some(t)=&mut s.cfg.desktop_input_tuning {t.stick_curve=v as f64;}})),
             item(k, s.t("滚动速度", "Scroll speed"), slider(k, "p4u-scroll-speed", t.scroll_speed as f32, 0.1..=5.0, 0.1, format!("{:.1}×", t.scroll_speed), |s, v, _| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_speed = v as f64; } })),
             item(k, s.t("长推加速上限", "Held-stick acceleration"), slider(k, "p4u-scroll-accel", t.scroll_acceleration as f32, 1.0..=10.0, 0.5, format!("{:.1}×", t.scroll_acceleration), |s, v, _| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_acceleration = v as f64; } })),
             item(k, s.t("反转纵向滚动", "Invert vertical scrolling"), switch(k, t.invert_scroll_y, |s| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.invert_scroll_y = !t.invert_scroll_y; } })),
@@ -554,4 +566,41 @@ pub fn on_key(s: &mut Gui, ev: &rune::KeyEvent) -> bool {
         return true;
     }
     false
+}
+
+
+/// Two controller-shaped cards, with explicit left/right labels and individual
+/// selectable button rows. The actual input routing uses the same slot order.
+fn controller_map(s:&Gui,k:&Kit,layer:&mut Vec<El>,t:&DesktopInputTuning,left:bool)->El {
+    let codes=if left {t.left_buttons} else {t.right_buttons};
+    let ids=if left {["map-l-x","map-l-y","map-l-stick","map-l-trigger","map-l-grip","map-l-home","map-l-menu"]}
+        else {["map-r-a","map-r-b","map-r-stick","map-r-trigger","map-r-grip","map-r-home","map-r-menu"]};
+    let labels=[if left {"X"} else {"A"},if left {"Y"} else {"B"},s.t("摇杆按压","Stick click"),
+        s.t("扳机","Trigger"),s.t("握把","Grip"),"Home","Menu"];
+    let mut body=col().w_full().gap(6.0).radius(16.0).border(1.0,k.c.border_base).fill(k.c.layer_02).p(10.0)
+        .child(text(s.t(if left {"左手柄"} else {"右手柄"},if left {"Left controller"} else {"Right controller"})).font(k.ty.body_medium).color(k.c.text_strong))
+        .child(row().w_full().gap(8.0).center_y()
+            .child(col().size(46.0,46.0).radius(23.0).border(1.0,k.c.border_base).center().child(text("●").color(k.c.bg_accent)))
+            .child(col().gap(4.0)
+                .child(row().gap(5.0).child(text(labels[1]).color(k.c.text_strong)).child(text(labels[0]).color(k.c.text_strong)))
+                .child(text(s.t("摇杆 / 按键","Stick / buttons")).font(k.ty.ui).color(k.c.text_muted))));
+    for slot in [3usize,4,2,1,0,5,6] {
+        let mut options=vec![(BUTTON_NATIVE.to_string(),s.t("默认行为","Native / default").to_owned()),
+            ("0".into(),s.t("禁用","Disabled").to_owned()),("272".into(),s.t("鼠标左键","Mouse left").to_owned()),
+            ("273".into(),s.t("鼠标右键","Mouse right").to_owned()),("274".into(),s.t("鼠标中键","Mouse middle").to_owned())];
+        for key in ["esc","backspace","tab","enter","space","left","right","up","down","home","end","pageup","pagedown","delete","ctrl","shift","alt","super","back","forward","f1","f2","f3","f4","f5","f6","f7","f8","f9","f10","f11","f12","a","b","c","d","e","f","g","h","i","j","k","l","m","n","o","p","q","r","s","t","u","v","w","x","y","z","0","1","2","3","4","5","6","7","8","9"] {
+            if let Ok(Some(code))=pico_connect_linux::desktop::input::parse_back_button_key(key) {
+                if !options.iter().any(|(id,_)|id==&code.to_string()) {options.push((code.to_string(),key.to_uppercase()));}
+            }
+        }
+        let current=codes[slot].to_string();
+        if !options.iter().any(|(id,_)|id==&current) {options.push((current.clone(),format!("evdev {}",codes[slot])));}
+        body=body.child(item(k,labels[slot],crate::ui::select_owned_width(s,k,layer,ids[slot],options,&current,150.0,move |s,id| {
+            if let Ok(code)=id.parse::<u16>() {
+                let t=s.cfg.desktop_input_tuning.get_or_insert_with(DesktopInputTuning::default);
+                if left {t.left_buttons[slot]=code;} else {t.right_buttons[slot]=code;}
+            }
+        })));
+    }
+    body
 }

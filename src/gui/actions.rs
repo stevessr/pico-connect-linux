@@ -95,11 +95,11 @@ impl Gui {
 
     pub fn push_tracking(&self) {
         self.send(TrackingControlCmd::SetFaceTracking {
-            enable: self.cfg.enable_face_tracking,
+            enable: self.cfg.enable_face_tracking && self.cfg.supports_face_tracking(self.peer_name()),
             mode: self.cfg.face_tracking_mode,
         });
         self.send(TrackingControlCmd::SetEyeTracking {
-            enable: self.cfg.enable_eye_tracking,
+            enable: self.cfg.enable_eye_tracking && self.cfg.supports_eye_tracking(self.peer_name()),
         });
         self.send(TrackingControlCmd::SetHandTracking {
             enable: self.cfg.enable_hand_tracking,

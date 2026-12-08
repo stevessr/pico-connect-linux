@@ -454,6 +454,10 @@ impl ServerConfig {
         }
     }
 
+    pub fn supports_face_tracking(&self, peer_name: Option<&str>) -> bool {
+        device_supports_face_tracking(peer_name)
+    }
+
     pub fn supports_eye_tracking(&self, peer_name: Option<&str>) -> bool {
         device_supports_eye_tracking(peer_name)
     }
@@ -597,7 +601,8 @@ impl ServerConfig {
         } else {
             self.color_mode.as_str()
         };
-        let ft_mode = if self.enable_face_tracking {
+        let face_enabled = self.enable_face_tracking && self.supports_face_tracking(peer_name);
+        let ft_mode = if face_enabled {
             self.face_tracking_mode as i32
         } else {
             0
@@ -635,7 +640,7 @@ impl ServerConfig {
             "superResolution": self.super_resolution,
             "dpMode": self.effective_dp_mode(),
             "faceTrackingMode": ft_mode,
-            "faceTrackingTransferProtocol": if self.enable_face_tracking { 2 } else { 0 },
+            "faceTrackingTransferProtocol": if face_enabled { 2 } else { 0 },
             "controllerSensitivity": 25,
             "hmdSensitivity": 33,
             "performancePanel": self.performance_panel,
@@ -1307,6 +1312,10 @@ impl PeerSession {
 
     /// PICO 4 Ultra (10.6.6) has no eye-tracking hardware, so eye-tracking capability/state
     /// must not be reported or enabled for it.
+    fn hmd_supports_face_tracking(&self) -> bool {
+        device_supports_face_tracking(self.hmd_device_info.as_ref().map(|d|d.device_name.as_str()))
+    }
+
     fn hmd_supports_eye_tracking(&self) -> bool {
         device_supports_eye_tracking(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()))
     }
@@ -2013,9 +2022,9 @@ impl PeerSession {
         let apply_os_layout = matches!(&cmd, TrackingControlCmd::UpdateDisplayLayout(_));
         match cmd {
             TrackingControlCmd::SetFaceTracking { enable, mode } => {
-                self.cfg.enable_face_tracking = enable;
+                self.cfg.enable_face_tracking = enable && self.hmd_supports_face_tracking();
                 self.cfg.face_tracking_mode = mode;
-                self.send_face_tracking_state(enable, mode).await?;
+                self.send_face_tracking_state(self.cfg.enable_face_tracking, mode).await?;
             }
             TrackingControlCmd::SetEyeTracking { enable } => {
                 if self.hmd_supports_eye_tracking() {
@@ -2427,6 +2436,7 @@ impl PeerSession {
         enable: bool,
         mode: FaceTrackingMode,
     ) -> anyhow::Result<()> {
+        let enable = enable && self.hmd_supports_face_tracking();
         let ev = ChangeFaceTrackingStateEvent {
             enable_flag: enable,
             facial_simulation_mode: if enable { mode as i32 } else { 0 },
@@ -3232,6 +3242,7 @@ impl PeerSession {
                 if !self.hmd_supports_eye_tracking() {
                     self.cfg.enable_eye_tracking = false;
                 }
+                if !self.hmd_supports_face_tracking() { self.cfg.enable_face_tracking=false; }
                 self.app_connected = true;
                 self.update_connected_status();
                 push_runtime_log(
@@ -4636,7 +4647,7 @@ impl PeerSession {
             }
             event_types::FACIAL_SIMULATION_DATA => {
                 if let Ok(ev) = FacialSimulationDataEvent::decode(em.contents.as_slice()) {
-                    self.vr_hub.on_face_tracking(&ev);
+                    if self.hmd_supports_face_tracking() { self.vr_hub.on_face_tracking(&ev); }
                 }
             }
             event_types::EYE_TRACKING_DATA => {
@@ -6410,6 +6421,10 @@ mod headset_version_tests {
         assert!(device_supports_eye_tracking(Some("PICO Neo 3 Pro Eye")));
         assert!(device_supports_eye_tracking(Some("PICO Space Pro")));
         assert!(device_supports_eye_tracking(None));
+        assert!(!device_supports_face_tracking(Some("PICO 4 Ultra")));
+        assert!(!device_supports_face_tracking(Some("PICO Neo 3 Pro Eye")));
+        assert!(device_supports_face_tracking(Some("PICO 4 Enterprise")));
+        assert!(device_supports_face_tracking(None));
 
         assert!(!device_supports_av1(Some("PICO Neo 3")));
         assert!(!device_supports_av1(Some("PICO 4")));
@@ -6459,6 +6474,13 @@ fn is_p4u_device_name(name: &str) -> bool {
     ["PICO 4 Ultra", "A9210", "P4U"]
         .iter()
         .any(|n| name.trim().eq_ignore_ascii_case(n))
+}
+
+fn device_supports_face_tracking(peer_name: Option<&str>) -> bool {
+    let Some(raw)=peer_name else {return true;};
+    let n=raw.trim();
+    // Neo 3 Pro Eye has eye tracking, not facial/lip cameras.
+    device_supports_eye_tracking(Some(n)) && !n.eq_ignore_ascii_case("PICO Neo 3 Pro Eye")
 }
 
 fn device_supports_eye_tracking(peer_name: Option<&str>) -> bool {

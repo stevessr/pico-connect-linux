@@ -45,15 +45,17 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     let face_opts = face_modes.iter().map(|m| (m.0, m.2.to_owned())).collect();
     let mode_ids = face_modes.map(|m| (m.0, m.1));
 
+    let face_supported = c.supports_face_tracking(s.peer_name());
+    let eye_supported = c.supports_eye_tracking(s.peer_name());
     let mut rows = vec![item(
         k,
-        s.t("面部追踪", "Face tracking"),
-        switch(k, c.enable_face_tracking, |s| {
+        s.t("面部 / 唇动追踪", "Face / lip tracking"),
+        if face_supported { switch(k, c.enable_face_tracking, |s| {
             s.cfg.enable_face_tracking = !s.cfg.enable_face_tracking;
             s.push_tracking();
-        }),
+        }) } else { crate::ui::muted(k,s.t("禁用（硬件不支持）","Disabled (hardware unsupported)")) },
     )];
-    if c.enable_face_tracking {
+    if face_supported && c.enable_face_tracking {
         rows.push(item(
             k,
             s.t("面捕模式", "Face mode"),
@@ -65,12 +67,11 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             }),
         ));
     }
-    let eye_supported = c.supports_eye_tracking(s.peer_name());
     rows.push(item(
         k,
         s.t("眼动追踪", "Eye tracking"),
         if !eye_supported {
-            crate::ui::muted(k, s.t("当前头显无眼动硬件", "Connected headset has no eye-tracking hardware"))
+            crate::ui::muted(k, s.t("禁用（硬件不支持）", "Disabled (hardware unsupported)"))
         } else {
             switch(k, c.enable_eye_tracking, |s| {
                 s.cfg.enable_eye_tracking = !s.cfg.enable_eye_tracking;
@@ -547,25 +548,16 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             body_card = body_card.child(item(k,label,select_owned(s,k,layer,keys[slot],choices,&current,move |s,id| s.assign_motion_tracker(slot,id.parse::<u32>().ok()))));
         }
     }
-    page(
-        k,
-        s.t("面部与眼动", "Face & Eyes"),
-        None,
-        vec![
-            tracking,
-            gestures,
-            space_group,
-            osc,
-            row()
-                .w_full()
-                .gap(12.0)
-                .items_start()
-                .child(face)
-                .child(eyes),
-            hands,
-            body_card,
-        ],
-    )
+    let mut panels=vec![tracking,gestures,space_group];
+    if face_supported || eye_supported {
+        panels.push(osc);
+        let mut preview=row().w_full().gap(12.0).items_start();
+        if face_supported { preview=preview.child(face); }
+        if eye_supported { preview=preview.child(eyes); }
+        panels.push(preview);
+    }
+    panels.extend([hands,body_card]);
+    page(k,s.t("追踪","Tracking"),None,panels)
 }
 
 fn card_head(k: &Kit, title: &str, trailing: El) -> El {
