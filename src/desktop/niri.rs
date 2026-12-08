@@ -21,6 +21,10 @@ pub(super) fn active() -> bool {
 struct Output {
     current_mode: Option<usize>,
     modes: Vec<Mode>,
+    #[serde(default)]
+    vrr_supported: bool,
+    #[serde(default)]
+    vrr_enabled: bool,
     logical: Option<Logical>,
 }
 
@@ -116,6 +120,15 @@ impl Layout {
         Ok(Self {
             outputs: serde_json::from_slice(&result.stdout).context("parsing niri outputs")?,
         })
+    }
+
+    pub(super) fn refresh_capabilities(&self,name:&str)->Option<(Vec<u32>,bool,bool)>{
+        let o=self.outputs.get(name)?;
+        let current=o.modes.get(o.current_mode?)?;
+        let mut rates:Vec<_>=o.modes.iter().filter(|m|m.width==current.width && m.height==current.height && m.refresh_rate>0)
+            .map(|m|(m.refresh_rate as u32+500)/1000).collect();
+        rates.sort_unstable();rates.dedup();
+        Some((rates,o.vrr_supported,o.vrr_enabled))
     }
 
     pub(super) fn output_transform(&self, output: &str) -> Option<&str> {

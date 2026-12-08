@@ -12,7 +12,7 @@ use tracing::{debug, info, warn};
 use crate::media::{dynamic_packet::VideoPacketFormat, encoder::{VideoEncoderConfig, is_keyframe_au}};
 use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
 use crate::transport::tcp::PeerSender;
-use super::{capture::package_desktop_au_slice, desktop_adaptation::{DesktopAbr, DamageTracker, GpuPacing},
+use super::{capture::package_desktop_au_slice, desktop_adaptation::{DesktopAbr, DamageTracker, GpuPacing, RefreshGovernor},
     virtual_display::PipeWireSource, vulkan_nv12::{VulkanNv12Context, VulkanNv12Stream, drm_fourcc_to_vk}};
 
 #[repr(C)]
@@ -147,14 +147,27 @@ impl Worker {
         let mut shared_cap = self.cfg.fps;
         let mut effective_fps = self.cfg.fps;
         let mut budget_percent = 100;
-        let mut budget_checked = started - Duration::from_secs(1);
+        let mut budget_checked = started.checked_sub(Duration::from_secs(1)).unwrap_or(started);
+        let dynamic_refresh=std::env::var_os("PICO_DESKTOP_DYNAMIC_REFRESH").is_none_or(|v|v!="0");
+        let (rates,vrr_supported,vrr_enabled)=match &self.source{
+            Source::Wayland(name)=>super::niri::Layout::query().ok().and_then(|l|l.refresh_capabilities(name)).unwrap_or_default(),
+            Source::PipeWire(_)=>(vec![],false,false),
+        };
+        let mut refresh=RefreshGovernor::new(self.cfg.fps,&rates);
+        debug!(%output,?rates,vrr_supported,vrr_enabled,dynamic_refresh,"desktop refresh capabilities");
         let partial_damage = damage_enabled && std::env::var_os("PICO_DESKTOP_PARTIAL_DAMAGE").is_none_or(|v| v != "0");
         while !*self.stop.borrow() && self.stop.has_changed().is_ok() {
-            if adaptive_gpu && budget_checked.elapsed() >= Duration::from_millis(250) {
+            if (adaptive_gpu || dynamic_refresh) && budget_checked.elapsed() >= Duration::from_millis(250) {
                 budget_checked = Instant::now();
-                budget_percent = monitor.as_ref().map_or(100, |m| m.budget_percent());
-                shared_cap = super::nvidia_budget::desktop_fps_cap(self.cfg.fps, budget_percent);
-                let next = pacing.fps.min(shared_cap);
+                budget_percent=if adaptive_gpu{monitor.as_ref().map_or(100,|m|m.budget_percent())}else{100};
+                let gpu_cap=super::nvidia_budget::desktop_fps_cap(self.cfg.fps,budget_percent);
+                let ceiling=pacing.fps.min(gpu_cap);
+                let ch=self.channel.load(Ordering::Relaxed);
+                let feedback=if ch!=0{self.sender.desktop_network_feedback(ch)}else{None};
+                let congested=feedback.is_some_and(|f|f.pending_frames>0 && (f.queue_age_us>=18_000 || f.rtt_us>=45_000));
+                let healthy=ch!=0 && (self.sender.is_usb() || feedback.is_some_and(|f|f.rtt_us>0 && f.rtt_us<18_000 && f.pending_frames==0 && f.queue_age_us<10_000));
+                let next=if dynamic_refresh{refresh.update(ceiling,congested,healthy)}else{ceiling};
+                shared_cap=next;
                 if effective_fps != next {
                     effective_fps = next;
                     if let ActiveCapture::Wayland(w) = &mut cap { w.set_fps(next); }
@@ -178,7 +191,7 @@ impl Worker {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
-            let pacing_delay = if adaptive_gpu && cached && matches!(&cap, ActiveCapture::PipeWire(_)) {
+            let pacing_delay = if (adaptive_gpu || dynamic_refresh) && cached && matches!(&cap, ActiveCapture::PipeWire(_)) {
                 pacing.capture_delay(last_conversion_start.elapsed(), shared_cap)
             } else { Duration::ZERO };
             let (ready, inverted) = if dirty && pending_before {
