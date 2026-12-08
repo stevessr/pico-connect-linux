@@ -464,7 +464,10 @@ async fn run_input_capture_loop(
                     if let Some(pos) = cursor_pos.or(safe_return_pos) {
                         ropts = ropts.set_cursor_position(pos);
                     }
-                    let _ = portal.release(&session, ropts).await;
+                    if let Err(err) = portal.release(&session, ropts).await {
+                        warn!(%err, "PCH capture release failed; withholding headset keyboard replay");
+                        continue;
+                    }
                     captured = false;
                     last_release_at = Some(Instant::now());
                     set_portal_status(&status, format!("Armed: {}", edge.label_en()));
