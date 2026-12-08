@@ -254,6 +254,20 @@ fn telemetry(s: &Gui, k: &Kit) -> El {
                 [v.game_render_time_cost, v.encode_time_cost, v.decode_time_cost, v.transport_delay].map(|x| number(x, "ms")).join(" / ")),
         ]);
     }
+    if let Some(gpu) = &st.host_gpu_telemetry && gpu.sampled_at.elapsed().as_secs() < 3 {
+        let percent = |v: Option<u32>| v.map(|n| format!("{n}%")).unwrap_or_else(|| "—".into());
+        rows.push(row_pad(muted(k, s.t("NVIDIA NVML · 主机 GPU 实测", "NVIDIA NVML · measured host GPU"))));
+        if !gpu.name.is_empty() { rows.push(line("GPU", gpu.name.clone())); }
+        rows.extend([
+            line(s.t("GPU 利用率", "GPU utilization"), percent(gpu.gpu_percent)),
+            line(s.t("NVENC 利用率", "NVENC utilization"), percent(gpu.encoder_percent)),
+            line(s.t("显存控制器", "Memory controller"), percent(gpu.memory_controller_percent)),
+            line(s.t("显存占用", "VRAM occupancy"), percent(gpu.vram_percent)),
+            line(s.t("温度", "Temperature"), gpu.temperature_c.map(|v| format!("{v} °C")).unwrap_or_else(|| "—".into())),
+            line(s.t("GPU 功耗", "GPU power"), gpu.power_mw.map(|v| format!("{:.1} W", f64::from(v) / 1000.0)).unwrap_or_else(|| "—".into())),
+            line(s.t("桌面共享帧率预算", "Shared desktop FPS budget"), format!("{}%", gpu.desktop_budget_percent)),
+        ]);
+    }
     if let Some((t, v)) = &st.host_stream_telemetry && fresh(t) {
         rows.push(row_pad(muted(k, s.t("主机编码队列 · 实测，不等于头显解码 FPS", "Host video queue · measured, not headset decode FPS"))));
         for stream in &v.video_stream_stats {

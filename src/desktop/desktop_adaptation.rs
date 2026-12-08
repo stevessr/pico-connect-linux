@@ -74,9 +74,10 @@ impl GpuPacing {
     /// GPU budget reduces our target, defer draining until the next capture
     /// slot. The C capture helper drains to newest and merges discarded damage.
     /// Do not pace healthy streams twice: their producer already limits FPS.
-    pub(super) fn capture_delay(&self, elapsed: Duration) -> Duration {
-        if self.fps >= self.max { return Duration::ZERO; }
-        Duration::from_micros(1_000_000 / u64::from(self.fps)).saturating_sub(elapsed)
+    pub(super) fn capture_delay(&self, elapsed: Duration, shared_cap: u32) -> Duration {
+        let fps = self.fps.min(shared_cap.max(1));
+        if fps >= self.max { return Duration::ZERO; }
+        Duration::from_micros(1_000_000 / u64::from(fps)).saturating_sub(elapsed)
     }
 
     pub(super) fn sample(&mut self, processing_us: u64) -> Option<u32> {
@@ -184,13 +185,14 @@ mod tests {
     #[test]
     fn pipewire_gpu_pacing_only_defers_when_overloaded() {
         let mut p = GpuPacing::new(90);
-        assert_eq!(p.capture_delay(Duration::ZERO), Duration::ZERO);
+        assert_eq!(p.capture_delay(Duration::ZERO, 90), Duration::ZERO);
+        assert_eq!(p.capture_delay(Duration::ZERO, 60), Duration::from_micros(16666));
         for _ in 0..8 { p.sample(13_000); }
         assert_eq!(p.fps, 72);
-        assert_eq!(p.capture_delay(Duration::from_millis(10)), Duration::from_micros(3888));
-        assert_eq!(p.capture_delay(Duration::from_millis(14)), Duration::ZERO);
+        assert_eq!(p.capture_delay(Duration::from_millis(10), 90), Duration::from_micros(3888));
+        assert_eq!(p.capture_delay(Duration::from_millis(14), 90), Duration::ZERO);
         for _ in 0..100 { p.sample(2000); }
-        assert_eq!(p.capture_delay(Duration::ZERO), Duration::ZERO);
+        assert_eq!(p.capture_delay(Duration::ZERO, 90), Duration::ZERO);
     }
 
     #[test]

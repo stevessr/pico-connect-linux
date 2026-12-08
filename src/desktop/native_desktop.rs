@@ -115,8 +115,24 @@ impl Worker {
         let damage_enabled = std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0");
         let abr_enabled = std::env::var_os("PICO_DESKTOP_ABR").is_none_or(|v| v != "0");
         let adaptive_gpu = std::env::var_os("PICO_DESKTOP_GPU_ADAPTIVE").is_none_or(|v| v != "0");
+        let monitor = super::nvidia_budget::Monitor::for_gpu(ctx.device_uuid);
+        let mut shared_cap = self.cfg.fps;
+        let mut effective_fps = self.cfg.fps;
+        let mut budget_percent = 100;
+        let mut budget_checked = started - Duration::from_secs(1);
         let partial_damage = damage_enabled && std::env::var_os("PICO_DESKTOP_PARTIAL_DAMAGE").is_none_or(|v| v != "0");
         while !*self.stop.borrow() && self.stop.has_changed().is_ok() {
+            if adaptive_gpu && budget_checked.elapsed() >= Duration::from_millis(250) {
+                budget_checked = Instant::now();
+                budget_percent = monitor.as_ref().map_or(100, |m| m.budget_percent());
+                shared_cap = super::nvidia_budget::desktop_fps_cap(self.cfg.fps, budget_percent);
+                let next = pacing.fps.min(shared_cap);
+                if effective_fps != next {
+                    effective_fps = next;
+                    if let ActiveCapture::Wayland(w) = &mut cap { w.set_fps(next); }
+                    debug!(%output, fps = next, budget_percent, "NVIDIA desktop shared GPU budget");
+                }
+            }
             let mut frame = PwFrame { pixels: std::ptr::null(), len: 0, width: 0,
                 height: 0, stride: 0, fourcc: 0, modifier: 0, offset: 0, fd: -1, damage: -1 };
             // If the previously converted latest frame is waiting for the sender,
@@ -133,7 +149,7 @@ impl Worker {
                 continue;
             }
             let pacing_delay = if adaptive_gpu && cached && matches!(&cap, ActiveCapture::PipeWire(_)) {
-                pacing.capture_delay(last_conversion_start.elapsed())
+                pacing.capture_delay(last_conversion_start.elapsed(), shared_cap)
             } else { Duration::ZERO };
             let (ready, inverted) = if dirty && pending_before {
                 capture_deferred += 1;
@@ -277,8 +293,9 @@ impl Worker {
                 && adaptive_gpu
                 && let Some(fps) = pacing.sample(convert_us.saturating_add(encode_elapsed.min(u128::from(u64::MAX)) as u64))
             {
-                if let ActiveCapture::Wayland(w) = &mut cap { w.set_fps(fps); }
-                debug!(%output, fps, max_fps = self.cfg.fps, "{}", crate::i18n::tr("adaptive desktop GPU pacing", "桌面 GPU 自适应帧率调整"));
+                effective_fps = fps.min(shared_cap);
+                if let ActiveCapture::Wayland(w) = &mut cap { w.set_fps(effective_fps); }
+                debug!(%output, fps = effective_fps, local_fps = fps, budget_percent, max_fps = self.cfg.fps, "{}", crate::i18n::tr("adaptive desktop GPU pacing", "桌面 GPU 自适应帧率调整"));
             }
             encoded += 1;
             // NVENC's C++ access-unit storage remains valid until the next
@@ -291,13 +308,13 @@ impl Worker {
             let pkt = package_desktop_au_slice(self.package, self.frame_index, au);
             self.frame_index = self.frame_index.wrapping_add(1);
             let packet_bytes = pkt.len() as u64;
-            let accepted = self.sender.try_send_native_desktop_frame(channel, pkt, keyframe, pacing.fps);
+            let accepted = self.sender.try_send_native_desktop_frame(channel, pkt, keyframe, effective_fps);
             need_idr = !accepted;
             dirty = false;
             if accepted { sent += 1; bytes_sent += packet_bytes; } else { rejected += 1; }
             if report_at.elapsed() >= Duration::from_secs(5) {
                 debug!(%output, channel, sent, skipped, preencode_skipped, capture_deferred, idrs, rejected,
-                    partial_frames, gpu_deferred, unbound_deferred, capture_fps = pacing.fps,
+                    partial_frames, gpu_deferred, unbound_deferred, capture_fps = effective_fps, local_fps = pacing.fps, budget_percent,
                     kbps = abr.current, target_kbps = self.cfg.bitrate_kbps,
                     actual_kbps = (bytes_sent * 8) / report_at.elapsed().as_millis().max(1) as u64,
                     convert_max_us = convert_max_us as u64,

@@ -10,6 +10,8 @@ pub mod pch_portal;
 pub mod virtual_display;
 mod niri;
 mod pointer;
+#[cfg_attr(not(native_desktop), allow(dead_code))]
+pub mod nvidia_budget;
 
 #[cfg(native_desktop)]
 mod native_desktop;

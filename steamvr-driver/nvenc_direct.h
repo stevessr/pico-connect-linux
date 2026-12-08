@@ -135,8 +135,17 @@ public:
 
         if (desktop_pitch_ && (!has_uuid || !matched_uuid)) return fail("Vulkan/CUDA GPU UUID mismatch");
 
-        // Create dedicated CUDA context (CU_CTX_SCHED_AUTO = 0)
-        if (pfn_cu_ctx_create_(&cu_ctx_, 0, chosen_dev) != CUDA_SUCCESS || !cu_ctx_) {
+        // Explicit CUDA driver scheduling policy for mobile NVIDIA desktops.
+        // Default AUTO remains unchanged; blocking reduces CPU polling at a
+        // possible latency cost, spin does the opposite. VR is not affected.
+        unsigned int ctx_flags = 0;
+        if (desktop_pitch_) {
+            const char* sched = std::getenv("PICO_DESKTOP_CUDA_SCHED");
+            if (sched && std::strcmp(sched, "blocking") == 0) ctx_flags = 4; // CU_CTX_SCHED_BLOCKING_SYNC
+            else if (sched && std::strcmp(sched, "spin") == 0) ctx_flags = 1; // CU_CTX_SCHED_SPIN
+            else if (sched && std::strcmp(sched, "yield") == 0) ctx_flags = 2; // CU_CTX_SCHED_YIELD
+        }
+        if (pfn_cu_ctx_create_(&cu_ctx_, ctx_flags, chosen_dev) != CUDA_SUCCESS || !cu_ctx_) {
             return fail("cuCtxCreate_v2 failed");
         }
 

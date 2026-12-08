@@ -853,6 +853,7 @@ pub struct PeerSession {
     displays: Vec<DisplayInfo>,
     active_desktop: HashMap<String, ActiveStreamGroup>,
     active_vr: Option<ActiveStreamGroup>,
+    vr_gpu_priority: Option<crate::desktop::nvidia_budget::VrPriority>,
     active_audio: Option<ActiveStreamGroup>,
     active_audio_streams: Vec<AudioStream>,
     audio_paused: Arc<AtomicBool>,
@@ -972,6 +973,7 @@ impl PeerSession {
             displays: initial_displays,
             active_desktop: HashMap::new(),
             active_vr: None,
+            vr_gpu_priority: None,
             active_audio: None,
             active_audio_streams: Vec::new(),
             audio_paused: Arc::new(AtomicBool::new(false)),
@@ -1187,9 +1189,11 @@ impl PeerSession {
         let now = Instant::now();
         if !self.app_connected || (self.active_vr.is_none() && self.active_desktop.is_empty()) {
             self.video_sample = None;
-            self.record_telemetry(|st| st.host_stream_telemetry = None);
+            self.record_telemetry(|st| { st.host_stream_telemetry = None; st.host_gpu_telemetry = None; });
             return Ok(());
         }
+        let gpu = crate::desktop::nvidia_budget::latest_unique();
+        self.record_telemetry(|st| st.host_gpu_telemetry = gpu.clone());
         let current: HashMap<_,_> = self.video_tx_channels.iter().filter_map(|(id,(ch,_))| {
             let ch = ch.load(Ordering::Relaxed);
             if ch == 0 { return None; }
@@ -1219,7 +1223,13 @@ impl PeerSession {
         if reports.is_empty() { return Ok(()); }
         let payload = UpdateStreamingStatisticsEvent {
             timestamp_ms: now_ms(), auto_bitrate: self.cfg.auto_bitrate, enable_interpolated_frame: self.cfg.asw_enabled,
-            use_wire_network_flag: self.sender.is_usb(), video_stream_stats: reports, ..Default::default()
+            use_wire_network_flag: self.sender.is_usb(), video_stream_stats: reports,
+            gpu_total_usage: gpu.as_ref().and_then(|g| g.gpu_percent).unwrap_or(0) as i32,
+            gpu_encode_usage: gpu.as_ref().and_then(|g| g.encoder_percent).unwrap_or(0) as i32,
+            gpu_device_type: gpu.as_ref().map(|g| g.name.clone()).unwrap_or_default(),
+            // The 10.6.7 GPU memory field's capacity-vs-controller semantics are
+            // not established; both are exposed separately in the local GUI.
+            ..Default::default()
         };
         self.record_telemetry(|st| st.host_stream_telemetry = Some((now,payload.clone())));
         // APK ProcessPeerUpdateStreamingStatisticsEvent is the verified network handler.
@@ -5676,6 +5686,7 @@ impl PeerSession {
                 stop_tx,
                 channels: owned_channels,
             });
+            self.vr_gpu_priority = Some(crate::desktop::nvidia_budget::VrPriority::acquire());
             self.sync_headset_refresh_rate();
             self.app_connected = true;
             self.update_connected_status();
@@ -5980,6 +5991,7 @@ impl PeerSession {
             stop_tx,
             channels: owned_channels,
         });
+        self.vr_gpu_priority = Some(crate::desktop::nvidia_budget::VrPriority::acquire());
         self.sync_headset_refresh_rate();
         let _ = self
             .send_mouse_cursor_style(MouseCursorStyle::KMouseCursorStyleDefault)
@@ -6232,6 +6244,7 @@ impl PeerSession {
     }
 
     fn stop_vr_streaming(&mut self) {
+        self.vr_gpu_priority = None;
         self.record_telemetry(|st| { st.stream_telemetry = None; st.motion_tracker_locations.clear(); });
         if self.dpvr_session_param.is_some() {
             release_dpvr_output_owner(self.session_id);
