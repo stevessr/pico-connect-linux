@@ -376,14 +376,18 @@ pub fn select_owned(
     current: &str,
     f: impl Fn(&mut Gui, &str) + Clone + 'static,
 ) -> El {
+    select_owned_width(s, k, layer, key, opts, current, 250.0, f)
+}
+
+pub fn select_owned_width(s: &Gui, k: &Kit, layer: &mut Vec<El>, key: &'static str, opts: Vec<(String, String)>, current: &str, width: f32, f: impl Fn(&mut Gui, &str) + Clone + 'static) -> El {
     let options: Vec<SelectOption> = opts
         .into_iter()
         .map(|(id, l)| SelectOption::new(id, l))
         .collect();
     Select::options(key, options)
         .appearance(SelectAppearance::Field)
-        .width(250.0)
-        .menu_width(250.0)
+        .width(width)
+        .menu_width(width)
         .current(Some(current))
         .open(s.open == Some(key))
         .on_toggle(move |s: &mut Gui| s.open = if s.open == Some(key) { None } else { Some(key) })

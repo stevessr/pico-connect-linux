@@ -21,7 +21,7 @@ pub const SCENES: &[Scene] = &[
     }),
     ("stream", |s| s.page = Page::Stream),
     ("p4u", |s| {
-        s.page = Page::P4u;
+        s.page = Page::Desktop;
         if let Some(peer) = &mut s.st.connected_peer {
             peer.hmd_name = "PICO 4 Ultra".into();
             peer.protocol_version = "10.6.6".into();

@@ -1,10 +1,11 @@
 use rune::{Drag, El, Phase, Tx, col, el, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Kit, NumberField};
+use rune_kit::{Button, ButtonVariant, Kit, NumberField, TextInput};
+use pico_connect_linux::desktop::input::DesktopInputTuning;
 
 use pico_connect_linux::desktop::pch_portal::PchEdge;
 
 use crate::state::Gui;
-use crate::ui::{Tone, group, item, mono, muted, page, pill, row_pad, seg, switch};
+use crate::ui::{Tone, group, item, mono, muted, page, pill, row_pad, seg, select, select_owned, slider, switch, tag};
 
 const EDGES: [PchEdge; 5] = [
     PchEdge::All,
@@ -16,7 +17,11 @@ const EDGES: [PchEdge; 5] = [
 const PREVIEW_W: f32 = 560.0;
 const PREVIEW_H: f32 = 170.0;
 
-pub fn view(s: &Gui, k: &Kit) -> El {
+pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
+    let c = &s.cfg;
+    let desktop_type = pico_connect_linux::desktop::backend::session_name();
+    let environment = group(k, s.t("桌面环境", "Desktop environment"), None, vec![item(k, s.t("检测到的会话", "Detected session"), muted(k, desktop_type))]);
+    let restart = || tag(k, s.t("重启服务后生效", "Applies on restart"));
     // ---- Edge crossing -----------------------------------------------------------------
     let on = s.cfg.pch_edge_capture;
     let state = if !on {
@@ -81,7 +86,66 @@ pub fn view(s: &Gui, k: &Kit) -> El {
         edge_rows,
     );
 
-    let displays = display_manager(s, k, true);
+    let mut primary_options = vec![("auto".to_owned(), s.t("自动（系统主屏）", "Auto (system primary)").to_owned())];
+    for d in &s.displays_edit {
+        let id = format!("output:{}", d.display_name);
+        if !primary_options.iter().any(|(key, _)| key == &id) {
+            let label = if let Some(res) = &d.current_resolution {
+                format!("{} · {}×{}", d.display_name, res.width as u32, res.height as u32)
+            } else { d.display_name.clone() };
+            primary_options.push((id, label));
+        }
+    }
+    let primary_current = c.primary_display.as_ref().map_or_else(|| "auto".to_owned(), |name| format!("output:{name}"));
+    if let Some(name) = &c.primary_display {
+        if !primary_options.iter().any(|(id, _)| id == &primary_current) {
+            primary_options.push((primary_current.clone(), format!("{} · {}", name, s.t("未检测到", "Not detected"))));
+        }
+    }
+    let settings = group(k, s.t("多屏与触控", "Multiple displays & touch"), Some(restart()), vec![
+        item(k, s.t("虚拟显示器数量上限", "Maximum virtual displays"),
+            slider(k, "p4u-vdisp-max", c.max_virtual_displays as f32, 1.0..=31.0, 1.0, format!("{}", c.max_virtual_displays), |s, v, _| s.cfg.max_virtual_displays = v as usize)),
+        row_pad(muted(k, s.t("这是服务端上限，头显应用与合成器实际支持的数量可能更低。", "Server-side limit; headset and compositor limits may be lower."))),
+        item(k, s.t("主显示器", "Primary output"),
+            select_owned(s, k, layer, "p4u-primary-output", primary_options, &primary_current, |s, id| {
+                s.cfg.primary_display = id.strip_prefix("output:").map(str::to_owned);
+                s.sync_fields();
+            })),
+        item(k, s.t("Niri 原生触摸", "Niri native touch"), seg(k, &[s.t("自动", "Auto"), s.t("鼠标", "Mouse"), s.t("触摸", "Touch")],
+            Some(match c.touch_enabled { None => 0, Some(false) => 1, Some(true) => 2 }), |s, i| s.cfg.touch_enabled = match i { 1 => Some(false), 2 => Some(true), _ => None })),
+        item(k, s.t("原生触摸输出（空为主屏）", "Native touch output (empty = primary)"),
+            TextInput::new(&s.native_touch_output).on_edit(|s: &mut Gui| &mut s.native_touch_output)
+                .on_change(|s: &mut Gui, _| s.cfg.touch_output = { let value = s.native_touch_output.text.trim(); (!value.is_empty()).then(|| value.to_owned()) })
+                .width(Some(250.0)).build(k).key("p4u-touch-output")),
+        item(k, s.t("实验性 Niri 反向键鼠共享", "Experimental Niri reverse input"), if s.modern_protocol() { switch(k, c.experimental_niri_pch, |s| s.cfg.experimental_niri_pch = !s.cfg.experimental_niri_pch) } else { muted(k, s.t("仅 20.6.x 已验证", "Verified on 20.6.x only")) }),
+        row_pad(muted(k, s.t("Niri 与 KDE 的触摸实现独立；现有竖屏编码黑边补偿始终保留。", "Niri and KDE touch modes are independent; portrait stream padding compensation remains active."))),
+    ]);
+    let keys = [("none", None, s.t("禁用", "Disabled")), ("esc", Some(1), "Esc"), ("backspace", Some(14), "Backspace"), ("enter", Some(28), "Enter"), ("tab", Some(15), "Tab"), ("back", Some(158), "Back")];
+    let key_id = keys.iter().find(|v| v.1 == c.back_button_key).map_or("custom", |v| v.0);
+    let mut options: Vec<(&'static str, String)> = keys.iter().map(|v| (v.0, v.2.to_owned())).collect();
+    if key_id == "custom" { options.push(("custom", format!("evdev {}", c.back_button_key.unwrap_or_default()))); }
+    let mut input = vec![
+        item(k, s.t("返回键映射", "Controller Back key"), select(s, k, layer, "p4u-back-key", options, key_id, |s, id| {
+            if id != "custom" { if let Ok(key) = pico_connect_linux::desktop::input::parse_back_button_key(id) { s.cfg.back_button_key = key; } }
+        })),
+        item(k, s.t("GUI 覆盖输入参数", "Override input tuning in GUI"), switch(k, c.desktop_input_tuning.is_some(), |s| {
+            s.cfg.desktop_input_tuning = if s.cfg.desktop_input_tuning.is_some() { None } else { Some(DesktopInputTuning::default()) };
+        })),
+    ];
+    if let Some(t) = &c.desktop_input_tuning {
+        input.extend([
+            item(k, s.t("摇杆滚动", "Stick scrolling"), switch(k, t.scroll_enabled, |s| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_enabled = !t.scroll_enabled; } })),
+            item(k, s.t("滚动速度", "Scroll speed"), slider(k, "p4u-scroll-speed", t.scroll_speed as f32, 0.1..=5.0, 0.1, format!("{:.1}×", t.scroll_speed), |s, v, _| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_speed = v as f64; } })),
+            item(k, s.t("长推加速上限", "Held-stick acceleration"), slider(k, "p4u-scroll-accel", t.scroll_acceleration as f32, 1.0..=10.0, 0.5, format!("{:.1}×", t.scroll_acceleration), |s, v, _| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_acceleration = v as f64; } })),
+            item(k, s.t("反转纵向滚动", "Invert vertical scrolling"), switch(k, t.invert_scroll_y, |s| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.invert_scroll_y = !t.invert_scroll_y; } })),
+            item(k, s.t("摇杆轴映射", "Stick axes"), seg(k, &[s.t("自动", "Auto"), s.t("正常", "Normal"), s.t("交换", "Swapped")], Some(match t.swap_axes { None => 0, Some(false) => 1, Some(true) => 2 }), |s, i| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.swap_axes = match i { 1 => Some(false), 2 => Some(true), _ => None }; } })),
+            item(k, s.t("长按右键阈值", "Long press for right click"), slider(k, "p4u-long-press", t.long_press_ms as f32, 100.0..=2000.0, 50.0, format!("{} ms", t.long_press_ms), |s, v, _| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.long_press_ms = v as u64; } })),
+        ]);
+    } else {
+        input.push(row_pad(muted(k, s.t("关闭时保留 PICO_JOYSTICK_* / PICO_LONG_PRESS_MS 环境配置。", "When off, PICO_JOYSTICK_* / PICO_LONG_PRESS_MS environment settings remain in effect."))));
+    }
+    let input = group(k, s.t("手柄与鼠标", "Controller & mouse"), Some(restart()), input);
+    let displays = display_manager(s, k);
 
     // ---- Touch pad ---------------------------------------------------------------------
     let pad = col()
@@ -190,14 +254,14 @@ pub fn view(s: &Gui, k: &Kit) -> El {
     page(
         k,
         s.t("桌面与键鼠", "Desktop & Input"),
-        None,
-        if s.modern_protocol() { vec![edge, displays, touch] } else { vec![displays, group(k, s.t("跨屏联动", "Reverse input"), None, vec![row_pad(muted(k, s.t("10.6.x 不包含新版 PCH 握手；头显到电脑的键鼠与触摸仍可用。", "10.6.x lacks modern PCH handshake; headset-to-PC input remains available.")))])] },
+        Some(Button::new(s.t("应用并重启服务", "Apply and restart")).variant(ButtonVariant::Submit).on_press(|s: &mut Gui| s.restart_service()).build(k)),
+        if s.modern_protocol() { vec![environment, displays, settings, input, edge, touch] } else { vec![environment, displays, settings, input] },
     )
 }
 
-/// Shared display management panel used by Desktop & Input and P4U.
-pub fn display_manager(s: &Gui, k: &Kit, include_input: bool) -> El {
-    let mut disp_rows = if include_input { vec![
+/// Unified physical and virtual display management.
+pub fn display_manager(s: &Gui, k: &Kit) -> El {
+    let mut disp_rows = vec![
         item(
             k,
             s.t(
@@ -217,8 +281,8 @@ pub fn display_manager(s: &Gui, k: &Kit, include_input: bool) -> El {
                 s.push_sync_layout_to_os();
             }),
         ),
-    ] } else { Vec::new() };
-    if include_input && s.modern_protocol() { disp_rows.insert(0, item(k, s.t("键鼠共享", "Keyboard & mouse sharing"), switch(k, s.cfg.pch_enabled, |s| { s.cfg.pch_enabled = !s.cfg.pch_enabled; s.push_pch_enabled(); }))); }
+    ];
+    if s.modern_protocol() { disp_rows.insert(0, item(k, s.t("键鼠共享", "Keyboard & mouse sharing"), switch(k, s.cfg.pch_enabled, |s| { s.cfg.pch_enabled = !s.cfg.pch_enabled; s.push_pch_enabled(); }))); }
     disp_rows.push(row().w_full().padding(16.0).justify_center().child(layout_preview(s, k)));
     for (i, d) in s.displays_edit.iter().enumerate() {
         let (w, h) = d
@@ -322,7 +386,7 @@ pub fn display_manager(s: &Gui, k: &Kit, include_input: bool) -> El {
                     .build(k),
             ),
     ));
-    if !include_input {
+    {
         let fps = s.cfg.desktop_fps.clamp(30, 120);
         disp_rows.push(row_pad(muted(k, format!("{} · {fps} Hz", s.t("快速创建虚拟显示器", "Quick-create virtual displays")))));
         disp_rows.push(row_pad(
@@ -333,7 +397,7 @@ pub fn display_manager(s: &Gui, k: &Kit, include_input: bool) -> El {
                 .child(Button::new("2160×2160").variant(ButtonVariant::Outline).on_press(move |s: &mut Gui| s.create_virtual_display_with_mode(2160, 2160, fps)).build(k)),
         ));
     }
-    group(k, if include_input { s.t("显示器", "Displays") } else { s.t("虚拟显示器管理", "Virtual display management") }, None, disp_rows)
+    group(k, s.t("显示器管理", "Display management"), None, disp_rows)
 }
 
 /// Scaled map of the desktop with the headset space to its right.

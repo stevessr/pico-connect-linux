@@ -38,7 +38,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     let restart = tag(k, s.t("重启服务后生效", "Applies on restart"));
     let live = tag(k, s.t("实时生效", "Live"));
     let modern = s.modern_protocol();
-    let protocol = super::p4u::protocol_selector(s, k, layer);
+
 
     // ---- Encoding -------------------------------------------------------------------
     let codecs = [
@@ -225,11 +225,19 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         VrFrameSource::SteamVrOnly,
         VrFrameSource::TestScene,
     ];
+    let mut vr_rows = vec![
+        item(k, s.t("无线 VR 初始总码率上限", "Wi-Fi VR initial total bitrate limit"),
+            slider(k, "p4u-wifi-cap", (c.p4u_tcp_max_bitrate_kbps / 1000) as f32, 20.0..=1200.0, 5.0,
+                format!("{} Mbps", c.p4u_tcp_max_bitrate_kbps / 1000),
+                |s, v, _| s.cfg.p4u_tcp_max_bitrate_kbps = v as u32 * 1000)),
+        row_pad(muted(k, s.t("推荐从 120 Mbps 起步；1200 Mbps 为实验性上限，实际吞吐受 Wi-Fi 与编码器限制。USB 不使用此上限。", "Start at 120 Mbps; 1200 Mbps is experimental and actual throughput depends on Wi-Fi and the encoder. USB is not capped by this setting."))),
+    ];
+    if modern && !c.uses_fixed_aadt(s.peer_name()) && (c.app_version_name.is_some() || s.peer_name().is_some()) { vr_rows.clear(); }
     let vr = group(
         k,
         "VR",
         Some(restart.clone()),
-        vec![
+        { let mut rows = vec![
             item_block(k, s.t("单眼分辨率", "Per-eye resolution"), None, presets),
             item(
                 k,
@@ -259,7 +267,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                     move |s, i| s.cfg.vr_frame_source = sources[i],
                 ),
             ),
-        ],
+        ]; rows.append(&mut vr_rows); rows },
     );
 
     // ---- Desktop ----------------------------------------------------------------------
@@ -586,6 +594,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
 
     let actions = row()
         .gap(10.0)
+        .child(Button::new(s.t("载入 P4U 推荐配置", "Load P4U baseline")).variant(ButtonVariant::Outline).on_press(apply_profile).build(k))
         .child(
             Button::new(s.t("应用并重启服务", "Apply and restart"))
                 .variant(ButtonVariant::Submit)
@@ -603,6 +612,32 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         k,
         s.t("串流", "Streaming"),
         Some(actions),
-        vec![protocol, vr, encoding, desktop, picture, audio, host],
+        vec![vr, encoding, desktop, picture, audio, host],
     )
 }
+
+fn apply_profile(s: &mut Gui) {
+    // Keep the user-selected protocol version; loading a tuning preset is independent.
+    s.cfg.codec = VideoCodecType::KH265;
+    s.cfg.bit_depth_10 = false;
+    s.cfg.encoder_backend = EncoderBackend::Auto;
+    s.cfg.package_type = PackageType::KDynamicExtension; // Automatically falls back on 10.6.6.
+    s.cfg.vr_width = pico_connect_linux::session::P4U_PER_EYE_RES;
+    s.cfg.vr_height = P4U_PER_EYE_RES;
+    s.cfg.vr_resolution_preset = "p4u".into();
+    s.cfg.vr_fps = 90;
+    s.cfg.vr_bitrate_kbps = pico_connect_linux::session::P4U_TCP_DEFAULT_MAX_BITRATE_KBPS;
+    s.cfg.p4u_tcp_max_bitrate_kbps = pico_connect_linux::session::P4U_TCP_DEFAULT_MAX_BITRATE_KBPS;
+    s.cfg.dpvr_mode = false;
+    s.cfg.asw_enabled = false;
+    s.cfg.frame_buffer = false;
+    s.cfg.stream_live_gaze = false;
+    s.cfg.enable_eye_tracking = false;
+    s.cfg.enable_face_tracking = false;
+    s.cfg.enable_hand_tracking = true;
+    s.cfg.desktop_fps = 90;
+    s.cfg.desktop_bitrate_kbps = 30_000;
+    s.clamp_bitrate();
+    s.sync_fields();
+}
+
