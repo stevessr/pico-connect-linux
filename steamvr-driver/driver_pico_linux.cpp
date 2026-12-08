@@ -1939,14 +1939,80 @@ private:
         NotImportable,
     };
 
+    void CollectCaptureProfileLocked(const pico_nv12::AxisKey* axis_pending,const bool* axis_generated,
+                                    bool use_fused,bool tuning,bool adapt_frame,unsigned variant_mask) {
+        for(unsigned eye=0;eye<2;++eye)if(axis_generated[eye])fused_axis_keys_[eye]=axis_pending[eye];
+        if(timestamp_pool_) {
+            uint64_t ticks[4]{};
+            const uint32_t count=use_fused?4u:2u;
+            if(pfn_get_query_results_(device_,timestamp_pool_,0,count,count*sizeof(uint64_t),ticks,sizeof(uint64_t),
+                    VK_QUERY_RESULT_64_BIT)==VK_SUCCESS) {
+                const double gpu_us=pico_nv12::TimestampMicros(ticks[0],ticks[1],timestamp_bits_,timestamp_period_ns_);
+                if(gpu_us>=0 && gpu_us<1e7) {
+                    ++gpu_samples_;
+                    gpu_us_sum_+=static_cast<uint64_t>(gpu_us+0.5);
+                    double fused_us=-1;
+                    if(use_fused) {
+                        fused_us=pico_nv12::TimestampMicros(ticks[2],ticks[3],timestamp_bits_,timestamp_period_ns_);
+                        if(fused_us>0 && fused_us<1e7){++fused_gpu_samples_;fused_gpu_us_sum_+=static_cast<uint64_t>(fused_us+.5);}
+                    }
+                    if(tuning) {
+                        if(tile_tuner_.Observe(fused_us)) {
+                            tile_cache_.Store({tile_record_key_,tile_tuner_.Median(0),tile_tuner_.BestAlternate(),tile_tuner_.Choice(),0});
+                            if(auto* log=vr::VRDriverLog()) {
+                                char msg[224];
+                                const unsigned winner=tile_tuner_.Choice();
+                                std::snprintf(msg,sizeof(msg),"[pico_linux] Variant autotune: mask=%x medians=[%.1f,%.1f,%.1f,%.1f]us selected=%u tile=%s warp=%d\n",
+                                    variant_mask,tile_tuner_.Median(0),tile_tuner_.Median(1),tile_tuner_.Median(2),tile_tuner_.Median(3),
+                                    winner,(fused_primary_wide_!=bool(winner&1u))?"64x8":"32x16",
+                                    int(fused_warp_active_!=bool(winner&2u)));
+                                log->Log(msg);
+                            }
+                        }
+                    } else if(adapt_frame) sampling_quality_.Observe(gpu_us,GetVsyncInterval().count()/1000.0);
+                }
+            }
+        }
+
+    }
+
+    struct DeferredCaptureProfile {
+        pico_nv12::AxisKey axis[2]{};
+        bool generated[2]{};
+        bool tuning=false,adapt=false;
+        unsigned mask=1;
+        std::chrono::steady_clock::time_point submitted{};
+    };
+
     bool RetireCaptureFenceLocked(uint64_t timeout) {
-        if(!fence_in_flight_)return true;
+        if(!fence_in_flight_)return !capture_device_lost_;
         if(!device_||!fence_||!pfn_wait_fences_)return false;
-        const VkResult result=pfn_wait_fences_(device_,1,&fence_,VK_TRUE,timeout);
+        VkResult result=VK_NOT_READY;
+        if(deferred_retire_outstanding_) {
+            if(timeout==0 && !capture_retire_worker_.Ready())return false;
+            capture_retire_worker_.Wait();
+            deferred_retire_outstanding_=false;
+            result=deferred_retire_result_;
+        }
+        if(result!=VK_SUCCESS && result!=VK_ERROR_DEVICE_LOST) {
+            result=pfn_wait_fences_(device_,1,&fence_,VK_TRUE,timeout);
+            if(result==VK_SUCCESS)deferred_retire_time_=std::chrono::steady_clock::now();
+        }
         if(result!=VK_SUCCESS && result!=VK_ERROR_DEVICE_LOST)return false;
         fence_in_flight_=false;
         const auto frame=capture_fence_frame_;capture_fence_frame_=0;
         MarkRead(frame);
+        if(deferred_profile_pending_) {
+            if(result==VK_SUCCESS) {
+                const auto& p=deferred_capture_profile_;
+                ++deferred_capture_samples_;
+                deferred_capture_us_sum_+=static_cast<uint64_t>(std::max<int64_t>(0,
+                    std::chrono::duration_cast<std::chrono::microseconds>(deferred_retire_time_-p.submitted).count()));
+                CollectCaptureProfileLocked(p.axis,p.generated,true,p.tuning,p.adapt,p.mask);
+            }
+            deferred_profile_pending_=false;
+        }
+        if(result==VK_ERROR_DEVICE_LOST)capture_device_lost_=true;
         return result==VK_SUCCESS;
     }
 
@@ -2370,6 +2436,7 @@ private:
         uint32_t stat_tl_used = 0;
         int64_t stat_tl_wait_us_sum = 0;
         int64_t stat_aadt_us_sum = 0;
+        uint32_t stat_aadt_samples=0;
         int64_t stat_nvenc_us_sum = 0;
 
         while (true) {
@@ -2399,6 +2466,14 @@ private:
             std::lock_guard<std::mutex> elk(enc_mu_);
             if (dp_out_.IsActive()) {
                 dp_out_.Shutdown();
+            }
+            // Deferred capture never waits for a busy fence on the frame path.
+            // It is safe to drop this job; no GPU command references it yet.
+            if(capture_device_lost_ || (deferred_profile_pending_ && !RetireCaptureFenceLocked(0))) {
+                CloseWaitFds(job.wait_fds);
+                MarkRead(job.frame);
+                ++capture_backpressure_drops_;
+                continue;
             }
 
             bool generation_ok = false;
@@ -2505,7 +2580,7 @@ private:
                 if (job.compositor_owned) ++stat_comp;
                 stat_layers_min=std::min(stat_layers_min,job.layer_count);
                 stat_layers_max=std::max(stat_layers_max,job.layer_count);
-                stat_aadt_us_sum += aadt_us;
+                if(aadt_us>0){stat_aadt_us_sum+=aadt_us;++stat_aadt_samples;}
                 stat_nvenc_us_sum += nvenc_us;
             }
             // An early error before submit retires immediately; an in-flight
@@ -2515,14 +2590,15 @@ private:
             const auto now_tp = std::chrono::steady_clock::now();
             if (now_tp - stat_window_start >= std::chrono::seconds(5)) {
                 if (stat_enc > 0 || stat_skip_age > 0 || stat_skip_tl > 0 || gpu_samples_ ||
-                    late_encode_drops_.load() || socket_skips_.load() || encode_failures_.load() || read_hold_timeouts_.load() || encode_backpressure_drops_.load() || early_timeline_timeouts_.load()) {
+                    late_encode_drops_.load() || socket_skips_.load() || encode_failures_.load() || read_hold_timeouts_.load() || encode_backpressure_drops_.load() || early_timeline_timeouts_.load() || deferred_capture_submits_ || capture_backpressure_drops_) {
                     if (auto* log = vr::VRDriverLog()) {
                         const int64_t avg_tl = stat_tl_used ? (stat_tl_wait_us_sum / stat_tl_used) : 0;
-                        const int64_t avg_aadt = stat_enc ? (stat_aadt_us_sum / stat_enc) : 0;
+                        const int64_t avg_aadt = stat_aadt_samples ? (stat_aadt_us_sum / stat_aadt_samples) : 0;
                         const int64_t avg_nvenc = stat_enc ? (stat_nvenc_us_sum / stat_enc) : 0;
-                        char msg[640];
+                        char msg[896];
                         const auto gpu_samples=gpu_samples_;
                         const auto gpu_avg=gpu_samples?gpu_us_sum_/gpu_samples:0;
+                        const auto deferred_avg=deferred_capture_samples_?deferred_capture_us_sum_/deferred_capture_samples_:0;
                         const auto fused_samples=fused_gpu_samples_;
                         const auto fused_avg=fused_samples?fused_gpu_us_sum_/fused_samples:0;
                         fused_gpu_samples_=fused_gpu_us_sum_=0;
@@ -2535,12 +2611,14 @@ private:
                         gpu_samples_=gpu_us_sum_=0;
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) fused_gpu=%lluus(n=%llu) read_timeout=%u backpressure_drop=%u early_tl=%u/%u socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d fp16=%d warp=%d tune=%u/%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
+                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) fused_gpu=%lluus(n=%llu) read_timeout=%u backpressure_drop=%u early_tl=%u/%u deferred=%u/%llu(avg=%lluus) capture_drop=%u socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d fp16=%d warp=%d tune=%u/%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
                             stat_enc, stat_skip_age, stat_skip_tl, stat_tl_used,
                             static_cast<long long>(avg_tl), static_cast<long long>(avg_aadt),
                             static_cast<long long>(avg_nvenc), static_cast<long long>(async_wait_us_),
                             static_cast<unsigned long long>(gpu_avg),static_cast<unsigned long long>(gpu_samples),
                             static_cast<unsigned long long>(fused_avg),static_cast<unsigned long long>(fused_samples),read_hold_timeouts_.exchange(0),encode_backpressure_drops_.exchange(0),early_timeline_dispatches_.exchange(0),early_timeline_timeouts_.exchange(0),
+                            deferred_capture_submits_,static_cast<unsigned long long>(deferred_capture_samples_),
+                            static_cast<unsigned long long>(deferred_avg),capture_backpressure_drops_,
                             static_cast<unsigned long long>(socket_samples?socket_sum/socket_samples:0),static_cast<unsigned long long>(socket_samples),
                             sent,late,skips,failures,fused_desc_writes_,sampling_quality_.Level(),fused_tile_w_,fused_tile_h_,axis_lut_builds_,axis_lut_hits_,fused_anisotropic_?1:0,fused_merge_taps_?1:0,fused_half_active_?1:0,fused_frame_warp_?1:0,tile_tuner_.Frames(),autotune_tiles_?tile_tuner_.Total():0u,stat_hist_hit, stat_enc, stat_comp,
                             stat_enc?stat_layers_min:0u,stat_layers_max,
@@ -2549,6 +2627,8 @@ private:
                             stream_gaze_hold_r_[0], stream_gaze_hold_r_[1],
                             stream_gaze_moves_.exchange(0, std::memory_order_relaxed));
                         log->Log(msg);
+                        deferred_capture_submits_=capture_backpressure_drops_=0;
+                        deferred_capture_us_sum_=deferred_capture_samples_=0;
                         fused_desc_writes_=0;
                         axis_lut_builds_=axis_lut_hits_=0;
                     }
@@ -2562,7 +2642,7 @@ private:
                 stat_layers_min=UINT32_MAX;stat_layers_max=0;
                 stat_tl_used = 0;
                 stat_tl_wait_us_sum = 0;
-                stat_aadt_us_sum = 0;
+                stat_aadt_us_sum = 0;stat_aadt_samples=0;
                 stat_nvenc_us_sum = 0;
             }
         }
@@ -3318,6 +3398,34 @@ private:
             }
         }
 
+        if(deferred_capture_ && early_encoded) {
+            deferred_capture_profile_={};
+            for(unsigned eye=0;eye<2;++eye){
+                deferred_capture_profile_.axis[eye]=axis_pending[eye];
+                deferred_capture_profile_.generated[eye]=axis_generated[eye];
+            }
+            deferred_capture_profile_.tuning=tuning;
+            deferred_capture_profile_.adapt=adapt_frame;
+            deferred_capture_profile_.mask=variant_mask;
+            deferred_capture_profile_.submitted=t_submit;
+            deferred_retire_result_=VK_NOT_READY;
+            const auto frame=job.frame;
+            const auto timeout=strict_read_hold_?UINT64_MAX:200'000'000ULL;
+            if(capture_retire_worker_.Submit([this,frame,timeout]{
+                deferred_retire_result_=pfn_wait_fences_(device_,1,&fence_,VK_TRUE,timeout);
+                deferred_retire_time_=std::chrono::steady_clock::now();
+                if(deferred_retire_result_==VK_SUCCESS || deferred_retire_result_==VK_ERROR_DEVICE_LOST)
+                    MarkRead(frame);
+            })) {
+                deferred_retire_outstanding_=true;
+                deferred_profile_pending_=true;
+                ++deferred_capture_submits_;
+                // Capture fence/profile now belongs to the completion path.
+                // The command buffer and descriptors are not reusable yet.
+                return true;
+            }
+        }
+
         if(!RetireCaptureFenceLocked(200'000'000ULL)) {
             // The worker may have no later jobs. Strict hold must not depend
             // on a future Present to retire a timed-out capture.
@@ -3355,38 +3463,7 @@ private:
                 }
             }
         }
-        for(unsigned eye=0;eye<2;++eye)if(axis_generated[eye])fused_axis_keys_[eye]=axis_pending[eye];
-        if(timestamp_pool_) {
-            uint64_t ticks[4]{};
-            const uint32_t count=use_fused?4u:2u;
-            if(pfn_get_query_results_(device_,timestamp_pool_,0,count,count*sizeof(uint64_t),ticks,sizeof(uint64_t),
-                    VK_QUERY_RESULT_64_BIT)==VK_SUCCESS) {
-                const double gpu_us=pico_nv12::TimestampMicros(ticks[0],ticks[1],timestamp_bits_,timestamp_period_ns_);
-                if(gpu_us>=0 && gpu_us<1e7) {
-                    ++gpu_samples_;
-                    gpu_us_sum_+=static_cast<uint64_t>(gpu_us+0.5);
-                    double fused_us=-1;
-                    if(use_fused) {
-                        fused_us=pico_nv12::TimestampMicros(ticks[2],ticks[3],timestamp_bits_,timestamp_period_ns_);
-                        if(fused_us>0 && fused_us<1e7){++fused_gpu_samples_;fused_gpu_us_sum_+=static_cast<uint64_t>(fused_us+.5);}
-                    }
-                    if(tuning) {
-                        if(tile_tuner_.Observe(fused_us)) {
-                            tile_cache_.Store({tile_record_key_,tile_tuner_.Median(0),tile_tuner_.BestAlternate(),tile_tuner_.Choice(),0});
-                            if(auto* log=vr::VRDriverLog()) {
-                                char msg[224];
-                                const unsigned winner=tile_tuner_.Choice();
-                                std::snprintf(msg,sizeof(msg),"[pico_linux] Variant autotune: mask=%x medians=[%.1f,%.1f,%.1f,%.1f]us selected=%u tile=%s warp=%d\n",
-                                    variant_mask,tile_tuner_.Median(0),tile_tuner_.Median(1),tile_tuner_.Median(2),tile_tuner_.Median(3),
-                                    winner,(fused_primary_wide_!=bool(winner&1u))?"64x8":"32x16",
-                                    int(fused_warp_active_!=bool(winner&2u)));
-                                log->Log(msg);
-                            }
-                        }
-                    } else if(adapt_frame) sampling_quality_.Observe(gpu_us,GetVsyncInterval().count()/1000.0);
-                }
-            }
-        }
+        CollectCaptureProfileLocked(axis_pending,axis_generated,use_fused,tuning,adapt_frame,variant_mask);
 
         if (use_nvenc) {
             if(out_aadt_us)*out_aadt_us=vk_aadt_us;
@@ -3756,6 +3833,9 @@ private:
         nonblocking_encode_=nonblock && std::strcmp(nonblock,"1")==0;
         const char* early=std::getenv("PICO_VR_EARLY_TIMELINE_DISPATCH");
         early_timeline_dispatch_=early && std::strcmp(early,"1")==0;
+        const char* defer=std::getenv("PICO_VR_DEFERRED_CAPTURE");
+        deferred_capture_=defer && std::strcmp(defer,"1")==0;
+        if(deferred_capture_)early_timeline_dispatch_=true;
         const char* tune=std::getenv("PICO_VR_AUTOTUNE");
         autotune_tiles_=(tune && std::strcmp(tune,"1")==0)||autotune_variants_;
         const char* cache=std::getenv("PICO_VR_PIPELINE_CACHE");
@@ -3776,11 +3856,17 @@ private:
     }
 
     void ShutdownLocked() {
+        // No worker may retain a VkFence/device after destruction.
+        if(deferred_retire_outstanding_)capture_retire_worker_.Wait();
+        if(deferred_profile_pending_)RetireCaptureFenceLocked(UINT64_MAX);
+        capture_retire_worker_.Stop();
         if (device_ && pfn_dev_wait_idle_) {
             pfn_dev_wait_idle_(device_);
         }
         fence_in_flight_ = false;
         capture_fence_frame_=0;
+        deferred_retire_outstanding_=deferred_profile_pending_=false;
+        capture_device_lost_=false;
         {std::lock_guard<std::mutex> lock(read_mu_);read_tracker_.Clear();}
         read_cv_.notify_all();
         dp_out_.Shutdown();
@@ -5154,6 +5240,14 @@ private:
     bool has_compute_queue_ = false;
     bool fence_in_flight_ = false;
     uint64_t capture_fence_frame_=0;
+    bool deferred_capture_=false,capture_device_lost_=false;
+    bool deferred_retire_outstanding_=false,deferred_profile_pending_=false;
+    pico_nv12::SingleFlightWorker capture_retire_worker_;
+    VkResult deferred_retire_result_=VK_NOT_READY;
+    std::chrono::steady_clock::time_point deferred_retire_time_{};
+    DeferredCaptureProfile deferred_capture_profile_;
+    uint64_t deferred_capture_us_sum_=0,deferred_capture_samples_=0;
+    uint32_t deferred_capture_submits_=0,capture_backpressure_drops_=0;
     VkQueryPool timestamp_pool_=VK_NULL_HANDLE;
     uint32_t timestamp_bits_=0;
     double timestamp_period_ns_=0;

@@ -246,4 +246,8 @@ g++ -O2 -std=c++20 -Wall -Wextra -Werror -pthread \
   "${SCRIPT_DIR}/tests/nonblocking_encode_test.cpp" -o "${OUT_DIR}/nonblocking_encode_test"
 "${OUT_DIR}/nonblocking_encode_test"
 
+g++ -O2 -std=c++20 -Wall -Wextra -Werror -pthread \
+  "${SCRIPT_DIR}/tests/deferred_capture_test.cpp" -o "${OUT_DIR}/deferred_capture_test"
+"${OUT_DIR}/deferred_capture_test"
+
 ls -lh "${OUT_DIR}/driver_pico_linux.so" "${OUT_DIR}/libpico_vulkan_layer.so"
