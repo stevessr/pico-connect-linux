@@ -21,7 +21,7 @@
 #include <unistd.h>
 #include <vector>
 #include <string>
-#include <span>
+#include <cstddef>
 
 namespace pico_nvenc {
 
@@ -256,7 +256,8 @@ public:
     }
 
     struct BitstreamView {
-        std::span<const uint8_t> bytes;
+        const uint8_t* data=nullptr;
+        size_t size=0;
         bool idr=false;
     };
 
@@ -290,8 +291,8 @@ public:
                       bool& idr_l,bool& idr_r,unsigned slot=0) {
         left.clear();right.clear();idr_l=idr_r=false;
         return WithStereoBitstreams(force_idr,slot,[&](BitstreamView l,BitstreamView r) {
-            left.assign(l.bytes.begin(),l.bytes.end());
-            right.assign(r.bytes.begin(),r.bytes.end());
+            left.assign(l.data,l.data+l.size);
+            right.assign(r.data,r.data+r.size);
             idr_l=l.idr;idr_r=r.idr;
         });
     }
@@ -544,7 +545,8 @@ private:
         if(nv_fns_.nvEncLockBitstream(s.encoder,&lock)!=NV_ENC_SUCCESS)return false;
         out.locked=true;
         if(!lock.bitstreamSizeInBytes || !lock.bitstreamBufferPtr)return false;
-        out.view.bytes={static_cast<const uint8_t*>(lock.bitstreamBufferPtr),lock.bitstreamSizeInBytes};
+        out.view.data=static_cast<const uint8_t*>(lock.bitstreamBufferPtr);
+        out.view.size=lock.bitstreamSizeInBytes;
         out.view.idr=lock.pictureType==NV_ENC_PIC_TYPE_IDR || lock.pictureType==NV_ENC_PIC_TYPE_I;
         return true;
     }
@@ -570,7 +572,7 @@ private:
         bool ok=LockEye(eye,submitted,locked);
         if(ok) {
             try {
-                out_nal.assign(locked.view.bytes.begin(),locked.view.bytes.end());
+                out_nal.assign(locked.view.data,locked.view.data+locked.view.size);
                 out_is_idr=locked.view.idr;
             } catch(...) { ok=false; }
         }

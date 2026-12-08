@@ -4319,10 +4319,10 @@ private:
                 const int64_t enc_finish_ms=NowEpochMs();
                 const auto send_begin=std::chrono::steady_clock::now();
                 enc_us=std::chrono::duration_cast<std::chrono::microseconds>(send_begin-t_enc_begin).count();
-                size_l=l.bytes.size();size_r=r.bytes.size();idr_l=l.idr;idr_r=r.idr;
+                size_l=l.size;size_r=r.size;idr_l=l.idr;idr_r=r.idr;
                 sent=SendEncodedStereoLocked(fidx,cur_enc_codec,eye_w,eye_h,idr_l,idr_r,
                     job.pose_rot,job.pose_pos,used_gaze_l,used_gaze_r,job.pose_ts_ns,
-                    cap_ns,enc_start_ms,enc_finish_ms,l.bytes,r.bytes);
+                    cap_ns,enc_start_ms,enc_finish_ms,{l.data,l.size},{r.data,r.size});
                 const auto send_us=std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now()-send_begin).count();
                 socket_us_sum_.fetch_add(static_cast<uint64_t>(send_us),std::memory_order_relaxed);
@@ -4332,13 +4332,16 @@ private:
             bool ok=false;
             if(const char* copy=std::getenv("PICO_VR_COPY_BITSTREAM");copy && std::strcmp(copy,"1")==0) {
                 ok=nvenc_.EncodeStereo(need_idr,nal_buf_l_,nal_buf_r_,idr_l,idr_r,encode_slot);
-                if(ok)send_pair({nal_buf_l_,idr_l},{nal_buf_r_,idr_r});
+                if(ok)send_pair({nal_buf_l_.data(),nal_buf_l_.size(),idr_l},
+                                {nal_buf_r_.data(),nal_buf_r_.size(),idr_r});
             } else {
                 ok=nvenc_.WithStereoBitstreams(need_idr,encode_slot,send_pair);
             }
+            if(!sent)enc_sock_reconnected_=true;
             if(!ok) {
-                enc_sock_reconnected_=true;
                 ++encode_failures_;
+                if(!enc_us)enc_us=std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now()-t_enc_begin).count();
             }
             if(out_nvenc_us) *out_nvenc_us=enc_us;
             if (timing_log_count_ < 5) {
