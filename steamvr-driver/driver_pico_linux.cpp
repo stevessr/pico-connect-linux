@@ -27,6 +27,7 @@
 #include "stereo_nv12_layout.h"
 #include "single_flight_worker.h"
 #include "encoded_socket_write.h"
+#include "gpu_timestamp.h"
 #include <array>
 
 #include <algorithm>
@@ -1408,6 +1409,7 @@ public:
             uint64_t dp_tl_vals[kMaxTlSems]{};
             uint32_t dp_tl_cnt = 0;
             std::lock_guard<std::mutex> elk(enc_mu_);
+            DrainAsyncNvencLocked();
             pico_dp::LinuxDpDirectOutput::DpEyeLayerInput dp_inputs[pico_dp::LinuxDpDirectOutput::kMaxDpLayers]{};
             uint32_t dp_input_cnt = 0;
             bool primary_comp_owned = false;
@@ -2471,6 +2473,12 @@ private:
                 }
             }
 
+            // The writer wait or lock acquisition can consume the entire age budget.
+            if(std::chrono::steady_clock::now()-job.enqueue_tp>age_limit) {
+                MarkRead(job.frame);
+                ++stat_skip_age;
+                continue;
+            }
             int64_t aadt_us = 0;
             int64_t nvenc_us = 0;
             if (ProcessEncodeJobLocked(job, &aadt_us, &nvenc_us)) {
@@ -2496,13 +2504,25 @@ private:
                         const int64_t avg_tl = stat_tl_used ? (stat_tl_wait_us_sum / stat_tl_used) : 0;
                         const int64_t avg_aadt = stat_enc ? (stat_aadt_us_sum / stat_enc) : 0;
                         const int64_t avg_nvenc = stat_enc ? (stat_nvenc_us_sum / stat_enc) : 0;
-                        char msg[384];
+                        char msg[640];
+                        const auto gpu_samples=gpu_samples_;
+                        const auto gpu_avg=gpu_samples?gpu_us_sum_/gpu_samples:0;
+                        const auto socket_samples=socket_samples_.exchange(0);
+                        const auto socket_sum=socket_us_sum_.exchange(0);
+                        const auto sent=sent_pairs_.exchange(0);
+                        const auto late=late_encode_drops_.exchange(0);
+                        const auto skips=socket_skips_.exchange(0);
+                        const auto failures=encode_failures_.exchange(0);
+                        gpu_samples_=gpu_us_sum_=0;
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
+                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
                             stat_enc, stat_skip_age, stat_skip_tl, stat_tl_used,
                             static_cast<long long>(avg_tl), static_cast<long long>(avg_aadt),
-                            static_cast<long long>(avg_nvenc), static_cast<long long>(async_wait_us_), stat_hist_hit, stat_enc, stat_comp,
+                            static_cast<long long>(avg_nvenc), static_cast<long long>(async_wait_us_),
+                            static_cast<unsigned long long>(gpu_avg),static_cast<unsigned long long>(gpu_samples),
+                            static_cast<unsigned long long>(socket_samples?socket_sum/socket_samples:0),static_cast<unsigned long long>(socket_samples),
+                            sent,late,skips,failures,stat_hist_hit, stat_enc, stat_comp,
                             stat_enc?stat_layers_min:0u,stat_layers_max,
                             StreamLiveGazeEnabled() ? "live" : "locked",
                             stream_gaze_hold_l_[0], stream_gaze_hold_l_[1],
@@ -2798,13 +2818,17 @@ private:
             pfn_update_desc_(device_, aadt_layer_cnt * 2u, writes, 0, nullptr);
         }
 
-        pfn_reset_fences_(device_, 1, &fence_);
-        pfn_reset_cmd_buf_(cmd_buf_, 0);
+        if(pfn_reset_fences_(device_,1,&fence_)!=VK_SUCCESS ||
+           pfn_reset_cmd_buf_(cmd_buf_,0)!=VK_SUCCESS)return false;
 
         VkCommandBufferBeginInfo bi{};
         bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        pfn_begin_cmd_buf_(cmd_buf_, &bi);
+        if(pfn_begin_cmd_buf_(cmd_buf_,&bi)!=VK_SUCCESS)return false;
+        if(timestamp_pool_) {
+            pfn_reset_query_pool_cmd_(cmd_buf_,timestamp_pool_,0,2);
+            pfn_write_timestamp_(cmd_buf_,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,timestamp_pool_,0);
+        }
 
         // Cross-process OPAQUE_FD acquire + transition for sampling or transfer
         VkImage unique_imgs[kMaxStreamLayers * 2u]{};
@@ -3124,7 +3148,8 @@ private:
         pfn_cmd_barrier_(cmd_buf_, work_stage,
                          VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, barrier_count, to_gen);
 
-        pfn_end_cmd_buf_(cmd_buf_);
+        if(timestamp_pool_)pfn_write_timestamp_(cmd_buf_,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,timestamp_pool_,1);
+        if(pfn_end_cmd_buf_(cmd_buf_)!=VK_SUCCESS)return false;
 
         VkSubmitInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -3144,6 +3169,17 @@ private:
         // Release any held PostPresent BEFORE NVENC encoding begins (ALVR PR #3425 afterRead).
         MarkRead(job.frame);
         auto t_fenced = std::chrono::steady_clock::now();
+        if(timestamp_pool_) {
+            uint64_t ticks[2]{};
+            if(pfn_get_query_results_(device_,timestamp_pool_,0,2,sizeof(ticks),ticks,sizeof(uint64_t),
+                    VK_QUERY_RESULT_64_BIT)==VK_SUCCESS) {
+                const double gpu_us=pico_nv12::TimestampMicros(ticks[0],ticks[1],timestamp_bits_,timestamp_period_ns_);
+                if(gpu_us>=0 && gpu_us<1e7) {
+                    ++gpu_samples_;
+                    gpu_us_sum_+=static_cast<uint64_t>(gpu_us+0.5);
+                }
+            }
+        }
 
         if (use_nvenc) {
             const int64_t cap_ns=NowNs();
@@ -3158,6 +3194,8 @@ private:
                 async_wait_us_=std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now()-wait_start).count();
                 if(out_nvenc_us) *out_nvenc_us=async_last_us_;
+                // If backpressure aged the rendered frame, do not feed it into the prediction chain.
+                if(IsEncodeJobStale(job)) { ++late_encode_drops_; return false; }
                 const std::array<float,2> gl{used_gaze_l[0],used_gaze_l[1]};
                 const std::array<float,2> gr{used_gaze_r[0],used_gaze_r[1]};
                 async_encode_result_=EncodeFrameResult::Failed;
@@ -3362,6 +3400,10 @@ private:
             }
         }
 
+        timestamp_bits_=qfs.empty()?0:qfs[queue_family_].timestampValidBits;
+        VkPhysicalDeviceProperties timing_props{};
+        pfn_get_phys_props_(phys_,&timing_props);
+        timestamp_period_ns_=timing_props.limits.timestampPeriod;
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -3494,6 +3536,16 @@ private:
             return false;
         }
 
+        // Optional profiling, no extra GPU submission or query WAIT flag.
+        const char* profile=std::getenv("PICO_VR_GPU_TIMING");
+        if(profile && std::strcmp(profile,"1")==0 && timestamp_bits_ &&
+           pfn_create_query_pool_ && pfn_destroy_query_pool_ && pfn_reset_query_pool_cmd_ &&
+           pfn_write_timestamp_ && pfn_get_query_results_) {
+            VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qi.queryType=VK_QUERY_TYPE_TIMESTAMP;qi.queryCount=2;
+            if(pfn_create_query_pool_(device_,&qi,nullptr,&timestamp_pool_)!=VK_SUCCESS)
+                timestamp_pool_=VK_NULL_HANDLE;
+        }
         dp_out_.SetForeignQueueSupported(has_qf_foreign);
         dp_out_.BindVulkan(instance_, phys_, device_, queue_, queue_family_, mem_props_,
                            pfn_get_inst_, pfn_get_dev_proc_);
@@ -3517,6 +3569,8 @@ private:
         DestroyStreamAadtLocked();
         DestroyStagingLocked();
         if (device_) {
+            if(timestamp_pool_ && pfn_destroy_query_pool_)pfn_destroy_query_pool_(device_,timestamp_pool_,nullptr);
+            timestamp_pool_=VK_NULL_HANDLE;
             if (fence_ && pfn_destroy_fence_) pfn_destroy_fence_(device_, fence_, nullptr);
             if (cmd_pool_ && pfn_destroy_cmd_pool_) pfn_destroy_cmd_pool_(device_, cmd_pool_, nullptr);
             if (pfn_destroy_device_) pfn_destroy_device_(device_, nullptr);
@@ -4190,14 +4244,21 @@ private:
         staging_size_ = 0;
     }
 
+    bool IsEncodeJobStale(const EncodeJob& job) const {
+        const auto budget=std::chrono::duration<double,std::nano>(GetVsyncInterval().count()*kJobAgeLimitFrames);
+        return std::chrono::steady_clock::now()-job.enqueue_tp>budget;
+    }
+
     enum class EncodeFrameResult { Skipped, Encoded, Failed };
 
     EncodeFrameResult RunEncodedFrame(const EncodeJob& job,uint32_t eye_w,uint32_t eye_h,
                          uint32_t cur_enc_codec,uint32_t cur_idr_seq,
                          const float used_gaze_l[2],const float used_gaze_r[2],
                          int64_t cap_ns,int64_t vk_aadt_us,unsigned encode_slot,int64_t* out_nvenc_us) {
+            // Recheck at consumer entry. Dropping an unencoded frame preserves reference state.
+            if(IsEncodeJobStale(job)) { ++late_encode_drops_; return EncodeFrameResult::Skipped; }
             // Connection unavailability is not an encoder failure.
-            if (!EnsureEncodedSockLocked()) return EncodeFrameResult::Skipped;
+            if (!EnsureEncodedSockLocked()) { ++socket_skips_; return EncodeFrameResult::Skipped; }
             const int64_t enc_start_ms = NowEpochMs();
             auto t_enc_begin = std::chrono::steady_clock::now();
             bool need_idr = (cur_idr_seq != last_idr_seq_) || (enc_frame_index_ == 0) || enc_sock_reconnected_;
@@ -4217,13 +4278,19 @@ private:
             const int64_t enc_us =
                 std::chrono::duration_cast<std::chrono::microseconds>(t_enc_end - t_enc_begin).count();
             if (out_nvenc_us) *out_nvenc_us = enc_us;
-
+            const auto send_begin=std::chrono::steady_clock::now();
             bool sent=false;
             if (ok) {
                 sent=SendEncodedStereoLocked(fidx,cur_enc_codec,eye_w,eye_h,idr_l,idr_r,
                     job.pose_rot,job.pose_pos,used_gaze_l,used_gaze_r,job.pose_ts_ns,
                     cap_ns,enc_start_ms,enc_finish_ms,nal_buf_l_,nal_buf_r_);
             }
+            if(ok) {
+                const auto send_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-send_begin).count();
+                socket_us_sum_.fetch_add(static_cast<uint64_t>(send_us),std::memory_order_relaxed);
+                ++socket_samples_;
+                if(sent) ++sent_pairs_; else ++socket_skips_;
+            } else ++encode_failures_;
             if (timing_log_count_ < 5) {
                 ++timing_log_count_;
                 if (auto* log = vr::VRDriverLog()) {
@@ -4429,7 +4496,7 @@ private:
         if (now - last_enc_sock_try_ < std::chrono::milliseconds(200)) return false;
         last_enc_sock_try_ = now;
 
-        int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         if (fd < 0) return false;
         sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
@@ -4445,8 +4512,6 @@ private:
         }
         int sndbuf = 4 * 1024 * 1024;
         ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
-        timeval tv{0, 100000}; // 100ms send timeout so vrcompositor never deadlocks
-        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         enc_sock_fd_ = fd;
         enc_sock_reconnected_ = true;
         return true;
@@ -4538,6 +4603,11 @@ private:
         LoadDev(pfn_reset_fences_, "vkResetFences");
         LoadDev(pfn_wait_fences_, "vkWaitForFences");
         LoadDev(pfn_queue_submit_, "vkQueueSubmit");
+        LoadDev(pfn_create_query_pool_,"vkCreateQueryPool");
+        LoadDev(pfn_destroy_query_pool_,"vkDestroyQueryPool");
+        LoadDev(pfn_reset_query_pool_cmd_,"vkCmdResetQueryPool");
+        LoadDev(pfn_write_timestamp_,"vkCmdWriteTimestamp");
+        LoadDev(pfn_get_query_results_,"vkGetQueryPoolResults");
         LoadDev(pfn_create_img_view_, "vkCreateImageView");
         LoadDev(pfn_destroy_img_view_, "vkDestroyImageView");
         LoadDev(pfn_create_sampler_, "vkCreateSampler");
@@ -4584,6 +4654,12 @@ private:
     bool has_graphics_queue_ = false;
     bool has_compute_queue_ = false;
     bool fence_in_flight_ = false;
+    VkQueryPool timestamp_pool_=VK_NULL_HANDLE;
+    uint32_t timestamp_bits_=0;
+    double timestamp_period_ns_=0;
+    uint64_t gpu_us_sum_=0,gpu_samples_=0;
+    std::atomic<uint64_t> socket_us_sum_{0},socket_samples_{0};
+    std::atomic<uint32_t> sent_pairs_{0},late_encode_drops_{0},socket_skips_{0},encode_failures_{0};
     bool logged_first_present_ = false;
     uint32_t timing_log_count_ = 0;
     uint32_t submit_pose_log_count_ = 0;
@@ -4808,6 +4884,11 @@ private:
     PFN_vkResetFences pfn_reset_fences_ = nullptr;
     PFN_vkWaitForFences pfn_wait_fences_ = nullptr;
     PFN_vkQueueSubmit pfn_queue_submit_ = nullptr;
+    PFN_vkCreateQueryPool pfn_create_query_pool_=nullptr;
+    PFN_vkDestroyQueryPool pfn_destroy_query_pool_=nullptr;
+    PFN_vkCmdResetQueryPool pfn_reset_query_pool_cmd_=nullptr;
+    PFN_vkCmdWriteTimestamp pfn_write_timestamp_=nullptr;
+    PFN_vkGetQueryPoolResults pfn_get_query_results_=nullptr;
     PFN_vkCreateImageView pfn_create_img_view_ = nullptr;
     PFN_vkDestroyImageView pfn_destroy_img_view_ = nullptr;
     PFN_vkCreateSampler pfn_create_sampler_ = nullptr;
