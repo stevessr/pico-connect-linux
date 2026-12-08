@@ -37,7 +37,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config protobuf-compiler libprotobuf-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libvulkan-dev libpipewire-0.3-dev glslang-tools spirv-tools
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config protobuf-compiler libprotobuf-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libvulkan-dev libpipewire-0.3-dev glslang-tools spirv-tools mesa-vulkan-drivers
       - name: Update stable Rust
         run: rustup update stable
       - name: Run desktop and TCP regression tests
@@ -64,6 +64,14 @@ jobs:
           mkdir -p "$OPENVR_INCLUDE"
           curl --retry 5 --retry-all-errors -fsSL "https://raw.githubusercontent.com/ValveSoftware/openvr/${OPENVR_VERSION}/headers/openvr_driver.h" -o "$OPENVR_INCLUDE/openvr_driver.h"
           bash steamvr-driver/build.sh
+      - name: Execute fused NV12 shaders on software Vulkan
+        run: |
+          set -euo pipefail
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          bash steamvr-driver/bench-nv12.sh 66 34 4 0
+          steamvr-driver/build/nv12_gpu_bench 66 34 4 1
+          steamvr-driver/build/nv12_gpu_bench 66 34 4 2
       - name: Validate current OpenVR SDK compatibility
         env:
           VULKAN_INCLUDE: /usr/include
