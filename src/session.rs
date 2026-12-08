@@ -1290,7 +1290,7 @@ impl PeerSession {
                 } => {
                     match pinp {
                         Ok(mut ev) => {
-                            if self.app_connected && self.pch_requested_by_pc {
+                            if self.app_connected && self.pch_requested_by_pc && !self.pch_keyboard_releasing {
                                 // PICO Connect 10.6.6 `UInputDevice::ProcessEvent` reads `relative.x`
                                 // for `REL_WHEEL` (keycode 101), whereas v20.6.7+ uses `relative.y`.
                                 if self.is_legacy_10_6_6()
@@ -1675,6 +1675,7 @@ impl PeerSession {
     /// (e.g. before a KDE Wayland portal dialog pops up so the user can interact with it).
     async fn force_release_pch_to_pc(&mut self) {
         let was_active = self.pch_requested_by_pc;
+        self.pch_keyboard_releasing |= was_active && self.tracking_cmd_tx.is_some();
         self.pch_requested_by_pc = false;
         self.pch_activated_at = None;
         self.pch_left_pc_window = false;
@@ -1752,6 +1753,7 @@ impl PeerSession {
     }
 
     async fn return_pch_cursor_to_pc(&mut self, display_id: &str, norm_x: f32, norm_y: f32) {
+        self.pch_keyboard_releasing |= self.pch_requested_by_pc && self.tracking_cmd_tx.is_some();
         self.pch_requested_by_pc = false;
         self.pch_activated_at = None;
         self.pch_left_pc_window = false;
@@ -1980,6 +1982,8 @@ impl PeerSession {
                     return Ok(());
                 }
                 if active {
+                    self.pch_keyboard_pending.clear();
+                    self.pch_keyboard_releasing = false;
                     self.input.release_buttons();
                     self.input.release_headset_keys();
                 }
@@ -2022,6 +2026,8 @@ impl PeerSession {
                     return Ok(());
                 }
                 if active {
+                    self.pch_keyboard_pending.clear();
+                    self.pch_keyboard_releasing = false;
                     self.input.release_buttons();
                     self.input.release_headset_keys();
                 }
@@ -3969,6 +3975,7 @@ impl PeerSession {
                         }
                     } else {
                         // HMD exited reverse control (e.g. cursor moved back onto a PC desktop window!)
+                        self.pch_keyboard_releasing |= self.pch_requested_by_pc && self.tracking_cmd_tx.is_some();
                         self.pch_requested_by_pc = false;
                         self.pch_activated_at = None;
                         self.pch_left_pc_window = false;
