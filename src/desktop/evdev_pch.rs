@@ -356,6 +356,8 @@ pub async fn run_evdev_pch_loop(
                 if captured {
                     ungrab_all(&mut devices, &mut captured, &mut pending_grab, &mut pressed_keys, &mut pressed_buttons);
                     info!("{}", crate::i18n::tr("HMD returned cursor focus -> released evdev PCH grab", "头显交还光标焦点 -> 已释放 evdev PCH 捕获"));
+                    // Acknowledge the completed release before replaying headset IME input.
+                    let _ = cmd_tx.send(TrackingControlCmd::SetPchActive { active: false, show_cursor: false });
                 }
             }
             Some(()) = release_rx.recv() => {
