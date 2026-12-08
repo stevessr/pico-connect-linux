@@ -253,6 +253,10 @@ pub struct RuntimeState {
     pub logs: VecDeque<String>,
     pub motion_tracker_connections: std::collections::BTreeMap<u64, bool>,
     pub motion_tracker_request: Option<crate::proto::ps_rpc::RequestMotionTrackerCompleteEvent>,
+    /// Peer-reported aggregate inventory; no positional association with numeric IDs.
+    pub motion_tracker_inventory: Option<crate::proto::ps_rpc::MotionConnectState>,
+    /// Last reported power-key event per tracker; diagnostics only, no power action.
+    pub motion_tracker_power_keys: std::collections::BTreeMap<u64, (std::time::Instant, bool)>,
     pub motion_tracker_locations: std::collections::BTreeMap<u32, (std::time::Instant, crate::proto::ps_rpc::MotionTrackerSpaceLocation)>,
     pub host_stream_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::UpdateStreamingStatisticsEvent)>,
     pub stream_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::UpdateStreamingStatisticsEvent)>,
@@ -278,6 +282,8 @@ impl Default for RuntimeState {
             logs: VecDeque::new(),
             motion_tracker_connections: Default::default(),
             motion_tracker_request: None,
+            motion_tracker_inventory: None,
+            motion_tracker_power_keys: Default::default(),
             motion_tracker_locations: Default::default(),
             host_stream_telemetry: None,
             stream_telemetry: None,
@@ -293,17 +299,41 @@ impl RuntimeState {
         self.peer_performance_panel = None;
         self.motion_tracker_connections.clear();
         self.motion_tracker_request = None;
+        self.motion_tracker_inventory = None;
+        self.motion_tracker_power_keys.clear();
         self.motion_tracker_locations.clear();
         self.host_stream_telemetry = None;
         self.stream_telemetry = None;
         self.desktop_telemetry = None;
         self.link_telemetry = None;
     }
+    pub fn record_tracker_inventory(&mut self, event: crate::proto::ps_rpc::MotionConnectState) {
+        // Preserve the reported count and serial list independently; the descriptor
+        // does not define a mapping between this list and numeric tracking IDs.
+        if !(0..=64).contains(&event.tracker_sum) || event.tracker_sn.len() > 64
+            || event.tracker_sn.iter().any(|sn| sn.len() > 256 || sn.chars().any(char::is_control))
+        {
+            return;
+        }
+        self.motion_tracker_inventory = Some(event);
+    }
+
+    pub fn record_tracker_power_key(&mut self, id: u64, long_click: bool) {
+        if self.motion_tracker_connections.get(&id) == Some(&false) { return; }
+        let now = std::time::Instant::now();
+        self.motion_tracker_power_keys.retain(|_, (at, _)| now.saturating_duration_since(*at).as_secs() < 10);
+        if self.motion_tracker_power_keys.len() >= 64 && !self.motion_tracker_power_keys.contains_key(&id) { return; }
+        self.motion_tracker_power_keys.insert(id, (now, long_click));
+    }
+
     pub fn record_tracker_connection(&mut self, id: u64, state: i32) {
         if !(0..=1).contains(&state) { return; }
         if self.motion_tracker_connections.len() >= 64 && !self.motion_tracker_connections.contains_key(&id) { return; }
         self.motion_tracker_connections.insert(id, state == 1);
-        if state == 0 && let Ok(id32) = u32::try_from(id) { self.motion_tracker_locations.remove(&id32); }
+        if state == 0 {
+            self.motion_tracker_power_keys.remove(&id);
+            if let Ok(id32) = u32::try_from(id) { self.motion_tracker_locations.remove(&id32); }
+        }
     }
     pub fn record_tracker_locations(&mut self, event: &crate::proto::ps_rpc::LocateMotionTrackerData) {
         let now = std::time::Instant::now();
@@ -1117,4 +1147,30 @@ fn tracker_status_and_telemetry_are_session_local() {
     assert!(state.motion_tracker_connections.is_empty());
     assert!(state.desktop_telemetry.is_none());
     assert!(state.stream_telemetry.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn tracker_inventory_and_power_keys_are_session_scoped() {
+    use crate::proto::ps_rpc::MotionConnectState;
+    let mut state = RuntimeState::default();
+    state.record_tracker_inventory(MotionConnectState {
+        tracker_sum: 2, tracker_sn: vec!["A".into(), "B".into()],
+    });
+    assert_eq!(state.motion_tracker_inventory.as_ref().unwrap().tracker_sum, 2);
+    assert!(state.motion_tracker_connections.is_empty());
+    state.record_tracker_inventory(MotionConnectState {
+        tracker_sum: -1, tracker_sn: vec![],
+    });
+    assert_eq!(state.motion_tracker_inventory.as_ref().unwrap().tracker_sum, 2);
+    state.record_tracker_power_key(u64::MAX, true);
+    assert!(state.motion_tracker_power_keys[&u64::MAX].1);
+    state.record_tracker_connection(u64::MAX, 0);
+    assert!(state.motion_tracker_power_keys.is_empty());
+    state.record_tracker_power_key(u64::MAX, false);
+    assert!(state.motion_tracker_power_keys.is_empty());
+    state.record_tracker_power_key(2, false);
+    state.clear_telemetry();
+    assert!(state.motion_tracker_inventory.is_none());
+    assert!(state.motion_tracker_power_keys.is_empty());
 }

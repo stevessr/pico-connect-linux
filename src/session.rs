@@ -4377,6 +4377,18 @@ impl PeerSession {
                     self.record_telemetry(|st| st.link_telemetry = Some((Instant::now(), ev)));
                 }
             }
+            // Descriptor-backed optional messages: consume if received, but do
+            // not initiate a request on an unverified headset channel.
+            event_types::MOTION_TRACKER_INVENTORY => {
+                if let Ok(ev) = crate::proto::ps_rpc::MotionConnectState::decode(em.contents.as_slice()) {
+                    self.record_telemetry(|st| st.record_tracker_inventory(ev));
+                }
+            }
+            event_types::MOTION_TRACKER_POWER_KEY => {
+                if let Ok(ev) = crate::proto::ps_rpc::MotionTrackerPowerKeyEvent::decode(em.contents.as_slice()) {
+                    self.record_telemetry(|st| st.record_tracker_power_key(ev.tracker_id, ev.is_long_click));
+                }
+            }
             event_types::REQUEST_MOTION_TRACKER_COMPLETE => {
                 if let Ok(ev) = crate::proto::ps_rpc::RequestMotionTrackerCompleteEvent::decode(em.contents.as_slice()) {
                     // SDK completion is distinct from connected state. Never infer that every granted ID is online.
@@ -4481,6 +4493,18 @@ impl PeerSession {
         let raw_etype = String::from_utf8_lossy(&em.event_type);
         let etype = raw_etype.rsplit('.').next().unwrap_or(raw_etype.as_ref());
         match etype {
+            // Descriptor-backed optional messages: consume if received, but do
+            // not initiate a request on an unverified headset channel.
+            event_types::MOTION_TRACKER_INVENTORY => {
+                if let Ok(ev) = crate::proto::ps_rpc::MotionConnectState::decode(em.contents.as_slice()) {
+                    self.record_telemetry(|st| st.record_tracker_inventory(ev));
+                }
+            }
+            event_types::MOTION_TRACKER_POWER_KEY => {
+                if let Ok(ev) = crate::proto::ps_rpc::MotionTrackerPowerKeyEvent::decode(em.contents.as_slice()) {
+                    self.record_telemetry(|st| st.record_tracker_power_key(ev.tracker_id, ev.is_long_click));
+                }
+            }
             event_types::REQUEST_MOTION_TRACKER_COMPLETE => {
                 if let Ok(ev) = crate::proto::ps_rpc::RequestMotionTrackerCompleteEvent::decode(em.contents.as_slice()) {
                     // SDK completion is distinct from connected state. Never infer that every granted ID is online.

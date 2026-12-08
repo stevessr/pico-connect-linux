@@ -496,6 +496,21 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         if let Some(req) = &s.st.motion_tracker_request {
             body_card = body_card.child(mono(k, format!("{}: count={} · ids={:?} · result={}", s.t("追踪器设备申请结果（原始值）", "Tracker device request result (raw)"), req.tracker_count, req.tracker_ids, req.result)));
         }
+        if let Some(inventory) = &s.st.motion_tracker_inventory {
+            body_card = body_card.child(mono(k, format!("{}: {} · {}",
+                s.t("设备清单（头显报告）", "Tracker inventory (peer-reported)"),
+                inventory.tracker_sum, inventory.tracker_sn.join(", "))));
+        }
+        for (id, connected) in &s.st.motion_tracker_connections {
+            body_card = body_card.child(mono(k, format!("Tracker {id} · {}",
+                if *connected { s.t("已连接", "Connected") } else { s.t("已断开", "Disconnected") })));
+        }
+        for (id, (at, long_click)) in &s.st.motion_tracker_power_keys {
+            if at.elapsed().as_secs() >= 10 { continue; }
+            body_card = body_card.child(mono(k, format!("Tracker {id} · {}",
+                if *long_click { s.t("电源键长按", "Power key: long press") }
+                else { s.t("电源键短按", "Power key: short press") })));
+        }
         if !vr.body_tracking.connected_tracker_sns.is_empty() {
             body_card = body_card.child(mono(k, format!("{}: {}", s.t("追踪器序列号", "Tracker serials"), vr.body_tracking.connected_tracker_sns.join(", "))));
         }
@@ -518,7 +533,14 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         body_card = body_card.child(mono(k,s.t("实验性实体追踪器映射：仅在 VR 与体感追踪开启时生效；坐标系待实机确认。","Experimental physical tracker mapping: active only during VR and body tracking; coordinate convention requires hardware validation.")));
         for (slot,label) in labels.iter().enumerate() {
             let mut choices = vec![("body".to_owned(), s.t("身体骨骼（默认）","Body skeleton (default)").to_owned())];
-            for id in &ids { choices.push((id.to_string(), format!("Tracker {id}"))); }
+            for id in &ids {
+                let status = match s.st.motion_tracker_connections.get(&u64::from(*id)) {
+                    Some(true) => s.t("已连接", "Connected"),
+                    Some(false) => s.t("已断开", "Disconnected"),
+                    None => s.t("连接状态未知", "Connection unknown"),
+                };
+                choices.push((id.to_string(), format!("Tracker {id} · {status}")));
+            }
             let current = vr.motion_trackers.roles[slot].map(|id| id.to_string()).unwrap_or_else(|| "body".to_owned());
             body_card = body_card.child(item(k,label,select_owned(s,k,layer,keys[slot],choices,&current,move |s,id| s.assign_motion_tracker(slot,id.parse::<u32>().ok()))));
         }
