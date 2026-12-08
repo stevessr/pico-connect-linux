@@ -12,9 +12,10 @@ use crate::state::Gui;
 use crate::ui::{group, item, item_block, page, seg, select, slider, switch, tag};
 
 /// Per-eye render presets: (preset id, name, width, height).
-pub const VR_PRESETS: [(&str, &str, u32, u32); 9] = [
+pub const VR_PRESETS: [(&str, &str, u32, u32); 10] = [
     ("smooth", "Smooth", 1728, 1728),
     ("sd", "SD", 1920, 1920),
+    ("p4u", "P4U", 2160, 2160),
     ("hd", "HD", 2208, 2208),
     ("ultra", "Ultra", 2592, 2592),
     ("uhd", "UHD", 3120, 3120),
@@ -24,7 +25,7 @@ pub const VR_PRESETS: [(&str, &str, u32, u32); 9] = [
     ("legendplus", "DP Max", 5600, 5176),
 ];
 const REFRESH: [u32; 3] = [72, 90, 120];
-const BITRATE_PICKS: [u32; 7] = [100, 150, 300, 500, 600, 800, 1000];
+const BITRATE_PICKS: [u32; 8] = [100, 150, 300, 500, 600, 800, 1000, 1200];
 const COLOR_MODES: [(&str, &str, &str); 4] = [
     ("default", "默认", "Default"),
     ("vivid", "鲜艳", "Vivid"),
@@ -190,7 +191,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                 el().w_full()
                     .equal_columns(5)
                     .gap(8.0)
-                    .children((0..9).map(tile)),
+                    .children((0..VR_PRESETS.len()).map(tile)),
             )
             .child(row().pt(4.0).child(custom))
     };
@@ -214,6 +215,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             format!("{mbps} Mbps"),
             |s, v, _| s.cfg.vr_bitrate_kbps = v as u32 * 1000,
         ))
+        .child(text(s.t("1200 Mbps 为实验性配置上限，非 Wi-Fi 实际吞吐保证。", "1200 Mbps is an experimental setting, not guaranteed Wi-Fi throughput.")).font(k.ty.small).color(k.c.text_muted))
         .child(seg(
             k,
             &pick_labels,

@@ -363,6 +363,19 @@ pub fn select(
     current: &str,
     f: impl Fn(&mut Gui, &str) + Clone + 'static,
 ) -> El {
+    select_owned(s, k, layer, key, opts.into_iter().map(|(id, label)| (id.to_owned(), label)).collect(), current, f)
+}
+
+/// Select with runtime-discovered stable identifiers (e.g. monitor connector names).
+pub fn select_owned(
+    s: &Gui,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    key: &'static str,
+    opts: Vec<(String, String)>,
+    current: &str,
+    f: impl Fn(&mut Gui, &str) + Clone + 'static,
+) -> El {
     let options: Vec<SelectOption> = opts
         .into_iter()
         .map(|(id, l)| SelectOption::new(id, l))

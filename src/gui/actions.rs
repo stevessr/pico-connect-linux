@@ -448,7 +448,14 @@ impl Gui {
     }
 
     pub fn create_virtual_display(&mut self) {
-        let Some(h) = &self.core.handle else { return };
+        self.create_virtual_display_with_mode(1920, 1080, 60);
+    }
+
+    pub fn create_virtual_display_with_mode(&mut self, width: u32, height: u32, fps: u32) {
+        let Some(h) = &self.core.handle else {
+            self.toast(self.t("请先启动服务", "Start the service first").to_owned(), false);
+            return;
+        };
         let mgr = h.vdisp_mgr.clone();
         let status = Arc::clone(&self.core.status);
         let cmd_tx = h.tracking_cmd_tx.clone();
@@ -460,7 +467,7 @@ impl Gui {
                 }
                 let _ = cmd_tx.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None });
             }
-            let res = mgr.create_virtual_display(1920, 1080, 60).await;
+            let res = mgr.create_virtual_display(width, height, fps).await;
             if let Ok(mut g) = status.write() {
                 g.portal_dialog_active = false;
                 match res {

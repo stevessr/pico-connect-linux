@@ -371,14 +371,10 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
-    /// Official PICO Connect v20.6.7 maximum VR bitrate per codec (`E(codec)` in `index.js`):
-    /// - AVC (H.264): 1000 Mbps (`1_000_000` kbps)
-    /// - HEVC (H.265) / AV1: 600 Mbps (`600_000` kbps)
+    /// User-configurable experimental ceiling, not a guarantee of codec or link throughput.
+    /// Official PICO Connect defaults are lower (AVC 1000 Mbps, HEVC/AV1 600 Mbps).
     pub fn max_vr_bitrate_kbps(&self) -> u32 {
-        match self.codec {
-            VideoCodecType::KH264 => 1_000_000,
-            _ => 600_000,
-        }
+        MAX_VR_BITRATE_KBPS
     }
 
     pub fn effective_bit_depth(&self) -> u32 {
@@ -5376,7 +5372,7 @@ impl PeerSession {
         let mut clamped_vr_bitrate = self.cfg.vr_bitrate_kbps.min(self.cfg.max_vr_bitrate_kbps());
         if self.hmd_uses_fixed_aadt_only() && !self.sender.is_usb() {
             // Cap the initial total bitrate on legacy Fixed-AADT Wi-Fi sessions.
-            clamped_vr_bitrate = clamped_vr_bitrate.min(self.cfg.p4u_tcp_max_bitrate_kbps.clamp(20_000, 600_000));
+            clamped_vr_bitrate = clamped_vr_bitrate.min(self.cfg.p4u_tcp_max_bitrate_kbps.clamp(20_000, MAX_VR_BITRATE_KBPS));
         }
         let per_eye_bitrate = (clamped_vr_bitrate / 2).max(5_000);
         let encode_fps = if self.cfg.asw_enabled {
@@ -5968,6 +5964,8 @@ mod headset_version_tests {
 /// PICO 4 Ultra per-eye physical panel resolution (its 4320x2160 display split across two eyes).
 pub const P4U_PER_EYE_RES: u32 = 2160;
 pub const P4U_TCP_DEFAULT_MAX_BITRATE_KBPS: u32 = 120_000;
+/// Experimental configurable total VR bitrate ceiling (both eyes).
+pub const MAX_VR_BITRATE_KBPS: u32 = 1_200_000;
 
 /// Compute ET-AADT + Fixed-AADT encoded dimension for modern 20.6.7+ headsets.
 pub(crate) fn calc_et_aadt_dim(render_dim: u32, large_size: bool) -> u32 {
@@ -6289,4 +6287,15 @@ mod refresh_cap_tests {
             0
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn experimental_vr_bitrate_ceiling_is_1200_mbps() {
+    let mut cfg = ServerConfig::default();
+    for codec in [VideoCodecType::KH264, VideoCodecType::KH265, VideoCodecType::KAv1] {
+        cfg.codec = codec;
+        assert_eq!(cfg.max_vr_bitrate_kbps(), 1_200_000);
+    }
+    assert_eq!(cfg.p4u_tcp_max_bitrate_kbps, 120_000);
 }

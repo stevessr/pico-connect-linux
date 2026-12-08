@@ -721,6 +721,7 @@ async fn main() -> anyhow::Result<()> {
         vr_bitrate_kbps: args.vr_bitrate,
         p4u_tcp_max_bitrate_kbps: pico_connect_linux::session::P4U_TCP_DEFAULT_MAX_BITRATE_KBPS,
         vr_resolution_preset: match args.vr_width {
+            2160 if args.vr_height == 2160 => "p4u",
             0..=1800 => "smooth",
             1801..=2050 => "sd",
             2051..=2400 => "hd",

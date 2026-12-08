@@ -10,7 +10,7 @@ use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
 use pico_connect_linux::session::{P4U_PER_EYE_RES, P4U_TCP_DEFAULT_MAX_BITRATE_KBPS};
 
 use crate::state::Gui;
-use crate::ui::{group, item, muted, page, row_pad, seg, select, slider, switch, tag};
+use crate::ui::{group, item, muted, page, row_pad, seg, select, select_owned, slider, switch, tag};
 
 fn optional_text(value: &str) -> Option<String> {
     let value = value.trim();
@@ -26,7 +26,7 @@ fn apply_profile(s: &mut Gui) {
     s.cfg.package_type = PackageType::KDynamicExtension; // Automatically falls back on 10.6.6.
     s.cfg.vr_width = P4U_PER_EYE_RES;
     s.cfg.vr_height = P4U_PER_EYE_RES;
-    s.cfg.vr_resolution_preset = "hd".into();
+    s.cfg.vr_resolution_preset = "p4u".into();
     s.cfg.vr_fps = 90;
     s.cfg.vr_bitrate_kbps = P4U_TCP_DEFAULT_MAX_BITRATE_KBPS;
     s.cfg.p4u_tcp_max_bitrate_kbps = P4U_TCP_DEFAULT_MAX_BITRATE_KBPS;
@@ -71,23 +71,41 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     let video = group(k, s.t("P4U 串流参数", "P4U streaming"), Some(restart()), vec![
         item(k, s.t("单眼渲染（10.6.6）", "Per-eye render (10.6.6)"), muted(k, "2160 × 2160 · Fixed-AADT")),
         item(k, s.t("无线 VR 初始总码率上限", "Wi-Fi VR initial total bitrate limit"),
-            slider(k, "p4u-wifi-cap", (c.p4u_tcp_max_bitrate_kbps / 1000) as f32, 20.0..=600.0, 5.0,
+            slider(k, "p4u-wifi-cap", (c.p4u_tcp_max_bitrate_kbps / 1000) as f32, 20.0..=1200.0, 5.0,
                 format!("{} Mbps", c.p4u_tcp_max_bitrate_kbps / 1000),
                 |s, v, _| s.cfg.p4u_tcp_max_bitrate_kbps = v as u32 * 1000)),
-        row_pad(muted(k, s.t("推荐从 120 Mbps 起步；实际初始码率还受全局 VR 码率和编码器限制。USB 不使用此上限。", "Start at 120 Mbps; actual initial bitrate also depends on the global VR bitrate and codec. USB is not capped by this setting."))),
+        row_pad(muted(k, s.t("推荐从 120 Mbps 起步；1200 Mbps 为实验性上限，实际吞吐受 Wi-Fi 与编码器限制。USB 不使用此上限。", "Start at 120 Mbps; 1200 Mbps is experimental and actual throughput depends on Wi-Fi and the encoder. USB is not capped by this setting."))),
         item(k, s.t("VR 刷新率", "VR refresh rate"), seg(k, &["72 Hz", "90 Hz", "120 Hz"], fps.iter().position(|v| *v == c.vr_fps), move |s, i| s.cfg.vr_fps = fps[i])),
         item(k, s.t("桌面帧率上限", "Desktop FPS cap"), slider(k, "p4u-desktop-fps", c.desktop_fps as f32, 30.0..=120.0, 1.0, format!("{} fps", c.desktop_fps), |s, v, _| s.cfg.desktop_fps = v as u32)),
         item(k, s.t("桌面码率", "Desktop bitrate"), slider(k, "p4u-desktop-br", (c.desktop_bitrate_kbps / 1000) as f32, 5.0..=100.0, 1.0, format!("{} Mbps", c.desktop_bitrate_kbps / 1000), |s, v, _| s.cfg.desktop_bitrate_kbps = v as u32 * 1000)),
         item(k, s.t("自动同步头显刷新率（ADB）", "Sync headset refresh via ADB"), switch(k, c.auto_headset_refresh, |s| s.cfg.auto_headset_refresh = !s.cfg.auto_headset_refresh)),
     ]);
+    let mut primary_options = vec![("auto".to_owned(), s.t("自动（系统主屏）", "Auto (system primary)").to_owned())];
+    for d in &s.displays_edit {
+        let id = format!("output:{}", d.display_name);
+        if !primary_options.iter().any(|(key, _)| key == &id) {
+            let label = if let Some(res) = &d.current_resolution {
+                format!("{} · {}×{}", d.display_name, res.width as u32, res.height as u32)
+            } else { d.display_name.clone() };
+            primary_options.push((id, label));
+        }
+    }
+    let primary_current = c.primary_display.as_ref().map_or_else(|| "auto".to_owned(), |name| format!("output:{name}"));
+    if let Some(name) = &c.primary_display {
+        if !primary_options.iter().any(|(id, _)| id == &primary_current) {
+            primary_options.push((primary_current.clone(), format!("{} · {}", name, s.t("未检测到", "Not detected"))));
+        }
+    }
     let desktop = group(k, s.t("多屏与触控", "Multiple displays & touch"), Some(restart()), vec![
         item(k, s.t("虚拟显示器数量上限", "Maximum virtual displays"),
             slider(k, "p4u-vdisp-max", c.max_virtual_displays as f32, 1.0..=31.0, 1.0, format!("{}", c.max_virtual_displays), |s, v, _| s.cfg.max_virtual_displays = v as usize)),
         row_pad(muted(k, s.t("这是服务端上限，头显应用与合成器实际支持的数量可能更低。", "Server-side limit; headset and compositor limits may be lower."))),
-        item(k, s.t("主显示器（空为自动）", "Primary output (empty = auto)"),
-            TextInput::new(&s.primary_output).on_edit(|s: &mut Gui| &mut s.primary_output)
-                .on_change(|s: &mut Gui, _| s.cfg.primary_display = optional_text(&s.primary_output.text))
-                .width(Some(250.0)).build(k).key("p4u-primary-output")),
+        item(k, s.t("主显示器", "Primary output"),
+            select_owned(s, k, layer, "p4u-primary-output", primary_options, &primary_current, |s, id| {
+                s.cfg.primary_display = id.strip_prefix("output:").map(str::to_owned);
+                s.sync_fields();
+            })),
+        row_pad(Button::new(s.t("刷新显示器列表", "Refresh outputs")).variant(ButtonVariant::Outline).on_press(|s: &mut Gui| s.rescan_displays()).build(k)),
         item(k, s.t("Niri 原生触摸", "Niri native touch"), seg(k, &[s.t("自动", "Auto"), s.t("鼠标", "Mouse"), s.t("触摸", "Touch")],
             Some(match c.touch_enabled { None => 0, Some(false) => 1, Some(true) => 2 }), |s, i| s.cfg.touch_enabled = match i { 1 => Some(false), 2 => Some(true), _ => None })),
         item(k, s.t("原生触摸输出（空为主屏）", "Native touch output (empty = primary)"),
@@ -126,5 +144,5 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     let actions = row().gap(10.0)
         .child(Button::new(s.t("载入 P4U 推荐配置", "Load P4U baseline")).variant(ButtonVariant::Outline).on_press(apply_profile).build(k))
         .child(Button::new(s.t("应用并重启服务", "Apply and restart")).variant(ButtonVariant::Submit).on_press(|s: &mut Gui| s.restart_service()).build(k));
-    page(k, "PICO 4 Ultra", Some(actions), vec![protocol, video, desktop, input])
+    page(k, "PICO 4 Ultra", Some(actions), vec![protocol, video, desktop, super::desktop::display_manager(s, k, false), input])
 }
