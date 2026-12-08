@@ -45,6 +45,7 @@ jobs:
           assert '.target sm_89' in ptx
           assert '.entry pico_ada_rgb_to_nv12(' in ptx
           assert '.entry pico_ada_affine_to_nv12(' in ptx
+          assert '.entry pico_ada_scale_to_nv12(' in ptx
           Path('/tmp/ada_nv12.ptx').write_text(ptx)
           PY
           "$PTXAS" --version

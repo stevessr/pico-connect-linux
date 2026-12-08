@@ -94,6 +94,7 @@ impl Worker {
         let mut ada_logged = false;
         let mut ada_frames = 0u64;
         let mut ada_graph_frames = 0u64;
+        let mut ada_scaled_frames = 0u64;
         let mut dirty = false;
         let mut need_idr = true;
         let mut last_channel = 0;
@@ -229,16 +230,16 @@ impl Worker {
                         if frame.pixels.is_null() { bail!("{}", crate::i18n::tr("null PipeWire buffer", "PipeWire 缓冲区为空")); }
                         let pixels = unsafe { std::slice::from_raw_parts(frame.pixels, frame.len) };
                         // DMA-BUF stays on its zero-copy Vulkan import path. Use
-                        // CUDA for pixel-exact SHM transforms with packed RGBX.
-                        // Rescaling keeps Vulkan's bilinear sampling. Preserve
-                        // portrait geometry and padded black bars.
+                        // CUDA handles exact transforms and opt-in bilinear
+                        // scaling. Preserve portrait geometry and black bars.
                         let rgb = matches!(frame.fourcc, super::gbm::DRM_FORMAT_XBGR8888 | super::gbm::DRM_FORMAT_ABGR8888);
                         let exact = if self.transform & 1 != 0 {
                             frame.width == vk.dst_h && frame.height == vk.dst_w
                         } else {
                             frame.width == vk.dst_w && frame.height == vk.dst_h
                         };
-                        let eligible = ada_ptx && cached && self.transform <= 7 && !swap && exact
+                        let scale_enabled = std::env::var_os("PICO_DESKTOP_CUDA_SCALE").is_some_and(|v| v == "1");
+                        let eligible = ada_ptx && cached && self.transform <= 7 && !swap && (exact || scale_enabled)
                             && vk.dst_w % 4 == 0 && frame.stride % 4 == 0;
                         let converted_by_ada = if eligible {
                             let rc = unsafe { pico_nvenc_ada_convert(enc.0, pixels.as_ptr(), pixels.len(),
@@ -252,9 +253,10 @@ impl Worker {
                             } else {
                                 ada_frames += 1;
                                 if rc == 2 { ada_graph_frames += 1; }
+                                if rc == 3 { ada_scaled_frames += 1; }
                                 if !ada_logged {
                                     ada_logged = true;
-                                    info!(%output, graph = rc == 2, transform = self.transform, "Ada SM 8.9 PTX NV12 converter active (GPU self-test passed)");
+                                    info!(%output, graph = rc == 2, scaled = rc == 3, transform = self.transform, "Ada SM 8.9 PTX NV12 converter active (GPU self-test passed)");
                                 }
                                 true
                             }
@@ -356,7 +358,7 @@ impl Worker {
             if accepted { sent += 1; bytes_sent += packet_bytes; } else { rejected += 1; }
             if report_at.elapsed() >= Duration::from_secs(5) {
                 debug!(%output, channel, sent, skipped, preencode_skipped, capture_deferred, idrs, rejected,
-                    partial_frames, ada_frames, ada_graph_frames, gpu_deferred, unbound_deferred, capture_fps = effective_fps, local_fps = pacing.fps, budget_percent,
+                    partial_frames, ada_frames, ada_graph_frames, ada_scaled_frames, gpu_deferred, unbound_deferred, capture_fps = effective_fps, local_fps = pacing.fps, budget_percent,
                     kbps = abr.current, target_kbps = self.cfg.bitrate_kbps,
                     actual_kbps = (bytes_sent * 8) / report_at.elapsed().as_millis().max(1) as u64,
                     convert_max_us = convert_max_us as u64,
@@ -366,7 +368,7 @@ impl Worker {
                 report_at = Instant::now();
                 sent = 0; skipped = 0; preencode_skipped = 0; converted = 0; convert_us = 0; encoded = 0; encode_us = 0;
                 convert_max_us = 0; idrs = 0; rejected = 0; bytes_sent = 0; capture_deferred = 0; partial_frames = 0;
-                gpu_deferred = 0; unbound_deferred = 0; ada_frames = 0; ada_graph_frames = 0;
+                gpu_deferred = 0; unbound_deferred = 0; ada_frames = 0; ada_graph_frames = 0; ada_scaled_frames = 0;
             }
         }
         Ok(())
