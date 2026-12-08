@@ -43,6 +43,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Notify, watch};
 use tracing::{debug, info, trace, warn};
 
+use super::vrcft;
 use crate::proto::ps_rpc::{EyeTrackingDataEvent, FacialSimulationDataEvent};
 
 #[inline]
@@ -52,32 +53,6 @@ fn sanitize_f32(v: f32, min: f32, max: f32) -> f32 {
     } else {
         0.0
     }
-}
-
-#[inline]
-fn calibrate_shape(raw: f32, floor: f32, gain: f32) -> f32 {
-    sanitize_f32((raw - floor) * gain, 0.0, 1.0)
-}
-
-/// Compute `(pitch_deg, yaw_deg)` from a 3D gaze direction vector (OpenXR/PICO: +X right, +Y up, -Z forward).
-/// Returns `(0.0, 0.0)` for degenerate / non-finite vectors so `atan2(0, -0)` never produces `+180°`.
-#[inline]
-fn gaze_pitch_yaw_deg(v: [f32; 3]) -> (f32, f32) {
-    let len_sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-    if !len_sq.is_finite() || len_sq < 1e-6 {
-        return (0.0, 0.0);
-    }
-    let inv = len_sq.sqrt().recip();
-    let x = v[0] * inv;
-    let y = v[1] * inv;
-    let z = v[2] * inv;
-    // VRChat /tracking/eye/LeftRightPitchYaw convention: +pitch looks down, +yaw looks right
-    let pitch = (-y).clamp(-1.0, 1.0).asin().to_degrees();
-    let yaw = x.atan2(-z).to_degrees();
-    (
-        sanitize_f32(pitch, -90.0, 90.0),
-        sanitize_f32(yaw, -90.0, 90.0),
-    )
 }
 
 /// Standard PICO XR / ARKit 52 facial expression blendshape names in exact index order (0..52).
@@ -207,6 +182,48 @@ impl FaceTrackingSnapshot {
     }
 }
 
+/// Running min/max of the pupil diameters seen, like VRCFaceTracking: a diameter maps to 0..1
+/// within that range (0.5 until the range is at least 0.5 mm wide).
+#[derive(Debug, Clone, Copy)]
+pub struct PupilRange {
+    min_mm: f32,
+    max_mm: f32,
+}
+
+impl Default for PupilRange {
+    fn default() -> Self {
+        Self {
+            min_mm: f32::MAX,
+            max_mm: 0.0,
+        }
+    }
+}
+
+impl PupilRange {
+    /// Diameters below 1 mm mean "not tracked" and are ignored.
+    const MIN_VALID_MM: f32 = 1.0;
+    const MIN_SPAN_MM: f32 = 0.5;
+
+    pub fn observe(&mut self, mm: f32) {
+        if mm.is_finite() && mm >= Self::MIN_VALID_MM {
+            self.min_mm = self.min_mm.min(mm);
+            self.max_mm = self.max_mm.max(mm);
+        }
+    }
+
+    /// `None` for an untracked eye, so the previous value is kept.
+    pub fn normalize(&self, mm: f32) -> Option<f32> {
+        if !mm.is_finite() || mm < Self::MIN_VALID_MM {
+            return None;
+        }
+        let span = self.max_mm - self.min_mm;
+        if span.is_nan() || span < Self::MIN_SPAN_MM {
+            return Some(0.5);
+        }
+        Some(((mm - self.min_mm) / span).clamp(0.0, 1.0))
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct EyeTrackingSnapshot {
     pub active: bool,
@@ -216,8 +233,14 @@ pub struct EyeTrackingSnapshot {
     pub combined_gaze_dir: [f32; 3],
     pub left_openness: f32,
     pub right_openness: f32,
+    /// Pupil dilation normalized to 0..1 over the diameters seen so far (see [`PupilRange`]).
     pub left_pupil_dilation: f32,
     pub right_pupil_dilation: f32,
+    /// Raw pupil diameter from the headset in millimetres (0 while the eye is not tracked).
+    pub left_pupil_mm: f32,
+    pub right_pupil_mm: f32,
+    #[serde(skip)]
+    pub pupil_range: PupilRange,
     /// Normalized 2D gaze coordinates (0..1) for foveated encoding.
     pub left_gaze_2d: [f32; 2],
     pub right_gaze_2d: [f32; 2],
@@ -235,6 +258,9 @@ impl Default for EyeTrackingSnapshot {
             right_openness: 1.0,
             left_pupil_dilation: 0.5,
             right_pupil_dilation: 0.5,
+            left_pupil_mm: 0.0,
+            right_pupil_mm: 0.0,
+            pupil_range: PupilRange::default(),
             left_gaze_2d: [0.5, 0.5],
             right_gaze_2d: [0.5, 0.5],
         }
@@ -289,8 +315,18 @@ impl EyeTrackingSnapshot {
             }
             self.left_openness = sanitize_f32(et.left_eye_openness, 0.0, 1.0);
             self.right_openness = sanitize_f32(et.right_eye_openness, 0.0, 1.0);
-            self.left_pupil_dilation = sanitize_f32(et.left_eye_pupil_dilation, 0.0, 1.0);
-            self.right_pupil_dilation = sanitize_f32(et.right_eye_pupil_dilation, 0.0, 1.0);
+            // The headset reports pupil diameters in millimetres (about 2-8 mm, 0 while the eye
+            // is closed or lost), not a 0..1 dilation.
+            self.left_pupil_mm = sanitize_f32(et.left_eye_pupil_dilation, 0.0, 20.0);
+            self.right_pupil_mm = sanitize_f32(et.right_eye_pupil_dilation, 0.0, 20.0);
+            self.pupil_range.observe(self.left_pupil_mm);
+            self.pupil_range.observe(self.right_pupil_mm);
+            if let Some(v) = self.pupil_range.normalize(self.left_pupil_mm) {
+                self.left_pupil_dilation = v;
+            }
+            if let Some(v) = self.pupil_range.normalize(self.right_pupil_mm) {
+                self.right_pupil_dilation = v;
+            }
         }
         if let Some(g) = &ev.gaze_data {
             // HMD `OpenXrProgramImpl::TransformScreenToEye` emits 2D gaze in OpenGL NDC
@@ -310,936 +346,53 @@ impl EyeTrackingSnapshot {
     }
 }
 
-/// PICO Space Pro calibration state (matches PICO Official `VRCFTPicoModule.dll` defaults).
-#[derive(Debug, Clone)]
-pub struct PicoSpaceProCalibration {
-    wink_latched: bool,
-    latched_blink_l: f32,
-    latched_blink_r: f32,
-    last_mouth_left: f32,
-    last_mouth_right: f32,
-}
-
-impl Default for PicoSpaceProCalibration {
-    fn default() -> Self {
-        Self {
-            wink_latched: false,
-            latched_blink_l: 0.0,
-            latched_blink_r: 0.0,
-            last_mouth_left: 0.0,
-            last_mouth_right: 0.0,
-        }
-    }
-}
-
-impl PicoSpaceProCalibration {
-    const EYE_GAIN_X: f32 = 1.0;
-    const EYE_GAIN_Y: f32 = 1.0;
-    const EYE_GAIN_Y_UP: f32 = 1.30;
-    const EYE_GAIN_Y_DOWN: f32 = 1.0;
-
-    const JAW_OPEN_FLOOR: f32 = 0.05;
-    const JAW_OPEN_GAIN: f32 = 1.0;
-    const MOUTH_FROWN_FLOOR: f32 = 0.14;
-    const MOUTH_FROWN_GAIN: f32 = 3.30;
-    const MOUTH_SMILE_GAIN: f32 = 1.50;
-    const MOUTH_PUCKER_FLOOR: f32 = 0.10;
-    const MOUTH_PUCKER_GAIN: f32 = 1.0;
-    const MOUTH_FUNNEL_FLOOR: f32 = 0.05;
-    const MOUTH_ROLL_LOWER_FLOOR: f32 = 0.16;
-    const MOUTH_ROLL_UPPER_FLOOR: f32 = 0.05;
-    const CHEEK_PUFF_FLOOR: f32 = 0.14;
-    const CHEEK_PUFF_GAIN: f32 = 2.50;
-    const CHEEK_PUFF_CROSS_THRESHOLD: f32 = 0.25;
-    const MOUTH_LR_SMOOTH: f32 = 0.50;
-
-    const WINK_TRIGGER_HIGH: f32 = 0.65;
-    const WINK_TRIGGER_LOW: f32 = 0.30;
-    const WINK_COLLAPSE_LOW: f32 = 0.35;
-    const WINK_SYMMETRY_BAND: f32 = 0.10;
-
-    /// Apply PICO Space Pro wink-latch hysteresis to `(EyeBlinkLeft, EyeBlinkRight)`.
-    pub fn filter_blinks(&mut self, raw_l: f32, raw_r: f32) -> (f32, f32) {
-        let l = sanitize_f32(raw_l, 0.0, 1.0);
-        let r = sanitize_f32(raw_r, 0.0, 1.0);
-        let clean_wink = (l >= Self::WINK_TRIGGER_HIGH && r <= Self::WINK_TRIGGER_LOW)
-            || (r >= Self::WINK_TRIGGER_HIGH && l <= Self::WINK_TRIGGER_LOW);
-
-        if clean_wink {
-            self.wink_latched = true;
-            self.latched_blink_l = l;
-            self.latched_blink_r = r;
-            return (l, r);
-        }
-
-        if self.wink_latched {
-            let in_collapse = (Self::WINK_COLLAPSE_LOW..=Self::WINK_TRIGGER_HIGH).contains(&l)
-                && (Self::WINK_COLLAPSE_LOW..=Self::WINK_TRIGGER_HIGH).contains(&r)
-                && (l - r).abs() <= Self::WINK_SYMMETRY_BAND;
-            if in_collapse {
-                return (self.latched_blink_l, self.latched_blink_r);
-            }
-            // Genuine open eyes or double blink disarms the latch
-            let both_open = l < Self::WINK_COLLAPSE_LOW && r < Self::WINK_COLLAPSE_LOW;
-            let both_closed = l > Self::WINK_TRIGGER_HIGH && r > Self::WINK_TRIGGER_HIGH;
-            if both_open || both_closed {
-                self.wink_latched = false;
-            }
-        }
-        (l, r)
-    }
-
-    #[inline]
-    pub fn compute_gaze_y(raw_y: f32) -> f32 {
-        let scaled = if raw_y >= 0.0 {
-            raw_y * Self::EYE_GAIN_Y_UP
-        } else {
-            raw_y * Self::EYE_GAIN_Y_DOWN
-        };
-        sanitize_f32(scaled * Self::EYE_GAIN_Y, -1.0, 1.0)
-    }
-
-    #[inline]
-    pub fn compute_gaze_x(raw_x: f32) -> f32 {
-        sanitize_f32(raw_x * Self::EYE_GAIN_X, -1.0, 1.0)
-    }
-
-    pub fn smooth_mouth_lr(&mut self, raw_left: f32, raw_right: f32) -> (f32, f32) {
-        let diff_l = (raw_left - raw_right).max(0.0);
-        let diff_r = (raw_right - raw_left).max(0.0);
-        self.last_mouth_left =
-            self.last_mouth_left * (1.0 - Self::MOUTH_LR_SMOOTH) + diff_l * Self::MOUTH_LR_SMOOTH;
-        self.last_mouth_right =
-            self.last_mouth_right * (1.0 - Self::MOUTH_LR_SMOOTH) + diff_r * Self::MOUTH_LR_SMOOTH;
-        (
-            sanitize_f32(self.last_mouth_left, 0.0, 1.0),
-            sanitize_f32(self.last_mouth_right, 0.0, 1.0),
-        )
-    }
-}
-
-/// Complete evaluated VRCFT Unified Expressions v2 parameter table for one tracking tick.
-#[derive(Debug, Default)]
-pub struct UnifiedFrame {
-    /// Canonical parameter name WITHOUT `FT/v2/` or `v2/` prefix (e.g. `"JawOpen"`, `"SmileFrownLeft"`).
-    pub floats: HashMap<&'static str, f32>,
-    /// Status bool parameters (`EyeTrackingActive`, `LipTrackingActive`, `ExpressionTrackingActive`).
-    pub bools: HashMap<&'static str, bool>,
-    /// Native VRChat eye tracking values `(left_pitch, left_yaw, right_pitch, right_yaw)` in degrees.
-    pub native_eye_lr_pitch_yaw: Option<[f32; 4]>,
-    /// Native VRChat `/tracking/eye/EyesClosedAmount` (0 = open, 1 = closed).
-    pub native_eyes_closed: Option<f32>,
-}
-
-/// Evaluate all VRCFT Unified Expressions v2 parameters from PICO face & eye snapshots using
-/// official VRCFT v5 formulas + PICO Space Pro calibration.
-pub fn evaluate_unified_frame(
-    face: &FaceTrackingSnapshot,
-    eye: &EyeTrackingSnapshot,
-    cal: &mut PicoSpaceProCalibration,
-) -> UnifiedFrame {
-    let mut out = UnifiedFrame::default();
-    let has_face = face.active && face.weights.len() >= 52;
-    let has_eye_sensor = eye.active;
-    let has_face_eye_data = has_face
-        && [0usize, 2, 11, 12, 26, 28, 31, 35, 38, 41, 44, 45, 46, 47]
-            .iter()
-            .any(|&i| face.weight(i).abs() > 1e-4);
-    let eye_active = has_eye_sensor || has_face_eye_data;
-
-    out.bools.insert("EyeTrackingActive", eye_active);
-    out.bools.insert("LipTrackingActive", has_face);
-    out.bools.insert("ExpressionTrackingActive", has_face);
-
-    // ---- 1. Eye Openness, Blink, Wide, Squint & Gaze ----
-    let (blink_l, blink_r) = if has_face {
-        cal.filter_blinks(face.weight(28), face.weight(38))
-    } else if has_eye_sensor {
-        (
-            1.0 - sanitize_f32(eye.left_openness, 0.0, 1.0),
-            1.0 - sanitize_f32(eye.right_openness, 0.0, 1.0),
-        )
-    } else {
-        (0.0, 0.0)
-    };
-
-    // Combine eye-tracker openness & face blink so blinks always register cleanly
-    let open_l = if has_eye_sensor && has_face {
-        sanitize_f32(eye.left_openness, 0.0, 1.0).min(1.0 - blink_l)
-    } else if has_eye_sensor {
-        sanitize_f32(eye.left_openness, 0.0, 1.0)
-    } else {
-        1.0 - blink_l
-    };
-    let open_r = if has_eye_sensor && has_face {
-        sanitize_f32(eye.right_openness, 0.0, 1.0).min(1.0 - blink_r)
-    } else if has_eye_sensor {
-        sanitize_f32(eye.right_openness, 0.0, 1.0)
-    } else {
-        1.0 - blink_r
-    };
-    let open_avg = 0.5 * (open_l + open_r);
-    let closed_l = 1.0 - open_l;
-    let closed_r = 1.0 - open_r;
-    let closed_avg = 1.0 - open_avg;
-
-    let wide_l = if has_face { face.weight(47) } else { 0.0 };
-    let wide_r = if has_face { face.weight(46) } else { 0.0 };
-    let squint_l = if has_face { face.weight(26) } else { 0.0 };
-    let squint_r = if has_face { face.weight(41) } else { 0.0 };
-
-    if eye_active {
-        // Compute gaze X/Y in VRCFT convention (+X right, +Y up, clamped [-1, 1]).
-        // Prefer PICO blendshape LookIn/Out/Up/Down with Space Pro asymmetric Y-up gain when
-        // face data is present (matches PICO Official VRCFTPicoModule.dll); fall back to 3D gaze
-        // vectors when only EyeTrackingDataEvent is active.
-        let (lx, ly, rx, ry, lr_pitch_yaw) = if has_face {
-            let bs_lx = PicoSpaceProCalibration::compute_gaze_x(face.weight(2) - face.weight(44));
-            let bs_ly = PicoSpaceProCalibration::compute_gaze_y(face.weight(31) - face.weight(0));
-            let bs_rx = PicoSpaceProCalibration::compute_gaze_x(face.weight(45) - face.weight(11));
-            let bs_ry = PicoSpaceProCalibration::compute_gaze_y(face.weight(35) - face.weight(12));
-            let has_bs_gaze = (bs_lx.abs() + bs_ly.abs() + bs_rx.abs() + bs_ry.abs()) > 1e-4;
-
-            if has_bs_gaze || !has_eye_sensor {
-                let py = if has_eye_sensor {
-                    let (lp, ly_d) = gaze_pitch_yaw_deg(eye.left_gaze_dir);
-                    let (rp, ry_d) = gaze_pitch_yaw_deg(eye.right_gaze_dir);
-                    [lp, ly_d, rp, ry_d]
-                } else {
-                    [-bs_ly * 35.0, bs_lx * 45.0, -bs_ry * 35.0, bs_rx * 45.0]
-                };
-                (bs_lx, bs_ly, bs_rx, bs_ry, py)
-            } else {
-                let (lp, ly_d) = gaze_pitch_yaw_deg(eye.left_gaze_dir);
-                let (rp, ry_d) = gaze_pitch_yaw_deg(eye.right_gaze_dir);
-                (
-                    PicoSpaceProCalibration::compute_gaze_x(ly_d / 45.0),
-                    PicoSpaceProCalibration::compute_gaze_y(-lp / 35.0),
-                    PicoSpaceProCalibration::compute_gaze_x(ry_d / 45.0),
-                    PicoSpaceProCalibration::compute_gaze_y(-rp / 35.0),
-                    [lp, ly_d, rp, ry_d],
-                )
-            }
-        } else {
-            let (lp, ly_d) = gaze_pitch_yaw_deg(eye.left_gaze_dir);
-            let (rp, ry_d) = gaze_pitch_yaw_deg(eye.right_gaze_dir);
-            (
-                PicoSpaceProCalibration::compute_gaze_x(ly_d / 45.0),
-                PicoSpaceProCalibration::compute_gaze_y(-lp / 35.0),
-                PicoSpaceProCalibration::compute_gaze_x(ry_d / 45.0),
-                PicoSpaceProCalibration::compute_gaze_y(-rp / 35.0),
-                [lp, ly_d, rp, ry_d],
-            )
-        };
-
-        out.native_eye_lr_pitch_yaw = Some(lr_pitch_yaw);
-        out.native_eyes_closed = Some(closed_avg);
-
-        out.floats.insert("EyeLeftX", lx);
-        out.floats.insert("EyeLeftY", ly);
-        out.floats.insert("EyeRightX", rx);
-        out.floats.insert("EyeRightY", ry);
-        out.floats.insert("EyeX", 0.5 * (lx + rx));
-        out.floats.insert("EyeY", 0.5 * (ly + ry));
-
-        let pupil_l = if has_eye_sensor {
-            sanitize_f32(eye.left_pupil_dilation, 0.0, 1.0)
-        } else {
-            0.5
-        };
-        let pupil_r = if has_eye_sensor {
-            sanitize_f32(eye.right_pupil_dilation, 0.0, 1.0)
-        } else {
-            0.5
-        };
-        let pupil_avg = 0.5 * (pupil_l + pupil_r);
-        out.floats.insert("PupilDilation", pupil_avg);
-        out.floats.insert("EyeDilation", pupil_avg);
-        out.floats.insert("PupilDiameterLeft", pupil_l);
-        out.floats.insert("PupilDiameterRight", pupil_r);
-        out.floats.insert("PupilDiameter", pupil_avg);
-
-        // Official VRCFT EyeLid formula: Openness * 0.75 + EyeWide * 0.25
-        // (0.0 = closed, 0.75 = neutral open, 1.0 = wide open)
-        let lid_l = (open_l * 0.75 + wide_l * 0.25).clamp(0.0, 1.0);
-        let lid_r = (open_r * 0.75 + wide_r * 0.25).clamp(0.0, 1.0);
-        let lid_avg = 0.5 * (lid_l + lid_r);
-
-        out.floats.insert("EyeOpenLeft", open_l);
-        out.floats.insert("EyeOpenRight", open_r);
-        out.floats.insert("EyeOpen", open_avg);
-        out.floats.insert("EyeClosedLeft", closed_l);
-        out.floats.insert("EyeClosedRight", closed_r);
-        out.floats.insert("EyeClosed", closed_avg);
-        out.floats.insert("EyeWideLeft", wide_l);
-        out.floats.insert("EyeWideRight", wide_r);
-        out.floats.insert("EyeWide", wide_l.max(wide_r));
-        out.floats.insert("EyeSquintLeft", squint_l);
-        out.floats.insert("EyeSquintRight", squint_r);
-        out.floats.insert("EyeSquint", squint_l.max(squint_r));
-        out.floats.insert("EyesSquint", squint_l.max(squint_r));
-
-        out.floats.insert("EyeLidLeft", lid_l);
-        out.floats.insert("EyeLidRight", lid_r);
-        out.floats.insert("EyeLid", lid_avg);
-        out.floats.insert("EyeLidExpandedLeft", lid_l);
-        out.floats.insert("EyeLidExpandedRight", lid_r);
-        out.floats.insert("EyeLidExpanded", lid_avg);
-
-        let exp_sq_l = if open_l < 0.05 { -squint_l } else { lid_l };
-        let exp_sq_r = if open_r < 0.05 { -squint_r } else { lid_r };
-        out.floats.insert("EyeLidExpandedSqueezeLeft", exp_sq_l);
-        out.floats.insert("EyeLidExpandedSqueezeRight", exp_sq_r);
-        out.floats
-            .insert("EyeLidExpandedSqueeze", 0.5 * (exp_sq_l + exp_sq_r));
-    }
-
-    // ---- 2. Facial Expressions (with PICO Space Pro rest-floor & gain calibration) ----
-    if has_face {
-        // Brows
-        let brow_in = face.weight(3);
-        let brow_out_l = face.weight(30);
-        let brow_out_r = face.weight(36);
-        let brow_dn_l = face.weight(16);
-        let brow_dn_r = face.weight(4);
-        let brow_up_l = brow_out_l * 0.60 + brow_in * 0.40;
-        let brow_up_r = brow_out_r * 0.60 + brow_in * 0.40;
-        let brow_expr_l =
-            ((brow_in * 0.5 + brow_out_l * 0.5).min(1.0) - brow_dn_l).clamp(-1.0, 1.0);
-        let brow_expr_r =
-            ((brow_in * 0.5 + brow_out_r * 0.5).min(1.0) - brow_dn_r).clamp(-1.0, 1.0);
-
-        out.floats.insert("BrowInnerUp", brow_in);
-        out.floats.insert("BrowInnerUpLeft", brow_in);
-        out.floats.insert("BrowInnerUpRight", brow_in);
-        out.floats.insert("BrowOuterUpLeft", brow_out_l);
-        out.floats.insert("BrowOuterUpRight", brow_out_r);
-        out.floats
-            .insert("BrowOuterUp", 0.5 * (brow_out_l + brow_out_r));
-        out.floats.insert("BrowLowererLeft", brow_dn_l);
-        out.floats.insert("BrowLowererRight", brow_dn_r);
-        out.floats.insert("BrowPinchLeft", brow_dn_l);
-        out.floats.insert("BrowPinchRight", brow_dn_r);
-        out.floats.insert("BrowDownLeft", brow_dn_l);
-        out.floats.insert("BrowDownRight", brow_dn_r);
-        out.floats.insert("BrowDown", 0.5 * (brow_dn_l + brow_dn_r));
-        out.floats.insert("BrowUpLeft", brow_up_l);
-        out.floats.insert("BrowUpRight", brow_up_r);
-        out.floats.insert("BrowUp", 0.5 * (brow_up_l + brow_up_r));
-        out.floats.insert("BrowExpressionLeft", brow_expr_l);
-        out.floats.insert("BrowExpressionRight", brow_expr_r);
-        out.floats
-            .insert("BrowExpression", 0.5 * (brow_expr_l + brow_expr_r));
-
-        // Jaw & Mouth Core
-        let jaw_open = calibrate_shape(
-            face.weight(7),
-            PicoSpaceProCalibration::JAW_OPEN_FLOOR,
-            PicoSpaceProCalibration::JAW_OPEN_GAIN,
-        );
-        let jaw_l = face.weight(32);
-        let jaw_r = face.weight(15);
-        let jaw_x = (jaw_r - jaw_l).clamp(-1.0, 1.0);
-        let jaw_fwd = face.weight(25);
-        let mouth_closed = face.weight(5);
-        let (mouth_l, mouth_r) = cal.smooth_mouth_lr(face.weight(24), face.weight(48));
-        let mouth_x = (mouth_r - mouth_l).clamp(-1.0, 1.0);
-
-        out.floats.insert("JawOpen", jaw_open);
-        out.floats.insert("JawLeft", jaw_l);
-        out.floats.insert("JawRight", jaw_r);
-        out.floats.insert("JawX", jaw_x);
-        out.floats.insert("JawForward", jaw_fwd);
-        out.floats.insert("JawZ", jaw_fwd);
-        out.floats.insert("MouthClosed", mouth_closed);
-        out.floats.insert("MouthUpperLeft", mouth_l);
-        out.floats.insert("MouthLowerLeft", mouth_l);
-        out.floats.insert("MouthUpperRight", mouth_r);
-        out.floats.insert("MouthLowerRight", mouth_r);
-        out.floats.insert("MouthUpperX", mouth_x);
-        out.floats.insert("MouthLowerX", mouth_x);
-        out.floats.insert("MouthX", mouth_x);
-
-        // Lips (Funnel, Pucker, Suck, Raiser)
-        let funnel = calibrate_shape(
-            face.weight(10),
-            PicoSpaceProCalibration::MOUTH_FUNNEL_FLOOR,
-            1.0,
-        );
-        let pucker = calibrate_shape(
-            face.weight(34),
-            PicoSpaceProCalibration::MOUTH_PUCKER_FLOOR,
-            PicoSpaceProCalibration::MOUTH_PUCKER_GAIN,
-        );
-        let roll_up = calibrate_shape(
-            face.weight(14),
-            PicoSpaceProCalibration::MOUTH_ROLL_UPPER_FLOOR,
-            1.0,
-        );
-        let roll_lo = calibrate_shape(
-            face.weight(18),
-            PicoSpaceProCalibration::MOUTH_ROLL_LOWER_FLOOR,
-            1.0,
-        );
-        let shrug_up = face.weight(9);
-        let shrug_lo = face.weight(17);
-
-        out.floats.insert("LipFunnel", funnel);
-        out.floats.insert("LipFunnelUpper", funnel);
-        out.floats.insert("LipFunnelLower", funnel);
-        out.floats.insert("LipFunnelUpperLeft", funnel);
-        out.floats.insert("LipFunnelUpperRight", funnel);
-        out.floats.insert("LipFunnelLowerLeft", funnel);
-        out.floats.insert("LipFunnelLowerRight", funnel);
-
-        out.floats.insert("LipPucker", pucker);
-        out.floats.insert("LipPuckerUpper", pucker);
-        out.floats.insert("LipPuckerLower", pucker);
-        out.floats.insert("LipPuckerLeft", pucker);
-        out.floats.insert("LipPuckerRight", pucker);
-        out.floats.insert("LipPuckerUpperLeft", pucker);
-        out.floats.insert("LipPuckerUpperRight", pucker);
-        out.floats.insert("LipPuckerLowerLeft", pucker);
-        out.floats.insert("LipPuckerLowerRight", pucker);
-
-        out.floats.insert("LipSuck", 0.5 * (roll_up + roll_lo));
-        out.floats.insert("LipSuckUpper", roll_up);
-        out.floats.insert("LipSuckLower", roll_lo);
-        out.floats.insert("LipSuckUpperLeft", roll_up);
-        out.floats.insert("LipSuckUpperRight", roll_up);
-        out.floats.insert("LipSuckLowerLeft", roll_lo);
-        out.floats.insert("LipSuckLowerRight", roll_lo);
-        out.floats
-            .insert("LipSuckFunnelUpper", (roll_up - funnel).clamp(-1.0, 1.0));
-        out.floats
-            .insert("LipSuckFunnelLower", (roll_lo - funnel).clamp(-1.0, 1.0));
-
-        out.floats.insert("MouthRaiserUpper", shrug_up);
-        out.floats.insert("MouthRaiserLower", shrug_lo);
-
-        // Mouth Expressions & Combined VRCFT v2 Parameters
-        let smile_l = calibrate_shape(
-            face.weight(19),
-            0.0,
-            PicoSpaceProCalibration::MOUTH_SMILE_GAIN,
-        );
-        let smile_r = calibrate_shape(
-            face.weight(21),
-            0.0,
-            PicoSpaceProCalibration::MOUTH_SMILE_GAIN,
-        );
-        let frown_l = calibrate_shape(
-            face.weight(27),
-            PicoSpaceProCalibration::MOUTH_FROWN_FLOOR,
-            PicoSpaceProCalibration::MOUTH_FROWN_GAIN,
-        );
-        let frown_r = calibrate_shape(
-            face.weight(40),
-            PicoSpaceProCalibration::MOUTH_FROWN_FLOOR,
-            PicoSpaceProCalibration::MOUTH_FROWN_GAIN,
-        );
-        let stretch_l = face.weight(33);
-        let stretch_r = face.weight(42);
-        let sad_l = frown_l.max(stretch_l);
-        let sad_r = frown_r.max(stretch_r);
-        let up_l = face.weight(39);
-        let up_r = face.weight(8);
-        let lo_l = face.weight(50);
-        let lo_r = face.weight(6);
-        let dimple_l = face.weight(49);
-        let dimple_r = face.weight(23);
-        let press_l = face.weight(20);
-        let press_r = face.weight(22);
-
-        out.floats.insert("MouthCornerPullLeft", smile_l);
-        out.floats.insert("MouthCornerPullRight", smile_r);
-        out.floats.insert("MouthCornerSlantLeft", smile_l);
-        out.floats.insert("MouthCornerSlantRight", smile_r);
-        out.floats.insert("MouthSmileLeft", smile_l);
-        out.floats.insert("MouthSmileRight", smile_r);
-        out.floats.insert("MouthSmile", 0.5 * (smile_l + smile_r));
-
-        out.floats.insert("MouthFrownLeft", frown_l);
-        out.floats.insert("MouthFrownRight", frown_r);
-        out.floats.insert("MouthFrown", 0.5 * (frown_l + frown_r));
-        out.floats.insert("MouthSadLeft", sad_l);
-        out.floats.insert("MouthSadRight", sad_r);
-        out.floats.insert("MouthSad", 0.5 * (sad_l + sad_r));
-
-        let smile_frown_l = (smile_l - frown_l).clamp(-1.0, 1.0);
-        let smile_frown_r = (smile_r - frown_r).clamp(-1.0, 1.0);
-        out.floats.insert("SmileFrownLeft", smile_frown_l);
-        out.floats.insert("SmileFrownRight", smile_frown_r);
-        out.floats
-            .insert("SmileFrown", 0.5 * (smile_frown_l + smile_frown_r));
-        out.floats.insert("MouthCornerYLeft", smile_frown_l);
-        out.floats.insert("MouthCornerYRight", smile_frown_r);
-        out.floats
-            .insert("MouthCornerY", 0.5 * (smile_frown_l + smile_frown_r));
-
-        let smile_sad_l = (smile_l - sad_l).clamp(-1.0, 1.0);
-        let smile_sad_r = (smile_r - sad_r).clamp(-1.0, 1.0);
-        out.floats.insert("SmileSadLeft", smile_sad_l);
-        out.floats.insert("SmileSadRight", smile_sad_r);
-        out.floats
-            .insert("SmileSad", 0.5 * (smile_sad_l + smile_sad_r));
-
-        out.floats.insert("MouthUpperUpLeft", up_l);
-        out.floats.insert("MouthUpperUpRight", up_r);
-        out.floats.insert("MouthUpperUp", 0.5 * (up_l + up_r));
-        out.floats.insert("MouthLowerDownLeft", lo_l);
-        out.floats.insert("MouthLowerDownRight", lo_r);
-        out.floats.insert("MouthLowerDown", 0.5 * (lo_l + lo_r));
-
-        out.floats.insert("MouthStretchLeft", stretch_l);
-        out.floats.insert("MouthStretchRight", stretch_r);
-        out.floats
-            .insert("MouthStretch", 0.5 * (stretch_l + stretch_r));
-
-        out.floats.insert("MouthDimpleLeft", dimple_l);
-        out.floats.insert("MouthDimpleRight", dimple_r);
-        out.floats
-            .insert("MouthDimple", 0.5 * (dimple_l + dimple_r));
-
-        out.floats.insert("MouthPressLeft", press_l);
-        out.floats.insert("MouthPressRight", press_r);
-        out.floats.insert("MouthPress", 0.5 * (press_l + press_r));
-        out.floats.insert("MouthTightenerLeft", press_l);
-        out.floats.insert("MouthTightenerRight", press_r);
-        out.floats
-            .insert("MouthTightener", 0.5 * (press_l + press_r));
-
-        // Cheeks (PICO Space Pro cross-cheek heuristic when mouth shifts during puff)
-        let puff_raw = calibrate_shape(
-            face.weight(43),
-            PicoSpaceProCalibration::CHEEK_PUFF_FLOOR,
-            PicoSpaceProCalibration::CHEEK_PUFF_GAIN,
-        );
-        let (puff_l, puff_r) = if puff_raw > PicoSpaceProCalibration::CHEEK_PUFF_CROSS_THRESHOLD {
-            if mouth_l > mouth_r + 0.10 {
-                (0.0, puff_raw)
-            } else if mouth_r > mouth_l + 0.10 {
-                (puff_raw, 0.0)
-            } else {
-                (puff_raw, puff_raw)
-            }
-        } else {
-            (puff_raw, puff_raw)
-        };
-        let cheek_sq_l = face.weight(29);
-        let cheek_sq_r = face.weight(37);
-        let sneer_l = face.weight(1);
-        let sneer_r = face.weight(13);
-
-        out.floats.insert("CheekPuffLeft", puff_l);
-        out.floats.insert("CheekPuffRight", puff_r);
-        out.floats.insert("CheekPuff", 0.5 * (puff_l + puff_r));
-        out.floats.insert("CheekPuffSuckLeft", puff_l);
-        out.floats.insert("CheekPuffSuckRight", puff_r);
-        out.floats.insert("CheekPuffSuck", 0.5 * (puff_l + puff_r));
-        out.floats.insert("CheekSquintLeft", cheek_sq_l);
-        out.floats.insert("CheekSquintRight", cheek_sq_r);
-        out.floats
-            .insert("CheekSquint", 0.5 * (cheek_sq_l + cheek_sq_r));
-        out.floats.insert("NoseSneerLeft", sneer_l);
-        out.floats.insert("NoseSneerRight", sneer_r);
-        out.floats.insert("NoseSneer", 0.5 * (sneer_l + sneer_r));
-
-        // Tongue (PICO 52-blendshape provides TongueOut; TongueX/Y default 0)
-        out.floats.insert("TongueOut", face.weight(51));
-        out.floats.insert("TongueX", 0.0);
-        out.floats.insert("TongueY", 0.0);
-    }
-
-    out
-}
-
-/// All canonical VRCFT Unified Expressions v2 parameter names (longest-first matching avoids
-/// partial collisions when parsing `<prefix><Name><Bit>`).
-const VRCFT_FLOAT_PARAM_NAMES: &[&str] = &[
-    "EyeLidExpandedSqueezeRight",
-    "EyeLidExpandedSqueezeLeft",
-    "EyeLidExpandedSqueeze",
-    "EyeLidExpandedRight",
-    "EyeLidExpandedLeft",
-    "EyeLidExpanded",
-    "BrowExpressionRight",
-    "BrowExpressionLeft",
-    "BrowExpression",
-    "BrowInnerUpRight",
-    "BrowInnerUpLeft",
-    "BrowInnerUp",
-    "BrowOuterUpRight",
-    "BrowOuterUpLeft",
-    "BrowOuterUp",
-    "BrowLowererRight",
-    "BrowLowererLeft",
-    "BrowPinchRight",
-    "BrowPinchLeft",
-    "BrowDownRight",
-    "BrowDownLeft",
-    "BrowDown",
-    "BrowUpRight",
-    "BrowUpLeft",
-    "BrowUp",
-    "CheekPuffSuckRight",
-    "CheekPuffSuckLeft",
-    "CheekPuffSuck",
-    "CheekPuffRight",
-    "CheekPuffLeft",
-    "CheekPuff",
-    "CheekSquintRight",
-    "CheekSquintLeft",
-    "CheekSquint",
-    "NoseSneerRight",
-    "NoseSneerLeft",
-    "NoseSneer",
-    "LipFunnelUpperRight",
-    "LipFunnelUpperLeft",
-    "LipFunnelLowerRight",
-    "LipFunnelLowerLeft",
-    "LipFunnelUpper",
-    "LipFunnelLower",
-    "LipFunnel",
-    "LipPuckerUpperRight",
-    "LipPuckerUpperLeft",
-    "LipPuckerLowerRight",
-    "LipPuckerLowerLeft",
-    "LipPuckerUpper",
-    "LipPuckerLower",
-    "LipPuckerRight",
-    "LipPuckerLeft",
-    "LipPucker",
-    "LipSuckFunnelUpper",
-    "LipSuckFunnelLower",
-    "LipSuckUpperRight",
-    "LipSuckUpperLeft",
-    "LipSuckLowerRight",
-    "LipSuckLowerLeft",
-    "LipSuckUpper",
-    "LipSuckLower",
-    "LipSuck",
-    "MouthCornerSlantRight",
-    "MouthCornerSlantLeft",
-    "MouthCornerPullRight",
-    "MouthCornerPullLeft",
-    "MouthCornerYRight",
-    "MouthCornerYLeft",
-    "MouthCornerY",
-    "MouthLowerDownRight",
-    "MouthLowerDownLeft",
-    "MouthLowerDown",
-    "MouthUpperUpRight",
-    "MouthUpperUpLeft",
-    "MouthUpperUp",
-    "MouthTightenerRight",
-    "MouthTightenerLeft",
-    "MouthTightener",
-    "MouthStretchRight",
-    "MouthStretchLeft",
-    "MouthStretch",
-    "MouthRaiserUpper",
-    "MouthRaiserLower",
-    "MouthDimpleRight",
-    "MouthDimpleLeft",
-    "MouthDimple",
-    "MouthPressRight",
-    "MouthPressLeft",
-    "MouthPress",
-    "MouthSmileRight",
-    "MouthSmileLeft",
-    "MouthSmile",
-    "MouthFrownRight",
-    "MouthFrownLeft",
-    "MouthFrown",
-    "MouthSadRight",
-    "MouthSadLeft",
-    "MouthSad",
-    "MouthUpperRight",
-    "MouthUpperLeft",
-    "MouthLowerRight",
-    "MouthLowerLeft",
-    "MouthUpperX",
-    "MouthLowerX",
-    "MouthClosed",
-    "MouthX",
-    "SmileFrownRight",
-    "SmileFrownLeft",
-    "SmileFrown",
-    "SmileSadRight",
-    "SmileSadLeft",
-    "SmileSad",
-    "JawForward",
-    "JawOpen",
-    "JawRight",
-    "JawLeft",
-    "JawX",
-    "JawZ",
-    "PupilDiameterRight",
-    "PupilDiameterLeft",
-    "PupilDiameter",
-    "PupilDilation",
-    "EyeDilation",
-    "EyeSquintRight",
-    "EyeSquintLeft",
-    "EyeSquint",
-    "EyesSquint",
-    "EyeWideRight",
-    "EyeWideLeft",
-    "EyeWide",
-    "EyeOpenRight",
-    "EyeOpenLeft",
-    "EyeOpen",
-    "EyeClosedRight",
-    "EyeClosedLeft",
-    "EyeClosed",
-    "EyeLidRight",
-    "EyeLidLeft",
-    "EyeLid",
-    "EyeRightX",
-    "EyeRightY",
-    "EyeLeftX",
-    "EyeLeftY",
-    "EyeX",
-    "EyeY",
-    "TongueOut",
-    "TongueX",
-    "TongueY",
-];
-
-const VRCFT_STATUS_BOOL_NAMES: &[&str] = &[
-    "EyeTrackingActive",
-    "LipTrackingActive",
-    "ExpressionTrackingActive",
-];
-
-#[derive(Debug, Clone)]
-pub struct AvatarFloatParam {
-    pub address: String,
-    pub canonical: &'static str,
-}
-
-#[derive(Debug, Clone)]
-pub struct AvatarBinaryGroup {
-    pub canonical: &'static str,
-    /// `(osc_address, bit_shift_index)` e.g. `("/avatar/parameters/FT/v2/MouthX4", 2)`.
-    pub bits: Vec<(String, u32)>,
-    pub negative_address: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct AvatarStatusBoolParam {
-    pub address: String,
-    pub canonical: &'static str,
-}
-
-/// Compiled parameter bindings discovered from VRChat's live OSCQuery `/avatar/parameters` tree.
-#[derive(Debug, Clone, Default)]
-pub struct AvatarParamMap {
-    pub generation: u64,
-    pub floats: Vec<AvatarFloatParam>,
-    pub binary_groups: Vec<AvatarBinaryGroup>,
-    pub status_bools: Vec<AvatarStatusBoolParam>,
-    /// True if avatar defines VRCFT v2 eye gaze (`Eye*X`/`Eye*Y`) -> suppress native `/tracking/eye/LeftRightPitchYaw`.
-    pub has_v2_eye_gaze: bool,
-    /// True if avatar defines VRCFT v2 eyelid/open (`Eye*Lid`/`Eye*Open`) -> suppress native `/tracking/eye/EyesClosedAmount`.
-    pub has_v2_eye_lid: bool,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct OscQueryDiscoveryState {
     pub vrchat_osc_target: Option<SocketAddr>,
-    pub avatar_params: Option<AvatarParamMap>,
+    /// The worn avatar's parameters bound to VRCFT's parameter set (`None` until OSCQuery
+    /// answered for the current avatar).
+    pub avatar_params: Option<Arc<vrcft::Binding>>,
 }
 
 pub type SharedOscQueryDiscovery = Arc<RwLock<OscQueryDiscoveryState>>;
 
-fn is_power_of_two_step(n: u32) -> Option<u32> {
-    if n == 0 || (n & (n - 1)) != 0 || n > 128 {
-        return None;
-    }
-    Some(n.trailing_zeros())
-}
-
-/// Extract canonical VRCFT parameter suffix from an avatar parameter path (e.g.
-/// `"/avatar/parameters/FT/v2/MouthX4"` -> `("MouthX4", is_v2_prefix=true)`).
-fn strip_avatar_param_prefix(full_path: &str) -> (&str, bool) {
-    let tail = full_path
-        .strip_prefix("/avatar/parameters/")
-        .unwrap_or(full_path);
-    if let Some(idx) = tail.rfind("/v2/") {
-        return (&tail[idx + 4..], true);
-    }
-    if let Some(rest) = tail.strip_prefix("v2/") {
-        return (rest, true);
-    }
-    if let Some(idx) = tail.rfind('/') {
-        return (&tail[idx + 1..], false);
-    }
-    (tail, false)
-}
-
-/// Compile a VRChat OSCQuery `/avatar/parameters` node list into exact Float + Binary Bool +
-/// Status Bool bindings matching official VRCFaceTracking v5 rules.
-pub fn compile_avatar_param_map(nodes: &[(String, String)], generation: u64) -> AvatarParamMap {
-    let mut map = AvatarParamMap {
-        generation,
-        ..Default::default()
-    };
-
-    // Group binary bools by `(prefix_before_canonical, canonical_name)` so an avatar with e.g.
-    // `FT/v2/MouthX1/2/4/8/Negative` builds one exact BinaryBaseParameter group.
-    type BinaryGroup = (Vec<(String, u32)>, Option<String>);
-    let mut bin_acc: HashMap<(String, &'static str), BinaryGroup> = HashMap::new();
-
-    for (full_path, osc_type) in nodes {
-        let is_float = osc_type.contains('f');
-        let is_bool = osc_type.contains('T') || osc_type.contains('F') || osc_type == "b";
-        let (leaf, _is_v2) = strip_avatar_param_prefix(full_path);
-
-        if is_bool {
-            if let Some(&canon) = VRCFT_STATUS_BOOL_NAMES.iter().find(|&&n| n == leaf) {
-                map.status_bools.push(AvatarStatusBoolParam {
-                    address: full_path.clone(),
-                    canonical: canon,
-                });
-                continue;
-            }
-
-            // Check `<Canonical>Negative`
-            if let Some(base) = leaf.strip_suffix("Negative")
-                && let Some(&canon) = VRCFT_FLOAT_PARAM_NAMES.iter().find(|&&n| n == base)
-            {
-                let prefix = full_path.strip_suffix(leaf).unwrap_or("").to_string();
-                let entry = bin_acc.entry((prefix, canon)).or_default();
-                entry.1 = Some(full_path.clone());
-                continue;
-            }
-
-            // Check `<Canonical><power-of-two>` (e.g. `MouthX1`, `MouthX2`, `MouthX4`, `MouthX8`)
-            let num_start = leaf
-                .bytes()
-                .rposition(|b| !b.is_ascii_digit())
-                .map(|i| i + 1)
-                .unwrap_or(0);
-            if num_start > 0 && num_start < leaf.len() {
-                let base = &leaf[..num_start];
-                let num_str = &leaf[num_start..];
-                if let Ok(bit_val) = num_str.parse::<u32>()
-                    && let Some(shift) = is_power_of_two_step(bit_val)
-                    && let Some(&canon) = VRCFT_FLOAT_PARAM_NAMES.iter().find(|&&n| n == base)
-                {
-                    let prefix = full_path.strip_suffix(leaf).unwrap_or("").to_string();
-                    let entry = bin_acc.entry((prefix, canon)).or_default();
-                    entry.0.push((full_path.clone(), shift));
-                    continue;
-                }
-            }
-        }
-
-        if is_float && let Some(&canon) = VRCFT_FLOAT_PARAM_NAMES.iter().find(|&&n| n == leaf) {
-            map.floats.push(AvatarFloatParam {
-                address: full_path.clone(),
-                canonical: canon,
-            });
-        }
-    }
-
-    for ((_prefix, canon), (mut bits, neg)) in bin_acc {
-        if bits.is_empty() && neg.is_none() {
-            continue;
-        }
-        bits.sort_by_key(|(_, shift)| *shift);
-        map.binary_groups.push(AvatarBinaryGroup {
-            canonical: canon,
-            bits,
-            negative_address: neg,
-        });
-    }
-
-    // Match VRCFT NativeParameters.cs check: suppress `/tracking/eye/...` when avatar drives eyes via v2 params
-    let any_eye_gaze = map.floats.iter().any(|p| {
-        matches!(
-            p.canonical,
-            "EyeLeftX" | "EyeLeftY" | "EyeRightX" | "EyeRightY" | "EyeX" | "EyeY"
-        )
-    }) || map.binary_groups.iter().any(|g| {
-        matches!(
-            g.canonical,
-            "EyeLeftX" | "EyeLeftY" | "EyeRightX" | "EyeRightY" | "EyeX" | "EyeY"
-        )
-    });
-    let any_eye_lid = map.floats.iter().any(|p| {
-        matches!(
-            p.canonical,
-            "EyeLidLeft"
-                | "EyeLidRight"
-                | "EyeLid"
-                | "EyeLidExpandedLeft"
-                | "EyeLidExpandedRight"
-                | "EyeLidExpanded"
-                | "EyeLidExpandedSqueezeLeft"
-                | "EyeLidExpandedSqueezeRight"
-                | "EyeLidExpandedSqueeze"
-                | "EyeOpenLeft"
-                | "EyeOpenRight"
-                | "EyeOpen"
-        )
-    }) || map.binary_groups.iter().any(|g| {
-        matches!(
-            g.canonical,
-            "EyeLidLeft"
-                | "EyeLidRight"
-                | "EyeLid"
-                | "EyeLidExpandedLeft"
-                | "EyeLidExpandedRight"
-                | "EyeLidExpanded"
-                | "EyeLidExpandedSqueezeLeft"
-                | "EyeLidExpandedSqueezeRight"
-                | "EyeLidExpandedSqueeze"
-                | "EyeOpenLeft"
-                | "EyeOpenRight"
-                | "EyeOpen"
-        )
-    });
-    map.has_v2_eye_gaze = any_eye_gaze;
-    map.has_v2_eye_lid = any_eye_lid;
-
-    map
-}
-
-/// Official VRCFT `BinaryBaseParameter.ProcessBinary` bit evaluation.
-#[inline]
-pub fn eval_vrcft_binary_bit(value: f32, has_negative: bool, bit_count: usize, shift: u32) -> bool {
-    if !has_negative && value < 0.0 {
-        return false;
-    }
-    let abs_v = sanitize_f32(value.abs(), 0.0, 1.0);
-    if abs_v > 0.99999 {
-        return true;
-    }
-    let max_bin = 1u32 << (bit_count.min(16) as u32);
-    let big = (abs_v * max_bin as f32) as u32;
-    ((big >> shift) & 1) == 1
+/// VRChat OSCQuery `/avatar` node: its parameters and whether the avatar uses VRChat native face
+/// tracking (`avatarfullfacetracking`), like VRCFT's `OscQueryAvatarInfo`.
+pub fn parse_oscquery_avatar(json: &serde_json::Value) -> (Vec<vrcft::AvatarParam>, bool) {
+    let contents = json.get("CONTENTS");
+    let full_face_tracking = contents
+        .and_then(|c| c.get("avatarfullfacetracking"))
+        .and_then(|n| n.get("VALUE"))
+        .and_then(|v| v.get(0))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    // `/avatar` holds `parameters`; a `/avatar/parameters` reply is the parameters node itself.
+    let params_node = contents.and_then(|c| c.get("parameters")).unwrap_or(json);
+    let params = parse_oscquery_avatar_params(params_node)
+        .into_iter()
+        .map(|(address, ty)| vrcft::AvatarParam {
+            address,
+            ty: vrcft::ParamType::from_osc_tag(&ty),
+        })
+        .collect();
+    (params, full_face_tracking)
 }
 
 /// Recursively collect `(FULL_PATH, TYPE)` from a VRChat OSCQuery `/avatar/parameters` JSON tree.
 pub fn parse_oscquery_avatar_params(json: &serde_json::Value) -> Vec<(String, String)> {
+    // Like VRCFT's `OscQueryAvatarInfo`: nodes with `CONTENTS` are folders, every other node
+    // with a `TYPE` is a parameter.
     fn walk(node: &serde_json::Value, out: &mut Vec<(String, String)>) {
-        if let (Some(path), Some(ty)) = (
-            node.get("FULL_PATH").and_then(|v| v.as_str()),
-            node.get("TYPE").and_then(|v| v.as_str()),
-        ) {
-            // ACCESS: 2 = write-only, 3 = read-write (or omitted -> assume writable)
-            let access = node.get("ACCESS").and_then(|v| v.as_u64()).unwrap_or(3);
-            if access == 2 || access == 3 {
-                out.push((path.to_string(), ty.to_string()));
-            }
-        }
         if let Some(contents) = node.get("CONTENTS").and_then(|v| v.as_object()) {
             for child in contents.values() {
                 walk(child, out);
             }
+        } else if let (Some(path), Some(ty)) = (
+            node.get("FULL_PATH").and_then(|v| v.as_str()),
+            node.get("TYPE").and_then(|v| v.as_str()),
+        ) && !ty.is_empty()
+        {
+            out.push((path.to_string(), ty.to_string()));
         }
     }
     let mut out = Vec::new();
@@ -1255,10 +408,10 @@ pub struct OscFaceForwarder {
     mode: VrcftOutputMode,
     enabled: bool,
     discovery: SharedOscQueryDiscovery,
-    cal: PicoSpaceProCalibration,
+    mapper: vrcft::PicoMapper,
     last_avatar_gen: u64,
-    last_floats: HashMap<String, f32>,
-    last_bools: HashMap<String, bool>,
+    /// Last value sent per address: VRCFT only sends changes.
+    last_sent: HashMap<String, vrcft::OscOut>,
     last_full_refresh: Instant,
 }
 
@@ -1275,10 +428,9 @@ impl OscFaceForwarder {
             mode: VrcftOutputMode::VrcftStandalone,
             enabled,
             discovery,
-            cal: PicoSpaceProCalibration::default(),
+            mapper: vrcft::PicoMapper::default(),
             last_avatar_gen: 0,
-            last_floats: HashMap::new(),
-            last_bools: HashMap::new(),
+            last_sent: HashMap::new(),
             last_full_refresh: Instant::now() - Duration::from_secs(10),
         }
     }
@@ -1319,35 +471,39 @@ impl OscFaceForwarder {
                 )
             };
 
-            let frame = evaluate_unified_frame(face, eye, &mut self.cal);
+            let data = self.mapper.update(face, eye);
             let now = Instant::now();
-            let full_refresh = now.duration_since(self.last_full_refresh) >= Duration::from_secs(2);
-
-            let bundles = if let Some(amap) = avatar_map {
-                if amap.generation != self.last_avatar_gen {
-                    self.last_avatar_gen = amap.generation;
-                    self.last_floats.clear();
-                    self.last_bools.clear();
+            // Re-send everything now and then, so a restarted VRChat or a missed packet recovers.
+            let mut force = now.duration_since(self.last_full_refresh) >= Duration::from_secs(2);
+            let outputs = match &avatar_map {
+                Some(binding) => {
+                    if binding.generation != self.last_avatar_gen {
+                        self.last_avatar_gen = binding.generation;
+                        self.last_sent.clear();
+                        force = true;
+                    }
+                    binding.evaluate(&data)
                 }
-                let force = full_refresh || self.last_floats.is_empty();
-                if force {
-                    self.last_full_refresh = now;
-                }
-                build_avatar_matched_bundles(
-                    &frame,
-                    &amap,
-                    &mut self.last_floats,
-                    &mut self.last_bools,
-                    force,
-                )
-            } else {
-                // Fallback when VRChat OSCQuery hasn't responded yet: emit standard FT/v2 float
-                // + status bools + native eye tracking to configured target (`127.0.0.1:9000`).
-                if full_refresh {
-                    self.last_full_refresh = now;
-                }
-                build_fallback_vrcft_bundles(&frame)
+                // VRChat's OSCQuery has not answered yet: only its built-in eye tracking.
+                None => vrcft::native_eye(&data, true, true),
             };
+            if force {
+                self.last_full_refresh = now;
+            }
+            let mut entries = Vec::with_capacity(outputs.len());
+            for (addr, value) in outputs {
+                if !force && self.last_sent.get(&addr) == Some(&value) {
+                    continue;
+                }
+                entries.push(match &value {
+                    vrcft::OscOut::Float(v) => encode_osc_message_f32(&addr, *v),
+                    vrcft::OscOut::Bool(v) => encode_osc_message_bool(&addr, *v),
+                    vrcft::OscOut::Floats4(v) => encode_osc_message_f32x4(&addr, *v),
+                    vrcft::OscOut::Blob(v) => encode_osc_message_blob(&addr, v),
+                });
+                self.last_sent.insert(addr, value);
+            }
+            let bundles = pack_osc_bundles(entries);
 
             for b in bundles {
                 if let Err(e) = sock.send_to(&b, effective_target).await {
@@ -1367,150 +523,6 @@ impl OscFaceForwarder {
             let _ = sock.send_to(&pkt, self.vrcft_udp_target).await;
         }
     }
-}
-
-/// Build OSC bundles tailored to the exact parameters discovered on the user's current VRChat avatar
-/// (Float + Binary Bool `1/2/4/8/Negative` + Status Bools + conditional native `/tracking/eye/...`).
-pub fn build_avatar_matched_bundles(
-    frame: &UnifiedFrame,
-    map: &AvatarParamMap,
-    last_floats: &mut HashMap<String, f32>,
-    last_bools: &mut HashMap<String, bool>,
-    force_all: bool,
-) -> Vec<BytesMut> {
-    let mut entries: Vec<BytesMut> = Vec::with_capacity(96);
-
-    // 1. Float parameters present on avatar
-    for fp in &map.floats {
-        if let Some(&val) = frame.floats.get(fp.canonical) {
-            let changed = force_all
-                || last_floats
-                    .get(&fp.address)
-                    .map(|&prev| (prev - val).abs() > 1e-4)
-                    .unwrap_or(true);
-            if changed {
-                last_floats.insert(fp.address.clone(), val);
-                entries.push(encode_osc_message_f32(&fp.address, val));
-            }
-        }
-    }
-
-    // 2. Binary Bool parameters (`1/2/4/8/16` + `Negative`) present on avatar
-    for grp in &map.binary_groups {
-        if let Some(&val) = frame.floats.get(grp.canonical) {
-            let has_neg = grp.negative_address.is_some();
-            if let Some(neg_addr) = &grp.negative_address {
-                let is_neg = val < 0.0;
-                let changed = force_all
-                    || last_bools
-                        .get(neg_addr)
-                        .map(|&prev| prev != is_neg)
-                        .unwrap_or(true);
-                if changed {
-                    last_bools.insert(neg_addr.clone(), is_neg);
-                    entries.push(encode_osc_message_bool(neg_addr, is_neg));
-                }
-            }
-            let bit_count = grp.bits.len();
-            for (bit_addr, shift) in &grp.bits {
-                let bit_on = eval_vrcft_binary_bit(val, has_neg, bit_count, *shift);
-                let changed = force_all
-                    || last_bools
-                        .get(bit_addr)
-                        .map(|&prev| prev != bit_on)
-                        .unwrap_or(true);
-                if changed {
-                    last_bools.insert(bit_addr.clone(), bit_on);
-                    entries.push(encode_osc_message_bool(bit_addr, bit_on));
-                }
-            }
-        }
-    }
-
-    // 3. Status Bool parameters (`EyeTrackingActive`, `LipTrackingActive`, `ExpressionTrackingActive`)
-    for sb in &map.status_bools {
-        if let Some(&val) = frame.bools.get(sb.canonical) {
-            let changed = force_all
-                || last_bools
-                    .get(&sb.address)
-                    .map(|&prev| prev != val)
-                    .unwrap_or(true);
-            if changed {
-                last_bools.insert(sb.address.clone(), val);
-                entries.push(encode_osc_message_bool(&sb.address, val));
-            }
-        }
-    }
-
-    // 4. Native VRChat Eye Tracking (ONLY when avatar doesn't override eyes with VRCFT v2 params)
-    if !map.has_v2_eye_gaze
-        && let Some(py) = frame.native_eye_lr_pitch_yaw
-    {
-        entries.push(encode_osc_message_f32x4(
-            "/tracking/eye/LeftRightPitchYaw",
-            py,
-        ));
-    }
-    if !map.has_v2_eye_lid
-        && let Some(closed) = frame.native_eyes_closed
-    {
-        let changed = force_all
-            || last_floats
-                .get("/tracking/eye/EyesClosedAmount")
-                .map(|&prev| (prev - closed).abs() > 1e-4)
-                .unwrap_or(true);
-        if changed {
-            last_floats.insert("/tracking/eye/EyesClosedAmount".to_string(), closed);
-            entries.push(encode_osc_message_f32(
-                "/tracking/eye/EyesClosedAmount",
-                closed,
-            ));
-        }
-    }
-
-    pack_osc_bundles(entries)
-}
-
-/// Fallback bundle builder when VRChat's OSCQuery `/avatar/parameters` tree has not been discovered yet.
-pub fn build_fallback_vrcft_bundles(frame: &UnifiedFrame) -> Vec<BytesMut> {
-    let mut entries: Vec<BytesMut> = Vec::with_capacity(96);
-
-    for (&name, &val) in &frame.floats {
-        entries.push(encode_osc_message_f32(
-            &format!("/avatar/parameters/FT/v2/{name}"),
-            val,
-        ));
-    }
-    for (&name, &val) in &frame.bools {
-        entries.push(encode_osc_message_bool(
-            &format!("/avatar/parameters/{name}"),
-            val,
-        ));
-    }
-    if let Some(py) = frame.native_eye_lr_pitch_yaw {
-        entries.push(encode_osc_message_f32x4(
-            "/tracking/eye/LeftRightPitchYaw",
-            py,
-        ));
-    }
-    if let Some(closed) = frame.native_eyes_closed {
-        entries.push(encode_osc_message_f32(
-            "/tracking/eye/EyesClosedAmount",
-            closed,
-        ));
-    }
-
-    pack_osc_bundles(entries)
-}
-
-/// Convenience wrapper building MTU-safe VRCFT Unified Expressions v2 OSC bundles directly from snapshots.
-pub fn build_vrcft_unified_bundles(
-    face: &FaceTrackingSnapshot,
-    eye: &EyeTrackingSnapshot,
-) -> Vec<BytesMut> {
-    let mut cal = PicoSpaceProCalibration::default();
-    let frame = evaluate_unified_frame(face, eye, &mut cal);
-    build_fallback_vrcft_bundles(&frame)
 }
 
 fn pack_osc_bundles(entries: Vec<BytesMut>) -> Vec<BytesMut> {
@@ -1590,34 +602,28 @@ async fn refresh_vrchat_oscquery(
         }
     }
 
-    // 2. Fetch `/avatar/parameters` for the currently worn avatar
+    // 2. The worn avatar, read in parts like VRCFT's `OscQueryAvatarReader` (VRChat sends a
+    //    wrong length for `/avatar` when the avatar name has non-ASCII characters).
     if let Some(tree) = oscquery_http_get_json(http_addr, "/avatar/parameters").await {
-        let nodes = parse_oscquery_avatar_params(&tree);
-        if !nodes.is_empty() {
-            *gen_counter = gen_counter.wrapping_add(1).max(1);
-            let map = compile_avatar_param_map(&nodes, *gen_counter);
-            let bin_bool_cnt: usize = map
-                .binary_groups
-                .iter()
-                .map(|g| g.bits.len() + usize::from(g.negative_address.is_some()))
-                .sum();
-            info!(
-                oscquery = %http_addr,
-                total_nodes = nodes.len(),
-                v2_floats = map.floats.len(),
-                v2_binary_groups = map.binary_groups.len(),
-                v2_binary_bools = bin_bool_cnt,
-                status_bools = map.status_bools.len(),
-                native_eye_gaze = !map.has_v2_eye_gaze,
-                native_eye_lid = !map.has_v2_eye_lid,
-                "{}",
-                crate::i18n::tr(
-                    "VRCFT OSCQuery synced live VRChat avatar parameters",
-                    "VRCFT OSCQuery 已同步实时 VRChat 模型参数",
-                )
-            );
-            discovery.write().unwrap().avatar_params = Some(map);
-        }
+        let (params, _) = parse_oscquery_avatar(&tree);
+        let full_face_tracking =
+            oscquery_http_get_json(http_addr, "/avatar/avatarfullfacetracking")
+                .await
+                .and_then(|n| n.get("VALUE")?.get(0)?.as_bool())
+                .unwrap_or(false);
+        *gen_counter = gen_counter.wrapping_add(1).max(1);
+        let binding = vrcft::Binding::compile(&params, full_face_tracking, *gen_counter);
+        info!(
+            oscquery = %http_addr,
+            avatar_params = params.len(),
+            bound = binding.bound_count(),
+            full_face_tracking,
+            native_eye_gaze = binding.native_gaze,
+            native_eye_lid = binding.native_lid,
+            "{}", crate::i18n::tr("VRCFT OSCQuery synced live VRChat avatar parameters", "VRCFT OSCQuery 已同步实时 VRChat 模型参数")
+        );
+        info!(params = %binding.bound_names().join(","), "VRCFT parameters the avatar takes");
+        discovery.write().unwrap().avatar_params = Some(Arc::new(binding));
     }
 }
 
@@ -1791,11 +797,7 @@ pub fn spawn_vrcft_oscquery_service(
         info!(
             http_port,
             osc_port = osc_rx_port,
-            "{}",
-            crate::i18n::tr(
-                "built-in VRCFT v5 OSCQuery HTTP/mDNS service active (server + VRChat client discovery)",
-                "内置 VRCFT v5 OSCQuery HTTP/mDNS 服务已启动（服务端 + VRChat 客户端发现）",
-            )
+            "{}", crate::i18n::tr("built-in VRCFT v5 OSCQuery HTTP/mDNS service active (server + VRChat client discovery)", "内置 VRCFT v5 OSCQuery HTTP/mDNS 服务已启动（服务端 + VRChat 客户端发现）")
         );
 
         let host_info = serde_json::json!({
@@ -1940,6 +942,18 @@ pub fn encode_osc_message_bool(address: &str, value: bool) -> BytesMut {
     buf
 }
 
+pub fn encode_osc_message_blob(address: &str, data: &[u8]) -> BytesMut {
+    let mut buf = BytesMut::with_capacity(address.len() + data.len() + 16);
+    put_osc_str(&mut buf, address);
+    put_osc_str(&mut buf, ",b");
+    buf.put_u32(data.len() as u32);
+    buf.put_slice(data);
+    while !buf.len().is_multiple_of(4) {
+        buf.put_u8(0);
+    }
+    buf
+}
+
 pub fn encode_osc_message_f32x4(address: &str, values: [f32; 4]) -> BytesMut {
     let mut buf = BytesMut::with_capacity(address.len() + 32);
     put_osc_str(&mut buf, address);
@@ -1952,6 +966,23 @@ pub fn encode_osc_message_f32x4(address: &str, values: [f32; 4]) -> BytesMut {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn pupil_millimetres_map_onto_the_range_seen() {
+        let mut r = PupilRange::default();
+        // One sample: no range yet.
+        r.observe(3.5);
+        assert_eq!(r.normalize(3.5), Some(0.5));
+        r.observe(4.5);
+        assert!((r.normalize(4.0).unwrap() - 0.5).abs() < 1e-6);
+        assert_eq!(r.normalize(4.5), Some(1.0));
+        assert_eq!(r.normalize(3.5), Some(0.0));
+        // Closed / lost eyes report 0 mm: ignored, the caller keeps the last value.
+        r.observe(0.0);
+        assert_eq!(r.normalize(0.0), None);
+        assert!((r.normalize(4.0).unwrap() - 0.5).abs() < 1e-6);
+    }
+
     use super::*;
 
     #[test]
@@ -1968,148 +999,5 @@ mod tests {
         let bf = encode_osc_message_bool("/avatar/parameters/LipTrackingActive", false);
         assert_eq!(bf.len() % 4, 0);
         assert!(bf.ends_with(b",F\0\0"));
-    }
-
-    #[test]
-    fn vrcft_standalone_unified_expressions_bundles_mtu_safe() {
-        let mut face = FaceTrackingSnapshot {
-            active: true,
-            ..Default::default()
-        };
-        face.weights[7] = 0.9; // JawOpen
-        face.weights[19] = 0.7; // MouthSmileLeft
-        let eye = EyeTrackingSnapshot {
-            active: true,
-            ..Default::default()
-        };
-        let bundles = build_vrcft_unified_bundles(&face, &eye);
-        assert!(bundles.len() >= 2);
-        for b in &bundles {
-            assert!(b.starts_with(b"#bundle\0"));
-            assert!(b.len() <= 1200);
-        }
-        let udp = encode_pico_vrcft_udp_packet(&face);
-        assert_eq!(udp.len(), 72 * 4);
-    }
-
-    #[test]
-    fn vrcft_binary_param_and_avatar_oscquery_matching() {
-        // Simulates a real Jerry's Template VRChat avatar (Float + Binary Bool + Status Bools)
-        let nodes = vec![
-            (
-                "/avatar/parameters/FT/v2/SmileFrownLeft".to_string(),
-                "f".to_string(),
-            ),
-            (
-                "/avatar/parameters/FT/v2/SmileFrownLeftNegative".to_string(),
-                "T".to_string(),
-            ),
-            (
-                "/avatar/parameters/FT/v2/SmileFrownLeft4".to_string(),
-                "T".to_string(),
-            ),
-            (
-                "/avatar/parameters/FT/v2/SmileFrownLeft2".to_string(),
-                "T".to_string(),
-            ),
-            (
-                "/avatar/parameters/FT/v2/SmileFrownLeft1".to_string(),
-                "T".to_string(),
-            ),
-            (
-                "/avatar/parameters/FT/v2/EyeLeftX".to_string(),
-                "f".to_string(),
-            ),
-            (
-                "/avatar/parameters/FT/v2/EyeLidLeft".to_string(),
-                "f".to_string(),
-            ),
-            (
-                "/avatar/parameters/EyeTrackingActive".to_string(),
-                "T".to_string(),
-            ),
-            (
-                "/avatar/parameters/LipTrackingActive".to_string(),
-                "T".to_string(),
-            ),
-        ];
-        let map = compile_avatar_param_map(&nodes, 1);
-        assert_eq!(map.floats.len(), 3);
-        assert_eq!(map.binary_groups.len(), 1);
-        assert_eq!(map.binary_groups[0].bits.len(), 3);
-        assert!(map.binary_groups[0].negative_address.is_some());
-        assert_eq!(map.status_bools.len(), 2);
-        assert!(map.has_v2_eye_gaze);
-        assert!(map.has_v2_eye_lid);
-
-        // Binary encoding check: 3 bits (max_bin = 8), value = -0.625 => |v|*8 = 5 (0b101) => bit0=1, bit1=0, bit2=1
-        assert!(eval_vrcft_binary_bit(-0.625, true, 3, 0));
-        assert!(!eval_vrcft_binary_bit(-0.625, true, 3, 1));
-        assert!(eval_vrcft_binary_bit(-0.625, true, 3, 2));
-        // Negative cut when Negative param is absent
-        assert!(!eval_vrcft_binary_bit(-0.625, false, 3, 0));
-        // Saturation at 1.0
-        assert!(eval_vrcft_binary_bit(1.0, true, 3, 2));
-
-        // Wink latch check: clean left wink arms, symmetric collapse preserves wink, both open releases
-        let mut cal = PicoSpaceProCalibration::default();
-        assert_eq!(cal.filter_blinks(0.85, 0.10), (0.85, 0.10));
-        assert_eq!(cal.filter_blinks(0.48, 0.45), (0.85, 0.10)); // held during collapse!
-        assert_eq!(cal.filter_blinks(0.10, 0.10), (0.10, 0.10)); // released!
-    }
-
-    #[test]
-    fn sanitizes_nan_zero_gaze_and_eye_y_sign() {
-        let mut face = FaceTrackingSnapshot {
-            active: true,
-            ..Default::default()
-        };
-        face.weights[7] = f32::NAN;
-        face.weights[19] = f32::INFINITY;
-        assert_eq!(face.weight(7), 0.0);
-        assert_eq!(face.weight(19), 0.0);
-
-        // Zero gaze vector must return (0, 0), not +180 degrees
-        assert_eq!(gaze_pitch_yaw_deg([0.0, 0.0, 0.0]), (0.0, 0.0));
-        assert_eq!(gaze_pitch_yaw_deg([f32::NAN, 0.0, -1.0]), (0.0, 0.0));
-
-        // Looking UP (+Y) produces negative VRChat pitch and positive VRCFT EyeY
-        let (pitch, yaw) = gaze_pitch_yaw_deg([0.0, 0.5, -0.866_025_4]);
-        assert!(pitch < -25.0 && pitch > -35.0);
-        assert!(yaw.abs() < 1e-3);
-        let eye_y = sanitize_f32(-pitch / 35.0, -1.0, 1.0);
-        assert!(eye_y > 0.7);
-
-        // EyeGazeData2D is OpenGL NDC [-1, +1] (Y-up) -> normalized top-down UV [0, 1]
-        let mut eye = EyeTrackingSnapshot::default();
-        eye.update_from_proto(&EyeTrackingDataEvent {
-            gaze_data: Some(crate::proto::ps_rpc::EyeGazeData2D {
-                left_eye_gaze_x: 0.0,
-                left_eye_gaze_y: 0.0,
-                right_eye_gaze_x: -1.0,
-                right_eye_gaze_y: 1.0,
-            }),
-            ..Default::default()
-        });
-        assert!((eye.left_gaze_2d[0] - 0.5).abs() < 1e-6);
-        assert!((eye.left_gaze_2d[1] - 0.5).abs() < 1e-6);
-        assert!(eye.right_gaze_2d[0].abs() < 1e-6);
-        assert!(eye.right_gaze_2d[1].abs() < 1e-6);
-    }
-
-    #[test]
-    fn audio_lipsync_without_eye_sensor_does_not_report_eye_tracking_active() {
-        let mut face = FaceTrackingSnapshot {
-            active: true,
-            ..Default::default()
-        };
-        face.weights[7] = 0.6; // JawOpen only
-        let eye = EyeTrackingSnapshot::default();
-        let mut cal = PicoSpaceProCalibration::default();
-        let frame = evaluate_unified_frame(&face, &eye, &mut cal);
-        assert_eq!(frame.bools.get("LipTrackingActive"), Some(&true));
-        assert_eq!(frame.bools.get("ExpressionTrackingActive"), Some(&true));
-        assert_eq!(frame.bools.get("EyeTrackingActive"), Some(&false));
-        assert!(frame.native_eye_lr_pitch_yaw.is_none());
     }
 }

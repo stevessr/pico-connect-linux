@@ -5,3 +5,4 @@ pub mod session;
 pub mod steamvr_bridge;
 pub mod steamvr_install;
 pub mod steamvr_logs;
+pub mod vrcft;

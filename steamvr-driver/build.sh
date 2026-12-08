@@ -178,9 +178,6 @@ echo "Running driver tests..."
 g++ -O2 -std=c++20 -Wall -Wextra -Werror \
   "${SCRIPT_DIR}/tests/hand_gestures_test.cpp" -o "${OUT_DIR}/hand_gestures_test"
 "${OUT_DIR}/hand_gestures_test"
-g++ -O2 -std=c++20 -Wall -Wextra -Werror \
-  "${SCRIPT_DIR}/tests/dp_lead_test.cpp" -o "${OUT_DIR}/dp_lead_test"
-"${OUT_DIR}/dp_lead_test"
 
 g++ -O2 -std=c++20 -Wall -Wextra -Werror \
   "${SCRIPT_DIR}/tests/swap_index_test.cpp" -o "${OUT_DIR}/swap_index_test"

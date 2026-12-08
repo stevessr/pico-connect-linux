@@ -19,7 +19,6 @@
 
 #include "dp_direct_output.h"
 #include "nvenc_direct.h"
-#include "dp_lead.h"
 #include "hand_gestures.h"
 #include "swap_index.h"
 #include "stream_aadt_spv.h"
@@ -381,6 +380,39 @@ bool HoldStreamGaze(float held[2], float gaze[2]) {
     gaze[0] = held[0];
     gaze[1] = held[1];
     return false;
+}
+
+// PipeWire node ids and names of the headset audio devices, published by the GUI in
+// `audio-nodes.txt` while audio streams ("playback=<id> <name>", "recording=<id> <name>"; absent or
+// 0 when not streaming).
+struct AudioNodes {
+    int32_t playback = 0;
+    int32_t recording = 0;
+    std::string playback_name;
+    std::string recording_name;
+    bool operator==(const AudioNodes&) const = default;
+};
+
+AudioNodes ReadAudioNodes() {
+    AudioNodes n;
+    if (FILE* fp = std::fopen((GetDataDir() + "/audio-nodes.txt").c_str(), "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), fp)) {
+            int id = 0;
+            char name[200] = {};
+            if (std::sscanf(line, "playback=%d %199s", &id, name) >= 1) {
+                n.playback = id;
+                n.playback_name = name;
+            } else if (std::sscanf(line, "recording=%d %199s", &id, name) >= 1) {
+                n.recording = id;
+                n.recording_name = name;
+            }
+        }
+        std::fclose(fp);
+    }
+    if (n.playback <= 0) n.playback_name.clear();
+    if (n.recording <= 0) n.recording_name.clear();
+    return n;
 }
 
 // Live gaze for the streaming ET-AADT warp: the centre without eye data (0, 0 / NaN), else
@@ -1682,15 +1714,12 @@ public:
                         dp_async_frame_ = fidx;
                         dp_async_present_tp_ = t_dp0;
                     }
+                    // The lead keeps adapting while the app runs below the refresh rate. Switching it
+                    // off then (a87379a) only saved a little pose latency in GPU-bound apps, but
+                    // without it every frame misses its vblank on this path, so an app that merely
+                    // hitched (a loading screen) was held at half the refresh rate for good.
                     if (dp_out_.IsKmsScanout() && KmsLeadMode() < 0) {
-                        if (TrackGpuBound()) {
-                            // Frames are late anyway: no running start, and drop the samples so
-                            // adaptation later starts from fresh ones.
-                            pico_dp::LinuxDpDirectOutput::LeadSample discard;
-                            while (dp_out_.PopLeadSample(&discard)) {
-                            }
-                            lead_hist_n_ = 0;
-                        } else if (dp_out_.IsKmsAsync()) {
+                        if (dp_out_.IsKmsAsync()) {
                             UpdateAdaptiveLeadAsync();
                         } else {
                             UpdateAdaptiveLead(t_dp2);
@@ -2211,7 +2240,8 @@ private:
         const int64_t work = std::chrono::duration_cast<std::chrono::microseconds>(done - ann).count();
         if (work < 0 || work > period_us) return;  // stale announcement / stalled frame
         const int64_t lead = dp_lead_us_.load(std::memory_order_acquire);
-        constexpr int64_t kMin = 2500, kMax = 9000, kMargin = 1500;
+        constexpr int64_t kMin = 2500, kMargin = 1500;
+        const int64_t kMax = LeadCapUs();
         auto set_lead = [&](int64_t nl, const char* why, int64_t ref) {
             nl = std::clamp<int64_t>(nl, kMin, kMax);
             if (nl == lead) return;
@@ -2235,33 +2265,18 @@ private:
         }
     }
 
-    // Below the refresh rate (GPU-bound app) the running start is switched off: see dp_lead.h.
-    // Returns whether the app is GPU-bound now.
-    bool TrackGpuBound() {
-        const uint64_t now_ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                             std::chrono::steady_clock::now().time_since_epoch())
-                                             .count());
-        const auto interval_ns = GetVsyncInterval().count();
-        const double refresh_hz = interval_ns > 0 ? 1e9 / double(interval_ns) : 90.0;
-        const int64_t lead = dp_lead_us_.load(std::memory_order_acquire);
-        switch (gpu_bound_.OnFrame(now_ms, refresh_hz)) {
-            case pico_dp::GpuBoundDetector::Change::Entered:
-                dp_lead_us_.store(0, std::memory_order_release);
-                pico_dp::DpLog("[pico_dp] KMS lead %lld -> 0 us (app below refresh rate: %.1f of %.1f fps)\n",
-                               static_cast<long long>(lead), gpu_bound_.LastFps(), refresh_hz);
-                break;
-            case pico_dp::GpuBoundDetector::Change::Left:
-                dp_lead_us_.store(kLeadStartUs, std::memory_order_release);
-                lead_ok_frames_ = 0;
-                lead_min_margin_ = INT64_MAX;
-                lead_hist_n_ = 0;
-                pico_dp::DpLog("[pico_dp] KMS lead 0 -> %lld us (app back at %.1f of %.1f fps)\n",
-                               static_cast<long long>(kLeadStartUs), gpu_bound_.LastFps(), refresh_hz);
-                break;
-            case pico_dp::GpuBoundDetector::Change::None:
-                break;
+    // Largest running-start lead: just under one refresh period (~10.4 ms at 90 Hz). A fixed 9 ms
+    // cap was too low under game load: compositor + copy + flip then took slightly longer, every
+    // frame missed its vblank by a hair and SteamVR sat at half the refresh rate.
+    int64_t LeadCapUs() {
+        int64_t period_us = 11111;
+        {
+            std::lock_guard<std::mutex> plk(dp_vblank_mu_);
+            if (dp_hw_vblank_period_ns_ > 5'000'000LL && dp_hw_vblank_period_ns_ < 25'000'000LL) {
+                period_us = dp_hw_vblank_period_ns_ / 1000LL;
+            }
         }
-        return gpu_bound_.Bound();
+        return std::max<int64_t>(3000, period_us - 700);
     }
 
     // Async KMS: adapt the running-start lead from landed flips. Keep the GPU-done -> vblank margin
@@ -2270,7 +2285,8 @@ private:
         pico_dp::LinuxDpDirectOutput::LeadSample smp;
         while (dp_out_.PopLeadSample(&smp)) {
             const int64_t lead = dp_lead_us_.load(std::memory_order_acquire);
-            constexpr int64_t kMin = 2500, kMax = 9000;
+            constexpr int64_t kMin = 2500;
+            const int64_t kMax = LeadCapUs();
             auto set_lead = [&](int64_t nl, const char* why) {
                 nl = std::clamp<int64_t>(nl, kMin, kMax);
                 if (nl == lead) return;
@@ -5384,7 +5400,6 @@ private:
     static constexpr size_t kLeadHist = 180;  // 2 s at 90 Hz
     static constexpr int64_t kLeadStartUs = 5000;
     std::atomic<int64_t> dp_lead_us_{kLeadStartUs};
-    pico_dp::GpuBoundDetector gpu_bound_{};
     std::array<int64_t, kLeadHist> lead_hist_{};
     size_t lead_hist_n_ = 0;
     uint32_t lead_ok_frames_ = 0;
@@ -5695,9 +5710,33 @@ public:
         vr::VRDriverInput()->UpdateEyeTrackingComponent(eye_tracking_, &d, 0.0);
     }
 
+    // Report the headset's PipeWire audio devices, which SteamVR plays its own sounds (dashboard,
+    // UI) to and makes the default while it runs. Re-read once a second: the GUI recreates them
+    // when the audio streams restart.
+    void UpdateAudioDevices() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_audio_check_) return;
+        next_audio_check_ = now + std::chrono::seconds(1);
+        const AudioNodes n = ReadAudioNodes();
+        if (n == audio_nodes_) return;
+        audio_nodes_ = n;
+        auto* props = vr::VRProperties();
+        props->SetInt32Property(prop_container_, vr::Prop_Audio_PipewirePlaybackNode_Int32, n.playback);
+        props->SetInt32Property(prop_container_, vr::Prop_Audio_PipewireRecordingNode_Int32, n.recording);
+        props->SetStringProperty(prop_container_, vr::Prop_Audio_DefaultPlaybackDeviceId_String,
+                                 n.playback_name.c_str());
+        props->SetStringProperty(prop_container_, vr::Prop_Audio_DefaultRecordingDeviceId_String,
+                                 n.recording_name.c_str());
+        char msg[256];
+        std::snprintf(msg, sizeof(msg), "[pico_linux] HMD audio devices: playback=%d %s recording=%d %s\n",
+                      n.playback, n.playback_name.c_str(), n.recording, n.recording_name.c_str());
+        vr::VRDriverLog()->Log(msg);
+    }
+
     void UpdateFromBridge(const BridgeTrackingPacket& pkt) {
         if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
         UpdateEyeTracking(pkt);
+        UpdateAudioDevices();
         const float pkt_qn2 = pkt.hmd_rot[0] * pkt.hmd_rot[0] + pkt.hmd_rot[1] * pkt.hmd_rot[1] +
                               pkt.hmd_rot[2] * pkt.hmd_rot[2] + pkt.hmd_rot[3] * pkt.hmd_rot[3];
         const bool valid_hmd_quat = (pkt.hmd_active != 0) && std::isfinite(pkt_qn2) && (pkt_qn2 >= 0.5f);
@@ -6074,6 +6113,8 @@ private:
     uint32_t last_dp_mode_ = 0;
     float last_ipd_ = 0.064f;
     vr::VRInputComponentHandle_t eye_tracking_ = vr::k_ulInvalidInputComponentHandle;
+    AudioNodes audio_nodes_;
+    std::chrono::steady_clock::time_point next_audio_check_{};
     bool has_eye_to_head_ = false;
     float last_left_eye_pos_[3] = {-0.032f, 0.0f, 0.0f};
     float last_left_eye_rot_[4] = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -7360,7 +7401,13 @@ public:
                 if (left_ctrl_ && h.componentHandle == left_ctrl_->haptic_handle()) side = 1;
                 else if (right_ctrl_ && h.componentHandle == right_ctrl_->haptic_handle()) side = 2;
                 if (side != 0) {
-                    BridgeHapticPacket pkt{kBridgeMagic, side, h.fAmplitude, h.fDurationSeconds, h.fFrequency};
+                    // Like the official driver (PicoDriverProvider::RunFrame): pulses shorter than
+                    // 40 ms become 40 ms and the frequency is at least 5 Hz. SteamVR UI ticks and
+                    // legacy TriggerHapticPulse() are a few ms, which the headset's motors (driven
+                    // through xrApplyHapticFeedback) do not render perceptibly.
+                    const float duration = h.fDurationSeconds < 0.04f ? 0.04f : h.fDurationSeconds;
+                    const float frequency = std::max(h.fFrequency, 5.0f);
+                    BridgeHapticPacket pkt{kBridgeMagic, side, h.fAmplitude, duration, frequency};
                     std::lock_guard<std::mutex> lk(sock_mu_);
                     if (sock_fd_ >= 0) {
                         ssize_t ignored = ::send(sock_fd_, &pkt, sizeof(pkt), MSG_NOSIGNAL);
