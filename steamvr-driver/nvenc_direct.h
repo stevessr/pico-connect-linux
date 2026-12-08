@@ -308,7 +308,37 @@ public:
         return ok;
     }
 
+    // Import a second Vulkan-exported NV12 allocation into the *same*
+    // CUDA context and NVENC session. Both slots can be converted directly.
+    // Consumes fd on successful CUDA import, even if registration later fails.
+    bool EnableDesktopExternalSlot(int& fd, uint64_t allocation, uint64_t bytes) {
+        if (!ready_ || !desktop_pitch_ || snapshot_ptr_ || fd<0 ||
+            bytes!=uint64_t(desktop_pitch_)*height_*3/2 ||
+            bytes>64u*1024u*1024u || allocation<bytes || !PushCtx()) return false;
+        CUDA_EXTERNAL_MEMORY_HANDLE_DESC hd{};
+        hd.type=CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD;
+        hd.handle.fd=fd;hd.size=allocation;hd.flags=1u;
+        if(pfn_cu_import_ext_mem_(&snapshot_ext_mem_,&hd)!=CUDA_SUCCESS){
+            snapshot_ext_mem_=nullptr;PopCtx();return false;
+        }
+        fd=-1;
+        CUDA_EXTERNAL_MEMORY_BUFFER_DESC bd{};
+        bd.size=bytes;
+        if(pfn_cu_ext_mem_map_buf_(&snapshot_ptr_,snapshot_ext_mem_,&bd)!=CUDA_SUCCESS || !snapshot_ptr_){
+            pfn_cu_destroy_ext_mem_(snapshot_ext_mem_);snapshot_ext_mem_=nullptr;
+            snapshot_ptr_=0;PopCtx();return false;
+        }
+        if(!RegisterDesktopSecondSlot()){
+            pfn_cu_mem_free_(snapshot_ptr_);snapshot_ptr_=0;
+            pfn_cu_destroy_ext_mem_(snapshot_ext_mem_);snapshot_ext_mem_=nullptr;
+            PopCtx();return false;
+        }
+        snapshot_bytes_=size_t(bytes);
+        PopCtx();return true;
+    }
+
     // A second registered input in the same session, owned by the reader.
+    // Compatibility fallback for devices that cannot import another allocation.
     bool EnableDesktopSnapshot() {
         if (!ready_ || !desktop_pitch_ || snapshot_ptr_ || !PushCtx()) return false;
         auto alloc=reinterpret_cast<CUresult (*)(CUdeviceptr*,size_t)>(::dlsym(cuda_lib_,"cuMemAlloc_v2"));
@@ -317,20 +347,14 @@ public:
         uint64_t bytes=uint64_t(desktop_pitch_)*height_*3/2;
         if (!alloc || !snapshot_copy_ || !snapshot_sync_ || !bytes || bytes>64u*1024u*1024u ||
             alloc(&snapshot_ptr_,size_t(bytes))!=CUDA_SUCCESS) {snapshot_ptr_=0;PopCtx();return false;}
-        NV_ENC_REGISTER_RESOURCE reg{};
-        reg.version=NV_ENC_REGISTER_RESOURCE_VER;
-        reg.resourceType=NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
-        reg.width=width_;reg.height=height_;reg.pitch=desktop_pitch_;
-        reg.resourceToRegister=reinterpret_cast<void*>(snapshot_ptr_);
-        reg.bufferFormat=NV_ENC_BUFFER_FORMAT_NV12;reg.bufferUsage=NV_ENC_INPUT_IMAGE;
-        if(nv_fns_.nvEncRegisterResource(eyes_[0].encoder,&reg)!=NV_ENC_SUCCESS){
+        if(!RegisterDesktopSecondSlot()){
             pfn_cu_mem_free_(snapshot_ptr_);snapshot_ptr_=0;PopCtx();return false;
         }
-        snapshot_registered_=reg.registeredResource;snapshot_bytes_=size_t(bytes);
+        snapshot_bytes_=size_t(bytes);
         PopCtx();return true;
     }
     bool CopyDesktopSnapshot(){
-        if(!ready_ || !snapshot_registered_ || !PushCtx())return false;
+        if(!ready_ || !snapshot_registered_ || snapshot_ext_mem_ || !snapshot_copy_ || !snapshot_sync_ || !PushCtx())return false;
         auto rc=snapshot_copy_(snapshot_ptr_,dev_ptr_,snapshot_bytes_);
         auto synced=snapshot_sync_(nullptr);
         PopCtx();return rc==CUDA_SUCCESS && synced==CUDA_SUCCESS;
@@ -340,13 +364,13 @@ public:
     // context and writes the same imported NV12 buffer. Never expose the
     // device pointer to a different context or allow VR callers to use it.
     template <typename Fn>
-    int WithDesktopCuda(Fn&& fn) {
-        if (!ready_ || !desktop_pitch_ || !PushCtx()) return -1;
+    int WithDesktopCuda(Fn&& fn, bool second=false) {
+        if (!ready_ || !desktop_pitch_ || (second && !snapshot_ext_mem_) || !PushCtx()) return -1;
         struct PopGuard {
             DirectStereoNvenc* self;
             ~PopGuard() { self->PopCtx(); }
         } guard{this};
-        return fn(cuda_lib_, dev_ptr_, width_, height_, desktop_pitch_);
+        return fn(cuda_lib_, second?snapshot_ptr_:dev_ptr_, width_, height_, desktop_pitch_);
     }
 
     void Shutdown() {
@@ -358,6 +382,8 @@ public:
         snapshot_registered_=nullptr;
         if(snapshot_ptr_ && pfn_cu_mem_free_)pfn_cu_mem_free_(snapshot_ptr_);
         snapshot_ptr_=0;snapshot_bytes_=0;
+        if(snapshot_ext_mem_ && pfn_cu_destroy_ext_mem_)pfn_cu_destroy_ext_mem_(snapshot_ext_mem_);
+        snapshot_ext_mem_=nullptr;
         for (int eye = 0; eye < 2; ++eye) {
             auto& s = eyes_[eye];
             if (s.encoder) {
@@ -400,6 +426,17 @@ public:
     }
 
 private:
+    bool RegisterDesktopSecondSlot(){
+        NV_ENC_REGISTER_RESOURCE reg{};
+        reg.version=NV_ENC_REGISTER_RESOURCE_VER;
+        reg.resourceType=NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
+        reg.width=width_;reg.height=height_;reg.pitch=desktop_pitch_;
+        reg.resourceToRegister=reinterpret_cast<void*>(snapshot_ptr_);
+        reg.bufferFormat=NV_ENC_BUFFER_FORMAT_NV12;reg.bufferUsage=NV_ENC_INPUT_IMAGE;
+        if(nv_fns_.nvEncRegisterResource(eyes_[0].encoder,&reg)!=NV_ENC_SUCCESS)return false;
+        snapshot_registered_=reg.registeredResource;
+        return true;
+    }
     struct EyeSession {
         void* encoder = nullptr;
         NV_ENC_REGISTERED_PTR registered = nullptr;
@@ -659,6 +696,7 @@ private:
     CUexternalMemory ext_mem_ = nullptr;
     CUdeviceptr dev_ptr_ = 0;
     CUdeviceptr snapshot_ptr_=0;
+    CUexternalMemory snapshot_ext_mem_=nullptr;
     NV_ENC_REGISTERED_PTR snapshot_registered_=nullptr;
     size_t snapshot_bytes_=0;
     CUresult (*snapshot_copy_)(CUdeviceptr,CUdeviceptr,size_t)=nullptr;
