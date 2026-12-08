@@ -210,7 +210,7 @@ impl Settings {
         c.vr_height = self.vr_height.clamp(320, 8192) & !1;
         c.vr_fps = self.vr_fps;
         c.vr_bitrate_kbps = self.vr_bitrate_kbps.max(20_000);
-        c.p4u_tcp_max_bitrate_kbps = self.p4u_tcp_max_bitrate_kbps.clamp(20_000, 600_000);
+        c.p4u_tcp_max_bitrate_kbps = self.p4u_tcp_max_bitrate_kbps.clamp(20_000, pico_connect_linux::session::MAX_VR_BITRATE_KBPS);
         c.vr_resolution_preset = self.vr_resolution_preset.clone();
         c.vr_frame_source = self.vr_frame_source;
         c.asw_enabled = self.asw_enabled;

@@ -1,10 +1,11 @@
 use rune::{Drag, El, Phase, Tx, col, el, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Kit, NumberField};
+use rune_kit::{Button, ButtonVariant, Kit, NumberField, TextInput};
+use pico_connect_linux::desktop::input::DesktopInputTuning;
 
 use pico_connect_linux::desktop::pch_portal::PchEdge;
 
 use crate::state::Gui;
-use crate::ui::{Tone, group, item, mono, muted, page, pill, row_pad, seg, switch};
+use crate::ui::{Tone, group, item, mono, muted, page, pill, row_pad, seg, select, select_owned, slider, switch, tag};
 
 const EDGES: [PchEdge; 5] = [
     PchEdge::All,
@@ -16,7 +17,11 @@ const EDGES: [PchEdge; 5] = [
 const PREVIEW_W: f32 = 560.0;
 const PREVIEW_H: f32 = 170.0;
 
-pub fn view(s: &Gui, k: &Kit) -> El {
+pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
+    let c = &s.cfg;
+    let desktop_type = pico_connect_linux::desktop::backend::session_name();
+    let environment = group(k, s.t("桌面环境", "Desktop environment"), None, vec![item(k, s.t("检测到的会话", "Detected session"), muted(k, desktop_type))]);
+    let restart = || tag(k, s.t("重启服务后生效", "Applies on restart"));
     // ---- Edge crossing -----------------------------------------------------------------
     let on = s.cfg.pch_edge_capture;
     let state = if !on {
@@ -81,144 +86,68 @@ pub fn view(s: &Gui, k: &Kit) -> El {
         edge_rows,
     );
 
-    // ---- Displays ----------------------------------------------------------------------
-    let mut disp_rows = vec![
-        item(
-            k,
-            s.t("键鼠共享", "Keyboard & mouse sharing"),
-            switch(k, s.cfg.pch_enabled, |s| {
-                s.cfg.pch_enabled = !s.cfg.pch_enabled;
-                s.push_pch_enabled();
-            }),
-        ),
-        item(
-            k,
-            s.t(
-                "触屏输入（扳机 / 捏合按触摸处理）",
-                "Touch input (trigger / pinch act as touch)",
-            ),
-            switch(k, s.cfg.desktop_touch, |s| {
-                s.cfg.desktop_touch = !s.cfg.desktop_touch;
-                s.push_touch_input();
-            }),
-        ),
-        item(
-            k,
-            s.t("同步系统显示布局", "Sync system display layout"),
-            switch(k, s.cfg.sync_layout_to_os, |s| {
-                s.cfg.sync_layout_to_os = !s.cfg.sync_layout_to_os;
-                s.push_sync_layout_to_os();
-            }),
-        ),
-        row()
-            .w_full()
-            .padding(16.0)
-            .justify_center()
-            .child(layout_preview(s, k)),
-    ];
-    for (i, d) in s.displays_edit.iter().enumerate() {
-        let (w, h) = d
-            .current_resolution
-            .as_ref()
-            .map_or((1920, 1080), |r| (r.width as u32, r.height as u32));
-        let virt = d.display_type
-            == pico_connect_linux::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePicoVirtual
-                as i32
-            || d.display_id.starts_with("virtual-");
-        let Some((fx, fy)) = s.origin_fields.get(i) else {
-            continue;
-        };
-        let field = |f: &rune_kit::NumberFieldState, x: bool| {
-            NumberField::new(f)
-                .on_edit(move |s: &mut Gui| {
-                    let p = &mut s.origin_fields[i];
-                    if x { &mut p.0 } else { &mut p.1 }
-                })
-                .integer()
-                .step(10.0)
-                .prefix(if x { "X " } else { "Y " })
-                .on_change(move |s: &mut Gui, v| {
-                    if let (Some(v), Some(d)) = (v, s.displays_edit.get_mut(i)) {
-                        if x {
-                            d.origin_x = v as f32
-                        } else {
-                            d.origin_y = v as f32
-                        }
-                    }
-                })
-                .build(k)
-                .w(104.0)
-                .key(format!("origin-{i}-{x}"))
-        };
-        let mut r = row()
-            .w_full()
-            .gap(10.0)
-            .center_y()
-            .child(crate::ui::dot(
-                if virt { k.c.bg_accent } else { k.c.text_faint },
-                7.0,
-            ))
-            .child(
-                col()
-                    .grow(1.0)
-                    .gap(2.0)
-                    .child(
-                        text(d.display_name.clone())
-                            .font(k.ty.ui_medium)
-                            .color(k.c.text_base),
-                    )
-                    .child(muted(k, format!("{}   {w}×{h}", d.display_id))),
-            )
-            .child(field(fx, true))
-            .child(field(fy, false));
-        if virt {
-            let id = d.display_id.clone();
-            r = r.child(
-                Button::new(s.t("关闭", "Close"))
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(move |s: &mut Gui| s.close_virtual_display(id.clone()))
-                    .build(k),
-            );
+    let mut primary_options = vec![("auto".to_owned(), s.t("自动（系统主屏）", "Auto (system primary)").to_owned())];
+    for d in &s.displays_edit {
+        let id = format!("output:{}", d.display_name);
+        if !primary_options.iter().any(|(key, _)| key == &id) {
+            let label = if let Some(res) = &d.current_resolution {
+                format!("{} · {}×{}", d.display_name, res.width as u32, res.height as u32)
+            } else { d.display_name.clone() };
+            primary_options.push((id, label));
         }
-        disp_rows.push(row_pad(r).key(format!("display-{}", d.display_id)));
     }
-    disp_rows.push(row_pad(
-        row()
-            .w_full()
-            .gap(8.0)
-            .child(
-                Button::new(s.t("同步到头显", "Send to headset"))
-                    .variant(ButtonVariant::Submit)
-                    .on_press(|s: &mut Gui| s.sync_layout_to_hmd())
-                    .build(k),
-            )
-            .child(
-                Button::new(s.t("应用到桌面", "Apply to desktop"))
-                    .variant(ButtonVariant::Outline)
-                    .on_press(|s: &mut Gui| s.apply_layout_to_os())
-                    .build(k),
-            )
-            .child(
-                Button::new(s.t("重新检测", "Rescan"))
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|s: &mut Gui| s.rescan_displays())
-                    .build(k),
-            )
-            .child(
-                Button::new(s.t("选择共享的显示器", "Choose shared monitors"))
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|s: &mut Gui| s.reselect_monitors())
-                    .build(k),
-            )
-            .child(spacer())
-            .child(
-                Button::new(s.t("新建虚拟显示器", "New virtual display"))
-                    .variant(ButtonVariant::Outline)
-                    .on_press(|s: &mut Gui| s.create_virtual_display())
-                    .build(k),
-            ),
-    ));
-    let displays = group(k, s.t("显示器", "Displays"), None, disp_rows);
+    let primary_current = c.primary_display.as_ref().map_or_else(|| "auto".to_owned(), |name| format!("output:{name}"));
+    if let Some(name) = &c.primary_display {
+        if !primary_options.iter().any(|(id, _)| id == &primary_current) {
+            primary_options.push((primary_current.clone(), format!("{} · {}", name, s.t("未检测到", "Not detected"))));
+        }
+    }
+    let mut settings_rows = vec![
+        item(k, s.t("虚拟显示器数量上限", "Maximum virtual displays"),
+            slider(k, "p4u-vdisp-max", c.max_virtual_displays as f32, 1.0..=31.0, 1.0, format!("{}", c.max_virtual_displays), |s, v, _| s.cfg.max_virtual_displays = v as usize)),
+        row_pad(muted(k, s.t("这是服务端上限，头显应用与合成器实际支持的数量可能更低。", "Server-side limit; headset and compositor limits may be lower."))),
+        item(k, s.t("主显示器", "Primary output"),
+            select_owned(s, k, layer, "p4u-primary-output", primary_options, &primary_current, |s, id| {
+                s.cfg.primary_display = id.strip_prefix("output:").map(str::to_owned);
+                s.sync_fields();
+            })),
+        item(k, s.t("Niri 原生触摸", "Niri native touch"), seg(k, &[s.t("自动", "Auto"), s.t("鼠标", "Mouse"), s.t("触摸", "Touch")],
+            Some(match c.touch_enabled { None => 0, Some(false) => 1, Some(true) => 2 }), |s, i| s.cfg.touch_enabled = match i { 1 => Some(false), 2 => Some(true), _ => None })),
+        item(k, s.t("原生触摸输出（空为主屏）", "Native touch output (empty = primary)"),
+            TextInput::new(&s.native_touch_output).on_edit(|s: &mut Gui| &mut s.native_touch_output)
+                .on_change(|s: &mut Gui, _| s.cfg.touch_output = { let value = s.native_touch_output.text.trim(); (!value.is_empty()).then(|| value.to_owned()) })
+                .width(Some(250.0)).build(k).key("p4u-touch-output")),
+    ];
+    if pico_connect_linux::desktop::backend::primary().name() != "niri" { settings_rows.truncate(3); }
+    else if s.modern_protocol() { settings_rows.push(item(k, s.t("实验性 Niri 反向键鼠共享", "Experimental Niri reverse input"), switch(k, c.experimental_niri_pch, |s| s.cfg.experimental_niri_pch = !s.cfg.experimental_niri_pch))); }
+    let settings = group(k, s.t("多屏与触控", "Multiple displays & touch"), Some(restart()), settings_rows);
+    let keys = [("none", None, s.t("禁用", "Disabled")), ("esc", Some(1), "Esc"), ("backspace", Some(14), "Backspace"), ("enter", Some(28), "Enter"), ("tab", Some(15), "Tab"), ("back", Some(158), "Back")];
+    let key_id = keys.iter().find(|v| v.1 == c.back_button_key).map_or("custom", |v| v.0);
+    let mut options: Vec<(&'static str, String)> = keys.iter().map(|v| (v.0, v.2.to_owned())).collect();
+    if key_id == "custom" { options.push(("custom", format!("evdev {}", c.back_button_key.unwrap_or_default()))); }
+    let mut input = vec![
+        item(k, s.t("返回键映射", "Controller Back key"), select(s, k, layer, "p4u-back-key", options, key_id, |s, id| {
+            if id != "custom" { if let Ok(key) = pico_connect_linux::desktop::input::parse_back_button_key(id) { s.cfg.back_button_key = key; } }
+        })),
+        item(k, s.t("GUI 覆盖输入参数", "Override input tuning in GUI"), switch(k, c.desktop_input_tuning.is_some(), |s| {
+            s.cfg.desktop_input_tuning = if s.cfg.desktop_input_tuning.is_some() { None } else { Some(DesktopInputTuning::default()) };
+        })),
+    ];
+    if let Some(t) = &c.desktop_input_tuning {
+        input.extend([
+            item(k, s.t("摇杆滚动", "Stick scrolling"), switch(k, t.scroll_enabled, |s| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_enabled = !t.scroll_enabled; } })),
+            item(k, s.t("滚动速度", "Scroll speed"), slider(k, "p4u-scroll-speed", t.scroll_speed as f32, 0.1..=5.0, 0.1, format!("{:.1}×", t.scroll_speed), |s, v, _| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_speed = v as f64; } })),
+            item(k, s.t("长推加速上限", "Held-stick acceleration"), slider(k, "p4u-scroll-accel", t.scroll_acceleration as f32, 1.0..=10.0, 0.5, format!("{:.1}×", t.scroll_acceleration), |s, v, _| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_acceleration = v as f64; } })),
+            item(k, s.t("反转纵向滚动", "Invert vertical scrolling"), switch(k, t.invert_scroll_y, |s| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.invert_scroll_y = !t.invert_scroll_y; } })),
+            item(k, s.t("摇杆轴映射", "Stick axes"), seg(k, &[s.t("自动", "Auto"), s.t("正常", "Normal"), s.t("交换", "Swapped")], Some(match t.swap_axes { None => 0, Some(false) => 1, Some(true) => 2 }), |s, i| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.swap_axes = match i { 1 => Some(false), 2 => Some(true), _ => None }; } })),
+            item(k, s.t("长按右键阈值", "Long press for right click"), slider(k, "p4u-long-press", t.long_press_ms as f32, 100.0..=2000.0, 50.0, format!("{} ms", t.long_press_ms), |s, v, _| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.long_press_ms = v as u64; } })),
+        ]);
+    } else {
+        input.push(row_pad(muted(k, s.t("关闭时保留 PICO_JOYSTICK_* / PICO_LONG_PRESS_MS 环境配置。", "When off, PICO_JOYSTICK_* / PICO_LONG_PRESS_MS environment settings remain in effect."))));
+    }
+    input.push(row_pad(muted(k, s.t("头显请求屏幕键盘：KWin 使用系统输入法，niri / wlroots 使用已安装的 wvkbd。未安装时保持普通键盘透传。", "Headset screen-keyboard requests use KWin input method or installed wvkbd on niri/wlroots. Normal keyboard passthrough remains available without an OSK."))));
+    let input = group(k, s.t("手柄与鼠标", "Controller & mouse"), Some(restart()), input);
+    let displays = display_manager(s, k, layer);
 
     // ---- Touch pad ---------------------------------------------------------------------
     let pad = col()
@@ -327,9 +256,175 @@ pub fn view(s: &Gui, k: &Kit) -> El {
     page(
         k,
         s.t("桌面与键鼠", "Desktop & Input"),
-        None,
-        vec![edge, displays, touch],
+        Some(Button::new(s.t("应用并重启服务", "Apply and restart")).variant(ButtonVariant::Submit).on_press(|s: &mut Gui| s.restart_service()).build(k)),
+        if s.modern_protocol() { vec![environment, displays, settings, input, edge, touch] } else { vec![environment, displays, settings, input] },
     )
+}
+
+/// Unified physical and virtual display management.
+pub fn display_manager(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
+    let mut disp_rows = vec![
+        item(
+            k,
+            s.t(
+                "触屏输入（扳机 / 捏合按触摸处理）",
+                "Touch input (trigger / pinch act as touch)",
+            ),
+            switch(k, s.cfg.desktop_touch, |s| {
+                s.cfg.desktop_touch = !s.cfg.desktop_touch;
+                s.push_touch_input();
+            }),
+        ),
+        item(
+            k,
+            s.t("同步系统显示布局", "Sync system display layout"),
+            switch(k, s.cfg.sync_layout_to_os, |s| {
+                s.cfg.sync_layout_to_os = !s.cfg.sync_layout_to_os;
+                s.push_sync_layout_to_os();
+            }),
+        ),
+    ];
+    if s.modern_protocol() { disp_rows.insert(0, item(k, s.t("键鼠共享", "Keyboard & mouse sharing"), switch(k, s.cfg.pch_enabled, |s| { s.cfg.pch_enabled = !s.cfg.pch_enabled; s.push_pch_enabled(); }))); }
+    disp_rows.push(row().w_full().padding(16.0).justify_center().child(layout_preview(s, k)));
+    for (i, d) in s.displays_edit.iter().enumerate() {
+        let (w, h) = d
+            .current_resolution
+            .as_ref()
+            .map_or((1920, 1080), |r| (r.width as u32, r.height as u32));
+        let virt = d.display_type
+            == pico_connect_linux::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePicoVirtual
+                as i32
+            || d.display_id.starts_with("virtual-");
+        let Some((fx, fy)) = s.origin_fields.get(i) else {
+            continue;
+        };
+        let field = |f: &rune_kit::NumberFieldState, x: bool| {
+            NumberField::new(f)
+                .on_edit(move |s: &mut Gui| {
+                    let p = &mut s.origin_fields[i];
+                    if x { &mut p.0 } else { &mut p.1 }
+                })
+                .integer()
+                .step(10.0)
+                .prefix(if x { "X " } else { "Y " })
+                .on_change(move |s: &mut Gui, v| {
+                    if let (Some(v), Some(d)) = (v, s.displays_edit.get_mut(i)) {
+                        if x {
+                            d.origin_x = v as f32
+                        } else {
+                            d.origin_y = v as f32
+                        }
+                    }
+                })
+                .build(k)
+                .w(104.0)
+                .key(format!("origin-{i}-{x}"))
+        };
+        let mut r = row()
+            .w_full()
+            .gap(10.0)
+            .center_y()
+            .child(crate::ui::dot(
+                if virt { k.c.bg_accent } else { k.c.text_faint },
+                7.0,
+            ))
+            .child(
+                col()
+                    .grow(1.0)
+                    .gap(2.0)
+                    .child(
+                        text(d.display_name.clone())
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base),
+                    )
+                    .child(muted(k, format!("{}   {w}×{h}", d.display_id))),
+            )
+            .child(field(fx, true))
+            .child(field(fy, false));
+        if virt {
+            let id = d.display_id.clone();
+            r = r.child(
+                Button::new(s.t("关闭", "Close"))
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(move |s: &mut Gui| s.close_virtual_display(id.clone()))
+                    .build(k),
+            );
+        }
+        disp_rows.push(row_pad(r).key(format!("display-{}", d.display_id)));
+    }
+    disp_rows.push(row_pad(
+        row()
+            .w_full()
+            .gap(8.0)
+            .child(
+                Button::new(s.t("同步到头显", "Send to headset"))
+                    .variant(ButtonVariant::Submit)
+                    .on_press(|s: &mut Gui| s.sync_layout_to_hmd())
+                    .build(k),
+            )
+            .child(
+                Button::new(s.t("应用到桌面", "Apply to desktop"))
+                    .variant(ButtonVariant::Outline)
+                    .on_press(|s: &mut Gui| s.apply_layout_to_os())
+                    .build(k),
+            )
+            .child(
+                Button::new(s.t("重新检测", "Rescan"))
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut Gui| s.rescan_displays())
+                    .build(k),
+            )
+            .child(
+                Button::new(s.t("选择共享的显示器", "Choose shared monitors"))
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut Gui| s.reselect_monitors())
+                    .build(k),
+            )
+            .child(spacer())
+            .child(
+                Button::new(s.t("新建虚拟显示器", "New virtual display"))
+                    .variant(ButtonVariant::Outline)
+                    .on_press(|s: &mut Gui| s.create_virtual_display())
+                    .build(k),
+            ),
+    ));
+    {
+        let fps = s.cfg.desktop_fps.clamp(30, 120);
+        disp_rows.push(row_pad(muted(k, format!("{} · {fps} Hz", s.t("快速创建虚拟显示器", "Quick-create virtual displays")))));
+        disp_rows.push(row_pad(
+            row().gap(8.0)
+                .child(Button::new("1920×1080").variant(ButtonVariant::Outline).on_press(move |s: &mut Gui| s.create_virtual_display_with_mode(1920, 1080, fps)).build(k))
+                .child(Button::new("1200×1920").variant(ButtonVariant::Outline).on_press(move |s: &mut Gui| s.create_virtual_display_with_mode(1200, 1920, fps)).build(k))
+                .child(Button::new("2560×1440").variant(ButtonVariant::Outline).on_press(move |s: &mut Gui| s.create_virtual_display_with_mode(2560, 1440, fps)).build(k))
+                .child(Button::new("2160×2160").variant(ButtonVariant::Outline).on_press(move |s: &mut Gui| s.create_virtual_display_with_mode(2160, 2160, fps)).build(k)),
+        ));
+    }
+    // Only niri-controlled virtual DRM outputs support live resizing in the current backend.
+    if pico_connect_linux::desktop::backend::primary().name() == "niri" {
+        let virtuals: Vec<_> = s.displays_edit.iter().filter(|d| d.connected && d.display_name.starts_with("Virtual-") && d.display_type == pico_connect_linux::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePicoVirtual as i32).collect();
+        if let Some(target) = virtuals.iter().copied().find(|d| Some(d.display_id.as_str()) == s.resize_target.as_deref()).or_else(|| virtuals.first().copied()) {
+            let choices = virtuals.iter().map(|d| (d.display_id.clone(), format!("{} · {}", d.display_name, d.display_id))).collect();
+            disp_rows.push(item(k, s.t("调整虚拟显示器", "Resize virtual display"), select_owned(s, k, layer, "resize-virtual-target", choices, &target.display_id, |s,id| s.resize_target = Some(id.to_owned()))));
+            let mut modes: Vec<(String,String)> = target.resolution_list.iter().filter(|r| r.width.is_finite() && r.height.is_finite() && r.width >= 320.0 && r.width <= 4096.0 && r.height >= 240.0 && r.height <= 4096.0).map(|r| {
+                let label = format!("{}×{}", r.width as u32, r.height as u32);
+                (label.clone(), label)
+            }).collect();
+            for (w,h) in [(1920,1080),(1200,1920),(2560,1440),(2160,2160)] { let label = format!("{w}×{h}"); if !modes.iter().any(|(id,_)| id == &label) { modes.push((label.clone(),label)); } }
+            let mut seen = std::collections::HashSet::new();
+            modes.retain(|(id,_)| seen.insert(id.clone()));
+            let current = target.current_resolution.as_ref().map(|r| format!("{}×{}", r.width as u32, r.height as u32)).unwrap_or_default();
+            let target_id = target.display_id.clone();
+            disp_rows.push(item(k, s.t("分辨率（选择后应用）", "Resolution (apply on selection)"), select_owned(s,k,layer,"resize-virtual-mode",modes,&current,move |s,id| {
+                if let Some((w,h)) = id.split_once('×') && let (Ok(w),Ok(h)) = (w.parse::<u32>(), h.parse::<u32>()) {
+                    s.resize_virtual_display(target_id.clone(),w,h);
+                }
+            })));
+        }
+    }
+    if let Some((msg, ok)) = &s.st.display_resize_result {
+        disp_rows.push(row_pad(muted(k, format!("{}: {msg}", if *ok { s.t("已应用", "Applied") } else { s.t("失败", "Failed") }))));
+    }
+    group(k, s.t("显示器管理", "Display management"), None, disp_rows)
 }
 
 /// Scaled map of the desktop with the headset space to its right.

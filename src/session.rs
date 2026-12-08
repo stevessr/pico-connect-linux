@@ -30,7 +30,7 @@ use crate::desktop::cursor::CursorStyleObserver;
 use crate::desktop::display::{
     apply_os_display_layout, detect_displays, detect_logical_rects, set_pico_hmd_outputs_enabled,
 };
-use crate::desktop::input::{DesktopInputTuning, TouchConfig, VirtualInputDevice};
+use crate::desktop::input::{DesktopInputTuning, TouchConfig, VirtualInputDevice, is_headset_keyboard, is_input_reset};
 use crate::desktop::pch_portal::PchEdge;
 use crate::desktop::virtual_display::VirtualDisplayManager;
 use crate::media::audio::{
@@ -296,6 +296,19 @@ pub fn default_device_name() -> String {
 
 pub const DEFAULT_APP_VERSION: &str = "20.6.7.8";
 
+/// Protocol evidence is independent of hardware. 10.6.7 SDK descriptors include
+/// DynamicExtension but do not establish headset wire support or packet header length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProtocolProfile { Legacy10, Sdk1067, Modern20 }
+impl ProtocolProfile {
+    pub fn from_version(version: &str) -> Self {
+        if version == "10.6.7" || version.starts_with("10.6.7.") { Self::Sdk1067 }
+        else if version.starts_with("10.") { Self::Legacy10 } else { Self::Modern20 }
+    }
+    pub fn modern(self) -> bool { self == Self::Modern20 }
+    pub fn sdk_dynamic_extension(self) -> bool { self != Self::Legacy10 }
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -371,14 +384,10 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
-    /// Official PICO Connect v20.6.7 maximum VR bitrate per codec (`E(codec)` in `index.js`):
-    /// - AVC (H.264): 1000 Mbps (`1_000_000` kbps)
-    /// - HEVC (H.265) / AV1: 600 Mbps (`600_000` kbps)
+    /// User-configurable experimental ceiling, not a guarantee of codec or link throughput.
+    /// Official PICO Connect defaults are lower (AVC 1000 Mbps, HEVC/AV1 600 Mbps).
     pub fn max_vr_bitrate_kbps(&self) -> u32 {
-        match self.codec {
-            VideoCodecType::KH264 => 1_000_000,
-            _ => 600_000,
-        }
+        MAX_VR_BITRATE_KBPS
     }
 
     pub fn effective_bit_depth(&self) -> u32 {
@@ -406,7 +415,7 @@ impl ServerConfig {
         }
     }
 
-    fn reported_app_version(&self, peer_name: Option<&str>) -> &str {
+    pub fn reported_app_version(&self, peer_name: Option<&str>) -> &str {
         self.app_version_name.as_deref().unwrap_or_else(|| {
             if peer_name.is_some_and(is_p4u_device_name) {
                 "10.6.6"
@@ -416,14 +425,38 @@ impl ServerConfig {
         })
     }
 
+    pub fn protocol_profile(&self, peer_name: Option<&str>) -> ProtocolProfile {
+        ProtocolProfile::from_version(self.reported_app_version(peer_name))
+    }
+
+    /// Apply wire-compatible settings to a runtime copy, not the user's saved preferences.
+    pub fn restrict_protocol_features(&mut self, peer_name: Option<&str>) {
+        if !self.protocol_profile(peer_name).modern() {
+            self.pch_enabled = false;
+            self.pch_edge_capture = false;
+            self.dpvr_mode = false;
+            self.bit_depth_10 = false;
+            self.stream_live_gaze = false;
+        }
+    }
+
+    pub fn supports_eye_tracking(&self, peer_name: Option<&str>) -> bool {
+        device_supports_eye_tracking(peer_name)
+    }
+
+    pub fn uses_fixed_aadt(&self, peer_name: Option<&str>) -> bool {
+        peer_name.is_some_and(is_p4u_device_name)
+            || headset_uses_fixed_aadt_only(self.reported_app_version(peer_name))
+    }
+
     /// Wire packet type for the connected headset.
     ///
     /// The 10.6.6 PackageConfig descriptor ends at kDynamic (3); sending kDynamicExtension (4)
     /// leaves its decoder without a depacketizer.
-    fn headset_package_type(&self, peer_name: Option<&str>) -> PackageType {
+    pub fn headset_package_type(&self, peer_name: Option<&str>) -> PackageType {
         match self.package_type {
             PackageType::KDynamicExtension
-                if self.reported_app_version(peer_name) == "10.6.6" =>
+                if !self.protocol_profile(peer_name).modern() =>
             {
                 PackageType::KDynamic
             }
@@ -432,7 +465,7 @@ impl ServerConfig {
     }
 
     fn media_package(&self, peer_name: Option<&str>) -> VideoPacketFormat {
-        let legacy_dynamic = self.reported_app_version(peer_name) == "10.6.6";
+        let legacy_dynamic = !self.protocol_profile(peer_name).modern();
         VideoPacketFormat {
             kind: self.headset_package_type(peer_name),
             legacy_dynamic,
@@ -521,7 +554,7 @@ impl ServerConfig {
         };
         let (vr_w, vr_h) = self.effective_vr_resolution();
         let mbps = (self.vr_bitrate_kbps / 1000).clamp(20, self.max_vr_bitrate_kbps() / 1000);
-        let bit_depth = self.effective_bit_depth();
+        let bit_depth = if self.protocol_profile(peer_name).modern() { self.effective_bit_depth() } else { 8 };
         let sharpen = (self.sharpen_rate.min(95) as f64) / 100.0;
         let gamma = if self.gamma.is_finite() {
             self.gamma.clamp(0.5, 1.5)
@@ -652,8 +685,12 @@ impl ServerConfig {
     /// connecting. So announce `dpMode = 0` while connecting and only announce the real DP mode
     /// (via `UpdateDeviceStateEvent`) when a DP-VR session actually starts.
     pub fn connection_config_json(&self, announce_dp: bool) -> String {
+        self.connection_config_json_for(announce_dp, None)
+    }
+
+    pub fn connection_config_json_for(&self, announce_dp: bool, peer_name: Option<&str>) -> String {
         let mut v: serde_json::Value =
-            serde_json::from_str(&self.default_config_json()).unwrap_or_default();
+            serde_json::from_str(&self.default_config_json_for(peer_name)).unwrap_or_default();
         if !announce_dp && let Some(game) = v.get_mut("game").and_then(|g| g.as_object_mut()) {
             game.insert("dpMode".to_string(), serde_json::json!(0));
         }
@@ -664,14 +701,21 @@ impl ServerConfig {
     /// `connect`, `audio`), verified directly from `InitializePICOConnectInfoEvent` in official
     /// `PICOConnect-v20.6.7.8` Electron `app.asar` (`lp(e)` / `up(e)` / `pp(e)`).
     pub fn default_config_json(&self) -> String {
+        self.default_config_json_for(None)
+    }
+
+    pub fn default_config_json_for(&self, peer_name: Option<&str>) -> String {
+        let modern = self.protocol_profile(peer_name).modern();
+        let mut wire_cfg = self.clone();
+        wire_cfg.restrict_protocol_features(peer_name);
         let desk_sharpen = (self.desktop_sharpen_rate.min(95) as f64) / 100.0;
 
         serde_json::json!({
-            "game": self.default_game_config_value(),
+            "game": wire_cfg.default_game_config_value_for(peer_name),
             "desktop": {
                 "sharpenRate": desk_sharpen,
                 "mipmapBias": -0.25,
-                "clipboard": true,
+                "clipboard": modern,
                 "privacyMode": false
             },
             "connect": {
@@ -679,7 +723,7 @@ impl ServerConfig {
                 "verification": false,
                 "token": "",
                 "confirmWirelessConnect": false,
-                "autoKmReverseControl": self.pch_enabled
+                "autoKmReverseControl": modern && self.pch_enabled
             },
             "audio": self.default_audio_config_value(),
             "virtualDisplays": []
@@ -749,6 +793,11 @@ pub struct PeerSession {
     pch_input_rx: Option<broadcast::Receiver<InputDeviceEvent>>,
     /// True while PC's Wayland InputCapture holds the cursor and requested PCH handover to HMD.
     pch_requested_by_pc: bool,
+    // Do not inject a desktop IME event into an exclusive PCH capture. Replay it only
+    // after the capture backend acknowledges that Linux owns keyboard focus again.
+    pch_keyboard_pending: Vec<InputDeviceEvent>,
+    screen_keyboard: crate::desktop::keyboard::ScreenKeyboard,
+    pch_keyboard_releasing: bool,
     /// Timestamp when the current PCH reverse-control handover started (grace period against initial edge hover).
     pch_activated_at: Option<Instant>,
     /// True once the HMD cursor has exited the PC desktop window (`HOVER_EXIT` or `inDisplayRegion=false`).
@@ -854,7 +903,9 @@ impl PeerSession {
         if let Some(tuning) = &cfg.desktop_input_tuning { input.apply_input_tuning(tuning); }
         input.set_back_button_key(cfg.back_button_key);
         input.set_layout(&initial_displays);
-        input.set_touch_mode(cfg.desktop_touch);
+        if cfg.desktop_touch {
+            input.switch_touch_mode(true, &initial_displays);
+        }
         let (vdisp_done_tx, vdisp_done_rx) = mpsc::unbounded_channel();
         Self {
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
@@ -870,6 +921,9 @@ impl PeerSession {
             tracking_cmd_tx: None,
             pch_input_rx: None,
             pch_requested_by_pc: false,
+            pch_keyboard_pending: Vec::new(),
+            screen_keyboard: Default::default(),
+            pch_keyboard_releasing: false,
             pch_activated_at: None,
             pch_left_pc_window: false,
             stop_rx,
@@ -943,7 +997,7 @@ impl PeerSession {
             return;
         }
         self.render_size_device = device;
-        if !self.hmd_uses_fixed_aadt_only() {
+        if !self.hmd_device_info.as_ref().is_some_and(|d| is_p4u_device_name(&d.device_name)) {
             return;
         }
         let size = (P4U_PER_EYE_RES, P4U_PER_EYE_RES);
@@ -1030,13 +1084,13 @@ impl PeerSession {
                     desktop_width: w,
                     desktop_height: h,
                 };
-                self.displays.push(vdisp.clone());
+                self.displays = crate::desktop::virtual_display::merge_display_lists(std::mem::take(&mut self.displays), vec![vdisp.clone()]);
                 self.sync_displays_to_runtime();
                 push_runtime_log(
                     &self.status,
                     format!("Created virtual display: {}", vdisp.display_name),
                 );
-                if !self.is_legacy_10_6_6() {
+                if !self.uses_legacy_protocol() {
                     let _ = self
                         .send_switch_notify(event_types::PCH_WINDOW_MAP, &map_ev)
                         .await;
@@ -1085,8 +1139,12 @@ impl PeerSession {
                 .map(|d| (d.device_name.clone(), d.device_os_type.clone()))
                 .unwrap_or_else(|| ("PICO HMD".to_string(), "Android".to_string()));
             let hmd_model = crate::headset::HeadsetModel::from_device_name(&hmd_name);
+            if guard.connected_peer.as_ref().map(|p| p.session_id) != Some(self.session_id) {
+                guard.clear_telemetry();
+            }
             guard.connected_peer = Some(ConnectedPeerInfo {
                 session_id: self.session_id,
+                protocol_version: self.cfg.reported_app_version(Some(&hmd_name)).to_owned(),
                 hmd_name,
                 hmd_model,
                 hmd_os,
@@ -1098,12 +1156,22 @@ impl PeerSession {
         }
     }
 
+    fn record_telemetry(&self, update: impl FnOnce(&mut crate::runtime::RuntimeState)) {
+        if let Some(st) = &self.status
+            && let Ok(mut guard) = st.write()
+            && guard.connected_peer.as_ref().map(|p| p.session_id) == Some(self.session_id)
+        {
+            update(&mut guard);
+        }
+    }
+
     fn clear_connected_status(&self) {
         if let Some(st) = &self.status
             && let Ok(mut guard) = st.write()
             && guard.connected_peer.as_ref().map(|p| p.session_id) == Some(self.session_id)
         {
             guard.connected_peer = None;
+            guard.clear_telemetry();
         }
     }
 
@@ -1130,9 +1198,12 @@ impl PeerSession {
     }
 
     /// Tell the VR hub the headset model (controller pose offsets follow it).
-    fn sync_controller_model(&self) {
+    fn sync_controller_model(&mut self) {
         if let Some(d) = &self.hmd_device_info {
             self.vr_hub.set_hmd_device_name(&d.device_name);
+            let was_dp = self.cfg.dpvr_mode;
+            self.cfg.restrict_protocol_features(Some(&d.device_name));
+            if was_dp && !self.cfg.dpvr_mode && self.active_vr.is_none() { self.apply_cfg_to_vr_driver(); }
         }
     }
 
@@ -1144,12 +1215,9 @@ impl PeerSession {
         }
     }
 
-    /// PICO Connect 10.6.6 (PICO 4 Ultra) reports swapped thumbstick axes in
-    /// `ControllerButtonEvent`; the desktop joystick scroll compensates for it.
-    fn is_legacy_10_6_6(&self) -> bool {
-        self.hmd_device_info
-            .as_ref()
-            .is_some_and(|d| is_p4u_device_name(&d.device_name))
+    /// The selected or auto-resolved 10.x wire profile (not the headset model).
+    fn uses_legacy_protocol(&self) -> bool {
+        !self.cfg.protocol_profile(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())).modern()
     }
 
     /// PICO 4 Ultra (10.6.6) has no eye-tracking hardware, so eye-tracking capability/state
@@ -1166,10 +1234,7 @@ impl PeerSession {
     /// expansion (`PipeConfig[0] = 1` Curve 1 for `< 3000`, `3` Curve 2 for `>= 3000`) without
     /// eye-tracked ET-AADT support.
     fn hmd_uses_fixed_aadt_only(&self) -> bool {
-        self.is_legacy_10_6_6()
-            || headset_uses_fixed_aadt_only(self.cfg.reported_app_version(
-                self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
-            ))
+        self.cfg.uses_fixed_aadt(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()))
     }
 
     /// Run the session event loop until the peer disconnects.
@@ -1282,10 +1347,10 @@ impl PeerSession {
                 } => {
                     match pinp {
                         Ok(mut ev) => {
-                            if self.app_connected && self.pch_requested_by_pc {
+                            if self.app_connected && self.pch_requested_by_pc && !self.pch_keyboard_releasing {
                                 // PICO Connect 10.6.6 `UInputDevice::ProcessEvent` reads `relative.x`
                                 // for `REL_WHEEL` (keycode 101), whereas v20.6.7+ uses `relative.y`.
-                                if self.is_legacy_10_6_6()
+                                if self.uses_legacy_protocol()
                                     && ev.r#type == InputDeviceType::KInputDeviceMouse as i32
                                     && ev.keycode == 101
                                     && let Some(ref mut rel) = ev.relative
@@ -1468,7 +1533,7 @@ impl PeerSession {
                     }
                 }
                 _ = clocksync_tick.tick() => {
-                    if self.peer_connected && !self.is_legacy_10_6_6() {
+                    if self.peer_connected && !self.uses_legacy_protocol() {
                         let req = ClockSyncReq {
                             sequence: clock_seq,
                             t1_us: now_us(),
@@ -1521,6 +1586,7 @@ impl PeerSession {
         self.restore_dp_output().await;
         self.vr_hub.set_stream_encoder(0, 0);
         self.vr_hub.reset_tracking_inputs();
+        self.vr_hub.reset_device_batteries();
         self.vr_abr_target_per_eye_kbps = 0;
         self.vr_abr_cur_per_eye_kbps = 0;
         self.vr_abr_codec_id = 0;
@@ -1530,6 +1596,7 @@ impl PeerSession {
             && guard.connected_peer.as_ref().map(|p| p.session_id) == Some(self.session_id)
         {
             guard.connected_peer = None;
+            guard.clear_telemetry();
         }
     }
 
@@ -1615,7 +1682,7 @@ impl PeerSession {
             external_device_info: Some(self.cfg.local_device_info()),
             connection_type: self.connection_type() as i32,
             state_type: PicoConnectStateType::KPicoConnectStateConnected as i32,
-            config_json_string: self.cfg.connection_config_json(announce),
+            config_json_string: self.cfg.connection_config_json_for(announce, self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())),
         };
         match self
             .send_switch_notify(event_types::UPDATE_DEVICE_STATE, &ev)
@@ -1667,6 +1734,7 @@ impl PeerSession {
     /// (e.g. before a KDE Wayland portal dialog pops up so the user can interact with it).
     async fn force_release_pch_to_pc(&mut self) {
         let was_active = self.pch_requested_by_pc;
+        self.pch_keyboard_releasing |= was_active && self.tracking_cmd_tx.is_some();
         self.pch_requested_by_pc = false;
         self.pch_activated_at = None;
         self.pch_left_pc_window = false;
@@ -1704,7 +1772,11 @@ impl PeerSession {
     }
 
     fn release_pch_on_disconnect(&mut self) {
+        self.screen_keyboard.close_owned();
+        self.pch_keyboard_pending.clear();
+        self.pch_keyboard_releasing = false;
         self.input.release_buttons();
+        self.input.release_headset_keys();
         if self.pch_requested_by_pc {
             self.pch_requested_by_pc = false;
             self.pch_activated_at = None;
@@ -1741,6 +1813,7 @@ impl PeerSession {
     }
 
     async fn return_pch_cursor_to_pc(&mut self, display_id: &str, norm_x: f32, norm_y: f32) {
+        self.pch_keyboard_releasing |= self.pch_requested_by_pc && self.tracking_cmd_tx.is_some();
         self.pch_requested_by_pc = false;
         self.pch_activated_at = None;
         self.pch_left_pc_window = false;
@@ -1798,6 +1871,45 @@ impl PeerSession {
         }
     }
 
+    fn route_headset_input_device(&mut self, ev: InputDeviceEvent) {
+        if is_input_reset(&ev) {
+            self.pch_keyboard_pending.clear();
+            // On activation all injected keys were released. Do not send an artificial
+            // mouse or keyboard release into an active compositor capture.
+            if !self.pch_requested_by_pc && !self.pch_keyboard_releasing {
+                self.input.handle_input_device(&ev);
+            }
+            return;
+        }
+        if self.pch_requested_by_pc || self.pch_keyboard_releasing {
+            if !is_headset_keyboard(&ev) {
+                return;
+            }
+            if !self.pch_keyboard_releasing {
+                let Some(tx) = &self.tracking_cmd_tx else { return; };
+                if tx.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None }).is_err() {
+                    return;
+                }
+                self.pch_keyboard_releasing = true;
+            }
+            // Bound the queue even if a capture backend fails to acknowledge release.
+            if self.pch_keyboard_pending.len() < 256 {
+                self.pch_keyboard_pending.push(ev);
+            } else {
+                self.pch_keyboard_pending.clear();
+            }
+            return;
+        }
+        self.input.handle_input_device(&ev);
+    }
+
+    fn finish_pch_keyboard_release(&mut self) {
+        self.pch_keyboard_releasing = false;
+        for ev in std::mem::take(&mut self.pch_keyboard_pending) {
+            self.input.handle_input_device(&ev);
+        }
+    }
+
     async fn send_haptic_event(&self, ev: &ControllerVibrationEvent) -> anyhow::Result<()> {
         if let Some(ch) = self.vr_event_channel {
             let em = make_event_message(event_types::CONTROLLER_VIBRATION, ev);
@@ -1808,6 +1920,7 @@ impl PeerSession {
     }
 
     async fn apply_tracking_cmd(&mut self, cmd: TrackingControlCmd) -> anyhow::Result<()> {
+        let apply_os_layout = matches!(&cmd, TrackingControlCmd::UpdateDisplayLayout(_));
         match cmd {
             TrackingControlCmd::SetFaceTracking { enable, mode } => {
                 self.cfg.enable_face_tracking = enable;
@@ -1890,7 +2003,20 @@ impl PeerSession {
                 )
                 .await?;
             }
-            TrackingControlCmd::PushConfigJson(contents) => {
+            TrackingControlCmd::PushConfigJson(mut contents) => {
+                if self.uses_legacy_protocol() && let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&contents) {
+                    if let Some(game) = json.get_mut("game").and_then(|v| v.as_object_mut()) {
+                        game.insert("dpMode".into(), serde_json::json!(0));
+                        game.insert("bitDepth".into(), serde_json::json!(8));
+                    }
+                    if let Some(connect) = json.get_mut("connect").and_then(|v| v.as_object_mut()) {
+                        connect.insert("autoKmReverseControl".into(), serde_json::json!(false));
+                    }
+                    if let Some(desktop) = json.get_mut("desktop").and_then(|v| v.as_object_mut()) {
+                        desktop.insert("clipboard".into(), serde_json::json!(false));
+                    }
+                    contents = json.to_string();
+                }
                 let ev = ChangeConfigEvent { contents };
                 self.send_switch_notify(event_types::CHANGE_CONFIG, &ev)
                     .await?;
@@ -1913,6 +2039,7 @@ impl PeerSession {
             }
             TrackingControlCmd::SetPchEnabled(enable) => {
                 self.cfg.pch_enabled = enable;
+                if self.uses_legacy_protocol() { return Ok(()); }
                 let ev = PchEnableEvent { enable };
                 self.send_switch_notify(event_types::PCH_ENABLE, &ev)
                     .await?;
@@ -1926,11 +2053,18 @@ impl PeerSession {
                 active,
                 show_cursor: _,
             } => {
+                if self.uses_legacy_protocol() {
+                    if active { if let Some(tx) = &self.tracking_cmd_tx { let _ = tx.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None }); } }
+                    return Ok(());
+                }
                 if !self.app_connected {
                     return Ok(());
                 }
                 if active {
+                    self.pch_keyboard_pending.clear();
+                    self.pch_keyboard_releasing = false;
                     self.input.release_buttons();
+                    self.input.release_headset_keys();
                 }
                 self.pch_requested_by_pc = active;
                 self.pch_activated_at = if active { Some(Instant::now()) } else { None };
@@ -1952,6 +2086,7 @@ impl PeerSession {
                     .await?;
                 if !active {
                     self.release_hmd_input_device().await;
+                    self.finish_pch_keyboard_release();
                 }
                 if let Some(st) = &self.status
                     && let Ok(mut guard) = st.write()
@@ -1966,11 +2101,18 @@ impl PeerSession {
                 pos_x,
                 pos_y,
             } => {
+                if self.uses_legacy_protocol() {
+                    if active { if let Some(tx) = &self.tracking_cmd_tx { let _ = tx.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None }); } }
+                    return Ok(());
+                }
                 if !self.app_connected {
                     return Ok(());
                 }
                 if active {
+                    self.pch_keyboard_pending.clear();
+                    self.pch_keyboard_releasing = false;
                     self.input.release_buttons();
+                    self.input.release_headset_keys();
                 }
                 self.pch_requested_by_pc = active;
                 self.pch_activated_at = if active { Some(Instant::now()) } else { None };
@@ -1985,6 +2127,7 @@ impl PeerSession {
                     .await?;
                 if !active {
                     self.release_hmd_input_device().await;
+                    self.finish_pch_keyboard_release();
                 }
                 if let Some(st) = &self.status
                     && let Ok(mut guard) = st.write()
@@ -1998,12 +2141,16 @@ impl PeerSession {
             }
             TrackingControlCmd::ReleasePchCapture { .. } => {}
             TrackingControlCmd::SendPchInput(ev) => {
+                if self.uses_legacy_protocol() { return Ok(()); }
                 self.send_switch_notify(event_types::INPUT_DEVICE_EVENT, &ev)
                     .await?;
             }
-            TrackingControlCmd::UpdateDisplayLayout(displays) => {
+            TrackingControlCmd::UpdateDisplayLayout(displays) | TrackingControlCmd::RefreshDisplayList(displays) => {
+                let previous = self.displays_for_hmd(&self.displays);
+                let removed: Vec<String> = self.displays.iter().filter(|d| !displays.iter().any(|n| n.display_id == d.display_id && n.connected)).map(|d| d.display_id.clone()).collect();
+                self.stop_desktop_video_only(Some(&removed));
                 self.displays = displays.clone();
-                if self.cfg.sync_layout_to_os {
+                if apply_os_layout && self.cfg.sync_layout_to_os {
                     let displays_for_os = displays.clone();
                     match tokio::task::spawn_blocking(move || {
                         apply_os_display_layout(&displays_for_os)
@@ -2016,12 +2163,15 @@ impl PeerSession {
                     }
                 }
                 self.sync_displays_to_runtime();
+                if !self.app_connected { return Ok(()); }
                 let ev = UpdateDisplayLayoutEvent {
                     display_info: self.displays_for_hmd(&displays),
                 };
+                if !apply_os_layout && previous == ev.display_info { return Ok(()); }
                 self.send_switch_notify(event_types::UPDATE_DISPLAY_LAYOUT, &ev)
                     .await?;
-                if !self.is_legacy_10_6_6() {
+                self.notify_display_changes(&previous, &ev.display_info).await;
+                if !self.uses_legacy_protocol() {
                     for d in &displays {
                         let (w, h) = d
                             .current_resolution
@@ -2048,9 +2198,25 @@ impl PeerSession {
                     crate::i18n::tr("pushed display layout + PCHWindowMapEvent", "已推送显示器布局与 PCHWindowMapEvent")
                 );
             }
+            TrackingControlCmd::ResizeVirtualDisplay { session_id, display_id, resolution } => {
+                if session_id != self.session_id || !self.app_connected { return Ok(()); }
+                if !self.vdisp_mgr.is_virtual_display(&display_id).await { 
+                    self.record_telemetry(|st| st.display_resize_result = Some(("Virtual display no longer exists".into(), false)));
+                    return Ok(());
+                }
+                let resp = self.handle_set_display_resolution(SetDisplayResolutionRequest {
+                    request_id: Uuid::new_v4().to_string(), display_id, resolution: Some(resolution),
+                }).await;
+                let ok = resp.result.as_ref().is_some_and(|r| r.result_code == 0);
+                let message = if ok {
+                    let r = resp.resolution.as_ref().unwrap_or(&resolution);
+                    format!("{}: {}×{}", resp.display_id, r.width, r.height)
+                } else { resp.result.map(|r| r.description).unwrap_or_else(|| "Resize failed".into()) };
+                self.record_telemetry(|st| st.display_resize_result = Some((message, ok)));
+            }
             TrackingControlCmd::SetTouchInput(enable) => {
                 self.cfg.desktop_touch = enable;
-                self.input.set_touch_mode(enable);
+                self.input.switch_touch_mode(enable, &self.displays);
             }
             TrackingControlCmd::SetSyncLayoutToOs(enable) => {
                 self.cfg.sync_layout_to_os = enable;
@@ -2110,7 +2276,7 @@ impl PeerSession {
                 vr_height,
                 vr_fps,
             } => {
-                self.cfg.dpvr_mode = dpvr_mode;
+                self.cfg.dpvr_mode = dpvr_mode && !self.uses_legacy_protocol();
                 self.cfg.dpvr_clarity_mode = dpvr_clarity_mode.clamp(1, 3);
                 self.cfg.dpvr_rotation = dpvr_rotation.min(3);
                 self.cfg.dpvr_color_mode = dpvr_color_mode;
@@ -2135,7 +2301,7 @@ impl PeerSession {
                         external_device_info: Some(self.cfg.local_device_info()),
                         connection_type: self.connection_type() as i32,
                         state_type: PicoConnectStateType::KPicoConnectStateConnected as i32,
-                        config_json_string: self.cfg.connection_config_json(self.dp_announced),
+                        config_json_string: self.cfg.connection_config_json_for(self.dp_announced, self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())),
                     };
                     if let Err(e) = self
                         .send_switch_notify(event_types::UPDATE_DEVICE_STATE, &ev)
@@ -2298,6 +2464,7 @@ impl PeerSession {
     }
 
     async fn send_mouse_cursor_style(&mut self, style: MouseCursorStyle) -> anyhow::Result<()> {
+        if self.uses_legacy_protocol() { return Ok(()); }
         let ev = MouseCursorStyleEvent {
             style: style as i32,
         };
@@ -2943,7 +3110,7 @@ impl PeerSession {
                     connection_type: self.connection_type() as i32,
                     state_type: PicoConnectStateType::KPicoConnectStateIdle as i32,
                     app_info: Some(self.cfg.app_info(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()))),
-                    config_json_string: self.cfg.connection_config_json(self.dp_announced),
+                    config_json_string: self.cfg.connection_config_json_for(self.dp_announced, self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())),
                 };
                 self.reply_event(
                     reply_req_id,
@@ -2987,7 +3154,7 @@ impl PeerSession {
                     external_device_info: Some(self.cfg.local_device_info()),
                     connection_type: self.connection_type() as i32,
                     state_type: PicoConnectStateType::KPicoConnectStateConnected as i32,
-                    config_json_str: self.cfg.connection_config_json(self.dp_announced),
+                    config_json_str: self.cfg.connection_config_json_for(self.dp_announced, self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())),
                 };
                 self.reply_event(
                     reply_req_id,
@@ -3004,6 +3171,7 @@ impl PeerSession {
                 self.release_pch_on_disconnect();
                 self.stop_desktop_streaming();
                 self.stop_vr_streaming();
+                self.vr_hub.reset_device_batteries();
                 self.clear_connected_status();
                 push_runtime_log(
                     &self.status,
@@ -3046,7 +3214,7 @@ impl PeerSession {
                     .cloned()
                     .collect();
                 let detect = tokio::task::spawn_blocking(detect_displays);
-                let mut displays = if cached.is_empty() {
+                let displays = if cached.is_empty() {
                     detect.await.unwrap_or_default()
                 } else {
                     match tokio::time::timeout(Duration::from_secs(1), detect).await {
@@ -3062,16 +3230,7 @@ impl PeerSession {
                         }
                     }
                 };
-                let managed_outputs = self.vdisp_mgr.managed_output_names();
-                if !managed_outputs.is_empty() {
-                    displays.retain(|d| !managed_outputs.contains(&d.display_name));
-                }
-                for (vinfo, _) in self.vdisp_mgr.list_virtual_displays().await {
-                    if !displays.iter().any(|d| d.display_id == vinfo.display_id) {
-                        displays.push(vinfo);
-                    }
-                }
-                self.displays = displays;
+                self.displays = self.vdisp_mgr.merge_detected_displays(displays).await;
                 self.sync_displays_to_runtime();
                 info!(
                     count = self.displays.len(),
@@ -3098,7 +3257,7 @@ impl PeerSession {
                 )
                 .await?;
                 // Also register each display's desktop bounds for PCH edge-crossing mouse sharing
-                if !self.is_legacy_10_6_6() {
+                if !self.uses_legacy_protocol() {
                     for d in &self.displays.clone() {
                         let (w, h) = d
                             .current_resolution
@@ -3186,21 +3345,23 @@ impl PeerSession {
             }
             event_types::CLOSE_DISPLAY_REQ => {
                 let req = CloseDisplayRequest::decode(em.contents.as_slice())?;
-                let mut closed_any = false;
+                let previous = self.displays_for_hmd(&self.displays);
+                let mut closed_ids = Vec::new();
                 for did in &req.display_id {
                     if self.vdisp_mgr.close_virtual_display(did).await {
                         self.displays.retain(|d| d.display_id != *did);
-                        closed_any = true;
+                        closed_ids.push(did.clone());
                         push_runtime_log(&self.status, format!("Closed virtual display: {did}"));
                     }
                 }
-                if closed_any {
+                if !closed_ids.is_empty() {
+                    self.stop_desktop_video_only(Some(&closed_ids));
                     self.sync_displays_to_runtime();
                 }
                 let resp = CloseDisplayResponse {
                     request_id: req.request_id,
-                    result: ok_result(),
-                    display_id: req.display_id,
+                    result: if closed_ids.len() == req.display_id.len() { ok_result() } else { err_result(-1, "One or more virtual displays could not be closed") },
+                    display_id: closed_ids,
                 };
                 self.reply_event(
                     reply_req_id,
@@ -3209,6 +3370,8 @@ impl PeerSession {
                     &resp,
                 )
                 .await?;
+                let current = self.displays_for_hmd(&self.displays);
+                self.notify_display_changes(&previous, &current).await;
             }
             event_types::SET_DISPLAY_RESOLUTION_REQ => {
                 let req = SetDisplayResolutionRequest::decode(em.contents.as_slice())?;
@@ -3323,7 +3486,7 @@ impl PeerSession {
                         session_param: Some(session_param),
                         config_json: self
                             .cfg
-                            .connection_config_json(self.dp_announced)
+                            .connection_config_json_for(self.dp_announced, self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()))
                             .into_bytes(),
                         audio_config: Vec::new(),
                     };
@@ -3361,8 +3524,8 @@ impl PeerSession {
                 let req = SetPrivacyModeRequest::decode(em.contents.as_slice())?;
                 let resp = SetPrivacyModeResponse {
                     request_id: req.request_id,
-                    result: ok_result(),
-                    privacy_mode: req.privacy_mode,
+                    result: err_result(-1, "Privacy mode is not implemented on this capture backend"),
+                    privacy_mode: 0,
                 };
                 self.reply_event(
                     reply_req_id,
@@ -3421,11 +3584,20 @@ impl PeerSession {
                     self.input.handle_touch(&ev);
                 }
             }
-            event_types::INPUT_DEVICE_EVENT => {
-                if !self.pch_requested_by_pc
-                    && let Ok(ev) = InputDeviceEvent::decode(em.contents.as_slice())
+            event_types::TOGGLE_VIRTUAL_KEYBOARD => {
+                if let Ok(ev) = crate::proto::ps_rpc::pico_connect::ToggleVirtualKeyboardEvent::decode(em.contents.as_slice())
+                    && ev.state == 1 && self.app_connected && !self.active_desktop.is_empty() && !self.pch_requested_by_pc && !self.pch_keyboard_releasing
                 {
-                    self.input.handle_input_device(&ev);
+                    self.input.release_headset_keys();
+                    match self.screen_keyboard.toggle().await {
+                        Ok(message) => push_runtime_log(&self.status, message),
+                        Err(e) => push_runtime_log(&self.status, format!("Screen keyboard unavailable: {e:#}")),
+                    }
+                }
+            }
+            event_types::INPUT_DEVICE_EVENT => {
+                if let Ok(ev) = InputDeviceEvent::decode(em.contents.as_slice()) {
+                    self.route_headset_input_device(ev);
                 }
             }
             event_types::XR_SHELL_INPUT_BUTTON => {
@@ -3731,7 +3903,7 @@ impl PeerSession {
                         session_param: Some(session_param),
                         config_json: self
                             .cfg
-                            .connection_config_json(self.dp_announced)
+                            .connection_config_json_for(self.dp_announced, self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()))
                             .into_bytes(),
                         audio_config: Vec::new(),
                     };
@@ -3917,6 +4089,7 @@ impl PeerSession {
                         }
                     } else {
                         // HMD exited reverse control (e.g. cursor moved back onto a PC desktop window!)
+                        self.pch_keyboard_releasing |= self.pch_requested_by_pc && self.tracking_cmd_tx.is_some();
                         self.pch_requested_by_pc = false;
                         self.pch_activated_at = None;
                         self.pch_left_pc_window = false;
@@ -4120,6 +4293,16 @@ impl PeerSession {
                     debug!(cmd = %ev.command, "HMD DynamicCommandEvent");
                 }
             }
+            event_types::UPDATE_BODY_TRACKER_STATE => {
+                if let Ok(ev) = UpdateBodyTrackerStateEvent::decode(em.contents.as_slice()) {
+                    self.vr_hub.on_body_tracker_state(&ev);
+                }
+            }
+            event_types::UPDATE_BODY_TRACKING_STATE => {
+                if let Ok(ev) = UpdateBodyTrackingStateEvent::decode(em.contents.as_slice()) {
+                    self.vr_hub.on_body_tracking_state(&ev);
+                }
+            }
             event_types::DESKTOP_STREAMING_HMD => {
                 if let Ok(ev) = DesktopStreamingHmdEvent::decode(em.contents.as_slice()) {
                     debug!(
@@ -4128,11 +4311,23 @@ impl PeerSession {
                         speed = %ev.wireless_speed,
                         "DesktopStreamingHmdEvent"
                     );
+                    self.record_telemetry(|st| st.link_telemetry = Some((Instant::now(), ev)));
+                }
+            }
+            event_types::LOCATE_MOTION_TRACKER_DATA => {
+                if let Ok(ev) = crate::proto::ps_rpc::LocateMotionTrackerData::decode(em.contents.as_slice()) {
+                    self.record_telemetry(|st| st.record_tracker_locations(&ev));
+                }
+            }
+            event_types::MOTION_TRACKER_CONNECTION_STATE => {
+                if let Ok(ev) = crate::proto::ps_rpc::MotionTrackerConnectionStateChangedEvent::decode(em.contents.as_slice()) {
+                    self.record_telemetry(|st| st.record_tracker_connection(ev.tracker_id, ev.state));
                 }
             }
             event_types::UPDATE_STREAMING_STATISTICS => {
                 if let Ok(ev) = UpdateStreamingStatisticsEvent::decode(em.contents.as_slice()) {
                     trace!(ts = ev.timestamp_ms, "UpdateStreamingStatisticsEvent");
+                    self.record_telemetry(|st| st.stream_telemetry = Some((Instant::now(), ev)));
                 }
             }
             event_types::UPDATE_DESKTOP_STREAMING_STATISTICS => {
@@ -4145,11 +4340,17 @@ impl PeerSession {
                         delay_ms = ev.total_delay,
                         "UpdateDesktopStreamingStatisticsEvent"
                     );
+                    self.record_telemetry(|st| st.desktop_telemetry = Some((Instant::now(), ev)));
                 }
             }
             event_types::DEVICE_BATTERY_VOLUMES => {
                 if let Ok(ev) = DeviceBatteryVolumesEvent::decode(em.contents.as_slice()) {
                     self.vr_hub.on_battery_volumes(&ev);
+                }
+            }
+            event_types::CONTROLLER_STATE => {
+                if let Ok(ev) = ControllerStateEvent::decode(em.contents.as_slice()) {
+                    self.vr_hub.on_controller_state(&ev);
                 }
             }
             event_types::CONTROLLER_BUTTON => {
@@ -4160,7 +4361,7 @@ impl PeerSession {
                         && !self.pch_requested_by_pc
                     {
                         self.input
-                            .handle_controller_button(&ev, self.is_legacy_10_6_6());
+                            .handle_controller_button(&ev, self.uses_legacy_protocol());
                     }
                 }
             }
@@ -4207,6 +4408,26 @@ impl PeerSession {
         let raw_etype = String::from_utf8_lossy(&em.event_type);
         let etype = raw_etype.rsplit('.').next().unwrap_or(raw_etype.as_ref());
         match etype {
+            event_types::LOCATE_MOTION_TRACKER_DATA => {
+                if let Ok(ev) = crate::proto::ps_rpc::LocateMotionTrackerData::decode(em.contents.as_slice()) {
+                    self.record_telemetry(|st| st.record_tracker_locations(&ev));
+                }
+            }
+            event_types::MOTION_TRACKER_CONNECTION_STATE => {
+                if let Ok(ev) = crate::proto::ps_rpc::MotionTrackerConnectionStateChangedEvent::decode(em.contents.as_slice()) {
+                    self.record_telemetry(|st| st.record_tracker_connection(ev.tracker_id, ev.state));
+                }
+            }
+            event_types::UPDATE_STREAMING_STATISTICS => {
+                if let Ok(ev) = UpdateStreamingStatisticsEvent::decode(em.contents.as_slice()) {
+                    self.record_telemetry(|st| st.stream_telemetry = Some((Instant::now(), ev)));
+                }
+            }
+            event_types::UPDATE_DESKTOP_STREAMING_STATISTICS => {
+                if let Ok(ev) = UpdateDesktopStreamingStatisticsEvent::decode(em.contents.as_slice()) {
+                    self.record_telemetry(|st| st.desktop_telemetry = Some((Instant::now(), ev)));
+                }
+            }
             event_types::DEVICE_POSE => {
                 if let Ok(ev) = DevicePoseEvent::decode(em.contents.as_slice()) {
                     self.vr_hub.on_device_pose(&ev);
@@ -4226,7 +4447,7 @@ impl PeerSession {
                         && !self.pch_requested_by_pc
                     {
                         self.input
-                            .handle_controller_button(&ev, self.is_legacy_10_6_6());
+                            .handle_controller_button(&ev, self.uses_legacy_protocol());
                     }
                 }
             }
@@ -4555,7 +4776,7 @@ impl PeerSession {
             session_param: Some(session_param),
             config_json: self
                 .cfg
-                .connection_config_json(self.dp_announced)
+                .connection_config_json_for(self.dp_announced, self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()))
                 .into_bytes(),
             audio_config: Vec::new(),
         };
@@ -5035,7 +5256,7 @@ impl PeerSession {
         let _ = self
             .send_switch_notify(event_types::UPDATE_DISPLAY_LAYOUT, &layout_ev)
             .await;
-        if !self.is_legacy_10_6_6() {
+        if !self.uses_legacy_protocol() {
             for d in &self.displays.clone() {
                 let (w, h) = d
                     .current_resolution
@@ -5317,7 +5538,7 @@ impl PeerSession {
         let mut clamped_vr_bitrate = self.cfg.vr_bitrate_kbps.min(self.cfg.max_vr_bitrate_kbps());
         if self.hmd_uses_fixed_aadt_only() && !self.sender.is_usb() {
             // Cap the initial total bitrate on legacy Fixed-AADT Wi-Fi sessions.
-            clamped_vr_bitrate = clamped_vr_bitrate.min(self.cfg.p4u_tcp_max_bitrate_kbps.clamp(20_000, 600_000));
+            clamped_vr_bitrate = clamped_vr_bitrate.min(self.cfg.p4u_tcp_max_bitrate_kbps.clamp(20_000, MAX_VR_BITRATE_KBPS));
         }
         let per_eye_bitrate = (clamped_vr_bitrate / 2).max(5_000);
         let encode_fps = if self.cfg.asw_enabled {
@@ -5325,7 +5546,7 @@ impl PeerSession {
         } else {
             self.vr_driver_fps
         };
-        let is_10bit = self.cfg.effective_bit_depth() == 10;
+        let is_10bit = !self.uses_legacy_protocol() && self.cfg.effective_bit_depth() == 10;
         let bit_depth_proto = if is_10bit {
             VideoBitDepth::K10Bit as i32
         } else {
@@ -5712,6 +5933,29 @@ impl PeerSession {
     /// capture, the encoder and the headset run at one rate.
     /// The display list for the headset: monitors not shared in the ScreenCast dialog are
     /// left out (they could only show a placeholder), and refresh rates are capped.
+    /// APK forwards these notifications from PC to headset. Only emit changes,
+    /// retaining the canonical managed display ID instead of trusting an OS alias.
+    async fn notify_display_changes(&mut self, old: &[DisplayInfo], new: &[DisplayInfo]) {
+        use crate::proto::ps_rpc::pico_connect::{UpdateDisplayConnectedStateEvent, UpdateDisplayEvent, UpdateMainDisplayEvent};
+        let (removed, added, connection_changes) = display_change_sets(old, new);
+        for mut d in removed {
+            d.connected = false;
+            let _ = self.send_switch_notify(event_types::UPDATE_DISPLAY, &UpdateDisplayEvent { add_flag: false, display_info: Some(d.clone()) }).await;
+            let _ = self.send_switch_notify(event_types::UPDATE_DISPLAY_CONNECTED_STATE, &UpdateDisplayConnectedStateEvent { display_info: Some(d) }).await;
+        }
+        for d in added {
+            let _ = self.send_switch_notify(event_types::UPDATE_DISPLAY, &UpdateDisplayEvent { add_flag: true, display_info: Some(d.clone()) }).await;
+            let _ = self.send_switch_notify(event_types::UPDATE_DISPLAY_CONNECTED_STATE, &UpdateDisplayConnectedStateEvent { display_info: Some(d) }).await;
+        }
+        for d in connection_changes {
+            let _ = self.send_switch_notify(event_types::UPDATE_DISPLAY_CONNECTED_STATE, &UpdateDisplayConnectedStateEvent { display_info: Some(d) }).await;
+        }
+        let primary = |ds: &[DisplayInfo]| ds.iter().find(|d| d.main_display && d.connected).map(|d| d.display_id.clone());
+        if primary(old) != primary(new) {
+            let _ = self.send_switch_notify(event_types::UPDATE_MAIN_DISPLAY, &UpdateMainDisplayEvent { display_info: new.to_vec() }).await;
+        }
+    }
+
     fn displays_for_hmd(&self, displays: &[DisplayInfo]) -> Vec<DisplayInfo> {
         let shared = self.vdisp_mgr.shared_physical();
         let visible: Vec<DisplayInfo> = displays
@@ -5776,6 +6020,9 @@ impl PeerSession {
                 }
             }
         }
+        if stopped_any && self.active_desktop.is_empty() {
+            self.record_telemetry(|st| st.desktop_telemetry = None);
+        }
         if stopped_any && self.app_connected {
             self.update_connected_status();
         }
@@ -5785,6 +6032,7 @@ impl PeerSession {
     }
 
     fn stop_desktop_streaming(&mut self) {
+        self.record_telemetry(|st| st.desktop_telemetry = None);
         self.input.reset_joystick_scroll();
         self.input.clear_all_display_stream_x_scales();
         if let Some(ch) = self.desktop_event_channel.take() {
@@ -5813,6 +6061,7 @@ impl PeerSession {
     }
 
     fn stop_vr_streaming(&mut self) {
+        self.record_telemetry(|st| { st.stream_telemetry = None; st.motion_tracker_locations.clear(); });
         if self.dpvr_session_param.is_some() {
             release_dpvr_output_owner(self.session_id);
         }
@@ -5871,6 +6120,41 @@ mod headset_version_tests {
         assert_eq!(cfg.media_package(Some("PICO 4 Ultra")).kind, PackageType::KRaw);
         cfg.app_version_name = Some(DEFAULT_APP_VERSION.to_owned());
         assert_eq!(cfg.app_info(Some("PICO 4 Ultra")).app_version_name, DEFAULT_APP_VERSION);
+        assert!(cfg.protocol_profile(Some("PICO 4 Ultra")).modern());
+        assert!(cfg.uses_fixed_aadt(Some("PICO 4 Ultra"))); // hardware independent of version
+        cfg.package_type = PackageType::KDynamicExtension;
+        cfg.app_version_name = Some("10.6.7".into());
+        assert_eq!(cfg.media_package(Some("PICO Space Pro")).kind, PackageType::KDynamic);
+        assert!(cfg.media_package(Some("PICO Space Pro")).legacy_dynamic);
+        assert!(!cfg.protocol_profile(Some("PICO Space Pro")).modern());
+        assert_eq!(cfg.protocol_profile(Some("PICO Space Pro")), ProtocolProfile::Sdk1067);
+        assert!(cfg.protocol_profile(Some("PICO Space Pro")).sdk_dynamic_extension());
+        assert!(!ProtocolProfile::from_version("10.6.6").sdk_dynamic_extension());
+    }
+
+    #[test]
+    fn legacy_profile_gates_wire_features_without_erasing_saved_settings() {
+        let mut cfg = ServerConfig::default();
+        cfg.app_version_name = Some("10.6.7".into());
+        cfg.dpvr_mode = true;
+        cfg.bit_depth_10 = true;
+        cfg.pch_enabled = true;
+        cfg.pch_edge_capture = true;
+        cfg.stream_live_gaze = true;
+        let json: serde_json::Value = serde_json::from_str(&cfg.connection_config_json_for(true, Some("swan"))).unwrap();
+        assert_eq!(json["game"]["dpMode"], 0);
+        assert_eq!(json["game"]["bitDepth"], 8);
+        assert_eq!(json["connect"]["autoKmReverseControl"], false);
+        assert_eq!(json["desktop"]["clipboard"], false);
+        assert!(cfg.dpvr_mode && cfg.bit_depth_10 && cfg.pch_enabled && cfg.stream_live_gaze);
+        let mut runtime = cfg.clone();
+        runtime.restrict_protocol_features(Some("swan"));
+        assert!(!runtime.dpvr_mode && !runtime.bit_depth_10 && !runtime.pch_enabled && !runtime.pch_edge_capture && !runtime.stream_live_gaze);
+        cfg.app_version_name = Some(DEFAULT_APP_VERSION.into());
+        let json: serde_json::Value = serde_json::from_str(&cfg.connection_config_json_for(true, Some("swan"))).unwrap();
+        assert_eq!(json["connect"]["autoKmReverseControl"], true);
+        assert_eq!(json["desktop"]["clipboard"], true);
+        assert_ne!(json["game"]["dpMode"], 0);
     }
 
     #[test]
@@ -5909,6 +6193,8 @@ mod headset_version_tests {
 /// PICO 4 Ultra per-eye physical panel resolution (its 4320x2160 display split across two eyes).
 pub const P4U_PER_EYE_RES: u32 = 2160;
 pub const P4U_TCP_DEFAULT_MAX_BITRATE_KBPS: u32 = 120_000;
+/// Experimental configurable total VR bitrate ceiling (both eyes).
+pub const MAX_VR_BITRATE_KBPS: u32 = 1_200_000;
 
 /// Compute ET-AADT + Fixed-AADT encoded dimension for modern 20.6.7+ headsets.
 pub(crate) fn calc_et_aadt_dim(render_dim: u32, large_size: bool) -> u32 {
@@ -5978,7 +6264,7 @@ fn device_supports_av1(peer_name: Option<&str>) -> bool {
 /// Whether a headset reporting the given PICO Connect app version uses Fixed-AADT expansion
 /// (`PipeConfig[0] = 1` / `3`) without ET-AADT (`10.6.6` / PICO 4 Ultra).
 fn headset_uses_fixed_aadt_only(reported_app_version: &str) -> bool {
-    reported_app_version == "10.6.6"
+    reported_app_version.starts_with("10.6.")
 }
 
 #[cfg(test)]
@@ -6154,6 +6440,16 @@ fn desktop_rate_follows_output_with_optional_cap() {
 #[cfg(test)]
 mod refresh_cap_tests {
     use super::*;
+    #[test]
+    fn experimental_vr_bitrate_ceiling_is_1200_mbps() {
+        let mut cfg = ServerConfig::default();
+        for codec in [VideoCodecType::KH264, VideoCodecType::KH265, VideoCodecType::KAv1] {
+            cfg.codec = codec;
+            assert_eq!(cfg.max_vr_bitrate_kbps(), 1_200_000);
+        }
+        assert_eq!(cfg.p4u_tcp_max_bitrate_kbps, 120_000);
+    }
+
 
     fn display(id: &str, khz: i32) -> DisplayInfo {
         DisplayInfo {
@@ -6230,4 +6526,28 @@ mod refresh_cap_tests {
             0
         );
     }
+}
+
+
+/// Membership changes are different from a connected-state transition of an existing output.
+/// Stable protocol IDs (not list positions) define identity.
+fn display_change_sets(old: &[DisplayInfo], new: &[DisplayInfo]) -> (Vec<DisplayInfo>, Vec<DisplayInfo>, Vec<DisplayInfo>) {
+    let removed = old.iter().filter(|o| !new.iter().any(|n| n.display_id == o.display_id)).cloned().collect();
+    let added = new.iter().filter(|n| !old.iter().any(|o| o.display_id == n.display_id)).cloned().collect();
+    let changed = new.iter().filter(|n| old.iter().any(|o| o.display_id == n.display_id && o.connected != n.connected)).cloned().collect();
+    (removed, added, changed)
+}
+
+#[cfg(test)]
+#[test]
+fn display_membership_and_connection_changes_are_distinct() {
+    let d = |id: &str, connected| DisplayInfo { display_id: id.into(), connected, ..Default::default() };
+    let old = vec![d("2", true), d("1003", true), d("4", true)];
+    let new = vec![d("1004", true), d("2", true), d("4", false)];
+    let (removed, added, changed) = display_change_sets(&old, &new);
+    assert_eq!(removed.iter().map(|d| d.display_id.as_str()).collect::<Vec<_>>(), vec!["1003"]);
+    assert_eq!(added.iter().map(|d| d.display_id.as_str()).collect::<Vec<_>>(), vec!["1004"]);
+    assert_eq!(changed.iter().map(|d| (d.display_id.as_str(), d.connected)).collect::<Vec<_>>(), vec![("4", false)]);
+    let (removed, added, changed) = display_change_sets(&new, &new);
+    assert!(removed.is_empty() && added.is_empty() && changed.is_empty());
 }

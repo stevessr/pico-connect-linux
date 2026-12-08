@@ -65,12 +65,12 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             }),
         ));
     }
-    let p4u = s.st.connected_peer.as_ref().is_some_and(|p| p.hmd_model == pico_connect_linux::headset::HeadsetModel::Pico4Ultra);
+    let eye_supported = c.supports_eye_tracking(s.peer_name());
     rows.push(item(
         k,
         s.t("眼动追踪", "Eye tracking"),
-        if p4u {
-            crate::ui::muted(k, s.t("PICO 4 Ultra 无眼动硬件", "PICO 4 Ultra has no eye-tracking hardware"))
+        if !eye_supported {
+            crate::ui::muted(k, s.t("当前头显无眼动硬件", "Connected headset has no eye-tracking hardware"))
         } else {
             switch(k, c.enable_eye_tracking, |s| {
                 s.cfg.enable_eye_tracking = !s.cfg.enable_eye_tracking;
@@ -473,7 +473,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         .iter()
         .filter(|j| j.valid)
         .count();
-    let body_card = panel(k)
+    let mut body_card = panel(k)
         .w_full()
         .child(card_head(
             k,
@@ -491,6 +491,19 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                 vr.local_space_height,
             ),
         ));
+
+    if s.st.connected_peer.is_some() {
+        if !vr.body_tracking.connected_tracker_sns.is_empty() {
+            body_card = body_card.child(mono(k, format!("{}: {}", s.t("追踪器序列号", "Tracker serials"), vr.body_tracking.connected_tracker_sns.join(", "))));
+        }
+        for (id, (at, loc)) in &s.st.motion_tracker_locations {
+            if at.elapsed().as_secs() >= 5 { continue; }
+            let position = loc.pose.as_ref().and_then(|p| p.position.as_ref())
+                .filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+                .map(|p| format!("{:+.3}, {:+.3}, {:+.3}", p.x, p.y, p.z)).unwrap_or_else(|| "—".into());
+            body_card = body_card.child(mono(k, format!("Tracker {id} · {}: 0x{:X} · {}: {position}", s.t("原始位置标志", "Raw location flags"), loc.location_flags, s.t("原始坐标", "Raw position"))));
+        }
+    }
 
     page(
         k,

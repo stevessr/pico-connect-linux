@@ -220,9 +220,11 @@ impl Gui {
             h.update_vr_config(&self.cfg);
             return;
         }
-        let (w, h) = self.cfg.effective_vr_resolution();
-        let fps = self.cfg.effective_vr_fps();
-        let dm = self.cfg.effective_dp_mode();
+        let mut cfg = self.cfg.clone();
+        cfg.restrict_protocol_features(self.peer_name());
+        let (w, h) = cfg.effective_vr_resolution();
+        let fps = cfg.effective_vr_fps();
+        let dm = cfg.effective_dp_mode();
         let hub = &self.core.hub;
         match change {
             VrChange::Resolution => hub.set_render_resolution(w, h),
@@ -299,7 +301,7 @@ impl Gui {
     fn apply_edge_capture(&mut self) {
         let Some(h) = &self.core.handle else { return };
         let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-        let on = self.cfg.pch_edge_capture && self.cfg.pch_enabled && wayland;
+        let on = self.modern_protocol() && self.cfg.pch_edge_capture && self.cfg.pch_enabled && wayland;
         h.set_edge_capture(on.then_some(self.cfg.pch_edge));
         self.edge_armed = on;
     }
@@ -330,6 +332,7 @@ impl Gui {
     }
 
     pub fn set_pad_active(&mut self, active: bool) {
+        if active && !self.modern_protocol() { return; }
         self.pad_active = active;
         self.pad_last = (0.0, 0.0);
         self.send(TrackingControlCmd::SetPchActive {
@@ -381,11 +384,7 @@ impl Gui {
                 .await
                 .unwrap_or_default();
             if let Some(mgr) = mgr {
-                for (v, _) in mgr.list_virtual_displays().await {
-                    if !displays.iter().any(|d| d.display_id == v.display_id) {
-                        displays.push(v);
-                    }
-                }
+                displays = mgr.merge_detected_displays(displays).await;
             }
             let _ = tx.send(Event::Displays(displays));
             let _ = tx.send(Event::Toast(done, true));
@@ -409,6 +408,8 @@ impl Gui {
             let displays = tokio::task::spawn_blocking(detect_displays)
                 .await
                 .unwrap_or_default();
+            let managed = mgr.managed_output_names();
+            let displays = displays.into_iter().filter(|d| !managed.contains(&d.display_name)).collect();
             match mgr.reselect_physical_monitors(displays).await {
                 Ok(ids) => {
                     let _ = tx.send(Event::Toast(format!("{ok}: {}", ids.join(", ")), true));
@@ -448,7 +449,14 @@ impl Gui {
     }
 
     pub fn create_virtual_display(&mut self) {
-        let Some(h) = &self.core.handle else { return };
+        self.create_virtual_display_with_mode(1920, 1080, 60);
+    }
+
+    pub fn create_virtual_display_with_mode(&mut self, width: u32, height: u32, fps: u32) {
+        let Some(h) = &self.core.handle else {
+            self.toast(self.t("请先启动服务", "Start the service first").to_owned(), false);
+            return;
+        };
         let mgr = h.vdisp_mgr.clone();
         let status = Arc::clone(&self.core.status);
         let cmd_tx = h.tracking_cmd_tx.clone();
@@ -460,12 +468,12 @@ impl Gui {
                 }
                 let _ = cmd_tx.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None });
             }
-            let res = mgr.create_virtual_display(1920, 1080, 60).await;
+            let res = mgr.create_virtual_display(width, height, fps).await;
             if let Ok(mut g) = status.write() {
                 g.portal_dialog_active = false;
                 match res {
                     Ok((info, node)) => {
-                        g.displays.push(info.clone());
+                        g.displays = pico_connect_linux::desktop::virtual_display::merge_display_lists(std::mem::take(&mut g.displays), vec![info.clone()]);
                         g.displays_revision = g.displays_revision.wrapping_add(1);
                         g.push_log(pico_connect_linux::tr_fmt!(
                             "Created virtual display {} (PipeWire node={node:?})",
@@ -473,7 +481,7 @@ impl Gui {
                             info.display_name
                         ));
                         let _ = cmd_tx
-                            .send(TrackingControlCmd::UpdateDisplayLayout(g.displays.clone()));
+                            .send(TrackingControlCmd::RefreshDisplayList(g.displays.clone()));
                     }
                     Err(e) => g.push_log(pico_connect_linux::tr_fmt!(
                         "Failed to create virtual display: {e}",
@@ -488,13 +496,39 @@ impl Gui {
         self.toast(m, true);
     }
 
+    pub fn resize_virtual_display(&mut self, id: String, width: u32, height: u32) {
+        let Some(h) = &self.core.handle else {
+            self.toast(self.t("请先启动服务", "Start the service first").to_owned(), false);
+            return;
+        };
+        let resolution = pico_connect_linux::proto::ps_rpc::pico_connect::Resolution { width: width as f32, height: height as f32, scale: 1.0 };
+        if let Some(peer) = &self.st.connected_peer {
+            if let Ok(mut st) = self.core.status.write() { st.display_resize_result = None; }
+            h.send_tracking_cmd(TrackingControlCmd::ResizeVirtualDisplay { session_id: peer.session_id, display_id: id, resolution });
+            return;
+        }
+        let mgr = h.vdisp_mgr.clone();
+        let tx = self.core.tx.clone();
+        self.core.rt.spawn(async move {
+            match mgr.resize_virtual_display(&id, width, height).await {
+                Ok(_) => {
+                    let detected = tokio::task::spawn_blocking(detect_displays).await.unwrap_or_default();
+                    let displays = mgr.merge_detected_displays(detected).await;
+                    let _ = tx.send(Event::Displays(displays));
+                    let _ = tx.send(Event::Toast(format!("{id}: {width}×{height}"), true));
+                }
+                Err(e) => { let _ = tx.send(Event::Toast(format!("{e:#}"), false)); }
+            }
+        });
+    }
+
     pub fn close_virtual_display(&self, id: String) {
         let Some(h) = &self.core.handle else { return };
         let mgr = h.vdisp_mgr.clone();
         let status = Arc::clone(&self.core.status);
         let cmd_tx = h.tracking_cmd_tx.clone();
         self.core.rt.spawn(async move {
-            mgr.close_virtual_display(&id).await;
+            if !mgr.close_virtual_display(&id).await { return; }
             if let Ok(mut g) = status.write() {
                 g.displays.retain(|d| d.display_id != id);
                 g.displays_revision = g.displays_revision.wrapping_add(1);
@@ -502,7 +536,7 @@ impl Gui {
                     "Closed virtual display {id}",
                     "已关闭虚拟显示器 {id}"
                 ));
-                let _ = cmd_tx.send(TrackingControlCmd::UpdateDisplayLayout(g.displays.clone()));
+                let _ = cmd_tx.send(TrackingControlCmd::RefreshDisplayList(g.displays.clone()));
             }
         });
     }
@@ -599,6 +633,7 @@ impl Gui {
                         g.displays_revision = g.displays_revision.wrapping_add(1);
                         rev = g.displays_revision;
                     }
+                    self.send(TrackingControlCmd::RefreshDisplayList(d.clone()));
                     self.set_displays(d, rev);
                 }
                 Event::Toast(msg, ok) => self.toast(msg, ok),

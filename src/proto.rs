@@ -82,6 +82,8 @@ pub mod event_types {
     pub const SET_DISPLAY_RESOLUTION_RESP: &str = "SetDisplayResolutionResponse";
     pub const CHANGE_DISPLAY_WINDOW_LAYOUT: &str = "ChangeDisplayWindowLayoutEvent";
     pub const UPDATE_DISPLAY_LAYOUT: &str = "UpdateDisplayLayoutEvent";
+    pub const UPDATE_MAIN_DISPLAY: &str = "UpdateMainDisplayEvent";
+    pub const UPDATE_DISPLAY_CONNECTED_STATE: &str = "UpdateDisplayConnectedStateEvent";
     pub const CHANGE_AUDIO_PAUSE_STATE: &str = "ChangeAudioPauseStateEvent";
     pub const MOTION_EVENT: &str = "MotionEvent";
     pub const MULTI_MOTION_EVENT: &str = "MultiMotionEvent";
@@ -130,6 +132,8 @@ pub mod event_types {
     pub const VIEW_LOCATIONS: &str = "ViewLocationsEvent";
     pub const CONTROLLER_BUTTON: &str = "ControllerButtonEvent";
     pub const CONTROLLER_STATE: &str = "ControllerStateEvent";
+    pub const MOTION_TRACKER_CONNECTION_STATE: &str = "MotionTrackerConnectionStateChangedEvent";
+    pub const LOCATE_MOTION_TRACKER_DATA: &str = "LocateMotionTrackerData";
     pub const CONTROLLER_VIBRATION: &str = "ControllerVibrationEvent";
     pub const FOV_CHANGED: &str = "FovChangedEvent";
     pub const IPD_CHANGED: &str = "IpdChangedEvent";

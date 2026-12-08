@@ -181,6 +181,9 @@ pub enum TrackingControlCmd {
     },
     /// Update PC monitor layout coordinates (`UpdateDisplayLayoutEvent` + `PCHWindowMapEvent`)
     UpdateDisplayLayout(Vec<DisplayInfo>),
+    /// Observed compositor/manager state, not an instruction to change OS geometry.
+    RefreshDisplayList(Vec<DisplayInfo>),
+    ResizeVirtualDisplay { session_id: u64, display_id: String, resolution: crate::proto::ps_rpc::pico_connect::Resolution },
     /// Toggle whether HMD/GUI layout changes are also applied to Linux desktop (`kscreen-doctor`/`xrandr`)
     SetSyncLayoutToOs(bool),
     /// Desktop touch input mode (presses become touches)
@@ -216,11 +219,18 @@ pub struct ConnectedPeerInfo {
     pub hmd_name: String,
     /// The headset recognised from `hmd_name`.
     pub hmd_model: crate::headset::HeadsetModel,
+    pub protocol_version: String,
     pub hmd_os: String,
     pub peer_addr: String,
     pub is_usb: bool,
     pub desktop_streaming: bool,
     pub vr_streaming: bool,
+}
+
+impl ConnectedPeerInfo {
+    pub fn supports_pch(&self) -> bool {
+        crate::session::ProtocolProfile::from_version(&self.protocol_version).modern()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -237,7 +247,13 @@ pub struct RuntimeState {
     pub portal_dialog_active: bool,
     pub displays: Vec<DisplayInfo>,
     pub displays_revision: u64,
+    pub display_resize_result: Option<(String, bool)>,
     pub logs: VecDeque<String>,
+    pub motion_tracker_connections: std::collections::BTreeMap<u64, bool>,
+    pub motion_tracker_locations: std::collections::BTreeMap<u32, (std::time::Instant, crate::proto::ps_rpc::MotionTrackerSpaceLocation)>,
+    pub stream_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::UpdateStreamingStatisticsEvent)>,
+    pub desktop_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent)>,
+    pub link_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::DesktopStreamingHmdEvent)>,
 }
 
 impl Default for RuntimeState {
@@ -253,12 +269,41 @@ impl Default for RuntimeState {
             portal_dialog_active: false,
             displays: Vec::new(),
             displays_revision: 0,
+            display_resize_result: None,
             logs: VecDeque::new(),
+            motion_tracker_connections: Default::default(),
+            motion_tracker_locations: Default::default(),
+            stream_telemetry: None,
+            desktop_telemetry: None,
+            link_telemetry: None,
         }
     }
 }
 
 impl RuntimeState {
+    pub fn clear_telemetry(&mut self) {
+        self.display_resize_result = None;
+        self.motion_tracker_connections.clear();
+        self.motion_tracker_locations.clear();
+        self.stream_telemetry = None;
+        self.desktop_telemetry = None;
+        self.link_telemetry = None;
+    }
+    pub fn record_tracker_connection(&mut self, id: u64, state: i32) {
+        if !(0..=1).contains(&state) { return; }
+        if self.motion_tracker_connections.len() >= 64 && !self.motion_tracker_connections.contains_key(&id) { return; }
+        self.motion_tracker_connections.insert(id, state == 1);
+        if state == 0 && let Ok(id32) = u32::try_from(id) { self.motion_tracker_locations.remove(&id32); }
+    }
+    pub fn record_tracker_locations(&mut self, event: &crate::proto::ps_rpc::LocateMotionTrackerData) {
+        let now = std::time::Instant::now();
+        self.motion_tracker_locations.retain(|_, (at, _)| now.duration_since(*at).as_secs() < 5);
+        for loc in event.tracker_locations.iter().take(64) {
+            if self.motion_tracker_connections.get(&u64::from(loc.tracker_id)) == Some(&false) { continue; }
+            if self.motion_tracker_locations.len() >= 64 && !self.motion_tracker_locations.contains_key(&loc.tracker_id) { continue; }
+            self.motion_tracker_locations.insert(loc.tracker_id, (now, loc.clone()));
+        }
+    }
     pub fn push_log(&mut self, msg: impl Into<String>) {
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -324,6 +369,7 @@ impl RuntimeHandle {
         if !already_stopped && let Ok(mut st) = self.status.write() {
             st.running = false;
             st.connected_peer = None;
+            st.clear_telemetry();
             let before = st.displays.len();
             st.displays.retain(|d| {
                 d.display_type
@@ -348,14 +394,18 @@ impl RuntimeHandle {
     /// Use `cfg` for the next headset sessions (the running one gets a command).
     pub fn set_live_config(&self, cfg: &ServerConfig) {
         if let Ok(mut guard) = self.live_cfg.write() {
+            let running_version = guard.app_version_name.clone();
             *guard = cfg.clone();
+            guard.app_version_name = running_version;
+            guard.restrict_protocol_features(None);
         }
     }
 
     pub fn update_vr_config(&self, cfg: &ServerConfig) {
-        if let Ok(mut guard) = self.live_cfg.write() {
-            *guard = cfg.clone();
-        }
+        self.set_live_config(cfg);
+        let mut cfg = self.live_cfg.read().map(|g| g.clone()).unwrap_or_else(|_| cfg.clone());
+        let peer_name = self.status.read().ok().and_then(|s| s.connected_peer.as_ref().map(|p| p.hmd_name.clone()));
+        cfg.restrict_protocol_features(peer_name.as_deref());
         let vr_active = self
             .status
             .read()
@@ -461,6 +511,9 @@ pub async fn start_server_runtime(
     vr_hub: Arc<VrTrackingHub>,
     status: Arc<RwLock<RuntimeState>>,
 ) -> anyhow::Result<RuntimeHandle> {
+    let mut cfg = cfg;
+    // Keep saved GUI preferences intact; enforce the selected legacy profile on the runtime copy.
+    cfg.restrict_protocol_features(None);
     // Undo audio default-device switching left behind by a server that exited while streaming.
     crate::media::audio::recover_audio_routing().await;
     crate::desktop::display::set_primary_display(cfg.primary_display.clone());
@@ -509,11 +562,7 @@ pub async fn start_server_runtime(
             let mut displays = tokio::task::spawn_blocking(detect_displays)
                 .await
                 .unwrap_or_default();
-            for (vinfo, _) in mgr_c.list_virtual_displays().await {
-                if !displays.iter().any(|d| d.display_id == vinfo.display_id) {
-                    displays.push(vinfo);
-                }
-            }
+            displays = mgr_c.merge_detected_displays(displays).await;
             if let Ok(mut guard) = st_c.write() {
                 guard.displays = displays.clone();
                 guard.displays_revision = guard.displays_revision.wrapping_add(1);
@@ -995,4 +1044,28 @@ mod tests {
         assert_eq!(decide_connection_action(WirelessOnly, None, Tcp), Accept);
         assert!(should_auto_dial_discovered(WirelessOnly, None));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn tracker_status_and_telemetry_are_session_local() {
+    let mut state = RuntimeState::default();
+    state.record_tracker_connection(17, 1);
+    state.record_tracker_connection(23, 0);
+    state.record_tracker_connection(17, 99);
+    assert_eq!(state.motion_tracker_connections.get(&17), Some(&true));
+    assert_eq!(state.motion_tracker_connections.get(&23), Some(&false));
+    use crate::proto::ps_rpc::{LocateMotionTrackerData, MotionTrackerSpaceLocation};
+    state.record_tracker_locations(&LocateMotionTrackerData { timestamp_ns: 1, tracker_locations: vec![
+        MotionTrackerSpaceLocation { tracker_id: 17, location_flags: 3, ..Default::default() },
+        MotionTrackerSpaceLocation { tracker_id: 23, location_flags: 3, ..Default::default() },
+    ] });
+    assert!(state.motion_tracker_locations.contains_key(&17));
+    assert!(!state.motion_tracker_locations.contains_key(&23));
+    state.record_tracker_connection(17, 0);
+    assert!(state.motion_tracker_locations.is_empty());
+    state.clear_telemetry();
+    assert!(state.motion_tracker_connections.is_empty());
+    assert!(state.desktop_telemetry.is_none());
+    assert!(state.stream_telemetry.is_none());
 }

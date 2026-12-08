@@ -22,7 +22,6 @@ fn page_icon(p: Page) -> &'static rune::Icon {
     match p {
         Page::Overview => &I_OVERVIEW,
         Page::Stream => &I_STREAM,
-        Page::P4u => &I_VR,
         Page::DpVr => &I_DP,
         Page::Desktop => &I_DESKTOP,
         Page::Tracking => &I_FACE,
@@ -31,7 +30,7 @@ fn page_icon(p: Page) -> &'static rune::Icon {
     }
 }
 
-fn sidebar(s: &Gui, k: &Kit) -> El {
+fn sidebar(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     let (status, tone) = pages::overview::status_line(s);
     let brand = row()
         .gap(10.0)
@@ -145,7 +144,7 @@ fn sidebar(s: &Gui, k: &Kit) -> El {
         .child(rune::el().h(18.0))
         .child(nav)
         .child(spacer())
-        .child(rune::col().w_full().gap(10.0).child(service).child(lang))
+        .child(rune::col().w_full().gap(10.0).child(pages::protocol::selector(s, k, layer)).child(service).child(lang))
 }
 
 fn toast(s: &Gui, k: &Kit) -> Option<El> {
@@ -178,9 +177,8 @@ fn view(s: &Gui, cx: &mut Cx<Gui>) -> El {
     let body = match s.page {
         Page::Overview => pages::overview::view(s, k),
         Page::Stream => pages::stream::view(s, k, &mut layer),
-        Page::P4u => pages::p4u::view(s, k, &mut layer),
         Page::DpVr => pages::dpvr::view(s, k),
-        Page::Desktop => pages::desktop::view(s, k),
+        Page::Desktop => pages::desktop::view(s, k, &mut layer),
         Page::Tracking => pages::tracking::view(s, k, &mut layer),
         Page::SteamVr => pages::steamvr::view(s, k),
         Page::Logs => pages::logs::view(s, k),
@@ -200,7 +198,7 @@ fn view(s: &Gui, cx: &mut Cx<Gui>) -> El {
         .w_full()
         .h_full()
         .fill(k.c.bg_base)
-        .child(sidebar(s, k))
+        .child(sidebar(s, k, &mut layer))
         .child(main);
     layer.extend(toast(s, k));
     rune_kit::root(shell, layer)

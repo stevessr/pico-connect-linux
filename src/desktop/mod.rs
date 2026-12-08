@@ -4,6 +4,7 @@ pub mod cursor;
 pub mod display;
 pub mod evdev_pch;
 pub mod input;
+pub mod keyboard;
 pub mod niri_pch;
 pub mod pch_portal;
 pub mod virtual_display;

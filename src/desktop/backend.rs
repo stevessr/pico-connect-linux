@@ -169,3 +169,23 @@ pub fn chain() -> &'static [&'static dyn DesktopBackend] {
 pub fn primary() -> &'static dyn DesktopBackend {
     chain()[0]
 }
+
+/// Session identity, without spawning detection commands during GUI rendering.
+pub fn session_name() -> String {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok().filter(|v| !v.trim().is_empty()).or_else(|| std::env::var("XDG_SESSION_DESKTOP").ok()).unwrap_or_default();
+        let lower = desktop.to_ascii_lowercase();
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s.eq_ignore_ascii_case("wayland"));
+        let name = if niri::active() { "niri".to_owned() }
+            else if lower.contains("kde") || lower.contains("plasma") { "KDE Plasma (KWin)".to_owned() }
+            else if lower.contains("gnome") { "GNOME (Mutter)".to_owned() }
+            else if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() || lower.contains("hyprland") { "Hyprland".to_owned() }
+            else if std::env::var_os("SWAYSOCK").is_some() || lower.contains("sway") { "Sway".to_owned() }
+            else if desktop.is_empty() { "Unknown desktop".to_owned() } else { desktop };
+        let protocol = if wayland || niri::active() { "Wayland" }
+            else if std::env::var_os("DISPLAY").is_some() { "X11" } else { "Headless / DRM" };
+        format!("{name} · {protocol}")
+    }).clone()
+}

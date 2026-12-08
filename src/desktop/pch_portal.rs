@@ -464,11 +464,16 @@ async fn run_input_capture_loop(
                     if let Some(pos) = cursor_pos.or(safe_return_pos) {
                         ropts = ropts.set_cursor_position(pos);
                     }
-                    let _ = portal.release(&session, ropts).await;
+                    if let Err(err) = portal.release(&session, ropts).await {
+                        warn!(%err, "PCH capture release failed; withholding headset keyboard replay");
+                        continue;
+                    }
                     captured = false;
                     last_release_at = Some(Instant::now());
                     set_portal_status(&status, format!("Armed: {}", edge.label_en()));
                     info!(?cursor_pos, "{}", crate::i18n::tr("HMD returned cursor focus -> released Wayland InputCapture back to Linux desktop", "头显交还光标焦点 -> 已释放 Wayland InputCapture 回 Linux 桌面"));
+                    // Acknowledge the completed release before replaying headset IME input.
+                    let _ = cmd_tx.send(TrackingControlCmd::SetPchActive { active: false, show_cursor: false });
                 }
             }
             Some(()) = release_rx.recv() => {
@@ -499,7 +504,7 @@ async fn run_input_capture_loop(
                 // or during the brief post-release cooldown window (prevents immediate edge bounce-back).
                 let (hmd_connected, portal_dialog_active) = status
                     .read()
-                    .map(|s| (s.connected_peer.is_some(), s.portal_dialog_active))
+                    .map(|s| (s.connected_peer.as_ref().is_some_and(|p| p.supports_pch()), s.portal_dialog_active))
                     .unwrap_or((false, false));
                 let in_cooldown = last_release_at.is_some_and(|t| t.elapsed() < REENTRY_COOLDOWN);
                 if !hmd_connected || portal_dialog_active || in_cooldown {

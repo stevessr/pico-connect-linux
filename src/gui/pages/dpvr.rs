@@ -17,6 +17,9 @@ fn apply(s: &mut Gui) {
 }
 
 pub fn view(s: &Gui, k: &Kit) -> El {
+    if !s.modern_protocol() {
+        return page(k, "DP-VR", None, vec![group(k, s.t("协议兼容性", "Protocol compatibility"), None, vec![crate::ui::row_pad(crate::ui::muted(k, s.t("当前 10.x 兼容基线不启用 DP-VR。请在串流页面选择 20.6.7.8 后重启服务。", "DP-VR is disabled in the 10.x compatibility baseline. Select 20.6.7.8 on Streaming and restart.")))])]);
+    }
     let c = &s.cfg;
     let on = c.dpvr_mode;
 

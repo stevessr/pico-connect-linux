@@ -21,9 +21,10 @@ pub const SCENES: &[Scene] = &[
     }),
     ("stream", |s| s.page = Page::Stream),
     ("p4u", |s| {
-        s.page = Page::P4u;
+        s.page = Page::Desktop;
         if let Some(peer) = &mut s.st.connected_peer {
             peer.hmd_name = "PICO 4 Ultra".into();
+            peer.protocol_version = "10.6.6".into();
             peer.hmd_model = pico_connect_linux::headset::HeadsetModel::Pico4Ultra;
         }
         s.vr.eye.active = false;
@@ -53,6 +54,7 @@ pub fn fill(s: &mut Gui) {
     st.connected_peer = Some(ConnectedPeerInfo {
         session_id: 1,
         hmd_name: "swan".into(),
+        protocol_version: "20.6.7.8".into(),
         hmd_model: pico_connect_linux::headset::HeadsetModel::PicoSpacePro,
         hmd_os: "Android".into(),
         peer_addr: "192.168.1.42:54321".into(),

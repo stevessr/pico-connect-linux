@@ -1432,6 +1432,17 @@ modprobe -r vkms 2>/dev/null || true
         }
     }
 
+    /// Reconcile compositor enumeration with managed virtual screens. The compositor may
+    /// enumerate the same niri DRM connector under a physical ID; keep the manager's protocol
+    /// ID and virtual type, but use the detected geometry. Portal virtual names are not
+    /// interpreted as DRM connector aliases.
+    pub async fn merge_detected_displays(&self, detected: Vec<DisplayInfo>) -> Vec<DisplayInfo> {
+        let managed = self.inner.lock().await;
+        let mut virtuals: Vec<_> = managed.values().map(|v| v.info.clone()).collect();
+        virtuals.sort_by(|a, b| a.display_id.cmp(&b.display_id));
+        merge_display_lists(detected, virtuals)
+    }
+
     pub async fn list_virtual_displays(&self) -> Vec<(DisplayInfo, u32)> {
         self.inner
             .lock()
@@ -1442,9 +1453,48 @@ modprobe -r vkms 2>/dev/null || true
     }
 }
 
+/// Merge by manager ID and, for niri DRM virtual connectors, by exact connector name.
+pub fn merge_display_lists(mut detected: Vec<DisplayInfo>, managed: Vec<DisplayInfo>) -> Vec<DisplayInfo> {
+    for mut v in managed {
+        let matches = |d: &DisplayInfo| d.display_id == v.display_id
+            || (v.display_name.starts_with("Virtual-") && d.display_name == v.display_name);
+        if let Some(os) = detected.iter().find(|d| matches(d) && d.display_type != DisplayType::KDisplayTypePicoVirtual as i32) {
+            v.origin_x = os.origin_x;
+            v.origin_y = os.origin_y;
+            v.main_display = os.main_display;
+            v.rotation_clockwise_degree = os.rotation_clockwise_degree;
+            if os.refresh_rate_khz > 0 { v.refresh_rate_khz = os.refresh_rate_khz; }
+            if os.current_resolution.is_some() { v.current_resolution = os.current_resolution.clone(); }
+        }
+        detected.retain(|d| d.display_id != v.display_id
+            && !(v.display_name.starts_with("Virtual-") && d.display_name == v.display_name));
+        detected.push(v);
+    }
+    let mut ids = std::collections::HashSet::new();
+    detected.retain(|d| ids.insert(d.display_id.clone()));
+    detected
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_virtual_output_replaces_os_alias_without_hiding_other_outputs() {
+        let physical = DisplayInfo { display_id: "1".into(), display_name: "Virtual-1".into(), origin_x: 2561.0, origin_y: -1067.0, display_type: DisplayType::KDisplayTypePhysical as i32, ..Default::default() };
+        let other = DisplayInfo { display_id: "2".into(), display_name: "eDP-1".into(), ..Default::default() };
+        let unmanaged = DisplayInfo { display_id: "3".into(), display_name: "Virtual-2".into(), ..Default::default() };
+        let managed = DisplayInfo { display_id: "1003".into(), display_name: "Virtual-1".into(), display_type: DisplayType::KDisplayTypePicoVirtual as i32, ..Default::default() };
+        let merged = merge_display_lists(vec![physical, other, unmanaged, managed.clone()], vec![managed]);
+        assert_eq!(merged.len(), 3);
+        let v = merged.iter().find(|d| d.display_id == "1003").unwrap();
+        assert_eq!(v.display_type, DisplayType::KDisplayTypePicoVirtual as i32);
+        assert_eq!((v.origin_x, v.origin_y), (2561.0, -1067.0));
+        assert!(merged.iter().any(|d| d.display_name == "Virtual-2"));
+        assert!(!merged.iter().any(|d| d.display_id == "1"));
+        let canonical = v.clone();
+        assert_eq!(merge_display_lists(merged.clone(), vec![canonical]), merged);
+    }
 
     #[tokio::test]
     async fn virtual_display_limit_defaults_to_three_and_can_be_raised() {

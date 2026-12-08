@@ -795,7 +795,7 @@ async fn run_wayland_niri_pch(
                     };
                     let (hmd_connected, portal_dialog_active) = status
                         .read()
-                        .map(|s| (s.connected_peer.is_some(), s.portal_dialog_active))
+                        .map(|s| (s.connected_peer.as_ref().is_some_and(|p| p.supports_pch()), s.portal_dialog_active))
                         .unwrap_or((false, false));
                     let in_cooldown =
                         last_release_at.is_some_and(|t| t.elapsed() < REENTRY_COOLDOWN);
@@ -1086,6 +1086,10 @@ async fn run_wayland_niri_pch(
                         cursor_pos.or(safe_return_pos),
                     );
                     set_portal_status(&status, armed_msg.clone());
+                    // Synchronize the layer surface's keyboard interactivity change with
+                    // the compositor before the session injects queued headset keys.
+                    queue.roundtrip(&mut state)?;
+                    let _ = cmd_tx.send(TrackingControlCmd::SetPchActive { active: false, show_cursor: false });
                 }
             }
             Some(()) = release_rx.recv() => {

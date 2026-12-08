@@ -356,6 +356,8 @@ pub async fn run_evdev_pch_loop(
                 if captured {
                     ungrab_all(&mut devices, &mut captured, &mut pending_grab, &mut pressed_keys, &mut pressed_buttons);
                     info!("{}", crate::i18n::tr("HMD returned cursor focus -> released evdev PCH grab", "头显交还光标焦点 -> 已释放 evdev PCH 捕获"));
+                    // Acknowledge the completed release before replaying headset IME input.
+                    let _ = cmd_tx.send(TrackingControlCmd::SetPchActive { active: false, show_cursor: false });
                 }
             }
             Some(()) = release_rx.recv() => {
@@ -397,7 +399,7 @@ pub async fn run_evdev_pch_loop(
                                     if !is_repeat && down && ev.code == KEY_P && ctrl && alt {
                                         let (hmd_connected, portal_dialog_active) = status
                                             .read()
-                                            .map(|s| (s.connected_peer.is_some(), s.portal_dialog_active))
+                                            .map(|s| (s.connected_peer.as_ref().is_some_and(|p| p.supports_pch()), s.portal_dialog_active))
                                             .unwrap_or((false, false));
                                         if hmd_connected && !portal_dialog_active {
                                             pending_grab = true;
