@@ -14,7 +14,7 @@ layout(push_constant) uniform Params {
     uint y_stride;   // bytes per row (multiple of 4)
     uint transform;  // 0..7 matching wl_output_transform
     uint y_invert;   // 0 or 1
-    uint swap_rb;    // 0 for B8G8R8A8_UNORM (XR24/AR24), 1 if R/B swapped
+    uint swap_rb;    // bit 0 swap R/B, bit 1 limited output, bits 2..3 input PQ/HLG, bit 4 limited RGB input
 } p;
 
 vec2 map_uv(float x, float y) {
@@ -71,6 +71,41 @@ ivec2 map_texel(ivec2 q, ivec2 size) {
     return t;
 }
 
+// Explicit BT.2020 HDR input only. Ordinary compositor SDR is not remapped.
+vec3 hdr_to_sdr(vec3 signal, uint mode) {
+    vec3 linear2020;
+    if (mode == 1u) {
+        // ST 2084 EOTF, normalized to 203 nit reference white.
+        vec3 p = pow(clamp(signal, 0.0, 1.0), vec3(1.0 / 78.84375));
+        linear2020 = pow(max(p - 0.8359375, vec3(0.0)) /
+            max(18.8515625 - 18.6875 * p, vec3(1e-6)), vec3(1.0 / 0.1593017578)) * (10000.0 / 203.0);
+    } else {
+        // BT.2100 HLG inverse OETF and nominal 1000 nit / gamma 1.2 OOTF.
+        vec3 e = clamp(signal, 0.0, 1.0);
+        vec3 scene = mix((exp((e - 0.55991073) / 0.17883277) + 0.28466892) / 12.0,
+                         e * e / 3.0, lessThanEqual(e, vec3(0.5)));
+        linear2020 = scene * pow(max(dot(scene, vec3(0.2627,0.6780,0.0593)), 1e-6), 0.2) * (1000.0 / 203.0);
+    }
+    float lum = max(dot(linear2020, vec3(0.2627,0.6780,0.0593)), 0.0);
+    // Continuous shoulder: reference white at 0.75 linear, highlights roll
+    // off rather than clipping. No per-channel independent tone mapping.
+    float mapped = lum <= 1.0 ? 0.75 * lum : 0.75 + 0.25 * (1.0 - exp(-3.0 * (lum - 1.0)));
+    vec3 rgb709 = mat3(1.660491,-0.124550,-0.018151,
+                       -0.587641,1.132900,-0.100579,
+                       -0.072850,-0.008349,1.118730) * linear2020;
+    rgb709 *= mapped / max(lum, 1e-6);
+    // Compress out-of-gamut excursions toward the mapped neutral luminance.
+    float high = max(max(rgb709.r,rgb709.g),rgb709.b);
+    float low = min(min(rgb709.r,rgb709.g),rgb709.b);
+    float sat = 1.0;
+    if (high > 1.0) sat = min(sat, (1.0-mapped)/max(high-mapped,1e-6));
+    if (low < 0.0) sat = min(sat, mapped/max(mapped-low,1e-6));
+    rgb709 = clamp(mix(vec3(mapped), rgb709, clamp(sat,0.0,1.0)),0.0,1.0);
+    // BT.709 OETF, consistent with NVENC's VUI.
+    return mix(1.099 * pow(rgb709, vec3(0.45)) - 0.099, 4.5 * rgb709,
+               lessThan(rgb709,vec3(0.018)));
+}
+
 vec3 sample_rgb(uint x, uint y, ivec2 size, bool exact) {
     if (x >= p.dst_w || y >= p.dst_h) return vec3(0.0);
     vec4 c;
@@ -79,21 +114,28 @@ vec3 sample_rgb(uint x, uint y, ivec2 size, bool exact) {
     } else {
         c = textureLod(srcTex, map_uv(float(x), float(y)), 0.0);
     }
-    return (p.swap_rb != 0u) ? c.bgr : c.rgb;
+    vec3 rgb = (p.swap_rb & 1u) != 0u ? c.bgr : c.rgb;
+    if ((p.swap_rb & 16u) != 0u)
+        rgb = clamp((rgb * 255.0 - 16.0) / 219.0, 0.0, 1.0);
+    uint mode = (p.swap_rb >> 2u) & 3u;
+    return mode == 1u || mode == 2u ? hdr_to_sdr(rgb, mode) : rgb;
 }
 
 uint luma_byte(vec3 rgb) {
     // BT.709 full range [0, 255]
-    float y = (0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b) * 255.0;
-    return uint(clamp(round(y), 0.0, 255.0));
+    float y = dot(rgb, vec3(0.2126,0.7152,0.0722));
+    bool limited = (p.swap_rb & 2u) != 0u;
+    return uint(clamp(round(limited ? 16.0 + 219.0*y : 255.0*y), limited ? 16.0 : 0.0, limited ? 235.0 : 255.0));
 }
 
 uint uv_bytes(vec3 rgb) {
     // BT.709 full range Cb, Cr [0, 255]
-    float cb = 128.0 + (-0.114572 * rgb.r - 0.385428 * rgb.g + 0.500000 * rgb.b) * 255.0;
-    float cr = 128.0 + ( 0.500000 * rgb.r - 0.454153 * rgb.g - 0.045847 * rgb.b) * 255.0;
-    uint u8 = uint(clamp(round(cb), 0.0, 255.0));
-    uint v8 = uint(clamp(round(cr), 0.0, 255.0));
+    bool limited = (p.swap_rb & 2u) != 0u;
+    float scale = limited ? 224.0 : 255.0;
+    float cb = 128.0 + dot(rgb, vec3(-0.114572,-0.385428,0.5))*scale;
+    float cr = 128.0 + dot(rgb, vec3(0.5,-0.454153,-0.045847))*scale;
+    uint u8 = uint(clamp(round(cb), limited ? 16.0 : 0.0, limited ? 240.0 : 255.0));
+    uint v8 = uint(clamp(round(cr), limited ? 16.0 : 0.0, limited ? 240.0 : 255.0));
     return u8 | (v8 << 8);
 }
 

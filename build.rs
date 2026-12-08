@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     build_desktop_shader()?;
+    validate_ada_ptx()?;
     build_native_desktop()?;
     let proto_root = PathBuf::from("proto");
     let protos = [
@@ -45,7 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn build_native_desktop() -> Result<(), Box<dyn std::error::Error>> {
     use std::process::Command;
     println!("cargo:rustc-check-cfg=cfg(native_desktop)");
-    for path in ["src/desktop/native_pipewire.c", "src/desktop/native_nvenc.cpp",
+    for path in ["src/desktop/native_pipewire.c", "src/desktop/native_nvenc.cpp", "src/desktop/shaders/ada_nv12_ptx.inc",
         "steamvr-driver/nvenc_direct.h", "steamvr-driver/third_party/nvEncodeAPI.h"] {
         println!("cargo:rerun-if-changed={path}");
     }
@@ -69,8 +70,16 @@ fn build_native_desktop() -> Result<(), Box<dyn std::error::Error>> {
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
     let cxx = std::env::var("CXX").unwrap_or_else(|_| "c++".into());
     let ar = std::env::var("AR").unwrap_or_else(|_| "ar".into());
-    if !Command::new(cc).args(["-std=gnu11", "-O2", "-fPIC", "-c", "src/desktop/native_pipewire.c", "-o"])
-        .arg(&c).args(cflags.split_whitespace()).status()?.success() { return Err("native PipeWire build failed".into()); }
+    // Probe enum availability rather than assuming a PipeWire version. Old
+    // SPA headers (including Ubuntu 24.04) omit these HDR transfer IDs.
+    let probe = out.join("spa_hdr_probe.c");
+    std::fs::write(&probe, "#include <spa/param/video/color.h>\nint a = SPA_VIDEO_TRANSFER_SMPTE2084;\nint b = SPA_VIDEO_TRANSFER_ARIB_STD_B67;\n")?;
+    let hdr = Command::new(&cc).args(cflags.split_whitespace()).arg("-fsyntax-only").arg(&probe).output()?.status.success();
+    let mut compile_c = Command::new(&cc);
+    compile_c.args(["-std=gnu11", "-O2", "-fPIC", "-c", "src/desktop/native_pipewire.c", "-o"])
+        .arg(&c).args(cflags.split_whitespace());
+    if hdr { compile_c.arg("-DPICO_SPA_HDR_TRANSFER=1"); }
+    if !compile_c.status()?.success() { return Err("native PipeWire build failed".into()); }
     if !Command::new(cxx).args(["-std=c++17", "-O2", "-fPIC", "-c", "src/desktop/native_nvenc.cpp", "-o"])
         .arg(&cpp).status()?.success() { return Err("native NVENC build failed".into()); }
     if !Command::new(ar).arg("crs").arg(&lib).arg(&c).arg(&cpp).status()?.success() { return Err("native archive failed".into()); }
@@ -96,12 +105,14 @@ fn build_desktop_shader() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed={baseline}");
     println!("cargo:rerun-if-env-changed=PICO_REQUIRE_OPT_SHADER");
     println!("cargo:rerun-if-env-changed=GLSLANG_VALIDATOR");
+    println!("cargo:rustc-check-cfg=cfg(desktop_color_shader)");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR missing")?)
         .join("bgra_to_nv12_opt.spv");
     let compiler = std::env::var_os("GLSLANG_VALIDATOR").unwrap_or_else(|| "glslangValidator".into());
     match Command::new(compiler).args(["-V", "--target-env", "vulkan1.2", "-Os", "-o"])
         .arg(&out).arg(source).status() {
         Ok(status) if status.success() => {
+            println!("cargo:rustc-cfg=desktop_color_shader");
             if let Ok(status) = Command::new("spirv-val").args(["--target-env", "vulkan1.2"]).arg(&out).status() {
                 if !status.success() { return Err("optimized desktop shader validation failed".into()); }
             }
@@ -114,4 +125,27 @@ fn build_desktop_shader() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("optimized desktop shader compilation failed".into()),
     }
     Ok(())
+}
+
+
+// Optional offline assembly check. No CUDA Toolkit requirement for builds
+// or runtime. CI/developers with ptxas can enforce assembly of both kernels.
+fn validate_ada_ptx() -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+    let source = "src/desktop/shaders/ada_nv12_ptx.inc";
+    println!("cargo:rerun-if-changed={source}");
+    println!("cargo:rerun-if-env-changed=PICO_REQUIRE_PTXAS");
+    println!("cargo:rerun-if-env-changed=PTXAS");
+    let raw = std::fs::read_to_string(source)?;
+    let ptx = raw.split_once("R\"ptx(").and_then(|(_, rest)| rest.rsplit_once(")ptx\"")).ok_or("invalid embedded PTX")?.0;
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR missing")?);
+    let ptx_file = out.join("ada_nv12.ptx");
+    std::fs::write(&ptx_file, ptx)?;
+    let assembler = std::env::var_os("PTXAS").unwrap_or_else(|| "ptxas".into());
+    match Command::new(assembler).args(["-arch=sm_89", "-O3", "-v", "-o"])
+        .arg(out.join("ada_nv12.cubin")).arg(ptx_file).status() {
+        Ok(status) if status.success() => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::env::var_os("PICO_REQUIRE_PTXAS").is_none() => Ok(()),
+        _ => Err("Ada PTX assembly validation failed".into()),
+    }
 }

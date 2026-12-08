@@ -1,5 +1,6 @@
 //! Desktop adaptation policy, independent of the capture backend.
 use crate::transport::tcp::DesktopNetworkFeedback;
+use std::time::Duration;
 
 /// Fast backoff / slow recovery for low-RTT local Wi-Fi. The requested
 /// bitrate is a hard ceiling, not the advertised PHY link rate.
@@ -69,6 +70,16 @@ impl GpuPacing {
         let max = fps.clamp(1, 144);
         Self { max, fps: max, ema_us: 0, busy: 0, healthy: 0 }
     }
+    /// PipeWire cannot renegotiate its producer FPS cheaply. When the measured
+    /// GPU budget reduces our target, defer draining until the next capture
+    /// slot. The C capture helper drains to newest and merges discarded damage.
+    /// Do not pace healthy streams twice: their producer already limits FPS.
+    pub(super) fn capture_delay(&self, elapsed: Duration, shared_cap: u32) -> Duration {
+        let fps = self.fps.min(shared_cap.max(1));
+        if fps >= self.max { return Duration::ZERO; }
+        Duration::from_micros(1_000_000 / u64::from(fps)).saturating_sub(elapsed)
+    }
+
     pub(super) fn sample(&mut self, processing_us: u64) -> Option<u32> {
         if processing_us == 0 { return None; }
         self.ema_us = if self.ema_us == 0 { processing_us } else {
@@ -172,6 +183,19 @@ mod tests {
         assert_eq!(p.fps, 24);
     }
     #[test]
+    fn pipewire_gpu_pacing_only_defers_when_overloaded() {
+        let mut p = GpuPacing::new(90);
+        assert_eq!(p.capture_delay(Duration::ZERO, 90), Duration::ZERO);
+        assert_eq!(p.capture_delay(Duration::ZERO, 60), Duration::from_micros(16666));
+        for _ in 0..8 { p.sample(13_000); }
+        assert_eq!(p.fps, 72);
+        assert_eq!(p.capture_delay(Duration::from_millis(10), 90), Duration::from_micros(3888));
+        assert_eq!(p.capture_delay(Duration::from_millis(14), 90), Duration::ZERO);
+        for _ in 0..100 { p.sample(2000); }
+        assert_eq!(p.capture_delay(Duration::ZERO, 90), Duration::ZERO);
+    }
+
+    #[test]
     fn damage_workgroups_include_chroma_and_filter_margin() {
         let a = DamageRect::from_xywh(32, 16, 1, 1).unwrap();
         assert_eq!(a.workgroups(1920, 1080), Some([0, 0, 2, 2]));
@@ -180,6 +204,49 @@ mod tests {
         assert!(DamageRect::from_xywh(u32::MAX, 0, 2, 2).is_none());
         assert!(b.workgroups(100, 100).is_none());
     }
+    #[test]
+    fn ada_integer_bt709_matches_reference_with_bounded_rounding() {
+        // Same packed DP4A coefficients as the SM89 kernel, evaluated on CPU.
+        // Cover channel extremes and a regular 18-level grid. Real GPU
+        // vector/affine transforms and mixed chroma are checked by the C++ self-test.
+        let y = |r:i32,g:i32,b:i32| (54*r+183*g+19*b+128) >> 8;
+        let chroma = |r:i32,g:i32,b:i32| (
+            (128+((-15*r-49*g+64*b+64)>>7)).clamp(0,255),
+            (128+((64*r-58*g-6*b+64)>>7)).clamp(0,255));
+        for r in (0..=255).step_by(15) {
+            for g in (0..=255).step_by(15) {
+                for b in (0..=255).step_by(15) {
+                    let yf = (0.2126*r as f64+0.7152*g as f64+0.0722*b as f64).round() as i32;
+                    let uf = (128.0-0.114572*r as f64-0.385428*g as f64+0.5*b as f64).round().clamp(0.0,255.0) as i32;
+                    let vf = (128.0+0.5*r as f64-0.454153*g as f64-0.045847*b as f64).round().clamp(0.0,255.0) as i32;
+                    assert!((y(r,g,b)-yf).abs() <= 1);
+                    let (u,v)=chroma(r,g,b);
+                    assert!((u-uf).abs() <= 2 && (v-vf).abs() <= 2);
+                }
+            }
+        }
+        assert_eq!(y(0,0,0),0);
+        assert_eq!(y(255,255,255),255);
+        assert_eq!(chroma(0,0,0),(128,128));
+        assert_eq!(chroma(255,255,255),(128,128));
+        // 1200 active -> 1216 coded; padded words are black, not stretched.
+        assert_eq!(1200u32.div_ceil(128), 10);
+        assert_eq!(1216u32.div_ceil(128), 10);
+    }
+
+    #[test]
+    fn limited_range_integer_mapping_preserves_legal_black_white_and_neutral() {
+        let round255 = |n: u32| { let t = n + 128; (t + (t >> 8)) >> 8 };
+        let y = |v: u32| 16 + round255(v*219);
+        let uv = |v: i32| { let d=v-128; 128 + d.signum() * round255(d.unsigned_abs()*224) as i32 };
+        assert_eq!((y(0), y(255), uv(0), uv(128), uv(255)), (16,235,16,128,240));
+        for v in 0..=255 {
+            assert_eq!(round255(v*219), (v*219+127)/255);
+            assert!((16..=235).contains(&y(v)));
+            assert!((16..=240).contains(&uv(v as i32)));
+        }
+    }
+
     #[test]
     fn damage_requires_positive_evidence_and_unknown_is_dirty() {
         let mut d = DamageTracker::default();

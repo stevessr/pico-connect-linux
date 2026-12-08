@@ -56,6 +56,8 @@ pub mod event_types {
     pub const DESKTOP_STREAMING_HMD: &str = "DesktopStreamingHmdEvent";
     pub const UPDATE_STREAMING_STATISTICS: &str = "UpdateStreamingStatisticsEvent";
     pub const UPDATE_DESKTOP_STREAMING_STATISTICS: &str = "UpdateDesktopStreamingStatisticsEvent";
+    pub const UPDATE_PERFORMANCE_PANEL_STATE: &str = "UpdatePerformancePanelStateEvent";
+    pub const UPDATE_PERFORMANCE_PANEL_DATA: &str = "UpdatePerformancePanelDataEvent";
     pub const CLIPBOARD_UPDATE: &str = "ClipboardUpdateEvent";
     pub const UPDATE_ACCOUNT_LOGIN_INFO: &str = "UpdateAccountLoginInfoEvent";
     pub const UPDATE_PICO_CONNECT_APP_INFO: &str = "UpdatePICOConnectAppInfoEvent";
@@ -134,6 +136,9 @@ pub mod event_types {
     pub const CONTROLLER_STATE: &str = "ControllerStateEvent";
     pub const MOTION_TRACKER_CONNECTION_STATE: &str = "MotionTrackerConnectionStateChangedEvent";
     pub const LOCATE_MOTION_TRACKER_DATA: &str = "LocateMotionTrackerData";
+    pub const REQUEST_MOTION_TRACKER_COMPLETE: &str = "RequestMotionTrackerCompleteEvent";
+    pub const MOTION_TRACKER_INVENTORY: &str = "MotionConnectState";
+    pub const MOTION_TRACKER_POWER_KEY: &str = "MotionTrackerPowerKeyEvent";
     pub const CONTROLLER_VIBRATION: &str = "ControllerVibrationEvent";
     pub const FOV_CHANGED: &str = "FovChangedEvent";
     pub const IPD_CHANGED: &str = "IpdChangedEvent";

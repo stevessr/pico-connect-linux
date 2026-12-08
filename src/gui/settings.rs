@@ -40,6 +40,7 @@ pub struct Settings {
     pub bit_depth_10: bool,
     pub encoder_backend: EncoderBackend,
     pub package_type: i32,
+    pub experimental_1067_dynamic_extension: bool,
     pub capture_source: CaptureSource,
     pub desktop_fps: u32,
     pub desktop_bitrate_kbps: u32,
@@ -129,6 +130,7 @@ impl Settings {
             bit_depth_10: c.bit_depth_10,
             encoder_backend: c.encoder_backend,
             package_type: c.package_type as i32,
+            experimental_1067_dynamic_extension: c.experimental_1067_dynamic_extension,
             capture_source: c.capture_source,
             desktop_fps: c.desktop_fps,
             desktop_bitrate_kbps: c.desktop_bitrate_kbps,
@@ -203,8 +205,9 @@ impl Settings {
         c.bit_depth_10 = self.bit_depth_10;
         c.encoder_backend = self.encoder_backend;
         c.package_type = PackageType::try_from(self.package_type).unwrap_or(d.package_type);
+        c.experimental_1067_dynamic_extension = self.experimental_1067_dynamic_extension;
         c.capture_source = self.capture_source;
-        c.desktop_fps = self.desktop_fps.clamp(30, 120);
+        c.desktop_fps = if self.desktop_fps == 0 { 0 } else { self.desktop_fps.clamp(30, 120) };
         c.desktop_bitrate_kbps = self.desktop_bitrate_kbps.clamp(5_000, 100_000);
         c.vr_width = self.vr_width.clamp(320, 8192) & !1;
         c.vr_height = self.vr_height.clamp(320, 8192) & !1;
@@ -316,7 +319,8 @@ mod tests {
             face_tracking_mode: FaceTrackingMode::LipsOnly,
             capture_source: CaptureSource::PipeWire,
             codec: VideoCodecType::KAv1 as i32,
-            app_version_name: Some("10.6.6".into()),
+            app_version_name: Some("10.6.7".into()),
+            experimental_1067_dynamic_extension: true,
             p4u_tcp_max_bitrate_kbps: 90_000,
             max_virtual_displays: 10,
             touch_enabled: Some(true),
@@ -336,6 +340,7 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"vr_fps": 120, "future_option": 1}"#).unwrap();
         assert_eq!(s.vr_fps, 120);
         assert!(s.edge_capture);
+        assert!(!s.experimental_1067_dynamic_extension);
         assert_eq!(s.edge, PchEdge::All);
         assert_eq!(s.p4u_tcp_max_bitrate_kbps, 120_000);
         assert_eq!(s.touch_enabled, None);

@@ -107,7 +107,6 @@ pub struct Gui {
     pub bind_port: u16,
     pub enable_usb: bool,
     pub host_name: TextEdit,
-    pub native_touch_output: TextEdit,
     pub osc_target: TextEdit,
     pub port_field: NumberFieldState,
     pub vr_w_field: NumberFieldState,
@@ -115,6 +114,9 @@ pub struct Gui {
 
     pub displays_edit: Vec<DisplayInfo>,
     pub resize_target: Option<String>,
+    pub virtual_width: u32,
+    pub virtual_height: u32,
+    pub virtual_fps: u32,
     pub displays_rev: u64,
     pub origin_fields: Vec<(NumberFieldState, NumberFieldState)>,
 
@@ -165,7 +167,6 @@ impl Gui {
             now: 0.0,
             toast: None,
             host_name: TextEdit::new(cfg.device_name.clone()),
-            native_touch_output: TextEdit::new(cfg.touch_output.clone().unwrap_or_default()),
             osc_target: TextEdit::new(cfg.osc_target.to_string()),
             port_field: NumberFieldState::new(Some(DEFAULT_PORT as f64)),
             vr_w_field: NumberFieldState::new(Some(cfg.vr_width as f64)),
@@ -175,6 +176,9 @@ impl Gui {
             enable_usb: true,
             displays_edit: Vec::new(),
             resize_target: None,
+            virtual_width: 1920,
+            virtual_height: 1080,
+            virtual_fps: 60,
             displays_rev: 0,
             origin_fields: Vec::new(),
             edge_armed: false,
@@ -252,7 +256,6 @@ impl Gui {
     pub fn sync_fields(&mut self) {
         self.sync_vr_fields();
         self.host_name = TextEdit::new(self.cfg.device_name.clone());
-        self.native_touch_output = TextEdit::new(self.cfg.touch_output.clone().unwrap_or_default());
         self.osc_target = TextEdit::new(self.cfg.osc_target.to_string());
         self.port_field.set_value(Some(self.bind_port as f64));
     }

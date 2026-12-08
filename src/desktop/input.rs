@@ -402,6 +402,14 @@ fn motion_scroll_ticks(value: i32) -> f64 {
 const JOYSTICK_DEADZONE: f64 = 0.20;
 /// `ControllerButtonEvent.state` bit of the A / X button (as the SteamVR driver reads it).
 const CONTROLLER_AX_CLICK: u32 = 1 << 0;
+pub const CONTROLLER_BUTTON_MASKS: [u32; 7] = [CONTROLLER_AX_CLICK, 1<<2, 1<<5, 1<<6, 1<<9, 1<<8, 1<<12];
+/// 65535 = preserve native/default behavior; 0 = disabled; 1..248 = evdev
+/// keyboard; 272..274 = left/right/middle mouse button.
+pub const BUTTON_NATIVE: u16 = u16::MAX;
+fn valid_button_binding(code:u16)->bool {
+    code==BUTTON_NATIVE || code==0 || (1..=248).contains(&code) || (272..=274).contains(&code)
+}
+fn default_button_bindings()->[u16;7] { [BUTTON_NATIVE;7] }
 const JOYSTICK_DOMINANT_THRESHOLD: f64 = 0.40;
 const JOYSTICK_CROSS_SUPPRESS: f64 = 0.35;
 const JOYSTICK_MAX_RATE_TICKS_PER_SEC: f64 = 18.0;
@@ -477,6 +485,8 @@ fn joystick_scroll_velocity_with_norm(
     y: f32,
     speed: f64,
     invert_y: bool,
+    deadzone: f64,
+    response_curve: f64,
 ) -> (f64, f64, f64) {
     let mut ax = if x.is_finite() { f64::from(x) } else { 0.0 };
     let mut ay = if y.is_finite() { f64::from(y) } else { 0.0 };
@@ -487,11 +497,11 @@ fn joystick_scroll_velocity_with_norm(
     }
     let curve = |v: f64| -> (f64, f64) {
         let mag = v.abs();
-        if mag <= JOYSTICK_DEADZONE {
+        if mag <= deadzone {
             (0.0, 0.0)
         } else {
-            let norm = ((mag - JOYSTICK_DEADZONE) / (1.0 - JOYSTICK_DEADZONE)).clamp(0.0, 1.0);
-            let vel = v.signum() * norm.powf(1.6) * JOYSTICK_MAX_RATE_TICKS_PER_SEC * speed;
+            let norm = ((mag - deadzone) / (1.0 - deadzone)).clamp(0.0, 1.0);
+            let vel = v.signum() * norm.powf(response_curve) * JOYSTICK_MAX_RATE_TICKS_PER_SEC * speed;
             (vel, norm)
         }
     };
@@ -505,7 +515,7 @@ fn joystick_scroll_velocity_with_norm(
 
 #[cfg(test)]
 fn joystick_scroll_velocity(x: f32, y: f32, speed: f64, invert_y: bool) -> (f64, f64) {
-    let (vx, vy, _) = joystick_scroll_velocity_with_norm(x, y, speed, invert_y);
+    let (vx, vy, _) = joystick_scroll_velocity_with_norm(x, y, speed, invert_y, JOYSTICK_DEADZONE, 1.6);
     (vx, vy)
 }
 
@@ -543,6 +553,12 @@ pub struct DesktopInputTuning {
     pub invert_scroll_y: bool,
     pub swap_axes: Option<bool>,
     pub long_press_ms: u64,
+    pub left_buttons: [u16;7],
+    pub right_buttons: [u16;7],
+    pub left_stick_enabled: bool,
+    pub right_stick_enabled: bool,
+    pub stick_deadzone: f64,
+    pub stick_curve: f64,
 }
 
 impl Default for DesktopInputTuning {
@@ -554,6 +570,10 @@ impl Default for DesktopInputTuning {
             invert_scroll_y: true,
             swap_axes: None,
             long_press_ms: LONG_PRESS_MIN.as_millis() as u64,
+            left_buttons: default_button_bindings(),
+            right_buttons: default_button_bindings(),
+            left_stick_enabled: true, right_stick_enabled: true,
+            stick_deadzone: JOYSTICK_DEADZONE, stick_curve: 1.6,
         }
     }
 }
@@ -564,6 +584,11 @@ impl DesktopInputTuning {
         self.scroll_speed = if self.scroll_speed.is_finite() { self.scroll_speed.clamp(0.1, 5.0) } else { defaults.scroll_speed };
         self.scroll_acceleration = if self.scroll_acceleration.is_finite() { self.scroll_acceleration.clamp(1.0, 10.0) } else { defaults.scroll_acceleration };
         self.long_press_ms = self.long_press_ms.clamp(100, 2000);
+        self.stick_deadzone = if self.stick_deadzone.is_finite() { self.stick_deadzone.clamp(0.0,0.8) } else { JOYSTICK_DEADZONE };
+        self.stick_curve = if self.stick_curve.is_finite() { self.stick_curve.clamp(0.5,3.0) } else { 1.6 };
+        for code in self.left_buttons.iter_mut().chain(self.right_buttons.iter_mut()) {
+            if !valid_button_binding(*code) { *code=BUTTON_NATIVE; }
+        }
         self
     }
 }
@@ -592,6 +617,10 @@ struct JoystickScroller {
     accel_max: f64,
     invert_y: bool,
     swap_axes_override: Option<bool>,
+    deadzone: f64,
+    response_curve: f64,
+    left_enabled: bool,
+    right_enabled: bool,
     left: Option<(f32, f32, Instant)>,
     right: Option<(f32, f32, Instant)>,
     last_tick: Option<Instant>,
@@ -632,6 +661,8 @@ impl JoystickScroller {
             accel_max,
             invert_y,
             swap_axes_override,
+            deadzone: JOYSTICK_DEADZONE, response_curve: 1.6,
+            left_enabled: true, right_enabled: true,
             left: None,
             right: None,
             last_tick: None,
@@ -696,7 +727,7 @@ impl JoystickScroller {
             slot.filter(|&(_, _, ts)| now.saturating_duration_since(ts) < JOYSTICK_STALE_TIMEOUT)
                 .map(|(x, y, _)| (x, y))
         };
-        let best = match (fresh(self.left), fresh(self.right)) {
+        let best = match (fresh(self.left.filter(|_|self.left_enabled)), fresh(self.right.filter(|_|self.right_enabled))) {
             (Some((lx, ly)), Some((rx, ry))) => {
                 if rx * rx + ry * ry > lx * lx + ly * ly {
                     Some((rx, ry))
@@ -707,7 +738,7 @@ impl JoystickScroller {
             (l, r) => l.or(r),
         };
         match best {
-            Some((x, y)) => joystick_scroll_velocity_with_norm(x, y, self.speed, self.invert_y),
+            Some((x, y)) => joystick_scroll_velocity_with_norm(x, y, self.speed, self.invert_y, self.deadzone, self.response_curve),
             None => (0.0, 0.0, 0.0),
         }
     }
@@ -893,8 +924,8 @@ pub struct TouchConfig {
     /// `Some(true)` forces native touch on (and warns if the backend is not compositor-native);
     /// `Some(false)` disables native touch even when `PICO_TOUCH_OUTPUT` is set.
     pub enabled: Option<bool>,
-    /// Optional target output name (e.g. `eDP-1`, `DP-1`). When `None` and touch is enabled,
-    /// falls back to `PICO_TOUCH_OUTPUT` or the primary display.
+    /// Optional target output name (e.g. `eDP-1`, `DP-1`), or `auto` for
+    /// adaptive routing. None preserves the environment/primary behavior.
     pub output: Option<String>,
 }
 
@@ -919,6 +950,12 @@ impl TouchConfig {
         self.enabled.unwrap_or_else(|| self.has_explicit_output(None))
     }
 
+    fn adaptive(&self, env: Option<&str>) -> bool {
+        self.output.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            .or_else(|| env.map(str::trim).filter(|s| !s.is_empty()))
+            .is_some_and(|s| s.eq_ignore_ascii_case("auto"))
+    }
+
     fn resolve_output(
         &self,
         env_touch_output: Option<&str>,
@@ -926,6 +963,14 @@ impl TouchConfig {
     ) -> Option<String> {
         if !self.should_enable(true, env_touch_output) {
             return None;
+        }
+        if self.adaptive(env_touch_output) {
+            // Niri's output_for_touch() uses one configured output or the
+            // first output; it does not support a global touchscreen union.
+            // Native touch is safe only when there is exactly one output.
+            let mut names = displays.iter().map(|d| d.display_name.as_str()).filter(|n| !n.is_empty());
+            let first = names.next()?;
+            return names.all(|n| n == first).then(|| first.to_owned());
         }
         let explicit = self
             .output
@@ -985,6 +1030,10 @@ pub struct VirtualInputDevice {
     click_release: Option<(u16, Instant)>,
     /// A / X held per hand (bit 0 left, bit 1 right): the right mouse button.
     ax_held: u8,
+    controller_bindings: [[u16;7];2],
+    // Per physical button held mapping. Multiple buttons mapped to the same
+    // key share one logical press; release only after the last owner.
+    controller_held: [[Option<u16>;7];2],
     /// Touch input mode (KDE): presses become touches, on one virtual touchscreen per output
     /// (KWin maps a touchscreen to a single output), keyed by output name with the output's
     /// transform. The ray's hover does not move the mouse then (the headset draws its own).
@@ -1073,6 +1122,8 @@ impl VirtualInputDevice {
             press: None,
             click_release: None,
             ax_held: 0,
+            controller_bindings: [[BUTTON_NATIVE;7];2],
+            controller_held: [[None;7];2],
             kde_touch: None,
             long_press_min: parse_long_press_ms(
                 std::env::var("PICO_LONG_PRESS_MS").ok().as_deref(),
@@ -1092,6 +1143,11 @@ impl VirtualInputDevice {
         self.joystick.accel_max = tuning.scroll_acceleration;
         self.joystick.invert_y = tuning.invert_scroll_y;
         self.joystick.swap_axes_override = tuning.swap_axes;
+        self.joystick.deadzone = tuning.stick_deadzone;
+        self.joystick.response_curve = tuning.stick_curve;
+        self.joystick.left_enabled = tuning.left_stick_enabled;
+        self.joystick.right_enabled = tuning.right_stick_enabled;
+        self.controller_bindings = [tuning.left_buttons,tuning.right_buttons];
         self.long_press_min = Duration::from_millis(tuning.long_press_ms);
     }
 
@@ -1144,6 +1200,9 @@ impl VirtualInputDevice {
                             transform = %transform,
                             "{}",
                             crate::i18n::tr("native touch enabled for niri output", "已为 niri 输出启用原生触摸")
+                        ),
+                        None if self.touch_config.adaptive(env_touch.as_deref()) => info!(
+                            "adaptive touch: multi-output Niri uses display-aware pointer input"
                         ),
                         None if !displays.is_empty() => warn!(
                             configured = ?self.touch_config.output.as_deref().or(env_touch.as_deref()),
@@ -1301,11 +1360,10 @@ impl VirtualInputDevice {
     }
 
     fn native_touch(&mut self, id: &str, action: i32, x: f32, y: f32) -> bool {
+        // The raw pointer path also suppresses duplicate select for a
+        // controller binding. Native touch must follow the same policy.
+        if action==0 && self.ax_held!=0 {return true;}
         if let Some(screens) = self.kde_touch.as_mut() {
-            // A pointer press while A / X is held is the headset's select for that button.
-            if action == 0 && self.ax_held != 0 {
-                return true;
-            }
             let Some((touch, transform)) = self.outputs.get(id).and_then(|o| screens.get_mut(o))
             else {
                 return false;
@@ -1317,12 +1375,19 @@ impl VirtualInputDevice {
         let Some((output, transform)) = &self.touch_target else {
             return false;
         };
-        if self.outputs.get(id) != Some(output) {
-            return false;
-        }
         let Some(touch) = &mut self.touch else {
             return false;
         };
+        if self.outputs.get(id) != Some(output) {
+            // Never leak a contact to another screen or leave a touch down
+            // when the headset sends its release on a different display.
+            if touch.down && action != 0 {
+                if action == 1 || action == 3 { touch.report(3,None); }
+                return true;
+            }
+            if touch.down { touch.report(3,None); }
+            return false;
+        }
         touch.report(action, panel_position(transform, x, y));
         true
     }
@@ -1503,6 +1568,9 @@ impl VirtualInputDevice {
         self.press = None;
         self.click_release = None;
         self.ax_held = 0;
+        let mapped = std::mem::replace(&mut self.controller_held, [[None;7];2]);
+        let keys: std::collections::HashSet<u16> = mapped.into_iter().flatten().flatten().collect();
+        for code in keys { if !(272..=274).contains(&code) { self.emit(EV_KEY,code,0); } }
         if let Some(touch) = &mut self.touch {
             touch.report(3, None);
         }
@@ -1589,35 +1657,46 @@ impl VirtualInputDevice {
                 "desktop joystick ControllerButtonEvent"
             );
         }
-        // A / X is the right mouse button, held as long as the button is.
-        let bit = if hand == SideType::KSideLeft { 1 } else { 2 };
-        let ax = ev.active && ev.state & CONTROLLER_AX_CLICK != 0;
-        if ax != (self.ax_held & bit != 0) {
-            debug!(
-                hand = ev.hand_side,
-                down = ax,
-                state = ev.state,
-                "desktop A/X -> right button"
-            );
-            if ax {
-                self.ax_held |= bit;
-                // The headset also reports A / X as a select (a pointer press, like the
-                // trigger): that click must not follow the right click.
-                if self.press.is_some_and(|(p, ..)| p == Press::Pending) {
-                    self.press = None;
-                }
-                if self.ax_held == bit {
-                    self.reaim_last_position();
-                    self.emit(EV_KEY, BTN_RIGHT, 1);
-                }
-            } else {
-                self.ax_held &= !bit;
-                if self.ax_held == 0 {
-                    self.emit(EV_KEY, BTN_RIGHT, 0);
+        let side = match hand { SideType::KSideLeft=>0,SideType::KSideRight=>1,_=>return };
+        let bit = 1u8 << side;
+        let mut suppress_select=false;
+        for (slot,mask) in CONTROLLER_BUTTON_MASKS.into_iter().enumerate() {
+            let configured=self.controller_bindings[side][slot];
+            let code=if configured==BUTTON_NATIVE {
+                if slot==0 { BTN_RIGHT } else { 0 }
+            } else { configured };
+            let down=ev.active && ev.state & mask != 0;
+            // Native trigger/pointer path is preserved by default. Custom
+            // AX or trigger binding suppresses the duplicate headset select.
+            if down && (slot==0 || (slot==3 && configured!=BUTTON_NATIVE)) {
+                suppress_select=true;
+            }
+            let next=if down && code!=0 {Some(code)} else {None};
+            let old=self.controller_held[side][slot];
+            if old==next {continue;}
+            self.controller_held[side][slot]=next;
+            if let Some(old)=old {
+                if !self.controller_held.iter().flatten().any(|v| *v==Some(old)) {self.emit(EV_KEY,old,0);}
+            }
+            if let Some(new)=next {
+                let owners=self.controller_held.iter().flatten().filter(|v| **v==Some(new)).count();
+                if owners==1 {
+                    if (272..=274).contains(&new) {self.reaim_last_position();}
+                    self.emit(EV_KEY,new,1);
                 }
             }
             self.sync();
         }
+        if suppress_select {
+            // If the compositor already delivered a touch before the button
+            // event, cancel that contact rather than leave a stuck touch.
+            if self.ax_held & bit == 0 {
+                if let Some(touch)=&mut self.touch {touch.report(3,None);}
+                for (touch,_) in self.kde_touch.iter_mut().flat_map(|m|m.values_mut()) {touch.report(3,None);}
+            }
+            self.ax_held |= bit;
+            if self.press.is_some_and(|(p,..)|p==Press::Pending) {self.press=None;}
+        } else {self.ax_held &= !bit;}
         let now = Instant::now();
         self.joystick.update_hand(hand, ev.active, hx, vy, now);
         let (vx, vy) = self.joystick.pick_velocity(now);
@@ -2477,6 +2556,8 @@ fn joystick_scroller_respects_native_suppression_and_staleness() {
         accel_max: JOYSTICK_ACCEL_MAX_DEFAULT,
         invert_y: false,
         swap_axes_override: None,
+            deadzone: JOYSTICK_DEADZONE, response_curve: 1.6,
+            left_enabled: true, right_enabled: true,
         left: None,
         right: None,
         last_tick: None,
@@ -2541,6 +2622,8 @@ fn joystick_scroller_accelerates_on_hold_and_resets_on_reversal_or_release() {
         accel_max: 5.0,
         invert_y: false,
         swap_axes_override: None,
+            deadzone: JOYSTICK_DEADZONE, response_curve: 1.6,
+            left_enabled: true, right_enabled: true,
         left: None,
         right: None,
         last_tick: None,
@@ -2613,6 +2696,8 @@ fn input_device_wheel_keycode_101_does_not_click_left_button() {
         press: None,
         click_release: None,
         ax_held: 0,
+            controller_bindings: [[BUTTON_NATIVE;7];2],
+            controller_held: [[None;7];2],
         kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
         back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
@@ -2677,6 +2762,8 @@ fn emulate_events(events: &[InputDeviceEvent]) -> Vec<Vec<(u16, u16, i32)>> {
         press: None,
         click_release: None,
         ax_held: 0,
+            controller_bindings: [[BUTTON_NATIVE;7];2],
+            controller_held: [[None;7];2],
         kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
         back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
@@ -2880,6 +2967,8 @@ fn emulate_frames(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, u16, i32
         press: None,
         click_release: None,
         ax_held: 0,
+            controller_bindings: [[BUTTON_NATIVE;7];2],
+            controller_held: [[None;7];2],
         kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
         back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
@@ -3029,6 +3118,8 @@ fn kde_uinput_path_carries_pointer_and_keyboard_together() {
         press: None,
         click_release: None,
         ax_held: 0,
+            controller_bindings: [[BUTTON_NATIVE;7];2],
+            controller_held: [[None;7];2],
         kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
         back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
@@ -3193,6 +3284,8 @@ fn kde_virtual_display_and_unmapped_uinput_aim_succeed() {
         press: None,
         click_release: None,
         ax_held: 0,
+            controller_bindings: [[BUTTON_NATIVE;7];2],
+            controller_held: [[None;7];2],
         kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
         back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
@@ -3287,6 +3380,8 @@ fn niri_test_device() -> (
             accel_max: JOYSTICK_ACCEL_MAX_DEFAULT,
             invert_y: false,
             swap_axes_override: None,
+            deadzone: JOYSTICK_DEADZONE, response_curve: 1.6,
+            left_enabled: true, right_enabled: true,
             left: None,
             right: None,
             last_tick: None,
@@ -3303,6 +3398,8 @@ fn niri_test_device() -> (
         press: None,
         click_release: None,
         ax_held: 0,
+            controller_bindings: [[BUTTON_NATIVE;7];2],
+            controller_held: [[None;7];2],
         kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
         back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
@@ -3635,6 +3732,11 @@ fn touch_config_resolution_and_overrides() {
     );
 
     // Explicit --no-touch: disables touch even on niri and when PICO_TOUCH_OUTPUT is set.
+    let adaptive = TouchConfig { enabled: Some(true), output: Some("auto".into()) };
+    assert!(adaptive.adaptive(None));
+    assert_eq!(adaptive.resolve_output(None, &displays), None);
+    assert_eq!(adaptive.resolve_output(None, &displays[..1]), Some(displays[0].display_name.clone()));
+    assert_eq!(adaptive.resolve_output(None, &[]), None);
     let cli_off = TouchConfig {
         enabled: Some(false),
         output: None,
@@ -3684,6 +3786,8 @@ fn xr_shell_back_button_tracks_press_release_and_ignores_other_buttons() {
         press: None,
         click_release: None,
         ax_held: 0,
+            controller_bindings: [[BUTTON_NATIVE;7];2],
+            controller_held: [[None;7];2],
         kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
         back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
@@ -3992,4 +4096,58 @@ fn native_touch_hover_does_not_cancel_contact() {
         });
         assert_eq!(dev.touch.as_ref().unwrap().down, expected_down);
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn controller_maps_are_independent_and_shared_key_releases_once() {
+    use std::io::Read;
+    use std::os::fd::{FromRawFd,IntoRawFd};
+    let (mut dev,_)=niri_test_device();
+    let (tx,mut rx)=std::os::unix::net::UnixStream::pair().unwrap();
+    dev.file=Some(unsafe {File::from_raw_fd(tx.into_raw_fd())});
+    let mut tuning=DesktopInputTuning::default();
+    tuning.left_buttons[0]=30; // X -> A key
+    tuning.right_buttons[0]=48; // A -> B key
+    tuning.left_buttons[1]=57; // Y -> space
+    tuning.right_buttons[1]=57; // B -> same space
+    tuning.right_buttons[3]=0; // disabled trigger
+    dev.apply_input_tuning(&tuning);
+    let ev=|hand:SideType,state:u32,active:bool| ControllerButtonEvent {
+        hand_side:hand as i32,state,active,..Default::default()
+    };
+    dev.handle_controller_button(&ev(SideType::KSideLeft,1|4,true),false);
+    dev.handle_controller_button(&ev(SideType::KSideRight,1|4|64,true),false);
+    assert_eq!(dev.controller_held[0][0],Some(30));
+    assert_eq!(dev.controller_held[1][0],Some(48));
+    assert_eq!(dev.controller_held[1][3],None);
+    dev.handle_controller_button(&ev(SideType::KSideLeft,0,false),false);
+    assert_eq!(dev.controller_held[1][1],Some(57));
+    dev.release_buttons();
+    assert_eq!(dev.controller_held,[[None;7];2]);
+    drop(dev.file.take());
+    let mut bytes=Vec::new();rx.read_to_end(&mut bytes).unwrap();
+    let reports:Vec<_>=decode_reports(&bytes).filter(|(ty,code,_)|*ty==EV_KEY && [30,48,57].contains(code)).collect();
+    for code in [30,48,57] {
+        let actual:Vec<_>=reports.iter().filter(|(_,c,_)|*c==code).map(|(_,_,v)|*v).collect();
+        assert_eq!(actual,vec![1,0]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn joystick_custom_curve_deadzone_and_hand_enable_are_effective() {
+    let mut scroller=JoystickScroller::from_env();
+    scroller.enabled=true;scroller.invert_y=false;scroller.speed=1.0;
+    scroller.left_enabled=false;scroller.right_enabled=true;
+    scroller.deadzone=0.4;scroller.response_curve=1.0;
+    let now=Instant::now();
+    scroller.update_hand(SideType::KSideLeft,true,1.0,0.0,now);
+    scroller.update_hand(SideType::KSideRight,true,0.3,0.0,now);
+    assert_eq!(scroller.pick_velocity(now),(0.0,0.0));
+    scroller.update_hand(SideType::KSideRight,true,0.7,0.0,now);
+    let (vx,vy)=scroller.pick_velocity(now);
+    assert!((vx-JOYSTICK_MAX_RATE_TICKS_PER_SEC*0.5).abs()<1e-5);
+    assert_eq!(vy,0.0);
 }

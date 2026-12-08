@@ -92,9 +92,10 @@ public:
               int& ext_mem_fd, uint64_t ext_mem_size, uint64_t buf_size,
               uint32_t eye_w, uint32_t eye_h, uint32_t fps,
               uint32_t codec, uint32_t per_eye_bitrate_kbps,
-              std::string* err_out = nullptr, uint32_t desktop_pitch = 0) {
+              std::string* err_out = nullptr, uint32_t desktop_pitch = 0, bool desktop_limited = false) {
         Shutdown();
         desktop_pitch_ = desktop_pitch;
+        desktop_limited_ = desktop_pitch != 0 && desktop_limited;
 
         auto fail = [&](const char* msg) -> bool {
             if (err_out) *err_out = msg;
@@ -135,8 +136,17 @@ public:
 
         if (desktop_pitch_ && (!has_uuid || !matched_uuid)) return fail("Vulkan/CUDA GPU UUID mismatch");
 
-        // Create dedicated CUDA context (CU_CTX_SCHED_AUTO = 0)
-        if (pfn_cu_ctx_create_(&cu_ctx_, 0, chosen_dev) != CUDA_SUCCESS || !cu_ctx_) {
+        // Explicit CUDA driver scheduling policy for mobile NVIDIA desktops.
+        // Default AUTO remains unchanged; blocking reduces CPU polling at a
+        // possible latency cost, spin does the opposite. VR is not affected.
+        unsigned int ctx_flags = 0;
+        if (desktop_pitch_) {
+            const char* sched = std::getenv("PICO_DESKTOP_CUDA_SCHED");
+            if (sched && std::strcmp(sched, "blocking") == 0) ctx_flags = 4; // CU_CTX_SCHED_BLOCKING_SYNC
+            else if (sched && std::strcmp(sched, "spin") == 0) ctx_flags = 1; // CU_CTX_SCHED_SPIN
+            else if (sched && std::strcmp(sched, "yield") == 0) ctx_flags = 2; // CU_CTX_SCHED_YIELD
+        }
+        if (pfn_cu_ctx_create_(&cu_ctx_, ctx_flags, chosen_dev) != CUDA_SUCCESS || !cu_ctx_) {
             return fail("cuCtxCreate_v2 failed");
         }
 
@@ -295,6 +305,19 @@ public:
         nv_fns_.nvEncUnmapInputResource(s.encoder, map_params.mappedResource);
         PopCtx();
         return ok;
+    }
+
+    // Optional native desktop kernel runs inside this encoder's existing CUDA
+    // context and writes the same imported NV12 buffer. Never expose the
+    // device pointer to a different context or allow VR callers to use it.
+    template <typename Fn>
+    int WithDesktopCuda(Fn&& fn) {
+        if (!ready_ || !desktop_pitch_ || !PushCtx()) return -1;
+        struct PopGuard {
+            DirectStereoNvenc* self;
+            ~PopGuard() { self->PopCtx(); }
+        } guard{this};
+        return fn(cuda_lib_, dev_ptr_, width_, height_, desktop_pitch_);
     }
 
     void Shutdown() {
@@ -476,7 +499,7 @@ private:
             enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
             enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
             enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.videoSignalTypePresentFlag = 1;
-            enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.videoFullRangeFlag = 1;
+            enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.videoFullRangeFlag = desktop_limited_ ? 0 : 1;
         } else if (codec == kCodecH265) {
             enc_cfg.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
             enc_cfg.encodeCodecConfig.hevcConfig.idrPeriod = enc_cfg.gopLength;
@@ -489,7 +512,7 @@ private:
             enc_cfg.encodeCodecConfig.hevcConfig.hevcVUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
             enc_cfg.encodeCodecConfig.hevcConfig.hevcVUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
             enc_cfg.encodeCodecConfig.hevcConfig.hevcVUIParameters.videoSignalTypePresentFlag = 1;
-            enc_cfg.encodeCodecConfig.hevcConfig.hevcVUIParameters.videoFullRangeFlag = 1;
+            enc_cfg.encodeCodecConfig.hevcConfig.hevcVUIParameters.videoFullRangeFlag = desktop_limited_ ? 0 : 1;
         } else if (codec == kCodecAv1) {
             enc_cfg.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
             enc_cfg.encodeCodecConfig.av1Config.idrPeriod = enc_cfg.gopLength;
@@ -611,6 +634,7 @@ private:
     uint32_t codec_ = 0;
     uint32_t bitrate_kbps_ = 0;
     uint32_t desktop_pitch_ = 0;
+    bool desktop_limited_ = false;
 };
 
 } // namespace pico_nvenc

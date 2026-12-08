@@ -7,13 +7,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, atomic::{AtomicBool, AtomicU8, Ordering}};
 use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
-use bytes::Bytes;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 use crate::media::{dynamic_packet::VideoPacketFormat, encoder::{VideoEncoderConfig, is_keyframe_au}};
 use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
 use crate::transport::tcp::PeerSender;
-use super::{capture::package_desktop_au, desktop_adaptation::{DesktopAbr, DamageTracker, GpuPacing},
+use super::{capture::package_desktop_au_slice, desktop_adaptation::{DesktopAbr, DamageTracker, GpuPacing},
     virtual_display::PipeWireSource, vulkan_nv12::{VulkanNv12Context, VulkanNv12Stream, drm_fourcc_to_vk}};
 
 #[repr(C)]
@@ -27,10 +26,14 @@ unsafe extern "C" {
         bgra: *const u64, bgra_count: usize, rgba: *const u64, rgba_count: usize) -> *mut c_void;
     fn pico_pw_next(p: *mut c_void, timeout: i32, frame: *mut PwFrame) -> i32;
     fn pico_pw_release(p: *mut c_void);
+    fn pico_pw_input_color(p: *mut c_void) -> u32;
     fn pico_pw_close(p: *mut c_void);
     fn pico_nvenc_open(uuid: *const u8, fd: i32, alloc: u64, size: u64,
-        width: u32, height: u32, pitch: u32, fps: u32, codec: u32, kbps: u32,
+        width: u32, height: u32, pitch: u32, fps: u32, codec: u32, kbps: u32, limited: u32,
         error: *mut std::ffi::c_char, error_len: usize) -> *mut c_void;
+    fn pico_nvenc_ada_convert(p: *mut c_void, pixels: *const u8, len: usize,
+        active_w: u32, src_w: u32, src_h: u32, src_pitch: u32, transform: u32,
+        is_rgb: u32, invert_y: u32) -> i32;
     fn pico_nvenc_bitrate(p: *mut c_void, kbps: u32) -> i32;
     fn pico_nvenc_frame(p: *mut c_void, idr: i32, data: *mut *const u8, len: *mut usize) -> i32;
     fn pico_nvenc_close(p: *mut c_void);
@@ -54,11 +57,27 @@ impl Worker {
         let (mut vk, fd) = VulkanNv12Stream::new(ctx.clone(), self.cfg.width, self.cfg.height, self.pad)?;
         let codec = match self.cfg.codec { VideoCodecType::KH264 => 1, VideoCodecType::KH265 => 2,
             _ => bail!("{}", crate::i18n::tr("native desktop supports H.264/HEVC", "原生桌面仅支持 H.264/HEVC")) };
+        // Prefer legal-range SDR for 10.x; the old full-range path can be
+        // forced for comparison. Baseline SPIR-V only supports full range.
+        let requested_limited = match std::env::var("PICO_DESKTOP_COLOR_RANGE").as_deref() {
+            Ok("limited") => true,
+            Ok("full") => false,
+            _ => self.package.legacy_dynamic,
+        };
+        let limited = requested_limited && ctx.color_shader;
+        if requested_limited && !limited {
+            warn!(%output, "Limited range requested but baseline shader is active; retaining matched full-range conversion/VUI");
+        }
+        vk.color_flags = if limited { 2 } else { 0 };
+        let input_override = match std::env::var("PICO_DESKTOP_INPUT_COLOR").as_deref() {
+            Ok("sdr") => Some(0u32), Ok("pq") => Some(1), Ok("hlg") => Some(2), _ => None,
+        };
+        let mut input_color = None;
         let mut abr = DesktopAbr::new(self.cfg.bitrate_kbps);
         let mut error = [0 as std::ffi::c_char; 512];
         let enc = Encoder(unsafe { pico_nvenc_open(ctx.device_uuid.as_ptr(), fd.into_raw_fd(),
             vk.mem_alloc_size, vk.buf_size, vk.padded_w, vk.dst_h, vk.y_stride,
-            self.cfg.fps, codec, abr.current, error.as_mut_ptr(), error.len()) });
+            self.cfg.fps, codec, abr.current, u32::from(limited), error.as_mut_ptr(), error.len()) });
         if enc.0.is_null() {
             std::mem::forget(enc);
             let detail = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
@@ -86,6 +105,13 @@ impl Worker {
         let mut last_abr = started;
         let mut damage = DamageTracker::default();
         let mut cached = false;
+        // Hardware validation is pending: explicitly opt in. The first frame
+        // uses Vulkan to establish external ownership of the exported buffer.
+        let mut ada_ptx = std::env::var_os("PICO_DESKTOP_CUDA_PTX").is_some_and(|v| v == "1");
+        let mut ada_logged = false;
+        let mut ada_frames = 0u64;
+        let mut ada_graph_frames = 0u64;
+        let mut ada_scaled_frames = 0u64;
         let mut dirty = false;
         let mut need_idr = true;
         let mut last_channel = 0;
@@ -105,7 +131,10 @@ impl Worker {
         let mut capture_deferred = 0u64;
         let mut partial_frames = 0u64;
         let mut last_full = started;
-        let mut recent_convert_us = 0u64;
+        let mut pending_conversion_us: Option<u64> = None;
+        let mut last_conversion_start = last_encode;
+        let mut gpu_deferred = 0u64;
+        let mut unbound_deferred = 0u64;
         let mut pacing = GpuPacing::new(self.cfg.fps);
         let mut convert_us = 0u128;
         let mut encoded = 0u64;
@@ -113,8 +142,24 @@ impl Worker {
         let damage_enabled = std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0");
         let abr_enabled = std::env::var_os("PICO_DESKTOP_ABR").is_none_or(|v| v != "0");
         let adaptive_gpu = std::env::var_os("PICO_DESKTOP_GPU_ADAPTIVE").is_none_or(|v| v != "0");
+        let monitor = super::nvidia_budget::Monitor::for_gpu(ctx.device_uuid);
+        let mut shared_cap = self.cfg.fps;
+        let mut effective_fps = self.cfg.fps;
+        let mut budget_percent = 100;
+        let mut budget_checked = started - Duration::from_secs(1);
         let partial_damage = damage_enabled && std::env::var_os("PICO_DESKTOP_PARTIAL_DAMAGE").is_none_or(|v| v != "0");
         while !*self.stop.borrow() && self.stop.has_changed().is_ok() {
+            if adaptive_gpu && budget_checked.elapsed() >= Duration::from_millis(250) {
+                budget_checked = Instant::now();
+                budget_percent = monitor.as_ref().map_or(100, |m| m.budget_percent());
+                shared_cap = super::nvidia_budget::desktop_fps_cap(self.cfg.fps, budget_percent);
+                let next = pacing.fps.min(shared_cap);
+                if effective_fps != next {
+                    effective_fps = next;
+                    if let ActiveCapture::Wayland(w) = &mut cap { w.set_fps(next); }
+                    debug!(%output, fps = next, budget_percent, "NVIDIA desktop shared GPU budget");
+                }
+            }
             let mut frame = PwFrame { pixels: std::ptr::null(), len: 0, width: 0,
                 height: 0, stride: 0, fourcc: 0, modifier: 0, offset: 0, fd: -1, damage: -1 };
             // If the previously converted latest frame is waiting for the sender,
@@ -123,9 +168,23 @@ impl Worker {
             let channel_before = self.channel.load(Ordering::Relaxed);
             let pending_before = channel_before != 0 && self.sender.desktop_network_feedback(channel_before)
                 .is_some_and(|f| f.pending_frames > 0);
+            // Warm one frame, then wait for the actual media channel. Avoid
+            // hammering the compositor/GPU while negotiation is pending.
+            if channel_before == 0 && cached {
+                unbound_deferred += 1;
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            let pacing_delay = if adaptive_gpu && cached && matches!(&cap, ActiveCapture::PipeWire(_)) {
+                pacing.capture_delay(last_conversion_start.elapsed(), shared_cap)
+            } else { Duration::ZERO };
             let (ready, inverted) = if dirty && pending_before {
                 capture_deferred += 1;
                 std::thread::sleep(Duration::from_millis(1));
+                (false, false)
+            } else if !pacing_delay.is_zero() {
+                gpu_deferred += 1;
+                std::thread::sleep(pacing_delay.min(Duration::from_millis(5)));
                 (false, false)
             } else { match &mut cap {
                 ActiveCapture::PipeWire(p) => {
@@ -136,6 +195,23 @@ impl Worker {
                 ActiveCapture::Wayland(w) => (w.next(&mut frame)?, w.inverted()),
             } };
             if ready {
+                let detected = match &cap {
+                    ActiveCapture::PipeWire(p) => unsafe { pico_pw_input_color(p.0) },
+                    ActiveCapture::Wayland(_) => 0, // no color metadata on wlr-screencopy
+                };
+                let color = input_override.unwrap_or(detected & 3);
+                let input_limited = detected & 4 != 0;
+                let color_flags = (color << 2) | (u32::from(input_limited) << 4);
+                if color > 2 || (color_flags != 0 && !ctx.color_shader) {
+                    bail!("HDR capture requires supported BT.2020 primaries and the compiled color shader");
+                }
+                let color_changed = input_color != Some(color_flags);
+                if color_changed {
+                    input_color = Some(color_flags);
+                    vk.color_flags = (if limited { 2 } else { 0 }) | color_flags;
+                    info!(%output, limited, input_limited, input_color = color, detected_color = detected,
+                        "Desktop color pipeline (0=SDR, 1=PQ, 2=HLG)");
+                }
                 let shape = (frame.width, frame.height, frame.stride, frame.fourcc, frame.modifier, frame.fd >= 0);
                 if format.is_some_and(|f| f != shape) { bail!("{}", crate::i18n::tr("native capture format changed", "原生采集格式已变更")); }
                 if format.is_none() {
@@ -147,8 +223,9 @@ impl Worker {
                 }
                 format = Some(shape);
                 let changed = damage.changed(frame.damage);
-                if !cached || !damage_enabled || changed {
+                if !cached || !damage_enabled || changed || color_changed {
                     let convert_start = Instant::now();
+                    last_conversion_start = convert_start;
                     let (fmt, swap) = drm_fourcc_to_vk(frame.fourcc).ok_or_else(|| anyhow::anyhow!("{}", crate::i18n::tr("unsupported RGB format", "不支持的 RGB 格式")))?;
                     if frame.fd >= 0 {
                         // Without SyncTimeline negotiation this is implicit DMA-BUF
@@ -173,7 +250,7 @@ impl Worker {
                         // Only 1:1 upright DMA-BUFs use damage coordinates directly.
                         // Rotated, inverted, resized and first frames take the full path.
                         // Periodically refresh the entire image to bound damage drift.
-                        let groups = if partial_damage && cached && self.transform == 0 && !inverted
+                        let groups = if partial_damage && cached && !color_changed && self.transform == 0 && !inverted
                             && frame.width == vk.dst_w && frame.height == vk.dst_h
                             && last_full.elapsed() < Duration::from_secs(2) {
                             match &cap { ActiveCapture::Wayland(w) => w.damage_rect()
@@ -186,10 +263,44 @@ impl Worker {
                     } else {
                         if frame.pixels.is_null() { bail!("{}", crate::i18n::tr("null PipeWire buffer", "PipeWire 缓冲区为空")); }
                         let pixels = unsafe { std::slice::from_raw_parts(frame.pixels, frame.len) };
-                        vk.convert_shm(pixels, frame.width, frame.height, frame.stride, fmt, self.transform, inverted, swap)?;
+                        // DMA-BUF stays on its zero-copy Vulkan import path. Use
+                        // CUDA handles exact transforms and opt-in bilinear
+                        // scaling. Preserve portrait geometry and black bars.
+                        let rgb = matches!(frame.fourcc, super::gbm::DRM_FORMAT_XBGR8888 | super::gbm::DRM_FORMAT_ABGR8888);
+                        let exact = if self.transform & 1 != 0 {
+                            frame.width == vk.dst_h && frame.height == vk.dst_w
+                        } else {
+                            frame.width == vk.dst_w && frame.height == vk.dst_h
+                        };
+                        let scale_enabled = std::env::var_os("PICO_DESKTOP_CUDA_SCALE").is_some_and(|v| v == "1");
+                        let eligible = ada_ptx && cached && color_flags == 0 && self.transform <= 7 && !swap && (exact || scale_enabled)
+                            && vk.dst_w % 4 == 0 && frame.stride % 4 == 0;
+                        let converted_by_ada = if eligible {
+                            let rc = unsafe { pico_nvenc_ada_convert(enc.0, pixels.as_ptr(), pixels.len(),
+                                vk.dst_w, frame.width, frame.height, frame.stride, self.transform,
+                                u32::from(rgb) | (u32::from(limited) << 1), u32::from(inverted)) };
+                            if rc < 0 { bail!("Ada PTX conversion failed; restart on a fallback capture path"); }
+                            if rc == 0 {
+                                ada_ptx = false;
+                                debug!(%output, "Ada PTX unavailable; retaining Vulkan conversion");
+                                false
+                            } else {
+                                ada_frames += 1;
+                                if rc == 2 { ada_graph_frames += 1; }
+                                if rc == 3 { ada_scaled_frames += 1; }
+                                if !ada_logged {
+                                    ada_logged = true;
+                                    info!(%output, graph = rc == 2, scaled = rc == 3, transform = self.transform, "Ada SM 8.9 PTX NV12 converter active (GPU self-test passed)");
+                                }
+                                true
+                            }
+                        } else { false };
+                        if !converted_by_ada {
+                            vk.convert_shm(pixels, frame.width, frame.height, frame.stride, fmt, self.transform, inverted, swap)?;
+                        }
                     }
                     let elapsed = convert_start.elapsed().as_micros();
-                    recent_convert_us = elapsed.min(u128::from(u64::MAX)) as u64;
+                    pending_conversion_us = Some(elapsed.min(u128::from(u64::MAX)) as u64);
                     convert_us += elapsed;
                     convert_max_us = convert_max_us.max(elapsed);
                     converted += 1;
@@ -204,11 +315,15 @@ impl Worker {
             if channel != last_channel {
                 last_channel = channel;
                 need_idr = true;
+                let previous_rate = abr.current;
                 abr = DesktopAbr::new(self.cfg.bitrate_kbps);
                 last_channel_feedback = 0;
                 queue_skips = 0;
-                // Reapply the current rate on channel changes to avoid stale controller state.
-                if unsafe { pico_nvenc_bitrate(enc.0, abr.current) } == 0 { bail!("{}", crate::i18n::tr("NVENC bitrate reset failed", "NVENC 码率重置失败")); }
+                // Initial channel binding already uses the requested rate. Avoid
+                // a redundant NVENC reconfigure (and possible driver stall).
+                if previous_rate != abr.current && unsafe { pico_nvenc_bitrate(enc.0, abr.current) } == 0 {
+                    bail!("{}", crate::i18n::tr("NVENC bitrate reset failed", "NVENC 码率重置失败"));
+                }
             }
             if self.force.swap(false, Ordering::AcqRel) { need_idr = true; }
             // Check the actual per-channel queue before NVENC creates a reference.
@@ -249,28 +364,35 @@ impl Worker {
             }
             let encode_elapsed = encode_start.elapsed().as_micros();
             encode_us += encode_elapsed;
-            if adaptive_gpu && ready && dirty && let ActiveCapture::Wayland(w) = &mut cap {
-                if let Some(fps) = pacing.sample(recent_convert_us.saturating_add(encode_elapsed.min(u128::from(u64::MAX)) as u64)) {
-                    w.set_fps(fps);
-                    debug!(%output, fps, max_fps = self.cfg.fps, "{}", crate::i18n::tr("adaptive desktop GPU pacing", "桌面 GPU 自适应帧率调整"));
-                }
+            // Sample only when the encoded surface contains a new conversion,
+            // including cached frames delayed by transport. Static heartbeat/IDR
+            // and wait time are not processing work. Both capture backends adapt.
+            if let Some(convert_us) = pending_conversion_us.take()
+                && adaptive_gpu
+                && let Some(fps) = pacing.sample(convert_us.saturating_add(encode_elapsed.min(u128::from(u64::MAX)) as u64))
+            {
+                effective_fps = fps.min(shared_cap);
+                if let ActiveCapture::Wayland(w) = &mut cap { w.set_fps(effective_fps); }
+                debug!(%output, fps = effective_fps, local_fps = fps, budget_percent, max_fps = self.cfg.fps, "{}", crate::i18n::tr("adaptive desktop GPU pacing", "桌面 GPU 自适应帧率调整"));
             }
             encoded += 1;
-            let au = Bytes::copy_from_slice(unsafe { std::slice::from_raw_parts(ptr, len) });
-            let keyframe = is_keyframe_au(self.cfg.codec, &au);
+            // NVENC's C++ access-unit storage remains valid until the next
+            // encode. Only the final owned transport packet escapes this scope.
+            let au = unsafe { std::slice::from_raw_parts(ptr, len) };
+            let keyframe = is_keyframe_au(self.cfg.codec, au);
             if force_idr && !keyframe { bail!("{}", crate::i18n::tr("NVENC failed forced IDR", "NVENC 未能生成强制 IDR 帧")); }
             if keyframe { last_idr = Instant::now(); idrs += 1; }
             last_encode = Instant::now();
-            let pkt = package_desktop_au(self.package, self.frame_index, au);
+            let pkt = package_desktop_au_slice(self.package, self.frame_index, au);
             self.frame_index = self.frame_index.wrapping_add(1);
             let packet_bytes = pkt.len() as u64;
-            let accepted = self.sender.try_send_native_desktop_frame(channel, pkt, keyframe, self.cfg.fps);
+            let accepted = self.sender.try_send_native_desktop_frame(channel, pkt, keyframe, effective_fps);
             need_idr = !accepted;
             dirty = false;
             if accepted { sent += 1; bytes_sent += packet_bytes; } else { rejected += 1; }
             if report_at.elapsed() >= Duration::from_secs(5) {
                 debug!(%output, channel, sent, skipped, preencode_skipped, capture_deferred, idrs, rejected,
-                    partial_frames, capture_fps = pacing.fps,
+                    partial_frames, ada_frames, ada_graph_frames, ada_scaled_frames, gpu_deferred, unbound_deferred, capture_fps = effective_fps, local_fps = pacing.fps, budget_percent,
                     kbps = abr.current, target_kbps = self.cfg.bitrate_kbps,
                     actual_kbps = (bytes_sent * 8) / report_at.elapsed().as_millis().max(1) as u64,
                     convert_max_us = convert_max_us as u64,
@@ -280,6 +402,7 @@ impl Worker {
                 report_at = Instant::now();
                 sent = 0; skipped = 0; preencode_skipped = 0; converted = 0; convert_us = 0; encoded = 0; encode_us = 0;
                 convert_max_us = 0; idrs = 0; rejected = 0; bytes_sent = 0; capture_deferred = 0; partial_frames = 0;
+                gpu_deferred = 0; unbound_deferred = 0; ada_frames = 0; ada_graph_frames = 0; ada_scaled_frames = 0;
             }
         }
         Ok(())

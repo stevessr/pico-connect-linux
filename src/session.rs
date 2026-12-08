@@ -178,6 +178,8 @@ pub struct ServerConfig {
     /// applied to the Linux desktop via `kscreen-doctor` (KDE Wayland) or `xrandr` (X11).
     pub sync_layout_to_os: bool,
     pub package_type: PackageType,
+    /// Explicit opt-in to the descriptor-backed but headset-unverified 10.6.7 TLV format.
+    pub experimental_1067_dynamic_extension: bool,
     pub vr_frame_source: VrFrameSource,
     pub enable_face_tracking: bool,
     pub face_tracking_mode: FaceTrackingMode,
@@ -221,9 +223,9 @@ pub struct ServerConfig {
     /// `Some(false)` keep the mouse pointer (the default), `Some(true)` (`--touch` /
     /// `--touch-output`) enables native touch on compositor-native backends like niri.
     pub touch_enabled: Option<bool>,
-    /// Target niri output name for native touch input (e.g. `eDP-1`, `DP-1`). When `None` and
-    /// touch is enabled, falls back to `PICO_TOUCH_OUTPUT` or the primary display. Setting a CLI
-    /// output implies native touch even when `touch_enabled` is `None`.
+    /// Target niri output name or "auto" for adaptive single-screen touch /
+    /// multi-screen pointer routing. None preserves environment/primary behavior.
+    /// Setting a CLI output implies touch even when touch_enabled is None.
     pub touch_output: Option<String>,
     /// Linux evdev keycode mapped from the controller/HMD Back button (`XRShellInputButtonEvent`
     /// with `button_id = 10001`) in desktop mode (`Some(1)` = `KEY_ESC` by default, `None` = disabled).
@@ -307,6 +309,17 @@ impl ProtocolProfile {
     }
     pub fn modern(self) -> bool { self == Self::Modern20 }
     pub fn sdk_dynamic_extension(self) -> bool { self != Self::Legacy10 }
+
+    /// Both supplied 10.6.7 SDKs define VideoCodecConfig fields 1–6 only.
+    /// Prost omits default scalar values, so clear modern-only tags 7/8 without
+    /// changing the local encoder's GOP or the saved configuration.
+    fn wire_video_codec_config(self, mut codec: VideoCodecConfig) -> VideoCodecConfig {
+        if !self.modern() {
+            codec.gop = 0;
+            codec.bit_depth = VideoBitDepth::K8Bit as i32;
+        }
+        codec
+    }
 }
 
 impl Default for ServerConfig {
@@ -347,6 +360,7 @@ impl Default for ServerConfig {
             experimental_niri_pch: false,
             sync_layout_to_os: true,
             package_type: PackageType::KDynamicExtension,
+            experimental_1067_dynamic_extension: false,
             vr_frame_source: VrFrameSource::Auto,
             enable_face_tracking: true,
             face_tracking_mode: FaceTrackingMode::HybridFaceAndLips,
@@ -440,6 +454,10 @@ impl ServerConfig {
         }
     }
 
+    pub fn supports_face_tracking(&self, peer_name: Option<&str>) -> bool {
+        device_supports_face_tracking(peer_name)
+    }
+
     pub fn supports_eye_tracking(&self, peer_name: Option<&str>) -> bool {
         device_supports_eye_tracking(peer_name)
     }
@@ -454,14 +472,21 @@ impl ServerConfig {
     /// The 10.6.6 PackageConfig descriptor ends at kDynamic (3); sending kDynamicExtension (4)
     /// leaves its decoder without a depacketizer.
     pub fn headset_package_type(&self, peer_name: Option<&str>) -> PackageType {
+        let profile = self.protocol_profile(peer_name);
         match self.package_type {
             PackageType::KDynamicExtension
-                if !self.protocol_profile(peer_name).modern() =>
+                if !profile.modern()
+                    && !(profile == ProtocolProfile::Sdk1067 && self.experimental_1067_dynamic_extension) =>
             {
                 PackageType::KDynamic
             }
             other => other,
         }
+    }
+
+    fn uses_experimental_1067_extension(&self, peer_name: Option<&str>) -> bool {
+        self.protocol_profile(peer_name) == ProtocolProfile::Sdk1067
+            && self.headset_package_type(peer_name) == PackageType::KDynamicExtension
     }
 
     fn media_package(&self, peer_name: Option<&str>) -> VideoPacketFormat {
@@ -576,7 +601,8 @@ impl ServerConfig {
         } else {
             self.color_mode.as_str()
         };
-        let ft_mode = if self.enable_face_tracking {
+        let face_enabled = self.enable_face_tracking && self.supports_face_tracking(peer_name);
+        let ft_mode = if face_enabled {
             self.face_tracking_mode as i32
         } else {
             0
@@ -614,7 +640,7 @@ impl ServerConfig {
             "superResolution": self.super_resolution,
             "dpMode": self.effective_dp_mode(),
             "faceTrackingMode": ft_mode,
-            "faceTrackingTransferProtocol": if self.enable_face_tracking { 2 } else { 0 },
+            "faceTrackingTransferProtocol": if face_enabled { 2 } else { 0 },
             "controllerSensitivity": 25,
             "hmdSensitivity": 33,
             "performancePanel": self.performance_panel,
@@ -822,6 +848,9 @@ pub struct PeerSession {
     desktop_event_stream: Option<EventStream>,
     desktop_video_streams: HashMap<String, VideoStream>,
     vr_video_stream_ids: Vec<Vec<u8>>,
+    /// The exact negotiated coded dimensions/codec, not the SteamVR render target.
+    vr_video_codec_config: Option<VideoCodecConfig>,
+    video_sample: Option<(Instant, HashMap<Vec<u8>, (u8,u64,u64)>)>,
     vr_event_channel: Option<u8>,
     connection_id: String,
     hmd_device_info: Option<DeviceInfo>,
@@ -829,6 +858,7 @@ pub struct PeerSession {
     displays: Vec<DisplayInfo>,
     active_desktop: HashMap<String, ActiveStreamGroup>,
     active_vr: Option<ActiveStreamGroup>,
+    vr_gpu_priority: Option<crate::desktop::nvidia_budget::VrPriority>,
     active_audio: Option<ActiveStreamGroup>,
     active_audio_streams: Vec<AudioStream>,
     audio_paused: Arc<AtomicBool>,
@@ -939,6 +969,8 @@ impl PeerSession {
             desktop_event_stream: None,
             desktop_video_streams: HashMap::new(),
             vr_video_stream_ids: Vec::new(),
+            vr_video_codec_config: None,
+            video_sample: None,
             vr_event_channel: None,
             connection_id: Uuid::new_v4().to_string(),
             hmd_device_info: None,
@@ -946,6 +978,7 @@ impl PeerSession {
             displays: initial_displays,
             active_desktop: HashMap::new(),
             active_vr: None,
+            vr_gpu_priority: None,
             active_audio: None,
             active_audio_streams: Vec::new(),
             audio_paused: Arc::new(AtomicBool::new(false)),
@@ -1156,6 +1189,63 @@ impl PeerSession {
         }
     }
 
+    fn publish_stream_statistics(&mut self) -> anyhow::Result<()> {
+        use crate::proto::ps_rpc::pico_connect::VideoStreamStatisticData;
+        let now = Instant::now();
+        if !self.app_connected || (self.active_vr.is_none() && self.active_desktop.is_empty()) {
+            self.video_sample = None;
+            self.record_telemetry(|st| { st.host_stream_telemetry = None; st.host_gpu_telemetry = None; });
+            return Ok(());
+        }
+        let gpu = crate::desktop::nvidia_budget::latest_unique();
+        self.record_telemetry(|st| st.host_gpu_telemetry = gpu.clone());
+        let current: HashMap<_,_> = self.video_tx_channels.iter().filter_map(|(id,(ch,_))| {
+            let ch = ch.load(Ordering::Relaxed);
+            if ch == 0 { return None; }
+            let (frames, bytes) = self.sender.video_counts(ch);
+            Some((id.clone(), (ch,frames,bytes)))
+        }).collect();
+        let Some((previous_at, previous)) = self.video_sample.replace((now,current.clone())) else { return Ok(()); };
+        let seconds = now.saturating_duration_since(previous_at).as_secs_f64();
+        if seconds < 0.25 || seconds > 5.0 { return Ok(()); }
+        let mut reports = Vec::new();
+        for (id,(ch,frames,bytes)) in current {
+            let Some(&(old_ch,old_frames,old_bytes)) = previous.get(&id) else { continue; };
+            if old_ch != ch { continue; }
+            let (fps,kbps) = sampled_video_rate(old_frames,old_bytes,frames,bytes,seconds);
+            let (description, codec) = if let Some((name, stream)) = self.desktop_video_streams.iter().find(|(_,v)| v.stream_id == id) {
+                (format!("Desktop {name}"), stream.video_codec_config.as_ref())
+            } else if let Some(i) = self.vr_video_stream_ids.iter().position(|v| v == &id) {
+                (format!("VR eye {}", i + 1), self.vr_video_codec_config.as_ref())
+            } else {
+                (format!("Video channel {ch}"), None)
+            };
+            let mut report = VideoStreamStatisticData { description: description.into_bytes(), frame_rate: fps, bitrate_kbps: kbps, ..Default::default() };
+            apply_stream_codec_statistics(&mut report, codec);
+            reports.push(report);
+        }
+        reports.sort_by(|a,b| a.description.cmp(&b.description));
+        if reports.is_empty() { return Ok(()); }
+        let payload = UpdateStreamingStatisticsEvent {
+            timestamp_ms: now_ms(), auto_bitrate: self.cfg.auto_bitrate, enable_interpolated_frame: self.cfg.asw_enabled,
+            use_wire_network_flag: self.sender.is_usb(), video_stream_stats: reports,
+            gpu_total_usage: gpu.as_ref().and_then(|g| g.gpu_percent).unwrap_or(0) as i32,
+            gpu_encode_usage: gpu.as_ref().and_then(|g| g.encoder_percent).unwrap_or(0) as i32,
+            gpu_device_type: gpu.as_ref().map(|g| g.name.clone()).unwrap_or_default(),
+            // The 10.6.7 GPU memory field's capacity-vs-controller semantics are
+            // not established; both are exposed separately in the local GUI.
+            ..Default::default()
+        };
+        self.record_telemetry(|st| st.host_stream_telemetry = Some((now,payload.clone())));
+        // APK ProcessPeerUpdateStreamingStatisticsEvent is the verified network handler.
+        // UpdatePerformancePanelDataEvent is handled by a local client interface instead.
+        if let Some(ch) = self.remote_switch_channel {
+            let em = make_event_message(event_types::UPDATE_STREAMING_STATISTICS, &payload);
+            let _ = self.sender.try_send_ctrl(ch, Bytes::from(em.encode_to_vec()))?;
+        }
+        Ok(())
+    }
+
     fn record_telemetry(&self, update: impl FnOnce(&mut crate::runtime::RuntimeState)) {
         if let Some(st) = &self.status
             && let Ok(mut guard) = st.write()
@@ -1222,6 +1312,10 @@ impl PeerSession {
 
     /// PICO 4 Ultra (10.6.6) has no eye-tracking hardware, so eye-tracking capability/state
     /// must not be reported or enabled for it.
+    fn hmd_supports_face_tracking(&self) -> bool {
+        device_supports_face_tracking(self.hmd_device_info.as_ref().map(|d|d.device_name.as_str()))
+    }
+
     fn hmd_supports_eye_tracking(&self) -> bool {
         device_supports_eye_tracking(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()))
     }
@@ -1261,6 +1355,8 @@ impl PeerSession {
         let mut cursor_style_tick = tokio::time::interval(Duration::from_millis(66));
         cursor_style_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut clock_seq: u32 = 1;
+        let mut panel_tick = tokio::time::interval(Duration::from_secs(1));
+        panel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let mut haptic_rx = self.haptic_rx.take();
         let mut tracking_cmd_rx = self.tracking_cmd_rx.take();
@@ -1531,6 +1627,9 @@ impl PeerSession {
                     if let Some(style) = self.cursor_observer.as_mut().and_then(|o| o.poll_changed()) {
                         let _ = self.send_mouse_cursor_style(style).await;
                     }
+                }
+                _ = panel_tick.tick() => {
+                    if let Err(e) = self.publish_stream_statistics() { debug!(err = %e, "stream statistics update failed"); }
                 }
                 _ = clocksync_tick.tick() => {
                     if self.peer_connected && !self.uses_legacy_protocol() {
@@ -1923,9 +2022,9 @@ impl PeerSession {
         let apply_os_layout = matches!(&cmd, TrackingControlCmd::UpdateDisplayLayout(_));
         match cmd {
             TrackingControlCmd::SetFaceTracking { enable, mode } => {
-                self.cfg.enable_face_tracking = enable;
+                self.cfg.enable_face_tracking = enable && self.hmd_supports_face_tracking();
                 self.cfg.face_tracking_mode = mode;
-                self.send_face_tracking_state(enable, mode).await?;
+                self.send_face_tracking_state(self.cfg.enable_face_tracking, mode).await?;
             }
             TrackingControlCmd::SetEyeTracking { enable } => {
                 if self.hmd_supports_eye_tracking() {
@@ -1956,6 +2055,9 @@ impl PeerSession {
                 }
                 self.send_body_tracking_state(enable, alg_mode, 1).await?;
                 self.send_body_tracker_config(enable, tracker_mask).await?;
+            }
+            TrackingControlCmd::AssignMotionTracker { session_id, slot, tracker_id } => {
+                if self.app_connected && session_id == self.session_id { self.vr_hub.assign_motion_tracker(slot, tracker_id); }
             }
             TrackingControlCmd::StartBodyTrackingCalib { calib_mode } => {
                 self.send_start_body_tracking_calib_app(calib_mode, true)
@@ -2004,6 +2106,9 @@ impl PeerSession {
                 .await?;
             }
             TrackingControlCmd::PushConfigJson(mut contents) => {
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&contents) && let Some(open) = json["game"]["performancePanel"].as_bool() {
+                    self.cfg.performance_panel = open;
+                }
                 if self.uses_legacy_protocol() && let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&contents) {
                     if let Some(game) = json.get_mut("game").and_then(|v| v.as_object_mut()) {
                         game.insert("dpMode".into(), serde_json::json!(0));
@@ -2198,19 +2303,20 @@ impl PeerSession {
                     crate::i18n::tr("pushed display layout + PCHWindowMapEvent", "已推送显示器布局与 PCHWindowMapEvent")
                 );
             }
-            TrackingControlCmd::ResizeVirtualDisplay { session_id, display_id, resolution } => {
+            TrackingControlCmd::ResizeVirtualDisplay { session_id, display_id, resolution, fps } => {
                 if session_id != self.session_id || !self.app_connected { return Ok(()); }
                 if !self.vdisp_mgr.is_virtual_display(&display_id).await { 
                     self.record_telemetry(|st| st.display_resize_result = Some(("Virtual display no longer exists".into(), false)));
                     return Ok(());
                 }
-                let resp = self.handle_set_display_resolution(SetDisplayResolutionRequest {
+                let resp = self.handle_set_display_mode(SetDisplayResolutionRequest {
                     request_id: Uuid::new_v4().to_string(), display_id, resolution: Some(resolution),
-                }).await;
+                }, fps).await;
                 let ok = resp.result.as_ref().is_some_and(|r| r.result_code == 0);
                 let message = if ok {
                     let r = resp.resolution.as_ref().unwrap_or(&resolution);
-                    format!("{}: {}×{}", resp.display_id, r.width, r.height)
+                    let hz = self.displays.iter().find(|d| d.display_id == resp.display_id).map_or(0.0, |d| d.refresh_rate_khz as f32/1000.0);
+                    format!("{}: {}×{} @ {:.1} Hz", resp.display_id, r.width, r.height, hz)
                 } else { resp.result.map(|r| r.description).unwrap_or_else(|| "Resize failed".into()) };
                 self.record_telemetry(|st| st.display_resize_result = Some((message, ok)));
             }
@@ -2330,6 +2436,7 @@ impl PeerSession {
         enable: bool,
         mode: FaceTrackingMode,
     ) -> anyhow::Result<()> {
+        let enable = enable && self.hmd_supports_face_tracking();
         let ev = ChangeFaceTrackingStateEvent {
             enable_flag: enable,
             facial_simulation_mode: if enable { mode as i32 } else { 0 },
@@ -3135,6 +3242,7 @@ impl PeerSession {
                 if !self.hmd_supports_eye_tracking() {
                     self.cfg.enable_eye_tracking = false;
                 }
+                if !self.hmd_supports_face_tracking() { self.cfg.enable_face_tracking=false; }
                 self.app_connected = true;
                 self.update_connected_status();
                 push_runtime_log(
@@ -4166,10 +4274,26 @@ impl PeerSession {
                             );
                         }
                     }
+                    let experimental_extension = self.cfg.uses_experimental_1067_extension(
+                        self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
+                    );
+                    if experimental_extension && resp.result.as_ref().is_some_and(|r| r.result_code != 0) {
+                        warn!(result = ?resp.result, "10.6.7 experimental DynamicExtension rejected; no video channels bound");
+                        push_runtime_log(&self.status, "10.6.7 DynamicExtension rejected by headset; stop streaming and select Dynamic (48 B) before retrying".to_owned());
+                        return Ok(());
+                    }
                     if let Some(sp) = resp.session_param {
                         for vs in &sp.video_streams {
+                            if experimental_extension && vs.package_config.as_ref().is_some_and(|pc| pc.packet_type != PackageType::KDynamicExtension as i32) {
+                                warn!(stream_id = ?vs.stream_id, "10.6.7 headset returned a different packet format; refusing to bind this video stream");
+                                push_runtime_log(&self.status, "10.6.7 packet format mismatch; stop streaming and select Dynamic (48 B) before retrying".to_owned());
+                                continue;
+                            }
                             if let Some(cc) = &vs.connection_config {
-                                let remote_ch = cc.channel as u8;
+                                let Ok(remote_ch) = u8::try_from(cc.channel) else {
+                                    warn!(channel = cc.channel, "headset video channel exceeds transport channel range");
+                                    continue;
+                                };
                                 let desc = String::from_utf8_lossy(&vs.description);
                                 let sid = String::from_utf8_lossy(&vs.stream_id);
                                 tracing::debug!(
@@ -4303,6 +4427,12 @@ impl PeerSession {
                     self.vr_hub.on_body_tracking_state(&ev);
                 }
             }
+            event_types::UPDATE_PERFORMANCE_PANEL_STATE => {
+                if let Ok(ev) = crate::proto::ps_rpc::pico_connect::UpdatePerformancePanelStateEvent::decode(em.contents.as_slice()) {
+                    self.cfg.performance_panel = ev.open_flag;
+                    self.record_telemetry(|st| st.peer_performance_panel = Some(ev.open_flag));
+                }
+            }
             event_types::DESKTOP_STREAMING_HMD => {
                 if let Ok(ev) = DesktopStreamingHmdEvent::decode(em.contents.as_slice()) {
                     debug!(
@@ -4314,14 +4444,36 @@ impl PeerSession {
                     self.record_telemetry(|st| st.link_telemetry = Some((Instant::now(), ev)));
                 }
             }
+            // Descriptor-backed optional messages: consume if received, but do
+            // not initiate a request on an unverified headset channel.
+            event_types::MOTION_TRACKER_INVENTORY => {
+                if let Ok(ev) = crate::proto::ps_rpc::MotionConnectState::decode(em.contents.as_slice()) {
+                    self.record_telemetry(|st| st.record_tracker_inventory(ev));
+                }
+            }
+            event_types::MOTION_TRACKER_POWER_KEY => {
+                if let Ok(ev) = crate::proto::ps_rpc::MotionTrackerPowerKeyEvent::decode(em.contents.as_slice()) {
+                    self.record_telemetry(|st| st.record_tracker_power_key(ev.tracker_id, ev.is_long_click));
+                }
+            }
+            event_types::REQUEST_MOTION_TRACKER_COMPLETE => {
+                if let Ok(ev) = crate::proto::ps_rpc::RequestMotionTrackerCompleteEvent::decode(em.contents.as_slice()) {
+                    // SDK completion is distinct from connected state. Never infer that every granted ID is online.
+                    if ev.tracker_ids.len() <= 64 {
+                        self.record_telemetry(|st| st.motion_tracker_request = Some(ev));
+                    }
+                }
+            }
             event_types::LOCATE_MOTION_TRACKER_DATA => {
                 if let Ok(ev) = crate::proto::ps_rpc::LocateMotionTrackerData::decode(em.contents.as_slice()) {
                     self.record_telemetry(|st| st.record_tracker_locations(&ev));
+                    if self.app_connected && self.cfg.enable_body_tracking && self.active_vr.is_some() { self.vr_hub.on_motion_tracker_locations(&ev); }
                 }
             }
             event_types::MOTION_TRACKER_CONNECTION_STATE => {
                 if let Ok(ev) = crate::proto::ps_rpc::MotionTrackerConnectionStateChangedEvent::decode(em.contents.as_slice()) {
                     self.record_telemetry(|st| st.record_tracker_connection(ev.tracker_id, ev.state));
+                    if self.app_connected { self.vr_hub.on_motion_tracker_connection(ev.tracker_id, ev.state); }
                 }
             }
             event_types::UPDATE_STREAMING_STATISTICS => {
@@ -4408,14 +4560,36 @@ impl PeerSession {
         let raw_etype = String::from_utf8_lossy(&em.event_type);
         let etype = raw_etype.rsplit('.').next().unwrap_or(raw_etype.as_ref());
         match etype {
+            // Descriptor-backed optional messages: consume if received, but do
+            // not initiate a request on an unverified headset channel.
+            event_types::MOTION_TRACKER_INVENTORY => {
+                if let Ok(ev) = crate::proto::ps_rpc::MotionConnectState::decode(em.contents.as_slice()) {
+                    self.record_telemetry(|st| st.record_tracker_inventory(ev));
+                }
+            }
+            event_types::MOTION_TRACKER_POWER_KEY => {
+                if let Ok(ev) = crate::proto::ps_rpc::MotionTrackerPowerKeyEvent::decode(em.contents.as_slice()) {
+                    self.record_telemetry(|st| st.record_tracker_power_key(ev.tracker_id, ev.is_long_click));
+                }
+            }
+            event_types::REQUEST_MOTION_TRACKER_COMPLETE => {
+                if let Ok(ev) = crate::proto::ps_rpc::RequestMotionTrackerCompleteEvent::decode(em.contents.as_slice()) {
+                    // SDK completion is distinct from connected state. Never infer that every granted ID is online.
+                    if ev.tracker_ids.len() <= 64 {
+                        self.record_telemetry(|st| st.motion_tracker_request = Some(ev));
+                    }
+                }
+            }
             event_types::LOCATE_MOTION_TRACKER_DATA => {
                 if let Ok(ev) = crate::proto::ps_rpc::LocateMotionTrackerData::decode(em.contents.as_slice()) {
                     self.record_telemetry(|st| st.record_tracker_locations(&ev));
+                    if self.app_connected && self.cfg.enable_body_tracking && self.active_vr.is_some() { self.vr_hub.on_motion_tracker_locations(&ev); }
                 }
             }
             event_types::MOTION_TRACKER_CONNECTION_STATE => {
                 if let Ok(ev) = crate::proto::ps_rpc::MotionTrackerConnectionStateChangedEvent::decode(em.contents.as_slice()) {
                     self.record_telemetry(|st| st.record_tracker_connection(ev.tracker_id, ev.state));
+                    if self.app_connected { self.vr_hub.on_motion_tracker_connection(ev.tracker_id, ev.state); }
                 }
             }
             event_types::UPDATE_STREAMING_STATISTICS => {
@@ -4473,7 +4647,7 @@ impl PeerSession {
             }
             event_types::FACIAL_SIMULATION_DATA => {
                 if let Ok(ev) = FacialSimulationDataEvent::decode(em.contents.as_slice()) {
-                    self.vr_hub.on_face_tracking(&ev);
+                    if self.hmd_supports_face_tracking() { self.vr_hub.on_face_tracking(&ev); }
                 }
             }
             event_types::EYE_TRACKING_DATA => {
@@ -4642,7 +4816,7 @@ impl PeerSession {
             let vs = VideoStream {
                 stream_id: stream_id.clone(),
                 description: p.display_id.as_bytes().to_vec(),
-                video_codec_config: Some(VideoCodecConfig {
+                video_codec_config: Some(self.cfg.protocol_profile(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())).wire_video_codec_config(VideoCodecConfig {
                     video_codec_type: desktop_codec as i32,
                     width: stream_width as i32,
                     height: height as i32,
@@ -4650,12 +4824,15 @@ impl PeerSession {
                     fps: fps as i32,
                     slice_enabled: false,
                     gop: fps,
-                    bit_depth: if crate::desktop::capture::hdr_test_mode() {
+                    bit_depth: if !self.uses_legacy_protocol()
+                        && desktop_codec == VideoCodecType::KH265
+                        && crate::desktop::capture::hdr_test_mode()
+                    {
                         VideoBitDepth::K10Bit as i32
                     } else {
                         VideoBitDepth::K8Bit as i32
                     },
-                }),
+                })),
                 connection_config: Some(ConnectionConfig {
                     connection_type: conn_type,
                     addr: Vec::new(),
@@ -5082,8 +5259,11 @@ impl PeerSession {
         // Silence the old capture task BEFORE spawning the replacement so stale packets
         // cannot race onto the preserved HMD remote channel during teardown.
         let current_remote_ch = existing_tx_ch.swap(0, Ordering::Relaxed);
+        // Do not attribute a sampling interval spanning an encoder reconfiguration to its new mode.
+        self.video_sample = None;
         let new_tx_ch = Arc::new(AtomicU8::new(current_remote_ch));
 
+        let profile = self.cfg.protocol_profile(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()));
         if let Some(vs) = self.desktop_video_streams.get_mut(display_id) {
             if let Some(vcc) = vs.video_codec_config.as_mut() {
                 vcc.width = stream_width as i32;
@@ -5091,6 +5271,7 @@ impl PeerSession {
                 vcc.bitrate_kbps = bitrate as i32;
                 vcc.fps = fps as i32;
                 vcc.gop = fps;
+                *vcc = profile.wire_video_codec_config(vcc.clone());
             }
             vs.render_width = geometry.render_width as i32;
             vs.render_height = height as i32;
@@ -5153,6 +5334,10 @@ impl PeerSession {
         &mut self,
         req: SetDisplayResolutionRequest,
     ) -> SetDisplayResolutionResponse {
+        self.handle_set_display_mode(req, None).await
+    }
+
+    async fn handle_set_display_mode(&mut self, req: SetDisplayResolutionRequest, requested_fps: Option<u32>) -> SetDisplayResolutionResponse {
         let Some(r) = req.resolution.filter(|r| {
             r.width.is_finite()
                 && r.height.is_finite()
@@ -5180,7 +5365,7 @@ impl PeerSession {
         let is_virtual = self.vdisp_mgr.is_virtual_display(&req.display_id).await;
         let resize_res: anyhow::Result<Option<DisplayInfo>> = if is_virtual {
             self.vdisp_mgr
-                .resize_virtual_display(&req.display_id, target_w, target_h)
+                .resize_virtual_display_mode(&req.display_id, target_w, target_h, requested_fps)
                 .await
                 .map(Some)
         } else if let Some(d) = self.displays.iter().find(|d| d.display_id == req.display_id) {
@@ -5240,6 +5425,8 @@ impl PeerSession {
                 d.current_resolution = Some(applied_res);
                 if let Ok(Some(vinfo)) = &resize_res {
                     d.resolution_list = vinfo.resolution_list.clone();
+                    d.refresh_rate_khz = vinfo.refresh_rate_khz;
+                    d.current_resolution = vinfo.current_resolution;
                 } else if !d.resolution_list.iter().any(|m| {
                     (m.width - applied_res.width).abs() < 1.0
                         && (m.height - applied_res.height).abs() < 1.0
@@ -5284,7 +5471,9 @@ impl PeerSession {
             .and_then(|vs| vs.video_codec_config.as_ref())
             .map(|vcc| (vcc.fps.max(15) as u32, vcc.bitrate_kbps.max(4_000) as u32))
         {
-            self.restart_active_desktop_stream(&req.display_id, target_w, target_h, fps, bitrate);
+            let actual_hz = self.displays.iter().find(|d| d.display_id == req.display_id).map_or(fps, |d| ((d.refresh_rate_khz + 500)/1000).max(15) as u32);
+            let stream_fps = fps.min(actual_hz);
+            self.restart_active_desktop_stream(&req.display_id, target_w, target_h, stream_fps, bitrate);
         }
 
         push_runtime_log(
@@ -5508,6 +5697,7 @@ impl PeerSession {
                 stop_tx,
                 channels: owned_channels,
             });
+            self.vr_gpu_priority = Some(crate::desktop::nvidia_budget::VrPriority::acquire());
             self.sync_headset_refresh_rate();
             self.app_connected = true;
             self.update_connected_status();
@@ -5665,7 +5855,7 @@ impl PeerSession {
             video_streams.push(VideoStream {
                 stream_id,
                 description: eye_name.as_bytes().to_vec(),
-                video_codec_config: Some(VideoCodecConfig {
+                video_codec_config: Some(self.cfg.protocol_profile(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())).wire_video_codec_config(VideoCodecConfig {
                     video_codec_type: vr_codec as i32,
                     width: enc_w as i32,
                     height: enc_h as i32,
@@ -5674,7 +5864,7 @@ impl PeerSession {
                     slice_enabled: false,
                     gop: encode_fps,
                     bit_depth: bit_depth_proto,
-                }),
+                })),
                 connection_config: Some(ConnectionConfig {
                     connection_type: conn_type,
                     addr: Vec::new(),
@@ -5722,6 +5912,7 @@ impl PeerSession {
             }
         };
 
+        let vr_video_codec_config = video_streams.first().and_then(|s| s.video_codec_config.clone());
         let session_param = SessionParam {
             session_id,
             description: b"steamvr".to_vec(),
@@ -5776,6 +5967,8 @@ impl PeerSession {
             (Arc::clone(&right_tx_ch), right_kf_tx),
         );
         self.vr_video_stream_ids = vec![left_stream_id, right_stream_id];
+        self.vr_video_codec_config = vr_video_codec_config;
+        self.video_sample = None;
 
         // Only spawn encoders & audio after SetStreamingSessionParamRequest is transmitted
         let per_eye_enc_cfg = VideoEncoderConfig {
@@ -5783,7 +5976,7 @@ impl PeerSession {
             height: enc_h,
             fps: encode_fps,
             bitrate_kbps: per_eye_bitrate,
-            codec: self.cfg.codec,
+            codec: vr_codec,
             backend: self.cfg.encoder_backend,
             gop: encode_fps,
             bit_depth_10: is_10bit,
@@ -5809,6 +6002,7 @@ impl PeerSession {
             stop_tx,
             channels: owned_channels,
         });
+        self.vr_gpu_priority = Some(crate::desktop::nvidia_budget::VrPriority::acquire());
         self.sync_headset_refresh_rate();
         let _ = self
             .send_mouse_cursor_style(MouseCursorStyle::KMouseCursorStyleDefault)
@@ -6061,6 +6255,7 @@ impl PeerSession {
     }
 
     fn stop_vr_streaming(&mut self) {
+        self.vr_gpu_priority = None;
         self.record_telemetry(|st| { st.stream_telemetry = None; st.motion_tracker_locations.clear(); });
         if self.dpvr_session_param.is_some() {
             release_dpvr_output_owner(self.session_id);
@@ -6070,6 +6265,8 @@ impl PeerSession {
         self.dpvr_session_param = None;
         self.dpvr_param_retry_at = None;
         self.dpvr_param_retries = 0;
+        self.vr_video_codec_config = None;
+        self.video_sample = None;
         for sid in self.vr_video_stream_ids.drain(..) {
             self.video_tx_channels.remove(&sid);
         }
@@ -6133,6 +6330,58 @@ mod headset_version_tests {
     }
 
     #[test]
+    fn sdk_1067_extension_is_explicit_and_never_enabled_for_1066() {
+        let mut cfg = ServerConfig::default();
+        cfg.app_version_name = Some("10.6.7".into());
+        assert_eq!(cfg.headset_package_type(None), PackageType::KDynamic);
+        cfg.experimental_1067_dynamic_extension = true;
+        assert!(cfg.uses_experimental_1067_extension(None));
+        let format = cfg.media_package(None);
+        assert_eq!(format.kind, PackageType::KDynamicExtension);
+        assert!(format.legacy_dynamic); // still applies all 10.x media capability restrictions
+        cfg.package_type = PackageType::KRaw;
+        assert!(!cfg.uses_experimental_1067_extension(None));
+        assert_eq!(cfg.media_package(None).kind, PackageType::KRaw);
+        cfg.package_type = PackageType::KDynamic;
+        assert_eq!(cfg.media_package(None).kind, PackageType::KDynamic);
+        cfg.package_type = PackageType::KDynamicExtension;
+        cfg.app_version_name = Some("10.6.6".into());
+        assert_eq!(cfg.media_package(None).kind, PackageType::KDynamic);
+        cfg.app_version_name = Some("10.6.7.1".into());
+        assert!(cfg.uses_experimental_1067_extension(None));
+        cfg.app_version_name = Some(DEFAULT_APP_VERSION.into());
+        assert!(!cfg.uses_experimental_1067_extension(None));
+        assert_eq!(cfg.media_package(None).kind, PackageType::KDynamicExtension);
+    }
+
+    #[test]
+    fn sdk_1067_video_codec_config_omits_modern_wire_tags() {
+        let codec = VideoCodecConfig {
+            video_codec_type: VideoCodecType::KH265 as i32,
+            width: 1920,
+            height: 1080,
+            bitrate_kbps: 30_000,
+            fps: 90,
+            slice_enabled: false,
+            gop: 90,
+            bit_depth: VideoBitDepth::K10Bit as i32,
+        };
+        let expected = VideoCodecConfig {
+            gop: 0, bit_depth: 0, ..codec.clone()
+        }.encode_to_vec();
+        for version in ["10.6.6", "10.6.7", "10.6.7.1"] {
+            let legacy = ProtocolProfile::from_version(version).wire_video_codec_config(codec.clone());
+            assert_eq!(legacy.encode_to_vec(), expected);
+            assert_eq!(legacy.gop, 0);
+            assert_eq!(legacy.bit_depth, 0);
+        }
+        let modern = ProtocolProfile::Modern20.wire_video_codec_config(codec.clone());
+        assert_eq!(modern, codec);
+        assert_ne!(modern.encode_to_vec(), expected);
+        assert_eq!(codec.gop, 90);
+    }
+
+    #[test]
     fn legacy_profile_gates_wire_features_without_erasing_saved_settings() {
         let mut cfg = ServerConfig::default();
         cfg.app_version_name = Some("10.6.7".into());
@@ -6172,6 +6421,10 @@ mod headset_version_tests {
         assert!(device_supports_eye_tracking(Some("PICO Neo 3 Pro Eye")));
         assert!(device_supports_eye_tracking(Some("PICO Space Pro")));
         assert!(device_supports_eye_tracking(None));
+        assert!(!device_supports_face_tracking(Some("PICO 4 Ultra")));
+        assert!(!device_supports_face_tracking(Some("PICO Neo 3 Pro Eye")));
+        assert!(device_supports_face_tracking(Some("PICO 4 Enterprise")));
+        assert!(device_supports_face_tracking(None));
 
         assert!(!device_supports_av1(Some("PICO Neo 3")));
         assert!(!device_supports_av1(Some("PICO 4")));
@@ -6221,6 +6474,13 @@ fn is_p4u_device_name(name: &str) -> bool {
     ["PICO 4 Ultra", "A9210", "P4U"]
         .iter()
         .any(|n| name.trim().eq_ignore_ascii_case(n))
+}
+
+fn device_supports_face_tracking(peer_name: Option<&str>) -> bool {
+    let Some(raw)=peer_name else {return true;};
+    let n=raw.trim();
+    // Neo 3 Pro Eye has eye tracking, not facial/lip cameras.
+    device_supports_eye_tracking(Some(n)) && !n.eq_ignore_ascii_case("PICO Neo 3 Pro Eye")
 }
 
 fn device_supports_eye_tracking(peer_name: Option<&str>) -> bool {
@@ -6550,4 +6810,107 @@ fn display_membership_and_connection_changes_are_distinct() {
     assert_eq!(changed.iter().map(|d| (d.display_id.as_str(), d.connected)).collect::<Vec<_>>(), vec![("4", false)]);
     let (removed, added, changed) = display_change_sets(&new, &new);
     assert!(removed.is_empty() && added.is_empty() && changed.is_empty());
+}
+
+// APK VideoRenderOpenXR::UpdatePerformanceData @ 0x4ba54c compares the
+// repeated-item count against 0x17, and translates 20 labels plus 3 footer values.
+// Slot 4 is overwritten by the HMD's own no-repeat FPS counter at 0x4ba910.
+// The other labels are ours, arranged around the renderer's positional warnings;
+// they are not claimed to be the original Windows panel's labels.
+fn performance_panel_from_telemetry(st: &crate::runtime::RuntimeState, now: Instant) -> Option<crate::proto::ps_rpc::pico_connect::UpdatePerformancePanelDataEvent> {
+    use crate::proto::ps_rpc::pico_connect::{PerformancePanelItem, UpdatePerformancePanelDataEvent};
+    let fresh = |at: &Instant| now.saturating_duration_since(*at) < Duration::from_secs(5);
+    let desktop = st.desktop_telemetry.as_ref().filter(|(at,_)| fresh(at)).map(|(_,ev)| ev);
+    let stats = st.stream_telemetry.as_ref().filter(|(at,_)| fresh(at)).map(|(_,ev)| ev);
+    let stream = stats.and_then(|ev| ev.video_stream_stats.first());
+    let link = st.link_telemetry.as_ref().filter(|(at,_)| fresh(at)).map(|(_,ev)| ev);
+    let unknown = || "--".to_owned();
+    let number = |n: Option<i64>, suffix: &str| n.filter(|n| *n > 0).map(|n| format!("{n}{suffix}")).unwrap_or_else(unknown);
+    let metric = |d: Option<i64>, v: Option<i64>| d.or(v);
+    let bitrate = metric(desktop.map(|d| d.bitrate_kbps), stream.map(|v| v.bitrate_kbps));
+    let fps = metric(desktop.map(|d| d.frame_rate),stream.map(|v| v.frame_rate));
+    let gpu = stats.map(|v| v.gpu_device_type.as_str()).filter(|v| !v.is_empty()).unwrap_or("--");
+    let entries = [
+        ("Bitrate", bitrate.filter(|v| *v>0).map(|v|format!("{:.1} Mbps",v as f64/1000.0)).unwrap_or_else(unknown)),
+        ("Total latency", number(metric(desktop.map(|d|d.total_delay),stream.map(|v|v.total_delay))," ms")),
+        ("Video streams", stats.map(|s|s.video_stream_stats.len().to_string()).unwrap_or_else(unknown)),
+        ("Resolution", stream.filter(|s|s.width>0&&s.height>0).map(|s|format!("{}x{}",s.width,s.height)).unwrap_or_else(unknown)),
+        ("HMD FPS", unknown()), // HMD replaces locally
+        ("Render", number(metric(desktop.map(|d|d.game_render_time_cost),stream.map(|v|v.game_render_time_cost))," ms")),
+        ("Link speed", link.map(|l|if l.wireless_speed.is_empty(){l.usb_speed.clone()}else{l.wireless_speed.clone()}).filter(|s|!s.is_empty()).unwrap_or_else(unknown)),
+        ("Reported FPS", number(fps,"")),
+        ("Network", link.map(|l|l.wireless_channel.clone()).filter(|s|!s.is_empty()).unwrap_or_else(unknown)),
+        ("Encode", number(metric(desktop.map(|d|d.encode_time_cost),stream.map(|v|v.encode_time_cost))," ms")),
+        ("GPU usage", number(stats.map(|s|i64::from(s.gpu_total_usage)).filter(|v|*v<=100),"%")),
+        ("Wi-Fi frequency",link.map(|l|l.wireless_frequency.clone()).filter(|s|!s.is_empty()).unwrap_or_else(unknown)),
+        ("USB type",link.map(|l|l.usb_type.clone()).filter(|s|!s.is_empty()).unwrap_or_else(unknown)),
+        ("Transport", number(metric(desktop.map(|d|d.transport_delay),stream.map(|v|v.transport_delay))," ms")),
+        ("GPU memory", number(stats.map(|s|i64::from(s.gpu_memory_usage)).filter(|v|*v<=100),"%")),
+        ("USB speed",link.map(|l|l.usb_speed.clone()).filter(|s|!s.is_empty()).unwrap_or_else(unknown)),
+        ("Wi-Fi RSSI",link.map(|l|l.wireless_rssi.clone()).filter(|s|!s.is_empty()).unwrap_or_else(unknown)),
+        ("Decode", number(metric(desktop.map(|d|d.decode_time_cost),stream.map(|v|v.decode_time_cost))," ms")),
+        ("GPU encode", number(stats.map(|s|i64::from(s.gpu_encode_usage)).filter(|v|*v<=100),"%")),
+        ("Source", if desktop.is_some() {"Desktop".into()} else if stream.is_some() {"Video stream 1".into()} else {unknown()}),
+        ("Footer 1", format!("GPU: {gpu}")),
+        ("Footer 2", "PICO Connect Linux".into()),
+        ("Footer 3", if desktop.is_some() || stream.is_some() {"Peer telemetry".into()} else {"Waiting for telemetry".into()}),
+    ];
+    Some(UpdatePerformancePanelDataEvent { timestamp_ms: now_ms(), items: entries.into_iter().map(|(name,value)| PerformancePanelItem { item_name: name.into(), item_value: value }).collect() })
+}
+
+#[cfg(test)]
+#[test]
+fn performance_panel_does_not_report_stale_or_unmeasured_values() {
+    let mut st = crate::runtime::RuntimeState::default();
+    let now = Instant::now();
+    let empty = performance_panel_from_telemetry(&st, now).unwrap();
+    assert_eq!(empty.items.len(), 23);
+    assert_eq!(empty.items[7].item_value, "--");
+    st.desktop_telemetry = Some((now, UpdateDesktopStreamingStatisticsEvent { frame_rate: 90, bitrate_kbps: 30000, ..Default::default() }));
+    let panel = performance_panel_from_telemetry(&st, now).unwrap();
+    assert_eq!(panel.items.len(), 23);
+    assert_eq!(panel.items[7].item_value, "90");
+    assert_eq!(panel.items[0].item_value, "30.0 Mbps");
+    assert_eq!(performance_panel_from_telemetry(&st, now + Duration::from_secs(6)).unwrap().items[7].item_value, "--");
+}
+
+fn apply_stream_codec_statistics(
+    report: &mut crate::proto::ps_rpc::pico_connect::VideoStreamStatisticData,
+    codec: Option<&VideoCodecConfig>,
+) {
+    if let Some(codec) = codec {
+        report.width = i64::from(codec.width.max(0));
+        report.height = i64::from(codec.height.max(0));
+        report.video_codec_type = codec.video_codec_type;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sdk_1067_statistics_use_negotiated_coded_size_and_codec() {
+    let mut report = crate::proto::ps_rpc::pico_connect::VideoStreamStatisticData {
+        frame_rate: 83, bitrate_kbps: 29100, ..Default::default()
+    };
+    apply_stream_codec_statistics(&mut report, None);
+    assert_eq!((report.width, report.height, report.video_codec_type), (0, 0, 0));
+    apply_stream_codec_statistics(&mut report, Some(&VideoCodecConfig {
+        width: 1216, height: 1920, video_codec_type: VideoCodecType::KH265 as i32, fps: 90,
+        ..Default::default()
+    }));
+    assert_eq!((report.width, report.height), (1216, 1920));
+    assert_eq!(report.video_codec_type, VideoCodecType::KH265 as i32);
+    assert_eq!((report.frame_rate, report.bitrate_kbps), (83, 29100));
+    assert_eq!(report.total_delay, 0);
+}
+
+fn sampled_video_rate(old_frames:u64,old_bytes:u64,frames:u64,bytes:u64,seconds:f64)->(i64,i64) {
+    if !seconds.is_finite() || seconds <= 0.0 { return (0,0); }
+    ((frames.saturating_sub(old_frames) as f64 / seconds).round() as i64, (bytes.saturating_sub(old_bytes) as f64 * 0.008 / seconds).round() as i64)
+}
+#[cfg(test)]
+#[test]
+fn measured_video_rate_is_delta_not_configured_target() {
+    assert_eq!(sampled_video_rate(100,1000,190,15_001_000,1.0),(90,120000));
+    assert_eq!(sampled_video_rate(100,1000,100,1000,1.0),(0,0));
+    assert_eq!(sampled_video_rate(100,1000,1,1,1.0),(0,0));
 }

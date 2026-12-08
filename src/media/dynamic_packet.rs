@@ -35,10 +35,20 @@ use crate::proto::ps_rpc::package_config::PackageType;
 #[derive(Debug, Clone, Copy)]
 pub struct VideoPacketFormat {
     pub kind: PackageType,
+    /// 10.x media constraints (also true for the experimental SDK 10.6.7 extension path).
     pub legacy_dynamic: bool,
 }
 
+impl VideoPacketFormat {
+    /// The 10.6.7 SDK profile only emits the common layer/timing/codec extensions.
+    /// No unverified gaze, depth or compositing data is sent on that profile.
+    pub fn serialize_extensions(self, frame_index: u32, extensions: &[DynamicExtension], encoded_frame: &[u8]) -> Bytes {
+        serialize_extensions_filtered(frame_index, extensions, encoded_frame, self.legacy_dynamic)
+    }
+}
+
 pub const DYNAMIC_HEADER_SIZE: usize = 60;
+pub const LEGACY_DYNAMIC_HEADER_SIZE: usize = 48;
 pub const CONTROL_PACKET_MAGIC: u8 = 0xBD;
 pub const CONTROL_REQUEST_KEYFRAME: u8 = 1;
 
@@ -101,7 +111,7 @@ impl PicoDynamicHeader {
     }
 
     pub fn serialize_versioned(&self, encoded_frame: &[u8], legacy: bool) -> Bytes {
-        let header_size = if legacy { 48 } else { DYNAMIC_HEADER_SIZE };
+        let header_size = if legacy { LEGACY_DYNAMIC_HEADER_SIZE } else { DYNAMIC_HEADER_SIZE };
         let mut buf = BytesMut::with_capacity(header_size + encoded_frame.len());
         buf.put_u32(self.frame_index);
         for &v in &self.pose.orientation {
@@ -132,7 +142,14 @@ impl PicoDynamicHeader {
     }
 
     pub fn parse(data: &[u8]) -> Result<(Self, &[u8]), MediaPacketError> {
-        if data.len() < DYNAMIC_HEADER_SIZE {
+        Self::parse_versioned(data, false)
+    }
+
+    /// Use the negotiated profile, never infer the header from the packet length:
+    /// an encoded access unit can make a legacy packet longer than 60 bytes.
+    pub fn parse_versioned(data: &[u8], legacy: bool) -> Result<(Self, &[u8]), MediaPacketError> {
+        let header_size = if legacy { LEGACY_DYNAMIC_HEADER_SIZE } else { DYNAMIC_HEADER_SIZE };
+        if data.len() < header_size {
             return Err(MediaPacketError::TooShort(data.len()));
         }
         let frame_index = u32::from_be_bytes(data[0..4].try_into().unwrap());
@@ -147,12 +164,18 @@ impl PicoDynamicHeader {
             f32::from_le_bytes(data[24..28].try_into().unwrap()),
             f32::from_le_bytes(data[28..32].try_into().unwrap()),
         ];
-        let gaze_x = f32::from_le_bytes(data[32..36].try_into().unwrap());
-        let gaze_y = f32::from_le_bytes(data[36..40].try_into().unwrap());
-        let timestamp_ns = i64::from_be_bytes(data[40..48].try_into().unwrap());
-        let stat_encode_start = u32::from_be_bytes(data[48..52].try_into().unwrap());
-        let stat_encode_finish = u32::from_be_bytes(data[52..56].try_into().unwrap());
-        let stat_present_cost = u32::from_be_bytes(data[56..60].try_into().unwrap());
+        let (gaze_x, gaze_y, tail) = if legacy {
+            (0.0, 0.0, 32)
+        } else {
+            (f32::from_le_bytes(data[32..36].try_into().unwrap()),
+             f32::from_le_bytes(data[36..40].try_into().unwrap()), 40)
+        };
+        let timestamp_ns = i64::from_be_bytes(data[tail..tail+8].try_into().unwrap());
+        let stat_encode_start = u32::from_be_bytes(data[tail+8..tail+12].try_into().unwrap());
+        let stat_encode_finish = u32::from_be_bytes(data[tail+12..tail+16].try_into().unwrap());
+        let stat_present_cost = if legacy { 0 } else {
+            u32::from_be_bytes(data[tail+16..tail+20].try_into().unwrap())
+        };
         Ok((
             Self {
                 frame_index,
@@ -167,7 +190,7 @@ impl PicoDynamicHeader {
                 stat_encode_finish,
                 stat_present_cost,
             },
-            &data[DYNAMIC_HEADER_SIZE..],
+            &data[header_size..],
         ))
     }
 }
@@ -248,10 +271,33 @@ pub fn serialize_dynamic_extension_packet(
     extensions: &[DynamicExtension],
     encoded_frame: &[u8],
 ) -> Bytes {
-    let mut out = BytesMut::with_capacity(5 + extensions.len() * 34 + encoded_frame.len());
+    serialize_extensions_filtered(frame_index, extensions, encoded_frame, false)
+}
+
+fn serialize_extensions_filtered(
+    frame_index: u32,
+    extensions: &[DynamicExtension],
+    encoded_frame: &[u8],
+    sdk_1067: bool,
+) -> Bytes {
+    let selected = extensions.iter().filter(|ext| !sdk_1067 || matches!(ext,
+        DynamicExtension::LayerInfo(_) | DynamicExtension::TimeStatics { .. } | DynamicExtension::CodecInfo { .. }
+    )).take(u8::MAX as usize);
+    // Exact reservation avoids growth when large raw extensions are present.
+    let (count, size) = selected.clone().fold((0usize, 5usize), |(count, size), ext| {
+        let len = match ext {
+            DynamicExtension::LayerInfo(_) => 28,
+            DynamicExtension::TimeStatics { .. } => 24,
+            DynamicExtension::CodecInfo { .. } => 16,
+            DynamicExtension::GazePoint2D { .. } => 8,
+            DynamicExtension::Raw { data, .. } => data.len(),
+        };
+        (count + 1, size + 6 + len)
+    });
+    let mut out = BytesMut::with_capacity(size + encoded_frame.len());
     out.put_u32(frame_index);
-    out.put_u8(extensions.len().min(255) as u8);
-    for ext in extensions.iter().take(255) {
+    out.put_u8(count as u8);
+    for ext in selected {
         ext.write_tlv(&mut out);
     }
     out.put_slice(encoded_frame);
@@ -362,6 +408,28 @@ mod tests {
     }
 
     #[test]
+    fn sdk_1067_legacy_dynamic_parse_preserves_long_access_units() {
+        let hdr = PicoDynamicHeader {
+            frame_index: 0x12345678,
+            pose: PoseHeader::identity(),
+            timestamp_ns: 0x102030405060708,
+            stat_encode_start: 11,
+            stat_encode_finish: 13,
+            ..Default::default()
+        };
+        let mut nal = vec![0, 0, 0, 1, 0x40, 1];
+        nal.extend_from_slice(&[0xAB; 128]);
+        let pkt = hdr.serialize_versioned(&nal, true);
+        let (parsed, payload) = PicoDynamicHeader::parse_versioned(&pkt, true).unwrap();
+        assert_eq!(parsed, hdr);
+        assert_eq!(payload, nal.as_slice());
+        for len in 0..LEGACY_DYNAMIC_HEADER_SIZE {
+            assert!(PicoDynamicHeader::parse_versioned(&pkt[..len], true).is_err());
+        }
+        assert!(PicoDynamicHeader::parse_versioned(&pkt[..LEGACY_DYNAMIC_HEADER_SIZE], true).unwrap().1.is_empty());
+    }
+
+    #[test]
     fn roundtrip_dynamic_60byte_header() {
         let hdr = PicoDynamicHeader {
             frame_index: 12345,
@@ -407,6 +475,38 @@ mod tests {
         assert_eq!(idx, 77);
         assert_eq!(parsed_exts, exts);
         assert_eq!(payload, nal);
+    }
+
+    #[test]
+    fn sdk_1067_extension_golden_header_and_filtering() {
+        let format = VideoPacketFormat { kind: PackageType::KDynamicExtension, legacy_dynamic: true };
+        let exts = [
+            DynamicExtension::LayerInfo(PoseHeader::identity()),
+            DynamicExtension::TimeStatics {
+                pose_generated_timestamp_ns: 1,
+                capture_start_timestamp_ns: 2,
+                present_time_cost_ns: 3,
+            },
+            DynamicExtension::CodecInfo { start_timestamp_ms: 4, finish_timestamp_ms: 5 },
+            DynamicExtension::GazePoint2D { x: 0.5, y: 0.5 },
+            DynamicExtension::Raw { ext_type: 8, data: vec![0; 20] },
+        ];
+        let au = [0, 0, 0, 1, 0x40, 1];
+        let pkt = format.serialize_extensions(0x01020304, &exts, &au);
+        assert_eq!(&pkt[..11], &[1, 2, 3, 4, 3, 0, 1, 0, 0, 0, 28]);
+        assert_eq!(&pkt[23..27], &[0, 0, 128, 63]); // identity quaternion w, LE f32
+        assert_eq!(&pkt[39..45], &[0, 2, 0, 0, 0, 24]);
+        assert_eq!(&pkt[45..53], &1i64.to_be_bytes());
+        assert_eq!(&pkt[69..75], &[0, 3, 0, 0, 0, 16]);
+        assert_eq!(&pkt[91..], &au);
+        let (index, parsed, payload) = parse_dynamic_extension_packet(&pkt).unwrap();
+        assert_eq!(index, 0x01020304);
+        assert_eq!(parsed.as_slice(), &exts[..3]);
+        assert_eq!(payload, &au);
+        for len in 0..91 {
+            assert!(parse_dynamic_extension_packet(&pkt[..len]).is_err());
+        }
+        assert_eq!(serialize_dynamic_extension_packet(1, &exts, &au)[4], 5);
     }
 
     #[test]

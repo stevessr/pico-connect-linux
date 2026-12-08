@@ -95,11 +95,11 @@ impl Gui {
 
     pub fn push_tracking(&self) {
         self.send(TrackingControlCmd::SetFaceTracking {
-            enable: self.cfg.enable_face_tracking,
+            enable: self.cfg.enable_face_tracking && self.cfg.supports_face_tracking(self.peer_name()),
             mode: self.cfg.face_tracking_mode,
         });
         self.send(TrackingControlCmd::SetEyeTracking {
-            enable: self.cfg.enable_eye_tracking,
+            enable: self.cfg.enable_eye_tracking && self.cfg.supports_eye_tracking(self.peer_name()),
         });
         self.send(TrackingControlCmd::SetHandTracking {
             enable: self.cfg.enable_hand_tracking,
@@ -110,6 +110,10 @@ impl Gui {
             tracker_mask: self.cfg.body_tracker_mask,
         });
         self.push_config();
+    }
+
+    pub fn assign_motion_tracker(&self, slot: usize, tracker_id: Option<u32>) {
+        if let Some(peer) = &self.st.connected_peer { self.send(TrackingControlCmd::AssignMotionTracker { session_id: peer.session_id, slot, tracker_id }); }
     }
 
     pub fn start_body_calib(&self, calib_mode: i32) {
@@ -449,10 +453,14 @@ impl Gui {
     }
 
     pub fn create_virtual_display(&mut self) {
-        self.create_virtual_display_with_mode(1920, 1080, 60);
+        self.create_virtual_display_with_mode(self.virtual_width, self.virtual_height, self.virtual_fps);
     }
 
     pub fn create_virtual_display_with_mode(&mut self, width: u32, height: u32, fps: u32) {
+        let (width,height,fps) = match pico_connect_linux::desktop::virtual_display::validate_virtual_mode(width,height,fps) {
+            Ok(mode) => mode,
+            Err(e) => { self.toast(e.to_string(), false); return; }
+        };
         let Some(h) = &self.core.handle else {
             self.toast(self.t("请先启动服务", "Start the service first").to_owned(), false);
             return;
@@ -460,6 +468,7 @@ impl Gui {
         let mgr = h.vdisp_mgr.clone();
         let status = Arc::clone(&self.core.status);
         let cmd_tx = h.tracking_cmd_tx.clone();
+        let tx = self.core.tx.clone();
         self.core.rt.spawn(async move {
             let needs_dialog = mgr.needs_dialog();
             if needs_dialog {
@@ -483,10 +492,7 @@ impl Gui {
                         let _ = cmd_tx
                             .send(TrackingControlCmd::RefreshDisplayList(g.displays.clone()));
                     }
-                    Err(e) => g.push_log(pico_connect_linux::tr_fmt!(
-                        "Failed to create virtual display: {e}",
-                        "创建虚拟显示器失败: {e}"
-                    )),
+                    Err(e) => { g.push_log(format!("Failed to create virtual display: {e}")); let _ = tx.send(Event::Toast(format!("{e:#}"), false)); },
                 }
             }
         });
@@ -497,6 +503,10 @@ impl Gui {
     }
 
     pub fn resize_virtual_display(&mut self, id: String, width: u32, height: u32) {
+        self.resize_virtual_display_mode(id,width,height,None);
+    }
+
+    pub fn resize_virtual_display_mode(&mut self, id: String, width: u32, height: u32, fps: Option<u32>) {
         let Some(h) = &self.core.handle else {
             self.toast(self.t("请先启动服务", "Start the service first").to_owned(), false);
             return;
@@ -504,18 +514,18 @@ impl Gui {
         let resolution = pico_connect_linux::proto::ps_rpc::pico_connect::Resolution { width: width as f32, height: height as f32, scale: 1.0 };
         if let Some(peer) = &self.st.connected_peer {
             if let Ok(mut st) = self.core.status.write() { st.display_resize_result = None; }
-            h.send_tracking_cmd(TrackingControlCmd::ResizeVirtualDisplay { session_id: peer.session_id, display_id: id, resolution });
+            h.send_tracking_cmd(TrackingControlCmd::ResizeVirtualDisplay { session_id: peer.session_id, display_id: id, resolution, fps });
             return;
         }
         let mgr = h.vdisp_mgr.clone();
         let tx = self.core.tx.clone();
         self.core.rt.spawn(async move {
-            match mgr.resize_virtual_display(&id, width, height).await {
-                Ok(_) => {
+            match mgr.resize_virtual_display_mode(&id, width, height, fps).await {
+                Ok(actual) => {
                     let detected = tokio::task::spawn_blocking(detect_displays).await.unwrap_or_default();
                     let displays = mgr.merge_detected_displays(detected).await;
                     let _ = tx.send(Event::Displays(displays));
-                    let _ = tx.send(Event::Toast(format!("{id}: {width}×{height}"), true));
+                    let _ = tx.send(Event::Toast(format!("{id}: {width}×{height} @ {:.1} Hz", actual.refresh_rate_khz as f32 / 1000.0), true));
                 }
                 Err(e) => { let _ = tx.send(Event::Toast(format!("{e:#}"), false)); }
             }

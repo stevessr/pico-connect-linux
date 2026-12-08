@@ -28,7 +28,6 @@ use tracing::{debug, info, warn};
 use crate::desktop::virtual_display::{PipeWireCrop, PipeWireSource, VirtualDisplayManager};
 use crate::media::dynamic_packet::{
     DynamicExtension, PicoDynamicHeader, PoseHeader, VideoPacketFormat,
-    serialize_dynamic_extension_packet,
 };
 use crate::media::encoder::{
     CaptureSource, EncoderBackend, VideoEncoderConfig, VideoFrameSplitter,
@@ -92,10 +91,19 @@ pub fn strip_leading_aud(codec: VideoCodecType, au: Bytes) -> Bytes {
 }
 
 pub(super) fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u32, au: Bytes) -> Bytes {
-    let t_ms = now_ms();
-    let t_ns = now_ns();
+    // Preserve existing zero-copy ownership transfer for Raw fallback encoders.
+    if package_type.kind == PackageType::KRaw { return au; }
+    package_desktop_au_slice(package_type, frame_index, &au)
+}
+
+/// Native NVENC lends its access unit until the next encode. Copy it directly
+/// into the final packet instead of allocating a second intermediate Bytes.
+pub(super) fn package_desktop_au_slice(package_type: VideoPacketFormat, frame_index: u32, au: &[u8]) -> Bytes {
     match package_type.kind {
         PackageType::KDynamicExtension => {
+            // No tracked pose or capture/encode timestamp is available here for a
+            // desktop AU. On 10.6.7 don't substitute a PC epoch for HMD time.
+            let (t_ns, t_ms) = if package_type.legacy_dynamic { (0, 0) } else { (now_ns(), now_ms()) };
             let exts = [
                 DynamicExtension::TimeStatics {
                     pose_generated_timestamp_ns: t_ns,
@@ -107,9 +115,9 @@ pub(super) fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u
                     finish_timestamp_ms: t_ms,
                 },
             ];
-            serialize_dynamic_extension_packet(frame_index, &exts, &au)
+            package_type.serialize_extensions(frame_index, &exts, au)
         }
-        PackageType::KRaw => au,
+        PackageType::KRaw => Bytes::copy_from_slice(au),
         _ => {
             // 10.6.6 headsets (PICO 4 Ultra) compute `(hmd_uptime_ns - timestamp_ns) / 1e6` at
             // `0x20..0x28` and check both `0x28..0x30` stats `>= 1`. Never pass PC Unix epoch
@@ -118,7 +126,7 @@ pub(super) fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u
                 if package_type.legacy_dynamic {
                     (0, 1, 1)
                 } else {
-                    (t_ns, 0, 0)
+                    (now_ns(), 0, 0)
                 };
             let hdr = PicoDynamicHeader {
                 frame_index,
@@ -130,7 +138,7 @@ pub(super) fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u
                 stat_encode_finish,
                 stat_present_cost: 0,
             };
-            hdr.serialize_versioned(&au, package_type.legacy_dynamic)
+            hdr.serialize_versioned(au, package_type.legacy_dynamic)
         }
     }
 }
@@ -1782,7 +1790,7 @@ async fn run_gstreamer_pipewire_capture(
     let mut hdr_test_frame: Option<std::path::PathBuf> = None;
     #[cfg(native_desktop)]
     let try_native = native_desktop_requested()
-        && backend == EncoderBackend::Nvenc && !cfg.bit_depth_10 && !hdr_test_mode()
+        && backend == EncoderBackend::Nvenc && !cfg.bit_depth_10 && (package_type.legacy_dynamic || !hdr_test_mode())
         && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
         && physical_output.as_ref().is_some_and(|name| {
             super::backend::primary().output_transform(name).as_deref() == Some("Normal")
@@ -1843,7 +1851,9 @@ async fn run_gstreamer_pipewire_capture(
             } else {
                 NvencInput::CpuScale
             };
-            let hdr_test = hdr_test_mode() && cfg.codec == VideoCodecType::KH265;
+            // The 10.6.7 descriptor has no 10-bit codec field. Never send the
+            // synthetic Main10 test chart to a legacy-profile peer.
+            let hdr_test = !package_type.legacy_dynamic && hdr_test_mode() && cfg.codec == VideoCodecType::KH265;
             if hdr_test && hdr_test_frame.is_none() {
                 let path =
                     std::env::temp_dir().join(format!("pico-hdr-test-{}.p010", std::process::id()));
@@ -2554,6 +2564,33 @@ mod direct_screencopy_tests {
             VideoCodecType::KH265,
             false,
         ));
+    }
+
+    #[test]
+    fn borrowed_native_access_unit_matches_owned_packet_for_10x() {
+        let au = Bytes::from_static(&[0, 0, 0, 1, 0x40, 1, 0xAB]);
+        for kind in [PackageType::KDynamic, PackageType::KDynamicExtension, PackageType::KRaw] {
+            let format = VideoPacketFormat { kind, legacy_dynamic: true };
+            assert_eq!(package_desktop_au_slice(format, 42, &au), package_desktop_au(format, 42, au.clone()));
+        }
+        let raw = VideoPacketFormat { kind: PackageType::KRaw, legacy_dynamic: true };
+        assert_eq!(package_desktop_au(raw, 42, au.clone()).as_ptr(), au.as_ptr());
+    }
+
+    #[test]
+    fn desktop_sdk_1067_extension_uses_common_tlvs_and_preserves_access_unit() {
+        use crate::media::dynamic_packet::parse_dynamic_extension_packet;
+        let au = Bytes::from_static(&[0, 0, 0, 1, 0x40, 1]);
+        let packet = package_desktop_au(VideoPacketFormat {
+            kind: PackageType::KDynamicExtension, legacy_dynamic: true,
+        }, 19, au.clone());
+        let (index, exts, payload) = parse_dynamic_extension_packet(&packet).unwrap();
+        assert_eq!(index, 19);
+        assert_eq!(exts, vec![
+            DynamicExtension::TimeStatics { pose_generated_timestamp_ns: 0, capture_start_timestamp_ns: 0, present_time_cost_ns: 0 },
+            DynamicExtension::CodecInfo { start_timestamp_ms: 0, finish_timestamp_ms: 0 },
+        ]);
+        assert_eq!(payload, au.as_ref());
     }
 
     #[test]

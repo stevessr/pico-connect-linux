@@ -9,7 +9,7 @@ use pico_connect_linux::vr::session::VrFrameSource;
 
 use crate::actions::VrChange;
 use crate::state::Gui;
-use crate::ui::{group, item, item_block, muted, page, row_pad, seg, select, slider, switch, tag};
+use crate::ui::{group, item, item_block, muted, page, row_pad, seg, select, select_owned, slider, switch, tag};
 
 /// Per-eye render presets: (preset id, name, width, height).
 pub const VR_PRESETS: [(&str, &str, u32, u32); 10] = [
@@ -38,6 +38,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     let restart = tag(k, s.t("重启服务后生效", "Applies on restart"));
     let live = tag(k, s.t("实时生效", "Live"));
     let modern = s.modern_protocol();
+    let sdk1067 = c.protocol_profile(s.peer_name()) == pico_connect_linux::session::ProtocolProfile::Sdk1067;
 
 
     // ---- Encoding -------------------------------------------------------------------
@@ -92,21 +93,38 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             k,
             layer,
             "packet",
-            if modern { vec![("ext", "DynamicExtension".into()), ("dyn", "Dynamic".into()), ("raw", "Raw Annex-B".into())] } else { vec![("dyn", "Dynamic · 48 B".into()), ("raw", "Raw Annex-B".into())] },
+            if modern {
+                vec![("ext", "DynamicExtension".into()), ("dyn", "Dynamic".into()), ("raw", "Raw Annex-B".into())]
+            } else if sdk1067 {
+                vec![("dyn", "Dynamic · 48 B".into()), ("ext1067", s.t("DynamicExtension · 实验", "DynamicExtension · experimental").into()), ("raw", "Raw Annex-B".into())]
+            } else {
+                vec![("dyn", "Dynamic · 48 B".into()), ("raw", "Raw Annex-B".into())]
+            },
             match c.headset_package_type(s.peer_name()) {
+                PackageType::KDynamicExtension if sdk1067 => "ext1067",
                 PackageType::KDynamicExtension => "ext",
                 PackageType::KDynamic => "dyn",
                 _ => "raw",
             },
             |s, v| {
+                s.cfg.experimental_1067_dynamic_extension = v == "ext1067";
                 s.cfg.package_type = match v {
-                    "ext" => PackageType::KDynamicExtension,
+                    "ext" | "ext1067" => PackageType::KDynamicExtension,
                     "dyn" => PackageType::KDynamic,
                     _ => PackageType::KRaw,
                 }
             },
         ),
     ));
+    if sdk1067 {
+        enc_rows.push(row_pad(muted(k, if c.experimental_1067_dynamic_extension && c.package_type == PackageType::KDynamicExtension {
+            s.t("10.6.7 原生扩展封包实验模式：8-bit、基础 TLV。若头显拒绝或黑屏，停止串流并切回 Dynamic 48 B，再重启服务。",
+                "10.6.7 experimental extension framing: 8-bit, basic TLVs. If rejected or black-screened, stop streaming, select Dynamic 48 B and restart.")
+        } else {
+            s.t("10.6.7 兼容模式：8-bit，默认 Dynamic 48 B。可显式选择实验性 DynamicExtension。",
+                "10.6.7 compatibility: 8-bit, default Dynamic 48 B. Experimental DynamicExtension is available by explicit selection.")
+        })));
+    }
     let encoding = group(k, s.t("编码", "Encoding"), Some(restart.clone()), enc_rows);
 
     // ---- VR ---------------------------------------------------------------------------
@@ -242,15 +260,13 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             item(
                 k,
                 s.t("刷新率", "Refresh rate"),
-                seg(
-                    k,
-                    &["72 Hz", "90 Hz", "120 Hz"],
-                    REFRESH.iter().position(|f| *f == c.vr_fps),
-                    |s, i| {
-                        s.cfg.vr_fps = REFRESH[i];
-                        s.apply_vr(VrChange::RefreshRate);
-                    },
-                ),
+                select_owned(s, k, layer, "vr-refresh",
+                    REFRESH.iter().map(|f| (f.to_string(), format!("{f} Hz"))).collect(),
+                    &c.vr_fps.to_string(), |s, id| {
+                        if let Ok(fps) = id.parse::<u32>() {
+                            if REFRESH.contains(&fps) { s.cfg.vr_fps = fps; s.apply_vr(VrChange::RefreshRate); }
+                        }
+                    }),
             ),
             item_block(k, s.t("码率", "Bitrate"), None, bitrate),
             item(
@@ -322,16 +338,16 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             ),
             item(
                 k,
-                s.t("帧率", "Frame rate"),
-                slider(
-                    k,
-                    "desk-fps",
-                    c.desktop_fps as f32,
-                    30.0..=120.0,
-                    1.0,
-                    format!("{} fps", c.desktop_fps),
-                    |s, v, _| s.cfg.desktop_fps = v as u32,
-                ),
+                s.t("刷新率上限", "Refresh rate limit"),
+                {
+                    let mut options = vec![("0".to_owned(), s.t("自动（跟随屏幕）", "Auto (follow display)").to_owned())];
+                    options.extend([30u32,45,60,72,90,120].into_iter().map(|f| (f.to_string(),format!("{f} Hz"))));
+                    let current = c.desktop_fps.to_string();
+                    if !options.iter().any(|(id,_)| id == &current) { options.push((current.clone(),format!("{} Hz",c.desktop_fps))); }
+                    select_owned(s,k,layer,"desk-fps",options,&current,|s,id| {
+                        if let Ok(fps)=id.parse::<u32>() { s.cfg.desktop_fps=if fps==0 {0} else {fps.clamp(30,120)}; }
+                    })
+                },
             ),
             item(
                 k,
@@ -413,6 +429,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                     s.cfg.performance_panel = !s.cfg.performance_panel
                 }),
             ),
+            item(k, s.t("头显性能面板状态", "Headset overlay status"), muted(k, match s.st.peer_performance_panel { Some(true) => s.t("头显报告已打开", "Peer reports open"), Some(false) => s.t("头显报告已关闭", "Peer reports closed"), None => s.t("尚无头显状态回传", "Awaiting peer state") })),
             item(
                 k,
                 s.t("VR 锐化", "VR sharpening"),
@@ -621,7 +638,8 @@ fn apply_profile(s: &mut Gui) {
     s.cfg.codec = VideoCodecType::KH265;
     s.cfg.bit_depth_10 = false;
     s.cfg.encoder_backend = EncoderBackend::Auto;
-    s.cfg.package_type = PackageType::KDynamicExtension; // Automatically falls back on 10.6.6.
+    s.cfg.package_type = PackageType::KDynamicExtension; // Automatically falls back on 10.6.6 / 10.6.7.
+    s.cfg.experimental_1067_dynamic_extension = false;
     s.cfg.vr_width = pico_connect_linux::session::P4U_PER_EYE_RES;
     s.cfg.vr_height = pico_connect_linux::session::P4U_PER_EYE_RES;
     s.cfg.vr_resolution_preset = "p4u".into();

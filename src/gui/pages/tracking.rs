@@ -8,7 +8,7 @@ use pico_connect_linux::vr::session::{HandSnapshot, TrackingOriginLevel};
 use pico_connect_linux::vr::steamvr_install::HandGestures;
 
 use crate::state::Gui;
-use crate::ui::{Tone, group, item, meter, mono, page, panel, pill, select, switch};
+use crate::ui::{Tone, group, item, meter, mono, page, panel, pill, select, select_owned, switch};
 
 const BLENDSHAPES: [usize; 12] = [7, 28, 38, 19, 21, 10, 34, 43, 51, 3, 1, 5];
 
@@ -45,15 +45,17 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     let face_opts = face_modes.iter().map(|m| (m.0, m.2.to_owned())).collect();
     let mode_ids = face_modes.map(|m| (m.0, m.1));
 
+    let face_supported = c.supports_face_tracking(s.peer_name());
+    let eye_supported = c.supports_eye_tracking(s.peer_name());
     let mut rows = vec![item(
         k,
-        s.t("面部追踪", "Face tracking"),
-        switch(k, c.enable_face_tracking, |s| {
+        s.t("面部 / 唇动追踪", "Face / lip tracking"),
+        if face_supported { switch(k, c.enable_face_tracking, |s| {
             s.cfg.enable_face_tracking = !s.cfg.enable_face_tracking;
             s.push_tracking();
-        }),
+        }) } else { crate::ui::muted(k,s.t("禁用（硬件不支持）","Disabled (hardware unsupported)")) },
     )];
-    if c.enable_face_tracking {
+    if face_supported && c.enable_face_tracking {
         rows.push(item(
             k,
             s.t("面捕模式", "Face mode"),
@@ -65,12 +67,11 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             }),
         ));
     }
-    let eye_supported = c.supports_eye_tracking(s.peer_name());
     rows.push(item(
         k,
         s.t("眼动追踪", "Eye tracking"),
         if !eye_supported {
-            crate::ui::muted(k, s.t("当前头显无眼动硬件", "Connected headset has no eye-tracking hardware"))
+            crate::ui::muted(k, s.t("禁用（硬件不支持）", "Disabled (hardware unsupported)"))
         } else {
             switch(k, c.enable_eye_tracking, |s| {
                 s.cfg.enable_eye_tracking = !s.cfg.enable_eye_tracking;
@@ -493,6 +494,24 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         ));
 
     if s.st.connected_peer.is_some() {
+        if let Some(req) = &s.st.motion_tracker_request {
+            body_card = body_card.child(mono(k, format!("{}: count={} · ids={:?} · result={}", s.t("追踪器设备申请结果（原始值）", "Tracker device request result (raw)"), req.tracker_count, req.tracker_ids, req.result)));
+        }
+        if let Some(inventory) = &s.st.motion_tracker_inventory {
+            body_card = body_card.child(mono(k, format!("{}: {} · {}",
+                s.t("设备清单（头显报告）", "Tracker inventory (peer-reported)"),
+                inventory.tracker_sum, inventory.tracker_sn.join(", "))));
+        }
+        for (id, connected) in &s.st.motion_tracker_connections {
+            body_card = body_card.child(mono(k, format!("Tracker {id} · {}",
+                if *connected { s.t("已连接", "Connected") } else { s.t("已断开", "Disconnected") })));
+        }
+        for (id, (at, long_click)) in &s.st.motion_tracker_power_keys {
+            if at.elapsed().as_secs() >= 10 { continue; }
+            body_card = body_card.child(mono(k, format!("Tracker {id} · {}",
+                if *long_click { s.t("电源键长按", "Power key: long press") }
+                else { s.t("电源键短按", "Power key: short press") })));
+        }
         if !vr.body_tracking.connected_tracker_sns.is_empty() {
             body_card = body_card.child(mono(k, format!("{}: {}", s.t("追踪器序列号", "Tracker serials"), vr.body_tracking.connected_tracker_sns.join(", "))));
         }
@@ -505,25 +524,40 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         }
     }
 
-    page(
-        k,
-        s.t("面部与眼动", "Face & Eyes"),
-        None,
-        vec![
-            tracking,
-            gestures,
-            space_group,
-            osc,
-            row()
-                .w_full()
-                .gap(12.0)
-                .items_start()
-                .child(face)
-                .child(eyes),
-            hands,
-            body_card,
-        ],
-    )
+    if s.st.connected_peer.is_some() && (!s.st.motion_tracker_connections.is_empty() || !s.st.motion_tracker_locations.is_empty() || s.st.motion_tracker_request.is_some() || !vr.body_tracking.connected_tracker_ids.is_empty() || vr.motion_trackers.roles.iter().any(Option::is_some)) {
+        let keys = ["motion-waist","motion-chest","motion-lfoot","motion-rfoot","motion-lknee","motion-rknee","motion-lelbow","motion-relbow"];
+        let labels = [s.t("腰部", "Waist"),s.t("胸部", "Chest"),s.t("左脚", "Left foot"),s.t("右脚", "Right foot"),s.t("左膝", "Left knee"),s.t("右膝", "Right knee"),s.t("左肘", "Left elbow"),s.t("右肘", "Right elbow")];
+        let mut ids: std::collections::BTreeSet<u32> = s.st.motion_tracker_connections.keys().filter_map(|id| u32::try_from(*id).ok()).collect();
+        ids.extend(s.st.motion_tracker_locations.keys().copied());
+        ids.extend(vr.body_tracking.connected_tracker_ids.iter().copied());
+        if let Some(req) = &s.st.motion_tracker_request { ids.extend(req.tracker_ids.iter().filter_map(|id| u32::try_from(*id).ok())); }
+        ids.extend(vr.motion_trackers.roles.iter().flatten().copied());
+        body_card = body_card.child(mono(k,s.t("实验性实体追踪器映射：仅在 VR 与体感追踪开启时生效；坐标系待实机确认。","Experimental physical tracker mapping: active only during VR and body tracking; coordinate convention requires hardware validation.")));
+        for (slot,label) in labels.iter().enumerate() {
+            let mut choices = vec![("body".to_owned(), s.t("身体骨骼（默认）","Body skeleton (default)").to_owned())];
+            for id in &ids {
+                let status = match s.st.motion_tracker_connections.get(&u64::from(*id)) {
+                    Some(true) => s.t("已连接", "Connected"),
+                    Some(false) => s.t("已断开", "Disconnected"),
+                    None if vr.body_tracking.connected_tracker_ids.contains(id) => s.t("身体追踪清单", "Body tracker inventory"),
+                    None => s.t("连接状态未知", "Connection unknown"),
+                };
+                choices.push((id.to_string(), format!("Tracker {id} · {status}")));
+            }
+            let current = vr.motion_trackers.roles[slot].map(|id| id.to_string()).unwrap_or_else(|| "body".to_owned());
+            body_card = body_card.child(item(k,label,select_owned(s,k,layer,keys[slot],choices,&current,move |s,id| s.assign_motion_tracker(slot,id.parse::<u32>().ok()))));
+        }
+    }
+    let mut panels=vec![tracking,gestures,space_group];
+    if face_supported || eye_supported {
+        panels.push(osc);
+        let mut preview=row().w_full().gap(12.0).items_start();
+        if face_supported { preview=preview.child(face); }
+        if eye_supported { preview=preview.child(eyes); }
+        panels.push(preview);
+    }
+    panels.extend([hands,body_card]);
+    page(k,s.t("追踪","Tracking"),None,panels)
 }
 
 fn card_head(k: &Kit, title: &str, trailing: El) -> El {

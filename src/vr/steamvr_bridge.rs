@@ -458,10 +458,11 @@ pub fn spawn_steamvr_driver_bridge(
                                                 let enabled = (snap.body_tracking.enabled_tracker_mask
                                                     & (1u32 << slot))
                                                     != 0;
-                                                let j = snap.body_tracking.joints[j_idx];
-                                                let active = snap.body_tracking.active
-                                                    && enabled
-                                                    && j.valid;
+                                                let mapped = snap.motion_trackers.roles[slot];
+                                                let j = if let Some(id) = mapped {
+                                                    snap.motion_trackers.poses.get(&id).copied().unwrap_or_default()
+                                                } else { snap.body_tracking.joints[j_idx] };
+                                                let active = enabled && j.valid && (mapped.is_some() || snap.body_tracking.active);
                                                 BridgeBodyTrackerData {
                                                     active: u32::from(active),
                                                     joint_type: j_idx as u32,

@@ -907,6 +907,7 @@ pub struct VulkanNv12Context {
     queue_family: u32,
     mem_props: VkPhysicalDeviceMemoryProperties,
     pub device_uuid: [u8; 16],
+    pub color_shader: bool,
     bgra_modifiers: Vec<u64>,
     rgba_modifiers: Vec<u64>,
     sampler: VkSampler,
@@ -1349,6 +1350,7 @@ impl VulkanNv12Context {
                 queue_family,
                 mem_props,
                 device_uuid: id_props.device_uuid,
+                color_shader: optimized_shader && cfg!(desktop_color_shader),
                 bgra_modifiers,
                 rgba_modifiers,
                 sampler,
@@ -1409,6 +1411,7 @@ pub struct VulkanNv12Stream {
     pub y_stride: u32,
     pub buf_size: u64,
     pub mem_alloc_size: u64,
+    pub color_flags: u32,
     dst_buffer: VkBuffer,
     dst_memory: VkDeviceMemory,
     desc_pool: VkDescriptorPool,
@@ -1607,6 +1610,7 @@ impl VulkanNv12Stream {
                     fence,
                     submitted: std::cell::Cell::new(false),
                     output_external: std::cell::Cell::new(false),
+                    color_flags: 0,
                     slots: Vec::new(),
                     shm_staging: None,
                 },
@@ -2069,7 +2073,7 @@ impl VulkanNv12Stream {
             y_stride: self.y_stride,
             transform,
             y_invert: u32::from(y_invert),
-            swap_rb: u32::from(swap_rb),
+            swap_rb: u32::from(swap_rb) | self.color_flags,
         };
         unsafe {
             (self.ctx.fns.reset_fences)(self.ctx.device, 1, &self.fence);

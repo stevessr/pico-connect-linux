@@ -21,7 +21,7 @@ use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tracing::{debug, info, trace, warn};
 
 use crate::media::dynamic_packet::{
-    VideoPacketFormat, DynamicExtension, PicoDynamicHeader, PoseHeader, serialize_dynamic_extension_packet,
+    VideoPacketFormat, DynamicExtension, PicoDynamicHeader, PoseHeader,
 };
 use crate::media::encoder::{VideoEncoderConfig, is_keyframe_au, spawn_raw_frame_encoder};
 use crate::proto::ps_rpc::package_config::PackageType;
@@ -48,6 +48,12 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+// 10.x expects HMD-domain pose timestamps. Do not turn a missing pose into
+// a PC Unix epoch timestamp; the capture clock mapping has not been verified.
+fn sdk_1067_pose_timestamp(ts: i64) -> i64 {
+    if ts > 0 && ts < 1_000_000_000_000_000_000 { ts } else { 0 }
 }
 
 fn now_ns() -> i64 {
@@ -247,6 +253,65 @@ impl Default for BodyJointSnapshot {
             ang_vel: [0.0; 3],
         }
     }
+}
+
+/// Physical tracker poses are opt-in; no assumption is made about ID-to-body role order.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct MotionTrackerSnapshot {
+    pub roles: [Option<u32>; 8],
+    pub connected: std::collections::BTreeMap<u32, bool>,
+    pub poses: std::collections::BTreeMap<u32, BodyJointSnapshot>,
+    #[serde(skip)]
+    updated: std::collections::BTreeMap<u32, Instant>,
+}
+impl MotionTrackerSnapshot {
+    pub fn assign(&mut self, slot: usize, id: Option<u32>) {
+        if slot >= self.roles.len() { return; }
+        if let Some(id) = id {
+            for role in &mut self.roles { if *role == Some(id) { *role = None; } }
+        }
+        self.roles[slot] = id;
+    }
+    pub fn connection(&mut self, id: u32, connected: bool) {
+        if self.connected.len() >= 64 && !self.connected.contains_key(&id) { return; }
+        self.connected.insert(id, connected);
+        if !connected { self.poses.remove(&id); self.updated.remove(&id); }
+    }
+    pub fn expire(&mut self, now: Instant) {
+        self.updated.retain(|_, t| now.saturating_duration_since(*t) <= Duration::from_millis(500));
+        self.poses.retain(|id, _| self.updated.contains_key(id));
+    }
+    pub fn update(&mut self, event: &crate::proto::ps_rpc::LocateMotionTrackerData, now: Instant) {
+        self.expire(now);
+        for loc in event.tracker_locations.iter().take(64) {
+            let id = loc.tracker_id;
+            if self.connected.get(&id) == Some(&false) { continue; }
+            let Some(joint) = motion_tracker_joint(loc) else {
+                self.poses.remove(&id); self.updated.remove(&id); continue;
+            };
+            if self.poses.len() >= 64 && !self.poses.contains_key(&id) { continue; }
+            self.poses.insert(id, joint);
+            self.updated.insert(id, now);
+        }
+    }
+}
+fn motion_tracker_joint(loc: &crate::proto::ps_rpc::MotionTrackerSpaceLocation) -> Option<BodyJointSnapshot> {
+    // OpenXR-style orientation/position valid bits. Explicit role selection is required
+    // because the SDK descriptor does not establish the tracking coordinate convention.
+    if loc.location_flags & 3 != 3 { return None; }
+    let pose = loc.pose.as_ref()?;
+    let p = pose.position.as_ref()?;
+    let q = pose.orientation.as_ref()?;
+    let pos = [p.x,p.y,p.z];
+    let rot = [q.x,q.y,q.z,q.w];
+    if !pos.iter().all(|x| x.is_finite()) || !rot.iter().all(|x| x.is_finite()) || rot.iter().map(|x| x*x).sum::<f32>() < 0.5 { return None; }
+    let mut result = BodyJointSnapshot { valid: true, pos, rot: sanitize_quat(rot), ..Default::default() };
+    if let Some(v) = &loc.space_velocity {
+        let read = |v: Option<&crate::proto::ps_rpc::Vector>| v.map(|v| [sanitize_f32(v.x),sanitize_f32(v.y),sanitize_f32(v.z)]).unwrap_or([0.0;3]);
+        if v.velocity_flags & 1 != 0 { result.lin_vel = read(v.linear_velocity.as_ref()); }
+        if v.velocity_flags & 2 != 0 { result.ang_vel = read(v.angular_velocity.as_ref()); }
+    }
+    Some(result)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -842,6 +907,7 @@ pub struct VrTrackingState {
     pub left_hand: HandSnapshot,
     pub right_hand: HandSnapshot,
     pub body_tracking: BodyTrackingSnapshot,
+    pub motion_trackers: MotionTrackerSnapshot,
     pub tracking_origin: TrackingOriginLevel,
     pub local_space_height: f32,
     pub hmd_adjustment: PoseAdjustment,
@@ -897,6 +963,7 @@ impl Default for VrTrackingState {
             left_hand: HandSnapshot::default(),
             right_hand: HandSnapshot::default(),
             body_tracking: BodyTrackingSnapshot::default(),
+            motion_trackers: MotionTrackerSnapshot::default(),
             tracking_origin: TrackingOriginLevel::FloorLevel,
             local_space_height: 0.0,
             hmd_adjustment: PoseAdjustment::default(),
@@ -1074,6 +1141,7 @@ impl VrTrackingHub {
         snap.left_hand.expire_if_stale(now);
         snap.right_hand.expire_if_stale(now);
         snap.body_tracking.expire_if_stale(now);
+        snap.motion_trackers.expire(now);
         snap.hand_tracking_active = snap.left_hand.active || snap.right_hand.active;
 
         // Apply per-device pose calibration offsets
@@ -1135,6 +1203,9 @@ impl VrTrackingHub {
                         eff_cal.apply_to_point_and_rot(&mut j.pos, Some(&mut j.rot), None);
                     }
                 }
+            }
+            for j in snap.motion_trackers.poses.values_mut() {
+                eff_cal.apply_to_point_and_rot(&mut j.pos, Some(&mut j.rot), Some(&mut j.lin_vel));
             }
             if snap.body_tracking.active {
                 for j in &mut snap.body_tracking.joints {
@@ -1495,6 +1566,10 @@ impl VrTrackingHub {
     pub fn reset_device_batteries(&self) {
         {
             let mut st = self.state.write().unwrap();
+            st.motion_trackers = MotionTrackerSnapshot::default();
+            st.body_tracking.connected_tracker_ids.clear();
+            st.body_tracking.connected_tracker_sns.clear();
+            st.body_tracking.calibrated = false;
             st.hmd_battery_percent = -1;
             st.left_controller.battery_percent = -1;
             st.right_controller.battery_percent = -1;
@@ -1596,6 +1671,21 @@ impl VrTrackingHub {
         }
     }
 
+    pub fn on_motion_tracker_locations(&self, ev: &crate::proto::ps_rpc::LocateMotionTrackerData) {
+        self.state.write().unwrap().motion_trackers.update(ev, Instant::now());
+        self.bridge_notify.notify_one();
+    }
+    pub fn on_motion_tracker_connection(&self, id: u64, state: i32) {
+        if let Ok(id) = u32::try_from(id) && (0..=1).contains(&state) {
+            self.state.write().unwrap().motion_trackers.connection(id, state == 1);
+            self.bridge_notify.notify_one();
+        }
+    }
+    pub fn assign_motion_tracker(&self, slot: usize, id: Option<u32>) {
+        self.state.write().unwrap().motion_trackers.assign(slot, id);
+        self.bridge_notify.notify_one();
+    }
+
     pub fn on_body_tracking(&self, ev: &BodyJointLocationsEvent) {
         {
             let mut st = self.state.write().unwrap();
@@ -1619,11 +1709,22 @@ impl VrTrackingHub {
     }
 
     pub fn on_body_tracker_state(&self, ev: &UpdateBodyTrackerStateEvent) {
+        // The SDK has independent repeated ID and serial fields. Do not zip them
+        // into an identity mapping without a verified converter contract.
+        if ev.connected_tracker_id.len() > 64 || ev.connected_tracker_sn.len() > 64
+            || ev.connected_tracker_sn.iter().any(|sn| sn.len() > 256 || sn.chars().any(char::is_control))
+        {
+            debug!("ignoring invalid UpdateBodyTrackerStateEvent inventory");
+            return;
+        }
         {
             let mut st = self.state.write().unwrap();
             st.body_tracking.calibrated = ev.calibrate_flag;
             st.body_tracking.motion_tracker_mode = ev.motion_tracker_mode;
-            st.body_tracking.connected_tracker_ids = ev.connected_tracker_id.clone();
+            let mut ids = ev.connected_tracker_id.clone();
+            ids.sort_unstable();
+            ids.dedup();
+            st.body_tracking.connected_tracker_ids = ids;
             st.body_tracking.connected_tracker_sns = ev.connected_tracker_sn.clone();
         }
         debug!(
@@ -1655,6 +1756,8 @@ impl VrTrackingHub {
             let mut st = self.state.write().unwrap();
             st.body_tracking.active = active;
             if !active {
+                st.motion_trackers.poses.clear();
+                st.motion_trackers.updated.clear();
                 for j in &mut st.body_tracking.joints {
                     j.valid = false;
                 }
@@ -1783,6 +1886,8 @@ impl VrTrackingHub {
         st.hand_tracking_active = false;
         st.left_hand.clear_active();
         st.right_hand.clear_active();
+        st.motion_trackers.poses.clear();
+        st.motion_trackers.updated.clear();
         st.body_tracking.active = false;
         for j in &mut st.body_tracking.joints {
             j.valid = false;
@@ -2085,8 +2190,8 @@ pub fn spawn_vr_stereo_streamer(
                                     let exts = [
                                         DynamicExtension::LayerInfo(pose),
                                         DynamicExtension::TimeStatics {
-                                            pose_generated_timestamp_ns: pose_ts,
-                                            capture_start_timestamp_ns: cap_ts,
+                                            pose_generated_timestamp_ns: if package_type.legacy_dynamic { sdk_1067_pose_timestamp(hdr.pose_ts_ns) } else { pose_ts },
+                                            capture_start_timestamp_ns: if package_type.legacy_dynamic { 0 } else { cap_ts },
                                             present_time_cost_ns: 0,
                                         },
                                         DynamicExtension::CodecInfo {
@@ -2098,7 +2203,7 @@ pub fn spawn_vr_stereo_streamer(
                                             y: hdr.gaze[1],
                                         },
                                     ];
-                                    serialize_dynamic_extension_packet(
+                                    package_type.serialize_extensions(
                                         hdr.frame_index,
                                         &exts,
                                         &payload_buf,
@@ -2524,8 +2629,8 @@ fn spawn_eye_encode_and_send(
                             let exts = [
                                 DynamicExtension::LayerInfo(meta.pose),
                                 DynamicExtension::TimeStatics {
-                                    pose_generated_timestamp_ns: meta.pose_ts,
-                                    capture_start_timestamp_ns: meta.capture_ns,
+                                    pose_generated_timestamp_ns: if package_type.legacy_dynamic { sdk_1067_pose_timestamp(meta.pose_ts) } else { meta.pose_ts },
+                                    capture_start_timestamp_ns: if package_type.legacy_dynamic { 0 } else { meta.capture_ns },
                                     present_time_cost_ns: 0,
                                 },
                                 DynamicExtension::CodecInfo {
@@ -2537,7 +2642,7 @@ fn spawn_eye_encode_and_send(
                                     y: meta.gaze[1],
                                 },
                             ];
-                            serialize_dynamic_extension_packet(frame_index, &exts, &au)
+                            package_type.serialize_extensions(frame_index, &exts, &au)
                         }
                         PackageType::KRaw => au,
                         _ => {
@@ -2813,6 +2918,21 @@ mod tests {
         assert!(s1.body_tracking.active);
         assert!(s1.body_tracking.calibrated);
         assert_eq!(s1.body_tracking.connected_tracker_ids, vec![1, 2, 3]);
+        hub.on_body_tracker_state(&UpdateBodyTrackerStateEvent {
+            calibrate_flag: false, motion_tracker_mode: 2,
+            connected_tracker_id: vec![3, 1, 3, 2],
+            connected_tracker_sn: vec!["SN1".into()],
+        });
+        assert_eq!(hub.snapshot().body_tracking.connected_tracker_ids, vec![1, 2, 3]);
+        hub.on_body_tracker_state(&UpdateBodyTrackerStateEvent {
+            connected_tracker_id: vec![0; 65], ..Default::default()
+        });
+        assert_eq!(hub.snapshot().body_tracking.connected_tracker_ids, vec![1, 2, 3]);
+        // Restore calibrated state for the subsequent origin/recenter assertions.
+        hub.on_body_tracker_state(&UpdateBodyTrackerStateEvent {
+            calibrate_flag: true, motion_tracker_mode: 1,
+            connected_tracker_id: vec![1, 2, 3], connected_tracker_sn: vec!["SN1".into()],
+        });
         assert!((s1.body_tracking.joints[10].pos[0] - 0.10).abs() < 1e-5);
 
         // 2. Tracking origin EyeLevel + LocalSpaceHeight lifts poses
@@ -2899,4 +3019,28 @@ fn apk_battery_volumes_route_by_device_and_side() {
     hub.reset_device_batteries();
     assert_eq!(hub.snapshot().hmd_battery_percent, -1);
     assert_eq!(hub.snapshot().left_controller.battery_active, None);
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_motion_tracker_roles_and_stale_pose_invalidation() {
+    use crate::proto::ps_rpc::{LocateMotionTrackerData, MotionTrackerSpaceLocation, Pose, Quaternion, Vector};
+    let mut state = MotionTrackerSnapshot::default();
+    let now = Instant::now();
+    let mut loc = MotionTrackerSpaceLocation { tracker_id: 17, location_flags: 3,
+        pose: Some(Pose { position: Some(Vector { x: 1., y: 2., z: 3. }), orientation: Some(Quaternion { x: 0., y: 0., z: 0., w: 1. }) }),
+        ..Default::default() };
+    state.assign(0, Some(17)); state.assign(2, Some(17));
+    assert_eq!(state.roles[0], None); assert_eq!(state.roles[2], Some(17));
+    state.update(&LocateMotionTrackerData { timestamp_ns: 1, tracker_locations: vec![loc.clone()] }, now);
+    assert!(state.poses[&17].valid);
+    state.expire(now + Duration::from_millis(501));
+    assert!(state.poses.is_empty());
+    loc.location_flags = 1;
+    state.update(&LocateMotionTrackerData { timestamp_ns: 2, tracker_locations: vec![loc.clone()] }, now);
+    assert!(state.poses.is_empty());
+    loc.location_flags = 3;
+    state.connection(17,false);
+    state.update(&LocateMotionTrackerData { timestamp_ns: 3, tracker_locations: vec![loc] }, now);
+    assert!(state.poses.is_empty());
 }
