@@ -243,6 +243,12 @@ struct AdaConverter {
         if (alloc(&test_output, dp*8*3/2) != 0) { free_mem(test_input); return false; }
         bool ok=true;
         auto clamp = [](int n) { return n<0 ? 0 : n>255 ? 255 : n; };
+        auto expected_range = [](int v, bool luma, uint32_t limited) {
+            if (!limited) return v;
+            if (luma) return 16 + (v*219+127)/255;
+            const int d=v-128;
+            return 128+(d<0?-1:1)*((std::abs(d)*224+127)/255);
+        };
         for (uint32_t rgb=0; rgb<2 && ok; ++rgb) {
             for (uint32_t i=0; i<sw*sh; ++i) {
                 const uint8_t r=(i*67+11)%256, g=(i*43+79)%256, b=(i*97+5)%256;
@@ -288,12 +294,13 @@ struct AdaConverter {
                     expected[h*dp+(y/2)*dp+x+1]=uint8_t(clamp(128+((sv+256)>>9)));
                 }
                 // Validate both vector and affine implementations on upright frames.
-                for(int vector=0;vector<=(tf==0?1:0) && ok;++vector){
-                    ok=run(test_input,test_output,w,coded,h,sp,dp,rgb,inv,map,vector!=0)
-                        && download(actual,test_output,dp*h*3/2)==0;
-                    for(uint32_t y=0;y<h*3/2 && ok;++y)
-                        ok=std::memcmp(actual+y*dp,expected+y*dp,coded)==0;
-                }
+                for(uint32_t limited=0;limited<2 && ok;++limited)
+                    for(int vector=0;vector<=(tf==0?1:0) && ok;++vector){
+                        ok=run(test_input,test_output,w,coded,h,sp,dp,rgb|(limited<<1),inv,map,vector!=0)
+                            && download(actual,test_output,dp*h*3/2)==0;
+                        for(uint32_t y=0;y<h*3/2 && ok;++y)for(uint32_t x=0;x<coded && ok;++x)
+                            ok=actual[y*dp+x]==expected_range(expected[y*dp+x],y<h,limited);
+                    }
             }
         }
         // Verify nonintegral scaling and edge clamping against an independent
@@ -339,10 +346,12 @@ struct AdaConverter {
                     expected[h*dp+(y/2)*dp+x]=uint8_t(clamp(128+((su+256)>>9)));
                     expected[h*dp+(y/2)*dp+x+1]=uint8_t(clamp(128+((sv+256)>>9)));
                 }
-                ok=run_scaled(test_input,test_output,w,coded,h,sp,dp,rgb,inv,map,lw,lh)
-                    && download(actual,test_output,dp*h*3/2)==0;
-                for(uint32_t y=0;y<h*3/2 && ok;++y)for(uint32_t x=0;x<coded && ok;++x)
-                    ok=std::abs(int(actual[y*dp+x])-int(expected[y*dp+x]))<=(x<w?1:0);
+                for(uint32_t limited=0;limited<2 && ok;++limited){
+                    ok=run_scaled(test_input,test_output,w,coded,h,sp,dp,rgb|(limited<<1),inv,map,lw,lh)
+                        && download(actual,test_output,dp*h*3/2)==0;
+                    for(uint32_t y=0;y<h*3/2 && ok;++y)for(uint32_t x=0;x<coded && ok;++x)
+                        ok=std::abs(int(actual[y*dp+x])-expected_range(expected[y*dp+x],y<h,limited))<=(x<w?1:0);
+                }
             }
         }
         free_mem(test_output); free_mem(test_input);

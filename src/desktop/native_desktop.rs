@@ -199,15 +199,17 @@ impl Worker {
                     ActiveCapture::PipeWire(p) => unsafe { pico_pw_input_color(p.0) },
                     ActiveCapture::Wayland(_) => 0, // no color metadata on wlr-screencopy
                 };
-                let color = input_override.unwrap_or(detected);
-                if color > 2 || (color != 0 && !ctx.color_shader) {
+                let color = input_override.unwrap_or(detected & 3);
+                let input_limited = detected & 4 != 0;
+                let color_flags = (color << 2) | (u32::from(input_limited) << 4);
+                if color > 2 || (color_flags != 0 && !ctx.color_shader) {
                     bail!("HDR capture requires supported BT.2020 primaries and the compiled color shader");
                 }
-                let color_changed = input_color != Some(color);
+                let color_changed = input_color != Some(color_flags);
                 if color_changed {
-                    input_color = Some(color);
-                    vk.color_flags = (if limited { 2 } else { 0 }) | (color << 2);
-                    info!(%output, limited, input_color = color, detected_color = detected,
+                    input_color = Some(color_flags);
+                    vk.color_flags = (if limited { 2 } else { 0 }) | color_flags;
+                    info!(%output, limited, input_limited, input_color = color, detected_color = detected,
                         "Desktop color pipeline (0=SDR, 1=PQ, 2=HLG)");
                 }
                 let shape = (frame.width, frame.height, frame.stride, frame.fourcc, frame.modifier, frame.fd >= 0);
@@ -271,7 +273,7 @@ impl Worker {
                             frame.width == vk.dst_w && frame.height == vk.dst_h
                         };
                         let scale_enabled = std::env::var_os("PICO_DESKTOP_CUDA_SCALE").is_some_and(|v| v == "1");
-                        let eligible = ada_ptx && cached && color == 0 && self.transform <= 7 && !swap && (exact || scale_enabled)
+                        let eligible = ada_ptx && cached && color_flags == 0 && self.transform <= 7 && !swap && (exact || scale_enabled)
                             && vk.dst_w % 4 == 0 && frame.stride % 4 == 0;
                         let converted_by_ada = if eligible {
                             let rc = unsafe { pico_nvenc_ada_convert(enc.0, pixels.as_ptr(), pixels.len(),
