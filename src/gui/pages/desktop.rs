@@ -1,6 +1,6 @@
 use rune::{Drag, El, Phase, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Kit, NumberField};
-use pico_connect_linux::desktop::input::{DesktopInputTuning, BUTTON_NATIVE};
+use pico_connect_linux::desktop::input::{DesktopInputTuning, BUTTON_NATIVE, CONTROLLER_BUTTON_MASKS};
 
 use pico_connect_linux::desktop::pch_portal::PchEdge;
 
@@ -577,13 +577,24 @@ fn controller_map(s:&Gui,k:&Kit,layer:&mut Vec<El>,t:&DesktopInputTuning,left:bo
         else {["map-r-a","map-r-b","map-r-stick","map-r-trigger","map-r-grip","map-r-home","map-r-menu"]};
     let labels=[if left {"X"} else {"A"},if left {"Y"} else {"B"},s.t("摇杆按压","Stick click"),
         s.t("扳机","Trigger"),s.t("握把","Grip"),"Home","Menu"];
-    let mut body=col().w_full().gap(6.0).radius(16.0).border(1.0,k.c.border_base).fill(k.c.layer_02).p(10.0)
+    let live=if left {&s.vr.left_controller} else {&s.vr.right_controller};
+    let pressed=live.state_bitmask;
+    let key_dot=|slot:usize, label:&str, size:f32| {
+        let on=pressed & CONTROLLER_BUTTON_MASKS[slot]!=0;
+        col().size(size,size).radius(size/2.0).border(1.0,if on {k.c.bg_accent} else {k.c.border_base})
+            .fill(if on {k.c.bg_accent.alpha(0.25)} else {k.c.layer_02}).center()
+            .child(text(label.to_owned()).font(k.ty.ui).color(k.c.text_strong))
+    };
+    let mut body=col().w_full().gap(6.0).radius(16.0).border(1.0,k.c.border_base).fill(k.c.layer_02).px(10.0).py(10.0)
         .child(text(s.t(if left {"左手柄"} else {"右手柄"},if left {"Left controller"} else {"Right controller"})).font(k.ty.body_medium).color(k.c.text_strong))
-        .child(row().w_full().gap(8.0).center_y()
-            .child(col().size(46.0,46.0).radius(23.0).border(1.0,k.c.border_base).center().child(text("●").color(k.c.bg_accent)))
-            .child(col().gap(4.0)
-                .child(row().gap(5.0).child(text(labels[1]).color(k.c.text_strong)).child(text(labels[0]).color(k.c.text_strong)))
-                .child(text(s.t("摇杆 / 按键","Stick / buttons")).font(k.ty.ui).color(k.c.text_muted))));
+        .child(col().w_full().center().gap(4.0)
+            .child(row().gap(6.0).child(key_dot(3,"T",34.0)).child(key_dot(4,"G",34.0)))
+            .child(col().size(136.0,100.0).radius(46.0).border(1.0,k.c.border_base).center().gap(4.0)
+                .child(if left {row().gap(5.0).center_y().child(key_dot(1,labels[1],29.0)).child(key_dot(2,"●",42.0)).child(key_dot(0,labels[0],29.0))}
+                    else {row().gap(5.0).center_y().child(key_dot(0,labels[0],29.0)).child(key_dot(2,"●",42.0)).child(key_dot(1,labels[1],29.0))})
+                .child(row().gap(6.0).child(key_dot(5,"H",27.0)).child(key_dot(6,"M",27.0))))
+            .child(col().size(44.0,48.0).radius(16.0).border(1.0,k.c.border_base))
+            .child(text(s.t("按键高亮显示输入状态","Pressed buttons highlight")).font(k.ty.ui).color(k.c.text_muted)));
     for slot in [3usize,4,2,1,0,5,6] {
         let mut options=vec![(BUTTON_NATIVE.to_string(),s.t("默认行为","Native / default").to_owned()),
             ("0".into(),s.t("禁用","Disabled").to_owned()),("272".into(),s.t("鼠标左键","Mouse left").to_owned()),
@@ -595,7 +606,8 @@ fn controller_map(s:&Gui,k:&Kit,layer:&mut Vec<El>,t:&DesktopInputTuning,left:bo
         }
         let current=codes[slot].to_string();
         if !options.iter().any(|(id,_)|id==&current) {options.push((current.clone(),format!("evdev {}",codes[slot])));}
-        body=body.child(item(k,labels[slot],crate::ui::select_owned_width(s,k,layer,ids[slot],options,&current,150.0,move |s,id| {
+        let label=if pressed & CONTROLLER_BUTTON_MASKS[slot]!=0 {format!("● {}",labels[slot])} else {labels[slot].to_owned()};
+        body=body.child(item(k,label,crate::ui::select_owned_width(s,k,layer,ids[slot],options,&current,150.0,move |s,id| {
             if let Ok(code)=id.parse::<u16>() {
                 let t=s.cfg.desktop_input_tuning.get_or_insert_with(DesktopInputTuning::default);
                 if left {t.left_buttons[slot]=code;} else {t.right_buttons[slot]=code;}

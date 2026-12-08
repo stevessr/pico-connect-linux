@@ -1360,11 +1360,10 @@ impl VirtualInputDevice {
     }
 
     fn native_touch(&mut self, id: &str, action: i32, x: f32, y: f32) -> bool {
+        // The raw pointer path also suppresses duplicate select for a
+        // controller binding. Native touch must follow the same policy.
+        if action==0 && self.ax_held!=0 {return true;}
         if let Some(screens) = self.kde_touch.as_mut() {
-            // A pointer press while A / X is held is the headset's select for that button.
-            if action == 0 && self.ax_held != 0 {
-                return true;
-            }
             let Some((touch, transform)) = self.outputs.get(id).and_then(|o| screens.get_mut(o))
             else {
                 return false;
@@ -1689,6 +1688,12 @@ impl VirtualInputDevice {
             self.sync();
         }
         if suppress_select {
+            // If the compositor already delivered a touch before the button
+            // event, cancel that contact rather than leave a stuck touch.
+            if self.ax_held & bit == 0 {
+                if let Some(touch)=&mut self.touch {touch.report(3,None);}
+                for (touch,_) in self.kde_touch.iter_mut().flat_map(|m|m.values_mut()) {touch.report(3,None);}
+            }
             self.ax_held |= bit;
             if self.press.is_some_and(|(p,..)|p==Press::Pending) {self.press=None;}
         } else {self.ax_held &= !bit;}
@@ -4091,4 +4096,58 @@ fn native_touch_hover_does_not_cancel_contact() {
         });
         assert_eq!(dev.touch.as_ref().unwrap().down, expected_down);
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn controller_maps_are_independent_and_shared_key_releases_once() {
+    use std::io::Read;
+    use std::os::fd::{FromRawFd,IntoRawFd};
+    let (mut dev,_)=niri_test_device();
+    let (tx,mut rx)=std::os::unix::net::UnixStream::pair().unwrap();
+    dev.file=Some(unsafe {File::from_raw_fd(tx.into_raw_fd())});
+    let mut tuning=DesktopInputTuning::default();
+    tuning.left_buttons[0]=30; // X -> A key
+    tuning.right_buttons[0]=48; // A -> B key
+    tuning.left_buttons[1]=57; // Y -> space
+    tuning.right_buttons[1]=57; // B -> same space
+    tuning.right_buttons[3]=0; // disabled trigger
+    dev.apply_input_tuning(&tuning);
+    let ev=|hand:SideType,state:u32,active:bool| ControllerButtonEvent {
+        hand_side:hand as i32,state,active,..Default::default()
+    };
+    dev.handle_controller_button(&ev(SideType::KSideLeft,1|4,true),false);
+    dev.handle_controller_button(&ev(SideType::KSideRight,1|4|64,true),false);
+    assert_eq!(dev.controller_held[0][0],Some(30));
+    assert_eq!(dev.controller_held[1][0],Some(48));
+    assert_eq!(dev.controller_held[1][3],None);
+    dev.handle_controller_button(&ev(SideType::KSideLeft,0,false),false);
+    assert_eq!(dev.controller_held[1][1],Some(57));
+    dev.release_buttons();
+    assert_eq!(dev.controller_held,[[None;7];2]);
+    drop(dev.file.take());
+    let mut bytes=Vec::new();rx.read_to_end(&mut bytes).unwrap();
+    let reports:Vec<_>=decode_reports(&bytes).filter(|(ty,code,_)|*ty==EV_KEY && [30,48,57].contains(code)).collect();
+    for code in [30,48,57] {
+        let actual:Vec<_>=reports.iter().filter(|(_,c,_)|*c==code).map(|(_,_,v)|*v).collect();
+        assert_eq!(actual,vec![1,0]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn joystick_custom_curve_deadzone_and_hand_enable_are_effective() {
+    let mut scroller=JoystickScroller::from_env();
+    scroller.enabled=true;scroller.invert_y=false;scroller.speed=1.0;
+    scroller.left_enabled=false;scroller.right_enabled=true;
+    scroller.deadzone=0.4;scroller.response_curve=1.0;
+    let now=Instant::now();
+    scroller.update_hand(SideType::KSideLeft,true,1.0,0.0,now);
+    scroller.update_hand(SideType::KSideRight,true,0.3,0.0,now);
+    assert_eq!(scroller.pick_velocity(now),(0.0,0.0));
+    scroller.update_hand(SideType::KSideRight,true,0.7,0.0,now);
+    let (vx,vy)=scroller.pick_velocity(now);
+    assert!((vx-JOYSTICK_MAX_RATE_TICKS_PER_SEC*0.5).abs()<1e-5);
+    assert_eq!(vy,0.0);
 }
