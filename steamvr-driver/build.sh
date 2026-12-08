@@ -41,6 +41,17 @@ spirv-val --target-env vulkan1.0 "${OUT_DIR}/stream_aadt_nv12_wide.spv"
   printf '};\nstatic constexpr size_t kStreamAadtNv12WideSpvSize = sizeof(kStreamAadtNv12WideSpv);\n'
 } > "${OUT_DIR}/stream_aadt_nv12_wide_generated.h.tmp"
 mv "${OUT_DIR}/stream_aadt_nv12_wide_generated.h.tmp" "${OUT_DIR}/stream_aadt_nv12_wide_generated.h"
+"${GLSLANG_VALIDATOR}" -V --target-env vulkan1.0 -Os -DLUT_PASS=1 \
+  -o "${OUT_DIR}/stream_aadt_nv12_lut.spv" "${SCRIPT_DIR}/shaders/stream_aadt_nv12.comp"
+spirv-val --target-env vulkan1.0 "${OUT_DIR}/stream_aadt_nv12_lut.spv"
+{
+  printf '#pragma once\n#include <cstddef>\n#include <cstdint>\n\n'
+  printf 'static constexpr uint32_t kStreamAadtNv12LutSpv[] = {\n'
+  LC_ALL=C od -An -v -t x4 --endian=little "${OUT_DIR}/stream_aadt_nv12_lut.spv" | \
+    awk '{ printf "    "; for (i = 1; i <= NF; i++) printf "0x%su, ", $i; printf "\n" }'
+  printf '};\nstatic constexpr size_t kStreamAadtNv12LutSpvSize = sizeof(kStreamAadtNv12LutSpv);\n'
+} > "${OUT_DIR}/stream_aadt_nv12_lut_generated.h.tmp"
+mv "${OUT_DIR}/stream_aadt_nv12_lut_generated.h.tmp" "${OUT_DIR}/stream_aadt_nv12_lut_generated.h"
 
 OPENVR_INC="${OPENVR_INCLUDE:-}"
 VULKAN_INC="${VULKAN_INCLUDE:-}"
@@ -130,5 +141,9 @@ g++ -O2 -std=c++20 -Wall -Wextra -Werror \
 g++ -O2 -std=c++20 -Wall -Wextra -Werror \
   "${SCRIPT_DIR}/tests/sampling_quality_test.cpp" -o "${OUT_DIR}/sampling_quality_test"
 "${OUT_DIR}/sampling_quality_test"
+
+g++ -O2 -std=c++20 -Wall -Wextra -Werror \
+  "${SCRIPT_DIR}/tests/aadt_axis_table_test.cpp" -o "${OUT_DIR}/aadt_axis_table_test"
+"${OUT_DIR}/aadt_axis_table_test"
 
 ls -lh "${OUT_DIR}/driver_pico_linux.so" "${OUT_DIR}/libpico_vulkan_layer.so"

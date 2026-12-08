@@ -7,9 +7,14 @@
 #ifndef WG_Y
 #define WG_Y 8
 #endif
+#ifdef LUT_PASS
+layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
+#else
 layout(local_size_x=WG_X, local_size_y=WG_Y, local_size_z=1) in;
+#endif
 layout(set=0,binding=0) uniform sampler2D u_eye_tex[4];
 layout(std430,set=0,binding=1) writeonly buffer Nv12Output { uint words[]; } output_nv12;
+layout(std430,set=0,binding=2) buffer AxisTable { float coord[]; } axis_table;
 layout(push_constant) uniform Params {
     vec4 bounds[4];
     ivec4 decode_srgb;
@@ -22,6 +27,8 @@ layout(push_constant) uniform Params {
     uint base_words;
     uint layer_count;
     uint sample_quality; // 0=full; 1=cap strong minification at 9 taps; 2=cap at 4
+    uint use_lut;
+    uint anisotropic;
 } pc;
 
 // Single-layer pipelines specialize away overlay sampling and blend branches.
@@ -128,6 +135,20 @@ vec4 sample_linear(sampler2D tex, int decode, vec2 sample_uv, vec2 dx, vec2 dy) 
     float max_span = max(abs(dx.x)*tex_sz.x, abs(dy.y)*tex_sz.y);
 
     vec4 acc = vec4(0.0);
+    if(pc.anisotropic!=0u) {
+        // Sample independently along each axis. Keep the same per-axis thresholds
+        // and symmetric footprint; avoid over-filtering the sharper axis.
+        vec2 footprint=vec2(abs(dx.x)*tex_sz.x,abs(dy.y)*tex_sz.y);
+        int cap=pc.sample_quality==0u?4:pc.sample_quality==1u?3:2;
+        int nx=min(cap,footprint.x<=1.25?1:footprint.x<=2.75?2:4);
+        int ny=min(cap,footprint.y<=1.25?1:footprint.y<=2.75?2:4);
+        for(int j=0;j<ny;++j)for(int i=0;i<nx;++i) {
+            float ox=(float(i)+0.5)/float(nx)-0.5;
+            float oy=(float(j)+0.5)/float(ny)-0.5;
+            acc+=fetch_linear(tex,decode,clamp(sample_uv+dx*ox+dy*oy,vec2(0.0),vec2(1.0)));
+        }
+        return acc/float(nx*ny);
+    }
     if (max_span <= 1.25) {
         // Near 1:1 native sampling in fovea center: single hardware bilinear tap preserves maximum sharpness
         acc = fetch_linear(tex, decode, sample_uv);
@@ -188,16 +209,33 @@ uint byte_value(float x) { return uint(round(clamp(x,0.0,1.0)*255.0)); }
 uint pack4(vec4 x) {
     return byte_value(x.x) | (byte_value(x.y)<<8u) | (byte_value(x.z)<<16u) | (byte_value(x.w)<<24u);
 }
+#ifdef LUT_PASS
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if(i<pc.width)
+        axis_table.coord[i]=map_axis((float(i)+0.5)/float(pc.width),pc.gaze.x);
+    else if(i<pc.width+pc.height) {
+        uint y=i-pc.width;
+        axis_table.coord[i]=map_axis((float(y)+0.5)/float(pc.height),pc.gaze.y);
+    }
+}
+#else
 void main() {
     uvec2 origin = gl_GlobalInvocationID.xy * uvec2(4,2);
     uint lane=gl_LocalInvocationIndex;
     uvec2 group_origin=gl_WorkGroupID.xy*uvec2(WG_X*4,WG_Y*2);
     // Compute each normalized axis coordinate once per workgroup output block.
     // All lanes must reach the barrier, including partial edge workgroups.
-    if(lane<uint(WG_X*4)) group_x[lane]=map_axis(
-        (float(min(group_origin.x+lane,pc.width-1u))+0.5)/float(pc.width),pc.gaze.x);
-    if(lane<uint(WG_Y*2)) group_y[lane]=map_axis(
-        (float(min(group_origin.y+lane,pc.height-1u))+0.5)/float(pc.height),pc.gaze.y);
+    if(lane<uint(WG_X*4)) {
+        uint x=min(group_origin.x+lane,pc.width-1u);
+        group_x[lane]=pc.use_lut!=0u?axis_table.coord[x]:
+            map_axis((float(x)+0.5)/float(pc.width),pc.gaze.x);
+    }
+    if(lane<uint(WG_Y*2)) {
+        uint y=min(group_origin.y+lane,pc.height-1u);
+        group_y[lane]=pc.use_lut!=0u?axis_table.coord[pc.width+y]:
+            map_axis((float(y)+0.5)/float(pc.height),pc.gaze.y);
+    }
     barrier();
     if (origin.x >= pc.width || origin.y >= pc.height) return;
     uint row_words=pc.pitch/4u;
@@ -225,3 +263,4 @@ void main() {
     output_nv12.words[luma+row_words]=bottom;
     output_nv12.words[chroma]=uv_word;
 }
+#endif

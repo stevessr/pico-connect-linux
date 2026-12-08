@@ -25,6 +25,8 @@
 #include "stream_aadt_spv.h"
 #include <stream_aadt_nv12_generated.h>
 #include <stream_aadt_nv12_wide_generated.h>
+#include <stream_aadt_nv12_lut_generated.h>
+#include "aadt_axis_table.h"
 #include "sampling_quality.h"
 #include "stereo_nv12_layout.h"
 #include "single_flight_worker.h"
@@ -256,11 +258,12 @@ struct StreamNv12Push {
     int32_t decode_srgb[kFusedNv12Layers];
     float gaze[2];
     int32_t large_size, aadt_mode;
-    uint32_t width, height, pitch, base_words, layer_count, sample_quality;
+    uint32_t width, height, pitch, base_words, layer_count, sample_quality, use_lut, anisotropic;
 };
-static_assert(sizeof(StreamNv12Push) == 120, "StreamNv12Push ABI");
+static_assert(sizeof(StreamNv12Push) == 128, "StreamNv12Push ABI");
 static_assert(offsetof(StreamNv12Push, gaze)==80 && offsetof(StreamNv12Push, width)==96 &&
-              offsetof(StreamNv12Push, layer_count)==112 && offsetof(StreamNv12Push,sample_quality)==116, "StreamNv12Push offsets");
+              offsetof(StreamNv12Push, layer_count)==112 && offsetof(StreamNv12Push,sample_quality)==116 && offsetof(StreamNv12Push,use_lut)==120 &&
+              offsetof(StreamNv12Push,anisotropic)==124, "StreamNv12Push offsets");
 
 
 // KeyStateBitmask from ps_common.pdb
@@ -2520,13 +2523,13 @@ private:
                         gpu_samples_=gpu_us_sum_=0;
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
+                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
                             stat_enc, stat_skip_age, stat_skip_tl, stat_tl_used,
                             static_cast<long long>(avg_tl), static_cast<long long>(avg_aadt),
                             static_cast<long long>(avg_nvenc), static_cast<long long>(async_wait_us_),
                             static_cast<unsigned long long>(gpu_avg),static_cast<unsigned long long>(gpu_samples),
                             static_cast<unsigned long long>(socket_samples?socket_sum/socket_samples:0),static_cast<unsigned long long>(socket_samples),
-                            sent,late,skips,failures,fused_desc_writes_,sampling_quality_.Level(),fused_tile_w_,fused_tile_h_,stat_hist_hit, stat_enc, stat_comp,
+                            sent,late,skips,failures,fused_desc_writes_,sampling_quality_.Level(),fused_tile_w_,fused_tile_h_,axis_lut_builds_,axis_lut_hits_,fused_anisotropic_?1:0,stat_hist_hit, stat_enc, stat_comp,
                             stat_enc?stat_layers_min:0u,stat_layers_max,
                             StreamLiveGazeEnabled() ? "live" : "locked",
                             stream_gaze_hold_l_[0], stream_gaze_hold_l_[1],
@@ -2534,6 +2537,7 @@ private:
                             stream_gaze_moves_.exchange(0, std::memory_order_relaxed));
                         log->Log(msg);
                         fused_desc_writes_=0;
+                        axis_lut_builds_=axis_lut_hits_=0;
                     }
                 }
                 stat_window_start = now_tp;
@@ -2715,6 +2719,8 @@ private:
         const std::array<uint32_t,5> quality_key{eye_w,eye_h,cur_enc_fps,aadt_mode,resolved_cnt};
         if(!adapt_frame || quality_key!=quality_key_) { sampling_quality_.Reset();quality_key_=quality_key; }
         const unsigned sample_quality=adapt_frame?sampling_quality_.Level():0u;
+        pico_nv12::AxisKey axis_pending[2]{};
+        bool axis_generated[2]{};
         if (!use_async) { DrainAsyncNvencLocked(); async_wait_us_=0; }
         const unsigned encode_slot = use_async ? next_nvenc_slot_ : 0u;
         const VkBuffer fused_buffer = encode_slot ? nvenc_second_buf_ : nvenc_export_buf_;
@@ -2910,7 +2916,8 @@ private:
             // Image bindings only change when SteamVR rotates swapchain views.
             VkDescriptorBufferInfo storage{fused_buffer,0,VK_WHOLE_SIZE};
             VkDescriptorImageInfo images[2][kFusedNv12Layers]{};
-            VkWriteDescriptorSet writes[4]{};
+            VkWriteDescriptorSet writes[6]{};
+            VkDescriptorBufferInfo axes[2]{};
             uint32_t write_count=0;
             for(uint32_t eye=0;eye<2;++eye) {
                 auto& cached=fused_desc_cache_[encode_slot][eye];
@@ -2937,6 +2944,12 @@ private:
                     w.descriptorCount=1;w.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                     w.pBufferInfo=&storage;
                     cached.buffer=fused_buffer;
+                }
+                if(!cached.valid) {
+                    axes[eye]={fused_axis_buf_,VkDeviceSize(eye)*pico_nv12::kAxisBytes,pico_nv12::kAxisBytes};
+                    auto& w=writes[write_count++];w.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    w.dstSet=fused_sets_[encode_slot][eye];w.dstBinding=2;
+                    w.descriptorCount=1;w.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;w.pBufferInfo=&axes[eye];
                 }
                 cached.valid=true;
             }
@@ -2967,11 +2980,35 @@ private:
                 pc.aadt_mode=static_cast<int32_t>(aadt_mode);
                 pc.layer_count=resolved_cnt;
                 pc.sample_quality=sample_quality;
+                pc.anisotropic=fused_anisotropic_?1u:0u;
                 pc.width = eye_w; pc.height = eye_h; pc.pitch = fused_pitch;
                 pc.base_words = eye * fused_layout.eye_words;
+                axis_pending[eye]=pico_nv12::AxisKey::Make(eye_w,eye_h,aadt_mode,pc.large_size,pc.gaze[0],pc.gaze[1]);
+                pc.use_lut=fused_lut_pipe_ && axis_pending[eye].Valid() && aadt_mode!=2;
                 pfn_cmd_bind_desc_(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, fused_layout_,
                     0, 1, &fused_sets_[encode_slot][eye], 0, nullptr);
                 pfn_cmd_push_const_(cmd_buf_, fused_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                if(pc.use_lut && !(axis_pending[eye]==fused_axis_keys_[eye])) {
+                    // The preceding frame's fence has retired reads of this eye's table.
+                    VkBufferMemoryBarrier before{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+                    before.srcAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
+                    before.dstAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
+                    before.srcQueueFamilyIndex=before.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+                    before.buffer=fused_axis_buf_;before.offset=VkDeviceSize(eye)*pico_nv12::kAxisBytes;
+                    before.size=pico_nv12::kAxisBytes;
+                    pfn_cmd_barrier_(cmd_buf_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0,0,nullptr,1,&before,0,nullptr);
+                    pfn_cmd_bind_pipe_(cmd_buf_,VK_PIPELINE_BIND_POINT_COMPUTE,fused_lut_pipe_);
+                    pfn_cmd_dispatch_(cmd_buf_,(eye_w+eye_h+63u)/64u,1,1);
+                    before.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;before.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
+                    pfn_cmd_barrier_(cmd_buf_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0,0,nullptr,1,&before,0,nullptr);
+                    fused_axis_keys_[eye]={}; // publish only after successful fence
+                    axis_generated[eye]=true;
+                    ++axis_lut_builds_;
+                    pfn_cmd_bind_pipe_(cmd_buf_,VK_PIPELINE_BIND_POINT_COMPUTE,
+                        resolved_cnt==1 && fused_single_pipe_?fused_single_pipe_:fused_pipe_);
+                } else if(pc.use_lut) ++axis_lut_hits_;
                 pfn_cmd_dispatch_(cmd_buf_, (eye_w+fused_tile_w_-1u)/fused_tile_w_,
                     (eye_h+fused_tile_h_-1u)/fused_tile_h_, 1);
             }
@@ -3210,6 +3247,7 @@ private:
         // Release any held PostPresent BEFORE NVENC encoding begins (ALVR PR #3425 afterRead).
         MarkRead(job.frame);
         auto t_fenced = std::chrono::steady_clock::now();
+        for(unsigned eye=0;eye<2;++eye)if(axis_generated[eye])fused_axis_keys_[eye]=axis_pending[eye];
         if(timestamp_pool_) {
             uint64_t ticks[2]{};
             if(pfn_get_query_results_(device_,timestamp_pool_,0,2,sizeof(ticks),ticks,sizeof(uint64_t),
@@ -3801,6 +3839,8 @@ private:
     }
 
     void DestroyFusedNv12Locked() {
+        if(fused_lut_pipe_)pfn_destroy_pipe_(device_,fused_lut_pipe_,nullptr);
+        fused_lut_pipe_=VK_NULL_HANDLE;
         if (fused_single_pipe_) pfn_destroy_pipe_(device_, fused_single_pipe_, nullptr);
         if (fused_pipe_) pfn_destroy_pipe_(device_, fused_pipe_, nullptr);
         if (fused_layout_) pfn_destroy_pipe_layout_(device_, fused_layout_, nullptr);
@@ -3811,6 +3851,10 @@ private:
         fused_pool_ = VK_NULL_HANDLE; fused_dsl_ = VK_NULL_HANDLE;
         for(auto& slot:fused_sets_) for(auto& set:slot) set=VK_NULL_HANDLE;
         InvalidateFusedDescriptorsLocked();
+        if(fused_axis_buf_)pfn_destroy_buf_(device_,fused_axis_buf_,nullptr);
+        if(fused_axis_mem_)pfn_free_mem_(device_,fused_axis_mem_,nullptr);
+        fused_axis_buf_=VK_NULL_HANDLE;fused_axis_mem_=VK_NULL_HANDLE;
+        fused_axis_keys_[0]=fused_axis_keys_[1]={};
     }
 
     bool EnsureFusedNv12PipelineLocked() {
@@ -3818,13 +3862,29 @@ private:
         if (fused_failed_ || !has_compute_queue_ || !pfn_create_compute_pipes_ || !pfn_cmd_dispatch_)
             return false;
         auto fail = [&] { DestroyFusedNv12Locked(); fused_failed_ = true; return false; };
-        VkDescriptorSetLayoutBinding bindings[2]{};
+        // Tiny GPU-local axis table, one fixed aligned region per eye.
+        VkBufferCreateInfo axis_buf{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        axis_buf.size=2u*pico_nv12::kAxisBytes;axis_buf.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        axis_buf.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+        if(pfn_create_buf_(device_,&axis_buf,nullptr,&fused_axis_buf_)!=VK_SUCCESS)return fail();
+        VkMemoryRequirements axis_req{};
+        pfn_get_buf_mem_reqs_(device_,fused_axis_buf_,&axis_req);
+        uint32_t axis_type=FindMemoryType(axis_req.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if(axis_type==UINT32_MAX)return fail();
+        VkMemoryAllocateInfo axis_mem{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        axis_mem.allocationSize=axis_req.size;axis_mem.memoryTypeIndex=axis_type;
+        if(pfn_alloc_mem_(device_,&axis_mem,nullptr,&fused_axis_mem_)!=VK_SUCCESS ||
+           pfn_bind_buf_mem_(device_,fused_axis_buf_,fused_axis_mem_,0)!=VK_SUCCESS)return fail();
+        const char* aniso=std::getenv("PICO_VR_AXIS_SAMPLING");
+        fused_anisotropic_=aniso && std::strcmp(aniso,"1")==0;
+        VkDescriptorSetLayoutBinding bindings[3]{};
         bindings[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kFusedNv12Layers, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         bindings[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        dsl.bindingCount = 2; dsl.pBindings = bindings;
+        bindings[2]={2,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+        dsl.bindingCount = 3; dsl.pBindings = bindings;
         if (pfn_create_dsl_(device_, &dsl, nullptr, &fused_dsl_) != VK_SUCCESS) return fail();
-        VkDescriptorPoolSize sizes[2]{{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,4*kFusedNv12Layers},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,4}};
+        VkDescriptorPoolSize sizes[2]{{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,4*kFusedNv12Layers},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,8}};
         VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         pool.maxSets=4; pool.poolSizeCount=2; pool.pPoolSizes=sizes;
         if (pfn_create_desc_pool_(device_, &pool, nullptr, &fused_pool_) != VK_SUCCESS) return fail();
@@ -3865,6 +3925,20 @@ private:
         }
         pfn_destroy_shader_(device_, shader, nullptr);
         if (result != VK_SUCCESS) return fail();
+        const char* lut=std::getenv("PICO_VR_AADT_LUT");
+        if(lut && std::strcmp(lut,"1")==0) {
+            VkShaderModuleCreateInfo lm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            lm.codeSize=kStreamAadtNv12LutSpvSize;lm.pCode=kStreamAadtNv12LutSpv;
+            VkShaderModule ls=VK_NULL_HANDLE;
+            if(pfn_create_shader_(device_,&lm,nullptr,&ls)==VK_SUCCESS) {
+                pipe.stage.module=ls;pipe.stage.pSpecializationInfo=nullptr;
+                if(pfn_create_compute_pipes_(device_,VK_NULL_HANDLE,1,&pipe,nullptr,&fused_lut_pipe_)!=VK_SUCCESS) {
+                    if(fused_lut_pipe_)pfn_destroy_pipe_(device_,fused_lut_pipe_,nullptr);
+                    fused_lut_pipe_=VK_NULL_HANDLE;
+                }
+                pfn_destroy_shader_(device_,ls,nullptr);
+            }
+        }
         return true;
     }
 
@@ -4793,6 +4867,12 @@ private:
     VkPipelineLayout fused_layout_ = VK_NULL_HANDLE;
     VkPipeline fused_pipe_ = VK_NULL_HANDLE;
     VkPipeline fused_single_pipe_ = VK_NULL_HANDLE;
+    VkPipeline fused_lut_pipe_=VK_NULL_HANDLE;
+    VkBuffer fused_axis_buf_=VK_NULL_HANDLE;
+    VkDeviceMemory fused_axis_mem_=VK_NULL_HANDLE;
+    pico_nv12::AxisKey fused_axis_keys_[2]{};
+    bool fused_anisotropic_=false;
+    uint32_t axis_lut_builds_=0,axis_lut_hits_=0;
     uint32_t fused_tile_w_=32,fused_tile_h_=16;
     bool adaptive_sampling_=false;
     pico_nv12::SamplingQuality sampling_quality_;
