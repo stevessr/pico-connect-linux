@@ -1973,6 +1973,9 @@ impl PeerSession {
                 self.send_body_tracking_state(enable, alg_mode, 1).await?;
                 self.send_body_tracker_config(enable, tracker_mask).await?;
             }
+            TrackingControlCmd::AssignMotionTracker { session_id, slot, tracker_id } => {
+                if self.app_connected && session_id == self.session_id { self.vr_hub.assign_motion_tracker(slot, tracker_id); }
+            }
             TrackingControlCmd::StartBodyTrackingCalib { calib_mode } => {
                 self.send_start_body_tracking_calib_app(calib_mode, true)
                     .await?;
@@ -4342,11 +4345,13 @@ impl PeerSession {
             event_types::LOCATE_MOTION_TRACKER_DATA => {
                 if let Ok(ev) = crate::proto::ps_rpc::LocateMotionTrackerData::decode(em.contents.as_slice()) {
                     self.record_telemetry(|st| st.record_tracker_locations(&ev));
+                    if self.app_connected && self.cfg.enable_body_tracking && self.active_vr.is_some() { self.vr_hub.on_motion_tracker_locations(&ev); }
                 }
             }
             event_types::MOTION_TRACKER_CONNECTION_STATE => {
                 if let Ok(ev) = crate::proto::ps_rpc::MotionTrackerConnectionStateChangedEvent::decode(em.contents.as_slice()) {
                     self.record_telemetry(|st| st.record_tracker_connection(ev.tracker_id, ev.state));
+                    if self.app_connected { self.vr_hub.on_motion_tracker_connection(ev.tracker_id, ev.state); }
                 }
             }
             event_types::UPDATE_STREAMING_STATISTICS => {
@@ -4436,11 +4441,13 @@ impl PeerSession {
             event_types::LOCATE_MOTION_TRACKER_DATA => {
                 if let Ok(ev) = crate::proto::ps_rpc::LocateMotionTrackerData::decode(em.contents.as_slice()) {
                     self.record_telemetry(|st| st.record_tracker_locations(&ev));
+                    if self.app_connected && self.cfg.enable_body_tracking && self.active_vr.is_some() { self.vr_hub.on_motion_tracker_locations(&ev); }
                 }
             }
             event_types::MOTION_TRACKER_CONNECTION_STATE => {
                 if let Ok(ev) = crate::proto::ps_rpc::MotionTrackerConnectionStateChangedEvent::decode(em.contents.as_slice()) {
                     self.record_telemetry(|st| st.record_tracker_connection(ev.tracker_id, ev.state));
+                    if self.app_connected { self.vr_hub.on_motion_tracker_connection(ev.tracker_id, ev.state); }
                 }
             }
             event_types::UPDATE_STREAMING_STATISTICS => {

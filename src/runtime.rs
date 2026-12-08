@@ -135,6 +135,7 @@ pub enum TrackingControlCmd {
         alg_mode: i32,
         tracker_mask: u32,
     },
+    AssignMotionTracker { session_id: u64, slot: usize, tracker_id: Option<u32> },
     StartBodyTrackingCalib {
         calib_mode: i32,
     },

@@ -8,7 +8,7 @@ use pico_connect_linux::vr::session::{HandSnapshot, TrackingOriginLevel};
 use pico_connect_linux::vr::steamvr_install::HandGestures;
 
 use crate::state::Gui;
-use crate::ui::{Tone, group, item, meter, mono, page, panel, pill, select, switch};
+use crate::ui::{Tone, group, item, meter, mono, page, panel, pill, select, select_owned, switch};
 
 const BLENDSHAPES: [usize; 12] = [7, 28, 38, 19, 21, 10, 34, 43, 51, 3, 1, 5];
 
@@ -505,6 +505,20 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         }
     }
 
+    if s.st.connected_peer.is_some() && (!s.st.motion_tracker_connections.is_empty() || !s.st.motion_tracker_locations.is_empty() || vr.motion_trackers.roles.iter().any(Option::is_some)) {
+        let keys = ["motion-waist","motion-chest","motion-lfoot","motion-rfoot","motion-lknee","motion-rknee","motion-lelbow","motion-relbow"];
+        let labels = [s.t("腰部", "Waist"),s.t("胸部", "Chest"),s.t("左脚", "Left foot"),s.t("右脚", "Right foot"),s.t("左膝", "Left knee"),s.t("右膝", "Right knee"),s.t("左肘", "Left elbow"),s.t("右肘", "Right elbow")];
+        let mut ids: std::collections::BTreeSet<u32> = s.st.motion_tracker_connections.keys().filter_map(|id| u32::try_from(*id).ok()).collect();
+        ids.extend(s.st.motion_tracker_locations.keys().copied());
+        ids.extend(vr.motion_trackers.roles.iter().flatten().copied());
+        body_card = body_card.child(mono(k,s.t("实验性实体追踪器映射：仅在 VR 与体感追踪开启时生效；坐标系待实机确认。","Experimental physical tracker mapping: active only during VR and body tracking; coordinate convention requires hardware validation.")));
+        for (slot,label) in labels.iter().enumerate() {
+            let mut choices = vec![("body".to_owned(), s.t("身体骨骼（默认）","Body skeleton (default)").to_owned())];
+            for id in &ids { choices.push((id.to_string(), format!("Tracker {id}"))); }
+            let current = vr.motion_trackers.roles[slot].map(|id| id.to_string()).unwrap_or_else(|| "body".to_owned());
+            body_card = body_card.child(item(k,label,select_owned(s,k,layer,keys[slot],choices,&current,move |s,id| s.assign_motion_tracker(slot,id.parse::<u32>().ok()))));
+        }
+    }
     page(
         k,
         s.t("面部与眼动", "Face & Eyes"),

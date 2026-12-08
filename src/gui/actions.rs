@@ -112,6 +112,10 @@ impl Gui {
         self.push_config();
     }
 
+    pub fn assign_motion_tracker(&self, slot: usize, tracker_id: Option<u32>) {
+        if let Some(peer) = &self.st.connected_peer { self.send(TrackingControlCmd::AssignMotionTracker { session_id: peer.session_id, slot, tracker_id }); }
+    }
+
     pub fn start_body_calib(&self, calib_mode: i32) {
         self.send(TrackingControlCmd::StartBodyTrackingCalib { calib_mode });
     }
