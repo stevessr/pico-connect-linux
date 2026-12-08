@@ -469,6 +469,8 @@ async fn run_input_capture_loop(
                     last_release_at = Some(Instant::now());
                     set_portal_status(&status, format!("Armed: {}", edge.label_en()));
                     info!(?cursor_pos, "{}", crate::i18n::tr("HMD returned cursor focus -> released Wayland InputCapture back to Linux desktop", "头显交还光标焦点 -> 已释放 Wayland InputCapture 回 Linux 桌面"));
+                    // Acknowledge the completed release before replaying headset IME input.
+                    let _ = cmd_tx.send(TrackingControlCmd::SetPchActive { active: false, show_cursor: false });
                 }
             }
             Some(()) = release_rx.recv() => {
