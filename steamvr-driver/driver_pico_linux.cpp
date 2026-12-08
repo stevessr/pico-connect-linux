@@ -4555,8 +4555,8 @@ public:
         vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_Hmd_AllowsClientToControlTextureIndex, true);
         vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_Hmd_SupportsAppThrottling_Bool, true);
         vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_SupportsXrTextureSets_Bool, true);
-        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DeviceProvidesBatteryStatus_Bool, true);
-        vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_DeviceBatteryPercentage_Float, last_battery_);
+        last_battery_ = -1.0f;
+        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DeviceProvidesBatteryStatus_Bool, false);
 
         uint64_t luid = 0;
         if (direct_mode_enabled_ && direct_vk_.HasAdapterLuid(&luid)) {
@@ -4756,9 +4756,16 @@ public:
             vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_UserIpdMeters_Float, new_ipd);
         }
         const float hmd_bat = std::clamp(pkt.hmd_battery, 0.0f, 1.0f);
-        if (std::isfinite(pkt.hmd_battery) && std::fabs(hmd_bat - last_battery_) >= 0.01f) {
-            last_battery_ = hmd_bat;
-            vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_DeviceBatteryPercentage_Float, hmd_bat);
+        if (std::isfinite(pkt.hmd_battery)) {
+            if (last_battery_ < 0.0f)
+                vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DeviceProvidesBatteryStatus_Bool, true);
+            if (last_battery_ < 0.0f || std::fabs(hmd_bat - last_battery_) >= 0.01f) {
+                last_battery_ = hmd_bat;
+                vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_DeviceBatteryPercentage_Float, hmd_bat);
+            }
+        } else if (last_battery_ >= 0.0f) {
+            last_battery_ = -1.0f;
+            vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DeviceProvidesBatteryStatus_Bool, false);
         }
         if (eye_to_head_changed) {
             vr::VRServerDriverHost()->SetDisplayEyeToHead(object_id_, new_eye_l, new_eye_r);
@@ -4991,7 +4998,7 @@ private:
     uint32_t last_predict_frames_ = 0;
     LinuxDirectModeVulkan direct_vk_;
     int64_t last_v2p_lead_us_ = -1;
-    float last_battery_ = 1.0f;
+    float last_battery_ = -1.0f;
 };
 
 struct Vec3 {
@@ -5351,8 +5358,8 @@ public:
         vr::VRProperties()->SetInt32Property(prop_container_, vr::Prop_ControllerHandSelectionPriority_Int32, 0);
         vr::VRProperties()->SetUint64Property(prop_container_, vr::Prop_SupportedButtons_Uint64,
                                               0xFFFFFFFFFFFFFFFFULL);
-        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DeviceProvidesBatteryStatus_Bool, true);
-        vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_DeviceBatteryPercentage_Float, last_battery_);
+        last_battery_ = -1.0f;
+        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DeviceProvidesBatteryStatus_Bool, false);
 
         const char* side_str = is_left_ ? "left" : "right";
         auto set_icon = [&](vr::ETrackedDeviceProperty prop, const char* suffix) {
@@ -5468,13 +5475,20 @@ public:
             }
         }
 
-        auto* inp = vr::VRDriverInput();
-        if (ctrl_active) {
-            const float bat = std::clamp(battery, 0.0f, 1.0f);
-            if (std::isfinite(battery) && std::fabs(bat - last_battery_) >= 0.01f) {
+        const float bat = std::clamp(battery, 0.0f, 1.0f);
+        if (std::isfinite(battery)) {
+            if (last_battery_ < 0.0f)
+                vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DeviceProvidesBatteryStatus_Bool, true);
+            if (last_battery_ < 0.0f || std::fabs(bat - last_battery_) >= 0.01f) {
                 last_battery_ = bat;
                 vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_DeviceBatteryPercentage_Float, bat);
             }
+        } else if (last_battery_ >= 0.0f) {
+            last_battery_ = -1.0f;
+            vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DeviceProvidesBatteryStatus_Bool, false);
+        }
+        auto* inp = vr::VRDriverInput();
+        if (ctrl_active) {
             inp->UpdateBooleanComponent(ax_click_, (btns & kBtnAXClick) != 0, 0.0);
             inp->UpdateBooleanComponent(ax_touch_, (btns & kBtnAXTouch) != 0, 0.0);
             inp->UpdateBooleanComponent(by_click_, (btns & kBtnBYClick) != 0, 0.0);
@@ -5532,7 +5546,7 @@ public:
 
 private:
     bool is_left_;
-    float last_battery_ = 1.0f;
+    float last_battery_ = -1.0f;
     float last_pos_[3]{};
     float last_rot_[4]{};
     bool was_connected_ = false;

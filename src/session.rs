@@ -6217,6 +6217,16 @@ fn desktop_rate_follows_output_with_optional_cap() {
 #[cfg(test)]
 mod refresh_cap_tests {
     use super::*;
+    #[test]
+    fn experimental_vr_bitrate_ceiling_is_1200_mbps() {
+        let mut cfg = ServerConfig::default();
+        for codec in [VideoCodecType::KH264, VideoCodecType::KH265, VideoCodecType::KAv1] {
+            cfg.codec = codec;
+            assert_eq!(cfg.max_vr_bitrate_kbps(), 1_200_000);
+        }
+        assert_eq!(cfg.p4u_tcp_max_bitrate_kbps, 120_000);
+    }
+
 
     fn display(id: &str, khz: i32) -> DisplayInfo {
         DisplayInfo {
@@ -6295,13 +6305,3 @@ mod refresh_cap_tests {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn experimental_vr_bitrate_ceiling_is_1200_mbps() {
-    let mut cfg = ServerConfig::default();
-    for codec in [VideoCodecType::KH264, VideoCodecType::KH265, VideoCodecType::KAv1] {
-        cfg.codec = codec;
-        assert_eq!(cfg.max_vr_bitrate_kbps(), 1_200_000);
-    }
-    assert_eq!(cfg.p4u_tcp_max_bitrate_kbps, 120_000);
-}
