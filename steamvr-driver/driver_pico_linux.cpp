@@ -243,11 +243,17 @@ struct StreamAadtPush {
     int32_t aadt_mode;   // 0 = ET+Fixed, 1 = Fixed only (10.6.6 Curve 1/2), 2 = plain copy
 };
 static_assert(sizeof(StreamAadtPush) == 36, "StreamAadtPush must be 36 bytes");
+constexpr uint32_t kFusedNv12Layers = 4;
 struct StreamNv12Push {
-    StreamAadtPush aadt;
-    uint32_t width, height, pitch, base_words;
+    float bounds[kFusedNv12Layers][4];
+    int32_t decode_srgb[kFusedNv12Layers];
+    float gaze[2];
+    int32_t large_size, aadt_mode;
+    uint32_t width, height, pitch, base_words, layer_count;
 };
-static_assert(sizeof(StreamNv12Push) == 52, "StreamNv12Push ABI");
+static_assert(sizeof(StreamNv12Push) == 116, "StreamNv12Push ABI");
+static_assert(offsetof(StreamNv12Push, gaze)==80 && offsetof(StreamNv12Push, width)==96 &&
+              offsetof(StreamNv12Push, layer_count)==112, "StreamNv12Push offsets");
 
 
 // KeyStateBitmask from ps_common.pdb
@@ -2640,9 +2646,11 @@ private:
         // Zero-copy in-VRAM Vulkan -> CUDA -> NVENC direct hardware encoding path!
         // Eliminates FFmpeg subprocesses, OS pipes, and all 6 CPU pixel copies.
         const auto fused_now = std::chrono::steady_clock::now();
-        if (job.layer_count != 1 || resolved_cnt != 1)
+        const bool layer_count_supported = resolved_cnt == job.layer_count &&
+            resolved_cnt > 0 && resolved_cnt <= kFusedNv12Layers;
+        if (!layer_count_supported)
             fused_retry_after_ = fused_now + std::chrono::seconds(3);
-        VkImageView fused_views[2]{};
+        VkImageView fused_views[2][kFusedNv12Layers]{};
         const auto supported_fused_format = [](VkFormat f) {
             return f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_B8G8R8A8_SRGB ||
                    f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_B8G8R8A8_UNORM ||
@@ -2652,14 +2660,20 @@ private:
         const char* fused_env = std::getenv("PICO_VR_FUSED_NV12");
         bool want_fused = fused_env && std::strcmp(fused_env, "1") == 0 &&
             !fused_failed_ && fused_now >= fused_retry_after_ && can_aadt &&
-            job.layer_count == 1 && resolved_cnt == 1 &&
+            layer_count_supported &&
             (cur_enc_codec == 1 || cur_enc_codec == 2) && fused_layout &&
-            supported_fused_format(tl->format) && supported_fused_format(tr->format) &&
             EnsureFusedNv12PipelineLocked();
         if (want_fused) {
-            fused_views[0] = GetOrCreateStreamEyeViewLocked(tl->image, tl->format);
-            fused_views[1] = GetOrCreateStreamEyeViewLocked(tr->image, tr->format);
-            want_fused = fused_views[0] && fused_views[1];
+            for (uint32_t li=0;li<resolved_cnt;++li) {
+                const auto& layer=resolved_layers[li];
+                if (!supported_fused_format(layer.tl.format) || !supported_fused_format(layer.tr.format)) {
+                    want_fused=false; break;
+                }
+                fused_views[0][li]=GetOrCreateStreamEyeViewLocked(layer.tl.image,layer.tl.format);
+                fused_views[1][li]=GetOrCreateStreamEyeViewLocked(layer.tr.image,layer.tr.format);
+                if (!fused_views[0][li] || !fused_views[1][li]) {want_fused=false;break;}
+            }
+            if (!want_fused) fused_retry_after_=fused_now+std::chrono::seconds(3);
         }
         const uint32_t fused_pitch = fused_layout.pitch;
         bool use_fused = want_fused &&
@@ -2738,12 +2752,12 @@ private:
                 char msg[384];
                 std::snprintf(
                     msg, sizeof(msg),
-                    "[pico_linux] Present first frame: tl=%ux%u(fmt=%d) tr=%ux%u render=%ux%u eye=%ux%u aadt=%d(large=%d) aadt_mode=%u nvenc=%d(codec=%u,%ukbps) blit=%d direct_copy=%d fused_nv12=%d raw_gazeL=[%.3f,%.3f] raw_gazeR=[%.3f,%.3f]\n",
+                    "[pico_linux] Present first frame: tl=%ux%u(fmt=%d) tr=%ux%u render=%ux%u eye=%ux%u aadt=%d(large=%d) aadt_mode=%u nvenc=%d(codec=%u,%ukbps) blit=%d direct_copy=%d fused_nv12=%d fused_layers=%u raw_gazeL=[%.3f,%.3f] raw_gazeR=[%.3f,%.3f]\n",
                     tl->width, tl->height, static_cast<int>(tl->format),
                     tr->width, tr->height, render_w, render_h, eye_w, eye_h,
                     use_aadt ? 1 : 0, aadt_large ? 1 : 0, aadt_mode,
                     use_nvenc ? 1 : 0, cur_enc_codec, cur_enc_bitrate_kbps, use_blit ? 1 : 0,
-                    direct_eye_copy ? 1 : 0, use_fused ? 1 : 0,
+                    direct_eye_copy ? 1 : 0, use_fused ? 1 : 0, use_fused ? resolved_cnt : 0u,
                     cur_meta_l.gaze[0], cur_meta_l.gaze[1], cur_meta_r.gaze[0], cur_meta_r.gaze[1]);
                 log->Log(msg);
             }
@@ -2797,8 +2811,9 @@ private:
                 unique_imgs[barrier_count++] = img;
             }
         };
-        if (use_aadt) {
-            for (uint32_t li = 0; li < aadt_layer_cnt; ++li) {
+        if (use_aadt || use_fused) {
+            const uint32_t layers = use_fused ? resolved_cnt : aadt_layer_cnt;
+            for (uint32_t li = 0; li < layers; ++li) {
                 push_unique_img(resolved_layers[li].tl.image);
                 push_unique_img(resolved_layers[li].tr.image);
             }
@@ -2844,17 +2859,21 @@ private:
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &acquire, 0, nullptr);
             }
             VkDescriptorBufferInfo storage{nvenc_export_buf_, 0, VK_WHOLE_SIZE};
-            VkDescriptorImageInfo images[2]{};
+            VkDescriptorImageInfo images[2][kFusedNv12Layers]{};
             VkWriteDescriptorSet writes[4]{};
             for (uint32_t eye = 0; eye < 2; ++eye) {
-                images[eye] = {aadt_sampler_, fused_views[eye], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                for(uint32_t li=0;li<kFusedNv12Layers;++li) {
+                    // Bind valid descriptors in all array entries without partially-bound features.
+                    images[eye][li]={aadt_sampler_,fused_views[eye][li<resolved_cnt?li:0],
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                }
                 auto& image = writes[eye*2];
                 image.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 image.dstSet = fused_sets_[eye];
                 image.dstBinding = 0;
-                image.descriptorCount = 1;
+                image.descriptorCount = kFusedNv12Layers;
                 image.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                image.pImageInfo = &images[eye];
+                image.pImageInfo = images[eye];
                 auto& buffer = writes[eye*2+1];
                 buffer.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 buffer.dstSet = fused_sets_[eye];
@@ -2866,21 +2885,25 @@ private:
             pfn_update_desc_(device_, 4, writes, 0, nullptr);
             pfn_cmd_bind_pipe_(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, fused_pipe_);
             for (uint32_t eye = 0; eye < 2; ++eye) {
-                const auto& bounds = eye ? active->right_bounds : active->left_bounds;
-                const auto format = eye ? tr->format : tl->format;
                 const float* gaze = eye ? used_gaze_r : used_gaze_l;
                 StreamNv12Push pc{};
-                bool u = std::fabs(bounds.uMax-bounds.uMin)>1e-4f;
-                bool v = std::fabs(bounds.vMax-bounds.vMin)>1e-4f;
-                pc.aadt.bounds[0] = u ? bounds.uMin : 0.0f;
-                pc.aadt.bounds[1] = u ? bounds.uMax : 1.0f;
-                pc.aadt.bounds[2] = v ? bounds.vMin : 0.0f;
-                pc.aadt.bounds[3] = v ? bounds.vMax : 1.0f;
-                pc.aadt.gaze[0] = gaze[0]; pc.aadt.gaze[1] = gaze[1];
-                pc.aadt.large_size = aadt_large ? 1 : 0;
-                pc.aadt.decode_srgb = (format == VK_FORMAT_R8G8B8A8_UNORM ||
-                    format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_A8B8G8R8_UNORM_PACK32) ? 1 : 0;
-                pc.aadt.aadt_mode = static_cast<int32_t>(aadt_mode);
+                for(uint32_t li=0;li<resolved_cnt;++li) {
+                    const auto& layer=resolved_layers[li];
+                    const auto& bounds=eye?layer.right_bounds:layer.left_bounds;
+                    const auto format=eye?layer.tr.format:layer.tl.format;
+                    bool u=std::fabs(bounds.uMax-bounds.uMin)>1e-4f;
+                    bool v=std::fabs(bounds.vMax-bounds.vMin)>1e-4f;
+                    pc.bounds[li][0]=u?bounds.uMin:0.0f;
+                    pc.bounds[li][1]=u?bounds.uMax:1.0f;
+                    pc.bounds[li][2]=v?bounds.vMin:0.0f;
+                    pc.bounds[li][3]=v?bounds.vMax:1.0f;
+                    pc.decode_srgb[li]=(format==VK_FORMAT_R8G8B8A8_UNORM ||
+                        format==VK_FORMAT_B8G8R8A8_UNORM || format==VK_FORMAT_A8B8G8R8_UNORM_PACK32)?1:0;
+                }
+                pc.gaze[0]=gaze[0]; pc.gaze[1]=gaze[1];
+                pc.large_size=aadt_large?1:0;
+                pc.aadt_mode=static_cast<int32_t>(aadt_mode);
+                pc.layer_count=resolved_cnt;
                 pc.width = eye_w; pc.height = eye_h; pc.pitch = fused_pitch;
                 pc.base_words = eye * fused_layout.eye_words;
                 pfn_cmd_bind_desc_(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, fused_layout_,
@@ -3700,12 +3723,12 @@ private:
             return false;
         auto fail = [&] { DestroyFusedNv12Locked(); fused_failed_ = true; return false; };
         VkDescriptorSetLayoutBinding bindings[2]{};
-        bindings[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        bindings[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kFusedNv12Layers, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         bindings[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         dsl.bindingCount = 2; dsl.pBindings = bindings;
         if (pfn_create_dsl_(device_, &dsl, nullptr, &fused_dsl_) != VK_SUCCESS) return fail();
-        VkDescriptorPoolSize sizes[2]{{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,2},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2}};
+        VkDescriptorPoolSize sizes[2]{{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,2*kFusedNv12Layers},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2}};
         VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         pool.maxSets=2; pool.poolSizeCount=2; pool.pPoolSizes=sizes;
         if (pfn_create_desc_pool_(device_, &pool, nullptr, &fused_pool_) != VK_SUCCESS) return fail();
