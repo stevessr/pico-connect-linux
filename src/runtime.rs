@@ -216,11 +216,18 @@ pub struct ConnectedPeerInfo {
     pub hmd_name: String,
     /// The headset recognised from `hmd_name`.
     pub hmd_model: crate::headset::HeadsetModel,
+    pub protocol_version: String,
     pub hmd_os: String,
     pub peer_addr: String,
     pub is_usb: bool,
     pub desktop_streaming: bool,
     pub vr_streaming: bool,
+}
+
+impl ConnectedPeerInfo {
+    pub fn supports_pch(&self) -> bool {
+        crate::session::ProtocolProfile::from_version(&self.protocol_version).modern()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -348,14 +355,18 @@ impl RuntimeHandle {
     /// Use `cfg` for the next headset sessions (the running one gets a command).
     pub fn set_live_config(&self, cfg: &ServerConfig) {
         if let Ok(mut guard) = self.live_cfg.write() {
+            let running_version = guard.app_version_name.clone();
             *guard = cfg.clone();
+            guard.app_version_name = running_version;
+            guard.restrict_protocol_features(None);
         }
     }
 
     pub fn update_vr_config(&self, cfg: &ServerConfig) {
-        if let Ok(mut guard) = self.live_cfg.write() {
-            *guard = cfg.clone();
-        }
+        self.set_live_config(cfg);
+        let mut cfg = self.live_cfg.read().map(|g| g.clone()).unwrap_or_else(|_| cfg.clone());
+        let peer_name = self.status.read().ok().and_then(|s| s.connected_peer.as_ref().map(|p| p.hmd_name.clone()));
+        cfg.restrict_protocol_features(peer_name.as_deref());
         let vr_active = self
             .status
             .read()
@@ -463,13 +474,7 @@ pub async fn start_server_runtime(
 ) -> anyhow::Result<RuntimeHandle> {
     let mut cfg = cfg;
     // Keep saved GUI preferences intact; enforce the selected legacy profile on the runtime copy.
-    if !cfg.protocol_profile(None).modern() {
-        cfg.pch_enabled = false;
-        cfg.pch_edge_capture = false;
-        cfg.dpvr_mode = false;
-        cfg.bit_depth_10 = false;
-        cfg.stream_live_gaze = false;
-    }
+    cfg.restrict_protocol_features(None);
     // Undo audio default-device switching left behind by a server that exited while streaming.
     crate::media::audio::recover_audio_routing().await;
     crate::desktop::display::set_primary_display(cfg.primary_display.clone());

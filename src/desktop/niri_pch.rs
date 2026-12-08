@@ -795,7 +795,7 @@ async fn run_wayland_niri_pch(
                     };
                     let (hmd_connected, portal_dialog_active) = status
                         .read()
-                        .map(|s| (s.connected_peer.is_some(), s.portal_dialog_active))
+                        .map(|s| (s.connected_peer.as_ref().is_some_and(|p| p.supports_pch()), s.portal_dialog_active))
                         .unwrap_or((false, false));
                     let in_cooldown =
                         last_release_at.is_some_and(|t| t.elapsed() < REENTRY_COOLDOWN);

@@ -427,6 +427,17 @@ impl ServerConfig {
         ProtocolProfile::from_version(self.reported_app_version(peer_name))
     }
 
+    /// Apply wire-compatible settings to a runtime copy, not the user's saved preferences.
+    pub fn restrict_protocol_features(&mut self, peer_name: Option<&str>) {
+        if !self.protocol_profile(peer_name).modern() {
+            self.pch_enabled = false;
+            self.pch_edge_capture = false;
+            self.dpvr_mode = false;
+            self.bit_depth_10 = false;
+            self.stream_live_gaze = false;
+        }
+    }
+
     pub fn supports_eye_tracking(&self, peer_name: Option<&str>) -> bool {
         device_supports_eye_tracking(peer_name)
     }
@@ -672,8 +683,12 @@ impl ServerConfig {
     /// connecting. So announce `dpMode = 0` while connecting and only announce the real DP mode
     /// (via `UpdateDeviceStateEvent`) when a DP-VR session actually starts.
     pub fn connection_config_json(&self, announce_dp: bool) -> String {
+        self.connection_config_json_for(announce_dp, None)
+    }
+
+    pub fn connection_config_json_for(&self, announce_dp: bool, peer_name: Option<&str>) -> String {
         let mut v: serde_json::Value =
-            serde_json::from_str(&self.default_config_json()).unwrap_or_default();
+            serde_json::from_str(&self.default_config_json_for(peer_name)).unwrap_or_default();
         if !announce_dp && let Some(game) = v.get_mut("game").and_then(|g| g.as_object_mut()) {
             game.insert("dpMode".to_string(), serde_json::json!(0));
         }
@@ -684,14 +699,19 @@ impl ServerConfig {
     /// `connect`, `audio`), verified directly from `InitializePICOConnectInfoEvent` in official
     /// `PICOConnect-v20.6.7.8` Electron `app.asar` (`lp(e)` / `up(e)` / `pp(e)`).
     pub fn default_config_json(&self) -> String {
+        self.default_config_json_for(None)
+    }
+
+    pub fn default_config_json_for(&self, peer_name: Option<&str>) -> String {
+        let modern = self.protocol_profile(peer_name).modern();
         let desk_sharpen = (self.desktop_sharpen_rate.min(95) as f64) / 100.0;
 
         serde_json::json!({
-            "game": self.default_game_config_value(),
+            "game": self.default_game_config_value_for(peer_name),
             "desktop": {
                 "sharpenRate": desk_sharpen,
                 "mipmapBias": -0.25,
-                "clipboard": true,
+                "clipboard": modern,
                 "privacyMode": false
             },
             "connect": {
@@ -699,7 +719,7 @@ impl ServerConfig {
                 "verification": false,
                 "token": "",
                 "confirmWirelessConnect": false,
-                "autoKmReverseControl": self.pch_enabled
+                "autoKmReverseControl": modern && self.pch_enabled
             },
             "audio": self.default_audio_config_value(),
             "virtualDisplays": []
@@ -1115,6 +1135,7 @@ impl PeerSession {
             let hmd_model = crate::headset::HeadsetModel::from_device_name(&hmd_name);
             guard.connected_peer = Some(ConnectedPeerInfo {
                 session_id: self.session_id,
+                protocol_version: self.cfg.reported_app_version(Some(&hmd_name)).to_owned(),
                 hmd_name,
                 hmd_model,
                 hmd_os,
@@ -1158,9 +1179,12 @@ impl PeerSession {
     }
 
     /// Tell the VR hub the headset model (controller pose offsets follow it).
-    fn sync_controller_model(&self) {
+    fn sync_controller_model(&mut self) {
         if let Some(d) = &self.hmd_device_info {
             self.vr_hub.set_hmd_device_name(&d.device_name);
+            let was_dp = self.cfg.dpvr_mode;
+            self.cfg.restrict_protocol_features(Some(&d.device_name));
+            if was_dp && !self.cfg.dpvr_mode && self.active_vr.is_none() { self.apply_cfg_to_vr_driver(); }
         }
     }
 
@@ -1639,7 +1663,7 @@ impl PeerSession {
             external_device_info: Some(self.cfg.local_device_info()),
             connection_type: self.connection_type() as i32,
             state_type: PicoConnectStateType::KPicoConnectStateConnected as i32,
-            config_json_string: self.cfg.connection_config_json(announce),
+            config_json_string: self.cfg.connection_config_json_for(announce, self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())),
         };
         match self
             .send_switch_notify(event_types::UPDATE_DEVICE_STATE, &ev)
@@ -1958,7 +1982,20 @@ impl PeerSession {
                 )
                 .await?;
             }
-            TrackingControlCmd::PushConfigJson(contents) => {
+            TrackingControlCmd::PushConfigJson(mut contents) => {
+                if self.is_legacy_10_6_6() && let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&contents) {
+                    if let Some(game) = json.get_mut("game").and_then(|v| v.as_object_mut()) {
+                        game.insert("dpMode".into(), serde_json::json!(0));
+                        game.insert("bitDepth".into(), serde_json::json!(8));
+                    }
+                    if let Some(connect) = json.get_mut("connect").and_then(|v| v.as_object_mut()) {
+                        connect.insert("autoKmReverseControl".into(), serde_json::json!(false));
+                    }
+                    if let Some(desktop) = json.get_mut("desktop").and_then(|v| v.as_object_mut()) {
+                        desktop.insert("clipboard".into(), serde_json::json!(false));
+                    }
+                    contents = json.to_string();
+                }
                 let ev = ChangeConfigEvent { contents };
                 self.send_switch_notify(event_types::CHANGE_CONFIG, &ev)
                     .await?;
@@ -2196,7 +2233,7 @@ impl PeerSession {
                 vr_height,
                 vr_fps,
             } => {
-                self.cfg.dpvr_mode = dpvr_mode;
+                self.cfg.dpvr_mode = dpvr_mode && !self.is_legacy_10_6_6();
                 self.cfg.dpvr_clarity_mode = dpvr_clarity_mode.clamp(1, 3);
                 self.cfg.dpvr_rotation = dpvr_rotation.min(3);
                 self.cfg.dpvr_color_mode = dpvr_color_mode;
@@ -2221,7 +2258,7 @@ impl PeerSession {
                         external_device_info: Some(self.cfg.local_device_info()),
                         connection_type: self.connection_type() as i32,
                         state_type: PicoConnectStateType::KPicoConnectStateConnected as i32,
-                        config_json_string: self.cfg.connection_config_json(self.dp_announced),
+                        config_json_string: self.cfg.connection_config_json_for(self.dp_announced, self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())),
                     };
                     if let Err(e) = self
                         .send_switch_notify(event_types::UPDATE_DEVICE_STATE, &ev)
@@ -3030,7 +3067,7 @@ impl PeerSession {
                     connection_type: self.connection_type() as i32,
                     state_type: PicoConnectStateType::KPicoConnectStateIdle as i32,
                     app_info: Some(self.cfg.app_info(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()))),
-                    config_json_string: self.cfg.connection_config_json(self.dp_announced),
+                    config_json_string: self.cfg.connection_config_json_for(self.dp_announced, self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())),
                 };
                 self.reply_event(
                     reply_req_id,
@@ -3074,7 +3111,7 @@ impl PeerSession {
                     external_device_info: Some(self.cfg.local_device_info()),
                     connection_type: self.connection_type() as i32,
                     state_type: PicoConnectStateType::KPicoConnectStateConnected as i32,
-                    config_json_str: self.cfg.connection_config_json(self.dp_announced),
+                    config_json_str: self.cfg.connection_config_json_for(self.dp_announced, self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())),
                 };
                 self.reply_event(
                     reply_req_id,
@@ -3411,7 +3448,7 @@ impl PeerSession {
                         session_param: Some(session_param),
                         config_json: self
                             .cfg
-                            .connection_config_json(self.dp_announced)
+                            .connection_config_json_for(self.dp_announced, self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()))
                             .into_bytes(),
                         audio_config: Vec::new(),
                     };
@@ -3817,7 +3854,7 @@ impl PeerSession {
                         session_param: Some(session_param),
                         config_json: self
                             .cfg
-                            .connection_config_json(self.dp_announced)
+                            .connection_config_json_for(self.dp_announced, self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()))
                             .into_bytes(),
                         audio_config: Vec::new(),
                     };
@@ -4647,7 +4684,7 @@ impl PeerSession {
             session_param: Some(session_param),
             config_json: self
                 .cfg
-                .connection_config_json(self.dp_announced)
+                .connection_config_json_for(self.dp_announced, self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()))
                 .into_bytes(),
             audio_config: Vec::new(),
         };

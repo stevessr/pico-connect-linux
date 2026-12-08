@@ -67,7 +67,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         item(k, s.t("桌面码率", "Desktop bitrate"), slider(k, "p4u-desktop-br", (c.desktop_bitrate_kbps / 1000) as f32, 5.0..=100.0, 1.0, format!("{} Mbps", c.desktop_bitrate_kbps / 1000), |s, v, _| s.cfg.desktop_bitrate_kbps = v as u32 * 1000)),
         item(k, s.t("自动同步头显刷新率（ADB）", "Sync headset refresh via ADB"), switch(k, c.auto_headset_refresh, |s| s.cfg.auto_headset_refresh = !s.cfg.auto_headset_refresh)),
     ];
-    if s.modern_protocol() && !p4u { video_rows.drain(1..3); }
+    if s.modern_protocol() && !p4u { drop(video_rows.drain(1..3)); }
     let video = group(k, s.t("P4U 串流参数", "P4U streaming"), Some(restart()), video_rows);
     let mut primary_options = vec![("auto".to_owned(), s.t("自动（系统主屏）", "Auto (system primary)").to_owned())];
     for d in &s.displays_edit {
@@ -157,6 +157,7 @@ pub fn protocol_selector(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     group(k, s.t("协议版本", "Protocol version"), Some(tag(k, s.t("重启服务后生效", "Applies on restart"))), vec![
         item(k, s.t("版本选择", "Version"), select_owned(s, k, layer, "protocol-version", options, current, |s, id| s.select_protocol_version(id))),
         item(k, s.t("当前配置目标", "Configured target"), muted(k, version.to_owned())),
+        item(k, s.t("当前连接实际协议", "Active session protocol"), muted(k, s.st.connected_peer.as_ref().map_or("—", |p| p.protocol_version.as_str()).to_owned())),
         row_pad(muted(k, features)),
         row_pad(muted(k, if current == "10.6.7" { s.t("10.6.7 暂用 10.6.6 兼容基线，待独立二进制核验。", "10.6.7 uses the conservative 10.6.6 baseline pending binary verification.") } else if current == "auto" && s.peer_name().is_none() { s.t("未连接头显，暂按默认版本预览；连接后自动刷新。", "No headset connected; previewing the default, updated on connection.") } else { s.t("协议能力与实际硬件能力独立；版本切换不会清空其他配置。", "Protocol and hardware capabilities are separate; switching preserves other settings.") })),
     ])
