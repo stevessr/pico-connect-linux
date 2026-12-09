@@ -561,7 +561,11 @@ public:
         vr::VRTextureBounds_t right_bounds{0.0f, 0.0f, 1.0f, 1.0f};
     };
 
+    enum class PresentSubmission { None, CallerFence, BufferFence };
+
     struct PresentTimings {
+        // Set immediately after a successful submit, even if presentation later fails.
+        PresentSubmission submission = PresentSubmission::None;
         int64_t acq_us = 0;
         int64_t sub_us = 0;
         int64_t pres_us = 0;
@@ -572,6 +576,7 @@ public:
     void SetForeignQueueSupported(bool v) { kms_foreign_ = v; }
     bool IsKmsScanout() const { return active_.load(std::memory_order_acquire) && kms_mode_; }
     bool IsKmsAsync() const { return IsKmsScanout() && kms_async_; }
+    bool CanSubmitKmsAsync() const { return IsKmsAsync() && kms_modeset_done_; }
 
     // Lead-control samples from landed async flips: `margin_us` = vblank time - GPU render done
     // (negative / `missed` when the frame slipped to a later vblank).
@@ -867,6 +872,7 @@ public:
         const VkSemaphore* wait_sems = nullptr,
         const uint64_t* wait_vals = nullptr,
         uint32_t wait_cnt = 0) {
+        if (out_timings) *out_timings = {};
         if (kms_lost_.exchange(false, std::memory_order_acq_rel)) {
             DpLog("[pico_dp] KMS: lease lost (page flips keep failing); releasing it and leasing again\n");
             Shutdown();
@@ -903,7 +909,7 @@ public:
         const auto t_p0 = std::chrono::steady_clock::now();
         uint32_t img_idx = 0;
         VkResult acq = VK_SUCCESS;
-        const bool async = kms_mode_ && kms_async_ && kms_modeset_done_ && wait_cnt > 0 && wait_sems && wait_vals;
+        const bool async = CanSubmitKmsAsync() && wait_cnt > 0 && wait_sems && wait_vals;
         VkCommandBuffer cmd_buf = cmd_buf_in;
         VkFence fence = fence_in;
         if (async) {
@@ -1276,6 +1282,7 @@ public:
                 Shutdown();
                 return false;
             }
+            if (out_timings) out_timings->submission = PresentSubmission::BufferFence;
             const auto t_p2 = std::chrono::steady_clock::now();
             int sync_fd = -1;
             VkSemaphoreGetFdInfoKHR gfi{};
@@ -1317,6 +1324,7 @@ public:
                 Shutdown();
                 return false;
             }
+            if (out_timings) out_timings->submission = PresentSubmission::CallerFence;
             const auto t_p2 = std::chrono::steady_clock::now();
             if (!PresentKms(fence, img_idx)) return false;
             const auto t_p3 = std::chrono::steady_clock::now();
@@ -1347,6 +1355,7 @@ public:
             Shutdown();
             return false;
         }
+        if (out_timings) out_timings->submission = PresentSubmission::CallerFence;
         const auto t_p2 = std::chrono::steady_clock::now();
 
         VkPresentInfoKHR pi{};

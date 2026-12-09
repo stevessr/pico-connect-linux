@@ -279,6 +279,15 @@ void main() {
     uvec2 group_origin=gl_WorkGroupID.xy*uvec2(WG_X*4,WG_Y*2);
     uvec2 logical=gl_LocalInvocationID.xy;
     float xs[4],ys[2];
+    // Plain mode uses pixel centers directly. Bypass lane shuffles and the
+    // workgroup barrier when there is no warp or table to share.
+    if ((kWarpMode < 0 ? pc.aadt_mode : kWarpMode) == 2 && pc.use_lut == 0u) {
+        uvec2 first = group_origin + logical*uvec2(4,2);
+        for (uint k=0u; k<4u; ++k)
+            xs[k] = (float(min(first.x+k,pc.width-1u))+0.5)/float(pc.width);
+        for (uint k=0u; k<2u; ++k)
+            ys[k] = (float(min(first.y+k,pc.height-1u))+0.5)/float(pc.height);
+    } else
 #ifdef WARP_COORD
     // Do not assume local invocation indices equal subgroup lane indices.
     // Assign output ownership using the subgroup's logical lane instead.

@@ -186,8 +186,18 @@ struct Bench {
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};ci.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;ci.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;ci.stage.module=module;ci.stage.pName="main";ci.stage.pSpecializationInfo=lut?nullptr:&spec;ci.layout=layout;
         VkPipeline p{};VkResult rc=vkCreateComputePipelines(dev,VK_NULL_HANDLE,1,&ci,nullptr,&p);vkDestroyShaderModule(dev,module,nullptr);if(p)compute_pipelines.push_back({code,size,mode,lut,merge,p});check(rc,"compute pipeline");return p;
     }
-    double dispatch(VkPipeline p,VkPipeline lut,Push pc,uint32_t tilew,uint32_t tileh,uint32_t eye_words,Buffer axis,bool timing){
-        begin();if(timing){vkCmdResetQueryPool(cmd,queries,0,2);vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,queries,0);}
+    double dispatch(VkPipeline p,VkPipeline lut,Push pc,uint32_t tilew,uint32_t tileh,uint32_t eye_words,Buffer axis,bool timing,Buffer clear_out={}){
+        begin();
+        if(clear_out.buf){
+            // Do not let a missing write inherit the previous variant's readback.
+            vkCmdFillBuffer(cmd,clear_out.buf,0,clear_out.size,0xa5a5a5a5u);
+            VkBufferMemoryBarrier bar{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+            bar.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;bar.dstAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
+            bar.srcQueueFamilyIndex=bar.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+            bar.buffer=clear_out.buf;bar.size=clear_out.size;
+            vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,0,nullptr,1,&bar,0,nullptr);
+        }
+        if(timing){vkCmdResetQueryPool(cmd,queries,0,2);vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,queries,0);}
         for(unsigned eye=0;eye<2;++eye){
             pc.base_words=eye*eye_words;pc.gaze[0]=eye?0.52f:0.48f;
             vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&sets[eye],0,nullptr);
@@ -220,10 +230,12 @@ int main(int argc,char** argv){
     try{
         uint32_t w=argc>1?std::stoul(argv[1]):2648,h=argc>2?std::stoul(argv[2]):w;
         unsigned count=argc>3?std::stoul(argv[3]):32,mode=argc>4?std::stoul(argv[4]):0;
+        const char* verify_env=std::getenv("PICO_VR_BENCH_VERIFY_ONLY");
+        const bool verify_only=verify_env&&std::strcmp(verify_env,"1")==0;
         auto nv=pico_nv12::MakeStereoLayout(w,h);
         if(!nv||w>8192||h>8192||!count||count>1000||mode>2)throw std::runtime_error("usage: nv12_bench [even width] [even height] [1..1000 samples] [AADT mode 0..2]");
         Bench b;b.init();b.input(w,h);
-        auto out=b.buffer(nv.bytes,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        auto out=b.buffer(nv.bytes,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         auto host=b.buffer(nv.bytes,VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         auto axis=b.buffer(2*pico_nv12::kAxisBytes,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);b.descriptors(out,axis);
         Push pc{};for(auto& bounds:pc.bounds){bounds[1]=1;bounds[3]=1;}pc.gaze[1]=0.5f;pc.width=w;pc.height=h;pc.pitch=nv.pitch;pc.layers=1;pc.mode=int(mode);pc.large=1;
@@ -250,15 +262,30 @@ int main(int argc,char** argv){
         }
         auto lut=b.pipeline(kStreamAadtNv12LutSpv,kStreamAadtNv12LutSpvSize,int(mode),true);
         std::vector<uint8_t> reference;bool pass=true;
-        std::printf("%ux%u stereo mode=%u samples=%u\nvariant,median_us,p95_us,max_byte_delta,bytes_over_1,y_rmse,uv_rmse\n",w,h,mode,count);
+        std::printf("%ux%u stereo mode=%u ",w,h,mode);
+        if(verify_only)std::puts("verification only");
+        else std::printf("samples=%u\n",count);
+        std::puts("variant,median_us,p95_us,max_byte_delta,bytes_over_1,y_rmse,uv_rmse");
         for(const auto& v:variants){
             if((v.half&&!b.half)||(v.warp&&!b.warp))continue;
             auto p=b.pipeline(v.code,v.bytes,int(mode),false,v.merge);pc.lut=v.lut;
             pc.axis=v.axis;pc.quality=v.quality;
-            auto run=[&](bool timing,bool build_lut){return b.dispatch(p,build_lut?lut:VK_NULL_HANDLE,pc,v.wide?64:32,v.wide?8:16,nv.eye_words,axis,timing);};
-            for(int i=0;i<4;++i)run(false,v.lut&&(!v.cached||i==0));
-            std::vector<double> times;for(unsigned i=0;i<count;++i){double t=run(true,v.lut&&!v.cached);if(t<0)throw std::runtime_error("invalid GPU timestamp");times.push_back(t);}
-            std::sort(times.begin(),times.end());
+            auto run=[&](bool timing,bool build_lut,Buffer clear_out={}){
+                return b.dispatch(p,build_lut?lut:VK_NULL_HANDLE,pc,v.wide?64:32,v.wide?8:16,nv.eye_words,axis,timing,clear_out);
+            };
+            std::vector<double> times;
+            if(verify_only) {
+                if(v.cached)run(false,true); // Populate the LUT before verifying reuse.
+                run(false,v.lut&&!v.cached,out);
+            } else {
+                for(int i=0;i<4;++i)run(false,v.lut&&(!v.cached||i==0));
+                for(unsigned i=0;i<count;++i){
+                    double t=run(true,v.lut&&!v.cached);
+                    if(t<0)throw std::runtime_error("invalid GPU timestamp");
+                    times.push_back(t);
+                }
+                std::sort(times.begin(),times.end());
+            }
             auto bytes=b.read(out,host);
             if(reference.empty())reference=bytes;
             unsigned maxdiff=0;uint64_t over=0,y_squared=0,uv_squared=0;
@@ -270,10 +297,14 @@ int main(int argc,char** argv){
                 if(row<h){y_squared+=uint64_t(diff)*diff;min_y=std::min(min_y,unsigned(bytes[off]));max_y=std::max(max_y,unsigned(bytes[off]));}
                 else uv_squared+=uint64_t(diff)*diff;
             }
-            const double median=(times[(count-1)/2]+times[count/2])*0.5;
+            if(verify_only)std::printf("%s,,,",v.name);
+            else {
+                const double median=(times[(count-1)/2]+times[count/2])*0.5;
+                std::printf("%s,%.3f,%.3f,",v.name,median,times[(count*95+99)/100-1]);
+            }
             const double y_rmse=std::sqrt(double(y_squared)/(2.0*w*h));
             const double uv_rmse=std::sqrt(double(uv_squared)/(double(w)*h));
-            std::printf("%s,%.3f,%.3f,%u,%llu,%.6f,%.6f\n",v.name,median,times[(count*95+99)/100-1],maxdiff,static_cast<unsigned long long>(over),y_rmse,uv_rmse);
+            std::printf("%u,%llu,%.6f,%.6f\n",maxdiff,static_cast<unsigned long long>(over),y_rmse,uv_rmse);
             // Guard against a trivially constant/unwritten reference. Approximate
             // filters and hardware rounding-sensitive tap merging are reported
             // separately rather than misrepresented as exact equivalence.

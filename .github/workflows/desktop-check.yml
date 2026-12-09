@@ -79,15 +79,18 @@ jobs:
           mkdir -p "$OPENVR_INCLUDE"
           curl --retry 5 --retry-all-errors -fsSL "https://raw.githubusercontent.com/ValveSoftware/openvr/${OPENVR_VERSION}/headers/openvr_driver.h" -o "$OPENVR_INCLUDE/openvr_driver.h"
           bash steamvr-driver/build.sh
-      - name: Execute fused NV12 shaders on software Vulkan
+      - name: Verify fused NV12 output on software Vulkan
+        env:
+          PICO_VR_BENCH_VERIFY_ONLY: '1'
         run: |
           set -euo pipefail
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           export VK_ICD_FILENAMES="$VK_DRIVER_FILES"
           test -n "$VK_DRIVER_FILES"
-          PICO_VR_BENCH_EXTENDED=1 bash steamvr-driver/bench-nv12.sh 66 34 4 0
-          steamvr-driver/build/nv12_gpu_bench 66 34 4 1
-          steamvr-driver/build/nv12_gpu_bench 66 34 4 2
+          PICO_VR_BENCH_EXTENDED=1 bash steamvr-driver/bench-nv12.sh 66 34 1 0
+          for mode in 1 2; do
+            steamvr-driver/build/nv12_gpu_bench 66 34 1 "$mode"
+          done
       - name: Validate current OpenVR SDK compatibility
         env:
           VULKAN_INCLUDE: /usr/include
@@ -96,4 +99,6 @@ jobs:
           export OPENVR_INCLUDE="$RUNNER_TEMP/openvr-current"
           mkdir -p "$OPENVR_INCLUDE"
           curl --retry 5 --retry-all-errors -fsSL "https://raw.githubusercontent.com/ValveSoftware/openvr/master/headers/openvr_driver.h" -o "$OPENVR_INCLUDE/openvr_driver.h"
-          bash steamvr-driver/build.sh
+          # Reuse shaders from the full pinned-SDK build; only the OpenVR API differs.
+          g++ -std=c++20 -fsyntax-only -Isteamvr-driver/build \
+            -I"$OPENVR_INCLUDE" -I"$VULKAN_INCLUDE" steamvr-driver/driver_pico_linux.cpp

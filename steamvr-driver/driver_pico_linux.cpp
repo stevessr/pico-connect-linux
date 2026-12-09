@@ -37,6 +37,7 @@
 #include "external_timeline_slot.h"
 #include "frame_read_tracker.h"
 #include "capture_completion.h"
+#include "writer_fence_wait.h"
 #include "vr_perf_options.h"
 #include "vr_perf_cache.h"
 #include "stereo_nv12_layout.h"
@@ -57,12 +58,9 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
-#include <linux/dma-buf.h>
 #include <mutex>
-#include <poll.h>
 #include <string>
 #include <span>
-#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -635,24 +633,6 @@ vr::DriverPose_t MakePose(bool active, const float pos[3], const float rot[4],
     return pose;
 }
 
-// Export the sync_file fd a reader must wait on (the writer's fences) from a dma-buf fd.
-// Returns -1 when the fd is not a dma-buf (e.g. NVIDIA OPAQUE_FD) or kernel lacks the ioctl.
-inline int ExportReadSyncFile(int dmabuf_fd) {
-#if defined(DMA_BUF_IOCTL_EXPORT_SYNC_FILE)
-    if (dmabuf_fd < 0) return -1;
-    struct dma_buf_export_sync_file export_info {};
-    export_info.flags = DMA_BUF_SYNC_READ;
-    export_info.fd = -1;
-    if (::ioctl(dmabuf_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &export_info) != 0) {
-        return -1;
-    }
-    return export_info.fd;
-#else
-    (void)dmabuf_fd;
-    return -1;
-#endif
-}
-
 inline void CloseWaitFds(int fds[2]) {
     for (int e = 0; e < 2; ++e) {
         if (fds[e] >= 0) {
@@ -876,6 +856,7 @@ public:
         VkImage image = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
         int sync_fd = -1; // dup of shared image fd for DMA_BUF_IOCTL_EXPORT_SYNC_FILE
+        bool sync_file_unavailable = false;
         uint32_t width = 0;
         uint32_t height = 0;
         VkFormat format = VK_FORMAT_R8G8B8A8_SRGB;
@@ -1163,7 +1144,7 @@ public:
 
     void SubmitLayer(const vr::IVRDriverDirectModeComponent::SubmitLayerPerEye_t (&perEye)[2]) {
         std::lock_guard<std::mutex> plk(present_mu_);
-        if (submitted_layers_.size() >= 8) return;
+        if (submitted_layer_count_ == submitted_layers_.size()) return;
         if (perEye[0].hTexture == 0 && perEye[1].hTexture == 0) return;
         SubmittedLayer layer{};
         layer.left = perEye[0].hTexture;
@@ -1214,6 +1195,8 @@ public:
                         for (int i = 0; i < 4; ++i) matched_rot[i] = e.rot[i];
                         for (int i = 0; i < 3; ++i) matched_pos[i] = e.pos[i];
                         matched_history = true;
+                        // Squared distance cannot get smaller; keep the newest exact match.
+                        if (dist == 0.0f) break;
                     }
                 }
             }
@@ -1261,7 +1244,7 @@ public:
                 log->Log(msg);
             }
         }
-        submitted_layers_.push_back(layer);
+        submitted_layers_[submitted_layer_count_++] = layer;
     }
 
     void Present() {
@@ -1287,19 +1270,20 @@ public:
         {
             // Lock ONLY `present_mu_` (< 20 us): NEVER contend with `enc_mu_` held by EncodeWorker!
             std::lock_guard<std::mutex> plk(present_mu_);
-            auto layers = std::move(submitted_layers_);
-            submitted_layers_.clear();
-
-            if (!ready_ || layers.empty()) return;
-            dp_layers_cnt = static_cast<uint32_t>(layers.size());
+            // Consume the batch even on an early return. The fixed backing store stays
+            // valid until present_mu_ is released, so no allocation or copy is needed.
+            dp_layers_cnt = submitted_layer_count_;
+            submitted_layer_count_ = 0;
+            if (!ready_ || dp_layers_cnt == 0) return;
 
             // Collect all layers that have valid imported textures for both eyes
             const SubmittedLayer* active = nullptr;
-            const ImportedTex* tl = nullptr;
-            const ImportedTex* tr = nullptr;
+            ImportedTex* tl = nullptr;
+            ImportedTex* tr = nullptr;
             bool any_compositor_owned=false;
             uint32_t missing_layers=0;
-            for (const auto& layer : layers) {
+            for (uint32_t i = 0; i < dp_layers_cnt; ++i) {
+                const auto& layer = submitted_layers_[i];
                 auto it_l = textures_.find(layer.left);
                 auto it_r = textures_.find(layer.right);
                 if (it_l != textures_.end() && it_r != textures_.end()) {
@@ -1369,7 +1353,6 @@ public:
                 // return in < 5 us so vrcompositor never hits WaitForAcquire timeouts or crashes on exit!
                 return;
             } else {
-                job.frame = ++present_frame_;
                 job.layer_count = dp_valid_layers;
                 for (uint32_t li = 0; li < dp_valid_layers; ++li) {
                     job.layers[li].left_handle = dp_layers[li].left;
@@ -1395,40 +1378,30 @@ public:
 
                 // Read SteamVR's per-texture Vulkan timeline semaphore target values NOW (at Present)
                 // while the write submitted for this frame is the latest value in shm!
-                if (has_timeline_sem_) {
-                    for (uint32_t li = 0; li < dp_valid_layers; ++li) {
-                        const uint64_t handles[2] = {dp_layers[li].left, dp_layers[li].right};
-                        for (int e = 0; e < 2; ++e) {
-                            uint64_t sem_h = steamvr_sync_.SemaphoreOf(handles[e]);
-                            uint64_t val = 0;
-                            if (sem_h != 0 && steamvr_sync_.Value(sem_h, &val)) {
-                                // Deduplicate if eyes/layers share the same semaphore
-                                bool merged = false;
-                                for (uint32_t k = 0; k < job.tl_wait_count; ++k) {
-                                    if (job.tl_sems[k] == sem_h) {
-                                        job.tl_vals[k] = std::max(job.tl_vals[k], val);
-                                        merged = true;
-                                        break;
-                                    }
-                                }
-                                if (!merged && job.tl_wait_count < EncodeJob::kMaxTlSems) {
-                                    job.tl_sems[job.tl_wait_count] = sem_h;
-                                    job.tl_vals[job.tl_wait_count] = val;
-                                    ++job.tl_wait_count;
-                                }
-                            }
-                        }
-                    }
+                for (uint32_t li = 0; li < dp_valid_layers; ++li) {
+                    CollectWriterTimelinePair(dp_layers[li], job.writer_timelines);
                 }
 
-                // Only attempt dma-buf sync_file export if SteamVR timeline semaphores are absent
-                // AND the kernel driver supports it (prevents NVRM unknown ioctl 0x2 dmesg spam!).
-                if (job.tl_wait_count == 0 && dma_buf_sync_supported_) {
-                    job.wait_fds[0] = ExportReadSyncFile(tl->sync_fd);
-                    job.wait_fds[1] = ExportReadSyncFile(tr->sync_fd);
-                    if (job.wait_fds[0] < 0 || job.wait_fds[1] < 0) {
+                // Keep each confirmed fence even when the other texture uses
+                // the compatibility guard. An export error must not disarm waits.
+                if (job.writer_timelines.count == 0) {
+                    const auto left = pico_capture::ExportReadSyncFile(tl->sync_fd, tl->sync_file_unavailable);
+                    const auto right = pico_capture::ExportReadSyncFile(tr->sync_fd, tr->sync_file_unavailable);
+                    job.wait_fds[0] = left.fd;
+                    job.wait_fds[1] = right.fd;
+                    if (left.error || right.error) {
                         CloseWaitFds(job.wait_fds);
-                        dma_buf_sync_supported_ = false;
+                        if (sync_export_fail_log_count_ < 8) {
+                            ++sync_export_fail_log_count_;
+                            if (auto* log = vr::VRDriverLog()) {
+                                char msg[160];
+                                std::snprintf(msg, sizeof(msg),
+                                    "[pico_linux] Present: dropped frame after sync_file export failure (errno L=%d R=%d)\n",
+                                    left.error, right.error);
+                                log->Log(msg);
+                            }
+                        }
+                        return;
                     }
                 }
                 if (!logged_sync_fd_mode_) {
@@ -1437,21 +1410,19 @@ public:
                         char msg[224];
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Present sync mode: timeline_sem=%u (vk_tl=%d) dma_buf_sync_file=%d guard_sleep_ms=%d\n",
-                            job.tl_wait_count, has_timeline_sem_ ? 1 : 0,
-                            (job.wait_fds[0] >= 0 && job.wait_fds[1] >= 0) ? 1 : 0, kGuardSleepMs);
+                            "[pico_linux] Present sync mode: timeline_sem=%u timeline_missing=%u (vk_tl=%d) dma_buf_sync_file=%d/2 guard_sleep_ms=%d\n",
+                            job.writer_timelines.count, job.writer_timelines.missing, has_timeline_sem_ ? 1 : 0,
+                            int(job.wait_fds[0] >= 0) + int(job.wait_fds[1] >= 0), kGuardSleepMs);
                         log->Log(msg);
                     }
                 }
+                job.frame = ++present_frame_;
                 enqueue_job = true;
             }
         }
 
         if (run_dp) {
-            constexpr uint32_t kMaxTlSems = pico_dp::LinuxDpDirectOutput::kMaxDpLayers * 2u;
-            uint64_t dp_tl_sems[kMaxTlSems]{};
-            uint64_t dp_tl_vals[kMaxTlSems]{};
-            uint32_t dp_tl_cnt = 0;
+            WriterTimelineBatch dp_timelines{};
             std::lock_guard<std::mutex> elk(enc_mu_);
             DrainAsyncNvencLocked();
             pico_dp::LinuxDpDirectOutput::DpEyeLayerInput dp_inputs[pico_dp::LinuxDpDirectOutput::kMaxDpLayers]{};
@@ -1473,66 +1444,33 @@ public:
                     dst.right_fmt = it_r->second.format;
                     dst.right_bounds = dp_layers[li].right_bounds;
                     primary_comp_owned |= it_l->second.compositor_owned || it_r->second.compositor_owned;
-                    if (has_timeline_sem_) {
-                        const uint64_t handles[2] = {dp_layers[li].left, dp_layers[li].right};
-                        for (int e = 0; e < 2; ++e) {
-                            uint64_t sem_h = steamvr_sync_.SemaphoreOf(handles[e]);
-                            uint64_t val = 0;
-                            if (sem_h != 0 && steamvr_sync_.Value(sem_h, &val)) {
-                                bool merged = false;
-                                for (uint32_t k = 0; k < dp_tl_cnt; ++k) {
-                                    if (dp_tl_sems[k] == sem_h) {
-                                        dp_tl_vals[k] = std::max(dp_tl_vals[k], val);
-                                        merged = true;
-                                        break;
-                                    }
-                                }
-                                if (!merged && dp_tl_cnt < kMaxTlSems) {
-                                    dp_tl_sems[dp_tl_cnt] = sem_h;
-                                    dp_tl_vals[dp_tl_cnt] = val;
-                                    ++dp_tl_cnt;
-                                }
-                            }
-                        }
-                    }
+                    CollectWriterTimelinePair(dp_layers[li], dp_timelines);
                 }
             }
             if (dp_input_cnt == 0) return;
             if(!RetireCaptureFenceLocked(UINT64_MAX))return;
-            // Wait on SteamVR's per-texture timeline semaphore before sampling in dp_pack.frag
-            // (with guard-sleep fallback if timeline sync is unavailable on this GPU/SteamVR).
+            // DP async handoff requires a completed modeset and a usable writer
+            // target for every sampled texture. Otherwise confirm what we can on the CPU.
             const auto t_dp0 = std::chrono::steady_clock::now();
-            const bool dp_active = dp_out_.EnsureActive();
-            // KMS async present: hand SteamVR's timelines to the GPU instead of waiting on the CPU.
-            VkSemaphore dp_wait_sems[kMaxTlSems]{};
-            uint32_t dp_wait_cnt = 0;
-            bool dp_async = dp_active && dp_out_.IsKmsAsync() && dp_tl_cnt > 0;
-            if (dp_async) {
-                for (uint32_t k = 0; k < dp_tl_cnt; ++k) {
-                    VkSemaphore sem = ImportTimelineLocked(dp_tl_sems[k]);
-                    if (sem == VK_NULL_HANDLE) {
-                        dp_async = false;
-                        break;
+            if (dp_out_.EnsureActive()) {
+                const auto dp_writer_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+                const auto dp_waits = ImportWriterTimelineTargetsLocked(dp_timelines);
+                const bool dp_tl_ok = dp_waits.Complete();
+                const bool dp_async = dp_out_.CanSubmitKmsAsync() && dp_tl_ok;
+                if (!dp_async) {
+                    if (dp_waits.count && WaitImportedWritersLocked(dp_waits, dp_writer_deadline) !=
+                                              TimelineWaitResult::Reached) {
+                        if (dp_writer_fail_log_count_ < 8) {
+                            ++dp_writer_fail_log_count_;
+                            pico_dp::DpLog("[pico_dp] Dropped DP frame: writer wait failed (known=%u missing=%u)\n",
+                                           dp_waits.count, dp_waits.missing);
+                        }
+                        return;
                     }
-                    dp_wait_sems[dp_wait_cnt++] = sem;
+                    if (!dp_tl_ok && kGuardSleepMs > 0)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(kGuardSleepMs));
                 }
-                if (!dp_async) dp_wait_cnt = 0;
-            }
-            bool dp_tl_ok = dp_async;  // async: the GPU waits on the timelines
-            if (!dp_async) {
-                dp_tl_ok = (dp_tl_cnt > 0);
-                for (uint32_t k = 0; k < dp_tl_cnt; ++k) {
-                    if (WaitTimelineLocked(dp_tl_sems[k], dp_tl_vals[k], 50'000'000ULL) !=
-                        TimelineWaitResult::Reached) {
-                        dp_tl_ok = false;
-                    }
-                }
-                if (!dp_tl_ok && kGuardSleepMs > 0) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(kGuardSleepMs));
-                }
-            }
-            const auto t_dp1 = std::chrono::steady_clock::now();
-            if (dp_active) {
+                const auto t_dp1 = std::chrono::steady_clock::now();
                 uint32_t fidx = ++dp_frame_index_;
                 cur_meta_l.frame_index = fidx;
                 cur_meta_r.frame_index = fidx;
@@ -1564,27 +1502,22 @@ public:
                     }
                 }
                 pico_dp::LinuxDpDirectOutput::PresentTimings pt{};
-                if (dp_out_.PresentDirect(cmd_buf_, fence_,
-                                          dp_inputs, dp_input_cnt,
-                                          cur_meta_l, cur_meta_r,
-                                          static_cast<int32_t>(cur_dp_mode),
-                                          static_cast<int32_t>(cur_dp_rot),
-                                          &pt,
-                                          dp_async ? dp_wait_sems : nullptr,
-                                          dp_async ? dp_tl_vals : nullptr,
-                                          dp_async ? dp_wait_cnt : 0u)) {
-                    // The async path used its own per-buffer fence; the sync paths used `fence_`.
-                    const bool used_own_fence = dp_async && dp_out_.IsKmsAsync();
-                    fence_in_flight_ = !used_own_fence;
-                    const auto t_dp2 = std::chrono::steady_clock::now();
-                    // Wait for dp_pack.frag + dp_metadata.frag GPU read to finish BEFORE returning
-                    // to vrcompositor! On NVIDIA Linux, OPAQUE_FD shared images have no implicit
-                    // sync, so returning early allows vrcompositor to overwrite eye textures while
-                    // dp_pack.frag is still sampling them.
-                    if (!used_own_fence &&
-                        pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, 200'000'000ULL) == VK_SUCCESS) {
-                        fence_in_flight_ = false;
-                    }
+                const bool presented = dp_out_.PresentDirect(
+                    cmd_buf_, fence_, dp_inputs, dp_input_cnt, cur_meta_l, cur_meta_r,
+                    static_cast<int32_t>(cur_dp_mode), static_cast<int32_t>(cur_dp_rot), &pt,
+                    dp_async ? dp_waits.handles : nullptr,
+                    dp_async ? dp_waits.values : nullptr,
+                    dp_async ? dp_waits.count : 0u);
+                const auto t_dp2 = std::chrono::steady_clock::now();
+                using Submission = pico_dp::LinuxDpDirectOutput::PresentSubmission;
+                if (pt.submission == Submission::CallerFence) {
+                    // The first KMS modeset may submit synchronously even when async
+                    // was requested. A failed flip can also leave a submitted GPU read.
+                    fence_in_flight_ = true;
+                    RetireCaptureFenceLocked(200'000'000ULL);
+                }
+                if (presented) {
+                    const bool used_own_fence = pt.submission == Submission::BufferFence;
                     const auto now = std::chrono::steady_clock::now();
                     const int64_t tl_us =
                         std::chrono::duration_cast<std::chrono::microseconds>(t_dp1 - t_dp0).count();
@@ -1639,8 +1572,8 @@ public:
 
                     if (fidx <= 5u) {
                         pico_dp::DpLog(
-                            "[pico_dp] Sync #%u: tl_cnt=%u tl_ok=%d tl_us=%lld acq_us=%lld sub_us=%lld pres_us=%lld fence_us=%lld img=%u/%u layers=%u/%u hw_vb=%d comp=%d\n",
-                            fidx, dp_tl_cnt, dp_tl_ok ? 1 : 0,
+                            "[pico_dp] Sync #%u: tl_cnt=%u tl_missing=%u tl_ok=%d tl_us=%lld acq_us=%lld sub_us=%lld pres_us=%lld fence_us=%lld img=%u/%u layers=%u/%u hw_vb=%d comp=%d\n",
+                            fidx, dp_waits.count, dp_waits.missing, dp_tl_ok ? 1 : 0,
                             static_cast<long long>(tl_us),
                             static_cast<long long>(pt.acq_us),
                             static_cast<long long>(pt.sub_us),
@@ -1709,17 +1642,15 @@ public:
                         std::lock_guard<std::mutex> dvlk(dp_vblank_mu_);
                         dp_target_vblank_seq_ = (pt.pres_us > 25000) ? (dp_vblank_seq_ + 1u) : (pre_vb_seq + 1u);
                         dp_present_pending_ = true;
-                    }
-                    if (used_own_fence) {
-                        dp_async_frame_ = fidx;
-                        dp_async_present_tp_ = t_dp0;
+                        dp_async_frame_ = used_own_fence ? fidx : 0;
+                        if (used_own_fence) dp_async_present_tp_ = t_dp0;
                     }
                     // The lead keeps adapting while the app runs below the refresh rate. Switching it
                     // off then (a87379a) only saved a little pose latency in GPU-bound apps, but
                     // without it every frame misses its vblank on this path, so an app that merely
                     // hitched (a loading screen) was held at half the refresh rate for good.
                     if (dp_out_.IsKmsScanout() && KmsLeadMode() < 0) {
-                        if (dp_out_.IsKmsAsync()) {
+                        if (used_own_fence) {
                             UpdateAdaptiveLeadAsync();
                         } else {
                             UpdateAdaptiveLead(t_dp2);
@@ -1772,7 +1703,7 @@ public:
         // 11.1ms of scanout queue delay while staying 1:1 locked at 90.0 Hz!).
         {
             std::unique_lock<std::mutex> dvlk(dp_vblank_mu_);
-            if (dp_present_pending_ && dp_out_.IsKmsAsync()) {
+            if (dp_present_pending_ && dp_async_frame_ != 0 && dp_out_.IsKmsAsync()) {
                 // Async KMS: wait (at most ~1 frame) for our own frame to land, then release the
                 // compositor at the next running-start point (`lead` before a real vblank). On time,
                 // the frame lands first and nothing extra is waited; if a flip queue built up, the
@@ -1927,14 +1858,15 @@ public:
 private:
     static constexpr int kGuardSleepMs = 4;
     static constexpr double kJobAgeLimitFrames = 1.5;
-    static constexpr int64_t kGpuWaitPollCapFrames = 2;
-    static constexpr uint32_t kGpuWaitDisarmThreshold = 30;
     static constexpr auto kVsyncRunningStart = std::chrono::microseconds(2000);
 
     static constexpr uint32_t kMaxStreamLayers = pico_dp::LinuxDpDirectOutput::kMaxDpLayers;
 
+    static constexpr uint32_t kMaxWriterTimelines = kMaxStreamLayers * 2u;
+    using WriterTimelineBatch = pico_capture::WriterTimelineTargets<uint64_t, kMaxWriterTimelines>;
+    using VulkanWriterTimelineBatch = pico_capture::WriterTimelineTargets<VkSemaphore, kMaxWriterTimelines>;
+
     struct EncodeJob {
-        static constexpr uint32_t kMaxTlSems = kMaxStreamLayers * 2u;
         struct Layer {
             vr::SharedTextureHandle_t left_handle = 0;
             vr::SharedTextureHandle_t right_handle = 0;
@@ -1957,9 +1889,7 @@ private:
         pico_dp::DpEyeMetadata meta_l{};
         pico_dp::DpEyeMetadata meta_r{};
         uint64_t generation = 0;
-        uint32_t tl_wait_count = 0;
-        uint64_t tl_sems[kMaxTlSems]{};
-        uint64_t tl_vals[kMaxTlSems]{};
+        WriterTimelineBatch writer_timelines{};
         int wait_fds[2] = {-1, -1};
         std::chrono::steady_clock::time_point enqueue_tp{};
     };
@@ -2094,12 +2024,6 @@ private:
         return it->second;
     }
 
-    TimelineWaitResult WaitTimelineLocked(uint64_t sem_handle,uint64_t target_value,uint64_t timeout_ns) {
-        VkSemaphore sem=ImportTimelineLocked(sem_handle);
-        if(!sem)return TimelineWaitResult::NotImportable;
-        return WaitEncodeTimeline(sem,target_value,timeout_ns)?TimelineWaitResult::Reached:TimelineWaitResult::TimedOut;
-    }
-
     // Host timeline waits can run concurrently with the capture fence wait.
     // The caller must retain the semaphore and device until this call returns.
     bool WaitEncodeTimeline(VkSemaphore sem,uint64_t value,uint64_t timeout) const {
@@ -2109,22 +2033,47 @@ private:
         return pfn_wait_sems_(device_,&wi,timeout)==VK_SUCCESS;
     }
 
-    TimelineWaitResult WaitWriterTimelinesLocked(const EncodeJob& job,uint64_t timeout) {
-        VkSemaphore sems[EncodeJob::kMaxTlSems]{};
-        uint64_t values[EncodeJob::kMaxTlSems]{};
-        unsigned n=0;
-        for(unsigned i=0;i<job.tl_wait_count && i<EncodeJob::kMaxTlSems;++i) {
-            VkSemaphore sem=ImportTimelineLocked(job.tl_sems[i]);
-            if(!sem)return TimelineWaitResult::NotImportable;
-            unsigned k=0;while(k<n&&sems[k]!=sem)++k;
-            if(k==n){sems[n]=sem;values[n]=job.tl_vals[i];++n;}
-            else values[k]=std::max(values[k],job.tl_vals[i]);
+    void CollectWriterTimelinePair(const SubmittedLayer& layer, WriterTimelineBatch& targets) {
+        if (!has_timeline_sem_) return;
+        const uint64_t handles[]{layer.left, layer.right};
+        for (const auto handle : handles) {
+            const uint64_t semaphore = steamvr_sync_.SemaphoreOf(handle);
+            uint64_t value = 0;
+            const bool usable = semaphore != 0 && steamvr_sync_.Value(semaphore, &value);
+            targets.Add(usable ? semaphore : 0, value);
         }
-        if(!n)return TimelineWaitResult::NotImportable;
-        VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
-        wi.semaphoreCount=n;wi.pSemaphores=sems;wi.pValues=values;
-        return pfn_wait_sems_(device_,&wi,timeout)==VK_SUCCESS?
-            TimelineWaitResult::Reached:TimelineWaitResult::TimedOut;
+    }
+
+    VulkanWriterTimelineBatch ImportWriterTimelineTargetsLocked(const WriterTimelineBatch& targets) {
+        VulkanWriterTimelineBatch imported{};
+        imported.missing = targets.missing;
+        for (uint32_t i = 0; i < targets.count; ++i) {
+            imported.Add(ImportTimelineLocked(targets.handles[i]), targets.values[i]);
+        }
+        return imported;
+    }
+
+    TimelineWaitResult WaitWriterTimelinesLocked(
+        const WriterTimelineBatch& targets, std::chrono::steady_clock::time_point deadline) {
+        const auto imported = ImportWriterTimelineTargetsLocked(targets);
+        // Keep the streaming rule: failure to import any known target rejects the frame.
+        if (imported.missing != targets.missing) return TimelineWaitResult::NotImportable;
+        return WaitImportedWritersLocked(imported, deadline);
+    }
+
+    TimelineWaitResult WaitImportedWritersLocked(
+        const VulkanWriterTimelineBatch& imported, std::chrono::steady_clock::time_point deadline) {
+        if (!imported.count) return TimelineWaitResult::NotImportable;
+        const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (remaining <= 0) return TimelineWaitResult::TimedOut;
+
+        VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        wait.semaphoreCount = imported.count;
+        wait.pSemaphores = imported.handles;
+        wait.pValues = imported.values;
+        return pfn_wait_sems_(device_, &wait, static_cast<uint64_t>(remaining)) == VK_SUCCESS
+            ? TimelineWaitResult::Reached : TimelineWaitResult::TimedOut;
     }
 
     void DestroyTimelineSemLocked(uint64_t sem_handle) {
@@ -2449,10 +2398,12 @@ private:
         uint32_t stat_enc = 0;
         uint32_t stat_skip_age = 0;
         uint32_t stat_skip_tl = 0;
+        uint32_t stat_skip_syncfd = 0;
         uint32_t stat_hist_hit = 0;
         uint32_t stat_comp = 0;
         uint32_t stat_layers_min=UINT32_MAX,stat_layers_max=0;
         uint32_t stat_tl_used = 0;
+        uint32_t stat_tl_partial = 0;
         int64_t stat_tl_wait_us_sum = 0;
         int64_t stat_aadt_us_sum = 0;
         uint32_t stat_aadt_samples=0;
@@ -2473,7 +2424,8 @@ private:
             const auto interval = GetVsyncInterval();
             const auto age_limit = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::duration<double, std::nano>(interval.count() * kJobAgeLimitFrames));
-            if (std::chrono::steady_clock::now() - job.enqueue_tp > age_limit) {
+            const auto age_deadline = job.enqueue_tp + age_limit;
+            if (std::chrono::steady_clock::now() >= age_deadline) {
                 CloseWaitFds(job.wait_fds);
                 MarkRead(job.frame);
                 ++stat_skip_age;
@@ -2506,20 +2458,29 @@ private:
                 continue;
             }
 
+            if (std::chrono::steady_clock::now() >= age_deadline) {
+                CloseWaitFds(job.wait_fds);
+                MarkRead(job.frame);
+                ++stat_skip_age;
+                continue;
+            }
+
             int64_t tl_wait_us = 0;
             bool used_timeline = false;
-            if (job.tl_wait_count > 0 && has_timeline_sem_) {
+            bool needs_writer_guard = false;
+            if (job.writer_timelines.count > 0 && has_timeline_sem_) {
                 // Exact SteamVR per-texture Vulkan timeline semaphore wait (ALVR PR #3425):
-                // shared budget across both eyes (4 frame intervals ~44ms), zero blind guard sleep!
+                // Wait for both eyes together, but never block the worker for a frame
+                // that will already exceed its age limit by the time it is sampled.
                 const auto t_tl0 = std::chrono::steady_clock::now();
-                const auto res=WaitWriterTimelinesLocked(job,static_cast<uint64_t>((interval*4).count()));
+                const auto res = WaitWriterTimelinesLocked(job.writer_timelines, age_deadline);
                 const bool confirmed=res==TimelineWaitResult::Reached;
                 if(!confirmed && tl_fail_log_count_<8) {
                     ++tl_fail_log_count_;
                     if(auto* log=vr::VRDriverLog()){
                         char msg[192];
                         std::snprintf(msg,sizeof(msg),"[pico_linux] Batched writer timeline wait failed (#%u): count=%u res=%d\n",
-                            tl_fail_log_count_,job.tl_wait_count,static_cast<int>(res));
+                            tl_fail_log_count_,job.writer_timelines.count,static_cast<int>(res));
                         log->Log(msg);
                     }
                 }
@@ -2532,57 +2493,43 @@ private:
                     continue;
                 }
                 used_timeline = true;
+                // Waiting on all *known* targets does not cover textures whose
+                // writer timeline or value could not be resolved at Present.
+                needs_writer_guard = job.writer_timelines.missing != 0;
             } else {
-                // Fallback path when SteamVR timeline semaphore is unavailable (e.g. non-NVIDIA/old SteamVR)
-                if (job.wait_fds[0] >= 0 || job.wait_fds[1] >= 0) {
-                    bool drop_fds = gpu_wait_poll_disarmed_;
-                    if (!drop_fds) {
-                        struct pollfd pfds[2]{};
-                        nfds_t count = 0;
-                        for (int e = 0; e < 2; ++e) {
-                            if (job.wait_fds[e] >= 0) {
-                                pfds[count].fd = job.wait_fds[e];
-                                pfds[count].events = POLLIN;
-                                ++count;
-                            }
-                        }
-                        const auto deadline = std::chrono::steady_clock::now() + interval * kGpuWaitPollCapFrames;
-                        bool all_signaled = false;
-                        while (!all_signaled) {
-                            const int rem_ms = static_cast<int>(
-                                std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    deadline - std::chrono::steady_clock::now()).count());
-                            if (rem_ms < 0) break;
-                            if (::poll(pfds, count, rem_ms) <= 0) break;
-                            all_signaled = true;
-                            for (nfds_t i = 0; i < count; ++i) {
-                                if ((pfds[i].revents & POLLIN) == 0) {
-                                    all_signaled = false;
-                                }
-                            }
-                        }
-                        if (all_signaled) {
-                            gpu_wait_consec_timeouts_ = 0;
-                        } else if (++gpu_wait_consec_timeouts_ >= kGpuWaitDisarmThreshold) {
-                            gpu_wait_poll_disarmed_ = true;
-                            if (auto* log = vr::VRDriverLog()) {
-                                log->Log("[pico_linux] EncodeWorker: writer fence poll timed out 30x; disarming\n");
-                            }
+                // When SteamVR does not expose timelines, use the primary dma-buf
+                // fences if present. A timed-out fence is not equivalent to no fence.
+                const auto action = pico_capture::ResolveStereoWriterFences(
+                    job.wait_fds, job.layer_count, age_deadline);
+                CloseWaitFds(job.wait_fds);
+                if (action == pico_capture::WriterFenceAction::Drop) {
+                    if (++stat_skip_syncfd == 1) {
+                        if (auto* log = vr::VRDriverLog()) {
+                            log->Log("[pico_linux] EncodeWorker: dropped frame with unconfirmed dma-buf writer fences\n");
                         }
                     }
-                    CloseWaitFds(job.wait_fds);
-                }
-                if (kGuardSleepMs > 0) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(kGuardSleepMs));
-                }
-                if (worker_stop_) {
                     MarkRead(job.frame);
-                    break;
+                    continue;
                 }
+                needs_writer_guard = action == pico_capture::WriterFenceAction::Guard;
+            }
+
+            if (needs_writer_guard && kGuardSleepMs > 0) {
+                const auto guard_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(kGuardSleepMs);
+                if (guard_end >= age_deadline) {
+                    MarkRead(job.frame);
+                    ++stat_skip_age;
+                    continue;
+                }
+                std::this_thread::sleep_until(guard_end);
+            }
+            if (worker_stop_) {
+                MarkRead(job.frame);
+                break;
             }
 
             // The writer wait or lock acquisition can consume the entire age budget.
-            if(std::chrono::steady_clock::now()-job.enqueue_tp>age_limit) {
+            if(std::chrono::steady_clock::now()>=age_deadline) {
                 MarkRead(job.frame);
                 ++stat_skip_age;
                 continue;
@@ -2593,6 +2540,7 @@ private:
                 ++stat_enc;
                 if (used_timeline) {
                     ++stat_tl_used;
+                    if (job.writer_timelines.missing != 0) ++stat_tl_partial;
                     stat_tl_wait_us_sum += tl_wait_us;
                 }
                 if (job.pose_matched_history) ++stat_hist_hit;
@@ -2608,7 +2556,7 @@ private:
 
             const auto now_tp = std::chrono::steady_clock::now();
             if (now_tp - stat_window_start >= std::chrono::seconds(5)) {
-                if (stat_enc > 0 || stat_skip_age > 0 || stat_skip_tl > 0 || gpu_samples_ ||
+                if (stat_enc > 0 || stat_skip_age > 0 || stat_skip_tl > 0 || stat_skip_syncfd > 0 || gpu_samples_ ||
                     late_encode_drops_.load() || socket_skips_.load() || encode_failures_.load() || read_hold_timeouts_.load() || encode_backpressure_drops_.load() || early_timeline_timeouts_.load() || deferred_capture_submits_ || capture_backpressure_drops_) {
                     if (auto* log = vr::VRDriverLog()) {
                         const int64_t avg_tl = stat_tl_used ? (stat_tl_wait_us_sum / stat_tl_used) : 0;
@@ -2630,9 +2578,9 @@ private:
                         gpu_samples_=gpu_us_sum_=0;
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) fused_gpu=%lluus(n=%llu) read_timeout=%u backpressure_drop=%u early_tl=%u/%u deferred=%u/%llu(avg=%lluus) capture_drop=%u socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d fp16=%d warp=%d tune=%u/%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
-                            stat_enc, stat_skip_age, stat_skip_tl, stat_tl_used,
-                            static_cast<long long>(avg_tl), static_cast<long long>(avg_aadt),
+                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u skip_syncfd=%u tl=%u(avg=%lldus partial=%u) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) fused_gpu=%lluus(n=%llu) read_timeout=%u backpressure_drop=%u early_tl=%u/%u deferred=%u/%llu(avg=%lluus) capture_drop=%u socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d fp16=%d warp=%d tune=%u/%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
+                            stat_enc, stat_skip_age, stat_skip_tl, stat_skip_syncfd, stat_tl_used,
+                            static_cast<long long>(avg_tl), stat_tl_partial, static_cast<long long>(avg_aadt),
                             static_cast<long long>(avg_nvenc), static_cast<long long>(async_wait_us_),
                             static_cast<unsigned long long>(gpu_avg),static_cast<unsigned long long>(gpu_samples),
                             static_cast<unsigned long long>(fused_avg),static_cast<unsigned long long>(fused_samples),read_hold_timeouts_.exchange(0),encode_backpressure_drops_.exchange(0),early_timeline_dispatches_.exchange(0),early_timeline_timeouts_.exchange(0),
@@ -2656,10 +2604,12 @@ private:
                 stat_enc = 0;
                 stat_skip_age = 0;
                 stat_skip_tl = 0;
+                stat_skip_syncfd = 0;
                 stat_hist_hit = 0;
                 stat_comp = 0;
                 stat_layers_min=UINT32_MAX;stat_layers_max=0;
                 stat_tl_used = 0;
+                stat_tl_partial = 0;
                 stat_tl_wait_us_sum = 0;
                 stat_aadt_us_sum = 0;stat_aadt_samples=0;
                 stat_nvenc_us_sum = 0;
@@ -5233,7 +5183,7 @@ private:
 
     // Lock ordering: enc_mu_ -> present_mu_ -> dp_meta_mu_ (job_mu_ and vsync_mu_ are leaf locks).
     // enc_mu_ serializes Vulkan AADT + NVENC + swapchain teardown;
-    // present_mu_ protects submitted_layers_, swap_sets_, and textures_ (< 20 us holds).
+    // present_mu_ protects the submitted layer batch, swap_sets_, and textures_ (< 20 us holds).
     std::mutex enc_mu_;
     std::mutex present_mu_;
     bool ready_ = false;
@@ -5358,9 +5308,10 @@ private:
     uint32_t enc_frame_index_ = 0;
     uint32_t last_idr_seq_ = 0;
     bool logged_sync_fd_mode_ = false;
-    bool dma_buf_sync_supported_ = true;
+    uint32_t sync_export_fail_log_count_ = 0;
     bool has_timeline_sem_ = false;
     uint32_t tl_fail_log_count_ = 0;
+    uint32_t dp_writer_fail_log_count_ = 0;
     uint64_t swap_generation_ = 0;
     SteamVrSync steamvr_sync_;
     std::unordered_map<uint64_t, VkSemaphore> timeline_sems_;
@@ -5431,8 +5382,6 @@ private:
     EncodeJob pending_job_{};
     bool job_pending_ = false;
     std::atomic<bool> worker_stop_{false};
-    uint32_t gpu_wait_consec_timeouts_ = 0;
-    bool gpu_wait_poll_disarmed_ = false;
 
     VkBuffer staging_buf_ = VK_NULL_HANDLE;
     VkDeviceMemory staging_mem_ = VK_NULL_HANDLE;
@@ -5471,7 +5420,10 @@ private:
 
     std::unordered_map<vr::SharedTextureHandle_t, ImportedTex> textures_;
     std::vector<SwapSet> swap_sets_;
-    std::vector<SubmittedLayer> submitted_layers_;
+    // SubmitLayer has always accepted at most eight submissions per Present.
+    static constexpr uint32_t kMaxSubmittedLayers = 8;
+    std::array<SubmittedLayer, kMaxSubmittedLayers> submitted_layers_{};
+    uint32_t submitted_layer_count_ = 0;
     uint32_t last_submitted_count_=UINT32_MAX,last_valid_count_=UINT32_MAX,last_missing_count_=UINT32_MAX;
     bool last_comp_owned_=false;
     std::chrono::steady_clock::time_point last_layer_log_{};
