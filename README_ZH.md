@@ -104,11 +104,14 @@ programs.pico-connect-linux = {
 
 ## 开发与贡献
 
+若未使用 `nix develop`，请在构建依赖之外安装 [cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/)。
+
 ```bash
 nix develop                 # 或手动安装上文列出的构建依赖
 cargo build --release
 ./steamvr-driver/build.sh   # SteamVR 驱动（C++）
-cargo test
+cargo nextest run --locked
+cargo test --locked --doc   # nextest 暂不支持文档测试
 ```
 
 - `src/`：服务端与图形界面（Rust）；`steamvr-driver/`：SteamVR 驱动（C++/Vulkan）；
