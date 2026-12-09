@@ -1163,7 +1163,7 @@ public:
 
     void SubmitLayer(const vr::IVRDriverDirectModeComponent::SubmitLayerPerEye_t (&perEye)[2]) {
         std::lock_guard<std::mutex> plk(present_mu_);
-        if (submitted_layers_.size() >= 8) return;
+        if (submitted_layer_count_ == submitted_layers_.size()) return;
         if (perEye[0].hTexture == 0 && perEye[1].hTexture == 0) return;
         SubmittedLayer layer{};
         layer.left = perEye[0].hTexture;
@@ -1214,6 +1214,8 @@ public:
                         for (int i = 0; i < 4; ++i) matched_rot[i] = e.rot[i];
                         for (int i = 0; i < 3; ++i) matched_pos[i] = e.pos[i];
                         matched_history = true;
+                        // Squared distance cannot get smaller; keep the newest exact match.
+                        if (dist == 0.0f) break;
                     }
                 }
             }
@@ -1261,7 +1263,7 @@ public:
                 log->Log(msg);
             }
         }
-        submitted_layers_.push_back(layer);
+        submitted_layers_[submitted_layer_count_++] = layer;
     }
 
     void Present() {
@@ -1287,11 +1289,11 @@ public:
         {
             // Lock ONLY `present_mu_` (< 20 us): NEVER contend with `enc_mu_` held by EncodeWorker!
             std::lock_guard<std::mutex> plk(present_mu_);
-            auto layers = std::move(submitted_layers_);
-            submitted_layers_.clear();
-
-            if (!ready_ || layers.empty()) return;
-            dp_layers_cnt = static_cast<uint32_t>(layers.size());
+            // Consume the batch even on an early return. The fixed backing store stays
+            // valid until present_mu_ is released, so no allocation or copy is needed.
+            dp_layers_cnt = submitted_layer_count_;
+            submitted_layer_count_ = 0;
+            if (!ready_ || dp_layers_cnt == 0) return;
 
             // Collect all layers that have valid imported textures for both eyes
             const SubmittedLayer* active = nullptr;
@@ -1299,7 +1301,8 @@ public:
             const ImportedTex* tr = nullptr;
             bool any_compositor_owned=false;
             uint32_t missing_layers=0;
-            for (const auto& layer : layers) {
+            for (uint32_t i = 0; i < dp_layers_cnt; ++i) {
+                const auto& layer = submitted_layers_[i];
                 auto it_l = textures_.find(layer.left);
                 auto it_r = textures_.find(layer.right);
                 if (it_l != textures_.end() && it_r != textures_.end()) {
@@ -5233,7 +5236,7 @@ private:
 
     // Lock ordering: enc_mu_ -> present_mu_ -> dp_meta_mu_ (job_mu_ and vsync_mu_ are leaf locks).
     // enc_mu_ serializes Vulkan AADT + NVENC + swapchain teardown;
-    // present_mu_ protects submitted_layers_, swap_sets_, and textures_ (< 20 us holds).
+    // present_mu_ protects the submitted layer batch, swap_sets_, and textures_ (< 20 us holds).
     std::mutex enc_mu_;
     std::mutex present_mu_;
     bool ready_ = false;
@@ -5471,7 +5474,10 @@ private:
 
     std::unordered_map<vr::SharedTextureHandle_t, ImportedTex> textures_;
     std::vector<SwapSet> swap_sets_;
-    std::vector<SubmittedLayer> submitted_layers_;
+    // SubmitLayer has always accepted at most eight submissions per Present.
+    static constexpr uint32_t kMaxSubmittedLayers = 8;
+    std::array<SubmittedLayer, kMaxSubmittedLayers> submitted_layers_{};
+    uint32_t submitted_layer_count_ = 0;
     uint32_t last_submitted_count_=UINT32_MAX,last_valid_count_=UINT32_MAX,last_missing_count_=UINT32_MAX;
     bool last_comp_owned_=false;
     std::chrono::steady_clock::time_point last_layer_log_{};
