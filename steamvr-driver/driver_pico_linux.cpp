@@ -1401,25 +1401,13 @@ public:
                 if (has_timeline_sem_) {
                     for (uint32_t li = 0; li < dp_valid_layers; ++li) {
                         const uint64_t handles[2] = {dp_layers[li].left, dp_layers[li].right};
-                        for (int e = 0; e < 2; ++e) {
-                            uint64_t sem_h = steamvr_sync_.SemaphoreOf(handles[e]);
-                            uint64_t val = 0;
-                            if (sem_h != 0 && steamvr_sync_.Value(sem_h, &val)) {
-                                // Deduplicate if eyes/layers share the same semaphore
-                                bool merged = false;
-                                for (uint32_t k = 0; k < job.tl_wait_count; ++k) {
-                                    if (job.tl_sems[k] == sem_h) {
-                                        job.tl_vals[k] = std::max(job.tl_vals[k], val);
-                                        merged = true;
-                                        break;
-                                    }
-                                }
-                                if (!merged && job.tl_wait_count < EncodeJob::kMaxTlSems) {
-                                    job.tl_sems[job.tl_wait_count] = sem_h;
-                                    job.tl_vals[job.tl_wait_count] = val;
-                                    ++job.tl_wait_count;
-                                }
-                            }
+                        for (const auto handle : handles) {
+                            const uint64_t sem = steamvr_sync_.SemaphoreOf(handle);
+                            uint64_t target = 0;
+                            const bool usable = sem != 0 && steamvr_sync_.Value(sem, &target);
+                            pico_capture::AddWriterTimelineTarget(
+                                usable ? sem : 0, target, job.tl_sems, job.tl_vals,
+                                job.tl_wait_count, job.tl_missing);
                         }
                     }
                 }
@@ -1440,8 +1428,8 @@ public:
                         char msg[224];
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Present sync mode: timeline_sem=%u (vk_tl=%d) dma_buf_sync_file=%d guard_sleep_ms=%d\n",
-                            job.tl_wait_count, has_timeline_sem_ ? 1 : 0,
+                            "[pico_linux] Present sync mode: timeline_sem=%u timeline_missing=%u (vk_tl=%d) dma_buf_sync_file=%d guard_sleep_ms=%d\n",
+                            job.tl_wait_count, job.tl_missing, has_timeline_sem_ ? 1 : 0,
                             (job.wait_fds[0] >= 0 && job.wait_fds[1] >= 0) ? 1 : 0, kGuardSleepMs);
                         log->Log(msg);
                     }
@@ -1959,6 +1947,7 @@ private:
         pico_dp::DpEyeMetadata meta_r{};
         uint64_t generation = 0;
         uint32_t tl_wait_count = 0;
+        uint32_t tl_missing = 0;
         uint64_t tl_sems[kMaxTlSems]{};
         uint64_t tl_vals[kMaxTlSems]{};
         int wait_fds[2] = {-1, -1};
@@ -2459,6 +2448,7 @@ private:
         uint32_t stat_comp = 0;
         uint32_t stat_layers_min=UINT32_MAX,stat_layers_max=0;
         uint32_t stat_tl_used = 0;
+        uint32_t stat_tl_partial = 0;
         int64_t stat_tl_wait_us_sum = 0;
         int64_t stat_aadt_us_sum = 0;
         uint32_t stat_aadt_samples=0;
@@ -2522,6 +2512,7 @@ private:
 
             int64_t tl_wait_us = 0;
             bool used_timeline = false;
+            bool needs_writer_guard = false;
             if (job.tl_wait_count > 0 && has_timeline_sem_) {
                 // Exact SteamVR per-texture Vulkan timeline semaphore wait (ALVR PR #3425):
                 // Wait for both eyes together, but never block the worker for a frame
@@ -2547,6 +2538,9 @@ private:
                     continue;
                 }
                 used_timeline = true;
+                // Waiting on all *known* targets does not cover textures whose
+                // writer timeline or value could not be resolved at Present.
+                needs_writer_guard = job.tl_missing != 0;
             } else {
                 // When SteamVR does not expose timelines, use the primary dma-buf
                 // fences if present. A timed-out fence is not equivalent to no fence.
@@ -2562,19 +2556,21 @@ private:
                     MarkRead(job.frame);
                     continue;
                 }
-                if (action == pico_capture::WriterFenceAction::Guard && kGuardSleepMs > 0) {
-                    const auto guard_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(kGuardSleepMs);
-                    if (guard_end >= age_deadline) {
-                        MarkRead(job.frame);
-                        ++stat_skip_age;
-                        continue;
-                    }
-                    std::this_thread::sleep_until(guard_end);
-                }
-                if (worker_stop_) {
+                needs_writer_guard = action == pico_capture::WriterFenceAction::Guard;
+            }
+
+            if (needs_writer_guard && kGuardSleepMs > 0) {
+                const auto guard_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(kGuardSleepMs);
+                if (guard_end >= age_deadline) {
                     MarkRead(job.frame);
-                    break;
+                    ++stat_skip_age;
+                    continue;
                 }
+                std::this_thread::sleep_until(guard_end);
+            }
+            if (worker_stop_) {
+                MarkRead(job.frame);
+                break;
             }
 
             // The writer wait or lock acquisition can consume the entire age budget.
@@ -2589,6 +2585,7 @@ private:
                 ++stat_enc;
                 if (used_timeline) {
                     ++stat_tl_used;
+                    if (job.tl_missing != 0) ++stat_tl_partial;
                     stat_tl_wait_us_sum += tl_wait_us;
                 }
                 if (job.pose_matched_history) ++stat_hist_hit;
@@ -2626,9 +2623,9 @@ private:
                         gpu_samples_=gpu_us_sum_=0;
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u skip_syncfd=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) fused_gpu=%lluus(n=%llu) read_timeout=%u backpressure_drop=%u early_tl=%u/%u deferred=%u/%llu(avg=%lluus) capture_drop=%u socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d fp16=%d warp=%d tune=%u/%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
+                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u skip_syncfd=%u tl=%u(avg=%lldus partial=%u) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) fused_gpu=%lluus(n=%llu) read_timeout=%u backpressure_drop=%u early_tl=%u/%u deferred=%u/%llu(avg=%lluus) capture_drop=%u socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d fp16=%d warp=%d tune=%u/%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
                             stat_enc, stat_skip_age, stat_skip_tl, stat_skip_syncfd, stat_tl_used,
-                            static_cast<long long>(avg_tl), static_cast<long long>(avg_aadt),
+                            static_cast<long long>(avg_tl), stat_tl_partial, static_cast<long long>(avg_aadt),
                             static_cast<long long>(avg_nvenc), static_cast<long long>(async_wait_us_),
                             static_cast<unsigned long long>(gpu_avg),static_cast<unsigned long long>(gpu_samples),
                             static_cast<unsigned long long>(fused_avg),static_cast<unsigned long long>(fused_samples),read_hold_timeouts_.exchange(0),encode_backpressure_drops_.exchange(0),early_timeline_dispatches_.exchange(0),early_timeline_timeouts_.exchange(0),
@@ -2657,6 +2654,7 @@ private:
                 stat_comp = 0;
                 stat_layers_min=UINT32_MAX;stat_layers_max=0;
                 stat_tl_used = 0;
+                stat_tl_partial = 0;
                 stat_tl_wait_us_sum = 0;
                 stat_aadt_us_sum = 0;stat_aadt_samples=0;
                 stat_nvenc_us_sum = 0;

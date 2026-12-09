@@ -56,5 +56,17 @@ int main() {
     assert(ResolveStereoWriterFences(ready, 1, Clock::now() + 1s) == WriterFenceAction::Drop);
     assert(close(event) == 0);
     assert(!pico_capture::WaitWriterFences(one, Clock::now() + 1s));
-    std::puts("writer fences: staggered readiness, EINTR, deadline, invalid fd and stereo fallback policy passed");
+    uint64_t sems[2]{}, values[2]{};
+    uint32_t count = 0, missing = 0;
+    using pico_capture::AddWriterTimelineTarget;
+    AddWriterTimelineTarget(101, 0, sems, values, count, missing);
+    assert(count == 1 && missing == 0 && values[0] == 0);
+    AddWriterTimelineTarget(101, 7, sems, values, count, missing);
+    AddWriterTimelineTarget(101, 3, sems, values, count, missing);
+    assert(count == 1 && missing == 0 && values[0] == 7);
+    AddWriterTimelineTarget(0, 0, sems, values, count, missing);
+    AddWriterTimelineTarget(102, 4, sems, values, count, missing);
+    AddWriterTimelineTarget(103, 1, sems, values, count, missing);
+    assert(count == 2 && missing == 2 && sems[1] == 102 && values[1] == 4);
+    std::puts("writer sync: fence policy, EINTR, deadline, timeline dedup and incomplete coverage passed");
 }

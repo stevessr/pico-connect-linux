@@ -1,6 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <cerrno>
+#include <cstddef>
+#include <cstdint>
 #include <chrono>
 #include <poll.h>
 
@@ -34,6 +37,28 @@ bool WaitWriterFences(const int (&fds)[2],
         }
     }
     return true;
+}
+
+// An unresolved texture is not equivalent to another texture sharing a
+// semaphore. Count gaps per texture; deduplicate only usable wait targets.
+template<std::size_t Capacity>
+void AddWriterTimelineTarget(uint64_t handle, uint64_t value,
+                             uint64_t (&sems)[Capacity], uint64_t (&values)[Capacity],
+                             uint32_t& count, uint32_t& missing) {
+    if (handle != 0) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (sems[i] == handle) {
+                values[i] = std::max(values[i], value);
+                return;
+            }
+        }
+        if (count < Capacity) {
+            sems[count] = handle;
+            values[count++] = value;
+            return;
+        }
+    }
+    ++missing;
 }
 
 enum class WriterFenceAction { Guard, Proceed, Drop };
