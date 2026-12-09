@@ -37,6 +37,7 @@
 #include "external_timeline_slot.h"
 #include "frame_read_tracker.h"
 #include "capture_completion.h"
+#include "writer_fence_wait.h"
 #include "vr_perf_options.h"
 #include "vr_perf_cache.h"
 #include "stereo_nv12_layout.h"
@@ -59,7 +60,6 @@
 #include <fcntl.h>
 #include <linux/dma-buf.h>
 #include <mutex>
-#include <poll.h>
 #include <string>
 #include <span>
 #include <sys/ioctl.h>
@@ -2112,7 +2112,8 @@ private:
         return pfn_wait_sems_(device_,&wi,timeout)==VK_SUCCESS;
     }
 
-    TimelineWaitResult WaitWriterTimelinesLocked(const EncodeJob& job,uint64_t timeout) {
+    TimelineWaitResult WaitWriterTimelinesLocked(
+        const EncodeJob& job, std::chrono::steady_clock::time_point deadline) {
         VkSemaphore sems[EncodeJob::kMaxTlSems]{};
         uint64_t values[EncodeJob::kMaxTlSems]{};
         unsigned n=0;
@@ -2124,9 +2125,12 @@ private:
             else values[k]=std::max(values[k],job.tl_vals[i]);
         }
         if(!n)return TimelineWaitResult::NotImportable;
+        const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (remaining <= 0) return TimelineWaitResult::TimedOut;
         VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
         wi.semaphoreCount=n;wi.pSemaphores=sems;wi.pValues=values;
-        return pfn_wait_sems_(device_,&wi,timeout)==VK_SUCCESS?
+        return pfn_wait_sems_(device_,&wi,static_cast<uint64_t>(remaining))==VK_SUCCESS?
             TimelineWaitResult::Reached:TimelineWaitResult::TimedOut;
     }
 
@@ -2476,7 +2480,8 @@ private:
             const auto interval = GetVsyncInterval();
             const auto age_limit = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::duration<double, std::nano>(interval.count() * kJobAgeLimitFrames));
-            if (std::chrono::steady_clock::now() - job.enqueue_tp > age_limit) {
+            const auto age_deadline = job.enqueue_tp + age_limit;
+            if (std::chrono::steady_clock::now() >= age_deadline) {
                 CloseWaitFds(job.wait_fds);
                 MarkRead(job.frame);
                 ++stat_skip_age;
@@ -2509,13 +2514,21 @@ private:
                 continue;
             }
 
+            if (std::chrono::steady_clock::now() >= age_deadline) {
+                CloseWaitFds(job.wait_fds);
+                MarkRead(job.frame);
+                ++stat_skip_age;
+                continue;
+            }
+
             int64_t tl_wait_us = 0;
             bool used_timeline = false;
             if (job.tl_wait_count > 0 && has_timeline_sem_) {
                 // Exact SteamVR per-texture Vulkan timeline semaphore wait (ALVR PR #3425):
-                // shared budget across both eyes (4 frame intervals ~44ms), zero blind guard sleep!
+                // Wait for both eyes together, but never block the worker for a frame
+                // that will already exceed its age limit by the time it is sampled.
                 const auto t_tl0 = std::chrono::steady_clock::now();
-                const auto res=WaitWriterTimelinesLocked(job,static_cast<uint64_t>((interval*4).count()));
+                const auto res = WaitWriterTimelinesLocked(job, age_deadline);
                 const bool confirmed=res==TimelineWaitResult::Reached;
                 if(!confirmed && tl_fail_log_count_<8) {
                     ++tl_fail_log_count_;
@@ -2540,30 +2553,8 @@ private:
                 if (job.wait_fds[0] >= 0 || job.wait_fds[1] >= 0) {
                     bool drop_fds = gpu_wait_poll_disarmed_;
                     if (!drop_fds) {
-                        struct pollfd pfds[2]{};
-                        nfds_t count = 0;
-                        for (int e = 0; e < 2; ++e) {
-                            if (job.wait_fds[e] >= 0) {
-                                pfds[count].fd = job.wait_fds[e];
-                                pfds[count].events = POLLIN;
-                                ++count;
-                            }
-                        }
                         const auto deadline = std::chrono::steady_clock::now() + interval * kGpuWaitPollCapFrames;
-                        bool all_signaled = false;
-                        while (!all_signaled) {
-                            const int rem_ms = static_cast<int>(
-                                std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    deadline - std::chrono::steady_clock::now()).count());
-                            if (rem_ms < 0) break;
-                            if (::poll(pfds, count, rem_ms) <= 0) break;
-                            all_signaled = true;
-                            for (nfds_t i = 0; i < count; ++i) {
-                                if ((pfds[i].revents & POLLIN) == 0) {
-                                    all_signaled = false;
-                                }
-                            }
-                        }
+                        const bool all_signaled = pico_capture::WaitWriterFences(job.wait_fds, deadline);
                         if (all_signaled) {
                             gpu_wait_consec_timeouts_ = 0;
                         } else if (++gpu_wait_consec_timeouts_ >= kGpuWaitDisarmThreshold) {
@@ -2585,7 +2576,7 @@ private:
             }
 
             // The writer wait or lock acquisition can consume the entire age budget.
-            if(std::chrono::steady_clock::now()-job.enqueue_tp>age_limit) {
+            if(std::chrono::steady_clock::now()>=age_deadline) {
                 MarkRead(job.frame);
                 ++stat_skip_age;
                 continue;

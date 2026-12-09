@@ -239,6 +239,10 @@ g++ -O2 -std=c++20 -Wall -Wextra -Werror \
   "${SCRIPT_DIR}/tests/frame_read_tracker_test.cpp" -o "${OUT_DIR}/frame_read_tracker_test"
 "${OUT_DIR}/frame_read_tracker_test"
 
+g++ -O2 -std=c++20 -Wall -Wextra -Werror \
+  "${SCRIPT_DIR}/tests/writer_fence_wait_test.cpp" -o "${OUT_DIR}/writer_fence_wait_test"
+"${OUT_DIR}/writer_fence_wait_test"
+
 g++ -O2 -std=c++20 -Wall -Wextra -Werror -pthread \
   "${SCRIPT_DIR}/tests/nonblocking_encode_test.cpp" -o "${OUT_DIR}/nonblocking_encode_test"
 "${OUT_DIR}/nonblocking_encode_test"

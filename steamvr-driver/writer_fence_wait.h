@@ -1,0 +1,39 @@
+#pragma once
+
+#include <cerrno>
+#include <chrono>
+#include <poll.h>
+
+namespace pico_capture {
+
+// Keep one absolute deadline across both eyes and EINTR. A signalled sync-file
+// stays readable, so remove it from the next poll without reading or closing it.
+template<typename Poll = decltype(&::ppoll)>
+bool WaitWriterFences(const int (&fds)[2],
+                      std::chrono::steady_clock::time_point deadline,
+                      Poll poll_wait = ::ppoll) {
+    pollfd entries[2]{{fds[0], POLLIN, 0}, {fds[1], POLLIN, 0}};
+    unsigned pending = unsigned(fds[0] >= 0) + unsigned(fds[1] >= 0);
+    while (pending != 0) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (remaining.count() <= 0) return false;
+        const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(remaining);
+        const timespec timeout{seconds.count(), (remaining - seconds).count()};
+        const int rc = poll_wait(entries, 2, &timeout, nullptr);
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc <= 0) return false;
+        for (auto& entry : entries) {
+            if (entry.fd < 0) continue;
+            if (entry.revents & POLLIN) {
+                entry.fd = -1;
+                --pending;
+            } else if (entry.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace pico_capture
