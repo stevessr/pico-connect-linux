@@ -561,7 +561,11 @@ public:
         vr::VRTextureBounds_t right_bounds{0.0f, 0.0f, 1.0f, 1.0f};
     };
 
+    enum class PresentSubmission { None, CallerFence, BufferFence };
+
     struct PresentTimings {
+        // Set immediately after a successful submit, even if presentation later fails.
+        PresentSubmission submission = PresentSubmission::None;
         int64_t acq_us = 0;
         int64_t sub_us = 0;
         int64_t pres_us = 0;
@@ -867,6 +871,7 @@ public:
         const VkSemaphore* wait_sems = nullptr,
         const uint64_t* wait_vals = nullptr,
         uint32_t wait_cnt = 0) {
+        if (out_timings) *out_timings = {};
         if (kms_lost_.exchange(false, std::memory_order_acq_rel)) {
             DpLog("[pico_dp] KMS: lease lost (page flips keep failing); releasing it and leasing again\n");
             Shutdown();
@@ -1276,6 +1281,7 @@ public:
                 Shutdown();
                 return false;
             }
+            if (out_timings) out_timings->submission = PresentSubmission::BufferFence;
             const auto t_p2 = std::chrono::steady_clock::now();
             int sync_fd = -1;
             VkSemaphoreGetFdInfoKHR gfi{};
@@ -1317,6 +1323,7 @@ public:
                 Shutdown();
                 return false;
             }
+            if (out_timings) out_timings->submission = PresentSubmission::CallerFence;
             const auto t_p2 = std::chrono::steady_clock::now();
             if (!PresentKms(fence, img_idx)) return false;
             const auto t_p3 = std::chrono::steady_clock::now();
@@ -1347,6 +1354,7 @@ public:
             Shutdown();
             return false;
         }
+        if (out_timings) out_timings->submission = PresentSubmission::CallerFence;
         const auto t_p2 = std::chrono::steady_clock::now();
 
         VkPresentInfoKHR pi{};

@@ -1521,27 +1521,22 @@ public:
                     }
                 }
                 pico_dp::LinuxDpDirectOutput::PresentTimings pt{};
-                if (dp_out_.PresentDirect(cmd_buf_, fence_,
-                                          dp_inputs, dp_input_cnt,
-                                          cur_meta_l, cur_meta_r,
-                                          static_cast<int32_t>(cur_dp_mode),
-                                          static_cast<int32_t>(cur_dp_rot),
-                                          &pt,
-                                          dp_async ? dp_wait_sems : nullptr,
-                                          dp_async ? dp_timelines.values : nullptr,
-                                          dp_async ? dp_wait_cnt : 0u)) {
-                    // The async path used its own per-buffer fence; the sync paths used `fence_`.
-                    const bool used_own_fence = dp_async && dp_out_.IsKmsAsync();
-                    fence_in_flight_ = !used_own_fence;
-                    const auto t_dp2 = std::chrono::steady_clock::now();
-                    // Wait for dp_pack.frag + dp_metadata.frag GPU read to finish BEFORE returning
-                    // to vrcompositor! On NVIDIA Linux, OPAQUE_FD shared images have no implicit
-                    // sync, so returning early allows vrcompositor to overwrite eye textures while
-                    // dp_pack.frag is still sampling them.
-                    if (!used_own_fence &&
-                        pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, 200'000'000ULL) == VK_SUCCESS) {
-                        fence_in_flight_ = false;
-                    }
+                const bool presented = dp_out_.PresentDirect(
+                    cmd_buf_, fence_, dp_inputs, dp_input_cnt, cur_meta_l, cur_meta_r,
+                    static_cast<int32_t>(cur_dp_mode), static_cast<int32_t>(cur_dp_rot), &pt,
+                    dp_async ? dp_wait_sems : nullptr,
+                    dp_async ? dp_timelines.values : nullptr,
+                    dp_async ? dp_wait_cnt : 0u);
+                const auto t_dp2 = std::chrono::steady_clock::now();
+                using Submission = pico_dp::LinuxDpDirectOutput::PresentSubmission;
+                if (pt.submission == Submission::CallerFence) {
+                    // The first KMS modeset may submit synchronously even when async
+                    // was requested. A failed flip can also leave a submitted GPU read.
+                    fence_in_flight_ = true;
+                    RetireCaptureFenceLocked(200'000'000ULL);
+                }
+                if (presented) {
+                    const bool used_own_fence = pt.submission == Submission::BufferFence;
                     const auto now = std::chrono::steady_clock::now();
                     const int64_t tl_us =
                         std::chrono::duration_cast<std::chrono::microseconds>(t_dp1 - t_dp0).count();
