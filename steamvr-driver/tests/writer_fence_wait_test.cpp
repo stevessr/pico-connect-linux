@@ -33,6 +33,52 @@ int main() {
     assert(pico_capture::WaitWriterFences(fds, Clock::now() + 1s, staggered));
     assert(calls == 3);
 
+    // Readability must not override a poll error on the same descriptor.
+    const auto errored = [](pollfd* entries, nfds_t, const timespec*, const sigset_t*) {
+        entries[0].revents = POLLIN | POLLERR;
+        entries[1].revents = POLLIN;
+        return 2;
+    };
+    assert(!pico_capture::WaitWriterFences(fds, Clock::now() + 1s, errored));
+
+#if defined(DMA_BUF_IOCTL_EXPORT_SYNC_FILE)
+    using pico_capture::ExportReadSyncFile;
+    bool left_unavailable = false, right_unavailable = false;
+    unsigned export_calls = 0;
+    const auto export_fence = [&](int fd, unsigned long request, dma_buf_export_sync_file* info) {
+        ++export_calls;
+        assert(request == DMA_BUF_IOCTL_EXPORT_SYNC_FILE && info->flags == DMA_BUF_SYNC_READ);
+        if (fd == fds[0]) {
+            errno = ENOTTY;
+            return -1;
+        }
+        assert(fd == fds[1]);
+        if (export_calls == 2 || export_calls == 3) {
+            errno = export_calls == 2 ? EMFILE : EINTR;
+            return -1;
+        }
+        info->fd = 99;
+        return 0;
+    };
+    const auto unavailable = ExportReadSyncFile(fds[0], left_unavailable, export_fence);
+    assert(unavailable.fd == -1 && unavailable.error == 0 && left_unavailable);
+    ExportReadSyncFile(fds[0], left_unavailable, export_fence);
+    assert(export_calls == 1);
+    for (int expected : {EMFILE, EINTR}) {
+        const auto failed = ExportReadSyncFile(fds[1], right_unavailable, export_fence);
+        assert(failed.fd == -1 && failed.error == expected && !right_unavailable);
+    }
+    const auto retry = ExportReadSyncFile(fds[1], right_unavailable, export_fence);
+    assert(retry.fd == 99 && retry.error == 0 && !right_unavailable && export_calls == 4);
+    bool opaque_unavailable = false;
+    const auto reject_opaque = [](int, unsigned long, dma_buf_export_sync_file*) {
+        errno = EINVAL;
+        return -1;
+    };
+    const auto opaque = ExportReadSyncFile(44, opaque_unavailable, reject_opaque);
+    assert(opaque.fd == -1 && opaque.error == 0 && opaque_unavailable);
+#endif
+
     const int event = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
     assert(event >= 0);
     const int one[2]{-1, event};
@@ -47,11 +93,13 @@ int main() {
     assert(ResolveStereoWriterFences(ready, 1, Clock::now() + 1s) == WriterFenceAction::Proceed);
     assert(ResolveStereoWriterFences(ready, 2, Clock::now() + 1s) == WriterFenceAction::Guard);
     assert(ResolveStereoWriterFences(absent, 1, Clock::now() + 1s) == WriterFenceAction::Guard);
-    assert(ResolveStereoWriterFences(one, 1, Clock::now() + 1s) == WriterFenceAction::Drop);
+    assert(ResolveStereoWriterFences(one, 1, Clock::now() + 1s) == WriterFenceAction::Guard);
     assert(ResolveStereoWriterFences(ready, 1, Clock::now() - 1ms) == WriterFenceAction::Drop);
     eventfd_t value{};
     assert(eventfd_read(second, &value) == 0);
     assert(ResolveStereoWriterFences(ready, 1, Clock::now() + 1ms) == WriterFenceAction::Drop);
+    const int partial[2]{-1, second};
+    assert(ResolveStereoWriterFences(partial, 1, Clock::now() + 1ms) == WriterFenceAction::Drop);
     assert(close(second) == 0);
     assert(ResolveStereoWriterFences(ready, 1, Clock::now() + 1s) == WriterFenceAction::Drop);
     assert(close(event) == 0);
@@ -68,5 +116,5 @@ int main() {
     targets.Add(103, 1);
     assert(!targets.Complete() && targets.count == 2 && targets.missing == 2 &&
            targets.handles[1] == 102 && targets.values[1] == 4);
-    std::puts("writer sync: fence policy, EINTR, deadline, timeline dedup and incomplete coverage passed");
+    std::puts("writer sync: export isolation, fence policy, deadline and timeline coverage passed");
 }

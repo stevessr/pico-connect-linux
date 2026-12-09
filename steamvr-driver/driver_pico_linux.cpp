@@ -58,11 +58,9 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
-#include <linux/dma-buf.h>
 #include <mutex>
 #include <string>
 #include <span>
-#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -635,24 +633,6 @@ vr::DriverPose_t MakePose(bool active, const float pos[3], const float rot[4],
     return pose;
 }
 
-// Export the sync_file fd a reader must wait on (the writer's fences) from a dma-buf fd.
-// Returns -1 when the fd is not a dma-buf (e.g. NVIDIA OPAQUE_FD) or kernel lacks the ioctl.
-inline int ExportReadSyncFile(int dmabuf_fd) {
-#if defined(DMA_BUF_IOCTL_EXPORT_SYNC_FILE)
-    if (dmabuf_fd < 0) return -1;
-    struct dma_buf_export_sync_file export_info {};
-    export_info.flags = DMA_BUF_SYNC_READ;
-    export_info.fd = -1;
-    if (::ioctl(dmabuf_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &export_info) != 0) {
-        return -1;
-    }
-    return export_info.fd;
-#else
-    (void)dmabuf_fd;
-    return -1;
-#endif
-}
-
 inline void CloseWaitFds(int fds[2]) {
     for (int e = 0; e < 2; ++e) {
         if (fds[e] >= 0) {
@@ -876,6 +856,7 @@ public:
         VkImage image = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
         int sync_fd = -1; // dup of shared image fd for DMA_BUF_IOCTL_EXPORT_SYNC_FILE
+        bool sync_file_unavailable = false;
         uint32_t width = 0;
         uint32_t height = 0;
         VkFormat format = VK_FORMAT_R8G8B8A8_SRGB;
@@ -1297,8 +1278,8 @@ public:
 
             // Collect all layers that have valid imported textures for both eyes
             const SubmittedLayer* active = nullptr;
-            const ImportedTex* tl = nullptr;
-            const ImportedTex* tr = nullptr;
+            ImportedTex* tl = nullptr;
+            ImportedTex* tr = nullptr;
             bool any_compositor_owned=false;
             uint32_t missing_layers=0;
             for (uint32_t i = 0; i < dp_layers_cnt; ++i) {
@@ -1372,7 +1353,6 @@ public:
                 // return in < 5 us so vrcompositor never hits WaitForAcquire timeouts or crashes on exit!
                 return;
             } else {
-                job.frame = ++present_frame_;
                 job.layer_count = dp_valid_layers;
                 for (uint32_t li = 0; li < dp_valid_layers; ++li) {
                     job.layers[li].left_handle = dp_layers[li].left;
@@ -1402,14 +1382,26 @@ public:
                     CollectWriterTimelinePair(dp_layers[li], job.writer_timelines);
                 }
 
-                // Only attempt dma-buf sync_file export if SteamVR timeline semaphores are absent
-                // AND the kernel driver supports it (prevents NVRM unknown ioctl 0x2 dmesg spam!).
-                if (job.writer_timelines.count == 0 && dma_buf_sync_supported_) {
-                    job.wait_fds[0] = ExportReadSyncFile(tl->sync_fd);
-                    job.wait_fds[1] = ExportReadSyncFile(tr->sync_fd);
-                    if (job.wait_fds[0] < 0 || job.wait_fds[1] < 0) {
+                // Keep each confirmed fence even when the other texture uses
+                // the compatibility guard. An export error must not disarm waits.
+                if (job.writer_timelines.count == 0) {
+                    const auto left = pico_capture::ExportReadSyncFile(tl->sync_fd, tl->sync_file_unavailable);
+                    const auto right = pico_capture::ExportReadSyncFile(tr->sync_fd, tr->sync_file_unavailable);
+                    job.wait_fds[0] = left.fd;
+                    job.wait_fds[1] = right.fd;
+                    if (left.error || right.error) {
                         CloseWaitFds(job.wait_fds);
-                        dma_buf_sync_supported_ = false;
+                        if (sync_export_fail_log_count_ < 8) {
+                            ++sync_export_fail_log_count_;
+                            if (auto* log = vr::VRDriverLog()) {
+                                char msg[160];
+                                std::snprintf(msg, sizeof(msg),
+                                    "[pico_linux] Present: dropped frame after sync_file export failure (errno L=%d R=%d)\n",
+                                    left.error, right.error);
+                                log->Log(msg);
+                            }
+                        }
+                        return;
                     }
                 }
                 if (!logged_sync_fd_mode_) {
@@ -1418,12 +1410,13 @@ public:
                         char msg[224];
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Present sync mode: timeline_sem=%u timeline_missing=%u (vk_tl=%d) dma_buf_sync_file=%d guard_sleep_ms=%d\n",
+                            "[pico_linux] Present sync mode: timeline_sem=%u timeline_missing=%u (vk_tl=%d) dma_buf_sync_file=%d/2 guard_sleep_ms=%d\n",
                             job.writer_timelines.count, job.writer_timelines.missing, has_timeline_sem_ ? 1 : 0,
-                            (job.wait_fds[0] >= 0 && job.wait_fds[1] >= 0) ? 1 : 0, kGuardSleepMs);
+                            int(job.wait_fds[0] >= 0) + int(job.wait_fds[1] >= 0), kGuardSleepMs);
                         log->Log(msg);
                     }
                 }
+                job.frame = ++present_frame_;
                 enqueue_job = true;
             }
         }
@@ -5315,7 +5308,7 @@ private:
     uint32_t enc_frame_index_ = 0;
     uint32_t last_idr_seq_ = 0;
     bool logged_sync_fd_mode_ = false;
-    bool dma_buf_sync_supported_ = true;
+    uint32_t sync_export_fail_log_count_ = 0;
     bool has_timeline_sem_ = false;
     uint32_t tl_fail_log_count_ = 0;
     uint32_t dp_writer_fail_log_count_ = 0;
