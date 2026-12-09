@@ -83,6 +83,8 @@ SteamVR writer timeline semaphores are imported without a redundant zero-value w
 
 ### Extended shader benchmark
 
+CI uses `PICO_VR_BENCH_VERIFY_ONLY=1` to check the same supported variants and byte-delta gates without warm-up or GPU timing samples. It initializes output before verification so a missing dispatch cannot reuse an earlier variant's bytes. The default local command still performs the timed benchmark. Plain mode without a LUT computes the same clamped pixel centers without a workgroup barrier or subgroup shuffles; the LUT variant still provides a comparison path.
+
 Set `PICO_VR_BENCH_EXTENDED=1` to additionally measure cached LUTs (initialization outside measured samples), Warp + cached LUT, tap merging, axis sampling, quality levels Q1/Q2 and axis + merge. Output adds separate luma/chroma RMSE in 8-bit code units. Exact FP32 geometry/subgroup/LUT variants retain the byte-delta gate; approximate filters and hardware-rounding-sensitive merge are reported, not gated. A constant output is rejected. Extended CI uses the same partial-tile input. This is a synthetic shader benchmark, not an end-to-end NVENC/transport test.
 
 ## Deferred capture retirement
