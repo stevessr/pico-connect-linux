@@ -1398,23 +1398,13 @@ public:
 
                 // Read SteamVR's per-texture Vulkan timeline semaphore target values NOW (at Present)
                 // while the write submitted for this frame is the latest value in shm!
-                if (has_timeline_sem_) {
-                    for (uint32_t li = 0; li < dp_valid_layers; ++li) {
-                        const uint64_t handles[2] = {dp_layers[li].left, dp_layers[li].right};
-                        for (const auto handle : handles) {
-                            const uint64_t sem = steamvr_sync_.SemaphoreOf(handle);
-                            uint64_t target = 0;
-                            const bool usable = sem != 0 && steamvr_sync_.Value(sem, &target);
-                            pico_capture::AddWriterTimelineTarget(
-                                usable ? sem : 0, target, job.tl_sems, job.tl_vals,
-                                job.tl_wait_count, job.tl_missing);
-                        }
-                    }
+                for (uint32_t li = 0; li < dp_valid_layers; ++li) {
+                    CollectWriterTimelinePair(dp_layers[li], job.writer_timelines);
                 }
 
                 // Only attempt dma-buf sync_file export if SteamVR timeline semaphores are absent
                 // AND the kernel driver supports it (prevents NVRM unknown ioctl 0x2 dmesg spam!).
-                if (job.tl_wait_count == 0 && dma_buf_sync_supported_) {
+                if (job.writer_timelines.count == 0 && dma_buf_sync_supported_) {
                     job.wait_fds[0] = ExportReadSyncFile(tl->sync_fd);
                     job.wait_fds[1] = ExportReadSyncFile(tr->sync_fd);
                     if (job.wait_fds[0] < 0 || job.wait_fds[1] < 0) {
@@ -1429,7 +1419,7 @@ public:
                         std::snprintf(
                             msg, sizeof(msg),
                             "[pico_linux] Present sync mode: timeline_sem=%u timeline_missing=%u (vk_tl=%d) dma_buf_sync_file=%d guard_sleep_ms=%d\n",
-                            job.tl_wait_count, job.tl_missing, has_timeline_sem_ ? 1 : 0,
+                            job.writer_timelines.count, job.writer_timelines.missing, has_timeline_sem_ ? 1 : 0,
                             (job.wait_fds[0] >= 0 && job.wait_fds[1] >= 0) ? 1 : 0, kGuardSleepMs);
                         log->Log(msg);
                     }
@@ -1439,10 +1429,7 @@ public:
         }
 
         if (run_dp) {
-            constexpr uint32_t kMaxTlSems = pico_dp::LinuxDpDirectOutput::kMaxDpLayers * 2u;
-            uint64_t dp_tl_sems[kMaxTlSems]{};
-            uint64_t dp_tl_vals[kMaxTlSems]{};
-            uint32_t dp_tl_cnt = 0;
+            WriterTimelineBatch dp_timelines{};
             std::lock_guard<std::mutex> elk(enc_mu_);
             DrainAsyncNvencLocked();
             pico_dp::LinuxDpDirectOutput::DpEyeLayerInput dp_inputs[pico_dp::LinuxDpDirectOutput::kMaxDpLayers]{};
@@ -1464,28 +1451,7 @@ public:
                     dst.right_fmt = it_r->second.format;
                     dst.right_bounds = dp_layers[li].right_bounds;
                     primary_comp_owned |= it_l->second.compositor_owned || it_r->second.compositor_owned;
-                    if (has_timeline_sem_) {
-                        const uint64_t handles[2] = {dp_layers[li].left, dp_layers[li].right};
-                        for (int e = 0; e < 2; ++e) {
-                            uint64_t sem_h = steamvr_sync_.SemaphoreOf(handles[e]);
-                            uint64_t val = 0;
-                            if (sem_h != 0 && steamvr_sync_.Value(sem_h, &val)) {
-                                bool merged = false;
-                                for (uint32_t k = 0; k < dp_tl_cnt; ++k) {
-                                    if (dp_tl_sems[k] == sem_h) {
-                                        dp_tl_vals[k] = std::max(dp_tl_vals[k], val);
-                                        merged = true;
-                                        break;
-                                    }
-                                }
-                                if (!merged && dp_tl_cnt < kMaxTlSems) {
-                                    dp_tl_sems[dp_tl_cnt] = sem_h;
-                                    dp_tl_vals[dp_tl_cnt] = val;
-                                    ++dp_tl_cnt;
-                                }
-                            }
-                        }
-                    }
+                    CollectWriterTimelinePair(dp_layers[li], dp_timelines);
                 }
             }
             if (dp_input_cnt == 0) return;
@@ -1495,12 +1461,12 @@ public:
             const auto t_dp0 = std::chrono::steady_clock::now();
             const bool dp_active = dp_out_.EnsureActive();
             // KMS async present: hand SteamVR's timelines to the GPU instead of waiting on the CPU.
-            VkSemaphore dp_wait_sems[kMaxTlSems]{};
+            VkSemaphore dp_wait_sems[kMaxWriterTimelines]{};
             uint32_t dp_wait_cnt = 0;
-            bool dp_async = dp_active && dp_out_.IsKmsAsync() && dp_tl_cnt > 0;
+            bool dp_async = dp_active && dp_out_.IsKmsAsync() && dp_timelines.count > 0;
             if (dp_async) {
-                for (uint32_t k = 0; k < dp_tl_cnt; ++k) {
-                    VkSemaphore sem = ImportTimelineLocked(dp_tl_sems[k]);
+                for (uint32_t k = 0; k < dp_timelines.count; ++k) {
+                    VkSemaphore sem = ImportTimelineLocked(dp_timelines.handles[k]);
                     if (sem == VK_NULL_HANDLE) {
                         dp_async = false;
                         break;
@@ -1511,9 +1477,9 @@ public:
             }
             bool dp_tl_ok = dp_async;  // async: the GPU waits on the timelines
             if (!dp_async) {
-                dp_tl_ok = (dp_tl_cnt > 0);
-                for (uint32_t k = 0; k < dp_tl_cnt; ++k) {
-                    if (WaitTimelineLocked(dp_tl_sems[k], dp_tl_vals[k], 50'000'000ULL) !=
+                dp_tl_ok = (dp_timelines.count > 0);
+                for (uint32_t k = 0; k < dp_timelines.count; ++k) {
+                    if (WaitTimelineLocked(dp_timelines.handles[k], dp_timelines.values[k], 50'000'000ULL) !=
                         TimelineWaitResult::Reached) {
                         dp_tl_ok = false;
                     }
@@ -1562,7 +1528,7 @@ public:
                                           static_cast<int32_t>(cur_dp_rot),
                                           &pt,
                                           dp_async ? dp_wait_sems : nullptr,
-                                          dp_async ? dp_tl_vals : nullptr,
+                                          dp_async ? dp_timelines.values : nullptr,
                                           dp_async ? dp_wait_cnt : 0u)) {
                     // The async path used its own per-buffer fence; the sync paths used `fence_`.
                     const bool used_own_fence = dp_async && dp_out_.IsKmsAsync();
@@ -1631,7 +1597,7 @@ public:
                     if (fidx <= 5u) {
                         pico_dp::DpLog(
                             "[pico_dp] Sync #%u: tl_cnt=%u tl_ok=%d tl_us=%lld acq_us=%lld sub_us=%lld pres_us=%lld fence_us=%lld img=%u/%u layers=%u/%u hw_vb=%d comp=%d\n",
-                            fidx, dp_tl_cnt, dp_tl_ok ? 1 : 0,
+                            fidx, dp_timelines.count, dp_tl_ok ? 1 : 0,
                             static_cast<long long>(tl_us),
                             static_cast<long long>(pt.acq_us),
                             static_cast<long long>(pt.sub_us),
@@ -1922,8 +1888,10 @@ private:
 
     static constexpr uint32_t kMaxStreamLayers = pico_dp::LinuxDpDirectOutput::kMaxDpLayers;
 
+    static constexpr uint32_t kMaxWriterTimelines = kMaxStreamLayers * 2u;
+    using WriterTimelineBatch = pico_capture::WriterTimelineTargets<uint64_t, kMaxWriterTimelines>;
+
     struct EncodeJob {
-        static constexpr uint32_t kMaxTlSems = kMaxStreamLayers * 2u;
         struct Layer {
             vr::SharedTextureHandle_t left_handle = 0;
             vr::SharedTextureHandle_t right_handle = 0;
@@ -1946,10 +1914,7 @@ private:
         pico_dp::DpEyeMetadata meta_l{};
         pico_dp::DpEyeMetadata meta_r{};
         uint64_t generation = 0;
-        uint32_t tl_wait_count = 0;
-        uint32_t tl_missing = 0;
-        uint64_t tl_sems[kMaxTlSems]{};
-        uint64_t tl_vals[kMaxTlSems]{};
+        WriterTimelineBatch writer_timelines{};
         int wait_fds[2] = {-1, -1};
         std::chrono::steady_clock::time_point enqueue_tp{};
     };
@@ -2099,26 +2064,36 @@ private:
         return pfn_wait_sems_(device_,&wi,timeout)==VK_SUCCESS;
     }
 
-    TimelineWaitResult WaitWriterTimelinesLocked(
-        const EncodeJob& job, std::chrono::steady_clock::time_point deadline) {
-        VkSemaphore sems[EncodeJob::kMaxTlSems]{};
-        uint64_t values[EncodeJob::kMaxTlSems]{};
-        unsigned n=0;
-        for(unsigned i=0;i<job.tl_wait_count && i<EncodeJob::kMaxTlSems;++i) {
-            VkSemaphore sem=ImportTimelineLocked(job.tl_sems[i]);
-            if(!sem)return TimelineWaitResult::NotImportable;
-            unsigned k=0;while(k<n&&sems[k]!=sem)++k;
-            if(k==n){sems[n]=sem;values[n]=job.tl_vals[i];++n;}
-            else values[k]=std::max(values[k],job.tl_vals[i]);
+    void CollectWriterTimelinePair(const SubmittedLayer& layer, WriterTimelineBatch& targets) {
+        if (!has_timeline_sem_) return;
+        const uint64_t handles[]{layer.left, layer.right};
+        for (const auto handle : handles) {
+            const uint64_t semaphore = steamvr_sync_.SemaphoreOf(handle);
+            uint64_t value = 0;
+            const bool usable = semaphore != 0 && steamvr_sync_.Value(semaphore, &value);
+            targets.Add(usable ? semaphore : 0, value);
         }
-        if(!n)return TimelineWaitResult::NotImportable;
+    }
+
+    TimelineWaitResult WaitWriterTimelinesLocked(
+        const WriterTimelineBatch& targets, std::chrono::steady_clock::time_point deadline) {
+        pico_capture::WriterTimelineTargets<VkSemaphore, kMaxWriterTimelines> imported{};
+        for (uint32_t i = 0; i < targets.count; ++i) {
+            const VkSemaphore semaphore = ImportTimelineLocked(targets.handles[i]);
+            if (!semaphore) return TimelineWaitResult::NotImportable;
+            imported.Add(semaphore, targets.values[i]);
+        }
+        if (!imported.count) return TimelineWaitResult::NotImportable;
         const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
             deadline - std::chrono::steady_clock::now()).count();
         if (remaining <= 0) return TimelineWaitResult::TimedOut;
-        VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
-        wi.semaphoreCount=n;wi.pSemaphores=sems;wi.pValues=values;
-        return pfn_wait_sems_(device_,&wi,static_cast<uint64_t>(remaining))==VK_SUCCESS?
-            TimelineWaitResult::Reached:TimelineWaitResult::TimedOut;
+
+        VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        wait.semaphoreCount = imported.count;
+        wait.pSemaphores = imported.handles;
+        wait.pValues = imported.values;
+        return pfn_wait_sems_(device_, &wait, static_cast<uint64_t>(remaining)) == VK_SUCCESS
+            ? TimelineWaitResult::Reached : TimelineWaitResult::TimedOut;
     }
 
     void DestroyTimelineSemLocked(uint64_t sem_handle) {
@@ -2513,19 +2488,19 @@ private:
             int64_t tl_wait_us = 0;
             bool used_timeline = false;
             bool needs_writer_guard = false;
-            if (job.tl_wait_count > 0 && has_timeline_sem_) {
+            if (job.writer_timelines.count > 0 && has_timeline_sem_) {
                 // Exact SteamVR per-texture Vulkan timeline semaphore wait (ALVR PR #3425):
                 // Wait for both eyes together, but never block the worker for a frame
                 // that will already exceed its age limit by the time it is sampled.
                 const auto t_tl0 = std::chrono::steady_clock::now();
-                const auto res = WaitWriterTimelinesLocked(job, age_deadline);
+                const auto res = WaitWriterTimelinesLocked(job.writer_timelines, age_deadline);
                 const bool confirmed=res==TimelineWaitResult::Reached;
                 if(!confirmed && tl_fail_log_count_<8) {
                     ++tl_fail_log_count_;
                     if(auto* log=vr::VRDriverLog()){
                         char msg[192];
                         std::snprintf(msg,sizeof(msg),"[pico_linux] Batched writer timeline wait failed (#%u): count=%u res=%d\n",
-                            tl_fail_log_count_,job.tl_wait_count,static_cast<int>(res));
+                            tl_fail_log_count_,job.writer_timelines.count,static_cast<int>(res));
                         log->Log(msg);
                     }
                 }
@@ -2540,7 +2515,7 @@ private:
                 used_timeline = true;
                 // Waiting on all *known* targets does not cover textures whose
                 // writer timeline or value could not be resolved at Present.
-                needs_writer_guard = job.tl_missing != 0;
+                needs_writer_guard = job.writer_timelines.missing != 0;
             } else {
                 // When SteamVR does not expose timelines, use the primary dma-buf
                 // fences if present. A timed-out fence is not equivalent to no fence.
@@ -2585,7 +2560,7 @@ private:
                 ++stat_enc;
                 if (used_timeline) {
                     ++stat_tl_used;
-                    if (job.tl_missing != 0) ++stat_tl_partial;
+                    if (job.writer_timelines.missing != 0) ++stat_tl_partial;
                     stat_tl_wait_us_sum += tl_wait_us;
                 }
                 if (job.pose_matched_history) ++stat_hist_hit;

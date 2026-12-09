@@ -41,25 +41,32 @@ bool WaitWriterFences(const int (&fds)[2],
 
 // An unresolved texture is not equivalent to another texture sharing a
 // semaphore. Count gaps per texture; deduplicate only usable wait targets.
-template<std::size_t Capacity>
-void AddWriterTimelineTarget(uint64_t handle, uint64_t value,
-                             uint64_t (&sems)[Capacity], uint64_t (&values)[Capacity],
-                             uint32_t& count, uint32_t& missing) {
-    if (handle != 0) {
+template<typename Handle, std::size_t Capacity>
+struct WriterTimelineTargets {
+    Handle handles[Capacity]{};
+    uint64_t values[Capacity]{};
+    uint32_t count = 0;
+    uint32_t missing = 0;
+
+    void Add(Handle handle, uint64_t value) {
+        if (!handle) {
+            ++missing;
+            return;
+        }
         for (uint32_t i = 0; i < count; ++i) {
-            if (sems[i] == handle) {
+            if (handles[i] == handle) {
                 values[i] = std::max(values[i], value);
                 return;
             }
         }
-        if (count < Capacity) {
-            sems[count] = handle;
-            values[count++] = value;
+        if (count == Capacity) {
+            ++missing;
             return;
         }
+        handles[count] = handle;
+        values[count++] = value;
     }
-    ++missing;
-}
+};
 
 enum class WriterFenceAction { Guard, Proceed, Drop };
 

@@ -56,17 +56,16 @@ int main() {
     assert(ResolveStereoWriterFences(ready, 1, Clock::now() + 1s) == WriterFenceAction::Drop);
     assert(close(event) == 0);
     assert(!pico_capture::WaitWriterFences(one, Clock::now() + 1s));
-    uint64_t sems[2]{}, values[2]{};
-    uint32_t count = 0, missing = 0;
-    using pico_capture::AddWriterTimelineTarget;
-    AddWriterTimelineTarget(101, 0, sems, values, count, missing);
-    assert(count == 1 && missing == 0 && values[0] == 0);
-    AddWriterTimelineTarget(101, 7, sems, values, count, missing);
-    AddWriterTimelineTarget(101, 3, sems, values, count, missing);
-    assert(count == 1 && missing == 0 && values[0] == 7);
-    AddWriterTimelineTarget(0, 0, sems, values, count, missing);
-    AddWriterTimelineTarget(102, 4, sems, values, count, missing);
-    AddWriterTimelineTarget(103, 1, sems, values, count, missing);
-    assert(count == 2 && missing == 2 && sems[1] == 102 && values[1] == 4);
+    pico_capture::WriterTimelineTargets<uint64_t, 2> targets;
+    targets.Add(101, 0);
+    assert(targets.count == 1 && targets.missing == 0 && targets.values[0] == 0);
+    targets.Add(101, 7);
+    targets.Add(101, 3);
+    assert(targets.count == 1 && targets.missing == 0 && targets.values[0] == 7);
+    targets.Add(0, 0);
+    targets.Add(102, 4);
+    targets.Add(103, 1);
+    assert(targets.count == 2 && targets.missing == 2 &&
+           targets.handles[1] == 102 && targets.values[1] == 4);
     std::puts("writer sync: fence policy, EINTR, deadline, timeline dedup and incomplete coverage passed");
 }
