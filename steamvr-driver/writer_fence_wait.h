@@ -36,4 +36,16 @@ bool WaitWriterFences(const int (&fds)[2],
     return true;
 }
 
+enum class WriterFenceAction { Guard, Proceed, Drop };
+
+// Only the primary eye textures export fences. Retain the legacy guard for
+// extra layers, even when both primary fences have signalled.
+inline WriterFenceAction ResolveStereoWriterFences(
+    const int (&fds)[2], unsigned layer_count, std::chrono::steady_clock::time_point deadline) {
+    if (fds[0] < 0 && fds[1] < 0) return WriterFenceAction::Guard;
+    if (fds[0] < 0 || fds[1] < 0 || !WaitWriterFences(fds, deadline))
+        return WriterFenceAction::Drop;
+    return layer_count == 1 ? WriterFenceAction::Proceed : WriterFenceAction::Guard;
+}
+
 } // namespace pico_capture

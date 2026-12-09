@@ -1930,8 +1930,6 @@ public:
 private:
     static constexpr int kGuardSleepMs = 4;
     static constexpr double kJobAgeLimitFrames = 1.5;
-    static constexpr int64_t kGpuWaitPollCapFrames = 2;
-    static constexpr uint32_t kGpuWaitDisarmThreshold = 30;
     static constexpr auto kVsyncRunningStart = std::chrono::microseconds(2000);
 
     static constexpr uint32_t kMaxStreamLayers = pico_dp::LinuxDpDirectOutput::kMaxDpLayers;
@@ -2456,6 +2454,7 @@ private:
         uint32_t stat_enc = 0;
         uint32_t stat_skip_age = 0;
         uint32_t stat_skip_tl = 0;
+        uint32_t stat_skip_syncfd = 0;
         uint32_t stat_hist_hit = 0;
         uint32_t stat_comp = 0;
         uint32_t stat_layers_min=UINT32_MAX,stat_layers_max=0;
@@ -2549,25 +2548,28 @@ private:
                 }
                 used_timeline = true;
             } else {
-                // Fallback path when SteamVR timeline semaphore is unavailable (e.g. non-NVIDIA/old SteamVR)
-                if (job.wait_fds[0] >= 0 || job.wait_fds[1] >= 0) {
-                    bool drop_fds = gpu_wait_poll_disarmed_;
-                    if (!drop_fds) {
-                        const auto deadline = std::chrono::steady_clock::now() + interval * kGpuWaitPollCapFrames;
-                        const bool all_signaled = pico_capture::WaitWriterFences(job.wait_fds, deadline);
-                        if (all_signaled) {
-                            gpu_wait_consec_timeouts_ = 0;
-                        } else if (++gpu_wait_consec_timeouts_ >= kGpuWaitDisarmThreshold) {
-                            gpu_wait_poll_disarmed_ = true;
-                            if (auto* log = vr::VRDriverLog()) {
-                                log->Log("[pico_linux] EncodeWorker: writer fence poll timed out 30x; disarming\n");
-                            }
+                // When SteamVR does not expose timelines, use the primary dma-buf
+                // fences if present. A timed-out fence is not equivalent to no fence.
+                const auto action = pico_capture::ResolveStereoWriterFences(
+                    job.wait_fds, job.layer_count, age_deadline);
+                CloseWaitFds(job.wait_fds);
+                if (action == pico_capture::WriterFenceAction::Drop) {
+                    if (++stat_skip_syncfd == 1) {
+                        if (auto* log = vr::VRDriverLog()) {
+                            log->Log("[pico_linux] EncodeWorker: dropped frame with unconfirmed dma-buf writer fences\n");
                         }
                     }
-                    CloseWaitFds(job.wait_fds);
+                    MarkRead(job.frame);
+                    continue;
                 }
-                if (kGuardSleepMs > 0) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(kGuardSleepMs));
+                if (action == pico_capture::WriterFenceAction::Guard && kGuardSleepMs > 0) {
+                    const auto guard_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(kGuardSleepMs);
+                    if (guard_end >= age_deadline) {
+                        MarkRead(job.frame);
+                        ++stat_skip_age;
+                        continue;
+                    }
+                    std::this_thread::sleep_until(guard_end);
                 }
                 if (worker_stop_) {
                     MarkRead(job.frame);
@@ -2602,7 +2604,7 @@ private:
 
             const auto now_tp = std::chrono::steady_clock::now();
             if (now_tp - stat_window_start >= std::chrono::seconds(5)) {
-                if (stat_enc > 0 || stat_skip_age > 0 || stat_skip_tl > 0 || gpu_samples_ ||
+                if (stat_enc > 0 || stat_skip_age > 0 || stat_skip_tl > 0 || stat_skip_syncfd > 0 || gpu_samples_ ||
                     late_encode_drops_.load() || socket_skips_.load() || encode_failures_.load() || read_hold_timeouts_.load() || encode_backpressure_drops_.load() || early_timeline_timeouts_.load() || deferred_capture_submits_ || capture_backpressure_drops_) {
                     if (auto* log = vr::VRDriverLog()) {
                         const int64_t avg_tl = stat_tl_used ? (stat_tl_wait_us_sum / stat_tl_used) : 0;
@@ -2624,8 +2626,8 @@ private:
                         gpu_samples_=gpu_us_sum_=0;
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) fused_gpu=%lluus(n=%llu) read_timeout=%u backpressure_drop=%u early_tl=%u/%u deferred=%u/%llu(avg=%lluus) capture_drop=%u socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d fp16=%d warp=%d tune=%u/%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
-                            stat_enc, stat_skip_age, stat_skip_tl, stat_tl_used,
+                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u skip_syncfd=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) fused_gpu=%lluus(n=%llu) read_timeout=%u backpressure_drop=%u early_tl=%u/%u deferred=%u/%llu(avg=%lluus) capture_drop=%u socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d fp16=%d warp=%d tune=%u/%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
+                            stat_enc, stat_skip_age, stat_skip_tl, stat_skip_syncfd, stat_tl_used,
                             static_cast<long long>(avg_tl), static_cast<long long>(avg_aadt),
                             static_cast<long long>(avg_nvenc), static_cast<long long>(async_wait_us_),
                             static_cast<unsigned long long>(gpu_avg),static_cast<unsigned long long>(gpu_samples),
@@ -2650,6 +2652,7 @@ private:
                 stat_enc = 0;
                 stat_skip_age = 0;
                 stat_skip_tl = 0;
+                stat_skip_syncfd = 0;
                 stat_hist_hit = 0;
                 stat_comp = 0;
                 stat_layers_min=UINT32_MAX;stat_layers_max=0;
@@ -5425,8 +5428,6 @@ private:
     EncodeJob pending_job_{};
     bool job_pending_ = false;
     std::atomic<bool> worker_stop_{false};
-    uint32_t gpu_wait_consec_timeouts_ = 0;
-    bool gpu_wait_poll_disarmed_ = false;
 
     VkBuffer staging_buf_ = VK_NULL_HANDLE;
     VkDeviceMemory staging_mem_ = VK_NULL_HANDLE;

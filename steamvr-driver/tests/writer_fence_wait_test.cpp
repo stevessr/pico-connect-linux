@@ -38,7 +38,23 @@ int main() {
     const int one[2]{-1, event};
     assert(pico_capture::WaitWriterFences(one, Clock::now() + 1s));
     assert(!pico_capture::WaitWriterFences(one, Clock::now() - 1ms));
+    using pico_capture::ResolveStereoWriterFences;
+    using pico_capture::WriterFenceAction;
+    const int second = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
+    assert(second >= 0);
+    const int ready[2]{event, second};
+    const int absent[2]{-1, -1};
+    assert(ResolveStereoWriterFences(ready, 1, Clock::now() + 1s) == WriterFenceAction::Proceed);
+    assert(ResolveStereoWriterFences(ready, 2, Clock::now() + 1s) == WriterFenceAction::Guard);
+    assert(ResolveStereoWriterFences(absent, 1, Clock::now() + 1s) == WriterFenceAction::Guard);
+    assert(ResolveStereoWriterFences(one, 1, Clock::now() + 1s) == WriterFenceAction::Drop);
+    assert(ResolveStereoWriterFences(ready, 1, Clock::now() - 1ms) == WriterFenceAction::Drop);
+    eventfd_t value{};
+    assert(eventfd_read(second, &value) == 0);
+    assert(ResolveStereoWriterFences(ready, 1, Clock::now() + 1ms) == WriterFenceAction::Drop);
+    assert(close(second) == 0);
+    assert(ResolveStereoWriterFences(ready, 1, Clock::now() + 1s) == WriterFenceAction::Drop);
     assert(close(event) == 0);
     assert(!pico_capture::WaitWriterFences(one, Clock::now() + 1s));
-    std::puts("writer fences: staggered readiness, EINTR, expired deadline and invalid fd passed");
+    std::puts("writer fences: staggered readiness, EINTR, deadline, invalid fd and stereo fallback policy passed");
 }
