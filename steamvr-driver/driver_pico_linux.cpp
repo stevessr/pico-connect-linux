@@ -1456,40 +1456,28 @@ public:
             }
             if (dp_input_cnt == 0) return;
             if(!RetireCaptureFenceLocked(UINT64_MAX))return;
-            // Wait on SteamVR's per-texture timeline semaphore before sampling in dp_pack.frag
-            // (with guard-sleep fallback if timeline sync is unavailable on this GPU/SteamVR).
+            // DP async handoff requires a completed modeset and a usable writer
+            // target for every sampled texture. Otherwise confirm what we can on the CPU.
             const auto t_dp0 = std::chrono::steady_clock::now();
-            const bool dp_active = dp_out_.EnsureActive();
-            // KMS async present: hand SteamVR's timelines to the GPU instead of waiting on the CPU.
-            VkSemaphore dp_wait_sems[kMaxWriterTimelines]{};
-            uint32_t dp_wait_cnt = 0;
-            bool dp_async = dp_active && dp_out_.IsKmsAsync() && dp_timelines.count > 0;
-            if (dp_async) {
-                for (uint32_t k = 0; k < dp_timelines.count; ++k) {
-                    VkSemaphore sem = ImportTimelineLocked(dp_timelines.handles[k]);
-                    if (sem == VK_NULL_HANDLE) {
-                        dp_async = false;
-                        break;
+            if (dp_out_.EnsureActive()) {
+                const auto dp_writer_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+                const auto dp_waits = ImportWriterTimelineTargetsLocked(dp_timelines);
+                const bool dp_tl_ok = dp_waits.Complete();
+                const bool dp_async = dp_out_.CanSubmitKmsAsync() && dp_tl_ok;
+                if (!dp_async) {
+                    if (dp_waits.count && WaitImportedWritersLocked(dp_waits, dp_writer_deadline) !=
+                                              TimelineWaitResult::Reached) {
+                        if (dp_writer_fail_log_count_ < 8) {
+                            ++dp_writer_fail_log_count_;
+                            pico_dp::DpLog("[pico_dp] Dropped DP frame: writer wait failed (known=%u missing=%u)\n",
+                                           dp_waits.count, dp_waits.missing);
+                        }
+                        return;
                     }
-                    dp_wait_sems[dp_wait_cnt++] = sem;
+                    if (!dp_tl_ok && kGuardSleepMs > 0)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(kGuardSleepMs));
                 }
-                if (!dp_async) dp_wait_cnt = 0;
-            }
-            bool dp_tl_ok = dp_async;  // async: the GPU waits on the timelines
-            if (!dp_async) {
-                dp_tl_ok = (dp_timelines.count > 0);
-                for (uint32_t k = 0; k < dp_timelines.count; ++k) {
-                    if (WaitTimelineLocked(dp_timelines.handles[k], dp_timelines.values[k], 50'000'000ULL) !=
-                        TimelineWaitResult::Reached) {
-                        dp_tl_ok = false;
-                    }
-                }
-                if (!dp_tl_ok && kGuardSleepMs > 0) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(kGuardSleepMs));
-                }
-            }
-            const auto t_dp1 = std::chrono::steady_clock::now();
-            if (dp_active) {
+                const auto t_dp1 = std::chrono::steady_clock::now();
                 uint32_t fidx = ++dp_frame_index_;
                 cur_meta_l.frame_index = fidx;
                 cur_meta_r.frame_index = fidx;
@@ -1524,9 +1512,9 @@ public:
                 const bool presented = dp_out_.PresentDirect(
                     cmd_buf_, fence_, dp_inputs, dp_input_cnt, cur_meta_l, cur_meta_r,
                     static_cast<int32_t>(cur_dp_mode), static_cast<int32_t>(cur_dp_rot), &pt,
-                    dp_async ? dp_wait_sems : nullptr,
-                    dp_async ? dp_timelines.values : nullptr,
-                    dp_async ? dp_wait_cnt : 0u);
+                    dp_async ? dp_waits.handles : nullptr,
+                    dp_async ? dp_waits.values : nullptr,
+                    dp_async ? dp_waits.count : 0u);
                 const auto t_dp2 = std::chrono::steady_clock::now();
                 using Submission = pico_dp::LinuxDpDirectOutput::PresentSubmission;
                 if (pt.submission == Submission::CallerFence) {
@@ -1591,8 +1579,8 @@ public:
 
                     if (fidx <= 5u) {
                         pico_dp::DpLog(
-                            "[pico_dp] Sync #%u: tl_cnt=%u tl_ok=%d tl_us=%lld acq_us=%lld sub_us=%lld pres_us=%lld fence_us=%lld img=%u/%u layers=%u/%u hw_vb=%d comp=%d\n",
-                            fidx, dp_timelines.count, dp_tl_ok ? 1 : 0,
+                            "[pico_dp] Sync #%u: tl_cnt=%u tl_missing=%u tl_ok=%d tl_us=%lld acq_us=%lld sub_us=%lld pres_us=%lld fence_us=%lld img=%u/%u layers=%u/%u hw_vb=%d comp=%d\n",
+                            fidx, dp_waits.count, dp_waits.missing, dp_tl_ok ? 1 : 0,
                             static_cast<long long>(tl_us),
                             static_cast<long long>(pt.acq_us),
                             static_cast<long long>(pt.sub_us),
@@ -1661,17 +1649,15 @@ public:
                         std::lock_guard<std::mutex> dvlk(dp_vblank_mu_);
                         dp_target_vblank_seq_ = (pt.pres_us > 25000) ? (dp_vblank_seq_ + 1u) : (pre_vb_seq + 1u);
                         dp_present_pending_ = true;
-                    }
-                    if (used_own_fence) {
-                        dp_async_frame_ = fidx;
-                        dp_async_present_tp_ = t_dp0;
+                        dp_async_frame_ = used_own_fence ? fidx : 0;
+                        if (used_own_fence) dp_async_present_tp_ = t_dp0;
                     }
                     // The lead keeps adapting while the app runs below the refresh rate. Switching it
                     // off then (a87379a) only saved a little pose latency in GPU-bound apps, but
                     // without it every frame misses its vblank on this path, so an app that merely
                     // hitched (a loading screen) was held at half the refresh rate for good.
                     if (dp_out_.IsKmsScanout() && KmsLeadMode() < 0) {
-                        if (dp_out_.IsKmsAsync()) {
+                        if (used_own_fence) {
                             UpdateAdaptiveLeadAsync();
                         } else {
                             UpdateAdaptiveLead(t_dp2);
@@ -1724,7 +1710,7 @@ public:
         // 11.1ms of scanout queue delay while staying 1:1 locked at 90.0 Hz!).
         {
             std::unique_lock<std::mutex> dvlk(dp_vblank_mu_);
-            if (dp_present_pending_ && dp_out_.IsKmsAsync()) {
+            if (dp_present_pending_ && dp_async_frame_ != 0 && dp_out_.IsKmsAsync()) {
                 // Async KMS: wait (at most ~1 frame) for our own frame to land, then release the
                 // compositor at the next running-start point (`lead` before a real vblank). On time,
                 // the frame lands first and nothing extra is waited; if a flip queue built up, the
@@ -1885,6 +1871,7 @@ private:
 
     static constexpr uint32_t kMaxWriterTimelines = kMaxStreamLayers * 2u;
     using WriterTimelineBatch = pico_capture::WriterTimelineTargets<uint64_t, kMaxWriterTimelines>;
+    using VulkanWriterTimelineBatch = pico_capture::WriterTimelineTargets<VkSemaphore, kMaxWriterTimelines>;
 
     struct EncodeJob {
         struct Layer {
@@ -2044,12 +2031,6 @@ private:
         return it->second;
     }
 
-    TimelineWaitResult WaitTimelineLocked(uint64_t sem_handle,uint64_t target_value,uint64_t timeout_ns) {
-        VkSemaphore sem=ImportTimelineLocked(sem_handle);
-        if(!sem)return TimelineWaitResult::NotImportable;
-        return WaitEncodeTimeline(sem,target_value,timeout_ns)?TimelineWaitResult::Reached:TimelineWaitResult::TimedOut;
-    }
-
     // Host timeline waits can run concurrently with the capture fence wait.
     // The caller must retain the semaphore and device until this call returns.
     bool WaitEncodeTimeline(VkSemaphore sem,uint64_t value,uint64_t timeout) const {
@@ -2070,14 +2051,25 @@ private:
         }
     }
 
+    VulkanWriterTimelineBatch ImportWriterTimelineTargetsLocked(const WriterTimelineBatch& targets) {
+        VulkanWriterTimelineBatch imported{};
+        imported.missing = targets.missing;
+        for (uint32_t i = 0; i < targets.count; ++i) {
+            imported.Add(ImportTimelineLocked(targets.handles[i]), targets.values[i]);
+        }
+        return imported;
+    }
+
     TimelineWaitResult WaitWriterTimelinesLocked(
         const WriterTimelineBatch& targets, std::chrono::steady_clock::time_point deadline) {
-        pico_capture::WriterTimelineTargets<VkSemaphore, kMaxWriterTimelines> imported{};
-        for (uint32_t i = 0; i < targets.count; ++i) {
-            const VkSemaphore semaphore = ImportTimelineLocked(targets.handles[i]);
-            if (!semaphore) return TimelineWaitResult::NotImportable;
-            imported.Add(semaphore, targets.values[i]);
-        }
+        const auto imported = ImportWriterTimelineTargetsLocked(targets);
+        // Keep the streaming rule: failure to import any known target rejects the frame.
+        if (imported.missing != targets.missing) return TimelineWaitResult::NotImportable;
+        return WaitImportedWritersLocked(imported, deadline);
+    }
+
+    TimelineWaitResult WaitImportedWritersLocked(
+        const VulkanWriterTimelineBatch& imported, std::chrono::steady_clock::time_point deadline) {
         if (!imported.count) return TimelineWaitResult::NotImportable;
         const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
             deadline - std::chrono::steady_clock::now()).count();
@@ -5326,6 +5318,7 @@ private:
     bool dma_buf_sync_supported_ = true;
     bool has_timeline_sem_ = false;
     uint32_t tl_fail_log_count_ = 0;
+    uint32_t dp_writer_fail_log_count_ = 0;
     uint64_t swap_generation_ = 0;
     SteamVrSync steamvr_sync_;
     std::unordered_map<uint64_t, VkSemaphore> timeline_sems_;

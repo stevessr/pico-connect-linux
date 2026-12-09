@@ -576,6 +576,7 @@ public:
     void SetForeignQueueSupported(bool v) { kms_foreign_ = v; }
     bool IsKmsScanout() const { return active_.load(std::memory_order_acquire) && kms_mode_; }
     bool IsKmsAsync() const { return IsKmsScanout() && kms_async_; }
+    bool CanSubmitKmsAsync() const { return IsKmsAsync() && kms_modeset_done_; }
 
     // Lead-control samples from landed async flips: `margin_us` = vblank time - GPU render done
     // (negative / `missed` when the frame slipped to a later vblank).
@@ -908,7 +909,7 @@ public:
         const auto t_p0 = std::chrono::steady_clock::now();
         uint32_t img_idx = 0;
         VkResult acq = VK_SUCCESS;
-        const bool async = kms_mode_ && kms_async_ && kms_modeset_done_ && wait_cnt > 0 && wait_sems && wait_vals;
+        const bool async = CanSubmitKmsAsync() && wait_cnt > 0 && wait_sems && wait_vals;
         VkCommandBuffer cmd_buf = cmd_buf_in;
         VkFence fence = fence_in;
         if (async) {

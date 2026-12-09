@@ -48,6 +48,8 @@ struct WriterTimelineTargets {
     uint32_t count = 0;
     uint32_t missing = 0;
 
+    bool Complete() const { return count != 0 && missing == 0; }
+
     void Add(Handle handle, uint64_t value) {
         if (!handle) {
             ++missing;

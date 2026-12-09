@@ -57,15 +57,16 @@ int main() {
     assert(close(event) == 0);
     assert(!pico_capture::WaitWriterFences(one, Clock::now() + 1s));
     pico_capture::WriterTimelineTargets<uint64_t, 2> targets;
+    assert(!targets.Complete());
     targets.Add(101, 0);
     assert(targets.count == 1 && targets.missing == 0 && targets.values[0] == 0);
     targets.Add(101, 7);
     targets.Add(101, 3);
-    assert(targets.count == 1 && targets.missing == 0 && targets.values[0] == 7);
+    assert(targets.Complete() && targets.count == 1 && targets.values[0] == 7);
     targets.Add(0, 0);
     targets.Add(102, 4);
     targets.Add(103, 1);
-    assert(targets.count == 2 && targets.missing == 2 &&
+    assert(!targets.Complete() && targets.count == 2 && targets.missing == 2 &&
            targets.handles[1] == 102 && targets.values[1] == 4);
     std::puts("writer sync: fence policy, EINTR, deadline, timeline dedup and incomplete coverage passed");
 }
