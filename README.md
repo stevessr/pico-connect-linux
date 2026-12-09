@@ -113,11 +113,14 @@ driver.
 
 ## Development & Contributing
 
+If you are not using `nix develop`, install [cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/) in addition to the build dependencies.
+
 ```bash
 nix develop                 # or install the build dependencies listed above
 cargo build --release
 ./steamvr-driver/build.sh   # SteamVR driver (C++)
-cargo test
+cargo nextest run --locked
+cargo test --locked --doc   # Doctests are not supported by nextest
 ```
 
 - `src/` — server and GUI (Rust); `steamvr-driver/` — SteamVR driver (C++/Vulkan);
