@@ -115,7 +115,7 @@
             bash ./steamvr-driver/build.sh
           '';
 
-          # Network/loopback tests are verified via `cargo test`; skip sandbox-sensitive E2E in Nix build
+          # Network/loopback tests are verified via `cargo nextest run`; skip sandbox-sensitive E2E in Nix build
           doCheck = false;
 
           postInstall = ''
@@ -157,6 +157,7 @@
         packages = with pkgs; [
           rustc
           cargo
+          cargo-nextest
           rustfmt
           clippy
           gcc
