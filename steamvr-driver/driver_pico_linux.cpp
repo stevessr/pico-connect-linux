@@ -20,6 +20,7 @@
 #include "dp_direct_output.h"
 #include "nvenc_direct.h"
 #include "hand_gestures.h"
+#include "swap_index.h"
 #include "stream_aadt_spv.h"
 
 #include <algorithm>
@@ -674,6 +675,15 @@ public:
         auto sit = sem_of_.find(tex_handle);
         if (sit != sem_of_.end()) {
             sem_out = sit->second;
+            sem_of_.erase(sit);
+            // Several images can share one timeline semaphore: release it only with the
+            // last texture that still refers to it.
+            const bool still_used = std::any_of(sem_of_.begin(), sem_of_.end(),
+                                                [sem_out](const auto& e) { return e.second == sem_out; });
+            if (still_used) {
+                UnmapLocked(tex_handle);
+                return 0;
+            }
             UnmapLocked(sem_out);
             auto fit = fds_.find(sem_out);
             if (fit != fds_.end()) {
@@ -685,7 +695,6 @@ public:
                 }
                 fds_.erase(fit);
             }
-            sem_of_.erase(sit);
         }
         UnmapLocked(tex_handle);
         return sem_out;
@@ -1050,22 +1059,19 @@ public:
     void GetNextSwapTextureSetIndex(vr::SharedTextureHandle_t handles[2], uint32_t (*pIndices)[2]) {
         std::lock_guard<std::mutex> plk(present_mu_);
         if (!pIndices) return;
+        SwapSet* sets[2] = {};
         for (int eye = 0; eye < 2; ++eye) {
-            if (handles[eye] == 0) {
-                (*pIndices)[eye] = 0;
-                continue;
-            }
-            uint32_t idx = 0;
+            if (handles[eye] == 0) continue;
             for (auto& s : swap_sets_) {
                 if (s.handles[0] == handles[eye] || s.handles[1] == handles[eye] ||
                     s.handles[2] == handles[eye]) {
-                    idx = s.next_index;
-                    s.next_index = (s.next_index + 1) % 3;
+                    sets[eye] = &s;
                     break;
                 }
             }
-            (*pIndices)[eye] = idx;
         }
+        // Both eyes may name the same set (side-by-side or mono layers): advance it once.
+        NextStereoSwapIndices(sets[0], sets[1], *pIndices);
     }
 
     void SubmitLayer(const vr::IVRDriverDirectModeComponent::SubmitLayerPerEye_t (&perEye)[2]) {
