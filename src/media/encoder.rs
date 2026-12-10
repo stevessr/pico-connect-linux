@@ -51,6 +51,23 @@ pub struct VideoEncoderConfig {
     pub bit_depth_10: bool,
 }
 
+/// Whether an Annex-B access unit holds a random-access picture (H.264 IDR, H.265 IRAP).
+/// `None` for codecs this does not parse (AV1): the caller should not gate on it.
+pub fn annexb_is_keyframe(codec: VideoCodecType, au: &[u8]) -> Option<bool> {
+    let is_key = |header: u8| match codec {
+        VideoCodecType::KH264 => header & 0x1f == 5,
+        VideoCodecType::KH265 => (16..=21).contains(&((header >> 1) & 0x3f)),
+        _ => false,
+    };
+    if !matches!(codec, VideoCodecType::KH264 | VideoCodecType::KH265) {
+        return None;
+    }
+    Some(
+        au.windows(4)
+            .any(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && is_key(w[3])),
+    )
+}
+
 impl Default for VideoEncoderConfig {
     fn default() -> Self {
         Self {
@@ -761,5 +778,36 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert_eq!(&frames[0][..], &[0x12, 0x00, 0x00, 0x01, 0xAA]);
         assert_eq!(&frames[1][..], &[0x32, 0xBB, 0xCC]);
+    }
+}
+
+#[cfg(test)]
+mod keyframe_tests {
+    use super::*;
+
+    #[test]
+    fn annexb_keyframe_detection() {
+        let h264_idr = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x65, 9];
+        let h264_p = [0, 0, 0, 1, 0x41, 9, 9];
+        assert_eq!(
+            annexb_is_keyframe(VideoCodecType::KH264, &h264_idr),
+            Some(true)
+        );
+        assert_eq!(
+            annexb_is_keyframe(VideoCodecType::KH264, &h264_p),
+            Some(false)
+        );
+        // H.265: VPS (32) then IDR_W_RADL (19); TRAIL_R (1) is not a keyframe.
+        let h265_idr = [0, 0, 0, 1, 0x40, 1, 0, 0, 1, 0x26, 1, 7];
+        let h265_p = [0, 0, 1, 0x02, 1, 7];
+        assert_eq!(
+            annexb_is_keyframe(VideoCodecType::KH265, &h265_idr),
+            Some(true)
+        );
+        assert_eq!(
+            annexb_is_keyframe(VideoCodecType::KH265, &h265_p),
+            Some(false)
+        );
+        assert_eq!(annexb_is_keyframe(VideoCodecType::KAv1, &h264_idr), None);
     }
 }

@@ -23,7 +23,7 @@ use tracing::{debug, info, trace, warn};
 use crate::media::dynamic_packet::{
     DynamicExtension, PicoDynamicHeader, PoseHeader, serialize_dynamic_extension_packet,
 };
-use crate::media::encoder::{VideoEncoderConfig, spawn_raw_frame_encoder};
+use crate::media::encoder::{VideoEncoderConfig, annexb_is_keyframe, spawn_raw_frame_encoder};
 use crate::proto::ps_rpc::package_config::PackageType;
 use crate::proto::ps_rpc::{
     ControllerButtonEvent, ControllerStateEvent, DeviceBatteryVolumesEvent, DevicePose,
@@ -1895,6 +1895,11 @@ fn spawn_eye_encode_and_send(
         let mut fallback_frame_index: u32 = 1;
         let mut logged_first_sent = false;
         let mut logged_unbound = false;
+        let codec = cfg.codec;
+        // As on the direct NVENC path: after the channel changes (bind), send nothing until a
+        // keyframe, since the headset's decoder starts fresh on the new channel.
+        let mut last_ch = 0u8;
+        let mut awaiting_idr = true;
         loop {
             tokio::select! {
                 res = stop_rx.changed() => {
@@ -1908,6 +1913,25 @@ fn spawn_eye_encode_and_send(
                         debug!(eye = eye_name, channel = video_channel.load(Ordering::Relaxed), "VR eye encoder channel closed");
                         break;
                     };
+                    let tx_ch = video_channel.load(Ordering::Relaxed);
+                    if tx_ch == 0 {
+                        // the HMD has not bound this eye's stream yet
+                        if !logged_unbound {
+                            logged_unbound = true;
+                            info!(eye = eye_name, "dropping VR frames until the HMD binds this eye's stream");
+                        }
+                        continue;
+                    }
+                    if tx_ch != last_ch {
+                        last_ch = tx_ch;
+                        awaiting_idr = true;
+                    }
+                    if awaiting_idr {
+                        if annexb_is_keyframe(codec, &au) == Some(false) {
+                            continue;
+                        }
+                        awaiting_idr = false;
+                    }
                     let t_ms = now_ms();
                     let t_ns = now_ns();
                     let meta = maybe_meta.unwrap_or_else(|| {
@@ -1975,15 +1999,6 @@ fn spawn_eye_encode_and_send(
                             hdr.serialize(&au)
                         }
                     };
-                    let tx_ch = video_channel.load(Ordering::Relaxed);
-                    if tx_ch == 0 {
-                        // the HMD has not bound this eye's stream yet
-                        if !logged_unbound {
-                            logged_unbound = true;
-                            info!(eye = eye_name, "dropping VR frames until the HMD binds this eye's stream");
-                        }
-                        continue;
-                    }
                     if !logged_first_sent {
                         logged_first_sent = true;
                         info!(

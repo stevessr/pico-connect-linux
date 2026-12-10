@@ -194,6 +194,10 @@ pub struct ServerConfig {
 /// the session that replaced it.
 static DPVR_OUTPUT_OWNER: AtomicU64 = AtomicU64::new(0);
 
+/// How long a VR session waits for SetStreamingSessionParamResponse to bind the eye streams
+/// before sending on its own channel ids.
+const VR_BIND_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// True while a DP-VR session owns the PICO DP output.
 pub fn dpvr_output_held() -> bool {
     DPVR_OUTPUT_OWNER.load(Ordering::Acquire) != 0
@@ -4190,6 +4194,10 @@ impl PeerSession {
 
         // Register VR eye stream_ids so SetStreamingSessionParamResponse retargets both eyes
         // to the HMD's allocated remote channels and triggers an immediate IDR!
+        let unbound_fallback = [
+            (Arc::clone(&left_tx_ch), left_ch, left_kf_tx.clone()),
+            (Arc::clone(&right_tx_ch), right_ch, right_kf_tx.clone()),
+        ];
         self.video_tx_channels.insert(
             left_stream_id.clone(),
             (Arc::clone(&left_tx_ch), left_kf_tx),
@@ -4211,6 +4219,31 @@ impl PeerSession {
             gop: encode_fps,
             bit_depth_10: is_10bit,
         };
+        // The HMD normally binds both eyes within a few hundred ms. If it never answers, fall back
+        // to our own channel ids (what the server sent before binding existed) instead of
+        // sending nothing for the whole session.
+        {
+            let mut stop = stop_rx.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::time::sleep(VR_BIND_TIMEOUT) => {}
+                    _ = stop.wait_for(|s| *s) => return,
+                }
+                for (tx_ch, local_ch, kf_tx) in unbound_fallback {
+                    if tx_ch
+                        .compare_exchange(0, local_ch, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        warn!(
+                            channel = local_ch,
+                            "HMD did not bind a VR eye stream within {VR_BIND_TIMEOUT:?}; \
+                             sending on the local channel"
+                        );
+                        let _ = kf_tx.try_send(());
+                    }
+                }
+            });
+        }
         spawn_vr_stereo_streamer(
             left_tx_ch,
             right_tx_ch,
