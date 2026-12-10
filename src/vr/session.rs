@@ -1395,6 +1395,7 @@ pub fn spawn_vr_stereo_streamer(
             // the channel was (re)bound and the HMD decoder starts from scratch there.
             let mut last_ch = [0u8; 2];
             let mut awaiting_idr = [true; 2];
+            let mut logged_unbound = false;
             let mut stat_frames_l: u64 = 0;
             let mut stat_bytes_l: u64 = 0;
             let mut last_stat_at = Instant::now();
@@ -1464,7 +1465,12 @@ pub fn spawn_vr_stereo_streamer(
                                 rch.load(Ordering::Relaxed)
                             };
                             if tx_ch == 0 {
-                                continue; // the HMD has not bound this eye's stream yet
+                                // the HMD has not bound this eye's stream yet
+                                if !logged_unbound {
+                                    logged_unbound = true;
+                                    info!(eye = hdr.eye, "dropping VR frames until the HMD binds the eye streams (SetStreamingSessionParamResponse)");
+                                }
+                                continue;
                             }
                             let e = usize::from(!is_left);
                             if tx_ch != last_ch[e] {
@@ -1855,6 +1861,7 @@ fn spawn_eye_encode_and_send(
 
         let mut fallback_frame_index: u32 = 1;
         let mut logged_first_sent = false;
+        let mut logged_unbound = false;
         loop {
             tokio::select! {
                 res = stop_rx.changed() => {
@@ -1937,7 +1944,12 @@ fn spawn_eye_encode_and_send(
                     };
                     let tx_ch = video_channel.load(Ordering::Relaxed);
                     if tx_ch == 0 {
-                        continue; // the HMD has not bound this eye's stream yet
+                        // the HMD has not bound this eye's stream yet
+                        if !logged_unbound {
+                            logged_unbound = true;
+                            info!(eye = eye_name, "dropping VR frames until the HMD binds this eye's stream");
+                        }
+                        continue;
                     }
                     if !logged_first_sent {
                         logged_first_sent = true;
