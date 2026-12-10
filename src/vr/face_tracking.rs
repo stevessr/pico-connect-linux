@@ -417,10 +417,16 @@ pub struct OscFaceForwarder {
 
 impl OscFaceForwarder {
     pub fn new(target: SocketAddr, enabled: bool, discovery: SharedOscQueryDiscovery) -> Self {
-        let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok().and_then(|s| {
-            s.set_nonblocking(true).ok()?;
-            UdpSocket::from_std(s).ok()
-        });
+        let sock = match std::net::UdpSocket::bind("0.0.0.0:0") {
+            Ok(s) => s
+                .set_nonblocking(true)
+                .ok()
+                .and_then(|()| UdpSocket::from_std(s).ok()),
+            Err(e) => {
+                warn!("VRCFT OSC send socket bind failed: {e}");
+                None
+            }
+        };
         Self {
             sock,
             target,
@@ -577,54 +583,266 @@ async fn oscquery_http_get_json(addr: SocketAddr, path: &str) -> Option<serde_js
     serde_json::from_slice(body).ok()
 }
 
+/// The VRChat instance whose OSCQuery server we follow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VrchatInstance {
+    http: SocketAddr,
+    /// mDNS instance name (`VRChat-Client-XXXXXX`), or the OSCQuery `NAME` when found by probing.
+    name: String,
+}
+
+/// What one OSCQuery refresh saw.
+struct RefreshOutcome {
+    /// `/?HOST_INFO` answered: VRChat is alive.
+    alive: bool,
+}
+
+/// Fingerprint of an avatar's parameter set, so a periodic refresh only rebinds (and logs) when
+/// the avatar actually changed.
+fn avatar_fingerprint(params: &[vrcft::AvatarParam], full_face_tracking: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut keys: Vec<(&str, String)> = params
+        .iter()
+        .map(|p| (p.address.as_str(), format!("{:?}", p.ty)))
+        .collect();
+    keys.sort();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    keys.hash(&mut h);
+    full_face_tracking.hash(&mut h);
+    h.finish()
+}
+
 async fn refresh_vrchat_oscquery(
     http_addr: SocketAddr,
     discovery: &SharedOscQueryDiscovery,
     gen_counter: &mut u64,
-) {
+    fingerprint: &mut Option<u64>,
+) -> RefreshOutcome {
     // 1. Fetch HOST_INFO for VRChat's exact OSC UDP port
-    if let Some(hi) = oscquery_http_get_json(http_addr, "/?HOST_INFO").await {
-        let osc_ip = hi
-            .get("OSC_IP")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse::<IpAddr>().ok())
-            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
-        if let Some(osc_port) = hi.get("OSC_PORT").and_then(|v| v.as_u64())
-            && osc_port > 0
-            && osc_port <= 65535
-        {
-            let target = SocketAddr::new(osc_ip, osc_port as u16);
+    let Some(hi) = oscquery_http_get_json(http_addr, "/?HOST_INFO").await else {
+        return RefreshOutcome { alive: false };
+    };
+    let osc_ip = hi
+        .get("OSC_IP")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<IpAddr>().ok())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    if let Some(osc_port) = hi.get("OSC_PORT").and_then(|v| v.as_u64())
+        && osc_port > 0
+        && osc_port <= 65535
+    {
+        let target = SocketAddr::new(osc_ip, osc_port as u16);
+        let changed = {
             let mut d = discovery.write().unwrap();
-            if d.vrchat_osc_target != Some(target) {
-                info!(vrchat_osc = %target, oscquery = %http_addr, "discovered VRChat OSC endpoint via OSCQuery");
-                d.vrchat_osc_target = Some(target);
-            }
+            let changed = d.vrchat_osc_target != Some(target);
+            d.vrchat_osc_target = Some(target);
+            changed
+        };
+        if changed {
+            info!(vrchat_osc = %target, oscquery = %http_addr, "discovered VRChat OSC endpoint via OSCQuery");
+            log_osc_port_conflicts(target.port()).await;
         }
     }
 
     // 2. The worn avatar, read in parts like VRCFT's `OscQueryAvatarReader` (VRChat sends a
     //    wrong length for `/avatar` when the avatar name has non-ASCII characters).
-    if let Some(tree) = oscquery_http_get_json(http_addr, "/avatar/parameters").await {
-        let (params, _) = parse_oscquery_avatar(&tree);
-        let full_face_tracking =
-            oscquery_http_get_json(http_addr, "/avatar/avatarfullfacetracking")
-                .await
-                .and_then(|n| n.get("VALUE")?.get(0)?.as_bool())
-                .unwrap_or(false);
-        *gen_counter = gen_counter.wrapping_add(1).max(1);
-        let binding = vrcft::Binding::compile(&params, full_face_tracking, *gen_counter);
-        info!(
-            oscquery = %http_addr,
-            avatar_params = params.len(),
-            bound = binding.bound_count(),
-            full_face_tracking,
-            native_eye_gaze = binding.native_gaze,
-            native_eye_lid = binding.native_lid,
-            "VRCFT OSCQuery synced live VRChat avatar parameters"
-        );
-        info!(params = %binding.bound_names().join(","), "VRCFT parameters the avatar takes");
-        discovery.write().unwrap().avatar_params = Some(Arc::new(binding));
+    let Some(tree) = oscquery_http_get_json(http_addr, "/avatar/parameters").await else {
+        debug!(oscquery = %http_addr, "VRChat OSCQuery has no avatar parameters yet");
+        return RefreshOutcome { alive: true };
+    };
+    let (params, _) = parse_oscquery_avatar(&tree);
+    if params.is_empty() {
+        debug!(oscquery = %http_addr, "VRChat OSCQuery avatar parameter list is empty (avatar loading?)");
+        return RefreshOutcome { alive: true };
     }
+    let full_face_tracking = oscquery_http_get_json(http_addr, "/avatar/avatarfullfacetracking")
+        .await
+        .and_then(|n| n.get("VALUE")?.get(0)?.as_bool())
+        .unwrap_or(false);
+    let fp = avatar_fingerprint(&params, full_face_tracking);
+    let bound = discovery.read().unwrap().avatar_params.is_some();
+    if bound && *fingerprint == Some(fp) {
+        return RefreshOutcome { alive: true };
+    }
+    *fingerprint = Some(fp);
+    *gen_counter = gen_counter.wrapping_add(1).max(1);
+    let binding = vrcft::Binding::compile(&params, full_face_tracking, *gen_counter);
+    info!(
+        oscquery = %http_addr,
+        avatar_params = params.len(),
+        bound = binding.bound_count(),
+        full_face_tracking,
+        native_eye_gaze = binding.native_gaze,
+        native_eye_lid = binding.native_lid,
+        "VRCFT OSCQuery synced live VRChat avatar parameters"
+    );
+    info!(params = %binding.bound_names().join(","), "VRCFT parameters the avatar takes");
+    discovery.write().unwrap().avatar_params = Some(Arc::new(binding));
+    RefreshOutcome { alive: true }
+}
+
+/// `(pid, comm)` of every process holding a socket whose inode is in `inodes`.
+fn socket_owners(inodes: &std::collections::HashSet<u64>) -> Vec<(u32, String, u64)> {
+    let mut out = Vec::new();
+    let Ok(procs) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for p in procs.flatten() {
+        let Some(pid) = p.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(fds) = std::fs::read_dir(p.path().join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            let Ok(link) = std::fs::read_link(fd.path()) else {
+                continue;
+            };
+            let Some(inode) = link
+                .to_str()
+                .and_then(|l| l.strip_prefix("socket:["))
+                .and_then(|l| l.strip_suffix(']'))
+                .and_then(|l| l.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if inodes.contains(&inode) {
+                let comm = std::fs::read_to_string(p.path().join("comm"))
+                    .map(|c| c.trim_end().to_string())
+                    .unwrap_or_default();
+                out.push((pid, comm, inode));
+            }
+        }
+    }
+    out.sort();
+    out.dedup_by(|a, b| a.0 == b.0 && a.2 == b.2);
+    out
+}
+
+/// `(local port, inode)` of `/proc/net/{tcp,udp}{,6}` entries, optionally only in `state`
+/// (`0A` = TCP LISTEN).
+fn proc_net_sockets(kind: &str, state: Option<&str>) -> Vec<(u16, u64)> {
+    let mut out = Vec::new();
+    for file in [format!("/proc/net/{kind}"), format!("/proc/net/{kind}6")] {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        for line in text.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 10 || state.is_some_and(|st| cols[3] != st) {
+                continue;
+            }
+            let Some(port) = cols[1]
+                .rsplit_once(':')
+                .and_then(|(_, p)| u16::from_str_radix(p, 16).ok())
+            else {
+                continue;
+            };
+            if let Ok(inode) = cols[9].parse::<u64>()
+                && inode != 0
+            {
+                out.push((port, inode));
+            }
+        }
+    }
+    out
+}
+
+fn is_vrchat_process(comm: &str) -> bool {
+    comm.starts_with("VRChat") || comm.starts_with("wine")
+}
+
+/// Warn when other programs hold the UDP port VRChat receives OSC on (they would steal or race
+/// for the face tracking packets), or the default 9000 when VRChat had to use another port.
+async fn log_osc_port_conflicts(vrchat_port: u16) {
+    let owners = tokio::task::spawn_blocking(move || {
+        let socks = proc_net_sockets("udp", None);
+        let mut by_port = Vec::new();
+        for port in [vrchat_port, 9000] {
+            let inodes = socks
+                .iter()
+                .filter(|(p, _)| *p == port)
+                .map(|(_, i)| *i)
+                .collect();
+            by_port.push((port, socket_owners(&inodes)));
+        }
+        by_port
+    })
+    .await
+    .unwrap_or_default();
+    for (port, procs) in owners {
+        let others: Vec<String> = procs
+            .iter()
+            .filter(|(_, comm, _)| !is_vrchat_process(comm))
+            .map(|(pid, comm, _)| format!("{comm}({pid})"))
+            .collect();
+        if port == vrchat_port && !others.is_empty() {
+            warn!(port, holders = %others.join(","), "OSC port conflict: other programs also bound VRChat's OSC receive port");
+        } else if port == 9000 && vrchat_port != 9000 {
+            warn!(
+                vrchat_port,
+                holders = %others.join(","),
+                "VRChat is not receiving OSC on 9000 (port taken?); sending to the port its OSCQuery reports"
+            );
+        }
+    }
+}
+
+/// Find VRChat's OSCQuery server without mDNS: probe the TCP ports the VRChat / Wine processes
+/// listen on and keep the one whose `HOST_INFO` names a VRChat client.
+async fn probe_local_vrchat_oscquery() -> Option<VrchatInstance> {
+    let ports = tokio::task::spawn_blocking(|| {
+        let listening = proc_net_sockets("tcp", Some("0A"));
+        let inodes = listening.iter().map(|(_, i)| *i).collect();
+        let owners = socket_owners(&inodes);
+        let mut ports: Vec<u16> = listening
+            .iter()
+            .filter(|(_, inode)| {
+                owners
+                    .iter()
+                    .any(|(_, comm, i)| i == inode && is_vrchat_process(comm))
+            })
+            .map(|(p, _)| *p)
+            .collect();
+        ports.sort_unstable();
+        ports.dedup();
+        ports.truncate(64);
+        ports
+    })
+    .await
+    .unwrap_or_default();
+    for port in ports {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        if let Some(hi) = oscquery_http_get_json(addr, "/?HOST_INFO").await
+            && let Some(name) = hi.get("NAME").and_then(|n| n.as_str())
+            && name.starts_with("VRChat-Client")
+        {
+            return Some(VrchatInstance {
+                http: addr,
+                name: name.to_string(),
+            });
+        }
+    }
+    None
+}
+
+/// Switch to `inst` if it is a different VRChat instance than the one followed: the old avatar
+/// binding and OSC target belong to the previous instance and are dropped.
+fn follow_vrchat(
+    slot: &RwLock<Option<VrchatInstance>>,
+    discovery: &SharedOscQueryDiscovery,
+    inst: VrchatInstance,
+    via: &str,
+) {
+    let mut cur = slot.write().unwrap();
+    if cur.as_ref().map(|c| c.http) == Some(inst.http) {
+        return;
+    }
+    info!(instance = %inst.name, oscquery = %inst.http, via, "following VRChat OSCQuery instance");
+    *cur = Some(inst);
+    let mut d = discovery.write().unwrap();
+    d.vrchat_osc_target = None;
+    d.avatar_params = None;
 }
 
 /// Spawn bidirectional OSCQuery HTTP + mDNS (`_oscjson._tcp.local.`) service:
@@ -634,12 +852,13 @@ async fn refresh_vrchat_oscquery(
 pub fn spawn_vrcft_oscquery_service(
     mut stop_rx: watch::Receiver<bool>,
     discovery: SharedOscQueryDiscovery,
+    manual_refresh: Arc<Notify>,
 ) {
     tokio::spawn(async move {
         let listener = match TcpListener::bind("127.0.0.1:0").await {
             Ok(l) => l,
             Err(e) => {
-                debug!("OSCQuery HTTP bind failed: {e}");
+                warn!("VRCFT OSCQuery HTTP server bind failed (127.0.0.1:0): {e}");
                 return;
             }
         };
@@ -652,7 +871,7 @@ pub fn spawn_vrcft_oscquery_service(
         let osc_rx_sock = match UdpSocket::bind("127.0.0.1:0").await {
             Ok(s) => s,
             Err(e) => {
-                debug!("OSCQuery UDP listener bind failed: {e}");
+                warn!("VRCFT OSC receive socket bind failed (127.0.0.1:0): {e}");
                 return;
             }
         };
@@ -691,8 +910,16 @@ pub fn spawn_vrcft_oscquery_service(
         });
 
         // Start mDNS daemon: advertise our OSCQuery server AND browse for VRChat's OSCQuery server!
-        let mdns_guard = ServiceDaemon::new().ok();
-        let vrchat_http_addr: Arc<RwLock<Option<SocketAddr>>> = Arc::new(RwLock::new(None));
+        let mdns_guard = match ServiceDaemon::new() {
+            Ok(d) => Some(d),
+            Err(e) => {
+                warn!(
+                    "mDNS unavailable (UDP 5353 taken?): {e}; finding VRChat by probing its local ports only"
+                );
+                None
+            }
+        };
+        let vrchat: Arc<RwLock<Option<VrchatInstance>>> = Arc::new(RwLock::new(None));
 
         if let Some(mdns) = &mdns_guard {
             let host = format!("pico-vrcft-{http_port}.local.");
@@ -703,92 +930,146 @@ pub fn spawn_vrcft_oscquery_service(
                 "127.0.0.1",
                 http_port,
                 None,
-            ) {
-                let _ = mdns.register(info);
+            ) && let Err(e) = mdns.register(info)
+            {
+                warn!("mDNS register of the VRCFT OSCQuery service failed: {e}");
             }
 
-            if let Ok(browse_rx) = mdns.browse("_oscjson._tcp.local.") {
-                let mut browse_stop = stop_rx.clone();
-                let vrchat_addr_slot = Arc::clone(&vrchat_http_addr);
-                let notify_mdns = Arc::clone(&avatar_changed_notify);
-                let disc_browse = Arc::clone(&discovery);
-                tokio::spawn(async move {
-                    loop {
-                        tokio::select! {
-                            res = browse_stop.changed() => {
-                                if res.is_err() || *browse_stop.borrow() {
-                                    break;
+            match mdns.browse("_oscjson._tcp.local.") {
+                Err(e) => warn!("mDNS browse for VRChat OSCQuery failed: {e}"),
+                Ok(browse_rx) => {
+                    let mut browse_stop = stop_rx.clone();
+                    let vrchat_slot = Arc::clone(&vrchat);
+                    let notify_mdns = Arc::clone(&avatar_changed_notify);
+                    let disc_browse = Arc::clone(&discovery);
+                    tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                res = browse_stop.changed() => {
+                                    if res.is_err() || *browse_stop.borrow() {
+                                        break;
+                                    }
                                 }
-                            }
-                            ev = browse_rx.recv_async() => {
-                                match ev {
-                                    Ok(ServiceEvent::ServiceResolved(svc)) => {
-                                        let fullname = svc.get_fullname();
-                                        if fullname.starts_with("VRChat-Client-") {
-                                            let ip = svc
-                                                .get_addresses_v4()
-                                                .into_iter()
-                                                .next()
-                                                .map(|ip| IpAddr::V4(*ip))
-                                                .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
-                                            let port = svc.get_port();
-                                            if port > 0 {
-                                                let addr = SocketAddr::new(ip, port);
-                                                *vrchat_addr_slot.write().unwrap() = Some(addr);
-                                                notify_mdns.notify_one();
+                                ev = browse_rx.recv_async() => {
+                                    match ev {
+                                        Ok(ServiceEvent::ServiceResolved(svc)) => {
+                                            let fullname = svc.get_fullname();
+                                            if fullname.starts_with("VRChat-Client-") {
+                                                let ip = svc
+                                                    .get_addresses_v4()
+                                                    .into_iter()
+                                                    .next()
+                                                    .map(|ip| IpAddr::V4(*ip))
+                                                    .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                                                let port = svc.get_port();
+                                                if port > 0 {
+                                                    let inst = VrchatInstance {
+                                                        http: SocketAddr::new(ip, port),
+                                                        name: fullname.to_string(),
+                                                    };
+                                                    follow_vrchat(&vrchat_slot, &disc_browse, inst, "mDNS");
+                                                    notify_mdns.notify_one();
+                                                }
                                             }
                                         }
-                                    }
-                                    Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
-                                        if fullname.starts_with("VRChat-Client-") {
-                                            *vrchat_addr_slot.write().unwrap() = None;
-                                            let mut d = disc_browse.write().unwrap();
-                                            d.vrchat_osc_target = None;
-                                            d.avatar_params = None;
+                                        Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
+                                            // Only the instance we follow: a restarted VRChat's old
+                                            // instance often says goodbye after the new one appeared.
+                                            let mut slot = vrchat_slot.write().unwrap();
+                                            if slot.as_ref().is_some_and(|v| v.name == fullname) {
+                                                info!(instance = %fullname, "VRChat OSCQuery service went away");
+                                                *slot = None;
+                                                let mut d = disc_browse.write().unwrap();
+                                                d.vrchat_osc_target = None;
+                                                d.avatar_params = None;
+                                            }
                                         }
+                                        Ok(_) => {}
+                                        Err(_) => break,
                                     }
-                                    Ok(_) => {}
-                                    Err(_) => break,
                                 }
                             }
                         }
-                    }
-                });
+                    });
+                }
             }
         }
 
-        // Background task: query VRChat's OSCQuery HTTP server on discovery or `/avatar/change`
+        // Background task: follow VRChat's OSCQuery server. Refresh on discovery, `/avatar/change`
+        // and the GUI's manual refresh, and poll every 5 s: VRChat does not always send
+        // `/avatar/change` to us, and right after it starts its avatar tree is not there yet.
         {
             let mut query_stop = stop_rx.clone();
-            let vrchat_addr_slot = Arc::clone(&vrchat_http_addr);
+            let vrchat_slot = Arc::clone(&vrchat);
             let disc_q = Arc::clone(&discovery);
             let notify_q = Arc::clone(&avatar_changed_notify);
             tokio::spawn(async move {
                 let mut gen_counter: u64 = 0;
-                let mut tick = tokio::time::interval(Duration::from_secs(10));
+                let mut fingerprint: Option<u64> = None;
+                let mut dead_polls = 0u32;
+                let mut tick = tokio::time::interval(Duration::from_secs(5));
                 loop {
-                    let triggered = tokio::select! {
+                    let manual = tokio::select! {
                         res = query_stop.changed() => {
                             if res.is_err() || *query_stop.borrow() {
                                 break;
                             }
-                            false
+                            continue;
                         }
                         _ = notify_q.notified() => {
                             // Brief settle so VRChat finishes populating its new avatar OSCQuery tree
                             tokio::time::sleep(Duration::from_millis(250)).await;
+                            false
+                        }
+                        _ = manual_refresh.notified() => {
+                            info!("VRCFT OSCQuery refresh requested");
+                            fingerprint = None;
                             true
                         }
-                        _ = tick.tick() => {
-                            // Periodic retry if VRChat was discovered but avatar params weren't ready yet
-                            disc_q.read().unwrap().avatar_params.is_none()
-                        }
+                        _ = tick.tick() => false,
                     };
-                    if triggered {
-                        let addr_opt = *vrchat_addr_slot.read().unwrap();
-                        if let Some(http_addr) = addr_opt {
-                            refresh_vrchat_oscquery(http_addr, &disc_q, &mut gen_counter).await;
+                    let current = vrchat_slot.read().unwrap().clone();
+                    // Without an instance (or on a manual refresh), look for VRChat ourselves.
+                    if (current.is_none() || manual)
+                        && let Some(found) = probe_local_vrchat_oscquery().await
+                        && current.as_ref().map(|c| c.http) != Some(found.http)
+                    {
+                        follow_vrchat(&vrchat_slot, &disc_q, found, "local port probe");
+                    }
+                    let Some(inst) = vrchat_slot.read().unwrap().clone() else {
+                        if manual {
+                            warn!(
+                                "VRCFT refresh: VRChat OSCQuery not found (VRChat not running, or OSC disabled in VRChat?)"
+                            );
                         }
+                        continue;
+                    };
+                    if current.as_ref() != Some(&inst) {
+                        fingerprint = None;
+                        dead_polls = 0;
+                    }
+                    let outcome = refresh_vrchat_oscquery(
+                        inst.http,
+                        &disc_q,
+                        &mut gen_counter,
+                        &mut fingerprint,
+                    )
+                    .await;
+                    if outcome.alive {
+                        dead_polls = 0;
+                        continue;
+                    }
+                    dead_polls += 1;
+                    if dead_polls >= 3 {
+                        warn!(instance = %inst.name, oscquery = %inst.http, "VRChat OSCQuery stopped answering; forgetting it");
+                        let mut slot = vrchat_slot.write().unwrap();
+                        if slot.as_ref() == Some(&inst) {
+                            *slot = None;
+                            let mut d = disc_q.write().unwrap();
+                            d.vrchat_osc_target = None;
+                            d.avatar_params = None;
+                        }
+                        dead_polls = 0;
                     }
                 }
             });

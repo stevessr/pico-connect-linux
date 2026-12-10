@@ -207,6 +207,17 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                             .build(k),
                     ),
             ),
+            item(
+                k,
+                s.t(
+                    "重新查找 VRChat 并同步模型参数",
+                    "Find VRChat again and re-sync avatar parameters",
+                ),
+                Button::new(s.t("刷新 VRCFT", "Refresh VRCFT"))
+                    .variant(ButtonVariant::Outline)
+                    .on_press(|s: &mut Gui| s.refresh_vrcft())
+                    .build(k),
+            ),
         ],
     );
 

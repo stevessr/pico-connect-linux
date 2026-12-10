@@ -628,6 +628,8 @@ pub struct VrTrackingHub {
     dp_driver_modesets: AtomicU32,
     /// "Reconnect DP" pressed in the GUI; the DP-VR session picks it up.
     dp_reconnect_req: AtomicBool,
+    /// "Refresh VRCFT" pressed in the GUI; wakes the OSCQuery discovery.
+    osc_refresh: Arc<Notify>,
 }
 
 /// DP output states reported by `driver_pico_linux.so` (`DpDirectOutput::kStatus*`).
@@ -680,15 +682,17 @@ impl VrTrackingHub {
             dp_driver_status: AtomicU32::new(DP_STATUS_UNKNOWN),
             dp_driver_modesets: AtomicU32::new(0),
             dp_reconnect_req: AtomicBool::new(false),
+            osc_refresh: Arc::new(Notify::new()),
         });
 
         // Background VRCFT / OSC forwarder + bidirectional OSCQuery mDNS discovery
         let hub_weak = Arc::downgrade(&hub);
+        let osc_refresh = Arc::clone(&hub.osc_refresh);
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let mut fwd_stop = osc_stop_rx.clone();
             rt.spawn(async move {
                 let discovery = Arc::new(RwLock::new(OscQueryDiscoveryState::default()));
-                spawn_vrcft_oscquery_service(osc_stop_rx, Arc::clone(&discovery));
+                spawn_vrcft_oscquery_service(osc_stop_rx, Arc::clone(&discovery), osc_refresh);
                 let mut fwd = OscFaceForwarder::new(default_osc, true, discovery);
                 loop {
                     tokio::select! {
@@ -796,6 +800,11 @@ impl VrTrackingHub {
         let status = self.dp_driver_status.load(Ordering::Acquire);
         (status != DP_STATUS_UNKNOWN)
             .then(|| (status, self.dp_driver_modesets.load(Ordering::Acquire)))
+    }
+
+    /// Re-discover VRChat's OSCQuery server and re-sync the avatar parameters (GUI button).
+    pub fn request_osc_refresh(&self) {
+        self.osc_refresh.notify_one();
     }
 
     /// Ask the DP-VR session to reconnect the DP output (GUI button).

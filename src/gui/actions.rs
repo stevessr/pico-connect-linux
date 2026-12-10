@@ -358,6 +358,17 @@ impl Gui {
         });
     }
 
+    pub fn refresh_vrcft(&mut self) {
+        self.core.hub.request_osc_refresh();
+        let msg = self
+            .t(
+                "正在重新查找 VRChat OSCQuery（结果见日志）",
+                "Looking for VRChat OSCQuery again (see the log)",
+            )
+            .to_owned();
+        self.toast(msg, true);
+    }
+
     // ---- Displays ----------------------------------------------------------------------
 
     pub fn rescan_displays(&self) {
