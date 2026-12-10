@@ -56,7 +56,7 @@ fn sdk_1067_pose_timestamp(ts: i64) -> i64 {
     if ts > 0 && ts < 1_000_000_000_000_000_000 { ts } else { 0 }
 }
 
-fn now_ns() -> i64 {
+pub(super) fn now_ns() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -429,6 +429,8 @@ pub enum VrFrameSource {
     SteamVrOnly,
     /// Always render built-in 6DoF-reactive 3D test scene.
     TestScene,
+    /// Experimental native OpenVR compositor socket, with no fallback.
+    NativeOpenVr,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -2037,12 +2039,12 @@ impl VrTrackingHub {
 /// Exact render/capture-time pose metadata paired 1:1 with each raw frame sent into the encoder,
 /// ensuring accurate HMD Asynchronous TimeWarp (ATW) and exact left/right `frame_index` pairing!
 #[derive(Clone, Copy)]
-struct FramePoseMeta {
-    frame_index: u32,
-    pose: PoseHeader,
-    pose_ts: i64,
-    capture_ns: i64,
-    gaze: [f32; 2],
+pub(super) struct FramePoseMeta {
+    pub(super) frame_index: u32,
+    pub(super) pose: PoseHeader,
+    pub(super) pose_ts: i64,
+    pub(super) capture_ns: i64,
+    pub(super) gaze: [f32; 2],
 }
 
 /// Spawn synchronized dual-eye VR streaming (`left_eye` + `right_eye`):
@@ -2105,8 +2107,8 @@ pub fn spawn_vr_stereo_streamer(
         });
     }
 
-    // Primary zero-copy receiver: reads directly-encoded NVENC eye frames from `vr-encoded.sock`
-    if frame_source != VrFrameSource::TestScene {
+    // Primary zero-copy receiver (SteamVR modes only): reads directly-encoded NVENC eye frames from `vr-encoded.sock`
+    if matches!(frame_source, VrFrameSource::Auto | VrFrameSource::SteamVrOnly) {
         let lch = Arc::clone(&left_channel);
         let rch = Arc::clone(&right_channel);
         let hub_c = Arc::clone(&hub);
@@ -2371,7 +2373,7 @@ pub fn spawn_vr_stereo_streamer(
     // Delayed fallback launcher: only spawns SHM + FFmpeg/VAAPI if direct NVENC hasn't activated
     // within 2.5s (or immediately if `VrFrameSource::TestScene` is requested).
     tokio::spawn(async move {
-        if frame_source != VrFrameSource::TestScene {
+        if matches!(frame_source, VrFrameSource::Auto | VrFrameSource::SteamVrOnly) {
             let mut stop_wait = stop_rx.clone();
             tokio::select! {
                 _ = stop_wait.changed() => {
@@ -2387,8 +2389,9 @@ pub fn spawn_vr_stereo_streamer(
             info!("{}", crate::i18n::tr("direct NVENC not active after 2.5s -> starting SHM/FFmpeg VR fallback pipeline", "2.5s 后直通 NVENC 仍未激活 -> 启动 SHM/FFmpeg VR 回退管线"));
         }
 
-        let (left_raw_tx, left_raw_rx) = mpsc::channel::<(Vec<u8>, FramePoseMeta)>(3);
-        let (right_raw_tx, right_raw_rx) = mpsc::channel::<(Vec<u8>, FramePoseMeta)>(3);
+        let queue = if frame_source == VrFrameSource::NativeOpenVr { 1 } else { 3 };
+        let (left_raw_tx, left_raw_rx) = mpsc::channel::<(Vec<u8>, FramePoseMeta)>(queue);
+        let (right_raw_tx, right_raw_rx) = mpsc::channel::<(Vec<u8>, FramePoseMeta)>(queue);
 
         spawn_eye_encode_and_send(
             "left_eye",
@@ -2414,6 +2417,13 @@ pub fn spawn_vr_stereo_streamer(
             fb_rkf_rx,
             fb_stop_rx.clone(),
         );
+
+        if frame_source == VrFrameSource::NativeOpenVr {
+            if let Err(e) = super::native_openvr::receive(
+                per_eye_cfg.width, per_eye_cfg.height, left_raw_tx, right_raw_tx, fb_stop_rx,
+            ).await { warn!(%e, "native OpenVR frame receiver failed"); }
+            return;
+        }
 
         let w = per_eye_cfg.width as usize;
         let h = per_eye_cfg.height as usize;

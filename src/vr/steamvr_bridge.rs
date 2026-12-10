@@ -289,15 +289,21 @@ pub struct ShmFrameHeader {
 
 /// Spawn the binary Unix socket bridge server talking to `driver_pico_linux.so` inside `vrserver`.
 pub fn spawn_steamvr_driver_bridge(
+    native: bool,
     hub: Arc<VrTrackingHub>,
     haptic_tx: broadcast::Sender<ControllerVibrationEvent>,
     driver_connected_tx: watch::Sender<bool>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
-        let sock_path = bridge_socket_path();
-        let _ = std::fs::remove_file(&sock_path);
-        let listener = match UnixListener::bind(&sock_path) {
+        let sock_path = if native { super::native_openvr::tracking_path() } else { bridge_socket_path() };
+        let bind = if native {
+            super::native_openvr::bind_local(&sock_path).await
+        } else {
+            let _ = std::fs::remove_file(&sock_path);
+            UnixListener::bind(&sock_path)
+        };
+        let listener = match bind {
             Ok(l) => l,
             Err(e) => {
                 warn!(path = %sock_path.display(), err = %e, "{}", crate::i18n::tr("failed to bind SteamVR driver bridge socket", "绑定 SteamVR 驱动桥接套接字失败"));
@@ -307,7 +313,7 @@ pub fn spawn_steamvr_driver_bridge(
         let bound_id = std::fs::metadata(&sock_path)
             .ok()
             .map(|m| (m.dev(), m.ino()));
-        info!(path = %sock_path.display(), "{}", crate::i18n::tr("SteamVR OpenVR driver bridge socket listening", "SteamVR OpenVR 驱动桥接套接字正在监听"));
+        info!(path = %sock_path.display(), native, "{}", crate::i18n::tr("SteamVR OpenVR driver bridge socket listening", "SteamVR OpenVR 驱动桥接套接字正在监听"));
 
         let conn_gen = Arc::new(AtomicU64::new(0));
 
@@ -321,6 +327,7 @@ pub fn spawn_steamvr_driver_bridge(
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((stream, _)) => {
+                            if native && !stream.peer_cred().is_ok_and(|c| c.uid() == unsafe { libc::geteuid() }) { continue; }
                             let my_gen = conn_gen.fetch_add(1, Ordering::AcqRel) + 1;
                             info!(gen = my_gen, "{}", crate::i18n::tr("SteamVR driver_pico_linux.so connected!", "SteamVR driver_pico_linux.so 已连接！"));
                             let _ = driver_connected_tx.send(true);

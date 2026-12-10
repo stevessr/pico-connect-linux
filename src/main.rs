@@ -68,6 +68,7 @@ enum PackageArg {
 enum VrSourceArg {
     Auto,
     Steamvr,
+    NativeOpenvr,
     Test,
 }
 
@@ -771,6 +772,7 @@ async fn main() -> anyhow::Result<()> {
         vr_frame_source: match args.vr_source {
             VrSourceArg::Auto => VrFrameSource::Auto,
             VrSourceArg::Steamvr => VrFrameSource::SteamVrOnly,
+            VrSourceArg::NativeOpenvr => VrFrameSource::NativeOpenVr,
             VrSourceArg::Test => VrFrameSource::TestScene,
         },
         enable_face_tracking: !args.no_face_tracking,

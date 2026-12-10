@@ -439,11 +439,13 @@ impl RuntimeHandle {
         if let Ok(mut guard) = self.live_cfg.write() {
             let running_version = guard.app_version_name.clone();
             let running_package = guard.package_type;
+            let running_source = guard.vr_frame_source;
             let running_experimental = guard.experimental_1067_dynamic_extension;
             *guard = cfg.clone();
             guard.app_version_name = running_version;
             // Packetization is a restart-bound setting, never a live stream mutation.
             guard.package_type = running_package;
+            guard.vr_frame_source = running_source;
             guard.experimental_1067_dynamic_extension = running_experimental;
             guard.restrict_protocol_features(None);
         }
@@ -466,7 +468,9 @@ impl RuntimeHandle {
             self.vr_hub.set_render_resolution(eff_w, eff_h);
             self.vr_hub.set_dp_mode(dp_mode, cfg.dpvr_rotation);
             self.vr_hub.set_refresh_rate(eff_fps as f32);
-            let _ = write_driver_full_config(eff_w, eff_h, eff_fps, dp_mode, cfg.dpvr_rotation);
+            if cfg.vr_frame_source != crate::vr::session::VrFrameSource::NativeOpenVr {
+                let _ = write_driver_full_config(eff_w, eff_h, eff_fps, dp_mode, cfg.dpvr_rotation);
+            }
         }
         self.send_tracking_cmd(TrackingControlCmd::UpdateVrConfig {
             dpvr_mode: cfg.dpvr_mode,
@@ -562,6 +566,8 @@ pub async fn start_server_runtime(
     let mut cfg = cfg;
     // Keep saved GUI preferences intact; enforce the selected legacy profile on the runtime copy.
     cfg.restrict_protocol_features(None);
+    let native_openvr = cfg.vr_frame_source == crate::vr::session::VrFrameSource::NativeOpenVr;
+    anyhow::ensure!(!native_openvr || !cfg.dpvr_mode, "native OpenVR currently requires wireless VR (no DP-VR)");
     // Undo audio default-device switching left behind by a server that exited while streaming.
     crate::media::audio::recover_audio_routing().await;
     crate::desktop::display::set_primary_display(cfg.primary_display.clone());
@@ -573,28 +579,29 @@ pub async fn start_server_runtime(
     vr_hub.set_refresh_rate(eff_fps as f32);
     vr_hub.set_render_resolution(eff_w, eff_h);
     vr_hub.set_dp_mode(dp_mode, cfg.dpvr_rotation);
-    let _ = write_driver_full_config(eff_w, eff_h, eff_fps, dp_mode, cfg.dpvr_rotation);
-    if let Err(e) = crate::vr::steamvr_install::write_stream_live_gaze(cfg.stream_live_gaze) {
-        warn!("failed to write the streaming gaze setting for the SteamVR driver: {e}");
+    if !native_openvr {
+        let _ = write_driver_full_config(eff_w, eff_h, eff_fps, dp_mode, cfg.dpvr_rotation);
+        if let Err(e) = crate::vr::steamvr_install::write_stream_live_gaze(cfg.stream_live_gaze) {
+            warn!("failed to write the streaming gaze setting for the SteamVR driver: {e}");
+        }
+        if let Err(e) = crate::vr::steamvr_install::write_hand_gestures(&cfg.hand_gestures) {
+            warn!(err = %e, "{}", crate::i18n::tr("failed to write hand gesture settings for the SteamVR driver", "写入 SteamVR 驱动手势设置失败"));
+        }
+        // Keep an installed driver in sync with this build (a stale one drops every tracking packet).
+        if let Some(msg) = crate::vr::steamvr_install::refresh_installed_driver_logged()
+            && let Ok(mut guard) = status.write()
+        {
+            guard.push_log(msg);
+        }
+        // The headset may start SteamVR itself; keep the installed input profiles current.
+        if crate::vr::steamvr_install::installed_driver_dir()
+            .join("driver.vrdrivermanifest")
+            .exists()
+            && let Err(e) = crate::vr::steamvr_install::ensure_driver_input_profiles()
+        {
+            warn!(err = %e, "{}", crate::i18n::tr("failed to refresh SteamVR input profiles", "刷新 SteamVR 输入配置文件失败"));
+        }
     }
-    if let Err(e) = crate::vr::steamvr_install::write_hand_gestures(&cfg.hand_gestures) {
-        warn!(err = %e, "{}", crate::i18n::tr("failed to write hand gesture settings for the SteamVR driver", "写入 SteamVR 驱动手势设置失败"));
-    }
-    // Keep an installed driver in sync with this build (a stale one drops every tracking packet).
-    if let Some(msg) = crate::vr::steamvr_install::refresh_installed_driver_logged()
-        && let Ok(mut guard) = status.write()
-    {
-        guard.push_log(msg);
-    }
-    // The headset may start SteamVR itself; keep the installed input profiles current.
-    if crate::vr::steamvr_install::installed_driver_dir()
-        .join("driver.vrdrivermanifest")
-        .exists()
-        && let Err(e) = crate::vr::steamvr_install::ensure_driver_input_profiles()
-    {
-        warn!(err = %e, "{}", crate::i18n::tr("failed to refresh SteamVR input profiles", "刷新 SteamVR 输入配置文件失败"));
-    }
-
     let live_cfg = Arc::new(RwLock::new(cfg.clone()));
 
     let vdisp_mgr = VirtualDisplayManager::with_max_displays(cfg.max_virtual_displays);
@@ -671,24 +678,26 @@ pub async fn start_server_runtime(
 
     // Ensure SteamVR OpenVR driver (`driver_pico_linux.so`) is installed, registered in
     // openvrpaths.vrpath, and unblocked in steamvr.vrsettings before SteamVR starts.
-    tokio::spawn(async {
-        match tokio::task::spawn_blocking(ensure_steamvr_driver_ready).await {
-            Ok(Ok(true)) => {
-                info!("{}", crate::i18n::tr("SteamVR driver (driver_pico_linux.so) installed/registered/enabled cleanly", "SteamVR 驱动 (driver_pico_linux.so) 已完成安装、注册并启用"));
+    if !native_openvr {
+        tokio::spawn(async {
+            match tokio::task::spawn_blocking(ensure_steamvr_driver_ready).await {
+                Ok(Ok(true)) => {
+                    info!("{}", crate::i18n::tr("SteamVR driver (driver_pico_linux.so) installed/registered/enabled cleanly", "SteamVR 驱动 (driver_pico_linux.so) 已完成安装、注册并启用"));
+                }
+                Ok(Ok(false)) => {}
+                Ok(Err(e)) => {
+                    warn!(err = %e, "{}", crate::i18n::tr("SteamVR driver auto-setup skipped; run `./steamvr-driver/build.sh` if SteamVR cannot find PICO HMD", "已跳过 SteamVR 驱动自动配置；若 SteamVR 找不到 PICO 头显请运行 `./steamvr-driver/build.sh`"));
+                }
+                Err(e) => {
+                    warn!(err = %e, "{}", crate::i18n::tr("SteamVR driver auto-setup task panicked", "SteamVR 驱动自动配置任务发生异常"));
+                }
             }
-            Ok(Ok(false)) => {}
-            Ok(Err(e)) => {
-                warn!(err = %e, "{}", crate::i18n::tr("SteamVR driver auto-setup skipped; run `./steamvr-driver/build.sh` if SteamVR cannot find PICO HMD", "已跳过 SteamVR 驱动自动配置；若 SteamVR 找不到 PICO 头显请运行 `./steamvr-driver/build.sh`"));
-            }
-            Err(e) => {
-                warn!(err = %e, "{}", crate::i18n::tr("SteamVR driver auto-setup task panicked", "SteamVR 驱动自动配置任务发生异常"));
-            }
-        }
-    });
-
+        });
+    }
     // Start SteamVR OpenVR driver bridge socket (`~/.local/share/pico-connect-linux/vr-bridge.sock`)
     let (driver_conn_tx, mut driver_conn_rx) = watch::channel(false);
     spawn_steamvr_driver_bridge(
+        native_openvr,
         Arc::clone(&vr_hub),
         haptic_tx.clone(),
         driver_conn_tx,

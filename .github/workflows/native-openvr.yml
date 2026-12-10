@@ -1,0 +1,26 @@
+name: Native OpenVR experiment
+on:
+  push:
+    branches: [exp/native-openvr]
+    paths: ['native-openvr/**', '.github/workflows/native-openvr.yml', 'src/vr/**', 'src/session.rs', 'src/runtime.rs', 'src/main.rs']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vulkan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -qq && sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers
+      - name: Test OpenVR loader, Vulkan eye images and local PICO IPC
+        shell: bash
+        run: |
+          native-openvr/setup-sdk.sh "$RUNNER_TEMP/pico-sdk"
+          export OPENVR_SDK="$RUNNER_TEMP/pico-sdk/openvr"
+          export OPENVR_ABI_DIR="$RUNNER_TEMP/pico-sdk/abi"
+          export JSON_INCLUDE="$RUNNER_TEMP/pico-sdk/json"
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          native-openvr/test.sh

@@ -3813,7 +3813,7 @@ impl PeerSession {
                     let _ = self
                         .send_switch_notify(event_types::UPDATE_STEAMVR_STATE, &ev)
                         .await;
-                } else {
+                } else if self.cfg.vr_frame_source != VrFrameSource::NativeOpenVr {
                     if let Some(msg) = crate::vr::steamvr_install::refresh_installed_driver_logged()
                     {
                         push_runtime_log(&self.status, msg);
@@ -5868,10 +5868,8 @@ impl PeerSession {
             VideoCodecType::KAv1 => 3u32,
             _ => 2u32,
         };
-        let use_direct_nvenc = matches!(
-            self.cfg.encoder_backend,
-            EncoderBackend::Auto | EncoderBackend::Nvenc
-        );
+        let use_direct_nvenc = self.cfg.vr_frame_source != VrFrameSource::NativeOpenVr
+            && matches!(self.cfg.encoder_backend, EncoderBackend::Auto | EncoderBackend::Nvenc);
         let hub_codec_id = if use_direct_nvenc { enc_codec_id } else { 4 };
         self.vr_hub.set_stream_encoder(hub_codec_id, per_eye_bitrate);
         self.vr_abr_target_per_eye_kbps = per_eye_bitrate;
