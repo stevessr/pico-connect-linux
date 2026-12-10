@@ -87,6 +87,12 @@ vec4 fetch_linear(vec2 uv) {
     return rgba;
 }
 
+// Averaging taps of an overlay must weight colour by alpha: a transparent texel's colour is
+// meaningless (often black) and would darken the overlay's edges.
+vec4 premul(vec4 c) {
+    return vec4(c.rgb * c.a, c.a);
+}
+
 void main() {
     vec2 g = clamp(pc.gaze, vec2(0.375), vec2(0.625));
     vec2 screen_uv = vec2(
@@ -113,7 +119,7 @@ void main() {
         const float o[2] = float[2](-0.25, 0.25);
         for (int j = 0; j < 2; ++j) {
             for (int i = 0; i < 2; ++i) {
-                acc += fetch_linear(clamp(sample_uv + dx * o[i] + dy * o[j], vec2(0.0), vec2(1.0)));
+                acc += premul(fetch_linear(clamp(sample_uv + dx * o[i] + dy * o[j], vec2(0.0), vec2(1.0))));
             }
         }
         acc *= 0.25;
@@ -122,10 +128,14 @@ void main() {
         const float o[4] = float[4](-0.375, -0.125, 0.125, 0.375);
         for (int j = 0; j < 4; ++j) {
             for (int i = 0; i < 4; ++i) {
-                acc += fetch_linear(clamp(sample_uv + dx * o[i] + dy * o[j], vec2(0.0), vec2(1.0)));
+                acc += premul(fetch_linear(clamp(sample_uv + dx * o[i] + dy * o[j], vec2(0.0), vec2(1.0))));
             }
         }
         acc *= 0.0625;
+    }
+    if (max_span > 1.25) {
+        // Back to straight alpha for the SRC_ALPHA / ONE_MINUS_SRC_ALPHA blend.
+        acc.rgb = acc.a > 1e-5 ? acc.rgb / acc.a : vec3(0.0);
     }
 
     out_color = acc;
