@@ -62,6 +62,13 @@ impl DefaultKind {
             DefaultKind::Source => "default.configured.audio.source",
         }
     }
+    /// The default WirePlumber actually uses (the configured one if it exists, else its pick).
+    fn effective_key(self) -> &'static str {
+        match self {
+            DefaultKind::Sink => "default.audio.sink",
+            DefaultKind::Source => "default.audio.source",
+        }
+    }
     fn state_key(self) -> &'static str {
         match self {
             DefaultKind::Sink => "sink",
@@ -115,13 +122,18 @@ fn save_routing_state(map: &serde_json::Map<String, serde_json::Value>) {
 
 /// Configured default node name from the PipeWire `default` metadata.
 async fn get_configured_default(kind: DefaultKind) -> Option<String> {
+    get_default_entry(kind.key()).await
+}
+
+/// Node name stored under `key` in the PipeWire `default` metadata.
+async fn get_default_entry(key: &str) -> Option<String> {
     let out = Command::new("pw-metadata")
-        .args(["-n", "default", "0", kind.key()])
+        .args(["-n", "default", "0", key])
         .output()
         .await
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().find(|l| l.contains(kind.key()))?;
+    let line = text.lines().find(|l| l.contains(&format!("key:'{key}'")))?;
     let v = line.split("value:'").nth(1)?.split("' type:").next()?;
     serde_json::from_str::<serde_json::Value>(v)
         .ok()?
@@ -140,6 +152,17 @@ async fn set_configured_default(kind: DefaultKind, name: Option<&str>) {
                 .await
         }
         None => {
+            // Deleting the key makes PipeWire report it with a NULL value, and SteamVR's
+            // vrserver (CVRPipewireAppManager) passes that value straight to strstr() and
+            // crashes. Only delete while no vrserver is running; otherwise leave it set.
+            if vrserver_running() {
+                warn!(
+                    key = kind.key(),
+                    "no previous default to restore and SteamVR is running; leaving it set \
+                     (deleting it crashes vrserver)"
+                );
+                return;
+            }
             Command::new("pw-metadata")
                 .args(["-n", "default", "-d", "0", kind.key()])
                 .output()
@@ -162,7 +185,12 @@ async fn acquire_default(kind: DefaultKind, node: &str) {
     if route.refs > 1 {
         return;
     }
-    let prev = get_configured_default(kind).await;
+    // Without a configured default, remember the one in use so that restoring never has to
+    // delete the key (see set_configured_default).
+    let prev = match get_configured_default(kind).await.filter(|p| p != node) {
+        Some(p) => Some(p),
+        None => get_default_entry(kind.effective_key()).await,
+    };
     // Don't save ourselves (e.g. a crashed session left our node configured).
     route.saved = prev.filter(|p| p != node);
     let mut state = load_routing_state();
@@ -201,6 +229,17 @@ async fn release_default(kind: DefaultKind, node: &str) {
     let mut state = load_routing_state();
     state.remove(kind.state_key());
     save_routing_state(&state);
+}
+
+fn vrserver_running() -> bool {
+    std::fs::read_dir("/proc")
+        .map(|dir| {
+            dir.flatten().any(|e| {
+                std::fs::read_to_string(e.path().join("comm"))
+                    .is_ok_and(|c| c.trim_end() == "vrserver")
+            })
+        })
+        .unwrap_or(false)
 }
 
 /// Restore defaults left switched to the headset devices by a server that exited while
