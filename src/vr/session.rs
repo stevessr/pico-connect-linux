@@ -1073,7 +1073,11 @@ impl VrTrackingHub {
             for b in &ev.device_battery_volume {
                 let percent = battery_reading(b.active, b.battery_percent);
                 match DeviceType::try_from(b.device_type).ok() {
-                    Some(DeviceType::KDeviceTypeHead) => st.hmd_battery_percent = percent,
+                    // The headset always reports itself; its entry was never gated on `active`
+                    // before and is not known to set it, so only the range is checked.
+                    Some(DeviceType::KDeviceTypeHead) => {
+                        st.hmd_battery_percent = battery_reading(true, b.battery_percent)
+                    }
                     // The headset tags each controller with hand_side; the list order is not fixed.
                     Some(DeviceType::KDeviceTypeHandController) => {
                         match b.hand_side.and_then(|v| SideType::try_from(v).ok()) {
