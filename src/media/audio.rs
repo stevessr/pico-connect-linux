@@ -3,15 +3,18 @@
 //! Verified from `BuildAudioStreamParam` & `AudioSenderDynamic::SendAudioData`:
 //! - Format: PCM (`kPcm = 1`), 48000 Hz, 16-bit signed little-endian (`s16le`), 2 channels (stereo).
 //! - Wire framing: raw PCM chunks sent directly over the allocated audio channel.
-//! - Linux integration (PipeWire native tools only, no `pactl`):
-//!   - PC -> HMD speaker: by default a `pw-cat --record` stream is exposed as an `Audio/Sink`
-//!     device ("PICO Headset") and made the default output while streaming, so audio plays only in
-//!     the headset. With `keep_pc_output` it instead records the current default sink's monitor
-//!     (audio plays on both).
-//!   - HMD mic -> PC: a `pw-cat --playback` stream is exposed as an `Audio/Source` device
-//!     ("PICO Headset Microphone"), made the default input while streaming unless `keep_pc_mic`.
-//!   - Both devices live exactly as long as the stream; previous defaults are restored on stop
-//!     (and on the next start if the server died while streaming).
+//! - Linux integration:
+//!   - PC -> HMD speaker: by default a null sink ("PICO Headset") is made the default output while
+//!     streaming and its monitor is recorded with `pw-cat`, so audio plays only in the headset.
+//!     With `keep_pc_output` it instead records the current default sink's monitor (audio plays
+//!     on both).
+//!   - HMD mic -> PC: a pipe source ("PICO Headset Microphone") fed through a FIFO, made the
+//!     default input while streaming unless `keep_pc_mic`.
+//!   - Both devices are pipewire-pulse modules (`pactl`) that are never removed at runtime: they
+//!     are created on first use, reused afterwards (also by a restarted server), and only removed
+//!     by hand (`remove_headset_devices`). Apps whose device disappears (VRChat under Proton) hang.
+//!     Sessions only switch the defaults; previous defaults are restored on stop (and on the next
+//!     start if the server died while streaming).
 
 use std::os::fd::{AsRawFd, RawFd};
 use std::process::Stdio;
@@ -312,8 +315,139 @@ async fn publish_audio_nodes() {
     }
 }
 
-/// Make a `pw-cat` child die with the server: its virtual device must not outlive us (e.g. when
-/// the GUI exits without dropping the runtime).
+/// FIFO the headset microphone pipe source reads from.
+fn mic_fifo_path() -> std::path::PathBuf {
+    pico_data_dir().join("headset-mic.fifo")
+}
+
+/// Run `pactl`; stdout on success.
+async fn pactl(args: &[&str]) -> Option<String> {
+    let out = Command::new("pactl").args(args).output().await;
+    match out {
+        Ok(o) if o.status.success() => Some(String::from_utf8_lossy(&o.stdout).into_owned()),
+        Ok(o) => {
+            warn!(?args, stderr = %String::from_utf8_lossy(&o.stderr).trim(), "pactl failed");
+            None
+        }
+        Err(e) => {
+            warn!(?args, "pactl unavailable: {e}");
+            None
+        }
+    }
+}
+
+/// Whether a sink or source (`list` = "sinks" / "sources") named `name` exists.
+async fn device_exists(list: &str, name: &str) -> bool {
+    pactl(&["list", "short", list])
+        .await
+        .is_some_and(|out| out.lines().any(|l| l.split('\t').nth(1) == Some(name)))
+}
+
+/// Serializes creating / removing the headset devices.
+fn devices_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Make sure the "PICO Headset" null sink exists (reused if present, never removed here).
+async fn ensure_headset_speaker() -> bool {
+    let _g = devices_lock().lock().await;
+    if device_exists("sinks", HEADSET_SPEAKER_NODE).await {
+        return true;
+    }
+    let name = format!("sink_name={HEADSET_SPEAKER_NODE}");
+    let ok = pactl(&[
+        "load-module",
+        "module-null-sink",
+        &name,
+        "rate=48000",
+        "channels=2",
+        "sink_properties=device.description=\"PICO Headset\"",
+    ])
+    .await
+    .is_some();
+    if ok {
+        info!(
+            node = HEADSET_SPEAKER_NODE,
+            "created PICO headset speaker device"
+        );
+    }
+    ok
+}
+
+/// Make sure the "PICO Headset Microphone" pipe source exists (reused if present, never removed
+/// here); returns the FIFO feeding it.
+async fn ensure_headset_mic() -> Option<std::path::PathBuf> {
+    let _g = devices_lock().lock().await;
+    let fifo = mic_fifo_path();
+    let have_fifo = std::fs::metadata(&fifo).is_ok_and(|m| {
+        use std::os::unix::fs::FileTypeExt;
+        m.file_type().is_fifo()
+    });
+    if device_exists("sources", HEADSET_MIC_NODE).await {
+        if have_fifo {
+            return Some(fifo);
+        }
+        warn!(
+            node = HEADSET_MIC_NODE,
+            "a headset microphone device without our FIFO exists (another PICO Connect?); adding ours"
+        );
+    }
+    let name = format!("source_name={HEADSET_MIC_NODE}");
+    let file = format!("file={}", fifo.display());
+    pactl(&[
+        "load-module",
+        "module-pipe-source",
+        &name,
+        &file,
+        "format=s16le",
+        "rate=48000",
+        "channels=2",
+        "source_properties=device.description=\"PICO Headset Microphone\"",
+    ])
+    .await?;
+    info!(node = HEADSET_MIC_NODE, fifo = %fifo.display(), "created PICO headset microphone device");
+    Some(fifo)
+}
+
+/// Remove the headset devices (manual only: apps using them lose their device). Defaults that
+/// point at them go back to the ones saved when streaming started. Returns how many were removed.
+pub async fn remove_headset_devices() -> usize {
+    let _g = devices_lock().lock().await;
+    let state = load_routing_state();
+    for (kind, node) in [
+        (DefaultKind::Sink, HEADSET_SPEAKER_NODE),
+        (DefaultKind::Source, HEADSET_MIC_NODE),
+    ] {
+        if get_configured_default(kind).await.as_deref() == Some(node) {
+            let saved = state.get(kind.state_key()).and_then(|v| v.as_str());
+            set_configured_default(kind, saved).await;
+        }
+    }
+    let Some(modules) = pactl(&["list", "short", "modules"]).await else {
+        return 0;
+    };
+    let speaker = format!("sink_name={HEADSET_SPEAKER_NODE}");
+    let mic = format!("source_name={HEADSET_MIC_NODE}");
+    let mut removed = 0;
+    for line in modules.lines() {
+        let mut cols = line.split('\t');
+        let (Some(id), Some(module), args) = (cols.next(), cols.next(), cols.next().unwrap_or(""))
+        else {
+            continue;
+        };
+        let ours = (module == "module-null-sink" && args.split_whitespace().any(|a| a == speaker))
+            || (module == "module-pipe-source" && args.split_whitespace().any(|a| a == mic));
+        if ours && pactl(&["unload-module", id]).await.is_some() {
+            removed += 1;
+        }
+    }
+    info!(removed, "removed PICO headset audio devices");
+    removed
+}
+
+/// Make a `pw-cat` child die with the server (e.g. when the GUI exits without dropping the
+/// runtime).
 fn die_with_parent(cmd: &mut Command) {
     // SAFETY: only an async-signal-safe syscall runs between fork and exec.
     unsafe {
@@ -421,6 +555,7 @@ pub fn spawn_audio_sender(
     routing: AudioRouting,
 ) {
     tokio::spawn(async move {
+        let headset_sink = !routing.keep_pc_output && ensure_headset_speaker().await;
         let mut cmd = Command::new("pw-cat");
         cmd.args([
             "--record",
@@ -431,15 +566,11 @@ pub fn spawn_audio_sender(
             "--latency=10ms",
             "-P",
         ]);
-        if routing.keep_pc_output {
-            // Mirror whatever the PC plays (default sink monitor); PC speakers keep playing.
-            cmd.arg("stream.capture.sink=true");
-        } else {
-            // Be the "PICO Headset" output device ourselves: apps play into this stream.
-            cmd.arg(format!(
-                "media.class=Audio/Sink node.name={HEADSET_SPEAKER_NODE} node.description=\"PICO Headset\" \
-                 node.nick=\"PICO Headset\" device.icon-name=audio-headset"
-            ));
+        // Record a sink's monitor: the "PICO Headset" sink apps play into, or (keep_pc_output)
+        // whatever the PC plays on its default sink, whose speakers keep playing.
+        cmd.arg("stream.capture.sink=true");
+        if headset_sink {
+            cmd.arg(format!("--target={HEADSET_SPEAKER_NODE}"));
         }
         die_with_parent(&mut cmd);
         let child = cmd
@@ -456,7 +587,7 @@ pub fn spawn_audio_sender(
                     headset_only = !routing.keep_pc_output,
                     "started PipeWire desktop audio capture (48kHz s16le 2ch)"
                 );
-                if !routing.keep_pc_output {
+                if headset_sink {
                     acquire_default(DefaultKind::Sink, HEADSET_SPEAKER_NODE).await;
                 }
                 tokio::spawn(publish_audio_nodes());
@@ -500,7 +631,7 @@ pub fn spawn_audio_sender(
                     channel = channel.load(Ordering::Relaxed),
                     reason, "PipeWire desktop audio capture stopped"
                 );
-                if !routing.keep_pc_output {
+                if headset_sink {
                     release_default(DefaultKind::Sink, HEADSET_SPEAKER_NODE).await;
                 }
                 let _ = proc.kill().await;
@@ -528,46 +659,39 @@ pub fn spawn_audio_receiver(
     routing: AudioRouting,
 ) {
     tokio::spawn(async move {
-        // The playback stream itself is the `Audio/Source` device apps record from; it is never
-        // linked to the PC speakers (no feedback loop).
-        let mut cmd = Command::new("pw-cat");
-        cmd.args([
-                "--playback",
-                "--raw",
-                "--format=s16",
-                "--rate=48000",
-                "--channels=2",
-                "--latency=10ms",
-                "-P",
-                &format!(
-                    "media.class=Audio/Source node.name={HEADSET_MIC_NODE} \
-                     node.description=\"PICO Headset Microphone\" node.nick=\"PICO Headset Microphone\" \
-                     device.icon-name=audio-input-microphone"
-                ),
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-        die_with_parent(&mut cmd);
-        let child = cmd.spawn();
-        let mut proc_opt = match child {
-            Ok(p) => {
-                info!(
-                    default_input = !routing.keep_pc_mic,
-                    "started PICO headset microphone source"
-                );
-                if !routing.keep_pc_mic {
-                    acquire_default(DefaultKind::Source, HEADSET_MIC_NODE).await;
+        // The pipe source is the device apps record from; it is never linked to the PC speakers
+        // (no feedback loop). Written with non-blocking `write(2)` (see `write_mic_pcm`): an
+        // awaited write would hang once the FIFO fills while nothing records, and this task would
+        // then never see `stop_rx`.
+        let fifo = match ensure_headset_mic().await {
+            Some(path) => {
+                use std::os::unix::fs::OpenOptionsExt;
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&path)
+                {
+                    Ok(f) => Some(f),
+                    Err(e) => {
+                        warn!(fifo = %path.display(), "cannot open headset microphone FIFO ({e}); discarding HMD mic PCM");
+                        None
+                    }
                 }
-                Some(p)
             }
-            Err(e) => {
-                warn!("pw-cat playback unavailable ({e}); discarding HMD mic PCM");
+            None => {
+                warn!("headset microphone device unavailable; discarding HMD mic PCM");
                 None
             }
         };
+        if fifo.is_some() {
+            info!(
+                default_input = !routing.keep_pc_mic,
+                "started PICO headset microphone source"
+            );
+            if !routing.keep_pc_mic {
+                acquire_default(DefaultKind::Source, HEADSET_MIC_NODE).await;
+            }
+        }
         let mut mic_bytes: u64 = 0;
         let mut dropped_bytes: u64 = 0;
         // 10 s window: packets, bytes dropped at the pipe, largest gap between packets.
@@ -576,16 +700,10 @@ pub fn spawn_audio_receiver(
         let mut win_dropped: u64 = 0;
         let mut win_max_gap = std::time::Duration::ZERO;
         let mut last_pkt: Option<std::time::Instant> = None;
-        // Written with non-blocking `write(2)` (see `write_mic_pcm`): an awaited write would hang
-        // once the pipe fills while nothing records, and this task would then never see `stop_rx`,
-        // leaking one `pw-cat` per session.
-        let stdin = proc_opt.as_mut().and_then(|p| p.stdin.take());
-        let mic_fd = stdin.as_ref().map(|s| s.as_raw_fd());
+        let mic_fd = fifo.as_ref().map(|f| f.as_raw_fd());
         if let Some(fd) = mic_fd {
-            // SAFETY: plain fcntl calls on a pipe fd we own.
+            // SAFETY: plain fcntl call on a FIFO fd we own.
             unsafe {
-                let flags = libc::fcntl(fd, libc::F_GETFL);
-                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
                 libc::fcntl(fd, libc::F_SETPIPE_SZ, MIC_PIPE_BYTES);
             }
         }
@@ -636,13 +754,12 @@ pub fn spawn_audio_receiver(
                 }
             }
         }
-        drop(stdin);
-        if let Some(mut p) = proc_opt {
-            if !routing.keep_pc_mic {
-                release_default(DefaultKind::Source, HEADSET_MIC_NODE).await;
-            }
-            let _ = p.kill().await;
+        // The device stays; only the default goes back.
+        if fifo.is_some() && !routing.keep_pc_mic {
+            release_default(DefaultKind::Source, HEADSET_MIC_NODE).await;
         }
+        drop(mic_queue);
+        drop(fifo);
         debug!(
             mic_bytes,
             dropped_bytes, "headset microphone receiver stopped"

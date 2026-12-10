@@ -342,6 +342,22 @@ impl Gui {
         self.toast(msg, true);
     }
 
+    /// Remove the persistent "PICO Headset" speaker and microphone devices (they are otherwise
+    /// kept so apps never lose them); the next stream creates them again.
+    pub fn remove_headset_audio_devices(&self) {
+        let tx = self.core.tx.clone();
+        let zh = self.lang == crate::state::Lang::Zh;
+        self.core.rt.spawn(async move {
+            let n = pico_connect_linux::media::audio::remove_headset_devices().await;
+            let msg = if zh {
+                format!("已移除 {n} 个头显音频设备")
+            } else {
+                format!("Removed {n} headset audio device(s)")
+            };
+            let _ = tx.send(Event::Toast(msg, true));
+        });
+    }
+
     // ---- Displays ----------------------------------------------------------------------
 
     pub fn rescan_displays(&self) {
