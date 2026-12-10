@@ -1240,7 +1240,6 @@ public:
             const SubmittedLayer* active = nullptr;
             const ImportedTex* tl = nullptr;
             const ImportedTex* tr = nullptr;
-            bool any_compositor_owned = false;
             for (const auto& layer : layers) {
                 auto it_l = textures_.find(layer.left);
                 auto it_r = textures_.find(layer.right);
@@ -1252,7 +1251,6 @@ public:
                     }
                     if (dp_valid_layers < pico_dp::LinuxDpDirectOutput::kMaxDpLayers) {
                         dp_layers[dp_valid_layers++] = layer;
-                        any_compositor_owned |= it_l->second.compositor_owned || it_r->second.compositor_owned;
                     }
                 }
             }
@@ -1293,8 +1291,6 @@ public:
                 for (int i = 0; i < 3; ++i) job.pose_pos[i] = active->pose_pos[i];
                 job.pose_ts_ns = active->pose_ts_ns;
                 job.pose_matched_history = active->pose_matched_history;
-                // The Dashboard can be a later, compositor-owned layer over the app's scene.
-                job.compositor_owned = any_compositor_owned;
                 job.enc_codec = cur_enc_codec;
                 job.enc_bitrate_kbps = cur_enc_bitrate_kbps;
                 job.enc_fps = cur_enc_fps;
@@ -1323,14 +1319,22 @@ public:
                         if (li > 0 && !(ok[0] && ok[1])) continue;  // overlay we cannot wait for
                         for (int e = 0; e < 2; ++e) {
                             if (!ok[e]) continue;
-                            // Deduplicate if eyes or layers share a semaphore
+                            // Deduplicate if eyes or layers share a semaphore. An overlay never
+                            // raises a scene entry: a later value on a semaphore the scene shares
+                            // gets its own overlay entry, so a late overlay drops only overlays.
                             bool merged = false;
                             for (uint32_t k = 0; k < job.tl_wait_count; ++k) {
-                                if (job.tl_sems[k] == sems[e]) {
-                                    job.tl_vals[k] = std::max(job.tl_vals[k], vals[e]);
-                                    merged = true;
-                                    break;
+                                if (job.tl_sems[k] != sems[e]) continue;
+                                if (li > 0 && k < job.scene_tl_count) {
+                                    if (vals[e] <= job.tl_vals[k]) {
+                                        merged = true;  // already covered by the scene wait
+                                        break;
+                                    }
+                                    continue;
                                 }
+                                job.tl_vals[k] = std::max(job.tl_vals[k], vals[e]);
+                                merged = true;
+                                break;
                             }
                             if (!merged && job.tl_wait_count < EncodeJob::kMaxTlSems) {
                                 job.tl_sems[job.tl_wait_count] = sems[e];
@@ -1348,6 +1352,15 @@ public:
                     // fallback below, without overlays.
                     job.tl_wait_count = 0;
                     job.layer_count = std::min(job.layer_count, 1u);
+                }
+                // Hold PostPresent for compositor-owned textures among the layers we will read
+                // (the Dashboard can be a later layer over the app's scene), not for dropped ones.
+                for (uint32_t li = 0; li < job.layer_count; ++li) {
+                    auto it_l = textures_.find(job.layers[li].left_handle);
+                    auto it_r = textures_.find(job.layers[li].right_handle);
+                    if (it_l != textures_.end() && it_r != textures_.end()) {
+                        job.compositor_owned |= it_l->second.compositor_owned || it_r->second.compositor_owned;
+                    }
                 }
 
                 // Only attempt dma-buf sync_file export if SteamVR timeline semaphores are absent
@@ -2356,16 +2369,21 @@ private:
                 // Exact SteamVR per-texture Vulkan timeline semaphore wait (ALVR PR #3425):
                 // shared budget across both eyes (4 frame intervals ~44ms), zero blind guard sleep!
                 const auto t_tl0 = std::chrono::steady_clock::now();
-                const auto deadline = t_tl0 + interval * 4;
+                auto deadline = t_tl0 + interval * 4;
                 bool confirmed = true;
                 for (uint32_t k = 0; k < job.tl_wait_count; ++k) {
+                    if (k == job.scene_tl_count) {
+                        // Overlays get at most one more frame interval: a slow overlay must not
+                        // hold back a scene frame that is already ready.
+                        deadline = std::min(deadline, std::chrono::steady_clock::now() + interval);
+                    }
                     const auto rem_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                         deadline - std::chrono::steady_clock::now()).count();
                     const uint64_t timeout_ns = (rem_ns > 0) ? static_cast<uint64_t>(rem_ns) : 0ULL;
                     auto res = WaitTimelineLocked(job.tl_sems[k], job.tl_vals[k], timeout_ns);
                     if (res != TimelineWaitResult::Reached) {
                         // Overlay semaphores come after the scene's: a failed overlay wait drops
-                        // the overlays, not the frame. (A shared semaphore is a scene one.)
+                        // the overlays, not the frame.
                         if (k >= job.scene_tl_count) {
                             job.layer_count = std::min(job.layer_count, 1u);
                             break;
