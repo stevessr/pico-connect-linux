@@ -461,7 +461,11 @@ impl Gui {
     // ---- SteamVR -----------------------------------------------------------------------
 
     pub fn poll_steamvr(&mut self) {
-        if self.steamvr_inflight || self.demo {
+        if self.demo {
+            return;
+        }
+        if self.steamvr_inflight {
+            self.steamvr_repoll = true;
             return;
         }
         self.steamvr_inflight = true;
@@ -545,6 +549,9 @@ impl Gui {
                 Event::SteamVr(st) => {
                     self.steamvr = st;
                     self.steamvr_inflight = false;
+                    if std::mem::take(&mut self.steamvr_repoll) {
+                        self.poll_steamvr();
+                    }
                 }
                 Event::SteamVrLogs(logs) => self.steamvr_logs = logs,
                 Event::Displays(d) => {

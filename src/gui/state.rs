@@ -130,6 +130,8 @@ pub struct Gui {
     /// Index into `steamvr_logs` of the log shown on the SteamVR page.
     pub steamvr_log_source: usize,
     pub steamvr_inflight: bool,
+    /// A refresh was requested while a poll was running: poll again once it finishes.
+    pub steamvr_repoll: bool,
     pub last_steamvr_poll: f64,
 
     /// Settings as last written to disk, and when the current ones started to differ.
@@ -187,6 +189,7 @@ impl Gui {
             steamvr_logs: Vec::new(),
             steamvr_log_source: 0,
             steamvr_inflight: false,
+            steamvr_repoll: false,
             last_steamvr_poll: -10.0,
             saved_settings: None,
             settings_dirty_since: None,
