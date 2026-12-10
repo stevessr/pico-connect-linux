@@ -29,7 +29,12 @@ pub fn enable_gui_capture() {
 
 /// One line, at most MAX_LINE_BYTES, without line endings or control characters.
 fn clean(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_LINE_BYTES)])
+    // Cut on a UTF-8 character boundary so a long line does not end in U+FFFD.
+    let mut end = bytes.len().min(MAX_LINE_BYTES);
+    while end > 0 && end < bytes.len() && (bytes[end] & 0xC0) == 0x80 {
+        end -= 1;
+    }
+    String::from_utf8_lossy(&bytes[..end])
         .trim_end_matches(['\r', '\n'])
         .chars()
         .filter(|c| !c.is_control() || *c == '\t')
@@ -170,5 +175,9 @@ mod tests {
             clean(&vec![b'a'; MAX_LINE_BYTES + 100]).len(),
             MAX_LINE_BYTES
         );
+        // A multi-byte character straddling the limit is dropped whole.
+        let mut long = vec![b'a'; MAX_LINE_BYTES - 1];
+        long.extend_from_slice("é tail".as_bytes());
+        assert_eq!(clean(&long), "a".repeat(MAX_LINE_BYTES - 1));
     }
 }
