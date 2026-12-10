@@ -1306,30 +1306,48 @@ public:
 
                 // Read SteamVR's per-texture Vulkan timeline semaphore target values NOW (at Present)
                 // while the write submitted for this frame is the latest value in shm!
+                // Overlay layers are only composited when we can wait for their writes on
+                // timeline semaphores; the sync_file and guard-sleep fallbacks cover only the
+                // scene, so without timelines the job carries the scene alone.
                 if (has_timeline_sem_) {
-                    for (uint32_t li = 0; li < dp_valid_layers; ++li) {
-                        const uint64_t handles[2] = {dp_layers[li].left, dp_layers[li].right};
+                    uint32_t kept = 0;
+                    for (uint32_t li = 0; li < job.layer_count; ++li) {
+                        const uint64_t handles[2] = {job.layers[li].left_handle, job.layers[li].right_handle};
+                        uint64_t sems[2] = {0, 0};
+                        uint64_t vals[2] = {0, 0};
+                        bool ok[2] = {false, false};
                         for (int e = 0; e < 2; ++e) {
-                            uint64_t sem_h = steamvr_sync_.SemaphoreOf(handles[e]);
-                            uint64_t val = 0;
-                            if (sem_h != 0 && steamvr_sync_.Value(sem_h, &val)) {
-                                // Deduplicate if eyes or layers share a semaphore
-                                bool merged = false;
-                                for (uint32_t k = 0; k < job.tl_wait_count; ++k) {
-                                    if (job.tl_sems[k] == sem_h) {
-                                        job.tl_vals[k] = std::max(job.tl_vals[k], val);
-                                        merged = true;
-                                        break;
-                                    }
-                                }
-                                if (!merged && job.tl_wait_count < EncodeJob::kMaxTlSems) {
-                                    job.tl_sems[job.tl_wait_count] = sem_h;
-                                    job.tl_vals[job.tl_wait_count] = val;
-                                    ++job.tl_wait_count;
+                            sems[e] = steamvr_sync_.SemaphoreOf(handles[e]);
+                            ok[e] = sems[e] != 0 && steamvr_sync_.Value(sems[e], &vals[e]);
+                        }
+                        if (li > 0 && !(ok[0] && ok[1])) continue;  // overlay we cannot wait for
+                        for (int e = 0; e < 2; ++e) {
+                            if (!ok[e]) continue;
+                            // Deduplicate if eyes or layers share a semaphore
+                            bool merged = false;
+                            for (uint32_t k = 0; k < job.tl_wait_count; ++k) {
+                                if (job.tl_sems[k] == sems[e]) {
+                                    job.tl_vals[k] = std::max(job.tl_vals[k], vals[e]);
+                                    merged = true;
+                                    break;
                                 }
                             }
+                            if (!merged && job.tl_wait_count < EncodeJob::kMaxTlSems) {
+                                job.tl_sems[job.tl_wait_count] = sems[e];
+                                job.tl_vals[job.tl_wait_count] = vals[e];
+                                ++job.tl_wait_count;
+                            }
                         }
+                        if (li == 0) job.scene_tl_count = job.tl_wait_count;
+                        job.layers[kept++] = job.layers[li];
                     }
+                    job.layer_count = kept;
+                }
+                if (job.scene_tl_count == 0) {
+                    // No timeline for the scene: keep the scene on the sync_file / guard-sleep
+                    // fallback below, without overlays.
+                    job.tl_wait_count = 0;
+                    job.layer_count = std::min(job.layer_count, 1u);
                 }
 
                 // Only attempt dma-buf sync_file export if SteamVR timeline semaphores are absent
@@ -1645,6 +1663,13 @@ public:
                     std::lock_guard<std::mutex> rlk(read_mu_);
                     queued_this_present_ = true;
                     hold_until_read_ = false;
+                } else if (pt.submission == pico_dp::LinuxDpDirectOutput::PresentSubmission::CallerFence) {
+                    // Submitted on `fence_`, then presenting failed: the GPU may still sample the
+                    // eye textures, so treat the fence as in flight and wait for it like above.
+                    fence_in_flight_ = true;
+                    if (pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, 200'000'000ULL) == VK_SUCCESS) {
+                        fence_in_flight_ = false;
+                    }
                 }
             }
             return;
@@ -1874,6 +1899,8 @@ private:
         pico_dp::DpEyeMetadata meta_r{};
         uint64_t generation = 0;
         uint32_t tl_wait_count = 0;
+        // tl_sems[0..scene_tl_count) guard the scene layer, the rest only overlay layers.
+        uint32_t scene_tl_count = 0;
         uint64_t tl_sems[kMaxTlSems]{};
         uint64_t tl_vals[kMaxTlSems]{};
         int wait_fds[2] = {-1, -1};
@@ -2337,6 +2364,12 @@ private:
                     const uint64_t timeout_ns = (rem_ns > 0) ? static_cast<uint64_t>(rem_ns) : 0ULL;
                     auto res = WaitTimelineLocked(job.tl_sems[k], job.tl_vals[k], timeout_ns);
                     if (res != TimelineWaitResult::Reached) {
+                        // Overlay semaphores come after the scene's: a failed overlay wait drops
+                        // the overlays, not the frame. (A shared semaphore is a scene one.)
+                        if (k >= job.scene_tl_count) {
+                            job.layer_count = std::min(job.layer_count, 1u);
+                            break;
+                        }
                         confirmed = false;
                         if (tl_fail_log_count_ < 8) {
                             ++tl_fail_log_count_;
@@ -2596,7 +2629,9 @@ private:
         // and raw-copy fallbacks below only carry the scene layer.
         uint32_t aadt_layer_cnt = 0;
         if (can_aadt && EnsureResolveImageLocked(res_w, res_h) && resolve_fb_ != VK_NULL_HANDLE) {
-            for (uint32_t li = 0; li < layer_cnt; ++li) {
+            // Overlay layers need the blend pipeline; without it only the scene is drawn.
+            const uint32_t max_layers = (aadt_blend_pipe_ != VK_NULL_HANDLE) ? layer_cnt : std::min(layer_cnt, 1u);
+            for (uint32_t li = 0; li < max_layers; ++li) {
                 const VkImageView vl = GetOrCreateStreamEyeViewLocked(layers[li].tl.image, layers[li].tl.format);
                 const VkImageView vr_ = GetOrCreateStreamEyeViewLocked(layers[li].tr.image, layers[li].tr.format);
                 if (vl == VK_NULL_HANDLE || vr_ == VK_NULL_HANDLE) {
@@ -3672,7 +3707,11 @@ private:
             cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
             cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
             cba.alphaBlendOp = VK_BLEND_OP_ADD;
-            pr = pfn_create_gfx_pipes_(device_, VK_NULL_HANDLE, 1, &gpci, nullptr, &aadt_blend_pipe_);
+            // Optional: without it only the scene layer is streamed (see ProcessEncodeJobLocked).
+            if (pfn_create_gfx_pipes_(device_, VK_NULL_HANDLE, 1, &gpci, nullptr, &aadt_blend_pipe_) !=
+                VK_SUCCESS) {
+                aadt_blend_pipe_ = VK_NULL_HANDLE;
+            }
         }
         pfn_destroy_shader_(device_, vs, nullptr);
         pfn_destroy_shader_(device_, fs, nullptr);
