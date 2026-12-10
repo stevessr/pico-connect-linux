@@ -12,21 +12,46 @@
 //! IDR keyframe resync while keeping the configured encoder bitrate steady.
 
 use std::collections::{HashMap, VecDeque};
+use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use bytes::Bytes;
+#[cfg(test)]
+use bytes::BytesMut;
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, tcp::OwnedReadHalf, tcp::OwnedWriteHalf};
 use tokio::sync::{Notify, mpsc, watch};
 use tracing::{debug, info, trace, warn};
 use uuid::Uuid;
 
-use super::framing::{PacketDecoder, encode_packet, encode_reconnect_hello, parse_reconnect_hello};
+use super::framing::{PacketDecoder, encode_reconnect_hello, packet_prefix, parse_reconnect_hello};
 use super::{CHANNEL_RECONNECT_HELLO, TransportPacket};
+#[cfg(test)]
+use super::framing::encode_packet;
+
+/// Send header and payload without combining them into a fresh frame buffer.
+/// The caller drops the TCP write half on cancellation/error, never resumes on a new socket.
+async fn write_packet_parts<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    prefix: &[u8; 5],
+    payload: &[u8],
+) -> io::Result<()> {
+    let mut slices = [IoSlice::new(prefix), IoSlice::new(payload)];
+    let mut pending = &mut slices[..if payload.is_empty() { 1 } else { 2 }];
+    while !pending.is_empty() {
+        match writer.write_vectored(pending).await {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => IoSlice::advance_slices(&mut pending, n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
 
 #[cfg(target_os = "linux")]
 const TCP_NOTSENT_LOWAT: libc::c_int = 25;
@@ -229,6 +254,61 @@ impl QueuedVideoQueue {
 
     pub fn push_frame(&self, pkt: TransportPacket, is_keyframe: bool) -> bool {
         self.push_internal(pkt, is_keyframe, true, None)
+    }
+
+    /// Atomically admit both native VR eyes, so IPC truncation or queue
+    /// pressure cannot enqueue a new left-eye frame on its own.
+    fn push_stereo_pair(&self, pair: [TransportPacket; 2], keyframe: bool) -> bool {
+        if self.closed.load(Ordering::Acquire) || pair[0].channel == pair[1].channel {
+            return false;
+        }
+        let mut q = self.inner.lock().unwrap();
+        let accepted = pair.iter().all(|pkt| {
+            let bytes = pkt.payload.len();
+            if keyframe {
+                return bytes <= MAX_KEYFRAME_BYTES;
+            }
+            q.channels.get(&pkt.channel).map_or(bytes <= MAX_PER_CHANNEL_VIDEO_BYTES, |st| {
+                let limit = if st.items.front().is_some_and(|p| p.pkt.payload.len() > MAX_PER_CHANNEL_VIDEO_BYTES / 2) {
+                    MAX_KEYFRAME_BYTES
+                } else {
+                    MAX_PER_CHANNEL_VIDEO_BYTES
+                };
+                !st.awaiting_keyframe && st.items.len() < MAX_PER_CHANNEL_VIDEO_PACKETS
+                    && st.total_bytes.saturating_add(bytes) <= limit
+            })
+        });
+        if !accepted {
+            for pkt in pair {
+                let st = q.channels.entry(pkt.channel).or_default();
+                st.keyframe_gated = true;
+                st.awaiting_keyframe = true;
+                st.dropped = st.dropped.saturating_add(1 + st.items.len() as u64);
+                st.items.clear();
+                st.total_bytes = 0;
+            }
+            self.overflowed.store(true, Ordering::Release);
+            return false;
+        }
+        let now = Instant::now();
+        for pkt in pair {
+            let ch = pkt.channel;
+            let st = q.channels.entry(ch).or_default();
+            st.keyframe_gated = true;
+            if keyframe {
+                st.items.clear();
+                st.total_bytes = 0;
+                st.awaiting_keyframe = false;
+            }
+            st.total_bytes += pkt.payload.len();
+            st.items.push_back(QueuedVideoPacket {
+                pkt, enqueued_at: now, max_age: STALE_VIDEO_AGE, is_keyframe: keyframe,
+            });
+            q.ensure_rr(ch);
+        }
+        drop(q);
+        self.notify.notify_one();
+        true
     }
 
     fn push_desktop_frame(&self, pkt: TransportPacket, is_keyframe: bool, fps: u32) -> bool {
@@ -658,6 +738,29 @@ impl PeerSender {
         self.account_video(channel, len, accepted)
     }
 
+    pub(crate) fn try_send_stereo_pair(
+        &self, left: (u8, Bytes), right: (u8, Bytes), keyframe: bool,
+    ) -> bool {
+        let pair = [TransportPacket {channel: left.0, payload: left.1}, TransportPacket {channel: right.0, payload: right.1}];
+        if pair[0].channel == 0 || pair[1].channel == 0 || pair[0].channel == pair[1].channel {
+            return false;
+        }
+        for pkt in &pair { Self::dump_video_packet(pkt.channel, &pkt.payload); }
+        let sizes = [(pair[0].channel, pair[0].payload.len()), (pair[1].channel, pair[1].payload.len())];
+        let accepted = match &self.video_tx {
+            VideoTx::Managed(q) => q.push_stereo_pair(pair, keyframe),
+            VideoTx::Mpsc(tx) => match tx.try_reserve_many(2) {
+                Ok(permits) => {
+                    for (permit, pkt) in permits.zip(pair) { permit.send(pkt); }
+                    true
+                }
+                Err(_) => false,
+            },
+        };
+        for (channel, len) in sizes { self.account_video(channel, len, accepted); }
+        accepted
+    }
+
     /// Non-blocking keyframe-aware send on the bounded video queue.
     ///
     /// On TCP managed queues, once a channel overflows or is purged, orphaned P-frames are
@@ -1056,7 +1159,6 @@ async fn run_writer_half(
     video_queue.rtt_us.store(0, Ordering::Relaxed);
     video_queue.retrans.store(0, Ordering::Relaxed);
     video_queue.unsent_bytes.store(0, Ordering::Relaxed);
-    let mut frame_buf = BytesMut::with_capacity(64 * 1024);
     let mut tcp_tick = tokio::time::interval(TCP_INFO_POLL_INTERVAL);
     tcp_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut prev_info: Option<TcpInfoSnapshot> = None;
@@ -1173,11 +1275,13 @@ async fn run_writer_half(
             },
         };
 
-        frame_buf.clear();
-        if let Err(e) = encode_packet(pkt.channel, &pkt.payload, &mut frame_buf) {
-            warn!(peer = %peer_addr, err = %e, "{}", crate::i18n::tr("encode error", "编码错误"));
-            continue;
-        }
+        let prefix = match packet_prefix(pkt.channel, pkt.payload.len()) {
+            Ok(prefix) => prefix,
+            Err(e) => {
+                warn!(peer = %peer_addr, err = %e, "TCP framing error");
+                continue;
+            }
+        };
         trace!(
             peer = %peer_addr,
             channel = pkt.channel,
@@ -1187,14 +1291,12 @@ async fn run_writer_half(
 
         let write_res = tokio::select! {
             biased;
-            res = cancel_rx.changed() => {
-                if res.is_err() || *cancel_rx.borrow() {
-                    debug!(peer = %peer_addr, "{}", crate::i18n::tr("[reconnect-diag] cancelled in-flight TCP write", "[reconnect-diag] 已取消进行中的 TCP 写入"));
-                    break;
-                }
-                Ok(())
+            _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
+                debug!(peer = %peer_addr, "cancelled in-flight TCP packet");
+                // A partially written packet belongs to this socket only.
+                break;
             }
-            res = writer.write_all(&frame_buf) => res,
+            res = write_packet_parts(&mut writer, &prefix, &pkt.payload) => res,
         };
         if let Err(e) = write_res {
             debug!(peer = %peer_addr, "{}", crate::tr_fmt!("TCP write error: {e}", "TCP 写入错误：{e}"));
@@ -1557,6 +1659,59 @@ fn spawn_tcp_transport_internal(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stereo_queue_rejection_never_enqueues_only_one_eye() {
+        let q = QueuedVideoQueue::new();
+        let packet = |channel| TransportPacket {channel, payload: Bytes::from_static(b"image")};
+        for _ in 0..MAX_PER_CHANNEL_VIDEO_PACKETS {
+            assert!(q.push_frame(packet(2), false));
+        }
+        assert!(!q.push_stereo_pair([packet(1), packet(2)], false));
+        assert!(q.try_pop().is_none());
+        assert!(!q.push_stereo_pair([packet(1), packet(2)], false));
+        assert!(q.push_stereo_pair([packet(1), packet(2)], true));
+        let a = q.try_pop().unwrap();
+        let b = q.try_pop().unwrap();
+        assert_ne!(a.pkt.channel, b.pkt.channel);
+        assert!(a.is_keyframe && b.is_keyframe);
+        assert!(q.try_pop().is_none());
+    }
+
+    #[tokio::test]
+    async fn vectored_packet_short_writes_match_contiguous_framing() {
+        use std::{pin::Pin, task::{Context, Poll}};
+        #[derive(Default)]
+        struct Short {
+            bytes: Vec<u8>,
+            calls: usize,
+        }
+        impl AsyncWrite for Short {
+            fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+                panic!("packet writer unexpectedly flattened or used a plain write")
+            }
+            fn poll_write_vectored(mut self: Pin<&mut Self>, _: &mut Context<'_>, parts: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
+                self.calls += 1;
+                if self.calls == 1 { return Poll::Ready(Err(io::ErrorKind::Interrupted.into())); }
+                let n: usize = if self.calls == 2 { 3 } else { 4 };
+                let start = self.bytes.len();
+                self.bytes.extend(parts.iter().flat_map(|p| p.iter().copied()).take(n));
+                Poll::Ready(Ok(self.bytes.len() - start))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
+            fn is_write_vectored(&self) -> bool { true }
+        }
+
+        let mut writer = Short::default();
+        let mut expected = BytesMut::new();
+        for (channel, bytes) in [(7, &b"video-payload"[..]), (0, &b""[..]), (1, &b"rpc"[..])] {
+            write_packet_parts(&mut writer, &packet_prefix(channel, bytes.len()).unwrap(), bytes).await.unwrap();
+            encode_packet(channel, bytes, &mut expected).unwrap();
+        }
+        assert_eq!(&writer.bytes[..], &expected[..]);
+        assert!(writer.calls > 3);
+    }
+
     use super::*;
     use tokio::net::TcpListener;
 

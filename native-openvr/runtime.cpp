@@ -1,5 +1,9 @@
 // Experimental OpenVR client runtime. No OpenXR translation or SteamVR driver loading.
 #include "readback.h"
+#ifdef PICO_NATIVE_GPU_BUILD
+#include "gpu_encode.h"
+#include "../steamvr-driver/encoded_socket_write.h"
+#endif
 #include <ivrclientcore.h>
 #include <array>
 #include <atomic>
@@ -96,6 +100,106 @@ bool transfer(int fd, void *ptr, size_t n, bool write, Clock::time_point deadlin
     return true;
 }
 
+bool gpu_requested() {
+    const auto *value=std::getenv("PICO_NATIVE_GPU");
+    return value&&!std::strcmp(value,"1");
+}
+#ifdef PICO_NATIVE_GPU_BUILD
+struct EncodedHeader {
+    uint32_t magic{0x50454e43},eye{},index{},codec{},width{},height{},len{},flags{};
+    float quat[4]{},xyz[3]{},gaze[2]{0.5f,0.5f};
+    uint32_t pad{};
+    int64_t pose_ns{},capture_ns{},start_ms{},finish_ms{};
+};
+static_assert(sizeof(EncodedHeader)==104 && offsetof(EncodedHeader,pose_ns)==72);
+int64_t realtime_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+struct GpuStreamer {
+    GpuOwner owner;
+    int socket{-1};
+    uint32_t index{1},idr_sequence{};
+    bool force_idr{true};
+    Clock::time_point retry{};
+    uint64_t frames{},drops{};
+    int64_t capture_ns{};
+    uint64_t capture_pair_us{}, capture_us_total{}, encode_send_us_total{};
+    ~GpuStreamer(){close_socket();}
+    void close_socket(){if(socket>=0)::close(socket);socket=-1;force_idr=true;}
+    void stop(){
+        if(frames||drops)std::fprintf(stderr,"pico-native-openvr GPU: frames=%llu drops=%llu capture_avg_us=%llu encode_send_avg_us=%llu\n",
+            (unsigned long long)frames,(unsigned long long)drops,
+            (unsigned long long)(frames?capture_us_total/frames:0),(unsigned long long)(frames?encode_send_us_total/frames:0));
+        close_socket();owner.reset();index=1;frames=drops=capture_us_total=encode_send_us_total=0;retry={};
+    }
+    bool prepare(const Tracking &p,const vr::VRVulkanTextureData_t &texture,GpuShape shape){
+        if(!shape.valid()||!texture.m_pPhysicalDevice)return false;
+        const auto uuid=device_uuid(texture.m_pPhysicalDevice);
+        const uint32_t rate=std::clamp(p.config[3],100u,600000u);
+        if(!owner.encoder.IsReady()||owner.shape!=shape||owner.uuid!=uuid){
+            if(Clock::now()<retry)return false;
+            close_socket();
+            std::string error;
+            if(!owner.init(uuid,shape,rate,error)){
+                std::fprintf(stderr,"pico-native-openvr GPU initialization failed: %s\n",error.c_str());
+                retry=Clock::now()+3s;
+                return false;
+            }
+            std::fprintf(stderr,"pico-native-openvr GPU: Vulkan NV12 -> CUDA OPAQUE_FD -> NVENC (%ux%u %u Hz)\n",shape.w,shape.h,shape.hz);
+        }
+        if(owner.encoder.BitrateKbps()!=rate && !owner.encoder.ReconfigureBitrate(rate)){
+            close_socket();owner.reset();retry=Clock::now()+1s;return false;
+        }
+        return true;
+    }
+    bool connected(){
+        if(socket>=0)return true;
+        socket=connect_local("encoded");
+        force_idr=true;
+        return socket>=0;
+    }
+    bool submit_pair(const Tracking &p) {
+        if(!owner.encoder.WaitStereoTimeline(0,owner.sequence)){close_socket();owner.reset();return false;}
+        const auto start=Clock::now();
+        const auto begin=realtime_ns()/1'000'000;
+        const bool idr=force_idr||idr_sequence!=p.config[4];
+        bool sent=false;
+        const auto shape=owner.shape;
+        bool encoded=owner.encoder.WithStereoBitstreams(idr,0,[&](auto left,auto right){
+            if(!left.size||!right.size||left.size>16*1024*1024||right.size>16*1024*1024)return;
+            const decltype(left) views[]{left,right};
+            EncodedHeader headers[2];
+            iovec iov[4];
+            const auto finish=realtime_ns()/1'000'000;
+            for(uint32_t eye=0;eye<2;++eye){
+                auto &hdr=headers[eye];const auto &nal=views[eye];
+                hdr.eye=eye;hdr.index=index;hdr.codec=shape.codec;hdr.width=shape.w;hdr.height=shape.h;
+                hdr.len=uint32_t(nal.size);hdr.flags=nal.idr?1u:0u;
+                std::copy_n(p.quat,4,hdr.quat);std::copy_n(p.xyz,3,hdr.xyz);
+                hdr.pose_ns=p.timestamp;hdr.capture_ns=capture_ns;hdr.start_ms=begin;hdr.finish_ms=finish;
+                iov[2*eye]={&hdr,sizeof(hdr)};
+                iov[2*eye+1]={const_cast<uint8_t*>(nal.data),nal.size};
+            }
+            sent=pico_nv12::SendVectors(socket,iov,4,8);
+        });
+        if(!encoded || !owner.encoder.SignalStereoTimeline(0,owner.sequence+1)){
+            close_socket();owner.reset();retry=Clock::now()+1s;++drops;return false;
+        }
+        ++owner.sequence;
+        if(++index==0)index=1;
+        if(!sent){close_socket();++drops;return true;}
+        ++frames;force_idr=false;idr_sequence=p.config[4];
+        capture_us_total+=capture_pair_us;
+        encode_send_us_total+=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-start).count();
+        if(frames==1 || frames%300==0)std::fprintf(stderr,"pico-native-openvr GPU: frames=%llu drops=%llu capture_avg_us=%llu encode_send_avg_us=%llu\n",
+            (unsigned long long)frames,(unsigned long long)drops,
+            (unsigned long long)(capture_us_total/frames),(unsigned long long)(encode_send_us_total/frames));
+        return true;
+    }
+};
+#endif
+
 struct Runtime {
     std::mutex lifecycle, pose_lock, frame_lock, pending_lock;
     std::condition_variable pending_ready;
@@ -109,6 +213,9 @@ struct Runtime {
     std::atomic<bool> active{};
     std::atomic<bool> suspended{};
     std::atomic<uint64_t> sent{}, dropped{};
+#ifdef PICO_NATIVE_GPU_BUILD
+    GpuStreamer gpu;
+#endif
 
     Tracking latest() {
         std::lock_guard lock(pose_lock);
@@ -169,6 +276,9 @@ struct Runtime {
         if (tracker.joinable()) tracker.join();
         if (sender.joinable()) sender.join();
         std::scoped_lock data(pose_lock,frame_lock,pending_lock);
+#ifdef PICO_NATIVE_GPU_BUILD
+        gpu.stop();
+#endif
         pose = {}; rendered = {}; building = {}; pending.reset();
         next_frame = {}; last_packet = {}; submitted = 0; suspended = false;
     }
@@ -324,7 +434,14 @@ void impl(ClearLastSubmittedFrameTag) {
 }
 void impl(PostPresentHandoffTag) {}
 uint32_t impl(GetVulkanInstanceExtensionsRequiredTag,char *s,uint32_t n){ return copy_string("",s,n); }
-uint32_t impl(GetVulkanDeviceExtensionsRequiredTag,VkPhysicalDevice_T *,char *s,uint32_t n){ return copy_string("",s,n); }
+uint32_t impl(GetVulkanDeviceExtensionsRequiredTag,VkPhysicalDevice_T *device,char *s,uint32_t n){
+#ifdef PICO_NATIVE_GPU_BUILD
+    if(gpu_requested()&&supports_fd(device)) return copy_string("VK_KHR_external_memory_fd VK_KHR_external_semaphore_fd",s,n);
+#else
+    (void)device;
+#endif
+    return copy_string("",s,n);
+}
 EVRCompositorError impl(SubmitTag,EVREye eye,const Texture_t *tex,const VRTextureBounds_t *bounds,EVRSubmitFlags flags) {
     if (eye!=Eye_Left && eye!=Eye_Right) return VRCompositorError_IndexOutOfRange;
     if (!tex || !tex->handle || tex->eType!=TextureType_Vulkan || flags!=Submit_Default)
@@ -338,6 +455,30 @@ EVRCompositorError impl(SubmitTag,EVREye eye,const Texture_t *tex,const VRTextur
     const auto mode=p.config[5];
     const bool large=p.width>=3000;
     const auto w=encoded_dimension(p.width,mode,large), h=encoded_dimension(p.height,mode,large);
+    if(gpu_requested()){
+#ifdef PICO_NATIVE_GPU_BUILD
+        auto &gpu=rt.gpu;
+        const GpuShape shape{w,h,std::isfinite(p.refresh)?uint32_t(std::clamp(p.refresh,30.f,144.f)):0u,p.config[2]};
+        if(!rt.submitted){
+            gpu.capture_ns=realtime_ns();
+            gpu.capture_pair_us=0;
+            if(!gpu.connected()) return VRCompositorError_RequestFailed;
+            if(!gpu.prepare(p,vk,shape))return VRCompositorError_RequestFailed;
+            if(!gpu.connected())return VRCompositorError_RequestFailed;
+        }
+        const auto start=Clock::now();
+        if(gpu.owner.shape!=shape || !compute_eye(gpu.owner,vk,bounds?*bounds:VRTextureBounds_t{0,0,1,1},eye,mode,large)){
+            gpu.close_socket();gpu.owner.reset();gpu.retry=Clock::now()+1s;++gpu.drops;
+            return VRCompositorError_RequestFailed;
+        }
+        gpu.capture_pair_us+=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-start).count();
+        rt.submitted|=bit;
+        if(rt.submitted==3 && !gpu.submit_pair(p))return VRCompositorError_RequestFailed;
+        return VRCompositorError_None;
+#else
+        return VRCompositorError_RequestFailed;
+#endif
+    }
     if(mode>2 || !copy_eye(vk,bounds?*bounds:VRTextureBounds_t{0,0,1,1},w,h,mode,large,rt.building.eyes[eye])) {
         rt.building={};rt.submitted=0;return VRCompositorError_TextureUsesUnsupportedFormat;
     }
@@ -382,6 +523,12 @@ class Core final : public IVRClientCore {
     EVRInitError Init(EVRApplicationType type,const char*) override {
         if (type!=VRApplication_Scene && type!=VRApplication_Utility && type!=VRApplication_Background)
             return VRInitError_Init_InvalidApplicationType;
+#ifndef PICO_NATIVE_GPU_BUILD
+        if(gpu_requested()) {
+            std::fprintf(stderr,"pico-native-openvr: rebuild with PICO_NATIVE_GPU_BUILD=1\n");
+            return VRInitError_Init_Internal;
+        }
+#endif
         if (!BIsHmdPresent()) return VRInitError_Init_HmdNotFound;
         try { rt.start(); } catch (...) { rt.stop();return VRInitError_Init_Internal; }
         return VRInitError_None;

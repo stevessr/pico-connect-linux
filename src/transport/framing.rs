@@ -25,14 +25,21 @@ pub enum FramingError {
     InvalidReconnectHello,
 }
 
+/// Encode only the TCP multiplexing prefix so callers can send the payload by iovec.
+pub fn packet_prefix(channel: u8, len: usize) -> Result<[u8; 5], FramingError> {
+    if len > MAX_PACKET_LEN {
+        return Err(FramingError::PacketTooLarge(len));
+    }
+    let mut prefix = [channel, 0, 0, 0, 0];
+    prefix[1..].copy_from_slice(&(len as u32).to_be_bytes());
+    Ok(prefix)
+}
+
 /// Encode a single multiplexed packet into `[channel: u8][len: be32][payload]`.
 pub fn encode_packet(channel: u8, payload: &[u8], out: &mut BytesMut) -> Result<(), FramingError> {
-    if payload.len() > MAX_PACKET_LEN {
-        return Err(FramingError::PacketTooLarge(payload.len()));
-    }
-    out.reserve(5 + payload.len());
-    out.put_u8(channel);
-    out.put_u32(payload.len() as u32);
+    let prefix = packet_prefix(channel, payload.len())?;
+    out.reserve(prefix.len() + payload.len());
+    out.put_slice(&prefix);
     out.put_slice(payload);
     Ok(())
 }
@@ -218,7 +225,12 @@ mod tests {
     fn resync_after_mid_frame_loss() {
         let mut wire = BytesMut::new();
         for i in 0..6u8 {
-            encode_packet(3 + (i % 3), &vec![0xAB ^ i; 200 + i as usize * 17], &mut wire).unwrap();
+            encode_packet(
+                3 + (i % 3),
+                &vec![0xAB ^ i; 200 + i as usize * 17],
+                &mut wire,
+            )
+            .unwrap();
         }
         let mut dec = PacketDecoder::new();
         dec.begin_resync();

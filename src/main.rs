@@ -69,6 +69,7 @@ enum VrSourceArg {
     Auto,
     Steamvr,
     NativeOpenvr,
+    NativeOpenvrGpu,
     Test,
 }
 
@@ -773,6 +774,7 @@ async fn main() -> anyhow::Result<()> {
             VrSourceArg::Auto => VrFrameSource::Auto,
             VrSourceArg::Steamvr => VrFrameSource::SteamVrOnly,
             VrSourceArg::NativeOpenvr => VrFrameSource::NativeOpenVr,
+            VrSourceArg::NativeOpenvrGpu => VrFrameSource::NativeOpenVrGpu,
             VrSourceArg::Test => VrFrameSource::TestScene,
         },
         enable_face_tracking: !args.no_face_tracking,

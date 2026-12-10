@@ -3813,7 +3813,7 @@ impl PeerSession {
                     let _ = self
                         .send_switch_notify(event_types::UPDATE_STEAMVR_STATE, &ev)
                         .await;
-                } else if self.cfg.vr_frame_source != VrFrameSource::NativeOpenVr {
+                } else if !self.cfg.vr_frame_source.is_native_openvr() {
                     if let Some(msg) = crate::vr::steamvr_install::refresh_installed_driver_logged()
                     {
                         push_runtime_log(&self.status, msg);
@@ -5792,7 +5792,8 @@ impl PeerSession {
         } else {
             self.vr_driver_fps
         };
-        let is_10bit = !self.uses_legacy_protocol() && self.cfg.effective_bit_depth() == 10;
+        let is_10bit = self.cfg.vr_frame_source != VrFrameSource::NativeOpenVrGpu
+            && !self.uses_legacy_protocol() && self.cfg.effective_bit_depth() == 10;
         let bit_depth_proto = if is_10bit {
             VideoBitDepth::K10Bit as i32
         } else {
@@ -5868,8 +5869,9 @@ impl PeerSession {
             VideoCodecType::KAv1 => 3u32,
             _ => 2u32,
         };
-        let use_direct_nvenc = self.cfg.vr_frame_source != VrFrameSource::NativeOpenVr
-            && matches!(self.cfg.encoder_backend, EncoderBackend::Auto | EncoderBackend::Nvenc);
+        let use_direct_nvenc = self.cfg.vr_frame_source == VrFrameSource::NativeOpenVrGpu
+            || (self.cfg.vr_frame_source != VrFrameSource::NativeOpenVr
+                && matches!(self.cfg.encoder_backend, EncoderBackend::Auto | EncoderBackend::Nvenc));
         let hub_codec_id = if use_direct_nvenc { enc_codec_id } else { 4 };
         self.vr_hub.set_stream_encoder(hub_codec_id, per_eye_bitrate);
         self.vr_abr_target_per_eye_kbps = per_eye_bitrate;

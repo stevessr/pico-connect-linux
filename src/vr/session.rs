@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use serde::Serialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tracing::{debug, info, trace, warn};
@@ -431,6 +431,14 @@ pub enum VrFrameSource {
     TestScene,
     /// Experimental native OpenVR compositor socket, with no fallback.
     NativeOpenVr,
+    /// NVIDIA Vulkan/CUDA NVENC path, no CPU readback fallback.
+    NativeOpenVrGpu,
+}
+
+impl VrFrameSource {
+    pub fn is_native_openvr(self) -> bool {
+        matches!(self, Self::NativeOpenVr | Self::NativeOpenVrGpu)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -2047,6 +2055,24 @@ pub(super) struct FramePoseMeta {
     pub(super) gaze: [f32; 2],
 }
 
+// Read exactly one access unit into its final PICO packet allocation. Limiting
+// the writer prevents a short unit from consuming the next IPC header.
+async fn read_encoded_packet<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    prefix: &[u8],
+    payload_len: usize,
+) -> std::io::Result<Bytes> {
+    let mut packet = BytesMut::with_capacity(prefix.len() + payload_len);
+    packet.extend_from_slice(prefix);
+    let mut output = (&mut packet).limit(payload_len);
+    while output.has_remaining_mut() {
+        if reader.read_buf(&mut output).await? == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    Ok(packet.freeze())
+}
+
 /// Spawn synchronized dual-eye VR streaming (`left_eye` + `right_eye`):
 /// - Primary path: zero-copy Vulkan->CUDA->NVENC inside `driver_pico_linux.so` streaming compressed
 ///   bitstreams + exact render-time pose directly over `vr-encoded.sock` (ZERO FFmpeg, ZERO CPU copy!).
@@ -2107,8 +2133,15 @@ pub fn spawn_vr_stereo_streamer(
         });
     }
 
-    // Primary zero-copy receiver (SteamVR modes only): reads directly-encoded NVENC eye frames from `vr-encoded.sock`
-    if matches!(frame_source, VrFrameSource::Auto | VrFrameSource::SteamVrOnly) {
+    // Hardware bitstream receiver: no raw pixel readback or second payload packing copy.
+    if matches!(frame_source, VrFrameSource::Auto | VrFrameSource::SteamVrOnly | VrFrameSource::NativeOpenVrGpu) {
+        let native_gpu = frame_source == VrFrameSource::NativeOpenVrGpu;
+        let dimensions = (per_eye_cfg.width, per_eye_cfg.height);
+        let codec = match per_eye_cfg.codec {
+            crate::proto::ps_rpc::video_codec_config::VideoCodecType::KH264 => 1,
+            crate::proto::ps_rpc::video_codec_config::VideoCodecType::KAv1 => 3,
+            _ => 2,
+        };
         let lch = Arc::clone(&left_channel);
         let rch = Arc::clone(&right_channel);
         let hub_c = Arc::clone(&hub);
@@ -2118,19 +2151,24 @@ pub fn spawn_vr_stereo_streamer(
         let mut stop_enc = stop_rx.clone();
 
         tokio::spawn(async move {
-            let sock_path = encoded_socket_path();
-            let _ = std::fs::remove_file(&sock_path);
-            let listener = match UnixListener::bind(&sock_path) {
+            let sock_path = if native_gpu { super::native_openvr::encoded_path() } else { encoded_socket_path() };
+            let bind = if native_gpu {
+                super::native_openvr::bind_local(&sock_path).await
+            } else {
+                let _ = std::fs::remove_file(&sock_path);
+                UnixListener::bind(&sock_path)
+            };
+            let listener = match bind {
                 Ok(l) => l,
                 Err(e) => {
-                    warn!(path = %sock_path.display(), err = %e, "{}", crate::i18n::tr("failed to bind vr-encoded.sock; will use SHM fallback", "绑定 vr-encoded.sock 失败；将使用 SHM 回退管线"));
+                    warn!(path = %sock_path.display(), err = %e, native_gpu, "failed to bind hardware bitstream socket");
                     return;
                 }
             };
             let bound_id = std::fs::metadata(&sock_path)
                 .ok()
                 .map(|m| (m.dev(), m.ino()));
-            info!(path = %sock_path.display(), "{}", crate::i18n::tr("zero-copy VR encoded stream socket listening", "零拷贝 VR 编码流套接字正在监听"));
+            info!(path = %sock_path.display(), native_gpu, "VR hardware bitstream socket listening");
 
             let mut logged_first_l = false;
             let mut logged_first_r = false;
@@ -2154,10 +2192,12 @@ pub fn spawn_vr_stereo_streamer(
                         let Ok((mut stream, _)) = accept_res else {
                             break;
                         };
-                        info!("{}", crate::i18n::tr("driver_pico_linux.so connected to vr-encoded.sock (zero-copy NVENC active!)", "driver_pico_linux.so 已连接到 vr-encoded.sock（零拷贝 NVENC 已激活！）"));
+                        if native_gpu && !stream.peer_cred().is_ok_and(|c| c.uid() == unsafe { libc::geteuid() }) { continue; }
+                        info!(native_gpu, "VR hardware bitstream producer connected");
+                        if native_gpu { awaiting_idr_l = true; awaiting_idr_r = true; }
                         hub_c.request_vr_keyframe();
+                        let mut left_pair = None::<(EncodedEyePacketHeader, Bytes, u8, bool, bool)>;
                         let mut hdr_buf = [0u8; std::mem::size_of::<EncodedEyePacketHeader>()];
-                        let mut payload_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
 
                         loop {
                             let read_hdr = tokio::select! {
@@ -2177,29 +2217,12 @@ pub fn spawn_vr_stereo_streamer(
                             if hdr.magic != ENCODED_MAGIC
                                 || hdr.payload_len == 0
                                 || hdr.payload_len > 16 * 1024 * 1024
+                                || (native_gpu && (hdr.eye > 1 || hdr.frame_index == 0 ||
+                                    (hdr.width, hdr.height) != dimensions || hdr.codec != codec || hdr.flags > 1))
                             {
                                 warn!(magic = format_args!("{:#x}", hdr.magic), len = hdr.payload_len, "{}", crate::i18n::tr("invalid vr-encoded.sock header", "无效的 vr-encoded.sock 帧头"));
                                 break;
                             }
-                            payload_buf.resize(hdr.payload_len as usize, 0);
-                            let read_pay = tokio::select! {
-                                res = stop_enc.changed() => {
-                                    if res.is_err() || *stop_enc.borrow() {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                r = stream.read_exact(&mut payload_buf) => r,
-                            };
-                            if read_pay.is_err() {
-                                break;
-                            }
-
-                            if !direct_c.swap(true, Ordering::AcqRel) {
-                                // Stop any SHM/FFmpeg fallback immediately once direct NVENC delivers frames
-                                let _ = fb_stop_tx_c.send(true);
-                            }
-
                             let is_left = hdr.eye == 0;
                             let is_idr = (hdr.flags & 1) != 0;
                             let tx_ch = if is_left {
@@ -2207,9 +2230,6 @@ pub fn spawn_vr_stereo_streamer(
                             } else {
                                 rch.load(Ordering::Relaxed)
                             };
-                            if tx_ch == 0 {
-                                continue;
-                            }
                             let (last_ch, awaiting_idr) = if is_left {
                                 (&mut last_sent_ch_l, &mut awaiting_idr_l)
                             } else {
@@ -2219,12 +2239,6 @@ pub fn spawn_vr_stereo_streamer(
                                 *last_ch = tx_ch;
                                 *awaiting_idr = true;
                                 hub_c.request_vr_keyframe();
-                            }
-                            if *awaiting_idr {
-                                if !is_idr {
-                                    continue;
-                                }
-                                *awaiting_idr = false;
                             }
                             let pose = PoseHeader {
                                 orientation: hdr.orientation,
@@ -2241,7 +2255,7 @@ pub fn spawn_vr_stereo_streamer(
                                 now_ns()
                             };
 
-                            let pkt = match package_type.kind {
+                            let prefix = match package_type.kind {
                                 PackageType::KDynamicExtension => {
                                     let exts = [
                                         DynamicExtension::LayerInfo(pose),
@@ -2262,10 +2276,10 @@ pub fn spawn_vr_stereo_streamer(
                                     package_type.serialize_extensions(
                                         hdr.frame_index,
                                         &exts,
-                                        &payload_buf,
+                                        &[],
                                     )
                                 }
-                                PackageType::KRaw => Bytes::copy_from_slice(&payload_buf),
+                                PackageType::KRaw => Bytes::new(),
                                 _ => {
                                     let (timestamp_ns, stat_encode_start, stat_encode_finish) =
                                         if package_type.legacy_dynamic {
@@ -2293,14 +2307,66 @@ pub fn spawn_vr_stereo_streamer(
                                         stat_encode_finish,
                                         stat_present_cost: 0,
                                     };
-                                    ph.serialize_versioned(&payload_buf, package_type.legacy_dynamic)
+                                    ph.serialize_versioned(&[], package_type.legacy_dynamic)
                                 }
                             };
-
+                            // Reserve once; receive compressed bytes directly behind the media header.
+                            let payload_len = hdr.payload_len as usize;
+                            let pkt = tokio::select! {
+                                _ = stop_enc.changed() => break,
+                                r = read_encoded_packet(&mut stream, &prefix, payload_len) => match r {
+                                    Ok(pkt) => pkt,
+                                    Err(_) => break,
+                                },
+                            };
+                            if !direct_c.swap(true, Ordering::AcqRel) {
+                                let _ = fb_stop_tx_c.send(true);
+                            }
+                            let blocked = tx_ch == 0 || (*awaiting_idr && !is_idr);
+                            if native_gpu {
+                                if is_left {
+                                    if left_pair.replace((hdr, pkt, tx_ch, is_idr, blocked)).is_some() {
+                                        warn!("native OpenVR producer sent unpaired left eye");
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                let Some((l, lp, lc, li, lb)) = left_pair.take() else {
+                                    warn!("native OpenVR producer sent unpaired right eye");
+                                    break;
+                                };
+                                if l.frame_index != hdr.frame_index || l.codec != hdr.codec
+                                    || l.pose_ts_ns != hdr.pose_ts_ns || l.capture_ts_ns != hdr.capture_ts_ns
+                                    || l.orientation != hdr.orientation || l.position != hdr.position
+                                {
+                                    warn!("native OpenVR stereo pair metadata mismatch");
+                                    break;
+                                }
+                                let age = now_ns().saturating_sub(hdr.capture_ts_ns);
+                                if !blocked && !lb && (0..=100_000_000).contains(&age)
+                                    && lc == lch.load(Ordering::Relaxed)
+                                    && li == is_idr
+                                    && sender_c.try_send_stereo_pair((lc, lp), (tx_ch, pkt), is_idr)
+                                {
+                                    awaiting_idr_l = false;
+                                    awaiting_idr_r = false;
+                                    hub_c.steamvr_frames_captured.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    awaiting_idr_l = true;
+                                    awaiting_idr_r = true;
+                                    if last_drop_kf_req.elapsed() >= Duration::from_millis(100) {
+                                        hub_c.request_vr_keyframe();
+                                        last_drop_kf_req = Instant::now();
+                                    }
+                                }
+                                continue;
+                            }
+                            if blocked { continue; }
+                            *awaiting_idr = false;
                             if is_left {
                                 hub_c.steamvr_frames_captured.fetch_add(1, Ordering::Relaxed);
                                 stat_frames_l += 1;
-                                stat_bytes_l += payload_buf.len() as u64;
+                                stat_bytes_l += payload_len as u64;
                                 if !logged_first_l {
                                     logged_first_l = true;
                                     info!(
@@ -2369,6 +2435,8 @@ pub fn spawn_vr_stereo_streamer(
             debug!("zero-copy VR encoded receiver stopped");
         });
     }
+
+    if frame_source == VrFrameSource::NativeOpenVrGpu { return; }
 
     // Delayed fallback launcher: only spawns SHM + FFmpeg/VAAPI if direct NVENC hasn't activated
     // within 2.5s (or immediately if `VrFrameSource::TestScene` is requested).
@@ -2821,6 +2889,21 @@ fn render_vr_horizon_frame(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn encoded_packet_reads_payload_once_and_preserves_next_header() {
+        let mut source = &b"encoded-access-unitPNEXT"[..];
+        assert_eq!(
+            &read_encoded_packet(&mut source, b"prefix", 19).await.unwrap()[..],
+            b"prefixencoded-access-unit",
+        );
+        assert_eq!(source, b"PNEXT");
+        let mut short = &b"xx"[..];
+        assert_eq!(
+            read_encoded_packet(&mut short, b"", 3).await.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof,
+        );
+    }
+
     use super::*;
     use crate::proto::ps_rpc::{HandAimState, HandJointLocation, Pose, Quaternion, Vector};
 

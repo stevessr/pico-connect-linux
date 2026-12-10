@@ -31,8 +31,29 @@ Make sure the directory is visible from Steam's container and that the client is
 - Per-eye Vulkan transfer-source RGBA8/BGRA8 texture readback during Submit, texture bounds, center-gaze AADT (legacy fixed and modern centered), preserved render-time pose and exact stereo pairing. One latest pending stereo frame and a deadline-limited local sender; Rust atomically reserves space in both encoder queues before publishing either eye. No test-scene fallback in native mode.
 - The test launches a tiny native client through Valve's loader with two different real Vulkan eye images. It checks tracked pose, action bindings, paired bytes and the pose field over local IPC. The fixture is not VRChat, Proton, or headset firmware.
 
+## NVIDIA GPU experiment
+
+Build the opt-in GPU variant instead of the plain build:
+
+```bash
+PICO_NATIVE_GPU_BUILD=1 native-openvr/build.sh
+cargo run --locked --release --bin pico-connect-linux -- --vr-source native-openvr-gpu
+```
+
+The GPU build also needs `glslangValidator` and `spirv-val`. Set the **per-game** launch options:
+
+```text
+PICO_NATIVE_GPU=1 VR_OVERRIDE="/absolute/path/pico-connect-linux/native-openvr/build" %command%
+```
+
+The GPU mode negotiates 8-bit video. Requires an NVIDIA Vulkan 1.2 device, GPU-matched CUDA/NVENC and a game Vulkan device with timeline semaphores enabled and opaque-FD memory/semaphore extensions. The regular `native-openvr` server mode and no per-game GPU flag still give the previous CPU-reference path. GPU mode does not silently switch to raw frames or a test scene on failure. Select the regular mode if the device cannot supply the GPU requirements.
+
+- The game image makes one **GPU-to-GPU** staging copy so the source texture need not be sampleable. The existing Vulkan AADT shader writes NV12 to dedicated shared VRAM. The GPU is matched by UUID; Vulkan and CUDA use a shared timeline in addition to the game-side retirement fence. NVENC consumes the NV12 allocation without reading raw pixels back to CPU. The persistent allocations belong to a separate Vulkan device; transient app-device aliases are retired before returning from OpenVR Submit.
+- The compressed output is still host-visible. Both eyes are handed to the PICO server with scatter/gather Unix socket writes while the NVENC bitstream locks are valid. The server reads compressed bytes directly behind the PICO media prefix and writes the TCP prefix and packet as iovecs. This removes intermediate whole-payload concatenation; it **does not** bypass socket/kernel copies or put the NIC in direct contact with VRAM.
+- This is a correctness-first GPU path. Per-eye Vulkan allocation/pipeline setup and serial GPU/encode waits can outweigh the copies saved. Observe the capture and encode/send timings printed in the game logs before comparing end-to-end latency. NVIDIA interop, actual headset playback and real VRChat timings still require hardware.
+
 ## Gaps and latency acceptance
 
 VRChat under Proton and original-headset playback are **unverified**. The renderer accepts Vulkan RGBA/BGRA single-sample, default submit flags only, and waits for each submitted texture to retire. Readback and IPC copies are a correctness path, not a latency improvement. Added interfaces must follow actual game/Proton logs (exposed versions do not imply complete functionality). Unsupported features include skeletal actions, haptics, overlay/render-model APIs, array/depth/motion submits, and compositor reprojection. Active-set arbitration is basic, not SteamVR's full priority rules.
 
-First check that both eyes show the game, tracking and input work after reconnect, and `vrserver` / `vrcompositor` are absent. Then compare SteamVR and this backend at the same codec, resolution, refresh, world and Wi-Fi settings. Time GPU/CPU waits separately from encoding and measure end-to-end latency and frame drops. The next performance step is GPU AADT/encode with explicit image ownership and bounded queues; the CPU proof must not be represented as zero-copy.
+First check that both eyes show the game, tracking and input work after reconnect, and `vrserver` / `vrcompositor` are absent. Then compare SteamVR and this backend at the same codec, resolution, refresh, world and Wi-Fi settings. Time GPU/CPU waits separately from encoding and measure end-to-end latency and frame drops. The next performance step is reuse of app-side Vulkan resources with correct device teardown and measured overlap. Neither path has measured headset latency yet.

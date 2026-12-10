@@ -468,7 +468,7 @@ impl RuntimeHandle {
             self.vr_hub.set_render_resolution(eff_w, eff_h);
             self.vr_hub.set_dp_mode(dp_mode, cfg.dpvr_rotation);
             self.vr_hub.set_refresh_rate(eff_fps as f32);
-            if cfg.vr_frame_source != crate::vr::session::VrFrameSource::NativeOpenVr {
+            if !cfg.vr_frame_source.is_native_openvr() {
                 let _ = write_driver_full_config(eff_w, eff_h, eff_fps, dp_mode, cfg.dpvr_rotation);
             }
         }
@@ -566,7 +566,7 @@ pub async fn start_server_runtime(
     let mut cfg = cfg;
     // Keep saved GUI preferences intact; enforce the selected legacy profile on the runtime copy.
     cfg.restrict_protocol_features(None);
-    let native_openvr = cfg.vr_frame_source == crate::vr::session::VrFrameSource::NativeOpenVr;
+    let native_openvr = cfg.vr_frame_source.is_native_openvr();
     anyhow::ensure!(!native_openvr || !cfg.dpvr_mode, "native OpenVR currently requires wireless VR (no DP-VR)");
     // Undo audio default-device switching left behind by a server that exited while streaming.
     crate::media::audio::recover_audio_routing().await;

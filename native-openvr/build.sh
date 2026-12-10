@@ -10,6 +10,13 @@ if [[ -n ${OPENVR_ABI_DIR:-} ]]; then
 fi
 python3 "$here/gen_interfaces.py" tags "${headers[@]}" > "$out/abi_tags.inc"
 python3 "$here/gen_interfaces.py" classes "${headers[@]}" > "$out/abi_classes.inc"
-"${CXX:-c++}" -std=c++20 -O2 -fPIC -shared -fvisibility=hidden -Wl,-z,defs \
+gpu=()
+if [[ ${PICO_NATIVE_GPU_BUILD:-0} == 1 ]]; then
+  "${GLSLANG_VALIDATOR:-glslangValidator}" -V --target-env vulkan1.0 -Os     -o "$out/native_nv12.spv" "$here/../steamvr-driver/shaders/stream_aadt_nv12.comp"
+  "${SPIRV_VAL:-spirv-val}" --target-env vulkan1.0 "$out/native_nv12.spv"
+  python3 "$here/gen_spv.py" "$out/native_nv12.spv" > "$out/gpu_nv12_spv.h"
+  gpu=(-DPICO_NATIVE_GPU_BUILD=1)
+fi
+"${CXX:-c++}" "${gpu[@]}" -std=c++20 -O2 -fPIC -shared -fvisibility=hidden -Wl,-z,defs \
   -I"$OPENVR_SDK/headers" -I"$OPENVR_SDK/src" -I"$out" -I"${JSON_INCLUDE:-/usr/include}" -I"${VULKAN_INCLUDE:-/usr/include}" \
-  "$here/runtime.cpp" -pthread -l:libvulkan.so.1 -o "$out/bin/linux64/vrclient.so"
+  "$here/runtime.cpp" -pthread -ldl -l:libvulkan.so.1 -o "$out/bin/linux64/vrclient.so"
