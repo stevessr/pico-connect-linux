@@ -1385,7 +1385,7 @@ public:
             // KMS async present: hand SteamVR's timelines to the GPU instead of waiting on the CPU.
             VkSemaphore dp_wait_sems[kMaxTlSems]{};
             uint32_t dp_wait_cnt = 0;
-            bool dp_async = dp_active && dp_out_.IsKmsAsync() && dp_tl_cnt > 0;
+            bool dp_async = dp_active && dp_out_.CanSubmitKmsAsync() && dp_tl_cnt > 0;
             if (dp_async) {
                 for (uint32_t k = 0; k < dp_tl_cnt; ++k) {
                     VkSemaphore sem = ImportTimelineLocked(dp_tl_sems[k]);
@@ -1453,7 +1453,8 @@ public:
                                           dp_async ? dp_tl_vals : nullptr,
                                           dp_async ? dp_wait_cnt : 0u)) {
                     // The async path used its own per-buffer fence; the sync paths used `fence_`.
-                    const bool used_own_fence = dp_async && dp_out_.IsKmsAsync();
+                    const bool used_own_fence =
+                        pt.submission == pico_dp::LinuxDpDirectOutput::PresentSubmission::BufferFence;
                     fence_in_flight_ = !used_own_fence;
                     const auto t_dp2 = std::chrono::steady_clock::now();
                     // Wait for dp_pack.frag + dp_metadata.frag GPU read to finish BEFORE returning
@@ -1589,10 +1590,10 @@ public:
                         dp_target_vblank_seq_ = (pt.pres_us > 25000) ? (dp_vblank_seq_ + 1u) : (pre_vb_seq + 1u);
                         dp_present_pending_ = true;
                     }
-                    if (used_own_fence) {
-                        dp_async_frame_ = fidx;
-                        dp_async_present_tp_ = t_dp0;
-                    }
+                    // Only an async submission lands through the flip thread; a synchronous one
+                    // (e.g. the first modeset frame) has nothing for PostPresent to wait for.
+                    dp_async_frame_ = used_own_fence ? fidx : 0;
+                    if (used_own_fence) dp_async_present_tp_ = t_dp0;
                     // The lead keeps adapting while the app runs below the refresh rate. Switching it
                     // off then (a87379a) only saved a little pose latency in GPU-bound apps, but
                     // without it every frame misses its vblank on this path, so an app that merely
@@ -1650,7 +1651,7 @@ public:
         // 11.1ms of scanout queue delay while staying 1:1 locked at 90.0 Hz!).
         {
             std::unique_lock<std::mutex> dvlk(dp_vblank_mu_);
-            if (dp_present_pending_ && dp_out_.IsKmsAsync()) {
+            if (dp_present_pending_ && dp_async_frame_ != 0 && dp_out_.IsKmsAsync()) {
                 // Async KMS: wait (at most ~1 frame) for our own frame to land, then release the
                 // compositor at the next running-start point (`lead` before a real vblank). On time,
                 // the frame lands first and nothing extra is waited; if a flip queue built up, the
