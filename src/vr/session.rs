@@ -121,7 +121,7 @@ impl From<&DevicePose> for PoseSnapshot {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ControllerSnapshot {
     pub active: bool,
     pub state_bitmask: u32,
@@ -129,7 +129,31 @@ pub struct ControllerSnapshot {
     pub joystick_y: f32,
     pub trigger: f32,
     pub grip: f32,
+    /// 0..=100, or -1 when no valid reading has arrived (or the controller is off).
     pub battery_percent: i32,
+}
+
+impl Default for ControllerSnapshot {
+    fn default() -> Self {
+        Self {
+            active: false,
+            state_bitmask: 0,
+            joystick_x: 0.0,
+            joystick_y: 0.0,
+            trigger: 0.0,
+            grip: 0.0,
+            battery_percent: -1,
+        }
+    }
+}
+
+/// A battery reading from the headset: valid only for an active device and 0..=100.
+fn battery_reading(active: bool, percent: i32) -> i32 {
+    if active && (0..=100).contains(&percent) {
+        percent
+    } else {
+        -1
+    }
 }
 
 impl ControllerSnapshot {
@@ -563,7 +587,7 @@ impl Default for VrTrackingState {
             enc_codec: 0,
             enc_bitrate_kbps: 75_000,
             enc_force_idr_seq: 0,
-            hmd_battery_percent: 100,
+            hmd_battery_percent: -1,
             clock_offset_us: 0,
             face: FaceTrackingSnapshot::default(),
             eye: EyeTrackingSnapshot::default(),
@@ -987,7 +1011,8 @@ impl VrTrackingHub {
                 match SideType::try_from(c.side_type).ok() {
                     Some(SideType::KSideLeft) => {
                         st.left_controller.active = c.active;
-                        st.left_controller.battery_percent = c.battery_percent;
+                        st.left_controller.battery_percent =
+                            battery_reading(c.active, c.battery_percent);
                         if !c.active {
                             st.left_controller_pose.active = false;
                             st.left_controller_pose.last_updated = None;
@@ -996,7 +1021,8 @@ impl VrTrackingHub {
                     }
                     Some(SideType::KSideRight) => {
                         st.right_controller.active = c.active;
-                        st.right_controller.battery_percent = c.battery_percent;
+                        st.right_controller.battery_percent =
+                            battery_reading(c.active, c.battery_percent);
                         if !c.active {
                             st.right_controller_pose.active = false;
                             st.right_controller_pose.last_updated = None;
@@ -1042,12 +1068,43 @@ impl VrTrackingHub {
     }
 
     pub fn on_battery_volumes(&self, ev: &DeviceBatteryVolumesEvent) {
-        let mut st = self.state.write().unwrap();
-        for b in &ev.device_battery_volume {
-            if b.device_type == DeviceType::KDeviceTypeHead as i32 {
-                st.hmd_battery_percent = b.battery_percent;
+        {
+            let mut st = self.state.write().unwrap();
+            for b in &ev.device_battery_volume {
+                let percent = battery_reading(b.active, b.battery_percent);
+                match DeviceType::try_from(b.device_type).ok() {
+                    Some(DeviceType::KDeviceTypeHead) => st.hmd_battery_percent = percent,
+                    // The headset tags each controller with hand_side; the list order is not fixed.
+                    Some(DeviceType::KDeviceTypeHandController) => {
+                        match b.hand_side.and_then(|v| SideType::try_from(v).ok()) {
+                            Some(SideType::KSideLeft) => {
+                                st.left_controller.battery_percent = percent
+                            }
+                            Some(SideType::KSideRight) => {
+                                st.right_controller.battery_percent = percent
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
+        self.bridge_notify.notify_one();
+        self.broadcast_ipc();
+    }
+
+    /// Battery readings outlive a VR stop (the desktop channel keeps reporting them);
+    /// only a disconnect from the headset clears them.
+    pub fn reset_device_batteries(&self) {
+        {
+            let mut st = self.state.write().unwrap();
+            st.hmd_battery_percent = -1;
+            st.left_controller.battery_percent = -1;
+            st.right_controller.battery_percent = -1;
+        }
+        self.bridge_notify.notify_one();
+        self.broadcast_ipc();
     }
 
     pub fn on_face_tracking(&self, ev: &FacialSimulationDataEvent) {
@@ -1143,8 +1200,8 @@ impl VrTrackingHub {
         let mut st = self.state.write().unwrap();
         st.left_controller_pose.active = false;
         st.right_controller_pose.active = false;
-        st.left_controller = ControllerSnapshot::default();
-        st.right_controller = ControllerSnapshot::default();
+        st.left_controller.clear_inputs();
+        st.right_controller.clear_inputs();
         st.hand_tracking_active = false;
         st.left_hand.clear_active();
         st.right_hand.clear_active();
@@ -2047,4 +2104,60 @@ mod tests {
         let s4 = hub.snapshot();
         assert!(s4.left_controller_pose.active);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn battery_volumes_route_by_device_and_side() {
+    use crate::proto::ps_rpc::DeviceBatteryVolume;
+    let hub = VrTrackingHub::new();
+    let entry =
+        |device_type: DeviceType, hand_side: Option<SideType>, active: bool, battery_percent| {
+            DeviceBatteryVolume {
+                device_type: device_type as i32,
+                hand_side: hand_side.map(|v| v as i32),
+                active,
+                battery_percent,
+            }
+        };
+    assert_eq!(hub.snapshot().hmd_battery_percent, -1);
+    assert_eq!(hub.snapshot().left_controller.battery_percent, -1);
+    hub.on_battery_volumes(&DeviceBatteryVolumesEvent {
+        device_battery_volume: vec![
+            entry(
+                DeviceType::KDeviceTypeHandController,
+                Some(SideType::KSideRight),
+                true,
+                43,
+            ),
+            entry(DeviceType::KDeviceTypeHead, None, true, 87),
+            entry(
+                DeviceType::KDeviceTypeHandController,
+                Some(SideType::KSideLeft),
+                true,
+                0,
+            ),
+            entry(DeviceType::KDeviceTypeHandController, None, true, 99),
+        ],
+    });
+    let snap = hub.snapshot();
+    assert_eq!(snap.hmd_battery_percent, 87);
+    assert_eq!(snap.left_controller.battery_percent, 0);
+    assert_eq!(snap.right_controller.battery_percent, 43);
+    // A VR stop clears inputs but keeps the readings.
+    hub.reset_tracking_inputs();
+    assert_eq!(hub.snapshot().right_controller.battery_percent, 43);
+    hub.on_battery_volumes(&DeviceBatteryVolumesEvent {
+        device_battery_volume: vec![entry(
+            DeviceType::KDeviceTypeHandController,
+            Some(SideType::KSideRight),
+            false,
+            100,
+        )],
+    });
+    assert_eq!(hub.snapshot().right_controller.battery_percent, -1);
+    assert_eq!(hub.snapshot().left_controller.battery_percent, 0);
+    hub.reset_device_batteries();
+    assert_eq!(hub.snapshot().hmd_battery_percent, -1);
+    assert_eq!(hub.snapshot().left_controller.battery_percent, -1);
 }

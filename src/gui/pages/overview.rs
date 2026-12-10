@@ -43,7 +43,7 @@ pub fn view(s: &Gui, k: &Kit) -> El {
                     .gap(40.0)
                     .child(metric(
                         k,
-                        format!("{}%", vr.hmd_battery_percent),
+                        battery_label(vr.hmd_battery_percent),
                         s.t("电量", "Battery"),
                     ))
                     .child(metric(k, mode.to_owned(), s.t("模式", "Mode")))
@@ -138,7 +138,7 @@ pub fn view(s: &Gui, k: &Kit) -> El {
                     s.t("摇杆", "Stick"),
                     format!("{:+.2}  {:+.2}", c.joystick_x, c.joystick_y),
                 ),
-                (s.t("电量", "Battery"), format!("{}%", c.battery_percent)),
+                (s.t("电量", "Battery"), battery_label(c.battery_percent)),
             ],
         )
     };
@@ -206,5 +206,13 @@ fn hero_title(s: &Gui) -> String {
         Some(p) => p.hmd_name.clone(),
         None if s.st.running => format!("TCP {}", s.st.listening_port),
         None => "PICO Connect".to_owned(),
+    }
+}
+
+fn battery_label(percent: i32) -> String {
+    if (0..=100).contains(&percent) {
+        format!("{percent}%")
+    } else {
+        "—".into()
     }
 }

@@ -789,6 +789,27 @@ inline void QuatXyzwToMat33(const float q[4], float m[3][3]) {
     m[2][2] = 1.0f - 2.0f * (xx + yy);
 }
 
+// Battery from the bridge: 0..1, or NaN when the headset has no valid reading (device off,
+// no report yet). Advertise a battery only while there is a reading instead of showing a
+// made-up level; `last` < 0 means none is advertised.
+static void UpdateBatteryProperty(vr::PropertyContainerHandle_t props, float reading, float& last) {
+    if (!std::isfinite(reading)) {
+        if (last >= 0.0f) {
+            last = -1.0f;
+            vr::VRProperties()->SetBoolProperty(props, vr::Prop_DeviceProvidesBatteryStatus_Bool, false);
+        }
+        return;
+    }
+    const float bat = std::clamp(reading, 0.0f, 1.0f);
+    if (last < 0.0f) {
+        vr::VRProperties()->SetBoolProperty(props, vr::Prop_DeviceProvidesBatteryStatus_Bool, true);
+    } else if (std::fabs(bat - last) < 0.01f) {
+        return;
+    }
+    last = bat;
+    vr::VRProperties()->SetFloatProperty(props, vr::Prop_DeviceBatteryPercentage_Float, bat);
+}
+
 // IVRIPCResourceManagerClient_004 (newer OpenVR SDKs) adds bDepthStencil and bMutable to
 // NewSharedVulkanImage(). Pick the signature of the headers we are built with at compile time;
 // the running SteamVR must still expose that interface version.
@@ -4358,8 +4379,9 @@ public:
         set_hmd_icon(vr::Prop_NamedIconPathDeviceNotReady_String, "off.png");
         set_hmd_icon(vr::Prop_NamedIconPathDeviceStandby_String, "off.png");
         set_hmd_icon(vr::Prop_NamedIconPathDeviceAlertLow_String, "ready_low.png");
-        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DeviceProvidesBatteryStatus_Bool, true);
-        vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_DeviceBatteryPercentage_Float, last_battery_);
+        // No battery until the headset reports a valid reading (see UpdateBatteryProperty).
+        last_battery_ = -1.0f;
+        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DeviceProvidesBatteryStatus_Bool, false);
         // Eye gaze for apps (OpenXR XR_EXT_eye_gaze_interaction, eye-tracked foveated rendering),
         // declared like Valve's Steam Link driver does: the property plus an `/eyetracking`
         // component on the HMD.
@@ -4479,11 +4501,7 @@ public:
         if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
         UpdateEyeTracking(pkt);
         UpdateAudioDevices();
-        const float hmd_bat = std::clamp(pkt.hmd_battery, 0.0f, 1.0f);
-        if (std::isfinite(pkt.hmd_battery) && std::fabs(hmd_bat - last_battery_) >= 0.01f) {
-            last_battery_ = hmd_bat;
-            vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_DeviceBatteryPercentage_Float, hmd_bat);
-        }
+        UpdateBatteryProperty(prop_container_, pkt.hmd_battery, last_battery_);
         const float pkt_qn2 = pkt.hmd_rot[0] * pkt.hmd_rot[0] + pkt.hmd_rot[1] * pkt.hmd_rot[1] +
                               pkt.hmd_rot[2] * pkt.hmd_rot[2] + pkt.hmd_rot[3] * pkt.hmd_rot[3];
         const bool valid_hmd_quat = (pkt.hmd_active != 0) && std::isfinite(pkt_qn2) && (pkt_qn2 >= 0.5f);
@@ -4828,7 +4846,7 @@ private:
     float fps_;
     uint32_t last_dp_mode_ = 0;
     float last_ipd_ = 0.064f;
-    float last_battery_ = 1.0f;
+    float last_battery_ = -1.0f;  // < 0: no battery reported to SteamVR
     vr::VRInputComponentHandle_t eye_tracking_ = vr::k_ulInvalidInputComponentHandle;
     AudioNodes audio_nodes_;
     std::chrono::steady_clock::time_point next_audio_check_{};
@@ -5212,8 +5230,9 @@ public:
         vr::VRProperties()->SetInt32Property(prop_container_, vr::Prop_ControllerHandSelectionPriority_Int32, 0);
         vr::VRProperties()->SetUint64Property(prop_container_, vr::Prop_SupportedButtons_Uint64,
                                               0xFFFFFFFFFFFFFFFFULL);
-        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DeviceProvidesBatteryStatus_Bool, true);
-        vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_DeviceBatteryPercentage_Float, last_battery_);
+        // No battery until the headset reports a valid reading (see UpdateBatteryProperty).
+        last_battery_ = -1.0f;
+        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DeviceProvidesBatteryStatus_Bool, false);
 
         const char* side_str = is_left_ ? "left" : "right";
         auto set_icon = [&](vr::ETrackedDeviceProperty prop, const char* suffix) {
@@ -5296,11 +5315,7 @@ public:
                           const float lin[3], const float ang[3], uint32_t btns,
                           float jx, float jy, float trig, float grip, float battery, const float acc[3]) {
         if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
-        const float bat = std::clamp(battery, 0.0f, 1.0f);
-        if (std::isfinite(battery) && std::fabs(bat - last_battery_) >= 0.01f) {
-            last_battery_ = bat;
-            vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_DeviceBatteryPercentage_Float, bat);
-        }
+        UpdateBatteryProperty(prop_container_, battery, last_battery_);
 
         vr::DriverPose_t p = MakePose(ctrl_active, pos, rot, lin, ang);
         // Like the official driver: the headset's linear acceleration too (angular stays 0).
@@ -5393,7 +5408,7 @@ public:
 
 private:
     bool is_left_;
-    float last_battery_ = 1.0f;
+    float last_battery_ = -1.0f;  // < 0: no battery reported to SteamVR
     float last_pos_[3]{};
     float last_rot_[4]{};
     bool was_connected_ = false;

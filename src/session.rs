@@ -1073,6 +1073,7 @@ impl PeerSession {
         self.restore_dp_output().await;
         self.vr_hub.set_stream_encoder(0, 0);
         self.vr_hub.reset_tracking_inputs();
+        self.vr_hub.reset_device_batteries();
         if let Some(st) = &self.status
             && let Ok(mut guard) = st.write()
             && guard.connected_peer.as_ref().map(|p| p.session_id) == Some(self.session_id)
@@ -3378,6 +3379,11 @@ impl PeerSession {
             event_types::DEVICE_BATTERY_VOLUMES => {
                 if let Ok(ev) = DeviceBatteryVolumesEvent::decode(em.contents.as_slice()) {
                     self.vr_hub.on_battery_volumes(&ev);
+                }
+            }
+            event_types::CONTROLLER_STATE => {
+                if let Ok(ev) = ControllerStateEvent::decode(em.contents.as_slice()) {
+                    self.vr_hub.on_controller_state(&ev);
                 }
             }
             other => {

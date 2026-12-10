@@ -250,6 +250,16 @@ pub struct ShmFrameHeader {
     pub _reserved: [u8; 72],
 }
 
+/// Battery for the driver: 0.0..=1.0, or NaN when there is no valid reading (the driver then
+/// reports no battery to SteamVR instead of a made-up level).
+fn battery_fraction(percent: i32) -> f32 {
+    if (0..=100).contains(&percent) {
+        percent as f32 / 100.0
+    } else {
+        f32::NAN
+    }
+}
+
 /// Spawn the binary Unix socket bridge server talking to `driver_pico_linux.so` inside `vrserver`.
 pub fn spawn_steamvr_driver_bridge(
     hub: Arc<VrTrackingHub>,
@@ -406,9 +416,9 @@ pub fn spawn_steamvr_driver_bridge(
                                             left_eye_rot: snap.left_eye_rot,
                                             right_eye_pos: snap.right_eye_pos,
                                             right_eye_rot: snap.right_eye_rot,
-                                            hmd_battery: (snap.hmd_battery_percent.clamp(0, 100) as f32) / 100.0,
-                                            left_battery: (snap.left_controller.battery_percent.clamp(0, 100) as f32) / 100.0,
-                                            right_battery: (snap.right_controller.battery_percent.clamp(0, 100) as f32) / 100.0,
+                                            hmd_battery: battery_fraction(snap.hmd_battery_percent),
+                                            left_battery: battery_fraction(snap.left_controller.battery_percent),
+                                            right_battery: battery_fraction(snap.right_controller.battery_percent),
                                             battery_pad: 0,
                                             left_lin_acc: snap.left_controller_pose.linear_acceleration,
                                             right_lin_acc: snap.right_controller_pose.linear_acceleration,
