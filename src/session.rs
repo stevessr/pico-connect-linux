@@ -198,6 +198,127 @@ static DPVR_OUTPUT_OWNER: AtomicU64 = AtomicU64::new(0);
 /// before sending on its own channel ids.
 const VR_BIND_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// After the PC side of DP-VR is ready (DP output leased), wait this long before telling the HMD
+/// to switch, so the HMD never re-muxes its DP-in while KDE or the driver still change the link.
+const DPVR_SWITCH_SETTLE: Duration = Duration::from_millis(500);
+/// Longest wait for the driver to lease the DP output (KDE can take ~5 s to give it up while the
+/// HMD hotplugs). The DP link must not change after the HMD switched: once it shows frames, a
+/// link drop makes it leave DP-VR.
+const DPVR_SWITCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// The connector still lacks the DP-VR mode this long after the switch: re-announce.
+const DPVR_NO_MODE_LIMIT: Duration = Duration::from_secs(4);
+/// Gap between withdrawing and re-announcing the DP mode.
+const DPVR_REANNOUNCE_GAP: Duration = Duration::from_millis(1500);
+const DPVR_MAX_REANNOUNCES: u32 = 2;
+
+/// What the DP-VR switch pacing wants the session to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DpvrAction {
+    None,
+    /// Tell the HMD the DP mode and send the DP-VR session parameters.
+    Announce,
+    /// The driver's output is still running from before: restart it (it stays dark ~1.5 s) and
+    /// tell the HMD at once, so the link comes back only after the HMD switched its DP-in.
+    RelinkAndAnnounce,
+    /// Withdraw the DP mode; `Announce` follows after `DPVR_REANNOUNCE_GAP`.
+    Withdraw,
+    /// Have the driver restart the DP output (GUI button only: on a headset that already shows
+    /// frames, the link drop makes it leave DP-VR).
+    Relink,
+}
+
+/// Paces a DP-VR start (the HMD is told only once the driver holds the DP output). The HMD's
+/// DP-in shows DP-VR frames only if the video starts after it switched: with the output still
+/// running from an earlier DP-VR session it never sees a start and leaves DP-VR after ~8 s, so a
+/// running output is restarted together with the switch (`RelinkAndAnnounce`). It also recovers
+/// the HMD getting stuck on its loading screen:
+/// - it retrained the link before switching its EDID, so the connector lacks the DP-VR mode
+///   -> withdraw and re-announce the DP mode so the HMD switches (and hotplugs) again;
+/// - its DP-in missed the video start (frames keep flowing, it never shows them) -> restart the
+///   output, by hand only: the PC cannot tell this from a headset that shows the frames.
+#[derive(Debug)]
+struct DpvrSwitch {
+    started: Instant,
+    announced_at: Option<Instant>,
+    reannounce_at: Option<Instant>,
+    reannounces: u32,
+    no_vr_mode_since: Option<Instant>,
+}
+
+impl DpvrSwitch {
+    fn new(now: Instant) -> Self {
+        Self {
+            started: now,
+            announced_at: None,
+            reannounce_at: None,
+            reannounces: 0,
+            no_vr_mode_since: None,
+        }
+    }
+
+    /// `report`: the driver's (status, modesets); `manual`: the GUI's "reconnect DP" button.
+    fn step(&mut self, now: Instant, report: Option<(u32, u32)>, manual: bool) -> DpvrAction {
+        use crate::vr::session::{DP_STATUS_NO_VR_MODE, DP_STATUS_SCANOUT};
+        let status = report.map(|r| r.0);
+        if status == Some(DP_STATUS_NO_VR_MODE) {
+            self.no_vr_mode_since.get_or_insert(now);
+        } else {
+            self.no_vr_mode_since = None;
+        }
+
+        if let Some(at) = self.reannounce_at {
+            if now < at {
+                return DpvrAction::None;
+            }
+            self.reannounce_at = None;
+            return self.announce(now);
+        }
+        let Some(announced) = self.announced_at else {
+            // Without a driver report (SteamVR not up yet) there is no lease to wait for.
+            let ready = matches!(
+                status,
+                None | Some(DP_STATUS_NO_VR_MODE | DP_STATUS_SCANOUT)
+            );
+            let waited = now.duration_since(self.started);
+            if manual || (ready && waited >= DPVR_SWITCH_SETTLE) || waited >= DPVR_SWITCH_TIMEOUT {
+                let action = self.announce(now);
+                if status == Some(DP_STATUS_SCANOUT) {
+                    return DpvrAction::RelinkAndAnnounce;
+                }
+                return action;
+            }
+            return DpvrAction::None;
+        };
+        let since = now.duration_since(announced);
+        let stale_edid = self
+            .no_vr_mode_since
+            .is_some_and(|t| now.duration_since(t) >= DPVR_NO_MODE_LIMIT);
+        if manual {
+            if status == Some(DP_STATUS_NO_VR_MODE) {
+                return self.withdraw(now);
+            }
+            return DpvrAction::Relink;
+        }
+        if stale_edid && since >= DPVR_NO_MODE_LIMIT && self.reannounces < DPVR_MAX_REANNOUNCES {
+            self.reannounces += 1;
+            return self.withdraw(now);
+        }
+        DpvrAction::None
+    }
+
+    fn announce(&mut self, now: Instant) -> DpvrAction {
+        self.announced_at = Some(now);
+        self.no_vr_mode_since = None;
+        DpvrAction::Announce
+    }
+
+    fn withdraw(&mut self, now: Instant) -> DpvrAction {
+        self.reannounce_at = Some(now + DPVR_REANNOUNCE_GAP);
+        self.no_vr_mode_since = None;
+        DpvrAction::Withdraw
+    }
+}
+
 /// True while a DP-VR session owns the PICO DP output.
 pub fn dpvr_output_held() -> bool {
     DPVR_OUTPUT_OWNER.load(Ordering::Acquire) != 0
@@ -658,6 +779,8 @@ pub struct PeerSession {
     dpvr_session_param: Option<(i32, SessionParam)>,
     dpvr_param_retry_at: Option<tokio::time::Instant>,
     dpvr_param_retries: u32,
+    /// DP-VR switch pacing / stuck-start recovery while a DP-VR session runs.
+    dpvr_switch: Option<DpvrSwitch>,
 }
 
 impl PeerSession {
@@ -735,6 +858,7 @@ impl PeerSession {
             dpvr_session_param: None,
             dpvr_param_retry_at: None,
             dpvr_param_retries: 0,
+            dpvr_switch: None,
         }
     }
 
@@ -872,6 +996,8 @@ impl PeerSession {
         let mut clocksync_tick =
             tokio::time::interval_at(now + Duration::from_secs(3), Duration::from_secs(3));
         let mut joystick_scroll_tick = tokio::time::interval(Duration::from_millis(16));
+        let mut dpvr_tick = tokio::time::interval(Duration::from_millis(100));
+        dpvr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut shared_monitors = self.vdisp_mgr.subscribe_shared();
         joystick_scroll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut clock_seq: u32 = 1;
@@ -1006,6 +1132,9 @@ impl PeerSession {
                     if self.send_connect_peer_service_req().await.is_err() {
                         break;
                     }
+                }
+                _ = dpvr_tick.tick(), if self.dpvr_switch.is_some() => {
+                    self.dpvr_step().await;
                 }
                 _ = async {
                     match self.dpvr_param_retry_at {
@@ -1163,6 +1292,55 @@ impl PeerSession {
             }
             Ok(Err(e)) => warn!("failed to restore PICO DP output: {e}"),
             Err(e) => warn!("restore PICO DP output task failed: {e}"),
+        }
+    }
+
+    async fn dpvr_step(&mut self) {
+        let Some(sw) = self.dpvr_switch.as_mut() else {
+            return;
+        };
+        let report = self.vr_hub.dp_driver_status();
+        let manual = self.vr_hub.take_dp_reconnect_request();
+        if manual {
+            info!(?report, "DP reconnect requested from the GUI");
+        }
+        match sw.step(Instant::now(), report, manual) {
+            DpvrAction::None => {}
+            DpvrAction::Announce => {
+                info!(?report, "PC DP output ready; switching the HMD to DP-VR");
+                self.dp_announced = false;
+                self.announce_dp_mode(true).await;
+                self.resend_dpvr_session_param().await;
+            }
+            DpvrAction::RelinkAndAnnounce => {
+                info!(
+                    ?report,
+                    "PC DP output ready; restarting it and switching the HMD to DP-VR"
+                );
+                self.vr_hub.request_dp_relink();
+                self.dp_announced = false;
+                self.announce_dp_mode(true).await;
+                self.resend_dpvr_session_param().await;
+            }
+            DpvrAction::Withdraw => {
+                warn!(
+                    ?report,
+                    "DP connector still lacks the DP-VR mode; re-announcing the DP mode to the HMD"
+                );
+                push_runtime_log(
+                    &self.status,
+                    "DP-VR: HMD did not switch its DP input; re-announcing DP mode".to_string(),
+                );
+                self.announce_dp_mode(false).await;
+            }
+            DpvrAction::Relink => {
+                info!(
+                    ?report,
+                    "restarting the DP output so the HMD sees a fresh link start"
+                );
+                push_runtime_log(&self.status, "DP-VR: restarting the DP output".to_string());
+                self.vr_hub.request_dp_relink();
+            }
         }
     }
 
@@ -3922,36 +4100,15 @@ impl PeerSession {
                 event_streams,
                 udp_probe: None,
             };
-            self.announce_dp_mode(true).await;
+            // The PC side goes first: KDE gives up the DP output and the driver leases it. Only
+            // then (`dpvr_step`) is the HMD told the DP mode and sent the session parameters,
+            // so it re-muxes its DP-in onto a link that no longer changes under it.
             self.release_dp_output_for_vr().await;
-            self.dpvr_session_param = Some((content_type as i32, session_param.clone()));
+            self.dpvr_session_param = Some((content_type as i32, session_param));
             self.dpvr_param_retries = 0;
             self.dpvr_param_retry_at = None;
-
-            let set_req = SetStreamingSessionParamRequest {
-                request_id: Uuid::new_v4().to_string().into_bytes(),
-                content_type: content_type as i32,
-                session_param: Some(session_param),
-                config_json: self.cfg.default_game_config_json().into_bytes(),
-                audio_config: Vec::new(),
-            };
-            if let Err(e) = self
-                .send_switch_request(event_types::SET_STREAMING_SESSION_PARAM_REQ, &set_req)
-                .await
-            {
-                self.vr_event_channel = None;
-                if let Some(ch) = newly_allocated_ev_ch {
-                    self.channel_roles.remove(&ch);
-                    self.desktop_event_channel = None;
-                }
-                for ch in owned_channels {
-                    self.channel_roles.remove(&ch);
-                }
-                if let Some(pa) = &pending_audio {
-                    self.rollback_pending_audio(pa);
-                }
-                return Err(e);
-            }
+            self.vr_hub.take_dp_reconnect_request();
+            self.dpvr_switch = Some(DpvrSwitch::new(Instant::now()));
 
             self.desktop_event_stream = Some(event_stream);
             if let Some(pa) = pending_audio {
@@ -4483,6 +4640,7 @@ impl PeerSession {
         self.dpvr_session_param = None;
         self.dpvr_param_retry_at = None;
         self.dpvr_param_retries = 0;
+        self.dpvr_switch = None;
         for sid in self.vr_video_stream_ids.drain(..) {
             self.video_tx_channels.remove(&sid);
         }
@@ -4536,5 +4694,119 @@ mod refresh_cap_tests {
         let rates: Vec<i32> = out.iter().map(|d| d.refresh_rate_khz).collect();
         assert_eq!(rates, [90_000, 60_000, 90_000]);
         assert_eq!(out[0].display_id, "1");
+    }
+}
+
+#[cfg(test)]
+mod dpvr_switch_tests {
+    use super::*;
+    use crate::vr::session::{DP_STATUS_NO_LEASE, DP_STATUS_NO_VR_MODE, DP_STATUS_SCANOUT};
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn announces_once_the_output_is_leased_and_settled() {
+        let t0 = Instant::now();
+        let mut sw = DpvrSwitch::new(t0);
+        assert_eq!(
+            sw.step(t0, Some((DP_STATUS_NO_LEASE, 0)), false),
+            DpvrAction::None
+        );
+        assert_eq!(
+            sw.step(t0 + ms(200), Some((DP_STATUS_SCANOUT, 1)), false),
+            DpvrAction::None
+        );
+        assert_eq!(
+            sw.step(t0 + ms(600), Some((DP_STATUS_NO_VR_MODE, 1)), false),
+            DpvrAction::Announce
+        );
+    }
+
+    #[test]
+    fn announces_without_waiting_when_no_driver_reports() {
+        let t0 = Instant::now();
+        let mut sw = DpvrSwitch::new(t0);
+        assert_eq!(sw.step(t0 + ms(400), None, false), DpvrAction::None);
+        assert_eq!(sw.step(t0 + ms(500), None, false), DpvrAction::Announce);
+    }
+
+    #[test]
+    fn waits_up_to_the_timeout_for_the_lease() {
+        let t0 = Instant::now();
+        let mut sw = DpvrSwitch::new(t0);
+        let waiting = Some((DP_STATUS_NO_LEASE, 0));
+        assert_eq!(sw.step(t0 + ms(5000), waiting, false), DpvrAction::None);
+        assert_eq!(sw.step(t0 + ms(9900), waiting, false), DpvrAction::None);
+        assert_eq!(
+            sw.step(t0 + ms(10_000), waiting, false),
+            DpvrAction::Announce
+        );
+    }
+
+    #[test]
+    fn restarts_a_running_output_only_together_with_the_switch() {
+        let t0 = Instant::now();
+        let mut sw = DpvrSwitch::new(t0);
+        let up = Some((DP_STATUS_SCANOUT, 5));
+        assert_eq!(
+            sw.step(t0 + ms(500), up, false),
+            DpvrAction::RelinkAndAnnounce
+        );
+        let mut t = t0 + ms(500);
+        while t < t0 + Duration::from_secs(30) {
+            t += ms(100);
+            assert_eq!(sw.step(t, up, false), DpvrAction::None);
+        }
+    }
+
+    #[test]
+    fn re_announces_while_the_connector_lacks_the_vr_mode() {
+        let t0 = Instant::now();
+        let mut sw = DpvrSwitch::new(t0);
+        let stale = Some((DP_STATUS_NO_VR_MODE, 0));
+        assert_eq!(sw.step(t0 + ms(500), stale, false), DpvrAction::Announce);
+        let mut t = t0 + ms(500);
+        let mut actions = Vec::new();
+        while t < t0 + Duration::from_secs(30) {
+            t += ms(100);
+            let a = sw.step(t, stale, false);
+            if a != DpvrAction::None {
+                actions.push(a);
+            }
+        }
+        // Withdraw + announce, at most twice; no relink without a picture.
+        assert_eq!(
+            actions,
+            [
+                DpvrAction::Withdraw,
+                DpvrAction::Announce,
+                DpvrAction::Withdraw,
+                DpvrAction::Announce
+            ]
+        );
+    }
+
+    #[test]
+    fn manual_reconnect_relinks_or_re_announces() {
+        let t0 = Instant::now();
+        let mut sw = DpvrSwitch::new(t0);
+        assert_eq!(
+            sw.step(t0 + ms(500), Some((DP_STATUS_SCANOUT, 1)), false),
+            DpvrAction::RelinkAndAnnounce
+        );
+        assert_eq!(
+            sw.step(t0 + ms(800), Some((DP_STATUS_SCANOUT, 1)), true),
+            DpvrAction::Relink
+        );
+        assert_eq!(
+            sw.step(t0 + ms(900), Some((DP_STATUS_NO_VR_MODE, 1)), true),
+            DpvrAction::Withdraw
+        );
+        assert_eq!(
+            sw.step(t0 + ms(2500), Some((DP_STATUS_NO_VR_MODE, 1)), false),
+            DpvrAction::Announce
+        );
     }
 }

@@ -575,6 +575,40 @@ public:
     };
 
     bool IsActive() const { return active_.load(std::memory_order_acquire); }
+
+    // DP output state reported to the GUI (`BridgeDpStatusPacket`).
+    enum : uint32_t {
+        kStatusIdle = 0,       // not driving the PICO DP output
+        kStatusNoLease = 1,    // waiting for KWin to offer the connector
+        kStatusNoVrMode = 2,   // leased, but the connector lacks the DP-VR mode (HMD desktop EDID)
+        kStatusScanout = 3,    // DP-VR mode set, frames on screen
+    };
+    uint32_t Status() const { return status_.load(std::memory_order_acquire); }
+    // Full modesets so far; the GUI uses it to tell whether the link came up after the HMD switched.
+    uint32_t Modesets() const { return modesets_.load(std::memory_order_acquire); }
+    void MarkIdle() { status_.store(kStatusIdle, std::memory_order_release); }
+
+    // Turn the output off and give the lease back; EnsureActive() leases it again 1.5 s later and
+    // does a full modeset. The HMD's DP-in only shows DP-VR frames after it saw the video start
+    // following its own switch; the GUI restarts a running output right when it tells the HMD to
+    // switch, and the dark gap lets the HMD finish switching before the link comes back.
+    void Relink() {
+        if (!active_.load(std::memory_order_acquire)) {
+            DpLog("[pico_dp] relink requested while the output is inactive; nothing to do\n");
+            return;
+        }
+        DpLog("[pico_dp] relink: restarting the DP output\n");
+        if (kms_mode_ && kms_modeset_done_) {
+            StopKmsAsync();
+            kms_.PowerOff();
+        }
+        Shutdown();
+        status_.store(kStatusNoLease, std::memory_order_release);
+        has_tried_ = true;
+        last_try_ = std::chrono::steady_clock::now();
+        retry_ms_ = 1500;
+    }
+
     void SetForeignQueueSupported(bool v) { kms_foreign_ = v; }
     bool IsKmsScanout() const { return active_.load(std::memory_order_acquire) && kms_mode_; }
     bool IsKmsAsync() const { return IsKmsScanout() && kms_async_; }
@@ -727,15 +761,22 @@ public:
                 // appears a few seconds in (after the HMD retrains its DP link and KDE drops the
                 // output), so poll for it quickly instead of every 2 s.
                 if (lease_missing) {
+                    status_.store(kStatusNoLease, std::memory_order_release);
                     retry_ms_ = 500;
                     return false;
                 }
+                if (kms_.LastInitNoMode()) status_.store(kStatusNoVrMode, std::memory_order_release);
                 DpLog("[pico_dp] KMS scanout init failed, falling back to VK_KHR_display\n");
             }
         }
         if (!ok && !InitOutput()) {
             Shutdown();
             return false;
+        }
+        if (!kms_mode_) {
+            // VK_KHR_display path: the mode is set when the swapchain is created.
+            modesets_.fetch_add(1, std::memory_order_acq_rel);
+            status_.store(kStatusScanout, std::memory_order_release);
         }
         active_.store(true, std::memory_order_release);
         return true;
@@ -2224,6 +2265,8 @@ private:
                 return false;
             }
             kms_modeset_done_ = true;
+            modesets_.fetch_add(1, std::memory_order_acq_rel);
+            status_.store(kStatusScanout, std::memory_order_release);
             {
                 std::lock_guard<std::mutex> lk(kq_mu_);
                 kq_on_screen_ = static_cast<int>(img_idx);  // async path must not render into it
@@ -2773,6 +2816,8 @@ private:
     // KMS scanout path (default): exportable dma-buf images flipped on the leased CRTC.
     bool kms_mode_ = false;
     bool kms_modeset_done_ = false;
+    std::atomic<uint32_t> status_{kStatusIdle};
+    std::atomic<uint32_t> modesets_{0};
     uint32_t kms_next_ = 0;
     uint32_t kms_flip_fails_ = 0;
     uint32_t kms_alloc_h_ = 0;

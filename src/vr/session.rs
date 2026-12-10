@@ -9,7 +9,7 @@
 use std::net::SocketAddr;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -540,6 +540,8 @@ pub struct VrTrackingState {
     pub enc_codec: u32,
     pub enc_bitrate_kbps: u32,
     pub enc_force_idr_seq: u32,
+    /// Bumped to make `driver_pico_linux.so` restart the DP output (fresh DP link start).
+    pub dp_relink_seq: u32,
     pub hmd_battery_percent: i32,
     pub clock_offset_us: i64,
     pub face: FaceTrackingSnapshot,
@@ -587,6 +589,7 @@ impl Default for VrTrackingState {
             enc_codec: 0,
             enc_bitrate_kbps: 75_000,
             enc_force_idr_seq: 0,
+            dp_relink_seq: 0,
             hmd_battery_percent: -1,
             clock_offset_us: 0,
             face: FaceTrackingSnapshot::default(),
@@ -619,6 +622,30 @@ pub struct VrTrackingHub {
     /// The peer session whose headset this hub currently describes (0 = none). A session that is
     /// shutting down after a newer one took over must not reset the newer session's state.
     owner_session: AtomicU64,
+    /// DP output state last reported by the driver (`DP_STATUS_*`, `DP_STATUS_UNKNOWN` = none)
+    /// and its full-modeset count.
+    dp_driver_status: AtomicU32,
+    dp_driver_modesets: AtomicU32,
+    /// "Reconnect DP" pressed in the GUI; the DP-VR session picks it up.
+    dp_reconnect_req: AtomicBool,
+}
+
+/// DP output states reported by `driver_pico_linux.so` (`DpDirectOutput::kStatus*`).
+pub const DP_STATUS_IDLE: u32 = 0;
+pub const DP_STATUS_NO_LEASE: u32 = 1;
+pub const DP_STATUS_NO_VR_MODE: u32 = 2;
+pub const DP_STATUS_SCANOUT: u32 = 3;
+const DP_STATUS_UNKNOWN: u32 = u32::MAX;
+
+fn dp_status_name(status: u32) -> &'static str {
+    match status {
+        DP_STATUS_IDLE => "idle",
+        DP_STATUS_NO_LEASE => "waiting for lease",
+        DP_STATUS_NO_VR_MODE => "leased, no DP-VR mode (HMD desktop EDID)",
+        DP_STATUS_SCANOUT => "scanning out",
+        DP_STATUS_UNKNOWN => "driver disconnected",
+        _ => "unknown",
+    }
 }
 
 impl Drop for VrTrackingHub {
@@ -650,6 +677,9 @@ impl VrTrackingHub {
                 crate::vr::controller_offset::ControllerModel::Pico4S,
             )),
             owner_session: AtomicU64::new(0),
+            dp_driver_status: AtomicU32::new(DP_STATUS_UNKNOWN),
+            dp_driver_modesets: AtomicU32::new(0),
+            dp_reconnect_req: AtomicBool::new(false),
         });
 
         // Background VRCFT / OSC forwarder + bidirectional OSCQuery mDNS discovery
@@ -737,6 +767,44 @@ impl VrTrackingHub {
         st.enc_force_idr_seq = st.enc_force_idr_seq.wrapping_add(1).max(1);
         drop(st);
         self.bridge_notify.notify_one();
+    }
+
+    /// Make the driver restart the DP output: CRTC off, lease released and taken again, full
+    /// modeset (the DP link retrains and the HMD's DP-in sees a fresh video start).
+    pub fn request_dp_relink(&self) {
+        let mut st = self.state.write().unwrap();
+        st.dp_relink_seq = st.dp_relink_seq.wrapping_add(1);
+        drop(st);
+        self.bridge_notify.notify_one();
+    }
+
+    /// Record the driver's DP status report; `None` when the driver disconnected.
+    pub fn set_dp_driver_status(&self, report: Option<(u32, u32)>) {
+        let (status, modesets) = report.unwrap_or((DP_STATUS_UNKNOWN, 0));
+        let prev = self.dp_driver_status.swap(status, Ordering::AcqRel);
+        self.dp_driver_modesets.store(modesets, Ordering::Release);
+        if prev != status {
+            info!(
+                status = dp_status_name(status),
+                modesets, "SteamVR driver DP output status"
+            );
+        }
+    }
+
+    /// (status, modeset count) last reported by the driver.
+    pub fn dp_driver_status(&self) -> Option<(u32, u32)> {
+        let status = self.dp_driver_status.load(Ordering::Acquire);
+        (status != DP_STATUS_UNKNOWN)
+            .then(|| (status, self.dp_driver_modesets.load(Ordering::Acquire)))
+    }
+
+    /// Ask the DP-VR session to reconnect the DP output (GUI button).
+    pub fn request_dp_reconnect(&self) {
+        self.dp_reconnect_req.store(true, Ordering::Release);
+    }
+
+    pub fn take_dp_reconnect_request(&self) -> bool {
+        self.dp_reconnect_req.swap(false, Ordering::AcqRel)
     }
 
     pub fn set_osc_config(&self, enabled: bool, target: SocketAddr) {

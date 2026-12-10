@@ -1,5 +1,5 @@
 use rune::{El, col, row, spacer, text};
-use rune_kit::Kit;
+use rune_kit::{Button, ButtonVariant, Kit};
 
 use crate::actions::VrChange;
 use crate::state::Gui;
@@ -134,11 +134,26 @@ pub fn view(s: &Gui, k: &Kit) -> El {
                 .px(4.0),
         )
         .child(tiles);
+    let mut reconnect = Button::new(s.t("重连 DP", "Reconnect DP")).variant(ButtonVariant::Outline);
+    if on {
+        reconnect = reconnect.on_press(|s: &mut Gui| s.reconnect_dp());
+    }
+    let mut reconnect = reconnect.build(k);
+    if !on {
+        reconnect = reconnect.opacity(0.45);
+    }
     let panel = group(
         k,
         s.t("面板", "Panel"),
         None,
-        vec![item(k, s.t("单眼面板旋转", "Eye panel rotation"), rot)],
+        vec![
+            item(k, s.t("单眼面板旋转", "Eye panel rotation"), rot),
+            item(
+                k,
+                s.t("头显卡在加载画面时", "Headset stuck on the loading screen"),
+                reconnect,
+            ),
+        ],
     );
 
     page(k, "DP-VR", None, vec![hero, clarity, panel])

@@ -329,6 +329,19 @@ impl Gui {
         }
     }
 
+    /// Restart the DP-VR output (or re-announce the DP mode when the HMD never switched its
+    /// DP input); the running DP-VR session carries it out.
+    pub fn reconnect_dp(&mut self) {
+        self.core.hub.request_dp_reconnect();
+        let msg = self
+            .t(
+                "正在重连 DP（DP-VR 运行中才生效）",
+                "Reconnecting DP (applies while DP-VR runs)",
+            )
+            .to_owned();
+        self.toast(msg, true);
+    }
+
     // ---- Displays ----------------------------------------------------------------------
 
     pub fn rescan_displays(&self) {

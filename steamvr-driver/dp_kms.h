@@ -45,6 +45,7 @@ public:
         conn_id_ = conn_id;
         crtc_id_ = plane_id_ = mode_blob_ = 0;
         retimed_ = false;
+        no_mode_ = false;
         flip_pending_ = false;
         seq_unsupported_ = false;
         stop_.store(false);
@@ -101,6 +102,7 @@ public:
         if (!found) {
             DpLog("[pico_dp] KMS: connector %u has no %ux%u mode (%u modes)\n", conn_id_, want_w, want_h,
                   gc2.count_modes);
+            no_mode_ = true;
             return false;
         }
 
@@ -339,6 +341,29 @@ public:
         }
         DpLog("[pico_dp] KMS: modeset %ux%u@%umHz clock=%ukHz ok\n", mode_.hdisplay, mode_.vdisplay,
               RefreshMhz(mode_), mode_.clock);
+        return true;
+    }
+
+    // The last Init() failed only because the connector lacks the wanted mode: the HMD still
+    // shows its desktop EDID (it has not switched its DP-in to DP-VR yet, or missed it).
+    bool LastInitNoMode() const { return no_mode_; }
+
+    // Blocking modeset that turns the CRTC off (plane, connector and mode detached). The next
+    // Modeset() then brings the link up from scratch, so the DP link retrains and the HMD's
+    // DP-in sees a fresh video start.
+    bool PowerOff() {
+        WaitFlipDone(40);
+        Atomic a;
+        a.Add(plane_id_, plane_props_["FB_ID"].id, 0);
+        a.Add(plane_id_, plane_props_["CRTC_ID"].id, 0);
+        a.Add(conn_id_, conn_props_["CRTC_ID"].id, 0);
+        a.Add(crtc_id_, crtc_props_["MODE_ID"].id, 0);
+        a.Add(crtc_id_, crtc_props_["ACTIVE"].id, 0);
+        if (!Commit(a, DRM_MODE_ATOMIC_ALLOW_MODESET, 0)) {
+            DpLog("[pico_dp] KMS: power-off commit failed errno=%d\n", errno);
+            return false;
+        }
+        DpLog("[pico_dp] KMS: output powered off for relink\n");
         return true;
     }
 
@@ -636,6 +661,7 @@ private:
     drm_mode_modeinfo mode_{};
     drm_mode_modeinfo edid_mode_{};
     bool retimed_ = false;
+    bool no_mode_ = false;
     std::unordered_map<std::string, Prop> conn_props_, crtc_props_, plane_props_;
 
     std::mutex mu_;

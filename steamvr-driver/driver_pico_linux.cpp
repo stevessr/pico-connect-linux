@@ -106,7 +106,7 @@ struct BridgeTrackingPacket {
     uint32_t enc_codec;        // 0 = SHM fallback, 1 = H264, 2 = H265, 3 = AV1
     uint32_t enc_bitrate_kbps; // per-eye bitrate in kbps
     uint32_t enc_force_idr_seq;
-    uint32_t enc_pad;
+    uint32_t dp_relink_seq;    // bumped by the GUI to restart the DP output (fresh link start)
     float left_gaze[2];
     float right_gaze[2];
     float left_fov[4];
@@ -183,6 +183,16 @@ struct BridgeHapticPacket {
     float duration;
     float frequency;
 };
+
+// Driver -> GUI, same size as BridgeHapticPacket (the GUI reads fixed 20-byte records).
+constexpr uint32_t kDpStatusMagic = 0x50445354u; // "PDST"
+struct BridgeDpStatusPacket {
+    uint32_t magic;
+    uint32_t status;    // pico_dp::DpDirectOutput::kStatus*
+    uint32_t modesets;  // full modesets so far
+    uint32_t reserved[2];
+};
+static_assert(sizeof(BridgeDpStatusPacket) == sizeof(BridgeHapticPacket), "bridge records are 20 bytes");
 
 struct ShmFrameHeader {
     uint32_t magic;
@@ -918,6 +928,15 @@ public:
         bool valid = false;
     };
 
+    // `seq` comes with every bridge packet; a change asks for a DP output restart.
+    void SetDpRelinkSeq(uint32_t seq) {
+        const uint32_t prev = dp_relink_seq_.exchange(seq, std::memory_order_acq_rel);
+        if (dp_relink_seq_seen_ && prev != seq) dp_relink_pending_.store(true, std::memory_order_release);
+        dp_relink_seq_seen_ = true;
+    }
+    uint32_t DpStatus() const { return dp_out_.Status(); }
+    uint32_t DpModesets() const { return dp_out_.Modesets(); }
+
     void SetStreamState(uint32_t enc_codec, uint32_t enc_bitrate_kbps, uint32_t fps,
                         uint32_t force_idr_seq, const float hmd_rot[4],
                         const float hmd_pos[3], const float hmd_ang_vel[3], int64_t pose_ts_ns) {
@@ -1471,6 +1490,9 @@ public:
             // Wait on SteamVR's per-texture timeline semaphore before sampling in dp_pack.frag
             // (with guard-sleep fallback if timeline sync is unavailable on this GPU/SteamVR).
             const auto t_dp0 = std::chrono::steady_clock::now();
+            if (dp_relink_pending_.exchange(false, std::memory_order_acq_rel)) {
+                dp_out_.Relink();
+            }
             const bool dp_active = dp_out_.EnsureActive();
             // KMS async present: hand SteamVR's timelines to the GPU instead of waiting on the CPU.
             VkSemaphore dp_wait_sems[kMaxTlSems]{};
@@ -2373,6 +2395,7 @@ private:
             if (dp_out_.IsActive()) {
                 dp_out_.Shutdown();
             }
+            dp_out_.MarkIdle();
 
             bool generation_ok = false;
             {
@@ -4399,6 +4422,9 @@ private:
     uint32_t enc_bitrate_kbps_ = 75000;
     uint32_t enc_fps_ = 90;
     uint32_t enc_force_idr_seq_ = 0;
+    std::atomic<uint32_t> dp_relink_seq_{0};
+    bool dp_relink_seq_seen_ = false;  // bridge thread only
+    std::atomic<bool> dp_relink_pending_{false};
     float cur_pose_rot_[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     float cur_pose_pos_[3] = {0.0f, 1.6f, 0.0f};
     float cur_pose_ang_vel_[3] = {0.0f, 0.0f, 0.0f};
@@ -4662,6 +4688,9 @@ public:
         vr::VRDriverLog()->Log(msg);
     }
 
+    uint32_t DpStatus() const { return direct_vk_.DpStatus(); }
+    uint32_t DpModesets() const { return direct_vk_.DpModesets(); }
+
     void UpdateFromBridge(const BridgeTrackingPacket& pkt) {
         if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
         UpdateEyeTracking(pkt);
@@ -4795,6 +4824,7 @@ public:
             mr.gaze[0] = pkt.right_gaze[0];
             mr.gaze[1] = pkt.right_gaze[1];
             direct_vk_.SetDpState(pkt.dp_mode, pkt.dp_rotation, ml, mr);
+            direct_vk_.SetDpRelinkSeq(pkt.dp_relink_seq);
             direct_vk_.SetStreamState(
                 pkt.enc_codec,
                 pkt.enc_bitrate_kbps,
@@ -6195,6 +6225,7 @@ public:
             vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_HAND_R_LINUX", vr::TrackedDeviceClass_Controller, right_hand_);
             right_hand_added_.store(true, std::memory_order_release);
         }
+        SendDpStatus();
         vr::VREvent_t ev{};
         while (vr::VRServerDriverHost()->PollNextEvent(&ev, sizeof(ev))) {
             if (ev.eventType == vr::VREvent_Input_HapticVibration) {
@@ -6225,6 +6256,26 @@ public:
     void LeaveStandby() override {}
 
 private:
+    // Report DP output changes to the GUI (it paces the HMD's DP-VR switch and recovers stuck
+    // starts from them); re-sent once a second so a reconnected GUI catches up.
+    void SendDpStatus() {
+        if (!hmd_) return;
+        const uint32_t status = hmd_->DpStatus();
+        const uint32_t modesets = hmd_->DpModesets();
+        const auto now = std::chrono::steady_clock::now();
+        if (status == dp_status_sent_ && modesets == dp_modesets_sent_ && now - dp_status_sent_at_ < std::chrono::seconds(1)) {
+            return;
+        }
+        BridgeDpStatusPacket pkt{kDpStatusMagic, status, modesets, {0, 0}};
+        std::lock_guard<std::mutex> lk(sock_mu_);
+        if (sock_fd_ < 0) return;
+        if (::send(sock_fd_, &pkt, sizeof(pkt), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(pkt))) {
+            dp_status_sent_ = status;
+            dp_modesets_sent_ = modesets;
+            dp_status_sent_at_ = now;
+        }
+    }
+
     void BridgeLoop() {
         const std::string path = GetBridgeSocketPath();
         while (running_.load()) {
@@ -6334,6 +6385,9 @@ private:
     std::thread io_thread_;
     std::mutex sock_mu_;
     int sock_fd_ = -1;
+    uint32_t dp_status_sent_ = UINT32_MAX;
+    uint32_t dp_modesets_sent_ = UINT32_MAX;
+    std::chrono::steady_clock::time_point dp_status_sent_at_{};
 };
 
 PicoServerDriverProvider g_provider;

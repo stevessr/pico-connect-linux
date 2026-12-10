@@ -24,6 +24,8 @@ use crate::proto::ps_rpc::{ControllerVibrationEvent, SideType};
 use crate::vr::session::{HAND_JOINT_COUNT, HandSnapshot, VrTrackingHub};
 
 pub const BRIDGE_MAGIC: u32 = 0x5049_434F; // "PICO"
+/// Driver -> GUI DP output status record (`BridgeDpStatusPacket`, same 20 bytes as haptics).
+pub const DP_STATUS_MAGIC: u32 = 0x5044_5354; // "PDST"
 pub const BRIDGE_VERSION: u32 = 9;
 pub const SHM_MAGIC: u32 = 0x5056_4B46; // "PVKF" (PICO Vulkan Frame)
 pub const ENCODED_MAGIC: u32 = 0x5045_4E43; // "PENC" (Zero-copy NVENC encoded eye frame)
@@ -147,7 +149,7 @@ pub struct BridgeTrackingPacket {
     pub enc_codec: u32,
     pub enc_bitrate_kbps: u32,
     pub enc_force_idr_seq: u32,
-    pub enc_pad: u32,
+    pub dp_relink_seq: u32,
     pub left_gaze: [f32; 2],
     pub right_gaze: [f32; 2],
     pub left_fov: [f32; 4],  // left, right, up, down (tan or rad)
@@ -306,9 +308,15 @@ pub fn spawn_steamvr_driver_bridge(
                             tokio::spawn(async move {
                                 let (mut reader, mut writer) = stream.into_split();
                                 // Reader task: receive haptic vibration commands from SteamVR
+                                let hub_status = Arc::clone(&hub_c);
                                 let h_reader = tokio::spawn(async move {
                                     let mut buf = [0u8; std::mem::size_of::<BridgeHapticPacket>()];
                                     while reader.read_exact(&mut buf).await.is_ok() {
+                                        let word = |i: usize| u32::from_ne_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap());
+                                        if word(0) == DP_STATUS_MAGIC {
+                                            hub_status.set_dp_driver_status(Some((word(1), word(2))));
+                                            continue;
+                                        }
                                         let pkt: BridgeHapticPacket =
                                             unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const _) };
                                         if pkt.magic == BRIDGE_MAGIC {
@@ -373,7 +381,7 @@ pub fn spawn_steamvr_driver_bridge(
                                             enc_codec: snap.enc_codec,
                                             enc_bitrate_kbps: snap.enc_bitrate_kbps,
                                             enc_force_idr_seq: snap.enc_force_idr_seq,
-                                            enc_pad: 0,
+                                            dp_relink_seq: snap.dp_relink_seq,
                                             left_gaze: snap.eye.left_gaze_2d,
                                             right_gaze: snap.eye.right_gaze_2d,
                                             left_fov: [
@@ -440,6 +448,7 @@ pub fn spawn_steamvr_driver_bridge(
                                 h_reader.abort();
                                 if gen_c.load(Ordering::Acquire) == my_gen {
                                     let _ = conn_tx.send(false);
+                                    hub_c.set_dp_driver_status(None);
                                 }
                                 info!(gen = my_gen, "SteamVR driver_pico_linux.so disconnected");
                             });
