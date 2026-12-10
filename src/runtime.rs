@@ -577,6 +577,9 @@ pub async fn start_server_runtime(
     if let Err(e) = crate::vr::steamvr_install::write_stream_live_gaze(cfg.stream_live_gaze) {
         warn!("failed to write the streaming gaze setting for the SteamVR driver: {e}");
     }
+    if let Err(e) = crate::vr::steamvr_install::write_vr_perf_profile(cfg.vr_perf_profile) {
+        warn!("failed to write the VR performance profile for the SteamVR driver: {e}");
+    }
     if let Err(e) = crate::vr::steamvr_install::write_hand_gestures(&cfg.hand_gestures) {
         warn!(err = %e, "{}", crate::i18n::tr("failed to write hand gesture settings for the SteamVR driver", "写入 SteamVR 驱动手势设置失败"));
     }

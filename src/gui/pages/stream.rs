@@ -243,6 +243,11 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         VrFrameSource::SteamVrOnly,
         VrFrameSource::TestScene,
     ];
+    let perf_profiles = [
+        pico_connect_linux::vr::steamvr_install::VrPerfProfile::Legacy,
+        pico_connect_linux::vr::steamvr_install::VrPerfProfile::Balanced,
+        pico_connect_linux::vr::steamvr_install::VrPerfProfile::Latency,
+    ];
     let mut vr_rows = vec![
         item(k, s.t("无线 VR 初始总码率上限", "Wi-Fi VR initial total bitrate limit"),
             slider(k, "p4u-wifi-cap", (c.p4u_tcp_max_bitrate_kbps / 1000) as f32, 20.0..=1200.0, 5.0,
@@ -283,6 +288,30 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                     move |s, i| s.cfg.vr_frame_source = sources[i],
                 ),
             ),
+            item(
+                k,
+                s.t("GPU 性能档位", "GPU perf profile"),
+                seg(
+                    k,
+                    &[
+                        s.t("传统", "Legacy"),
+                        s.t("均衡", "Balanced"),
+                        s.t("极速", "Latency"),
+                    ],
+                    perf_profiles.iter().position(|x| *x == c.vr_perf_profile),
+                    move |s, i| {
+                        s.cfg.vr_perf_profile = perf_profiles[i];
+                        s.apply_vr_perf_profile();
+                    },
+                ),
+            ),
+            row_pad(muted(
+                k,
+                s.t(
+                    "重启 SteamVR 后生效：均衡启用融合 NV12、异步 NVENC 与 GPU 侧同步等待；极速额外启用延迟回收与非阻塞背压。",
+                    "Applies after restarting SteamVR: Balanced enables fused NV12, async NVENC, and GPU writer wait; Latency adds deferred capture and nonblocking backpressure.",
+                ),
+            )),
         ]; rows.append(&mut vr_rows); rows },
     );
 

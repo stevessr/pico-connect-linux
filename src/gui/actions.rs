@@ -14,7 +14,7 @@ use pico_connect_linux::proto::ps_rpc::{SideType, Vector};
 use pico_connect_linux::runtime::{TrackingControlCmd, start_server_runtime};
 use pico_connect_linux::vr::steamvr_install::{
     inspect_steamvr_status, install_and_register_steamvr, launch_steamvr, unregister_steamvr,
-    write_driver_full_config, write_hand_gestures,
+    write_driver_full_config, write_hand_gestures, write_vr_perf_profile,
 };
 
 use crate::state::{Event, Gui, STEAMVR_POLL_SECS, TOAST_SECS};
@@ -158,6 +158,16 @@ impl Gui {
         if let Err(e) = pico_connect_linux::vr::steamvr_install::write_stream_live_gaze(
             self.cfg.stream_live_gaze,
         ) {
+            let m = format!(
+                "{}: {e}",
+                self.t("设置写入失败", "Could not save the setting")
+            );
+            self.toast(m, false);
+        }
+    }
+
+    pub fn apply_vr_perf_profile(&mut self) {
+        if let Err(e) = write_vr_perf_profile(self.cfg.vr_perf_profile) {
             let m = format!(
                 "{}: {e}",
                 self.t("设置写入失败", "Could not save the setting")

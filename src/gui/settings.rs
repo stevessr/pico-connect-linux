@@ -20,7 +20,7 @@ use pico_connect_linux::vr::face_tracking::{FaceTrackingMode, VrcftOutputMode};
 use pico_connect_linux::vr::session::{
     PoseAdjustment, TrackingOriginLevel, VrFrameSource,
 };
-use pico_connect_linux::vr::steamvr_install::HandGestures;
+use pico_connect_linux::vr::steamvr_install::{HandGestures, VrPerfProfile};
 
 use crate::state::{DEFAULT_PORT, Gui, Lang};
 
@@ -52,6 +52,7 @@ pub struct Settings {
     pub p4u_tcp_max_bitrate_kbps: u32,
     pub vr_resolution_preset: String,
     pub vr_frame_source: VrFrameSource,
+    pub vr_perf_profile: VrPerfProfile,
     // Picture
     pub asw_enabled: bool,
     pub stream_live_gaze: bool,
@@ -143,6 +144,7 @@ impl Settings {
             p4u_tcp_max_bitrate_kbps: c.p4u_tcp_max_bitrate_kbps,
             vr_resolution_preset: c.vr_resolution_preset.clone(),
             vr_frame_source: c.vr_frame_source,
+            vr_perf_profile: c.vr_perf_profile,
             asw_enabled: c.asw_enabled,
             stream_live_gaze: c.stream_live_gaze,
             super_resolution: c.super_resolution,
@@ -219,6 +221,7 @@ impl Settings {
         c.p4u_tcp_max_bitrate_kbps = self.p4u_tcp_max_bitrate_kbps.clamp(20_000, pico_connect_linux::session::MAX_VR_BITRATE_KBPS);
         c.vr_resolution_preset = self.vr_resolution_preset.clone();
         c.vr_frame_source = self.vr_frame_source;
+        c.vr_perf_profile = self.vr_perf_profile;
         c.asw_enabled = self.asw_enabled;
         c.stream_live_gaze = self.stream_live_gaze;
         c.super_resolution = self.super_resolution;

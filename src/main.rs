@@ -773,6 +773,7 @@ async fn main() -> anyhow::Result<()> {
             VrSourceArg::Steamvr => VrFrameSource::SteamVrOnly,
             VrSourceArg::Test => VrFrameSource::TestScene,
         },
+        vr_perf_profile: Default::default(),
         enable_face_tracking: !args.no_face_tracking,
         face_tracking_mode: face_mode,
         vrcft_output_mode: VrcftOutputMode::VrcftStandalone,

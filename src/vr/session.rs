@@ -1100,6 +1100,15 @@ impl VrTrackingHub {
         self.bridge_notify.notify_one();
     }
 
+    pub fn refresh_rate_fps(&self) -> u32 {
+        self.state
+            .read()
+            .unwrap()
+            .refresh_rate
+            .round()
+            .clamp(30.0, 144.0) as u32
+    }
+
     pub fn set_render_resolution(&self, eye_width: u32, eye_height: u32) {
         let mut st = self.state.write().unwrap();
         st.render_eye_width = eye_width.clamp(320, 8192) & !1;
@@ -2155,7 +2164,7 @@ pub fn spawn_vr_stereo_streamer(
                         info!("{}", crate::i18n::tr("driver_pico_linux.so connected to vr-encoded.sock (zero-copy NVENC active!)", "driver_pico_linux.so 已连接到 vr-encoded.sock（零拷贝 NVENC 已激活！）"));
                         hub_c.request_vr_keyframe();
                         let mut hdr_buf = [0u8; std::mem::size_of::<EncodedEyePacketHeader>()];
-                        let mut payload_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+                        let mut discard_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
 
                         loop {
                             let read_hdr = tokio::select! {
@@ -2179,25 +2188,8 @@ pub fn spawn_vr_stereo_streamer(
                                 warn!(magic = format_args!("{:#x}", hdr.magic), len = hdr.payload_len, "{}", crate::i18n::tr("invalid vr-encoded.sock header", "无效的 vr-encoded.sock 帧头"));
                                 break;
                             }
-                            payload_buf.resize(hdr.payload_len as usize, 0);
-                            let read_pay = tokio::select! {
-                                res = stop_enc.changed() => {
-                                    if res.is_err() || *stop_enc.borrow() {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                r = stream.read_exact(&mut payload_buf) => r,
-                            };
-                            if read_pay.is_err() {
-                                break;
-                            }
 
-                            if !direct_c.swap(true, Ordering::AcqRel) {
-                                // Stop any SHM/FFmpeg fallback immediately once direct NVENC delivers frames
-                                let _ = fb_stop_tx_c.send(true);
-                            }
-
+                            let payload_len = hdr.payload_len as usize;
                             let is_left = hdr.eye == 0;
                             let is_idr = (hdr.flags & 1) != 0;
                             let tx_ch = if is_left {
@@ -2205,25 +2197,40 @@ pub fn spawn_vr_stereo_streamer(
                             } else {
                                 rch.load(Ordering::Relaxed)
                             };
-                            if tx_ch == 0 {
-                                continue;
-                            }
                             let (last_ch, awaiting_idr) = if is_left {
                                 (&mut last_sent_ch_l, &mut awaiting_idr_l)
                             } else {
                                 (&mut last_sent_ch_r, &mut awaiting_idr_r)
                             };
-                            if tx_ch != *last_ch {
+                            if tx_ch != 0 && tx_ch != *last_ch {
                                 *last_ch = tx_ch;
                                 *awaiting_idr = true;
                                 hub_c.request_vr_keyframe();
                             }
-                            if *awaiting_idr {
-                                if !is_idr {
-                                    continue;
+                            let skip_frame = tx_ch == 0 || (*awaiting_idr && !is_idr);
+                            if skip_frame {
+                                discard_buf.resize(payload_len, 0);
+                                let read_pay = tokio::select! {
+                                    res = stop_enc.changed() => {
+                                        if res.is_err() || *stop_enc.borrow() {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    r = stream.read_exact(&mut discard_buf) => r,
+                                };
+                                if read_pay.is_err() {
+                                    break;
                                 }
+                                if !direct_c.swap(true, Ordering::AcqRel) {
+                                    let _ = fb_stop_tx_c.send(true);
+                                }
+                                continue;
+                            }
+                            if *awaiting_idr {
                                 *awaiting_idr = false;
                             }
+
                             let pose = PoseHeader {
                                 orientation: hdr.orientation,
                                 position: hdr.position,
@@ -2239,7 +2246,7 @@ pub fn spawn_vr_stereo_streamer(
                                 now_ns()
                             };
 
-                            let pkt = match package_type.kind {
+                            let mut pkt_buf = match package_type.kind {
                                 PackageType::KDynamicExtension => {
                                     let exts = [
                                         DynamicExtension::LayerInfo(pose),
@@ -2257,13 +2264,12 @@ pub fn spawn_vr_stereo_streamer(
                                             y: hdr.gaze[1],
                                         },
                                     ];
-                                    package_type.serialize_extensions(
-                                        hdr.frame_index,
-                                        &exts,
-                                        &payload_buf,
-                                    )
+                                    let hsz = package_type.extensions_header_size(&exts);
+                                    let mut buf = bytes::BytesMut::with_capacity(hsz + payload_len);
+                                    package_type.write_extensions_header(hdr.frame_index, &exts, &mut buf);
+                                    buf
                                 }
-                                PackageType::KRaw => Bytes::copy_from_slice(&payload_buf),
+                                PackageType::KRaw => bytes::BytesMut::with_capacity(payload_len),
                                 _ => {
                                     let (timestamp_ns, stat_encode_start, stat_encode_finish) =
                                         if package_type.legacy_dynamic {
@@ -2291,14 +2297,38 @@ pub fn spawn_vr_stereo_streamer(
                                         stat_encode_finish,
                                         stat_present_cost: 0,
                                     };
-                                    ph.serialize_versioned(&payload_buf, package_type.legacy_dynamic)
+                                    let hsz = PicoDynamicHeader::header_size(package_type.legacy_dynamic);
+                                    let mut buf = bytes::BytesMut::with_capacity(hsz + payload_len);
+                                    ph.write_header(&mut buf, package_type.legacy_dynamic);
+                                    buf
                                 }
                             };
+                            let header_len = pkt_buf.len();
+                            pkt_buf.resize(header_len + payload_len, 0);
+                            let read_pay = tokio::select! {
+                                res = stop_enc.changed() => {
+                                    if res.is_err() || *stop_enc.borrow() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                r = stream.read_exact(&mut pkt_buf[header_len..]) => r,
+                            };
+                            if read_pay.is_err() {
+                                break;
+                            }
+
+                            if !direct_c.swap(true, Ordering::AcqRel) {
+                                // Stop any SHM/FFmpeg fallback immediately once direct NVENC delivers frames
+                                let _ = fb_stop_tx_c.send(true);
+                            }
+
+                            let pkt = pkt_buf.freeze();
 
                             if is_left {
                                 hub_c.steamvr_frames_captured.fetch_add(1, Ordering::Relaxed);
                                 stat_frames_l += 1;
-                                stat_bytes_l += payload_buf.len() as u64;
+                                stat_bytes_l += payload_len as u64;
                                 if !logged_first_l {
                                     logged_first_l = true;
                                     info!(
@@ -2342,7 +2372,8 @@ pub fn spawn_vr_stereo_streamer(
                                     crate::i18n::tr("first zero-copy NVENC VR eye frame transmitted to HMD", "已向头显发送首帧零拷贝 NVENC VR 画面")
                                 );
                             }
-                            if !sender_c.try_send_video_frame(tx_ch, pkt, is_idr) {
+                            let vr_fps = hub_c.refresh_rate_fps();
+                            if !sender_c.try_send_vr_frame(tx_ch, pkt, is_idr, vr_fps) {
                                 awaiting_idr_l = true;
                                 awaiting_idr_r = true;
                                 if last_drop_kf_req.elapsed() >= Duration::from_millis(500) {
@@ -2751,7 +2782,7 @@ fn spawn_eye_encode_and_send(
                             crate::i18n::tr("first VR eye video frame transmitted to HMD", "已向头显发送首帧 VR 眼图视频帧")
                         );
                     }
-                    sender.try_send_video_frame(tx_ch, pkt, is_kf);
+                    sender.try_send_vr_frame(tx_ch, pkt, is_kf, cfg.fps);
                 }
             }
         }

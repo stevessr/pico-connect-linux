@@ -8,16 +8,18 @@ struct PerfOptions {
     bool fused=false,async=false,timing=false,lut=false,specialize=false,joint=false;
     bool half=false,warp=false,wide=false,axis=false,merge=false,adaptive=false;
     bool strict=false,nonblocking=false,early=false,deferred=false,external=false,copy=false,tune=false;
+    bool gpu_writer_wait=false;
     bool pipeline_cache=true,tune_cache=true;
     template<class Lookup>
-    static PerfOptions Load(Lookup get){
+    static PerfOptions Load(Lookup get,const char* file_profile=nullptr){
         PerfOptions o;
-        const char* profile=get("PICO_VR_PERF_PROFILE");
+        const char* env_p=get("PICO_VR_PERF_PROFILE");
+        const char* profile=(env_p&&env_p[0])?env_p:file_profile;
         const bool balanced=profile&&std::strcmp(profile,"balanced")==0;
         const bool latency=profile&&std::strcmp(profile,"latency")==0;
         if(balanced||latency){
             o.name=latency?"latency":"balanced";
-            o.fused=o.async=o.timing=o.lut=o.specialize=o.joint=true;
+            o.fused=o.async=o.timing=o.lut=o.specialize=o.joint=o.gpu_writer_wait=true;
             o.nonblocking=o.deferred=latency;
         }
         auto flag=[&](const char* key,bool& value){
@@ -35,12 +37,15 @@ struct PerfOptions {
         flag("PICO_VR_STRICT_READ_HOLD",o.strict);flag("PICO_VR_NONBLOCKING_ENCODE",o.nonblocking);
         flag("PICO_VR_EARLY_TIMELINE_DISPATCH",o.early);flag("PICO_VR_DEFERRED_CAPTURE",o.deferred);
         flag("PICO_VR_EXTERNAL_TIMELINE",o.external);flag("PICO_VR_COPY_BITSTREAM",o.copy);
-        flag("PICO_VR_AUTOTUNE",o.tune);flag("PICO_VR_PIPELINE_CACHE",o.pipeline_cache);
+        flag("PICO_VR_AUTOTUNE",o.tune);flag("PICO_VR_GPU_WRITER_WAIT",o.gpu_writer_wait);
+        flag("PICO_VR_PIPELINE_CACHE",o.pipeline_cache);
         flag("PICO_VR_TUNE_CACHE",o.tune_cache);
         if(o.deferred)o.early=true;
         if(o.joint)o.tune=true;
         return o;
     }
-    static PerfOptions FromEnv(){return Load([](const char* k){return std::getenv(k);});}
+    static PerfOptions FromEnv(const char* file_profile=nullptr){
+        return Load([](const char* k){return std::getenv(k);},file_profile);
+    }
 };
 }

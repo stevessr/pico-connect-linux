@@ -182,6 +182,8 @@ pub struct ServerConfig {
     /// Explicit opt-in to the descriptor-backed but headset-unverified 10.6.7 TLV format.
     pub experimental_1067_dynamic_extension: bool,
     pub vr_frame_source: VrFrameSource,
+    /// SteamVR driver GPU/NVENC performance profile (`legacy` | `balanced` | `latency`).
+    pub vr_perf_profile: crate::vr::steamvr_install::VrPerfProfile,
     pub enable_face_tracking: bool,
     pub face_tracking_mode: FaceTrackingMode,
     pub vrcft_output_mode: VrcftOutputMode,
@@ -364,6 +366,7 @@ impl Default for ServerConfig {
             package_type: PackageType::KDynamicExtension,
             experimental_1067_dynamic_extension: false,
             vr_frame_source: VrFrameSource::Auto,
+            vr_perf_profile: crate::vr::steamvr_install::VrPerfProfile::Legacy,
             enable_face_tracking: true,
             face_tracking_mode: FaceTrackingMode::HybridFaceAndLips,
             vrcft_output_mode: VrcftOutputMode::VrcftStandalone,
@@ -883,11 +886,8 @@ pub struct PeerSession {
     refresh_ctl: crate::refresh_rate::HeadsetRefreshController,
     vr_config_dirty: bool,
     /// Dynamic TCP Wi-Fi ABR state for zero-copy NVENC streaming.
-    vr_abr_target_per_eye_kbps: u32,
-    vr_abr_cur_per_eye_kbps: u32,
+    vr_abr: Option<crate::vr::abr::VrAbr>,
     vr_abr_codec_id: u32,
-    vr_abr_last_congestion: Option<Instant>,
-    vr_abr_last_step_up: Instant,
     /// Stage 1: Channel 0 `ConnectPeerService` discovery/standby link is active.
     peer_connected: bool,
     /// Stage 2: Headset actually connected via `ConnectToExternalDeviceRequest` (or active stream).
@@ -998,11 +998,8 @@ impl PeerSession {
                 auto_headset_refresh,
             ),
             vr_config_dirty: false,
-            vr_abr_target_per_eye_kbps: 0,
-            vr_abr_cur_per_eye_kbps: 0,
+            vr_abr: None,
             vr_abr_codec_id: 0,
-            vr_abr_last_congestion: None,
-            vr_abr_last_step_up: Instant::now(),
             headset_render_resolution: None,
             render_size_device: None,
             peer_connected: false,
@@ -1363,6 +1360,8 @@ impl PeerSession {
         let mut clock_seq: u32 = 1;
         let mut panel_tick = tokio::time::interval(Duration::from_secs(1));
         panel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut vr_abr_tick = tokio::time::interval(Duration::from_millis(200));
+        vr_abr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let mut haptic_rx = self.haptic_rx.take();
         let mut tracking_cmd_rx = self.tracking_cmd_rx.take();
@@ -1417,15 +1416,18 @@ impl PeerSession {
                             }
                             if self.active_vr.is_some()
                                 && !self.sender.is_usb()
-                                && self.vr_abr_cur_per_eye_kbps > 0
+                                && let Some(abr) = self.vr_abr.as_mut()
                             {
-                                let prev_kbps = self.vr_abr_cur_per_eye_kbps;
-                                let next_kbps = ((prev_kbps * 4) / 5).max(15_000);
-                                self.vr_abr_last_congestion = Some(Instant::now());
-                                if next_kbps < prev_kbps {
-                                    self.vr_abr_cur_per_eye_kbps = next_kbps;
+                                let prev_kbps = abr.current_kbps();
+                                if let Some(next_kbps) = abr.on_congestion_purge() {
                                     self.vr_hub
                                         .set_stream_encoder(self.vr_abr_codec_id, next_kbps);
+                                    self.sender.set_tcp_notsent_lowat(
+                                        crate::vr::abr::VrAbr::recommended_lowat_bytes(
+                                            next_kbps,
+                                            self.vr_driver_fps,
+                                        ),
+                                    );
                                     debug!(
                                         prev_per_eye_kbps = prev_kbps,
                                         next_per_eye_kbps = next_kbps,
@@ -1576,32 +1578,6 @@ impl PeerSession {
                             break;
                         }
                     }
-                    if self.active_vr.is_some()
-                        && !self.sender.is_usb()
-                        && self.vr_abr_cur_per_eye_kbps > 0
-                        && self.vr_abr_cur_per_eye_kbps < self.vr_abr_target_per_eye_kbps
-                        && self
-                            .vr_abr_last_congestion
-                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
-                        && self.vr_abr_last_step_up.elapsed() >= Duration::from_secs(5)
-                    {
-                        let prev_kbps = self.vr_abr_cur_per_eye_kbps;
-                        let step = (prev_kbps / 10).max(2_000);
-                        let next_kbps = (prev_kbps + step).min(self.vr_abr_target_per_eye_kbps);
-                        self.vr_abr_last_step_up = Instant::now();
-                        if next_kbps > prev_kbps {
-                            self.vr_abr_cur_per_eye_kbps = next_kbps;
-                            self.vr_hub
-                                .set_stream_encoder(self.vr_abr_codec_id, next_kbps);
-                            debug!(
-                                prev_per_eye_kbps = prev_kbps,
-                                next_per_eye_kbps = next_kbps,
-                                target_per_eye_kbps = self.vr_abr_target_per_eye_kbps,
-                                "{}",
-                                crate::i18n::tr("[ABR] stepping up VR per-eye bitrate on clean TCP link", "[ABR] TCP 链路畅通，正在上调 VR 单眼码率")
-                            );
-                        }
-                    }
                 }
                 Ok(()) = shared_monitors.changed() => {
                     // The user (re)chose the monitors to share: update the headset's list.
@@ -1654,29 +1630,40 @@ impl PeerSession {
                             break;
                         }
                     }
-                    if self.active_vr.is_some()
-                        && !self.sender.is_usb()
-                        && self.vr_abr_cur_per_eye_kbps > 0
-                        && self.vr_abr_cur_per_eye_kbps < self.vr_abr_target_per_eye_kbps
-                        && self
-                            .vr_abr_last_congestion
-                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
-                        && self.vr_abr_last_step_up.elapsed() >= Duration::from_secs(5)
+                }
+                _ = vr_abr_tick.tick(), if self.active_vr.is_some() && !self.sender.is_usb() && self.vr_abr.is_some() => {
+                    let lch = self
+                        .video_tx_channels
+                        .get(b"left_eye".as_slice())
+                        .map_or(0, |(ch, _)| ch.load(Ordering::Relaxed));
+                    let rch = self
+                        .video_tx_channels
+                        .get(b"right_eye".as_slice())
+                        .map_or(0, |(ch, _)| ch.load(Ordering::Relaxed));
+                    if (lch != 0 || rch != 0)
+                        && let Some(fb) = self.sender.vr_network_feedback(lch, rch)
+                        && let Some(abr) = self.vr_abr.as_mut()
                     {
-                        let prev_kbps = self.vr_abr_cur_per_eye_kbps;
-                        let step = (prev_kbps / 10).max(2_000);
-                        let next_kbps = (prev_kbps + step).min(self.vr_abr_target_per_eye_kbps);
-                        self.vr_abr_last_step_up = Instant::now();
-                        if next_kbps > prev_kbps {
-                            self.vr_abr_cur_per_eye_kbps = next_kbps;
+                        let prev_kbps = abr.current_kbps();
+                        if let Some(next_kbps) = abr.update(fb, self.vr_driver_fps) {
                             self.vr_hub
                                 .set_stream_encoder(self.vr_abr_codec_id, next_kbps);
+                            self.sender.set_tcp_notsent_lowat(
+                                crate::vr::abr::VrAbr::recommended_lowat_bytes(
+                                    next_kbps,
+                                    self.vr_driver_fps,
+                                ),
+                            );
                             debug!(
                                 prev_per_eye_kbps = prev_kbps,
                                 next_per_eye_kbps = next_kbps,
-                                target_per_eye_kbps = self.vr_abr_target_per_eye_kbps,
+                                rtt_us = fb.rtt_us,
+                                retrans = fb.retrans,
+                                unsent_bytes = fb.unsent_bytes,
+                                queue_age_us = fb.max_queue_age_us,
+                                pending_frames = fb.pending_frames,
                                 "{}",
-                                crate::i18n::tr("[ABR] stepping up VR per-eye bitrate on clean TCP link", "[ABR] TCP 链路畅通，正在上调 VR 单眼码率")
+                                crate::i18n::tr("[ABR] adjusted VR per-eye bitrate from TCP telemetry", "[ABR] 已根据 TCP 遥测调整 VR 单眼码率")
                             );
                         }
                     }
@@ -1693,10 +1680,9 @@ impl PeerSession {
         self.vr_hub.set_stream_encoder(0, 0);
         self.vr_hub.reset_tracking_inputs();
         self.vr_hub.reset_device_batteries();
-        self.vr_abr_target_per_eye_kbps = 0;
-        self.vr_abr_cur_per_eye_kbps = 0;
+        self.vr_abr = None;
         self.vr_abr_codec_id = 0;
-        self.vr_abr_last_congestion = None;
+        self.sender.set_tcp_notsent_lowat(131_072);
         if let Some(st) = &self.status
             && let Ok(mut guard) = st.write()
             && guard.connected_peer.as_ref().map(|p| p.session_id) == Some(self.session_id)
@@ -5874,11 +5860,17 @@ impl PeerSession {
         );
         let hub_codec_id = if use_direct_nvenc { enc_codec_id } else { 4 };
         self.vr_hub.set_stream_encoder(hub_codec_id, per_eye_bitrate);
-        self.vr_abr_target_per_eye_kbps = per_eye_bitrate;
-        self.vr_abr_cur_per_eye_kbps = per_eye_bitrate;
+        self.vr_abr = (!self.sender.is_usb() && crate::vr::abr::vr_abr_enabled())
+            .then(|| crate::vr::abr::VrAbr::new(per_eye_bitrate));
         self.vr_abr_codec_id = hub_codec_id;
-        self.vr_abr_last_congestion = None;
-        self.vr_abr_last_step_up = Instant::now();
+        if !self.sender.is_usb() {
+            self.sender.set_tcp_notsent_lowat(
+                crate::vr::abr::VrAbr::recommended_lowat_bytes(
+                    per_eye_bitrate,
+                    self.vr_driver_fps,
+                ),
+            );
+        }
         self.vr_hub.request_vr_keyframe();
         info!(
             render_w,
@@ -6339,10 +6331,9 @@ impl PeerSession {
         }
         self.vr_hub.set_stream_encoder(0, 0);
         self.vr_hub.reset_tracking_inputs();
-        self.vr_abr_target_per_eye_kbps = 0;
-        self.vr_abr_cur_per_eye_kbps = 0;
+        self.vr_abr = None;
         self.vr_abr_codec_id = 0;
-        self.vr_abr_last_congestion = None;
+        self.sender.set_tcp_notsent_lowat(131_072);
         if let Some(grp) = self.active_vr.take() {
             let _ = grp.stop_tx.send(true);
             for ch in grp.channels {

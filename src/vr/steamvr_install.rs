@@ -133,6 +133,51 @@ pub fn write_stream_live_gaze(on: bool) -> Result<()> {
     Ok(())
 }
 
+/// SteamVR driver GPU/NVENC performance profile (`vr-perf-profile`).
+/// Read once by `driver_pico_linux.so` at Vulkan initialization (`PICO_VR_PERF_PROFILE` env overrides).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VrPerfProfile {
+    #[default]
+    Legacy,
+    Balanced,
+    Latency,
+}
+
+impl VrPerfProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Balanced => "balanced",
+            Self::Latency => "latency",
+        }
+    }
+}
+
+pub fn vr_perf_profile_path() -> PathBuf {
+    pico_data_dir().join("vr-perf-profile")
+}
+
+pub fn write_vr_perf_profile(profile: VrPerfProfile) -> Result<()> {
+    let path = vr_perf_profile_path();
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let body = format!("{}\n", profile.as_str());
+    if fs::read_to_string(&path).is_ok_and(|old| old == body) {
+        return Ok(());
+    }
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("vr-perf-profile.{}.{}.tmp", std::process::id(), seq));
+    fs::write(&tmp, body)?;
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 pub fn hand_gestures_path() -> PathBuf {
     pico_data_dir().join("hand-gestures.txt")
 }
@@ -1508,5 +1553,18 @@ mod input_profile_tests {
     #[test]
     fn hand_bindings_do_not_lock_the_laser_mouse() {
         assert!(!PICO_HAND_VRCOMPOSITOR_BINDINGS_JSON.contains("LockMousePosition"));
+    }
+
+    #[test]
+    fn vr_perf_profile_strings_and_serde_roundtrip() {
+        for (p, expected) in [
+            (VrPerfProfile::Legacy, "legacy"),
+            (VrPerfProfile::Balanced, "balanced"),
+            (VrPerfProfile::Latency, "latency"),
+        ] {
+            assert_eq!(p.as_str(), expected);
+            let json = serde_json::to_string(&p).unwrap();
+            assert_eq!(serde_json::from_str::<VrPerfProfile>(&json).unwrap(), p);
+        }
     }
 }

@@ -262,6 +262,38 @@ public:
         bool idr=false;
     };
 
+    // Stream each eye's borrowed NVENC bitstream as soon as it finishes locking, so
+    // Left eye IPC/socket transmission overlaps Right eye encoding. Both output locks
+    // and input mappings are always retired even if one eye fails or throws.
+    template<class EyeConsumer>
+    bool WithStereoBitstreamsPerEye(bool force_idr,unsigned slot,EyeConsumer&& on_eye) {
+        if(!ready_ || desktop_pitch_ || slot>1 || (slot && !stereo_second_ptr_) || !PushCtx())
+            return false;
+        PendingEye l{},r{};
+        const bool submitted_l=SubmitEye(0,force_idr,l,false,slot);
+        const bool submitted_r=SubmitEye(1,force_idr,r,false,slot);
+        LockedEye left{},right{};
+        const bool ok_l=LockEye(0,submitted_l,left);
+        bool ok=ok_l;
+        if(ok_l) {
+            try { on_eye(0u,left.view); }
+            catch(...) { ok=false; }
+        }
+        const bool retired_l=RetireEye(0,l,left);
+        const bool ok_r=LockEye(1,submitted_r,right);
+        if(ok && ok_r) {
+            try { on_eye(1u,right.view); }
+            catch(...) { ok=false; }
+        }
+        const bool retired_r=RetireEye(1,r,right);
+        PopCtx();
+        return ok && ok_l && ok_r && retired_l && retired_r;
+    }
+
+    bool HasPerEyeCudaStreams() const {
+        return !desktop_pitch_ && eyes_[0].cu_stream != nullptr && eyes_[1].cu_stream != nullptr;
+    }
+
     // The callback borrows both host-visible NVENC bitstreams. It must finish
     // consuming them before returning and must not retain pointers or reenter
     // the encoder. Both output locks and input mappings are always retired.
@@ -362,17 +394,24 @@ public:
     bool WaitStereoTimeline(unsigned slot,uint64_t value) {
         if(slot>1||!value||!stereo_timeline_[slot]||!PushCtx())return false;
         TimelineWaitParams params{};params.params.value=value;
-        // NVENC is a separate engine, not an ordinary CUDA stream kernel.
-        // Complete the CUDA wait before mapping/submitting an encoder input.
-        bool ok=timeline_wait_(&stereo_timeline_[slot],&params,1,nullptr)==CUDA_SUCCESS;
-        if(ok)ok=timeline_sync_(nullptr)==CUDA_SUCCESS;
+        bool ok=false;
+        if(HasPerEyeCudaStreams()) {
+            ok=timeline_wait_(&stereo_timeline_[slot],&params,1,eyes_[0].cu_stream)==CUDA_SUCCESS &&
+               timeline_wait_(&stereo_timeline_[slot],&params,1,eyes_[1].cu_stream)==CUDA_SUCCESS;
+        } else {
+            // NVENC is a separate engine, not an ordinary CUDA stream kernel.
+            // Complete the CUDA wait before mapping/submitting an encoder input.
+            ok=timeline_wait_(&stereo_timeline_[slot],&params,1,nullptr)==CUDA_SUCCESS;
+            if(ok)ok=timeline_sync_(nullptr)==CUDA_SUCCESS;
+        }
         PopCtx();return ok;
     }
     bool SignalStereoTimeline(unsigned slot,uint64_t value) {
         if(slot>1||!value||!stereo_timeline_[slot]||!PushCtx())return false;
         TimelineSignalParams params{};params.params.value=value;
-        bool ok=timeline_signal_(&stereo_timeline_[slot],&params,1,nullptr)==CUDA_SUCCESS;
-        if(ok)ok=timeline_sync_(nullptr)==CUDA_SUCCESS;
+        void* strm=HasPerEyeCudaStreams()?eyes_[0].cu_stream:nullptr;
+        bool ok=timeline_signal_(&stereo_timeline_[slot],&params,1,strm)==CUDA_SUCCESS;
+        if(ok)ok=timeline_sync_(strm)==CUDA_SUCCESS;
         PopCtx();return ok;
     }
 
@@ -481,6 +520,10 @@ public:
                     nv_fns_.nvEncDestroyEncoder(s.encoder);
                 }
             }
+            if (s.cu_stream && pfn_cu_stream_destroy_) {
+                pfn_cu_stream_destroy_(s.cu_stream);
+                s.cu_stream = nullptr;
+            }
             s = {};
         }
         if(stereo_second_ptr_) pfn_cu_mem_free_(stereo_second_ptr_);
@@ -527,6 +570,7 @@ private:
     }
     struct EyeSession {
         void* encoder = nullptr;
+        void* cu_stream = nullptr;
         NV_ENC_REGISTERED_PTR registered = nullptr;
         NV_ENC_REGISTERED_PTR second_registered = nullptr;
         NV_ENC_OUTPUT_PTR bitstream = nullptr;
@@ -647,6 +691,9 @@ private:
         pfn_cu_ext_mem_map_buf_ = reinterpret_cast<PFN_cuExternalMemoryGetMappedBuffer>(::dlsym(cuda_lib_, "cuExternalMemoryGetMappedBuffer"));
         pfn_cu_destroy_ext_mem_ = reinterpret_cast<PFN_cuDestroyExternalMemory>(::dlsym(cuda_lib_, "cuDestroyExternalMemory"));
         pfn_cu_mem_free_ = reinterpret_cast<PFN_cuMemFree>(::dlsym(cuda_lib_, "cuMemFree_v2"));
+        pfn_cu_stream_create_ = reinterpret_cast<PFN_cuStreamCreate>(::dlsym(cuda_lib_, "cuStreamCreate"));
+        pfn_cu_stream_destroy_ = reinterpret_cast<PFN_cuStreamDestroy>(::dlsym(cuda_lib_, "cuStreamDestroy_v2"));
+        pfn_cu_stream_sync_ = reinterpret_cast<PFN_cuStreamSynchronize>(::dlsym(cuda_lib_, "cuStreamSynchronize"));
         pfn_nvenc_create_inst_ = reinterpret_cast<PFN_NvEncodeAPICreateInstance>(
             ::dlsym(nvenc_lib_, "NvEncodeAPICreateInstance"));
 
@@ -794,6 +841,17 @@ private:
             return false;
         }
 
+        if (!desktop_pitch_ && pfn_cu_stream_create_ && pfn_cu_stream_destroy_ && nv_fns_.nvEncSetIOCudaStreams) {
+            if (pfn_cu_stream_create_(&s.cu_stream, 1u /* CU_STREAM_NON_BLOCKING */) == CUDA_SUCCESS && s.cu_stream) {
+                if (nv_fns_.nvEncSetIOCudaStreams(s.encoder, &s.cu_stream, &s.cu_stream) != NV_ENC_SUCCESS) {
+                    pfn_cu_stream_destroy_(s.cu_stream);
+                    s.cu_stream = nullptr;
+                }
+            } else {
+                s.cu_stream = nullptr;
+            }
+        }
+
         // Register zero-copy VRAM CUdeviceptr directly as ABGR (= Vulkan R8G8B8A8_SRGB in LE memory)
         NV_ENC_REGISTER_RESOURCE reg{};
         reg.version = NV_ENC_REGISTER_RESOURCE_VER;
@@ -842,6 +900,9 @@ private:
     using PFN_cuExternalMemoryGetMappedBuffer = CUresult (*)(CUdeviceptr*, CUexternalMemory, const CUDA_EXTERNAL_MEMORY_BUFFER_DESC*);
     using PFN_cuDestroyExternalMemory = CUresult (*)(CUexternalMemory);
     using PFN_cuMemFree = CUresult (*)(CUdeviceptr);
+    using PFN_cuStreamCreate = CUresult (*)(void**, unsigned int);
+    using PFN_cuStreamDestroy = CUresult (*)(void*);
+    using PFN_cuStreamSynchronize = CUresult (*)(void*);
     using PFN_NvEncodeAPICreateInstance = NVENCSTATUS (*)(NV_ENCODE_API_FUNCTION_LIST*);
 
     void* stereo_timeline_[2]{};
@@ -866,6 +927,9 @@ private:
     PFN_cuExternalMemoryGetMappedBuffer pfn_cu_ext_mem_map_buf_ = nullptr;
     PFN_cuDestroyExternalMemory pfn_cu_destroy_ext_mem_ = nullptr;
     PFN_cuMemFree pfn_cu_mem_free_ = nullptr;
+    PFN_cuStreamCreate pfn_cu_stream_create_ = nullptr;
+    PFN_cuStreamDestroy pfn_cu_stream_destroy_ = nullptr;
+    PFN_cuStreamSynchronize pfn_cu_stream_sync_ = nullptr;
     PFN_NvEncodeAPICreateInstance pfn_nvenc_create_inst_ = nullptr;
 
     CUcontext cu_ctx_ = nullptr;

@@ -12,26 +12,31 @@
 //! IDR keyframe resync while keeping the configured encoder bitrate steady.
 
 use std::collections::{HashMap, VecDeque};
+use std::io::IoSlice;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
+#[cfg(test)]
+use bytes::BytesMut;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, tcp::OwnedReadHalf, tcp::OwnedWriteHalf};
 use tokio::sync::{Notify, mpsc, watch};
 use tracing::{debug, info, trace, warn};
 use uuid::Uuid;
 
-use super::framing::{PacketDecoder, encode_packet, encode_reconnect_hello, parse_reconnect_hello};
+#[cfg(test)]
+use super::framing::encode_packet;
+use super::framing::{MAX_PACKET_LEN, PacketDecoder, encode_reconnect_hello, parse_reconnect_hello};
 use super::{CHANNEL_RECONNECT_HELLO, TransportPacket};
 
 #[cfg(target_os = "linux")]
 const TCP_NOTSENT_LOWAT: libc::c_int = 25;
-#[cfg(target_os = "linux")]
 const NOTSENT_LOWAT_BYTES: u32 = 131_072;
+const MIN_NOTSENT_LOWAT_BYTES: u32 = 32 * 1024;
 #[cfg(target_os = "linux")]
 const TCP_USER_TIMEOUT: libc::c_int = 18;
 #[cfg(target_os = "linux")]
@@ -39,6 +44,7 @@ const TCP_USER_TIMEOUT_MS: u32 = 8_000;
 #[cfg(target_os = "linux")]
 const TCP_QUICKACK: libc::c_int = 12;
 const MAX_PER_CHANNEL_VIDEO_PACKETS: usize = 4;
+const MAX_VR_PER_CHANNEL_VIDEO_PACKETS: usize = 2;
 const MAX_PER_CHANNEL_VIDEO_BYTES: usize = 2 * 1024 * 1024;
 /// A keyframe is far larger than the per-channel byte budget of a P-frame (measured ~200 KB vs
 /// <1 KB on a 1200x1920 desktop), so it needs its own headroom. Without it the queue overflows
@@ -54,9 +60,19 @@ pub(crate) fn desktop_low_buffer() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("PICO_DESKTOP_LOW_BUFFER").is_none_or(|v| v != "0"))
 }
 
+pub(crate) fn vr_low_buffer() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("PICO_VR_LOW_BUFFER").is_none_or(|v| v != "0"))
+}
+
 fn desktop_frame_age(fps: u32) -> Duration {
     Duration::from_micros((2_000_000 / u64::from(fps.clamp(15, 144))).clamp(12_000, 40_000))
 }
+
+fn vr_frame_age(fps: u32) -> Duration {
+    Duration::from_micros((2_000_000 / u64::from(fps.clamp(30, 144))).clamp(14_000, 45_000))
+}
+const TCP_TELEMETRY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const TCP_INFO_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const TCP_PURGE_COOLDOWN: Duration = Duration::from_millis(1000);
 const RECOVERY_WINDOW: Duration = Duration::from_secs(5);
@@ -74,6 +90,16 @@ pub(crate) struct DesktopNetworkFeedback {
     pub unsent_bytes: u32,
     pub pending_frames: usize,
     pub needs_idr: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct VrNetworkFeedback {
+    pub rtt_us: u32,
+    pub retrans: u32,
+    pub unsent_bytes: u32,
+    pub dropped: u64,
+    pub max_queue_age_us: u32,
+    pub pending_frames: usize,
 }
 
 /// Linux kernel `TCP_INFO` telemetry snapshot used for congestion detection on Wi-Fi links.
@@ -193,6 +219,22 @@ impl VideoQueueInner {
     }
 }
 
+#[derive(Clone, Copy)]
+enum QueuePolicy {
+    Default,
+    Desktop(Duration),
+    Vr(Duration),
+}
+
+impl QueuePolicy {
+    fn age(self) -> Option<Duration> {
+        match self {
+            Self::Default => None,
+            Self::Desktop(d) | Self::Vr(d) => Some(d),
+        }
+    }
+}
+
 /// Per-channel round-robin bounded lossy video queue supporting `DropQueuedMediaData`-style
 /// purging and optional keyframe-gated recovery (drops orphaned P-frames until the next IDR arrives).
 pub struct QueuedVideoQueue {
@@ -203,6 +245,7 @@ pub struct QueuedVideoQueue {
     rtt_us: AtomicU32,
     retrans: AtomicU32,
     unsent_bytes: AtomicU32,
+    target_lowat_bytes: AtomicU32,
 }
 
 impl QueuedVideoQueue {
@@ -215,6 +258,7 @@ impl QueuedVideoQueue {
             rtt_us: AtomicU32::new(0),
             retrans: AtomicU32::new(0),
             unsent_bytes: AtomicU32::new(0),
+            target_lowat_bytes: AtomicU32::new(NOTSENT_LOWAT_BYTES),
         }
     }
 
@@ -224,18 +268,22 @@ impl QueuedVideoQueue {
     }
 
     pub fn push(&self, pkt: TransportPacket) -> bool {
-        self.push_internal(pkt, false, false, None)
+        self.push_internal(pkt, false, false, QueuePolicy::Default)
     }
 
     pub fn push_frame(&self, pkt: TransportPacket, is_keyframe: bool) -> bool {
-        self.push_internal(pkt, is_keyframe, true, None)
+        self.push_internal(pkt, is_keyframe, true, QueuePolicy::Default)
     }
 
     fn push_desktop_frame(&self, pkt: TransportPacket, is_keyframe: bool, fps: u32) -> bool {
-        self.push_internal(pkt, is_keyframe, true, Some(desktop_frame_age(fps)))
+        self.push_internal(pkt, is_keyframe, true, QueuePolicy::Desktop(desktop_frame_age(fps)))
     }
 
-    fn push_internal(&self, pkt: TransportPacket, is_keyframe: bool, keyframe_gated: bool, desktop_age: Option<Duration>) -> bool {
+    fn push_vr_frame(&self, pkt: TransportPacket, is_keyframe: bool, fps: u32) -> bool {
+        self.push_internal(pkt, is_keyframe, true, QueuePolicy::Vr(vr_frame_age(fps)))
+    }
+
+    fn push_internal(&self, pkt: TransportPacket, is_keyframe: bool, keyframe_gated: bool, policy: QueuePolicy) -> bool {
         if self.closed.load(Ordering::Acquire) {
             return false;
         }
@@ -292,12 +340,15 @@ impl QueuedVideoQueue {
         } else {
             MAX_PER_CHANNEL_VIDEO_BYTES
         };
-        // Desktop normally has one waiting P-frame; permit an additional frame
-        // behind an IDR so the decoder can recover without immediately dropping it.
-        let packet_limit = if desktop_age.is_some() {
-            if state.items.front().is_some_and(|q| q.is_keyframe) { 2 } else { 1 }
-        } else {
-            MAX_PER_CHANNEL_VIDEO_PACKETS
+        // Desktop normally has one waiting P-frame (two behind an IDR for recovery).
+        // VR keeps at most 2 frames per eye channel so the other eye can overlap without
+        // piling up multi-frame Wi-Fi lag.
+        let packet_limit = match policy {
+            QueuePolicy::Desktop(_) => {
+                if state.items.front().is_some_and(|q| q.is_keyframe) { 2 } else { 1 }
+            }
+            QueuePolicy::Vr(_) => MAX_VR_PER_CHANNEL_VIDEO_PACKETS,
+            QueuePolicy::Default => MAX_PER_CHANNEL_VIDEO_PACKETS,
         };
         if state.items.len() >= packet_limit
             || state.total_bytes.saturating_add(sz) > byte_limit
@@ -306,7 +357,8 @@ impl QueuedVideoQueue {
                 state.dropped = state.dropped.saturating_add(1);
                 // Preserve a queued recovery IDR and its first dependent frame.
                 // The rejected P-frame breaks the chain; accept nothing else until an IDR.
-                if !state.native_desktop && (desktop_age.is_none() || !state.items.front().is_some_and(|q| q.is_keyframe)) {
+                let keep_front_idr = policy.age().is_some() && state.items.front().is_some_and(|q| q.is_keyframe);
+                if !state.native_desktop && !keep_front_idr {
                     state.dropped = state.dropped.saturating_add(state.items.len() as u64);
                     state.items.clear();
                     state.total_bytes = 0;
@@ -320,7 +372,7 @@ impl QueuedVideoQueue {
         state.items.push_back(QueuedVideoPacket {
             pkt,
             enqueued_at: now,
-            max_age: desktop_age.unwrap_or(STALE_VIDEO_AGE),
+            max_age: policy.age().unwrap_or(STALE_VIDEO_AGE),
             is_keyframe: false,
         });
         g.ensure_rr(ch);
@@ -447,6 +499,34 @@ impl QueuedVideoQueue {
         }
     }
 
+    fn vr_network_feedback(&self, left_ch: u8, right_ch: u8) -> VrNetworkFeedback {
+        let g = self.inner.lock().unwrap();
+        let mut dropped = 0u64;
+        let mut pending_frames = 0usize;
+        let mut max_queue_age_us = 0u32;
+        for ch in [left_ch, right_ch] {
+            if ch == 0 {
+                continue;
+            }
+            if let Some(st) = g.channels.get(&ch) {
+                dropped = dropped.saturating_add(st.dropped);
+                pending_frames = pending_frames.saturating_add(st.items.len());
+                if let Some(front) = st.items.front() {
+                    let age = front.enqueued_at.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+                    max_queue_age_us = max_queue_age_us.max(age);
+                }
+            }
+        }
+        VrNetworkFeedback {
+            rtt_us: self.rtt_us.load(Ordering::Relaxed),
+            retrans: self.retrans.load(Ordering::Relaxed),
+            unsent_bytes: self.unsent_bytes.load(Ordering::Relaxed),
+            dropped,
+            max_queue_age_us,
+            pending_frames,
+        }
+    }
+
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
         let _ = self.purge_all();
@@ -516,6 +596,20 @@ impl PeerSender {
         match &self.video_tx {
             VideoTx::Managed(q) => Some(q.native_desktop_feedback(channel)),
             VideoTx::Mpsc(_) => None,
+        }
+    }
+
+    pub(crate) fn vr_network_feedback(&self, left_ch: u8, right_ch: u8) -> Option<VrNetworkFeedback> {
+        match &self.video_tx {
+            VideoTx::Managed(q) => Some(q.vr_network_feedback(left_ch, right_ch)),
+            VideoTx::Mpsc(_) => None,
+        }
+    }
+
+    pub(crate) fn set_tcp_notsent_lowat(&self, bytes: u32) {
+        if let VideoTx::Managed(q) = &self.video_tx {
+            q.target_lowat_bytes
+                .store(bytes.clamp(MIN_NOTSENT_LOWAT_BYTES, NOTSENT_LOWAT_BYTES), Ordering::Relaxed);
         }
     }
 
@@ -671,6 +765,20 @@ impl PeerSender {
         };
         self.account_video(channel, len, accepted)
     }
+
+    /// VR-specific low-buffer send; keeps per-eye queue shallow (~22 ms at 90 Hz) on Wi-Fi TCP.
+    pub fn try_send_vr_frame(&self, channel: u8, payload: Bytes, is_keyframe: bool, fps: u32) -> bool {
+        if !vr_low_buffer() {
+            return self.try_send_video_frame(channel, payload, is_keyframe);
+        }
+        Self::dump_video_packet(channel, &payload);
+        let len = payload.len();
+        let accepted = match &self.video_tx {
+            VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
+            VideoTx::Managed(q) => q.push_vr_frame(TransportPacket { channel, payload }, is_keyframe, fps),
+        };
+        self.account_video(channel, len, accepted)
+    }
 }
 
 /// Configure low-latency TCP socket options:
@@ -692,6 +800,22 @@ fn set_tcp_quickack(fd: std::os::unix::io::RawFd) {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+fn set_tcp_notsent_lowat_fd(fd: std::os::unix::io::RawFd, lowat: u32) {
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            TCP_NOTSENT_LOWAT,
+            (&lowat as *const u32).cast::<libc::c_void>(),
+            std::mem::size_of::<u32>() as libc::socklen_t,
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_tcp_notsent_lowat_fd(_fd: i32, _lowat: u32) {}
 
 pub fn configure_tcp_stream(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
@@ -1044,6 +1168,45 @@ fn write_half_raw_fd(_w: &OwnedWriteHalf) -> i32 {
     -1
 }
 
+#[cfg(target_os = "linux")]
+fn read_half_raw_fd(r: &OwnedReadHalf) -> std::os::unix::io::RawFd {
+    use std::os::unix::io::AsRawFd;
+    r.as_ref().as_raw_fd()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_half_raw_fd(_r: &OwnedReadHalf) -> i32 {
+    -1
+}
+
+async fn write_packet_vectored(
+    writer: &mut OwnedWriteHalf,
+    channel: u8,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let mut hdr = [0u8; 5];
+    hdr[0] = channel;
+    hdr[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    let total = 5 + payload.len();
+    let mut written = 0usize;
+    while written < total {
+        let n = if written < 5 {
+            let bufs = [IoSlice::new(&hdr[written..]), IoSlice::new(payload)];
+            writer.write_vectored(&bufs).await?
+        } else {
+            writer.write(&payload[written - 5..]).await?
+        };
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "zero-byte TCP write",
+            ));
+        }
+        written += n;
+    }
+    Ok(())
+}
+
 async fn run_writer_half(
     mut writer: OwnedWriteHalf,
     mut ctrl_rx: mpsc::Receiver<TransportPacket>,
@@ -1056,12 +1219,18 @@ async fn run_writer_half(
     video_queue.rtt_us.store(0, Ordering::Relaxed);
     video_queue.retrans.store(0, Ordering::Relaxed);
     video_queue.unsent_bytes.store(0, Ordering::Relaxed);
-    let mut frame_buf = BytesMut::with_capacity(64 * 1024);
-    let mut tcp_tick = tokio::time::interval(TCP_INFO_POLL_INTERVAL);
+    let mut applied_lowat = NOTSENT_LOWAT_BYTES;
+    let init_lowat = video_queue.target_lowat_bytes.load(Ordering::Relaxed);
+    if init_lowat != applied_lowat {
+        set_tcp_notsent_lowat_fd(raw_fd, init_lowat);
+        applied_lowat = init_lowat;
+    }
+    let mut tcp_tick = tokio::time::interval(TCP_TELEMETRY_POLL_INTERVAL);
     tcp_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut prev_info: Option<TcpInfoSnapshot> = None;
     let mut last_purge: Option<Instant> = None;
     let mut last_tick_at: Option<Instant> = None;
+    let mut last_congestion_check: Option<Instant> = None;
     let mut session_closed = false;
 
     loop {
@@ -1084,8 +1253,13 @@ async fn run_writer_half(
             // ever keeps this arm immediately ready, `biased` would re-enter it on every loop
             // iteration and the queued frames would age past STALE_VIDEO_AGE while the socket
             // is idle - a burst of "purged stale video" drops is exactly the visible stutter.
-            _ = tcp_tick.tick(), if last_tick_at.is_none_or(|t: Instant| t.elapsed() >= TCP_INFO_POLL_INTERVAL) => {
+            _ = tcp_tick.tick(), if last_tick_at.is_none_or(|t: Instant| t.elapsed() >= TCP_TELEMETRY_POLL_INTERVAL) => {
                 last_tick_at = Some(Instant::now());
+                let want_lowat = video_queue.target_lowat_bytes.load(Ordering::Relaxed);
+                if want_lowat != applied_lowat {
+                    set_tcp_notsent_lowat_fd(raw_fd, want_lowat);
+                    applied_lowat = want_lowat;
+                }
                 let tcp_info = read_tcp_info(raw_fd);
                 video_queue.unsent_bytes.store(tcp_unsent_bytes(raw_fd), Ordering::Relaxed);
                 if let Some(cur) = tcp_info {
@@ -1120,8 +1294,11 @@ async fn run_writer_half(
                     }
                     continue;
                 }
-                // 2. Poll Linux kernel TCP_INFO for RTT/cwnd saturation or retransmit spikes
-                if let Some(cur) = tcp_info {
+                // 2. Poll Linux kernel TCP_INFO for RTT/cwnd saturation or retransmit spikes (250 ms window)
+                if last_congestion_check.is_none_or(|t| t.elapsed() >= TCP_INFO_POLL_INTERVAL)
+                    && let Some(cur) = tcp_info
+                {
+                    last_congestion_check = Some(Instant::now());
                     if is_tcp_congested(prev_info, cur) && cooldown_ok {
                         let (cnt, bytes, oldest) = video_queue.purge_channels(false);
                         if cnt > 0 {
@@ -1173,9 +1350,13 @@ async fn run_writer_half(
             },
         };
 
-        frame_buf.clear();
-        if let Err(e) = encode_packet(pkt.channel, &pkt.payload, &mut frame_buf) {
-            warn!(peer = %peer_addr, err = %e, "{}", crate::i18n::tr("encode error", "编码错误"));
+        if pkt.payload.len() > MAX_PACKET_LEN {
+            warn!(
+                peer = %peer_addr,
+                err = %super::framing::FramingError::PacketTooLarge(pkt.payload.len()),
+                "{}",
+                crate::i18n::tr("encode error", "编码错误")
+            );
             continue;
         }
         trace!(
@@ -1194,7 +1375,7 @@ async fn run_writer_half(
                 }
                 Ok(())
             }
-            res = writer.write_all(&frame_buf) => res,
+            res = write_packet_vectored(&mut writer, pkt.channel, &pkt.payload) => res,
         };
         if let Err(e) = write_res {
             debug!(peer = %peer_addr, "{}", crate::tr_fmt!("TCP write error: {e}", "TCP 写入错误：{e}"));
@@ -1214,6 +1395,7 @@ async fn run_reader_half(
     mut cancel_rx: watch::Receiver<bool>,
     peer_addr: String,
 ) -> (mpsc::Sender<TransportPacket>, bool) {
+    let raw_fd = read_half_raw_fd(&reader);
     let mut dec = PacketDecoder::new();
     let mut tmp = vec![0u8; 64 * 1024];
     let mut session_closed = false;
@@ -1241,6 +1423,11 @@ async fn run_reader_half(
                 break;
             }
             Ok(n) => {
+                #[cfg(target_os = "linux")]
+                if raw_fd >= 0 {
+                    // Linux TCP_QUICKACK is one-shot and resets after incoming segments.
+                    set_tcp_quickack(raw_fd);
+                }
                 dec.push(&tmp[..n]);
                 loop {
                     match dec.decode_next() {
@@ -1950,5 +2137,67 @@ mod tests {
         let info =
             read_tcp_info(client.as_raw_fd()).expect("TCP_INFO should succeed on Linux socket");
         assert!(info.snd_cwnd > 0);
+    }
+
+    #[test]
+    fn vr_queue_caps_at_two_frames_and_tracks_feedback() {
+        assert_eq!(vr_frame_age(90), Duration::from_micros(22_222));
+        assert_eq!(vr_frame_age(120), Duration::from_micros(16_666));
+        let q = QueuedVideoQueue::new();
+        let pkt = |ch, b: u8| TransportPacket {
+            channel: ch,
+            payload: Bytes::from(vec![b; 512]),
+        };
+
+        assert!(q.push_vr_frame(pkt(3, 1), true, 90));
+        assert!(q.push_vr_frame(pkt(3, 2), false, 90));
+        // 3rd packet in same VR channel overflows and gates until IDR, preserving front IDR.
+        assert!(!q.push_vr_frame(pkt(3, 3), false, 90));
+        assert!(q.take_overflowed());
+        assert!(!q.push_vr_frame(pkt(3, 4), false, 90));
+        let fb = q.vr_network_feedback(3, 4);
+        assert_eq!(fb.pending_frames, 2);
+        assert_eq!(fb.dropped, 1);
+
+        // Fresh IDR supersedes queue and clears gate.
+        assert!(q.push_vr_frame(pkt(3, 5), true, 90));
+        assert!(q.push_vr_frame(pkt(4, 6), true, 90));
+        assert_eq!(q.vr_network_feedback(3, 4).pending_frames, 2);
+        assert_eq!(&q.try_pop().unwrap().pkt.payload[..1], &[5]);
+        assert_eq!(&q.try_pop().unwrap().pkt.payload[..1], &[6]);
+    }
+
+    #[tokio::test]
+    async fn vectored_tcp_write_roundtrips_small_and_large_frames() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (mut server, _) = accept_task.await.unwrap();
+
+        let (sender, _rx) = spawn_tcp_transport(client, addr);
+        let small = Bytes::from_static(b"ctrl-hello");
+        let large = Bytes::from(vec![0x5Au8; 320 * 1024]);
+        sender.send(1, small.clone()).await.unwrap();
+        assert!(sender.try_send_vr_frame(3, large.clone(), true, 90));
+
+        let mut dec = PacketDecoder::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut got = Vec::new();
+        while got.len() < 2 {
+            let n = tokio::time::timeout(Duration::from_secs(2), server.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0);
+            dec.push(&buf[..n]);
+            while let Some(pkt) = dec.decode_next().unwrap() {
+                got.push(pkt);
+            }
+        }
+        assert_eq!(got[0].channel, 1);
+        assert_eq!(got[0].payload, small);
+        assert_eq!(got[1].channel, 3);
+        assert_eq!(got[1].payload, large);
     }
 }
