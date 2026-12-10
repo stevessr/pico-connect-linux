@@ -409,6 +409,8 @@ async fn main() -> anyhow::Result<()> {
         enable_face_tracking: !args.no_face_tracking,
         face_tracking_mode: face_mode,
         vrcft_output_mode: VrcftOutputMode::VrcftStandalone,
+        vrcft_eye_range_deg: 30.0,
+        vrcft_eye_sync: true,
         enable_eye_tracking: !args.no_eye_tracking,
         enable_hand_tracking: !args.no_hand_tracking,
         hand_gestures: HandGestures {

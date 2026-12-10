@@ -230,6 +230,12 @@ impl Gui {
         }
     }
 
+    pub fn apply_vrcft_eye(&mut self) {
+        self.core
+            .hub
+            .set_vrcft_eye_options(self.cfg.vrcft_eye_options());
+    }
+
     pub fn apply_vrcft_mode(&mut self) {
         self.core.hub.set_vrcft_mode(self.cfg.vrcft_output_mode);
         let m = self

@@ -449,6 +449,10 @@ impl OscFaceForwarder {
         self.target = target;
     }
 
+    pub fn set_eye_options(&mut self, options: vrcft::EyeOptions) {
+        self.mapper.set_eye_options(options);
+    }
+
     pub fn set_mode(&mut self, mode: VrcftOutputMode) {
         self.mode = mode;
     }

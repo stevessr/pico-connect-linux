@@ -164,6 +164,10 @@ pub struct ServerConfig {
     pub enable_face_tracking: bool,
     pub face_tracking_mode: FaceTrackingMode,
     pub vrcft_output_mode: VrcftOutputMode,
+    /// Gaze angle sent as ±1 on avatar `EyeX/Y` parameters; 0 sends VRCFT's raw tangent.
+    pub vrcft_eye_range_deg: f32,
+    /// Drive both avatar eyes from the mean gaze instead of each eye's own sample.
+    pub vrcft_eye_sync: bool,
     pub enable_eye_tracking: bool,
     pub enable_hand_tracking: bool,
     /// Bare-hand input in the SteamVR driver.
@@ -410,6 +414,8 @@ impl Default for ServerConfig {
             enable_face_tracking: true,
             face_tracking_mode: FaceTrackingMode::HybridFaceAndLips,
             vrcft_output_mode: VrcftOutputMode::VrcftStandalone,
+            vrcft_eye_range_deg: 30.0,
+            vrcft_eye_sync: true,
             enable_eye_tracking: true,
             enable_hand_tracking: true,
             hand_gestures: Default::default(),
@@ -427,6 +433,13 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+    pub fn vrcft_eye_options(&self) -> crate::vr::vrcft::EyeOptions {
+        crate::vr::vrcft::EyeOptions {
+            param_range_deg: (self.vrcft_eye_range_deg > 1.0).then_some(self.vrcft_eye_range_deg),
+            sync_eyes: self.vrcft_eye_sync,
+        }
+    }
+
     /// Official PICO Connect v20.6.7 maximum VR bitrate per codec (`E(codec)` in `index.js`):
     /// - AVC (H.264): 1000 Mbps (`1_000_000` kbps)
     /// - HEVC (H.265) / AV1: 600 Mbps (`600_000` kbps)

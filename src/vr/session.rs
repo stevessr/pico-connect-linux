@@ -611,6 +611,7 @@ pub struct VrTrackingHub {
     osc_enabled: AtomicBool,
     osc_target: RwLock<SocketAddr>,
     vrcft_mode: RwLock<VrcftOutputMode>,
+    vrcft_eye: RwLock<crate::vr::vrcft::EyeOptions>,
     pub steamvr_frames_captured: AtomicU64,
     /// Controller pose diagnostics (left, right).
     pose_stats: std::sync::Mutex<[crate::vr::pose_stats::ControllerPoseStats; 2]>,
@@ -672,6 +673,7 @@ impl VrTrackingHub {
             osc_enabled: AtomicBool::new(true),
             osc_target: RwLock::new(default_osc),
             vrcft_mode: RwLock::new(VrcftOutputMode::VrcftStandalone),
+            vrcft_eye: RwLock::new(Default::default()),
             steamvr_frames_captured: AtomicU64::new(0),
             pose_stats: Default::default(),
             headset: RwLock::new((
@@ -711,6 +713,7 @@ impl VrTrackingHub {
                             fwd.set_enabled(h.osc_enabled.load(Ordering::Relaxed));
                             fwd.set_target(*h.osc_target.read().unwrap());
                             fwd.set_mode(*h.vrcft_mode.read().unwrap());
+                            fwd.set_eye_options(*h.vrcft_eye.read().unwrap());
                             let (face, eye) = {
                                 let st = h.state.read().unwrap();
                                 (st.face.clone(), st.eye.clone())
@@ -819,6 +822,10 @@ impl VrTrackingHub {
     pub fn set_osc_config(&self, enabled: bool, target: SocketAddr) {
         self.osc_enabled.store(enabled, Ordering::Relaxed);
         *self.osc_target.write().unwrap() = target;
+    }
+
+    pub fn set_vrcft_eye_options(&self, options: crate::vr::vrcft::EyeOptions) {
+        *self.vrcft_eye.write().unwrap() = options;
     }
 
     pub fn set_vrcft_mode(&self, mode: VrcftOutputMode) {

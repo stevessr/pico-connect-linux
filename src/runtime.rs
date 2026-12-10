@@ -331,6 +331,7 @@ pub async fn start_server_runtime(
     crate::media::audio::recover_audio_routing().await;
     vr_hub.set_osc_config(cfg.osc_enabled, cfg.osc_target);
     vr_hub.set_vrcft_mode(cfg.vrcft_output_mode);
+    vr_hub.set_vrcft_eye_options(cfg.vrcft_eye_options());
     let (eff_w, eff_h) = cfg.effective_vr_resolution();
     let eff_fps = cfg.effective_vr_fps();
     let dp_mode = cfg.effective_dp_mode();
