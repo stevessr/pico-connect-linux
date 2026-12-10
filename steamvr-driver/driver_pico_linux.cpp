@@ -1299,6 +1299,11 @@ public:
                 job.meta_r = cur_meta_r;
                 job.generation = swap_generation_;
                 job.enqueue_tp = std::chrono::steady_clock::now();
+                // Without the blend pipeline (or on the blit / raw-copy fallbacks) the worker
+                // draws only the scene, so do not wait on overlay timelines it will never read.
+                if (!stream_overlays_ok_.load(std::memory_order_relaxed)) {
+                    job.layer_count = std::min(job.layer_count, 1u);
+                }
 
                 // Read SteamVR's per-texture Vulkan timeline semaphore target values NOW (at Present)
                 // while the write submitted for this frame is the latest value in shm!
@@ -1316,7 +1321,16 @@ public:
                             sems[e] = steamvr_sync_.SemaphoreOf(handles[e]);
                             ok[e] = sems[e] != 0 && steamvr_sync_.Value(sems[e], &vals[e]);
                         }
-                        if (li > 0 && !(ok[0] && ok[1])) continue;  // overlay we cannot wait for
+                        if (li > 0 && !(ok[0] && ok[1])) {  // overlay we cannot wait for
+                            if (!logged_overlay_no_tl_) {
+                                logged_overlay_no_tl_ = true;
+                                if (auto* log = vr::VRDriverLog()) {
+                                    log->Log("[pico_linux] Present: dropping an overlay layer without a SteamVR "
+                                             "timeline semaphore from the stream (logged once)\n");
+                                }
+                            }
+                            continue;
+                        }
                         for (int e = 0; e < 2; ++e) {
                             if (!ok[e]) continue;
                             // Deduplicate if eyes or layers share a semaphore. An overlay never
@@ -2587,6 +2601,7 @@ private:
         const uint32_t render_h = (tgt_h >= 320) ? tgt_h : src_eye_h;
         const bool aadt_large = (render_w >= kAadtHighResThreshold);
         const bool can_aadt = has_graphics_queue_ && EnsureStreamAadtPipelineLocked();
+        stream_overlays_ok_.store(can_aadt && aadt_blend_pipe_ != VK_NULL_HANDLE, std::memory_order_relaxed);
 
         uint32_t eye_w = can_aadt ? CalcStreamAadtDim(render_w, aadt_large) : src_eye_w;
         uint32_t eye_h = can_aadt ? CalcStreamAadtDim(render_h, aadt_large) : src_eye_h;
@@ -4282,6 +4297,10 @@ private:
     uint32_t enc_frame_index_ = 0;
     uint32_t last_idr_seq_ = 0;
     bool logged_sync_fd_mode_ = false;
+    bool logged_overlay_no_tl_ = false;  // under present_mu_
+    // Whether the stream worker can blend overlay layers (AADT + blend pipeline); until the first
+    // job is processed this is assumed.
+    std::atomic<bool> stream_overlays_ok_{true};
     bool dma_buf_sync_supported_ = true;
     bool has_timeline_sem_ = false;
     uint32_t tl_fail_log_count_ = 0;
