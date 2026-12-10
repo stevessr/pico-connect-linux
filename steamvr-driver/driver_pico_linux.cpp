@@ -1045,16 +1045,27 @@ public:
         swap_sets_.push_back(set);
     }
 
+    // Before textures are destroyed: wait for every GPU read of them, including DP renders the
+    // async KMS present submitted with their own fences.
+    void WaitGpuReadsIdleLocked() {
+        if (fence_in_flight_ && device_ && fence_ && pfn_wait_fences_) {
+            pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
+            fence_in_flight_ = false;
+        }
+        if (!dp_out_.WaitAsyncRendersIdle(std::chrono::steady_clock::now() + std::chrono::milliseconds(500))) {
+            if (auto* log = vr::VRDriverLog()) {
+                log->Log("[pico_linux] DestroySwapTextureSet: async DP renders still running after 500 ms\n");
+            }
+        }
+    }
+
     void DestroySwapTextureSet(vr::SharedTextureHandle_t h) {
         if (h == 0) return;
         DrainPendingJob();
         std::lock_guard<std::mutex> elk(enc_mu_);
         std::lock_guard<std::mutex> plk(present_mu_);
         ++swap_generation_;
-        if (fence_in_flight_ && device_ && fence_ && pfn_wait_fences_) {
-            pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
-            fence_in_flight_ = false;
-        }
+        WaitGpuReadsIdleLocked();
         auto it = std::find_if(swap_sets_.begin(), swap_sets_.end(), [h](const SwapSet& s) {
             return s.handles[0] == h || s.handles[1] == h || s.handles[2] == h;
         });
@@ -1070,10 +1081,7 @@ public:
         std::lock_guard<std::mutex> elk(enc_mu_);
         std::lock_guard<std::mutex> plk(present_mu_);
         ++swap_generation_;
-        if (fence_in_flight_ && device_ && fence_ && pfn_wait_fences_) {
-            pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
-            fence_in_flight_ = false;
-        }
+        WaitGpuReadsIdleLocked();
         for (auto it = swap_sets_.begin(); it != swap_sets_.end();) {
             if (it->pid == pid) {
                 for (auto sh : it->handles) {

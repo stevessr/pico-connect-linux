@@ -595,6 +595,15 @@ public:
                kq_landed_frame_ >= frame;
     }
 
+    // Wait (bounded) until every async render submitted so far has finished on the GPU, so the
+    // eye textures it sampled can be destroyed. True when idle (or no async present ran).
+    bool WaitAsyncRendersIdle(std::chrono::steady_clock::time_point deadline) {
+        if (!IsKmsAsync()) return true;
+        std::unique_lock<std::mutex> lk(kq_mu_);
+        return kq_cv_.wait_until(lk, deadline, [this] { return kq_watch_.empty() || kq_stop_; }) ||
+               kq_watch_.empty();
+    }
+
     bool PopLeadSample(LeadSample* out) {
         std::lock_guard<std::mutex> lk(kq_mu_);
         if (lead_samples_.empty()) return false;
