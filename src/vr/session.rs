@@ -1391,6 +1391,10 @@ pub fn spawn_vr_stereo_streamer(
 
             let mut logged_first_l = false;
             let mut logged_first_r = false;
+            // Per eye: the channel last sent on, and whether we wait for a keyframe because
+            // the channel was (re)bound and the HMD decoder starts from scratch there.
+            let mut last_ch = [0u8; 2];
+            let mut awaiting_idr = [true; 2];
             let mut stat_frames_l: u64 = 0;
             let mut stat_bytes_l: u64 = 0;
             let mut last_stat_at = Instant::now();
@@ -1453,11 +1457,27 @@ pub fn spawn_vr_stereo_streamer(
                             }
 
                             let is_left = hdr.eye == 0;
+                            let is_idr = (hdr.flags & 1) != 0;
                             let tx_ch = if is_left {
                                 lch.load(Ordering::Relaxed)
                             } else {
                                 rch.load(Ordering::Relaxed)
                             };
+                            if tx_ch == 0 {
+                                continue; // the HMD has not bound this eye's stream yet
+                            }
+                            let e = usize::from(!is_left);
+                            if tx_ch != last_ch[e] {
+                                last_ch[e] = tx_ch;
+                                awaiting_idr[e] = true;
+                                hub_c.request_vr_keyframe();
+                            }
+                            if awaiting_idr[e] {
+                                if !is_idr {
+                                    continue;
+                                }
+                                awaiting_idr[e] = false;
+                            }
                             let pose = PoseHeader {
                                 orientation: hdr.orientation,
                                 position: hdr.position,
@@ -1916,6 +1936,9 @@ fn spawn_eye_encode_and_send(
                         }
                     };
                     let tx_ch = video_channel.load(Ordering::Relaxed);
+                    if tx_ch == 0 {
+                        continue; // the HMD has not bound this eye's stream yet
+                    }
                     if !logged_first_sent {
                         logged_first_sent = true;
                         info!(

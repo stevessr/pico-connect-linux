@@ -4073,8 +4073,11 @@ impl PeerSession {
         // random UUIDs cause SetStreamingSessionParamResponse error 268436501 ("Invalid Stream ID").
         let left_stream_id = b"left_eye".to_vec();
         let right_stream_id = b"right_eye".to_vec();
-        let left_tx_ch = Arc::new(AtomicU8::new(left_ch));
-        let right_tx_ch = Arc::new(AtomicU8::new(right_ch));
+        // 0 = not bound yet: nothing is sent until SetStreamingSessionParamResponse gives each
+        // eye the HMD's remote channel (see video_tx_channels). Frames sent on our local IDs
+        // before that can land on a channel the headset uses for something else.
+        let left_tx_ch = Arc::new(AtomicU8::new(0));
+        let right_tx_ch = Arc::new(AtomicU8::new(0));
 
         let mut video_streams = Vec::with_capacity(2);
         for (eye_name, vch, stream_id) in [
