@@ -1240,6 +1240,7 @@ public:
             const SubmittedLayer* active = nullptr;
             const ImportedTex* tl = nullptr;
             const ImportedTex* tr = nullptr;
+            bool any_compositor_owned = false;
             for (const auto& layer : layers) {
                 auto it_l = textures_.find(layer.left);
                 auto it_r = textures_.find(layer.right);
@@ -1251,6 +1252,7 @@ public:
                     }
                     if (dp_valid_layers < pico_dp::LinuxDpDirectOutput::kMaxDpLayers) {
                         dp_layers[dp_valid_layers++] = layer;
+                        any_compositor_owned |= it_l->second.compositor_owned || it_r->second.compositor_owned;
                     }
                 }
             }
@@ -1280,15 +1282,19 @@ public:
                 return;
             } else {
                 job.frame = ++present_frame_;
-                job.left_handle = active->left;
-                job.right_handle = active->right;
-                job.left_bounds = active->left_bounds;
-                job.right_bounds = active->right_bounds;
+                job.layer_count = dp_valid_layers;
+                for (uint32_t li = 0; li < dp_valid_layers; ++li) {
+                    job.layers[li].left_handle = dp_layers[li].left;
+                    job.layers[li].right_handle = dp_layers[li].right;
+                    job.layers[li].left_bounds = dp_layers[li].left_bounds;
+                    job.layers[li].right_bounds = dp_layers[li].right_bounds;
+                }
                 for (int i = 0; i < 4; ++i) job.pose_rot[i] = active->pose_rot[i];
                 for (int i = 0; i < 3; ++i) job.pose_pos[i] = active->pose_pos[i];
                 job.pose_ts_ns = active->pose_ts_ns;
                 job.pose_matched_history = active->pose_matched_history;
-                job.compositor_owned = tl->compositor_owned || tr->compositor_owned;
+                // The Dashboard can be a later, compositor-owned layer over the app's scene.
+                job.compositor_owned = any_compositor_owned;
                 job.enc_codec = cur_enc_codec;
                 job.enc_bitrate_kbps = cur_enc_bitrate_kbps;
                 job.enc_fps = cur_enc_fps;
@@ -1301,24 +1307,26 @@ public:
                 // Read SteamVR's per-texture Vulkan timeline semaphore target values NOW (at Present)
                 // while the write submitted for this frame is the latest value in shm!
                 if (has_timeline_sem_) {
-                    const uint64_t handles[2] = {active->left, active->right};
-                    for (int e = 0; e < 2; ++e) {
-                        uint64_t sem_h = steamvr_sync_.SemaphoreOf(handles[e]);
-                        uint64_t val = 0;
-                        if (sem_h != 0 && steamvr_sync_.Value(sem_h, &val)) {
-                            // Deduplicate if both eyes share the same semaphore
-                            bool merged = false;
-                            for (uint32_t k = 0; k < job.tl_wait_count; ++k) {
-                                if (job.tl_sems[k] == sem_h) {
-                                    job.tl_vals[k] = std::max(job.tl_vals[k], val);
-                                    merged = true;
-                                    break;
+                    for (uint32_t li = 0; li < dp_valid_layers; ++li) {
+                        const uint64_t handles[2] = {dp_layers[li].left, dp_layers[li].right};
+                        for (int e = 0; e < 2; ++e) {
+                            uint64_t sem_h = steamvr_sync_.SemaphoreOf(handles[e]);
+                            uint64_t val = 0;
+                            if (sem_h != 0 && steamvr_sync_.Value(sem_h, &val)) {
+                                // Deduplicate if eyes or layers share a semaphore
+                                bool merged = false;
+                                for (uint32_t k = 0; k < job.tl_wait_count; ++k) {
+                                    if (job.tl_sems[k] == sem_h) {
+                                        job.tl_vals[k] = std::max(job.tl_vals[k], val);
+                                        merged = true;
+                                        break;
+                                    }
                                 }
-                            }
-                            if (!merged && job.tl_wait_count < 2) {
-                                job.tl_sems[job.tl_wait_count] = sem_h;
-                                job.tl_vals[job.tl_wait_count] = val;
-                                ++job.tl_wait_count;
+                                if (!merged && job.tl_wait_count < EncodeJob::kMaxTlSems) {
+                                    job.tl_sems[job.tl_wait_count] = sem_h;
+                                    job.tl_vals[job.tl_wait_count] = val;
+                                    ++job.tl_wait_count;
+                                }
                             }
                         }
                     }
@@ -1374,9 +1382,8 @@ public:
                     dst.right_img = it_r->second.image;
                     dst.right_fmt = it_r->second.format;
                     dst.right_bounds = dp_layers[li].right_bounds;
-                    if (dp_input_cnt == 1u) {
-                        primary_comp_owned = it_l->second.compositor_owned || it_r->second.compositor_owned;
-                    }
+                    // The Dashboard can be a later, compositor-owned layer over the app's scene.
+                    primary_comp_owned |= it_l->second.compositor_owned || it_r->second.compositor_owned;
                     if (has_timeline_sem_) {
                         const uint64_t handles[2] = {dp_layers[li].left, dp_layers[li].right};
                         for (int e = 0; e < 2; ++e) {
@@ -1840,12 +1847,20 @@ private:
     static constexpr uint32_t kGpuWaitDisarmThreshold = 30;
     static constexpr auto kVsyncRunningStart = std::chrono::microseconds(2000);
 
+    static constexpr uint32_t kMaxStreamLayers = pico_dp::LinuxDpDirectOutput::kMaxDpLayers;
+
     struct EncodeJob {
+        static constexpr uint32_t kMaxTlSems = kMaxStreamLayers * 2u;
+        struct Layer {
+            vr::SharedTextureHandle_t left_handle = 0;
+            vr::SharedTextureHandle_t right_handle = 0;
+            vr::VRTextureBounds_t left_bounds{0.0f, 0.0f, 1.0f, 1.0f};
+            vr::VRTextureBounds_t right_bounds{0.0f, 0.0f, 1.0f, 1.0f};
+        };
         uint64_t frame = 0;
-        vr::SharedTextureHandle_t left_handle = 0;
-        vr::SharedTextureHandle_t right_handle = 0;
-        vr::VRTextureBounds_t left_bounds{0.0f, 0.0f, 1.0f, 1.0f};
-        vr::VRTextureBounds_t right_bounds{0.0f, 0.0f, 1.0f, 1.0f};
+        // Layer 0 is the scene; later layers (SteamVR overlays, Dashboard) are blended on top.
+        uint32_t layer_count = 0;
+        Layer layers[kMaxStreamLayers]{};
         float pose_rot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         float pose_pos[3] = {0.0f, 1.6f, 0.0f};
         int64_t pose_ts_ns = 0;
@@ -1859,8 +1874,8 @@ private:
         pico_dp::DpEyeMetadata meta_r{};
         uint64_t generation = 0;
         uint32_t tl_wait_count = 0;
-        uint64_t tl_sems[2] = {0, 0};
-        uint64_t tl_vals[2] = {0, 0};
+        uint64_t tl_sems[kMaxTlSems]{};
+        uint64_t tl_vals[kMaxTlSems]{};
         int wait_fds[2] = {-1, -1};
         std::chrono::steady_clock::time_point enqueue_tp{};
     };
@@ -2262,6 +2277,7 @@ private:
         uint32_t stat_skip_tl = 0;
         uint32_t stat_hist_hit = 0;
         uint32_t stat_comp = 0;
+        uint32_t stat_layers_max = 0;  // most layers composited into one frame
         uint32_t stat_tl_used = 0;
         int64_t stat_tl_wait_us_sum = 0;
         int64_t stat_aadt_us_sum = 0;
@@ -2407,6 +2423,7 @@ private:
                 }
                 if (job.pose_matched_history) ++stat_hist_hit;
                 if (job.compositor_owned) ++stat_comp;
+                stat_layers_max = std::max(stat_layers_max, job.layer_count);
                 stat_aadt_us_sum += aadt_us;
                 stat_nvenc_us_sum += nvenc_us;
             }
@@ -2423,10 +2440,10 @@ private:
                         char msg[384];
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus hist=%u/%u comp=%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
+                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u tl=%u(avg=%lldus) aadt=%lldus nvenc=%lldus hist=%u/%u comp=%u layers=%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
                             stat_enc, stat_skip_age, stat_skip_tl, stat_tl_used,
                             static_cast<long long>(avg_tl), static_cast<long long>(avg_aadt),
-                            static_cast<long long>(avg_nvenc), stat_hist_hit, stat_enc, stat_comp,
+                            static_cast<long long>(avg_nvenc), stat_hist_hit, stat_enc, stat_comp, stat_layers_max,
                             StreamLiveGazeEnabled() ? "live" : "locked",
                             stream_gaze_hold_l_[0], stream_gaze_hold_l_[1],
                             stream_gaze_hold_r_[0], stream_gaze_hold_r_[1],
@@ -2440,6 +2457,7 @@ private:
                 stat_skip_tl = 0;
                 stat_hist_hit = 0;
                 stat_comp = 0;
+                stat_layers_max = 0;
                 stat_tl_used = 0;
                 stat_tl_wait_us_sum = 0;
                 stat_aadt_us_sum = 0;
@@ -2449,16 +2467,33 @@ private:
     }
 
     bool ProcessEncodeJobLocked(const EncodeJob& job, int64_t* out_aadt_us, int64_t* out_nvenc_us) {
-        ImportedTex tl_copy{};
-        ImportedTex tr_copy{};
+        struct ResolvedLayer {
+            ImportedTex tl{};
+            ImportedTex tr{};
+            vr::VRTextureBounds_t left_bounds{0.0f, 0.0f, 1.0f, 1.0f};
+            vr::VRTextureBounds_t right_bounds{0.0f, 0.0f, 1.0f, 1.0f};
+            VkImageView view_l = VK_NULL_HANDLE;
+            VkImageView view_r = VK_NULL_HANDLE;
+        };
+        ResolvedLayer layers[kMaxStreamLayers]{};
+        uint32_t layer_cnt = 0;
         {
             std::lock_guard<std::mutex> plk(present_mu_);
-            if (!ready_ || job.generation != swap_generation_) return false;
-            auto it_l = textures_.find(job.left_handle);
-            auto it_r = textures_.find(job.right_handle);
-            if (it_l == textures_.end() || it_r == textures_.end()) return false;
-            tl_copy = it_l->second;
-            tr_copy = it_r->second;
+            if (!ready_ || job.generation != swap_generation_ || job.layer_count == 0) return false;
+            const uint32_t n = std::min(job.layer_count, kMaxStreamLayers);
+            for (uint32_t li = 0; li < n; ++li) {
+                auto it_l = textures_.find(job.layers[li].left_handle);
+                auto it_r = textures_.find(job.layers[li].right_handle);
+                if (it_l == textures_.end() || it_r == textures_.end()) {
+                    if (li == 0) return false;  // no scene, nothing to encode
+                    continue;
+                }
+                layers[layer_cnt].tl = it_l->second;
+                layers[layer_cnt].tr = it_r->second;
+                layers[layer_cnt].left_bounds = job.layers[li].left_bounds;
+                layers[layer_cnt].right_bounds = job.layers[li].right_bounds;
+                ++layer_cnt;
+            }
         }
         if (fence_in_flight_) {
             if (pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
@@ -2466,8 +2501,8 @@ private:
             }
             fence_in_flight_ = false;
         }
-        const ImportedTex* tl = &tl_copy;
-        const ImportedTex* tr = &tr_copy;
+        const ImportedTex* tl = &layers[0].tl;
+        const ImportedTex* tr = &layers[0].tr;
 
         const uint32_t cur_enc_codec = job.enc_codec;
         const uint32_t cur_enc_bitrate_kbps = job.enc_bitrate_kbps;
@@ -2475,7 +2510,7 @@ private:
         const uint32_t cur_idr_seq = job.idr_seq;
         const pico_dp::DpEyeMetadata& cur_meta_l = job.meta_l;
         const pico_dp::DpEyeMetadata& cur_meta_r = job.meta_r;
-        const EncodeJob* active = &job;
+        const ResolvedLayer* active = &layers[0];
 
         auto span_dim = [](uint32_t full, float mn, float mx) -> uint32_t {
             float span = std::fabs(std::clamp(mx, 0.0f, 1.0f) - std::clamp(mn, 0.0f, 1.0f));
@@ -2557,14 +2592,24 @@ private:
         const bool same_image = (tl->image == tr->image);
         const bool resized = (eye_w != src_eye_w) || (eye_h != src_eye_h);
 
-        VkImageView view_l = VK_NULL_HANDLE;
-        VkImageView view_r = VK_NULL_HANDLE;
-        bool use_aadt = false;
+        // AADT pass: every layer with views for both eyes (the scene must have them). The blit
+        // and raw-copy fallbacks below only carry the scene layer.
+        uint32_t aadt_layer_cnt = 0;
         if (can_aadt && EnsureResolveImageLocked(res_w, res_h) && resolve_fb_ != VK_NULL_HANDLE) {
-            view_l = GetOrCreateStreamEyeViewLocked(tl->image, tl->format);
-            view_r = GetOrCreateStreamEyeViewLocked(tr->image, tr->format);
-            use_aadt = (view_l != VK_NULL_HANDLE && view_r != VK_NULL_HANDLE);
+            for (uint32_t li = 0; li < layer_cnt; ++li) {
+                const VkImageView vl = GetOrCreateStreamEyeViewLocked(layers[li].tl.image, layers[li].tl.format);
+                const VkImageView vr_ = GetOrCreateStreamEyeViewLocked(layers[li].tr.image, layers[li].tr.format);
+                if (vl == VK_NULL_HANDLE || vr_ == VK_NULL_HANDLE) {
+                    if (li == 0) break;
+                    continue;
+                }
+                if (aadt_layer_cnt != li) layers[aadt_layer_cnt] = layers[li];
+                layers[aadt_layer_cnt].view_l = vl;
+                layers[aadt_layer_cnt].view_r = vr_;
+                ++aadt_layer_cnt;
+            }
         }
+        const bool use_aadt = aadt_layer_cnt > 0;
         const bool use_nvenc = try_nvenc && use_aadt;
 
         const bool need_blit =
@@ -2601,11 +2646,12 @@ private:
         if (!use_nvenc && !EnsureStagingLocked(bytes)) return false;
 
         if (use_aadt) {
-            VkDescriptorImageInfo dii[2]{};
-            dii[0] = {aadt_sampler_, view_l, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            dii[1] = {aadt_sampler_, view_r, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            VkWriteDescriptorSet writes[2]{};
-            for (int i = 0; i < 2; ++i) {
+            // Descriptor set 2*li samples layer li's left eye, 2*li+1 its right eye.
+            VkDescriptorImageInfo dii[kMaxStreamLayers * 2u]{};
+            VkWriteDescriptorSet writes[kMaxStreamLayers * 2u]{};
+            for (uint32_t i = 0; i < aadt_layer_cnt * 2u; ++i) {
+                const ResolvedLayer& l = layers[i / 2u];
+                dii[i] = {aadt_sampler_, (i % 2u) ? l.view_r : l.view_l, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                 writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 writes[i].dstSet = aadt_dsets_[i];
                 writes[i].dstBinding = 0;
@@ -2613,7 +2659,7 @@ private:
                 writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                 writes[i].pImageInfo = &dii[i];
             }
-            pfn_update_desc_(device_, 2, writes, 0, nullptr);
+            pfn_update_desc_(device_, aadt_layer_cnt * 2u, writes, 0, nullptr);
         }
 
         pfn_reset_fences_(device_, 1, &fence_);
@@ -2625,7 +2671,21 @@ private:
         pfn_begin_cmd_buf_(cmd_buf_, &bi);
 
         // Cross-process OPAQUE_FD acquire + transition for sampling or transfer
-        const uint32_t barrier_count = same_image ? 1u : 2u;
+        // Each distinct image once (eyes and layers may share one).
+        VkImage imgs[kMaxStreamLayers * 2u]{};
+        uint32_t barrier_count = 0;
+        auto add_img = [&](VkImage img) {
+            if (img == VK_NULL_HANDLE) return;
+            for (uint32_t k = 0; k < barrier_count; ++k) {
+                if (imgs[k] == img) return;
+            }
+            imgs[barrier_count++] = img;
+        };
+        const uint32_t barrier_layers = use_aadt ? aadt_layer_cnt : 1u;
+        for (uint32_t li = 0; li < barrier_layers; ++li) {
+            add_img(layers[li].tl.image);
+            add_img(layers[li].tr.image);
+        }
         const VkImageLayout work_layout =
             use_aadt ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         const VkAccessFlags work_access =
@@ -2633,8 +2693,7 @@ private:
         const VkPipelineStageFlags work_stage =
             use_aadt ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT;
 
-        VkImageMemoryBarrier to_src[2]{};
-        VkImage imgs[2] = {tl->image, tr->image};
+        VkImageMemoryBarrier to_src[kMaxStreamLayers * 2u]{};
         for (uint32_t i = 0; i < barrier_count; ++i) {
             to_src[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             to_src[i].srcAccessMask = 0;
@@ -2673,24 +2732,6 @@ private:
             rpbi.framebuffer = resolve_fb_;
             rpbi.renderArea = {{0, 0}, {res_w, res_h}};
             pfn_cmd_begin_rp_(cmd_buf_, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-            pfn_cmd_bind_pipe_(cmd_buf_, VK_PIPELINE_BIND_POINT_GRAPHICS, aadt_pipe_);
-
-            // Left eye -> [0..eye_w, 0..eye_h]
-            VkViewport vp_l{0.0f, 0.0f, static_cast<float>(eye_w), static_cast<float>(eye_h), 0.0f, 1.0f};
-            VkRect2D sc_l{{0, 0}, {eye_w, eye_h}};
-            pfn_cmd_set_vp_(cmd_buf_, 0, 1, &vp_l);
-            pfn_cmd_set_sc_(cmd_buf_, 0, 1, &sc_l);
-            pfn_cmd_bind_desc_(cmd_buf_, VK_PIPELINE_BIND_POINT_GRAPHICS, aadt_pipe_layout_,
-                               0, 1, &aadt_dsets_[0], 0, nullptr);
-            StreamAadtPush pc_l{};
-            sanitize_bounds(active->left_bounds, pc_l.bounds);
-            pc_l.gaze[0] = used_gaze_l[0];
-            pc_l.gaze[1] = used_gaze_l[1];
-            pc_l.large_size = aadt_large ? 1 : 0;
-            pc_l.decode_srgb = needs_srgb_decode(tl->format);
-            pfn_cmd_push_const_(cmd_buf_, aadt_pipe_layout_, VK_SHADER_STAGE_FRAGMENT_BIT,
-                                0, sizeof(pc_l), &pc_l);
-            pfn_cmd_draw_(cmd_buf_, 3, 1, 0, 0);
 
             // Right eye -> stacked [0..eye_w, eye_h..2*eye_h] for NVENC contiguous VRAM,
             // or side-by-side [eye_w..2*eye_w, 0..eye_h] for SHM fallback!
@@ -2698,21 +2739,46 @@ private:
             const float ry_f = use_nvenc ? static_cast<float>(eye_h) : 0.0f;
             const int32_t rx_i = use_nvenc ? 0 : static_cast<int32_t>(eye_w);
             const int32_t ry_i = use_nvenc ? static_cast<int32_t>(eye_h) : 0;
-            VkViewport vp_r{rx_f, ry_f, static_cast<float>(eye_w), static_cast<float>(eye_h), 0.0f, 1.0f};
-            VkRect2D sc_r{{rx_i, ry_i}, {eye_w, eye_h}};
-            pfn_cmd_set_vp_(cmd_buf_, 0, 1, &vp_r);
-            pfn_cmd_set_sc_(cmd_buf_, 0, 1, &sc_r);
-            pfn_cmd_bind_desc_(cmd_buf_, VK_PIPELINE_BIND_POINT_GRAPHICS, aadt_pipe_layout_,
-                               0, 1, &aadt_dsets_[1], 0, nullptr);
-            StreamAadtPush pc_r{};
-            sanitize_bounds(active->right_bounds, pc_r.bounds);
-            pc_r.gaze[0] = used_gaze_r[0];
-            pc_r.gaze[1] = used_gaze_r[1];
-            pc_r.large_size = aadt_large ? 1 : 0;
-            pc_r.decode_srgb = needs_srgb_decode(tr->format);
-            pfn_cmd_push_const_(cmd_buf_, aadt_pipe_layout_, VK_SHADER_STAGE_FRAGMENT_BIT,
-                                0, sizeof(pc_r), &pc_r);
-            pfn_cmd_draw_(cmd_buf_, 3, 1, 0, 0);
+            // Layer 0 (the scene) is written opaque; later layers (SteamVR overlays, Dashboard)
+            // are alpha-blended on top, as in the DP path.
+            for (uint32_t li = 0; li < aadt_layer_cnt; ++li) {
+                const ResolvedLayer& layer = layers[li];
+                pfn_cmd_bind_pipe_(cmd_buf_, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                   (li == 0u) ? aadt_pipe_ : aadt_blend_pipe_);
+
+                // Left eye -> [0..eye_w, 0..eye_h]
+                VkViewport vp_l{0.0f, 0.0f, static_cast<float>(eye_w), static_cast<float>(eye_h), 0.0f, 1.0f};
+                VkRect2D sc_l{{0, 0}, {eye_w, eye_h}};
+                pfn_cmd_set_vp_(cmd_buf_, 0, 1, &vp_l);
+                pfn_cmd_set_sc_(cmd_buf_, 0, 1, &sc_l);
+                pfn_cmd_bind_desc_(cmd_buf_, VK_PIPELINE_BIND_POINT_GRAPHICS, aadt_pipe_layout_,
+                                   0, 1, &aadt_dsets_[li * 2u], 0, nullptr);
+                StreamAadtPush pc_l{};
+                sanitize_bounds(layer.left_bounds, pc_l.bounds);
+                pc_l.gaze[0] = used_gaze_l[0];
+                pc_l.gaze[1] = used_gaze_l[1];
+                pc_l.large_size = aadt_large ? 1 : 0;
+                pc_l.decode_srgb = needs_srgb_decode(layer.tl.format);
+                pfn_cmd_push_const_(cmd_buf_, aadt_pipe_layout_, VK_SHADER_STAGE_FRAGMENT_BIT,
+                                    0, sizeof(pc_l), &pc_l);
+                pfn_cmd_draw_(cmd_buf_, 3, 1, 0, 0);
+
+                VkViewport vp_r{rx_f, ry_f, static_cast<float>(eye_w), static_cast<float>(eye_h), 0.0f, 1.0f};
+                VkRect2D sc_r{{rx_i, ry_i}, {eye_w, eye_h}};
+                pfn_cmd_set_vp_(cmd_buf_, 0, 1, &vp_r);
+                pfn_cmd_set_sc_(cmd_buf_, 0, 1, &sc_r);
+                pfn_cmd_bind_desc_(cmd_buf_, VK_PIPELINE_BIND_POINT_GRAPHICS, aadt_pipe_layout_,
+                                   0, 1, &aadt_dsets_[li * 2u + 1u], 0, nullptr);
+                StreamAadtPush pc_r{};
+                sanitize_bounds(layer.right_bounds, pc_r.bounds);
+                pc_r.gaze[0] = used_gaze_r[0];
+                pc_r.gaze[1] = used_gaze_r[1];
+                pc_r.large_size = aadt_large ? 1 : 0;
+                pc_r.decode_srgb = needs_srgb_decode(layer.tr.format);
+                pfn_cmd_push_const_(cmd_buf_, aadt_pipe_layout_, VK_SHADER_STAGE_FRAGMENT_BIT,
+                                    0, sizeof(pc_r), &pc_r);
+                pfn_cmd_draw_(cmd_buf_, 3, 1, 0, 0);
+            }
 
             pfn_cmd_end_rp_(cmd_buf_);
 
@@ -2814,7 +2880,7 @@ private:
         }
 
         // Release back to VK_QUEUE_FAMILY_EXTERNAL / GENERAL layout for vrcompositor
-        VkImageMemoryBarrier to_gen[2]{};
+        VkImageMemoryBarrier to_gen[kMaxStreamLayers * 2u]{};
         for (uint32_t i = 0; i < barrier_count; ++i) {
             to_gen[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             to_gen[i].srcAccessMask = work_access;
@@ -2874,12 +2940,12 @@ private:
 
             if (ok_l && ok_r) {
                 SendEncodedEyeLocked(0, fidx, cur_enc_codec, eye_w, eye_h, idr_l,
-                                     active->pose_rot, active->pose_pos, used_gaze_l,
-                                     active->pose_ts_ns, cap_ns, enc_start_ms, enc_finish_ms,
+                                     job.pose_rot, job.pose_pos, used_gaze_l,
+                                     job.pose_ts_ns, cap_ns, enc_start_ms, enc_finish_ms,
                                      nal_buf_l_);
                 SendEncodedEyeLocked(1, fidx, cur_enc_codec, eye_w, eye_h, idr_r,
-                                     active->pose_rot, active->pose_pos, used_gaze_r,
-                                     active->pose_ts_ns, cap_ns, enc_start_ms, enc_finish_ms,
+                                     job.pose_rot, job.pose_pos, used_gaze_r,
+                                     job.pose_ts_ns, cap_ns, enc_start_ms, enc_finish_ms,
                                      nal_buf_r_);
             }
             if (timing_log_count_ < 5) {
@@ -3440,10 +3506,11 @@ private:
             return false;
         }
 
-        VkDescriptorPoolSize pool_sz{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2};
+        constexpr uint32_t kTotalSets = kMaxStreamLayers * 2u;  // one per layer and eye
+        VkDescriptorPoolSize pool_sz{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kTotalSets};
         VkDescriptorPoolCreateInfo dpci{};
         dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        dpci.maxSets = 2;
+        dpci.maxSets = kTotalSets;
         dpci.poolSizeCount = 1;
         dpci.pPoolSizes = &pool_sz;
         if (pfn_create_desc_pool_(device_, &dpci, nullptr, &aadt_desc_pool_) != VK_SUCCESS) {
@@ -3452,11 +3519,12 @@ private:
             return false;
         }
 
-        VkDescriptorSetLayout dsls[2] = {aadt_dsl_, aadt_dsl_};
+        VkDescriptorSetLayout dsls[kTotalSets]{};
+        for (auto& l : dsls) l = aadt_dsl_;
         VkDescriptorSetAllocateInfo dsai{};
         dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         dsai.descriptorPool = aadt_desc_pool_;
-        dsai.descriptorSetCount = 2;
+        dsai.descriptorSetCount = kTotalSets;
         dsai.pSetLayouts = dsls;
         if (pfn_alloc_desc_(device_, &dsai, aadt_dsets_) != VK_SUCCESS) {
             DestroyStreamAadtLocked();
@@ -3595,6 +3663,17 @@ private:
         gpci.subpass = 0;
 
         VkResult pr = pfn_create_gfx_pipes_(device_, VK_NULL_HANDLE, 1, &gpci, nullptr, &aadt_pipe_);
+        if (pr == VK_SUCCESS) {
+            // Same pipeline with straight-alpha blending for overlay layers (matches dp_pack).
+            cba.blendEnable = VK_TRUE;
+            cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+            cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            cba.colorBlendOp = VK_BLEND_OP_ADD;
+            cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            cba.alphaBlendOp = VK_BLEND_OP_ADD;
+            pr = pfn_create_gfx_pipes_(device_, VK_NULL_HANDLE, 1, &gpci, nullptr, &aadt_blend_pipe_);
+        }
         pfn_destroy_shader_(device_, vs, nullptr);
         pfn_destroy_shader_(device_, fs, nullptr);
         if (pr != VK_SUCCESS) {
@@ -3639,6 +3718,7 @@ private:
             for (auto& [img, v] : stream_eye_views_) {
                 if (v && pfn_destroy_img_view_) pfn_destroy_img_view_(device_, v, nullptr);
             }
+            if (aadt_blend_pipe_ && pfn_destroy_pipe_) pfn_destroy_pipe_(device_, aadt_blend_pipe_, nullptr);
             if (aadt_pipe_ && pfn_destroy_pipe_) pfn_destroy_pipe_(device_, aadt_pipe_, nullptr);
             if (aadt_pipe_layout_ && pfn_destroy_pipe_layout_)
                 pfn_destroy_pipe_layout_(device_, aadt_pipe_layout_, nullptr);
@@ -3650,14 +3730,14 @@ private:
                 pfn_destroy_sampler_(device_, aadt_sampler_, nullptr);
         }
         stream_eye_views_.clear();
+        aadt_blend_pipe_ = VK_NULL_HANDLE;
         aadt_pipe_ = VK_NULL_HANDLE;
         aadt_pipe_layout_ = VK_NULL_HANDLE;
         aadt_rp_ = VK_NULL_HANDLE;
         aadt_desc_pool_ = VK_NULL_HANDLE;
         aadt_dsl_ = VK_NULL_HANDLE;
         aadt_sampler_ = VK_NULL_HANDLE;
-        aadt_dsets_[0] = VK_NULL_HANDLE;
-        aadt_dsets_[1] = VK_NULL_HANDLE;
+        for (auto& ds : aadt_dsets_) ds = VK_NULL_HANDLE;
         aadt_ready_ = false;
     }
 
@@ -4126,10 +4206,11 @@ private:
     VkSampler aadt_sampler_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout aadt_dsl_ = VK_NULL_HANDLE;
     VkDescriptorPool aadt_desc_pool_ = VK_NULL_HANDLE;
-    VkDescriptorSet aadt_dsets_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDescriptorSet aadt_dsets_[kMaxStreamLayers * 2u]{};
     VkRenderPass aadt_rp_ = VK_NULL_HANDLE;
     VkPipelineLayout aadt_pipe_layout_ = VK_NULL_HANDLE;
     VkPipeline aadt_pipe_ = VK_NULL_HANDLE;
+    VkPipeline aadt_blend_pipe_ = VK_NULL_HANDLE;  // overlay layers: straight-alpha blend
     std::unordered_map<VkImage, VkImageView> stream_eye_views_;
 
     bool nvenc_disabled_ = false;
