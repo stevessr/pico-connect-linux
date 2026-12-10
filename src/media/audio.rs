@@ -326,10 +326,65 @@ fn die_with_parent(cmd: &mut Command) {
     }
 }
 
-/// Pipe capacity towards the headset microphone source: one page (~21 ms of audio). PipeWire does
-/// not run a source nobody records from, so `pw-cat` stops reading; a small pipe keeps the audio a
-/// recording app gets when it starts from being stale.
-const MIC_PIPE_BYTES: libc::c_int = 4096;
+/// Pipe capacity towards the headset microphone source (~170 ms of audio, above `MIC_QUEUE_MAX`).
+const MIC_PIPE_BYTES: libc::c_int = 32768;
+
+/// Most audio queued in the pipe (~100 ms). PipeWire does not run a source nobody records from, so
+/// `pw-cat` stops reading; past this, new packets are dropped so a recording app that starts
+/// later does not get stale audio.
+const MIC_QUEUE_MAX: usize = 19200;
+
+/// Cushion rebuilt whenever the pipe ran dry (~40 ms). The headset delivers its 10 ms packets in
+/// bursts up to ~40 ms apart, while `pw-cat` pulls a whole graph quantum (1024 frames, 4 KiB) per
+/// cycle; with nothing queued it plays silence in between, heard as a crackling "electric" mic.
+const MIC_PREFILL: usize = 7680;
+
+/// Bytes queued in a pipe (`FIONREAD` works on either end).
+fn pipe_queued(fd: RawFd) -> Option<usize> {
+    let mut n: libc::c_int = 0;
+    // SAFETY: FIONREAD writes one c_int.
+    (unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) } == 0).then_some(n.max(0) as usize)
+}
+
+/// Jitter buffer in front of the microphone pipe: holds packets back until `MIC_PREFILL` is
+/// available after the pipe ran dry, and caps the pipe at `MIC_QUEUE_MAX`.
+struct MicQueue {
+    fd: RawFd,
+    pending: Vec<u8>,
+    priming: bool,
+}
+
+impl MicQueue {
+    fn new(fd: RawFd) -> Self {
+        Self {
+            fd,
+            pending: Vec::with_capacity(MIC_PREFILL + AUDIO_FRAME_BYTES),
+            priming: true,
+        }
+    }
+
+    /// Queue one packet; returns the bytes dropped, or an error if the pipe broke.
+    fn push(&mut self, pcm: &[u8]) -> std::io::Result<usize> {
+        let queued = pipe_queued(self.fd).unwrap_or(0);
+        if !self.priming && queued == 0 {
+            self.priming = true;
+        }
+        if self.priming {
+            self.pending.extend_from_slice(pcm);
+            if self.pending.len() < MIC_PREFILL {
+                return Ok(0);
+            }
+            self.priming = false;
+            let res = write_mic_pcm(self.fd, &self.pending);
+            self.pending.clear();
+            return res;
+        }
+        if queued + pcm.len() > MIC_QUEUE_MAX {
+            return Ok(pcm.len());
+        }
+        write_mic_pcm(self.fd, pcm)
+    }
+}
 
 /// Write PCM to the microphone pipe without ever blocking. Chunks of at most `PIPE_BUF` bytes
 /// (a multiple of the 4-byte stereo frame) are written atomically, so a full pipe drops whole
@@ -525,7 +580,7 @@ pub fn spawn_audio_receiver(
         // once the pipe fills while nothing records, and this task would then never see `stop_rx`,
         // leaking one `pw-cat` per session.
         let stdin = proc_opt.as_mut().and_then(|p| p.stdin.take());
-        let mut mic_fd = stdin.as_ref().map(|s| s.as_raw_fd());
+        let mic_fd = stdin.as_ref().map(|s| s.as_raw_fd());
         if let Some(fd) = mic_fd {
             // SAFETY: plain fcntl calls on a pipe fd we own.
             unsafe {
@@ -534,6 +589,7 @@ pub fn spawn_audio_receiver(
                 libc::fcntl(fd, libc::F_SETPIPE_SZ, MIC_PIPE_BYTES);
             }
         }
+        let mut mic_queue = mic_fd.map(MicQueue::new);
 
         loop {
             tokio::select! {
@@ -565,15 +621,15 @@ pub fn spawn_audio_receiver(
                         win_dropped = 0;
                         win_max_gap = std::time::Duration::ZERO;
                     }
-                    if let Some(fd) = mic_fd {
-                        match write_mic_pcm(fd, &pcm) {
+                    if let Some(q) = mic_queue.as_mut() {
+                        match q.push(&pcm) {
                             Ok(n) => {
                                 dropped_bytes += n as u64;
                                 win_dropped += n as u64;
                             }
                             Err(e) => {
                                 debug!("headset microphone pipe closed: {e}");
-                                mic_fd = None;
+                                mic_queue = None;
                             }
                         }
                     }
@@ -597,6 +653,44 @@ pub fn spawn_audio_receiver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mic_queue_prefills_then_caps_the_pipe() {
+        let mut fds = [0; 2];
+        // SAFETY: plain pipe/fcntl calls on fds owned by this test.
+        unsafe {
+            assert_eq!(libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK), 0);
+            libc::fcntl(fds[1], libc::F_SETPIPE_SZ, MIC_PIPE_BYTES);
+        }
+        let pcm = vec![7u8; AUDIO_FRAME_BYTES];
+        let mut q = MicQueue::new(fds[1]);
+        // Held back until the cushion is there, then written in one go.
+        for _ in 0..MIC_PREFILL / AUDIO_FRAME_BYTES - 1 {
+            assert_eq!(q.push(&pcm).unwrap(), 0);
+            assert_eq!(pipe_queued(fds[0]), Some(0));
+        }
+        assert_eq!(q.push(&pcm).unwrap(), 0);
+        assert_eq!(pipe_queued(fds[0]), Some(MIC_PREFILL));
+        // Nobody reads: the pipe stops growing at the cap.
+        let mut dropped = 0;
+        for _ in 0..64 {
+            dropped += q.push(&pcm).unwrap();
+        }
+        assert!(dropped > 0);
+        let queued = pipe_queued(fds[0]).unwrap();
+        assert!(queued <= MIC_QUEUE_MAX && queued + AUDIO_FRAME_BYTES > MIC_QUEUE_MAX);
+        // Drained: the next packet starts a new cushion instead of going straight through.
+        let mut sink = vec![0u8; MIC_PIPE_BYTES as usize];
+        // SAFETY: reading into our own buffer.
+        unsafe { libc::read(fds[0], sink.as_mut_ptr().cast(), sink.len()) };
+        assert_eq!(q.push(&pcm).unwrap(), 0);
+        assert_eq!(pipe_queued(fds[0]), Some(0));
+        // SAFETY: closing our own fds.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
 
     #[test]
     fn mic_writes_drop_whole_chunks_instead_of_blocking() {
