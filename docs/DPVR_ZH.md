@@ -100,3 +100,6 @@ vrserver 环境变量：`PICO_DP_VK_DISPLAY=1`、`PICO_DP_KMS_TILED=1`（直接�
 - 头显端 USB-C 插头的朝向有影响（在 PICO Space Pro 上遇到）。朝某一面插入时，头显照样进入 DP Alt Mode 并拉高 HPD，
   但电脑始终检测不到显示器：`/sys/class/drm/card*-DP-*/status` 一直是 `disconnected`，驱动日志反复出现
   `0 leasable connector(s)`。把插头翻过来插即可。目前还不确定是线材还是头显的问题。
+- 其他显示器可能让 DP 链路起不来。同一块 RTX 4090 上还接着多台 4K 显示器时，头显以 8.1 Gbps × 4 通道做链路训练一直失败
+  （头显 `adb logcat`：`lt_log_summary ... trained=N lane_err=262140`），电脑端现象同上。拔掉一台显示器后立刻正常，
+  瓶颈在显卡的显示输出而不是线材。怀疑线材之前，先看头显日志里的 `trained=`。
