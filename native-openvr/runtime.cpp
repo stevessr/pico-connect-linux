@@ -128,10 +128,12 @@ struct GpuStreamer {
     ~GpuStreamer(){close_socket();}
     void close_socket(){if(socket>=0)::close(socket);socket=-1;force_idr=true;}
     void stop(){
-        if(frames||drops)std::fprintf(stderr,"pico-native-openvr GPU: frames=%llu drops=%llu capture_avg_us=%llu encode_send_avg_us=%llu\n",
+        if(frames||drops)std::fprintf(stderr,"pico-native-openvr GPU: frames=%llu drops=%llu capture_avg_us=%llu encode_send_avg_us=%llu cache_hits=%llu cache_misses=%llu\n",
             (unsigned long long)frames,(unsigned long long)drops,
-            (unsigned long long)(frames?capture_us_total/frames:0),(unsigned long long)(frames?encode_send_us_total/frames:0));
-        close_socket();owner.reset();index=1;frames=drops=capture_us_total=encode_send_us_total=0;retry={};
+            (unsigned long long)(frames?capture_us_total/frames:0),(unsigned long long)(frames?encode_send_us_total/frames:0),
+            (unsigned long long)owner.cache_hits,(unsigned long long)owner.cache_misses);
+        close_socket();owner.reset();owner.cache_hits=owner.cache_misses=0;
+        index=1;frames=drops=capture_us_total=encode_send_us_total=0;retry={};
     }
     bool prepare(const Tracking &p,const vr::VRVulkanTextureData_t &texture,GpuShape shape){
         if(!shape.valid()||!texture.m_pPhysicalDevice)return false;
@@ -192,9 +194,10 @@ struct GpuStreamer {
         ++frames;force_idr=false;idr_sequence=p.config[4];
         capture_us_total+=capture_pair_us;
         encode_send_us_total+=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-start).count();
-        if(frames==1 || frames%300==0)std::fprintf(stderr,"pico-native-openvr GPU: frames=%llu drops=%llu capture_avg_us=%llu encode_send_avg_us=%llu\n",
+        if(frames==1 || frames%300==0)std::fprintf(stderr,"pico-native-openvr GPU: frames=%llu drops=%llu capture_avg_us=%llu encode_send_avg_us=%llu cache_hits=%llu cache_misses=%llu\n",
             (unsigned long long)frames,(unsigned long long)drops,
-            (unsigned long long)(capture_us_total/frames),(unsigned long long)(encode_send_us_total/frames));
+            (unsigned long long)(capture_us_total/frames),(unsigned long long)(encode_send_us_total/frames),
+            (unsigned long long)owner.cache_hits,(unsigned long long)owner.cache_misses);
         return true;
     }
 };

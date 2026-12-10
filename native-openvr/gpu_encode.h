@@ -1,5 +1,6 @@
 #pragma once
 #include "aadt.h"
+#include "device_lifetime.h"
 #include "gpu_nv12_spv.h"
 #include "../steamvr-driver/nvenc_direct.h"
 #include <openvr.h>
@@ -69,11 +70,22 @@ struct GpuOwner {
     PFN_vkGetSemaphoreFdKHR get_sem_fd{};
     VkSemaphore timeline{};
     uint64_t sequence{};
+    uint64_t cache_hits{}, cache_misses{};
+    std::weak_ptr<lifetime::Device> capture_device;
+
+    void release_capture() {
+        if (auto entry=capture_device.lock()) {
+            std::lock_guard hold(entry->lock);
+            entry->capture.reset();
+        }
+        capture_device.reset();
+    }
     GpuShape shape{};
     pico_nvenc::DirectStereoNvenc encoder;
 
     ~GpuOwner(){reset();}
     void reset() {
+        release_capture();
         encoder.Shutdown();
         if(timeline) vkDestroySemaphore(dev,timeline,nullptr);
         if(buf) vkDestroyBuffer(dev,buf,nullptr);
@@ -198,6 +210,15 @@ struct GpuCapture {
     VkCommandPool pool{};
     VkFence fence{};
     VkSemaphore timeline{};
+    VkCommandBuffer cmd{};
+    VkDescriptorSet set{};
+    uint32_t source_w{}, source_h{}, queue_family{};
+    VkFormat source_format{};
+
+    bool matches(const vr::VRVulkanTextureData_t &t) const {
+        return dev==t.m_pDevice && source_w==t.m_nWidth && source_h==t.m_nHeight
+            && queue_family==t.m_nQueueFamilyIndex && source_format==static_cast<VkFormat>(t.m_nFormat);
+    }
     ~GpuCapture(){
         if(pipeline)vkDestroyPipeline(dev,pipeline,nullptr);
         if(pl)vkDestroyPipelineLayout(dev,pl,nullptr);
@@ -216,28 +237,22 @@ struct GpuCapture {
     }
 };
 
-// Called while the application owns its queue submission lock (Proton's D3D11 bridge does).
-// All app-device references die before returning. Persistent NVENC objects own only the separate device.
-inline bool compute_eye(GpuOwner &owner,const vr::VRVulkanTextureData_t &t,
-                        const vr::VRTextureBounds_t &bounds,uint32_t eye,uint32_t mode,bool large){
+inline bool init_capture(GpuCapture &r,const GpuOwner &owner,const vr::VRVulkanTextureData_t &t) {
     const auto format=static_cast<VkFormat>(t.m_nFormat);
-    const bool srgb=format==VK_FORMAT_R8G8B8A8_SRGB||format==VK_FORMAT_B8G8R8A8_SRGB;
-    if(!owner.encoder.IsReady()||eye>1||mode>2||t.m_nSampleCount!=1||!t.m_nImage||!t.m_pDevice||
-       !t.m_pPhysicalDevice||!t.m_pQueue||!t.m_nWidth||!t.m_nHeight||t.m_nWidth>8192||t.m_nHeight>8192||
-       (!srgb&&format!=VK_FORMAT_R8G8B8A8_UNORM&&format!=VK_FORMAT_B8G8R8A8_UNORM))return false;
-    for(float x:{bounds.uMin,bounds.uMax,bounds.vMin,bounds.vMax}) if(!std::isfinite(x)||x<0||x>1)return false;
-    if(bounds.uMin==bounds.uMax||bounds.vMin==bounds.vMax)return false;
-    const auto import_sem=reinterpret_cast<PFN_vkImportSemaphoreFdKHR>(vkGetDeviceProcAddr(t.m_pDevice,"vkImportSemaphoreFdKHR"));
-    if(!import_sem || !vkGetDeviceProcAddr(t.m_pDevice,"vkGetMemoryFdKHR") ||
-       device_uuid(t.m_pPhysicalDevice)!=owner.uuid) return false;
+    const auto import_sem=reinterpret_cast<PFN_vkImportSemaphoreFdKHR>(
+        vkGetDeviceProcAddr(t.m_pDevice,"vkImportSemaphoreFdKHR"));
+    if(!import_sem || !vkGetDeviceProcAddr(t.m_pDevice,"vkGetMemoryFdKHR")) return false;
     uint32_t count=0;vkGetPhysicalDeviceQueueFamilyProperties(t.m_pPhysicalDevice,&count,nullptr);
     std::vector<VkQueueFamilyProperties> queues(count);
     vkGetPhysicalDeviceQueueFamilyProperties(t.m_pPhysicalDevice,&count,queues.data());
     if(t.m_nQueueFamilyIndex>=count || !(queues[t.m_nQueueFamilyIndex].queueFlags&VK_QUEUE_COMPUTE_BIT))return false;
     VkFormatProperties fp{};vkGetPhysicalDeviceFormatProperties(t.m_pPhysicalDevice,format,&fp);
     if(!(fp.optimalTilingFeatures&VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))return false;
-    GpuCapture r;
     r.dev=t.m_pDevice;
+    r.source_w=t.m_nWidth;
+    r.source_h=t.m_nHeight;
+    r.queue_family=t.m_nQueueFamilyIndex;
+    r.source_format=format;
     const auto shape=owner.shape;
     VkSemaphoreTypeCreateInfo st{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
     st.semaphoreType=VK_SEMAPHORE_TYPE_TIMELINE;
@@ -301,17 +316,16 @@ inline bool compute_eye(GpuOwner &owner,const vr::VRVulkanTextureData_t &t,
     if(vkCreateDescriptorPool(r.dev,&dpi,nullptr,&r.dp)!=VK_SUCCESS)return false;
     VkDescriptorSetAllocateInfo dei{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     dei.descriptorPool=r.dp;dei.descriptorSetCount=1;dei.pSetLayouts=&r.layout;
-    VkDescriptorSet set{};
-    if(vkAllocateDescriptorSets(r.dev,&dei,&set)!=VK_SUCCESS)return false;
+    if(vkAllocateDescriptorSets(r.dev,&dei,&r.set)!=VK_SUCCESS)return false;
     std::array<VkDescriptorImageInfo,4> views;
     views.fill({r.sampler,r.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
     VkDescriptorBufferInfo nv12{r.alias,0,shape.bytes()};
     // The shader does not access its LUT binding when use_lut is zero.
     VkDescriptorBufferInfo unused_lut{r.alias,0,4};
     const VkWriteDescriptorSet writes[]{
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,set,0,0,4,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,views.data(),nullptr,nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,set,1,0,1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,nullptr,&nv12,nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,set,2,0,1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,nullptr,&unused_lut,nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,r.set,0,0,4,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,views.data(),nullptr,nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,r.set,1,0,1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,nullptr,&nv12,nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,r.set,2,0,1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,nullptr,&unused_lut,nullptr},
     };
     vkUpdateDescriptorSets(r.dev,3,writes,0,nullptr);
     VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -331,23 +345,63 @@ inline bool compute_eye(GpuOwner &owner,const vr::VRVulkanTextureData_t &t,
 
     VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pc.queueFamilyIndex=t.m_nQueueFamilyIndex;
+    pc.flags=VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
     if(vkCreateCommandPool(r.dev,&pc,nullptr,&r.pool)!=VK_SUCCESS)return false;
     VkCommandBufferAllocateInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     cb.commandPool=r.pool;cb.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;cb.commandBufferCount=1;
-    VkCommandBuffer cmd{};
-    if(vkAllocateCommandBuffers(r.dev,&cb,&cmd)!=VK_SUCCESS)return false;
+    if(vkAllocateCommandBuffers(r.dev,&cb,&r.cmd)!=VK_SUCCESS)return false;
     VkFenceCreateInfo fc{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     if(vkCreateFence(r.dev,&fc,nullptr,&r.fence)!=VK_SUCCESS)return false;
+    return true;
+}
+
+// Called while the application owns its queue submission lock (Proton's D3D11 bridge does).
+// Cache only when the explicit layer tracks device destruction. Otherwise
+// all app-device references are transient, as in the original GPU path.
+inline bool compute_eye(GpuOwner &owner,const vr::VRVulkanTextureData_t &t,
+                        const vr::VRTextureBounds_t &bounds,uint32_t eye,uint32_t mode,bool large){
+    const auto format=static_cast<VkFormat>(t.m_nFormat);
+    const bool srgb=format==VK_FORMAT_R8G8B8A8_SRGB||format==VK_FORMAT_B8G8R8A8_SRGB;
+    if(!owner.encoder.IsReady()||eye>1||mode>2||t.m_nSampleCount!=1||!t.m_nImage||!t.m_pDevice||
+       !t.m_pPhysicalDevice||!t.m_pQueue||!t.m_nWidth||!t.m_nHeight||t.m_nWidth>8192||t.m_nHeight>8192||
+       (!srgb&&format!=VK_FORMAT_R8G8B8A8_UNORM&&format!=VK_FORMAT_B8G8R8A8_UNORM))return false;
+    for(float x:{bounds.uMin,bounds.uMax,bounds.vMin,bounds.vMax}) if(!std::isfinite(x)||x<0||x>1)return false;
+    if(bounds.uMin==bounds.uMax||bounds.vMin==bounds.vMax)return false;
+    if(device_uuid(t.m_pPhysicalDevice)!=owner.uuid) return false;
+
+    auto entry=lifetime::tracked(t.m_pDevice);
+    if(owner.capture_device.lock()!=entry) owner.release_capture();
+    std::unique_lock<std::mutex> capture_lock;
+    GpuCapture transient;
+    GpuCapture *capture=&transient;
+    if(entry){
+        capture_lock=std::unique_lock(entry->lock);
+        const auto [cached, hit]=lifetime::reuse<GpuCapture>(*entry,
+            [&](const auto &r){return r.matches(t);},
+            [&](auto &r){return init_capture(r,owner,t);});
+        if(hit) ++owner.cache_hits; else ++owner.cache_misses;
+        if(!cached) return false;
+        capture=cached;
+        owner.capture_device=entry;
+    } else {
+        ++owner.cache_misses;
+        if(!init_capture(transient,owner,t)) return false;
+    }
+    auto &r=*capture;
+    const auto shape=owner.shape;
+    const auto cmd=r.cmd;
+    if(vkResetFences(r.dev,1,&r.fence)!=VK_SUCCESS ||
+       vkResetCommandPool(r.dev,r.pool,0)!=VK_SUCCESS) return false;
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if(vkBeginCommandBuffer(cmd,&begin)!=VK_SUCCESS)return false;
     VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     ib.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;ib.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED;
     ib.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;ib.srcQueueFamilyIndex=ib.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
-    ib.image=r.image;ib.subresourceRange=vi.subresourceRange;
+    ib.image=r.image;ib.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
     vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&ib);
     VkImageCopy copy{};
-    copy.srcSubresource=copy.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.extent=im.extent;
+    copy.srcSubresource=copy.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.extent={t.m_nWidth,t.m_nHeight,1};
     vkCmdCopyImage(cmd,reinterpret_cast<VkImage>(t.m_nImage),VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,r.image,
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&copy);
     ib.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;ib.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
@@ -358,7 +412,7 @@ inline bool compute_eye(GpuOwner &owner,const vr::VRVulkanTextureData_t &t,
     ext_buffer.buffer=r.alias;ext_buffer.offset=0;ext_buffer.size=VK_WHOLE_SIZE;
     vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,0,nullptr,1,&ext_buffer,1,&ib);
     vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,r.pipeline);
-    vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,r.pl,0,1,&set,0,nullptr);
+    vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,r.pl,0,1,&r.set,0,nullptr);
     GpuPush p{};
     p.bounds[0][0]=bounds.uMin;p.bounds[0][1]=bounds.uMax;p.bounds[0][2]=bounds.vMin;p.bounds[0][3]=bounds.vMax;
     p.decode[0]=!srgb;p.large=large;p.mode=static_cast<int32_t>(mode);p.w=shape.w;p.h=shape.h;

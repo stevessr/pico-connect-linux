@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+mkdir -p "$dir/bin/linux64"
+cp "$here/cache-layer.json" "$dir/cache-layer.json"
+so="$dir/bin/linux64/vrclient.so"
+inc=${VULKAN_INCLUDE:-/usr/include}
+"${CXX:-c++}" -std=c++20 -O2 -fPIC -shared -fvisibility=hidden -I"$inc" \
+  "$here/device_lifetime.cpp" "$here/tests/cache_layer_lib.cpp" -pthread -l:libvulkan.so.1 -o "$so"
+"${CXX:-c++}" -std=c++20 -O2 -I"$inc" "$here/tests/cache_layer.cpp" -ldl -l:libvulkan.so.1 -o "$dir/check"
+VK_LAYER_PATH="$dir" "$dir/check" "$so"

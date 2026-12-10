@@ -231,7 +231,9 @@ int main(int argc,char** argv){
         uint32_t w=argc>1?std::stoul(argv[1]):2648,h=argc>2?std::stoul(argv[2]):w;
         unsigned count=argc>3?std::stoul(argv[3]):32,mode=argc>4?std::stoul(argv[4]):0;
         const char* verify_env=std::getenv("PICO_VR_BENCH_VERIFY_ONLY");
-        const bool verify_only=verify_env&&std::strcmp(verify_env,"1")==0;
+        const auto enabled=[](const char* value){return value&&std::strcmp(value,"1")==0;};
+        const bool native_only=enabled(std::getenv("PICO_VR_BENCH_NATIVE_ONLY"));
+        const bool verify_only=native_only||enabled(verify_env);
         auto nv=pico_nv12::MakeStereoLayout(w,h);
         if(!nv||w>8192||h>8192||!count||count>1000||mode>2)throw std::runtime_error("usage: nv12_bench [even width] [even height] [1..1000 samples] [AADT mode 0..2]");
         Bench b;b.init();b.input(w,h);
@@ -260,7 +262,13 @@ int main(int argc,char** argv){
             variants.push_back({"fp32-q2",kStreamAadtNv12Spv,kStreamAadtNv12SpvSize,0,0,0,0,0,0,0,2});
             variants.push_back({"fp32-axis-merge",kStreamAadtNv12Spv,kStreamAadtNv12SpvSize,0,0,0,0,0,1,1});
         }
-        auto lut=b.pipeline(kStreamAadtNv12LutSpv,kStreamAadtNv12LutSpvSize,int(mode),true);
+        if(native_only) {
+            // Keep this check aligned with native-openvr's FP32 shader, centered
+            // gaze, default workgroup, no LUT and quality level 2.
+            variants={{"fp32-native",kStreamAadtNv12Spv,kStreamAadtNv12SpvSize,0,0,0,0,0,0,0,2}};
+            pc.gaze[0]=0.5f;
+        }
+        auto lut=native_only?VK_NULL_HANDLE:b.pipeline(kStreamAadtNv12LutSpv,kStreamAadtNv12LutSpvSize,int(mode),true);
         std::vector<uint8_t> reference;bool pass=true;
         std::printf("%ux%u stereo mode=%u ",w,h,mode);
         if(verify_only)std::puts("verification only");
@@ -289,12 +297,12 @@ int main(int argc,char** argv){
             auto bytes=b.read(out,host);
             if(reference.empty())reference=bytes;
             unsigned maxdiff=0;uint64_t over=0,y_squared=0,uv_squared=0;
-            unsigned min_y=255,max_y=0;
+            unsigned min_y[2]{255,255},max_y[2]{};
             for(unsigned eye=0;eye<2;++eye)for(uint32_t row=0;row<h+h/2;++row)for(uint32_t x=0;x<w;++x){
                 auto off=uint64_t(eye)*nv.eye_words*4+uint64_t(row)*nv.pitch+x;
                 unsigned diff=unsigned(std::abs(int(bytes[off])-int(reference[off])));
                 maxdiff=std::max(maxdiff,diff);over+=diff>1;
-                if(row<h){y_squared+=uint64_t(diff)*diff;min_y=std::min(min_y,unsigned(bytes[off]));max_y=std::max(max_y,unsigned(bytes[off]));}
+                if(row<h){y_squared+=uint64_t(diff)*diff;min_y[eye]=std::min(min_y[eye],unsigned(bytes[off]));max_y[eye]=std::max(max_y[eye],unsigned(bytes[off]));}
                 else uv_squared+=uint64_t(diff)*diff;
             }
             if(verify_only)std::printf("%s,,,",v.name);
@@ -308,7 +316,7 @@ int main(int argc,char** argv){
             // Guard against a trivially constant/unwritten reference. Approximate
             // filters and hardware rounding-sensitive tap merging are reported
             // separately rather than misrepresented as exact equivalence.
-            if(max_y<=min_y)pass=false;
+            if(max_y[0]<=min_y[0]||max_y[1]<=min_y[1])pass=false;
             if(!v.half&&!v.axis&&!v.quality&&!v.merge&&over)pass=false;
         }
         return pass?0:2;
