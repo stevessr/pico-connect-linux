@@ -1412,14 +1412,20 @@ public:
         }
 
         if (run_dp) {
-            constexpr uint32_t kMaxTlSems = pico_dp::LinuxDpDirectOutput::kMaxDpLayers * 2u;
+            constexpr uint32_t kMaxDpLayers = pico_dp::LinuxDpDirectOutput::kMaxDpLayers;
+            constexpr uint32_t kMaxTlSems = kMaxDpLayers * 2u;
+            // Scene timelines only: a late overlay must not hold back the scene (or, on the
+            // async path, the GPU render) and miss the vblank.
             uint64_t dp_tl_sems[kMaxTlSems]{};
             uint64_t dp_tl_vals[kMaxTlSems]{};
             uint32_t dp_tl_cnt = 0;
             std::lock_guard<std::mutex> elk(enc_mu_);
-            pico_dp::LinuxDpDirectOutput::DpEyeLayerInput dp_inputs[pico_dp::LinuxDpDirectOutput::kMaxDpLayers]{};
+            pico_dp::LinuxDpDirectOutput::DpEyeLayerInput dp_inputs[kMaxDpLayers]{};
+            bool dp_comp_owned[kMaxDpLayers]{};
+            uint64_t dp_layer_sems[kMaxDpLayers][2]{};
+            uint64_t dp_layer_vals[kMaxDpLayers][2]{};
+            bool dp_layer_tl[kMaxDpLayers]{};  // both eyes have a timeline value
             uint32_t dp_input_cnt = 0;
-            bool primary_comp_owned = false;
             const SubmittedLayer& dp_layer = dp_layers[0];
             {
                 std::lock_guard<std::mutex> plk(present_mu_);
@@ -1428,7 +1434,8 @@ public:
                     auto it_l = textures_.find(dp_layers[li].left);
                     auto it_r = textures_.find(dp_layers[li].right);
                     if (it_l == textures_.end() || it_r == textures_.end()) continue;
-                    auto& dst = dp_inputs[dp_input_cnt++];
+                    const uint32_t i = dp_input_cnt++;
+                    auto& dst = dp_inputs[i];
                     dst.left_img = it_l->second.image;
                     dst.left_fmt = it_l->second.format;
                     dst.left_bounds = dp_layers[li].left_bounds;
@@ -1436,32 +1443,38 @@ public:
                     dst.right_fmt = it_r->second.format;
                     dst.right_bounds = dp_layers[li].right_bounds;
                     // The Dashboard can be a later, compositor-owned layer over the app's scene.
-                    primary_comp_owned |= it_l->second.compositor_owned || it_r->second.compositor_owned;
+                    dp_comp_owned[i] = it_l->second.compositor_owned || it_r->second.compositor_owned;
                     if (has_timeline_sem_) {
                         const uint64_t handles[2] = {dp_layers[li].left, dp_layers[li].right};
+                        bool ok = true;
                         for (int e = 0; e < 2; ++e) {
-                            uint64_t sem_h = steamvr_sync_.SemaphoreOf(handles[e]);
-                            uint64_t val = 0;
-                            if (sem_h != 0 && steamvr_sync_.Value(sem_h, &val)) {
-                                bool merged = false;
-                                for (uint32_t k = 0; k < dp_tl_cnt; ++k) {
-                                    if (dp_tl_sems[k] == sem_h) {
-                                        dp_tl_vals[k] = std::max(dp_tl_vals[k], val);
-                                        merged = true;
-                                        break;
-                                    }
-                                }
-                                if (!merged && dp_tl_cnt < kMaxTlSems) {
-                                    dp_tl_sems[dp_tl_cnt] = sem_h;
-                                    dp_tl_vals[dp_tl_cnt] = val;
-                                    ++dp_tl_cnt;
-                                }
-                            }
+                            dp_layer_sems[i][e] = steamvr_sync_.SemaphoreOf(handles[e]);
+                            ok = ok && dp_layer_sems[i][e] != 0 &&
+                                 steamvr_sync_.Value(dp_layer_sems[i][e], &dp_layer_vals[i][e]);
                         }
+                        dp_layer_tl[i] = ok;
                     }
                 }
             }
             if (dp_input_cnt == 0) return;
+            // Scene (first layer) timelines, deduplicated across eyes.
+            for (int e = 0; e < 2 && dp_layer_tl[0]; ++e) {
+                const uint64_t sem_h = dp_layer_sems[0][e];
+                const uint64_t val = dp_layer_vals[0][e];
+                bool merged = false;
+                for (uint32_t k = 0; k < dp_tl_cnt; ++k) {
+                    if (dp_tl_sems[k] == sem_h) {
+                        dp_tl_vals[k] = std::max(dp_tl_vals[k], val);
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged) {
+                    dp_tl_sems[dp_tl_cnt] = sem_h;
+                    dp_tl_vals[dp_tl_cnt] = val;
+                    ++dp_tl_cnt;
+                }
+            }
             if (fence_in_flight_) {
                 if (pfn_wait_fences_(device_, 1, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
                     return;
@@ -1500,6 +1513,49 @@ public:
                     std::this_thread::sleep_for(std::chrono::milliseconds(kGuardSleepMs));
                 }
             }
+            // Overlays: keep only those whose writes have landed within a short budget; the rest
+            // are left out of this frame. Without timelines at all, overlays are kept unsynced
+            // (guard-sleep path); with timelines, an overlay lacking one is dropped (as on Wi-Fi),
+            // and so are all overlays when the scene itself has none.
+            {
+                const auto ov_deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(1500);
+                uint32_t kept = 1;
+                for (uint32_t i = 1; i < dp_input_cnt; ++i) {
+                    bool keep = !has_timeline_sem_;
+                    if (has_timeline_sem_ && dp_layer_tl[i] && dp_tl_cnt > 0) {
+                        keep = true;
+                        for (int e = 0; e < 2 && keep; ++e) {
+                            const uint64_t sem_h = dp_layer_sems[i][e];
+                            const uint64_t val = dp_layer_vals[i][e];
+                            bool covered = false;  // the scene wait already guarantees it
+                            for (uint32_t k = 0; k < dp_tl_cnt; ++k) {
+                                if (dp_tl_sems[k] == sem_h && val <= dp_tl_vals[k]) covered = dp_tl_ok;
+                            }
+                            if (covered) continue;
+                            const auto rem_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                ov_deadline - std::chrono::steady_clock::now()).count();
+                            keep = WaitTimelineLocked(sem_h, val, rem_ns > 0 ? static_cast<uint64_t>(rem_ns) : 0ULL) ==
+                                   TimelineWaitResult::Reached;
+                        }
+                    } else if (has_timeline_sem_ && !logged_overlay_no_tl_) {
+                        logged_overlay_no_tl_ = true;
+                        if (auto* log = vr::VRDriverLog()) {
+                            log->Log("[pico_linux] Present: dropping an overlay layer without a SteamVR "
+                                     "timeline semaphore (logged once)\n");
+                        }
+                    }
+                    if (!keep) {
+                        ++dp_overlay_late_;
+                        continue;
+                    }
+                    dp_inputs[kept] = dp_inputs[i];
+                    dp_comp_owned[kept] = dp_comp_owned[i];
+                    ++kept;
+                }
+                dp_input_cnt = kept;
+            }
+            bool primary_comp_owned = false;
+            for (uint32_t i = 0; i < dp_input_cnt; ++i) primary_comp_owned |= dp_comp_owned[i];
             const auto t_dp1 = std::chrono::steady_clock::now();
             if (dp_active) {
                 uint32_t fidx = ++dp_frame_index_;
@@ -1633,7 +1689,7 @@ public:
                     dp_stat_sub_sum_ += pt.sub_us;
                     dp_stat_pres_sum_ += pt.pres_us;
                     dp_stat_fence_sum_ += fence_us;
-                    if (dp_layers_cnt > dp_stat_layers_max_) dp_stat_layers_max_ = dp_layers_cnt;
+                    if (dp_input_cnt > dp_stat_layers_max_) dp_stat_layers_max_ = dp_input_cnt;
                     const auto win_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                             now - dp_stat_window_start_)
                                             .count();
@@ -1647,14 +1703,14 @@ public:
                         const double vb_hz = static_cast<double>(vb_delta) / secs;
                         const double pose_hz = static_cast<double>(pose_delta) / secs;
                         pico_dp::DpLog(
-                            "[pico_dp] Stats 2s: frames=%u fps=%.1f hw_vb=%d vb_hz=%.1f pose_hz=%.1f tl=%lldus acq=%lldus sub=%lldus pres=%lldus fence=%lldus sc=%u layers_max=%u q=[%.3f,%.3f,%.3f,%.3f]\n",
+                            "[pico_dp] Stats 2s: frames=%u fps=%.1f hw_vb=%d vb_hz=%.1f pose_hz=%.1f tl=%lldus acq=%lldus sub=%lldus pres=%lldus fence=%lldus sc=%u layers_max=%u ov_late=%u q=[%.3f,%.3f,%.3f,%.3f]\n",
                             dp_stat_frames_, fps, hw_vb ? 1 : 0, vb_hz, pose_hz,
                             static_cast<long long>(dp_stat_tl_sum_ / dp_stat_frames_),
                             static_cast<long long>(dp_stat_acq_sum_ / dp_stat_frames_),
                             static_cast<long long>(dp_stat_sub_sum_ / dp_stat_frames_),
                             static_cast<long long>(dp_stat_pres_sum_ / dp_stat_frames_),
                             static_cast<long long>(dp_stat_fence_sum_ / dp_stat_frames_),
-                            sc_cnt, dp_stat_layers_max_,
+                            sc_cnt, dp_stat_layers_max_, dp_overlay_late_,
                             cur_meta_l.orientation[0], cur_meta_l.orientation[1],
                             cur_meta_l.orientation[2], cur_meta_l.orientation[3]);
                         dp_stat_window_start_ = now;
@@ -1667,6 +1723,7 @@ public:
                         dp_stat_pres_sum_ = 0;
                         dp_stat_fence_sum_ = 0;
                         dp_stat_layers_max_ = 0;
+                        dp_overlay_late_ = 0;
                     }
 
                     // Lock DP-VR to strictly 1 presented frame per DisplayPort VBlank:
@@ -4371,6 +4428,7 @@ private:
     int64_t dp_stat_pres_sum_ = 0;
     int64_t dp_stat_fence_sum_ = 0;
     uint32_t dp_stat_layers_max_ = 0;
+    uint32_t dp_overlay_late_ = 0;  // overlays left out of a DP frame (not ready in time)
 
     std::thread encode_thread_;
     std::mutex job_mu_;
