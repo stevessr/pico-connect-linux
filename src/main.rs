@@ -2,7 +2,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
-use clap::{Parser, ValueEnum};
+use clap::{CommandFactory, Parser, ValueEnum};
+use clap_complete::{Shell, generate};
+use clap_complete_nushell::Nushell;
 use tracing::info;
 use uuid::Uuid;
 
@@ -54,6 +56,17 @@ enum VrSourceArg {
     Auto,
     Steamvr,
     Test,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CompletionShellArg {
+    Bash,
+    Zsh,
+    Fish,
+    #[value(alias = "nu")]
+    Nushell,
+    Powershell,
+    Elvish,
 }
 
 #[derive(Debug, Parser)]
@@ -246,6 +259,23 @@ struct Args {
     /// Unregister SteamVR Linux OpenVR driver and exit
     #[arg(long)]
     unregister_steamvr: bool,
+
+    /// Print a shell completion script (bash, zsh, fish, nushell, powershell, elvish) and exit
+    #[arg(long, value_enum, value_name = "SHELL")]
+    completions: Option<CompletionShellArg>,
+}
+
+fn generate_completions(shell: CompletionShellArg, out: &mut dyn std::io::Write) {
+    let mut cmd = Args::command();
+    let bin = cmd.get_name().to_owned();
+    match shell {
+        CompletionShellArg::Bash => generate(Shell::Bash, &mut cmd, bin, out),
+        CompletionShellArg::Zsh => generate(Shell::Zsh, &mut cmd, bin, out),
+        CompletionShellArg::Fish => generate(Shell::Fish, &mut cmd, bin, out),
+        CompletionShellArg::Powershell => generate(Shell::PowerShell, &mut cmd, bin, out),
+        CompletionShellArg::Elvish => generate(Shell::Elvish, &mut cmd, bin, out),
+        CompletionShellArg::Nushell => generate(Nushell, &mut cmd, bin, out),
+    }
 }
 
 #[tokio::main]
@@ -258,6 +288,11 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
+
+    if let Some(shell) = args.completions {
+        generate_completions(shell, &mut std::io::stdout());
+        return Ok(());
+    }
 
     if args.install_steamvr {
         let dp_mode = if args.dpvr {
@@ -417,4 +452,21 @@ async fn main() -> anyhow::Result<()> {
     info!("shutting down pico-connect-linux");
     handle.stop();
     Ok(())
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+
+    #[test]
+    fn completions_generate_for_every_shell() {
+        let nu = Args::try_parse_from(["pico-connect-linux", "--completions", "nu"]).unwrap();
+        assert_eq!(nu.completions, Some(CompletionShellArg::Nushell));
+        for shell in CompletionShellArg::value_variants() {
+            let mut buf = Vec::new();
+            generate_completions(*shell, &mut buf);
+            let script = String::from_utf8(buf).unwrap();
+            assert!(script.contains("pico-connect-linux"), "{shell:?}");
+        }
+    }
 }
