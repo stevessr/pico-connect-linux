@@ -58,7 +58,7 @@ DP 信号固定是 `5176×2804@90`，每只眼占 `2588×2800`，上下各 2 行
 
 | 属性 | 作用 |
 | :--- | :--- |
-| `debug.pxr.dp.enable_partial_frame` | **推荐设为 `0`**，关闭**半帧拼接**。默认开启：一帧还在通过 DP 传输时，头显就先显示已收到的上半部分，下半部分沿用上一帧。帧节奏不稳（或刚进入 VR）时，这会表现为画面中间的**横向切割线**。设为 `0` 后只显示完整的帧。 |
+| `debug.pxr.dp.enable_partial_frame` | **推荐设为 `0`**，关闭**半帧拼接**。默认开启：一帧还在通过 DP 传输时，头显就先显示已收到的部分，其余部分沿用上一帧。帧节奏不稳（或刚进入 VR）时，这会表现为画面中的**竖向切割线**。设为 `0` 后只显示完整的帧。 |
 | `debug.pxr.dp.loglevel` | 设为 `5` 输出详细 DP 输入日志（`DPPartialManager`、`parseEyeFrameMeta ... tailValid=`）。 |
 | `debug.pxr.dp.dump_once` | 设为 `1` 把下一帧 DP 输入转储到 `/sdcard/dp_dump_left.bmp` / `dp_dump_right.bmp`（需要 loglevel 5）。 |
 
