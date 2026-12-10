@@ -374,7 +374,7 @@ inline bool compute_eye(GpuOwner &owner,const vr::VRVulkanTextureData_t &t,
     std::unique_lock<std::mutex> capture_lock;
     GpuCapture transient;
     GpuCapture *capture=&transient;
-    if(entry){
+    if(entry && entry->cache_allowed){
         capture_lock=std::unique_lock(entry->lock);
         const auto [cached, hit]=lifetime::reuse<GpuCapture>(*entry,
             [&](const auto &r){return r.matches(t);},

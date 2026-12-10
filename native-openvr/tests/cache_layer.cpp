@@ -1,6 +1,7 @@
 #include <vulkan/vulkan.h>
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <dlfcn.h>
 #include <vector>
 
@@ -9,6 +10,7 @@ int main(int argc, char **argv) {
     auto instance_api = vkGetInstanceProcAddr(nullptr, "vkCreateInstance");
     assert(instance_api);
     const char *layer = "VK_LAYER_PICO_native_cache";
+    const bool expect_transient = bool(std::getenv("PICO_TEST_TRANSIENT_CACHE"));
     VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     info.enabledLayerCount = 1;
     info.ppEnabledLayerNames = &layer;
@@ -44,12 +46,25 @@ int main(int argc, char **argv) {
         VkDevice device{};
         assert(vkCreateDevice(physical, &di, nullptr, &device) == VK_SUCCESS);
         assert(tracked(device));
+        if (expect_transient) {
+            assert(attach(device,4096) == -1);
+            return device;
+        }
         assert(attach(device,4096) == 0);
         assert(attach(device,4096) == 1);  // hit: no second buffer
         return device;
     };
     auto a = make();
     auto b = make();
+    if (expect_transient) {
+        vkDestroyDevice(a, nullptr);
+        vkDestroyDevice(b, nullptr);
+        assert(!tracked(a) && !tracked(b) && released() == 0);
+        vkDestroyInstance(instance, nullptr);
+        dlclose(so);
+        std::puts("Vulkan layer: upper validation remains on the transient path");
+        return 0;
+    }
     assert(released() == 0);
     assert(attach(a,8192) == 0 && released() == 1);  // resize retires exactly one resource
     assert(attach(a,8192) == 1);

@@ -14,13 +14,14 @@ struct Device {
     PFN_vkDestroyDevice destroy{};
     std::mutex lock;
     bool closing{};
+    bool cache_allowed{};
     std::shared_ptr<void> capture;
 };
 
 // Caller holds Device::lock and may use the result only while holding it.
 template<class Capture, class Matches, class Init>
 std::pair<Capture *, bool> reuse(Device &device, Matches matches, Init init) {
-    if (device.closing) return {nullptr, false};
+    if (device.closing || !device.cache_allowed) return {nullptr, false};
     auto *current = static_cast<Capture *>(device.capture.get());
     if (current && matches(*current)) return {current, true};
     device.capture.reset();

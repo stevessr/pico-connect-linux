@@ -1,6 +1,8 @@
 #include "device_lifetime.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
 #include <cstring>
 #include <unordered_map>
 #include <vulkan/vk_layer.h>
@@ -11,6 +13,7 @@ struct Instance {
     PFN_vkGetInstanceProcAddr next{};
     PFN_vkDestroyInstance destroy{};
     PFN_GetPhysicalDeviceProcAddr physical{};
+    bool cache_allowed{};
 };
 struct Registry {
     std::mutex lock;
@@ -42,6 +45,32 @@ Instance instance_dispatch(VkInstance instance) {
     const auto i = r.instances.find(instance);
     return i == r.instances.end() ? Instance{} : i->second;
 }
+// An upper validation/capture layer can retire its object tracking before
+// our DestroyDevice hook runs. Do not retain children when the caller or
+// loader explicitly asks for another such layer. Loader-level device selectors
+// don't track child resources.
+bool compatible_layer(std::string_view name) {
+    return name.empty() || name == "VK_LAYER_PICO_native_cache"
+        || name == "VK_LAYER_MESA_device_select" || name == "VK_LAYER_NV_optimus";
+}
+bool explicit_cache_safe(const VkInstanceCreateInfo &info) {
+    for (uint32_t i=0;i<info.enabledLayerCount;++i) {
+        if (!compatible_layer(info.ppEnabledLayerNames[i])) return false;
+    }
+    for (const char *var : {"VK_INSTANCE_LAYERS", "VK_LOADER_LAYERS_ENABLE"}) {
+        const char *value=std::getenv(var);
+        if (!value) continue;
+        std::string_view list(value);
+        while(!list.empty()) {
+            const auto split=list.find_first_of(":,");
+            if(!compatible_layer(list.substr(0,split))) return false;
+            if(split==std::string_view::npos) break;
+            list.remove_prefix(split+1);
+        }
+    }
+    return true;
+}
+
 template<class Link, class Info>
 Link *chain_link(const Info *info, VkStructureType type) {
     if (!info) return nullptr;
@@ -71,7 +100,7 @@ VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo *info,
     try {
         auto &r = registry();
         std::lock_guard lock(r.lock);
-        r.instances.emplace(*instance, Instance{gipa, destroy, physical});
+        r.instances.emplace(*instance, Instance{gipa, destroy, physical, explicit_cache_safe(*info)});
         try {
             r.instance_keys.insert_or_assign(dispatch_key(*instance), *instance);
         } catch (...) {
@@ -105,7 +134,8 @@ VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const Vk
     const auto gipa = next->pfnNextGetInstanceProcAddr;
     const auto gdpa = next->pfnNextGetDeviceProcAddr;
     if (!gipa || !gdpa) return VK_ERROR_INITIALIZATION_FAILED;
-    const auto create = reinterpret_cast<PFN_vkCreateDevice>(gipa(parent_instance(physical), "vkCreateDevice"));
+    const auto parent=parent_instance(physical);
+    const auto create = reinterpret_cast<PFN_vkCreateDevice>(gipa(parent, "vkCreateDevice"));
     if (!create) return VK_ERROR_INITIALIZATION_FAILED;
     link->u.pLayerInfo = next->pNext;
     const auto result = create(physical, info, alloc, device);
@@ -115,6 +145,7 @@ VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const Vk
         auto state = std::make_shared<Device>();
         state->next = gdpa;
         state->destroy = destroy;
+        state->cache_allowed = instance_dispatch(parent).cache_allowed;
         auto &r = registry();
         std::lock_guard lock(r.lock);
         r.devices.insert_or_assign(*device, std::move(state));
