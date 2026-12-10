@@ -16,7 +16,7 @@ use crate::proto::ps_rpc::pico_connect::{DisplayInfo, DisplayType, Resolution};
 
 /// Exact logical geometry of a physical monitor in the Wayland compositor coordinate space
 /// (matching KDE `kscreen-doctor -j` `pos` and `size / scale`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogicalMonitorRect {
     pub x: i32,
     pub y: i32,
@@ -121,32 +121,63 @@ pub fn detect_logical_rects() -> HashMap<String, LogicalMonitorRect> {
     super::backend::primary().logical_rects()
 }
 
+/// Last layout a [`detect_logical_rects`] query returned, and a counter bumped on every update.
+fn layout_cache() -> &'static std::sync::Mutex<HashMap<String, LogicalMonitorRect>> {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<HashMap<String, LogicalMonitorRect>>> =
+        std::sync::OnceLock::new();
+    LAST.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+static LAYOUT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAYOUT_REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn store_layout(rects: &HashMap<String, LogicalMonitorRect>) {
+    if let Ok(mut g) = layout_cache().lock() {
+        *g = rects.clone();
+    }
+    LAYOUT_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// The cached layout and its generation (see [`request_logical_rects_refresh`]).
+pub fn cached_logical_rects() -> (u64, HashMap<String, LogicalMonitorRect>) {
+    let gen_ = LAYOUT_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let rects = layout_cache().lock().map(|g| g.clone()).unwrap_or_default();
+    (gen_, rects)
+}
+
+/// Query the layout in the background (at most one query at a time); the result lands in the
+/// cache and bumps its generation.
+pub fn request_logical_rects_refresh() {
+    use std::sync::atomic::Ordering;
+    if LAYOUT_REFRESHING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(|| {
+        store_layout(&detect_logical_rects());
+        LAYOUT_REFRESHING.store(false, Ordering::Release);
+    });
+}
+
 /// [`detect_logical_rects`] for latency-sensitive callers (the session event loop): give up
 /// after `timeout` and return the last known layout. `kscreen-doctor` can block for seconds
-/// while a DP hotplug (e.g. the HMD switching modes) is in progress.
+/// while a DP hotplug (e.g. the HMD switching modes) is in progress; a query that times out
+/// still updates the cache when it finishes.
 pub fn detect_logical_rects_bounded(
     timeout: std::time::Duration,
 ) -> HashMap<String, LogicalMonitorRect> {
-    use std::sync::{Mutex, OnceLock, mpsc};
-    static LAST: OnceLock<Mutex<HashMap<String, LogicalMonitorRect>>> = OnceLock::new();
-    let last = LAST.get_or_init(|| Mutex::new(HashMap::new()));
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(detect_logical_rects());
+        let rects = detect_logical_rects();
+        store_layout(&rects);
+        let _ = tx.send(rects);
     });
     match rx.recv_timeout(timeout) {
-        Ok(rects) => {
-            if let Ok(mut g) = last.lock() {
-                *g = rects.clone();
-            }
-            rects
-        }
+        Ok(rects) => rects,
         Err(_) => {
             tracing::warn!(
                 ?timeout,
                 "logical monitor layout query timed out; using the last known layout"
             );
-            last.lock().map(|g| g.clone()).unwrap_or_default()
+            cached_logical_rects().1
         }
     }
 }
