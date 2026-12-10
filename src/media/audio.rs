@@ -515,6 +515,12 @@ pub fn spawn_audio_receiver(
         };
         let mut mic_bytes: u64 = 0;
         let mut dropped_bytes: u64 = 0;
+        // 10 s window: packets, bytes dropped at the pipe, largest gap between packets.
+        let mut win_start = std::time::Instant::now();
+        let mut win_pkts: u32 = 0;
+        let mut win_dropped: u64 = 0;
+        let mut win_max_gap = std::time::Duration::ZERO;
+        let mut last_pkt: Option<std::time::Instant> = None;
         // Written with non-blocking `write(2)` (see `write_mic_pcm`): an awaited write would hang
         // once the pipe fills while nothing records, and this task would then never see `stop_rx`,
         // leaking one `pw-cat` per session.
@@ -542,9 +548,29 @@ pub fn spawn_audio_receiver(
                         info!(bytes = pcm.len(), "first headset microphone audio received");
                     }
                     mic_bytes += pcm.len() as u64;
+                    let now = std::time::Instant::now();
+                    if let Some(prev) = last_pkt.replace(now) {
+                        win_max_gap = win_max_gap.max(now - prev);
+                    }
+                    win_pkts += 1;
+                    if now - win_start >= std::time::Duration::from_secs(10) {
+                        info!(
+                            packets = win_pkts,
+                            dropped_bytes = win_dropped,
+                            max_gap_ms = win_max_gap.as_millis() as u64,
+                            "headset microphone 10 s stats"
+                        );
+                        win_start = now;
+                        win_pkts = 0;
+                        win_dropped = 0;
+                        win_max_gap = std::time::Duration::ZERO;
+                    }
                     if let Some(fd) = mic_fd {
                         match write_mic_pcm(fd, &pcm) {
-                            Ok(n) => dropped_bytes += n as u64,
+                            Ok(n) => {
+                                dropped_bytes += n as u64;
+                                win_dropped += n as u64;
+                            }
                             Err(e) => {
                                 debug!("headset microphone pipe closed: {e}");
                                 mic_fd = None;
