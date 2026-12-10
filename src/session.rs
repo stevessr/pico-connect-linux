@@ -639,6 +639,9 @@ pub struct PeerSession {
     peer_connected: bool,
     /// Stage 2: Headset actually connected via `ConnectToExternalDeviceRequest` (or active stream).
     app_connected: bool,
+    /// Set once the session loop has ended: teardown must not publish this session as the
+    /// connected peer again (a reconnect may already have replaced it).
+    closing: bool,
     /// This session disabled the PICO DP output in KWin so the SteamVR driver could lease it;
     /// re-enable it (DP desktop mode) when the session ends.
     dp_output_released: Arc<AtomicBool>,
@@ -721,6 +724,7 @@ impl PeerSession {
             vr_config_dirty: false,
             peer_connected: false,
             app_connected: false,
+            closing: false,
             dp_output_released: Arc::new(AtomicBool::new(false)),
             dp_watch_stop: Arc::new(AtomicBool::new(true)),
             dp_announced: false,
@@ -773,9 +777,10 @@ impl PeerSession {
     }
 
     fn update_connected_status(&self) {
-        if !self.app_connected {
+        if !self.app_connected || self.closing {
             return;
         }
+        self.vr_hub.claim(self.session_id);
         if let Some(st) = &self.status
             && let Ok(mut guard) = st.write()
         {
@@ -1066,14 +1071,19 @@ impl PeerSession {
             }
         }
 
+        self.closing = true;
         self.release_pch_on_disconnect();
         self.stop_desktop_streaming();
         self.stop_vr_streaming();
         self.stop_audio_streams();
         self.restore_dp_output().await;
-        self.vr_hub.set_stream_encoder(0, 0);
-        self.vr_hub.reset_tracking_inputs();
-        self.vr_hub.reset_device_batteries();
+        // A quick reconnect can start the next session before this one finishes closing; its
+        // encoder, inputs and battery readings are not ours to clear then.
+        if self.vr_hub.release(self.session_id) {
+            self.vr_hub.set_stream_encoder(0, 0);
+            self.vr_hub.reset_tracking_inputs();
+            self.vr_hub.reset_device_batteries();
+        }
         if let Some(st) = &self.status
             && let Ok(mut guard) = st.write()
             && guard.connected_peer.as_ref().map(|p| p.session_id) == Some(self.session_id)
@@ -4443,8 +4453,10 @@ impl PeerSession {
         for sid in self.vr_video_stream_ids.drain(..) {
             self.video_tx_channels.remove(&sid);
         }
-        self.vr_hub.set_stream_encoder(0, 0);
-        self.vr_hub.reset_tracking_inputs();
+        if self.vr_hub.held_by(self.session_id) {
+            self.vr_hub.set_stream_encoder(0, 0);
+            self.vr_hub.reset_tracking_inputs();
+        }
         if let Some(grp) = self.active_vr.take() {
             let _ = grp.stop_tx.send(true);
             for ch in grp.channels {

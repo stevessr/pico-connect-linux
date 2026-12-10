@@ -616,6 +616,9 @@ pub struct VrTrackingHub {
         crate::headset::HeadsetModel,
         crate::vr::controller_offset::ControllerModel,
     )>,
+    /// The peer session whose headset this hub currently describes (0 = none). A session that is
+    /// shutting down after a newer one took over must not reset the newer session's state.
+    owner_session: AtomicU64,
 }
 
 impl Drop for VrTrackingHub {
@@ -646,6 +649,7 @@ impl VrTrackingHub {
                 crate::headset::HeadsetModel::Unknown,
                 crate::vr::controller_offset::ControllerModel::Pico4S,
             )),
+            owner_session: AtomicU64::new(0),
         });
 
         // Background VRCFT / OSC forwarder + bidirectional OSCQuery mDNS discovery
@@ -1100,6 +1104,31 @@ impl VrTrackingHub {
 
     /// Battery readings outlive a VR stop (the desktop channel keeps reporting them);
     /// only a disconnect from the headset clears them.
+    /// Mark `session_id` as the session whose headset this hub describes.
+    pub fn claim(&self, session_id: u64) {
+        self.owner_session.store(session_id, Ordering::Release);
+    }
+
+    /// True if `session_id` may reset per-headset state: it owns the hub, or nobody does.
+    pub fn held_by(&self, session_id: u64) -> bool {
+        let cur = self.owner_session.load(Ordering::Acquire);
+        cur == session_id || cur == 0
+    }
+
+    /// Give up ownership. Returns false (and changes nothing) if another session took over, in
+    /// which case the caller must leave the per-headset state alone.
+    pub fn release(&self, session_id: u64) -> bool {
+        match self.owner_session.compare_exchange(
+            session_id,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(cur) => cur == 0,
+        }
+    }
+
     pub fn reset_device_batteries(&self) {
         {
             let mut st = self.state.write().unwrap();
@@ -2199,4 +2228,17 @@ fn battery_volumes_route_by_device_and_side() {
     hub.reset_device_batteries();
     assert_eq!(hub.snapshot().hmd_battery_percent, -1);
     assert_eq!(hub.snapshot().left_controller.battery_percent, -1);
+}
+
+#[test]
+fn hub_ownership_survives_a_stale_session_teardown() {
+    let hub = VrTrackingHub::new();
+    assert!(hub.held_by(1) && hub.release(1)); // unowned: anyone may reset
+    hub.claim(1);
+    hub.claim(2); // a reconnect took over before session 1 finished closing
+    assert!(!hub.held_by(1));
+    assert!(!hub.release(1));
+    assert!(hub.held_by(2));
+    assert!(hub.release(2));
+    assert!(hub.held_by(1));
 }
