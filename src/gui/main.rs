@@ -246,7 +246,10 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for VrLogLayer {
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
         let m = event.metadata();
-        if !m.target().starts_with("pico_connect_linux::vr") {
+        // The session module also handles desktop streaming; keep its warnings and the lines
+        // about VR (stream start/stop, eye-channel binding, DP-VR config).
+        let session = m.target() == "pico_connect_linux::session";
+        if !m.target().starts_with("pico_connect_linux::vr") && !session {
             return;
         }
         struct Fields(String);
@@ -262,6 +265,14 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for VrLogLayer {
         }
         let mut fields = Fields(format!("{} {}: ", m.level(), m.target()));
         event.record(&mut fields);
+        if session
+            && *m.level() > tracing::Level::WARN
+            && !["VR", "eye", "dpvr", "dp_mode"]
+                .iter()
+                .any(|k| fields.0.contains(k))
+        {
+            return;
+        }
         pico_connect_linux::vr::steamvr_logs::record_pico_vr_log(&fields.0);
     }
 }
