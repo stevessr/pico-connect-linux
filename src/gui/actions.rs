@@ -468,6 +468,9 @@ impl Gui {
         self.last_steamvr_poll = self.now;
         let tx = self.core.tx.clone();
         self.core.rt.spawn_blocking(move || {
+            let _ = tx.send(Event::SteamVrLogs(
+                pico_connect_linux::vr::steamvr_logs::read_steamvr_logs(),
+            ));
             let _ = tx.send(Event::SteamVr(inspect_steamvr_status()));
         });
     }
@@ -543,6 +546,7 @@ impl Gui {
                     self.steamvr = st;
                     self.steamvr_inflight = false;
                 }
+                Event::SteamVrLogs(logs) => self.steamvr_logs = logs,
                 Event::Displays(d) => {
                     let mut rev = self.displays_rev;
                     if let Ok(mut g) = self.core.status.write() {

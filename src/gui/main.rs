@@ -236,12 +236,46 @@ fn init() -> Gui {
     gui
 }
 
+/// Copies `pico_connect_linux::vr` tracing events into the SteamVR page's "PICO VR" log.
+struct VrLogLayer;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for VrLogLayer {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let m = event.metadata();
+        if !m.target().starts_with("pico_connect_linux::vr") {
+            return;
+        }
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                use std::fmt::Write;
+                if f.name() == "message" {
+                    let _ = write!(self.0, "{v:?} ");
+                } else {
+                    let _ = write!(self.0, "{}={v:?} ", f.name());
+                }
+            }
+        }
+        let mut fields = Fields(format!("{} {}: ", m.level(), m.target()));
+        event.record(&mut fields);
+        pico_connect_linux::vr::steamvr_logs::record_pico_vr_log(&fields.0);
+    }
+}
+
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
+    use tracing_subscriber::prelude::*;
+    pico_connect_linux::vr::steamvr_logs::enable_gui_capture();
+    tracing_subscriber::registry()
+        .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("pico_connect_linux=info")),
         )
+        .with(tracing_subscriber::fmt::layer())
+        .with(VrLogLayer)
         .init();
     rune::set_app_id("pico-connect-gui");
     let spec = AppSpec {
