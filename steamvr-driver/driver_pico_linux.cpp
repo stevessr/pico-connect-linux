@@ -789,8 +789,26 @@ inline void QuatXyzwToMat33(const float q[4], float m[3][3]) {
     m[2][2] = 1.0f - 2.0f * (xx + yy);
 }
 
+// IVRIPCResourceManagerClient_004 (newer OpenVR SDKs) adds bDepthStencil and bMutable to
+// NewSharedVulkanImage(). Pick the signature of the headers we are built with at compile time;
+// the running SteamVR must still expose that interface version.
+template <class IPC>
+static bool NewSharedColorImage(IPC* ipc, uint32_t format, uint32_t width, uint32_t height, uint32_t usage,
+                                vr::SharedTextureHandle_t* handle) {
+    // Renderable colour image: not mappable, no compute access, no depth/stencil, fixed format.
+    if constexpr (requires {
+                      ipc->NewSharedVulkanImage(format, width, height, true, false, false, false, false, 1u, 1u,
+                                                0u, usage, handle);
+                  }) {
+        return ipc->NewSharedVulkanImage(format, width, height, true, false, false, false, false, 1u, 1u, 0u,
+                                         usage, handle);
+    } else {
+        return ipc->NewSharedVulkanImage(format, width, height, true, false, false, 1u, 1u, 0u, usage, handle);
+    }
+}
+
 // Lightweight Vulkan importer + stereo frame copier for SteamVR Linux Direct Mode
-// (`IVRDriverDirectModeComponent_009` + `IVRIPCResourceManagerClient_003`).
+// (`IVRDriverDirectModeComponent_009` + the IPC resource manager of the OpenVR SDK it is built with).
 class LinuxDirectModeVulkan {
 public:
     struct ImportedTex {
@@ -948,19 +966,10 @@ public:
 
         for (int i = 0; i < 3; ++i) {
             vr::SharedTextureHandle_t h = 0;
-            bool ok = ipc->NewSharedVulkanImage(
-                static_cast<uint32_t>(vk_fmt),
-                pDesc->nWidth,
-                pDesc->nHeight,
-                true,  // bRenderable
-                false, // bMappable
-                false, // bComputeAccess
-                1,     // unMipLevels
-                1,     // unArrayLayerCount
-                0,     // unAdditionalVkCreateFlags
-                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                &h);
+            bool ok = NewSharedColorImage(ipc, static_cast<uint32_t>(vk_fmt), pDesc->nWidth, pDesc->nHeight,
+                                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                          &h);
             if (!ok || h == 0) {
                 all_ok = false;
                 break;
