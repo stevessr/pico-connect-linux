@@ -23,13 +23,13 @@ Connect the original PICO app over Wi-Fi, request VR streaming (still labelled â
 VR_OVERRIDE="/absolute/path/pico-connect-linux/native-openvr/build" %command%
 ```
 
-Make sure the directory is visible from Steam's container and that the client is the 64-bit build. Steam's OpenVR loader may require an existing valid `openvrpaths.vrpath`; do not overwrite your normal runtime registration. Remove the launch option to revert. No DP-VR. `PICO_OPENVR_BINDINGS` can select a per-game binding JSON if the shipped Touch/Index bindings are insufficient.
+Make sure the directory is visible from Steam's container and that the client is the 64-bit build. Proton 11 applies `VR_OVERRIDE` only when it can read an OpenVR registry. If the default registry is missing, point `VR_PATHREG_OVERRIDE` at a private, per-game `openvrpaths.vrpath`; do not overwrite your normal runtime registration. Connect the headset before launching so Proton's background presence probe can find the tracking socket. Remove the launch option to revert. No DP-VR. `PICO_OPENVR_BINDINGS` can select a per-game binding JSON if the shipped Touch/Index bindings are insufficient.
 
 ## What is implemented
 
 - OpenVR loader factory, version-gated system, compositor and input vtables, including selected prior ABI versions from Valve headers when built with `OPENVR_ABI_DIR`. Unsupported IDs fail explicitly. Eye geometry, HMD and controller poses, basic action manifests, Touch/Index bindings (digital, analog, pose), and stale-tracking invalidation.
 - Per-eye Vulkan transfer-source RGBA8/BGRA8 texture readback during Submit, texture bounds, center-gaze AADT (legacy fixed and modern centered), preserved render-time pose and exact stereo pairing. One latest pending stereo frame and a deadline-limited local sender; Rust atomically reserves space in both encoder queues before publishing either eye. No test-scene fallback in native mode.
-- The test launches a tiny native client through Valve's loader with two different real Vulkan eye images. It checks tracked pose, action bindings, paired bytes and the pose field over local IPC. The fixture is not VRChat, Proton, or headset firmware.
+- The test launches a tiny native client through Valve's loader with two different real Vulkan eye images. It checks tracked pose, action bindings, paired bytes and the pose field over local IPC. A separate host-side check covers the two loader exports and the `IVRCompositor_028` background presence/extensions path used by Proton 11. These fixtures do not run Wine, VRChat, or headset firmware.
 
 ## NVIDIA GPU experiment
 

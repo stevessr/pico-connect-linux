@@ -533,7 +533,12 @@ class Core final : public IVRClientCore {
         }
 #endif
         if (!BIsHmdPresent()) return VRInitError_Init_HmdNotFound;
-        try { rt.start(); } catch (...) { rt.stop();return VRInitError_Init_Internal; }
+        // Proton asks for presence and Vulkan extensions immediately after a
+        // background init. Leave the socket-based presence check synchronous;
+        // only a real client needs tracking and frame workers.
+        if (type!=VRApplication_Background) {
+            try { rt.start(); } catch (...) { rt.stop();return VRInitError_Init_Internal; }
+        }
         return VRInitError_None;
     }
     void Cleanup() override {
@@ -565,4 +570,12 @@ extern "C" __attribute__((visibility("default"))) void *VRClientCoreFactory(cons
     const bool ok=name&&!std::strcmp(name,vr::IVRClientCore_Version);
     if(code) *code=ok?0:vr::VRInitError_Init_InterfaceNotFound;
     return ok?static_cast<vr::IVRClientCore*>(&pico_openvr::core):nullptr;
+}
+
+
+// Proton's Unix loader resolves this legacy symbol even when the game
+// uses VRClientCoreFactory. Do not advertise a legacy IHmdSystem ABI.
+extern "C" __attribute__((visibility("default"))) void *HmdSystemFactory(const char *,int *code) {
+    if(code) *code=vr::VRInitError_Init_InterfaceNotFound;
+    return nullptr;
 }
