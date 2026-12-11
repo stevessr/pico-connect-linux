@@ -26,7 +26,9 @@ use crate::vr::session::{
 };
 
 pub const BRIDGE_MAGIC: u32 = 0x5049_434F; // "PICO"
-pub const BRIDGE_VERSION: u32 = 10;
+/// Driver -> GUI DP output status record (`BridgeDpStatusPacket`, same 20 bytes as haptics).
+pub const DP_STATUS_MAGIC: u32 = 0x5044_5354; // "PDST"
+pub const BRIDGE_VERSION: u32 = 11;
 pub const SHM_MAGIC: u32 = 0x5056_4B46; // "PVKF" (PICO Vulkan Frame)
 pub const ENCODED_MAGIC: u32 = 0x5045_4E43; // "PENC" (Zero-copy NVENC encoded eye frame)
 pub const SHM_MAX_W: usize = 16384;
@@ -224,7 +226,8 @@ pub struct BridgeTrackingPacket {
     pub hmd_battery: f32,
     pub left_battery: f32,
     pub right_battery: f32,
-    pub battery_pad: u32,
+    /// Bridge v11 reuses the former battery padding for this counter.
+    pub dp_relink_seq: u32,
     pub left_lin_acc: [f32; 3],
     pub right_lin_acc: [f32; 3],
     /// Combined gaze in head space (-Z forward, +Y up), valid when gaze_valid is 1.
@@ -287,6 +290,16 @@ pub struct ShmFrameHeader {
     pub _reserved: [u8; 72],
 }
 
+/// Battery for the driver: 0.0..=1.0, or NaN when there is no valid reading (the driver then
+/// reports no battery to SteamVR instead of a made-up level).
+fn battery_fraction(percent: i32) -> f32 {
+    if (0..=100).contains(&percent) {
+        percent as f32 / 100.0
+    } else {
+        f32::NAN
+    }
+}
+
 /// Spawn the binary Unix socket bridge server talking to `driver_pico_linux.so` inside `vrserver`.
 pub fn spawn_steamvr_driver_bridge(
     hub: Arc<VrTrackingHub>,
@@ -333,9 +346,15 @@ pub fn spawn_steamvr_driver_bridge(
                             tokio::spawn(async move {
                                 let (mut reader, mut writer) = stream.into_split();
                                 // Reader task: receive haptic vibration commands from SteamVR
+                                let hub_status = Arc::clone(&hub_c);
                                 let h_reader = tokio::spawn(async move {
                                     let mut buf = [0u8; std::mem::size_of::<BridgeHapticPacket>()];
                                     while reader.read_exact(&mut buf).await.is_ok() {
+                                        let word = |i: usize| u32::from_ne_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap());
+                                        if word(0) == DP_STATUS_MAGIC {
+                                            hub_status.set_dp_driver_status(Some((word(1), word(2))));
+                                            continue;
+                                        }
                                         let pkt: BridgeHapticPacket =
                                             unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const _) };
                                         if pkt.magic == BRIDGE_MAGIC {
@@ -401,6 +420,7 @@ pub fn spawn_steamvr_driver_bridge(
                                             enc_bitrate_kbps: snap.enc_bitrate_kbps,
                                             enc_force_idr_seq: snap.enc_force_idr_seq,
                                             enc_aadt_mode: snap.enc_aadt_mode,
+                                            dp_relink_seq: snap.dp_relink_seq,
                                             left_gaze: snap.eye.left_gaze_2d,
                                             right_gaze: snap.eye.right_gaze_2d,
                                             left_fov: [
@@ -445,10 +465,9 @@ pub fn spawn_steamvr_driver_bridge(
                                             right_eye_rot: snap.right_eye_rot,
                                             tracking_origin: snap.tracking_origin as u32,
                                             local_space_height: snap.local_space_height,
-                                            hmd_battery: if (0..=100).contains(&snap.hmd_battery_percent) { snap.hmd_battery_percent as f32 / 100.0 } else { f32::NAN },
-                                            left_battery: if (0..=100).contains(&snap.left_controller.battery_percent) { snap.left_controller.battery_percent as f32 / 100.0 } else { f32::NAN },
-                                            right_battery: if (0..=100).contains(&snap.right_controller.battery_percent) { snap.right_controller.battery_percent as f32 / 100.0 } else { f32::NAN },
-                                            battery_pad: 0,
+                                            hmd_battery: battery_fraction(snap.hmd_battery_percent),
+                                            left_battery: battery_fraction(snap.left_controller.battery_percent),
+                                            right_battery: battery_fraction(snap.right_controller.battery_percent),
                                             left_lin_acc: snap.left_controller_pose.linear_acceleration,
                                             right_lin_acc: snap.right_controller_pose.linear_acceleration,
                                             gaze_valid: u32::from(steamvr_gaze.is_some()),
@@ -489,6 +508,7 @@ pub fn spawn_steamvr_driver_bridge(
                                 h_reader.abort();
                                 if gen_c.load(Ordering::Acquire) == my_gen {
                                     let _ = conn_tx.send(false);
+                                    hub_c.set_dp_driver_status(None);
                                 }
                                 info!(gen = my_gen, "{}", crate::i18n::tr("SteamVR driver_pico_linux.so disconnected", "SteamVR driver_pico_linux.so 已断开"));
                             });

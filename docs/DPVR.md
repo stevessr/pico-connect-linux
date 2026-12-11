@@ -60,7 +60,7 @@ These are temporary system properties on the headset (reset on reboot). Set them
 
 | Property | Effect |
 | :--- | :--- |
-| `debug.pxr.dp.enable_partial_frame` | **Recommended: `0`.** Disables **partial-frame stitching**. With it on (default), the headset shows the already-received top part of a frame that is still arriving over DP and the previous frame below it; when frame timing is unstable (or right after entering VR) this shows up as a **horizontal cut line** across the image. `0` = only complete frames are shown. |
+| `debug.pxr.dp.enable_partial_frame` | **Recommended: `0`.** Disables **partial-frame stitching**. With it on (default), the headset shows the already-received part of a frame that is still arriving over DP and the previous frame for the rest; when frame timing is unstable (or right after entering VR) this shows up as a **vertical cut line** through the image. `0` = only complete frames are shown. |
 | `debug.pxr.dp.loglevel` | `5` = verbose DP-in logs (`DPPartialManager`, `parseEyeFrameMeta ... tailValid=`). |
 | `debug.pxr.dp.dump_once` | `1` = dump the next DP-in frame to `/sdcard/dp_dump_left.bmp` / `dp_dump_right.bmp` (needs loglevel 5). |
 
@@ -111,3 +111,8 @@ tiled buffers, broken on NVIDIA), `PICO_DP_LIVE_GAZE=0`, `PICO_DP_KMS_EDID_RATE=
   the headset still enters DP Alt Mode and raises HPD, but the PC never detects the display:
   `/sys/class/drm/card*-DP-*/status` stays `disconnected` and the driver keeps logging `0 leasable connector(s)`.
   Turn the plug over. It is not yet known whether the cable or the headset is at fault.
+- Other monitors can keep the DP link from coming up. With several 4K monitors on the same RTX 4090, the headset's
+  link training at 8.1 Gbps × 4 lanes kept failing (headset `adb logcat`: `lt_log_summary ... trained=N
+  lane_err=262140`); the PC showed the same symptoms as above. Unplugging one monitor fixed it at once, so the
+  GPU's display outputs, not the cable, were the limit. Check `trained=` in the headset log before blaming the
+  cable.

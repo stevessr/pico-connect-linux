@@ -3,15 +3,18 @@
 //! Verified from `BuildAudioStreamParam` & `AudioSenderDynamic::SendAudioData`:
 //! - Format: PCM (`kPcm = 1`), 48000 Hz, 16-bit signed little-endian (`s16le`), 2 channels (stereo).
 //! - Wire framing: raw PCM chunks sent directly over the allocated audio channel.
-//! - Linux integration (PipeWire native tools only, no `pactl`):
-//!   - PC -> HMD speaker: by default a `pw-cat --record` stream is exposed as an `Audio/Sink`
-//!     device ("PICO Headset") and made the default output while streaming, so audio plays only in
-//!     the headset. With `keep_pc_output` it instead records the current default sink's monitor
-//!     (audio plays on both).
-//!   - HMD mic -> PC: a `pw-cat --playback` stream is exposed as an `Audio/Source` device
-//!     ("PICO Headset Microphone"), made the default input while streaming unless `keep_pc_mic`.
-//!   - Both devices live exactly as long as the stream; previous defaults are restored on stop
-//!     (and on the next start if the server died while streaming).
+//! - Linux integration:
+//!   - PC -> HMD speaker: by default a null sink ("PICO Headset") is made the default output while
+//!     streaming and its monitor is recorded with `pw-cat`, so audio plays only in the headset.
+//!     With `keep_pc_output` it instead records the current default sink's monitor (audio plays
+//!     on both).
+//!   - HMD mic -> PC: a pipe source ("PICO Headset Microphone") fed through a FIFO, made the
+//!     default input while streaming unless `keep_pc_mic`.
+//!   - Both devices are pipewire-pulse modules (`pactl`) that are never removed at runtime: they
+//!     are created on first use, reused afterwards (also by a restarted server), and only removed
+//!     by hand (`remove_headset_devices`). Apps whose device disappears (VRChat under Proton) hang.
+//!     Sessions only switch the defaults; previous defaults are restored on stop (and on the next
+//!     start if the server died while streaming).
 
 use std::os::fd::{AsRawFd, RawFd};
 use std::process::Stdio;
@@ -60,6 +63,13 @@ impl DefaultKind {
         match self {
             DefaultKind::Sink => "default.configured.audio.sink",
             DefaultKind::Source => "default.configured.audio.source",
+        }
+    }
+    /// The default WirePlumber actually uses (the configured one if it exists, else its pick).
+    fn effective_key(self) -> &'static str {
+        match self {
+            DefaultKind::Sink => "default.audio.sink",
+            DefaultKind::Source => "default.audio.source",
         }
     }
     fn state_key(self) -> &'static str {
@@ -115,13 +125,18 @@ fn save_routing_state(map: &serde_json::Map<String, serde_json::Value>) {
 
 /// Configured default node name from the PipeWire `default` metadata.
 async fn get_configured_default(kind: DefaultKind) -> Option<String> {
+    get_default_entry(kind.key()).await
+}
+
+/// Node name stored under `key` in the PipeWire `default` metadata.
+async fn get_default_entry(key: &str) -> Option<String> {
     let out = Command::new("pw-metadata")
-        .args(["-n", "default", "0", kind.key()])
+        .args(["-n", "default", "0", key])
         .output()
         .await
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().find(|l| l.contains(kind.key()))?;
+    let line = text.lines().find(|l| l.contains(&format!("key:'{key}'")))?;
     let v = line.split("value:'").nth(1)?.split("' type:").next()?;
     serde_json::from_str::<serde_json::Value>(v)
         .ok()?
@@ -140,6 +155,17 @@ async fn set_configured_default(kind: DefaultKind, name: Option<&str>) {
                 .await
         }
         None => {
+            // Deleting the key makes PipeWire report it with a NULL value, and SteamVR's
+            // vrserver (CVRPipewireAppManager) passes that value straight to strstr() and
+            // crashes. Only delete while no vrserver is running; otherwise leave it set.
+            if vrserver_running() {
+                warn!(
+                    key = kind.key(),
+                    "no previous default to restore and SteamVR is running; leaving it set \
+                     (deleting it crashes vrserver)"
+                );
+                return;
+            }
             Command::new("pw-metadata")
                 .args(["-n", "default", "-d", "0", kind.key()])
                 .output()
@@ -162,7 +188,12 @@ async fn acquire_default(kind: DefaultKind, node: &str) {
     if route.refs > 1 {
         return;
     }
-    let prev = get_configured_default(kind).await;
+    // Without a configured default, remember the one in use so that restoring never has to
+    // delete the key (see set_configured_default).
+    let prev = match get_configured_default(kind).await.filter(|p| p != node) {
+        Some(p) => Some(p),
+        None => get_default_entry(kind.effective_key()).await,
+    };
     // Don't save ourselves (e.g. a crashed session left our node configured).
     route.saved = prev.filter(|p| p != node);
     let mut state = load_routing_state();
@@ -201,6 +232,17 @@ async fn release_default(kind: DefaultKind, node: &str) {
     let mut state = load_routing_state();
     state.remove(kind.state_key());
     save_routing_state(&state);
+}
+
+fn vrserver_running() -> bool {
+    std::fs::read_dir("/proc")
+        .map(|dir| {
+            dir.flatten().any(|e| {
+                std::fs::read_to_string(e.path().join("comm"))
+                    .is_ok_and(|c| c.trim_end() == "vrserver")
+            })
+        })
+        .unwrap_or(false)
 }
 
 /// Restore defaults left switched to the headset devices by a server that exited while
@@ -273,8 +315,139 @@ async fn publish_audio_nodes() {
     }
 }
 
-/// Make a `pw-cat` child die with the server: its virtual device must not outlive us (e.g. when
-/// the GUI exits without dropping the runtime).
+/// FIFO the headset microphone pipe source reads from.
+fn mic_fifo_path() -> std::path::PathBuf {
+    pico_data_dir().join("headset-mic.fifo")
+}
+
+/// Run `pactl`; stdout on success.
+async fn pactl(args: &[&str]) -> Option<String> {
+    let out = Command::new("pactl").args(args).output().await;
+    match out {
+        Ok(o) if o.status.success() => Some(String::from_utf8_lossy(&o.stdout).into_owned()),
+        Ok(o) => {
+            warn!(?args, stderr = %String::from_utf8_lossy(&o.stderr).trim(), "pactl failed");
+            None
+        }
+        Err(e) => {
+            warn!(?args, "pactl unavailable: {e}");
+            None
+        }
+    }
+}
+
+/// Whether a sink or source (`list` = "sinks" / "sources") named `name` exists.
+async fn device_exists(list: &str, name: &str) -> bool {
+    pactl(&["list", "short", list])
+        .await
+        .is_some_and(|out| out.lines().any(|l| l.split('\t').nth(1) == Some(name)))
+}
+
+/// Serializes creating / removing the headset devices.
+fn devices_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Make sure the "PICO Headset" null sink exists (reused if present, never removed here).
+async fn ensure_headset_speaker() -> bool {
+    let _g = devices_lock().lock().await;
+    if device_exists("sinks", HEADSET_SPEAKER_NODE).await {
+        return true;
+    }
+    let name = format!("sink_name={HEADSET_SPEAKER_NODE}");
+    let ok = pactl(&[
+        "load-module",
+        "module-null-sink",
+        &name,
+        "rate=48000",
+        "channels=2",
+        "sink_properties=device.description=\"PICO Headset\"",
+    ])
+    .await
+    .is_some();
+    if ok {
+        info!(
+            node = HEADSET_SPEAKER_NODE,
+            "created PICO headset speaker device"
+        );
+    }
+    ok
+}
+
+/// Make sure the "PICO Headset Microphone" pipe source exists (reused if present, never removed
+/// here); returns the FIFO feeding it.
+async fn ensure_headset_mic() -> Option<std::path::PathBuf> {
+    let _g = devices_lock().lock().await;
+    let fifo = mic_fifo_path();
+    let have_fifo = std::fs::metadata(&fifo).is_ok_and(|m| {
+        use std::os::unix::fs::FileTypeExt;
+        m.file_type().is_fifo()
+    });
+    if device_exists("sources", HEADSET_MIC_NODE).await {
+        if have_fifo {
+            return Some(fifo);
+        }
+        warn!(
+            node = HEADSET_MIC_NODE,
+            "a headset microphone device without our FIFO exists (another PICO Connect?); adding ours"
+        );
+    }
+    let name = format!("source_name={HEADSET_MIC_NODE}");
+    let file = format!("file={}", fifo.display());
+    pactl(&[
+        "load-module",
+        "module-pipe-source",
+        &name,
+        &file,
+        "format=s16le",
+        "rate=48000",
+        "channels=2",
+        "source_properties=device.description=\"PICO Headset Microphone\"",
+    ])
+    .await?;
+    info!(node = HEADSET_MIC_NODE, fifo = %fifo.display(), "created PICO headset microphone device");
+    Some(fifo)
+}
+
+/// Remove the headset devices (manual only: apps using them lose their device). Defaults that
+/// point at them go back to the ones saved when streaming started. Returns how many were removed.
+pub async fn remove_headset_devices() -> usize {
+    let _g = devices_lock().lock().await;
+    let state = load_routing_state();
+    for (kind, node) in [
+        (DefaultKind::Sink, HEADSET_SPEAKER_NODE),
+        (DefaultKind::Source, HEADSET_MIC_NODE),
+    ] {
+        if get_configured_default(kind).await.as_deref() == Some(node) {
+            let saved = state.get(kind.state_key()).and_then(|v| v.as_str());
+            set_configured_default(kind, saved).await;
+        }
+    }
+    let Some(modules) = pactl(&["list", "short", "modules"]).await else {
+        return 0;
+    };
+    let speaker = format!("sink_name={HEADSET_SPEAKER_NODE}");
+    let mic = format!("source_name={HEADSET_MIC_NODE}");
+    let mut removed = 0;
+    for line in modules.lines() {
+        let mut cols = line.split('\t');
+        let (Some(id), Some(module), args) = (cols.next(), cols.next(), cols.next().unwrap_or(""))
+        else {
+            continue;
+        };
+        let ours = (module == "module-null-sink" && args.split_whitespace().any(|a| a == speaker))
+            || (module == "module-pipe-source" && args.split_whitespace().any(|a| a == mic));
+        if ours && pactl(&["unload-module", id]).await.is_some() {
+            removed += 1;
+        }
+    }
+    info!(removed, "removed PICO headset audio devices");
+    removed
+}
+
+/// Make a `pw-cat` child die with the server (e.g. when the GUI exits without dropping the
+/// runtime).
 fn die_with_parent(cmd: &mut Command) {
     // SAFETY: only an async-signal-safe syscall runs between fork and exec.
     unsafe {
@@ -287,10 +460,65 @@ fn die_with_parent(cmd: &mut Command) {
     }
 }
 
-/// Pipe capacity towards the headset microphone source: one page (~21 ms of audio). PipeWire does
-/// not run a source nobody records from, so `pw-cat` stops reading; a small pipe keeps the audio a
-/// recording app gets when it starts from being stale.
-const MIC_PIPE_BYTES: libc::c_int = 4096;
+/// Pipe capacity towards the headset microphone source (~170 ms of audio, above `MIC_QUEUE_MAX`).
+const MIC_PIPE_BYTES: libc::c_int = 32768;
+
+/// Most audio queued in the pipe (~100 ms). PipeWire does not run a source nobody records from, so
+/// `pw-cat` stops reading; past this, new packets are dropped so a recording app that starts
+/// later does not get stale audio.
+const MIC_QUEUE_MAX: usize = 19200;
+
+/// Cushion rebuilt whenever the pipe ran dry (~40 ms). The headset delivers its 10 ms packets in
+/// bursts up to ~40 ms apart, while `pw-cat` pulls a whole graph quantum (1024 frames, 4 KiB) per
+/// cycle; with nothing queued it plays silence in between, heard as a crackling "electric" mic.
+const MIC_PREFILL: usize = 7680;
+
+/// Bytes queued in a pipe (`FIONREAD` works on either end).
+fn pipe_queued(fd: RawFd) -> Option<usize> {
+    let mut n: libc::c_int = 0;
+    // SAFETY: FIONREAD writes one c_int.
+    (unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) } == 0).then_some(n.max(0) as usize)
+}
+
+/// Jitter buffer in front of the microphone pipe: holds packets back until `MIC_PREFILL` is
+/// available after the pipe ran dry, and caps the pipe at `MIC_QUEUE_MAX`.
+struct MicQueue {
+    fd: RawFd,
+    pending: Vec<u8>,
+    priming: bool,
+}
+
+impl MicQueue {
+    fn new(fd: RawFd) -> Self {
+        Self {
+            fd,
+            pending: Vec::with_capacity(MIC_PREFILL + AUDIO_FRAME_BYTES),
+            priming: true,
+        }
+    }
+
+    /// Queue one packet; returns the bytes dropped, or an error if the pipe broke.
+    fn push(&mut self, pcm: &[u8]) -> std::io::Result<usize> {
+        let queued = pipe_queued(self.fd).unwrap_or(0);
+        if !self.priming && queued == 0 {
+            self.priming = true;
+        }
+        if self.priming {
+            self.pending.extend_from_slice(pcm);
+            if self.pending.len() < MIC_PREFILL {
+                return Ok(0);
+            }
+            self.priming = false;
+            let res = write_mic_pcm(self.fd, &self.pending);
+            self.pending.clear();
+            return res;
+        }
+        if queued + pcm.len() > MIC_QUEUE_MAX {
+            return Ok(pcm.len());
+        }
+        write_mic_pcm(self.fd, pcm)
+    }
+}
 
 /// Write PCM to the microphone pipe without ever blocking. Chunks of at most `PIPE_BUF` bytes
 /// (a multiple of the 4-byte stereo frame) are written atomically, so a full pipe drops whole
@@ -328,6 +556,7 @@ pub fn spawn_audio_sender(
     routing: AudioRouting,
 ) {
     tokio::spawn(async move {
+        let headset_sink = !routing.keep_pc_output && ensure_headset_speaker().await;
         let mut cmd = Command::new("pw-cat");
         cmd.args([
             "--record",
@@ -338,15 +567,11 @@ pub fn spawn_audio_sender(
             "--latency=10ms",
             "-P",
         ]);
-        if routing.keep_pc_output {
-            // Mirror whatever the PC plays (default sink monitor); PC speakers keep playing.
-            cmd.arg("stream.capture.sink=true");
-        } else {
-            // Be the "PICO Headset" output device ourselves: apps play into this stream.
-            cmd.arg(format!(
-                "media.class=Audio/Sink node.name={HEADSET_SPEAKER_NODE} node.description=\"PICO Headset\" \
-                 node.nick=\"PICO Headset\" device.icon-name=audio-headset"
-            ));
+        // Record a sink's monitor: the "PICO Headset" sink apps play into, or (keep_pc_output)
+        // whatever the PC plays on its default sink, whose speakers keep playing.
+        cmd.arg("stream.capture.sink=true");
+        if headset_sink {
+            cmd.arg(format!("--target={HEADSET_SPEAKER_NODE}"));
         }
         die_with_parent(&mut cmd);
         let child = cmd
@@ -367,7 +592,7 @@ pub fn spawn_audio_sender(
                         "已启动 PipeWire 桌面音频采集 (48kHz s16le 2ch)",
                     )
                 );
-                if !routing.keep_pc_output {
+                if headset_sink {
                     acquire_default(DefaultKind::Sink, HEADSET_SPEAKER_NODE).await;
                 }
                 tokio::spawn(publish_audio_nodes());
@@ -414,7 +639,7 @@ pub fn spawn_audio_sender(
                     channel = channel.load(Ordering::Relaxed),
                     reason, "PipeWire desktop audio capture stopped"
                 );
-                if !routing.keep_pc_output {
+                if headset_sink {
                     release_default(DefaultKind::Sink, HEADSET_SPEAKER_NODE).await;
                 }
                 let _ = proc.kill().await;
@@ -444,62 +669,55 @@ pub fn spawn_audio_receiver(
     routing: AudioRouting,
 ) {
     tokio::spawn(async move {
-        // The playback stream itself is the `Audio/Source` device apps record from; it is never
-        // linked to the PC speakers (no feedback loop).
-        let mut cmd = Command::new("pw-cat");
-        cmd.args([
-                "--playback",
-                "--raw",
-                "--format=s16",
-                "--rate=48000",
-                "--channels=2",
-                "--latency=10ms",
-                "-P",
-                &format!(
-                    "media.class=Audio/Source node.name={HEADSET_MIC_NODE} \
-                     node.description=\"PICO Headset Microphone\" node.nick=\"PICO Headset Microphone\" \
-                     device.icon-name=audio-input-microphone"
-                ),
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-        die_with_parent(&mut cmd);
-        let child = cmd.spawn();
-        let mut proc_opt = match child {
-            Ok(p) => {
-                info!(
-                    default_input = !routing.keep_pc_mic,
-                    "{}",
-                    crate::i18n::tr("started PICO headset microphone source", "已启动 PICO 头显麦克风输入源")
-                );
-                if !routing.keep_pc_mic {
-                    acquire_default(DefaultKind::Source, HEADSET_MIC_NODE).await;
+        // The pipe source is the device apps record from; it is never linked to the PC speakers
+        // (no feedback loop). Written with non-blocking `write(2)` (see `write_mic_pcm`): an
+        // awaited write would hang once the FIFO fills while nothing records, and this task would
+        // then never see `stop_rx`.
+        let fifo = match ensure_headset_mic().await {
+            Some(path) => {
+                use std::os::unix::fs::OpenOptionsExt;
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&path)
+                {
+                    Ok(f) => Some(f),
+                    Err(e) => {
+                        warn!(fifo = %path.display(), "cannot open headset microphone FIFO ({e}); discarding HMD mic PCM");
+                        None
+                    }
                 }
-                Some(p)
             }
-            Err(e) => {
-                warn!(err = %e, "{}", crate::i18n::tr("pw-cat playback unavailable; discarding HMD mic PCM", "pw-cat 播放不可用；丢弃头显麦克风 PCM 数据"));
+            None => {
+                warn!("headset microphone device unavailable; discarding HMD mic PCM");
                 None
             }
         };
+        if fifo.is_some() {
+            info!(
+                default_input = !routing.keep_pc_mic,
+                "started PICO headset microphone source"
+            );
+            if !routing.keep_pc_mic {
+                acquire_default(DefaultKind::Source, HEADSET_MIC_NODE).await;
+            }
+        }
         let mut mic_bytes: u64 = 0;
         let mut dropped_bytes: u64 = 0;
-        // Written with non-blocking `write(2)` (see `write_mic_pcm`): an awaited write would hang
-        // once the pipe fills while nothing records, and this task would then never see `stop_rx`,
-        // leaking one `pw-cat` per session.
-        let stdin = proc_opt.as_mut().and_then(|p| p.stdin.take());
-        let mut mic_fd = stdin.as_ref().map(|s| s.as_raw_fd());
+        // 10 s window: packets, bytes dropped at the pipe, largest gap between packets.
+        let mut win_start = std::time::Instant::now();
+        let mut win_pkts: u32 = 0;
+        let mut win_dropped: u64 = 0;
+        let mut win_max_gap = std::time::Duration::ZERO;
+        let mut last_pkt: Option<std::time::Instant> = None;
+        let mic_fd = fifo.as_ref().map(|f| f.as_raw_fd());
         if let Some(fd) = mic_fd {
-            // SAFETY: plain fcntl calls on a pipe fd we own.
+            // SAFETY: plain fcntl call on a FIFO fd we own.
             unsafe {
-                let flags = libc::fcntl(fd, libc::F_GETFL);
-                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
                 libc::fcntl(fd, libc::F_SETPIPE_SZ, MIC_PIPE_BYTES);
             }
         }
+        let mut mic_queue = mic_fd.map(MicQueue::new);
 
         loop {
             tokio::select! {
@@ -514,25 +732,44 @@ pub fn spawn_audio_receiver(
                         info!(bytes = pcm.len(), "{}", crate::i18n::tr("first headset microphone audio received", "已收到首包头显麦克风音频"));
                     }
                     mic_bytes += pcm.len() as u64;
-                    if let Some(fd) = mic_fd {
-                        match write_mic_pcm(fd, &pcm) {
-                            Ok(n) => dropped_bytes += n as u64,
+                    let now = std::time::Instant::now();
+                    if let Some(prev) = last_pkt.replace(now) {
+                        win_max_gap = win_max_gap.max(now - prev);
+                    }
+                    win_pkts += 1;
+                    if now - win_start >= std::time::Duration::from_secs(10) {
+                        info!(
+                            packets = win_pkts,
+                            dropped_bytes = win_dropped,
+                            max_gap_ms = win_max_gap.as_millis() as u64,
+                            "headset microphone 10 s stats"
+                        );
+                        win_start = now;
+                        win_pkts = 0;
+                        win_dropped = 0;
+                        win_max_gap = std::time::Duration::ZERO;
+                    }
+                    if let Some(q) = mic_queue.as_mut() {
+                        match q.push(&pcm) {
+                            Ok(n) => {
+                                dropped_bytes += n as u64;
+                                win_dropped += n as u64;
+                            }
                             Err(e) => {
                                 debug!("headset microphone pipe closed: {e}");
-                                mic_fd = None;
+                                mic_queue = None;
                             }
                         }
                     }
                 }
             }
         }
-        drop(stdin);
-        if let Some(mut p) = proc_opt {
-            if !routing.keep_pc_mic {
-                release_default(DefaultKind::Source, HEADSET_MIC_NODE).await;
-            }
-            let _ = p.kill().await;
+        // The device stays; only the default goes back.
+        if fifo.is_some() && !routing.keep_pc_mic {
+            release_default(DefaultKind::Source, HEADSET_MIC_NODE).await;
         }
+        drop(mic_queue);
+        drop(fifo);
         debug!(
             mic_bytes,
             dropped_bytes, "headset microphone receiver stopped"
@@ -543,6 +780,44 @@ pub fn spawn_audio_receiver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mic_queue_prefills_then_caps_the_pipe() {
+        let mut fds = [0; 2];
+        // SAFETY: plain pipe/fcntl calls on fds owned by this test.
+        unsafe {
+            assert_eq!(libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK), 0);
+            libc::fcntl(fds[1], libc::F_SETPIPE_SZ, MIC_PIPE_BYTES);
+        }
+        let pcm = vec![7u8; AUDIO_FRAME_BYTES];
+        let mut q = MicQueue::new(fds[1]);
+        // Held back until the cushion is there, then written in one go.
+        for _ in 0..MIC_PREFILL / AUDIO_FRAME_BYTES - 1 {
+            assert_eq!(q.push(&pcm).unwrap(), 0);
+            assert_eq!(pipe_queued(fds[0]), Some(0));
+        }
+        assert_eq!(q.push(&pcm).unwrap(), 0);
+        assert_eq!(pipe_queued(fds[0]), Some(MIC_PREFILL));
+        // Nobody reads: the pipe stops growing at the cap.
+        let mut dropped = 0;
+        for _ in 0..64 {
+            dropped += q.push(&pcm).unwrap();
+        }
+        assert!(dropped > 0);
+        let queued = pipe_queued(fds[0]).unwrap();
+        assert!(queued <= MIC_QUEUE_MAX && queued + AUDIO_FRAME_BYTES > MIC_QUEUE_MAX);
+        // Drained: the next packet starts a new cushion instead of going straight through.
+        let mut sink = vec![0u8; MIC_PIPE_BYTES as usize];
+        // SAFETY: reading into our own buffer.
+        unsafe { libc::read(fds[0], sink.as_mut_ptr().cast(), sink.len()) };
+        assert_eq!(q.push(&pcm).unwrap(), 0);
+        assert_eq!(pipe_queued(fds[0]), Some(0));
+        // SAFETY: closing our own fds.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
 
     #[test]
     fn mic_writes_drop_whole_chunks_instead_of_blocking() {

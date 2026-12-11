@@ -100,6 +100,8 @@ pub struct Settings {
     pub right_ctrl_pose_adjustment: PoseAdjustment,
     pub hand_gestures: HandGestures,
     pub vrcft_output_mode: VrcftOutputMode,
+    pub vrcft_eye_range_deg: f32,
+    pub vrcft_eye_sync: bool,
     pub osc_enabled: bool,
     pub osc_target: String,
 }
@@ -186,6 +188,8 @@ impl Settings {
             right_ctrl_pose_adjustment: c.right_ctrl_pose_adjustment,
             hand_gestures: c.hand_gestures,
             vrcft_output_mode: c.vrcft_output_mode,
+            vrcft_eye_range_deg: c.vrcft_eye_range_deg,
+            vrcft_eye_sync: c.vrcft_eye_sync,
             osc_enabled: c.osc_enabled,
             osc_target: c.osc_target.to_string(),
         }
@@ -271,6 +275,8 @@ impl Settings {
         c.right_ctrl_pose_adjustment = self.right_ctrl_pose_adjustment;
         c.hand_gestures = self.hand_gestures;
         c.vrcft_output_mode = self.vrcft_output_mode;
+        c.vrcft_eye_range_deg = self.vrcft_eye_range_deg.clamp(0.0, 90.0);
+        c.vrcft_eye_sync = self.vrcft_eye_sync;
         c.osc_enabled = self.osc_enabled;
         c.osc_target = self
             .osc_target

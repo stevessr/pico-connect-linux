@@ -9,7 +9,7 @@
 use std::net::SocketAddr;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -496,6 +496,7 @@ pub struct ControllerSnapshot {
     pub joystick_y: f32,
     pub trigger: f32,
     pub grip: f32,
+    /// 0..=100, or -1 when no valid reading has arrived (or the controller is off).
     pub battery_percent: i32,
     /// None until a controller-state or battery-volume event is received.
     pub battery_active: Option<bool>,
@@ -503,15 +504,32 @@ pub struct ControllerSnapshot {
 
 impl Default for ControllerSnapshot {
     fn default() -> Self {
-        Self { active: false, state_bitmask: 0, joystick_x: 0.0, joystick_y: 0.0,
-            trigger: 0.0, grip: 0.0, battery_percent: -1, battery_active: None }
+        Self {
+            active: false,
+            state_bitmask: 0,
+            joystick_x: 0.0,
+            joystick_y: 0.0,
+            trigger: 0.0,
+            grip: 0.0,
+            battery_percent: -1,
+            battery_active: None,
+        }
+    }
+}
+
+/// A battery reading from the headset: valid only for an active device and 0..=100.
+fn battery_reading(active: bool, percent: i32) -> i32 {
+    if active && (0..=100).contains(&percent) {
+        percent
+    } else {
+        -1
     }
 }
 
 impl ControllerSnapshot {
     fn update_battery(&mut self, active: bool, percent: i32) {
         self.battery_active = Some(active);
-        self.battery_percent = if active && (0..=100).contains(&percent) { percent } else { -1 };
+        self.battery_percent = battery_reading(active, percent);
     }
 
     pub fn clear_inputs(&mut self) {
@@ -899,6 +917,8 @@ pub struct VrTrackingState {
     pub enc_force_idr_seq: u32,
     /// 0 = ET-AADT + Fixed Curve 1 (20.6.7+), 1 = Fixed-AADT Curve 1/2 (10.6.6 / PICO 4 Ultra), 2 = plain copy.
     pub enc_aadt_mode: u32,
+    /// Bumped to make `driver_pico_linux.so` restart the DP output (fresh DP link start).
+    pub dp_relink_seq: u32,
     pub hmd_battery_percent: i32,
     pub clock_offset_us: i64,
     pub face: FaceTrackingSnapshot,
@@ -955,6 +975,7 @@ impl Default for VrTrackingState {
             enc_bitrate_kbps: 75_000,
             enc_force_idr_seq: 0,
             enc_aadt_mode: 0,
+            dp_relink_seq: 0,
             hmd_battery_percent: -1,
             clock_offset_us: 0,
             face: FaceTrackingSnapshot::default(),
@@ -984,6 +1005,7 @@ pub struct VrTrackingHub {
     osc_enabled: AtomicBool,
     osc_target: RwLock<SocketAddr>,
     vrcft_mode: RwLock<VrcftOutputMode>,
+    vrcft_eye: RwLock<crate::vr::vrcft::EyeOptions>,
     pub steamvr_frames_captured: AtomicU64,
     /// Controller pose diagnostics (left, right).
     pose_stats: std::sync::Mutex<[crate::vr::pose_stats::ControllerPoseStats; 2]>,
@@ -995,6 +1017,35 @@ pub struct VrTrackingHub {
         crate::headset::HeadsetModel,
         crate::vr::controller_offset::ControllerModel,
     )>,
+    /// The peer session whose headset this hub currently describes (0 = none). A session that is
+    /// shutting down after a newer one took over must not reset the newer session's state.
+    owner_session: AtomicU64,
+    /// DP output state last reported by the driver (`DP_STATUS_*`, `DP_STATUS_UNKNOWN` = none)
+    /// and its full-modeset count.
+    dp_driver_status: AtomicU32,
+    dp_driver_modesets: AtomicU32,
+    /// "Reconnect DP" pressed in the GUI; the DP-VR session picks it up.
+    dp_reconnect_req: AtomicBool,
+    /// "Refresh VRCFT" pressed in the GUI; wakes the OSCQuery discovery.
+    osc_refresh: Arc<Notify>,
+}
+
+/// DP output states reported by `driver_pico_linux.so` (`DpDirectOutput::kStatus*`).
+pub const DP_STATUS_IDLE: u32 = 0;
+pub const DP_STATUS_NO_LEASE: u32 = 1;
+pub const DP_STATUS_NO_VR_MODE: u32 = 2;
+pub const DP_STATUS_SCANOUT: u32 = 3;
+const DP_STATUS_UNKNOWN: u32 = u32::MAX;
+
+fn dp_status_name(status: u32) -> &'static str {
+    match status {
+        DP_STATUS_IDLE => "idle",
+        DP_STATUS_NO_LEASE => "waiting for lease",
+        DP_STATUS_NO_VR_MODE => "leased, no DP-VR mode (HMD desktop EDID)",
+        DP_STATUS_SCANOUT => "scanning out",
+        DP_STATUS_UNKNOWN => "driver disconnected",
+        _ => "unknown",
+    }
 }
 
 impl Drop for VrTrackingHub {
@@ -1043,6 +1094,7 @@ impl VrTrackingHub {
             osc_enabled: AtomicBool::new(true),
             osc_target: RwLock::new(default_osc),
             vrcft_mode: RwLock::new(VrcftOutputMode::VrcftStandalone),
+            vrcft_eye: RwLock::new(Default::default()),
             steamvr_frames_captured: AtomicU64::new(0),
             pose_stats: Default::default(),
             pose_arrivals: std::sync::Mutex::new(std::collections::VecDeque::with_capacity(256)),
@@ -1050,15 +1102,21 @@ impl VrTrackingHub {
                 crate::headset::HeadsetModel::Unknown,
                 crate::vr::controller_offset::ControllerModel::Pico4S,
             )),
+            owner_session: AtomicU64::new(0),
+            dp_driver_status: AtomicU32::new(DP_STATUS_UNKNOWN),
+            dp_driver_modesets: AtomicU32::new(0),
+            dp_reconnect_req: AtomicBool::new(false),
+            osc_refresh: Arc::new(Notify::new()),
         });
 
         // Background VRCFT / OSC forwarder + bidirectional OSCQuery mDNS discovery
         let hub_weak = Arc::downgrade(&hub);
+        let osc_refresh = Arc::clone(&hub.osc_refresh);
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let mut fwd_stop = osc_stop_rx.clone();
             rt.spawn(async move {
                 let discovery = Arc::new(RwLock::new(OscQueryDiscoveryState::default()));
-                spawn_vrcft_oscquery_service(osc_stop_rx, Arc::clone(&discovery));
+                spawn_vrcft_oscquery_service(osc_stop_rx, Arc::clone(&discovery), osc_refresh);
                 let mut fwd = OscFaceForwarder::new(default_osc, true, discovery);
                 loop {
                     tokio::select! {
@@ -1077,6 +1135,7 @@ impl VrTrackingHub {
                             fwd.set_enabled(h.osc_enabled.load(Ordering::Relaxed));
                             fwd.set_target(*h.osc_target.read().unwrap());
                             fwd.set_mode(*h.vrcft_mode.read().unwrap());
+                            fwd.set_eye_options(*h.vrcft_eye.read().unwrap());
                             let (face, eye) = {
                                 let st = h.state.read().unwrap();
                                 (st.face.clone(), st.eye.clone())
@@ -1148,9 +1207,56 @@ impl VrTrackingHub {
         self.bridge_notify.notify_one();
     }
 
+    /// Make the driver restart the DP output: CRTC off, lease released and taken again, full
+    /// modeset (the DP link retrains and the HMD's DP-in sees a fresh video start).
+    pub fn request_dp_relink(&self) {
+        let mut st = self.state.write().unwrap();
+        st.dp_relink_seq = st.dp_relink_seq.wrapping_add(1);
+        drop(st);
+        self.bridge_notify.notify_one();
+    }
+
+    /// Record the driver's DP status report; `None` when the driver disconnected.
+    pub fn set_dp_driver_status(&self, report: Option<(u32, u32)>) {
+        let (status, modesets) = report.unwrap_or((DP_STATUS_UNKNOWN, 0));
+        let prev = self.dp_driver_status.swap(status, Ordering::AcqRel);
+        self.dp_driver_modesets.store(modesets, Ordering::Release);
+        if prev != status {
+            info!(
+                status = dp_status_name(status),
+                modesets, "SteamVR driver DP output status"
+            );
+        }
+    }
+
+    /// (status, modeset count) last reported by the driver.
+    pub fn dp_driver_status(&self) -> Option<(u32, u32)> {
+        let status = self.dp_driver_status.load(Ordering::Acquire);
+        (status != DP_STATUS_UNKNOWN)
+            .then(|| (status, self.dp_driver_modesets.load(Ordering::Acquire)))
+    }
+
+    /// Re-discover VRChat's OSCQuery server and re-sync the avatar parameters (GUI button).
+    pub fn request_osc_refresh(&self) {
+        self.osc_refresh.notify_one();
+    }
+
+    /// Ask the DP-VR session to reconnect the DP output (GUI button).
+    pub fn request_dp_reconnect(&self) {
+        self.dp_reconnect_req.store(true, Ordering::Release);
+    }
+
+    pub fn take_dp_reconnect_request(&self) -> bool {
+        self.dp_reconnect_req.swap(false, Ordering::AcqRel)
+    }
+
     pub fn set_osc_config(&self, enabled: bool, target: SocketAddr) {
         self.osc_enabled.store(enabled, Ordering::Relaxed);
         *self.osc_target.write().unwrap() = target;
+    }
+
+    pub fn set_vrcft_eye_options(&self, options: crate::vr::vrcft::EyeOptions) {
+        *self.vrcft_eye.write().unwrap() = options;
     }
 
     pub fn set_vrcft_mode(&self, mode: VrcftOutputMode) {
@@ -1632,7 +1738,7 @@ impl VrTrackingHub {
             for b in &ev.device_battery_volume {
                 match DeviceType::try_from(b.device_type).ok() {
                     Some(DeviceType::KDeviceTypeHead) => {
-                        st.hmd_battery_percent = if b.active && (0..=100).contains(&b.battery_percent) { b.battery_percent } else { -1 };
+                        st.hmd_battery_percent = battery_reading(true, b.battery_percent);
                     }
                     Some(DeviceType::KDeviceTypeHandController) => {
                         // APK SendBatteryInfo sets hand_side independently of list order.
@@ -1654,6 +1760,33 @@ impl VrTrackingHub {
         }
         self.bridge_notify.notify_one();
         self.broadcast_ipc();
+    }
+
+    /// Battery readings outlive a VR stop (the desktop channel keeps reporting them);
+    /// only a disconnect from the headset clears them.
+    /// Mark `session_id` as the session whose headset this hub describes.
+    pub fn claim(&self, session_id: u64) {
+        self.owner_session.store(session_id, Ordering::Release);
+    }
+
+    /// True if `session_id` may reset per-headset state: it owns the hub, or nobody does.
+    pub fn held_by(&self, session_id: u64) -> bool {
+        let cur = self.owner_session.load(Ordering::Acquire);
+        cur == session_id || cur == 0
+    }
+
+    /// Give up ownership. Returns false (and changes nothing) if another session took over, in
+    /// which case the caller must leave the per-headset state alone.
+    pub fn release(&self, session_id: u64) -> bool {
+        match self.owner_session.compare_exchange(
+            session_id,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(cur) => cur == 0,
+        }
     }
 
     /// A VR stop must not erase the battery data still arriving on the desktop switch.
@@ -2178,6 +2311,7 @@ pub fn spawn_vr_stereo_streamer(
             let mut awaiting_idr_l = true;
             let mut awaiting_idr_r = true;
             let mut last_drop_kf_req = Instant::now() - Duration::from_secs(10);
+            let mut logged_unbound = false;
             let mut stat_frames_l: u64 = 0;
             let mut stat_bytes_l: u64 = 0;
             let mut last_stat_at = Instant::now();
@@ -2247,6 +2381,11 @@ pub fn spawn_vr_stereo_streamer(
                                 rch.load(Ordering::Relaxed)
                             };
                             if tx_ch == 0 {
+                                // the HMD has not bound this eye's stream yet
+                                if !logged_unbound {
+                                    logged_unbound = true;
+                                    info!(eye = hdr.eye, "dropping VR frames until the HMD binds the eye streams (SetStreamingSessionParamResponse)");
+                                }
                                 continue;
                             }
                             let (last_ch, awaiting_idr) = if is_left {
@@ -2673,8 +2812,11 @@ fn spawn_eye_encode_and_send(
 
         let mut fallback_frame_index: u32 = 1;
         let mut logged_first_sent = false;
-        let mut last_sent_ch: u8 = 0;
-        let mut awaiting_initial_idr = true;
+        let mut logged_unbound = false;
+        // As on the direct NVENC path: after the channel changes (bind), send nothing until a
+        // keyframe, since the headset's decoder starts fresh on the new channel.
+        let mut last_ch = 0u8;
+        let mut awaiting_idr = true;
         loop {
             tokio::select! {
                 res = stop_rx.changed() => {
@@ -2688,6 +2830,25 @@ fn spawn_eye_encode_and_send(
                         debug!(eye = eye_name, channel = video_channel.load(Ordering::Relaxed), "VR eye encoder channel closed");
                         break;
                     };
+                    let tx_ch = video_channel.load(Ordering::Relaxed);
+                    if tx_ch == 0 {
+                        // the HMD has not bound this eye's stream yet
+                        if !logged_unbound {
+                            logged_unbound = true;
+                            info!(eye = eye_name, "dropping VR frames until the HMD binds this eye's stream");
+                        }
+                        continue;
+                    }
+                    if tx_ch != last_ch {
+                        last_ch = tx_ch;
+                        awaiting_idr = true;
+                    }
+                    if awaiting_idr {
+                        if !is_keyframe_au(cfg.codec, &au) {
+                            continue;
+                        }
+                        awaiting_idr = false;
+                    }
                     let t_ms = now_ms();
                     let t_ns = now_ns();
                     let meta = maybe_meta.unwrap_or_else(|| {
@@ -2772,20 +2933,6 @@ fn spawn_eye_encode_and_send(
                             hdr.serialize_versioned(&au, package_type.legacy_dynamic)
                         }
                     };
-                    let tx_ch = video_channel.load(Ordering::Relaxed);
-                    if tx_ch == 0 {
-                        continue;
-                    }
-                    if tx_ch != last_sent_ch {
-                        last_sent_ch = tx_ch;
-                        awaiting_initial_idr = true;
-                    }
-                    if awaiting_initial_idr {
-                        if !is_kf {
-                            continue;
-                        }
-                        awaiting_initial_idr = false;
-                    }
                     if !logged_first_sent {
                         logged_first_sent = true;
                         info!(
@@ -3178,4 +3325,73 @@ fn vr_render_time_measures_pose_arrival_to_encode_start() {
     // Missing or invalid timestamps stay at the 10.6.6 >= 1 floor.
     assert_eq!(hub.measure_render_time_ms(0, 1_700_000_000_030), 1);
     assert_eq!(hub.measure_render_time_ms(50_000_000_000, 1_700_000_000_030), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn battery_volumes_route_by_device_and_side() {
+    use crate::proto::ps_rpc::DeviceBatteryVolume;
+    let hub = VrTrackingHub::new();
+    let entry =
+        |device_type: DeviceType, hand_side: Option<SideType>, active: bool, battery_percent| {
+            DeviceBatteryVolume {
+                device_type: device_type as i32,
+                hand_side: hand_side.map(|v| v as i32),
+                active,
+                battery_percent,
+            }
+        };
+    assert_eq!(hub.snapshot().hmd_battery_percent, -1);
+    assert_eq!(hub.snapshot().left_controller.battery_percent, -1);
+    hub.on_battery_volumes(&DeviceBatteryVolumesEvent {
+        device_battery_volume: vec![
+            entry(
+                DeviceType::KDeviceTypeHandController,
+                Some(SideType::KSideRight),
+                true,
+                43,
+            ),
+            entry(DeviceType::KDeviceTypeHead, None, true, 87),
+            entry(
+                DeviceType::KDeviceTypeHandController,
+                Some(SideType::KSideLeft),
+                true,
+                0,
+            ),
+            entry(DeviceType::KDeviceTypeHandController, None, true, 99),
+        ],
+    });
+    let snap = hub.snapshot();
+    assert_eq!(snap.hmd_battery_percent, 87);
+    assert_eq!(snap.left_controller.battery_percent, 0);
+    assert_eq!(snap.right_controller.battery_percent, 43);
+    // A VR stop clears inputs but keeps the readings.
+    hub.reset_tracking_inputs();
+    assert_eq!(hub.snapshot().right_controller.battery_percent, 43);
+    hub.on_battery_volumes(&DeviceBatteryVolumesEvent {
+        device_battery_volume: vec![entry(
+            DeviceType::KDeviceTypeHandController,
+            Some(SideType::KSideRight),
+            false,
+            100,
+        )],
+    });
+    assert_eq!(hub.snapshot().right_controller.battery_percent, -1);
+    assert_eq!(hub.snapshot().left_controller.battery_percent, 0);
+    hub.reset_device_batteries();
+    assert_eq!(hub.snapshot().hmd_battery_percent, -1);
+    assert_eq!(hub.snapshot().left_controller.battery_percent, -1);
+}
+
+#[test]
+fn hub_ownership_survives_a_stale_session_teardown() {
+    let hub = VrTrackingHub::new();
+    assert!(hub.held_by(1) && hub.release(1)); // unowned: anyone may reset
+    hub.claim(1);
+    hub.claim(2); // a reconnect took over before session 1 finished closing
+    assert!(!hub.held_by(1));
+    assert!(!hub.release(1));
+    assert!(hub.held_by(2));
+    assert!(hub.release(2));
+    assert!(hub.held_by(1));
 }

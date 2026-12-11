@@ -124,6 +124,8 @@ mv "${OUT_DIR}/stream_aadt_nv12_halfwarpwide_generated.h.tmp" "${OUT_DIR}/stream
 OPENVR_INC="${OPENVR_INCLUDE:-}"
 VULKAN_INC="${VULKAN_INCLUDE:-}"
 
+# Explicit OPENVR_INCLUDE / VULKAN_INCLUDE win; otherwise look in a local SDK checkout, the usual
+# distro include directories, pkg-config, and finally the Nix store.
 if [ -z "${OPENVR_INC}" ]; then
   # Common distro, local SDK, and Nix layouts. Explicit overrides still win.
   for inc in "${HOME:-/nonexistent}/openvr-sdk/headers" /usr/include/openvr /usr/include /usr/local/include/openvr /usr/local/include; do
@@ -178,6 +180,9 @@ echo "Running driver tests..."
 g++ -O2 -std=c++20 -Wall -Wextra -Werror \
   "${SCRIPT_DIR}/tests/hand_gestures_test.cpp" -o "${OUT_DIR}/hand_gestures_test"
 "${OUT_DIR}/hand_gestures_test"
+g++ -O2 -std=c++20 -Wall -Wextra -Werror \
+  "${SCRIPT_DIR}/tests/swap_index_test.cpp" -o "${OUT_DIR}/swap_index_test"
+"${OUT_DIR}/swap_index_test"
 
 g++ -O2 -std=c++20 -Wall -Wextra -Werror \
   "${SCRIPT_DIR}/tests/swap_index_test.cpp" -o "${OUT_DIR}/swap_index_test"

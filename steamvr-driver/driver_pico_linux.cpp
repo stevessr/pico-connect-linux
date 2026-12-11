@@ -74,7 +74,7 @@
 namespace {
 
 constexpr uint32_t kBridgeMagic = 0x5049434Fu; // "PICO"
-constexpr uint32_t kBridgeVersion = 10u;
+constexpr uint32_t kBridgeVersion = 11u;
 constexpr uint32_t kShmMagic = 0x50564B46u;    // "PVKF"
 constexpr uint32_t kEncodedMagic = 0x50454E43u; // "PENC"
 constexpr size_t kShmHeaderSize = 128;
@@ -179,7 +179,7 @@ struct BridgeTrackingPacket {
     float hmd_battery;
     float left_battery;
     float right_battery;
-    uint32_t battery_pad;
+    uint32_t dp_relink_seq;  // bridge v11: reuse the former battery padding
     float left_lin_acc[3];
     float right_lin_acc[3];
     uint32_t gaze_valid;
@@ -217,6 +217,16 @@ struct BridgeHapticPacket {
     float duration;
     float frequency;
 };
+
+// Driver -> GUI, same size as BridgeHapticPacket (the GUI reads fixed 20-byte records).
+constexpr uint32_t kDpStatusMagic = 0x50445354u; // "PDST"
+struct BridgeDpStatusPacket {
+    uint32_t magic;
+    uint32_t status;    // pico_dp::DpDirectOutput::kStatus*
+    uint32_t modesets;  // full modesets so far
+    uint32_t reserved[2];
+};
+static_assert(sizeof(BridgeDpStatusPacket) == sizeof(BridgeHapticPacket), "bridge records are 20 bytes");
 
 struct ShmFrameHeader {
     uint32_t magic;
@@ -259,8 +269,9 @@ struct StreamAadtPush {
     int32_t large_size;  // 1 if render_w >= 3000 else 0
     int32_t decode_srgb; // 1 if source is UNORM holding sRGB values
     int32_t aadt_mode;   // 0 = ET+Fixed, 1 = Fixed only (10.6.6 Curve 1/2), 2 = plain copy
+    int32_t overlay;  // weight minified taps by alpha only for blended layers
 };
-static_assert(sizeof(StreamAadtPush) == 36, "StreamAadtPush must be 36 bytes");
+static_assert(sizeof(StreamAadtPush) == 40, "StreamAadtPush must be 40 bytes");
 constexpr uint32_t kFusedNv12Layers = 4;
 struct StreamNv12Push {
     float bounds[kFusedNv12Layers][4];
@@ -938,6 +949,15 @@ public:
         bool valid = false;
     };
 
+    // `seq` comes with every bridge packet; a change asks for a DP output restart.
+    void SetDpRelinkSeq(uint32_t seq) {
+        const uint32_t prev = dp_relink_seq_.exchange(seq, std::memory_order_acq_rel);
+        if (dp_relink_seq_seen_ && prev != seq) dp_relink_pending_.store(true, std::memory_order_release);
+        dp_relink_seq_seen_ = true;
+    }
+    uint32_t DpStatus() const { return dp_out_.Status(); }
+    uint32_t DpModesets() const { return dp_out_.Modesets(); }
+
     void SetStreamState(uint32_t enc_codec, uint32_t enc_bitrate_kbps, uint32_t fps,
                         uint32_t force_idr_seq, const float hmd_rot[4],
                         const float hmd_pos[3], const float hmd_ang_vel[3],
@@ -1092,13 +1112,22 @@ public:
         swap_sets_.push_back(set);
     }
 
+    bool WaitSwapTextureReadsLocked() {
+        if (!RetireCaptureFenceLocked(UINT64_MAX)) return false;
+        if (dp_out_.WaitAsyncRendersIdle(std::chrono::steady_clock::now() + std::chrono::milliseconds(500))) {
+            return true;
+        }
+        // The KMS path owns its own fences. Never free textures referenced by them.
+        return device_ && pfn_dev_wait_idle_ && pfn_dev_wait_idle_(device_) == VK_SUCCESS;
+    }
+
     void DestroySwapTextureSet(vr::SharedTextureHandle_t h) {
         if (h == 0) return;
         DrainPendingJob();
         std::lock_guard<std::mutex> elk(enc_mu_);
         std::lock_guard<std::mutex> plk(present_mu_);
         ++swap_generation_;
-        if(!RetireCaptureFenceLocked(UINT64_MAX))return;
+        if (!WaitSwapTextureReadsLocked()) return;
         auto it = std::find_if(swap_sets_.begin(), swap_sets_.end(), [h](const SwapSet& s) {
             return s.handles[0] == h || s.handles[1] == h || s.handles[2] == h;
         });
@@ -1114,7 +1143,7 @@ public:
         std::lock_guard<std::mutex> elk(enc_mu_);
         std::lock_guard<std::mutex> plk(present_mu_);
         ++swap_generation_;
-        if(!RetireCaptureFenceLocked(UINT64_MAX))return;
+        if (!WaitSwapTextureReadsLocked()) return;
         for (auto it = swap_sets_.begin(); it != swap_sets_.end();) {
             if (it->pid == pid) {
                 for (auto sh : it->handles) {
@@ -1378,9 +1407,22 @@ public:
 
                 // Read SteamVR's per-texture Vulkan timeline semaphore target values NOW (at Present)
                 // while the write submitted for this frame is the latest value in shm!
-                for (uint32_t li = 0; li < dp_valid_layers; ++li) {
-                    CollectWriterTimelinePair(dp_layers[li], job.writer_timelines);
+                CollectWriterTimelinePair(dp_layers[0], job.writer_timelines);
+                // Overlays do not have the scene's dma-buf/guard fallback; sample only
+                // overlays with both timeline targets. Keep the scene even if none qualify.
+                uint32_t kept_layers = 1;
+                if (has_timeline_sem_ && job.writer_timelines.Complete()) {
+                    for (uint32_t li = 1; li < job.layer_count; ++li) {
+                        WriterTimelineBatch layer_waits{};
+                        CollectWriterTimelinePair(dp_layers[li], layer_waits);
+                        if (!layer_waits.Complete()) continue;
+                        for (uint32_t k = 0; k < layer_waits.count; ++k) {
+                            job.overlay_timelines.Add(layer_waits.handles[k], layer_waits.values[k]);
+                        }
+                        job.layers[kept_layers++] = job.layers[li];
+                    }
                 }
+                job.layer_count = kept_layers;
 
                 // Keep each confirmed fence even when the other texture uses
                 // the compatibility guard. An export error must not disarm waits.
@@ -1452,6 +1494,9 @@ public:
             // DP async handoff requires a completed modeset and a usable writer
             // target for every sampled texture. Otherwise confirm what we can on the CPU.
             const auto t_dp0 = std::chrono::steady_clock::now();
+            if (dp_relink_pending_.exchange(false, std::memory_order_acq_rel)) {
+                dp_out_.Relink();
+            }
             if (dp_out_.EnsureActive()) {
                 const auto dp_writer_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
                 const auto dp_waits = ImportWriterTimelineTargetsLocked(dp_timelines);
@@ -1890,6 +1935,7 @@ private:
         pico_dp::DpEyeMetadata meta_r{};
         uint64_t generation = 0;
         WriterTimelineBatch writer_timelines{};
+        WriterTimelineBatch overlay_timelines{};
         int wait_fds[2] = {-1, -1};
         std::chrono::steady_clock::time_point enqueue_tp{};
     };
@@ -2436,6 +2482,7 @@ private:
             // SubmitLayer(), GetNextSwapTextureSetIndex(), and Present() NEVER block!
             std::lock_guard<std::mutex> elk(enc_mu_);
             if (dp_out_.IsActive()) {
+                dp_out_.MarkIdle();
                 dp_out_.Shutdown();
             }
             // Deferred capture never waits for a busy fence on the frame path.
@@ -2496,6 +2543,16 @@ private:
                 // Waiting on all *known* targets does not cover textures whose
                 // writer timeline or value could not be resolved at Present.
                 needs_writer_guard = job.writer_timelines.missing != 0;
+                if (job.layer_count > 1) {
+                    // Slow overlays may consume only a small part of the scene's remaining budget.
+                    const auto now = std::chrono::steady_clock::now();
+                    const auto margin = std::chrono::milliseconds(1);
+                    if (age_deadline - now <= margin ||
+                        WaitWriterTimelinesLocked(job.overlay_timelines,
+                            std::min(age_deadline - margin, now + margin)) != TimelineWaitResult::Reached) {
+                        job.layer_count = 1;
+                    }
+                }
             } else {
                 // When SteamVR does not expose timelines, use the primary dma-buf
                 // fences if present. A timed-out fence is not equivalent to no fence.
@@ -3157,6 +3214,7 @@ private:
                 pc_l.large_size = aadt_large ? 1 : 0;
                 pc_l.decode_srgb = needs_srgb_decode(resolved_layers[li].tl.format);
                 pc_l.aadt_mode = static_cast<int32_t>(aadt_mode);
+                pc_l.overlay = li != 0u;
                 pfn_cmd_push_const_(cmd_buf_, aadt_pipe_layout_, VK_SHADER_STAGE_FRAGMENT_BIT,
                                     0, sizeof(pc_l), &pc_l);
                 pfn_cmd_draw_(cmd_buf_, 3, 1, 0, 0);
@@ -3180,6 +3238,7 @@ private:
                 pc_r.large_size = aadt_large ? 1 : 0;
                 pc_r.decode_srgb = needs_srgb_decode(resolved_layers[li].tr.format);
                 pc_r.aadt_mode = static_cast<int32_t>(aadt_mode);
+                pc_r.overlay = li != 0u;
                 pfn_cmd_push_const_(cmd_buf_, aadt_pipe_layout_, VK_SHADER_STAGE_FRAGMENT_BIT,
                                     0, sizeof(pc_r), &pc_r);
                 pfn_cmd_draw_(cmd_buf_, 3, 1, 0, 0);
@@ -5401,6 +5460,9 @@ private:
     uint32_t enc_bitrate_kbps_ = 75000;
     uint32_t enc_fps_ = 90;
     uint32_t enc_force_idr_seq_ = 0;
+    std::atomic<uint32_t> dp_relink_seq_{0};
+    bool dp_relink_seq_seen_ = false;  // bridge thread only
+    std::atomic<bool> dp_relink_pending_{false};
     uint32_t enc_aadt_mode_ = 0;  // guarded by dp_meta_mu_
     float cur_pose_rot_[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     float cur_pose_pos_[3] = {0.0f, 1.6f, 0.0f};
@@ -5525,6 +5587,9 @@ public:
         pico_dp::DpEyeMetadata init_meta{};
         direct_vk_.SetDpState(dp_mode, dp_rotation, init_meta, init_meta);
     }
+
+    uint32_t DpStatus() const { return direct_vk_.DpStatus(); }
+    uint32_t DpModesets() const { return direct_vk_.DpModesets(); }
 
     vr::EVRInitError Activate(uint32_t unObjectId) override {
         object_id_ = unObjectId;
@@ -5825,6 +5890,7 @@ public:
             mr.gaze[0] = pkt.right_gaze[0];
             mr.gaze[1] = pkt.right_gaze[1];
             direct_vk_.SetDpState(pkt.dp_mode, pkt.dp_rotation, ml, mr);
+            direct_vk_.SetDpRelinkSeq(pkt.dp_relink_seq);
             direct_vk_.SetStreamState(
                 pkt.enc_codec,
                 pkt.enc_bitrate_kbps,
@@ -7327,6 +7393,7 @@ public:
     const char* const* GetInterfaceVersions() override { return vr::k_InterfaceVersions; }
 
     void RunFrame() override {
+        SendDpStatus();
         if (want_left_hand_add_.exchange(false, std::memory_order_acq_rel) &&
             !left_hand_added_.load(std::memory_order_acquire) && left_hand_) {
             vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_HAND_L_LINUX", vr::TrackedDeviceClass_Controller, left_hand_);
@@ -7375,6 +7442,30 @@ public:
     void LeaveStandby() override {}
 
 private:
+    // Report DP output changes to the GUI (it paces the HMD's DP-VR switch and recovers stuck
+    // starts from them); re-sent once a second so a reconnected GUI catches up.
+    uint32_t dp_status_sent_ = UINT32_MAX;
+    uint32_t dp_modesets_sent_ = UINT32_MAX;
+    std::chrono::steady_clock::time_point dp_status_sent_at_{};
+
+    void SendDpStatus() {
+        if (!hmd_) return;
+        const uint32_t status = hmd_->DpStatus();
+        const uint32_t modesets = hmd_->DpModesets();
+        const auto now = std::chrono::steady_clock::now();
+        if (status == dp_status_sent_ && modesets == dp_modesets_sent_ && now - dp_status_sent_at_ < std::chrono::seconds(1)) {
+            return;
+        }
+        BridgeDpStatusPacket pkt{kDpStatusMagic, status, modesets, {0, 0}};
+        std::lock_guard<std::mutex> lk(sock_mu_);
+        if (sock_fd_ < 0) return;
+        if (::send(sock_fd_, &pkt, sizeof(pkt), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(pkt))) {
+            dp_status_sent_ = status;
+            dp_modesets_sent_ = modesets;
+            dp_status_sent_at_ = now;
+        }
+    }
+
     void BridgeLoop() {
         const std::string path = GetBridgeSocketPath();
         while (running_.load()) {

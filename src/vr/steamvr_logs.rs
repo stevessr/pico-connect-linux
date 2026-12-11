@@ -24,7 +24,9 @@ pub struct SteamVrLogSource {
 
 pub fn enable_gui_capture(){GUI_CAPTURE.store(true,Ordering::Release);}
 fn clean(bytes:&[u8])->String{
-    String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_LINE_BYTES)])
+    let mut end = bytes.len().min(MAX_LINE_BYTES);
+    while end > 0 && end < bytes.len() && (bytes[end] & 0xc0) == 0x80 { end -= 1; }
+    String::from_utf8_lossy(&bytes[..end])
         .trim_end_matches(['\r','\n'])
         .chars().filter(|c|!c.is_control()||*c=='\t').collect()
 }

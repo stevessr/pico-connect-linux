@@ -275,6 +275,12 @@ impl Gui {
         }
     }
 
+    pub fn apply_vrcft_eye(&mut self) {
+        self.core
+            .hub
+            .set_vrcft_eye_options(self.cfg.vrcft_eye_options());
+    }
+
     pub fn apply_vrcft_mode(&mut self) {
         self.core.hub.set_vrcft_mode(self.cfg.vrcft_output_mode);
         let m = self
@@ -373,6 +379,46 @@ impl Gui {
         if dy.abs() > 0.5 {
             self.pad_event(101, false, Some((0.0, dy / 15.0)));
         }
+    }
+
+    /// Restart the DP-VR output (or re-announce the DP mode when the HMD never switched its
+    /// DP input); the running DP-VR session carries it out.
+    pub fn reconnect_dp(&mut self) {
+        self.core.hub.request_dp_reconnect();
+        let msg = self
+            .t(
+                "正在重连 DP（DP-VR 运行中才生效）",
+                "Reconnecting DP (applies while DP-VR runs)",
+            )
+            .to_owned();
+        self.toast(msg, true);
+    }
+
+    /// Remove the persistent "PICO Headset" speaker and microphone devices (they are otherwise
+    /// kept so apps never lose them); the next stream creates them again.
+    pub fn remove_headset_audio_devices(&self) {
+        let tx = self.core.tx.clone();
+        let zh = self.lang == crate::state::Lang::Zh;
+        self.core.rt.spawn(async move {
+            let n = pico_connect_linux::media::audio::remove_headset_devices().await;
+            let msg = if zh {
+                format!("已移除 {n} 个头显音频设备")
+            } else {
+                format!("Removed {n} headset audio device(s)")
+            };
+            let _ = tx.send(Event::Toast(msg, true));
+        });
+    }
+
+    pub fn refresh_vrcft(&mut self) {
+        self.core.hub.request_osc_refresh();
+        let msg = self
+            .t(
+                "正在重新查找 VRChat OSCQuery（结果见日志）",
+                "Looking for VRChat OSCQuery again (see the log)",
+            )
+            .to_owned();
+        self.toast(msg, true);
     }
 
     // ---- Displays ----------------------------------------------------------------------
@@ -554,14 +600,20 @@ impl Gui {
     // ---- SteamVR -----------------------------------------------------------------------
 
     pub fn poll_steamvr(&mut self) {
-        if self.steamvr_inflight || self.demo {
+        if self.demo {
+            return;
+        }
+        if self.steamvr_inflight {
+            self.steamvr_repoll = true;
             return;
         }
         self.steamvr_inflight = true;
         self.last_steamvr_poll = self.now;
         let tx = self.core.tx.clone();
         self.core.rt.spawn_blocking(move || {
-            let _=tx.send(Event::SteamVrLogs(pico_connect_linux::vr::steamvr_logs::read_steamvr_logs()));
+            let _ = tx.send(Event::SteamVrLogs(
+                pico_connect_linux::vr::steamvr_logs::read_steamvr_logs(),
+            ));
             let _ = tx.send(Event::SteamVr(inspect_steamvr_status()));
         });
     }
@@ -636,8 +688,11 @@ impl Gui {
                 Event::SteamVr(st) => {
                     self.steamvr = st;
                     self.steamvr_inflight = false;
+                    if std::mem::take(&mut self.steamvr_repoll) {
+                        self.poll_steamvr();
+                    }
                 }
-                Event::SteamVrLogs(logs) => { self.steamvr_logs=logs; }
+                Event::SteamVrLogs(logs) => self.steamvr_logs = logs,
                 Event::Displays(d) => {
                     let mut rev = self.displays_rev;
                     if let Ok(mut g) = self.core.status.write() {
