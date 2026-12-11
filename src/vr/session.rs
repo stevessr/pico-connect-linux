@@ -2073,11 +2073,121 @@ async fn read_encoded_packet<R: AsyncRead + Unpin>(
     Ok(packet.freeze())
 }
 
-/// Spawn synchronized dual-eye VR streaming (`left_eye` + `right_eye`):
-/// - Primary path: zero-copy Vulkan->CUDA->NVENC inside `driver_pico_linux.so` streaming compressed
-///   bitstreams + exact render-time pose directly over `vr-encoded.sock` (ZERO FFmpeg, ZERO CPU copy!).
-/// - Automatic fallback: if no direct NVENC frames arrive within 2s (e.g. AMD/Intel GPU or `TestScene`),
-///   transparently starts the legacy `vr-frames.shm` + VAAPI/SW fallback pipeline.
+// Drain a rejected access unit without allocating its full advertised size.
+async fn discard_encoded_payload<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    mut remaining: usize,
+) -> std::io::Result<()> {
+    let mut scratch = [0u8; 4096];
+    while remaining > 0 {
+        let chunk = remaining.min(scratch.len());
+        let n = reader.read(&mut scratch[..chunk]).await?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        remaining -= n;
+    }
+    Ok(())
+}
+
+fn native_stereo_headers_match(
+    left: &EncodedEyePacketHeader,
+    right: &EncodedEyePacketHeader,
+) -> bool {
+    left.eye == 0
+        && right.eye == 1
+        && left.frame_index == right.frame_index
+        && left.codec == right.codec
+        && (left.width, left.height) == (right.width, right.height)
+        && left.pose_ts_ns == right.pose_ts_ns
+        && left.capture_ts_ns == right.capture_ts_ns
+        && left.orientation == right.orientation
+        && left.position == right.position
+}
+
+fn native_capture_is_fresh(capture_ns: i64, now: i64) -> bool {
+    capture_ns > 0 && (0..=100_000_000).contains(&now.saturating_sub(capture_ns))
+}
+
+fn encoded_media_prefix(package_type: VideoPacketFormat, hdr: &EncodedEyePacketHeader) -> Bytes {
+    let pose = PoseHeader {
+        orientation: hdr.orientation,
+        position: hdr.position,
+    };
+    let pose_ts = if hdr.pose_ts_ns > 0 {
+        hdr.pose_ts_ns
+    } else {
+        now_ns()
+    };
+    let cap_ts = if hdr.capture_ts_ns > 0 {
+        hdr.capture_ts_ns
+    } else {
+        now_ns()
+    };
+
+    match package_type.kind {
+        PackageType::KDynamicExtension => {
+            let exts = [
+                DynamicExtension::LayerInfo(pose),
+                DynamicExtension::TimeStatics {
+                    pose_generated_timestamp_ns: if package_type.legacy_dynamic {
+                        sdk_1067_pose_timestamp(hdr.pose_ts_ns)
+                    } else {
+                        pose_ts
+                    },
+                    capture_start_timestamp_ns: if package_type.legacy_dynamic {
+                        0
+                    } else {
+                        cap_ts
+                    },
+                    present_time_cost_ns: 0,
+                },
+                DynamicExtension::CodecInfo {
+                    start_timestamp_ms: hdr.encode_start_ms,
+                    finish_timestamp_ms: hdr.encode_finish_ms,
+                },
+                DynamicExtension::GazePoint2D {
+                    x: hdr.gaze[0],
+                    y: hdr.gaze[1],
+                },
+            ];
+            package_type.serialize_extensions(hdr.frame_index, &exts, &[])
+        }
+        PackageType::KRaw => Bytes::new(),
+        _ => {
+            let (timestamp_ns, stat_encode_start, stat_encode_finish) =
+                if package_type.legacy_dynamic {
+                    let ts = if hdr.pose_ts_ns > 0 {
+                        hdr.pose_ts_ns
+                    } else {
+                        0
+                    };
+                    let enc_cost = hdr
+                        .encode_finish_ms
+                        .saturating_sub(hdr.encode_start_ms)
+                        .clamp(1, 500) as u32;
+                    (ts, 1, enc_cost)
+                } else {
+                    (pose_ts, 0, 0)
+                };
+            let ph = PicoDynamicHeader {
+                frame_index: hdr.frame_index,
+                pose,
+                gaze_x: hdr.gaze[0],
+                gaze_y: hdr.gaze[1],
+                timestamp_ns,
+                stat_encode_start,
+                stat_encode_finish,
+                stat_present_cost: 0,
+            };
+            ph.serialize_versioned(&[], package_type.legacy_dynamic)
+        }
+    }
+}
+
+/// Spawn synchronized dual-eye VR streaming (`left_eye` + `right_eye`).
+/// Hardware producers send compressed bitstreams and render-time pose over a local socket.
+/// The SteamVR path can start the legacy encoder fallback; native GPU mode never does.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_vr_stereo_streamer(
     left_channel: Arc<AtomicU8>,
@@ -2196,7 +2306,7 @@ pub fn spawn_vr_stereo_streamer(
                         info!(native_gpu, "VR hardware bitstream producer connected");
                         if native_gpu { awaiting_idr_l = true; awaiting_idr_r = true; }
                         hub_c.request_vr_keyframe();
-                        let mut left_pair = None::<(EncodedEyePacketHeader, Bytes, u8, bool, bool)>;
+                        let mut left_pair = None::<(EncodedEyePacketHeader, Option<Bytes>, u8)>;
                         let mut hdr_buf = [0u8; std::mem::size_of::<EncodedEyePacketHeader>()];
 
                         loop {
@@ -2240,129 +2350,94 @@ pub fn spawn_vr_stereo_streamer(
                                 *awaiting_idr = true;
                                 hub_c.request_vr_keyframe();
                             }
-                            let pose = PoseHeader {
-                                orientation: hdr.orientation,
-                                position: hdr.position,
-                            };
-                            let pose_ts = if hdr.pose_ts_ns > 0 {
-                                hdr.pose_ts_ns
-                            } else {
-                                now_ns()
-                            };
-                            let cap_ts = if hdr.capture_ts_ns > 0 {
-                                hdr.capture_ts_ns
-                            } else {
-                                now_ns()
-                            };
-
-                            let prefix = match package_type.kind {
-                                PackageType::KDynamicExtension => {
-                                    let exts = [
-                                        DynamicExtension::LayerInfo(pose),
-                                        DynamicExtension::TimeStatics {
-                                            pose_generated_timestamp_ns: if package_type.legacy_dynamic { sdk_1067_pose_timestamp(hdr.pose_ts_ns) } else { pose_ts },
-                                            capture_start_timestamp_ns: if package_type.legacy_dynamic { 0 } else { cap_ts },
-                                            present_time_cost_ns: 0,
-                                        },
-                                        DynamicExtension::CodecInfo {
-                                            start_timestamp_ms: hdr.encode_start_ms,
-                                            finish_timestamp_ms: hdr.encode_finish_ms,
-                                        },
-                                        DynamicExtension::GazePoint2D {
-                                            x: hdr.gaze[0],
-                                            y: hdr.gaze[1],
-                                        },
-                                    ];
-                                    package_type.serialize_extensions(
-                                        hdr.frame_index,
-                                        &exts,
-                                        &[],
-                                    )
-                                }
-                                PackageType::KRaw => Bytes::new(),
-                                _ => {
-                                    let (timestamp_ns, stat_encode_start, stat_encode_finish) =
-                                        if package_type.legacy_dynamic {
-                                            let ts = if hdr.pose_ts_ns > 0 {
-                                                hdr.pose_ts_ns
-                                            } else {
-                                                0
-                                            };
-                                            let enc_cost = hdr
-                                                .encode_finish_ms
-                                                .saturating_sub(hdr.encode_start_ms)
-                                                .clamp(1, 500)
-                                                as u32;
-                                            (ts, 1, enc_cost)
-                                        } else {
-                                            (pose_ts, 0, 0)
-                                        };
-                                    let ph = PicoDynamicHeader {
-                                        frame_index: hdr.frame_index,
-                                        pose,
-                                        gaze_x: hdr.gaze[0],
-                                        gaze_y: hdr.gaze[1],
-                                        timestamp_ns,
-                                        stat_encode_start,
-                                        stat_encode_finish,
-                                        stat_present_cost: 0,
-                                    };
-                                    ph.serialize_versioned(&[], package_type.legacy_dynamic)
-                                }
-                            };
-                            // Reserve once; receive compressed bytes directly behind the media header.
-                            let payload_len = hdr.payload_len as usize;
-                            let pkt = tokio::select! {
-                                _ = stop_enc.changed() => break,
-                                r = read_encoded_packet(&mut stream, &prefix, payload_len) => match r {
-                                    Ok(pkt) => pkt,
-                                    Err(_) => break,
-                                },
-                            };
-                            if !direct_c.swap(true, Ordering::AcqRel) {
-                                let _ = fb_stop_tx_c.send(true);
-                            }
                             let blocked = tx_ch == 0 || (*awaiting_idr && !is_idr);
-                            if native_gpu {
-                                if is_left {
-                                    if left_pair.replace((hdr, pkt, tx_ch, is_idr, blocked)).is_some() {
-                                        warn!("native OpenVR producer sent unpaired left eye");
-                                        break;
-                                    }
-                                    continue;
+                            let skip_native_payload = if !native_gpu {
+                                false
+                            } else if is_left {
+                                if left_pair.is_some() {
+                                    warn!("native OpenVR producer sent unpaired left eye");
+                                    break;
                                 }
-                                let Some((l, lp, lc, li, lb)) = left_pair.take() else {
+                                let right_ch = rch.load(Ordering::Relaxed);
+                                blocked || right_ch == 0 || tx_ch == right_ch
+                                    || (awaiting_idr_r && !is_idr)
+                                    || !native_capture_is_fresh(hdr.capture_ts_ns, now_ns())
+                            } else {
+                                let Some((left, payload, channel)) = &left_pair else {
                                     warn!("native OpenVR producer sent unpaired right eye");
                                     break;
                                 };
-                                if l.frame_index != hdr.frame_index || l.codec != hdr.codec
-                                    || l.pose_ts_ns != hdr.pose_ts_ns || l.capture_ts_ns != hdr.capture_ts_ns
-                                    || l.orientation != hdr.orientation || l.position != hdr.position
-                                {
+                                if !native_stereo_headers_match(left, &hdr) {
                                     warn!("native OpenVR stereo pair metadata mismatch");
                                     break;
                                 }
-                                let age = now_ns().saturating_sub(hdr.capture_ts_ns);
-                                if !blocked && !lb && (0..=100_000_000).contains(&age)
-                                    && lc == lch.load(Ordering::Relaxed)
-                                    && li == is_idr
-                                    && sender_c.try_send_stereo_pair((lc, lp), (tx_ch, pkt), is_idr)
-                                {
-                                    awaiting_idr_l = false;
-                                    awaiting_idr_r = false;
-                                    hub_c.steamvr_frames_captured.fetch_add(1, Ordering::Relaxed);
-                                } else {
-                                    awaiting_idr_l = true;
-                                    awaiting_idr_r = true;
-                                    if last_drop_kf_req.elapsed() >= Duration::from_millis(100) {
-                                        hub_c.request_vr_keyframe();
-                                        last_drop_kf_req = Instant::now();
+                                blocked || payload.is_none() || *channel != lch.load(Ordering::Relaxed)
+                                    || *channel == tx_ch || left.flags != hdr.flags
+                                    || !native_capture_is_fresh(hdr.capture_ts_ns, now_ns())
+                            };
+                            let payload_len = hdr.payload_len as usize;
+                            let pkt = if skip_native_payload {
+                                // The right eye cannot rescue a rejected pair. Release any saved
+                                // left payload before draining the right, retaining just metadata.
+                                if let Some((_, payload, _)) = &mut left_pair {
+                                    *payload = None;
+                                }
+                                tokio::select! {
+                                    _ = stop_enc.changed() => break,
+                                    r = discard_encoded_payload(&mut stream, payload_len) => {
+                                        if r.is_err() { break; }
                                     }
+                                }
+                                None
+                            } else {
+                                let prefix = encoded_media_prefix(package_type, &hdr);
+                                // Receive compressed bytes directly behind the media header.
+                                tokio::select! {
+                                    _ = stop_enc.changed() => break,
+                                    r = read_encoded_packet(&mut stream, &prefix, payload_len) => match r {
+                                        Ok(pkt) => Some(pkt),
+                                        Err(_) => break,
+                                    },
+                                }
+                            };
+                            if native_gpu {
+                                if is_left {
+                                    left_pair = Some((hdr, pkt, tx_ch));
+                                    continue;
+                                }
+                                let Some((_, left_pkt, left_ch)) = left_pair.take() else {
+                                    break;
+                                };
+                                // Channel bindings and frame age can change during the IPC read.
+                                let queued = left_ch == lch.load(Ordering::Relaxed)
+                                    && tx_ch == rch.load(Ordering::Relaxed)
+                                    && left_ch != tx_ch
+                                    && native_capture_is_fresh(hdr.capture_ts_ns, now_ns())
+                                    && left_pkt.zip(pkt).is_some_and(|(left, right)| {
+                                        sender_c.try_send_stereo_pair((left_ch, left), (tx_ch, right), is_idr)
+                                    });
+                                awaiting_idr_l = !queued;
+                                awaiting_idr_r = !queued;
+                                if queued {
+                                    if !logged_first_l {
+                                        logged_first_l = true;
+                                        info!(frame = hdr.frame_index, left_ch, right_ch = tx_ch,
+                                            width = hdr.width, height = hdr.height,
+                                            "first native OpenVR NVENC stereo pair queued for headset");
+                                    }
+                                    hub_c.steamvr_frames_captured.fetch_add(1, Ordering::Relaxed);
+                                } else if last_drop_kf_req.elapsed() >= Duration::from_millis(100) {
+                                    hub_c.request_vr_keyframe();
+                                    last_drop_kf_req = Instant::now();
                                 }
                                 continue;
                             }
+                            if !direct_c.swap(true, Ordering::AcqRel) {
+                                let _ = fb_stop_tx_c.send(true);
+                            }
+                            let Some(pkt) = pkt else { break; };
                             if blocked { continue; }
-                            *awaiting_idr = false;
+                            if is_left { awaiting_idr_l = false; } else { awaiting_idr_r = false; }
                             if is_left {
                                 hub_c.steamvr_frames_captured.fetch_add(1, Ordering::Relaxed);
                                 stat_frames_l += 1;
@@ -2902,6 +2977,43 @@ mod tests {
             read_encoded_packet(&mut short, b"", 3).await.unwrap_err().kind(),
             std::io::ErrorKind::UnexpectedEof,
         );
+    }
+
+    #[tokio::test]
+    async fn encoded_packet_discard_preserves_next_header_and_detects_eof() {
+        let mut input = vec![0x5a; 3 * 4096 + 23];
+        input.extend_from_slice(b"PE-NEXT");
+        let mut source = input.as_slice();
+        discard_encoded_payload(&mut source, 3 * 4096 + 23).await.unwrap();
+        assert_eq!(source, b"PE-NEXT");
+        assert_eq!(
+            discard_encoded_payload(&mut source, 8).await.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof,
+        );
+    }
+
+    #[test]
+    fn native_stereo_rejects_mismatched_eyes_and_stale_capture() {
+        let left = EncodedEyePacketHeader {
+            frame_index: 42,
+            width: 1080,
+            height: 1080,
+            pose_ts_ns: 900,
+            capture_ts_ns: 1_000,
+            ..Default::default()
+        };
+        let mut right = EncodedEyePacketHeader { eye: 1, ..left };
+        assert!(native_stereo_headers_match(&left, &right));
+        assert!(!native_stereo_headers_match(&right, &left));
+        right.pose_ts_ns += 1;
+        assert!(!native_stereo_headers_match(&left, &right));
+        right.pose_ts_ns -= 1;
+        right.frame_index += 1;
+        assert!(!native_stereo_headers_match(&left, &right));
+        assert!(native_capture_is_fresh(1_000, 100_001_000));
+        assert!(!native_capture_is_fresh(1_000, 100_001_001));
+        assert!(!native_capture_is_fresh(1_000, 999));
+        assert!(!native_capture_is_fresh(0, 1_000));
     }
 
     use super::*;
