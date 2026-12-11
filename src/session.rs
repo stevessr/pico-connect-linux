@@ -6395,7 +6395,7 @@ mod native_backend_handshake_tests {
             let (video, _video_rx) = mpsc::channel(4);
             let status = Arc::new(RwLock::new(RuntimeState::default()));
             let mut peer = PeerSession::with_runtime(
-                cfg, PeerSender::new(control, video, "test".into()),
+                cfg, PeerSender::new(control, video, "test".into(), false),
                 VrTrackingHub::new(), Some(status.clone()), None, None, None,
             );
             peer.remote_switch_channel = Some(17);
