@@ -38,6 +38,7 @@
 #include "frame_read_tracker.h"
 #include "capture_completion.h"
 #include "writer_fence_wait.h"
+#include "streaming_pacing.h"
 #include "vr_perf_options.h"
 #include "vr_perf_cache.h"
 #include "stereo_nv12_layout.h"
@@ -316,6 +317,22 @@ std::string ReadVrPerfProfileFile() {
         out.pop_back();
     }
     return out;
+}
+
+bool VsyncPhaseLockEnabled() {
+    static const bool enabled = []() {
+        const char* env = std::getenv("PICO_VR_VSYNC_PHASE_LOCK");
+        return env && env[0] == '1';
+    }();
+    return enabled;
+}
+
+bool DynamicV2pEnabled() {
+    static const bool enabled = []() {
+        const char* env = std::getenv("PICO_VR_DYNAMIC_V2P");
+        return env && env[0] == '1';
+    }();
+    return enabled;
 }
 
 // Eye gaze is offered to SteamVR apps unless `PICO_STEAMVR_EYE_TRACKING=0` (read once, at HMD
@@ -1869,7 +1886,40 @@ public:
         return static_cast<uint32_t>(std::min<uint64_t>(skipped, UINT32_MAX));
     }
 
+    void NotifyStreamingPoseArrival(std::chrono::steady_clock::time_point tp) {
+        if (!VsyncPhaseLockEnabled()) return;
+        const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(tp.time_since_epoch()).count();
+        const int64_t interval_ns = GetVsyncInterval().count();
+        std::lock_guard<std::mutex> vlk(vsync_mu_);
+        streaming_vsync_pll_.RecordPoseArrival(ns, interval_ns);
+    }
+
+    void ResetStreamingPacing() {
+        {
+            std::lock_guard<std::mutex> vlk(vsync_mu_);
+            streaming_vsync_pll_.Reset();
+        }
+        {
+            std::lock_guard<std::mutex> slk(streaming_v2p_mu_);
+            streaming_v2p_.Reset();
+        }
+    }
+
+    int64_t CurrentStreamingV2pUs(float fps) const {
+        if (!DynamicV2pEnabled()) {
+            const float clamped = std::clamp(fps, 30.0f, 144.0f);
+            return static_cast<int64_t>(std::llround(1'000'000.0 / clamped));
+        }
+        std::lock_guard<std::mutex> slk(streaming_v2p_mu_);
+        return streaming_v2p_.EstimateV2pUs(fps);
+    }
+
 private:
+    void RecordStreamingPipelineUs(int64_t pipeline_us) {
+        if (!DynamicV2pEnabled()) return;
+        std::lock_guard<std::mutex> slk(streaming_v2p_mu_);
+        streaming_v2p_.RecordPipelineUs(pipeline_us);
+    }
     static constexpr int kGuardSleepMs = 4;
     static constexpr double kJobAgeLimitFrames = 1.5;
     static constexpr auto kVsyncRunningStart = std::chrono::microseconds(2000);
@@ -2393,7 +2443,16 @@ private:
                 std::lock_guard<std::mutex> vlk(vsync_mu_);
                 vsync_last_tick_ = next;
                 vsync_has_last_tick_ = true;
-                auto advance = next + interval;
+                int64_t nudge_ns = 0;
+                if (VsyncPhaseLockEnabled() && !dp_out_.HasHardwareVBlank()) {
+                    const int64_t next_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        next.time_since_epoch()).count();
+                    nudge_ns = streaming_vsync_pll_.ComputeNudgeNs(
+                        next_ns,
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(kVsyncRunningStart).count(),
+                        interval.count());
+                }
+                auto advance = next + interval + std::chrono::nanoseconds(nudge_ns);
                 const auto after = std::chrono::steady_clock::now();
                 while (advance <= after) {
                     advance += interval;
@@ -3525,6 +3584,7 @@ private:
             std::chrono::duration_cast<std::chrono::microseconds>(t_copied - t_fenced).count();
         if (out_aadt_us) *out_aadt_us = wait_us;
         if (out_nvenc_us) *out_nvenc_us = copy_us;
+        RecordStreamingPipelineUs(wait_us + copy_us);
 
         if (timing_log_count_ < 5) {
             ++timing_log_count_;
@@ -4878,6 +4938,9 @@ private:
                     std::chrono::steady_clock::now()-t_enc_begin).count();
             }
             if(out_nvenc_us) *out_nvenc_us=enc_us;
+            if(ok && sent) {
+                RecordStreamingPipelineUs(vk_aadt_us + enc_us);
+            }
             if (timing_log_count_ < 5) {
                 ++timing_log_count_;
                 if (auto* log = vr::VRDriverLog()) {
@@ -5453,6 +5516,9 @@ private:
     std::chrono::steady_clock::time_point vsync_last_tick_{};
     bool vsync_has_last_tick_ = false;
     uint64_t vsync_skipped_ = 0;
+    pico_pacing::StreamingVsyncPll streaming_vsync_pll_{};
+    mutable std::mutex streaming_v2p_mu_;
+    pico_pacing::StreamingV2pEstimator streaming_v2p_{};
 
     // DP-VR hardware VBlank pacing & telemetry
     std::mutex dp_vblank_mu_;
@@ -5986,15 +6052,21 @@ public:
         }
         const bool now_streaming = (pkt.enc_codec != 0 || pkt.dp_mode != 0);
         const bool streaming_started = now_streaming && !streaming_active_;
+        const bool streaming_stopped = !now_streaming && streaming_active_;
         streaming_active_ = now_streaming;
-        if (fps_changed || dp_mode_changed || streaming_started) {
+        if (streaming_stopped || dp_mode_changed) {
+            direct_vk_.ResetStreamingPacing();
+        }
+        if (fps_changed || dp_mode_changed || streaming_started || streaming_stopped) {
             direct_vk_.SetRefreshRate(new_fps);
             vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_DisplayFrequency_Float, new_fps);
-            const float v2p =
-                (pkt.dp_mode > 0) ? static_cast<float>(direct_vk_.CurrentLeadUs()) * 1e-6f
-                                  : ((new_fps > 0.0f) ? (1.0f / new_fps) : (1.0f / 90.0f));
-            vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_SecondsFromVsyncToPhotons_Float, v2p);
-            last_v2p_lead_us_ = (pkt.dp_mode > 0) ? direct_vk_.CurrentLeadUs() : -1;
+            const int64_t v2p_us = (pkt.dp_mode > 0)
+                ? direct_vk_.CurrentLeadUs()
+                : direct_vk_.CurrentStreamingV2pUs(new_fps);
+            vr::VRProperties()->SetFloatProperty(
+                prop_container_, vr::Prop_SecondsFromVsyncToPhotons_Float,
+                static_cast<float>(v2p_us) * 1e-6f);
+            last_v2p_lead_us_ = now_streaming ? v2p_us : -1;
         } else if (pkt.dp_mode > 0) {
             // Keep SteamVR's vsync->photons in step with the adaptive running-start lead.
             const int64_t lead = direct_vk_.CurrentLeadUs();
@@ -6002,6 +6074,13 @@ public:
                 vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_SecondsFromVsyncToPhotons_Float,
                                                      static_cast<float>(lead) * 1e-6f);
                 last_v2p_lead_us_ = lead;
+            }
+        } else if (pkt.enc_codec != 0 && DynamicV2pEnabled()) {
+            const int64_t v2p_us = direct_vk_.CurrentStreamingV2pUs(new_fps);
+            if (last_v2p_lead_us_ < 0 || std::llabs(v2p_us - last_v2p_lead_us_) >= 1000) {
+                vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_SecondsFromVsyncToPhotons_Float,
+                                                     static_cast<float>(v2p_us) * 1e-6f);
+                last_v2p_lead_us_ = v2p_us;
             }
         }
         if (fov_changed) {
@@ -6035,8 +6114,15 @@ public:
         // asynchronous hand/controller/keepalive bridge packets carry the previous HMD pose and
         // re-submitting a duplicate pose at a later wall-clock time causes stop-go HMD micro-jitter!
         if (!has_hmd_pose_ || (valid_hmd_quat && (pkt.timestamp_ns != last_hmd_ts_ns_ || pkt.timestamp_ns == 0))) {
+            const bool fresh_stream_pose =
+                valid_hmd_quat && pkt.timestamp_ns != 0 &&
+                (!has_hmd_pose_ || pkt.timestamp_ns != last_hmd_ts_ns_) &&
+                pkt.enc_codec != 0 && pkt.dp_mode == 0;
             has_hmd_pose_ = true;
             last_hmd_ts_ns_ = pkt.timestamp_ns;
+            if (fresh_stream_pose) {
+                direct_vk_.NotifyStreamingPoseArrival(std::chrono::steady_clock::now());
+            }
             vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, p, sizeof(vr::DriverPose_t));
         }
     }

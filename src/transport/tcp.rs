@@ -51,7 +51,7 @@ const MAX_PER_CHANNEL_VIDEO_BYTES: usize = 2 * 1024 * 1024;
 /// on every IDR, is purged, and the channel then drops frames until the *next* IDR — a
 /// stutter that repeats exactly at the keyframe interval.
 const MAX_KEYFRAME_BYTES: usize = 4 * 1024 * 1024;
-const STALE_VIDEO_AGE: Duration = Duration::from_millis(100);
+pub(crate) const STALE_VIDEO_AGE: Duration = Duration::from_millis(100);
 
 // Keep compatibility mode available for congested wireless links. Cache once so
 // the frame hot path does not read the process environment on every packet.
@@ -168,10 +168,10 @@ fn is_tcp_congested(prev: Option<TcpInfoSnapshot>, cur: TcpInfoSnapshot) -> bool
     high_rtt && saturated_cwnd
 }
 
-struct QueuedVideoPacket {
-    pkt: TransportPacket,
-    enqueued_at: Instant,
-    max_age: Duration,
+pub(crate) struct QueuedVideoPacket {
+    pub(crate) pkt: TransportPacket,
+    pub(crate) enqueued_at: Instant,
+    pub(crate) max_age: Duration,
     is_keyframe: bool,
 }
 
@@ -401,7 +401,7 @@ impl QueuedVideoQueue {
         None
     }
 
-    async fn pop_async(&self) -> Option<QueuedVideoPacket> {
+    pub(crate) async fn pop_async(&self) -> Option<QueuedVideoPacket> {
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
@@ -440,7 +440,7 @@ impl QueuedVideoQueue {
 
     // A popped frame was discarded before writing: even if the queue is now empty,
     // the next inter-frame depends on the dropped frame. Gate only this channel.
-    fn purge_after_dropped_frame(&self, channel: u8) -> (usize, usize, u64, bool) {
+    pub(crate) fn purge_after_dropped_frame(&self, channel: u8) -> (usize, usize, u64, bool) {
         let mut g = self.inner.lock().unwrap();
         let dropped = g.clear_channel(channel, true);
         let mut native = false;
@@ -576,17 +576,18 @@ impl PeerSender {
         }
     }
 
-    fn new_managed(
+    pub(crate) fn new_managed(
         ctrl_tx: mpsc::Sender<TransportPacket>,
         video_queue: Arc<QueuedVideoQueue>,
         peer_addr: String,
         resync_rx: watch::Receiver<u64>,
+        is_usb: bool,
     ) -> Self {
         Self {
             ctrl_tx,
             video_tx: VideoTx::Managed(video_queue),
             peer_addr,
-            is_usb: false,
+            is_usb,
             resync_rx: Some(resync_rx),
             video_counters: Arc::new(std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0)))),
         }
@@ -658,14 +659,14 @@ impl PeerSender {
     }
 
     /// Non-blocking audio send that reserves headroom in `ctrl_tx` for RPC/KeepAlive
-    /// (at most 16 queued 10ms audio frames = 160ms max audio latency) so audio bursts
-    /// or brief USB OUT pauses can NEVER fill `ctrl_tx` or deadlock `PeerSession::run`.
+    /// (at most 4 queued 10ms audio frames = 40ms max audio latency) so audio bursts
+    /// or brief USB/TCP pauses can NEVER fill `ctrl_tx` or stale-queue audio.
     pub fn try_send_audio(&self, channel: u8, payload: Bytes) -> Result<bool> {
         if self.ctrl_tx.is_closed() {
             return Err(anyhow::anyhow!("transport control channel closed"));
         }
-        // Keep >= 240 of 256 slots free for RPC / KeepAlive / ClockSync.
-        if self.ctrl_tx.capacity() < 240 {
+        // Keep >= 252 of 256 slots free for RPC / KeepAlive / ClockSync.
+        if self.ctrl_tx.capacity() < 252 {
             return Ok(false);
         }
         self.try_send_ctrl(channel, payload)
@@ -1152,7 +1153,7 @@ fn generate_reconnect_token() -> u64 {
     if v == 0 { 1 } else { v }
 }
 
-fn bump_resync(resync_tx: &watch::Sender<u64>) {
+pub(crate) fn bump_resync(resync_tx: &watch::Sender<u64>) {
     let next = resync_tx.borrow().wrapping_add(1);
     let _ = resync_tx.send(next);
 }
@@ -1737,7 +1738,7 @@ fn spawn_tcp_transport_internal(
     });
 
     (
-        PeerSender::new_managed(ctrl_tx, video_queue, addr_str, resync_rx),
+        PeerSender::new_managed(ctrl_tx, video_queue, addr_str, resync_rx, false),
         in_rx,
     )
 }
@@ -2199,5 +2200,18 @@ mod tests {
         assert_eq!(got[0].payload, small);
         assert_eq!(got[1].channel, 3);
         assert_eq!(got[1].payload, large);
+    }
+
+    #[test]
+    fn audio_queue_caps_at_four_frames() {
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel::<TransportPacket>(256);
+        let q = Arc::new(QueuedVideoQueue::new());
+        let (_resync_tx, resync_rx) = watch::channel(0u64);
+        let sender = PeerSender::new_managed(ctrl_tx, q, "test".to_string(), resync_rx, false);
+
+        for _ in 0..4 {
+            assert!(sender.try_send_audio(2, Bytes::from_static(b"pcm")).unwrap());
+        }
+        assert!(!sender.try_send_audio(2, Bytes::from_static(b"pcm")).unwrap());
     }
 }

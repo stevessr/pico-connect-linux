@@ -244,7 +244,7 @@ impl Worker {
         let mut encoded = 0u64;
         let mut encode_us = 0u128;
         let damage_enabled = std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0");
-        let abr_enabled = std::env::var_os("PICO_DESKTOP_ABR").is_none_or(|v| v != "0");
+        let abr_enabled = !self.sender.is_usb() && std::env::var_os("PICO_DESKTOP_ABR").is_none_or(|v| v != "0");
         let adaptive_gpu = std::env::var_os("PICO_DESKTOP_GPU_ADAPTIVE").is_none_or(|v| v != "0");
         let monitor = super::nvidia_budget::Monitor::for_gpu(ctx.device_uuid);
         let mut shared_cap = self.cfg.fps;

@@ -262,7 +262,7 @@ pub struct MotionTrackerSnapshot {
     pub connected: std::collections::BTreeMap<u32, bool>,
     pub poses: std::collections::BTreeMap<u32, BodyJointSnapshot>,
     #[serde(skip)]
-    updated: std::collections::BTreeMap<u32, Instant>,
+    pub(crate) updated: std::collections::BTreeMap<u32, Instant>,
 }
 impl MotionTrackerSnapshot {
     pub fn assign(&mut self, slot: usize, id: Option<u32>) {
@@ -280,6 +280,13 @@ impl MotionTrackerSnapshot {
     pub fn expire(&mut self, now: Instant) {
         self.updated.retain(|_, t| now.saturating_duration_since(*t) <= Duration::from_millis(500));
         self.poses.retain(|id, _| self.updated.contains_key(id));
+    }
+    pub fn pose_at(&self, id: u32, now: Instant) -> Option<BodyJointSnapshot> {
+        let updated = self.updated.get(&id)?;
+        if now.saturating_duration_since(*updated) > Duration::from_millis(500) {
+            return None;
+        }
+        self.poses.get(&id).copied()
     }
     pub fn update(&mut self, event: &crate::proto::ps_rpc::LocateMotionTrackerData, now: Instant) {
         self.expire(now);
@@ -348,6 +355,13 @@ impl Default for BodyTrackingSnapshot {
 }
 
 impl BodyTrackingSnapshot {
+    pub fn is_active_at(&self, now: Instant) -> bool {
+        self.active
+            && !self
+                .last_updated
+                .is_some_and(|t| now.saturating_duration_since(t) > Duration::from_millis(500))
+    }
+
     pub fn expire_if_stale(&mut self, now: Instant) -> bool {
         if self.active
             && self
@@ -449,6 +463,13 @@ pub struct PoseSnapshot {
 const CONTROLLER_STALE_TIMEOUT: Duration = Duration::from_millis(500);
 
 impl PoseSnapshot {
+    pub fn is_active_at(&self, now: Instant) -> bool {
+        self.active
+            && self
+                .last_updated
+                .is_some_and(|t| now.saturating_duration_since(t) <= CONTROLLER_STALE_TIMEOUT)
+    }
+
     pub fn expire_if_stale(&mut self, now: Instant) -> bool {
         if self.active {
             let stale = self
@@ -630,6 +651,13 @@ const HAND_STALE_TIMEOUT: Duration = Duration::from_millis(500);
 impl HandSnapshot {
     pub fn valid_joint_count(&self) -> usize {
         self.joints.iter().filter(|j| j.valid).count()
+    }
+
+    pub fn is_active_at(&self, now: Instant) -> bool {
+        self.active
+            && self
+                .last_updated
+                .is_some_and(|t| now.saturating_duration_since(t) <= HAND_STALE_TIMEOUT)
     }
 
     pub fn clear_active(&mut self) {
@@ -1160,6 +1188,11 @@ impl VrTrackingHub {
 
     pub fn set_vrcft_mode(&self, mode: VrcftOutputMode) {
         *self.vrcft_mode.write().unwrap() = mode;
+    }
+
+    pub fn with_state<R>(&self, f: impl FnOnce(&VrTrackingState) -> R) -> R {
+        let st = self.state.read().unwrap();
+        f(&st)
     }
 
     pub fn snapshot(&self) -> VrTrackingState {

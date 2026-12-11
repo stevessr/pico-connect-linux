@@ -7,18 +7,20 @@
 //! - Vendor-specific CSP interface (class 0xFF, subclass 0xFF, protocol 0x00; fallback 0xFF)
 //!   with bulk IN/OUT endpoints.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bytes::BytesMut;
-use nusb::transfer::{Direction, EndpointType, RequestBuffer, TransferError};
+use nusb::transfer::{Direction, EndpointType, Queue, RequestBuffer, TransferError};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 use super::TransportPacket;
-use super::framing::{PacketDecoder, encode_packet};
-use super::tcp::PeerSender;
+use super::framing::{MAX_PACKET_LEN, PacketDecoder};
+use super::tcp::{PeerSender, QueuedVideoQueue, STALE_VIDEO_AGE, bump_resync};
+
+const USB_QUEUE_MAINT_INTERVAL: Duration = Duration::from_millis(50);
+const USB_RESYNC_COOLDOWN: Duration = Duration::from_millis(1000);
 
 /// Exact VID/PID table from `ServiceDetectorImpl::StartUsbServer()`.
 pub const PICO_USB_DEVICES: &[(u16, u16)] = &[
@@ -201,20 +203,29 @@ fn open_pico_usb_bulk(
         crate::i18n::tr("claimed PICO USB CSP interface", "已认领 PICO USB CSP 接口")
     );
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<TransportPacket>(256);
-    let (video_tx, mut video_rx) = mpsc::channel::<TransportPacket>(2);
+    let video_queue = Arc::new(QueuedVideoQueue::new());
+    let (resync_tx, resync_rx) = watch::channel(0u64);
     let (in_tx, in_rx) = mpsc::channel::<TransportPacket>(1024);
 
-    // USB Bulk OUT task (priority control/audio before bounded video, cancel-safe Queue)
+    // USB Bulk OUT task: pipelined multi-URB queue fed by `QueuedVideoQueue` with zero-copy framing.
     let iface_out = interface.clone();
     let label_out = label.clone();
     let mut stop_out = stop_rx.clone();
+    let video_queue_out = Arc::clone(&video_queue);
     tokio::spawn(async move {
-        let mut frame_buf = BytesMut::with_capacity(64 * 1024);
+        const USB_OUT_CONCURRENT: usize = 8;
+        let chunk_size = usb_out_chunk_size();
         let mut out_queue = iface_out.bulk_out_queue(ep_out);
+        let mut buf_pool: Vec<Vec<u8>> = Vec::with_capacity(USB_OUT_CONCURRENT);
+        let mut inflight_starts: VecDeque<Instant> = VecDeque::with_capacity(USB_OUT_CONCURRENT);
         let mut tx_pkts: u64 = 0;
         let mut tx_bytes: u64 = 0;
         let mut max_chunk_ms: u64 = 0;
         let mut last_stat = Instant::now();
+        let mut queue_tick = tokio::time::interval(USB_QUEUE_MAINT_INTERVAL);
+        queue_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_maint_at: Option<Instant> = None;
+        let mut last_resync: Option<Instant> = None;
         loop {
             let pkt = tokio::select! {
                 biased;
@@ -226,44 +237,81 @@ fn open_pico_usb_bulk(
                     Some(p) => p,
                     None => break,
                 },
-                v = video_rx.recv() => match v {
-                    Some(p) => p,
-                    None => match ctrl_rx.recv().await {
-                        Some(p) => p,
-                        None => break,
-                    },
+                _ = queue_tick.tick(), if last_maint_at.is_none_or(|t: Instant| t.elapsed() >= USB_QUEUE_MAINT_INTERVAL) => {
+                    let now = Instant::now();
+                    last_maint_at = Some(now);
+                    maintain_usb_video_queue(&video_queue_out, &resync_tx, &mut last_resync, now);
+                    continue;
+                }
+                v = video_queue_out.pop_async() => match v {
+                    Some(q) => {
+                        let now = Instant::now();
+                        if video_queue_out.take_overflowed() {
+                            maybe_bump_usb_resync(&resync_tx, &mut last_resync, now);
+                        }
+                        if q.enqueued_at.elapsed() > q.max_age {
+                            let (_, _, _, global_resync) =
+                                video_queue_out.purge_after_dropped_frame(q.pkt.channel);
+                            // `purge_after_dropped_frame` also raises `overflowed`; clear it so
+                            // the next packet doesn't fire a duplicate resync for the same drop.
+                            let _ = video_queue_out.take_overflowed();
+                            if global_resync {
+                                maybe_bump_usb_resync(&resync_tx, &mut last_resync, now);
+                            }
+                            continue;
+                        }
+                        q.pkt
+                    }
+                    None => break,
                 },
             };
 
-            frame_buf.clear();
-            if let Err(e) = encode_packet(pkt.channel, &pkt.payload, &mut frame_buf) {
-                warn!(device = %label_out, err = %e, "{}", crate::i18n::tr("USB encode error", "USB 编码错误"));
+            if video_queue_out.take_overflowed() {
+                maybe_bump_usb_resync(&resync_tx, &mut last_resync, Instant::now());
+            }
+            if pkt.payload.len() > MAX_PACKET_LEN {
+                warn!(
+                    device = %label_out,
+                    err = %super::framing::FramingError::PacketTooLarge(pkt.payload.len()),
+                    "{}",
+                    crate::i18n::tr("USB encode error", "USB 编码错误")
+                );
                 continue;
             }
-            // Chunk large frames (e.g. 200-400 KB IDR video frames) into 16 KiB USB bulk URBs
-            // with a per-chunk timeout so Android `/dev/usb_csp` gadget buffers never stall.
-            const USB_BULK_CHUNK: usize = 16 * 1024;
+
+            let total_wire_len = 5 + pkt.payload.len();
+            let mut offset = 0usize;
             let mut failed = false;
-            for chunk in frame_buf.chunks(USB_BULK_CHUNK) {
-                let t0 = Instant::now();
-                out_queue.submit(chunk.to_vec());
+            inflight_starts.clear();
+
+            while offset < total_wire_len || out_queue.pending() > 0 {
+                while offset < total_wire_len && out_queue.pending() < USB_OUT_CONCURRENT {
+                    let mut buf = buf_pool.pop().unwrap_or_else(|| Vec::with_capacity(chunk_size));
+                    if fill_usb_packet_chunk(pkt.channel, &pkt.payload, &mut offset, chunk_size, &mut buf) {
+                        inflight_starts.push_back(Instant::now());
+                        out_queue.submit(buf);
+                    }
+                }
+                if out_queue.pending() == 0 {
+                    break;
+                }
                 let deadline = tokio::time::sleep(Duration::from_secs(10));
                 tokio::pin!(deadline);
                 let comp = loop {
                     tokio::select! {
                         res = stop_out.changed() => {
                             if res.is_err() || *stop_out.borrow() {
-                                out_queue.cancel_all();
+                                cancel_and_drain_usb_out(&mut out_queue, &mut buf_pool, USB_OUT_CONCURRENT).await;
                                 failed = true;
                                 break None;
                             }
                         }
                         _ = &mut deadline => {
-                            out_queue.cancel_all();
+                            cancel_and_drain_usb_out(&mut out_queue, &mut buf_pool, USB_OUT_CONCURRENT).await;
                             warn!(
                                 device = %label_out,
                                 ch = pkt.channel,
-                                bytes = frame_buf.len(),
+                                bytes = total_wire_len,
                                 "{}",
                                 crate::i18n::tr("USB bulk OUT chunk timed out (10s)", "USB bulk OUT 分块发送超时 (10s)")
                             );
@@ -276,11 +324,17 @@ fn open_pico_usb_bulk(
                     }
                 };
                 if let Some(c) = comp {
+                    let t0 = inflight_starts.pop_front().unwrap_or_else(Instant::now);
                     let dt_ms = t0.elapsed().as_millis() as u64;
                     if dt_ms > max_chunk_ms {
                         max_chunk_ms = dt_ms;
                     }
-                    if let Err(e) = c.status {
+                    let status = c.status;
+                    if buf_pool.len() < USB_OUT_CONCURRENT {
+                        buf_pool.push(c.data.reuse());
+                    }
+                    if let Err(e) = status {
+                        cancel_and_drain_usb_out(&mut out_queue, &mut buf_pool, USB_OUT_CONCURRENT).await;
                         if matches!(e, TransferError::Stall) {
                             warn!(device = %label_out, ch = pkt.channel, "{}", crate::i18n::tr("USB bulk OUT stalled, clearing halt", "USB bulk OUT 停滞，正在清除 halt 状态"));
                             let _ = out_queue.clear_halt();
@@ -298,7 +352,7 @@ fn open_pico_usb_bulk(
                 break;
             }
             tx_pkts += 1;
-            tx_bytes += frame_buf.len() as u64;
+            tx_bytes += total_wire_len as u64;
             if last_stat.elapsed() >= Duration::from_secs(2) {
                 if max_chunk_ms >= 200 {
                     warn!(
@@ -324,6 +378,7 @@ fn open_pico_usb_bulk(
                 last_stat = Instant::now();
             }
         }
+        video_queue_out.close();
     });
 
     // USB Bulk IN task: multi-URB cancel-safe Queue matching official `4 * wMaxPacketSize`,
@@ -596,5 +651,164 @@ fn open_pico_usb_bulk(
         active_devices.lock().unwrap().remove(&key);
     });
 
-    Ok((PeerSender::new(ctrl_tx, video_tx, label, true), in_rx))
+    Ok((PeerSender::new_managed(ctrl_tx, video_queue, label, resync_rx, true), in_rx))
+}
+
+fn usb_out_chunk_size() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let kb = std::env::var("PICO_USB_OUT_CHUNK_KB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(16)
+            .clamp(4, 64);
+        kb * 1024
+    })
+}
+
+/// Write the next USB bulk chunk of `[channel][be32 len][payload]` directly into `buf`.
+fn fill_usb_packet_chunk(
+    channel: u8,
+    payload: &[u8],
+    offset: &mut usize,
+    chunk_size: usize,
+    buf: &mut Vec<u8>,
+) -> bool {
+    let total = 5 + payload.len();
+    if *offset >= total {
+        return false;
+    }
+    buf.clear();
+    let target = chunk_size.min(total - *offset);
+    buf.reserve(target);
+    if *offset < 5 {
+        let mut hdr = [0u8; 5];
+        hdr[0] = channel;
+        hdr[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        let hdr_take = (5 - *offset).min(target);
+        buf.extend_from_slice(&hdr[*offset..*offset + hdr_take]);
+        *offset += hdr_take;
+        let rem = target - hdr_take;
+        if rem > 0 {
+            buf.extend_from_slice(&payload[..rem]);
+            *offset += rem;
+        }
+    } else {
+        let start = *offset - 5;
+        buf.extend_from_slice(&payload[start..start + target]);
+        *offset += target;
+    }
+    true
+}
+
+fn maybe_bump_usb_resync(
+    resync_tx: &watch::Sender<u64>,
+    last_resync: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    if last_resync.is_some_and(|t| now.saturating_duration_since(t) < USB_RESYNC_COOLDOWN) {
+        return false;
+    }
+    *last_resync = Some(now);
+    bump_resync(resync_tx);
+    true
+}
+
+fn maintain_usb_video_queue(
+    video_queue: &QueuedVideoQueue,
+    resync_tx: &watch::Sender<u64>,
+    last_resync: &mut Option<Instant>,
+    now: Instant,
+) {
+    if video_queue.take_overflowed() {
+        maybe_bump_usb_resync(resync_tx, last_resync, now);
+    }
+    let (stale_cnt, _, _, global_resync) = video_queue.purge_if_stale(STALE_VIDEO_AGE);
+    if stale_cnt > 0 && global_resync {
+        maybe_bump_usb_resync(resync_tx, last_resync, now);
+    }
+}
+
+async fn cancel_and_drain_usb_out(
+    out_queue: &mut Queue<Vec<u8>>,
+    buf_pool: &mut Vec<Vec<u8>>,
+    max_pool: usize,
+) {
+    out_queue.cancel_all();
+    let drain_deadline = tokio::time::sleep(Duration::from_millis(300));
+    tokio::pin!(drain_deadline);
+    while out_queue.pending() > 0 {
+        tokio::select! {
+            _ = &mut drain_deadline => break,
+            c = out_queue.next_complete() => {
+                if buf_pool.len() < max_pool {
+                    buf_pool.push(c.data.reuse());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+
+    #[test]
+    fn chunker_frames_empty_small_boundary_and_large_payloads() {
+        let chunk_size = 16 * 1024;
+        for len in [0usize, 17, chunk_size - 5, chunk_size, 250 * 1024] {
+            let payload: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(7)).collect();
+            let mut offset = 0usize;
+            let mut dec = PacketDecoder::new();
+            let mut buf = Vec::with_capacity(chunk_size);
+            while fill_usb_packet_chunk(3, &payload, &mut offset, chunk_size, &mut buf) {
+                assert!(!buf.is_empty() && buf.len() <= chunk_size);
+                dec.push(&buf);
+            }
+            assert!(!fill_usb_packet_chunk(3, &payload, &mut offset, chunk_size, &mut buf));
+            let pkt = dec.decode_next().unwrap().expect("decoded packet");
+            assert!(dec.decode_next().unwrap().is_none());
+            assert_eq!(pkt.channel, 3);
+            assert_eq!(&pkt.payload[..], &payload[..]);
+        }
+    }
+
+    #[test]
+    fn usb_queue_maintenance_resyncs_empty_overflow_with_cooldown() {
+        let q = QueuedVideoQueue::new();
+        let (resync_tx, resync_rx) = watch::channel(0u64);
+        let mut last_resync = None;
+
+        // Fill per-channel VR/video queue until it overflows and empties waiting for IDR.
+        assert!(q.push_frame(
+            TransportPacket { channel: 3, payload: Bytes::from_static(b"idr") },
+            true,
+        ));
+        for _ in 0..3 {
+            assert!(q.push_frame(
+                TransportPacket { channel: 3, payload: Bytes::from_static(b"p") },
+                false,
+            ));
+        }
+        assert!(!q.push_frame(
+            TransportPacket { channel: 3, payload: Bytes::from_static(b"overflow") },
+            false,
+        ));
+
+        let t0 = Instant::now();
+        maintain_usb_video_queue(&q, &resync_tx, &mut last_resync, t0);
+        assert_eq!(*resync_rx.borrow(), 1);
+
+        // Cooldown prevents immediate duplicate resync bursts.
+        let (_, _, _, global_resync) = q.purge_after_dropped_frame(3);
+        assert!(global_resync);
+        let _ = q.take_overflowed();
+        assert!(!maybe_bump_usb_resync(&resync_tx, &mut last_resync, t0 + Duration::from_millis(200)));
+        assert_eq!(*resync_rx.borrow(), 1);
+
+        // After cooldown expires, a subsequent resync fires cleanly.
+        assert!(maybe_bump_usb_resync(&resync_tx, &mut last_resync, t0 + USB_RESYNC_COOLDOWN));
+        assert_eq!(*resync_rx.borrow(), 2);
+    }
 }

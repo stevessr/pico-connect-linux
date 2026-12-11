@@ -22,7 +22,8 @@ use tracing::{debug, info, warn};
 
 use crate::proto::ps_rpc::{ControllerVibrationEvent, SideType};
 use crate::vr::session::{
-    BODY_TRACKER_JOINTS, HAND_JOINT_COUNT, HandSnapshot, VrTrackingHub,
+    BODY_TRACKER_JOINTS, HAND_JOINT_COUNT, HandSnapshot, PoseSnapshot, SpaceCalibration,
+    TrackingOriginLevel, VrTrackingHub, VrTrackingState,
 };
 
 pub const BRIDGE_MAGIC: u32 = 0x5049_434F; // "PICO"
@@ -374,106 +375,11 @@ pub fn spawn_steamvr_driver_bridge(
                                         first_send = false;
                                     }
                                     {
-                                        let snap = hub_c.snapshot();
-                                        // The official driver's controller origin (render models and bindings expect it).
                                         let model = hub_c.controller_model();
-                                        let (mut left_pos, mut left_rot) = (snap.left_controller_pose.position, snap.left_controller_pose.orientation);
-                                        let (mut right_pos, mut right_rot) = (snap.right_controller_pose.position, snap.right_controller_pose.orientation);
-                                        crate::vr::controller_offset::apply(&model.offset(true), &mut left_pos, &mut left_rot);
-                                        crate::vr::controller_offset::apply(&model.offset(false), &mut right_pos, &mut right_rot);
-                                        let steamvr_gaze = snap.eye.steamvr_gaze_dir();
-                                        let pkt = BridgeTrackingPacket {
-                                            magic: BRIDGE_MAGIC,
-                                            version: BRIDGE_VERSION,
-                                            timestamp_ns: snap.hmd.timestamp_ns,
-                                            hmd_active: u32::from(snap.hmd.active),
-                                            hmd_pos: snap.hmd.position,
-                                            hmd_rot: snap.hmd.orientation,
-                                            hmd_lin_vel: snap.hmd.linear_velocity,
-                                            hmd_ang_vel: snap.hmd.angular_velocity,
-                                            ipd: snap.ipd,
-                                            refresh_rate: snap.refresh_rate.clamp(30.0, 144.0),
-                                            eye_width: snap.render_eye_width.clamp(320, 8192) & !1,
-                                            eye_height: snap.render_eye_height.clamp(320, 8192) & !1,
-                                            dp_mode: snap.dp_mode,
-                                            dp_rotation: snap.dp_rotation,
-                                            enc_codec: snap.enc_codec,
-                                            enc_bitrate_kbps: snap.enc_bitrate_kbps,
-                                            enc_force_idr_seq: snap.enc_force_idr_seq,
-                                            enc_aadt_mode: snap.enc_aadt_mode,
-                                            left_gaze: snap.eye.left_gaze_2d,
-                                            right_gaze: snap.eye.right_gaze_2d,
-                                            left_fov: [
-                                                snap.left_fov.left,
-                                                snap.left_fov.right,
-                                                snap.left_fov.up,
-                                                snap.left_fov.down,
-                                            ],
-                                            right_fov: [
-                                                snap.right_fov.left,
-                                                snap.right_fov.right,
-                                                snap.right_fov.up,
-                                                snap.right_fov.down,
-                                            ],
-                                            left_active: u32::from(snap.left_controller_pose.active),
-                                            left_pos,
-                                            left_rot,
-                                            left_lin_vel: snap.left_controller_pose.linear_velocity,
-                                            left_ang_vel: snap.left_controller_pose.angular_velocity,
-                                            left_buttons: snap.left_controller.state_bitmask,
-                                            left_joy_x: snap.left_controller.joystick_x,
-                                            left_joy_y: snap.left_controller.joystick_y,
-                                            left_trigger: snap.left_controller.trigger,
-                                            left_grip: snap.left_controller.grip,
-                                            right_active: u32::from(snap.right_controller_pose.active),
-                                            right_pos,
-                                            right_rot,
-                                            right_lin_vel: snap.right_controller_pose.linear_velocity,
-                                            right_ang_vel: snap.right_controller_pose.angular_velocity,
-                                            right_buttons: snap.right_controller.state_bitmask,
-                                            right_joy_x: snap.right_controller.joystick_x,
-                                            right_joy_y: snap.right_controller.joystick_y,
-                                            right_trigger: snap.right_controller.trigger,
-                                            right_grip: snap.right_controller.grip,
-                                            left_hand: BridgeHandData::from(&snap.left_hand),
-                                            right_hand: BridgeHandData::from(&snap.right_hand),
-                                            eye_to_head_valid: u32::from(snap.eye_to_head_valid),
-                                            eye_to_head_pad: 0,
-                                            left_eye_pos: snap.left_eye_pos,
-                                            left_eye_rot: snap.left_eye_rot,
-                                            right_eye_pos: snap.right_eye_pos,
-                                            right_eye_rot: snap.right_eye_rot,
-                                            tracking_origin: snap.tracking_origin as u32,
-                                            local_space_height: snap.local_space_height,
-                                            hmd_battery: if (0..=100).contains(&snap.hmd_battery_percent) { snap.hmd_battery_percent as f32 / 100.0 } else { f32::NAN },
-                                            left_battery: if (0..=100).contains(&snap.left_controller.battery_percent) { snap.left_controller.battery_percent as f32 / 100.0 } else { f32::NAN },
-                                            right_battery: if (0..=100).contains(&snap.right_controller.battery_percent) { snap.right_controller.battery_percent as f32 / 100.0 } else { f32::NAN },
-                                            battery_pad: 0,
-                                            left_lin_acc: snap.left_controller_pose.linear_acceleration,
-                                            right_lin_acc: snap.right_controller_pose.linear_acceleration,
-                                            gaze_valid: u32::from(steamvr_gaze.is_some()),
-                                            gaze_dir: steamvr_gaze.unwrap_or([0.0, 0.0, -1.0]),
-                                            body_trackers: std::array::from_fn(|slot| {
-                                                let j_idx = BODY_TRACKER_JOINTS[slot];
-                                                let enabled = (snap.body_tracking.enabled_tracker_mask
-                                                    & (1u32 << slot))
-                                                    != 0;
-                                                let mapped = snap.motion_trackers.roles[slot];
-                                                let j = if let Some(id) = mapped {
-                                                    snap.motion_trackers.poses.get(&id).copied().unwrap_or_default()
-                                                } else { snap.body_tracking.joints[j_idx] };
-                                                let active = enabled && j.valid && (mapped.is_some() || snap.body_tracking.active);
-                                                BridgeBodyTrackerData {
-                                                    active: u32::from(active),
-                                                    joint_type: j_idx as u32,
-                                                    pos: j.pos,
-                                                    rot: j.rot,
-                                                    lin_vel: j.lin_vel,
-                                                    ang_vel: j.ang_vel,
-                                                    pad: 0,
-                                                }
-                                            }),
-                                        };
+                                        let now = std::time::Instant::now();
+                                        let pkt = hub_c.with_state(|st| {
+                                            build_bridge_packet_from_state(st, model, now)
+                                        });
                                         let bytes = unsafe {
                                             std::slice::from_raw_parts(
                                                 (&pkt as *const BridgeTrackingPacket) as *const u8,
@@ -512,6 +418,209 @@ pub fn spawn_steamvr_driver_bridge(
         }
         debug!("SteamVR driver bridge stopped");
     });
+}
+
+/// Build a `BridgeTrackingPacket` directly from `&VrTrackingState` without cloning heap-owned
+/// fields (`MotionTrackerSnapshot` maps, `BodyTrackingSnapshot` vectors, `FaceTrackingSnapshot`).
+fn build_bridge_packet_from_state(
+    st: &VrTrackingState,
+    model: crate::vr::controller_offset::ControllerModel,
+    now: std::time::Instant,
+) -> BridgeTrackingPacket {
+    let mut eff_cal = st.space_calibration;
+    if st.tracking_origin == TrackingOriginLevel::EyeLevel && st.local_space_height > 0.1 {
+        eff_cal.height_offset_m += st.local_space_height;
+    }
+
+    let mut hmd_pos = st.hmd.position;
+    let mut hmd_rot = st.hmd.orientation;
+    let mut hmd_lin_vel = st.hmd.linear_velocity;
+    if st.hmd.active {
+        st.hmd_adjustment.apply_to_pose(&mut hmd_pos, &mut hmd_rot);
+    }
+    eff_cal.apply_to_point_and_rot(&mut hmd_pos, Some(&mut hmd_rot), Some(&mut hmd_lin_vel));
+
+    let transform_controller = |pose: &PoseSnapshot,
+                                adj: &crate::vr::session::PoseAdjustment,
+                                left: bool| {
+        let active = pose.is_active_at(now);
+        let mut pos = pose.position;
+        let mut rot = pose.orientation;
+        let mut lin_vel = pose.linear_velocity;
+        if active {
+            adj.apply_to_pose(&mut pos, &mut rot);
+            eff_cal.apply_to_point_and_rot(&mut pos, Some(&mut rot), Some(&mut lin_vel));
+        }
+        crate::vr::controller_offset::apply(&model.offset(left), &mut pos, &mut rot);
+        (active, pos, rot, lin_vel)
+    };
+
+    let (left_active, left_pos, left_rot, left_lin_vel) =
+        transform_controller(&st.left_controller_pose, &st.left_ctrl_adjustment, true);
+    let (right_active, right_pos, right_rot, right_lin_vel) =
+        transform_controller(&st.right_controller_pose, &st.right_ctrl_adjustment, false);
+
+    let steamvr_gaze = st.eye.steamvr_gaze_dir();
+    let body_active = st.body_tracking.is_active_at(now);
+
+    BridgeTrackingPacket {
+        magic: BRIDGE_MAGIC,
+        version: BRIDGE_VERSION,
+        timestamp_ns: st.hmd.timestamp_ns,
+        hmd_active: u32::from(st.hmd.active),
+        hmd_pos,
+        hmd_rot,
+        hmd_lin_vel,
+        hmd_ang_vel: st.hmd.angular_velocity,
+        ipd: st.ipd,
+        refresh_rate: st.refresh_rate.clamp(30.0, 144.0),
+        eye_width: st.render_eye_width.clamp(320, 8192) & !1,
+        eye_height: st.render_eye_height.clamp(320, 8192) & !1,
+        dp_mode: st.dp_mode,
+        dp_rotation: st.dp_rotation,
+        enc_codec: st.enc_codec,
+        enc_bitrate_kbps: st.enc_bitrate_kbps,
+        enc_force_idr_seq: st.enc_force_idr_seq,
+        enc_aadt_mode: st.enc_aadt_mode,
+        left_gaze: st.eye.left_gaze_2d,
+        right_gaze: st.eye.right_gaze_2d,
+        left_fov: [
+            st.left_fov.left,
+            st.left_fov.right,
+            st.left_fov.up,
+            st.left_fov.down,
+        ],
+        right_fov: [
+            st.right_fov.left,
+            st.right_fov.right,
+            st.right_fov.up,
+            st.right_fov.down,
+        ],
+        left_active: u32::from(left_active),
+        left_pos,
+        left_rot,
+        left_lin_vel,
+        left_ang_vel: st.left_controller_pose.angular_velocity,
+        left_buttons: if left_active { st.left_controller.state_bitmask } else { 0 },
+        left_joy_x: if left_active { st.left_controller.joystick_x } else { 0.0 },
+        left_joy_y: if left_active { st.left_controller.joystick_y } else { 0.0 },
+        left_trigger: if left_active { st.left_controller.trigger } else { 0.0 },
+        left_grip: if left_active { st.left_controller.grip } else { 0.0 },
+        right_active: u32::from(right_active),
+        right_pos,
+        right_rot,
+        right_lin_vel,
+        right_ang_vel: st.right_controller_pose.angular_velocity,
+        right_buttons: if right_active { st.right_controller.state_bitmask } else { 0 },
+        right_joy_x: if right_active { st.right_controller.joystick_x } else { 0.0 },
+        right_joy_y: if right_active { st.right_controller.joystick_y } else { 0.0 },
+        right_trigger: if right_active { st.right_controller.trigger } else { 0.0 },
+        right_grip: if right_active { st.right_controller.grip } else { 0.0 },
+        left_hand: bridge_hand_from_state(&st.left_hand, &eff_cal, now),
+        right_hand: bridge_hand_from_state(&st.right_hand, &eff_cal, now),
+        eye_to_head_valid: u32::from(st.eye_to_head_valid),
+        eye_to_head_pad: 0,
+        left_eye_pos: st.left_eye_pos,
+        left_eye_rot: st.left_eye_rot,
+        right_eye_pos: st.right_eye_pos,
+        right_eye_rot: st.right_eye_rot,
+        tracking_origin: st.tracking_origin as u32,
+        local_space_height: st.local_space_height,
+        hmd_battery: if (0..=100).contains(&st.hmd_battery_percent) {
+            st.hmd_battery_percent as f32 / 100.0
+        } else {
+            f32::NAN
+        },
+        left_battery: if (0..=100).contains(&st.left_controller.battery_percent) {
+            st.left_controller.battery_percent as f32 / 100.0
+        } else {
+            f32::NAN
+        },
+        right_battery: if (0..=100).contains(&st.right_controller.battery_percent) {
+            st.right_controller.battery_percent as f32 / 100.0
+        } else {
+            f32::NAN
+        },
+        battery_pad: 0,
+        left_lin_acc: st.left_controller_pose.linear_acceleration,
+        right_lin_acc: st.right_controller_pose.linear_acceleration,
+        gaze_valid: u32::from(steamvr_gaze.is_some()),
+        gaze_dir: steamvr_gaze.unwrap_or([0.0, 0.0, -1.0]),
+        body_trackers: std::array::from_fn(|slot| {
+            let j_idx = BODY_TRACKER_JOINTS[slot];
+            let enabled = (st.body_tracking.enabled_tracker_mask & (1u32 << slot)) != 0;
+            let mapped = st.motion_trackers.roles[slot];
+            let (mut j, mapped_fresh) = if let Some(id) = mapped {
+                match st.motion_trackers.pose_at(id, now) {
+                    Some(p) => (p, true),
+                    None => (Default::default(), false),
+                }
+            } else {
+                (st.body_tracking.joints[j_idx], false)
+            };
+            if mapped_fresh || (mapped.is_none() && body_active && j.valid) {
+                eff_cal.apply_to_point_and_rot(&mut j.pos, Some(&mut j.rot), Some(&mut j.lin_vel));
+            }
+            let valid = j.valid && (mapped.is_some() || body_active);
+            let active = enabled && valid;
+            BridgeBodyTrackerData {
+                active: u32::from(active),
+                joint_type: j_idx as u32,
+                pos: j.pos,
+                rot: j.rot,
+                lin_vel: j.lin_vel,
+                ang_vel: j.ang_vel,
+                pad: 0,
+            }
+        }),
+    }
+}
+
+fn bridge_hand_from_state(
+    h: &HandSnapshot,
+    eff_cal: &SpaceCalibration,
+    now: std::time::Instant,
+) -> BridgeHandData {
+    if !h.is_active_at(now) {
+        return BridgeHandData {
+            active: 0,
+            aim_valid: 0,
+            aim_pos: h.aim_pos,
+            aim_rot: h.aim_rot,
+            ..Default::default()
+        };
+    }
+    let mut aim_pos = h.aim_pos;
+    let mut aim_rot = h.aim_rot;
+    if h.aim_valid {
+        eff_cal.apply_to_point_and_rot(&mut aim_pos, Some(&mut aim_rot), None);
+    }
+    let mut out = BridgeHandData {
+        active: 1,
+        aim_valid: u32::from(h.aim_valid) | (u32::from(h.menu_pressed) << 1),
+        aim_pos,
+        aim_rot,
+        pinch_index: h.pinch_index,
+        pinch_middle: h.pinch_middle,
+        pinch_ring: h.pinch_ring,
+        pinch_little: h.pinch_little,
+        grasp_value: h.grasp_value,
+        click_strength: h.click_strength,
+        joint_valid_mask: 0,
+        joint_pos: [[0.0; 3]; HAND_JOINT_COUNT],
+        joint_rot: [[0.0, 0.0, 0.0, 1.0]; HAND_JOINT_COUNT],
+    };
+    for (i, j) in h.joints.iter().enumerate() {
+        if j.valid {
+            let mut pos = j.pos;
+            let mut rot = j.rot;
+            eff_cal.apply_to_point_and_rot(&mut pos, Some(&mut rot), None);
+            out.joint_valid_mask |= 1u32 << i;
+            out.joint_pos[i] = pos;
+            out.joint_rot[i] = rot;
+        }
+    }
+    out
 }
 
 /// Memory-mapped reader for Vulkan captured SteamVR stereo frames (`vr-frames.shm`).
@@ -766,5 +875,153 @@ mod tests {
         assert_eq!(std::mem::size_of::<EncodedEyePacketHeader>(), 104);
         assert_eq!(std::mem::size_of::<BridgeHapticPacket>(), 20);
         assert_eq!(std::mem::size_of::<ShmFrameHeader>(), 128);
+    }
+
+    #[test]
+    fn zero_alloc_bridge_packet_matches_snapshot_path() {
+        use std::time::{Duration, Instant};
+
+        let hub = VrTrackingHub::new();
+        let now = Instant::now();
+        let fresh = Some(now);
+        let stale = now.checked_sub(Duration::from_secs(2));
+
+        let pkt = {
+            let mut st = VrTrackingState::default();
+            st.hmd.active = true;
+            st.hmd.timestamp_ns = 123_456_789;
+            st.hmd.position = [0.2, 1.5, -0.3];
+            st.hmd.orientation = [0.0, 0.1, 0.0, 0.9949874];
+            st.hmd.linear_velocity = [0.1, 0.2, 0.3];
+            st.hmd.angular_velocity = [0.4, 0.5, 0.6];
+            st.hmd_adjustment.x = 0.05;
+            st.hmd_adjustment.yaw = 10.0;
+
+            // Fresh left controller vs stale right controller
+            st.left_controller_pose.active = true;
+            st.left_controller_pose.last_updated = fresh;
+            st.left_controller_pose.position = [-0.2, 1.1, -0.4];
+            st.left_controller_pose.linear_velocity = [0.2, -0.1, 0.0];
+            st.left_ctrl_adjustment.z = -0.02;
+            st.left_controller.state_bitmask = 0x15;
+            st.left_controller.trigger = 0.8;
+            st.left_controller.battery_percent = 75;
+
+            st.right_controller_pose.active = true;
+            st.right_controller_pose.last_updated = stale;
+            st.right_controller_pose.position = [0.3, 1.1, -0.4];
+            st.right_controller.state_bitmask = 0xFF;
+            st.right_controller.trigger = 1.0;
+            st.right_controller.battery_percent = 50;
+
+            // Active hand + calibration
+            st.left_hand.active = true;
+            st.left_hand.last_updated = fresh;
+            st.left_hand.aim_valid = true;
+            st.left_hand.aim_pos = [0.1, 1.2, -0.3];
+            st.left_hand.joints[0].valid = true;
+            st.left_hand.joints[0].pos = [0.11, 1.21, -0.31];
+            st.right_hand.active = true;
+            st.right_hand.last_updated = stale;
+
+            st.tracking_origin = TrackingOriginLevel::EyeLevel;
+            st.local_space_height = 0.4;
+            st.space_calibration = SpaceCalibration {
+                yaw_offset_rad: 0.25,
+                pos_offset: [0.1, -0.05, 0.2],
+                height_offset_m: 0.15,
+            };
+
+            st.body_tracking.active = true;
+            st.body_tracking.last_updated = fresh;
+            st.body_tracking.joints[BODY_TRACKER_JOINTS[0]].valid = true;
+            st.body_tracking.joints[BODY_TRACKER_JOINTS[0]].pos = [0.0, 1.0, 0.0];
+            st.motion_trackers.roles[1] = Some(42);
+            st.motion_trackers.poses.insert(
+                42,
+                crate::vr::session::BodyJointSnapshot {
+                    valid: true,
+                    pos: [0.3, 0.4, 0.5],
+                    ..Default::default()
+                },
+            );
+            st.motion_trackers.updated.insert(42, now);
+
+            let model = hub.controller_model();
+            let direct = build_bridge_packet_from_state(&st, model, now);
+
+            // Reference: clone via snapshot logic
+            let mut snap = st;
+            if snap.left_controller_pose.expire_if_stale(now) {
+                snap.left_controller.clear_inputs();
+            }
+            if snap.right_controller_pose.expire_if_stale(now) {
+                snap.right_controller.clear_inputs();
+            }
+            snap.left_hand.expire_if_stale(now);
+            snap.right_hand.expire_if_stale(now);
+            snap.body_tracking.expire_if_stale(now);
+            snap.motion_trackers.expire(now);
+            snap.hmd_adjustment
+                .apply_to_pose(&mut snap.hmd.position, &mut snap.hmd.orientation);
+            snap.left_ctrl_adjustment.apply_to_pose(
+                &mut snap.left_controller_pose.position,
+                &mut snap.left_controller_pose.orientation,
+            );
+            let mut eff_cal = snap.space_calibration;
+            eff_cal.height_offset_m += snap.local_space_height;
+            eff_cal.apply_to_point_and_rot(
+                &mut snap.hmd.position,
+                Some(&mut snap.hmd.orientation),
+                Some(&mut snap.hmd.linear_velocity),
+            );
+            eff_cal.apply_to_point_and_rot(
+                &mut snap.left_controller_pose.position,
+                Some(&mut snap.left_controller_pose.orientation),
+                Some(&mut snap.left_controller_pose.linear_velocity),
+            );
+            eff_cal.apply_to_point_and_rot(
+                &mut snap.left_hand.aim_pos,
+                Some(&mut snap.left_hand.aim_rot),
+                None,
+            );
+            eff_cal.apply_to_point_and_rot(
+                &mut snap.left_hand.joints[0].pos,
+                Some(&mut snap.left_hand.joints[0].rot),
+                None,
+            );
+            if let Some(j) = snap.motion_trackers.poses.get_mut(&42) {
+                eff_cal.apply_to_point_and_rot(&mut j.pos, Some(&mut j.rot), Some(&mut j.lin_vel));
+            }
+            eff_cal.apply_to_point_and_rot(
+                &mut snap.body_tracking.joints[BODY_TRACKER_JOINTS[0]].pos,
+                Some(&mut snap.body_tracking.joints[BODY_TRACKER_JOINTS[0]].rot),
+                Some(&mut snap.body_tracking.joints[BODY_TRACKER_JOINTS[0]].lin_vel),
+            );
+            let (mut lpos, mut lrot) = (snap.left_controller_pose.position, snap.left_controller_pose.orientation);
+            let (mut rpos, mut rrot) = (snap.right_controller_pose.position, snap.right_controller_pose.orientation);
+            crate::vr::controller_offset::apply(&model.offset(true), &mut lpos, &mut lrot);
+            crate::vr::controller_offset::apply(&model.offset(false), &mut rpos, &mut rrot);
+            assert_eq!(direct.hmd_pos, snap.hmd.position);
+            assert_eq!(direct.hmd_rot, snap.hmd.orientation);
+            assert_eq!(direct.left_pos, lpos);
+            assert_eq!(direct.left_rot, lrot);
+            assert_eq!(direct.right_active, 0);
+            assert_eq!(direct.right_pos, rpos);
+            assert_eq!(direct.right_buttons, 0);
+            assert_eq!(direct.left_hand.active, 1);
+            assert_eq!(direct.right_hand.active, 0);
+            assert_eq!(direct.left_hand.joint_pos[0], snap.left_hand.joints[0].pos);
+            assert_eq!(
+                direct.body_trackers[0].pos,
+                snap.body_tracking.joints[BODY_TRACKER_JOINTS[0]].pos
+            );
+            assert_eq!(
+                direct.body_trackers[1].pos,
+                snap.motion_trackers.poses[&42].pos
+            );
+            direct
+        };
+        assert_eq!(pkt.magic, BRIDGE_MAGIC);
     }
 }

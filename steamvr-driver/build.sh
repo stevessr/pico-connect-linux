@@ -255,4 +255,8 @@ g++ -O2 -std=c++20 -Wall -Wextra -Werror \
   "${SCRIPT_DIR}/tests/vr_perf_options_test.cpp" -o "${OUT_DIR}/vr_perf_options_test"
 "${OUT_DIR}/vr_perf_options_test"
 
+g++ -O2 -std=c++20 -Wall -Wextra -Werror \
+  "${SCRIPT_DIR}/tests/streaming_pacing_test.cpp" -o "${OUT_DIR}/streaming_pacing_test"
+"${OUT_DIR}/streaming_pacing_test"
+
 ls -lh "${OUT_DIR}/driver_pico_linux.so" "${OUT_DIR}/libpico_vulkan_layer.so"
