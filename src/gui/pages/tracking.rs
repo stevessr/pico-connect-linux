@@ -208,6 +208,23 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         .find(|m| m.1 == c.vrcft_output_mode)
         .map_or("standalone", |m| m.0);
     let vrcft_ids = vrcft_modes.map(|m| (m.0, m.1));
+    // Gaze angle that moves the avatar's eyes all the way (`EyeX/Y` = ±1).
+    let eye_ranges: [(&'static str, f32, String); 5] = [
+        ("20", 20.0, "20°".into()),
+        ("25", 25.0, "25°".into()),
+        ("30", 30.0, "30°".into()),
+        ("40", 40.0, "40°".into()),
+        (
+            "raw",
+            0.0,
+            s.t("原始（VRCFT，45°）", "Raw (VRCFT, 45°)").to_owned(),
+        ),
+    ];
+    let eye_range_id = eye_ranges
+        .iter()
+        .find(|r| (r.1 - c.vrcft_eye_range_deg).abs() < 0.5)
+        .map_or("30", |r| r.0);
+    let eye_range_ids = eye_ranges.clone().map(|r| (r.0, r.1));
     let osc = group(
         k,
         "VRChat",
@@ -230,6 +247,32 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                         }
                     },
                 ),
+            ),
+            item(
+                k,
+                s.t("眼球转动满幅角度", "Eye look angle for full avatar range"),
+                select(
+                    s,
+                    k,
+                    layer,
+                    "vrcft-eye-range",
+                    eye_ranges.iter().map(|r| (r.0, r.2.clone())).collect(),
+                    eye_range_id,
+                    move |s, v| {
+                        if let Some(r) = eye_range_ids.iter().find(|r| r.0 == v) {
+                            s.cfg.vrcft_eye_range_deg = r.1;
+                            s.apply_vrcft_eye();
+                        }
+                    },
+                ),
+            ),
+            item(
+                k,
+                s.t("双眼视线同步", "Sync both eyes"),
+                switch(k, c.vrcft_eye_sync, |s| {
+                    s.cfg.vrcft_eye_sync = !s.cfg.vrcft_eye_sync;
+                    s.apply_vrcft_eye();
+                }),
             ),
             item(
                 k,
@@ -259,6 +302,17 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                             .on_press(|s: &mut Gui| s.apply_osc())
                             .build(k),
                     ),
+            ),
+            item(
+                k,
+                s.t(
+                    "重新查找 VRChat 并同步模型参数",
+                    "Find VRChat again and re-sync avatar parameters",
+                ),
+                Button::new(s.t("刷新 VRCFT", "Refresh VRCFT"))
+                    .variant(ButtonVariant::Outline)
+                    .on_press(|s: &mut Gui| s.refresh_vrcft())
+                    .build(k),
             ),
         ],
     );

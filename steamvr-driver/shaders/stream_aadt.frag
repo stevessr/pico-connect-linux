@@ -27,6 +27,7 @@ layout(push_constant) uniform StreamAadtPush {
     int large_size;    // 1 if render_width >= 3000 else 0
     int decode_srgb;   // 1 if source view is UNORM holding sRGB values (needs sRGB->linear before SRGB RT)
     int aadt_mode;     // 0 = ET-AADT + Fixed-AADT Curve 1, 1 = Fixed-AADT only (10.6.6 Curve 1/2), 2 = plain copy
+    int overlay;       // use straight-alpha filtering only for blended layers
 } pc;
 
 layout(location = 0) in vec2 in_uv;
@@ -106,12 +107,19 @@ vec3 srgb_to_linear(vec3 c) {
     return mix(lo, hi, step(vec3(0.04045), c));
 }
 
+// RGBA: alpha matters for overlay layers, which are blended over the scene.
 vec4 fetch_linear(vec2 uv) {
     vec4 rgba = clamp(texture(u_eye_tex, uv), vec4(0.0), vec4(1.0));
     if (pc.decode_srgb != 0) {
         rgba.rgb = srgb_to_linear(rgba.rgb);
     }
     return rgba;
+}
+
+// Averaging taps of an overlay must weight colour by alpha: a transparent texel's colour is
+// meaningless (often black) and would darken the overlay's edges.
+vec4 premul(vec4 c) {
+    return pc.overlay != 0 ? vec4(c.rgb * c.a, c.a) : c;
 }
 
 void main() {
@@ -159,7 +167,7 @@ void main() {
         const float o[2] = float[2](-0.25, 0.25);
         for (int j = 0; j < 2; ++j) {
             for (int i = 0; i < 2; ++i) {
-                acc += fetch_linear(clamp(sample_uv + dx * o[i] + dy * o[j], vec2(0.0), vec2(1.0)));
+                acc += premul(fetch_linear(clamp(sample_uv + dx * o[i] + dy * o[j], vec2(0.0), vec2(1.0))));
             }
         }
         acc *= 0.25;
@@ -168,10 +176,14 @@ void main() {
         const float o[4] = float[4](-0.375, -0.125, 0.125, 0.375);
         for (int j = 0; j < 4; ++j) {
             for (int i = 0; i < 4; ++i) {
-                acc += fetch_linear(clamp(sample_uv + dx * o[i] + dy * o[j], vec2(0.0), vec2(1.0)));
+                acc += premul(fetch_linear(clamp(sample_uv + dx * o[i] + dy * o[j], vec2(0.0), vec2(1.0))));
             }
         }
         acc *= 0.0625;
+    }
+    if (pc.overlay != 0 && max_span > 1.25) {
+        // Back to straight alpha for the SRC_ALPHA / ONE_MINUS_SRC_ALPHA blend.
+        acc.rgb = acc.a > 1e-5 ? acc.rgb / acc.a : vec3(0.0);
     }
 
     out_color = acc;

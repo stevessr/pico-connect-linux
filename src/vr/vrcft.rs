@@ -435,6 +435,9 @@ pub struct UnifiedData {
     /// `Eye.Combined()`: mean gaze and openness; `pupil_mm` is the dilation normalised over the
     /// range seen so far (0..1).
     pub combined: SingleEye,
+    /// Gaze for the avatar's `EyeX/Y` parameters (left, right, combined): the eye-tracker angle
+    /// over [`EyeOptions::param_range_deg`], so ±1 is a full look like the face-blendshape path.
+    pub param_gaze: [[f32; 2]; 3],
     pub shapes: [f32; UE_COUNT],
     /// Yaw, pitch, roll, x, y, z (`UnifiedHeadData`); PICO's module leaves it at zero.
     pub head: [f32; 6],
@@ -448,6 +451,7 @@ impl Default for UnifiedData {
             left: SingleEye::default(),
             right: SingleEye::default(),
             combined: SingleEye::default(),
+            param_gaze: [[0.0; 2]; 3],
             shapes: [0.0; UE_COUNT],
             head: [0.0; 6],
             eye_active: false,
@@ -675,6 +679,37 @@ fn tangent_gaze(v: [f32; 3]) -> Option<[f32; 2]> {
     Some([(v[0] / fwd).clamp(-1.0, 1.0), (v[1] / fwd).clamp(-1.0, 1.0)])
 }
 
+/// How the eye tracker's gaze reaches the avatar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EyeOptions {
+    /// Gaze angle sent as ±1 on the avatar's `EyeX/Y` parameters; `None` sends VRCFT's raw
+    /// tangent (±1 only at 45°, so most avatars barely move their eyes).
+    pub param_range_deg: Option<f32>,
+    /// Drive both eyes from the combined gaze: the per-eye samples disagree by their own noise
+    /// and dropouts, which looks cross-eyed on the avatar.
+    pub sync_eyes: bool,
+}
+
+impl Default for EyeOptions {
+    fn default() -> Self {
+        Self {
+            param_range_deg: Some(30.0),
+            sync_eyes: true,
+        }
+    }
+}
+
+impl EyeOptions {
+    fn param_gaze(&self, tangent: [f32; 2]) -> [f32; 2] {
+        match self.param_range_deg {
+            Some(range) if range > 1.0 => {
+                tangent.map(|t| (t.atan().to_degrees() / range).clamp(-1.0, 1.0))
+            }
+            _ => tangent,
+        }
+    }
+}
+
 /// Stateful PICO → Unified mapping (wink latch, cheek-puff smoothing, pupil range, last valid
 /// eye-tracker samples).
 #[derive(Debug, Default)]
@@ -686,9 +721,14 @@ pub struct PicoMapper {
     last_gaze: ([f32; 2], [f32; 2]),
     last_pupil_mm: (f32, f32),
     dilation: DilationRange,
+    eye_options: EyeOptions,
 }
 
 impl PicoMapper {
+    pub fn set_eye_options(&mut self, options: EyeOptions) {
+        self.eye_options = options;
+    }
+
     /// `Updater.ApplyWinkLatch`: hold the last clean wink while PICO's blink estimate collapses
     /// to a symmetric half-closed value.
     fn wink_latch(&mut self, bl: f32, br: f32) -> (f32, f32) {
@@ -750,11 +790,25 @@ impl PicoMapper {
         if has_eye {
             // The eye tracker beats the face tracker's look/blink blendshapes: those rest well
             // above zero on the Space Pro (half-shut eyes) and barely move with the gaze.
-            if let Some(g) = tangent_gaze(eye.left_gaze_dir) {
-                self.last_gaze.0 = g;
-            }
-            if let Some(g) = tangent_gaze(eye.right_gaze_dir) {
-                self.last_gaze.1 = g;
+            let left = tangent_gaze(eye.left_gaze_dir);
+            let right = tangent_gaze(eye.right_gaze_dir);
+            if self.eye_options.sync_eyes {
+                // Mean of the eyes tracked this frame (`combined_gaze_dir` keeps its default
+                // straight-ahead value when the headset does not send one).
+                let both = match (left, right) {
+                    (Some(l), Some(r)) => Some([(l[0] + r[0]) / 2.0, (l[1] + r[1]) / 2.0]),
+                    (one, other) => one.or(other),
+                };
+                if let Some(g) = both {
+                    self.last_gaze = (g, g);
+                }
+            } else {
+                if let Some(g) = left {
+                    self.last_gaze.0 = g;
+                }
+                if let Some(g) = right {
+                    self.last_gaze.1 = g;
+                }
             }
             d.left.gaze = self.last_gaze.0;
             d.right.gaze = self.last_gaze.1;
@@ -790,6 +844,14 @@ impl PicoMapper {
                     .clamp(-1.0, 1.0),
                 gaze_y(p(pico::EYE_LOOK_UP_R), p(pico::EYE_LOOK_DOWN_R)),
             ];
+            if self.eye_options.sync_eyes {
+                let g = [
+                    (d.left.gaze[0] + d.right.gaze[0]) / 2.0,
+                    (d.left.gaze[1] + d.right.gaze[1]) / 2.0,
+                ];
+                d.left.gaze = g;
+                d.right.gaze = g;
+            }
         }
 
         if has_face {
@@ -936,6 +998,12 @@ impl PicoMapper {
         }
 
         d.combined = self.dilation.combined(&d.left, &d.right);
+        d.param_gaze = if has_eye {
+            [d.left.gaze, d.right.gaze, d.combined.gaze].map(|g| self.eye_options.param_gaze(g))
+        } else {
+            // Face blendshapes already reach ±1 at a full look.
+            [d.left.gaze, d.right.gaze, d.combined.gaze]
+        };
         d
     }
 }
@@ -1164,9 +1232,9 @@ fn build_param_defs() -> Vec<ParamDef> {
     }
 
     // ---- v2 combined shapes (`UnifiedCombinedShapes`) ----
-    e_xy(&mut v, "v2/Eye", |d| d.combined.gaze);
-    e_xy(&mut v, "v2/EyeLeft", |d| d.left.gaze);
-    e_xy(&mut v, "v2/EyeRight", |d| d.right.gaze);
+    e_xy(&mut v, "v2/Eye", |d| d.param_gaze[2]);
+    e_xy(&mut v, "v2/EyeLeft", |d| d.param_gaze[0]);
+    e_xy(&mut v, "v2/EyeRight", |d| d.param_gaze[1]);
     v.push(e5("v2/PupilDilation", |d| d.combined.pupil_mm));
     v.push(e5("v2/PupilDiameterLeft", |d| d.left.pupil_mm * 0.1));
     v.push(e5("v2/PupilDiameterRight", |d| d.right.pupil_mm * 0.1));
@@ -1425,9 +1493,9 @@ fn build_param_defs() -> Vec<ParamDef> {
     }
 
     // ---- v1: legacy eye parameters (`EyeTrackingParams`) ----
-    e_xy(&mut v, "Eyes", |d| d.combined.gaze);
-    e_xy(&mut v, "LeftEye", |d| d.left.gaze);
-    e_xy(&mut v, "RightEye", |d| d.right.gaze);
+    e_xy(&mut v, "Eyes", |d| d.param_gaze[2]);
+    e_xy(&mut v, "LeftEye", |d| d.param_gaze[0]);
+    e_xy(&mut v, "RightEye", |d| d.param_gaze[1]);
     v.push(e5("LeftEyeWiden", |d| d.s(EyeWideLeft)));
     v.push(e5("RightEyeWiden", |d| d.s(EyeWideRight)));
     v.push(e5("EyeWiden", avg2(EyeWideLeft, EyeWideRight)));
@@ -2126,6 +2194,36 @@ mod tests {
         assert!((d.left.yaw_deg() - 20.0).abs() < 1e-3);
         assert!(d.left.pitch_deg().abs() < 1e-3);
         assert!(d.eye_active);
+    }
+
+    #[test]
+    fn synced_eyes_share_the_mean_gaze_and_params_use_the_range() {
+        let dir = |deg: f32| {
+            let r = deg.to_radians();
+            [r.sin(), 0.0, -r.cos()]
+        };
+        let eye = EyeTrackingSnapshot {
+            active: true,
+            left_gaze_dir: dir(10.0),
+            right_gaze_dir: dir(20.0),
+            ..EyeTrackingSnapshot::default()
+        };
+        let face = FaceTrackingSnapshot::default();
+        let mut m = PicoMapper::default();
+        let d = m.update(&face, &eye);
+        assert_eq!(d.left.gaze, d.right.gaze);
+        assert!((d.left.yaw_deg() - 15.0).abs() < 0.2);
+        // 15° of the default 30° range.
+        assert!((d.param_gaze[0][0] - 0.5).abs() < 0.01);
+
+        m.set_eye_options(EyeOptions {
+            param_range_deg: None,
+            sync_eyes: false,
+        });
+        let d = m.update(&face, &eye);
+        assert!((d.left.yaw_deg() - 10.0).abs() < 1e-3);
+        assert!((d.right.yaw_deg() - 20.0).abs() < 1e-3);
+        assert_eq!(d.param_gaze[0], d.left.gaze);
     }
 
     #[test]

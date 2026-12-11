@@ -1014,6 +1014,13 @@ pub struct VirtualInputDevice {
     /// alignment, so HMD `[0, 1]` stream coordinates map back to `[0, 1]` on the
     /// unpadded desktop/panel.
     stream_x_scales: HashMap<String, f32>,
+    /// uinput path: the displays `rects` were filled from, the layout cache generation they
+    /// came from, and when a background refresh was last requested. Outputs that are not
+    /// shared with the headset (e.g. the HMD's own DP output toggling for DP-VR) still move
+    /// the workspace, so the layout is re-checked while the pointer is in use.
+    layout_displays: Vec<DisplayInfo>,
+    layout_gen: u64,
+    layout_checked: Option<std::time::Instant>,
     passive_hover: bool,
     /// Latest valid position aimed by the headset (display id + normalized x/y).
     /// Updated from hover events even when `passive_hover` is `false`, so joystick scrolling
@@ -1104,6 +1111,9 @@ impl VirtualInputDevice {
             rects: HashMap::new(),
             bounds: None,
             stream_x_scales: HashMap::new(),
+            layout_displays: Vec::new(),
+            layout_gen: 0,
+            layout_checked: None,
             passive_hover: !native_pointer
                 || std::env::var("PICO_POINTER_HOVER").as_deref() == Ok("1"),
             last_aim: None,
@@ -1228,6 +1238,9 @@ impl VirtualInputDevice {
         } else {
             // Runs on the session event loop: never let a slow kscreen-doctor stall it.
             self.rects = super::display::detect_logical_rects_bounded(Duration::from_millis(400));
+            self.layout_gen = super::display::cached_logical_rects().0;
+            self.layout_displays = displays.to_vec();
+            self.layout_checked = Some(std::time::Instant::now());
             fill_missing_display_rects(&mut self.rects, displays);
         }
         self.bounds = LayoutBounds::from_rects(&self.rects);
@@ -1526,7 +1539,33 @@ impl VirtualInputDevice {
         false
     }
 
+    /// uinput path: pick up a newer cached layout, and ask for a fresh one every 2 s.
+    fn sync_layout(&mut self) {
+        // Only once `set_layout` has established a uinput layout.
+        let Some(checked) = self.layout_checked.filter(|_| !self.pointer.native()) else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if now.duration_since(checked) >= Duration::from_secs(2) {
+            self.layout_checked = Some(now);
+            super::display::request_logical_rects_refresh();
+        }
+        let (gen_, rects) = super::display::cached_logical_rects();
+        if gen_ == self.layout_gen {
+            return;
+        }
+        self.layout_gen = gen_;
+        let mut rects = rects;
+        fill_missing_display_rects(&mut rects, &self.layout_displays);
+        if rects != self.rects {
+            info!(?rects, "desktop layout changed; remapping pointer input");
+            self.bounds = LayoutBounds::from_rects(&rects);
+            self.rects = rects;
+        }
+    }
+
     fn aim(&mut self, id: &str, x: f32, y: f32) -> bool {
+        self.sync_layout();
         let mapped = self
             .outputs
             .get(id)
@@ -2695,6 +2734,9 @@ fn input_device_wheel_keycode_101_does_not_click_left_button() {
         outputs: HashMap::new(),
         rects: HashMap::new(),
         bounds: None,
+        layout_displays: Vec::new(),
+        layout_gen: 0,
+        layout_checked: None,
         passive_hover: false,
         last_aim: None,
         joystick: JoystickScroller::from_env(),
@@ -2761,6 +2803,9 @@ fn emulate_events(events: &[InputDeviceEvent]) -> Vec<Vec<(u16, u16, i32)>> {
         outputs: HashMap::new(),
         rects: HashMap::new(),
         bounds: None,
+        layout_displays: Vec::new(),
+        layout_gen: 0,
+        layout_checked: None,
         passive_hover: false,
         last_aim: None,
         joystick: JoystickScroller::from_env(),
@@ -2957,6 +3002,9 @@ fn emulate_frames(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, u16, i32
                 height: 1080,
             },
         )]),
+        layout_displays: Vec::new(),
+        layout_gen: 0,
+        layout_checked: None,
         bounds: LayoutBounds::from_rects(&HashMap::from([(
             "DP-1".to_string(),
             LogicalMonitorRect {
@@ -3117,6 +3165,9 @@ fn kde_uinput_path_carries_pointer_and_keyboard_together() {
         outputs: HashMap::new(),
         rects: HashMap::new(),
         bounds: None,
+        layout_displays: Vec::new(),
+        layout_gen: 0,
+        layout_checked: None,
         passive_hover: true,
         last_aim: None,
         joystick: JoystickScroller::from_env(),
@@ -3282,6 +3333,9 @@ fn kde_virtual_display_and_unmapped_uinput_aim_succeed() {
         pointer: Box::new(UinputPointer::default()),
         outputs: HashMap::new(),
         rects,
+        layout_displays: Vec::new(),
+        layout_gen: 0,
+        layout_checked: None,
         bounds,
         passive_hover: true,
         last_aim: None,
@@ -3415,6 +3469,9 @@ fn niri_test_device() -> (
         back_button_down: false,
         headset_keys: Default::default(),
         stream_x_scales: HashMap::new(),
+        layout_displays: Vec::new(),
+        layout_gen: 0,
+        layout_checked: None,
         pending: Vec::new(),
     };
     (dev, ops)
@@ -3803,6 +3860,9 @@ fn xr_shell_back_button_tracks_press_release_and_ignores_other_buttons() {
         back_button_down: false,
         headset_keys: Default::default(),
         stream_x_scales: HashMap::new(),
+        layout_displays: Vec::new(),
+        layout_gen: 0,
+        layout_checked: None,
         pending: Vec::new(),
     };
 

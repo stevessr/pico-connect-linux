@@ -525,6 +525,17 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                     s.push_audio_routing();
                 }),
             ),
+            item(
+                k,
+                s.t(
+                    "头显音频设备（断开后保留）",
+                    "Headset audio devices (kept after disconnect)",
+                ),
+                Button::new(s.t("移除", "Remove"))
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut Gui| s.remove_headset_audio_devices())
+                    .build(k),
+            ),
         ],
     );
 

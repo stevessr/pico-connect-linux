@@ -58,7 +58,7 @@ DP 信号固定是 `5176×2804@90`，每只眼占 `2588×2800`，上下各 2 行
 
 | 属性 | 作用 |
 | :--- | :--- |
-| `debug.pxr.dp.enable_partial_frame` | **推荐设为 `0`**，关闭**半帧拼接**。默认开启：一帧还在通过 DP 传输时，头显就先显示已收到的上半部分，下半部分沿用上一帧。帧节奏不稳（或刚进入 VR）时，这会表现为画面中间的**横向切割线**。设为 `0` 后只显示完整的帧。 |
+| `debug.pxr.dp.enable_partial_frame` | **推荐设为 `0`**，关闭**半帧拼接**。默认开启：一帧还在通过 DP 传输时，头显就先显示已收到的部分，其余部分沿用上一帧。帧节奏不稳（或刚进入 VR）时，这会表现为画面中的**竖向切割线**。设为 `0` 后只显示完整的帧。 |
 | `debug.pxr.dp.loglevel` | 设为 `5` 输出详细 DP 输入日志（`DPPartialManager`、`parseEyeFrameMeta ... tailValid=`）。 |
 | `debug.pxr.dp.dump_once` | 设为 `1` 把下一帧 DP 输入转储到 `/sdcard/dp_dump_left.bmp` / `dp_dump_right.bmp`（需要 loglevel 5）。 |
 
@@ -100,3 +100,6 @@ vrserver 环境变量：`PICO_DP_VK_DISPLAY=1`、`PICO_DP_KMS_TILED=1`（直接�
 - 头显端 USB-C 插头的朝向有影响（在 PICO Space Pro 上遇到）。朝某一面插入时，头显照样进入 DP Alt Mode 并拉高 HPD，
   但电脑始终检测不到显示器：`/sys/class/drm/card*-DP-*/status` 一直是 `disconnected`，驱动日志反复出现
   `0 leasable connector(s)`。把插头翻过来插即可。目前还不确定是线材还是头显的问题。
+- 其他显示器可能让 DP 链路起不来。同一块 RTX 4090 上还接着多台 4K 显示器时，头显以 8.1 Gbps × 4 通道做链路训练一直失败
+  （头显 `adb logcat`：`lt_log_summary ... trained=N lane_err=262140`），电脑端现象同上。拔掉一台显示器后立刻正常，
+  瓶颈在显卡的显示输出而不是线材。怀疑线材之前，先看头显日志里的 `trained=`。
