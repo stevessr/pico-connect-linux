@@ -20,7 +20,8 @@ cargo run --locked --release --bin pico-connect-linux -- --vr-source native-open
 When the native tracking listener is ready, PICO Connect reports PCVR connected
 over the headset's existing SteamVR protocol. It does not wait for a game to
 attach or start SteamVR. The headset must still request streaming before frames
-can be delivered.
+can be delivered. Stopping or closing the game does not report SteamVR as
+stopped; the ready host remains available until the native service shuts down.
 
 Connect the original PICO app over Wi-Fi, request VR streaming (still labelled “SteamVR” on the headset), then start the application with the following **per-game** Steam launch option, substituting the absolute directory of the experiment:
 
@@ -30,10 +31,22 @@ VR_OVERRIDE="/absolute/path/pico-connect-linux/native-openvr/build" %command%
 
 Make sure the directory is visible from Steam's container and that the client is the 64-bit build. Proton 11 applies `VR_OVERRIDE` only when it can read an OpenVR registry. If the default registry is missing, point `VR_PATHREG_OVERRIDE` at a private, per-game `openvrpaths.vrpath`; do not overwrite your normal runtime registration. Connect the headset before launching so Proton's background presence probe can find the tracking socket. Remove the launch option to revert. No DP-VR. `PICO_OPENVR_BINDINGS` can select a per-game binding JSON if the shipped Touch/Index bindings are insufficient.
 
+## Built-in VR Home
+
+With `--vr-source native-openvr`, request PCVR from the headset even before
+launching a game. The included 6DoF stereo waiting room renders a floor grid and
+a lit portal once live head tracking arrives. A valid game frame takes over;
+after 750 ms with no valid game frames, Home can return. Both use the same raw
+frame/encoding path and frame index. The room samples the negotiated AADT
+projection and caps its rendering at 30 Hz. Set `PICO_NATIVE_HOME=0` on the
+server command to disable it. This is a waiting room, not a Steam library,
+dashboard, or launcher. In `native-openvr-gpu` mode the PCVR ready handshake
+still works, but Home is not injected into the NVENC game stream.
+
 ## What is implemented
 
 - OpenVR loader factory, version-gated system, compositor and input vtables, including selected prior ABI versions from Valve headers when built with `OPENVR_ABI_DIR`. Unsupported IDs fail explicitly. Eye geometry, HMD and controller poses, basic action manifests, Touch/Index bindings (digital, analog, pose), and stale-tracking invalidation.
-- Per-eye Vulkan transfer-source RGBA8/BGRA8 texture readback during Submit, texture bounds, center-gaze AADT (legacy fixed and modern centered), preserved render-time pose and exact stereo pairing. One latest pending stereo frame and a deadline-limited local sender; Rust atomically reserves space in both encoder queues before publishing either eye. No test-scene fallback in native mode.
+- Per-eye Vulkan transfer-source RGBA8/BGRA8 texture readback during Submit, texture bounds, center-gaze AADT (legacy fixed and modern centered), preserved render-time pose and exact stereo pairing. One latest pending stereo frame and a deadline-limited local sender; Rust atomically reserves space in both encoder queues before publishing either eye. No generic SteamVR test-scene fallback in native mode.
 - The test launches a tiny native client through Valve's loader with two different real Vulkan eye images. It checks tracked pose, action bindings, paired bytes and the pose field over local IPC. A separate host-side check covers the two loader exports and the `IVRCompositor_028` background presence/extensions path used by Proton 11. These fixtures do not run Wine, VRChat, or headset firmware.
 
 ## NVIDIA GPU experiment

@@ -429,7 +429,7 @@ pub enum VrFrameSource {
     SteamVrOnly,
     /// Always render built-in 6DoF-reactive 3D test scene.
     TestScene,
-    /// Experimental native OpenVR compositor socket, with no fallback.
+    /// Experimental native OpenVR compositor socket with a built-in Home while idle.
     NativeOpenVr,
     /// NVIDIA Vulkan/CUDA NVENC path, no CPU readback fallback.
     NativeOpenVrGpu,
@@ -2563,7 +2563,7 @@ pub fn spawn_vr_stereo_streamer(
 
         if frame_source == VrFrameSource::NativeOpenVr {
             if let Err(e) = super::native_openvr::receive(
-                per_eye_cfg.width, per_eye_cfg.height, left_raw_tx, right_raw_tx, fb_stop_rx,
+                per_eye_cfg.width, per_eye_cfg.height, left_raw_tx, right_raw_tx, Arc::clone(&hub), fb_stop_rx,
             ).await { warn!(%e, "native OpenVR frame receiver failed"); }
             return;
         }

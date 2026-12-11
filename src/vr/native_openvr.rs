@@ -1,5 +1,11 @@
 //! Opt-in compositor-to-encoder hand-off. No SteamVR SHM or synthetic frames.
-use std::{io, os::unix::fs::MetadataExt, path::PathBuf, time::Duration};
+use std::{
+    io,
+    os::unix::fs::MetadataExt,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use tokio::{
     io::AsyncReadExt,
@@ -9,7 +15,11 @@ use tokio::{
 
 use crate::media::dynamic_packet::PoseHeader;
 
-use super::{session::FramePoseMeta, steamvr_bridge::pico_data_dir};
+use super::{
+    home::{FPS, Home},
+    session::{FramePoseMeta, VrTrackingHub},
+    steamvr_bridge::pico_data_dir,
+};
 
 const HEADER: usize = 64;
 pub fn tracking_path() -> PathBuf {
@@ -85,11 +95,36 @@ pub async fn bind_local(path: &std::path::Path) -> io::Result<UnixListener> {
     }
 }
 
-pub async fn receive(
+const GAME_IDLE: Duration = Duration::from_millis(750);
+
+fn show_home(last_game: Option<Instant>, now: Instant) -> bool {
+    last_game.is_none_or(|last| now.saturating_duration_since(last) >= GAME_IDLE)
+}
+
+fn enqueue_pair(
+    left: &mpsc::Sender<(Vec<u8>, FramePoseMeta)>,
+    right: &mpsc::Sender<(Vec<u8>, FramePoseMeta)>,
+    pair: [Vec<u8>; 2],
+    mut meta: FramePoseMeta,
+    index: &mut u32,
+) -> bool {
+    let (Ok(lp), Ok(rp)) = (left.try_reserve(), right.try_reserve()) else {
+        return false;
+    };
+    let [a, b] = pair;
+    meta.frame_index = *index;
+    *index = index.wrapping_add(1).max(1);
+    lp.send((a, meta));
+    rp.send((b, meta));
+    true
+}
+
+pub(super) async fn receive(
     width: u32,
     height: u32,
     left: mpsc::Sender<(Vec<u8>, FramePoseMeta)>,
     right: mpsc::Sender<(Vec<u8>, FramePoseMeta)>,
+    hub: Arc<VrTrackingHub>,
     mut stop: watch::Receiver<bool>,
 ) -> io::Result<()> {
     if !(1..=4096).contains(&width) || !(1..=4096).contains(&height) {
@@ -103,13 +138,46 @@ pub async fn receive(
     let bound = std::fs::symlink_metadata(&path)?;
     let bytes = width as usize * height as usize * 4;
     let mut index = 1u32;
+    let mut last_game = None;
+    let mut displaying_home = false;
+    let enabled = std::env::var("PICO_NATIVE_HOME").as_deref() != Ok("0");
+    let mut home = Home::default();
+    let mut tick = tokio::time::interval(Duration::from_nanos(1_000_000_000 / u64::from(FPS)));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tracing::info!(?path, width, height, "native OpenVR frames ready");
     while !*stop.borrow() {
         let (mut peer, _) = tokio::select! {
+            biased;
             _ = stop.changed() => break,
             accepted = listener.accept() => match accepted { Ok(x) => x, Err(e) => {
                 tracing::warn!(%e, "native OpenVR accept failed"); break;
             } },
+            _ = tick.tick(), if enabled => {
+                if !show_home(last_game, Instant::now()) || left.capacity() == 0 || right.capacity() == 0 {
+                    continue;
+                }
+                let state = hub.snapshot();
+                let meta = FramePoseMeta {
+                    frame_index: 0,
+                    pose: PoseHeader { orientation: state.hmd.orientation, position: state.hmd.position },
+                    pose_ts: state.hmd.timestamp_ns,
+                    capture_ns: super::session::now_ns(),
+                    gaze: [0.5, 0.5],
+                };
+                let Ok((next_home, pair)) = tokio::task::spawn_blocking(move || {
+                    let pair = home.render(width as usize, height as usize, &state);
+                    (home, pair)
+                }).await else { break };
+                home = next_home;
+                if !*stop.borrow() && let Some(pair) = pair
+                    && enqueue_pair(&left, &right, pair, meta, &mut index)
+                    && !displaying_home
+                {
+                    displaying_home = true;
+                    tracing::info!("native VR Home active");
+                }
+                continue;
+            },
         };
         if !peer
             .peer_cred()
@@ -129,19 +197,17 @@ pub async fn receive(
                 Some((a,b,meta))
             }) => f.ok().flatten(),
         };
-        let Some((a, b, mut meta)) = frame else {
+        let Some((a, b, meta)) = frame else {
             continue;
         };
         let capture_age = super::session::now_ns().saturating_sub(meta.capture_ns);
         if !(0..=150_000_000).contains(&capture_age) {
             continue;
         }
-        // Reserve both eyes before publishing either. A slow eye drops the pair.
-        if let (Ok(lp), Ok(rp)) = (left.try_reserve(), right.try_reserve()) {
-            meta.frame_index = index;
-            index = index.wrapping_add(1).max(1);
-            lp.send((a, meta));
-            rp.send((b, meta));
+        last_game = Some(Instant::now());
+        if enqueue_pair(&left, &right, [a, b], meta, &mut index) && displaying_home {
+            displaying_home = false;
+            tracing::info!("native OpenVR game took over VR Home");
         }
     }
     if std::fs::symlink_metadata(&path)
@@ -150,4 +216,64 @@ pub async fn receive(
         let _ = std::fs::remove_file(path);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod home_tests {
+    use super::*;
+
+    #[test]
+    fn native_home_and_game_share_atomic_eye_admission() {
+        let (left, mut lrx) = mpsc::channel(1);
+        let (right, mut rrx) = mpsc::channel(1);
+        let frame = FramePoseMeta {
+            frame_index: 0,
+            pose: PoseHeader {
+                orientation: [0., 0., 0., 1.],
+                position: [0.; 3],
+            },
+            pose_ts: 1,
+            capture_ns: 2,
+            gaze: [0.5; 2],
+        };
+        let mut next = 1;
+        assert!(enqueue_pair(
+            &left,
+            &right,
+            [vec![1], vec![2]],
+            frame,
+            &mut next
+        ));
+        assert_eq!(lrx.try_recv().unwrap().1.frame_index, 1);
+        assert!(!enqueue_pair(
+            &left,
+            &right,
+            [vec![3], vec![4]],
+            frame,
+            &mut next
+        ));
+        assert!(lrx.try_recv().is_err());
+        assert_eq!(rrx.try_recv().unwrap().1.frame_index, 1);
+        assert!(enqueue_pair(
+            &left,
+            &right,
+            [vec![3], vec![4]],
+            frame,
+            &mut next
+        ));
+        assert_eq!(lrx.try_recv().unwrap().1.frame_index, 2);
+        assert_eq!(rrx.try_recv().unwrap().1.frame_index, 2);
+    }
+
+    #[test]
+    fn native_home_yields_to_game_until_idle() {
+        let now = Instant::now();
+        assert!(show_home(None, now));
+        assert!(!show_home(Some(now), now));
+        assert!(!show_home(
+            Some(now),
+            now + GAME_IDLE - Duration::from_millis(1)
+        ));
+        assert!(show_home(Some(now), now + GAME_IDLE));
+    }
 }

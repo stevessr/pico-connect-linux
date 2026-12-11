@@ -3945,6 +3945,10 @@ impl PeerSession {
                     &resp,
                 )
                 .await?;
+                if self.cfg.vr_frame_source.is_native_openvr() {
+                    // Stopping the headset stream never stops the native host.
+                    self.publish_pico_vr_state().await;
+                }
             }
             event_types::START_STEAMVR_STREAMING_REQ => {
                 let req = StartSteamVrStreamingRequest::decode(em.contents.as_slice())?;
@@ -6430,6 +6434,16 @@ mod native_backend_handshake_tests {
                 SteamVrState::KSteamVrStateConnected as i32);
             assert!(peer.active_vr.is_none(), "ready does not mean frame streaming");
             assert!(!status.read().unwrap().steamvr_driver_connected);
+            let (stop_tx, stopped) = watch::channel(false);
+            peer.active_vr = Some(ActiveStreamGroup { stop_tx, channels: vec![] });
+            let stop = make_event_message(event_types::STOP_STEAMVR_DRIVER_REQ, &StopSteamVrDriverRequest::default());
+            peer.handle_pico_connect_event(stop, None, 17).await.unwrap();
+            take_event(&mut rx, event_types::STOP_STEAMVR_DRIVER_RESP).await;
+            let update = take_event(&mut rx, event_types::UPDATE_STEAMVR_STATE).await;
+            assert_eq!(UpdateSteamVrStateEvent::decode(update.contents.as_slice()).unwrap().steamvr_state,
+                SteamVrState::KSteamVrStateConnected as i32);
+            assert!(*stopped.borrow());
+            assert!(peer.active_vr.is_none());
         }
     }
 }
