@@ -3469,6 +3469,9 @@ fn niri_test_device() -> (
         back_button_down: false,
         headset_keys: Default::default(),
         stream_x_scales: HashMap::new(),
+        layout_displays: Vec::new(),
+        layout_gen: 0,
+        layout_checked: None,
         pending: Vec::new(),
     };
     (dev, ops)
@@ -3857,6 +3860,9 @@ fn xr_shell_back_button_tracks_press_release_and_ignores_other_buttons() {
         back_button_down: false,
         headset_keys: Default::default(),
         stream_x_scales: HashMap::new(),
+        layout_displays: Vec::new(),
+        layout_gen: 0,
+        layout_checked: None,
         pending: Vec::new(),
     };
 
