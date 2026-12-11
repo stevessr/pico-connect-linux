@@ -321,7 +321,7 @@ struct Args {
     #[arg(long)]
     no_usb: bool,
 
-    /// Network priority policy between wired USB and wireless Wi-Fi/TCP (default: wired-first)
+    /// Network priority policy between wired (USB / wired Ethernet) and wireless Wi-Fi/TCP (default: wired-first)
     #[arg(long, value_enum, default_value_t = NetworkPriorityArg::WiredFirst)]
     network_priority: NetworkPriorityArg,
 
@@ -485,7 +485,7 @@ const ZH_CN_ARG_HELP: &[(&str, &str)] = &[
     ("keep_pc_audio", "串流时同时保留电脑本机音频输出（默认仅头显输出）"),
     ("keep_pc_mic", "串流时保留电脑默认麦克风（默认切换为头显麦克风）"),
     ("no_usb", "禁用自动 USB 批量传输监听"),
-    ("network_priority", "有线 USB 与无线 Wi-Fi/TCP 的网络优先策略（默认 wired-first：有线优先）"),
+    ("network_priority", "有线（USB 与有线以太网）和无线 Wi-Fi/TCP 的网络优先策略（默认 wired-first：有线优先）"),
     ("vr_ipc_socket", "输出 6DoF 与面部/眼动追踪 JSON Lines 的本地 Unix 套接字路径"),
     ("install_steamvr", "安装并注册 SteamVR Linux OpenVR 驱动后退出"),
     ("with_vk_layer", "与 --install-steamvr 联用时，同时安装可选的传统 Vulkan 隐式捕获层"),

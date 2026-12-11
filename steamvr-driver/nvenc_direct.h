@@ -409,9 +409,16 @@ public:
     bool SignalStereoTimeline(unsigned slot,uint64_t value) {
         if(slot>1||!value||!stereo_timeline_[slot]||!PushCtx())return false;
         TimelineSignalParams params{};params.params.value=value;
-        void* strm=HasPerEyeCudaStreams()?eyes_[0].cu_stream:nullptr;
-        bool ok=timeline_signal_(&stereo_timeline_[slot],&params,1,strm)==CUDA_SUCCESS;
-        if(ok)ok=timeline_sync_(strm)==CUDA_SUCCESS;
+        bool ok=true;
+        if(HasPerEyeCudaStreams()) {
+            // Ensure both eyes' CUDA stream work has finished before signaling slot reuse.
+            ok=timeline_sync_(eyes_[1].cu_stream)==CUDA_SUCCESS &&
+               timeline_signal_(&stereo_timeline_[slot],&params,1,eyes_[0].cu_stream)==CUDA_SUCCESS &&
+               timeline_sync_(eyes_[0].cu_stream)==CUDA_SUCCESS;
+        } else {
+            ok=timeline_signal_(&stereo_timeline_[slot],&params,1,nullptr)==CUDA_SUCCESS &&
+               timeline_sync_(nullptr)==CUDA_SUCCESS;
+        }
         PopCtx();return ok;
     }
 
@@ -841,7 +848,9 @@ private:
             return false;
         }
 
-        if (!desktop_pitch_ && pfn_cu_stream_create_ && pfn_cu_stream_destroy_ && nv_fns_.nvEncSetIOCudaStreams) {
+        const char* cuda_streams_env = std::getenv("PICO_VR_CUDA_STREAMS");
+        const bool enable_cuda_streams = cuda_streams_env && cuda_streams_env[0] == '1';
+        if (enable_cuda_streams && !desktop_pitch_ && pfn_cu_stream_create_ && pfn_cu_stream_destroy_ && nv_fns_.nvEncSetIOCudaStreams) {
             if (pfn_cu_stream_create_(&s.cu_stream, 1u /* CU_STREAM_NON_BLOCKING */) == CUDA_SUCCESS && s.cu_stream) {
                 if (nv_fns_.nvEncSetIOCudaStreams(s.encoder, &s.cu_stream, &s.cu_stream) != NV_ENC_SUCCESS) {
                     pfn_cu_stream_destroy_(s.cu_stream);

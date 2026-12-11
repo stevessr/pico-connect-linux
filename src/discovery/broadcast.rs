@@ -101,7 +101,7 @@ pub fn spawn_udp_broadcast_discovery(
             };
             let announce_bytes = announce.encode_to_vec();
 
-            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            let mut interval = tokio::time::interval(Duration::from_millis(800));
             let mut buf = vec![0u8; 4096];
 
             loop {

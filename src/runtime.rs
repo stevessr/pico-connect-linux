@@ -25,7 +25,8 @@ use crate::proto::ps_rpc::pico_connect::{DisplayInfo, InputDeviceEvent};
 use crate::session::{PeerSession, ServerConfig};
 use crate::transport::TransportPacket;
 use crate::transport::tcp::{
-    PeerSender, TcpReconnectRegistry, accept_tcp_with_reconnect, connect_tcp,
+    PeerSender, TcpReconnectRegistry, accept_tcp_with_reconnect,
+    connect_tcp_with_wired_preference,
 };
 use crate::transport::usb::spawn_usb_watcher;
 use crate::vr::face_tracking::FaceTrackingMode;
@@ -39,8 +40,8 @@ const MAX_LOG_LINES: usize = 250;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NetworkPriority {
-    /// Prefer wired (USB) connection; fall back to wireless (TCP/Wi-Fi) if no USB session is active,
-    /// and preempt an active wireless session if USB connects.
+    /// Prefer wired (USB, and wired Ethernet over Wi-Fi for LAN TCP) connection; fall back to
+    /// wireless (TCP/Wi-Fi) if no USB session is active, and preempt an active wireless session if USB connects.
     #[default]
     WiredFirst,
     /// Prefer wireless (TCP/Wi-Fi) connection; fall back to USB if no wireless session is active,
@@ -1052,8 +1053,10 @@ pub async fn start_server_runtime(
                         );
                         let ready_tx = tcp_ready_tx.clone();
                         let dialed = Arc::clone(&dialed_peers);
+                        let prefer_wired =
+                            matches!(priority, NetworkPriority::WiredFirst | NetworkPriority::WiredOnly);
                         tokio::spawn(async move {
-                            match connect_tcp(peer.addr).await {
+                            match connect_tcp_with_wired_preference(peer.addr, prefer_wired).await {
                                 Ok((sender, rx)) => {
                                     if ready_tx.send((sender, rx, true, Some(peer.addr))).await.is_err()
                                         && let Ok(mut set) = dialed.lock()

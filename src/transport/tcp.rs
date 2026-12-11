@@ -976,6 +976,7 @@ enum ReconnectMode {
     Client {
         addr: SocketAddr,
         token: u64,
+        prefer_wired: bool,
     },
 }
 
@@ -1108,15 +1109,121 @@ pub fn spawn_tcp_transport(
     spawn_tcp_transport_internal(stream, peer_addr, ReconnectMode::Disabled)
 }
 
+#[cfg(target_os = "linux")]
+fn find_wired_ethernet_for_ipv4(target: std::net::Ipv4Addr) -> Option<(String, std::net::Ipv4Addr)> {
+    use std::ffi::CStr;
+    use std::net::Ipv4Addr;
+    use std::path::Path;
+
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
+        return None;
+    }
+
+    let target_bits = u32::from(target);
+    let mut cur = ifap;
+    let mut found = None;
+
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+
+        let flags = ifa.ifa_flags as libc::c_int;
+        let up_running = (flags & libc::IFF_UP) != 0 && (flags & libc::IFF_RUNNING) != 0;
+        let is_virt = (flags & libc::IFF_LOOPBACK) != 0 || (flags & libc::IFF_POINTOPOINT) != 0;
+        if !up_running || is_virt || ifa.ifa_name.is_null() || ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
+            continue;
+        }
+        let family = unsafe { (*ifa.ifa_addr).sa_family as libc::c_int };
+        let mask_family = unsafe { (*ifa.ifa_netmask).sa_family as libc::c_int };
+        if family != libc::AF_INET || mask_family != libc::AF_INET {
+            continue;
+        }
+
+        let addr_in = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+        let mask_in = unsafe { &*(ifa.ifa_netmask as *const libc::sockaddr_in) };
+        let if_ip = Ipv4Addr::from(u32::from_be(addr_in.sin_addr.s_addr));
+        let mask = Ipv4Addr::from(u32::from_be(mask_in.sin_addr.s_addr));
+        let mask_bits = u32::from(mask);
+        if mask_bits == 0 || (u32::from(if_ip) & mask_bits) != (target_bits & mask_bits) {
+            continue;
+        }
+
+        let Ok(name) = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_str() else {
+            continue;
+        };
+        let sys_net = Path::new("/sys/class/net").join(name);
+        if sys_net.join("device").exists() && !sys_net.join("wireless").exists() {
+            found = Some((name.to_string(), if_ip));
+            break;
+        }
+    }
+
+    unsafe { libc::freeifaddrs(ifap) };
+    found
+}
+
+#[cfg(not(target_os = "linux"))]
+fn find_wired_ethernet_for_ipv4(_target: std::net::Ipv4Addr) -> Option<(String, std::net::Ipv4Addr)> {
+    None
+}
+
+async fn connect_tcp_stream(addr: SocketAddr, prefer_wired: bool) -> std::io::Result<TcpStream> {
+    if prefer_wired
+        && let SocketAddr::V4(v4) = addr
+        && let Some((ifname, local_ip)) = find_wired_ethernet_for_ipv4(*v4.ip())
+    {
+        match tokio::net::TcpSocket::new_v4() {
+            Ok(sock) => {
+                #[cfg(target_os = "linux")]
+                if let Err(e) = sock.bind_device(Some(ifname.as_bytes())) {
+                    debug!(iface = %ifname, err = %e, "SO_BINDTODEVICE on wired NIC failed, continuing with source IP bind");
+                }
+                if let Err(e) = sock.bind(SocketAddr::from((local_ip, 0))) {
+                    debug!(iface = %ifname, local_ip = %local_ip, peer = %addr, err = %e, "failed to bind wired NIC source IP, falling back to default route");
+                } else {
+                    match sock.connect(addr).await {
+                        Ok(stream) => {
+                            info!(
+                                iface = %ifname,
+                                local_ip = %local_ip,
+                                peer = %addr,
+                                "{}",
+                                crate::i18n::tr("connected to PICO HMD via wired Ethernet interface", "已通过有线以太网网卡连接 PICO 头显")
+                            );
+                            return Ok(stream);
+                        }
+                        Err(e) => {
+                            debug!(iface = %ifname, local_ip = %local_ip, peer = %addr, err = %e, "wired Ethernet connect failed, falling back to default route");
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                debug!(iface = %ifname, peer = %addr, err = %e, "TcpSocket::new_v4 failed, falling back to default route");
+            }
+        }
+    }
+    TcpStream::connect(addr).await
+}
+
 /// Dial an HMD's TCP service port with automatic 17-byte `PRC1` reconnect hello & 5s transparent recovery.
 pub async fn connect_tcp(
     addr: SocketAddr,
+) -> Result<(PeerSender, mpsc::Receiver<TransportPacket>)> {
+    connect_tcp_with_wired_preference(addr, true).await
+}
+
+/// Dial an HMD's TCP service port, preferring a same-subnet wired Ethernet NIC when `prefer_wired` is true.
+pub async fn connect_tcp_with_wired_preference(
+    addr: SocketAddr,
+    prefer_wired: bool,
 ) -> Result<(PeerSender, mpsc::Receiver<TransportPacket>)> {
     // The 17-byte PRC1 reconnect hello is a v20.6.7 (Space Pro) extension. Headsets on the
     // older 10.6.6 protocol (PICO 4 Ultra) drop the connection as soon as they see it, so it is
     // opt-in via PICO_TCP_PRC1=1 rather than always sent.
     let prc1 = std::env::var("PICO_TCP_PRC1").as_deref() == Ok("1");
-    connect_tcp_with_prc1(addr, prc1).await
+    connect_tcp_with_prc1_and_wired(addr, prc1, prefer_wired).await
 }
 
 /// Dial an HMD with an explicit choice of the PRC1 reconnect hello.
@@ -1124,7 +1231,15 @@ pub async fn connect_tcp_with_prc1(
     addr: SocketAddr,
     prc1: bool,
 ) -> Result<(PeerSender, mpsc::Receiver<TransportPacket>)> {
-    let mut stream = TcpStream::connect(addr)
+    connect_tcp_with_prc1_and_wired(addr, prc1, true).await
+}
+
+async fn connect_tcp_with_prc1_and_wired(
+    addr: SocketAddr,
+    prc1: bool,
+    prefer_wired: bool,
+) -> Result<(PeerSender, mpsc::Receiver<TransportPacket>)> {
+    let mut stream = connect_tcp_stream(addr, prefer_wired)
         .await
         .with_context(|| format!("connecting to PICO HMD at {addr}"))?;
     configure_tcp_stream(&stream);
@@ -1143,7 +1258,11 @@ pub async fn connect_tcp_with_prc1(
     Ok(spawn_tcp_transport_internal(
         stream,
         addr,
-        ReconnectMode::Client { addr, token },
+        ReconnectMode::Client {
+            addr,
+            token,
+            prefer_wired,
+        },
     ))
 }
 
@@ -1655,7 +1774,11 @@ fn spawn_tcp_transport_internal(
                         break;
                     }
                 }
-                ReconnectMode::Client { addr, token } => {
+                ReconnectMode::Client {
+                    addr,
+                    token,
+                    prefer_wired,
+                } => {
                     warn!(
                         peer = %addr,
                         token = format_args!("{:#018x}", *token),
@@ -1673,7 +1796,7 @@ fn spawn_tcp_transport_internal(
                         }
                         let dial = tokio::select! {
                             _ = cur_in_tx.closed() => break,
-                            res = tokio::time::timeout(attempt_timeout, TcpStream::connect(*addr)) => res,
+                            res = tokio::time::timeout(attempt_timeout, connect_tcp_stream(*addr, *prefer_wired)) => res,
                         };
                         match dial {
                             Ok(Ok(mut s)) => {

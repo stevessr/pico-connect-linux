@@ -4894,42 +4894,7 @@ private:
                 if(ok)send_pair({nal_buf_l_.data(),nal_buf_l_.size(),idr_l},
                                 {nal_buf_r_.data(),nal_buf_r_.size(),idr_r});
             } else {
-                const int total_budget_ms=nvenc_second_buf_ ? 8 : 100;
-                std::chrono::steady_clock::time_point send_deadline{};
-                bool deadline_set=false;
-                bool sent_ok=true;
-                int64_t total_send_us=0;
-                ok=nvenc_.WithStereoBitstreamsPerEye(need_idr,encode_slot,
-                    [&](uint32_t eye,pico_nvenc::DirectStereoNvenc::BitstreamView v) {
-                        const auto now_tp=std::chrono::steady_clock::now();
-                        if(!deadline_set) {
-                            deadline_set=true;
-                            send_deadline=now_tp+std::chrono::milliseconds(total_budget_ms);
-                        }
-                        if(eye==0) { size_l=v.size; idr_l=v.idr; }
-                        else { size_r=v.size; idr_r=v.idr; }
-                        if(!sent_ok) return;
-                        const auto rem_ms=std::chrono::duration_cast<std::chrono::milliseconds>(send_deadline-now_tp).count();
-                        const int budget_ms=static_cast<int>(std::max<int64_t>(1,rem_ms));
-                        const int64_t enc_finish_ms=NowEpochMs();
-                        const float* gaze=eye?used_gaze_r:used_gaze_l;
-                        const bool eye_sent=SendEncodedEyeLocked(
-                            eye,fidx,cur_enc_codec,eye_w,eye_h,v.idr,
-                            job.pose_rot,job.pose_pos,gaze,job.pose_ts_ns,
-                            cap_ns,enc_start_ms,enc_finish_ms,{v.data,v.size},budget_ms);
-                        const auto send_us=std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now()-now_tp).count();
-                        total_send_us+=send_us;
-                        if(!eye_sent) sent_ok=false;
-                    });
-                if(ok && deadline_set) {
-                    sent=sent_ok && size_l>0 && size_r>0;
-                    socket_us_sum_.fetch_add(static_cast<uint64_t>(total_send_us),std::memory_order_relaxed);
-                    ++socket_samples_;
-                    if(sent) ++sent_pairs_; else ++socket_skips_;
-                }
-                enc_us=std::max<int64_t>(0,std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now()-t_enc_begin).count()-total_send_us);
+                ok=nvenc_.WithStereoBitstreams(need_idr,encode_slot,send_pair);
             }
             if(!sent)enc_sock_reconnected_=true;
             if(!ok) {
