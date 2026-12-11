@@ -287,16 +287,29 @@ pub struct ShmFrameHeader {
     pub _reserved: [u8; 72],
 }
 
-/// Spawn the binary Unix socket bridge server talking to `driver_pico_linux.so` inside `vrserver`.
+/// Spawn the binary Unix socket bridge. For SteamVR, readiness means
+/// a driver is connected; for native OpenVR it means the listener is bound.
+/// A native game normally connects only after the headset starts PCVR.
 pub fn spawn_steamvr_driver_bridge(
     native: bool,
     hub: Arc<VrTrackingHub>,
     haptic_tx: broadcast::Sender<ControllerVibrationEvent>,
-    driver_connected_tx: watch::Sender<bool>,
+    backend_ready_tx: watch::Sender<bool>,
+    stop_rx: watch::Receiver<bool>,
+) {
+    let sock_path = if native { super::native_openvr::tracking_path() } else { bridge_socket_path() };
+    spawn_tracking_socket_bridge(sock_path, native, hub, haptic_tx, backend_ready_tx, stop_rx);
+}
+
+fn spawn_tracking_socket_bridge(
+    sock_path: PathBuf,
+    native: bool,
+    hub: Arc<VrTrackingHub>,
+    haptic_tx: broadcast::Sender<ControllerVibrationEvent>,
+    backend_ready_tx: watch::Sender<bool>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
-        let sock_path = if native { super::native_openvr::tracking_path() } else { bridge_socket_path() };
         let bind = if native {
             super::native_openvr::bind_local(&sock_path).await
         } else {
@@ -315,6 +328,9 @@ pub fn spawn_steamvr_driver_bridge(
             .map(|m| (m.dev(), m.ino()));
         info!(path = %sock_path.display(), native, "{}", crate::i18n::tr("SteamVR OpenVR driver bridge socket listening", "SteamVR OpenVR 驱动桥接套接字正在监听"));
 
+        if native {
+            let _ = backend_ready_tx.send(true);
+        }
         let conn_gen = Arc::new(AtomicU64::new(0));
 
         loop {
@@ -329,11 +345,13 @@ pub fn spawn_steamvr_driver_bridge(
                         Ok((stream, _)) => {
                             if native && !stream.peer_cred().is_ok_and(|c| c.uid() == unsafe { libc::geteuid() }) { continue; }
                             let my_gen = conn_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                            info!(gen = my_gen, "{}", crate::i18n::tr("SteamVR driver_pico_linux.so connected!", "SteamVR driver_pico_linux.so 已连接！"));
-                            let _ = driver_connected_tx.send(true);
+                            debug!(gen = my_gen, native, "VR tracking client connected");
+                            if !native {
+                                let _ = backend_ready_tx.send(true);
+                            }
                             let hub_c = Arc::clone(&hub);
                             let hap_c = haptic_tx.clone();
-                            let conn_tx = driver_connected_tx.clone();
+                            let conn_tx = backend_ready_tx.clone();
                             let gen_c = Arc::clone(&conn_gen);
                             let mut conn_stop = stop_rx.clone();
 
@@ -494,10 +512,10 @@ pub fn spawn_steamvr_driver_bridge(
                                 }
 
                                 h_reader.abort();
-                                if gen_c.load(Ordering::Acquire) == my_gen {
+                                if !native && gen_c.load(Ordering::Acquire) == my_gen {
                                     let _ = conn_tx.send(false);
                                 }
-                                info!(gen = my_gen, "{}", crate::i18n::tr("SteamVR driver_pico_linux.so disconnected", "SteamVR driver_pico_linux.so 已断开"));
+                                debug!(gen = my_gen, native, "VR tracking client disconnected");
                             });
                         }
                         Err(e) => {
@@ -508,7 +526,7 @@ pub fn spawn_steamvr_driver_bridge(
                 }
             }
         }
-        let _ = driver_connected_tx.send(false);
+        let _ = backend_ready_tx.send(false);
         if let Some(id) = bound_id
             && std::fs::metadata(&sock_path)
                 .ok()
@@ -774,4 +792,31 @@ mod tests {
         assert_eq!(std::mem::size_of::<BridgeHapticPacket>(), 20);
         assert_eq!(std::mem::size_of::<ShmFrameHeader>(), 128);
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn native_backend_listener_stays_ready_after_game_disconnect() {
+    use tokio::net::UnixStream;
+
+    let dir = std::env::temp_dir().join(format!("pico-ready-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("t");
+    let (ready_tx, mut ready_rx) = watch::channel(false);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (haptics, _) = broadcast::channel(1);
+    spawn_tracking_socket_bridge(path.clone(), true, VrTrackingHub::new(),
+        haptics, ready_tx, stop_rx);
+    tokio::time::timeout(Duration::from_secs(1), ready_rx.wait_for(|ready| *ready))
+        .await.unwrap().unwrap();
+    let mut game = UnixStream::connect(&path).await.unwrap();
+    let mut packet = vec![0; std::mem::size_of::<BridgeTrackingPacket>()];
+    tokio::time::timeout(Duration::from_secs(1), game.read_exact(&mut packet))
+        .await.unwrap().unwrap();
+    drop(game);
+    assert!(tokio::time::timeout(Duration::from_millis(200), ready_rx.changed()).await.is_err());
+    stop_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), ready_rx.wait_for(|ready| !*ready))
+        .await.unwrap().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }

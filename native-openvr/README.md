@@ -17,6 +17,11 @@ native-openvr/test.sh
 cargo run --locked --release --bin pico-connect-linux -- --vr-source native-openvr
 ```
 
+When the native tracking listener is ready, PICO Connect reports PCVR connected
+over the headset's existing SteamVR protocol. It does not wait for a game to
+attach or start SteamVR. The headset must still request streaming before frames
+can be delivered.
+
 Connect the original PICO app over Wi-Fi, request VR streaming (still labelled “SteamVR” on the headset), then start the application with the following **per-game** Steam launch option, substituting the absolute directory of the experiment:
 
 ```text

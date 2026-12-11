@@ -199,7 +199,7 @@ pub enum TrackingControlCmd {
     /// Send Wayland/desktop mouse cursor style (`MouseCursorStyleEvent`) to HMD
     SetMouseCursorStyle(i32),
     /// Notify active HMD session(s) when SteamVR `driver_pico_linux.so` connects or disconnects
-    SteamVrDriverStateChanged(bool),
+    VrBackendStateChanged(bool),
     /// Live sync VR resolution / refresh rate / DP-VR settings from GUI to active PeerSession(s)
     UpdateVrConfig {
         dpvr_mode: bool,
@@ -241,6 +241,7 @@ pub struct RuntimeState {
     pub connected_peer: Option<ConnectedPeerInfo>,
     pub discovered_peers: Vec<DiscoveredPeer>,
     pub steamvr_driver_connected: bool,
+    pub native_openvr_ready: bool,
     pub pch_active: bool,
     pub pch_portal_status: String,
     /// True while a desktop Wayland portal dialog (e.g. KDE Create Virtual Display) is open,
@@ -273,6 +274,7 @@ impl Default for RuntimeState {
             connected_peer: None,
             discovered_peers: Vec::new(),
             steamvr_driver_connected: false,
+            native_openvr_ready: false,
             pch_active: false,
             pch_portal_status: "Inactive".to_string(),
             portal_dialog_active: false,
@@ -694,15 +696,24 @@ pub async fn start_server_runtime(
             }
         });
     }
-    // Start SteamVR OpenVR driver bridge socket (`~/.local/share/pico-connect-linux/vr-bridge.sock`)
-    let (driver_conn_tx, mut driver_conn_rx) = watch::channel(false);
+    // Native mode advertises PCVR only after the tracking listener can accept a game.
+    let (vr_ready_tx, mut vr_ready_rx) = watch::channel(false);
     spawn_steamvr_driver_bridge(
         native_openvr,
         Arc::clone(&vr_hub),
         haptic_tx.clone(),
-        driver_conn_tx,
+        vr_ready_tx,
         stop_rx.clone(),
     );
+    if native_openvr {
+        // Do not start advertising the native PCVR host if its local bridge
+        // failed to bind. Unlike SteamVR, it needs no driver connection.
+        vr_ready_rx.clone().wait_for(|ready| *ready).await
+            .map_err(|_| anyhow::anyhow!("native OpenVR tracking listener failed to start"))?;
+        if let Ok(mut st) = status.write() {
+            st.native_openvr_ready = true;
+        }
+    }
     {
         let st_c = Arc::clone(&status);
         let cmd_c = tracking_cmd_tx.clone();
@@ -713,24 +724,27 @@ pub async fn start_server_runtime(
                     res = stop_c.changed() => {
                         if res.is_err() || *stop_c.borrow() { break; }
                     }
-                    res = driver_conn_rx.changed() => {
+                    res = vr_ready_rx.changed() => {
                         if res.is_err() { break; }
-                        let connected = *driver_conn_rx.borrow();
+                        let connected = *vr_ready_rx.borrow();
                         if let Ok(mut guard) = st_c.write() {
-                            guard.steamvr_driver_connected = connected;
-                            guard.push_log(if connected {
-                                crate::i18n::tr(
-                                    "SteamVR driver (driver_pico_linux.so) connected",
-                                    "SteamVR 驱动 (driver_pico_linux.so) 已连接",
-                                )
+                            if native_openvr {
+                                guard.native_openvr_ready = connected;
+                                guard.push_log(if connected {
+                                    crate::i18n::tr("Native OpenVR ready for PCVR", "原生 OpenVR 已就绪，可启动 PCVR")
+                                } else {
+                                    crate::i18n::tr("Native OpenVR listener stopped", "原生 OpenVR 监听已停止")
+                                });
                             } else {
-                                crate::i18n::tr(
-                                    "SteamVR driver disconnected",
-                                    "SteamVR 驱动已断开",
-                                )
-                            });
+                                guard.steamvr_driver_connected = connected;
+                                guard.push_log(if connected {
+                                    crate::i18n::tr("SteamVR driver connected", "SteamVR 驱动已连接")
+                                } else {
+                                    crate::i18n::tr("SteamVR driver disconnected", "SteamVR 驱动已断开")
+                                });
+                            }
                         }
-                        let _ = cmd_c.send(TrackingControlCmd::SteamVrDriverStateChanged(connected));
+                        let _ = cmd_c.send(TrackingControlCmd::VrBackendStateChanged(connected));
                     }
                 }
             }

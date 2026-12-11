@@ -2358,7 +2358,7 @@ impl PeerSession {
                     .unwrap_or(MouseCursorStyle::KMouseCursorStyleDefault);
                 self.send_mouse_cursor_style(style).await?;
             }
-            TrackingControlCmd::SteamVrDriverStateChanged(connected) => {
+            TrackingControlCmd::VrBackendStateChanged(connected) => {
                 if !connected && self.active_vr.is_some() {
                     // SteamVR quit, not the headset: its audio streams are still open, and a
                     // restarted SteamVR reuses them, so the audio keeps running.
@@ -3188,6 +3188,33 @@ impl PeerSession {
         }
     }
 
+    fn vr_backend_ready(&self) -> bool {
+        self.status.as_ref().and_then(|status| status.read().ok())
+            .is_some_and(|s| if self.cfg.vr_frame_source.is_native_openvr() {
+                s.native_openvr_ready
+            } else {
+                s.steamvr_driver_connected
+            })
+    }
+
+    fn pico_vr_state(&self) -> SteamVrState {
+        if self.active_vr.is_some() {
+            SteamVrState::KSteamVrStateStreaming
+        } else if self.vr_backend_ready() {
+            SteamVrState::KSteamVrStateConnected
+        } else {
+            SteamVrState::KSteamVrStateInstalled
+        }
+    }
+
+    async fn publish_pico_vr_state(&mut self) {
+        let state = self.pico_vr_state();
+        let _ = self.send_switch_notify(
+            event_types::UPDATE_STEAMVR_STATE,
+            &UpdateSteamVrStateEvent { steamvr_state: state as i32 },
+        ).await;
+    }
+
     async fn handle_pico_connect_event(
         &mut self,
         em: EventMessage,
@@ -3280,6 +3307,9 @@ impl PeerSession {
                     &resp,
                 )
                 .await?;
+                if self.cfg.vr_frame_source.is_native_openvr() && self.remote_switch_channel.is_some() {
+                    self.publish_pico_vr_state().await;
+                }
             }
             event_types::DISCONNECT_FROM_PEER_DEVICE_REQ => {
                 let req = DisconnectFromPeerDeviceRequest::decode(em.contents.as_slice())?;
@@ -3758,18 +3788,7 @@ impl PeerSession {
             }
             event_types::GET_STEAMVR_STATE_REQ => {
                 let req = GetSteamVrStateRequest::decode(em.contents.as_slice())?;
-                let driver_connected = self
-                    .status
-                    .as_ref()
-                    .and_then(|s| s.read().ok().map(|g| g.steamvr_driver_connected))
-                    .unwrap_or(false);
-                let state = if self.active_vr.is_some() {
-                    SteamVrState::KSteamVrStateStreaming
-                } else if driver_connected {
-                    SteamVrState::KSteamVrStateConnected
-                } else {
-                    SteamVrState::KSteamVrStateInstalled
-                };
+                let state = self.pico_vr_state();
                 let resp = GetSteamVrStateResponse {
                     request_id: req.request_id,
                     result: ok_result(),
@@ -3785,19 +3804,16 @@ impl PeerSession {
             }
             event_types::LAUNCH_STEAMVR_REQ => {
                 let req = LaunchSteamVrRequest::decode(em.contents.as_slice())?;
-                let driver_connected = self
-                    .status
-                    .as_ref()
-                    .and_then(|s| s.read().ok().map(|g| g.steamvr_driver_connected))
-                    .unwrap_or(false);
-                info!(
-                    driver_connected,
-                    "{}",
-                    crate::i18n::tr("LaunchSteamVRRequest -> launching/connecting Linux SteamVR", "LaunchSteamVRRequest -> 正在启动/连接 Linux SteamVR")
-                );
+                let native = self.cfg.vr_frame_source.is_native_openvr();
+                let ready = self.vr_backend_ready();
+                info!(native, ready, "Headset requested PCVR launch");
                 let resp = LaunchSteamVrResponse {
                     request_id: req.request_id,
-                    result: ok_result(),
+                    result: if native && !ready {
+                        err_result(-1, "native OpenVR is not ready")
+                    } else {
+                        ok_result()
+                    },
                 };
                 self.reply_event(
                     reply_req_id,
@@ -3806,21 +3822,17 @@ impl PeerSession {
                     &resp,
                 )
                 .await?;
-                if driver_connected {
-                    let ev = UpdateSteamVrStateEvent {
-                        steamvr_state: SteamVrState::KSteamVrStateConnected as i32,
-                    };
-                    let _ = self
-                        .send_switch_notify(event_types::UPDATE_STEAMVR_STATE, &ev)
-                        .await;
-                } else if !self.cfg.vr_frame_source.is_native_openvr() {
+                if native || ready {
+                    // Use the PICO wire state without starting any SteamVR process.
+                    self.publish_pico_vr_state().await;
+                } else {
                     if let Some(msg) = crate::vr::steamvr_install::refresh_installed_driver_logged()
                     {
                         push_runtime_log(&self.status, msg);
                     }
                     // Ensure driver readiness, restart any stale vrserver running without
                     // driver_pico_linux.so, and launch SteamVR in the background; when it
-                    // connects to `vr-bridge.sock`, `SteamVrDriverStateChanged(true)` pushes
+                    // connects to `vr-bridge.sock`, `VrBackendStateChanged(true)` pushes
                     // `UpdateSteamVRStateEvent(Connected)` to the headset automatically.
                     tokio::spawn(async {
                         if let Err(e) =
@@ -3898,9 +3910,14 @@ impl PeerSession {
             event_types::START_STEAMVR_DRIVER_REQ => {
                 let req = StartSteamVrDriverRequest::decode(em.contents.as_slice())?;
                 info!("{}", crate::i18n::tr("StartSteamVRDriverRequest", "收到 StartSteamVRDriverRequest 启动 SteamVR 驱动请求"));
+                let native = self.cfg.vr_frame_source.is_native_openvr();
                 let resp = StartSteamVrDriverResponse {
                     request_id: req.request_id,
-                    result: ok_result(),
+                    result: if native && !self.vr_backend_ready() {
+                        err_result(-1, "native OpenVR is not ready")
+                    } else {
+                        ok_result()
+                    },
                 };
                 self.reply_event(
                     reply_req_id,
@@ -3909,6 +3926,9 @@ impl PeerSession {
                     &resp,
                 )
                 .await?;
+                if native {
+                    self.publish_pico_vr_state().await;
+                }
             }
             event_types::STOP_STEAMVR_DRIVER_REQ => {
                 let req = StopSteamVrDriverRequest::decode(em.contents.as_slice())?;
@@ -4040,24 +4060,7 @@ impl PeerSession {
                     &resp,
                 )
                 .await?;
-                let driver_connected = self
-                    .status
-                    .as_ref()
-                    .and_then(|s| s.read().ok().map(|g| g.steamvr_driver_connected))
-                    .unwrap_or(false);
-                let next_state = if driver_connected {
-                    SteamVrState::KSteamVrStateConnected
-                } else {
-                    SteamVrState::KSteamVrStateInstalled
-                };
-                let _ = self
-                    .send_switch_notify(
-                        event_types::UPDATE_STEAMVR_STATE,
-                        &UpdateSteamVrStateEvent {
-                            steamvr_state: next_state as i32,
-                        },
-                    )
-                    .await;
+                self.publish_pico_vr_state().await;
             }
             event_types::CHANGE_FRAME_RATE => {
                 if let Ok(ev) = ChangeFrameRateEvent::decode(em.contents.as_slice()) {
@@ -5627,6 +5630,8 @@ impl PeerSession {
         &mut self,
         content_type: StreamingContentType,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.cfg.vr_frame_source.is_native_openvr() || self.vr_backend_ready(),
+            "native OpenVR is not ready");
         self.input.reset_joystick_scroll();
         self.stop_vr_streaming();
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -6367,6 +6372,66 @@ struct PendingAudioStreams {
     mic_ch: u8,
     mic_rx: mpsc::Receiver<Bytes>,
     streams: Vec<AudioStream>,
+}
+
+#[cfg(test)]
+mod native_backend_handshake_tests {
+    use super::*;
+
+    async fn take_event(rx: &mut mpsc::Receiver<crate::transport::TransportPacket>, name: &str) -> EventMessage {
+        let pkt = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await.unwrap().unwrap();
+        assert_eq!(pkt.channel, 17);
+        let event = EventMessage::decode(pkt.payload).unwrap();
+        assert_eq!(event.event_type.rsplit(|b| *b == b'.').next(), Some(name.as_bytes()));
+        event
+    }
+
+    #[tokio::test]
+    async fn native_backend_reports_ready_without_steamvr_or_game_connection() {
+        for source in [VrFrameSource::NativeOpenVr, VrFrameSource::NativeOpenVrGpu] {
+            let cfg = ServerConfig { vr_frame_source: source, ..Default::default() };
+            let (control, mut rx) = mpsc::channel(8);
+            let (video, _video_rx) = mpsc::channel(4);
+            let status = Arc::new(RwLock::new(RuntimeState::default()));
+            let mut peer = PeerSession::with_runtime(
+                cfg, PeerSender::new(control, video, "test".into()),
+                VrTrackingHub::new(), Some(status.clone()), None, None, None,
+            );
+            peer.remote_switch_channel = Some(17);
+            assert!(!status.read().unwrap().steamvr_driver_connected);
+            let get = make_event_message(event_types::GET_STEAMVR_STATE_REQ, &GetSteamVrStateRequest::default());
+            peer.handle_pico_connect_event(get.clone(), None, 17).await.unwrap();
+            let resp = take_event(&mut rx, event_types::GET_STEAMVR_STATE_RESP).await;
+            assert_eq!(GetSteamVrStateResponse::decode(resp.contents.as_slice()).unwrap().state,
+                SteamVrState::KSteamVrStateInstalled as i32);
+
+            status.write().unwrap().native_openvr_ready = true;
+            let event = make_event_message(event_types::CONNECT_TO_EXTERNAL_DEVICE_REQ,
+                &ConnectToExternalDeviceRequest::default());
+            peer.handle_pico_connect_event(event, None, 17).await.unwrap();
+            take_event(&mut rx, event_types::CONNECT_TO_EXTERNAL_DEVICE_RESP).await;
+            let update = take_event(&mut rx, event_types::UPDATE_STEAMVR_STATE).await;
+            assert_eq!(UpdateSteamVrStateEvent::decode(update.contents.as_slice()).unwrap().steamvr_state,
+                SteamVrState::KSteamVrStateConnected as i32);
+
+            peer.handle_pico_connect_event(get, None, 17).await.unwrap();
+            let resp = take_event(&mut rx, event_types::GET_STEAMVR_STATE_RESP).await;
+            assert_eq!(GetSteamVrStateResponse::decode(resp.contents.as_slice()).unwrap().state,
+                SteamVrState::KSteamVrStateConnected as i32);
+
+            let launch = make_event_message(event_types::LAUNCH_STEAMVR_REQ, &LaunchSteamVrRequest::default());
+            peer.handle_pico_connect_event(launch, None, 17).await.unwrap();
+            let resp = take_event(&mut rx, event_types::LAUNCH_STEAMVR_RESP).await;
+            assert_eq!(LaunchSteamVrResponse::decode(resp.contents.as_slice()).unwrap()
+                .result.unwrap().result_code, 0);
+            let update = take_event(&mut rx, event_types::UPDATE_STEAMVR_STATE).await;
+            assert_eq!(UpdateSteamVrStateEvent::decode(update.contents.as_slice()).unwrap().steamvr_state,
+                SteamVrState::KSteamVrStateConnected as i32);
+            assert!(peer.active_vr.is_none(), "ready does not mean frame streaming");
+            assert!(!status.read().unwrap().steamvr_driver_connected);
+        }
+    }
 }
 
 #[cfg(test)]

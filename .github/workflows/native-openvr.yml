@@ -51,4 +51,4 @@ jobs:
         with:
           tool: cargo-nextest
       - run: cargo check --locked --bins
-      - run: cargo nextest run --locked --lib -E 'test(transport::) | test(encoded_packet_) | test(native_stereo_)'
+      - run: cargo nextest run --locked --lib -E 'test(transport::) | test(encoded_packet_) | test(native_stereo_) | test(native_backend_)'
