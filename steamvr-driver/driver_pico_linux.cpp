@@ -74,7 +74,7 @@
 namespace {
 
 constexpr uint32_t kBridgeMagic = 0x5049434Fu; // "PICO"
-constexpr uint32_t kBridgeVersion = 11u;
+constexpr uint32_t kBridgeVersion = 10u;
 constexpr uint32_t kShmMagic = 0x50564B46u;    // "PVKF"
 constexpr uint32_t kEncodedMagic = 0x50454E43u; // "PENC"
 constexpr size_t kShmHeaderSize = 128;
@@ -179,7 +179,7 @@ struct BridgeTrackingPacket {
     float hmd_battery;
     float left_battery;
     float right_battery;
-    uint32_t dp_relink_seq;  // bridge v11: reuse the former battery padding
+    uint32_t dp_relink_seq;  // optional DP relink; v10 drivers treated this word as padding
     float left_lin_acc[3];
     float right_lin_acc[3];
     uint32_t gaze_valid;
@@ -187,6 +187,7 @@ struct BridgeTrackingPacket {
     BridgeBodyTrackerData body_trackers[kBodyTrackerCount];
 };
 static_assert(sizeof(BridgeTrackingPacket) == 2536, "BridgeTrackingPacket must be 2536 bytes");
+static_assert(offsetof(BridgeTrackingPacket, dp_relink_seq) == 1980, "v10 DP relink must occupy the former battery padding");
 
 // Wire header sent over `vr-encoded.sock` (followed immediately by `payload_len` NAL/OBU bytes).
 // Must match `EncodedEyePacketHeader` in `src/vr/steamvr_bridge.rs` (104 bytes).

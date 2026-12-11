@@ -28,7 +28,7 @@ use crate::vr::session::{
 pub const BRIDGE_MAGIC: u32 = 0x5049_434F; // "PICO"
 /// Driver -> GUI DP output status record (`BridgeDpStatusPacket`, same 20 bytes as haptics).
 pub const DP_STATUS_MAGIC: u32 = 0x5044_5354; // "PDST"
-pub const BRIDGE_VERSION: u32 = 11;
+pub const BRIDGE_VERSION: u32 = 10;
 pub const SHM_MAGIC: u32 = 0x5056_4B46; // "PVKF" (PICO Vulkan Frame)
 pub const ENCODED_MAGIC: u32 = 0x5045_4E43; // "PENC" (Zero-copy NVENC encoded eye frame)
 pub const SHM_MAX_W: usize = 16384;
@@ -226,7 +226,7 @@ pub struct BridgeTrackingPacket {
     pub hmd_battery: f32,
     pub left_battery: f32,
     pub right_battery: f32,
-    /// Bridge v11 reuses the former battery padding for this counter.
+    /// Optional v10 extension. Older drivers ignore the former battery padding.
     pub dp_relink_seq: u32,
     pub left_lin_acc: [f32; 3],
     pub right_lin_acc: [f32; 3],
@@ -783,6 +783,9 @@ mod tests {
         assert_eq!(std::mem::size_of::<BridgeHandData>(), 792);
         assert_eq!(std::mem::size_of::<BridgeBodyTrackerData>(), 64);
         assert_eq!(std::mem::size_of::<BridgeTrackingPacket>(), 2536);
+        assert_eq!(BRIDGE_VERSION, 10);
+        assert_eq!(std::mem::offset_of!(BridgeTrackingPacket, dp_relink_seq), 1980);
+        assert_eq!(BridgeTrackingPacket::default().dp_relink_seq, 0);
         assert_eq!(std::mem::size_of::<EncodedEyePacketHeader>(), 104);
         assert_eq!(std::mem::size_of::<BridgeHapticPacket>(), 20);
         assert_eq!(std::mem::size_of::<ShmFrameHeader>(), 128);

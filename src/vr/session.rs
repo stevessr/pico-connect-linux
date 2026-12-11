@@ -2219,6 +2219,47 @@ struct FramePoseMeta {
     gaze: [f32; 2],
 }
 
+#[derive(Default)]
+struct EncodedEyeGate {
+    channel: u8,
+    ready: bool,
+}
+
+impl EncodedEyeGate {
+    /// Returns (forward, request IDR). A fresh socket has no decodable reference chain.
+    fn frame(&mut self, channel: u8, is_idr: bool) -> (bool, bool) {
+        let rebound = self.channel != channel;
+        if rebound {
+            self.channel = channel;
+            self.ready = false;
+        }
+        if channel == 0 {
+            return (false, false);
+        }
+        self.ready |= is_idr;
+        (self.ready, rebound)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn encoded_eye_requires_a_fresh_idr_after_reconnect_or_rebind() {
+    let mut eyes: [EncodedEyeGate; 2] = Default::default();
+    assert_eq!(eyes[0].frame(7, true), (true, true));
+    assert_eq!(eyes[0].frame(7, false), (true, false));
+    assert_eq!(eyes[1].frame(8, false), (false, true));
+    assert_eq!(eyes[0].frame(0, false), (false, false));
+    assert_eq!(eyes[0].frame(7, false), (false, true));
+    assert_eq!(eyes[0].frame(7, true), (true, false));
+
+    let mut reconnected: [EncodedEyeGate; 2] = Default::default();
+    assert_eq!(reconnected[0].frame(7, false), (false, true));
+    assert_eq!(reconnected[1].frame(8, false), (false, true));
+    assert_eq!(reconnected[0].frame(7, true), (true, false));
+    reconnected[0].ready = false; // queue dropped part of the reference chain
+    assert_eq!(reconnected[0].frame(7, false), (false, false));
+}
+
 /// Spawn synchronized dual-eye VR streaming (`left_eye` + `right_eye`):
 /// - Primary path: zero-copy Vulkan->CUDA->NVENC inside `driver_pico_linux.so` streaming compressed
 ///   bitstreams + exact render-time pose directly over `vr-encoded.sock` (ZERO FFmpeg, ZERO CPU copy!).
@@ -2306,10 +2347,6 @@ pub fn spawn_vr_stereo_streamer(
 
             let mut logged_first_l = false;
             let mut logged_first_r = false;
-            let mut last_sent_ch_l: u8 = 0;
-            let mut last_sent_ch_r: u8 = 0;
-            let mut awaiting_idr_l = true;
-            let mut awaiting_idr_r = true;
             let mut last_drop_kf_req = Instant::now() - Duration::from_secs(10);
             let mut logged_unbound = false;
             let mut stat_frames_l: u64 = 0;
@@ -2329,6 +2366,7 @@ pub fn spawn_vr_stereo_streamer(
                         };
                         info!("{}", crate::i18n::tr("driver_pico_linux.so connected to vr-encoded.sock (zero-copy NVENC active!)", "driver_pico_linux.so 已连接到 vr-encoded.sock（零拷贝 NVENC 已激活！）"));
                         hub_c.request_vr_keyframe();
+                        let mut eyes: [EncodedEyeGate; 2] = Default::default();
                         let mut hdr_buf = [0u8; std::mem::size_of::<EncodedEyePacketHeader>()];
                         let mut payload_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
 
@@ -2380,30 +2418,18 @@ pub fn spawn_vr_stereo_streamer(
                             } else {
                                 rch.load(Ordering::Relaxed)
                             };
-                            if tx_ch == 0 {
-                                // the HMD has not bound this eye's stream yet
-                                if !logged_unbound {
+                            let (forward, request_idr) = eyes[usize::from(!is_left)].frame(tx_ch, is_idr);
+                            if request_idr {
+                                hub_c.request_vr_keyframe();
+                            }
+                            if !forward {
+                                if tx_ch == 0 && !logged_unbound {
                                     logged_unbound = true;
                                     info!(eye = hdr.eye, "dropping VR frames until the HMD binds the eye streams (SetStreamingSessionParamResponse)");
                                 }
                                 continue;
                             }
-                            let (last_ch, awaiting_idr) = if is_left {
-                                (&mut last_sent_ch_l, &mut awaiting_idr_l)
-                            } else {
-                                (&mut last_sent_ch_r, &mut awaiting_idr_r)
-                            };
-                            if tx_ch != *last_ch {
-                                *last_ch = tx_ch;
-                                *awaiting_idr = true;
-                                hub_c.request_vr_keyframe();
-                            }
-                            if *awaiting_idr {
-                                if !is_idr {
-                                    continue;
-                                }
-                                *awaiting_idr = false;
-                            }
+
                             let pose = PoseHeader {
                                 orientation: hdr.orientation,
                                 position: hdr.position,
@@ -2477,11 +2503,13 @@ pub fn spawn_vr_stereo_streamer(
                                 }
                             };
 
+                            let pkt_len = pkt.len();
+                            let queued = sender_c.try_send_video_frame(tx_ch, pkt, is_idr);
                             if is_left {
                                 hub_c.steamvr_frames_captured.fetch_add(1, Ordering::Relaxed);
                                 stat_frames_l += 1;
                                 stat_bytes_l += payload_buf.len() as u64;
-                                if !logged_first_l {
+                                if queued && !logged_first_l {
                                     logged_first_l = true;
                                     info!(
                                         eye = "left_eye",
@@ -2490,10 +2518,10 @@ pub fn spawn_vr_stereo_streamer(
                                         width = hdr.width,
                                         height = hdr.height,
                                         codec = hdr.codec,
-                                        bytes = pkt.len(),
+                                        bytes = pkt_len,
                                         idr = (hdr.flags & 1) != 0,
                                         "{}",
-                                        crate::i18n::tr("first zero-copy NVENC VR eye frame transmitted to HMD", "已向头显发送首帧零拷贝 NVENC VR 画面")
+                                        crate::i18n::tr("first zero-copy NVENC VR eye frame admitted to the send queue", "首帧零拷贝 NVENC VR 画面已进入发送队列")
                                     );
                                 }
                                 if last_stat_at.elapsed() >= Duration::from_secs(5) {
@@ -2509,7 +2537,7 @@ pub fn spawn_vr_stereo_streamer(
                                     stat_bytes_l = 0;
                                     last_stat_at = Instant::now();
                                 }
-                            } else if !logged_first_r {
+                            } else if queued && !logged_first_r {
                                 logged_first_r = true;
                                 info!(
                                     eye = "right_eye",
@@ -2518,15 +2546,16 @@ pub fn spawn_vr_stereo_streamer(
                                     width = hdr.width,
                                     height = hdr.height,
                                     codec = hdr.codec,
-                                    bytes = pkt.len(),
+                                    bytes = pkt_len,
                                     idr = (hdr.flags & 1) != 0,
                                     "{}",
-                                    crate::i18n::tr("first zero-copy NVENC VR eye frame transmitted to HMD", "已向头显发送首帧零拷贝 NVENC VR 画面")
+                                    crate::i18n::tr("first zero-copy NVENC VR eye frame admitted to the send queue", "首帧零拷贝 NVENC VR 画面已进入发送队列")
                                 );
                             }
-                            if !sender_c.try_send_video_frame(tx_ch, pkt, is_idr) {
-                                awaiting_idr_l = true;
-                                awaiting_idr_r = true;
+                            if !queued {
+                                for eye in &mut eyes {
+                                    eye.ready = false;
+                                }
                                 if last_drop_kf_req.elapsed() >= Duration::from_millis(500) {
                                     last_drop_kf_req = Instant::now();
                                     hub_c.request_vr_keyframe();
