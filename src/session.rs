@@ -518,7 +518,10 @@ impl ServerConfig {
             platform_version_name: "10.0.22631".to_string(),
             cpu_model: "Linux x86_64".to_string(),
             memory_size: "32 GB".to_string(),
-            graphics_card: "NVIDIA/Linux GPU".to_string(),
+            graphics_card: crate::desktop::nvidia_budget::latest_unique()
+                .map(|g| g.name)
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "NVIDIA/Linux GPU".to_string()),
             device_id: self.device_id.as_bytes().to_vec(),
         }
     }
@@ -863,6 +866,7 @@ pub struct PeerSession {
     active_desktop: HashMap<String, ActiveStreamGroup>,
     active_vr: Option<ActiveStreamGroup>,
     vr_gpu_priority: Option<crate::desktop::nvidia_budget::VrPriority>,
+    session_gpu_monitor: Option<Arc<crate::desktop::nvidia_budget::Monitor>>,
     active_audio: Option<ActiveStreamGroup>,
     active_audio_streams: Vec<AudioStream>,
     audio_paused: Arc<AtomicBool>,
@@ -985,6 +989,7 @@ impl PeerSession {
             active_desktop: HashMap::new(),
             active_vr: None,
             vr_gpu_priority: None,
+            session_gpu_monitor: None,
             active_audio: None,
             active_audio_streams: Vec::new(),
             audio_paused: Arc::new(AtomicBool::new(false)),
@@ -1200,8 +1205,12 @@ impl PeerSession {
         let now = Instant::now();
         if !self.app_connected || (self.active_vr.is_none() && self.active_desktop.is_empty()) {
             self.video_sample = None;
+            self.session_gpu_monitor = None;
             self.record_telemetry(|st| { st.host_stream_telemetry = None; st.host_gpu_telemetry = None; });
             return Ok(());
+        }
+        if self.session_gpu_monitor.is_none() && crate::desktop::nvidia_budget::latest_unique().is_none() {
+            self.session_gpu_monitor = crate::desktop::nvidia_budget::Monitor::for_sole_nvidia_gpu();
         }
         let gpu = crate::desktop::nvidia_budget::latest_unique();
         self.record_telemetry(|st| st.host_gpu_telemetry = gpu.clone());
@@ -1233,13 +1242,16 @@ impl PeerSession {
         reports.sort_by(|a,b| a.description.cmp(&b.description));
         if reports.is_empty() { return Ok(()); }
         let payload = UpdateStreamingStatisticsEvent {
-            timestamp_ms: now_ms(), auto_bitrate: self.cfg.auto_bitrate, enable_interpolated_frame: self.cfg.asw_enabled,
-            use_wire_network_flag: self.sender.is_usb(), video_stream_stats: reports,
+            timestamp_ms: now_ms(),
+            auto_bitrate: self.cfg.auto_bitrate,
+            enable_interpolated_frame: self.cfg.asw_enabled,
+            use_wire_network_flag: self.sender.is_usb() || host_local_addr_is_wired(self.sender.local_addr()),
+            power_cable_plug_flag: host_ac_power_connected(),
+            video_stream_stats: reports,
             gpu_total_usage: gpu.as_ref().and_then(|g| g.gpu_percent).unwrap_or(0) as i32,
             gpu_encode_usage: gpu.as_ref().and_then(|g| g.encoder_percent).unwrap_or(0) as i32,
+            gpu_memory_usage: gpu.as_ref().and_then(|g| g.vram_percent).unwrap_or(0) as i32,
             gpu_device_type: gpu.as_ref().map(|g| g.name.clone()).unwrap_or_default(),
-            // The 10.6.7 GPU memory field's capacity-vs-controller semantics are
-            // not established; both are exposed separately in the local GUI.
             ..Default::default()
         };
         self.record_telemetry(|st| st.host_stream_telemetry = Some((now,payload.clone())));
@@ -6974,10 +6986,152 @@ fn sampled_video_rate(old_frames:u64,old_bytes:u64,frames:u64,bytes:u64,seconds:
     if !seconds.is_finite() || seconds <= 0.0 { return (0,0); }
     ((frames.saturating_sub(old_frames) as f64 / seconds).round() as i64, (bytes.saturating_sub(old_bytes) as f64 * 0.008 / seconds).round() as i64)
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PowerSupplyEntry {
+    kind: String,
+    scope: String,
+    online: Option<bool>,
+}
+
+fn classify_ac_power(entries: &[PowerSupplyEntry]) -> bool {
+    let mut has_system_battery = false;
+    for e in entries {
+        if e.scope.eq_ignore_ascii_case("Device") {
+            continue;
+        }
+        if matches!(
+            e.kind.as_str(),
+            "Mains" | "USB" | "USB_DCP" | "USB_CDP" | "USB_ACA" | "USB_C" | "USB_PD" | "USB_PD_DRP"
+        ) {
+            if e.online == Some(true) {
+                return true;
+            }
+        } else if e.kind.eq_ignore_ascii_case("Battery") {
+            has_system_battery = true;
+        }
+    }
+    !has_system_battery
+}
+
+#[cfg(target_os = "linux")]
+fn host_ac_power_connected() -> bool {
+    let Ok(rd) = std::fs::read_dir("/sys/class/power_supply") else {
+        return true;
+    };
+    let mut entries = Vec::new();
+    for item in rd.flatten() {
+        let p = item.path();
+        let kind = std::fs::read_to_string(p.join("type")).unwrap_or_default().trim().to_owned();
+        if kind.is_empty() {
+            continue;
+        }
+        let scope = std::fs::read_to_string(p.join("scope")).unwrap_or_default().trim().to_owned();
+        let online = std::fs::read_to_string(p.join("online"))
+            .ok()
+            .and_then(|s| match s.trim() {
+                "1" => Some(true),
+                "0" => Some(false),
+                _ => None,
+            });
+        entries.push(PowerSupplyEntry { kind, scope, online });
+    }
+    classify_ac_power(&entries)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn host_ac_power_connected() -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn host_local_addr_is_wired(local_addr: Option<std::net::SocketAddr>) -> bool {
+    let Some(target_ip) = local_addr.map(|a| match a.ip() {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        other => other,
+    }) else {
+        return false;
+    };
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
+        return false;
+    }
+    let mut matched_iface: Option<String> = None;
+    let mut cur = ifap;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        if !ifa.ifa_addr.is_null() && !ifa.ifa_name.is_null() {
+            let family = unsafe { (*ifa.ifa_addr).sa_family } as libc::c_int;
+            let addr_ip = match family {
+                libc::AF_INET => {
+                    let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                    Some(std::net::IpAddr::V4(std::net::Ipv4Addr::from(u32::from_be(
+                        sin.sin_addr.s_addr,
+                    ))))
+                }
+                libc::AF_INET6 => {
+                    let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
+                    Some(std::net::IpAddr::V6(std::net::Ipv6Addr::from(
+                        sin6.sin6_addr.s6_addr,
+                    )))
+                }
+                _ => None,
+            };
+            if addr_ip == Some(target_ip) {
+                if let Ok(name) = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_str() {
+                    matched_iface = Some(name.to_owned());
+                    break;
+                }
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    unsafe { libc::freeifaddrs(ifap) };
+
+    let Some(iface) = matched_iface else {
+        return false;
+    };
+    let sys = std::path::Path::new("/sys/class/net").join(&iface);
+    !sys.join("wireless").exists() && !sys.join("phy80211").exists()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn host_local_addr_is_wired(_local_addr: Option<std::net::SocketAddr>) -> bool {
+    false
+}
+
 #[cfg(test)]
 #[test]
 fn measured_video_rate_is_delta_not_configured_target() {
     assert_eq!(sampled_video_rate(100,1000,190,15_001_000,1.0),(90,120000));
     assert_eq!(sampled_video_rate(100,1000,100,1000,1.0),(0,0));
     assert_eq!(sampled_video_rate(100,1000,1,1,1.0),(0,0));
+}
+
+#[cfg(test)]
+#[test]
+fn ac_power_classification_distinguishes_mains_battery_and_peripherals() {
+    let e = |kind: &str, scope: &str, online: Option<bool>| PowerSupplyEntry {
+        kind: kind.into(),
+        scope: scope.into(),
+        online,
+    };
+    // Desktop PC with no system battery (only a wireless mouse battery)
+    assert!(classify_ac_power(&[e("Battery", "Device", Some(true))]));
+    assert!(classify_ac_power(&[]));
+    // Laptop on AC power
+    assert!(classify_ac_power(&[
+        e("Mains", "", Some(true)),
+        e("Battery", "System", None),
+        e("Battery", "Device", Some(true)),
+    ]));
+    // Laptop on battery power
+    assert!(!classify_ac_power(&[
+        e("Mains", "", Some(false)),
+        e("Battery", "System", None),
+        e("Battery", "Device", Some(true)),
+    ]));
 }

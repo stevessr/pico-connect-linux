@@ -18,6 +18,9 @@ struct Memory { total: u64, free: u64, used: u64 }
 
 struct Api {
     handle_by_uuid: unsafe extern "C" fn(*const c_char, *mut Device) -> i32,
+    device_count: Option<unsafe extern "C" fn(*mut u32) -> i32>,
+    handle_by_index: Option<unsafe extern "C" fn(u32, *mut Device) -> i32>,
+    device_uuid: Option<unsafe extern "C" fn(Device, *mut c_char, u32) -> i32>,
     utilization: Option<unsafe extern "C" fn(Device, *mut Utilization) -> i32>,
     encoder: Option<unsafe extern "C" fn(Device, *mut u32, *mut u32) -> i32>,
     temperature: Option<unsafe extern "C" fn(Device, u32, *mut u32) -> i32>,
@@ -49,6 +52,9 @@ impl Api {
                 if init() != 0 { libc::dlclose(lib); return None; }
                 Some(Self {
                     handle_by_uuid,
+                    device_count: symbol!(c"nvmlDeviceGetCount_v2", unsafe extern "C" fn(*mut u32) -> i32),
+                    handle_by_index: symbol!(c"nvmlDeviceGetHandleByIndex_v2", unsafe extern "C" fn(u32, *mut Device) -> i32),
+                    device_uuid: symbol!(c"nvmlDeviceGetUUID", unsafe extern "C" fn(Device, *mut c_char, u32) -> i32),
                     utilization: symbol!(c"nvmlDeviceGetUtilizationRates", unsafe extern "C" fn(Device, *mut Utilization) -> i32),
                     encoder: symbol!(c"nvmlDeviceGetEncoderUtilization", unsafe extern "C" fn(Device, *mut u32, *mut u32) -> i32),
                     temperature: symbol!(c"nvmlDeviceGetTemperature", unsafe extern "C" fn(Device, u32, *mut u32) -> i32),
@@ -108,6 +114,16 @@ fn nvml_uuid(uuid: [u8; 16]) -> String {
         let _ = write!(result, "{b:02x}");
     }
     result
+}
+
+fn parse_nvml_uuid(raw: &str) -> Option<[u8; 16]> {
+    let hex: String = raw.strip_prefix("GPU-")?.chars().filter(|&c| c != '-').collect();
+    if hex.len() != 32 { return None; }
+    let mut out = [0u8; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 #[derive(Debug, Clone)]
@@ -221,6 +237,24 @@ impl Monitor {
         Some(monitor)
     }
 
+    /// Start or reuse a monitor when the host has exactly one NVIDIA GPU.
+    /// Used by VR streaming (which encodes inside SteamVR rather than a local
+    /// native desktop worker) without guessing on multi-NVIDIA systems.
+    pub(crate) fn for_sole_nvidia_gpu() -> Option<Arc<Self>> {
+        if std::env::var_os("PICO_DESKTOP_NVML").is_some_and(|v| v == "0") { return None; }
+        let api = Api::get()?;
+        let (count_fn, by_index_fn, uuid_fn) = (api.device_count?, api.handle_by_index?, api.device_uuid?);
+        let mut count = 0u32;
+        if unsafe { count_fn(&mut count) } != 0 || count != 1 { return None; }
+        let mut device: Device = std::ptr::null_mut();
+        if unsafe { by_index_fn(0, &mut device) } != 0 || device.is_null() { return None; }
+        let mut buf = [0u8; 96];
+        if unsafe { uuid_fn(device, buf.as_mut_ptr().cast(), buf.len() as u32) } != 0 { return None; }
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let uuid = parse_nvml_uuid(std::str::from_utf8(&buf[..len]).ok()?)?;
+        Self::for_gpu(uuid)
+    }
+
     fn snapshot(&self) -> Option<GpuSample> {
         self.latest.try_lock().ok()?.as_ref().filter(|s| s.fresh()).cloned()
     }
@@ -254,7 +288,13 @@ mod tests {
     }
     #[test]
     fn uuid_matches_nvml_format() {
-        assert_eq!(nvml_uuid([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]), "GPU-00010203-0405-0607-0809-0a0b0c0d0e0f");
+        let bytes = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15];
+        let s = nvml_uuid(bytes);
+        assert_eq!(s, "GPU-00010203-0405-0607-0809-0a0b0c0d0e0f");
+        assert_eq!(parse_nvml_uuid(&s), Some(bytes));
+        assert_eq!(parse_nvml_uuid("GPU-5d1c41e4-618d-d7d1-eb3a-5045544c85f6"), Some([0x5d,0x1c,0x41,0xe4,0x61,0x8d,0xd7,0xd1,0xeb,0x3a,0x50,0x45,0x54,0x4c,0x85,0xf6]));
+        assert_eq!(parse_nvml_uuid("MIG-00010203-0405-0607-0809-0a0b0c0d0e0f"), None);
+        assert_eq!(parse_nvml_uuid("GPU-short"), None);
     }
     #[test]
     fn vr_reserves_headroom_and_recovers_slowly() {

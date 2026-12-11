@@ -987,6 +987,9 @@ pub struct VrTrackingHub {
     pub steamvr_frames_captured: AtomicU64,
     /// Controller pose diagnostics (left, right).
     pose_stats: std::sync::Mutex<[crate::vr::pose_stats::ControllerPoseStats; 2]>,
+    /// Recent `(hmd_pose_ts_ns, pc_arrival_epoch_ms)` pairs used to measure real PC game/compositor
+    /// render latency (`encode_start_ms - pose_arrival_ms`) without relying on clock offset.
+    pose_arrivals: std::sync::Mutex<std::collections::VecDeque<(i64, i64)>>,
     /// The connected headset and the controller family for the official pose offsets.
     headset: RwLock<(
         crate::headset::HeadsetModel,
@@ -1042,6 +1045,7 @@ impl VrTrackingHub {
             vrcft_mode: RwLock::new(VrcftOutputMode::VrcftStandalone),
             steamvr_frames_captured: AtomicU64::new(0),
             pose_stats: Default::default(),
+            pose_arrivals: std::sync::Mutex::new(std::collections::VecDeque::with_capacity(256)),
             headset: RwLock::new((
                 crate::headset::HeadsetModel::Unknown,
                 crate::vr::controller_offset::ControllerModel::Pico4S,
@@ -1278,6 +1282,42 @@ impl VrTrackingHub {
         self.state.write().unwrap().clock_offset_us = offset_us;
     }
 
+    fn record_pose_arrival(&self, pose_ts_ns: i64, arrival_ms: i64) {
+        if pose_ts_ns <= 0 {
+            return;
+        }
+        if let Ok(mut q) = self.pose_arrivals.lock() {
+            if q.back().is_some_and(|&(ts, _)| ts == pose_ts_ns) {
+                return;
+            }
+            if q.len() >= 256 {
+                q.pop_front();
+            }
+            q.push_back((pose_ts_ns, arrival_ms));
+        }
+    }
+
+    /// Measure PC render + compositor wait time (ms) from when `pose_ts_ns` arrived on PC
+    /// until `encode_start_ms` when encoding began. Clamped to `1..=500` to satisfy the
+    /// 10.6.6 `>= 1` legacy Dynamic header check while reflecting real frame render time.
+    pub(crate) fn measure_render_time_ms(&self, pose_ts_ns: i64, encode_start_ms: i64) -> u32 {
+        if pose_ts_ns <= 0 || encode_start_ms <= 0 {
+            return 1;
+        }
+        let arrival_ms = self.pose_arrivals.lock().ok().and_then(|q| {
+            if let Some(&(_, ms)) = q.iter().rev().find(|&&(ts, _)| ts == pose_ts_ns) {
+                return Some(ms);
+            }
+            q.iter()
+                .rev()
+                .find(|&&(ts, _)| ts <= pose_ts_ns && pose_ts_ns - ts <= 25_000_000)
+                .map(|&(_, ms)| ms)
+        });
+        arrival_ms
+            .map(|arr| encode_start_ms.saturating_sub(arr).clamp(1, 500) as u32)
+            .unwrap_or(1)
+    }
+
     pub fn on_device_pose(&self, ev: &DevicePoseEvent) {
         use std::sync::atomic::{AtomicI64, AtomicU32};
         static MOTION_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -1316,6 +1356,7 @@ impl VrTrackingHub {
                                 0
                             };
                             primary_head = Some(snap.clone());
+                            self.record_pose_arrival(snap.timestamp_ns, now_ms());
                             st.hmd = snap;
                             saw_primary_head = true;
                             trace!(pos = ?st.hmd.position, rot = ?st.hmd.orientation, "HMD 6DoF pose");
@@ -2272,12 +2313,14 @@ pub fn spawn_vr_stereo_streamer(
                                             } else {
                                                 0
                                             };
+                                            let render_cost =
+                                                hub_c.measure_render_time_ms(ts, hdr.encode_start_ms);
                                             let enc_cost = hdr
                                                 .encode_finish_ms
                                                 .saturating_sub(hdr.encode_start_ms)
                                                 .clamp(1, 500)
                                                 as u32;
-                                            (ts, 1, enc_cost)
+                                            (ts, render_cost, enc_cost)
                                         } else {
                                             (pose_ts, 0, 0)
                                         };
@@ -2709,7 +2752,10 @@ fn spawn_eye_encode_and_send(
                                     } else {
                                         0
                                     };
-                                    (ts, 1, 1)
+                                    let cap_ms = meta.capture_ns / 1_000_000;
+                                    let render_cost = hub.measure_render_time_ms(ts, cap_ms);
+                                    let enc_cost = t_ms.saturating_sub(cap_ms).clamp(1, 500) as u32;
+                                    (ts, render_cost, enc_cost)
                                 } else {
                                     (meta.pose_ts, 0, 0)
                                 };
@@ -3117,4 +3163,19 @@ fn explicit_motion_tracker_roles_and_stale_pose_invalidation() {
     state.connection(17,false);
     state.update(&LocateMotionTrackerData { timestamp_ns: 3, tracker_locations: vec![loc] }, now);
     assert!(state.poses.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn vr_render_time_measures_pose_arrival_to_encode_start() {
+    let hub = VrTrackingHub::new();
+    hub.record_pose_arrival(100_000_000_000, 1_700_000_000_000);
+    hub.record_pose_arrival(100_011_000_000, 1_700_000_000_011);
+    assert_eq!(hub.measure_render_time_ms(100_000_000_000, 1_700_000_000_018), 18);
+    assert_eq!(hub.measure_render_time_ms(100_011_000_000, 1_700_000_000_054), 43);
+    // Slightly shifted timestamp within 25 ms matches the nearest prior pose.
+    assert_eq!(hub.measure_render_time_ms(100_015_000_000, 1_700_000_000_030), 19);
+    // Missing or invalid timestamps stay at the 10.6.6 >= 1 floor.
+    assert_eq!(hub.measure_render_time_ms(0, 1_700_000_000_030), 1);
+    assert_eq!(hub.measure_render_time_ms(50_000_000_000, 1_700_000_000_030), 1);
 }

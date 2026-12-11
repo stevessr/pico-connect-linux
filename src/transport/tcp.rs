@@ -474,6 +474,7 @@ pub struct PeerSender {
     ctrl_tx: mpsc::Sender<TransportPacket>,
     video_tx: VideoTx,
     peer_addr: String,
+    local_addr: Arc<Mutex<Option<SocketAddr>>>,
     is_usb: bool,
     resync_rx: Option<watch::Receiver<u64>>,
     video_counters: Arc<[(AtomicU64, AtomicU64); 256]>,
@@ -490,6 +491,7 @@ impl PeerSender {
             ctrl_tx,
             video_tx: VideoTx::Mpsc(video_tx),
             peer_addr,
+            local_addr: Arc::new(Mutex::new(None)),
             is_usb,
             resync_rx: None,
             video_counters: Arc::new(std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0)))),
@@ -500,12 +502,14 @@ impl PeerSender {
         ctrl_tx: mpsc::Sender<TransportPacket>,
         video_queue: Arc<QueuedVideoQueue>,
         peer_addr: String,
+        local_addr: Arc<Mutex<Option<SocketAddr>>>,
         resync_rx: watch::Receiver<u64>,
     ) -> Self {
         Self {
             ctrl_tx,
             video_tx: VideoTx::Managed(video_queue),
             peer_addr,
+            local_addr,
             is_usb: false,
             resync_rx: Some(resync_rx),
             video_counters: Arc::new(std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0)))),
@@ -521,6 +525,10 @@ impl PeerSender {
 
     pub fn peer_addr(&self) -> &str {
         &self.peer_addr
+    }
+
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.local_addr.lock().ok().and_then(|g| *g)
     }
 
     pub fn is_usb(&self) -> bool {
@@ -1300,9 +1308,11 @@ fn spawn_tcp_transport_internal(
     let (in_tx, in_rx) = mpsc::channel::<TransportPacket>(256);
     let (resync_tx, resync_rx) = watch::channel(0u64);
     let addr_str = peer_addr.to_string();
+    let local_addr = Arc::new(Mutex::new(stream.local_addr().ok()));
 
     let vq_sup = Arc::clone(&video_queue);
     let addr_sup = addr_str.clone();
+    let local_addr_sup = Arc::clone(&local_addr);
     tokio::spawn(async move {
         let mut cur_stream = stream;
         let mut cur_in_tx = in_tx;
@@ -1311,6 +1321,9 @@ fn spawn_tcp_transport_internal(
         loop {
             let conn_started_at = Instant::now();
             configure_tcp_stream(&cur_stream);
+            if let Ok(mut guard) = local_addr_sup.lock() {
+                *guard = cur_stream.local_addr().ok();
+            }
             let (reader, writer) = cur_stream.into_split();
             let (cancel_tx, cancel_rx) = watch::channel(false);
 
@@ -1550,7 +1563,7 @@ fn spawn_tcp_transport_internal(
     });
 
     (
-        PeerSender::new_managed(ctrl_tx, video_queue, addr_str, resync_rx),
+        PeerSender::new_managed(ctrl_tx, video_queue, addr_str, local_addr, resync_rx),
         in_rx,
     )
 }
