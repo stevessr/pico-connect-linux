@@ -1,6 +1,7 @@
 use rune::{El, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Kit};
 
+use super::controllers::Hand;
 use crate::state::Gui;
 use crate::ui::{self, DISPLAY, Tone, group, metric, muted, page, pill, row_pad, tag};
 
@@ -129,35 +130,16 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
         .then(|| group(k, s.t("已发现的头显", "Discovered headsets"), None, found));
 
     // Live tracking.
-    let pos = |p: [f32; 3]| format!("{:+.2}  {:+.2}  {:+.2}", p[0], p[1], p[2]);
-    let hmd = tile(
-        k,
-        "HMD",
-        vec![
-            (s.t("位置 (m)", "Position (m)"), pos(vr.hmd.position)),
-            ("IPD", format!("{:.1} mm", vr.ipd * 1000.0)),
-        ],
+    let [x, y, z] = vr.hmd.position;
+    let hmd = ui::panel(k).w_full().py(12.).child(
+        row().w_full().center_y().gap(12.).flex_wrap()
+            .child(text("HMD").font(k.ty.ui_medium).color(k.c.text_strong))
+            .child(muted(k, s.t("位置 (m)", "Position (m)")))
+            .child(ui::mono(k, format!("{x:+.2}  {y:+.2}  {z:+.2}")))
+            .child(spacer())
+            .child(muted(k, "IPD"))
+            .child(ui::mono(k, format!("{:.1} mm", vr.ipd * 1000.))),
     );
-    let ctrl = |name: &str, c: &pico_connect_linux::vr::session::ControllerSnapshot| {
-        tile(
-            k,
-            name,
-            vec![
-                (s.t("扳机", "Trigger"), format!("{:.0}%", c.trigger * 100.0)),
-                (s.t("握把", "Grip"), format!("{:.0}%", c.grip * 100.0)),
-                (
-                    s.t("摇杆", "Stick"),
-                    format!("{:+.2}  {:+.2}", c.joystick_x, c.joystick_y),
-                ),
-                (s.t("电量", "Battery"), battery_label(c.battery_percent)),
-                (s.t("设备状态", "Device status"), match c.battery_active {
-                    Some(true) => s.t("在线", "Connected"),
-                    Some(false) => s.t("离线", "Disconnected"),
-                    None => s.t("未知", "Unknown"),
-                }.to_owned()),
-            ],
-        )
-    };
     let tracking = col()
         .w_full()
         .gap(8.0)
@@ -167,13 +149,13 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
                 .color(k.c.text_faint)
                 .px(4.0),
         )
+        .child(hmd)
         .child(
             row()
                 .w_full()
                 .gap(12.0)
-                .child(hmd)
-                .child(ctrl(s.t("左手柄", "Left"), &vr.left_controller))
-                .child(ctrl(s.t("右手柄", "Right"), &vr.right_controller)),
+                .child(controller_card(s, k, Hand::Left))
+                .child(controller_card(s, k, Hand::Right)),
         );
 
     let mut body = vec![("overview-status", s.t("连接状态", "Connection"), hero)];
@@ -193,23 +175,60 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
     page(k, s.t("概览", "Overview"), None, body)
 }
 
-fn tile(k: &Kit, title: &str, rows: Vec<(&str, String)>) -> El {
-    let mut c = ui::panel(k).grow(1.0).w(0.0).gap(10.0).child(
-        text(title.to_owned())
-            .font(k.ty.ui_medium)
-            .color(k.c.text_strong),
-    );
-    for (l, v) in rows {
-        c = c.child(
-            row()
-                .w_full()
-                .center_y()
-                .child(muted(k, l.to_owned()))
-                .child(spacer())
-                .child(text(v).font(k.ty.mono).color(k.c.text_base)),
-        );
-    }
-    c
+fn controller_card(s: &Gui, k: &Kit, hand: Hand) -> El {
+    let (id, title) = match hand {
+        Hand::Left => ("left", s.t("左手柄", "Left controller")),
+        Hand::Right => ("right", s.t("右手柄", "Right controller")),
+    };
+    let c = hand.live(s);
+    let connected = s.st.connected_peer.is_some();
+    let orientation = hand.orientation(s);
+    let (status, tone) = if orientation.is_some() {
+        (s.t("追踪中", "Tracking"), Tone::Good)
+    } else if !connected || c.battery_active == Some(false) {
+        (s.t("离线", "Offline"), Tone::Idle)
+    } else {
+        (s.t("未追踪", "Not tracked"), Tone::Idle)
+    };
+    let preview = row().w_full().h(164.).center().radius(9.).fill(k.c.layer_02);
+    let preview = match orientation {
+        Some(q) => preview.child(hand.preview(s, q).key(format!("live-model-{id}"))),
+        None => preview.child(muted(k, s.t("暂无姿态数据", "No pose data"))),
+    };
+    let input = connected && c.active;
+    let meter = |label: &str, value: f32| {
+        let value = (input && value.is_finite()).then(|| value.clamp(0., 1.));
+        let reading = value.map_or_else(|| "—".into(), |v| format!("{:.0}%", v * 100.));
+        row().w_full().gap(10.).center_y()
+            .child(muted(k, label).w(52.))
+            .child(rune::el().grow(1.).h(5.).radius(2.5).fill(k.c.layer_03)
+                .child(rune::el().w_frac(value.unwrap_or_default()).h_full().radius(2.5).fill(k.c.bg_accent)))
+            .child(muted(k, reading).w(38.).align(rune::Align::End))
+    };
+    let device = match (connected, c.battery_active) {
+        (false, _) | (_, Some(false)) => s.t("离线", "Disconnected"),
+        (_, Some(true)) => s.t("在线", "Connected"),
+        _ => s.t("未知", "Unknown"),
+    };
+    let battery = if connected { battery_label(c.battery_percent) } else { "—".into() };
+    let stick = if input && c.joystick_x.is_finite() && c.joystick_y.is_finite() {
+        format!("{:+.2}  {:+.2}", c.joystick_x, c.joystick_y)
+    } else {
+        "—".into()
+    };
+    ui::panel(k).grow(1.).w(0.).gap(9.)
+        .key(format!("live-controller-{id}"))
+        .child(row().w_full().center_y()
+            .child(text(title).font(k.ty.ui_medium).color(k.c.text_strong))
+            .child(spacer()).child(pill(k, status, tone)))
+        .child(preview)
+        .child(meter(s.t("扳机", "Trigger"), c.trigger))
+        .child(meter(s.t("握把", "Grip"), c.grip))
+        .child(row().w_full().center_y()
+            .child(muted(k, s.t("摇杆", "Stick"))).child(spacer()).child(ui::mono(k, stick)))
+        .child(row().w_full().center_y()
+            .child(muted(k, device)).child(spacer())
+            .child(muted(k, format!("{}  {battery}", s.t("电量", "Battery")))))
 }
 
 pub fn status_line(s: &Gui) -> (String, Tone) {

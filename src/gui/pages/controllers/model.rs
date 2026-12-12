@@ -8,14 +8,13 @@ const DATA: [&[u8]; 2] = [
     include_bytes!("../../assets/pico4s/left.bin"),
     include_bytes!("../../assets/pico4s/right.bin"),
 ];
-const SCALE: usize = 2;
-const W: usize = SIZE as usize * SCALE;
-const H: usize = 218 * SCALE;
+const IDENTITY: [f32; 4] = [0., 0., 0., 1.];
 const ATLAS: usize = 512 * 512 * 3;
 const TRI: usize = 1 + 3 * 8 * 4;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Pose {
+    orientation: [f32; 4],
     yaw: f32,
     stick: (f32, f32),
     pressed: [bool; 7],
@@ -29,12 +28,44 @@ thread_local! {
     static CACHE:RefCell<[Option<Frame>;2]>=const {RefCell::new([None,None])};
 }
 
-fn render(data: &[u8], pose: Pose) -> Frame {
+// OpenVR model coordinates and pose snapshots both use XYZW rotations.
+// Rotate around the mesh centre, before the fixed preview camera transform.
+fn rotation([x, y, z, w]: [f32; 4]) -> impl Fn([f32; 3]) -> [f32; 3] {
+    let rows = [
+        [
+            1. - 2. * (y * y + z * z),
+            2. * (x * y - z * w),
+            2. * (x * z + y * w),
+        ],
+        [
+            2. * (x * y + z * w),
+            1. - 2. * (x * x + z * z),
+            2. * (y * z - x * w),
+        ],
+        [
+            2. * (x * z - y * w),
+            2. * (y * z + x * w),
+            1. - 2. * (x * x + y * y),
+        ],
+    ];
+    move |[a, b, c]| rows.map(|r| r[0] * a + r[1] * b + r[2] * c)
+}
+
+fn render<const EDITOR: bool>(data: &[u8], pose: Pose, pixels: Pixels) -> Frame {
+    let scale = if EDITOR { 2 } else { 1 };
+    let width = SIZE as usize * scale;
+    let height = 218 * scale;
+    let rotate = rotation(pose.orientation);
+    let zoom = if EDITOR { 1.53 } else { 1.48 };
     let (sin, cos) = pose.yaw.sin_cos();
     let (sp, cp) = 0.31_f32.sin_cos();
-    let mut depth = vec![f32::NEG_INFINITY; W * H];
-    let mut parts = vec![7u8; W * H];
-    let mut rgba = vec![0u8; W * H * 4];
+    let mut depth = vec![f32::NEG_INFINITY; width * height];
+    let mut parts = if EDITOR {
+        vec![7u8; width * height]
+    } else {
+        vec![]
+    };
+    let mut rgba = vec![0u8; width * height * 4];
     for tri in data[ATLAS..].chunks_exact(TRI) {
         let slot = tri[0];
         let vertex = |n: usize| {
@@ -42,17 +73,21 @@ fn render(data: &[u8], pose: Pose) -> Frame {
                 let j = 1 + n * 32 + 4 * i;
                 f32::from_le_bytes(tri[j..j + 4].try_into().unwrap())
             };
-            let (x, y, z) = (at(0) * 1000., at(1) * 1000. + 10., at(2) * 1000. - 89.);
-            let front = y * cp - z * sp;
             let (dx, dy) = if slot == 2 { pose.stick } else { (0., 0.) };
-            let nx = at(5);
-            let nf = at(6) * cp - at(7) * sp;
-            let ny = at(6) * sp + at(7) * cp;
+            let [x, y, z] = rotate([
+                at(0) * 1000. + dx / zoom,
+                at(1) * 1000. + 10. + dy * sp / zoom,
+                at(2) * 1000. - 89. + dy * cp / zoom,
+            ]);
+            let front = y * cp - z * sp;
+            let [nx, up, back] = rotate([at(5), at(6), at(7)]);
+            let nf = up * cp - back * sp;
+            let ny = up * sp + back * cp;
             let light = 0.77
                 + 0.22 * (0.78 * (nf * cos - nx * sin) - 0.45 * (nx * cos + nf * sin) - 0.43 * ny);
             [
-                (SIZE * 0.5 + 1.53 * (x * cos + front * sin) + dx * cos) * SCALE as f32,
-                (110. + 1.53 * (y * sp + z * cp) + dy) * SCALE as f32,
+                (SIZE * 0.5 + zoom * (x * cos + front * sin)) * scale as f32,
+                (110. + zoom * (y * sp + z * cp)) * scale as f32,
                 front * cos - x * sin,
                 at(3) * 512.,
                 (1. - at(4)) * 512.,
@@ -67,8 +102,8 @@ fn render(data: &[u8], pose: Pose) -> Frame {
         let span = |i: usize, max| {
             (a[i].min(b[i]).min(c[i]) as usize)..(a[i].max(b[i]).max(c[i]).ceil() as usize).min(max)
         };
-        for y in span(1, H) {
-            for x in span(0, W) {
+        for y in span(1, height) {
+            for x in span(0, width) {
                 let (px, py) = (x as f32 + 0.5 - a[0], y as f32 + 0.5 - a[1]);
                 let u = (px * (c[1] - a[1]) - py * (c[0] - a[0])) / det;
                 let v = (py * (b[0] - a[0]) - px * (b[1] - a[1])) / det;
@@ -76,13 +111,15 @@ fn render(data: &[u8], pose: Pose) -> Frame {
                     continue;
                 }
                 let interp = |i: usize| a[i] + u * (b[i] - a[i]) + v * (c[i] - a[i]);
-                let p = y * W + x;
+                let p = y * width + x;
                 let z = interp(2);
                 if z <= depth[p] {
                     continue;
                 }
                 depth[p] = z;
-                parts[p] = slot;
+                if EDITOR {
+                    parts[p] = slot;
+                }
                 let texel =
                     3 * ((interp(4) as usize).min(511) * 512 + (interp(3) as usize).min(511));
                 let light = interp(5);
@@ -99,10 +136,10 @@ fn render(data: &[u8], pose: Pose) -> Frame {
             }
         }
     }
-    let mut bounds = [[W, H, 0, 0, 0]; 7];
+    let mut bounds = [[width, height, 0, 0, 0]; 7];
     for (p, slot) in parts.into_iter().enumerate() {
         if let Some(b) = bounds.get_mut(slot as usize) {
-            let (x, y) = (p % W, p / W);
+            let (x, y) = (p % width, p / width);
             b[0] = b[0].min(x);
             b[1] = b[1].min(y);
             b[2] = b[2].max(x);
@@ -111,10 +148,10 @@ fn render(data: &[u8], pose: Pose) -> Frame {
         }
     }
     let hits = bounds.map(|[l, t, r, b, count]| {
-        if count < 32 * SCALE * SCALE {
+        if count < 32 * scale * scale {
             return None;
         }
-        let scale = SCALE as f32;
+        let scale = scale as f32;
         let (w, h) = (
             ((r - l) as f32 / scale).max(16.),
             ((b - t) as f32 / scale).max(16.),
@@ -126,11 +163,8 @@ fn render(data: &[u8], pose: Pose) -> Frame {
             h,
         ])
     });
-    Frame {
-        pose,
-        pixels: Pixels::from_rgba(W as u32, H as u32, rgba),
-        hits,
-    }
+    pixels.set(width as u32, height as u32, rgba);
+    Frame { pose, pixels, hits }
 }
 
 pub(super) fn draw(
@@ -143,6 +177,7 @@ pub(super) fn draw(
 ) -> El {
     let index = hand as usize;
     let pose = Pose {
+        orientation: IDENTITY,
         yaw: s.controller_yaw[index],
         stick: stick_offset(hand.live(s)),
         pressed: std::array::from_fn(|i| (hand == Hand::Left || i != 6) && hand.pressed(s, i)),
@@ -150,7 +185,7 @@ pub(super) fn draw(
     let (pixels, hits) = CACHE.with_borrow_mut(|cache| {
         let entry = &mut cache[index];
         if entry.as_ref().is_none_or(|f| f.pose != pose) {
-            *entry = Some(render(DATA[index], pose));
+            *entry = Some(render::<true>(DATA[index], pose, Pixels::new()));
         }
         let frame = entry.as_ref().unwrap();
         (frame.pixels.clone(), frame.hits)
@@ -172,4 +207,66 @@ pub(super) fn draw(
         });
     }
     diagram
+}
+
+pub(super) fn live(s: &Gui, hand: Hand, orientation: [f32; 4]) -> El {
+    // Keep the smaller read-only preview independent of the binding editor's hit map.
+    thread_local! {
+        static LIVE: RefCell<[Option<Frame>; 2]> = const { RefCell::new([None, None]) };
+    }
+    let index = hand as usize;
+    let c = hand.live(s);
+    let pose = Pose {
+        orientation,
+        yaw: 0.,
+        stick: stick_offset(c),
+        pressed: std::array::from_fn(|i| {
+            (hand == Hand::Left || i != 6) && hand.pressed(s, i)
+                || c.active && ((i == 3 && c.trigger > 0.05) || (i == 4 && c.grip > 0.05))
+        }),
+    };
+    LIVE.with_borrow_mut(|cache| {
+        let entry = &mut cache[index];
+        if entry.as_ref().is_none_or(|frame| frame.pose != pose) {
+            // Keep the texture identity stable as tracking samples arrive.
+            let pixels = entry.take().map_or_else(Pixels::new, |frame| frame.pixels);
+            *entry = Some(render::<false>(DATA[index], pose, pixels));
+        }
+        el().size(186., 163.5)
+            .pixels(&entry.as_ref().unwrap().pixels)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_frames_follow_all_three_axes_and_button_input() {
+        let base = Pose {
+            orientation: IDENTITY,
+            yaw: 0.,
+            stick: (0., 0.),
+            pressed: [false; 7],
+        };
+        let pixels = Pixels::new();
+        let draw = |pose| render::<false>(DATA[0], pose, pixels.clone()).pixels.rgba();
+        let neutral = draw(base);
+        assert!(neutral.chunks_exact(4).any(|p| p[3] != 0));
+        for axis in 0..3 {
+            let mut pose = base;
+            pose.orientation[3] = std::f32::consts::FRAC_1_SQRT_2;
+            pose.orientation[axis] = pose.orientation[3];
+            assert!(draw(pose) != neutral, "axis {axis}");
+        }
+        let mut pressed = base;
+        pressed.pressed[0] = true;
+        assert!(draw(pressed) != neutral);
+        assert!(
+            draw(Pose {
+                stick: (3., 0.),
+                ..base
+            }) != neutral
+        );
+    }
 }

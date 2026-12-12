@@ -33,18 +33,35 @@ const IDS: [[&str; 7]; 2] = [
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Hand {
+pub(super) enum Hand {
     Left,
     Right,
 }
 
 impl Hand {
-    fn live(self, s: &Gui) -> &ControllerSnapshot {
+    pub(super) fn live(self, s: &Gui) -> &ControllerSnapshot {
         if self == Self::Left {
             &s.vr.left_controller
         } else {
             &s.vr.right_controller
         }
+    }
+
+    pub(super) fn orientation(self, s: &Gui) -> Option<[f32; 4]> {
+        s.st.connected_peer.as_ref()?;
+        let pose = match self {
+            Self::Left => &s.vr.left_controller_pose,
+            Self::Right => &s.vr.right_controller_pose,
+        };
+        let norm = pose.orientation.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if !pose.active || !norm.is_finite() || norm < 1e-6 {
+            return None;
+        }
+        Some(pose.orientation.map(|v| v / norm))
+    }
+
+    pub(super) fn preview(self, s: &Gui, orientation: [f32; 4]) -> El {
+        model::live(s, self, orientation)
     }
 
     fn pressed(self, s: &Gui, slot: usize) -> bool {
