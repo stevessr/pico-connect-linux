@@ -20,7 +20,7 @@ typedef struct {
     VASurfaceID input;
     ino_t inode;
     unsigned width, height, rotation;
-    int64_t pts;
+    int64_t pts, last_packet_pts;
 } PicoQsv;
 
 void pico_qsv_close(PicoQsv *s) {
@@ -92,6 +92,7 @@ PicoQsv *pico_qsv_open(const char *node, unsigned w, unsigned h, unsigned pad,
     c->rc_buffer_size = FFMAX(1000000, c->bit_rate * 2 / fps);
     c->gop_size = fps;
     c->max_b_frames = 0;
+    s->last_packet_pts = AV_NOPTS_VALUE;
     CHECK_AV(av_opt_set(c->priv_data, "preset", "veryfast", 0));
     CHECK_AV(av_opt_set_int(c->priv_data, "async_depth", 1, 0));
     CHECK_AV(av_opt_set_int(c->priv_data, "forced_idr", 1, 0));
@@ -189,6 +190,12 @@ submit:
     int received = avcodec_receive_packet(s->codec, s->packet);
     if (received == AVERROR(EAGAIN)) { result = 0; goto fail; }
     CHECK_AV(received);
+    // With B frames disabled the PTS must advance in submission order.
+    // Do not stamp a stale AU with a newer transport frame index.
+    if (s->packet->pts != AV_NOPTS_VALUE) {
+        REQUIRE(s->packet->pts > s->last_packet_pts);
+        s->last_packet_pts = s->packet->pts;
+    }
     *data = s->packet->data;
     result = s->packet->size;
 fail:

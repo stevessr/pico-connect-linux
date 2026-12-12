@@ -129,12 +129,26 @@ pub(super) struct Capture {
     damage: bool, request_slot: Instant, pending_since: Instant, interval: Duration,
     linear_bgra: bool, linear_rgba: bool,
     damage_copy: bool,
+    followups: Option<u8>,
 }
 // Keep the scheduled phase through small wake-up delays. Rebase after a
 // missed slot or idle damage wait instead of issuing catch-up requests.
 fn advance_slot(previous: Instant, interval: Duration, now: Instant) -> Instant {
     let due = previous + interval;
     if now.saturating_duration_since(due) < interval / 2 { due } else { now }
+}
+
+// With QSV, take two more fresh samples after startup or a damage wakeup.
+// This pushes an isolated edit through a buffered decoder without keeping
+// idle displays running at full rate. Only advance when issuing a copy.
+fn wait_for_damage(previous: bool, followups: &mut Option<u8>) -> bool {
+    let Some(left) = followups else { return previous };
+    if !previous || *left == 0 {
+        *left = 2;
+        return previous;
+    }
+    *left -= 1;
+    false
 }
 
 impl Capture {
@@ -168,7 +182,7 @@ impl Capture {
             pending: None, copied: false, previous: false,
             damage: std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0"),
             request_slot: Instant::now() - interval, pending_since: Instant::now(), interval,
-            linear_bgra, linear_rgba, damage_copy: false })
+            linear_bgra, linear_rgba, damage_copy: false, followups: None })
     }
     #[cfg(native_qsv)]
     pub(super) fn open_qsv(name: &str, fps: u32, node: &str, continuous: bool) -> Result<Self> {
@@ -183,6 +197,7 @@ impl Capture {
             anyhow::ensure!(std::fs::canonicalize(path)? == selected, "foreign screencopy override");
         }
         if continuous { capture.damage = false; }
+        else if capture.damage { capture.followups = Some(0); }
         Ok(capture)
     }
 
@@ -300,7 +315,7 @@ impl Capture {
             self.select_buffer()?;
             let pending = self.pending.as_ref().unwrap();
             let buffer = self.buffer.as_ref().unwrap().wl();
-            self.damage_copy = self.previous && self.damage;
+            self.damage_copy = self.damage && wait_for_damage(self.previous, &mut self.followups);
             if self.damage_copy { pending.copy_with_damage(buffer); }
             else { pending.copy(buffer); }
             self.copied = true;
@@ -308,7 +323,7 @@ impl Capture {
         }
         if !self.state.ready {
             // A damage-wait capture is allowed to remain pending on a static screen.
-            if (!self.copied || !self.previous || !self.damage) && self.pending_since.elapsed() > Duration::from_secs(3) {
+            if (!self.copied || !self.damage_copy) && self.pending_since.elapsed() > Duration::from_secs(3) {
                 bail!("{}", crate::i18n::tr("screencopy frame timed out", "屏幕采集帧超时"));
             }
             return Ok(false);
@@ -336,6 +351,14 @@ impl Drop for Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn isolated_edits_get_bounded_fresh_followups() {
+        let mut remaining = Some(0);
+        let waits: Vec<_> = (0..10).map(|i| wait_for_damage(i != 0, &mut remaining)).collect();
+        assert_eq!(waits, [false, false, false, true, false, false, true, false, false, true]);
+        assert!(!wait_for_damage(false, &mut None));
+        assert!(wait_for_damage(true, &mut None));
+    }
     #[test]
     fn cadence_absorbs_jitter_but_not_idle_time() {
         let start = Instant::now();

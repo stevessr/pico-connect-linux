@@ -190,6 +190,10 @@ pub(super) fn run(
     let mut report = Instant::now();
     let mut sent = 0;
     let mut deferred = 0;
+    let mut encode_max_us = 0;
+    let mut fresh = 0;
+    let mut gap_max_us = 0;
+    let mut last_fresh = None::<Instant>;
     let mut started = false;
     let mut buffered = 0;
     let mut last_encode = Instant::now();
@@ -227,11 +231,18 @@ pub(super) fn run(
             continue;
         }
         last_encode = Instant::now();
+        if frame.is_some() {
+            fresh += 1;
+            if let Some(prev) = last_fresh.replace(last_encode) {
+                gap_max_us = gap_max_us.max(last_encode.duration_since(prev).as_micros() as u64);
+            }
+        }
         let Some(au) = encoder.encode(frame.as_ref(), need_idr)? else {
             buffered += 1;
             ensure!(buffered <= 8, "QSV returned no packets");
             continue;
         };
+        encode_max_us = encode_max_us.max(last_encode.elapsed().as_micros() as u64);
         buffered = 0;
         let key = is_keyframe_au(cfg.codec, au);
         ensure!(!need_idr || key, "QSV did not honor forced IDR");
@@ -242,6 +253,10 @@ pub(super) fn run(
                 full_range=cfg.qsv_color.full_range,
                 "QSV DMA-BUF -> VA VPP -> direct QSV surface active");
             started = true;
+        }
+        // Stop may race a slow hardware encode during stream replacement.
+        if *stop.borrow() || stop.has_changed().is_err() {
+            break;
         }
         if channel.load(Ordering::Acquire) != ch {
             need_idr = true;
@@ -254,10 +269,13 @@ pub(super) fn run(
             sent += 1;
         }
         if report.elapsed() >= Duration::from_secs(5) {
-            debug!(%output,accepted_fps=sent as f64/report.elapsed().as_secs_f64(),deferred,"QSV desktop cadence");
+            debug!(%output,accepted_fps=sent as f64/report.elapsed().as_secs_f64(),fresh,gap_max_us,encode_max_us,deferred,"QSV desktop cadence");
             report = Instant::now();
             sent = 0;
             deferred = 0;
+            fresh = 0;
+            gap_max_us = 0;
+            encode_max_us = 0;
         }
     }
     Ok(())
@@ -390,6 +408,7 @@ mod tests {
             let mut encoder = Encoder::open(&cfg, pad, rotation)?;
             let start = Instant::now();
             let mut arrivals = Vec::new();
+            let mut encode_times = Vec::new();
             let mut keys = 0;
             let mut requested = false;
             while start.elapsed() < Duration::from_secs(8) {
@@ -398,7 +417,9 @@ mod tests {
                 };
                 let force = !requested && arrivals.len() >= 75;
                 requested |= force;
+                let encode_start = Instant::now();
                 if let Some(au) = encoder.encode(if force { None } else { Some(&frame) }, force)? {
+                    encode_times.push(encode_start.elapsed().as_micros());
                     let key = is_keyframe_au(codec, au);
                     if arrivals.is_empty() || force {
                         assert!(key);
@@ -413,10 +434,12 @@ mod tests {
                 .map(|w| (w[1] - w[0]).as_micros())
                 .collect();
             gaps.sort_unstable();
+            encode_times.sort_unstable();
             eprintln!(
-                "{output} {codec:?} ten_bit={bit_depth_10} {width}x{height}+{pad} DMA-BUF fps={:.2} p95_us={} over25ms={}/{} keys={keys}",
+                "{output} {codec:?} ten_bit={bit_depth_10} {width}x{height}+{pad} DMA-BUF fps={:.2} p95_us={} encode_p95_us={} over25ms={}/{} keys={keys}",
                 arrivals.len() as f64 / start.elapsed().as_secs_f64(),
                 gaps[gaps.len() * 95 / 100],
+                encode_times[encode_times.len() * 95 / 100],
                 gaps.iter().filter(|&&n| n > 25000).count(),
                 gaps.len()
             );
