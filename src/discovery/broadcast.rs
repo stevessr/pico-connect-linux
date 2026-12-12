@@ -108,7 +108,7 @@ pub fn spawn_udp_broadcast_discovery(
                 tokio::select! {
                     res = stop.changed() => {
                         if res.is_err() || *stop.borrow() {
-                            debug!(port = bcast_port, "UDP broadcast discovery stopped");
+                            debug!(port = bcast_port, "{}", crate::i18n::tr("UDP broadcast discovery stopped", "UDP 广播发现已停止"));
                             break;
                         }
                     }
@@ -119,7 +119,7 @@ pub fn spawn_udp_broadcast_discovery(
                         for ip in directed_ipv4_broadcasts() {
                             let dst = SocketAddr::V4(SocketAddrV4::new(ip, bcast_port));
                             if let Err(e) = sock.send_to(&announce_bytes, dst).await {
-                                debug!(port = bcast_port, dst = %dst, "UDP broadcast send error: {e}");
+                                debug!(port = bcast_port, dst = %dst, "{}", crate::tr_fmt!("UDP broadcast send error: {e}", "UDP 广播发送失败：{e}"));
                             }
                         }
                     }
@@ -138,7 +138,7 @@ pub fn spawn_udp_broadcast_discovery(
                                             udp_port = bcast_port,
                                             peer_id = %msg.id,
                                             peer_addr = %peer_addr,
-                                            "discovered PICO peer via UDP broadcast"
+                                            "{}", crate::i18n::tr("discovered PICO peer via UDP broadcast", "通过 UDP 广播发现 PICO 对端")
                                         );
                                         let _ = tx.try_send(DiscoveredPeer {
                                             service_id: msg.id,
@@ -148,7 +148,7 @@ pub fn spawn_udp_broadcast_discovery(
                                     }
                             }
                             Err(e) => {
-                                debug!(port = bcast_port, "UDP recv error: {e}");
+                                debug!(port = bcast_port, "{}", crate::tr_fmt!("UDP recv error: {e}", "UDP 接收失败：{e}"));
                             }
                         }
                     }

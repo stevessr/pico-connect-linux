@@ -1234,9 +1234,9 @@ impl VrTrackingHub {
         let prev = self.dp_driver_status.swap(status, Ordering::AcqRel);
         self.dp_driver_modesets.store(modesets, Ordering::Release);
         if prev != status {
-            info!(
+            debug!(
                 status = dp_status_name(status),
-                modesets, "SteamVR driver DP output status"
+                modesets, "{}", crate::i18n::tr("SteamVR driver DP output status", "SteamVR 驱动 DP 输出状态")
             );
         }
     }
@@ -1376,11 +1376,11 @@ impl VrTrackingHub {
         if let Ok(mut h) = self.headset.write()
             && *h != (headset, controllers)
         {
-            info!(device_name, ?headset, ?controllers, "headset recognised");
+            info!(device_name, ?headset, ?controllers, "{}", crate::i18n::tr("headset recognised", "已识别头显"));
             *h = (headset, controllers);
             if let Err(e) = crate::vr::steamvr_install::write_headset_model(headset.display_name())
             {
-                warn!("could not save the headset model for the SteamVR driver: {e}");
+                warn!("{}", crate::tr_fmt!("could not save the headset model for the SteamVR driver: {e}", "无法为 SteamVR 驱动保存头显型号：{e}"));
             }
         }
     }
@@ -1477,7 +1477,7 @@ impl VrTrackingHub {
                             self.record_pose_arrival(snap.timestamp_ns, now_ms());
                             st.hmd = snap;
                             saw_primary_head = true;
-                            trace!(pos = ?st.hmd.position, rot = ?st.hmd.orientation, "HMD 6DoF pose");
+                            trace!(pos = ?st.hmd.position, rot = ?st.hmd.orientation, "{}", crate::i18n::tr("HMD 6DoF pose", "头显 6DoF 位姿"));
                         }
                     }
                     (DeviceType::KDeviceTypeHeadBackup, _) => {
@@ -1554,7 +1554,7 @@ impl VrTrackingHub {
             trace!(
                 views = ev.pose_arr.len(),
                 ts = ev.timestamp_ns,
-                "ViewLocationsEvent (< 2 views)"
+                "{}", crate::i18n::tr("ViewLocationsEvent (< 2 views)", "ViewLocationsEvent（少于两个视图）")
             );
             return;
         }
@@ -1589,7 +1589,7 @@ impl VrTrackingHub {
         // Eye locations must be local to the head, in metres, and form a
         // plausible stereo pair. Never forward world-space or empty poses.
         let Some(ipd)=eye_pair_ipd(lp.position,rp.position) else {
-            debug!(left=?lp.position,right=?rp.position,"Rejected invalid eye-to-head geometry");
+            debug!(left=?lp.position,right=?rp.position,"{}", crate::i18n::tr("Rejected invalid eye-to-head geometry", "已拒绝无效的眼睛到头部几何变换"));
             return;
         };
         for q in [&mut lp.orientation,&mut rp.orientation] {
@@ -1722,7 +1722,7 @@ impl VrTrackingHub {
 
     pub fn on_ipd_changed(&self, ev: &IpdChangedEvent) {
         let Some(ipd)=normalize_ipd(ev.ipd) else {
-            debug!(raw_ipd=ev.ipd,"Rejected invalid HMD IPD");
+            debug!(raw_ipd=ev.ipd,"{}", crate::i18n::tr("Rejected invalid HMD IPD", "已拒绝无效的头显瞳距"));
             return;
         };
         {
@@ -1826,7 +1826,7 @@ impl VrTrackingHub {
             let was_active = st.face.active;
             st.face.update_from_proto(ev);
             if !was_active && st.face.active {
-                info!(
+                debug!(
                     upper_valid = st.face.upper_valid,
                     lower_valid = st.face.lower_valid,
                     weights = st.face.weights.len(),
@@ -1851,7 +1851,7 @@ impl VrTrackingHub {
             let was_active = st.eye.active;
             st.eye.update_from_proto(ev);
             if !was_active && st.eye.active {
-                info!(
+                debug!(
                     left_open = st.eye.left_openness,
                     right_open = st.eye.right_openness,
                     left_dir = ?st.eye.left_gaze_dir,
@@ -1880,7 +1880,7 @@ impl VrTrackingHub {
             }
             st.hand_tracking_active = st.left_hand.active || st.right_hand.active;
             if !was_active && st.hand_tracking_active {
-                info!(
+                debug!(
                     left_active = st.left_hand.active,
                     left_joints = st.left_hand.valid_joint_count(),
                     left_aim = st.left_hand.aim_valid,
@@ -1933,7 +1933,7 @@ impl VrTrackingHub {
             st.body_tracking.update_from_proto(ev);
             if !was_active && st.body_tracking.active {
                 let valid_joints = st.body_tracking.joints.iter().filter(|j| j.valid).count();
-                info!(
+                debug!(
                     valid_joints,
                     pelvis = ?st.body_tracking.joints[0].pos,
                     "{}",
@@ -1954,7 +1954,7 @@ impl VrTrackingHub {
         if ev.connected_tracker_id.len() > 64 || ev.connected_tracker_sn.len() > 64
             || ev.connected_tracker_sn.iter().any(|sn| sn.len() > 256 || sn.chars().any(char::is_control))
         {
-            debug!("ignoring invalid UpdateBodyTrackerStateEvent inventory");
+            debug!("{}", crate::i18n::tr("ignoring invalid UpdateBodyTrackerStateEvent inventory", "忽略无效的 UpdateBodyTrackerStateEvent 追踪器列表"));
             return;
         }
         {
@@ -1971,7 +1971,7 @@ impl VrTrackingHub {
             calibrated = ev.calibrate_flag,
             mode = ev.motion_tracker_mode,
             trackers = ?ev.connected_tracker_id,
-            "HMD UpdateBodyTrackerStateEvent"
+            "{}", crate::i18n::tr("HMD UpdateBodyTrackerStateEvent", "收到头显 UpdateBodyTrackerStateEvent")
         );
         self.broadcast_ipc();
     }
@@ -1987,7 +1987,7 @@ impl VrTrackingHub {
             status_code = ev.status_code,
             error_code = ev.error_code,
             bands = ev.connect_band_count,
-            "HMD UpdateBodyTrackingStateEvent"
+            "{}", crate::i18n::tr("HMD UpdateBodyTrackingStateEvent", "收到头显 UpdateBodyTrackingStateEvent")
         );
     }
 
@@ -2014,7 +2014,7 @@ impl VrTrackingHub {
     pub fn on_tracking_origin(&self, ev: &DeviceTrackingOriginEvent) {
         let level = TrackingOriginLevel::from_proto(ev.level);
         self.state.write().unwrap().tracking_origin = level;
-        info!(origin = ?level, "HMD DeviceTrackingOriginEvent updated");
+        debug!(origin = ?level, "{}", crate::i18n::tr("HMD DeviceTrackingOriginEvent updated", "头显已更新追踪原点（DeviceTrackingOriginEvent）"));
         self.bridge_notify.notify_one();
         self.broadcast_ipc();
     }
@@ -2028,7 +2028,7 @@ impl VrTrackingHub {
     pub fn on_local_space_height(&self, ev: &UpdateLocalSpaceHeightEvent) {
         let h = sanitize_f32(ev.height).clamp(-3.0, 5.0);
         self.state.write().unwrap().local_space_height = h;
-        info!(height_m = h, "HMD UpdateLocalSpaceHeightEvent updated");
+        debug!(height_m = h, "{}", crate::i18n::tr("HMD UpdateLocalSpaceHeightEvent updated", "头显已更新本地空间高度（UpdateLocalSpaceHeightEvent）"));
         self.bridge_notify.notify_one();
         self.broadcast_ipc();
     }
@@ -2097,7 +2097,7 @@ impl VrTrackingHub {
             info!(
                 yaw_deg = (-raw_yaw).to_degrees(),
                 pos_offset = ?st.space_calibration.pos_offset,
-                "VR play space recentered to current HMD pose"
+                "{}", crate::i18n::tr("VR play space recentered to current HMD pose", "已按当前头显位姿重置 VR 游戏空间中心")
             );
         }
         self.bridge_notify.notify_one();
@@ -2200,7 +2200,7 @@ impl VrTrackingHub {
                                 });
                             }
                             Err(e) => {
-                                debug!("VR IPC accept error: {e}");
+                                debug!("{}", crate::tr_fmt!("VR IPC accept error: {e}", "VR IPC 接受连接失败：{e}"));
                                 break;
                             }
                         }
@@ -2215,7 +2215,7 @@ impl VrTrackingHub {
             {
                 let _ = std::fs::remove_file(&sock_path);
             }
-            debug!("VR JSON IPC server stopped");
+            debug!("{}", crate::i18n::tr("VR JSON IPC server stopped", "VR JSON IPC 服务已停止"));
         });
     }
 }
@@ -2437,7 +2437,7 @@ pub fn spawn_vr_stereo_streamer(
                             if !forward {
                                 if tx_ch == 0 && !logged_unbound {
                                     logged_unbound = true;
-                                    info!(eye = hdr.eye, "dropping VR frames until the HMD binds the eye streams (SetStreamingSessionParamResponse)");
+                                    debug!(eye = hdr.eye, "{}", crate::i18n::tr("dropping VR frames until the HMD binds the eye streams (SetStreamingSessionParamResponse)", "头显绑定双眼视频流前暂时丢弃 VR 帧（SetStreamingSessionParamResponse）"));
                                 }
                                 continue;
                             }
@@ -2523,7 +2523,7 @@ pub fn spawn_vr_stereo_streamer(
                                 stat_bytes_l += payload_buf.len() as u64;
                                 if queued && !logged_first_l {
                                     logged_first_l = true;
-                                    info!(
+                                    debug!(
                                         eye = "left_eye",
                                         channel = tx_ch,
                                         frame_index = hdr.frame_index,
@@ -2551,7 +2551,7 @@ pub fn spawn_vr_stereo_streamer(
                                 }
                             } else if queued && !logged_first_r {
                                 logged_first_r = true;
-                                info!(
+                                debug!(
                                     eye = "right_eye",
                                     channel = tx_ch,
                                     frame_index = hdr.frame_index,
@@ -2574,7 +2574,7 @@ pub fn spawn_vr_stereo_streamer(
                                 }
                             }
                         }
-                        debug!("driver_pico_linux.so disconnected from vr-encoded.sock");
+                        debug!("{}", crate::i18n::tr("driver_pico_linux.so disconnected from vr-encoded.sock", "driver_pico_linux.so 已断开与 vr-encoded.sock 的连接"));
                     }
                 }
             }
@@ -2587,7 +2587,7 @@ pub fn spawn_vr_stereo_streamer(
             {
                 let _ = std::fs::remove_file(&sock_path);
             }
-            debug!("zero-copy VR encoded receiver stopped");
+            debug!("{}", crate::i18n::tr("zero-copy VR encoded receiver stopped", "零拷贝 VR 编码流接收已停止"));
         });
     }
 
@@ -2687,7 +2687,7 @@ pub fn spawn_vr_stereo_streamer(
                     }
                     if snap.hmd.active && !logged_first_pose {
                         logged_first_pose = true;
-                        info!(
+                        debug!(
                             pos = ?snap.hmd.position,
                             rot = ?snap.hmd.orientation,
                             eye_active = snap.eye.active,
@@ -2821,7 +2821,7 @@ pub fn spawn_vr_stereo_streamer(
                         next_tick = now;
                     }
                 }
-                debug!("VR stereo SHM fallback producer thread exited");
+                debug!("{}", crate::i18n::tr("VR stereo SHM fallback producer thread exited", "VR 双眼共享内存后备生产线程已退出"));
             });
     });
 }
@@ -2886,7 +2886,7 @@ fn spawn_eye_encode_and_send(
                 }
                 maybe_au = enc_rx.recv() => {
                     let Some((au, maybe_meta)) = maybe_au else {
-                        debug!(eye = eye_name, channel = video_channel.load(Ordering::Relaxed), "VR eye encoder channel closed");
+                        debug!(eye = eye_name, channel = video_channel.load(Ordering::Relaxed), "{}", crate::i18n::tr("VR eye encoder channel closed", "VR 单眼编码器通道已关闭"));
                         break;
                     };
                     let tx_ch = video_channel.load(Ordering::Relaxed);
@@ -2894,7 +2894,7 @@ fn spawn_eye_encode_and_send(
                         // the HMD has not bound this eye's stream yet
                         if !logged_unbound {
                             logged_unbound = true;
-                            info!(eye = eye_name, "dropping VR frames until the HMD binds this eye's stream");
+                            debug!(eye = eye_name, "{}", crate::i18n::tr("dropping VR frames until the HMD binds this eye's stream", "头显绑定此眼视频流前暂时丢弃 VR 帧"));
                         }
                         continue;
                     }
@@ -2994,7 +2994,7 @@ fn spawn_eye_encode_and_send(
                     };
                     if !logged_first_sent {
                         logged_first_sent = true;
-                        info!(
+                        debug!(
                             eye = eye_name,
                             channel = tx_ch,
                             frame_index,

@@ -423,7 +423,7 @@ impl OscFaceForwarder {
                 .ok()
                 .and_then(|()| UdpSocket::from_std(s).ok()),
             Err(e) => {
-                warn!("VRCFT OSC send socket bind failed: {e}");
+                warn!("{}", crate::tr_fmt!("VRCFT OSC send socket bind failed: {e}", "绑定 VRCFT OSC 发送套接字失败：{e}"));
                 None
             }
         };
@@ -517,9 +517,9 @@ impl OscFaceForwarder {
 
             for b in bundles {
                 if let Err(e) = sock.send_to(&b, effective_target).await {
-                    debug!(target = %effective_target, "VRCFT OSC UDP send error: {e}");
+                    debug!(target = %effective_target, "{}", crate::tr_fmt!("VRCFT OSC UDP send error: {e}", "VRCFT OSC UDP 发送失败：{e}"));
                 } else {
-                    trace!(target = %effective_target, bytes = b.len(), "sent VRCFT Unified Expressions OSC bundle");
+                    trace!(target = %effective_target, bytes = b.len(), "{}", crate::i18n::tr("sent VRCFT Unified Expressions OSC bundle", "已发送 VRCFT 统一表情 OSC 数据包"));
                 }
             }
         }
@@ -643,7 +643,7 @@ async fn refresh_vrchat_oscquery(
             changed
         };
         if changed {
-            info!(vrchat_osc = %target, oscquery = %http_addr, "discovered VRChat OSC endpoint via OSCQuery");
+            info!(vrchat_osc = %target, oscquery = %http_addr, "{}", crate::i18n::tr("discovered VRChat OSC endpoint via OSCQuery", "通过 OSCQuery 发现 VRChat OSC 端点"));
             log_osc_port_conflicts(target.port()).await;
         }
     }
@@ -651,12 +651,12 @@ async fn refresh_vrchat_oscquery(
     // 2. The worn avatar, read in parts like VRCFT's `OscQueryAvatarReader` (VRChat sends a
     //    wrong length for `/avatar` when the avatar name has non-ASCII characters).
     let Some(tree) = oscquery_http_get_json(http_addr, "/avatar/parameters").await else {
-        debug!(oscquery = %http_addr, "VRChat OSCQuery has no avatar parameters yet");
+        debug!(oscquery = %http_addr, "{}", crate::i18n::tr("VRChat OSCQuery has no avatar parameters yet", "VRChat OSCQuery 暂无虚拟形象参数"));
         return RefreshOutcome { alive: true };
     };
     let (params, _) = parse_oscquery_avatar(&tree);
     if params.is_empty() {
-        debug!(oscquery = %http_addr, "VRChat OSCQuery avatar parameter list is empty (avatar loading?)");
+        debug!(oscquery = %http_addr, "{}", crate::i18n::tr("VRChat OSCQuery avatar parameter list is empty (avatar loading?)", "VRChat OSCQuery 虚拟形象参数列表为空（可能仍在加载）"));
         return RefreshOutcome { alive: true };
     }
     let full_face_tracking = oscquery_http_get_json(http_addr, "/avatar/avatarfullfacetracking")
@@ -671,16 +671,16 @@ async fn refresh_vrchat_oscquery(
     *fingerprint = Some(fp);
     *gen_counter = gen_counter.wrapping_add(1).max(1);
     let binding = vrcft::Binding::compile(&params, full_face_tracking, *gen_counter);
-    info!(
+    debug!(
         oscquery = %http_addr,
         avatar_params = params.len(),
         bound = binding.bound_count(),
         full_face_tracking,
         native_eye_gaze = binding.native_gaze,
         native_eye_lid = binding.native_lid,
-        "VRCFT OSCQuery synced live VRChat avatar parameters"
+        "{}", crate::i18n::tr("VRCFT OSCQuery synced live VRChat avatar parameters", "VRCFT OSCQuery 已同步当前 VRChat 虚拟形象参数")
     );
-    info!(params = %binding.bound_names().join(","), "VRCFT parameters the avatar takes");
+    debug!(params = %binding.bound_names().join(","), "{}", crate::i18n::tr("VRCFT parameters the avatar takes", "虚拟形象支持的 VRCFT 参数"));
     discovery.write().unwrap().avatar_params = Some(Arc::new(binding));
     RefreshOutcome { alive: true }
 }
@@ -781,12 +781,12 @@ async fn log_osc_port_conflicts(vrchat_port: u16) {
             .map(|(pid, comm, _)| format!("{comm}({pid})"))
             .collect();
         if port == vrchat_port && !others.is_empty() {
-            warn!(port, holders = %others.join(","), "OSC port conflict: other programs also bound VRChat's OSC receive port");
+            warn!(port, holders = %others.join(","), "{}", crate::i18n::tr("OSC port conflict: other programs also bound VRChat's OSC receive port", "OSC 端口冲突：其他程序也绑定了 VRChat 的 OSC 接收端口"));
         } else if port == 9000 && vrchat_port != 9000 {
             warn!(
                 vrchat_port,
                 holders = %others.join(","),
-                "VRChat is not receiving OSC on 9000 (port taken?); sending to the port its OSCQuery reports"
+                "{}", crate::i18n::tr("VRChat is not receiving OSC on 9000 (port taken?); sending to the port its OSCQuery reports", "VRChat 未在 9000 端口接收 OSC（端口可能被占用），改用 OSCQuery 报告的端口")
             );
         }
     }
@@ -842,7 +842,7 @@ fn follow_vrchat(
     if cur.as_ref().map(|c| c.http) == Some(inst.http) {
         return;
     }
-    info!(instance = %inst.name, oscquery = %inst.http, via, "following VRChat OSCQuery instance");
+    info!(instance = %inst.name, oscquery = %inst.http, via, "{}", crate::i18n::tr("following VRChat OSCQuery instance", "正在跟踪 VRChat OSCQuery 实例"));
     *cur = Some(inst);
     let mut d = discovery.write().unwrap();
     d.vrchat_osc_target = None;
@@ -862,7 +862,7 @@ pub fn spawn_vrcft_oscquery_service(
         let listener = match TcpListener::bind("127.0.0.1:0").await {
             Ok(l) => l,
             Err(e) => {
-                warn!("VRCFT OSCQuery HTTP server bind failed (127.0.0.1:0): {e}");
+                warn!("{}", crate::tr_fmt!("VRCFT OSCQuery HTTP server bind failed (127.0.0.1:0): {e}", "绑定 VRCFT OSCQuery HTTP 服务失败（127.0.0.1:0）：{e}"));
                 return;
             }
         };
@@ -875,7 +875,7 @@ pub fn spawn_vrcft_oscquery_service(
         let osc_rx_sock = match UdpSocket::bind("127.0.0.1:0").await {
             Ok(s) => s,
             Err(e) => {
-                warn!("VRCFT OSC receive socket bind failed (127.0.0.1:0): {e}");
+                warn!("{}", crate::tr_fmt!("VRCFT OSC receive socket bind failed (127.0.0.1:0): {e}", "绑定 VRCFT OSC 接收套接字失败（127.0.0.1:0）：{e}"));
                 return;
             }
         };
@@ -902,7 +902,7 @@ pub fn spawn_vrcft_oscquery_service(
                         match res {
                             Ok((n, _)) => {
                                 if buf[..n].starts_with(b"/avatar/change\0") {
-                                    debug!("received VRChat /avatar/change OSC notification -> refreshing OSCQuery");
+                                    debug!("{}", crate::i18n::tr("received VRChat /avatar/change OSC notification -> refreshing OSCQuery", "收到 VRChat /avatar/change OSC 通知，正在刷新 OSCQuery"));
                                     notify_udp.notify_one();
                                 }
                             }
@@ -918,7 +918,7 @@ pub fn spawn_vrcft_oscquery_service(
             Ok(d) => Some(d),
             Err(e) => {
                 warn!(
-                    "mDNS unavailable (UDP 5353 taken?): {e}; finding VRChat by probing its local ports only"
+                    "{}", crate::tr_fmt!("mDNS unavailable (UDP 5353 taken?): {e}; finding VRChat by probing its local ports only", "mDNS 不可用（UDP 5353 可能被占用）：{e}；仅通过探测本地端口查找 VRChat")
                 );
                 None
             }
@@ -936,11 +936,11 @@ pub fn spawn_vrcft_oscquery_service(
                 None,
             ) && let Err(e) = mdns.register(info)
             {
-                warn!("mDNS register of the VRCFT OSCQuery service failed: {e}");
+                warn!("{}", crate::tr_fmt!("mDNS register of the VRCFT OSCQuery service failed: {e}", "通过 mDNS 注册 VRCFT OSCQuery 服务失败：{e}"));
             }
 
             match mdns.browse("_oscjson._tcp.local.") {
-                Err(e) => warn!("mDNS browse for VRChat OSCQuery failed: {e}"),
+                Err(e) => warn!("{}", crate::tr_fmt!("mDNS browse for VRChat OSCQuery failed: {e}", "通过 mDNS 查找 VRChat OSCQuery 失败：{e}")),
                 Ok(browse_rx) => {
                     let mut browse_stop = stop_rx.clone();
                     let vrchat_slot = Arc::clone(&vrchat);
@@ -981,7 +981,7 @@ pub fn spawn_vrcft_oscquery_service(
                                             // instance often says goodbye after the new one appeared.
                                             let mut slot = vrchat_slot.write().unwrap();
                                             if slot.as_ref().is_some_and(|v| v.name == fullname) {
-                                                info!(instance = %fullname, "VRChat OSCQuery service went away");
+                                                info!(instance = %fullname, "{}", crate::i18n::tr("VRChat OSCQuery service went away", "VRChat OSCQuery 服务已离线"));
                                                 *slot = None;
                                                 let mut d = disc_browse.write().unwrap();
                                                 d.vrchat_osc_target = None;
@@ -1026,7 +1026,7 @@ pub fn spawn_vrcft_oscquery_service(
                             false
                         }
                         _ = manual_refresh.notified() => {
-                            info!("VRCFT OSCQuery refresh requested");
+                            debug!("{}", crate::i18n::tr("VRCFT OSCQuery refresh requested", "收到 VRCFT OSCQuery 刷新请求"));
                             fingerprint = None;
                             true
                         }
@@ -1043,7 +1043,7 @@ pub fn spawn_vrcft_oscquery_service(
                     let Some(inst) = vrchat_slot.read().unwrap().clone() else {
                         if manual {
                             warn!(
-                                "VRCFT refresh: VRChat OSCQuery not found (VRChat not running, or OSC disabled in VRChat?)"
+                                "{}", crate::i18n::tr("VRCFT refresh: VRChat OSCQuery not found (VRChat not running, or OSC disabled in VRChat?)", "刷新 VRCFT 时未找到 VRChat OSCQuery（请检查 VRChat 是否运行并已启用 OSC）")
                             );
                         }
                         continue;
@@ -1065,7 +1065,7 @@ pub fn spawn_vrcft_oscquery_service(
                     }
                     dead_polls += 1;
                     if dead_polls >= 3 {
-                        warn!(instance = %inst.name, oscquery = %inst.http, "VRChat OSCQuery stopped answering; forgetting it");
+                        warn!(instance = %inst.name, oscquery = %inst.http, "{}", crate::i18n::tr("VRChat OSCQuery stopped answering; forgetting it", "VRChat OSCQuery 已停止响应，正在清除该实例"));
                         let mut slot = vrchat_slot.write().unwrap();
                         if slot.as_ref() == Some(&inst) {
                             *slot = None;
@@ -1193,7 +1193,7 @@ pub fn spawn_vrcft_oscquery_service(
         if let Some(mdns) = mdns_guard {
             let _ = mdns.shutdown();
         }
-        debug!("OSCQuery HTTP/mDNS service stopped");
+        debug!("{}", crate::i18n::tr("OSCQuery HTTP/mDNS service stopped", "OSCQuery HTTP/mDNS 服务已停止"));
     });
 }
 

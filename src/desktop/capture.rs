@@ -177,7 +177,7 @@ fn emit_desktop_au(
     if *frames_sent == 0
         && let Some(msg) = first_tx_msg
     {
-        info!(display = %display_id, channel = ch, bytes = pkt.len(), "{msg}");
+        debug!(display = %display_id, channel = ch, bytes = pkt.len(), "{msg}");
     }
     let accepted = sender.try_send_desktop_frame(ch, pkt, is_kf, fps);
     *frame_index = frame_index.wrapping_add(1);

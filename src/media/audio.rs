@@ -161,8 +161,8 @@ async fn set_configured_default(kind: DefaultKind, name: Option<&str>) {
             if vrserver_running() {
                 warn!(
                     key = kind.key(),
-                    "no previous default to restore and SteamVR is running; leaving it set \
-                     (deleting it crashes vrserver)"
+                    "{}", crate::i18n::tr("no previous default to restore and SteamVR is running; leaving it set \
+                     (deleting it crashes vrserver)", "无可恢复的默认设备且 SteamVR 正在运行，保留当前设置以免删除时导致 vrserver 崩溃")
                 );
                 return;
             }
@@ -307,10 +307,10 @@ async fn publish_audio_nodes() {
     let path = audio_nodes_path();
     let tmp = path.with_extension("tmp");
     if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
-        info!(
+        debug!(
             playback = ids.0,
             recording = ids.1,
-            "published headset audio node ids for SteamVR"
+            "{}", crate::i18n::tr("published headset audio node ids for SteamVR", "已向 SteamVR 发布头显音频节点 ID")
         );
     }
 }
@@ -326,11 +326,11 @@ async fn pactl(args: &[&str]) -> Option<String> {
     match out {
         Ok(o) if o.status.success() => Some(String::from_utf8_lossy(&o.stdout).into_owned()),
         Ok(o) => {
-            warn!(?args, stderr = %String::from_utf8_lossy(&o.stderr).trim(), "pactl failed");
+            warn!(?args, stderr = %String::from_utf8_lossy(&o.stderr).trim(), "{}", crate::i18n::tr("pactl failed", "pactl 执行失败"));
             None
         }
         Err(e) => {
-            warn!(?args, "pactl unavailable: {e}");
+            warn!(?args, "{}", crate::tr_fmt!("pactl unavailable: {e}", "pactl 不可用：{e}"));
             None
         }
     }
@@ -369,7 +369,7 @@ async fn ensure_headset_speaker() -> bool {
     if ok {
         info!(
             node = HEADSET_SPEAKER_NODE,
-            "created PICO headset speaker device"
+            "{}", crate::i18n::tr("created PICO headset speaker device", "已创建 PICO 头显扬声器设备")
         );
     }
     ok
@@ -390,7 +390,7 @@ async fn ensure_headset_mic() -> Option<std::path::PathBuf> {
         }
         warn!(
             node = HEADSET_MIC_NODE,
-            "a headset microphone device without our FIFO exists (another PICO Connect?); adding ours"
+            "{}", crate::i18n::tr("a headset microphone device without our FIFO exists (another PICO Connect?); adding ours", "已有头显麦克风未使用本实例的 FIFO（可能运行了另一个 PICO Connect），正在添加本实例的设备")
         );
     }
     let name = format!("source_name={HEADSET_MIC_NODE}");
@@ -406,7 +406,7 @@ async fn ensure_headset_mic() -> Option<std::path::PathBuf> {
         "source_properties=device.description=\"PICO Headset Microphone\"",
     ])
     .await?;
-    info!(node = HEADSET_MIC_NODE, fifo = %fifo.display(), "created PICO headset microphone device");
+    info!(node = HEADSET_MIC_NODE, fifo = %fifo.display(), "{}", crate::i18n::tr("created PICO headset microphone device", "已创建 PICO 头显麦克风设备"));
     Some(fifo)
 }
 
@@ -442,7 +442,7 @@ pub async fn remove_headset_devices() -> usize {
             removed += 1;
         }
     }
-    info!(removed, "removed PICO headset audio devices");
+    info!(removed, "{}", crate::i18n::tr("removed PICO headset audio devices", "已移除 PICO 头显音频设备"));
     removed
 }
 
@@ -611,7 +611,7 @@ pub fn spawn_audio_sender(
                         }
                         res = stdout.read_exact(&mut buf) => {
                             if let Err(e) = res {
-                                debug!("PipeWire audio capture read failed: {e}");
+                                debug!("{}", crate::tr_fmt!("PipeWire audio capture read failed: {e}", "读取 PipeWire 采集音频失败：{e}"));
                                 break "pw-cat capture ended";
                             }
                             if paused.load(Ordering::Relaxed) {
@@ -625,9 +625,9 @@ pub fn spawn_audio_sender(
                             }
                             if window.elapsed() >= std::time::Duration::from_secs(10) {
                                 if dropped > 0 {
-                                    warn!(channel = ch, sent, dropped, "desktop audio frames dropped in the last 10 s");
+                                    warn!(channel = ch, sent, dropped, "{}", crate::i18n::tr("desktop audio frames dropped in the last 10 s", "过去 10 秒内发生桌面音频丢帧"));
                                 } else {
-                                    debug!(channel = ch, sent, "desktop audio frames sent in the last 10 s");
+                                    debug!(channel = ch, sent, "{}", crate::i18n::tr("desktop audio frames sent in the last 10 s", "过去 10 秒内发送的桌面音频帧"));
                                 }
                                 (sent, dropped) = (0, 0);
                                 window = std::time::Instant::now();
@@ -637,7 +637,7 @@ pub fn spawn_audio_sender(
                 };
                 info!(
                     channel = channel.load(Ordering::Relaxed),
-                    reason, "PipeWire desktop audio capture stopped"
+                    reason, "{}", crate::i18n::tr("PipeWire desktop audio capture stopped", "PipeWire 桌面音频采集已停止")
                 );
                 if headset_sink {
                     release_default(DefaultKind::Sink, HEADSET_SPEAKER_NODE).await;
@@ -683,20 +683,20 @@ pub fn spawn_audio_receiver(
                 {
                     Ok(f) => Some(f),
                     Err(e) => {
-                        warn!(fifo = %path.display(), "cannot open headset microphone FIFO ({e}); discarding HMD mic PCM");
+                        warn!(fifo = %path.display(), "{}", crate::tr_fmt!("cannot open headset microphone FIFO ({e}); discarding HMD mic PCM", "无法打开头显麦克风 FIFO（{e}），将丢弃头显麦克风 PCM 数据"));
                         None
                     }
                 }
             }
             None => {
-                warn!("headset microphone device unavailable; discarding HMD mic PCM");
+                warn!("{}", crate::i18n::tr("headset microphone device unavailable; discarding HMD mic PCM", "头显麦克风设备不可用，将丢弃头显麦克风 PCM 数据"));
                 None
             }
         };
         if fifo.is_some() {
             info!(
                 default_input = !routing.keep_pc_mic,
-                "started PICO headset microphone source"
+                "{}", crate::i18n::tr("started PICO headset microphone source", "已启动 PICO 头显麦克风音频源")
             );
             if !routing.keep_pc_mic {
                 acquire_default(DefaultKind::Source, HEADSET_MIC_NODE).await;
@@ -729,7 +729,7 @@ pub fn spawn_audio_receiver(
                 pkt = rx.recv() => {
                     let Some(pcm) = pkt else { break };
                     if mic_bytes == 0 {
-                        info!(bytes = pcm.len(), "{}", crate::i18n::tr("first headset microphone audio received", "已收到首包头显麦克风音频"));
+                        debug!(bytes = pcm.len(), "{}", crate::i18n::tr("first headset microphone audio received", "已收到首包头显麦克风音频"));
                     }
                     mic_bytes += pcm.len() as u64;
                     let now = std::time::Instant::now();
@@ -738,11 +738,11 @@ pub fn spawn_audio_receiver(
                     }
                     win_pkts += 1;
                     if now - win_start >= std::time::Duration::from_secs(10) {
-                        info!(
+                        debug!(
                             packets = win_pkts,
                             dropped_bytes = win_dropped,
                             max_gap_ms = win_max_gap.as_millis() as u64,
-                            "headset microphone 10 s stats"
+                            "{}", crate::i18n::tr("headset microphone 10 s stats", "头显麦克风统计（最近 10 秒）")
                         );
                         win_start = now;
                         win_pkts = 0;
@@ -756,7 +756,7 @@ pub fn spawn_audio_receiver(
                                 win_dropped += n as u64;
                             }
                             Err(e) => {
-                                debug!("headset microphone pipe closed: {e}");
+                                debug!("{}", crate::tr_fmt!("headset microphone pipe closed: {e}", "头显麦克风管道已关闭：{e}"));
                                 mic_queue = None;
                             }
                         }
@@ -772,7 +772,7 @@ pub fn spawn_audio_receiver(
         drop(fifo);
         debug!(
             mic_bytes,
-            dropped_bytes, "headset microphone receiver stopped"
+            dropped_bytes, "{}", crate::i18n::tr("headset microphone receiver stopped", "头显麦克风接收已停止")
         );
     });
 }

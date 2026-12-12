@@ -123,7 +123,7 @@ impl ControllerPoseStats {
                 ang_err_local = self.ang_err_local.show(),
                 lin_measured = self.lin_measured.show(),
                 lin_err = self.lin_err.show(),
-                "controller pose stats (avg/min/max)"
+                "{}", crate::i18n::tr("controller pose stats (avg/min/max)", "手柄位姿统计（平均值/最小值/最大值）")
             );
             let prev = self.prev.take();
             *self = Self {

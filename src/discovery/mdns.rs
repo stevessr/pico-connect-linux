@@ -83,7 +83,7 @@ pub fn spawn_mdns_discovery(
                     let port = info.get_port();
                     for ip in info.get_addresses_v4() {
                         let addr = SocketAddr::new(std::net::IpAddr::V4(*ip), port);
-                        debug!(peer_id = %instance_id, addr = %addr, "discovered PICO peer via mDNS");
+                        debug!(peer_id = %instance_id, addr = %addr, "{}", crate::i18n::tr("discovered PICO peer via mDNS", "通过 mDNS 发现 PICO 对端"));
                         let _ = discovered_tx.try_send(DiscoveredPeer {
                             service_id: instance_id.clone(),
                             addr,
@@ -104,6 +104,6 @@ pub fn spawn_mdns_discovery(
         }
 
         let _ = mdns.shutdown();
-        debug!("mDNS discovery daemon shut down");
+        debug!("{}", crate::i18n::tr("mDNS discovery daemon shut down", "mDNS 发现服务已停止"));
     });
 }

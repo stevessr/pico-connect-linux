@@ -215,7 +215,7 @@ impl Monitor {
             let Ok(uuid) = CString::new(nvml_uuid(uuid)) else { return; };
             let mut device: Device = std::ptr::null_mut();
             if unsafe { (api.handle_by_uuid)(uuid.as_ptr(), &mut device) } != 0 || device.is_null() {
-                tracing::debug!("NVML has no device matching Vulkan UUID; local pacing remains active");
+                tracing::debug!("{}", crate::i18n::tr("NVML has no device matching Vulkan UUID; local pacing remains active", "NVML 未找到与 Vulkan UUID 匹配的设备，继续使用本地帧率控制"));
                 return;
             }
             let mut buf = [0u8; 128];

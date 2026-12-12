@@ -910,7 +910,7 @@ async fn run_wayland_niri_pch(
                 WaylandAction::Locked => {
                     pointer_locked = true;
                     lock_deadline = None;
-                    debug!("niri zwp_locked_pointer_v1 locked");
+                    debug!("{}", crate::i18n::tr("niri zwp_locked_pointer_v1 locked", "Niri 已锁定指针（zwp_locked_pointer_v1）"));
                 }
                 WaylandAction::Unlocked => {
                     if captured {

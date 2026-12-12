@@ -1666,7 +1666,7 @@ impl PeerSession {
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
-                            trace!(skipped = n, "PCH input broadcast lagged");
+                            trace!(skipped = n, "{}", crate::i18n::tr("PCH input broadcast lagged", "PCH 输入广播接收滞后"));
                         }
                         Err(broadcast::error::RecvError::Closed) => {
                             pch_input_rx = None;
@@ -1702,7 +1702,7 @@ impl PeerSession {
                             let _ = self.send_haptic_event(&ev).await;
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
-                            trace!(skipped = n, "haptic broadcast lagged");
+                            trace!(skipped = n, "{}", crate::i18n::tr("haptic broadcast lagged", "触觉反馈广播接收滞后"));
                         }
                         Err(broadcast::error::RecvError::Closed) => {
                             haptic_rx = None;
@@ -1721,7 +1721,7 @@ impl PeerSession {
                             let _ = self.apply_tracking_cmd(cmd).await;
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
-                            debug!(skipped = n, "tracking control command broadcast lagged");
+                            debug!(skipped = n, "{}", crate::i18n::tr("tracking control command broadcast lagged", "追踪控制命令广播接收滞后"));
                         }
                         Err(broadcast::error::RecvError::Closed) => {
                             tracking_cmd_rx = None;
@@ -1745,7 +1745,7 @@ impl PeerSession {
                     }
                 }
                 _ = usb_retry_tick.tick(), if initiate_handshake && !self.peer_connected && self.sender.is_usb() => {
-                    debug!(peer = %self.sender.peer_addr(), "retrying ConnectPeerServiceReq on USB CSP link");
+                    debug!(peer = %self.sender.peer_addr(), "{}", crate::i18n::tr("retrying ConnectPeerServiceReq on USB CSP link", "正在 USB CSP 链路上重试 ConnectPeerServiceReq"));
                     if self.send_connect_peer_service_req().await.is_err() {
                         break;
                     }
@@ -1786,9 +1786,9 @@ impl PeerSession {
                         let ev = UpdateDisplayLayoutEvent {
                             display_info: self.displays_for_hmd(&self.displays),
                         };
-                        info!(shared = ?self.vdisp_mgr.shared_physical(), "shared monitors changed: updating the headset's display list");
+                        info!(shared = ?self.vdisp_mgr.shared_physical(), "{}", crate::i18n::tr("shared monitors changed: updating the headset's display list", "共享显示器已变化，正在更新头显的显示器列表"));
                         if let Err(e) = self.send_switch_notify(event_types::UPDATE_DISPLAY_LAYOUT, &ev).await {
-                            warn!("UpdateDisplayLayoutEvent: {e}");
+                            warn!("{}", crate::tr_fmt!("UpdateDisplayLayoutEvent: {e}", "更新显示器布局失败（UpdateDisplayLayoutEvent）：{e}"));
                         }
                     }
                 }
@@ -1812,7 +1812,7 @@ impl PeerSession {
                     }
                 }
                 _ = panel_tick.tick() => {
-                    if let Err(e) = self.publish_stream_statistics() { debug!(err = %e, "stream statistics update failed"); }
+                    if let Err(e) = self.publish_stream_statistics() { debug!(err = %e, "{}", crate::i18n::tr("stream statistics update failed", "更新串流统计失败")); }
                     self.adapt_desktop_resolution();
                 }
                 _ = clocksync_tick.tick() => {
@@ -1901,7 +1901,7 @@ impl PeerSession {
                         );
                     }
                     Ok(Ok(_)) => {}
-                    Ok(Err(e)) => debug!("PICO DP output release check failed: {e}"),
+                    Ok(Err(e)) => debug!("{}", crate::tr_fmt!("PICO DP output release check failed: {e}", "检查 PICO DP 输出释放状态失败：{e}")),
                     Err(e) => warn!(err = %e, "{}", crate::i18n::tr("release PICO DP output task failed", "释放 PICO DP 输出任务失败")),
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1936,12 +1936,12 @@ impl PeerSession {
         let report = self.vr_hub.dp_driver_status();
         let manual = self.vr_hub.take_dp_reconnect_request();
         if manual {
-            info!(?report, "DP reconnect requested from the GUI");
+            info!(?report, "{}", crate::i18n::tr("DP reconnect requested from the GUI", "GUI 请求重新连接 DP"));
         }
         match sw.step(Instant::now(), report, manual) {
             DpvrAction::None => {}
             DpvrAction::Announce => {
-                info!(?report, "PC DP output ready; switching the HMD to DP-VR");
+                info!(?report, "{}", crate::i18n::tr("PC DP output ready; switching the HMD to DP-VR", "电脑 DP 输出已就绪，正在将头显切换到 DP-VR"));
                 self.dp_announced = false;
                 self.announce_dp_mode(true).await;
                 self.resend_dpvr_session_param().await;
@@ -1949,7 +1949,7 @@ impl PeerSession {
             DpvrAction::RelinkAndAnnounce => {
                 info!(
                     ?report,
-                    "PC DP output ready; restarting it and switching the HMD to DP-VR"
+                    "{}", crate::i18n::tr("PC DP output ready; restarting it and switching the HMD to DP-VR", "电脑 DP 输出已就绪，正在重启输出并将头显切换到 DP-VR")
                 );
                 self.vr_hub.request_dp_relink();
                 self.dp_announced = false;
@@ -1959,7 +1959,7 @@ impl PeerSession {
             DpvrAction::Withdraw => {
                 warn!(
                     ?report,
-                    "DP connector still lacks the DP-VR mode; re-announcing the DP mode to the HMD"
+                    "{}", crate::i18n::tr("DP connector still lacks the DP-VR mode; re-announcing the DP mode to the HMD", "DP 接口仍未提供 DP-VR 模式，正在重新向头显通告 DP 模式")
                 );
                 push_runtime_log(
                     &self.status,
@@ -1970,7 +1970,7 @@ impl PeerSession {
             DpvrAction::Relink => {
                 info!(
                     ?report,
-                    "restarting the DP output so the HMD sees a fresh link start"
+                    "{}", crate::i18n::tr("restarting the DP output so the HMD sees a fresh link start", "正在重启 DP 输出以便头显检测到新链路")
                 );
                 push_runtime_log(&self.status, "DP-VR: restarting the DP output".to_string());
                 self.vr_hub.request_dp_relink();
@@ -1995,7 +1995,7 @@ impl PeerSession {
             .send_switch_notify(event_types::UPDATE_DEVICE_STATE, &ev)
             .await
         {
-            Ok(()) => info!(
+            Ok(()) => debug!(
                 dp_mode = if announce {
                     self.cfg.effective_dp_mode()
                 } else {
@@ -2024,7 +2024,7 @@ impl PeerSession {
             config_json: self.cfg.default_game_config_json().into_bytes(),
             audio_config: Vec::new(),
         };
-        info!(
+        debug!(
             attempt = self.dpvr_param_retries,
             "{}",
             crate::i18n::tr("re-sending DP-VR SetStreamingSessionParamRequest", "正在重发 DP-VR SetStreamingSessionParamRequest")
@@ -2165,7 +2165,7 @@ impl PeerSession {
                 })
             });
 
-        info!(
+        debug!(
             display_id,
             norm_x,
             desktop_x,
@@ -2198,7 +2198,7 @@ impl PeerSession {
             }
             if ev.down && self.keyboard_sources.insert(ev.r#type()) {
                 let name = ev.r#type().as_str_name();
-                info!(device_type = name, "received headset keyboard InputDeviceEvent");
+                debug!(device_type = name, "{}", crate::i18n::tr("received headset keyboard InputDeviceEvent", "收到头显键盘事件 InputDeviceEvent"));
                 push_runtime_log(&self.status, format!("HMD InputDeviceEvent: {name}"));
             }
         }
@@ -2352,7 +2352,7 @@ impl PeerSession {
                 let ev = ChangeConfigEvent { contents };
                 self.send_switch_notify(event_types::CHANGE_CONFIG, &ev)
                     .await?;
-                info!("{}", crate::i18n::tr("pushed live ChangeConfigEvent to HMD", "已向头显推送实时 ChangeConfigEvent"));
+                debug!("{}", crate::i18n::tr("pushed live ChangeConfigEvent to HMD", "已向头显推送实时 ChangeConfigEvent"));
             }
             TrackingControlCmd::SetHalfFrameRate(flag) => {
                 self.cfg.asw_enabled = flag;
@@ -2362,7 +2362,7 @@ impl PeerSession {
                     };
                     self.send_switch_notify(event_types::CHANGE_HALF_FRAME_RATE_FLAG, &ev)
                         .await?;
-                    info!(
+                    debug!(
                         asw = flag,
                         "{}",
                         crate::i18n::tr("sent ChangeHalfFrameRateFlagEvent (SSW/ASW) to HMD", "已向头显发送 ChangeHalfFrameRateFlagEvent (SSW/ASW)")
@@ -2375,7 +2375,7 @@ impl PeerSession {
                 let ev = PchEnableEvent { enable };
                 self.send_switch_notify(event_types::PCH_ENABLE, &ev)
                     .await?;
-                info!(
+                debug!(
                     enable,
                     "{}",
                     crate::i18n::tr("sent PCHEnableEvent (mouse/keyboard sharing) to HMD", "已向头显发送 PCHEnableEvent（键鼠共享）")
@@ -2425,7 +2425,7 @@ impl PeerSession {
                 {
                     guard.pch_active = active;
                 }
-                info!(active, main_display_id, "{}", crate::i18n::tr("sent PCHRequestEvent to HMD", "已向头显发送 PCHRequestEvent"));
+                debug!(active, main_display_id, "{}", crate::i18n::tr("sent PCHRequestEvent to HMD", "已向头显发送 PCHRequestEvent"));
             }
             TrackingControlCmd::SetPchRequest {
                 active,
@@ -2466,7 +2466,7 @@ impl PeerSession {
                 {
                     guard.pch_active = active;
                 }
-                info!(
+                debug!(
                     active,
                     display_id, pos_x, pos_y, "{}", crate::i18n::tr("sent PCHRequestEvent to HMD", "已向头显发送 PCHRequestEvent")
                 );
@@ -2524,7 +2524,7 @@ impl PeerSession {
                             .await;
                     }
                 }
-                info!(
+                debug!(
                     count = displays.len(),
                     "{}",
                     crate::i18n::tr("pushed display layout + PCHWindowMapEvent", "已推送显示器布局与 PCHWindowMapEvent")
@@ -2575,7 +2575,7 @@ impl PeerSession {
                 let ev = ChangeAudioPauseStateEvent { pause_flag: paused };
                 self.send_switch_notify(event_types::CHANGE_AUDIO_PAUSE_STATE, &ev)
                     .await?;
-                info!(paused, "sent ChangeAudioPauseStateEvent on Switch channel");
+                debug!(paused, "{}", crate::i18n::tr("sent ChangeAudioPauseStateEvent on Switch channel", "已在 Switch 通道发送 ChangeAudioPauseStateEvent"));
             }
             TrackingControlCmd::SetMouseCursorStyle(style_raw) => {
                 let style = MouseCursorStyle::try_from(style_raw)
@@ -2602,7 +2602,7 @@ impl PeerSession {
                     let _ = self
                         .send_switch_notify(event_types::UPDATE_STEAMVR_STATE, &ev)
                         .await;
-                    info!(connected, ?state, "{}", crate::i18n::tr("pushed UpdateSteamVRStateEvent to HMD", "已向头显推送 UpdateSteamVRStateEvent"));
+                    debug!(connected, ?state, "{}", crate::i18n::tr("pushed UpdateSteamVRStateEvent to HMD", "已向头显推送 UpdateSteamVRStateEvent"));
                 }
             }
             TrackingControlCmd::UpdateVrConfig {
@@ -2679,7 +2679,7 @@ impl PeerSession {
         // type, and not the VR EventStream).
         self.send_tracking_notify(event_types::CHANGE_FACE_TRACKING_STATE, &ev)
             .await?;
-        info!(
+        debug!(
             enable,
             mode = ?mode,
             wire_mode = ev.facial_simulation_mode,
@@ -2697,7 +2697,7 @@ impl PeerSession {
         // switch connection.
         self.send_tracking_notify(event_types::CHANGE_EYE_TRACKING_STATE, &ev)
             .await?;
-        info!(enable, "{}", crate::i18n::tr("sent ChangeEyeTrackingStateEvent on Switch channel", "已在 Switch 通道发送 ChangeEyeTrackingStateEvent"));
+        debug!(enable, "{}", crate::i18n::tr("sent ChangeEyeTrackingStateEvent on Switch channel", "已在 Switch 通道发送 ChangeEyeTrackingStateEvent"));
         Ok(())
     }
 
@@ -2709,7 +2709,7 @@ impl PeerSession {
         // switch connection.
         self.send_tracking_notify(event_types::CHANGE_HAND_TRACKING_STATE, &ev)
             .await?;
-        info!(
+        debug!(
             enable,
             "{}",
             crate::i18n::tr("sent ChangeHandTrackingStateEvent on Switch channel", "已在 Switch 通道发送 ChangeHandTrackingStateEvent")
@@ -2733,11 +2733,11 @@ impl PeerSession {
         // switch connection.
         self.send_tracking_notify(event_types::CHANGE_BODY_TRACKING_STATE, &ev)
             .await?;
-        info!(
+        debug!(
             enable,
             alg_mode,
             body_joint_set,
-            "sent ChangeBodyTrackingStateEvent on Switch channel"
+            "{}", crate::i18n::tr("sent ChangeBodyTrackingStateEvent on Switch channel", "已在 Switch 通道发送 ChangeBodyTrackingStateEvent")
         );
         Ok(())
     }
@@ -2779,10 +2779,10 @@ impl PeerSession {
         };
         self.send_switch_notify(event_types::START_BODY_TRACKING_CALIB_APP, &ev)
             .await?;
-        info!(
+        debug!(
             calib_mode,
             show_prompt,
-            "sent StartBodyTrackingCalibAppEvent on Switch channel"
+            "{}", crate::i18n::tr("sent StartBodyTrackingCalibAppEvent on Switch channel", "已在 Switch 通道发送 StartBodyTrackingCalibAppEvent")
         );
         Ok(())
     }
@@ -2791,7 +2791,7 @@ impl PeerSession {
         let ev = DeviceTrackingOriginEvent { level: level as i32 };
         self.send_switch_notify(event_types::DEVICE_TRACKING_ORIGIN, &ev)
             .await?;
-        info!(origin = ?level, "sent DeviceTrackingOriginEvent on Switch channel");
+        debug!(origin = ?level, "{}", crate::i18n::tr("sent DeviceTrackingOriginEvent on Switch channel", "已在 Switch 通道发送 DeviceTrackingOriginEvent"));
         Ok(())
     }
 
@@ -2799,7 +2799,7 @@ impl PeerSession {
         let ev = UpdateLocalSpaceHeightEvent { height };
         self.send_switch_notify(event_types::UPDATE_LOCAL_SPACE_HEIGHT, &ev)
             .await?;
-        info!(height, "sent UpdateLocalSpaceHeightEvent on Switch channel");
+        debug!(height, "{}", crate::i18n::tr("sent UpdateLocalSpaceHeightEvent on Switch channel", "已在 Switch 通道发送 UpdateLocalSpaceHeightEvent"));
         Ok(())
     }
 
@@ -2810,7 +2810,7 @@ impl PeerSession {
         };
         self.send_switch_notify(event_types::MOUSE_CURSOR_STYLE, &ev)
             .await?;
-        tracing::trace!(?style, "sent MouseCursorStyleEvent on Switch channel");
+        tracing::trace!(?style, "{}", crate::i18n::tr("sent MouseCursorStyleEvent on Switch channel", "已在 Switch 通道发送 MouseCursorStyleEvent"));
         Ok(())
     }
 
@@ -2832,7 +2832,7 @@ impl PeerSession {
         };
         self.send_switch_notify(event_types::DEVICE_POSE_ADJUSTMENT, &ev)
             .await?;
-        debug!("sent DevicePoseAdjustmentEvent on Switch channel");
+        debug!("{}", crate::i18n::tr("sent DevicePoseAdjustmentEvent on Switch channel", "已在 Switch 通道发送 DevicePoseAdjustmentEvent"));
         Ok(())
     }
 
@@ -2877,7 +2877,7 @@ impl PeerSession {
             self.channel_roles.remove(&ch);
             return Err(e);
         }
-        info!(channel = ch, "{}", crate::i18n::tr("allocated local PICOConnect switch channel", "已分配本地 PICOConnect 开关通道"));
+        debug!(channel = ch, "{}", crate::i18n::tr("allocated local PICOConnect switch channel", "已分配本地 PICOConnect 开关通道"));
         Ok(ch)
     }
 
@@ -2934,7 +2934,7 @@ impl PeerSession {
         self.sender
             .send(remote_ch, Bytes::from(em.encode_to_vec()))
             .await?;
-        info!(
+        debug!(
             channel = remote_ch,
             "{}",
             crate::i18n::tr("sent ResetConnectPermissionEvent (Init Connect Permission) on PICOConnect switch channel", "已在 PICOConnect 开关通道发送 ResetConnectPermissionEvent（初始化连接权限）")
@@ -2950,7 +2950,7 @@ impl PeerSession {
         match etype {
             event_types::ALLOCATE_SWITCH_CHANNEL => {
                 let ev = AllocateSwitchChannelEvent::decode(em.contents.as_slice())?;
-                info!(
+                debug!(
                     switch_type = %ev.switch_type,
                     channel = ev.channel_id,
                     "{}",
@@ -2971,7 +2971,7 @@ impl PeerSession {
                     }
                     if is_pdc {
                         self.remote_pdc_channel = Some(ev.channel_id as u8);
-                        info!(
+                        debug!(
                             channel = ev.channel_id,
                             "{}",
                             crate::i18n::tr(
@@ -2984,7 +2984,7 @@ impl PeerSession {
             }
             event_types::RELEASE_SWITCH_CHANNEL => {
                 let ev = ReleaseSwitchChannelEvent::decode(em.contents.as_slice())?;
-                info!(
+                debug!(
                     switch_type = %ev.switch_type,
                     channel = ev.channel_id,
                     "{}",
@@ -3000,7 +3000,7 @@ impl PeerSession {
                     }
                 }
             }
-            other => debug!(event_type = %other, "unhandled Channel 0 service event"),
+            other => debug!(event_type = %other, "{}", crate::i18n::tr("unhandled Channel 0 service event", "未处理的通道 0 服务事件")),
         }
         Ok(false)
     }
@@ -3060,7 +3060,7 @@ impl PeerSession {
                 trace!(
                     channel = pkt.channel,
                     len = pkt.payload.len(),
-                    "ignoring packet on unmapped channel"
+                    "{}", crate::i18n::tr("ignoring packet on unmapped channel", "忽略未映射通道上的数据包")
                 );
                 Ok(())
             }
@@ -3077,7 +3077,7 @@ impl PeerSession {
                             s.service_type
                                 == StreamingServiceType::KStreamingServiceMrExternal as i32
                         });
-                        info!(
+                        debug!(
                             hmd = ?c.device_info.as_ref().map(|d| &d.device_name),
                             os = ?c.device_info.as_ref().map(|d| &d.device_os_type),
                             conn_id = %c.connection_id,
@@ -3086,7 +3086,7 @@ impl PeerSession {
                             crate::i18n::tr("Peer ConnectPeerServiceReq", "收到对端 ConnectPeerServiceReq")
                         );
                         if is_other_pc {
-                            debug!(peer = %self.sender.peer_addr(), "ignoring ConnectPeerServiceReq from another PC host");
+                            debug!(peer = %self.sender.peer_addr(), "{}", crate::i18n::tr("ignoring ConnectPeerServiceReq from another PC host", "忽略来自其他电脑的 ConnectPeerServiceReq"));
                             let resp = ConnectPeerServiceResp {
                                 result: err_result(-1, "peer is external PC host"),
                                 device_info: Some(self.cfg.local_device_info()),
@@ -3128,7 +3128,7 @@ impl PeerSession {
                     }
                     streaming_cmd::COMPATIBLE_CONNECT_PEER_SERVICE => {
                         let c = CompatibleConnectPeerServiceReq::decode(req.body.as_slice())?;
-                        info!(device_name = %c.device_name, "{}", crate::i18n::tr("HMD CompatibleConnectPeerServiceReq", "收到头显 CompatibleConnectPeerServiceReq"));
+                        debug!(device_name = %c.device_name, "{}", crate::i18n::tr("HMD CompatibleConnectPeerServiceReq", "收到头显 CompatibleConnectPeerServiceReq"));
                         self.hmd_device_info = Some(DeviceInfo {
                             device_id: c.device_id,
                             device_name: c.device_name,
@@ -3153,7 +3153,7 @@ impl PeerSession {
                     }
                     streaming_cmd::DISCONNECT_PEER_SERVICE => {
                         let d = DisconnectPeerServiceReq::decode(req.body.as_slice())?;
-                        info!(reason = d.reason_code, "{}", crate::i18n::tr("HMD DisconnectPeerServiceReq", "收到头显 DisconnectPeerServiceReq"));
+                        debug!(reason = d.reason_code, "{}", crate::i18n::tr("HMD DisconnectPeerServiceReq", "收到头显 DisconnectPeerServiceReq"));
                         let resp = DisconnectPeerServiceResp {
                             result: ok_result(),
                             service_id: self.cfg.service_id.clone(),
@@ -3177,7 +3177,7 @@ impl PeerSession {
                                 hmd_service_id = %ka.service_id,
                                 hmd_conn_id = %ka.connection_id,
                                 hmd_ver = %ka.service_version,
-                                "KeepAliveReq on USB before ConnectPeerServiceResp"
+                                "{}", crate::i18n::tr("KeepAliveReq on USB before ConnectPeerServiceResp", "USB 在 ConnectPeerServiceResp 之前收到 KeepAliveReq")
                             );
                             // If the HMD is still pinging a stale previous connection_id before
                             // accepting our fresh ConnectPeerServiceReq, do not ACK it — letting
@@ -3188,7 +3188,7 @@ impl PeerSession {
                                 return Ok(());
                             }
                         } else {
-                            trace!(ts = ka.timestamp, "KeepAliveReq");
+                            trace!(ts = ka.timestamp, "{}", crate::i18n::tr("KeepAliveReq", "收到保活请求 KeepAliveReq"));
                         }
                         let resp = KeepAliveResp {
                             timestamp: ka.timestamp,
@@ -3257,7 +3257,7 @@ impl PeerSession {
                         self.sender.send(CHANNEL_RPC_MAIN, wire).await?;
                     }
                     other => {
-                        debug!(cmd_id = other, "unhandled Channel 0 request");
+                        debug!(cmd_id = other, "{}", crate::i18n::tr("unhandled Channel 0 request", "未处理的通道 0 请求"));
                         let wire =
                             encode_response_proto(req.request_id, -1, &EventMessage::default());
                         self.sender.send(CHANNEL_RPC_MAIN, wire).await?;
@@ -3277,7 +3277,7 @@ impl PeerSession {
                         debug!(
                             peer = %self.sender.peer_addr(),
                             name = ?c.device_info.as_ref().map(|d| &d.device_name),
-                            "ignoring ConnectPeerServiceResp from another PC host"
+                            "{}", crate::i18n::tr("ignoring ConnectPeerServiceResp from another PC host", "忽略来自其他电脑的 ConnectPeerServiceResp")
                         );
                         return Ok(());
                     }
@@ -3310,7 +3310,7 @@ impl PeerSession {
                     // NTP clock offset: ((t2 - t1) + (t3 - t4)) / 2
                     let offset = ((cs.t2_us - cs.t1_us) + (cs.t3_us - t4)) / 2;
                     self.vr_hub.update_clock_offset(offset);
-                    trace!(seq = cs.sequence, offset_us = offset, "ClockSync updated");
+                    trace!(seq = cs.sequence, offset_us = offset, "{}", crate::i18n::tr("ClockSync updated", "已更新时钟同步 ClockSync"));
                 }
             }
             RpcMessage::Notify { cmd_id, body } => match cmd_id {
@@ -3319,7 +3319,7 @@ impl PeerSession {
                     if self.handle_channel0_service_event(&em)? {
                         let _ = self.ensure_switch_channel_allocated().await;
                         if let Err(e) = self.send_reset_connect_permission().await {
-                            warn!("failed sending ResetConnectPermissionEvent: {e}");
+                            warn!("{}", crate::tr_fmt!("failed sending ResetConnectPermissionEvent: {e}", "发送 ResetConnectPermissionEvent 失败：{e}"));
                         }
                     }
                 }
@@ -3331,7 +3331,7 @@ impl PeerSession {
                             .await;
                     }
                 }
-                _ => trace!(cmd_id, "ignored Channel 0 notify"),
+                _ => trace!(cmd_id, "{}", crate::i18n::tr("ignored Channel 0 notify", "已忽略通道 0 通知")),
             },
             RpcMessage::Raw(_) => {}
         }
@@ -3354,7 +3354,7 @@ impl PeerSession {
                 channel,
                 event_type = %String::from_utf8_lossy(&em.event_type),
                 len = em.contents.len(),
-                "received raw EventMessage on PICOConnect switch channel"
+                "{}", crate::i18n::tr("received raw EventMessage on PICOConnect switch channel", "在 PICOConnect Switch 通道收到原始 EventMessage")
             );
             return self.handle_pico_connect_event(em, None, channel).await;
         }
@@ -3378,7 +3378,7 @@ impl PeerSession {
                 trace!(
                     req_id = resp.request_id,
                     err = resp.error_code,
-                    "switch RPC response"
+                    "{}", crate::i18n::tr("switch RPC response", "Switch 通道 RPC 响应")
                 );
                 if let Ok(em) = EventMessage::decode(resp.body.as_slice())
                     && !em.event_type.is_empty()
@@ -3573,7 +3573,7 @@ impl PeerSession {
                 };
                 self.displays = self.vdisp_mgr.merge_detected_displays(displays).await;
                 self.sync_displays_to_runtime();
-                info!(
+                debug!(
                     count = self.displays.len(),
                     displays = ?self.displays.iter().map(|d| (
                         &d.display_id,
@@ -3756,7 +3756,7 @@ impl PeerSession {
             }
             event_types::CHANGE_DISPLAY_STREAMING_PARAM_REQ => {
                 let req = ChangeDisplayStreamingParamRequest::decode(em.contents.as_slice())?;
-                info!(
+                debug!(
                     streams = req.streaming_params.len(),
                     params = ?req.streaming_params.iter().map(|p| (
                         &p.display_id,
@@ -3841,7 +3841,7 @@ impl PeerSession {
                             crate::i18n::tr("failed to send SetStreamingSessionParamRequest on StopDisplayStreamingRequest", "处理 StopDisplayStreamingRequest 时发送 SetStreamingSessionParamRequest 失败")
                         );
                     } else {
-                        info!(
+                        debug!(
                             content_type = next_content_type,
                             remaining_videos = self.desktop_video_streams.len(),
                             "{}",
@@ -3947,7 +3947,7 @@ impl PeerSession {
                         source_type = ev.source_type,
                         button_id = ev.button_id,
                         active = ev.active,
-                        "HMD XRShellInputButtonEvent"
+                        "{}", crate::i18n::tr("HMD XRShellInputButtonEvent", "收到头显 XRShellInputButtonEvent")
                     );
                     if self.pch_requested_by_pc && ev.source_type == 99 && !ev.active {
                         // HMD PSSDisplayRepository `inDisplayRegion false`: cursor left all PC display windows.
@@ -3960,7 +3960,7 @@ impl PeerSession {
             }
             event_types::CLIPBOARD_UPDATE => {
                 if let Ok(ev) = ClipboardUpdateEvent::decode(em.contents.as_slice()) {
-                    info!(mime = %ev.mime_type, len = ev.text.len(), "{}", crate::i18n::tr("HMD ClipboardUpdateEvent", "收到头显剪贴板更新事件 ClipboardUpdateEvent"));
+                    debug!(mime = %ev.mime_type, len = ev.text.len(), "{}", crate::i18n::tr("HMD ClipboardUpdateEvent", "收到头显剪贴板更新事件 ClipboardUpdateEvent"));
                 }
             }
 
@@ -3969,7 +3969,7 @@ impl PeerSession {
                 let op = OperateGameEnvCheckEvent::decode(em.contents.as_slice())
                     .map(|e| e.operation)
                     .unwrap_or(0);
-                info!(
+                debug!(
                     operation = op,
                     "{}",
                     crate::i18n::tr("OperateGameEnvCheckEvent -> reporting game environment ready (OK)", "OperateGameEnvCheckEvent -> 报告游戏环境就绪 (OK)")
@@ -4288,7 +4288,7 @@ impl PeerSession {
                     if self.cfg.dpvr_mode {
                         self.vr_driver_fps = 90;
                         self.vr_hub.set_refresh_rate(90.0);
-                        info!(
+                        debug!(
                             requested = ev.frame_rate,
                             "{}",
                             crate::i18n::tr("ignoring ChangeFrameRateEvent in DP-VR mode (pinned to 90Hz)", "DP-VR 模式下忽略 ChangeFrameRateEvent（固定为 90Hz）")
@@ -4299,7 +4299,7 @@ impl PeerSession {
                         self.refresh_ctl.set_target(Some(
                             crate::refresh_rate::headset_hz_for_fps(self.vr_driver_fps),
                         ));
-                        info!(
+                        debug!(
                             requested = ev.frame_rate,
                             pinned = self.vr_driver_fps,
                             "{}",
@@ -4327,7 +4327,7 @@ impl PeerSession {
             event_types::CHANGE_HALF_FRAME_RATE_FLAG => {
                 if let Ok(ev) = ChangeHalfFrameRateFlagEvent::decode(em.contents.as_slice()) {
                     self.cfg.asw_enabled = ev.half_frame_rate_flag;
-                    info!(
+                    debug!(
                         asw = ev.half_frame_rate_flag,
                         "{}",
                         crate::i18n::tr("HMD ChangeHalfFrameRateFlagEvent", "收到头显 ChangeHalfFrameRateFlagEvent")
@@ -4369,7 +4369,7 @@ impl PeerSession {
                             ),
                         );
                     }
-                    info!(
+                    debug!(
                         count = ev.window_layouts.len(),
                         "{}",
                         crate::i18n::tr("HMD updated display window layout", "头显已更新显示窗口布局")
@@ -4380,12 +4380,12 @@ impl PeerSession {
             event_types::PCH_ENABLE => {
                 if let Ok(ev) = PchEnableEvent::decode(em.contents.as_slice()) {
                     self.cfg.pch_enabled = ev.enable;
-                    info!(enable = ev.enable, "{}", crate::i18n::tr("HMD PCHEnableEvent", "收到头显 PCHEnableEvent"));
+                    debug!(enable = ev.enable, "{}", crate::i18n::tr("HMD PCHEnableEvent", "收到头显 PCHEnableEvent"));
                 }
             }
             event_types::PCH_ACTIVE => {
                 if let Ok(ev) = PchActiveEvent::decode(em.contents.as_slice()) {
-                    info!(
+                    debug!(
                         active = ev.active,
                         show_cursor = ev.show_cursor,
                         pch_requested_by_pc = self.pch_requested_by_pc,
@@ -4405,7 +4405,7 @@ impl PeerSession {
                             let _ = self
                                 .send_switch_notify(event_types::PCH_ACTIVE, &confirm)
                                 .await;
-                            info!(
+                            debug!(
                                 "{}",
                                 crate::i18n::tr("confirmed PCH activation (PCHActiveEvent active=true -> HMD readyInputStreaming)", "已确认 PCH 激活 (PCHActiveEvent active=true -> 头显 readyInputStreaming)")
                             );
@@ -4427,7 +4427,7 @@ impl PeerSession {
                             let _ = self
                                 .send_switch_notify(event_types::PCH_REQUEST, &reset_req)
                                 .await;
-                            debug!("reset unsolicited HMD PCH PREPARE state to INACTIVE");
+                            debug!("{}", crate::i18n::tr("reset unsolicited HMD PCH PREPARE state to INACTIVE", "已将头显主动发起的 PCH PREPARE 状态重置为 INACTIVE"));
                         }
                     } else {
                         // HMD exited reverse control (e.g. cursor moved back onto a PC desktop window!)
@@ -4458,20 +4458,20 @@ impl PeerSession {
                         active = ev.active,
                         x = ev.mouse_position_x,
                         y = ev.mouse_position_y,
-                        "HMD PCHRequestEvent"
+                        "{}", crate::i18n::tr("HMD PCHRequestEvent", "收到头显 PCHRequestEvent")
                     );
                 }
             }
             event_types::PCH_WINDOW_MAP => {
                 if let Ok(ev) = PchWindowMapEvent::decode(em.contents.as_slice()) {
-                    debug!(display = %ev.display_id, delete = ev.delete, "HMD PCHWindowMapEvent");
+                    debug!(display = %ev.display_id, delete = ev.delete, "{}", crate::i18n::tr("HMD PCHWindowMapEvent", "收到头显 PCHWindowMapEvent"));
                 }
             }
 
             // ======================== MISC / TELEMETRY ========================
             event_types::SET_STREAMING_SESSION_PARAM_RESP => {
                 if let Ok(resp) = SetStreamingSessionParamResponse::decode(em.contents.as_slice()) {
-                    info!(
+                    debug!(
                         content_type = resp.content_type,
                         result = ?resp.result,
                         has_session_param = resp.session_param.is_some(),
@@ -4512,20 +4512,20 @@ impl PeerSession {
                         self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
                     );
                     if experimental_extension && resp.result.as_ref().is_some_and(|r| r.result_code != 0) {
-                        warn!(result = ?resp.result, "10.6.7 experimental DynamicExtension rejected; no video channels bound");
+                        warn!(result = ?resp.result, "{}", crate::i18n::tr("10.6.7 experimental DynamicExtension rejected; no video channels bound", "10.6.7 实验性 DynamicExtension 被拒绝，未绑定视频通道"));
                         push_runtime_log(&self.status, "10.6.7 DynamicExtension rejected by headset; stop streaming and select Dynamic (48 B) before retrying".to_owned());
                         return Ok(());
                     }
                     if let Some(sp) = resp.session_param {
                         for vs in &sp.video_streams {
                             if experimental_extension && vs.package_config.as_ref().is_some_and(|pc| pc.packet_type != PackageType::KDynamicExtension as i32) {
-                                warn!(stream_id = ?vs.stream_id, "10.6.7 headset returned a different packet format; refusing to bind this video stream");
+                                warn!(stream_id = ?vs.stream_id, "{}", crate::i18n::tr("10.6.7 headset returned a different packet format; refusing to bind this video stream", "10.6.7 头显返回了不同的数据包格式，拒绝绑定此视频流"));
                                 push_runtime_log(&self.status, "10.6.7 packet format mismatch; stop streaming and select Dynamic (48 B) before retrying".to_owned());
                                 continue;
                             }
                             if let Some(cc) = &vs.connection_config {
                                 let Ok(remote_ch) = u8::try_from(cc.channel) else {
-                                    warn!(channel = cc.channel, "headset video channel exceeds transport channel range");
+                                    warn!(channel = cc.channel, "{}", crate::i18n::tr("headset video channel exceeds transport channel range", "头显视频通道超出传输通道范围"));
                                     continue;
                                 };
                                 let desc = String::from_utf8_lossy(&vs.description);
@@ -4535,7 +4535,7 @@ impl PeerSession {
                                     desc = %desc,
                                     remote_ch,
                                     dir = cc.direction,
-                                    "HMD remote VideoStream channel"
+                                    "{}", crate::i18n::tr("HMD remote VideoStream channel", "头显远端 VideoStream 通道")
                                 );
                                 if remote_ch > 0
                                     && let Some((tx_ch, kf_tx)) =
@@ -4543,7 +4543,7 @@ impl PeerSession {
                                 {
                                     let prev = tx_ch.swap(remote_ch, Ordering::Relaxed);
                                     if prev != remote_ch {
-                                        info!(
+                                        debug!(
                                             desc = %desc,
                                             prev_ch = prev,
                                             remote_ch,
@@ -4562,14 +4562,14 @@ impl PeerSession {
                                     stream_id = %String::from_utf8_lossy(&aus.stream_id),
                                     remote_ch,
                                     dir = cc.direction,
-                                    "HMD remote AudioStream channel"
+                                    "{}", crate::i18n::tr("HMD remote AudioStream channel", "头显远端 AudioStream 通道")
                                 );
                                 if remote_ch > 0
                                     && let Some(tx_ch) = self.audio_tx_channels.get(&aus.stream_id)
                                 {
                                     let prev = tx_ch.swap(remote_ch, Ordering::Relaxed);
                                     if prev != remote_ch {
-                                        info!(
+                                        debug!(
                                             prev_ch = prev,
                                             remote_ch,
                                             "{}",
@@ -4586,7 +4586,7 @@ impl PeerSession {
                                     stream_id = %String::from_utf8_lossy(&es.stream_id),
                                     remote_ch,
                                     dir = cc.direction,
-                                    "HMD remote EventStream channel"
+                                    "{}", crate::i18n::tr("HMD remote EventStream channel", "头显远端 EventStream 通道")
                                 );
                                 if remote_ch > 0 {
                                     self.remote_event_channel = Some(remote_ch);
@@ -4601,7 +4601,7 @@ impl PeerSession {
                                     let prev = self.vr_event_channel;
                                     self.vr_event_channel = Some(remote_ch);
                                     if prev != Some(remote_ch) {
-                                        info!(
+                                        debug!(
                                             prev_ch = ?prev,
                                             remote_ch,
                                             "{}",
@@ -4643,12 +4643,12 @@ impl PeerSession {
             }
             event_types::CHANGE_CONFIG => {
                 if let Ok(ev) = ChangeConfigEvent::decode(em.contents.as_slice()) {
-                    debug!(config = %ev.contents, "HMD ChangeConfigEvent");
+                    debug!(config = %ev.contents, "{}", crate::i18n::tr("HMD ChangeConfigEvent", "收到头显 ChangeConfigEvent"));
                 }
             }
             event_types::DYNAMIC_COMMAND => {
                 if let Ok(ev) = DynamicCommandEvent::decode(em.contents.as_slice()) {
-                    debug!(cmd = %ev.command, "HMD DynamicCommandEvent");
+                    debug!(cmd = %ev.command, "{}", crate::i18n::tr("HMD DynamicCommandEvent", "收到头显 DynamicCommandEvent"));
                 }
             }
             event_types::UPDATE_BODY_TRACKER_STATE => {
@@ -4673,7 +4673,7 @@ impl PeerSession {
                         wifi_ch = %ev.wireless_channel,
                         rssi = %ev.wireless_rssi,
                         speed = %ev.wireless_speed,
-                        "DesktopStreamingHmdEvent"
+                        "{}", crate::i18n::tr("DesktopStreamingHmdEvent", "收到桌面串流事件 DesktopStreamingHmdEvent")
                     );
                     self.record_telemetry(|st| st.link_telemetry = Some((Instant::now(), ev)));
                 }
@@ -4712,7 +4712,7 @@ impl PeerSession {
             }
             event_types::UPDATE_STREAMING_STATISTICS => {
                 if let Ok(ev) = UpdateStreamingStatisticsEvent::decode(em.contents.as_slice()) {
-                    trace!(ts = ev.timestamp_ms, "UpdateStreamingStatisticsEvent");
+                    trace!(ts = ev.timestamp_ms, "{}", crate::i18n::tr("UpdateStreamingStatisticsEvent", "收到串流统计更新 UpdateStreamingStatisticsEvent"));
                     self.record_telemetry(|st| st.stream_telemetry = Some((Instant::now(), ev)));
                 }
             }
@@ -4724,7 +4724,7 @@ impl PeerSession {
                         fps = ev.frame_rate,
                         bitrate = ev.bitrate_kbps,
                         delay_ms = ev.total_delay,
-                        "UpdateDesktopStreamingStatisticsEvent"
+                        "{}", crate::i18n::tr("UpdateDesktopStreamingStatisticsEvent", "收到桌面串流统计更新 UpdateDesktopStreamingStatisticsEvent")
                     );
                     self.record_telemetry(|st| st.desktop_telemetry = Some((Instant::now(), ev)));
                 }
@@ -4754,9 +4754,9 @@ impl PeerSession {
             event_types::CHANGE_AUDIO_PAUSE_STATE => {
                 if let Ok(ev) = ChangeAudioPauseStateEvent::decode(em.contents.as_slice()) {
                     self.audio_paused.store(ev.pause_flag, Ordering::Relaxed);
-                    info!(
+                    debug!(
                         paused = ev.pause_flag,
-                        "HMD ChangeAudioPauseStateEvent updated"
+                        "{}", crate::i18n::tr("HMD ChangeAudioPauseStateEvent updated", "头显已更新音频暂停状态（ChangeAudioPauseStateEvent）")
                     );
                 }
             }
@@ -4772,9 +4772,9 @@ impl PeerSession {
                             }
                         }
                     }
-                    info!(
+                    debug!(
                         streams = ev.audio_streams.len(),
-                        "HMD ChangeAudioStreamParamEvent updated"
+                        "{}", crate::i18n::tr("HMD ChangeAudioStreamParamEvent updated", "头显已更新音频流参数（ChangeAudioStreamParamEvent）")
                     );
                 }
             }
@@ -4927,7 +4927,7 @@ impl PeerSession {
                 }
             }
             other => {
-                trace!(event_type = %other, "VR EventStream event");
+                trace!(event_type = %other, "{}", crate::i18n::tr("VR EventStream event", "VR EventStream 事件"));
             }
         }
         Ok(())
@@ -5812,7 +5812,7 @@ impl PeerSession {
             self.adaptive_resolutions.insert(p.display_id.clone(),crate::desktop::dynamic_resolution::AdaptiveResolution::new((width,height),Instant::now()));
             match self.restart_active_desktop_stream(&p.display_id, width, height, fps, bitrate) {
                 Some(false) => {
-                    info!(
+                    debug!(
                         display_id = %p.display_id,
                         width,
                         height,
@@ -6251,8 +6251,8 @@ impl PeerSession {
                     {
                         warn!(
                             channel = local_ch,
-                            "HMD did not bind a VR eye stream within {VR_BIND_TIMEOUT:?}; \
-                             sending on the local channel"
+                            "{}", crate::tr_fmt!("HMD did not bind a VR eye stream within {VR_BIND_TIMEOUT:?}; \
+                             sending on the local channel", "头显未在 {VR_BIND_TIMEOUT:?} 内绑定 VR 单眼视频流，改用本地通道发送")
                         );
                         let _ = kf_tx.try_send(());
                     }

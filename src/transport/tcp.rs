@@ -978,7 +978,7 @@ pub async fn accept_tcp_with_reconnect(
         if tok == 0 {
             debug!(
                 peer = %peer_addr,
-                "[reconnect-diag][server] ignoring zero PRC1 token; running session without reconnect rebind"
+                "{}", crate::i18n::tr("[reconnect-diag][server] ignoring zero PRC1 token; running session without reconnect rebind", "[重连诊断][服务端] 忽略值为零的 PRC1 令牌，本次会话不启用重连重绑")
             );
             return Ok(Some(spawn_tcp_transport_internal(
                 stream,
@@ -1013,7 +1013,7 @@ pub async fn accept_tcp_with_reconnect(
                 debug!(
                     peer = %peer_addr,
                     token = format_args!("{tok:#018x}"),
-                    "[reconnect-diag][server] creating new recoverable TCP session"
+                    "{}", crate::i18n::tr("[reconnect-diag][server] creating new recoverable TCP session", "[重连诊断][服务端] 正在创建可恢复的 TCP 会话")
                 );
                 let pair = spawn_tcp_transport_internal(
                     s,
@@ -1076,7 +1076,7 @@ pub async fn connect_tcp_with_prc1(
     debug!(
         peer = %addr,
         token = format_args!("{token:#018x}"),
-        "[reconnect-diag][client] sent initial PRC1 reconnect hello"
+        "{}", crate::i18n::tr("[reconnect-diag][client] sent initial PRC1 reconnect hello", "[重连诊断][客户端] 已发送初始 PRC1 重连握手")
     );
     Ok(spawn_tcp_transport_internal(
         stream,
@@ -1314,7 +1314,7 @@ async fn run_reader_half(
                                     debug!(
                                         peer = %peer_addr,
                                         token = format_args!("{token:#018x}"),
-                                        "received PRC1 reconnect hello"
+                                        "{}", crate::i18n::tr("received PRC1 reconnect hello", "收到 PRC1 重连握手")
                                     );
                                 }
                                 continue;
@@ -1323,7 +1323,7 @@ async fn run_reader_half(
                                 peer = %peer_addr,
                                 channel = pkt.channel,
                                 len = pkt.payload.len(),
-                                "TCP RX"
+                                "{}", crate::i18n::tr("TCP RX", "TCP 接收")
                             );
                             let send_res = tokio::select! {
                                 biased;
@@ -1480,7 +1480,7 @@ fn spawn_tcp_transport_internal(
                     dropped,
                     bytes = dropped_bytes,
                     oldest_age_ms = oldest_ms,
-                    "[reconnect-diag] purged queued video frames on socket transition"
+                    "{}", crate::i18n::tr("[reconnect-diag] purged queued video frames on socket transition", "[重连诊断] 切换套接字时已清空排队的视频帧")
                 );
             }
 

@@ -586,7 +586,7 @@ pub async fn start_server_runtime(
     vr_hub.set_dp_mode(dp_mode, cfg.dpvr_rotation);
     let _ = write_driver_full_config(eff_w, eff_h, eff_fps, dp_mode, cfg.dpvr_rotation);
     if let Err(e) = crate::vr::steamvr_install::write_stream_live_gaze(cfg.stream_live_gaze) {
-        warn!("failed to write the streaming gaze setting for the SteamVR driver: {e}");
+        warn!("{}", crate::tr_fmt!("failed to write the streaming gaze setting for the SteamVR driver: {e}", "为 SteamVR 驱动写入串流视线追踪设置失败：{e}"));
     }
     if let Err(e) = crate::vr::steamvr_install::write_hand_gestures(&cfg.hand_gestures) {
         warn!(err = %e, "{}", crate::i18n::tr("failed to write hand gesture settings for the SteamVR driver", "写入 SteamVR 驱动手势设置失败"));
@@ -805,8 +805,8 @@ pub async fn start_server_runtime(
                                 info!(outputs = ?changed, "{}", crate::i18n::tr("re-enabled PICO DP output in KDE for DP desktop mode", "已在 KDE 中为 DP 桌面模式重新启用 PICO DP 输出"));
                             }
                             Ok(Ok(_)) => {}
-                            Ok(Err(e)) => debug!("DP desktop keeper: {e}"),
-                            Err(e) => debug!("DP desktop keeper task failed: {e}"),
+                            Ok(Err(e)) => debug!("{}", crate::tr_fmt!("DP desktop keeper: {e}", "DP 桌面保持服务：{e}")),
+                            Err(e) => debug!("{}", crate::tr_fmt!("DP desktop keeper task failed: {e}", "DP 桌面保持任务失败：{e}")),
                         }
                     }
                 }
@@ -1011,7 +1011,7 @@ pub async fn start_server_runtime(
                         Ok((stream, peer_addr)) => {
                             let priority = effective_priority(&live_cfg);
                             if priority == NetworkPriority::WiredOnly {
-                                debug!(peer = %peer_addr, "ignoring incoming TCP connection in wired-only mode");
+                                debug!(peer = %peer_addr, "{}", crate::i18n::tr("ignoring incoming TCP connection in wired-only mode", "仅有线模式下忽略传入的 TCP 连接"));
                                 continue;
                             }
                             info!(peer = %peer_addr, "{}", crate::i18n::tr("accepted incoming TCP connection from HMD", "已接收来自头显的 TCP 入站连接"));

@@ -1401,7 +1401,7 @@ modprobe -r vkms 2>/dev/null || true
         }
         match Self::open_physical_portal(&displays, true).await {
             Ok(state) => {
-                info!(mapped = ?state.nodes, "Wayland ScreenCast physical monitors re-selected");
+                info!(mapped = ?state.nodes, "{}", crate::i18n::tr("Wayland ScreenCast physical monitors re-selected", "已重新选择 Wayland ScreenCast 物理显示器"));
                 self.publish_shared(&state);
                 let mut ids: Vec<String> = state.nodes.keys().cloned().collect();
                 ids.sort();

@@ -350,7 +350,7 @@ fn bind_touchscreen_to_output(sysname: &str, output: &str) {
                 .status()
                 .is_ok_and(|s| s.success());
             if ok {
-                info!(device = %event, output, "virtual touchscreen bound to its output");
+                debug!(device = %event, output, "{}", crate::i18n::tr("virtual touchscreen bound to its output", "虚拟触摸屏已绑定到对应显示器"));
                 return;
             }
         }
@@ -358,7 +358,7 @@ fn bind_touchscreen_to_output(sysname: &str, output: &str) {
     }
     warn!(
         sysname,
-        output, "could not bind the virtual touchscreen to its output (KWin DBus)"
+        output, "{}", crate::i18n::tr("could not bind the virtual touchscreen to its output (KWin DBus)", "无法将虚拟触摸屏绑定到对应显示器（KWin D-Bus）")
     );
 }
 
@@ -1251,7 +1251,7 @@ impl VirtualInputDevice {
                             crate::i18n::tr("native touch enabled for niri output", "已为 niri 输出启用原生触摸")
                         ),
                         None if self.touch_config.adaptive(env_touch.as_deref()) => info!(
-                            "adaptive touch: multi-output Niri uses display-aware pointer input"
+                            "{}", crate::i18n::tr("adaptive touch: multi-output Niri uses display-aware pointer input", "自适应触控：Niri 多屏环境下使用按显示器映射的指针输入")
                         ),
                         None if !displays.is_empty() => warn!(
                             configured = ?self.touch_config.output.as_deref().or(env_touch.as_deref()),
@@ -1287,7 +1287,7 @@ impl VirtualInputDevice {
         if on {
             self.kde_touch = Some(HashMap::new());
             self.refresh_touchscreens();
-            info!("desktop touch input on");
+            info!("{}", crate::i18n::tr("desktop touch input on", "已开启桌面触控输入"));
         } else {
             for (touch, _) in self
                 .kde_touch
@@ -1298,7 +1298,7 @@ impl VirtualInputDevice {
                 let mut touch = touch;
                 touch.report(3, None);
             }
-            info!("desktop touch input off");
+            info!("{}", crate::i18n::tr("desktop touch input off", "已关闭桌面触控输入"));
         }
     }
 
@@ -1313,7 +1313,7 @@ impl VirtualInputDevice {
         if on {
             if self.touch.is_none() {
                 self.touch = Touchscreen::open()
-                    .map_err(|e| warn!(err = %e, "native touch unavailable"))
+                    .map_err(|e| warn!(err = %e, "{}", crate::i18n::tr("native touch unavailable", "原生触控不可用")))
                     .ok();
             }
             self.set_layout(displays);
@@ -1347,7 +1347,7 @@ impl VirtualInputDevice {
                     }
                     screens.insert(name, (touch, transform));
                 }
-                Err(e) => warn!(output = %name, "virtual touchscreen unavailable: {e}"),
+                Err(e) => warn!(output = %name, "{}", crate::tr_fmt!("virtual touchscreen unavailable: {e}", "虚拟触摸屏不可用：{e}")),
             }
         }
     }
@@ -1549,7 +1549,7 @@ impl VirtualInputDevice {
         self.pending.push(InputEvent::new(EV_SYN, SYN_REPORT, 0));
         let report = encode_report(&self.pending);
         if let Err(err) = f.write_all(report) {
-            debug!(%err, "desktop input report write failed");
+            debug!(%err, "{}", crate::i18n::tr("desktop input report write failed", "写入桌面输入报告失败"));
         }
         self.pending.clear();
     }
@@ -1605,7 +1605,7 @@ impl VirtualInputDevice {
         let mut rects = rects;
         fill_missing_display_rects(&mut rects, &self.layout_displays);
         if rects != self.rects {
-            info!(?rects, "desktop layout changed; remapping pointer input");
+            debug!(?rects, "{}", crate::i18n::tr("desktop layout changed; remapping pointer input", "桌面布局已变化，正在重新映射指针输入"));
             self.bounds = LayoutBounds::from_rects(&rects);
             self.rects = rects;
         }
@@ -1711,7 +1711,7 @@ impl VirtualInputDevice {
             button_id = ev.button_id,
             active = ev.active,
             evdev_keycode = code,
-            "controller back button -> evdev key"
+            "{}", crate::i18n::tr("controller back button -> evdev key", "手柄返回键已映射到 evdev 按键")
         );
         let owned=self.keyboard_owned(code);
         if owned!=was_owned {self.emit(EV_KEY,code,i32::from(owned));}
@@ -1753,7 +1753,7 @@ impl VirtualInputDevice {
                 hx,
                 vy,
                 swapped,
-                "desktop joystick ControllerButtonEvent"
+                "{}", crate::i18n::tr("desktop joystick ControllerButtonEvent", "桌面摇杆事件 ControllerButtonEvent")
             );
         }
         let side = match hand { SideType::KSideLeft=>0,SideType::KSideRight=>1,_=>return };
@@ -1863,7 +1863,7 @@ impl VirtualInputDevice {
             y = ev.normalized_y,
             axis_type = ev.axis_type,
             axis_value = ev.axis_value,
-            "Desktop MotionEvent"
+            "{}", crate::i18n::tr("Desktop MotionEvent", "桌面运动事件 MotionEvent")
         );
         if (ev.action_event == 8 || ev.axis_type != 0 || ev.axis_value != 0)
             && self.should_log_scroll(1, ev.action_event, ev.axis_type)
@@ -1876,7 +1876,7 @@ impl VirtualInputDevice {
                 x = ev.normalized_x,
                 y = ev.normalized_y,
                 mapped = ?scroll_motion(ev.action_event, ev.axis_type, ev.axis_value),
-                "desktop scroll MotionEvent"
+                "{}", crate::i18n::tr("desktop scroll MotionEvent", "桌面滚动事件 MotionEvent")
             );
         }
         let x = self.unpad_x(&ev.display_id, ev.normalized_x);
@@ -2121,7 +2121,7 @@ impl VirtualInputDevice {
 
     pub fn handle_input_device(&mut self, ev: &InputDeviceEvent) {
         let Ok(dev_type) = InputDeviceType::try_from(ev.r#type) else {
-            debug!(device_type = ev.r#type, "unknown headset input device type");
+            debug!(device_type = ev.r#type, "{}", crate::i18n::tr("unknown headset input device type", "未知的头显输入设备类型"));
             return;
         };
         if is_input_reset(ev) {
@@ -2132,7 +2132,7 @@ impl VirtualInputDevice {
             return;
         }
         // Allow diagnosing delivery without logging what the user typed.
-        debug!(?dev_type, "Desktop InputDeviceEvent");
+        debug!(?dev_type, "{}", crate::i18n::tr("Desktop InputDeviceEvent", "桌面输入事件 InputDeviceEvent"));
         match dev_type {
             InputDeviceType::KInputDeviceMouse => {
                 if (ev.keycode == 101 || ev.relative.as_ref().is_some_and(|r| r.z != 0.0))
@@ -2142,7 +2142,7 @@ impl VirtualInputDevice {
                         keycode = ev.keycode,
                         down = ev.down,
                         rel = ?ev.relative,
-                        "desktop scroll InputDeviceEvent"
+                        "{}", crate::i18n::tr("desktop scroll InputDeviceEvent", "桌面滚动事件 InputDeviceEvent")
                     );
                 }
                 if ev.keycode == 101 {

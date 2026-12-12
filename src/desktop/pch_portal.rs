@@ -465,7 +465,7 @@ async fn run_input_capture_loop(
                         ropts = ropts.set_cursor_position(pos);
                     }
                     if let Err(err) = portal.release(&session, ropts).await {
-                        warn!(%err, "PCH capture release failed; withholding headset keyboard replay");
+                        warn!(%err, "{}", crate::i18n::tr("PCH capture release failed; withholding headset keyboard replay", "释放 PCH 输入捕获失败，暂不回放头显键盘事件"));
                         continue;
                     }
                     captured = false;
@@ -682,7 +682,7 @@ async fn run_input_capture_loop(
                                         break;
                                     } else {
                                         set_portal_status(&status, format!("Armed: {}", edge.label_en()));
-                                        debug!("updated and re-enabled InputCapture pointer barriers after monitor layout change");
+                                        debug!("{}", crate::i18n::tr("updated and re-enabled InputCapture pointer barriers after monitor layout change", "显示器布局变化后已更新并重新启用 InputCapture 指针屏障"));
                                     }
                                 }
                                 Err(e) => warn!(err = %e, "{}", crate::i18n::tr("SetPointerBarriers after ZonesChanged failed", "ZonesChanged 后调用 SetPointerBarriers 失败")),
@@ -738,7 +738,7 @@ async fn run_input_capture_loop(
                             state = ?b.state,
                             down,
                             pico_btn = ?pico_btn,
-                            "PCH mouse button -> HMD"
+                            "{}", crate::i18n::tr("PCH mouse button -> HMD", "向头显发送 PCH 鼠标按键事件")
                         );
                         if let Some(keycode) = pico_btn {
                             if down {
@@ -836,7 +836,7 @@ async fn run_input_capture_loop(
                     }
                     Ok(EiEvent::Disconnected(_)) => break,
                     Err(e) => {
-                        debug!("EIS stream error: {e:?}");
+                        debug!("{}", crate::tr_fmt!("EIS stream error: {e:?}", "EIS 流错误：{e:?}"));
                         break;
                     }
                     _ => {}

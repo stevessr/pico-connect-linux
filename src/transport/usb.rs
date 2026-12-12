@@ -72,7 +72,7 @@ pub fn spawn_usb_watcher(
             tokio::select! {
                 res = stop_rx.changed() => {
                     if res.is_err() || *stop_rx.borrow() {
-                        debug!("USB watcher stopped");
+                        debug!("{}", crate::i18n::tr("USB watcher stopped", "USB 监听已停止"));
                         break;
                     }
                 }
@@ -118,17 +118,17 @@ pub fn spawn_usb_watcher(
                                     }
                                     Err(e) => {
                                         active_devices.lock().unwrap().remove(&key);
-                                        debug!(device = %label, "USB open skipped: {e}");
+                                        debug!(device = %label, "{}", crate::tr_fmt!("USB open skipped: {e}", "已跳过打开 USB 设备：{e}"));
                                     }
                                 }
                             }
                             active_devices.lock().unwrap().retain(|k| seen.contains(k));
                         }
                         Ok(Err(e)) => {
-                            debug!("USB enumerate failed: {e}");
+                            debug!("{}", crate::tr_fmt!("USB enumerate failed: {e}", "枚举 USB 设备失败：{e}"));
                         }
                         Err(e) => {
-                            debug!("USB enumerate task join error: {e}");
+                            debug!("{}", crate::tr_fmt!("USB enumerate task join error: {e}", "等待 USB 枚举任务结束时出错：{e}"));
                         }
                     }
                 }
@@ -285,7 +285,7 @@ fn open_pico_usb_bulk(
                             warn!(device = %label_out, ch = pkt.channel, "{}", crate::i18n::tr("USB bulk OUT stalled, clearing halt", "USB bulk OUT 停滞，正在清除 halt 状态"));
                             let _ = out_queue.clear_halt();
                         } else {
-                            debug!(device = %label_out, ch = pkt.channel, "USB bulk OUT stopped: {e}");
+                            debug!(device = %label_out, ch = pkt.channel, "{}", crate::tr_fmt!("USB bulk OUT stopped: {e}", "USB 批量输出已停止：{e}"));
                         }
                         failed = true;
                         break;
@@ -315,7 +315,7 @@ fn open_pico_usb_bulk(
                         tx_pkts,
                         tx_bytes,
                         max_chunk_ms,
-                        "USB bulk OUT 2s stats"
+                        "{}", crate::i18n::tr("USB bulk OUT 2s stats", "USB 批量输出统计（最近 2 秒）")
                     );
                 }
                 tx_pkts = 0;
@@ -385,7 +385,7 @@ fn open_pico_usb_bulk(
                     if res.is_err() || *stop_in.borrow() { break; }
                 }
                 _ = in_tx.closed() => {
-                    debug!(device = %label_in, "USB session closed receiver, releasing interface");
+                    debug!(device = %label_in, "{}", crate::i18n::tr("USB session closed receiver, releasing interface", "USB 会话已关闭接收端，正在释放接口"));
                     break;
                 }
                 _ = stat_tick.tick() => {
@@ -432,7 +432,7 @@ fn open_pico_usb_bulk(
                             dropped_ch3,
                             dec_buf,
                             dec_hdr = ?dec_hdr,
-                            "USB bulk IN 2s stats"
+                            "{}", crate::i18n::tr("USB bulk IN 2s stats", "USB 批量输入统计（最近 2 秒）")
                         );
                     }
                     last_window_pkts = rx_pkts;
@@ -585,7 +585,7 @@ fn open_pico_usb_bulk(
                             }
                         }
                         Err(e) => {
-                            debug!(device = %label_in, "USB bulk IN stopped: {e}");
+                            debug!(device = %label_in, "{}", crate::tr_fmt!("USB bulk IN stopped: {e}", "USB 批量输入已停止：{e}"));
                             break;
                         }
                     }

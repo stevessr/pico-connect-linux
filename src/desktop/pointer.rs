@@ -198,7 +198,7 @@ impl Pointer {
         self.dirty = false;
         self.device.frame();
         if let Err(e) = self.connection.flush() {
-            tracing::debug!("Wayland pointer flush: {e}");
+            tracing::debug!("{}", crate::tr_fmt!("Wayland pointer flush: {e}", "刷新 Wayland 指针失败：{e}"));
         }
     }
     pub fn release(&mut self) {

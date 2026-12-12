@@ -309,7 +309,7 @@ pub fn spawn_stderr_drain(stderr: tokio::process::ChildStderr, label: &'static s
             if is_err {
                 warn!(source = label, stderr = %trimmed, "{}", crate::i18n::tr("subprocess stderr", "子进程标准错误输出"));
             } else {
-                tracing::debug!(source = label, "subprocess stderr: {trimmed}");
+                tracing::debug!(source = label, "{}", crate::tr_fmt!("subprocess stderr: {trimmed}", "子进程标准错误输出：{trimmed}"));
             }
         }
     });
@@ -904,7 +904,7 @@ pub(crate) fn spawn_rate_controlled_encoder<M: Send + Sync + 'static>(
                     }
                     Some(()) = keyframe_rx.recv() => {
                         if last_kf_restart.elapsed() >= Duration::from_millis(250) {
-                            debug!(encoder = enc_name, "HMD keyframe requested -> restarting encoder for immediate IDR");
+                            debug!(encoder = enc_name, "{}", crate::i18n::tr("HMD keyframe requested -> restarting encoder for immediate IDR", "头显请求关键帧，正在重启编码器以立即生成 IDR"));
                             last_kf_restart = Instant::now();
                             restart_encoder = true;
                             break;
@@ -955,7 +955,7 @@ pub(crate) fn spawn_rate_controlled_encoder<M: Send + Sync + 'static>(
                                     frames_emitted += 1;
                                     let meta = inflight_meta.pop_front();
                                     if encoded_tx.try_send((au, meta)).is_err() {
-                                        debug!("dropped encoded AU due to consumer backpressure");
+                                        debug!("{}", crate::i18n::tr("dropped encoded AU due to consumer backpressure", "下游处理不及，已丢弃编码后的访问单元"));
                                     }
                                 }
                                 if n < buf.len() {
@@ -963,13 +963,13 @@ pub(crate) fn spawn_rate_controlled_encoder<M: Send + Sync + 'static>(
                                         frames_emitted += 1;
                                         let meta = inflight_meta.pop_front();
                                         if encoded_tx.try_send((au, meta)).is_err() {
-                                            debug!("dropped encoded AU due to consumer backpressure");
+                                            debug!("{}", crate::i18n::tr("dropped encoded AU due to consumer backpressure", "下游处理不及，已丢弃编码后的访问单元"));
                                         }
                                     }
                                 }
                             }
                             Err(e) => {
-                                debug!("ffmpeg stdout read ended: {e}");
+                                debug!("{}", crate::tr_fmt!("ffmpeg stdout read ended: {e}", "ffmpeg 标准输出读取结束：{e}"));
                                 break;
                             }
                         }

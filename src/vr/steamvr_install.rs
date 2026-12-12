@@ -497,7 +497,7 @@ pub fn ensure_driver_enabled_in_steamvr_settings() -> Result<bool> {
                 let updated = sh.replace(needle, replacement);
                 if fs::write(&steamtours, updated).is_ok() {
                     fixed_steamtours = true;
-                    info!(path = %steamtours.display(), "patched steamtours.sh to use LegacySteamRuntime");
+                    info!(path = %steamtours.display(), "{}", crate::i18n::tr("patched steamtours.sh to use LegacySteamRuntime", "已修改 steamtours.sh 以使用 LegacySteamRuntime"));
                 }
             } else if sh.contains("LegacySteamRuntime/steam-runtime/run.sh") {
                 fixed_steamtours = true;
@@ -695,29 +695,28 @@ pub fn refresh_installed_driver_logged() -> Option<String> {
     match refresh_installed_driver() {
         Ok(DriverRefresh::Updated { steamvr_running }) => {
             let msg = if steamvr_running {
-                "SteamVR driver updated to this build. SteamVR is running the old one: RESTART STEAMVR, \
-                 or VR streaming shows only a frozen first frame"
+                crate::i18n::tr("SteamVR driver updated to this build. SteamVR is running the old one: RESTART STEAMVR, \
+                 or VR streaming shows only a frozen first frame", "SteamVR 驱动已更新，但 SteamVR 仍在使用旧版驱动。请重启 SteamVR，否则 VR 串流将停在首帧。")
             } else {
-                "SteamVR driver updated to this build"
+                crate::i18n::tr("SteamVR driver updated to this build", "SteamVR 驱动已更新到当前版本")
             };
             warn!("{banner}");
             warn!("{msg}");
-            warn!("(set PICO_NO_DRIVER_AUTO_UPDATE=1 to keep the installed driver)");
+            warn!("{}", crate::i18n::tr("(set PICO_NO_DRIVER_AUTO_UPDATE=1 to keep the installed driver)", "（设置 PICO_NO_DRIVER_AUTO_UPDATE=1 可保留已安装的驱动）"));
             warn!("{banner}");
             Some(msg.to_string())
         }
         Ok(DriverRefresh::Disabled) => {
-            info!("SteamVR driver auto-update disabled (PICO_NO_DRIVER_AUTO_UPDATE)");
+            info!("{}", crate::i18n::tr("SteamVR driver auto-update disabled (PICO_NO_DRIVER_AUTO_UPDATE)", "SteamVR 驱动自动更新已禁用（PICO_NO_DRIVER_AUTO_UPDATE）"));
             None
         }
         Ok(_) => None,
         Err(e) => {
             warn!("{banner}");
-            warn!("could not update the installed SteamVR driver: {e:#}");
+            let msg = crate::tr_fmt!("could not update the installed SteamVR driver: {e:#}", "更新已安装的 SteamVR 驱动失败：{e:#}");
+            warn!("{msg}");
             warn!("{banner}");
-            Some(format!(
-                "could not update the installed SteamVR driver: {e:#}"
-            ))
+            Some(msg)
         }
     }
 }
@@ -769,7 +768,7 @@ pub fn ensure_driver_input_profiles() -> Result<()> {
         PICO_HAND_REMAPPING_JSON,
     )?;
     if let Err(e) = ensure_controller_render_models() {
-        warn!("controller render models not set up (using the Steam Link ones): {e:#}");
+        warn!("{}", crate::tr_fmt!("controller render models not set up (using the Steam Link ones): {e:#}", "未能配置手柄渲染模型，将使用 Steam Link 模型：{e:#}"));
     }
     Ok(())
 }

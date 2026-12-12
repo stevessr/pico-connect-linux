@@ -514,7 +514,7 @@ pub fn spawn_steamvr_driver_bridge(
                             });
                         }
                         Err(e) => {
-                            debug!("SteamVR bridge accept error: {e}");
+                            debug!("{}", crate::tr_fmt!("SteamVR bridge accept error: {e}", "SteamVR 桥接服务接受连接失败：{e}"));
                             break;
                         }
                     }
@@ -530,7 +530,7 @@ pub fn spawn_steamvr_driver_bridge(
         {
             let _ = std::fs::remove_file(&sock_path);
         }
-        debug!("SteamVR driver bridge stopped");
+        debug!("{}", crate::i18n::tr("SteamVR driver bridge stopped", "SteamVR 驱动桥接服务已停止"));
     });
 }
 

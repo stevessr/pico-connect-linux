@@ -440,7 +440,7 @@ impl HeadsetRefreshController {
                             }
                         }
                     }
-                    debug!("HeadsetRefreshController worker exited");
+                    debug!("{}", crate::i18n::tr("HeadsetRefreshController worker exited", "头显刷新率控制线程已退出"));
                 });
                 (Some(shutdown_tx), Some(join))
             } else {

@@ -137,7 +137,7 @@ impl Worker {
         };
         let limited = requested_limited && ctx.color_shader;
         if requested_limited && !limited {
-            warn!(%output, "Limited range requested but baseline shader is active; retaining matched full-range conversion/VUI");
+            warn!(%output, "{}", crate::i18n::tr("Limited range requested but baseline shader is active; retaining matched full-range conversion/VUI", "请求了有限范围，但当前使用基础着色器，保留匹配的全范围转换和 VUI"));
         }
         vk.color_flags = if limited { 2 } else { 0 };
         let input_override = match std::env::var("PICO_DESKTOP_INPUT_COLOR").as_deref() {
@@ -170,16 +170,16 @@ impl Worker {
                         && unsafe{pico_nvenc_import_slot(enc.0,fd.into_raw_fd(),second.mem_alloc_size,second.buf_size)}!=0 {
                         second.color_flags=vk.color_flags;
                         secondary_vk=Some(second);
-                    }else{warn!(%output,"second external NV12 import failed; trying copied pipeline");}
+                    }else{warn!(%output,"{}", crate::i18n::tr("second external NV12 import failed; trying copied pipeline", "导入第二个外部 NV12 缓冲区失败，尝试拷贝管线"));}
                 }
-                Err(e)=>warn!(%output,err=%e,"second Vulkan NV12 allocation failed; trying copied pipeline"),
+                Err(e)=>warn!(%output,err=%e,"{}", crate::i18n::tr("second Vulkan NV12 allocation failed; trying copied pipeline", "分配第二个 Vulkan NV12 缓冲区失败，尝试拷贝管线")),
             }
         }
         let external_registered=secondary_vk.is_some();
         let pipeline=if want_pipeline && (external_registered || unsafe{pico_nvenc_enable_snapshot(enc.0)}!=0) {
             match Pipeline::start(&enc,self.sender.clone(),self.channel.clone(),self.stop.clone(),self.package,self.cfg.codec){
-                Ok(p)=>{info!(%output,slots=2,zero_copy=external_registered,"native desktop overlapping pipeline");Some(p)}
-                Err(e)=>{warn!(%output,err=%e,"NVENC reader unavailable; serial fallback");None}
+                Ok(p)=>{debug!(%output,slots=2,zero_copy=external_registered,"{}", crate::i18n::tr("native desktop overlapping pipeline", "原生桌面并行流水线"));Some(p)}
+                Err(e)=>{warn!(%output,err=%e,"{}", crate::i18n::tr("NVENC reader unavailable; serial fallback", "NVENC 读取器不可用，回退到串行处理"));None}
             }
         }else{None};
         let zero_copy=external_registered && pipeline.is_some();
@@ -259,7 +259,7 @@ impl Worker {
             Source::PipeWire(_)=>(vec![],false,false),
         };
         let mut refresh=RefreshGovernor::new(self.cfg.fps,&rates);
-        debug!(%output,?rates,vrr_supported,vrr_enabled,dynamic_refresh,"desktop refresh capabilities");
+        debug!(%output,?rates,vrr_supported,vrr_enabled,dynamic_refresh,"{}", crate::i18n::tr("desktop refresh capabilities", "桌面刷新率支持情况"));
         let partial_damage = damage_enabled && std::env::var_os("PICO_DESKTOP_PARTIAL_DAMAGE").is_none_or(|v| v != "0");
         while !*self.stop.borrow() && self.stop.has_changed().is_ok() {
             if (adaptive_gpu || dynamic_refresh) && budget_checked.elapsed() >= Duration::from_millis(250) {
@@ -282,7 +282,7 @@ impl Worker {
                 if effective_fps != next {
                     effective_fps = next;
                     if let ActiveCapture::Wayland(w) = &mut cap { w.set_fps(next); }
-                    debug!(%output, fps = next, budget_percent, "NVIDIA desktop shared GPU budget");
+                    debug!(%output, fps = next, budget_percent, "{}", crate::i18n::tr("NVIDIA desktop shared GPU budget", "NVIDIA 桌面共享 GPU 预算"));
                 }
             }
             let mut frame = PwFrame { pixels: std::ptr::null(), len: 0, width: 0,
@@ -340,8 +340,8 @@ impl Worker {
                 vk.color_flags = (if limited { 2 } else { 0 }) | color_flags;
                 if color_changed {
                     input_color = Some(color_flags);
-                    info!(%output, limited, input_limited, input_color = color, detected_color = detected,
-                        "Desktop color pipeline (0=SDR, 1=PQ, 2=HLG)");
+                    debug!(%output, limited, input_limited, input_color = color, detected_color = detected,
+                        "{}", crate::i18n::tr("Desktop color pipeline (0=SDR, 1=PQ, 2=HLG)", "桌面色彩管线（0=SDR，1=PQ，2=HLG）"));
                 }
                 let shape = (frame.width, frame.height, frame.stride, frame.fourcc, frame.modifier, frame.fd >= 0);
                 if format.is_some_and(|f| f != shape) { bail!("{}", crate::i18n::tr("native capture format changed", "原生采集格式已变更")); }
@@ -411,7 +411,7 @@ impl Worker {
                             if rc < 0 { bail!("Ada PTX conversion failed; restart on a fallback capture path"); }
                             if rc == 0 {
                                 ada_ptx = false;
-                                debug!(%output, "Ada PTX unavailable; retaining Vulkan conversion");
+                                debug!(%output, "{}", crate::i18n::tr("Ada PTX unavailable; retaining Vulkan conversion", "Ada PTX 不可用，继续使用 Vulkan 转换"));
                                 false
                             } else {
                                 ada_frames += 1;
@@ -419,7 +419,7 @@ impl Worker {
                                 if rc == 3 { ada_scaled_frames += 1; }
                                 if !ada_logged {
                                     ada_logged = true;
-                                    info!(%output, graph = rc == 2, scaled = rc == 3, transform = self.transform, "Ada SM 8.9 PTX NV12 converter active (GPU self-test passed)");
+                                    info!(%output, graph = rc == 2, scaled = rc == 3, transform = self.transform, "{}", crate::i18n::tr("Ada SM 8.9 PTX NV12 converter active (GPU self-test passed)", "已启用 Ada SM 8.9 PTX NV12 转换器（GPU 自检通过）"));
                                 }
                                 true
                             }
@@ -463,7 +463,7 @@ impl Worker {
                         capture_fps=effective_fps,budget_percent,
                         convert_avg_us=(convert_us/u128::from(converted.max(1))) as u64,
                         encode_avg_us=(encode_us/u128::from(encoded.max(1))) as u64,
-                        "native desktop overlapping pipeline statistics");
+                        "{}", crate::i18n::tr("native desktop overlapping pipeline statistics", "原生桌面并行流水线统计"));
                     report_at=Instant::now();sent=0;rejected=0;converted=0;encoded=0;
                     convert_us=0;encode_us=0;bytes_sent=0;partial_frames=0;ada_frames=0;
                     snapshot_total_us=0;overlap_frames=0;

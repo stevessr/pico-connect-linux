@@ -102,7 +102,7 @@ impl EvdevDevice {
                 dev = %self.name,
                 grab,
                 err = %std::io::Error::last_os_error(),
-                "evdev EVIOCGRAB failed"
+                "{}", crate::i18n::tr("evdev EVIOCGRAB failed", "evdev EVIOCGRAB 失败")
             );
             false
         }
@@ -216,7 +216,7 @@ fn probe_evdev_devices() -> Result<Vec<EvdevDevice>> {
             (false, false) => continue,
         };
 
-        debug!(path = %path.display(), name = %name, "opened evdev device for PCH fallback");
+        debug!(path = %path.display(), name = %name, "{}", crate::i18n::tr("opened evdev device for PCH fallback", "已打开 evdev 设备作为 PCH 后备输入"));
         devices.push(EvdevDevice {
             file,
             name,
@@ -570,7 +570,7 @@ pub async fn run_evdev_pch_loop(
                             )
                         );
                     } else {
-                        warn!("failed to EVIOCGRAB any evdev device");
+                        warn!("{}", crate::i18n::tr("failed to EVIOCGRAB any evdev device", "无法通过 EVIOCGRAB 独占任何 evdev 设备"));
                     }
                 }
             }
