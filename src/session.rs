@@ -30,7 +30,7 @@ use crate::desktop::cursor::CursorStyleObserver;
 use crate::desktop::display::{
     apply_os_display_layout, detect_displays, detect_logical_rects, set_pico_hmd_outputs_enabled,
 };
-use crate::desktop::input::{DesktopInputTuning, TouchConfig, VirtualInputDevice, is_headset_keyboard, is_input_reset};
+use crate::desktop::input::{CursorPolicy, DesktopInputTuning, TouchConfig, VirtualInputDevice, is_headset_keyboard, is_input_reset};
 use crate::desktop::pch_portal::PchEdge;
 use crate::desktop::virtual_display::VirtualDisplayManager;
 use crate::media::bitrate::AdaptiveBitrate;
@@ -136,9 +136,10 @@ pub struct ServerConfig {
     pub vr_resolution_preset: String,
     /// Enable 10-bit HEVC encoding (`VideoBitDepth::K10Bit`, only active when codec is H.265).
     pub bit_depth_10: bool,
-    /// Desktop touch input mode: headset presses become touches (KDE), hover does not move
-    /// the mouse.
+    /// Desktop touch input mode: headset presses become touches.
     pub desktop_touch: bool,
+    /// Host cursor following, independent of remapping. None keeps environment / backend defaults.
+    pub cursor_policy: Option<CursorPolicy>,
     /// Enable SSW / ASW half-frame-rate interpolation on headset (`game.asw` + `half_frame_rate_flag`).
     pub asw_enabled: bool,
     /// Wi-Fi VR streaming: the ET-AADT sharp region follows the eye-tracking gaze (else it stays
@@ -472,6 +473,7 @@ impl Default for ServerConfig {
             vr_resolution_preset: "uhdplus".to_string(),
             bit_depth_10: false,
             desktop_touch: false,
+            cursor_policy: None,
             asw_enabled: false,
             stream_live_gaze: true,
             super_resolution: false,
@@ -1095,6 +1097,9 @@ impl PeerSession {
             output: cfg.touch_output.clone(),
         });
         if let Some(tuning) = &cfg.desktop_input_tuning { input.apply_input_tuning(tuning); }
+        if let Some(policy) = cfg.cursor_policy {
+            input.set_cursor_policy(policy);
+        }
         input.set_back_button_key(cfg.back_button_key);
         input.set_layout(&initial_displays);
         if cfg.desktop_touch {
@@ -2528,6 +2533,10 @@ impl PeerSession {
             TrackingControlCmd::SetTouchInput(enable) => {
                 self.cfg.desktop_touch = enable;
                 self.input.switch_touch_mode(enable, &self.displays);
+            }
+            TrackingControlCmd::SetCursorPolicy(policy) => {
+                self.cfg.cursor_policy = Some(policy);
+                self.input.set_cursor_policy(policy);
             }
             TrackingControlCmd::SetSyncLayoutToOs(enable) => {
                 self.cfg.sync_layout_to_os = enable;
@@ -7002,6 +7011,17 @@ mod refresh_cap_tests {
         });
         session.adapt_vr_bitrate();
         (session, client, rx)
+    }
+
+    #[tokio::test]
+    async fn cursor_policy_updates_the_connected_session_without_restarting_input() {
+        let (mut session, _client, _rx) = loopback_stereo().await;
+        for policy in [CursorPolicy::OnInput, CursorPolicy::Always] {
+            session.apply_tracking_cmd(TrackingControlCmd::SetCursorPolicy(policy)).await.unwrap();
+            assert_eq!(session.cfg.cursor_policy, Some(policy));
+            assert_eq!(session.input.cursor_policy(), policy);
+            assert!(session.cfg.desktop_input_tuning.is_none());
+        }
     }
 
     #[tokio::test]

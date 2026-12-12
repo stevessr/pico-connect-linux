@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use pico_connect_linux::desktop::pch_portal::PchEdge;
-use pico_connect_linux::desktop::input::DesktopInputTuning;
+use pico_connect_linux::desktop::input::{CursorPolicy, DesktopInputTuning};
 use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
 use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
 use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
@@ -71,6 +71,7 @@ pub struct Settings {
     pub pch_enabled: bool,
     pub sync_layout_to_os: bool,
     pub desktop_touch: bool,
+    pub cursor_policy: Option<CursorPolicy>,
     pub primary_display: Option<String>,
     pub max_virtual_displays: usize,
     pub touch_enabled: Option<bool>,
@@ -161,6 +162,7 @@ impl Settings {
             pch_enabled: c.pch_enabled,
             sync_layout_to_os: c.sync_layout_to_os,
             desktop_touch: c.desktop_touch,
+            cursor_policy: c.cursor_policy,
             primary_display: c.primary_display.clone(),
             max_virtual_displays: c.max_virtual_displays,
             touch_enabled: c.touch_enabled,
@@ -243,6 +245,7 @@ impl Settings {
         c.pch_enabled = self.pch_enabled;
         c.sync_layout_to_os = self.sync_layout_to_os;
         c.desktop_touch = self.desktop_touch;
+        c.cursor_policy = self.cursor_policy;
         c.primary_display = self.primary_display.as_ref().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
         c.max_virtual_displays = self.max_virtual_displays.clamp(1, 31);
         c.touch_enabled = self.touch_enabled;
@@ -333,6 +336,7 @@ mod tests {
             p4u_tcp_max_bitrate_kbps: 90_000,
             max_virtual_displays: 10,
             touch_enabled: Some(true),
+            cursor_policy: Some(CursorPolicy::OnInput),
             touch_output: Some("DP-1".into()),
             back_button_key: None,
             desktop_input_tuning: Some(DesktopInputTuning { scroll_speed: 1.7, ..Default::default() }),
@@ -355,6 +359,7 @@ mod tests {
         assert_eq!(s.edge, PchEdge::All);
         assert_eq!(s.p4u_tcp_max_bitrate_kbps, 120_000);
         assert_eq!(s.touch_enabled, None);
+        assert_eq!(s.cursor_policy, None);
         assert_eq!(s.desktop_input_tuning, None);
         assert!(serde_json::from_str::<Settings>(r#"{"edge": "diagonal"}"#).is_err());
     }

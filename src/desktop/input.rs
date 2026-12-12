@@ -542,6 +542,36 @@ fn parse_joystick_invert(val: Option<&str>) -> bool {
     val != Some("0")
 }
 
+/// Whether merely pointing at the desktop moves the host cursor. This does
+/// not change how contacts, relative mouse input or PCH handovers are routed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum CursorPolicy {
+    Always,
+    OnInput,
+}
+
+impl CursorPolicy {
+    /// Use the same desktop default in the GUI and device, even if opening
+    /// the compositor pointer fails and the session falls back to uinput.
+    pub fn platform_override() -> Option<Self> {
+        match std::env::var("PICO_POINTER_HOVER").as_deref() {
+            Ok("1") => Some(Self::Always),
+            Ok("0") => Some(Self::OnInput),
+            _ if super::backend::primary().native_pointer() => Some(Self::OnInput),
+            _ => None,
+        }
+    }
+
+    pub fn for_touch_mode(touch_input: bool) -> Self {
+        if touch_input {
+            Self::OnInput
+        } else {
+            Self::Always
+        }
+    }
+}
+
 /// Optional GUI override of the existing environment-based desktop input tuning.
 /// When absent, the CLI and GUI keep the original environment/default behavior.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1021,9 +1051,10 @@ pub struct VirtualInputDevice {
     layout_displays: Vec<DisplayInfo>,
     layout_gen: u64,
     layout_checked: Option<std::time::Instant>,
-    passive_hover: bool,
+    /// Explicit selection or environment override; otherwise follow the current backend/mode.
+    cursor_policy: Option<CursorPolicy>,
     /// Latest valid position aimed by the headset (display id + normalized x/y).
-    /// Updated from hover events even when `passive_hover` is `false`, so joystick scrolling
+    /// Updated from hover events even in OnInput mode, so joystick scrolling
     /// tracks the headset ray without moving the host cursor during passive hover.
     last_aim: Option<(String, f32, f32)>,
     joystick: JoystickScroller,
@@ -1043,7 +1074,7 @@ pub struct VirtualInputDevice {
     controller_held: [[Option<u16>;7];2],
     /// Touch input mode (KDE): presses become touches, on one virtual touchscreen per output
     /// (KWin maps a touchscreen to a single output), keyed by output name with the output's
-    /// transform. The ray's hover does not move the mouse then (the headset draws its own).
+    /// transform. By default the headset draws its own cursor in this mode.
     /// `None` when off.
     kde_touch: Option<HashMap<String, (Touchscreen, String)>>,
     long_press_min: Duration,
@@ -1114,8 +1145,7 @@ impl VirtualInputDevice {
             layout_displays: Vec::new(),
             layout_gen: 0,
             layout_checked: None,
-            passive_hover: !native_pointer
-                || std::env::var("PICO_POINTER_HOVER").as_deref() == Ok("1"),
+            cursor_policy: CursorPolicy::platform_override(),
             last_aim: None,
             joystick: JoystickScroller::from_env(),
             last_scroll_log: None,
@@ -1528,15 +1558,31 @@ impl VirtualInputDevice {
             .absolute_norm(&mut self.pending, x_norm, y_norm);
     }
 
-    fn record_aim(&mut self, id: &str, x: f32, y: f32) -> bool {
-        if !x.is_finite() || !y.is_finite() {
-            return false;
+    pub fn set_cursor_policy(&mut self, policy: CursorPolicy) {
+        self.cursor_policy = Some(policy);
+    }
+
+    pub fn cursor_policy(&self) -> CursorPolicy {
+        self.cursor_policy.unwrap_or_else(|| CursorPolicy::for_touch_mode(self.kde_touch.is_some()))
+    }
+
+    /// All three headset event formats report passive ray positions. Remember
+    /// them even without moving the mouse: button and stick events have no XY.
+    fn hover(&mut self, id: &str, x: f32, y: f32) {
+        if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+            return;
         }
-        if self.outputs.contains_key(id) || !self.pointer.native() {
+        let dragging = self.press.is_some_and(|(p, ..)| p == Press::LeftDown)
+            || self.controller_held.iter().flatten().any(|v| {
+                matches!(v, Some(BTN_LEFT | BTN_RIGHT | BTN_MIDDLE))
+            });
+        if self.cursor_policy() == CursorPolicy::Always || dragging {
+            if self.aim(id, x, y) {
+                self.sync();
+            }
+        } else if self.outputs.contains_key(id) || !self.pointer.native() {
             self.last_aim = Some((id.to_owned(), x, y));
-            return true;
         }
-        false
     }
 
     /// uinput path: pick up a newer cached layout, and ask for a fresh one every 2 s.
@@ -1589,7 +1635,7 @@ impl VirtualInputDevice {
     /// `ControllerButtonEvent` carries thumbstick axes without cursor coordinates; the APK
     /// streams the live cursor position separately via hover `MotionEvent`s (action 7/9).
     /// Re-aiming on every scroll tick keeps the host cursor tracking the headset ray even
-    /// when `passive_hover` is off (niri default).
+    /// when only following during input (niri default).
     fn reaim_last_position(&mut self) -> bool {
         let Some((id, x, y)) = self.last_aim.clone() else {
             return false;
@@ -1851,27 +1897,11 @@ impl VirtualInputDevice {
             }
             return;
         }
-        if matches!(ev.action_event, 0..=2) {
-            self.route_contact(&ev.display_id, ev.action_event, x, ev.normalized_y);
-            return;
-        }
         match ev.action_event {
-            3 => {
-                self.release_buttons();
-                return;
-            }
-            10 => return,
-            0..=2 => {}
-            7 | 9 => {
-                self.record_aim(&ev.display_id, x, ev.normalized_y);
-                if !self.passive_hover || self.kde_touch.is_some() {
-                    return;
-                }
-            }
-            _ => return, // outside carries no actionable position
-        }
-        if self.aim(&ev.display_id, x, ev.normalized_y) {
-            self.sync();
+            0..=2 => self.route_contact(&ev.display_id, ev.action_event, x, ev.normalized_y),
+            3 => self.release_buttons(),
+            7 | 9 => self.hover(&ev.display_id, x, ev.normalized_y),
+            _ => {} // Hover exit carries no actionable position.
         }
     }
 
@@ -1998,20 +2028,7 @@ impl VirtualInputDevice {
             self.release_buttons();
             return;
         }
-        if matches!(ev.action_masked, 7 | 9) && !self.passive_hover {
-            if let Some(p) = usize::try_from(ev.action_index)
-                .ok()
-                .and_then(|i| ev.pointers.get(i))
-                .or_else(|| ev.pointers.first())
-            {
-                let x = self.unpad_x(&ev.display_id, p.x_norm);
-                self.record_aim(&ev.display_id, x, p.y_norm);
-            }
-            return;
-        }
-        if !matches!(ev.action_masked, 0 | 1 | 2 | 5 | 6 | 11 | 12)
-            && !(self.passive_hover && matches!(ev.action_masked, 7 | 9))
-        {
+        if !matches!(ev.action_masked, 0 | 1 | 2 | 5 | 6 | 7 | 9 | 11 | 12) {
             return;
         }
         if matches!(ev.action_masked, 1 | 12) && ev.pointers.is_empty() {
@@ -2024,6 +2041,10 @@ impl VirtualInputDevice {
             .or_else(|| ev.pointers.first())
         {
             let x = self.unpad_x(&ev.display_id, p.x_norm);
+            if matches!(ev.action_masked, 7 | 9) {
+                self.hover(&ev.display_id, x, p.y_norm);
+                return;
+            }
             let is_mouse = p.tool_type == 3 || (ev.source & 0x2002) == 0x2002;
             if !is_mouse && matches!(p.tool_type, 1 | 2 | 4) {
                 if matches!(ev.action_masked, 0..=2) {
@@ -2070,10 +2091,7 @@ impl VirtualInputDevice {
                 Some(TouchEventType::KTouchEventTypeUp) => 1,
                 Some(TouchEventType::KTouchEventTypeMove) => 2,
                 Some(TouchEventType::KTouchEventTypeHover) => {
-                    self.record_aim(&ev.display_id, x, t.pos_y);
-                    if self.passive_hover && self.kde_touch.is_none() && self.aim(&ev.display_id, x, t.pos_y) {
-                        self.sync();
-                    }
+                    self.hover(&ev.display_id, x, t.pos_y);
                     continue;
                 }
                 _ => continue,
@@ -2737,7 +2755,7 @@ fn input_device_wheel_keycode_101_does_not_click_left_button() {
         layout_displays: Vec::new(),
         layout_gen: 0,
         layout_checked: None,
-        passive_hover: false,
+        cursor_policy: Some(CursorPolicy::OnInput),
         last_aim: None,
         joystick: JoystickScroller::from_env(),
         last_scroll_log: None,
@@ -2806,7 +2824,7 @@ fn emulate_events(events: &[InputDeviceEvent]) -> Vec<Vec<(u16, u16, i32)>> {
         layout_displays: Vec::new(),
         layout_gen: 0,
         layout_checked: None,
-        passive_hover: false,
+        cursor_policy: Some(CursorPolicy::OnInput),
         last_aim: None,
         joystick: JoystickScroller::from_env(),
         last_scroll_log: None,
@@ -3014,7 +3032,7 @@ fn emulate_frames(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, u16, i32
                 height: 1080,
             },
         )])),
-        passive_hover: false,
+        cursor_policy: Some(CursorPolicy::OnInput),
         last_aim: None,
         joystick: JoystickScroller::from_env(),
         last_scroll_log: None,
@@ -3168,7 +3186,7 @@ fn kde_uinput_path_carries_pointer_and_keyboard_together() {
         layout_displays: Vec::new(),
         layout_gen: 0,
         layout_checked: None,
-        passive_hover: true,
+        cursor_policy: Some(CursorPolicy::Always),
         last_aim: None,
         joystick: JoystickScroller::from_env(),
         last_scroll_log: None,
@@ -3337,7 +3355,7 @@ fn kde_virtual_display_and_unmapped_uinput_aim_succeed() {
         layout_gen: 0,
         layout_checked: None,
         bounds,
-        passive_hover: true,
+        cursor_policy: Some(CursorPolicy::Always),
         last_aim: None,
         joystick: JoystickScroller::from_env(),
         last_scroll_log: None,
@@ -3435,7 +3453,7 @@ fn niri_test_device() -> (
         ]),
         rects,
         bounds,
-        passive_hover: false,
+        cursor_policy: Some(CursorPolicy::OnInput),
         last_aim: None,
         joystick: JoystickScroller {
             enabled: true,
@@ -3479,6 +3497,88 @@ fn niri_test_device() -> (
 
 #[cfg(test)]
 #[test]
+fn cursor_policy_controls_all_ray_hover_formats_and_preserves_the_last_valid_aim() {
+    use crate::proto::ps_rpc::pico_connect::{MultiMotionPointer, TouchEvent};
+    let (mut dev, ops) = niri_test_device();
+    dev.set_display_stream_x_scale("1", 1200, 16);
+    let hover = MotionEvent {
+        display_id: "1".into(),
+        action_event: 9,
+        normalized_x: 600.0 / 1216.0,
+        normalized_y: 0.25,
+        ..Default::default()
+    };
+    let multi = MultiMotionEvent {
+        display_id: "2".into(),
+        action_masked: 7,
+        pointer_count: 1,
+        pointers: vec![MultiMotionPointer {
+            x_norm: 0.2,
+            y_norm: 0.3,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let touch = MultipleTouchEvent {
+        display_id: "1".into(),
+        events: vec![TouchEvent {
+            event_type: TouchEventType::KTouchEventTypeHover as i32,
+            pos_x: 600.0 / 1216.0,
+            pos_y: 0.6,
+            ..Default::default()
+        }],
+    };
+    for (policy, moves) in [(CursorPolicy::Always, 3), (CursorPolicy::OnInput, 0)] {
+        dev.set_cursor_policy(policy);
+        dev.handle_motion(&hover);
+        dev.handle_multi_motion(&multi);
+        dev.handle_touch(&touch);
+        dev.handle_motion(&MotionEvent { normalized_x: -1.0, ..hover.clone() });
+        dev.handle_motion(&MotionEvent { normalized_y: f32::NAN, ..hover.clone() });
+        assert_eq!(ops.lock().unwrap().len(), moves);
+        assert_eq!(dev.last_aim, Some(("1".into(), 0.5, 0.6)));
+        ops.lock().unwrap().clear();
+    }
+
+    // A coordinate-free mapped button starts at the most recent aim. While held,
+    // the ray is a drag; on release a passive ray must stop taking the cursor.
+    let mut button = ControllerButtonEvent {
+        active: true,
+        hand_side: SideType::KSideLeft as i32,
+        state: CONTROLLER_BUTTON_MASKS[0],
+        ..Default::default()
+    };
+    dev.handle_controller_button(&button, false);
+    dev.handle_multi_motion(&multi);
+    button.state = 0;
+    dev.handle_controller_button(&button, false);
+    dev.handle_motion(&hover);
+    let op = |name, x, y| {
+        let (x, y, w, h) = point_with_bounds(&dev.rects, dev.bounds, name, x, y).unwrap();
+        PointerOp::Absolute(x, y, w, h)
+    };
+    assert_eq!(ops.lock().unwrap().as_slice(), &[op("DP-1", 0.5, 0.6), op("HDMI-A-1", 0.2, 0.3)]);
+}
+
+#[cfg(test)]
+#[test]
+fn cursor_policy_preserves_backend_defaults_and_explicit_choice_across_touch_changes() {
+    let (mut dev, _) = niri_test_device();
+    assert_eq!(dev.cursor_policy(), CursorPolicy::OnInput);
+    dev.pointer = Box::new(UinputPointer::default());
+    dev.cursor_policy = None;
+    assert_eq!(dev.cursor_policy(), CursorPolicy::Always);
+    dev.kde_touch = Some(HashMap::new());
+    assert_eq!(dev.cursor_policy(), CursorPolicy::OnInput);
+    dev.set_cursor_policy(CursorPolicy::Always);
+    assert_eq!(dev.cursor_policy(), CursorPolicy::Always);
+    dev.set_cursor_policy(CursorPolicy::OnInput);
+    dev.set_touch_mode(false);
+    assert_eq!(dev.cursor_policy(), CursorPolicy::OnInput);
+}
+
+#[cfg(test)]
+#[test]
 fn joystick_scroll_tracks_latest_hover_after_click_and_while_scrolling() {
     let (mut dev, ops) = niri_test_device();
 
@@ -3498,7 +3598,7 @@ fn joystick_scroll_tracks_latest_hover_after_click_and_while_scrolling() {
     }));
     ops.lock().unwrap().clear();
 
-    // 2. Hover on display "2" (0.5, 0.5) with passive_hover = false -> zero pointer moves emitted.
+    // 2. Hover on display "2" (0.5, 0.5) with OnInput -> zero pointer moves emitted.
     for action in [9, 7] {
         dev.handle_motion(&MotionEvent {
             display_id: "2".to_string(),
@@ -3510,7 +3610,7 @@ fn joystick_scroll_tracks_latest_hover_after_click_and_while_scrolling() {
     }
     assert!(
         ops.lock().unwrap().is_empty(),
-        "passive_hover=false must not move the cursor on hover alone"
+        "OnInput must not move the cursor on hover alone"
     );
 
     // 3. Deflect thumbstick and tick -> cursor moves to display "2" (0.5, 0.5) and scrolls.
@@ -3842,7 +3942,7 @@ fn xr_shell_back_button_tracks_press_release_and_ignores_other_buttons() {
         outputs: HashMap::new(),
         rects: HashMap::new(),
         bounds: None,
-        passive_hover: false,
+        cursor_policy: Some(CursorPolicy::OnInput),
         last_aim: None,
         joystick: JoystickScroller::from_env(),
         last_scroll_log: None,

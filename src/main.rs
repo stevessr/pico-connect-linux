@@ -8,7 +8,7 @@ use clap_complete_nushell::Nushell;
 use tracing::info;
 use uuid::Uuid;
 
-use pico_connect_linux::desktop::input::parse_back_button_key;
+use pico_connect_linux::desktop::input::{CursorPolicy, parse_back_button_key};
 use pico_connect_linux::desktop::virtual_display::{
     DEFAULT_MAX_VIRTUAL_DISPLAYS, VirtualDisplayManager,
 };
@@ -245,6 +245,10 @@ struct Args {
     #[arg(long, value_name = "OUTPUT", conflicts_with = "no_touch")]
     touch_output: Option<String>,
 
+    /// Follow the headset ray on hover or only during clicks, drags and scrolling
+    #[arg(long, value_enum)]
+    cursor_policy: Option<CursorPolicy>,
+
     /// Key mapped from the controller Back button in desktop mode (e.g. esc, backspace, back, enter, none, or evdev keycode 1..=248)
     #[arg(long, value_name = "KEY", default_value = "esc", value_parser = parse_back_button_key_arg)]
     back_button_key: BackButtonKeyArg,
@@ -470,6 +474,7 @@ const ZH_CN_ARG_HELP: &[(&str, &str)] = &[
     ("touch", "主动开启 niri 下的原生单指触摸输入，替代鼠标指针（默认关闭）"),
     ("no_touch", "强制使用鼠标指针模式，忽略 PICO_TOUCH_OUTPUT（默认即为鼠标指针模式）"),
     ("touch_output", "指定 niri 下原生触摸输入的目标显示器输出名称（自动启用 --touch，例如 eDP-1、DP-1；默认为主显示器）"),
+    ("cursor_policy", "电脑光标跟随头显射线：always 始终跟随，on-input 仅在点击、拖动或滚动时跟随"),
     ("back_button_key", "桌面模式下手柄返回键映射的按键（如 esc、backspace、back、enter、none 或 evdev 键码 1..=248，默认为 esc）"),
     ("vr_source", "VR 画面源（auto = SteamVR 直连模式 / Vulkan 共享内存，失败时回退至 6DoF 测试场景）"),
     ("no_face_tracking", "禁用 PICO 面部追踪"),
@@ -740,6 +745,7 @@ async fn main() -> anyhow::Result<()> {
         .to_string(),
         bit_depth_10: args.bit_depth_10,
         desktop_touch: args.touch_input,
+        cursor_policy: args.cursor_policy,
         asw_enabled: args.asw,
         stream_live_gaze: !args.no_stream_live_gaze,
         super_resolution: args.super_resolution,
@@ -1012,6 +1018,16 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn cli_cursor_policy_accepts_both_modes_and_preserves_implicit_defaults() {
+        assert_eq!(Args::try_parse_from(["pico-connect-linux"]).unwrap().cursor_policy, None);
+        for (id, policy) in [("always", CursorPolicy::Always), ("on-input", CursorPolicy::OnInput)] {
+            let args = Args::try_parse_from(["pico-connect-linux", "--cursor-policy", id]).unwrap();
+            assert_eq!(args.cursor_policy, Some(policy));
+        }
+        assert!(Args::try_parse_from(["pico-connect-linux", "--cursor-policy", "bogus"]).is_err());
     }
 
     #[test]

@@ -493,6 +493,27 @@ mod tests {
     }
 
     #[test]
+    fn cursor_policy_is_independent_of_bindings_and_survives_settings_reload() {
+        use pico_connect_linux::desktop::input::CursorPolicy;
+
+        let mut rt = scene("p4u");
+        rt.state.cfg.desktop_input_tuning = None;
+        rt.state.cfg.cursor_policy = Some(CursorPolicy::OnInput);
+        settle(&mut rt);
+        rt.click("jump-desktop-input");
+        settle(&mut rt);
+        rt.click("cursor-policy/segment0");
+        assert_eq!(rt.state.cfg.cursor_policy, Some(CursorPolicy::Always));
+        let saved = settings::Settings::capture(&rt.state);
+        rt.click("cursor-policy/segment1");
+        assert_eq!(rt.state.cfg.cursor_policy, Some(CursorPolicy::OnInput));
+        assert!(rt.state.cfg.desktop_input_tuning.is_none());
+        saved.apply(&mut rt.state);
+        assert_eq!(rt.state.cfg.cursor_policy, Some(CursorPolicy::Always));
+        assert!(rt.state.cfg.desktop_input_tuning.is_none());
+    }
+
+    #[test]
     fn compact_index_reaches_last_section_and_changes_with_page() {
         let mut rt = scene("tracking");
         settle(&mut rt);

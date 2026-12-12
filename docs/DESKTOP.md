@@ -6,7 +6,7 @@
 
 | Headset action | On the PC |
 | :--- | :--- |
-| Point at the screen | The mouse cursor follows (on niri only with `PICO_POINTER_HOVER=1`, see below) |
+| Point at the screen | The cursor policy determines whether the PC pointer follows |
 | Quick tap / pinch / trigger | Left click (the pointer stays put while you press, so trigger jitter does not turn it into a drag) |
 | Press and move | Left-button drag, starting where the press went down |
 | Press and hold still, then release | Right click (default hold time 450 ms) |
@@ -14,13 +14,24 @@
 | Controller thumbstick | Mouse wheel: whole notches, faster the further it is pushed |
 | Headset keyboard | Typed on the PC (full key mapping) |
 
+Change **Desktop & Input → Controller & mouse → Cursor policy** at any time. The GUI saves the selection
+and applies it immediately, independently of the input tuning override.
+
+- **Always follow** (`--cursor-policy always`): hovering the ray also moves the PC cursor.
+- **On input** (`--cursor-policy on-input`): hovering remembers the target without moving the PC cursor.
+  Clicks, drags and scrolling follow the ray, so an idle controller does not interfere with a physical mouse.
+
+Without an explicit choice, `PICO_POINTER_HOVER` takes precedence over the platform default: **On input**
+on niri or with KDE touch input, **Always follow** in other mouse modes. This affects only the headset
+ray, not native touch contacts, relative mouse input or keyboard & mouse sharing (PCH) handovers.
+
 When keyboard & mouse sharing (PCH) ends, any keys or buttons still held on the headset are released.
 
 ## Touch input (KDE)
 
 *Touch input* on the GUI's *Desktop* page (`--touch-input`) turns trigger / pinch presses into touches:
 dragging scrolls web pages and lists with momentum, and a long press opens the application's own menu.
-The ray's hover no longer moves the mouse, because the headset draws its own cursor. A / X (right
+By default, hovering does not move the mouse, because the headset draws its own cursor. A / X (right
 button) and the thumbstick (wheel) still use the mouse, moved to where the ray points first.
 
 Each monitor gets its own virtual touchscreen, bound to it in KWin. KWin maps a touchscreen to one
@@ -52,7 +63,7 @@ speakers / microphone.
 | `PICO_JOYSTICK_SCROLL_ACCEL=5.0` | Max thumbstick hold-acceleration multiplier (default `5.0`, `1.0` disables) |
 | `PICO_JOYSTICK_SCROLL_INVERT=…` | Invert the thumbstick's vertical scroll direction |
 | `PICO_JOYSTICK_SWAP_AXES=0` | The headset reports the stick with swapped axes, so this is compensated by default; `0` turns the compensation off |
-| `PICO_POINTER_HOVER=1` | niri: also move the host pointer while the headset ray only hovers |
+| `PICO_POINTER_HOVER=1` / `0` | Always follow / On input, unless explicitly set in the GUI or CLI |
 | `PICO_VAAPI_LOW_POWER=0` | niri screencopy: disable Intel `low_power` VA-API encoding |
 | `PICO_PW_NODE=<id>` | Capture a specific PipeWire node instead of the detected monitor |
 

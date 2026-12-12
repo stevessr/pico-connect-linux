@@ -14,6 +14,7 @@ use tracing::{debug, info, warn};
 use crate::desktop::display::{
     detect_displays, pico_hmd_connector_needs_enable, set_pico_hmd_outputs_enabled,
 };
+use crate::desktop::input::CursorPolicy;
 use crate::desktop::niri_pch::spawn_experimental_niri_pch;
 use crate::desktop::pch_portal::{PchEdge, PchPortalHandle, spawn_wayland_pch_barrier};
 use crate::desktop::virtual_display::VirtualDisplayManager;
@@ -189,6 +190,8 @@ pub enum TrackingControlCmd {
     SetSyncLayoutToOs(bool),
     /// Desktop touch input mode (presses become touches)
     SetTouchInput(bool),
+    /// Change host ray following without reinitializing the input devices.
+    SetCursorPolicy(CursorPolicy),
     /// Audio routing while streaming (applies to the next started audio stream pair)
     SetAudioRouting {
         keep_pc_output: bool,
@@ -431,6 +434,13 @@ impl RuntimeHandle {
 
     pub fn send_tracking_cmd(&self, cmd: TrackingControlCmd) {
         let _ = self.tracking_cmd_tx.send(cmd);
+    }
+
+    pub fn set_cursor_policy(&self, policy: CursorPolicy) {
+        if let Ok(mut cfg) = self.live_cfg.write() {
+            cfg.cursor_policy = Some(policy);
+        }
+        self.send_tracking_cmd(TrackingControlCmd::SetCursorPolicy(policy));
     }
 
     /// Update live server config for future sessions and push VR/DP-VR settings to active session(s).

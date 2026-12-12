@@ -1,6 +1,6 @@
 use rune::{Drag, El, Phase, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Kit, NumberField};
-use pico_connect_linux::desktop::input::DesktopInputTuning;
+use pico_connect_linux::desktop::input::{CursorPolicy, DesktopInputTuning};
 
 use pico_connect_linux::desktop::pch_portal::PchEdge;
 
@@ -152,6 +152,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
     let mut options: Vec<(&'static str, String)> = keys.iter().map(|v| (v.0, v.2.to_owned())).collect();
     if key_id == "custom" { options.push(("custom", format!("evdev {}", c.back_button_key.unwrap_or_default()))); }
     let mut input = vec![
+        cursor_policy_row(s, k),
         item(k, s.t("系统返回键映射", "System Back key"), select(s, k, layer, "p4u-back-key", options, key_id, |s, id| {
             if id != "custom" { if let Ok(key) = pico_connect_linux::desktop::input::parse_back_button_key(id) { s.cfg.back_button_key = key; } }
         })),
@@ -191,7 +192,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
     } else {
         tuning.push(note);
     }
-    let input = group(k, s.t("手柄与鼠标", "Controller & mouse"), Some(restart()), input);
+    let input = group(k, s.t("手柄与鼠标", "Controller & mouse"), Some(tag(k, s.t("改键需重启服务", "Restart to apply bindings"))), input);
     let displays = display_manager(s, k, layer);
 
     // ---- Touch pad ---------------------------------------------------------------------
@@ -318,6 +319,35 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
         Some(Button::new(s.t("应用并重启服务", "Apply and restart")).variant(ButtonVariant::Submit).on_press(|s: &mut Gui| s.restart_service()).build(k)),
         sections,
     )
+}
+
+fn cursor_policy_row(s: &Gui, k: &Kit) -> El {
+    let policy = s.cfg.cursor_policy
+        .or_else(CursorPolicy::platform_override)
+        .unwrap_or_else(|| CursorPolicy::for_touch_mode(s.cfg.desktop_touch));
+    let title = s.t("光标策略", "Cursor policy");
+    let selector = seg(
+        k,
+        &[s.t("始终跟随", "Always follow"), s.t("仅操控时", "On input")],
+        Some(usize::from(policy == CursorPolicy::OnInput)),
+        |s, index| {
+            let policy = if index == 0 { CursorPolicy::Always } else { CursorPolicy::OnInput };
+            s.cfg.cursor_policy = Some(policy);
+            if let Some(handle) = &s.core.handle {
+                handle.set_cursor_policy(policy);
+            }
+        },
+    ).key("cursor-policy").label(title);
+    let hint = match policy {
+        CursorPolicy::Always => s.t("射线悬停时，电脑光标也会跟随。", "The PC cursor follows the ray even while hovering."),
+        CursorPolicy::OnInput => s.t("仅在点击、拖动或滚动时移动电脑光标。", "Move the PC cursor only on click, drag or scroll."),
+    };
+    let label = row().center_y().gap(8.0)
+        .child(text(title).font(k.ty.ui).color(k.c.text_base))
+        .child(tag(k, s.t("实时生效", "Live")));
+    row_pad(row().w_full().center_y().gap(12.0)
+        .child(col().grow(1.0).min_w(0.0).gap(4.0).child(label).child(muted(k, hint).w_full().wrap()))
+        .child(selector))
 }
 
 /// Unified physical and virtual display management.
