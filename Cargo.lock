@@ -2670,6 +2670,7 @@ dependencies = [
  "clap_complete",
  "clap_complete_nushell",
  "futures-util",
+ "if-addrs",
  "libc",
  "mdns-sd",
  "nusb",

@@ -263,11 +263,7 @@ impl Settings {
         c.enable_eye_tracking = self.eye_tracking;
         c.enable_hand_tracking = self.hand_tracking;
         c.enable_body_tracking = self.body_tracking;
-        c.network_priority = if !self.usb && self.network_priority == NetworkPriority::WiredFirst {
-            NetworkPriority::WirelessOnly
-        } else {
-            self.network_priority
-        };
+        c.network_priority = self.network_priority;
         c.body_tracking_alg_mode = self.body_tracking_alg_mode;
         c.body_tracker_mask = self.body_tracker_mask;
         c.tracking_origin = self.tracking_origin;

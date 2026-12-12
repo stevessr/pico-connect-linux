@@ -913,6 +913,7 @@ enum ReconnectMode {
     },
     Client {
         addr: SocketAddr,
+        interface: Option<String>,
         token: u64,
     },
 }
@@ -1050,11 +1051,19 @@ pub fn spawn_tcp_transport(
 pub async fn connect_tcp(
     addr: SocketAddr,
 ) -> Result<(PeerSender, mpsc::Receiver<TransportPacket>)> {
+    connect_tcp_on(addr, None, true).await
+}
+
+pub(crate) async fn connect_tcp_on(
+    addr: SocketAddr,
+    interface: Option<String>,
+    allow_fallback: bool,
+) -> Result<(PeerSender, mpsc::Receiver<TransportPacket>)> {
     // The 17-byte PRC1 reconnect hello is a v20.6.7 (Space Pro) extension. Headsets on the
     // older 10.6.6 protocol (PICO 4 Ultra) drop the connection as soon as they see it, so it is
     // opt-in via PICO_TCP_PRC1=1 rather than always sent.
     let prc1 = std::env::var("PICO_TCP_PRC1").as_deref() == Ok("1");
-    connect_tcp_with_prc1(addr, prc1).await
+    connect_tcp_inner(addr, prc1, interface, allow_fallback).await
 }
 
 /// Dial an HMD with an explicit choice of the PRC1 reconnect hello.
@@ -1062,7 +1071,42 @@ pub async fn connect_tcp_with_prc1(
     addr: SocketAddr,
     prc1: bool,
 ) -> Result<(PeerSender, mpsc::Receiver<TransportPacket>)> {
-    let mut stream = TcpStream::connect(addr)
+    connect_tcp_inner(addr, prc1, None, true).await
+}
+
+async fn dial_tcp(
+    addr: SocketAddr,
+    interface: Option<&str>,
+    allow_fallback: bool,
+) -> std::io::Result<TcpStream> {
+    #[cfg(target_os = "linux")]
+    if let Some(name) = interface {
+        let attempt = async {
+            let socket = if addr.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()?
+            } else {
+                tokio::net::TcpSocket::new_v6()?
+            };
+            socket.bind_device(Some(name.as_bytes()))?;
+            socket.connect(addr).await
+        };
+        match tokio::time::timeout(Duration::from_millis(750), attempt).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(err)) if !allow_fallback => return Err(err),
+            Err(_) if !allow_fallback => return Err(std::io::ErrorKind::TimedOut.into()),
+            _ => debug!(%addr, %name, "LAN dial failed; trying default route"),
+        }
+    }
+    TcpStream::connect(addr).await
+}
+
+async fn connect_tcp_inner(
+    addr: SocketAddr,
+    prc1: bool,
+    interface: Option<String>,
+    allow_fallback: bool,
+) -> Result<(PeerSender, mpsc::Receiver<TransportPacket>)> {
+    let mut stream = dial_tcp(addr, interface.as_deref(), allow_fallback)
         .await
         .with_context(|| format!("connecting to PICO HMD at {addr}"))?;
     configure_tcp_stream(&stream);
@@ -1081,7 +1125,7 @@ pub async fn connect_tcp_with_prc1(
     Ok(spawn_tcp_transport_internal(
         stream,
         addr,
-        ReconnectMode::Client { addr, token },
+        ReconnectMode::Client { addr, token, interface },
     ))
 }
 
@@ -1538,7 +1582,7 @@ fn spawn_tcp_transport_internal(
                         break;
                     }
                 }
-                ReconnectMode::Client { addr, token } => {
+                ReconnectMode::Client { addr, token, interface } => {
                     warn!(
                         peer = %addr,
                         token = format_args!("{:#018x}", *token),
@@ -1556,7 +1600,7 @@ fn spawn_tcp_transport_internal(
                         }
                         let dial = tokio::select! {
                             _ = cur_in_tx.closed() => break,
-                            res = tokio::time::timeout(attempt_timeout, TcpStream::connect(*addr)) => res,
+                            res = tokio::time::timeout(attempt_timeout, dial_tcp(*addr, interface.as_deref(), true)) => res,
                         };
                         match dial {
                             Ok(Ok(mut s)) => {
@@ -1633,6 +1677,17 @@ mod tests {
     use crate::transport::framing::encode_packet;
     use bytes::BytesMut;
     use tokio::net::TcpListener;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn lan_dial_only_falls_back_when_allowed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let missing = Some("pico-missing0");
+        assert!(dial_tcp(addr, missing, false).await.is_err());
+        let stream = dial_tcp(addr, missing, true).await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), addr);
+    }
 
     #[test]
     fn feedback_is_read_only_and_stereo_uses_the_slower_eye() {

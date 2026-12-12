@@ -663,7 +663,7 @@ fn shared_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
                 seg(
                     k,
                     &[
-                        s.t("有线优先", "Wired first"),
+                        s.t("有线优先 (LAN)", "Wired first (LAN)"),
                         s.t("无线优先", "Wireless first"),
                         s.t("仅限有线", "Wired only"),
                         s.t("仅限无线", "Wireless only"),
@@ -691,7 +691,7 @@ fn shared_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
                 s.t("USB 连接", "USB connection"),
                 switch(k, s.enable_usb, |s| {
                     s.enable_usb = !s.enable_usb;
-                    if !s.enable_usb {
+                    if !s.enable_usb && s.cfg.network_priority != NetworkPriority::WiredFirst {
                         s.cfg.network_priority = NetworkPriority::WirelessOnly;
                     } else if s.cfg.network_priority == NetworkPriority::WirelessOnly {
                         s.cfg.network_priority = NetworkPriority::WiredFirst;

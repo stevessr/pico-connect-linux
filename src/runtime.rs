@@ -26,7 +26,7 @@ use crate::proto::ps_rpc::pico_connect::{DisplayInfo, InputDeviceEvent};
 use crate::session::{PeerSession, ServerConfig};
 use crate::transport::TransportPacket;
 use crate::transport::tcp::{
-    PeerSender, TcpReconnectRegistry, accept_tcp_with_reconnect, connect_tcp,
+    PeerSender, TcpReconnectRegistry, accept_tcp_with_reconnect, connect_tcp_on,
 };
 use crate::transport::usb::spawn_usb_watcher;
 use crate::vr::face_tracking::FaceTrackingMode;
@@ -36,12 +36,11 @@ use crate::vr::steamvr_install::{ensure_steamvr_driver_ready, write_driver_full_
 
 const MAX_LOG_LINES: usize = 250;
 
-/// Connection transport priority between wired USB and wireless TCP/Wi-Fi.
+/// Connection priority between Ethernet LAN, USB and Wi-Fi.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NetworkPriority {
-    /// Prefer wired (USB) connection; fall back to wireless (TCP/Wi-Fi) if no USB session is active,
-    /// and preempt an active wireless session if USB connects.
+    /// Prefer Ethernet LAN, then USB, then Wi-Fi.
     #[default]
     WiredFirst,
     /// Prefer wireless (TCP/Wi-Fi) connection; fall back to USB if no wireless session is active,
@@ -56,6 +55,7 @@ pub enum NetworkPriority {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TransportKind {
     Usb,
+    Lan,
     Tcp,
 }
 
@@ -71,6 +71,20 @@ pub(crate) fn decide_connection_action(
     active: Option<TransportKind>,
     incoming: TransportKind,
 ) -> ConnectionAction {
+    use TransportKind::{Lan, Tcp, Usb};
+
+    // Only WiredFirst distinguishes Ethernet from other TCP sessions.
+    if priority == NetworkPriority::WiredFirst {
+        match (active, incoming) {
+            (Some(Lan), Lan) => return ConnectionAction::Accept,
+            (Some(Lan), _) => return ConnectionAction::Reject,
+            (Some(Usb | Tcp), Lan) => return ConnectionAction::Replace,
+            _ => {}
+        }
+    }
+    let as_tcp = |kind| if kind == Lan { Tcp } else { kind };
+    let active = active.map(as_tcp);
+    let incoming = as_tcp(incoming);
     match (priority, incoming) {
         (NetworkPriority::WiredOnly, TransportKind::Tcp) => return ConnectionAction::Reject,
         (NetworkPriority::WirelessOnly, TransportKind::Usb) => return ConnectionAction::Reject,
@@ -90,13 +104,13 @@ pub(crate) fn decide_connection_action(
     }
 }
 
-pub(crate) fn should_auto_dial_discovered(
+pub(crate) fn allow_default_route_dial(
     priority: NetworkPriority,
     active: Option<TransportKind>,
 ) -> bool {
     match priority {
         NetworkPriority::WiredOnly => false,
-        NetworkPriority::WiredFirst => active != Some(TransportKind::Usb),
+        NetworkPriority::WiredFirst => !matches!(active, Some(TransportKind::Usb | TransportKind::Lan)),
         NetworkPriority::WirelessFirst | NetworkPriority::WirelessOnly => true,
     }
 }
@@ -928,15 +942,6 @@ pub async fn start_server_runtime(
             sessions.first().map(|s| s.kind)
         };
 
-        let effective_priority = |cfg_lock: &Arc<RwLock<ServerConfig>>| -> NetworkPriority {
-            let p = cfg_lock.read().unwrap().network_priority;
-            if !enable_usb {
-                NetworkPriority::WirelessOnly
-            } else {
-                p
-            }
-        };
-
         loop {
             tokio::select! {
                 biased;
@@ -955,7 +960,7 @@ pub async fn start_server_runtime(
                     }
                 }
                 Some((usb_sender, usb_pkt_rx)) = usb_rx.recv() => {
-                    let priority = effective_priority(&live_cfg);
+                    let priority = live_cfg.read().unwrap().network_priority;
                     let active_kind = refresh_active(&mut sessions);
                     match decide_connection_action(priority, active_kind, TransportKind::Usb) {
                         ConnectionAction::Reject => {
@@ -1019,7 +1024,7 @@ pub async fn start_server_runtime(
                     });
                 }
                 Some((tcp_sender, tcp_rx, initiate_handshake, dialed_addr)) = tcp_ready_rx.recv() => {
-                    let priority = effective_priority(&live_cfg);
+                    let priority = live_cfg.read().unwrap().network_priority;
                     let active_kind = refresh_active(&mut sessions);
                     let endpoint = dialed_addr.or_else(|| tcp_sender.peer_addr().parse().ok());
                     if sessions.len() >= MAX_WIFI_PEERS
@@ -1030,13 +1035,18 @@ pub async fn start_server_runtime(
                         }
                         continue;
                     }
-                    match decide_connection_action(priority, active_kind, TransportKind::Tcp) {
+                    let incoming = if crate::transport::lan::is_wired(tcp_sender.local_addr()) {
+                        TransportKind::Lan
+                    } else {
+                        TransportKind::Tcp
+                    };
+                    match decide_connection_action(priority, active_kind, incoming) {
                         ConnectionAction::Reject => {
                             info!(
                                 peer = %tcp_sender.peer_addr(),
                                 ?priority,
                                 "{}",
-                                crate::i18n::tr("ignoring wireless TCP connection due to network priority policy", "根据网络优先策略忽略无线 TCP 连接")
+                                crate::i18n::tr("ignoring TCP connection due to network priority policy", "根据网络优先策略忽略 TCP 连接")
                             );
                             if let Some(addr) = dialed_addr
                                 && let Ok(mut set) = dialed_peers.lock()
@@ -1050,7 +1060,7 @@ pub async fn start_server_runtime(
                                 info!(
                                     peer = %tcp_sender.peer_addr(),
                                     "{}",
-                                    crate::i18n::tr("switching active session to wireless TCP connection", "正在将当前会话切换至无线 TCP 连接")
+                                    crate::i18n::tr("switching active session to TCP connection", "正在将当前会话切换至 TCP 连接")
                                 );
                             }
                             preempt_sessions(&mut sessions).await;
@@ -1085,7 +1095,7 @@ pub async fn start_server_runtime(
                         }
                     });
                     sessions.push(ActiveSession {
-                        kind: TransportKind::Tcp,
+                        kind: incoming,
                         endpoint,
                         stop_tx: sess_stop_tx,
                         join,
@@ -1094,7 +1104,7 @@ pub async fn start_server_runtime(
                 accept = listener.accept() => {
                     match accept {
                         Ok((stream, peer_addr)) => {
-                            let priority = effective_priority(&live_cfg);
+                            let priority = live_cfg.read().unwrap().network_priority;
                             if priority == NetworkPriority::WiredOnly {
                                 debug!(peer = %peer_addr, "{}", crate::i18n::tr("ignoring incoming TCP connection in wired-only mode", "仅有线模式下忽略传入的 TCP 连接"));
                                 continue;
@@ -1123,10 +1133,11 @@ pub async fn start_server_runtime(
                     if let Ok(mut st) = status.write() {
                         st.add_discovered_peer(peer.clone());
                     }
-                    let priority = effective_priority(&live_cfg);
+                    let priority = live_cfg.read().unwrap().network_priority;
                     let active_kind = refresh_active(&mut sessions);
+                    let allow_fallback = allow_default_route_dial(priority, active_kind);
                     let should_dial = auto_dial_discovered
-                        && should_auto_dial_discovered(priority, active_kind)
+                        && priority != NetworkPriority::WiredOnly
                         && sessions.len() < MAX_WIFI_PEERS
                         && !sessions.iter().any(|s| s.endpoint == Some(peer.addr))
                         && dialed_peers
@@ -1148,7 +1159,18 @@ pub async fn start_server_runtime(
                         let ready_tx = tcp_ready_tx.clone();
                         let dialed = Arc::clone(&dialed_peers);
                         tokio::spawn(async move {
-                            match connect_tcp(peer.addr).await {
+                            let interface = if priority == NetworkPriority::WiredFirst {
+                                crate::transport::lan::interface_for(peer.addr)
+                            } else {
+                                None
+                            };
+                            if !allow_fallback && interface.is_none() {
+                                if let Ok(mut set) = dialed.lock() {
+                                    set.remove(&peer.addr);
+                                }
+                                return;
+                            }
+                            match connect_tcp_on(peer.addr, interface, allow_fallback).await {
                                 Ok((sender, rx)) => {
                                     if ready_tx.send((sender, rx, true, Some(peer.addr))).await.is_err()
                                         && let Ok(mut set) = dialed.lock()
@@ -1212,30 +1234,40 @@ mod tests {
 
         for priority in [WiredFirst, WirelessFirst, WirelessOnly] {
             assert_eq!(decide_connection_action(priority, Some(Tcp), Tcp), Accept);
-            assert!(should_auto_dial_discovered(priority, Some(Tcp)));
+            assert!(allow_default_route_dial(priority, Some(Tcp)));
         }
-        // WiredFirst: USB preempts TCP; TCP rejected while USB active; TCP allowed when idle.
+        // WiredFirst: Ethernet preempts USB and Wi-Fi; equal LAN peers can coexist.
+        assert_eq!(decide_connection_action(WiredFirst, None, Lan), Accept);
+        for lower in [Usb, Tcp] {
+            assert_eq!(decide_connection_action(WiredFirst, Some(lower), Lan), Replace);
+            assert_eq!(decide_connection_action(WiredFirst, Some(Lan), lower), Reject);
+        }
+        assert_eq!(decide_connection_action(WiredFirst, Some(Lan), Lan), Accept);
+        assert_eq!(decide_connection_action(WiredOnly, None, Lan), Reject);
+        assert_eq!(decide_connection_action(WirelessOnly, None, Lan), Accept);
+        assert_eq!(decide_connection_action(WirelessFirst, Some(Lan), Usb), Reject);
         assert_eq!(decide_connection_action(WiredFirst, None, Usb), Accept);
         assert_eq!(decide_connection_action(WiredFirst, None, Tcp), Accept);
         assert_eq!(decide_connection_action(WiredFirst, Some(Tcp), Usb), Replace);
         assert_eq!(decide_connection_action(WiredFirst, Some(Usb), Tcp), Reject);
-        assert!(!should_auto_dial_discovered(WiredFirst, Some(Usb)));
-        assert!(should_auto_dial_discovered(WiredFirst, Some(Tcp)));
-        assert!(should_auto_dial_discovered(WiredFirst, None));
+        assert!(!allow_default_route_dial(WiredFirst, Some(Usb)));
+        assert!(!allow_default_route_dial(WiredFirst, Some(Lan)));
+        assert!(allow_default_route_dial(WiredFirst, Some(Tcp)));
+        assert!(allow_default_route_dial(WiredFirst, None));
 
         // WirelessFirst: TCP preempts USB; USB rejected while TCP active.
         assert_eq!(decide_connection_action(WirelessFirst, Some(Usb), Tcp), Replace);
         assert_eq!(decide_connection_action(WirelessFirst, Some(Tcp), Usb), Reject);
-        assert!(should_auto_dial_discovered(WirelessFirst, Some(Usb)));
-        assert!(should_auto_dial_discovered(WirelessFirst, Some(Tcp)));
+        assert!(allow_default_route_dial(WirelessFirst, Some(Usb)));
+        assert!(allow_default_route_dial(WirelessFirst, Some(Tcp)));
 
         // WiredOnly / WirelessOnly
         assert_eq!(decide_connection_action(WiredOnly, None, Tcp), Reject);
         assert_eq!(decide_connection_action(WiredOnly, None, Usb), Accept);
-        assert!(!should_auto_dial_discovered(WiredOnly, None));
+        assert!(!allow_default_route_dial(WiredOnly, None));
         assert_eq!(decide_connection_action(WirelessOnly, None, Usb), Reject);
         assert_eq!(decide_connection_action(WirelessOnly, None, Tcp), Accept);
-        assert!(should_auto_dial_discovered(WirelessOnly, None));
+        assert!(allow_default_route_dial(WirelessOnly, None));
     }
 }
 

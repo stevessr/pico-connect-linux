@@ -241,7 +241,7 @@ pub struct ServerConfig {
     pub back_button_key: Option<u16>,
     /// Optional explicit input settings; None preserves environment defaults.
     pub desktop_input_tuning: Option<DesktopInputTuning>,
-    /// Connection priority between wired USB and wireless TCP/Wi-Fi (default: wired-first).
+    /// Connection priority between Ethernet LAN, USB and Wi-Fi (default: wired-first).
     pub network_priority: crate::runtime::NetworkPriority,
 }
 
@@ -1514,7 +1514,7 @@ impl PeerSession {
             timestamp_ms: now_ms(),
             auto_bitrate: self.cfg.auto_bitrate,
             enable_interpolated_frame: self.cfg.asw_enabled,
-            use_wire_network_flag: self.sender.is_usb() || host_local_addr_is_wired(self.sender.local_addr()),
+            use_wire_network_flag: self.sender.is_usb() || crate::transport::lan::is_wired(self.sender.local_addr()),
             power_cable_plug_flag: host_ac_power_connected(),
             video_stream_stats: reports,
             gpu_total_usage: gpu.as_ref().and_then(|g| g.gpu_percent).unwrap_or(0) as i32,
@@ -7828,65 +7828,6 @@ fn host_ac_power_connected() -> bool {
 #[cfg(not(target_os = "linux"))]
 fn host_ac_power_connected() -> bool {
     true
-}
-
-#[cfg(target_os = "linux")]
-fn host_local_addr_is_wired(local_addr: Option<std::net::SocketAddr>) -> bool {
-    let Some(target_ip) = local_addr.map(|a| match a.ip() {
-        std::net::IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map(std::net::IpAddr::V4)
-            .unwrap_or(std::net::IpAddr::V6(v6)),
-        other => other,
-    }) else {
-        return false;
-    };
-    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
-    if unsafe { libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
-        return false;
-    }
-    let mut matched_iface: Option<String> = None;
-    let mut cur = ifap;
-    while !cur.is_null() {
-        let ifa = unsafe { &*cur };
-        if !ifa.ifa_addr.is_null() && !ifa.ifa_name.is_null() {
-            let family = unsafe { (*ifa.ifa_addr).sa_family } as libc::c_int;
-            let addr_ip = match family {
-                libc::AF_INET => {
-                    let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
-                    Some(std::net::IpAddr::V4(std::net::Ipv4Addr::from(u32::from_be(
-                        sin.sin_addr.s_addr,
-                    ))))
-                }
-                libc::AF_INET6 => {
-                    let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
-                    Some(std::net::IpAddr::V6(std::net::Ipv6Addr::from(
-                        sin6.sin6_addr.s6_addr,
-                    )))
-                }
-                _ => None,
-            };
-            if addr_ip == Some(target_ip) {
-                if let Ok(name) = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_str() {
-                    matched_iface = Some(name.to_owned());
-                    break;
-                }
-            }
-        }
-        cur = ifa.ifa_next;
-    }
-    unsafe { libc::freeifaddrs(ifap) };
-
-    let Some(iface) = matched_iface else {
-        return false;
-    };
-    let sys = std::path::Path::new("/sys/class/net").join(&iface);
-    !sys.join("wireless").exists() && !sys.join("phy80211").exists()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn host_local_addr_is_wired(_local_addr: Option<std::net::SocketAddr>) -> bool {
-    false
 }
 
 #[cfg(test)]

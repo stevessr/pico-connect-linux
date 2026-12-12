@@ -283,6 +283,12 @@ fn telemetry(s: &Gui, k: &Kit) -> El {
         ]);
     }
     if let Some((t, v)) = &st.host_stream_telemetry && fresh(t) {
+        let power = if v.power_cable_plug_flag {
+            s.t("电源(交流电)", "Power supply (AC)")
+        } else {
+            s.t("电池(直流电)", "Battery (DC)")
+        };
+        rows.push(line(s.t("PC 供电方式", "PC power source"), power.to_owned()));
         rows.push(row_pad(muted(k, s.t("主机编码队列 · 实测，不等于头显解码 FPS", "Host video queue · measured, not headset decode FPS"))));
         for stream in &v.video_stream_stats {
             let name = String::from_utf8_lossy(&stream.description);
