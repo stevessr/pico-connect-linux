@@ -2333,7 +2333,8 @@ pub fn spawn_vr_stereo_streamer(
     }
 
     // Primary zero-copy receiver: reads directly-encoded NVENC eye frames from `vr-encoded.sock`
-    if frame_source != VrFrameSource::TestScene {
+    let try_direct = frame_source != VrFrameSource::TestScene && per_eye_cfg.direct_nvenc();
+    if try_direct {
         let lch = Arc::clone(&left_channel);
         let rch = Arc::clone(&right_channel);
         let hub_c = Arc::clone(&hub);
@@ -2591,10 +2592,9 @@ pub fn spawn_vr_stereo_streamer(
         });
     }
 
-    // Delayed fallback launcher: only spawns SHM + FFmpeg/VAAPI if direct NVENC hasn't activated
-    // within 2.5s (or immediately if `VrFrameSource::TestScene` is requested).
+    // Only wait for the driver when direct NVENC is actually requested.
     tokio::spawn(async move {
-        if frame_source != VrFrameSource::TestScene {
+        if try_direct {
             let mut stop_wait = stop_rx.clone();
             tokio::select! {
                 _ = stop_wait.changed() => {

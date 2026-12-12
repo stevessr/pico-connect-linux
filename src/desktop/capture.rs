@@ -619,7 +619,7 @@ pub fn spawn_desktop_video_streamer(
         let mut frame_index: u32 = 1;
         #[cfg(native_desktop)]
         if matches!(capture_source, CaptureSource::Auto | CaptureSource::Screencopy)
-            && prefer_native_screencopy(cfg.backend) && !cfg.bit_depth_10
+            && cfg.device.is_none() && prefer_native_screencopy(cfg.backend) && !cfg.bit_depth_10
             && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
             && let Some(output) = screencopy_output.as_ref() {
             let name = output.clone();
@@ -744,6 +744,7 @@ pub fn spawn_desktop_video_streamer(
 
         let mut transform = None;
         if effective_capture == CaptureSource::Screencopy
+            && cfg.device.is_none()
             && cfg.backend != EncoderBackend::Software
             && !cfg.bit_depth_10
             && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
@@ -919,7 +920,7 @@ pub fn spawn_desktop_video_streamer(
             let mut command = if direct {
                 screencopy_command()
             } else {
-                Command::new(program)
+                cfg.ffmpeg_command()
             };
             die_with_parent(&mut command);
             let mut child = match command
@@ -1778,7 +1779,7 @@ async fn run_gstreamer_pipewire_capture(
     let mut frame_index: u32 = 1;
     let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
     let mut skip_portal_fd = false;
-    let mut direct_gst_nvenc = if backend == EncoderBackend::Nvenc {
+    let mut direct_gst_nvenc = if cfg.device.is_none() && backend == EncoderBackend::Nvenc {
         nvenc_encoder(cfg.codec)
     } else {
         None
@@ -1790,7 +1791,7 @@ async fn run_gstreamer_pipewire_capture(
     let (out_w, out_h) = (cfg.width.max(2) & !1, cfg.height.max(2) & !1);
     let mut hdr_test_frame: Option<std::path::PathBuf> = None;
     #[cfg(native_desktop)]
-    let try_native = native_desktop_requested()
+    let try_native = cfg.device.is_none() && native_desktop_requested()
         && backend == EncoderBackend::Nvenc && !cfg.bit_depth_10 && (package_type.legacy_dynamic || !hdr_test_mode())
         && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
         && physical_output.as_ref().is_some_and(|name| {
@@ -2287,7 +2288,7 @@ async fn run_gstreamer_pipewire_capture(
             crate::i18n::tr("starting PipeWire -> FFmpeg desktop video stream", "正在启动 PipeWire -> FFmpeg 桌面视频流")
         );
 
-        let mut ff_cmd = Command::new("ffmpeg");
+        let mut ff_cmd = ff_cfg.ffmpeg_command();
         ff_cmd
             .args(&ff_args)
             .stdin(gst_stdout_std)

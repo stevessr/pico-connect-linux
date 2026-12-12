@@ -126,6 +126,8 @@ pub struct ServerConfig {
     pub device_os_type: String,
     pub codec: VideoCodecType,
     pub encoder_backend: EncoderBackend,
+    /// PCI address or render path in preferences; normalized to a device override at startup.
+    pub encoder_gpu: Option<String>,
     pub capture_source: CaptureSource,
     pub desktop_fps: u32,
     pub desktop_dynamic_resolution: bool,
@@ -466,6 +468,7 @@ impl Default for ServerConfig {
             device_os_type: "Windows".to_string(),
             codec: VideoCodecType::KH265,
             encoder_backend: EncoderBackend::Auto,
+            encoder_gpu: None,
             capture_source: CaptureSource::Auto,
             desktop_fps: crate::refresh_rate::DEFAULT_DESKTOP_FPS,
             desktop_dynamic_resolution: false,
@@ -5653,7 +5656,7 @@ impl PeerSession {
         // Native local desktop can negotiate up to 80 Mbps; legacy Wi-Fi stays at 60 and USB at 20
         // (DP+USB-A adapter cables often link at USB 2.0; 60 Mbps saturates the gadget FIFO
         // and stalls control packets like OperateGameEnvCheckEvent during VR transitions).
-        let native_wifi = !self.sender.is_usb()
+        let native_wifi = !self.sender.is_usb() && self.cfg.encoder_gpu.is_none()
             && crate::desktop::capture::native_desktop_quality_enabled(self.cfg.capture_source, self.cfg.encoder_backend);
         let max_desktop_kbps = if self.sender.is_usb() { 20_000 } else if native_wifi { 80_000 } else { 60_000 };
         let requested = if p.bitrate_kbps > 0 { p.bitrate_kbps as u32 } else { self.cfg.desktop_bitrate_kbps };
@@ -5679,7 +5682,7 @@ impl PeerSession {
     }
 
     fn separate_desktop_geometry(&self) -> bool {
-        self.desktop_video_codec() == VideoCodecType::KH265
+        self.cfg.encoder_gpu.is_none() && self.desktop_video_codec() == VideoCodecType::KH265
             && crate::desktop::capture::native_desktop_separate_geometry(
                 self.cfg.capture_source, self.cfg.encoder_backend)
     }
@@ -5722,6 +5725,7 @@ impl PeerSession {
             bitrate_kbps,
             codec: self.desktop_video_codec(),
             backend: self.cfg.encoder_backend,
+            device: self.cfg.encoder_gpu.clone(),
             gop: fps,
             bit_depth_10: false,
         }
@@ -6320,7 +6324,7 @@ impl PeerSession {
             VideoCodecType::KAv1 => 3u32,
             _ => 2u32,
         };
-        let use_direct_nvenc = matches!(
+        let use_direct_nvenc = self.cfg.encoder_gpu.is_none() && matches!(
             self.cfg.encoder_backend,
             EncoderBackend::Auto | EncoderBackend::Nvenc
         );
@@ -6486,6 +6490,7 @@ impl PeerSession {
             bitrate_kbps: per_eye_bitrate,
             codec: vr_codec,
             backend: self.cfg.encoder_backend,
+            device: self.cfg.encoder_gpu.clone(),
             gop: encode_fps,
             bit_depth_10: is_10bit,
         };

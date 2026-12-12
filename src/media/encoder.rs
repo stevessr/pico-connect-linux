@@ -2,6 +2,7 @@
 //!
 //! Supports:
 //! - NVIDIA NVENC (`h264_nvenc`, `hevc_nvenc`, `av1_nvenc`) — ultra-low latency (`ll`/`ull`)
+//! - Intel Quick Sync Video (QSV) via FFmpeg and a DRM render node
 //! - VA-API (`h264_vaapi`, `hevc_vaapi`, `av1_vaapi`) with proper `-vaapi_device` + `hwupload`
 //! - Software fallback (`libx264`, `libx265`, `libsvtav1`) with automatic fallback if HW fails
 //! - Exact Annex-B Access Unit splitter (H.264 + multi-slice H.265 `first_slice_segment_in_pic_flag`)
@@ -26,6 +27,7 @@ pub enum EncoderBackend {
     Auto,
     Nvenc,
     Vaapi,
+    Qsv,
     Software,
 }
 
@@ -47,6 +49,8 @@ pub struct VideoEncoderConfig {
     pub bitrate_kbps: u32,
     pub codec: VideoCodecType,
     pub backend: EncoderBackend,
+    /// Resolved DRM render node or CUDA UUID; never used for capture.
+    pub device: Option<String>,
     pub gop: u32,
     pub bit_depth_10: bool,
 }
@@ -77,9 +81,24 @@ impl Default for VideoEncoderConfig {
             bitrate_kbps: 25_000,
             codec: VideoCodecType::KH264,
             backend: EncoderBackend::Auto,
+            device: None,
             gop: 60,
             bit_depth_10: false,
         }
+    }
+}
+
+impl VideoEncoderConfig {
+    pub fn ffmpeg_command(&self) -> Command {
+        let mut cmd = Command::new("ffmpeg");
+        if self.backend == EncoderBackend::Nvenc && let Some(uuid) = &self.device {
+            cmd.env("CUDA_VISIBLE_DEVICES", uuid);
+        }
+        cmd
+    }
+
+    pub fn direct_nvenc(&self) -> bool {
+        self.device.is_none() && matches!(self.backend, EncoderBackend::Auto | EncoderBackend::Nvenc)
     }
 }
 
@@ -147,6 +166,14 @@ pub fn resolve_ffmpeg_encoder(
             "av1_nvenc",
             vec!["-preset", "p1", "-tune", "ull", "-rc", "cbr", "-bf", "0"],
         ),
+        (codec, EncoderBackend::Qsv) => (
+            match codec {
+                VideoCodecType::KH265 => "hevc_qsv",
+                VideoCodecType::KAv1 => "av1_qsv",
+                _ => "h264_qsv",
+            },
+            vec!["-preset", "veryfast", "-async_depth", "1", "-bf", "0"],
+        ),
         (VideoCodecType::KH264, EncoderBackend::Vaapi) => (
             "h264_vaapi",
             vec!["-rc_mode", "CBR", "-bf", "0", "-async_depth", "1"],
@@ -211,6 +238,7 @@ pub fn build_ffmpeg_encoder_args(
     pre_filter: Option<&str>,
 ) -> (&'static str, Vec<String>, Vec<String>) {
     let (enc_name, extra_args) = resolve_ffmpeg_encoder(cfg.codec, backend_override);
+    let is_qsv = enc_name.ends_with("_qsv");
     let is_vaapi = enc_name.ends_with("_vaapi");
     let is_hevc_10 = cfg.bit_depth_10 && cfg.codec == VideoCodecType::KH265;
     let br_arg = format!("{}k", cfg.bitrate_kbps.max(500));
@@ -226,7 +254,9 @@ pub fn build_ffmpeg_encoder_args(
 
     let mut pre_input_args = Vec::new();
     if is_vaapi {
-        pre_input_args.extend(["-vaapi_device".into(), "/dev/dri/renderD128".into()]);
+        pre_input_args.extend(["-vaapi_device".into(), cfg.device.clone().unwrap_or_else(|| "/dev/dri/renderD128".into())]);
+    } else if is_qsv && let Some(node) = &cfg.device {
+        pre_input_args.extend(["-qsv_device".into(), node.clone()]);
     }
 
     let mut post_input_args: Vec<String> = Vec::new();
@@ -247,7 +277,9 @@ pub fn build_ffmpeg_encoder_args(
         {
             post_input_args.extend(["-vf".into(), pf.to_string()]);
         }
-        let pix_fmt = if is_hevc_10 {
+        let pix_fmt = if is_qsv {
+            if is_hevc_10 { "p010le" } else { "nv12" }
+        } else if is_hevc_10 {
             if enc_name.contains("nvenc") {
                 "p010le"
             } else {
@@ -838,7 +870,7 @@ pub(crate) fn spawn_rate_controlled_encoder<M: Send + Sync + 'static>(
                 crate::i18n::tr("spawning raw-frame FFmpeg encoder", "正在启动原始帧 FFmpeg 编码器")
             );
 
-            let mut child = match Command::new("ffmpeg")
+            let mut child = match cfg.ffmpeg_command()
                 .args(&args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -1106,11 +1138,67 @@ mod tests {
     }
 
     #[test]
+    fn qsv_selects_device_format_and_low_delay_options() {
+        for (codec, ten, name, pixel) in [
+            (VideoCodecType::KH264, false, "h264_qsv", "nv12"),
+            (VideoCodecType::KH265, false, "hevc_qsv", "nv12"),
+            (VideoCodecType::KH265, true, "hevc_qsv", "p010le"),
+            (VideoCodecType::KAv1, false, "av1_qsv", "nv12"),
+        ] {
+            let cfg = VideoEncoderConfig {
+                codec,
+                bit_depth_10: ten,
+                backend: EncoderBackend::Qsv,
+                device: Some("/dev/dri/renderD130".into()),
+                ..Default::default()
+            };
+            assert!(!cfg.direct_nvenc());
+            let (enc, pre, post) = build_ffmpeg_encoder_args(&cfg, cfg.backend, Some("scale=640:480"));
+            assert_eq!(enc, name);
+            assert_eq!(pre, ["-qsv_device", "/dev/dri/renderD130"]);
+            for pair in [["-pix_fmt", pixel], ["-async_depth", "1"], ["-bf", "0"], ["-vf", "scale=640:480"]] {
+                assert!(post.windows(2).any(|w| w == pair), "{post:?}");
+            }
+            let (_, pre, _) = build_ffmpeg_encoder_args(&cfg, EncoderBackend::Software, None);
+            assert!(pre.is_empty());
+            let (_, pre, _) = build_ffmpeg_encoder_args(&cfg, EncoderBackend::Vaapi, None);
+            assert_eq!(pre, ["-vaapi_device", "/dev/dri/renderD130"]);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an Intel GPU with H.264 and HEVC Main10 QSV encoding"]
+    fn live_qsv_annex_b_frames() {
+        let (backend, device) = crate::media::gpu::resolve_gpu(EncoderBackend::Qsv, None).unwrap();
+        for (codec, bit_depth_10) in [
+            (VideoCodecType::KH264, false),
+            (VideoCodecType::KH265, false),
+            (VideoCodecType::KH265, true),
+        ] {
+            let cfg = VideoEncoderConfig {
+                codec, backend, bit_depth_10, device: device.clone(), ..Default::default()
+            };
+            let (name, pre, post) = build_ffmpeg_encoder_args(&cfg, backend, None);
+            let output = std::process::Command::new("ffmpeg")
+                .args(["-v", "error"]).args(pre)
+                .args(["-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=60", "-frames:v", "60"])
+                .args(post).output().unwrap();
+            assert!(output.status.success(), "{name}: {}", String::from_utf8_lossy(&output.stderr));
+            let mut splitter = VideoFrameSplitter::new(codec);
+            let mut frames = splitter.push(&output.stdout);
+            frames.extend(splitter.flush_pending());
+            assert_eq!(frames.len(), 60, "{name}, 10-bit={bit_depth_10}");
+            assert!(is_keyframe_au(codec, &frames[0]));
+        }
+    }
+
+    #[test]
     fn desktop_encoder_flushes_each_access_unit() {
         let cfg = VideoEncoderConfig::default();
         for backend in [
             EncoderBackend::Nvenc,
             EncoderBackend::Vaapi,
+            EncoderBackend::Qsv,
             EncoderBackend::Software,
         ] {
             let (_, _, post) = build_ffmpeg_encoder_args(&cfg, backend, Some("scale=640:480"));

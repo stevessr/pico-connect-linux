@@ -44,6 +44,7 @@ enum EncoderArg {
     Auto,
     Nvenc,
     Vaapi,
+    Qsv,
     Software,
 }
 
@@ -119,6 +120,10 @@ struct Args {
     /// Hardware/software encoder backend
     #[arg(long, value_enum, default_value_t = EncoderArg::Auto)]
     encoder: EncoderArg,
+
+    /// Encoding GPU PCI address (0000:00:02.0) or DRM node (/dev/dri/renderD128)
+    #[arg(long)]
+    encoder_gpu: Option<String>,
 
     /// Desktop capture backend
     #[arg(long, value_enum, default_value_t = CaptureArg::Auto)]
@@ -446,6 +451,7 @@ const ZH_CN_ARG_HELP: &[(&str, &str)] = &[
     ("port", "绑定的 TCP 服务端口（默认 56137，便于配置防火墙规则；0 = 由系统分配临时端口）"),
     ("codec", "视频编码格式（默认 H.265 / HEVC，以获得清晰的高分辨率 VR 与桌面画质）"),
     ("encoder", "硬件/软件编码器后端"),
+    ("encoder_gpu", "编码显卡 PCI 地址（0000:00:02.0）或 DRM 节点（/dev/dri/renderD128）"),
     ("capture", "桌面捕获后端"),
     ("primary_display", "主显示器输出名称（例如 eDP-1、DP-1、HDMI-A-1；在 niri/DRM 上默认使用内置 eDP-* 显示器）"),
     ("package", "视频分包模式"),
@@ -714,8 +720,10 @@ async fn main() -> anyhow::Result<()> {
             EncoderArg::Auto => EncoderBackend::Auto,
             EncoderArg::Nvenc => EncoderBackend::Nvenc,
             EncoderArg::Vaapi => EncoderBackend::Vaapi,
+            EncoderArg::Qsv => EncoderBackend::Qsv,
             EncoderArg::Software => EncoderBackend::Software,
         },
+        encoder_gpu: args.encoder_gpu,
         capture_source: match args.capture {
             CaptureArg::Auto => CaptureSource::Auto,
             CaptureArg::X11 => CaptureSource::X11,

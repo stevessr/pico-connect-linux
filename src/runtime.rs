@@ -530,11 +530,14 @@ impl RuntimeHandle {
     /// Use `cfg` for the next headset sessions (the running one gets a command).
     pub fn set_live_config(&self, cfg: &ServerConfig) {
         if let Ok(mut guard) = self.live_cfg.write() {
+            let running_encoder = (guard.encoder_backend, guard.encoder_gpu.take());
             let running_version = guard.app_version_name.clone();
             let running_package = guard.package_type;
             let running_experimental = guard.experimental_1067_dynamic_extension;
             *guard = cfg.clone();
             guard.app_version_name = running_version;
+            // Keep the resolved device paired with its backend until restart.
+            (guard.encoder_backend, guard.encoder_gpu) = running_encoder;
             // Packetization is a restart-bound setting, never a live stream mutation.
             guard.package_type = running_package;
             guard.experimental_1067_dynamic_extension = running_experimental;
@@ -653,6 +656,9 @@ pub async fn start_server_runtime(
     status: Arc<RwLock<RuntimeState>>,
 ) -> anyhow::Result<RuntimeHandle> {
     let mut cfg = cfg;
+    (cfg.encoder_backend, cfg.encoder_gpu) = crate::media::gpu::resolve_gpu(
+        cfg.encoder_backend, cfg.encoder_gpu.as_deref(),
+    )?;
     // Keep saved GUI preferences intact; enforce the selected legacy profile on the runtime copy.
     cfg.restrict_protocol_features(None);
     // Undo audio default-device switching left behind by a server that exited while streaming.
