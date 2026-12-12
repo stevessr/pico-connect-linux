@@ -403,11 +403,20 @@ const JOYSTICK_DEADZONE: f64 = 0.20;
 /// `ControllerButtonEvent.state` bit of the A / X button (as the SteamVR driver reads it).
 const CONTROLLER_AX_CLICK: u32 = 1 << 0;
 pub const CONTROLLER_BUTTON_MASKS: [u32; 7] = [CONTROLLER_AX_CLICK, 1<<2, 1<<5, 1<<6, 1<<9, 1<<8, 1<<12];
-/// 65535 = preserve native/default behavior; 0 = disabled; 1..248 = evdev
-/// keyboard; 272..274 = left/right/middle mouse button.
+// Linux input-event-codes.h: these are not KEY_CAMERA (launch camera).
+pub const KEY_CAMERA_ACCESS_ENABLE: u16 = 0x24b;
+pub const KEY_CAMERA_ACCESS_DISABLE: u16 = 0x24c;
+pub const KEY_CAMERA_ACCESS_TOGGLE: u16 = 0x24d;
+pub const KEY_TOUCHPAD_TOGGLE: u16 = 0x212;
+const EXTRA_CONTROLLER_KEYS: [u16; 4] = [
+    KEY_CAMERA_ACCESS_ENABLE, KEY_CAMERA_ACCESS_DISABLE, KEY_CAMERA_ACCESS_TOGGLE,
+    KEY_TOUCHPAD_TOGGLE,
+];
+
+/// Preserve native/default behavior; 0 disables the button.
 pub const BUTTON_NATIVE: u16 = u16::MAX;
 fn valid_button_binding(code:u16)->bool {
-    code==BUTTON_NATIVE || code==0 || (1..=248).contains(&code) || (272..=274).contains(&code)
+    matches!(code, BUTTON_NATIVE | 0..=248 | 272..=274) || EXTRA_CONTROLLER_KEYS.contains(&code)
 }
 fn default_button_bindings()->[u16;7] { [BUTTON_NATIVE;7] }
 const JOYSTICK_DOMINANT_THRESHOLD: f64 = 0.40;
@@ -1573,6 +1582,9 @@ impl VirtualInputDevice {
             ioctl_u(UI_SET_EVBIT, EV_SYN as i32)?;
             for key in 1..=248 {
                 let _ = ioctl_u(UI_SET_KEYBIT, key);
+            }
+            for code in EXTRA_CONTROLLER_KEYS {
+                ioctl_u(UI_SET_KEYBIT, i32::from(code))?;
             }
             if mouse {
                 ioctl_u(UI_SET_EVBIT, EV_REL as i32)?;
@@ -3072,7 +3084,7 @@ fn headset_apple_keyboard_keys_are_fully_translated() {
 #[test]
 fn every_key_the_headset_ime_can_send_maps_to_a_registered_uinput_key() {
     use crate::proto::ps_rpc::pico_connect::InputDeviceType as T;
-    // The uinput device registers EV_KEY bits 1..=248 only (see `create_uinput`).
+    // Headset keyboard translations stay in the basic range; extended keys are controller-only.
     for kind in [T::KInputDeviceKeyboardWindows, T::KInputDeviceKeyboardApple] {
         for kc in 0..256 {
             if let Some(key) = map_basic_keycode(kind, kc) {
@@ -4515,6 +4527,39 @@ fn custom_stick_points_drive_scroll_after_deadzone() {
     let (vx, vy, _) = joystick_scroll_velocity_with_norm(-0.625, 0.1, 1., false, 0.25, 1.6, &t.stick_points);
     assert_eq!(vx, -0.25 * JOYSTICK_MAX_RATE_TICKS_PER_SEC);
     assert_eq!(vy, 0.);
+}
+
+#[cfg(test)]
+#[test]
+fn system_shortcuts_round_trip_and_emit_full_evdev_codes() {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    let (mut dev, _) = niri_test_device();
+    let (tx, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
+    dev.file = Some(File::from(OwnedFd::from(tx)));
+    let mut expected = Vec::new();
+    for code in [224, 225, 244, 245, 227, 228, 229, 230, 152, 142, 140, 217,
+                 0x24b, 0x24c, 0x24d, 0x212] {
+        let mut tuning = DesktopInputTuning::default();
+        tuning.set_binding(0, 0, &[code]);
+        let json = serde_json::to_string(&tuning).unwrap();
+        let saved: DesktopInputTuning = serde_json::from_str(&json).unwrap();
+        assert_eq!(saved.binding(0, 0), [code]);
+        dev.apply_input_tuning(&saved);
+        for active in [true, false] {
+            dev.handle_controller_button(&ControllerButtonEvent {
+                hand_side: SideType::KSideLeft as i32, state: 1, active, ..Default::default()
+            }, false);
+            expected.push((code, i32::from(active)));
+        }
+    }
+    drop(dev.file.take());
+    let mut bytes = Vec::new();
+    rx.read_to_end(&mut bytes).unwrap();
+    let events: Vec<_> = decode_reports(&bytes).filter(|(ty, _, _)| *ty == EV_KEY)
+        .map(|(_, code, value)| (code, value)).collect();
+    assert_eq!(events, expected);
+    assert!(!valid_button_binding(0x24e));
 }
 
 #[cfg(test)]

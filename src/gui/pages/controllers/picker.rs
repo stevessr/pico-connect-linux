@@ -1,6 +1,9 @@
 //! ANSI 104 layout with extended function and media rows. Key identities are Linux evdev codes, not character codes.
 use super::{Gui, Hand, IDS, Kit, muted};
-use pico_connect_linux::desktop::input::{BUTTON_NATIVE, EXTENDED_FUNCTION_KEYS, sort_binding};
+use pico_connect_linux::desktop::input::{
+    BUTTON_NATIVE, EXTENDED_FUNCTION_KEYS, KEY_CAMERA_ACCESS_DISABLE, KEY_CAMERA_ACCESS_ENABLE,
+    KEY_CAMERA_ACCESS_TOGGLE, KEY_TOUCHPAD_TOGGLE, sort_binding,
+};
 use rune::{Color, El, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Dialog};
 
@@ -120,6 +123,28 @@ const MEDIA: &[(u16, &str, &str)] = &[
     (248, "麦克风静音", "Mic mute"),
 ];
 
+const LIGHTING: &[(u16, &str, &str)] = &[
+    (224, "亮度−", "Dimmer"),
+    (225, "亮度+", "Brighter"),
+    (244, "自动亮度", "Auto light"),
+    (245, "关闭屏幕", "Screen off"),
+    (227, "切换显示", "Display"),
+    (228, "背光开关", "Keys on/off"),
+    (229, "键盘背光−", "Key light −"),
+    (230, "键盘背光+", "Key light +"),
+];
+
+const SYSTEM: &[(u16, &str, &str)] = &[
+    (KEY_CAMERA_ACCESS_TOGGLE, "摄像头开关", "Cam toggle"),
+    (KEY_CAMERA_ACCESS_ENABLE, "启用摄像头", "Cam on"),
+    (KEY_CAMERA_ACCESS_DISABLE, "禁用摄像头", "Cam off"),
+    (KEY_TOUCHPAD_TOGGLE, "触控板开关", "Touchpad"),
+    (152, "锁屏", "Lock"),
+    (142, "睡眠", "Sleep"),
+    (140, "计算器", "Calculator"),
+    (217, "搜索", "Search"),
+];
+
 fn name(s: &Gui, code: u16) -> String {
     match code {
         BUTTON_NATIVE => s.t("默认行为", "Default").into(),
@@ -137,7 +162,7 @@ fn name(s: &Gui, code: u16) -> String {
             if let Some(&(_, label)) = EXTENDED_FUNCTION_KEYS.iter().find(|k| k.0 == code) {
                 return label.into();
             }
-            if let Some(&(_, zh, en)) = MEDIA.iter().find(|k| k.0 == code) {
+            if let Some(&(_, zh, en)) = [MEDIA, LIGHTING, SYSTEM].into_iter().flatten().find(|k| k.0 == code) {
                 return s.t(zh, en).into();
             }
             for (rows, numpad) in [(MAIN, false), (NAV, false), (PAD, true)] {
@@ -312,15 +337,22 @@ impl Picker<'_> {
             row().w_full().gap(4.).center_y()
                 .child(muted(self.k, label).w(76.))
                 .children(codes.iter().map(|&(code, title)| {
-                    self.key(code, title).w(0.).grow(1.).h(27.)
+                    self.key(code, title).w(0.).grow(1.).h(24.)
                 }))
         };
-        let media: Vec<_> = MEDIA.iter()
-            .map(|&(code, zh, en)| (code, self.s.t(zh, en)))
-            .collect();
-        col().w_full().gap(4.)
-            .child(keys(self.s.t("扩展键", "Extended"), &EXTENDED_FUNCTION_KEYS))
-            .child(keys(self.s.t("媒体键", "Media"), &media))
+        let mut rows = col().w_full().gap(3.)
+            .child(keys(self.s.t("扩展键", "Extended"), &EXTENDED_FUNCTION_KEYS));
+        for (label, group) in [
+            (self.s.t("媒体键", "Media"), MEDIA),
+            (self.s.t("屏幕与背光", "Lighting"), LIGHTING),
+            (self.s.t("系统与设备", "System"), SYSTEM),
+        ] {
+            let localized: Vec<_> = group.iter()
+                .map(|&(code, zh, en)| (code, self.s.t(zh, en)))
+                .collect();
+            rows = rows.child(keys(label, &localized));
+        }
+        rows
     }
 
     fn dialog(&self, layer: &mut Vec<El>, title: &str, hand: Hand, slot: usize) {
@@ -335,11 +367,11 @@ impl Picker<'_> {
         } else {
             summary
         };
-        let body=col().w_full().px(16.).pb(8.).gap(12.)
+        let body=col().w_full().px(16.).pb(4.).gap(7.)
             .child(row().w_full().center_y().gap(22.).child(self.mouse()).child(
                 col().grow(1.).min_w(0.).gap(10.).child(options)
                     .child(row().gap(5.).center_y().child(muted(k,s.t("组合操作","Combination")))
-                        .child(crate::ui::info(k,s.t("点击可多选或取消。修饰键先按下，松开时顺序相反。","Click to toggle actions. Modifiers press first and release last."))))
+                        .child(crate::ui::info(k,s.t("点击可多选或取消。修饰键先按下，最后松开。系统快捷键需桌面环境和硬件支持。","Click to toggle actions. Modifiers press first and release last. System keys require desktop and hardware support."))))
                     .child(text(summary.clone()).w_full().font(k.ty.body_medium).color(k.c.text_strong).help(summary))
             )).child(self.keyboard()).child(self.extended_keys());
         let buttons = row()
@@ -431,8 +463,10 @@ fn full_keyboard_has_unique_evdev_codes() {
         .flat_map(|r| r.iter().map(|v| v.0))
         .collect();
     assert_eq!(keys.len(), 104);
-    for code in EXTENDED_FUNCTION_KEYS.iter().map(|k| k.0).chain(MEDIA.iter().map(|k| k.0)) {
+    for code in EXTENDED_FUNCTION_KEYS.iter().map(|k| k.0).chain([MEDIA, LIGHTING, SYSTEM].into_iter().flatten().map(|k| k.0)) {
         assert!(keys.insert(code), "duplicate evdev key {code}");
-        assert!((1..=248).contains(&code));
+        let mut tuning = pico_connect_linux::desktop::input::DesktopInputTuning::default();
+        tuning.set_binding(0, 0, &[code]);
+        assert_eq!(tuning.binding(0, 0), [code]);
     }
 }

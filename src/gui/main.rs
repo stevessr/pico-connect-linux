@@ -943,12 +943,15 @@ mod tests {
         rt.click("hit-map-r-a");
         settle(&mut rt);
         let footer = rt.presented("binding-confirm").unwrap().0;
-        for code in (183..=194).chain([165, 164, 163, 166, 113, 114, 115, 248]) {
+        for code in (183..=194).chain([
+            165, 164, 163, 166, 113, 114, 115, 248, 224, 225, 244, 245, 227, 228, 229, 230,
+            0x24b, 0x24c, 0x24d, 0x212, 152, 142, 140, 217,
+        ]) {
             let key = format!("map-r-a-option-{code}");
             let [x, y, w, h] = rt.presented(&key).unwrap().0;
             assert!(x >= 0. && x + w <= 900. && y > 0. && y + h <= footer[1], "{key}");
         }
-        for code in [183, 194, 29, 164] {
+        for code in [183, 194, 29, 164, 0x24d] {
             rt.click(&format!("map-r-a-option-{code}"));
             settle(&mut rt);
         }
@@ -956,7 +959,7 @@ mod tests {
         settle(&mut rt);
         rt.click("hit-map-r-a");
         settle(&mut rt);
-        assert_eq!(rt.state.binding_draft, [29, 183, 194, 164]);
+        assert_eq!(rt.state.binding_draft, [29, 183, 194, 164, 0x24d]);
     }
 
     #[test]
