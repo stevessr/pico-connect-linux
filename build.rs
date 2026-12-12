@@ -3,6 +3,7 @@ use std::path::PathBuf;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     build_desktop_shader()?;
     validate_ada_ptx()?;
+    println!("cargo:rustc-check-cfg=cfg(native_qsv)");
     build_native_desktop()?;
     let proto_root = PathBuf::from("proto");
     let protos = [
@@ -94,6 +95,7 @@ fn build_native_desktop() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rustc-link-lib=stdc++");
     println!("cargo:rustc-link-lib=dl");
     println!("cargo:rustc-cfg=native_desktop");
+    build_qsv(&out, &cc)?;
     Ok(())
 }
 
@@ -148,4 +150,32 @@ fn validate_ada_ptx() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::env::var_os("PICO_REQUIRE_PTXAS").is_none() => Ok(()),
         _ => Err("Ada PTX assembly validation failed".into()),
     }
+}
+
+// Optional: retain the existing external FFmpeg path on minimal builds.
+fn build_qsv(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+    println!("cargo:rerun-if-changed=src/desktop/native_qsv.c");
+    let flags = Command::new("pkg-config")
+        .args(["--cflags", "--libs", "libavcodec", "libavutil", "libva"]).output()?;
+    if !flags.status.success() {
+        println!("cargo:warning=QSV DMA-BUF disabled: install libavcodec, libavutil and libva headers");
+        return Ok(());
+    }
+    let flags = String::from_utf8(flags.stdout)?;
+    let obj = out.join("native_qsv.o");
+    if !Command::new(cc).args(["-std=gnu11", "-O2", "-fPIC", "-c", "src/desktop/native_qsv.c", "-o"])
+        .arg(&obj).args(flags.split_whitespace().filter(|f| !f.starts_with("-l") && !f.starts_with("-L")))
+        .status()?.success() { return Err("native QSV build failed".into()); }
+    if !Command::new(std::env::var("AR").unwrap_or_else(|_| "ar".into()))
+        .arg("crs").arg(out.join("libpico_qsv.a")).arg(obj).status()?.success() {
+        return Err("native QSV archive failed".into());
+    }
+    println!("cargo:rustc-link-lib=static=pico_qsv");
+    for flag in flags.split_whitespace() {
+        if let Some(path) = flag.strip_prefix("-L") { println!("cargo:rustc-link-search=native={path}"); }
+        if let Some(lib) = flag.strip_prefix("-l") { println!("cargo:rustc-link-lib={lib}"); }
+    }
+    println!("cargo:rustc-cfg=native_qsv");
+    Ok(())
 }

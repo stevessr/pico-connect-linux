@@ -101,6 +101,8 @@
             openvr
             vulkan-headers
             libusb1
+            ffmpeg-full.dev
+            libva.dev
             pipewire.dev
             glslang
             spirv-tools
@@ -169,6 +171,8 @@
           wf-recorder
           bubblewrap
           ffmpeg-full
+          ffmpeg-full.dev
+          libva.dev
           pipewire
           gst_all_1.gstreamer
           gst_all_1.gst-plugins-base

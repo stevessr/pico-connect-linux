@@ -126,10 +126,17 @@ pub(super) struct Capture {
     shm: wl_shm::WlShm, dmabuf: Option<ZwpLinuxDmabufV1>,
     buffer: Option<Buffer>, device: Option<GbmDevice>,
     pending: Option<ZwlrScreencopyFrameV1>, copied: bool, previous: bool,
-    damage: bool, last_request: Instant, pending_since: Instant, interval: Duration,
+    damage: bool, request_slot: Instant, pending_since: Instant, interval: Duration,
     linear_bgra: bool, linear_rgba: bool,
     damage_copy: bool,
 }
+// Keep the scheduled phase through small wake-up delays. Rebase after a
+// missed slot or idle damage wait instead of issuing catch-up requests.
+fn advance_slot(previous: Instant, interval: Duration, now: Instant) -> Instant {
+    let due = previous + interval;
+    if now.saturating_duration_since(due) < interval / 2 { due } else { now }
+}
+
 impl Capture {
     pub(super) fn open(name: &str, fps: u32, linear_bgra: bool, linear_rgba: bool) -> Result<Self> {
         let dma = linear_bgra || linear_rgba;
@@ -160,9 +167,25 @@ impl Capture {
         Ok(Self { conn, queue, state, manager, output, shm, dmabuf, buffer: None, device,
             pending: None, copied: false, previous: false,
             damage: std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0"),
-            last_request: Instant::now() - interval, pending_since: Instant::now(), interval,
+            request_slot: Instant::now() - interval, pending_since: Instant::now(), interval,
             linear_bgra, linear_rgba, damage_copy: false })
     }
+    #[cfg(native_qsv)]
+    pub(super) fn open_qsv(name: &str, fps: u32, node: &str, continuous: bool) -> Result<Self> {
+        // Do not submit a foreign GPU's buffer to a hybrid compositor.
+        let mut capture = Self::open(name, fps, true, false)?;
+        let main = capture.state.main_device.and_then(gbm::drm_path_from_dev_t)
+            .context("missing compositor DRM feedback")?;
+        let selected = std::fs::canonicalize(node)?;
+        anyhow::ensure!(std::fs::canonicalize(main)? == selected && capture.device.is_some(),
+            "QSV and compositor DRM devices differ");
+        if let Some(path) = std::env::var_os("PICO_SCREENCOPY_RENDER_NODE") {
+            anyhow::ensure!(std::fs::canonicalize(path)? == selected, "foreign screencopy override");
+        }
+        if continuous { capture.damage = false; }
+        Ok(capture)
+    }
+
     fn dispatch(&mut self, timeout: i32) -> Result<()> {
         let dispatched = self.queue.dispatch_pending(&mut self.state)?;
         self.conn.flush()?;
@@ -249,9 +272,11 @@ impl Capture {
     }
     pub(super) fn next_with_timeout(&mut self, out: &mut PwFrame, timeout:i32) -> Result<bool> {
         if self.pending.is_none() {
-            if self.last_request.elapsed() < self.interval {
-                std::thread::sleep((self.interval - self.last_request.elapsed().min(self.interval)).min(Duration::from_millis(timeout.max(1) as u64)));
-                return Ok(false);
+            let due = self.request_slot + self.interval;
+            let delay = due.saturating_duration_since(Instant::now());
+            if !delay.is_zero() {
+                std::thread::sleep(delay.min(Duration::from_millis(timeout.max(1) as u64)));
+                if Instant::now() < due { return Ok(false); }
             }
             self.state.shm = None; self.state.dma = None; self.state.enumerated = false;
             self.state.ready = false; self.state.failed = false; self.state.inverted = false;
@@ -260,7 +285,14 @@ impl Capture {
             self.state.damage_rect = None;
             self.state.invalid_damage = false;
             self.pending = Some(self.manager.capture_output(1, &self.output, &self.queue.handle(), ()));
-            self.last_request = Instant::now(); self.pending_since = self.last_request;
+            self.pending_since = Instant::now();
+            self.request_slot = advance_slot(self.request_slot, self.interval, self.pending_since);
+            // A pacing sleep already spent this poll's time budget. Flush
+            // the request now without delaying encode completion or stop.
+            if !delay.is_zero() {
+                self.conn.flush()?;
+                return Ok(false);
+            }
         }
         self.dispatch(timeout)?;
         if self.state.failed { bail!("{}", crate::i18n::tr("compositor rejected screencopy frame", "合成器拒绝屏幕采集帧")); }
@@ -304,10 +336,51 @@ impl Drop for Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cadence_absorbs_jitter_but_not_idle_time() {
+        let start = Instant::now();
+        let period = Duration::from_micros(16_666);
+        let mut slot = start;
+        for n in 1..=120 {
+            slot = advance_slot(slot, period, slot + period + Duration::from_micros(150));
+            assert_eq!(slot, start + period * n);
+        }
+        let resumed = slot + Duration::from_secs(2);
+        assert_eq!(advance_slot(slot, period, resumed), resumed);
+    }
     #[test] fn rejects_invalid_shm_stride_and_size() {
         assert_eq!(valid_size(1920,1080,7680), Some(8_294_400));
         assert!(valid_size(1920,1080,7679).is_none());
         assert!(valid_size(9000,1080,36000).is_none());
         assert_eq!(fourcc(wl_shm::Format::Xrgb8888), Some(gbm::DRM_FORMAT_XRGB8888));
     }
+}
+
+/// Run with PICO_PROBE_OUTPUT set and continuous motion on that output.
+/// Measure compositor delivery only; no encoder, transport or frame files.
+#[cfg(test)]
+#[test]
+#[ignore = "requires an active Wayland output"]
+fn live_screencopy_cadence() -> Result<()> {
+    let output = std::env::var("PICO_PROBE_OUTPUT")?;
+    let mut capture = Capture::open(&output, 60, true, true)?;
+    let mut frame = PwFrame {
+        pixels: std::ptr::null(), len: 0, width: 0, height: 0, stride: 0,
+        fourcc: 0, modifier: 0, offset: 0, fd: -1, damage: -1,
+    };
+    let start = Instant::now();
+    let mut times = Vec::new();
+    while start.elapsed() < Duration::from_secs(10) {
+        if capture.next_with_timeout(&mut frame, 10)? && start.elapsed() >= Duration::from_secs(1) {
+            times.push(Instant::now());
+        }
+    }
+    anyhow::ensure!(times.len() >= 2, "no sustained updates on {output}");
+    let mut gaps: Vec<_> = times.windows(2).map(|w| (w[1] - w[0]).as_micros()).collect();
+    gaps.sort_unstable();
+    eprintln!("{output} {}x{} dma={} damage={} fps={:.2} p95_us={} gaps_over_25ms={}/{}",
+        frame.width, frame.height, frame.fd >= 0, capture.damage,
+        times.len() as f64 / (start.elapsed().as_secs_f64() - 1.0),
+        gaps[gaps.len()*95/100], gaps.iter().filter(|&&us| us > 25_000).count(), gaps.len());
+    Ok(())
 }

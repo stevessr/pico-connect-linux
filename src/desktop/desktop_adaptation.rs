@@ -54,7 +54,7 @@ impl GpuPacing {
 
 /// Native capture cadence governor. Physical mode rates are additional
 /// preferred targets; a fixed-refresh monitor can also be sampled slower.
-pub(super) struct RefreshGovernor { rates:Vec<u32>, current:u32, busy:u8, healthy:u8 }
+pub(super) struct RefreshGovernor { rates:Vec<u32>, network_cap:u32, current:u32, busy:u8, healthy:u8 }
 impl RefreshGovernor {
     pub(super) fn new(max:u32,hardware:&[u32])->Self{
         let max=max.clamp(1,144);
@@ -62,25 +62,36 @@ impl RefreshGovernor {
         rates.extend([24,30,40,45,48,50,60,72,75,80,90,100,120,144].into_iter().filter(|&v|v<=max));
         rates.extend(hardware.iter().copied().filter(|&v|v>=15 && v<=max));
         rates.sort_unstable();rates.dedup();
-        Self{rates,current:max,busy:0,healthy:0}
+        Self{rates,network_cap:max,current:max,busy:0,healthy:0}
     }
     pub(super) fn update(&mut self,cap:u32,congested:bool,healthy:bool)->u32{
         let ceiling=cap.max(1);
         let allowed=self.rates.iter().copied().filter(|&r|r<=ceiling).max().unwrap_or(ceiling);
-        if self.current>allowed {self.current=allowed;self.busy=0;self.healthy=0;}
+        // GpuPacing and the shared GPU budget already have recovery
+        // hysteresis. Never turn a temporary GPU limit into network debt.
+        // Never accelerate into an active backlog, even if the GPU recovers.
+        let current = if congested { self.current.min(allowed) } else { self.network_cap.min(allowed) };
         if congested {
-            self.healthy=0;self.busy=self.busy.saturating_add(1);
-            if self.busy>=4 {
-                self.current=self.rates.iter().copied().filter(|&r|r<self.current && r>=15).max().unwrap_or(self.current);
-                self.busy=0;
+            self.healthy = 0;
+            self.busy += 1;
+            if self.busy >= 4 {
+                self.network_cap = self.rates.iter().copied().rev()
+                    .find(|&r| r < current && r >= 15).unwrap_or(current);
+                self.busy = 0;
             }
-        } else if healthy {
-            self.busy=0;self.healthy=self.healthy.saturating_add(1);
-            if self.healthy>=12 {
-                self.current=self.rates.iter().copied().find(|&r|r>self.current && r<=allowed).unwrap_or(self.current);
-                self.healthy=0;
+        } else if healthy && current == self.network_cap {
+            self.busy = 0;
+            self.healthy += 1;
+            if self.healthy >= 12 {
+                self.network_cap = self.rates.iter().copied()
+                    .find(|&r| r > current && r <= allowed).unwrap_or(current);
+                self.healthy = 0;
             }
-        } else {self.busy=0;self.healthy=0;}
+        } else {
+            self.busy = 0;
+            self.healthy = 0;
+        }
+        self.current = self.network_cap.min(if congested { current } else { allowed });
         self.current
     }
 }
@@ -95,6 +106,20 @@ fn refresh_governor_caps_and_recovers_without_flapping(){
     for _ in 0..11{assert_eq!(g.update(90,false,true),72);}
     assert_eq!(g.update(90,false,true),75);
     for _ in 0..20{assert_eq!(g.update(90,false,false),75);}
+}
+
+#[cfg(test)]
+#[test]
+fn gpu_recovery_does_not_wait_for_network_or_clear_congestion() {
+    let mut g = RefreshGovernor::new(60, &[60]);
+    assert_eq!(g.update(30, false, false), 30);
+    assert_eq!(g.update(60, false, false), 60);
+    for _ in 0..4 { g.update(60, true, false); }
+    assert_eq!(g.update(60, false, false), 50);
+    for _ in 0..20 { assert_eq!(g.update(30, false, true), 30); }
+    assert_eq!(g.update(60, false, false), 50);
+    for _ in 0..12 { g.update(60, false, true); }
+    assert_eq!(g.update(60, false, false), 60);
 }
 
 /// Bounding box of buffer-space damage. Reject malformed rectangles rather

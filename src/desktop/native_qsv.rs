@@ -1,0 +1,412 @@
+//! Wayland GBM -> VA VPP -> QSV. All live GPU handles belong to one worker.
+use super::{
+    capture::package_desktop_au_slice, gbm, native_desktop::PwFrame, native_screencopy::Capture,
+};
+use crate::{
+    media::{
+        dynamic_packet::VideoPacketFormat,
+        encoder::{VideoEncoderConfig, is_keyframe_au},
+    },
+    proto::ps_rpc::video_codec_config::VideoCodecType,
+    transport::tcp::PeerSender,
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    ffi::{CStr, CString, c_char, c_void},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, info};
+
+unsafe extern "C" {
+    fn pico_qsv_open(
+        node: *const c_char,
+        w: u32,
+        h: u32,
+        pad: u32,
+        rotation: u32,
+        hevc: i32,
+        fps: i32,
+        kbps: i32,
+        error: *mut c_char,
+    ) -> *mut c_void;
+    fn pico_qsv_frame(
+        s: *mut c_void,
+        fd: i32,
+        w: u32,
+        h: u32,
+        stride: u32,
+        drm: u32,
+        idr: i32,
+        data: *mut *const u8,
+        error: *mut c_char,
+    ) -> i32;
+    fn pico_qsv_close(s: *mut c_void);
+}
+
+struct Encoder(*mut c_void);
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        unsafe { pico_qsv_close(self.0) }
+    }
+}
+
+impl Encoder {
+    fn open(cfg: &VideoEncoderConfig, pad: u32, rotation: u32) -> Result<Self> {
+        ensure!(
+            rotation < 4
+                && cfg.width <= 8192
+                && cfg.height <= 8192
+                && pad <= 64
+                && (15..=144).contains(&cfg.fps)
+                && !cfg.bit_depth_10
+                && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265),
+            "unsupported QSV mode"
+        );
+        let node = CString::new(cfg.device.as_deref().context("missing QSV node")?)?;
+        let mut error = [0; 256];
+        let ptr = unsafe {
+            pico_qsv_open(
+                node.as_ptr(),
+                cfg.width,
+                cfg.height,
+                pad,
+                rotation,
+                i32::from(cfg.codec == VideoCodecType::KH265),
+                cfg.fps as i32,
+                cfg.bitrate_kbps.clamp(500, 100_000) as i32,
+                error.as_mut_ptr(),
+            )
+        };
+        ensure!(
+            !ptr.is_null(),
+            "{}",
+            unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
+        );
+        Ok(Self(ptr))
+    }
+
+    // The packet belongs to this encoder until the next mutable call.
+    fn encode(&mut self, frame: Option<&PwFrame>, idr: bool) -> Result<Option<&[u8]>> {
+        let (fd, width, height, stride, fourcc) = if let Some(f) = frame {
+            ensure!(
+                f.fd >= 0
+                    && f.modifier == 0
+                    && f.offset == 0
+                    && matches!(
+                        f.fourcc,
+                        gbm::DRM_FORMAT_XRGB8888 | gbm::DRM_FORMAT_ARGB8888
+                    ),
+                "QSV requires a linear RGB DMA-BUF"
+            );
+            (f.fd, f.width, f.height, f.stride, f.fourcc)
+        } else {
+            (-1, 0, 0, 0, 0)
+        };
+        let mut error = [0; 256];
+        let mut data = std::ptr::null();
+        let n = unsafe {
+            pico_qsv_frame(
+                self.0,
+                fd,
+                width,
+                height,
+                stride,
+                fourcc,
+                i32::from(idr),
+                &mut data,
+                error.as_mut_ptr(),
+            )
+        };
+        ensure!(
+            n >= 0,
+            "{}",
+            unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
+        );
+        if n == 0 {
+            return Ok(None);
+        }
+        ensure!(
+            !data.is_null() && n <= 16 * 1024 * 1024,
+            "invalid QSV packet"
+        );
+        Ok(Some(unsafe {
+            std::slice::from_raw_parts(data, n as usize)
+        }))
+    }
+}
+
+fn next_frame(cap: &mut Capture) -> Result<Option<PwFrame>> {
+    let mut frame = PwFrame {
+        pixels: std::ptr::null(),
+        len: 0,
+        width: 0,
+        height: 0,
+        stride: 0,
+        fourcc: 0,
+        modifier: 0,
+        offset: 0,
+        fd: -1,
+        damage: 0,
+    };
+    if !cap.next_with_timeout(&mut frame, 10)? {
+        return Ok(None);
+    }
+    ensure!(!cap.inverted(), "inverted QSV source");
+    Ok(Some(frame))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run(
+    output: &str,
+    cfg: &VideoEncoderConfig,
+    pad: u32,
+    sender: PeerSender,
+    channel: Arc<AtomicU8>,
+    package: VideoPacketFormat,
+    stop: watch::Receiver<bool>,
+    keyframe: &mut mpsc::Receiver<()>,
+    index: &mut u32,
+) -> Result<()> {
+    let transform = super::backend::primary()
+        .output_transform(output)
+        .context("unknown transform")?;
+    let rotation = super::capture::native_transform(&transform).context("unsupported rotation")?;
+    let node = cfg.device.as_deref().context("missing QSV device")?;
+    let mut cap = Capture::open_qsv(output, cfg.fps, node, false)?;
+    let mut encoder = Encoder::open(cfg, pad, rotation)?;
+    let mut last_channel = 0;
+    let mut need_idr = true;
+    let mut report = Instant::now();
+    let mut sent = 0;
+    let mut deferred = 0;
+    let mut started = false;
+    let mut buffered = 0;
+    let mut last_encode = Instant::now();
+    let mut waiting = false;
+    while !*stop.borrow() && stop.has_changed().is_ok() {
+        let ch = channel.load(Ordering::Acquire);
+        if ch != last_channel {
+            need_idr = true;
+            last_channel = ch;
+        }
+        if ch == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        if keyframe.try_recv().is_ok() {
+            need_idr = true;
+        }
+        if let Some(f) = sender.video_network_feedback(&[ch]) {
+            need_idr |= f.needs_idr;
+            if f.pending_frames > 0 {
+                if !waiting {
+                    deferred += 1;
+                }
+                waiting = true;
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+        }
+        waiting = false;
+        let frame = next_frame(&mut cap)?;
+        if frame.is_none()
+            && ((!started && buffered == 0)
+                || (!need_idr && last_encode.elapsed() < Duration::from_secs(1)))
+        {
+            continue;
+        }
+        last_encode = Instant::now();
+        let Some(au) = encoder.encode(frame.as_ref(), need_idr)? else {
+            buffered += 1;
+            ensure!(buffered <= 8, "QSV returned no packets");
+            continue;
+        };
+        buffered = 0;
+        let key = is_keyframe_au(cfg.codec, au);
+        ensure!(!need_idr || key, "QSV did not honor forced IDR");
+        if !started {
+            info!(%output,%node,rotation,width=cfg.width,height=cfg.height,pad,fps=cfg.fps,codec=?cfg.codec,
+                "QSV DMA-BUF -> VA VPP -> direct QSV surface active");
+            started = true;
+        }
+        if channel.load(Ordering::Acquire) != ch {
+            need_idr = true;
+            continue;
+        }
+        let pkt = package_desktop_au_slice(package, *index, au);
+        *index = index.wrapping_add(1);
+        need_idr = !sender.try_send_native_desktop_frame(ch, pkt, key, cfg.fps);
+        if !need_idr {
+            sent += 1;
+        }
+        if report.elapsed() >= Duration::from_secs(5) {
+            debug!(%output,accepted_fps=sent as f64/report.elapsed().as_secs_f64(),deferred,"QSV desktop cadence");
+            report = Instant::now();
+            sent = 0;
+            deferred = 0;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_unsupported_modes_before_device_open() {
+        let mut cfg = VideoEncoderConfig {
+            width: 900,
+            height: 1440,
+            fps: 60,
+            codec: VideoCodecType::KH264,
+            device: Some("/not-a-device".into()),
+            ..Default::default()
+        };
+        for (rotation, depth, codec) in [
+            (4, false, VideoCodecType::KH264),
+            (0, true, VideoCodecType::KH265),
+            (0, false, VideoCodecType::KAv1),
+        ] {
+            cfg.bit_depth_10 = depth;
+            cfg.codec = codec;
+            assert_eq!(
+                Encoder::open(&cfg, 0, rotation).err().unwrap().to_string(),
+                "unsupported QSV mode"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Intel QSV and an active named Wayland output"]
+    async fn live_qsv_worker() -> Result<()> {
+        use crate::proto::ps_rpc::package_config::PackageType;
+        let output = std::env::var("PICO_PROBE_OUTPUT")?;
+        let (backend, device) =
+            crate::media::gpu::resolve_gpu(crate::media::encoder::EncoderBackend::Qsv, None)?;
+        let cfg = VideoEncoderConfig {
+            width: 900,
+            height: 1440,
+            device,
+            backend,
+            fps: 60,
+            bitrate_kbps: 4000,
+            codec: VideoCodecType::KH264,
+            ..Default::default()
+        };
+        let (ctrl, _) = mpsc::channel(1);
+        let (tx, mut rx) = mpsc::channel(8);
+        let sender = PeerSender::new(ctrl, tx, "local probe".into(), false);
+        let (quit, stop) = watch::channel(false);
+        let (force, mut keyframes) = mpsc::channel(1);
+        let worker = tokio::task::spawn_blocking(move || {
+            let mut index = 1;
+            run(
+                &output,
+                &cfg,
+                0,
+                sender,
+                Arc::new(AtomicU8::new(3)),
+                VideoPacketFormat {
+                    kind: PackageType::KRaw,
+                    legacy_dynamic: false,
+                },
+                stop,
+                &mut keyframes,
+                &mut index,
+            )
+        });
+        let received = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut count = 0;
+            while let Some(packet) = rx.recv().await {
+                ensure!(packet.channel == 3, "wrong QSV channel");
+                let key = is_keyframe_au(VideoCodecType::KH264, &packet.payload);
+                if count == 0 {
+                    ensure!(key, "missing initial IDR");
+                }
+                if count == 1 {
+                    force.send(()).await?;
+                }
+                if count >= 2 && key {
+                    return Ok(());
+                }
+                count += 1;
+            }
+            anyhow::bail!("QSV stopped before recovery")
+        })
+        .await;
+        let _ = quit.send(true);
+        worker.await??;
+        received?
+    }
+
+    #[test]
+    #[ignore = "needs a named Wayland output and matching Intel render node"]
+    fn live_qsv_dmabuf() -> Result<()> {
+        let output = std::env::var("PICO_PROBE_OUTPUT")?;
+        let (_, device) =
+            crate::media::gpu::resolve_gpu(crate::media::encoder::EncoderBackend::Qsv, None)?;
+        let rotation = super::super::capture::native_transform(
+            &super::super::backend::primary()
+                .output_transform(&output)
+                .context("transform")?,
+        )
+        .context("rotation")?;
+        for codec in [VideoCodecType::KH264, VideoCodecType::KH265] {
+            let (width, height) = if rotation % 2 == 1 {
+                (900, 1440)
+            } else {
+                (1728, 1080)
+            };
+            let cfg = VideoEncoderConfig {
+                width,
+                height,
+                device: device.clone(),
+                fps: 60,
+                bitrate_kbps: 4000,
+                codec,
+                ..Default::default()
+            };
+            let pad = 0;
+            let mut cap = Capture::open_qsv(&output, 60, device.as_deref().unwrap(), true)?;
+            let mut encoder = Encoder::open(&cfg, pad, rotation)?;
+            let start = Instant::now();
+            let mut arrivals = Vec::new();
+            let mut keys = 0;
+            let mut requested = false;
+            while start.elapsed() < Duration::from_secs(8) {
+                let Some(frame) = next_frame(&mut cap)? else {
+                    continue;
+                };
+                let force = !requested && arrivals.len() >= 75;
+                requested |= force;
+                if let Some(au) = encoder.encode(if force { None } else { Some(&frame) }, force)? {
+                    let key = is_keyframe_au(codec, au);
+                    if arrivals.is_empty() || force {
+                        assert!(key);
+                    }
+                    keys += usize::from(key);
+                    arrivals.push(Instant::now());
+                }
+            }
+            ensure!(arrivals.len() > 80 && keys >= 2, "no sustained QSV stream");
+            let mut gaps: Vec<_> = arrivals
+                .windows(2)
+                .map(|w| (w[1] - w[0]).as_micros())
+                .collect();
+            gaps.sort_unstable();
+            eprintln!(
+                "{output} {codec:?} {width}x{height}+{pad} DMA-BUF fps={:.2} p95_us={} over25ms={}/{} keys={keys}",
+                arrivals.len() as f64 / start.elapsed().as_secs_f64(),
+                gaps[gaps.len() * 95 / 100],
+                gaps.iter().filter(|&&n| n > 25000).count(),
+                gaps.len()
+            );
+        }
+        Ok(())
+    }
+}

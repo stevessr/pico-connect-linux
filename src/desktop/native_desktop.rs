@@ -268,21 +268,21 @@ impl Worker {
                 let gpu_cap=super::nvidia_budget::desktop_fps_cap(self.cfg.fps,budget_percent);
                 let ceiling=pacing.fps.min(gpu_cap);
                 let ch=self.channel.load(Ordering::Relaxed);
+                let pressure = if !dynamic_refresh || ch == 0 {
+                    Pressure::Unknown
+                } else if self.sender.is_usb() {
+                    Pressure::Healthy
+                } else {
+                    network_pressure(self.sender.video_network_feedback(&[ch]), budget_checked, 18_000)
+                };
                 let next = if dynamic_refresh {
-                    let pressure = if ch == 0 {
-                        Pressure::Unknown
-                    } else if self.sender.is_usb() {
-                        Pressure::Healthy
-                    } else {
-                        network_pressure(self.sender.video_network_feedback(&[ch]), budget_checked, 18_000)
-                    };
                     refresh.update(ceiling, pressure == Pressure::Busy, pressure == Pressure::Healthy)
                 } else { ceiling };
                 shared_cap=next;
                 if effective_fps != next {
                     effective_fps = next;
                     if let ActiveCapture::Wayland(w) = &mut cap { w.set_fps(next); }
-                    debug!(%output, fps = next, budget_percent, "{}", crate::i18n::tr("NVIDIA desktop shared GPU budget", "NVIDIA 桌面共享 GPU 预算"));
+                    debug!(%output, fps = next, local_fps = pacing.fps, gpu_cap, ?pressure, budget_percent, "{}", crate::i18n::tr("NVIDIA desktop shared GPU budget", "NVIDIA 桌面共享 GPU 预算"));
                 }
             }
             let mut frame = PwFrame { pixels: std::ptr::null(), len: 0, width: 0,
@@ -458,7 +458,10 @@ impl Worker {
                 need_idr=!done.accepted || self.channel.load(Ordering::Relaxed)!=done.channel;
                 if done.accepted {sent+=1;bytes_sent+=done.bytes;}else{rejected+=1;}
                 if report_at.elapsed()>=Duration::from_secs(5){
-                    debug!(%output,slots=2,zero_copy,sent,rejected,converted,encoded,partial_frames,ada_frames,overlap_frames,
+                    debug!(%output,channel=done.channel,slots=2,zero_copy,sent,rejected,converted,encoded,partial_frames,ada_frames,overlap_frames,
+                        local_fps=pacing.fps, preencode_skipped, capture_deferred, convert_max_us=convert_max_us as u64,
+                        converted_fps=converted as f64/report_at.elapsed().as_secs_f64(),
+                        accepted_fps=sent as f64/report_at.elapsed().as_secs_f64(),
                         snapshot_avg_us=(snapshot_total_us/u128::from(encoded.max(1))) as u64,
                         capture_fps=effective_fps,budget_percent,
                         convert_avg_us=(convert_us/u128::from(converted.max(1))) as u64,
@@ -567,6 +570,8 @@ impl Worker {
             if report_at.elapsed() >= Duration::from_secs(5) {
                 debug!(%output, channel, sent, skipped, preencode_skipped, capture_deferred, idrs, rejected,
                     partial_frames, ada_frames, ada_graph_frames, ada_scaled_frames, gpu_deferred, unbound_deferred, capture_fps = effective_fps, local_fps = pacing.fps, budget_percent,
+                    converted_fps=converted as f64/report_at.elapsed().as_secs_f64(),
+                    accepted_fps=sent as f64/report_at.elapsed().as_secs_f64(),
                     kbps = abr.current, target_kbps = self.cfg.bitrate_kbps,
                     actual_kbps = (bytes_sent * 8) / report_at.elapsed().as_millis().max(1) as u64,
                     convert_max_us = convert_max_us as u64,

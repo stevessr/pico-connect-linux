@@ -241,7 +241,7 @@ fn prefer_native_screencopy(backend: EncoderBackend) -> bool {
 }
 
 #[cfg(native_desktop)]
-fn native_transform(name: &str) -> Option<u32> {
+pub(super) fn native_transform(name: &str) -> Option<u32> {
     Some(match name {
         "Normal" => 0, "90" => 1, "180" => 2, "270" => 3,
         "Flipped" => 4, "Flipped90" => 5, "Flipped180" => 6, "Flipped270" => 7,
@@ -617,6 +617,37 @@ pub fn spawn_desktop_video_streamer(
         };
         let screencopy_output = managed_target.or(physical_output);
         let mut frame_index: u32 = 1;
+        #[cfg(native_qsv)]
+        if matches!(capture_source, CaptureSource::Auto | CaptureSource::Screencopy)
+            && cfg.backend == EncoderBackend::Qsv && cfg.device.is_some()
+            && !cfg.bit_depth_10 && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
+            && super::niri::active() && std::env::var_os("PICO_PW_NODE").is_none()
+            && ["PICO_NATIVE_DESKTOP", "PICO_NATIVE_DMABUF", "PICO_QSV_DMABUF"]
+                .iter().all(|key| std::env::var_os(key).is_none_or(|v| v != "0"))
+            && let Some(output) = screencopy_output.clone()
+            && !std::env::var("PICO_NATIVE_SHM_OUTPUTS").is_ok_and(|names|
+                names.split(',').any(|name| name.trim() == output))
+        {
+            let (config, tx, ch, stop) = (cfg.clone(), sender.clone(), video_channel.clone(), stop_rx.clone());
+            let worker = tokio::task::spawn_blocking(move || {
+                let result = super::native_qsv::run(&output, &config, pad_right, tx, ch,
+                    package_type, stop, &mut keyframe_rx, &mut frame_index);
+                (result, keyframe_rx, frame_index)
+            }).await;
+            match worker {
+                Ok((Ok(()), _, _)) => return,
+                Ok((Err(err), rx, next)) => {
+                    if *stop_rx.borrow() || stop_rx.has_changed().is_err() { return; }
+                    warn!(%display_id, %err, "QSV DMA-BUF unavailable; falling back to external encoder");
+                    keyframe_rx = rx;
+                    frame_index = next;
+                }
+                Err(err) => {
+                    warn!(%display_id, %err, "QSV desktop worker failed");
+                    return;
+                }
+            }
+        }
         #[cfg(native_desktop)]
         if matches!(capture_source, CaptureSource::Auto | CaptureSource::Screencopy)
             && cfg.device.is_none() && prefer_native_screencopy(cfg.backend) && !cfg.bit_depth_10
