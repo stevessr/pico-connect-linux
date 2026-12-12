@@ -599,7 +599,7 @@ impl Gui {
             return;
         };
         let resolution = pico_connect_linux::proto::ps_rpc::pico_connect::Resolution { width: width as f32, height: height as f32, scale: 1.0 };
-        if let Some(peer) = &self.st.connected_peer {
+        if let Some(peer) = self.st.desktop_peer().or(self.st.connected_peer.as_ref()) {
             if let Ok(mut st) = self.core.status.write() { st.display_resize_result = None; }
             h.send_tracking_cmd(TrackingControlCmd::ResizeVirtualDisplay { session_id: peer.session_id, display_id: id, resolution, fps });
             return;

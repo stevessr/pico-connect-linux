@@ -78,15 +78,15 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
         card
     };
 
-    // Headsets found on the network (read-only; the headset always initiates the connection).
-    let connected_ip = st
-        .connected_peer
-        .as_ref()
-        .and_then(|p| p.peer_addr.parse::<std::net::SocketAddr>().ok())
-        .map(|a| a.ip());
+    // Two Android packages can advertise the same IP with different TCP ports.
     let mut found = Vec::new();
     for peer in &st.discovered_peers {
-        let here = connected_ip == Some(peer.addr.ip());
+        let app = st
+            .connected_peers
+            .values()
+            .chain(st.connected_peer.iter())
+            .find(|p| !p.is_usb && p.peer_addr.parse().ok() == Some(peer.addr));
+        let here = app.is_some();
         let mut r = row()
             .w_full()
             .gap(12.0)
@@ -106,8 +106,18 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
             )
             .child(muted(k, peer.service_id.clone()).shrink().min_w(0.0).wrap())
             .child(spacer());
-        if here {
-            r = r.child(pill(k, s.t("已连接", "Connected"), Tone::Good));
+        if let Some(app) = app {
+            if app.desktop_streaming {
+                r = r.child(pill(k, s.t("桌面", "Desktop"), Tone::Good));
+            }
+            if app.vr_streaming {
+                r = r.child(pill(k, "SteamVR", Tone::Good));
+            }
+            if !app.desktop_streaming && !app.vr_streaming {
+                r = r.child(pill(k, s.t("已连接", "Connected"), Tone::Good));
+            }
+        } else if st.wifi_links.contains(&peer.addr) {
+            r = r.child(pill(k, s.t("待连接", "Standby"), Tone::Good));
         }
         r = r.child(tag(k, peer.method));
         found.push(row_pad(r).key(format!("peer-{}", peer.addr)));

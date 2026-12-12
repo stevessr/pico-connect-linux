@@ -1,6 +1,6 @@
 //! Shared server runtime controller used by both `pico-connect-linux` CLI and `pico-connect-gui`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
@@ -85,6 +85,7 @@ pub(crate) fn decide_connection_action(
         (Some(TransportKind::Tcp), TransportKind::Usb, NetworkPriority::WirelessFirst) => {
             ConnectionAction::Reject
         }
+        (Some(TransportKind::Tcp), TransportKind::Tcp, _) => ConnectionAction::Accept,
         (Some(_), _, _) => ConnectionAction::Replace,
     }
 }
@@ -95,26 +96,28 @@ pub(crate) fn should_auto_dial_discovered(
 ) -> bool {
     match priority {
         NetworkPriority::WiredOnly => false,
-        NetworkPriority::WiredFirst => active.is_none(),
-        NetworkPriority::WirelessFirst => !matches!(active, Some(TransportKind::Tcp)),
-        NetworkPriority::WirelessOnly => !matches!(active, Some(TransportKind::Tcp)),
+        NetworkPriority::WiredFirst => active != Some(TransportKind::Usb),
+        NetworkPriority::WirelessFirst | NetworkPriority::WirelessOnly => true,
     }
 }
 
+// Bound idle transports too: a discovery advert is not a streaming request.
+const MAX_WIFI_PEERS: usize = 8;
+
 struct ActiveSession {
     kind: TransportKind,
+    endpoint: Option<SocketAddr>,
     stop_tx: watch::Sender<bool>,
     join: tokio::task::JoinHandle<()>,
 }
 
-async fn preempt_active_session(active: &mut Option<ActiveSession>) {
-    if let Some(prev) = active.take() {
-        if !prev.join.is_finished() {
-            let _ = prev.stop_tx.send(true);
-            let _ = tokio::time::timeout(Duration::from_secs(3), prev.join).await;
-        } else {
-            let _ = prev.join.await;
-        }
+async fn preempt_sessions(sessions: &mut Vec<ActiveSession>) {
+    for session in sessions.iter() {
+        let _ = session.stop_tx.send(true);
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    for session in sessions.drain(..) {
+        let _ = tokio::time::timeout_at(deadline, session.join).await;
     }
 }
 
@@ -243,6 +246,13 @@ pub struct RuntimeState {
     pub listening_port: u16,
     pub connected_peer: Option<ConnectedPeerInfo>,
     pub discovered_peers: Vec<DiscoveredPeer>,
+    /// connected_peer is the tracking/telemetry focus; keep every connected app separately.
+    pub connected_peers: HashMap<u64, ConnectedPeerInfo>,
+    pub wifi_links: HashSet<SocketAddr>,
+    pub(crate) vr_reservation: Option<u64>,
+    pub(crate) desktop_slot: Arc<tokio::sync::Semaphore>,
+    pub(crate) vr_slot: Arc<tokio::sync::Semaphore>,
+    discovery_seen: HashMap<SocketAddr, std::time::Instant>,
     pub steamvr_driver_connected: bool,
     pub pch_active: bool,
     pub pch_portal_status: String,
@@ -275,6 +285,12 @@ impl Default for RuntimeState {
             listening_port: 0,
             connected_peer: None,
             discovered_peers: Vec::new(),
+            connected_peers: HashMap::new(),
+            wifi_links: HashSet::new(),
+            vr_reservation: None,
+            desktop_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            vr_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            discovery_seen: HashMap::new(),
             steamvr_driver_connected: false,
             pch_active: false,
             pch_portal_status: "Inactive".to_string(),
@@ -365,18 +381,61 @@ impl RuntimeState {
         self.logs.push_back(line);
     }
 
-    /// Record a discovered headset. The HMD listens on a new port (and service id) every time it
-    /// restarts its service, so entries are keyed by IP and keep the latest announcement.
+    pub fn desktop_peer(&self) -> Option<&ConnectedPeerInfo> {
+        self.connected_peers
+            .values()
+            .find(|p| p.desktop_streaming)
+            .or_else(|| self.connected_peer.as_ref().filter(|p| p.desktop_streaming))
+    }
+
+    pub(crate) fn refresh_focus(&mut self) {
+        // An idle connection must not redirect telemetry, tracking or haptics.
+        let next = self
+            .connected_peers
+            .values()
+            .min_by_key(|p| {
+                (
+                    self.vr_reservation != Some(p.session_id),
+                    !p.vr_streaming,
+                    !p.desktop_streaming,
+                    p.session_id,
+                )
+            })
+            .cloned();
+        if self.connected_peer.as_ref().map(|p| p.session_id) != next.as_ref().map(|p| p.session_id)
+        {
+            let desktop = self.desktop_telemetry.take();
+            let resize = self.display_resize_result.take();
+            self.clear_telemetry();
+            if self.connected_peers.values().any(|p| p.desktop_streaming) {
+                self.desktop_telemetry = desktop;
+                self.display_resize_result = resize;
+            }
+        }
+        self.connected_peer = next;
+    }
+
+    /// Multiple services may share an IP but listen on different ports.
     pub fn add_discovered_peer(&mut self, peer: DiscoveredPeer) {
-        if let Some(existing) = self
+        self.discovery_seen
+            .insert(peer.addr, std::time::Instant::now());
+        if let Some(old) = self
             .discovered_peers
             .iter_mut()
-            .find(|p| p.addr.ip() == peer.addr.ip())
+            .find(|p| p.addr == peer.addr)
         {
-            *existing = peer;
+            *old = peer;
         } else {
             self.discovered_peers.push(peer);
         }
+    }
+
+    fn expire_discovery(&mut self, now: std::time::Instant) {
+        self.discovery_seen.retain(|addr, at| {
+            self.wifi_links.contains(addr) || now.duration_since(*at) < Duration::from_secs(15)
+        });
+        self.discovered_peers
+            .retain(|p| self.discovery_seen.contains_key(&p.addr));
     }
 }
 
@@ -414,6 +473,16 @@ impl RuntimeHandle {
         }
         if !already_stopped && let Ok(mut st) = self.status.write() {
             st.running = false;
+            if let Some(peer) = &st.connected_peer {
+                self.vr_hub.release(peer.session_id);
+                self.vr_hub.reset_tracking_inputs();
+                self.vr_hub.reset_device_batteries();
+            }
+            st.connected_peers.clear();
+            st.vr_reservation = None;
+            st.wifi_links.clear();
+            st.discovered_peers.clear();
+            st.discovery_seen.clear();
             st.connected_peer = None;
             st.clear_telemetry();
             let before = st.displays.len();
@@ -852,15 +921,11 @@ pub async fn start_server_runtime(
         let tcp_reconnect_registry = TcpReconnectRegistry::new();
         let (tcp_ready_tx, mut tcp_ready_rx) =
             mpsc::channel::<(PeerSender, mpsc::Receiver<TransportPacket>, bool, Option<SocketAddr>)>(16);
-        let mut active_session: Option<ActiveSession> = None;
-
-        let refresh_active = |active: &mut Option<ActiveSession>| -> Option<TransportKind> {
-            if let Some(s) = active.as_ref()
-                && s.join.is_finished()
-            {
-                let _ = active.take();
-            }
-            active.as_ref().map(|s| s.kind)
+        let mut sessions = Vec::<ActiveSession>::new();
+        let mut sweep = tokio::time::interval(Duration::from_secs(3));
+        let refresh_active = |sessions: &mut Vec<ActiveSession>| {
+            sessions.retain(|s| !s.join.is_finished());
+            sessions.first().map(|s| s.kind)
         };
 
         let effective_priority = |cfg_lock: &Arc<RwLock<ServerConfig>>| -> NetworkPriority {
@@ -878,15 +943,20 @@ pub async fn start_server_runtime(
                 res = stop_rx.changed() => {
                     if res.is_err() || *stop_rx.borrow() {
                         info!("{}", crate::i18n::tr("stopping PICO Connect runtime loop", "正在停止 PICO Connect 运行时主循环"));
-                        if let Some(prev) = active_session.take() {
-                            let _ = prev.stop_tx.send(true);
-                        }
+                        preempt_sessions(&mut sessions).await;
                         break;
+                    }
+                }
+                _ = sweep.tick() => {
+                    refresh_active(&mut sessions);
+                    if let Ok(mut st) = status.write() {
+                        st.wifi_links = sessions.iter().filter_map(|s| s.endpoint).collect();
+                        st.expire_discovery(std::time::Instant::now());
                     }
                 }
                 Some((usb_sender, usb_pkt_rx)) = usb_rx.recv() => {
                     let priority = effective_priority(&live_cfg);
-                    let active_kind = refresh_active(&mut active_session);
+                    let active_kind = refresh_active(&mut sessions);
                     match decide_connection_action(priority, active_kind, TransportKind::Usb) {
                         ConnectionAction::Reject => {
                             info!(
@@ -903,11 +973,12 @@ pub async fn start_server_runtime(
                                 "{}",
                                 crate::i18n::tr("switching active session to wired USB connection", "正在将当前会话切换至有线 USB 连接")
                             );
-                            preempt_active_session(&mut active_session).await;
+                            preempt_sessions(&mut sessions).await;
                         }
                         ConnectionAction::Accept => {}
                     }
 
+                    if let Ok(mut st) = status.write() { st.wifi_links.clear(); }
                     let mut cur_cfg = live_cfg.read().unwrap().clone();
                     // Rotate BOTH `service_id` and `device_id` on every new USB session:
                     // the headset's PICO Connect UI keys its USB PC entry & connection state by
@@ -940,15 +1011,25 @@ pub async fn start_server_runtime(
                     let join = tokio::spawn(async move {
                         sess.run(usb_pkt_rx, true).await;
                     });
-                    active_session = Some(ActiveSession {
+                    sessions.push(ActiveSession {
                         kind: TransportKind::Usb,
+                        endpoint: None,
                         stop_tx: sess_stop_tx,
                         join,
                     });
                 }
                 Some((tcp_sender, tcp_rx, initiate_handshake, dialed_addr)) = tcp_ready_rx.recv() => {
                     let priority = effective_priority(&live_cfg);
-                    let active_kind = refresh_active(&mut active_session);
+                    let active_kind = refresh_active(&mut sessions);
+                    let endpoint = dialed_addr.or_else(|| tcp_sender.peer_addr().parse().ok());
+                    if sessions.len() >= MAX_WIFI_PEERS
+                        || sessions.iter().any(|s| endpoint.is_some() && s.endpoint == endpoint)
+                    {
+                        if let Some(addr) = dialed_addr && let Ok(mut set) = dialed_peers.lock() {
+                            set.remove(&addr);
+                        }
+                        continue;
+                    }
                     match decide_connection_action(priority, active_kind, TransportKind::Tcp) {
                         ConnectionAction::Reject => {
                             info!(
@@ -972,11 +1053,14 @@ pub async fn start_server_runtime(
                                     crate::i18n::tr("switching active session to wireless TCP connection", "正在将当前会话切换至无线 TCP 连接")
                                 );
                             }
-                            preempt_active_session(&mut active_session).await;
+                            preempt_sessions(&mut sessions).await;
                         }
                         ConnectionAction::Accept => {}
                     }
 
+                    if let Some(addr) = endpoint && let Ok(mut st) = status.write() {
+                        st.wifi_links.insert(addr);
+                    }
                     let cur_cfg = live_cfg.read().unwrap().clone();
                     let (sess_stop_tx, sess_stop_rx) = watch::channel(false);
                     let sess = PeerSession::with_runtime(
@@ -1000,8 +1084,9 @@ pub async fn start_server_runtime(
                             set.remove(&addr);
                         }
                     });
-                    active_session = Some(ActiveSession {
+                    sessions.push(ActiveSession {
                         kind: TransportKind::Tcp,
+                        endpoint,
                         stop_tx: sess_stop_tx,
                         join,
                     });
@@ -1035,16 +1120,18 @@ pub async fn start_server_runtime(
                     }
                 }
                 Some(peer) = disc_rx.recv() => {
-                    if let Ok(mut guard) = status.write() {
-                        guard.add_discovered_peer(peer.clone());
+                    if let Ok(mut st) = status.write() {
+                        st.add_discovered_peer(peer.clone());
                     }
                     let priority = effective_priority(&live_cfg);
-                    let active_kind = refresh_active(&mut active_session);
+                    let active_kind = refresh_active(&mut sessions);
                     let should_dial = auto_dial_discovered
                         && should_auto_dial_discovered(priority, active_kind)
+                        && sessions.len() < MAX_WIFI_PEERS
+                        && !sessions.iter().any(|s| s.endpoint == Some(peer.addr))
                         && dialed_peers
                             .lock()
-                            .map(|mut set| set.insert(peer.addr))
+                            .map(|mut set| set.len() < MAX_WIFI_PEERS && set.insert(peer.addr))
                             .unwrap_or(false);
                     if should_dial {
                         info!(
@@ -1093,7 +1180,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn discovered_peers_are_merged_by_ip() {
+    fn discovery_keeps_coexisting_ports_merges_transports_and_expires_stale_entries() {
         let mut st = RuntimeState::default();
         let peer = |id: &str, addr: &str, method| DiscoveredPeer {
             service_id: id.to_string(),
@@ -1103,8 +1190,12 @@ mod tests {
         st.add_discovered_peer(peer("hmd_a", "192.168.1.5:34621", "udp_broadcast"));
         st.add_discovered_peer(peer("hmd_b", "192.168.1.5:40305", "mdns"));
         st.add_discovered_peer(peer("hmd_c", "192.168.1.6:40305", "mdns"));
-        assert_eq!(st.discovered_peers.len(), 2);
-        assert_eq!(st.discovered_peers[0].service_id, "hmd_b");
+        st.add_discovered_peer(peer("hmd_b", "192.168.1.5:40305", "udp_broadcast"));
+        assert_eq!(st.discovered_peers.len(), 3);
+        assert_eq!(st.discovered_peers[1].method, "udp_broadcast");
+        st.wifi_links.insert(st.discovered_peers[1].addr);
+        st.expire_discovery(std::time::Instant::now() + Duration::from_secs(16));
+        assert_eq!(st.discovered_peers.len(), 1);
         assert_eq!(st.discovered_peers[0].addr.port(), 40305);
     }
 
@@ -1119,20 +1210,24 @@ mod tests {
         use NetworkPriority::*;
         use TransportKind::*;
 
+        for priority in [WiredFirst, WirelessFirst, WirelessOnly] {
+            assert_eq!(decide_connection_action(priority, Some(Tcp), Tcp), Accept);
+            assert!(should_auto_dial_discovered(priority, Some(Tcp)));
+        }
         // WiredFirst: USB preempts TCP; TCP rejected while USB active; TCP allowed when idle.
         assert_eq!(decide_connection_action(WiredFirst, None, Usb), Accept);
         assert_eq!(decide_connection_action(WiredFirst, None, Tcp), Accept);
         assert_eq!(decide_connection_action(WiredFirst, Some(Tcp), Usb), Replace);
         assert_eq!(decide_connection_action(WiredFirst, Some(Usb), Tcp), Reject);
         assert!(!should_auto_dial_discovered(WiredFirst, Some(Usb)));
-        assert!(!should_auto_dial_discovered(WiredFirst, Some(Tcp)));
+        assert!(should_auto_dial_discovered(WiredFirst, Some(Tcp)));
         assert!(should_auto_dial_discovered(WiredFirst, None));
 
         // WirelessFirst: TCP preempts USB; USB rejected while TCP active.
         assert_eq!(decide_connection_action(WirelessFirst, Some(Usb), Tcp), Replace);
         assert_eq!(decide_connection_action(WirelessFirst, Some(Tcp), Usb), Reject);
         assert!(should_auto_dial_discovered(WirelessFirst, Some(Usb)));
-        assert!(!should_auto_dial_discovered(WirelessFirst, Some(Tcp)));
+        assert!(should_auto_dial_discovered(WirelessFirst, Some(Tcp)));
 
         // WiredOnly / WirelessOnly
         assert_eq!(decide_connection_action(WiredOnly, None, Tcp), Reject);

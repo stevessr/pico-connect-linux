@@ -1136,6 +1136,25 @@ impl VirtualInputDevice {
                 )
             );
         }
+        Self::with_backend(file, pointer, touch_config, native_pointer && want_touch)
+    }
+
+    /// Discovery-only sessions must not create virtual keyboards or touchscreens.
+    pub(crate) fn inactive() -> Self {
+        Self::with_backend(
+            None,
+            Box::new(UinputPointer::default()),
+            TouchConfig::default(),
+            false,
+        )
+    }
+
+    fn with_backend(
+        file: Option<File>,
+        pointer: Box<dyn PointerBackend>,
+        touch_config: TouchConfig,
+        want_touch: bool,
+    ) -> Self {
         Self {
             file,
             pointer,
@@ -1151,7 +1170,7 @@ impl VirtualInputDevice {
             joystick: JoystickScroller::from_env(),
             last_scroll_log: None,
             pending: Vec::with_capacity(8),
-            touch: (native_pointer && want_touch)
+            touch: want_touch
                 .then(|| {
                     Touchscreen::open()
                         .map_err(|e| warn!(err = %e, "{}", crate::i18n::tr("native touch unavailable", "原生触摸不可用")))

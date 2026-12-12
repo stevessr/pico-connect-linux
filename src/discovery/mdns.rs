@@ -1,7 +1,8 @@
-//! mDNS / DNS-SD discovery matching `ps_service::DnssdServiceMac` (`_picoxrss2._tcp`).
+//! Advertise the PC service and browse both generations of PICO headset DNS-SD.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use tokio::sync::{mpsc, watch};
@@ -10,6 +11,29 @@ use tracing::{debug, info, warn};
 use super::DiscoveredPeer;
 
 pub const MDNS_SERVICE_TYPE: &str = "_picoxrss2._tcp.local.";
+
+// NetworkDiscoveryUtil.start() in the 10.6.6 Android client uses the older name.
+const LEGACY_TYPE: &str = "_picoxrss._tcp.local.";
+
+fn resolved_peers(info: &ServiceInfo, local: &str) -> Vec<DiscoveredPeer> {
+    let id = info.get_fullname().split('.').next().unwrap_or_default();
+    if id.is_empty()
+        || id == local
+        || id.starts_with("xre_")
+        || info.get_port() == 0
+        || (info.get_type() == LEGACY_TYPE && !id.starts_with("hmd_"))
+    {
+        return Vec::new();
+    }
+    info.get_addresses_v4()
+        .into_iter()
+        .map(|ip| DiscoveredPeer {
+            service_id: id.to_owned(),
+            addr: SocketAddr::new((*ip).into(), info.get_port()),
+            method: "mdns",
+        })
+        .collect()
+}
 
 /// Advertise our local TCP service and browse for PICO headsets over mDNS (cleanly shut down on stop).
 pub fn spawn_mdns_discovery(
@@ -56,54 +80,83 @@ pub fn spawn_mdns_discovery(
             );
         }
 
-        let receiver = match mdns.browse(MDNS_SERVICE_TYPE) {
-            Ok(r) => r,
-            Err(e) => {
-                warn!(err = %e, "{}", crate::i18n::tr("mDNS browse failed", "mDNS 浏览发现失败"));
-                let _ = mdns.shutdown();
-                return;
-            }
-        };
-
-        loop {
-            if *stop_rx.borrow() || !stop_rx.has_changed().is_ok() || discovered_tx.is_closed() {
-                break;
-            }
-            match receiver.recv_timeout(Duration::from_millis(500)) {
-                Ok(ServiceEvent::ServiceResolved(info)) => {
-                    let fullname = info.get_fullname();
-                    let instance_id = fullname
-                        .split('.')
-                        .next()
-                        .unwrap_or(fullname)
-                        .to_string();
-                    if instance_id == local_service_id || instance_id.starts_with("xre_") {
-                        continue;
+        let receivers: Vec<_> = [MDNS_SERVICE_TYPE, LEGACY_TYPE]
+            .into_iter()
+            .filter_map(|ty| {
+                mdns.browse(ty)
+                    .map_err(|e| {
+                        warn!(service_type = ty, err = %e, "mDNS browse failed");
+                    })
+                    .ok()
+            })
+            .collect();
+        // mDNS can resolve only once. Keep those endpoints available for re-dial
+        // until the daemon receives a goodbye or expires their DNS records.
+        let mut services = HashMap::new();
+        let mut refresh = Instant::now();
+        while !*stop_rx.borrow()
+            && stop_rx.has_changed().is_ok()
+            && !discovered_tx.is_closed()
+            && receivers.iter().any(|r| !r.is_disconnected())
+        {
+            for receiver in &receivers {
+                match receiver.recv_timeout(Duration::from_millis(125)) {
+                    Ok(ServiceEvent::ServiceResolved(info)) => {
+                        let peers = resolved_peers(&info, &local_service_id);
+                        for peer in &peers {
+                            let _ = discovered_tx.try_send(peer.clone());
+                        }
+                        services.insert(info.get_fullname().to_owned(), peers);
                     }
-                    let port = info.get_port();
-                    for ip in info.get_addresses_v4() {
-                        let addr = SocketAddr::new(std::net::IpAddr::V4(*ip), port);
-                        debug!(peer_id = %instance_id, addr = %addr, "{}", crate::i18n::tr("discovered PICO peer via mDNS", "通过 mDNS 发现 PICO 对端"));
-                        let _ = discovered_tx.try_send(DiscoveredPeer {
-                            service_id: instance_id.clone(),
-                            addr,
-                            method: "mdns",
-                        });
+                    Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
+                        services.remove(&fullname);
                     }
+                    _ => {}
                 }
-                Ok(_) => {}
-                Err(_) => {
-                    if receiver.is_disconnected()
-                        || *stop_rx.borrow()
-                        || stop_rx.has_changed().is_err()
-                    {
-                        break;
-                    }
+            }
+            if refresh.elapsed() >= Duration::from_secs(4) {
+                for peer in services.values().flatten() {
+                    let _ = discovered_tx.try_send(peer.clone());
                 }
+                refresh = Instant::now();
             }
         }
-
         let _ = mdns.shutdown();
-        debug!("{}", crate::i18n::tr("mDNS discovery daemon shut down", "mDNS 发现服务已停止"));
+        debug!(
+            "{}",
+            crate::i18n::tr("mDNS discovery daemon shut down", "mDNS 发现服务已停止")
+        );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_headset_preserves_the_handshake_id() {
+        let info = ServiceInfo::new(
+            LEGACY_TYPE,
+            "hmd_example",
+            "example.local.",
+            "192.0.2.4",
+            42929,
+            None,
+        )
+        .unwrap();
+        let peers = resolved_peers(&info, "xre_local");
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].addr, "192.0.2.4:42929".parse().unwrap());
+        assert_eq!(peers[0].service_id, "hmd_example");
+        assert_eq!(peers[0].method, "mdns");
+        assert!(resolved_peers(&info, "hmd_example").is_empty());
+        for ty in [LEGACY_TYPE, MDNS_SERVICE_TYPE] {
+            let pc =
+                ServiceInfo::new(ty, "xre_other", "pc.local.", "192.0.2.3", 56137, None).unwrap();
+            assert!(resolved_peers(&pc, "xre_local").is_empty());
+            let hmd =
+                ServiceInfo::new(ty, "hmd_stock", "vr.local.", "192.0.2.4", 35619, None).unwrap();
+            assert_eq!(resolved_peers(&hmd, "xre_local")[0].method, "mdns");
+        }
+    }
 }

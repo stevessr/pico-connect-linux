@@ -13,7 +13,7 @@
 | Controller A / X | Right button (held as long as the button) |
 | Controller thumbstick | Mouse wheel: whole notches, faster the further it is pushed |
 | Headset on-screen keyboard | Maps the keys sent by PicoIME to the PC |
-| Bluetooth keyboard paired to the headset | The stock 10.6.6 desktop does not forward ordinary physical keys; see the experimental companion patch below |
+| Bluetooth keyboard paired to the headset | The stock 10.6.6 desktop does not forward ordinary physical keys; pair the keyboard directly with the PC |
 
 Change **Desktop & Input → Controller & mouse → Cursor policy** at any time. The GUI saves the selection
 and applies it immediately, independently of the input tuning override.
@@ -34,11 +34,16 @@ The stock 10.6.6 desktop examined here turns only PicoIME private commands into 
 Enabling PCH or changing the Linux key map cannot supply missing events. The 10.6.7 PC SDK
 does not establish what the headset sends. See the [protocol evidence](PROTOCOL_PROFILES.md#headset-bluetooth-keyboards-106x).
 
-The [experimental patch and manual test](../headset-keyboard/README.md) use a separately signed
-companion, not a replacement system app or IME. Connect with that client, focus the streamed desktop,
-then try `Shift+A` and holding Backspace in an empty editor. The updated host logs
-`HMD InputDeviceEvent: kInputDeviceKeyboardUInput` on the first received key down of that type.
-Check actual typing and key release separately. Input must not continue after leaving the desktop.
+## Multiple wireless clients
+
+**Overview → Discovered headsets** distinguishes IP **and port**.
+Ports can change. Standby means a TCP link, not an active stream. Up to eight wireless
+links can coexist; USB/Wi-Fi priority still applies.
+
+Desktop and SteamVR each have one independent owner. One client can use both, or two
+clients can split them. All desktop windows belong to the same client. A competing request
+does not take over the stream. Stop the relevant stream (the last window for desktop)
+or disconnect its owner, then retry from the other app.
 
 ## Touch input (KDE)
 

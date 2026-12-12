@@ -18,6 +18,9 @@ use super::DiscoveredPeer;
 use crate::proto::ps_service::BroadcastMessage;
 
 pub const BROADCAST_PASSWORD: &str = "PicoStreamingServiceDiscoveryBroadcast000";
+// The 10.6.6 BroadcastServer expires a service after 1500 ms. A two-second
+// cadence makes the PC disappear between broadcasts, even with perfect Wi-Fi.
+const ANNOUNCE_INTERVAL: Duration = Duration::from_millis(500);
 pub const BROADCAST_PORTS: &[u16] = &[61375, 61537, 61735];
 
 fn bind_reusable_udp(port: u16) -> anyhow::Result<UdpSocket> {
@@ -101,7 +104,8 @@ pub fn spawn_udp_broadcast_discovery(
             };
             let announce_bytes = announce.encode_to_vec();
 
-            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            let mut interval = tokio::time::interval(ANNOUNCE_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut buf = vec![0u8; 4096];
 
             loop {

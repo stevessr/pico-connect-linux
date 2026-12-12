@@ -667,6 +667,19 @@ mod tests {
     }
 
     #[test]
+    fn coexisting_services_render_as_two_endpoints() {
+        let mut rt = scene("overview");
+        let mut peer = rt.state.st.discovered_peers[0].clone();
+        peer.addr.set_port(42929);
+        peer.method = "mdns";
+        rt.state.st.wifi_links.insert(peer.addr);
+        rt.state.st.add_discovered_peer(peer);
+        settle(&mut rt);
+        assert!(rt.find("peer-192.168.1.42:54321").is_some());
+        assert!(rt.find("peer-192.168.1.42:42929").is_some());
+    }
+
+    #[test]
     fn service_actions_and_profile_replacement_require_explicit_confirmation() {
         let mut rt = scene("stream");
         settle(&mut rt);

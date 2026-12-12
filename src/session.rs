@@ -19,6 +19,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
+// 10.6.6 starts reading TCP before PeerServiceManager registers the new socket.
+// An immediate cmd 101 can succeed while both switch proxies fail to attach.
+const TCP_REGISTRATION_GRACE: Duration = Duration::from_millis(150);
+const TCP_SWITCH_TIMEOUT: Duration = Duration::from_secs(5);
+
 use bytes::Bytes;
 use prost::Message;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -965,9 +970,20 @@ struct AddVirtualDisplayDone {
     res: Result<(DisplayInfo, Option<u32>), String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Desktop,
+    SteamVr,
+}
+
 /// Manages a single connected PICO XR headset over TCP or USB.
 pub struct PeerSession {
     session_id: u64,
+    // One permit per role, not per display or TCP link. Dropping a failed
+    // session also releases its permits without requiring a disconnect RPC.
+    desktop_control: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    vr_control: Option<tokio::sync::OwnedSemaphorePermit>,
+    vr_setup_until: Option<Instant>,
     cfg: ServerConfig,
     sender: PeerSender,
     vr_hub: Arc<VrTrackingHub>,
@@ -1094,22 +1110,13 @@ impl PeerSession {
             .as_ref()
             .and_then(|s| s.read().ok().map(|g| g.displays.clone()))
             .unwrap_or_default();
-        let mut input = VirtualInputDevice::try_open_with_touch(TouchConfig {
-            enabled: cfg.touch_enabled,
-            output: cfg.touch_output.clone(),
-        });
-        if let Some(tuning) = &cfg.desktop_input_tuning { input.apply_input_tuning(tuning); }
-        if let Some(policy) = cfg.cursor_policy {
-            input.set_cursor_policy(policy);
-        }
-        input.set_back_button_key(cfg.back_button_key);
-        input.set_layout(&initial_displays);
-        if cfg.desktop_touch {
-            input.switch_touch_mode(true, &initial_displays);
-        }
+        let input = VirtualInputDevice::inactive();
         let (vdisp_done_tx, vdisp_done_rx) = mpsc::unbounded_channel();
         Self {
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
+            desktop_control: None,
+            vr_control: None,
+            vr_setup_until: None,
             cfg,
             sender,
             vr_hub,
@@ -1157,7 +1164,7 @@ impl PeerSession {
             active_audio: None,
             active_audio_streams: Vec::new(),
             audio_paused: Arc::new(AtomicBool::new(false)),
-            cursor_observer: CursorStyleObserver::try_open(),
+            cursor_observer: None,
             video_tx_channels: HashMap::new(),
             audio_tx_channels: HashMap::new(),
             vr_driver_width: vr_w,
@@ -1239,6 +1246,7 @@ impl PeerSession {
         self.vr_driver_height = eff_h;
         self.vr_driver_fps = eff_fps;
         self.vr_config_dirty = false;
+        if !self.tracking_focus() { return; }
         self.vr_hub.set_render_resolution(eff_w, eff_h);
         self.vr_hub.set_dp_mode(dp_mode, self.cfg.dpvr_rotation);
         self.vr_hub.set_refresh_rate(eff_fps as f32);
@@ -1267,6 +1275,7 @@ impl PeerSession {
         self.input.set_layout(&self.displays);
         if let Some(st) = &self.status
             && let Ok(mut guard) = st.write()
+            && guard.desktop_peer().is_none_or(|p| p.session_id == self.session_id)
         {
             guard.displays = self.displays.clone();
             guard.displays_revision = guard.displays_revision.wrapping_add(1);
@@ -1332,11 +1341,82 @@ impl PeerSession {
         .await
     }
 
+    fn open_desktop_input(&mut self) {
+        let mut input = VirtualInputDevice::try_open_with_touch(TouchConfig {
+            enabled: self.cfg.touch_enabled,
+            output: self.cfg.touch_output.clone(),
+        });
+        if let Some(tuning) = &self.cfg.desktop_input_tuning {
+            input.apply_input_tuning(tuning);
+        }
+        if let Some(policy) = self.cfg.cursor_policy {
+            input.set_cursor_policy(policy);
+        }
+        input.set_back_button_key(self.cfg.back_button_key);
+        input.set_layout(&self.displays);
+        if self.cfg.desktop_touch {
+            input.switch_touch_mode(true, &self.displays);
+        }
+        self.input = input;
+        self.cursor_observer = CursorStyleObserver::try_open();
+    }
+
+    fn tracking_focus(&self) -> bool {
+        self.app_connected && self.vr_hub.held_by(self.session_id)
+    }
+
+    fn try_control(&mut self, role: Control) -> bool {
+        if !self.app_connected || self.closing {
+            return false;
+        }
+        let Some(status) = &self.status else {
+            return true;
+        };
+        if role == Control::SteamVr {
+            if self.vr_control.is_none() {
+                let Ok(st) = status.read() else { return false };
+                let Ok(permit) = st.vr_slot.clone().try_acquire_owned() else {
+                    return false;
+                };
+                self.vr_control = Some(permit);
+                drop(st);
+                self.update_connected_status();
+                self.sync_controller_model();
+                self.apply_headset_render_resolution();
+            }
+            // Launch/initialize can precede the first frame. Do not leave
+            // the driver reserved forever if the client abandons setup.
+            self.vr_setup_until = Some(Instant::now() + Duration::from_secs(45));
+        } else if self.desktop_control.is_none() {
+            let Ok(st) = status.read() else { return false };
+            let Ok(permit) = st.desktop_slot.clone().try_acquire_owned() else {
+                return false;
+            };
+            self.desktop_control = Some(Arc::new(permit));
+        }
+        true
+    }
+
+    fn release_vr_control(&mut self) {
+        self.vr_setup_until = None;
+        if let Some(_permit) = self.vr_control.take() {
+            self.update_connected_status();
+        }
+    }
+
+    fn release_idle_desktop(&mut self) {
+        if self.active_desktop.is_empty() && self.desktop_control.is_some() {
+            self.release_pch_on_disconnect();
+            self.input = VirtualInputDevice::inactive();
+            self.cursor_observer = None;
+            self.desktop_control = None;
+        }
+    }
+
     fn update_connected_status(&self) {
         if !self.app_connected || self.closing {
             return;
         }
-        self.vr_hub.claim(self.session_id);
         if let Some(st) = &self.status
             && let Ok(mut guard) = st.write()
         {
@@ -1346,20 +1426,46 @@ impl PeerSession {
                 .map(|d| (d.device_name.clone(), d.device_os_type.clone()))
                 .unwrap_or_else(|| ("PICO HMD".to_string(), "Android".to_string()));
             let hmd_model = crate::headset::HeadsetModel::from_device_name(&hmd_name);
-            if guard.connected_peer.as_ref().map(|p| p.session_id) != Some(self.session_id) {
-                guard.clear_telemetry();
+            if self.vr_control.is_some() {
+                guard.vr_reservation = Some(self.session_id);
+            } else if guard.vr_reservation == Some(self.session_id) {
+                guard.vr_reservation = None;
             }
-            guard.connected_peer = Some(ConnectedPeerInfo {
-                session_id: self.session_id,
-                protocol_version: self.cfg.reported_app_version(Some(&hmd_name)).to_owned(),
-                hmd_name,
-                hmd_model,
-                hmd_os,
-                peer_addr: self.sender.peer_addr().to_string(),
-                is_usb: self.sender.is_usb(),
-                desktop_streaming: !self.active_desktop.is_empty(),
-                vr_streaming: self.active_vr.is_some(),
-            });
+            guard.connected_peers.insert(
+                self.session_id,
+                ConnectedPeerInfo {
+                    session_id: self.session_id,
+                    protocol_version: self.cfg.reported_app_version(Some(&hmd_name)).to_owned(),
+                    hmd_name,
+                    hmd_model,
+                    hmd_os,
+                    peer_addr: self.sender.peer_addr().to_string(),
+                    is_usb: self.sender.is_usb(),
+                    desktop_streaming: !self.active_desktop.is_empty(),
+                    vr_streaming: self.active_vr.is_some(),
+                },
+            );
+            self.refresh_tracking_focus(&mut guard);
+        } else if self.status.is_none() {
+            self.vr_hub.claim(self.session_id);
+        }
+    }
+
+    fn refresh_tracking_focus(&self, st: &mut RuntimeState) {
+        let old = st.connected_peer.as_ref().map(|p| p.session_id);
+        st.refresh_focus();
+        let next = st.connected_peer.as_ref();
+        if old == next.map(|p| p.session_id) {
+            return;
+        }
+        if let Some(id) = old {
+            self.vr_hub.release(id);
+            self.vr_hub.reset_tracking_inputs();
+            self.vr_hub.reset_device_batteries();
+        }
+        if let Some(peer) = next {
+            self.vr_hub.claim(peer.session_id);
+            self.vr_hub.set_hmd_device_name(&peer.hmd_name);
         }
     }
 
@@ -1436,14 +1542,37 @@ impl PeerSession {
         }
     }
 
-    fn clear_connected_status(&self) {
+    fn record_desktop_telemetry(&self, update: impl FnOnce(&mut RuntimeState)) {
         if let Some(st) = &self.status
             && let Ok(mut guard) = st.write()
-            && guard.connected_peer.as_ref().map(|p| p.session_id) == Some(self.session_id)
+            && guard
+                .desktop_peer()
+                .or(guard.connected_peer.as_ref())
+                .map(|p| p.session_id)
+                == Some(self.session_id)
         {
-            guard.connected_peer = None;
-            guard.clear_telemetry();
+            update(&mut guard);
         }
+    }
+
+    fn clear_connected_status(&mut self) {
+        if let Some(st) = &self.status
+            && let Ok(mut guard) = st.write()
+        {
+            guard.connected_peers.remove(&self.session_id);
+            if guard.vr_reservation == Some(self.session_id) {
+                guard.vr_reservation = None;
+            }
+            self.refresh_tracking_focus(&mut guard);
+        } else if self.status.is_none() && self.vr_hub.release(self.session_id) {
+            self.vr_hub.reset_tracking_inputs();
+            self.vr_hub.reset_device_batteries();
+        }
+        self.input = VirtualInputDevice::inactive();
+        self.cursor_observer = None;
+        self.desktop_control = None;
+        self.vr_control = None;
+        self.vr_setup_until = None;
     }
 
     fn alloc_req_id(&self) -> u32 {
@@ -1471,7 +1600,7 @@ impl PeerSession {
     /// Tell the VR hub the headset model (controller pose offsets follow it).
     fn sync_controller_model(&mut self) {
         if let Some(d) = &self.hmd_device_info {
-            self.vr_hub.set_hmd_device_name(&d.device_name);
+            if self.tracking_focus() { self.vr_hub.set_hmd_device_name(&d.device_name); }
             let was_dp = self.cfg.dpvr_mode;
             self.cfg.restrict_protocol_features(Some(&d.device_name));
             if was_dp && !self.cfg.dpvr_mode && self.active_vr.is_none() { self.apply_cfg_to_vr_driver(); }
@@ -1551,6 +1680,13 @@ impl PeerSession {
     pub async fn run(mut self, mut rx: mpsc::Receiver<TransportPacket>, initiate_handshake: bool) {
         info!(peer = %self.sender.peer_addr(), initiate = initiate_handshake, "{}", crate::i18n::tr("starting PICO peer session", "正在启动 PICO 对等会话"));
 
+        let outbound_tcp = initiate_handshake && !self.sender.is_usb();
+        if outbound_tcp {
+            tokio::time::sleep(TCP_REGISTRATION_GRACE).await;
+            if self.stop_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                return;
+            }
+        }
         if initiate_handshake && let Err(e) = self.send_connect_peer_service_req().await {
             warn!(err = %e, "{}", crate::i18n::tr("failed sending initial ConnectPeerServiceReq", "发送初始 ConnectPeerServiceReq 失败"));
             return;
@@ -1573,6 +1709,8 @@ impl PeerSession {
         let mut abr_tick = tokio::time::interval(crate::transport::tcp::TCP_INFO_POLL_INTERVAL);
         abr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut clock_seq: u32 = 1;
+        let mut waiting_for_switch = outbound_tcp;
+        let switch_deadline = now + TCP_SWITCH_TIMEOUT;
         let mut panel_tick = tokio::time::interval(Duration::from_secs(1));
         panel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -1585,6 +1723,9 @@ impl PeerSession {
 
         loop {
             self.apply_headset_render_resolution();
+            if self.remote_switch_channel.is_some() || self.app_connected {
+                waiting_for_switch = false;
+            }
 
             // Interactive input must not wait behind internal housekeeping.
             // Biased order serves stop/resync, PC->HMD PCH input, then inbound
@@ -1602,6 +1743,17 @@ impl PeerSession {
                         info!(peer = %self.sender.peer_addr(), "{}", crate::i18n::tr("stopping peer session on shutdown", "关闭时正在停止对等会话"));
                         break;
                     }
+                }
+                _ = tokio::time::sleep_until(switch_deadline), if waiting_for_switch => {
+                    // Channel 0 keepalives alone do not make a PC visible. A failed
+                    // switch registration needs a fresh TCP connection, not another
+                    // allocation on the dead proxy. Leave other sessions untouched.
+                    let peer = self.sender.peer_addr();
+                    let msg = crate::tr_fmt!("No PICOConnect channel from {peer}; retrying discovery",
+                        "{peer} 未建立 PICOConnect 通道，将重新发现");
+                    warn!("{msg}");
+                    push_runtime_log(&self.status, msg);
+                    break;
                 }
                 resync_res = async {
                     if let Some(rx) = transport_resync_rx.as_mut() {
@@ -1699,7 +1851,7 @@ impl PeerSession {
                 } => {
                     match haptic {
                         Ok(ev) => {
-                            let _ = self.send_haptic_event(&ev).await;
+                            if self.tracking_focus() { let _ = self.send_haptic_event(&ev).await; }
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             trace!(skipped = n, "{}", crate::i18n::tr("haptic broadcast lagged", "触觉反馈广播接收滞后"));
@@ -1782,7 +1934,7 @@ impl PeerSession {
                 }
                 Ok(()) = shared_monitors.changed() => {
                     // The user (re)chose the monitors to share: update the headset's list.
-                    if self.peer_connected && !self.displays.is_empty() {
+                    if self.app_connected && !self.displays.is_empty() {
                         let ev = UpdateDisplayLayoutEvent {
                             display_info: self.displays_for_hmd(&self.displays),
                         };
@@ -1812,6 +1964,9 @@ impl PeerSession {
                     }
                 }
                 _ = panel_tick.tick() => {
+                    if self.active_vr.is_none() && self.vr_setup_until.is_some_and(|t| Instant::now() >= t) {
+                        self.release_vr_control();
+                    }
                     if let Err(e) = self.publish_stream_statistics() { debug!(err = %e, "{}", crate::i18n::tr("stream statistics update failed", "更新串流统计失败")); }
                     self.adapt_desktop_resolution();
                 }
@@ -1842,20 +1997,7 @@ impl PeerSession {
         self.refresh_ctl.restore_and_shutdown().await;
         self.stop_audio_streams();
         self.restore_dp_output().await;
-        // A quick reconnect can start the next session before this one finishes closing; its
-        // encoder, inputs and battery readings are not ours to clear then.
-        if self.vr_hub.release(self.session_id) {
-            self.vr_hub.set_stream_encoder(0, 0);
-            self.vr_hub.reset_tracking_inputs();
-            self.vr_hub.reset_device_batteries();
-        }
-        if let Some(st) = &self.status
-            && let Ok(mut guard) = st.write()
-            && guard.connected_peer.as_ref().map(|p| p.session_id) == Some(self.session_id)
-        {
-            guard.connected_peer = None;
-            guard.clear_telemetry();
-        }
+        self.clear_connected_status();
     }
 
     /// Take the PICO DP connector away from the KDE desktop so `driver_pico_linux.so` can lease
@@ -2241,6 +2383,18 @@ impl PeerSession {
     }
 
     async fn apply_tracking_cmd(&mut self, cmd: TrackingControlCmd) -> anyhow::Result<()> {
+        let desktop = self.app_connected && !self.active_desktop.is_empty();
+        if !desktop && matches!(&cmd, TrackingControlCmd::SetPchActive { .. }
+            | TrackingControlCmd::SetPchRequest { .. } | TrackingControlCmd::SendPchInput(_)
+            | TrackingControlCmd::SetMouseCursorStyle(_)) {
+            return Ok(());
+        }
+        if !self.tracking_focus() && matches!(&cmd,
+            TrackingControlCmd::StartBodyTrackingCalib { .. }
+            | TrackingControlCmd::RecenterVrSpace | TrackingControlCmd::ResetVrSpaceCalibration)
+        {
+            return Ok(());
+        }
         let apply_os_layout = matches!(&cmd, TrackingControlCmd::UpdateDisplayLayout(_));
         match cmd {
             TrackingControlCmd::SetFaceTracking { enable, mode } => {
@@ -2481,8 +2635,11 @@ impl PeerSession {
                 let previous = self.displays_for_hmd(&self.displays);
                 let removed: Vec<String> = self.displays.iter().filter(|d| !displays.iter().any(|n| n.display_id == d.display_id && n.connected)).map(|d| d.display_id.clone()).collect();
                 self.stop_desktop_video_only(Some(&removed));
+                self.release_idle_desktop();
                 self.displays = displays.clone();
-                if apply_os_layout && self.cfg.sync_layout_to_os {
+                let apply_here = desktop || (self.tracking_focus() && self.status.as_ref()
+                    .is_none_or(|s| s.read().is_ok_and(|st| st.desktop_peer().is_none())));
+                if apply_os_layout && self.cfg.sync_layout_to_os && apply_here {
                     let displays_for_os = displays.clone();
                     match tokio::task::spawn_blocking(move || {
                         apply_os_display_layout(&displays_for_os)
@@ -2533,7 +2690,7 @@ impl PeerSession {
             TrackingControlCmd::ResizeVirtualDisplay { session_id, display_id, resolution, fps } => {
                 if session_id != self.session_id || !self.app_connected { return Ok(()); }
                 if !self.vdisp_mgr.is_virtual_display(&display_id).await { 
-                    self.record_telemetry(|st| st.display_resize_result = Some(("Virtual display no longer exists".into(), false)));
+                    self.record_desktop_telemetry(|st| st.display_resize_result = Some(("Virtual display no longer exists".into(), false)));
                     return Ok(());
                 }
                 let resp = self.handle_set_display_mode(SetDisplayResolutionRequest {
@@ -2545,11 +2702,11 @@ impl PeerSession {
                     let hz = self.displays.iter().find(|d| d.display_id == resp.display_id).map_or(0.0, |d| d.refresh_rate_khz as f32/1000.0);
                     format!("{}: {}×{} @ {:.1} Hz", resp.display_id, r.width, r.height, hz)
                 } else { resp.result.map(|r| r.description).unwrap_or_else(|| "Resize failed".into()) };
-                self.record_telemetry(|st| st.display_resize_result = Some((message, ok)));
+                self.record_desktop_telemetry(|st| st.display_resize_result = Some((message, ok)));
             }
             TrackingControlCmd::SetTouchInput(enable) => {
                 self.cfg.desktop_touch = enable;
-                self.input.switch_touch_mode(enable, &self.displays);
+                if desktop { self.input.switch_touch_mode(enable, &self.displays); }
             }
             TrackingControlCmd::SetCursorPolicy(policy) => {
                 self.cfg.cursor_policy = Some(policy);
@@ -2587,6 +2744,7 @@ impl PeerSession {
                     // SteamVR quit, not the headset: its audio streams are still open, and a
                     // restarted SteamVR reuses them, so the audio keeps running.
                     self.stop_vr_streaming_keep_audio(true);
+                    self.release_vr_control();
                 }
                 if self.app_connected {
                     let state = if !connected {
@@ -3309,7 +3467,7 @@ impl PeerSession {
                     let t4 = now_us();
                     // NTP clock offset: ((t2 - t1) + (t3 - t4)) / 2
                     let offset = ((cs.t2_us - cs.t1_us) + (cs.t3_us - t4)) / 2;
-                    self.vr_hub.update_clock_offset(offset);
+                    if self.tracking_focus() { self.vr_hub.update_clock_offset(offset); }
                     trace!(seq = cs.sequence, offset_us = offset, "{}", crate::i18n::tr("ClockSync updated", "已更新时钟同步 ClockSync"));
                 }
             }
@@ -3420,6 +3578,81 @@ impl PeerSession {
     ) -> anyhow::Result<()> {
         let raw_etype = String::from_utf8_lossy(&em.event_type);
         let etype = raw_etype.rsplit('.').next().unwrap_or(raw_etype.as_ref());
+        let result = self
+            .dispatch_switch_event(etype, &em, reply_req_id, channel)
+            .await;
+        // Also release on failed startup or a resize that removed the last stream.
+        self.release_idle_desktop();
+        if self.active_vr.is_none()
+            && matches!(
+                etype,
+                event_types::STOP_STEAMVR_DRIVER_REQ
+                    | event_types::STOP_STEAMVR_STREAMING_REQ
+                    | event_types::START_STEAMVR_STREAMING_REQ
+            )
+        {
+            self.release_vr_control();
+        }
+        result
+    }
+
+    async fn dispatch_switch_event(
+        &mut self,
+        etype: &str,
+        em: &EventMessage,
+        reply_req_id: Option<u32>,
+        channel: u8,
+    ) -> anyhow::Result<()> {
+        // Reply with the request's own wire type and ID. A busy stream is not a
+        // failed handshake; the other client can still use the independent role.
+        macro_rules! require_control {
+            ($role:ident, $req:ident, $event:ident, $response:ident) => {
+                if !self.try_control(Control::$role) {
+                    let message = if Control::$role == Control::SteamVr {
+                        crate::i18n::tr("SteamVR control unavailable", "SteamVR 已被占用或尚未连接")
+                    } else {
+                        crate::i18n::tr("Desktop control unavailable", "桌面已被占用或尚未连接")
+                    };
+                    push_runtime_log(&self.status, format!("{} ({})", message, self.sender.peer_addr()));
+                    return self.reply_event(reply_req_id, channel, event_types::$event, &$response {
+                        request_id: $req.request_id,
+                        result: err_result(-1, message),
+                        ..Default::default()
+                    }).await;
+                }
+            };
+        }
+        if matches!(
+            etype,
+            event_types::MOTION_EVENT
+                | event_types::MULTI_MOTION_EVENT
+                | event_types::MULTIPLE_TOUCH_EVENT
+                | event_types::TOGGLE_VIRTUAL_KEYBOARD
+                | event_types::INPUT_DEVICE_EVENT
+                | event_types::XR_SHELL_INPUT_BUTTON
+                | event_types::PCH_ACTIVE
+                | event_types::PCH_REQUEST
+                | event_types::PCH_ENABLE
+                | event_types::PCH_WINDOW_MAP
+                | event_types::CHANGE_DISPLAY_WINDOW_LAYOUT
+        ) && (!self.app_connected || self.active_desktop.is_empty())
+        {
+            return Ok(());
+        }
+        if matches!(
+            etype,
+            event_types::UPDATE_BODY_TRACKER_STATE
+                | event_types::UPDATE_BODY_TRACKING_STATE
+                | event_types::LOCATE_MOTION_TRACKER_DATA
+                | event_types::MOTION_TRACKER_CONNECTION_STATE
+                | event_types::DEVICE_BATTERY_VOLUMES
+                | event_types::CONTROLLER_STATE
+                | event_types::CHANGE_FRAME_RATE
+                | event_types::CHANGE_HALF_FRAME_RATE_FLAG
+        ) && !self.tracking_focus()
+        {
+            return Ok(());
+        }
         match etype {
             // ======================== HANDSHAKE & PERMISSION ========================
             event_types::APPLY_CONNECT_PERMISSION_REQ => {
@@ -3478,6 +3711,9 @@ impl PeerSession {
                 if !self.hmd_supports_face_tracking() { self.cfg.enable_face_tracking=false; }
                 self.app_connected = true;
                 self.update_connected_status();
+                if self.tracking_focus() && self.active_vr.is_none() && self.hmd_device_info.is_some() {
+                    self.apply_cfg_to_vr_driver();
+                }
                 push_runtime_log(
                     &self.status,
                     format!(
@@ -3512,7 +3748,6 @@ impl PeerSession {
                 self.release_pch_on_disconnect();
                 self.stop_desktop_streaming();
                 self.stop_vr_streaming();
-                self.vr_hub.reset_device_batteries();
                 self.clear_connected_status();
                 push_runtime_log(
                     &self.status,
@@ -3657,6 +3892,7 @@ impl PeerSession {
             }
             event_types::ADD_VIRTUAL_DISPLAY_REQ => {
                 let req = AddVirtualDisplayRequest::decode(em.contents.as_slice())?;
+                require_control!(Desktop, req, ADD_VIRTUAL_DISPLAY_RESP, AddVirtualDisplayResponse);
                 let fps = req.frame_rate.max(60) as u32;
                 let needs_dialog = self.vdisp_mgr.needs_dialog();
                 if needs_dialog {
@@ -3665,8 +3901,10 @@ impl PeerSession {
                 let status = self.status.clone();
                 let vdisp_mgr = self.vdisp_mgr.clone();
                 let done_tx = self.vdisp_done_tx.clone();
+                let desktop_permit = self.desktop_control.clone();
                 let request_id = req.request_id;
                 tokio::spawn(async move {
+                    let _permit = desktop_permit;
                     let _portal_guard = if needs_dialog {
                         Some(PortalDialogGuard::new(status))
                     } else {
@@ -3686,6 +3924,7 @@ impl PeerSession {
             }
             event_types::CLOSE_DISPLAY_REQ => {
                 let req = CloseDisplayRequest::decode(em.contents.as_slice())?;
+                require_control!(Desktop, req, CLOSE_DISPLAY_RESP, CloseDisplayResponse);
                 let previous = self.displays_for_hmd(&self.displays);
                 let mut closed_ids = Vec::new();
                 for did in &req.display_id {
@@ -3716,6 +3955,7 @@ impl PeerSession {
             }
             event_types::SET_DISPLAY_RESOLUTION_REQ => {
                 let req = SetDisplayResolutionRequest::decode(em.contents.as_slice())?;
+                require_control!(Desktop, req, SET_DISPLAY_RESOLUTION_RESP, SetDisplayResolutionResponse);
                 let resp = self.handle_set_display_resolution(req).await;
                 self.reply_event(
                     reply_req_id,
@@ -3727,6 +3967,7 @@ impl PeerSession {
             }
             event_types::START_DISPLAY_STREAMING_REQ => {
                 let req = StartDisplayStreamingRequest::decode(em.contents.as_slice())?;
+                require_control!(Desktop, req, START_DISPLAY_STREAMING_RESP, StartDisplayStreamingResponse);
                 info!(
                     streams = req.streaming_params.len(),
                     params = ?req.streaming_params.iter().map(|p| (
@@ -3756,6 +3997,7 @@ impl PeerSession {
             }
             event_types::CHANGE_DISPLAY_STREAMING_PARAM_REQ => {
                 let req = ChangeDisplayStreamingParamRequest::decode(em.contents.as_slice())?;
+                require_control!(Desktop, req, CHANGE_DISPLAY_STREAMING_PARAM_RESP, ChangeDisplayStreamingParamResponse);
                 debug!(
                     streams = req.streaming_params.len(),
                     params = ?req.streaming_params.iter().map(|p| (
@@ -3785,6 +4027,7 @@ impl PeerSession {
             }
             event_types::STOP_DISPLAY_STREAMING_REQ => {
                 let req = StopDisplayStreamingRequest::decode(em.contents.as_slice())?;
+                require_control!(Desktop, req, STOP_DISPLAY_STREAMING_RESP, StopDisplayStreamingResponse);
                 info!(
                     stop_all = req.stop_all_flag,
                     ids = ?req.display_ids,
@@ -4009,6 +4252,8 @@ impl PeerSession {
             }
             event_types::LAUNCH_STEAMVR_REQ => {
                 let req = LaunchSteamVrRequest::decode(em.contents.as_slice())?;
+                require_control!(SteamVr, req, LAUNCH_STEAMVR_RESP, LaunchSteamVrResponse);
+                if self.active_vr.is_none() { self.apply_cfg_to_vr_driver(); }
                 let driver_connected = self
                     .status
                     .as_ref()
@@ -4058,6 +4303,7 @@ impl PeerSession {
             }
             event_types::INITIALIZE_STEAMVR_DRIVER_REQ => {
                 let req = InitializeSteamVrDriverRequest::decode(em.contents.as_slice())?;
+                require_control!(SteamVr, req, INITIALIZE_STEAMVR_DRIVER_RESP, InitializeSteamVrDriverResponse);
                 if self.cfg.dpvr_mode {
                     let (dp_w, dp_h) = self.cfg.effective_vr_resolution();
                     self.vr_driver_width = dp_w;
@@ -4121,6 +4367,7 @@ impl PeerSession {
             }
             event_types::START_STEAMVR_DRIVER_REQ => {
                 let req = StartSteamVrDriverRequest::decode(em.contents.as_slice())?;
+                require_control!(SteamVr, req, START_STEAMVR_DRIVER_RESP, StartSteamVrDriverResponse);
                 info!("{}", crate::i18n::tr("StartSteamVRDriverRequest", "收到 StartSteamVRDriverRequest 启动 SteamVR 驱动请求"));
                 let resp = StartSteamVrDriverResponse {
                     request_id: req.request_id,
@@ -4136,6 +4383,7 @@ impl PeerSession {
             }
             event_types::STOP_STEAMVR_DRIVER_REQ => {
                 let req = StopSteamVrDriverRequest::decode(em.contents.as_slice())?;
+                require_control!(SteamVr, req, STOP_STEAMVR_DRIVER_RESP, StopSteamVrDriverResponse);
                 info!("{}", crate::i18n::tr("StopSteamVRDriverRequest", "收到 StopSteamVRDriverRequest 停止 SteamVR 驱动请求"));
                 self.stop_vr_streaming();
                 let resp = StopSteamVrDriverResponse {
@@ -4152,6 +4400,7 @@ impl PeerSession {
             }
             event_types::START_STEAMVR_STREAMING_REQ => {
                 let req = StartSteamVrStreamingRequest::decode(em.contents.as_slice())?;
+                require_control!(SteamVr, req, START_STEAMVR_STREAMING_RESP, StartSteamVrStreamingResponse);
                 info!("{}", crate::i18n::tr("StartSteamVRStreamingRequest -> launching dual-eye VR session", "StartSteamVRStreamingRequest -> 正在启动双眼 VR 串流会话"));
                 let res = self
                     .start_vr_streaming(StreamingContentType::KStreamingContentSteamVrApp)
@@ -4225,6 +4474,7 @@ impl PeerSession {
             }
             event_types::STOP_STEAMVR_STREAMING_REQ => {
                 let req = StopSteamVrStreamingRequest::decode(em.contents.as_slice())?;
+                require_control!(SteamVr, req, STOP_STEAMVR_STREAMING_RESP, StopSteamVrStreamingResponse);
                 info!("{}", crate::i18n::tr("StopSteamVRStreamingRequest", "收到 StopSteamVRStreamingRequest 停止 VR 串流请求"));
                 // Keep the headset audio streams open for the switch back to desktop.
                 self.stop_vr_streaming_keep_audio(true);
@@ -4726,7 +4976,7 @@ impl PeerSession {
                         delay_ms = ev.total_delay,
                         "{}", crate::i18n::tr("UpdateDesktopStreamingStatisticsEvent", "收到桌面串流统计更新 UpdateDesktopStreamingStatisticsEvent")
                     );
-                    self.record_telemetry(|st| st.desktop_telemetry = Some((Instant::now(), ev)));
+                    self.record_desktop_telemetry(|st| st.desktop_telemetry = Some((Instant::now(), ev)));
                 }
             }
             event_types::DEVICE_BATTERY_VOLUMES => {
@@ -4741,7 +4991,7 @@ impl PeerSession {
             }
             event_types::CONTROLLER_BUTTON => {
                 if let Ok(ev) = ControllerButtonEvent::decode(em.contents.as_slice()) {
-                    self.vr_hub.on_controller_button(&ev);
+                    if self.tracking_focus() { self.vr_hub.on_controller_button(&ev); }
                     if self.active_vr.is_none()
                         && !self.active_desktop.is_empty()
                         && !self.pch_requested_by_pc
@@ -4786,6 +5036,7 @@ impl PeerSession {
     }
 
     async fn handle_vr_event_stream(&mut self, _channel: u8, payload: Bytes) -> anyhow::Result<()> {
+        if !self.app_connected || (self.active_vr.is_none() && self.active_desktop.is_empty()) { return Ok(()); }
         let em = match decode_rpc(payload)? {
             RpcMessage::Notify { body, .. } => EventMessage::decode(body.as_ref())?,
             RpcMessage::Request(req) => EventMessage::decode(req.body.as_slice())?,
@@ -4794,6 +5045,7 @@ impl PeerSession {
         let raw_etype = String::from_utf8_lossy(&em.event_type);
         let etype = raw_etype.rsplit('.').next().unwrap_or(raw_etype.as_ref());
         match etype {
+            _ if !self.tracking_focus() && etype != event_types::CONTROLLER_BUTTON => return Ok(()),
             // Descriptor-backed optional messages: consume if received, but do
             // not initiate a request on an unverified headset channel.
             event_types::MOTION_TRACKER_INVENTORY => {
@@ -4833,7 +5085,7 @@ impl PeerSession {
             }
             event_types::UPDATE_DESKTOP_STREAMING_STATISTICS => {
                 if let Ok(ev) = UpdateDesktopStreamingStatisticsEvent::decode(em.contents.as_slice()) {
-                    self.record_telemetry(|st| st.desktop_telemetry = Some((Instant::now(), ev)));
+                    self.record_desktop_telemetry(|st| st.desktop_telemetry = Some((Instant::now(), ev)));
                 }
             }
             event_types::DEVICE_POSE => {
@@ -4848,7 +5100,7 @@ impl PeerSession {
             }
             event_types::CONTROLLER_BUTTON => {
                 if let Ok(ev) = ControllerButtonEvent::decode(em.contents.as_slice()) {
-                    self.vr_hub.on_controller_button(&ev);
+                    if self.tracking_focus() { self.vr_hub.on_controller_button(&ev); }
                     // Outside VR and PCH, thumbsticks scroll the streamed desktop.
                     if self.active_vr.is_none()
                         && !self.active_desktop.is_empty()
@@ -4937,6 +5189,9 @@ impl PeerSession {
         &mut self,
         requested: &[DisplayStreamingParam],
     ) -> anyhow::Result<Vec<DisplayStreamingParam>> {
+        if self.active_desktop.is_empty() {
+            self.open_desktop_input();
+        }
         let mut owned_channels = Vec::new();
         let mut applied_params = Vec::new();
         let mut new_video_streams: Vec<(String, VideoStream)> = Vec::new();
@@ -6506,7 +6761,7 @@ impl PeerSession {
             self.pch_keyboard_pending.clear();
             self.keyboard_sources.clear();
             self.input.release_headset_keys();
-            self.record_telemetry(|st| st.desktop_telemetry = None);
+            self.record_desktop_telemetry(|st| st.desktop_telemetry = None);
         }
         if stopped_any && self.app_connected {
             self.update_connected_status();
@@ -6519,7 +6774,7 @@ impl PeerSession {
     fn stop_desktop_streaming(&mut self) {
         self.adaptive_resolutions.clear();
         self.adaptive_resolution_last_change=None;
-        self.record_telemetry(|st| st.desktop_telemetry = None);
+        self.record_desktop_telemetry(|st| st.desktop_telemetry = None);
         self.input.reset_joystick_scroll();
         self.input.clear_all_display_stream_x_scales();
         if let Some(ch) = self.desktop_event_channel.take() {
@@ -6571,7 +6826,7 @@ impl PeerSession {
         for sid in self.vr_video_stream_ids.drain(..) {
             self.video_tx_channels.remove(&sid);
         }
-        if self.vr_hub.held_by(self.session_id) {
+        if self.vr_control.is_some() || (self.status.is_none() && self.vr_hub.held_by(self.session_id)) {
             self.vr_hub.set_stream_encoder(0, 0);
             self.vr_hub.reset_tracking_inputs();
         }
@@ -7034,11 +7289,148 @@ mod refresh_cap_tests {
     }
 
     #[tokio::test]
+    async fn coexisting_clients_discover_together_but_control_each_role_exclusively() {
+        use tokio::io::AsyncReadExt;
+        async fn exchange(
+            session: &mut PeerSession,
+            client: &mut tokio::net::TcpStream,
+            msg: EventMessage,
+            expected: &str,
+        ) -> Vec<u8> {
+            session
+                .handle_switch_channel(1, msg.encode_to_vec().into())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                assert_eq!(client.read_u8().await.unwrap(), 1);
+                let n = client.read_u32().await.unwrap();
+                assert!(n < 65536);
+                let mut buf = vec![0; n as usize];
+                client.read_exact(&mut buf).await.unwrap();
+                let reply = EventMessage::decode(buf.as_slice()).unwrap();
+                assert_eq!(reply.event_type, expected.as_bytes());
+                reply.contents
+            })
+            .await
+            .unwrap()
+        }
+
+        let (mut a, mut ac, _ar) = loopback_stereo().await;
+        let (mut b, mut bc, _br) = loopback_stereo().await;
+        let st = Arc::new(RwLock::new(RuntimeState::default()));
+        let hub = VrTrackingHub::new();
+        for s in [&mut a, &mut b] {
+            s.status = Some(st.clone());
+            s.vr_hub = hub.clone();
+            assert!(!s.try_control(Control::Desktop));
+            assert!(!s.try_control(Control::SteamVr));
+        }
+
+        // Both raw switch channels get a successful discovery reply before
+        // either client connects. No host capture, real input or driver launch.
+        let discover = make_event_message(
+            event_types::APPLY_CONNECT_PERMISSION_REQ,
+            &ApplyConnectPermissionRequest::default(),
+        );
+        let (ra, rb) = tokio::join!(
+            exchange(
+                &mut a,
+                &mut ac,
+                discover.clone(),
+                event_types::APPLY_CONNECT_PERMISSION_RESP
+            ),
+            exchange(
+                &mut b,
+                &mut bc,
+                discover,
+                event_types::APPLY_CONNECT_PERMISSION_RESP
+            ),
+        );
+        for bytes in [ra, rb] {
+            let reply = ApplyConnectPermissionResponse::decode(bytes.as_slice()).unwrap();
+            assert_eq!(reply.result.unwrap().result_code, 0);
+        }
+        assert!(st.read().unwrap().connected_peers.is_empty());
+        for (s, client) in [(&mut a, &mut ac), (&mut b, &mut bc)] {
+            let msg = make_event_message(
+                event_types::CONNECT_TO_EXTERNAL_DEVICE_REQ,
+                &ConnectToExternalDeviceRequest::default(),
+            );
+            let bytes =
+                exchange(s, client, msg, event_types::CONNECT_TO_EXTERNAL_DEVICE_RESP).await;
+            let resp = ConnectToExternalDeviceResponse::decode(bytes.as_slice()).unwrap();
+            assert_eq!(resp.result.unwrap().result_code, 0);
+        }
+        assert!(a.try_control(Control::Desktop));
+        a.active_desktop.insert(
+            "1".into(),
+            ActiveStreamGroup {
+                stop_tx: watch::channel(false).0,
+                channels: vec![],
+            },
+        );
+        a.update_connected_status();
+        assert!(b.try_control(Control::SteamVr));
+        assert!(b.tracking_focus());
+        assert!(!a.tracking_focus());
+        assert!(a.try_control(Control::Desktop)); // another window, same client
+        {
+            let st = st.read().unwrap();
+            assert_eq!(st.connected_peers.len(), 2);
+            assert_eq!(st.desktop_peer().unwrap().session_id, a.session_id);
+            assert_eq!(st.connected_peer.as_ref().unwrap().session_id, b.session_id);
+        }
+
+        let msg = make_event_message(
+            event_types::START_DISPLAY_STREAMING_REQ,
+            &StartDisplayStreamingRequest {
+                request_id: "window".into(),
+                ..Default::default()
+            },
+        );
+        let bytes = exchange(
+            &mut b,
+            &mut bc,
+            msg,
+            event_types::START_DISPLAY_STREAMING_RESP,
+        )
+        .await;
+        let reply = StartDisplayStreamingResponse::decode(bytes.as_slice()).unwrap();
+        assert_eq!(reply.request_id, "window");
+        assert_ne!(reply.result.unwrap().result_code, 0);
+        let msg = make_event_message(
+            event_types::STOP_STEAMVR_DRIVER_REQ,
+            &StopSteamVrDriverRequest {
+                request_id: "driver".into(),
+                ..Default::default()
+            },
+        );
+        let bytes = exchange(&mut a, &mut ac, msg, event_types::STOP_STEAMVR_DRIVER_RESP).await;
+        let reply = StopSteamVrDriverResponse::decode(bytes.as_slice()).unwrap();
+        assert_eq!(reply.request_id, "driver");
+        assert_ne!(reply.result.unwrap().result_code, 0);
+        assert!(!a.try_control(Control::SteamVr));
+        assert!(!b.try_control(Control::Desktop));
+
+        b.app_connected = false;
+        b.clear_connected_status();
+        assert!(a.tracking_focus());
+        assert!(a.try_control(Control::SteamVr));
+        assert_eq!(st.read().unwrap().desktop_slot.available_permits(), 0);
+        a.stop_desktop_video_only(None);
+        a.release_idle_desktop();
+        assert_eq!(st.read().unwrap().desktop_slot.available_permits(), 1);
+        assert_eq!(st.read().unwrap().vr_slot.available_permits(), 0);
+        a.release_vr_control();
+        assert_eq!(st.read().unwrap().vr_slot.available_permits(), 1);
+    }
+
+    #[tokio::test]
     async fn headset_keyboard_on_v10_switch_is_scoped_to_active_desktops() {
         use crate::desktop::input::{decode_reports, emulated_input};
         use std::io::Read;
 
-        // Synthetic switch frames: DesktopKeys JSON encoded using the original 10.6.6
+        // Synthetic switch frames: keyboard events encoded using the original 10.6.6
         // headset and 10.6.7 PC descriptors, not a round trip through our own schema.
         const SHIFT: &[u8] = b"\x12\x10InputDeviceEvent\x1a\x06\x08\x04\x10\x36\x18\x01";
         const A_DOWN: &[u8] = b"\x12\x10InputDeviceEvent\x1a\x06\x08\x04\x10\x1e\x18\x01";

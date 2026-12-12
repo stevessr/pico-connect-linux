@@ -53,12 +53,23 @@ The [PICO Store headset listing](https://store-global.picoxr.com/cn/detail/1/725
 shows 10.6.6; the [PICO 4 / Neo 3 desktop download](https://www.picoxr.com/cn/software/pico-connect)
 shows 10.6.7. The latter's **PC SDK** has an input receiver, not evidence of a 10.6.7 headset sender.
 
-The [optional companion patch](../headset-keyboard/README.md) uses type 4 (Linux evdev scan
-codes), not the later Android type 5 or PCH. The embedded desktop.proto descriptors in the
-10.6.6 headset SDK, headset streaming service and 10.6.7 PC SDK match. Independently encoding
-the patch's JSON with those descriptors gives the same input bytes, e.g. `08 04 10 36 18 01`
-for Right Shift down. The Linux switch-channel test feeds these synthetic frames directly
-to the receiver. This verifies encoding and host handling, not live headset delivery.
+The Linux host accepts type 4 (Linux evdev scan codes). Synthetic switch-channel tests
+verify host handling, not live delivery from a headset.
+
+## Coexisting 10.6.6 services
+
+The Android `NetworkDiscoveryUtil.start` path advertises `_picoxrss._tcp.local.`.
+The host also browses `_picoxrss2._tcp.local.`. Stock and separately packaged clients on
+one headset were observed advertising distinct service IDs and TCP ports at the same IP.
+Both UDP and DNS-SD observations of the same endpoint map to one connection.
+
+In the inspected 10.6.6 login dialog, Cancel dismisses the dialog. The Wi-Fi auto-connect
+path checks account state, while manual LAN selection is separate. The Linux host maintains
+independent discovery links for `ApplyConnectPermissionRequest`; neither discovery nor
+`ConnectToExternalDeviceRequest` reserves a stream. Conflicting desktop and SteamVR requests
+get their own typed response with the original request ID and a nonzero result. An abandoned
+SteamVR setup reservation expires after 45 seconds without a stream. Loopback tests cover
+discovery, control contention and release, not simultaneous headset playback.
 
 ## Performance panel renderer contract
 
