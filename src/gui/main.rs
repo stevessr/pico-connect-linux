@@ -38,9 +38,7 @@ const SECTION_INSET: f32 = 16.0;
 const SCROLL_TOLERANCE: f32 = 4.0;
 
 fn section_index(s: &Gui, k: &Kit, cx: &Cx<Gui>, sections: &[(&'static str, &'static str)]) -> El {
-    if sections.len() < 2 {
-        return spacer();
-    }
+    let indent = if s.page == Page::Stream { 41.0 } else { 25.0 };
     let viewport = format!("page-{:?}", s.page);
     let height = cx.window_size().1;
     let compact = height < COMPACT_HEIGHT;
@@ -71,7 +69,7 @@ fn section_index(s: &Gui, k: &Kit, cx: &Cx<Gui>, sections: &[(&'static str, &'st
             .position(|(i, &(key, _))| Some(key) == s.last_jump && offsets[i] == max_y)
             .unwrap_or(if at_end { sections.len() - 1 } else { 0 });
     }
-    let links = col()
+    col()
         .w_full()
         .children(sections.iter().enumerate().map(|(i, &(key, label))| {
             let active = i == selected;
@@ -79,10 +77,10 @@ fn section_index(s: &Gui, k: &Kit, cx: &Cx<Gui>, sections: &[(&'static str, &'st
             let y = offsets[i];
             let link = row()
                 .w_full()
-                .h(if compact { 23.0 } else { 28.0 })
+                .h(if compact { 21.0 } else { 26.0 })
                 .center_y()
-                .gap(12.0)
-                .px(10.0)
+                .gap(8.0)
+                .pl(indent)
                 .radius(6.0)
                 .hover_fill(k.c.hover)
                 .child(rune::el().size(3.0, 14.0).radius(1.5).fill(if active {
@@ -113,35 +111,8 @@ fn section_index(s: &Gui, k: &Kit, cx: &Cx<Gui>, sections: &[(&'static str, &'st
             } else {
                 link
             }
-        }));
-    col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(5.0)
-        .pt(if compact { 4.0 } else { 14.0 })
-        .child(
-            row()
-                .w_full()
-                .px(10.0)
-                .gap(10.0)
-                .center_y()
-                .child(
-                    text(s.t("本页目录", "ON THIS PAGE"))
-                        .font(ui::EYEBROW)
-                        .color(k.c.text_muted),
-                )
-                .child(rune::el().grow(1.0).h(1.0).fill(k.c.border_weak)),
-        )
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .child(links)
-                .key(format!("index-{:?}", s.page)),
-        )
+        }))
+        .key(format!("index-{:?}", s.page))
 }
 
 fn sidebar(
@@ -253,9 +224,19 @@ fn sidebar(
                         .press_on_return()
                         .label(label)
                         .key(format!("nav-Stream-{tab:?}"));
-                    if active { child.current(rune::Current::Page) } else { child }
+                    if active {
+                        col().w_full()
+                            .child(child.current(rune::Current::Page))
+                            .child(section_index(s, k, cx, sections))
+                    } else {
+                        child
+                    }
                 });
                 col().w_full().child(link).children(children)
+            } else if sel && sections.len() > 1 {
+                col().w_full()
+                    .child(link.current(rune::Current::Page))
+                    .child(section_index(s, k, cx, sections))
             } else if sel {
                 link.current(rune::Current::Page)
             } else {
@@ -284,8 +265,15 @@ fn sidebar(
         .gap(6.0)
         .child(brand)
         .child(search)
-        .child(nav)
-        .child(section_index(s, k, cx, sections))
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(nav)
+                .key("sidebar-nav"),
+        )
         .child(
             rune::col()
                 .w_full()
@@ -761,6 +749,12 @@ mod tests {
             rt.click(&format!("nav-Stream-{tab:?}"));
             settle(&mut rt);
             assert!(rt.find(section).is_some(), "{section}");
+            let parent = rt.presented(&format!("nav-Stream-{tab:?}")).unwrap().0;
+            let directory = rt.presented("index-Stream").unwrap().0;
+            let next = ["nav-Stream-Desktop", "nav-Stream-Shared", "nav-DpVr"][index];
+            let sibling = rt.presented(next).unwrap().0;
+            assert!(directory[1] >= parent[1] + parent[3] - 0.5);
+            assert!(directory[1] + directory[3] <= sibling[1] + 0.5);
             assert!(rt.find(&format!("jump-{section}")).is_some());
             assert_eq!(rt.find("stream-picture").is_some(), index == 0);
             assert_eq!(rt.find("stream-desktop-picture").is_some(), index == 1);
