@@ -128,6 +128,16 @@ pub fn page(
     trailing: Option<El>,
     body: Vec<(&'static str, &'static str, El)>,
 ) -> PageContent {
+    page_with_tabs(k, title, trailing, None, body)
+}
+
+pub fn page_with_tabs(
+    k: &Kit,
+    title: &str,
+    trailing: Option<El>,
+    tabs: Option<El>,
+    body: Vec<(&'static str, &'static str, El)>,
+) -> PageContent {
     let mut head = row()
         .w_full()
         .center_y()
@@ -145,6 +155,7 @@ pub fn page(
         .pt(30.0)
         .pb(40.0)
         .child(head)
+        .children(tabs)
         .children(body.into_iter().map(|(key, _, panel)| panel.key(key)))
         .key("page-content");
     PageContent { body, sections }

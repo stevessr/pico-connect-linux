@@ -613,6 +613,8 @@ mod tests {
         rt.click("find-settings");
         settle(&mut rt);
         press(&mut rt, Key::Text("BITRATE".into()));
+        // Wrap to desktop bitrate, then move back to adaptive VR bitrate.
+        press(&mut rt, Key::Up);
         press(&mut rt, Key::Up);
         press(&mut rt, Key::Enter);
         assert_eq!(rt.state.page, Page::Stream);
@@ -706,6 +708,39 @@ mod tests {
         settle(&mut rt);
         for label in ["DP-2   2560×1440 · 165 Hz", "HDMI-A-1   1920×1080 · 59.94 Hz", "virtual-1   1920×1080 · 90 Hz"] {
             assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(label)), "{label}");
+        }
+    }
+
+    #[test]
+    fn streaming_tabs_filter_controls_and_finder_switches_tabs() {
+        use rune::Key;
+        let mut rt = scene("stream");
+        settle(&mut rt);
+        assert!(rt.find("stream-vr").is_some());
+        assert!(rt.find("stream-desktop").is_none());
+        assert!(rt.find("stream-encoding").is_none());
+
+        for (index, section) in [(1, "stream-desktop"), (2, "stream-host"), (0, "stream-vr")] {
+            rt.click(&format!("stream-tabs/segment{index}"));
+            settle(&mut rt);
+            assert!(rt.find(section).is_some(), "{section}");
+            assert!(rt.find(&format!("jump-{section}")).is_some());
+            assert_eq!(rt.find("stream-picture").is_some(), index == 0);
+            assert_eq!(rt.find("stream-desktop-picture").is_some(), index == 1);
+            assert_eq!(rt.find("stream-audio").is_some(), index == 2);
+        }
+
+        for (query, section) in [
+            ("desktop sharpening", "stream-desktop-picture"),
+            ("nvenc", "stream-encoding"),
+            ("adaptive bitrate", "stream-picture"),
+        ] {
+            rt.click("find-settings");
+            settle(&mut rt);
+            press(&mut rt, Key::Text(query.into()));
+            press(&mut rt, Key::Enter);
+            assert_eq!(rt.state.last_jump, Some(section));
+            assert!(rt.find(section).is_some());
         }
     }
 
@@ -1018,7 +1053,10 @@ mod tests {
         assert!(rt.find("jump-tracking-body").is_none());
         rt.click("jump-stream-picture");
         settle(&mut rt);
-        assert!((rt.presented("stream-picture").unwrap().0[1] - 16.0).abs() < 2.0);
+        // Picture is now the last VR section; scrolling stops at the page bottom.
+        let picture = rt.presented("stream-picture").unwrap().0;
+        let expected = SECTION_INSET.max(600.0 - 40.0 - picture[3]);
+        assert!((picture[1] - expected).abs() < 2.0, "{picture:?}");
         rt.click("nav-Logs");
         settle(&mut rt);
         assert!(rt.find("jump-stream-picture").is_none());

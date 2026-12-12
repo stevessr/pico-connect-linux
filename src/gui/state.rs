@@ -99,6 +99,7 @@ pub struct Gui {
     pub demo: bool,
     pub lang: Lang,
     pub page: Page,
+    pub stream_tab: crate::pages::stream::StreamTab,
     /// Disambiguates short sections that all clamp to the end of a page.
     pub last_jump: Option<&'static str>,
     pub finder: crate::search::Finder,
@@ -178,6 +179,7 @@ impl Gui {
             demo,
             lang: Lang::detect(),
             page: Page::Overview,
+            stream_tab: crate::pages::stream::StreamTab::Vr,
             last_jump: None,
             finder: Default::default(),
             logs: Default::default(),

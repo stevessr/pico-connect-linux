@@ -2,6 +2,7 @@
 use rune::{El, Icon, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, row, spacer, text};
 use rune_kit::{Dialog, Kit, TextInput};
 
+use crate::pages::stream::StreamTab;
 use crate::state::{Gui, Lang, Page};
 use crate::{SECTION_INSET, navigate, page_content, page_icon, ui};
 
@@ -21,6 +22,7 @@ pub struct Finder {
 
 struct Entry {
     page: Page,
+    tab: Option<StreamTab>,
     section: Option<&'static str>,
     target: Option<&'static str>,
     title: &'static str,
@@ -42,6 +44,7 @@ fn aliases(section: &str) -> &'static str {
         "stream-picture" => {
             "画质 插帧 超分辨率 帧缓冲 性能面板 锐化 色彩 picture asw buffer sharpness gamma color"
         }
+        "stream-desktop-picture" => "桌面锐化 desktop sharpening sharpness",
         "stream-audio" => "音频 声音 麦克风 audio speaker microphone",
         "stream-host" => "主机名 端口 网络优先级 host name port network usb",
         "desktop-environment" => "桌面环境 session wayland niri x11",
@@ -83,6 +86,7 @@ pub fn open(s: &mut Gui) {
         if page == Page::Logs {
             entries.push(Entry {
                 page,
+                tab: None,
                 section: None,
                 target: None,
                 title: page.label(s.lang),
@@ -90,15 +94,26 @@ pub fn open(s: &mut Gui) {
             });
             continue;
         }
-        let panels = page_content(s, ui::kit(false), page, &mut Vec::new());
-        for (key, title) in panels.sections {
+        let k = ui::kit(false);
+        let sections: Vec<_> = if page == Page::Stream {
+            StreamTab::ALL.into_iter().flat_map(|tab| {
+                tab.panels(s, k, &mut Vec::new()).into_iter()
+                    .map(move |(key, title, _)| (key, title, Some(tab)))
+            }).collect()
+        } else {
+            page_content(s, k, page, &mut Vec::new()).sections.into_iter()
+                .map(|(key, title)| (key, title, None)).collect()
+        };
+        for (key, title, tab) in sections {
+            let scope = tab.map_or("", |t| t.label(s));
             let mut add = |title: &'static str, target: Option<&'static str>, words: &str| {
                 entries.push(Entry {
                     page,
+                    tab,
                     section: Some(key),
                     target,
                     title,
-                    keywords: format!("{names} {title} {words}").to_lowercase(),
+                    keywords: format!("{names} {scope} {title} {words}").to_lowercase(),
                 });
             };
             add(title, None, aliases(key));
@@ -165,6 +180,9 @@ fn choose(s: &mut Gui, tx: &mut Tx) {
         return;
     };
     let (page, section, target) = (entry.page, entry.section, entry.target);
+    if let Some(tab) = entry.tab {
+        s.stream_tab = tab;
+    }
     s.finder = Finder::default();
     navigate(s, page, tx);
     s.last_jump = section;

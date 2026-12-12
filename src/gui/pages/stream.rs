@@ -9,7 +9,7 @@ use pico_connect_linux::vr::session::VrFrameSource;
 
 use crate::actions::VrChange;
 use crate::state::Gui;
-use crate::ui::{group, item, item_block, muted, page, explained, seg, select, select_owned, slider_item, switch, info};
+use crate::ui::{group, item, item_block, muted, explained, seg, select, select_owned, slider_item, switch, info};
 
 /// Per-eye render presets: (preset id, name, width, height).
 pub const VR_PRESETS: [(&str, &str, u32, u32); 10] = [
@@ -38,97 +38,75 @@ pub fn show_wifi_cap(s: &Gui) -> bool {
         || (s.cfg.app_version_name.is_none() && s.peer_name().is_none())
 }
 
-pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
-    let c = &s.cfg;
-    let restart = info(k, s.t("重启服务后生效", "Applies on restart"));
-    let live = info(k, s.t("实时生效", "Live"));
-    let modern = s.modern_protocol();
-    let sdk1067 = c.protocol_profile(s.peer_name()) == pico_connect_linux::session::ProtocolProfile::Sdk1067;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamTab {
+    Vr,
+    Desktop,
+    Shared,
+}
 
+type Panel = (&'static str, &'static str, El);
 
-    // ---- Encoding -------------------------------------------------------------------
-    let codecs = [
-        VideoCodecType::KH264,
-        VideoCodecType::KH265,
-        VideoCodecType::KAv1,
-    ];
-    let mut enc_rows = vec![item(
-        k,
-        s.t("视频编码", "Video codec"),
-        seg(
-            k,
-            &["H.264", "HEVC", "AV1"],
-            codecs.iter().position(|x| *x == c.codec),
-            move |s, i| {
-                s.cfg.codec = codecs[i];
-                s.clamp_bitrate();
-            },
-        ),
-    )];
-    if modern && c.codec == VideoCodecType::KH265 {
-        enc_rows.push(item(
-            k,
-            "10-bit",
-            switch(k, c.bit_depth_10, |s| {
-                s.cfg.bit_depth_10 = !s.cfg.bit_depth_10
-            }),
-        ));
+impl StreamTab {
+    pub const ALL: [Self; 3] = [Self::Vr, Self::Desktop, Self::Shared];
+
+    pub fn label(self, s: &Gui) -> &'static str {
+        match self {
+            Self::Vr => "VR",
+            Self::Desktop => s.t("桌面", "Desktop"),
+            Self::Shared => s.t("共用设置", "Shared settings"),
+        }
     }
-    let backends = [
-        EncoderBackend::Auto,
-        EncoderBackend::Nvenc,
-        EncoderBackend::Vaapi,
-        EncoderBackend::Software,
-    ];
-    enc_rows.push(item(
-        k,
-        s.t("编码器", "Encoder"),
-        seg(
-            k,
-            &[s.t("自动", "Auto"), "NVENC", "VA-API", s.t("CPU", "CPU")],
-            backends.iter().position(|x| *x == c.encoder_backend),
-            move |s, i| s.cfg.encoder_backend = backends[i],
-        ),
-    ));
-    let packet = select(
-        s,
-        k,
-        layer,
-        "packet",
-        if modern {
-            vec![("ext", "DynamicExtension".into()), ("dyn", "Dynamic".into()), ("raw", "Raw Annex-B".into())]
-        } else if sdk1067 {
-            vec![("dyn", "Dynamic · 48 B".into()), ("ext1067", s.t("DynamicExtension · 实验", "DynamicExtension · experimental").into()), ("raw", "Raw Annex-B".into())]
-        } else {
-            vec![("dyn", "Dynamic · 48 B".into()), ("raw", "Raw Annex-B".into())]
-        },
-        match c.headset_package_type(s.peer_name()) {
-            PackageType::KDynamicExtension if sdk1067 => "ext1067",
-            PackageType::KDynamicExtension => "ext",
-            PackageType::KDynamic => "dyn",
-            _ => "raw",
-        },
-        |s, v| {
-            s.cfg.experimental_1067_dynamic_extension = v == "ext1067";
-            s.cfg.package_type = match v {
-                "ext" | "ext1067" => PackageType::KDynamicExtension,
-                "dyn" => PackageType::KDynamic,
-                _ => PackageType::KRaw,
-            }
-        },
-    );
-    let label = s.t("封装格式", "Packet format");
-    enc_rows.push(if sdk1067 {
-        explained(k, label, if c.experimental_1067_dynamic_extension && c.package_type == PackageType::KDynamicExtension {
-            s.t("10.6.7 原生扩展封包实验模式：8-bit、基础 TLV。若头显拒绝或黑屏，停止串流并切回 Dynamic 48 B，再重启服务。",
-                "10.6.7 experimental extension framing: 8-bit, basic TLVs. If rejected or black-screened, stop streaming, select Dynamic 48 B and restart.")
-        } else {
-            s.t("10.6.7 兼容模式：8-bit，默认 Dynamic 48 B。可显式选择实验性 DynamicExtension。",
-                "10.6.7 compatibility: 8-bit, default Dynamic 48 B. Experimental DynamicExtension is available by explicit selection.")
-        }, packet)
-    } else { item(k, label, packet) });
-    let encoding = group(k, s.t("编码", "Encoding"), Some(restart.clone()), enc_rows);
 
+    pub fn panels(self, s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
+        match self {
+            Self::Vr => vr_panels(s, k, layer),
+            Self::Desktop => desktop_panels(s, k, layer),
+            Self::Shared => shared_panels(s, k, layer),
+        }
+    }
+}
+
+pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
+    let tabs = rune_kit::SegmentedControl::new(
+        &StreamTab::ALL.map(|tab| tab.label(s)),
+        Some(s.stream_tab as usize),
+    )
+    .as_tabs()
+    .width(None)
+    .label(s.t("串流设置", "Streaming settings"))
+    .on_pick(|s: &mut Gui, i, tx| {
+        s.stream_tab = StreamTab::ALL[i];
+        crate::navigate(s, crate::state::Page::Stream, tx);
+    })
+    .build(k)
+    .key("stream-tabs");
+
+    let actions = row()
+        .gap(10.0)
+        .child(Button::new(s.t("载入 P4U 推荐配置", "Load P4U baseline"))
+            .variant(ButtonVariant::Outline)
+            .on_press(|s: &mut Gui| s.request(crate::feedback::Action::Baseline))
+            .build(k).key("load-profile"))
+        .child(
+            Button::new(s.t("同步画质到头显", "Send picture settings"))
+                .variant(ButtonVariant::Outline)
+                .on_press(|s: &mut Gui| s.push_config_with_toast())
+                .build(k).key("push-picture"),
+        );
+
+    crate::ui::page_with_tabs(
+        k,
+        s.t("串流", "Streaming"),
+        Some(actions),
+        Some(tabs),
+        s.stream_tab.panels(s, k, layer),
+    )
+}
+
+fn vr_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
+    let c = &s.cfg;
+    let live = info(k, s.t("实时生效", "Live"));
     // ---- VR ---------------------------------------------------------------------------
     let presets = {
         let tile = |i: usize| {
@@ -277,91 +255,6 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
         ]; rows.append(&mut vr_rows); rows },
     );
 
-    // ---- Desktop ----------------------------------------------------------------------
-    let capture = [
-        ("auto", CaptureSource::Auto, "Auto"),
-        ("x11", CaptureSource::X11, "X11"),
-        (
-            "screencopy",
-            CaptureSource::Screencopy,
-            "Wayland screencopy",
-        ),
-        ("pipewire", CaptureSource::PipeWire, "PipeWire"),
-        ("test", CaptureSource::TestPattern, ""),
-    ];
-    let cap_id = capture
-        .iter()
-        .find(|x| x.1 == c.capture_source)
-        .map_or("auto", |x| x.0);
-    let desktop = group(
-        k,
-        s.t("桌面", "Desktop"),
-        Some(restart.clone()),
-        vec![
-            item(
-                k,
-                s.t("采集方式", "Capture"),
-                select(
-                    s,
-                    k,
-                    layer,
-                    "capture",
-                    capture
-                        .iter()
-                        .map(|(id, _, l)| {
-                            (
-                                *id,
-                                if l.is_empty() {
-                                    s.t("测试画面", "Test pattern").to_owned()
-                                } else {
-                                    (*l).to_owned()
-                                },
-                            )
-                        })
-                        .collect(),
-                    cap_id,
-                    move |s, v| {
-                        if let Some(x) = capture.iter().find(|x| x.0 == v) {
-                            s.cfg.capture_source = x.1;
-                        }
-                    },
-                ),
-            ),
-            item(
-                k,
-                s.t("刷新率上限", "Refresh rate limit"),
-                {
-                    let mut options = vec![("0".to_owned(), s.t("自动（跟随屏幕）", "Auto (follow display)").to_owned())];
-                    options.extend([30u32,45,60,72,90,120].into_iter().map(|f| (f.to_string(),format!("{f} Hz"))));
-                    let current = c.desktop_fps.to_string();
-                    if !options.iter().any(|(id,_)| id == &current) { options.push((current.clone(),format!("{} Hz",c.desktop_fps))); }
-                    select_owned(s,k,layer,"desk-fps",options,&current,|s,id| {
-                        if let Ok(fps)=id.parse::<u32>() { s.cfg.desktop_fps=if fps==0 {0} else {fps.clamp(30,120)}; }
-                    })
-                },
-            ),
-            explained(k,s.t("动态分辨率（实验性）","Dynamic resolution (experimental)"), s.t("仅原生 Niri/NVENC，使用支持的同宽高比模式；不改变系统显示模式，重启生效。","Native Niri/NVENC only; supported same-aspect modes, unchanged OS mode. Restart to apply."),
-                switch(k,c.desktop_dynamic_resolution,|s|s.cfg.desktop_dynamic_resolution=!s.cfg.desktop_dynamic_resolution)),
-            item(
-                k,
-                s.t("头显刷新率同步", "Headset refresh sync"),
-                switch(k, c.auto_headset_refresh, |s| {
-                    s.cfg.auto_headset_refresh = !s.cfg.auto_headset_refresh
-                }),
-            ),
-            slider_item(
-                k,
-                s.t("码率", "Bitrate"),
-                "desk-br",
-                (c.desktop_bitrate_kbps / 1000) as f32,
-                5.0..=100.0,
-                1.0,
-                format!("{} Mbps", c.desktop_bitrate_kbps / 1000),
-                |s, v, _| s.cfg.desktop_bitrate_kbps = v as u32 * 1000,
-            ),
-        ],
-    );
-
     // ---- Picture (live) ---------------------------------------------------------------
     let live_switch = |on: bool, f: fn(&mut Gui)| {
         switch(k, on, move |s| {
@@ -445,21 +338,6 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
             ),
             slider_item(
                 k,
-                s.t("桌面锐化", "Desktop sharpening"),
-                "dsharpen",
-                c.desktop_sharpen_rate as f32,
-                0.0..=100.0,
-                1.0,
-                format!("{}%", c.desktop_sharpen_rate),
-                |s, v, done| {
-                    s.cfg.desktop_sharpen_rate = v as u32;
-                    if done {
-                        s.push_config();
-                    }
-                },
-            ),
-            slider_item(
-                k,
                 "Gamma",
                 "gamma",
                 c.gamma,
@@ -488,6 +366,218 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
             ),
         ],
     );
+
+    vec![
+        ("stream-vr", "VR", vr),
+        ("stream-picture", s.t("VR 画质", "VR picture"), picture),
+    ]
+}
+
+fn desktop_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
+    let c = &s.cfg;
+    let restart = info(k, s.t("重启服务后生效", "Applies on restart"));
+    // ---- Desktop ----------------------------------------------------------------------
+    let capture = [
+        ("auto", CaptureSource::Auto, "Auto"),
+        ("x11", CaptureSource::X11, "X11"),
+        (
+            "screencopy",
+            CaptureSource::Screencopy,
+            "Wayland screencopy",
+        ),
+        ("pipewire", CaptureSource::PipeWire, "PipeWire"),
+        ("test", CaptureSource::TestPattern, ""),
+    ];
+    let cap_id = capture
+        .iter()
+        .find(|x| x.1 == c.capture_source)
+        .map_or("auto", |x| x.0);
+    let desktop = group(
+        k,
+        s.t("桌面", "Desktop"),
+        Some(restart),
+        vec![
+            item(
+                k,
+                s.t("采集方式", "Capture"),
+                select(
+                    s,
+                    k,
+                    layer,
+                    "capture",
+                    capture
+                        .iter()
+                        .map(|(id, _, l)| {
+                            (
+                                *id,
+                                if l.is_empty() {
+                                    s.t("测试画面", "Test pattern").to_owned()
+                                } else {
+                                    (*l).to_owned()
+                                },
+                            )
+                        })
+                        .collect(),
+                    cap_id,
+                    move |s, v| {
+                        if let Some(x) = capture.iter().find(|x| x.0 == v) {
+                            s.cfg.capture_source = x.1;
+                        }
+                    },
+                ),
+            ),
+            item(
+                k,
+                s.t("刷新率上限", "Refresh rate limit"),
+                {
+                    let mut options = vec![("0".to_owned(), s.t("自动（跟随屏幕）", "Auto (follow display)").to_owned())];
+                    options.extend([30u32,45,60,72,90,120].into_iter().map(|f| (f.to_string(),format!("{f} Hz"))));
+                    let current = c.desktop_fps.to_string();
+                    if !options.iter().any(|(id,_)| id == &current) { options.push((current.clone(),format!("{} Hz",c.desktop_fps))); }
+                    select_owned(s,k,layer,"desk-fps",options,&current,|s,id| {
+                        if let Ok(fps)=id.parse::<u32>() { s.cfg.desktop_fps=if fps==0 {0} else {fps.clamp(30,120)}; }
+                    })
+                },
+            ),
+            explained(k,s.t("动态分辨率（实验性）","Dynamic resolution (experimental)"), s.t("仅原生 Niri/NVENC，使用支持的同宽高比模式；不改变系统显示模式，重启生效。","Native Niri/NVENC only; supported same-aspect modes, unchanged OS mode. Restart to apply."),
+                switch(k,c.desktop_dynamic_resolution,|s|s.cfg.desktop_dynamic_resolution=!s.cfg.desktop_dynamic_resolution)),
+            item(
+                k,
+                s.t("头显刷新率同步", "Headset refresh sync"),
+                switch(k, c.auto_headset_refresh, |s| {
+                    s.cfg.auto_headset_refresh = !s.cfg.auto_headset_refresh
+                }),
+            ),
+            slider_item(
+                k,
+                s.t("码率", "Bitrate"),
+                "desk-br",
+                (c.desktop_bitrate_kbps / 1000) as f32,
+                5.0..=100.0,
+                1.0,
+                format!("{} Mbps", c.desktop_bitrate_kbps / 1000),
+                |s, v, _| s.cfg.desktop_bitrate_kbps = v as u32 * 1000,
+            ),
+        ],
+    );
+
+    let picture = group(
+        k,
+        s.t("画质", "Picture"),
+        Some(info(k, s.t("实时生效", "Live"))),
+        vec![
+            slider_item(
+                k,
+                s.t("桌面锐化", "Desktop sharpening"),
+                "dsharpen",
+                c.desktop_sharpen_rate as f32,
+                0.0..=100.0,
+                1.0,
+                format!("{}%", c.desktop_sharpen_rate),
+                |s, v, done| {
+                    s.cfg.desktop_sharpen_rate = v as u32;
+                    if done {
+                        s.push_config();
+                    }
+                },
+            ),
+        ],
+    );
+    vec![
+        ("stream-desktop", s.t("桌面", "Desktop"), desktop),
+        ("stream-desktop-picture", s.t("桌面画质", "Desktop picture"), picture),
+    ]
+}
+
+fn shared_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
+    let c = &s.cfg;
+    let restart = info(k, s.t("重启服务后生效", "Applies on restart"));
+    let modern = s.modern_protocol();
+    let sdk1067 = c.protocol_profile(s.peer_name()) == pico_connect_linux::session::ProtocolProfile::Sdk1067;
+
+
+    // ---- Encoding -------------------------------------------------------------------
+    let codecs = [
+        VideoCodecType::KH264,
+        VideoCodecType::KH265,
+        VideoCodecType::KAv1,
+    ];
+    let mut enc_rows = vec![item(
+        k,
+        s.t("视频编码", "Video codec"),
+        seg(
+            k,
+            &["H.264", "HEVC", "AV1"],
+            codecs.iter().position(|x| *x == c.codec),
+            move |s, i| {
+                s.cfg.codec = codecs[i];
+                s.clamp_bitrate();
+            },
+        ),
+    )];
+    if modern && c.codec == VideoCodecType::KH265 {
+        enc_rows.push(item(
+            k,
+            "10-bit",
+            switch(k, c.bit_depth_10, |s| {
+                s.cfg.bit_depth_10 = !s.cfg.bit_depth_10
+            }),
+        ));
+    }
+    let backends = [
+        EncoderBackend::Auto,
+        EncoderBackend::Nvenc,
+        EncoderBackend::Vaapi,
+        EncoderBackend::Software,
+    ];
+    enc_rows.push(item(
+        k,
+        s.t("编码器", "Encoder"),
+        seg(
+            k,
+            &[s.t("自动", "Auto"), "NVENC", "VA-API", s.t("CPU", "CPU")],
+            backends.iter().position(|x| *x == c.encoder_backend),
+            move |s, i| s.cfg.encoder_backend = backends[i],
+        ),
+    ));
+    let packet = select(
+        s,
+        k,
+        layer,
+        "packet",
+        if modern {
+            vec![("ext", "DynamicExtension".into()), ("dyn", "Dynamic".into()), ("raw", "Raw Annex-B".into())]
+        } else if sdk1067 {
+            vec![("dyn", "Dynamic · 48 B".into()), ("ext1067", s.t("DynamicExtension · 实验", "DynamicExtension · experimental").into()), ("raw", "Raw Annex-B".into())]
+        } else {
+            vec![("dyn", "Dynamic · 48 B".into()), ("raw", "Raw Annex-B".into())]
+        },
+        match c.headset_package_type(s.peer_name()) {
+            PackageType::KDynamicExtension if sdk1067 => "ext1067",
+            PackageType::KDynamicExtension => "ext",
+            PackageType::KDynamic => "dyn",
+            _ => "raw",
+        },
+        |s, v| {
+            s.cfg.experimental_1067_dynamic_extension = v == "ext1067";
+            s.cfg.package_type = match v {
+                "ext" | "ext1067" => PackageType::KDynamicExtension,
+                "dyn" => PackageType::KDynamic,
+                _ => PackageType::KRaw,
+            }
+        },
+    );
+    let label = s.t("封装格式", "Packet format");
+    enc_rows.push(if sdk1067 {
+        explained(k, label, if c.experimental_1067_dynamic_extension && c.package_type == PackageType::KDynamicExtension {
+            s.t("10.6.7 原生扩展封包实验模式：8-bit、基础 TLV。若头显拒绝或黑屏，停止串流并切回 Dynamic 48 B，再重启服务。",
+                "10.6.7 experimental extension framing: 8-bit, basic TLVs. If rejected or black-screened, stop streaming, select Dynamic 48 B and restart.")
+        } else {
+            s.t("10.6.7 兼容模式：8-bit，默认 Dynamic 48 B。可显式选择实验性 DynamicExtension。",
+                "10.6.7 compatibility: 8-bit, default Dynamic 48 B. Experimental DynamicExtension is available by explicit selection.")
+        }, packet)
+    } else { item(k, label, packet) });
+    let encoding = group(k, s.t("编码", "Encoding"), Some(restart.clone()), enc_rows);
 
     // ---- Audio ------------------------------------------------------------------------
     let audio = group(
@@ -611,32 +701,11 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
         ],
     );
 
-    let actions = row()
-        .gap(10.0)
-        .child(Button::new(s.t("载入 P4U 推荐配置", "Load P4U baseline"))
-            .variant(ButtonVariant::Outline)
-            .on_press(|s: &mut Gui| s.request(crate::feedback::Action::Baseline))
-            .build(k).key("load-profile"))
-        .child(
-            Button::new(s.t("同步画质到头显", "Send picture settings"))
-                .variant(ButtonVariant::Outline)
-                .on_press(|s: &mut Gui| s.push_config_with_toast())
-                .build(k).key("push-picture"),
-        );
-
-    page(
-        k,
-        s.t("串流", "Streaming"),
-        Some(actions),
-        vec![
-            ("stream-vr", "VR", vr),
-            ("stream-encoding", s.t("编码", "Encoding"), encoding),
-            ("stream-desktop", s.t("桌面", "Desktop"), desktop),
-            ("stream-picture", s.t("画质", "Picture"), picture),
-            ("stream-audio", s.t("音频", "Audio"), audio),
-            ("stream-host", s.t("主机", "Host"), host),
-        ],
-    )
+    vec![
+        ("stream-encoding", s.t("编码", "Encoding"), encoding),
+        ("stream-audio", s.t("音频", "Audio"), audio),
+        ("stream-host", s.t("主机", "Host"), host),
+    ]
 }
 
 pub(crate) fn apply_profile(s: &mut Gui) {
