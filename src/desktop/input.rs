@@ -902,6 +902,13 @@ pub const DEFAULT_BACK_BUTTON_KEYCODE: u16 = 1;
 /// 10002=menu, 10003=joystick, 10004=trigger, 10005=grip).
 pub const XR_SHELL_BUTTON_BACK: i32 = 10001;
 
+/// Linux evdev KEY_F13 through KEY_F24.
+pub const EXTENDED_FUNCTION_KEYS: [(u16, &str); 12] = [
+    (183, "F13"), (184, "F14"), (185, "F15"), (186, "F16"),
+    (187, "F17"), (188, "F18"), (189, "F19"), (190, "F20"),
+    (191, "F21"), (192, "F22"), (193, "F23"), (194, "F24"),
+];
+
 /// Parse a user-supplied key name or Linux evdev keycode for the controller Back button mapping.
 ///
 /// Accepts `"esc"`/`"escape"` (default), `"none"`/`"off"`/`"disabled"` to disable, common key
@@ -914,6 +921,11 @@ pub fn parse_back_button_key(raw: &str) -> Result<Option<u16>, String> {
     }
     let lower = trimmed.to_ascii_lowercase();
     let norm = lower.strip_prefix("key_").unwrap_or(lower.as_str());
+    if let Some(&(code, _)) = EXTENDED_FUNCTION_KEYS.iter()
+        .find(|(_, label)| label.eq_ignore_ascii_case(norm))
+    {
+        return Ok(Some(code));
+    }
     match norm {
         "none" | "off" | "disable" | "disabled" => return Ok(None),
         "esc" | "escape" => return Ok(Some(1)),
@@ -1019,7 +1031,7 @@ pub fn parse_back_button_key(raw: &str) -> Result<Option<u16>, String> {
         return Ok(Some(code));
     }
     Err(format!(
-        "unsupported back-button key '{trimmed}' (expected e.g. esc, backspace, back, enter, space, tab, f1-f12, a-z, KEY_0-KEY_9, evdev keycode 1..=248, or none)"
+        "unsupported back-button key '{trimmed}' (expected e.g. esc, backspace, back, enter, space, tab, f1-f24, a-z, KEY_0-KEY_9, evdev keycode 1..=248, or none)"
     ))
 }
 
@@ -4037,6 +4049,11 @@ fn parse_back_button_key_supports_names_codes_and_disable() {
     assert_eq!(parse_back_button_key("KEY_BACK"), Ok(Some(158)));
     assert_eq!(parse_back_button_key("backspace"), Ok(Some(14)));
     assert_eq!(parse_back_button_key("f12"), Ok(Some(88)));
+    for n in 13..=24 {
+        assert_eq!(parse_back_button_key(&format!("KEY_F{n}")), Ok(Some(170 + n)));
+        assert_eq!(parse_back_button_key(&format!("f{n}")), Ok(Some(170 + n)));
+    }
+    assert!(parse_back_button_key("f25").is_err());
     assert_eq!(parse_back_button_key("KEY_0"), Ok(Some(11)));
     assert_eq!(parse_back_button_key("158"), Ok(Some(158)));
     assert_eq!(parse_back_button_key("none"), Ok(None));

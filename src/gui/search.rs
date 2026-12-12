@@ -52,7 +52,7 @@ fn aliases(section: &str) -> &'static str {
         "desktop-virtual" => "虚拟屏幕 虚拟显示器 新建 自定义 分辨率 刷新率 virtual display monitor resolution refresh",
         "desktop-touch" => "多屏 触控 触摸 主屏 键鼠共享 displays touch primary pch",
         "desktop-input" => {
-            "手柄与鼠标 返回键 按键映射 改键 扳机 握把 controller mouse binding mapping back trigger grip"
+            "手柄与鼠标 手柄与键鼠 扩展键 隐藏键 媒体键 F13 F14 F15 F16 F17 F18 F19 F20 F21 F22 F23 F24 media 返回键 按键映射 改键 扳机 握把 controller mouse binding mapping back trigger grip"
         }
         "desktop-stick" => "摇杆 滚动 死区 长按 joystick scroll deadzone long press",
         "desktop-edge" => "边缘穿越 edge crossing",

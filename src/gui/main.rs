@@ -934,6 +934,32 @@ mod tests {
     }
 
     #[test]
+    fn extended_keys_fit_and_reopen_as_a_controller_chord() {
+        let mut rt = scene("p4u-input");
+        rt.state.cfg.desktop_input_tuning = None;
+        settle(&mut rt);
+        rt.click("jump-desktop-input");
+        settle(&mut rt);
+        rt.click("hit-map-r-a");
+        settle(&mut rt);
+        let footer = rt.presented("binding-confirm").unwrap().0;
+        for code in (183..=194).chain([165, 164, 163, 166, 113, 114, 115, 248]) {
+            let key = format!("map-r-a-option-{code}");
+            let [x, y, w, h] = rt.presented(&key).unwrap().0;
+            assert!(x >= 0. && x + w <= 900. && y > 0. && y + h <= footer[1], "{key}");
+        }
+        for code in [183, 194, 29, 164] {
+            rt.click(&format!("map-r-a-option-{code}"));
+            settle(&mut rt);
+        }
+        rt.click("binding-confirm");
+        settle(&mut rt);
+        rt.click("hit-map-r-a");
+        settle(&mut rt);
+        assert_eq!(rt.state.binding_draft, [29, 183, 194, 164]);
+    }
+
+    #[test]
     fn chord_picker_only_applies_on_confirmation() {
         let mut rt = scene("p4u-input");
         rt.state.cfg.desktop_input_tuning = None;

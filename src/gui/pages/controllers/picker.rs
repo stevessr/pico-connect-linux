@@ -1,6 +1,6 @@
-//! ANSI 104 layout. Key identities are Linux evdev codes, not character codes.
+//! ANSI 104 layout with extended function and media rows. Key identities are Linux evdev codes, not character codes.
 use super::{Gui, Hand, IDS, Kit, muted};
-use pico_connect_linux::desktop::input::{BUTTON_NATIVE, sort_binding};
+use pico_connect_linux::desktop::input::{BUTTON_NATIVE, EXTENDED_FUNCTION_KEYS, sort_binding};
 use rune::{Color, El, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Dialog};
 
@@ -109,6 +109,17 @@ const PAD: &[&[Key]] = &[
     &[(82, "0"), (83, ".")],
 ];
 
+const MEDIA: &[(u16, &str, &str)] = &[
+    (165, "上一曲", "Previous"),
+    (164, "播放/暂停", "Play/Pause"),
+    (163, "下一曲", "Next"),
+    (166, "停止", "Stop"),
+    (113, "静音", "Mute"),
+    (114, "音量−", "Volume −"),
+    (115, "音量+", "Volume +"),
+    (248, "麦克风静音", "Mic mute"),
+];
+
 fn name(s: &Gui, code: u16) -> String {
     match code {
         BUTTON_NATIVE => s.t("默认行为", "Default").into(),
@@ -123,6 +134,12 @@ fn name(s: &Gui, code: u16) -> String {
         100 => "R Alt".into(),
         126 => "R Win".into(),
         _ => {
+            if let Some(&(_, label)) = EXTENDED_FUNCTION_KEYS.iter().find(|k| k.0 == code) {
+                return label.into();
+            }
+            if let Some(&(_, zh, en)) = MEDIA.iter().find(|k| k.0 == code) {
+                return s.t(zh, en).into();
+            }
             for (rows, numpad) in [(MAIN, false), (NAV, false), (PAD, true)] {
                 for &(key, label) in rows.iter().flat_map(|r| r.iter()) {
                     if key == code {
@@ -290,6 +307,22 @@ impl Picker<'_> {
         row().w_full().gap(10.).child(main).child(nav).child(pad)
     }
 
+    fn extended_keys(&self) -> El {
+        let keys = |label: &'static str, codes: &[Key]| {
+            row().w_full().gap(4.).center_y()
+                .child(muted(self.k, label).w(76.))
+                .children(codes.iter().map(|&(code, title)| {
+                    self.key(code, title).w(0.).grow(1.).h(27.)
+                }))
+        };
+        let media: Vec<_> = MEDIA.iter()
+            .map(|&(code, zh, en)| (code, self.s.t(zh, en)))
+            .collect();
+        col().w_full().gap(4.)
+            .child(keys(self.s.t("扩展键", "Extended"), &EXTENDED_FUNCTION_KEYS))
+            .child(keys(self.s.t("媒体键", "Media"), &media))
+    }
+
     fn dialog(&self, layer: &mut Vec<El>, title: &str, hand: Hand, slot: usize) {
         let (s, k) = (self.s, self.k);
         let mut options = row().gap(6.);
@@ -308,7 +341,7 @@ impl Picker<'_> {
                     .child(row().gap(5.).center_y().child(muted(k,s.t("组合操作","Combination")))
                         .child(crate::ui::info(k,s.t("点击可多选或取消。修饰键先按下，松开时顺序相反。","Click to toggle actions. Modifiers press first and release last."))))
                     .child(text(summary.clone()).w_full().font(k.ty.body_medium).color(k.c.text_strong).help(summary))
-            )).child(self.keyboard());
+            )).child(self.keyboard()).child(self.extended_keys());
         let buttons = row()
             .w_full()
             .gap(8.)
@@ -392,10 +425,14 @@ pub(super) fn binding(
 
 #[test]
 fn full_keyboard_has_unique_evdev_codes() {
-    let keys: std::collections::HashSet<_> = [MAIN, NAV, PAD]
+    let mut keys: std::collections::HashSet<_> = [MAIN, NAV, PAD]
         .into_iter()
         .flatten()
         .flat_map(|r| r.iter().map(|v| v.0))
         .collect();
     assert_eq!(keys.len(), 104);
+    for code in EXTENDED_FUNCTION_KEYS.iter().map(|k| k.0).chain(MEDIA.iter().map(|k| k.0)) {
+        assert!(keys.insert(code), "duplicate evdev key {code}");
+        assert!((1..=248).contains(&code));
+    }
 }
