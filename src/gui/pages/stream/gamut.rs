@@ -25,7 +25,7 @@ fn rgb([x, y]: Point) -> [u8; 3] {
     rgb.map(|v| (rune::color::srgb_encode((v / peak).clamp(0., 1.)) * 255.).round() as u8)
 }
 
-fn triangle([x, y]: Point, points: &[Point; 3], dashed: bool) -> bool {
+fn triangle([x, y]: Point, points: &[Point; 3], width: f32) -> bool {
     for i in 0..3 {
         let [a, b] = points[i];
         let [c, d] = points[(i + 1) % 3];
@@ -33,17 +33,17 @@ fn triangle([x, y]: Point, points: &[Point; 3], dashed: bool) -> bool {
         let length = dx.hypot(dy);
         let along = ((x - a) * dx + (y - b) * dy) / length;
         let distance = ((x - a) * dy - (y - b) * dx).abs() / length;
-        if (0.0..=length).contains(&along) && distance < 0.004 && (!dashed || along % 0.043 < 0.026)
-        {
+        if (0.0..=length).contains(&along) && distance < width {
             return true;
         }
     }
     false
 }
 
-fn chart() -> &'static Pixels {
-    static IMAGE: OnceLock<Pixels> = OnceLock::new();
-    IMAGE.get_or_init(|| {
+fn chart(sd: bool) -> &'static Pixels {
+    static IMAGES: [OnceLock<Pixels>; 2] = [const { OnceLock::new() }; 2];
+    IMAGES[sd as usize].get_or_init(|| {
+        let active = if sd { &SD } else { &HD };
         let mut bytes = Vec::with_capacity(SIDE * SIDE * 4);
         // Equal scales on both axes. Intersect the spectral boundary and
         // its closing line of purples once per scanline, not per pixel.
@@ -67,12 +67,21 @@ fn chart() -> &'static Pixels {
                     [255; 3]
                 } else if radius < 0.018 {
                     [24; 3]
-                } else if triangle(p, &SD, true) {
-                    [24, 24, 34]
-                } else if triangle(p, &HD, false) {
+                } else if triangle(p, active, 0.004) {
                     [255; 3]
+                } else if triangle(p, active, 0.009) {
+                    [17, 21, 30]
                 } else if crossings.iter().filter(|&&v| v > x).count() % 2 == 1 {
-                    rgb(p)
+                    let inside = (0..3).all(|i| {
+                        let [a, b] = active[i];
+                        let [c, d] = active[(i + 1) % 3];
+                        (c - a) * (y - b) >= (d - b) * (x - a)
+                    });
+                    if inside {
+                        rgb(p)
+                    } else {
+                        rgb(p).map(|v| v / 3 + 20)
+                    }
                 } else if (-0.002..=0.802).contains(&x)
                     && (-0.002..=0.88).contains(&y)
                     && (grid(x) || grid(y))
@@ -91,7 +100,7 @@ fn chart() -> &'static Pixels {
 
 pub(super) fn preview(s: &Gui, k: &Kit) -> El {
     let sd = s.cfg.qsv_color.bt601;
-    let mut plot = el().size(200., 200.).radius(8.).pixels(chart());
+    let mut plot = el().size(200., 200.).radius(8.).pixels(chart(sd));
     for (x, y, label) in [
         (5., 2., "y"),
         (1., 53., ".6"),
@@ -124,8 +133,8 @@ pub(super) fn preview(s: &Gui, k: &Kit) -> El {
     };
     let notes=col().grow(1.).min_w(0.).gap(7.)
         .child(text(s.t("CIE 1931 xy · 参考色域","CIE 1931 xy · Reference gamuts")).font(k.ty.ui).color(k.c.text_base))
-        .child(line(s.t("白实线   BT.709 · 高清桌面","Solid white   BT.709 · HD desktop"),!sd))
-        .child(line(s.t("黑虚线   BT.601 · 525 行标清","Dashed black   BT.601 · 525-line SD"),sd))
+        .child(line(s.t("BT.709 · 高清桌面","BT.709 · HD desktop"),!sd))
+        .child(line(s.t("BT.601 · 525 行标清","BT.601 · 525-line SD"),sd))
         .child(muted(k,if sd {
             s.t("BT.601 计算亮度时，红、蓝权重更高。适用于按标清矩阵解码的设备。","BT.601 gives red and blue more weight in luma. Use with SD decoders.")
         } else {
@@ -150,9 +159,10 @@ mod tests {
     #[test]
     fn gamut_reference_geometry() {
         assert!(rgb(WHITE).iter().all(|&v| v >= 254));
-        assert!(triangle([0.47, 0.465], &HD, false));
-        assert!(!triangle(WHITE, &HD, false));
-        assert!(!triangle(WHITE, &SD, true));
+        assert!(triangle([0.47, 0.465], &HD, 0.004));
+        assert!(!triangle(WHITE, &HD, 0.004));
+        assert!(!triangle(WHITE, &SD, 0.004));
         assert_eq!(LOCUS.len(), 69);
+        assert!(!std::ptr::eq(chart(true), chart(false)));
     }
 }

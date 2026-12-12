@@ -125,6 +125,7 @@ pub(super) struct Capture {
     manager: ZwlrScreencopyManagerV1, output: wl_output::WlOutput,
     shm: wl_shm::WlShm, dmabuf: Option<ZwpLinuxDmabufV1>,
     buffer: Option<Buffer>, device: Option<GbmDevice>,
+    prefetched: Option<ZwlrScreencopyFrameV1>,
     pending: Option<ZwlrScreencopyFrameV1>, copied: bool, previous: bool,
     damage: bool, request_slot: Instant, pending_since: Instant, interval: Duration,
     linear_bgra: bool, linear_rgba: bool,
@@ -179,7 +180,7 @@ impl Capture {
         } else { None };
         let interval = Duration::from_micros(1_000_000 / u64::from(fps.clamp(1, 144)));
         Ok(Self { conn, queue, state, manager, output, shm, dmabuf, buffer: None, device,
-            pending: None, copied: false, previous: false,
+            prefetched: None, pending: None, copied: false, previous: false,
             damage: std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0"),
             request_slot: Instant::now() - interval, pending_since: Instant::now(), interval,
             linear_bgra, linear_rgba, damage_copy: false, followups: None })
@@ -278,6 +279,16 @@ impl Capture {
         }
         Ok(())
     }
+    // Overlap only the format negotiation round trip with QSV. No wl_buffer
+    // is submitted until the next paced call, after the VA fence. Events stay
+    // on this private queue until the previous frame's state is reset.
+    #[cfg(native_qsv)]
+    pub(super) fn prefetch_formats(&mut self) -> Result<()> {
+        debug_assert!(self.pending.is_none() && self.prefetched.is_none());
+        self.prefetched = Some(self.manager.capture_output(1, &self.output, &self.queue.handle(), ()));
+        self.conn.flush()?;
+        Ok(())
+    }
     pub(super) fn inverted(&self) -> bool { self.state.inverted }
     pub(super) fn damage_rect(&self) -> Option<DamageRect> {
         if self.damage_copy && !self.state.invalid_damage { self.state.damage_rect } else { None }
@@ -299,7 +310,8 @@ impl Capture {
             self.damage_copy = false;
             self.state.damage_rect = None;
             self.state.invalid_damage = false;
-            self.pending = Some(self.manager.capture_output(1, &self.output, &self.queue.handle(), ()));
+            self.pending = self.prefetched.take().or_else(||
+                Some(self.manager.capture_output(1, &self.output, &self.queue.handle(), ())));
             self.pending_since = Instant::now();
             self.request_slot = advance_slot(self.request_slot, self.interval, self.pending_since);
             // A pacing sleep already spent this poll's time budget. Flush
@@ -342,6 +354,7 @@ impl Capture {
 impl Drop for Capture {
     fn drop(&mut self) {
         if let Some(p) = self.pending.take() { p.destroy(); }
+        if let Some(p) = self.prefetched.take() { p.destroy(); }
         self.buffer.take();
         self.manager.destroy();
         let _ = self.conn.flush();

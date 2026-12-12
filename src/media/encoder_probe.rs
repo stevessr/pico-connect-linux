@@ -85,6 +85,87 @@ async fn works(backend: EncoderBackend, device: Option<String>, format: Format) 
     }
 }
 
+/// A fixed synthetic workload for comparing the FFmpeg paths. No desktop
+/// pixels, headset traffic or temporary files. Includes process startup.
+pub async fn benchmark(
+    backend: EncoderBackend,
+    id: Option<&str>,
+    format: Format,
+    mut cancel: tokio::sync::oneshot::Receiver<()>,
+) -> anyhow::Result<f64> {
+    use tokio::io::AsyncReadExt;
+    anyhow::ensure!(backend != EncoderBackend::Auto, "select a concrete encoder");
+    let (_, device) = resolve_gpu(backend, id)?;
+    let cfg = VideoEncoderConfig {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        gop: 60,
+        bitrate_kbps: 20_000,
+        codec: format.codec,
+        bit_depth_10: format.ten_bit,
+        backend,
+        device,
+        ..Default::default()
+    };
+    let (name, pre, post) = build_ffmpeg_encoder_args(&cfg, backend, None);
+    let mut cmd = cfg.ffmpeg_command();
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-nostats",
+            "-progress",
+            "pipe:2",
+            "-stats_period",
+            "60",
+            "-filter_threads",
+            "1",
+        ])
+        .args(pre)
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1920x1080:rate=60",
+            "-frames:v",
+            "120",
+            "-threads",
+            "2",
+        ])
+        .args(post);
+    let start = std::time::Instant::now();
+    let mut child = cmd.spawn()?;
+    let mut stderr = child.stderr.take().unwrap();
+    let mut progress = String::new();
+    let outcome = tokio::select! {
+        biased;
+        _ = &mut cancel => None,
+        _ = tokio::time::sleep(Duration::from_secs(20)) => None,
+        result = async {
+            let (exit, read) = tokio::try_join!(child.wait(), stderr.read_to_string(&mut progress))?;
+            Ok::<_, std::io::Error>((exit, read))
+        } => Some(result?),
+    };
+    let Some((status, _)) = outcome else {
+        let _ = child.kill().await;
+        anyhow::bail!("benchmark stopped or timed out");
+    };
+    let elapsed = start.elapsed().as_secs_f64();
+    anyhow::ensure!(
+        status.success()
+            && progress.lines().any(|line| line == "frame=120")
+            && progress.lines().any(|line| line == "progress=end"),
+        "{name} did not finish: {}",
+        progress.chars().take(240).collect::<String>()
+    );
+    Ok(120.0 / elapsed)
+}
+
 const BACKENDS: [EncoderBackend; 4] = [
     EncoderBackend::Nvenc,
     EncoderBackend::Qsv,
@@ -219,6 +300,23 @@ pub async fn detect() -> Vec<DeviceChoices> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "runs a real serial FFmpeg benchmark on local GPUs and CPU"]
+    async fn live_serial_benchmark() {
+        let mut passed = 0;
+        for gpu in detect().await {
+            for enc in gpu.encoders {
+                for format in enc.formats {
+                    let (_tx, rx) = tokio::sync::oneshot::channel();
+                    let result = benchmark(enc.backend, gpu.id.as_deref(), format, rx).await;
+                    eprintln!("{} {:?} {:?}: {result:?}", gpu.label, enc.backend, format);
+                    passed += usize::from(result.is_ok());
+                }
+            }
+        }
+        assert!(passed > 0);
+    }
 
     #[tokio::test]
     #[ignore = "requires FFmpeg and an Intel GPU supporting H.264 QSV"]

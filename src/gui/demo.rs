@@ -50,6 +50,18 @@ pub const SCENES: &[Scene] = &[
         s.cfg.encoder_backend = pico_connect_linux::media::encoder::EncoderBackend::Qsv;
         s.cfg.app_version_name = Some("10.6.7".into());
     }),
+    ("stream-benchmark", |s| {
+        use pico_connect_linux::media::{encoder::EncoderBackend, encoder_probe::{DeviceChoices, EncoderChoice, Format}};
+        s.page = Page::Stream;
+        s.stream_tab = crate::pages::stream::StreamTab::Shared;
+        s.open = Some("encoder-benchmark");
+        s.encoder_picker.devices = Some(vec![DeviceChoices {
+            id: Some("intel".into()),
+            label: "Intel UHD Graphics · renderD128".into(),
+            encoders: [EncoderBackend::Qsv, EncoderBackend::Vaapi].into_iter()
+                .map(|backend| EncoderChoice { backend, formats: Format::ALL[..3].to_vec() }).collect(),
+        }]);
+    }),
     ("p4u", p4u),
     ("p4u-custom", |s| {
         p4u(s);

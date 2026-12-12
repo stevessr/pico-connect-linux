@@ -163,6 +163,7 @@ fn next_frame(cap: &mut Capture) -> Result<Option<PwFrame>> {
         return Ok(None);
     }
     ensure!(!cap.inverted(), "inverted QSV source");
+    cap.prefetch_formats()?;
     Ok(Some(frame))
 }
 

@@ -727,6 +727,7 @@ impl Gui {
         self.now = now;
         while let Ok(ev) = self.core.rx.try_recv() {
             match ev {
+                Event::EncoderSpeed(fps) => crate::pages::encoder_picker::finish_benchmark(self, fps),
                 Event::Encoders(devices) => {
                     self.encoder_picker.devices = Some(devices);
                     self.encoder_picker.scanning = false;

@@ -862,6 +862,24 @@ mod tests {
     }
 
     #[test]
+    fn benchmark_navigation_does_not_change_encoder() {
+        let mut rt = scene("stream-benchmark");
+        let saved = settings::Settings::capture(&rt.state);
+        settle(&mut rt);
+        assert!(rt.find("bench-run-1").is_some());
+        assert!(rt.find("bench-all").is_some());
+        assert!(rt.find("bench-stop").is_none());
+        rt.click("bench-back");
+        settle(&mut rt);
+        rt.click("encoder-benchmark");
+        settle(&mut rt);
+        assert!(rt.find("bench-list").is_some());
+        press(&mut rt, rune::Key::Escape);
+        assert!(rt.state.open.is_none());
+        assert!(settings::Settings::capture(&rt.state) == saved);
+    }
+
+    #[test]
     fn encoder_picker_only_offers_tested_formats_and_preserves_auto() {
         use pico_connect_linux::media::encoder::EncoderBackend;
         use pico_connect_linux::media::encoder_probe::{DeviceChoices, EncoderChoice, Format};

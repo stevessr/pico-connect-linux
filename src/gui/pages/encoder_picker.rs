@@ -8,16 +8,29 @@ use rune_kit::{Button, ButtonVariant, Dialog, Kit};
 use crate::state::{Event, Gui};
 use crate::ui;
 
+mod bench;
+
+pub fn finish_benchmark(s: &mut Gui, fps: Option<f64>) {
+    bench::finish(s, fps);
+}
+
+fn close(s: &mut Gui) {
+    s.encoder_picker.bench.stop();
+    s.open = None;
+}
+
 #[derive(Default)]
 pub struct Picker {
     pub devices: Option<Vec<DeviceChoices>>,
     pub scanning: bool,
+    bench: bench::Bench,
 }
 
 fn refresh(s: &mut Gui) {
-    if s.encoder_picker.scanning || s.demo {
+    if s.encoder_picker.scanning || s.encoder_picker.bench.busy() || s.demo {
         return;
     }
+    s.encoder_picker.bench = Default::default();
     s.encoder_picker.scanning = true;
     let tx = s.core.tx.clone();
     s.core.rt.spawn(async move {
@@ -69,6 +82,8 @@ fn pick(s: &mut Gui, id: Option<String>, backend: EncoderBackend, format: Format
 pub fn control(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     if s.open == Some("encoder-picker") {
         dialog(s, k, layer);
+    } else if s.open == Some("encoder-benchmark") {
+        bench::dialog(s, k, layer);
     }
     let gpu = s
         .cfg
@@ -214,6 +229,12 @@ fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
                 .build(k)
                 .key("encoder-rescan"),
         );
+    }
+    if !picker.scanning && !formats.is_empty() {
+        footer = footer.child(Button::new(s.t("编码测速", "Benchmark"))
+            .variant(ButtonVariant::Outline)
+            .on_press(|s: &mut Gui| s.open = Some("encoder-benchmark"))
+            .build(k).key("encoder-benchmark"));
     }
     footer = footer.child(spacer()).child(
         Button::new(s.t("取消", "Cancel"))
