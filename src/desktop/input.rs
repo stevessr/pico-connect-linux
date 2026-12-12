@@ -1080,7 +1080,8 @@ pub struct VirtualInputDevice {
     long_press_min: Duration,
     back_button_key: Option<u16>,
     back_button_down: bool,
-    headset_keys: std::collections::HashSet<u16>,
+    // The physical keyboard and PicoIME can hold the same Linux key concurrently.
+    headset_keys: std::collections::HashSet<(InputDeviceType, u16)>,
     /// Coalesce all events of one input report into a single uinput write.
     /// A click otherwise costs one write for the button, one per axis and one
     /// for SYN_REPORT, adding avoidable syscall latency to the control path.
@@ -1194,7 +1195,7 @@ impl VirtualInputDevice {
     // Keyboard ownership across physical mappings, XR Back and the HMD
     // keyboard. Never release a key still owned by another input source.
     fn keyboard_owned(&self, code:u16)->bool {
-        self.headset_keys.contains(&code)
+        self.headset_keys.iter().any(|&(_, key)| key == code)
             || (self.back_button_down && self.back_button_key==Some(code))
             || self.controller_held.iter().flatten().any(|v|*v==Some(code))
     }
@@ -1683,9 +1684,12 @@ impl VirtualInputDevice {
     }
 
     pub fn release_headset_keys(&mut self) {
-        let keys = std::mem::take(&mut self.headset_keys);
+        let keys: std::collections::HashSet<_> =
+            self.headset_keys.drain().map(|(_, code)| code).collect();
         for code in keys {
-            if !self.keyboard_owned(code) {self.emit(EV_KEY, code, 0);}
+            if !self.keyboard_owned(code) {
+                self.emit(EV_KEY, code, 0);
+            }
         }
         self.sync();
     }
@@ -2100,13 +2104,18 @@ impl VirtualInputDevice {
         }
     }
 
-    fn headset_key(&mut self, code: u16, down: bool) {
-        let before=self.keyboard_owned(code);
-        let repeat=down && self.headset_keys.contains(&code);
-        if down {self.headset_keys.insert(code);} else {self.headset_keys.remove(&code);}
-        let after=self.keyboard_owned(code);
-        if before!=after {self.emit(EV_KEY,code,i32::from(after));}
-        else if repeat {self.emit(EV_KEY,code,2);}
+    fn headset_key(&mut self, source: InputDeviceType, code: u16, down: bool) {
+        let owner = (source, code);
+        if down {
+            let held = self.keyboard_owned(code);
+            if !self.headset_keys.insert(owner) {
+                self.emit(EV_KEY, code, 2);
+            } else if !held {
+                self.emit(EV_KEY, code, 1);
+            }
+        } else if self.headset_keys.remove(&owner) && !self.keyboard_owned(code) {
+            self.emit(EV_KEY, code, 0);
+        }
         self.sync();
     }
 
@@ -2122,12 +2131,8 @@ impl VirtualInputDevice {
             }
             return;
         }
-        debug!(
-            ?dev_type,
-            keycode = ev.keycode,
-            down = ev.down,
-            "Desktop InputDeviceEvent"
-        );
+        // Allow diagnosing delivery without logging what the user typed.
+        debug!(?dev_type, "Desktop InputDeviceEvent");
         match dev_type {
             InputDeviceType::KInputDeviceMouse => {
                 if (ev.keycode == 101 || ev.relative.as_ref().is_some_and(|r| r.z != 0.0))
@@ -2189,16 +2194,16 @@ impl VirtualInputDevice {
                 self.sync();
             }
             InputDeviceType::KInputDeviceKeyboardUInput => {
-                // Direct Linux evdev keycode!
+                // The 10.6.x desktop-surface patch sends Android's Linux scan code.
                 if (1..=248).contains(&ev.keycode) {
-                    self.headset_key(ev.keycode as u16, ev.down);
+                    self.headset_key(dev_type, ev.keycode as u16, ev.down);
                 }
             }
             InputDeviceType::KInputDeviceKeyboardAndroid
             | InputDeviceType::KInputDeviceKeyboardWindows
             | InputDeviceType::KInputDeviceKeyboardApple => {
                 if let Some(code) = map_basic_keycode(dev_type, ev.keycode) {
-                    self.headset_key(code, ev.down);
+                    self.headset_key(dev_type, code, ev.down);
                 }
             }
             _ => {}
@@ -2217,17 +2222,6 @@ impl Drop for VirtualInputDevice {
     }
 }
 
-/// Map the headset virtual keyboard's keycodes to Linux evdev keycodes.
-///
-/// The headset chooses the keyboard flavour from the OS the PC advertised in
-/// `PeerDeviceInfo.device_os_type`: `win32`/`Windows` makes the system IME (`PicoIME`,
-/// `m7/m.java` map `a`) send Windows virtual-key codes with
-/// `kInputDeviceKeyboardWindows`; any other OS makes it send macOS Carbon virtual
-/// keycodes (`PicoIME` map `b`) with `kInputDeviceKeyboardApple`
-/// (`DesktopActivity.isConnectedDeviceWindows()`). Only `kInputDeviceKeyboardUInput`
-/// carries raw Linux evdev codes and is used for the reverse (PC -> headset)
-/// direction. The two tables are the complete key sets of both IME maps, so every
-/// key the on-screen keyboard can send is translated.
 pub(crate) fn is_headset_keyboard(ev: &InputDeviceEvent) -> bool {
     matches!(InputDeviceType::try_from(ev.r#type),
         Ok(InputDeviceType::KInputDeviceKeyboardApple
@@ -2241,6 +2235,8 @@ pub(crate) fn is_input_reset(ev: &InputDeviceEvent) -> bool {
         || (is_headset_keyboard(ev) && ev.keycode == -1 && !ev.down)
 }
 
+/// DesktopActivity selects PicoIME's Windows VK or Apple Carbon table from the
+/// advertised OS. Neither is an Android keycode or a raw UInput scan code.
 fn map_basic_keycode(dev_type: InputDeviceType, kc: i32) -> Option<u16> {
     match dev_type {
         InputDeviceType::KInputDeviceKeyboardAndroid => match kc {
@@ -2797,7 +2793,7 @@ fn input_device_wheel_keycode_101_does_not_click_left_button() {
 
 #[cfg(test)]
 /// Decode raw `input_event` bytes written to a uinput file into `(type, code, value)`.
-fn decode_reports(buf: &[u8]) -> impl Iterator<Item = (u16, u16, i32)> + '_ {
+pub(crate) fn decode_reports(buf: &[u8]) -> impl Iterator<Item = (u16, u16, i32)> + '_ {
     const SZ: usize = std::mem::size_of::<InputEvent>();
     let (chunks, _rest) = buf.as_chunks::<SZ>();
     chunks.iter().map(|c| {
@@ -2807,16 +2803,11 @@ fn decode_reports(buf: &[u8]) -> impl Iterator<Item = (u16, u16, i32)> + '_ {
 }
 
 #[cfg(test)]
-/// Feed events through a `VirtualInputDevice` whose uinput file is one end of a socket
-/// pair, and return the evdev reports it wrote as `(type, code, value)` triples, one
-/// group per `SYN_REPORT`. Nothing reaches a real virtual input device.
-fn emulate_events(events: &[InputDeviceEvent]) -> Vec<Vec<(u16, u16, i32)>> {
-    use std::io::Read;
-    use std::os::fd::FromRawFd;
-
-    let (tx, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
-    let mut dev = VirtualInputDevice {
-        file: Some(unsafe { File::from_raw_fd(std::os::unix::io::IntoRawFd::into_raw_fd(tx)) }),
+/// Substitute a socket for uinput so session tests never type on the real desktop.
+pub(crate) fn emulated_input() -> (VirtualInputDevice, std::os::unix::net::UnixStream) {
+    let (tx, rx) = std::os::unix::net::UnixStream::pair().unwrap();
+    let dev = VirtualInputDevice {
+        file: Some(File::from(std::os::fd::OwnedFd::from(tx))),
         pointer: Box::new(UinputPointer::default()),
         outputs: HashMap::new(),
         rects: HashMap::new(),
@@ -2844,6 +2835,15 @@ fn emulate_events(events: &[InputDeviceEvent]) -> Vec<Vec<(u16, u16, i32)>> {
         stream_x_scales: HashMap::new(),
         pending: Vec::new(),
     };
+    (dev, rx)
+}
+
+#[cfg(test)]
+/// Return the evdev reports as `(type, code, value)` triples, grouped by SYN_REPORT.
+fn emulate_events(events: &[InputDeviceEvent]) -> Vec<Vec<(u16, u16, i32)>> {
+    use std::io::Read;
+
+    let (mut dev, mut rx) = emulated_input();
     for ev in events {
         dev.handle_input_device(ev);
     }
@@ -4197,6 +4197,37 @@ fn android_physical_keyboard_extended_keys() {
 
 #[cfg(test)]
 #[test]
+fn bluetooth_keyboard_and_pico_ime_share_keys_without_phantom_repeats_or_early_ups() {
+    use InputDeviceType::{
+        KInputDeviceKeyboardUInput as Physical, KInputDeviceKeyboardWindows as Ime,
+    };
+    let reports = emulate_events(&[
+        key_event(Physical, 54, true),
+        key_event(Ime, 0xa1, true),
+        key_event(Physical, 54, false),
+        key_event(Physical, 54, false),
+        key_event(Ime, 0xa1, false),
+        key_event(Physical, 30, true),
+        key_event(Physical, 30, true),
+        key_event(Ime, 0x41, true),
+        key_event(Physical, -1, false),
+        key_event(Physical, 0, true),
+        key_event(Physical, 249, true),
+    ]);
+    assert_eq!(
+        reports,
+        vec![
+            vec![(EV_KEY, 54, 1), (EV_SYN, SYN_REPORT, 0)],
+            vec![(EV_KEY, 54, 0), (EV_SYN, SYN_REPORT, 0)],
+            vec![(EV_KEY, 30, 1), (EV_SYN, SYN_REPORT, 0)],
+            vec![(EV_KEY, 30, 2), (EV_SYN, SYN_REPORT, 0)],
+            vec![(EV_KEY, 30, 0), (EV_SYN, SYN_REPORT, 0)],
+        ]
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn headset_keyboard_reset_and_repeat_are_protocol_events() {
     use InputDeviceType as T;
     let reports = emulate_events(&[
@@ -4331,7 +4362,7 @@ fn shared_keyboard_owner_survives_controller_back_and_headset_release() {
     dev.file=Some(unsafe{File::from_raw_fd(tx.into_raw_fd())});
     let mut t=DesktopInputTuning::default();t.left_buttons[0]=1;dev.apply_input_tuning(&t);
     dev.set_back_button_key(Some(1));
-    dev.headset_key(1,true);
+    dev.headset_key(InputDeviceType::KInputDeviceKeyboardUInput, 1, true);
     dev.handle_controller_button(&ControllerButtonEvent{hand_side:SideType::KSideLeft as i32,state:1,active:true,..Default::default()},false);
     dev.handle_xr_shell_input_button(&XrShellInputButtonEvent{timestamp_ms:1,source_type:4,button_id:XR_SHELL_BUTTON_BACK,active:true});
     dev.release_headset_keys();assert!(dev.keyboard_owned(1));

@@ -29,6 +29,37 @@ UpdateStreamingStatisticsEvent is shared across all three samples; individual pe
 
 Real hardware validation remains necessary, including 10.6.7 network framing, compositor OSK behavior, telemetry cadence/units and Motion Tracker event routing.
 
+### Headset Bluetooth keyboards (10.6.x)
+
+For the stock 10.6.6 APK identified above, the desktop has a keyboard **sender**, but no path
+from ordinary physical keyboard events to that sender was found:
+
+- `DesktopActivity.onKeyDown/onKeyUp` consumes a special controller device ID and otherwise
+  calls the superclass. `DesktopGLSurfaceView` requests focus and supplies an input connection;
+  it does not translate Android key events into remote keys.
+- The input connection's `performPrivateCommand` → `dispatchPrivateCommand` accepts
+  `keyCodeCommand` with `keyCode` and `keyEvent` (0 = down). `sendKeyboardEvent` chooses
+  Windows VK (type 3) or Apple Carbon (type 2) based on the advertised peer OS. Other calls
+  reset input (type 0). `PssConnectHandler.sendInputDeviceEvent` submits the JSON to the SDK;
+  `libstreaming_server.so` forwards an existing `InputDeviceEvent` to the peer
+  (`ForwardClientMessageToPeer<InputDeviceEvent>` at `0x441634`), not a raw Android key.
+- On the inspected PICO 4 Ultra, Android identified the Bluetooth keyboard as external and
+  alphabetic, with `DesktopActivity` focused. The Windows-style editor had `inputType=26`
+  and `imeOptions=0`. PicoIME 1.2.0's `onKeyDown` delegates to the framework for these options;
+  its on-screen keyboard issues the private command above. This is code and focus-state
+  evidence, not a packet capture of a confirmed physical keystroke.
+
+The [PICO Store headset listing](https://store-global.picoxr.com/cn/detail/1/7257472870996230207)
+shows 10.6.6; the [PICO 4 / Neo 3 desktop download](https://www.picoxr.com/cn/software/pico-connect)
+shows 10.6.7. The latter's **PC SDK** has an input receiver, not evidence of a 10.6.7 headset sender.
+
+The [optional companion patch](../headset-keyboard/README.md) uses type 4 (Linux evdev scan
+codes), not the later Android type 5 or PCH. The embedded desktop.proto descriptors in the
+10.6.6 headset SDK, headset streaming service and 10.6.7 PC SDK match. Independently encoding
+the patch's JSON with those descriptors gives the same input bytes, e.g. `08 04 10 36 18 01`
+for Right Shift down. The Linux switch-channel test feeds these synthetic frames directly
+to the receiver. This verifies encoding and host handling, not live headset delivery.
+
 ## Performance panel renderer contract
 
 10.6.6 APK libstreaming_server.so: VideoRenderOpenXR::UpdatePerformanceData at 0x4ba54c, count check at 0x4ba59c against 0x17. Exactly 23 items required: first 20 names/values are positional; final 3 values are footer text (TranslateOtherLanguage at 0x57af40). The headset replaces value slot 4 with no-repeat FPS at 0x4ba910. Linux provides its own labels with actual peer data or "--" for unknown/stale metrics; original Windows ordering/labels and 10.6.7 renderer compatibility require real headset testing. No GPU counter or bitrate is fabricated.

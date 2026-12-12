@@ -12,7 +12,8 @@
 | Press and hold still, then release | Right click (default hold time 450 ms) |
 | Controller A / X | Right button (held as long as the button) |
 | Controller thumbstick | Mouse wheel: whole notches, faster the further it is pushed |
-| Headset keyboard | Typed on the PC (full key mapping) |
+| Headset on-screen keyboard | Maps the keys sent by PicoIME to the PC |
+| Bluetooth keyboard paired to the headset | The stock 10.6.6 desktop does not forward ordinary physical keys; see the experimental companion patch below |
 
 Change **Desktop & Input → Controller & mouse → Cursor policy** at any time. The GUI saves the selection
 and applies it immediately, independently of the input tuning override.
@@ -26,6 +27,18 @@ on niri or with KDE touch input, **Always follow** in other mouse modes. This af
 ray, not native touch contacts, relative mouse input or keyboard & mouse sharing (PCH) handovers.
 
 When keyboard & mouse sharing (PCH) ends, any keys or buttons still held on the headset are released.
+
+## Headset Bluetooth keyboard → PC
+
+The stock 10.6.6 desktop examined here turns only PicoIME private commands into keystrokes.
+Enabling PCH or changing the Linux key map cannot supply missing events. The 10.6.7 PC SDK
+does not establish what the headset sends. See the [protocol evidence](PROTOCOL_PROFILES.md#headset-bluetooth-keyboards-106x).
+
+The [experimental patch and manual test](../headset-keyboard/README.md) use a separately signed
+companion, not a replacement system app or IME. Connect with that client, focus the streamed desktop,
+then try `Shift+A` and holding Backspace in an empty editor. The updated host logs
+`HMD InputDeviceEvent: kInputDeviceKeyboardUInput` on the first received key down of that type.
+Check actual typing and key release separately. Input must not continue after leaving the desktop.
 
 ## Touch input (KDE)
 

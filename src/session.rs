@@ -984,6 +984,8 @@ pub struct PeerSession {
     // Do not inject a desktop IME event into an exclusive PCH capture. Replay it only
     // after the capture backend acknowledges that Linux owns keyboard focus again.
     pch_keyboard_pending: Vec<InputDeviceEvent>,
+    /// Report the first packet per keyboard type, never the keys or typed text.
+    keyboard_sources: std::collections::HashSet<InputDeviceType>,
     screen_keyboard: crate::desktop::keyboard::ScreenKeyboard,
     pch_keyboard_releasing: bool,
     /// Timestamp when the current PCH reverse-control handover started (grace period against initial edge hover).
@@ -1121,6 +1123,7 @@ impl PeerSession {
             pch_input_rx: None,
             pch_requested_by_pc: false,
             pch_keyboard_pending: Vec::new(),
+            keyboard_sources: Default::default(),
             screen_keyboard: Default::default(),
             pch_keyboard_releasing: false,
             pch_activated_at: None,
@@ -2078,6 +2081,7 @@ impl PeerSession {
     fn release_pch_on_disconnect(&mut self) {
         self.screen_keyboard.close_owned();
         self.pch_keyboard_pending.clear();
+        self.keyboard_sources.clear();
         self.pch_keyboard_releasing = false;
         self.input.release_buttons();
         self.input.release_headset_keys();
@@ -2185,8 +2189,21 @@ impl PeerSession {
             }
             return;
         }
+        // A switch channel can outlive the desktop. Ignore late keyboard packets,
+        // but always allow the reset above to release any outstanding keys.
+        let keyboard = is_headset_keyboard(&ev);
+        if keyboard {
+            if !self.app_connected || self.active_desktop.is_empty() {
+                return;
+            }
+            if ev.down && self.keyboard_sources.insert(ev.r#type()) {
+                let name = ev.r#type().as_str_name();
+                info!(device_type = name, "received headset keyboard InputDeviceEvent");
+                push_runtime_log(&self.status, format!("HMD InputDeviceEvent: {name}"));
+            }
+        }
         if self.pch_requested_by_pc || self.pch_keyboard_releasing {
-            if !is_headset_keyboard(&ev) {
+            if !keyboard {
                 return;
             }
             if !self.pch_keyboard_releasing {
@@ -6486,6 +6503,9 @@ impl PeerSession {
             }
         }
         if stopped_any && self.active_desktop.is_empty() {
+            self.pch_keyboard_pending.clear();
+            self.keyboard_sources.clear();
+            self.input.release_headset_keys();
             self.record_telemetry(|st| st.desktop_telemetry = None);
         }
         if stopped_any && self.app_connected {
@@ -7011,6 +7031,69 @@ mod refresh_cap_tests {
         });
         session.adapt_vr_bitrate();
         (session, client, rx)
+    }
+
+    #[tokio::test]
+    async fn headset_keyboard_on_v10_switch_is_scoped_to_active_desktops() {
+        use crate::desktop::input::{decode_reports, emulated_input};
+        use std::io::Read;
+
+        // Synthetic switch frames: DesktopKeys JSON encoded using the original 10.6.6
+        // headset and 10.6.7 PC descriptors, not a round trip through our own schema.
+        const SHIFT: &[u8] = b"\x12\x10InputDeviceEvent\x1a\x06\x08\x04\x10\x36\x18\x01";
+        const A_DOWN: &[u8] = b"\x12\x10InputDeviceEvent\x1a\x06\x08\x04\x10\x1e\x18\x01";
+        const A_UP: &[u8] = b"\x12\x10InputDeviceEvent\x1a\x04\x08\x04\x10\x1e";
+
+        for version in ["10.6.6", "10.6.7"] {
+            let (mut session, _client, _rx) = loopback_stereo().await;
+            let (input, mut capture) = emulated_input();
+            session.input = input;
+            let status = Arc::new(RwLock::new(RuntimeState::default()));
+            session.status = Some(status.clone());
+            session.cfg.app_version_name = Some(version.into());
+            session.cfg.pch_enabled = true;
+            session.cfg.restrict_protocol_features(None);
+            assert!(!session.cfg.pch_enabled);
+            session.app_connected = true;
+            session.handle_switch_channel(1, A_DOWN.into()).await.unwrap();
+            assert!(session.keyboard_sources.is_empty());
+            for id in ["1", "2"] {
+                session.active_desktop.insert(
+                    id.into(),
+                    ActiveStreamGroup {
+                        stop_tx: watch::channel(false).0,
+                        channels: vec![],
+                    },
+                );
+            }
+            session.handle_switch_channel(1, SHIFT.into()).await.unwrap();
+            session.stop_desktop_video_only(Some(&["1".into()]));
+            session.handle_switch_channel(1, A_DOWN.into()).await.unwrap();
+            session.handle_switch_channel(1, A_UP.into()).await.unwrap();
+            session.stop_desktop_video_only(None);
+            session.handle_switch_channel(1, SHIFT.into()).await.unwrap();
+            assert!(session.keyboard_sources.is_empty());
+            drop(session);
+
+            let state = status.read().unwrap();
+            let mut messages = state
+                .logs
+                .iter()
+                .filter(|s| s.contains("HMD InputDeviceEvent:"));
+            assert!(messages
+                .next()
+                .unwrap()
+                .ends_with("HMD InputDeviceEvent: kInputDeviceKeyboardUInput"));
+            assert!(messages.next().is_none());
+            let mut buf = Vec::new();
+            capture.read_to_end(&mut buf).unwrap();
+            let keys: Vec<_> = decode_reports(&buf).filter(|e| e.0 == 1).collect();
+            assert_eq!(
+                keys,
+                [(1, 54, 1), (1, 30, 1), (1, 30, 0), (1, 54, 0)],
+                "{version}"
+            );
+        }
     }
 
     #[tokio::test]
