@@ -26,6 +26,6 @@ pub fn selector(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     };
     col().w_full().gap(4.0)
         .child(text(s.t("协议版本", "Protocol version")).font(k.ty.small).color(k.c.text_muted))
-        .child(select_owned_width(s, k, layer, "global-protocol-version", options, current, 204.0, |s, id| s.select_protocol_version(id)))
+        .child(select_owned_width(s, k, layer, "global-protocol-version", options, current, 204.0, |s, id| s.select_protocol_version(id)).label(s.t("协议版本", "Protocol version")))
         .child(text(detail).font(k.ty.small).color(k.c.text_muted))
 }

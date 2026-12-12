@@ -27,7 +27,7 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
         let head = col()
             .gap(8.0)
             .child(pill(k, &status, tone))
-            .child(text(hero_title(s)).font(DISPLAY).color(k.c.text_strong));
+            .child(text(hero_title(s)).font(DISPLAY).color(k.c.text_strong).w_full().wrap());
         card = card.child(head);
         if let Some(peer) = &st.connected_peer {
             let mode = match (peer.desktop_streaming, peer.vr_streaming) {
@@ -40,6 +40,7 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
             card = card.child(
                 row()
                     .w_full()
+                    .flex_wrap()
                     .gap(40.0)
                     .child(metric(
                         k,
@@ -54,7 +55,7 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
                         s.t("时钟偏移", "Clock offset"),
                     )),
             );
-            card = card.child(muted(k, format!("{} · {}", peer.hmd_name, peer.peer_addr)));
+            card = card.child(muted(k, format!("{} · {}", peer.hmd_name, peer.peer_addr)).w_full().wrap());
         } else if s.running() {
             card = card.child(muted(
                 k,
@@ -103,7 +104,7 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
                     .font(k.ty.mono)
                     .color(k.c.text_base),
             )
-            .child(muted(k, peer.service_id.clone()))
+            .child(muted(k, peer.service_id.clone()).shrink().min_w(0.0).wrap())
             .child(spacer());
         if here {
             r = r.child(pill(k, s.t("已连接", "Connected"), Tone::Good));

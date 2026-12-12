@@ -308,15 +308,12 @@ impl Settings {
         }
     }
 
-    pub fn save(&self) {
-        let Some(p) = path() else { return };
-        let res = p
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|_| std::fs::write(&p, serde_json::to_vec_pretty(self).unwrap_or_default()));
-        if let Err(e) = res {
-            tracing::warn!(path = %p.display(), err = %e, "{}", pico_connect_linux::i18n::tr("failed to save GUI settings", "保存 GUI 设置失败"));
+    pub fn save(&self) -> std::io::Result<()> {
+        let p = path().ok_or_else(|| std::io::Error::other("No XDG_CONFIG_HOME or HOME"))?;
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
         }
+        std::fs::write(p, serde_json::to_vec_pretty(self)?)
     }
 }
 

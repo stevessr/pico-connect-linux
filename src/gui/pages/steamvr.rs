@@ -118,7 +118,7 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
         .unwrap_or_else(||s.t("进程内日志 / 尚无日志文件","In-process log / no log file yet").to_owned());
     let lines=col().w_full().gap(3.0).padding(8.0).children(
         source.into_iter().flat_map(|l|l.lines.iter()).enumerate().map(|(i,l)|
-            text(l.clone()).font(k.ty.mono).color(k.c.text_base).selectable(true).key(format!("vr-log-{i}"))));
+            text(l.clone()).w_full().wrap().font(k.ty.mono).color(k.c.text_base).selectable(true).key(format!("vr-log-{i}"))));
     let body=if source.is_none_or(|l|l.lines.is_empty()){
         col().w_full().h(300.0).center().child(text(s.t("暂无该来源的日志","No logs from this source yet")).color(k.c.text_faint))
     }else{
@@ -130,7 +130,7 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
             .child(text(s.t("SteamVR 日志","SteamVR logs")).font(k.ty.body_medium).color(k.c.text_strong))
             .child(Button::new(s.t("刷新","Refresh")).variant(ButtonVariant::Outline).on_press(|s:&mut Gui|s.poll_steamvr()).build(k)))
         .child(tabs)
-        .child(text(detail).font(k.ty.ui).color(k.c.text_muted).selectable(true))
+        .child(text(detail).w_full().wrap().font(k.ty.ui).color(k.c.text_muted).selectable(true))
         .child(col().w_full().border(1.0,k.c.border_weak).radius(8.0).clip_rounded(8.0).child(body))
         .child(text(s.t("每 2 秒刷新 · 每个来源保留最近 160 行 · 可选中文字复制","Refreshes every 2 seconds · latest 160 lines per source · select text to copy")).font(k.ty.ui).color(k.c.text_muted));
     page(k, "SteamVR", None, vec![

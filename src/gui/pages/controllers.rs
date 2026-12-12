@@ -129,7 +129,7 @@ fn stick_offset(c: &ControllerSnapshot) -> (f32, f32) {
     (x * travel, -y * travel)
 }
 
-fn illustration(s: &Gui, k: &Kit, hand: Hand) -> El {
+fn illustration(s: &Gui, k: &Kit, hand: Hand, title: &str, labels: [&str; 7]) -> El {
     let left = hand == Hand::Left;
     let x = |v| hand.x(v);
     let on = |slot| hand.pressed(s, slot);
@@ -184,7 +184,8 @@ fn illustration(s: &Gui, k: &Kit, hand: Hand) -> El {
                     "right-stick-dot"
                 }),
         );
-    el().size(SIZE, 232.0)
+    let mut diagram = el()
+        .size(SIZE, 232.0)
         .child(layer(&SHELL, Color::WHITE))
         .child(layer(&TRIGGER, if on(3) { active } else { side_key }))
         .child(layer(&GRIP, if on(4) { active } else { side_key }))
@@ -216,7 +217,44 @@ fn illustration(s: &Gui, k: &Kit, hand: Hand) -> El {
         .child(caption(111.0, 94.0, 48.0, s.t("扳机", "Trigger"), on(3)))
         .child(caption(234.0, 57.0, 28.0, s.t("抓握", "Grip"), on(4)))
         .child(caption(58.0, 213.0, 80.0, s.t("正面", "Front"), false))
-        .child(caption(190.0, 213.0, 80.0, s.t("侧面", "Side"), false))
+        .child(caption(190.0, 213.0, 80.0, s.t("侧面", "Side"), false));
+
+    // Hit targets stay fixed while the live stick moves. They are shortcuts
+    // to the dropdowns, never synthetic button events.
+    let hits = [
+        (58.0, 63.0, 20.0, 20.0),
+        (74.0, 48.5, 20.0, 20.0),
+        (47.0, 34.0, 24.0, 24.0),
+        (145.0, 58.0, 30.0, 44.0),
+        (202.0, 91.0, 30.0, 24.0),
+        (33.0, 62.0, 18.0, 18.0),
+        (24.0, 44.0, 18.0, 18.0),
+    ];
+    for (slot, (cx, cy, w, h)) in hits.into_iter().enumerate() {
+        if !left && slot == 6 {
+            continue;
+        } // Capture belongs to the headset.
+        let id = IDS[hand as usize][slot];
+        let label = format!(
+            "{} · {title} · {}",
+            s.t("更改映射", "Edit binding"),
+            labels[slot]
+        );
+        diagram = diagram.child(
+            el().absolute(x(cx) - w / 2.0, cy - h / 2.0)
+                .size(w, h)
+                .radius(w / 2.0)
+                .hover_fill(active.alpha(0.25))
+                .label(label.clone())
+                .help(label)
+                .key(format!("hit-{id}"))
+                .on_press_tx(move |s: &mut Gui, tx| {
+                    s.open = Some(id);
+                    tx.scroll_key_to(format!("{id}-trigger"), 210.0);
+                }),
+        );
+    }
+    diagram
 }
 
 // Resolve evdev key names once per view, not once for every dropdown.
@@ -299,6 +337,19 @@ pub(super) fn rows(s: &Gui, k: &Kit, layer: &mut Vec<El>, tuning: &DesktopInputT
         } else {
             s.t("右手柄", "Right controller")
         };
+        let labels = [
+            if left { "X" } else { "A" },
+            if left { "Y" } else { "B" },
+            s.t("摇杆按压", "Stick click"),
+            s.t("扳机键", "Trigger"),
+            s.t("抓握键", "Grip"),
+            "Home",
+            if left {
+                s.t("菜单键", "Menu")
+            } else {
+                s.t("截屏 / 录屏", "Capture")
+            },
+        ];
         let mut body = col()
             .grow(1.0)
             .w(0.0)
@@ -330,24 +381,11 @@ pub(super) fn rows(s: &Gui, k: &Kit, layer: &mut Vec<El>, tuning: &DesktopInputT
                 row()
                     .w_full()
                     .justify_center()
-                    .child(illustration(s, k, hand)),
+                    .child(illustration(s, k, hand, title, labels)),
             )
             .child(el().w_full().h(8.0))
             .child(el().w_full().h(1.0).fill(k.c.border_base))
             .child(el().w_full().h(5.0));
-        let labels = [
-            if left { "X" } else { "A" },
-            if left { "Y" } else { "B" },
-            s.t("摇杆按压", "Stick click"),
-            s.t("扳机键", "Trigger"),
-            s.t("抓握键", "Grip"),
-            "Home",
-            if left {
-                s.t("菜单键", "Menu")
-            } else {
-                s.t("截屏 / 录屏", "Capture")
-            },
-        ];
         for slot in [3usize, 4, 2, 1, 0, 5, 6] {
             let capture = !left && slot == 6;
             let pressed = !capture && hand.pressed(s, slot);
@@ -404,7 +442,19 @@ pub(super) fn rows(s: &Gui, k: &Kit, layer: &mut Vec<El>, tuning: &DesktopInputT
         "Pressed buttons are highlighted. The headset may not forward the Capture key as a Menu event. Only forwarded events can be mapped.",
     );
     vec![
-        row_pad(pair),
+        row_pad(
+            col()
+                .w_full()
+                .gap(10.0)
+                .child(muted(
+                    k,
+                    s.t(
+                        "点击图中的按键可直接修改映射。",
+                        "Click a button in the diagram to edit its binding.",
+                    ),
+                ))
+                .child(pair),
+        ),
         item(k, &label, binding(Hand::Right, 6).label(event)),
         row_pad(muted(k, note).w_full().wrap()),
     ]

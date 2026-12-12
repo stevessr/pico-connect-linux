@@ -111,6 +111,13 @@ launches SteamVR, because a driver from another build drops every tracking packe
 frozen first frame. Restart SteamVR when the log says so. Set `PICO_NO_DRIVER_AUTO_UPDATE=1` to keep the installed
 driver.
 
+### Using the control panel
+
+- Press **Ctrl+K** to search across pages in English or Chinese. Use **↑ / ↓** to select, **Enter** to jump, and **Esc** to close. **Ctrl+1** through **Ctrl+7** switch pages in sidebar order.
+- Under **Desktop & Input → Controller & mouse**, click a button in the diagram to edit its binding. Cursor policy changes take effect immediately; bindings require a service restart.
+- The number on **Apply** counts groups awaiting a restart. Click it to review the changes, or restore a setting's original value to remove the change. Stopping or restarting with a headset connected requires confirmation.
+- On **Logs**, press **Ctrl+F** to filter. **Pause** freezes the view without stopping collection. **Copy results** copies only the matching lines.
+
 ### Wi-Fi streaming bitrate
 
 - **SteamVR:** *Adaptive Wi-Fi VR bitrate* defaults to on for new settings. If previously disabled, turn it on

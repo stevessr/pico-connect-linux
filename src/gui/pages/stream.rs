@@ -9,7 +9,7 @@ use pico_connect_linux::vr::session::VrFrameSource;
 
 use crate::actions::VrChange;
 use crate::state::Gui;
-use crate::ui::{group, item, item_block, muted, page, row_pad, seg, select, select_owned, slider, switch, tag};
+use crate::ui::{group, item, item_block, muted, page, row_pad, seg, select, select_owned, slider, slider_item, switch, tag};
 
 /// Per-eye render presets: (preset id, name, width, height).
 pub const VR_PRESETS: [(&str, &str, u32, u32); 10] = [
@@ -32,6 +32,11 @@ const COLOR_MODES: [(&str, &str, &str); 4] = [
     ("bright", "明亮", "Bright"),
     ("natural", "自然", "Natural"),
 ];
+
+pub fn show_wifi_cap(s: &Gui) -> bool {
+    !s.modern_protocol() || s.cfg.uses_fixed_aadt(s.peer_name())
+        || (s.cfg.app_version_name.is_none() && s.peer_name().is_none())
+}
 
 pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
     let c = &s.cfg;
@@ -167,6 +172,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
             .center_y()
             .child(
                 NumberField::new(&s.vr_w_field)
+                    .label(s.t("单眼宽度", "Per-eye width"))
                     .on_edit(|s: &mut Gui| &mut s.vr_w_field)
                     .integer()
                     .range(320.0..=8192.0)
@@ -185,6 +191,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
             .child(text("×").color(k.c.text_faint))
             .child(
                 NumberField::new(&s.vr_h_field)
+                    .label(s.t("单眼高度", "Per-eye height"))
                     .on_edit(|s: &mut Gui| &mut s.vr_h_field)
                     .integer()
                     .range(320.0..=8192.0)
@@ -224,6 +231,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
         .items_start()
         .child(slider(
             k,
+            s.t("双眼总码率上限", "Total stereo bitrate limit"),
             "vr-bitrate",
             mbps as f32,
             20.0..=max_mbps as f32,
@@ -244,17 +252,17 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
         VrFrameSource::TestScene,
     ];
     let mut vr_rows = vec![
-        item(k, s.t("无线 VR 初始总码率上限", "Wi-Fi VR initial total bitrate limit"),
-            slider(k, "p4u-wifi-cap", (c.p4u_tcp_max_bitrate_kbps / 1000) as f32, 20.0..=1200.0, 5.0,
+        slider_item(k, s.t("无线 VR 初始总码率上限", "Wi-Fi VR initial total bitrate limit"),
+            "p4u-wifi-cap", (c.p4u_tcp_max_bitrate_kbps / 1000) as f32, 20.0..=1200.0, 5.0,
                 format!("{} Mbps", c.p4u_tcp_max_bitrate_kbps / 1000),
-                |s, v, _| s.cfg.p4u_tcp_max_bitrate_kbps = v as u32 * 1000)),
+                |s, v, _| s.cfg.p4u_tcp_max_bitrate_kbps = v as u32 * 1000),
         row_pad(muted(k, s.t("推荐从 120 Mbps 起步；1200 Mbps 为实验性上限，实际吞吐受 Wi-Fi 与编码器限制。USB 不使用此上限。", "Start at 120 Mbps; 1200 Mbps is experimental and actual throughput depends on Wi-Fi and the encoder. USB is not capped by this setting."))),
     ];
-    if modern && !c.uses_fixed_aadt(s.peer_name()) && (c.app_version_name.is_some() || s.peer_name().is_some()) { vr_rows.clear(); }
+    if !show_wifi_cap(s) { vr_rows.clear(); }
     let vr = group(
         k,
         "VR",
-        Some(restart.clone()),
+        Some(tag(k, s.t("码率和画面来源需重启服务", "Restart for bitrate and frame source"))),
         { let mut rows = vec![
             item_block(k, s.t("单眼分辨率", "Per-eye resolution"), None, presets),
             item(
@@ -359,18 +367,15 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
                     s.cfg.auto_headset_refresh = !s.cfg.auto_headset_refresh
                 }),
             ),
-            item(
+            slider_item(
                 k,
                 s.t("码率", "Bitrate"),
-                slider(
-                    k,
-                    "desk-br",
-                    (c.desktop_bitrate_kbps / 1000) as f32,
-                    5.0..=100.0,
-                    1.0,
-                    format!("{} Mbps", c.desktop_bitrate_kbps / 1000),
-                    |s, v, _| s.cfg.desktop_bitrate_kbps = v as u32 * 1000,
-                ),
+                "desk-br",
+                (c.desktop_bitrate_kbps / 1000) as f32,
+                5.0..=100.0,
+                1.0,
+                format!("{} Mbps", c.desktop_bitrate_kbps / 1000),
+                |s, v, _| s.cfg.desktop_bitrate_kbps = v as u32 * 1000,
             ),
         ],
     );
@@ -424,7 +429,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
                         h.set_live_config(&s.cfg);
                     }
                 }),
-            ),
+            ).key("adaptive-bitrate"),
             row_pad(muted(k, s.t(
                 "拥塞时自动降码率，双眼传输稳定后逐步升至总码率上限。关闭后固定在起始码率。USB 和 DP-VR 不受影响。",
                 "Back off on congestion, then increase toward the stereo limit while both eyes stream smoothly. Off fixes the starting rate. Does not affect USB or DP-VR.",
@@ -442,59 +447,50 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
                 }),
             ),
             item(k, s.t("头显性能面板状态", "Headset overlay status"), muted(k, match s.st.peer_performance_panel { Some(true) => s.t("头显报告已打开", "Peer reports open"), Some(false) => s.t("头显报告已关闭", "Peer reports closed"), None => s.t("尚无头显状态回传", "Awaiting peer state") })),
-            item(
+            slider_item(
                 k,
                 s.t("VR 锐化", "VR sharpening"),
-                slider(
-                    k,
-                    "sharpen",
-                    c.sharpen_rate as f32,
-                    0.0..=100.0,
-                    1.0,
-                    format!("{}%", c.sharpen_rate),
-                    |s, v, done| {
-                        s.cfg.sharpen_rate = v as u32;
-                        if done {
-                            s.push_config();
-                        }
-                    },
-                ),
+                "sharpen",
+                c.sharpen_rate as f32,
+                0.0..=100.0,
+                1.0,
+                format!("{}%", c.sharpen_rate),
+                |s, v, done| {
+                    s.cfg.sharpen_rate = v as u32;
+                    if done {
+                        s.push_config();
+                    }
+                },
             ),
-            item(
+            slider_item(
                 k,
                 s.t("桌面锐化", "Desktop sharpening"),
-                slider(
-                    k,
-                    "dsharpen",
-                    c.desktop_sharpen_rate as f32,
-                    0.0..=100.0,
-                    1.0,
-                    format!("{}%", c.desktop_sharpen_rate),
-                    |s, v, done| {
-                        s.cfg.desktop_sharpen_rate = v as u32;
-                        if done {
-                            s.push_config();
-                        }
-                    },
-                ),
+                "dsharpen",
+                c.desktop_sharpen_rate as f32,
+                0.0..=100.0,
+                1.0,
+                format!("{}%", c.desktop_sharpen_rate),
+                |s, v, done| {
+                    s.cfg.desktop_sharpen_rate = v as u32;
+                    if done {
+                        s.push_config();
+                    }
+                },
             ),
-            item(
+            slider_item(
                 k,
                 "Gamma",
-                slider(
-                    k,
-                    "gamma",
-                    c.gamma,
-                    0.5..=1.5,
-                    0.05,
-                    format!("{:.2}", c.gamma),
-                    |s, v, done| {
-                        s.cfg.gamma = (v * 20.0).round() / 20.0;
-                        if done {
-                            s.push_config();
-                        }
-                    },
-                ),
+                "gamma",
+                c.gamma,
+                0.5..=1.5,
+                0.05,
+                format!("{:.2}", c.gamma),
+                |s, v, done| {
+                    s.cfg.gamma = (v * 20.0).round() / 20.0;
+                    if done {
+                        s.push_config();
+                    }
+                },
             ),
             item(
                 k,
@@ -534,7 +530,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
                     s.push_audio_routing();
                 }),
             ),
-            item(
+            crate::ui::item_row(
                 k,
                 s.t(
                     "头显音频设备（断开后保留）",
@@ -559,6 +555,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
                 k,
                 s.t("主机名称", "Host name"),
                 TextInput::new(&s.host_name)
+                    .label(s.t("主机名称", "Host name"))
                     .on_edit(|s: &mut Gui| &mut s.host_name)
                     .on_change(|s: &mut Gui, _| s.cfg.device_name = s.host_name.text.clone())
                     .width(Some(250.0))
@@ -579,6 +576,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
                 k,
                 s.t("TCP 端口", "TCP port"),
                 NumberField::new(&s.port_field)
+                    .label(s.t("TCP 端口", "TCP port"))
                     .on_edit(|s: &mut Gui| &mut s.port_field)
                     .integer()
                     .range(0.0..=65535.0)
@@ -634,18 +632,15 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
 
     let actions = row()
         .gap(10.0)
-        .child(Button::new(s.t("载入 P4U 推荐配置", "Load P4U baseline")).variant(ButtonVariant::Outline).on_press(apply_profile).build(k))
-        .child(
-            Button::new(s.t("应用并重启服务", "Apply and restart"))
-                .variant(ButtonVariant::Submit)
-                .on_press(|s: &mut Gui| s.restart_service())
-                .build(k),
-        )
+        .child(Button::new(s.t("载入 P4U 推荐配置", "Load P4U baseline"))
+            .variant(ButtonVariant::Outline)
+            .on_press(|s: &mut Gui| s.request(crate::feedback::Action::Baseline))
+            .build(k).key("load-profile"))
         .child(
             Button::new(s.t("同步画质到头显", "Send picture settings"))
                 .variant(ButtonVariant::Outline)
                 .on_press(|s: &mut Gui| s.push_config_with_toast())
-                .build(k),
+                .build(k).key("push-picture"),
         );
 
     page(
@@ -663,7 +658,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
     )
 }
 
-fn apply_profile(s: &mut Gui) {
+pub(crate) fn apply_profile(s: &mut Gui) {
     // Keep the user-selected protocol version; loading a tuning preset is independent.
     s.cfg.codec = VideoCodecType::KH265;
     s.cfg.bit_depth_10 = false;

@@ -101,6 +101,10 @@ pub struct Gui {
     pub page: Page,
     /// Disambiguates short sections that all clamp to the end of a page.
     pub last_jump: Option<&'static str>,
+    pub finder: crate::search::Finder,
+    pub logs: crate::pages::logs::LogView,
+    pub confirm: Option<crate::feedback::Action>,
+    pub service_settings: Option<crate::settings::Settings>,
     /// Key of the open dropdown, if any.
     pub open: Option<&'static str>,
     pub now: f64,
@@ -172,6 +176,10 @@ impl Gui {
             lang: Lang::detect(),
             page: Page::Overview,
             last_jump: None,
+            finder: Default::default(),
+            logs: Default::default(),
+            confirm: None,
+            service_settings: None,
             open: None,
             now: 0.0,
             toast: None,

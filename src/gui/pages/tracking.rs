@@ -123,7 +123,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
                 },
             ),
         ));
-        rows.push(item(
+        rows.push(crate::ui::item_row(
             k,
             s.t("头显体感校准", "Body tracker calibration"),
             Button::new(s.t("启动头显校准", "Launch calib app"))
@@ -290,6 +290,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
                     .center_y()
                     .child(
                         TextInput::new(&s.osc_target)
+                            .label(s.t("OSC 目标地址", "OSC target address"))
                             .on_edit(|s: &mut Gui| &mut s.osc_target)
                             .on_submit(|s: &mut Gui, _| s.apply_osc())
                             .width(Some(180.0))
@@ -303,7 +304,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
                             .build(k),
                     ),
             ),
-            item(
+            crate::ui::item_row(
                 k,
                 s.t(
                     "重新查找 VRChat 并同步模型参数",

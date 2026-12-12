@@ -191,6 +191,12 @@ pub fn panel(k: &Kit) -> El {
 
 /// One setting: label on the left, control on the right.
 pub fn item(k: &Kit, label: &str, control: El) -> El {
+    item_row(k, label, control.label(label))
+}
+
+/// An action already has a name such as “Remove”. Keep that verb rather
+/// than replacing it with the setting's name in the accessibility tree.
+pub fn item_row(k: &Kit, label: &str, control: El) -> El {
     row()
         .w_full()
         .min_h(48.0)
@@ -202,7 +208,9 @@ pub fn item(k: &Kit, label: &str, control: El) -> El {
             text(label.to_owned())
                 .font(k.ty.ui)
                 .color(k.c.text_base)
-                .grow(1.0),
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
         )
         .child(control)
 }
@@ -232,7 +240,7 @@ pub fn row_pad(content: El) -> El {
         .py(12.0)
         .gap(10.0)
         .center_y()
-        .child(content)
+        .child(content.shrink().min_w(0.0).wrap())
 }
 
 pub fn dot(c: Color, size: f32) -> El {
@@ -339,8 +347,22 @@ pub fn seg<S: AsRef<str>>(
         .build(k)
 }
 
+pub fn slider_item(
+    k: &Kit,
+    label: &str,
+    key: &'static str,
+    value: f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+    shown: String,
+    f: impl Fn(&mut Gui, f32, bool) + 'static,
+) -> El {
+    item(k, label, slider(k, label, key, value, range, step, shown, f))
+}
+
 pub fn slider(
     k: &Kit,
+    label: &str,
     key: &'static str,
     value: f32,
     range: std::ops::RangeInclusive<f32>,
@@ -349,6 +371,7 @@ pub fn slider(
     f: impl Fn(&mut Gui, f32, bool) + 'static,
 ) -> El {
     Slider::new(key, value)
+        .label(label)
         .range(range)
         .step(step)
         .hide_label()

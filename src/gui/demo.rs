@@ -18,6 +18,7 @@ fn p4u(s: &mut Gui) {
     s.vr.eye.active = false;
     s.vr.face.active = false;
     s.cfg.desktop_input_tuning = Some(Default::default());
+    s.service_settings = Some(crate::settings::Settings::capture(s));
 }
 
 pub const SCENES: &[Scene] = &[
@@ -29,6 +30,7 @@ pub const SCENES: &[Scene] = &[
     ("stopped", |s| {
         s.st.connected_peer = None;
         s.st.running = false;
+        s.service_settings = None;
         s.page = Page::Overview;
     }),
     ("stream", |s| s.page = Page::Stream),
@@ -144,4 +146,5 @@ pub fn fill(s: &mut Gui) {
     s.sync_vr_fields();
     let (d, r) = (s.st.displays.clone(), s.st.displays_revision);
     s.set_displays(d, r);
+    s.service_settings = Some(crate::settings::Settings::capture(s));
 }

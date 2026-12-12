@@ -2,7 +2,9 @@
 
 mod actions;
 mod demo;
+mod feedback;
 mod pages;
+mod search;
 mod settings;
 mod state;
 mod ui;
@@ -10,12 +12,11 @@ mod ui;
 use std::time::Duration;
 
 use rune::{AppSpec, Cx, El, KeyEvent, ScrollSpec, Tx, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Kit, SegmentedControl};
+use rune_kit::{Kit, SegmentedControl};
 
 use state::{Gui, Lang, Page};
 use ui::{
-    I_DESKTOP, I_DP, I_FACE, I_LOGS, I_MARK, I_OVERVIEW, I_POWER, I_STREAM, I_VR, dot, icon_el,
-    tone_color,
+    I_DESKTOP, I_DP, I_FACE, I_LOGS, I_MARK, I_OVERVIEW, I_STREAM, I_VR, dot, icon_el, tone_color,
 };
 
 fn page_icon(p: Page) -> &'static rune::Icon {
@@ -31,7 +32,7 @@ fn page_icon(p: Page) -> &'static rune::Icon {
 }
 
 // Keep all seven links on the longest pages visible at the minimum window size.
-const COMPACT_HEIGHT: f32 = 730.0;
+const COMPACT_HEIGHT: f32 = 750.0;
 const SECTION_INSET: f32 = 16.0;
 // The scroll spring approaches its target over several frames.
 const SCROLL_TOLERANCE: f32 = 4.0;
@@ -103,6 +104,8 @@ fn section_index(s: &Gui, k: &Kit, cx: &Cx<Gui>, sections: &[(&'static str, &'st
                     s.last_jump = Some(key);
                     tx.scroll_to(&viewport, 0.0, y);
                 })
+                .focusable(true)
+                .press_on_return()
                 .label(label)
                 .key(format!("jump-{key}"));
             if active {
@@ -150,7 +153,9 @@ fn sidebar(
 ) -> El {
     let compact = cx.window_size().1 < COMPACT_HEIGHT;
     let (status, tone) = pages::overview::status_line(s);
-    let brand = row()
+    let short = cx.window_size().1 < 650.0;
+    let mut brand = row()
+        .w_full()
         .gap(10.0)
         .center_y()
         .px(6.0)
@@ -182,6 +187,12 @@ fn sidebar(
                 ),
         );
 
+    let search = if short {
+        brand = brand.child(spacer()).child(search::button(s, k, true));
+        rune::el().h(2.0)
+    } else {
+        search::button(s, k, false)
+    };
     let nav = rune::col()
         .w_full()
         .gap(if compact { 1.0 } else { 2.0 })
@@ -211,14 +222,9 @@ fn sidebar(
                         .font(if sel { k.ty.ui_medium } else { k.ty.ui })
                         .color(ink),
                 )
-                .on_press_tx(move |s: &mut Gui, tx| {
-                    if s.page == p {
-                        tx.scroll_to(format!("page-{p:?}"), 0.0, 0.0);
-                    }
-                    s.page = p;
-                    s.last_jump = None;
-                    s.open = None;
-                })
+                .on_press_tx(move |s: &mut Gui, tx| navigate(s, p, tx))
+                .focusable(true)
+                .press_on_return()
                 .label(p.label(s.lang))
                 .key(format!("nav-{p:?}"));
             if sel {
@@ -228,28 +234,7 @@ fn sidebar(
             }
         }));
 
-    let running = s.running();
-    let service = Button::new(if running {
-        s.t("停止服务", "Stop service")
-    } else {
-        s.t("启动服务", "Start service")
-    })
-    .variant(if running {
-        ButtonVariant::Outline
-    } else {
-        ButtonVariant::Submit
-    })
-    .icon(&I_POWER)
-    .on_press(|s: &mut Gui| {
-        if s.running() {
-            s.stop_service()
-        } else {
-            s.start_service()
-        }
-    })
-    .build(k)
-    .w_full()
-    .key("service");
+    let service = feedback::service_buttons(s, k);
     let lang = SegmentedControl::new(
         &["中文", "English"],
         Some(if s.lang == Lang::Zh { 0 } else { 1 }),
@@ -269,7 +254,7 @@ fn sidebar(
         .pb(14.0)
         .gap(6.0)
         .child(brand)
-        .child(rune::el().h(if compact { 2.0 } else { 18.0 }))
+        .child(search)
         .child(nav)
         .child(section_index(s, k, cx, sections))
         .child(
@@ -301,26 +286,57 @@ fn toast(s: &Gui, k: &Kit) -> Option<El> {
             .fill(k.c.bg_inverse)
             .shadow(8.0, 24.0, rune::Color::BLACK.alpha(0.25))
             .child(dot(c, 8.0))
-            .child(text(t.msg.clone()).font(k.ty.ui).color(k.c.text_inverse))
+            .child(
+                text(t.msg.clone())
+                    .font(k.ty.ui)
+                    .color(k.c.text_inverse)
+                    .max_w(380.0)
+                    .wrap()
+                    .role(if t.ok { "status" } else { "alert" }),
+            )
+            .child(
+                row()
+                    .size(20.0, 20.0)
+                    .center()
+                    .radius(5.0)
+                    .hover_fill(k.c.text_inverse.alpha(0.12))
+                    .child(text("×").font(k.ty.body_medium).color(k.c.text_inverse))
+                    .label(s.t("关闭提示", "Dismiss message"))
+                    .on_press(|s: &mut Gui| s.toast = None)
+                    .key("dismiss-toast"),
+            )
             .key("toast"),
     )
 }
 
-fn view(s: &Gui, cx: &mut Cx<Gui>) -> El {
-    let k = ui::kit(cx.system_dark());
-    let mut layer = Vec::new();
-    let ui::PageContent { body, sections } = match s.page {
+fn navigate(s: &mut Gui, page: Page, tx: &mut Tx) {
+    if s.page == page && page != Page::Logs {
+        tx.scroll_to(format!("page-{page:?}"), 0.0, 0.0);
+    }
+    s.page = page;
+    s.last_jump = None;
+    s.open = None;
+}
+
+fn page_content(s: &Gui, k: &Kit, page: Page, layer: &mut Vec<El>) -> ui::PageContent {
+    match page {
         Page::Overview => pages::overview::view(s, k),
-        Page::Stream => pages::stream::view(s, k, &mut layer),
+        Page::Stream => pages::stream::view(s, k, layer),
         Page::DpVr => pages::dpvr::view(s, k),
-        Page::Desktop => pages::desktop::view(s, k, &mut layer),
-        Page::Tracking => pages::tracking::view(s, k, &mut layer),
+        Page::Desktop => pages::desktop::view(s, k, layer),
+        Page::Tracking => pages::tracking::view(s, k, layer),
         Page::SteamVr => pages::steamvr::view(s, k),
         Page::Logs => ui::PageContent {
             body: pages::logs::view(s, k),
             sections: vec![],
         },
-    };
+    }
+}
+
+fn view(s: &Gui, cx: &mut Cx<Gui>) -> El {
+    let k = ui::kit(cx.system_dark());
+    let mut layer = Vec::new();
+    let ui::PageContent { body, sections } = page_content(s, k, s.page, &mut layer);
     let main = if s.page == Page::Logs {
         col().grow(1.0).h_full().min_w(0.0).child(body)
     } else {
@@ -338,7 +354,11 @@ fn view(s: &Gui, cx: &mut Cx<Gui>) -> El {
         .fill(k.c.bg_base)
         .child(sidebar(s, k, &mut layer, cx, &sections))
         .child(main);
-    layer.extend(toast(s, k));
+    if !s.finder.open && s.confirm.is_none() {
+        layer.extend(toast(s, k));
+    }
+    search::dialog(s, k, &mut layer);
+    feedback::dialog(s, k, &mut layer);
     rune_kit::root(shell, layer)
 }
 
@@ -348,8 +368,34 @@ fn poll(s: &mut Gui, t: f64, tx: &mut Tx) -> bool {
     true
 }
 
-fn on_key(s: &mut Gui, ev: &KeyEvent, _: &mut Tx) -> bool {
-    pages::desktop::on_key(s, ev)
+fn on_key(s: &mut Gui, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.pad_active {
+        return pages::desktop::on_key(s, ev);
+    }
+    if s.confirm.is_some() || s.finder.open || s.open.is_some() || ev.mods.shift || ev.mods.alt {
+        return false;
+    }
+    if s.page == Page::Logs && ev.is_command('f') {
+        tx.focus("log-filter", true);
+        return true;
+    }
+    if ev.is_command('k') {
+        search::open(s);
+        return true;
+    }
+    page_shortcut(s, ev, tx)
+}
+
+fn page_shortcut(s: &mut Gui, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let rune::Key::Command(n @ '1'..='7') = ev.key else {
+        return false;
+    };
+    if ev.mods.shift || ev.mods.alt {
+        return false;
+    }
+    s.finder = Default::default();
+    navigate(s, Page::ALL[n as usize - '1' as usize], tx);
+    true
 }
 
 fn on_quit(s: &mut Gui, _: &mut Tx) {
@@ -459,6 +505,227 @@ mod tests {
         rt.frame(1.0 / 60.0);
     }
 
+    fn element(rt: &Runtime<Gui>, key: &str) -> rune::ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("missing {key}"))
+    }
+
+    fn press(rt: &mut Runtime<Gui>, key: rune::Key) {
+        rt.key(KeyEvent {
+            key,
+            mods: Default::default(),
+        });
+        settle(rt);
+    }
+
+    #[test]
+    fn finder_accepts_typing_immediately_and_jumps_to_a_control_on_another_page() {
+        use rune::Key;
+        let mut rt = scene("overview");
+        settle(&mut rt);
+        rt.click("find-settings");
+        settle(&mut rt);
+        press(&mut rt, Key::Text("光标".into()));
+        assert!(rt.find("find-result-0").is_some());
+        assert!(rt.find("find-result-1").is_none());
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.page, Page::Desktop);
+        assert_eq!(rt.state.last_jump, Some("desktop-input"));
+        let r = rt.presented("cursor-policy").unwrap().0;
+        assert!(r[1] >= 0.0 && r[1] + r[3] < 600.0, "{r:?}");
+        assert!(!rt.state.finder.open);
+    }
+
+    #[test]
+    fn finder_filters_by_capability_and_supports_escape_and_arrow_keys() {
+        use rune::Key;
+        let mut rt = scene("p4u");
+        settle(&mut rt);
+        rt.click("find-settings");
+        settle(&mut rt);
+        press(&mut rt, Key::Text("edge crossing".into()));
+        assert!(rt.find("find-empty").is_some());
+        press(&mut rt, Key::Enter);
+        assert!(rt.state.finder.open);
+        press(&mut rt, Key::Escape);
+        assert!(!rt.state.finder.open);
+        assert_eq!(rt.state.page, Page::Desktop);
+        rt.click("find-settings");
+        settle(&mut rt);
+        press(&mut rt, Key::Text("BITRATE".into()));
+        press(&mut rt, Key::Up);
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.page, Page::Stream);
+        assert_eq!(rt.state.last_jump, Some("stream-picture"));
+        let r = rt.presented("adaptive-bitrate").unwrap().0;
+        assert!(r[1] >= 0.0 && r[1] + r[3] < 600.0, "{r:?}");
+        rt.click("find-settings");
+        settle(&mut rt);
+        press(&mut rt, Key::Command('7'));
+        assert_eq!(rt.state.page, Page::Logs);
+        assert!(!rt.state.finder.open);
+    }
+
+    #[test]
+    fn controller_diagram_opens_the_correct_binding_without_editing_other_buttons() {
+        let mut rt = scene("p4u-input");
+        settle(&mut rt);
+        rt.click("jump-desktop-input");
+        settle(&mut rt);
+        let original = rt.state.cfg.desktop_input_tuning.clone().unwrap();
+        assert!(rt.find("hit-map-r-menu").is_none());
+        rt.click("hit-map-r-a");
+        settle(&mut rt);
+        assert_eq!(rt.state.open, Some("map-r-a"));
+        assert!(rt.state.pending_groups().is_empty());
+        let r = rt.presented("map-r-a-trigger").unwrap().0;
+        assert!(r[1] >= 0.0 && r[1] + r[3] < 600.0);
+        rt.click("map-r-a-option-273");
+        settle(&mut rt);
+        let mut expected = original;
+        expected.right_buttons[0] = 273;
+        assert_eq!(rt.state.cfg.desktop_input_tuning.as_ref(), Some(&expected));
+        assert_eq!(rt.state.pending_groups(), ["Controller & scrolling"]);
+    }
+
+    #[test]
+    fn pending_changes_ignore_live_settings_and_survive_autosave_but_not_revert() {
+        let mut rt = scene("stream");
+        let s = &mut rt.state;
+        s.cfg.cursor_policy = Some(pico_connect_linux::desktop::input::CursorPolicy::Always);
+        s.cfg.auto_bitrate = !s.cfg.auto_bitrate;
+        s.cfg.desktop_touch = !s.cfg.desktop_touch;
+        assert!(s.pending_groups().is_empty());
+        let port = s.bind_port;
+        s.bind_port = 0;
+        s.cfg.bit_depth_10 = !s.cfg.bit_depth_10;
+        s.saved_settings = Some(settings::Settings::capture(s));
+        assert_eq!(s.pending_groups(), ["Host & network", "Encoding & packets"]);
+        s.bind_port = port;
+        s.cfg.bit_depth_10 = !s.cfg.bit_depth_10;
+        assert!(s.pending_groups().is_empty());
+    }
+
+    #[test]
+    fn service_actions_and_profile_replacement_require_explicit_confirmation() {
+        let mut rt = scene("stream");
+        settle(&mut rt);
+        let before = settings::Settings::capture(&rt.state);
+        rt.click("load-profile");
+        settle(&mut rt);
+        assert!(element(&rt, "confirm-cancel").focused);
+        press(&mut rt, rune::Key::Enter);
+        assert!(rt.state.confirm.is_none());
+        assert!(settings::Settings::capture(&rt.state) == before);
+        rt.click("service");
+        settle(&mut rt);
+        assert!(rt.state.running());
+        press(&mut rt, rune::Key::Escape);
+        assert!(rt.state.confirm.is_none());
+        assert!(rt.state.st.connected_peer.is_some());
+        rt.click("load-profile");
+        settle(&mut rt);
+        rt.click("confirm-action");
+        settle(&mut rt);
+        assert!(!rt.state.pending_groups().is_empty());
+        rt.click("restart");
+        settle(&mut rt);
+        assert!(rt.find("pending-groups").is_some());
+        assert!(rt.state.st.connected_peer.is_some());
+        rt.click("confirm-action");
+        settle(&mut rt);
+        assert!(rt.state.running() && rt.state.core.handle.is_none());
+        assert!(rt.state.st.connected_peer.is_none());
+        assert!(rt.state.pending_groups().is_empty());
+    }
+
+    #[test]
+    fn offline_requests_explain_what_is_missing_and_do_not_claim_success() {
+        let mut rt = scene("waiting");
+        settle(&mut rt);
+        rt.click("nav-Stream");
+        settle(&mut rt);
+        rt.click("push-picture");
+        settle(&mut rt);
+        let toast = rt.state.toast.as_ref().unwrap();
+        assert!(!toast.ok && toast.msg.contains("headset"));
+        rt.click("dismiss-toast");
+        assert!(rt.state.toast.is_none());
+        rt.state.stop_service();
+        rt.state.test_haptic(false);
+        let toast = rt.state.toast.as_ref().unwrap();
+        assert!(!toast.ok && toast.msg.contains("service"));
+    }
+
+    #[test]
+    fn log_filter_freezes_a_snapshot_and_copies_only_matches() {
+        let mut rt = scene("logs");
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        settle(&mut rt);
+        rt.update(|s, tx| {
+            assert!(on_key(
+                s,
+                &KeyEvent {
+                    key: rune::Key::Command('f'),
+                    mods: Default::default()
+                },
+                tx
+            ));
+        });
+        settle(&mut rt);
+        press(&mut rt, rune::Key::Text("vR".into()));
+        assert_eq!(element(&rt, "log-count").text.as_deref(), Some("2 / 7"));
+        rt.click("log-pause");
+        rt.state.st.logs.push_back("VR: subsequent line".to_owned());
+        settle(&mut rt);
+        rt.click("log-copy");
+        settle(&mut rt);
+        let contents = clipboard.text().unwrap();
+        assert_eq!(contents.lines().count(), 2);
+        assert!(contents.lines().all(|l| l.contains("VR")));
+        assert!(rt.state.toast.as_ref().is_some_and(|t| t.ok));
+        rt.click("log-pause");
+        settle(&mut rt);
+        assert_eq!(element(&rt, "log-count").text.as_deref(), Some("3 / 8"));
+        clipboard.fail_writes(Some("test failure"));
+        rt.click("log-copy");
+        settle(&mut rt);
+        assert!(rt.state.toast.as_ref().is_some_and(|t| !t.ok));
+        rt.click("log-filter");
+        press(&mut rt, rune::Key::Text("no-such-message".into()));
+        assert!(rt.find("log-empty").is_some());
+    }
+
+    #[test]
+    fn compact_pages_expose_labeled_fields_and_keep_actions_inside_the_window() {
+        let mut rt = scene("desktop");
+        for page in Page::ALL {
+            rt.state.page = page;
+            settle(&mut rt);
+            for e in rt
+                .elements()
+                .into_iter()
+                .filter(|e| e.focusable && !e.exiting)
+            {
+                if matches!(
+                    e.role,
+                    "switch" | "combobox" | "slider" | "textbox" | "spinbutton"
+                ) {
+                    assert!(e.label.is_some_and(|l| !l.is_empty()), "{}", e.path);
+                }
+                assert!(
+                    e.rect[0] >= 0.0 && e.rect[0] + e.rect[2] <= 900.5,
+                    "{}: {:?}",
+                    e.path,
+                    e.rect
+                );
+            }
+        }
+    }
+
     #[test]
     fn p4u_controller_jump_aligns_cards_and_keeps_bindings_independent() {
         let mut rt = scene("p4u-input");
@@ -516,10 +783,16 @@ mod tests {
     #[test]
     fn compact_index_reaches_last_section_and_changes_with_page() {
         let mut rt = scene("tracking");
-        settle(&mut rt);
-        let index = rt.presented("index-Tracking").unwrap().0;
-        let link = rt.presented("jump-tracking-body").unwrap().0;
-        assert!(link[1] + link[3] <= index[1] + index[3]);
+        for height in [COMPACT_HEIGHT, 730.0, 650.0, 600.0] {
+            rt.set_viewport((900.0, height), 1.0);
+            settle(&mut rt);
+            let index = rt.presented("index-Tracking").unwrap().0;
+            let link = rt.presented("jump-tracking-body").unwrap().0;
+            assert!(
+                link[1] + link[3] <= index[1] + index[3],
+                "{height}: {index:?} {link:?}"
+            );
+        }
         rt.click("jump-tracking-body");
         settle(&mut rt);
         assert!(rt.presented("tracking-body").unwrap().0[1] < 600.0);

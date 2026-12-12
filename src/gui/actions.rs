@@ -29,7 +29,12 @@ pub enum VrChange {
 
 impl Gui {
     pub fn start_service(&mut self) {
-        if self.core.handle.is_some() || self.demo {
+        if self.running() {
+            return;
+        }
+        if self.demo {
+            self.st.running = true;
+            self.service_settings = Some(crate::settings::Settings::capture(self));
             return;
         }
         self.cfg.service_id = format!("xre_{}", &Uuid::new_v4().simple().to_string()[..8]);
@@ -49,6 +54,7 @@ impl Gui {
         match res {
             Ok(h) => {
                 self.core.handle = Some(h);
+                self.service_settings = Some(crate::settings::Settings::capture(self));
                 let m = self.t("服务已启动", "Service started").to_owned();
                 self.toast(m, true);
             }
@@ -62,6 +68,12 @@ impl Gui {
     pub fn stop_service(&mut self) {
         self.pad_active = false;
         self.edge_armed = false;
+        self.service_settings = None;
+        if self.demo {
+            self.st.running = false;
+            self.st.connected_peer = None;
+            return;
+        }
         if let Some(h) = self.core.handle.take() {
             let _g = self.core.rt.enter();
             h.stop();
@@ -152,6 +164,7 @@ impl Gui {
 
     /// Hand gesture switches go straight to the driver's file, server running or not.
     pub fn apply_stream_live_gaze(&mut self) {
+        if self.demo { return; }
         if let Some(h) = &self.core.handle {
             h.set_live_config(&self.cfg);
         }
@@ -167,6 +180,7 @@ impl Gui {
     }
 
     pub fn apply_hand_gestures(&mut self) {
+        if self.demo { return; }
         if let Err(e) = write_hand_gestures(&self.cfg.hand_gestures) {
             let m = format!(
                 "{}: {e}",
@@ -176,12 +190,28 @@ impl Gui {
         }
     }
 
+    /// Explicit actions need a useful answer even when no command can be sent.
+    fn headset_ready(&mut self) -> bool {
+        let message = if !self.running() {
+            self.t("服务未启动，请先启动服务", "Start the service first.")
+        } else if self.st.connected_peer.is_none() {
+            self.t("尚未连接头显，请先在头显中连接此电脑", "Connect to this PC from the headset first.")
+        } else if self.demo {
+            self.t("演示模式不会向头显发送请求", "Demo mode does not send requests to a headset.")
+        } else {
+            return true;
+        };
+        self.toast(message.to_owned(), false);
+        false
+    }
+
     pub fn push_config_with_toast(&mut self) {
+        if !self.headset_ready() { return; }
         self.push_config();
         let m = self
             .t(
-                "画质设置已同步到头显",
-                "Quality settings sent to the headset",
+                "已请求同步画质设置",
+                "Picture settings sync requested",
             )
             .to_owned();
         self.toast(m, true);
@@ -220,6 +250,7 @@ impl Gui {
     /// Apply VR render settings: live through the server, or straight to the hub and driver
     /// config when no server runs.
     pub fn apply_vr(&self, change: VrChange) {
+        if self.demo { return; }
         if let Some(h) = &self.core.handle {
             h.update_vr_config(&self.cfg);
             return;
@@ -329,9 +360,19 @@ impl Gui {
         }
         let since = *self.settings_dirty_since.get_or_insert(self.now);
         if now || self.now - since >= 1.0 {
-            cur.save();
-            self.saved_settings = Some(cur);
-            self.settings_dirty_since = None;
+            match cur.save() {
+                Ok(()) => {
+                    self.saved_settings = Some(cur);
+                    self.settings_dirty_since = None;
+                }
+                Err(e) => {
+                    let msg = self.t("设置未保存", "Settings not saved");
+                    tracing::warn!(err = %e, "{msg}");
+                    self.toast(format!("{msg}: {e}"), false);
+                    // Keep the last successful snapshot; retry after 10s or on quit.
+                    self.settings_dirty_since = Some(self.now + 9.0);
+                }
+            }
         }
     }
 
@@ -472,14 +513,14 @@ impl Gui {
     }
 
     pub fn sync_layout_to_hmd(&mut self) {
-        if self.core.handle.is_some() {
+        if self.headset_ready() {
             self.send(TrackingControlCmd::UpdateDisplayLayout(
                 self.displays_edit.clone(),
             ));
             let m = self
                 .t(
-                    "显示器布局已同步到头显",
-                    "Display layout sent to the headset",
+                    "已请求同步显示器布局",
+                    "Display layout sync requested",
                 )
                 .to_owned();
             self.toast(m, true);
@@ -662,6 +703,7 @@ impl Gui {
     }
 
     pub fn test_haptic(&mut self, left: bool) {
+        if !self.headset_ready() { return; }
         let Some(h) = &self.core.handle else { return };
         let side = if left {
             SideType::KSideLeft
@@ -670,9 +712,9 @@ impl Gui {
         };
         h.trigger_test_haptic(side as i32, 0.7, 0.25);
         let m = if left {
-            self.t("左手柄已振动", "Left controller pulsed")
+            self.t("已请求左手柄振动", "Left controller vibration requested")
         } else {
-            self.t("右手柄已振动", "Right controller pulsed")
+            self.t("已请求右手柄振动", "Right controller vibration requested")
         };
         let m = m.to_owned();
         self.toast(m, true);

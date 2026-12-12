@@ -5,7 +5,7 @@ use pico_connect_linux::desktop::input::{CursorPolicy, DesktopInputTuning};
 use pico_connect_linux::desktop::pch_portal::PchEdge;
 
 use crate::state::Gui;
-use crate::ui::{Tone, group, item, mono, muted, page, pill, row_pad, seg, select, select_owned, slider, switch, tag};
+use crate::ui::{Tone, group, item, mono, muted, page, pill, row_pad, seg, select, select_owned, slider_item, switch, tag};
 
 const EDGES: [PchEdge; 5] = [
     PchEdge::All,
@@ -171,13 +171,13 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
             item(k, s.t("摇杆滚动", "Stick scrolling"), switch(k, t.scroll_enabled, |s| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_enabled = !t.scroll_enabled; } })),
             item(k, s.t("左摇杆滚动", "Left stick scrolling"), switch(k,t.left_stick_enabled,|s| {if let Some(t)=&mut s.cfg.desktop_input_tuning {t.left_stick_enabled=!t.left_stick_enabled;}})),
             item(k, s.t("右摇杆滚动", "Right stick scrolling"), switch(k,t.right_stick_enabled,|s| {if let Some(t)=&mut s.cfg.desktop_input_tuning {t.right_stick_enabled=!t.right_stick_enabled;}})),
-            item(k, s.t("摇杆死区", "Stick deadzone"), slider(k,"p4u-stick-deadzone",t.stick_deadzone as f32,0.0..=0.8,0.05,format!("{:.0}%",t.stick_deadzone*100.0),|s,v,_| {if let Some(t)=&mut s.cfg.desktop_input_tuning {t.stick_deadzone=v as f64;}})),
-            item(k, s.t("响应曲线", "Response curve"), slider(k,"p4u-stick-curve",t.stick_curve as f32,0.5..=3.0,0.1,format!("{:.1}",t.stick_curve),|s,v,_| {if let Some(t)=&mut s.cfg.desktop_input_tuning {t.stick_curve=v as f64;}})),
-            item(k, s.t("滚动速度", "Scroll speed"), slider(k, "p4u-scroll-speed", t.scroll_speed as f32, 0.1..=5.0, 0.1, format!("{:.1}×", t.scroll_speed), |s, v, _| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_speed = v as f64; } })),
-            item(k, s.t("长推加速上限", "Held-stick acceleration"), slider(k, "p4u-scroll-accel", t.scroll_acceleration as f32, 1.0..=10.0, 0.5, format!("{:.1}×", t.scroll_acceleration), |s, v, _| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_acceleration = v as f64; } })),
+            slider_item(k, s.t("摇杆死区", "Stick deadzone"), "p4u-stick-deadzone",t.stick_deadzone as f32,0.0..=0.8,0.05,format!("{:.0}%",t.stick_deadzone*100.0),|s,v,_| {if let Some(t)=&mut s.cfg.desktop_input_tuning {t.stick_deadzone=v as f64;}}),
+            slider_item(k, s.t("响应曲线", "Response curve"), "p4u-stick-curve",t.stick_curve as f32,0.5..=3.0,0.1,format!("{:.1}",t.stick_curve),|s,v,_| {if let Some(t)=&mut s.cfg.desktop_input_tuning {t.stick_curve=v as f64;}}),
+            slider_item(k, s.t("滚动速度", "Scroll speed"), "p4u-scroll-speed", t.scroll_speed as f32, 0.1..=5.0, 0.1, format!("{:.1}×", t.scroll_speed), |s, v, _| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_speed = v as f64; } }),
+            slider_item(k, s.t("长推加速上限", "Held-stick acceleration"), "p4u-scroll-accel", t.scroll_acceleration as f32, 1.0..=10.0, 0.5, format!("{:.1}×", t.scroll_acceleration), |s, v, _| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_acceleration = v as f64; } }),
             item(k, s.t("反转纵向滚动", "Invert vertical scrolling"), switch(k, t.invert_scroll_y, |s| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.invert_scroll_y = !t.invert_scroll_y; } })),
             item(k, s.t("摇杆轴映射", "Stick axes"), seg(k, &[s.t("自动", "Auto"), s.t("正常", "Normal"), s.t("交换", "Swapped")], Some(match t.swap_axes { None => 0, Some(false) => 1, Some(true) => 2 }), |s, i| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.swap_axes = match i { 1 => Some(false), 2 => Some(true), _ => None }; } })),
-            item(k, s.t("长按右键阈值", "Long press for right click"), slider(k, "p4u-long-press", t.long_press_ms as f32, 100.0..=2000.0, 50.0, format!("{} ms", t.long_press_ms), |s, v, _| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.long_press_ms = v as u64; } })),
+            slider_item(k, s.t("长按右键阈值", "Long press for right click"), "p4u-long-press", t.long_press_ms as f32, 100.0..=2000.0, 50.0, format!("{} ms", t.long_press_ms), |s, v, _| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.long_press_ms = v as u64; } }),
         ]);
     } else {
         input.push(row_pad(muted(k, s.t("关闭时保留 PICO_JOYSTICK_* / PICO_LONG_PRESS_MS 环境配置。", "When off, PICO_JOYSTICK_* / PICO_LONG_PRESS_MS environment settings remain in effect."))));
@@ -316,7 +316,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
     page(
         k,
         s.t("桌面与键鼠", "Desktop & Input"),
-        Some(Button::new(s.t("应用并重启服务", "Apply and restart")).variant(ButtonVariant::Submit).on_press(|s: &mut Gui| s.restart_service()).build(k)),
+        None,
         sections,
     )
 }
@@ -389,6 +389,7 @@ pub fn display_manager(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         };
         let field = |f: &rune_kit::NumberFieldState, x: bool| {
             NumberField::new(f)
+                .label(format!("{} · {}", d.display_name, if x { "X" } else { "Y" }))
                 .on_edit(move |s: &mut Gui| {
                     let p = &mut s.origin_fields[i];
                     if x { &mut p.0 } else { &mut p.1 }
@@ -420,13 +421,15 @@ pub fn display_manager(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             .child(
                 col()
                     .grow(1.0)
+                    .min_w(0.0)
                     .gap(2.0)
                     .child(
                         text(d.display_name.clone())
+                            .w_full().wrap()
                             .font(k.ty.ui_medium)
                             .color(k.c.text_base),
                     )
-                    .child(muted(k, format!("{}   {w}×{h}", d.display_id))),
+                    .child(muted(k, format!("{}   {w}×{h}", d.display_id)).w_full().wrap()),
             )
             .child(field(fx, true))
             .child(field(fy, false));
@@ -444,6 +447,7 @@ pub fn display_manager(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     disp_rows.push(row_pad(
         row()
             .w_full()
+            .flex_wrap()
             .gap(8.0)
             .child(
                 Button::new(s.t("同步到头显", "Send to headset"))
@@ -469,12 +473,11 @@ pub fn display_manager(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                     .on_press(|s: &mut Gui| s.reselect_monitors())
                     .build(k),
             )
-            .child(spacer())
             .child(
                 Button::new(s.t("新建虚拟显示器", "New virtual display"))
                     .variant(ButtonVariant::Outline)
                     .on_press(|s: &mut Gui| s.create_virtual_display())
-                    .build(k),
+                    .build(k).key("new-virtual-display"),
             ),
     ));
     {
@@ -489,8 +492,8 @@ pub fn display_manager(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         ));
     }
     if pico_connect_linux::desktop::backend::primary().name() == "niri" {
-        disp_rows.push(item(k, s.t("自定义虚拟屏宽度", "Custom virtual width"), slider(k, "virtual-width", s.virtual_width as f32, 320.0..=4096.0, 2.0, format!("{} px", s.virtual_width), |s,v,_| s.virtual_width = v as u32)));
-        disp_rows.push(item(k, s.t("自定义虚拟屏高度", "Custom virtual height"), slider(k, "virtual-height", s.virtual_height as f32, 240.0..=4096.0, 2.0, format!("{} px", s.virtual_height), |s,v,_| s.virtual_height = v as u32)));
+        disp_rows.push(slider_item(k, s.t("自定义虚拟屏宽度", "Custom virtual width"), "virtual-width", s.virtual_width as f32, 320.0..=4096.0, 2.0, format!("{} px", s.virtual_width), |s,v,_| s.virtual_width = v as u32));
+        disp_rows.push(slider_item(k, s.t("自定义虚拟屏高度", "Custom virtual height"), "virtual-height", s.virtual_height as f32, 240.0..=4096.0, 2.0, format!("{} px", s.virtual_height), |s,v,_| s.virtual_height = v as u32));
         let current=s.virtual_fps.to_string();
         let mut rates:Vec<(String,String)>=[60,72,75,80,90,100,120].into_iter().map(|n|(n.to_string(),format!("{n} Hz"))).collect();
         if !rates.iter().any(|(id,_)|id==&current){rates.push((current.clone(),format!("{current} Hz")));}
