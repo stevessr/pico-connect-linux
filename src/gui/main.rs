@@ -196,7 +196,7 @@ fn sidebar(
     let nav = rune::col()
         .w_full()
         .gap(if compact { 1.0 } else { 2.0 })
-        .children(Page::ALL.iter().map(|&p| {
+        .children(s.visible_pages().map(|p| {
             let sel = s.page == p;
             let ink = if sel { k.c.text_strong } else { k.c.text_muted };
             let link = row()
@@ -313,9 +313,7 @@ fn navigate(s: &mut Gui, page: Page, tx: &mut Tx) {
     if s.page == page && page != Page::Logs {
         tx.scroll_to(format!("page-{page:?}"), 0.0, 0.0);
     }
-    s.page = page;
-    s.last_jump = None;
-    s.open = None;
+    s.set_page(page);
 }
 
 fn page_content(s: &Gui, k: &Kit, page: Page, layer: &mut Vec<El>) -> ui::PageContent {
@@ -393,8 +391,13 @@ fn page_shortcut(s: &mut Gui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.mods.shift || ev.mods.alt {
         return false;
     }
+    // Keep the other shortcuts stable when DP-VR is hidden.
+    let page = Page::ALL[n as usize - '1' as usize];
+    if !s.page_visible(page) {
+        return false;
+    }
     s.finder = Default::default();
-    navigate(s, Page::ALL[n as usize - '1' as usize], tx);
+    navigate(s, page, tx);
     true
 }
 
@@ -518,6 +521,61 @@ mod tests {
             mods: Default::default(),
         });
         settle(rt);
+    }
+
+    #[test]
+    fn selecting_10_6_hides_dpvr_and_leaves_its_settings_intact() {
+        use pico_connect_linux::session::DEFAULT_APP_VERSION;
+
+        let mut rt = scene("dpvr");
+        settle(&mut rt);
+        for version in ["10.6.6", "10.6.7"] {
+            assert!(rt.find("nav-DpVr").is_some());
+            rt.click("jump-dp-panel");
+            settle(&mut rt);
+            rt.click("global-protocol-version-trigger");
+            settle(&mut rt);
+            rt.click(&format!("global-protocol-version-option-{version}"));
+            settle(&mut rt);
+            assert_eq!(rt.state.cfg.app_version_name.as_deref(), Some(version));
+            assert!(rt.find("nav-DpVr").is_none());
+            assert_eq!(rt.state.page, Page::Stream);
+            assert!(rt.state.last_jump.is_none());
+            assert!(rt.state.cfg.dpvr_mode);
+
+            rt.click("global-protocol-version-trigger");
+            settle(&mut rt);
+            rt.click(&format!(
+                "global-protocol-version-option-{DEFAULT_APP_VERSION}"
+            ));
+            settle(&mut rt);
+            assert!(rt.find("nav-DpVr").is_some());
+            rt.click("nav-DpVr");
+            settle(&mut rt);
+            assert_eq!(rt.state.page, Page::DpVr);
+        }
+    }
+
+    #[test]
+    fn auto_detected_10_6_hides_dpvr_from_navigation_and_search() {
+        use rune::Key;
+        let mut rt = scene("dpvr");
+        settle(&mut rt);
+        rt.click("find-settings");
+        settle(&mut rt);
+        press(&mut rt, Key::Text("DP-VR".into()));
+        assert!(rt.find("find-result-0").is_some());
+        rt.update(|s, _| {
+            s.st.connected_peer.as_mut().unwrap().hmd_name = "PICO 4 Ultra".into();
+            s.tick(1.0);
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.page, Page::Stream);
+        assert!(rt.find("nav-DpVr").is_none());
+        assert!(rt.find("find-empty").is_some());
+        press(&mut rt, Key::Command('3'));
+        assert!(rt.state.finder.open);
+        assert_eq!(rt.state.page, Page::Stream);
     }
 
     #[test]

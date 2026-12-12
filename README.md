@@ -113,7 +113,8 @@ driver.
 
 ### Using the control panel
 
-- Press **Ctrl+K** to search across pages in English or Chinese. Use **↑ / ↓** to select, **Enter** to jump, and **Esc** to close. **Ctrl+1** through **Ctrl+7** switch pages in sidebar order.
+- Press **Ctrl+K** to search across pages in English or Chinese. Use **↑ / ↓** to select, **Enter** to jump, and **Esc** to close. **Ctrl+1** through **Ctrl+7** switch pages.
+- When you select a 10.6.x protocol or the app detects one, **DP-VR** disappears from the sidebar and search results. **Ctrl+3** is disabled; other shortcuts stay the same.
 - Under **Desktop & Input → Controller & mouse**, click a button in the diagram to edit its binding. Cursor policy changes take effect immediately; bindings require a service restart.
 - The number on **Apply** counts groups awaiting a restart. Click it to review the changes, or restore a setting's original value to remove the change. Stopping or restarting with a headset connected requires confirmation.
 - On **Logs**, press **Ctrl+F** to filter. **Pause** freezes the view without stopping collection. **Copy results** copies only the matching lines.

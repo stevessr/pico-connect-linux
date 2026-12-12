@@ -229,12 +229,33 @@ impl Gui {
         self.cfg.protocol_profile(self.peer_name()).modern()
     }
 
+    pub fn page_visible(&self, page: Page) -> bool {
+        page != Page::DpVr || self.modern_protocol()
+    }
+
+    pub fn visible_pages(&self) -> impl Iterator<Item = Page> + '_ {
+        Page::ALL.into_iter().filter(|&page| self.page_visible(page))
+    }
+
+    pub fn set_page(&mut self, page: Page) {
+        self.page = page;
+        self.last_jump = None;
+        self.open = None;
+    }
+
+    pub fn ensure_visible_page(&mut self) {
+        if !self.page_visible(self.page) {
+            self.set_page(Page::Stream);
+        }
+    }
+
     pub fn select_protocol_version(&mut self, id: &str) {
         self.cfg.app_version_name = match id {
             "auto" => None,
             "10.6.6" | "10.6.7" | "20.6.7.8" => Some(id.to_owned()),
             _ => return,
         };
+        self.ensure_visible_page();
         self.sync_fields();
         let msg = self.t("协议版本已选择，应用并重启服务后生效", "Protocol selected; apply and restart the service").to_owned();
         self.toast(msg, true);

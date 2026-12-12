@@ -759,6 +759,8 @@ impl Gui {
                 .steamvr_frames_captured
                 .load(Ordering::Relaxed);
         }
+        // Auto detection can change the protocol when a headset connects.
+        self.ensure_visible_page();
         if self.st.displays_revision != self.displays_rev {
             self.set_displays(self.st.displays.clone(), self.st.displays_revision);
         }

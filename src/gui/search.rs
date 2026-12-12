@@ -78,7 +78,7 @@ pub fn open(s: &mut Gui) {
     s.open = None;
     // Build the index once per invocation, not in the per-frame rendering path.
     let mut entries = Vec::new();
-    for page in Page::ALL {
+    for page in s.visible_pages() {
         let names = format!("{} {}", page.label(Lang::Zh), page.label(Lang::En));
         if page == Page::Logs {
             entries.push(Entry {
@@ -143,11 +143,14 @@ pub fn open(s: &mut Gui) {
     };
 }
 
-impl Finder {
-    fn matches(&self) -> Vec<&Entry> {
-        let query = self.query.text.to_lowercase();
-        self.entries
+impl Gui {
+    fn search_results(&self) -> Vec<&Entry> {
+        let query = self.finder.query.text.to_lowercase();
+        self.finder
+            .entries
             .iter()
+            // The detected protocol can change while the finder is open.
+            .filter(|entry| self.page_visible(entry.page))
             .filter(|entry| {
                 query
                     .split_whitespace()
@@ -158,7 +161,7 @@ impl Finder {
 }
 
 fn choose(s: &mut Gui, tx: &mut Tx) {
-    let Some(&entry) = s.finder.matches().get(s.finder.selected) else {
+    let Some(&entry) = s.search_results().get(s.finder.selected) else {
         return;
     };
     let (page, section, target) = (entry.page, entry.section, entry.target);
@@ -184,7 +187,7 @@ fn step(s: &mut Gui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !matches!(ev.key, Key::Up | Key::Down) {
         return false;
     }
-    let n = s.finder.matches().len();
+    let n = s.search_results().len();
     if n > 0 {
         let i = &mut s.finder.selected;
         *i = if ev.key == Key::Down {
@@ -233,7 +236,12 @@ pub fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
         return;
     }
     let title = s.t("搜索设置", "Find settings");
-    let results = f.matches();
+    let results = s.search_results();
+    let page_keys = if s.page_visible(Page::DpVr) {
+        "1–7"
+    } else {
+        "1–2, 4–7"
+    };
     let input = TextInput::new(&f.query)
         .autofocus()
         .large()
@@ -324,9 +332,13 @@ pub fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
                 .child(list)
                 .child(ui::muted(
                     k,
-                    s.t(
-                        "↑ ↓ 选择     Enter 跳转     Esc 关闭     Ctrl+1–7 切换页面",
-                        "↑ ↓ Select     Enter Open     Esc Close     Ctrl+1–7 Switch page",
+                    format!(
+                        "{}     Ctrl+{page_keys} {}",
+                        s.t(
+                            "↑ ↓ 选择     Enter 跳转     Esc 关闭",
+                            "↑ ↓ Select     Enter Open     Esc Close"
+                        ),
+                        s.t("切换页面", "Switch page"),
                     ),
                 )),
         )
