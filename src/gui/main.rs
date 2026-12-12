@@ -227,7 +227,36 @@ fn sidebar(
                 .press_on_return()
                 .label(p.label(s.lang))
                 .key(format!("nav-{p:?}"));
-            if sel {
+            if sel && p == Page::Stream {
+                let children = pages::stream::StreamTab::ALL.into_iter().map(|tab| {
+                    let active = tab == s.stream_tab;
+                    let label = tab.label(s);
+                    let child = row()
+                        .w_full()
+                        .h(if short { 22.0 } else if compact { 25.0 } else { 29.0 })
+                        .px(25.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(6.0)
+                        .hover_fill(k.c.hover)
+                        .child(rune::el().size(3.0, 14.0).radius(1.5).fill(
+                            if active { k.c.bg_accent } else { k.c.border_weak },
+                        ))
+                        .child(text(label)
+                            .font(if active { k.ty.ui_medium } else { k.ty.ui })
+                            .color(if active { k.c.text_accent } else { k.c.text_muted }))
+                        .on_press_tx(move |s: &mut Gui, tx| {
+                            s.stream_tab = tab;
+                            navigate(s, Page::Stream, tx);
+                        })
+                        .focusable(true)
+                        .press_on_return()
+                        .label(label)
+                        .key(format!("nav-Stream-{tab:?}"));
+                    if active { child.current(rune::Current::Page) } else { child }
+                });
+                col().w_full().child(link).children(children)
+            } else if sel {
                 link.current(rune::Current::Page)
             } else {
                 link
@@ -712,16 +741,24 @@ mod tests {
     }
 
     #[test]
-    fn streaming_tabs_filter_controls_and_finder_switches_tabs() {
+    fn streaming_sidebar_expands_and_finder_switches_tabs() {
         use rune::Key;
         let mut rt = scene("stream");
+        settle(&mut rt);
+        assert!(rt.find("stream-tabs").is_none());
+        assert!(rt.find("nav-Stream-Shared").is_some());
+        rt.click("nav-Overview");
+        settle(&mut rt);
+        assert!(rt.find("nav-Stream-Vr").is_none());
+        rt.click("nav-Stream");
         settle(&mut rt);
         assert!(rt.find("stream-vr").is_some());
         assert!(rt.find("stream-desktop").is_none());
         assert!(rt.find("stream-encoding").is_none());
 
         for (index, section) in [(1, "stream-desktop"), (2, "stream-host"), (0, "stream-vr")] {
-            rt.click(&format!("stream-tabs/segment{index}"));
+            let tab = pages::stream::StreamTab::ALL[index];
+            rt.click(&format!("nav-Stream-{tab:?}"));
             settle(&mut rt);
             assert!(rt.find(section).is_some(), "{section}");
             assert!(rt.find(&format!("jump-{section}")).is_some());

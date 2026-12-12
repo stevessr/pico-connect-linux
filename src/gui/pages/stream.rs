@@ -54,7 +54,7 @@ impl StreamTab {
         match self {
             Self::Vr => "VR",
             Self::Desktop => s.t("桌面", "Desktop"),
-            Self::Shared => s.t("共用设置", "Shared settings"),
+            Self::Shared => s.t("配置", "Configuration"),
         }
     }
 
@@ -68,20 +68,6 @@ impl StreamTab {
 }
 
 pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
-    let tabs = rune_kit::SegmentedControl::new(
-        &StreamTab::ALL.map(|tab| tab.label(s)),
-        Some(s.stream_tab as usize),
-    )
-    .as_tabs()
-    .width(None)
-    .label(s.t("串流设置", "Streaming settings"))
-    .on_pick(|s: &mut Gui, i, tx| {
-        s.stream_tab = StreamTab::ALL[i];
-        crate::navigate(s, crate::state::Page::Stream, tx);
-    })
-    .build(k)
-    .key("stream-tabs");
-
     let actions = row()
         .gap(10.0)
         .child(Button::new(s.t("载入 P4U 推荐配置", "Load P4U baseline"))
@@ -95,11 +81,10 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
                 .build(k).key("push-picture"),
         );
 
-    crate::ui::page_with_tabs(
+    crate::ui::page(
         k,
-        s.t("串流", "Streaming"),
+        s.stream_tab.label(s),
         Some(actions),
-        Some(tabs),
         s.stream_tab.panels(s, k, layer),
     )
 }
