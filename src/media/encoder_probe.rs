@@ -55,6 +55,7 @@ async fn works(backend: EncoderBackend, device: Option<String>, format: Format) 
         gop: 30,
         codec: format.codec,
         bit_depth_10: format.ten_bit,
+        qsv_color: Default::default(),
         backend,
         device,
     };

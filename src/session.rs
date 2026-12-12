@@ -131,6 +131,7 @@ pub struct ServerConfig {
     pub capture_source: CaptureSource,
     pub desktop_fps: u32,
     pub desktop_dynamic_resolution: bool,
+    pub qsv_color: crate::media::encoder::QsvColor,
     pub desktop_bitrate_kbps: u32,
     pub vr_width: u32,
     pub vr_height: u32,
@@ -472,6 +473,7 @@ impl Default for ServerConfig {
             capture_source: CaptureSource::Auto,
             desktop_fps: crate::refresh_rate::DEFAULT_DESKTOP_FPS,
             desktop_dynamic_resolution: false,
+            qsv_color: Default::default(),
             desktop_bitrate_kbps: 30_000,
             vr_width: 3840,
             vr_height: 3840,
@@ -5319,7 +5321,7 @@ impl PeerSession {
                     gop: fps,
                     bit_depth: if !self.uses_legacy_protocol()
                         && desktop_codec == VideoCodecType::KH265
-                        && crate::desktop::capture::hdr_test_mode()
+                        && (crate::desktop::capture::hdr_test_mode() || self.desktop_qsv_10bit())
                     {
                         VideoBitDepth::K10Bit as i32
                     } else {
@@ -5711,6 +5713,11 @@ impl PeerSession {
         }
     }
 
+    fn desktop_qsv_10bit(&self) -> bool {
+        self.cfg.qsv_color.ten_bit(self.cfg.encoder_backend, self.desktop_video_codec(), !self.uses_legacy_protocol())
+            && matches!(self.cfg.capture_source, CaptureSource::Auto | CaptureSource::Screencopy)
+    }
+
     fn desktop_encoder_config(
         &self,
         width: u32,
@@ -5727,7 +5734,8 @@ impl PeerSession {
             backend: self.cfg.encoder_backend,
             device: self.cfg.encoder_gpu.clone(),
             gop: fps,
-            bit_depth_10: false,
+            bit_depth_10: self.desktop_qsv_10bit(),
+            qsv_color: self.cfg.qsv_color,
         }
     }
 
@@ -6493,6 +6501,7 @@ impl PeerSession {
             device: self.cfg.encoder_gpu.clone(),
             gop: encode_fps,
             bit_depth_10: is_10bit,
+            qsv_color: Default::default(),
         };
         // The HMD normally binds both eyes within a few hundred ms. If it never answers, fall back
         // to our own channel ids (what the server sent before binding existed) instead of
@@ -7291,6 +7300,24 @@ mod refresh_cap_tests {
         });
         session.adapt_vr_bitrate();
         (session, client, rx)
+    }
+
+    #[tokio::test]
+    async fn qsv_desktop_depth_tracks_protocol_without_changing_vr() {
+        let (mut session, _client, _rx) = loopback_stereo().await;
+        session.cfg.encoder_backend = EncoderBackend::Qsv;
+        session.cfg.codec = VideoCodecType::KH265;
+        session.cfg.qsv_color.p010 = true;
+        session.cfg.qsv_color.full_range = true;
+        for (version, ten) in [("10.6.6", false), ("10.6.7", false), ("20.6.7", true)] {
+            session.cfg.app_version_name = Some(version.into());
+            let enc = session.desktop_encoder_config(900, 1440, 60, 4000);
+            assert_eq!(enc.bit_depth_10, ten);
+            assert!(enc.qsv_color.full_range);
+            assert_eq!(session.cfg.effective_bit_depth(), 8);
+        }
+        session.cfg.capture_source = CaptureSource::PipeWire;
+        assert!(!session.desktop_qsv_10bit());
     }
 
     #[tokio::test]

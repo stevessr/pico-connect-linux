@@ -474,6 +474,41 @@ fn desktop_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
     ]
 }
 
+mod gamut;
+
+fn qsv_color_rows(s: &Gui, k: &Kit) -> [El; 4] {
+    let c = &s.cfg;
+    let format_hint = if !s.modern_protocol() {
+        s.t("当前 10.x 协议仅用 NV12。P010 偏好会保留，需现代协议及 HEVC。",
+            "10.x uses NV12. P010 is saved for modern HEVC sessions.")
+    } else if c.codec != VideoCodecType::KH265 {
+        s.t("当前编码使用 NV12。P010 需切换到 HEVC，不会开启 HDR。",
+            "NV12 with the current codec. P010 requires HEVC and stays SDR.")
+    } else {
+        s.t("原生 QSV 桌面。P010 为 10 位 SDR，不会开启 HDR。",
+            "Native QSV desktop. P010 is 10-bit SDR, not HDR.")
+    };
+    [
+        item(k, s.t("QSV 色彩矩阵", "QSV color matrix"),
+            seg(k, &["BT.709", "BT.601"], Some(usize::from(c.qsv_color.bt601)),
+                |s, i| s.cfg.qsv_color.bt601 = i == 1)).key("qsv-matrix"),
+        gamut::preview(s, k),
+        item(k, s.t("QSV 色彩范围", "QSV range"),
+            seg(k, &[s.t("有限", "Limited"), s.t("全范围", "Full")],
+                Some(usize::from(c.qsv_color.full_range)), |s, i| s.cfg.qsv_color.full_range = i == 1)).key("qsv-range"),
+        explained(k, if !s.modern_protocol() {
+            s.t("QSV 像素格式（10.x 固定 NV12）", "QSV format (10.x: NV12 only)")
+        } else if c.codec == VideoCodecType::KH264 {
+            s.t("QSV 像素格式（H.264 固定 NV12）", "QSV format (H.264: NV12 only)")
+        } else {
+            s.t("QSV 像素格式", "QSV pixel format")
+        },
+            format_hint,
+            seg(k, &["NV12 · 8 bit", "P010 · 10 bit"], Some(usize::from(c.qsv_color.p010)),
+                |s, i| s.cfg.qsv_color.p010 = i == 1)).key("qsv-format"),
+    ]
+}
+
 fn shared_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
     let c = &s.cfg;
     let restart = info(k, s.t("重启服务后生效", "Applies on restart"));
@@ -484,6 +519,11 @@ fn shared_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
     // ---- Encoding -------------------------------------------------------------------
     let mut enc_rows = vec![super::encoder_picker::control(s, k, layer)];
     let qsv = c.encoder_backend == EncoderBackend::Qsv;
+    // Auto can resolve to QSV at service startup. Keep its preferences
+    // editable there without showing them for unrelated explicit encoders.
+    if qsv || c.encoder_backend == EncoderBackend::Auto {
+        enc_rows.extend(qsv_color_rows(s, k));
+    }
     if qsv && c.codec == VideoCodecType::KH265 {
         enc_rows.push(crate::ui::row_pad(muted(k, s.t(
             "部分 Intel 显卡仍会输出 HEVC B 帧。若头显卡顿，请改用 H.264 (AVC)。",
@@ -680,6 +720,7 @@ pub(crate) fn apply_profile(s: &mut Gui) {
     s.cfg.enable_face_tracking = false;
     s.cfg.enable_hand_tracking = true;
     s.cfg.desktop_fps = 90;
+    s.cfg.qsv_color = Default::default();
     s.cfg.desktop_bitrate_kbps = 30_000;
     s.clamp_bitrate();
     s.sync_fields();

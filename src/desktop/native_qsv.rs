@@ -32,6 +32,9 @@ unsafe extern "C" {
         hevc: i32,
         fps: i32,
         kbps: i32,
+        bt601: i32,
+        full: i32,
+        p010: i32,
         error: *mut c_char,
     ) -> *mut c_void;
     fn pico_qsv_frame(
@@ -63,7 +66,7 @@ impl Encoder {
                 && cfg.height <= 8192
                 && pad <= 64
                 && (15..=144).contains(&cfg.fps)
-                && !cfg.bit_depth_10
+                && (!cfg.bit_depth_10 || cfg.codec == VideoCodecType::KH265)
                 && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265),
             "unsupported QSV mode"
         );
@@ -79,6 +82,9 @@ impl Encoder {
                 i32::from(cfg.codec == VideoCodecType::KH265),
                 cfg.fps as i32,
                 cfg.bitrate_kbps.clamp(500, 100_000) as i32,
+                i32::from(cfg.qsv_color.bt601),
+                i32::from(cfg.qsv_color.full_range),
+                i32::from(cfg.bit_depth_10),
                 error.as_mut_ptr(),
             )
         };
@@ -231,6 +237,9 @@ pub(super) fn run(
         ensure!(!need_idr || key, "QSV did not honor forced IDR");
         if !started {
             info!(%output,%node,rotation,width=cfg.width,height=cfg.height,pad,fps=cfg.fps,codec=?cfg.codec,
+                format=if cfg.bit_depth_10 {"P010"} else {"NV12"},
+                matrix=if cfg.qsv_color.bt601 {"BT.601"} else {"BT.709"},
+                full_range=cfg.qsv_color.full_range,
                 "QSV DMA-BUF -> VA VPP -> direct QSV surface active");
             started = true;
         }
@@ -269,7 +278,7 @@ mod tests {
         };
         for (rotation, depth, codec) in [
             (4, false, VideoCodecType::KH264),
-            (0, true, VideoCodecType::KH265),
+            (0, true, VideoCodecType::KH264),
             (0, false, VideoCodecType::KAv1),
         ] {
             cfg.bit_depth_10 = depth;
@@ -356,7 +365,11 @@ mod tests {
                 .context("transform")?,
         )
         .context("rotation")?;
-        for codec in [VideoCodecType::KH264, VideoCodecType::KH265] {
+        for (codec, bit_depth_10) in [
+            (VideoCodecType::KH264, false),
+            (VideoCodecType::KH265, false),
+            (VideoCodecType::KH265, true),
+        ] {
             let (width, height) = if rotation % 2 == 1 {
                 (900, 1440)
             } else {
@@ -369,6 +382,7 @@ mod tests {
                 fps: 60,
                 bitrate_kbps: 4000,
                 codec,
+                bit_depth_10,
                 ..Default::default()
             };
             let pad = 0;
@@ -400,7 +414,7 @@ mod tests {
                 .collect();
             gaps.sort_unstable();
             eprintln!(
-                "{output} {codec:?} {width}x{height}+{pad} DMA-BUF fps={:.2} p95_us={} over25ms={}/{} keys={keys}",
+                "{output} {codec:?} ten_bit={bit_depth_10} {width}x{height}+{pad} DMA-BUF fps={:.2} p95_us={} over25ms={}/{} keys={keys}",
                 arrivals.len() as f64 / start.elapsed().as_secs_f64(),
                 gaps[gaps.len() * 95 / 100],
                 gaps.iter().filter(|&&n| n > 25000).count(),

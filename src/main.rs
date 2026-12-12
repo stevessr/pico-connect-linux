@@ -145,6 +145,18 @@ struct Args {
     #[arg(long)]
     desktop_dynamic_resolution: bool,
 
+    /// Use the BT.601 matrix instead of BT.709 on native QSV desktops
+    #[arg(long)]
+    qsv_bt601: bool,
+
+    /// Use full instead of limited YUV range on native QSV desktops
+    #[arg(long)]
+    qsv_full_range: bool,
+
+    /// Use 10-bit P010 SDR for QSV HEVC desktops (modern protocol only)
+    #[arg(long)]
+    qsv_p010: bool,
+
     /// Desktop target bitrate (kbps)
     #[arg(long, default_value_t = 25_000)]
     desktop_bitrate: u32,
@@ -456,6 +468,9 @@ const ZH_CN_ARG_HELP: &[(&str, &str)] = &[
     ("primary_display", "主显示器输出名称（例如 eDP-1、DP-1、HDMI-A-1；在 niri/DRM 上默认使用内置 eDP-* 显示器）"),
     ("package", "视频分包模式"),
     ("desktop_fps", "桌面串流帧率上限（0 = 跟随显示器，最高 165；默认 90 以匹配 90Hz 头显）"),
+    ("qsv_bt601", "原生 QSV 桌面使用 BT.601 矩阵（默认 BT.709）"),
+    ("qsv_full_range", "原生 QSV 桌面使用全范围 YUV（默认有限范围）"),
+    ("qsv_p010", "QSV HEVC 桌面使用 10 位 P010 SDR（仅现代协议）"),
     ("desktop_bitrate", "桌面串流目标码率（kbps）"),
     ("vr_width", "VR 单眼宽度（最高 8192；3840 -> 1600 ET-AADT 原生 4K 级中心注视点清晰度）"),
     ("vr_height", "VR 单眼高度（最高 8192；3840 -> 1600 ET-AADT 原生 4K 级中心注视点清晰度）"),
@@ -733,6 +748,11 @@ async fn main() -> anyhow::Result<()> {
         },
         desktop_fps: args.desktop_fps,
         desktop_dynamic_resolution: args.desktop_dynamic_resolution,
+        qsv_color: pico_connect_linux::media::encoder::QsvColor {
+            bt601: args.qsv_bt601,
+            full_range: args.qsv_full_range,
+            p010: args.qsv_p010,
+        },
         desktop_bitrate_kbps: args.desktop_bitrate,
         vr_width: args.vr_width,
         vr_height: args.vr_height,

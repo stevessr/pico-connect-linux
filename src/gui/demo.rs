@@ -44,6 +44,12 @@ pub const SCENES: &[Scene] = &[
         s.page = Page::Overview;
     }),
     ("stream", |s| s.page = Page::Stream),
+    ("stream-qsv", |s| {
+        s.page = Page::Stream;
+        s.stream_tab = crate::pages::stream::StreamTab::Shared;
+        s.cfg.encoder_backend = pico_connect_linux::media::encoder::EncoderBackend::Qsv;
+        s.cfg.app_version_name = Some("10.6.7".into());
+    }),
     ("p4u", p4u),
     ("p4u-custom", |s| {
         p4u(s);

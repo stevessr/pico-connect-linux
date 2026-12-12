@@ -783,6 +783,38 @@ mod tests {
     }
 
     #[test]
+    fn qsv_color_follows_encoder_picker_and_not_desktop_capture() {
+        use pico_connect_linux::media::encoder::EncoderBackend;
+        let mut rt = scene("stream-qsv");
+        settle(&mut rt);
+        let mut bottom = 0.0;
+        for key in ["encoder-picker-trigger", "qsv-matrix", "qsv-matrix-preview", "qsv-range", "qsv-format"] {
+            let rect = rt.presented(key).unwrap().0;
+            assert!(rect[1] >= bottom - 0.5, "{key}");
+            bottom = rect[1] + rect[3];
+        }
+        let [x, y, w, h] = rt.presented("qsv-matrix").unwrap().0;
+        let (x, y) = (x + w - 46.0, y + h / 2.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(&mut rt);
+        assert!(rt.state.cfg.qsv_color.bt601);
+        assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|v| v.starts_with("BT.601 gives"))));
+        rt.state.cfg.qsv_color.full_range = true;
+        rt.state.cfg.encoder_backend = EncoderBackend::Nvenc;
+        settle(&mut rt);
+        assert!(rt.find("qsv-matrix").is_none());
+        rt.state.cfg.encoder_backend = EncoderBackend::Auto;
+        settle(&mut rt);
+        assert!(rt.find("qsv-range").is_some());
+        assert!(rt.state.cfg.qsv_color.full_range);
+        rt.click("nav-Stream-Desktop");
+        settle(&mut rt);
+        assert!(rt.find("stream-desktop").is_some());
+        assert!(rt.find("qsv-format").is_none());
+    }
+
+    #[test]
     fn streaming_sidebar_expands_and_finder_switches_tabs() {
         use rune::Key;
         let mut rt = scene("stream");

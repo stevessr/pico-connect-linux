@@ -45,6 +45,7 @@ pub struct Settings {
     pub capture_source: CaptureSource,
     pub desktop_fps: u32,
     pub desktop_dynamic_resolution: bool,
+    pub qsv_color: pico_connect_linux::media::encoder::QsvColor,
     pub desktop_bitrate_kbps: u32,
     pub vr_width: u32,
     pub vr_height: u32,
@@ -140,6 +141,7 @@ impl Settings {
             capture_source: c.capture_source,
             desktop_fps: c.desktop_fps,
             desktop_dynamic_resolution: c.desktop_dynamic_resolution,
+            qsv_color: c.qsv_color,
             desktop_bitrate_kbps: c.desktop_bitrate_kbps,
             vr_width: c.vr_width,
             vr_height: c.vr_height,
@@ -220,6 +222,7 @@ impl Settings {
         c.capture_source = self.capture_source;
         c.desktop_fps = if self.desktop_fps == 0 { 0 } else { self.desktop_fps.clamp(30, 120) };
         c.desktop_dynamic_resolution=self.desktop_dynamic_resolution;
+        c.qsv_color = self.qsv_color;
         c.desktop_bitrate_kbps = self.desktop_bitrate_kbps.clamp(5_000, 100_000);
         c.vr_width = self.vr_width.clamp(320, 8192) & !1;
         c.vr_height = self.vr_height.clamp(320, 8192) & !1;
@@ -325,6 +328,7 @@ mod tests {
         let s = Settings {
             edge: PchEdge::Left,
             encoder_backend: EncoderBackend::Qsv,
+            qsv_color: pico_connect_linux::media::encoder::QsvColor { bt601: true, full_range: true, p010: true },
             encoder_gpu: Some("0000:00:02.0".into()),
             face_tracking_mode: FaceTrackingMode::LipsOnly,
             capture_source: CaptureSource::PipeWire,
@@ -350,6 +354,7 @@ mod tests {
     fn partial_or_unknown_fields_fall_back_to_defaults() {
         let s: Settings = serde_json::from_str(r#"{"vr_fps": 120, "future_option": 1}"#).unwrap();
         assert_eq!(s.vr_fps, 120);
+        assert_eq!(s.qsv_color, Default::default());
         assert!(s.auto_bitrate);
         assert!(!serde_json::from_str::<Settings>(r#"{"auto_bitrate":false}"#).unwrap().auto_bitrate);
         assert!(s.edge_capture);

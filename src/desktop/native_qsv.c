@@ -13,7 +13,7 @@ typedef struct {
     AVBufferRef *va, *qsv, *pool;
     AVCodecContext *codec;
     AVPacket *packet;
-    AVFrame *cached;
+    AVFrame *cached, *view;
     VADisplay display;
     VAConfigID config;
     VAContextID context;
@@ -26,6 +26,7 @@ typedef struct {
 void pico_qsv_close(PicoQsv *s) {
     if (!s) return;
     av_packet_free(&s->packet);
+    av_frame_free(&s->view);
     av_frame_free(&s->cached);
     avcodec_free_context(&s->codec);
     if (s->context != VA_INVALID_ID) vaDestroyContext(s->display, s->context);
@@ -42,10 +43,12 @@ void pico_qsv_close(PicoQsv *s) {
 #define REQUIRE(x) do { if (!(x)) { snprintf(error, 256, "failed: %s", #x); goto fail; } } while (0)
 
 PicoQsv *pico_qsv_open(const char *node, unsigned w, unsigned h, unsigned pad,
-                       unsigned rotation, int hevc, int fps, int kbps, char *error) {
+                       unsigned rotation, int hevc, int fps, int kbps,
+                       int bt601, int full, int p010, char *error) {
     PicoQsv *s = calloc(1, sizeof(*s));
     REQUIRE(s);
     s->config = s->context = s->input = VA_INVALID_ID;
+    REQUIRE(!p010 || hevc);
     s->width = w;
     s->height = h;
     s->rotation = rotation;
@@ -61,7 +64,7 @@ PicoQsv *pico_qsv_open(const char *node, unsigned w, unsigned h, unsigned pad,
     REQUIRE(s->pool);
     AVHWFramesContext *pool = (AVHWFramesContext *)s->pool->data;
     pool->format = AV_PIX_FMT_QSV;
-    pool->sw_format = AV_PIX_FMT_NV12;
+    pool->sw_format = p010 ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
     pool->width = FFALIGN(w + pad, 32);
     pool->height = FFALIGN(h, 32);
     pool->initial_pool_size = 8;
@@ -70,14 +73,19 @@ PicoQsv *pico_qsv_open(const char *node, unsigned w, unsigned h, unsigned pad,
     REQUIRE(enc);
     AVCodecContext *c = s->codec = avcodec_alloc_context3(enc);
     s->packet = av_packet_alloc();
-    REQUIRE(c && s->packet);
+    s->cached = av_frame_alloc();
+    s->view = av_frame_alloc();
+    REQUIRE(c && s->packet && s->cached && s->view);
     c->hw_frames_ctx = av_buffer_ref(s->pool);
     REQUIRE(c->hw_frames_ctx);
     c->width = w + pad;
     c->height = h;
     c->pix_fmt = AV_PIX_FMT_QSV;
-    c->colorspace = AVCOL_SPC_BT709;
-    c->color_range = AVCOL_RANGE_MPEG;
+    c->colorspace = bt601 ? AVCOL_SPC_SMPTE170M : AVCOL_SPC_BT709;
+    c->color_primaries = AVCOL_PRI_BT709;
+    c->color_trc = AVCOL_TRC_BT709;
+    c->color_range = full ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+    if (p010) CHECK_AV(av_opt_set(c->priv_data, "profile", "main10", 0));
     c->time_base = (AVRational){1, fps};
     c->framerate = (AVRational){fps, 1};
     c->bit_rate = c->rc_max_rate = (int64_t)kbps * 1000;
@@ -131,18 +139,19 @@ fail:
 
 int pico_qsv_frame(PicoQsv *s, int fd, unsigned w, unsigned h, unsigned stride,
                    unsigned drm, int idr, const uint8_t **data, char *error) {
-    AVFrame *va = av_frame_alloc(), *q = av_frame_alloc();
+    // Reuse both descriptors. send_frame retains its own references; the
+    // cached QSV surface remains valid during idle heartbeats and IDRs.
+    AVFrame *va = s->view, *q = s->cached;
     VABufferID buffer = VA_INVALID_ID;
     int result = -1;
-    REQUIRE(va && q);
     if (fd < 0) {
         // The compositor may already own the RGB buffer. Repeat only the
-        // last completed NV12 surface, retaining a GPU reference, not pixels.
-        REQUIRE(s->cached);
-        CHECK_AV(av_frame_ref(q, s->cached));
+        // last completed YUV surface, retaining a GPU reference, not pixels.
+        REQUIRE(q->hw_frames_ctx);
         goto submit;
     }
     if (import_rgb(s, fd, w, h, stride, drm, error)) goto fail;
+    av_frame_unref(q);
     CHECK_AV(av_hwframe_get_buffer(s->pool, q, 0));
     va->format = AV_PIX_FMT_VAAPI;
     CHECK_AV(av_hwframe_map(va, q, AV_HWFRAME_MAP_WRITE | AV_HWFRAME_MAP_DIRECT));
@@ -153,7 +162,12 @@ int pico_qsv_frame(PicoQsv *s, int fd, unsigned w, unsigned h, unsigned stride,
     p.output_region = &region;
     p.output_background_color = 0xff000000;
     p.rotation_state = s->rotation;
-    p.output_color_standard = VAProcColorStandardBT709;
+    p.output_color_standard = s->codec->colorspace == AVCOL_SPC_BT709
+        ? VAProcColorStandardBT709 : VAProcColorStandardBT601;
+    p.input_color_properties.color_range = VA_SOURCE_RANGE_FULL;
+    p.output_color_properties.color_range = s->codec->color_range == AVCOL_RANGE_JPEG
+        ? VA_SOURCE_RANGE_FULL : VA_SOURCE_RANGE_REDUCED;
+    p.filter_flags = VA_FILTER_SCALING_FAST;
     CHECK_VA(vaCreateBuffer(s->display, s->context, VAProcPipelineParameterBufferType,
                             sizeof(p), 1, &p, &buffer));
     CHECK_VA(vaBeginPicture(s->display, s->context, dst));
@@ -163,12 +177,13 @@ int pico_qsv_frame(PicoQsv *s, int fd, unsigned w, unsigned h, unsigned stride,
     CHECK_VA(vaSyncSurface(s->display, dst));
     q->width = s->codec->width;
     q->height = s->codec->height;
-    av_frame_free(&s->cached);
-    s->cached = av_frame_clone(q);
-    REQUIRE(s->cached);
 submit:
+    q->colorspace = s->codec->colorspace;
+    q->color_range = s->codec->color_range;
+    q->color_primaries = s->codec->color_primaries;
+    q->color_trc = s->codec->color_trc;
     q->pts = s->pts++;
-    if (idr) q->pict_type = AV_PICTURE_TYPE_I;
+    q->pict_type = idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     CHECK_AV(avcodec_send_frame(s->codec, q));
     av_packet_unref(s->packet);
     int received = avcodec_receive_packet(s->codec, s->packet);
@@ -178,7 +193,6 @@ submit:
     result = s->packet->size;
 fail:
     if (buffer != VA_INVALID_ID) vaDestroyBuffer(s->display, buffer);
-    av_frame_free(&q);
-    av_frame_free(&va);
+    av_frame_unref(va);
     return result;
 }

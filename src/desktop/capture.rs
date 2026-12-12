@@ -620,7 +620,7 @@ pub fn spawn_desktop_video_streamer(
         #[cfg(native_qsv)]
         if matches!(capture_source, CaptureSource::Auto | CaptureSource::Screencopy)
             && cfg.backend == EncoderBackend::Qsv && cfg.device.is_some()
-            && !cfg.bit_depth_10 && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
+            && (cfg.codec == VideoCodecType::KH265 || (!cfg.bit_depth_10 && cfg.codec == VideoCodecType::KH264))
             && super::niri::active() && std::env::var_os("PICO_PW_NODE").is_none()
             && ["PICO_NATIVE_DESKTOP", "PICO_NATIVE_DMABUF", "PICO_QSV_DMABUF"]
                 .iter().all(|key| std::env::var_os(key).is_none_or(|v| v != "0"))

@@ -41,6 +41,21 @@ pub enum CaptureSource {
     TestPattern,
 }
 
+/// Preferences for the native Intel desktop path, independent of VR and HDR.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct QsvColor {
+    pub bt601: bool,
+    pub full_range: bool,
+    pub p010: bool,
+}
+
+impl QsvColor {
+    pub fn ten_bit(self, backend: EncoderBackend, codec: VideoCodecType, modern: bool) -> bool {
+        self.p010 && modern && backend == EncoderBackend::Qsv && codec == VideoCodecType::KH265
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VideoEncoderConfig {
     pub width: u32,
@@ -53,6 +68,7 @@ pub struct VideoEncoderConfig {
     pub device: Option<String>,
     pub gop: u32,
     pub bit_depth_10: bool,
+    pub qsv_color: QsvColor,
 }
 
 /// Whether an Annex-B access unit holds a random-access picture (H.264 IDR, H.265 IRAP).
@@ -84,6 +100,7 @@ impl Default for VideoEncoderConfig {
             device: None,
             gop: 60,
             bit_depth_10: false,
+            qsv_color: QsvColor::default(),
         }
     }
 }
@@ -1040,6 +1057,19 @@ pub(crate) fn spawn_rate_controlled_encoder<M: Send + Sync + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qsv_p010_requires_opt_in_modern_hevc() {
+        use EncoderBackend::{Qsv, Nvenc};
+        use VideoCodecType::{KH264, KH265};
+        let color = QsvColor { p010: true, ..Default::default() };
+        assert!(color.ten_bit(Qsv, KH265, true));
+        assert!(!color.ten_bit(Qsv, KH265, false));
+        assert!(!color.ten_bit(Qsv, KH264, true));
+        assert!(!color.ten_bit(Nvenc, KH265, true));
+        assert!(!QsvColor::default().ten_bit(Qsv, KH265, true));
+    }
+
 
     #[tokio::test]
     #[ignore = "requires FFmpeg with libx264"]
