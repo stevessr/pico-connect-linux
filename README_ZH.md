@@ -106,6 +106,7 @@ programs.pico-connect-linux = {
 
 - 「串流 → 配置 → 编码 GPU 与格式」会在后台用 FFmpeg 试编码。点击显卡和编码器所在行的格式即可选择，或在「自动」行选择格式。重启服务后生效。更换驱动或设备后可点「重新检测」。检测只验证短测试画面，不保证目标分辨率和帧率。命令行示例：`--encoder qsv --encoder-gpu 0000:00:02.0`，也可指定 `/dev/dri/renderD128`。自动模式在启动时按 NVENC、QSV、VA-API、CPU 的顺序试编码所选格式；指定显卡后不会改选其他显卡。探测超时或全部失败时保留原有回退策略。选择编码 GPU 不会更改桌面采集设备。QSV 需要支持相应编码格式的 Intel 显卡、驱动及 FFmpeg；若 HEVC 播放卡顿，请尝试 H.264（头显显示为 AVC）。
 - 在 niri 下，H.264 / HEVC 的 QSV 桌面默认尝试 DMA-BUF → VA VPP → QSV。需安装 PipeWire、libva、libavcodec、libavutil 开发包后构建，且合成器与 QSV 使用同一 Intel 渲染节点。日志出现 `direct QSV surface active` 才表示已启用；不支持时回退到外部编码器。`PICO_QSV_DMABUF=0` 可禁用。
+- 原生 QSV 在未旋转的横屏上以超过 60 FPS 串流 HEVC 时优先尝试低功耗编码。出错时先以新 IDR 重启常规原生路径，再考虑回退到外部编码器。设置 `PICO_QSV_LOW_POWER=0` 可跳过低功耗尝试。
 - 在「串流 → 配置 → 编码 GPU 与格式」下方，选择 Intel QSV 或自动后，可为原生 QSV 桌面选择 BT.709 / BT.601 矩阵、有限 / 全范围和 NV12 / P010，重启服务后生效。默认 BT.709、有限范围、NV12。命令行开关：`--qsv-bt601`、`--qsv-full-range`、`--qsv-p010`。P010 是 HEVC Main10 SDR，不是 HDR；10.x 协议或 H.264 保留 8 位。色彩矩阵与范围设置仅用于原生路径，不改变 VR。
 - 在「编码 GPU 与格式 → 编码测速」中可手动测试单项，或按顺序测试全部兼容组合。每项使用 FFmpeg 合成 120 帧 1080p60 动态画面（20 Mbps），显示含启动开销的平均吞吐量。测速不读取桌面、不更改设置；会占用 CPU / GPU，建议暂停串流后比较。结果不代表原生 DMA-BUF 链路或头显帧率。
 - 按 **Ctrl+K** 跨页搜索设置，支持中英文关键词。用 **↑ / ↓** 选择、**Enter** 跳转、**Esc** 关闭。**Ctrl+1 至 7** 切换页面。

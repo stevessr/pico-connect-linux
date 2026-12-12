@@ -136,7 +136,8 @@ pub(super) struct Capture {
 // missed slot or idle damage wait instead of issuing catch-up requests.
 fn advance_slot(previous: Instant, interval: Duration, now: Instant) -> Instant {
     let due = previous + interval;
-    if now.saturating_duration_since(due) < interval / 2 { due } else { now }
+    let late = now.saturating_duration_since(due);
+    if late >= interval { now } else { due + late.saturating_sub(interval / 2) }
 }
 
 // With QSV, take two more fresh samples after startup or a damage wakeup.
@@ -381,6 +382,10 @@ mod tests {
             slot = advance_slot(slot, period, slot + period + Duration::from_micros(150));
             assert_eq!(slot, start + period * n);
         }
+        // A 3/4-slot overrun should not throw away the entire next slot.
+        // Still leave half a frame between requests, never a catch-up burst.
+        let late = slot + period + period * 3 / 4;
+        assert_eq!(advance_slot(slot, period, late) + period, late + period / 2);
         let resumed = slot + Duration::from_secs(2);
         assert_eq!(advance_slot(slot, period, resumed), resumed);
     }

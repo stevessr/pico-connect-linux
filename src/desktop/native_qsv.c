@@ -44,7 +44,7 @@ void pico_qsv_close(PicoQsv *s) {
 
 PicoQsv *pico_qsv_open(const char *node, unsigned w, unsigned h, unsigned pad,
                        unsigned rotation, int hevc, int fps, int kbps,
-                       int bt601, int full, int p010, char *error) {
+                       int bt601, int full, int p010, int low_power, char *error) {
     PicoQsv *s = calloc(1, sizeof(*s));
     REQUIRE(s);
     s->config = s->context = s->input = VA_INVALID_ID;
@@ -92,6 +92,11 @@ PicoQsv *pico_qsv_open(const char *node, unsigned w, unsigned h, unsigned pad,
     c->rc_buffer_size = FFMAX(1000000, c->bit_rate * 2 / fps);
     c->gop_size = fps;
     c->max_b_frames = 0;
+    c->refs = 1;
+    // HEVC can emit generalized P/B pictures even with max_b_frames=0.
+    if (hevc && av_opt_find(c->priv_data, "gpb", NULL, 0, 0))
+        CHECK_AV(av_opt_set_int(c->priv_data, "gpb", 0, 0));
+    if (low_power) CHECK_AV(av_opt_set_int(c->priv_data, "low_power", 1, 0));
     s->last_packet_pts = AV_NOPTS_VALUE;
     CHECK_AV(av_opt_set(c->priv_data, "preset", "veryfast", 0));
     CHECK_AV(av_opt_set_int(c->priv_data, "async_depth", 1, 0));

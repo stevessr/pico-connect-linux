@@ -35,6 +35,7 @@ unsafe extern "C" {
         bt601: i32,
         full: i32,
         p010: i32,
+        low_power: i32,
         error: *mut c_char,
     ) -> *mut c_void;
     fn pico_qsv_frame(
@@ -59,7 +60,7 @@ impl Drop for Encoder {
 }
 
 impl Encoder {
-    fn open(cfg: &VideoEncoderConfig, pad: u32, rotation: u32) -> Result<Self> {
+    fn open(cfg: &VideoEncoderConfig, pad: u32, rotation: u32, low_power: bool) -> Result<Self> {
         ensure!(
             rotation < 4
                 && cfg.width <= 8192
@@ -85,6 +86,7 @@ impl Encoder {
                 i32::from(cfg.qsv_color.bt601),
                 i32::from(cfg.qsv_color.full_range),
                 i32::from(cfg.bit_depth_10),
+                i32::from(low_power),
                 error.as_mut_ptr(),
             )
         };
@@ -183,9 +185,68 @@ pub(super) fn run(
         .output_transform(output)
         .context("unknown transform")?;
     let rotation = super::capture::native_transform(&transform).context("unsupported rotation")?;
+    with_native_retry(
+        output,
+        low_power_enabled(cfg, rotation),
+        &stop,
+        |low_power| {
+            stream(
+                output, cfg, pad, rotation, low_power, &sender, &channel, package, &stop, keyframe,
+                index,
+            )
+        },
+    )
+}
+
+fn with_native_retry(
+    output: &str,
+    low_power: bool,
+    stop: &watch::Receiver<bool>,
+    mut attempt: impl FnMut(bool) -> Result<()>,
+) -> Result<()> {
+    // Some drivers accept low_power at open but reject a later GOP. Recreate
+    // the capture too: an idle display needs a fresh RGB frame for the IDR.
+    // Preserve the transport index and retry only once, never on shutdown.
+    if low_power {
+        match attempt(true) {
+            Ok(()) => return Ok(()),
+            Err(_) if *stop.borrow() || stop.has_changed().is_err() => return Ok(()),
+            Err(err) => {
+                tracing::warn!(%output, %err, "retrying native QSV without low_power request")
+            }
+        }
+    }
+    attempt(false)
+}
+
+fn low_power_enabled(cfg: &VideoEncoderConfig, rotation: u32) -> bool {
+    prefer_low_power(cfg, rotation)
+        && std::env::var_os("PICO_QSV_LOW_POWER").is_none_or(|v| v != "0")
+}
+
+// Rotated portrait HEVC can return Invalid FrameType mid-stream in VDEnc.
+// Only prefer it where it has shown a throughput benefit over regular QSV.
+fn prefer_low_power(cfg: &VideoEncoderConfig, rotation: u32) -> bool {
+    cfg.codec == VideoCodecType::KH265 && cfg.fps > 60 && rotation == 0 && cfg.width >= cfg.height
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream(
+    output: &str,
+    cfg: &VideoEncoderConfig,
+    pad: u32,
+    rotation: u32,
+    low_power: bool,
+    sender: &PeerSender,
+    channel: &AtomicU8,
+    package: VideoPacketFormat,
+    stop: &watch::Receiver<bool>,
+    keyframe: &mut mpsc::Receiver<()>,
+    index: &mut u32,
+) -> Result<()> {
     let node = cfg.device.as_deref().context("missing QSV device")?;
     let mut cap = Capture::open_qsv(output, cfg.fps, node, false)?;
-    let mut encoder = Encoder::open(cfg, pad, rotation)?;
+    let mut encoder = Encoder::open(cfg, pad, rotation, low_power)?;
     let mut last_channel = 0;
     let mut need_idr = true;
     let mut report = Instant::now();
@@ -248,7 +309,7 @@ pub(super) fn run(
         let key = is_keyframe_au(cfg.codec, au);
         ensure!(!need_idr || key, "QSV did not honor forced IDR");
         if !started {
-            info!(%output,%node,rotation,width=cfg.width,height=cfg.height,pad,fps=cfg.fps,codec=?cfg.codec,
+            info!(%output,%node,rotation,low_power,width=cfg.width,height=cfg.height,pad,fps=cfg.fps,codec=?cfg.codec,
                 format=if cfg.bit_depth_10 {"P010"} else {"NV12"},
                 matrix=if cfg.qsv_color.bt601 {"BT.601"} else {"BT.709"},
                 full_range=cfg.qsv_color.full_range,
@@ -286,6 +347,47 @@ pub(super) fn run(
 mod tests {
     use super::*;
     #[test]
+    fn failed_low_power_retries_once_unless_stopped() {
+        let (tx, stop) = watch::channel(false);
+        let mut modes = Vec::new();
+        let result = with_native_retry("test", true, &stop, |lp| {
+            modes.push(lp);
+            anyhow::bail!("encoder failure")
+        });
+        assert!(result.is_err());
+        assert_eq!(modes, [true, false]);
+        modes.clear();
+        with_native_retry("test", true, &stop, |lp| {
+            modes.push(lp);
+            tx.send(true).unwrap();
+            anyhow::bail!("stopped")
+        })
+        .unwrap();
+        assert_eq!(modes, [true]);
+    }
+
+    #[test]
+    fn low_power_is_limited_to_fast_landscape_hevc() {
+        let mut cfg = VideoEncoderConfig {
+            width: 1728,
+            height: 1080,
+            fps: 120,
+            codec: VideoCodecType::KH265,
+            ..Default::default()
+        };
+        assert!(prefer_low_power(&cfg, 0));
+        assert!(!prefer_low_power(&cfg, 1));
+        cfg.width = 900;
+        assert!(!prefer_low_power(&cfg, 0));
+        cfg.width = 1728;
+        cfg.fps = 60;
+        assert!(!prefer_low_power(&cfg, 0));
+        cfg.fps = 120;
+        cfg.codec = VideoCodecType::KH264;
+        assert!(!prefer_low_power(&cfg, 0));
+    }
+
+    #[test]
     fn rejects_unsupported_modes_before_device_open() {
         let mut cfg = VideoEncoderConfig {
             width: 900,
@@ -303,7 +405,10 @@ mod tests {
             cfg.bit_depth_10 = depth;
             cfg.codec = codec;
             assert_eq!(
-                Encoder::open(&cfg, 0, rotation).err().unwrap().to_string(),
+                Encoder::open(&cfg, 0, rotation, false)
+                    .err()
+                    .unwrap()
+                    .to_string(),
                 "unsupported QSV mode"
             );
         }
@@ -376,6 +481,8 @@ mod tests {
     #[ignore = "needs a named Wayland output and matching Intel render node"]
     fn live_qsv_dmabuf() -> Result<()> {
         let output = std::env::var("PICO_PROBE_OUTPUT")?;
+        let fps = std::env::var("PICO_PROBE_FPS").map_or(Ok(60), |value| value.parse::<u32>())?;
+        ensure!((15..=144).contains(&fps), "probe fps outside QSV range");
         let (_, device) =
             crate::media::gpu::resolve_gpu(crate::media::encoder::EncoderBackend::Qsv, None)?;
         let rotation = super::super::capture::native_transform(
@@ -398,15 +505,16 @@ mod tests {
                 width,
                 height,
                 device: device.clone(),
-                fps: 60,
+                fps,
                 bitrate_kbps: 4000,
                 codec,
                 bit_depth_10,
                 ..Default::default()
             };
             let pad = 0;
-            let mut cap = Capture::open_qsv(&output, 60, device.as_deref().unwrap(), true)?;
-            let mut encoder = Encoder::open(&cfg, pad, rotation)?;
+            let mut cap = Capture::open_qsv(&output, fps, device.as_deref().unwrap(), true)?;
+            let low_power = low_power_enabled(&cfg, rotation);
+            let mut encoder = Encoder::open(&cfg, pad, rotation, low_power)?;
             let start = Instant::now();
             let mut arrivals = Vec::new();
             let mut encode_times = Vec::new();
@@ -437,10 +545,15 @@ mod tests {
             gaps.sort_unstable();
             encode_times.sort_unstable();
             eprintln!(
-                "{output} {codec:?} ten_bit={bit_depth_10} {width}x{height}+{pad} DMA-BUF fps={:.2} p95_us={} encode_p95_us={} over25ms={}/{} keys={keys}",
+                "{output} {codec:?} ten_bit={bit_depth_10} {width}x{height}+{pad} DMA-BUF low_power={low_power} target={fps} fps={:.2} p95_us={} encode_p95_us={} over_budget={}/{} over25ms={}/{} keys={keys}",
                 arrivals.len() as f64 / start.elapsed().as_secs_f64(),
                 gaps[gaps.len() * 95 / 100],
                 encode_times[encode_times.len() * 95 / 100],
+                encode_times
+                    .iter()
+                    .filter(|&&n| n * u128::from(fps) > 1_000_000)
+                    .count(),
+                encode_times.len(),
                 gaps.iter().filter(|&&n| n > 25000).count(),
                 gaps.len()
             );
