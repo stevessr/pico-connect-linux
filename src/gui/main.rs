@@ -720,6 +720,30 @@ mod tests {
     }
 
     #[test]
+    fn virtual_display_section_has_its_own_jump_and_compact_controls() {
+        let mut rt = scene("p4u");
+        settle(&mut rt);
+        rt.click("jump-desktop-virtual");
+        settle(&mut rt);
+        let panel = element(&rt, "desktop-virtual").rect;
+        assert!((panel[1] - SECTION_INSET).abs() < 2.0, "{panel:?}");
+        for key in ["virtual-preset-1920-1080", "new-virtual-display", "p4u-vdisp-max-trigger"] {
+            let rect = element(&rt, key).rect;
+            assert!(rect[1] >= panel[1] && rect[1] + rect[3] <= panel[1] + panel[3], "{key}");
+        }
+        assert!(rt.find("virtual-width").is_none());
+        if pico_connect_linux::desktop::backend::primary().name() == "niri" {
+            rt.click("virtual-options");
+            settle(&mut rt);
+            assert!(rt.find("virtual-width").is_some());
+            assert!(rt.find("virtual-height").is_some());
+            rt.click("virtual-options");
+            settle(&mut rt);
+            assert!(rt.find("virtual-width").is_none());
+        }
+    }
+
+    #[test]
     fn display_rates_are_per_output_and_keep_fractional_hertz() {
         let mut rt = scene("p4u");
         settle(&mut rt);

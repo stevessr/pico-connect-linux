@@ -102,12 +102,6 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
             primary_options.push((primary_current.clone(), format!("{} · {}", name, s.t("未检测到", "Not detected"))));
         }
     }
-    let mut count_options: Vec<(String,String)> = [1usize,2,3,4,5,6,8,10,12,16,24,31]
-        .into_iter().map(|n| (n.to_string(), n.to_string())).collect();
-    let count_current = c.max_virtual_displays.to_string();
-    if !count_options.iter().any(|(id,_)| id == &count_current) {
-        count_options.push((count_current.clone(), count_current.clone()));
-    }
     let mut touch_options = vec![
         ("adaptive".to_owned(), s.t("按屏幕自适应", "Adapt to target display").to_owned()),
         ("primary".to_owned(), s.t("主显示器 / 环境变量", "Primary / environment").to_owned()),
@@ -122,10 +116,6 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
         touch_options.push((touch_current.clone(), format!("{} · {}", c.touch_output.as_deref().unwrap_or_default(), s.t("未检测到", "Not detected"))));
     }
     let mut settings_rows = vec![
-        explained(k, s.t("虚拟显示器数量上限", "Maximum virtual displays"), s.t("这是服务端上限，头显应用与合成器实际支持的数量可能更低。", "Server-side limit; headset and compositor limits may be lower."),
-            select_owned(s, k, layer, "p4u-vdisp-max", count_options, &count_current, |s, id| {
-                if let Ok(n) = id.parse::<usize>() { s.cfg.max_virtual_displays = n.clamp(1,31); }
-            })),
         item(k, s.t("主显示器", "Primary output"),
             select_owned(s, k, layer, "p4u-primary-output", primary_options, &primary_current, |s, id| {
                 s.cfg.primary_display = id.strip_prefix("output:").map(str::to_owned);
@@ -142,7 +132,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
                 if id != "primary" && s.cfg.touch_enabled.is_none() { s.cfg.touch_enabled = Some(true); }
             })),
     ];
-    if pico_connect_linux::desktop::backend::primary().name() != "niri" { settings_rows.truncate(2); }
+    if pico_connect_linux::desktop::backend::primary().name() != "niri" { settings_rows.truncate(1); }
     else if s.modern_protocol() { settings_rows.push(item(k, s.t("实验性 Niri 反向键鼠共享", "Experimental Niri reverse input"), switch(k, c.experimental_niri_pch, |s| s.cfg.experimental_niri_pch = !s.cfg.experimental_niri_pch))); }
     let settings = group(k, s.t("多屏与触控", "Multiple displays & touch"), Some(restart()), settings_rows);
     let keys = [("none", None, s.t("禁用", "Disabled")), ("esc", Some(1), "Esc"), ("backspace", Some(14), "Backspace"), ("enter", Some(28), "Enter"), ("tab", Some(15), "Tab"), ("back", Some(158), "Back")];
@@ -566,6 +556,16 @@ fn virtual_displays(s: &Gui, k: &Kit, layer: &mut Vec<El>, title: &str) -> El {
     if let Some((msg, ok)) = &s.st.display_resize_result {
         disp_rows.push(row_pad(muted(k, format!("{}: {msg}", if *ok { s.t("已应用", "Applied") } else { s.t("失败", "Failed") }))));
     }
+    let mut count_options: Vec<(String,String)> = [1usize,2,3,4,5,6,8,10,12,16,24,31]
+        .into_iter().map(|n| (n.to_string(), n.to_string())).collect();
+    let count_current = s.cfg.max_virtual_displays.to_string();
+    if !count_options.iter().any(|(id,_)| id == &count_current) {
+        count_options.push((count_current.clone(), count_current.clone()));
+    }
+    disp_rows.push(explained(k, s.t("虚拟显示器数量上限", "Maximum virtual displays"), s.t("重启服务后生效。这是服务端上限，头显应用与合成器实际支持的数量可能更低。", "Restart the service to apply. Server-side limit; headset and compositor limits may be lower."),
+            select_owned(s, k, layer, "p4u-vdisp-max", count_options, &count_current, |s, id| {
+                if let Ok(n) = id.parse::<usize>() { s.cfg.max_virtual_displays = n.clamp(1,31); }
+            })));
     group(k, title, None, disp_rows)
 }
 
