@@ -7,7 +7,6 @@
 #include <va/va_vpp.h>
 #include <stdlib.h>
 #include <stdio.h>
-#include <sys/stat.h>
 
 typedef struct {
     AVBufferRef *va, *qsv, *pool;
@@ -18,7 +17,8 @@ typedef struct {
     VAConfigID config;
     VAContextID context;
     VASurfaceID input;
-    ino_t inode;
+    VABufferID pipeline;
+    VARectangle region;
     unsigned width, height, rotation;
     int64_t pts, last_packet_pts;
 } PicoQsv;
@@ -29,6 +29,7 @@ void pico_qsv_close(PicoQsv *s) {
     av_frame_free(&s->view);
     av_frame_free(&s->cached);
     avcodec_free_context(&s->codec);
+    if (s->pipeline != VA_INVALID_ID) vaDestroyBuffer(s->display, s->pipeline);
     if (s->context != VA_INVALID_ID) vaDestroyContext(s->display, s->context);
     if (s->config != VA_INVALID_ID) vaDestroyConfig(s->display, s->config);
     if (s->input != VA_INVALID_ID) vaDestroySurfaces(s->display, &s->input, 1);
@@ -47,7 +48,7 @@ PicoQsv *pico_qsv_open(const char *node, unsigned w, unsigned h, unsigned pad,
                        int bt601, int full, int p010, int low_power, char *error) {
     PicoQsv *s = calloc(1, sizeof(*s));
     REQUIRE(s);
-    s->config = s->context = s->input = VA_INVALID_ID;
+    s->config = s->context = s->input = s->pipeline = VA_INVALID_ID;
     REQUIRE(!p010 || hevc);
     s->width = w;
     s->height = h;
@@ -110,12 +111,13 @@ fail:
 
 // The GBM allocation is stable until a mode change. PRIME imports borrow
 // the fd; the VA surface holds its own reference to the underlying object.
-static int import_rgb(PicoQsv *s, int fd, unsigned w, unsigned h, unsigned stride,
-                      unsigned drm, char *error) {
-    struct stat st;
-    REQUIRE(fstat(fd, &st) == 0);
+int pico_qsv_bind(PicoQsv *s, int fd, unsigned w, unsigned h, unsigned stride,
+                  unsigned drm, char *error) {
+    if (s->pipeline != VA_INVALID_ID) {
+        CHECK_VA(vaDestroyBuffer(s->display, s->pipeline));
+        s->pipeline = VA_INVALID_ID;
+    }
     if (s->input != VA_INVALID_ID) {
-        if (s->inode == st.st_ino) return 0;
         CHECK_VA(vaDestroySurfaces(s->display, &s->input, 1));
         s->input = VA_INVALID_ID;
     }
@@ -137,35 +139,12 @@ static int import_rgb(PicoQsv *s, int fd, unsigned w, unsigned h, unsigned strid
          {VAGenericValueTypePointer, {.p = &d}}}
     };
     CHECK_VA(vaCreateSurfaces(s->display, VA_RT_FORMAT_RGB32, w, h, &s->input, 1, attrs, 2));
-    s->inode = st.st_ino;
-    return 0;
-fail:
-    return -1;
-}
-
-int pico_qsv_frame(PicoQsv *s, int fd, unsigned w, unsigned h, unsigned stride,
-                   unsigned drm, int idr, const uint8_t **data, char *error) {
-    // Reuse both descriptors. send_frame retains its own references; the
-    // cached QSV surface remains valid during idle heartbeats and IDRs.
-    AVFrame *va = s->view, *q = s->cached;
-    VABufferID buffer = VA_INVALID_ID;
-    int result = -1;
-    if (fd < 0) {
-        // The compositor may already own the RGB buffer. Repeat only the
-        // last completed YUV surface, retaining a GPU reference, not pixels.
-        REQUIRE(q->hw_frames_ctx);
-        goto submit;
-    }
-    if (import_rgb(s, fd, w, h, stride, drm, error)) goto fail;
-    av_frame_unref(q);
-    CHECK_AV(av_hwframe_get_buffer(s->pool, q, 0));
-    va->format = AV_PIX_FMT_VAAPI;
-    CHECK_AV(av_hwframe_map(va, q, AV_HWFRAME_MAP_WRITE | AV_HWFRAME_MAP_DIRECT));
-    VASurfaceID dst = (VASurfaceID)(uintptr_t)va->data[3];
-    VARectangle region = {0, 0, s->width, s->height};
+    // Only the destination changes per frame (vaBeginPicture). Keep the
+    // pointed-to rectangle alive for the full VA parameter buffer lifetime.
+    s->region = (VARectangle){0, 0, s->width, s->height};
     VAProcPipelineParameterBuffer p = {0};
     p.surface = s->input;
-    p.output_region = &region;
+    p.output_region = &s->region;
     p.output_background_color = 0xff000000;
     p.rotation_state = s->rotation;
     p.output_color_standard = s->codec->colorspace == AVCOL_SPC_BT709
@@ -175,9 +154,31 @@ int pico_qsv_frame(PicoQsv *s, int fd, unsigned w, unsigned h, unsigned stride,
         ? VA_SOURCE_RANGE_FULL : VA_SOURCE_RANGE_REDUCED;
     p.filter_flags = VA_FILTER_SCALING_FAST;
     CHECK_VA(vaCreateBuffer(s->display, s->context, VAProcPipelineParameterBufferType,
-                            sizeof(p), 1, &p, &buffer));
+                            sizeof(p), 1, &p, &s->pipeline));
+    return 0;
+fail:
+    return -1;
+}
+
+int pico_qsv_frame(PicoQsv *s, int fresh, int idr, const uint8_t **data, char *error) {
+    // Reuse both descriptors. send_frame retains its own references; the
+    // cached QSV surface remains valid during idle heartbeats and IDRs.
+    AVFrame *va = s->view, *q = s->cached;
+    int result = -1;
+    if (!fresh) {
+        // The compositor may already own the RGB buffer. Repeat only the
+        // last completed YUV surface, retaining a GPU reference, not pixels.
+        REQUIRE(q->hw_frames_ctx);
+        goto submit;
+    }
+    REQUIRE(s->pipeline != VA_INVALID_ID);
+    av_frame_unref(q);
+    CHECK_AV(av_hwframe_get_buffer(s->pool, q, 0));
+    va->format = AV_PIX_FMT_VAAPI;
+    CHECK_AV(av_hwframe_map(va, q, AV_HWFRAME_MAP_WRITE | AV_HWFRAME_MAP_DIRECT));
+    VASurfaceID dst = (VASurfaceID)(uintptr_t)va->data[3];
     CHECK_VA(vaBeginPicture(s->display, s->context, dst));
-    CHECK_VA(vaRenderPicture(s->display, s->context, &buffer, 1));
+    CHECK_VA(vaRenderPicture(s->display, s->context, &s->pipeline, 1));
     CHECK_VA(vaEndPicture(s->display, s->context));
     // Fence before the compositor is allowed to reuse its single RGB buffer.
     CHECK_VA(vaSyncSurface(s->display, dst));
@@ -204,7 +205,6 @@ submit:
     *data = s->packet->data;
     result = s->packet->size;
 fail:
-    if (buffer != VA_INVALID_ID) vaDestroyBuffer(s->display, buffer);
     av_frame_unref(va);
     return result;
 }

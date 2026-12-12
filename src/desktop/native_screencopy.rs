@@ -98,7 +98,21 @@ impl Drop for Shm {
         unsafe { libc::munmap(self.ptr, self.len); }
     }
 }
-struct Dma { buffer: wl_buffer::WlBuffer, bo: GbmBo, spec: DmaSpec }
+#[cfg(native_qsv)]
+pub(super) struct QsvFrame<'a> {
+    pub allocation: u64,
+    pub fd: std::os::fd::BorrowedFd<'a>,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub fourcc: u32,
+}
+
+struct Dma {
+    buffer: wl_buffer::WlBuffer, bo: GbmBo, spec: DmaSpec,
+    #[cfg(native_qsv)]
+    allocation: u64,
+}
 impl Drop for Dma { fn drop(&mut self) { self.buffer.destroy(); } }
 enum Buffer { Shm(Shm), Dma(Dma) }
 impl Buffer {
@@ -258,7 +272,14 @@ impl Capture {
         }
         params.destroy();
         let buffer = self.state.created.take().context(crate::i18n::tr("compositor rejected GBM DMA-BUF", "合成器拒绝 GBM DMA-BUF"))?;
-        Ok(Dma { buffer, bo, spec })
+        // Numeric fds can be reused, and Wayland object IDs are scoped to a
+        // single connection. Assign once per GBM allocation, never per frame.
+        #[cfg(native_qsv)]
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Ok(Dma { buffer, bo, spec,
+            #[cfg(native_qsv)]
+            allocation: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        })
     }
     fn select_buffer(&mut self) -> Result<()> {
         if let Some(spec) = self.state.dma && self.device.is_some()
@@ -284,7 +305,7 @@ impl Capture {
     // is submitted until the next paced call, after the VA fence. Events stay
     // on this private queue until the previous frame's state is reset.
     #[cfg(native_qsv)]
-    pub(super) fn prefetch_formats(&mut self) -> Result<()> {
+    fn prefetch_formats(&mut self) -> Result<()> {
         debug_assert!(self.pending.is_none() && self.prefetched.is_none());
         self.prefetched = Some(self.manager.capture_output(1, &self.output, &self.queue.handle(), ()));
         self.conn.flush()?;
@@ -297,7 +318,7 @@ impl Capture {
     pub(super) fn set_fps(&mut self, fps: u32) {
         self.interval = Duration::from_micros(1_000_000 / u64::from(fps.clamp(1, 144)));
     }
-    pub(super) fn next_with_timeout(&mut self, out: &mut PwFrame, timeout:i32) -> Result<bool> {
+    fn poll_ready(&mut self, timeout: i32) -> Result<bool> {
         if self.pending.is_none() {
             let due = self.request_slot + self.interval;
             let delay = due.saturating_duration_since(Instant::now());
@@ -343,6 +364,28 @@ impl Capture {
         }
         if let Some(p) = self.pending.take() { p.destroy(); }
         self.previous = true;
+        Ok(true)
+    }
+
+    // Borrow the actual GBM allocation until VPP has finished reading it.
+    // The next mutable capture call cannot overwrite it while borrowed.
+    #[cfg(native_qsv)]
+    pub(super) fn next_qsv(&mut self) -> Result<Option<QsvFrame<'_>>> {
+        if !self.poll_ready(10)? { return Ok(None); }
+        anyhow::ensure!(!self.state.inverted, "inverted QSV source");
+        self.prefetch_formats()?;
+        let Some(Buffer::Dma(b)) = &self.buffer else { bail!("QSV requires a DMA-BUF"); };
+        // make_dma validated single-plane linear storage and zero offset.
+        anyhow::ensure!(matches!(b.spec.fourcc, gbm::DRM_FORMAT_XRGB8888 | gbm::DRM_FORMAT_ARGB8888),
+            "QSV requires a linear RGB DMA-BUF");
+        Ok(Some(QsvFrame {
+            allocation: b.allocation, fd: b.bo.fd.as_fd(), width: b.spec.width,
+            height: b.spec.height, stride: b.bo.stride, fourcc: b.spec.fourcc,
+        }))
+    }
+
+    pub(super) fn next_with_timeout(&mut self, out: &mut PwFrame, timeout:i32) -> Result<bool> {
+        if !self.poll_ready(timeout)? { return Ok(false); }
         *out = match self.buffer.as_ref().context(crate::i18n::tr("ready without buffer", "采集帧已就绪但没有缓冲区"))? {
             Buffer::Shm(b) => PwFrame { pixels: b.ptr.cast(), len: b.len, width: b.spec.width, height: b.spec.height,
                 stride: b.spec.stride, fourcc: fourcc(b.spec.format).unwrap(), modifier: 0, offset: 0, fd: -1, damage: 1 },

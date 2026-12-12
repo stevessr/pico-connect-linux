@@ -1,6 +1,7 @@
 //! Wayland GBM -> VA VPP -> QSV. All live GPU handles belong to one worker.
 use super::{
-    capture::package_desktop_au_slice, gbm, native_desktop::PwFrame, native_screencopy::Capture,
+    capture::package_desktop_au_slice,
+    native_screencopy::{Capture, QsvFrame},
 };
 use crate::{
     media::{
@@ -13,6 +14,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::{
     ffi::{CStr, CString, c_char, c_void},
+    os::fd::AsRawFd,
     sync::{
         Arc,
         atomic::{AtomicU8, Ordering},
@@ -38,13 +40,18 @@ unsafe extern "C" {
         low_power: i32,
         error: *mut c_char,
     ) -> *mut c_void;
-    fn pico_qsv_frame(
+    fn pico_qsv_bind(
         s: *mut c_void,
         fd: i32,
         w: u32,
         h: u32,
         stride: u32,
         drm: u32,
+        error: *mut c_char,
+    ) -> i32;
+    fn pico_qsv_frame(
+        s: *mut c_void,
+        fresh: i32,
         idr: i32,
         data: *mut *const u8,
         error: *mut c_char,
@@ -52,10 +59,15 @@ unsafe extern "C" {
     fn pico_qsv_close(s: *mut c_void);
 }
 
-struct Encoder(*mut c_void);
+struct Encoder {
+    raw: *mut c_void,
+    input: Option<u64>,
+    #[cfg(test)]
+    bindings: usize,
+}
 impl Drop for Encoder {
     fn drop(&mut self) {
-        unsafe { pico_qsv_close(self.0) }
+        unsafe { pico_qsv_close(self.raw) }
     }
 }
 
@@ -95,36 +107,48 @@ impl Encoder {
             "{}",
             unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
         );
-        Ok(Self(ptr))
+        Ok(Self {
+            raw: ptr,
+            input: None,
+            #[cfg(test)]
+            bindings: 0,
+        })
     }
 
     // The packet belongs to this encoder until the next mutable call.
-    fn encode(&mut self, frame: Option<&PwFrame>, idr: bool) -> Result<Option<&[u8]>> {
-        let (fd, width, height, stride, fourcc) = if let Some(f) = frame {
-            ensure!(
-                f.fd >= 0
-                    && f.modifier == 0
-                    && f.offset == 0
-                    && matches!(
-                        f.fourcc,
-                        gbm::DRM_FORMAT_XRGB8888 | gbm::DRM_FORMAT_ARGB8888
-                    ),
-                "QSV requires a linear RGB DMA-BUF"
-            );
-            (f.fd, f.width, f.height, f.stride, f.fourcc)
-        } else {
-            (-1, 0, 0, 0, 0)
-        };
+    fn encode(&mut self, frame: Option<&QsvFrame<'_>>, idr: bool) -> Result<Option<&[u8]>> {
         let mut error = [0; 256];
+        // Rebind only when capture has replaced its backing allocation.
+        if let Some(f) = frame
+            && self.input != Some(f.allocation)
+        {
+            let rc = unsafe {
+                pico_qsv_bind(
+                    self.raw,
+                    f.fd.as_raw_fd(),
+                    f.width,
+                    f.height,
+                    f.stride,
+                    f.fourcc,
+                    error.as_mut_ptr(),
+                )
+            };
+            ensure!(
+                rc == 0,
+                "{}",
+                unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
+            );
+            self.input = Some(f.allocation);
+            #[cfg(test)]
+            {
+                self.bindings += 1;
+            }
+        }
         let mut data = std::ptr::null();
         let n = unsafe {
             pico_qsv_frame(
-                self.0,
-                fd,
-                width,
-                height,
-                stride,
-                fourcc,
+                self.raw,
+                i32::from(frame.is_some()),
                 i32::from(idr),
                 &mut data,
                 error.as_mut_ptr(),
@@ -146,27 +170,6 @@ impl Encoder {
             std::slice::from_raw_parts(data, n as usize)
         }))
     }
-}
-
-fn next_frame(cap: &mut Capture) -> Result<Option<PwFrame>> {
-    let mut frame = PwFrame {
-        pixels: std::ptr::null(),
-        len: 0,
-        width: 0,
-        height: 0,
-        stride: 0,
-        fourcc: 0,
-        modifier: 0,
-        offset: 0,
-        fd: -1,
-        damage: 0,
-    };
-    if !cap.next_with_timeout(&mut frame, 10)? {
-        return Ok(None);
-    }
-    ensure!(!cap.inverted(), "inverted QSV source");
-    cap.prefetch_formats()?;
-    Ok(Some(frame))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -285,7 +288,7 @@ fn stream(
             }
         }
         waiting = false;
-        let frame = next_frame(&mut cap)?;
+        let frame = cap.next_qsv()?;
         if frame.is_none()
             && ((!started && buffered == 0)
                 || (!need_idr && last_encode.elapsed() < Duration::from_secs(1)))
@@ -521,7 +524,7 @@ mod tests {
             let mut keys = 0;
             let mut requested = false;
             while start.elapsed() < Duration::from_secs(8) {
-                let Some(frame) = next_frame(&mut cap)? else {
+                let Some(frame) = cap.next_qsv()? else {
                     continue;
                 };
                 let force = !requested && arrivals.len() >= 75;
@@ -537,6 +540,11 @@ mod tests {
                     arrivals.push(Instant::now());
                 }
             }
+            ensure!(
+                encoder.bindings == 1,
+                "unexpected QSV rebinds: {}",
+                encoder.bindings
+            );
             ensure!(arrivals.len() > 80 && keys >= 2, "no sustained QSV stream");
             let mut gaps: Vec<_> = arrivals
                 .windows(2)
@@ -557,6 +565,23 @@ mod tests {
                 gaps.iter().filter(|&&n| n > 25000).count(),
                 gaps.len()
             );
+            // Recreate the capture with the same geometry and encoder. A reused
+            // fd must not leave VPP sampling the retired desktop allocation.
+            drop(cap);
+            let mut replacement =
+                Capture::open_qsv(&output, fps, device.as_deref().unwrap(), true)?;
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                ensure!(Instant::now() < deadline, "replacement capture timed out");
+                if let Some(frame) = replacement.next_qsv()? {
+                    let au = encoder
+                        .encode(Some(&frame), true)?
+                        .context("missing rebind IDR")?;
+                    ensure!(is_keyframe_au(codec, au), "rebind did not produce an IDR");
+                    assert_eq!(encoder.bindings, 2);
+                    break;
+                }
+            }
         }
         Ok(())
     }
