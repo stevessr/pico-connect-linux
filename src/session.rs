@@ -7067,7 +7067,7 @@ fn device_supports_eye_tracking(peer_name: Option<&str>) -> bool {
 /// Official PICO Connect (`DeviceUtil.c().ordinal() >= PICO4S_SERIES`) restricts AV1 decode to
 /// PICO 4 Ultra (`PICO4S_SERIES`) and newer (`PICO Space Pro`); older Neo 3 / PICO 4 / 4 Pro
 /// headsets do not support AV1 streaming.
-fn device_supports_av1(peer_name: Option<&str>) -> bool {
+pub fn device_supports_av1(peer_name: Option<&str>) -> bool {
     let Some(raw) = peer_name else {
         return true;
     };

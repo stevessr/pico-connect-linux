@@ -1,0 +1,232 @@
+//! One selection binds the format to a tested device and encoder.
+use pico_connect_linux::media::encoder::EncoderBackend;
+use pico_connect_linux::media::encoder_probe::{self, DeviceChoices, Format};
+use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
+use rune::{El, ScrollSpec, col, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, Dialog, Kit};
+
+use crate::state::{Event, Gui};
+use crate::ui;
+
+#[derive(Default)]
+pub struct Picker {
+    pub devices: Option<Vec<DeviceChoices>>,
+    pub scanning: bool,
+}
+
+fn refresh(s: &mut Gui) {
+    if s.encoder_picker.scanning || s.demo {
+        return;
+    }
+    s.encoder_picker.scanning = true;
+    let tx = s.core.tx.clone();
+    s.core.rt.spawn(async move {
+        let _ = tx.send(Event::Encoders(encoder_probe::detect().await));
+    });
+}
+
+fn backend_name(s: &Gui, backend: EncoderBackend) -> &'static str {
+    match backend {
+        EncoderBackend::Auto => s.t("自动", "Auto"),
+        EncoderBackend::Qsv => "Intel QSV",
+        EncoderBackend::Vaapi => "VA-API",
+        EncoderBackend::Nvenc => "NVENC",
+        EncoderBackend::Software => s.t("软件编码", "Software"),
+    }
+}
+
+fn format_name(format: Format) -> &'static str {
+    match format.codec {
+        VideoCodecType::KH265 if format.ten_bit => "HEVC 10-bit",
+        VideoCodecType::KH265 => "HEVC",
+        VideoCodecType::KAv1 => "AV1",
+        _ => "H.264 (AVC)",
+    }
+}
+
+fn current(s: &Gui) -> Format {
+    Format {
+        codec: s.cfg.codec,
+        ten_bit: s.modern_protocol() && s.cfg.effective_bit_depth() == 10,
+    }
+}
+
+fn allowed(s: &Gui, format: Format) -> bool {
+    (!format.ten_bit || s.modern_protocol())
+        && (format.codec != VideoCodecType::KAv1
+            || pico_connect_linux::session::device_supports_av1(s.peer_name()))
+}
+
+fn pick(s: &mut Gui, id: Option<String>, backend: EncoderBackend, format: Format) {
+    s.cfg.encoder_gpu = id;
+    s.cfg.encoder_backend = backend;
+    s.cfg.codec = format.codec;
+    s.cfg.bit_depth_10 = format.ten_bit;
+    s.clamp_bitrate();
+    s.open = None;
+}
+
+pub fn control(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
+    if s.open == Some("encoder-picker") {
+        dialog(s, k, layer);
+    }
+    let gpu = s
+        .cfg
+        .encoder_gpu
+        .as_deref()
+        .map(|id| format!("{} · ", id.strip_prefix("0000:").unwrap_or(id)))
+        .unwrap_or_default();
+    let label = format!(
+        "{gpu}{} · {}   ▾",
+        backend_name(s, s.cfg.encoder_backend),
+        format_name(current(s))
+    );
+    ui::item_row(
+        k,
+        s.t("编码 GPU 与格式", "GPU & encoding"),
+        Button::new(label)
+            .variant(ButtonVariant::Outline)
+            .on_press(|s: &mut Gui| {
+                s.open = Some("encoder-picker");
+                if s.encoder_picker.devices.is_none() {
+                    refresh(s);
+                }
+            })
+            .build(k)
+            .key("encoder-picker-trigger"),
+    )
+}
+
+fn choices(
+    s: &Gui,
+    k: &Kit,
+    id: Option<&String>,
+    backend: EncoderBackend,
+    formats: &[Format],
+) -> El {
+    let mut line = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .px(12.0)
+        .py(8.0)
+        .child(
+            text(backend_name(s, backend))
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base),
+        )
+        .child(spacer());
+    for (index, format) in Format::ALL.into_iter().enumerate() {
+        if !formats.contains(&format) || !allowed(s, format) {
+            continue;
+        }
+        let selected = s.cfg.encoder_backend == backend
+            && s.cfg.encoder_gpu.as_ref() == id
+            && current(s) == format;
+        let key = format!(
+            "encode-{}-{backend:?}-{index}",
+            id.map_or("default", String::as_str)
+        );
+        let gpu = id.cloned();
+        line = line.child(
+            Button::new(format_name(format))
+                .variant(if selected {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .on_press(move |s: &mut Gui| pick(s, gpu.clone(), backend, format))
+                .build(k)
+                .key(key),
+        );
+    }
+    line
+}
+
+fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
+    let picker = &s.encoder_picker;
+    let devices = picker.devices.as_deref().unwrap_or_default();
+    let mut list = col().w_full().px(16.0).pb(12.0).gap(14.0);
+    let formats: Vec<_> = Format::ALL
+        .into_iter()
+        .filter(|f| {
+            allowed(s, *f)
+                && devices
+                    .iter()
+                    .flat_map(|d| &d.encoders)
+                    .any(|e| e.formats.contains(f))
+        })
+        .collect();
+    if formats.is_empty() {
+        list = list.child(
+            Button::new(s.t("自动选择 GPU 和编码器", "Automatic GPU and encoder"))
+                .on_press(|s: &mut Gui| {
+                    s.cfg.encoder_gpu = None;
+                    s.cfg.encoder_backend = EncoderBackend::Auto;
+                    s.open = None;
+                })
+                .build(k)
+                .key("encode-auto"),
+        );
+        if !picker.scanning {
+            list = list.child(
+                ui::muted(
+                    k,
+                    s.t(
+                        "未检测到可用格式，请检查 FFmpeg 和驱动后重新检测。",
+                        "No usable formats. Check FFmpeg and GPU drivers, then rescan.",
+                    ),
+                )
+                .wrap(),
+            );
+        }
+    } else {
+        list = list.child(ui::group(
+            k,
+            "",
+            None,
+            vec![choices(s, k, None, EncoderBackend::Auto, &formats)],
+        ));
+        for device in devices {
+            let rows: Vec<_> = device
+                .encoders
+                .iter()
+                .filter(|e| e.formats.iter().any(|&f| allowed(s, f)))
+                .map(|e| choices(s, k, device.id.as_ref(), e.backend, &e.formats))
+                .collect();
+            if !rows.is_empty() {
+                list = list.child(ui::group(k, &device.label, None, rows).key(format!(
+                    "encoder-device-{}",
+                    device.id.as_deref().unwrap_or("cpu")
+                )));
+            }
+        }
+    }
+    let mut footer = row().w_full().center_y().gap(12.0);
+    if picker.scanning {
+        footer = footer
+            .child(ui::muted(k, s.t("正在试编码，请稍候…", "Testing encoders…")).role("status"));
+    } else {
+        footer = footer.child(
+            Button::new(s.t("重新检测", "Rescan"))
+                .variant(ButtonVariant::Ghost)
+                .on_press(refresh)
+                .build(k)
+                .key("encoder-rescan"),
+        );
+    }
+    footer = footer.child(spacer()).child(
+        Button::new(s.t("取消", "Cancel"))
+            .variant(ButtonVariant::Outline)
+            .on_press(|s: &mut Gui| s.open = None)
+            .build(k)
+            .key("encoder-cancel"),
+    );
+    Dialog::new("encoder-picker", s.t("选择 GPU、编码器与视频格式", "Choose GPU, encoder and video format"))
+        .description(s.t("点击格式即可选择。仅列出试编码通过且符合当前协议的格式，重启服务后生效。",
+            "Select a tested format compatible with the current protocol. Restart the service to apply."))
+        .open(true).width(720.0).height(520.0)
+        .on_close(|s: &mut Gui| s.open = None).close_label(s.t("关闭", "Close"))
+        .child(col().w_full().grow(1.0).shrink().min_h(0.0).scroll(ScrollSpec::default()).child(list).key("encoder-list"))
+        .footer(footer).build(k,layer);
+}

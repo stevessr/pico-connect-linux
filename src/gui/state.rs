@@ -71,6 +71,7 @@ impl Page {
 
 /// Results from background work, drained on the UI thread every frame.
 pub enum Event {
+    Encoders(Vec<pico_connect_linux::media::encoder_probe::DeviceChoices>),
     SteamVr(SteamVrStatus),
     SteamVrLogs(Vec<pico_connect_linux::vr::steamvr_logs::SteamVrLogSource>),
     Displays(Vec<DisplayInfo>),
@@ -115,7 +116,7 @@ pub struct Gui {
     pub toast: Option<Toast>,
 
     pub cfg: ServerConfig,
-    pub encoder_gpus: Vec<pico_connect_linux::media::gpu::EncoderGpu>,
+    pub encoder_picker: crate::pages::encoder_picker::Picker,
     pub bind_port: u16,
     pub enable_usb: bool,
     pub host_name: TextEdit,
@@ -197,7 +198,7 @@ impl Gui {
             vr_w_field: NumberFieldState::new(Some(cfg.vr_width as f64)),
             vr_h_field: NumberFieldState::new(Some(cfg.vr_height as f64)),
             cfg,
-            encoder_gpus: pico_connect_linux::media::gpu::encoder_gpus(),
+            encoder_picker: Default::default(),
             bind_port: DEFAULT_PORT,
             enable_usb: true,
             displays_edit: Vec::new(),

@@ -727,6 +727,10 @@ impl Gui {
         self.now = now;
         while let Ok(ev) = self.core.rx.try_recv() {
             match ev {
+                Event::Encoders(devices) => {
+                    self.encoder_picker.devices = Some(devices);
+                    self.encoder_picker.scanning = false;
+                }
                 Event::SteamVr(st) => {
                     self.steamvr = st;
                     self.steamvr_inflight = false;

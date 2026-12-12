@@ -2,6 +2,7 @@ mod curve;
 mod controllers;
 pub mod desktop;
 pub mod dpvr;
+pub mod encoder_picker;
 pub mod logs;
 pub mod overview;
 pub mod steamvr;

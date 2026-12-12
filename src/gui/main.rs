@@ -782,40 +782,87 @@ mod tests {
     }
 
     #[test]
-    fn quick_sync_selection_is_restart_bound_and_cpu_clears_gpu() {
+    fn encoder_picker_only_offers_tested_formats_and_preserves_auto() {
         use pico_connect_linux::media::encoder::EncoderBackend;
+        use pico_connect_linux::media::encoder_probe::{DeviceChoices, EncoderChoice, Format};
         let mut rt = scene("stream");
+        rt.state.encoder_picker.devices = Some(vec![DeviceChoices {
+            id: Some("intel".into()),
+            label: "Intel UHD".into(),
+            encoders: vec![EncoderChoice {
+                backend: EncoderBackend::Qsv,
+                formats: vec![Format::ALL[0]],
+            }],
+        }]);
         settle(&mut rt);
         rt.click("nav-Stream-Shared");
         settle(&mut rt);
-        rt.click("encoder-backend-trigger");
+        rt.click("encoder-picker-trigger");
         settle(&mut rt);
-        rt.click("encoder-backend-option-qsv");
+        assert!(rt.find("encode-intel-Qsv-1").is_none());
+        assert!(rt.find("encode-intel-Qsv-3").is_none());
+        assert!(rt.find("encode-intel-Vaapi-0").is_none());
+        assert!(rt.find("encode-default-Auto-0").is_some());
+        rt.click("encode-intel-Qsv-0");
         settle(&mut rt);
+        assert!(rt.state.open.is_none());
         assert_eq!(rt.state.cfg.encoder_backend, EncoderBackend::Qsv);
+        assert_eq!(rt.state.cfg.encoder_gpu.as_deref(), Some("intel"));
+        assert_eq!(rt.state.cfg.codec, Format::ALL[0].codec);
         assert_eq!(rt.state.pending_groups(), ["Encoding & packets"]);
-        assert!(rt.find("encoder-gpu-trigger").is_some());
-        let gpu = rt.state.encoder_gpus.iter()
-            .find(|g| g.supports(EncoderBackend::Qsv)).map(|g| g.id.clone());
-        if let Some(id) = gpu {
-            rt.click("encoder-gpu-trigger");
-            settle(&mut rt);
-            rt.click(&format!("encoder-gpu-option-{id}"));
-            settle(&mut rt);
-            assert_eq!(rt.state.cfg.encoder_gpu.as_ref(), Some(&id));
-        } else {
-            rt.state.cfg.encoder_gpu = Some("0000:00:02.0".into());
-        }
         let saved = settings::Settings::capture(&rt.state);
-        rt.click("encoder-backend-trigger");
+        rt.click("encoder-picker-trigger");
         settle(&mut rt);
-        rt.click("encoder-backend-option-cpu");
+        press(&mut rt, rune::Key::Escape);
+        assert!(settings::Settings::capture(&rt.state) == saved);
+        rt.click("encoder-picker-trigger");
         settle(&mut rt);
+        rt.click("encode-default-Auto-0");
+        settle(&mut rt);
+        assert_eq!(rt.state.cfg.encoder_backend, EncoderBackend::Auto);
         assert!(rt.state.cfg.encoder_gpu.is_none());
-        assert!(rt.find("encoder-gpu-trigger").is_none());
         saved.apply(&mut rt.state);
         assert_eq!(rt.state.cfg.encoder_gpu, saved.encoder_gpu);
         assert_eq!(rt.state.cfg.encoder_backend, EncoderBackend::Qsv);
+    }
+
+    #[test]
+    fn encoder_picker_filters_headset_limits_and_keeps_full_rows_in_bounds() {
+        use pico_connect_linux::media::encoder::EncoderBackend;
+        use pico_connect_linux::media::encoder_probe::{DeviceChoices, EncoderChoice, Format};
+        let mut rt = scene("stream");
+        rt.state.lang = Lang::Zh;
+        rt.state.cfg.app_version_name = Some(pico_connect_linux::session::DEFAULT_APP_VERSION.into());
+        rt.state.encoder_picker.devices = Some(vec![DeviceChoices {
+            id: Some("gpu".into()),
+            label: "GeForce RTX 4070 Max-Q / Mobile · NVIDIA · renderD129 · 01:00.0".into(),
+            encoders: vec![EncoderChoice {
+                backend: EncoderBackend::Nvenc,
+                formats: Format::ALL.to_vec(),
+            }],
+        }]);
+        settle(&mut rt);
+        rt.click("nav-Stream-Shared");
+        settle(&mut rt);
+        rt.click("encoder-picker-trigger");
+        settle(&mut rt);
+        let list = rt.presented("encoder-list").unwrap().0;
+        assert!(list[2] > 600.0 && list[3] > 240.0, "{list:?}");
+        for index in 0..4 {
+            let r = rt.presented(&format!("encode-gpu-Nvenc-{index}")).unwrap().0;
+            assert!(r[0] >= list[0] && r[0] + r[2] <= list[0] + list[2], "{r:?}");
+        }
+        rt.update(|s, _| {
+            s.cfg.app_version_name = Some("10.6.6".into());
+            s.st.connected_peer.as_mut().unwrap().hmd_name = "PICO 4".into();
+        });
+        settle(&mut rt);
+        assert!(rt.find("encode-gpu-Nvenc-2").is_none());
+        assert!(rt.find("encode-default-Auto-3").is_none());
+        assert!(rt.find("encode-gpu-Nvenc-3").is_none());
+        rt.click("encode-gpu-Nvenc-1");
+        assert!(!rt.state.cfg.bit_depth_10);
+        assert_eq!(rt.state.cfg.encoder_backend, EncoderBackend::Nvenc);
     }
 
     #[test]
