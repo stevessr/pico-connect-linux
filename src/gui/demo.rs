@@ -35,6 +35,10 @@ pub const SCENES: &[Scene] = &[
     }),
     ("stream", |s| s.page = Page::Stream),
     ("p4u", p4u),
+    ("p4u-binding", |s| {
+        p4u(s);
+        s.open = Some("map-r-a");
+    }),
     ("p4u-input", |s| {
         use pico_connect_linux::desktop::input::CONTROLLER_BUTTON_MASKS as MASKS;
         p4u(s);
@@ -83,8 +87,9 @@ pub fn fill(s: &mut Gui) {
     }];
     st.steamvr_driver_connected = true;
     st.pch_portal_status = String::new();
-    let disp = |id: &str, name: &str, x: f32, w: i32, h: i32| DisplayInfo {
+    let disp = |id: &str, name: &str, x: f32, w: i32, h: i32, refresh_rate_khz| DisplayInfo {
         display_id: id.into(),
+        refresh_rate_khz,
         display_name: name.into(),
         origin_x: x,
         origin_y: 0.0,
@@ -97,9 +102,9 @@ pub fn fill(s: &mut Gui) {
         ..Default::default()
     };
     st.displays = vec![
-        disp("DP-2", "DP-2", 0.0, 2560, 1440),
-        disp("HDMI-A-1", "HDMI-A-1", 2560.0, 1920, 1080),
-        disp("virtual-1", "Virtual 1", 4480.0, 1920, 1080),
+        disp("DP-2", "DP-2", 0.0, 2560, 1440, 165_000),
+        disp("HDMI-A-1", "HDMI-A-1", 2560.0, 1920, 1080, 59_940),
+        disp("virtual-1", "Virtual 1", 4480.0, 1920, 1080, 90_000),
     ];
     st.displays_revision = 1;
     st.logs = [

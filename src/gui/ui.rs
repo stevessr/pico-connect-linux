@@ -215,6 +215,21 @@ pub fn item_row(k: &Kit, label: &str, control: El) -> El {
         .child(control)
 }
 
+/// Raised, hoverable note. Keep the full text available to assistive technology.
+pub fn info(k: &Kit, hint: &str) -> El {
+    col().size(18.0, 22.0).items_start().child(
+        row().size(15.0, 15.0).radius(7.5).center()
+            .border(1.0, k.c.border_strong).hover_fill(k.c.hover)
+            .child(text("?").font(k.ty.text_xsmall_medium).color(k.c.text_muted))
+    ).label(hint.to_owned()).help(hint.to_owned()).help_delay(0.18)
+}
+
+pub fn explained(k: &Kit, label: &str, hint: &str, control: El) -> El {
+    row().w_full().min_h(48.0).px(16.0).py(8.0).gap(6.0).center_y()
+        .child(text(label.to_owned()).font(k.ty.ui).color(k.c.text_base).shrink().min_w(0.0).wrap())
+        .child(info(k, hint)).child(spacer()).child(control.label(label))
+}
+
 /// A setting whose control sits under its label (wide controls).
 pub fn item_block(k: &Kit, label: &str, trailing: Option<El>, control: El) -> El {
     let mut head = row()

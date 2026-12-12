@@ -137,7 +137,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
     let tracking = group(
         k,
         s.t("追踪", "Tracking"),
-        Some(crate::ui::tag(k, s.t("实时生效", "Live"))),
+        Some(crate::ui::info(k, s.t("实时生效", "Live"))),
         rows,
     );
 
@@ -172,7 +172,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
     let gestures = group(
         k,
         s.t("手势", "Gestures"),
-        Some(crate::ui::tag(k, s.t("实时生效", "Live"))),
+        Some(crate::ui::info(k, s.t("实时生效", "Live"))),
         flags
             .into_iter()
             .map(|(zh, en, on, flag)| {
@@ -449,7 +449,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
     let space_group = group(
         k,
         s.t("VR 空间与校准", "VR Space & Calibration"),
-        Some(crate::ui::tag(k, s.t("实时生效", "Live"))),
+        Some(crate::ui::info(k, s.t("实时生效", "Live"))),
         vec![
             item(
                 k,
@@ -587,7 +587,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
         ids.extend(vr.body_tracking.connected_tracker_ids.iter().copied());
         if let Some(req) = &s.st.motion_tracker_request { ids.extend(req.tracker_ids.iter().filter_map(|id| u32::try_from(*id).ok())); }
         ids.extend(vr.motion_trackers.roles.iter().flatten().copied());
-        body_card = body_card.child(mono(k,s.t("实验性实体追踪器映射：仅在 VR 与体感追踪开启时生效；坐标系待实机确认。","Experimental physical tracker mapping: active only during VR and body tracking; coordinate convention requires hardware validation.")));
+        body_card = body_card.child(row().center_y().gap(5.0).child(mono(k, s.t("实体追踪器映射", "Physical tracker mapping"))).child(crate::ui::info(k,s.t("实验性：仅在 VR 与体感追踪开启时生效；坐标系待实机确认。","Experimental physical tracker mapping: active only during VR and body tracking; coordinate convention requires hardware validation."))));
         for (slot,label) in labels.iter().enumerate() {
             let mut choices = vec![("body".to_owned(), s.t("身体骨骼（默认）","Body skeleton (default)").to_owned())];
             for id in &ids {

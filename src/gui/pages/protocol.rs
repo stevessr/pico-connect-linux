@@ -25,7 +25,6 @@ pub fn selector(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         _ => s.t("重启服务后生效", "Applies on restart").into(),
     };
     col().w_full().gap(4.0)
-        .child(text(s.t("协议版本", "Protocol version")).font(k.ty.small).color(k.c.text_muted))
+        .child(rune::row().gap(4.0).center_y().child(text(s.t("协议版本", "Protocol version")).font(k.ty.small).color(k.c.text_muted)).child(crate::ui::info(k, &detail)))
         .child(select_owned_width(s, k, layer, "global-protocol-version", options, current, 204.0, |s, id| s.select_protocol_version(id)).label(s.t("协议版本", "Protocol version")))
-        .child(text(detail).font(k.ty.small).color(k.c.text_muted))
 }

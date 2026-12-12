@@ -128,11 +128,11 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
     let logs=panel(k).w_full()
         .child(row().w_full().center_y().gap(8.0)
             .child(text(s.t("SteamVR 日志","SteamVR logs")).font(k.ty.body_medium).color(k.c.text_strong))
+            .child(crate::ui::info(k, s.t("每 2 秒刷新 · 每个来源保留最近 160 行 · 可选中文字复制","Refreshes every 2 seconds · latest 160 lines per source · select text to copy")))
             .child(Button::new(s.t("刷新","Refresh")).variant(ButtonVariant::Outline).on_press(|s:&mut Gui|s.poll_steamvr()).build(k)))
         .child(tabs)
         .child(text(detail).w_full().wrap().font(k.ty.ui).color(k.c.text_muted).selectable(true))
-        .child(col().w_full().border(1.0,k.c.border_weak).radius(8.0).clip_rounded(8.0).child(body))
-        .child(text(s.t("每 2 秒刷新 · 每个来源保留最近 160 行 · 可选中文字复制","Refreshes every 2 seconds · latest 160 lines per source · select text to copy")).font(k.ty.ui).color(k.c.text_muted));
+        .child(col().w_full().border(1.0,k.c.border_weak).radius(8.0).clip_rounded(8.0).child(body));
     page(k, "SteamVR", None, vec![
         ("vr-status", s.t("状态", "Status"), status),
         ("vr-driver", s.t("驱动", "Driver"), driver),

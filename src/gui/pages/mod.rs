@@ -1,3 +1,4 @@
+mod curve;
 mod controllers;
 pub mod desktop;
 pub mod dpvr;

@@ -9,7 +9,7 @@ use pico_connect_linux::vr::session::VrFrameSource;
 
 use crate::actions::VrChange;
 use crate::state::Gui;
-use crate::ui::{group, item, item_block, muted, page, row_pad, seg, select, select_owned, slider, slider_item, switch, tag};
+use crate::ui::{group, item, item_block, muted, page, explained, seg, select, select_owned, slider_item, switch, info};
 
 /// Per-eye render presets: (preset id, name, width, height).
 pub const VR_PRESETS: [(&str, &str, u32, u32); 10] = [
@@ -40,8 +40,8 @@ pub fn show_wifi_cap(s: &Gui) -> bool {
 
 pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
     let c = &s.cfg;
-    let restart = tag(k, s.t("重启服务后生效", "Applies on restart"));
-    let live = tag(k, s.t("实时生效", "Live"));
+    let restart = info(k, s.t("重启服务后生效", "Applies on restart"));
+    let live = info(k, s.t("实时生效", "Live"));
     let modern = s.modern_protocol();
     let sdk1067 = c.protocol_profile(s.peer_name()) == pico_connect_linux::session::ProtocolProfile::Sdk1067;
 
@@ -90,46 +90,43 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
             move |s, i| s.cfg.encoder_backend = backends[i],
         ),
     ));
-    enc_rows.push(item(
+    let packet = select(
+        s,
         k,
-        s.t("封装格式", "Packet format"),
-        select(
-            s,
-            k,
-            layer,
-            "packet",
-            if modern {
-                vec![("ext", "DynamicExtension".into()), ("dyn", "Dynamic".into()), ("raw", "Raw Annex-B".into())]
-            } else if sdk1067 {
-                vec![("dyn", "Dynamic · 48 B".into()), ("ext1067", s.t("DynamicExtension · 实验", "DynamicExtension · experimental").into()), ("raw", "Raw Annex-B".into())]
-            } else {
-                vec![("dyn", "Dynamic · 48 B".into()), ("raw", "Raw Annex-B".into())]
-            },
-            match c.headset_package_type(s.peer_name()) {
-                PackageType::KDynamicExtension if sdk1067 => "ext1067",
-                PackageType::KDynamicExtension => "ext",
-                PackageType::KDynamic => "dyn",
-                _ => "raw",
-            },
-            |s, v| {
-                s.cfg.experimental_1067_dynamic_extension = v == "ext1067";
-                s.cfg.package_type = match v {
-                    "ext" | "ext1067" => PackageType::KDynamicExtension,
-                    "dyn" => PackageType::KDynamic,
-                    _ => PackageType::KRaw,
-                }
-            },
-        ),
-    ));
-    if sdk1067 {
-        enc_rows.push(row_pad(muted(k, if c.experimental_1067_dynamic_extension && c.package_type == PackageType::KDynamicExtension {
+        layer,
+        "packet",
+        if modern {
+            vec![("ext", "DynamicExtension".into()), ("dyn", "Dynamic".into()), ("raw", "Raw Annex-B".into())]
+        } else if sdk1067 {
+            vec![("dyn", "Dynamic · 48 B".into()), ("ext1067", s.t("DynamicExtension · 实验", "DynamicExtension · experimental").into()), ("raw", "Raw Annex-B".into())]
+        } else {
+            vec![("dyn", "Dynamic · 48 B".into()), ("raw", "Raw Annex-B".into())]
+        },
+        match c.headset_package_type(s.peer_name()) {
+            PackageType::KDynamicExtension if sdk1067 => "ext1067",
+            PackageType::KDynamicExtension => "ext",
+            PackageType::KDynamic => "dyn",
+            _ => "raw",
+        },
+        |s, v| {
+            s.cfg.experimental_1067_dynamic_extension = v == "ext1067";
+            s.cfg.package_type = match v {
+                "ext" | "ext1067" => PackageType::KDynamicExtension,
+                "dyn" => PackageType::KDynamic,
+                _ => PackageType::KRaw,
+            }
+        },
+    );
+    let label = s.t("封装格式", "Packet format");
+    enc_rows.push(if sdk1067 {
+        explained(k, label, if c.experimental_1067_dynamic_extension && c.package_type == PackageType::KDynamicExtension {
             s.t("10.6.7 原生扩展封包实验模式：8-bit、基础 TLV。若头显拒绝或黑屏，停止串流并切回 Dynamic 48 B，再重启服务。",
                 "10.6.7 experimental extension framing: 8-bit, basic TLVs. If rejected or black-screened, stop streaming, select Dynamic 48 B and restart.")
         } else {
             s.t("10.6.7 兼容模式：8-bit，默认 Dynamic 48 B。可显式选择实验性 DynamicExtension。",
                 "10.6.7 compatibility: 8-bit, default Dynamic 48 B. Experimental DynamicExtension is available by explicit selection.")
-        })));
-    }
+        }, packet)
+    } else { item(k, label, packet) });
     let encoding = group(k, s.t("编码", "Encoding"), Some(restart.clone()), enc_rows);
 
     // ---- VR ---------------------------------------------------------------------------
@@ -220,49 +217,35 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
     };
     let max_mbps = c.max_vr_bitrate_kbps() / 1000;
     let mbps = (c.vr_bitrate_kbps / 1000).clamp(20, max_mbps);
-    let picks: Vec<u32> = BITRATE_PICKS
-        .iter()
-        .copied()
-        .filter(|m| *m <= max_mbps)
-        .collect();
-    let pick_labels: Vec<String> = picks.iter().map(|m| format!("{m}M")).collect();
-    let bitrate = col()
-        .gap(12.0)
-        .items_start()
-        .child(slider(
-            k,
-            s.t("双眼总码率上限", "Total stereo bitrate limit"),
-            "vr-bitrate",
-            mbps as f32,
-            20.0..=max_mbps as f32,
-            10.0,
-            format!("{mbps} Mbps"),
-            |s, v, _| s.cfg.vr_bitrate_kbps = v as u32 * 1000,
-        ))
-        .child(text(s.t("1200 Mbps 为实验性配置上限，非 Wi-Fi 实际吞吐保证。", "1200 Mbps is an experimental setting, not guaranteed Wi-Fi throughput.")).font(k.ty.small).color(k.c.text_muted))
-        .child(seg(
-            k,
-            &pick_labels,
-            picks.iter().position(|m| *m == mbps),
-            move |s, i| s.cfg.vr_bitrate_kbps = picks[i] * 1000,
-        ));
+    let mut picks: Vec<_> = (20..=max_mbps).step_by(10).collect();
+    if !picks.contains(&mbps) { picks.push(mbps); }
+    // Common presets first, then retain the full range of the previous slider.
+    picks.sort_by_key(|m| (!BITRATE_PICKS.contains(m), *m));
+    let bitrate = select_owned(s, k, layer, "vr-bitrate",
+        picks.into_iter().map(|m| (m.to_string(), format!("{m} Mbps"))).collect(),
+        &mbps.to_string(), |s, id| {
+            if let Ok(m) = id.parse::<u32>() {
+                s.cfg.vr_bitrate_kbps = (m * 1000).min(s.cfg.max_vr_bitrate_kbps());
+            }
+        });
     let sources = [
         VrFrameSource::Auto,
         VrFrameSource::SteamVrOnly,
         VrFrameSource::TestScene,
     ];
+    let wifi_label = s.t("无线 VR 初始总码率上限", "Wi-Fi VR initial total bitrate limit");
     let mut vr_rows = vec![
-        slider_item(k, s.t("无线 VR 初始总码率上限", "Wi-Fi VR initial total bitrate limit"),
+        explained(k, wifi_label, s.t("推荐从 120 Mbps 起步；1200 Mbps 为实验性上限，实际吞吐受 Wi-Fi 与编码器限制。USB 不使用此上限。", "Start at 120 Mbps; 1200 Mbps is experimental and actual throughput depends on Wi-Fi and the encoder. USB is not capped by this setting."),
+            crate::ui::slider(k, wifi_label,
             "p4u-wifi-cap", (c.p4u_tcp_max_bitrate_kbps / 1000) as f32, 20.0..=1200.0, 5.0,
                 format!("{} Mbps", c.p4u_tcp_max_bitrate_kbps / 1000),
-                |s, v, _| s.cfg.p4u_tcp_max_bitrate_kbps = v as u32 * 1000),
-        row_pad(muted(k, s.t("推荐从 120 Mbps 起步；1200 Mbps 为实验性上限，实际吞吐受 Wi-Fi 与编码器限制。USB 不使用此上限。", "Start at 120 Mbps; 1200 Mbps is experimental and actual throughput depends on Wi-Fi and the encoder. USB is not capped by this setting."))),
+                |s, v, _| s.cfg.p4u_tcp_max_bitrate_kbps = v as u32 * 1000)),
     ];
     if !show_wifi_cap(s) { vr_rows.clear(); }
     let vr = group(
         k,
         "VR",
-        Some(tag(k, s.t("码率和画面来源需重启服务", "Restart for bitrate and frame source"))),
+        Some(info(k, s.t("码率和画面来源需重启服务", "Restart for bitrate and frame source"))),
         { let mut rows = vec![
             item_block(k, s.t("单眼分辨率", "Per-eye resolution"), None, presets),
             item(
@@ -276,7 +259,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
                         }
                     }),
             ),
-            item_block(k, s.t("双眼总码率上限", "Total stereo bitrate limit"), None, bitrate),
+            explained(k, s.t("双眼总码率上限", "Total stereo bitrate limit"), s.t("1200 Mbps 为实验性配置上限，非 Wi-Fi 实际吞吐保证。", "1200 Mbps is experimental, not guaranteed Wi-Fi throughput."), bitrate).key("vr-bitrate"),
             item(
                 k,
                 s.t("画面来源", "Frame source"),
@@ -357,9 +340,8 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
                     })
                 },
             ),
-            item(k,s.t("动态分辨率（实验性）","Dynamic resolution (experimental)"),
+            explained(k,s.t("动态分辨率（实验性）","Dynamic resolution (experimental)"), s.t("仅原生 Niri/NVENC，使用支持的同宽高比模式；不改变系统显示模式，重启生效。","Native Niri/NVENC only; supported same-aspect modes, unchanged OS mode. Restart to apply."),
                 switch(k,c.desktop_dynamic_resolution,|s|s.cfg.desktop_dynamic_resolution=!s.cfg.desktop_dynamic_resolution)),
-            row_pad(muted(k,s.t("仅原生 Niri/NVENC，使用支持的同宽高比模式；不改变系统显示模式，重启生效。","Native Niri/NVENC only; supported same-aspect modes, unchanged OS mode. Restart to apply."))),
             item(
                 k,
                 s.t("头显刷新率同步", "Headset refresh sync"),
@@ -420,9 +402,12 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
                     s.cfg.super_resolution = !s.cfg.super_resolution
                 }),
             ),
-            item(
+            explained(
                 k,
-                s.t("无线 VR 动态码率", "Adaptive Wi-Fi VR bitrate"),
+                s.t("无线 VR 动态码率", "Adaptive Wi-Fi VR bitrate"), s.t(
+                "拥塞时自动降码率，双眼传输稳定后逐步升至总码率上限。关闭后固定在起始码率。USB 和 DP-VR 不受影响。",
+                "Back off on congestion, then increase toward the stereo limit while both eyes stream smoothly. Off fixes the starting rate. Does not affect USB or DP-VR.",
+            ),
                 live_switch(c.auto_bitrate, |s| {
                     s.cfg.auto_bitrate = !s.cfg.auto_bitrate;
                     if let Some(h) = &s.core.handle {
@@ -430,10 +415,6 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
                     }
                 }),
             ).key("adaptive-bitrate"),
-            row_pad(muted(k, s.t(
-                "拥塞时自动降码率，双眼传输稳定后逐步升至总码率上限。关闭后固定在起始码率。USB 和 DP-VR 不受影响。",
-                "Back off on congestion, then increase toward the stereo limit while both eyes stream smoothly. Off fixes the starting rate. Does not affect USB or DP-VR.",
-            ))),
             item(
                 k,
                 s.t("帧缓冲", "Frame buffer"),

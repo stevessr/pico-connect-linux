@@ -627,6 +627,74 @@ mod tests {
     }
 
     #[test]
+    fn controller_rotation_reveals_trigger_and_keyboard_maps_it() {
+        let mut rt = scene("p4u-input");
+        settle(&mut rt);
+        rt.click("jump-desktop-input");
+        settle(&mut rt);
+        let [x, y, w, h] = rt.presented("model-0").unwrap().0;
+        let (x, y) = (x + w * 0.25, y + h * 0.65);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 174.0, y);
+        rt.pointer_up(x + 174.0, y);
+        settle(&mut rt);
+        assert!(rt.find("hit-map-l-x").is_none());
+        assert!(rt.find("hit-map-r-a").is_some());
+        rt.click("hit-map-l-trigger");
+        settle(&mut rt);
+        rt.click("map-l-trigger-option-30");
+        settle(&mut rt);
+        assert_eq!(rt.state.cfg.desktop_input_tuning.as_ref().unwrap().left_buttons[3], 30);
+        assert!(rt.state.open.is_none());
+    }
+
+    #[test]
+    fn dragging_plot_updates_only_the_exponent() {
+        let mut rt = scene("p4u-input");
+        settle(&mut rt);
+        rt.click("jump-desktop-stick");
+        settle(&mut rt);
+        let [x, y, w, h] = rt.presented("stick-plot").unwrap().0;
+        let mut expected = rt.state.cfg.desktop_input_tuning.clone().unwrap();
+        let x = x + w * (1.0 + expected.stick_deadzone as f32) / 2.0;
+        rt.pointer_down(x, y + h * 0.6);
+        rt.pointer_move(x, y + h * 0.75);
+        rt.pointer_up(x, y + h * 0.75);
+        settle(&mut rt);
+        expected.stick_curve = 2.0;
+        assert_eq!(rt.state.cfg.desktop_input_tuning.as_ref(), Some(&expected));
+    }
+
+    #[test]
+    fn display_rates_are_per_output_and_keep_fractional_hertz() {
+        let mut rt = scene("p4u");
+        settle(&mut rt);
+        for label in ["DP-2   2560×1440 · 165 Hz", "HDMI-A-1   1920×1080 · 59.94 Hz", "virtual-1   1920×1080 · 90 Hz"] {
+            assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(label)), "{label}");
+        }
+    }
+
+    #[test]
+    fn stereo_dropdown_accepts_nonpreset_and_changes_limit() {
+        let mut rt = scene("stream");
+        rt.state.cfg.vr_bitrate_kbps = 335_000;
+        settle(&mut rt);
+        rt.click("jump-stream-vr");
+        settle(&mut rt);
+        let rect = rt.elements().into_iter()
+            .find(|e| e.label.as_deref().is_some_and(|hint| hint.contains("1200 Mbps is experimental")))
+            .expect("stereo limit help marker").rect;
+        rt.pointer_move(rect[0] + 6.0, rect[1] + 6.0);
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        assert!(rt.help_tooltip().is_some_and(|(text, _)| text.contains("1200 Mbps")));
+        rt.click("vr-bitrate-trigger");
+        settle(&mut rt);
+        assert!(rt.find("vr-bitrate-option-335").is_some());
+        rt.click("vr-bitrate-option-500");
+        assert_eq!(rt.state.cfg.vr_bitrate_kbps, 500_000);
+    }
+
+    #[test]
     fn controller_diagram_opens_the_correct_binding_without_editing_other_buttons() {
         let mut rt = scene("p4u-input");
         settle(&mut rt);

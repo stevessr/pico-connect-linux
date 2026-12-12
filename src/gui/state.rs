@@ -105,7 +105,9 @@ pub struct Gui {
     pub logs: crate::pages::logs::LogView,
     pub confirm: Option<crate::feedback::Action>,
     pub service_settings: Option<crate::settings::Settings>,
-    /// Key of the open dropdown, if any.
+
+    pub controller_yaw: [f32; 2],
+    /// Key of the open dropdown or binding picker.
     pub open: Option<&'static str>,
     pub now: f64,
     pub toast: Option<Toast>,
@@ -180,6 +182,7 @@ impl Gui {
             logs: Default::default(),
             confirm: None,
             service_settings: None,
+            controller_yaw: [0.0; 2],
             open: None,
             now: 0.0,
             toast: None,
