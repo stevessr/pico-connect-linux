@@ -35,9 +35,17 @@ pub const SCENES: &[Scene] = &[
     }),
     ("stream", |s| s.page = Page::Stream),
     ("p4u", p4u),
+    ("p4u-custom", |s| {
+        p4u(s);
+        s.controller_yaw = [-std::f32::consts::FRAC_PI_2, std::f32::consts::PI];
+        s.cfg.desktop_input_tuning.as_mut().unwrap().stick_points =
+            vec![[0.22, 0.08], [0.43, 0.33], [0.7, 0.52], [0.86, 0.84]];
+        s.service_settings = Some(crate::settings::Settings::capture(s));
+    }),
     ("p4u-binding", |s| {
         p4u(s);
         s.open = Some("map-r-a");
+        s.binding_draft = vec![29, 42, 30, 272];
     }),
     ("p4u-input", |s| {
         use pico_connect_linux::desktop::input::CONTROLLER_BUTTON_MASKS as MASKS;

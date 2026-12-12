@@ -644,8 +644,43 @@ mod tests {
         settle(&mut rt);
         rt.click("map-l-trigger-option-30");
         settle(&mut rt);
+        assert!(rt.state.open.is_some());
+        rt.click("binding-confirm");
+        settle(&mut rt);
         assert_eq!(rt.state.cfg.desktop_input_tuning.as_ref().unwrap().left_buttons[3], 30);
         assert!(rt.state.open.is_none());
+    }
+
+    #[test]
+    fn curve_clicks_insert_drag_delete_and_reset_knots() {
+        let mut rt = scene("p4u-input");
+        settle(&mut rt);
+        rt.click("jump-desktop-stick");
+        settle(&mut rt);
+        let [x, y, w, h] = rt.presented("stick-plot").unwrap().0;
+        let click = |rt: &mut Runtime<Gui>, u: f32, v: f32| {
+            rt.pointer_down(x + u*w, y + v*h);
+            rt.pointer_up(x + u*w, y + v*h);
+            settle(rt);
+        };
+        let points = |rt: &Runtime<Gui>| rt.state.cfg.desktop_input_tuning.as_ref().unwrap().stick_points.clone();
+        click(&mut rt, 0.1, 0.4);
+        assert!(points(&rt).is_empty());
+        click(&mut rt, 0.8, 0.25);
+        click(&mut rt, 0.4, 0.8);
+        let p = points(&rt);
+        assert_eq!(p.len(), 2);
+        assert!((p[0][0] - 0.25).abs() < 0.01 && (p[1][0] - 0.75).abs() < 0.01);
+        rt.pointer_down(x+0.8*w, y+0.25*h);
+        rt.pointer_move(x+0.7*w, y+0.5*h);
+        rt.pointer_up(x+0.7*w, y+0.5*h);
+        settle(&mut rt);
+        assert!((points(&rt)[1][1]-0.5).abs()<0.01);
+        click(&mut rt, 0.4, 0.8);
+        click(&mut rt, 0.4, 0.8);
+        assert_eq!(points(&rt).len(), 1);
+        rt.click("curve-reset");
+        assert!(points(&rt).is_empty());
     }
 
     #[test]
@@ -695,6 +730,43 @@ mod tests {
     }
 
     #[test]
+    fn chord_picker_only_applies_on_confirmation() {
+        let mut rt = scene("p4u-input");
+        rt.state.cfg.desktop_input_tuning = None;
+        settle(&mut rt);
+        rt.click("jump-desktop-input");
+        settle(&mut rt);
+        rt.click("hit-map-r-a");
+        settle(&mut rt);
+        rt.click("map-r-a-option-96");
+        settle(&mut rt);
+        rt.click("binding-cancel");
+        settle(&mut rt);
+        assert!(rt.state.cfg.desktop_input_tuning.is_none());
+        rt.click("hit-map-r-a");
+        settle(&mut rt);
+        for code in [274, 46, 29, 42, 42] {
+            rt.click(&format!("map-r-a-option-{code}"));
+            settle(&mut rt);
+        }
+        assert_eq!(rt.state.binding_draft, [29, 46, 274]);
+        assert!(rt.state.cfg.desktop_input_tuning.is_none());
+        rt.click("binding-confirm");
+        settle(&mut rt);
+        let t = rt.state.cfg.desktop_input_tuning.as_ref().unwrap();
+        assert_eq!(t.binding(1, 0), [29, 46, 274]);
+        rt.click("hit-map-r-a");
+        settle(&mut rt);
+        assert_eq!(rt.state.binding_draft, [29, 46, 274]);
+        rt.click("map-r-a-option-0");
+        settle(&mut rt);
+        assert_eq!(rt.state.binding_draft, [0]);
+        press(&mut rt, rune::Key::Escape);
+        assert!(rt.state.open.is_none());
+        assert_eq!(rt.state.cfg.desktop_input_tuning.as_ref().unwrap().binding(1, 0), [29, 46, 274]);
+    }
+
+    #[test]
     fn controller_diagram_opens_the_correct_binding_without_editing_other_buttons() {
         let mut rt = scene("p4u-input");
         settle(&mut rt);
@@ -709,6 +781,9 @@ mod tests {
         let r = rt.presented("map-r-a-trigger").unwrap().0;
         assert!(r[1] >= 0.0 && r[1] + r[3] < 600.0);
         rt.click("map-r-a-option-273");
+        settle(&mut rt);
+        assert!(rt.state.open.is_some());
+        rt.click("binding-confirm");
         settle(&mut rt);
         let mut expected = original;
         expected.right_buttons[0] = 273;
@@ -883,6 +958,9 @@ mod tests {
         rt.click("map-l-trigger-trigger");
         assert_eq!(rt.state.open, Some("map-l-trigger"));
         rt.click("map-l-trigger-option-272");
+        settle(&mut rt);
+        assert!(rt.state.open.is_some());
+        rt.click("binding-confirm");
         settle(&mut rt);
         let tuning = rt.state.cfg.desktop_input_tuning.as_ref().unwrap();
         assert_eq!(tuning.left_buttons[3], 272);

@@ -106,6 +106,7 @@ pub struct Gui {
     pub confirm: Option<crate::feedback::Action>,
     pub service_settings: Option<crate::settings::Settings>,
 
+    pub binding_draft: Vec<u16>,
     pub controller_yaw: [f32; 2],
     /// Key of the open dropdown or binding picker.
     pub open: Option<&'static str>,
@@ -182,6 +183,7 @@ impl Gui {
             logs: Default::default(),
             confirm: None,
             service_settings: None,
+            binding_draft: Vec::new(),
             controller_yaw: [0.0; 2],
             open: None,
             now: 0.0,

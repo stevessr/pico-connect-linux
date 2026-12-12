@@ -115,7 +115,8 @@ driver.
 
 - Press **Ctrl+K** to search across pages in English or Chinese. Use **↑ / ↓** to select, **Enter** to jump, and **Esc** to close. **Ctrl+1** through **Ctrl+7** switch pages.
 - When you select a 10.6.x protocol or the app detects one, **DP-VR** disappears from the sidebar and search results. **Ctrl+3** is disabled; other shortcuts stay the same.
-- Under **Desktop & Input → Controller & mouse**, click a button in the diagram to edit its binding. Cursor policy changes take effect immediately; bindings require a service restart.
+- Under **Desktop & Input → Controller & mouse**, drag to rotate a controller, click a button and select one or more keys and mouse buttons. Confirm to save the combination or cancel with Esc. Cursor policy changes take effect immediately; bindings require a service restart.
+- Under **Stick & scrolling**, click to add points, drag to move them and double-click to delete. The smooth response curve passes through each point. Restore the power curve to clear all custom points.
 - The number on **Apply** counts groups awaiting a restart. Click it to review the changes, or restore a setting's original value to remove the change. Stopping or restarting with a headset connected requires confirmation.
 - On **Logs**, press **Ctrl+F** to filter. **Pause** freezes the view without stopping collection. **Copy results** copies only the matching lines.
 

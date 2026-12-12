@@ -336,7 +336,7 @@ mod tests {
             cursor_policy: Some(CursorPolicy::OnInput),
             touch_output: Some("DP-1".into()),
             back_button_key: None,
-            desktop_input_tuning: Some(DesktopInputTuning { scroll_speed: 1.7, ..Default::default() }),
+            desktop_input_tuning: Some(DesktopInputTuning { scroll_speed: 1.7, stick_points: vec![[0.4, 0.2], [0.8, 0.9]], ..Default::default() }),
             ..Default::default()
         };
         let json = serde_json::to_string(&s).unwrap();

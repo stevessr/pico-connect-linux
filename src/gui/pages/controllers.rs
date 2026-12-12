@@ -1,15 +1,14 @@
 //! PICO 4 Ultra input monitor and desktop bindings.
-//! Geometry reference: PICO 4 Ultra User Guide, pp. 4 and 8. The drawn shell
-//! is shared by both hands. Reflect the hardware, not the legends or axes.
-use pico_connect_linux::desktop::input::{
-    BUTTON_NATIVE, CONTROLLER_BUTTON_MASKS, DesktopInputTuning, parse_back_button_key,
-};
-use pico_connect_linux::vr::session::ControllerSnapshot;
-use rune::{Color, El, Icon, col, el, row, spacer, text};
-use rune_kit::Kit;
-
+//! The two PICO4S meshes share the same coordinate space and binding slots.
+mod model;
+mod picker;
 use crate::state::Gui;
-use crate::ui::{dot, explained, icon_el, info, muted, row_pad, tag};
+use crate::ui::{dot, explained, info, muted, row_pad, tag};
+use picker::binding;
+use pico_connect_linux::desktop::input::CONTROLLER_BUTTON_MASKS;
+use pico_connect_linux::vr::session::ControllerSnapshot;
+use rune::{Color, El, col, el, row, spacer, text};
+use rune_kit::Kit;
 
 const SIZE: f32 = 248.0;
 const IDS: [[&str; 7]; 2] = [
@@ -32,22 +31,6 @@ const IDS: [[&str; 7]; 2] = [
         "map-r-menu",
     ],
 ];
-
-static HOME: Icon = Icon {
-    name: "p4u-home",
-    view: 12.0,
-    body: r#"<circle cx="6" cy="6" r="3.8" stroke="currentColor" stroke-width="1.4" fill="none"/>"#,
-};
-static MENU: Icon = Icon {
-    name: "p4u-menu",
-    view: 12.0,
-    body: r#"<path d="M2 3H10M2 6H10M2 9H10" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>"#,
-};
-static CAPTURE: Icon = Icon {
-    name: "p4u-capture",
-    view: 12.0,
-    body: r#"<path d="M1 4V1H4M8 1H11V4M11 8V11H8M4 11H1V8" stroke="currentColor" fill="none" stroke-width="1.1"/><circle cx="6" cy="6" r="2.1" stroke="currentColor" stroke-width="1.2" fill="none"/>"#,
-};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hand {
@@ -83,161 +66,20 @@ fn stick_offset(c: &ControllerSnapshot) -> (f32, f32) {
     (x * travel, -y * travel)
 }
 
-// Horizontal elliptical sections (height, lateral offset, depth, radii).
-// Orthographic rotation keeps the model and its projected key targets in sync.
-const SHELL: &[[f32; 5]] = &[
-    [6., 0., 0., 1., 1.],
-    [9., 0., 0., 20., 12.],
-    [16., 0., 0., 34., 22.],
-    [28., 0., 0., 46., 30.],
-    [45., 0., 0., 52., 34.],
-    [61., 0., 0., 53., 34.],
-    [76., 0., 0., 48., 30.],
-    [88., -3., -1., 39., 26.],
-    [97., -7., -3., 29., 23.],
-    [108., -10., -6., 24., 22.],
-    [129., -13., -12., 22., 21.],
-    [183., -19., -28., 20., 19.],
-    [197., -20., -32., 19., 18.],
-    [204., -20., -33., 16., 15.],
-    [209., -20., -33., 10., 9.],
-    [211., -20., -33., 1., 1.],
-];
-
-fn shell(yaw: f32, mirror: f32) -> rune::Shape {
-    let (sin, cos) = yaw.sin_cos();
-    let mut points = Vec::new();
-    let mut colors = Vec::new();
-    for pair in SHELL.windows(2) {
-        let vertex = |[y, x, z, rx, rz]: [f32; 5], a: f32| {
-            let (sa, ca) = a.sin_cos();
-            [
-                SIZE / 2. + mirror * (x + rx * sa) * cos + (z + rz * ca) * sin,
-                y,
-            ]
-        };
-        for i in 0..64 {
-            let step = std::f32::consts::TAU / 64.;
-            let a = i as f32 * step;
-            let b = a + step;
-            let [p, q, r, t] = [
-                vertex(pair[0], a),
-                vertex(pair[0], b),
-                vertex(pair[1], b),
-                vertex(pair[1], a),
-            ];
-            if mirror * (q[0] - p[0] + r[0] - t[0]) <= 0. {
-                continue;
-            }
-            let angle = mirror * (a + step / 2.) + yaw;
-            let slope = (pair[1][3] - pair[0][3]) / (pair[1][0] - pair[0][0]);
-            let light = ((angle + 0.48).cos() + 0.55 * slope) / slope.hypot(1.);
-            let v = (0.48 + 0.39 * light).clamp(0.19, 0.94);
-            let color = Color {
-                r: v * 0.94,
-                g: v * 0.97,
-                b: v + 0.054,
-                a: 1.,
-            };
-            points.extend([p, q, r, p, r, t]);
-            colors.extend([color, color]);
-        }
-    }
-    rune::Shape::new().triangles(points, colors)
-}
-
 fn illustration(s: &Gui, k: &Kit, hand: Hand, title: &str, labels: [&str; 7]) -> El {
     let left = hand == Hand::Left;
     let index = hand as usize;
     let mirror = if left { 1. } else { -1. };
     let yaw = s.controller_yaw[index];
-    let (sin, cos) = yaw.sin_cos();
-    let mut diagram = el()
-        .size(SIZE, 218.)
-        .key(format!("model-{index}"))
-        .child(rune::canvas(shell(yaw, mirror)).size(SIZE, 218.))
-        .on_drag(move |s: &mut Gui, d: &mut rune::Drag, _: &mut rune::Tx| {
+    let diagram = el().size(SIZE, 218.).key(format!("model-{index}")).on_drag(
+        move |s: &mut Gui, d: &mut rune::Drag, _: &mut rune::Tx| {
             if matches!(d.phase, rune::Phase::Down) {
                 d.data = s.controller_yaw[index];
             }
             s.controller_yaw[index] = (d.data + d.dx * 0.018).rem_euclid(std::f32::consts::TAU);
-        });
-    let ink = rune::color::hex("#343b49").unwrap();
-    let rim = rune::color::hex("#8993a4").unwrap();
-    let (dx, dy) = stick_offset(hand.live(s));
-    // Model-space centres and outward normals. Never pick through the shell.
-    let keys = [
-        (10., 68., 33., 0.20, 0.98),
-        (29., 46., 29., 0.44, 0.90),
-        (-10., 34., 33., -0.16, 0.99),
-        (0., 68., -34., 0., -1.),
-        (13., 115., -8., 1., 0.),
-        (-17., 68., 31., -0.26, 0.97),
-        (-34., 50., 26., -0.52, 0.85),
-    ];
-    for (slot, (x, y, z, nx, nz)) in keys.into_iter().enumerate() {
-        if nz * cos - mirror * nx * sin < 0.38 {
-            continue;
-        }
-        let cx = SIZE / 2. + mirror * x * cos + z * sin;
-        let reserved = !left && slot == 6;
-        let pressed = !reserved && hand.pressed(s, slot);
-        let (w, h) = match slot {
-            2 => (28., 28.),
-            3 => (44., 29.),
-            4 => (34., 26.),
-            _ => (21., 21.),
-        };
-        let fg = if pressed { Color::WHITE } else { ink };
-        let legend = match slot {
-            2 => el()
-                .absolute(3. + dx, 3. + dy)
-                .size(22., 22.)
-                .radius(11.)
-                .linear_gradient(150., [(0., Color::WHITE), (1., rim)])
-                .border(2., Color::WHITE),
-            5 => icon_el(&HOME, 12., fg),
-            6 => icon_el(if left { &MENU } else { &CAPTURE }, 11., fg),
-            _ => text(
-                match slot {
-                    3 => s.t("扳机", "Trigger"),
-                    4 => s.t("抓握", "Grip"),
-                    _ => labels[slot],
-                }
-                .to_owned(),
-            )
-            .font(k.ty.text_xsmall_medium)
-            .color(fg),
-        };
-        let mut cap = row()
-            .absolute(cx - w / 2., y - h / 2.)
-            .size(w, h)
-            .radius(h / 2.)
-            .center()
-            .border(1., rim)
-            .fill(if pressed {
-                k.c.bg_accent
-            } else if slot == 2 {
-                rim
-            } else {
-                Color::WHITE
-            })
-            .shadow(1., 2., Color::BLACK.alpha(0.24))
-            .child(legend);
-        if reserved {
-            cap = cap.help(s.t("截屏 / 录屏 · 系统保留", "Capture · system key"));
-        } else {
-            let id = IDS[index][slot];
-            let label = format!("{title} · {}", labels[slot]);
-            cap = cap
-                .key(format!("hit-{id}"))
-                .label(label.clone())
-                .help(label)
-                .hover_fill(k.c.bg_accent)
-                .on_press(move |s: &mut Gui| s.open = Some(id));
-        }
-        diagram = diagram.child(cap);
-    }
+        },
+    );
+    let diagram = model::draw(diagram, s, k, hand, title, labels);
     let mut views = row().gap(5.).center_y();
     for (name, angle) in [
         (s.t("正面", "Front"), 0.),
@@ -265,141 +107,7 @@ fn illustration(s: &Gui, k: &Kit, hand: Hand, title: &str, labels: [&str; 7]) ->
         .child(row().w_full().justify_center().child(views))
 }
 
-const KEY_ROWS: &[&str] = &[
-    "esc f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12",
-    "` 1 2 3 4 5 6 7 8 9 0 - = backspace",
-    r"tab q w e r t y u i o p [ ] \",
-    "capslock a s d f g h j k l ; ' enter",
-    "shift z x c v b n m , . / up",
-    "ctrl super alt space left down right",
-    "back forward home end pageup pagedown insert delete",
-];
-
-fn choices(s: &Gui) -> Vec<Vec<(u16, String)>> {
-    let mut groups = vec![
-        vec![
-            (BUTTON_NATIVE, s.t("默认行为", "Native / default").into()),
-            (0, s.t("禁用", "Disabled").into()),
-        ],
-        vec![
-            (272, s.t("鼠标左键", "Mouse left").into()),
-            (273, s.t("鼠标右键", "Mouse right").into()),
-            (274, s.t("鼠标中键", "Mouse middle").into()),
-        ],
-    ];
-    for line in KEY_ROWS {
-        groups.push(
-            line.split_whitespace()
-                .filter_map(|name| {
-                    let code = parse_back_button_key(name).ok()??;
-                    Some((code, name.to_uppercase()))
-                })
-                .collect(),
-        );
-    }
-    groups
-}
-
-fn binding(
-    s: &Gui,
-    k: &Kit,
-    layer: &mut Vec<El>,
-    groups: &[Vec<(u16, String)>],
-    hand: Hand,
-    slot: usize,
-    title: String,
-) -> El {
-    let id = IDS[hand as usize][slot];
-    let left = hand == Hand::Left;
-    let current = s
-        .cfg
-        .desktop_input_tuning
-        .as_ref()
-        .map_or(BUTTON_NATIVE, |t| {
-            if left {
-                t.left_buttons[slot]
-            } else {
-                t.right_buttons[slot]
-            }
-        });
-    let caption = groups
-        .iter()
-        .flatten()
-        .find(|v| v.0 == current)
-        .map(|v| v.1.clone())
-        .unwrap_or_else(|| format!("evdev {current}"));
-    if s.open == Some(id) {
-        let mut body = col().w_full().px(16.).pb(16.).gap(5.);
-        for (i, options) in groups.iter().enumerate() {
-            if i == 1 {
-                body = body.child(muted(k, s.t("鼠标", "Mouse")));
-            } else if i == 2 {
-                body = body.child(muted(k, s.t("虚拟键盘", "Virtual keyboard")));
-            }
-            let mut keys = row().w_full().gap(4.);
-            for (code, name) in options {
-                let code = *code;
-                keys = keys.child(
-                    row()
-                        .grow((name.len() as f32 * 0.28).max(1.))
-                        .w(0.)
-                        .h(30.)
-                        .center()
-                        .radius(6.)
-                        .fill(if code == current {
-                            k.c.bg_accent
-                        } else {
-                            k.c.layer_03
-                        })
-                        .hover_fill(k.c.layer_04)
-                        .child(text(name.clone()).font(k.ty.text_xsmall_medium).color(
-                            if code == current {
-                                Color::WHITE
-                            } else {
-                                k.c.text_base
-                            },
-                        ))
-                        .label(name.clone())
-                        .key(format!("{id}-option-{code}"))
-                        .on_press(move |s: &mut Gui| {
-                            let t = s
-                                .cfg
-                                .desktop_input_tuning
-                                .get_or_insert_with(DesktopInputTuning::default);
-                            if left {
-                                t.left_buttons[slot] = code;
-                            } else {
-                                t.right_buttons[slot] = code;
-                            }
-                            s.open = None;
-                        }),
-                );
-            }
-            body = body.child(keys);
-        }
-        rune_kit::Dialog::new("binding-picker", title.clone())
-            .width(680.)
-            .fit()
-            .open(true)
-            .on_close(|s: &mut Gui| s.open = None)
-            .close_label(s.t("关闭", "Close"))
-            .child(body)
-            .build(k, layer);
-    }
-    row()
-        .size(132., 27.)
-        .radius(6.)
-        .center()
-        .fill(k.c.layer_01)
-        .hover_fill(k.c.hover)
-        .child(muted(k, caption))
-        .label(title)
-        .key(format!("{id}-trigger"))
-        .on_press(move |s: &mut Gui| s.open = Some(id))
-}
-
 pub(super) fn rows(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
-    let groups = choices(s);
     let mut card = |hand: Hand| {
         let left = hand == Hand::Left;
         let live = hand.live(s);
@@ -483,7 +191,6 @@ pub(super) fn rows(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
                     s,
                     k,
                     layer,
-                    &groups,
                     hand,
                     slot,
                     format!("{title} · {}", labels[slot]),
@@ -542,7 +249,7 @@ pub(super) fn rows(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
             k,
             &label,
             note,
-            binding(s, k, layer, &groups, Hand::Right, 6, event.to_owned()),
+            binding(s, k, layer, Hand::Right, 6, event.to_owned()),
         ),
     ]
 }
