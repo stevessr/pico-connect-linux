@@ -33,7 +33,7 @@ const COLOR_MODES: [(&str, &str, &str); 4] = [
     ("natural", "自然", "Natural"),
 ];
 
-pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
+pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
     let c = &s.cfg;
     let restart = tag(k, s.t("重启服务后生效", "Applies on restart"));
     let live = tag(k, s.t("实时生效", "Live"));
@@ -652,7 +652,14 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         k,
         s.t("串流", "Streaming"),
         Some(actions),
-        vec![vr, encoding, desktop, picture, audio, host],
+        vec![
+            ("stream-vr", "VR", vr),
+            ("stream-encoding", s.t("编码", "Encoding"), encoding),
+            ("stream-desktop", s.t("桌面", "Desktop"), desktop),
+            ("stream-picture", s.t("画质", "Picture"), picture),
+            ("stream-audio", s.t("音频", "Audio"), audio),
+            ("stream-host", s.t("主机", "Host"), host),
+        ],
     )
 }
 

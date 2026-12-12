@@ -1,3 +1,4 @@
+mod controllers;
 pub mod desktop;
 pub mod dpvr;
 pub mod logs;

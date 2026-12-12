@@ -8,6 +8,18 @@ use crate::state::{Gui, Page};
 
 type Scene = (&'static str, fn(&mut Gui));
 
+fn p4u(s: &mut Gui) {
+    s.page = Page::Desktop;
+    if let Some(peer) = &mut s.st.connected_peer {
+        peer.hmd_name = "PICO 4 Ultra".into();
+        peer.protocol_version = "10.6.6".into();
+        peer.hmd_model = pico_connect_linux::headset::HeadsetModel::Pico4Ultra;
+    }
+    s.vr.eye.active = false;
+    s.vr.face.active = false;
+    s.cfg.desktop_input_tuning = Some(Default::default());
+}
+
 pub const SCENES: &[Scene] = &[
     ("overview", |s| s.page = Page::Overview),
     ("waiting", |s| {
@@ -20,16 +32,16 @@ pub const SCENES: &[Scene] = &[
         s.page = Page::Overview;
     }),
     ("stream", |s| s.page = Page::Stream),
-    ("p4u", |s| {
-        s.page = Page::Desktop;
-        if let Some(peer) = &mut s.st.connected_peer {
-            peer.hmd_name = "PICO 4 Ultra".into();
-            peer.protocol_version = "10.6.6".into();
-            peer.hmd_model = pico_connect_linux::headset::HeadsetModel::Pico4Ultra;
-        }
-        s.vr.eye.active = false;
-        s.vr.face.active = false;
-        s.cfg.desktop_input_tuning = Some(Default::default());
+    ("p4u", p4u),
+    ("p4u-input", |s| {
+        use pico_connect_linux::desktop::input::CONTROLLER_BUTTON_MASKS as MASKS;
+        p4u(s);
+        s.vr.left_controller.active = true;
+        s.vr.left_controller.state_bitmask = MASKS[1] | MASKS[3];
+        s.vr.left_controller.joystick_x = -0.94;
+        s.vr.left_controller.joystick_y = 0.33;
+        s.vr.right_controller.active = true;
+        s.vr.right_controller.state_bitmask = MASKS[0] | MASKS[4];
     }),
     ("dpvr", |s| {
         s.cfg.dpvr_mode = true;

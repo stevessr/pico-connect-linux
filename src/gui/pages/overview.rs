@@ -4,7 +4,7 @@ use rune_kit::{Button, ButtonVariant, Kit};
 use crate::state::Gui;
 use crate::ui::{self, DISPLAY, Tone, group, metric, muted, page, pill, row_pad, tag};
 
-pub fn view(s: &Gui, k: &Kit) -> El {
+pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
     let st = &s.st;
     let vr = &s.vr;
 
@@ -165,15 +165,18 @@ pub fn view(s: &Gui, k: &Kit) -> El {
                 .child(ctrl(s.t("右手柄", "Right"), &vr.right_controller)),
         );
 
-    let mut body = vec![hero];
-    body.extend(discovered);
-    body.push(tracking);
+    let mut body = vec![("overview-status", s.t("连接状态", "Connection"), hero)];
+    if let Some(found) = discovered {
+        body.push(("overview-peers", s.t("已发现的头显", "Discovered headsets"), found));
+    }
+    body.push(("overview-tracking", s.t("实时追踪", "Live tracking"), tracking));
     if st.connected_peer.is_some() {
-        body.push(telemetry(s, k));
+        body.push(("overview-telemetry", s.t("串流与连接遥测", "Streaming telemetry"), telemetry(s, k)));
         if !st.motion_tracker_connections.is_empty() {
-            body.push(group(k, s.t("体感追踪器", "Motion trackers"), None, st.motion_tracker_connections.iter().map(|(id, connected)| {
+            let title = s.t("体感追踪器", "Motion trackers");
+            body.push(("overview-trackers", title, group(k, title, None, st.motion_tracker_connections.iter().map(|(id, connected)| {
                 ui::item(k, &format!("Tracker {id}"), muted(k, if *connected { s.t("在线 · 电量未知", "Connected · battery unknown") } else { s.t("离线", "Disconnected") }))
-            }).collect()));
+            }).collect())));
         }
     }
     page(k, s.t("概览", "Overview"), None, body)

@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 248 248" width="248" height="248">
+  <!-- PICO 4 Ultra: left controller, front and inner side. The other hand
+       uses the same geometry reflected about x=124. Controls are live layers. -->
+  <defs>
+    <linearGradient id="shell" x1="0" y1="0" x2="1" y2=".06">
+      <stop stop-color="#c3c9d4"/><stop offset=".14" stop-color="#f7f9fc"/>
+      <stop offset=".35" stop-color="#ffffff"/><stop offset=".69" stop-color="#f2f4f8"/>
+      <stop offset=".93" stop-color="#dce1e9"/><stop offset="1" stop-color="#bac1cd"/>
+    </linearGradient>
+    <linearGradient id="face" x2=".38" y2="1">
+      <stop stop-color="#ffffff"/><stop offset=".7" stop-color="#f4f6fa"/>
+      <stop offset="1" stop-color="#e0e5ed"/>
+    </linearGradient>
+    <linearGradient id="back" x1=".25" y1=".7" x2=".86" y2=".4">
+      <stop stop-color="#b7bfcd"/><stop offset=".14" stop-color="#e6ebf1"/>
+      <stop offset=".47" stop-color="#ffffff"/><stop offset=".82" stop-color="#edf0f6"/>
+      <stop offset="1" stop-color="#b7bfcb"/>
+    </linearGradient>
+    <radialGradient id="shadow">
+      <stop stop-color="#202a40" stop-opacity=".23"/><stop offset="1" stop-color="#202a40" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <ellipse cx="46" cy="205" rx="37" ry="4.8" fill="url(#shadow)"/>
+  <ellipse cx="217" cy="205" rx="29" ry="4.5" fill="url(#shadow)"/>
+  <g stroke="#929baa" stroke-linejoin="round" stroke-linecap="round">
+    <!-- Front shell and thumb deck -->
+    <path fill="url(#shell)" d="M8 54C8 26 30 7 60 7C90 7 113 28 113 55C113 76 100 89 81 97C69 102 64 110 65 122L67 179Q68 202 49 204C34 206 26 198 23 181C15 143 9 95 8 54Z"/>
+    <path fill="url(#face)" stroke="#abb3c0" stroke-width=".8" d="M9 54C9 27 31 8 60 8C89 8 112 28 112 55C112 78 94 94 73 96C48 99 25 86 9 67Z"/>
+    <path fill="none" stroke="white" stroke-width="1.5" d="M12 43C17 20 39 9 59 10C80 10 96 21 104 34"/>
+    <path fill="none" stroke="#c1c8d3" stroke-width=".9" d="M11 77C13 111 18 153 25 181Q30 206 52 201"/>
+    <path fill="none" stroke="#acb5c2" d="M64 126C61 121 58 112 64 105Q69 100 79 98"/>
+    <path fill="#b2bbca" d="M64 121C62 115 62 109 67 105L72 103L71 117Q71 122 64 121Z"/>
+    <path fill="#f3f5f8" stroke-width=".8" d="M67 120Q64 111 69 106L72 105L71 117Q71 120 67 120Z"/>
+    <path fill="none" stroke="#fff" stroke-opacity=".85" d="M17 94C19 119 22 145 27 168"/>
+    <!-- Inner side, showing the trigger recess, grip switch and battery cover -->
+    <path fill="url(#back)" d="M135 65C135 39 139 15 158 10C177 5 205 24 214 43C220 55 220 67 214 78Q209 84 212 97C213 105 218 114 223 125L242 174Q248 190 234 199C220 209 205 205 197 191L158 113Q153 100 143 87Q135 78 135 65Z"/>
+    <path fill="url(#face)" stroke="#a9b2bf" d="M136 64C136 35 143 14 159 11C176 7 203 25 213 44Q223 63 212 80L206 93Q185 114 156 102L144 86Q136 76 136 64Z"/>
+    <path fill="none" stroke="#fff" stroke-width="1.5" d="M144 28C157 0 190 18 206 39"/>
+    <path fill="#a6afbe" stroke-width=".8" d="M140 43Q152 29 160 39C170 51 157 77 147 80L134 71Z"/>
+    <path fill="#a6afbe" stroke-width=".8" d="M189 82Q195 77 209 82L214 98Q207 107 190 102C183 99 182 87 189 82Z"/>
+    <path fill="none" stroke="#9da7b6" stroke-width=".9" d="M206 105Q213 119 219 134L238 179Q242 191 229 199"/>
+    <path fill="none" stroke="#fff" d="M204 106L235 180Q239 191 226 199"/>
+    <path fill="none" stroke="#a8b1c0" stroke-width=".8" d="M158 112L198 190Q207 207 224 202"/>
+    <path fill="#e5e9f0" d="M207 156l2 -1q2 -1 3 1l2 5q1 2 -1 3l-2 1q-2 1 -3 -1l-2 -5q-1 -2 1 -3Z"/>
+  </g>
+</svg>

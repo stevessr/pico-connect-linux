@@ -1,4 +1,4 @@
-use rune::{El, col, row, spacer, text};
+use rune::{col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Kit};
 
 use crate::actions::VrChange;
@@ -16,9 +16,11 @@ fn apply(s: &mut Gui) {
     s.push_config();
 }
 
-pub fn view(s: &Gui, k: &Kit) -> El {
+pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
     if !s.modern_protocol() {
-        return page(k, "DP-VR", None, vec![group(k, s.t("协议兼容性", "Protocol compatibility"), None, vec![crate::ui::row_pad(crate::ui::muted(k, s.t("当前 10.x 兼容基线不启用 DP-VR。请在串流页面选择 20.6.7.8 后重启服务。", "DP-VR is disabled in the 10.x compatibility baseline. Select 20.6.7.8 on Streaming and restart.")))])]);
+        let title = s.t("协议兼容性", "Protocol compatibility");
+        let message = crate::ui::row_pad(crate::ui::muted(k, s.t("当前 10.x 兼容基线不启用 DP-VR。请在串流页面选择 20.6.7.8 后重启服务。", "DP-VR is disabled in the 10.x compatibility baseline. Select 20.6.7.8 on Streaming and restart.")));
+        return page(k, "DP-VR", None, vec![("dp-compat", title, group(k, title, None, vec![message]))]);
     }
     let c = &s.cfg;
     let on = c.dpvr_mode;
@@ -159,5 +161,9 @@ pub fn view(s: &Gui, k: &Kit) -> El {
         ],
     );
 
-    page(k, "DP-VR", None, vec![hero, clarity, panel])
+    page(k, "DP-VR", None, vec![
+        ("dp-mode", s.t("连接模式", "Connection mode"), hero),
+        ("dp-clarity", s.t("清晰度", "Clarity"), clarity),
+        ("dp-panel", s.t("面板", "Panel"), panel),
+    ])
 }

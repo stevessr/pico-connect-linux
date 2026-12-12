@@ -30,7 +30,125 @@ fn page_icon(p: Page) -> &'static rune::Icon {
     }
 }
 
-fn sidebar(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
+// Keep all seven links on the longest pages visible at the minimum window size.
+const COMPACT_HEIGHT: f32 = 730.0;
+const SECTION_INSET: f32 = 16.0;
+// The scroll spring approaches its target over several frames.
+const SCROLL_TOLERANCE: f32 = 4.0;
+
+fn section_index(s: &Gui, k: &Kit, cx: &Cx<Gui>, sections: &[(&'static str, &'static str)]) -> El {
+    if sections.len() < 2 {
+        return spacer();
+    }
+    let viewport = format!("page-{:?}", s.page);
+    let height = cx.window_size().1;
+    let compact = height < COMPACT_HEIGHT;
+    let max_y = (cx.layout_size("page-content").map_or(0.0, |r| r[1]) - height).max(0.0);
+    let at_end = max_y > 0.0
+        && cx.window_layout_with("page-content", move |r| {
+            r[1] + r[3] <= height + SCROLL_TOLERANCE
+        }) == Some(true);
+    // Layout coordinates don't change as the page scrolls. The window-space
+    // predicate only invalidates the view as a heading crosses the top inset.
+    let mut selected = 0;
+    let mut offsets = Vec::with_capacity(sections.len());
+    for (i, &(key, _)) in sections.iter().enumerate() {
+        let y = if i == 0 {
+            0.0
+        } else {
+            cx.layout_with(key, |r| r[1]).unwrap_or(0.0) - SECTION_INSET
+        };
+        offsets.push(y.max(0.0).min(max_y));
+        if cx.window_layout_with(key, |r| r[1] <= SECTION_INSET + SCROLL_TOLERANCE) == Some(true) {
+            selected = i;
+        }
+    }
+    if at_end || max_y == 0.0 {
+        selected = sections
+            .iter()
+            .enumerate()
+            .position(|(i, &(key, _))| Some(key) == s.last_jump && offsets[i] == max_y)
+            .unwrap_or(if at_end { sections.len() - 1 } else { 0 });
+    }
+    let links = col()
+        .w_full()
+        .children(sections.iter().enumerate().map(|(i, &(key, label))| {
+            let active = i == selected;
+            let viewport = viewport.clone();
+            let y = offsets[i];
+            let link = row()
+                .w_full()
+                .h(if compact { 23.0 } else { 28.0 })
+                .center_y()
+                .gap(12.0)
+                .px(10.0)
+                .radius(6.0)
+                .hover_fill(k.c.hover)
+                .child(rune::el().size(3.0, 14.0).radius(1.5).fill(if active {
+                    k.c.bg_accent
+                } else {
+                    rune::Color::TRANSPARENT
+                }))
+                .child(
+                    text(label)
+                        .font(if active { k.ty.ui_medium } else { k.ty.ui })
+                        .color(if active {
+                            k.c.text_accent
+                        } else {
+                            k.c.text_muted
+                        }),
+                )
+                .on_press_tx(move |s: &mut Gui, tx| {
+                    s.open = None;
+                    s.last_jump = Some(key);
+                    tx.scroll_to(&viewport, 0.0, y);
+                })
+                .label(label)
+                .key(format!("jump-{key}"));
+            if active {
+                link.current(rune::Current::Location)
+            } else {
+                link
+            }
+        }));
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(5.0)
+        .pt(if compact { 4.0 } else { 14.0 })
+        .child(
+            row()
+                .w_full()
+                .px(10.0)
+                .gap(10.0)
+                .center_y()
+                .child(
+                    text(s.t("本页目录", "ON THIS PAGE"))
+                        .font(ui::EYEBROW)
+                        .color(k.c.text_muted),
+                )
+                .child(rune::el().grow(1.0).h(1.0).fill(k.c.border_weak)),
+        )
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(links)
+                .key(format!("index-{:?}", s.page)),
+        )
+}
+
+fn sidebar(
+    s: &Gui,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    cx: &Cx<Gui>,
+    sections: &[(&'static str, &'static str)],
+) -> El {
+    let compact = cx.window_size().1 < COMPACT_HEIGHT;
     let (status, tone) = pages::overview::status_line(s);
     let brand = row()
         .gap(10.0)
@@ -66,13 +184,13 @@ fn sidebar(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
 
     let nav = rune::col()
         .w_full()
-        .gap(2.0)
+        .gap(if compact { 1.0 } else { 2.0 })
         .children(Page::ALL.iter().map(|&p| {
             let sel = s.page == p;
             let ink = if sel { k.c.text_strong } else { k.c.text_muted };
-            row()
+            let link = row()
                 .w_full()
-                .h(34.0)
+                .h(if compact { 27.0 } else { 34.0 })
                 .px(10.0)
                 .gap(10.0)
                 .center_y()
@@ -93,11 +211,21 @@ fn sidebar(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                         .font(if sel { k.ty.ui_medium } else { k.ty.ui })
                         .color(ink),
                 )
-                .on_press(move |s: &mut Gui| {
+                .on_press_tx(move |s: &mut Gui, tx| {
+                    if s.page == p {
+                        tx.scroll_to(format!("page-{p:?}"), 0.0, 0.0);
+                    }
                     s.page = p;
+                    s.last_jump = None;
                     s.open = None;
                 })
-                .key(format!("nav-{p:?}"))
+                .label(p.label(s.lang))
+                .key(format!("nav-{p:?}"));
+            if sel {
+                link.current(rune::Current::Page)
+            } else {
+                link
+            }
         }));
 
     let running = s.running();
@@ -137,14 +265,21 @@ fn sidebar(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         .fill(k.c.bg_deep)
         .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak)
         .px(12.0)
-        .pt(22.0)
+        .pt(if compact { 14.0 } else { 22.0 })
         .pb(14.0)
         .gap(6.0)
         .child(brand)
-        .child(rune::el().h(18.0))
+        .child(rune::el().h(if compact { 2.0 } else { 18.0 }))
         .child(nav)
-        .child(spacer())
-        .child(rune::col().w_full().gap(10.0).child(pages::protocol::selector(s, k, layer)).child(service).child(lang))
+        .child(section_index(s, k, cx, sections))
+        .child(
+            rune::col()
+                .w_full()
+                .gap(if compact { 8.0 } else { 10.0 })
+                .child(pages::protocol::selector(s, k, layer))
+                .child(service)
+                .child(lang),
+        )
 }
 
 fn toast(s: &Gui, k: &Kit) -> Option<El> {
@@ -174,14 +309,17 @@ fn toast(s: &Gui, k: &Kit) -> Option<El> {
 fn view(s: &Gui, cx: &mut Cx<Gui>) -> El {
     let k = ui::kit(cx.system_dark());
     let mut layer = Vec::new();
-    let body = match s.page {
+    let ui::PageContent { body, sections } = match s.page {
         Page::Overview => pages::overview::view(s, k),
         Page::Stream => pages::stream::view(s, k, &mut layer),
         Page::DpVr => pages::dpvr::view(s, k),
         Page::Desktop => pages::desktop::view(s, k, &mut layer),
         Page::Tracking => pages::tracking::view(s, k, &mut layer),
         Page::SteamVr => pages::steamvr::view(s, k),
-        Page::Logs => pages::logs::view(s, k),
+        Page::Logs => ui::PageContent {
+            body: pages::logs::view(s, k),
+            sections: vec![],
+        },
     };
     let main = if s.page == Page::Logs {
         col().grow(1.0).h_full().min_w(0.0).child(body)
@@ -198,7 +336,7 @@ fn view(s: &Gui, cx: &mut Cx<Gui>) -> El {
         .w_full()
         .h_full()
         .fill(k.c.bg_base)
-        .child(sidebar(s, k, &mut layer))
+        .child(sidebar(s, k, &mut layer, cx, &sections))
         .child(main);
     layer.extend(toast(s, k));
     rune_kit::root(shell, layer)
@@ -297,4 +435,82 @@ fn main() {
         ..AppSpec::new("PICO Connect", (1120.0, 760.0), init, view)
     };
     rune::App::new(spec).on_quit(on_quit).run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    fn scene(name: &str) -> Runtime<Gui> {
+        let mut gui = Gui::new(true);
+        demo::fill(&mut gui);
+        let &(_, setup) = demo::SCENES.iter().find(|(id, _)| *id == name).unwrap();
+        setup(&mut gui);
+        gui.lang = Lang::En;
+        let mut rt = Runtime::new(gui, view, (900.0, 600.0), Env::new(true, 1.0));
+        // Inspect the final scroll position, not a frame partway through a glide.
+        rt.set_system_reduced_motion(true);
+        rt
+    }
+
+    fn settle(rt: &mut Runtime<Gui>) {
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn p4u_controller_jump_aligns_cards_and_keeps_bindings_independent() {
+        let mut rt = scene("p4u-input");
+        rt.state.cfg.desktop_input_tuning = None;
+        settle(&mut rt);
+        assert!(rt.find("jump-desktop-edge").is_none());
+        assert!(rt.find("jump-desktop-stick").is_none());
+        rt.click("jump-desktop-input");
+        settle(&mut rt);
+        let input = rt.presented("desktop-input").unwrap().0;
+        assert!((input[1] - 16.0).abs() < 2.0, "{input:?}");
+        let left = rt.presented("controller-left").unwrap().0;
+        let right = rt.presented("controller-right").unwrap().0;
+        assert_eq!(left[1..], right[1..]);
+        assert!(left[0] + left[2] < right[0] && right[0] + right[2] <= 900.0);
+        rt.click("map-l-trigger-trigger");
+        assert_eq!(rt.state.open, Some("map-l-trigger"));
+        rt.click("map-l-trigger-option-272");
+        settle(&mut rt);
+        let tuning = rt.state.cfg.desktop_input_tuning.as_ref().unwrap();
+        assert_eq!(tuning.left_buttons[3], 272);
+        assert_eq!(
+            tuning.right_buttons[3],
+            pico_connect_linux::desktop::input::BUTTON_NATIVE
+        );
+        assert!(rt.find("jump-desktop-stick").is_some());
+        assert!(rt.find("map-r-menu-trigger").is_some());
+        rt.click("nav-Desktop");
+        settle(&mut rt);
+        assert!(rt.presented("page-content").unwrap().0[1].abs() < 1.0);
+        assert!(rt.state.last_jump.is_none());
+    }
+
+    #[test]
+    fn compact_index_reaches_last_section_and_changes_with_page() {
+        let mut rt = scene("tracking");
+        settle(&mut rt);
+        let index = rt.presented("index-Tracking").unwrap().0;
+        let link = rt.presented("jump-tracking-body").unwrap().0;
+        assert!(link[1] + link[3] <= index[1] + index[3]);
+        rt.click("jump-tracking-body");
+        settle(&mut rt);
+        assert!(rt.presented("tracking-body").unwrap().0[1] < 600.0);
+        rt.click("nav-Stream");
+        settle(&mut rt);
+        assert!(rt.find("jump-tracking-body").is_none());
+        rt.click("jump-stream-picture");
+        settle(&mut rt);
+        assert!((rt.presented("stream-picture").unwrap().0[1] - 16.0).abs() < 2.0);
+        rt.click("nav-Logs");
+        settle(&mut rt);
+        assert!(rt.find("jump-stream-picture").is_none());
+        assert!(rt.find("index-Logs").is_none());
+    }
 }

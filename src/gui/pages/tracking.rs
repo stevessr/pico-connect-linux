@@ -12,7 +12,7 @@ use crate::ui::{Tone, group, item, meter, mono, page, panel, pill, select, selec
 
 const BLENDSHAPES: [usize; 12] = [7, 28, 38, 19, 21, 10, 34, 43, 51, 3, 1, 5];
 
-pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
+pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
     let c = &s.cfg;
     let vr = &s.vr;
 
@@ -602,15 +602,20 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             body_card = body_card.child(item(k,label,select_owned(s,k,layer,keys[slot],choices,&current,move |s,id| s.assign_motion_tracker(slot,id.parse::<u32>().ok()))));
         }
     }
-    let mut panels=vec![tracking,gestures,space_group];
+    let mut panels = vec![
+        ("tracking-devices", s.t("追踪开关", "Tracking options"), tracking),
+        ("tracking-gestures", s.t("手势", "Gestures"), gestures),
+        ("tracking-space", s.t("VR 空间与校准", "VR space & calibration"), space_group),
+    ];
     if face_supported || eye_supported {
-        panels.push(osc);
+        panels.push(("tracking-osc", "VRChat", osc));
         let mut preview=row().w_full().gap(12.0).items_start();
         if face_supported { preview=preview.child(face); }
         if eye_supported { preview=preview.child(eyes); }
-        panels.push(preview);
+        panels.push(("tracking-face", s.t("追踪预览", "Tracking preview"), preview));
     }
-    panels.extend([hands,body_card]);
+    panels.push(("tracking-hands", s.t("手部状态", "Hand status"), hands));
+    panels.push(("tracking-body", s.t("体感追踪", "Body tracking"), body_card));
     page(k,s.t("追踪","Tracking"),None,panels)
 }
 

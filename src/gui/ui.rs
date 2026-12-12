@@ -115,8 +115,19 @@ glyph!(
 
 // ---- Layout pieces ----------------------------------------------------------------------
 
-/// Page scaffold: a large title, an optional trailing element and the page body.
-pub fn page(k: &Kit, title: &str, trailing: Option<El>, body: Vec<El>) -> El {
+/// Keep anchors with the actual panels: capability-gated panels must never
+/// leave dead links in the sidebar.
+pub struct PageContent {
+    pub body: El,
+    pub sections: Vec<(&'static str, &'static str)>,
+}
+
+pub fn page(
+    k: &Kit,
+    title: &str,
+    trailing: Option<El>,
+    body: Vec<(&'static str, &'static str, El)>,
+) -> PageContent {
     let mut head = row()
         .w_full()
         .center_y()
@@ -125,7 +136,8 @@ pub fn page(k: &Kit, title: &str, trailing: Option<El>, body: Vec<El>) -> El {
     if let Some(t) = trailing {
         head = head.child(spacer()).child(t);
     }
-    col()
+    let sections = body.iter().map(|&(key, label, _)| (key, label)).collect();
+    let body = col()
         .w_full()
         .max_w(880.0)
         .gap(22.0)
@@ -133,7 +145,9 @@ pub fn page(k: &Kit, title: &str, trailing: Option<El>, body: Vec<El>) -> El {
         .pt(30.0)
         .pb(40.0)
         .child(head)
-        .children(body)
+        .children(body.into_iter().map(|(key, _, panel)| panel.key(key)))
+        .key("page-content");
+    PageContent { body, sections }
 }
 
 /// A titled list of rows on one surface, separated by hairlines.

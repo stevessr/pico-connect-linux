@@ -1,6 +1,6 @@
 use rune::{Drag, El, Phase, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Kit, NumberField};
-use pico_connect_linux::desktop::input::{DesktopInputTuning, BUTTON_NATIVE, CONTROLLER_BUTTON_MASKS};
+use pico_connect_linux::desktop::input::DesktopInputTuning;
 
 use pico_connect_linux::desktop::pch_portal::PchEdge;
 
@@ -17,7 +17,7 @@ const EDGES: [PchEdge; 5] = [
 const PREVIEW_W: f32 = 560.0;
 const PREVIEW_H: f32 = 170.0;
 
-pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
+pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
     let c = &s.cfg;
     let desktop_type = pico_connect_linux::desktop::backend::session_name();
     let environment = group(k, s.t("桌面环境", "Desktop environment"), None, vec![item(k, s.t("检测到的会话", "Detected session"), muted(k, desktop_type))]);
@@ -163,12 +163,10 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     // binding enables the saved GUI override.
     let fallback = DesktopInputTuning::default();
     let t = c.desktop_input_tuning.as_ref().unwrap_or(&fallback);
-    input.push(row_pad(row().w_full().gap(12.0).items_start()
-        .child(controller_map(s,k,layer,t,true))
-        .child(controller_map(s,k,layer,t,false))));
-    input.push(row_pad(muted(k,s.t("系统保留键只有头显实际转发时才能映射；默认保留原始行为。", "System-reserved buttons can only be mapped if forwarded by the headset; Native preserves original behavior."))));
+    input.extend(super::controllers::rows(s, k, layer, t));
+    let mut tuning = vec![];
     if let Some(t) = &c.desktop_input_tuning {
-        input.extend([
+        tuning.extend([
             item(k, s.t("摇杆滚动", "Stick scrolling"), switch(k, t.scroll_enabled, |s| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_enabled = !t.scroll_enabled; } })),
             item(k, s.t("左摇杆滚动", "Left stick scrolling"), switch(k,t.left_stick_enabled,|s| {if let Some(t)=&mut s.cfg.desktop_input_tuning {t.left_stick_enabled=!t.left_stick_enabled;}})),
             item(k, s.t("右摇杆滚动", "Right stick scrolling"), switch(k,t.right_stick_enabled,|s| {if let Some(t)=&mut s.cfg.desktop_input_tuning {t.right_stick_enabled=!t.right_stick_enabled;}})),
@@ -183,7 +181,16 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     } else {
         input.push(row_pad(muted(k, s.t("关闭时保留 PICO_JOYSTICK_* / PICO_LONG_PRESS_MS 环境配置。", "When off, PICO_JOYSTICK_* / PICO_LONG_PRESS_MS environment settings remain in effect."))));
     }
-    input.push(row_pad(muted(k, s.t("头显请求屏幕键盘：KWin 使用系统输入法，niri / wlroots 使用已安装的 wvkbd。未安装时保持普通键盘透传。", "Headset screen-keyboard requests use KWin input method or installed wvkbd on niri/wlroots. Normal keyboard passthrough remains available without an OSK."))));
+    let keyboard_note = s.t(
+        "头显请求屏幕键盘：KWin 使用系统输入法，niri / wlroots 使用已安装的 wvkbd。未安装时保持普通键盘透传。",
+        "Headset screen-keyboard requests use KWin input method or installed wvkbd on niri/wlroots. Normal keyboard passthrough remains available without an OSK.",
+    );
+    let note = row_pad(muted(k, keyboard_note).w_full().wrap());
+    if tuning.is_empty() {
+        input.push(note);
+    } else {
+        tuning.push(note);
+    }
     let input = group(k, s.t("手柄与鼠标", "Controller & mouse"), Some(restart()), input);
     let displays = display_manager(s, k, layer);
 
@@ -291,11 +298,25 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         ],
     );
 
+    let mut sections = vec![
+        ("desktop-environment", s.t("桌面环境", "Desktop environment"), environment),
+        ("desktop-displays", s.t("显示器管理", "Display management"), displays),
+        ("desktop-touch", s.t("多屏与触控", "Displays & touch"), settings),
+        ("desktop-input", s.t("手柄与鼠标", "Controller & mouse"), input),
+    ];
+    if !tuning.is_empty() {
+        let label = s.t("摇杆与滚动", "Stick & scrolling");
+        sections.push(("desktop-stick", label, group(k, label, Some(restart()), tuning)));
+    }
+    if s.modern_protocol() {
+        sections.push(("desktop-edge", s.t("边缘穿越", "Edge crossing"), edge));
+        sections.push(("desktop-pad", s.t("触控板", "Touch pad"), touch));
+    }
     page(
         k,
         s.t("桌面与键鼠", "Desktop & Input"),
         Some(Button::new(s.t("应用并重启服务", "Apply and restart")).variant(ButtonVariant::Submit).on_press(|s: &mut Gui| s.restart_service()).build(k)),
-        if s.modern_protocol() { vec![environment, displays, settings, input, edge, touch] } else { vec![environment, displays, settings, input] },
+        sections,
     )
 }
 
@@ -571,107 +592,4 @@ pub fn on_key(s: &mut Gui, ev: &rune::KeyEvent) -> bool {
         return true;
     }
     false
-}
-
-
-// Original vector outlines, laid out from the PICO controller front/side
-// reference (no external image assets). Icon view and overlay coordinates
-// share the same 240 x 240 logical canvas so scaling stays consistent.
-static CONTROLLER_LEFT_FRONT: rune::Icon = rune::Icon {
-    name: "pc-controller-left-front-v2", view: 240.0,
-    body: r#"<path d="M61 64C59 33 80 8 112 8C146 8 173 32 173 64C173 94 156 112 132 121C123 125 120 130 121 143L123 188C124 211 116 225 101 225C86 225 78 214 74 192C66 151 61 104 61 64Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" fill="none"/><path d="M132 121C123 124 116 133 118 143L127 143C130 143 127 137 128 131" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linejoin="round"/>"#,
-};
-static CONTROLLER_RIGHT_FRONT: rune::Icon = rune::Icon {
-    name: "pc-controller-right-front-v2", view: 240.0,
-    body: r#"<path d="M179 64C181 33 160 8 128 8C94 8 67 32 67 64C67 94 84 112 108 121C117 125 120 130 119 143L117 188C116 211 124 225 139 225C154 225 162 214 166 192C174 151 179 104 179 64Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" fill="none"/><path d="M108 121C117 124 124 133 122 143L113 143C110 143 113 137 112 131" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linejoin="round"/>"#,
-};
-static CONTROLLER_SIDE: rune::Icon = rune::Icon {
-    name: "pc-controller-side-v2", view: 100.0,
-    body: r#"<path d="M74 5C86 2 94 17 94 32C94 54 73 70 51 88C39 98 26 99 18 88C12 79 18 66 28 55L45 36C49 31 44 24 45 19C51 13 64 11 74 5Z" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linejoin="round"/><path d="M74 5C61 18 56 35 58 48M28 55C33 62 29 69 23 77M78 24L87 25M74 37L83 38" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round"/><path d="M45 19L38 23Q37 29 43 32M50 47Q57 44 61 51L58 59Q53 62 48 56Z" stroke="currentColor" stroke-width="1.2" fill="none"/>"#,
-};
-
-/// Front layout follows the physical left controller and its mirrored right
-/// controller. Trigger/grip are shown in a separate side-view inset rather
-/// than as imaginary buttons on top of the front face.
-fn controller_illustration(s:&Gui,k:&Kit,left:bool,pressed:u32,jx:f32,jy:f32)->El {
-    let mirror=|x:f32| if left {x} else {240.0-x};
-    let active=|slot:usize| pressed & CONTROLLER_BUTTON_MASKS[slot]!=0;
-    let button=|x:f32,y:f32,r:f32,label:&str,on:bool| {
-        col().absolute(x-r,y-r).size(r*2.0,r*2.0).radius(r)
-            .border(1.2,if on {k.c.bg_accent} else {k.c.border_strong})
-            .fill(if on {k.c.bg_accent.alpha(0.3)} else {k.c.layer_02})
-            .center().child(text(label.to_owned()).font(k.ty.text_xsmall_medium).color(if on {k.c.text_accent} else {k.c.text_strong}))
-    };
-    let side_x=if left {151.0} else {3.0};
-    let face=if left {&CONTROLLER_LEFT_FRONT} else {&CONTROLLER_RIGHT_FRONT};
-    let stick_x=mirror(101.0);
-    let stick_y=43.0;
-    // Raw axes are visualized directly; the existing firmware axis mapping
-    // is applied by the input backend, not guessed in the illustration.
-    let axis=|v:f32| if v.is_finite() {v.clamp(-1.0,1.0)} else {0.0};
-    let sx=axis(jx);let sy=axis(jy);
-    let mag=(sx*sx+sy*sy).sqrt().max(1.0);
-    let mut canvas=el().size(240.0,240.0).radius(10.0).fill(k.c.layer_02)
-        .child(el().absolute(0.0,0.0).size(240.0,240.0).child(crate::ui::icon_el(face,240.0,k.c.border_strong)))
-        .child(button(mirror(128.0),58.0,10.0,if left {"Y"} else {"B"},active(1)))
-        .child(button(mirror(112.0),77.0,10.0,if left {"X"} else {"A"},active(0)))
-        .child(button(mirror(86.0),75.0,8.0,"○",active(5)))
-        .child(button(mirror(77.0),55.0,8.0,if left {"≡"} else {"▣"},left && active(6)))
-        .child(el().absolute(stick_x-14.0,stick_y-14.0).size(28.0,28.0).radius(14.0)
-            .border(1.5,if active(2) {k.c.bg_accent} else {k.c.border_strong}).fill(k.c.layer_02))
-        .child(el().absolute(stick_x-7.0+sx/mag*6.0,stick_y-7.0-sy/mag*6.0).size(14.0,14.0).radius(7.0)
-            .fill(if active(2) {k.c.bg_accent} else {k.c.border_strong}).key(if left {"left-stick-dot"} else {"right-stick-dot"}))
-        .child(el().absolute(side_x,140.0).size(84.0,84.0).child(crate::ui::icon_el(&CONTROLLER_SIDE,84.0,k.c.border_strong)))
-        .child(button(side_x+34.0,162.0,8.0,"T",active(3)))
-        .child(button(side_x+46.0,185.0,8.0,"G",active(4)))
-        .child(el().absolute(side_x+5.0,226.0).child(text(s.t("侧视","Side").to_owned()).font(k.ty.text_xsmall_medium).color(k.c.text_muted)));
-    // The right physical capture key is not proven to correspond to the
-    // protocol menu bit. Its drawn icon stays neutral; show the raw menu
-    // event on the separate mapping row instead.
-    if left {
-        canvas=canvas.child(el().absolute(10.0,32.0).child(text(s.t("菜单","Menu").to_owned()).font(k.ty.text_xsmall_medium).color(k.c.text_muted)));
-    } else {
-        canvas=canvas.child(el().absolute(185.0,32.0).child(text(s.t("截/录屏","Capture").to_owned()).font(k.ty.text_xsmall_medium).color(k.c.text_muted)));
-    }
-    canvas
-}
-
-/// Physical button mapping rows, synchronized with the illustration's slot order.
-/// Two controller-shaped cards, with explicit left/right labels and individual
-/// selectable button rows. The actual input routing uses the same slot order.
-fn controller_map(s:&Gui,k:&Kit,layer:&mut Vec<El>,t:&DesktopInputTuning,left:bool)->El {
-    let codes=if left {t.left_buttons} else {t.right_buttons};
-    let ids=if left {["map-l-x","map-l-y","map-l-stick","map-l-trigger","map-l-grip","map-l-home","map-l-menu"]}
-        else {["map-r-a","map-r-b","map-r-stick","map-r-trigger","map-r-grip","map-r-home","map-r-menu"]};
-    let labels=[if left {"X"} else {"A"},if left {"Y"} else {"B"},s.t("摇杆按压","Stick click"),
-        s.t("扳机","Trigger"),s.t("握把","Grip"),"Home",if left {"Menu"} else {s.t("Menu 事件","Menu event")}];
-    let live=if left {&s.vr.left_controller} else {&s.vr.right_controller};
-    let pressed=if live.active {live.state_bitmask} else {0};
-    let mut body=col().grow(1.0).w(0.0).gap(6.0).radius(16.0).border(1.0,k.c.border_base).fill(k.c.layer_02).px(10.0).py(10.0)
-        .child(text(s.t(if left {"左手柄"} else {"右手柄"},if left {"Left controller"} else {"Right controller"})).font(k.ty.body_medium).color(k.c.text_strong))
-        .child(row().w_full().justify_center().child(controller_illustration(s,k,left,pressed,if live.active {live.joystick_x} else {0.0},if live.active {live.joystick_y} else {0.0})))
-        .child(text(s.t("T 扳机 · G 握把 · 高亮为按下","T Trigger · G Grip · Highlight = pressed")).font(k.ty.text_xsmall_medium).color(k.c.text_muted));
-    if !left {
-        body=body.child(text(s.t("截/录屏为系统键，协议映射尚未确认。","Capture is a system key; protocol mapping unverified.")).font(k.ty.text_xsmall_medium).color(k.c.text_muted));
-    }
-    for slot in [3usize,4,2,1,0,5,6] {
-        let mut options=vec![(BUTTON_NATIVE.to_string(),s.t("默认行为","Native / default").to_owned()),
-            ("0".into(),s.t("禁用","Disabled").to_owned()),("272".into(),s.t("鼠标左键","Mouse left").to_owned()),
-            ("273".into(),s.t("鼠标右键","Mouse right").to_owned()),("274".into(),s.t("鼠标中键","Mouse middle").to_owned())];
-        for key in ["esc","backspace","tab","enter","space","left","right","up","down","home","end","pageup","pagedown","delete","ctrl","shift","alt","super","back","forward","f1","f2","f3","f4","f5","f6","f7","f8","f9","f10","f11","f12","a","b","c","d","e","f","g","h","i","j","k","l","m","n","o","p","q","r","s","t","u","v","w","x","y","z","0","1","2","3","4","5","6","7","8","9"] {
-            if let Ok(Some(code))=pico_connect_linux::desktop::input::parse_back_button_key(key) {
-                if !options.iter().any(|(id,_)|id==&code.to_string()) {options.push((code.to_string(),key.to_uppercase()));}
-            }
-        }
-        let current=codes[slot].to_string();
-        if !options.iter().any(|(id,_)|id==&current) {options.push((current.clone(),format!("evdev {}",codes[slot])));}
-        let label=if pressed & CONTROLLER_BUTTON_MASKS[slot]!=0 {format!("● {}",labels[slot])} else {labels[slot].to_owned()};
-        body=body.child(item(k,&label,crate::ui::select_owned_width(s,k,layer,ids[slot],options,&current,150.0,move |s,id| {
-            if let Ok(code)=id.parse::<u16>() {
-                let t=s.cfg.desktop_input_tuning.get_or_insert_with(DesktopInputTuning::default);
-                if left {t.left_buttons[slot]=code;} else {t.right_buttons[slot]=code;}
-            }
-        })));
-    }
-    body
 }

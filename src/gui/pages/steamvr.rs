@@ -1,10 +1,10 @@
-use rune::{El, ScrollSpec, col, row, text};
+use rune::{ScrollSpec, col, row, text};
 use rune_kit::{Button, ButtonVariant, Kit};
 
 use crate::state::Gui;
 use crate::ui::{Tone, group, item, page, panel, pill};
 
-pub fn view(s: &Gui, k: &Kit) -> El {
+pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
     let sv = &s.steamvr;
     let chip = |label: String, ok: bool| pill(k, &label, if ok { Tone::Good } else { Tone::Idle });
     let mut chips = row()
@@ -133,5 +133,10 @@ pub fn view(s: &Gui, k: &Kit) -> El {
         .child(text(detail).font(k.ty.ui).color(k.c.text_muted).selectable(true))
         .child(col().w_full().border(1.0,k.c.border_weak).radius(8.0).clip_rounded(8.0).child(body))
         .child(text(s.t("每 2 秒刷新 · 每个来源保留最近 160 行 · 可选中文字复制","Refreshes every 2 seconds · latest 160 lines per source · select text to copy")).font(k.ty.ui).color(k.c.text_muted));
-    page(k, "SteamVR", None, vec![status, driver, haptics, logs])
+    page(k, "SteamVR", None, vec![
+        ("vr-status", s.t("状态", "Status"), status),
+        ("vr-driver", s.t("驱动", "Driver"), driver),
+        ("vr-haptics", s.t("手柄振动", "Controller haptics"), haptics),
+        ("vr-logs", s.t("SteamVR 日志", "SteamVR logs"), logs),
+    ])
 }

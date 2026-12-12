@@ -61,7 +61,7 @@ impl Page {
             Page::Stream => ("串流", "Streaming"),
             Page::DpVr => ("DP-VR", "DP-VR"),
             Page::Desktop => ("桌面与键鼠", "Desktop & Input"),
-            Page::Tracking => ("面部与眼动", "Face & Eyes"),
+            Page::Tracking => ("追踪", "Tracking"),
             Page::SteamVr => ("SteamVR", "SteamVR"),
             Page::Logs => ("日志", "Logs"),
         };
@@ -99,6 +99,8 @@ pub struct Gui {
     pub demo: bool,
     pub lang: Lang,
     pub page: Page,
+    /// Disambiguates short sections that all clamp to the end of a page.
+    pub last_jump: Option<&'static str>,
     /// Key of the open dropdown, if any.
     pub open: Option<&'static str>,
     pub now: f64,
@@ -169,6 +171,7 @@ impl Gui {
             demo,
             lang: Lang::detect(),
             page: Page::Overview,
+            last_jump: None,
             open: None,
             now: 0.0,
             toast: None,
