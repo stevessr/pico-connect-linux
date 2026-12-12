@@ -127,6 +127,7 @@ pub struct Gui {
 
     pub displays_edit: Vec<DisplayInfo>,
     pub resize_target: Option<String>,
+    pub virtual_options_open: bool,
     pub virtual_width: u32,
     pub virtual_height: u32,
     pub virtual_fps: u32,
@@ -203,6 +204,7 @@ impl Gui {
             enable_usb: true,
             displays_edit: Vec::new(),
             resize_target: None,
+            virtual_options_open: false,
             virtual_width: 1920,
             virtual_height: 1080,
             virtual_fps: 60,

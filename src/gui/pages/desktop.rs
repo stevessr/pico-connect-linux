@@ -182,7 +182,8 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
     }
     let input_hint = format!("{}\n{keyboard_note}", s.t("改键需重启服务。", "Restart to apply bindings."));
     let input = group(k, s.t("手柄与鼠标", "Controller & mouse"), Some(info(k, &input_hint)), input);
-    let displays = display_manager(s, k, layer);
+    let displays = display_manager(s, k);
+    let virtual_title = s.t("虚拟显示器", "Virtual displays");
 
     // ---- Touch pad ---------------------------------------------------------------------
     let pad = col()
@@ -291,6 +292,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
     let mut sections = vec![
         ("desktop-environment", s.t("桌面环境", "Desktop environment"), environment),
         ("desktop-displays", s.t("显示器管理", "Display management"), displays),
+        ("desktop-virtual", virtual_title, virtual_displays(s, k, layer, virtual_title)),
         ("desktop-touch", s.t("多屏与触控", "Displays & touch"), settings),
         ("desktop-input", s.t("手柄与鼠标", "Controller & mouse"), input),
     ];
@@ -347,7 +349,7 @@ fn refresh_label(millihertz: i32) -> String {
 }
 
 /// Unified physical and virtual display management.
-pub fn display_manager(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
+fn display_manager(s: &Gui, k: &Kit) -> El {
     let mut disp_rows = vec![
         item(
             k,
@@ -468,38 +470,69 @@ pub fn display_manager(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                     .variant(ButtonVariant::Ghost)
                     .on_press(|s: &mut Gui| s.reselect_monitors())
                     .build(k),
-            )
-            .child(
-                Button::new(s.t("新建虚拟显示器", "New virtual display"))
-                    .variant(ButtonVariant::Outline)
-                    .on_press(|s: &mut Gui| s.create_virtual_display())
-                    .build(k).key("new-virtual-display"),
             ),
     ));
-    {
-        let fps = if s.cfg.desktop_fps == 0 { 60 } else { s.cfg.desktop_fps.clamp(30, 120) };
-        disp_rows.push(row_pad(muted(k, format!("{} · {fps} Hz", s.t("快速创建虚拟显示器", "Quick-create virtual displays")))));
-        disp_rows.push(row_pad(
-            row().gap(8.0)
-                .child(Button::new("1920×1080").variant(ButtonVariant::Outline).on_press(move |s: &mut Gui| s.create_virtual_display_with_mode(1920, 1080, fps)).build(k))
-                .child(Button::new("1200×1920").variant(ButtonVariant::Outline).on_press(move |s: &mut Gui| s.create_virtual_display_with_mode(1200, 1920, fps)).build(k))
-                .child(Button::new("2560×1440").variant(ButtonVariant::Outline).on_press(move |s: &mut Gui| s.create_virtual_display_with_mode(2560, 1440, fps)).build(k))
-                .child(Button::new("2160×2160").variant(ButtonVariant::Outline).on_press(move |s: &mut Gui| s.create_virtual_display_with_mode(2160, 2160, fps)).build(k)),
-        ));
+    group(k, s.t("显示器管理", "Display management"), None, disp_rows)
+}
+
+const VIRTUAL_PRESETS: [(u32, u32); 4] = [
+    (1920, 1080), (1200, 1920), (2560, 1440), (2160, 2160),
+];
+
+fn virtual_displays(s: &Gui, k: &Kit, layer: &mut Vec<El>, title: &str) -> El {
+    let niri = pico_connect_linux::desktop::backend::primary().name() == "niri";
+    let fps = match s.cfg.desktop_fps {
+        0 => 60,
+        fps => fps.clamp(30, 120),
+    };
+    let presets = row().w_full().flex_wrap().gap(8.0).children(
+        VIRTUAL_PRESETS.into_iter().map(|(w, h)| {
+            Button::new(format!("{w}×{h}"))
+                .variant(ButtonVariant::Outline)
+                .on_press(move |s: &mut Gui| s.create_virtual_display_with_mode(w, h, fps))
+                .build(k)
+                .key(format!("virtual-preset-{w}-{h}"))
+        }),
+    );
+    let mut disp_rows = vec![row_pad(
+        col().w_full().gap(8.0)
+            .child(muted(k, format!("{} · {fps} Hz", s.t("快速创建", "Quick create"))))
+            .child(presets),
+    )];
+    let mut custom = row().w_full().center_y().flex_wrap().gap(8.0);
+    if niri {
+        let toggle = if s.virtual_options_open {
+            s.t("收起设置", "Hide settings")
+        } else {
+            s.t("自定义", "Customize")
+        };
+        custom = custom.child(
+            Button::new(toggle)
+                .variant(ButtonVariant::Ghost)
+                .on_press(|s: &mut Gui| s.virtual_options_open = !s.virtual_options_open)
+                .build(k).key("virtual-options"),
+        );
     }
-    if pico_connect_linux::desktop::backend::primary().name() == "niri" {
-        disp_rows.push(slider_item(k, s.t("自定义虚拟屏宽度", "Custom virtual width"), "virtual-width", s.virtual_width as f32, 320.0..=4096.0, 2.0, format!("{} px", s.virtual_width), |s,v,_| s.virtual_width = v as u32));
-        disp_rows.push(slider_item(k, s.t("自定义虚拟屏高度", "Custom virtual height"), "virtual-height", s.virtual_height as f32, 240.0..=4096.0, 2.0, format!("{} px", s.virtual_height), |s,v,_| s.virtual_height = v as u32));
+    custom = custom
+        .child(muted(k, format!("{}×{} · {} Hz", s.virtual_width, s.virtual_height, s.virtual_fps)))
+        .child(spacer())
+        .child(Button::new(s.t("新建虚拟显示器", "New virtual display"))
+            .variant(ButtonVariant::Submit)
+            .on_press(|s: &mut Gui| s.create_virtual_display())
+            .build(k).key("new-virtual-display"));
+    disp_rows.push(row_pad(custom));
+    if niri && s.virtual_options_open {
+        disp_rows.push(slider_item(k, s.t("宽度", "Width"), "virtual-width", s.virtual_width as f32, 320.0..=4096.0, 2.0, format!("{} px", s.virtual_width), |s,v,_| s.virtual_width = v as u32));
+        disp_rows.push(slider_item(k, s.t("高度", "Height"), "virtual-height", s.virtual_height as f32, 240.0..=4096.0, 2.0, format!("{} px", s.virtual_height), |s,v,_| s.virtual_height = v as u32));
         let current=s.virtual_fps.to_string();
         let mut rates:Vec<(String,String)>=[60,72,75,80,90,100,120].into_iter().map(|n|(n.to_string(),format!("{n} Hz"))).collect();
         if !rates.iter().any(|(id,_)|id==&current){rates.push((current.clone(),format!("{current} Hz")));}
-        disp_rows.push(item(k,s.t("独立刷新率","Virtual refresh rate"),select_owned(s,k,layer,"virtual-refresh",rates,&current,|s,id|{
+        disp_rows.push(item(k,s.t("自定义刷新率","Custom refresh rate"),select_owned(s,k,layer,"virtual-refresh",rates,&current,|s,id|{
             if let Ok(hz)=id.parse::<u32>(){s.virtual_fps=hz.clamp(60,120);}
         })));
-        disp_rows.push(row_pad(Button::new(s.t("创建自定义虚拟屏", "Create custom virtual display")).variant(ButtonVariant::Outline).on_press(|s: &mut Gui| s.create_virtual_display()).build(k)));
     }
     // Only niri-controlled virtual DRM outputs support live resizing in the current backend.
-    if pico_connect_linux::desktop::backend::primary().name() == "niri" {
+    if niri {
         let virtuals: Vec<_> = s.displays_edit.iter().filter(|d| d.connected && d.display_name.starts_with("Virtual-") && d.display_type == pico_connect_linux::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePicoVirtual as i32).collect();
         if let Some(target) = virtuals.iter().copied().find(|d| Some(d.display_id.as_str()) == s.resize_target.as_deref()).or_else(|| virtuals.first().copied()) {
             let choices = virtuals.iter().map(|d| (d.display_id.clone(), format!("{} · {}", d.display_name, d.display_id))).collect();
@@ -508,7 +541,7 @@ pub fn display_manager(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                 let label = format!("{}×{}", r.width as u32, r.height as u32);
                 (label.clone(), label)
             }).collect();
-            for (w,h) in [(1920,1080),(1200,1920),(2560,1440),(2160,2160)] { let label = format!("{w}×{h}"); if !modes.iter().any(|(id,_)| id == &label) { modes.push((label.clone(),label)); } }
+            for (w,h) in VIRTUAL_PRESETS { let label = format!("{w}×{h}"); if !modes.iter().any(|(id,_)| id == &label) { modes.push((label.clone(),label)); } }
             let mut seen = std::collections::HashSet::new();
             modes.retain(|(id,_)| seen.insert(id.clone()));
             let current = target.current_resolution.as_ref().map(|r| format!("{}×{}", r.width as u32, r.height as u32)).unwrap_or_default();
@@ -533,7 +566,7 @@ pub fn display_manager(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     if let Some((msg, ok)) = &s.st.display_resize_result {
         disp_rows.push(row_pad(muted(k, format!("{}: {msg}", if *ok { s.t("已应用", "Applied") } else { s.t("失败", "Failed") }))));
     }
-    group(k, s.t("显示器管理", "Display management"), None, disp_rows)
+    group(k, title, None, disp_rows)
 }
 
 /// Scaled map of the desktop with the headset space to its right.
@@ -553,9 +586,10 @@ fn layout_preview(s: &Gui, k: &Kit) -> El {
     }
     let (hmd_x, hmd_w, hmd_h) = (max_x + 120.0, 1600.0, 1080.0);
     let span_x = (hmd_x + hmd_w - min_x).max(1.0);
-    let span_y = (max_y.max(hmd_h) - min_y).max(1.0);
+    let span_y = (max_y - min_y).max(hmd_h);
     let scale = ((PREVIEW_W - 32.0) / span_x).min((PREVIEW_H - 28.0) / span_y);
-    let (ox, oy) = (16.0, 14.0);
+    let ox = (PREVIEW_W - span_x * scale) / 2.0;
+    let oy = (PREVIEW_H - span_y * scale) / 2.0;
 
     let mut canvas = el()
         .size(PREVIEW_W, PREVIEW_H)
