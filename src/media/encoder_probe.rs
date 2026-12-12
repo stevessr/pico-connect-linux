@@ -84,18 +84,68 @@ async fn works(backend: EncoderBackend, device: Option<String>, format: Format) 
     }
 }
 
+const BACKENDS: [EncoderBackend; 4] = [
+    EncoderBackend::Nvenc,
+    EncoderBackend::Qsv,
+    EncoderBackend::Vaapi,
+    EncoderBackend::Software,
+];
+
+/// Check just the requested format at service start, including after a cold start
+/// without a GUI inventory. Do not probe a different card when the user pinned one.
+pub async fn resolve_for_format(
+    backend: EncoderBackend,
+    id: Option<&str>,
+    format: Format,
+) -> anyhow::Result<(EncoderBackend, Option<String>)> {
+    let fallback = resolve_gpu(backend, id)?;
+    if backend != EncoderBackend::Auto {
+        return Ok(fallback);
+    }
+    let gpus = encoder_gpus();
+    if gpus.is_empty() {
+        return Ok(fallback);
+    }
+    let probe = async {
+        for candidate in BACKENDS {
+            if candidate == EncoderBackend::Software {
+                if works(candidate, None, format).await {
+                    return Some((candidate, None));
+                }
+                break;
+            }
+            for gpu in &gpus {
+                if !gpu.supports(candidate) || id.is_some_and(|id| id != gpu.id && id != gpu.node) {
+                    continue;
+                }
+                let Ok((_, device)) = resolve_gpu(candidate, Some(&gpu.id)) else {
+                    continue;
+                };
+                if works(candidate, device.clone(), format).await {
+                    tracing::info!(gpu = %gpu.label, ?candidate, ?format, "Auto encoder probe succeeded");
+                    // Keep the tested backend. A single NVIDIA GPU still has no device
+                    // override, so native desktop and in-driver VR encoding stay enabled.
+                    return Some((candidate, device));
+                }
+            }
+        }
+        None
+    };
+    // A slow or missing FFmpeg should never prevent native-only installations starting.
+    Ok(timeout(Duration::from_secs(3), probe)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(fallback))
+}
+
 async fn device_choices(gpu: Option<EncoderGpu>) -> DeviceChoices {
     let id = gpu.as_ref().map(|g| g.id.clone());
     let label = gpu
         .as_ref()
         .map_or_else(|| "CPU".to_owned(), |g| g.label.clone());
     let mut encoders = Vec::new();
-    for backend in [
-        EncoderBackend::Nvenc,
-        EncoderBackend::Qsv,
-        EncoderBackend::Vaapi,
-        EncoderBackend::Software,
-    ] {
+    for backend in BACKENDS {
         if !gpu
             .as_ref()
             .map_or(backend == EncoderBackend::Software, |g| g.supports(backend))
@@ -180,6 +230,26 @@ mod tests {
                 .flat_map(|d| &d.encoders)
                 .any(|e| e.backend == EncoderBackend::Qsv && e.formats.contains(&Format::ALL[0]))
         );
+        let intel = devices
+            .iter()
+            .find(|d| d.encoders.iter().any(|e| e.backend == EncoderBackend::Qsv))
+            .unwrap();
+        let (backend, node) =
+            resolve_for_format(EncoderBackend::Auto, intel.id.as_deref(), Format::ALL[0])
+                .await
+                .unwrap();
+        assert_eq!(backend, EncoderBackend::Qsv);
+        assert!(node.unwrap().starts_with("/dev/dri/renderD"));
+        if devices
+            .iter()
+            .flat_map(|d| &d.encoders)
+            .any(|e| e.backend == EncoderBackend::Nvenc && e.formats.contains(&Format::ALL[0]))
+        {
+            let auto = resolve_for_format(EncoderBackend::Auto, None, Format::ALL[0])
+                .await
+                .unwrap();
+            assert_eq!(auto.0, EncoderBackend::Nvenc);
+        }
         for device in devices {
             for enc in device.encoders {
                 assert!(!enc.formats.is_empty());

@@ -656,11 +656,16 @@ pub async fn start_server_runtime(
     status: Arc<RwLock<RuntimeState>>,
 ) -> anyhow::Result<RuntimeHandle> {
     let mut cfg = cfg;
-    (cfg.encoder_backend, cfg.encoder_gpu) = crate::media::gpu::resolve_gpu(
-        cfg.encoder_backend, cfg.encoder_gpu.as_deref(),
-    )?;
     // Keep saved GUI preferences intact; enforce the selected legacy profile on the runtime copy.
     cfg.restrict_protocol_features(None);
+    (cfg.encoder_backend, cfg.encoder_gpu) = crate::media::encoder_probe::resolve_for_format(
+        cfg.encoder_backend,
+        cfg.encoder_gpu.as_deref(),
+        crate::media::encoder_probe::Format {
+            codec: cfg.codec,
+            ten_bit: cfg.effective_bit_depth() == 10,
+        },
+    ).await?;
     // Undo audio default-device switching left behind by a server that exited while streaming.
     crate::media::audio::recover_audio_routing().await;
     crate::desktop::display::set_primary_display(cfg.primary_display.clone());
