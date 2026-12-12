@@ -39,6 +39,7 @@ pub struct Settings {
     pub codec: i32,
     pub bit_depth_10: bool,
     pub encoder_backend: EncoderBackend,
+    pub encoder_gpu: Option<String>,
     pub package_type: i32,
     pub experimental_1067_dynamic_extension: bool,
     pub capture_source: CaptureSource,
@@ -133,6 +134,7 @@ impl Settings {
             codec: c.codec as i32,
             bit_depth_10: c.bit_depth_10,
             encoder_backend: c.encoder_backend,
+            encoder_gpu: c.encoder_gpu.clone(),
             package_type: c.package_type as i32,
             experimental_1067_dynamic_extension: c.experimental_1067_dynamic_extension,
             capture_source: c.capture_source,
@@ -212,6 +214,7 @@ impl Settings {
         c.codec = VideoCodecType::try_from(self.codec).unwrap_or(d.codec);
         c.bit_depth_10 = self.bit_depth_10;
         c.encoder_backend = self.encoder_backend;
+        c.encoder_gpu = self.encoder_gpu.clone();
         c.package_type = PackageType::try_from(self.package_type).unwrap_or(d.package_type);
         c.experimental_1067_dynamic_extension = self.experimental_1067_dynamic_extension;
         c.capture_source = self.capture_source;
@@ -321,6 +324,8 @@ mod tests {
     fn round_trips_through_json() {
         let s = Settings {
             edge: PchEdge::Left,
+            encoder_backend: EncoderBackend::Qsv,
+            encoder_gpu: Some("0000:00:02.0".into()),
             face_tracking_mode: FaceTrackingMode::LipsOnly,
             capture_source: CaptureSource::PipeWire,
             codec: VideoCodecType::KAv1 as i32,

@@ -492,7 +492,7 @@ fn shared_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
         s.t("视频编码", "Video codec"),
         seg(
             k,
-            &["H.264", "HEVC", "AV1"],
+            &["H.264 (AVC)", "HEVC", "AV1"],
             codecs.iter().position(|x| *x == c.codec),
             move |s, i| {
                 s.cfg.codec = codecs[i];
@@ -510,21 +510,58 @@ fn shared_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
         ));
     }
     let backends = [
-        EncoderBackend::Auto,
-        EncoderBackend::Nvenc,
-        EncoderBackend::Vaapi,
-        EncoderBackend::Software,
+        ("auto", s.t("自动", "Auto"), EncoderBackend::Auto),
+        ("nvenc", "NVIDIA NVENC", EncoderBackend::Nvenc),
+        ("qsv", "Intel Quick Sync (QSV)", EncoderBackend::Qsv),
+        ("vaapi", "VA-API", EncoderBackend::Vaapi),
+        ("cpu", s.t("软件编码 (CPU)", "Software (CPU)"), EncoderBackend::Software),
     ];
+    let backend_id = backends.iter().find(|b| b.2 == c.encoder_backend).unwrap().0;
     enc_rows.push(item(
         k,
         s.t("编码器", "Encoder"),
-        seg(
-            k,
-            &[s.t("自动", "Auto"), "NVENC", "VA-API", s.t("CPU", "CPU")],
-            backends.iter().position(|x| *x == c.encoder_backend),
-            move |s, i| s.cfg.encoder_backend = backends[i],
+        select(
+            s, k, layer, "encoder-backend",
+            backends.iter().map(|&(id, label, _)| (id, label.into())).collect(),
+            backend_id,
+            move |s, id| {
+                let Some(&(_, _, backend)) = backends.iter().find(|b| b.0 == id) else { return };
+                s.cfg.encoder_backend = backend;
+                if let Some(id) = &s.cfg.encoder_gpu
+                    && !s.encoder_gpus.iter().any(|g| g.id == *id && g.supports(backend))
+                {
+                    s.cfg.encoder_gpu = None;
+                }
+            },
         ),
     ));
+    if c.encoder_backend != EncoderBackend::Software {
+        let mut gpus = vec![("auto".to_owned(), s.t("自动", "Auto").to_owned())];
+        for gpu in s.encoder_gpus.iter().filter(|g| g.supports(c.encoder_backend)) {
+            gpus.push((gpu.id.clone(), gpu.label.clone()));
+        }
+        if let Some(id) = &c.encoder_gpu && !gpus.iter().any(|g| g.0 == *id) {
+            gpus.push((id.clone(), format!("{} · {id}", s.t("不可用", "Unavailable"))));
+        }
+        enc_rows.push(explained(
+            k,
+            s.t("编码 GPU", "Encoding GPU"),
+            s.t("仅选择编码显卡，不改变桌面采集设备。编码器自动时，指定 Intel 使用 QSV，NVIDIA 使用 NVENC，其余使用 VA-API。硬件支持取决于显卡、驱动和 FFmpeg。",
+                "Selects the encoder, not the capture device. With Auto, a selected Intel GPU uses QSV, NVIDIA uses NVENC, others use VA-API. Codec support depends on the GPU, driver and FFmpeg."),
+            select_owned(s, k, layer, "encoder-gpu", gpus, c.encoder_gpu.as_deref().unwrap_or("auto"),
+                |s, id| s.cfg.encoder_gpu = (id != "auto").then(|| id.to_owned())),
+        ));
+    }
+    let qsv = c.encoder_backend == EncoderBackend::Qsv
+        || (c.encoder_backend == EncoderBackend::Auto && s.encoder_gpus.iter().any(|gpu| {
+            Some(&gpu.id) == c.encoder_gpu.as_ref() && gpu.preferred() == EncoderBackend::Qsv
+        }));
+    if qsv && c.codec == VideoCodecType::KH265 {
+        enc_rows.push(crate::ui::row_pad(muted(k, s.t(
+            "部分 Intel 显卡仍会输出 HEVC B 帧。若头显卡顿，请改用 H.264 (AVC)。",
+            "Some Intel GPUs emit HEVC B-frames. If playback stalls, try H.264 (AVC).",
+        ))));
+    }
     let packet = select(
         s,
         k,
@@ -698,6 +735,7 @@ pub(crate) fn apply_profile(s: &mut Gui) {
     s.cfg.codec = VideoCodecType::KH265;
     s.cfg.bit_depth_10 = false;
     s.cfg.encoder_backend = EncoderBackend::Auto;
+    s.cfg.encoder_gpu = None;
     s.cfg.package_type = PackageType::KDynamicExtension; // Automatically falls back on 10.6.6 / 10.6.7.
     s.cfg.experimental_1067_dynamic_extension = false;
     s.cfg.vr_width = pico_connect_linux::session::P4U_PER_EYE_RES;

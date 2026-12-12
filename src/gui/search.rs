@@ -37,7 +37,7 @@ fn aliases(section: &str) -> &'static str {
         "overview-telemetry" => "串流遥测 网络延迟 丢包 PC 供电方式 电池 直流电 电源 交流电 telemetry latency loss power battery",
         "overview-trackers" => "追踪器 trackers",
         "stream-vr" => "分辨率 刷新率 画面来源 帧率 resolution refresh fps frame source steamvr",
-        "stream-encoding" => "编码器 封包 encoder codec av1 hevc h264 h265 10-bit nvenc packet",
+        "stream-encoding" => "编码器 编码显卡 编码 GPU 封包 encoder codec av1 hevc avc h.264 h264 h265 10-bit nvenc packet intel quick sync qsv va-api vaapi",
         "stream-desktop" => {
             "桌面采集 动态分辨率 刷新率 帧率 desktop capture resolution fps pipewire"
         }

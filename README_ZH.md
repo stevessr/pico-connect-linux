@@ -40,7 +40,7 @@ pico-connect-linux 是 PICO 互联（PICO Connect）PC 端的开源 Linux 实现
 | | 支持情况 |
 | :--- | :--- |
 | **桌面环境** | KDE Plasma 6（Wayland，完整支持）、niri、X11（基础支持） |
-| **视频编码** | NVIDIA NVENC、VA-API（AMD / Intel）、软件编码 |
+| **视频编码** | NVIDIA NVENC、Intel Quick Sync (QSV)、VA-API（AMD / Intel）、软件编码 |
 | **VR 运行时** | SteamVR（Linux） |
 | **DP-VR** | PICO Space Pro；显卡需支持 DisplayPort 1.4 与 DSC；KDE Plasma 6 需应用 KWin 补丁（[`patches/kwin`](patches/kwin/README.md)）；已在 RTX 4090 上验证 |
 | **音频** | PipeWire |
@@ -104,6 +104,7 @@ programs.pico-connect-linux = {
 
 ### 图形界面操作
 
+- 「串流 → 配置」可选择编码器和编码 GPU，重启服务后生效。命令行示例：`--encoder qsv --encoder-gpu 0000:00:02.0`，也可指定 `/dev/dri/renderD128`。两项均自动时保留原有策略；只指定显卡时，Intel 使用 QSV，NVIDIA 使用 NVENC，其余使用 VA-API。选择编码 GPU 不会更改桌面采集设备。QSV 需要支持相应编码格式的 Intel 显卡、驱动及 FFmpeg；若 HEVC 播放卡顿，请尝试 H.264（头显显示为 AVC）。
 - 按 **Ctrl+K** 跨页搜索设置，支持中英文关键词。用 **↑ / ↓** 选择、**Enter** 跳转、**Esc** 关闭。**Ctrl+1 至 7** 切换页面。
 - 选择或自动识别到 10.6.x 协议时，左栏和搜索结果会隐藏 **DP-VR**，**Ctrl+3** 暂停使用，其他快捷键不变。
 - 在「桌面与键鼠 → 手柄与鼠标」中，拖动旋转手柄，点击按键后可在全键盘和鼠标图上多选。点「确认」保存组合，取消或按 Esc 放弃。光标策略实时生效，改键需要重启服务。

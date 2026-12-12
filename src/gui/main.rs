@@ -782,6 +782,43 @@ mod tests {
     }
 
     #[test]
+    fn quick_sync_selection_is_restart_bound_and_cpu_clears_gpu() {
+        use pico_connect_linux::media::encoder::EncoderBackend;
+        let mut rt = scene("stream");
+        settle(&mut rt);
+        rt.click("nav-Stream-Shared");
+        settle(&mut rt);
+        rt.click("encoder-backend-trigger");
+        settle(&mut rt);
+        rt.click("encoder-backend-option-qsv");
+        settle(&mut rt);
+        assert_eq!(rt.state.cfg.encoder_backend, EncoderBackend::Qsv);
+        assert_eq!(rt.state.pending_groups(), ["Encoding & packets"]);
+        assert!(rt.find("encoder-gpu-trigger").is_some());
+        let gpu = rt.state.encoder_gpus.iter()
+            .find(|g| g.supports(EncoderBackend::Qsv)).map(|g| g.id.clone());
+        if let Some(id) = gpu {
+            rt.click("encoder-gpu-trigger");
+            settle(&mut rt);
+            rt.click(&format!("encoder-gpu-option-{id}"));
+            settle(&mut rt);
+            assert_eq!(rt.state.cfg.encoder_gpu.as_ref(), Some(&id));
+        } else {
+            rt.state.cfg.encoder_gpu = Some("0000:00:02.0".into());
+        }
+        let saved = settings::Settings::capture(&rt.state);
+        rt.click("encoder-backend-trigger");
+        settle(&mut rt);
+        rt.click("encoder-backend-option-cpu");
+        settle(&mut rt);
+        assert!(rt.state.cfg.encoder_gpu.is_none());
+        assert!(rt.find("encoder-gpu-trigger").is_none());
+        saved.apply(&mut rt.state);
+        assert_eq!(rt.state.cfg.encoder_gpu, saved.encoder_gpu);
+        assert_eq!(rt.state.cfg.encoder_backend, EncoderBackend::Qsv);
+    }
+
+    #[test]
     fn stereo_dropdown_accepts_nonpreset_and_changes_limit() {
         let mut rt = scene("stream");
         rt.state.cfg.vr_bitrate_kbps = 335_000;

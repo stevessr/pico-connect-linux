@@ -41,7 +41,7 @@ Documentation:
 | | Supported |
 | :--- | :--- |
 | **Desktop environment** | KDE Plasma 6 (Wayland, full support), niri, X11 (basic support) |
-| **Video encoding** | NVIDIA NVENC, VA-API (AMD / Intel), software encoding |
+| **Video encoding** | NVIDIA NVENC, Intel Quick Sync (QSV), VA-API (AMD / Intel), software encoding |
 | **VR runtime** | SteamVR (Linux) |
 | **DP-VR** | PICO Space Pro; GPU with DisplayPort 1.4 and DSC; KDE Plasma 6 requires the KWin patch ([`patches/kwin`](patches/kwin/README.md)); verified on RTX 4090 |
 | **Audio** | PipeWire |
@@ -113,6 +113,7 @@ driver.
 
 ### Using the control panel
 
+- Under **Streaming → Configuration**, choose an encoder and encoding GPU, then restart the service. CLI: `--encoder qsv --encoder-gpu 0000:00:02.0` (or use a render node such as `/dev/dri/renderD128`). Both Auto preserves existing behavior; choosing only a GPU selects QSV on Intel, NVENC on NVIDIA, and VA-API otherwise. This does not change the capture GPU. QSV requires codec support in the GPU, driver and FFmpeg. If HEVC stalls, try H.264 (shown as AVC on the headset).
 - Press **Ctrl+K** to search across pages in English or Chinese. Use **↑ / ↓** to select, **Enter** to jump, and **Esc** to close. **Ctrl+1** through **Ctrl+7** switch pages.
 - When you select a 10.6.x protocol or the app detects one, **DP-VR** disappears from the sidebar and search results. **Ctrl+3** is disabled; other shortcuts stay the same.
 - Under **Desktop & Input → Controller & mouse**, drag to rotate a controller, click a button and select one or more keys and mouse buttons. Confirm to save the combination or cancel with Esc. Cursor policy changes take effect immediately; bindings require a service restart.
