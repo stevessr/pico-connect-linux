@@ -268,7 +268,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                         }
                     }),
             ),
-            item_block(k, s.t("码率", "Bitrate"), None, bitrate),
+            item_block(k, s.t("双眼总码率上限", "Total stereo bitrate limit"), None, bitrate),
             item(
                 k,
                 s.t("画面来源", "Frame source"),
@@ -417,9 +417,18 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             ),
             item(
                 k,
-                s.t("动态码率", "Adaptive bitrate"),
-                live_switch(c.auto_bitrate, |s| s.cfg.auto_bitrate = !s.cfg.auto_bitrate),
+                s.t("无线 VR 动态码率", "Adaptive Wi-Fi VR bitrate"),
+                live_switch(c.auto_bitrate, |s| {
+                    s.cfg.auto_bitrate = !s.cfg.auto_bitrate;
+                    if let Some(h) = &s.core.handle {
+                        h.set_live_config(&s.cfg);
+                    }
+                }),
             ),
+            row_pad(muted(k, s.t(
+                "拥塞时自动降码率，双眼传输稳定后逐步升至总码率上限。关闭后固定在起始码率。USB 和 DP-VR 不受影响。",
+                "Back off on congestion, then increase toward the stereo limit while both eyes stream smoothly. Off fixes the starting rate. Does not affect USB or DP-VR.",
+            ))),
             item(
                 k,
                 s.t("帧缓冲", "Frame buffer"),

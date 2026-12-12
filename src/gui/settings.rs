@@ -348,6 +348,8 @@ mod tests {
     fn partial_or_unknown_fields_fall_back_to_defaults() {
         let s: Settings = serde_json::from_str(r#"{"vr_fps": 120, "future_option": 1}"#).unwrap();
         assert_eq!(s.vr_fps, 120);
+        assert!(s.auto_bitrate);
+        assert!(!serde_json::from_str::<Settings>(r#"{"auto_bitrate":false}"#).unwrap().auto_bitrate);
         assert!(s.edge_capture);
         assert!(!s.experimental_1067_dynamic_extension);
         assert_eq!(s.edge, PchEdge::All);

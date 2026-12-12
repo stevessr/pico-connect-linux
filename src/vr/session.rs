@@ -23,7 +23,7 @@ use tracing::{debug, info, trace, warn};
 use crate::media::dynamic_packet::{
     VideoPacketFormat, DynamicExtension, PicoDynamicHeader, PoseHeader,
 };
-use crate::media::encoder::{VideoEncoderConfig, is_keyframe_au, spawn_raw_frame_encoder};
+use crate::media::encoder::{VideoEncoderConfig, is_keyframe_au, spawn_rate_controlled_encoder};
 use crate::proto::ps_rpc::package_config::PackageType;
 use crate::proto::ps_rpc::pico_connect::{DevicePoseAdjustment, DevicePoseAdjustmentEvent};
 use crate::proto::ps_rpc::{
@@ -1186,6 +1186,18 @@ impl VrTrackingHub {
         if per_eye_bitrate_kbps >= 2_000 {
             st.enc_bitrate_kbps = per_eye_bitrate_kbps;
         }
+        drop(st);
+        self.bridge_notify.notify_one();
+    }
+
+    /// Update both eyes through the existing bridge without changing the
+    /// codec, forcing an IDR, or reviving a stopped/replaced session.
+    pub(crate) fn set_stream_bitrate(&self, session_id: u64, kbps: u32) {
+        let mut st = self.state.write().unwrap();
+        if self.owner_session.load(Ordering::Acquire) != session_id || st.enc_codec == 0 {
+            return;
+        }
+        st.enc_bitrate_kbps = kbps;
         drop(st);
         self.bridge_notify.notify_one();
     }
@@ -2600,6 +2612,7 @@ pub fn spawn_vr_stereo_streamer(
 
         let (left_raw_tx, left_raw_rx) = mpsc::channel::<(Vec<u8>, FramePoseMeta)>(3);
         let (right_raw_tx, right_raw_rx) = mpsc::channel::<(Vec<u8>, FramePoseMeta)>(3);
+        let (rate_tx, rate_rx) = watch::channel(per_eye_cfg.bitrate_kbps);
 
         spawn_eye_encode_and_send(
             "left_eye",
@@ -2612,6 +2625,7 @@ pub fn spawn_vr_stereo_streamer(
             left_raw_rx,
             fb_lkf_rx,
             fb_stop_rx.clone(),
+            rate_rx.clone(),
         );
         spawn_eye_encode_and_send(
             "right_eye",
@@ -2624,6 +2638,7 @@ pub fn spawn_vr_stereo_streamer(
             right_raw_rx,
             fb_rkf_rx,
             fb_stop_rx.clone(),
+            rate_rx,
         );
 
         let w = per_eye_cfg.width as usize;
@@ -2654,6 +2669,8 @@ pub fn spawn_vr_stereo_streamer(
                 let mut last_stat_at = Instant::now();
                 let mut stat_shm_frames: u64 = 0;
                 let mut logged_first_pose = false;
+                let mut last_rate_change = Instant::now();
+                let mut rate = per_eye_cfg.bitrate_kbps;
 
                 while !*stop_prod.borrow() {
                     if left_raw_tx.is_closed() && right_raw_tx.is_closed() {
@@ -2661,6 +2678,13 @@ pub fn spawn_vr_stereo_streamer(
                     }
 
                     let snap = hub.snapshot();
+                    // Unlike direct NVENC, the FFmpeg path must restart both
+                    // processes. Apply only the latest target, on a shared clock.
+                    if fallback_rate_due(rate, snap.enc_bitrate_kbps, last_rate_change.elapsed()) {
+                        rate = snap.enc_bitrate_kbps;
+                        last_rate_change = Instant::now();
+                        rate_tx.send_replace(rate);
+                    }
                     if snap.hmd.active && !logged_first_pose {
                         logged_first_pose = true;
                         info!(
@@ -2802,6 +2826,10 @@ pub fn spawn_vr_stereo_streamer(
     });
 }
 
+fn fallback_rate_due(current: u32, next: u32, elapsed: Duration) -> bool {
+    next != current && elapsed >= Duration::from_secs(if next < current { 1 } else { 4 })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_eye_encode_and_send(
     eye_name: &'static str,
@@ -2814,18 +2842,20 @@ fn spawn_eye_encode_and_send(
     raw_rx: mpsc::Receiver<(Vec<u8>, FramePoseMeta)>,
     keyframe_rx: mpsc::Receiver<()>,
     mut stop_rx: watch::Receiver<bool>,
+    rate: watch::Receiver<u32>,
 ) {
     tokio::spawn(async move {
         let (enc_tx, mut enc_rx) = mpsc::channel::<(Bytes, Option<FramePoseMeta>)>(8);
         // Use `rgb0` (4-byte RGBA ignoring alpha) so NVENC performs RGB->YUV420p directly in silicon
         // with zero CPU swscale overhead, while VAAPI/SW automatically convert `rgb0` -> `nv12`/`yuv420p`.
-        spawn_raw_frame_encoder(
+        spawn_rate_controlled_encoder(
             cfg.clone(),
             "rgb0",
             raw_rx,
             enc_tx,
             keyframe_rx,
             stop_rx.clone(),
+            rate,
         );
 
         info!(
@@ -3035,6 +3065,28 @@ fn render_vr_horizon_frame(
 mod tests {
     use super::*;
     use crate::proto::ps_rpc::{HandAimState, HandJointLocation, Pose, Quaternion, Vector};
+
+    #[test]
+    fn rate_updates_cannot_revive_a_stopped_or_replaced_session() {
+        let hub = VrTrackingHub::new();
+        hub.claim(2);
+        hub.set_stream_encoder(1, 60_000);
+        hub.set_stream_bitrate(1, 10_000);
+        assert_eq!(hub.snapshot().enc_bitrate_kbps, 60_000);
+        hub.set_stream_encoder(0, 0);
+        hub.set_stream_bitrate(2, 30_000);
+        let snap = hub.snapshot();
+        assert_eq!((snap.enc_codec, snap.enc_bitrate_kbps), (0, 60_000));
+    }
+
+    #[test]
+    fn ffmpeg_coalesces_rate_changes_and_recovers_slower_than_backoff() {
+        assert!(!fallback_rate_due(50_000, 40_000, Duration::from_millis(999)));
+        assert!(fallback_rate_due(50_000, 40_000, Duration::from_secs(1)));
+        assert!(!fallback_rate_due(40_000, 50_000, Duration::from_secs(3)));
+        assert!(fallback_rate_due(40_000, 50_000, Duration::from_secs(4)));
+        assert!(!fallback_rate_due(40_000, 40_000, Duration::from_secs(10)));
+    }
 
     #[test]
     fn ipd_only_updates_both_eye_transforms_and_rejects_invalid_values(){

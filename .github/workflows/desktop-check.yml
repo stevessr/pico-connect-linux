@@ -52,6 +52,8 @@ jobs:
           cargo +stable nextest run --locked --lib \
             'desktop::' \
             'transport::tcp::tests' \
+            'transport::framing::' \
+            'media::bitrate::' \
             'media::encoder::' \
             'session::refresh_cap_tests' \
             'session::performance_panel_does_not_report_stale_or_unmeasured_values' \

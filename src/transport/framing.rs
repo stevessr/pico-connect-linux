@@ -25,14 +25,19 @@ pub enum FramingError {
     InvalidReconnectHello,
 }
 
+pub(super) fn packet_header(channel: u8, len: usize) -> Result<[u8; 5], FramingError> {
+    if len > MAX_PACKET_LEN {
+        return Err(FramingError::PacketTooLarge(len));
+    }
+    let [a, b, c, d] = (len as u32).to_be_bytes();
+    Ok([channel, a, b, c, d])
+}
+
 /// Encode a single multiplexed packet into `[channel: u8][len: be32][payload]`.
 pub fn encode_packet(channel: u8, payload: &[u8], out: &mut BytesMut) -> Result<(), FramingError> {
-    if payload.len() > MAX_PACKET_LEN {
-        return Err(FramingError::PacketTooLarge(payload.len()));
-    }
+    let header = packet_header(channel, payload.len())?;
     out.reserve(5 + payload.len());
-    out.put_u8(channel);
-    out.put_u32(payload.len() as u32);
+    out.put_slice(&header);
     out.put_slice(payload);
     Ok(())
 }

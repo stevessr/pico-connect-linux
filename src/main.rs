@@ -156,7 +156,7 @@ struct Args {
     #[arg(long, default_value_t = 90)]
     vr_fps: u32,
 
-    /// VR total bitrate across both eyes in kbps (H.264 up to 1,000,000; H.265/AV1 up to 600,000)
+    /// VR total bitrate ceiling across both eyes in kbps (experimental maximum 1,200,000)
     #[arg(long, default_value_t = 200_000)]
     vr_bitrate: u32,
 
@@ -196,8 +196,9 @@ struct Args {
     #[arg(long, default_value = "default")]
     color_mode: String,
 
-    /// Enable dynamic auto bitrate
-    #[arg(long)]
+    /// Adapt VR bitrate on TCP (default on; use --auto-bitrate=false for fixed bitrate)
+    #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true,
+        default_value_t = true, default_missing_value = "true")]
     auto_bitrate: bool,
 
     /// Enable frame buffering on headset (off by default to avoid 2-frame latency/jitter)
@@ -449,7 +450,7 @@ const ZH_CN_ARG_HELP: &[(&str, &str)] = &[
     ("vr_width", "VR 单眼宽度（最高 8192；3840 -> 1600 ET-AADT 原生 4K 级中心注视点清晰度）"),
     ("vr_height", "VR 单眼高度（最高 8192；3840 -> 1600 ET-AADT 原生 4K 级中心注视点清晰度）"),
     ("vr_fps", "VR 目标帧率（72 / 90 / 120）"),
-    ("vr_bitrate", "VR 双眼总码率（kbps；H.264 最高 1,000,000，H.265/AV1 最高 600,000）"),
+    ("vr_bitrate", "VR 双眼总码率上限（kbps；实验性最高 1,200,000）"),
     ("bit_depth_10", "启用 10-bit HEVC 编码（仅在 --codec h265 时生效）"),
     ("asw", "在头显端启用 SSW / ASW 半帧率插帧"),
     ("super_resolution", "启用头显端超分辨率"),
@@ -457,7 +458,7 @@ const ZH_CN_ARG_HELP: &[(&str, &str)] = &[
     ("desktop_sharpen", "桌面锐化强度（0..100，官方默认 0）"),
     ("gamma", "显示 Gamma（0.5..1.5，官方默认 1.0）"),
     ("color_mode", "色彩模式（default、vivid、bright、natural）"),
-    ("auto_bitrate", "启用动态自动码率"),
+    ("auto_bitrate", "TCP VR 动态码率（默认开启；--auto-bitrate=false 固定码率）"),
     ("frame_buffer", "启用头显端帧缓冲（默认关闭以避免 2 帧延迟与抖动）"),
     ("no_frame_buffer", "禁用帧缓冲（仅为兼容保留；默认已关闭）"),
     ("auto_headset_refresh", "通过 ADB 自动同步头显屏幕刷新率（`pico_window_suite`，需显式启用）"),
@@ -870,6 +871,13 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_vr_auto_bitrate_defaults_on_and_accepts_legacy_flag_and_opt_out() {
+        assert!(Args::try_parse_from(["pico-connect-linux"]).unwrap().auto_bitrate);
+        assert!(Args::try_parse_from(["pico-connect-linux", "--auto-bitrate"]).unwrap().auto_bitrate);
+        assert!(!Args::try_parse_from(["pico-connect-linux", "--auto-bitrate=false"]).unwrap().auto_bitrate);
+    }
 
     #[test]
     fn cli_virtual_display_args_and_default_limit() {

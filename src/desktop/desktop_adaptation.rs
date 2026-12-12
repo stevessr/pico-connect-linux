@@ -1,60 +1,5 @@
 //! Desktop adaptation policy, independent of the capture backend.
-use crate::transport::tcp::DesktopNetworkFeedback;
-use std::time::Duration;
-
-/// Fast backoff / slow recovery for low-RTT local Wi-Fi. The requested
-/// bitrate is a hard ceiling, not the advertised PHY link rate.
-pub(super) struct DesktopAbr {
-    ceiling: u32,
-    floor: u32,
-    pub(super) current: u32,
-    prev: Option<DesktopNetworkFeedback>,
-    base_rtt: u32,
-    healthy: u8,
-    severe_streak: u8,
-}
-impl DesktopAbr {
-    pub(super) fn new(requested: u32) -> Self {
-        let ceiling = requested.clamp(2_000, 80_000);
-        Self { ceiling, floor: (ceiling / 2).max(12_000).min(ceiling), current: ceiling,
-            prev: None, base_rtt: 0, healthy: 0, severe_streak: 0 }
-    }
-    /// One sample per 250 ms. Connection-wide backlog is not a per-screen
-    /// serialization delay; judge it together with RTT and sustained pressure.
-    pub(super) fn update_with_pressure(&mut self, f: DesktopNetworkFeedback, skipped: u32) -> Option<u32> {
-        let prev = self.prev.replace(f);
-        if f.rtt_us != 0 {
-            self.base_rtt = if self.base_rtt == 0 { f.rtt_us } else { self.base_rtt.min(f.rtt_us) };
-        }
-        let drops = prev.is_some_and(|p| f.dropped > p.dropped);
-        let retrans = prev.map_or(0, |p| f.retrans.saturating_sub(p.retrans));
-        let inflated = f.rtt_us > self.base_rtt.saturating_add(10_000).max(18_000);
-        let busy = skipped >= 4 || f.queue_age_us >= 18_000;
-        let backlog = f.unsent_bytes >= 256 * 1024;
-        let persistent = prev.is_some_and(|p| p.unsent_bytes >= 256 * 1024);
-        let severe = (drops && (inflated || busy)) || retrans >= 4 ||
-            (backlog && persistent && (inflated || busy)) || f.rtt_us >= 70_000;
-        let mild = drops || (busy && inflated) || (backlog && persistent) ||
-            (inflated && retrans > 0) || f.rtt_us >= 45_000;
-        let old = self.current;
-        self.severe_streak = if severe { self.severe_streak.saturating_add(1) } else { 0 };
-        if severe || mild {
-            self.healthy = 0;
-            // The quality floor is soft: a genuinely saturated link must still
-            // recover rather than stay stuck at a rate it cannot carry.
-            let floor = if self.severe_streak >= 8 || old < self.floor { self.floor.min(8_000) } else { self.floor };
-            self.current = (old * if severe { 80 } else { 95 } / 100).max(floor);
-        } else if f.rtt_us > 0 && !inflated && retrans == 0 && !backlog && !busy {
-            self.healthy = self.healthy.saturating_add(1);
-            if self.healthy >= 4 {
-                self.healthy = 0;
-                self.current = old.saturating_add((old / 10).clamp(1_000, 6_000)).min(self.ceiling);
-            }
-        } else { self.healthy = 0; }
-        (old != self.current).then_some(self.current)
-    }
-    pub(super) fn applied(&mut self, actual: u32) { self.current = actual; }
-}
+use std::time::{Duration, Instant};
 
 /// GPU-side frame budget control. Only real converted+encoded frames are
 /// sampled; a static desktop or a network stall is not GPU overload.
@@ -180,6 +125,40 @@ impl DamageRect {
     }
 }
 
+/// Screencopy damage is relative to the previous capture, not the last
+/// conversion into a particular NV12 surface. Keep a bounded union for each
+/// slot, even when the encoder owns the other one for several captures.
+#[derive(Default)]
+pub(super) struct SurfaceDamage {
+    last_full: [Option<Instant>; 2],
+    pending: [Option<DamageRect>; 2],
+}
+
+impl SurfaceDamage {
+    pub(super) fn plan(&mut self, slot: usize, rect: Option<DamageRect>,
+        width: u32, height: u32, padded_w: u32, now: Instant) -> Option<[u32; 4]> {
+        if let Some(rect) = rect {
+            for pending in &mut self.pending {
+                *pending = Some(pending.map_or(rect, |old| old.union(rect)));
+            }
+        } else {
+            // Unknown damage or a change in color interpretation invalidates both.
+            *self = Self::default();
+        }
+        let changed = self.pending[slot].take();
+        let groups = self.last_full[slot]
+            .filter(|t| now.saturating_duration_since(*t) < Duration::from_secs(2))
+            .and(changed)
+            .and_then(|r| r.workgroups(width, height))
+            .filter(|g| u64::from(g[2]) * u64::from(g[3]) * 4
+                < u64::from(padded_w.div_ceil(32)) * u64::from(height.div_ceil(16)) * 3);
+        if groups.is_none() {
+            self.last_full[slot] = Some(now);
+        }
+        groups
+    }
+}
+
 /// Never trust an empty allocated damage meta until the producer has sent a
 /// positive region. Unknown metadata is always treated as changed.
 #[derive(Default)]
@@ -194,28 +173,6 @@ impl DamageTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn wifi_abr_quality_floor_and_fast_recovery() {
-        let mut a = DesktopAbr::new(40_000);
-        let healthy = DesktopNetworkFeedback { rtt_us: 3_000, ..Default::default() };
-        assert_eq!(a.update_with_pressure(healthy, 0), None);
-        let lost = DesktopNetworkFeedback { dropped: 1, rtt_us: 30_000, ..healthy };
-        assert_eq!(a.update_with_pressure(lost, 5), Some(32_000));
-        let recovered = DesktopNetworkFeedback { dropped: 1, ..healthy };
-        for _ in 0..3 { assert_eq!(a.update_with_pressure(recovered, 0), None); }
-        assert_eq!(a.update_with_pressure(recovered, 0), Some(35_200));
-        for _ in 0..20 { a.update_with_pressure(recovered, 0); }
-        assert_eq!(a.current, 40_000);
-        for i in 2..100 { a.update_with_pressure(DesktopNetworkFeedback { dropped: i, ..lost }, 5); }
-        assert_eq!(a.current, 8_000);
-    }
-    #[test]
-    fn wifi_abr_ignores_single_multiscreen_kernel_burst() {
-        let mut a = DesktopAbr::new(40_000);
-        let f = DesktopNetworkFeedback { rtt_us: 3_000, unsent_bytes: 300_000, ..Default::default() };
-        assert_eq!(a.update_with_pressure(f, 0), None);
-        assert_eq!(a.update_with_pressure(f, 0), Some(38_000));
-    }
     #[test]
     fn gpu_pacing_reduces_overload_then_recovers_without_changing_bitrate() {
         let mut p = GpuPacing::new(90);
@@ -248,6 +205,24 @@ mod tests {
         assert_eq!(a.union(b).workgroups(1920, 1080), Some([0, 0, 4, 7]));
         assert!(DamageRect::from_xywh(u32::MAX, 0, 2, 2).is_none());
         assert!(b.workgroups(100, 100).is_none());
+    }
+    #[test]
+    fn ping_pong_damage_covers_missed_frames_and_refreshes_each_surface() {
+        let mut d = SurfaceDamage::default();
+        let t = Instant::now();
+        let a = DamageRect::from_xywh(10, 10, 4, 2);
+        let b = DamageRect::from_xywh(68, 34, 3, 2);
+        assert_eq!(d.plan(0, None, 1920, 1080, 1920, t), None);
+        assert_eq!(d.plan(1, a, 1920, 1080, 1920, t), None);
+        // Slot 0 missed a, so a conversion of just b would leave a stale tile.
+        assert_eq!(d.plan(0, b, 1920, 1080, 1920, t), Some([0, 0, 3, 3]));
+        assert_eq!(d.plan(0, a, 1920, 1080, 1920, t), Some([0, 0, 1, 1]));
+        assert_eq!(d.plan(1, a, 1920, 1080, 1920, t), Some([0, 0, 3, 3]));
+        let later = t + Duration::from_secs(2);
+        assert_eq!(d.plan(1, b, 1920, 1080, 1920, later), None);
+        assert_eq!(d.plan(0, b, 1920, 1080, 1920, later), None);
+        assert_eq!(d.plan(1, None, 1920, 1080, 1920, later), None);
+        assert_eq!(d.plan(0, a, 1920, 1080, 1920, later), None);
     }
     #[test]
     fn ada_integer_bt709_matches_reference_with_bounded_rounding() {

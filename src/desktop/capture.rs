@@ -183,8 +183,9 @@ fn emit_desktop_au(
     *frame_index = frame_index.wrapping_add(1);
     if accepted {
         *frames_sent += 1;
-    } else if sender.is_usb() {
-        // USB has a plain bounded queue, not TCP's reference-aware recovery.
+    } else {
+        // A rejected AU breaks the chain on either transport. Skip framing
+        // and copying dependent frames until this encoder produces an IDR.
         *awaiting_initial_idr = true;
     }
 }

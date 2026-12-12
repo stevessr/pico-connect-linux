@@ -41,6 +41,17 @@ use pico_connect_linux::vr::session::{VrFrameSource, VrTrackingHub};
 
 #[tokio::test]
 async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
+    // The full scenario requires modern 10-bit, eye/face tracking and PCH.
+    run_handshake("PICO Space Pro").await;
+}
+
+#[tokio::test]
+async fn pico4_ultra_negotiates_fixed_aadt_starting_rate_below_target() {
+    run_handshake("PICO 4 Ultra").await;
+}
+
+async fn run_handshake(device_name: &str) {
+    let p4u = device_name == "PICO 4 Ultra";
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -107,8 +118,8 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
     // 1. Channel 0: ConnectPeerServiceReq
     let conn_req = ConnectPeerServiceReq {
         device_info: Some(DeviceInfo {
-            device_id: "pico4-ultra-01".into(),
-            device_name: "PICO 4 Ultra".into(),
+            device_id: "test-hmd-01".into(),
+            device_name: device_name.into(),
             device_os_type: "Android".into(),
             device_version: "5.12.0".into(),
         }),
@@ -305,12 +316,13 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
     assert_eq!(cfg_json["game"]["resolution"]["width"], 640);
     assert_eq!(cfg_json["game"]["resolution"]["height"], 640);
     assert_eq!(cfg_json["game"]["codec"], "hevc");
-    assert_eq!(cfg_json["game"]["bitDepth"], 10);
+    assert_eq!(cfg_json["game"]["bitDepth"], if p4u { 8 } else { 10 });
     assert_eq!(cfg_json["game"]["superResolution"], true);
     assert!((cfg_json["game"]["sharpenRate"].as_f64().unwrap() - 0.80).abs() < 1e-6);
     assert_eq!(cfg_json["game"]["bitrateMbps"], 500);
-    assert_eq!(cfg_json["game"]["faceTrackingMode"], 2);
-    assert_eq!(cfg_json["connect"]["autoKmReverseControl"], true);
+    assert_eq!(cfg_json["game"]["autoBitrate"], true);
+    assert_eq!(cfg_json["game"]["faceTrackingMode"], if p4u { 0 } else { 2 });
+    assert_eq!(cfg_json["connect"]["autoKmReverseControl"], !p4u);
     assert_eq!(cfg_json["audio"]["output"], "both");
     // Still in scanning/permission stage — not connected yet!
     assert!(runtime_status.read().unwrap().connected_peer.is_none());
@@ -475,6 +487,7 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
         .unwrap();
 
     let mut vr_event_channel = None;
+    let expected_eye_kbps = if p4u { 60_000 } else { 250_000 };
     let mut got_vr_resp = false;
     let vr_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !(vr_event_channel.is_some() && got_vr_resp) {
@@ -502,6 +515,9 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
                 assert_eq!(param.video_streams.len(), 2);
                 assert_eq!(param.video_streams[0].description, b"left_eye");
                 assert_eq!(param.video_streams[1].description, b"right_eye");
+                for eye in &param.video_streams {
+                    assert_eq!(eye.video_codec_config.as_ref().unwrap().bitrate_kbps, expected_eye_kbps);
+                }
                 assert_eq!(param.event_streams.len(), 1);
                 vr_event_channel = Some(
                     param.event_streams[0]
@@ -518,6 +534,13 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
             }
             _ => {}
         }
+    }
+
+    assert_eq!(vr_hub.snapshot().enc_bitrate_kbps, expected_eye_kbps as u32);
+    if p4u {
+        // The remainder exercises capabilities not present on this headset.
+        assert_eq!(pr.app_info.unwrap().app_version_name, "10.6.6");
+        return;
     }
 
     // 6. Send live 6DoF HMD pose + controller buttons over VR EventStream channel
@@ -722,7 +745,7 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
         .unwrap();
     ctrl_tx
         .send(TrackingControlCmd::PushConfigJson(
-            r#"{"game":{"superResolution":true,"asw":true}}"#.into(),
+            r#"{"game":{"superResolution":true,"asw":true,"autoBitrate":false}}"#.into(),
         ))
         .unwrap();
     ctrl_tx
@@ -804,6 +827,8 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
                     event_types::CHANGE_CONFIG => {
                         let ev = ChangeConfigEvent::decode(em.contents.as_slice()).unwrap();
                         assert!(ev.contents.contains("superResolution"));
+                        let cfg: serde_json::Value = serde_json::from_str(&ev.contents).unwrap();
+                        assert_eq!(cfg["game"]["autoBitrate"], false);
                         got_cfg_change = true;
                     }
                     event_types::PCH_ENABLE => {

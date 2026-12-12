@@ -1,0 +1,354 @@
+//! Local TCP video rate control. One controller per desktop, one for both
+//! VR eyes. Rates are encoder targets in kbps (per eye for VR), not goodput.
+use std::time::Instant;
+
+use crate::transport::tcp::{NOTSENT_LOWAT_BYTES, TCP_INFO_POLL_INTERVAL, VideoNetworkFeedback};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    Desktop,
+    Stereo,
+}
+
+pub(crate) struct AdaptiveBitrate {
+    stream: Stream,
+    ceiling: u32,
+    pub(crate) current: u32,
+    previous: Option<VideoNetworkFeedback>,
+    base_rtt: u32,
+    healthy: u8,
+    pressure: u8,
+}
+
+impl AdaptiveBitrate {
+    pub(crate) fn desktop(requested: u32) -> Self {
+        let ceiling = requested.clamp(2_000, 80_000);
+        Self::new(Stream::Desktop, ceiling, ceiling)
+    }
+
+    pub(crate) fn stereo(initial: u32, ceiling: u32) -> Self {
+        Self::new(Stream::Stereo, initial.min(ceiling), ceiling)
+    }
+
+    fn new(stream: Stream, current: u32, ceiling: u32) -> Self {
+        Self {
+            stream,
+            ceiling,
+            current,
+            previous: None,
+            base_rtt: 0,
+            healthy: 0,
+            pressure: 0,
+        }
+    }
+
+    /// Forget counter baselines, but never jump back to full rate on a roam.
+    pub(crate) fn reset_feedback(&mut self) {
+        self.previous = None;
+        self.base_rtt = 0;
+        self.healthy = 0;
+        self.pressure = 0;
+    }
+
+    /// Poll at most once per TCP sample interval. A blocked writer may not
+    /// publish TCP_INFO: live queue pressure still works, but a cached clean
+    /// sample must never advance recovery twice.
+    pub(crate) fn update(
+        &mut self,
+        f: VideoNetworkFeedback,
+        skipped: u32,
+        now: Instant,
+    ) -> Option<u32> {
+        let link = f.link;
+        if self
+            .previous
+            .is_some_and(|p| p.link.generation != link.generation)
+        {
+            self.reset_feedback();
+        }
+        let prev = self.previous.replace(f);
+        let drops = prev.is_some_and(|p| f.dropped > p.dropped);
+        let fresh = link.is_fresh(now);
+        let new_sample = fresh && prev.is_none_or(|p| p.link.sampled_at != link.sampled_at);
+        if !fresh
+            || prev.is_some_and(|p| {
+                p.link
+                    .sampled_at
+                    .is_none_or(|t| now.saturating_duration_since(t) > TCP_INFO_POLL_INTERVAL * 3)
+            })
+        {
+            self.healthy = 0;
+        }
+        let stalled = f.queue_age_us >= 18_000 || skipped >= 4;
+        if !new_sample && !drops && !stalled {
+            return None;
+        }
+
+        let rtt = if new_sample { link.rtt_us } else { 0 };
+        if rtt != 0 {
+            self.base_rtt = if self.base_rtt == 0 {
+                rtt
+            } else {
+                self.base_rtt.min(rtt)
+            };
+        }
+        let retrans = prev
+            .filter(|p| new_sample && p.link.sampled_at.is_some())
+            .map_or(0, |p| link.retrans.saturating_sub(p.link.retrans));
+        let inflated = rtt > self.base_rtt.saturating_add(10_000).max(18_000);
+        // A large single IDR can fill TCP_NOTSENT_LOWAT even on a good link.
+        // This backlog is connection-wide; never divide it by one screen's rate.
+        let backlog = new_sample && link.unsent_bytes >= NOTSENT_LOWAT_BYTES;
+        let persistent =
+            backlog && prev.is_some_and(|p| p.link.unsent_bytes >= NOTSENT_LOWAT_BYTES);
+        let busy = stalled || (new_sample && f.delayed >= 3);
+        let active = f.written > 0 || f.pending_frames > 0;
+        let severe = (drops && (self.stream == Stream::Stereo || inflated || busy))
+            || f.queue_age_us >= 35_000
+            || (persistent && (inflated || busy))
+            || (active && (retrans >= 4 || rtt >= 70_000));
+        let mild =
+            drops || busy || (active && (persistent || rtt >= 45_000 || (inflated && retrans > 0)));
+        let old = self.current;
+        if severe || mild {
+            self.healthy = 0;
+            self.pressure = self.pressure.saturating_add(1);
+            let (percent, floor) = match self.stream {
+                Stream::Stereo => (if severe { 75 } else { 90 }, 5_000),
+                Stream::Desktop => {
+                    // Keep a short quality cushion, but let sustained pressure
+                    // break through it even without packet loss on lossless TCP.
+                    let floor = if self.pressure < 8 {
+                        (self.ceiling / 2).max(12_000)
+                    } else if link.active_channels > 1 {
+                        4_000
+                    } else {
+                        8_000
+                    };
+                    (if severe { 80 } else { 95 }, floor)
+                }
+            };
+            self.current = (old * percent / 100).max(floor.min(old));
+        } else {
+            self.pressure = 0;
+            let clean = rtt > 0
+                && rtt < 35_000
+                && !inflated
+                && retrans == 0
+                && !backlog
+                && f.written > 0
+                && f.delayed == 0
+                && f.queue_age_us < 8_000
+                && f.pending_frames <= 1
+                && !f.needs_idr
+                && skipped == 0;
+            self.healthy = if clean {
+                self.healthy.saturating_add(1)
+            } else {
+                0
+            };
+            let (samples, step) = match self.stream {
+                Stream::Stereo => (8, (old / 10).clamp(2_000, 10_000)),
+                // Recover low rates without spending dozens of intervals at
+                // the floor. Limit probes to 25% and share 6 Mbps per link.
+                Stream::Desktop => (
+                    4,
+                    (old / 10)
+                        .max(2_000)
+                        .min(old / 4)
+                        .min(6_000 / link.active_channels.max(1)),
+                ),
+            };
+            if self.healthy >= samples {
+                self.healthy = 0;
+                self.current = old.saturating_add(step).min(self.ceiling);
+            }
+        }
+        (old != self.current).then_some(self.current)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::tcp::LinkSample;
+
+    fn healthy() -> VideoNetworkFeedback {
+        VideoNetworkFeedback {
+            link: LinkSample {
+                rtt_us: 3_000,
+                active_channels: 1,
+                ..Default::default()
+            },
+            written: 15,
+            ..Default::default()
+        }
+    }
+
+    fn tick(a: &mut AdaptiveBitrate, mut f: VideoNetworkFeedback, skipped: u32) -> Option<u32> {
+        let now = a
+            .previous
+            .and_then(|p| p.link.sampled_at)
+            .unwrap_or_else(Instant::now)
+            + TCP_INFO_POLL_INTERVAL;
+        f.link.sampled_at = Some(now);
+        a.update(f, skipped, now)
+    }
+
+    #[test]
+    fn wifi_abr_quality_floor_and_fast_recovery() {
+        let mut a = AdaptiveBitrate::desktop(40_000);
+        assert_eq!(tick(&mut a, healthy(), 0), None);
+        let mut lost = healthy();
+        lost.dropped = 1;
+        lost.link.rtt_us = 30_000;
+        assert_eq!(tick(&mut a, lost, 5), Some(32_000));
+        let recovered = VideoNetworkFeedback {
+            dropped: 1,
+            ..healthy()
+        };
+        for _ in 0..3 {
+            assert_eq!(tick(&mut a, recovered, 0), None);
+        }
+        assert_eq!(tick(&mut a, recovered, 0), Some(35_200));
+        for _ in 0..20 {
+            tick(&mut a, recovered, 0);
+        }
+        assert_eq!(a.current, 40_000);
+        for i in 2..100 {
+            tick(&mut a, VideoNetworkFeedback { dropped: i, ..lost }, 5);
+        }
+        assert_eq!(a.current, 8_000);
+    }
+
+    #[test]
+    fn wifi_abr_ignores_single_multiscreen_kernel_burst() {
+        let mut a = AdaptiveBitrate::desktop(40_000);
+        let mut f = healthy();
+        f.link.unsent_bytes = 300_000;
+        assert_eq!(tick(&mut a, f, 0), None);
+        assert_eq!(tick(&mut a, f, 0), Some(38_000));
+    }
+
+    #[test]
+    fn three_desktops_share_probe_budget_and_escape_the_quality_floor() {
+        let mut a = AdaptiveBitrate::desktop(80_000);
+        let mut f = healthy();
+        f.link.active_channels = 3;
+        f.delayed = 5; // queue drained by the time of the poll, no losses
+        for _ in 0..65 {
+            tick(&mut a, f, 0);
+        }
+        assert_eq!(a.current, 4_000);
+        f.delayed = 0;
+        for _ in 0..160 {
+            let old = a.current;
+            tick(&mut a, f, 0);
+            assert!((old..=old + 2_000).contains(&a.current));
+        }
+        assert_eq!(a.current, 80_000);
+    }
+
+    #[test]
+    fn stereo_recovers_past_startup_but_never_past_the_user_limit() {
+        let mut a = AdaptiveBitrate::stereo(60_000, 100_000);
+        let mut f = healthy();
+        for _ in 0..7 {
+            assert_eq!(tick(&mut a, f, 0), None);
+        }
+        assert_eq!(tick(&mut a, f, 0), Some(66_000));
+        f.link.retrans = 4;
+        assert_eq!(tick(&mut a, f, 0), Some(49_500));
+        f.dropped = 1;
+        assert_eq!(tick(&mut a, f, 0), Some(37_125));
+        for _ in 0..7 {
+            assert_eq!(tick(&mut a, f, 0), None);
+        }
+        assert_eq!(tick(&mut a, f, 0), Some(40_837));
+        for _ in 0..160 {
+            tick(&mut a, f, 0);
+        }
+        assert_eq!(a.current, 100_000);
+    }
+
+    #[test]
+    fn stereo_backs_off_before_a_purge_and_while_writer_is_blocked() {
+        let mut a = AdaptiveBitrate::stereo(10_000, 10_000);
+        let mut f = healthy();
+        f.link.rtt_us = 50_000;
+        assert_eq!(tick(&mut a, f, 0), Some(9_000));
+        f.queue_age_us = 20_000;
+        f.link.rtt_us = 3_000;
+        assert_eq!(tick(&mut a, f, 0), Some(8_100));
+        f.queue_age_us = 70_000;
+        let now = Instant::now();
+        for _ in 0..20 {
+            a.update(f, 0, now);
+        }
+        assert_eq!(a.current, 5_000);
+    }
+
+    #[test]
+    fn duplicate_stale_idle_gated_and_noisy_samples_never_probe() {
+        let mut a = AdaptiveBitrate::stereo(40_000, 80_000);
+        tick(&mut a, healthy(), 0);
+        let same = a.previous.unwrap();
+        let now = same.link.sampled_at.unwrap();
+        for _ in 0..20 {
+            assert_eq!(a.update(same, 0, now), None);
+        }
+        for i in 1..20 {
+            let stale = now + TCP_INFO_POLL_INTERVAL * i;
+            let f = VideoNetworkFeedback {
+                link: LinkSample {
+                    sampled_at: Some(stale),
+                    ..same.link
+                },
+                ..same
+            };
+            assert_eq!(a.update(f, 0, stale + TCP_INFO_POLL_INTERVAL * 3), None);
+        }
+        for f in [
+            VideoNetworkFeedback {
+                written: 0,
+                ..healthy()
+            },
+            VideoNetworkFeedback {
+                needs_idr: true,
+                ..healthy()
+            },
+            VideoNetworkFeedback {
+                delayed: 1,
+                ..healthy()
+            },
+            VideoNetworkFeedback {
+                link: LinkSample::default(),
+                ..healthy()
+            },
+        ] {
+            for _ in 0..16 {
+                assert_eq!(tick(&mut a, f, 0), None);
+            }
+        }
+        assert_eq!(a.current, 40_000);
+    }
+
+    #[test]
+    fn reconnect_does_not_mix_counters_or_carry_over_clean_streaks() {
+        let mut a = AdaptiveBitrate::stereo(30_000, 80_000);
+        for _ in 0..7 {
+            tick(&mut a, healthy(), 0);
+        }
+        let mut f = healthy();
+        f.link.generation = 2;
+        f.link.retrans = 15;
+        f.dropped = 5;
+        for _ in 0..7 {
+            assert_eq!(tick(&mut a, f, 0), None);
+        }
+        assert_eq!(tick(&mut a, f, 0), Some(33_000));
+        a.reset_feedback(); // remote channel rebind, same TCP socket
+        assert_eq!(tick(&mut a, healthy(), 0), None);
+        assert_eq!(a.current, 33_000);
+    }
+}

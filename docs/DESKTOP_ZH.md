@@ -85,7 +85,7 @@ A / X（右键）和摇杆（滚轮）仍然走鼠标，触发前会先把鼠标
 
 ### 原生桌面实验路径与 Wi-Fi 6 ABR
 
-安装 PipeWire 开发头文件后构建（Arch/CachyOS: `pipewire`；Ubuntu: `libpipewire-0.3-dev`）。用 `PICO_NATIVE_DESKTOP=1 pico-connect-linux --capture pipewire --encoder nvenc` 试用。不使用 gst-launch/FFmpeg 子进程；Vulkan 转换为 NV12，CUDA 导入 Vulkan 输出显存，单路 NVENC 同步编码。优先尝试由 NVIDIA Vulkan 查询的可采样单平面 DMA-BUF modifier，使用隐式 DMA-BUF fence 和 Vulkan 外部队列所有权同步；不支持多平面或 SyncTimeline，导入失败重新打开独占门户 FD 并回退原生映射 RGB（一次 CPU 到 GPU 上传），再回退 GStreamer。设置 `PICO_NATIVE_DMABUF=0` 强制原生 SHM。混合显卡下必须实测与已有 GL 路径的性能差异。只支持未旋转、无裁剪的 H.264/HEVC 物理输出；故障回到原路径。原生路径中 Damage 元数据可用时跳过无变化画面，静态画面每秒保留恢复帧；`PICO_DESKTOP_DAMAGE=0` 禁用。Wi-Fi ABR 每 250ms 读取 TCP RTT、重传、内核未发送字节（SIOCOUTQNSD）、该显示器视频丢弃与排队年龄，拥塞降低 10%/25%，稳定约 2 秒后小步恢复，不超过协商码率；`PICO_DESKTOP_ABR=0` 禁用。AX1800 是 PHY 等级，非可用视频吞吐；建议从 1080p90 25–40 Mbps 开始。
+安装 PipeWire 开发头文件后构建（Arch/CachyOS: `pipewire`；Ubuntu: `libpipewire-0.3-dev`）。用 `PICO_NATIVE_DESKTOP=1 pico-connect-linux --capture pipewire --encoder nvenc` 试用。不使用 gst-launch/FFmpeg 子进程；Vulkan 转换为 NV12，CUDA 导入 Vulkan 输出显存，单路 NVENC 同步编码。优先尝试由 NVIDIA Vulkan 查询的可采样单平面 DMA-BUF modifier，使用隐式 DMA-BUF fence 和 Vulkan 外部队列所有权同步；不支持多平面或 SyncTimeline，导入失败重新打开独占门户 FD 并回退原生映射 RGB（一次 CPU 到 GPU 上传），再回退 GStreamer。设置 `PICO_NATIVE_DMABUF=0` 强制原生 SHM。混合显卡下必须实测与已有 GL 路径的性能差异。只支持未旋转、无裁剪的 H.264/HEVC 物理输出；故障回到原路径。原生路径中 Damage 元数据可用时跳过无变化画面，静态画面每秒保留恢复帧；`PICO_DESKTOP_DAMAGE=0` 禁用。Wi-Fi ABR 每 250 ms 结合 TCP RTT、重传、内核未发送字节（SIOCOUTQNSD）、每屏慢写、丢帧和排队时间调节码率；`PICO_DESKTOP_ABR=0` 可单独禁用桌面调速。AX1800 是 PHY 等级，非可用视频吞吐；建议从 1080p90 25–40 Mbps 开始。
 
 原生日志每 5 秒报告转换/编码平均耗时、发送帧数和跳过帧数；这些仅为主机侧指标，不包含头显解码与呈现。
 ### 多显示器屏幕共享授权
@@ -98,14 +98,17 @@ A / X（右键）和摇杆（滚轮）仍然走鼠标，触发前会先把鼠标
 
 ### 原生桌面画质与抗闪烁调整
 
-原生编码采用 P3、空间 AQ、三帧大小的虚拟 VBV（不增加原始帧队列）、4 秒 GOP、无 B 帧及无 lookahead。拥塞先在编码前跳过新帧，保留待发送的参考帧链；独立检测每屏的 IDR 恢复。ABR 不再把整个连接的未发送数据按单屏码率换算为积压时间；在稳定约一秒后增加 10%（最多 6 Mbps），持续拥塞才显著降低，画质下限为目标的一半或 12 Mbps（不超过目标）。原生 Wi-Fi 桌面将主机 `--desktop-bitrate` 作为至少达到的初始目标，与头显请求取较高值，上限 80 Mbps/屏；USB 保持原上限。建议三屏先用 35–45 Mbps/屏，避免同时高动态画面挤满无线链路。
+原生编码采用 P3、空间 AQ、三帧大小的虚拟 VBV（不增加原始帧队列）、4 秒 GOP、无 B 帧及无 lookahead。拥塞先在编码前跳过新帧，保留待发送的参考帧链；独立检测每屏的 IDR 恢复。TCP 直接分段写入协议头和已编码帧，不再为封包复制整帧。
+
+每屏遇到轻度/严重拥塞时分别下调 5%/20%。短时保留至少一半目标码率或 12 Mbps（取较高值，不超过原目标）；持续受压约 2 秒后可进一步降至多通道 4 Mbps、单通道 8 Mbps。连续 4 个健康且有视频写入的采样窗口后才上探，每步不超过当前值的 25%，且按活跃通道数分摊 6 Mbps；过期、空闲和等待 IDR 的样本不触发升速。原生 Wi-Fi 桌面将主机 `--desktop-bitrate` 作为至少达到的初始目标，与头显请求取较高值，上限 80 Mbps/屏；USB 保持原上限。建议三屏先用 35–45 Mbps/屏，避免同时高动态画面挤满无线链路。
+
 ### 竖屏与多屏 GPU 调度
 
 1200×1920 HEVC 仍协商 1216×1920 编码尺寸，但 NV12 显存行跨度独立对齐为 1280 字节，避免把协议尺寸和 GPU 内存布局混为一谈。最多使用 4 个实际可用 Vulkan 计算队列，逐屏等待自己的 GPU fence，不在正常资源回收时等待整个设备。输出日志包含物理输入尺寸/stride、旋转、编码尺寸、NV12 pitch、实际发送码率、IDR、拒绝帧与转换峰值耗时。若单屏仍闪烁，可设置 `PICO_NATIVE_SHM_OUTPUTS=DP-1`（替换为实际竖屏名称，逗号分隔多个）仅对此屏使用原生 SHM + Vulkan/NVENC，其他屏保持 DMA-BUF，无门户弹窗。
 
 ### GPU 自适应与局部 Damage 转换
 
-默认开启独立于网络 ABR 的 GPU 自适应帧率：仅按实际转换+编码耗时采样，持续超过帧预算的 82% 时降档，恢复余量后逐步升回协商帧率（最多 144 FPS，通常最低 30 FPS，不超过原目标）。不会仅因为静态桌面或网络等待而降低 GPU 帧率。原生 Wayland 未旋转、未反转、1:1 DMA-BUF 支持局部 NV12 转换，合并 Damage 区域并按 32×16 工作组及色度边界扩展，使用 vkCmdDispatchBase 复用已编译 Shader；首帧、未知/大区域、旋转、缩放、SHM 及周期刷新仍全帧转换。`PICO_DESKTOP_GPU_ADAPTIVE=0` 禁用 GPU 调速；`PICO_DESKTOP_PARTIAL_DAMAGE=0` 禁用局部转换；`PICO_DESKTOP_NVENC_PRESET=p2` 或 `p1` 可优先降低编码成本（默认 P3 保持画质）。常规 ABR 与五秒性能统计已降为 DEBUG，使用 `RUST_LOG=pico_connect_linux::desktop::native_desktop=debug` 查看。局部转换不等于局部传输或 ROI 编码。
+默认开启独立于网络 ABR 的 GPU 自适应帧率：仅按实际转换+编码耗时采样，持续超过帧预算的 82% 时降档，恢复余量后逐步升回协商帧率（最多 144 FPS，通常最低 30 FPS，不超过原目标）。不会仅因为静态桌面或网络等待而降低 GPU 帧率。原生 Wayland 未旋转、未反转、1:1 DMA-BUF 支持局部 NV12 转换，合并 Damage 区域并按 32×16 工作组及色度边界扩展，使用 vkCmdDispatchBase 复用已编译 Shader；双缓冲零拷贝模式分别累计每张 NV12 表面上次转换以来的变化，避免交替写入遗漏更新。每张表面的首帧、未知/大区域、旋转、缩放、SHM 及每 2 秒的刷新仍全帧转换。`PICO_DESKTOP_GPU_ADAPTIVE=0` 禁用 GPU 调速；`PICO_DESKTOP_PARTIAL_DAMAGE=0` 禁用局部转换；`PICO_DESKTOP_NVENC_PRESET=p2` 或 `p1` 可优先降低编码成本（默认 P3 保持画质）。常规 ABR 与五秒性能统计已降为 DEBUG，使用 `RUST_LOG=pico_connect_linux::desktop::native_desktop=debug` 查看。局部转换不等于局部传输或 ROI 编码。
 
 新增像素精确 Shader 快速路径（含竖屏、镜像、Y 翻转）：原始尺寸匹配时用整数坐标 `texelFetch`，不需要归一化 UV 与双线性插值；真正缩放时保留原采样。Arch/CachyOS 安装 `glslang` 与 `spirv-tools` 后重新构建；CI/Release/Nix 已补编译依赖。未安装 glslangValidator 时使用内置原始 SPIR-V；`PICO_DESKTOP_FAST_SHADER=0` 可在运行时切回原始 Shader 进行 A/B 对照。PTX 并不直接加速 NVENC 硬件编码；当前优先避免 Intel/NVIDIA 跨 GPU 的额外导入与复制，尚未启用手写 CUDA PTX 转换路径。
 

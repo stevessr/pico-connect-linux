@@ -9,10 +9,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
+use crate::media::bitrate::AdaptiveBitrate;
 use crate::media::{dynamic_packet::VideoPacketFormat, encoder::{VideoEncoderConfig, is_keyframe_au}};
 use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
 use crate::transport::tcp::PeerSender;
-use super::{capture::package_desktop_au_slice, desktop_adaptation::{DesktopAbr, DamageTracker, GpuPacing, RefreshGovernor},
+use super::dynamic_resolution::{Pressure, network_pressure};
+use super::{capture::package_desktop_au_slice, desktop_adaptation::{DamageTracker, GpuPacing, RefreshGovernor, SurfaceDamage},
     virtual_display::PipeWireSource, vulkan_nv12::{VulkanNv12Context, VulkanNv12Stream, drm_fourcc_to_vk}};
 
 #[repr(C)]
@@ -142,7 +144,7 @@ impl Worker {
             Ok("sdr") => Some(0u32), Ok("pq") => Some(1), Ok("hlg") => Some(2), _ => None,
         };
         let mut input_color = None;
-        let mut abr = DesktopAbr::new(self.cfg.bitrate_kbps);
+        let mut abr = AdaptiveBitrate::desktop(self.cfg.bitrate_kbps);
         // Declared before Encoder: the imported allocation must outlive
         // CUDA/NVENC registration. Pipeline is declared after Encoder and joins first.
         let mut secondary_vk:Option<VulkanNv12Stream>=None;
@@ -234,7 +236,7 @@ impl Worker {
         let mut bytes_sent = 0u64;
         let mut capture_deferred = 0u64;
         let mut partial_frames = 0u64;
-        let mut last_full = started;
+        let mut surfaces = SurfaceDamage::default();
         let mut pending_conversion_us: Option<u64> = None;
         let mut last_conversion_start = last_encode;
         let mut gpu_deferred = 0u64;
@@ -266,10 +268,16 @@ impl Worker {
                 let gpu_cap=super::nvidia_budget::desktop_fps_cap(self.cfg.fps,budget_percent);
                 let ceiling=pacing.fps.min(gpu_cap);
                 let ch=self.channel.load(Ordering::Relaxed);
-                let feedback=if ch!=0{self.sender.desktop_network_feedback(ch)}else{None};
-                let congested=feedback.is_some_and(|f|f.pending_frames>0 && (f.queue_age_us>=18_000 || f.rtt_us>=45_000));
-                let healthy=ch!=0 && (self.sender.is_usb() || feedback.is_some_and(|f|f.rtt_us>0 && f.rtt_us<18_000 && f.pending_frames==0 && f.queue_age_us<10_000));
-                let next=if dynamic_refresh{refresh.update(ceiling,congested,healthy)}else{ceiling};
+                let next = if dynamic_refresh {
+                    let pressure = if ch == 0 {
+                        Pressure::Unknown
+                    } else if self.sender.is_usb() {
+                        Pressure::Healthy
+                    } else {
+                        network_pressure(self.sender.video_network_feedback(&[ch]), budget_checked, 18_000)
+                    };
+                    refresh.update(ceiling, pressure == Pressure::Busy, pressure == Pressure::Healthy)
+                } else { ceiling };
                 shared_cap=next;
                 if effective_fps != next {
                     effective_fps = next;
@@ -283,7 +291,8 @@ impl Worker {
             // don't spend GPU bandwidth converting yet another frame. A pending
             // screencopy buffer stays owned by the capture object until consumed.
             let channel_before = self.channel.load(Ordering::Relaxed);
-            let pending_before = channel_before != 0 && self.sender.desktop_network_feedback(channel_before)
+            let pending_before = dirty && !in_flight && channel_before != 0
+                && self.sender.video_network_feedback(&[channel_before])
                 .is_some_and(|f| f.pending_frames > 0);
             // Warm one frame, then wait for the actual media channel. Avoid
             // hammering the compositor/GPU while negotiation is pending.
@@ -369,21 +378,17 @@ impl Worker {
                             imported.insert(key, slot);
                             slot
                         };
-                        // Only 1:1 upright DMA-BUFs use damage coordinates directly.
-                        // Rotated, inverted, resized and first frames take the full path.
-                        // Periodically refresh the entire image to bound damage drift.
-                        // Different ping-pong slots may have missed different
-                        // damage rectangles. Full conversion until per-slot damage
-                        // history is implemented; static-frame skipping still works.
-                        let groups = if partial_damage && !zero_copy && cached && !color_changed && self.transform == 0 && !inverted
+                        // Only upright 1:1 DMA-BUFs use buffer damage directly.
+                        let groups = if partial_damage && self.transform == 0 && !inverted
                             && frame.width == vk.dst_w && frame.height == vk.dst_h
-                            && last_full.elapsed() < Duration::from_secs(2) {
-                            match &cap { ActiveCapture::Wayland(w) => w.damage_rect()
-                                .and_then(|r| r.workgroups(vk.dst_w, vk.dst_h)), _ => None }
-                        } else { None };
-                        let groups = groups.filter(|g| u64::from(g[2]) * u64::from(g[3]) * 4
-                            < u64::from(vk.padded_w.div_ceil(32)) * u64::from(vk.dst_h.div_ceil(16)) * 3);
-                        if groups.is_some() { partial_frames += 1; } else { last_full = Instant::now(); }
+                            && let ActiveCapture::Wayland(w) = &cap {
+                            let rect = if color_changed { None } else { w.damage_rect() };
+                            surfaces.plan(target_slot, rect, vk.dst_w, vk.dst_h, vk.padded_w, convert_start)
+                        } else {
+                            surfaces = SurfaceDamage::default();
+                            None
+                        };
+                        if groups.is_some() { partial_frames += 1; }
                         vk.convert_dmabuf(slot, self.transform, inverted, swap, groups)?;
                     } else {
                         if frame.pixels.is_null() { bail!("{}", crate::i18n::tr("null PipeWire buffer", "PipeWire 缓冲区为空")); }
@@ -471,7 +476,7 @@ impl Worker {
                 last_channel = channel;
                 need_idr = true;
                 let previous_rate = abr.current;
-                abr = DesktopAbr::new(self.cfg.bitrate_kbps);
+                abr = AdaptiveBitrate::desktop(self.cfg.bitrate_kbps);
                 last_channel_feedback = 0;
                 queue_skips = 0;
                 // Initial channel binding already uses the requested rate. Avoid
@@ -483,7 +488,7 @@ impl Worker {
             if self.force.swap(false, Ordering::AcqRel) { need_idr = true; }
             // Check the actual per-channel queue before NVENC creates a reference.
             // Keep the most recent converted image, and let the previous AU drain.
-            let feedback = if channel != 0 { self.sender.desktop_network_feedback(channel) } else { None };
+            let feedback = if channel != 0 { self.sender.video_network_feedback(&[channel]) } else { None };
             if let Some(f) = feedback {
                 if f.needs_idr || f.dropped > last_channel_feedback { need_idr = true; }
                 last_channel_feedback = f.dropped;
@@ -492,10 +497,10 @@ impl Worker {
                 last_abr = Instant::now();
                 if let Some(feedback) = feedback {
                     let previous = abr.current;
-                    if let Some(next) = abr.update_with_pressure(feedback, queue_skips) {
+                    if let Some(next) = abr.update(feedback, queue_skips, last_abr) {
                         if unsafe { pico_nvenc_bitrate(enc.0, next) } != 0 {
-                            debug!(%output, channel, kbps = next, rtt_us = feedback.rtt_us, queue_us = feedback.queue_age_us, unsent_bytes = feedback.unsent_bytes, "{}", crate::i18n::tr("native desktop Wi-Fi ABR", "原生桌面 Wi-Fi 动态码率调整"));
-                        } else { abr.applied(previous); }
+                            debug!(%output, channel, kbps = next, rtt_us = feedback.link.rtt_us, queue_us = feedback.queue_age_us, unsent_bytes = feedback.link.unsent_bytes, "{}", crate::i18n::tr("native desktop Wi-Fi ABR", "原生桌面 Wi-Fi 动态码率调整"));
+                        } else { abr.current = previous; }
                     }
                 }
                 queue_skips = 0;

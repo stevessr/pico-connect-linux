@@ -760,10 +760,23 @@ pub fn spawn_raw_rgb_encoder<M: Send + Sync + 'static>(
 pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
     cfg: VideoEncoderConfig,
     input_pix_fmt: &'static str,
+    raw_rx: mpsc::Receiver<(Vec<u8>, M)>,
+    encoded_tx: mpsc::Sender<(Bytes, Option<M>)>,
+    keyframe_rx: mpsc::Receiver<()>,
+    stop_rx: watch::Receiver<bool>,
+) {
+    let (_, rate) = watch::channel(cfg.bitrate_kbps);
+    spawn_rate_controlled_encoder(cfg, input_pix_fmt, raw_rx, encoded_tx, keyframe_rx, stop_rx, rate);
+}
+
+pub(crate) fn spawn_rate_controlled_encoder<M: Send + Sync + 'static>(
+    mut cfg: VideoEncoderConfig,
+    input_pix_fmt: &'static str,
     mut raw_rx: mpsc::Receiver<(Vec<u8>, M)>,
     encoded_tx: mpsc::Sender<(Bytes, Option<M>)>,
     mut keyframe_rx: mpsc::Receiver<()>,
     mut stop_rx: watch::Receiver<bool>,
+    mut rate: watch::Receiver<u32>,
 ) {
     tokio::spawn(async move {
         let mut active_backend = cfg.backend;
@@ -774,6 +787,7 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
                 break;
             }
 
+            cfg.bitrate_kbps = *rate.borrow_and_update();
             let size_arg = format!("{}x{}", cfg.width, cfg.height);
             let fps_arg = cfg.fps.max(1).to_string();
             let (enc_name, pre_args, mut post_args) =
@@ -864,7 +878,7 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
             let mut buf = vec![0u8; 256 * 1024];
             let mut aus = Vec::with_capacity(8);
             let mut frames_emitted: u64 = 0;
-            let mut restart_for_keyframe = false;
+            let mut restart_encoder = false;
             let mut input_closed = false;
             let mut pending_write: Option<(Vec<u8>, usize, Option<M>)> = None;
             let mut inflight_meta: VecDeque<M> = VecDeque::with_capacity(16);
@@ -878,11 +892,21 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
                             return;
                         }
                     }
+                    // The FFmpeg CLI cannot reconfigure in place. The stereo
+                    // producer coalesces changes for both eyes. A new process
+                    // starts with a fresh IDR and a fresh metadata queue.
+                    Ok(()) = rate.changed() => {
+                        if *rate.borrow() != cfg.bitrate_kbps {
+                            last_kf_restart = Instant::now();
+                            restart_encoder = true;
+                            break;
+                        }
+                    }
                     Some(()) = keyframe_rx.recv() => {
                         if last_kf_restart.elapsed() >= Duration::from_millis(250) {
                             debug!(encoder = enc_name, "HMD keyframe requested -> restarting encoder for immediate IDR");
                             last_kf_restart = Instant::now();
-                            restart_for_keyframe = true;
+                            restart_encoder = true;
                             break;
                         }
                     }
@@ -959,7 +983,7 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
             if input_closed || *stop_rx.borrow() || encoded_tx.is_closed() {
                 break;
             }
-            if restart_for_keyframe {
+            if restart_encoder {
                 continue;
             }
             // Automatic fallback from hardware (NVENC/VA-API) to Software if HW failed with 0 frames
@@ -984,6 +1008,41 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg with libx264"]
+    async fn ffmpeg_rate_changes_restart_with_fresh_idr_and_matching_metadata() {
+        let cfg = VideoEncoderConfig {
+            width: 128,
+            height: 96,
+            bitrate_kbps: 8_000,
+            backend: EncoderBackend::Software,
+            ..Default::default()
+        };
+        let (raw, raw_rx) = mpsc::channel(2);
+        let (encoded, mut output) = mpsc::channel(2);
+        let (_kf, keyframes) = mpsc::channel(1);
+        let (stop, stop_rx) = watch::channel(false);
+        let (rate, rate_rx) = watch::channel(cfg.bitrate_kbps);
+        spawn_rate_controlled_encoder(cfg, "rgb0", raw_rx, encoded, keyframes, stop_rx, rate_rx);
+        for (stage, kbps) in [8_000, 5_000, 10_000].into_iter().enumerate() {
+            if stage != 0 {
+                rate.send_replace(kbps);
+                // No old frames outstanding: observe the change before feeding more.
+                tokio::task::yield_now().await;
+            }
+            for n in 0..2 {
+                let index = stage * 2 + n;
+                raw.send((vec![100; 128 * 96 * 4], index)).await.unwrap();
+                let (au, meta) = tokio::time::timeout(Duration::from_secs(4), output.recv())
+                    .await.expect("FFmpeg stalled").unwrap();
+                assert_eq!(meta, Some(index));
+                assert_eq!(annexb_is_keyframe(VideoCodecType::KH264, &au), Some(n == 0));
+            }
+        }
+        stop.send_replace(true);
+        assert!(tokio::time::timeout(Duration::from_secs(2), output.recv()).await.unwrap().is_none());
+    }
 
     #[test]
     fn splits_h264_annexb_access_units() {

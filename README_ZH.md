@@ -102,6 +102,18 @@ programs.pico-connect-linux = {
 这是因为驱动和服务端版本不一致时，驱动会丢掉所有追踪数据，头显里只能看到一张卡住的首帧画面。
 日志提示时请重启 SteamVR。设置 `PICO_NO_DRIVER_AUTO_UPDATE=1` 可以保留已安装的驱动、不自动更新。
 
+### 无线串流码率
+
+- **SteamVR**：新配置默认开启「无线 VR 动态码率」。如果旧配置已关闭，可在「画质」中直接开启。
+  两眼同步降速，连续约 2 秒都有顺畅的 TCP 视频写入后再逐步升速。
+  `--vr-bitrate` 是双眼合计目标上限（默认 200000 kbps）；PICO 4 Ultra 等 Fixed-AADT 设备还受起始上限约束
+  （默认合计 120 Mbps），链路稳定后可超过起始值。关闭开关或使用 `--auto-bitrate=false` 会固定在起始值。
+- **原生多桌面**：每屏独立调节和恢复关键帧，按活跃视频通道数限制升速幅度。可用 `PICO_DESKTOP_ABR=0`
+  单独关闭桌面调速，详见[桌面说明](docs/DESKTOP_ZH.md)。
+
+调速使用本地 TCP 反馈，不需要额外的 UDP 探测，不调整 USB 或 DP-VR。NVENC 直通支持在线调速；
+SteamVR 的 FFmpeg 备用路径会合并变更后重启编码进程，可能短暂停顿。码率是编码目标，不是带宽保证或硬限流。
+
 ## 开发与贡献
 
 若未使用 `nix develop`，请在构建依赖之外安装 [cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/)。
@@ -112,6 +124,8 @@ cargo build --release
 ./steamvr-driver/build.sh   # SteamVR 驱动（C++）
 cargo nextest run --locked
 cargo test --locked --doc   # nextest 暂不支持文档测试
+# 可选：Linux TCP 实时回环与 FFmpeg/libx264 调速重启测试（无需头显）
+cargo nextest run --locked --lib --run-ignored only 'stereo_loopback_' 'ffmpeg_rate_changes_'
 ```
 
 - `src/`：服务端与图形界面（Rust）；`steamvr-driver/`：SteamVR 驱动（C++/Vulkan）；

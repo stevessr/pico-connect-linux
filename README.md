@@ -111,6 +111,20 @@ launches SteamVR, because a driver from another build drops every tracking packe
 frozen first frame. Restart SteamVR when the log says so. Set `PICO_NO_DRIVER_AUTO_UPDATE=1` to keep the installed
 driver.
 
+### Wi-Fi streaming bitrate
+
+- **SteamVR:** *Adaptive Wi-Fi VR bitrate* defaults to on for new settings. If previously disabled, turn it on
+  under *Picture*. The eyes back off together and probe upward after about two seconds of smooth TCP writes
+  for both eyes. `--vr-bitrate` sets the combined target ceiling (default 200000 kbps). Fixed-AADT headsets
+  such as PICO 4 Ultra start under a separate cap (default 120 Mbps total) and can climb past it.
+  Turning the switch off or using `--auto-bitrate=false` fixes the target at the starting rate.
+- **Native desktops:** each screen adapts and recovers its own keyframes. Upward steps are shared across active
+  video channels. Set `PICO_DESKTOP_ABR=0` to disable desktop adaptation separately. See [Desktop](docs/DESKTOP.md).
+
+This uses local TCP feedback, not a UDP probe, and does not adjust USB or DP-VR. Direct NVENC reconfigures in
+place; the SteamVR FFmpeg fallback batches changes and may pause briefly to restart its encoders. These are
+encoder targets, not hard traffic limits or guaranteed throughput.
+
 ## Development & Contributing
 
 If you are not using `nix develop`, install [cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/) in addition to the build dependencies.
@@ -121,6 +135,8 @@ cargo build --release
 ./steamvr-driver/build.sh   # SteamVR driver (C++)
 cargo nextest run --locked
 cargo test --locked --doc   # Doctests are not supported by nextest
+# Optional: real-time Linux TCP loopback and FFmpeg/libx264 restart tests (no headset)
+cargo nextest run --locked --lib --run-ignored only 'stereo_loopback_' 'ffmpeg_rate_changes_'
 ```
 
 - `src/` — server and GUI (Rust); `steamvr-driver/` — SteamVR driver (C++/Vulkan);
