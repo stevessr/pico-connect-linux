@@ -298,6 +298,7 @@ async fn measure(
             gop: fps,
             backend,
             device,
+            nvenc_vulkan_fallback: cfg.nvenc_vulkan_fallback,
             qsv_color: cfg.qsv_color,
         };
         let portal = capture::needs_physical_portal(source, backend) && !native_qsv;

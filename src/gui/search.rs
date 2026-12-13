@@ -53,9 +53,10 @@ fn aliases(section: &str) -> &'static str {
         "desktop-virtual" => "虚拟屏幕 虚拟显示器 新建 自定义 分辨率 刷新率 virtual display monitor resolution refresh",
         "desktop-touch" => "多屏 触控 触摸 主屏 键鼠共享 displays touch primary pch",
         "desktop-input" => {
-            "手柄与鼠标 手柄与键鼠 扩展键 隐藏键 媒体键 快捷键 屏幕亮度 键盘背光 摄像头 锁屏 睡眠 触控板 计算器 brightness backlight camera lock sleep touchpad calculator F13 F14 F15 F16 F17 F18 F19 F20 F21 F22 F23 F24 media 返回键 按键映射 改键 扳机 握把 controller mouse binding mapping back trigger grip"
+            "手柄 扩展键 隐藏键 媒体键 快捷键 屏幕亮度 键盘背光 摄像头 锁屏 睡眠 触控板 计算器 brightness backlight camera lock sleep touchpad calculator F13 F14 F15 F16 F17 F18 F19 F20 F21 F22 F23 F24 media 返回键 按键映射 改键 扳机 握把 controller binding mapping back trigger grip"
         }
-        "desktop-stick" => "摇杆 滚动 死区 长按 joystick scroll deadzone long press",
+        "desktop-mouse" => "鼠标 长按 右键 测量 mouse long press right click",
+        "desktop-stick" => "摇杆 滚动 死区 响应曲线 joystick scroll deadzone curve",
         "desktop-edge" => "边缘穿越 edge crossing",
         "desktop-pad" => "触控板 touchpad",
         "tracking-devices" => "追踪开关 眼动 面部 手部 eye face hand tracking",
@@ -120,7 +121,7 @@ pub fn open(s: &mut Gui) {
             };
             add(title, None, aliases(key));
             match key {
-                "desktop-input" => add(
+                "desktop-mouse" => add(
                     s.t("光标策略", "Cursor policy"),
                     None,
                     "光标策略 鼠标 始终跟随 仅操控时 cursor policy pointer always follow on input",

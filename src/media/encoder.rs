@@ -68,6 +68,7 @@ pub struct VideoEncoderConfig {
     pub device: Option<String>,
     pub gop: u32,
     pub bit_depth_10: bool,
+    pub nvenc_vulkan_fallback: bool,
     pub qsv_color: QsvColor,
 }
 
@@ -100,6 +101,7 @@ impl Default for VideoEncoderConfig {
             device: None,
             gop: 60,
             bit_depth_10: false,
+            nvenc_vulkan_fallback: true,
             qsv_color: QsvColor::default(),
         }
     }

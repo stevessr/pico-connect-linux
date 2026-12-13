@@ -141,6 +141,7 @@ pub struct ServerConfig {
     pub capture_source: CaptureSource,
     pub desktop_fps: u32,
     pub desktop_dynamic_resolution: bool,
+    pub nvenc_vulkan_fallback: bool,
     pub qsv_color: crate::media::encoder::QsvColor,
     pub desktop_bitrate_kbps: u32,
     pub desktop_budget: DesktopBudget,
@@ -494,6 +495,7 @@ impl Default for ServerConfig {
             capture_source: CaptureSource::Auto,
             desktop_fps: crate::refresh_rate::DEFAULT_DESKTOP_FPS,
             desktop_dynamic_resolution: false,
+            nvenc_vulkan_fallback: true,
             qsv_color: Default::default(),
             desktop_bitrate_kbps: 30_000,
             desktop_budget: DesktopBudget::default(),
@@ -1012,7 +1014,7 @@ struct PendingDesktop {
 }
 
 impl PendingDesktop {
-    fn channels(&self, ack: &SetStreamingSessionParamResponse, extension: bool)
+    fn channels(&self, peer: &PeerSession, ack: &SetStreamingSessionParamResponse, extension: bool)
         -> anyhow::Result<HashMap<Vec<u8>, u8>>
     {
         use anyhow::ensure;
@@ -1021,7 +1023,32 @@ impl PendingDesktop {
         let sp = ack.session_param.as_ref().ok_or_else(|| anyhow::anyhow!("missing session"))?;
         ensure!(sp.session_id == self.proposal.session_id, "stale session");
         ensure!(sp.video_streams.len() == self.proposal.video_streams.len(), "incomplete video set");
-        let mut used = std::collections::HashSet::new();
+        // The peer may omit unchanged routes. They remain in use. Reserve
+        // receive-side control lanes and other content before desktop channels.
+        let mut used = std::collections::HashSet::from([CHANNEL_RPC_MAIN]);
+        used.extend(peer.remote_switch_channel.or(peer.local_switch_channel));
+        used.extend(peer.remote_pdc_channel);
+        for (id, (channel, _)) in &peer.video_tx_channels {
+            if !peer.desktop_video_streams.values().any(|v| &v.stream_id == id) {
+                used.insert(channel.load(Ordering::Relaxed));
+            }
+        }
+        if sp.event_streams.is_empty() {
+            used.extend(peer.remote_event_channel);
+            used.extend(peer.vr_event_channel);
+        } else if peer.vr_event_channel != peer.remote_event_channel {
+            used.extend(peer.vr_event_channel);
+        }
+        for (id, tx) in &peer.audio_tx_channels {
+            if !sp.audio_streams.iter().any(|a| &a.stream_id == id) {
+                used.insert(tx.load(Ordering::Relaxed));
+            }
+        }
+        if let Some((id, ch)) = &peer.remote_mic_channel
+            && !sp.audio_streams.iter().any(|a| &a.stream_id == id)
+        {
+            used.insert(*ch);
+        }
         let mut channels = HashMap::new();
         for stream in &sp.video_streams {
             ensure!(self.proposal.video_streams.iter().any(|v| v.stream_id == stream.stream_id),
@@ -1176,6 +1203,7 @@ pub struct PeerSession {
     /// returns the HMD's allocated remote RX channel numbers.
     video_tx_channels: HashMap<Vec<u8>, (Arc<AtomicU8>, mpsc::Sender<()>)>,
     audio_tx_channels: HashMap<Vec<u8>, Arc<AtomicU8>>,
+    remote_mic_channel: Option<(Vec<u8>, u8)>,
     vr_driver_width: u32,
     vr_driver_height: u32,
     /// Per-eye size for headsets with a fixed panel cap (e.g. PICO 4 Ultra 2160x2160), or `None`
@@ -1298,6 +1326,7 @@ impl PeerSession {
             cursor_observer: None,
             video_tx_channels: HashMap::new(),
             audio_tx_channels: HashMap::new(),
+            remote_mic_channel: None,
             vr_driver_width: vr_w,
             vr_driver_height: vr_h,
             vr_driver_fps: vr_fps,
@@ -5767,7 +5796,7 @@ impl PeerSession {
     async fn accept_desktop_ack(&mut self, resp: &SetStreamingSessionParamResponse) -> anyhow::Result<()> {
         let Some(plan) = &self.pending_desktop else { return Ok(()); };
         if resp.request_id != plan.request_id { return Ok(()); }
-        let channels = match plan.channels(resp, self.cfg.uses_experimental_1067_extension(
+        let channels = match plan.channels(self, resp, self.cfg.uses_experimental_1067_extension(
             self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
         )) {
             Ok(channels) => channels,
@@ -6120,6 +6149,7 @@ impl PeerSession {
             device,
             gop: fps,
             bit_depth_10: self.desktop_qsv_10bit_for(backend),
+            nvenc_vulkan_fallback: self.cfg.nvenc_vulkan_fallback,
             qsv_color: self.cfg.qsv_color,
         }
     }
@@ -6907,6 +6937,7 @@ impl PeerSession {
             device: vr_device,
             gop: encode_fps,
             bit_depth_10: is_10bit,
+            nvenc_vulkan_fallback: true,
             qsv_color: Default::default(),
         };
         // The HMD normally binds both eyes within a few hundred ms. If it never answers, fall back
@@ -7057,12 +7088,18 @@ impl PeerSession {
         self.channel_roles.remove(&pending.mic_ch);
     }
 
-    fn bind_speaker_channel(&self, stream: &AudioStream) {
+    fn bind_speaker_channel(&mut self, stream: &AudioStream) {
         let Some(cc) = &stream.connection_config else { return };
         let Ok(remote_ch) = u8::try_from(cc.channel) else {
             warn!(channel = cc.channel, "{}", crate::i18n::tr("headset audio channel exceeds transport channel range", "头显音频通道超出传输通道范围"));
             return;
         };
+        if remote_ch > 0 && self.active_audio_streams.iter().any(|a|
+            a.stream_id == stream.stream_id && a.connection_config.as_ref()
+                .is_some_and(|c| c.direction == Direction::KReceive as i32))
+        {
+            self.remote_mic_channel = Some((stream.stream_id.clone(), remote_ch));
+        }
         if remote_ch > 0 && let Some(tx_ch) = self.audio_tx_channels.get(&stream.stream_id) {
             let prev_ch = tx_ch.swap(remote_ch, Ordering::Relaxed);
             if prev_ch != remote_ch {
@@ -7155,6 +7192,7 @@ impl PeerSession {
     }
 
     fn stop_audio_streams(&mut self) {
+        self.remote_mic_channel = None;
         for s in self.active_audio_streams.drain(..) {
             self.audio_tx_channels.remove(&s.stream_id);
         }
@@ -7964,6 +8002,55 @@ mod refresh_cap_tests {
         assert!(s.desktop_demands.is_empty());
         deliver_ack(&mut s, &ack).await;
         assert_eq!(s.desktop_demands["1"], 12_000);
+        s.stop_desktop_streaming();
+    }
+
+    #[tokio::test]
+    async fn desktop_budget_partial_ack_reserves_existing_remote_routes() {
+        let (mut s, _client, _rx) = loopback_stereo().await;
+        s.cfg.capture_source = crate::media::encoder::CaptureSource::TestPattern;
+        s.remote_switch_channel = Some(1);
+        s.remote_pdc_channel = Some(2);
+        for id in ["1", "2"] {
+            s.displays.push(DisplayInfo {
+                display_id: id.into(), display_name: format!("DP-{id}"), connected: true,
+                display_type: DisplayType::KDisplayTypePhysical as i32, ..Default::default()
+            });
+        }
+        // Use live routing entries without opening the host audio devices.
+        for (id, direction) in [(1, Direction::KSend), (2, Direction::KReceive)] {
+            s.active_audio_streams.push(AudioStream {
+                stream_id: vec![id], connection_config: Some(ConnectionConfig {
+                    direction: direction as i32, ..Default::default()
+                }), ..Default::default()
+            });
+        }
+        let speaker = Arc::new(AtomicU8::new(0));
+        s.audio_tx_channels.insert(vec![1], speaker.clone());
+        let param = |id: &str| DisplayStreamingParam { display_id: id.into(), ..Default::default() };
+        s.start_desktop_streaming(&[param("1")]).await.unwrap();
+        let first = desktop_ack(&s);
+        deliver_ack(&mut s, &first).await;
+        let old = s.active_desktop["1"].stop_tx.subscribe();
+        let id = s.desktop_video_streams["1"].stream_id.clone();
+        s.video_tx_channels.insert(b"eye".to_vec(), (Arc::new(AtomicU8::new(70)), mpsc::channel(1).0));
+        for channel in [1, 2, 20, 50, 51, 60, 70, 21] {
+            s.start_desktop_streaming(&[param("2")]).await.unwrap();
+            let mut ack = desktop_ack(&s);
+            let sp = ack.session_param.as_mut().unwrap();
+            sp.audio_streams.clear();
+            sp.event_streams.clear();
+            sp.video_streams.iter_mut().find(|v| v.stream_id != id).unwrap()
+                .connection_config.as_mut().unwrap().channel = channel;
+            deliver_ack(&mut s, &ack).await;
+            assert!(s.pending_desktop.is_none());
+            assert_eq!(s.active_desktop.contains_key("2"), channel == 21);
+            assert_eq!(s.desktop_video_streams["1"].stream_id, id);
+            assert!(!*old.borrow());
+            assert_eq!(speaker.load(Ordering::Relaxed), 50);
+            assert_eq!(s.remote_mic_channel, Some((vec![2], 51)));
+            assert_eq!(s.remote_event_channel, Some(60));
+        }
         s.stop_desktop_streaming();
     }
 
