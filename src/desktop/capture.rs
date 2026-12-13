@@ -656,7 +656,7 @@ pub fn spawn_desktop_video_streamer(
             false
         };
         let screencopy_output = managed_target.or(physical_output);
-        let mut frame_index: u32 = 1;
+        let mut frame_index = sender.desktop_start_index();
         #[cfg(native_qsv)]
         if native_qsv_quality_enabled(capture_source, cfg.backend, cfg.device.as_deref())
             && (cfg.codec == VideoCodecType::KH265 || (!cfg.bit_depth_10 && cfg.codec == VideoCodecType::KH264))
@@ -767,6 +767,7 @@ pub fn spawn_desktop_video_streamer(
                     package_type,
                     cfg.clone(),
                     sender.clone(),
+                    frame_index,
                     &mut keyframe_rx,
                     &mut stop_rx,
                     !measuring && niri_gpu && prefer_screencopy(),
@@ -1859,12 +1860,13 @@ async fn run_gstreamer_pipewire_capture(
     package_type: VideoPacketFormat,
     cfg: VideoEncoderConfig,
     sender: PeerSender,
+    start_index: u32,
     keyframe_rx: &mut mpsc::Receiver<()>,
     stop_rx: &mut watch::Receiver<bool>,
     fallback_screencopy: bool,
 ) -> bool {
     let mut backend = effective_backend(cfg.backend);
-    let mut frame_index: u32 = 1;
+    let mut frame_index = start_index;
     let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
     let measuring = sender.benchmark_origin.is_some();
     let mut skip_portal_fd = false;
@@ -1907,7 +1909,7 @@ async fn run_gstreamer_pipewire_capture(
                 },
                 None => {
                     warn!(display = %display_id, "{}", crate::i18n::tr("PipeWire source unavailable on pipeline launch", "启动管线时 PipeWire 采集源不可用"));
-                    return fallback_screencopy && frame_index == 1;
+                    return fallback_screencopy && frame_index == start_index;
                 }
             },
         };
@@ -2024,7 +2026,7 @@ async fn run_gstreamer_pipewire_capture(
                 Ok(c) => c,
                 Err(e) => {
                     warn!(display = %display_id, err = %e, "{}", crate::i18n::tr("gst-launch-1.0 spawn failed; falling back to FFmpeg", "gst-launch-1.0 启动失败；回退到 FFmpeg"));
-                    if fallback_screencopy && frame_index == 1 {
+                    if fallback_screencopy && frame_index == start_index {
                         return true;
                     }
                     direct_gst_nvenc = None;
@@ -2165,7 +2167,7 @@ async fn run_gstreamer_pipewire_capture(
                     nv_zero_copy = false;
                     continue;
                 }
-                if fallback_screencopy && frame_index == 1 {
+                if fallback_screencopy && frame_index == start_index {
                     return true;
                 }
                 if use_fd && !measuring {
@@ -2533,6 +2535,41 @@ async fn run_gstreamer_pipewire_capture(
 #[cfg(test)]
 mod direct_screencopy_tests {
     use super::*;
+
+    #[test]
+    fn desktop_restart_raw_requires_a_codec_specific_sync_picture() {
+        use crate::transport::tcp::DesktopEncoderObservation;
+        let format = VideoPacketFormat { kind: PackageType::KRaw, legacy_dynamic: false };
+        let (tx, mut rx) = mpsc::channel(4);
+        let peer = PeerSender::new(mpsc::channel(1).0, tx, "test".into(), false);
+        let cases: [(VideoCodecType, &[u8], &[u8]); 3] = [
+            (VideoCodecType::KAv1, &[0x12, 0, 0x32, 1, 0x30],
+                &[0x12, 0, 0x0a, 2, 0, 0, 0x32, 2, 0x14, 0]),
+            (VideoCodecType::KH264, &[0, 0, 1, 0x41, 1], &[0, 0, 1, 0x65, 1]),
+            (VideoCodecType::KH265, &[0, 0, 1, 0x02, 1], &[0, 0, 1, 0x26, 1]),
+        ];
+        for (codec, inter, key) in cases {
+            let old = DesktopEncoderObservation::new(format);
+            let sender = peer.observing_desktop_encoder(peer.restart_desktop_encoder(&old, 7));
+            let (mut index, mut aus, mut sent, mut last, mut wait) = (1, 0, 0, 0, true);
+            for au in [inter, key, inter] {
+                emit_desktop_au(
+                    Bytes::copy_from_slice(au), codec, 60, format, &mut index,
+                    &mut aus, &mut sent, &AtomicU8::new(7), &sender, &mut last,
+                    &mut wait, "test", None,
+                );
+            }
+            assert_eq!(sent, 2, "{codec:?}");
+            assert_eq!(rx.try_recv().unwrap().payload.as_ref(), key);
+            assert_eq!(rx.try_recv().unwrap().payload.as_ref(), inter);
+            assert!(rx.try_recv().is_err());
+        }
+        for malformed in [&[0x0a, 1, 0][..], &[0x32, 2, 0x10], &[0x32, 1, 0x80],
+            &[0x32, 0x80], &[0x32, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80]]
+        {
+            assert!(!is_desktop_keyframe_au(VideoCodecType::KAv1, malformed));
+        }
+    }
 
     #[test]
     fn live_meter_counts_complete_ivf_frames_without_annex_b_start_codes() {
