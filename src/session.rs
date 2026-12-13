@@ -4977,9 +4977,24 @@ impl PeerSession {
                         "{}",
                         crate::i18n::tr("HMD SetStreamingSessionParamResponse", "收到头显 SetStreamingSessionParamResponse")
                     );
+                    // Untyped video replies must never fall through to the generic
+                    // audio/event rebinder after cancellation, replacement or commit.
+                    // Keep legacy VR-only responses and idle stop replies separate.
+                    let untyped = resp.content_type == StreamingContentType::KStreamingContentUndef as i32;
+                    let vr_only = untyped && self.active_vr.is_some()
+                        && resp.session_param.as_ref().is_some_and(|sp| !sp.video_streams.is_empty()
+                            && sp.video_streams.iter().all(|v| {
+                                matches!(v.stream_id.as_slice(), b"left_eye" | b"right_eye")
+                                    && self.video_tx_channels.contains_key(&v.stream_id)
+                            }));
+                    if untyped && vr_only && resp.result.as_ref().is_some_and(|r| r.result_code != 0) {
+                        return Ok(());
+                    }
                     if resp.content_type == StreamingContentType::KStreamingContentDesktop as i32
-                        || (resp.content_type == StreamingContentType::KStreamingContentUndef as i32
-                            && self.pending_desktop.is_some())
+                        || (untyped && !vr_only && (self.pending_desktop.is_some()
+                            || !self.active_desktop.is_empty()
+                            || resp.result.as_ref().is_some_and(|r| r.result_code != 0)
+                            || resp.session_param.as_ref().is_some_and(|sp| !sp.video_streams.is_empty())))
                     {
                         self.accept_desktop_ack(&resp).await?;
                         return Ok(());
@@ -5866,8 +5881,14 @@ impl PeerSession {
         debug!(compact, request_match = resp.request_id == plan.request_id,
             session_match = resp.session_param.as_ref().is_some_and(|sp| sp.session_id == plan.proposal.session_id),
             queued = plan.queued.len(), "Desktop Set reply correlation");
-        if !compact && (resp.request_id != plan.request_id || resp.content_type == StreamingContentType::KStreamingContentUndef as i32) {
+        if !compact && resp.request_id != plan.request_id {
             warn!("Ignoring unrelated desktop Set reply");
+            return Ok(());
+        }
+        if !compact && resp.content_type == StreamingContentType::KStreamingContentUndef as i32 {
+            if resp.result.as_ref().is_some_and(|r| r.result_code != 0) {
+                self.cancel_desktop_plan("Headset rejected desktop Set");
+            }
             return Ok(());
         }
         let channels = match plan.channels(self, resp, self.cfg.uses_experimental_1067_extension(
@@ -8320,7 +8341,12 @@ mod refresh_cap_tests {
                 rejected.result = err_result(-1, "no");
                 deliver_ack(&mut s, &rejected).await;
             }
-            deliver_ack(&mut s, &ack).await;
+            let mut late = ack;
+            late.session_param.as_mut().unwrap().event_streams.push(EventStream {
+                stream_id: vec![1], connection_config: Some(ConnectionConfig { channel: 90, ..Default::default() }),
+            });
+            deliver_ack(&mut s, &late).await;
+            assert_eq!(s.remote_event_channel, None);
             assert!(s.pending_desktop.is_none() && s.active_desktop.is_empty() && s.desktop_demands.is_empty());
         }
     }
