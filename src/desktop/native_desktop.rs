@@ -243,8 +243,8 @@ fn rgb_device(device: Option<&str>) -> Option<[u8; 16]> {
 }
 
 // A successful SHM upload does not guarantee a successful first encode.
-// Hold the current sample only until the first bitstream or the next capture
-// request, whichever comes first. Never replay a returned PipeWire buffer.
+// Hold at most one startup sample until the first bitstream or fallback.
+// A second PipeWire poll would return the buffer before the encoder uses it.
 #[derive(Default)]
 struct StartupSample(Option<(PwFrame, bool)>);
 
@@ -255,6 +255,13 @@ impl StartupSample {
         if retain { self.0 = Some((frame, inverted)); }
         anyhow::ensure!(ok, "NVENC RGB upload failed");
         Ok(())
+    }
+
+    fn poll_unless_held(&self, poll: impl FnOnce() -> Result<(bool, bool)>) -> Result<(bool, bool)> {
+        // The channel may bind after the warm upload. Encode that surface
+        // first: a static source need not ever emit another frame.
+        if self.0.is_some() { return Ok((false, false)); }
+        poll()
     }
 
     fn release(&mut self, cap: &ActiveCapture) {
@@ -552,8 +559,7 @@ impl Worker {
                 frame = initial;
                 (true, inverted)
             } else {
-                if startup.0.is_some() { startup.release(cap); }
-                cap.next(&mut frame, if in_flight { 1 } else { 10 })?
+                startup.poll_unless_held(|| cap.next(&mut frame, if in_flight { 1 } else { 10 }))?
             };
             if ready {
                 let target_slot=conversion_slot(zero_copy,in_flight,encoding_slot,latest_slot);
@@ -761,7 +767,10 @@ impl Worker {
             }
             // Avoid encoding frames that cannot repair a broken reference chain.
             // A forced IDR can use cached NV12 even when the desktop is static.
-            if need_idr && last_idr.elapsed() < Duration::from_millis(100) { continue; }
+            if need_idr && last_idr.elapsed() < Duration::from_millis(100) {
+                if startup.0.is_some() { std::thread::sleep(Duration::from_millis(1)); }
+                continue;
+            }
             if !dirty && !need_idr && last_encode.elapsed() < Duration::from_secs(1) { continue; }
             let force_idr = need_idr || last_idr.elapsed() >= Duration::from_secs(4);
             if let Some(p)=&pipeline {
@@ -883,12 +892,19 @@ mod tests {
                 stride: 256, fourcc: super::super::gbm::DRM_FORMAT_XRGB8888,
                 modifier: 0, offset: 0, fd: -1, damage: 1 };
             let result = startup.upload(frame, false, allow_vk, |_| upload_ok)
-                .and_then(|_| -> Result<()> { bail!("injected first encode failure") });
+                .and_then(|_| -> Result<()> {
+                    // Warm upload with channel 0, then bind and re-enter the
+                    // capture loop. Polling would relinquish the only sample.
+                    assert_eq!(startup.poll_unless_held(|| panic!("returned static PipeWire buffer"))?,
+                        (false, false));
+                    bail!("injected first encode failure")
+                });
             assert!(result.is_err());
             assert_eq!(startup.0.is_some(), allow_vk);
             if allow_vk {
                 let (retry, inverted) = startup.0.take().expect("static source emits no second frame");
                 assert_eq!((retry.pixels, retry.len, inverted), (pixels.as_ptr(), pixels.len(), false));
+                assert_eq!(startup.poll_unless_held(|| Ok((true, false))).unwrap(), (true, false));
             }
         }
     }
