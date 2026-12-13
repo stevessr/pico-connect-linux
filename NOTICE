@@ -43,3 +43,84 @@ DISCLAIMER & TRADEMARK NOTICE (AGPL-3.0 Section 7 Supplemental Notice)
    依据 GNU AGPLv3 协议（详见 `LICENSE`）第 15、16 条，本软件按“现状”
    （AS IS）提供，不附带任何明示或暗示的担保；使用本软件产生的全部风险由
    使用者自行承担。
+
+-----------------------------------------------------------------------
+
+THIRD-PARTY CODE
+=======================================================================
+
+Parts of this project are ported or adapted from the projects below.
+Their licenses apply to those parts; the full Apache License 2.0 text is
+in LICENSES/Apache-2.0.txt, the MIT notices are reproduced here.
+
+1. VRCFaceTracking — https://github.com/benaclejames/VRCFaceTracking
+   Copyright 2024 benaclejames
+   Licensed under the Apache License, Version 2.0.
+
+   src/vr/vrcft.rs ports VRCFaceTracking's parameter model to Rust: the
+   Unified Expressions, SRanipal v2 lip shape and merged shape tables
+   (generated from UnifiedExpressions.cs, SRanipal_LipShape_v2 and
+   LipShapeMerger), the parameter definitions, the "Unified Correctors" and
+   the OSCQuery parameter matching rules. src/vr/face_tracking.rs follows
+   its OSCQuery avatar reader. Rewritten in Rust and changed to fit this
+   project.
+
+2. FGB PICOSpaceProModule — https://github.com/Aqamoe/FGB-PICOSpaceProModule
+   Copyright 2026 Aqamoe (光水)
+   Licensed under the Apache License, Version 2.0.
+
+   The pucker-to-funnel blend in src/vr/vrcft.rs (`set_funnel_pucker`) is
+   adapted from it. Its NOTICE reads, in part:
+
+     FGB PICOSpaceProModule
+     Copyright 2026 Aqamoe (光水)
+
+     Derived from FGB PicoFaceModule (https://github.com/Aqamoe/FGB-PicoFaceModule),
+     same copyright holder, licensed under the Apache License, Version 2.0.
+
+3. VRCFTPicoModule 1.0.0 (PICO-Space-Pro-VRCFT-1.0.0), the VRCFaceTracking
+   module distributed by PICO
+
+   PicoMapper in src/vr/vrcft.rs reproduces its PICO-to-Unified-Expressions
+   mapping and the default gains of its config.ini, so avatars behave as
+   they do with that module. It is distributed as a compiled module without
+   an open-source license; this project contains none of its code.
+
+4. PICO Enhancements — https://github.com/doxtor6/pico-connect-enhancements
+   Copyright (c) 2026 PICO Enhancements contributors
+   Licensed under the MIT License (reproduced in full at the top of
+   steamvr-driver/hand_gestures.h).
+
+   steamvr-driver/hand_gestures.h ports its bare-hand gestures, pinch click
+   stabilisation and One Euro hand smoothing.
+
+5. ALVR — https://github.com/alvr-org/ALVR
+   Copyright (c) 2018-2019 polygraphene
+   Copyright (c) 2020-2024 alvr-org
+   Licensed under the MIT License (below).
+
+   The Vulkan capture layer (steamvr-driver/vk_capture_layer.cpp), the pose
+   history lookup, frame sync and teardown order in
+   steamvr-driver/driver_pico_linux.cpp, and the radius-aware pinch
+   distance in src/vr/session.rs follow ALVR's implementation.
+
+   Permission is hereby granted, free of charge, to any person
+   obtaining a copy of this software and associated documentation
+   files (the "Software"), to deal in the Software without
+   restriction, including without limitation the rights to use,
+   copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the
+   Software is furnished to do so, subject to the following
+   conditions:
+
+   The above copyright notice and this permission notice shall be
+   included in all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
+   OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+   HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+   WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+   FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+   OTHER DEALINGS IN THE SOFTWARE.

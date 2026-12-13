@@ -14,6 +14,10 @@ It is developed and tested primarily on **PICO Space Pro** and is compatible wit
 
 No PICO account sign-in is required; all communication stays on the local network.
 
+> If you play VR on Linux, you may also like my other projects:
+> [ImmersiveVR](https://github.com/xkeyC/ImmersiveVR) (real-time 2D-to-3D for the desktop) and
+> [utk-steamvr](https://github.com/xkeyC/utk-steamvr) (VIVE Ultimate Trackers on Linux).
+
 ## Feature Support
 
 | Connection Mode | Feature | Status |
@@ -70,7 +74,7 @@ programs.pico-connect-linux = {
 ### Other distributions (build from source)
 
 1. Install the build dependencies: Rust (stable), `protobuf` (protoc), `gcc`, `pkg-config`, OpenVR and Vulkan headers,
-   FFmpeg, PipeWire, GStreamer (base/good/bad plugins), and the Wayland, X11 and xkbcommon development packages.
+   FFmpeg, PipeWire, GStreamer (base/good/bad plugins and development headers: libgstreamer1.0-dev, libgstreamer-plugins-base1.0-dev on Debian/Ubuntu), and the Wayland, X11 and xkbcommon development packages.
    For native encoder detection install a C++17 compiler, libva headers for VA-API and oneVPL headers
    (or legacy Media SDK headers) for Intel QSV **before building**. NVENC uses the bundled SDK header.
    Driver libraries are loaded at runtime; missing probe support does not disable manual encoder settings.

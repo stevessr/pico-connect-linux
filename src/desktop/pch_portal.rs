@@ -31,7 +31,10 @@ use reis::event::{DeviceCapability, EiEvent};
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
 
-use crate::desktop::display::detect_logical_rects;
+use crate::desktop::display::{
+    LogicalMonitorRect, arrange_virtual_outputs, detect_logical_rects, fill_missing_display_rects,
+    virtual_output_rects,
+};
 use crate::proto::ps_rpc::Vector;
 use crate::proto::ps_rpc::pico_connect::{InputDeviceEvent, InputDeviceType};
 use crate::runtime::{RuntimeState, TrackingControlCmd, push_runtime_log};
@@ -189,104 +192,102 @@ pub(crate) fn set_portal_status(status: &Arc<RwLock<RuntimeState>>, msg: impl In
     }
 }
 
-fn build_edge_barriers(zones: &Zones, edge: PchEdge) -> (Vec<Barrier>, HashMap<u32, PchEdge>) {
-    let regions = zones.regions();
-    if regions.is_empty() {
-        return (Vec::new(), HashMap::new());
-    }
+/// A zone as (x, y, width, height), the shape of the portal's regions.
+type ZoneRect = (i32, i32, u32, u32);
 
-    let min_x = regions.iter().map(|r| r.x_offset()).min().unwrap_or(0);
-    let min_y = regions.iter().map(|r| r.y_offset()).min().unwrap_or(0);
-    let max_x = regions
+fn build_edge_barriers(
+    zones: &Zones,
+    edge: PchEdge,
+) -> (Vec<Barrier>, HashMap<u32, (PchEdge, LogicalMonitorRect)>) {
+    let regions: Vec<ZoneRect> = zones
+        .regions()
         .iter()
-        .map(|r| r.x_offset() + r.width() as i32)
-        .max()
-        .unwrap_or(1920);
-    let max_y = regions
+        .map(|r| (r.x_offset(), r.y_offset(), r.width(), r.height()))
+        .collect();
+    edge_barriers(&regions, edge, &virtual_output_rects())
+}
+
+/// Barriers for `edge` on the zones' outer edges (the portal refuses an edge shared with
+/// another zone). Virtual displays (`virtual_rects`) are reached only through the headset, so
+/// they get all their free edges whatever `edge` is, and the desktop's outer edges for `edge`
+/// are those of the other zones.
+fn edge_barriers(
+    regions: &[ZoneRect],
+    edge: PchEdge,
+    virtual_rects: &[LogicalMonitorRect],
+) -> (Vec<Barrier>, HashMap<u32, (PchEdge, LogicalMonitorRect)>) {
+    let rect_of = |&(x, y, w, h): &ZoneRect| LogicalMonitorRect {
+        x,
+        y,
+        width: w as i32,
+        height: h as i32,
+    };
+    let is_virtual = |r: &ZoneRect| virtual_rects.contains(&rect_of(r));
+    let desktop: Vec<LogicalMonitorRect> = match regions
         .iter()
-        .map(|r| r.y_offset() + r.height() as i32)
-        .max()
-        .unwrap_or(1080);
+        .filter(|r| !is_virtual(r))
+        .map(rect_of)
+        .collect::<Vec<_>>()
+    {
+        d if d.is_empty() => regions.iter().map(rect_of).collect(),
+        d => d,
+    };
+    let min_x = desktop.iter().map(|r| r.x).min().unwrap_or(0);
+    let min_y = desktop.iter().map(|r| r.y).min().unwrap_or(0);
+    let max_x = desktop.iter().map(|r| r.x + r.width).max().unwrap_or(1920);
+    let max_y = desktop.iter().map(|r| r.y + r.height).max().unwrap_or(1080);
 
     let mut barriers = Vec::new();
     let mut barrier_edges = HashMap::new();
     let mut next_id = 1u32;
 
-    let mut push_barrier = |p: BarrierPosition, dir: PchEdge| {
-        if let Some(id) = NonZeroU32::new(next_id) {
-            barriers.push(Barrier::new(id, p));
-            barrier_edges.insert(next_id, dir);
-            next_id += 1;
-        }
-    };
-
-    for (i, r) in regions.iter().enumerate() {
-        let rx0 = r.x_offset();
-        let ry0 = r.y_offset();
-        let rx1 = rx0 + r.width() as i32;
-        let ry1 = ry0 + r.height() as i32;
-
-        if edge == PchEdge::All {
-            let has_left = regions.iter().enumerate().any(|(j, o)| {
-                j != i
-                    && o.x_offset() + o.width() as i32 == rx0
-                    && o.y_offset() < ry1
-                    && o.y_offset() + o.height() as i32 > ry0
-            });
-            let has_right = regions.iter().enumerate().any(|(j, o)| {
-                j != i
-                    && o.x_offset() == rx1
-                    && o.y_offset() < ry1
-                    && o.y_offset() + o.height() as i32 > ry0
-            });
-            let has_top = regions.iter().enumerate().any(|(j, o)| {
-                j != i
-                    && o.y_offset() + o.height() as i32 == ry0
-                    && o.x_offset() < rx1
-                    && o.x_offset() + o.width() as i32 > rx0
-            });
-            let has_bottom = regions.iter().enumerate().any(|(j, o)| {
-                j != i
-                    && o.y_offset() == ry1
-                    && o.x_offset() < rx1
-                    && o.x_offset() + o.width() as i32 > rx0
-            });
-
-            if !has_left {
-                push_barrier(BarrierPosition::new(rx0, ry0, rx0, ry1 - 1), PchEdge::Left);
+    for (i, region) in regions.iter().enumerate() {
+        let rect = rect_of(region);
+        let (rx0, ry0) = (rect.x, rect.y);
+        let (rx1, ry1) = (rx0 + rect.width, ry0 + rect.height);
+        let others = || {
+            regions
+                .iter()
+                .enumerate()
+                .filter(move |(j, _)| *j != i)
+                .map(|(_, o)| rect_of(o))
+        };
+        let overlaps_y = |o: &LogicalMonitorRect| o.y < ry1 && o.y + o.height > ry0;
+        let overlaps_x = |o: &LogicalMonitorRect| o.x < rx1 && o.x + o.width > rx0;
+        let free = |side: PchEdge| match side {
+            PchEdge::Left => !others().any(|o| o.x + o.width == rx0 && overlaps_y(&o)),
+            PchEdge::Right => !others().any(|o| o.x == rx1 && overlaps_y(&o)),
+            PchEdge::Top => !others().any(|o| o.y + o.height == ry0 && overlaps_x(&o)),
+            PchEdge::Bottom => !others().any(|o| o.y == ry1 && overlaps_x(&o)),
+            PchEdge::All => false,
+        };
+        let wanted = |side: PchEdge| {
+            if is_virtual(region) || edge == PchEdge::All {
+                return true;
             }
-            if !has_right {
-                push_barrier(BarrierPosition::new(rx1, ry0, rx1, ry1 - 1), PchEdge::Right);
-            }
-            if !has_top {
-                push_barrier(BarrierPosition::new(rx0, ry0, rx1 - 1, ry0), PchEdge::Top);
-            }
-            if !has_bottom {
-                push_barrier(
-                    BarrierPosition::new(rx0, ry1, rx1 - 1, ry1),
-                    PchEdge::Bottom,
-                );
-            }
-        } else {
-            // Place barrier only on outer segments matching the selected desktop edge
-            let pos = match edge {
-                PchEdge::Right if rx1 == max_x => {
-                    Some((BarrierPosition::new(rx1, ry0, rx1, ry1 - 1), PchEdge::Right))
+            side == edge
+                && match side {
+                    PchEdge::Left => rx0 == min_x,
+                    PchEdge::Right => rx1 == max_x,
+                    PchEdge::Top => ry0 == min_y,
+                    PchEdge::Bottom => ry1 == max_y,
+                    PchEdge::All => false,
                 }
-                PchEdge::Left if rx0 == min_x => {
-                    Some((BarrierPosition::new(rx0, ry0, rx0, ry1 - 1), PchEdge::Left))
-                }
-                PchEdge::Top if ry0 == min_y => {
-                    Some((BarrierPosition::new(rx0, ry0, rx1 - 1, ry0), PchEdge::Top))
-                }
-                PchEdge::Bottom if ry1 == max_y => Some((
-                    BarrierPosition::new(rx0, ry1, rx1 - 1, ry1),
-                    PchEdge::Bottom,
-                )),
-                _ => None,
+        };
+        for side in [PchEdge::Left, PchEdge::Right, PchEdge::Top, PchEdge::Bottom] {
+            if !wanted(side) || !free(side) {
+                continue;
+            }
+            let position = match side {
+                PchEdge::Left => BarrierPosition::new(rx0, ry0, rx0, ry1 - 1),
+                PchEdge::Right => BarrierPosition::new(rx1, ry0, rx1, ry1 - 1),
+                PchEdge::Top => BarrierPosition::new(rx0, ry0, rx1 - 1, ry0),
+                _ => BarrierPosition::new(rx0, ry1, rx1 - 1, ry1),
             };
-            if let Some((p, dir)) = pos {
-                push_barrier(p, dir);
+            if let Some(id) = NonZeroU32::new(next_id) {
+                barriers.push(Barrier::new(id, position));
+                barrier_edges.insert(next_id, (side, rect));
+                next_id += 1;
             }
         }
     }
@@ -531,15 +532,16 @@ async fn run_input_capture_loop(
                 right_alt_down = false;
                 pressed_keys.clear();
                 pressed_buttons.clear();
-                let active_edge = act
+                let active_barrier = act
                     .barrier_id()
                     .and_then(|ab| match ab {
                         ashpd::desktop::input_capture::ActivatedBarrier::Barrier(id) => {
                             barrier_edges.get(&id.get()).copied()
                         }
                         _ => None,
-                    })
-                    .unwrap_or(if edge == PchEdge::All { PchEdge::Right } else { edge });
+                    });
+                let fallback_edge = if edge == PchEdge::All { PchEdge::Right } else { edge };
+                let active_edge = active_barrier.map_or(fallback_edge, |(direction, _)| direction);
 
                 // Map cursor exit position `(cx, cy)` to the exact PICO `display_id` and normalized
                 // edge coordinate `(0.0..=1.0)` so `PCHRequestEvent` spawns the HMD cursor right
@@ -556,13 +558,29 @@ async fn run_input_capture_loop(
                     _ => 0.5,
                 };
                 if let Some((cx, cy)) = act.cursor_position() {
-                    let logical_rects = detect_logical_rects();
+                    let mut logical_rects = detect_logical_rects();
                     let displays = status
                         .read()
                         .map(|s| s.displays.clone())
                         .unwrap_or_default();
+                    // Virtual displays: their compositor output carries another name.
+                    fill_missing_display_rects(&mut logical_rects, &displays);
+                    let barrier_rect = active_barrier.map(|(_, rect)| rect);
                     let mut best_dist = f64::MAX;
-                    for d in &displays {
+                    let mut matched_rect = None;
+                    // The barrier's own display first: displays are kept apart, but the cursor
+                    // may stand past the edge, nearer to another one.
+                    if let Some(rect) = barrier_rect
+                        && let Some(d) = displays
+                            .iter()
+                            .find(|d| logical_rects.get(&d.display_name) == Some(&rect))
+                        && let Ok(id_num) = d.display_id.parse::<u64>()
+                    {
+                        exit_display_id = id_num;
+                        matched_rect = Some(rect);
+                    }
+                    let by_barrier = matched_rect.is_some();
+                    for d in displays.iter().filter(|_| !by_barrier) {
                         if let Some(lr) = logical_rects.get(&d.display_name) {
                             let dx = if (cx as f64) < lr.x as f64 {
                                 lr.x as f64 - cx as f64
@@ -584,25 +602,35 @@ async fn run_input_capture_loop(
                                 if let Ok(id_num) = d.display_id.parse::<u64>() {
                                     exit_display_id = id_num;
                                 }
-                                exit_x = (((cx as f64 - lr.x as f64) / lr.width.max(1) as f64)
-                                    .clamp(0.0, 1.0)) as f32;
-                                exit_y = (((cy as f64 - lr.y as f64) / lr.height.max(1) as f64)
-                                    .clamp(0.0, 1.0)) as f32;
-                                // Compute a safe interior coordinate (32px inset from all edges of this monitor)
-                                // for Ctrl+Alt+Esc or fallback cursor return so KWin won't re-trigger the barrier.
-                                let inset_x = (32.0_f64).min((lr.width as f64) * 0.25);
-                                let inset_y = (32.0_f64).min((lr.height as f64) * 0.25);
-                                let sx = (cx as f64).clamp(
-                                    lr.x as f64 + inset_x,
-                                    (lr.x + lr.width) as f64 - inset_x,
-                                );
-                                let sy = (cy as f64).clamp(
-                                    lr.y as f64 + inset_y,
-                                    (lr.y + lr.height) as f64 - inset_y,
-                                );
-                                safe_return_pos = Some((sx, sy));
+                                matched_rect = Some(*lr);
                             }
                         }
+                    }
+                    // The portal supplies logical geometry even when the desktop backend
+                    // cannot query it (for example on Wayfire).
+                    if matched_rect.is_none()
+                        && let Some(rect) = barrier_rect
+                        && let Some(display) = displays.iter().filter(|display| display.connected).find(|display| {
+                            display.origin_x == rect.x as f32 && display.origin_y == rect.y as f32
+                        })
+                        && let Ok(id) = display.display_id.parse()
+                    {
+                        exit_display_id = id;
+                    }
+                    if let Some(rect) = matched_rect.or(barrier_rect) {
+                        let x = f64::from(rect.x);
+                        let y = f64::from(rect.y);
+                        let width = f64::from(rect.width.max(1));
+                        let height = f64::from(rect.height.max(1));
+                        exit_x = ((f64::from(cx) - x) / width).clamp(0.0, 1.0) as f32;
+                        exit_y = ((f64::from(cy) - y) / height).clamp(0.0, 1.0) as f32;
+                        // Return inside the monitor to avoid immediately re-triggering capture.
+                        let inset_x = 32.0_f64.min(width * 0.25);
+                        let inset_y = 32.0_f64.min(height * 0.25);
+                        safe_return_pos = Some((
+                            f64::from(cx).clamp(x + inset_x, x + width - inset_x),
+                            f64::from(cy).clamp(y + inset_y, y + height - inset_y),
+                        ));
                     }
                 }
 
@@ -657,6 +685,9 @@ async fn run_input_capture_loop(
                     right_alt_down = false;
                     let _ = cmd_tx.send(TrackingControlCmd::SetPchActive { active: false, show_cursor: false });
                 }
+                // A virtual output that grew to its stream's size may touch another again; if
+                // this moves outputs, the zones change once more and the barriers follow.
+                let _ = tokio::task::spawn_blocking(arrange_virtual_outputs).await;
                 if let Ok(req) = portal.zones(&session, GetZonesOptions::default()).await
                     && let Ok(new_zones) = req.response() {
                         let (new_barriers, new_edges) = build_edge_barriers(&new_zones, edge);
@@ -858,4 +889,75 @@ async fn run_input_capture_loop(
     });
     let _ = session.close().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: i32, y: i32, width: i32, height: i32) -> LogicalMonitorRect {
+        LogicalMonitorRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn sides(
+        regions: &[ZoneRect],
+        edge: PchEdge,
+        virt: &[LogicalMonitorRect],
+    ) -> Vec<(PchEdge, LogicalMonitorRect)> {
+        let (barriers, edges) = edge_barriers(regions, edge, virt);
+        assert_eq!(barriers.len(), edges.len());
+        let mut v: Vec<_> = edges.into_iter().collect();
+        v.sort_by_key(|(id, _)| *id);
+        v.into_iter().map(|(_, e)| e).collect()
+    }
+
+    // The 4K@2x monitor and two virtual displays moved apart by `isolate_virtual_output`.
+    const MONITOR: ZoneRect = (0, 0, 1920, 1080);
+    const VIRT_A: ZoneRect = (1984, 0, 3840, 2176);
+    const VIRT_B: ZoneRect = (5888, 0, 1920, 1088);
+
+    fn virt() -> Vec<LogicalMonitorRect> {
+        vec![rect(1984, 0, 3840, 2176), rect(5888, 0, 1920, 1088)]
+    }
+
+    #[test]
+    fn virtual_displays_get_all_four_edges_in_single_edge_mode() {
+        let got = sides(&[MONITOR, VIRT_A, VIRT_B], PchEdge::Right, &virt());
+        // The monitor is the desktop's right edge although the virtual displays lie further right.
+        assert_eq!(got[0], (PchEdge::Right, rect(0, 0, 1920, 1080)));
+        let a: Vec<_> = got
+            .iter()
+            .filter(|(_, r)| r.x == 1984)
+            .map(|(e, _)| *e)
+            .collect();
+        let b: Vec<_> = got
+            .iter()
+            .filter(|(_, r)| r.x == 5888)
+            .map(|(e, _)| *e)
+            .collect();
+        let all = vec![PchEdge::Left, PchEdge::Right, PchEdge::Top, PchEdge::Bottom];
+        assert_eq!((a, b), (all.clone(), all));
+        assert_eq!(got.len(), 9);
+    }
+
+    #[test]
+    fn shared_edges_get_no_barrier() {
+        // Two monitors side by side and a virtual display still touching the second one.
+        let regions = [
+            (0, 0, 1920, 1080),
+            (1920, 0, 1920, 1080),
+            (3840, 0, 1280, 720),
+        ];
+        let got = sides(&regions, PchEdge::All, &[rect(3840, 0, 1280, 720)]);
+        assert!(!got.contains(&(PchEdge::Right, rect(0, 0, 1920, 1080))));
+        assert!(!got.contains(&(PchEdge::Left, rect(1920, 0, 1920, 1080))));
+        assert!(!got.contains(&(PchEdge::Right, rect(1920, 0, 1920, 1080))));
+        assert!(!got.contains(&(PchEdge::Left, rect(3840, 0, 1280, 720))));
+        assert_eq!(got.len(), 8);
+    }
 }

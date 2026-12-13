@@ -13,6 +13,10 @@ pico-connect-linux 是 PICO 互联（PICO Connect）PC 端的开源 Linux 实现
 
 无需登录 PICO 账号，所有通信仅在局域网内进行。
 
+> 如果你在 Linux 上玩 VR，还可以看看我的其他项目：
+> [ImmersiveVR](https://github.com/xkeyC/ImmersiveVR)（实时桌面 2D 转 3D）、
+> [utk-steamvr](https://github.com/xkeyC/utk-steamvr)（在 Linux 上使用 VIVE UTK 追踪器）。
+
 ## 功能状态
 
 | 连接模式 | 功能 | 状态 |
@@ -69,7 +73,7 @@ programs.pico-connect-linux = {
 ### 其他发行版（源码构建）
 
 1. 安装构建依赖：Rust（stable）、`protobuf`（protoc）、`gcc`、`pkg-config`、OpenVR 与 Vulkan 头文件、
-   FFmpeg、PipeWire、GStreamer（base/good/bad 插件），以及 Wayland、X11、xkbcommon 开发包。
+   FFmpeg、PipeWire、GStreamer（base/good/bad 插件及开发头文件，Debian/Ubuntu 下为 libgstreamer1.0-dev、libgstreamer-plugins-base1.0-dev），以及 Wayland、X11、xkbcommon 开发包。
    原生能力检测需在编译前安装 C++17 编译器；VA-API 需要 libva 头文件，Intel QSV 还需 oneVPL 或旧版 Media SDK 头文件。
    NVENC 使用仓库内的 SDK 头文件。驱动库在运行时加载，缺少检测支持时仍可手动指定编码器。
 2. 构建服务端与 SteamVR 驱动：

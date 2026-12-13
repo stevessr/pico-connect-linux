@@ -52,6 +52,7 @@ pub struct Settings {
     pub desktop_dynamic_resolution: bool,
     pub nvenc_vulkan_fallback: bool,
     pub qsv_color: pico_connect_linux::media::encoder::QsvColor,
+    #[serde(alias = "desktop_bitrate_max_kbps")]
     pub desktop_bitrate_kbps: u32,
     pub desktop_budget: pico_connect_linux::desktop::budget::DesktopBudget,
     pub vr_width: u32,
@@ -401,5 +402,13 @@ mod tests {
         assert!(s.display_encoders.is_empty());
         assert_eq!(s.vr_encoder, None);
         assert!(serde_json::from_str::<Settings>(r#"{"edge": "diagonal"}"#).is_err());
+    }
+
+    #[test]
+    fn desktop_target_accepts_fork_and_upstream_settings() {
+        let old: Settings = serde_json::from_str(r#"{"desktop_bitrate_kbps": 30000}"#).unwrap();
+        assert_eq!(old.desktop_bitrate_kbps, 30_000);
+        let new: Settings = serde_json::from_str(r#"{"desktop_bitrate_max_kbps": 20000}"#).unwrap();
+        assert_eq!(new.desktop_bitrate_kbps, 20_000);
     }
 }

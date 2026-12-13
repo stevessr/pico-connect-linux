@@ -84,6 +84,50 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
             ),
         ],
     );
+    let busy = s.steam_restarting;
+    let armed = s.steam_restart_armed();
+    let tools = group(
+        k,
+        s.t(
+            "卡住时：先等正常退出，不行再强制结束，然后重新启动",
+            "When stuck: clean exit, then kill, then start again",
+        ),
+        None,
+        vec![
+            item(
+                k,
+                s.t(
+                    "重启 SteamVR（Steam 不受影响）",
+                    "Restart SteamVR (Steam keeps running)",
+                ),
+                Button::new(s.t("重启 SteamVR", "Restart SteamVR"))
+                    .variant(ButtonVariant::Outline)
+                    .disabled(busy)
+                    .on_press(|s: &mut Gui| s.restart_steamvr())
+                    .build(k),
+            ),
+            item(
+                k,
+                s.t(
+                    "重启 Steam（结束所有 Steam 进程，含 SteamVR 和游戏）",
+                    "Restart Steam (ends every Steam process, SteamVR and games too)",
+                ),
+                Button::new(if armed {
+                    s.t("再按一次确认", "Press again to confirm")
+                } else {
+                    s.t("重启 Steam", "Restart Steam")
+                })
+                .variant(if armed {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .disabled(busy)
+                .on_press(|s: &mut Gui| s.restart_steam())
+                .build(k),
+            ),
+        ],
+    );
     let haptics = group(
         k,
         s.t("手柄", "Controllers"),
@@ -136,6 +180,7 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
     page(k, "SteamVR", None, vec![
         ("vr-status", s.t("状态", "Status"), status),
         ("vr-driver", s.t("驱动", "Driver"), driver),
+        ("vr-tools", s.t("重启工具", "Restart tools"), tools),
         ("vr-haptics", s.t("手柄振动", "Controller haptics"), haptics),
         ("vr-logs", s.t("SteamVR 日志", "SteamVR logs"), logs),
     ])

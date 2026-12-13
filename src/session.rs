@@ -33,7 +33,8 @@ use uuid::Uuid;
 use crate::desktop::capture::spawn_desktop_video_streamer;
 use crate::desktop::cursor::CursorStyleObserver;
 use crate::desktop::display::{
-    apply_os_display_layout, detect_displays, detect_logical_rects, set_pico_hmd_outputs_enabled,
+    apply_os_display_layout, detect_displays, detect_logical_rects, fill_missing_display_rects,
+    set_pico_hmd_outputs_enabled,
 };
 use crate::desktop::input::FlickCalibration;
 pub(crate) type LiveDesktopInput = (Option<DesktopInputTuning>, Option<u16>, Option<FlickCalibration>);
@@ -2540,7 +2541,8 @@ impl PeerSession {
             .iter()
             .find(|d| d.display_id == display_id)
             .and_then(|d| {
-                let rects = detect_logical_rects();
+                let mut rects = detect_logical_rects();
+                fill_missing_display_rects(&mut rects, &self.displays);
                 rects.get(&d.display_name).map(|lr| {
                     let raw_x = lr.x as f64 + (desktop_x.clamp(0.0, 1.0) as f64) * (lr.width as f64);
                     let raw_y = lr.y as f64 + (norm_y.clamp(0.0, 1.0) as f64) * (lr.height as f64);
@@ -4176,6 +4178,7 @@ impl PeerSession {
                 let mut closed_ids = Vec::new();
                 for did in &req.display_id {
                     if self.vdisp_mgr.close_virtual_display(did).await {
+                        self.stop_desktop_video_only(Some(std::slice::from_ref(did)));
                         self.displays.retain(|d| d.display_id != *did);
                         closed_ids.push(did.clone());
                         push_runtime_log(&self.status, format!("Closed virtual display: {did}"));
@@ -6157,6 +6160,16 @@ impl PeerSession {
                 ((req_h * downscale).round().clamp(240.0, max_dim) as u32) & !1,
             )
         };
+        // Portal streams can scale to coding-block boundaries. Native
+        // screencopy must keep its measured extent and separate right pad.
+        if self.cfg.capture_source == CaptureSource::PipeWire
+            || (self.cfg.capture_source == CaptureSource::Auto
+                && self.vdisp_mgr.pipewire_node_id(&p.display_id).await.is_some()
+                && !crate::desktop::capture::prefer_niri_screencopy())
+        {
+            (width, height) = crate::media::encoder::align_stream_size(
+                self.desktop_video_codec_for(enc_backend), width, height);
+        }
         if self.separate_desktop_geometry_for(enc_backend, enc_device) {
             // A previously echoed coded width (e.g. 1216) is a bound, not a
             // reason to shrink the active 1200x1920 desktop or change its aspect.

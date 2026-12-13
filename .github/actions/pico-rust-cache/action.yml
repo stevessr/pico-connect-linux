@@ -20,7 +20,7 @@ runs:
           gcc g++ libc6-dev protobuf-compiler glslang-tools spirv-tools \
           libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
           libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libvulkan-dev \
-          libpipewire-0.3-dev libavcodec-dev libavutil-dev libva-dev libvpl-dev \
+          libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libpipewire-0.3-dev libavcodec-dev libavutil-dev libva-dev libvpl-dev \
           | sort | sha256sum | cut -d' ' -f1)
         echo "key=$native_key" >> "$GITHUB_OUTPUT"
     - name: Restore Cargo dependency cache
