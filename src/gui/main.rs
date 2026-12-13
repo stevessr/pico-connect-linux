@@ -1008,9 +1008,73 @@ mod tests {
         assert!(rt.help_tooltip().is_some_and(|(text, _)| text.contains("1200 Mbps")));
         rt.click("vr-bitrate-trigger");
         settle(&mut rt);
-        assert!(rt.find("vr-bitrate-option-335").is_some());
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("335 Mbps")));
+        assert_eq!(rt.state.cfg.vr_bitrate_kbps, 335_000);
+        assert!(rt.find("vr-bitrate-option-335").is_none());
         rt.click("vr-bitrate-option-500");
         assert_eq!(rt.state.cfg.vr_bitrate_kbps, 500_000);
+    }
+
+    #[test]
+    fn stereo_dropdown_opens_tens_to_the_right_without_committing_the_base() {
+        let mut rt = scene("stream");
+        rt.state.cfg.vr_bitrate_kbps = 1_100_000;
+        rt.state.cfg.p4u_tcp_max_bitrate_kbps = 1_050_000;
+        settle(&mut rt);
+        rt.click("jump-stream-vr");
+        settle(&mut rt);
+        rt.click("vr-bitrate-trigger");
+        settle(&mut rt);
+        assert!(rt.find("vr-bitrate-variant-trigger").is_none());
+        assert!(rt.find("vr-bitrate-option-970").is_none());
+        let [x, y, w, h] = element(&rt, "vr-bitrate-option-900").rect;
+        rt.pointer_move(x + w * 0.5, y + h * 0.5);
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        settle(&mut rt);
+        let child = element(&rt, "vr-bitrate-option-970").rect;
+        assert!(child[0] >= x + w - 1.0, "base {x} + {w}, child {child:?}");
+        assert_eq!(rt.state.cfg.vr_bitrate_kbps, 1_100_000);
+        assert_eq!(rt.state.cfg.p4u_tcp_max_bitrate_kbps, 1_050_000);
+        rt.pointer_move(child[0] + 12.0, child[1] + child[3] * 0.5);
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        assert_eq!(rt.state.cfg.p4u_tcp_max_bitrate_kbps, 1_050_000);
+        rt.click("vr-bitrate-option-970");
+        settle(&mut rt);
+        assert_eq!(rt.state.cfg.vr_bitrate_kbps, 970_000);
+        assert_eq!(rt.state.cfg.p4u_tcp_max_bitrate_kbps, 970_000);
+        assert!(rt.state.open.is_none());
+        assert!(rt.find("vr-bitrate-variant-trigger").is_none());
+    }
+
+    #[test]
+    fn stereo_dropdown_keyboard_can_commit_base_or_step() {
+        let mut rt = scene("stream");
+        rt.state.lang = Lang::Zh;
+        settle(&mut rt);
+        rt.click("jump-stream-vr");
+        settle(&mut rt);
+        for target in [1_000_000, 1_010_000] {
+            let old = rt.state.cfg.vr_bitrate_kbps;
+            rt.click("vr-bitrate-trigger");
+            settle(&mut rt);
+            rt.update(|_, tx| tx.focus("vr-bitrate-option-1000", true));
+            settle(&mut rt);
+            press(&mut rt, rune::Key::Right);
+            assert!(rt.find("vr-bitrate-option-1090").is_some());
+            assert!(rt.find("vr-bitrate-option-990").is_none());
+            assert_eq!(rt.state.cfg.vr_bitrate_kbps, old);
+            press(&mut rt, rune::Key::Left);
+            assert!(rt.find("vr-bitrate-option-1090").is_none());
+            press(&mut rt, rune::Key::Right);
+            press(&mut rt, rune::Key::Home);
+            assert!(element(&rt, "vr-bitrate-base-1000").focused);
+            if target == 1_010_000 {
+                press(&mut rt, rune::Key::Down);
+            }
+            press(&mut rt, rune::Key::Enter);
+            assert_eq!(rt.state.cfg.vr_bitrate_kbps, target);
+            assert!(rt.state.open.is_none());
+        }
     }
 
     #[test]
