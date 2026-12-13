@@ -485,24 +485,32 @@ pub struct RuntimeHandle {
 }
 
 impl RuntimeHandle {
-    /// The listener remains owned by the server loop while active sessions drain.
-    /// Callers that intend to restart can poll its completion without blocking the UI.
-    pub fn stop_and_track(mut self) -> Option<tokio::task::JoinHandle<()>> {
-        self.stop();
-        self.server_task.take()
+    /// Resolve after the listener, active sessions and virtual displays have drained.
+    pub async fn shutdown(mut self) -> anyhow::Result<()> {
+        let displays = self.signal_stop();
+        let server = self.server_task.take().expect("server loop").await;
+        if let Some(task) = displays {
+            task.await?;
+        }
+        server?;
+        Ok(())
     }
 
     pub fn stop(&self) {
+        drop(self.signal_stop());
+    }
+
+    fn signal_stop(&self) -> Option<tokio::task::JoinHandle<()>> {
         if self.stop_tx.send_replace(true) {
-            return; // Also called from Drop; do not close displays twice.
+            return None; // Drop must not close displays twice.
         }
         self.set_edge_capture(None);
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let displays = tokio::runtime::Handle::try_current().ok().map(|rt| {
             let mgr = self.vdisp_mgr.clone();
             rt.spawn(async move {
                 mgr.close_all().await;
-            });
-        }
+            })
+        });
         if let Ok(mut st) = self.status.write() {
             st.running = false;
             if let Some(peer) = &st.connected_peer {
@@ -531,6 +539,7 @@ impl RuntimeHandle {
                 "PICO Connect 服务已停止",
             ));
         }
+        displays
     }
 
     pub fn send_tracking_cmd(&self, cmd: TrackingControlCmd) {
@@ -674,22 +683,6 @@ impl Drop for RuntimeHandle {
     }
 }
 
-/// Only a transient failure of the main TCP bind is safe to retry. Other
-/// errors (for example, encoder selection) must be surfaced immediately.
-#[derive(Debug, thiserror::Error)]
-#[error("TCP :{port}: {source}")]
-pub struct ServiceBindError {
-    pub port: u16,
-    pub source: std::io::Error,
-}
-
-impl ServiceBindError {
-    pub fn retryable(&self) -> bool {
-        use std::io::ErrorKind::*;
-        matches!(self.source.kind(), AddrInUse | Interrupted | WouldBlock)
-    }
-}
-
 /// Start the complete PICO Connect server stack (TCP, UDP/mDNS discovery, USB watcher,
 /// SteamVR OpenVR bridge socket, JSON IPC socket, OSC face/eye tracking forwarder).
 pub async fn start_server_runtime(
@@ -702,9 +695,9 @@ pub async fn start_server_runtime(
     status: Arc<RwLock<RuntimeState>>,
 ) -> anyhow::Result<RuntimeHandle> {
     // Reserve the endpoint before probing devices, changing driver settings
-    // or spawning the IPC/discovery stack. A failed retry has no side effects.
+    // or spawning the IPC/discovery stack. A failed bind has no side effects.
     let listener = TcpListener::bind(("0.0.0.0", bind_port)).await
-        .map_err(|source| ServiceBindError { port: bind_port, source })?;
+        .map_err(|e| anyhow::Error::new(e).context(format!("TCP :{bind_port}")))?;
     let local_port = listener.local_addr()?.port();
 
     let mut cfg = cfg;
