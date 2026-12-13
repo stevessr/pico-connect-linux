@@ -502,6 +502,7 @@ impl RuntimeHandle {
             result = result.and(task.await);
         }
         let encoded = self.vr_hub.stop_encoded_receiver().await;
+        crate::media::audio::drain_audio().await;
         result?;
         encoded?;
         Ok(())

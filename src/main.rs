@@ -969,8 +969,7 @@ async fn main() -> anyhow::Result<()> {
         "{}",
         locale.text("shutting down pico-connect-linux", "正在关闭 pico-connect-linux")
     );
-    handle.stop();
-    Ok(())
+    handle.shutdown().await
 }
 
 #[cfg(test)]
