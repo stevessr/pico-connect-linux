@@ -2331,7 +2331,7 @@ impl StereoWire {
             return false;
         }
         let index = self.last.wrapping_add(1).max(1);
-        if kind != PackageType::KRaw {
+        if matches!(kind, PackageType::KDynamic | PackageType::KDynamicExtension) {
             for eye in &mut eyes {
                 let Some(old) = eye.first_chunk::<4>() else { return false; };
                 if u32::from_be_bytes(*old) != index {
@@ -2436,6 +2436,37 @@ fn stereo_handoff_owns_both_wire_indices_even_when_driver_resets() {
     assert!(!order.accept(99,false));
     assert!(order.accept(0,true));
     assert!(order.accept(1,false));
+}
+
+#[cfg(test)]
+#[test]
+fn stereo_reconnect_only_updates_the_serial_of_dynamic_headers() {
+    let hub = VrTrackingHub::new();
+    for legacy_dynamic in [false,true] {
+        for kind in [PackageType::KDynamic,PackageType::KDynamicExtension,PackageType::KRaw] {
+            let format = VideoPacketFormat {kind,legacy_dynamic};
+            let meta = FramePoseMeta {frame_index:1,pose:Default::default(),pose_ts:123,capture_ns:456,gaze:[0.4,0.6]};
+            let packet = package_shm_eye(format,&hub,meta,Bytes::from_static(b"raw-picture"),9);
+            let mut wire = StereoWire {direct:true,last:77};
+            let mut gate = EncodedStereoGate::default();
+            let mut order = DriverOrder::default();
+            let channels = [4,5];
+            assert!(!gate.admit(channels,channels,false));
+            assert!(order.accept(1,true) && gate.admit(channels,channels,true));
+            assert!(wire.submit(true,true,kind,[packet.clone(),packet.clone()],|eyes| {
+                for eye in eyes {
+                    if kind == PackageType::KRaw {
+                        assert_eq!(eye.as_ref(),b"raw-picture");
+                    } else {
+                        assert_eq!(eye[..4],78u32.to_be_bytes());
+                        assert_eq!(eye[4..],packet[4..]);
+                    }
+                }
+                true
+            }));
+        }
+    }
+    hub.shutdown();
 }
 
 #[cfg(test)]

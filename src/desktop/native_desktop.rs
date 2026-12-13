@@ -190,8 +190,18 @@ struct Worker {
 // Only while a *converted*, unencoded surface is waiting. Poll once
 // after recovery, bounded well below one 165 Hz refresh. A static source
 // keeps its last edit; submitted reference pictures are never displaced.
-fn refresh_due(age: Duration, fps: u32) -> bool {
-    age >= Duration::from_nanos(1_000_000_000 / u64::from(fps.max(1)))
+#[derive(Default)]
+struct RecoveryPoll(bool);
+
+impl RecoveryPoll {
+    fn arm(&mut self, age: Duration, fps: u32) -> bool {
+        self.0 = age >= Duration::from_nanos(1_000_000_000 / u64::from(fps.max(1)));
+        self.0
+    }
+
+    fn take<T>(&mut self, poll: impl FnOnce(i32) -> T) -> Option<T> {
+        std::mem::take(&mut self.0).then(|| poll(1))
+    }
 }
 
 impl ActiveCapture {
@@ -447,6 +457,7 @@ impl Worker {
         let mut ada_graph_frames = 0u64;
         let mut ada_scaled_frames = 0u64;
         let mut dirty = false;
+        let mut recovery = RecoveryPoll::default();
         let mut need_idr = true;
         // A replacement encoder opens at the live rate. Keep the same ABR
         // baseline; only a real subsequent channel rebind resets the rate.
@@ -559,6 +570,9 @@ impl Worker {
                 capture_deferred += 1;
                 std::thread::sleep(Duration::from_millis(1));
                 (false, false)
+            } else if let Some(sample) = recovery.take(|ms| cap.next(&mut frame, ms)) {
+                // A timeout leaves the cached conversion and dirty bit intact.
+                sample?
             } else if !pacing_delay.is_zero() {
                 gpu_deferred += 1;
                 std::thread::sleep(pacing_delay.min(Duration::from_millis(5)));
@@ -567,7 +581,7 @@ impl Worker {
                 frame = initial;
                 (true, inverted)
             } else {
-                startup.poll_unless_held(|| cap.next(&mut frame, if in_flight || dirty { 1 } else { 10 }))?
+                startup.poll_unless_held(|| cap.next(&mut frame, if in_flight { 1 } else { 10 }))?
             };
             if ready {
                 let target_slot=conversion_slot(zero_copy,in_flight,encoding_slot,latest_slot);
@@ -777,7 +791,7 @@ impl Worker {
             // capture this iteration. With no in-flight job or queued AU
             // the next pass checks for a newer surface before submitting.
             if held_back && startup.0.is_none()
-                && refresh_due(last_conversion_start.elapsed(), effective_fps)
+                && recovery.arm(last_conversion_start.elapsed(), effective_fps)
             {
                 continue;
             }
@@ -1012,9 +1026,19 @@ mod slot_tests{
     #[test]
     fn delayed_165hz_surface_gets_one_refresh_opportunity() {
         use std::time::Duration;
-        assert!(!super::refresh_due(Duration::from_micros(6060),165));
-        assert!(super::refresh_due(Duration::from_micros(6061),165));
-        assert!(!super::refresh_due(Duration::from_millis(10),60));
+        for (damage, expected) in [(Some(42),42), (None,41)] {
+            let mut recovery = super::RecoveryPoll::default();
+            let mut surface = 41;
+            assert!(!recovery.arm(Duration::from_micros(6060),165));
+            assert!(recovery.take(|_| panic!("fresh frame was deferred")).is_none());
+            assert!(recovery.arm(Duration::from_micros(6061),165));
+            if let Some(Some(newer)) = recovery.take(|ms| { assert_eq!(ms,1); damage }) {
+                surface = newer;
+            }
+            assert_eq!(surface, expected);
+            assert!(recovery.take(|_| panic!("static frame starved")).is_none());
+            assert!(!recovery.arm(Duration::from_millis(10),60));
+        }
     }
 
     use super::conversion_slot;
