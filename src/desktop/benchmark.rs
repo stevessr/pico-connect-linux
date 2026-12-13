@@ -267,7 +267,7 @@ async fn measure(
         };
         let codec = crate::session::desktop_video_codec_for(&cfg, peer.as_deref(), backend);
         let backend = effective_backend(backend);
-        let native = device.is_none() && capture::native_desktop_quality_enabled(source, backend);
+        let native = capture::native_nvenc_device(device.as_deref()) && capture::native_desktop_quality_enabled(source, backend);
         let native_qsv = capture::native_qsv_quality_enabled(source, backend, device.as_deref());
         let format = candidate.as_ref().map(|v| v.1).unwrap_or(Format {
             codec,
@@ -296,6 +296,7 @@ async fn measure(
             gop: fps,
             backend,
             device,
+            nvenc_vulkan_fallback: cfg.nvenc_vulkan_fallback,
             qsv_color: cfg.qsv_color,
         };
         let portal = capture::needs_physical_portal(source, backend) && !native_qsv;

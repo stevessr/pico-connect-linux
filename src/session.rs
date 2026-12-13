@@ -42,7 +42,7 @@ use crate::desktop::pch_portal::PchEdge;
 use crate::desktop::virtual_display::VirtualDisplayManager;
 use crate::media::bitrate::AdaptiveBitrate;
 use crate::media::audio::{
-    AUDIO_CHANNELS, AUDIO_SAMPLE_DEPTH, AUDIO_SAMPLE_RATE, AudioRouting, spawn_audio_receiver,
+    AUDIO_CHANNELS, AUDIO_SAMPLE_DEPTH, AUDIO_SAMPLE_RATE, spawn_audio_receiver,
     spawn_audio_sender,
 };
 use crate::media::dynamic_packet::{VideoPacketFormat, CONTROL_REQUEST_KEYFRAME, parse_control_packet};
@@ -140,6 +140,7 @@ pub struct ServerConfig {
     pub capture_source: CaptureSource,
     pub desktop_fps: u32,
     pub desktop_dynamic_resolution: bool,
+    pub nvenc_vulkan_fallback: bool,
     pub qsv_color: crate::media::encoder::QsvColor,
     pub desktop_bitrate_kbps: u32,
     pub vr_width: u32,
@@ -492,6 +493,7 @@ impl Default for ServerConfig {
             capture_source: CaptureSource::Auto,
             desktop_fps: crate::refresh_rate::DEFAULT_DESKTOP_FPS,
             desktop_dynamic_resolution: false,
+            nvenc_vulkan_fallback: true,
             qsv_color: Default::default(),
             desktop_bitrate_kbps: 30_000,
             vr_width: 3840,
@@ -5774,7 +5776,7 @@ impl PeerSession {
         let fps = desktop_stream_fps(refresh, p.frame_rate, fps_limit);
         // Keep USB's device/link guard. High TCP targets remain limited by the actual encoder and link.
         let native_wifi = !self.sender.is_usb()
-            && enc_device.is_none()
+            && crate::desktop::capture::native_nvenc_device(enc_device)
             && crate::desktop::capture::native_desktop_quality_enabled(
                 self.cfg.capture_source,
                 enc_backend,
@@ -5892,6 +5894,7 @@ impl PeerSession {
             device,
             gop: fps,
             bit_depth_10: self.desktop_qsv_10bit_for(backend),
+            nvenc_vulkan_fallback: self.cfg.nvenc_vulkan_fallback,
             qsv_color: self.cfg.qsv_color,
         }
     }
@@ -6693,6 +6696,7 @@ impl PeerSession {
             device: vr_device,
             gop: encode_fps,
             bit_depth_10: is_10bit,
+            nvenc_vulkan_fallback: true,
             qsv_color: Default::default(),
         };
         // The HMD normally binds both eyes within a few hundred ms. If it never answers, fall back
@@ -6876,15 +6880,22 @@ impl PeerSession {
         let idle = self.closing || (self.active_desktop.is_empty() && self.active_vr.is_none());
         let muted = idle || self.audio_paused.load(Ordering::Relaxed)
             || !self.audio_tx_channels.values().any(|ch| ch.load(Ordering::Relaxed) != 0);
-        if audio.speaker_suspended.send_if_modified(|prev| std::mem::replace(prev, muted) != muted) {
+        // Changing preferences while active affects the next start only.
+        // Preserve negotiated channels across video-only transitions.
+        let transition = |prev: &mut Option<bool>, suspended: bool, keep_pc| {
+            if prev.is_none() == suspended { return false; }
+            *prev = (!suspended).then_some(keep_pc);
+            true
+        };
+        if audio.speaker_route.send_if_modified(|prev| transition(prev, muted, self.cfg.audio_keep_pc_output)) {
             self.sender.reset_audio();
         }
-        audio.mic_suspended.send_if_modified(|prev| std::mem::replace(prev, idle) != idle);
+        audio.mic_route.send_if_modified(|prev| transition(prev, idle, self.cfg.audio_keep_pc_mic));
     }
 
     fn activate_pending_audio(&mut self, pending: PendingAudioStreams) {
-        let (speaker_suspended, speaker) = watch::channel(true);
-        let (mic_suspended, mic) = watch::channel(true);
+        let (speaker_route, speaker) = watch::channel(None);
+        let (mic_route, mic) = watch::channel(None);
         // Wait for SetStreamingSessionParamResponse to assign HMD's remote RX channel.
         let spk_tx_ch = Arc::new(AtomicU8::new(0));
         if let Some(spk_stream) = pending.streams.first() {
@@ -6892,21 +6903,16 @@ impl PeerSession {
                 .insert(spk_stream.stream_id.clone(), Arc::clone(&spk_tx_ch));
         }
         self.active_audio_streams = pending.streams;
-        let routing = AudioRouting {
-            keep_pc_output: self.cfg.audio_keep_pc_output,
-            keep_pc_mic: self.cfg.audio_keep_pc_mic,
-        };
         spawn_audio_sender(
             self.sender.clone(),
             spk_tx_ch,
             Arc::clone(&self.audio_paused),
             speaker,
-            routing,
         );
-        spawn_audio_receiver(pending.mic_rx, mic, routing);
+        spawn_audio_receiver(pending.mic_rx, mic);
         self.active_audio = Some(ActiveAudio {
-            speaker_suspended,
-            mic_suspended,
+            speaker_route,
+            mic_route,
             channels: [pending.spk_ch, pending.mic_ch],
         });
     }
@@ -6960,8 +6966,8 @@ impl PeerSession {
             self.audio_tx_channels.remove(&s.stream_id);
         }
         if let Some(grp) = self.active_audio.take() {
-            grp.speaker_suspended.send_replace(true);
-            grp.mic_suspended.send_replace(true);
+            grp.speaker_route.send_replace(None);
+            grp.mic_route.send_replace(None);
             self.sender.reset_audio();
             for ch in grp.channels {
                 self.channel_roles.remove(&ch);
@@ -7108,11 +7114,12 @@ impl PeerSession {
     }
 }
 
-// The negotiated stream IDs outlive the audio devices' routing leases. True
-// suspends a local pipeline; closing the watch channel ends it permanently.
+// The negotiated stream IDs outlive the audio devices' routing leases. None
+// suspends a local pipeline; Some(keep_pc) snapshots the current preference
+// on each activation; closing the watch channel ends it permanently.
 struct ActiveAudio {
-    speaker_suspended: watch::Sender<bool>,
-    mic_suspended: watch::Sender<bool>,
+    speaker_route: watch::Sender<Option<bool>>,
+    mic_route: watch::Sender<Option<bool>>,
     channels: [u8; 2],
 }
 
@@ -7551,7 +7558,7 @@ fn separate_desktop_geometry_for(
     backend: EncoderBackend,
     device: Option<&str>,
 ) -> bool {
-    device.is_none()
+    crate::desktop::capture::native_nvenc_device(device)
         && desktop_video_codec_for(cfg, peer_name, backend) == VideoCodecType::KH265
         && crate::desktop::capture::native_desktop_separate_geometry(cfg.capture_source, backend)
 }
@@ -7870,14 +7877,14 @@ mod refresh_cap_tests {
     #[tokio::test]
     async fn audio_routes_track_active_video_without_losing_negotiated_channels() {
         let (mut session, _client, _rx) = loopback_stereo().await;
-        let (speaker_suspended, speaker) = watch::channel(true);
-        let (mic_suspended, mic) = watch::channel(true);
+        let (speaker_route, speaker) = watch::channel(None);
+        let (mic_route, mic) = watch::channel(None);
         let info = AudioStream {
             stream_id: vec![1],
             connection_config: Some(ConnectionConfig {channel: 8, ..Default::default()}),
             ..Default::default()
         };
-        session.active_audio = Some(ActiveAudio {speaker_suspended, mic_suspended, channels: [3,4]});
+        session.active_audio = Some(ActiveAudio {speaker_route, mic_route, channels: [3,4]});
         session.active_audio_streams.push(info.clone());
         session.audio_tx_channels.insert(vec![1], Arc::new(AtomicU8::new(0)));
         let group = || ActiveStreamGroup {
@@ -7886,26 +7893,36 @@ mod refresh_cap_tests {
         session.active_desktop.insert("a".into(), group());
         session.active_desktop.insert("b".into(), group());
         session.sync_audio_activity();
-        assert!(*speaker.borrow() && !*mic.borrow());
+        assert!(speaker.borrow().is_none() && mic.borrow().is_some());
         session.bind_speaker_channel(&info);
-        assert!(!*speaker.borrow());
+        assert!(speaker.borrow().is_some());
         session.stop_desktop_video_only(Some(&["a".into()]));
-        assert!(!*speaker.borrow());
+        assert!(speaker.borrow().is_some());
         session.set_audio_paused(true);
-        assert!(*speaker.borrow());
+        assert!(speaker.borrow().is_none());
         session.set_audio_paused(false);
-        assert!(!*speaker.borrow());
+        assert!(speaker.borrow().is_some());
         session.stop_desktop_video_only(None);
-        assert!(*speaker.borrow() && *mic.borrow());
+        assert!(speaker.borrow().is_none() && mic.borrow().is_none());
         assert_eq!(session.active_audio_streams[0].stream_id, vec![1]);
+        session.apply_tracking_cmd(TrackingControlCmd::SetAudioRouting {
+            keep_pc_output: true, keep_pc_mic: true,
+        }).await.unwrap();
         session.active_desktop.insert("a".into(), group());
         session.sync_audio_activity();
-        assert!(!*speaker.borrow() && !*mic.borrow());
+        assert_eq!((*speaker.borrow(), *mic.borrow()), (Some(true), Some(true)));
+        assert_eq!(session.active_audio.as_ref().unwrap().channels, [3, 4]);
+        session.apply_tracking_cmd(TrackingControlCmd::SetAudioRouting {
+            keep_pc_output: false, keep_pc_mic: false,
+        }).await.unwrap();
+        session.sync_audio_activity();
+        assert_eq!((*speaker.borrow(), *mic.borrow()), (Some(true), Some(true)));
+        assert!(speaker.borrow().is_some() && mic.borrow().is_some());
         session.active_vr = Some(group());
         session.stop_desktop_video_only(None);
-        assert!(!*speaker.borrow());
+        assert!(speaker.borrow().is_some());
         session.stop_vr_streaming_keep_audio(true);
-        assert!(*speaker.borrow() && *mic.borrow());
+        assert!(speaker.borrow().is_none() && mic.borrow().is_none());
         session.stop_audio_streams();
         assert!(speaker.has_changed().is_err() && mic.has_changed().is_err());
     }

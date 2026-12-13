@@ -1,4 +1,4 @@
-//! In-process PipeWire -> Vulkan NV12 -> CUDA/NVENC desktop path.
+//! Native desktop capture -> packed SHM upload or Vulkan NV12 -> CUDA/NVENC.
 //! A dedicated blocking worker owns every FFI object. No raw frames cross a
 //! Tokio channel, no encoder child process or Annex-B splitting is needed.
 use std::ffi::c_void;
@@ -32,6 +32,9 @@ unsafe extern "C" {
     fn pico_pw_release(p: *mut c_void);
     fn pico_pw_input_color(p: *mut c_void) -> u32;
     fn pico_pw_close(p: *mut c_void);
+    fn pico_nvenc_open_rgb(uuid: *const u8, width: u32, height: u32, stride: u32,
+        fps: u32, codec: u32, kbps: u32, abgr: u32) -> *mut c_void;
+    fn pico_nvenc_upload_rgb(p: *mut c_void, pixels: *const u8, len: usize) -> i32;
     fn pico_nvenc_open(uuid: *const u8, fd: i32, alloc: u64, size: u64,
         width: u32, height: u32, pitch: u32, fps: u32, codec: u32, kbps: u32, limited: u32,
         error: *mut std::ffi::c_char, error_len: usize) -> *mut c_void;
@@ -184,15 +187,91 @@ struct Worker {
     channel: Arc<AtomicU8>, package: VideoPacketFormat, stop: watch::Receiver<bool>,
     force: Arc<AtomicBool>, frame_index: u32, dma: bool, pad: u32, transform: u32,
 }
+impl ActiveCapture {
+    fn next(&mut self, frame: &mut PwFrame, timeout: i32) -> Result<(bool, bool)> {
+        match self {
+            Self::PipeWire(p) => {
+                let rc = unsafe { pico_pw_next(p.0, timeout, frame) };
+                if rc < 0 { bail!("native PipeWire stopped or negotiated unsupported buffer"); }
+                Ok((rc == 1, false))
+            }
+            Self::Wayland(w) => Ok((w.next_with_timeout(frame, timeout)?, w.inverted())),
+        }
+    }
+
+    fn color(&self) -> u32 {
+        match self {
+            Self::PipeWire(p) => unsafe { pico_pw_input_color(p.0) },
+            Self::Wayland(_) => 0,
+        }
+    }
+}
+
+// The desktop bridge registers exactly one packed buffer and retires each
+// mapping before reuse. A DMA-BUF is NOT a CUDA opaque FD or a host pointer.
+fn rgb_input(frame: &PwFrame, cfg: &VideoEncoderConfig, pad: u32, transform: u32,
+             inverted: bool, color: u32, limited: bool) -> Option<bool> {
+    use super::gbm::*;
+    if !cfg!(target_endian = "little") || cfg.bit_depth_10 || !limited ||
+        !matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265) ||
+        pad != 0 || transform != 0 || inverted || color != 0 ||
+        !matches!(frame.modifier, DRM_FORMAT_MOD_LINEAR | DRM_FORMAT_MOD_INVALID) ||
+        frame.fd >= 0 || frame.pixels.is_null() || frame.width != cfg.width || frame.height != cfg.height ||
+        frame.width == 0 || frame.height == 0 || frame.width > 8192 || frame.height > 8192 ||
+        (frame.width | frame.height) & 1 != 0 || frame.stride < frame.width * 4 ||
+        frame.stride > 65536 || frame.stride % 4 != 0 ||
+        frame.len != frame.stride as usize * frame.height as usize {
+        return None;
+    }
+    match frame.fourcc {
+        DRM_FORMAT_XRGB8888 | DRM_FORMAT_ARGB8888 => Some(false),
+        DRM_FORMAT_XBGR8888 | DRM_FORMAT_ABGR8888 => Some(true),
+        _ => None,
+    }
+}
+
+fn rgb_device(device: Option<&str>) -> Option<[u8; 16]> {
+    if let Some(id) = device {
+        return super::nvidia_budget::parse_nvml_uuid(id);
+    }
+    // Automatic selection is safe without Vulkan only on one NVIDIA adapter.
+    let mut devices = crate::media::gpu::encoder_gpus().into_iter()
+        .filter(|g| g.supports(crate::media::encoder::EncoderBackend::Nvenc));
+    let gpu = devices.next()?;
+    if devices.next().is_some() { return None; }
+    crate::media::encoder_probe::cuda_uuid(&gpu.id)
+}
+
+// A successful SHM upload does not guarantee a successful first encode.
+// Hold at most one startup sample until the first bitstream or fallback.
+// A second PipeWire poll would return the buffer before the encoder uses it.
+#[derive(Default)]
+struct StartupSample(Option<(PwFrame, bool)>);
+
+impl StartupSample {
+    fn upload(&mut self, frame: PwFrame, inverted: bool, retain: bool,
+              send: impl FnOnce(&PwFrame) -> bool) -> Result<()> {
+        let ok = send(&frame);
+        if retain { self.0 = Some((frame, inverted)); }
+        anyhow::ensure!(ok, "NVENC RGB upload failed");
+        Ok(())
+    }
+
+    fn poll_unless_held(&self, poll: impl FnOnce() -> Result<(bool, bool)>) -> Result<(bool, bool)> {
+        // The channel may bind after the warm upload. Encode that surface
+        // first: a static source need not ever emit another frame.
+        if self.0.is_some() { return Ok((false, false)); }
+        poll()
+    }
+
+    fn release(&mut self, cap: &ActiveCapture) {
+        self.0 = None;
+        if let ActiveCapture::PipeWire(p) = cap { unsafe { pico_pw_release(p.0) }; }
+    }
+}
+
 impl Worker {
     fn run(&mut self) -> Result<()> {
-        let output = match &self.source { Source::Wayland(name) => name.clone(), Source::PipeWire(pw) => format!("pipewire:{}", pw.node_id) };
-        let ctx = VulkanNv12Context::shared_nvidia()?;
-        self.sender = self.sender.for_desktop_encoder(
-            crate::media::encoder::EncoderBackend::Nvenc,
-            Some(&super::nvidia_budget::nvml_uuid(ctx.device_uuid)),
-        );
-        let (mut vk, fd) = VulkanNv12Stream::new(ctx.clone(), self.cfg.width, self.cfg.height, self.pad)?;
         let codec = match self.cfg.codec { VideoCodecType::KH264 => 1, VideoCodecType::KH265 => 2,
             _ => bail!("{}", crate::i18n::tr("native desktop supports H.264/HEVC", "原生桌面仅支持 H.264/HEVC")) };
         // Prefer legal-range SDR for 10.x; the old full-range path can be
@@ -202,47 +281,134 @@ impl Worker {
             Ok("full") => false,
             _ => self.package.legacy_dynamic,
         };
-        let limited = requested_limited && ctx.color_shader;
-        if requested_limited && !limited {
-            warn!(%output, "{}", crate::i18n::tr("Limited range requested but baseline shader is active; retaining matched full-range conversion/VUI", "请求了有限范围，但当前使用基础着色器，保留匹配的全范围转换和 VUI"));
-        }
-        vk.color_flags = if limited { 2 } else { 0 };
         let input_override = match std::env::var("PICO_DESKTOP_INPUT_COLOR").as_deref() {
             Ok("sdr") => Some(0u32), Ok("pq") => Some(1), Ok("hlg") => Some(2), _ => None,
         };
-        let mut input_color = None;
+        let allow_vk = self.cfg.nvenc_vulkan_fallback;
+        let dma_ctx = if allow_vk && self.dma {
+            Some(VulkanNv12Context::shared_nvidia(self.cfg.device.as_deref())?)
+        } else { None };
+        let modifiers = dma_ctx.as_ref().map_or((&[][..], &[][..]), |ctx| ctx.dma_modifiers());
+        let mut cap = match &mut self.source {
+            Source::PipeWire(pw) => {
+                let fd = pw.pw_fd.take().map_or(-1, IntoRawFd::into_raw_fd);
+                let (bgra, rgba) = modifiers;
+                let cap = Capture(unsafe { pico_pw_open(fd, pw.node_id, self.cfg.fps,
+                    bgra.as_ptr(), bgra.len(), rgba.as_ptr(), rgba.len()) });
+                if cap.0.is_null() { bail!("{}", crate::i18n::tr("native PipeWire connection failed", "原生 PipeWire 连接失败")); }
+                ActiveCapture::PipeWire(cap)
+            }
+            Source::Wayland(output) => {
+                let (bgra, rgba) = modifiers;
+                ActiveCapture::Wayland(super::native_screencopy::Capture::open(output, self.cfg.fps,
+                    self.dma && bgra.contains(&0), self.dma && rgba.contains(&0))?)
+            }
+        };
+        // Look at the *negotiated* surface. Never force a compositor readback
+        // for RGB when a working DMA-BUF path was negotiated.
+        let mut first = StartupSample::default();
         let mut abr = AdaptiveBitrate::desktop(self.cfg.bitrate_kbps);
+        if requested_limited && self.transform == 0 && self.pad == 0
+            && input_override.unwrap_or(0) == 0
+            && std::env::var_os("PICO_DESKTOP_RGB").is_none_or(|v| v != "0") {
+            let start = Instant::now();
+            let mut frame = PwFrame { pixels: std::ptr::null(), len: 0, width: 0,
+                height: 0, stride: 0, fourcc: 0, modifier: 0, offset: 0, fd: -1, damage: -1 };
+            while !*self.stop.borrow() && self.stop.has_changed().is_ok() {
+                let (ready, inverted) = cap.next(&mut frame, 10)?;
+                if !ready {
+                    if start.elapsed() > Duration::from_secs(5) { bail!("desktop capture startup timed out"); }
+                    continue;
+                }
+                let abgr = rgb_input(&frame, &self.cfg, self.pad, self.transform, inverted,
+                    cap.color(), requested_limited);
+                let pitch = frame.stride;
+                first.0 = Some((frame, inverted));
+                if let Some(abgr) = abgr
+                    && let Some(uuid) = dma_ctx.as_ref().map(|ctx| ctx.device_uuid)
+                        .or_else(|| rgb_device(self.cfg.device.as_deref())) {
+                    let enc = Encoder(unsafe { pico_nvenc_open_rgb(uuid.as_ptr(), self.cfg.width,
+                        self.cfg.height, pitch, self.cfg.fps, codec, abr.current, abgr.into()) });
+                    if !enc.0.is_null() {
+                        let result = self.stream(&mut cap, &mut first, &mut abr, Some((enc, uuid)), codec,
+                            requested_limited, input_override);
+                        if result.is_ok() || !allow_vk || *self.stop.borrow() { return result; }
+                        warn!(error=?result, "NVENC packed input failed; retrying with Vulkan NV12");
+                        // If the startup sample was already returned, re-open the same
+                        // output for an unconditional copy, not copy_with_damage.
+                        if first.0.is_none() && let Source::Wayland(name) = &self.source {
+                            cap = ActiveCapture::Wayland(super::native_screencopy::Capture::open(
+                                name, self.cfg.fps, false, false)?);
+                        }
+                    } else {
+                        debug!(abgr, "NVENC declined packed input on selected GPU");
+                    }
+                }
+                break;
+            }
+        }
+        if *self.stop.borrow() || self.stop.has_changed().is_err() { return Ok(()); }
+        if !allow_vk { bail!("native NVENC RGB unavailable; Vulkan conversion disabled"); }
+        self.stream(&mut cap, &mut first, &mut abr, None, codec, requested_limited, input_override)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stream(&mut self, cap: &mut ActiveCapture, startup: &mut StartupSample, abr: &mut AdaptiveBitrate,
+              rgb: Option<(Encoder, [u8;16])>, codec: u32, requested_limited: bool,
+              input_override: Option<u32>) -> Result<()> {
+        let output = match &self.source { Source::Wayland(name) => name.clone(), Source::PipeWire(pw) => format!("pipewire:{}", pw.node_id) };
+        let mut input_color = None;
+        let mut first = startup.0.take();
         // Declared before Encoder: the imported allocation must outlive
         // CUDA/NVENC registration. Pipeline is declared after Encoder and joins first.
         let mut secondary_vk:Option<VulkanNv12Stream>=None;
-        let mut error = [0 as std::ffi::c_char; 512];
-        let enc = Encoder(unsafe { pico_nvenc_open(ctx.device_uuid.as_ptr(), fd.into_raw_fd(),
-            vk.mem_alloc_size, vk.buf_size, vk.padded_w, vk.dst_h, vk.y_stride,
-            self.cfg.fps, codec, abr.current, u32::from(limited), error.as_mut_ptr(), error.len()) });
-        if enc.0.is_null() {
-            std::mem::forget(enc);
-            let detail = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
-            warn!(detail = %detail, "{}", crate::i18n::tr("native NVENC initialization failed", "原生 NVENC 初始化失败"));
-            bail!("{}", crate::i18n::tr("native NVENC initialization failed", "原生 NVENC 初始化失败"));
-        }
-        // Two independent Vulkan/CUDA/NVENC allocations, no GPU snapshot
-        // copy. Overlap conversion + NVENC by default for maximum throughput;
-        // "0" / "off" / "serial" restores the synchronous path, and "copy"
-        // permits A/B tests.
+        let mut primary = None;
         let mode = std::env::var("PICO_DESKTOP_PIPELINE").unwrap_or_default();
-        let want_pipeline = !matches!(mode.as_str(), "0" | "off" | "serial" | "false");
-        if want_pipeline && mode!="copy" && vk.buf_size<=64*1024*1024 {
-            match VulkanNv12Stream::new(ctx.clone(),self.cfg.width,self.cfg.height,self.pad) {
-                Ok((mut second,fd))=>{
-                    if second.padded_w==vk.padded_w && second.dst_h==vk.dst_h && second.y_stride==vk.y_stride
-                        && unsafe{pico_nvenc_import_slot(enc.0,fd.into_raw_fd(),second.mem_alloc_size,second.buf_size)}!=0 {
-                        second.color_flags=vk.color_flags;
-                        secondary_vk=Some(second);
-                    }else{warn!(%output,"{}", crate::i18n::tr("second external NV12 import failed; trying copied pipeline", "导入第二个外部 NV12 缓冲区失败，尝试拷贝管线"));}
-                }
-                Err(e)=>warn!(%output,err=%e,"{}", crate::i18n::tr("second Vulkan NV12 allocation failed; trying copied pipeline", "分配第二个 Vulkan NV12 缓冲区失败，尝试拷贝管线")),
+        let want_pipeline = rgb.is_none() && !matches!(mode.as_str(), "0" | "off" | "serial" | "false");
+        let (enc, uuid, limited, color_shader) = if let Some((enc, uuid)) = rgb {
+            (enc, uuid, true, false)
+        } else {
+            anyhow::ensure!(self.cfg.nvenc_vulkan_fallback, "Vulkan conversion disabled");
+            let ctx = VulkanNv12Context::shared_nvidia(self.cfg.device.as_deref())?;
+            let (mut vk, fd) = VulkanNv12Stream::new(ctx.clone(), self.cfg.width, self.cfg.height, self.pad)?;
+            let limited = requested_limited && ctx.color_shader;
+            if requested_limited && !limited {
+                warn!(%output, "{}", crate::i18n::tr("Limited range requested but baseline shader is active; retaining matched full-range conversion/VUI", "请求了有限范围，但当前使用基础着色器，保留匹配的全范围转换和 VUI"));
             }
-        }
+            vk.color_flags = if limited { 2 } else { 0 };
+            let mut error = [0 as std::ffi::c_char; 512];
+            let enc = Encoder(unsafe { pico_nvenc_open(ctx.device_uuid.as_ptr(), fd.into_raw_fd(),
+                vk.mem_alloc_size, vk.buf_size, vk.padded_w, vk.dst_h, vk.y_stride,
+                self.cfg.fps, codec, abr.current, u32::from(limited), error.as_mut_ptr(), error.len()) });
+            if enc.0.is_null() {
+                std::mem::forget(enc);
+                let detail = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
+                warn!(detail = %detail, "{}", crate::i18n::tr("native NVENC initialization failed", "原生 NVENC 初始化失败"));
+                bail!("{}", crate::i18n::tr("native NVENC initialization failed", "原生 NVENC 初始化失败"));
+            }
+            // Two independent Vulkan/CUDA/NVENC allocations, no GPU snapshot
+            // copy. Overlap conversion + NVENC by default for maximum throughput;
+            // "0" / "off" / "serial" restores the synchronous path, and "copy"
+            // permits A/B tests.
+            if want_pipeline && mode!="copy" && vk.buf_size<=64*1024*1024 {
+                match VulkanNv12Stream::new(ctx.clone(),self.cfg.width,self.cfg.height,self.pad) {
+                    Ok((mut second,fd))=>{
+                        if second.padded_w==vk.padded_w && second.dst_h==vk.dst_h && second.y_stride==vk.y_stride
+                            && unsafe{pico_nvenc_import_slot(enc.0,fd.into_raw_fd(),second.mem_alloc_size,second.buf_size)}!=0 {
+                            second.color_flags=vk.color_flags;
+                            secondary_vk=Some(second);
+                        }else{warn!(%output,"{}", crate::i18n::tr("second external NV12 import failed; trying copied pipeline", "导入第二个外部 NV12 缓冲区失败，尝试拷贝管线"));}
+                    }
+                    Err(e)=>warn!(%output,err=%e,"{}", crate::i18n::tr("second Vulkan NV12 allocation failed; trying copied pipeline", "分配第二个 Vulkan NV12 缓冲区失败，尝试拷贝管线")),
+                }
+            }
+            primary = Some(vk);
+            (enc, ctx.device_uuid, limited, ctx.color_shader)
+        };
+        self.sender = self.sender.for_desktop_encoder(
+            crate::media::encoder::EncoderBackend::Nvenc,
+            Some(&super::nvidia_budget::nvml_uuid(uuid)),
+        );
         let external_registered=secondary_vk.is_some();
         let pipeline=if want_pipeline && (external_registered || unsafe{pico_nvenc_enable_snapshot(enc.0)}!=0) {
             match Pipeline::start(&enc,self.sender.clone(),self.channel.clone(),self.stop.clone(),self.package,self.cfg.codec){
@@ -257,21 +423,6 @@ impl Worker {
         let mut in_flight=false;
         let mut snapshot_total_us=0u128;
         let mut overlap_frames=0u64;
-        let mut cap = match &mut self.source {
-            Source::PipeWire(pw) => {
-                let fd = pw.pw_fd.take().map_or(-1, IntoRawFd::into_raw_fd);
-                let (bgra, rgba) = if self.dma { ctx.dma_modifiers() } else { (&[][..], &[][..]) };
-                let cap = Capture(unsafe { pico_pw_open(fd, pw.node_id, self.cfg.fps,
-                    bgra.as_ptr(), bgra.len(), rgba.as_ptr(), rgba.len()) });
-                if cap.0.is_null() { bail!("{}", crate::i18n::tr("native PipeWire connection failed", "原生 PipeWire 连接失败")); }
-                ActiveCapture::PipeWire(cap)
-            }
-            Source::Wayland(output) => {
-                let (bgra, rgba) = ctx.dma_modifiers();
-                ActiveCapture::Wayland(super::native_screencopy::Capture::open(output, self.cfg.fps,
-                    self.dma && bgra.contains(&0), self.dma && rgba.contains(&0))?)
-            }
-        };
         static NVENC_STREAM_SEQ: AtomicU64 = AtomicU64::new(0);
         let stream_seq = NVENC_STREAM_SEQ.fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
@@ -290,7 +441,9 @@ impl Worker {
         let mut ada_scaled_frames = 0u64;
         let mut dirty = false;
         let mut need_idr = true;
-        let mut last_channel = 0;
+        // A replacement encoder opens at the live rate. Keep the same ABR
+        // baseline; only a real subsequent channel rebind resets the rate.
+        let mut last_channel = self.channel.load(Ordering::Relaxed);
         let mut format = None;
         let mut imported = [HashMap::new(),HashMap::new()];
         let mut skipped: u64 = 0;
@@ -314,11 +467,12 @@ impl Worker {
         let mut pacing = GpuPacing::new(self.cfg.fps);
         let mut convert_us = 0u128;
         let mut encoded = 0u64;
+        let mut cached_rgb_logged = false;
         let mut encode_us = 0u128;
         let damage_enabled = std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0");
         let abr_enabled = std::env::var_os("PICO_DESKTOP_ABR").is_none_or(|v| v != "0");
         let adaptive_gpu = std::env::var_os("PICO_DESKTOP_GPU_ADAPTIVE").is_none_or(|v| v != "0");
-        let monitor = super::nvidia_budget::Monitor::for_gpu(ctx.device_uuid);
+        let monitor = super::nvidia_budget::Monitor::for_gpu(uuid);
         let mut shared_cap = self.cfg.fps;
         let mut effective_fps = self.cfg.fps;
         let mut budget_percent = 100;
@@ -334,7 +488,7 @@ impl Worker {
                 .unwrap_or_default(),
             Source::PipeWire(_) => (vec![], false, false, None),
         };
-        if let ActiveCapture::Wayland(w) = &mut cap {
+        if let ActiveCapture::Wayland(w) = &mut *cap {
             w.set_output_refresh_mhz(output_refresh_mhz);
         }
         let mut refresh=RefreshGovernor::new(self.cfg.fps,&rates);
@@ -360,7 +514,7 @@ impl Worker {
                 shared_cap=next;
                 if effective_fps != next {
                     effective_fps = next;
-                    if let ActiveCapture::Wayland(w) = &mut cap { w.set_fps(next); }
+                    if let ActiveCapture::Wayland(w) = &mut *cap { w.set_fps(next); }
                     debug!(%output, fps = next, local_fps = pacing.fps, gpu_cap, ?pressure, budget_percent, "{}", crate::i18n::tr("NVIDIA desktop shared GPU budget", "NVIDIA 桌面共享 GPU 预算"));
                 }
             }
@@ -401,30 +555,28 @@ impl Worker {
                 gpu_deferred += 1;
                 std::thread::sleep(pacing_delay.min(Duration::from_millis(5)));
                 (false, false)
-            } else { match &mut cap {
-                ActiveCapture::PipeWire(p) => {
-                    let rc = unsafe { pico_pw_next(p.0, if in_flight {1}else{10}, &mut frame) };
-                    if rc < 0 { bail!("{}", crate::i18n::tr("native PipeWire stopped or negotiated unsupported buffer", "原生 PipeWire 已停止或协商出不支持的缓冲区")); }
-                    (rc == 1, false)
-                }
-                ActiveCapture::Wayland(w) => (w.next_with_timeout(&mut frame,if in_flight {1}else{10})?, w.inverted()),
-            } };
+            } else if let Some((initial, inverted)) = first.take() {
+                frame = initial;
+                (true, inverted)
+            } else {
+                startup.poll_unless_held(|| cap.next(&mut frame, if in_flight { 1 } else { 10 }))?
+            };
             if ready {
                 let target_slot=conversion_slot(zero_copy,in_flight,encoding_slot,latest_slot);
-                let vk=if target_slot==1 {secondary_vk.as_mut().expect("external slot")}else{&mut vk};
+                let vk = if target_slot == 1 { secondary_vk.as_mut() } else { primary.as_mut() };
                 let imported=&mut imported[target_slot];
-                let detected = match &cap {
-                    ActiveCapture::PipeWire(p) => unsafe { pico_pw_input_color(p.0) },
-                    ActiveCapture::Wayland(_) => 0, // no color metadata on wlr-screencopy
-                };
+                let detected = cap.color();
+                if vk.is_none() && rgb_input(&frame, &self.cfg, self.pad, self.transform, inverted, detected, limited).is_none() {
+                    bail!("incompatible RGB surface change");
+                }
                 let color = input_override.unwrap_or(detected & 3);
                 let input_limited = detected & 4 != 0;
                 let color_flags = (color << 2) | (u32::from(input_limited) << 4);
-                if color > 2 || (color_flags != 0 && !ctx.color_shader) {
+                if color > 2 || (color_flags != 0 && !color_shader) {
                     bail!("HDR capture requires supported BT.2020 primaries and the compiled color shader");
                 }
                 let color_changed = input_color != Some(color_flags);
-                vk.color_flags = (if limited { 2 } else { 0 }) | color_flags;
+
                 if color_changed {
                     input_color = Some(color_flags);
                     debug!(%output, limited, input_limited, input_color = color, detected_color = detected,
@@ -435,8 +587,8 @@ impl Worker {
                 if format.is_none() {
                     info!(%output, path = if frame.fd >= 0 { "DMA-BUF" } else { "SHM" }, modifier = frame.modifier,
                         width = frame.width, height = frame.height, input_stride = frame.stride,
-                        active_width = vk.dst_w, coded_width = vk.padded_w, coded_height = vk.dst_h,
-                        nv12_pitch = vk.y_stride, transform = self.transform, y_invert = inverted,
+                        active_width = self.cfg.width, coded_width = self.cfg.width + self.pad, coded_height = self.cfg.height,
+                        nv12_pitch = vk.as_ref().map_or(0, |v| v.y_stride), transform = self.transform, y_invert = inverted,
                         "{}", crate::i18n::tr("native desktop input negotiated", "原生桌面采集格式协商完成"));
                 }
                 format = Some(shape);
@@ -444,76 +596,83 @@ impl Worker {
                 if !cached || !damage_enabled || changed || color_changed {
                     let convert_start = Instant::now();
                     last_conversion_start = convert_start;
-                    let (fmt, swap) = drm_fourcc_to_vk(frame.fourcc).ok_or_else(|| anyhow::anyhow!("{}", crate::i18n::tr("unsupported RGB format", "不支持的 RGB 格式")))?;
-                    if frame.fd >= 0 {
-                        // Without SyncTimeline negotiation this is implicit DMA-BUF
-                        // fencing. Hold the PipeWire buffer until Vulkan has finished.
-                        let mut pollfd = libc::pollfd { fd: frame.fd, events: libc::POLLIN, revents: 0 };
-                        if unsafe { libc::poll(&mut pollfd, 1, 20) } != 1 ||
-                            pollfd.revents & libc::POLLIN == 0 ||
-                            pollfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                            bail!("{}", crate::i18n::tr("DMA-BUF acquire fence not ready", "DMA-BUF 获取同步栅栏未就绪"));
-                        }
-                        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                        if unsafe { libc::fstat(frame.fd, &mut st) } != 0 { bail!("{}", crate::i18n::tr("DMA-BUF fstat failed", "DMA-BUF fstat 调用失败")); }
-                        let key = (st.st_dev, st.st_ino, frame.offset);
-                        let slot = if let Some(&slot) = imported.get(&key) { slot } else {
-                            if imported.len() >= 8 { bail!("{}", crate::i18n::tr("PipeWire DMA-BUF pool changed", "PipeWire DMA-BUF 缓冲池已变更")); }
-                            let fd = unsafe { BorrowedFd::borrow_raw(frame.fd) };
-                            let slot = vk.add_dmabuf_slot(fd, frame.width, frame.height,
-                                frame.stride, frame.offset, frame.modifier, fmt)?;
-                            imported.insert(key, slot);
-                            slot
-                        };
-                        // Only upright 1:1 DMA-BUFs use buffer damage directly.
-                        let groups = if partial_damage && self.transform == 0 && !inverted
-                            && frame.width == vk.dst_w && frame.height == vk.dst_h
-                            && let ActiveCapture::Wayland(w) = &cap {
-                            let rect = if color_changed { None } else { w.damage_rect() };
-                            surfaces.plan(target_slot, rect, vk.dst_w, vk.dst_h, vk.padded_w, convert_start)
-                        } else {
-                            surfaces = SurfaceDamage::default();
-                            None
-                        };
-                        if groups.is_some() { partial_frames += 1; }
-                        vk.convert_dmabuf(slot, self.transform, inverted, swap, groups)?;
-                    } else {
-                        if frame.pixels.is_null() { bail!("{}", crate::i18n::tr("null PipeWire buffer", "PipeWire 缓冲区为空")); }
-                        let pixels = unsafe { std::slice::from_raw_parts(frame.pixels, frame.len) };
-                        // DMA-BUF stays on its zero-copy Vulkan import path. Use
-                        // CUDA handles exact transforms and opt-in bilinear
-                        // scaling. Preserve portrait geometry and black bars.
-                        let rgb = matches!(frame.fourcc, super::gbm::DRM_FORMAT_XBGR8888 | super::gbm::DRM_FORMAT_ABGR8888);
-                        let exact = if self.transform & 1 != 0 {
-                            frame.width == vk.dst_h && frame.height == vk.dst_w
-                        } else {
-                            frame.width == vk.dst_w && frame.height == vk.dst_h
-                        };
-                        let eligible = ada_ptx && slot_cached[target_slot] && color_flags == 0 && self.transform <= 7 && !swap && (exact || scale_enabled)
-                            && vk.dst_w % 4 == 0 && frame.stride % 4 == 0;
-                        let converted_by_ada = if eligible {
-                            let rc = unsafe { pico_nvenc_ada_convert(enc.0, pixels.as_ptr(), pixels.len(),
-                                vk.dst_w, frame.width, frame.height, frame.stride, self.transform,
-                                u32::from(rgb) | (u32::from(limited) << 1), u32::from(inverted),target_slot as u32) };
-                            if rc < 0 { bail!("Ada PTX conversion failed; restart on a fallback capture path"); }
-                            if rc == 0 {
-                                ada_ptx = false;
-                                debug!(%output, "{}", crate::i18n::tr("Ada PTX unavailable; retaining Vulkan conversion", "Ada PTX 不可用，继续使用 Vulkan 转换"));
-                                false
-                            } else {
-                                ada_frames += 1;
-                                if rc == 2 { ada_graph_frames += 1; }
-                                if rc == 3 { ada_scaled_frames += 1; }
-                                if !ada_logged {
-                                    ada_logged = true;
-                                    info!(%output, graph = rc == 2, scaled = rc == 3, transform = self.transform, "{}", crate::i18n::tr("Ada SM 8.9 PTX NV12 converter active (GPU self-test passed)", "已启用 Ada SM 8.9 PTX NV12 转换器（GPU 自检通过）"));
-                                }
-                                true
+                    if let Some(vk) = vk {
+                        vk.color_flags = (if limited { 2 } else { 0 }) | color_flags;
+                        let (fmt, swap) = drm_fourcc_to_vk(frame.fourcc).ok_or_else(|| anyhow::anyhow!("{}", crate::i18n::tr("unsupported RGB format", "不支持的 RGB 格式")))?;
+                        if frame.fd >= 0 {
+                            // Without SyncTimeline negotiation this is implicit DMA-BUF
+                            // fencing. Hold the PipeWire buffer until Vulkan has finished.
+                            let mut pollfd = libc::pollfd { fd: frame.fd, events: libc::POLLIN, revents: 0 };
+                            if unsafe { libc::poll(&mut pollfd, 1, 20) } != 1 ||
+                                pollfd.revents & libc::POLLIN == 0 ||
+                                pollfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                                bail!("{}", crate::i18n::tr("DMA-BUF acquire fence not ready", "DMA-BUF 获取同步栅栏未就绪"));
                             }
-                        } else { false };
-                        if !converted_by_ada {
-                            vk.convert_shm(pixels, frame.width, frame.height, frame.stride, fmt, self.transform, inverted, swap)?;
+                            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                            if unsafe { libc::fstat(frame.fd, &mut st) } != 0 { bail!("{}", crate::i18n::tr("DMA-BUF fstat failed", "DMA-BUF fstat 调用失败")); }
+                            let key = (st.st_dev, st.st_ino, frame.offset);
+                            let slot = if let Some(&slot) = imported.get(&key) { slot } else {
+                                if imported.len() >= 8 { bail!("{}", crate::i18n::tr("PipeWire DMA-BUF pool changed", "PipeWire DMA-BUF 缓冲池已变更")); }
+                                let fd = unsafe { BorrowedFd::borrow_raw(frame.fd) };
+                                let slot = vk.add_dmabuf_slot(fd, frame.width, frame.height,
+                                    frame.stride, frame.offset, frame.modifier, fmt)?;
+                                imported.insert(key, slot);
+                                slot
+                            };
+                            // Only upright 1:1 DMA-BUFs use buffer damage directly.
+                            let groups = if partial_damage && self.transform == 0 && !inverted
+                                && frame.width == vk.dst_w && frame.height == vk.dst_h
+                                && let ActiveCapture::Wayland(w) = &*cap {
+                                let rect = if color_changed { None } else { w.damage_rect() };
+                                surfaces.plan(target_slot, rect, vk.dst_w, vk.dst_h, vk.padded_w, convert_start)
+                            } else {
+                                surfaces = SurfaceDamage::default();
+                                None
+                            };
+                            if groups.is_some() { partial_frames += 1; }
+                            vk.convert_dmabuf(slot, self.transform, inverted, swap, groups)?;
+                        } else {
+                            if frame.pixels.is_null() { bail!("{}", crate::i18n::tr("null PipeWire buffer", "PipeWire 缓冲区为空")); }
+                            let pixels = unsafe { std::slice::from_raw_parts(frame.pixels, frame.len) };
+                            // DMA-BUF stays on its zero-copy Vulkan import path. Use
+                            // CUDA handles exact transforms and opt-in bilinear
+                            // scaling. Preserve portrait geometry and black bars.
+                            let rgb = matches!(frame.fourcc, super::gbm::DRM_FORMAT_XBGR8888 | super::gbm::DRM_FORMAT_ABGR8888);
+                            let exact = if self.transform & 1 != 0 {
+                                frame.width == vk.dst_h && frame.height == vk.dst_w
+                            } else {
+                                frame.width == vk.dst_w && frame.height == vk.dst_h
+                            };
+                            let eligible = ada_ptx && slot_cached[target_slot] && color_flags == 0 && self.transform <= 7 && !swap && (exact || scale_enabled)
+                                && vk.dst_w % 4 == 0 && frame.stride % 4 == 0;
+                            let converted_by_ada = if eligible {
+                                let rc = unsafe { pico_nvenc_ada_convert(enc.0, pixels.as_ptr(), pixels.len(),
+                                    vk.dst_w, frame.width, frame.height, frame.stride, self.transform,
+                                    u32::from(rgb) | (u32::from(limited) << 1), u32::from(inverted),target_slot as u32) };
+                                if rc < 0 { bail!("Ada PTX conversion failed; restart on a fallback capture path"); }
+                                if rc == 0 {
+                                    ada_ptx = false;
+                                    debug!(%output, "{}", crate::i18n::tr("Ada PTX unavailable; retaining Vulkan conversion", "Ada PTX 不可用，继续使用 Vulkan 转换"));
+                                    false
+                                } else {
+                                    ada_frames += 1;
+                                    if rc == 2 { ada_graph_frames += 1; }
+                                    if rc == 3 { ada_scaled_frames += 1; }
+                                    if !ada_logged {
+                                        ada_logged = true;
+                                        info!(%output, graph = rc == 2, scaled = rc == 3, transform = self.transform, "{}", crate::i18n::tr("Ada SM 8.9 PTX NV12 converter active (GPU self-test passed)", "已启用 Ada SM 8.9 PTX NV12 转换器（GPU 自检通过）"));
+                                    }
+                                    true
+                                }
+                            } else { false };
+                            if !converted_by_ada {
+                                vk.convert_shm(pixels, frame.width, frame.height, frame.stride, fmt, self.transform, inverted, swap)?;
+                            }
                         }
+                    } else {
+                        // NVENC consumes packed RGB; there is still one host-to-device upload.
+                        startup.upload(frame, inverted, !cached_rgb_logged && self.cfg.nvenc_vulkan_fallback,
+                            |f| unsafe { pico_nvenc_upload_rgb(enc.0, f.pixels, f.len) != 0 })?;
                     }
                     let elapsed = convert_start.elapsed().as_micros();
                     pending_conversion_us = Some(elapsed.min(u128::from(u64::MAX)) as u64);
@@ -526,8 +685,8 @@ impl Worker {
                     cached = true;
                     dirty = true;
                 } else { skipped += 1; }
-                // Release source immediately after conversion, before encode or network send.
-                if let ActiveCapture::PipeWire(p) = &cap { unsafe { pico_pw_release(p.0) }; }
+                // Only the first packed encode needs a rollback sample.
+                if startup.0.is_none() { startup.release(cap); }
             }
             if !cached && started.elapsed() > Duration::from_secs(5) { bail!("{}", crate::i18n::tr("native desktop capture startup timed out", "原生桌面采集启动超时")); }
             if in_flight {
@@ -572,7 +731,7 @@ impl Worker {
                 last_channel = channel;
                 need_idr = true;
                 let previous_rate = abr.current;
-                abr = AdaptiveBitrate::desktop(self.cfg.bitrate_kbps);
+                *abr = AdaptiveBitrate::desktop(self.cfg.bitrate_kbps);
                 last_channel_feedback = 0;
                 queue_skips = 0;
                 // Initial channel binding already uses the requested rate. Avoid
@@ -608,7 +767,10 @@ impl Worker {
             }
             // Avoid encoding frames that cannot repair a broken reference chain.
             // A forced IDR can use cached NV12 even when the desktop is static.
-            if need_idr && last_idr.elapsed() < Duration::from_millis(100) { continue; }
+            if need_idr && last_idr.elapsed() < Duration::from_millis(100) {
+                if startup.0.is_some() { std::thread::sleep(Duration::from_millis(1)); }
+                continue;
+            }
             if !dirty && !need_idr && last_encode.elapsed() < Duration::from_secs(1) { continue; }
             let force_idr = need_idr || last_idr.elapsed() >= Duration::from_secs(4);
             if let Some(p)=&pipeline {
@@ -636,6 +798,11 @@ impl Worker {
                 self.cfg.codec,
             )?;
             let encode_elapsed = encode_start.elapsed().as_micros();
+            if startup.0.is_some() { startup.release(cap); }
+            if primary.is_none() && !cached_rgb_logged {
+                info!(%output, gpu=%super::nvidia_budget::nvml_uuid(uuid), "NVENC packed RGB active (SHM → CUDA upload, no Vulkan conversion)");
+                cached_rgb_logged = true;
+            }
             encode_us += encode_elapsed;
             // Sample only when the encoded surface contains a new conversion,
             // including cached frames delayed by transport. Static heartbeat/IDR
@@ -645,7 +812,7 @@ impl Worker {
                 && let Some(fps) = pacing.sample(convert_us.saturating_add(encode_elapsed.min(u128::from(u64::MAX)) as u64))
             {
                 effective_fps = fps.min(shared_cap);
-                if let ActiveCapture::Wayland(w) = &mut cap { w.set_fps(effective_fps); }
+                if let ActiveCapture::Wayland(w) = &mut *cap { w.set_fps(effective_fps); }
                 debug!(%output, fps = effective_fps, local_fps = fps, budget_percent, max_fps = self.cfg.fps, "{}", crate::i18n::tr("adaptive desktop GPU pacing", "桌面 GPU 自适应帧率调整"));
             }
             encoded += 1;
@@ -717,6 +884,108 @@ mod tests {
     use super::*;
     unsafe extern "C" { fn pico_pw_frame_size() -> usize; }
     #[test]
+    fn static_shm_retries_same_sample_after_upload_or_first_encode_failure() {
+        let pixels = [7u8; 64 * 32 * 4];
+        for (upload_ok, allow_vk) in [(false, true), (true, true), (false, false)] {
+            let mut startup = StartupSample::default();
+            let frame = PwFrame { pixels: pixels.as_ptr(), len: pixels.len(), width: 64, height: 32,
+                stride: 256, fourcc: super::super::gbm::DRM_FORMAT_XRGB8888,
+                modifier: 0, offset: 0, fd: -1, damage: 1 };
+            let result = startup.upload(frame, false, allow_vk, |_| upload_ok)
+                .and_then(|_| -> Result<()> {
+                    // Warm upload with channel 0, then bind and re-enter the
+                    // capture loop. Polling would relinquish the only sample.
+                    assert_eq!(startup.poll_unless_held(|| panic!("returned static PipeWire buffer"))?,
+                        (false, false));
+                    bail!("injected first encode failure")
+                });
+            assert!(result.is_err());
+            assert_eq!(startup.0.is_some(), allow_vk);
+            if allow_vk {
+                let (retry, inverted) = startup.0.take().expect("static source emits no second frame");
+                assert_eq!((retry.pixels, retry.len, inverted), (pixels.as_ptr(), pixels.len(), false));
+                assert_eq!(startup.poll_unless_held(|| Ok((true, false))).unwrap(), (true, false));
+            }
+        }
+    }
+
+    #[test]
+    fn rgb_only_for_compatible_shm_surfaces() {
+        use super::super::gbm::*;
+        let mut cfg = VideoEncoderConfig { width: 64, height: 32, ..Default::default() };
+        let pixels = vec![0u8; 64 * 32 * 4];
+        let mut frame = PwFrame {
+            pixels: pixels.as_ptr(), len: pixels.len(), width: 64, height: 32,
+            stride: 256, fourcc: DRM_FORMAT_XRGB8888, modifier: 0, offset: 0, fd: -1, damage: 1,
+        };
+        let check = |f: &PwFrame, c: &VideoEncoderConfig| rgb_input(f, c, 0, 0, false, 0, true);
+        assert_eq!(check(&frame, &cfg), Some(false));
+        frame.fourcc = DRM_FORMAT_ABGR8888;
+        cfg.codec = VideoCodecType::KH265;
+        assert_eq!(check(&frame, &cfg), Some(true));
+        for (padding, transform, flip, color, limited) in [
+            (16,0,false,0,true), (0,1,false,0,true), (0,0,true,0,true),
+            (0,0,false,1,true), (0,0,false,4,true), (0,0,false,0,false),
+        ] {
+            assert_eq!(rgb_input(&frame, &cfg, padding, transform, flip, color, limited), None);
+        }
+        frame.fd = 4;
+        assert_eq!(check(&frame, &cfg), None);
+        frame.fd = -1;
+        frame.modifier = 123;
+        assert_eq!(check(&frame, &cfg), None);
+        frame.modifier = 0;
+        frame.len -= 1;
+        assert_eq!(check(&frame, &cfg), None);
+        frame.len += 1;
+        cfg.bit_depth_10 = true;
+        assert_eq!(check(&frame, &cfg), None);
+        cfg.bit_depth_10 = false;
+        cfg.codec = VideoCodecType::KAv1;
+        assert_eq!(check(&frame, &cfg), None);
+        cfg.codec = VideoCodecType::KH264;
+        cfg.width = 62;
+        assert_eq!(check(&frame, &cfg), None);
+        cfg.width = 64;
+        frame.fourcc = u32::from_le_bytes(*b"NV12");
+        assert_eq!(check(&frame, &cfg), None);
+        assert!(rgb_device(Some("bad-device")).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a real niri SDR output, NVIDIA GPU and PICO_RGB_TEST_OUTPUT/WIDTH/HEIGHT"]
+    fn live_niri_rgb_without_vulkan_or_external_fallback() {
+        // Local counting sink: no network connection and no frame storage.
+        let name = std::env::var("PICO_RGB_TEST_OUTPUT").unwrap();
+        let cfg = VideoEncoderConfig {
+            width: std::env::var("PICO_RGB_TEST_WIDTH").unwrap().parse().unwrap(),
+            height: std::env::var("PICO_RGB_TEST_HEIGHT").unwrap().parse().unwrap(),
+            device: std::env::var("PICO_RGB_TEST_UUID").ok(),
+            backend: crate::media::encoder::EncoderBackend::Nvenc,
+            nvenc_vulkan_fallback: false,
+            ..Default::default()
+        };
+        assert_eq!(super::super::backend::primary().output_transform(&name).as_deref(), Some("Normal"));
+        let (stop, rx) = watch::channel(false);
+        let sink = PeerSender::benchmark_sink((0, 0));
+        let mut package = crate::session::ServerConfig::default().media_package(None);
+        package.legacy_dynamic = true;
+        let mut worker = Worker {
+            source: Source::Wayland(name), cfg, sender: sink.clone(),
+            channel: Arc::new(AtomicU8::new(1)), package, stop: rx,
+            force: Arc::new(AtomicBool::new(true)), frame_index: 0,
+            dma: false, pad: 0, transform: 0,
+        };
+        let timeout = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(6));
+            let _ = stop.send(true);
+        });
+        worker.run().unwrap();
+        timeout.join().unwrap();
+        assert!(sink.video_counts(1).0 >= 2, "no repeated packed RGB frames");
+    }
+
+    #[test]
     fn pipewire_frame_ffi_layout() {
         assert_eq!(std::mem::size_of::<PwFrame>(), unsafe { pico_pw_frame_size() });
     }
@@ -755,7 +1024,7 @@ mod live_bench_tests {
         frames: usize,
     ) -> Result<(f64, u64, u64, u64)> {
         use super::super::gbm::{DRM_FORMAT_XRGB8888, GbmDevice};
-        let ctx = VulkanNv12Context::shared_nvidia()?;
+        let ctx = VulkanNv12Context::shared_nvidia(None)?;
         let codec_enum = match codec_id {
             1 => VideoCodecType::KH264,
             2 => VideoCodecType::KH265,

@@ -734,6 +734,14 @@ fn shared_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
     let mut enc_rows = vec![super::encoder_picker::control(s, k, layer)];
     let show_routing = c.encoder_backend == EncoderBackend::Auto && c.encoder_gpu.is_none();
     let show_qsv = c.encoder_backend == EncoderBackend::Qsv || show_routing;
+    if show_routing || c.encoder_backend == EncoderBackend::Nvenc {
+        enc_rows.push(explained(k,
+            s.t("NVENC 桌面 · 允许 Vulkan 转换", "NVENC desktop · Allow Vulkan conversion"),
+            s.t("默认保留 DMA-BUF，已在共享内存的兼容 RGB 可直接上传。关闭则仅尝试共享内存 RGB，失败仍可用外部编码器。重启生效。",
+                "Keep DMA-BUF; upload compatible shared-memory RGB directly. Off tries SHM RGB only, then external encoding. Restart to apply."),
+            switch(k, c.nvenc_vulkan_fallback, |s| s.cfg.nvenc_vulkan_fallback = !s.cfg.nvenc_vulkan_fallback)
+                .key("nvenc-vulkan-fallback")));
+    }
     if show_qsv {
         enc_rows.extend(qsv_color_rows(s, k));
     }
@@ -1044,6 +1052,7 @@ pub(crate) fn apply_profile(s: &mut Gui) {
     s.cfg.enable_face_tracking = false;
     s.cfg.enable_hand_tracking = true;
     s.cfg.desktop_fps = pico_connect_linux::refresh_rate::DEFAULT_DESKTOP_FPS;
+    s.cfg.nvenc_vulkan_fallback = true;
     s.cfg.qsv_color = Default::default();
     s.cfg.desktop_bitrate_kbps = 30_000;
     s.clamp_bitrate();
