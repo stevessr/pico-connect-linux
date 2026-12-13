@@ -113,7 +113,10 @@ impl Encoder {
         low_power: bool,
         tile_cols: u32,
     ) -> Result<Self> {
-        Self::open_at_rate(cfg, pad, rotation, low_power, tile_cols, cfg.bitrate_kbps.clamp(500, 100_000))
+        Self::open_at_rate(
+            cfg, pad, rotation, low_power, tile_cols,
+            cfg.bitrate_kbps.clamp(500, crate::session::MAX_DESKTOP_BITRATE_KBPS),
+        )
     }
 
     fn open_at_rate(

@@ -571,12 +571,20 @@ impl ServerConfig {
         MAX_VR_BITRATE_KBPS
     }
 
+    pub fn wireless_vr_initial_max_kbps(&self) -> u32 {
+        self.vr_bitrate_kbps.clamp(20_000, self.max_vr_bitrate_kbps())
+    }
+
+    pub fn wireless_vr_initial_kbps(&self) -> u32 {
+        self.p4u_tcp_max_bitrate_kbps.clamp(20_000, self.wireless_vr_initial_max_kbps())
+    }
+
     /// Per-eye startup rate and recovery ceiling. The Fixed-AADT TCP limit
     /// constrains startup (and fixed mode), not an explicit higher ABR target.
     fn vr_eye_rates(&self, fixed_aadt: bool, usb: bool) -> (u32, u32) {
         let ceiling = (self.vr_bitrate_kbps.min(self.max_vr_bitrate_kbps()) / 2).max(5_000);
         let initial = if fixed_aadt && !usb {
-            ceiling.min(self.p4u_tcp_max_bitrate_kbps.clamp(20_000, MAX_VR_BITRATE_KBPS) / 2)
+            ceiling.min(self.wireless_vr_initial_kbps() / 2)
         } else {
             ceiling
         };
@@ -5709,9 +5717,7 @@ impl PeerSession {
             total_desktop_displays,
         );
         let fps = desktop_stream_fps(refresh, p.frame_rate, fps_limit);
-        // Native local desktop can negotiate up to 80 Mbps; legacy Wi-Fi stays at 60 and USB at 20
-        // (DP+USB-A adapter cables often link at USB 2.0; 60 Mbps saturates the gadget FIFO
-        // and stalls control packets like OperateGameEnvCheckEvent during VR transitions).
+        // Keep USB's device/link guard. High TCP targets remain limited by the actual encoder and link.
         let native_wifi = !self.sender.is_usb()
             && enc_device.is_none()
             && crate::desktop::capture::native_desktop_quality_enabled(
@@ -5724,26 +5730,14 @@ impl PeerSession {
                 enc_backend,
                 enc_device,
             );
-        let max_desktop_kbps = if self.sender.is_usb() {
-            20_000
-        } else if native_wifi {
-            80_000
-        } else {
-            60_000
-        };
-        let requested = if p.bitrate_kbps > 0 {
-            p.bitrate_kbps as u32
-        } else {
-            self.cfg.desktop_bitrate_kbps
-        };
-        // On native local desktop routes the host setting is a quality target,
-        // not overridden by a lower headset default. Announce the chosen rate.
-        let bitrate = if native_wifi || native_qsv_wifi {
-            requested.max(self.cfg.desktop_bitrate_kbps)
-        } else {
-            requested
-        }
-        .clamp(4_000, max_desktop_kbps);
+        // Native routes prioritize the host's quality target over a lower headset default.
+        let bitrate = desktop_target_kbps(
+            self.cfg.desktop_bitrate_kbps,
+            p.bitrate_kbps,
+            self.sender.is_usb(),
+            native_wifi,
+            native_qsv_wifi,
+        );
 
         let mut ap = p.clone();
         ap.frame_rate = if p.frame_rate > 1000 {
@@ -7182,6 +7176,24 @@ pub const P4U_PER_EYE_RES: u32 = 2160;
 pub const P4U_TCP_DEFAULT_MAX_BITRATE_KBPS: u32 = 120_000;
 /// Experimental configurable total VR bitrate ceiling (both eyes).
 pub const MAX_VR_BITRATE_KBPS: u32 = 1_200_000;
+/// Configurable desktop-over-TCP ceiling, not a network or encoder guarantee.
+pub const MAX_DESKTOP_BITRATE_KBPS: u32 = 1_000_000;
+const MAX_USB_DESKTOP_BITRATE_KBPS: u32 = 20_000;
+
+fn desktop_target_kbps(host: u32, peer: i32, usb: bool, native_nvenc: bool, native_qsv: bool) -> u32 {
+    let requested = u32::try_from(peer).ok().filter(|&v| v > 0).unwrap_or(host);
+    if usb {
+        return requested.clamp(4_000, MAX_USB_DESKTOP_BITRATE_KBPS);
+    }
+    let previous_cap = if native_nvenc { 80_000 } else { 60_000 };
+    // A higher host value explicitly opts in. A headset request alone cannot
+    // raise the old ceiling for existing configs or exceed the host's opt-in value.
+    if host > previous_cap {
+        return host.min(MAX_DESKTOP_BITRATE_KBPS);
+    }
+    let target = if native_nvenc || native_qsv { requested.max(host) } else { requested };
+    target.clamp(4_000, previous_cap)
+}
 
 /// Compute ET-AADT + Fixed-AADT encoded dimension for modern 20.6.7+ headsets.
 pub(crate) fn calc_et_aadt_dim(render_dim: u32, large_size: bool) -> u32 {
@@ -7495,6 +7507,33 @@ fn desktop_rate_follows_output_with_optional_cap() {
 #[cfg(test)]
 mod refresh_cap_tests {
     use super::*;
+    #[test]
+    fn desktop_tcp_can_reach_one_gigabit_but_usb_stays_capped() {
+        assert_eq!(desktop_target_kbps(1_000_000, 0, false, false, false), 1_000_000);
+        assert_eq!(desktop_target_kbps(1_000_000, 30_000, false, true, false), 1_000_000);
+        assert_eq!(desktop_target_kbps(1_000_000, 30_000, false, false, false), 1_000_000);
+        assert_eq!(desktop_target_kbps(912_345, i32::MAX, false, false, true), 912_345);
+        assert_eq!(desktop_target_kbps(u32::MAX, 0, false, false, false), 1_000_000);
+        assert_eq!(desktop_target_kbps(30_000, i32::MAX, false, true, false), 80_000);
+        assert_eq!(desktop_target_kbps(30_000, i32::MAX, false, false, false), 60_000);
+        assert_eq!(desktop_target_kbps(1_000_000, 1_000_000, true, false, false), 20_000);
+    }
+
+    #[test]
+    fn wifi_initial_is_bounded_by_the_selected_stereo_limit() {
+        let mut cfg = ServerConfig {
+            vr_bitrate_kbps: 970_000,
+            p4u_tcp_max_bitrate_kbps: 1_100_000,
+            ..Default::default()
+        };
+        assert_eq!(cfg.wireless_vr_initial_max_kbps(), 970_000);
+        assert_eq!(cfg.wireless_vr_initial_kbps(), 970_000);
+        cfg.p4u_tcp_max_bitrate_kbps = 912_345;
+        assert_eq!(cfg.wireless_vr_initial_kbps(), 912_345);
+        assert_eq!(cfg.vr_eye_rates(true, false), (456_172, 485_000));
+        assert_eq!(cfg.vr_eye_rates(true, true), (485_000, 485_000));
+    }
+
     #[test]
     fn vr_bitrate_startup_cap_is_specific_to_fixed_aadt_tcp() {
         let mut cfg = ServerConfig::default();

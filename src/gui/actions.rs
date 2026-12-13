@@ -285,8 +285,11 @@ impl Gui {
 
     pub fn clamp_bitrate(&mut self) {
         let max = self.cfg.max_vr_bitrate_kbps();
-        if self.cfg.vr_bitrate_kbps > max {
-            self.cfg.vr_bitrate_kbps = max;
+        self.cfg.vr_bitrate_kbps = self.cfg.vr_bitrate_kbps.clamp(20_000, max);
+        let wifi = self.cfg.wireless_vr_initial_kbps();
+        if self.cfg.p4u_tcp_max_bitrate_kbps != wifi {
+            self.cfg.p4u_tcp_max_bitrate_kbps = wifi;
+            self.wifi_vr_bitrate_field.set_value(Some(wifi as f64 / 1000.0));
         }
     }
 
