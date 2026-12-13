@@ -1345,13 +1345,16 @@ mod tests {
         assert!(rt.find("qsv-matrix").is_none());
 
         // Switching to Nearest GPU reveals QSV options even when global is Nvenc, and marks pending restart.
+        // (The scene sets app_version_name after the base capture, so Protocol stays pending as well.)
         rt.click("encoder-routing/segment1");
         settle(&mut rt);
         assert_eq!(rt.state.cfg.encoder_routing, EncoderRouting::Nearest);
         assert!(rt.find("qsv-matrix").is_some());
-        assert_eq!(rt.state.pending_groups(), ["Encoding & packets"]);
+        assert_eq!(rt.state.pending_groups(), ["Protocol", "Encoding & packets"]);
 
-        // Select an independent VR GPU override.
+        // Select an independent VR GPU override (reveal the row; it sits below the fold).
+        rt.update(|_, tx| tx.scroll_center("vr-encoder-trigger"));
+        settle(&mut rt);
         rt.click("vr-encoder-trigger");
         settle(&mut rt);
         rt.click("vr-encoder-option-nvenc:0000:01:00.0");
@@ -1361,8 +1364,21 @@ mod tests {
             Some((EncoderBackend::Nvenc, Some("0000:01:00.0")))
         );
 
-        // Select a per-display override for a physical display present in `scene("p4u")` / displays_edit.
+        // Select a per-display override for a physical display; populate the editable list
+        // (the stream-qsv scene does not do it itself).
+        use pico_connect_linux::proto::ps_rpc::pico_connect::DisplayType;
+        let mut d = rt.state.st.displays.clone();
+        for display in &mut d {
+            if display.display_name.starts_with("DP-2") {
+                display.display_type = DisplayType::KDisplayTypePhysical as i32;
+            }
+        }
+        let r = rt.state.st.displays_revision;
+        rt.state.set_displays(d, r);
+        settle(&mut rt);
         assert!(rt.find("display-encoder-DP-2-trigger").is_some());
+        rt.update(|_, tx| tx.scroll_center("display-encoder-DP-2-trigger"));
+        settle(&mut rt);
         rt.click("display-encoder-DP-2-trigger");
         settle(&mut rt);
         rt.click("display-encoder-DP-2-option-qsv:0000:00:02.0");
