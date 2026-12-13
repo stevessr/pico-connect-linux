@@ -242,7 +242,13 @@ async fn restore_default(kind: DefaultKind, node: &str, saved: Option<&str>) -> 
     };
     // Query after enumeration so an intervening user choice wins.
     match get_default_entry(kind.key()).await {
-        Ok(Some(current)) if current == node => set_configured_default(kind, target).await,
+        Ok(Some(current)) if current == node => {
+            // pw-metadata may exit successfully even when the server rejected
+            // the write. Do not forget the original device or allow uninstall
+            // until the key actually moved off PICO (including a user edit).
+            set_configured_default(kind, target).await
+                && matches!(get_default_entry(kind.key()).await, Ok(value) if value.as_deref() != Some(node))
+        }
         Ok(_) => true, // User selected another device or returned to automatic selection.
         Err(_) => false, // Keep recovery state if metadata is temporarily unavailable.
     }

@@ -375,6 +375,7 @@ if [ "$#" = 4 ]; then
     printf "key:'%s' value:'%s' type:JSON\n" "$4" "$value"
 else
     if [ -f "$HOME/fail" ]; then exit 1; fi
+    if [ -f "$HOME/noop" ]; then exit 0; fi
     printf '%s\n' "$5" > "$HOME/default"
 fi
 "#,
@@ -508,6 +509,19 @@ fi
             assert!(ensure_device(DefaultKind::Source, true).await.is_err());
             fs::remove_file(&fifo).unwrap();
             fs::rename(saved, fifo).unwrap();
+            // Successful command with no server-side mutation: the sink is
+            // still PICO, so retain the journal and refuse removal.
+            acquire_default(sink, HEADSET_SPEAKER_NODE).await;
+            fs::write(dir.join("noop"), "").unwrap();
+            release_default(sink, HEADSET_SPEAKER_NODE).await;
+            assert!(manage_devices(Uninstall).await.is_err());
+            assert_eq!(load_routing_state()["sink"], "original");
+            assert!(manage_devices(Inspect).await.unwrap().speaker);
+            fs::remove_file(dir.join("noop")).unwrap();
+            recover_audio_routing().await;
+            assert_eq!(get_default_entry(sink.key()).await.unwrap().as_deref(), Some("original"));
+            assert!(load_routing_state().is_empty());
+
             // No metadata server, a failed command and an explicitly unset
             // configured key must not all be interpreted as "Auto".
             acquire_default(sink, HEADSET_SPEAKER_NODE).await;
