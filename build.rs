@@ -6,6 +6,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rustc-check-cfg=cfg(native_qsv)");
     build_encoder_probe()?;
     build_native_desktop()?;
+    if std::env::var_os("CARGO_FEATURE_VULKAN_VIDEO").is_some() {
+        build_vulkan_video()?;
+    }
     let proto_root = PathBuf::from("proto");
     let protos = [
         "proto/service_detector/broadcast_message.proto",
@@ -212,5 +215,38 @@ fn build_qsv(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error::
         if let Some(lib) = flag.strip_prefix("-l") { println!("cargo:rustc-link-lib={lib}"); }
     }
     println!("cargo:rustc-cfg=native_qsv");
+    Ok(())
+}
+
+fn build_vulkan_video() -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-changed=src/desktop/vulkan_video");
+    let flags = Command::new("pkg-config")
+        .args(["--cflags", "--libs-only-L", "vulkan >= 1.3.275"]).output()?;
+    if !flags.status.success() {
+        return Err("vulkan-video needs the Vulkan SDK >= 1.3.275 (final H.264 encode API)".into());
+    }
+    let mut cpp = Command::new(std::env::var("CXX").unwrap_or_else(|_| "c++".into()));
+    for flag in String::from_utf8(flags.stdout)?.split_whitespace() {
+        if let Some(path) = flag.strip_prefix("-L") {
+            println!("cargo:rustc-link-search=native={path}");
+        } else {
+            cpp.arg(flag);
+        }
+    }
+    let obj = out.join("vk_video.o");
+    if !cpp.args(["-std=c++17", "-O2", "-fPIC", "-c", "src/desktop/vulkan_video/h264.cpp", "-o"])
+        .arg(&obj).status()?.success() {
+        return Err("Vulkan Video H.264 build failed".into());
+    }
+    if !Command::new(std::env::var("AR").unwrap_or_else(|_| "ar".into()))
+        .arg("crs").arg(out.join("libpico_vk_video.a")).arg(obj).status()?.success() {
+        return Err("Vulkan Video archive failed".into());
+    }
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=pico_vk_video");
+    println!("cargo:rustc-link-lib=stdc++");
+    println!("cargo:rustc-link-lib=vulkan");
     Ok(())
 }

@@ -897,8 +897,16 @@ unsafe fn get_dev_proc(
     Ok(p)
 }
 
-/// Shared Vulkan compute device for converting Wayland DMA-BUF/SHM frames into NV12 in VRAM.
+#[cfg(feature = "vulkan-video")]
+unsafe extern "C" {
+    fn pico_vk_video_device(phys: VkPhysicalDevice, create: *const VkDeviceCreateInfo,
+        device: *mut VkDevice, family: *mut u32) -> i32;
+}
+
+/// Vulkan compute device for converting Wayland DMA-BUF/SHM frames into NV12 in VRAM.
 pub struct VulkanNv12Context {
+    #[cfg(feature = "vulkan-video")]
+    video: Option<(VkPhysicalDevice, u32)>,
     fns: VkFns,
     instance: VkInstance,
     device: VkDevice,
@@ -935,6 +943,17 @@ impl VulkanNv12Context {
     }
 
     fn new_nvidia() -> Result<Self> {
+        Self::create_nvidia(None)
+    }
+
+    // Never borrow the shared NVENC device: video needs separate enabled
+    // extensions and single-worker ownership of its compute and encode queues.
+    #[cfg(feature = "vulkan-video")]
+    pub(super) fn exclusive_video(uuid: [u8; 16]) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self::create_nvidia(Some(uuid))?))
+    }
+
+    fn create_nvidia(target: Option<[u8; 16]>) -> Result<Self> {
         unsafe {
             let lib = [c"libvulkan.so.1", c"libvulkan.so"]
                 .into_iter()
@@ -1039,6 +1058,19 @@ impl VulkanNv12Context {
                 let mut props = VkPhysicalDeviceProperties::default();
                 get_physical_device_properties(pd, &mut props);
                 if props.vendor_id() == 0x10de {
+                    if let Some(target) = target {
+                        let mut id = VkPhysicalDeviceIDProperties {
+                            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
+                            ..Default::default()
+                        };
+                        let mut out = VkPhysicalDeviceProperties2 {
+                            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                            p_next: (&raw mut id).cast(),
+                            ..Default::default()
+                        };
+                        get_physical_device_properties2(pd, &mut out);
+                        if id.device_uuid != target { continue; }
+                    }
                     chosen = Some((pd, props.device_name()));
                     break;
                 }
@@ -1139,7 +1171,16 @@ impl VulkanNv12Context {
                 ..Default::default()
             };
             let mut device: VkDevice = std::ptr::null_mut();
-            let rc = create_device(phys, &dci, std::ptr::null(), &mut device);
+            #[cfg(feature = "vulkan-video")]
+            let mut family = 0;
+            let rc = if target.is_some() {
+                #[cfg(feature = "vulkan-video")]
+                { pico_vk_video_device(phys, &dci, &mut device, &mut family) }
+                #[cfg(not(feature = "vulkan-video"))]
+                { unreachable!() }
+            } else {
+                create_device(phys, &dci, std::ptr::null(), &mut device)
+            };
             if rc != VK_SUCCESS || device.is_null() {
                 destroy_instance(instance, std::ptr::null());
                 bail!("{}", crate::tr_fmt!("vkCreateDevice({dev_name}) failed: {rc}", "vkCreateDevice({dev_name}) 调用失败：{rc}"));
@@ -1349,6 +1390,8 @@ impl VulkanNv12Context {
                 next_queue: AtomicUsize::new(0),
                 queue_family,
                 mem_props,
+                #[cfg(feature = "vulkan-video")]
+                video: target.map(|_| (phys, family)),
                 device_uuid: id_props.device_uuid,
                 color_shader: optimized_shader && cfg!(desktop_color_shader),
                 bgra_modifiers,
@@ -1360,6 +1403,13 @@ impl VulkanNv12Context {
                 pipeline,
             })
         }
+    }
+
+    fn local_video(&self) -> bool {
+        #[cfg(feature = "vulkan-video")]
+        { self.video.is_some() }
+        #[cfg(not(feature = "vulkan-video"))]
+        { false }
     }
 
     pub fn dma_modifiers(&self) -> (&[u64], &[u64]) {
@@ -1459,7 +1509,8 @@ impl VulkanNv12Stream {
                 s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                 p_next: (&ext_buf_ci as *const VkExternalMemoryBufferCreateInfo).cast(),
                 size: buf_size,
-                usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                    if ctx.local_video() { VK_BUFFER_USAGE_TRANSFER_SRC_BIT } else { 0 },
                 sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
                 ..Default::default()
             };
@@ -1616,6 +1667,16 @@ impl VulkanNv12Stream {
                 },
                 opaque_fd,
             ))
+        }
+    }
+
+    #[cfg(feature = "vulkan-video")]
+    pub(super) fn video_handles(&self) -> super::vulkan_video::Handles {
+        let (phys, encode_family) = self.ctx.video.expect("private video context");
+        super::vulkan_video::Handles {
+            instance: self.ctx.instance, phys, device: self.ctx.device,
+            compute_family: self.ctx.queue_family, encode_family,
+            buffer: self.dst_buffer, pitch: self.y_stride,
         }
     }
 
@@ -2265,15 +2326,20 @@ impl VulkanNv12Stream {
                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, std::ptr::null(),
                     0, std::ptr::null(), 1, &release);
             }
+            // Private Vulkan Video devices copy this storage buffer into a
+            // multi-planar encode image on the same compute queue. No external
+            // ownership transfer or CUDA registration on that route.
+            let local = self.ctx.local_video();
             let release = VkBufferMemoryBarrier {
                 s_type: 44, src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
-                src_queue_family_index: self.ctx.queue_family,
-                dst_queue_family_index: VK_QUEUE_FAMILY_EXTERNAL,
+                dst_access_mask: if local { 0x800 /* TRANSFER_READ */ } else { 0 },
+                src_queue_family_index: if local { VK_QUEUE_FAMILY_IGNORED } else { self.ctx.queue_family },
+                dst_queue_family_index: if local { VK_QUEUE_FAMILY_IGNORED } else { VK_QUEUE_FAMILY_EXTERNAL },
                 buffer: self.dst_buffer, size: VK_WHOLE_SIZE, ..Default::default()
             };
             (self.ctx.fns.cmd_pipeline_barrier)(self.cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, std::ptr::null(),
-                1, (&release as *const VkBufferMemoryBarrier).cast(), 0, std::ptr::null());
+                if local { VK_PIPELINE_STAGE_TRANSFER_BIT } else { VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT },
+                0, 0, std::ptr::null(), 1, (&release as *const VkBufferMemoryBarrier).cast(), 0, std::ptr::null());
 
             let rc = (self.ctx.fns.end_command_buffer)(self.cmd_buf);
             if rc != VK_SUCCESS {
@@ -2299,7 +2365,7 @@ impl VulkanNv12Stream {
                 bail!("{}", crate::tr_fmt!("vkWaitForFences failed: {rc}", "vkWaitForFences 调用失败：{rc}"));
             }
             self.submitted.set(false);
-            self.output_external.set(true);
+            self.output_external.set(!local);
             Ok(())
         }
     }

@@ -633,6 +633,28 @@ pub fn spawn_desktop_video_streamer(
     tokio::spawn(async move {
         let measuring = sender.benchmark_origin.is_some();
         let managed_target = vdisp_mgr.screencopy_target(&display_id);
+        // Explicit experimental desktop mode is strict: even an unsupported
+        // build/device must not turn a Vulkan Video trial into an NVENC run.
+        if !measuring && let Some(uuid) = std::env::var_os("PICO_VULKAN_VIDEO") {
+            #[cfg(feature = "vulkan-video")]
+            {
+                let result = tokio::task::spawn_blocking(move || super::vulkan_video::run(
+                    uuid, managed_target.or(physical_output), cfg, capture_source, pad_right,
+                    sender, video_channel, package_type, stop_rx, keyframe_rx,
+                )).await;
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => warn!(%display_id, error = %e, "strict Vulkan Video stopped"),
+                    Err(e) => warn!(%display_id, error = %e, "Vulkan Video worker failed"),
+                }
+            }
+            #[cfg(not(feature = "vulkan-video"))]
+            {
+                let _ = uuid;
+                warn!(%display_id, "PICO_VULKAN_VIDEO requires --features vulkan-video");
+            }
+            return;
+        }
         let niri_gpu = capture_source == CaptureSource::Auto
             && prefer_niri_pipewire(cfg.backend)
             && niri_gpu_candidate(
