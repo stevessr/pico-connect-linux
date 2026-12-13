@@ -125,7 +125,7 @@ impl Encoder {
                 rotation,
                 i32::from(cfg.codec == VideoCodecType::KH265),
                 cfg.fps as i32,
-                cfg.bitrate_kbps.clamp(500, 100_000) as i32,
+                cfg.bitrate_kbps.clamp(500, crate::session::MAX_DESKTOP_BITRATE_KBPS) as i32,
                 i32::from(cfg.qsv_color.bt601),
                 i32::from(cfg.qsv_color.full_range),
                 i32::from(cfg.bit_depth_10),

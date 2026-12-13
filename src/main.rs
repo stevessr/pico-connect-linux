@@ -824,7 +824,7 @@ async fn main() -> anyhow::Result<()> {
             full_range: args.qsv_full_range,
             p010: args.qsv_p010,
         },
-        desktop_bitrate_kbps: args.desktop_bitrate,
+        desktop_bitrate_kbps: args.desktop_bitrate.clamp(5_000, pico_connect_linux::session::MAX_DESKTOP_BITRATE_KBPS),
         vr_width: args.vr_width,
         vr_height: args.vr_height,
         vr_fps: args.vr_fps,
