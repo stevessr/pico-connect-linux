@@ -813,13 +813,18 @@ impl Worker {
                 if f.needs_idr || f.dropped > last_channel_feedback { need_idr = true; }
                 last_channel_feedback = f.dropped;
             }
-            if abr_enabled && channel != 0 && last_abr.elapsed() >= Duration::from_millis(250) {
+            if channel != 0 && last_abr.elapsed() >= Duration::from_millis(250) {
                 last_abr = Instant::now();
                 if let Some(feedback) = feedback {
                     let previous = abr.current;
-                    if let Some(next) = abr.update(feedback, queue_skips, last_abr) {
+                    let next = if abr_enabled {
+                        abr.update(feedback, queue_skips, last_abr)
+                    } else {
+                        abr.update_fixed(self.cfg.bitrate_kbps, feedback)
+                    };
+                    if let Some(next) = next {
                         if unsafe { pico_nvenc_bitrate(enc.0, next) } != 0 {
-                            debug!(%output, channel, kbps = next, rtt_us = feedback.link.rtt_us, queue_us = feedback.queue_age_us, unsent_bytes = feedback.link.unsent_bytes, "{}", crate::i18n::tr("native desktop Wi-Fi ABR", "原生桌面 Wi-Fi 动态码率调整"));
+                            debug!(%output, channel, kbps = next, audio_reserve_kbps = feedback.audio_reserve_kbps, rtt_us = feedback.link.rtt_us, queue_us = feedback.queue_age_us, unsent_bytes = feedback.link.unsent_bytes, "{}", crate::i18n::tr("native desktop Wi-Fi ABR", "原生桌面 Wi-Fi 动态码率调整"));
                         } else { abr.current = previous; }
                     }
                 }
