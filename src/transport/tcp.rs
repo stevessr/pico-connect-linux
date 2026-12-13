@@ -649,8 +649,26 @@ impl Default for QueuedVideoQueue {
 
 #[derive(Clone)]
 enum VideoTx {
+    Usb(mpsc::Sender<UsbVideo>),
     Mpsc(mpsc::Sender<TransportPacket>),
     Managed(Arc<QueuedVideoQueue>),
+}
+
+/// Bulk OUT may be occupied with an earlier frame during a desktop
+/// handover. Discard queued packets at dequeue, never mid-USB-frame.
+pub(super) struct UsbVideo {
+    packet: TransportPacket,
+    desktop: Option<(DesktopEncoderObservation, u64)>,
+}
+
+impl UsbVideo {
+    pub(super) fn into_current(self) -> Option<TransportPacket> {
+        if let Some((observation, epoch)) = self.desktop {
+            let state = observation.0.lock().unwrap();
+            if state.retired || state.attempt != epoch { return None; }
+        }
+        Some(self.packet)
+    }
 }
 
 /// One admission gate per output and capture generation. Retiring the gate
@@ -758,6 +776,15 @@ impl PeerSender {
         }
     }
 
+    pub(super) fn usb(
+        ctrl_tx: mpsc::Sender<TransportPacket>, peer_addr: String,
+    ) -> (Self, mpsc::Receiver<UsbVideo>) {
+        let (tx, rx) = mpsc::channel(2);
+        let mut peer = Self::new(ctrl_tx, mpsc::channel(1).0, peer_addr, true);
+        peer.video_tx = VideoTx::Usb(tx);
+        (peer, rx)
+    }
+
     fn new_managed(
         ctrl_tx: mpsc::Sender<TransportPacket>,
         video_queue: Arc<QueuedVideoQueue>,
@@ -804,7 +831,7 @@ impl PeerSender {
 
     // Caller holds the generation lock: a retiring worker must never
     // purge a replacement stream that has already acquired the channel.
-    fn clear_desktop_channel(&self, channel: u8) {
+    pub(crate) fn clear_desktop_channel(&self, channel: u8) {
         if channel != 0 && let VideoTx::Managed(queue) = &self.video_tx {
             let mut q = queue.inner.lock().unwrap();
             if !q.stereo_channels.is_some_and(|pair| pair.contains(&channel)) {
@@ -845,7 +872,7 @@ impl PeerSender {
     pub(crate) fn video_network_feedback(&self, channels: &[u8]) -> Option<VideoNetworkFeedback> {
         match &self.video_tx {
             VideoTx::Managed(q) => Some(q.feedback(channels)),
-            VideoTx::Mpsc(_) => None,
+            VideoTx::Mpsc(_) | VideoTx::Usb(_) => None,
         }
     }
 
@@ -872,7 +899,7 @@ impl PeerSender {
     pub fn drop_queued_media(&self) -> (usize, usize, u64) {
         match &self.video_tx {
             VideoTx::Managed(q) => q.purge_all(),
-            VideoTx::Mpsc(_) => (0, 0, 0),
+            VideoTx::Mpsc(_) | VideoTx::Usb(_) => (0, 0, 0),
         }
     }
 
@@ -993,6 +1020,9 @@ impl PeerSender {
         Self::dump_video_packet(channel, &payload);
         let len = payload.len();
         let accepted = match &self.video_tx {
+            VideoTx::Usb(tx) => tx.try_send(UsbVideo {
+                packet: TransportPacket { channel, payload }, desktop: None,
+            }).is_ok(),
             VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
             VideoTx::Managed(q) => q.push(TransportPacket { channel, payload }),
         };
@@ -1034,6 +1064,10 @@ impl PeerSender {
         }
         let len = payload.len();
         let accepted = match &self.video_tx {
+            VideoTx::Usb(tx) => tx.try_send(UsbVideo {
+                packet: TransportPacket { channel, payload },
+                desktop: self.desktop_observation.clone().zip(gate.as_ref().map(|state| state.attempt)),
+            }).is_ok(),
             VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
             VideoTx::Managed(q) => q.push_desktop_frame(
                 TransportPacket { channel, payload }, is_keyframe, desktop_low_buffer().then_some(fps), native,
@@ -1072,6 +1106,15 @@ impl PeerSender {
         let sizes = [(pair[0].channel, pair[0].payload.len()), (pair[1].channel, pair[1].payload.len())];
         let accepted = match &self.video_tx {
             VideoTx::Managed(q) => q.push_stereo_pair(pair, keyframe, fps),
+            VideoTx::Usb(tx) => match tx.try_reserve_many(2) {
+                Ok(permits) => {
+                    for (permit, packet) in permits.zip(pair) {
+                        permit.send(UsbVideo { packet, desktop: None });
+                    }
+                    true
+                }
+                Err(_) => false,
+            },
             VideoTx::Mpsc(tx) => match tx.try_reserve_many(2) {
                 Ok(permits) => {
                     for (permit, pkt) in permits.zip(pair) { permit.send(pkt); }
@@ -1092,6 +1135,9 @@ impl PeerSender {
         Self::dump_video_packet(channel, &payload);
         let len = payload.len();
         let accepted = match &self.video_tx {
+            VideoTx::Usb(tx) => tx.try_send(UsbVideo {
+                packet: TransportPacket { channel, payload }, desktop: None,
+            }).is_ok(),
             VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
             VideoTx::Managed(q) => q.push_frame(TransportPacket { channel, payload }, is_keyframe),
         };
@@ -2137,6 +2183,21 @@ mod tests {
         assert_eq!(q.try_pop().unwrap().pkt.payload, packet(43));
     }
 
+
+    #[test]
+    fn desktop_restart_usb_drops_retired_packets_before_bulk_out() {
+        let (peer, mut rx) = PeerSender::usb(mpsc::channel(1).0, "usb".into());
+        let old = DesktopEncoderObservation::default();
+        let sender = peer.observing_desktop_encoder(old.clone());
+        assert!(sender.try_send_desktop_frame(5, Bytes::from_static(b"old"), true, 60));
+        let next = peer.restart_desktop_encoder(&old, 5);
+        assert!(rx.try_recv().unwrap().into_current().is_none());
+        assert!(!sender.try_send_desktop_frame(5, Bytes::from_static(b"late"), true, 60));
+        let sender = peer.observing_desktop_encoder(next);
+        assert!(!sender.try_send_desktop_frame(5, Bytes::from_static(b"P"), false, 60));
+        assert!(sender.try_send_desktop_frame(5, Bytes::from_static(b"IDR"), true, 60));
+        assert_eq!(rx.try_recv().unwrap().into_current().unwrap().payload.as_ref(), b"IDR");
+    }
 
     #[test]
     fn desktop_restart_fences_late_encoders_and_keeps_each_stream_sequence() {

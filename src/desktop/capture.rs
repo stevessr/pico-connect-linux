@@ -1088,13 +1088,8 @@ pub fn spawn_desktop_video_streamer(
                         display = %display_id,
                         err = %e,
                         "{}",
-                        crate::i18n::tr("ffmpeg failed to spawn; waiting for stream stop", "ffmpeg 启动失败；等待流停止")
+                        crate::i18n::tr("ffmpeg failed to spawn", "ffmpeg 启动失败")
                     );
-                    while !*stop_rx.borrow() {
-                        if stop_rx.changed().await.is_err() {
-                            break;
-                        }
-                    }
                     return;
                 }
             };
@@ -1170,6 +1165,9 @@ pub fn spawn_desktop_video_streamer(
                                 crate::i18n::tr("stopping desktop video stream", "正在停止桌面视频流")
                             );
                             let _ = child.kill().await;
+                            if let Some(mut producer) = producer.take() {
+                                let _ = producer.kill().await;
+                            }
                             break 'encoder_loop;
                         }
                     }
@@ -2366,11 +2364,6 @@ async fn run_gstreamer_pipewire_capture(
             Ok(c) => c,
             Err(e) => {
                 warn!(display = %display_id, err = %e, "{}", crate::i18n::tr("gst-launch-1.0 unavailable", "gst-launch-1.0 不可用"));
-                while !*stop_rx.borrow() {
-                    if stop_rx.changed().await.is_err() {
-                        break;
-                    }
-                }
                 return false;
             }
         };

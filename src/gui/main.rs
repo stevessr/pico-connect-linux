@@ -873,6 +873,39 @@ mod tests {
     }
 
     #[test]
+    fn desktop_budget_display_override_follows_connector_and_round_trips() {
+        let mut rt = scene("stream");
+        settle(&mut rt);
+        rt.click("nav-Stream-Desktop");
+        settle(&mut rt);
+        rt.click("jump-stream-desktop-budget");
+        settle(&mut rt);
+        rt.click("desktop-budget-follow");
+        settle(&mut rt);
+        assert!(rt.state.cfg.desktop_budget.follow_vr);
+        assert!(rt.find("desktop-budget-cap").is_none());
+        rt.click("override-output:DP-2");
+        settle(&mut rt);
+        let [x, y, w, h] = rt.presented("target-output:DP-2").unwrap().0;
+        rt.pointer_down(x + w * 0.3, y + h / 2.);
+        rt.pointer_move(x + w * 0.5, y + h / 2.);
+        rt.pointer_up(x + w * 0.5, y + h / 2.);
+        settle(&mut rt);
+        let selected = rt.state.cfg.desktop_budget.clone();
+        assert_ne!(selected.targets["output:DP-2"], rt.state.cfg.desktop_bitrate_kbps);
+        assert_eq!(selected.targets.len(), 1);
+        let saved = serde_json::to_vec(&settings::Settings::capture(&rt.state)).unwrap();
+        rt.state.displays_edit.reverse();
+        settle(&mut rt);
+        rt.click("override-output:DP-2");
+        settle(&mut rt);
+        assert!(rt.state.cfg.desktop_budget.targets.is_empty());
+        serde_json::from_slice::<settings::Settings>(&saved).unwrap().apply(&mut rt.state);
+        assert_eq!(rt.state.cfg.desktop_budget, selected);
+        assert!(rt.state.pending_groups().contains(&"Desktop streaming"));
+    }
+
+    #[test]
     fn streaming_sidebar_expands_and_finder_switches_tabs() {
         use rune::Key;
         let mut rt = scene("stream");
