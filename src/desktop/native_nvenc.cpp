@@ -413,6 +413,26 @@ struct DesktopEncoder {
     }
 };
 extern "C" {
+void* pico_nvenc_open_rgb(const uint8_t* uuid, uint32_t w, uint32_t h, uint32_t stride,
+                          uint32_t fps, uint32_t codec, uint32_t kbps, uint32_t abgr) noexcept {
+    DesktopEncoder* d = nullptr;
+    try {
+        if (!uuid || abgr > 1) return nullptr;
+        d = new DesktopEncoder;
+        int fd = -1;
+        const auto format = abgr ? NV_ENC_BUFFER_FORMAT_ABGR : NV_ENC_BUFFER_FORMAT_ARGB;
+        if (d->encoder.Init(uuid, true, fd, 0, 0, w, h, fps, codec, kbps, nullptr,
+                            stride, true, 0, format)) return d;
+    } catch (...) {}
+    delete d;
+    return nullptr;
+}
+
+int pico_nvenc_upload_rgb(void* ptr, const uint8_t* pixels, size_t len) noexcept {
+    try { return ptr && static_cast<DesktopEncoder*>(ptr)->encoder.UploadDesktopRgb(pixels, len); }
+    catch (...) { return 0; }
+}
+
 void* pico_nvenc_open(const uint8_t* uuid, int fd, uint64_t allocation, uint64_t size,
                       uint32_t width, uint32_t height, uint32_t pitch, uint32_t fps,
                       uint32_t codec, uint32_t kbps, uint32_t limited, char* error_out, size_t error_len) noexcept {

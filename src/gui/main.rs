@@ -938,6 +938,23 @@ mod tests {
     }
 
     #[test]
+    fn nvenc_vulkan_fallback_is_persisted_and_requests_restart() {
+        let mut rt = scene("stream");
+        settle(&mut rt);
+        rt.click("nav-Stream-Shared");
+        settle(&mut rt);
+        assert!(rt.state.cfg.nvenc_vulkan_fallback);
+        rt.click("nvenc-vulkan-fallback");
+        settle(&mut rt);
+        assert!(!rt.state.cfg.nvenc_vulkan_fallback);
+        assert_eq!(rt.state.pending_groups(), ["Encoding & packets"]);
+        let saved = settings::Settings::capture(&rt.state);
+        rt.state.cfg.nvenc_vulkan_fallback = true;
+        saved.apply(&mut rt.state);
+        assert!(!rt.state.cfg.nvenc_vulkan_fallback);
+    }
+
+    #[test]
     fn encoder_picker_only_offers_tested_formats_and_preserves_auto() {
         use pico_connect_linux::media::encoder::EncoderBackend;
         use pico_connect_linux::media::encoder_probe::{DeviceChoices, EncoderChoice, Format};
