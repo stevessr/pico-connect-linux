@@ -381,7 +381,8 @@ fn poll(s: &mut Gui, t: f64, tx: &mut Tx) -> bool {
     s.tick(t);
     let live_preview = s.page == Page::Overview
         && s.st.connected_peer.is_some()
-        && (s.vr.left_controller_pose.active || s.vr.right_controller_pose.active);
+        && (s.vr.left_controller_pose.active || s.vr.right_controller_pose.active
+            || s.vr.left_controller.active || s.vr.right_controller.active);
     tx.wake_after(Duration::from_millis(if live_preview { 33 } else { 100 }));
     true
 }
@@ -649,7 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn overview_tracks_each_hand_independently_and_drops_stale_models() {
+    fn overview_tracks_each_hand_independently_and_reverts_to_fixed_view() {
         let mut rt = scene("overview");
         settle(&mut rt);
         rt.click("jump-overview-tracking");
@@ -663,16 +664,19 @@ mod tests {
         rt.state.vr.left_controller_pose.active = false;
         settle(&mut rt);
         assert!(rt.find("live-model-left").is_none());
+        assert!(rt.find("fixed-model-left").is_some());
         assert!(rt.find("live-model-right").is_some());
         rt.state.vr.right_controller_pose.orientation = [f32::NAN; 4];
         settle(&mut rt);
         assert!(rt.find("live-model-right").is_none());
+        assert!(rt.find("fixed-model-right").is_some());
         rt.state.vr.right_controller_pose.orientation = [0., 0., 0., 2.];
         settle(&mut rt);
         assert!(rt.find("live-model-right").is_some());
         rt.state.st.connected_peer = None;
         settle(&mut rt);
         assert!(rt.find("live-model-right").is_none());
+        assert!(rt.find("fixed-model-right").is_some());
     }
 
     #[test]

@@ -1649,6 +1649,9 @@ impl VrTrackingHub {
                 _ => return,
             };
             if ev.active {
+                // After VR -> desktop, a stale pose in the backing state would
+                // otherwise clear every newer button sample in snapshot().
+                pose.expire_if_stale(Instant::now());
                 target.active = true;
                 target.state_bitmask = ev.state;
                 target.joystick_x = ev.joystick_x;
@@ -3106,6 +3109,26 @@ mod tests {
         assert!((eye_pair_ipd(l,r).unwrap()-0.070).abs()<1e-6);
         assert!(((l[0]+r[0])*0.5-0.002).abs()<1e-6);
         assert_eq!(l[1],0.01);
+    }
+
+    #[test]
+    fn desktop_input_survives_a_stale_vr_pose_without_reviving_tracking() {
+        let hub = VrTrackingHub::new();
+        {
+            let mut state = hub.state.write().unwrap();
+            state.left_controller_pose.active = true;
+            state.left_controller_pose.last_updated = Some(Instant::now() - Duration::from_secs(1));
+        }
+        hub.on_controller_button(&ControllerButtonEvent {
+            hand_side: SideType::KSideLeft as i32,
+            active: true,
+            trigger_value: 0.8,
+            ..Default::default()
+        });
+        let snap = hub.snapshot();
+        assert!(!snap.left_controller_pose.active);
+        assert!(snap.left_controller.active);
+        assert_eq!(snap.left_controller.trigger, 0.8);
     }
 
     #[test]

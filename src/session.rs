@@ -4989,6 +4989,16 @@ impl PeerSession {
                     self.vr_hub.on_battery_volumes(&ev);
                 }
             }
+            // Desktop peers can use the switch channel instead of a VR event stream.
+            // Accept poses only for the focused peer with an active stream.
+            event_types::DEVICE_POSE => {
+                if self.tracking_focus()
+                    && (self.active_vr.is_some() || !self.active_desktop.is_empty())
+                    && let Ok(ev) = DevicePoseEvent::decode(em.contents.as_slice())
+                {
+                    self.vr_hub.on_device_pose(&ev);
+                }
+            }
             event_types::CONTROLLER_STATE => {
                 if let Ok(ev) = ControllerStateEvent::decode(em.contents.as_slice()) {
                     self.vr_hub.on_controller_state(&ev);
@@ -7455,6 +7465,39 @@ mod refresh_cap_tests {
         assert_eq!(st.read().unwrap().vr_slot.available_permits(), 0);
         a.release_vr_control();
         assert_eq!(st.read().unwrap().vr_slot.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn desktop_switch_pose_requires_active_stream_and_tracking_focus() {
+        use crate::proto::ps_rpc::{DevicePose, DeviceType, Quaternion, SideType};
+        let (mut session, _client, _rx) = loopback_stereo().await;
+        session.app_connected = true;
+        let msg = make_event_message("ps_rpc.DevicePoseEvent", &DevicePoseEvent {
+            pose_arr: vec![DevicePose {
+                device_type: DeviceType::KDeviceTypeHandController as i32,
+                hand_side: Some(SideType::KSideRight as i32),
+                active: true,
+                rotation: Some(Quaternion { y: 0.6, w: 0.8, ..Default::default() }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let packet = || msg.encode_to_vec().into();
+        session.handle_switch_channel(1, packet()).await.unwrap();
+        assert!(!session.vr_hub.snapshot().right_controller_pose.active);
+        session.active_desktop.insert("1".into(), ActiveStreamGroup {
+            stop_tx: watch::channel(false).0,
+            channels: vec![],
+        });
+        session.vr_hub.claim(session.session_id + 1);
+        session.handle_switch_channel(1, packet()).await.unwrap();
+        assert!(!session.vr_hub.snapshot().right_controller_pose.active);
+        session.vr_hub.claim(session.session_id);
+        session.handle_switch_channel(1, packet()).await.unwrap();
+        let snap = session.vr_hub.snapshot();
+        assert!(!snap.left_controller_pose.active);
+        assert!(snap.right_controller_pose.active);
+        assert_eq!(snap.right_controller_pose.orientation, [0., 0.6, 0., 0.8]);
     }
 
     #[tokio::test]

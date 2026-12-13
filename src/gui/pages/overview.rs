@@ -131,11 +131,16 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
 
     // Live tracking.
     let [x, y, z] = vr.hmd.position;
+    let position = if st.connected_peer.is_some() && vr.hmd.active {
+        format!("{x:+.2}  {y:+.2}  {z:+.2}")
+    } else {
+        "—".into()
+    };
     let hmd = ui::panel(k).w_full().py(12.).child(
         row().w_full().center_y().gap(12.).flex_wrap()
             .child(text("HMD").font(k.ty.ui_medium).color(k.c.text_strong))
             .child(muted(k, s.t("位置 (m)", "Position (m)")))
-            .child(ui::mono(k, format!("{x:+.2}  {y:+.2}  {z:+.2}")))
+            .child(ui::mono(k, position))
             .child(spacer())
             .child(muted(k, "IPD"))
             .child(ui::mono(k, format!("{:.1} mm", vr.ipd * 1000.))),
@@ -188,12 +193,15 @@ fn controller_card(s: &Gui, k: &Kit, hand: Hand) -> El {
     } else if !connected || c.battery_active == Some(false) {
         (s.t("离线", "Offline"), Tone::Idle)
     } else {
-        (s.t("未追踪", "Not tracked"), Tone::Idle)
+        (s.t("固定视角", "Fixed view"), Tone::Idle)
     };
     let preview = row().w_full().h(164.).center().radius(9.).fill(k.c.layer_02);
-    let preview = match orientation {
-        Some(q) => preview.child(hand.preview(s, q).key(format!("live-model-{id}"))),
-        None => preview.child(muted(k, s.t("暂无姿态数据", "No pose data"))),
+    let preview = if orientation.is_some() {
+        preview.child(hand.preview(s, orientation).key(format!("live-model-{id}")))
+    } else {
+        preview
+            .help(s.t("未收到有效姿态，使用固定视角。", "No valid pose. Showing a fixed view."))
+            .child(hand.preview(s, None).key(format!("fixed-model-{id}")))
     };
     let input = connected && c.active;
     let meter = |label: &str, value: f32| {

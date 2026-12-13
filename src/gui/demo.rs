@@ -24,6 +24,7 @@ fn p4u(s: &mut Gui) {
 pub const SCENES: &[Scene] = &[
     ("overview", |s| {
         s.page = Page::Overview;
+        s.vr.hmd.active = true;
         s.vr.left_controller_pose.active = true;
         s.vr.left_controller_pose.orientation = [-0.08, 0.24, 0.12, 0.96];
         s.vr.right_controller_pose.active = true;
@@ -32,6 +33,14 @@ pub const SCENES: &[Scene] = &[
         s.vr.right_controller.active = true;
         s.vr.left_controller.battery_active = Some(true);
         s.vr.right_controller.battery_active = Some(true);
+    }),
+    ("overview-input", |s| {
+        s.page = Page::Overview;
+        s.vr.left_controller.active = true;
+        s.vr.right_controller.active = true;
+        s.vr.left_controller.battery_active = Some(true);
+        s.vr.right_controller.battery_active = Some(true);
+        s.vr.right_controller.state_bitmask = pico_connect_linux::desktop::input::CONTROLLER_BUTTON_MASKS[0];
     }),
     ("waiting", |s| {
         s.st.connected_peer = None;

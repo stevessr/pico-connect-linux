@@ -209,20 +209,35 @@ pub(super) fn draw(
     diagram
 }
 
-pub(super) fn live(s: &Gui, hand: Hand, orientation: [f32; 4]) -> El {
+pub(super) fn live(s: &Gui, hand: Hand, orientation: Option<[f32; 4]>) -> El {
+    el().size(186., 163.5)
+        .pixels(&live_pixels(s, hand, orientation))
+}
+
+fn live_pixels(s: &Gui, hand: Hand, orientation: Option<[f32; 4]>) -> Pixels {
     // Keep the smaller read-only preview independent of the binding editor's hit map.
     thread_local! {
         static LIVE: RefCell<[Option<Frame>; 2]> = const { RefCell::new([None, None]) };
     }
     let index = hand as usize;
     let c = hand.live(s);
+    let input = s.st.connected_peer.is_some() && c.active;
+    // Desktop sessions may send only buttons. Use a fixed three-quarter view,
+    // never the last tracked pose. Subpixel stick noise need not redraw the mesh.
+    let (dx, dy) = if input { stick_offset(c) } else { (0., 0.) };
     let pose = Pose {
-        orientation,
-        yaw: 0.,
-        stick: stick_offset(c),
+        orientation: orientation.unwrap_or(IDENTITY),
+        yaw: match (orientation, hand) {
+            (Some(_), _) => 0.,
+            (None, Hand::Left) => -0.38,
+            (None, Hand::Right) => 0.38,
+        },
+        stick: (dx.round(), dy.round()),
         pressed: std::array::from_fn(|i| {
-            (hand == Hand::Left || i != 6) && hand.pressed(s, i)
-                || c.active && ((i == 3 && c.trigger > 0.05) || (i == 4 && c.grip > 0.05))
+            input
+                && (((hand == Hand::Left || i != 6) && hand.pressed(s, i))
+                    || (i == 3 && c.trigger > 0.05)
+                    || (i == 4 && c.grip > 0.05))
         }),
     };
     LIVE.with_borrow_mut(|cache| {
@@ -232,14 +247,35 @@ pub(super) fn live(s: &Gui, hand: Hand, orientation: [f32; 4]) -> El {
             let pixels = entry.take().map_or_else(Pixels::new, |frame| frame.pixels);
             *entry = Some(render::<false>(DATA[index], pose, pixels));
         }
-        el().size(186., 163.5)
-            .pixels(&entry.as_ref().unwrap().pixels)
+        entry.as_ref().unwrap().pixels.clone()
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_view_reuses_frames_and_still_accepts_input() {
+        let mut s = Gui::new(true);
+        crate::demo::fill(&mut s);
+        s.vr.left_controller.active = true;
+        s.vr.left_controller.joystick_x = 0.;
+        let frame = |s: &Gui| live_pixels(s, Hand::Left, None).signature();
+        let initial = frame(&s);
+        s.vr.left_controller.joystick_x = 0.002;
+        s.vr.left_controller.battery_percent = 50;
+        assert_eq!(frame(&s), initial);
+        s.vr.left_controller.joystick_x = 0.9;
+        let moved = frame(&s);
+        assert_ne!(moved, initial);
+        s.vr.left_controller.state_bitmask = super::super::CONTROLLER_BUTTON_MASKS[0];
+        let pressed = frame(&s);
+        assert_ne!(pressed, moved);
+        assert_eq!(frame(&s), pressed);
+        s.st.connected_peer = None;
+        assert_ne!(frame(&s), pressed);
+    }
 
     #[test]
     fn live_frames_follow_all_three_axes_and_button_input() {

@@ -60,7 +60,7 @@ impl Hand {
         Some(pose.orientation.map(|v| v / norm))
     }
 
-    pub(super) fn preview(self, s: &Gui, orientation: [f32; 4]) -> El {
+    pub(super) fn preview(self, s: &Gui, orientation: Option<[f32; 4]>) -> El {
         model::live(s, self, orientation)
     }
 
