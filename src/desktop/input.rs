@@ -876,10 +876,14 @@ impl Default for DesktopInputTuning {
     }
 }
 
+fn is_modifier(code: u16) -> bool {
+    matches!(code, 29 | 97 | 42 | 54 | 56 | 100 | 125 | 126)
+}
+
 /// Shortcuts press modifiers first and pointer buttons last, independent of pick order.
 pub fn sort_binding(keys: &mut [u16]) {
     keys.sort_by_key(|code| match *code {
-        29 | 97 | 42 | 54 | 56 | 100 | 125 | 126 => 0,
+        c if is_modifier(c) => 0,
         BTN_LEFT..=BTN_MIDDLE => 2,
         _ => 1,
     });
@@ -1635,12 +1639,9 @@ impl VirtualInputDevice {
             .iter()
             .map(|d| (d.display_id.clone(), d.display_name.clone()))
             .collect();
-        if self.pointer.native()
-            && self
-                .last_aim
-                .as_ref()
-                .is_some_and(|(id, _, _)| self.outputs.get(id).is_none() || previous_outputs.get(id) != self.outputs.get(id))
-        {
+        if self.last_aim.as_ref().is_some_and(|(id, _, _)| {
+            !self.outputs.contains_key(id) || previous_outputs.get(id) != self.outputs.get(id)
+        }) {
             self.last_aim = None;
         }
         self.stream_x_scales
@@ -2032,13 +2033,14 @@ impl VirtualInputDevice {
         }
     }
 
+    fn mapped_aim(&self, id: &str, x: f32, y: f32) -> Option<(u32, u32, u32, u32)> {
+        let output = self.outputs.get(id)?;
+        point_with_bounds(&self.rects, self.bounds, output, x, y)
+    }
+
     fn aim(&mut self, id: &str, x: f32, y: f32) -> bool {
         self.sync_layout();
-        let mapped = self
-            .outputs
-            .get(id)
-            .and_then(|o| point_with_bounds(&self.rects, self.bounds, o, x, y));
-        let Some((px, py, w, h)) = mapped else {
+        let Some((px, py, w, h)) = self.mapped_aim(id, x, y) else {
             // Preserve upstream KDE/X11 direct uinput positioning when display_id is
             // empty or the output rect wasn't mapped (e.g. X11 or early events).
             if !self.pointer.native() && x.is_finite() && y.is_finite() {
@@ -2063,6 +2065,28 @@ impl VirtualInputDevice {
             return false;
         };
         self.aim(&id, x, y)
+    }
+
+    // Keyboard reports carry no coordinates. In OnInput mode commit the latest
+    // ray in a separate pointer frame *before* the actual key down. Never use
+    // the unmapped uinput fallback for an unknown or retired screen.
+    fn reaim_for_key(&mut self, code: u16) -> bool {
+        if is_modifier(code) || self.cursor_policy() != CursorPolicy::OnInput
+            || self.press.is_some() || self.click_release.is_some()
+        {
+            return false;
+        }
+        self.sync_layout();
+        let Some((id, x, y)) = &self.last_aim else { return false };
+        if !(0.0..=1.0).contains(x) || !(0.0..=1.0).contains(y) {
+            return false;
+        }
+        let Some((px, py, w, h)) = self.mapped_aim(id, *x, *y) else {
+            return false;
+        };
+        self.pointer.absolute(&mut self.pending, px, py, w, h);
+        self.sync();
+        true
     }
 
     fn stop_smooth_scroll(&mut self) {
@@ -2142,7 +2166,10 @@ impl VirtualInputDevice {
             "{}", crate::i18n::tr("controller back button -> evdev key", "手柄返回键已映射到 evdev 按键")
         );
         let owned=self.keyboard_owned(code);
-        if owned!=was_owned {self.emit(EV_KEY,code,i32::from(owned));}
+        if owned != was_owned {
+            if owned { self.reaim_for_key(code); }
+            self.emit(EV_KEY, code, i32::from(owned));
+        }
         self.sync();
     }
 
@@ -2173,12 +2200,15 @@ impl VirtualInputDevice {
                 [] | [0] => return,
                 _ => configured.clone(),
             };
+            let mut aimed = false;
             for &code in &keys {
                 if !self.keyboard_owned(code) {
                     if (BTN_LEFT..=BTN_MIDDLE).contains(&code) {
                         // Flush keyboard modifiers before native compositor pointer events.
                         self.sync();
-                        self.reaim_last_position();
+                        if !aimed { aimed = self.reaim_last_position(); }
+                    } else if !aimed {
+                        aimed = self.reaim_for_key(code);
                     }
                     self.emit(EV_KEY, code, 1);
                 }
@@ -2575,6 +2605,7 @@ impl VirtualInputDevice {
             if !self.headset_keys.insert(owner) {
                 self.emit(EV_KEY, code, 2);
             } else if !held {
+                self.reaim_for_key(code);
                 self.emit(EV_KEY, code, 1);
             }
         } else if self.headset_keys.remove(&owner) && !self.keyboard_owned(code) {
@@ -5219,4 +5250,80 @@ fn independent_profiles_preserve_legacy_and_arbitrate_after_deadzone() {
     assert_eq!(t.profile(1).scroll_speed, 2.5);
     t.split_sticks = true;
     assert_eq!(t.profile(1).scroll_speed, 4.);
+}
+
+
+#[cfg(test)]
+#[test]
+fn controller_shortcuts_back_and_flicks_aim_once_at_latest_hover() {
+    let (mut dev, ops) = niri_test_device();
+    let mut tuning = DesktopInputTuning { stick_flick: [true; 2], ..Default::default() };
+    tuning.set_binding(0, 0, &[29, 46, BTN_LEFT]);
+    tuning.set_binding(1, 0, &[46]);
+    dev.apply_input_tuning(&tuning);
+    for id in ["1", "2"] {
+        dev.handle_motion(&MotionEvent {
+            display_id: id.into(), action_event: 7, normalized_x: 0.25,
+            normalized_y: 0.5, ..Default::default()
+        });
+    }
+    let (x, y, w, h) = dev.mapped_aim("2", 0.25, 0.5).unwrap();
+    let movement = PointerOp::Absolute(x, y, w, h);
+    assert!(ops.lock().unwrap().is_empty());
+    use SideType::{KSideLeft as L, KSideRight as R};
+    for (hand, active) in [(L, true), (L, true), (R, true), (L, false), (R, false)] {
+        dev.handle_controller_button(&ControllerButtonEvent {
+            hand_side: hand as i32, state: 1, active, ..Default::default()
+        }, false);
+    }
+    assert_eq!(*ops.lock().unwrap(), [movement.clone()]);
+    for active in [true, true, false] {
+        dev.handle_xr_shell_input_button(&XrShellInputButtonEvent {
+            source_type: 4, button_id: XR_SHELL_BUTTON_BACK, active, ..Default::default()
+        });
+    }
+    assert_eq!(ops.lock().unwrap().len(), 2);
+    for hand in [L, R] {
+        for (timestamp_ms, joystick_x) in [(1, 0.), (80, 0.99), (160, 0.)] {
+            dev.handle_controller_button(&ControllerButtonEvent {
+                hand_side: hand as i32, active: true, timestamp_ms, joystick_x,
+                ..Default::default()
+            }, true);
+        }
+    }
+    assert_eq!(*ops.lock().unwrap(), vec![movement; 4]);
+}
+
+#[cfg(test)]
+#[test]
+fn keyboard_commits_pointer_before_key_not_repeat_modifier_release_or_retired_output() {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    let (mut dev, _) = niri_test_device();
+    let (tx, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
+    dev.file = Some(File::from(OwnedFd::from(tx)));
+    dev.pointer = Box::new(UinputPointer::default());
+    dev.handle_motion(&MotionEvent {
+        display_id: "2".into(), action_event: 7, normalized_x: 0.5,
+        normalized_y: 0.25, ..Default::default()
+    });
+    let key = |code, down| key_event(InputDeviceType::KInputDeviceKeyboardWindows, code, down);
+    for ev in [key(0xA0, true), key(65, true), key(65, true), key(65, false), key(0xA0, false)] {
+        dev.handle_input_device(&ev);
+    }
+    dev.outputs.remove("2");
+    dev.handle_input_device(&key(66, true));
+    dev.handle_input_device(&key(66, false));
+    drop(dev);
+    let mut bytes = vec![];
+    rx.read_to_end(&mut bytes).unwrap();
+    let reports: Vec<_> = decode_reports(&bytes).collect();
+    let events: Vec<_> = reports.iter().filter(|e| e.0 != EV_SYN).copied().collect();
+    assert_eq!(events[0], (EV_KEY, 42, 1));
+    assert_eq!((events[1].0, events[2].0), (EV_ABS, EV_ABS));
+    assert_eq!(reports[4], (EV_SYN, SYN_REPORT, 0));
+    assert_eq!(&events[3..], &[
+        (EV_KEY, 30, 1), (EV_KEY, 30, 2), (EV_KEY, 30, 0), (EV_KEY, 42, 0),
+        (EV_KEY, 48, 1), (EV_KEY, 48, 0),
+    ]);
 }
