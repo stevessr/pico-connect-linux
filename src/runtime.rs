@@ -481,12 +481,21 @@ pub struct RuntimeHandle {
     live_cfg: Arc<RwLock<ServerConfig>>,
     edge_portal: Mutex<Option<PchPortalHandle>>,
     stop_tx: watch::Sender<bool>,
+    server_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl RuntimeHandle {
+    /// The listener remains owned by the server loop while active sessions drain.
+    /// Callers that intend to restart can poll its completion without blocking the UI.
+    pub fn stop_and_track(mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.stop();
+        self.server_task.take()
+    }
+
     pub fn stop(&self) {
-        let already_stopped = *self.stop_tx.borrow();
-        let _ = self.stop_tx.send(true);
+        if self.stop_tx.send_replace(true) {
+            return; // Also called from Drop; do not close displays twice.
+        }
         self.set_edge_capture(None);
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let mgr = self.vdisp_mgr.clone();
@@ -494,7 +503,7 @@ impl RuntimeHandle {
                 mgr.close_all().await;
             });
         }
-        if !already_stopped && let Ok(mut st) = self.status.write() {
+        if let Ok(mut st) = self.status.write() {
             st.running = false;
             if let Some(peer) = &st.connected_peer {
                 self.vr_hub.release(peer.session_id);
@@ -665,6 +674,22 @@ impl Drop for RuntimeHandle {
     }
 }
 
+/// Only a transient failure of the main TCP bind is safe to retry. Other
+/// errors (for example, encoder selection) must be surfaced immediately.
+#[derive(Debug, thiserror::Error)]
+#[error("TCP :{port}: {source}")]
+pub struct ServiceBindError {
+    pub port: u16,
+    pub source: std::io::Error,
+}
+
+impl ServiceBindError {
+    pub fn retryable(&self) -> bool {
+        use std::io::ErrorKind::*;
+        matches!(self.source.kind(), AddrInUse | Interrupted | WouldBlock)
+    }
+}
+
 /// Start the complete PICO Connect server stack (TCP, UDP/mDNS discovery, USB watcher,
 /// SteamVR OpenVR bridge socket, JSON IPC socket, OSC face/eye tracking forwarder).
 pub async fn start_server_runtime(
@@ -676,6 +701,12 @@ pub async fn start_server_runtime(
     vr_hub: Arc<VrTrackingHub>,
     status: Arc<RwLock<RuntimeState>>,
 ) -> anyhow::Result<RuntimeHandle> {
+    // Reserve the endpoint before probing devices, changing driver settings
+    // or spawning the IPC/discovery stack. A failed retry has no side effects.
+    let listener = TcpListener::bind(("0.0.0.0", bind_port)).await
+        .map_err(|source| ServiceBindError { port: bind_port, source })?;
+    let local_port = listener.local_addr()?.port();
+
     let mut cfg = cfg;
     // Keep saved GUI preferences intact; enforce the selected legacy profile on the runtime copy.
     cfg.restrict_protocol_features(None);
@@ -902,9 +933,6 @@ pub async fn start_server_runtime(
         });
     }
 
-    // Bind main TCP listener
-    let listener = TcpListener::bind(("0.0.0.0", bind_port)).await?;
-    let local_port = listener.local_addr()?.port();
     info!(
         port = local_port,
         service_id = %cfg.service_id,
@@ -998,7 +1026,7 @@ pub async fn start_server_runtime(
             None
         };
 
-    let handle = RuntimeHandle {
+    let mut handle = RuntimeHandle {
         status: Arc::clone(&status),
         vr_hub: Arc::clone(&vr_hub),
         vdisp_mgr: vdisp_mgr.clone(),
@@ -1008,9 +1036,10 @@ pub async fn start_server_runtime(
         live_cfg: Arc::clone(&live_cfg),
         edge_portal: Mutex::new(auto_pch_handle),
         stop_tx: stop_tx.clone(),
+        server_task: None,
     };
 
-    tokio::spawn(async move {
+    handle.server_task = Some(tokio::spawn(async move {
         let dialed_peers = Arc::new(Mutex::new(HashSet::<SocketAddr>::new()));
         let tcp_reconnect_registry = TcpReconnectRegistry::new();
         let (tcp_ready_tx, mut tcp_ready_rx) =
@@ -1272,7 +1301,7 @@ pub async fn start_server_runtime(
                 }
             }
         }
-    });
+    }));
 
     Ok(handle)
 }

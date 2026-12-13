@@ -91,6 +91,7 @@ pub struct Core {
     pub hub: Arc<VrTrackingHub>,
     pub status: Arc<RwLock<RuntimeState>>,
     pub handle: Option<RuntimeHandle>,
+    pub stopping: Option<tokio::task::JoinHandle<()>>,
     pub tx: mpsc::Sender<Event>,
     pub rx: mpsc::Receiver<Event>,
 }
@@ -108,6 +109,7 @@ pub struct Gui {
     pub logs: crate::pages::logs::LogView,
     pub confirm: Option<crate::feedback::Action>,
     pub service_settings: Option<crate::settings::Settings>,
+    pub pending_start: Option<crate::actions::PendingStart>,
 
     pub binding_draft: Vec<u16>,
     pub controller_yaw: [f32; 2],
@@ -181,6 +183,7 @@ impl Gui {
                 hub,
                 status,
                 handle: None,
+                stopping: None,
                 tx,
                 rx,
             },
@@ -193,6 +196,7 @@ impl Gui {
             logs: Default::default(),
             confirm: None,
             service_settings: None,
+            pending_start: None,
             binding_draft: Vec::new(),
             controller_yaw: [0.0; 2],
             open: None,

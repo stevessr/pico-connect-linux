@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
@@ -11,7 +12,7 @@ use pico_connect_linux::desktop::display::{apply_os_display_layout, detect_displ
 use pico_connect_linux::desktop::pch_portal::PchEdge;
 use pico_connect_linux::proto::ps_rpc::pico_connect::{InputDeviceEvent, InputDeviceType};
 use pico_connect_linux::proto::ps_rpc::{SideType, Vector};
-use pico_connect_linux::runtime::{TrackingControlCmd, start_server_runtime};
+use pico_connect_linux::runtime::{ServiceBindError, TrackingControlCmd, start_server_runtime};
 use pico_connect_linux::vr::steamvr_install::{
     inspect_steamvr_status, install_and_register_steamvr, launch_steamvr, unregister_steamvr,
     write_driver_full_config, write_hand_gestures,
@@ -27,64 +28,134 @@ pub enum VrChange {
     DpMode,
 }
 
+const BIND_RETRIES_MS: &[u64] = &[100, 200, 400, 800, 1200, 1500];
+
+pub struct PendingStart {
+    requested: crate::settings::Settings,
+    drain_deadline: Instant,
+    due: Instant,
+    retries: usize,
+}
+
 impl Gui {
     pub fn start_service(&mut self) {
-        if self.running() {
+        if self.running() || self.pending_start.is_some() {
             return;
         }
+        let now = Instant::now();
+        self.pending_start = Some(PendingStart {
+            requested: crate::settings::Settings::capture(self),
+            drain_deadline: now + Duration::from_secs(8),
+            due: now,
+            retries: 0,
+        });
+        self.poll_start(now, Self::launch_service);
+    }
+
+    fn launch_service(&mut self) -> anyhow::Result<()> {
         if self.demo {
             self.st.running = true;
-            self.service_settings = Some(crate::settings::Settings::capture(self));
-            return;
+            return Ok(());
         }
-        self.cfg.service_id = format!("xre_{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let service_id = format!("xre_{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let mut cfg = self.cfg.clone();
+        cfg.service_id.clone_from(&service_id);
         let ipc = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"))
             .join("pico-connect-vr.sock");
-        let res = self.core.rt.block_on(start_server_runtime(
-            self.cfg.clone(),
+        let handle = self.core.rt.block_on(start_server_runtime(
+            cfg,
             self.bind_port,
             self.enable_usb,
             Some(ipc),
             true,
             Arc::clone(&self.core.hub),
             Arc::clone(&self.core.status),
-        ));
-        match res {
-            Ok(h) => {
-                self.core.handle = Some(h);
-                self.service_settings = Some(crate::settings::Settings::capture(self));
-                let m = self.t("服务已启动", "Service started").to_owned();
-                self.toast(m, true);
+        ))?;
+        self.cfg.service_id = service_id;
+        self.core.handle = Some(handle);
+        Ok(())
+    }
+
+    fn start_failed(&mut self, message: String) {
+        if let Ok(mut st) = self.core.status.write() {
+            st.push_log(message.clone());
+        }
+        self.toast(message, false);
+    }
+
+    // The GUI already polls every 100 ms. Keep one cancellable intent rather
+    // than detached delayed tasks that could resurrect a stopped service.
+    fn poll_start(&mut self, now: Instant, launch: impl FnOnce(&mut Self) -> anyhow::Result<()>) {
+        let Some(mut pending) = self.pending_start.take() else { return; };
+        if self.running() {
+            return;
+        }
+        if pending.requested != crate::settings::Settings::capture(self) {
+            self.start_failed(self.t("设置已更改，请重新启动服务", "Settings changed. Start the service again.").into());
+            return;
+        }
+        if self.core.stopping.as_ref().is_some_and(|task| !task.is_finished()) {
+            if now >= pending.drain_deadline {
+                self.start_failed(self.t("旧服务仍在退出，请稍后再试", "Previous service still shutting down; try again later.").into());
+            } else {
+                self.pending_start = Some(pending);
+            }
+            return;
+        }
+        self.core.stopping = None;
+        if now < pending.due {
+            self.pending_start = Some(pending);
+            return;
+        }
+        match launch(self) {
+            Ok(()) => {
+                self.service_settings = Some(pending.requested);
+                self.toast(self.t("服务已启动", "Service started").to_owned(), true);
             }
             Err(e) => {
-                let m = format!("{}: {e}", self.t("启动服务失败", "Failed to start service"));
-                self.toast(m, false);
+                if e.downcast_ref::<ServiceBindError>().is_some_and(ServiceBindError::retryable)
+                    && let Some(&delay) = BIND_RETRIES_MS.get(pending.retries)
+                {
+                    pending.retries += 1;
+                    pending.due = now + Duration::from_millis(delay);
+                    let label = self.t("端口暂不可用，重试", "Port unavailable, retry");
+                    self.toast(format!("{label} {}/{}: {e}", pending.retries, BIND_RETRIES_MS.len()), false);
+                    self.pending_start = Some(pending);
+                } else {
+                    self.start_failed(format!("{}: {e:#}", self.t("启动服务失败", "Failed to start service")));
+                }
             }
         }
     }
 
     pub fn stop_service(&mut self) {
+        let cancelled = self.pending_start.take().is_some();
         self.pad_active = false;
         self.edge_armed = false;
         self.service_settings = None;
         if self.demo {
             self.st.running = false;
             self.st.connected_peer = None;
-            return;
-        }
-        if let Some(h) = self.core.handle.take() {
+        } else if let Some(h) = self.core.handle.take() {
             let _g = self.core.rt.enter();
-            h.stop();
-            let m = self.t("服务已停止", "Service stopped").to_owned();
-            self.toast(m, true);
+            self.core.stopping = h.stop_and_track();
         }
+        let msg = if cancelled {
+            self.t("已取消启动", "Start cancelled")
+        } else {
+            self.t("服务已停止", "Service stopped")
+        };
+        self.toast(msg.to_owned(), true);
     }
 
     pub fn restart_service(&mut self) {
         self.stop_service();
         self.start_service();
+        if self.pending_start.is_some() && self.core.stopping.is_some() {
+            self.toast(self.t("等待旧服务退出…", "Waiting for service shutdown…").to_owned(), true);
+        }
     }
 
     pub fn shutdown(&mut self) {
@@ -728,6 +799,7 @@ impl Gui {
     /// Pull live state and background results. Runs at the start of every frame.
     pub fn tick(&mut self, now: f64) {
         self.now = now;
+        self.poll_start(Instant::now(), Self::launch_service);
         while let Ok(ev) = self.core.rx.try_recv() {
             match ev {
                 Event::EncoderSpeed(report) => crate::pages::encoder_picker::finish_benchmark(self, report),
@@ -795,5 +867,102 @@ impl Gui {
         }
         self.clamp_bitrate();
         self.persist_settings(false);
+    }
+}
+
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+    use crate::state::Lang;
+    use std::io::ErrorKind;
+    use std::net::TcpListener;
+
+    fn waiting() -> Gui {
+        let mut gui = Gui::new(true);
+        gui.lang = Lang::En;
+        gui.core.stopping = Some(gui.core.rt.spawn(std::future::pending()));
+        gui.restart_service();
+        assert!(gui.pending_start.is_some() && !gui.running());
+        gui
+    }
+
+    #[test]
+    fn restart_waits_for_shutdown_and_rejects_cancelled_or_stale_intents() {
+        let mut gui = waiting();
+        let now = Instant::now();
+        gui.poll_start(now + Duration::from_secs(3), |_| panic!("started before drain"));
+        gui.stop_service();
+        gui.poll_start(now + Duration::from_secs(4), |_| panic!("cancelled start"));
+        assert!(gui.pending_start.is_none() && !gui.running());
+        gui.start_service();
+        gui.bind_port += 1;
+        gui.poll_start(now + Duration::from_secs(4), |_| panic!("stale start"));
+        assert!(gui.pending_start.is_none());
+        gui.start_service();
+        gui.core.stopping.take().unwrap().abort();
+        let mut starts = 0;
+        for _ in 0..3 {
+            gui.poll_start(now + Duration::from_secs(5), |g| {
+                starts += 1;
+                g.launch_service()
+            });
+        }
+        assert_eq!(starts, 1);
+        assert_eq!(gui.service_settings.unwrap().port, gui.bind_port);
+    }
+
+    #[test]
+    fn restart_gives_up_on_stuck_shutdown_permanent_error_or_retry_exhaustion() {
+        let mut gui = waiting();
+        let now = Instant::now();
+        gui.poll_start(now + Duration::from_secs(10), |_| panic!("old server alive"));
+        assert!(!gui.running() && gui.pending_start.is_none());
+        assert!(!gui.toast.unwrap().ok);
+        for (kind, count) in [(ErrorKind::PermissionDenied, 1), (ErrorKind::AddrInUse, 7)] {
+            let mut gui = waiting();
+            gui.core.stopping.take().unwrap().abort();
+            let mut attempts = 0;
+            let start = Instant::now();
+            for i in 0..20 {
+                gui.poll_start(start + Duration::from_secs(i * 2), |g| {
+                    attempts += 1;
+                    Err(ServiceBindError { port: g.bind_port, source: kind.into() }.into())
+                });
+            }
+            assert_eq!(attempts, count);
+            assert!(gui.pending_start.is_none() && gui.service_settings.is_none() && !gui.running());
+            let toast = gui.toast.unwrap();
+            assert!(!toast.ok && toast.msg.contains("Failed to start service"));
+            assert!(gui.core.status.read().unwrap().logs.back().unwrap().contains("Failed to start service"));
+        }
+    }
+
+    #[test]
+    fn restart_recovers_from_a_busy_tcp_port_without_repeating_startup_side_effects() {
+        // Real runtime entry point for every failed bind. Never launch discovery,
+        // install a driver or touch real headset settings in this test.
+        let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut gui = Gui::new(false);
+        gui.bind_port = occupied.local_addr().unwrap().port();
+        let id = gui.cfg.service_id.clone();
+        gui.restart_service();
+        let mut t = gui.pending_start.as_ref().unwrap().due;
+        for ms in [200, 400, 800, 1200, 1500] {
+            gui.poll_start(t - Duration::from_millis(1), |_| panic!("retried too early"));
+            gui.poll_start(t, Gui::launch_service);
+            assert!(!gui.running() && gui.service_settings.is_none());
+            t += Duration::from_millis(ms);
+            assert_eq!(gui.pending_start.as_ref().unwrap().due, t);
+        }
+        assert_eq!(gui.cfg.service_id, id);
+        assert!(gui.core.status.read().unwrap().logs.is_empty());
+        drop(occupied);
+        gui.demo = true;
+        gui.poll_start(t, |g| {
+            let _listener = TcpListener::bind(("127.0.0.1", g.bind_port))?;
+            g.launch_service()
+        });
+        assert!(gui.running() && gui.pending_start.is_none() && gui.toast.unwrap().ok);
     }
 }
