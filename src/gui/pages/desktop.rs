@@ -722,19 +722,24 @@ fn measure_button(s: &Gui, k: &Kit) -> El {
     col().w(156.).h(38.).center().radius(8.).border(1., k.c.border_base)
         .child(text(label).font(k.ty.ui_medium).color(k.c.text_accent))
         .key("measure-press").touch_drags_at_once().focus_on_press().role("button").focusable(true).label(label)
+        .on_window_focus(|s: &mut Gui, focused, _| { if !focused { s.measure_press = None; } })
         .on_focus_change(|s: &mut Gui, focused, _| { if !focused { s.measure_press = None; } })
         .on_drag(|s: &mut Gui, d: &mut Drag, _: &mut Tx| {
+            if matches!(s.measure_press, Some((_, Some(_)))) { return; }
             if d.cancelled() || !(0.0..=d.w).contains(&d.x) || !(0.0..=d.h).contains(&d.y) {
                 s.measure_press = None;
                 return;
             }
             match d.phase {
-                Phase::Down => s.measure_press = Some((std::time::Instant::now(), None)),
+                Phase::Down => { s.measure_press.get_or_insert_with(|| (std::time::Instant::now(), None)); }
                 Phase::Move => (),
                 Phase::Up => finish_measure(s, None),
             }
         })
-        .on_key(|s: &mut Gui, ev, _| {
+        .on_key(|s: &mut Gui, ev, tx| {
+            if tx.key_repeat() {
+                return matches!(ev.key, rune::Key::Enter | rune::Key::Escape) || ev.key == rune::Key::Text(" ".into());
+            }
             if ev.key == rune::Key::Escape { return s.measure_press.take().is_some(); }
             if ev.key != rune::Key::Enter && ev.key != rune::Key::Text(" ".into()) { return false; }
             s.measure_press.get_or_insert_with(|| (std::time::Instant::now(), Some(ev.key.clone())));

@@ -565,6 +565,8 @@ enum FlickPhase {
 
 #[derive(Default)]
 struct StickFlick {
+    // Axis history may be invalidated by a profile edit while a click is held.
+    last_report: Option<Instant>,
     enabled: bool,
     legacy_axes: bool,
     limits: Option<[u64; 2]>,
@@ -1138,7 +1140,18 @@ impl JoystickScroller {
         vx != 0.0 || vy != 0.0
     }
 
+    fn clear_hand(&mut self, side: usize) {
+        if side == 0 { self.left = None; } else { self.right = None; }
+        if self.active_hand == Some(side) {
+            self.active_hand = None;
+            self.last_tick = None;
+            self.wheel_acc = (0., 0.);
+            self.reset_accel();
+        }
+    }
+
     fn clear_sticks(&mut self) {
+        self.active_hand = None;
         self.left = None;
         self.right = None;
         self.last_tick = None;
@@ -1540,47 +1553,60 @@ impl VirtualInputDevice {
 
     pub fn configure_desktop_input(&mut self, tuning: Option<&DesktopInputTuning>, back: Option<u16>, calibration: Option<FlickCalibration>) {
         self.set_back_button_key(back);
-        self.apply_input_tuning(tuning.unwrap_or(&DesktopInputTuning::default()));
+        self.apply_input_config(tuning.unwrap_or(&DesktopInputTuning::default()), calibration);
         if tuning.is_none() {
             self.joystick = JoystickScroller::from_env();
             self.long_press_min = parse_long_press_ms(std::env::var("PICO_LONG_PRESS_MS").ok().as_deref(), LONG_PRESS_MIN);
         }
-        if let Some(cal) = calibration {
-            if let Some(hand) = self.flick.get_mut(cal.side) { hand.calibration = Some(cal); }
-        }
     }
 
     pub fn apply_input_tuning(&mut self, tuning: &DesktopInputTuning) {
+        self.apply_input_config(tuning, None);
+    }
+
+    fn apply_input_config(&mut self, tuning: &DesktopInputTuning, calibration: Option<FlickCalibration>) {
         let tuning = tuning.clone().normalized();
+        let bindings: [[Vec<u16>; BINDING_COUNT]; 2] = std::array::from_fn(|side| std::array::from_fn(|slot| {
+            let codes = tuning.binding(side, slot);
+            if codes == [BUTTON_NATIVE] { Vec::new() } else { codes }
+        }));
         for (side, enabled) in tuning.stick_flick.into_iter().enumerate() {
             for (slot, mask) in CONTROLLER_BUTTON_MASKS.into_iter().enumerate() {
-                let codes = tuning.binding(side, slot);
-                let codes = if codes == [BUTTON_NATIVE] { Vec::new() } else { codes };
-                if self.controller_bindings[side][slot] != codes {
+                if self.controller_bindings[side][slot] != bindings[side][slot] {
                     self.set_controller_binding(side, slot, false);
                     self.flick[side].blocked |= self.flick[side].buttons & mask;
                 }
             }
             let state = &mut self.flick[side];
-            state.enabled = enabled;
-            state.phase = FlickPhase::WaitForCenter;
-            state.calibration = None;
-            state.legacy_axes = tuning.stick_flick_legacy_axes;
-            state.limits = Some(tuning.stick_flick_limits_ms);
+            let cal = calibration.as_ref().filter(|c| c.side == side);
+            let same_cal = match (&state.calibration, cal) {
+                (None, None) => true,
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(&a.measured, &b.measured),
+                _ => false,
+            };
+            let changed = !same_cal || state.enabled != enabled
+                || state.legacy_axes != tuning.stick_flick_legacy_axes
+                || state.limits != Some(tuning.stick_flick_limits_ms)
+                || self.controller_bindings[side][STICK_FIRST..] != bindings[side][STICK_FIRST..];
+            if changed {
+                state.phase = FlickPhase::WaitForCenter;
+                state.calibration = cal.cloned();
+                state.enabled = enabled;
+                state.legacy_axes = tuning.stick_flick_legacy_axes;
+                state.limits = Some(tuning.stick_flick_limits_ms);
+            }
+            let j = &mut self.joystick;
+            let was_enabled = j.enabled && [j.left_enabled, j.right_enabled][side];
+            let will_enable = tuning.scroll_enabled && [tuning.left_stick_enabled, tuning.right_stick_enabled][side];
+            if changed || was_enabled != will_enable || &j.profiles[side] != tuning.profile(side) {
+                j.clear_hand(side);
+                j.profiles[side] = tuning.profile(side).clone();
+            }
         }
         self.joystick.enabled = tuning.scroll_enabled;
         self.joystick.left_enabled = tuning.left_stick_enabled;
         self.joystick.right_enabled = tuning.right_stick_enabled;
-        self.controller_bindings = std::array::from_fn(|side| std::array::from_fn(|slot| {
-            let codes = tuning.binding(side, slot);
-            if codes == [BUTTON_NATIVE] { Vec::new() } else { codes }
-        }));
-        let profiles = std::array::from_fn(|side| tuning.profile(side).clone());
-        if self.joystick.profiles != profiles {
-            self.joystick.clear_sticks();
-            self.joystick.active_hand = None;
-            self.joystick.profiles = profiles;
-        }
+        self.controller_bindings = bindings;
         self.long_press_min = Duration::from_millis(tuning.long_press_ms);
     }
 
@@ -2201,6 +2227,7 @@ impl VirtualInputDevice {
             self.set_controller_binding(side, slot, down);
         }
         let now = Instant::now();
+        self.flick[side].last_report = ev.active.then_some(now);
         let sample = FlickTime { received: now, source_ms: ev.timestamp_ms };
         if let Some(slot) = self.flick[side].sample(ev.active, ev.joystick_x, ev.joystick_y, sample) {
             // Two separate reports: no held movement key, even if the next packet is lost.
@@ -2217,8 +2244,7 @@ impl VirtualInputDevice {
             self.ax_held |= bit;
             if self.press.is_some_and(|(p,..)|p==Press::Pending) {self.press=None;}
         } else {self.ax_held &= !bit;}
-        // Keep report freshness for the independent click watchdog even
-        // while a candidate owns the axes. Never replay a failed gesture.
+        // Never replay a failed gesture.
         let (sx, sy) = if self.flick[side].allow_scroll() { (hx, vy) } else { (0., 0.) };
         self.joystick.update_hand(hand, ev.active, sx, sy, now);
         let (vx, vy) = self.joystick.pick_velocity(now);
@@ -2241,9 +2267,9 @@ impl VirtualInputDevice {
     }
 
     fn expire_stick_clicks(&mut self, now: Instant) {
-        for (side, sample) in [self.joystick.left, self.joystick.right].into_iter().enumerate() {
+        for side in 0..self.flick.len() {
             if !self.controller_held[side][STICK_CLICK].is_empty()
-                && sample.is_none_or(|(_, _, at)| now.saturating_duration_since(at) >= JOYSTICK_STALE_TIMEOUT)
+                && self.flick[side].last_report.is_none_or(|at| now.saturating_duration_since(at) >= JOYSTICK_STALE_TIMEOUT)
             {
                 self.set_controller_binding(side, STICK_CLICK, false);
                 self.flick[side].blocked |= CONTROLLER_BUTTON_MASKS[STICK_CLICK];
@@ -2282,7 +2308,7 @@ impl VirtualInputDevice {
 
     pub fn reset_joystick_scroll(&mut self) {
         self.joystick.clear_sticks();
-        for state in &mut self.flick { state.phase = FlickPhase::WaitForCenter; }
+        for state in &mut self.flick { state.phase = FlickPhase::WaitForCenter; state.last_report = None; }
         self.expire_stick_clicks(Instant::now());
         self.pointer.reset_scroll();
         if self.joystick.scrolling {
@@ -5152,6 +5178,44 @@ fn stick_flick_calibration_measures_both_stages_without_taps_or_scroll() {
         let mut buf = Vec::new();
         capture.read_to_end(&mut buf).unwrap();
         assert!(!decode_reports(&buf).any(|e| e.0 == EV_KEY));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn hot_edit_preserves_other_hand_flick_and_click_until_report_timeout() {
+    use std::io::Read;
+    for (side, hand) in [SideType::KSideLeft, SideType::KSideRight].into_iter().enumerate() {
+        let (mut dev, mut capture) = emulated_input();
+        let mut t = DesktopInputTuning { split_sticks: true, stick_flick: [true; 2], ..Default::default() };
+        t.set_binding(side, STICK_CLICK, &[29]);
+        dev.configure_desktop_input(Some(&t), None, None);
+        let report = |timestamp_ms, joystick_x| ControllerButtonEvent {
+            hand_side: hand as i32, active: true, state: CONTROLLER_BUTTON_MASKS[STICK_CLICK],
+            joystick_x, timestamp_ms, ..Default::default()
+        };
+        dev.handle_controller_button(&report(1, 0.), false);
+        dev.handle_controller_button(&report(75, 1.), false);
+        let sample = [dev.joystick.left, dev.joystick.right][side];
+        assert!(sample.is_some());
+        t.profile_mut(1-side).scroll_speed = 3.;
+        t.stick_flick[1-side] = false;
+        dev.configure_desktop_input(Some(&t), None, None);
+        dev.tick_joystick_scroll();
+        assert_eq!([dev.joystick.left, dev.joystick.right][side], sample);
+        assert_eq!(dev.controller_held[side][STICK_CLICK], [29]);
+        dev.handle_controller_button(&report(160, 0.), false);
+        t.profile_mut(side).scroll_speed = 4.;
+        dev.configure_desktop_input(Some(&t), None, None);
+        dev.tick_joystick_scroll();
+        assert_eq!(dev.controller_held[side][STICK_CLICK], [29]);
+        dev.expire_stick_clicks(Instant::now() + JOYSTICK_STALE_TIMEOUT);
+        drop(dev);
+        let mut bytes = Vec::new();
+        capture.read_to_end(&mut bytes).unwrap();
+        let keys: Vec<_> = decode_reports(&bytes).filter(|(ty, _, _)| *ty == EV_KEY)
+            .map(|(_, code, value)| (code, value)).collect();
+        assert_eq!(keys, [(29,1), (106,1), (106,0), (29,0)]);
     }
 }
 

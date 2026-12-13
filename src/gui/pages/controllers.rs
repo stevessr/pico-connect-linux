@@ -254,7 +254,9 @@ pub(super) fn rows(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
                 .child(spacer())
                 .child(crate::ui::switch(k, enabled, move |s| {
                     if let Some(t) = &mut s.cfg.desktop_input_tuning { t.toggle_scroll(side); }
-                }).key(if side == 0 { "scroll-left" } else { "scroll-right" })));
+                }).label(if side == 0 { s.t("左手柄摇杆滚动", "Left stick scrolling") }
+                    else { s.t("右手柄摇杆滚动", "Right stick scrolling") })
+                    .key(if side == 0 { "scroll-left" } else { "scroll-right" })));
         }
         let flick_label = s.t("摇杆快速拨动", "Quick stick flicks");
         let flick = s.cfg.desktop_input_tuning.as_ref().is_some_and(|t| t.stick_flick[side]);

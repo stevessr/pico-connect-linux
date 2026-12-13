@@ -899,6 +899,7 @@ unsafe fn get_dev_proc(
 
 /// Shared Vulkan compute device for converting Wayland DMA-BUF/SHM frames into NV12 in VRAM.
 pub struct VulkanNv12Context {
+    _loader: VulkanLoader,
     fns: VkFns,
     instance: VkInstance,
     device: VkDevice,
@@ -920,21 +921,50 @@ pub struct VulkanNv12Context {
 unsafe impl Send for VulkanNv12Context {}
 unsafe impl Sync for VulkanNv12Context {}
 
+// Hold the loader through vkDestroyInstance, including repeated GUI scans.
+struct VulkanLoader(*mut c_void);
+impl Drop for VulkanLoader {
+    fn drop(&mut self) { unsafe { libc::dlclose(self.0); } }
+}
+
+type DeviceId = [u8; 16];
+type Contexts<T> = std::collections::HashMap<Option<DeviceId>, Weak<T>>;
+
+fn cached<T>(
+    contexts: &mut Contexts<T>,
+    requested: Option<DeviceId>,
+    create: impl FnOnce() -> Result<T>,
+) -> Result<Arc<T>> {
+    contexts.retain(|_, ctx| ctx.strong_count() != 0);
+    if let Some(ctx) = contexts.get(&requested).and_then(Weak::upgrade) {
+        return Ok(ctx);
+    }
+    let ctx = Arc::new(create()?);
+    contexts.insert(requested, Arc::downgrade(&ctx));
+    Ok(ctx)
+}
+
+fn matches_gpu(vendor: u32, uuid: DeviceId, requested: Option<DeviceId>) -> bool {
+    vendor == 0x10de && uuid != [0; 16] && requested.is_none_or(|id| id == uuid)
+}
+
 impl VulkanNv12Context {
-    /// Get or create the shared NVIDIA Vulkan context (dropped automatically when all streams end).
-    pub fn shared_nvidia() -> Result<Arc<Self>> {
-        static CACHE: OnceLock<Mutex<Weak<VulkanNv12Context>>> = OnceLock::new();
-        let mtx = CACHE.get_or_init(|| Mutex::new(Weak::new()));
-        let mut guard = mtx.lock().unwrap();
-        if let Some(existing) = guard.upgrade() {
-            return Ok(existing);
-        }
-        let created = Arc::new(Self::new_nvidia()?);
-        *guard = Arc::downgrade(&created);
-        Ok(created)
+    /// Keep automatic routing separate: a pinned stream must never redirect another display.
+    pub fn shared_nvidia(device: Option<&str>) -> Result<Arc<Self>> {
+        static CACHE: OnceLock<Mutex<Contexts<VulkanNv12Context>>> = OnceLock::new();
+        let requested = device.map(|id| super::nvidia_budget::parse_nvml_uuid(id)
+            .ok_or_else(|| anyhow::anyhow!("invalid NVIDIA device UUID"))).transpose()?;
+        let mut contexts = CACHE.get_or_init(Default::default).lock().unwrap();
+        cached(&mut contexts, requested, || Self::new_nvidia(requested))
     }
 
-    fn new_nvidia() -> Result<Self> {
+    // A scan must not retain a context, wait on the stream cache, or use a
+    // previously cached device after a driver change.
+    pub(crate) fn probe(uuid: DeviceId) -> Result<()> {
+        Self::new_nvidia(Some(uuid)).map(drop)
+    }
+
+    fn new_nvidia(requested: Option<DeviceId>) -> Result<Self> {
         unsafe {
             let lib = [c"libvulkan.so.1", c"libvulkan.so"]
                 .into_iter()
@@ -944,6 +974,7 @@ impl VulkanNv12Context {
                 })
                 .ok_or_else(|| anyhow::anyhow!("{}", crate::i18n::tr("libvulkan.so.1 unavailable", "libvulkan.so.1 不可用")))?;
 
+            let loader = VulkanLoader(lib);
             let sym = libc::dlsym(lib, c"vkGetInstanceProcAddr".as_ptr());
             if sym.is_null() {
                 bail!("{}", crate::i18n::tr("missing vkGetInstanceProcAddr", "缺少 vkGetInstanceProcAddr"));
@@ -997,10 +1028,6 @@ impl VulkanNv12Context {
                 *mut u32,
                 *mut VkPhysicalDevice,
             ) -> i32 = iproc!(c"vkEnumeratePhysicalDevices");
-            let get_physical_device_properties: unsafe extern "C" fn(
-                VkPhysicalDevice,
-                *mut VkPhysicalDeviceProperties,
-            ) = iproc!(c"vkGetPhysicalDeviceProperties");
             let get_physical_device_properties2: unsafe extern "C" fn(
                 VkPhysicalDevice,
                 *mut VkPhysicalDeviceProperties2,
@@ -1026,38 +1053,33 @@ impl VulkanNv12Context {
             ) -> *const c_void = iproc!(c"vkGetDeviceProcAddr");
 
             let mut dev_count = 0u32;
-            enumerate_physical_devices(instance, &mut dev_count, std::ptr::null_mut());
-            if dev_count == 0 {
+            if enumerate_physical_devices(instance, &mut dev_count, std::ptr::null_mut()) != VK_SUCCESS || dev_count == 0 {
                 destroy_instance(instance, std::ptr::null());
                 bail!("{}", crate::i18n::tr("no Vulkan physical devices found", "未找到 Vulkan 物理设备"));
             }
             let mut pds = vec![std::ptr::null_mut(); dev_count as usize];
-            enumerate_physical_devices(instance, &mut dev_count, pds.as_mut_ptr());
-
-            let mut chosen = None;
-            for pd in pds {
-                let mut props = VkPhysicalDeviceProperties::default();
-                get_physical_device_properties(pd, &mut props);
-                if props.vendor_id() == 0x10de {
-                    chosen = Some((pd, props.device_name()));
-                    break;
-                }
-            }
-            let Some((phys, dev_name)) = chosen else {
+            if enumerate_physical_devices(instance, &mut dev_count, pds.as_mut_ptr()) != VK_SUCCESS {
                 destroy_instance(instance, std::ptr::null());
-                bail!("{}", crate::i18n::tr("no NVIDIA Vulkan GPU found", "未找到 NVIDIA Vulkan GPU"));
+                bail!("Vulkan device enumeration changed");
+            }
+            let chosen = pds.into_iter().take(dev_count as usize).find_map(|pd| {
+                let mut id = VkPhysicalDeviceIDProperties {
+                    s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
+                    ..Default::default()
+                };
+                let mut props = VkPhysicalDeviceProperties2 {
+                    s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                    p_next: (&mut id as *mut VkPhysicalDeviceIDProperties).cast(),
+                    ..Default::default()
+                };
+                get_physical_device_properties2(pd, &mut props);
+                matches_gpu(props.properties.vendor_id(), id.device_uuid, requested)
+                    .then(|| (pd, props.properties.device_name(), id.device_uuid))
+            });
+            let Some((phys, dev_name, device_uuid)) = chosen else {
+                destroy_instance(instance, std::ptr::null());
+                bail!("{}", crate::i18n::tr("no matching NVIDIA Vulkan GPU found", "未找到匹配的 NVIDIA Vulkan GPU"));
             };
-
-            let mut id_props = VkPhysicalDeviceIDProperties {
-                s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
-                ..Default::default()
-            };
-            let mut props2 = VkPhysicalDeviceProperties2 {
-                s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-                p_next: (&mut id_props as *mut VkPhysicalDeviceIDProperties).cast(),
-                ..Default::default()
-            };
-            get_physical_device_properties2(phys, &mut props2);
 
             let mut qf_count = 0u32;
             get_physical_device_queue_family_properties(phys, &mut qf_count, std::ptr::null_mut());
@@ -1342,6 +1364,7 @@ impl VulkanNv12Context {
 
             tracing::debug!(gpu = %dev_name, queue_count, "{}", crate::i18n::tr("initialized headless Vulkan NV12 compute context", "已初始化无窗口 Vulkan NV12 计算上下文"));
             Ok(Self {
+                _loader: loader,
                 fns,
                 instance,
                 device,
@@ -1349,7 +1372,7 @@ impl VulkanNv12Context {
                 next_queue: AtomicUsize::new(0),
                 queue_family,
                 mem_props,
-                device_uuid: id_props.device_uuid,
+                device_uuid,
                 color_shader: optimized_shader && cfg!(desktop_color_shader),
                 bgra_modifiers,
                 rgba_modifiers,
@@ -2355,6 +2378,33 @@ pub fn drm_fourcc_to_vk(fourcc: u32) -> Option<(u32, bool)> {
 mod abi_tests {
     use super::*;
     unsafe extern "C" { fn pico_vk_abi_size(id: u32) -> usize; }
+    #[test]
+    fn vulkan_uuid_selection_is_independent_of_enumeration_order() {
+        let a = [1; 16];
+        let b = [2; 16];
+        for ids in [[a, b], [b, a]] {
+            assert_eq!(ids.into_iter().find(|id| matches_gpu(0x10de, *id, Some(b))), Some(b));
+            assert!(!ids.into_iter().any(|id| matches_gpu(0x10de, id, Some([3; 16]))));
+        }
+        assert!(!matches_gpu(0x8086, b, Some(b)));
+        assert!(!matches_gpu(0x10de, [0; 16], None));
+        assert!(VulkanNv12Context::shared_nvidia(Some("invalid")).is_err());
+    }
+
+    #[test]
+    fn vulkan_cache_separates_automatic_and_pinned_streams() {
+        let mut cache = Contexts::new();
+        let a = cached(&mut cache, Some([1; 16]), || Ok(1)).unwrap();
+        let b = cached(&mut cache, Some([2; 16]), || Ok(2)).unwrap();
+        let auto = cached(&mut cache, None, || Ok(3)).unwrap();
+        assert_eq!((*a, *b, *auto), (1, 2, 3));
+        let again = cached(&mut cache, Some([1; 16]), || panic!()).unwrap();
+        assert!(Arc::ptr_eq(&a, &again));
+        drop((a, again));
+        assert!(cached(&mut cache, Some([1; 16]), || anyhow::bail!("offline")).is_err());
+        assert_eq!(cache.len(), 2);
+    }
+
     #[test]
     fn portrait_nv12_pitch_is_independent_of_coded_width() {
         assert_eq!(nv12_geometry(1200, 1920, 16).unwrap(), (1216, 1280, 3_686_400));

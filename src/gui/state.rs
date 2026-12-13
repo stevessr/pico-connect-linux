@@ -275,6 +275,7 @@ impl Gui {
     }
 
     pub fn set_page(&mut self, page: Page) {
+        if self.page != page { self.measure_press = None; }
         self.page = page;
         self.last_jump = None;
         self.open = None;

@@ -65,6 +65,7 @@ pub const SCENES: &[Scene] = &[
         s.stream_tab = crate::pages::stream::StreamTab::Shared;
         s.open = Some("encoder-benchmark");
         s.encoder_picker.devices = Some(vec![DeviceChoices {
+            desktop_vulkan: None,
             id: Some("intel".into()),
             label: "Intel UHD Graphics · renderD128".into(),
             encoders: [EncoderBackend::Qsv, EncoderBackend::Vaapi].into_iter()

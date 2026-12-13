@@ -5773,7 +5773,7 @@ impl PeerSession {
         let fps = desktop_stream_fps(refresh, p.frame_rate, fps_limit);
         // Keep USB's device/link guard. High TCP targets remain limited by the actual encoder and link.
         let native_wifi = !self.sender.is_usb()
-            && enc_device.is_none()
+            && crate::desktop::capture::native_nvenc_device(enc_device)
             && crate::desktop::capture::native_desktop_quality_enabled(
                 self.cfg.capture_source,
                 enc_backend,
@@ -7526,7 +7526,7 @@ fn separate_desktop_geometry_for(
     backend: EncoderBackend,
     device: Option<&str>,
 ) -> bool {
-    device.is_none()
+    crate::desktop::capture::native_nvenc_device(device)
         && desktop_video_codec_for(cfg, peer_name, backend) == VideoCodecType::KH265
         && crate::desktop::capture::native_desktop_separate_geometry(cfg.capture_source, backend)
 }
