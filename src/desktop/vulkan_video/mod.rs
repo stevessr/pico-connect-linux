@@ -1,4 +1,6 @@
 //! Strictly opt-in NVIDIA Vulkan Video. No codec SDK or child encoder.
+mod annex;
+mod worker;
 use super::{
     capture::{native_transform, package_desktop_au_slice},
     native_desktop::PwFrame,
@@ -67,15 +69,7 @@ fn selected(uuid: &str, cfg: &VideoEncoderConfig, source: CaptureSource) -> Resu
         cfg.codec == VideoCodecType::KH264 && !cfg.bit_depth_10,
         "Vulkan Video requires H.264 SDR 8-bit"
     );
-    let id = uuid::Uuid::parse_str(
-        uuid.strip_prefix("GPU-")
-            .context("expected NVIDIA GPU-UUID")?,
-    )?
-    .into_bytes();
-    ensure!(
-        id != [0; 16] && uuid.eq_ignore_ascii_case(&super::nvidia_budget::nvml_uuid(id)),
-        "invalid NVIDIA GPU UUID"
-    );
+    let id = super::nvidia_budget::parse_nvml_uuid(uuid).context("invalid NVIDIA GPU UUID")?;
     ensure!(
         cfg.device
             .as_ref()
@@ -132,23 +126,11 @@ impl Encoder {
         );
         // Access unit storage belongs to this encoder until its next mutable call.
         let au = unsafe { std::slice::from_raw_parts(data, len) };
-        Ok((au, validate(au, force)?))
+        Ok((
+            au,
+            annex::validate(au, force, self.stream.padded_w, self.stream.dst_h)?,
+        ))
     }
-}
-
-fn validate(au: &[u8], force: bool) -> Result<bool> {
-    let (mut sps, mut pps) = (false, false);
-    for w in au.windows(4).filter(|w| w[..3] == [0, 0, 1]) {
-        match w[3] & 31 {
-            7 => sps = true,
-            8 => pps = sps,
-            5 if pps => return Ok(true),
-            1 if !force => return Ok(false),
-            1 | 5 => break,
-            _ => {}
-        }
-    }
-    anyhow::bail!("missing H.264 Annex B picture or sync headers")
 }
 
 // The capture and its bounded DMA-BUF import cache live on the encoder thread.
@@ -234,7 +216,7 @@ fn screencopy(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run(
+pub(super) async fn run(
     uuid: OsString,
     output: Option<String>,
     cfg: VideoEncoderConfig,
@@ -243,63 +225,82 @@ pub(super) fn run(
     sender: PeerSender,
     channel: Arc<AtomicU8>,
     format: VideoPacketFormat,
-    stop: watch::Receiver<bool>,
+    mut stop: watch::Receiver<bool>,
     mut keys: mpsc::Receiver<()>,
 ) -> Result<()> {
     let uuid = uuid.to_str().context("non-UTF8 GPU UUID")?;
     let id = selected(uuid, &cfg, source)?;
     let output = output.context("no screencopy target")?;
-    let ctx = VulkanNv12Context::exclusive_video(id)?;
-    let mut encoder = Encoder::new(ctx.clone(), &cfg, pad)?;
-    let mut capture = screencopy(&ctx, &output, cfg.fps)?;
+    let sender = sender.for_vulkan_video(uuid);
+    let fps = cfg.fps;
+    let name = output.clone();
+    // The driver worker receives no sender, socket or session references.
+    // Only the session task can commit a completed access unit to the wire.
+    let mut worker = worker::Worker::start(move || {
+        let ctx = VulkanNv12Context::exclusive_video(id)?;
+        let mut encoder = Encoder::new(ctx.clone(), &cfg, pad)?;
+        let mut capture = screencopy(&ctx, &name, fps)?;
+        let mut cached = false;
+        let mut dirty = false;
+        let mut last = Instant::now() - Duration::from_secs(1);
+        Ok(move |(admit, force): (bool, bool)| {
+            if capture(&mut encoder.stream)? {
+                cached = true;
+                dirty = true;
+            }
+            if !admit
+                || !cached
+                || (!dirty
+                    && last.elapsed() < Duration::from_millis(if force { 100 } else { 1000 }))
+            {
+                return Ok(None);
+            }
+            let (au, key) = encoder.frame(force)?;
+            dirty = false;
+            last = Instant::now();
+            Ok(Some((au.to_vec(), key)))
+        })
+    })?;
     let mut index = sender.desktop_start_index();
     let mut previous = 0;
     let mut force = true;
-    let mut cached = false;
-    let mut dirty = false;
-    let mut last = Instant::now() - Duration::from_secs(1);
     let mut logged = false;
-    while !*stop.borrow() && stop.has_changed().is_ok() {
-        if capture(&mut encoder.stream)? {
-            dirty = true;
-            cached = true;
-        }
+    let mut deadline = Duration::from_secs(8);
+    loop {
         let ch = channel.load(Ordering::Acquire);
         force |= previous != ch;
         previous = ch;
         while keys.try_recv().is_ok() {
             force = true;
         }
-        if ch == 0 || !cached {
-            continue;
-        }
-        if let Some(link) = sender.video_network_feedback(&[ch]) {
+        let mut admit = ch != 0;
+        if admit && let Some(link) = sender.video_network_feedback(&[ch]) {
             force |= link.needs_idr;
-            if link.pending_frames > 0 {
-                continue;
-            }
+            admit = link.pending_frames == 0;
         }
-        if !dirty && last.elapsed() < Duration::from_millis(if force { 100 } else { 1000 }) {
+        let Some(response) = worker.step((admit, force), &mut stop, deadline).await? else {
+            return Ok(());
+        };
+        deadline = Duration::from_secs(3);
+        let Some((au, key)) = response else {
             continue;
+        };
+        let packet = package_desktop_au_slice(format, index, &au);
+        if *stop.borrow() || stop.has_changed().is_err() {
+            return Ok(());
         }
-        let (au, key) = encoder.frame(force)?;
-        let packet = package_desktop_au_slice(format, index, au);
         if channel.load(Ordering::Acquire) != ch {
             force = true;
             continue;
         }
-        force = !sender.try_send_native_desktop_frame(ch, packet, key, cfg.fps);
+        force = !sender.try_send_vulkan_frame(ch, packet, key, fps)?;
         if !logged && !force {
             tracing::info!(%uuid,%output,bytes=au.len(),"Vulkan Video H.264 first AU queued");
             logged = true;
         }
         index = index.wrapping_add(1);
-        dirty = false;
-        last = Instant::now();
     }
-    Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,15 +340,6 @@ mod tests {
     }
 
     #[test]
-    fn require_sync_headers() {
-        assert!(validate(&[0, 0, 1, 0x67, 0, 0, 0, 1, 0x68, 0, 0, 1, 0x65], true).unwrap());
-        assert!(validate(&[0, 0, 1, 0x65], true).is_err());
-        assert!(validate(&[0, 0, 1, 0x41], true).is_err());
-        assert!(!validate(&[0, 0, 1, 0x41], false).unwrap());
-        assert!(validate(&[], false).is_err());
-    }
-
-    #[test]
     #[ignore = "requires NVIDIA Vulkan Video H.264 and PICO_VULKAN_VIDEO=GPU-UUID"]
     fn real_encode() -> Result<()> {
         let cfg = config();
@@ -375,7 +367,16 @@ mod tests {
                     );
                 }
             } else {
-                pixels.fill(i * 3);
+                // XRGB8888 is B,G,R,X in memory on little-endian Linux.
+                let bars = [
+                    [0, 0, 255, 255],
+                    [0, 255, 0, 255],
+                    [255, 0, 0, 255],
+                    [i * 3, i * 3, i * 3, 255],
+                ];
+                for (j, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+                    pixel.copy_from_slice(&bars[(j % 640) / 160]);
+                }
                 encoder.stream.convert_shm(
                     &pixels,
                     cfg.width,

@@ -215,6 +215,11 @@ fn prefer_screencopy() -> bool {
         })
 }
 
+// Only the Vulkan path can honor explicit NVENC UUIDs. GStreamer still requires automatic selection.
+pub(crate) fn native_nvenc_device(device: Option<&str>) -> bool {
+    device.is_none_or(|id| super::nvidia_budget::parse_nvml_uuid(id).is_some())
+}
+
 // On hybrid NVIDIA laptops niri's PipeWire DMA-BUF path avoids wf-recorder's
 // SHM/NVENC path. Keep explicit capture choices and a compatibility opt-out.
 fn native_desktop_requested() -> bool {
@@ -609,6 +614,60 @@ fn dmabuf_args(
     args
 }
 
+// Return the feedback receiver and cursor only for an actual encoder fallback.
+// While a connector is missing, release GPU/worker resources between probes.
+#[cfg(native_qsv)]
+async fn run_qsv_until_fallback(
+    output: &str,
+    sender: &PeerSender,
+    channel: &AtomicU8,
+    stop: &mut watch::Receiver<bool>,
+    mut keyframes: mpsc::Receiver<()>,
+    mut index: u32,
+    attempt: impl FnOnce(&mut mpsc::Receiver<()>, &mut u32) -> anyhow::Result<()>
+        + Clone + Send + 'static,
+) -> Option<(mpsc::Receiver<()>, u32)> {
+    let initial_delay = Duration::from_millis(250);
+    let mut delay = initial_delay;
+    loop {
+        if *stop.borrow() || stop.has_changed().is_err() { return None; }
+        let run = attempt.clone();
+        let start = index;
+        let worker = tokio::task::spawn_blocking(move || {
+            let result = run(&mut keyframes, &mut index);
+            (result, keyframes, index)
+        }).await;
+        let err;
+        (err, keyframes, index) = match worker {
+            Ok((Ok(()), _, _)) => return None,
+            Ok((Err(err), rx, next)) => (err, rx, next),
+            Err(err) => {
+                warn!(%output, %err, "QSV desktop worker failed");
+                return None;
+            }
+        };
+        if *stop.borrow() || stop.has_changed().is_err() { return None; }
+        if !super::native_qsv::waiting_for_output(&err) {
+            warn!(%output, %err, "QSV DMA-BUF unavailable; falling back to external encoder");
+            return Some((keyframes, index));
+        }
+        // A completed pipeline joins before we invalidate its admission tag.
+        if start != index { delay = initial_delay; }
+        if delay == initial_delay {
+            if !sender.pause_desktop_encoder(channel.load(Ordering::Acquire)) {
+                return None;
+            }
+            info!(%output, %err, "waiting for same desktop connector");
+        }
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|quit| *quit) => return None,
+            _ = tokio::time::sleep(delay) => {}
+        }
+        delay = (delay * 2).min(Duration::from_secs(4));
+    }
+}
+
 /// Spawn a desktop video streaming task sending frames on `video_channel` (updated dynamically
 /// when the HMD returns its remote RX channel in `SetStreamingSessionParamResponse`).
 #[allow(clippy::too_many_arguments)]
@@ -633,25 +692,21 @@ pub fn spawn_desktop_video_streamer(
     tokio::spawn(async move {
         let measuring = sender.benchmark_origin.is_some();
         let managed_target = vdisp_mgr.screencopy_target(&display_id);
-        // Explicit experimental desktop mode is strict: even an unsupported
-        // build/device must not turn a Vulkan Video trial into an NVENC run.
-        if !measuring && let Some(uuid) = std::env::var_os("PICO_VULKAN_VIDEO") {
+        // The service snapshots and validates the strict target before any
+        // Auto probes. Benchmark sinks have no desktop generation or route.
+        if let Some((uuid, _)) = &sender.strict_video {
             #[cfg(feature = "vulkan-video")]
-            {
-                let result = tokio::task::spawn_blocking(move || super::vulkan_video::run(
-                    uuid, managed_target.or(physical_output), cfg, capture_source, pad_right,
-                    sender, video_channel, package_type, stop_rx, keyframe_rx,
-                )).await;
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => warn!(%display_id, error = %e, "strict Vulkan Video stopped"),
-                    Err(e) => warn!(%display_id, error = %e, "Vulkan Video worker failed"),
-                }
-            }
+            let result = tokio::spawn(super::vulkan_video::run(
+                uuid.clone().into(), managed_target.or(physical_output), cfg, capture_source, pad_right,
+                sender.clone(), video_channel, package_type, stop_rx.clone(), keyframe_rx,
+            )).await.map_err(anyhow::Error::from).and_then(|r| r);
             #[cfg(not(feature = "vulkan-video"))]
-            {
-                let _ = uuid;
-                warn!(%display_id, "PICO_VULKAN_VIDEO requires --features vulkan-video");
+            let result: anyhow::Result<()> = Err(anyhow::anyhow!(
+                "Vulkan Video {uuid} requires --features vulkan-video"));
+            if !*stop_rx.borrow() && stop_rx.has_changed().is_ok() {
+                let reason = result.err().map_or_else(
+                    || "encoder exited unexpectedly".to_owned(), |err| format!("{err:#}"));
+                sender.report_desktop_failure(display_id, reason);
             }
             return;
         }
@@ -686,29 +741,25 @@ pub fn spawn_desktop_video_streamer(
             && !std::env::var("PICO_NATIVE_SHM_OUTPUTS").is_ok_and(|names|
                 names.split(',').any(|name| name.trim() == output))
         {
-            let (config, tx, ch, stop) = (cfg.clone(), sender.for_desktop_encoder(EncoderBackend::Qsv, cfg.device.as_deref()), video_channel.clone(), stop_rx.clone());
-            let worker = tokio::task::spawn_blocking(move || {
-                let result = super::native_qsv::run(&output, &config, pad_right, tx, ch,
-                    package_type, stop, &mut keyframe_rx, &mut frame_index);
-                (result, keyframe_rx, frame_index)
-            }).await;
-            match worker {
-                Ok((Ok(()), _, _)) => return,
-                Ok((Err(err), rx, next)) => {
-                    if *stop_rx.borrow() || stop_rx.has_changed().is_err() { return; }
-                    warn!(%display_id, %err, "QSV DMA-BUF unavailable; falling back to external encoder");
-                    keyframe_rx = rx;
-                    frame_index = next;
-                }
-                Err(err) => {
-                    warn!(%display_id, %err, "QSV desktop worker failed");
-                    return;
-                }
-            }
+            let sender_qsv = sender.clone();
+            let config = cfg.clone();
+            let ch = video_channel.clone();
+            let stop = stop_rx.clone();
+            let name = output.clone();
+            let Some((rx, next)) = run_qsv_until_fallback(
+                &output, &sender, &video_channel, &mut stop_rx, keyframe_rx, frame_index,
+                move |rx, index| super::native_qsv::run(
+                    &name, &config, pad_right,
+                    sender_qsv.for_desktop_encoder(EncoderBackend::Qsv, config.device.as_deref()),
+                    ch.clone(), package_type, stop.clone(), rx, index,
+                ),
+            ).await else { return; };
+            keyframe_rx = rx;
+            frame_index = next;
         }
         #[cfg(native_desktop)]
         if matches!(capture_source, CaptureSource::Auto | CaptureSource::Screencopy)
-            && cfg.device.is_none() && prefer_native_screencopy(cfg.backend) && !cfg.bit_depth_10
+            && native_nvenc_device(cfg.device.as_deref()) && prefer_native_screencopy(cfg.backend) && !cfg.bit_depth_10
             && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
             && let Some(output) = screencopy_output.as_ref() {
             let name = output.clone();
@@ -1904,7 +1955,7 @@ async fn run_gstreamer_pipewire_capture(
     let (out_w, out_h) = (cfg.width.max(2) & !1, cfg.height.max(2) & !1);
     let mut hdr_test_frame: Option<std::path::PathBuf> = None;
     #[cfg(native_desktop)]
-    let try_native = cfg.device.is_none() && native_desktop_requested()
+    let try_native = native_nvenc_device(cfg.device.as_deref()) && native_desktop_requested()
         && backend == EncoderBackend::Nvenc && !cfg.bit_depth_10 && (package_type.legacy_dynamic || !hdr_test_mode())
         && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
         && physical_output.as_ref().is_some_and(|name| {
@@ -2557,6 +2608,88 @@ async fn run_gstreamer_pipewire_capture(
 #[cfg(test)]
 mod direct_screencopy_tests {
     use super::*;
+
+    #[cfg(native_qsv)]
+    #[tokio::test]
+    async fn qsv_output_loss_unknown_then_absent_does_not_start_external_encoder() {
+        use crate::desktop::{native_qsv::OutputUnknown, native_screencopy::OutputUnavailable};
+        use std::sync::atomic::AtomicUsize;
+        let (_quit, mut stop) = watch::channel(false);
+        let peer = PeerSender::new(mpsc::channel(1).0, mpsc::channel(1).0, "test".into(), false);
+        let probes = Arc::new(AtomicUsize::new(0));
+        let count = probes.clone();
+        let result = run_qsv_until_fallback(
+            "test", &peer, &AtomicU8::new(3), &mut stop, mpsc::channel(1).1, 12, move |_, index| {
+                assert_eq!(*index, 12);
+                match count.fetch_add(1, Ordering::Relaxed) {
+                    0 => Err(anyhow::anyhow!("IPC error").context(OutputUnknown)),
+                    1 => Err(OutputUnavailable.into()),
+                    _ => anyhow::bail!("output present; genuine encoder error"),
+                }
+            },
+        ).await;
+        assert_eq!(probes.load(Ordering::Relaxed), 3);
+        assert_eq!(result.unwrap().1, 12);
+    }
+
+    #[cfg(native_qsv)]
+    #[tokio::test]
+    async fn qsv_output_loss_resumes_same_stream_then_allows_encoder_fallback() {
+        use crate::desktop::native_screencopy::OutputUnavailable;
+        use crate::transport::tcp::DesktopEncoderObservation;
+        let format = VideoPacketFormat { kind: PackageType::KDynamic, legacy_dynamic: true };
+        let (tx, mut rx) = mpsc::channel(4);
+        let peer = PeerSender::new(mpsc::channel(1).0, tx, "test".into(), false)
+            .observing_desktop_encoder(DesktopEncoderObservation::new(format));
+        let worker = peer.clone();
+        let (_quit, mut stop) = watch::channel(false);
+        let (force, requests) = mpsc::channel(1);
+        force.send(()).await.unwrap();
+        let (mut requests, next) = run_qsv_until_fallback(
+            "test", &peer, &AtomicU8::new(3), &mut stop, requests, 1, move |_, index| {
+                let tx = worker.for_desktop_encoder(EncoderBackend::Qsv, None);
+                let packet = Bytes::copy_from_slice(&index.to_be_bytes());
+                if *index == 1 {
+                    assert!(tx.try_send_native_desktop_frame(3, packet, true, 90));
+                    *index += 1;
+                    return Err(OutputUnavailable.into());
+                }
+                assert!(!tx.try_send_native_desktop_frame(3, packet.clone(), false, 90));
+                assert!(tx.try_send_native_desktop_frame(3, packet, true, 90));
+                *index += 1;
+                anyhow::bail!("independent encoder error")
+            },
+        ).await.unwrap();
+        assert_eq!(next, 3);
+        assert!(requests.try_recv().is_ok());
+        for n in 1..=2_u32 {
+            let packet = rx.try_recv().unwrap();
+            assert_eq!(packet.channel, 3);
+            assert_eq!(packet.payload[..], n.to_be_bytes());
+        }
+    }
+
+    #[cfg(native_qsv)]
+    #[tokio::test]
+    async fn qsv_output_loss_stop_cancels_backoff_without_fallback() {
+        let (quit, mut stop) = watch::channel(false);
+        let peer = PeerSender::new(mpsc::channel(1).0, mpsc::channel(1).0, "test".into(), false);
+        let (notify, mut started) = mpsc::channel(1);
+        let ch = AtomicU8::new(3);
+        let retry = run_qsv_until_fallback(
+            "test", &peer, &ch, &mut stop, mpsc::channel(1).1, 1, move |_, _| {
+                notify.try_send(()).unwrap();
+                Err(super::super::native_screencopy::OutputUnavailable.into())
+            },
+        );
+        let (result, ()) = tokio::join!(retry, async {
+            started.recv().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            quit.send(true).unwrap();
+        });
+        assert!(result.is_none());
+        assert!(started.try_recv().is_err());
+    }
 
     #[test]
     fn desktop_restart_raw_requires_a_codec_specific_sync_picture() {

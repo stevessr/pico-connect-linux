@@ -187,7 +187,7 @@ struct Worker {
 impl Worker {
     fn run(&mut self) -> Result<()> {
         let output = match &self.source { Source::Wayland(name) => name.clone(), Source::PipeWire(pw) => format!("pipewire:{}", pw.node_id) };
-        let ctx = VulkanNv12Context::shared_nvidia()?;
+        let ctx = VulkanNv12Context::shared_nvidia(self.cfg.device.as_deref())?;
         self.sender = self.sender.for_desktop_encoder(
             crate::media::encoder::EncoderBackend::Nvenc,
             Some(&super::nvidia_budget::nvml_uuid(ctx.device_uuid)),
@@ -755,7 +755,7 @@ mod live_bench_tests {
         frames: usize,
     ) -> Result<(f64, u64, u64, u64)> {
         use super::super::gbm::{DRM_FORMAT_XRGB8888, GbmDevice};
-        let ctx = VulkanNv12Context::shared_nvidia()?;
+        let ctx = VulkanNv12Context::shared_nvidia(None)?;
         let codec_enum = match codec_id {
             1 => VideoCodecType::KH264,
             2 => VideoCodecType::KH265,

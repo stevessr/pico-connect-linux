@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <chrono>
+#include <thread>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -123,12 +125,13 @@ struct Encoder {
     std::vector<uint8_t> headers, access_unit;
     Surface source, dpb;
     Commands copy, video;
-    VkFence finished{};
+    VkFence fences[2]{}; // copy, encode
+    uint32_t submitted = 0;
     VkSemaphore ready{};
     VkExtent2D visible{}, extent{};
     uint32_t frame_num{};
     uint16_t idr_id{};
-    bool first = true, pending = false;
+    bool first = true;
     StdVideoEncodeH264ReferenceInfo last{};
     uint32_t previous_slot = 1;
     VkVideoEncodeRateControlLayerInfoKHR layer{VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_LAYER_INFO_KHR};
@@ -151,13 +154,20 @@ struct Encoder {
     ~Encoder() {
         if (!d)
             return;
-        // Only the failed-submit/wait path may still have pending work.
-        // Vulkan objects cannot be destroyed under a submitted command buffer.
-        if (pending)
-            vkDeviceWaitIdle(d);
+        // The session has already detached on timeout. Its bounded worker
+        // retains all objects, including the borrowed compute buffer. A failed
+        // second submission leaves only the copy fence valid to wait on.
+        while (submitted) {
+            auto rc = vkWaitForFences(d, submitted, fences, VK_TRUE, 100000000ull);
+            if (rc == VK_SUCCESS || rc == VK_ERROR_DEVICE_LOST)
+                submitted = 0;
+            else if (rc != VK_TIMEOUT)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
         vkDestroyCommandPool(d, video.pool, nullptr);
         vkDestroyCommandPool(d, copy.pool, nullptr);
-        vkDestroyFence(d, finished, nullptr);
+        for (auto f : fences)
+            vkDestroyFence(d, f, nullptr);
         vkDestroySemaphore(d, ready, nullptr);
         vkDestroyQueryPool(d, feedback, nullptr);
         if (mapped)
@@ -307,6 +317,11 @@ struct Encoder {
         rate.initialVirtualBufferSizeInMs = 50;
         VkExtensionProperties std_version{VK_STD_VULKAN_VIDEO_CODEC_H264_ENCODE_EXTENSION_NAME,
                                           VK_STD_VULKAN_VIDEO_CODEC_H264_ENCODE_SPEC_VERSION};
+        // VUID-VkVideoSessionCreateInfoKHR-pStdHeaderVersion-07190/07191.
+        require(std::strncmp(std_version.extensionName, caps.stdHeaderVersion.extensionName,
+                             VK_MAX_EXTENSION_NAME_SIZE) == 0 &&
+                    std_version.specVersion <= caps.stdHeaderVersion.specVersion,
+                "incompatible driver H.264 standard header name/version");
         VkVideoSessionCreateInfoKHR ci{VK_STRUCTURE_TYPE_VIDEO_SESSION_CREATE_INFO_KHR};
         ci.queueFamilyIndex = h.encode_family;
         ci.pVideoProfile = &profile;
@@ -356,7 +371,8 @@ struct Encoder {
         VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         VK_TRY(vkCreateSemaphore(d, &si, nullptr, &ready));
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        VK_TRY(vkCreateFence(d, &fi, nullptr, &finished));
+        for (auto &f : fences)
+            VK_TRY(vkCreateFence(d, &fi, nullptr, &f));
     }
 
     void parameters(StdVideoH264LevelIdc level) {
@@ -548,23 +564,24 @@ struct Encoder {
         dep.pMemoryBarriers = &host;
         barrier(cmd, &dep);
         VK_TRY(vkEndCommandBuffer(cmd));
-        VK_TRY(vkResetFences(d, 1, &finished));
+        VK_TRY(vkResetFences(d, 2, fences));
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &copy.cmd;
         submit.signalSemaphoreCount = 1;
         submit.pSignalSemaphores = &ready;
-        VK_TRY(vkQueueSubmit(copy.queue, 1, &submit, VK_NULL_HANDLE));
-        pending = true;
+        VK_TRY(vkQueueSubmit(copy.queue, 1, &submit, fences[0]));
+        submitted = 1;
         VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         submit.signalSemaphoreCount = 0;
         submit.waitSemaphoreCount = 1;
         submit.pWaitDstStageMask = &stage;
         submit.pWaitSemaphores = &ready;
         submit.pCommandBuffers = &video.cmd;
-        VK_TRY(vkQueueSubmit(video.queue, 1, &submit, finished));
-        VK_TRY(vkWaitForFences(d, 1, &finished, VK_TRUE, 2000000000ull));
-        pending = false;
+        VK_TRY(vkQueueSubmit(video.queue, 1, &submit, fences[1]));
+        submitted = 2;
+        VK_TRY(vkWaitForFences(d, submitted, fences, VK_TRUE, 2000000000ull));
+        submitted = 0;
         struct {
             uint32_t offset, size;
             VkQueryResultStatusKHR status;

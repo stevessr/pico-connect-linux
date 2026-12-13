@@ -30,18 +30,26 @@ expected = [(1, "I") if i in (0, 60, 62) else (0, "P") for i in range(64)]
 actual = [(f["key_frame"], f["pict_type"]) for f in info["frames"]]
 if expected != actual:
     sys.exit(f"Unexpected GOP: {actual}")
-luma = subprocess.check_output(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", path,
-    "-vf", "extractplanes=y", "-fps_mode", "passthrough", "-f", "rawvideo", "-"])
+yuv = subprocess.check_output(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", path,
+    "-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-f", "rawvideo", "-"])
 size = 640 * 358
-if len(luma) != size * 64:
+frame_size = size * 3 // 2
+if len(yuv) != frame_size * 64:
     sys.exit("Wrong decoded payload size")
 if "PICO_VK_TEST_SCREEN" in os.environ:
     print("64 live screencopy frames decoded; metadata and IDR positions verified")
     sys.exit(0)
+# Limited BT.709 reference Y, U, V. Check both edges of the visible
+# rectangle as well as interior pixels, away from bar boundaries.
 for i in range(64):
-    actual = sum(luma[i*size:(i+1)*size]) / size
-    target = 16 + 219 * (i*3) / 255
-    if abs(actual - target) > 4:
-        sys.exit(f"Frame {i}: luma {actual:.2f}, expected {target:.2f}")
-print("64 Vulkan Video frames decoded, including SPS crop, BT.709 range and IDR recovery")
+    bars = [(63, 102, 240), (173, 42, 26), (32, 240, 118), (16 + 219 * (i*3) / 255, 128, 128)]
+    for plane, (offset, width, height) in enumerate([(0,640,358), (size,320,179), (size*5//4,320,179)]):
+        for b, values in enumerate(bars):
+            for row in [0, height//2, height-1]:
+                start = i*frame_size + offset + row*width + b*width//4 + 8
+                sample = yuv[start:start+width//4-16]
+                actual = sum(sample) / len(sample)
+                if abs(actual-values[plane]) > 6:
+                    sys.exit(f"Frame {i}, plane {plane}, bar {b}, row {row}: {actual:.2f}, expected {values[plane]:.2f}")
+print("64 frames decoded, including SPS crop, BT.709 Y/U/V bars and IDR recovery")
 PY

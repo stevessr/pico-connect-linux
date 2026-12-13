@@ -44,6 +44,8 @@ pub struct DeviceChoices {
     pub id: Option<String>,
     pub label: String,
     pub encoders: Vec<EncoderChoice>,
+    /// Separate from codec support: only the desktop NV12 compute pipeline.
+    pub desktop_vulkan: Option<bool>,
 }
 
 /// A fixed synthetic workload for comparing the FFmpeg paths. No desktop
@@ -224,6 +226,12 @@ pub(crate) struct Resolver {
     cache: std::collections::HashMap<Option<String>, Vec<EncoderChoice>>,
 }
 
+// Per-thread because the strict service test uses Tokio's current-thread runtime.
+#[cfg(all(test, feature = "vulkan-video"))]
+thread_local! {
+    pub(crate) static LEGACY_RESOLUTIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 impl Resolver {
     async fn supports(
         &mut self,
@@ -281,6 +289,8 @@ impl Resolver {
         id: Option<&str>,
         format: Format,
     ) -> anyhow::Result<(EncoderBackend, Option<String>)> {
+        #[cfg(all(test, feature = "vulkan-video"))]
+        LEGACY_RESOLUTIONS.with(|count| count.set(count.get() + 1));
         let fallback = resolve_gpu(backend, id)?;
         if backend != EncoderBackend::Auto {
             return Ok(fallback);
@@ -315,13 +325,52 @@ pub async fn resolve_for_format(
         .await
 }
 
+#[cfg(all(native_encoder_probe, native_desktop))]
+async fn desktop_vulkan(pci: &str) -> bool {
+    use std::ffi::{CString, c_char};
+    unsafe extern "C" {
+        fn pico_cuda_device_uuid(pci_id: *const c_char, out: *mut u8) -> bool;
+    }
+    let Ok(id) = CString::new(pci) else { return false };
+    // Optional and isolated: a slow Vulkan loader must not erase valid NVENC
+    // formats, stall stream startup, or spawn more workers on repeated scans.
+    static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let Ok(permit) = GATE.try_acquire() else { return false };
+    let scan = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut uuid = [0u8; 16];
+        if !unsafe { pico_cuda_device_uuid(id.as_ptr(), uuid.as_mut_ptr()) } {
+            return false;
+        }
+        match crate::desktop::vulkan_nv12::VulkanNv12Context::probe(uuid) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::debug!(?id, %err, "Desktop Vulkan NV12 pipeline not verified");
+                false
+            }
+        }
+    });
+    matches!(timeout(Duration::from_secs(3), scan).await, Ok(Ok(true)))
+}
+
+#[cfg(not(all(native_encoder_probe, native_desktop)))]
+async fn desktop_vulkan(_: &str) -> bool { false }
+
 async fn device_choices(gpu: Option<EncoderGpu>) -> DeviceChoices {
     let id = gpu.as_ref().map(|g| g.id.clone());
     let label = gpu
         .as_ref()
         .map_or_else(|| "CPU".to_owned(), |g| g.label.clone());
     let encoders = probe(gpu).await;
+    let desktop_vulkan = match id.as_deref() {
+        Some(pci) if encoders.iter().any(|e| e.backend == EncoderBackend::Nvenc
+            && e.formats.iter().any(|f| Format::ALL[..2].contains(f))) => {
+            Some(desktop_vulkan(pci).await)
+        }
+        _ => None,
+    };
     DeviceChoices {
+        desktop_vulkan,
         id,
         label,
         encoders,
@@ -391,6 +440,8 @@ mod tests {
     async fn cold_inventory_and_auto_use_native_queries() {
         let inventory = detect().await;
         let cpu = inventory.iter().find(|d| d.id.is_none()).unwrap();
+        assert_eq!(cpu.desktop_vulkan, None);
+        assert!(!desktop_vulkan("not-a-pci-address").await);
         assert!(
             cpu.encoders
                 .iter()

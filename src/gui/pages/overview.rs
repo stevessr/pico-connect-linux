@@ -312,12 +312,14 @@ fn telemetry(s: &Gui, k: &Kit) -> El {
                 s.encoder_picker.devices.as_ref()?.iter().find(|g| g.id.as_deref() == Some(id))
             }).map(|g| g.label.as_str());
             let name = cached.or(d.label.as_deref()).unwrap_or(s.t("GPU 未识别", "Unknown GPU"));
-            let label = match d.backend {
-                EncoderBackend::Qsv => format!("{name} · Intel QSV"),
-                EncoderBackend::Vaapi => format!("{name} · VA-API"),
-                EncoderBackend::Nvenc => format!("{name} · NVENC"),
-                EncoderBackend::Software => s.t("CPU · 软件编码", "CPU · Software encoding").to_owned(),
-                EncoderBackend::Auto => s.t("编码器未确认", "Encoder not confirmed").to_owned(),
+            use pico_connect_linux::media::gpu::DesktopEncoderApi::{Backend, VulkanVideo};
+            let label = match d.api {
+                VulkanVideo => format!("{name} · Vulkan Video"),
+                Backend(EncoderBackend::Qsv) => format!("{name} · Intel QSV"),
+                Backend(EncoderBackend::Vaapi) => format!("{name} · VA-API"),
+                Backend(EncoderBackend::Nvenc) => format!("{name} · NVENC"),
+                Backend(EncoderBackend::Software) => s.t("CPU · 软件编码", "CPU · Software encoding").to_owned(),
+                Backend(EncoderBackend::Auto) => s.t("编码器未确认", "Encoder not confirmed").to_owned(),
             };
             rows.push(line(&route.output, label));
         }
@@ -325,7 +327,7 @@ fn telemetry(s: &Gui, k: &Kit) -> El {
         rows.push(row_pad(muted(k, s.t("桌面编码设备：等待首帧", "Desktop encoder: waiting for a first frame"))));
     }
     let exclusively_non_nvidia_desktop = !st.host_desktop_encoders.is_empty()
-        && st.host_desktop_encoders.iter().all(|e| e.device.backend != pico_connect_linux::media::encoder::EncoderBackend::Nvenc)
+        && st.host_desktop_encoders.iter().all(|e| !e.device.nvidia())
         && !st.connected_peers.values().any(|p| p.vr_streaming);
     if !exclusively_non_nvidia_desktop
         && let Some(gpu) = &st.host_gpu_telemetry && gpu.sampled_at.elapsed().as_secs() < 3
