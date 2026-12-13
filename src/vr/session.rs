@@ -23,7 +23,7 @@ use tracing::{debug, info, trace, warn};
 use crate::media::dynamic_packet::{
     VideoPacketFormat, DynamicExtension, PicoDynamicHeader, PoseHeader,
 };
-use crate::media::encoder::{VideoEncoderConfig, is_keyframe_au, spawn_rate_controlled_encoder};
+use crate::media::encoder::{VideoEncoderConfig, is_vr_keyframe_au, spawn_rate_controlled_encoder};
 use crate::proto::ps_rpc::package_config::PackageType;
 use crate::proto::ps_rpc::pico_connect::{DevicePoseAdjustment, DevicePoseAdjustmentEvent};
 use crate::proto::ps_rpc::{
@@ -2893,6 +2893,10 @@ fn spawn_eye_encode_and_send(
                         break;
                     };
                     let tx_ch = video_channel.load(Ordering::Relaxed);
+                    if tx_ch != last_ch {
+                        last_ch = tx_ch;
+                        awaiting_idr = true;
+                    }
                     if tx_ch == 0 {
                         // the HMD has not bound this eye's stream yet
                         if !logged_unbound {
@@ -2901,15 +2905,9 @@ fn spawn_eye_encode_and_send(
                         }
                         continue;
                     }
-                    if tx_ch != last_ch {
-                        last_ch = tx_ch;
-                        awaiting_idr = true;
-                    }
-                    if awaiting_idr {
-                        if !is_keyframe_au(cfg.codec, &au) {
-                            continue;
-                        }
-                        awaiting_idr = false;
+                    let is_kf = is_vr_keyframe_au(cfg.codec, &au);
+                    if awaiting_idr && !is_kf {
+                        continue;
                     }
                     let t_ms = now_ms();
                     let t_ns = now_ns();
@@ -2943,7 +2941,6 @@ fn spawn_eye_encode_and_send(
                     let frame_index = meta.frame_index;
                     fallback_frame_index = frame_index.wrapping_add(1).max(1);
 
-                    let is_kf = is_keyframe_au(cfg.codec, &au);
                     let pkt = match package_type.kind {
                         PackageType::KDynamicExtension => {
                             let exts = [
@@ -2995,18 +2992,20 @@ fn spawn_eye_encode_and_send(
                             hdr.serialize_versioned(&au, package_type.legacy_dynamic)
                         }
                     };
-                    if !logged_first_sent {
+                    let bytes = pkt.len();
+                    let queued = sender.try_send_video_frame(tx_ch, pkt, is_kf);
+                    awaiting_idr = !queued;
+                    if queued && !logged_first_sent {
                         logged_first_sent = true;
-                        debug!(
+                        info!(
                             eye = eye_name,
                             channel = tx_ch,
                             frame_index,
-                            bytes = pkt.len(),
+                            bytes,
                             "{}",
-                            crate::i18n::tr("first VR eye video frame transmitted to HMD", "已向头显发送首帧 VR 眼图视频帧")
+                            crate::i18n::tr("first FFmpeg VR eye frame admitted to the send queue", "首帧 FFmpeg VR 眼图已进入发送队列")
                         );
                     }
-                    sender.try_send_video_frame(tx_ch, pkt, is_kf);
                 }
             }
         }
