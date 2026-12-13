@@ -3507,13 +3507,22 @@ async fn shm_fallback_pipeline_produces_hevc_access_units() {
     use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
     use crate::media::encoder::EncoderBackend;
     use crate::vr::steamvr_bridge::{SteamVrShmReader, SHM_HEADER_SIZE, SHM_MAGIC};
-    use std::os::unix::fs::FileExt;
+    use std::os::unix::fs::{DirBuilderExt, FileExt};
+
+    struct TestDir(std::path::PathBuf);
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     const EYE: usize = 128;
     const WIDTH: usize = EYE * 2;
     const STRIDE: usize = WIDTH * 4;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("vr-frames.shm");
+    let dir = std::env::temp_dir().join(format!("pico-shm-test-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let dir = TestDir(dir);
+    let path = dir.0.join("vr-frames.shm");
     let mut reader = SteamVrShmReader::open_path(&path).unwrap();
     let writer = std::fs::OpenOptions::new().write(true).open(path).unwrap();
     for (offset, value) in [
