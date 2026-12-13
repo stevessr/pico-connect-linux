@@ -550,6 +550,24 @@ impl Drop for ActiveQsvGuard {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("niri output status unknown")]
+pub(super) struct OutputUnknown;
+
+pub(super) fn waiting_for_output(err: &anyhow::Error) -> bool {
+    err.is::<OutputUnavailable>() || err.is::<OutputUnknown>()
+}
+
+// A failed query is not evidence of an encoder failure or a missing connector.
+// Use a single snapshot for availability, transform and refresh.
+fn active_layout(output: &str, stop: &watch::Receiver<bool>) -> Result<super::niri::Layout> {
+    let layout = tokio::runtime::Handle::current()
+        .block_on(super::niri::Layout::query_for_capture(stop))
+        .context(OutputUnknown)?;
+    ensure!(layout.output_enabled(output), OutputUnavailable);
+    Ok(layout)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     output: &str,
@@ -565,18 +583,11 @@ pub(super) fn run(
     if *stop.borrow() || stop.has_changed().is_err() {
         return Ok(());
     }
-    let niri_layout = super::niri::Layout::query().ok();
-    if niri_layout.as_ref().is_some_and(|layout| !layout.output_enabled(output)) {
-        return Err(OutputUnavailable.into());
-    }
+    let layout = active_layout(output, &stop)?;
     let _guard = ActiveQsvGuard::enter();
-    let output_refresh_mhz = niri_layout.as_ref().and_then(|l| l.output_refresh_mhz(output));
-    let transform = niri_layout
-        .as_ref()
-        .and_then(|l| l.output_transform(output).map(str::to_owned))
-        .or_else(|| super::backend::primary().output_transform(output))
-        .context("unknown transform")?;
-    let rotation = super::capture::native_transform(&transform).context("unsupported rotation")?;
+    let output_refresh_mhz = layout.output_refresh_mhz(output);
+    let transform = layout.output_transform(output).context(OutputUnknown)?;
+    let rotation = super::capture::native_transform(transform).context("unsupported rotation")?;
     with_native_retry(output, fast_mode(cfg, pad), &stop, |mode| {
         stream(
             output,
@@ -592,15 +603,14 @@ pub(super) fn run(
             keyframe,
             index,
         ).map_err(|err| {
-            // A disappeared connector may first surface as a generic
-            // screencopy failure. Only a positive absence is authoritative.
-            if !err.is::<OutputUnavailable>()
-                && !*stop.borrow()
-                && super::niri::Layout::query().is_ok_and(|layout| !layout.output_enabled(output))
-            {
-                err.context(OutputUnavailable)
-            } else {
-                err
+            // A generic screencopy failure can precede the Wayland removal.
+            // Retry another encoder only with positive evidence of a live output.
+            if waiting_for_output(&err) || *stop.borrow() || stop.has_changed().is_err() {
+                return err;
+            }
+            match active_layout(output, &stop) {
+                Ok(_) => err,
+                Err(status) => status,
             }
         })
     })
@@ -624,7 +634,7 @@ fn with_native_retry(
         match attempt(mode) {
             Ok(()) => return Ok(()),
             Err(_) if *stop.borrow() || stop.has_changed().is_err() => return Ok(()),
-            Err(err) if err.is::<OutputUnavailable>() => return Err(err),
+            Err(err) if waiting_for_output(&err) => return Err(err),
             Err(err) => {
                 tracing::warn!(%output, %err, ?mode, "retrying standard native QSV")
             }

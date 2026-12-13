@@ -106,7 +106,55 @@ impl Logical {
     }
 }
 
+// QSV workers own a stop watch. Do not let a stalled compositor pin a
+// blocking worker or wait for a full stdout pipe before draining it.
+#[cfg(native_qsv)]
+async fn capture_probe_output(
+    mut child: tokio::process::Child,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let result = tokio::select! {
+        biased;
+        _ = stop.wait_for(|quit| *quit) => Err(anyhow::anyhow!("display probe stopped")),
+        _ = tokio::time::sleep(timeout) => Err(anyhow::anyhow!("display probe timed out")),
+        result = async {
+            let stdout = child.stdout.take().context("missing niri stdout")?;
+            let mut bytes = Vec::new();
+            stdout.take(LIMIT + 1).read_to_end(&mut bytes).await?;
+            ensure!(bytes.len() as u64 <= LIMIT, "niri output too large");
+            ensure!(child.wait().await?.success(), "niri msg outputs failed");
+            Ok(bytes)
+        } => result,
+    };
+    if result.is_err() {
+        // A cancelled read or wait does not terminate the child. Explicitly
+        // reap before the retry loop can launch a replacement.
+        let _ = child.start_kill();
+        child.wait().await.context("reaping niri probe")?;
+    }
+    result
+}
+
 impl Layout {
+    #[cfg(native_qsv)]
+    pub(super) async fn query_for_capture(stop: &tokio::sync::watch::Receiver<bool>) -> Result<Self> {
+        use std::{process::Stdio, time::Duration};
+        ensure!(!*stop.borrow() && stop.has_changed().is_ok(), "display probe stopped");
+        let child = tokio::process::Command::new("niri")
+            .args(["msg", "--json", "outputs"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("starting niri probe")?;
+        let bytes = capture_probe_output(child, stop.clone(), Duration::from_secs(2)).await?;
+        Ok(Self { outputs: serde_json::from_slice(&bytes).context("parsing niri outputs")? })
+    }
+
     pub(super) fn query() -> Result<Self> {
         let result = Command::new("niri")
             .args(["msg", "--json", "outputs"])
@@ -540,6 +588,39 @@ fn parse_cast_outputs(data: &[u8]) -> HashMap<u32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(native_qsv)]
+    #[tokio::test]
+    async fn capture_probe_drains_large_output_and_reaps_on_timeout_stop_and_close() {
+        use std::{process::Stdio, time::Duration};
+        use tokio::{process::Command, sync::watch, time::timeout};
+        let (_keep, stop) = watch::channel(false);
+        let child = Command::new("head").args(["-c", "262144", "/dev/zero"])
+            .stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let bytes = capture_probe_output(child, stop, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(bytes.len(), 262144);
+
+        for cancel in [None, Some(true), Some(false)] {
+            let (quit, stop) = watch::channel(false);
+            let child = Command::new("sleep").arg("30")
+                .stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+            let pid = child.id().unwrap() as libc::pid_t;
+            let deadline = if cancel.is_none() { Duration::from_millis(50) } else { Duration::from_secs(10) };
+            let probe = capture_probe_output(child, stop, deadline);
+            let (result, ()) = tokio::join!(timeout(Duration::from_secs(2), probe), async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                match cancel {
+                    Some(true) => quit.send(true).unwrap(),
+                    Some(false) => drop(quit),
+                    None => tokio::time::sleep(Duration::from_millis(100)).await,
+                }
+            });
+            let err = result.unwrap().unwrap_err();
+            assert!(err.to_string().contains(if cancel.is_some() { "stopped" } else { "timed out" }));
+            // Linux retains /proc entries for zombies until they are reaped.
+            assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+        }
+    }
+
     #[test]
     fn mixed_scale_rotated_and_disabled_outputs() {
         let layout = Layout {outputs:serde_json::from_str(r#"{

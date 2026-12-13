@@ -642,7 +642,7 @@ async fn run_qsv_until_fallback(
             }
         };
         if *stop.borrow() || stop.has_changed().is_err() { return None; }
-        if !err.is::<super::native_screencopy::OutputUnavailable>() {
+        if !super::native_qsv::waiting_for_output(&err) {
             warn!(%output, %err, "QSV DMA-BUF unavailable; falling back to external encoder");
             return Some((keyframes, index));
         }
@@ -652,7 +652,7 @@ async fn run_qsv_until_fallback(
             if !sender.pause_desktop_encoder(channel.load(Ordering::Acquire)) {
                 return None;
             }
-            info!(%output, "desktop output unavailable; waiting for same connector");
+            info!(%output, %err, "waiting for same desktop connector");
         }
         tokio::select! {
             biased;
@@ -2585,6 +2585,29 @@ async fn run_gstreamer_pipewire_capture(
 #[cfg(test)]
 mod direct_screencopy_tests {
     use super::*;
+
+    #[cfg(native_qsv)]
+    #[tokio::test]
+    async fn qsv_output_loss_unknown_then_absent_does_not_start_external_encoder() {
+        use crate::desktop::{native_qsv::OutputUnknown, native_screencopy::OutputUnavailable};
+        use std::sync::atomic::AtomicUsize;
+        let (_quit, mut stop) = watch::channel(false);
+        let peer = PeerSender::new(mpsc::channel(1).0, mpsc::channel(1).0, "test".into(), false);
+        let probes = Arc::new(AtomicUsize::new(0));
+        let count = probes.clone();
+        let result = run_qsv_until_fallback(
+            "test", &peer, &AtomicU8::new(3), &mut stop, mpsc::channel(1).1, 12, move |_, index| {
+                assert_eq!(*index, 12);
+                match count.fetch_add(1, Ordering::Relaxed) {
+                    0 => Err(anyhow::anyhow!("IPC error").context(OutputUnknown)),
+                    1 => Err(OutputUnavailable.into()),
+                    _ => anyhow::bail!("output present; genuine encoder error"),
+                }
+            },
+        ).await;
+        assert_eq!(probes.load(Ordering::Relaxed), 3);
+        assert_eq!(result.unwrap().1, 12);
+    }
 
     #[cfg(native_qsv)]
     #[tokio::test]
