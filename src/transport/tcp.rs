@@ -97,6 +97,9 @@ pub(crate) struct VideoNetworkFeedback {
     pub queue_age_us: u32,
     pub pending_frames: usize,
     pub needs_idr: bool,
+    pub audio_queue_age_us: u32,
+    pub audio_dropped: u64,
+    pub audio_late_writes: u64,
 }
 
 /// Linux kernel `TCP_INFO` telemetry snapshot used for congestion detection on Wi-Fi links.
@@ -492,16 +495,18 @@ impl QueuedVideoQueue {
         None
     }
 
-    async fn pop_async(&self) -> Option<QueuedVideoPacket> {
+    // Wait without removing a frame: the socket admission check must be
+    // made AFTER the queue becomes ready, not before an unbounded idle wait.
+    async fn wait_pending(&self) -> bool {
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some(item) = self.try_pop() {
-                return Some(item);
-            }
             if self.closed.load(Ordering::Acquire) {
-                return None;
+                return false;
+            }
+            if self.inner.lock().unwrap().channels.values().any(|s| !s.items.is_empty()) {
+                return true;
             }
             notified.await;
         }
@@ -916,7 +921,15 @@ impl PeerSender {
 
     pub(crate) fn video_network_feedback(&self, channels: &[u8]) -> Option<VideoNetworkFeedback> {
         match &self.video_tx {
-            VideoTx::Managed(q) => Some(q.feedback(channels)),
+            VideoTx::Managed(q) => {
+                let mut feedback = q.feedback(channels);
+                if let Some(speaker) = &self.speaker {
+                    feedback.audio_queue_age_us = speaker.oldest_age_us(Instant::now());
+                    feedback.audio_dropped = speaker.dropped();
+                    feedback.audio_late_writes = speaker.late_writes();
+                }
+                Some(feedback)
+            }
             VideoTx::Mpsc(_) | VideoTx::Usb(_) => None,
         }
     }
@@ -1635,15 +1648,20 @@ async fn next_writable_video(
 ) -> std::io::Result<Option<QueuedVideoPacket>> {
     // This entire wait is inside the biased writer select. A newly ready
     // RPC or PCM packet cancels it before we remove a video AU from its queue.
-    loop {
+    while queue.wait_pending().await {
         writer.writable().await?;
         if video_can_start(speaker.recently_active(Instant::now()), tcp_unsent_bytes(raw_fd)) {
-            return Ok(queue.pop_async().await);
+            if let Some(packet) = queue.try_pop() {
+                return Ok(Some(packet));
+            }
+            // A producer may have retired or purged the queued frame.
+            continue;
         }
         // Only poll while a backed-up socket actually needs to drain.
         // No fixed delay on the healthy path, no busy spinning.
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
+    Ok(None)
 }
 
 async fn run_writer_half(
@@ -1684,7 +1702,13 @@ async fn run_writer_half(
                     break;
                 }
             },
-            _ = std::future::ready(()), if pending_eye.is_some() => {
+            ready = writer.writable(), if pending_eye.is_some() => {
+                if let Err(e) = ready {
+                    debug!(peer = %peer_addr, err = %e, "TCP stereo mate socket readiness failed");
+                    break;
+                }
+                // Keep stereo ordering; let ready RPC/PCM run while waiting
+                // for the mate's socket, but never drop an already-started pair.
                 let (pkt, since) = pending_eye.take().unwrap();
                 (pkt, Some(since), None)
             }
@@ -1748,7 +1772,7 @@ async fn run_writer_half(
                 }
                 continue;
             }
-            v = next_writable_video(&writer, raw_fd, &video_queue, &speaker) => match v {
+            v = next_writable_video(&writer, raw_fd, &video_queue, &speaker), if pending_eye.is_none() => match v {
                 Ok(Some(q)) => {
                     if q.enqueued_at.elapsed() > q.max_age {
                         let (extra, extra_bytes, _, global_resync) = video_queue.purge_after_dropped_frame(q.pkt.channel, q.packet_count());
@@ -1801,12 +1825,11 @@ async fn run_writer_half(
         let write_started = video_since.or(audio_since).map(|_| Instant::now());
         let write_res = tokio::select! {
             biased;
-            res = cancel_rx.changed() => {
-                if res.is_err() || *cancel_rx.borrow() {
-                    debug!(peer = %peer_addr, "{}", crate::i18n::tr("[reconnect-diag] cancelled in-flight TCP write", "[reconnect-diag] 已取消进行中的 TCP 写入"));
-                    break;
-                }
-                Ok(())
+            _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
+                // Never treat a false watch update as a completed partial
+                // frame. Only actual cancellation/close can abandon it.
+                debug!(peer = %peer_addr, "{}", crate::i18n::tr("[reconnect-diag] cancelled in-flight TCP write", "[reconnect-diag] 已取消进行中的 TCP 写入"));
+                break;
             }
             res = writer.write_all_buf(&mut frame) => res,
         };
@@ -1816,6 +1839,7 @@ async fn run_writer_half(
         }
         if let Some(since) = audio_since {
             let completed = Instant::now();
+            speaker.record_write(completed.saturating_duration_since(since));
             if tracing::enabled!(target: "pico_connect_linux::wire_audio", tracing::Level::TRACE) {
                 trace!(target: "pico_connect_linux::wire_audio",
                     channel = pkt.channel, bytes = pkt.payload.len(),
@@ -2771,6 +2795,18 @@ mod tests {
             assert_eq!(q.purge_if_stale(STALE_VIDEO_AGE).0, 1);
             assert_eq!(q.try_pop().unwrap().pkt.payload.as_ref(), &[8]);
         }
+    }
+
+    #[tokio::test]
+    async fn video_wait_is_cancel_safe_and_does_not_remove_frame() {
+        let q = QueuedVideoQueue::new();
+        assert!(tokio::time::timeout(Duration::from_millis(5), q.wait_pending()).await.is_err());
+        assert!(q.push_frame(TransportPacket { channel: 7, payload: Bytes::from_static(b"video") }, true));
+        assert!(q.wait_pending().await);
+        assert!(q.wait_pending().await);
+        assert_eq!(q.try_pop().unwrap().pkt.payload.as_ref(), b"video");
+        q.close();
+        assert!(!q.wait_pending().await);
     }
 
     #[test]

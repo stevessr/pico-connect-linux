@@ -70,6 +70,13 @@ impl AdaptiveBitrate {
         }
         let prev = self.previous.replace(f);
         let drops = prev.is_some_and(|p| f.dropped > p.dropped);
+        // Audio shares this TCP byte stream with video. Live queue age and
+        // cumulative write/drop counters catch short stalls missed by TCP_INFO.
+        let audio_loss = prev.is_some_and(|p| f.audio_dropped > p.audio_dropped);
+        let audio_late = prev.map_or(0, |p| f.audio_late_writes.saturating_sub(p.audio_late_writes));
+        let video_active = f.written > 0 || f.pending_frames > 0;
+        let audio_severe = video_active && (audio_loss || f.audio_queue_age_us >= 25_000 || audio_late >= 3);
+        let audio_busy = video_active && (audio_severe || f.audio_queue_age_us >= 15_000 || audio_late > 0);
         let fresh = link.is_fresh(now);
         let new_sample = fresh && prev.is_none_or(|p| p.link.sampled_at != link.sampled_at);
         if !fresh
@@ -82,7 +89,7 @@ impl AdaptiveBitrate {
             self.healthy = 0;
         }
         let stalled = f.queue_age_us >= 18_000 || skipped >= 4;
-        if !new_sample && !drops && !stalled {
+        if !new_sample && !drops && !stalled && !audio_busy {
             return None;
         }
 
@@ -105,12 +112,12 @@ impl AdaptiveBitrate {
             backlog && prev.is_some_and(|p| p.link.unsent_bytes >= NOTSENT_LOWAT_BYTES);
         let busy = stalled || (new_sample && f.delayed >= 3);
         let active = f.written > 0 || f.pending_frames > 0;
-        let severe = (drops && (self.stream == Stream::Stereo || inflated || busy))
+        let severe = audio_severe || (drops && (self.stream == Stream::Stereo || inflated || busy))
             || f.queue_age_us >= 35_000
             || (persistent && (inflated || busy))
             || (active && (retrans >= 4 || rtt >= 70_000));
         let mild =
-            drops || busy || (active && (persistent || rtt >= 45_000 || (inflated && retrans > 0)));
+            audio_busy || drops || busy || (active && (persistent || rtt >= 45_000 || (inflated && retrans > 0)));
         let old = self.current;
         if severe || mild {
             self.healthy = 0;
@@ -120,7 +127,9 @@ impl AdaptiveBitrate {
                 Stream::Desktop => {
                     // Keep a short quality cushion, but let sustained pressure
                     // break through it even without packet loss on lossless TCP.
-                    let floor = if self.pressure < 8 {
+                    let floor = if audio_severe {
+                        4_000
+                    } else if self.pressure < 8 {
                         (self.ceiling / 2).max(12_000)
                     } else if link.active_channels > 1 {
                         4_000
@@ -138,6 +147,7 @@ impl AdaptiveBitrate {
                 && !inflated
                 && retrans == 0
                 && !backlog
+                && f.audio_queue_age_us < 10_000
                 && f.written > 0
                 && f.delayed == 0
                 && f.queue_age_us < 8_000
@@ -244,6 +254,25 @@ mod tests {
             tick(&mut a, VideoNetworkFeedback { dropped: i, ..lost }, 5);
         }
         assert_eq!(a.current, 8_000);
+    }
+
+    #[test]
+    fn audio_loss_reduces_video_rate_even_when_tcp_info_looks_healthy() {
+        let mut a = AdaptiveBitrate::desktop(20_000);
+        let mut f = healthy();
+        assert_eq!(tick(&mut a, f, 0), None);
+        f.audio_dropped = 1;
+        assert_eq!(tick(&mut a, f, 0), Some(16_000));
+        f.audio_queue_age_us = 30_000;
+        for _ in 0..20 { tick(&mut a, f, 0); }
+        assert_eq!(a.current, 4_000);
+        f.audio_queue_age_us = 0;
+        for _ in 0..120 { tick(&mut a, f, 0); }
+        assert_eq!(a.current, 20_000);
+        // The cumulative counter is not interpreted as a new loss forever.
+        assert_eq!(tick(&mut a, f, 0), None);
+        f.audio_late_writes = 3;
+        assert_eq!(tick(&mut a, f, 0), Some(16_000));
     }
 
     #[test]

@@ -68,6 +68,7 @@ pub(super) struct SpeakerQueue {
     epoch: AtomicU64,
     dropped: AtomicU64,
     expired: AtomicU64,
+    late_writes: AtomicU64,
 }
 
 impl SpeakerQueue {
@@ -81,6 +82,23 @@ impl SpeakerQueue {
 
     pub(super) fn expired(&self) -> u64 {
         self.expired.load(Ordering::Relaxed)
+    }
+
+    // These counters are monotonic for the peer lifetime; ABR samples deltas.
+    pub(super) fn late_writes(&self) -> u64 {
+        self.late_writes.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn record_write(&self, elapsed: Duration) {
+        if elapsed >= Duration::from_millis(20) {
+            self.late_writes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn oldest_age_us(&self, now: Instant) -> u32 {
+        self.pending.lock().unwrap().items.front().map_or(0, |(at, _)| {
+            now.saturating_duration_since(*at).as_micros().min(u128::from(u32::MAX)) as u32
+        })
     }
 
     pub(super) fn recently_active(&self, now: Instant) -> bool {
@@ -245,6 +263,22 @@ mod tests {
         q.reset();
         assert!(q.push(q.epoch(), original.clone()));
         assert_eq!(q.pop(Instant::now()).unwrap().payload, original.payload);
+    }
+
+    #[test]
+    fn audio_pressure_reports_live_age_and_completed_write_delay() {
+        let q = SpeakerQueue::default();
+        let packet = TransportPacket { channel: 3, payload: Bytes::from_static(b"pcm") };
+        assert!(q.push(q.epoch(), packet));
+        assert!(q.oldest_age_us(Instant::now() + Duration::from_millis(25)) >= 25_000);
+        q.record_write(Duration::from_millis(19));
+        q.record_write(Duration::from_millis(20));
+        q.record_write(Duration::from_millis(40));
+        assert_eq!(q.late_writes(), 2);
+        assert!(q.pop(Instant::now()).is_some());
+        assert_eq!(q.oldest_age_us(Instant::now()), 0);
+        q.reset();
+        assert_eq!(q.late_writes(), 2);
     }
 
     #[test]
