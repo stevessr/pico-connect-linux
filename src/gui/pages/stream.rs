@@ -121,6 +121,49 @@ const COLOR_MODES: [(&str, &str, &str); 4] = [
     ("natural", "自然", "Natural"),
 ];
 
+fn audio_device_manager(s: &Gui, k: &Kit) -> El {
+    use pico_connect_linux::media::audio::DeviceAction;
+    let current = s.audio_status;
+    let state = match (s.audio_pending, current) {
+        (Some(DeviceAction::Install), _) => s.t("安装中…", "Installing…"),
+        (Some(DeviceAction::Uninstall), _) => s.t("卸载中…", "Uninstalling…"),
+        (Some(DeviceAction::Auto(_)), _) => s.t("保存中…", "Saving…"),
+        (_, Some(d)) => match (d.speaker, d.mic) {
+            (true, true) if d.busy => s.t("串流使用中", "In use"),
+            (true, true) => s.t("已安装", "Installed"),
+            (false, false) => s.t("未安装", "Not installed"),
+            (true, false) => s.t("仅扬声器", "Speaker only"),
+            (false, true) => s.t("仅麦克风", "Microphone only"),
+        },
+        (_, None) if s.audio_error.is_some() => s.t("检测失败", "Check failed"),
+        _ => s.t("检测中…", "Checking…"),
+    };
+    let busy = s.audio_pending.is_some() || current.is_some_and(|d| d.busy) || s.demo;
+    let automatic = current.is_some_and(|d| d.automatic);
+    let actions = row().center_y().gap(8.0)
+        .child(muted(k, state))
+        .child(Button::new(s.t("安装", "Install"))
+            .variant(ButtonVariant::Outline)
+            .disabled(busy || current.is_none_or(|d| d.speaker && d.mic))
+            .on_press(|s: &mut Gui| s.audio_devices(DeviceAction::Install))
+            .build(k).key("audio-install"))
+        .child(Button::new(s.t("卸载", "Uninstall"))
+            .variant(ButtonVariant::Outline)
+            .disabled(busy || current.is_none_or(|d| !d.speaker && !d.mic))
+            .on_press(|s: &mut Gui| s.audio_devices(DeviceAction::Uninstall))
+            .build(k).key("audio-uninstall"));
+    let mut rows = col().w_full().child(explained(k, s.t("头显音频设备", "Headset audio devices"),
+        s.t("停止串流后恢复系统播放，保留虚拟设备。手动卸载会关闭自动安装。", "Restore system playback when streaming stops. Keep devices installed. Uninstall disables automatic installation."), actions));
+    if current.is_some() {
+        rows = rows.child(item(k, s.t("串流时自动安装", "Auto-install on demand"),
+            switch(k, automatic, move |s| s.audio_devices(DeviceAction::Auto(!automatic))).key("audio-auto")));
+    }
+    if let Some(error) = &s.audio_error {
+        rows = rows.child(crate::ui::row_pad(muted(k, error.clone())));
+    }
+    rows
+}
+
 pub fn show_wifi_cap(s: &Gui) -> bool {
     !s.modern_protocol() || s.cfg.uses_fixed_aadt(s.peer_name())
         || (s.cfg.app_version_name.is_none() && s.peer_name().is_none())
@@ -889,17 +932,7 @@ fn shared_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
                     s.push_audio_routing();
                 }),
             ),
-            crate::ui::item_row(
-                k,
-                s.t(
-                    "头显音频设备（断开后保留）",
-                    "Headset audio devices (kept after disconnect)",
-                ),
-                Button::new(s.t("移除", "Remove"))
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|s: &mut Gui| s.remove_headset_audio_devices())
-                    .build(k),
-            ),
+            audio_device_manager(s, k),
         ],
     );
 
