@@ -1,7 +1,7 @@
 //! Wayland GBM -> VA VPP -> QSV. All live GPU handles belong to one worker.
 use super::{
     capture::package_desktop_au_slice,
-    native_screencopy::{Capture, QsvFrame},
+    native_screencopy::{Capture, OutputUnavailable, QsvFrame},
 };
 use crate::{
     media::{
@@ -550,6 +550,24 @@ impl Drop for ActiveQsvGuard {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("niri output status unknown")]
+pub(super) struct OutputUnknown;
+
+pub(super) fn waiting_for_output(err: &anyhow::Error) -> bool {
+    err.is::<OutputUnavailable>() || err.is::<OutputUnknown>()
+}
+
+// A failed query is not evidence of an encoder failure or a missing connector.
+// Use a single snapshot for availability, transform and refresh.
+fn active_layout(output: &str, stop: &watch::Receiver<bool>) -> Result<super::niri::Layout> {
+    let layout = tokio::runtime::Handle::current()
+        .block_on(super::niri::Layout::query_for_capture(stop))
+        .context(OutputUnknown)?;
+    ensure!(layout.output_enabled(output), OutputUnavailable);
+    Ok(layout)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     output: &str,
@@ -562,15 +580,14 @@ pub(super) fn run(
     keyframe: &mut mpsc::Receiver<()>,
     index: &mut u32,
 ) -> Result<()> {
+    if *stop.borrow() || stop.has_changed().is_err() {
+        return Ok(());
+    }
+    let layout = active_layout(output, &stop)?;
     let _guard = ActiveQsvGuard::enter();
-    let niri_layout = super::niri::Layout::query().ok();
-    let output_refresh_mhz = niri_layout.as_ref().and_then(|l| l.output_refresh_mhz(output));
-    let transform = niri_layout
-        .as_ref()
-        .and_then(|l| l.output_transform(output).map(str::to_owned))
-        .or_else(|| super::backend::primary().output_transform(output))
-        .context("unknown transform")?;
-    let rotation = super::capture::native_transform(&transform).context("unsupported rotation")?;
+    let output_refresh_mhz = layout.output_refresh_mhz(output);
+    let transform = layout.output_transform(output).context(OutputUnknown)?;
+    let rotation = super::capture::native_transform(transform).context("unsupported rotation")?;
     with_native_retry(output, fast_mode(cfg, pad), &stop, |mode| {
         stream(
             output,
@@ -585,7 +602,17 @@ pub(super) fn run(
             &stop,
             keyframe,
             index,
-        )
+        ).map_err(|err| {
+            // A generic screencopy failure can precede the Wayland removal.
+            // Retry another encoder only with positive evidence of a live output.
+            if waiting_for_output(&err) || *stop.borrow() || stop.has_changed().is_err() {
+                return err;
+            }
+            match active_layout(output, &stop) {
+                Ok(_) => err,
+                Err(status) => status,
+            }
+        })
     })
 }
 
@@ -607,6 +634,7 @@ fn with_native_retry(
         match attempt(mode) {
             Ok(()) => return Ok(()),
             Err(_) if *stop.borrow() || stop.has_changed().is_err() => return Ok(()),
+            Err(err) if waiting_for_output(&err) => return Err(err),
             Err(err) => {
                 tracing::warn!(%output, %err, ?mode, "retrying standard native QSV")
             }
@@ -1504,6 +1532,13 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(modes, [fast, fallback]);
+        modes.clear();
+        let missing = with_native_retry("test", fast, &stop, |mode| {
+            modes.push(mode);
+            Err(OutputUnavailable.into())
+        });
+        assert!(missing.unwrap_err().is::<OutputUnavailable>());
+        assert_eq!(modes, [fast]);
         modes.clear();
         with_native_retry("test", fast, &stop, |mode| {
             modes.push(mode);

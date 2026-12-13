@@ -22,7 +22,9 @@ pub(crate) struct AdaptiveBitrate {
 
 impl AdaptiveBitrate {
     pub(crate) fn desktop(requested: u32) -> Self {
-        let ceiling = requested.clamp(2_000, 80_000);
+        // Session negotiation already applies the peer, USB and legacy defaults.
+        // Preserve an explicit higher host target on both native NVENC inputs.
+        let ceiling = requested.clamp(2_000, crate::session::MAX_DESKTOP_BITRATE_KBPS);
         Self::new(Stream::Desktop, ceiling, ceiling)
     }
 
@@ -193,6 +195,29 @@ mod tests {
             + TCP_INFO_POLL_INTERVAL;
         f.link.sampled_at = Some(now);
         a.update(f, skipped, now)
+    }
+
+    #[test]
+    fn desktop_abr_preserves_explicit_host_limits_across_pressure_and_recovery() {
+        use crate::session::desktop_target_kbps;
+        for (host, usb, target) in [
+            (30_000, false, 80_000),
+            (200_000, false, 200_000),
+            (1_000_000, false, 1_000_000),
+            (1_000_000, true, 20_000),
+        ] {
+            let negotiated = desktop_target_kbps(host, i32::MAX, usb, true, false);
+            let mut a = AdaptiveBitrate::desktop(negotiated);
+            assert_eq!((a.current, a.ceiling), (target, target));
+            tick(&mut a, healthy(), 0);
+            let stalled = VideoNetworkFeedback { queue_age_us: 40_000, ..healthy() };
+            assert_eq!(tick(&mut a, stalled, 5), Some(target * 80 / 100));
+            for _ in 0..1_000 {
+                tick(&mut a, healthy(), 0);
+                assert!(a.current <= target);
+            }
+            assert_eq!(a.current, target);
+        }
     }
 
     #[test]

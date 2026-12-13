@@ -242,6 +242,27 @@ fn rgb_device(device: Option<&str>) -> Option<[u8; 16]> {
     crate::media::encoder_probe::cuda_uuid(&gpu.id)
 }
 
+// A successful SHM upload does not guarantee a successful first encode.
+// Hold the current sample only until the first bitstream or the next capture
+// request, whichever comes first. Never replay a returned PipeWire buffer.
+#[derive(Default)]
+struct StartupSample(Option<(PwFrame, bool)>);
+
+impl StartupSample {
+    fn upload(&mut self, frame: PwFrame, inverted: bool, retain: bool,
+              send: impl FnOnce(&PwFrame) -> bool) -> Result<()> {
+        let ok = send(&frame);
+        if retain { self.0 = Some((frame, inverted)); }
+        anyhow::ensure!(ok, "NVENC RGB upload failed");
+        Ok(())
+    }
+
+    fn release(&mut self, cap: &ActiveCapture) {
+        self.0 = None;
+        if let ActiveCapture::PipeWire(p) = cap { unsafe { pico_pw_release(p.0) }; }
+    }
+}
+
 impl Worker {
     fn run(&mut self) -> Result<()> {
         let codec = match self.cfg.codec { VideoCodecType::KH264 => 1, VideoCodecType::KH265 => 2,
@@ -278,7 +299,8 @@ impl Worker {
         };
         // Look at the *negotiated* surface. Never force a compositor readback
         // for RGB when a working DMA-BUF path was negotiated.
-        let mut first = None;
+        let mut first = StartupSample::default();
+        let mut abr = AdaptiveBitrate::desktop(self.cfg.bitrate_kbps);
         if requested_limited && self.transform == 0 && self.pad == 0
             && input_override.unwrap_or(0) == 0
             && std::env::var_os("PICO_DESKTOP_RGB").is_none_or(|v| v != "0") {
@@ -294,17 +316,23 @@ impl Worker {
                 let abgr = rgb_input(&frame, &self.cfg, self.pad, self.transform, inverted,
                     cap.color(), requested_limited);
                 let pitch = frame.stride;
-                first = Some((frame, inverted));
+                first.0 = Some((frame, inverted));
                 if let Some(abgr) = abgr
                     && let Some(uuid) = dma_ctx.as_ref().map(|ctx| ctx.device_uuid)
                         .or_else(|| rgb_device(self.cfg.device.as_deref())) {
                     let enc = Encoder(unsafe { pico_nvenc_open_rgb(uuid.as_ptr(), self.cfg.width,
-                        self.cfg.height, pitch, self.cfg.fps, codec, self.cfg.bitrate_kbps, abgr.into()) });
+                        self.cfg.height, pitch, self.cfg.fps, codec, abr.current, abgr.into()) });
                     if !enc.0.is_null() {
-                        let result = self.stream(&mut cap, first.take(), Some((enc, uuid)), codec,
+                        let result = self.stream(&mut cap, &mut first, &mut abr, Some((enc, uuid)), codec,
                             requested_limited, input_override);
                         if result.is_ok() || !allow_vk || *self.stop.borrow() { return result; }
                         warn!(error=?result, "NVENC packed input failed; retrying with Vulkan NV12");
+                        // If the startup sample was already returned, re-open the same
+                        // output for an unconditional copy, not copy_with_damage.
+                        if first.0.is_none() && let Source::Wayland(name) = &self.source {
+                            cap = ActiveCapture::Wayland(super::native_screencopy::Capture::open(
+                                name, self.cfg.fps, false, false)?);
+                        }
                     } else {
                         debug!(abgr, "NVENC declined packed input on selected GPU");
                     }
@@ -314,15 +342,16 @@ impl Worker {
         }
         if *self.stop.borrow() || self.stop.has_changed().is_err() { return Ok(()); }
         if !allow_vk { bail!("native NVENC RGB unavailable; Vulkan conversion disabled"); }
-        self.stream(&mut cap, first, None, codec, requested_limited, input_override)
+        self.stream(&mut cap, &mut first, &mut abr, None, codec, requested_limited, input_override)
     }
 
-    fn stream(&mut self, cap: &mut ActiveCapture, mut first: Option<(PwFrame, bool)>,
+    #[allow(clippy::too_many_arguments)]
+    fn stream(&mut self, cap: &mut ActiveCapture, startup: &mut StartupSample, abr: &mut AdaptiveBitrate,
               rgb: Option<(Encoder, [u8;16])>, codec: u32, requested_limited: bool,
               input_override: Option<u32>) -> Result<()> {
         let output = match &self.source { Source::Wayland(name) => name.clone(), Source::PipeWire(pw) => format!("pipewire:{}", pw.node_id) };
         let mut input_color = None;
-        let mut abr = AdaptiveBitrate::desktop(self.cfg.bitrate_kbps);
+        let mut first = startup.0.take();
         // Declared before Encoder: the imported allocation must outlive
         // CUDA/NVENC registration. Pipeline is declared after Encoder and joins first.
         let mut secondary_vk:Option<VulkanNv12Stream>=None;
@@ -405,7 +434,9 @@ impl Worker {
         let mut ada_scaled_frames = 0u64;
         let mut dirty = false;
         let mut need_idr = true;
-        let mut last_channel = 0;
+        // A replacement encoder opens at the live rate. Keep the same ABR
+        // baseline; only a real subsequent channel rebind resets the rate.
+        let mut last_channel = self.channel.load(Ordering::Relaxed);
         let mut format = None;
         let mut imported = [HashMap::new(),HashMap::new()];
         let mut skipped: u64 = 0;
@@ -520,7 +551,10 @@ impl Worker {
             } else if let Some((initial, inverted)) = first.take() {
                 frame = initial;
                 (true, inverted)
-            } else { cap.next(&mut frame, if in_flight { 1 } else { 10 })? };
+            } else {
+                if startup.0.is_some() { startup.release(cap); }
+                cap.next(&mut frame, if in_flight { 1 } else { 10 })?
+            };
             if ready {
                 let target_slot=conversion_slot(zero_copy,in_flight,encoding_slot,latest_slot);
                 let vk = if target_slot == 1 { secondary_vk.as_mut() } else { primary.as_mut() };
@@ -631,8 +665,8 @@ impl Worker {
                         }
                     } else {
                         // NVENC consumes packed RGB; there is still one host-to-device upload.
-                        anyhow::ensure!(unsafe { pico_nvenc_upload_rgb(enc.0, frame.pixels, frame.len) } != 0,
-                            "NVENC RGB upload failed");
+                        startup.upload(frame, inverted, !cached_rgb_logged && self.cfg.nvenc_vulkan_fallback,
+                            |f| unsafe { pico_nvenc_upload_rgb(enc.0, f.pixels, f.len) != 0 })?;
                     }
                     let elapsed = convert_start.elapsed().as_micros();
                     pending_conversion_us = Some(elapsed.min(u128::from(u64::MAX)) as u64);
@@ -645,8 +679,8 @@ impl Worker {
                     cached = true;
                     dirty = true;
                 } else { skipped += 1; }
-                // Release source immediately after conversion, before encode or network send.
-                if let ActiveCapture::PipeWire(p) = &*cap { unsafe { pico_pw_release(p.0) }; }
+                // Only the first packed encode needs a rollback sample.
+                if startup.0.is_none() { startup.release(cap); }
             }
             if !cached && started.elapsed() > Duration::from_secs(5) { bail!("{}", crate::i18n::tr("native desktop capture startup timed out", "原生桌面采集启动超时")); }
             if in_flight {
@@ -691,7 +725,7 @@ impl Worker {
                 last_channel = channel;
                 need_idr = true;
                 let previous_rate = abr.current;
-                abr = AdaptiveBitrate::desktop(self.cfg.bitrate_kbps);
+                *abr = AdaptiveBitrate::desktop(self.cfg.bitrate_kbps);
                 last_channel_feedback = 0;
                 queue_skips = 0;
                 // Initial channel binding already uses the requested rate. Avoid
@@ -755,6 +789,7 @@ impl Worker {
                 self.cfg.codec,
             )?;
             let encode_elapsed = encode_start.elapsed().as_micros();
+            if startup.0.is_some() { startup.release(cap); }
             if primary.is_none() && !cached_rgb_logged {
                 info!(%output, gpu=%super::nvidia_budget::nvml_uuid(uuid), "NVENC packed RGB active (SHM → CUDA upload, no Vulkan conversion)");
                 cached_rgb_logged = true;
@@ -839,6 +874,25 @@ pub(super) async fn run_source(source: Source, cfg: VideoEncoderConfig, sender: 
 mod tests {
     use super::*;
     unsafe extern "C" { fn pico_pw_frame_size() -> usize; }
+    #[test]
+    fn static_shm_retries_same_sample_after_upload_or_first_encode_failure() {
+        let pixels = [7u8; 64 * 32 * 4];
+        for (upload_ok, allow_vk) in [(false, true), (true, true), (false, false)] {
+            let mut startup = StartupSample::default();
+            let frame = PwFrame { pixels: pixels.as_ptr(), len: pixels.len(), width: 64, height: 32,
+                stride: 256, fourcc: super::super::gbm::DRM_FORMAT_XRGB8888,
+                modifier: 0, offset: 0, fd: -1, damage: 1 };
+            let result = startup.upload(frame, false, allow_vk, |_| upload_ok)
+                .and_then(|_| -> Result<()> { bail!("injected first encode failure") });
+            assert!(result.is_err());
+            assert_eq!(startup.0.is_some(), allow_vk);
+            if allow_vk {
+                let (retry, inverted) = startup.0.take().expect("static source emits no second frame");
+                assert_eq!((retry.pixels, retry.len, inverted), (pixels.as_ptr(), pixels.len(), false));
+            }
+        }
+    }
+
     #[test]
     fn rgb_only_for_compatible_shm_surfaces() {
         use super::super::gbm::*;

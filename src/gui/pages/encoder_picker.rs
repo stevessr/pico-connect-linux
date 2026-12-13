@@ -216,23 +216,36 @@ fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
             vec![choices(s, k, None, EncoderBackend::Auto, &formats)],
         ));
         for device in devices {
-            let mut rows: Vec<_> = device
+            let rows: Vec<_> = device
                 .encoders
                 .iter()
                 .filter(|e| e.formats.iter().any(|&f| allowed(s, f)))
-                .map(|e| choices(s, k, device.id.as_ref(), e.backend, &e.formats))
+                .map(|e| {
+                    let line = choices(s, k, device.id.as_ref(), e.backend, &e.formats);
+                    let Some(ready) = device.desktop_vulkan else { return line };
+                    if e.backend != EncoderBackend::Nvenc || !e.formats.iter().any(|f| {
+                        !f.ten_bit && matches!(f.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
+                            && allowed(s, *f)
+                    }) {
+                        return line;
+                    }
+                    let (caption, hint) = if ready {
+                        (s.t("桌面 · Vulkan NV12 → NVENC", "Desktop · Vulkan NV12 → NVENC"),
+                         s.t("仅适用于兼容的采集方式和 8 位 AVC / HEVC，实际路径取决于采集源。",
+                             "Requires compatible capture and 8-bit AVC/HEVC. The active path depends on the source."))
+                    } else {
+                        (s.t("桌面 · Vulkan NV12 转换未确认", "Desktop · Vulkan NV12 conversion unverified"),
+                         s.t("仍可选择 NVENC。", "NVENC remains selectable."))
+                    };
+                    // Keep the caption inside the NVENC row, not across a group divider.
+                    col().w_full().child(line).child(
+                        col().w_full().px(12.0).pb(10.0).child(
+                            ui::muted(k, caption).w_full().wrap().help(hint)
+                                .key(format!("desktop-vulkan-{}", device.id.as_deref().unwrap_or_default())),
+                        ),
+                    )
+                })
                 .collect();
-            if !rows.is_empty() && let Some(ready) = device.desktop_vulkan {
-                let caption = if ready {
-                    s.t("桌面 · Vulkan NV12 转换可用 → NVENC（AVC / HEVC 8 位，取决于采集方式）",
-                        "Desktop · Vulkan NV12 conversion available → NVENC (8-bit AVC/HEVC, capture dependent)")
-                } else {
-                    s.t("桌面 · 未确认 Vulkan NV12 转换能力，仍可选择 NVENC",
-                        "Desktop · Vulkan NV12 conversion unverified; NVENC remains selectable")
-                };
-                rows.push(ui::muted(k, caption).wrap()
-                    .key(format!("desktop-vulkan-{}", device.id.as_deref().unwrap_or_default())));
-            }
             if !rows.is_empty() {
                 list = list.child(ui::group(k, &device.label, None, rows).key(format!(
                     "encoder-device-{}",
