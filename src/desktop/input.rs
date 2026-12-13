@@ -513,15 +513,31 @@ impl FlickTime {
     }
 }
 
-pub const FLICK_MIN_MS: u64 = 100;
+pub const FLICK_MIN_MS: u64 = 40;
 pub const FLICK_MAX_MS: u64 = 1500;
-const FLICK_DEFAULT_MS: u64 = 500;
+const FLICK_DEFAULT_MS: [u64; 2] = [220, 280];
+
+// Read the draft's single total as 44% outbound / 56% return. Keep the
+// aggregate unchanged even for the old minimum (100 ms) and odd totals.
+fn read_flick_limits<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[u64; 2], D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Limits { Stages([u64; 2]), Total(u64) }
+    Ok(match <Limits as serde::Deserialize>::deserialize(d)? {
+        Limits::Stages(pair) => pair.map(|ms| ms.clamp(FLICK_MIN_MS, FLICK_MAX_MS)),
+        Limits::Total(ms) => {
+            let ms = ms.clamp(100, 1500);
+            let outbound = (ms * 44 + 50) / 100;
+            [outbound, ms - outbound]
+        }
+    })
+}
 
 #[derive(Clone, Debug)]
 pub struct FlickCalibration {
     pub side: usize,
     deadline: Instant,
-    measured: std::sync::Arc<std::sync::OnceLock<u64>>,
+    measured: std::sync::Arc<std::sync::OnceLock<[u64; 2]>>,
 }
 
 impl FlickCalibration {
@@ -529,9 +545,9 @@ impl FlickCalibration {
         Self { side, deadline: Instant::now() + Duration::from_secs(10), measured: Default::default() }
     }
     pub fn expired(&self) -> bool { Instant::now() >= self.deadline }
-    pub fn measured_ms(&self) -> Option<u64> { self.measured.get().copied() }
-    pub fn suggested_ms(&self) -> Option<u64> {
-        Some((self.measured_ms()? + 50).clamp(FLICK_MIN_MS, FLICK_MAX_MS))
+    pub fn measured_ms(&self) -> Option<[u64; 2]> { self.measured.get().copied() }
+    pub fn suggested_ms(&self) -> Option<[u64; 2]> {
+        Some(self.measured_ms()?.map(|ms| (ms + 25).clamp(FLICK_MIN_MS, FLICK_MAX_MS)))
     }
 }
 
@@ -540,14 +556,18 @@ enum FlickPhase {
     #[default]
     WaitForCenter,
     Ready(FlickTime),
-    Moving { start: FlickTime, slot: Option<usize> },
+    Outbound(FlickTime),
+    Returning { start: FlickTime, peak: FlickTime, slot: usize },
+    // After a failed candidate, pass only live positions to the ordinary
+    // scroller. Do not replay suppressed samples or retry before neutral.
+    Scroll,
 }
 
 #[derive(Default)]
 struct StickFlick {
     enabled: bool,
     legacy_axes: bool,
-    window_ms: Option<u64>,
+    limits: Option<[u64; 2]>,
     phase: FlickPhase,
     last_source: Option<i64>,
     last_tap: Option<FlickTime>,
@@ -575,54 +595,67 @@ impl StickFlick {
         let (x, y) = map_joystick_axes(x, y, self.legacy_axes);
         let (ax, ay) = (x.abs(), y.abs());
         let extent = ax.max(ay);
-        let limit = if self.calibration.is_some() { FLICK_MAX_MS } else { self.window_ms.unwrap_or(FLICK_DEFAULT_MS) };
+        let [out_limit, back_limit] = if self.calibration.is_some() {
+            [FLICK_MAX_MS; 2]
+        } else {
+            self.limits.unwrap_or(FLICK_DEFAULT_MS)
+        };
         if extent <= 0.18 {
             let previous = std::mem::replace(&mut self.phase, Ready(now));
-            if let Moving { start, slot: Some(slot) } = previous {
-                let ms = now.elapsed(start)?;
-                // An entire nonzero source trace collapsed to one instant is not a timed flick.
-                if ms > limit || (now.source_ms > 0 && start.source_ms == now.source_ms) { return None; }
+            if let Returning { start, peak, slot } = previous {
+                let outbound = peak.elapsed(start)?;
+                let back = now.elapsed(peak)?;
+                if back > back_limit || (now.source_ms > 0 && start.source_ms == now.source_ms) {
+                    return None;
+                }
                 self.last_tap = Some(now);
                 if let Some(cal) = &self.calibration {
-                    if now.received < cal.deadline && ms > 0 { let _ = cal.measured.set(ms); }
+                    if outbound > 0 && back > 0 {
+                        let _ = cal.measured.set([outbound, back]);
+                    }
                     return None;
                 }
                 return Some(slot);
             }
             return None;
         }
-        let (start, mut slot) = match self.phase {
-            WaitForCenter => return None,
+        let start = match self.phase {
+            WaitForCenter | Scroll => return None,
             Ready(center) => {
                 if self.last_tap.and_then(|t| now.elapsed(t)).is_some_and(|ms| ms < 40) {
                     self.phase = WaitForCenter;
                     return None;
                 }
                 // Do not charge a long idle period to a device that suppresses identical samples.
-                let start = if now.received.saturating_duration_since(center.received) > Duration::from_millis(FLICK_MAX_MS) { now } else { center };
-                (start, None)
+                if now.received.saturating_duration_since(center.received) > Duration::from_millis(FLICK_MAX_MS) { now } else { center }
             }
-            Moving { start, slot } => (start, slot),
+            Outbound(start) => start,
+            Returning { peak, slot, .. } => {
+                // The first threshold crossing starts the return clock. Holding
+                // the stick at full travel cannot refresh the deadline.
+                if now.elapsed(peak).is_none_or(|ms| ms > back_limit)
+                    || (extent >= 0.55 && [y, -y, -x, x][slot - STICK_FIRST] < extent - 0.12)
+                {
+                    self.phase = Scroll;
+                }
+                return None;
+            }
         };
-        if now.elapsed(start).is_none_or(|ms| ms > limit) {
-            self.phase = WaitForCenter;
-            return None;
-        }
-        if let Some(dir) = slot {
-            if extent >= 0.55 && [y, -y, -x, x][dir - STICK_FIRST] < extent - 0.12 {
-                self.phase = WaitForCenter;
-                return None;
-            }
-        } else if extent >= 0.90 {
-            if (ax - ay).abs() < 0.12 {
-                self.phase = WaitForCenter;
-                return None;
-            }
+        self.phase = if now.elapsed(start).is_none_or(|ms| ms > out_limit) {
+            Scroll
+        } else if extent < 0.90 {
+            Outbound(start)
+        } else if (ax - ay).abs() < 0.12 {
+            Scroll
+        } else {
             let direction = if ay > ax { usize::from(y < 0.) } else { 2 + usize::from(x > 0.) };
-            slot = Some(STICK_FIRST + direction);
-        }
-        self.phase = Moving { start, slot };
+            Returning { start, peak: now, slot: STICK_FIRST + direction }
+        };
         None
+    }
+
+    fn allow_scroll(&self) -> bool {
+        !self.enabled || (self.calibration.is_none() && matches!(self.phase, FlickPhase::Scroll))
     }
 }
 
@@ -769,7 +802,9 @@ pub struct DesktopInputTuning {
     pub button_extras: [[Vec<u16>; 7]; 2],
     /// Independent opt-in; keep old profiles and the other hand scrolling.
     pub stick_flick: [bool; 2],
-    pub stick_flick_ms: u64,
+    /// [neutral to 90%, first 90% to neutral], in milliseconds.
+    #[serde(alias = "stick_flick_ms", deserialize_with = "read_flick_limits")]
+    pub stick_flick_limits_ms: [u64; 2],
     pub stick_flick_legacy_axes: bool,
     pub stick_bindings: [[Vec<u16>; 4]; 2],
     pub left_stick_enabled: bool,
@@ -793,7 +828,7 @@ impl Default for DesktopInputTuning {
             right_buttons: default_button_bindings(),
             button_extras: Default::default(),
             stick_flick: [false; 2],
-            stick_flick_ms: FLICK_DEFAULT_MS,
+            stick_flick_limits_ms: FLICK_DEFAULT_MS,
             stick_flick_legacy_axes: false,
             stick_bindings: Default::default(),
             left_stick_enabled: true, right_stick_enabled: true,
@@ -854,7 +889,7 @@ impl DesktopInputTuning {
     }
 
     pub fn normalized(mut self) -> Self {
-        self.stick_flick_ms = self.stick_flick_ms.clamp(FLICK_MIN_MS, FLICK_MAX_MS);
+        self.stick_flick_limits_ms = self.stick_flick_limits_ms.map(|v| v.clamp(FLICK_MIN_MS, FLICK_MAX_MS));
         let defaults = Self::default();
         self.scroll_speed = if self.scroll_speed.is_finite() { self.scroll_speed.clamp(0.1, 5.0) } else { defaults.scroll_speed };
         self.scroll_acceleration = if self.scroll_acceleration.is_finite() { self.scroll_acceleration.clamp(1.0, 10.0) } else { defaults.scroll_acceleration };
@@ -1490,7 +1525,7 @@ impl VirtualInputDevice {
             state.phase = FlickPhase::WaitForCenter;
             state.calibration = None;
             state.legacy_axes = tuning.stick_flick_legacy_axes;
-            state.window_ms = Some(tuning.stick_flick_ms);
+            state.limits = Some(tuning.stick_flick_limits_ms);
         }
         self.joystick.enabled = tuning.scroll_enabled;
         self.joystick.speed = tuning.scroll_speed;
@@ -1499,8 +1534,8 @@ impl VirtualInputDevice {
         self.joystick.swap_axes_override = tuning.swap_axes;
         self.joystick.deadzone = tuning.stick_deadzone;
         self.joystick.response_curve = tuning.stick_curve;
-        self.joystick.left_enabled = tuning.left_stick_enabled && !tuning.stick_flick[0];
-        self.joystick.right_enabled = tuning.right_stick_enabled && !tuning.stick_flick[1];
+        self.joystick.left_enabled = tuning.left_stick_enabled;
+        self.joystick.right_enabled = tuning.right_stick_enabled;
         self.controller_bindings = std::array::from_fn(|side| std::array::from_fn(|slot| {
             let codes = tuning.binding(side, slot);
             if codes == [BUTTON_NATIVE] { Vec::new() } else { codes }
@@ -2142,7 +2177,10 @@ impl VirtualInputDevice {
             self.ax_held |= bit;
             if self.press.is_some_and(|(p,..)|p==Press::Pending) {self.press=None;}
         } else {self.ax_held &= !bit;}
-        self.joystick.update_hand(hand, ev.active, hx, vy, now);
+        // Keep report freshness for the independent click watchdog even
+        // while a candidate owns the axes. Never replay a failed gesture.
+        let (sx, sy) = if self.flick[side].allow_scroll() { (hx, vy) } else { (0., 0.) };
+        self.joystick.update_hand(hand, ev.active, sx, sy, now);
         let (vx, vy) = self.joystick.pick_velocity(now);
         if vx == 0.0 && vy == 0.0 {
             self.joystick.reset_accel();
@@ -4967,21 +5005,21 @@ fn stick_flick_preserves_other_hand_scrolling_and_releases_click_on_rebind() {
 
 #[cfg(test)]
 #[test]
-fn stick_flick_total_window_and_source_order() {
+fn stick_flick_stage_limits_and_source_order() {
     let base = Instant::now();
     let trace = |limit, stamps: [i64; 4]| {
-        let mut f = StickFlick { enabled: true, window_ms: limit, ..Default::default() };
+        let mut f = StickFlick { enabled: true, limits: limit, ..Default::default() };
         let mut result = None;
         for (source_ms, x) in stamps.into_iter().zip([0., 0.90, 0.5, 0.]) {
             result = f.sample(true, x, 0., FlickTime { received: base, source_ms });
         }
         result
     };
-    assert_eq!(DesktopInputTuning::default().stick_flick_ms, 500);
-    assert_eq!(trace(None, [10, 400, 450, 510]), Some(STICK_FIRST + 3));
+    assert_eq!(DesktopInputTuning::default().stick_flick_limits_ms, [220, 280]);
+    assert_eq!(trace(None, [10, 230, 450, 510]), Some(STICK_FIRST + 3));
     assert_eq!(trace(None, [10, 30, 450, 511]), None);
-    assert_eq!(trace(Some(650), [10, 30, 450, 660]), Some(STICK_FIRST + 3));
-    assert_eq!(trace(Some(200), [10, 30, 50, 211]), None);
+    assert_eq!(trace(Some([20, 630]), [10, 30, 450, 660]), Some(STICK_FIRST + 3));
+    assert_eq!(trace(Some([20, 180]), [10, 30, 50, 211]), None);
     for stamps in [[10, 30, 70, 60], [10, 2100, 2150, 2200], [10; 4], [10, 50, 60, -1],
                    [i64::MAX - 3, i64::MAX - 2, i64::MAX, i64::MIN]] {
         assert_eq!(trace(None, stamps), None);
@@ -5002,7 +5040,7 @@ fn stick_flick_axes_both_hands_independent_of_scroll_protocol() {
                 dev.apply_input_tuning(&DesktopInputTuning {
                     stick_flick: [true; 2], stick_flick_legacy_axes: old_axes, ..Default::default()
                 });
-                for (timestamp_ms, scale) in [(1, 0.), (200, 0.99), (490, 0.), (500, 0.)] {
+                for (timestamp_ms, scale) in [(1, 0.), (210, 0.99), (490, 0.), (500, 0.)] {
                     dev.handle_controller_button(&ControllerButtonEvent {
                         hand_side: hand as i32, active: true, joystick_x: x * scale,
                         joystick_y: y * scale, timestamp_ms, ..Default::default()
@@ -5015,5 +5053,73 @@ fn stick_flick_axes_both_hands_independent_of_scroll_protocol() {
                 assert_eq!(keys, [(EV_KEY, key, 1), (EV_KEY, key, 0)]);
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stick_flick_migrates_single_window_once() {
+    for (total, expected) in [(100, [44, 56]), (500, [220, 280]), (801, [352, 449])] {
+        let old = serde_json::json!({"stick_flick_ms":total,"stick_flick":[true,false]});
+        let tuning: DesktopInputTuning = serde_json::from_value(old).unwrap();
+        assert_eq!(tuning.stick_flick_limits_ms, expected);
+        let saved = serde_json::to_value(&tuning).unwrap();
+        assert!(saved.get("stick_flick_ms").is_none());
+        assert_eq!(serde_json::from_value::<DesktopInputTuning>(saved).unwrap(), tuning);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stick_flick_timeout_restores_live_scroll_until_neutral_for_either_stage() {
+    use std::io::Read;
+    for hand in [SideType::KSideLeft, SideType::KSideRight] {
+        for (peak, late) in [(221, 222), (100, 381)] {
+            let (mut dev, mut capture) = emulated_input();
+            let tuning = DesktopInputTuning { stick_flick: [true; 2], ..Default::default() };
+            dev.apply_input_tuning(&tuning);
+            for (ms, joystick_x, scroll) in [
+                (0, 0., false), (50, 0.6, false), (peak, 1., peak > 220),
+                (late, 1., true), (late + 5, 0.75, true), (late + 10, 0., false),
+                (late + 100, 1., false), (late + 190, 0., false),
+            ] {
+                dev.handle_controller_button(&ControllerButtonEvent {
+                    hand_side: hand as i32, active: true, joystick_x,
+                    timestamp_ms: ms + 1, ..Default::default()
+                }, false);
+                assert_eq!(dev.joystick.pick_velocity(Instant::now()).0 > 0., scroll, "at {ms} ms");
+                dev.tick_joystick_scroll();
+            }
+            drop(dev);
+            let mut buf = Vec::new();
+            capture.read_to_end(&mut buf).unwrap();
+            let keys: Vec<_> = decode_reports(&buf).filter(|e| e.0 == EV_KEY).collect();
+            // Only the second, successful gesture emits a key.
+            assert_eq!(keys, [(EV_KEY, 106, 1), (EV_KEY, 106, 0)]);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stick_flick_calibration_measures_both_stages_without_taps_or_scroll() {
+    use std::io::Read;
+    for (side, hand) in [SideType::KSideLeft, SideType::KSideRight].into_iter().enumerate() {
+        let (mut dev, mut capture) = emulated_input();
+        let tuning = DesktopInputTuning { stick_flick: [true; 2], ..Default::default() };
+        let cal = FlickCalibration::new(side);
+        dev.configure_desktop_input(Some(&tuning), None, Some(cal.clone()));
+        for (timestamp_ms, joystick_x) in [(1, 0.), (401, 0.91), (600, 1.), (951, 0.)] {
+            dev.handle_controller_button(&ControllerButtonEvent {
+                hand_side: hand as i32, active: true, joystick_x, timestamp_ms, ..Default::default()
+            }, false);
+            assert_eq!(dev.joystick.pick_velocity(Instant::now()), (0., 0.));
+        }
+        assert_eq!(cal.measured_ms(), Some([400, 550]));
+        assert_eq!(cal.suggested_ms(), Some([425, 575]));
+        drop(dev);
+        let mut buf = Vec::new();
+        capture.read_to_end(&mut buf).unwrap();
+        assert!(!decode_reports(&buf).any(|e| e.0 == EV_KEY));
     }
 }

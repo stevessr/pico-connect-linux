@@ -747,10 +747,10 @@ impl Gui {
                 self.flick_calibration = None;
                 self.toast(self.t("桌面或摇杆已停用，测量取消", "Desktop or flicks disabled; measurement cancelled").to_owned(), false);
                 changed = true;
-            } else if let (Some(ms), Some(limit)) = (cal.measured_ms(), cal.suggested_ms()) {
-                self.cfg.desktop_input_tuning.as_mut().unwrap().stick_flick_ms = limit;
+            } else if let (Some([out, back]), Some(limit)) = (cal.measured_ms(), cal.suggested_ms()) {
+                self.cfg.desktop_input_tuning.as_mut().unwrap().stick_flick_limits_ms = limit;
                 self.flick_calibration = None;
-                self.toast(format!("{} {ms} ms → {} {limit} ms", self.t("实测", "Measured"), self.t("总时限", "Window")), true);
+                self.toast(format!("{} {out} → {} ms · {} {back} → {} ms", self.t("拨出", "Out"), limit[0], self.t("回中", "Back"), limit[1]), true);
                 changed = true;
             } else if cal.expired() {
                 self.flick_calibration = None;

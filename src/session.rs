@@ -7956,9 +7956,9 @@ mod refresh_cap_tests {
         session = session.with_desktop_input(rx);
         for (index, hand) in [SideType::KSideLeft, SideType::KSideRight, SideType::KSideLeft].into_iter().enumerate() {
             if index == 2 {
-                assert_eq!(cal.measured_ms(), Some(700));
-                tuning.stick_flick_ms = cal.suggested_ms().unwrap();
-                assert_eq!(tuning.stick_flick_ms, 750);
+                assert_eq!(cal.measured_ms(), Some([300, 400]));
+                tuning.stick_flick_limits_ms = cal.suggested_ms().unwrap();
+                assert_eq!(tuning.stick_flick_limits_ms, [325, 425]);
                 tuning.set_binding(0, STICK_FIRST + 3, &[30]);
                 tx.send_replace((Some(tuning.clone()), None, None));
                 let rx = session.desktop_input_rx.as_mut().unwrap();
@@ -7966,8 +7966,8 @@ mod refresh_cap_tests {
                 let settings = rx.borrow_and_update().clone();
                 session.apply_desktop_input(settings);
             }
-            let end = if index == 1 { 450 } else { 700 };
-            for (ms, joystick_x) in [(0, 0.), (300, 0.91), (end, 0.)] {
+            let (peak, end) = if index == 1 { (200, 450) } else { (300, 700) };
+            for (ms, joystick_x) in [(0, 0.), (peak, 0.91), (end, 0.)] {
                 let ev = ControllerButtonEvent {
                     active: true, hand_side: hand as i32, timestamp_ms: 1 + index as i64 * 1000 + ms,
                     joystick_x, ..Default::default()

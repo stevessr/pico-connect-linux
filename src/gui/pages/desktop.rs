@@ -158,14 +158,19 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
     let mut tuning = vec![];
     if let Some(t) = &c.desktop_input_tuning {
         if t.stick_flick.contains(&true) {
-            tuning.push(slider_item(k, s.t("快速拨动总时限", "Flick window"), "p4u-flick-ms",
-                t.stick_flick_ms as f32, 100.0..=1500.0, 10.0, format!("{} ms", t.stick_flick_ms),
-                |s,v,_| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.stick_flick_ms = v as u64; } }));
+            for (stage, (label, key)) in [
+                (s.t("拨出时限（中位 → 90%）", "Outward (center → 90%)"), "flick-out-ms"),
+                (s.t("回中时限（90% → 中位）", "Return (90% → center)"), "flick-back-ms"),
+            ].into_iter().enumerate() {
+                let ms = t.stick_flick_limits_ms[stage];
+                tuning.push(slider_item(k, label, key, ms as f32, 40.0..=1500.0, 5.0, format!("{ms} ms"),
+                    move |s,v,_| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.stick_flick_limits_ms[stage] = v as u64; } }));
+            }
             for (side, enabled) in t.stick_flick.into_iter().enumerate() {
                 if !enabled || s.flick_calibration.as_ref().is_some_and(|c| c.side != side) { continue; }
                 let action = if s.flick_calibration.is_some() { s.t("取消测量", "Cancel") } else { s.t("拨一下测时间", "Measure one flick") };
                 let name = if side == 0 { s.t("左摇杆", "Left stick") } else { s.t("右摇杆", "Right stick") };
-                tuning.push(explained(k, name, s.t("10 秒内从中位拨至 90% 再回中，实测 +50 ms 设为双手时限（100–1500 ms）。", "Within 10 s go from center to 90% and back. Both hands use measured time +50 ms (100–1500 ms)."),
+                tuning.push(explained(k, name, s.t("10 秒内拨至 90% 再回中。两段实测各加 25 ms（40–1500 ms），双手共用。任一段超时恢复普通滚动。", "Flick within 10 s. Both hands use each measured stage +25 ms (40–1500 ms). Either timeout resumes scrolling."),
                     Button::new(action).variant(ButtonVariant::Outline).on_press(move |s: &mut Gui| s.calibrate_flick(side))
                         .build(k).key(if side == 0 { "measure-left" } else { "measure-right" })));
             }
@@ -174,20 +179,12 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
         }
         tuning.extend([
             item(k, s.t("摇杆滚动", "Stick scrolling"), switch(k, t.scroll_enabled, |s| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_enabled = !t.scroll_enabled; } })),
-            if t.stick_flick[0] {
-                item(k, s.t("左摇杆滚动", "Left stick scrolling"), muted(k, s.t("已启用快速拨动", "Using quick flicks")))
-            } else {
-                item(k, s.t("左摇杆滚动", "Left stick scrolling"), switch(k, t.left_stick_enabled, |s| {
-                    if let Some(t) = &mut s.cfg.desktop_input_tuning { t.left_stick_enabled = !t.left_stick_enabled; }
-                }))
-            },
-            if t.stick_flick[1] {
-                item(k, s.t("右摇杆滚动", "Right stick scrolling"), muted(k, s.t("已启用快速拨动", "Using quick flicks")))
-            } else {
-                item(k, s.t("右摇杆滚动", "Right stick scrolling"), switch(k, t.right_stick_enabled, |s| {
-                    if let Some(t) = &mut s.cfg.desktop_input_tuning { t.right_stick_enabled = !t.right_stick_enabled; }
-                }))
-            },
+            item(k, s.t("左摇杆滚动", "Left stick scrolling"), switch(k, t.left_stick_enabled, |s| {
+                if let Some(t) = &mut s.cfg.desktop_input_tuning { t.left_stick_enabled = !t.left_stick_enabled; }
+            })),
+            item(k, s.t("右摇杆滚动", "Right stick scrolling"), switch(k, t.right_stick_enabled, |s| {
+                if let Some(t) = &mut s.cfg.desktop_input_tuning { t.right_stick_enabled = !t.right_stick_enabled; }
+            })),
             slider_item(k, s.t("摇杆死区", "Stick deadzone"), "p4u-stick-deadzone",t.stick_deadzone as f32,0.0..=0.8,0.05,format!("{:.0}%",t.stick_deadzone*100.0),|s,v,_| {if let Some(t)=&mut s.cfg.desktop_input_tuning {t.stick_deadzone=v as f64;}}),
             super::curve::editor(s, k, t),
             slider_item(k, s.t("滚动速度", "Scroll speed"), "p4u-scroll-speed", t.scroll_speed as f32, 0.1..=5.0, 0.1, format!("{:.1}×", t.scroll_speed), |s, v, _| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_speed = v as f64; } }),

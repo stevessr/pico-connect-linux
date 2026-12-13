@@ -1055,7 +1055,18 @@ mod tests {
         rt.click("measure-left");
         settle(&mut rt);
         assert!(rt.state.flick_calibration.is_none());
-        assert_eq!(rt.state.cfg.desktop_input_tuning.as_ref().unwrap().stick_flick_ms, 500);
+        assert_eq!(rt.state.cfg.desktop_input_tuning.as_ref().unwrap().stick_flick_limits_ms, [220, 280]);
+        for (stage, key) in ["flick-out-ms", "flick-back-ms"].into_iter().enumerate() {
+            let limits = |rt: &Runtime<Gui>| rt.state.cfg.desktop_input_tuning.as_ref().unwrap().stick_flick_limits_ms;
+            let before = limits(&rt);
+            let [x, y, w, h] = rt.presented(key).unwrap().0;
+            rt.pointer_down(x + w * 0.35, y + h * 0.5);
+            rt.pointer_move(x + w * 0.55, y + h * 0.5);
+            rt.pointer_up(x + w * 0.55, y + h * 0.5);
+            settle(&mut rt);
+            assert_ne!(limits(&rt)[stage], before[stage]);
+            assert_eq!(limits(&rt)[1-stage], before[1-stage]);
+        }
         rt.click("legacy-flick-axes");
         assert!(rt.state.cfg.desktop_input_tuning.as_ref().unwrap().stick_flick_legacy_axes);
     }
@@ -1162,7 +1173,7 @@ mod tests {
         s.cfg.cursor_policy = Some(pico_connect_linux::desktop::input::CursorPolicy::Always);
         s.cfg.auto_bitrate = !s.cfg.auto_bitrate;
         s.cfg.desktop_touch = !s.cfg.desktop_touch;
-        s.cfg.desktop_input_tuning.get_or_insert_with(Default::default).stick_flick_ms = 700;
+        s.cfg.desktop_input_tuning.get_or_insert_with(Default::default).stick_flick_limits_ms = [300, 400];
         s.cfg.back_button_key = Some(42);
         assert!(s.pending_groups().is_empty());
         let port = s.bind_port;
