@@ -921,6 +921,21 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
 }
 
 pub(crate) fn spawn_rate_controlled_encoder<M: Send + Sync + 'static>(
+    cfg: VideoEncoderConfig,
+    input_pix_fmt: &'static str,
+    raw_rx: mpsc::Receiver<(Vec<u8>, M)>,
+    encoded_tx: mpsc::Sender<(Bytes, Option<M>)>,
+    keyframe_rx: mpsc::Receiver<()>,
+    stop_rx: watch::Receiver<bool>,
+    rate: watch::Receiver<u32>,
+) {
+    spawn_ffmpeg_worker(cfg, input_pix_fmt, raw_rx, encoded_tx, keyframe_rx, stop_rx, rate, true);
+}
+
+// A stereo supervisor must observe hardware failure before either eye changes
+// backend, while standalone workers keep the existing automatic fallback.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_ffmpeg_worker<M: Send + Sync + 'static>(
     mut cfg: VideoEncoderConfig,
     input_pix_fmt: &'static str,
     mut raw_rx: mpsc::Receiver<(Vec<u8>, M)>,
@@ -928,6 +943,7 @@ pub(crate) fn spawn_rate_controlled_encoder<M: Send + Sync + 'static>(
     mut keyframe_rx: mpsc::Receiver<()>,
     mut stop_rx: watch::Receiver<bool>,
     mut rate: watch::Receiver<u32>,
+    standalone: bool,
 ) {
     tokio::spawn(async move {
         let mut active_backend = cfg.backend;
@@ -1112,7 +1128,13 @@ pub(crate) fn spawn_rate_controlled_encoder<M: Send + Sync + 'static>(
                                 for au in aus.drain(..) {
                                     frames_emitted += 1;
                                     let meta = inflight_meta.pop_front();
-                                    if encoded_tx.try_send((au, meta)).is_err() {
+                                    if !standalone {
+                                        // The stereo owner already bounds raw admission. Preserve
+                                        // reference pictures until its generation is retired.
+                                        if encoded_tx.send((au, meta)).await.is_err() {
+                                            return;
+                                        }
+                                    } else if encoded_tx.try_send((au, meta)).is_err() {
                                         debug!("{}", crate::i18n::tr("dropped encoded AU due to consumer backpressure", "下游处理不及，已丢弃编码后的访问单元"));
                                     }
                                 }
@@ -1136,7 +1158,7 @@ pub(crate) fn spawn_rate_controlled_encoder<M: Send + Sync + 'static>(
                 continue;
             }
             // Automatic fallback from hardware (NVENC/VA-API) to Software if HW failed with 0 frames
-            if frames_emitted == 0 && effective_backend(active_backend) != EncoderBackend::Software
+            if standalone && frames_emitted == 0 && effective_backend(active_backend) != EncoderBackend::Software
             {
                 warn!(
                     failed_encoder = enc_name,

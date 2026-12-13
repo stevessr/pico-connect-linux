@@ -7,6 +7,7 @@ use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
 use pico_connect_linux::proto::ps_rpc::pico_connect::DisplayType;
 use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
 use pico_connect_linux::runtime::NetworkPriority;
+use pico_connect_linux::session::MAX_DESKTOP_BITRATE_KBPS;
 use pico_connect_linux::vr::session::VrFrameSource;
 
 use crate::actions::VrChange;
@@ -27,7 +28,34 @@ pub const VR_PRESETS: [(&str, &str, u32, u32); 10] = [
     ("legendplus", "DP Max", 5600, 5176),
 ];
 const REFRESH: [u32; 3] = [72, 90, 120];
-const BITRATE_PICKS: [u32; 8] = [100, 150, 300, 500, 600, 800, 1000, 1200];
+const BITRATE_PICKS: [u32; 9] = [100, 150, 300, 500, 600, 800, 900, 1000, 1200];
+
+fn vr_bitrate_family(mbps: u32) -> u32 {
+    match mbps {
+        900..=999 => 900,
+        1000..=1099 => 1000,
+        _ => mbps,
+    }
+}
+
+fn vr_bitrate_variants(family: u32, current: u32, max: u32) -> Vec<u32> {
+    let mut choices: Vec<_> = (family..=max.min(family + 90)).step_by(10).collect();
+    if vr_bitrate_family(current) == family && current <= max && !choices.contains(&current) {
+        choices.push(current);
+        choices.sort_unstable();
+    }
+    choices
+}
+
+fn mbps_to_kbps(value: f64, min: u32, max: u32) -> u32 {
+    ((value * 1000.0).round() as u32).clamp(min, max)
+}
+
+fn set_vr_total_mbps(s: &mut Gui, mbps: u32) {
+    s.cfg.vr_bitrate_kbps = mbps.saturating_mul(1000).clamp(20_000, s.cfg.max_vr_bitrate_kbps());
+    s.clamp_bitrate();
+}
+
 const COLOR_MODES: [(&str, &str, &str); 4] = [
     ("default", "默认", "Default"),
     ("vivid", "鲜艳", "Vivid"),
@@ -182,29 +210,68 @@ fn vr_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
     };
     let max_mbps = c.max_vr_bitrate_kbps() / 1000;
     let mbps = (c.vr_bitrate_kbps / 1000).clamp(20, max_mbps);
-    let mut picks: Vec<_> = (20..=max_mbps).step_by(10).collect();
-    if !picks.contains(&mbps) { picks.push(mbps); }
-    // Common presets first, then retain the full range of the previous slider.
+    let family = vr_bitrate_family(mbps);
+    let mut picks: Vec<_> = (20..=max_mbps).step_by(10).filter(|&m| vr_bitrate_family(m) == m).collect();
+    if !picks.contains(&family) { picks.push(family); }
     picks.sort_by_key(|m| (!BITRATE_PICKS.contains(m), *m));
-    let bitrate = select_owned(s, k, layer, "vr-bitrate",
-        picks.into_iter().map(|m| (m.to_string(), format!("{m} Mbps"))).collect(),
-        &mbps.to_string(), |s, id| {
+    let grouped = matches!(family, 900 | 1000);
+    let main_bitrate = crate::ui::select_owned_width(s, k, layer, "vr-bitrate",
+        picks.into_iter().map(|m| {
+            let label = if matches!(m, 900 | 1000) { format!("{m} Mbps  ›") } else { format!("{m} Mbps") };
+            (m.to_string(), label)
+        }).collect(), &family.to_string(), 150.0, |s, id| {
             if let Ok(m) = id.parse::<u32>() {
-                s.cfg.vr_bitrate_kbps = (m * 1000).min(s.cfg.max_vr_bitrate_kbps());
+                set_vr_total_mbps(s, m);
+                if matches!(m, 900 | 1000) {
+                    s.open = Some("vr-bitrate-variant");
+                }
             }
         });
+    let bitrate = if grouped {
+        row().center_y().gap(8.0).child(main_bitrate).child(crate::ui::select_owned_width(
+            s, k, layer, "vr-bitrate-variant",
+            vr_bitrate_variants(family, mbps, max_mbps).into_iter()
+                .map(|m| (m.to_string(), format!("{m} Mbps"))).collect(),
+            &mbps.to_string(), 135.0, |s, id| {
+                if let Ok(m) = id.parse::<u32>() { set_vr_total_mbps(s, m); }
+            },
+        ))
+    } else {
+        main_bitrate
+    };
     let sources = [
         VrFrameSource::Auto,
         VrFrameSource::SteamVrOnly,
         VrFrameSource::TestScene,
     ];
     let wifi_label = s.t("无线 VR 初始总码率上限", "Wi-Fi VR initial total bitrate limit");
+    let wifi_max = c.wireless_vr_initial_max_kbps();
+    let wifi_now = c.wireless_vr_initial_kbps();
+    let wifi_input = NumberField::new(&s.wifi_vr_bitrate_field)
+        .label(wifi_label)
+        .on_edit(|s: &mut Gui| &mut s.wifi_vr_bitrate_field)
+        .range(20.0..=wifi_max as f64 / 1000.0)
+        .decimals(3).step(1.0).allow_empty(false).suffix(" Mbps")
+        .on_commit(|s: &mut Gui, v| {
+            if let Some(v) = v {
+                s.cfg.p4u_tcp_max_bitrate_kbps = mbps_to_kbps(v, 20_000, s.cfg.wireless_vr_initial_max_kbps());
+            }
+            s.sync_bitrate_fields();
+        })
+        .build(k).w(122.0).key("p4u-wifi-cap-number");
+    let mut wifi_control = row().center_y().gap(8.0);
+    if wifi_max > 20_000 {
+        wifi_control = wifi_control.child(crate::ui::slider(k, wifi_label, "p4u-wifi-cap",
+            wifi_now as f32 / 1000.0, 20.0..=wifi_max as f32 / 1000.0, 1.0,
+            format!("{} Mbps", wifi_now as f64 / 1000.0),
+            |s, v, _| {
+                s.cfg.p4u_tcp_max_bitrate_kbps = mbps_to_kbps(v as f64, 20_000, s.cfg.wireless_vr_initial_max_kbps());
+                s.wifi_vr_bitrate_field.set_value(Some(s.cfg.p4u_tcp_max_bitrate_kbps as f64 / 1000.0));
+            }));
+    }
     let mut vr_rows = vec![
-        explained(k, wifi_label, s.t("推荐从 120 Mbps 起步；1200 Mbps 为实验性上限，实际吞吐受 Wi-Fi 与编码器限制。USB 不使用此上限。", "Start at 120 Mbps; 1200 Mbps is experimental and actual throughput depends on Wi-Fi and the encoder. USB is not capped by this setting."),
-            crate::ui::slider(k, wifi_label,
-            "p4u-wifi-cap", (c.p4u_tcp_max_bitrate_kbps / 1000) as f32, 20.0..=1200.0, 5.0,
-                format!("{} Mbps", c.p4u_tcp_max_bitrate_kbps / 1000),
-                |s, v, _| s.cfg.p4u_tcp_max_bitrate_kbps = v as u32 * 1000)),
+        explained(k, wifi_label, s.t("不能超过所选双眼总码率。建议从 120 Mbps 起步，USB 不使用此上限。", "Cannot exceed the selected stereo limit. Start at 120 Mbps; USB does not use this setting."),
+            wifi_control.child(wifi_input)),
     ];
     if !show_wifi_cap(s) { vr_rows.clear(); }
     let vr = group(
@@ -435,15 +502,29 @@ fn desktop_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
                     s.cfg.auto_headset_refresh = !s.cfg.auto_headset_refresh
                 }),
             ),
-            slider_item(
-                k,
-                s.t("码率", "Bitrate"),
-                "desk-br",
-                (c.desktop_bitrate_kbps / 1000) as f32,
-                5.0..=100.0,
-                1.0,
-                format!("{} Mbps", c.desktop_bitrate_kbps / 1000),
-                |s, v, _| s.cfg.desktop_bitrate_kbps = v as u32 * 1000,
+            explained(
+                k, s.t("码率", "Bitrate"),
+                s.t("TCP 实验性上限 1000 Mbps，实际吞吐取决于网络和编码器。USB 上限不变。", "Experimental TCP ceiling: 1000 Mbps. Actual throughput depends on the encoder and network. USB is unchanged."),
+                row().center_y().gap(8.0)
+                    .child(crate::ui::slider(k, s.t("码率", "Bitrate"), "desk-br",
+                        c.desktop_bitrate_kbps as f32 / 1000.0,
+                        5.0..=MAX_DESKTOP_BITRATE_KBPS as f32 / 1000.0, 1.0,
+                        format!("{} Mbps", c.desktop_bitrate_kbps as f64 / 1000.0),
+                        |s, v, _| {
+                            s.cfg.desktop_bitrate_kbps = mbps_to_kbps(v as f64, 5_000, MAX_DESKTOP_BITRATE_KBPS);
+                            s.desktop_bitrate_field.set_value(Some(s.cfg.desktop_bitrate_kbps as f64 / 1000.0));
+                        }))
+                    .child(NumberField::new(&s.desktop_bitrate_field)
+                        .label(s.t("桌面码率", "Desktop bitrate"))
+                        .on_edit(|s: &mut Gui| &mut s.desktop_bitrate_field)
+                        .range(5.0..=MAX_DESKTOP_BITRATE_KBPS as f64 / 1000.0)
+                        .decimals(3).step(1.0).allow_empty(false).suffix(" Mbps")
+                        .on_commit(|s: &mut Gui, v| {
+                            if let Some(v) = v {
+                                s.cfg.desktop_bitrate_kbps = mbps_to_kbps(v, 5_000, MAX_DESKTOP_BITRATE_KBPS);
+                            }
+                            s.sync_bitrate_fields();
+                        }).build(k).w(122.0).key("desk-br-number")),
             ),
         ],
     );
@@ -947,3 +1028,32 @@ pub(crate) fn apply_profile(s: &mut Gui) {
     s.sync_fields();
 }
 
+
+
+#[cfg(test)]
+mod bitrate_ui_tests {
+    use super::*;
+
+    #[test]
+    fn high_vr_presets_use_nested_hundred_families() {
+        assert_eq!(vr_bitrate_family(890), 890);
+        assert_eq!(vr_bitrate_family(950), 900);
+        assert_eq!(vr_bitrate_family(1060), 1000);
+        assert_eq!(vr_bitrate_family(1100), 1100);
+        assert_eq!(vr_bitrate_variants(900, 945, 952), [900, 910, 920, 930, 940, 945, 950]);
+        assert_eq!(vr_bitrate_variants(1000, 1040, 1200).last(), Some(&1090));
+    }
+
+    #[test]
+    fn precise_input_and_lowered_stereo_limit_stay_in_sync() {
+        assert_eq!(mbps_to_kbps(912.345, 20_000, 970_000), 912_345);
+        assert_eq!(mbps_to_kbps(1001.0, 5_000, MAX_DESKTOP_BITRATE_KBPS), 1_000_000);
+        assert_eq!(mbps_to_kbps(0.0, 5_000, MAX_DESKTOP_BITRATE_KBPS), 5_000);
+        let mut gui = Gui::new(true);
+        gui.cfg.vr_bitrate_kbps = 1_100_000;
+        gui.cfg.p4u_tcp_max_bitrate_kbps = 1_050_000;
+        set_vr_total_mbps(&mut gui, 970);
+        assert_eq!(gui.cfg.p4u_tcp_max_bitrate_kbps, 970_000);
+        assert_eq!(gui.wifi_vr_bitrate_field.value(), Some(970.0));
+    }
+}

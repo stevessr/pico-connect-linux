@@ -241,12 +241,12 @@ impl Settings {
         c.desktop_fps = if self.desktop_fps == 0 { 0 } else { self.desktop_fps.clamp(30, 165) };
         c.desktop_dynamic_resolution=self.desktop_dynamic_resolution;
         c.qsv_color = self.qsv_color;
-        c.desktop_bitrate_kbps = self.desktop_bitrate_kbps.clamp(5_000, 100_000);
+        c.desktop_bitrate_kbps = self.desktop_bitrate_kbps.clamp(5_000, pico_connect_linux::session::MAX_DESKTOP_BITRATE_KBPS);
         c.vr_width = self.vr_width.clamp(320, 8192) & !1;
         c.vr_height = self.vr_height.clamp(320, 8192) & !1;
         c.vr_fps = self.vr_fps;
-        c.vr_bitrate_kbps = self.vr_bitrate_kbps.max(20_000);
-        c.p4u_tcp_max_bitrate_kbps = self.p4u_tcp_max_bitrate_kbps.clamp(20_000, pico_connect_linux::session::MAX_VR_BITRATE_KBPS);
+        c.vr_bitrate_kbps = self.vr_bitrate_kbps.clamp(20_000, c.max_vr_bitrate_kbps());
+        c.p4u_tcp_max_bitrate_kbps = self.p4u_tcp_max_bitrate_kbps.clamp(20_000, c.wireless_vr_initial_max_kbps());
         c.vr_resolution_preset = self.vr_resolution_preset.clone();
         c.vr_frame_source = self.vr_frame_source;
         c.asw_enabled = self.asw_enabled;

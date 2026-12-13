@@ -127,6 +127,8 @@ pub struct Gui {
     pub port_field: NumberFieldState,
     pub vr_w_field: NumberFieldState,
     pub vr_h_field: NumberFieldState,
+    pub desktop_bitrate_field: NumberFieldState,
+    pub wifi_vr_bitrate_field: NumberFieldState,
 
     pub displays_edit: Vec<DisplayInfo>,
     pub resize_target: Option<String>,
@@ -202,6 +204,8 @@ impl Gui {
             port_field: NumberFieldState::new(Some(DEFAULT_PORT as f64)),
             vr_w_field: NumberFieldState::new(Some(cfg.vr_width as f64)),
             vr_h_field: NumberFieldState::new(Some(cfg.vr_height as f64)),
+            desktop_bitrate_field: NumberFieldState::new(Some(cfg.desktop_bitrate_kbps as f64 / 1000.0)),
+            wifi_vr_bitrate_field: NumberFieldState::new(Some(cfg.wireless_vr_initial_kbps() as f64 / 1000.0)),
             cfg,
             encoder_picker: Default::default(),
             bind_port: DEFAULT_PORT,
@@ -309,9 +313,15 @@ impl Gui {
         self.vr_h_field.set_value(Some(self.cfg.vr_height as f64));
     }
 
+    pub fn sync_bitrate_fields(&mut self) {
+        self.desktop_bitrate_field.set_value(Some(self.cfg.desktop_bitrate_kbps as f64 / 1000.0));
+        self.wifi_vr_bitrate_field.set_value(Some(self.cfg.wireless_vr_initial_kbps() as f64 / 1000.0));
+    }
+
     /// Refresh every text and number field from `cfg` (after loading settings).
     pub fn sync_fields(&mut self) {
         self.sync_vr_fields();
+        self.sync_bitrate_fields();
         self.host_name = TextEdit::new(self.cfg.device_name.clone());
         self.osc_target = TextEdit::new(self.cfg.osc_target.to_string());
         self.port_field.set_value(Some(self.bind_port as f64));
