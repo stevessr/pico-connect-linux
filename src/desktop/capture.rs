@@ -39,6 +39,12 @@ use crate::transport::tcp::PeerSender;
 
 const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
+// Allow one complete configured GOP plus a short scheduling margin. Requests
+// are coalesced against the first deadline, never extended by repeated loss.
+fn desktop_idr_recovery_timeout(gop: u32, fps: u32) -> Duration {
+    Duration::from_millis((u64::from(gop.max(1)) * 1000 / u64::from(fps.max(1)) + 250).clamp(250, 2000))
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -859,7 +865,6 @@ pub fn spawn_desktop_video_streamer(
             return;
         }
         let mut backend = effective_backend(cfg.backend);
-        let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
         let scale_filter = if pad_right > 0 {
             format!(
                 "scale={}:{}:flags=fast_bilinear,pad={}:{}:0:0:black",
@@ -1118,6 +1123,7 @@ pub fn spawn_desktop_video_streamer(
             let mut awaiting_initial_idr = true;
             let mut restart_for_keyframe = false;
             let mut stalled = false;
+            let mut recovery_deadline: Option<tokio::time::Instant> = None;
 
             let stall_sleep = tokio::time::sleep(STREAM_STALL_TIMEOUT);
             tokio::pin!(stall_sleep);
@@ -1151,14 +1157,22 @@ pub fn spawn_desktop_video_streamer(
                         }
                     }
                     Some(()) = keyframe_rx.recv() => {
-                        // Direct stream emits an IDR every <=0.5s. Restarting the
-                        // capture client would take longer and interrupt every pending frame.
-                        if !direct && last_kf_restart.elapsed() >= Duration::from_millis(250) {
-                            last_kf_restart = Instant::now();
-                            debug!(display = %display_id, "{}", crate::i18n::tr("keyframe requested by HMD -> restarting desktop encoder for immediate IDR", "头显请求关键帧；正在重启桌面编码器以立即生成 IDR"));
-                            restart_for_keyframe = true;
-                            break;
+                        // The first AU of a fresh encoder is already an IDR.
+                        // A running FFmpeg encoder emits one every configured
+                        // GOP. Do not tear down capture on a transient queue
+                        // overflow: wait for an admitted independent AU first.
+                        if !direct && frames_this_run != 0 && recovery_deadline.is_none() {
+                            awaiting_initial_idr = true;
+                            recovery_deadline = Some(tokio::time::Instant::now()
+                                + desktop_idr_recovery_timeout(cfg.gop, cfg.fps));
+                            debug!(%display_id, "desktop recovery requested; waiting for periodic IDR");
                         }
+                    }
+                    _ = tokio::time::sleep_until(recovery_deadline.unwrap_or_else(tokio::time::Instant::now)),
+                        if recovery_deadline.is_some() => {
+                        warn!(%display_id, "desktop IDR recovery timed out; restarting encoder");
+                        restart_for_keyframe = true;
+                        break;
                     }
                     res = stdout.read(&mut buf) => {
                         match res {
@@ -1188,6 +1202,10 @@ pub fn spawn_desktop_video_streamer(
                                         &display_id,
                                         None,
                                     );
+                                    if recovery_deadline.is_some() && !awaiting_initial_idr {
+                                        recovery_deadline = None;
+                                        debug!(%display_id, "desktop recovery IDR admitted without encoder restart");
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -2711,6 +2729,13 @@ mod direct_screencopy_tests {
         let out = cmd.output().unwrap();
         assert!(out.status.success());
         assert_eq!(out.stdout, b"portal");
+    }
+
+    #[test]
+    fn desktop_recovery_timeout_covers_one_gop_and_is_bounded() {
+        assert_eq!(super::desktop_idr_recovery_timeout(60, 60), std::time::Duration::from_millis(1250));
+        assert_eq!(super::desktop_idr_recovery_timeout(45, 90), std::time::Duration::from_millis(750));
+        assert_eq!(super::desktop_idr_recovery_timeout(u32::MAX, 0), std::time::Duration::from_secs(2));
     }
 
     #[test]
