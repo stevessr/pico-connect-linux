@@ -250,10 +250,10 @@ pub(super) fn rows(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
         let flick = s.cfg.desktop_input_tuning.as_ref().is_some_and(|t| t.stick_flick[side]);
         body = body.child(el().w_full().h(1.).fill(k.c.border_base)).child(
             row().w_full().center_y().gap(4.).h(36.)
-                .child(text(s.t("摇杆四向轻拨", "Stick flicks")).font(k.ty.ui_medium).color(k.c.text_base))
+                .child(text(s.t("摇杆快速拨动", "Quick stick flicks")).font(k.ty.ui_medium).color(k.c.text_base))
                 .child(info(k, s.t(
-                    "每次拨动只敲一次，回中后可再拨；替代这只手的滚动。摇杆按压单独设置。重启服务生效。",
-                    "Tap once per flick, then recenter. Replaces scrolling on this hand only. Stick click is separate. Restart to apply.",
+                    "快速拨到一个方向并回中时触发一次；慢推或按住不触发。仅替代该手滚动，按压单独设置。重启服务生效。",
+                    "Flick out and back quickly to tap once on return. Slow pushes and holds do nothing. Replaces scrolling on this hand only. Click is separate. Restart to apply.",
                 )))
                 .child(spacer())
                 .child(crate::ui::switch(k, flick, move |s| {

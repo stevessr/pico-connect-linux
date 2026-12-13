@@ -160,14 +160,14 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
         tuning.extend([
             item(k, s.t("摇杆滚动", "Stick scrolling"), switch(k, t.scroll_enabled, |s| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_enabled = !t.scroll_enabled; } })),
             if t.stick_flick[0] {
-                item(k, s.t("左摇杆滚动", "Left stick scrolling"), muted(k, s.t("四向轻拨已接管", "Using stick flicks")))
+                item(k, s.t("左摇杆滚动", "Left stick scrolling"), muted(k, s.t("已启用快速拨动", "Using quick flicks")))
             } else {
                 item(k, s.t("左摇杆滚动", "Left stick scrolling"), switch(k, t.left_stick_enabled, |s| {
                     if let Some(t) = &mut s.cfg.desktop_input_tuning { t.left_stick_enabled = !t.left_stick_enabled; }
                 }))
             },
             if t.stick_flick[1] {
-                item(k, s.t("右摇杆滚动", "Right stick scrolling"), muted(k, s.t("四向轻拨已接管", "Using stick flicks")))
+                item(k, s.t("右摇杆滚动", "Right stick scrolling"), muted(k, s.t("已启用快速拨动", "Using quick flicks")))
             } else {
                 item(k, s.t("右摇杆滚动", "Right stick scrolling"), switch(k, t.right_stick_enabled, |s| {
                     if let Some(t) = &mut s.cfg.desktop_input_tuning { t.right_stick_enabled = !t.right_stick_enabled; }
