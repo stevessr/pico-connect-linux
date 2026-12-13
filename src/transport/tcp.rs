@@ -49,7 +49,7 @@ pub(crate) fn desktop_low_buffer() -> bool {
 }
 
 fn desktop_frame_age(fps: u32) -> Duration {
-    Duration::from_micros((2_000_000 / u64::from(fps.clamp(15, 144))).clamp(12_000, 40_000))
+    Duration::from_micros((2_000_000 / u64::from(fps.clamp(15, 165))).clamp(15_000, 40_000))
 }
 pub(crate) const TCP_INFO_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const TCP_PURGE_COOLDOWN: Duration = Duration::from_millis(1000);
@@ -1880,6 +1880,8 @@ mod tests {
     fn desktop_frame_expiry_tracks_refresh_rate() {
         assert_eq!(desktop_frame_age(60), Duration::from_micros(33_333));
         assert_eq!(desktop_frame_age(90), Duration::from_micros(22_222));
+        assert_eq!(desktop_frame_age(120), Duration::from_micros(16_666));
+        assert_eq!(desktop_frame_age(165), Duration::from_micros(15_000));
         let q = QueuedVideoQueue::new();
         let pkt = TransportPacket { channel: 3, payload: Bytes::from_static(b"frame") };
         assert!(q.push_desktop_frame(pkt, false, Some(90), false));

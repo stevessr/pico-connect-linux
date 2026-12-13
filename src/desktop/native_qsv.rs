@@ -17,7 +17,7 @@ use std::{
     os::fd::AsRawFd,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU8, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -109,7 +109,7 @@ impl Encoder {
                 && cfg.width <= 8192
                 && cfg.height <= 8192
                 && pad <= 64
-                && (15..=144).contains(&cfg.fps)
+                && (15..=165).contains(&cfg.fps)
                 && (!cfg.bit_depth_10 || cfg.codec == VideoCodecType::KH265)
                 && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265),
             "unsupported QSV mode"
@@ -252,6 +252,8 @@ struct EncodeDone {
     stopped: bool,
     encode_us: u64,
     vpp_us: u64,
+    #[allow(dead_code)]
+    finished_at: Instant,
 }
 
 struct Pipeline {
@@ -310,6 +312,7 @@ impl Pipeline {
                                 stopped: false,
                                 encode_us,
                                 vpp_us: job.vpp_us,
+                                finished_at: Instant::now(),
                             }))
                             .is_err()
                         {
@@ -335,6 +338,7 @@ impl Pipeline {
                             stopped: true,
                             encode_us,
                             vpp_us: job.vpp_us,
+                            finished_at: Instant::now(),
                         }));
                         break;
                     }
@@ -347,6 +351,7 @@ impl Pipeline {
                                 stopped: false,
                                 encode_us,
                                 vpp_us: job.vpp_us,
+                                finished_at: Instant::now(),
                             }))
                             .is_err()
                         {
@@ -366,6 +371,7 @@ impl Pipeline {
                             stopped: false,
                             encode_us,
                             vpp_us: job.vpp_us,
+                            finished_at: Instant::now(),
                         }))
                         .is_err()
                     {
@@ -431,6 +437,22 @@ struct FastMode {
     tiled: bool,
 }
 
+static ACTIVE_QSV_STREAMS: AtomicUsize = AtomicUsize::new(0);
+static QSV_STREAM_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+struct ActiveQsvGuard;
+impl ActiveQsvGuard {
+    fn enter() -> Self {
+        ACTIVE_QSV_STREAMS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for ActiveQsvGuard {
+    fn drop(&mut self) {
+        ACTIVE_QSV_STREAMS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     output: &str,
@@ -443,13 +465,29 @@ pub(super) fn run(
     keyframe: &mut mpsc::Receiver<()>,
     index: &mut u32,
 ) -> Result<()> {
-    let transform = super::backend::primary()
-        .output_transform(output)
+    let _guard = ActiveQsvGuard::enter();
+    let niri_layout = super::niri::Layout::query().ok();
+    let output_refresh_mhz = niri_layout.as_ref().and_then(|l| l.output_refresh_mhz(output));
+    let transform = niri_layout
+        .as_ref()
+        .and_then(|l| l.output_transform(output).map(str::to_owned))
+        .or_else(|| super::backend::primary().output_transform(output))
         .context("unknown transform")?;
     let rotation = super::capture::native_transform(&transform).context("unsupported rotation")?;
     with_native_retry(output, fast_mode(cfg, pad), &stop, |mode| {
         stream(
-            output, cfg, pad, rotation, mode, &sender, &channel, package, &stop, keyframe, index,
+            output,
+            cfg,
+            pad,
+            rotation,
+            output_refresh_mhz,
+            mode,
+            &sender,
+            &channel,
+            package,
+            &stop,
+            keyframe,
+            index,
         )
     })
 }
@@ -481,7 +519,7 @@ fn with_native_retry(
 }
 
 fn prefer_low_power(cfg: &VideoEncoderConfig) -> bool {
-    cfg.codec == VideoCodecType::KH265
+    matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
 }
 
 fn low_power_enabled(cfg: &VideoEncoderConfig) -> bool {
@@ -493,6 +531,7 @@ fn tile_cols_for(
     pad: u32,
     low_power: bool,
     vcs_engines: usize,
+    active_streams: usize,
 ) -> u32 {
     if cfg.codec != VideoCodecType::KH265 {
         return 0;
@@ -507,14 +546,19 @@ fn tile_cols_for(
             n
         };
     }
-    if low_power && vcs_engines >= 2 && cfg.width + pad >= 512 {
+    if !low_power || vcs_engines < 2 || cfg.width + pad < 512 {
+        return 0;
+    }
+    // Single stream or 4K-class gets full dual-VDBOX tiling; 2+ sub-4K streams run
+    // independently across vcs0/vcs1 to eliminate cross-VDBOX barrier spikes.
+    if active_streams <= 1 || cfg.width + pad >= 3840 {
         2
     } else {
         0
     }
 }
 
-fn fast_mode(cfg: &VideoEncoderConfig, pad: u32) -> FastMode {
+fn fast_mode_for(cfg: &VideoEncoderConfig, pad: u32, active_streams: usize) -> FastMode {
     let low_power = low_power_enabled(cfg);
     let vcs_engines = cfg
         .device
@@ -522,9 +566,13 @@ fn fast_mode(cfg: &VideoEncoderConfig, pad: u32) -> FastMode {
         .map_or(0, crate::media::gpu::intel_vcs_engines);
     FastMode {
         low_power,
-        tile_cols: tile_cols_for(cfg, pad, low_power, vcs_engines),
+        tile_cols: tile_cols_for(cfg, pad, low_power, vcs_engines, active_streams),
         tiled: std::env::var_os("PICO_QSV_TILED").is_none_or(|v| v != "0"),
     }
+}
+
+fn fast_mode(cfg: &VideoEncoderConfig, pad: u32) -> FastMode {
+    fast_mode_for(cfg, pad, ACTIVE_QSV_STREAMS.load(Ordering::Acquire).max(1))
 }
 
 // Register only during a sustained damage wait. A permanent epoll subscription
@@ -627,6 +675,7 @@ struct CadenceStats {
     report: Instant,
     sent: u64,
     deferred: u64,
+    over_budget: u64,
     encode_max_us: u64,
     vpp_max_us: u64,
     fresh: u64,
@@ -641,6 +690,7 @@ impl CadenceStats {
             report: Instant::now(),
             sent: 0,
             deferred: 0,
+            over_budget: 0,
             encode_max_us: 0,
             vpp_max_us: 0,
             fresh: 0,
@@ -663,25 +713,29 @@ impl CadenceStats {
         }
     }
 
-    fn maybe_report(&mut self, output: &str) {
+    fn maybe_report(&mut self, output: &str, tile_cols: u32, kbps: u32) {
         let elapsed = self.report.elapsed();
         if elapsed < Duration::from_secs(5) {
             return;
         }
         debug!(
             %output,
+            tile_cols,
+            kbps,
             accepted_fps = self.sent as f64 / elapsed.as_secs_f64(),
             fresh = self.fresh,
             overlap = self.overlap,
             gap_max_us = self.gap_max_us,
             vpp_max_us = self.vpp_max_us,
             encode_max_us = self.encode_max_us,
+            over_budget = self.over_budget,
             deferred = self.deferred,
             "QSV desktop cadence"
         );
         self.report = Instant::now();
         self.sent = 0;
         self.deferred = 0;
+        self.over_budget = 0;
         self.fresh = 0;
         self.overlap = 0;
         self.gap_max_us = 0;
@@ -696,6 +750,7 @@ fn stream(
     cfg: &VideoEncoderConfig,
     pad: u32,
     rotation: u32,
+    output_refresh_mhz: Option<u32>,
     mode: FastMode,
     sender: &PeerSender,
     channel: &Arc<AtomicU8>,
@@ -705,9 +760,18 @@ fn stream(
     index: &mut u32,
 ) -> Result<()> {
     let node = cfg.device.as_deref().context("missing QSV device")?;
-    let mut cap = Capture::open_qsv(output, cfg.fps, node, false, mode.tiled)?;
+    let vcs_engines = crate::media::gpu::intel_vcs_engines(node);
+    let mut current_mode = mode;
+    let mut cap = Capture::open_qsv(output, cfg.fps, node, false, current_mode.tiled)?;
+    cap.set_output_refresh_mhz(output_refresh_mhz);
     // Declare encoder before pipeline so pipeline always joins before pico_qsv_close.
-    let mut encoder = Encoder::open(cfg, pad, rotation, mode.low_power, mode.tile_cols)?;
+    let mut encoder = Encoder::open(
+        cfg,
+        pad,
+        rotation,
+        current_mode.low_power,
+        current_mode.tile_cols,
+    )?;
     let use_pipeline = std::env::var_os("PICO_QSV_PIPELINE").is_none_or(|v| v != "0");
     let mut pipeline = if use_pipeline {
         Some(Pipeline::start(
@@ -730,7 +794,13 @@ fn stream(
     let mut last_encode = Instant::now();
     let mut waiting = false;
     let mut in_flight = false;
-    let mut pending: Option<(QsvSurface, u64)> = None;
+    let mut pending: Option<(QsvSurface, u64, Instant)> = None;
+    let frame_interval = Duration::from_nanos(1_000_000_000 / u64::from(cfg.fps.clamp(1, 165)));
+    let frame_budget_us = 1_000_000 / u64::from(cfg.fps.clamp(1, 165));
+    let stream_slot = QSV_STREAM_SEQ.fetch_add(1, Ordering::Relaxed) % 3;
+    let mut stagger_idr_at: Option<Instant> = None;
+    let mut tile_check_at = Instant::now();
+    let mut solo_since: Option<Instant> = None;
     let mut idle_stop = stop.clone();
     let mut idle_runtime = tokio::runtime::Handle::try_current().ok();
 
@@ -738,7 +808,9 @@ fn stream(
                       started: &mut bool,
                       buffered: &mut usize,
                       need_idr: &mut bool,
-                      stats: &mut CadenceStats|
+                      stagger_idr_at: &mut Option<Instant>,
+                      stats: &mut CadenceStats,
+                      current_mode: FastMode|
      -> Result<bool> {
         if done.stopped {
             return Ok(true);
@@ -749,17 +821,26 @@ fn stream(
             ensure!(*buffered <= 8, "QSV returned no packets");
         } else {
             stats.encode_max_us = stats.encode_max_us.max(done.encode_us);
+            if done.vpp_us.saturating_add(done.encode_us) > frame_budget_us {
+                stats.over_budget += 1;
+            }
             *buffered = 0;
             if !*started {
-                log_active(output, node, rotation, mode, true, cfg, pad);
+                log_active(output, node, rotation, current_mode, true, cfg, pad);
                 *started = true;
+                if stream_slot > 0 && stagger_idr_at.is_none() {
+                    *stagger_idr_at =
+                        Some(Instant::now() + Duration::from_millis(650 * stream_slot as u64));
+                }
             }
-            *need_idr = !done.accepted || channel.load(Ordering::Acquire) != done.channel;
+            if !done.accepted || channel.load(Ordering::Acquire) != done.channel {
+                *need_idr = true;
+            }
             if done.accepted {
                 stats.sent += 1;
             }
         }
-        stats.maybe_report(output);
+        stats.maybe_report(output, current_mode.tile_cols, cfg.bitrate_kbps);
         Ok(false)
     };
 
@@ -770,8 +851,95 @@ fn stream(
                 && let Some(done) = p.poll()?
             {
                 in_flight = false;
-                if apply_done(done, &mut started, &mut buffered, &mut need_idr, &mut stats)? {
+                if apply_done(
+                    done,
+                    &mut started,
+                    &mut buffered,
+                    &mut need_idr,
+                    &mut stagger_idr_at,
+                    &mut stats,
+                    current_mode,
+                )? {
                     break;
+                }
+            }
+
+            if tile_check_at.elapsed() >= Duration::from_millis(100) {
+                tile_check_at = Instant::now();
+                let active = ACTIVE_QSV_STREAMS.load(Ordering::Acquire).max(1);
+                let desired_tiles =
+                    tile_cols_for(cfg, pad, current_mode.low_power, vcs_engines, active);
+                let switch_now = if desired_tiles < current_mode.tile_cols {
+                    solo_since = None;
+                    true
+                } else if desired_tiles > current_mode.tile_cols {
+                    let since = solo_since.get_or_insert(tile_check_at);
+                    since.elapsed() >= Duration::from_secs(1)
+                } else {
+                    solo_since = None;
+                    false
+                };
+                if switch_now {
+                    if in_flight
+                        && let Some(p) = &pipeline
+                    {
+                        let done = p.wait()?;
+                        in_flight = false;
+                        if apply_done(
+                            done,
+                            &mut started,
+                            &mut buffered,
+                            &mut need_idr,
+                            &mut stagger_idr_at,
+                            &mut stats,
+                            current_mode,
+                        )? {
+                            break;
+                        }
+                    }
+                    pending = None;
+                    if let Some(p) = pipeline.take() {
+                        *index = p.finish();
+                    }
+                    encoder = Encoder::open(
+                        cfg,
+                        pad,
+                        rotation,
+                        current_mode.low_power,
+                        desired_tiles,
+                    )?;
+                    pipeline = if use_pipeline {
+                        Some(Pipeline::start(
+                            &encoder,
+                            sender.clone(),
+                            channel.clone(),
+                            stop.clone(),
+                            package,
+                            cfg.codec,
+                            *index,
+                        )?)
+                    } else {
+                        None
+                    };
+                    current_mode.tile_cols = desired_tiles;
+                    need_idr = true;
+                    started = false;
+                    buffered = 0;
+                    stagger_idr_at = None;
+                    solo_since = None;
+                    info!(
+                        %output,
+                        tile_cols = desired_tiles,
+                        active_streams = active,
+                        "reconfigured QSV VDBOX tiling for active stream count"
+                    );
+                }
+            }
+
+            if stagger_idr_at.is_some_and(|at| Instant::now() >= at) {
+                stagger_idr_at = None;
+                if ACTIVE_QSV_STREAMS.load(Ordering::Acquire) >= 2 {
+                    need_idr = true;
                 }
             }
 
@@ -786,7 +954,15 @@ fn stream(
                 {
                     let done = p.wait()?;
                     in_flight = false;
-                    if apply_done(done, &mut started, &mut buffered, &mut need_idr, &mut stats)? {
+                    if apply_done(
+                        done,
+                        &mut started,
+                        &mut buffered,
+                        &mut need_idr,
+                        &mut stagger_idr_at,
+                        &mut stats,
+                        current_mode,
+                    )? {
                         break;
                     }
                 }
@@ -804,13 +980,14 @@ fn stream(
 
             if let Some(p) = &pipeline {
                 if !in_flight && !backlog {
-                    if let Some((surface, vpp_us)) = pending.take() {
+                    if let Some((surface, vpp_us, _)) = pending.take() {
                         waiting = false;
                         last_encode = Instant::now();
+                        let idr = std::mem::take(&mut need_idr);
                         p.submit(EncodeJob {
                             surface: Some(surface),
                             channel: ch,
-                            idr: need_idr,
+                            idr,
                             fps: cfg.fps,
                             vpp_us,
                         })?;
@@ -834,10 +1011,11 @@ fn stream(
                             (None, 0)
                         };
                         last_encode = Instant::now();
+                        let idr = std::mem::take(&mut need_idr);
                         p.submit(EncodeJob {
                             surface,
                             channel: ch,
-                            idr: need_idr,
+                            idr,
                             fps: cfg.fps,
                             vpp_us,
                         })?;
@@ -850,13 +1028,24 @@ fn stream(
                         stats.deferred += 1;
                     }
                     waiting = true;
-                    std::thread::sleep(Duration::from_millis(2));
+                    std::thread::sleep(Duration::from_millis(1));
+                    if pending.as_ref().is_some_and(|(_, _, at)| at.elapsed() > frame_interval) {
+                        pending = None;
+                    }
                     continue;
                 }
                 if in_flight && pending.is_some() {
                     let done = p.wait()?;
                     in_flight = false;
-                    if apply_done(done, &mut started, &mut buffered, &mut need_idr, &mut stats)? {
+                    if apply_done(
+                        done,
+                        &mut started,
+                        &mut buffered,
+                        &mut need_idr,
+                        &mut stagger_idr_at,
+                        &mut stats,
+                        current_mode,
+                    )? {
                         break;
                     }
                     continue;
@@ -865,11 +1054,12 @@ fn stream(
                 encoder.sync_slot(cap.next_slot())?;
                 if let Some(frame) = cap.next_qsv(if in_flight { 1 } else { 10 })? {
                     stats.record_fresh(in_flight);
-                    let vpp_start = Instant::now();
+                    let captured_at = Instant::now();
                     let surf = encoder.vpp(&frame)?;
                     pending = Some((
                         surf,
-                        vpp_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+                        captured_at.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+                        captured_at,
                     ));
                     continue;
                 }
@@ -877,8 +1067,15 @@ fn stream(
                     if cap.idle_fd().is_some() {
                         let done = p.wait()?;
                         in_flight = false;
-                        if apply_done(done, &mut started, &mut buffered, &mut need_idr, &mut stats)?
-                        {
+                        if apply_done(
+                            done,
+                            &mut started,
+                            &mut buffered,
+                            &mut need_idr,
+                            &mut stagger_idr_at,
+                            &mut stats,
+                            current_mode,
+                        )? {
                             break;
                         }
                     }
@@ -910,7 +1107,7 @@ fn stream(
                     stats.deferred += 1;
                 }
                 waiting = true;
-                std::thread::sleep(Duration::from_millis(2));
+                std::thread::sleep(Duration::from_millis(1));
                 continue;
             }
             waiting = false;
@@ -941,20 +1138,28 @@ fn stream(
             if frame.is_some() {
                 stats.record_fresh(false);
             }
-            let Some(au) = encoder.encode(frame.as_ref(), need_idr)? else {
+            let idr = std::mem::take(&mut need_idr);
+            let Some(au) = encoder.encode(frame.as_ref(), idr)? else {
+                need_idr |= idr;
                 buffered += 1;
                 ensure!(buffered <= 8, "QSV returned no packets");
                 continue;
             };
-            stats.encode_max_us = stats
-                .encode_max_us
-                .max(last_encode.elapsed().as_micros() as u64);
+            let encode_us = last_encode.elapsed().as_micros() as u64;
+            stats.encode_max_us = stats.encode_max_us.max(encode_us);
+            if encode_us > frame_budget_us {
+                stats.over_budget += 1;
+            }
             buffered = 0;
             let key = is_keyframe_au(cfg.codec, au);
-            ensure!(!need_idr || key, "QSV did not honor forced IDR");
+            ensure!(!idr || key, "QSV did not honor forced IDR");
             if !started {
-                log_active(output, node, rotation, mode, false, cfg, pad);
+                log_active(output, node, rotation, current_mode, false, cfg, pad);
                 started = true;
+                if stream_slot > 0 && stagger_idr_at.is_none() {
+                    stagger_idr_at =
+                        Some(Instant::now() + Duration::from_millis(650 * stream_slot as u64));
+                }
             }
             if *stop.borrow() || stop.has_changed().is_err() {
                 break;
@@ -965,11 +1170,13 @@ fn stream(
             }
             let pkt = package_desktop_au_slice(package, *index, au);
             *index = index.wrapping_add(1);
-            need_idr = !sender.try_send_native_desktop_frame(ch, pkt, key, cfg.fps);
-            if !need_idr {
+            let accepted = sender.try_send_native_desktop_frame(ch, pkt, key, cfg.fps);
+            if !accepted {
+                need_idr = true;
+            } else {
                 stats.sent += 1;
             }
-            stats.maybe_report(output);
+            stats.maybe_report(output, current_mode.tile_cols, cfg.bitrate_kbps);
         }
         Ok(())
     })();
@@ -1073,35 +1280,51 @@ mod tests {
             ..Default::default()
         };
         assert!(prefer_low_power(&cfg));
-        assert_eq!(tile_cols_for(&cfg, 0, true, 2), 2);
-        assert_eq!(tile_cols_for(&cfg, 0, true, 1), 0);
-        assert_eq!(tile_cols_for(&cfg, 0, false, 2), 0);
+        assert_eq!(tile_cols_for(&cfg, 0, true, 2, 1), 2);
+        assert_eq!(tile_cols_for(&cfg, 0, true, 2, 2), 0);
+        assert_eq!(tile_cols_for(&cfg, 0, true, 2, 3), 0);
+        assert_eq!(tile_cols_for(&cfg, 0, true, 1, 1), 0);
+        assert_eq!(tile_cols_for(&cfg, 0, false, 2, 1), 0);
 
         cfg.width = 480;
-        assert_eq!(tile_cols_for(&cfg, 0, true, 2), 0);
-        assert_eq!(tile_cols_for(&cfg, 32, true, 2), 2);
+        assert_eq!(tile_cols_for(&cfg, 0, true, 2, 1), 0);
+        assert_eq!(tile_cols_for(&cfg, 32, true, 2, 1), 2);
+
+        cfg.width = 3840;
+        cfg.height = 2160;
+        assert_eq!(tile_cols_for(&cfg, 0, true, 2, 3), 2);
 
         cfg.width = 900;
         cfg.height = 1440;
         cfg.fps = 60;
         assert!(prefer_low_power(&cfg));
-        assert_eq!(tile_cols_for(&cfg, 0, true, 2), 2);
+        assert_eq!(tile_cols_for(&cfg, 0, true, 2, 1), 2);
+        assert_eq!(tile_cols_for(&cfg, 0, true, 2, 3), 0);
 
         cfg.codec = VideoCodecType::KH264;
-        assert!(!prefer_low_power(&cfg));
-        assert_eq!(tile_cols_for(&cfg, 0, true, 2), 0);
+        assert!(prefer_low_power(&cfg));
+        assert_eq!(tile_cols_for(&cfg, 0, true, 2, 1), 0);
     }
 
     #[test]
-    fn rejects_unsupported_modes_before_device_open() {
+    fn accepts_165hz_and_rejects_unsupported_modes_before_device_open() {
         let mut cfg = VideoEncoderConfig {
             width: 900,
             height: 1440,
-            fps: 60,
+            fps: 165,
             codec: VideoCodecType::KH264,
             device: Some("/not-a-device".into()),
             ..Default::default()
         };
+        // Reaches device open instead of failing FPS validation
+        let err = Encoder::open(&cfg, 0, 0, true, 0).err().unwrap().to_string();
+        assert_ne!(err, "unsupported QSV mode");
+        cfg.fps = 166;
+        assert_eq!(
+            Encoder::open(&cfg, 0, 0, true, 0).err().unwrap().to_string(),
+            "unsupported QSV mode"
+        );
+        cfg.fps = 60;
         for (rotation, depth, codec) in [
             (4, false, VideoCodecType::KH264),
             (0, true, VideoCodecType::KH264),
@@ -1191,7 +1414,7 @@ mod tests {
     fn live_qsv_dmabuf() -> Result<()> {
         let output = std::env::var("PICO_PROBE_OUTPUT")?;
         let fps = std::env::var("PICO_PROBE_FPS").map_or(Ok(60), |value| value.parse::<u32>())?;
-        ensure!((15..=144).contains(&fps), "probe fps outside QSV range");
+        ensure!((15..=165).contains(&fps), "probe fps outside QSV range");
         let (_, device) =
             crate::media::gpu::resolve_gpu(crate::media::encoder::EncoderBackend::Qsv, None)?;
         let rotation = super::super::capture::native_transform(
@@ -1462,6 +1685,327 @@ mod tests {
                 sync_times[sync_times.len() * 95 / 100],
                 ovlp_fps,
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "benchmarks 3 concurrent native Intel QSV desktop streams at full display rates"]
+    fn live_qsv_three_display_full_speed() -> Result<()> {
+        use super::super::gbm::{
+            DRM_FORMAT_XRGB8888, GbmDevice, I915_FORMAT_MOD_4_TILED, I915_FORMAT_MOD_Y_TILED,
+        };
+        use crate::proto::ps_rpc::package_config::PackageType;
+        use std::os::fd::AsFd;
+
+        struct DispSpec {
+            name: &'static str,
+            src_w: u32,
+            src_h: u32,
+            dst_w: u32,
+            dst_h: u32,
+            rot: u32,
+            fps: u32,
+            kbps: u32,
+            ten_bit: bool,
+        }
+        struct DispStat {
+            name: &'static str,
+            target_fps: u32,
+            tile_cols: u32,
+            fps: f64,
+            p50_us: u128,
+            p95_us: u128,
+            p99_us: u128,
+            max_us: u128,
+            vpp_p95_us: u128,
+            enc_p95_us: u128,
+            over_budget: usize,
+            over_25ms: usize,
+        }
+
+        let (_, device) =
+            crate::media::gpu::resolve_gpu(crate::media::encoder::EncoderBackend::Qsv, None)?;
+        let node = device.as_deref().context("missing Intel render node")?;
+
+        let scenarios: [(&str, bool, [DispSpec; 3]); 4] = [
+            (
+                "PICO-RES HEVC 8-bit (60/120/165)",
+                true,
+                [
+                    DispSpec { name: "DP-1", src_w: 1920, src_h: 1200, dst_w: 900, dst_h: 1440, rot: 1, fps: 60, kbps: 15_000, ten_bit: false },
+                    DispSpec { name: "HDMI-A-1", src_w: 2560, src_h: 1600, dst_w: 1728, dst_h: 1080, rot: 0, fps: 120, kbps: 20_000, ten_bit: false },
+                    DispSpec { name: "eDP-1", src_w: 2560, src_h: 1600, dst_w: 1728, dst_h: 1080, rot: 0, fps: 165, kbps: 20_000, ten_bit: false },
+                ],
+            ),
+            (
+                "PICO-RES HEVC 10-bit P010 (60/120/165)",
+                true,
+                [
+                    DispSpec { name: "DP-1", src_w: 1920, src_h: 1200, dst_w: 900, dst_h: 1440, rot: 1, fps: 60, kbps: 15_000, ten_bit: true },
+                    DispSpec { name: "HDMI-A-1", src_w: 2560, src_h: 1600, dst_w: 1728, dst_h: 1080, rot: 0, fps: 120, kbps: 20_000, ten_bit: true },
+                    DispSpec { name: "eDP-1", src_w: 2560, src_h: 1600, dst_w: 1728, dst_h: 1080, rot: 0, fps: 165, kbps: 20_000, ten_bit: true },
+                ],
+            ),
+            (
+                "FULL-RES HEVC 8-bit (60/120/90)",
+                true,
+                [
+                    DispSpec { name: "DP-1", src_w: 1920, src_h: 1200, dst_w: 1200, dst_h: 1920, rot: 1, fps: 60, kbps: 15_000, ten_bit: false },
+                    DispSpec { name: "HDMI-A-1", src_w: 2560, src_h: 1600, dst_w: 2560, dst_h: 1600, rot: 0, fps: 120, kbps: 25_000, ten_bit: false },
+                    DispSpec { name: "eDP-1", src_w: 2560, src_h: 1600, dst_w: 2560, dst_h: 1600, rot: 0, fps: 90, kbps: 20_000, ten_bit: false },
+                ],
+            ),
+            (
+                "FULL-RES HEVC 8-bit max (60/120/165)",
+                false,
+                [
+                    DispSpec { name: "DP-1", src_w: 1920, src_h: 1200, dst_w: 1200, dst_h: 1920, rot: 1, fps: 60, kbps: 15_000, ten_bit: false },
+                    DispSpec { name: "HDMI-A-1", src_w: 2560, src_h: 1600, dst_w: 2560, dst_h: 1600, rot: 0, fps: 120, kbps: 25_000, ten_bit: false },
+                    DispSpec { name: "eDP-1", src_w: 2560, src_h: 1600, dst_w: 2560, dst_h: 1600, rot: 0, fps: 165, kbps: 25_000, ten_bit: false },
+                ],
+            ),
+        ];
+
+        let prev_active = ACTIVE_QSV_STREAMS.load(Ordering::Acquire);
+        let _active_guards = [
+            ActiveQsvGuard::enter(),
+            ActiveQsvGuard::enter(),
+            ActiveQsvGuard::enter(),
+        ];
+        let active_count = ACTIVE_QSV_STREAMS.load(Ordering::Acquire);
+        assert_eq!(active_count, prev_active + 3);
+
+        for (label, enforce, specs) in scenarios {
+            let barrier = Arc::new(std::sync::Barrier::new(3));
+            let stats: Vec<DispStat> = std::thread::scope(|scope| {
+                let handles: Vec<_> = specs
+                    .iter()
+                    .enumerate()
+                    .map(|(ch_idx, sp)| {
+                        let barrier = Arc::clone(&barrier);
+                        let dev = device.clone();
+                        scope.spawn(move || -> Result<DispStat> {
+                            let gbm = GbmDevice::open_path(node)?;
+                            let cfg = VideoEncoderConfig {
+                                width: sp.dst_w,
+                                height: sp.dst_h,
+                                device: dev,
+                                fps: sp.fps,
+                                bitrate_kbps: sp.kbps,
+                                codec: VideoCodecType::KH265,
+                                bit_depth_10: sp.ten_bit,
+                                ..Default::default()
+                            };
+                            let mode = fast_mode_for(&cfg, 0, active_count);
+                            let bos = [0u64, 1].map(|_| {
+                                if mode.tiled {
+                                    gbm.alloc_with_modifiers(
+                                        sp.src_w,
+                                        sp.src_h,
+                                        DRM_FORMAT_XRGB8888,
+                                        &[I915_FORMAT_MOD_4_TILED, I915_FORMAT_MOD_Y_TILED],
+                                    )
+                                    .or_else(|_| gbm.alloc_linear(sp.src_w, sp.src_h, DRM_FORMAT_XRGB8888))
+                                } else {
+                                    gbm.alloc_linear(sp.src_w, sp.src_h, DRM_FORMAT_XRGB8888)
+                                }
+                            });
+                            let bo0 = bos[0].as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+                            let bo1 = bos[1].as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+                            let bos_ref = [bo0, bo1];
+
+                            let mut encoder = Encoder::open(
+                                &cfg,
+                                0,
+                                sp.rot,
+                                mode.low_power,
+                                mode.tile_cols,
+                            )?;
+                            let (ctrl, _) = mpsc::channel(1);
+                            let (tx, mut rx) = mpsc::channel(32);
+                            let sender = PeerSender::new(ctrl, tx, "bench".into(), false);
+                            let ch = Arc::new(AtomicU8::new((ch_idx + 3) as u8));
+                            let (_quit, stop) = watch::channel(false);
+                            let mut pipeline = Some(Pipeline::start(
+                                &encoder,
+                                sender,
+                                ch,
+                                stop,
+                                VideoPacketFormat {
+                                    kind: PackageType::KRaw,
+                                    legacy_dynamic: false,
+                                },
+                                VideoCodecType::KH265,
+                                1,
+                            )?);
+
+                            let interval =
+                                Duration::from_nanos(1_000_000_000 / u64::from(sp.fps));
+                            let budget_us = 1_000_000 / u128::from(sp.fps);
+                            let duration = Duration::from_secs(3);
+                            let mut lats = Vec::with_capacity((sp.fps as usize) * 4);
+                            let mut vpps = Vec::with_capacity((sp.fps as usize) * 4);
+                            let mut encs = Vec::with_capacity((sp.fps as usize) * 4);
+                            let mut in_flight_submit: Option<Instant> = None;
+                            let mut seen_keyframe = false;
+
+                            barrier.wait();
+                            let start = Instant::now();
+                            let mut idx = 0u64;
+                            while start.elapsed() < duration {
+                                let due = start + interval.mul_f64(idx as f64);
+                                if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                                    std::thread::sleep(wait);
+                                }
+                                let f_start = Instant::now();
+                                let slot = (idx & 1) as usize;
+                                encoder.sync_slot(slot)?;
+                                let bo = bos_ref[slot];
+                                let frame = QsvFrame {
+                                    slot,
+                                    allocation: (slot as u64) + 1,
+                                    fd: bo.fd.as_fd(),
+                                    width: sp.src_w,
+                                    height: sp.src_h,
+                                    stride: bo.stride,
+                                    fourcc: DRM_FORMAT_XRGB8888,
+                                    modifier: bo.modifier,
+                                };
+                                let vpp_t0 = Instant::now();
+                                let surf = encoder.vpp(&frame)?;
+                                let vpp_us = vpp_t0.elapsed().as_micros();
+
+                                if let Some(prev_t0) = in_flight_submit.take() {
+                                    let done = pipeline.as_ref().unwrap().wait()?;
+                                    ensure!(done.produced, "{} dropped frame", sp.name);
+                                    lats.push(done.finished_at.saturating_duration_since(prev_t0).as_micros());
+                                    encs.push(u128::from(done.encode_us));
+                                }
+                                vpps.push(vpp_us);
+                                pipeline.as_ref().unwrap().submit(EncodeJob {
+                                    surface: Some(surf),
+                                    channel: (ch_idx + 3) as u8,
+                                    idr: idx == 0,
+                                    fps: sp.fps,
+                                    vpp_us: vpp_us as u64,
+                                })?;
+                                in_flight_submit = Some(f_start);
+                                while let Ok(pkt) = rx.try_recv() {
+                                    if is_keyframe_au(VideoCodecType::KH265, &pkt.payload) {
+                                        seen_keyframe = true;
+                                    }
+                                }
+                                idx += 1;
+                            }
+                            if let Some(prev_t0) = in_flight_submit.take() {
+                                let done = pipeline.as_ref().unwrap().wait()?;
+                                ensure!(done.produced, "{} dropped final frame", sp.name);
+                                lats.push(done.finished_at.saturating_duration_since(prev_t0).as_micros());
+                                encs.push(u128::from(done.encode_us));
+                            }
+                            while let Ok(pkt) = rx.try_recv() {
+                                if is_keyframe_au(VideoCodecType::KH265, &pkt.payload) {
+                                    seen_keyframe = true;
+                                }
+                            }
+                            ensure!(seen_keyframe, "{} produced no keyframe", sp.name);
+                            let elapsed = start.elapsed().as_secs_f64();
+                            let _ = pipeline.take().unwrap().finish();
+
+                            let frames = lats.len();
+                            let over_budget = lats.iter().filter(|&&us| us > budget_us).count();
+                            let over_25ms = lats.iter().filter(|&&us| us > 25_000).count();
+                            lats.sort_unstable();
+                            vpps.sort_unstable();
+                            encs.sort_unstable();
+                            Ok(DispStat {
+                                name: sp.name,
+                                target_fps: sp.fps,
+                                tile_cols: mode.tile_cols,
+                                fps: frames as f64 / elapsed,
+                                p50_us: lats[frames * 50 / 100],
+                                p95_us: lats[frames * 95 / 100],
+                                p99_us: lats[frames * 99 / 100],
+                                max_us: lats[frames - 1],
+                                vpp_p95_us: vpps[vpps.len() * 95 / 100],
+                                enc_p95_us: encs[encs.len() * 95 / 100],
+                                over_budget,
+                                over_25ms,
+                            })
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .collect::<Result<Vec<_>>>()
+            })?;
+
+            let strict = std::env::var_os("PICO_QSV_STRICT_LATENCY").is_some_and(|v| v == "1");
+            eprintln!("\n=== {label} ===");
+            for st in &stats {
+                eprintln!(
+                    "  {:8} tgt={:3} tile={} | fps={:6.2} | lat(ms) p50={:.2} p95={:.2} p99={:.2} max={:.2} | vpp95={:.2} enc95={:.2} | >bgt={} >25ms={}",
+                    st.name,
+                    st.target_fps,
+                    st.tile_cols,
+                    st.fps,
+                    st.p50_us as f64 / 1000.0,
+                    st.p95_us as f64 / 1000.0,
+                    st.p99_us as f64 / 1000.0,
+                    st.max_us as f64 / 1000.0,
+                    st.vpp_p95_us as f64 / 1000.0,
+                    st.enc_p95_us as f64 / 1000.0,
+                    st.over_budget,
+                    st.over_25ms,
+                );
+            }
+            for st in &stats {
+                ensure!(
+                    st.tile_cols == 0,
+                    "{label} {}: expected multi-display tile_cols=0, got {}",
+                    st.name,
+                    st.tile_cols
+                );
+                ensure!(
+                    st.max_us <= 60_000,
+                    "{label} {}: max_us {} > 60000",
+                    st.name,
+                    st.max_us
+                );
+                if enforce {
+                    let ratio = if strict {
+                        0.98
+                    } else if st.target_fps >= 165 {
+                        0.85
+                    } else {
+                        0.95
+                    };
+                    let min_fps = f64::from(st.target_fps) * ratio;
+                    ensure!(
+                        st.fps >= min_fps,
+                        "{label} {}: fps {:.2} < {:.2}",
+                        st.name,
+                        st.fps,
+                        min_fps
+                    );
+                    if strict {
+                        ensure!(
+                            st.p95_us <= 12_000,
+                            "{label} {}: p95_us {} > 12000",
+                            st.name,
+                            st.p95_us
+                        );
+                        ensure!(
+                            st.max_us <= 25_000,
+                            "{label} {}: max_us {} > 25000",
+                            st.name,
+                            st.max_us
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     }

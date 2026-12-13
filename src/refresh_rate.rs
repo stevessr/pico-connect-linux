@@ -2,8 +2,10 @@
 //!
 //! Aligns the PC streaming cadence (VR and desktop capture/encode FPS) with the headset's hardware
 //! panel refresh rate via ADB + `pico_window_suite` (`fpspatch.sh` + `pxrfps`) when available:
-//! - VR sessions and high-refresh monitors (e.g. 165 Hz `eDP-1`) run at 90 Hz (1:1).
-//! - 60 Hz desktop monitors (e.g. `DP-1`, `HDMI-A-1`) switch the headset to 60 Hz (1:1).
+//! - VR sessions and high-refresh monitors (e.g. `eDP-1`, `HDMI-A-1`) can run up to 90 Hz (1:1).
+//! - 60 Hz desktop monitors (e.g. `DP-1`) switch the headset to 60 Hz when streamed alone, while
+//!   multi-display sessions pick the highest active desktop refresh bucket (`90 Hz` when any monitor
+//!   runs above `80 Hz`).
 //! - Stops and disconnects cleanly restore the headset's prior `/data/adb/pico_fps/config`.
 
 use std::process::Stdio;
@@ -57,26 +59,45 @@ pub fn desktop_target_fps(refresh_mhz: i32, request: i32, limit: u32) -> u32 {
     rate.clamp(15, cap)
 }
 
-/// Cap concurrent multi-display desktop streams to 60 fps so all monitors share a 1:1
-/// 60 Hz cadence without saturating the headset's `vrshell` compositor & decoders.
-/// Single-display sessions keep the full configured ceiling (default 90 fps).
-pub fn effective_desktop_fps_limit(configured_limit: u32, active_display_count: usize) -> u32 {
-    if active_display_count >= 2 {
+fn multi_display_fps_cap() -> Option<u32> {
+    static CAP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("PICO_DESKTOP_MULTI_FPS_CAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&c| c > 0)
+            .map(|c| c.clamp(15, 165))
+    })
+}
+
+fn apply_multi_display_fps_cap(
+    configured_limit: u32,
+    active_display_count: usize,
+    cap: Option<u32>,
+) -> u32 {
+    if active_display_count >= 2
+        && let Some(cap) = cap.filter(|&c| c > 0)
+    {
         if configured_limit == 0 {
-            60
+            cap
         } else {
-            configured_limit.min(60)
+            configured_limit.min(cap)
         }
     } else {
         configured_limit
     }
 }
 
+/// Preserve the configured desktop FPS limit across single- and multi-display sessions by default,
+/// with an optional `PICO_DESKTOP_MULTI_FPS_CAP` ceiling for bandwidth-constrained headsets.
+pub fn effective_desktop_fps_limit(configured_limit: u32, active_display_count: usize) -> u32 {
+    apply_multi_display_fps_cap(configured_limit, active_display_count, multi_display_fps_cap())
+}
+
 /// Desired headset refresh rate for the current streaming scene, or `None` when idle.
 ///
-/// VR takes priority over desktop overlays; single-display desktop follows that display's FPS
-/// (e.g. `90` for a high-refresh monitor, `60` for a 60 Hz monitor); multi-display desktop runs at
-/// `60` Hz to match the multi-monitor cadence without overloading `vrshell`.
+/// VR takes priority over desktop overlays; desktop sessions select the bucket corresponding to
+/// the highest active display refresh rate (e.g. `90` Hz when any monitor exceeds `80` fps).
 pub fn target_headset_hz(
     vr_active: bool,
     vr_fps: u32,
@@ -84,10 +105,8 @@ pub fn target_headset_hz(
 ) -> Option<u32> {
     if vr_active {
         Some(headset_hz_for_fps(vr_fps))
-    } else if active_desktop_fps.len() == 1 {
-        Some(headset_hz_for_fps(active_desktop_fps[0]))
-    } else if active_desktop_fps.len() >= 2 {
-        Some(60)
+    } else if let Some(&max_fps) = active_desktop_fps.iter().max() {
+        Some(headset_hz_for_fps(max_fps))
     } else {
         None
     }
@@ -522,15 +541,18 @@ mod tests {
     }
 
     #[test]
-    fn effective_desktop_fps_limit_caps_multi_display() {
+    fn effective_desktop_fps_limit_preserves_full_rates_unless_capped() {
         assert_eq!(effective_desktop_fps_limit(90, 0), 90);
         assert_eq!(effective_desktop_fps_limit(90, 1), 90);
-        assert_eq!(effective_desktop_fps_limit(90, 2), 60);
-        assert_eq!(effective_desktop_fps_limit(90, 3), 60);
+        assert_eq!(effective_desktop_fps_limit(90, 2), 90);
+        assert_eq!(effective_desktop_fps_limit(90, 3), 90);
         assert_eq!(effective_desktop_fps_limit(0, 1), 0);
-        assert_eq!(effective_desktop_fps_limit(0, 2), 60);
+        assert_eq!(effective_desktop_fps_limit(0, 3), 0);
         assert_eq!(effective_desktop_fps_limit(60, 3), 60);
-        assert_eq!(effective_desktop_fps_limit(30, 3), 30);
+        assert_eq!(effective_desktop_fps_limit(165, 3), 165);
+        assert_eq!(apply_multi_display_fps_cap(90, 2, Some(60)), 60);
+        assert_eq!(apply_multi_display_fps_cap(0, 3, Some(60)), 60);
+        assert_eq!(apply_multi_display_fps_cap(30, 3, Some(60)), 30);
     }
 
     #[test]
@@ -538,8 +560,10 @@ mod tests {
         assert_eq!(target_headset_hz(true, 90, &[60]), Some(90));
         assert_eq!(target_headset_hz(false, 90, &[60]), Some(60));
         assert_eq!(target_headset_hz(false, 90, &[60, 60]), Some(60));
-        assert_eq!(target_headset_hz(false, 90, &[60, 90]), Some(60));
-        assert_eq!(target_headset_hz(false, 90, &[90, 90]), Some(60));
+        assert_eq!(target_headset_hz(false, 90, &[60, 72]), Some(72));
+        assert_eq!(target_headset_hz(false, 90, &[60, 90]), Some(90));
+        assert_eq!(target_headset_hz(false, 90, &[60, 120, 165]), Some(90));
+        assert_eq!(target_headset_hz(false, 90, &[90, 90]), Some(90));
         assert_eq!(target_headset_hz(false, 90, &[90]), Some(90));
         assert_eq!(target_headset_hz(false, 90, &[72]), Some(72));
         assert_eq!(target_headset_hz(false, 90, &[]), None);

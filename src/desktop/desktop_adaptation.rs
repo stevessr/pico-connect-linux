@@ -12,7 +12,7 @@ pub(super) struct GpuPacing {
 }
 impl GpuPacing {
     pub(super) fn new(fps: u32) -> Self {
-        let max = fps.clamp(1, 144);
+        let max = fps.clamp(1, 165);
         Self { max, fps: max, ema_us: 0, busy: 0, healthy: 0 }
     }
     /// PipeWire cannot renegotiate its producer FPS cheaply. When the measured
@@ -57,9 +57,9 @@ impl GpuPacing {
 pub(super) struct RefreshGovernor { rates:Vec<u32>, network_cap:u32, current:u32, busy:u8, healthy:u8 }
 impl RefreshGovernor {
     pub(super) fn new(max:u32,hardware:&[u32])->Self{
-        let max=max.clamp(1,144);
+        let max=max.clamp(1,165);
         let mut rates=vec![max,max.min(15)];
-        rates.extend([24,30,40,45,48,50,60,72,75,80,90,100,120,144].into_iter().filter(|&v|v<=max));
+        rates.extend([24,30,40,45,48,50,60,72,75,80,90,100,120,144,165].into_iter().filter(|&v|v<=max));
         rates.extend(hardware.iter().copied().filter(|&v|v>=15 && v<=max));
         rates.sort_unstable();rates.dedup();
         Self{rates,network_cap:max,current:max,busy:0,healthy:0}
@@ -106,6 +106,9 @@ fn refresh_governor_caps_and_recovers_without_flapping(){
     for _ in 0..11{assert_eq!(g.update(90,false,true),72);}
     assert_eq!(g.update(90,false,true),75);
     for _ in 0..20{assert_eq!(g.update(90,false,false),75);}
+    let mut hi = RefreshGovernor::new(165, &[60, 120, 165]);
+    assert_eq!(hi.update(165, false, true), 165);
+    assert_eq!(hi.update(120, false, true), 120);
 }
 
 #[cfg(test)]

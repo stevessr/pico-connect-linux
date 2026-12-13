@@ -223,6 +223,29 @@ pub(crate) fn native_desktop_quality_enabled(source: CaptureSource, backend: Enc
         || (source == CaptureSource::PipeWire && native_desktop_requested() && effective_backend(backend) == EncoderBackend::Nvenc)
 }
 
+pub(crate) fn native_qsv_quality_enabled(
+    source: CaptureSource,
+    backend: EncoderBackend,
+    device: Option<&str>,
+) -> bool {
+    #[cfg(native_qsv)]
+    {
+        matches!(source, CaptureSource::Auto | CaptureSource::Screencopy)
+            && backend == EncoderBackend::Qsv
+            && device.is_some()
+            && super::niri::active()
+            && std::env::var_os("PICO_PW_NODE").is_none()
+            && ["PICO_NATIVE_DESKTOP", "PICO_NATIVE_DMABUF", "PICO_QSV_DMABUF"]
+                .iter()
+                .all(|key| std::env::var_os(key).is_none_or(|v| v != "0"))
+    }
+    #[cfg(not(native_qsv))]
+    {
+        let _ = (source, backend, device);
+        false
+    }
+}
+
 /// Keep encoder padding separate from the desktop's advertised render geometry.
 /// The legacy setting retains the old padded render size for incompatible peers.
 pub(crate) fn native_desktop_separate_geometry(source: CaptureSource, backend: EncoderBackend) -> bool {
@@ -589,7 +612,7 @@ pub fn spawn_desktop_video_streamer(
     // Normalize dimensions to valid even values
     cfg.width = (cfg.width.max(320)) & !1;
     cfg.height = (cfg.height.max(240)) & !1;
-    cfg.fps = cfg.fps.clamp(15, 144);
+    cfg.fps = cfg.fps.clamp(15, 165);
 
     tokio::spawn(async move {
         let managed_target = vdisp_mgr.screencopy_target(&display_id);
@@ -618,12 +641,8 @@ pub fn spawn_desktop_video_streamer(
         let screencopy_output = managed_target.or(physical_output);
         let mut frame_index: u32 = 1;
         #[cfg(native_qsv)]
-        if matches!(capture_source, CaptureSource::Auto | CaptureSource::Screencopy)
-            && cfg.backend == EncoderBackend::Qsv && cfg.device.is_some()
+        if native_qsv_quality_enabled(capture_source, cfg.backend, cfg.device.as_deref())
             && (cfg.codec == VideoCodecType::KH265 || (!cfg.bit_depth_10 && cfg.codec == VideoCodecType::KH264))
-            && super::niri::active() && std::env::var_os("PICO_PW_NODE").is_none()
-            && ["PICO_NATIVE_DESKTOP", "PICO_NATIVE_DMABUF", "PICO_QSV_DMABUF"]
-                .iter().all(|key| std::env::var_os(key).is_none_or(|v| v != "0"))
             && let Some(output) = screencopy_output.clone()
             && !std::env::var("PICO_NATIVE_SHM_OUTPUTS").is_ok_and(|names|
                 names.split(',').any(|name| name.trim() == output))

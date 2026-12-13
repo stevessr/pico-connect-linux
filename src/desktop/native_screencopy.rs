@@ -145,9 +145,24 @@ pub(super) struct Capture {
     prefetched: Option<ZwlrScreencopyFrameV1>,
     pending: Option<ZwlrScreencopyFrameV1>, copied: bool, previous: bool,
     damage: bool, request_slot: Instant, pending_since: Instant, interval: Duration,
+    fps: u32, output_refresh_mhz: Option<u32>, last_ready: Option<Instant>,
     linear_bgra: bool, linear_rgba: bool,
     damage_copy: bool,
     followups: Option<u8>,
+}
+fn frame_interval(fps: u32) -> Duration {
+    Duration::from_nanos(1_000_000_000 / u64::from(fps.clamp(1, 165)))
+}
+fn will_wait_for_damage(previous: bool, followups: Option<u8>) -> bool {
+    previous && followups.is_none_or(|left| left == 0)
+}
+fn native_vblank_guard(target_fps: u32, output_refresh_mhz: Option<u32>) -> Option<Duration> {
+    let mhz = output_refresh_mhz?;
+    if mhz == 0 || u64::from(target_fps) * 1000 + 500 < u64::from(mhz) {
+        return None;
+    }
+    let native_ns = 1_000_000_000_000u64 / u64::from(mhz);
+    Some(Duration::from_nanos(native_ns * 3 / 4))
 }
 // Keep the scheduled phase through small wake-up delays. Rebase after a
 // missed slot or idle damage wait instead of issuing catch-up requests.
@@ -196,12 +211,13 @@ impl Capture {
             std::env::var("PICO_SCREENCOPY_RENDER_NODE").ok()
                 .map_or_else(|| GbmDevice::open_for_dev(state.main_device), |p| GbmDevice::open_path(&p)).ok()
         } else { None };
-        let interval = Duration::from_micros(1_000_000 / u64::from(fps.clamp(1, 144)));
+        let interval = frame_interval(fps);
         Ok(Self { conn, queue, state, manager, output, shm, dmabuf,
             buffers: [None, None], ring_len: 1, slot: 0, prefer_tiled: false, device,
             prefetched: None, pending: None, copied: false, previous: false,
             damage: std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0"),
             request_slot: Instant::now() - interval, pending_since: Instant::now(), interval,
+            fps: fps.clamp(1, 165), output_refresh_mhz: None, last_ready: None,
             linear_bgra, linear_rgba, damage_copy: false, followups: None })
     }
     #[cfg(native_qsv)]
@@ -366,7 +382,12 @@ impl Capture {
         if self.damage_copy && !self.state.invalid_damage { self.state.damage_rect } else { None }
     }
     pub(super) fn set_fps(&mut self, fps: u32) {
-        self.interval = Duration::from_micros(1_000_000 / u64::from(fps.clamp(1, 144)));
+        self.fps = fps.clamp(1, 165);
+        self.interval = frame_interval(fps);
+    }
+    #[cfg(native_qsv)]
+    pub(super) fn set_output_refresh_mhz(&mut self, mhz: Option<u32>) {
+        self.output_refresh_mhz = mhz;
     }
     // Format events are normally already in the socket after encoding the
     // previous QSV frame. A read guard performs a nonblocking read, so avoid
@@ -392,13 +413,31 @@ impl Capture {
     }
 
     fn poll_ready(&mut self, timeout: i32) -> Result<bool> {
+        let deadline = Instant::now() + Duration::from_millis(timeout.max(0) as u64);
         let mut prefetched = false;
         if self.pending.is_none() {
-            let due = self.request_slot + self.interval;
-            let delay = due.saturating_duration_since(Instant::now());
+            let upcoming_damage = self.damage && will_wait_for_damage(self.previous, self.followups);
+            let due = if upcoming_damage
+                && let Some(guard) = native_vblank_guard(self.fps, self.output_refresh_mhz)
+                && let Some(ready_at) = self.last_ready
+            {
+                ready_at + guard
+            } else {
+                self.request_slot + self.interval
+            };
+            let now = Instant::now();
+            let delay = due.saturating_duration_since(now);
             if !delay.is_zero() {
-                std::thread::sleep(delay.min(Duration::from_millis(timeout.max(1) as u64)));
-                if Instant::now() < due { return Ok(false); }
+                if timeout <= 0 {
+                    return Ok(false);
+                }
+                let budget = deadline.saturating_duration_since(now);
+                if !budget.is_zero() {
+                    std::thread::sleep(delay.min(budget));
+                }
+                if Instant::now() < due {
+                    return Ok(false);
+                }
             }
             self.state.shm = None; self.state.dma = None; self.state.enumerated = false;
             self.state.ready = false; self.state.failed = false; self.state.inverted = false;
@@ -413,7 +452,7 @@ impl Capture {
             self.request_slot = advance_slot(self.request_slot, self.interval, self.pending_since);
             // A pacing sleep already spent this poll's time budget. Flush
             // the request now without delaying encode completion or stop.
-            if !delay.is_zero() && !prefetched {
+            if !delay.is_zero() && !prefetched && Instant::now() >= deadline {
                 self.conn.flush()?;
                 return Ok(false);
             }
@@ -421,7 +460,8 @@ impl Capture {
         if prefetched {
             self.read_prefetched()?;
         } else {
-            self.dispatch(timeout)?;
+            let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis().min(i32::MAX as u128) as i32;
+            self.dispatch(rem_ms)?;
         }
         if self.state.failed { bail!("{}", crate::i18n::tr("compositor rejected screencopy frame", "合成器拒绝屏幕采集帧")); }
         if !self.copied && self.state.enumerated {
@@ -433,6 +473,11 @@ impl Capture {
             else { pending.copy(buffer); }
             self.copied = true;
             self.conn.flush()?;
+            if !self.state.ready && timeout > 0 {
+                let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis().min(i32::MAX as u128) as i32;
+                self.dispatch(rem_ms)?;
+                if self.state.failed { bail!("{}", crate::i18n::tr("compositor rejected screencopy frame", "合成器拒绝屏幕采集帧")); }
+            }
         }
         if !self.state.ready {
             // A damage-wait capture is allowed to remain pending on a static screen.
@@ -440,6 +485,14 @@ impl Capture {
                 bail!("{}", crate::i18n::tr("screencopy frame timed out", "屏幕采集帧超时"));
             }
             return Ok(false);
+        }
+        let now = Instant::now();
+        self.last_ready = Some(now);
+        if self.damage_copy
+            && now.saturating_duration_since(self.pending_since) < self.interval * 2
+            && let Some(left) = self.followups.as_mut()
+        {
+            *left = 0;
         }
         if let Some(p) = self.pending.take() { p.destroy(); }
         self.previous = true;
@@ -521,6 +574,20 @@ mod tests {
         assert!(valid_size(1920,1080,7679).is_none());
         assert!(valid_size(9000,1080,36000).is_none());
         assert_eq!(fourcc(wl_shm::Format::Xrgb8888), Some(gbm::DRM_FORMAT_XRGB8888));
+    }
+    #[test]
+    fn vblank_guard_locks_native_rates_and_skips_downpacing() {
+        assert_eq!(frame_interval(165), Duration::from_nanos(6_060_606));
+        assert!(!will_wait_for_damage(false, Some(0)));
+        assert!(will_wait_for_damage(true, Some(0)));
+        assert!(!will_wait_for_damage(true, Some(2)));
+        assert!(will_wait_for_damage(true, None));
+        assert_eq!(native_vblank_guard(60, Some(60_002)), Some(Duration::from_nanos(12_499_583)));
+        assert_eq!(native_vblank_guard(120, Some(120_006)), Some(Duration::from_nanos(6_249_687)));
+        assert_eq!(native_vblank_guard(165, Some(165_002)), Some(Duration::from_nanos(4_545_399)));
+        // Down-pacing (e.g. 90 fps on 165 Hz) keeps fixed timer slot cadence.
+        assert_eq!(native_vblank_guard(90, Some(165_002)), None);
+        assert_eq!(native_vblank_guard(120, None), None);
     }
 }
 

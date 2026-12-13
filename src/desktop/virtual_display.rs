@@ -1551,13 +1551,15 @@ mod tests {
 /// Validate before allocating a compositor resource, including encoder alignment.
 pub fn validate_virtual_mode(width: u32, height: u32, fps: u32) -> anyhow::Result<(u32,u32,u32)> {
     anyhow::ensure!((320..=4096).contains(&width) && (240..=4096).contains(&height) && width % 2 == 0 && height % 2 == 0, "virtual display requires even dimensions within 320×240–4096×4096");
-    anyhow::ensure!((1..=144).contains(&fps), "virtual display refresh must be 1–144 Hz");
+    anyhow::ensure!((1..=165).contains(&fps), "virtual display refresh must be 1–165 Hz");
     Ok((width,height,fps.max(60)))
 }
 #[cfg(test)]
 #[test]
 fn custom_virtual_mode_validation() {
     assert_eq!(validate_virtual_mode(1200,1920,90).unwrap(), (1200,1920,90));
+    assert_eq!(validate_virtual_mode(2560,1600,165).unwrap(), (2560,1600,165));
+    assert!(validate_virtual_mode(2560,1600,166).is_err());
     assert!(validate_virtual_mode(1201,1920,90).is_err());
     assert!(validate_virtual_mode(4098,1920,90).is_err());
     assert!(validate_virtual_mode(1920,1080,0).is_err());

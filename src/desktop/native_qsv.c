@@ -140,13 +140,15 @@ PicoQsv *pico_qsv_open(const char *node, unsigned w, unsigned h, unsigned pad,
         vbv = FFMAX(vbv, FFMAX(4000000LL, px_buf));
     }
     c->rc_buffer_size = vbv;
-    c->gop_size = fps;
+    c->gop_size = fps * 2;
     c->max_b_frames = 0;
     c->refs = 1;
     // HEVC can emit generalized P/B pictures even with max_b_frames=0.
     if (hevc && av_opt_find(c->priv_data, "gpb", NULL, 0, 0))
         CHECK_AV(av_opt_set_int(c->priv_data, "gpb", 0, 0));
     if (low_power) CHECK_AV(av_opt_set_int(c->priv_data, "low_power", 1, 0));
+    if (!hevc && low_power && av_opt_find(c->priv_data, "low_delay_brc", NULL, 0, 0))
+        CHECK_AV(av_opt_set_int(c->priv_data, "low_delay_brc", 1, 0));
     if (hevc && tile_cols > 1 && (w + pad) >= (unsigned)tile_cols * 256u
         && av_opt_find(c->priv_data, "tile_cols", NULL, 0, 0))
         CHECK_AV(av_opt_set_int(c->priv_data, "tile_cols", tile_cols, 0));

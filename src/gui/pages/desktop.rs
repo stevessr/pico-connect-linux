@@ -473,7 +473,7 @@ fn virtual_displays(s: &Gui, k: &Kit, layer: &mut Vec<El>, title: &str) -> El {
     let niri = pico_connect_linux::desktop::backend::primary().name() == "niri";
     let fps = match s.cfg.desktop_fps {
         0 => 60,
-        fps => fps.clamp(30, 120),
+        fps => fps.clamp(30, 165),
     };
     let presets = row().w_full().flex_wrap().gap(8.0).children(
         VIRTUAL_PRESETS.into_iter().map(|(w, h)| {

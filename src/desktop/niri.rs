@@ -135,6 +135,12 @@ impl Layout {
         Some(&self.outputs.get(output)?.logical.as_ref()?.transform)
     }
 
+    pub(super) fn output_refresh_mhz(&self, output: &str) -> Option<u32> {
+        let o = self.outputs.get(output)?;
+        let rate = o.modes.get(o.current_mode?)?.refresh_rate;
+        (rate > 0).then_some(rate as u32)
+    }
+
     fn enabled(&self) -> impl Iterator<Item = (&String, &Logical, &Mode)> {
         self.outputs.iter().filter_map(|(name, o)| {
             Some((name, o.logical.as_ref()?, o.modes.get(o.current_mode?)?))
@@ -601,6 +607,24 @@ mod tests {
     #[test]
     fn set_output_resolution_rejects_too_small_dimensions() {
         assert!(set_output_resolution("Virtual-1", 100, 100, 60).is_err());
+    }
+
+    #[test]
+    fn output_refresh_mhz_reads_current_mode_rate() {
+        let layout = Layout {
+            outputs: serde_json::from_str(
+                r#"{
+                    "HDMI-A-1":{"modes":[{"width":2560,"height":1600,"refresh_rate":120006}],"current_mode":0,"logical":{"x":0,"y":0,"width":1706,"height":1066,"scale":1.5,"transform":"Normal"}},
+                    "eDP-1":{"modes":[{"width":2560,"height":1600,"refresh_rate":165002}],"current_mode":0,"logical":{"x":0,"y":1066,"width":1706,"height":1066,"scale":1.5,"transform":"Normal"}},
+                    "Unconfigured":{"modes":[{"width":1920,"height":1080,"refresh_rate":60000}],"current_mode":null,"logical":null}
+                }"#,
+            )
+            .unwrap(),
+        };
+        assert_eq!(layout.output_refresh_mhz("HDMI-A-1"), Some(120_006));
+        assert_eq!(layout.output_refresh_mhz("eDP-1"), Some(165_002));
+        assert_eq!(layout.output_refresh_mhz("Unconfigured"), None);
+        assert_eq!(layout.output_refresh_mhz("Missing"), None);
     }
 }
 

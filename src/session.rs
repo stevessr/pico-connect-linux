@@ -392,12 +392,19 @@ fn release_dpvr_output_owner(session_id: u64) {
 
 /// Cap each display's reported refresh rate (`refresh_rate_khz`, millihertz) at `fps`.
 fn cap_refresh_rates(displays: &[DisplayInfo], fps: u32) -> Vec<DisplayInfo> {
-    let cap = (fps.clamp(15, 240) * 1000) as i32;
+    let cap = if fps == 0 {
+        165_000
+    } else {
+        (fps.clamp(15, 240) * 1000) as i32
+    };
+    let fallback = if fps == 0 { 60_000 } else { cap };
     displays
         .iter()
         .cloned()
         .map(|mut d| {
-            if d.refresh_rate_khz <= 0 || d.refresh_rate_khz > cap {
+            if d.refresh_rate_khz <= 0 {
+                d.refresh_rate_khz = fallback;
+            } else if d.refresh_rate_khz > cap {
                 d.refresh_rate_khz = cap;
             }
             d
@@ -5668,14 +5675,38 @@ impl PeerSession {
         // Native local desktop can negotiate up to 80 Mbps; legacy Wi-Fi stays at 60 and USB at 20
         // (DP+USB-A adapter cables often link at USB 2.0; 60 Mbps saturates the gadget FIFO
         // and stalls control packets like OperateGameEnvCheckEvent during VR transitions).
-        let native_wifi = !self.sender.is_usb() && self.cfg.encoder_gpu.is_none()
-            && crate::desktop::capture::native_desktop_quality_enabled(self.cfg.capture_source, self.cfg.encoder_backend);
-        let max_desktop_kbps = if self.sender.is_usb() { 20_000 } else if native_wifi { 80_000 } else { 60_000 };
-        let requested = if p.bitrate_kbps > 0 { p.bitrate_kbps as u32 } else { self.cfg.desktop_bitrate_kbps };
-        // On the native local desktop route the host setting is a quality target,
+        let native_wifi = !self.sender.is_usb()
+            && self.cfg.encoder_gpu.is_none()
+            && crate::desktop::capture::native_desktop_quality_enabled(
+                self.cfg.capture_source,
+                self.cfg.encoder_backend,
+            );
+        let native_qsv_wifi = !self.sender.is_usb()
+            && crate::desktop::capture::native_qsv_quality_enabled(
+                self.cfg.capture_source,
+                self.cfg.encoder_backend,
+                self.cfg.encoder_gpu.as_deref(),
+            );
+        let max_desktop_kbps = if self.sender.is_usb() {
+            20_000
+        } else if native_wifi {
+            80_000
+        } else {
+            60_000
+        };
+        let requested = if p.bitrate_kbps > 0 {
+            p.bitrate_kbps as u32
+        } else {
+            self.cfg.desktop_bitrate_kbps
+        };
+        // On native local desktop routes the host setting is a quality target,
         // not overridden by a lower headset default. Announce the chosen rate.
-        let bitrate = if native_wifi { requested.max(self.cfg.desktop_bitrate_kbps) } else { requested }
-            .clamp(4_000, max_desktop_kbps);
+        let bitrate = if native_wifi || native_qsv_wifi {
+            requested.max(self.cfg.desktop_bitrate_kbps)
+        } else {
+            requested
+        }
+        .clamp(4_000, max_desktop_kbps);
 
         let mut ap = p.clone();
         ap.frame_rate = if p.frame_rate > 1000 {
@@ -7668,6 +7699,18 @@ mod refresh_cap_tests {
         let rates: Vec<i32> = out.iter().map(|d| d.refresh_rate_khz).collect();
         assert_eq!(rates, [90_000, 60_000, 90_000]);
         assert_eq!(out[0].display_id, "1");
+
+        let auto = cap_refresh_rates(
+            &[
+                display("1", 240_000),
+                display("2", 120_006),
+                display("3", 60_002),
+                display("4", 0),
+            ],
+            0,
+        );
+        let auto_rates: Vec<i32> = auto.iter().map(|d| d.refresh_rate_khz).collect();
+        assert_eq!(auto_rates, [165_000, 120_006, 60_002, 60_000]);
     }
 
     #[test]

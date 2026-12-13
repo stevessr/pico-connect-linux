@@ -274,7 +274,7 @@ pub(crate) fn latest_unique() -> Option<GpuSample> {
 }
 
 pub(crate) fn desktop_fps_cap(requested: u32, percent: u32) -> u32 {
-    let requested = requested.clamp(1, 144);
+    let requested = requested.clamp(1, 165);
     (requested * percent.clamp(35, 100) / 100).max(requested.min(30)).min(requested)
 }
 
