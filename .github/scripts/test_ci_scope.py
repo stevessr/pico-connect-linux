@@ -64,6 +64,9 @@ class ScopeTests(unittest.TestCase):
             self.assertTrue(any(cmd[-1] == WIRE_TEST for cmd in commands(chosen)))
         self.assertTrue(job_outputs(plan(["src/desktop/benchmark.rs"]))["x11"])
         self.assertTrue(job_outputs(plan(["src/media/gpu.rs"]))["ffmpeg"])
+        # The refresh-cap budget test starts TestPattern streams before
+        # injecting a single failed worker. Other workers need real FFmpeg.
+        self.assertTrue(job_outputs(plan(["src/desktop/input.rs"]))["ffmpeg"])
         for paths in [["src/gui/main.rs"], ["src/media/audio.rs"], ["README.md"]]:
             self.assertFalse(job_outputs(plan(paths))["ffmpeg"])
         self.assertTrue(all("--no-tests" in cmd for cmd in commands(FULL) if "nextest" in cmd))
