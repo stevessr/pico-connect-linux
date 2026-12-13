@@ -44,6 +44,21 @@ impl AdaptiveBitrate {
         }
     }
 
+    fn reserved_target(&self, target: u32, reserve: u32) -> u32 {
+        let floor = match self.stream {
+            Stream::Desktop => 4_000,
+            Stream::Stereo => 5_000,
+        };
+        target.saturating_sub(reserve).max(target.min(floor))
+    }
+
+    /// Fixed bitrate mode still honours the shared audio reservation.
+    pub(crate) fn update_fixed(&mut self, nominal: u32, f: VideoNetworkFeedback) -> Option<u32> {
+        let old = self.current;
+        self.current = self.reserved_target(nominal.min(self.ceiling), f.audio_reserve_kbps);
+        (old != self.current).then_some(self.current)
+    }
+
     /// Forget counter baselines, but never jump back to full rate on a roam.
     pub(crate) fn reset_feedback(&mut self) {
         self.previous = None;
@@ -61,6 +76,11 @@ impl AdaptiveBitrate {
         skipped: u32,
         now: Instant,
     ) -> Option<u32> {
+        let original = self.current;
+        let reserved_ceiling = self.reserved_target(self.ceiling, f.audio_reserve_kbps);
+        // Clamp immediately, including when there is no fresh TCP_INFO sample.
+        // This is a ceiling, so repeated polls do not subtract the reserve again.
+        self.current = self.current.min(reserved_ceiling);
         let link = f.link;
         if self
             .previous
@@ -90,7 +110,7 @@ impl AdaptiveBitrate {
         }
         let stalled = f.queue_age_us >= 18_000 || skipped >= 4;
         if !new_sample && !drops && !stalled && !audio_busy {
-            return None;
+            return (original != self.current).then_some(self.current);
         }
 
         let rtt = if new_sample { link.rtt_us } else { 0 };
@@ -173,10 +193,10 @@ impl AdaptiveBitrate {
             };
             if self.healthy >= samples {
                 self.healthy = 0;
-                self.current = old.saturating_add(step).min(self.ceiling);
+                self.current = old.saturating_add(step).min(reserved_ceiling);
             }
         }
-        (old != self.current).then_some(self.current)
+        (original != self.current).then_some(self.current)
     }
 }
 
@@ -254,6 +274,29 @@ mod tests {
             tick(&mut a, VideoNetworkFeedback { dropped: i, ..lost }, 5);
         }
         assert_eq!(a.current, 8_000);
+    }
+
+    #[test]
+    fn audio_reserve_clamps_ceiling_once_and_releases_on_pause() {
+        let mut a = AdaptiveBitrate::desktop(20_000);
+        let mut f = healthy();
+        f.audio_reserve_kbps = 1_000; // 3 Mbps across three screens
+        assert_eq!(a.update(f, 0, Instant::now()), Some(19_000));
+        for _ in 0..100 { tick(&mut a, f, 0); }
+        assert_eq!(a.current, 19_000);
+        f.audio_reserve_kbps = 0;
+        for _ in 0..20 { tick(&mut a, f, 0); }
+        assert_eq!(a.current, 20_000);
+        f.audio_reserve_kbps = 3_000;
+        assert_eq!(a.update_fixed(20_000, f), Some(17_000));
+        assert_eq!(a.update_fixed(20_000, f), None);
+        f.audio_reserve_kbps = 0;
+        assert_eq!(a.update_fixed(20_000, f), Some(20_000));
+        let mut stereo = AdaptiveBitrate::stereo(30_000, 40_000);
+        f.audio_reserve_kbps = 1_500;
+        assert_eq!(stereo.update_fixed(30_000, f), Some(28_500));
+        let mut low = AdaptiveBitrate::desktop(4_000);
+        assert_eq!(low.update_fixed(4_000, f), None);
     }
 
     #[test]

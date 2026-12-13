@@ -18,6 +18,19 @@ const FRAMES: usize = 8;
 const MAX_AGE: Duration = Duration::from_millis(80);
 const RAMP_FRAMES: usize = 96; // 2 ms at 48 kHz, interleaved stereo s16le
 
+fn audio_reserve_kbps() -> u32 {
+    static RESERVE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *RESERVE.get_or_init(|| {
+        std::env::var("PICO_AUDIO_RESERVE_KBPS").ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(3_000).clamp(2_000, 4_000)
+    })
+}
+
+fn reserve_per_lane(total: u32, active_lanes: u32) -> u32 {
+    if active_lanes == 0 { 0 } else { total.div_ceil(active_lanes) }
+}
+
 #[derive(Default)]
 struct PendingAudio {
     items: VecDeque<(Instant, TransportPacket)>,
@@ -69,6 +82,8 @@ pub(super) struct SpeakerQueue {
     dropped: AtomicU64,
     expired: AtomicU64,
     late_writes: AtomicU64,
+    // Zero means audio paused/stopped; otherwise number of negotiated video lanes.
+    reservation_lanes: std::sync::atomic::AtomicU32,
 }
 
 impl SpeakerQueue {
@@ -78,6 +93,14 @@ impl SpeakerQueue {
 
     pub(super) fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn set_reservation_lanes(&self, lanes: u32) {
+        self.reservation_lanes.store(lanes, Ordering::Release);
+    }
+
+    pub(super) fn reserved_kbps_per_lane(&self) -> u32 {
+        reserve_per_lane(audio_reserve_kbps(), self.reservation_lanes.load(Ordering::Acquire))
     }
 
     pub(super) fn expired(&self) -> u64 {
@@ -263,6 +286,24 @@ mod tests {
         q.reset();
         assert!(q.push(q.epoch(), original.clone()));
         assert_eq!(q.pop(Instant::now()).unwrap().payload, original.payload);
+    }
+
+    #[test]
+    fn bandwidth_reservation_is_shared_once_per_connection() {
+        assert_eq!(reserve_per_lane(3_000, 0), 0);
+        assert_eq!(reserve_per_lane(3_000, 1), 3_000);
+        assert_eq!(reserve_per_lane(3_000, 2), 1_500);
+        assert_eq!(reserve_per_lane(3_000, 3), 1_000);
+        assert_eq!(reserve_per_lane(4_000, 5), 800);
+        assert_eq!(reserve_per_lane(2_000, 3), 667);
+        let q = SpeakerQueue::default();
+        q.set_reservation_lanes(3);
+        let share = q.reserved_kbps_per_lane();
+        assert!((2_000..=4_002).contains(&(share * 3)));
+        q.reset(); // TCP reconnect is not an audio pause.
+        assert_eq!(q.reserved_kbps_per_lane(), share);
+        q.set_reservation_lanes(0);
+        assert_eq!(q.reserved_kbps_per_lane(), 0);
     }
 
     #[test]

@@ -100,6 +100,7 @@ pub(crate) struct VideoNetworkFeedback {
     pub audio_queue_age_us: u32,
     pub audio_dropped: u64,
     pub audio_late_writes: u64,
+    pub audio_reserve_kbps: u32, // per video lane, not per session
 }
 
 /// Linux kernel `TCP_INFO` telemetry snapshot used for congestion detection on Wi-Fi links.
@@ -927,6 +928,7 @@ impl PeerSender {
                     feedback.audio_queue_age_us = speaker.oldest_age_us(Instant::now());
                     feedback.audio_dropped = speaker.dropped();
                     feedback.audio_late_writes = speaker.late_writes();
+                    feedback.audio_reserve_kbps = speaker.reserved_kbps_per_lane();
                 }
                 Some(feedback)
             }
@@ -987,6 +989,12 @@ impl PeerSender {
         let speaker = Arc::new(SpeakerQueue::default());
         self.speaker = Some(Arc::clone(&speaker));
         PriorityReceiver { ctrl, speaker }
+    }
+
+    pub(crate) fn set_audio_reservation_lanes(&self, lanes: u32) {
+        if !self.is_usb && let Some(speaker) = &self.speaker {
+            speaker.set_reservation_lanes(lanes);
+        }
     }
 
     pub(crate) fn reset_audio(&self) {

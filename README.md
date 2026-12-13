@@ -212,3 +212,7 @@ cargo nextest run --locked --lib --run-ignored only 'stereo_loopback_' 'ffmpeg_r
 This project is licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** — see [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.
 
 > **Disclaimer**: This project is **NOT** an official PICO application and is **NOT** affiliated with, endorsed, authorized, or supported by PICO. It is provided solely as an independent alternative for Linux desktop environments. All PICO software, hardware, trademarks, and related products belong exclusively to their respective official PICO entities. This software is provided "AS IS", without warranty of any kind.
+
+### TCP audio bandwidth headroom
+
+`PICO_AUDIO_RESERVE_KBPS` defaults to `3000` (accepted range 2000–4000 kbps). While the headset speaker route is active, the reserve is shared across negotiated video lanes, including both VR eyes. Native NVENC desktop and TCP VR bitrate controllers subtract their share from the video ceiling even with ABR disabled; pausing or stopping audio releases it. Minimum encoder rates still apply. Fixed-rate desktop fallback encoders do not support live bitrate updates. This is an application-level encoder budget, not a guaranteed Wi-Fi QoS reservation; PCM format, USB transport and playback buffering are unchanged.
