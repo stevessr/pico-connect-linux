@@ -271,7 +271,8 @@ struct Encoder {
             return f.format == kFormat && f.imageType == VK_IMAGE_TYPE_2D &&
                    f.imageTiling == VK_IMAGE_TILING_OPTIMAL && (f.imageUsageFlags & usage) == usage;
         });
-        require(it != supported.end(), "no compatible NV12 source/DPB image format");
+        require(it != supported.end(), is_source ? "no NV12 transfer-destination encode source"
+                                                 : "no compatible NV12 reference format");
         const uint32_t families[] = {h.compute_family, h.encode_family};
         VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &profiles};
         ci.imageType = VK_IMAGE_TYPE_2D;
@@ -325,12 +326,16 @@ struct Encoder {
         VK_TRY(capabilities(h.phys, &profile, &caps));
         const auto level = level_for(width, height, fps, kbps);
         require(caps.maxDpbSlots >= 2 && caps.maxActiveReferencePictures &&
-                    hcaps.maxPPictureL0ReferenceCount && hcaps.maxSliceCount && level <= hcaps.maxLevelIdc,
+                    hcaps.maxPPictureL0ReferenceCount && hcaps.maxSliceCount,
                 "H.264 High single-reference IP mode not supported");
+        require(level <= hcaps.maxLevelIdc,
+                "requested H.264 level exceeds GPU limit; reduce dimensions, fps or bitrate");
         require((ecaps.supportedEncodeFeedbackFlags & kFeedback) == kFeedback, "missing encode feedback");
         require((ecaps.rateControlModes & VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR) &&
-                    ecaps.maxRateControlLayers && ecaps.maxBitrate >= kbps * 1000,
-                "CBR unavailable at requested bitrate");
+                    ecaps.maxRateControlLayers, "H.264 CBR unavailable");
+        if (ecaps.maxBitrate < kbps * 1000)
+            throw std::runtime_error("CBR " + std::to_string(kbps) + " kbps exceeds GPU limit " +
+                                     std::to_string(ecaps.maxBitrate / 1000) + " kbps");
         visible = {width, height};
         extent = {align_up(width, caps.pictureAccessGranularity.width),
                   align_up(height, caps.pictureAccessGranularity.height)};
@@ -409,6 +414,11 @@ struct Encoder {
     void parameters(StdVideoH264LevelIdc level) {
         StdVideoH264SequenceParameterSetVui vui{};
         vui.flags.video_signal_type_present_flag = vui.flags.color_description_present_flag = 1;
+        // Progressive H.264 uses two clock ticks per picture. Advertise
+        // nominal cadence, not CFR: a static or congested display skips AUs.
+        vui.flags.timing_info_present_flag = 1;
+        vui.num_units_in_tick = layer.frameRateDenominator;
+        vui.time_scale = 2 * layer.frameRateNumerator;
         vui.video_format = 5;
         vui.colour_primaries = vui.transfer_characteristics = vui.matrix_coefficients = 1;
         StdVideoH264SequenceParameterSet sps{};

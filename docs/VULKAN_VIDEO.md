@@ -9,14 +9,17 @@
 ```fish
 nvidia-smi --query-gpu=uuid --format=csv,noheader
 set gpu GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx # 替换成上面的目标 UUID
-env PICO_VULKAN_VIDEO=$gpu bash tests/vulkan_video_h264.sh
+for fps in 60 90 120
+    env PICO_VULKAN_VIDEO=$gpu PICO_VK_TEST_FPS=$fps bash tests/vulkan_video_h264.sh
+    or break
+end
 ```
 
 可选实屏验证：先在要测试的屏幕播放视频，确认无隐私内容，再运行
 `env PICO_VULKAN_VIDEO=$gpu PICO_VK_TEST_SCREEN=eDP-1 bash tests/vulkan_video_h264.sh`。
 此命令从指定输出采集 64 帧，经过与实际串流相同的采集、转换、编码，缩放到 640×358 后在本机解码验证。临时码流在脚本退出时删除，不联网发送。此模式不测试颜色准确度。
 
-这是实际硬件测试，没有 NVIDIA 控制设备时跳过（退出码 77），设备不支持时会失败，不会自动换后端。64 帧红绿蓝色条和灰阶渐变输入经 Vulkan 计算着色器转换、视频队列编码，再由独立的 ffprobe/ffmpeg 校验解码、640×358 裁剪、三平面 Y、U、V 值（含上下边缘）、帧数和关键帧位置。周期 IDR 跟随协商帧率（每秒一次），丢帧后的强制 IDR 会重新开始一个 GOP。测试固定 60 fps，第 60 帧为周期 IDR，第 62 帧为强制恢复（从 0 计数）。建议同时启用 Vulkan 验证层。无硬件可运行 `cargo nextest run --locked --features vulkan-video --lib desktop::vulkan_video`，验证选择条件、码流结构、故障隔离和超时取消。
+这是实际硬件测试，没有 NVIDIA 控制设备时跳过（退出码 77），设备不支持时会失败，不会自动换后端。默认 60 fps，共 64 帧；90/120 fps 分别为 94/124 帧。红绿蓝色条和灰阶渐变输入经 Vulkan 计算着色器转换、视频队列编码，再由独立的 ffprobe/ffmpeg 校验解码、640×358 裁剪、三平面 Y、U、V 值（含上下边缘）、帧数和关键帧位置。周期 IDR 跟随协商帧率（每秒一次），丢帧后的强制 IDR 会重新开始一个 GOP。从 0 计数，周期 IDR 在第 fps 帧，强制恢复在第 fps + 2 帧。ffmpeg 需包含 trace_headers，直接读取 SPS 中的 time_scale 和 num_units_in_tick；裸流的 ffprobe r_frame_rate 可能给出双倍帧率，不能作为验收依据。建议同时启用 Vulkan 验证层。无硬件可运行 `cargo nextest run --locked --features vulkan-video --lib desktop::vulkan_video`，验证选择条件、码流结构、故障隔离和超时取消。
 
 ## 串流
 
@@ -47,3 +50,11 @@ env PICO_VULKAN_VIDEO=$gpu target/release/pico-connect-linux --codec h264 --capt
 每路有独立操作系统线程，最多同时 8 路（含隔离中的线程）。只有异步会话持有发送端，驱动线程只持有采集与 GPU 资源。停止时不等待驱动；首次请求最多等 8 秒，之后单次请求最多等 3 秒。转换和视频队列各自使用 2 秒栅栏期限。若超时，隔离线程在栅栏完成或设备丢失前保留资源和名额，不在驱动仍使用时销毁设备。如果驱动永久挂起，名额可能直到应用退出才能释放；不会自动切换后端。硬件冒烟测试使用同一编码器但直接运行，建议由外部进程设置总超时。
 
 CI 的功能构建运行 `cargo nextest run --locked --features vulkan-video --lib desktop::vulkan_video:: strict_vulkan` 以及 `cargo check --locked --features vulkan-video --bins`。这覆盖真实会话的无设备失败路径、包大小、取消和参数校验；不能替代硬件验收。
+
+## RTX 4070 Laptop 实测诊断
+
+- 混合显卡笔记本使用上面的 NVIDIA UUID，先跑合成色条再测实屏。UUID 只负责选卡，不能证明当前 Linux 驱动可编码。若形如 vkCreateDevice 失败，先用 vulkaninfo 确认同一 NVIDIA 设备公开上述四项扩展、同步 2 和 H.264 编码队列。缺失的驱动能力不能靠切换采集模式补齐。
+- 提示 level 超限时先降分辨率和帧率；CBR 超限按日志中的 kbps 上限调低；参考帧格式或时间基不符时停止该路，不把受损码流发给头显。SPS 只标出名义时钟，不声称静止桌面或阻塞时仍有恒定帧率。
+- 实屏测试只选无敏感内容的输出。脚本只写本机临时目录并在退出时删除，不上传。随后连接头显，以持续移动画面测试，断开并重连，检查新通道的首帧及实际画面。独立解码成功并不代表网络端收到数据。
+- 每 5 秒查看“Vulkan Video desktop (host, not headset)”日志。capture_fps 为新采集且转换成功的帧率，encode_fps 包含缓存画面重编码，queued_fps 仅表示入队。capture_convert_ms 为成功采集、等待和转换的平均耗时，encode_validate_ms 包括设备复制、编码、等待栅栏和码流校验，均为主机墙钟，不是 GPU 时间戳或头显端到端延迟。
+- deferred 统计因队列繁忙而推迟编码的新画面（可能被更新画面替换），不是丢包；rejected 是完整包未获入队，channel_changed 是切换通道时抛弃的旧结果。无新画面的空轮询不计丢帧。指标按通道汇总，不写入画面、窗口名或 GPU UUID。

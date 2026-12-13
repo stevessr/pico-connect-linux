@@ -88,6 +88,7 @@ fn selected(uuid: &str, cfg: &VideoEncoderConfig, source: CaptureSource) -> Resu
 struct Encoder {
     raw: *mut c_void,
     stream: VulkanNv12Stream,
+    fps: u32,
 }
 impl Drop for Encoder {
     fn drop(&mut self) {
@@ -116,7 +117,11 @@ impl Encoder {
             "Vulkan Video init: {}",
             unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
         );
-        Ok(Self { raw, stream })
+        Ok(Self {
+            raw,
+            stream,
+            fps: cfg.fps,
+        })
     }
 
     fn frame(&mut self, force: bool) -> Result<(&[u8], bool)> {
@@ -132,7 +137,7 @@ impl Encoder {
         let au = unsafe { std::slice::from_raw_parts(data, len) };
         Ok((
             au,
-            annex::validate(au, force, self.stream.padded_w, self.stream.dst_h)?,
+            annex::validate(au, force, self.stream.padded_w, self.stream.dst_h, self.fps)?,
         ))
     }
 }
@@ -219,6 +224,51 @@ fn screencopy(
     })
 }
 
+// Aggregate host wall times only: no captured data, output names, user
+// identifiers, GPU timestamps or implied headset delivery.
+#[derive(Default)]
+struct Window {
+    captured: u64,
+    capture_time: Duration,
+    pressure: u64,
+    encoded: u64,
+    encode_time: Duration,
+    rejected: u64,
+    stale: u64,
+}
+
+impl Window {
+    fn sample(&mut self, captured: bool, elapsed: Duration, pressured: bool) {
+        if captured {
+            self.captured += 1;
+            self.capture_time += elapsed;
+            self.pressure += u64::from(pressured);
+        }
+    }
+
+    fn admitted(&self) -> u64 {
+        self.encoded - self.rejected - self.stale
+    }
+
+    fn report(&mut self, elapsed: Duration, channel: u8) {
+        let seconds = elapsed.as_secs_f64();
+        let mean_ms = |total: Duration, n: u64| total.as_secs_f64() * 1000.0 / n.max(1) as f64;
+        tracing::info!(
+            channel,
+            capture_fps = self.captured as f64 / seconds,
+            encode_fps = self.encoded as f64 / seconds,
+            queued_fps = self.admitted() as f64 / seconds,
+            capture_convert_ms = mean_ms(self.capture_time, self.captured),
+            encode_validate_ms = mean_ms(self.encode_time, self.encoded),
+            deferred = self.pressure,
+            rejected = self.rejected,
+            channel_changed = self.stale,
+            "Vulkan Video desktop (host, not headset)"
+        );
+        *self = Self::default();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     uuid: OsString,
@@ -248,7 +298,10 @@ pub(super) async fn run(
         let mut dirty = false;
         let mut last = Instant::now() - Duration::from_secs(1);
         Ok(move |(admit, force): (bool, bool)| {
-            if capture(&mut encoder.stream)? {
+            let start = Instant::now();
+            let captured = capture(&mut encoder.stream)?;
+            let elapsed = start.elapsed();
+            if captured {
                 cached = true;
                 dirty = true;
             }
@@ -257,20 +310,28 @@ pub(super) async fn run(
                 || (!dirty
                     && last.elapsed() < Duration::from_millis(if force { 100 } else { 1000 }))
             {
-                return Ok(None);
+                return Ok((captured, elapsed, None));
             }
+            let start = Instant::now();
             let (au, key) = encoder.frame(force)?;
+            let encode = start.elapsed();
             dirty = false;
             last = Instant::now();
-            Ok(Some((au.to_vec(), key)))
+            Ok((captured, elapsed, Some((au.to_vec(), key, encode))))
         })
     })?;
     let mut index = sender.desktop_start_index();
     let mut previous = 0;
     let mut force = true;
     let mut logged = false;
+    let mut stats = Window::default();
+    let mut since = Instant::now();
     let mut deadline = Duration::from_secs(8);
     loop {
+        if since.elapsed() >= Duration::from_secs(5) {
+            stats.report(since.elapsed(), previous);
+            since = Instant::now();
+        }
         let ch = channel.load(Ordering::Acquire);
         force |= previous != ch;
         previous = ch;
@@ -286,20 +347,31 @@ pub(super) async fn run(
             return Ok(());
         };
         deadline = Duration::from_secs(3);
-        let Some((au, key)) = response else {
+        let (captured, elapsed, frame) = response;
+        stats.sample(captured, elapsed, !admit && ch != 0);
+        let Some((au, key, encode)) = frame else {
             continue;
         };
-        let packet = package_desktop_au_slice(format, index, &au);
+        stats.encoded += 1;
+        stats.encode_time += encode;
         if *stop.borrow() || stop.has_changed().is_err() {
             return Ok(());
         }
         if channel.load(Ordering::Acquire) != ch {
+            stats.stale += 1;
             force = true;
             continue;
         }
+        let packet = package_desktop_au_slice(format, index, &au);
         force = !sender.try_send_vulkan_frame(ch, packet, key, fps)?;
+        stats.rejected += u64::from(force);
         if !logged && !force {
-            tracing::info!(%uuid,%output,bytes=au.len(),"Vulkan Video H.264 first AU queued");
+            tracing::info!(
+                channel = ch,
+                fps,
+                bytes = au.len(),
+                "Vulkan Video H.264 first AU queued"
+            );
             logged = true;
         }
         index = index.wrapping_add(1);
@@ -318,6 +390,25 @@ mod tests {
             bitrate_kbps: 4000,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn idle_polls_and_deferred_capture_are_not_packet_drops() {
+        let mut stats = Window::default();
+        stats.sample(false, Duration::from_millis(10), true);
+        stats.sample(true, Duration::from_millis(2), true);
+        stats.sample(true, Duration::from_millis(3), false);
+        assert_eq!((stats.captured, stats.pressure), (2, 1));
+        assert_eq!(stats.capture_time, Duration::from_millis(5));
+        stats.encoded = 5;
+        stats.stale = 1;
+        stats.rejected = 2;
+        assert_eq!(stats.admitted(), 2);
+        stats.report(Duration::from_secs(5), 4);
+        assert_eq!(
+            (stats.captured, stats.pressure, stats.admitted()),
+            (0, 0, 0)
+        );
     }
 
     #[test]
@@ -362,7 +453,12 @@ mod tests {
     #[test]
     #[ignore = "requires NVIDIA Vulkan Video H.264 and PICO_VULKAN_VIDEO=GPU-UUID"]
     fn real_encode() -> Result<()> {
-        let cfg = config();
+        let mut cfg = config();
+        if let Ok(rate) = std::env::var("PICO_VK_TEST_FPS") {
+            cfg.fps = rate.parse()?;
+            ensure!(matches!(cfg.fps, 60 | 90 | 120), "smoke fps: 60, 90 or 120");
+            cfg.gop = cfg.fps;
+        }
         let id = selected(
             &std::env::var("PICO_VULKAN_VIDEO")?,
             &cfg,
@@ -377,7 +473,7 @@ mod tests {
         let (fmt, swap) = drm_fourcc_to_vk(super::super::gbm::DRM_FORMAT_XRGB8888).unwrap();
         let mut pixels = vec![0; (cfg.width * cfg.height * 4) as usize];
         let mut result = Vec::new();
-        for i in 0..64 {
+        for i in 0..cfg.fps + 4 {
             if let Some(grab) = &mut screen {
                 let start = Instant::now();
                 while !grab(&mut encoder.stream)? {
@@ -388,11 +484,12 @@ mod tests {
                 }
             } else {
                 // XRGB8888 is B,G,R,X in memory on little-endian Linux.
+                let gray = ((i * 3) % 256) as u8;
                 let bars = [
                     [0, 0, 255, 255],
                     [0, 255, 0, 255],
                     [255, 0, 0, 255],
-                    [i * 3, i * 3, i * 3, 255],
+                    [gray, gray, gray, 255],
                 ];
                 for (j, pixel) in pixels.chunks_exact_mut(4).enumerate() {
                     pixel.copy_from_slice(&bars[(j % 640) / 160]);
@@ -408,8 +505,8 @@ mod tests {
                     swap,
                 )?;
             }
-            let (au, idr) = encoder.frame(i == 62)?;
-            assert_eq!(idr, matches!(i, 0 | 60 | 62));
+            let (au, idr) = encoder.frame(i == cfg.fps + 2)?;
+            assert_eq!(idr, [0, cfg.fps, cfg.fps + 2].contains(&i));
             result.extend_from_slice(au);
         }
         if let Some(path) = std::env::var_os("PICO_VK_TEST_OUTPUT") {

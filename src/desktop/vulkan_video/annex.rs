@@ -53,7 +53,7 @@ impl Bits {
     }
 }
 
-fn sps(payload: &[u8], width: u32, height: u32) -> Result<()> {
+fn sps(payload: &[u8], width: u32, height: u32, fps: u32) -> Result<()> {
     let mut b = Bits::new(payload)?;
     ensure!(
         b.read(8)? == 100 && b.read(8)? & 3 == 0 && b.read(8)? > 0 && b.ue()? == 0,
@@ -99,6 +99,17 @@ fn sps(payload: &[u8], width: u32, height: u32) -> Result<()> {
         b.read(1)? == 0 && b.read(1)? == 1 && b.read(24)? == 0x010101,
         "expected limited BT.709"
     );
+    if b.read(1)? == 1 {
+        ensure!(b.ue()? <= 5 && b.ue()? <= 5, "invalid chroma location");
+    }
+    ensure!(b.read(1)? == 1, "driver omitted SPS timing");
+    let tick = u64::from(b.read(32)?);
+    let scale = u64::from(b.read(32)?);
+    b.read(1)?; // fixed_frame_rate_flag; wire delivery may skip pictures.
+    ensure!(
+        tick != 0 && scale != 0 && scale == 2 * tick * u64::from(fps),
+        "driver returned SPS timebase {scale}/{tick}, expected {fps} fps"
+    );
     Ok(())
 }
 
@@ -118,7 +129,13 @@ fn pps(payload: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate(mut au: &[u8], force: bool, width: u32, height: u32) -> Result<bool> {
+pub(super) fn validate(
+    mut au: &[u8],
+    force: bool,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> Result<bool> {
     let mut stage = 0;
     loop {
         let start = au
@@ -163,7 +180,7 @@ pub(super) fn validate(mut au: &[u8], force: bool, width: u32, height: u32) -> R
         ensure!(!payload.is_empty(), "empty NAL");
         match kind {
             7 if stage == 0 && header & 0x60 != 0 => {
-                sps(payload, width, height)?;
+                sps(payload, width, height, fps)?;
                 stage = 1;
             }
             8 if stage == 1 && header & 0x60 != 0 => {
@@ -187,19 +204,34 @@ mod tests {
         0, 0, 1, 0x65, 0x88, 0x84, 4, 0x3f, 0xfe,
     ];
     #[test]
+    fn sps_timebase_must_follow_the_negotiated_rate() {
+        let mut au = PREFIX.to_vec();
+        for fps in [60, 90, 120, 165, 240] {
+            // Fixture starts time_scale after the first two bits of fixture byte 24.
+            // Only the last ten bits vary. Preserve fixed_frame_rate_flag.
+            au[27] = (fps / 2) as u8;
+            au[28] = (au[28] & 0x3f) | ((fps % 2) as u8) << 7;
+            assert!(validate(&au, true, 640, 358, fps).unwrap());
+            assert!(validate(&au, true, 640, 358, fps + 1).is_err());
+        }
+        au[19] = 0x20; // timing_info_present_flag cleared
+        assert!(validate(&au, true, 640, 358, 240).is_err());
+    }
+
+    #[test]
     fn sync_headers_match_expected_crop_and_slice() {
-        assert!(validate(PREFIX, true, 640, 358).unwrap());
-        assert!(validate(PREFIX, true, 640, 360).is_err());
+        assert!(validate(PREFIX, true, 640, 358, 60).unwrap());
+        assert!(validate(PREFIX, true, 640, 360, 60).is_err());
         for n in 0..PREFIX.len() - 1 {
-            assert!(validate(&PREFIX[..n], true, 640, 358).is_err(), "{n}");
+            assert!(validate(&PREFIX[..n], true, 640, 358, 60).is_err(), "{n}");
         }
         let p = [0, 0, 1, 0x41, 0x9a, 0x26, 0x21, 0xff];
-        assert!(!validate(&p, false, 640, 358).unwrap());
-        assert!(validate(&p, true, 640, 358).is_err());
+        assert!(!validate(&p, false, 640, 358, 60).unwrap());
+        assert!(validate(&p, true, 640, 358, 60).is_err());
         for i in [4, 5, 16, 35, 36, 43, 44] {
             let mut bad = PREFIX.to_vec();
             bad[i] = if i == 36 { 1 } else { 0xff };
-            assert!(validate(&bad, true, 640, 358).is_err(), "byte {i}");
+            assert!(validate(&bad, true, 640, 358, 60).is_err(), "byte {i}");
         }
     }
 }
