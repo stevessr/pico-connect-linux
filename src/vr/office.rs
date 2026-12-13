@@ -289,12 +289,14 @@ impl Wall {
                     distance,
                     width,
                 };
-                self.windows
-                    .get_mut(&id)
-                    .context("unknown window")?
-                    .position = Some(position);
                 if let Some(browser) = &mut self.native {
+                    ensure!(browser.listed.contains(&id), "unknown window");
                     browser.positions.insert(id, position);
+                } else {
+                    ensure!(self.windows.contains_key(&id), "unknown window");
+                }
+                if let Some(window) = self.windows.get_mut(&id) {
+                    window.position = Some(position);
                 }
             }
             Command::Distance { metres } => {
@@ -320,9 +322,15 @@ impl Wall {
                 }
             }
             Command::Remove { id } => {
-                self.windows.remove(&id).context("unknown window")?;
+                // Revocation must not require re-opening an off-page capture.
                 if let Some(browser) = &mut self.native {
+                    ensure!(browser.listed.remove(&id), "unknown window");
+                    browser.positions.remove(&id);
                     browser.removed.insert(id);
+                    browser.page = browser.page.min(browser.pages());
+                    self.windows.remove(&id);
+                } else {
+                    self.windows.remove(&id).context("unknown window")?;
                 }
             }
             Command::Clear => {

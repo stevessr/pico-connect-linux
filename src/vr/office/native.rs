@@ -45,7 +45,7 @@ pub(super) struct Browser {
     generation: Arc<()>,
     follow: bool,
     pub page: usize,
-    count: usize,
+    pub listed: BTreeSet<u32>,
     message: String,
     pub removed: BTreeSet<u32>,
     pub positions: BTreeMap<u32, Layout>,
@@ -53,7 +53,7 @@ pub(super) struct Browser {
 
 impl Browser {
     pub fn pages(&self) -> usize {
-        self.count.div_ceil(PAGE).max(1)
+        self.listed.len().div_ceil(PAGE).max(1)
     }
 
     pub fn description(&self) -> String {
@@ -62,7 +62,7 @@ impl Browser {
             self.message,
             self.page,
             self.pages(),
-            self.count,
+            self.listed.len(),
             self.follow
         )
     }
@@ -96,7 +96,7 @@ impl Browser {
                         {
                             b.message =
                                 format!("unavailable: {e}; use office clear, then office add");
-                            b.count = 0;
+                            b.listed.clear();
                             b.page = 1;
                             wall.windows.clear();
                         }
@@ -107,7 +107,7 @@ impl Browser {
             generation,
             follow,
             page: 1,
-            count: 0,
+            listed: BTreeSet::new(),
             message: "connecting".into(),
             removed: BTreeSet::new(),
             positions: BTreeMap::new(),
@@ -239,15 +239,19 @@ impl State {
         browser
             .positions
             .retain(|id, _| self.entries.contains_key(id));
-        browser.count = self.entries.values().filter(|e| e.listed).count();
-        browser.message = "active".into();
-        browser.page = browser.page.min(browser.pages());
-        wall.next_id = self.next;
-        let mut ids = self
+        browser.listed = self
             .entries
             .iter()
             .filter(|(_, e)| e.listed)
             .map(|(&id, _)| id)
+            .collect();
+        browser.message = "active".into();
+        browser.page = browser.page.min(browser.pages());
+        wall.next_id = self.next;
+        let mut ids = browser
+            .listed
+            .iter()
+            .copied()
             .skip((browser.page - 1) * PAGE)
             .take(PAGE)
             .collect::<BTreeSet<_>>();

@@ -385,3 +385,32 @@ fn native_home_wayland_missing_protocol_fails_closed() {
         .is_err()
     );
 }
+
+#[test]
+fn native_home_wayland_off_page_revoke_and_place_without_reopening() {
+    let mut rig = Rig::new(false, PAGE + 1, true);
+    rig.pump(|s, w| s.opened.len() == PAGE && w.snapshot().len() == PAGE - 1);
+    rig.command(Command::Page { number: 2 });
+    rig.pump(|s, w| !s.sessions[&1].is_alive() && w.snapshot().len() == 1);
+    rig.command(Command::Place {
+        id: 4,
+        x: -0.6,
+        y: 0.2,
+        distance: 1.7,
+        width: 1.0,
+    });
+    rig.command(Command::Remove { id: 1 });
+    assert!(
+        rig.wall
+            .lock()
+            .unwrap()
+            .command(Command::Remove { id: 1 })
+            .is_err()
+    );
+    rig.pump(|_, w| w.native.as_ref().unwrap().page == 1 && w.snapshot().len() == PAGE - 1);
+    let guard = rig.wall.lock().unwrap();
+    assert_eq!(guard.windows[&4].position.unwrap().distance, 1.7);
+    assert!(guard.windows[&7].position.is_none());
+    assert!(!guard.windows.contains_key(&1));
+    assert_eq!(rig.server.opened.iter().filter(|&&id| id == 1).count(), 1);
+}

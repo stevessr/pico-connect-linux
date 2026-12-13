@@ -66,6 +66,26 @@ async fn stream(
     tx: &watch::Sender<Status>,
 ) -> Result<()> {
     let mut closed = session.receive_closed().await?;
+    while_granted(closed.next(), capture_grant(proxy, session, tx)).await
+}
+
+// Revocation also cancels a pending picker or remote open, not just frame reads.
+async fn while_granted<T>(
+    closed: impl Future<Output = T>,
+    capture: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    tokio::select! {
+        biased;
+        _ = closed => Ok(()),
+        result = capture => result,
+    }
+}
+
+async fn capture_grant(
+    proxy: &Screencast,
+    session: &Session<Screencast>,
+    tx: &watch::Sender<Status>,
+) -> Result<()> {
     let mut opts = SelectSourcesOptions::default()
         .set_sources(SourceType::WINDOW)
         .set_multiple(false);
@@ -95,11 +115,7 @@ async fn stream(
         .spawn()
         .context("cannot start gst-launch-1.0; install PipeWire and GStreamer plugins")?;
     let mut stdout = child.stdout.take().context("capture output missing")?;
-    tokio::select! {
-        biased;
-        _ = closed.next() => Ok(()),
-        result = read_images(&mut stdout, tx) => result,
-    }
+    read_images(&mut stdout, tx).await
 }
 
 fn pipeline(remote: OwnedFd, node: u32, serial: Option<u64>) -> Command {
@@ -172,5 +188,34 @@ pub(super) async fn read_images(
             Status::Streaming(old) if Arc::strong_count(&old) == 1 => old,
             _ => Arc::new(vec![0; WIDTH * HEIGHT * 4]),
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn native_home_portal_revocation_wins_before_open_and_during_picker() {
+        while_granted(async {}, async { panic!("revoked grant opened") })
+            .await
+            .unwrap();
+        let (revoke, closed) = tokio::sync::oneshot::channel();
+        let (pending, mut dropped) = tokio::sync::oneshot::channel::<()>();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            while_granted(closed, async move {
+                let _pending = pending;
+                revoke.send(()).unwrap();
+                std::future::pending().await
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            dropped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
     }
 }
