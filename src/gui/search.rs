@@ -44,7 +44,7 @@ fn aliases(section: &str) -> &'static str {
         "stream-picture" => {
             "画质 插帧 超分辨率 帧缓冲 性能面板 锐化 色彩 picture asw buffer sharpness gamma color"
         }
-        "stream-desktop-budget" => "桌面总上限 多屏码率 每屏默认 跟随VR desktop total cap display budgets bitrate",
+        "stream-desktop-budget" => "桌面总上限 多屏码率 每屏默认 跟随VR desktop total cap display budgets per display limits",
         "stream-desktop-picture" => "桌面锐化 desktop sharpening sharpness",
         "stream-audio" => "音频 声音 麦克风 audio speaker microphone",
         "stream-host" => "主机名 端口 网络优先级 host name port network usb",
