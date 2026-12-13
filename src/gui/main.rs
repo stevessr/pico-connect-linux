@@ -1043,6 +1043,24 @@ mod tests {
     }
 
     #[test]
+    fn stick_flick_measure_and_cancel_from_stick_panel() {
+        let mut rt = scene("p4u-input");
+        rt.state.cfg.desktop_input_tuning.as_mut().unwrap().stick_flick = [true, false];
+        settle(&mut rt);
+        rt.click("jump-desktop-stick");
+        settle(&mut rt);
+        rt.click("measure-left");
+        settle(&mut rt);
+        assert_eq!(rt.state.flick_calibration.as_ref().unwrap().side, 0);
+        rt.click("measure-left");
+        settle(&mut rt);
+        assert!(rt.state.flick_calibration.is_none());
+        assert_eq!(rt.state.cfg.desktop_input_tuning.as_ref().unwrap().stick_flick_ms, 500);
+        rt.click("legacy-flick-axes");
+        assert!(rt.state.cfg.desktop_input_tuning.as_ref().unwrap().stick_flick_legacy_axes);
+    }
+
+    #[test]
     fn stick_flick_editor_keeps_click_and_directions_independent() {
         use pico_connect_linux::desktop::input::STICK_FIRST;
         let mut rt = scene("p4u-input");
@@ -1134,7 +1152,7 @@ mod tests {
         let mut expected = original;
         expected.right_buttons[0] = 273;
         assert_eq!(rt.state.cfg.desktop_input_tuning.as_ref(), Some(&expected));
-        assert_eq!(rt.state.pending_groups(), ["Controller & scrolling"]);
+        assert!(rt.state.pending_groups().is_empty());
     }
 
     #[test]
@@ -1144,6 +1162,8 @@ mod tests {
         s.cfg.cursor_policy = Some(pico_connect_linux::desktop::input::CursorPolicy::Always);
         s.cfg.auto_bitrate = !s.cfg.auto_bitrate;
         s.cfg.desktop_touch = !s.cfg.desktop_touch;
+        s.cfg.desktop_input_tuning.get_or_insert_with(Default::default).stick_flick_ms = 700;
+        s.cfg.back_button_key = Some(42);
         assert!(s.pending_groups().is_empty());
         let port = s.bind_port;
         s.bind_port = 0;

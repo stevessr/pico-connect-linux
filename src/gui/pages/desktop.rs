@@ -157,6 +157,21 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
     input.extend(super::controllers::rows(s, k, layer));
     let mut tuning = vec![];
     if let Some(t) = &c.desktop_input_tuning {
+        if t.stick_flick.contains(&true) {
+            tuning.push(slider_item(k, s.t("快速拨动总时限", "Flick window"), "p4u-flick-ms",
+                t.stick_flick_ms as f32, 100.0..=1500.0, 10.0, format!("{} ms", t.stick_flick_ms),
+                |s,v,_| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.stick_flick_ms = v as u64; } }));
+            for (side, enabled) in t.stick_flick.into_iter().enumerate() {
+                if !enabled || s.flick_calibration.as_ref().is_some_and(|c| c.side != side) { continue; }
+                let action = if s.flick_calibration.is_some() { s.t("取消测量", "Cancel") } else { s.t("拨一下测时间", "Measure one flick") };
+                let name = if side == 0 { s.t("左摇杆", "Left stick") } else { s.t("右摇杆", "Right stick") };
+                tuning.push(explained(k, name, s.t("10 秒内从中位拨至 90% 再回中，实测 +50 ms 设为双手时限（100–1500 ms）。", "Within 10 s go from center to 90% and back. Both hands use measured time +50 ms (100–1500 ms)."),
+                    Button::new(action).variant(ButtonVariant::Outline).on_press(move |s: &mut Gui| s.calibrate_flick(side))
+                        .build(k).key(if side == 0 { "measure-left" } else { "measure-right" })));
+            }
+            tuning.push(explained(k, s.t("快速拨动旧轴兼容", "Legacy flick axes"), s.t("默认 +X 向右，+Y 向上。仅旧式 −Y 向右、−X 向上时开启，不影响滚动。", "Default +X right, +Y up. Enable only for −Y right, −X up. Independent of scrolling."),
+                switch(k, t.stick_flick_legacy_axes, |s| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.stick_flick_legacy_axes = !t.stick_flick_legacy_axes; } }).key("legacy-flick-axes")));
+        }
         tuning.extend([
             item(k, s.t("摇杆滚动", "Stick scrolling"), switch(k, t.scroll_enabled, |s| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_enabled = !t.scroll_enabled; } })),
             if t.stick_flick[0] {
@@ -182,7 +197,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
             slider_item(k, s.t("长按右键阈值", "Long press for right click"), "p4u-long-press", t.long_press_ms as f32, 100.0..=2000.0, 50.0, format!("{} ms", t.long_press_ms), |s, v, _| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.long_press_ms = v as u64; } }),
         ]);
     }
-    let input_hint = format!("{}\n{keyboard_note}", s.t("改键需重启服务。", "Restart to apply bindings."));
+    let input_hint = format!("{}\n{keyboard_note}", s.t("改键实时生效。", "Bindings apply live."));
     let input = group(k, s.t("手柄与鼠标", "Controller & mouse"), Some(info(k, &input_hint)), input);
     let displays = display_manager(s, k);
     let virtual_title = s.t("虚拟显示器", "Virtual displays");
@@ -300,7 +315,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
     ];
     if !tuning.is_empty() {
         let label = s.t("摇杆与滚动", "Stick & scrolling");
-        sections.push(("desktop-stick", label, group(k, label, Some(restart()), tuning)));
+        sections.push(("desktop-stick", label, group(k, label, Some(info(k, s.t("实时生效", "Applies live"))), tuning)));
     }
     if s.modern_protocol() {
         sections.push(("desktop-edge", s.t("边缘穿越", "Edge crossing"), edge));

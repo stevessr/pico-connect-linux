@@ -35,6 +35,8 @@ use crate::desktop::cursor::CursorStyleObserver;
 use crate::desktop::display::{
     apply_os_display_layout, detect_displays, detect_logical_rects, set_pico_hmd_outputs_enabled,
 };
+use crate::desktop::input::FlickCalibration;
+pub(crate) type LiveDesktopInput = (Option<DesktopInputTuning>, Option<u16>, Option<FlickCalibration>);
 use crate::desktop::input::{CursorPolicy, DesktopInputTuning, TouchConfig, VirtualInputDevice, is_headset_keyboard, is_input_reset};
 use crate::desktop::pch_portal::PchEdge;
 use crate::desktop::virtual_display::VirtualDisplayManager;
@@ -987,6 +989,15 @@ struct ActiveStreamGroup {
     desktop_encoder: Option<crate::transport::tcp::DesktopEncoderObservation>,
 }
 
+impl ActiveStreamGroup {
+    fn stop_desktop(&self) {
+        if let Some(encoder) = &self.desktop_encoder {
+            encoder.retire();
+        }
+        let _ = self.stop_tx.send(true);
+    }
+}
+
 struct VrBitrate {
     control: AdaptiveBitrate,
     initial: u32,
@@ -1025,6 +1036,8 @@ pub struct PeerSession {
     haptic_rx: Option<broadcast::Receiver<ControllerVibrationEvent>>,
     tracking_cmd_rx: Option<broadcast::Receiver<TrackingControlCmd>>,
     tracking_cmd_tx: Option<broadcast::Sender<TrackingControlCmd>>,
+    desktop_input_rx: Option<watch::Receiver<LiveDesktopInput>>,
+    calibration: Option<FlickCalibration>,
     pch_input_rx: Option<broadcast::Receiver<InputDeviceEvent>>,
     /// True while PC's Wayland InputCapture holds the cursor and requested PCH handover to HMD.
     pch_requested_by_pc: bool,
@@ -1158,6 +1171,8 @@ impl PeerSession {
             haptic_rx,
             tracking_cmd_rx,
             tracking_cmd_tx: None,
+            desktop_input_rx: None,
+            calibration: None,
             pch_input_rx: None,
             pch_requested_by_pc: false,
             pch_keyboard_pending: Vec::new(),
@@ -1289,6 +1304,19 @@ impl PeerSession {
         self
     }
 
+    pub(crate) fn with_desktop_input(mut self, mut rx: watch::Receiver<LiveDesktopInput>) -> Self {
+        self.apply_desktop_input(rx.borrow_and_update().clone());
+        self.desktop_input_rx = Some(rx);
+        self
+    }
+
+    fn apply_desktop_input(&mut self, (tuning, back, calibration): LiveDesktopInput) {
+        self.input.configure_desktop_input(tuning.as_ref(), back, calibration.clone());
+        self.cfg.desktop_input_tuning = tuning;
+        self.cfg.back_button_key = back;
+        self.calibration = calibration;
+    }
+
     pub fn with_pch_input(mut self, pch_input_rx: broadcast::Receiver<InputDeviceEvent>) -> Self {
         self.pch_input_rx = Some(pch_input_rx);
         self
@@ -1377,13 +1405,10 @@ impl PeerSession {
             enabled: self.cfg.touch_enabled,
             output: self.cfg.touch_output.clone(),
         });
-        if let Some(tuning) = &self.cfg.desktop_input_tuning {
-            input.apply_input_tuning(tuning);
-        }
+        input.configure_desktop_input(self.cfg.desktop_input_tuning.as_ref(), self.cfg.back_button_key, self.calibration.clone());
         if let Some(policy) = self.cfg.cursor_policy {
             input.set_cursor_policy(policy);
         }
-        input.set_back_button_key(self.cfg.back_button_key);
         input.set_layout(&self.displays);
         if self.cfg.desktop_touch {
             input.switch_touch_mode(true, &self.displays);
@@ -1762,6 +1787,7 @@ impl PeerSession {
         panel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let mut haptic_rx = self.haptic_rx.take();
+        let mut desktop_input_rx = self.desktop_input_rx.take();
         let mut tracking_cmd_rx = self.tracking_cmd_rx.take();
         let mut vdisp_done_rx = self.vdisp_done_rx.take();
         let mut pch_input_rx = self.pch_input_rx.take();
@@ -1907,6 +1933,14 @@ impl PeerSession {
                             haptic_rx = None;
                         }
                     }
+                }
+                settings = async {
+                    let Some(rx) = &mut desktop_input_rx else { return std::future::pending().await; };
+                    rx.changed().await.ok()?;
+                    Some(rx.borrow_and_update().clone())
+                } => {
+                    if let Some(settings) = settings { self.apply_desktop_input(settings); }
+                    else { desktop_input_rx = None; }
                 }
                 tcmd = async {
                     if let Some(rx) = tracking_cmd_rx.as_mut() {
@@ -5287,7 +5321,7 @@ impl PeerSession {
         // Only replace displays explicitly re-requested; keep other active displays running!
         for p in &params {
             if let Some(prev) = self.active_desktop.remove(&p.display_id) {
-                let _ = prev.stop_tx.send(true);
+                prev.stop_desktop();
                 for ch in prev.channels {
                     self.channel_roles.remove(&ch);
                 }
@@ -5545,7 +5579,10 @@ impl PeerSession {
             self.video_tx_channels
                 .insert(pv.stream_id, (Arc::clone(&pv.tx_ch), pv.kf_tx));
             let (d_stop_tx, d_stop_rx) = watch::channel(false);
-            let encoder = crate::transport::tcp::DesktopEncoderObservation::default();
+            let package = self.cfg.media_package(
+                self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
+            );
+            let encoder = crate::transport::tcp::DesktopEncoderObservation::new(package);
             spawn_desktop_video_streamer(
                 pv.display_id.clone(),
                 self.displays
@@ -5557,9 +5594,7 @@ impl PeerSession {
                     })
                     .map(|d| d.display_name.clone()),
                 pv.tx_ch,
-                self.cfg.media_package(
-                    self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
-                ),
+                package,
                 self.cfg.capture_source,
                 self.vdisp_mgr.clone(),
                 pv.enc_cfg,
@@ -5576,7 +5611,7 @@ impl PeerSession {
                     channels: vec![pv.vch],
                 },
             ) {
-                let _ = prev.stop_tx.send(true);
+                prev.stop_desktop();
                 for ch in prev.channels {
                     self.channel_roles.remove(&ch);
                 }
@@ -5936,7 +5971,9 @@ impl PeerSession {
 
         // Silence the old capture task BEFORE spawning the replacement so stale packets
         // cannot race onto the preserved HMD remote channel during teardown.
+        let active = self.active_desktop.get(display_id)?.desktop_encoder.as_ref()?;
         let current_remote_ch = existing_tx_ch.swap(0, Ordering::Relaxed);
+        let encoder = self.sender.restart_desktop_encoder(active, current_remote_ch);
         // Do not attribute a sampling interval spanning an encoder reconfiguration to its new mode.
         self.video_sample = None;
         let new_tx_ch = Arc::new(AtomicU8::new(current_remote_ch));
@@ -5967,7 +6004,6 @@ impl PeerSession {
         );
         self.video_tx_channels
             .insert(stream_id.clone(), (Arc::clone(&new_tx_ch), kf_tx));
-        let encoder = crate::transport::tcp::DesktopEncoderObservation::default();
         if let Some(prev) = self.active_desktop.insert(
             display_id.to_string(),
             ActiveStreamGroup {
@@ -6931,7 +6967,7 @@ impl PeerSession {
                         self.video_tx_channels.remove(&vs.stream_id);
                     }
                     if let Some(grp) = self.active_desktop.remove(id) {
-                        let _ = grp.stop_tx.send(true);
+                        grp.stop_desktop();
                         for ch in grp.channels {
                             self.channel_roles.remove(&ch);
                         }
@@ -6946,7 +6982,7 @@ impl PeerSession {
                     self.video_tx_channels.remove(&vs.stream_id);
                 }
                 for (_, grp) in self.active_desktop.drain() {
-                    let _ = grp.stop_tx.send(true);
+                    grp.stop_desktop();
                     for ch in grp.channels {
                         self.channel_roles.remove(&ch);
                     }
@@ -6992,7 +7028,7 @@ impl PeerSession {
         }
         if !self.active_desktop.is_empty() {
             for (_, grp) in self.active_desktop.drain() {
-                let _ = grp.stop_tx.send(true);
+                grp.stop_desktop();
                 for ch in grp.channels {
                     self.channel_roles.remove(&ch);
                 }
@@ -7600,6 +7636,57 @@ mod refresh_cap_tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires ffmpeg with libx264 and local TCP loopback"]
+    async fn desktop_restart_preserves_wire_sequence_with_software_capture() {
+        use crate::media::dynamic_packet::PicoDynamicHeader;
+        use crate::media::encoder::{CaptureSource, annexb_is_keyframe};
+        use crate::transport::tcp::DesktopEncoderObservation;
+        use tokio::io::AsyncReadExt;
+        let (mut session, mut client, _rx) = loopback_stereo().await;
+        session.cfg.app_version_name = Some("10.6.7".into());
+        session.cfg.capture_source = CaptureSource::TestPattern;
+        session.cfg.encoder_backend = EncoderBackend::Software;
+        session.cfg.codec = VideoCodecType::KH264;
+        session.cfg.package_type = PackageType::KDynamic;
+        let id = b"test-output".to_vec();
+        let format = session.cfg.media_package(None);
+        let original = DesktopEncoderObservation::new(format);
+        session.desktop_video_streams.insert("test".into(), VideoStream {
+            stream_id: id.clone(),
+            connection_config: Some(ConnectionConfig { channel: 5, ..Default::default() }),
+            video_codec_config: Some(VideoCodecConfig::default()),
+            ..Default::default()
+        });
+        session.active_desktop.insert("test".into(), ActiveStreamGroup {
+            stop_tx: watch::channel(false).0, channels: vec![5], desktop_encoder: Some(original),
+        });
+        session.video_tx_channels.insert(id.clone(), (Arc::new(AtomicU8::new(9)), mpsc::channel(1).0));
+        let mut previous = 0;
+        for rate in [4_000, 6_000, 5_000] {
+            assert_eq!(session.restart_active_desktop_stream("test", 320, 240, 15, rate), Some(true));
+            assert_eq!(session.desktop_video_streams["test"].stream_id, id);
+            let read = async {
+                for _ in 0..3 {
+                    let channel = client.read_u8().await.unwrap();
+                    assert_eq!(channel, 9);
+                    let len = client.read_u32().await.unwrap() as usize;
+                    let mut bytes = vec![0; len];
+                    client.read_exact(&mut bytes).await.unwrap();
+                    let (header, au) = PicoDynamicHeader::parse_versioned(&bytes, format.legacy_dynamic).unwrap();
+                    assert!(header.frame_index > previous);
+                    previous = header.frame_index;
+                    if annexb_is_keyframe(VideoCodecType::KH264, au) == Some(true) {
+                        return;
+                    }
+                }
+                panic!("no fresh IDR");
+            };
+            tokio::time::timeout(Duration::from_secs(5), read).await.unwrap();
+        }
+        session.stop_desktop_video_only(None);
+    }
+
+    #[tokio::test]
     async fn qsv_desktop_depth_tracks_protocol_without_changing_vr() {
         let (mut session, _client, _rx) = loopback_stereo().await;
         session.cfg.encoder_backend = EncoderBackend::Qsv;
@@ -7851,6 +7938,49 @@ mod refresh_cap_tests {
                 "{version}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn stick_flick_live_calibration_consumes_target_and_rebinds_without_reopening_input() {
+        use crate::desktop::input::{emulated_input, decode_reports, STICK_FIRST};
+        use std::io::Read;
+        let (mut session, _client, _rx) = loopback_stereo().await;
+        let (input, mut capture) = emulated_input();
+        session.input = input;
+        session.active_desktop.insert("1".into(), ActiveStreamGroup {
+            desktop_encoder: None, stop_tx: watch::channel(false).0, channels: vec![],
+        });
+        let cal = FlickCalibration::new(0);
+        let mut tuning = DesktopInputTuning { stick_flick: [true; 2], ..Default::default() };
+        let (tx, rx) = watch::channel((Some(tuning.clone()), None, Some(cal.clone())));
+        session = session.with_desktop_input(rx);
+        for (index, hand) in [SideType::KSideLeft, SideType::KSideRight, SideType::KSideLeft].into_iter().enumerate() {
+            if index == 2 {
+                assert_eq!(cal.measured_ms(), Some(700));
+                tuning.stick_flick_ms = cal.suggested_ms().unwrap();
+                assert_eq!(tuning.stick_flick_ms, 750);
+                tuning.set_binding(0, STICK_FIRST + 3, &[30]);
+                tx.send_replace((Some(tuning.clone()), None, None));
+                let rx = session.desktop_input_rx.as_mut().unwrap();
+                rx.changed().await.unwrap();
+                let settings = rx.borrow_and_update().clone();
+                session.apply_desktop_input(settings);
+            }
+            let end = if index == 1 { 450 } else { 700 };
+            for (ms, joystick_x) in [(0, 0.), (300, 0.91), (end, 0.)] {
+                let ev = ControllerButtonEvent {
+                    active: true, hand_side: hand as i32, timestamp_ms: 1 + index as i64 * 1000 + ms,
+                    joystick_x, ..Default::default()
+                };
+                let packet = EventMessage { contents: ev.encode_to_vec(), ..Default::default() };
+                session.dispatch_switch_event(event_types::CONTROLLER_BUTTON, &packet, None, 1).await.unwrap();
+            }
+        }
+        drop(session);
+        let mut buf = Vec::new();
+        capture.read_to_end(&mut buf).unwrap();
+        let keys: Vec<_> = decode_reports(&buf).filter(|e| e.0 == 1).collect();
+        assert_eq!(keys, [(1, 106, 1), (1, 106, 0), (1, 30, 1), (1, 30, 0)]);
     }
 
     #[tokio::test]

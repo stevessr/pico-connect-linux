@@ -653,24 +653,47 @@ enum VideoTx {
     Managed(Arc<QueuedVideoQueue>),
 }
 
-/// Per-output observation shared with the owning session. Each attempt gets
-/// an epoch so teardown of a retired encoder cannot erase a newer route.
+/// One admission gate per output and capture generation. Retiring the gate
+/// and enqueueing a packet are mutually exclusive, including across fallback
+/// encoder attempts. Already-written bytes are never revoked.
 #[derive(Clone, Default)]
-pub(crate) struct DesktopEncoderObservation(
-    Arc<Mutex<(u64, Option<crate::media::gpu::DesktopEncoderDevice>)>>,
-);
+pub(crate) struct DesktopEncoderObservation(Arc<Mutex<DesktopGeneration>>);
+
+#[derive(Default)]
+struct DesktopGeneration {
+    attempt: u64,
+    device: Option<crate::media::gpu::DesktopEncoderDevice>,
+    retired: bool,
+    waiting_for_idr: bool,
+    // Raw transports carry no sequence header.
+    next_index: Option<u32>,
+}
 
 impl DesktopEncoderObservation {
+    pub(crate) fn new(format: crate::media::dynamic_packet::VideoPacketFormat) -> Self {
+        use crate::proto::ps_rpc::package_config::PackageType;
+        Self(Arc::new(Mutex::new(DesktopGeneration {
+            next_index: (format.kind != PackageType::KRaw).then_some(1),
+            ..Default::default()
+        })))
+    }
+
     pub(crate) fn current(&self) -> Option<crate::media::gpu::DesktopEncoderDevice> {
-        self.0.lock().ok()?.1.clone()
+        self.0.lock().ok()?.device.clone()
+    }
+
+    pub(crate) fn retire(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.retired = true;
+        state.device = None;
     }
 
     fn begin(&self, device: crate::media::gpu::DesktopEncoderDevice) -> Arc<DesktopEncoderTag> {
         let mut state = self.0.lock().unwrap();
-        state.0 = state.0.wrapping_add(1);
-        state.1 = None;
+        state.attempt = state.attempt.wrapping_add(1);
+        state.device = None;
         Arc::new(DesktopEncoderTag {
-            owner: self.clone(), epoch: state.0, device, reported: AtomicBool::new(false),
+            owner: self.clone(), epoch: state.attempt, device,
         })
     }
 }
@@ -679,22 +702,12 @@ struct DesktopEncoderTag {
     owner: DesktopEncoderObservation,
     epoch: u64,
     device: crate::media::gpu::DesktopEncoderDevice,
-    reported: AtomicBool,
-}
-
-impl DesktopEncoderTag {
-    fn frame_admitted(&self) {
-        if !self.reported.load(Ordering::Relaxed) && !self.reported.swap(true, Ordering::Relaxed) {
-            let mut state = self.owner.0.lock().unwrap();
-            if state.0 == self.epoch { state.1 = Some(self.device.clone()); }
-        }
-    }
 }
 
 impl Drop for DesktopEncoderTag {
     fn drop(&mut self) {
         let mut state = self.owner.0.lock().unwrap();
-        if state.0 == self.epoch { state.1 = None; }
+        if state.attempt == self.epoch { state.device = None; }
     }
 }
 
@@ -765,6 +778,34 @@ impl PeerSender {
             desktop_encoder: None,
             video_counters: Arc::new(std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0)))),
         }
+    }
+
+    pub(crate) fn desktop_start_index(&self) -> u32 {
+        self.desktop_observation.as_ref()
+            .and_then(|obs| obs.0.lock().unwrap().next_index)
+            .unwrap_or(1)
+    }
+
+    /// Same stream_id, new capture worker. A previous worker may still own
+    /// an already-sampled remote channel, so zeroing its atomic isn't enough.
+    pub(crate) fn restart_desktop_encoder(
+        &self, old: &DesktopEncoderObservation, channel: u8,
+    ) -> DesktopEncoderObservation {
+        let mut state = old.0.lock().unwrap();
+        state.retired = true;
+        state.device = None;
+        if channel != 0 && let VideoTx::Managed(queue) = &self.video_tx {
+            let mut q = queue.inner.lock().unwrap();
+            if !q.stereo_channels.is_some_and(|pair| pair.contains(&channel)) {
+                q.clear_channel(channel, true);
+                q.rr_order.retain(|&ch| ch != channel);
+            }
+        }
+        DesktopEncoderObservation(Arc::new(Mutex::new(DesktopGeneration {
+            next_index: state.next_index,
+            waiting_for_idr: true,
+            ..Default::default()
+        })))
     }
 
     pub(crate) fn observing_desktop_encoder(&self, observation: DesktopEncoderObservation) -> Self {
@@ -953,7 +994,24 @@ impl PeerSender {
             // In particular never honor PICO_DUMP_VIDEO_DIR for local samples.
             return self.account_video(channel, payload.len(), true);
         }
+        // Keep optional packet dumping outside the handover lock. Lock order
+        // is always generation -> managed queue, never the reverse.
         Self::dump_video_packet(channel, &payload);
+        let mut gate = self.desktop_observation.as_ref().map(|o| o.0.lock().unwrap());
+        let mut next_index = None;
+        if let Some(state) = gate.as_ref() {
+            if state.retired || (state.waiting_for_idr && !is_keyframe)
+                || self.desktop_encoder.as_ref().is_some_and(|tag| tag.epoch != state.attempt)
+            {
+                return false;
+            }
+            if state.next_index.is_some() {
+                // Dynamic and DynamicExtension both start with a BE32 frame
+                // index. Track admissions, not async encoder submissions.
+                let Some(header) = payload.first_chunk::<4>() else { return false; };
+                next_index = Some(u32::from_be_bytes(*header).wrapping_add(1));
+            }
+        }
         let len = payload.len();
         let accepted = match &self.video_tx {
             VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
@@ -961,7 +1019,13 @@ impl PeerSender {
                 TransportPacket { channel, payload }, is_keyframe, desktop_low_buffer().then_some(fps), native,
             ),
         };
-        if accepted && let Some(tag) = &self.desktop_encoder { tag.frame_admitted(); }
+        if accepted && let Some(state) = gate.as_mut() {
+            state.next_index = next_index;
+            state.waiting_for_idr = false;
+            if state.device.is_none() && let Some(tag) = &self.desktop_encoder {
+                state.device = Some(tag.device.clone());
+            }
+        }
         self.account_video(channel, len, accepted)
     }
 
@@ -2018,6 +2082,64 @@ mod tests {
                 payload: Bytes::from_static(b"right"),
             },
         ]
+    }
+
+    #[test]
+    fn desktop_restart_fences_late_encoders_and_keeps_each_stream_sequence() {
+        use crate::media::{dynamic_packet::VideoPacketFormat, encoder::EncoderBackend};
+        use crate::proto::ps_rpc::package_config::PackageType;
+
+        let q = Arc::new(QueuedVideoQueue::new());
+        let peer = PeerSender::new_managed(
+            mpsc::channel(1).0, q.clone(), "test".into(),
+            Arc::new(Mutex::new(None)), watch::channel(0).1,
+        );
+        let format = VideoPacketFormat { kind: PackageType::KDynamicExtension, legacy_dynamic: true };
+        let packet = |n| format.serialize_extensions(n, &[], b"au");
+        let observation = DesktopEncoderObservation::new(format);
+        let worker = peer.observing_desktop_encoder(observation.clone());
+        let old = worker.for_desktop_encoder(EncoderBackend::Qsv, None);
+        let other = peer.observing_desktop_encoder(DesktopEncoderObservation::new(format));
+        assert!(old.try_send_native_desktop_frame(3, packet(41), true, 90));
+        assert!(other.try_send_desktop_frame(4, packet(9), true, 60));
+        let next = peer.restart_desktop_encoder(&observation, 3);
+        let replacement = peer.observing_desktop_encoder(next.clone());
+        assert_eq!(replacement.desktop_start_index(), 42);
+        assert_eq!(other.desktop_start_index(), 10);
+        assert_eq!(q.try_pop().unwrap().pkt.channel, 4);
+        assert!(q.try_pop().is_none());
+        assert!(!old.try_send_native_desktop_frame(3, packet(42), true, 90));
+        let stale_fallback = worker.for_desktop_encoder(EncoderBackend::Software, None);
+        assert!(!stale_fallback.try_send_desktop_frame(3, packet(42), true, 90));
+        assert!(!replacement.try_send_desktop_frame(3, packet(42), false, 90));
+        assert!(replacement.try_send_desktop_frame(3, packet(42), true, 90));
+        assert!(!old.try_send_native_desktop_frame(3, packet(43), false, 90));
+        assert_eq!(q.try_pop().unwrap().pkt.payload, packet(42));
+        assert!(q.try_pop().is_none());
+        assert_eq!(replacement.desktop_start_index(), 43);
+        assert_eq!(peer.observing_desktop_encoder(DesktopEncoderObservation::new(format)).desktop_start_index(), 1);
+        assert_eq!(peer.video_counts(3).0, 2);
+        assert!(!q.take_overflowed());
+    }
+
+    #[test]
+    fn desktop_restart_wraps_dynamic_but_never_parses_raw_video() {
+        use crate::media::dynamic_packet::VideoPacketFormat;
+        use crate::proto::ps_rpc::package_config::PackageType;
+        let (tx, mut rx) = mpsc::channel(1);
+        let peer = PeerSender::new(mpsc::channel(1).0, tx, "test".into(), false);
+        for (kind, payload, wanted) in [
+            (PackageType::KDynamic, Bytes::copy_from_slice(&u32::MAX.to_be_bytes()), 0),
+            (PackageType::KRaw, Bytes::from_static(b"raw"), 1),
+        ] {
+            let old = DesktopEncoderObservation::new(VideoPacketFormat { kind, legacy_dynamic: true });
+            let sender = peer.observing_desktop_encoder(old.clone());
+            assert!(sender.try_send_desktop_frame(7, payload.clone(), true, 60));
+            assert_eq!(rx.try_recv().unwrap().payload, payload);
+            let replacement = peer.observing_desktop_encoder(peer.restart_desktop_encoder(&old, 7));
+            assert_eq!(replacement.desktop_start_index(), wanted);
+            assert!(!replacement.try_send_desktop_frame(7, payload, false, 60));
+        }
     }
 
     #[test]

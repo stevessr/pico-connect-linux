@@ -252,8 +252,8 @@ pub(super) fn rows(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
             row().w_full().center_y().gap(4.).h(36.)
                 .child(text(s.t("摇杆快速拨动", "Quick stick flicks")).font(k.ty.ui_medium).color(k.c.text_base))
                 .child(info(k, s.t(
-                    "快速拨到一个方向并回中时触发一次；慢推或按住不触发。仅替代该手滚动，按压单独设置。重启服务生效。",
-                    "Flick out and back quickly to tap once on return. Slow pushes and holds do nothing. Replaces scrolling on this hand only. Click is separate. Restart to apply.",
+                    "中位→单方向至少 90%→回中，时限内触发一次。仅替代该手滚动，按压独立。可在摇杆与滚动中测时，实时生效。",
+                    "Center → at least 90% → center within the window for one tap. Replaces scrolling on this hand only. Click is separate. Calibrate under Stick & scrolling. Applies live.",
                 )))
                 .child(spacer())
                 .child(crate::ui::switch(k, flick, move |s| {

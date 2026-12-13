@@ -857,7 +857,51 @@ pub fn is_keyframe_au(codec: VideoCodecType, au: &[u8]) -> bool {
 
 /// Desktop queue recovery requires an actual random-access picture.
 pub(crate) fn is_desktop_keyframe_au(codec: VideoCodecType, au: &[u8]) -> bool {
+    if codec == VideoCodecType::KAv1 {
+        return av1_sync_picture(au).unwrap_or(false);
+    }
     classify_annexb_sync(codec, au, false)
+}
+
+/// IVF frame bodies use low-overhead AV1 OBUs, not Annex B. Inspect only the
+/// first frame header and skip tile data by length. In particular, neither
+/// a sequence header by itself nor show_existing_frame can restart decoding.
+fn av1_sync_picture(mut au: &[u8]) -> Option<bool> {
+    let mut reduced_still = false;
+    while !au.is_empty() {
+        let header = au.split_off_first().copied()?;
+        if header & 0x81 != 0 { return None; }
+        if header & 4 != 0 { au = au.get(1..)?; } // OBU extension
+        let len = if header & 2 == 0 {
+            au.len()
+        } else {
+            let mut size = 0u64;
+            for shift in (0..56).step_by(7) {
+                let byte = au.split_off_first().copied()?;
+                size |= u64::from(byte & 0x7f) << shift;
+                if byte & 0x80 == 0 { break; }
+                if shift == 49 { return None; }
+            }
+            usize::try_from(size).ok()?
+        };
+        let (body, rest) = au.split_at_checked(len)?;
+        match (header >> 3) & 15 {
+            1 => {
+                let bits = *body.first()?;
+                reduced_still = bits & 8 != 0;
+                if reduced_still && bits & 16 == 0 { return None; }
+            }
+            3 | 6 => {
+                // reduced_still_picture_header implies a shown KEY_FRAME.
+                // Otherwise: show_existing_frame=0, frame_type=00, show_frame=1.
+                let first = *body.first()?;
+                return Some(reduced_still || first & 0xf0 == 0x10);
+            }
+            _ => {}
+        }
+        au = rest;
+    }
+    None
 }
 
 fn classify_annexb_sync(codec: VideoCodecType, au: &[u8], allow_parameter_sets: bool) -> bool {
