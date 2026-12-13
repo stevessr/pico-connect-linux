@@ -5034,7 +5034,10 @@ private:
         }
 
         nvenc_export_pitch_ = nv12_pitch;
-        enc_frame_index_ = 0;
+        // Keep the IPC serial alive across same-socket encoder recreation:
+        // if the first IDR fails to encode, its retry must not look older
+        // than the previous encoder's final pair.
+        enc_sock_reconnected_ = true;
         const bool async_enabled=nv12_pitch && TryEnableAsyncNvencLocked(buf_bytes);
         if(nv12_pitch)TryEnableEncodeTimelineLocked(async_enabled?2u:1u);
         if (auto* log = vr::VRDriverLog()) {

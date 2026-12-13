@@ -788,16 +788,11 @@ impl AnnexBAuSplitter {
                 self.scan_offset = 0;
             }
             if self.buf.len() < first_len + min_peek {
-                // A trailing prefix shorter than a slice header is not a frame: hand it out as
-                // soon as a complete access unit is pending, otherwise the last frame of a
-                // short burst is stuck behind a NAL that will never grow.
+                // Idle is not EOF. Release the complete AU but keep the
+                // following start code and partial header for the next read.
                 if self.has_vcl_in_pending && !self.pending_au.is_empty() {
                     self.has_vcl_in_pending = false;
-                    if !self.buf.is_empty() {
-                        self.pending_au.extend_from_slice(&self.buf);
-                        self.buf.clear();
-                        self.scan_offset = 0;
-                    }
+                    self.scan_offset = 0;
                     return Some(self.take_pending_au());
                 }
                 return None;
@@ -1725,6 +1720,28 @@ mod tests {
                 0, 0, 0, 1, 0x41, 0x9A, 0x01, 0x02, // Frame 2 slice
             ]
         );
+    }
+
+    #[test]
+    fn idle_flush_preserves_next_annex_b_slice_header_across_pipe_reads() {
+        for (codec, first, second, header) in [
+            (VideoCodecType::KH264, &[0x65, 0x88, 0x21][..], &[0x41, 0x9a, 0x21][..], 1),
+            (VideoCodecType::KH265, &[0x26, 1, 0x80, 0x21][..], &[0x02, 1, 0x80, 0x21][..], 2),
+        ] {
+            for start in [&[0, 0, 1][..], &[0, 0, 0, 1][..]] {
+                let a = [start, first].concat();
+                let b = [start, second].concat();
+                for split in start.len()..=start.len() + header {
+                    let mut s = AnnexBAuSplitter::new(codec);
+                    assert!(s.push(&[&a[..], &b[..split]].concat()).is_empty());
+                    assert_eq!(s.flush_pending().unwrap().as_ref(), a.as_slice());
+                    assert!(!s.has_pending());
+                    assert!(s.flush_pending().is_none());
+                    assert!(s.push(&b[split..]).is_empty());
+                    assert_eq!(s.flush_pending().unwrap().as_ref(), b.as_slice());
+                }
+            }
+        }
     }
 
     #[test]
