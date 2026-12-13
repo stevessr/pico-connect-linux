@@ -178,6 +178,9 @@ impl Gui {
             h.stop();
         }
         self.stop_service();
+        if !self.demo {
+            self.core.rt.block_on(pico_connect_linux::media::audio::drain_audio());
+        }
         self.core.hub.shutdown();
     }
 
@@ -526,19 +529,14 @@ impl Gui {
         self.toast(msg, true);
     }
 
-    /// Remove the persistent "PICO Headset" speaker and microphone devices (they are otherwise
-    /// kept so apps never lose them); the next stream creates them again.
-    pub fn remove_headset_audio_devices(&self) {
+    pub fn audio_devices(&mut self, action: pico_connect_linux::media::audio::DeviceAction) {
+        if self.audio_pending.is_some() || self.demo { return; }
+        self.audio_pending = Some(action);
+        self.audio_checked_at = self.now;
         let tx = self.core.tx.clone();
-        let zh = self.lang == crate::state::Lang::Zh;
         self.core.rt.spawn(async move {
-            let n = pico_connect_linux::media::audio::remove_headset_devices().await;
-            let msg = if zh {
-                format!("已移除 {n} 个头显音频设备")
-            } else {
-                format!("Removed {n} headset audio device(s)")
-            };
-            let _ = tx.send(Event::Toast(msg, true));
+            let result = pico_connect_linux::media::audio::manage_devices(action).await;
+            let _ = tx.send(Event::AudioDevices(result));
         });
     }
 
@@ -861,6 +859,23 @@ impl Gui {
         while let Ok(ev) = self.core.rx.try_recv() {
             match ev {
                 Event::Service(done) => self.service_completed(done),
+                Event::AudioDevices(result) => {
+                    let action = self.audio_pending.take();
+                    self.audio_checked_at = self.now;
+                    let manual = action != Some(pico_connect_linux::media::audio::DeviceAction::Inspect);
+                    match result {
+                        Ok(devices) => {
+                            self.audio_status = Some(devices);
+                            self.audio_error = None;
+                            if manual { self.toast(self.t("音频设备已更新", "Audio devices updated"), true); }
+                        }
+                        Err(e) => {
+                            self.audio_status = None;
+                            self.audio_error = Some(format!("{e:#}"));
+                            if manual { self.toast(format!("{e:#}"), false); }
+                        }
+                    }
+                }
                 Event::EncoderSpeed(report) => crate::pages::encoder_picker::finish_benchmark(self, report),
                 Event::Encoders(devices) => {
                     self.encoder_picker.devices = Some(devices);
@@ -924,6 +939,12 @@ impl Gui {
             .is_some_and(|t| self.now - t.at >= TOAST_SECS)
         {
             self.toast = None;
+        }
+        if self.page == crate::state::Page::Stream
+            && self.stream_tab == crate::pages::stream::StreamTab::Shared
+            && self.now - self.audio_checked_at >= 5.0
+        {
+            self.audio_devices(pico_connect_linux::media::audio::DeviceAction::Inspect);
         }
         self.clamp_bitrate();
         self.persist_settings(false);

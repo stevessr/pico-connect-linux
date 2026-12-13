@@ -1136,6 +1136,22 @@ mod tests {
     }
 
     #[test]
+    fn audio_device_manager_shows_contextual_controls() {
+        use pico_connect_linux::media::audio::DeviceStatus;
+        let mut rt = scene("stream");
+        rt.state.stream_tab = pages::stream::StreamTab::Shared;
+        for (speaker, mic, label) in [(false, false, "Not installed"), (true, false, "Speaker only"), (true, true, "Installed")] {
+            rt.state.audio_status = Some(DeviceStatus { speaker, mic, automatic: true, busy: false });
+            settle(&mut rt);
+            rt.click("jump-stream-audio");
+            settle(&mut rt);
+            assert!(rt.find("audio-install").is_some() && rt.find("audio-uninstall").is_some());
+            assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(label)), "{label}");
+            assert!(rt.find("audio-auto").is_some());
+        }
+    }
+
+    #[test]
     fn stereo_dropdown_accepts_nonpreset_and_changes_limit() {
         let mut rt = scene("stream");
         rt.state.cfg.vr_bitrate_kbps = 335_000;
