@@ -1639,8 +1639,16 @@ fn die_with_parent(cmd: &mut Command) {
     }
 }
 
-/// Whether a GStreamer element is installed (e.g. `cudaconvertscale`, which nvcodec only
-/// registers when NVIDIA's NVRTC is loadable).
+/// Called only after fork. dup2(fd, fd) is a no-op, including FD_CLOEXEC.
+unsafe fn inherit_portal_fd(fd: i32) -> std::io::Result<()> {
+    let rc = if fd == 3 {
+        unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }
+    } else {
+        unsafe { libc::dup2(fd, 3) }
+    };
+    if rc < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+}
+
 /// Whether GStreamer can actually create `name`. `gst-inspect-1.0 --exists` only reads the
 /// registry: nvcodec registers `cudaconvertscale` without NVRTC, and the element then fails to
 /// load in the pipeline ("link has no sink"). A full inspect loads the plugin. Cached per name.
@@ -2116,12 +2124,7 @@ async fn run_gstreamer_pipewire_capture(
             if use_fd && let Some(ref owned_fd) = pw.pw_fd {
                 let raw_fd = owned_fd.as_raw_fd();
                 unsafe {
-                    gst_cmd.pre_exec(move || {
-                        if libc::dup2(raw_fd, 3) < 0 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        Ok(())
-                    });
+                    gst_cmd.pre_exec(move || inherit_portal_fd(raw_fd));
                 }
             }
 
@@ -2474,14 +2477,9 @@ async fn run_gstreamer_pipewire_capture(
         die_with_parent(&mut gst_cmd);
         if use_fd && let Some(ref owned_fd) = pw.pw_fd {
             let raw_fd = owned_fd.as_raw_fd();
-            // SAFETY: `dup2` is async-signal-safe and clears `FD_CLOEXEC` on fd 3 for the child.
+            // SAFETY: only async-signal-safe dup2/fcntl operations in the child.
             unsafe {
-                gst_cmd.pre_exec(move || {
-                    if libc::dup2(raw_fd, 3) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
+                gst_cmd.pre_exec(move || inherit_portal_fd(raw_fd));
             }
         }
 
@@ -2787,6 +2785,31 @@ impl Reconnect {
 
 #[cfg(test)]
 mod direct_screencopy_tests {
+    #[test]
+    fn portal_fd_survives_exec_even_when_already_three() {
+        use std::os::unix::process::CommandExt;
+        use std::os::fd::AsRawFd;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut file, b"portal").unwrap();
+        let input = file.reopen().unwrap();
+        let fd = input.as_raw_fd();
+        let mut cmd = std::process::Command::new("cat");
+        cmd.arg("/proc/self/fd/3");
+        // Mimic a CLOEXEC portal descriptor already numbered 3 in the child.
+        unsafe {
+            cmd.pre_exec(move || {
+                super::inherit_portal_fd(fd)?;
+                if libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                super::inherit_portal_fd(3)
+            });
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"portal");
+    }
+
     #[test]
     fn pipewire_retry_negotiates_dmabuf_without_changing_pacing() {
         assert_eq!(super::pipewire_input_caps(false, 165), "video/x-raw,max-framerate=165/1");

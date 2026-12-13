@@ -10,6 +10,8 @@
 //! network namespace).
 
 use std::collections::{HashMap, HashSet};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -39,14 +41,38 @@ pub struct Stopped {
     pub killed: usize,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Identity {
+    start: u64,
+    exe: PathBuf,
+    uid: u32,
+}
+
+fn identity(pid: u32) -> Option<(u32, Identity)> {
+    if pid <= 1 {
+        return None;
+    }
+    let dir = PathBuf::from(format!("/proc/{pid}"));
+    let uid = dir.metadata().ok()?.uid();
+    if uid != unsafe { libc::getuid() } {
+        return None;
+    }
+    let stat = std::fs::read_to_string(dir.join("stat")).ok()?;
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    let ppid = fields.nth(1)?.parse().ok()?; // stat field 4
+    let start = fields.nth(17)?.parse().ok()?; // stat field 22
+    let exe = std::fs::read_link(dir.join("exe")).ok()?;
+    Some((ppid, Identity { start, exe, uid }))
+}
+
 #[derive(Debug)]
 struct Proc {
+    identity: Identity,
     ppid: u32,
     argv: Vec<String>,
 }
 
 fn processes() -> HashMap<u32, Proc> {
-    let uid = unsafe { libc::getuid() };
     let mut out = HashMap::new();
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return out;
@@ -59,19 +85,7 @@ fn processes() -> HashMap<u32, Proc> {
         else {
             continue;
         };
-        use std::os::unix::fs::MetadataExt;
-        if entry.metadata().map(|m| m.uid()).ok() != Some(uid) {
-            continue;
-        }
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            continue;
-        };
-        // `pid (comm) state ppid …`; comm may contain spaces and parentheses.
-        let Some(ppid) = stat
-            .rsplit_once(')')
-            .and_then(|(_, rest)| rest.split_whitespace().nth(1))
-            .and_then(|s| s.parse().ok())
-        else {
+        let Some((ppid, before)) = identity(pid) else {
             continue;
         };
         let argv = std::fs::read(format!("/proc/{pid}/cmdline"))
@@ -80,7 +94,19 @@ fn processes() -> HashMap<u32, Proc> {
             .filter(|a| !a.is_empty())
             .map(|a| String::from_utf8_lossy(a).into_owned())
             .collect();
-        out.insert(pid, Proc { ppid, argv });
+        if identity(pid)
+            .as_ref()
+            .is_some_and(|(parent, after)| ppid == *parent && before == *after)
+        {
+            out.insert(
+                pid,
+                Proc {
+                    ppid,
+                    argv,
+                    identity: before,
+                },
+            );
+        }
     }
     out
 }
@@ -89,7 +115,12 @@ fn processes() -> HashMap<u32, Proc> {
 fn with_descendants(procs: &HashMap<u32, Proc>, roots: HashSet<u32>) -> HashSet<u32> {
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for (&pid, p) in procs {
-        children.entry(p.ppid).or_default().push(pid);
+        if procs
+            .get(&p.ppid)
+            .is_some_and(|parent| parent.identity.start <= p.identity.start)
+        {
+            children.entry(p.ppid).or_default().push(pid);
+        }
     }
     let mut out = HashSet::new();
     let mut stack: Vec<u32> = roots.into_iter().collect();
@@ -99,7 +130,8 @@ fn with_descendants(procs: &HashMap<u32, Proc>, roots: HashSet<u32>) -> HashSet<
         }
     }
     let mut pid = std::process::id();
-    while pid > 1 {
+    let mut seen = HashSet::new();
+    while pid > 1 && seen.insert(pid) {
         out.remove(&pid);
         match procs.get(&pid) {
             Some(p) => pid = p.ppid,
@@ -109,21 +141,21 @@ fn with_descendants(procs: &HashMap<u32, Proc>, roots: HashSet<u32>) -> HashSet<
     out
 }
 
-fn basename(arg: &str) -> &str {
-    arg.rsplit('/').next().unwrap_or(arg)
-}
-
 fn steamvr_roots(procs: &HashMap<u32, Proc>) -> HashSet<u32> {
     let reaper_tag = format!("AppId={STEAMVR_APP_ID}");
     procs
         .iter()
         .filter(|(_, p)| {
-            let Some(arg0) = p.argv.first() else {
-                return false;
-            };
-            STEAMVR_BINARIES.contains(&basename(arg0))
-                || arg0.contains("/steamapps/common/SteamVR/")
-                || (basename(arg0) == "reaper" && p.argv.iter().any(|a| a == &reaper_tag))
+            let exe = &p.identity.exe;
+            let name = exe.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+            let vr_bin = exe.parent().is_some_and(|d| {
+                d.ends_with("steamapps/common/SteamVR/bin/linux64")
+                    || d.ends_with("steamapps/common/SteamVR/bin/linux32")
+            });
+            (vr_bin && STEAMVR_BINARIES.contains(&name))
+                || (exe.ends_with("ubuntu12_32/reaper")
+                    && p.argv.iter().any(|a| a == &reaper_tag)
+                    && p.argv.iter().any(|a| a == "SteamLaunch"))
         })
         .map(|(&pid, _)| pid)
         .collect()
@@ -134,6 +166,16 @@ fn steam_dirs() -> Vec<PathBuf> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return Vec::new();
     };
+    steam_dirs_under(&home)
+}
+
+fn steam_dirs_under(home: &Path) -> Vec<PathBuf> {
+    let Ok(home) = home.canonicalize() else {
+        return Vec::new();
+    };
+    if home.parent().is_none() {
+        return Vec::new();
+    }
     let mut dirs: Vec<PathBuf> = [
         ".local/share/Steam",
         ".steam/steam",
@@ -142,6 +184,14 @@ fn steam_dirs() -> Vec<PathBuf> {
     ]
     .iter()
     .filter_map(|d| home.join(d).canonicalize().ok())
+    .filter(|dir| {
+        !home.starts_with(dir)
+            && dir.components().count() >= 3
+            && dir.join("steam.sh").is_file()
+            && ["ubuntu12_32/steam", "ubuntu12_64/steam", "steamrt64/steam"]
+                .iter()
+                .any(|bin| dir.join(bin).is_file())
+    })
     .collect();
     dirs.sort();
     dirs.dedup();
@@ -149,62 +199,121 @@ fn steam_dirs() -> Vec<PathBuf> {
 }
 
 fn steam_roots(procs: &HashMap<u32, Proc>, dirs: &[PathBuf]) -> HashSet<u32> {
-    let under = |arg: &str| dirs.iter().any(|d| Path::new(arg).starts_with(d));
+    const CLIENTS: &[&str] = &[
+        "ubuntu12_32/steam",
+        "ubuntu12_64/steam",
+        "steamrt64/steam",
+        "ubuntu12_32/reaper",
+        "ubuntu12_64/steamwebhelper",
+        "steamrt64/srt-logger",
+        "steamrt64/steamwebhelper",
+    ];
     procs
         .iter()
-        .filter(|(_, p)| match p.argv.as_slice() {
-            [arg0, ..] if under(arg0) => true,
-            // `bash …/steam.sh`, which would otherwise start Steam again.
-            [shell, script, ..] => matches!(basename(shell), "sh" | "bash") && under(script),
-            _ => false,
+        .filter(|(_, p)| {
+            let exe = &p.identity.exe;
+            dirs.iter().any(|dir| {
+                if let Ok(rel) = exe.strip_prefix(dir)
+                    && CLIENTS.iter().any(|name| rel == Path::new(name))
+                {
+                    return true;
+                }
+                // The wrapper's interpreter is outside Steam. Require the actual
+                // shell executable and an exact, canonical script path.
+                matches!(
+                    exe.file_name().and_then(|s| s.to_str()),
+                    Some("sh" | "bash" | "dash")
+                ) && p.argv.get(1).is_some_and(|script| {
+                    let path = Path::new(script);
+                    path.is_absolute()
+                        && path.canonicalize().is_ok_and(|s| s == dir.join("steam.sh"))
+                })
+            })
         })
         .map(|(&pid, _)| pid)
         .collect()
 }
 
-fn alive(pids: &HashSet<u32>) -> HashSet<u32> {
-    pids.iter()
-        .copied()
-        .filter(|&pid| unsafe { libc::kill(pid as i32, 0) } == 0)
-        .collect()
+// Keep the kernel's handle through every wait and signal. A PID recycled
+// during the grace period must never identify the replacement process.
+#[derive(Debug)]
+struct Target {
+    fd: OwnedFd,
+    identity: Identity,
+}
+type Targets = HashMap<u32, Target>;
+
+fn pin(procs: &HashMap<u32, Proc>, ids: HashSet<u32>) -> Result<Targets> {
+    let mut targets = HashMap::new();
+    for pid in ids {
+        let Some(proc) = procs.get(&pid) else {
+            continue;
+        };
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+        if raw < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ESRCH) {
+                continue;
+            }
+            return Err(e).context("cannot safely pin Steam process");
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+        if let Some((_, now)) = identity(pid)
+            && now == proc.identity
+        {
+            targets.insert(pid, Target { fd, identity: now });
+        }
+    }
+    Ok(targets)
 }
 
-fn signal(pids: &HashSet<u32>, sig: i32) {
-    for &pid in pids {
-        unsafe {
-            libc::kill(pid as i32, sig);
-        }
+fn send(pid: u32, target: &Target, sig: i32) -> bool {
+    if !identity(pid).is_some_and(|(_, now)| now == target.identity) {
+        return false;
+    }
+    unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            target.fd.as_raw_fd(),
+            sig,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
+        ) == 0
     }
 }
 
-/// Wait up to `limit` for `pids` to exit; the ones still running.
-fn wait_exit(pids: &HashSet<u32>, limit: Duration) -> HashSet<u32> {
+fn signal(pids: &Targets, sig: i32) {
+    for (&pid, target) in pids {
+        send(pid, target, sig);
+    }
+}
+
+fn wait_exit(pids: &mut Targets, limit: Duration) {
     let start = Instant::now();
     loop {
-        let left = alive(pids);
-        if left.is_empty() || start.elapsed() >= limit {
-            return left;
+        pids.retain(|&pid, target| send(pid, target, 0));
+        if pids.is_empty() || start.elapsed() >= limit {
+            return;
         }
         std::thread::sleep(Duration::from_millis(200));
     }
 }
 
-/// `pids` after `grace` to exit on their own: SIGTERM, 5 s, SIGKILL.
-fn stop(pids: HashSet<u32>, grace: Duration, what: &str) -> Stopped {
-    let found = pids.len();
-    let mut left = wait_exit(&pids, grace);
+fn stop(mut left: Targets, grace: Duration, what: &str) -> Stopped {
+    let found = left.len();
+    wait_exit(&mut left, grace);
     if !left.is_empty() {
         info!("{what}: sending SIGTERM to {} processes", left.len());
         signal(&left, libc::SIGTERM);
-        left = wait_exit(&left, Duration::from_secs(5));
+        wait_exit(&mut left, Duration::from_secs(5));
     }
     let killed = left.len();
     if killed > 0 {
         warn!("{what}: {killed} processes ignored SIGTERM, killing them");
         signal(&left, libc::SIGKILL);
-        let stuck = wait_exit(&left, Duration::from_secs(3));
-        if !stuck.is_empty() {
-            warn!("{what}: still running after SIGKILL: {stuck:?}");
+        wait_exit(&mut left, Duration::from_secs(3));
+        if !left.is_empty() {
+            warn!("{what}: still running after SIGKILL: {:?}", left.keys());
         }
     }
     Stopped { found, killed }
@@ -225,7 +334,8 @@ fn have(program: &str) -> bool {
 /// Start `steam <args>` outside this process tree.
 fn spawn_steam(args: &[&str]) -> Result<()> {
     let steam = steam_command();
-    let mut cmd = if have("systemd-run") {
+    let systemd = have("systemd-run");
+    let mut cmd = if systemd {
         let mut c = Command::new("systemd-run");
         c.args(["--user", "--collect", "--quiet"]);
         // Usually in the user manager already; copy them in case they are not.
@@ -249,11 +359,15 @@ fn spawn_steam(args: &[&str]) -> Result<()> {
         .stderr(Stdio::null());
     info!("starting {steam} {}", args.join(" "));
     let mut child = cmd.spawn().with_context(|| format!("starting {steam}"))?;
-    if have("systemd-run") {
+    if systemd {
         let status = child.wait()?;
         if !status.success() {
             bail!("systemd-run {steam} failed ({status})");
         }
+    } else {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
     }
     Ok(())
 }
@@ -267,7 +381,7 @@ fn launch_steamvr() -> Result<()> {
 /// Stop SteamVR (including Steam's launch of it) and start it again; Steam keeps running.
 pub fn restart_steamvr() -> Result<Stopped> {
     let procs = processes();
-    let pids = with_descendants(&procs, steamvr_roots(&procs));
+    let pids = pin(&procs, with_descendants(&procs, steamvr_roots(&procs)))?;
     info!("restarting SteamVR ({} processes)", pids.len());
     if !pids.is_empty() {
         signal(&pids, libc::SIGTERM);
@@ -287,7 +401,7 @@ pub fn restart_steam() -> Result<Stopped> {
         bail!("Steam's install directory was not found");
     }
     let procs = processes();
-    let pids = with_descendants(&procs, steam_roots(&procs, &dirs));
+    let pids = pin(&procs, with_descendants(&procs, steam_roots(&procs, &dirs)))?;
     info!("restarting Steam ({} processes)", pids.len());
     let stopped = if pids.is_empty() {
         Stopped::default()
@@ -306,13 +420,13 @@ pub fn restart_steam() -> Result<Stopped> {
         // With no Steam left to talk to, the `-shutdown` client may start a new Steam as our
         // child: end it and anything it started.
         if let Some(mut child) = shutdown {
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
+            // Only the unreaped child is guaranteed to belong to us. The
+            // next pinned scan handles any newly launched Steam processes.
+            let _ = child.kill();
             let _ = child.wait();
         }
         let procs = processes();
-        let late = with_descendants(&procs, steam_roots(&procs, &dirs));
+        let late = pin(&procs, with_descendants(&procs, steam_roots(&procs, &dirs)))?;
         if !late.is_empty() {
             stop(late, Duration::ZERO, "Steam");
         }
@@ -330,6 +444,11 @@ mod tests {
     fn p(ppid: u32, argv: &[&str]) -> Proc {
         Proc {
             ppid,
+            identity: Identity {
+                start: 10,
+                uid: 1000,
+                exe: argv[0].into(),
+            },
             argv: argv.iter().map(|s| s.to_string()).collect(),
         }
     }
@@ -350,7 +469,11 @@ mod tests {
                 22,
                 p(21, &["/s/steamapps/common/SteamVR/bin/linux64/vrserver"]),
             ),
-            (23, p(1, &["/x/vrcompositor"])),
+            (
+                23,
+                p(1, &["/x/steamapps/common/SteamVR/bin/linux64/vrcompositor"]),
+            ),
+            (24, p(1, &["/x/vrserver"])),
             (
                 30,
                 p(
@@ -388,18 +511,95 @@ mod tests {
             (11, p(1, &["/home/u/.local/share/SteamOther/x"])),
         ]);
         let got = with_descendants(&procs, steam_roots(&procs, &dirs));
-        assert_eq!(got, HashSet::from([5, 6, 7, 8]));
+        assert_eq!(got, HashSet::from([6, 7, 8]));
     }
 
     #[test]
     fn never_includes_this_process_or_its_ancestors() {
         let me = std::process::id();
         let procs = HashMap::from([
-            (1_000_000, p(1, &["vrserver"])),
+            (
+                1_000_000,
+                p(1, &["/s/steamapps/common/SteamVR/bin/linux64/vrserver"]),
+            ),
             (me, p(1_000_000, &["pico-connect-gui"])),
-            (1_000_001, p(1, &["vrmonitor"])),
+            (
+                1_000_001,
+                p(1, &["/s/steamapps/common/SteamVR/bin/linux64/vrmonitor"]),
+            ),
         ]);
         let got = with_descendants(&procs, steamvr_roots(&procs));
         assert_eq!(got, HashSet::from([1_000_001]));
+    }
+
+    #[test]
+    fn aliases_must_resolve_to_a_narrow_install_and_exact_steam_process() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let dir = home.join("games/Steam");
+        std::fs::create_dir_all(home.join(".steam")).unwrap();
+        for root in [&home, tmp.path(), dir.as_path()] {
+            std::fs::create_dir_all(root.join("ubuntu12_32")).unwrap();
+            std::fs::write(root.join("steam.sh"), []).unwrap();
+            std::fs::write(root.join("ubuntu12_32/steam"), []).unwrap();
+        }
+        symlink("/", home.join(".steam/root")).unwrap();
+        symlink(&home, home.join(".steam/steam")).unwrap();
+        std::fs::create_dir_all(home.join(".local/share")).unwrap();
+        symlink(tmp.path(), home.join(".local/share/Steam")).unwrap();
+        assert!(steam_dirs_under(&home).is_empty());
+        std::fs::remove_file(home.join(".steam/steam")).unwrap();
+        symlink(&dir, home.join(".steam/steam")).unwrap();
+        let dirs = steam_dirs_under(&home);
+        assert_eq!(dirs, vec![dir.clone()]);
+        let mut spoof = p(1, &[dir.join("ubuntu12_32/steam").to_str().unwrap()]);
+        spoof.identity.exe = "/usr/bin/other".into();
+        let procs = HashMap::from([
+            (
+                101,
+                p(
+                    1,
+                    &[
+                        "/bin/bash",
+                        home.join(".steam/steam/steam.sh").to_str().unwrap(),
+                    ],
+                ),
+            ),
+            (102, p(1, &[dir.join("unrelated").to_str().unwrap()])),
+            (
+                103,
+                p(1, &["/bin/bash", dir.join("other.sh").to_str().unwrap()]),
+            ),
+            (104, spoof),
+        ]);
+        assert_eq!(steam_roots(&procs, &dirs), HashSet::from([101]));
+    }
+
+    #[test]
+    fn stale_pid_changed_executable_or_foreign_owner_do_not_match() {
+        // Pin only our own test process, never deliver a signal.
+        let me = std::process::id();
+        let (ppid, actual) = identity(me).unwrap();
+        let mut procs = HashMap::from([(
+            me,
+            Proc {
+                ppid,
+                identity: actual,
+                argv: vec![],
+            },
+        )]);
+        let check =
+            |procs: &HashMap<u32, Proc>| pin(procs, HashSet::from([me])).unwrap().contains_key(&me);
+        assert!(check(&procs));
+        procs.get_mut(&me).unwrap().identity.start += 1;
+        assert!(!check(&procs));
+        procs.get_mut(&me).unwrap().identity = identity(me).unwrap().1;
+        procs.get_mut(&me).unwrap().identity.uid ^= 1;
+        assert!(!check(&procs));
+        procs.get_mut(&me).unwrap().identity = identity(me).unwrap().1;
+        procs.get_mut(&me).unwrap().identity.exe = "/unrelated/editor".into();
+        assert!(!check(&procs));
+        assert!(identity(1).is_none());
     }
 }

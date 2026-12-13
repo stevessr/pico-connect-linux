@@ -1365,7 +1365,8 @@ mod tests {
             ),
         ] {
             let (w, h) = align_stream_size(codec, w, h);
-            let file = std::env::temp_dir().join(format!("pico-align-{w}x{h}-{enc}"));
+            let scratch = tempfile::tempdir().unwrap();
+            let file = scratch.path().join("aligned.es");
             let caps = format!("video/x-raw,width={w},height={h},framerate=60/1");
             let ok = std::process::Command::new("gst-launch-1.0")
                 .args([
@@ -1393,7 +1394,7 @@ mod tests {
                 .arg(&file)
                 .output()
                 .unwrap();
-            let _ = std::fs::remove_file(&file);
+            assert!(out.status.success());
             assert_eq!(
                 String::from_utf8_lossy(&out.stdout).trim(),
                 format!("{w},{h}"),
