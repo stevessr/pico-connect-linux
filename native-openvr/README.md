@@ -43,6 +43,18 @@ server command to disable it. This is a waiting room, not a Steam library,
 dashboard, or launcher. In `native-openvr-gpu` mode the PCVR ready handshake
 still works, but Home is not injected into the NVENC game stream.
 
+## VR Office (experimental)
+
+Use `PICO_NATIVE_HOME=office` with `--vr-source native-openvr` and request PCVR.
+Run `pico-connect-linux office add` on the host once per window. Each grant
+opens a window-only ScreenCast portal picker and an independent PipeWire
+stream. Use `office list`, `office place ID X Y DISTANCE WIDTH` (metres),
+`office distance METRES`, `office grid`, `office remove ID`, and `office clear`.
+No automatic capture; only explicitly granted windows are shown. Planar panels
+are composed in stereo in Home, not injected into games or direct GPU mode.
+Use host keyboard/mouse. Sharing continues behind games until removed or
+revoked. See [setup, limits and validation (中文)](OFFICE.md).
+
 ## What is implemented
 
 - OpenVR loader factory, version-gated system, compositor and input vtables, including selected prior ABI versions from Valve headers when built with `OPENVR_ABI_DIR`. Unsupported IDs fail explicitly. Eye geometry, HMD and controller poses, basic action manifests, Touch/Index bindings (digital, analog, pose), and stale-tracking invalidation.

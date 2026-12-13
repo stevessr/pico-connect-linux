@@ -3,6 +3,9 @@ on:
   push:
     branches: [exp/native-openvr]
     paths: ['native-openvr/**', '.github/workflows/native-openvr.yml', 'src/vr/**', 'src/session.rs', 'src/runtime.rs', 'src/main.rs', 'src/transport/**', 'steamvr-driver/**']
+  pull_request:
+    branches: [exp/native-openvr]
+    paths: ['src/vr/**', 'src/main.rs', '.github/workflows/native-openvr.yml']
   workflow_dispatch:
 
 permissions:
@@ -10,6 +13,8 @@ permissions:
 
 jobs:
   vulkan:
+    # The PR trigger covers Rust host changes only. Keep the native matrix on push/dispatch.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
@@ -51,4 +56,4 @@ jobs:
         with:
           tool: cargo-nextest
       - run: cargo check --locked --bins
-      - run: cargo nextest run --locked --lib -E 'test(transport::) | test(encoded_packet_) | test(native_stereo_) | test(native_backend_) | test(native_home_)'
+      - run: cargo nextest run --locked --lib --bin pico-connect-linux -E 'test(transport::) | test(encoded_packet_) | test(native_stereo_) | test(native_backend_) | test(native_home_)'

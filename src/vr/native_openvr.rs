@@ -142,6 +142,17 @@ pub(super) async fn receive(
     let mut displaying_home = false;
     let enabled = std::env::var("PICO_NATIVE_HOME").as_deref() != Ok("0");
     let mut home = Home::default();
+    let office = if std::env::var("PICO_NATIVE_HOME").as_deref() == Ok("office") {
+        match super::office::Office::start().await {
+            Ok(office) => Some(office),
+            Err(error) => {
+                tracing::warn!(%error, "VR Office control unavailable; using normal Home");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut tick = tokio::time::interval(Duration::from_nanos(1_000_000_000 / u64::from(FPS)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tracing::info!(?path, width, height, "native OpenVR frames ready");
@@ -164,8 +175,9 @@ pub(super) async fn receive(
                     capture_ns: super::session::now_ns(),
                     gaze: [0.5, 0.5],
                 };
+                let panels = office.as_ref().map(|o| o.snapshot()).unwrap_or_default();
                 let Ok((next_home, pair)) = tokio::task::spawn_blocking(move || {
-                    let pair = home.render(width as usize, height as usize, &state);
+                    let pair = home.render(width as usize, height as usize, &state, &panels);
                     (home, pair)
                 }).await else { break };
                 home = next_home;

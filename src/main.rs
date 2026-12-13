@@ -357,6 +357,11 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Arrange shared windows in the experimental native VR Office
+    Office {
+        #[command(subcommand)]
+        action: pico_connect_linux::vr::office::Command,
+    },
     /// Manage niri virtual displays (list, create, delete)
     #[command(alias = "vd")]
     VirtualDisplay {
@@ -556,6 +561,10 @@ async fn main() -> anyhow::Result<()> {
         let mut cmd = build_command(locale);
         generate_completions(shell, &mut cmd, &mut std::io::stdout());
         return Ok(());
+    }
+
+    if let Some(Commands::Office { action }) = args.command {
+        return pico_connect_linux::vr::office::control(action).await;
     }
 
     if args.install_steamvr {
@@ -872,6 +881,20 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_home_office_cli_accepts_metres_and_signed_offsets() {
+        use pico_connect_linux::vr::office::Command;
+        let args = Args::try_parse_from([
+            "pico-connect-linux", "office", "place", "2", "-0.7", "-0.2", "1.5", "1.0",
+        ]).unwrap();
+        assert!(matches!(args.command, Some(Commands::Office {
+            action: Command::Place { id: 2, x: -0.7, y: -0.2, distance: 1.5, width: 1.0 }
+        })));
+        for verb in ["list", "grid", "add", "clear", "windows"] {
+            Args::try_parse_from(["pico-connect-linux", "office", verb]).unwrap();
+        }
+    }
 
     #[test]
     fn cli_virtual_display_args_and_default_limit() {

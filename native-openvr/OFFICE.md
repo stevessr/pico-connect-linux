@@ -1,0 +1,59 @@
+# VR 办公 / VR Office（实验分支）
+
+不需要启动 SteamVR 或安装 OpenVR 游戏组件。使用 **native-openvr 原始双眼路径**，
+不是 `native-openvr-gpu`。使用 niri 会话、PipeWire 和能选择窗口的
+[xdg-desktop-portal-gnome](https://github.com/niri-wm/niri/blob/main/docs/wiki/Screencasting.md)，
+并安装 gst-launch-1.0、pipewiresrc、videorate、videoscale、videoconvert 和 fdsink。
+建议先确认 `gst-inspect-1.0 pipewiresrc` 可用。
+
+## 在两端启动
+
+在当前桌面会话的仓库里编译。先退出原有的 PICO 服务，不要用 sudo：
+
+```sh
+cargo build --locked --release --bin pico-connect-linux
+env PICO_NATIVE_HOME=office ./target/release/pico-connect-linux --vr-source native-openvr
+```
+
+戴上头显，用原版 PICO 客户端通过 Wi-Fi 请求 PCVR（界面仍标为 SteamVR）。
+收到头部追踪后会显示原来的 Home 房间。在第二个终端，仍在仓库里运行：
+
+```sh
+./target/release/pico-connect-linux office add editor
+./target/release/pico-connect-linux office list
+```
+
+niri 用户可先用 `./target/release/pico-connect-linux office windows` 查看本机窗口清单（只显示窗口 ID、工作区和应用标识）。niri 的窗口 ID 不是面板编号，列出也不等于已授权。
+
+在电脑的系统选择器里授权一个窗口。操作返回 OK 代表请求已送达；
+只有 list 显示 live 才代表收到完整窗口画面。显示 pending 时请完成授权，
+或用 remove 取消。第一个窗口就绪后可反复 add，每次授权一个窗口。
+editor 和 chat 是自选的本地标签，不是应用标识，也不会自动匹配窗口。
+ID 以 list 为准；关闭或取消的槽位用 remove 释放。
+
+```sh
+./target/release/pico-connect-linux office add chat
+./target/release/pico-connect-linux office list
+./target/release/pico-connect-linux office place 1 -0.70 0.10 1.40 1.25
+./target/release/pico-connect-linux office place 2 0.65 0.00 1.80 1.10
+./target/release/pico-connect-linux office distance 1.6
+./target/release/pico-connect-linux office grid
+./target/release/pico-connect-linux office remove 2
+./target/release/pico-connect-linux office clear
+```
+
+- place：编号、左右位置（向右为正）、上下位置（向上为正）、向前距离、宽度，
+  单位米，以 Home 初始头部位置和房间正前方为参考。距离 0.4–2.9 米，宽度 0.15–4 米。
+  distance 设置所有面板距离；grid 重新自动排布。不会改变桌面窗口在主机上的位置。
+- 最多 12 个会话槽位。画面由系统窗口选择器提供，不会私自抓取全桌面、自动分享新窗口或绕过隐私遮挡。
+  未明确返回 window 类型的门户拒绝使用。不要选择 niri 动态投屏目标，除非希望跟随目标切换。
+  不支持单窗口门户的 X11 环境没有截屏兜底。
+- 每窗一个 GStreamer 子进程，RGBA 1024×640 等比留边、最高 24 帧/秒；
+  Home 按头部追踪以最高 30 帧/秒合成立体眼图。静态窗口重复使用最后一幅图。
+  实际帧率取决于机器、窗口数与 VR 编码负载。先用一两个窗口测试。
+- 这是观看和排布功能，操作应用仍用电脑键鼠，没有 VR 手柄点选、拖动或输入注入。
+  游戏接管后窗口不会覆盖游戏，但授权采集仍在后台，游戏停止出帧约 750 毫秒后恢复显示。
+  临时离开请先 clear；移除、撤销或停止服务会结束相应采集。授权与排布不跨会话持久化。
+- 检查步骤：打开两个不同颜色的窗口，再移动头部、改变距离、拖动窗口内容；
+  确认每眼视差、内容变化和重叠遮挡正确。撤销一个窗口，确认另一个继续；
+  clear 后应只有原房间。重启时去掉环境变量即可回到普通 Home。
