@@ -667,9 +667,17 @@ pub struct PeerSender {
     is_usb: bool,
     resync_rx: Option<watch::Receiver<u64>>,
     video_counters: Arc<[(AtomicU64, AtomicU64); 256]>,
+    // Local desktop benchmark sink only. Its dummy channels are disconnected.
+    pub(crate) benchmark_origin: Option<(u32, u32)>,
 }
 
 impl PeerSender {
+    pub(crate) fn benchmark_sink(origin: (u32, u32)) -> Self {
+        let mut sink = Self::new(mpsc::channel(1).0, mpsc::channel(1).0, String::new(), false);
+        sink.benchmark_origin = Some(origin);
+        sink
+    }
+
     pub fn new(
         ctrl_tx: mpsc::Sender<TransportPacket>,
         video_tx: mpsc::Sender<TransportPacket>,
@@ -684,6 +692,7 @@ impl PeerSender {
             local_addr: Arc::new(Mutex::new(None)),
             is_usb,
             resync_rx: None,
+            benchmark_origin: None,
             video_counters: Arc::new(std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0)))),
         }
     }
@@ -703,6 +712,7 @@ impl PeerSender {
             local_addr,
             is_usb: false,
             resync_rx: Some(resync_rx),
+            benchmark_origin: None,
             video_counters: Arc::new(std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0)))),
         }
     }
@@ -874,6 +884,11 @@ impl PeerSender {
     }
 
     fn send_desktop_frame(&self, channel: u8, payload: Bytes, is_keyframe: bool, fps: u32, native: bool) -> bool {
+        if self.benchmark_origin.is_some() {
+            // Count complete encoded access units, then discard immediately.
+            // In particular never honor PICO_DUMP_VIDEO_DIR for local samples.
+            return self.account_video(channel, payload.len(), true);
+        }
         Self::dump_video_packet(channel, &payload);
         let len = payload.len();
         let accepted = match &self.video_tx {

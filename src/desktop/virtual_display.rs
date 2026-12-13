@@ -80,7 +80,21 @@ pub struct ActiveVirtualDisplay {
 /// `(PipeWire node_id, optional workspace crop, native/cropped size)` of one mapped display.
 type NodeMapping = (u32, Option<PipeWireCrop>, Option<(u32, u32)>);
 
+// If a benchmark is cancelled while the screen picker is visible, close its
+// session as well. The portal library does not close sessions on Drop.
+struct PendingPortal(Option<Session<Screencast>>);
+impl Drop for PendingPortal {
+    fn drop(&mut self) {
+        if let Some(session) = self.0.take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            rt.spawn(async move { let _ = session.close().await; });
+        }
+    }
+}
+
 struct PhysicalPortalState {
+    temporary: bool,
     proxy: Screencast,
     session: Session<Screencast>,
     /// Mapped `display_id` -> `(PipeWire node_id, optional workspace crop, native/cropped size)`.
@@ -746,7 +760,7 @@ modprobe -r vkms 2>/dev/null || true
         if self.physical.lock().await.is_some() {
             return;
         }
-        match Self::open_physical_portal(displays, false).await {
+        match Self::open_physical_portal(displays, false, false).await {
             Ok(state) => {
                 info!(
                     mapped = ?state.nodes,
@@ -768,11 +782,19 @@ modprobe -r vkms 2>/dev/null || true
         }
     }
 
+    /// One explicit, nonpersistent grant. This manager is never shared with a live peer.
+    pub(super) async fn open_benchmark_portal(&self, displays: &[DisplayInfo]) -> Result<()> {
+        let state = Self::open_physical_portal(displays, true, true).await?;
+        *self.physical.lock().await = Some(state);
+        Ok(())
+    }
+
     /// Open the physical-monitor ScreenCast session. With `ask_again` the saved restore token
     /// is not used, so the portal shows its monitor dialog.
     async fn open_physical_portal(
         displays: &[DisplayInfo],
         ask_again: bool,
+        temporary: bool,
     ) -> Result<PhysicalPortalState> {
         let proxy = Screencast::new()
             .await
@@ -782,35 +804,37 @@ modprobe -r vkms 2>/dev/null || true
             .await
             .context("ScreenCast CreateSession")?;
 
+        let mut pending = PendingPortal(Some(session));
+        let session = pending.0.as_ref().unwrap();
         let saved_token = if ask_again {
             None
         } else {
             load_restore_token()
         };
-        info!(restore = saved_token.is_some(), "{}", crate::i18n::tr("requesting one persistent ScreenCast session for all physical monitors", "正在为所有物理显示器申请统一的持久 ScreenCast 会话"));
+        if !temporary { info!(restore = saved_token.is_some(), "{}", crate::i18n::tr("requesting one persistent ScreenCast session for all physical monitors", "正在为所有物理显示器申请统一的持久 ScreenCast 会话")); }
         let select_opts = SelectSourcesOptions::default()
             .set_cursor_mode(CursorMode::EMBEDDED)
             .set_sources(SourceType::MONITOR)
             .set_multiple(true)
             .set_restore_token(saved_token.as_deref())
-            .set_persist_mode(PersistMode::ExplicitlyRevoked);
+            .set_persist_mode(if temporary { PersistMode::DoNot } else { PersistMode::ExplicitlyRevoked });
         proxy
-            .select_sources(&session, select_opts)
+            .select_sources(session, select_opts)
             .await
             .context("ScreenCast SelectSources(Monitor)")?
             .response()
             .context("ScreenCast SelectSources response")?;
 
         let response = proxy
-            .start(&session, None, StartCastOptions::default())
+            .start(session, None, StartCastOptions::default())
             .await
             .context("ScreenCast Start")?
             .response()
             .context("ScreenCast Start response")?;
 
-        if let Some(tok) = response.restore_token() {
+        if !temporary && let Some(tok) = response.restore_token() {
             save_restore_token(tok);
-        } else {
+        } else if !temporary {
             if let Some(path) = restore_token_path() {
                 let _ = std::fs::remove_file(path);
             }
@@ -819,7 +843,6 @@ modprobe -r vkms 2>/dev/null || true
 
         let streams = response.streams();
         if streams.is_empty() {
-            let _ = session.close().await;
             return Err(anyhow::anyhow!(
                 "ScreenCast portal returned 0 monitor streams"
             ));
@@ -952,7 +975,7 @@ modprobe -r vkms 2>/dev/null || true
 
                 // Match to DisplayInfo by exact logical (x, y) from kscreen-doctor first,
                 // falling back to DisplayInfo origin or orientation if pos is None.
-                let best = if exact {
+                let best = if exact || temporary {
                     // Portal size is logical, not necessarily the encoded frame size.
                     // Do not guess between two monitors of the same size/orientation.
                     let name = cast_outputs.get(&nid);
@@ -1039,7 +1062,6 @@ modprobe -r vkms 2>/dev/null || true
         }
 
         if nodes.is_empty() && exact {
-            let _ = session.close().await;
             anyhow::bail!(
                 "no granted {} monitor could be mapped to a ScreenCast stream",
                 backend.name()
@@ -1052,14 +1074,15 @@ modprobe -r vkms 2>/dev/null || true
         }
         // Only when no stream could be matched to a monitor at all: a monitor the user did not
         // share must not stream another monitor's picture (squeezed into its size).
-        let fallback_node = if exact || !nodes.is_empty() {
+        let fallback_node = if temporary || exact || !nodes.is_empty() {
             None
         } else {
             first_node
         };
         Ok(PhysicalPortalState {
+            temporary,
             proxy,
-            session,
+            session: pending.0.take().unwrap(),
             nodes,
             fallback_node,
             displays: displays.to_vec(),
@@ -1355,6 +1378,7 @@ modprobe -r vkms 2>/dev/null || true
                     Err(e) => {
                         // The session is gone (its node ids may now belong to unrelated PipeWire
                         // objects): never hand out a stale node id without the portal fd.
+                        if phys.temporary { return None; }
                         warn!(display = %display_id, attempt, err = %e, "{}", crate::i18n::tr("ScreenCast portal remote unavailable", "ScreenCast 门户远端不可用"));
                     }
                 }
@@ -1399,7 +1423,7 @@ modprobe -r vkms 2>/dev/null || true
         if let Some(old) = self.physical.lock().await.take() {
             let _ = old.session.close().await;
         }
-        match Self::open_physical_portal(&displays, true).await {
+        match Self::open_physical_portal(&displays, true, false).await {
             Ok(state) => {
                 info!(mapped = ?state.nodes, "{}", crate::i18n::tr("Wayland ScreenCast physical monitors re-selected", "已重新选择 Wayland ScreenCast 物理显示器"));
                 self.publish_shared(&state);

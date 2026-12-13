@@ -1384,7 +1384,7 @@ mod tests {
                     "qs",
                 ]
             );
-            let vf = format!("scale=640:480,format={pixel},hwupload=extra_hw_frames=64");
+            let vf = format!("scale=640:480,format={pixel},hwupload=extra_hw_frames=16");
             for pair in [
                 ["-vf", vf.as_str()],
                 ["-async_depth", "1"],

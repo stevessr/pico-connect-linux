@@ -676,7 +676,7 @@ impl ServerConfig {
             && self.headset_package_type(peer_name) == PackageType::KDynamicExtension
     }
 
-    fn media_package(&self, peer_name: Option<&str>) -> VideoPacketFormat {
+    pub(crate) fn media_package(&self, peer_name: Option<&str>) -> VideoPacketFormat {
         let legacy_dynamic = !self.protocol_profile(peer_name).modern();
         VideoPacketFormat {
             kind: self.headset_package_type(peer_name),
@@ -7180,7 +7180,7 @@ pub const MAX_VR_BITRATE_KBPS: u32 = 1_200_000;
 pub const MAX_DESKTOP_BITRATE_KBPS: u32 = 1_000_000;
 const MAX_USB_DESKTOP_BITRATE_KBPS: u32 = 20_000;
 
-fn desktop_target_kbps(host: u32, peer: i32, usb: bool, native_nvenc: bool, native_qsv: bool) -> u32 {
+pub(crate) fn desktop_target_kbps(host: u32, peer: i32, usb: bool, native_nvenc: bool, native_qsv: bool) -> u32 {
     let requested = u32::try_from(peer).ok().filter(|&v| v > 0).unwrap_or(host);
     if usb {
         return requested.clamp(4_000, MAX_USB_DESKTOP_BITRATE_KBPS);
@@ -7435,7 +7435,7 @@ where
     (cfg.encoder_backend, cfg.encoder_gpu.clone())
 }
 
-fn desktop_video_codec_for(
+pub(crate) fn desktop_video_codec_for(
     cfg: &ServerConfig,
     peer_name: Option<&str>,
     backend: EncoderBackend,
@@ -7465,7 +7465,7 @@ fn separate_desktop_geometry_for(
 
 /// Compute right-side black padding (in pixels) for NVENC HEVC so `coded_width`
 /// is 32px-aligned without scaling the desktop content or smearing the right edge.
-fn nvenc_hevc_pad_right(width: u32, codec: VideoCodecType, backend: EncoderBackend) -> u32 {
+pub(crate) fn nvenc_hevc_pad_right(width: u32, codec: VideoCodecType, backend: EncoderBackend) -> u32 {
     if codec == VideoCodecType::KH265
         && crate::media::encoder::effective_backend(backend) == EncoderBackend::Nvenc
         && !width.is_multiple_of(32)

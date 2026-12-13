@@ -112,7 +112,7 @@ programs.pico-connect-linux = {
 - 在 niri 下，H.264 / HEVC 的 QSV 桌面默认尝试 DMA-BUF → VA VPP → QSV。需安装 PipeWire、libva、libavcodec、libavutil 开发包后构建，且合成器与 QSV 使用同一 Intel 渲染节点。日志出现 `direct QSV surface active` 才表示已启用；不支持时回退到外部编码器。`PICO_QSV_DMABUF=0` 可禁用。
 - 原生 QSV 在支持时优先使用 tiled DMA-BUF（`PICO_QSV_TILED=0` 禁用）、采集/VPP/QSV 双线程流水线（`PICO_QSV_PIPELINE=0` 禁用）、VA-API 支持时的 VDEnc 低功耗编码（`PICO_QSV_LOW_POWER=0` 跳过；H.264 启用 `low_delay_brc=1`）、单屏或 4K 流在双 VDBOX Intel GPU 上自动开启双列 HEVC 分片并在多屏并发时切换为独立 VDBOX 调度（`PICO_QSV_TILE_COLS=1` 可强制单列）、错峰 2 秒 GOP，以及最高 165 Hz 的 vblank 锁定屏幕采集节奏（`PICO_DESKTOP_MULTI_FPS_CAP=60` 可恢复多屏限帧）。出错时先以新 IDR 重启标准线性原生路径，再回退到外部编码器。
 - 在「串流 → 配置 → 编码 GPU 与格式」下方，选择 Intel QSV 或自动后，可为原生 QSV 桌面选择 BT.709 / BT.601 矩阵、有限 / 全范围和 NV12 / P010，重启服务后生效。默认 BT.709、有限范围、NV12。命令行开关：`--qsv-bt601`、`--qsv-full-range`、`--qsv-p010`。P010 是 HEVC Main10 SDR，不是 HDR；10.x 协议或 H.264 保留 8 位。色彩矩阵与范围设置仅用于原生路径，不改变 VR。
-- 在「编码 GPU 与格式 → 编码测速」中可手动测试单项，或按顺序测试全部兼容组合。每项使用 FFmpeg 合成 120 帧 1080p60 动态画面（20 Mbps），显示含启动开销的平均吞吐量。测速不读取桌面、不更改设置；会占用 CPU / GPU，建议暂停串流后比较。结果不代表原生 DMA-BUF 链路或头显帧率。
+- 停止串流后，在「编码 GPU 与格式 → 编码测速」中并发采集全部活动屏幕，仅在本机编码。预热 2 秒，统一统计 4 秒。「当前分屏路由」遵循逐屏覆盖和就近 GPU 设置；单项对比则让所有屏幕使用同一候选编码器。系统可能会提示选择共享屏幕。不录像、不发送，不以合成画面或软件回退代替失败的硬件测速。总吞吐量仅含有效屏幕，静止桌面可能降帧，结果不是头显帧率。
 - 按 **Ctrl+K** 跨页搜索设置，支持中英文关键词。用 **↑ / ↓** 选择、**Enter** 跳转、**Esc** 关闭。**Ctrl+1 至 7** 切换页面。
 - 选择或自动识别到 10.6.x 协议时，左栏和搜索结果会隐藏 **DP-VR**，**Ctrl+3** 暂停使用，其他快捷键不变。
 - 在「桌面与键鼠 → 手柄与鼠标」中，拖动旋转手柄，点击按键后可在全键盘和鼠标图上多选。点「确认」保存组合，取消或按 Esc 放弃。光标策略实时生效，改键需要重启服务。

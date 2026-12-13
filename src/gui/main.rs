@@ -1439,7 +1439,10 @@ mod tests {
         );
 
         // Pinning a specific GPU (NVENC) in the picker clears stale routing overrides
-        // and hides routing & QSV controls.
+        // and hides routing & QSV controls. The per-display selector scrolled
+        // the main picker out of view; reveal it before clicking.
+        rt.update(|_, tx| tx.scroll_center("encoder-picker-trigger"));
+        settle(&mut rt);
         rt.click("encoder-picker-trigger");
         settle(&mut rt);
         rt.click("encode-0000:01:00.0-Nvenc-1");

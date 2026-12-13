@@ -80,6 +80,17 @@ jobs:
             'invalid_qsv_node_falls_back_to_ffmpeg_with_a_fresh_idr' \
             'shm_fallback_pipeline_produces_hevc_access_units'
           cargo +stable check --locked --bins
+          cargo +stable nextest run --locked --bin pico-connect-gui \
+            'pages::encoder_picker::bench::tests' 'benchmark_navigation_does_not_change_encoder'
+      - name: Capture and encode two live X11 regions
+        env:
+          PICO_REQUIRE_NATIVE_DESKTOP: '1'
+          PICO_REQUIRE_OPT_SHADER: '1'
+        run: |
+          sudo apt-get install -y --no-install-recommends ffmpeg xvfb xauth
+          xvfb-run -a -s "-screen 0 1280x480x24 -nolisten tcp" \
+            cargo +stable nextest run --locked --lib --run-ignored only \
+            concurrent_x11_regions_and_cancel
   steamvr:
     runs-on: ubuntu-24.04
     # Software Vulkan pipeline compilation can take several minutes per mode.
