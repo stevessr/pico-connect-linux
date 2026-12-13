@@ -70,6 +70,8 @@ programs.pico-connect-linux = {
 
 1. 安装构建依赖：Rust（stable）、`protobuf`（protoc）、`gcc`、`pkg-config`、OpenVR 与 Vulkan 头文件、
    FFmpeg、PipeWire、GStreamer（base/good/bad 插件），以及 Wayland、X11、xkbcommon 开发包。
+   原生能力检测需在编译前安装 C++17 编译器；VA-API 需要 libva 头文件，Intel QSV 还需 oneVPL 或旧版 Media SDK 头文件。
+   NVENC 使用仓库内的 SDK 头文件。驱动库在运行时加载，缺少检测支持时仍可手动指定编码器。
 2. 构建服务端与 SteamVR 驱动：
 
    ```bash
@@ -104,7 +106,7 @@ programs.pico-connect-linux = {
 
 ### 图形界面操作
 
-- 「串流 → 配置 → 编码 GPU 与格式」会在后台用 FFmpeg 试编码。点击显卡和编码器所在行的格式即可选择，或在「自动」行选择格式。重启服务后生效。更换驱动或设备后可点「重新检测」。检测只验证短测试画面，不保证目标分辨率和帧率。命令行示例：`--encoder qsv --encoder-gpu 0000:00:02.0`，也可指定 `/dev/dri/renderD128`。自动模式在启动时按 NVENC、QSV、VA-API、CPU 的顺序试编码所选格式；指定显卡后不会改选其他显卡。探测超时或全部失败时保留原有回退策略。选择编码 GPU 不会更改桌面采集设备。QSV 需要支持相应编码格式的 Intel 显卡、驱动及 FFmpeg；若 HEVC 播放卡顿，请尝试 H.264（头显显示为 AVC）。
+- 「串流 → 配置 → 编码 GPU 与格式」会在后台查询原生驱动能力，不启动 FFmpeg。点击显卡和编码器所在行的格式即可选择，或在「自动」行选择格式。重启服务后生效。更换驱动或设备后可点「重新检测」。NVENC 按 PCI 地址查询；VA-API 和 Intel QSV 共用选定的 DRM 渲染节点。QSV 优先使用 oneVPL 2.x；只有系统中恰好一个 Intel 渲染节点可见时才尝试旧接口。软件格式来自本机 libavcodec 注册表。检测结果不保证外部编码器版本、实际吞吐量或头显兼容性。命令行示例：`--encoder qsv --encoder-gpu 0000:00:02.0`，也可指定 `/dev/dri/renderD128`。自动模式在启动时按 NVENC、QSV、VA-API、CPU 的顺序查询所选格式；指定显卡后不会改选其他显卡。探测超时或全部失败时保留原有回退策略。选择编码 GPU 不会更改桌面采集设备。QSV 需要支持相应编码格式的 Intel 显卡、驱动及 FFmpeg；若 HEVC 播放卡顿，请尝试 H.264（头显显示为 AVC）。
 - 多显卡笔记本（例如 Intel 核显 + NVIDIA 独显）可将「多显卡调度策略」切换为「按屏就近（智能）」（命令行 `--encoder-routing nearest`），按各显示器物理连接的 DRM 显卡自动分配（如外接独显口走 NVIDIA NVENC，笔记本内屏走 Intel QSV），同时 VR 独立走渲染卡；也可在界面或命令行分别为单块屏幕（`--display-encoder HDMI-A-1=nvenc --display-encoder eDP-1=qsv:0000:00:02.0`）和 VR（`--vr-encoder nvenc`）单独指定编码显卡。
 - 原生 NVIDIA NVENC 桌面默认开启双缓冲零拷贝 Vulkan → CUDA → NVENC 并行流水线、零拷贝码流回传、最高 165 Hz 的 vblank 锁定屏幕采集节奏与多屏错峰 IDR，并在高帧率/多屏场景下自动选用 P1/P2 低延迟高吞吐预设、默认关闭 CUDA Spatial AQ（`PICO_DESKTOP_PIPELINE=0` 可退回串行，`PICO_DESKTOP_NVENC_PRESET=p3` 与 `PICO_DESKTOP_NVENC_AQ=1` 可调回 P3+AQ，`PICO_DESKTOP_NVENC_SPLIT=0` 可禁用分片编码）。
 - 在 niri 下，H.264 / HEVC 的 QSV 桌面默认尝试 DMA-BUF → VA VPP → QSV。需安装 PipeWire、libva、libavcodec、libavutil 开发包后构建，且合成器与 QSV 使用同一 Intel 渲染节点。日志出现 `direct QSV surface active` 才表示已启用；不支持时回退到外部编码器。`PICO_QSV_DMABUF=0` 可禁用。
