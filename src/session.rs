@@ -5464,6 +5464,8 @@ impl PeerSession {
             // silently replace a configured per-output target or its default.
             let demand = if self.sender.is_usb() {
                 desktop_target_kbps(host, p.bitrate_kbps, true, false, false).min(host)
+            } else if desktop_peer_limits_enabled() {
+                desktop_peer_bitrate(host, p.bitrate_kbps)
             } else { host };
             demands.insert(p.display_id.clone(), demand);
         }
@@ -6184,7 +6186,13 @@ impl PeerSession {
             self.cfg.desktop_fps,
             total_desktop_displays,
         );
-        let fps = desktop_stream_fps(refresh, p.frame_rate, fps_limit);
+        let host_fps = desktop_stream_fps(refresh, p.frame_rate, fps_limit);
+        let fps = if desktop_peer_limits_enabled() {
+            desktop_peer_fps(host_fps, p.frame_rate)
+        } else { host_fps };
+        debug!(display = %p.display_id, peer_fps = p.frame_rate, peer_kbps = p.bitrate_kbps,
+            host_fps, actual_fps = fps, actual_kbps = bitrate,
+            peer_limits = desktop_peer_limits_enabled(), "desktop negotiated video cadence");
         let mut ap = p.clone();
         ap.frame_rate = if p.frame_rate > 1000 {
             (fps * 1000) as i32
@@ -7996,7 +8004,41 @@ pub(crate) fn nvenc_hevc_pad_right(width: u32, codec: VideoCodecType, backend: E
     }
 }
 
-// Physical output refresh, not the headset's request, sets the cadence.
+// Diagnostic compatibility mode: keep the saved host targets as upper bounds
+// but do not exceed the headset's requested decoding workload. Do not change
+// the normal host-driven policy until it is validated on actual headsets.
+fn desktop_peer_limits_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("PICO_DESKTOP_PEER_LIMITS").is_some_and(|v| v == "1"))
+}
+
+fn desktop_peer_fps(host: u32, requested: i32) -> u32 {
+    let Ok(rate) = u32::try_from(requested) else { return host; };
+    if rate == 0 { return host; }
+    let rate = if rate > 1000 { (rate + 500) / 1000 } else { rate };
+    host.min(rate.max(15))
+}
+
+fn desktop_peer_bitrate(host: u32, requested: i32) -> u32 {
+    let Ok(rate) = u32::try_from(requested) else { return host; };
+    if rate == 0 { return host; }
+    // The desktop budget allocator and GStreamer paths require a 4 Mbps floor.
+    host.min(rate.max(budget::FLOOR))
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_peer_limits_handle_millihertz_and_budget_floor() {
+    assert_eq!(desktop_peer_fps(90, 30), 30);
+    assert_eq!(desktop_peer_fps(90, 60_000), 60);
+    assert_eq!(desktop_peer_fps(60, 90), 60);
+    assert_eq!(desktop_peer_fps(60, 0), 60);
+    assert_eq!(desktop_peer_bitrate(80_000, 9_216), 9_216);
+    assert_eq!(desktop_peer_bitrate(20_000, 3_200), 4_000);
+    assert_eq!(desktop_peer_bitrate(20_000, 0), 20_000);
+}
+
+// Physical output refresh, not the headset's request, sets the default cadence.
 // A host ceiling allows trading smoothness for encoder/network headroom.
 fn desktop_stream_fps(refresh_mhz: i32, request: i32, limit: u32) -> u32 {
     crate::refresh_rate::desktop_target_fps(refresh_mhz, request, limit)
