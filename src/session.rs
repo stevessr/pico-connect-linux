@@ -7578,7 +7578,7 @@ fn separate_desktop_geometry_for(
     backend: EncoderBackend,
     device: Option<&str>,
 ) -> bool {
-    device.is_none()
+    crate::desktop::capture::native_nvenc_device(device)
         && desktop_video_codec_for(cfg, peer_name, backend) == VideoCodecType::KH265
         && crate::desktop::capture::native_desktop_separate_geometry(cfg.capture_source, backend)
 }
