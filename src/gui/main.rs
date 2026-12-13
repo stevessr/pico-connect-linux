@@ -1043,6 +1043,68 @@ mod tests {
     }
 
     #[test]
+    fn stick_flick_measure_and_cancel_from_stick_panel() {
+        let mut rt = scene("p4u-input");
+        rt.state.cfg.desktop_input_tuning.as_mut().unwrap().stick_flick = [true, false];
+        settle(&mut rt);
+        rt.click("jump-desktop-stick");
+        settle(&mut rt);
+        rt.click("measure-left");
+        settle(&mut rt);
+        assert_eq!(rt.state.flick_calibration.as_ref().unwrap().side, 0);
+        rt.click("measure-left");
+        settle(&mut rt);
+        assert!(rt.state.flick_calibration.is_none());
+        assert_eq!(rt.state.cfg.desktop_input_tuning.as_ref().unwrap().stick_flick_limits_ms, [220, 280]);
+        for (stage, key) in ["flick-out-ms", "flick-back-ms"].into_iter().enumerate() {
+            let limits = |rt: &Runtime<Gui>| rt.state.cfg.desktop_input_tuning.as_ref().unwrap().stick_flick_limits_ms;
+            let before = limits(&rt);
+            let [x, y, w, h] = rt.presented(key).unwrap().0;
+            rt.pointer_down(x + w * 0.35, y + h * 0.5);
+            rt.pointer_move(x + w * 0.55, y + h * 0.5);
+            rt.pointer_up(x + w * 0.55, y + h * 0.5);
+            settle(&mut rt);
+            assert_ne!(limits(&rt)[stage], before[stage]);
+            assert_eq!(limits(&rt)[1-stage], before[1-stage]);
+        }
+        rt.click("legacy-flick-axes");
+        assert!(rt.state.cfg.desktop_input_tuning.as_ref().unwrap().stick_flick_legacy_axes);
+    }
+
+    #[test]
+    fn stick_flick_editor_keeps_click_and_directions_independent() {
+        use pico_connect_linux::desktop::input::STICK_FIRST;
+        let mut rt = scene("p4u-input");
+        rt.state.cfg.desktop_input_tuning = None;
+        settle(&mut rt);
+        rt.click("jump-desktop-input");
+        settle(&mut rt);
+        rt.wheel(480., 350., -420.);
+        settle(&mut rt);
+        rt.click("map-l-flick");
+        settle(&mut rt);
+        assert_eq!(rt.state.cfg.desktop_input_tuning.as_ref().unwrap().stick_flick, [true, false]);
+        assert!(rt.find("map-r-stick-up-trigger").is_none());
+        for (key, code) in [("map-l-stick-up", 30), ("map-l-stick", 28)] {
+            rt.click(&format!("{key}-trigger"));
+            settle(&mut rt);
+            if key == "map-l-stick-up" {
+                assert_eq!(rt.state.binding_draft, [103]);
+                rt.click("binding-clear");
+                settle(&mut rt);
+            }
+            rt.click(&format!("{key}-option-{code}"));
+            settle(&mut rt);
+            rt.click("binding-confirm");
+            settle(&mut rt);
+        }
+        let tuning = rt.state.cfg.desktop_input_tuning.as_ref().unwrap();
+        assert_eq!(tuning.binding(0, STICK_FIRST), [30]);
+        assert_eq!(tuning.binding(0, 2), [28]);
+        assert_eq!(tuning.binding(1, STICK_FIRST), [103]);
+    }
+
+    #[test]
     fn chord_picker_only_applies_on_confirmation() {
         let mut rt = scene("p4u-input");
         rt.state.cfg.desktop_input_tuning = None;
@@ -1101,7 +1163,7 @@ mod tests {
         let mut expected = original;
         expected.right_buttons[0] = 273;
         assert_eq!(rt.state.cfg.desktop_input_tuning.as_ref(), Some(&expected));
-        assert_eq!(rt.state.pending_groups(), ["Controller & scrolling"]);
+        assert!(rt.state.pending_groups().is_empty());
     }
 
     #[test]
@@ -1111,6 +1173,8 @@ mod tests {
         s.cfg.cursor_policy = Some(pico_connect_linux::desktop::input::CursorPolicy::Always);
         s.cfg.auto_bitrate = !s.cfg.auto_bitrate;
         s.cfg.desktop_touch = !s.cfg.desktop_touch;
+        s.cfg.desktop_input_tuning.get_or_insert_with(Default::default).stick_flick_limits_ms = [300, 400];
+        s.cfg.back_button_key = Some(42);
         assert!(s.pending_groups().is_empty());
         let port = s.bind_port;
         s.bind_port = 0;

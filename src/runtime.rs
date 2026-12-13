@@ -477,6 +477,7 @@ pub struct RuntimeHandle {
     pub vdisp_mgr: VirtualDisplayManager,
     pub haptic_tx: broadcast::Sender<ControllerVibrationEvent>,
     pub tracking_cmd_tx: broadcast::Sender<TrackingControlCmd>,
+    desktop_input_tx: watch::Sender<crate::session::LiveDesktopInput>,
     pub pch_input_tx: broadcast::Sender<InputDeviceEvent>,
     live_cfg: Arc<RwLock<ServerConfig>>,
     edge_portal: Mutex<Option<PchPortalHandle>>,
@@ -544,6 +545,14 @@ impl RuntimeHandle {
 
     pub fn send_tracking_cmd(&self, cmd: TrackingControlCmd) {
         let _ = self.tracking_cmd_tx.send(cmd);
+    }
+
+    pub fn set_desktop_input(&self, cfg: &ServerConfig, calibration: Option<crate::desktop::input::FlickCalibration>) {
+        if let Ok(mut live) = self.live_cfg.write() {
+            live.desktop_input_tuning.clone_from(&cfg.desktop_input_tuning);
+            live.back_button_key = cfg.back_button_key;
+        }
+        self.desktop_input_tx.send_replace((cfg.desktop_input_tuning.clone(), cfg.back_button_key, calibration));
     }
 
     pub fn set_cursor_policy(&self, policy: CursorPolicy) {
@@ -821,6 +830,7 @@ pub async fn start_server_runtime(
 
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let (haptic_tx, _) = broadcast::channel::<ControllerVibrationEvent>(64);
+    let (desktop_input_tx, desktop_input_rx) = watch::channel((cfg.desktop_input_tuning.clone(), cfg.back_button_key, None));
     let (tracking_cmd_tx, _) = broadcast::channel::<TrackingControlCmd>(64);
     let (pch_input_tx, _) = broadcast::channel::<InputDeviceEvent>(512);
 
@@ -1025,6 +1035,7 @@ pub async fn start_server_runtime(
         vdisp_mgr: vdisp_mgr.clone(),
         haptic_tx: haptic_tx.clone(),
         tracking_cmd_tx: tracking_cmd_tx.clone(),
+        desktop_input_tx,
         pch_input_tx: pch_input_tx.clone(),
         live_cfg: Arc::clone(&live_cfg),
         edge_portal: Mutex::new(auto_pch_handle),
@@ -1113,6 +1124,7 @@ pub async fn start_server_runtime(
                         Some(sess_stop_rx),
                     )
                     .with_pch_input(pch_input_tx.subscribe())
+                    .with_desktop_input(desktop_input_rx.clone())
                     .with_tracking_cmd_tx(tracking_cmd_tx.clone())
                     .with_virtual_displays(vdisp_mgr.clone());
                     let join = tokio::spawn(async move {
@@ -1185,6 +1197,7 @@ pub async fn start_server_runtime(
                         Some(sess_stop_rx),
                     )
                     .with_pch_input(pch_input_tx.subscribe())
+                    .with_desktop_input(desktop_input_rx.clone())
                     .with_tracking_cmd_tx(tracking_cmd_tx.clone())
                     .with_virtual_displays(vdisp_mgr.clone());
                     let dialed = Arc::clone(&dialed_peers);

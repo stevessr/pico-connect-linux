@@ -110,6 +110,7 @@ pub struct Gui {
     pub finder: crate::search::Finder,
     pub logs: crate::pages::logs::LogView,
     pub confirm: Option<crate::feedback::Action>,
+    pub flick_calibration: Option<pico_connect_linux::desktop::input::FlickCalibration>,
     pub service_settings: Option<crate::settings::Settings>,
     pub pending_start: Option<u64>,
 
@@ -198,6 +199,7 @@ impl Gui {
             finder: Default::default(),
             logs: Default::default(),
             confirm: None,
+            flick_calibration: None,
             service_settings: None,
             pending_start: None,
             binding_draft: Vec::new(),
