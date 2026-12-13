@@ -977,7 +977,20 @@ mod tests {
         settle(&mut rt);
         rt.click("encoder-picker-trigger");
         settle(&mut rt);
-        assert!(rt.find("desktop-vulkan-gpu").is_some());
+        for lang in [Lang::Zh, Lang::En] {
+            for width in [480., 900.] {
+                rt.update(|s, _| s.lang = lang);
+                rt.set_viewport((width, 600.), 1.);
+                settle(&mut rt);
+                let card = rt.presented("encoder-device-gpu").unwrap().0;
+                let caption = rt.presented("desktop-vulkan-gpu").unwrap().0;
+                let button = rt.presented("encode-gpu-Nvenc-0").unwrap().0;
+                assert!(caption[0] >= card[0] + 12.);
+                assert!(caption[0] + caption[2] <= card[0] + card[2] - 12.);
+                assert!(caption[1] >= button[1] + button[3] + 8.);
+                assert!(caption[3] > 0. && caption[1] + caption[3] <= card[1] + card[3] - 8.);
+            }
+        }
         let list = rt.presented("encoder-list").unwrap().0;
         assert!(list[2] > 600.0 && list[3] > 240.0, "{list:?}");
         for index in 0..4 {
