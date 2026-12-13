@@ -44,6 +44,11 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: nextest@0.9.150
+      - name: Verify oneVPL dispatcher and render-node selection
+        run: |
+          c++ -std=c++17 -Wall -Wextra -rdynamic $(pkg-config --cflags libva vpl) \
+            tests/onevpl_probe.cpp -ldl -o "$RUNNER_TEMP/onevpl-probe-test"
+          "$RUNNER_TEMP/onevpl-probe-test"
       - name: Run desktop and TCP regression tests
         env:
           PICO_REQUIRE_NATIVE_DESKTOP: '1'

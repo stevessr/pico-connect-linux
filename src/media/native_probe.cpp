@@ -7,6 +7,11 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 #include <vector>
 
@@ -14,6 +19,7 @@
 #include <va/va_drm.h>
 #define MFX_DEPRECATED_OFF
 #if __has_include(<vpl/mfxvideo.h>)
+#include <vpl/mfxdispatcher.h>
 #include <vpl/mfxvideo.h>
 #elif __has_include(<mfx/mfxvideo.h>)
 #include <mfx/mfxvideo.h>
@@ -74,58 +80,144 @@ uint32_t va_formats(const Library &va, VADisplay display) {
 }
 
 #ifdef MFX_VERSION
-// Use the shared oneVPL/Media SDK compatibility ABI. A successful dispatcher
-// load or a VA profile alone does not imply a working hardware QSV session.
-uint32_t qsv_formats(const Library &vpl, VADisplay display, uint32_t va) {
-    const auto init = LOAD(vpl, MFXInit);
+// Share codec checks across the modern dispatcher and the Media SDK fallback.
+uint32_t qsv_session_formats(const Library &vpl, mfxSession session, uint32_t va) {
+    const auto query = LOAD(vpl, MFXVideoENCODE_Query);
+    if (!query) return 0;
+    uint32_t found = 0;
+    const struct { uint32_t format; mfxU32 codec; mfxU16 profile; } profiles[] = {
+        {AVC, MFX_CODEC_AVC, MFX_PROFILE_AVC_HIGH},
+        {HEVC, MFX_CODEC_HEVC, MFX_PROFILE_HEVC_MAIN},
+        {MAIN10, MFX_CODEC_HEVC, MFX_PROFILE_HEVC_MAIN10},
+#if MFX_VERSION >= 2000
+        {AV1, MFX_CODEC_AV1, MFX_PROFILE_AV1_MAIN},
+#endif
+    };
+    for (const auto &[format, codec, profile] : profiles) {
+        if (!(va & format)) continue;
+        mfxVideoParam in{}, out{};
+        in.IOPattern = MFX_IOPATTERN_IN_VIDEO_MEMORY;
+        in.mfx.CodecId = out.mfx.CodecId = codec;
+        in.mfx.CodecProfile = profile;
+        auto &frame = in.mfx.FrameInfo;
+        frame.FourCC = format == MAIN10 ? MFX_FOURCC_P010 : MFX_FOURCC_NV12;
+        frame.BitDepthLuma = frame.BitDepthChroma = format == MAIN10 ? 10 : 8;
+        frame.Shift = format == MAIN10;
+        frame.ChromaFormat = MFX_CHROMAFORMAT_YUV420;
+        frame.PicStruct = MFX_PICSTRUCT_PROGRESSIVE;
+        frame.Width = frame.CropW = 1280;
+        frame.Height = frame.CropH = 768;
+        frame.FrameRateExtN = 30;
+        frame.FrameRateExtD = 1;
+        const auto status = query(session, &in, &out);
+        const auto &actual = out.mfx.FrameInfo;
+        if ((status == MFX_ERR_NONE || status == MFX_WRN_INCOMPATIBLE_VIDEO_PARAM)
+                && out.mfx.CodecId == codec && out.mfx.CodecProfile == profile
+                && actual.FourCC == frame.FourCC && actual.BitDepthLuma == frame.BitDepthLuma
+                && actual.BitDepthChroma == frame.BitDepthChroma
+                && actual.ChromaFormat == frame.ChromaFormat)
+            found |= format;
+    }
+    return found;
+}
+
+#if MFX_VERSION >= 2000
+// The dispatcher must select the physical device before MFXCreateSession.
+// A successfully queried session with zero codecs is a definitive answer.
+std::optional<uint32_t> qsv_modern(const Library &vpl, VADisplay display,
+                                   mfxU32 render_node, uint32_t va) {
+    const auto load = LOAD(vpl, MFXLoad);
+    const auto unload = LOAD(vpl, MFXUnload);
+    const auto config = LOAD(vpl, MFXCreateConfig);
+    const auto filter = LOAD(vpl, MFXSetConfigFilterProperty);
+    const auto create = LOAD(vpl, MFXCreateSession);
     const auto close = LOAD(vpl, MFXClose);
     const auto bind = LOAD(vpl, MFXVideoCORE_SetHandle);
-    const auto query = LOAD(vpl, MFXVideoENCODE_Query);
-    if (!init || !close || !bind || !query) return 0;
+    if (!load || !unload || !config || !filter || !create || !close || !bind
+            || !LOAD(vpl, MFXVideoENCODE_Query)) return std::nullopt;
+    const auto loader = load();
+    if (!loader) return std::nullopt;
+    const auto set = [&](const char *key, mfxU32 value) {
+        const auto cfg = config(loader);
+        mfxVariant variant{};
+        variant.Version.Version = MFX_VARIANT_VERSION;
+        variant.Type = MFX_VARIANT_TYPE_U32;
+        variant.Data.U32 = value;
+        return cfg && filter(cfg, reinterpret_cast<const mfxU8 *>(key), variant) == MFX_ERR_NONE;
+    };
+    mfxVersion minimum{};
+    minimum.Major = 2;
+    std::optional<uint32_t> result;
+    if (set("mfxImplDescription.Impl", MFX_IMPL_TYPE_HARDWARE)
+            && set("mfxImplDescription.AccelerationMode", MFX_ACCEL_MODE_VIA_VAAPI)
+            && set("mfxImplDescription.ApiVersion.Version", minimum.Version)
+            && set("mfxExtendedDeviceId.DRMRenderNodeNum", render_node)) {
+        mfxSession session = nullptr;
+        const auto status = create(loader, 0, &session);
+        if (status == MFX_ERR_NONE && session) {
+            // If an exact implementation exists but cannot use this display, do not retry
+            // with HARDWARE_ANY or claim capabilities from a different device.
+            result = bind(session, MFX_HANDLE_VA_DISPLAY, display) == MFX_ERR_NONE
+                ? qsv_session_formats(vpl, session, va) : 0;
+        }
+        if (session) close(session);
+    }
+    unload(loader);
+    return result;
+}
+#endif
+
+uint32_t qsv_legacy(const Library &msdk, VADisplay display, uint32_t va) {
+    const auto init = LOAD(msdk, MFXInit);
+    const auto close = LOAD(msdk, MFXClose);
+    const auto bind = LOAD(msdk, MFXVideoCORE_SetHandle);
+    if (!init || !close || !bind) return 0;
     mfxSession session = nullptr;
     mfxVersion version{};
     version.Major = 1;
     version.Minor = 27;
-    if (init(MFX_IMPL_HARDWARE_ANY | MFX_IMPL_VIA_VAAPI, &version, &session) != MFX_ERR_NONE
-            || !session) return 0;
-    uint32_t found = 0;
-    if (bind(session, MFX_HANDLE_VA_DISPLAY, display) == MFX_ERR_NONE) {
-        const struct { uint32_t format; mfxU32 codec; mfxU16 profile; } profiles[] = {
-            {AVC, MFX_CODEC_AVC, MFX_PROFILE_AVC_HIGH},
-            {HEVC, MFX_CODEC_HEVC, MFX_PROFILE_HEVC_MAIN},
-            {MAIN10, MFX_CODEC_HEVC, MFX_PROFILE_HEVC_MAIN10},
-#if MFX_VERSION >= 2000
-            {AV1, MFX_CODEC_AV1, MFX_PROFILE_AV1_MAIN},
-#endif
-        };
-        for (const auto &[format, codec, profile] : profiles) {
-            if (!(va & format)) continue;
-            mfxVideoParam in{}, out{};
-            in.IOPattern = MFX_IOPATTERN_IN_VIDEO_MEMORY;
-            in.mfx.CodecId = out.mfx.CodecId = codec;
-            in.mfx.CodecProfile = profile;
-            auto &frame = in.mfx.FrameInfo;
-            frame.FourCC = format == MAIN10 ? MFX_FOURCC_P010 : MFX_FOURCC_NV12;
-            frame.BitDepthLuma = frame.BitDepthChroma = format == MAIN10 ? 10 : 8;
-            frame.Shift = format == MAIN10;
-            frame.ChromaFormat = MFX_CHROMAFORMAT_YUV420;
-            frame.PicStruct = MFX_PICSTRUCT_PROGRESSIVE;
-            frame.Width = frame.CropW = 1280;
-            frame.Height = frame.CropH = 768;
-            frame.FrameRateExtN = 30;
-            frame.FrameRateExtD = 1;
-            const auto status = query(session, &in, &out);
-            const auto &actual = out.mfx.FrameInfo;
-            if ((status == MFX_ERR_NONE || status == MFX_WRN_INCOMPATIBLE_VIDEO_PARAM)
-                    && out.mfx.CodecId == codec && out.mfx.CodecProfile == profile
-                    && actual.FourCC == frame.FourCC && actual.BitDepthLuma == frame.BitDepthLuma
-                    && actual.BitDepthChroma == frame.BitDepthChroma
-                    && actual.ChromaFormat == frame.ChromaFormat)
-                found |= format;
-        }
+    const auto status = init(MFX_IMPL_HARDWARE_ANY | MFX_IMPL_VIA_VAAPI, &version, &session);
+    uint32_t result = 0;
+    if (status == MFX_ERR_NONE && session
+            && bind(session, MFX_HANDLE_VA_DISPLAY, display) == MFX_ERR_NONE) {
+        // AV1 belongs to the modern runtime. Do not infer it via the 1.x path.
+        result = qsv_session_formats(msdk, session, va & ~AV1);
     }
-    close(session);
-    return found;
+    if (session) close(session);
+    return result;
+}
+
+bool is_only_intel_render_node(unsigned render_node) {
+    // Media SDK cannot filter by DRM render-node number. Do not guess on
+    // hosts with multiple Intel render nodes.
+    std::error_code error;
+    std::filesystem::directory_iterator it("/sys/class/drm", error), end;
+    bool found = false;
+    const auto selected = "renderD" + std::to_string(render_node);
+    for (; !error && it != end; it.increment(error)) {
+        const auto name = it->path().filename().string();
+        if (name.compare(0, 7, "renderD") != 0) continue;
+        unsigned vendor = 0;
+        if (!(std::ifstream(it->path() / "device/vendor") >> std::hex >> vendor)
+                || vendor != 0x8086) continue;
+        if (name != selected) return false;
+        found = true;
+    }
+    return !error && found;
+}
+
+uint32_t qsv_formats(int fd, VADisplay display, uint32_t va) {
+    struct stat st{};
+    if (fstat(fd, &st) || !S_ISCHR(st.st_mode) || major(st.st_rdev) != 226
+            || minor(st.st_rdev) < 128) return 0;
+    const auto render_node = minor(st.st_rdev);
+    const Library vpl("libvpl.so.2");
+#if MFX_VERSION >= 2000
+    if (const auto modern = qsv_modern(vpl, display, render_node, va)) return *modern;
+#endif
+    if (!is_only_intel_render_node(render_node)) return 0;
+    const Library msdk("libmfx.so.1");
+    return msdk.handle ? qsv_legacy(msdk, display, va) : qsv_legacy(vpl, display, va);
 }
 #endif
 #endif
@@ -212,11 +304,7 @@ extern "C" uint32_t pico_va_formats(const char *node, uint32_t *qsv) {
     if (display && init(display, &major, &minor) == VA_STATUS_SUCCESS) {
         result = va_formats(va, display);
 #ifdef MFX_VERSION
-        if (qsv && result) {
-            const Library vpl("libvpl.so.2");
-            *qsv = vpl.handle ? qsv_formats(vpl, display, result)
-                              : qsv_formats(Library("libmfx.so.1"), display, result);
-        }
+        if (qsv && result) *qsv = qsv_formats(fd, display, result);
 #endif
         terminate(display);
     }
