@@ -131,6 +131,11 @@ impl Layout {
         Some((rates,o.vrr_supported,o.vrr_enabled))
     }
 
+    #[cfg(any(native_qsv, test))]
+    pub(super) fn output_enabled(&self, name: &str) -> bool {
+        self.enabled().any(|(output, _, _)| output == name)
+    }
+
     pub(super) fn output_transform(&self, output: &str) -> Option<&str> {
         Some(&self.outputs.get(output)?.logical.as_ref()?.transform)
     }
@@ -621,6 +626,9 @@ mod tests {
             )
             .unwrap(),
         };
+        assert!(layout.output_enabled("HDMI-A-1"));
+        assert!(!layout.output_enabled("Missing"));
+        assert!(!layout.output_enabled("Unconfigured"));
         assert_eq!(layout.output_refresh_mhz("HDMI-A-1"), Some(120_006));
         assert_eq!(layout.output_refresh_mhz("eDP-1"), Some(165_002));
         assert_eq!(layout.output_refresh_mhz("Unconfigured"), None);

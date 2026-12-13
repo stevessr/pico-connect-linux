@@ -1,7 +1,7 @@
 //! Wayland GBM -> VA VPP -> QSV. All live GPU handles belong to one worker.
 use super::{
     capture::package_desktop_au_slice,
-    native_screencopy::{Capture, QsvFrame},
+    native_screencopy::{Capture, OutputUnavailable, QsvFrame},
 };
 use crate::{
     media::{
@@ -562,8 +562,14 @@ pub(super) fn run(
     keyframe: &mut mpsc::Receiver<()>,
     index: &mut u32,
 ) -> Result<()> {
-    let _guard = ActiveQsvGuard::enter();
+    if *stop.borrow() || stop.has_changed().is_err() {
+        return Ok(());
+    }
     let niri_layout = super::niri::Layout::query().ok();
+    if niri_layout.as_ref().is_some_and(|layout| !layout.output_enabled(output)) {
+        return Err(OutputUnavailable.into());
+    }
+    let _guard = ActiveQsvGuard::enter();
     let output_refresh_mhz = niri_layout.as_ref().and_then(|l| l.output_refresh_mhz(output));
     let transform = niri_layout
         .as_ref()
@@ -585,7 +591,18 @@ pub(super) fn run(
             &stop,
             keyframe,
             index,
-        )
+        ).map_err(|err| {
+            // A disappeared connector may first surface as a generic
+            // screencopy failure. Only a positive absence is authoritative.
+            if !err.is::<OutputUnavailable>()
+                && !*stop.borrow()
+                && super::niri::Layout::query().is_ok_and(|layout| !layout.output_enabled(output))
+            {
+                err.context(OutputUnavailable)
+            } else {
+                err
+            }
+        })
     })
 }
 
@@ -607,6 +624,7 @@ fn with_native_retry(
         match attempt(mode) {
             Ok(()) => return Ok(()),
             Err(_) if *stop.borrow() || stop.has_changed().is_err() => return Ok(()),
+            Err(err) if err.is::<OutputUnavailable>() => return Err(err),
             Err(err) => {
                 tracing::warn!(%output, %err, ?mode, "retrying standard native QSV")
             }
@@ -1504,6 +1522,13 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(modes, [fast, fallback]);
+        modes.clear();
+        let missing = with_native_retry("test", fast, &stop, |mode| {
+            modes.push(mode);
+            Err(OutputUnavailable.into())
+        });
+        assert!(missing.unwrap_err().is::<OutputUnavailable>());
+        assert_eq!(modes, [fast]);
         modes.clear();
         with_native_retry("test", fast, &stop, |mode| {
             modes.push(mode);
