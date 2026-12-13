@@ -62,6 +62,15 @@ unsafe extern "C" {
         data: *mut *const u8,
         error: *mut c_char,
     ) -> i32;
+    fn pico_qsv_encode_rgb0(
+        s: *mut c_void,
+        src: *const u8,
+        len: usize,
+        idr: i32,
+        data: *mut *const u8,
+        pts: *mut i64,
+        error: *mut c_char,
+    ) -> i32;
     fn pico_qsv_close(s: *mut c_void);
 }
 
@@ -104,6 +113,20 @@ impl Encoder {
         low_power: bool,
         tile_cols: u32,
     ) -> Result<Self> {
+        Self::open_at_rate(
+            cfg, pad, rotation, low_power, tile_cols,
+            cfg.bitrate_kbps.clamp(500, crate::session::MAX_DESKTOP_BITRATE_KBPS),
+        )
+    }
+
+    fn open_at_rate(
+        cfg: &VideoEncoderConfig,
+        pad: u32,
+        rotation: u32,
+        low_power: bool,
+        tile_cols: u32,
+        kbps: u32,
+    ) -> Result<Self> {
         ensure!(
             rotation < 4
                 && cfg.width <= 8192
@@ -125,7 +148,7 @@ impl Encoder {
                 rotation,
                 i32::from(cfg.codec == VideoCodecType::KH265),
                 cfg.fps as i32,
-                cfg.bitrate_kbps.clamp(500, crate::session::MAX_DESKTOP_BITRATE_KBPS) as i32,
+                kbps as i32,
                 i32::from(cfg.qsv_color.bt601),
                 i32::from(cfg.qsv_color.full_range),
                 i32::from(cfg.bit_depth_10),
@@ -234,6 +257,36 @@ impl Encoder {
         Ok(Some(unsafe {
             std::slice::from_raw_parts(data, n as usize)
         }))
+    }
+}
+
+/// Owned exclusively by one SteamVR eye worker. No GBM capture handles.
+pub(crate) struct VrQsv(Encoder);
+
+impl VrQsv {
+    pub(crate) fn open(cfg: &VideoEncoderConfig) -> Result<Self> {
+        ensure!((500..=1_000_000).contains(&cfg.bitrate_kbps), "invalid VR QSV rate");
+        Encoder::open_at_rate(cfg, 0, 0, false, 0, cfg.bitrate_kbps).map(Self)
+    }
+
+    pub(crate) fn encode(&mut self, rgb: &[u8], idr: bool) -> Result<Option<(i64, &[u8])>> {
+        let mut error = [0; 256];
+        let mut data = std::ptr::null();
+        let mut pts = -1;
+        // SAFETY: upload is synchronous and checks len; the packet is borrowed
+        // from the codec until its next mutable call, never across a worker hop.
+        let n = unsafe {
+            pico_qsv_encode_rgb0(
+                self.0.raw, rgb.as_ptr(), rgb.len(), i32::from(idr),
+                &mut data, &mut pts, error.as_mut_ptr(),
+            )
+        };
+        ensure!(n >= 0, "{}", unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy());
+        if n == 0 {
+            return Ok(None);
+        }
+        ensure!(!data.is_null() && n <= 16 * 1024 * 1024 && pts >= 0, "invalid VR QSV packet");
+        Ok(Some((pts, unsafe { std::slice::from_raw_parts(data, n as usize) })))
     }
 }
 

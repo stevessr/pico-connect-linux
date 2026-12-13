@@ -28,3 +28,5 @@ mod native_screencopy;
 
 #[cfg(native_qsv)]
 mod native_qsv;
+#[cfg(native_qsv)]
+pub(crate) use native_qsv::VrQsv;
