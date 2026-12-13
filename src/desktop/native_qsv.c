@@ -6,6 +6,7 @@
 #include <va/va_drmcommon.h>
 #include <va/va_vpp.h>
 #include <stdint.h>
+#include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -179,6 +180,28 @@ fail:
     return -1;
 }
 
+static int create_pipeline(PicoQsv *s, int slot, char *error) {
+    // Only the destination changes per frame (vaBeginPicture). Keep the
+    // pointed-to rectangle alive for the full VA parameter buffer lifetime.
+    s->region = (VARectangle){0, 0, s->width, s->height};
+    VAProcPipelineParameterBuffer p = {0};
+    p.surface = s->inputs[slot];
+    p.output_region = &s->region;
+    p.output_background_color = 0xff000000;
+    p.rotation_state = s->rotation;
+    p.output_color_standard = s->codec->colorspace == AVCOL_SPC_BT709
+        ? VAProcColorStandardBT709 : VAProcColorStandardBT601;
+    p.input_color_properties.color_range = VA_SOURCE_RANGE_FULL;
+    p.output_color_properties.color_range = s->codec->color_range == AVCOL_RANGE_JPEG
+        ? VA_SOURCE_RANGE_FULL : VA_SOURCE_RANGE_REDUCED;
+    p.filter_flags = VA_FILTER_SCALING_FAST;
+    CHECK_VA(vaCreateBuffer(s->display, s->context, VAProcPipelineParameterBufferType,
+                            sizeof(p), 1, &p, &s->pipelines[slot]));
+    return 0;
+fail:
+    return -1;
+}
+
 // The GBM allocation is stable until a mode change. PRIME imports borrow
 // the fd; the VA surface holds its own reference to the underlying object.
 int pico_qsv_bind_slot(PicoQsv *s, int slot, int fd, unsigned w, unsigned h,
@@ -215,23 +238,7 @@ int pico_qsv_bind_slot(PicoQsv *s, int slot, int fd, unsigned w, unsigned h,
          {VAGenericValueTypePointer, {.p = &d}}}
     };
     CHECK_VA(vaCreateSurfaces(s->display, VA_RT_FORMAT_RGB32, w, h, &s->inputs[slot], 1, attrs, 2));
-    // Only the destination changes per frame (vaBeginPicture). Keep the
-    // pointed-to rectangle alive for the full VA parameter buffer lifetime.
-    s->region = (VARectangle){0, 0, s->width, s->height};
-    VAProcPipelineParameterBuffer p = {0};
-    p.surface = s->inputs[slot];
-    p.output_region = &s->region;
-    p.output_background_color = 0xff000000;
-    p.rotation_state = s->rotation;
-    p.output_color_standard = s->codec->colorspace == AVCOL_SPC_BT709
-        ? VAProcColorStandardBT709 : VAProcColorStandardBT601;
-    p.input_color_properties.color_range = VA_SOURCE_RANGE_FULL;
-    p.output_color_properties.color_range = s->codec->color_range == AVCOL_RANGE_JPEG
-        ? VA_SOURCE_RANGE_FULL : VA_SOURCE_RANGE_REDUCED;
-    p.filter_flags = VA_FILTER_SCALING_FAST;
-    CHECK_VA(vaCreateBuffer(s->display, s->context, VAProcPipelineParameterBufferType,
-                            sizeof(p), 1, &p, &s->pipelines[slot]));
-    return 0;
+    return create_pipeline(s, slot, error);
 fail:
     return -1;
 }
@@ -301,4 +308,52 @@ int pico_qsv_encode(PicoQsv *s, void *surface, int idr, const uint8_t **data, ch
     return s->packet->size;
 fail:
     return -1;
+}
+
+// SteamVR SHM supplies tightly packed RGB0, not a DMA-BUF. Fence each slot
+// before its CPU upload. Keep color conversion and the encode surface on VA.
+static int upload_rgb0(PicoQsv *s, int slot, const uint8_t *src, size_t len, char *error) {
+    VAImage img = {0};
+    int derived = 0;
+    const size_t row = (size_t)s->width * 4;
+    REQUIRE(src && row && s->height && len == row * s->height);
+    if (pico_qsv_sync_slot(s, slot, error) < 0) return -1;
+    if (s->inputs[slot] == VA_INVALID_ID) {
+        VASurfaceAttrib attr = {VASurfaceAttribPixelFormat, VA_SURFACE_ATTRIB_SETTABLE,
+            {VAGenericValueTypeInteger, {.i = VA_FOURCC_RGBX}}};
+        CHECK_VA(vaCreateSurfaces(s->display, VA_RT_FORMAT_RGB32, s->width, s->height,
+                                  &s->inputs[slot], 1, &attr, 1));
+        if (create_pipeline(s, slot, error) < 0) return -1;
+    }
+    CHECK_VA(vaDeriveImage(s->display, s->inputs[slot], &img));
+    derived = 1;
+    REQUIRE(img.format.fourcc == VA_FOURCC_RGBX && img.num_planes == 1);
+    REQUIRE(img.width >= s->width && img.height >= s->height && img.pitches[0] >= row);
+    REQUIRE((uint64_t)img.offsets[0] + (uint64_t)(s->height - 1) * img.pitches[0] + row <= img.data_size);
+    void *mapped = NULL;
+    CHECK_VA(vaMapBuffer(s->display, img.buf, &mapped));
+    REQUIRE(mapped);
+    uint8_t *dst = (uint8_t *)mapped + img.offsets[0];
+    for (unsigned y = 0; y < s->height; y++)
+        memcpy(dst + (size_t)y * img.pitches[0], src + (size_t)y * row, row);
+    CHECK_VA(vaUnmapBuffer(s->display, img.buf));
+    derived = 0;
+    CHECK_VA(vaDestroyImage(s->display, img.image_id));
+    return 0;
+fail:
+    if (derived) vaDestroyImage(s->display, img.image_id);
+    return -1;
+}
+
+// Return one whole AVPacket, or 0 while QSV is buffering. Its PTS identifies
+// the input submission, which need not be the one just uploaded.
+int pico_qsv_encode_rgb0(PicoQsv *s, const uint8_t *src, size_t len, int idr,
+                         const uint8_t **data, int64_t *pts, char *error) {
+    int slot = s->pts & 1;
+    if (upload_rgb0(s, slot, src, len, error) < 0) return -1;
+    void *surface = pico_qsv_vpp(s, slot, error);
+    if (!surface) return -1;
+    int n = pico_qsv_encode(s, surface, idr, data, error);
+    if (n > 0) *pts = s->packet->pts;
+    return n;
 }

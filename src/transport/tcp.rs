@@ -900,6 +900,18 @@ impl PeerSender {
         self.account_video(channel, len, accepted)
     }
 
+    /// Retire only this encoder generation's still-bound pair. The writer
+    /// finishes a dequeued mate before taking another video item.
+    #[cfg(any(native_qsv, test))]
+    pub(crate) fn retire_stereo(&self, channels: [u8; 2]) {
+        if let VideoTx::Managed(q) = &self.video_tx {
+            let mut state = q.inner.lock().unwrap();
+            if state.stereo_channels == Some(channels) {
+                state.clear_stereo_binding();
+            }
+        }
+    }
+
     pub(crate) fn try_send_stereo_pair(
         &self, left: (u8, Bytes), right: (u8, Bytes), keyframe: bool, fps: u32,
     ) -> bool {
@@ -1912,6 +1924,24 @@ mod tests {
                 payload: Bytes::from_static(b"right"),
             },
         ]
+    }
+
+    #[test]
+    fn retiring_stereo_generation_preserves_unrelated_channels_and_requires_idr() {
+        let q = Arc::new(QueuedVideoQueue::new());
+        let sender = PeerSender::new_managed(
+            mpsc::channel(1).0, q.clone(), "test".into(),
+            Arc::new(Mutex::new(None)), watch::channel(0).1,
+        );
+        assert!(q.push_frame(TransportPacket { channel: 8, payload: Bytes::new() }, true));
+        assert!(q.push_stereo_pair(stereo_pair(1, 2), true, 90));
+        sender.retire_stereo([1, 3]);
+        assert!(q.push_stereo_pair(stereo_pair(1, 2), false, 90));
+        sender.retire_stereo([1, 2]);
+        assert_eq!(q.try_pop().unwrap().pkt.channel, 8);
+        assert!(q.try_pop().is_none());
+        assert!(!q.push_stereo_pair(stereo_pair(1, 2), false, 90));
+        assert!(q.push_stereo_pair(stereo_pair(1, 2), true, 90));
     }
 
     #[test]

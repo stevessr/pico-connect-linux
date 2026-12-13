@@ -1547,7 +1547,7 @@ pub fn hdr_test_gst_args(
         "tune=low-latency".into(),
         "zerolatency=true".into(),
         "rc-mode=cbr".into(),
-        format!("bitrate={}", bitrate_kbps.clamp(4_000, 80_000)),
+        format!("bitrate={}", bitrate_kbps.clamp(4_000, crate::session::MAX_DESKTOP_BITRATE_KBPS)),
         format!("gop-size={}", keyframe_interval(fps)),
         "bframes=0".into(),
         "aud=false".into(),
@@ -1799,10 +1799,10 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
             "tune=low-latency".into()
         },
         "rc-lookahead=0".into(),
-        format!("vbv-buffer-size={}", vbv_kbps(p.bitrate_kbps.clamp(4_000, 80_000), fps)),
+        format!("vbv-buffer-size={}", vbv_kbps(p.bitrate_kbps.clamp(4_000, crate::session::MAX_DESKTOP_BITRATE_KBPS), fps)),
         "zerolatency=true".into(),
         "rc-mode=cbr".into(),
-        format!("bitrate={}", p.bitrate_kbps.clamp(4_000, 80_000)),
+        format!("bitrate={}", p.bitrate_kbps.clamp(4_000, crate::session::MAX_DESKTOP_BITRATE_KBPS)),
         // A finite GOP is the decoder's only recovery point: the transport legitimately drops
         // frames (stale purges, gating, channel switches) and NVENC never recovers from that
         // with `gop-size=-1` (infinite = no further IDR ever), so the picture can freeze for
@@ -1979,7 +1979,7 @@ async fn run_gstreamer_pipewire_capture(
                     encoder,
                 })
             };
-            let bitrate_kbps = cfg.bitrate_kbps.clamp(4_000, 80_000);
+            let bitrate_kbps = cfg.bitrate_kbps.clamp(4_000, crate::session::MAX_DESKTOP_BITRATE_KBPS);
 
             let mut gst_cmd = Command::new("gst-launch-1.0");
             gst_cmd
@@ -2752,7 +2752,7 @@ mod direct_screencopy_tests {
             width: 3840,
             height: 2160,
             max_fps: 300,
-            bitrate_kbps: 200_000,
+            bitrate_kbps: 1_010_000,
             encoder,
         })
     }
@@ -2784,9 +2784,9 @@ mod direct_screencopy_tests {
             &"video/x-raw(memory:GLMemory),width=3840,height=2160,format=NV12".to_string()
         ));
         assert!(!a.iter().any(|x| x == "videocrop" || x == "cudaupload"));
-        assert!(a.contains(&"bitrate=80000".to_string()));
+        assert!(a.contains(&"bitrate=1000000".to_string()));
         assert!(a.contains(&"rc-lookahead=0".to_string()));
-        assert!(a.contains(&format!("vbv-buffer-size={}", vbv_kbps(80_000, 240))));
+        assert!(a.contains(&format!("vbv-buffer-size={}", vbv_kbps(crate::session::MAX_DESKTOP_BITRATE_KBPS, 240))));
         // A finite GOP is the decoder's only resync point after any dropped frame.
         assert!(
             a.contains(&format!("gop-size={}", keyframe_interval(240))),

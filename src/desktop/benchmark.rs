@@ -12,7 +12,7 @@ use crate::{
         video_codec_config::VideoCodecType,
     },
     refresh_rate::{desktop_target_fps, effective_desktop_fps_limit},
-    session::{ServerConfig, nvenc_hevc_pad_right},
+    session::{ServerConfig, desktop_target_kbps, nvenc_hevc_pad_right},
     transport::tcp::PeerSender,
 };
 use anyhow::{Result, ensure};
@@ -268,6 +268,7 @@ async fn measure(
         let codec = crate::session::desktop_video_codec_for(&cfg, peer.as_deref(), backend);
         let backend = effective_backend(backend);
         let native = device.is_none() && capture::native_desktop_quality_enabled(source, backend);
+        let native_qsv = capture::native_qsv_quality_enabled(source, backend, device.as_deref());
         let format = candidate.as_ref().map(|v| v.1).unwrap_or(Format {
             codec,
             ten_bit: cfg
@@ -291,16 +292,13 @@ async fn measure(
             fps,
             codec: format.codec,
             bit_depth_10: format.ten_bit,
-            bitrate_kbps: cfg
-                .desktop_bitrate_kbps
-                .clamp(4000, if native { 80_000 } else { 60_000 }),
+            bitrate_kbps: desktop_target_kbps(cfg.desktop_bitrate_kbps, 0, false, native, native_qsv),
             gop: fps,
             backend,
             device,
             qsv_color: cfg.qsv_color,
         };
-        let portal = capture::needs_physical_portal(source, backend)
-            && !capture::native_qsv_quality_enabled(source, backend, config.device.as_deref());
+        let portal = capture::needs_physical_portal(source, backend) && !native_qsv;
         needs_portal |= portal;
         jobs.push((index, d, config, portal));
     }
