@@ -28,23 +28,79 @@ pub const VR_PRESETS: [(&str, &str, u32, u32); 10] = [
     ("legendplus", "DP Max", 5600, 5176),
 ];
 const REFRESH: [u32; 3] = [72, 90, 120];
-const BITRATE_PICKS: [u32; 9] = [100, 150, 300, 500, 600, 800, 900, 1000, 1200];
 
-fn vr_bitrate_family(mbps: u32) -> u32 {
-    match mbps {
-        900..=999 => 900,
-        1000..=1099 => 1000,
-        _ => mbps,
-    }
+fn vr_bitrate_variants(base: u32, max: u32) -> impl Iterator<Item = u32> {
+    // The first bucket starts at the protocol minimum instead of 0 Mbps.
+    (base + 10..=max.min(base / 100 * 100 + 90)).step_by(10)
 }
 
-fn vr_bitrate_variants(family: u32, current: u32, max: u32) -> Vec<u32> {
-    let mut choices: Vec<_> = (family..=max.min(family + 90)).step_by(10).collect();
-    if vr_bitrate_family(current) == family && current <= max && !choices.contains(&current) {
-        choices.push(current);
-        choices.sort_unstable();
+fn stereo_menu(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
+    use rune_kit::{Menu, MenuEntry, MenuItem, Placement, Select, SelectAppearance};
+    let open = s.open == Some("vr-bitrate");
+    let value = s.cfg.vr_bitrate_kbps;
+    let trigger = Select::new::<&str>("vr-bitrate", &[])
+        .appearance(SelectAppearance::Field)
+        .width(300.0)
+        .current_label(Some(format!("{} Mbps", value as f64 / 1000.0)))
+        .open(open)
+        .on_toggle(move |s: &mut Gui| {
+            s.bitrate_submenu = None;
+            s.open = (!open).then_some("vr-bitrate");
+        })
+        .build_trigger(k)
+        .role("button")
+        .has_popup(rune::HasPopup::Menu)
+        .controls("vr-bitrate-menu");
+    if !open { return trigger; }
+
+    let close = |s: &mut Gui| {
+        s.bitrate_submenu = None;
+        s.open = None;
+    };
+    // Anchor the first column to the field's left edge so the second
+    // column has room to open on the right, even at the window edge.
+    let mut menu = Menu::new("vr-bitrate")
+        .label(s.t("双眼总码率上限", "Total stereo bitrate limit"))
+        .open(true)
+        .placement(Placement::BottomStart)
+        .min_width(144.0)
+        .max_width(148.0)
+        .on_close(close);
+    let max = s.cfg.max_vr_bitrate_kbps() / 1000;
+    let choose = move |m: u32| move |s: &mut Gui| {
+        close(s);
+        set_vr_total_mbps(s, m);
+    };
+    let option = |m: u32| {
+        MenuItem::new(format!("{m} Mbps"))
+            .key(format!("vr-bitrate-option-{m}"))
+            .checked(value == m * 1000)
+            .on_select(choose(m))
+    };
+    for base in std::iter::once(20).chain((100..=max).step_by(100)) {
+        let mut row = option(base);
+        let mut entries: Vec<_> = vr_bitrate_variants(base, max)
+            .map(|m| MenuEntry::item(option(m)))
+            .collect();
+        if !entries.is_empty() {
+            // Rune routes Enter on a parent into the submenu. Keep its exact
+            // value available to keyboard users without repeating the number.
+            entries.insert(0, MenuEntry::item(
+                MenuItem::new(s.t("使用本档", "Use base rate"))
+                    .key(format!("vr-bitrate-base-{base}"))
+                    .on_select(choose(base)),
+            ));
+            row = row.submenu(entries, s.bitrate_submenu == Some(base))
+                .submenu_min_width(138.0)
+                .on_submenu(move |s: &mut Gui, expand| {
+                    if expand { s.bitrate_submenu = Some(base); }
+                    else if s.bitrate_submenu == Some(base) { s.bitrate_submenu = None; }
+                });
+        }
+        menu = menu.item(row);
     }
-    choices
+    menu.build_overlay(k, layer);
+    trigger
 }
 
 fn mbps_to_kbps(value: f64, min: u32, max: u32) -> u32 {
@@ -208,37 +264,7 @@ fn vr_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
             )
             .child(row().pt(4.0).child(custom))
     };
-    let max_mbps = c.max_vr_bitrate_kbps() / 1000;
-    let mbps = (c.vr_bitrate_kbps / 1000).clamp(20, max_mbps);
-    let family = vr_bitrate_family(mbps);
-    let mut picks: Vec<_> = (20..=max_mbps).step_by(10).filter(|&m| vr_bitrate_family(m) == m).collect();
-    if !picks.contains(&family) { picks.push(family); }
-    picks.sort_by_key(|m| (!BITRATE_PICKS.contains(m), *m));
-    let grouped = matches!(family, 900 | 1000);
-    let main_bitrate = crate::ui::select_owned_width(s, k, layer, "vr-bitrate",
-        picks.into_iter().map(|m| {
-            let label = if matches!(m, 900 | 1000) { format!("{m} Mbps  ›") } else { format!("{m} Mbps") };
-            (m.to_string(), label)
-        }).collect(), &family.to_string(), 150.0, |s, id| {
-            if let Ok(m) = id.parse::<u32>() {
-                set_vr_total_mbps(s, m);
-                if matches!(m, 900 | 1000) {
-                    s.open = Some("vr-bitrate-variant");
-                }
-            }
-        });
-    let bitrate = if grouped {
-        row().center_y().gap(8.0).child(main_bitrate).child(crate::ui::select_owned_width(
-            s, k, layer, "vr-bitrate-variant",
-            vr_bitrate_variants(family, mbps, max_mbps).into_iter()
-                .map(|m| (m.to_string(), format!("{m} Mbps"))).collect(),
-            &mbps.to_string(), 135.0, |s, id| {
-                if let Ok(m) = id.parse::<u32>() { set_vr_total_mbps(s, m); }
-            },
-        ))
-    } else {
-        main_bitrate
-    };
+    let bitrate = stereo_menu(s, k, layer);
     let sources = [
         VrFrameSource::Auto,
         VrFrameSource::SteamVrOnly,
@@ -1036,12 +1062,11 @@ mod bitrate_ui_tests {
 
     #[test]
     fn high_vr_presets_use_nested_hundred_families() {
-        assert_eq!(vr_bitrate_family(890), 890);
-        assert_eq!(vr_bitrate_family(950), 900);
-        assert_eq!(vr_bitrate_family(1060), 1000);
-        assert_eq!(vr_bitrate_family(1100), 1100);
-        assert_eq!(vr_bitrate_variants(900, 945, 952), [900, 910, 920, 930, 940, 945, 950]);
-        assert_eq!(vr_bitrate_variants(1000, 1040, 1200).last(), Some(&1090));
+        let steps = |base, max| vr_bitrate_variants(base, max).collect::<Vec<_>>();
+        assert_eq!(steps(20, 1200), [30, 40, 50, 60, 70, 80, 90]);
+        assert_eq!(steps(900, 952), [910, 920, 930, 940, 950]);
+        assert_eq!(steps(1000, 1200), [1010, 1020, 1030, 1040, 1050, 1060, 1070, 1080, 1090]);
+        assert!(steps(1200, 1200).is_empty());
     }
 
     #[test]
