@@ -1127,10 +1127,9 @@ public:
 
     void DestroySwapTextureSet(vr::SharedTextureHandle_t h) {
         if (h == 0) return;
-        DrainPendingJob();
         std::lock_guard<std::mutex> elk(enc_mu_);
         std::lock_guard<std::mutex> plk(present_mu_);
-        ++swap_generation_;
+        AdvanceSwapEpochAndDrainLocked();
         if (!WaitSwapTextureReadsLocked()) return;
         auto it = std::find_if(swap_sets_.begin(), swap_sets_.end(), [h](const SwapSet& s) {
             return s.handles[0] == h || s.handles[1] == h || s.handles[2] == h;
@@ -1143,10 +1142,9 @@ public:
     }
 
     void DestroyAllSwapTextureSets(uint32_t pid) {
-        DrainPendingJob();
         std::lock_guard<std::mutex> elk(enc_mu_);
         std::lock_guard<std::mutex> plk(present_mu_);
-        ++swap_generation_;
+        AdvanceSwapEpochAndDrainLocked();
         if (!WaitSwapTextureReadsLocked()) return;
         for (auto it = swap_sets_.begin(); it != swap_sets_.end();) {
             if (it->pid == pid) {
@@ -2197,10 +2195,12 @@ private:
         }
     }
 
-    void DrainPendingJob() {
+    // Destroy holds enc_mu_ -> present_mu_ before taking the job leaf lock.
+    void AdvanceSwapEpochAndDrainLocked() {
         uint64_t dropped = 0;
         {
             std::lock_guard<std::mutex> jlk(job_mu_);
+            publication_.BeginEpoch(++swap_generation_);
             if (job_pending_) {
                 CloseWaitFds(pending_job_.wait_fds);
                 dropped = pending_job_.frame;

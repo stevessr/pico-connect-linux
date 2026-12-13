@@ -30,14 +30,13 @@ use crate::media::dynamic_packet::{
     DynamicExtension, PicoDynamicHeader, PoseHeader, VideoPacketFormat,
 };
 use crate::media::encoder::{
-    CaptureSource, EncoderBackend, VideoEncoderConfig, VideoFrameSplitter,
+    CaptureSource, EncoderBackend, EncoderPipe, VideoEncoderConfig, VideoFrameSplitter,
     build_ffmpeg_encoder_args, effective_backend, is_desktop_keyframe_au, spawn_stderr_drain,
 };
 use crate::proto::ps_rpc::package_config::PackageType;
 use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
 use crate::transport::tcp::PeerSender;
 
-const AU_IDLE_FLUSH: Duration = Duration::from_millis(2);
 const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn now_ms() -> i64 {
@@ -907,7 +906,7 @@ pub fn spawn_desktop_video_streamer(
                 EncoderBackend::Nvenc
             } else { backend };
             let active_sender = sender.for_desktop_encoder(actual_backend, cfg.device.as_deref());
-            let (mut enc_name, pre_input, post_input) =
+            let (mut enc_name, pre_input, mut post_input) =
                 build_ffmpeg_encoder_args(&cfg, backend, Some(&scale_filter));
             let size_arg = format!("{}x{}", cfg.width, cfg.height);
             let fps_arg = cfg.fps.to_string();
@@ -1036,6 +1035,7 @@ pub fn spawn_desktop_video_streamer(
                 // requested rate. Do not let FFmpeg duplicate frames at 1 kHz.
                 args.extend(["-r".into(), cfg.fps.to_string()]);
             }
+            let mut splitter = EncoderPipe::new(cfg.codec, (!direct).then_some(&mut post_input));
             if !direct {
                 args.extend(post_input);
             }
@@ -1110,7 +1110,7 @@ pub fn spawn_desktop_video_streamer(
                 );
             }
 
-            let mut splitter = VideoFrameSplitter::new(cfg.codec);
+            let mut aus = Vec::new();
             let mut buf = vec![0u8; 64 * 1024];
             let mut frames_this_run: u64 = 0;
             let mut frames_sent: u64 = 0;
@@ -1118,34 +1118,11 @@ pub fn spawn_desktop_video_streamer(
             let mut awaiting_initial_idr = true;
             let mut restart_for_keyframe = false;
             let mut stalled = false;
-            let mut flush_pending = false;
 
             let stall_sleep = tokio::time::sleep(STREAM_STALL_TIMEOUT);
             tokio::pin!(stall_sleep);
-            let flush_sleep = tokio::time::sleep(AU_IDLE_FLUSH);
-            tokio::pin!(flush_sleep);
             loop {
                 tokio::select! {
-                    _ = &mut flush_sleep, if flush_pending => {
-                        flush_pending = false;
-                        if let Some(au) = splitter.flush_pending() {
-                            emit_desktop_au(
-                                au,
-                                cfg.codec,
-                                cfg.fps,
-                                package_type,
-                                &mut frame_index,
-                                &mut frames_this_run,
-                                &mut frames_sent,
-                                &video_channel,
-                                &active_sender,
-                                &mut last_sent_ch,
-                                &mut awaiting_initial_idr,
-                                &display_id,
-                                None,
-                            );
-                        }
-                    }
                     _ = &mut stall_sleep => {
                         if frames_this_run == 0 && dma.is_some() {
                             warn!(%display_id, "{}", crate::i18n::tr("DMA-BUF capture timed out before first access unit", "DMA-BUF 采集在首个编码单元前超时"));
@@ -1191,7 +1168,11 @@ pub fn spawn_desktop_video_streamer(
                             }
                             Ok(n) => {
                                 stall_sleep.as_mut().reset(tokio::time::Instant::now() + STREAM_STALL_TIMEOUT);
-                                for au in splitter.push(&buf[..n]) {
+                                if let Err(e) = splitter.push(&buf[..n], &mut aus) {
+                                    warn!(%display_id, "desktop frame reader: {e}");
+                                    break;
+                                }
+                                for au in aus.drain(..) {
                                     emit_desktop_au(
                                         au,
                                         cfg.codec,
@@ -1207,12 +1188,6 @@ pub fn spawn_desktop_video_streamer(
                                         &display_id,
                                         None,
                                     );
-                                }
-                                // Reads may split large NALs. Flush the trailing data only
-                                // after the pipe has been quiet, rather than after every read.
-                                flush_pending = splitter.has_pending();
-                                if flush_pending {
-                                    flush_sleep.as_mut().reset(tokio::time::Instant::now() + AU_IDLE_FLUSH);
                                 }
                             }
                             Err(e) => {
@@ -1995,7 +1970,7 @@ async fn run_gstreamer_pipewire_capture(
     // GPU-resident DMA-BUF -> GL -> NVENC; turned off for this stream if it yields no frames.
     let mut nv_zero_copy = direct_gst_nvenc.is_some();
     let mut framed_output =
-        direct_gst_nvenc.is_some_and(|enc| enc.parser.is_some()) && gst_element_available("gdppay");
+        direct_gst_nvenc.is_some() && gst_element_available("gdppay");
     let cuda_scale = direct_gst_nvenc.is_some() && gst_element_available("cudaconvertscale");
     // The headset was told this size; the encoder always outputs exactly it.
     let (out_w, out_h) = (cfg.width.max(2) & !1, cfg.height.max(2) & !1);
@@ -2171,9 +2146,6 @@ async fn run_gstreamer_pipewire_capture(
             let mut last_sent_ch: u8 = 0;
             let mut awaiting_initial_idr = true;
             let mut restart_for_keyframe = false;
-            let mut flush_pending = false;
-            let flush_sleep = tokio::time::sleep(AU_IDLE_FLUSH);
-            tokio::pin!(flush_sleep);
             let mut pacing = FramePacing::default();
             let startup_timeout = tokio::time::sleep(STREAM_STALL_TIMEOUT);
             tokio::pin!(startup_timeout);
@@ -2183,33 +2155,6 @@ async fn run_gstreamer_pipewire_capture(
                     _ = &mut startup_timeout, if frames_this_run == 0 => {
                         warn!(display = %display_id, "{}", crate::i18n::tr("GPU PipeWire startup stalled; trying fallback", "GPU PipeWire 启动超时；正在尝试备用路径"));
                         break;
-                    }
-                    _ = &mut flush_sleep, if flush_pending => {
-                        flush_pending = false;
-                        while let Some(au) = splitter.flush_pending() {
-                            let au = strip_leading_aud(cfg.codec, au);
-                            let au = match hdr_meta {
-                                Some(m) => insert_hevc_cll_sei(au, m.max_cll, m.max_fall),
-                                None => au,
-                            };
-                            let bytes = au.len();
-                            emit_desktop_au(
-                                au,
-                                cfg.codec,
-                                cfg.fps,
-                                package_type,
-                                &mut frame_index,
-                                &mut frames_this_run,
-                                &mut frames_sent,
-                                &video_channel,
-                                &active_sender,
-                                &mut last_sent_ch,
-                                &mut awaiting_initial_idr,
-                                &display_id,
-                                Some(crate::i18n::tr("first GPU PipeWire desktop video frame transmitted to HMD", "已向头显发送首帧 GPU PipeWire 桌面视频帧")),
-                            );
-                            pacing.frame(bytes, &display_id);
-                        }
                     }
                     res = stop_rx.changed() => {
                         if res.is_err() || *stop_rx.borrow() {
@@ -2283,12 +2228,6 @@ async fn run_gstreamer_pipewire_capture(
                                         Some(crate::i18n::tr("first GPU PipeWire desktop video frame transmitted to HMD", "已向头显发送首帧 GPU PipeWire 桌面视频帧")),
                                     );
                                     pacing.frame(bytes, &display_id);
-                                }
-                                // A pipe read is not an access-unit boundary. Wait for a
-                                // short quiet period before flushing the trailing NAL.
-                                flush_pending = splitter.has_pending();
-                                if flush_pending {
-                                    flush_sleep.as_mut().reset(tokio::time::Instant::now() + AU_IDLE_FLUSH);
                                 }
                             }
                             Err(e) => {
@@ -2509,7 +2448,7 @@ async fn run_gstreamer_pipewire_capture(
         let mut ff_cfg = cfg.clone();
         ff_cfg.width = enc_w;
         ff_cfg.height = enc_h;
-        let (enc_name, pre_input, post_input) = build_ffmpeg_encoder_args(&ff_cfg, backend, None);
+        let (enc_name, pre_input, mut post_input) = build_ffmpeg_encoder_args(&ff_cfg, backend, None);
         let mut ff_args: Vec<String> = vec![
             "-hide_banner".into(),
             "-loglevel".into(),
@@ -2536,6 +2475,7 @@ async fn run_gstreamer_pipewire_capture(
             "-i".into(),
             "pipe:0".into(),
         ]);
+        let mut splitter = EncoderPipe::new(cfg.codec, Some(&mut post_input));
         ff_args.extend(post_input);
 
         info!(
@@ -2580,39 +2520,16 @@ async fn run_gstreamer_pipewire_capture(
             spawn_stderr_drain(stderr, "desktop-pw-ffmpeg");
         }
 
-        let mut splitter = VideoFrameSplitter::new(cfg.codec);
+        let mut aus = Vec::new();
         let mut buf = vec![0u8; 64 * 1024];
         let mut frames_this_run: u64 = 0;
         let mut frames_sent: u64 = 0;
         let mut last_sent_ch: u8 = 0;
         let mut awaiting_initial_idr = true;
         let mut restart_for_keyframe = false;
-        let mut flush_pending = false;
-        let flush_sleep = tokio::time::sleep(AU_IDLE_FLUSH);
-        tokio::pin!(flush_sleep);
 
         loop {
             tokio::select! {
-                _ = &mut flush_sleep, if flush_pending => {
-                    flush_pending = false;
-                    if let Some(au) = splitter.flush_pending() {
-                        emit_desktop_au(
-                            au,
-                            cfg.codec,
-                            cfg.fps,
-                            package_type,
-                            &mut frame_index,
-                            &mut frames_this_run,
-                            &mut frames_sent,
-                            &video_channel,
-                            &active_sender,
-                            &mut last_sent_ch,
-                            &mut awaiting_initial_idr,
-                            &display_id,
-                            Some(crate::i18n::tr("first PipeWire desktop video frame transmitted to HMD", "已向头显发送首帧 PipeWire 桌面视频帧")),
-                        );
-                    }
-                }
                 res = stop_rx.changed() => {
                     if res.is_err() || *stop_rx.borrow() {
                         info!(
@@ -2642,7 +2559,11 @@ async fn run_gstreamer_pipewire_capture(
                             break;
                         }
                         Ok(n) => {
-                            for au in splitter.push(&buf[..n]) {
+                            if let Err(e) = splitter.push(&buf[..n], &mut aus) {
+                                warn!(%display_id, "desktop frame reader: {e}");
+                                break;
+                            }
+                            for au in aus.drain(..) {
                                 emit_desktop_au(
                                     au,
                                     cfg.codec,
@@ -2658,10 +2579,6 @@ async fn run_gstreamer_pipewire_capture(
                                     &display_id,
                                     Some(crate::i18n::tr("first PipeWire desktop video frame transmitted to HMD", "已向头显发送首帧 PipeWire 桌面视频帧")),
                                 );
-                            }
-                            flush_pending = splitter.has_pending();
-                            if flush_pending {
-                                flush_sleep.as_mut().reset(tokio::time::Instant::now() + AU_IDLE_FLUSH);
                             }
                         }
                         Err(e) => {
