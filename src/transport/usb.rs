@@ -200,9 +200,12 @@ fn open_pico_usb_bulk(
         "{}",
         crate::i18n::tr("claimed PICO USB CSP interface", "已认领 PICO USB CSP 接口")
     );
-    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<TransportPacket>(256);
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<TransportPacket>(256);
     let (video_tx, mut video_rx) = mpsc::channel::<TransportPacket>(2);
     let (in_tx, in_rx) = mpsc::channel::<TransportPacket>(1024);
+
+    let mut sender = PeerSender::new(ctrl_tx, video_tx, label.clone(), true);
+    let mut ctrl_rx = sender.priority_receiver(ctrl_rx);
 
     // USB Bulk OUT task (priority control/audio before bounded video, cancel-safe Queue)
     let iface_out = interface.clone();
@@ -596,5 +599,5 @@ fn open_pico_usb_bulk(
         active_devices.lock().unwrap().remove(&key);
     });
 
-    Ok((PeerSender::new(ctrl_tx, video_tx, label, true), in_rx))
+    Ok((sender, in_rx))
 }

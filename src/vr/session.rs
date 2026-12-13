@@ -3498,3 +3498,132 @@ fn hub_ownership_survives_a_stale_session_teardown() {
     assert!(hub.release(2));
     assert!(hub.held_by(1));
 }
+
+
+/// E2E: a simulated driver writes stereo RGBA into `vr-frames.shm` (seqlock like
+/// `driver_pico_linux.cpp`); the real `SteamVrShmReader` + real FFmpeg QSV encoder
+/// pipeline must produce H.265 access units with an initial keyframe.
+#[test]
+fn shm_fallback_pipeline_produces_qsv_access_units() {
+    use crate::media::encoder::EncoderBackend;
+    use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
+    use crate::vr::steamvr_bridge::{SteamVrShmReader, SHM_HEADER_SIZE, SHM_MAGIC, SHM_TOTAL_SIZE};
+
+    // --- simulated driver side (seqlock writer) ---
+    std::thread::spawn(|| {
+        use std::os::fd::AsRawFd;
+        let path = crate::vr::steamvr_bridge::shm_frame_path();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .expect("open shm");
+        let _ = file.set_len(SHM_TOTAL_SIZE as u64);
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                SHM_TOTAL_SIZE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+        unsafe {
+            let base = ptr as *mut u8;
+            (base as *mut u32).add(0).write_volatile(SHM_MAGIC);
+            (base as *mut u32).add(1).write_volatile(1); // version
+            let seq: *mut std::sync::atomic::AtomicU64 =
+                unsafe { base.cast::<std::sync::atomic::AtomicU64>().add(1) }; // offset 8
+            (base as *mut u32).add(4).write_volatile(2944); // width
+            (base as *mut u32).add(5).write_volatile(1472); // height
+            (base as *mut u32).add(6).write_volatile(2944 * 4); // stride
+            (base as *mut u32).add(7).write_volatile(1); // RGBA8
+            let mut seqv = unsafe { (*seq).load(std::sync::atomic::Ordering::Relaxed) }.max(2);
+            for i in 0..240u32 {
+                let v = ((i * 7) & 0xff) as u8;
+                let mut img = vec![0u8; 2944 * 1472 * 4];
+                for (pi, px) in img.chunks_mut(4).enumerate() {
+                    px[0] = v.wrapping_add(pi as u8);
+                    px[1] = i as u8;
+                    px[2] = 255u8.wrapping_sub(v);
+                    px[3] = 255;
+                }
+                unsafe { (*seq).store(seqv + 1, std::sync::atomic::Ordering::Release) }; // odd = writing
+                std::ptr::copy_nonoverlapping(img.as_ptr(), base.add(SHM_HEADER_SIZE), img.len());
+                unsafe { (*seq).store(seqv + 2, std::sync::atomic::Ordering::Release) }; // even = stable
+                seqv += 2;
+                std::thread::sleep(std::time::Duration::from_millis(11));
+            }
+        }
+    });
+
+    // --- server side: capture thread feeding the real QSV encoder ---
+    let (enc_tx, mut enc_rx) = mpsc::channel::<(bytes::Bytes, Option<()>)>(8);
+    let cfg = VideoEncoderConfig {
+        width: 1472,
+        height: 1472,
+        fps: 90,
+        bitrate_kbps: 67_500,
+        codec: VideoCodecType::KH265,
+        backend: EncoderBackend::Qsv,
+        device: crate::media::gpu::resolve_gpu(EncoderBackend::Qsv, None)
+            .ok()
+            .and_then(|(_, d)| d),
+        gop: 90,
+        bit_depth_10: false,
+        qsv_color: Default::default(),
+    };
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let (_rate_tx, rate_rx) = tokio::sync::watch::channel(cfg.bitrate_kbps);
+    let (_kf_tx, kf_rx) = mpsc::channel::<()>(8);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let aus: Vec<(usize, bool)> = rt.block_on(async move {
+        let (raw_tx, raw_rx) = mpsc::channel::<(Vec<u8>, ())>(3);
+        spawn_rate_controlled_encoder(cfg.clone(), "rgb0", raw_rx, enc_tx, kf_rx, stop_rx, rate_rx);
+        let push_tx = raw_tx;
+        std::thread::spawn(move || {
+            let mut reader = SteamVrShmReader::open_or_create().expect("open shm reader");
+            for _ in 0..2400 {
+                if let Some((l, r, _ts, _lg, _rg)) = reader.try_read_stereo_rgba(1472, 1472) {
+                    let _ = push_tx.try_send((l, ()));
+                    let _ = push_tx.try_send((r, ()));
+                }
+                std::thread::sleep(std::time::Duration::from_micros(11_100));
+            }
+        });
+        let mut aus = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let next = tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => None,
+                msg = enc_rx.recv() => msg,
+            };
+            match next {
+                Some((au, _)) => {
+                    let kf = is_keyframe_au(VideoCodecType::KH265, &au);
+                    aus.push((au.len(), kf));
+                    if aus.len() >= 30 {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        aus
+    });
+    assert!(
+        !aus.is_empty(),
+        "no encoded AUs produced by the QSV fallback pipeline"
+    );
+    assert!(aus.iter().any(|(_, kf)| *kf), "no keyframe among the first AUs");
+    eprintln!("SHM->QSV e2e AUs: {} first={:?}", aus.len(), &aus[..aus.len().min(6)]);
+}
+
