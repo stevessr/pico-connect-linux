@@ -18,6 +18,21 @@ use pico_connect_linux::vr::steamvr_install::{
 };
 
 use crate::state::{Event, Gui, STEAMVR_POLL_SECS, TOAST_SECS};
+use pico_connect_linux::vr::steam_control::{self, Stopped};
+
+/// How long a first press of "Restart Steam" waits for the confirming second one.
+pub const STEAM_RESTART_CONFIRM_SECS: f64 = 4.0;
+
+fn restart_message(zh: bool, what: &str, st: Stopped) -> String {
+    match (zh, st.found, st.killed) {
+        (true, 0, _) => format!("{what} 未在运行，已启动"),
+        (true, _, 0) => format!("{what} 已重启"),
+        (true, _, k) => format!("{what} 已重启（强制结束了 {k} 个卡住的进程）"),
+        (false, 0, _) => format!("{what} was not running; started it"),
+        (false, _, 0) => format!("{what} restarted"),
+        (false, _, k) => format!("{what} restarted ({k} stuck processes killed)"),
+    }
+}
 
 /// What changed in the VR render settings, so the right hub setters run without a server.
 #[derive(Clone, Copy)]
@@ -791,6 +806,63 @@ impl Gui {
         });
     }
 
+    /// Whether "Restart Steam" is waiting for its confirming second press.
+    pub fn steam_restart_armed(&self) -> bool {
+        self.steam_restart_armed_at
+            .is_some_and(|t| self.now - t < STEAM_RESTART_CONFIRM_SECS)
+    }
+
+    pub fn restart_steamvr(&mut self) {
+        if self.steam_restarting {
+            return;
+        }
+        self.steam_restarting = true;
+        self.toast(
+            self.t("正在重启 SteamVR…", "Restarting SteamVR…")
+                .to_owned(),
+            true,
+        );
+        let tx = self.core.tx.clone();
+        let zh = self.lang == crate::state::Lang::Zh;
+        self.core.rt.spawn_blocking(move || {
+            let ev = match steam_control::restart_steamvr() {
+                Ok(st) => Event::SteamRestarted(restart_message(zh, "SteamVR", st), true),
+                Err(e) => Event::SteamRestarted(format!("{e:#}"), false),
+            };
+            let _ = tx.send(ev);
+        });
+    }
+
+    /// First press arms, a second press within a few seconds restarts Steam (it closes games).
+    pub fn restart_steam(&mut self) {
+        if self.steam_restarting {
+            return;
+        }
+        if !self.steam_restart_armed() {
+            self.steam_restart_armed_at = Some(self.now);
+            return;
+        }
+        self.steam_restart_armed_at = None;
+        self.steam_restarting = true;
+        self.toast(
+            self.t(
+                "正在重启 Steam，卡死时最多等 20 秒再强制结束…",
+                "Restarting Steam; a hung Steam is killed after 20 s…",
+            )
+            .to_owned(),
+            true,
+        );
+        let tx = self.core.tx.clone();
+        let zh = self.lang == crate::state::Lang::Zh;
+        self.core.rt.spawn_blocking(move || {
+            let ev = match steam_control::restart_steam() {
+                Ok(st) => Event::SteamRestarted(restart_message(zh, "Steam", st), true),
+                Err(e) => Event::SteamRestarted(format!("{e:#}"), false),
+            };
+            let _ = tx.send(ev);
+        });
+    }
+
     pub fn test_haptic(&mut self, left: bool) {
         if !self.headset_ready() { return; }
         let Some(h) = &self.core.handle else { return };
@@ -900,6 +972,11 @@ impl Gui {
                     self.set_displays(d, rev);
                 }
                 Event::Toast(msg, ok) => self.toast(msg, ok),
+                Event::SteamRestarted(msg, ok) => {
+                    self.steam_restarting = false;
+                    self.toast(msg, ok);
+                    self.poll_steamvr();
+                }
             }
         }
         if !self.demo {

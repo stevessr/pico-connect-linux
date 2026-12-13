@@ -183,7 +183,20 @@ pub fn resolve_ffmpeg_encoder(
         ),
         (VideoCodecType::KAv1, EncoderBackend::Nvenc) => (
             "av1_nvenc",
-            vec!["-preset", "p1", "-tune", "ull", "-rc", "cbr", "-bf", "0"],
+            vec![
+                "-preset",
+                "p1",
+                "-tune",
+                "ull",
+                "-zerolatency",
+                "1",
+                "-delay",
+                "0",
+                "-rc",
+                "cbr",
+                "-bf",
+                "0",
+            ],
         ),
         (VideoCodecType::KH265, EncoderBackend::Qsv) => (
             "hevc_qsv",
@@ -446,6 +459,21 @@ pub fn spawn_stderr_drain(stderr: tokio::process::ChildStderr, label: &'static s
             }
         }
     });
+}
+
+/// Desktop stream size the headset can show without cropping: H.264 coded in 16x16 macroblocks,
+/// H.265 in 32x32 blocks (NVENC's CTB). A size that is not a multiple is padded by the encoder
+/// (NVENC repeats the last row) and only cropped by the SPS conformance window, which the
+/// headset ignores: 3840x2160 H.265 showed a 16-row smeared strip at the bottom. Rounded up, so
+/// the picture is scaled by under 1.5%.
+pub fn align_stream_size(codec: VideoCodecType, width: u32, height: u32) -> (u32, u32) {
+    let block = match codec {
+        VideoCodecType::KH264 => 16,
+        VideoCodecType::KH265 => 32,
+        _ => 2,
+    };
+    let up = |v: u32| v.div_ceil(block) * block;
+    (up(width), up(height))
 }
 
 /// Unified frame splitter supporting Annex-B (H.264 / H.265) and IVF (AV1).
@@ -1296,6 +1324,83 @@ mod tests {
         }
         stop.send_replace(true);
         assert!(tokio::time::timeout(Duration::from_secs(2), output.recv()).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn stream_sizes_align_to_the_coding_block() {
+        use VideoCodecType::*;
+        assert_eq!(align_stream_size(KH265, 3840, 2160), (3840, 2176));
+        assert_eq!(align_stream_size(KH264, 3840, 2160), (3840, 2160));
+        assert_eq!(align_stream_size(KH264, 1920, 1080), (1920, 1088));
+        assert_eq!(align_stream_size(KH265, 2560, 1440), (2560, 1440));
+        assert_eq!(align_stream_size(KAv1, 1366, 768), (1366, 768));
+    }
+
+    /// The aligned sizes need no cropping, so the headset shows every coded row.
+    /// Needs GStreamer nvcodec and ffprobe: `cargo nextest run --locked --lib --run-ignored only aligned_nvenc`.
+    #[test]
+    #[ignore]
+    fn aligned_nvenc_streams_are_not_cropped() {
+        for (codec, enc, parse, w, h) in [
+            (
+                VideoCodecType::KH265,
+                "nvautogpuh265enc",
+                "h265parse",
+                3840,
+                2160,
+            ),
+            (
+                VideoCodecType::KH264,
+                "nvautogpuh264enc",
+                "h264parse",
+                1920,
+                1080,
+            ),
+            (
+                VideoCodecType::KH265,
+                "nvautogpuh265enc",
+                "h265parse",
+                1920,
+                1080,
+            ),
+        ] {
+            let (w, h) = align_stream_size(codec, w, h);
+            let scratch = tempfile::tempdir().unwrap();
+            let file = scratch.path().join("aligned.es");
+            let caps = format!("video/x-raw,width={w},height={h},framerate=60/1");
+            let ok = std::process::Command::new("gst-launch-1.0")
+                .args([
+                    "-q",
+                    "videotestsrc",
+                    "num-buffers=3",
+                    "!",
+                    &caps,
+                    "!",
+                    "cudaupload",
+                ])
+                .args(["!", enc, "!", parse, "!", "filesink"])
+                .arg(format!("location={}", file.display()))
+                .status()
+                .unwrap();
+            assert!(ok.success());
+            let out = std::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=coded_width,coded_height",
+                ])
+                .args(["-of", "csv=p=0"])
+                .arg(&file)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                format!("{w},{h}"),
+                "{enc}"
+            );
+        }
     }
 
     #[test]

@@ -59,6 +59,92 @@ pub struct LogicalMonitorRect {
     pub height: i32,
 }
 
+/// Compositor output of each virtual display (`display_name` -> output name and its last known
+/// rect), recorded when the display is created: the output that appeared in the layout (KDE:
+/// `Virtual-virtual-xdp-kde-…`, `…-1` for the next one). Its size is the stream's, which can
+/// differ from the requested one (aligned to the codec block).
+type VirtualOutputs = HashMap<String, (String, LogicalMonitorRect)>;
+
+fn virtual_outputs() -> &'static std::sync::Mutex<VirtualOutputs> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<VirtualOutputs>> = std::sync::OnceLock::new();
+    MAP.get_or_init(Default::default)
+}
+
+pub fn register_virtual_output(display_name: &str, output: Option<(String, LogicalMonitorRect)>) {
+    let mut map = virtual_outputs().lock().unwrap();
+    match output {
+        Some(output) => map.insert(display_name.to_string(), output),
+        None => map.remove(display_name),
+    };
+}
+
+/// Follow the recorded virtual outputs to where the compositor has them now.
+fn update_virtual_output_rects(current: &HashMap<String, LogicalMonitorRect>) {
+    for (output, rect) in virtual_outputs().lock().unwrap().values_mut() {
+        if let Some(now) = current.get(output) {
+            *rect = *now;
+        }
+    }
+}
+
+/// Give every display a rect in `rects` (keyed by output name), so callers can look displays up
+/// by `display_name`. Our virtual displays are named `PICO Virtual (PW#n)`, but the compositor
+/// names their output itself: a display takes the output recorded for it at creation
+/// ([`register_virtual_output`]), else the unclaimed output of its size nearest to its reported
+/// origin. Displays the compositor does not list at all fall back to their own origin and
+/// resolution.
+pub fn fill_missing_display_rects(
+    rects: &mut HashMap<String, LogicalMonitorRect>,
+    displays: &[DisplayInfo],
+) {
+    let named: std::collections::HashSet<&str> =
+        displays.iter().map(|d| d.display_name.as_str()).collect();
+    let mut unclaimed: Vec<LogicalMonitorRect> = rects
+        .iter()
+        .filter(|(name, _)| !named.contains(name.as_str()))
+        .map(|(_, r)| *r)
+        .collect();
+    let recorded = virtual_outputs().lock().unwrap().clone();
+    for d in displays {
+        if rects.contains_key(&d.display_name) {
+            continue;
+        }
+        if let Some(&(_, rect)) = recorded.get(&d.display_name) {
+            unclaimed.retain(|r| *r != rect);
+            rects.insert(d.display_name.clone(), rect);
+            continue;
+        }
+        let Some(res) = d
+            .current_resolution
+            .as_ref()
+            .filter(|r| r.width.is_finite() && r.height.is_finite())
+        else {
+            continue;
+        };
+        let own = LogicalMonitorRect {
+            x: d.origin_x.round() as i32,
+            y: d.origin_y.round() as i32,
+            width: (res.width.round() as i32).max(1),
+            height: (res.height.round() as i32).max(1),
+        };
+        let distance =
+            |r: &LogicalMonitorRect| (r.x - own.x).unsigned_abs() + (r.y - own.y).unsigned_abs();
+        let claimed = unclaimed
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.width == own.width && r.height == own.height)
+            .min_by_key(|(_, r)| distance(r))
+            .map(|(i, _)| i)
+            // A scaled output reports another logical size; one left over is still ours.
+            .or((unclaimed.len() == 1).then_some(0));
+        let rect = match claimed {
+            Some(i) => unclaimed.swap_remove(i),
+            None => own,
+        };
+        rects.insert(d.display_name.clone(), rect);
+    }
+}
+
 /// Query KDE Plasma 6 logical monitor rectangles keyed by output `name` (e.g. `"HDMI-A-1"`, `"DP-4"`).
 /// Used to match `xdg-desktop-portal-kde` stream positions and to crop individual monitors
 /// out of a combined workspace ScreenCast stream.
@@ -87,6 +173,125 @@ fn kscreen_rotation_transform(rotation: u64) -> Option<&'static str> {
 
 pub fn detect_kscreen_logical_rects() -> HashMap<String, LogicalMonitorRect> {
     let mut rects = HashMap::new();
+    let mut virtual_rects = HashMap::new();
+    for o in kscreen_outputs() {
+        if o.enabled {
+            rects.insert(o.name, o.rect);
+        } else if o.name.starts_with("Virtual-") {
+            virtual_rects.insert(o.name, o.rect);
+        }
+    }
+    update_virtual_output_rects(&virtual_rects);
+    rects
+}
+
+/// The ScreenCast portal's virtual monitors in the layout, by output name. KScreen lists them
+/// as connected but disabled, so [`detect_kscreen_logical_rects`] leaves them out. Empty on
+/// other backends.
+pub fn detect_virtual_output_rects() -> HashMap<String, LogicalMonitorRect> {
+    if super::backend::primary().name() != "kscreen" {
+        return HashMap::new();
+    }
+    kscreen_outputs()
+        .into_iter()
+        .filter(|o| o.name.starts_with("Virtual-"))
+        .map(|o| (o.name, o.rect))
+        .collect()
+}
+
+/// Gap between virtual outputs and the rest, so none touches another output.
+const VIRTUAL_OUTPUT_GAP: i32 = 64;
+
+/// Record `output` as `register_as`'s compositor output and lay out every virtual display's
+/// output in a row right of the other outputs, a gap between each. A barrier on a screen edge
+/// that touches another screen is refused by xdg-desktop-portal-kde, and the cursor would cross
+/// into the neighbour along the desktop layout, which does not match how the screens float in
+/// the headset. Apart, each virtual display gets barriers on all four edges: the cursor only
+/// gets there through the headset. All of them each time: when an output appears, KWin puts
+/// the others back where its config store last had them for this set of outputs. Returns the
+/// output's rect (`None`: not on KDE, or the output is unknown).
+pub fn isolate_virtual_output(output: &str, register_as: &str) -> Option<LogicalMonitorRect> {
+    if super::backend::primary().name() != "kscreen" {
+        return None;
+    }
+    let current = kscreen_outputs()
+        .into_iter()
+        .find(|o| o.name == output)?
+        .rect;
+    register_virtual_output(register_as, Some((output.to_string(), current)));
+    arrange_virtual_outputs();
+    virtual_outputs()
+        .lock()
+        .unwrap()
+        .get(register_as)
+        .map(|(_, r)| *r)
+}
+
+/// Lay the registered virtual outputs out again (see [`isolate_virtual_output`]), e.g. after
+/// KWin resized one to its stream's size. Only moves outputs that are out of place.
+pub fn arrange_virtual_outputs() {
+    if super::backend::primary().name() != "kscreen" || virtual_outputs().lock().unwrap().is_empty()
+    {
+        return;
+    }
+    let outputs = kscreen_outputs();
+    let mut registry = virtual_outputs().lock().unwrap();
+    let ours: std::collections::HashSet<String> =
+        registry.values().map(|(name, _)| name.clone()).collect();
+    let mut x = outputs
+        .iter()
+        .filter(|o| !ours.contains(&o.name))
+        .map(|o| o.rect.x + o.rect.width)
+        .max()
+        .unwrap_or(0)
+        + VIRTUAL_OUTPUT_GAP;
+    let mut virt: Vec<&KscreenOutput> = outputs.iter().filter(|o| ours.contains(&o.name)).collect();
+    virt.sort_by_key(|o| (o.rect.x, o.rect.y));
+    let mut args = Vec::new();
+    for o in virt {
+        let rect = LogicalMonitorRect { x, y: 0, ..o.rect };
+        x += rect.width + VIRTUAL_OUTPUT_GAP;
+        if rect != o.rect {
+            // By id: output names contain dots, which kscreen-doctor's syntax splits on.
+            args.push(format!("output.{}.position.{},{}", o.id, rect.x, rect.y));
+        }
+        // Recorded before the move: the InputCapture zones change as soon as KWin applies
+        // it, and the barriers rebuilt then must already know the new rects.
+        for (name, r) in registry.values_mut() {
+            if *name == o.name {
+                *r = rect;
+            }
+        }
+    }
+    drop(registry);
+    if !args.is_empty() {
+        match Command::new("kscreen-doctor").args(&args).output() {
+            Ok(out) if out.status.success() => info!(?args, "laid virtual outputs out apart"),
+            res => tracing::warn!(?args, ?res, "could not move virtual outputs"),
+        }
+    }
+}
+
+/// Current rects of the virtual displays' outputs.
+pub fn virtual_output_rects() -> Vec<LogicalMonitorRect> {
+    virtual_outputs()
+        .lock()
+        .unwrap()
+        .values()
+        .map(|(_, rect)| *rect)
+        .collect()
+}
+
+struct KscreenOutput {
+    id: String,
+    name: String,
+    enabled: bool,
+    rect: LogicalMonitorRect,
+}
+
+/// Every connected output in KScreen's layout.
+fn kscreen_outputs() -> Vec<KscreenOutput> {
+    let mut rects = Vec::new();
     let Ok(output) = Command::new("kscreen-doctor").arg("-j").output() else {
         return rects;
     };
@@ -105,7 +310,7 @@ pub fn detect_kscreen_logical_rects() -> HashMap<String, LogicalMonitorRect> {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let enabled = o.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-        if !connected || !enabled {
+        if !connected {
             continue;
         }
         let Some(name) = o.get("name").and_then(|v| v.as_str()) else {
@@ -138,15 +343,17 @@ pub fn detect_kscreen_logical_rects() -> HashMap<String, LogicalMonitorRect> {
             .and_then(|v| v.as_f64())
             .unwrap_or(1.0)
             .max(0.25);
-        rects.insert(
-            name.to_string(),
-            LogicalMonitorRect {
+        rects.push(KscreenOutput {
+            id: o.get("id").map(|v| v.to_string()).unwrap_or_default(),
+            name: name.to_string(),
+            enabled,
+            rect: LogicalMonitorRect {
                 x,
                 y,
                 width: (phys_w / scale).round().max(1.0) as i32,
                 height: (phys_h / scale).round().max(1.0) as i32,
             },
-        );
+        });
     }
     rects
 }
@@ -859,4 +1066,109 @@ pub(super) fn detect_via_xrandr() -> Option<Vec<DisplayInfo>> {
     }
 
     Some(out)
+}
+
+#[cfg(test)]
+mod rect_tests {
+    use super::*;
+
+    fn display(id: &str, name: &str, x: f32, y: f32, w: f32, h: f32) -> DisplayInfo {
+        DisplayInfo {
+            display_id: id.into(),
+            display_name: name.into(),
+            origin_x: x,
+            origin_y: y,
+            current_resolution: Some(Resolution {
+                width: w,
+                height: h,
+                scale: 1.0,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn rect(x: i32, y: i32, width: i32, height: i32) -> LogicalMonitorRect {
+        LogicalMonitorRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn virtual_display_takes_the_compositor_output_of_its_size() {
+        // KDE: the portal's virtual monitor is `Virtual-…`, placed right of the 4K@2x monitor.
+        let mut rects = HashMap::from([
+            ("HDMI-A-1".to_string(), rect(0, 0, 1920, 1080)),
+            (
+                "Virtual-virtual-xdp-kde-org.kde.konsole".to_string(),
+                rect(1920, 0, 3840, 2160),
+            ),
+        ]);
+        let displays = [
+            display("1", "HDMI-A-1", 0., 0., 3840., 2160.),
+            // The portal reported no position: `create_virtual_display` guessed (1920, 0) - off.
+            display("1002", "PICO Virtual (PW#146)", 0., 0., 3840., 2160.),
+        ];
+        fill_missing_display_rects(&mut rects, &displays);
+        assert_eq!(rects["PICO Virtual (PW#146)"], rect(1920, 0, 3840, 2160));
+        assert_eq!(rects["HDMI-A-1"], rect(0, 0, 1920, 1080));
+    }
+
+    #[test]
+    fn virtual_displays_take_the_outputs_recorded_at_creation() {
+        // Live KDE layout with two virtual displays: sizes differ from what the portal reported
+        // (aligned to 2176 / 1088 rows) and the portal gave no position.
+        // KScreen lists the virtual outputs as disabled: only the real monitor is in `rects`.
+        let mut rects = HashMap::from([("HDMI-A-1".to_string(), rect(0, 0, 1920, 1080))]);
+        register_virtual_output(
+            "PICO Virtual (PW#120)",
+            Some(("Virtual-a".into(), rect(1920, 0, 3840, 2176))),
+        );
+        register_virtual_output(
+            "PICO Virtual (PW#145)",
+            Some(("Virtual-a-1".into(), rect(5760, 0, 100, 100))),
+        );
+        // A later layout query sees where KWin has the outputs now.
+        update_virtual_output_rects(&HashMap::from([(
+            "Virtual-a-1".to_string(),
+            rect(5760, 0, 1920, 1088),
+        )]));
+        let displays = [
+            display("1", "HDMI-A-1", 0., 0., 3840., 2160.),
+            display("1001", "PICO Virtual (PW#120)", 1920., 0., 3840., 2160.),
+            display("1002", "PICO Virtual (PW#145)", 1920., 0., 1920., 1080.),
+        ];
+        fill_missing_display_rects(&mut rects, &displays);
+        register_virtual_output("PICO Virtual (PW#120)", None);
+        register_virtual_output("PICO Virtual (PW#145)", None);
+        assert_eq!(rects["PICO Virtual (PW#120)"], rect(1920, 0, 3840, 2176));
+        assert_eq!(rects["PICO Virtual (PW#145)"], rect(5760, 0, 1920, 1088));
+    }
+
+    #[test]
+    fn a_lone_scaled_virtual_output_is_still_claimed() {
+        let mut rects = HashMap::from([
+            ("DP-1".to_string(), rect(0, 0, 2560, 1440)),
+            ("Virtual-x".to_string(), rect(2560, 0, 1920, 1080)),
+        ]);
+        let displays = [
+            display("1", "DP-1", 0., 0., 2560., 1440.),
+            display("1001", "PICO Virtual (PW#9)", 1920., 0., 3840., 2160.),
+        ];
+        fill_missing_display_rects(&mut rects, &displays);
+        assert_eq!(rects["PICO Virtual (PW#9)"], rect(2560, 0, 1920, 1080));
+    }
+
+    #[test]
+    fn unknown_display_falls_back_to_its_own_geometry() {
+        let mut rects = HashMap::from([("DP-1".to_string(), rect(0, 0, 2560, 1440))]);
+        let displays = [
+            display("1", "DP-1", 0., 0., 2560., 1440.),
+            display("1001", "PICO Virtual (PW#9)", 2560., 0., 1920., 1080.),
+        ];
+        fill_missing_display_rects(&mut rects, &displays);
+        assert_eq!(rects["PICO Virtual (PW#9)"], rect(2560, 0, 1920, 1080));
+    }
 }

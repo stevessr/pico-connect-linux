@@ -724,6 +724,31 @@ pub struct PicoMapper {
     eye_options: EyeOptions,
 }
 
+fn smoothstep(edge0: f32, edge1: f32, v: f32) -> f32 {
+    let t = ((v - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// PICO under-reports MouthFunnel: an "o" mostly shows up as MouthPucker. Hand the pucker over to
+/// the funnel as the pucker grows and the lips are not pressed, on one continuous curve (VRCFT's
+/// module switched at pucker > 0.3 / press < 0.2 and drove both outputs at full strength). From
+/// FaceGaze Bridge's PICO Space Pro module (Apache-2.0, Aqamoe).
+fn set_funnel_pucker(d: &mut UnifiedData, funnel: f32, pucker: f32, press_l: f32, press_r: f32) {
+    let amount = smoothstep(0.15, 0.35, pucker);
+    let w_l = amount * smoothstep(0.30, 0.12, press_l);
+    let w_r = amount * smoothstep(0.30, 0.12, press_r);
+    let funnel_l = funnel + (pucker - funnel) * w_l;
+    let funnel_r = funnel + (pucker - funnel) * w_r;
+    d.set(Ue::LipFunnelUpperLeft, funnel_l);
+    d.set(Ue::LipFunnelLowerLeft, funnel_l);
+    d.set(Ue::LipFunnelUpperRight, funnel_r);
+    d.set(Ue::LipFunnelLowerRight, funnel_r);
+    d.set(Ue::LipPuckerUpperLeft, pucker * (1.0 - w_l));
+    d.set(Ue::LipPuckerLowerLeft, pucker * (1.0 - w_l));
+    d.set(Ue::LipPuckerUpperRight, pucker * (1.0 - w_r));
+    d.set(Ue::LipPuckerLowerRight, pucker * (1.0 - w_r));
+}
+
 impl PicoMapper {
     pub fn set_eye_options(&mut self, options: EyeOptions) {
         self.eye_options = options;
@@ -952,26 +977,7 @@ impl PicoMapper {
             d.set(Ue::MouthCornerSlantRight, corner_r);
             d.set(Ue::MouthStretchLeft, pm(pico::MOUTH_STRETCH_L));
             d.set(Ue::MouthStretchRight, pm(pico::MOUTH_STRETCH_R));
-            // A real pucker drives the funnel too unless that side is pressed.
-            let pucker_on = pucker > 0.3;
-            let funnel_l = if pucker_on && press_l < 0.2 {
-                pucker
-            } else {
-                funnel
-            };
-            let funnel_r = if pucker_on && press_r < 0.2 {
-                pucker
-            } else {
-                funnel
-            };
-            d.set(Ue::LipFunnelUpperLeft, funnel_l);
-            d.set(Ue::LipFunnelLowerLeft, funnel_l);
-            d.set(Ue::LipFunnelUpperRight, funnel_r);
-            d.set(Ue::LipFunnelLowerRight, funnel_r);
-            d.set(Ue::LipPuckerUpperLeft, pucker);
-            d.set(Ue::LipPuckerUpperRight, pucker);
-            d.set(Ue::LipPuckerLowerLeft, pucker);
-            d.set(Ue::LipPuckerLowerRight, pucker);
+            set_funnel_pucker(&mut d, funnel, pucker, press_l, press_r);
             d.set(Ue::LipSuckUpperLeft, roll_upper);
             d.set(Ue::LipSuckUpperRight, roll_upper);
             d.set(Ue::LipSuckLowerLeft, roll_lower);
@@ -2092,6 +2098,32 @@ mod tests {
         assert_eq!(sent(&b, &d, "FT/v2/JawX1"), Some(OscOut::Bool(false)));
         assert!(binary_bit(1.0, false, 8, 0));
         assert!(!binary_bit(-0.5, false, 8, 2));
+    }
+
+    #[test]
+    fn pucker_hands_over_to_funnel_continuously() {
+        let funnel_at = |pucker: f32, press: f32| {
+            let mut face = FaceTrackingSnapshot {
+                active: true,
+                weights: vec![0.0; 52],
+                ..FaceTrackingSnapshot::default()
+            };
+            face.weights[pico::MOUTH_PUCKER] = pucker;
+            face.weights[pico::MOUTH_PRESS_L] = press;
+            face.weights[pico::MOUTH_PRESS_R] = press;
+            let d = PicoMapper::default().update(&face, &EyeTrackingSnapshot::default());
+            (d.s(Ue::LipFunnelUpperLeft), d.s(Ue::LipPuckerUpperLeft))
+        };
+        // A full pucker with relaxed lips is an "o": all funnel, no double-driven pucker.
+        let (funnel, pucker) = funnel_at(0.9, 0.0);
+        assert!((funnel - 0.8).abs() < 1e-6 && pucker.abs() < 1e-6);
+        // Pressed lips keep it a pucker.
+        let (funnel, pucker) = funnel_at(0.9, 0.5);
+        assert!(funnel.abs() < 1e-6 && (pucker - 0.8).abs() < 1e-6);
+        // No jump across the old 0.3 switch.
+        let (below, _) = funnel_at(0.399, 0.0);
+        let (above, _) = funnel_at(0.401, 0.0);
+        assert!((above - below).abs() < 0.01);
     }
 
     #[test]

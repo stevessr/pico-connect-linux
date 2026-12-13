@@ -23,7 +23,9 @@ use ashpd::desktop::{CreateSessionOptions, PersistMode, Session};
 use tokio::sync::{Mutex, Notify, watch};
 use tracing::{info, warn};
 
-use crate::desktop::display::{detect_displays, detect_logical_rects};
+use crate::desktop::display::{
+    LogicalMonitorRect, detect_displays, detect_logical_rects, detect_virtual_output_rects, isolate_virtual_output,
+};
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, DisplayType, Resolution};
 
 /// Pixel margins to crop from a combined workspace PipeWire stream (GStreamer `videocrop`).
@@ -46,6 +48,7 @@ impl PipeWireCrop {
 /// (a PipeWire remote fd is a stateful client Unix socket and cannot be shared).
 pub struct PipeWireSource {
     pub node_id: u32,
+    pub(super) physical_generation: Option<u64>,
     pub pw_fd: Option<OwnedFd>,
     pub crop: Option<PipeWireCrop>,
     /// Native (or post-crop) pixel dimensions `(width, height)` of this stream if known.
@@ -263,11 +266,27 @@ impl VirtualDisplayManager {
                 .await;
         }
 
+        let outputs_before = layout_outputs().await;
         match self
             .try_create_portal_virtual(&display_id, width, height, fps)
             .await
         {
             Ok((info, node_id, proxy, session)) => {
+                match new_layout_output(&outputs_before).await {
+                    Some((output, _)) => {
+                        let name = info.display_name.clone();
+                        let rect = tokio::task::spawn_blocking(move || {
+                            isolate_virtual_output(&output, &name).map(|r| (output, r))
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        info!(id = %display_id, ?rect, "virtual display's compositor output");
+                    }
+                    None => {
+                        warn!(id = %display_id, "virtual display's compositor output not found")
+                    }
+                }
                 info!(
                     id = %display_id,
                     node_id,
@@ -1165,6 +1184,7 @@ modprobe -r vkms 2>/dev/null || true
         }
         if let Some(mut v) = self.inner.lock().await.remove(display_id) {
             Self::shutdown_backend(v.backend.take()).await;
+            crate::desktop::display::register_virtual_output(&v.info.display_name, None);
             info!(id = %display_id, "{}", crate::i18n::tr("closed virtual display", "已关闭虚拟显示器"));
             true
         } else {
@@ -1345,6 +1365,7 @@ modprobe -r vkms 2>/dev/null || true
                 });
                 return Some(PipeWireSource {
                     node_id: v.pipewire_node_id,
+                    physical_generation: None,
                     pw_fd,
                     crop: None,
                     capture_size,
@@ -1370,6 +1391,7 @@ modprobe -r vkms 2>/dev/null || true
                     Ok(fd) => {
                         return Some(PipeWireSource {
                             node_id: nid,
+                            physical_generation: (!phys.temporary).then_some(failed_generation),
                             pw_fd: Some(fd),
                             crop,
                             capture_size,
@@ -1442,7 +1464,7 @@ modprobe -r vkms 2>/dev/null || true
     /// Drop the physical-monitor ScreenCast session (its streams can end when monitors are
     /// disabled/enabled or KWin restarts the stream) and open a new one with the saved restore
     /// token. Returns whether a session is active afterwards.
-    async fn reopen_physical(&self, failed_generation: u64) -> bool {
+    pub(super) async fn reopen_physical(&self, failed_generation: u64) -> bool {
         let _request = self.physical_request.lock().await;
         if self.physical_generation.load(Ordering::Acquire) != failed_generation {
             return self.physical.lock().await.is_some();
@@ -1473,6 +1495,7 @@ modprobe -r vkms 2>/dev/null || true
         };
         for mut v in drained {
             Self::shutdown_backend(v.backend.take()).await;
+            crate::desktop::display::register_virtual_output(&v.info.display_name, None);
             info!(id = %v.display_id, "{}", crate::i18n::tr("closed virtual display on shutdown", "关闭时已关闭虚拟显示器"));
         }
     }
@@ -1587,4 +1610,38 @@ fn custom_virtual_mode_validation() {
     assert!(validate_virtual_mode(1201,1920,90).is_err());
     assert!(validate_virtual_mode(4098,1920,90).is_err());
     assert!(validate_virtual_mode(1920,1080,0).is_err());
+}
+
+/// The compositor's virtual outputs (name -> logical rect).
+async fn layout_outputs() -> HashMap<String, LogicalMonitorRect> {
+    tokio::task::spawn_blocking(detect_virtual_output_rects)
+        .await
+        .unwrap_or_default()
+}
+
+/// The output that a just-created virtual monitor added to the layout (KWin lays it out a
+/// moment after the portal answers). `None` if the backend does not list it.
+async fn new_layout_output(
+    before: &HashMap<String, LogicalMonitorRect>,
+) -> Option<(String, LogicalMonitorRect)> {
+    for _ in 0..10 {
+        let mut new: Vec<(String, LogicalMonitorRect)> = layout_outputs()
+            .await
+            .into_iter()
+            .filter(|(name, _)| !before.contains_key(name))
+            .collect();
+        if new.len() == 1 {
+            return new.pop();
+        }
+        if new.len() > 1 {
+            let names: Vec<&String> = new.iter().map(|(n, _)| n).collect();
+            warn!(
+                ?names,
+                "several new outputs after creating a virtual display"
+            );
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    None
 }

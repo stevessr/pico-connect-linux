@@ -636,6 +636,7 @@ fn build_command(locale: Locale) -> clap::Command {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    pico_connect_linux::desktop::gst_pipeline::run_if_requested();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -971,7 +972,11 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
 
-    tokio::signal::ctrl_c().await?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        signal = tokio::signal::ctrl_c() => signal?,
+        _ = terminate.recv() => {},
+    }
     info!(
         "{}",
         locale.text("shutting down pico-connect-linux", "正在关闭 pico-connect-linux")
