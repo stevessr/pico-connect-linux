@@ -110,6 +110,8 @@ pub struct Gui {
     pub finder: crate::search::Finder,
     pub logs: crate::pages::logs::LogView,
     pub confirm: Option<crate::feedback::Action>,
+    pub stick_side: usize,
+    pub measure_press: Option<(std::time::Instant, Option<rune::Key>)>,
     pub flick_calibration: Option<pico_connect_linux::desktop::input::FlickCalibration>,
     pub service_settings: Option<crate::settings::Settings>,
     pub pending_start: Option<u64>,
@@ -201,6 +203,8 @@ impl Gui {
             finder: Default::default(),
             logs: Default::default(),
             confirm: None,
+            stick_side: 0,
+            measure_press: None,
             flick_calibration: None,
             service_settings: None,
             pending_start: None,
@@ -271,6 +275,7 @@ impl Gui {
     }
 
     pub fn set_page(&mut self, page: Page) {
+        if self.page != page { self.measure_press = None; }
         self.page = page;
         self.last_jump = None;
         self.open = None;

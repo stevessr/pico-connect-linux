@@ -143,8 +143,19 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
         "头显请求屏幕键盘：KWin 使用系统输入法，niri / wlroots 使用已安装的 wvkbd。未安装时保持普通键盘透传。",
         "Headset screen-keyboard requests use KWin input method or installed wvkbd on niri/wlroots. Normal keyboard passthrough remains available without an OSK.",
     );
-    let mut input = vec![
+    let ms = c.desktop_input_tuning.as_ref().map_or_else(|| DesktopInputTuning::default().long_press_ms, |t| t.long_press_ms);
+    let mouse = group(k, s.t("鼠标", "Mouse"), None, vec![
         cursor_policy_row(s, k),
+        slider_item(k, s.t("长按右键阈值", "Long press for right click"), "p4u-long-press",
+            ms as f32, 100.0..=2000.0, 1.0, format!("{ms} ms"), |s, v, _| {
+                s.cfg.desktop_input_tuning.get_or_insert_with(Default::default).long_press_ms = v as u64;
+            }),
+        explained(k, s.t("测量长按", "Measure duration"),
+            s.t("按住按钮，松开后设置为实测时间（100–2000 ms）。移出取消。测量将开启 GUI 输入配置。",
+                "Hold, then release to set 100–2000 ms and enable GUI input tuning. Drag outside to cancel."),
+            measure_button(s, k)),
+    ]);
+    let mut input = vec![
         item(k, s.t("系统返回键映射", "System Back key"), select(s, k, layer, "p4u-back-key", options, key_id, |s, id| {
             if id != "custom" { if let Ok(key) = pico_connect_linux::desktop::input::parse_back_button_key(id) { s.cfg.back_button_key = key; } }
         })),
@@ -177,25 +188,31 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
             tuning.push(explained(k, s.t("快速拨动旧轴兼容", "Legacy flick axes"), s.t("默认 +X 向右，+Y 向上。仅旧式 −Y 向右、−X 向上时开启，不影响滚动。", "Default +X right, +Y up. Enable only for −Y right, −X up. Independent of scrolling."),
                 switch(k, t.stick_flick_legacy_axes, |s| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.stick_flick_legacy_axes = !t.stick_flick_legacy_axes; } }).key("legacy-flick-axes")));
         }
+        tuning.push(item(k, s.t("左右手柄共用响应参数", "Share stick response"),
+            switch(k, !t.split_sticks, |s| {
+                if let Some(t) = &mut s.cfg.desktop_input_tuning {
+                    t.split_sticks = !t.split_sticks;
+                    if t.split_sticks { let _ = t.profile_mut(0); }
+                }
+            }).key("share-response")));
+        if t.split_sticks {
+            tuning.push(item(k, s.t("调整手柄", "Adjust controller"),
+                seg(k, &[s.t("左手柄", "Left"), s.t("右手柄", "Right")], Some(s.stick_side),
+                    |s, i| s.stick_side = i).key("stick-side")));
+        }
+        let side = s.stick_side;
+        let t = t.profile(side);
         tuning.extend([
-            item(k, s.t("摇杆滚动", "Stick scrolling"), switch(k, t.scroll_enabled, |s| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_enabled = !t.scroll_enabled; } })),
-            item(k, s.t("左摇杆滚动", "Left stick scrolling"), switch(k, t.left_stick_enabled, |s| {
-                if let Some(t) = &mut s.cfg.desktop_input_tuning { t.left_stick_enabled = !t.left_stick_enabled; }
-            })),
-            item(k, s.t("右摇杆滚动", "Right stick scrolling"), switch(k, t.right_stick_enabled, |s| {
-                if let Some(t) = &mut s.cfg.desktop_input_tuning { t.right_stick_enabled = !t.right_stick_enabled; }
-            })),
-            slider_item(k, s.t("摇杆死区", "Stick deadzone"), "p4u-stick-deadzone",t.stick_deadzone as f32,0.0..=0.8,0.05,format!("{:.0}%",t.stick_deadzone*100.0),|s,v,_| {if let Some(t)=&mut s.cfg.desktop_input_tuning {t.stick_deadzone=v as f64;}}),
-            super::curve::editor(s, k, t),
-            slider_item(k, s.t("滚动速度", "Scroll speed"), "p4u-scroll-speed", t.scroll_speed as f32, 0.1..=5.0, 0.1, format!("{:.1}×", t.scroll_speed), |s, v, _| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_speed = v as f64; } }),
-            slider_item(k, s.t("长推加速上限", "Held-stick acceleration"), "p4u-scroll-accel", t.scroll_acceleration as f32, 1.0..=10.0, 0.5, format!("{:.1}×", t.scroll_acceleration), |s, v, _| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_acceleration = v as f64; } }),
-            item(k, s.t("反转纵向滚动", "Invert vertical scrolling"), switch(k, t.invert_scroll_y, |s| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.invert_scroll_y = !t.invert_scroll_y; } })),
-            item(k, s.t("摇杆轴映射", "Stick axes"), seg(k, &[s.t("自动", "Auto"), s.t("正常", "Normal"), s.t("交换", "Swapped")], Some(match t.swap_axes { None => 0, Some(false) => 1, Some(true) => 2 }), |s, i| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.swap_axes = match i { 1 => Some(false), 2 => Some(true), _ => None }; } })),
-            slider_item(k, s.t("长按右键阈值", "Long press for right click"), "p4u-long-press", t.long_press_ms as f32, 100.0..=2000.0, 50.0, format!("{} ms", t.long_press_ms), |s, v, _| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.long_press_ms = v as u64; } }),
+            slider_item(k, s.t("摇杆死区", "Stick deadzone"), "p4u-stick-deadzone",t.stick_deadzone as f32,0.0..=0.8,0.05,format!("{:.0}%",t.stick_deadzone*100.0),move |s,v,_| {if let Some(t)=&mut s.cfg.desktop_input_tuning {t.profile_mut(side).stick_deadzone=v as f64;}}),
+            super::curve::editor(s, k, t, side),
+            slider_item(k, s.t("滚动速度", "Scroll speed"), "p4u-scroll-speed", t.scroll_speed as f32, 0.1..=5.0, 0.1, format!("{:.1}×", t.scroll_speed), move |s, v, _| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.profile_mut(side).scroll_speed = v as f64; } }),
+            slider_item(k, s.t("长推加速上限", "Held-stick acceleration"), "p4u-scroll-accel", t.scroll_acceleration as f32, 1.0..=10.0, 0.5, format!("{:.1}×", t.scroll_acceleration), move |s, v, _| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.profile_mut(side).scroll_acceleration = v as f64; } }),
+            item(k, s.t("反转纵向滚动", "Invert vertical scrolling"), switch(k, t.invert_scroll_y, move |s| { if let Some(t) = &mut s.cfg.desktop_input_tuning { let p = t.profile_mut(side); p.invert_scroll_y = !p.invert_scroll_y; } })),
+            item(k, s.t("摇杆轴映射", "Stick axes"), seg(k, &[s.t("自动", "Auto"), s.t("正常", "Normal"), s.t("交换", "Swapped")], Some(match t.swap_axes { None => 0, Some(false) => 1, Some(true) => 2 }), move |s, i| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.profile_mut(side).swap_axes = match i { 1 => Some(false), 2 => Some(true), _ => None }; } })),
         ]);
     }
     let input_hint = format!("{}\n{keyboard_note}", s.t("改键实时生效。", "Bindings apply live."));
-    let input = group(k, s.t("手柄与鼠标", "Controller & mouse"), Some(info(k, &input_hint)), input);
+    let input = group(k, s.t("手柄", "Controllers"), Some(info(k, &input_hint)), input);
     let displays = display_manager(s, k);
     let virtual_title = s.t("虚拟显示器", "Virtual displays");
 
@@ -308,7 +325,8 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
         ("desktop-displays", s.t("显示器管理", "Display management"), displays),
         ("desktop-virtual", virtual_title, virtual_displays(s, k, layer, virtual_title)),
         ("desktop-touch", s.t("多屏与触控", "Displays & touch"), settings),
-        ("desktop-input", s.t("手柄与鼠标", "Controller & mouse"), input),
+        ("desktop-mouse", s.t("鼠标", "Mouse"), mouse),
+        ("desktop-input", s.t("手柄", "Controllers"), input),
     ];
     if !tuning.is_empty() {
         let label = s.t("摇杆与滚动", "Stick & scrolling");
@@ -686,4 +704,50 @@ pub fn on_key(s: &mut Gui, ev: &rune::KeyEvent) -> bool {
         return true;
     }
     false
+}
+
+fn finish_measure(s: &mut Gui, key: Option<rune::Key>) {
+    if let Some((start, source)) = &s.measure_press && *source == key {
+        let ms = start.elapsed().as_millis();
+        s.measure_press = None;
+        if ms >= 100 {
+            s.cfg.desktop_input_tuning.get_or_insert_with(Default::default).long_press_ms = ms.min(2000) as u64;
+        }
+    }
+}
+
+fn measure_button(s: &Gui, k: &Kit) -> El {
+    let label = if s.measure_press.is_some() { s.t("松开设置", "Release to set") }
+                else { s.t("按住测量", "Hold to measure") };
+    col().w(156.).h(38.).center().radius(8.).border(1., k.c.border_base)
+        .child(text(label).font(k.ty.ui_medium).color(k.c.text_accent))
+        .key("measure-press").touch_drags_at_once().focus_on_press().role("button").focusable(true).label(label)
+        .on_window_focus(|s: &mut Gui, focused, _| { if !focused { s.measure_press = None; } })
+        .on_focus_change(|s: &mut Gui, focused, _| { if !focused { s.measure_press = None; } })
+        .on_drag(|s: &mut Gui, d: &mut Drag, _: &mut Tx| {
+            if matches!(s.measure_press, Some((_, Some(_)))) { return; }
+            if d.cancelled() || !(0.0..=d.w).contains(&d.x) || !(0.0..=d.h).contains(&d.y) {
+                s.measure_press = None;
+                return;
+            }
+            match d.phase {
+                Phase::Down => { s.measure_press.get_or_insert_with(|| (std::time::Instant::now(), None)); }
+                Phase::Move => (),
+                Phase::Up => finish_measure(s, None),
+            }
+        })
+        .on_key(|s: &mut Gui, ev, tx| {
+            if tx.key_repeat() {
+                return matches!(ev.key, rune::Key::Enter | rune::Key::Escape) || ev.key == rune::Key::Text(" ".into());
+            }
+            if ev.key == rune::Key::Escape { return s.measure_press.take().is_some(); }
+            if ev.key != rune::Key::Enter && ev.key != rune::Key::Text(" ".into()) { return false; }
+            s.measure_press.get_or_insert_with(|| (std::time::Instant::now(), Some(ev.key.clone())));
+            true
+        })
+        .on_key_up_handler(rune::KeyHandler::new(|s: &mut Gui, ev, _| {
+            if !s.measure_press.as_ref().is_some_and(|(_,key)| key.as_ref() == Some(&ev.key)) { return false; }
+            finish_measure(s, Some(ev.key.clone()));
+            true
+        }))
 }
