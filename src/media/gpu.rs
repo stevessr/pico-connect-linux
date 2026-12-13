@@ -1,7 +1,34 @@
 //! Encoder selection is independent of the compositor's capture/render device.
 use super::encoder::EncoderBackend;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// GPU routing policy across physical displays and VR.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EncoderRouting {
+    /// Use one global encoder/GPU setting for all displays and VR unless overridden.
+    #[default]
+    Global,
+    /// Route each physical display to the encoder GPU owning its connected DRM connector,
+    /// while VR independently prefers its rendering/NVENC GPU.
+    Nearest,
+}
+
+/// Explicit encoder backend + optional GPU selection for a display or VR stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncoderSelection {
+    pub backend: EncoderBackend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<String>,
+}
+
+impl EncoderSelection {
+    pub fn new(backend: EncoderBackend, gpu: Option<String>) -> Self {
+        Self { backend, gpu }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct EncoderGpu {
@@ -126,6 +153,78 @@ pub fn resolve_gpu(
     Ok((backend, device))
 }
 
+/// Resolve an explicit [`EncoderSelection`] to `(EncoderBackend, Option<device>)`.
+pub fn resolve_selection(
+    selection: &EncoderSelection,
+) -> anyhow::Result<(EncoderBackend, Option<String>)> {
+    resolve_gpu(selection.backend, selection.gpu.as_deref())
+}
+
+/// Find the GPU owning a physically connected DRM display output (`DP-1`, `HDMI-A-1`, `eDP-1`).
+pub fn display_gpu(output_name: &str) -> Option<EncoderGpu> {
+    let trimmed = output_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let gpus = encoder_gpus();
+    display_gpu_in_drm_root(Path::new("/sys/class/drm"), trimmed, &gpus)
+}
+
+/// Return the nearest smart encoder selection (`gpu.preferred()`) for a connected physical display.
+pub fn nearest_display_selection(output_name: &str) -> Option<EncoderSelection> {
+    let gpu = display_gpu(output_name)?;
+    Some(EncoderSelection {
+        backend: gpu.preferred(),
+        gpu: Some(gpu.id),
+    })
+}
+
+fn display_gpu_in_drm_root(
+    drm_root: &Path,
+    output_name: &str,
+    gpus: &[EncoderGpu],
+) -> Option<EncoderGpu> {
+    let suffix = format!("-{output_name}");
+    let entries = fs::read_dir(drm_root).ok()?;
+    let mut matches: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if name.starts_with("card") && name.ends_with(&suffix) {
+                Some(entry.path())
+            } else {
+                None
+            }
+        })
+        .collect();
+    matches.sort();
+
+    for conn_path in matches {
+        let Ok(status) = fs::read_to_string(conn_path.join("status")) else {
+            continue;
+        };
+        if status.trim() != "connected" {
+            continue;
+        }
+        let pci_id = fs::canonicalize(conn_path.join("device"))
+            .ok()
+            .or_else(|| {
+                let conn_name = conn_path.file_name()?.to_str()?;
+                let (card_name, _) = conn_name.split_once('-')?;
+                fs::canonicalize(drm_root.join(card_name).join("device")).ok()
+            })
+            .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned));
+        let Some(pci_id) = pci_id else {
+            continue;
+        };
+        if let Some(gpu) = gpus.iter().find(|g| g.id == pci_id) {
+            return Some(gpu.clone());
+        }
+    }
+    None
+}
+
 /// Count VDBOX (`vcs*`) engines on an Intel DRM render node (`/dev/dri/renderD*`).
 pub fn intel_vcs_engines(node: &str) -> usize {
     let resolved = fs::canonicalize(node).unwrap_or_else(|_| PathBuf::from(node));
@@ -230,6 +329,78 @@ mod tests {
 
         fs::write(root.join("renderD128/device/vendor"), "0x8086\n").unwrap();
         assert_eq!(intel_vcs_engines_in_drm_root(&root, "renderD128"), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn maps_connected_drm_connectors_to_physical_encoder_gpu() {
+        let root = std::env::temp_dir().join(format!(
+            "pico-drm-conn-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let nvidia_pci = root.join("pci/0000:01:00.0");
+        let intel_pci = root.join("pci/0000:00:02.0");
+        fs::create_dir_all(&nvidia_pci).unwrap();
+        fs::create_dir_all(&intel_pci).unwrap();
+
+        let drm = root.join("drm");
+        fs::create_dir_all(drm.join("card0")).unwrap();
+        fs::create_dir_all(drm.join("card1")).unwrap();
+        std::os::unix::fs::symlink(&nvidia_pci, drm.join("card0/device")).unwrap();
+        std::os::unix::fs::symlink(&intel_pci, drm.join("card1/device")).unwrap();
+
+        for (conn, status, link_dev) in [
+            ("card0-DP-1", "connected\n", true),
+            ("card0-HDMI-A-1", "connected\n", false), // falls back to card0/device
+            ("card0-eDP-2", "disconnected\n", true),
+            ("card1-eDP-1", "connected\n", true),
+        ] {
+            let dir = drm.join(conn);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("status"), status).unwrap();
+            if link_dev {
+                let target = if conn.starts_with("card0") {
+                    &nvidia_pci
+                } else {
+                    &intel_pci
+                };
+                std::os::unix::fs::symlink(target, dir.join("device")).unwrap();
+            }
+        }
+
+        let gpus = vec![
+            EncoderGpu {
+                id: "0000:00:02.0".into(),
+                node: "/dev/dri/renderD128".into(),
+                label: "Intel".into(),
+                vendor: 0x8086,
+            },
+            EncoderGpu {
+                id: "0000:01:00.0".into(),
+                node: "/dev/dri/renderD129".into(),
+                label: "NVIDIA".into(),
+                vendor: 0x10de,
+            },
+        ];
+
+        assert_eq!(
+            display_gpu_in_drm_root(&drm, "DP-1", &gpus).unwrap().preferred(),
+            EncoderBackend::Nvenc
+        );
+        assert_eq!(
+            display_gpu_in_drm_root(&drm, "HDMI-A-1", &gpus).unwrap().id,
+            "0000:01:00.0"
+        );
+        assert_eq!(
+            display_gpu_in_drm_root(&drm, "eDP-1", &gpus).unwrap().preferred(),
+            EncoderBackend::Qsv
+        );
+        assert!(display_gpu_in_drm_root(&drm, "eDP-2", &gpus).is_none());
+        assert!(display_gpu_in_drm_root(&drm, "virtual-1", &gpus).is_none());
         let _ = fs::remove_dir_all(&root);
     }
 }

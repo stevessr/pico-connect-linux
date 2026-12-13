@@ -2010,3 +2010,128 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+pub(super) fn bench_qsv_stream(
+    label: &str,
+    src_w: u32,
+    src_h: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    duration: Duration,
+) -> Result<(f64, u64, u64, u64)> {
+    use super::gbm::{
+        DRM_FORMAT_XRGB8888, GbmDevice, I915_FORMAT_MOD_4_TILED, I915_FORMAT_MOD_Y_TILED,
+    };
+    use crate::proto::ps_rpc::package_config::PackageType;
+    use std::os::fd::AsFd;
+
+    let (_, device) =
+        crate::media::gpu::resolve_gpu(crate::media::encoder::EncoderBackend::Qsv, None)?;
+    let node = device.as_deref().context("missing Intel render node")?;
+    let gbm = GbmDevice::open_path(node)?;
+    let cfg = VideoEncoderConfig {
+        width,
+        height,
+        device: device.clone(),
+        fps,
+        bitrate_kbps: 20_000,
+        codec: VideoCodecType::KH265,
+        bit_depth_10: false,
+        ..Default::default()
+    };
+    let mode = fast_mode(&cfg, 0);
+    let bo0 = if mode.tiled {
+        gbm.alloc_with_modifiers(src_w, src_h, DRM_FORMAT_XRGB8888, &[I915_FORMAT_MOD_4_TILED, I915_FORMAT_MOD_Y_TILED])
+            .or_else(|_| gbm.alloc_linear(src_w, src_h, DRM_FORMAT_XRGB8888))?
+    } else {
+        gbm.alloc_linear(src_w, src_h, DRM_FORMAT_XRGB8888)?
+    };
+    let bo1 = if mode.tiled {
+        gbm.alloc_with_modifiers(src_w, src_h, DRM_FORMAT_XRGB8888, &[I915_FORMAT_MOD_4_TILED, I915_FORMAT_MOD_Y_TILED])
+            .or_else(|_| gbm.alloc_linear(src_w, src_h, DRM_FORMAT_XRGB8888))?
+    } else {
+        gbm.alloc_linear(src_w, src_h, DRM_FORMAT_XRGB8888)?
+    };
+    let bos_ref = [&bo0, &bo1];
+
+    let (ctrl, _) = mpsc::channel(1);
+    let (tx, mut rx) = mpsc::channel(32);
+    let sender = PeerSender::new(ctrl, tx, "qsv-hybrid-bench".into(), false);
+    let (_quit, stop) = watch::channel(false);
+    let mut index = 1u32;
+    let mut encoder = Encoder::open(&cfg, 0, 0, mode.low_power, mode.tile_cols)?;
+    let mut pipeline = Some(Pipeline::start(
+        &encoder,
+        sender,
+        Arc::new(AtomicU8::new(5)),
+        stop,
+        VideoPacketFormat {
+            kind: PackageType::KDynamicExtension,
+            legacy_dynamic: false,
+        },
+        VideoCodecType::KH265,
+        index,
+    )?);
+
+    let interval = Duration::from_nanos(1_000_000_000 / u64::from(fps));
+    let mut lats = Vec::with_capacity((fps as usize) * 4);
+    let mut in_flight_submit: Option<Instant> = None;
+    let start = Instant::now();
+    let mut idx = 0u64;
+    while start.elapsed() < duration {
+        let due = start + interval.mul_f64(idx as f64);
+        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(wait);
+        }
+        let f_start = Instant::now();
+        let slot = (idx & 1) as usize;
+        encoder.sync_slot(slot)?;
+        let bo = bos_ref[slot];
+        let frame = QsvFrame {
+            slot,
+            allocation: (slot as u64) + 1,
+            fd: bo.fd.as_fd(),
+            width: src_w,
+            height: src_h,
+            stride: bo.stride,
+            fourcc: DRM_FORMAT_XRGB8888,
+            modifier: bo.modifier,
+        };
+        let vpp_t0 = Instant::now();
+        let surf = encoder.vpp(&frame)?;
+        let vpp_us = vpp_t0.elapsed().as_micros();
+        if let Some(prev_t0) = in_flight_submit.take() {
+            let done = pipeline.as_ref().unwrap().wait()?;
+            anyhow::ensure!(done.produced, "{label} dropped frame");
+            lats.push(done.finished_at.saturating_duration_since(prev_t0).as_micros() as u64);
+        }
+        pipeline.as_ref().unwrap().submit(EncodeJob {
+            surface: Some(surf),
+            channel: 5,
+            idr: idx == 0,
+            fps,
+            vpp_us: vpp_us as u64,
+        })?;
+        in_flight_submit = Some(f_start);
+        while rx.try_recv().is_ok() {}
+        idx += 1;
+    }
+    if let Some(prev_t0) = in_flight_submit.take() {
+        let done = pipeline.as_ref().unwrap().wait()?;
+        anyhow::ensure!(done.produced, "{label} dropped final frame");
+        lats.push(done.finished_at.saturating_duration_since(prev_t0).as_micros() as u64);
+    }
+    while rx.try_recv().is_ok() {}
+    let elapsed = start.elapsed().as_secs_f64();
+    index = pipeline.take().unwrap().finish();
+    let _ = index;
+    lats.sort_unstable();
+    let achieved = lats.len() as f64 / elapsed;
+    let avg = lats.iter().sum::<u64>() / lats.len().max(1) as u64;
+    let p95 = lats[lats.len() * 95 / 100];
+    let max = *lats.last().unwrap_or(&0);
+    eprintln!("{label} QSV: fps={achieved:.2} lat_avg_us={avg} p95_us={p95} max_us={max}");
+    Ok((achieved, avg, p95, max))
+}

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -14,6 +15,7 @@ use pico_connect_linux::desktop::virtual_display::{
 };
 use pico_connect_linux::i18n::Locale;
 use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
+use pico_connect_linux::media::gpu::{EncoderRouting, EncoderSelection};
 use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
 use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
 use pico_connect_linux::runtime::{NetworkPriority, RuntimeState, start_server_runtime};
@@ -46,6 +48,54 @@ enum EncoderArg {
     Vaapi,
     Qsv,
     Software,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum EncoderRoutingArg {
+    Global,
+    Nearest,
+}
+
+fn parse_backend_name(raw: &str) -> Result<EncoderBackend, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(EncoderBackend::Auto),
+        "nvenc" => Ok(EncoderBackend::Nvenc),
+        "vaapi" => Ok(EncoderBackend::Vaapi),
+        "qsv" => Ok(EncoderBackend::Qsv),
+        "software" | "sw" => Ok(EncoderBackend::Software),
+        other => Err(format!("unknown encoder backend '{other}' (expected auto, nvenc, qsv, vaapi, software)")),
+    }
+}
+
+fn parse_encoder_selection(raw: &str) -> Result<EncoderSelection, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("encoder selection cannot be empty".into());
+    }
+    let (backend_str, gpu) = match trimmed.split_once(':') {
+        Some((b, g)) => {
+            let gpu = g.trim();
+            if gpu.is_empty() {
+                return Err(format!("missing GPU after ':' in '{raw}'"));
+            }
+            (b, Some(gpu.to_owned()))
+        }
+        None => (trimmed, None),
+    };
+    let backend = parse_backend_name(backend_str)?;
+    Ok(EncoderSelection::new(backend, gpu))
+}
+
+fn parse_display_encoder(raw: &str) -> Result<(String, EncoderSelection), String> {
+    let (output, spec) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("expected OUTPUT=BACKEND[:GPU], got '{raw}'"))?;
+    let output = output.trim();
+    if output.is_empty() {
+        return Err(format!("missing display output name before '=' in '{raw}'"));
+    }
+    let sel = parse_encoder_selection(spec)?;
+    Ok((output.to_owned(), sel))
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -124,6 +174,18 @@ struct Args {
     /// Encoding GPU PCI address (0000:00:02.0) or DRM node (/dev/dri/renderD128)
     #[arg(long)]
     encoder_gpu: Option<String>,
+
+    /// GPU routing policy across physical displays and VR (global = one GPU for all; nearest = per-display DRM GPU + independent VR GPU)
+    #[arg(long, value_enum, default_value_t = EncoderRoutingArg::Global)]
+    encoder_routing: EncoderRoutingArg,
+
+    /// Per-display encoder/GPU override as OUTPUT=BACKEND[:GPU] (repeatable, e.g. HDMI-A-1=nvenc, eDP-1=qsv:0000:00:02.0)
+    #[arg(long = "display-encoder", value_name = "OUTPUT=BACKEND[:GPU]", value_parser = parse_display_encoder)]
+    display_encoder: Vec<(String, EncoderSelection)>,
+
+    /// Independent VR encoder/GPU override as BACKEND[:GPU] (e.g. nvenc, qsv:0000:00:02.0, auto)
+    #[arg(long, value_name = "BACKEND[:GPU]", value_parser = parse_encoder_selection)]
+    vr_encoder: Option<EncoderSelection>,
 
     /// Desktop capture backend
     #[arg(long, value_enum, default_value_t = CaptureArg::Auto)]
@@ -464,6 +526,9 @@ const ZH_CN_ARG_HELP: &[(&str, &str)] = &[
     ("codec", "视频编码格式（默认 H.265 / HEVC，以获得清晰的高分辨率 VR 与桌面画质）"),
     ("encoder", "硬件/软件编码器后端"),
     ("encoder_gpu", "编码显卡 PCI 地址（0000:00:02.0）或 DRM 节点（/dev/dri/renderD128）"),
+    ("encoder_routing", "多显卡调度策略（global = 全局统一；nearest = 按显示器物理接口就近分配，VR 独立使用渲染卡）"),
+    ("display_encoder", "按显示器单独指定编码器与显卡，格式为 OUTPUT=BACKEND[:GPU]（可重复，例如 HDMI-A-1=nvenc、eDP-1=qsv:0000:00:02.0）"),
+    ("vr_encoder", "独立指定 VR 编码器与显卡，格式为 BACKEND[:GPU]（例如 nvenc、qsv:0000:00:02.0、auto）"),
     ("capture", "桌面捕获后端"),
     ("primary_display", "主显示器输出名称（例如 eDP-1、DP-1、HDMI-A-1；在 niri/DRM 上默认使用内置 eDP-* 显示器）"),
     ("package", "视频分包模式"),
@@ -739,6 +804,12 @@ async fn main() -> anyhow::Result<()> {
             EncoderArg::Software => EncoderBackend::Software,
         },
         encoder_gpu: args.encoder_gpu,
+        encoder_routing: match args.encoder_routing {
+            EncoderRoutingArg::Global => EncoderRouting::Global,
+            EncoderRoutingArg::Nearest => EncoderRouting::Nearest,
+        },
+        display_encoders: args.display_encoder.into_iter().collect::<BTreeMap<_, _>>(),
+        vr_encoder: args.vr_encoder,
         capture_source: match args.capture {
             CaptureArg::Auto => CaptureSource::Auto,
             CaptureArg::X11 => CaptureSource::X11,
@@ -1100,5 +1171,45 @@ mod tests {
                 "completion script for {shell:?} missing binary name"
             );
         }
+    }
+
+    #[test]
+    fn cli_encoder_routing_and_overrides_parse_correctly() {
+        let args = Args::try_parse_from([
+            "pico-connect-linux",
+            "--encoder-routing",
+            "nearest",
+            "--display-encoder",
+            "HDMI-A-1=nvenc",
+            "--display-encoder",
+            "eDP-1=qsv:0000:00:02.0",
+            "--vr-encoder",
+            "nvenc:/dev/dri/renderD129",
+        ])
+        .unwrap();
+        assert!(matches!(args.encoder_routing, EncoderRoutingArg::Nearest));
+        assert_eq!(args.display_encoder.len(), 2);
+        assert_eq!(args.display_encoder[0].0, "HDMI-A-1");
+        assert_eq!(
+            args.display_encoder[0].1,
+            EncoderSelection::new(EncoderBackend::Nvenc, None)
+        );
+        assert_eq!(args.display_encoder[1].0, "eDP-1");
+        assert_eq!(
+            args.display_encoder[1].1,
+            EncoderSelection::new(EncoderBackend::Qsv, Some("0000:00:02.0".into()))
+        );
+        assert_eq!(
+            args.vr_encoder,
+            Some(EncoderSelection::new(
+                EncoderBackend::Nvenc,
+                Some("/dev/dri/renderD129".into())
+            ))
+        );
+
+        assert!(Args::try_parse_from(["pico-connect-linux", "--display-encoder", "HDMI-A-1"]).is_err());
+        assert!(Args::try_parse_from(["pico-connect-linux", "--display-encoder", "=nvenc"]).is_err());
+        assert!(Args::try_parse_from(["pico-connect-linux", "--vr-encoder", "qsv:"]).is_err());
+        assert!(Args::try_parse_from(["pico-connect-linux", "--vr-encoder", "bogus"]).is_err());
     }
 }

@@ -14,6 +14,7 @@
 #include "third_party/nvEncodeAPI.h"
 #include "cuda_timeline_abi.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -189,6 +190,10 @@ public:
         if (buf_size < eye_stride_bytes * session_count) {
             PopCtx();
             return fail("external buffer smaller than encoder input");
+        }
+        if (desktop_pitch_ && !desktop_counted_) {
+            DesktopSessionCount().fetch_add(1, std::memory_order_relaxed);
+            desktop_counted_ = true;
         }
 
         for (int eye = 0; eye < session_count; ++eye) {
@@ -376,7 +381,29 @@ public:
         PopCtx();return ok;
     }
 
-    // Synchronous single-eye path (also used by the native desktop encoder).
+    // Zero-copy desktop path: invoke `consume(BitstreamView)` directly while
+    // `nvEncLockBitstream` holds the host-visible NVENC output buffer, avoiding
+    // an intermediate `std::vector<uint8_t>` copy per frame.
+    template <typename Consumer>
+    bool WithDesktopBitstream(bool force_idr, bool snapshot, Consumer&& consume) {
+        if (!ready_ || !desktop_pitch_ ||
+            (snapshot && !snapshot_registered_) || !PushCtx()) {
+            return false;
+        }
+        PendingEye pending{};
+        const bool submitted = SubmitEye(0, force_idr, pending, snapshot);
+        LockedEye locked{};
+        bool ok = LockEye(0, submitted, locked);
+        if (ok) {
+            try { consume(locked.view); }
+            catch (...) { ok = false; }
+        }
+        const bool retired = RetireEye(0, pending, locked);
+        PopCtx();
+        return ok && retired;
+    }
+
+    // Synchronous single-eye path (also used by compatibility callers).
     bool EncodeEye(int eye, bool force_idr, std::vector<uint8_t>& out_nal, bool& out_is_idr, bool snapshot=false) {
         out_nal.clear();
         out_is_idr = false;
@@ -504,6 +531,10 @@ public:
                 pfn_cu_ctx_destroy_(cu_ctx_);
             }
             cu_ctx_ = nullptr;
+        }
+        if (desktop_counted_) {
+            DesktopSessionCount().fetch_sub(1, std::memory_order_relaxed);
+            desktop_counted_ = false;
         }
         ready_ = false;
         width_ = 0;
@@ -684,13 +715,23 @@ private:
         }
         // P1 + ULTRA_LOW_LATENCY finishes 2x 1600x1600 HEVC eyes in ~3.8 ms (rock-solid 90.0 FPS);
         // P4 + Spatial AQ took ~9.7 ms for 2 eyes, blowing the 11.1 ms 90 Hz budget and dropping to 84 FPS.
-        GUID preset_guid = desktop_pitch_ ? NV_ENC_PRESET_P3_GUID : NV_ENC_PRESET_P1_GUID;
-        // Keep P3 as the quality default; latency/power-sensitive desktops may
-        // explicitly pick P2 or P1. Never affect the SteamVR preset.
+        // For desktop streams, default to P1 on high-FPS (>60 Hz) or multi-display workloads and
+        // P2 on single <=60 Hz desktops; PICO_DESKTOP_NVENC_PRESET overrides explicitly (p1/p2/p3/p4).
+        // Never affect the SteamVR preset.
+        const uint32_t safe_fps = fps > 0 ? fps : 90;
+        GUID preset_guid = NV_ENC_PRESET_P1_GUID;
         if (desktop_pitch_) {
+            const uint32_t active_desktops = DesktopSessionCount().load(std::memory_order_relaxed);
+            preset_guid = (safe_fps > 60u || active_desktops > 1u)
+                ? NV_ENC_PRESET_P1_GUID
+                : NV_ENC_PRESET_P2_GUID;
             const char* preset = std::getenv("PICO_DESKTOP_NVENC_PRESET");
-            if (preset && std::strcmp(preset, "p1") == 0) preset_guid = NV_ENC_PRESET_P1_GUID;
-            else if (preset && std::strcmp(preset, "p2") == 0) preset_guid = NV_ENC_PRESET_P2_GUID;
+            if (preset) {
+                if (std::strcmp(preset, "p1") == 0 || std::strcmp(preset, "P1") == 0) preset_guid = NV_ENC_PRESET_P1_GUID;
+                else if (std::strcmp(preset, "p2") == 0 || std::strcmp(preset, "P2") == 0) preset_guid = NV_ENC_PRESET_P2_GUID;
+                else if (std::strcmp(preset, "p3") == 0 || std::strcmp(preset, "P3") == 0) preset_guid = NV_ENC_PRESET_P3_GUID;
+                else if (std::strcmp(preset, "p4") == 0 || std::strcmp(preset, "P4") == 0) preset_guid = NV_ENC_PRESET_P4_GUID;
+            }
         }
         NV_ENC_TUNING_INFO tuning = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
 
@@ -709,7 +750,6 @@ private:
 
         NV_ENC_CONFIG enc_cfg = preset_cfg.presetCfg;
         enc_cfg.version = NV_ENC_CONFIG_VER;
-        const uint32_t safe_fps = fps > 0 ? fps : 90;
         // 4s GOP (on-demand force-IDR handles packet loss instantly) + 2-frame VBV prevents
         // 1 Hz IDR QP pulsing/blurring on detailed VR floors while keeping latency < 1 frame.
         enc_cfg.gopLength = safe_fps * 4u;
@@ -724,8 +764,10 @@ private:
         if (desktop_pitch_) {
             enc_cfg.rcParams.enableLookahead = 0;
             enc_cfg.rcParams.lookaheadDepth = 0;
-            enc_cfg.rcParams.enableAQ = 1;
-            enc_cfg.rcParams.aqStrength = 6;
+            const char* aq = std::getenv("PICO_DESKTOP_NVENC_AQ");
+            const bool want_aq = aq && std::strcmp(aq, "1") == 0;
+            enc_cfg.rcParams.enableAQ = want_aq ? 1 : 0;
+            enc_cfg.rcParams.aqStrength = want_aq ? 6 : 0;
             enc_cfg.rcParams.enableTemporalAQ = 0;
         }
 
@@ -779,12 +821,22 @@ private:
         init_params.maxEncodeWidth = w;
         init_params.maxEncodeHeight = h;
         init_params.tuningInfo = tuning;
+        if (desktop_pitch_ && (codec == kCodecH265 || codec == kCodecAv1)) {
+            const char* split = std::getenv("PICO_DESKTOP_NVENC_SPLIT");
+            if (!split || std::strcmp(split, "0") != 0) {
+                init_params.splitEncodeMode = NV_ENC_SPLIT_AUTO_FORCED_MODE;
+            }
+        }
 
         s.enc_cfg = enc_cfg;
         s.init_params = init_params;
         s.init_params.encodeConfig = &s.enc_cfg;
 
         st = nv_fns_.nvEncInitializeEncoder(s.encoder, &s.init_params);
+        if (st != NV_ENC_SUCCESS && s.init_params.splitEncodeMode != NV_ENC_SPLIT_AUTO_MODE) {
+            s.init_params.splitEncodeMode = NV_ENC_SPLIT_AUTO_MODE;
+            st = nv_fns_.nvEncInitializeEncoder(s.encoder, &s.init_params);
+        }
         if (st != NV_ENC_SUCCESS) {
             if (err_out) {
                 char buf[96];
@@ -882,7 +934,13 @@ private:
     NV_ENCODE_API_FUNCTION_LIST nv_fns_{};
     EyeSession eyes_[2]{};
 
+    static std::atomic<uint32_t>& DesktopSessionCount() {
+        static std::atomic<uint32_t> count{0};
+        return count;
+    }
+
     bool ready_ = false;
+    bool desktop_counted_ = false;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     uint32_t fps_ = 0;

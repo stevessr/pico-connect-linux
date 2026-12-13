@@ -1314,4 +1314,82 @@ mod tests {
         assert!(rt.find("jump-stream-picture").is_none());
         assert!(rt.find("index-Logs").is_none());
     }
+
+    #[test]
+    fn nearest_routing_and_per_display_vr_overrides_update_config_and_persist() {
+        use pico_connect_linux::media::encoder::EncoderBackend;
+        use pico_connect_linux::media::encoder_probe::{DeviceChoices, EncoderChoice, Format};
+        use pico_connect_linux::media::gpu::EncoderRouting;
+
+        let mut rt = scene("stream-qsv");
+        rt.state.cfg.encoder_backend = EncoderBackend::Nvenc;
+        rt.state.encoder_picker.devices = Some(vec![
+            DeviceChoices {
+                id: Some("0000:01:00.0".into()),
+                label: "NVIDIA RTX 4070".into(),
+                encoders: vec![EncoderChoice {
+                    backend: EncoderBackend::Nvenc,
+                    formats: vec![Format::ALL[1]],
+                }],
+            },
+            DeviceChoices {
+                id: Some("0000:00:02.0".into()),
+                label: "Intel UHD".into(),
+                encoders: vec![EncoderChoice {
+                    backend: EncoderBackend::Qsv,
+                    formats: vec![Format::ALL[1]],
+                }],
+            },
+        ]);
+        settle(&mut rt);
+        assert!(rt.find("qsv-matrix").is_none());
+
+        // Switching to Nearest GPU reveals QSV options even when global is Nvenc, and marks pending restart.
+        rt.click("encoder-routing/segment1");
+        settle(&mut rt);
+        assert_eq!(rt.state.cfg.encoder_routing, EncoderRouting::Nearest);
+        assert!(rt.find("qsv-matrix").is_some());
+        assert_eq!(rt.state.pending_groups(), ["Encoding & packets"]);
+
+        // Select an independent VR GPU override.
+        rt.click("vr-encoder-trigger");
+        settle(&mut rt);
+        rt.click("vr-encoder-option-nvenc:0000:01:00.0");
+        settle(&mut rt);
+        assert_eq!(
+            rt.state.cfg.vr_encoder.as_ref().map(|e| (e.backend, e.gpu.as_deref())),
+            Some((EncoderBackend::Nvenc, Some("0000:01:00.0")))
+        );
+
+        // Select a per-display override for a physical display present in `scene("p4u")` / displays_edit.
+        assert!(rt.find("display-encoder-DP-2-trigger").is_some());
+        rt.click("display-encoder-DP-2-trigger");
+        settle(&mut rt);
+        rt.click("display-encoder-DP-2-option-qsv:0000:00:02.0");
+        settle(&mut rt);
+        assert_eq!(
+            rt.state
+                .cfg
+                .display_encoders
+                .get("DP-2")
+                .map(|e| (e.backend, e.gpu.as_deref())),
+            Some((EncoderBackend::Qsv, Some("0000:00:02.0")))
+        );
+
+        // Round-trip through Settings capture & apply.
+        let saved = settings::Settings::capture(&rt.state);
+        rt.state.cfg.encoder_routing = EncoderRouting::Global;
+        rt.state.cfg.vr_encoder = None;
+        rt.state.cfg.display_encoders.clear();
+        saved.apply(&mut rt.state);
+        assert_eq!(rt.state.cfg.encoder_routing, EncoderRouting::Nearest);
+        assert_eq!(
+            rt.state.cfg.vr_encoder.as_ref().map(|e| e.backend),
+            Some(EncoderBackend::Nvenc)
+        );
+        assert_eq!(
+            rt.state.cfg.display_encoders.get("DP-2").map(|e| e.backend),
+            Some(EncoderBackend::Qsv)
+        );
+    }
 }

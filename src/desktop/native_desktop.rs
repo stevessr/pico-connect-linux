@@ -4,7 +4,7 @@
 use std::ffi::c_void;
 use std::os::fd::{IntoRawFd, BorrowedFd};
 use std::collections::HashMap;
-use std::sync::{Arc, atomic::{AtomicBool, AtomicU8, Ordering}};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use tokio::sync::{mpsc, watch};
@@ -23,6 +23,8 @@ pub(super) struct PwFrame {
     pub(super) stride: u32, pub(super) fourcc: u32, pub(super) modifier: u64, pub(super) offset: u32,
     pub(super) fd: i32, pub(super) damage: i32,
 }
+type PicoNvencBitstreamCb = unsafe extern "C" fn(*const u8, usize, i32, *mut c_void);
+
 unsafe extern "C" {
     fn pico_pw_open(fd: i32, node: u32, fps: u32,
         bgra: *const u64, bgra_count: usize, rgba: *const u64, rgba_count: usize) -> *mut c_void;
@@ -37,12 +39,75 @@ unsafe extern "C" {
         active_w: u32, src_w: u32, src_h: u32, src_pitch: u32, transform: u32,
         is_rgb: u32, invert_y: u32, slot:u32) -> i32;
     fn pico_nvenc_bitrate(p: *mut c_void, kbps: u32) -> i32;
-    fn pico_nvenc_frame(p: *mut c_void, idr: i32, data: *mut *const u8, len: *mut usize) -> i32;
     fn pico_nvenc_import_slot(p:*mut c_void,fd:i32,allocation:u64,bytes:u64)->i32;
     fn pico_nvenc_enable_snapshot(p:*mut c_void)->i32;
     fn pico_nvenc_copy_snapshot(p:*mut c_void)->i32;
+    fn pico_nvenc_encode_cb(p: *mut c_void, slot: u32, idr: i32, cb: PicoNvencBitstreamCb, user: *mut c_void) -> i32;
+    #[cfg(test)]
     fn pico_nvenc_slot_frame(p:*mut c_void,slot:u32,idr:i32,data:*mut *const u8,len:*mut usize)->i32;
     fn pico_nvenc_close(p: *mut c_void);
+}
+
+struct EncodedAuState {
+    package: VideoPacketFormat,
+    frame_index: u32,
+    codec: VideoCodecType,
+    pkt: Option<bytes::Bytes>,
+    keyframe: bool,
+    too_large: bool,
+}
+
+unsafe extern "C" fn on_nvenc_bitstream(
+    data: *const u8,
+    len: usize,
+    _nv_idr: i32,
+    user: *mut c_void,
+) {
+    let state = unsafe { &mut *(user.cast::<EncodedAuState>()) };
+    if data.is_null() || len == 0 || len > 16 * 1024 * 1024 {
+        state.too_large = len > 16 * 1024 * 1024;
+        return;
+    }
+    let au = unsafe { std::slice::from_raw_parts(data, len) };
+    state.keyframe = is_keyframe_au(state.codec, au);
+    state.pkt = Some(package_desktop_au_slice(state.package, state.frame_index, au));
+}
+
+fn encode_nvenc_slot(
+    ptr: *mut c_void,
+    slot: u32,
+    idr: bool,
+    package: VideoPacketFormat,
+    frame_index: u32,
+    codec: VideoCodecType,
+) -> Result<(bytes::Bytes, bool)> {
+    let mut state = EncodedAuState {
+        package,
+        frame_index,
+        codec,
+        pkt: None,
+        keyframe: false,
+        too_large: false,
+    };
+    let rc = unsafe {
+        pico_nvenc_encode_cb(
+            ptr,
+            slot,
+            i32::from(idr),
+            on_nvenc_bitstream,
+            (&raw mut state).cast(),
+        )
+    };
+    if rc == 0 || state.too_large {
+        bail!("{}", crate::i18n::tr("native NVENC failed to produce a complete access unit", "原生 NVENC 未能生成完整访问单元"));
+    }
+    let pkt = state.pkt.ok_or_else(|| {
+        anyhow::anyhow!("{}", crate::i18n::tr("native NVENC failed to produce a complete access unit", "原生 NVENC 未能生成完整访问单元"))
+    })?;
+    if idr && !state.keyframe {
+        bail!("{}", crate::i18n::tr("NVENC failed forced IDR", "NVENC 未能生成强制 IDR 帧"));
+    }
+    Ok((pkt, state.keyframe))
 }
 struct Capture(*mut c_void);
 impl Drop for Capture { fn drop(&mut self) { unsafe { pico_pw_close(self.0) } } }
@@ -73,23 +138,14 @@ impl Pipeline {
             let ptr=address as *mut c_void;
             while let Ok(job)=rx.recv(){
                 let start=Instant::now();
-                let mut data=std::ptr::null();let mut len=0;
-                let rc=unsafe{pico_nvenc_slot_frame(ptr,job.slot as u32,i32::from(job.idr),&mut data,&mut len)};
+                let encoded = encode_nvenc_slot(ptr, job.slot as u32, job.idr, package, job.index, codec);
                 let elapsed_us=start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-                let result=if rc==0 || data.is_null() || len==0 || len>16*1024*1024 {
-                    Err(anyhow::anyhow!("NVENC slot encode failed"))
-                }else{
-                    let au=unsafe{std::slice::from_raw_parts(data,len)};
-                    let keyframe=is_keyframe_au(codec,au);
-                    if job.idr && !keyframe {Err(anyhow::anyhow!("NVENC slot did not emit forced IDR"))}
-                    else {
-                        let pkt=package_desktop_au_slice(package,job.index,au);
-                        let bytes=pkt.len() as u64;
-                        let accepted=!*stop.borrow() && channel.load(Ordering::Acquire)==job.channel &&
-                            sender.try_send_native_desktop_frame(job.channel,pkt,keyframe,job.fps);
-                        Ok(EncodeDone{channel:job.channel,keyframe,accepted,bytes,elapsed_us,conversion_us:job.conversion_us,snapshot_us:job.snapshot_us})
-                    }
-                };
+                let result = encoded.map(|(pkt, keyframe)| {
+                    let bytes = pkt.len() as u64;
+                    let accepted = !*stop.borrow() && channel.load(Ordering::Acquire) == job.channel &&
+                        sender.try_send_native_desktop_frame(job.channel, pkt, keyframe, job.fps);
+                    EncodeDone{channel:job.channel,keyframe,accepted,bytes,elapsed_us,conversion_us:job.conversion_us,snapshot_us:job.snapshot_us}
+                });
                 if done_tx.send(result).is_err(){break;}
             }
         })?;
@@ -104,6 +160,13 @@ impl Pipeline {
             Ok(r)=>r.map(Some),
             Err(std::sync::mpsc::TryRecvError::Empty)=>Ok(None),
             Err(std::sync::mpsc::TryRecvError::Disconnected)=>bail!("NVENC reader stopped"),
+        }
+    }
+    fn poll_timeout(&self, timeout: Duration) -> Result<Option<EncodeDone>> {
+        match self.done.recv_timeout(timeout) {
+            Ok(r) => r.map(Some),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => bail!("NVENC reader stopped"),
         }
     }
 }
@@ -159,10 +222,11 @@ impl Worker {
             bail!("{}", crate::i18n::tr("native NVENC initialization failed", "原生 NVENC 初始化失败"));
         }
         // Two independent Vulkan/CUDA/NVENC allocations, no GPU snapshot
-        // copy. If external import fails, retain the existing copied pipeline.
-        // "copy" permits A/B tests; disabled remains the established serial path.
-        let mode=std::env::var("PICO_DESKTOP_PIPELINE").unwrap_or_default();
-        let want_pipeline=mode=="1" || mode=="zero-copy" || mode=="copy";
+        // copy. Overlap conversion + NVENC by default for maximum throughput;
+        // "0" / "off" / "serial" restores the synchronous path, and "copy"
+        // permits A/B tests.
+        let mode = std::env::var("PICO_DESKTOP_PIPELINE").unwrap_or_default();
+        let want_pipeline = !matches!(mode.as_str(), "0" | "off" | "serial" | "false");
         if want_pipeline && mode!="copy" && vk.buf_size<=64*1024*1024 {
             match VulkanNv12Stream::new(ctx.clone(),self.cfg.width,self.cfg.height,self.pad) {
                 Ok((mut second,fd))=>{
@@ -204,9 +268,11 @@ impl Worker {
                     self.dma && bgra.contains(&0), self.dma && rgba.contains(&0))?)
             }
         };
+        static NVENC_STREAM_SEQ: AtomicU64 = AtomicU64::new(0);
+        let stream_seq = NVENC_STREAM_SEQ.fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
         let mut last_encode = started - Duration::from_secs(2);
-        let mut last_idr = last_encode;
+        let mut last_idr = started - Duration::from_secs(2) + Duration::from_millis((stream_seq % 4) * 750);
         let mut last_abr = started;
         let mut damage = DamageTracker::default();
         let mut cached = false;
@@ -254,10 +320,19 @@ impl Worker {
         let mut budget_percent = 100;
         let mut budget_checked = started.checked_sub(Duration::from_secs(1)).unwrap_or(started);
         let dynamic_refresh=std::env::var_os("PICO_DESKTOP_DYNAMIC_REFRESH").is_none_or(|v|v!="0");
-        let (rates,vrr_supported,vrr_enabled)=match &self.source{
-            Source::Wayland(name)=>super::niri::Layout::query().ok().and_then(|l|l.refresh_capabilities(name)).unwrap_or_default(),
-            Source::PipeWire(_)=>(vec![],false,false),
+        let (rates, vrr_supported, vrr_enabled, output_refresh_mhz) = match &self.source {
+            Source::Wayland(name) => super::niri::Layout::query()
+                .ok()
+                .map(|l| {
+                    let (rates, vrr_sup, vrr_en) = l.refresh_capabilities(name).unwrap_or_default();
+                    (rates, vrr_sup, vrr_en, l.output_refresh_mhz(name))
+                })
+                .unwrap_or_default(),
+            Source::PipeWire(_) => (vec![], false, false, None),
         };
+        if let ActiveCapture::Wayland(w) = &mut cap {
+            w.set_output_refresh_mhz(output_refresh_mhz);
+        }
         let mut refresh=RefreshGovernor::new(self.cfg.fps,&rates);
         debug!(%output,?rates,vrr_supported,vrr_enabled,dynamic_refresh,"{}", crate::i18n::tr("desktop refresh capabilities", "桌面刷新率支持情况"));
         let partial_damage = damage_enabled && std::env::var_os("PICO_DESKTOP_PARTIAL_DAMAGE").is_none_or(|v| v != "0");
@@ -306,7 +381,15 @@ impl Worker {
             let pacing_delay = if (adaptive_gpu || dynamic_refresh) && cached && matches!(&cap, ActiveCapture::PipeWire(_)) {
                 pacing.capture_delay(last_conversion_start.elapsed(), shared_cap)
             } else { Duration::ZERO };
-            let (ready, inverted) = if dirty && (pending_before || in_flight) {
+            let mut completed_done = None;
+            let (ready, inverted) = if dirty && in_flight {
+                capture_deferred += 1;
+                completed_done = pipeline.as_ref().expect("pipeline active").poll_timeout(Duration::from_millis(5))?;
+                if completed_done.is_none() {
+                    continue;
+                }
+                (false, false)
+            } else if dirty && pending_before {
                 capture_deferred += 1;
                 std::thread::sleep(Duration::from_millis(1));
                 (false, false)
@@ -444,7 +527,11 @@ impl Worker {
             }
             if !cached && started.elapsed() > Duration::from_secs(5) { bail!("{}", crate::i18n::tr("native desktop capture startup timed out", "原生桌面采集启动超时")); }
             if in_flight {
-                let Some(done)=pipeline.as_ref().expect("pipeline active").poll()? else {continue;};
+                let done = match completed_done.take() {
+                    Some(done) => Some(done),
+                    None => pipeline.as_ref().expect("pipeline active").poll()?,
+                };
+                let Some(done) = done else { continue; };
                 in_flight=false;
                 encoded+=1;encode_us+=u128::from(done.elapsed_us);
                 snapshot_total_us+=u128::from(done.snapshot_us);
@@ -455,7 +542,9 @@ impl Worker {
                 }
                 if done.keyframe {last_idr=Instant::now();idrs+=1;}
                 last_encode=Instant::now();
-                need_idr=!done.accepted || self.channel.load(Ordering::Relaxed)!=done.channel;
+                if !done.accepted || self.channel.load(Ordering::Relaxed) != done.channel {
+                    need_idr = true;
+                }
                 if done.accepted {sent+=1;bytes_sent+=done.bytes;}else{rejected+=1;}
                 if report_at.elapsed()>=Duration::from_secs(5){
                     debug!(%output,channel=done.channel,slots=2,zero_copy,sent,rejected,converted,encoded,partial_frames,ada_frames,overlap_frames,
@@ -528,17 +617,20 @@ impl Worker {
                 };
                 p.submit(EncodeJob{channel,idr:force_idr,index:self.frame_index,fps:effective_fps,
                     conversion_us:pending_conversion_us.take(),snapshot_us,slot})?;
+                if force_idr { need_idr = false; }
                 encoding_slot=slot;
                 self.frame_index=self.frame_index.wrapping_add(1);
                 dirty=false;in_flight=true;continue;
             }
             let encode_start = Instant::now();
-            let mut ptr = std::ptr::null();
-            let mut len = 0;
-            if unsafe { pico_nvenc_frame(enc.0, i32::from(force_idr), &mut ptr, &mut len) } == 0 ||
-                ptr.is_null() || len == 0 || len > 16 * 1024 * 1024 {
-                bail!("{}", crate::i18n::tr("native NVENC failed to produce a complete access unit", "原生 NVENC 未能生成完整访问单元"));
-            }
+            let (pkt, keyframe) = encode_nvenc_slot(
+                enc.0,
+                0,
+                force_idr,
+                self.package,
+                self.frame_index,
+                self.cfg.codec,
+            )?;
             let encode_elapsed = encode_start.elapsed().as_micros();
             encode_us += encode_elapsed;
             // Sample only when the encoded surface contains a new conversion,
@@ -553,14 +645,8 @@ impl Worker {
                 debug!(%output, fps = effective_fps, local_fps = fps, budget_percent, max_fps = self.cfg.fps, "{}", crate::i18n::tr("adaptive desktop GPU pacing", "桌面 GPU 自适应帧率调整"));
             }
             encoded += 1;
-            // NVENC's C++ access-unit storage remains valid until the next
-            // encode. Only the final owned transport packet escapes this scope.
-            let au = unsafe { std::slice::from_raw_parts(ptr, len) };
-            let keyframe = is_keyframe_au(self.cfg.codec, au);
-            if force_idr && !keyframe { bail!("{}", crate::i18n::tr("NVENC failed forced IDR", "NVENC 未能生成强制 IDR 帧")); }
             if keyframe { last_idr = Instant::now(); idrs += 1; }
             last_encode = Instant::now();
-            let pkt = package_desktop_au_slice(self.package, self.frame_index, au);
             self.frame_index = self.frame_index.wrapping_add(1);
             let packet_bytes = pkt.len() as u64;
             let accepted = self.sender.try_send_native_desktop_frame(channel, pkt, keyframe, effective_fps);
@@ -644,5 +730,303 @@ mod slot_tests{
                 assert_eq!(conversion_slot(false,true,active,latest),0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod live_bench_tests {
+    use super::*;
+    use anyhow::Context;
+    use std::os::fd::AsFd;
+
+    fn run_nvenc_case(
+        label: &str,
+        width: u32,
+        height: u32,
+        codec_id: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        use_dmabuf: bool,
+        overlapped: bool,
+        frames: usize,
+    ) -> Result<(f64, u64, u64, u64)> {
+        use super::super::gbm::{DRM_FORMAT_XRGB8888, GbmDevice};
+        let ctx = VulkanNv12Context::shared_nvidia()?;
+        let codec_enum = match codec_id {
+            1 => VideoCodecType::KH264,
+            2 => VideoCodecType::KH265,
+            _ => VideoCodecType::KAv1,
+        };
+        let pad = if codec_id == 2 { (32 - (width % 32)) % 32 } else { 0 };
+        let (mut vk0, fd0) = VulkanNv12Stream::new(ctx.clone(), width, height, pad)?;
+        let mut error = [0 as std::ffi::c_char; 512];
+        let enc = Encoder(unsafe {
+            pico_nvenc_open(
+                ctx.device_uuid.as_ptr(),
+                fd0.into_raw_fd(),
+                vk0.mem_alloc_size,
+                vk0.buf_size,
+                vk0.padded_w,
+                vk0.dst_h,
+                vk0.y_stride,
+                fps,
+                codec_id,
+                bitrate_kbps,
+                0,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        });
+        anyhow::ensure!(!enc.0.is_null(), "pico_nvenc_open failed: {:?}", unsafe {
+            std::ffi::CStr::from_ptr(error.as_ptr())
+        });
+
+        let mut vk1 = if overlapped {
+            let (second, fd1) = VulkanNv12Stream::new(ctx.clone(), width, height, pad)?;
+            anyhow::ensure!(
+                unsafe { pico_nvenc_import_slot(enc.0, fd1.into_raw_fd(), second.mem_alloc_size, second.buf_size) } != 0,
+                "pico_nvenc_import_slot failed"
+            );
+            Some(second)
+        } else {
+            None
+        };
+
+        let (fmt, swap) = drm_fourcc_to_vk(DRM_FORMAT_XRGB8888).context("fmt")?;
+        let stride = width * 4;
+        let pixels = vec![0x7fu8; (stride * height) as usize];
+        let mut dma_gbm = None;
+        let mut dma_bos = None;
+        let mut dma_slots = [0usize; 2];
+        if use_dmabuf {
+            let mut gbm_path = None;
+            for gpu in crate::media::gpu::encoder_gpus() {
+                if gpu.supports(crate::media::encoder::EncoderBackend::Nvenc) {
+                    gbm_path = Some(gpu.node);
+                    break;
+                }
+            }
+            let node = gbm_path.context("missing NVIDIA render node")?;
+            let gbm = GbmDevice::open_path(&node)?;
+            let bo = gbm.alloc_linear(width, height, DRM_FORMAT_XRGB8888)?;
+            let s0 = vk0.add_dmabuf_slot(
+                bo.fd.as_fd(),
+                width,
+                height,
+                bo.stride,
+                bo.offset,
+                bo.modifier,
+                fmt,
+            )?;
+            dma_slots[0] = s0;
+            if let Some(ref mut svk1) = vk1 {
+                dma_slots[1] = svk1.add_dmabuf_slot(
+                    bo.fd.as_fd(),
+                    width,
+                    height,
+                    bo.stride,
+                    bo.offset,
+                    bo.modifier,
+                    fmt,
+                )?;
+            }
+            dma_gbm = Some(gbm);
+            dma_bos = Some(bo);
+        }
+        let _keep_gbm = dma_gbm;
+        let _keep_bo = dma_bos;
+
+        // Warmup 4 frames
+        for i in 0..4usize {
+            if use_dmabuf {
+                vk0.convert_dmabuf(dma_slots[0], 0, false, swap, None)?;
+            } else {
+                vk0.convert_shm(&pixels, width, height, stride, fmt, 0, false, swap)?;
+            }
+            let mut ptr = std::ptr::null();
+            let mut len = 0usize;
+            anyhow::ensure!(
+                unsafe { pico_nvenc_slot_frame(enc.0, 0, i32::from(i == 0), &mut ptr, &mut len) } != 0,
+                "warmup encode failed"
+            );
+        }
+
+        if !overlapped {
+            let pkg = VideoPacketFormat {
+                kind: crate::proto::ps_rpc::package_config::PackageType::KDynamicExtension,
+                legacy_dynamic: false,
+            };
+            let mut times = Vec::with_capacity(frames);
+            let start = Instant::now();
+            for i in 0..frames {
+                let t0 = Instant::now();
+                if use_dmabuf {
+                    vk0.convert_dmabuf(dma_slots[0], 0, false, swap, None)?;
+                } else {
+                    vk0.convert_shm(&pixels, width, height, stride, fmt, 0, false, swap)?;
+                }
+                let idr = i == 0 || i == frames / 2;
+                let (pkt, _kf) = encode_nvenc_slot(enc.0, 0, idr, pkg, i as u32 + 1, codec_enum)?;
+                std::hint::black_box(pkt);
+                times.push(t0.elapsed().as_micros() as u64);
+            }
+            let total = start.elapsed();
+            times.sort_unstable();
+            let avg = times.iter().sum::<u64>() / times.len() as u64;
+            let p95 = times[times.len() * 95 / 100];
+            let max = *times.last().unwrap();
+            let achieved = frames as f64 / total.as_secs_f64();
+            eprintln!("{label} serial: fps={achieved:.1} avg_us={avg} p95_us={p95} max_us={max}");
+            return Ok((achieved, avg, p95, max));
+        }
+
+        let (tx, _rx) = mpsc::channel(4);
+        let (ctrl, _) = mpsc::channel(1);
+        let sender = PeerSender::new(ctrl, tx, "nvenc-bench".into(), false);
+        let ch = Arc::new(AtomicU8::new(3));
+        let (_quit, stop) = watch::channel(false);
+        let pipeline = Pipeline::start(
+            &enc,
+            sender,
+            ch,
+            stop,
+            VideoPacketFormat {
+                kind: crate::proto::ps_rpc::package_config::PackageType::KDynamicExtension,
+                legacy_dynamic: false,
+            },
+            codec_enum,
+        )?;
+        let mut frame_times = Vec::with_capacity(frames);
+        let mut encoding_slot = 0usize;
+        let mut latest_slot = 0usize;
+        let mut in_flight = false;
+        let mut done_count = 0usize;
+        let start = Instant::now();
+        for i in 0..frames {
+            let slot = if in_flight { 1 - encoding_slot } else { latest_slot };
+            let vk = if slot == 1 { vk1.as_mut().unwrap() } else { &mut vk0 };
+            let t0 = Instant::now();
+            if use_dmabuf {
+                vk.convert_dmabuf(dma_slots[slot], 0, false, swap, None)?;
+            } else {
+                vk.convert_shm(&pixels, width, height, stride, fmt, 0, false, swap)?;
+            }
+            let conv_us = t0.elapsed().as_micros() as u64;
+            latest_slot = slot;
+            if in_flight {
+                while let Some(done) = pipeline.poll_timeout(Duration::from_millis(50))? {
+                    frame_times.push(done.elapsed_us);
+                    done_count += 1;
+                    break;
+                }
+            }
+            pipeline.submit(EncodeJob {
+                channel: 3,
+                idr: i == 0 || i == frames / 2,
+                index: i as u32 + 1,
+                fps,
+                conversion_us: Some(conv_us),
+                snapshot_us: 0,
+                slot: latest_slot,
+            })?;
+            encoding_slot = latest_slot;
+            in_flight = true;
+        }
+        if in_flight {
+            while let Some(done) = pipeline.poll_timeout(Duration::from_millis(50))? {
+                frame_times.push(done.elapsed_us);
+                done_count += 1;
+                break;
+            }
+        }
+        let total = start.elapsed();
+        anyhow::ensure!(done_count == frames);
+        frame_times.sort_unstable();
+        let avg = frame_times.iter().sum::<u64>() / frame_times.len() as u64;
+        let p95 = frame_times[frame_times.len() * 95 / 100];
+        let max = *frame_times.last().unwrap();
+        let achieved = frames as f64 / total.as_secs_f64();
+        eprintln!("{label} overlap2: fps={achieved:.1} enc_avg_us={avg} enc_p95_us={p95} enc_max_us={max}");
+        Ok((achieved, avg, p95, max))
+    }
+
+    #[test]
+    #[ignore = "benchmarks native NVIDIA Vulkan+NVENC desktop throughput directly on local GPU"]
+    fn live_nvenc_throughput() -> Result<()> {
+        for overlapped in [false, true] {
+            for (label, w, h, codec, fps, kbps, dmabuf) in [
+                ("1080p h264 dmabuf", 1920, 1080, 1, 120, 20_000, true),
+                ("1080p hevc dmabuf", 1920, 1080, 2, 120, 20_000, true),
+                ("1728x1080 hevc dmabuf", 1728, 1080, 2, 120, 20_000, true),
+                ("1200x1920 hevc dmabuf", 1200, 1920, 2, 60, 20_000, true),
+                ("2560x1600 hevc dmabuf", 2560, 1600, 2, 165, 25_000, true),
+                ("4k hevc dmabuf", 3840, 2160, 2, 120, 30_000, true),
+                ("1080p hevc shm", 1920, 1080, 2, 120, 20_000, false),
+            ] {
+                run_nvenc_case(label, w, h, codec, fps, kbps, dmabuf, overlapped, 160)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "benchmarks multi-display concurrent NVIDIA NVENC streams"]
+    fn live_nvenc_multi_display() -> Result<()> {
+        let streams = [
+            ("DP-1 1200x1920@60", 1200u32, 1920u32, 2u32, 60u32),
+            ("HDMI-A-1 1920x1080@120", 1920, 1080, 2, 120),
+            ("HDMI-A-1 2560x1440@120", 2560, 1440, 2, 120),
+        ];
+        let handles: Vec<_> = streams
+            .into_iter()
+            .map(|(label, w, h, codec, fps)| {
+                std::thread::spawn(move || {
+                    run_nvenc_case(label, w, h, codec, fps, 20_000, true, true, 160)
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for res in results {
+            let (fps, avg, p95, max) = res?;
+            anyhow::ensure!(fps >= 120.0, "concurrent NVENC stream too slow: {fps:.1} fps");
+            eprintln!("concurrent summary: fps={fps:.1} avg={avg}us p95={p95}us max={max}us");
+        }
+        Ok(())
+    }
+
+    #[cfg(native_qsv)]
+    #[test]
+    #[ignore = "benchmarks hybrid 3-display streaming: DP-1 + HDMI-A-1 on NVIDIA NVENC concurrently with eDP-1 on Intel QSV"]
+    fn live_hybrid_three_display() -> Result<()> {
+        let h_dp1 = std::thread::spawn(|| {
+            run_nvenc_case("DP-1 1200x1920@60 NVENC", 1200, 1920, 2, 60, 20_000, true, true, 180)
+        });
+        let h_hdmi = std::thread::spawn(|| {
+            run_nvenc_case("HDMI-A-1 1920x1080@120 NVENC", 1920, 1080, 2, 120, 20_000, true, true, 360)
+        });
+        let h_edp = std::thread::spawn(|| {
+            super::super::native_qsv::bench_qsv_stream(
+                "eDP-1 1728x1080@165",
+                2560,
+                1600,
+                1728,
+                1080,
+                165,
+                Duration::from_secs(3),
+            )
+        });
+        let r_dp1 = h_dp1.join().unwrap();
+        let r_hdmi = h_hdmi.join().unwrap();
+        let r_edp = h_edp.join().unwrap();
+        let (fps_dp1, avg_dp1, p95_dp1, max_dp1) = r_dp1?;
+        let (fps_hdmi, avg_hdmi, p95_hdmi, max_hdmi) = r_hdmi?;
+        let (fps_edp, avg_edp, p95_edp, max_edp) = r_edp?;
+        eprintln!(
+            "HYBRID 3-DISPLAY SUMMARY:\n  DP-1 (NVENC): {fps_dp1:.1} fps (avg={avg_dp1}us p95={p95_dp1}us max={max_dp1}us)\n  HDMI-A-1 (NVENC): {fps_hdmi:.1} fps (avg={avg_hdmi}us p95={p95_hdmi}us max={max_hdmi}us)\n  eDP-1 (QSV): {fps_edp:.2} fps (avg={avg_edp}us p95={p95_edp}us max={max_edp}us)"
+        );
+        anyhow::ensure!(fps_dp1 >= 120.0 && fps_hdmi >= 120.0, "NVENC streams slowed below 120 fps");
+        anyhow::ensure!(fps_edp >= 160.0, "Intel QSV eDP-1 slowed below 160 fps: {fps_edp:.2}");
+        anyhow::ensure!(max_edp <= 25_000, "Intel QSV eDP-1 max latency > 25ms: {max_edp}us");
+        Ok(())
     }
 }

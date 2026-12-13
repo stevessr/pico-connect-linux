@@ -35,6 +35,9 @@ impl Gui {
             || c.bit_depth_10 != base.bit_depth_10
             || c.encoder_backend != base.encoder_backend
             || c.encoder_gpu != base.encoder_gpu
+            || c.encoder_routing != base.encoder_routing
+            || c.display_encoders != base.display_encoders
+            || c.vr_encoder != base.vr_encoder
             || c.qsv_color != base.qsv_color
             || c.package_type as i32 != base.package_type
             || c.experimental_1067_dynamic_extension != base.experimental_1067_dynamic_extension

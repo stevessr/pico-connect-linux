@@ -2,14 +2,16 @@ use rune::{El, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, NumberField, TextInput};
 
 use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
+use pico_connect_linux::media::gpu::{self, EncoderRouting, EncoderSelection};
 use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
+use pico_connect_linux::proto::ps_rpc::pico_connect::DisplayType;
 use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
 use pico_connect_linux::runtime::NetworkPriority;
 use pico_connect_linux::vr::session::VrFrameSource;
 
 use crate::actions::VrChange;
 use crate::state::Gui;
-use crate::ui::{group, item, item_block, muted, explained, seg, select, select_owned, slider_item, switch, info};
+use crate::ui::{group, item, item_block, muted, explained, seg, select, select_dynamic, select_owned, slider_item, switch, info};
 
 /// Per-eye render presets: (preset id, name, width, height).
 pub const VR_PRESETS: [(&str, &str, u32, u32); 10] = [
@@ -509,6 +511,105 @@ fn qsv_color_rows(s: &Gui, k: &Kit) -> [El; 4] {
     ]
 }
 
+fn selection_id(sel: Option<&EncoderSelection>) -> String {
+    let Some(sel) = sel else {
+        return "follow".to_owned();
+    };
+    let tag = match sel.backend {
+        EncoderBackend::Auto => "auto",
+        EncoderBackend::Nvenc => "nvenc",
+        EncoderBackend::Qsv => "qsv",
+        EncoderBackend::Vaapi => "vaapi",
+        EncoderBackend::Software => "software",
+    };
+    match &sel.gpu {
+        Some(gpu) if !gpu.is_empty() => format!("{tag}:{gpu}"),
+        _ => tag.to_owned(),
+    }
+}
+
+fn parse_selection_id(id: &str) -> Option<EncoderSelection> {
+    if id == "follow" {
+        return None;
+    }
+    let (tag, gpu) = match id.split_once(':') {
+        Some((b, g)) if !g.is_empty() => (b, Some(g.to_owned())),
+        _ => (id, None),
+    };
+    let backend = match tag {
+        "auto" => EncoderBackend::Auto,
+        "nvenc" => EncoderBackend::Nvenc,
+        "qsv" => EncoderBackend::Qsv,
+        "vaapi" => EncoderBackend::Vaapi,
+        "software" => EncoderBackend::Software,
+        _ => return None,
+    };
+    Some(EncoderSelection::new(backend, gpu))
+}
+
+fn selection_label(s: &Gui, sel: &EncoderSelection) -> String {
+    let backend = match sel.backend {
+        EncoderBackend::Auto => s.t("自动", "Auto"),
+        EncoderBackend::Nvenc => "NVIDIA NVENC",
+        EncoderBackend::Qsv => "Intel QSV",
+        EncoderBackend::Vaapi => "VA-API",
+        EncoderBackend::Software => s.t("软件编码", "Software"),
+    };
+    match &sel.gpu {
+        Some(gpu) if !gpu.is_empty() => {
+            format!("{backend} · {}", gpu.strip_prefix("0000:").unwrap_or(gpu))
+        }
+        _ => backend.to_owned(),
+    }
+}
+
+fn encoder_choice_options(
+    s: &Gui,
+    follow_label: String,
+    current: Option<&EncoderSelection>,
+) -> Vec<(String, String)> {
+    let mut opts = vec![
+        ("follow".to_owned(), follow_label),
+        ("auto".to_owned(), s.t("自动选择", "Auto").to_owned()),
+    ];
+    if let Some(devices) = &s.encoder_picker.devices {
+        for dev in devices {
+            for enc in &dev.encoders {
+                let sel = EncoderSelection::new(enc.backend, dev.id.clone());
+                let id = selection_id(Some(&sel));
+                if !opts.iter().any(|(existing, _)| existing == &id) {
+                    opts.push((id, selection_label(s, &sel)));
+                }
+            }
+        }
+    } else {
+        for gpu in gpu::encoder_gpus() {
+            for backend in [
+                EncoderBackend::Nvenc,
+                EncoderBackend::Qsv,
+                EncoderBackend::Vaapi,
+            ] {
+                if !gpu.supports(backend) {
+                    continue;
+                }
+                let sel = EncoderSelection::new(backend, Some(gpu.id.clone()));
+                let id = selection_id(Some(&sel));
+                if !opts.iter().any(|(existing, _)| existing == &id) {
+                    opts.push((id, selection_label(s, &sel)));
+                }
+            }
+        }
+        opts.push(("software".to_owned(), s.t("软件编码", "Software").to_owned()));
+    }
+    if let Some(sel) = current {
+        let id = selection_id(Some(sel));
+        if !opts.iter().any(|(existing, _)| existing == &id) {
+            opts.push((id, selection_label(s, sel)));
+        }
+    }
+    opts
+}
+
 fn shared_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
     let c = &s.cfg;
     let restart = info(k, s.t("重启服务后生效", "Applies on restart"));
@@ -519,16 +620,138 @@ fn shared_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
     // ---- Encoding -------------------------------------------------------------------
     let mut enc_rows = vec![super::encoder_picker::control(s, k, layer)];
     let qsv = c.encoder_backend == EncoderBackend::Qsv;
-    // Auto can resolve to QSV at service startup. Keep its preferences
-    // editable there without showing them for unrelated explicit encoders.
-    if qsv || c.encoder_backend == EncoderBackend::Auto {
+    let any_qsv = qsv
+        || c.encoder_backend == EncoderBackend::Auto
+        || c.encoder_routing == EncoderRouting::Nearest
+        || c.vr_encoder
+            .as_ref()
+            .is_some_and(|e| e.backend == EncoderBackend::Qsv)
+        || c.display_encoders
+            .values()
+            .any(|e| e.backend == EncoderBackend::Qsv);
+    // Keep QSV color preferences editable whenever global, nearest, VR, or any
+    // display route can use QSV, without showing them for pure non-QSV setups.
+    if any_qsv {
         enc_rows.extend(qsv_color_rows(s, k));
     }
-    if qsv && c.codec == VideoCodecType::KH265 {
+    if (qsv || c.encoder_routing == EncoderRouting::Nearest) && c.codec == VideoCodecType::KH265 {
         enc_rows.push(crate::ui::row_pad(muted(k, s.t(
             "部分 Intel 显卡仍会输出 HEVC B 帧。若头显卡顿，请改用 H.264 (AVC)。",
             "Some Intel GPUs emit HEVC B-frames. If playback stalls, try H.264 (AVC).",
         ))));
+    }
+    enc_rows.push(
+        explained(
+            k,
+            s.t("多显卡调度策略", "GPU routing policy"),
+            s.t(
+                "全局统一使用上方 GPU；按屏就近则按物理接口自动分配（如直连独显口走 NVENC，内屏走 Intel QSV），VR 独立走渲染卡。",
+                "Global uses the GPU above for everything; Nearest routes each physical display to its connected DRM GPU while VR uses its render GPU.",
+            ),
+            seg(
+                k,
+                &[s.t("全局统一", "Global"), s.t("按屏就近（智能）", "Nearest GPU")],
+                Some(usize::from(c.encoder_routing == EncoderRouting::Nearest)),
+                |s, i| {
+                    s.cfg.encoder_routing = if i == 1 {
+                        EncoderRouting::Nearest
+                    } else {
+                        EncoderRouting::Global
+                    };
+                },
+            ),
+        )
+        .key("encoder-routing"),
+    );
+    let vr_follow = if c.encoder_routing == EncoderRouting::Nearest {
+        s.t("跟随策略（独立走渲染卡 NVENC）", "Follow policy (auto render GPU)")
+    } else {
+        s.t("跟随全局", "Follow global")
+    };
+    let vr_current = selection_id(c.vr_encoder.as_ref());
+    enc_rows.push(item(
+        k,
+        s.t("VR 编码显卡", "VR encoding GPU"),
+        select_owned(
+            s,
+            k,
+            layer,
+            "vr-encoder",
+            encoder_choice_options(s, vr_follow.to_owned(), c.vr_encoder.as_ref()),
+            &vr_current,
+            |s, id| {
+                s.cfg.vr_encoder = parse_selection_id(id);
+            },
+        ),
+    ));
+
+    let mut per_display_outputs: Vec<String> = s
+        .displays_edit
+        .iter()
+        .filter(|d| d.display_type == DisplayType::KDisplayTypePhysical as i32)
+        .map(|d| d.display_name.clone())
+        .collect();
+    for out in c.display_encoders.keys() {
+        if !per_display_outputs.contains(out) {
+            per_display_outputs.push(out.clone());
+        }
+    }
+    for output_name in per_display_outputs {
+        let connected = gpu::display_gpu(&output_name);
+        let follow_label = match (c.encoder_routing, &connected) {
+            (EncoderRouting::Nearest, Some(g)) => {
+                let backend = match g.preferred() {
+                    EncoderBackend::Nvenc => "NVIDIA NVENC",
+                    EncoderBackend::Qsv => "Intel QSV",
+                    _ => "VA-API",
+                };
+                format!(
+                    "{} ({backend})",
+                    s.t("跟随就近", "Follow nearest")
+                )
+            }
+            (EncoderRouting::Nearest, None) => {
+                s.t("跟随策略（全局回退）", "Follow policy (global fallback)").to_owned()
+            }
+            (EncoderRouting::Global, _) => s.t("跟随全局", "Follow global").to_owned(),
+        };
+        let hint = match connected {
+            Some(g) => format!(
+                "{} {}",
+                s.t("物理接口连接在", "Physically wired to"),
+                g.label
+            ),
+            None => s.t(
+                "未检测到直连 DRM 显卡接口，默认回退全局编码器",
+                "No direct DRM GPU connector detected; falls back to global encoder",
+            )
+            .to_owned(),
+        };
+        let selected_sel = c.display_encoders.get(&output_name);
+        let current = selection_id(selected_sel);
+        let opts = encoder_choice_options(s, follow_label, selected_sel);
+        let out_key = output_name.clone();
+        let title = format!("{} · {output_name}", s.t("屏幕编码卡", "Display GPU"));
+        enc_rows.push(explained(
+            k,
+            &title,
+            &hint,
+            select_dynamic(
+                s,
+                k,
+                layer,
+                format!("display-encoder-{output_name}"),
+                opts,
+                &current,
+                move |s, id| {
+                    if let Some(sel) = parse_selection_id(id) {
+                        s.cfg.display_encoders.insert(out_key.clone(), sel);
+                    } else {
+                        s.cfg.display_encoders.remove(&out_key);
+                    }
+                },
+            ),
+        ));
     }
     let packet = select(
         s,
@@ -704,6 +927,9 @@ pub(crate) fn apply_profile(s: &mut Gui) {
     s.cfg.bit_depth_10 = false;
     s.cfg.encoder_backend = EncoderBackend::Auto;
     s.cfg.encoder_gpu = None;
+    s.cfg.encoder_routing = EncoderRouting::Global;
+    s.cfg.display_encoders.clear();
+    s.cfg.vr_encoder = None;
     s.cfg.package_type = PackageType::KDynamicExtension; // Automatically falls back on 10.6.6 / 10.6.7.
     s.cfg.experimental_1067_dynamic_extension = false;
     s.cfg.vr_width = pico_connect_linux::session::P4U_PER_EYE_RES;

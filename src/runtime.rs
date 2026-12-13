@@ -530,14 +530,26 @@ impl RuntimeHandle {
     /// Use `cfg` for the next headset sessions (the running one gets a command).
     pub fn set_live_config(&self, cfg: &ServerConfig) {
         if let Ok(mut guard) = self.live_cfg.write() {
-            let running_encoder = (guard.encoder_backend, guard.encoder_gpu.take());
+            let running_encoder = (
+                guard.encoder_backend,
+                guard.encoder_gpu.take(),
+                guard.encoder_routing,
+                std::mem::take(&mut guard.display_encoders),
+                guard.vr_encoder.take(),
+            );
             let running_version = guard.app_version_name.clone();
             let running_package = guard.package_type;
             let running_experimental = guard.experimental_1067_dynamic_extension;
             *guard = cfg.clone();
             guard.app_version_name = running_version;
             // Keep the resolved device paired with its backend until restart.
-            (guard.encoder_backend, guard.encoder_gpu) = running_encoder;
+            (
+                guard.encoder_backend,
+                guard.encoder_gpu,
+                guard.encoder_routing,
+                guard.display_encoders,
+                guard.vr_encoder,
+            ) = running_encoder;
             // Packetization is a restart-bound setting, never a live stream mutation.
             guard.package_type = running_package;
             guard.experimental_1067_dynamic_extension = running_experimental;
@@ -658,14 +670,47 @@ pub async fn start_server_runtime(
     let mut cfg = cfg;
     // Keep saved GUI preferences intact; enforce the selected legacy profile on the runtime copy.
     cfg.restrict_protocol_features(None);
+    let runtime_fmt = crate::media::encoder_probe::Format {
+        codec: cfg.codec,
+        ten_bit: cfg.effective_bit_depth() == 10,
+    };
     (cfg.encoder_backend, cfg.encoder_gpu) = crate::media::encoder_probe::resolve_for_format(
         cfg.encoder_backend,
         cfg.encoder_gpu.as_deref(),
-        crate::media::encoder_probe::Format {
-            codec: cfg.codec,
-            ten_bit: cfg.effective_bit_depth() == 10,
-        },
+        runtime_fmt,
     ).await?;
+    for (output, sel) in &mut cfg.display_encoders {
+        let desktop_fmt = crate::media::encoder_probe::Format {
+            codec: cfg.codec,
+            ten_bit: cfg.qsv_color.ten_bit(sel.backend, cfg.codec, true),
+        };
+        let (backend, gpu) = crate::media::encoder_probe::resolve_for_format(
+            sel.backend,
+            sel.gpu.as_deref(),
+            desktop_fmt,
+        ).await?;
+        tracing::info!(output = %output, ?backend, ?gpu, "Resolved display encoder override");
+        sel.backend = backend;
+        sel.gpu = gpu;
+    }
+    if let Some(ref mut vr_sel) = cfg.vr_encoder {
+        let (backend, gpu) = crate::media::encoder_probe::resolve_for_format(
+            vr_sel.backend,
+            vr_sel.gpu.as_deref(),
+            runtime_fmt,
+        ).await?;
+        tracing::info!(?backend, ?gpu, "Resolved VR encoder override");
+        vr_sel.backend = backend;
+        vr_sel.gpu = gpu;
+    } else if cfg.encoder_routing == crate::media::gpu::EncoderRouting::Nearest {
+        let (backend, gpu) = crate::media::encoder_probe::resolve_for_format(
+            crate::media::encoder::EncoderBackend::Auto,
+            None,
+            runtime_fmt,
+        ).await?;
+        tracing::info!(?backend, ?gpu, "Resolved nearest-policy VR encoder");
+        cfg.vr_encoder = Some(crate::media::gpu::EncoderSelection::new(backend, gpu));
+    }
     // Undo audio default-device switching left behind by a server that exited while streaming.
     crate::media::audio::recover_audio_routing().await;
     crate::desktop::display::set_primary_display(cfg.primary_display.clone());
@@ -710,12 +755,26 @@ pub async fn start_server_runtime(
     {
         let st_c = Arc::clone(&status);
         let mgr_c = vdisp_mgr.clone();
-        let prewarm_portal = crate::desktop::capture::needs_physical_portal(cfg.capture_source, cfg.encoder_backend);
+        let capture_source = cfg.capture_source;
+        let global_backend = cfg.encoder_backend;
+        let routing = cfg.encoder_routing;
+        let display_overrides = cfg.display_encoders.clone();
         tokio::spawn(async move {
             let mut displays = tokio::task::spawn_blocking(detect_displays)
                 .await
                 .unwrap_or_default();
             displays = mgr_c.merge_detected_displays(displays).await;
+            let prewarm_portal = crate::desktop::capture::needs_physical_portal(capture_source, global_backend)
+                || display_overrides
+                    .values()
+                    .any(|s| crate::desktop::capture::needs_physical_portal(capture_source, s.backend))
+                || (routing == crate::media::gpu::EncoderRouting::Nearest
+                    && displays.iter().any(|d| {
+                        d.display_type
+                            == crate::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePhysical as i32
+                            && crate::media::gpu::display_gpu(&d.display_name)
+                                .is_some_and(|g| crate::desktop::capture::needs_physical_portal(capture_source, g.preferred()))
+                    }));
             if let Ok(mut guard) = st_c.write() {
                 guard.displays = displays.clone();
                 guard.displays_revision = guard.displays_revision.wrapping_add(1);

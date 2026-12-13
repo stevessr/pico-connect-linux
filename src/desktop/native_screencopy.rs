@@ -367,10 +367,9 @@ impl Capture {
         }
         Ok(())
     }
-    // Overlap only the format negotiation round trip with QSV. No wl_buffer
-    // is submitted until the next paced call, after the VA fence. Events stay
-    // on this private queue until the previous frame's state is reset.
-    #[cfg(native_qsv)]
+    // Overlap only the format negotiation round trip with encode. No wl_buffer
+    // is submitted until the next paced call. Events stay on this private queue
+    // until the previous frame's state is reset.
     fn prefetch_formats(&mut self) -> Result<()> {
         debug_assert!(self.pending.is_none() && self.prefetched.is_none());
         self.prefetched = Some(self.manager.capture_output(1, &self.output, &self.queue.handle(), ()));
@@ -385,7 +384,6 @@ impl Capture {
         self.fps = fps.clamp(1, 165);
         self.interval = frame_interval(fps);
     }
-    #[cfg(native_qsv)]
     pub(super) fn set_output_refresh_mhz(&mut self, mhz: Option<u32>) {
         self.output_refresh_mhz = mhz;
     }
@@ -528,6 +526,7 @@ impl Capture {
             Buffer::Dma(b) => PwFrame { pixels: std::ptr::null(), len: 0, width: b.spec.width, height: b.spec.height,
                 stride: b.bo.stride, fourcc: b.spec.fourcc, modifier: b.bo.modifier, offset: 0, fd: b.bo.fd.as_raw_fd(), damage: 1 },
         };
+        self.prefetch_formats()?;
         Ok(true)
     }
 }

@@ -473,6 +473,20 @@ int pico_nvenc_enable_snapshot(void* ptr) noexcept {
 int pico_nvenc_copy_snapshot(void* ptr) noexcept {
     try{return static_cast<DesktopEncoder*>(ptr)->encoder.CopyDesktopSnapshot();}catch(...){return 0;}
 }
+using PicoNvencBitstreamCb = void (*)(const uint8_t* data, size_t len, int keyframe, void* user);
+
+int pico_nvenc_encode_cb(void* ptr, uint32_t slot, int idr,
+                         PicoNvencBitstreamCb cb, void* user) noexcept {
+    try {
+        if (slot > 1 || !cb) return 0;
+        auto* d = static_cast<DesktopEncoder*>(ptr);
+        return d->encoder.WithDesktopBitstream(idr != 0, slot == 1,
+            [&](const pico_nvenc::DirectStereoNvenc::BitstreamView& view) {
+                cb(view.data, view.size, view.idr ? 1 : 0, user);
+            }) ? 1 : 0;
+    } catch (...) { return 0; }
+}
+
 int pico_nvenc_slot_frame(void* ptr,uint32_t slot,int idr,const uint8_t** data,size_t* len) noexcept {
     try{
         if(slot>1)return 0;

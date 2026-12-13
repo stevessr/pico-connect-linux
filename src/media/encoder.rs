@@ -337,6 +337,8 @@ pub fn build_ffmpeg_encoder_args(
             } else {
                 "yuv420p10le"
             }
+        } else if enc_name.contains("nvenc") {
+            "nv12"
         } else {
             "yuv420p"
         };
@@ -894,7 +896,9 @@ pub(crate) fn spawn_rate_controlled_encoder<M: Send + Sync + 'static>(
                 && (input_pix_fmt == "rgb0" || input_pix_fmt == "rgba")
             {
                 for i in 0..post_args.len().saturating_sub(1) {
-                    if post_args[i] == "-pix_fmt" && post_args[i + 1] == "yuv420p" {
+                    if post_args[i] == "-pix_fmt"
+                        && (post_args[i + 1] == "yuv420p" || post_args[i + 1] == "nv12")
+                    {
                         post_args[i + 1] = "rgb0".into();
                         break;
                     }

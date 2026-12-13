@@ -11,7 +11,7 @@
 //!   - Audio mic channel (`kReceive`, HMD -> PC 48kHz s16le stereo PCM)
 //!   - VR `EventStream` channel (`EventServer`, 6DoF poses, controller buttons, FOV/IPD, haptics)
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -45,6 +45,7 @@ use crate::media::audio::{
 };
 use crate::media::dynamic_packet::{VideoPacketFormat, CONTROL_REQUEST_KEYFRAME, parse_control_packet};
 use crate::media::encoder::{CaptureSource, EncoderBackend, VideoEncoderConfig};
+use crate::media::gpu::{EncoderRouting, EncoderSelection};
 use crate::proto::ps_rpc::audio_codec_config::AudioCodecType;
 use crate::proto::ps_rpc::package_config::PackageType;
 use crate::proto::ps_rpc::pico_connect::{
@@ -128,6 +129,12 @@ pub struct ServerConfig {
     pub encoder_backend: EncoderBackend,
     /// PCI address or render path in preferences; normalized to a device override at startup.
     pub encoder_gpu: Option<String>,
+    /// Multi-GPU routing policy (`global` vs `nearest` DRM connector GPU per physical display).
+    pub encoder_routing: EncoderRouting,
+    /// Per-display manual encoder/GPU overrides keyed by output name (e.g. `"HDMI-A-1"`, `"eDP-1"`).
+    pub display_encoders: BTreeMap<String, EncoderSelection>,
+    /// Independent VR encoder/GPU override (`None` follows global policy or nearest NVENC GPU).
+    pub vr_encoder: Option<EncoderSelection>,
     pub capture_source: CaptureSource,
     pub desktop_fps: u32,
     pub desktop_dynamic_resolution: bool,
@@ -477,6 +484,9 @@ impl Default for ServerConfig {
             codec: VideoCodecType::KH265,
             encoder_backend: EncoderBackend::Auto,
             encoder_gpu: None,
+            encoder_routing: EncoderRouting::Global,
+            display_encoders: BTreeMap::new(),
+            vr_encoder: None,
             capture_source: CaptureSource::Auto,
             desktop_fps: crate::refresh_rate::DEFAULT_DESKTOP_FPS,
             desktop_dynamic_resolution: false,
@@ -5234,8 +5244,20 @@ impl PeerSession {
         // On Wayland, trigger physical monitor ScreenCast portal in the background if not already
         // pre-warmed at server startup. NEVER await the user's KDE dialog inside PeerSession::run(),
         // or KeepAliveReq replies will stall and the headset will drop the TCP link!
-        let use_wayland_portal =
-            crate::desktop::capture::needs_physical_portal(self.cfg.capture_source, self.cfg.encoder_backend);
+        let use_wayland_portal = crate::desktop::capture::needs_physical_portal(
+            self.cfg.capture_source,
+            self.cfg.encoder_backend,
+        ) || self.displays.iter().any(|d| {
+            d.display_type
+                == crate::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePhysical as i32
+                && {
+                    let (backend, _) = self.resolve_display_encoder(Some(&d.display_name));
+                    crate::desktop::capture::needs_physical_portal(
+                        self.cfg.capture_source,
+                        backend,
+                    )
+                }
+        });
         if use_wayland_portal {
             self.vdisp_mgr
                 .ensure_physical_monitors_bg(self.displays.clone());
@@ -5300,11 +5322,27 @@ impl PeerSession {
                 },
             );
 
+            let physical_name = self.physical_display_name(&p.display_id);
+            let (enc_backend, enc_device) = self.resolve_display_encoder(physical_name.as_deref());
+            info!(
+                display = %p.display_id,
+                output = ?physical_name,
+                routing = ?self.cfg.encoder_routing,
+                ?enc_backend,
+                ?enc_device,
+                "{}",
+                crate::i18n::tr("Resolved desktop stream encoder", "已解析桌面视频流编码器")
+            );
             let (width, height, fps, bitrate, mut ap) = self
-                .resolve_desktop_stream_params(p, total_desktop_displays)
+                .resolve_desktop_stream_params(
+                    p,
+                    total_desktop_displays,
+                    enc_backend,
+                    enc_device.as_deref(),
+                )
                 .await;
 
-            let desktop_codec = self.desktop_video_codec();
+            let desktop_codec = self.desktop_video_codec_for(enc_backend);
             if desktop_codec != self.cfg.codec {
                 info!(
                     display = %p.display_id,
@@ -5314,7 +5352,7 @@ impl PeerSession {
                     crate::i18n::tr("downgrading desktop stream from HEVC to H.264 on Intel-only VA-API to avoid B-slice-only hevc_vaapi", "在纯 Intel VA-API 上将桌面流从 HEVC 降级为 H.264，以避免仅支持 B 帧的 hevc_vaapi")
                 );
             }
-            let geometry = self.desktop_stream_geometry(width);
+            let geometry = self.desktop_stream_geometry_for(width, enc_backend, enc_device.as_deref());
             let pad_right = geometry.pad_right;
             let stream_width = geometry.coded_width;
             if let Some(res) = ap.resolution.as_mut() {
@@ -5338,7 +5376,8 @@ impl PeerSession {
                     gop: fps,
                     bit_depth: if !self.uses_legacy_protocol()
                         && desktop_codec == VideoCodecType::KH265
-                        && (crate::desktop::capture::hdr_test_mode() || self.desktop_qsv_10bit())
+                        && (crate::desktop::capture::hdr_test_mode()
+                            || self.desktop_qsv_10bit_for(enc_backend))
                     {
                         VideoBitDepth::K10Bit as i32
                     } else {
@@ -5368,7 +5407,14 @@ impl PeerSession {
             };
             new_video_streams.push((p.display_id.clone(), vs));
 
-            let enc_cfg = self.desktop_encoder_config(width, height, fps, bitrate);
+            let enc_cfg = self.desktop_encoder_config_for(
+                width,
+                height,
+                fps,
+                bitrate,
+                enc_backend,
+                enc_device,
+            );
             pending_videos.push(PendingDesktopStream {
                 display_id: p.display_id.clone(),
                 stream_id,
@@ -5553,8 +5599,9 @@ impl PeerSession {
 
     fn adapt_desktop_resolution(&mut self) {
         use crate::desktop::dynamic_resolution::{Pressure, ladder, network_pressure};
-        if !self.cfg.desktop_dynamic_resolution || !self.app_connected || self.active_vr.is_some()
-            || !self.separate_desktop_geometry() {return;}
+        if !self.cfg.desktop_dynamic_resolution || !self.app_connected || self.active_vr.is_some() {
+            return;
+        }
         let now=Instant::now();
         let gpu=crate::desktop::nvidia_budget::latest_unique();
         let gpu_busy=gpu.as_ref().is_some_and(|g|g.desktop_budget_percent<=70);
@@ -5564,6 +5611,22 @@ impl PeerSession {
         for (id,state) in &mut self.adaptive_resolutions {
             if !self.active_desktop.contains_key(id){continue;}
             let Some(d)=self.displays.iter().find(|d|&d.display_id==id) else{continue;};
+            let phys = (d.display_type
+                == crate::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePhysical as i32)
+                .then_some(d.display_name.as_str());
+            let (enc_backend, enc_device) = resolve_display_encoder_with(
+                &self.cfg,
+                phys,
+                crate::media::gpu::nearest_display_selection,
+            );
+            if !separate_desktop_geometry_for(
+                &self.cfg,
+                self.hmd_device_info.as_ref().map(|h| h.device_name.as_str()),
+                enc_backend,
+                enc_device.as_deref(),
+            ) {
+                continue;
+            }
             let Some(vs)=self.desktop_video_streams.get(id) else{continue;};
             let Some(vcc)=vs.video_codec_config.as_ref() else{continue;};
             let Some((tx,_))=self.video_tx_channels.get(&vs.stream_id) else{continue;};
@@ -5618,6 +5681,8 @@ impl PeerSession {
         &self,
         p: &DisplayStreamingParam,
         total_desktop_displays: usize,
+        enc_backend: EncoderBackend,
+        enc_device: Option<&str>,
     ) -> (u32, u32, u32, u32, DisplayStreamingParam) {
         let display = self.displays.iter().find(|d| d.display_id == p.display_id);
         // Aspect-preserving clamp to <= 4096 (and never upscale above actual PipeWire capture
@@ -5657,7 +5722,7 @@ impl PeerSession {
                 ((req_h * downscale).round().clamp(240.0, max_dim) as u32) & !1,
             )
         };
-        if self.separate_desktop_geometry() {
+        if self.separate_desktop_geometry_for(enc_backend, enc_device) {
             // A previously echoed coded width (e.g. 1216) is a bound, not a
             // reason to shrink the active 1200x1920 desktop or change its aspect.
             if let Some(r) = display.and_then(|d| d.current_resolution.as_ref())
@@ -5676,16 +5741,16 @@ impl PeerSession {
         // (DP+USB-A adapter cables often link at USB 2.0; 60 Mbps saturates the gadget FIFO
         // and stalls control packets like OperateGameEnvCheckEvent during VR transitions).
         let native_wifi = !self.sender.is_usb()
-            && self.cfg.encoder_gpu.is_none()
+            && enc_device.is_none()
             && crate::desktop::capture::native_desktop_quality_enabled(
                 self.cfg.capture_source,
-                self.cfg.encoder_backend,
+                enc_backend,
             );
         let native_qsv_wifi = !self.sender.is_usb()
             && crate::desktop::capture::native_qsv_quality_enabled(
                 self.cfg.capture_source,
-                self.cfg.encoder_backend,
-                self.cfg.encoder_gpu.as_deref(),
+                enc_backend,
+                enc_device,
             );
         let max_desktop_kbps = if self.sender.is_usb() {
             20_000
@@ -5724,41 +5789,93 @@ impl PeerSession {
         (width, height, fps, bitrate, ap)
     }
 
-    fn separate_desktop_geometry(&self) -> bool {
-        self.cfg.encoder_gpu.is_none() && self.desktop_video_codec() == VideoCodecType::KH265
-            && crate::desktop::capture::native_desktop_separate_geometry(
-                self.cfg.capture_source, self.cfg.encoder_backend)
+    fn resolve_display_encoder(&self, physical_output: Option<&str>) -> (EncoderBackend, Option<String>) {
+        resolve_display_encoder_with(
+            &self.cfg,
+            physical_output,
+            crate::media::gpu::nearest_display_selection,
+        )
     }
 
-    fn desktop_stream_geometry(&self, width: u32) -> DesktopStreamGeometry {
+    fn resolve_vr_encoder(&self) -> (EncoderBackend, Option<String>) {
+        if let Some(sel) = &self.cfg.vr_encoder {
+            return normalize_selection(sel);
+        }
+        if self.cfg.encoder_routing == EncoderRouting::Nearest {
+            return (EncoderBackend::Auto, None);
+        }
+        (self.cfg.encoder_backend, self.cfg.encoder_gpu.clone())
+    }
+
+    fn separate_desktop_geometry_for(&self, backend: EncoderBackend, device: Option<&str>) -> bool {
+        separate_desktop_geometry_for(
+            &self.cfg,
+            self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
+            backend,
+            device,
+        )
+    }
+
+    fn desktop_stream_geometry_for(
+        &self,
+        width: u32,
+        backend: EncoderBackend,
+        device: Option<&str>,
+    ) -> DesktopStreamGeometry {
         DesktopStreamGeometry::new(
             width,
-            nvenc_hevc_pad_right(width, self.desktop_video_codec(), self.cfg.encoder_backend),
-            self.separate_desktop_geometry(),
+            nvenc_hevc_pad_right(width, self.desktop_video_codec_for(backend), backend),
+            self.separate_desktop_geometry_for(backend, device),
             desktop_coded_input(std::env::var_os("PICO_DESKTOP_CODED_INPUT").as_deref()),
         )
     }
 
-    fn desktop_video_codec(&self) -> VideoCodecType {
-        let peer_name = self.hmd_device_info.as_ref().map(|d| d.device_name.as_str());
-        let base_codec = self.cfg.effective_codec_for(peer_name);
-        if base_codec == VideoCodecType::KH265
-            && self.cfg.encoder_backend == EncoderBackend::Auto
-            && crate::media::encoder::effective_backend(self.cfg.encoder_backend)
-                == EncoderBackend::Vaapi
-            && crate::desktop::capture::vaapi_hevc_lacks_pframes()
-        {
-            VideoCodecType::KH264
-        } else {
-            base_codec
+    fn desktop_video_codec_for(&self, backend: EncoderBackend) -> VideoCodecType {
+        desktop_video_codec_for(
+            &self.cfg,
+            self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
+            backend,
+        )
+    }
+
+    fn desktop_qsv_10bit_for(&self, backend: EncoderBackend) -> bool {
+        self.cfg.qsv_color.ten_bit(
+            backend,
+            self.desktop_video_codec_for(backend),
+            !self.uses_legacy_protocol(),
+        ) && matches!(self.cfg.capture_source, CaptureSource::Auto | CaptureSource::Screencopy)
+    }
+
+    #[cfg(test)]
+    fn desktop_qsv_10bit(&self) -> bool {
+        let (backend, _) = self.resolve_display_encoder(None);
+        self.desktop_qsv_10bit_for(backend)
+    }
+
+    fn desktop_encoder_config_for(
+        &self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        backend: EncoderBackend,
+        device: Option<String>,
+    ) -> VideoEncoderConfig {
+        VideoEncoderConfig {
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            codec: self.desktop_video_codec_for(backend),
+            backend,
+            device,
+            gop: fps,
+            bit_depth_10: self.desktop_qsv_10bit_for(backend),
+            qsv_color: self.cfg.qsv_color,
         }
     }
 
-    fn desktop_qsv_10bit(&self) -> bool {
-        self.cfg.qsv_color.ten_bit(self.cfg.encoder_backend, self.desktop_video_codec(), !self.uses_legacy_protocol())
-            && matches!(self.cfg.capture_source, CaptureSource::Auto | CaptureSource::Screencopy)
-    }
-
+    #[cfg(test)]
     fn desktop_encoder_config(
         &self,
         width: u32,
@@ -5766,18 +5883,8 @@ impl PeerSession {
         fps: u32,
         bitrate_kbps: u32,
     ) -> VideoEncoderConfig {
-        VideoEncoderConfig {
-            width,
-            height,
-            fps,
-            bitrate_kbps,
-            codec: self.desktop_video_codec(),
-            backend: self.cfg.encoder_backend,
-            device: self.cfg.encoder_gpu.clone(),
-            gop: fps,
-            bit_depth_10: self.desktop_qsv_10bit(),
-            qsv_color: self.cfg.qsv_color,
-        }
+        let (backend, device) = self.resolve_display_encoder(None);
+        self.desktop_encoder_config_for(width, height, fps, bitrate_kbps, backend, device)
     }
 
     fn physical_display_name(&self, display_id: &str) -> Option<String> {
@@ -5826,7 +5933,9 @@ impl PeerSession {
                 ))
             })?;
 
-        let geometry = self.desktop_stream_geometry(width);
+        let physical_name = self.physical_display_name(display_id);
+        let (enc_backend, enc_device) = self.resolve_display_encoder(physical_name.as_deref());
+        let geometry = self.desktop_stream_geometry_for(width, enc_backend, enc_device.as_deref());
         let pad_right = geometry.pad_right;
         let stream_width = geometry.coded_width;
 
@@ -5894,12 +6003,19 @@ impl PeerSession {
             "{}",
             crate::i18n::tr("updating active desktop stream in-place (preserving stream_id)", "正在原地更新活动桌面流（保留 stream_id）")
         );
-        let enc_cfg = self.desktop_encoder_config(width, height, fps, bitrate);
+        let enc_cfg = self.desktop_encoder_config_for(
+            width,
+            height,
+            fps,
+            bitrate,
+            enc_backend,
+            enc_device,
+        );
         self.input
             .set_display_stream_x_scale(display_id, width, geometry.input_pad);
         spawn_desktop_video_streamer(
             display_id.to_string(),
-            self.physical_display_name(display_id),
+            physical_name,
             new_tx_ch,
             self.cfg
                 .media_package(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())),
@@ -6110,10 +6226,17 @@ impl PeerSession {
             }
 
             let total_desktop_displays = self.desktop_video_streams.len().max(1);
+            let physical_name = self.physical_display_name(&p.display_id);
+            let (enc_backend, enc_device) = self.resolve_display_encoder(physical_name.as_deref());
             let (width, height, fps, bitrate, mut applied_param) = self
-                .resolve_desktop_stream_params(p, total_desktop_displays)
+                .resolve_desktop_stream_params(
+                    p,
+                    total_desktop_displays,
+                    enc_backend,
+                    enc_device.as_deref(),
+                )
                 .await;
-            let geometry = self.desktop_stream_geometry(width);
+            let geometry = self.desktop_stream_geometry_for(width, enc_backend, enc_device.as_deref());
             if let Some(res) = applied_param.resolution.as_mut() {
                 res.width = geometry.render_width as f32;
             }
@@ -6373,8 +6496,9 @@ impl PeerSession {
             VideoCodecType::KAv1 => 3u32,
             _ => 2u32,
         };
-        let use_direct_nvenc = self.cfg.encoder_gpu.is_none() && matches!(
-            self.cfg.encoder_backend,
+        let (vr_backend, vr_device) = self.resolve_vr_encoder();
+        let use_direct_nvenc = vr_device.is_none() && matches!(
+            vr_backend,
             EncoderBackend::Auto | EncoderBackend::Nvenc
         );
         let hub_codec_id = if use_direct_nvenc { enc_codec_id } else { 4 };
@@ -6390,6 +6514,8 @@ impl PeerSession {
             codec = ?vr_codec,
             per_eye_bitrate_kbps = per_eye_bitrate,
             direct_nvenc = use_direct_nvenc,
+            ?vr_backend,
+            ?vr_device,
             "{}",
             crate::i18n::tr("negotiating VR stereo streams", "正在协商 VR 双目视频流")
         );
@@ -6538,8 +6664,8 @@ impl PeerSession {
             fps: encode_fps,
             bitrate_kbps: per_eye_bitrate,
             codec: vr_codec,
-            backend: self.cfg.encoder_backend,
-            device: self.cfg.encoder_gpu.clone(),
+            backend: vr_backend,
+            device: vr_device,
             gop: encode_fps,
             bit_depth_10: is_10bit,
             qsv_color: Default::default(),
@@ -7266,6 +7392,67 @@ impl DesktopStreamGeometry {
     }
 }
 
+fn normalize_selection(sel: &EncoderSelection) -> (EncoderBackend, Option<String>) {
+    if sel.gpu.as_deref().is_some_and(|s| s.starts_with("GPU-")) {
+        return (sel.backend, sel.gpu.clone());
+    }
+    if sel.backend == EncoderBackend::Auto || sel.gpu.is_some() {
+        if let Ok(resolved) = crate::media::gpu::resolve_selection(sel) {
+            return resolved;
+        }
+    }
+    (sel.backend, sel.gpu.clone())
+}
+
+fn resolve_display_encoder_with<F>(
+    cfg: &ServerConfig,
+    physical_output: Option<&str>,
+    nearest_lookup: F,
+) -> (EncoderBackend, Option<String>)
+where
+    F: FnOnce(&str) -> Option<EncoderSelection>,
+{
+    if let Some(name) = physical_output {
+        if let Some(sel) = cfg.display_encoders.get(name) {
+            return normalize_selection(sel);
+        }
+        if cfg.encoder_routing == EncoderRouting::Nearest
+            && let Some(nearest) = nearest_lookup(name)
+        {
+            return normalize_selection(&nearest);
+        }
+    }
+    (cfg.encoder_backend, cfg.encoder_gpu.clone())
+}
+
+fn desktop_video_codec_for(
+    cfg: &ServerConfig,
+    peer_name: Option<&str>,
+    backend: EncoderBackend,
+) -> VideoCodecType {
+    let base_codec = cfg.effective_codec_for(peer_name);
+    if base_codec == VideoCodecType::KH265
+        && backend == EncoderBackend::Auto
+        && crate::media::encoder::effective_backend(backend) == EncoderBackend::Vaapi
+        && crate::desktop::capture::vaapi_hevc_lacks_pframes()
+    {
+        VideoCodecType::KH264
+    } else {
+        base_codec
+    }
+}
+
+fn separate_desktop_geometry_for(
+    cfg: &ServerConfig,
+    peer_name: Option<&str>,
+    backend: EncoderBackend,
+    device: Option<&str>,
+) -> bool {
+    device.is_none()
+        && desktop_video_codec_for(cfg, peer_name, backend) == VideoCodecType::KH265
+        && crate::desktop::capture::native_desktop_separate_geometry(cfg.capture_source, backend)
+}
+
 /// Compute right-side black padding (in pixels) for NVENC HEVC so `coded_width`
 /// is 32px-aligned without scaling the desktop content or smearing the right edge.
 fn nvenc_hevc_pad_right(width: u32, codec: VideoCodecType, backend: EncoderBackend) -> u32 {
@@ -7323,7 +7510,7 @@ mod refresh_cap_tests {
         assert_eq!(cfg.vr_eye_rates(true, false), (60_000, 600_000));
     }
 
-    async fn loopback_stereo() -> (PeerSession, tokio::net::TcpStream, mpsc::Receiver<TransportPacket>) {
+    pub(super) async fn loopback_stereo() -> (PeerSession, tokio::net::TcpStream, mpsc::Receiver<TransportPacket>) {
         use tokio::net::{TcpListener, TcpStream};
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
@@ -8092,5 +8279,125 @@ mod dpvr_switch_tests {
             sw.step(t0 + ms(2500), Some((DP_STATUS_NO_VR_MODE, 1)), false),
             DpvrAction::Announce
         );
+    }
+}
+
+#[cfg(test)]
+mod encoder_routing_tests {
+    use super::*;
+
+    fn test_displays() -> Vec<DisplayInfo> {
+        vec![
+            DisplayInfo {
+                display_id: "1".into(),
+                display_name: "eDP-1".into(),
+                display_type: DisplayType::KDisplayTypePhysical as i32,
+                refresh_rate_khz: 165_000,
+                ..Default::default()
+            },
+            DisplayInfo {
+                display_id: "2".into(),
+                display_name: "HDMI-A-1".into(),
+                display_type: DisplayType::KDisplayTypePhysical as i32,
+                refresh_rate_khz: 120_000,
+                ..Default::default()
+            },
+            DisplayInfo {
+                display_id: "virtual-1".into(),
+                display_name: "virtual-1".into(),
+                display_type: DisplayType::KDisplayTypePicoVirtual as i32,
+                refresh_rate_khz: 90_000,
+                ..Default::default()
+            },
+        ]
+    }
+
+    #[test]
+    fn nearest_routing_and_manual_overrides_follow_precedence() {
+        let mut cfg = ServerConfig::default();
+        cfg.encoder_backend = EncoderBackend::Qsv;
+        cfg.encoder_gpu = Some("/dev/dri/renderD128".into());
+        cfg.encoder_routing = EncoderRouting::Nearest;
+        cfg.display_encoders.insert(
+            "DP-1".into(),
+            EncoderSelection::new(EncoderBackend::Vaapi, Some("/dev/dri/renderD128".into())),
+        );
+
+        let fake_nearest = |out: &str| match out {
+            "HDMI-A-1" | "DP-1" => Some(EncoderSelection::new(EncoderBackend::Nvenc, None)),
+            "eDP-1" => Some(EncoderSelection::new(
+                EncoderBackend::Qsv,
+                Some("/dev/dri/renderD128".into()),
+            )),
+            _ => None,
+        };
+
+        // Explicit manual override wins over Nearest policy.
+        let (b_dp1, _) = resolve_display_encoder_with(&cfg, Some("DP-1"), fake_nearest);
+        assert_eq!(b_dp1, EncoderBackend::Vaapi);
+
+        // Nearest policy picks NVENC for HDMI-A-1 and QSV for eDP-1.
+        let (b_hdmi, g_hdmi) = resolve_display_encoder_with(&cfg, Some("HDMI-A-1"), fake_nearest);
+        assert_eq!((b_hdmi, g_hdmi.as_deref()), (EncoderBackend::Nvenc, None));
+        let (b_edp, g_edp) = resolve_display_encoder_with(&cfg, Some("eDP-1"), fake_nearest);
+        assert_eq!(b_edp, EncoderBackend::Qsv);
+        assert!(g_edp.is_some());
+
+        // Virtual / unmatched displays fall back to global config.
+        let (b_virt, _) = resolve_display_encoder_with(&cfg, None, fake_nearest);
+        assert_eq!(b_virt, EncoderBackend::Qsv);
+    }
+
+    #[tokio::test]
+    async fn mixed_gpu_displays_and_independent_vr_resolve_independently() {
+        let (mut session, _client, _rx) = refresh_cap_tests::loopback_stereo().await;
+        session.displays = test_displays();
+        session.cfg.app_version_name = Some("20.6.7".into());
+        session.cfg.codec = VideoCodecType::KH265;
+        session.cfg.qsv_color.p010 = true;
+        session.cfg.encoder_backend = EncoderBackend::Qsv;
+        session.cfg.encoder_gpu = Some("/dev/dri/renderD128".into());
+        session.cfg.encoder_routing = EncoderRouting::Nearest;
+        session.cfg.display_encoders.insert(
+            "HDMI-A-1".into(),
+            EncoderSelection::new(EncoderBackend::Nvenc, None),
+        );
+        session.cfg.display_encoders.insert(
+            "eDP-1".into(),
+            EncoderSelection::new(
+                EncoderBackend::Qsv,
+                Some("/dev/dri/renderD128".into()),
+            ),
+        );
+
+        let edp_cfg = session.desktop_encoder_config_for(
+            1728,
+            1080,
+            165,
+            30_000,
+            EncoderBackend::Qsv,
+            Some("/dev/dri/renderD128".into()),
+        );
+        assert_eq!(edp_cfg.backend, EncoderBackend::Qsv);
+        assert!(edp_cfg.bit_depth_10);
+
+        let hdmi_cfg = session.desktop_encoder_config_for(
+            1920,
+            1080,
+            120,
+            30_000,
+            EncoderBackend::Nvenc,
+            None,
+        );
+        assert_eq!(hdmi_cfg.backend, EncoderBackend::Nvenc);
+        assert!(!hdmi_cfg.bit_depth_10);
+
+        // VR resolves independently in Nearest mode (Auto / Nvenc, even while global fallback is QSV).
+        let (vr_b, vr_d) = session.resolve_vr_encoder();
+        assert_eq!((vr_b, vr_d), (EncoderBackend::Auto, None));
+
+        // Explicit VR override also isolates VR from desktop/global.
+        session.cfg.vr_encoder = Some(EncoderSelection::new(EncoderBackend::Nvenc, None));
+        assert_eq!(session.resolve_vr_encoder(), (EncoderBackend::Nvenc, None));
     }
 }

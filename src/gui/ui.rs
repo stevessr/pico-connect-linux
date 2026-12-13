@@ -451,6 +451,51 @@ pub fn select_owned_width(s: &Gui, k: &Kit, layer: &mut Vec<El>, key: &'static s
         .build(k, layer)
 }
 
+pub fn select_dynamic(
+    s: &Gui,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    key: String,
+    opts: Vec<(String, String)>,
+    current: &str,
+    f: impl Fn(&mut Gui, &str) + Clone + 'static,
+) -> El {
+    let options: Vec<SelectOption> = opts
+        .into_iter()
+        .map(|(id, l)| SelectOption::new(id, l))
+        .collect();
+    let is_open = s.open == Some("display-encoder")
+        && s.open_display.as_deref() == Some(key.as_str());
+    let toggle_key = key.clone();
+    Select::options(key, options)
+        .appearance(SelectAppearance::Field)
+        .width(250.0)
+        .menu_width(250.0)
+        .current(Some(current))
+        .open(is_open)
+        .on_toggle(move |s: &mut Gui| {
+            let same = s.open == Some("display-encoder")
+                && s.open_display.as_deref() == Some(toggle_key.as_str());
+            if same {
+                s.open = None;
+                s.open_display = None;
+            } else {
+                s.open = Some("display-encoder");
+                s.open_display = Some(toggle_key.clone());
+            }
+        })
+        .on_close(|s: &mut Gui| {
+            s.open = None;
+            s.open_display = None;
+        })
+        .on_choose(move |s: &mut Gui, v: &str, _: &mut Tx| {
+            s.open = None;
+            s.open_display = None;
+            f(s, v);
+        })
+        .build(k, layer)
+}
+
 pub fn icon_el(i: &'static Icon, size: f32, c: Color) -> El {
     icon(i, size).color(c)
 }

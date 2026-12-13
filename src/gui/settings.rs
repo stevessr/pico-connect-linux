@@ -4,6 +4,7 @@
 //! it shortly after it stops changing, so no control needs its own save call. Missing or
 //! unknown fields fall back to the defaults, so older and newer files both load.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use pico_connect_linux::desktop::pch_portal::PchEdge;
 use pico_connect_linux::desktop::input::{CursorPolicy, DesktopInputTuning};
 use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
+use pico_connect_linux::media::gpu::{EncoderRouting, EncoderSelection};
 use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
 use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
 use pico_connect_linux::runtime::NetworkPriority;
@@ -40,6 +42,9 @@ pub struct Settings {
     pub bit_depth_10: bool,
     pub encoder_backend: EncoderBackend,
     pub encoder_gpu: Option<String>,
+    pub encoder_routing: EncoderRouting,
+    pub display_encoders: BTreeMap<String, EncoderSelection>,
+    pub vr_encoder: Option<EncoderSelection>,
     pub package_type: i32,
     pub experimental_1067_dynamic_extension: bool,
     pub capture_source: CaptureSource,
@@ -136,6 +141,9 @@ impl Settings {
             bit_depth_10: c.bit_depth_10,
             encoder_backend: c.encoder_backend,
             encoder_gpu: c.encoder_gpu.clone(),
+            encoder_routing: c.encoder_routing,
+            display_encoders: c.display_encoders.clone(),
+            vr_encoder: c.vr_encoder.clone(),
             package_type: c.package_type as i32,
             experimental_1067_dynamic_extension: c.experimental_1067_dynamic_extension,
             capture_source: c.capture_source,
@@ -217,6 +225,16 @@ impl Settings {
         c.bit_depth_10 = self.bit_depth_10;
         c.encoder_backend = self.encoder_backend;
         c.encoder_gpu = self.encoder_gpu.clone();
+        c.encoder_routing = self.encoder_routing;
+        c.display_encoders = self
+            .display_encoders
+            .iter()
+            .filter_map(|(k, v)| {
+                let k = k.trim();
+                (!k.is_empty()).then(|| (k.to_owned(), v.clone()))
+            })
+            .collect();
+        c.vr_encoder = self.vr_encoder.clone();
         c.package_type = PackageType::try_from(self.package_type).unwrap_or(d.package_type);
         c.experimental_1067_dynamic_extension = self.experimental_1067_dynamic_extension;
         c.capture_source = self.capture_source;
@@ -330,6 +348,12 @@ mod tests {
             encoder_backend: EncoderBackend::Qsv,
             qsv_color: pico_connect_linux::media::encoder::QsvColor { bt601: true, full_range: true, p010: true },
             encoder_gpu: Some("0000:00:02.0".into()),
+            encoder_routing: EncoderRouting::Nearest,
+            display_encoders: BTreeMap::from([
+                ("HDMI-A-1".into(), EncoderSelection::new(EncoderBackend::Nvenc, None)),
+                ("eDP-1".into(), EncoderSelection::new(EncoderBackend::Qsv, Some("0000:00:02.0".into()))),
+            ]),
+            vr_encoder: Some(EncoderSelection::new(EncoderBackend::Nvenc, Some("0000:01:00.0".into()))),
             face_tracking_mode: FaceTrackingMode::LipsOnly,
             capture_source: CaptureSource::PipeWire,
             codec: VideoCodecType::KAv1 as i32,
@@ -364,6 +388,9 @@ mod tests {
         assert_eq!(s.touch_enabled, None);
         assert_eq!(s.cursor_policy, None);
         assert_eq!(s.desktop_input_tuning, None);
+        assert_eq!(s.encoder_routing, EncoderRouting::Global);
+        assert!(s.display_encoders.is_empty());
+        assert_eq!(s.vr_encoder, None);
         assert!(serde_json::from_str::<Settings>(r#"{"edge": "diagonal"}"#).is_err());
     }
 }

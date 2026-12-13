@@ -113,6 +113,8 @@ pub struct Gui {
     pub controller_yaw: [f32; 2],
     /// Key of the open dropdown or binding picker.
     pub open: Option<&'static str>,
+    /// Specific dynamic dropdown key when `open == Some("display-encoder")`.
+    pub open_display: Option<String>,
     pub now: f64,
     pub toast: Option<Toast>,
 
@@ -192,6 +194,7 @@ impl Gui {
             binding_draft: Vec::new(),
             controller_yaw: [0.0; 2],
             open: None,
+            open_display: None,
             now: 0.0,
             toast: None,
             host_name: TextEdit::new(cfg.device_name.clone()),
