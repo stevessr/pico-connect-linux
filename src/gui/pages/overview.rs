@@ -37,7 +37,7 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
                 (false, true) => s.t("VR 串流", "VR"),
                 (false, false) => s.t("待机", "Idle"),
             };
-            let link = if peer.is_usb { "USB" } else { "Wi-Fi" };
+            let link = peer.usb_link.map_or("Wi-Fi", |link| link.label());
             card = card.child(
                 row()
                     .w_full()
@@ -86,7 +86,7 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
             .connected_peers
             .values()
             .chain(st.connected_peer.iter())
-            .find(|p| !p.is_usb && p.peer_addr.parse().ok() == Some(peer.addr));
+            .find(|p| p.usb_link.is_none() && p.peer_addr.parse().ok() == Some(peer.addr));
         let here = app.is_some();
         let mut r = row()
             .w_full()
@@ -274,16 +274,25 @@ fn telemetry(s: &Gui, k: &Kit) -> El {
     let number = |n: i64, suffix: &str| if n > 0 { format!("{n} {suffix}") } else { "—".into() };
     let rate = |n: i64| if n > 0 { format!("{:.1} Mbps", n as f64 / 1000.0) } else { "—".into() };
     let line = |label: &str, value: String| ui::item(k, label, muted(k, value));
+    let usb = st.connected_peer.as_ref().and_then(|peer| peer.usb_link);
+    if let Some(link) = usb {
+        rows.push(line(s.t("USB 协商速率等级 · 主机", "Negotiated USB class · host"), link.label().into()));
+    }
     if let Some((t, v)) = &st.link_telemetry && fresh(t) {
         let val = |x: &str| if x.is_empty() { "—".into() } else { x.to_owned() };
-        rows.extend([
-            line(s.t("无线信道", "Wi-Fi channel"), val(&v.wireless_channel)),
-            line(s.t("无线信号", "Wi-Fi signal"), val(&v.wireless_rssi)),
-            line(s.t("无线链路速率", "Wi-Fi link speed"), val(&v.wireless_speed)),
-            line(s.t("无线频率", "Wi-Fi frequency"), val(&v.wireless_frequency)),
-            line(s.t("USB 类型", "USB type"), val(&v.usb_type)),
-            line(s.t("USB 速率", "USB speed"), val(&v.usb_speed)),
-        ]);
+        if usb.is_some() {
+            rows.extend([
+                line(s.t("USB 类型 · 头显", "USB type · headset"), val(&v.usb_type)),
+                line(s.t("USB 速率 · 头显", "USB speed · headset"), val(&v.usb_speed)),
+            ]);
+        } else {
+            rows.extend([
+                line(s.t("无线信道", "Wi-Fi channel"), val(&v.wireless_channel)),
+                line(s.t("无线信号", "Wi-Fi signal"), val(&v.wireless_rssi)),
+                line(s.t("无线链路速率", "Wi-Fi link speed"), val(&v.wireless_speed)),
+                line(s.t("无线频率", "Wi-Fi frequency"), val(&v.wireless_frequency)),
+            ]);
+        }
     }
     if let Some((t, v)) = &st.desktop_telemetry && fresh(t) {
         rows.push(row_pad(muted(k, s.t("桌面串流 · 头显回传", "Desktop stream · peer telemetry"))));

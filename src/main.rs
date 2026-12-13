@@ -439,6 +439,8 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Check the host USB link and PICO CSP descriptors without claiming interfaces
+    UsbCheck,
     /// Manage niri virtual displays (list, create, delete)
     #[command(alias = "vd")]
     VirtualDisplay {
@@ -622,6 +624,7 @@ fn build_command(locale: Locale) -> clap::Command {
                 .help_heading("选项"),
         );
 
+    cmd = cmd.mut_subcommand("usb-check", |c| c.about("检查主机 USB 链路和 PICO CSP 描述符，不占用接口"));
     for (id, help) in ZH_CN_ARG_HELP {
         cmd = cmd.mut_arg(*id, |a| a.help(*help).help_heading("选项"));
     }
@@ -646,6 +649,10 @@ async fn main() -> anyhow::Result<()> {
         let mut cmd = build_command(locale);
         generate_completions(shell, &mut cmd, &mut std::io::stdout());
         return Ok(());
+    }
+
+    if matches!(args.command, Some(Commands::UsbCheck)) {
+        return pico_connect_linux::transport::usb::check_usb();
     }
 
     if args.install_steamvr {

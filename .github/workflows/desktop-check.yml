@@ -44,7 +44,7 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: nextest@0.9.150
-      - name: Run desktop and TCP regression tests
+      - name: Run desktop, TCP and USB regression tests
         env:
           PICO_REQUIRE_NATIVE_DESKTOP: '1'
           PICO_REQUIRE_OPT_SHADER: '1'
@@ -52,6 +52,7 @@ jobs:
           cargo +stable nextest run --locked --lib \
             'desktop::' \
             'transport::tcp::tests' \
+            'transport::usb::' \
             'transport::framing::' \
             'media::bitrate::' \
             'media::encoder::' \

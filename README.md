@@ -139,6 +139,25 @@ This uses local TCP feedback, not a UDP probe, and does not adjust USB or DP-VR.
 place; the SteamVR FFmpeg fallback batches changes and may pause briefly to restart its encoders. These are
 encoder targets, not hard traffic limits or guaranteed throughput.
 
+### USB streaming (10.6.7, experimental)
+
+Use a USB 3 data cable and port, open PICO Connect on the headset and approve the connection there.
+Try these separately (the second command starts the service):
+
+```bash
+pico-connect-linux usb-check
+pico-connect-linux --app-version 10.6.7 --network-priority wired-only
+```
+
+`usb-check` reads the host link class and CSP descriptors without claiming interfaces or stopping ADB.
+Success confirms a matching bulk endpoint pair, not permission, a handshake or video playback.
+If only ADB appears, check headset USB debugging and PICO Connect. No DP-VR is needed.
+
+With the 10.6.7 profile, the per-display desktop target respects both the host `--desktop-bitrate`
+and a positive headset request. Only host-confirmed SuperSpeed / SuperSpeed+ can use the existing
+60 Mbps standard desktop ceiling; slower or unknown links retain the 20 Mbps ceiling.
+This is a Linux host policy, not measured throughput. VR bitrate and other profiles are unchanged.
+
 ## Development & Contributing
 
 If you are not using `nix develop`, install [cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/) in addition to the build dependencies.

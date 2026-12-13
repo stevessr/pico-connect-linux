@@ -243,7 +243,7 @@ pub struct ConnectedPeerInfo {
     pub protocol_version: String,
     pub hmd_os: String,
     pub peer_addr: String,
-    pub is_usb: bool,
+    pub usb_link: Option<crate::transport::usb::UsbLink>,
     pub desktop_streaming: bool,
     pub vr_streaming: bool,
 }

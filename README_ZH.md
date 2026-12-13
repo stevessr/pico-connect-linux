@@ -128,6 +128,22 @@ programs.pico-connect-linux = {
 调速使用本地 TCP 反馈，不需要额外的 UDP 探测，不调整 USB 或 DP-VR。NVENC 直通支持在线调速；
 SteamVR 的 FFmpeg 备用路径会合并变更后重启编码进程，可能短暂停顿。码率是编码目标，不是带宽保证或硬限流。
 
+### 10.6.7 USB 串流（实验性）
+
+使用 USB 3 数据线和端口，在头显中打开 PICO 互联并确认连接。第一条命令只做检查，第二条启动服务：
+
+```bash
+pico-connect-linux usb-check
+pico-connect-linux --app-version 10.6.7 --network-priority wired-only
+```
+
+`usb-check` 读取主机协商的速率等级和 CSP 描述符，不占用接口、不停止 ADB。检查通过仅说明找到了匹配的
+双向批量端点，不代表授权、握手或视频播放成功。若只有 ADB 而无 CSP，请检查头显 USB 调试和 PICO 互联状态。无需 DP-VR。
+
+选择 10.6.7 时，每屏桌面码率受主机 `--desktop-bitrate` 和头显有效请求共同限制。只有主机确认
+SuperSpeed / SuperSpeed+ 才允许使用现有普通桌面的 60 Mbps 上限；低速或速率未知时仍为 20 Mbps。
+这是 Linux 端的策略，不是实测带宽。VR 码率和其他协议版本不变。
+
 ## 开发与贡献
 
 若未使用 `nix develop`，请在构建依赖之外安装 [cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/)。

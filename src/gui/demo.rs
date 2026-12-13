@@ -121,7 +121,7 @@ pub fn fill(s: &mut Gui) {
         hmd_model: pico_connect_linux::headset::HeadsetModel::PicoSpacePro,
         hmd_os: "Android".into(),
         peer_addr: "192.168.1.42:54321".into(),
-        is_usb: false,
+        usb_link: None,
         desktop_streaming: false,
         vr_streaming: true,
     });

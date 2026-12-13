@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
+use nusb::Speed;
 use nusb::transfer::{Direction, EndpointType, RequestBuffer, TransferError};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
@@ -56,6 +57,163 @@ pub const PICO_USB_DEVICES: &[(u16, u16)] = &[
 
 pub fn is_pico_usb_device(vid: u16, pid: u16) -> bool {
     PICO_USB_DEVICES.contains(&(vid, pid))
+}
+
+/// Negotiated bus speed, never inferred from a cable, descriptor or peer report.
+/// A USB session may exist even if the OS cannot identify its speed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UsbLink(pub(crate) Option<Speed>);
+
+impl UsbLink {
+    pub fn label(self) -> &'static str {
+        match self.0 {
+            Some(Speed::SuperPlus) => "USB 3 (SuperSpeed+)",
+            Some(Speed::Super) => "USB 3 (SuperSpeed)",
+            Some(Speed::High) => "USB 2 (High-Speed)",
+            Some(Speed::Full) => "USB (Full-Speed)",
+            Some(Speed::Low) => "USB (Low-Speed)",
+            _ => crate::i18n::tr("USB (speed unknown)", "USB（速率未知）"),
+        }
+    }
+
+    pub(crate) fn superspeed(self) -> bool {
+        matches!(self.0, Some(Speed::Super | Speed::SuperPlus))
+    }
+}
+
+#[derive(Debug)]
+struct CspInterface {
+    number: u8,
+    alt: u8,
+    input: (u8, usize),
+    output: (u8, usize),
+}
+
+// Prefer ff/ff/00 even when a legacy interface appears first. Never combine
+// endpoints from different alternate settings or claim an ADB/MTP interface.
+fn select_csp(
+    config: &nusb::descriptors::Configuration<'_>,
+    dp_desktop_mode: bool,
+) -> Option<CspInterface> {
+    config
+        .interface_alt_settings()
+        // The permission-only DP desktop PID re-enumerates after approval.
+        // Never ask it to switch alternate settings.
+        .filter(|alt| !dp_desktop_mode || alt.alternate_setting() == 0)
+        .filter(|alt| {
+            alt.class() == 0xff && alt.subclass() == 0xff && matches!(alt.protocol(), 0 | 0xff)
+        })
+        .filter_map(|alt| {
+            let endpoint = |direction| {
+                alt.endpoints()
+                    .find(|ep| {
+                        ep.transfer_type() == EndpointType::Bulk
+                            && ep.direction() == direction
+                            && ep.max_packet_size() != 0
+                    })
+                    .map(|ep| (ep.address(), ep.max_packet_size()))
+            };
+            let csp = CspInterface {
+                number: alt.interface_number(),
+                alt: alt.alternate_setting(),
+                input: endpoint(Direction::In)?,
+                output: endpoint(Direction::Out)?,
+            };
+            Some(((alt.protocol(), csp.alt), csp))
+        })
+        .min_by_key(|(priority, _)| *priority)
+        .map(|(_, csp)| csp)
+}
+
+/// Read the active configuration only. No interface claims, resets, ADB
+/// commands, driver installation, or changes to the running session.
+pub fn check_usb() -> anyhow::Result<()> {
+    use crate::i18n::tr;
+    let mut found = false;
+    let mut csp_found = false;
+    let devices = nusb::list_devices().map_err(|e| {
+        anyhow::anyhow!(
+            "{}: {e}",
+            tr(
+                "Cannot enumerate USB devices; check access to the host USB bus",
+                "无法枚举 USB 设备，请检查主机 USB 总线是否可访问"
+            )
+        )
+    })?;
+    for dev in devices.filter(|d| is_pico_usb_device(d.vendor_id(), d.product_id())) {
+        found = true;
+        let link = UsbLink(dev.speed());
+        println!("{}: {}", tr("Host link", "主机链路"), link.label());
+        if !link.superspeed() {
+            println!(
+                "{}",
+                tr(
+                    "SuperSpeed not confirmed. Check the USB 3 cable and port.",
+                    "未确认 SuperSpeed，请检查 USB 3 数据线和端口。"
+                )
+            );
+        }
+        let device = match dev.open() {
+            Ok(device) => device,
+            Err(e) => {
+                println!(
+                    "{}: {e}",
+                    tr(
+                        "Cannot open USB device; check udev access",
+                        "无法打开 USB 设备，请检查 udev 权限"
+                    )
+                );
+                continue;
+            }
+        };
+        let Ok(config) = device.active_configuration() else {
+            println!("{}", tr("No active USB configuration", "无活动 USB 配置"));
+            continue;
+        };
+        if let Some(csp) = select_csp(&config, dev.product_id() == 0x00cb) {
+            println!(
+                "CSP: interface={} alt={} IN={:#04x} OUT={:#04x}",
+                csp.number, csp.alt, csp.input.0, csp.output.0
+            );
+            csp_found = true;
+        } else if config
+            .interface_alt_settings()
+            .any(|a| (a.class(), a.subclass(), a.protocol()) == (0xff, 0x42, 1))
+        {
+            println!(
+                "{}",
+                tr(
+                    "ADB interface but no CSP. Check USB debugging and open PICO Connect on the headset.",
+                    "仅检测到 ADB 接口而无 CSP，请检查 USB 调试并在头显中打开 PICO 互联。"
+                )
+            );
+        } else {
+            println!(
+                "{}",
+                tr(
+                    "No CSP bulk pair. Open PICO Connect on the headset.",
+                    "未检测到 CSP 双向批量端点，请在头显中打开 PICO 互联。"
+                )
+            );
+        }
+    }
+    anyhow::ensure!(
+        found,
+        "{}",
+        tr(
+            "No supported PICO USB device detected",
+            "未检测到受支持的 PICO USB 设备"
+        )
+    );
+    anyhow::ensure!(
+        csp_found,
+        "{}",
+        tr(
+            "No readable PICO CSP descriptor",
+            "未找到可读取的 PICO CSP 描述符"
+        )
+    );
+    Ok(())
 }
 
 /// Spawn a stoppable USB watcher that polls for attached PICO headsets and emits connected transports.
@@ -147,51 +305,33 @@ fn open_pico_usb_bulk(
     let device = dev_info.open()?;
     let config = device.active_configuration()?;
 
-    // Find vendor-specific CSP interface (official 30-entry table: class=0xFF, subclass=0xFF, protocol=0x00;
-    // also accept protocol=0xFF for legacy firmware compatibility) with bulk IN & OUT endpoints.
-    let mut chosen = None;
-    for iface in config.interfaces() {
-        for alt in iface.alt_settings() {
-            if alt.class() == 0xFF
-                && alt.subclass() == 0xFF
-                && (alt.protocol() == 0x00 || alt.protocol() == 0xFF)
-            {
-                let mut ep_in = None;
-                let mut ep_out = None;
-                for ep in alt.endpoints() {
-                    if ep.transfer_type() == EndpointType::Bulk {
-                        match ep.direction() {
-                            Direction::In => ep_in = Some((ep.address(), ep.max_packet_size())),
-                            Direction::Out => ep_out = Some((ep.address(), ep.max_packet_size())),
-                        }
-                    }
-                }
-                if let (Some((i, i_mps)), Some((o, o_mps))) = (ep_in, ep_out) {
-                    chosen = Some((iface.interface_number(), i, i_mps, o, o_mps));
-                    break;
-                }
-            }
-        }
-        if chosen.is_some() {
-            break;
-        }
-    }
-
-    let (iface_num, ep_in, ep_in_mps, ep_out, ep_out_mps) =
-        chosen.ok_or_else(|| anyhow::anyhow!("no PICO CSP bulk interface (ff/ff/00) found"))?;
+    let link = UsbLink(dev_info.speed());
+    let dp_desktop_mode = dev_info.product_id() == 0x00cb;
+    let CspInterface {
+        number: iface_num,
+        alt,
+        input: (ep_in, ep_in_mps),
+        output: (ep_out, ep_out_mps),
+    } = select_csp(&config, dp_desktop_mode).ok_or_else(|| {
+        anyhow::anyhow!("no PICO CSP bulk interface (ff/ff/00 or ff/ff/ff) found")
+    })?;
 
     // Match official `ps_base::UsbDeviceAsync::Activate` receive buffer sizing:
     // `4 * wMaxPacketSize` (2048 B on USB 2.0 HS, 4096 B on USB 3.0 SS).
     let rx_buf_size = (ep_in_mps.max(512) * 4).clamp(2048, 16384);
 
     let interface = device.claim_interface(iface_num)?;
+    if alt != 0 {
+        interface.set_alt_setting(alt)?;
+    }
     // In DP desktop mode (2d40:00cb) the HMD only runs the permission handshake and then
     // re-enumerates as 00c5; never poke its endpoints there.
-    let dp_desktop_mode = dev_info.product_id() == 0x00cb;
     let device_for_reset = device.clone();
     info!(
         device = %label,
         iface = iface_num,
+        alt,
+        link = link.label(),
         ep_in = format_args!("0x{:02x}", ep_in),
         ep_in_mps,
         rx_buf_size,
@@ -208,7 +348,7 @@ fn open_pico_usb_bulk(
     let iface_out = interface.clone();
     let label_out = label.clone();
     let mut stop_out = stop_rx.clone();
-    tokio::spawn(async move {
+    let writer = tokio::spawn(async move {
         let mut frame_buf = BytesMut::with_capacity(64 * 1024);
         let mut out_queue = iface_out.bulk_out_queue(ep_out);
         let mut tx_pkts: u64 = 0;
@@ -290,6 +430,14 @@ fn open_pico_usb_bulk(
                         failed = true;
                         break;
                     }
+                    // A short success would splice the next chunk/packet into
+                    // this payload. Do not count it or continue a corrupt stream.
+                    if c.data.actual_length() != chunk.len() {
+                        warn!(device = %label_out, sent = c.data.actual_length(), expected = chunk.len(),
+                            "{}", crate::i18n::tr("Short USB bulk OUT; closing session", "USB 批量发送不完整，正在关闭会话"));
+                        failed = true;
+                        break;
+                    }
                 } else {
                     break;
                 }
@@ -327,13 +475,13 @@ fn open_pico_usb_bulk(
     });
 
     // USB Bulk IN task: multi-URB cancel-safe Queue matching official `4 * wMaxPacketSize`,
-    // releases claimed interface & clears active_devices entry on exit.
+    // feeds the same CSP session as the writer.
     let label_in = label.clone();
     let mut stop_in = stop_rx;
-    tokio::spawn(async move {
+    let reader = tokio::spawn(async move {
         const USB_IN_CONCURRENT: usize = 8;
         // HMD -> PC carries RPC/Switch/Audio/Tracking only (never > 64 KiB in practice);
-        // cap at 2 MiB so any framing desync fails fast instead of silently swallowing 32 MiB.
+        // cap at 256 KiB so any framing desync fails fast instead of silently swallowing 32 MiB.
         const USB_IN_MAX_PACKET_LEN: usize = 256 * 1024;
 
         let mut dec = PacketDecoder::new();
@@ -592,9 +740,107 @@ fn open_pico_usb_bulk(
                 }
             }
         }
-        drop(in_queue);
+    });
+
+    tokio::spawn(async move {
+        finish_pair(reader, writer).await;
         active_devices.lock().unwrap().remove(&key);
     });
 
-    Ok((PeerSender::new(ctrl_tx, video_tx, label, true), in_rx))
+    let mut sender = PeerSender::new(ctrl_tx, video_tx, label, true);
+    sender.usb_link = Some(link);
+    Ok((sender, in_rx))
+}
+
+// An OUT failure must also close the session's IN receiver and release the
+// claim, even if the headset keeps sending keepalives. Wait for both queues
+// to drop before the watcher can re-open the same device.
+async fn finish_pair(
+    mut reader: tokio::task::JoinHandle<()>,
+    mut writer: tokio::task::JoinHandle<()>,
+) {
+    let other = tokio::select! {
+        _ = &mut reader => writer,
+        _ = &mut writer => reader,
+    };
+    other.abort();
+    let _ = other.await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nusb::descriptors::Configuration;
+
+    fn config(alts: &[(u8, u8, u8, u8, &[u8])]) -> Vec<u8> {
+        let mut bytes = vec![9, 2, 0, 0, 0, 1, 0, 0x80, 50];
+        for &(number, alt, subclass, protocol, eps) in alts {
+            bytes[4] = bytes[4].max(number + 1);
+            bytes.extend([
+                9,
+                4,
+                number,
+                alt,
+                eps.len() as u8,
+                0xff,
+                subclass,
+                protocol,
+                0,
+            ]);
+            for &ep in eps {
+                bytes.extend([7, 5, ep, 2, 0, 2, 0]);
+            }
+        }
+        let len = bytes.len() as u16;
+        bytes[2..4].copy_from_slice(&len.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn csp_prefers_exact_pair_and_keeps_its_alt_setting() {
+        let raw = config(&[
+            (0, 0, 0x42, 1, &[0x81, 1]), // ADB
+            (1, 0, 0xff, 0xff, &[0x82, 2]),
+            (2, 0, 0xff, 0, &[]),
+            (2, 1, 0xff, 0, &[0x83, 3]),
+        ]);
+        let csp = select_csp(&Configuration::new(&raw), false).unwrap();
+        assert_eq!((csp.number, csp.alt), (2, 1));
+        assert_eq!((csp.input, csp.output), ((0x83, 512), (3, 512)));
+        let dp = select_csp(&Configuration::new(&raw), true).unwrap();
+        assert_eq!((dp.number, dp.alt), (1, 0));
+    }
+
+    #[test]
+    fn csp_never_borrows_endpoints_from_another_alt_or_adb() {
+        let raw = config(&[
+            (0, 0, 0x42, 1, &[0x81, 1]),
+            (1, 0, 0xff, 0, &[0x82]),
+            (1, 1, 0xff, 0, &[2]),
+        ]);
+        assert!(select_csp(&Configuration::new(&raw), false).is_none());
+        let legacy = config(&[(0, 0, 0xff, 0xff, &[0x81, 1])]);
+        assert!(select_csp(&Configuration::new(&legacy), false).is_some());
+    }
+
+    #[tokio::test]
+    async fn either_half_closing_releases_the_other_before_reopen() {
+        for writer_failed in [true, false] {
+            let (guard, released) = tokio::sync::oneshot::channel::<()>();
+            let waiting = tokio::spawn(async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            });
+            let done = tokio::spawn(async {});
+            let pair = if writer_failed {
+                (waiting, done)
+            } else {
+                (done, waiting)
+            };
+            tokio::time::timeout(Duration::from_secs(1), finish_pair(pair.0, pair.1))
+                .await
+                .unwrap();
+            assert!(released.await.is_err());
+        }
+    }
 }
