@@ -250,6 +250,13 @@ impl Capture {
         self.slot
     }
 
+    // The slot was fenced before copy(_with_damage) was issued. A format
+    // prefetch alone must not start a new copy on the encode submission path.
+    #[cfg(native_qsv)]
+    pub(super) fn copy_in_progress(&self) -> bool {
+        self.pending.is_some() && self.copied
+    }
+
     fn dispatch(&mut self, timeout: i32) -> Result<()> {
         let dispatched = self.queue.dispatch_pending(&mut self.state)?;
         self.conn.flush()?;

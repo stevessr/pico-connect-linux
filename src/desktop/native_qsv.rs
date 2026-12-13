@@ -221,6 +221,13 @@ impl Encoder {
         Ok(QsvSurface(surface))
     }
 
+    fn prepare_surface(&mut self, frame: &QsvFrame<'_>) -> Result<(QsvSurface, u64, Instant)> {
+        let at = Instant::now();
+        let surface = self.vpp(frame)?;
+        let vpp_us = at.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        Ok((surface, vpp_us, at))
+    }
+
     // Synchronous helper used when PICO_QSV_PIPELINE=0 and in tests.
     // The returned slice belongs to this encoder until the next encode call.
     #[cfg(test)]
@@ -761,6 +768,24 @@ fn log_active(
     );
 }
 
+// A compositor copy may have finished while we waited for the encoder
+// or writer. Sample once, without waiting for another refresh. Never
+// loop on continuous motion or lose the last edit on a static screen.
+fn select_for_submit<T>(
+    stats: &mut CadenceStats,
+    pending: T,
+    copy_in_progress: bool,
+    poll: impl FnOnce(i32) -> Result<Option<T>>,
+) -> Result<T> {
+    if copy_in_progress && let Some(latest) = poll(0)? {
+        stats.record_fresh(false);
+        stats.replaced += 1;
+        stats.replaced_at_submit += 1;
+        return Ok(latest);
+    }
+    Ok(pending)
+}
+
 struct CadenceStats {
     report: Instant,
     sent: u64,
@@ -776,6 +801,7 @@ struct CadenceStats {
     source_to_queue_max_us: u64,
     writer_queue_max_us: u32,
     replaced: u64,
+    replaced_at_submit: u64,
     rejected: u64,
     recovery: u64,
 }
@@ -797,6 +823,7 @@ impl CadenceStats {
             source_to_queue_max_us: 0,
             writer_queue_max_us: 0,
             replaced: 0,
+            replaced_at_submit: 0,
             rejected: 0,
             recovery: 0,
         }
@@ -845,6 +872,7 @@ impl CadenceStats {
             source_to_queue_max_us = self.source_to_queue_max_us,
             writer_queue_max_us = self.writer_queue_max_us,
             replaced = self.replaced,
+            replaced_at_submit = self.replaced_at_submit,
             rejected = self.rejected,
             forced_idr = self.recovery,
             "QSV desktop cadence"
@@ -852,6 +880,7 @@ impl CadenceStats {
         self.source_to_queue_max_us = 0;
         self.writer_queue_max_us = 0;
         self.replaced = 0;
+        self.replaced_at_submit = 0;
         self.rejected = 0;
         self.recovery = 0;
         self.report = Instant::now();
@@ -1109,7 +1138,17 @@ fn stream(
 
             if let Some(p) = &pipeline {
                 if !in_flight && !backlog {
-                    if let Some((surface, vpp_us, captured_at)) = pending.take() {
+                    if let Some(queued) = pending.take() {
+                        let (surface, vpp_us, captured_at) = select_for_submit(
+                            &mut stats,
+                            queued,
+                            cap.copy_in_progress(),
+                            |timeout| {
+                                cap.next_qsv(timeout)?
+                                    .map(|frame| encoder.prepare_surface(&frame))
+                                    .transpose()
+                            },
+                        )?;
                         waiting = false;
                         last_encode = Instant::now();
                         let idr = std::mem::take(&mut need_idr);
@@ -1190,14 +1229,8 @@ fn stream(
                 encoder.sync_slot(cap.next_slot())?;
                 if let Some(frame) = cap.next_qsv(if backlog { 0 } else if in_flight { 1 } else { 10 })? {
                     stats.record_fresh(in_flight);
-                    let captured_at = Instant::now();
-                    let surf = encoder.vpp(&frame)?;
                     stats.replaced += u64::from(pending.is_some());
-                    pending = Some((
-                        surf,
-                        captured_at.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
-                        captured_at,
-                    ));
+                    pending = Some(encoder.prepare_surface(&frame)?);
                     continue;
                 }
                 if backlog {
@@ -1336,6 +1369,38 @@ fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qsv_165hz_submit_prefers_completed_copy_without_waiting_for_damage() -> Result<()> {
+        let start = Instant::now();
+        let period = Duration::from_nanos(1_000_000_000 / 165);
+        let mut stats = CadenceStats::new();
+        // Writer stalls for two refreshes. A newer copy is already ready.
+        let old = (1, 80, start);
+        let latest = (3, 90, start + 2 * period);
+        let selected = select_for_submit(&mut stats, old, true, |timeout| {
+            assert_eq!(timeout, 0);
+            Ok(Some(latest))
+        })?;
+        assert_eq!(selected, latest);
+        // Queue clears on a static display: retain the final edit.
+        let last = (4, 100, start + 3 * period);
+        let retained = select_for_submit(&mut stats, last, true, |timeout| {
+            assert_eq!(timeout, 0);
+            Ok(None)
+        })?;
+        assert_eq!(retained, last);
+        let unpolled = select_for_submit(&mut stats, last, false, |_| panic!("no copy issued"))?;
+        assert_eq!(unpolled, last);
+        assert_eq!((stats.replaced_at_submit, stats.replaced, stats.fresh), (1, 1, 1));
+        // The recovery barrier and PTS continue to apply to the selected input.
+        let mut order = PacketOrder::default();
+        order.submit(7, true, selected.2)?;
+        order.submit(7, false, retained.2)?;
+        assert_eq!(order.complete(0, true)?.unwrap().captured_at, latest.2);
+        assert_eq!(order.complete(1, false)?.unwrap().captured_at, last.2);
+        Ok(())
+    }
 
     #[test]
     fn delayed_qsv_recovery_keeps_original_capture_and_blocks_stale_aus() -> Result<()> {
