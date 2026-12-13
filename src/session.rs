@@ -181,9 +181,6 @@ pub struct ServerConfig {
     pub auto_bitrate: bool,
     /// Frame buffering for jitter smoothing (`game.frameBuffer`).
     pub frame_buffer: bool,
-    /// Automatically sync PICO headset refresh rate with the active scene via ADB
-    /// (`pico_window_suite`): 90 Hz for VR / high-refresh screens, 60 Hz for 60 Hz screens.
-    pub auto_headset_refresh: bool,
     /// Show headset performance overlay (`game.performancePanel`).
     pub performance_panel: bool,
     /// Enable PC-to-HMD reverse keyboard/mouse sharing (PCH / 鼠标跨屏联动).
@@ -518,7 +515,6 @@ impl Default for ServerConfig {
             color_mode: "default".to_string(),
             auto_bitrate: true,
             frame_buffer: false,
-            auto_headset_refresh: false,
             performance_panel: false,
             pch_enabled: true,
             pch_edge_capture: true,
@@ -1255,7 +1251,6 @@ pub struct PeerSession {
     /// Device name the panel resolution decision was last evaluated for.
     render_size_device: Option<String>,
     vr_driver_fps: u32,
-    refresh_ctl: crate::refresh_rate::HeadsetRefreshController,
     vr_config_dirty: bool,
     /// Present only for a negotiated, non-USB stereo session.
     vr_abr: Option<VrBitrate>,
@@ -1301,7 +1296,6 @@ impl PeerSession {
         let vr_w = (eff_w.clamp(320, 8192)) & !1;
         let vr_h = (eff_h.clamp(320, 8192)) & !1;
         let vr_fps = cfg.effective_vr_fps();
-        let auto_headset_refresh = cfg.auto_headset_refresh;
         let initial_displays = status
             .as_ref()
             .and_then(|s| s.read().ok().map(|g| g.displays.clone()))
@@ -1372,9 +1366,6 @@ impl PeerSession {
             vr_driver_width: vr_w,
             vr_driver_height: vr_h,
             vr_driver_fps: vr_fps,
-            refresh_ctl: crate::refresh_rate::HeadsetRefreshController::new(
-                auto_headset_refresh,
-            ),
             vr_config_dirty: false,
             vr_abr: None,
             headset_render_resolution: None,
@@ -2241,7 +2232,6 @@ impl PeerSession {
         self.release_pch_on_disconnect();
         self.stop_desktop_streaming();
         self.stop_vr_streaming();
-        self.refresh_ctl.restore_and_shutdown().await;
         self.stop_audio_streams();
         self.restore_dp_output().await;
         self.clear_connected_status();
@@ -4573,14 +4563,7 @@ impl PeerSession {
                     if req.height > 0 {
                         self.vr_driver_height = (req.height as u32).clamp(320, 8192) & !1;
                     }
-                    if self.cfg.auto_headset_refresh {
-                        self.refresh_ctl.set_target(Some(
-                            crate::refresh_rate::headset_hz_for_fps(self.cfg.effective_vr_fps()),
-                        ));
-                    }
-                    if self.cfg.auto_headset_refresh && self.refresh_ctl.is_active() {
-                        self.vr_driver_fps = self.cfg.effective_vr_fps();
-                    } else if req.frame_rate > 0 {
+                    if req.frame_rate > 0 {
                         self.vr_driver_fps = (req.frame_rate as u32).clamp(30, 144);
                     }
                 }
@@ -4801,24 +4784,7 @@ impl PeerSession {
                             "{}",
                             crate::i18n::tr("ignoring ChangeFrameRateEvent in DP-VR mode (pinned to 90Hz)", "DP-VR 模式下忽略 ChangeFrameRateEvent（固定为 90Hz）")
                         );
-                    } else if self.cfg.auto_headset_refresh && self.refresh_ctl.is_active() {
-                        self.vr_driver_fps = self.cfg.effective_vr_fps();
-                        self.vr_hub.set_refresh_rate(self.vr_driver_fps as f32);
-                        self.refresh_ctl.set_target(Some(
-                            crate::refresh_rate::headset_hz_for_fps(self.vr_driver_fps),
-                        ));
-                        debug!(
-                            requested = ev.frame_rate,
-                            pinned = self.vr_driver_fps,
-                            "{}",
-                            crate::i18n::tr("keeping VR FPS pinned while auto headset refresh sync is active", "自动头显刷新率同步已启用，保持 VR 帧率锁定")
-                        );
                     } else if ev.frame_rate > 0 {
-                        if self.cfg.auto_headset_refresh {
-                            self.refresh_ctl.set_target(Some(
-                                crate::refresh_rate::headset_hz_for_fps(self.cfg.effective_vr_fps()),
-                            ));
-                        }
                         self.vr_driver_fps = (ev.frame_rate as u32).clamp(30, 144);
                         self.vr_hub.set_refresh_rate(self.vr_driver_fps as f32);
                         let _ = write_driver_full_config(
@@ -6094,27 +6060,7 @@ impl PeerSession {
 
     fn sync_stream_activity(&mut self) {
         self.sync_audio_activity();
-        let desktop_fps: Vec<u32> = self
-            .desktop_video_streams
-            .values()
-            .filter_map(|vs| vs.video_codec_config.as_ref().map(|c| c.fps as u32))
-            .filter(|&fps| fps > 0)
-            .collect();
-        let target = crate::refresh_rate::target_headset_hz(
-            self.active_vr.is_some(),
-            self.vr_driver_fps,
-            &desktop_fps,
-        );
-        if self.refresh_ctl.set_target(target) {
-            match target {
-                Some(hz) => {
-                    push_runtime_log(&self.status, format!("Headset refresh rate -> {hz}Hz"))
-                }
-                None => push_runtime_log(&self.status, "Headset refresh rate restored"),
-            }
-        }
     }
-
 
     async fn resolve_desktop_stream_params(
         &self,

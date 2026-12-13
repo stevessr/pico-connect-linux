@@ -542,13 +542,6 @@ fn desktop_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
             ),
             explained(k,s.t("动态分辨率（实验性）","Dynamic resolution (experimental)"), s.t("仅原生 Niri/NVENC，使用支持的同宽高比模式；不改变系统显示模式，重启生效。","Native Niri/NVENC only; supported same-aspect modes, unchanged OS mode. Restart to apply."),
                 switch(k,c.desktop_dynamic_resolution,|s|s.cfg.desktop_dynamic_resolution=!s.cfg.desktop_dynamic_resolution)),
-            item(
-                k,
-                s.t("头显刷新率同步", "Headset refresh sync"),
-                switch(k, c.auto_headset_refresh, |s| {
-                    s.cfg.auto_headset_refresh = !s.cfg.auto_headset_refresh
-                }),
-            ),
             explained(
                 k, s.t("每屏默认目标", "Default per display"),
                 s.t("TCP 实验性上限 1000 Mbps，实际吞吐取决于网络和编码器。USB 上限不变。", "Experimental TCP ceiling: 1000 Mbps. Actual throughput depends on the encoder and network. USB is unchanged."),
