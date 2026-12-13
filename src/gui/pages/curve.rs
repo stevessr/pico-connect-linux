@@ -3,7 +3,7 @@ use crate::{
     state::Gui,
     ui::{explained, muted, slider},
 };
-use pico_connect_linux::desktop::input::{DesktopInputTuning, stick_response};
+use pico_connect_linux::desktop::input::{StickProfile, stick_response};
 use rune::{Drag, El, Phase, Shape, Tx, canvas_with, col, row, spacer};
 use rune_kit::Kit;
 
@@ -18,7 +18,7 @@ fn exponent(x: f64, y: f64, dead: f64) -> Option<f64> {
 
 // d.data tracks a grabbed knot for the whole gesture, not whichever is
 // nearest later. A click adds a knot; dragging empty space retains power editing.
-fn edit(t: &mut DesktopInputTuning, d: &mut Drag) {
+fn edit(t: &mut StickProfile, d: &mut Drag) {
     if d.cancelled() || d.w <= 0. || d.h <= 0. {
         return;
     }
@@ -77,7 +77,7 @@ fn edit(t: &mut DesktopInputTuning, d: &mut Drag) {
     }
 }
 
-pub(super) fn editor(s: &Gui, k: &Kit, t: &DesktopInputTuning) -> El {
+pub(super) fn editor(s: &Gui, k: &Kit, t: &StickProfile, side: usize) -> El {
     let (dead, power) = (t.stick_deadzone as f32, t.stick_curve as f32);
     let (accent, grid, point) = (k.c.bg_accent, k.c.border_base, k.c.text_strong);
     let title = s.t("响应曲线", "Response curve");
@@ -122,9 +122,9 @@ pub(super) fn editor(s: &Gui, k: &Kit, t: &DesktopInputTuning) -> El {
     .h(146.)
     .key("stick-plot")
     .label(title)
-    .on_drag(|s: &mut Gui, d: &mut Drag, _: &mut Tx| {
+    .on_drag(move |s: &mut Gui, d: &mut Drag, _: &mut Tx| {
         if let Some(t) = &mut s.cfg.desktop_input_tuning {
-            edit(t, d);
+            edit(t.profile_mut(side), d);
         }
     });
     let control = if !t.stick_points.is_empty() {
@@ -138,9 +138,9 @@ pub(super) fn editor(s: &Gui, k: &Kit, t: &DesktopInputTuning) -> El {
             .child(
                 rune_kit::Button::new(s.t("恢复指数曲线", "Restore power curve"))
                     .variant(rune_kit::ButtonVariant::Outline)
-                    .on_press(|s: &mut Gui| {
+                    .on_press(move |s: &mut Gui| {
                         if let Some(t) = &mut s.cfg.desktop_input_tuning {
-                            t.stick_points.clear();
+                            t.profile_mut(side).stick_points.clear();
                         }
                     })
                     .build(k)
@@ -155,9 +155,9 @@ pub(super) fn editor(s: &Gui, k: &Kit, t: &DesktopInputTuning) -> El {
             0.5..=3.,
             0.01,
             format!("{power:.2}"),
-            |s, v, _| {
+            move |s, v, _| {
                 if let Some(t) = &mut s.cfg.desktop_input_tuning {
-                    t.stick_curve = v as f64;
+                    t.profile_mut(side).stick_curve = v as f64;
                 }
             },
         )

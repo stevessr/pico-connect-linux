@@ -33,6 +33,35 @@ void check(VkResult status, const char *what) {
 }
 #define VK_TRY(call) check((call), #call)
 
+// One second per GOP, as advertised by the desktop session. Count the
+// current picture in VkVideoEncodeH264GopRemainingFrameInfoKHR. A forced
+// IDR (e.g. dropped transport packet) starts a new, full-length GOP.
+struct GopPicture {
+    uint32_t number;
+    uint32_t remaining_p;
+    constexpr bool idr() const { return number == 0; }
+};
+
+constexpr GopPicture picture_for(uint32_t period, uint32_t next, bool force) {
+    if (force || next == 0 || next >= period)
+        return {0, period - 1};
+    return {next, period - next};
+}
+
+constexpr bool check_gop(uint32_t period) {
+    uint32_t next = 0;
+    for (uint32_t i = 0; i <= 2 * period + 7; ++i) {
+        const auto pic = picture_for(period, next, i == period + 7);
+        if (pic.idr() != (i == 0 || i == period || i == period + 7 || i == 2 * period + 7))
+            return false;
+        if (pic.number + pic.remaining_p + uint32_t(pic.idr()) != period)
+            return false;
+        next = pic.number + 1;
+    }
+    return true;
+}
+static_assert(check_gop(60) && check_gop(90) && check_gop(120) && check_gop(240));
+
 uint32_t align_up(uint32_t n, uint32_t granularity) {
     require(granularity && granularity <= 65536, "unexpected alignment");
     return (n + granularity - 1) / granularity * granularity;
@@ -129,7 +158,7 @@ struct Encoder {
     uint32_t submitted = 0;
     VkSemaphore ready{};
     VkExtent2D visible{}, extent{};
-    uint32_t frame_num{};
+    uint32_t next_frame{};
     uint16_t idr_id{};
     bool first = true;
     StdVideoEncodeH264ReferenceInfo last{};
@@ -278,7 +307,9 @@ struct Encoder {
         h = handles;
         d = handles.device;
         require(width && height && !(width % 2 || height % 2) && width <= 16384 && height <= 16384 &&
-                    h.pitch >= width && h.pitch % 2 == 0 && fps && kbps && kbps <= 1000000,
+                    h.pitch >= width && h.pitch % 2 == 0 &&
+                    // 8-bit frame_num and 9-bit POC LSB, incremented by two.
+                    fps && fps <= 256 && kbps && kbps <= 1000000,
                 "invalid stream geometry or rate");
         load();
         vkGetPhysicalDeviceMemoryProperties(h.phys, &mem);
@@ -457,11 +488,11 @@ struct Encoder {
     }
 
     void frame(bool force) {
-        const bool idr = first || force || frame_num >= 60;
-        if (idr) {
-            frame_num = 0;
+        const auto cadence = picture_for(layer.frameRateNumerator, next_frame, force);
+        const bool idr = cadence.idr();
+        const uint32_t frame_num = cadence.number;
+        if (idr)
             ++idr_id;
-        }
         upload();
         video.begin();
         auto cmd = video.cmd;
@@ -509,7 +540,7 @@ struct Encoder {
             VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_GOP_REMAINING_FRAME_INFO_KHR, &rate};
         gop.useGopRemainingFrames = VK_TRUE;
         gop.gopRemainingI = idr ? 1 : 0;
-        gop.gopRemainingP = 60 - frame_num - gop.gopRemainingI;
+        gop.gopRemainingP = cadence.remaining_p;
         begin.pNext = first ? nullptr : &gop;
         begin.referenceSlotCount = idr ? 1 : 2;
         begin.pReferenceSlots = slots;
@@ -598,7 +629,7 @@ struct Encoder {
         access_unit.insert(access_unit.end(), start, start + result.size);
         last = current;
         previous_slot = slot;
-        ++frame_num;
+        next_frame = frame_num + 1;
         first = false;
     }
 };

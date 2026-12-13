@@ -502,6 +502,7 @@ impl RuntimeHandle {
             result = result.and(task.await);
         }
         let encoded = self.vr_hub.stop_encoded_receiver().await;
+        crate::media::audio::drain_audio().await;
         result?;
         encoded?;
         Ok(())
@@ -583,6 +584,8 @@ impl RuntimeHandle {
                 guard.encoder_routing,
                 std::mem::take(&mut guard.display_encoders),
                 guard.vr_encoder.take(),
+                guard.desktop_bitrate_kbps,
+                std::mem::take(&mut guard.desktop_budget),
             );
             let running_version = guard.app_version_name.clone();
             let running_package = guard.package_type;
@@ -597,6 +600,8 @@ impl RuntimeHandle {
                 guard.encoder_routing,
                 guard.display_encoders,
                 guard.vr_encoder,
+                guard.desktop_bitrate_kbps,
+                guard.desktop_budget,
             ) = running_encoder;
             // Packetization is a restart-bound setting, never a live stream mutation.
             guard.package_type = running_package;

@@ -215,7 +215,7 @@ fn prefer_screencopy() -> bool {
         })
 }
 
-// Only the Vulkan path can honor explicit NVENC UUIDs. GStreamer still requires automatic selection.
+// Both native NVENC input paths honor UUIDs. GStreamer still requires automatic selection.
 pub(crate) fn native_nvenc_device(device: Option<&str>) -> bool {
     device.is_none_or(|id| super::nvidia_budget::parse_nvml_uuid(id).is_some())
 }
@@ -694,7 +694,7 @@ pub fn spawn_desktop_video_streamer(
         let managed_target = vdisp_mgr.screencopy_target(&display_id);
         // The service snapshots and validates the strict target before any
         // Auto probes. Benchmark sinks have no desktop generation or route.
-        if let Some((uuid, _)) = &sender.strict_video {
+        if let Some(uuid) = &sender.strict_video {
             #[cfg(feature = "vulkan-video")]
             let result = tokio::spawn(super::vulkan_video::run(
                 uuid.clone().into(), managed_target.or(physical_output), cfg, capture_source, pad_right,
@@ -706,7 +706,7 @@ pub fn spawn_desktop_video_streamer(
             if !*stop_rx.borrow() && stop_rx.has_changed().is_ok() {
                 let reason = result.err().map_or_else(
                     || "encoder exited unexpectedly".to_owned(), |err| format!("{err:#}"));
-                sender.report_desktop_failure(display_id, reason);
+                sender.report_desktop_failure(reason);
             }
             return;
         }
@@ -767,12 +767,12 @@ pub fn spawn_desktop_video_streamer(
                 native_transform(&super::backend::primary().output_transform(&name)?)
             }).await.ok().flatten();
             if let Some(transform) = transform {
-                let dma = std::env::var_os("PICO_NATIVE_DMABUF").is_none_or(|v| v != "0")
+                let dma = cfg.nvenc_vulkan_fallback && std::env::var_os("PICO_NATIVE_DMABUF").is_none_or(|v| v != "0")
                     && !std::env::var("PICO_NATIVE_SHM_OUTPUTS").is_ok_and(|names|
                         names.split(',').any(|name| name.trim() == output.as_str()));
                 for use_dma in [true, false] {
                     if use_dma && !dma { continue; }
-                    info!(%display_id, %output, use_dma, transform, pad_right, width = cfg.width, height = cfg.height, fps = cfg.fps, bitrate_kbps = cfg.bitrate_kbps, "{}", crate::i18n::tr("trying portal-free native niri screencopy / Vulkan / NVENC", "正在尝试免门户的原生 niri 屏幕采集 / Vulkan / NVENC"));
+                    info!(%display_id, %output, use_dma, transform, pad_right, width = cfg.width, height = cfg.height, fps = cfg.fps, bitrate_kbps = cfg.bitrate_kbps, "{}", crate::i18n::tr("trying portal-free native niri screencopy / NVENC", "正在尝试免门户的原生 niri 屏幕采集 / NVENC"));
                     frame_index = super::native_desktop::run_source(
                         super::native_desktop::Source::Wayland(output.clone()), cfg.clone(), sender.clone(),
                         video_channel.clone(), package_type, &mut stop_rx, &mut keyframe_rx,
@@ -1106,13 +1106,8 @@ pub fn spawn_desktop_video_streamer(
                         display = %display_id,
                         err = %e,
                         "{}",
-                        crate::i18n::tr("ffmpeg failed to spawn; waiting for stream stop", "ffmpeg 启动失败；等待流停止")
+                        crate::i18n::tr("ffmpeg failed to spawn", "ffmpeg 启动失败")
                     );
-                    while !*stop_rx.borrow() {
-                        if stop_rx.changed().await.is_err() {
-                            break;
-                        }
-                    }
                     return;
                 }
             };
@@ -1188,6 +1183,9 @@ pub fn spawn_desktop_video_streamer(
                                 crate::i18n::tr("stopping desktop video stream", "正在停止桌面视频流")
                             );
                             let _ = child.kill().await;
+                            if let Some(mut producer) = producer.take() {
+                                let _ = producer.kill().await;
+                            }
                             break 'encoder_loop;
                         }
                     }
@@ -1963,7 +1961,7 @@ async fn run_gstreamer_pipewire_capture(
         }) && (cfg.codec != VideoCodecType::KH265 || cfg.width.is_multiple_of(32));
     #[cfg(native_desktop)]
     let mut native_attempts = if try_native {
-        if std::env::var_os("PICO_NATIVE_DMABUF").is_none_or(|v| v != "0") { 2 } else { 1 }
+        if cfg.nvenc_vulkan_fallback && std::env::var_os("PICO_NATIVE_DMABUF").is_none_or(|v| v != "0") { 2 } else { 1 }
     } else { 0 };
 
     'pipeline_loop: while !*stop_rx.borrow() {
@@ -1991,7 +1989,7 @@ async fn run_gstreamer_pipewire_capture(
         if native_attempts > 0 && pw.crop.is_none_or(|c| c.is_empty()) {
             let dma = native_attempts == 2;
             native_attempts -= 1;
-            info!(display = %display_id, dma, "{}", crate::i18n::tr("trying native PipeWire / Vulkan / NVENC desktop", "正在尝试原生 PipeWire / Vulkan / NVENC 桌面串流"));
+            info!(display = %display_id, dma, "{}", crate::i18n::tr("trying native PipeWire / NVENC desktop", "正在尝试原生 PipeWire / NVENC 桌面串流"));
             frame_index = super::native_desktop::run(pw, cfg.clone(), sender.clone(), video_channel.clone(),
                 package_type, stop_rx, keyframe_rx, frame_index, dma).await;
             if *stop_rx.borrow() { return false; }
@@ -2384,11 +2382,6 @@ async fn run_gstreamer_pipewire_capture(
             Ok(c) => c,
             Err(e) => {
                 warn!(display = %display_id, err = %e, "{}", crate::i18n::tr("gst-launch-1.0 unavailable", "gst-launch-1.0 不可用"));
-                while !*stop_rx.borrow() {
-                    if stop_rx.changed().await.is_err() {
-                        break;
-                    }
-                }
                 return false;
             }
         };

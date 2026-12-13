@@ -649,8 +649,26 @@ impl Default for QueuedVideoQueue {
 
 #[derive(Clone)]
 enum VideoTx {
+    Usb(mpsc::Sender<UsbVideo>),
     Mpsc(mpsc::Sender<TransportPacket>),
     Managed(Arc<QueuedVideoQueue>),
+}
+
+/// Bulk OUT may be occupied with an earlier frame during a desktop
+/// handover. Discard queued packets at dequeue, never mid-USB-frame.
+pub(super) struct UsbVideo {
+    packet: TransportPacket,
+    desktop: Option<(DesktopEncoderObservation, u64)>,
+}
+
+impl UsbVideo {
+    pub(super) fn into_current(self) -> Option<TransportPacket> {
+        if let Some((observation, epoch)) = self.desktop {
+            let state = observation.0.lock().unwrap();
+            if state.retired || state.attempt != epoch { return None; }
+        }
+        Some(self.packet)
+    }
 }
 
 /// One admission gate per output and capture generation. Retiring the gate
@@ -661,6 +679,7 @@ pub(crate) struct DesktopEncoderObservation(Arc<Mutex<DesktopGeneration>>);
 
 #[derive(Default)]
 struct DesktopGeneration {
+    failure: Option<String>,
     attempt: u64,
     device: Option<crate::media::gpu::DesktopEncoderDevice>,
     retired: bool,
@@ -682,8 +701,8 @@ impl DesktopEncoderObservation {
         self.0.lock().ok()?.device.clone()
     }
 
-    pub(crate) fn same_generation(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+    pub(crate) fn take_failure(&self) -> Option<String> {
+        self.0.lock().unwrap().failure.take()
     }
 
     pub(crate) fn retire(&self) {
@@ -715,8 +734,6 @@ impl Drop for DesktopEncoderTag {
     }
 }
 
-pub(crate) type DesktopFailure = (String, DesktopEncoderObservation, String);
-
 /// Handle for sending multiplexed packets to a connected peer (TCP or USB).
 /// Uses a dedicated high-priority control/audio queue and a small bounded video queue
 /// so congested video never head-of-line blocks KeepAlive, ClockSync, haptics, or audio.
@@ -733,7 +750,7 @@ pub struct PeerSender {
     // Local desktop benchmark sink only. Its dummy channels are disconnected.
     pub(crate) benchmark_origin: Option<(u32, u32)>,
     desktop_observation: Option<DesktopEncoderObservation>,
-    pub(crate) strict_video: Option<(String, mpsc::UnboundedSender<DesktopFailure>)>,
+    pub(crate) strict_video: Option<String>,
     desktop_encoder: Option<Arc<DesktopEncoderTag>>,
 }
 
@@ -764,6 +781,21 @@ impl PeerSender {
             desktop_encoder: None,
             video_counters: Arc::new(std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0)))),
         }
+    }
+
+    pub(super) fn usb(
+        ctrl_tx: mpsc::Sender<TransportPacket>, peer_addr: String,
+    ) -> (Self, mpsc::Receiver<UsbVideo>) {
+        let (tx, rx) = mpsc::channel(2);
+        let mut peer = Self::new(ctrl_tx, mpsc::channel(1).0, peer_addr, true);
+        peer.video_tx = VideoTx::Usb(tx);
+        (peer, rx)
+    }
+
+    #[cfg(all(test, feature = "vulkan-video"))]
+    pub(crate) fn stalled_desktop(ctrl: mpsc::Sender<TransportPacket>) -> Self {
+        Self::new_managed(ctrl, Arc::new(QueuedVideoQueue::new()), "127.0.0.1:9999".into(),
+            Arc::new(Mutex::new(None)), watch::channel(0).1)
     }
 
     fn new_managed(
@@ -800,15 +832,25 @@ impl PeerSender {
     pub(crate) fn restart_desktop_encoder(
         &self, old: &DesktopEncoderObservation, channel: u8,
     ) -> DesktopEncoderObservation {
-        let mut state = old.0.lock().unwrap();
-        state.retired = true;
-        state.device = None;
-        self.clear_desktop_channel(channel);
+        let next_index = self.retire_desktop_encoder(old, channel);
         DesktopEncoderObservation(Arc::new(Mutex::new(DesktopGeneration {
-            next_index: state.next_index,
+            next_index,
             waiting_for_idr: true,
             ..Default::default()
         })))
+    }
+
+    // Stop and resize share admission ordering. USB drops retired entries
+    // at dequeue; TCP can discard still-queued packets immediately. Never
+    // clear a channel twice: another generation may already be using it.
+    pub(crate) fn retire_desktop_encoder(&self, old: &DesktopEncoderObservation, channel: u8) -> Option<u32> {
+        let mut state = old.0.lock().unwrap();
+        if !state.retired {
+            state.retired = true;
+            state.device = None;
+            self.clear_desktop_channel(channel);
+        }
+        state.next_index
     }
 
     // Caller holds the generation lock: a retiring worker must never
@@ -843,9 +885,10 @@ impl PeerSender {
         sender
     }
 
-    pub(crate) fn report_desktop_failure(&self, display: String, reason: String) {
-        if let (Some((_, tx)), Some(obs)) = (&self.strict_video, &self.desktop_observation) {
-            let _ = tx.send((display, obs.clone(), reason));
+    pub(crate) fn report_desktop_failure(&self, reason: String) {
+        if let Some(obs) = &self.desktop_observation {
+            let mut state = obs.0.lock().unwrap();
+            if !state.retired { state.failure = Some(reason); }
         }
     }
 
@@ -870,6 +913,7 @@ impl PeerSender {
                     "Vulkan Video packet {} bytes exceeds queue limit {max}; lower desktop bitrate or resolution", packet.len());
                 anyhow::ensure!(!queue.closed.load(Ordering::Acquire), "video queue closed");
             }
+            VideoTx::Usb(tx) => anyhow::ensure!(!tx.is_closed(), "USB video channel closed"),
             VideoTx::Mpsc(tx) => anyhow::ensure!(!tx.is_closed(), "video channel closed"),
         }
         Ok(self.try_send_native_desktop_frame(ch, packet, key, fps))
@@ -886,7 +930,7 @@ impl PeerSender {
     pub(crate) fn video_network_feedback(&self, channels: &[u8]) -> Option<VideoNetworkFeedback> {
         match &self.video_tx {
             VideoTx::Managed(q) => Some(q.feedback(channels)),
-            VideoTx::Mpsc(_) => None,
+            VideoTx::Mpsc(_) | VideoTx::Usb(_) => None,
         }
     }
 
@@ -913,7 +957,7 @@ impl PeerSender {
     pub fn drop_queued_media(&self) -> (usize, usize, u64) {
         match &self.video_tx {
             VideoTx::Managed(q) => q.purge_all(),
-            VideoTx::Mpsc(_) => (0, 0, 0),
+            VideoTx::Mpsc(_) | VideoTx::Usb(_) => (0, 0, 0),
         }
     }
 
@@ -1034,6 +1078,9 @@ impl PeerSender {
         Self::dump_video_packet(channel, &payload);
         let len = payload.len();
         let accepted = match &self.video_tx {
+            VideoTx::Usb(tx) => tx.try_send(UsbVideo {
+                packet: TransportPacket { channel, payload }, desktop: None,
+            }).is_ok(),
             VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
             VideoTx::Managed(q) => q.push(TransportPacket { channel, payload }),
         };
@@ -1075,6 +1122,10 @@ impl PeerSender {
         }
         let len = payload.len();
         let accepted = match &self.video_tx {
+            VideoTx::Usb(tx) => tx.try_send(UsbVideo {
+                packet: TransportPacket { channel, payload },
+                desktop: self.desktop_observation.clone().zip(gate.as_ref().map(|state| state.attempt)),
+            }).is_ok(),
             VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
             VideoTx::Managed(q) => q.push_desktop_frame(
                 TransportPacket { channel, payload }, is_keyframe, desktop_low_buffer().then_some(fps), native,
@@ -1113,6 +1164,15 @@ impl PeerSender {
         let sizes = [(pair[0].channel, pair[0].payload.len()), (pair[1].channel, pair[1].payload.len())];
         let accepted = match &self.video_tx {
             VideoTx::Managed(q) => q.push_stereo_pair(pair, keyframe, fps),
+            VideoTx::Usb(tx) => match tx.try_reserve_many(2) {
+                Ok(permits) => {
+                    for (permit, packet) in permits.zip(pair) {
+                        permit.send(UsbVideo { packet, desktop: None });
+                    }
+                    true
+                }
+                Err(_) => false,
+            },
             VideoTx::Mpsc(tx) => match tx.try_reserve_many(2) {
                 Ok(permits) => {
                     for (permit, pkt) in permits.zip(pair) { permit.send(pkt); }
@@ -1133,6 +1193,9 @@ impl PeerSender {
         Self::dump_video_packet(channel, &payload);
         let len = payload.len();
         let accepted = match &self.video_tx {
+            VideoTx::Usb(tx) => tx.try_send(UsbVideo {
+                packet: TransportPacket { channel, payload }, desktop: None,
+            }).is_ok(),
             VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
             VideoTx::Managed(q) => q.push_frame(TransportPacket { channel, payload }, is_keyframe),
         };
@@ -2145,6 +2208,54 @@ mod tests {
         ]
     }
 
+    #[tokio::test]
+    async fn strict_vulkan_stop_purges_only_queued_desktop_generation() {
+        // No consumer until stop: the writer is stuck on an earlier packet.
+        let q = Arc::new(QueuedVideoQueue::new());
+        let (tx, rx) = mpsc::channel(2);
+        let mut peer = PeerSender::new_managed(tx, q.clone(), "test".into(),
+            Arc::new(Mutex::new(None)), watch::channel(0).1);
+        let mut priority = peer.priority_receiver(rx);
+        let old = DesktopEncoderObservation::default();
+        let sender = peer.observing_desktop_encoder(old.clone());
+        assert!(sender.try_send_vulkan_frame(5, Bytes::from_static(b"old"), true, 90).unwrap());
+        assert!(peer.try_send_desktop_frame(6, Bytes::from_static(b"other"), true, 90));
+        assert!(q.push_stereo_pair(stereo_pair(1, 2), true, 90));
+        assert!(peer.try_send_ctrl(0, Bytes::from_static(b"ctrl")).unwrap());
+        assert!(peer.try_send_audio(4, Bytes::from_static(b"pcm")).unwrap());
+        peer.retire_desktop_encoder(&old, 5);
+        assert_eq!(q.feedback(&[5]).pending_frames, 0);
+        assert!(!sender.try_send_vulkan_frame(5, Bytes::from_static(b"late"), true, 90).unwrap());
+        let fresh = peer.observing_desktop_encoder(DesktopEncoderObservation::default());
+        assert!(fresh.try_send_vulkan_frame(5, Bytes::from_static(b"new"), true, 90).unwrap());
+        // A duplicate failure may arrive after this channel has been reused.
+        peer.retire_desktop_encoder(&old, 5);
+        // Even a bad stale binding must not purge either eye.
+        peer.retire_desktop_encoder(&DesktopEncoderObservation::default(), 1);
+        assert_eq!(priority.recv().await.unwrap().channel, 0);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), priority.recv()).await.unwrap().unwrap().channel, 4);
+        assert_eq!(q.try_pop().unwrap().pkt.payload.as_ref(), b"other");
+        let pair = q.try_pop().unwrap();
+        assert_eq!((pair.pkt.channel, pair.mate.unwrap().channel), (1, 2));
+        assert_eq!(q.try_pop().unwrap().pkt.payload.as_ref(), b"new");
+        assert!(q.try_pop().is_none());
+    }
+
+    #[test]
+    fn strict_vulkan_usb_stop_discards_only_retired_generation_and_reports_close() {
+        let (peer, mut rx) = PeerSender::usb(mpsc::channel(1).0, "usb".into());
+        let old = DesktopEncoderObservation::default();
+        let sender = peer.observing_desktop_encoder(old.clone());
+        assert!(sender.try_send_vulkan_frame(5, Bytes::from_static(b"old"), true, 90).unwrap());
+        peer.retire_desktop_encoder(&old, 5);
+        let fresh = peer.observing_desktop_encoder(DesktopEncoderObservation::default());
+        assert!(fresh.try_send_vulkan_frame(5, Bytes::from_static(b"new"), true, 90).unwrap());
+        assert!(rx.try_recv().unwrap().into_current().is_none());
+        assert_eq!(rx.try_recv().unwrap().into_current().unwrap().payload.as_ref(), b"new");
+        drop(rx);
+        assert!(fresh.try_send_vulkan_frame(5, Bytes::new(), true, 90).is_err());
+    }
+
     #[test]
     fn strict_vulkan_packet_checks_packed_limits_and_recovers_from_congestion() {
         use crate::media::{dynamic_packet::VideoPacketFormat, gpu::DesktopEncoderApi};
@@ -2210,6 +2321,21 @@ mod tests {
         assert_eq!(q.try_pop().unwrap().pkt.payload, packet(43));
     }
 
+
+    #[test]
+    fn desktop_restart_usb_drops_retired_packets_before_bulk_out() {
+        let (peer, mut rx) = PeerSender::usb(mpsc::channel(1).0, "usb".into());
+        let old = DesktopEncoderObservation::default();
+        let sender = peer.observing_desktop_encoder(old.clone());
+        assert!(sender.try_send_desktop_frame(5, Bytes::from_static(b"old"), true, 60));
+        let next = peer.restart_desktop_encoder(&old, 5);
+        assert!(rx.try_recv().unwrap().into_current().is_none());
+        assert!(!sender.try_send_desktop_frame(5, Bytes::from_static(b"late"), true, 60));
+        let sender = peer.observing_desktop_encoder(next);
+        assert!(!sender.try_send_desktop_frame(5, Bytes::from_static(b"P"), false, 60));
+        assert!(sender.try_send_desktop_frame(5, Bytes::from_static(b"IDR"), true, 60));
+        assert_eq!(rx.try_recv().unwrap().into_current().unwrap().payload.as_ref(), b"IDR");
+    }
 
     #[test]
     fn desktop_restart_fences_late_encoders_and_keeps_each_stream_sequence() {

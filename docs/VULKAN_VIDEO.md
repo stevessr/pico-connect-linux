@@ -16,7 +16,7 @@ env PICO_VULKAN_VIDEO=$gpu bash tests/vulkan_video_h264.sh
 `env PICO_VULKAN_VIDEO=$gpu PICO_VK_TEST_SCREEN=eDP-1 bash tests/vulkan_video_h264.sh`。
 此命令从指定输出采集 64 帧，经过与实际串流相同的采集、转换、编码，缩放到 640×358 后在本机解码验证。临时码流在脚本退出时删除，不联网发送。此模式不测试颜色准确度。
 
-这是实际硬件测试，没有 NVIDIA 控制设备时跳过（退出码 77），设备不支持时会失败，不会自动换后端。64 帧红绿蓝色条和灰阶渐变输入经 Vulkan 计算着色器转换、视频队列编码，再由独立的 ffprobe/ffmpeg 校验解码、640×358 裁剪、三平面 Y、U、V 值（含上下边缘）、帧数和关键帧位置。第 60 帧为周期 IDR，第 62 帧为强制恢复（从 0 计数）。建议同时启用 Vulkan 验证层。无硬件可运行 `cargo nextest run --locked --features vulkan-video --lib desktop::vulkan_video`，验证选择条件、码流结构、故障隔离和超时取消。
+这是实际硬件测试，没有 NVIDIA 控制设备时跳过（退出码 77），设备不支持时会失败，不会自动换后端。64 帧红绿蓝色条和灰阶渐变输入经 Vulkan 计算着色器转换、视频队列编码，再由独立的 ffprobe/ffmpeg 校验解码、640×358 裁剪、三平面 Y、U、V 值（含上下边缘）、帧数和关键帧位置。周期 IDR 跟随协商帧率（每秒一次），丢帧后的强制 IDR 会重新开始一个 GOP。测试固定 60 fps，第 60 帧为周期 IDR，第 62 帧为强制恢复（从 0 计数）。建议同时启用 Vulkan 验证层。无硬件可运行 `cargo nextest run --locked --features vulkan-video --lib desktop::vulkan_video`，验证选择条件、码流结构、故障隔离和超时取消。
 
 ## 串流
 

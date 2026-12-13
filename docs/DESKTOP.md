@@ -2,6 +2,14 @@
 
 [中文](DESKTOP_ZH.md)
 
+## Display budgets
+
+In **Streaming → Desktop**, set the default target per display. Use **Display budgets** to override a physical connector or a virtual display ID. Disabling an override restores the default. Disconnecting a screen keeps its saved override. The independent desktop cap defaults to 1000 Mbps. Alternatively follow the VR stereo maximum, not the initial wireless rate. This does not change VR settings. Apply and restart the service after editing.
+
+- Only streaming displays share the cap. For example, 36 and 18 Mbps targets under a 36 Mbps cap receive 24 and 12 Mbps. Starting, closing, or unplugging a display redistributes the budget. A connector change under the same numeric ID retires the old stream; request the new output again.
+- Each display requires 4 Mbps. If another stream would break that floor, the new request is rejected without evicting existing streams. Otherwise the allocation is proportional with integer-kbps rounding. USB still obeys the headset request and 20 Mbps per-display ceiling. Encoder changes may pause briefly while retiring workers exit.
+- The cap governs desktop video encoder targets, not instantaneous network traffic. Backend limits and adaptation can reduce actual rates. Other screens do not borrow a temporarily unused adaptive share.
+
 ## Using the headset pointer
 
 | Headset action | On the PC |

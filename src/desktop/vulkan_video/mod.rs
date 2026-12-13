@@ -69,6 +69,10 @@ fn selected(uuid: &str, cfg: &VideoEncoderConfig, source: CaptureSource) -> Resu
         cfg.codec == VideoCodecType::KH264 && !cfg.bit_depth_10,
         "Vulkan Video requires H.264 SDR 8-bit"
     );
+    ensure!(
+        (1..=crate::refresh_rate::MAX_DESKTOP_FPS).contains(&cfg.fps) && cfg.gop == cfg.fps,
+        "Vulkan Video requires a one-second GOP at the negotiated desktop rate"
+    );
     let id = super::nvidia_budget::parse_nvml_uuid(uuid).context("invalid NVIDIA GPU UUID")?;
     ensure!(
         cfg.device
@@ -332,6 +336,22 @@ mod tests {
         cfg.bit_depth_10 = false;
         cfg.codec = VideoCodecType::KH265;
         assert!(check(&cfg).is_err());
+    }
+
+    #[test]
+    fn negotiated_gop_must_match_the_encoder_rate() {
+        let uuid = "GPU-11112222-3333-4444-aaaa-bbbbccccdddd";
+        let mut cfg = config();
+        for fps in [60, 90, 120, 165, 240, 0, 241] {
+            cfg.fps = fps;
+            cfg.gop = fps;
+            assert_eq!(
+                selected(uuid, &cfg, CaptureSource::Auto).is_ok(),
+                (1..=240).contains(&fps)
+            );
+            cfg.gop += 1;
+            assert!(selected(uuid, &cfg, CaptureSource::Auto).is_err());
+        }
     }
 
     #[test]

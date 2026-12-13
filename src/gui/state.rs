@@ -3,6 +3,7 @@
 use std::sync::mpsc;
 use std::sync::{Arc, RwLock};
 
+use pico_connect_linux::media::audio::{DeviceAction, DeviceStatus};
 use rune::TextEdit;
 use rune_kit::NumberFieldState;
 
@@ -72,6 +73,7 @@ impl Page {
 /// Results from background work, drained on the UI thread every frame.
 pub enum Event {
     Service(crate::actions::Completion),
+    AudioDevices(anyhow::Result<DeviceStatus>),
     EncoderSpeed(Option<pico_connect_linux::desktop::benchmark::Report>),
     Encoders(Vec<pico_connect_linux::media::encoder_probe::DeviceChoices>),
     SteamVr(SteamVrStatus),
@@ -110,6 +112,8 @@ pub struct Gui {
     pub finder: crate::search::Finder,
     pub logs: crate::pages::logs::LogView,
     pub confirm: Option<crate::feedback::Action>,
+    pub stick_side: usize,
+    pub measure_press: Option<(std::time::Instant, Option<rune::Key>)>,
     pub flick_calibration: Option<pico_connect_linux::desktop::input::FlickCalibration>,
     pub service_settings: Option<crate::settings::Settings>,
     pub pending_start: Option<u64>,
@@ -162,6 +166,10 @@ pub struct Gui {
     /// A refresh was requested while a poll was running: poll again once it finishes.
     pub steamvr_repoll: bool,
     pub last_steamvr_poll: f64,
+    pub audio_status: Option<DeviceStatus>,
+    pub audio_pending: Option<DeviceAction>,
+    pub audio_error: Option<String>,
+    pub audio_checked_at: f64,
 
     /// Settings as last written to disk, and when the current ones started to differ.
     pub saved_settings: Option<crate::settings::Settings>,
@@ -201,6 +209,8 @@ impl Gui {
             finder: Default::default(),
             logs: Default::default(),
             confirm: None,
+            stick_side: 0,
+            measure_press: None,
             flick_calibration: None,
             service_settings: None,
             pending_start: None,
@@ -241,6 +251,10 @@ impl Gui {
             steamvr_logs: Vec::new(),
             steamvr_log_source: 0,
             steamvr_inflight: false,
+            audio_status: None,
+            audio_pending: None,
+            audio_error: None,
+            audio_checked_at: -5.0,
             steamvr_repoll: false,
             last_steamvr_poll: -10.0,
             saved_settings: None,
@@ -271,6 +285,7 @@ impl Gui {
     }
 
     pub fn set_page(&mut self, page: Page) {
+        if self.page != page { self.measure_press = None; }
         self.page = page;
         self.last_jump = None;
         self.open = None;

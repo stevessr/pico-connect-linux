@@ -14,7 +14,7 @@ use pico_connect_linux::proto::ps_rpc::pico_connect::{
     InitializeSteamVrDriverResponse, PchActiveEvent, PchEnableEvent, PchRequestEvent,
     PicoConnectStateType, ResetConnectPermissionEvent, Resolution,
     SetDisplayResolutionRequest, SetDisplayResolutionResponse, SetStreamingSessionParamRequest,
-    StartDisplayDetectRequest, StartDisplayDetectResponse, StartDisplayStreamingRequest,
+    SetStreamingSessionParamResponse, StartDisplayDetectRequest, StartDisplayDetectResponse, StartDisplayStreamingRequest,
     StartDisplayStreamingResponse, StartSteamVrStreamingRequest, StartSteamVrStreamingResponse,
     SteamVrState, StreamingContentType,
 };
@@ -23,7 +23,7 @@ use pico_connect_linux::proto::ps_rpc::{
     AllocateSwitchChannelEvent, ChangeEyeTrackingStateEvent, ChangeFaceTrackingStateEvent,
     ClockSyncReq, ClockSyncResp, ConnectPeerServiceReq, ConnectPeerServiceResp, ConnectionType,
     ControllerButtonEvent, ControllerVibrationEvent, DeviceInfo, DevicePose, DevicePoseEvent,
-    DeviceType, EventMessage, EyeGazeData2D, EyeTrackingDataEvent, EyeTrackingDataPico,
+    DeviceType, Direction, EventMessage, EyeGazeData2D, EyeTrackingDataEvent, EyeTrackingDataPico,
     FacialSimulationDataEvent, HandAimState, HandInteractionInputState, HandInteractionState,
     HandJointLocation, HandJointLocations, HandJointLocationsEvent, KeepAliveReq, KeepAliveResp,
     Pose, Quaternion, ServiceInfo, SideType, Vector,
@@ -409,9 +409,35 @@ async fn run_handshake(device_name: &str) {
                     sp.content_type,
                     StreamingContentType::KStreamingContentDesktop as i32
                 );
-                let param = sp.session_param.unwrap();
+                let mut param = sp.session_param.unwrap();
                 assert_eq!(param.video_streams.len(), 1);
                 assert_eq!(param.audio_streams.len(), 2);
+                assert_eq!(param.event_streams.len(), 1);
+                // Respond as the headset: only the ACK binds the desktop.
+                // Mirror the bidirectional event channel for later VR/PCH checks.
+                let video = param.video_streams[0].connection_config.as_mut().unwrap();
+                assert_eq!(video.direction, Direction::KSend as i32);
+                video.direction = Direction::KReceive as i32;
+                video.channel = 90;
+                for (i, audio) in param.audio_streams.iter_mut().enumerate() {
+                    let cc = audio.connection_config.as_mut().unwrap();
+                    cc.direction = if cc.direction == Direction::KSend as i32 {
+                        Direction::KReceive as i32
+                    } else {
+                        Direction::KSend as i32
+                    };
+                    cc.channel = 91 + i as u32;
+                }
+                let ack = make_event_message(
+                    event_types::SET_STREAMING_SESSION_PARAM_RESP,
+                    &SetStreamingSessionParamResponse {
+                        request_id: sp.request_id,
+                        result: Some(Default::default()),
+                        content_type: sp.content_type,
+                        session_param: Some(param),
+                    },
+                );
+                hmd_tx.send(sw_ch, Bytes::from(ack.encode_to_vec())).await.unwrap();
                 got_desktop_param = true;
             }
             event_types::START_DISPLAY_STREAMING_RESP => {

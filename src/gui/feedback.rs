@@ -38,6 +38,7 @@ impl Gui {
             || c.encoder_routing != base.encoder_routing
             || c.display_encoders != base.display_encoders
             || c.vr_encoder != base.vr_encoder
+            || c.nvenc_vulkan_fallback != base.nvenc_vulkan_fallback
             || c.qsv_color != base.qsv_color
             || c.package_type as i32 != base.package_type
             || c.experimental_1067_dynamic_extension != base.experimental_1067_dynamic_extension
@@ -54,6 +55,8 @@ impl Gui {
             || c.desktop_fps != base.desktop_fps
             || c.desktop_dynamic_resolution != base.desktop_dynamic_resolution
             || c.desktop_bitrate_kbps != base.desktop_bitrate_kbps
+            || c.desktop_budget != base.desktop_budget
+            || (c.desktop_budget.follow_vr && c.vr_bitrate_kbps != base.vr_bitrate_kbps)
             || c.auto_headset_refresh != base.auto_headset_refresh
         {
             groups.push(self.t("桌面串流", "Desktop streaming"));

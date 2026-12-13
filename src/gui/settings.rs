@@ -50,8 +50,10 @@ pub struct Settings {
     pub capture_source: CaptureSource,
     pub desktop_fps: u32,
     pub desktop_dynamic_resolution: bool,
+    pub nvenc_vulkan_fallback: bool,
     pub qsv_color: pico_connect_linux::media::encoder::QsvColor,
     pub desktop_bitrate_kbps: u32,
+    pub desktop_budget: pico_connect_linux::desktop::budget::DesktopBudget,
     pub vr_width: u32,
     pub vr_height: u32,
     pub vr_fps: u32,
@@ -149,8 +151,10 @@ impl Settings {
             capture_source: c.capture_source,
             desktop_fps: c.desktop_fps,
             desktop_dynamic_resolution: c.desktop_dynamic_resolution,
+            nvenc_vulkan_fallback: c.nvenc_vulkan_fallback,
             qsv_color: c.qsv_color,
             desktop_bitrate_kbps: c.desktop_bitrate_kbps,
+            desktop_budget: c.desktop_budget.clone(),
             vr_width: c.vr_width,
             vr_height: c.vr_height,
             vr_fps: c.vr_fps,
@@ -240,7 +244,10 @@ impl Settings {
         c.capture_source = self.capture_source;
         c.desktop_fps = if self.desktop_fps == 0 { 0 } else { self.desktop_fps.clamp(30, pico_connect_linux::refresh_rate::MAX_DESKTOP_FPS) };
         c.desktop_dynamic_resolution=self.desktop_dynamic_resolution;
+        c.nvenc_vulkan_fallback = self.nvenc_vulkan_fallback;
         c.qsv_color = self.qsv_color;
+        c.desktop_budget = self.desktop_budget.clone();
+        c.desktop_budget.normalize();
         c.desktop_bitrate_kbps = self.desktop_bitrate_kbps.clamp(5_000, pico_connect_linux::session::MAX_DESKTOP_BITRATE_KBPS);
         c.vr_width = self.vr_width.clamp(320, 8192) & !1;
         c.vr_height = self.vr_height.clamp(320, 8192) & !1;
@@ -344,6 +351,7 @@ mod tests {
     #[test]
     fn round_trips_through_json() {
         let s = Settings {
+            nvenc_vulkan_fallback: false,
             edge: PchEdge::Left,
             encoder_backend: EncoderBackend::Qsv,
             qsv_color: pico_connect_linux::media::encoder::QsvColor { bt601: true, full_range: true, p010: true },
@@ -365,7 +373,7 @@ mod tests {
             cursor_policy: Some(CursorPolicy::OnInput),
             touch_output: Some("DP-1".into()),
             back_button_key: None,
-            desktop_input_tuning: Some(DesktopInputTuning { scroll_speed: 1.7, stick_points: vec![[0.4, 0.2], [0.8, 0.9]], ..Default::default() }),
+            desktop_input_tuning: Some(DesktopInputTuning { shared: pico_connect_linux::desktop::input::StickProfile { scroll_speed: 1.7, stick_points: vec![[0.4, 0.2], [0.8, 0.9]], ..Default::default() }, ..Default::default() }),
             ..Default::default()
         };
         let json = serde_json::to_string(&s).unwrap();
@@ -378,6 +386,7 @@ mod tests {
     fn partial_or_unknown_fields_fall_back_to_defaults() {
         let s: Settings = serde_json::from_str(r#"{"vr_fps": 120, "future_option": 1}"#).unwrap();
         assert_eq!(s.vr_fps, 120);
+        assert!(s.nvenc_vulkan_fallback);
         assert_eq!(s.qsv_color, Default::default());
         assert!(s.auto_bitrate);
         assert!(!serde_json::from_str::<Settings>(r#"{"auto_bitrate":false}"#).unwrap().auto_bitrate);

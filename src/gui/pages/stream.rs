@@ -121,6 +121,49 @@ const COLOR_MODES: [(&str, &str, &str); 4] = [
     ("natural", "自然", "Natural"),
 ];
 
+fn audio_device_manager(s: &Gui, k: &Kit) -> El {
+    use pico_connect_linux::media::audio::DeviceAction;
+    let current = s.audio_status;
+    let state = match (s.audio_pending, current) {
+        (Some(DeviceAction::Install), _) => s.t("安装中…", "Installing…"),
+        (Some(DeviceAction::Uninstall), _) => s.t("卸载中…", "Uninstalling…"),
+        (Some(DeviceAction::Auto(_)), _) => s.t("保存中…", "Saving…"),
+        (_, Some(d)) => match (d.speaker, d.mic) {
+            (true, true) if d.busy => s.t("串流使用中", "In use"),
+            (true, true) => s.t("已安装", "Installed"),
+            (false, false) => s.t("未安装", "Not installed"),
+            (true, false) => s.t("仅扬声器", "Speaker only"),
+            (false, true) => s.t("仅麦克风", "Microphone only"),
+        },
+        (_, None) if s.audio_error.is_some() => s.t("检测失败", "Check failed"),
+        _ => s.t("检测中…", "Checking…"),
+    };
+    let busy = s.audio_pending.is_some() || current.is_some_and(|d| d.busy) || s.demo;
+    let automatic = current.is_some_and(|d| d.automatic);
+    let actions = row().center_y().gap(8.0)
+        .child(muted(k, state))
+        .child(Button::new(s.t("安装", "Install"))
+            .variant(ButtonVariant::Outline)
+            .disabled(busy || current.is_none_or(|d| d.speaker && d.mic))
+            .on_press(|s: &mut Gui| s.audio_devices(DeviceAction::Install))
+            .build(k).key("audio-install"))
+        .child(Button::new(s.t("卸载", "Uninstall"))
+            .variant(ButtonVariant::Outline)
+            .disabled(busy || current.is_none_or(|d| !d.speaker && !d.mic))
+            .on_press(|s: &mut Gui| s.audio_devices(DeviceAction::Uninstall))
+            .build(k).key("audio-uninstall"));
+    let mut rows = col().w_full().child(explained(k, s.t("头显音频设备", "Headset audio devices"),
+        s.t("停止串流后恢复系统播放，保留虚拟设备。手动卸载会关闭自动安装。", "Restore system playback when streaming stops. Keep devices installed. Uninstall disables automatic installation."), actions));
+    if current.is_some() {
+        rows = rows.child(item(k, s.t("串流时自动安装", "Auto-install on demand"),
+            switch(k, automatic, move |s| s.audio_devices(DeviceAction::Auto(!automatic))).key("audio-auto")));
+    }
+    if let Some(error) = &s.audio_error {
+        rows = rows.child(crate::ui::row_pad(muted(k, error.clone())));
+    }
+    rows
+}
+
 pub fn show_wifi_cap(s: &Gui) -> bool {
     !s.modern_protocol() || s.cfg.uses_fixed_aadt(s.peer_name())
         || (s.cfg.app_version_name.is_none() && s.peer_name().is_none())
@@ -507,7 +550,7 @@ fn desktop_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
                 }),
             ),
             explained(
-                k, s.t("码率", "Bitrate"),
+                k, s.t("每屏默认目标", "Default per display"),
                 s.t("TCP 实验性上限 1000 Mbps，实际吞吐取决于网络和编码器。USB 上限不变。", "Experimental TCP ceiling: 1000 Mbps. Actual throughput depends on the encoder and network. USB is unchanged."),
                 Bitrate::Desktop.control(s, k),
             ),
@@ -538,10 +581,12 @@ fn desktop_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
     );
     vec![
         ("stream-desktop", s.t("桌面", "Desktop"), desktop),
+        ("stream-desktop-budget", s.t("多屏码率", "Display budgets"), budget::panel(s, k)),
         ("stream-desktop-picture", s.t("桌面画质", "Desktop picture"), picture),
     ]
 }
 
+mod budget;
 mod gamut;
 
 fn qsv_color_rows(s: &Gui, k: &Kit) -> [El; 4] {
@@ -691,6 +736,14 @@ fn shared_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
     let mut enc_rows = vec![super::encoder_picker::control(s, k, layer)];
     let show_routing = c.encoder_backend == EncoderBackend::Auto && c.encoder_gpu.is_none();
     let show_qsv = c.encoder_backend == EncoderBackend::Qsv || show_routing;
+    if show_routing || c.encoder_backend == EncoderBackend::Nvenc {
+        enc_rows.push(explained(k,
+            s.t("NVENC 桌面 · 允许 Vulkan 转换", "NVENC desktop · Allow Vulkan conversion"),
+            s.t("默认保留 DMA-BUF，已在共享内存的兼容 RGB 可直接上传。关闭则仅尝试共享内存 RGB，失败仍可用外部编码器。重启生效。",
+                "Keep DMA-BUF; upload compatible shared-memory RGB directly. Off tries SHM RGB only, then external encoding. Restart to apply."),
+            switch(k, c.nvenc_vulkan_fallback, |s| s.cfg.nvenc_vulkan_fallback = !s.cfg.nvenc_vulkan_fallback)
+                .key("nvenc-vulkan-fallback")));
+    }
     if show_qsv {
         enc_rows.extend(qsv_color_rows(s, k));
     }
@@ -879,17 +932,7 @@ fn shared_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
                     s.push_audio_routing();
                 }),
             ),
-            crate::ui::item_row(
-                k,
-                s.t(
-                    "头显音频设备（断开后保留）",
-                    "Headset audio devices (kept after disconnect)",
-                ),
-                Button::new(s.t("移除", "Remove"))
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|s: &mut Gui| s.remove_headset_audio_devices())
-                    .build(k),
-            ),
+            audio_device_manager(s, k),
         ],
     );
 
@@ -1011,8 +1054,10 @@ pub(crate) fn apply_profile(s: &mut Gui) {
     s.cfg.enable_face_tracking = false;
     s.cfg.enable_hand_tracking = true;
     s.cfg.desktop_fps = pico_connect_linux::refresh_rate::DEFAULT_DESKTOP_FPS;
+    s.cfg.nvenc_vulkan_fallback = true;
     s.cfg.qsv_color = Default::default();
     s.cfg.desktop_bitrate_kbps = 30_000;
+    s.cfg.desktop_budget = Default::default();
     s.clamp_bitrate();
     s.sync_fields();
 }

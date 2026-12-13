@@ -207,6 +207,10 @@ struct Args {
     #[arg(long)]
     desktop_dynamic_resolution: bool,
 
+    /// Disable desktop NVENC Vulkan conversion; try SHM RGB, then external encoding
+    #[arg(long)]
+    no_nvenc_vulkan_fallback: bool,
+
     /// Use the BT.601 matrix instead of BT.709 on native QSV desktops
     #[arg(long)]
     qsv_bt601: bool,
@@ -533,6 +537,7 @@ const ZH_CN_ARG_HELP: &[(&str, &str)] = &[
     ("primary_display", "主显示器输出名称（例如 eDP-1、DP-1、HDMI-A-1；在 niri/DRM 上默认使用内置 eDP-* 显示器）"),
     ("package", "视频分包模式"),
     ("desktop_fps", "桌面串流帧率上限（默认 0 = 分别跟随各显示器，最高 240）"),
+    ("no_nvenc_vulkan_fallback", "关闭桌面 NVENC Vulkan 转换；尝试共享内存 RGB，失败仍可使用外部编码器"),
     ("qsv_bt601", "原生 QSV 桌面使用 BT.601 矩阵（默认 BT.709）"),
     ("qsv_full_range", "原生 QSV 桌面使用全范围 YUV（默认有限范围）"),
     ("qsv_p010", "QSV HEVC 桌面使用 10 位 P010 SDR（仅现代协议）"),
@@ -820,11 +825,13 @@ async fn main() -> anyhow::Result<()> {
         },
         desktop_fps: args.desktop_fps,
         desktop_dynamic_resolution: args.desktop_dynamic_resolution,
+        nvenc_vulkan_fallback: !args.no_nvenc_vulkan_fallback,
         qsv_color: pico_connect_linux::media::encoder::QsvColor {
             bt601: args.qsv_bt601,
             full_range: args.qsv_full_range,
             p010: args.qsv_p010,
         },
+        desktop_budget: Default::default(),
         desktop_bitrate_kbps: args.desktop_bitrate.clamp(5_000, pico_connect_linux::session::MAX_DESKTOP_BITRATE_KBPS),
         vr_width: args.vr_width,
         vr_height: args.vr_height,
@@ -970,8 +977,7 @@ async fn main() -> anyhow::Result<()> {
         "{}",
         locale.text("shutting down pico-connect-linux", "正在关闭 pico-connect-linux")
     );
-    handle.stop();
-    Ok(())
+    handle.shutdown().await
 }
 
 #[cfg(test)]

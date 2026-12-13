@@ -611,7 +611,7 @@ mod tests {
         assert!(rt.find("find-result-1").is_none());
         press(&mut rt, Key::Enter);
         assert_eq!(rt.state.page, Page::Desktop);
-        assert_eq!(rt.state.last_jump, Some("desktop-input"));
+        assert_eq!(rt.state.last_jump, Some("desktop-mouse"));
         let r = rt.presented("cursor-policy").unwrap().0;
         assert!(r[1] >= 0.0 && r[1] + r[3] < 600.0, "{r:?}");
         assert!(!rt.state.finder.open);
@@ -742,7 +742,7 @@ mod tests {
             rt.pointer_up(x + u*w, y + v*h);
             settle(rt);
         };
-        let points = |rt: &Runtime<Gui>| rt.state.cfg.desktop_input_tuning.as_ref().unwrap().stick_points.clone();
+        let points = |rt: &Runtime<Gui>| rt.state.cfg.desktop_input_tuning.as_ref().unwrap().shared.stick_points.clone();
         click(&mut rt, 0.1, 0.4);
         assert!(points(&rt).is_empty());
         click(&mut rt, 0.8, 0.25);
@@ -770,12 +770,12 @@ mod tests {
         settle(&mut rt);
         let [x, y, w, h] = rt.presented("stick-plot").unwrap().0;
         let mut expected = rt.state.cfg.desktop_input_tuning.clone().unwrap();
-        let x = x + w * (1.0 + expected.stick_deadzone as f32) / 2.0;
+        let x = x + w * (1.0 + expected.shared.stick_deadzone as f32) / 2.0;
         rt.pointer_down(x, y + h * 0.6);
         rt.pointer_move(x, y + h * 0.75);
         rt.pointer_up(x, y + h * 0.75);
         settle(&mut rt);
-        expected.stick_curve = 2.0;
+        expected.shared.stick_curve = 2.0;
         assert_eq!(rt.state.cfg.desktop_input_tuning.as_ref(), Some(&expected));
     }
 
@@ -873,6 +873,39 @@ mod tests {
     }
 
     #[test]
+    fn desktop_budget_display_override_follows_connector_and_round_trips() {
+        let mut rt = scene("stream");
+        settle(&mut rt);
+        rt.click("nav-Stream-Desktop");
+        settle(&mut rt);
+        rt.click("jump-stream-desktop-budget");
+        settle(&mut rt);
+        rt.click("desktop-budget-follow");
+        settle(&mut rt);
+        assert!(rt.state.cfg.desktop_budget.follow_vr);
+        assert!(rt.find("desktop-budget-cap").is_none());
+        rt.click("override-output:DP-2");
+        settle(&mut rt);
+        let [x, y, w, h] = rt.presented("target-output:DP-2").unwrap().0;
+        rt.pointer_down(x + w * 0.3, y + h / 2.);
+        rt.pointer_move(x + w * 0.5, y + h / 2.);
+        rt.pointer_up(x + w * 0.5, y + h / 2.);
+        settle(&mut rt);
+        let selected = rt.state.cfg.desktop_budget.clone();
+        assert_ne!(selected.targets["output:DP-2"], rt.state.cfg.desktop_bitrate_kbps);
+        assert_eq!(selected.targets.len(), 1);
+        let saved = serde_json::to_vec(&settings::Settings::capture(&rt.state)).unwrap();
+        rt.state.displays_edit.reverse();
+        settle(&mut rt);
+        rt.click("override-output:DP-2");
+        settle(&mut rt);
+        assert!(rt.state.cfg.desktop_budget.targets.is_empty());
+        serde_json::from_slice::<settings::Settings>(&saved).unwrap().apply(&mut rt.state);
+        assert_eq!(rt.state.cfg.desktop_budget, selected);
+        assert!(rt.state.pending_groups().contains(&"Desktop streaming"));
+    }
+
+    #[test]
     fn streaming_sidebar_expands_and_finder_switches_tabs() {
         use rune::Key;
         let mut rt = scene("stream");
@@ -935,6 +968,23 @@ mod tests {
         press(&mut rt, rune::Key::Escape);
         assert!(rt.state.open.is_none());
         assert!(settings::Settings::capture(&rt.state) == saved);
+    }
+
+    #[test]
+    fn nvenc_vulkan_fallback_is_persisted_and_requests_restart() {
+        let mut rt = scene("stream");
+        settle(&mut rt);
+        rt.click("nav-Stream-Shared");
+        settle(&mut rt);
+        assert!(rt.state.cfg.nvenc_vulkan_fallback);
+        rt.click("nvenc-vulkan-fallback");
+        settle(&mut rt);
+        assert!(!rt.state.cfg.nvenc_vulkan_fallback);
+        assert_eq!(rt.state.pending_groups(), ["Encoding & packets"]);
+        let saved = settings::Settings::capture(&rt.state);
+        rt.state.cfg.nvenc_vulkan_fallback = true;
+        saved.apply(&mut rt.state);
+        assert!(!rt.state.cfg.nvenc_vulkan_fallback);
     }
 
     #[test]
@@ -1116,6 +1166,22 @@ mod tests {
         assert_eq!(rt.state.cfg.p4u_tcp_max_bitrate_kbps, 20_000);
         assert!(rt.find("p4u-wifi-cap-number").is_none());
         assert!(rt.find("p4u-wifi-cap-value").is_some());
+    }
+
+    #[test]
+    fn audio_device_manager_shows_contextual_controls() {
+        use pico_connect_linux::media::audio::DeviceStatus;
+        let mut rt = scene("stream");
+        rt.state.stream_tab = pages::stream::StreamTab::Shared;
+        for (speaker, mic, label) in [(false, false, "Not installed"), (true, false, "Speaker only"), (true, true, "Installed")] {
+            rt.state.audio_status = Some(DeviceStatus { speaker, mic, automatic: true, busy: false });
+            settle(&mut rt);
+            rt.click("jump-stream-audio");
+            settle(&mut rt);
+            assert!(rt.find("audio-install").is_some() && rt.find("audio-uninstall").is_some());
+            assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(label)), "{label}");
+            assert!(rt.find("audio-auto").is_some());
+        }
     }
 
     #[test]
@@ -1562,6 +1628,107 @@ mod tests {
     }
 
     #[test]
+    fn split_stick_controls_edit_only_selected_hand() {
+        let mut rt = scene("p4u-input");
+        settle(&mut rt);
+        rt.click("jump-desktop-stick");
+        settle(&mut rt);
+        assert!(rt.find("stick-side").is_none());
+        rt.click("share-response");
+        settle(&mut rt);
+        let [x,y,w,h] = rt.presented("stick-side").unwrap().0;
+        rt.pointer_down(x+w*0.75, y+h/2.);
+        rt.pointer_up(x+w*0.75, y+h/2.);
+        settle(&mut rt);
+        assert_eq!(rt.state.stick_side, 1);
+        let [x,y,w,h] = rt.presented("stick-plot").unwrap().0;
+        rt.pointer_down(x+w*0.6, y+h*0.4);
+        rt.pointer_up(x+w*0.6, y+h*0.4);
+        settle(&mut rt);
+        let t = rt.state.cfg.desktop_input_tuning.as_ref().unwrap();
+        assert_eq!(t.profile(0), &t.shared);
+        assert_ne!(t.profile(1), &t.shared);
+    }
+
+    #[test]
+    fn measure_press_updates_mouse_and_cancels_outside() {
+        let mut rt = scene("desktop");
+        rt.state.cfg.desktop_input_tuning = None;
+        settle(&mut rt);
+        rt.click("jump-desktop-mouse");
+        settle(&mut rt);
+        let [x, y, w, h] = rt.presented("measure-press").unwrap().0;
+        for cancel in [true, false] {
+            rt.pointer_down(x+w/2., y+h/2.);
+            rt.frame(1.0/60.0);
+            assert!(rt.state.measure_press.is_some(), "cancel={cancel} rect={x},{y},{w},{h}");
+            rt.state.measure_press.as_mut().unwrap().0 -= std::time::Duration::from_millis(612);
+            if cancel { rt.pointer_move(x-10., y); }
+            rt.pointer_up(x+w/2., y+h/2.);
+            settle(&mut rt);
+            assert!(rt.state.measure_press.is_none());
+            assert_eq!(rt.state.cfg.desktop_input_tuning.is_none(), cancel);
+        }
+        assert!((612..=800).contains(&rt.state.cfg.desktop_input_tuning.as_ref().unwrap().long_press_ms));
+    }
+
+    #[test]
+    fn measure_press_owns_one_source_and_cancels_on_focus_loss() {
+        use rune::Key;
+        let mut rt = scene("desktop");
+        rt.state.cfg.desktop_input_tuning = None;
+        settle(&mut rt);
+        rt.click("jump-desktop-mouse");
+        settle(&mut rt);
+        let [x, y, w, h] = rt.presented("measure-press").unwrap().0;
+        let (x, y) = (x + w/2., y + h/2.);
+        let key = |key| KeyEvent { key, mods: Default::default() };
+        rt.pointer_down(x, y);
+        settle(&mut rt);
+        rt.key(key(Key::Enter));
+        settle(&mut rt);
+        rt.key_up(key(Key::Enter));
+        settle(&mut rt);
+        assert!(matches!(rt.state.measure_press, Some((_, None))));
+        rt.state.measure_press.as_mut().unwrap().0 -= std::time::Duration::from_millis(330);
+        rt.window_focus(false);
+        settle(&mut rt);
+        assert!(rt.state.measure_press.is_none());
+        rt.window_focus(true);
+        rt.pointer_up(x, y);
+        settle(&mut rt);
+        rt.update(|_, tx| tx.focus("measure-press", true));
+        settle(&mut rt);
+        rt.key(key(Key::Enter));
+        settle(&mut rt);
+        let started = rt.state.measure_press.clone().unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.repeat_key(key(Key::Escape));
+        settle(&mut rt);
+        assert_eq!(rt.state.measure_press.as_ref(), Some(&started));
+        rt.key(key(Key::Escape));
+        rt.repeat_key(key(Key::Enter));
+        settle(&mut rt);
+        assert!(rt.state.measure_press.is_none());
+        rt.key_up(key(Key::Enter));
+        settle(&mut rt);
+        assert!(rt.state.cfg.desktop_input_tuning.is_none());
+        let space = Key::Text(" ".into());
+        rt.key(key(space.clone()));
+        settle(&mut rt);
+        rt.state.measure_press.as_mut().unwrap().0 -= std::time::Duration::from_millis(2300);
+        rt.key_up(key(space));
+        settle(&mut rt);
+        assert_eq!(rt.state.cfg.desktop_input_tuning.as_ref().unwrap().long_press_ms, 2000);
+        rt.key(key(Key::Enter));
+        settle(&mut rt);
+        assert!(rt.state.measure_press.is_some());
+        rt.state.set_page(Page::Overview);
+        assert!(rt.state.measure_press.is_none());
+    }
+
+    #[test]
     fn cursor_policy_is_independent_of_bindings_and_survives_settings_reload() {
         use pico_connect_linux::desktop::input::CursorPolicy;
 
@@ -1569,7 +1736,7 @@ mod tests {
         rt.state.cfg.desktop_input_tuning = None;
         rt.state.cfg.cursor_policy = Some(CursorPolicy::OnInput);
         settle(&mut rt);
-        rt.click("jump-desktop-input");
+        rt.click("jump-desktop-mouse");
         settle(&mut rt);
         rt.click("cursor-policy/segment0");
         assert_eq!(rt.state.cfg.cursor_policy, Some(CursorPolicy::Always));
