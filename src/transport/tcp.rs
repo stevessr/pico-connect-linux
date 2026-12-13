@@ -530,7 +530,7 @@ pub struct PeerSender {
     video_tx: VideoTx,
     peer_addr: String,
     local_addr: Arc<Mutex<Option<SocketAddr>>>,
-    is_usb: bool,
+    pub(crate) usb_link: Option<super::usb::UsbLink>,
     resync_rx: Option<watch::Receiver<u64>>,
     video_counters: Arc<[(AtomicU64, AtomicU64); 256]>,
 }
@@ -547,7 +547,7 @@ impl PeerSender {
             video_tx: VideoTx::Mpsc(video_tx),
             peer_addr,
             local_addr: Arc::new(Mutex::new(None)),
-            is_usb,
+            usb_link: is_usb.then(super::usb::UsbLink::default),
             resync_rx: None,
             video_counters: Arc::new(std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0)))),
         }
@@ -565,7 +565,7 @@ impl PeerSender {
             video_tx: VideoTx::Managed(video_queue),
             peer_addr,
             local_addr,
-            is_usb: false,
+            usb_link: None,
             resync_rx: Some(resync_rx),
             video_counters: Arc::new(std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0)))),
         }
@@ -587,7 +587,7 @@ impl PeerSender {
     }
 
     pub fn is_usb(&self) -> bool {
-        self.is_usb
+        self.usb_link.is_some()
     }
 
     /// Subscribe to transport keyframe-resync events (fired on `TCP_INFO` congestion purge or

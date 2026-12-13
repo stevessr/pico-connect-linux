@@ -1462,7 +1462,7 @@ impl PeerSession {
                     hmd_model,
                     hmd_os,
                     peer_addr: self.sender.peer_addr().to_string(),
-                    is_usb: self.sender.is_usb(),
+                    usb_link: self.sender.usb_link,
                     desktop_streaming: !self.active_desktop.is_empty(),
                     vr_streaming: self.active_vr.is_some(),
                 },
@@ -4942,6 +4942,8 @@ impl PeerSession {
             event_types::DESKTOP_STREAMING_HMD => {
                 if let Ok(ev) = DesktopStreamingHmdEvent::decode(em.contents.as_slice()) {
                     debug!(
+                        usb_type = %ev.usb_type,
+                        usb_speed = %ev.usb_speed,
                         wifi_ch = %ev.wireless_channel,
                         rssi = %ev.wireless_rssi,
                         speed = %ev.wireless_speed,
@@ -5737,9 +5739,6 @@ impl PeerSession {
             total_desktop_displays,
         );
         let fps = desktop_stream_fps(refresh, p.frame_rate, fps_limit);
-        // Native local desktop can negotiate up to 80 Mbps; legacy Wi-Fi stays at 60 and USB at 20
-        // (DP+USB-A adapter cables often link at USB 2.0; 60 Mbps saturates the gadget FIFO
-        // and stalls control packets like OperateGameEnvCheckEvent during VR transitions).
         let native_wifi = !self.sender.is_usb()
             && enc_device.is_none()
             && crate::desktop::capture::native_desktop_quality_enabled(
@@ -5752,8 +5751,17 @@ impl PeerSession {
                 enc_backend,
                 enc_device,
             );
-        let max_desktop_kbps = if self.sender.is_usb() {
-            20_000
+        let max_desktop_kbps = if let Some(link) = self.sender.usb_link {
+            // Reuse the conservative non-native desktop ceiling for confirmed
+            // 10.6.7 SuperSpeed only. This is a host policy, not a wire limit.
+            // USB 2 adapters can starve control packets at 60 Mbps.
+            let profile = self.cfg.protocol_profile(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()));
+            if profile == ProtocolProfile::Sdk1067 {
+                let limit = if link.superspeed() { 60_000 } else { 20_000 };
+                self.cfg.desktop_bitrate_kbps.clamp(4_000, limit)
+            } else {
+                20_000
+            }
         } else if native_wifi {
             80_000
         } else {
@@ -7510,6 +7518,57 @@ mod refresh_cap_tests {
         assert_eq!(cfg.vr_eye_rates(true, false), (60_000, 600_000));
     }
 
+    #[tokio::test]
+    async fn usb_1067_negotiation_uses_host_link_and_both_desktop_budgets() {
+        use crate::transport::usb::UsbLink;
+        use nusb::Speed::*;
+        let (ctrl, _rx) = mpsc::channel(1);
+        let (video, _video_rx) = mpsc::channel(1);
+        let sender = PeerSender::new(ctrl, video, "usb:test".into(), true);
+        let mut session = PeerSession::new(ServerConfig::default(), sender, VrTrackingHub::new());
+        assert_eq!(session.connection_type() as i32, 3);
+        // Profile, host speed, PC target, headset request, negotiated kbps.
+        for (version, speed, host, peer, expected) in [
+            ("10.6.7", Some(Super), 80_000, 80_000, 60_000),
+            ("10.6.7.1", Some(SuperPlus), 45_000, 60_000, 45_000),
+            ("10.6.7", Some(Super), 45_000, 15_000, 15_000),
+            ("10.6.7", Some(Super), 30_000, 0, 30_000),
+            ("10.6.7", Some(High), 60_000, 60_000, 20_000),
+            ("10.6.7", None, 60_000, 60_000, 20_000),
+            ("10.6.6", Some(Super), 60_000, 60_000, 20_000),
+            ("20.6.7", Some(Super), 60_000, 60_000, 20_000),
+        ] {
+            session.cfg.app_version_name = Some(version.into());
+            session.cfg.desktop_bitrate_kbps = host;
+            session.sender.usb_link = Some(UsbLink(speed));
+            let req = DisplayStreamingParam { bitrate_kbps: peer, ..Default::default() };
+            let (_, _, _, rate, reply) = session.resolve_desktop_stream_params(
+                &req, 1, EncoderBackend::Auto, None,
+            ).await;
+            assert_eq!((rate, reply.bitrate_kbps), (expected, expected as i32), "{version} {speed:?}");
+        }
+
+        session.cfg.app_version_name = Some("10.6.7".into());
+        let status = Arc::new(RwLock::new(RuntimeState::default()));
+        session.status = Some(status.clone());
+        session.app_connected = true;
+        session.update_connected_status();
+        let mut st = status.write().unwrap();
+        let now = Instant::now();
+        st.link_telemetry = Some((now, DesktopStreamingHmdEvent {
+            wireless_speed: "Wi-Fi speed".into(),
+            wireless_channel: "36".into(),
+            usb_speed: "USB speed".into(),
+            ..Default::default()
+        }));
+        let panel = performance_panel_from_telemetry(&st, now).unwrap();
+        assert_eq!(panel.items[6].item_value, "USB speed");
+        assert_eq!(panel.items[8].item_value, "USB 3 (SuperSpeed)");
+        let stale = performance_panel_from_telemetry(&st, now + Duration::from_secs(6)).unwrap();
+        assert_eq!(stale.items[6].item_value, "--");
+        assert_eq!(stale.items[8].item_value, "USB 3 (SuperSpeed)");
+    }
+
     pub(super) async fn loopback_stereo() -> (PeerSession, tokio::net::TcpStream, mpsc::Receiver<TransportPacket>) {
         use tokio::net::{TcpListener, TcpStream};
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7994,6 +8053,8 @@ fn performance_panel_from_telemetry(st: &crate::runtime::RuntimeState, now: Inst
     let stats = st.stream_telemetry.as_ref().filter(|(at,_)| fresh(at)).map(|(_,ev)| ev);
     let stream = stats.and_then(|ev| ev.video_stream_stats.first());
     let link = st.link_telemetry.as_ref().filter(|(at,_)| fresh(at)).map(|(_,ev)| ev);
+    let usb = st.connected_peer.as_ref().and_then(|peer| peer.usb_link);
+    let wireless = link.filter(|_| usb.is_none());
     let unknown = || "--".to_owned();
     let number = |n: Option<i64>, suffix: &str| n.filter(|n| *n > 0).map(|n| format!("{n}{suffix}")).unwrap_or_else(unknown);
     let metric = |d: Option<i64>, v: Option<i64>| d.or(v);
@@ -8007,17 +8068,19 @@ fn performance_panel_from_telemetry(st: &crate::runtime::RuntimeState, now: Inst
         ("Resolution", stream.filter(|s|s.width>0&&s.height>0).map(|s|format!("{}x{}",s.width,s.height)).unwrap_or_else(unknown)),
         ("HMD FPS", unknown()), // HMD replaces locally
         ("Render", number(metric(desktop.map(|d|d.game_render_time_cost),stream.map(|v|v.game_render_time_cost))," ms")),
-        ("Link speed", link.map(|l|if l.wireless_speed.is_empty(){l.usb_speed.clone()}else{l.wireless_speed.clone()}).filter(|s|!s.is_empty()).unwrap_or_else(unknown)),
+        ("Link speed", link.map(|l| if usb.is_some() { &l.usb_speed } else { &l.wireless_speed })
+            .filter(|s| !s.is_empty()).cloned().unwrap_or_else(unknown)),
         ("Reported FPS", number(fps,"")),
-        ("Network", link.map(|l|l.wireless_channel.clone()).filter(|s|!s.is_empty()).unwrap_or_else(unknown)),
+        ("Network", usb.map(|u| u.label().to_owned())
+            .or_else(|| wireless.map(|l| l.wireless_channel.clone()).filter(|s| !s.is_empty())).unwrap_or_else(unknown)),
         ("Encode", number(metric(desktop.map(|d|d.encode_time_cost),stream.map(|v|v.encode_time_cost))," ms")),
         ("GPU usage", number(stats.map(|s|i64::from(s.gpu_total_usage)).filter(|v|*v<=100),"%")),
-        ("Wi-Fi frequency",link.map(|l|l.wireless_frequency.clone()).filter(|s|!s.is_empty()).unwrap_or_else(unknown)),
+        ("Wi-Fi frequency",wireless.map(|l|l.wireless_frequency.clone()).filter(|s|!s.is_empty()).unwrap_or_else(unknown)),
         ("USB type",link.map(|l|l.usb_type.clone()).filter(|s|!s.is_empty()).unwrap_or_else(unknown)),
         ("Transport", number(metric(desktop.map(|d|d.transport_delay),stream.map(|v|v.transport_delay))," ms")),
         ("GPU memory", number(stats.map(|s|i64::from(s.gpu_memory_usage)).filter(|v|*v<=100),"%")),
         ("USB speed",link.map(|l|l.usb_speed.clone()).filter(|s|!s.is_empty()).unwrap_or_else(unknown)),
-        ("Wi-Fi RSSI",link.map(|l|l.wireless_rssi.clone()).filter(|s|!s.is_empty()).unwrap_or_else(unknown)),
+        ("Wi-Fi RSSI",wireless.map(|l|l.wireless_rssi.clone()).filter(|s|!s.is_empty()).unwrap_or_else(unknown)),
         ("Decode", number(metric(desktop.map(|d|d.decode_time_cost),stream.map(|v|v.decode_time_cost))," ms")),
         ("GPU encode", number(stats.map(|s|i64::from(s.gpu_encode_usage)).filter(|v|*v<=100),"%")),
         ("Source", if desktop.is_some() {"Desktop".into()} else if stream.is_some() {"Video stream 1".into()} else {unknown()}),
