@@ -813,6 +813,34 @@ mod tests {
     }
 
     #[test]
+    fn qsv_legacy_format_is_static_and_preserves_modern_preference() {
+        let mut rt = scene("stream-qsv");
+        rt.state.cfg.qsv_color.p010 = true;
+        rt.state.cfg.codec = pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType::KH265;
+        settle(&mut rt);
+        for version in ["10.6.6", "10.6.7", "20.6.7.8"] {
+            rt.click("global-protocol-version-trigger");
+            settle(&mut rt);
+            rt.click(&format!("global-protocol-version-option-{version}"));
+            settle(&mut rt);
+            assert!(rt.state.cfg.qsv_color.p010);
+            let format: Vec<_> = rt.elements().into_iter()
+                .filter(|e| !e.exiting && e.path.contains("/qsv-format/")).collect();
+            if version.starts_with("10.") {
+                assert!(format.iter().any(|e| e.text.as_deref() == Some("NV12")));
+                assert!(!format.iter().any(|e| e.focusable || e.text.as_deref() == Some("P010 · 10 bit")));
+            } else {
+                assert!(format.iter().any(|e| e.text.as_deref() == Some("P010 · 10 bit")));
+                let [x, y, w, h] = rt.presented("qsv-format").unwrap().0;
+                rt.pointer_down(x + w - 135.0, y + h / 2.0);
+                rt.pointer_up(x + w - 135.0, y + h / 2.0);
+                settle(&mut rt);
+                assert!(!rt.state.cfg.qsv_color.p010);
+            }
+        }
+    }
+
+    #[test]
     fn qsv_color_follows_encoder_picker_and_not_desktop_capture() {
         use pico_connect_linux::media::encoder::EncoderBackend;
         let mut rt = scene("stream-qsv");

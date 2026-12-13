@@ -613,8 +613,12 @@ fn qsv_color_rows(s: &Gui, k: &Kit) -> [El; 4] {
             s.t("QSV 像素格式", "QSV pixel format")
         },
             format_hint,
-            seg(k, &["NV12 · 8 bit", "P010 · 10 bit"], Some(usize::from(c.qsv_color.p010)),
-                |s, i| s.cfg.qsv_color.p010 = i == 1)).key("qsv-format"),
+            if s.modern_protocol() {
+                seg(k, &["NV12 · 8 bit", "P010 · 10 bit"], Some(usize::from(c.qsv_color.p010)),
+                    |s, i| s.cfg.qsv_color.p010 = i == 1)
+            } else {
+                muted(k, "NV12")
+            }).key("qsv-format"),
     ]
 }
 
