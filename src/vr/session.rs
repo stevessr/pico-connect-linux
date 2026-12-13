@@ -2539,6 +2539,69 @@ fn encoded_stereo_requires_a_joint_idr_after_reconnect_rebind_or_drop() {
     assert!(!EncodedStereoGate::default().admit(b, b, false));
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn direct_socket_reconnect_keeps_pair_order_and_rejects_retired_fallback() {
+    use tokio::{io::AsyncWriteExt, net::UnixStream};
+    async fn send(s: &mut UnixStream, index: u32, key: [bool; 2], marker: u8, count: usize) {
+        for (eye, idr) in key.into_iter().take(count).enumerate() {
+            let mut packet = [0u8; 106];
+            let words = [ENCODED_MAGIC, eye as u32, index, 2, 320, 320, 2, u32::from(idr)];
+            for (dst, word) in packet[..32].chunks_exact_mut(4).zip(words) {
+                dst.copy_from_slice(&word.to_ne_bytes());
+            }
+            packet[104..].copy_from_slice(&[eye as u8, marker]);
+            s.write_all(&packet).await.unwrap();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vr.sock");
+    let wire = Arc::new(std::sync::Mutex::new(StereoWire { direct: false, last: 40 }));
+    let hub = VrTrackingHub::new();
+    let (tx, mut rx) = mpsc::channel(32);
+    let peer = PeerSender::new(mpsc::channel(1).0, tx, "test".into(), false);
+    let (stop, stop_rx) = watch::channel(false);
+    let (_lk, left) = mpsc::channel(1);
+    let (_rk, right) = mpsc::channel(1);
+    let fmt = VideoPacketFormat { kind: PackageType::KDynamicExtension, legacy_dynamic: true };
+    let cfg = VideoEncoderConfig {
+        backend: crate::media::encoder::EncoderBackend::Nvenc, ..Default::default()
+    };
+    spawn_vr_stereo_streamer_at(
+        Arc::new(AtomicU8::new(5)), Arc::new(AtomicU8::new(7)), fmt,
+        VrFrameSource::SteamVrOnly, cfg, hub.clone(), peer, left, right, stop_rx,
+        Some(path.clone()), wire.clone(),
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !path.exists() { tokio::task::yield_now().await; }
+        let mut s = UnixStream::connect(&path).await.unwrap();
+        send(&mut s, 98, [true; 2], 1, 2).await;
+        send(&mut s, 99, [false; 2], 2, 2).await;
+        send(&mut s, 100, [false; 2], 3, 1).await; // EOF between eyes
+        drop(s);
+        let mut s = UnixStream::connect(&path).await.unwrap();
+        send(&mut s, 1, [false; 2], 4, 2).await;
+        send(&mut s, 2, [true, false], 5, 2).await;
+        send(&mut s, 3, [true; 2], 6, 2).await;
+        send(&mut s, 4, [false; 2], 7, 2).await;
+        for (serial, marker) in [(41, 1), (42, 2), (43, 6), (44, 7)] {
+            for (channel, eye) in [(5, 0), (7, 1)] {
+                let pkt = rx.recv().await.unwrap();
+                let (idx, _, au) = crate::media::dynamic_packet::parse_dynamic_extension_packet(&pkt.payload).unwrap();
+                assert_eq!((pkt.channel, idx, au), (channel, serial, &[eye, marker][..]));
+            }
+            assert!(!wire.lock().unwrap().submit(
+                false, true, PackageType::KRaw, [Bytes::new(), Bytes::new()],
+                |_| panic!("retired encoder took over"),
+            ));
+        }
+    }).await.unwrap();
+    stop.send_replace(true);
+    hub.stop_encoded_receiver().await.unwrap();
+    hub.shutdown();
+}
+
 /// Spawn synchronized dual-eye VR streaming (`left_eye` + `right_eye`):
 /// - Primary path: zero-copy Vulkan->CUDA->NVENC inside `driver_pico_linux.so` streaming compressed
 ///   bitstreams + exact render-time pose directly over `vr-encoded.sock` (ZERO FFmpeg, ZERO CPU copy!).
@@ -2550,18 +2613,38 @@ pub fn spawn_vr_stereo_streamer(
     right_channel: Arc<AtomicU8>,
     package_type: VideoPacketFormat,
     frame_source: VrFrameSource,
+    per_eye_cfg: VideoEncoderConfig,
+    hub: Arc<VrTrackingHub>,
+    sender: PeerSender,
+    left_kf_rx: mpsc::Receiver<()>,
+    right_kf_rx: mpsc::Receiver<()>,
+    stop_rx: watch::Receiver<bool>,
+) {
+    spawn_vr_stereo_streamer_at(
+        left_channel, right_channel, package_type, frame_source, per_eye_cfg, hub, sender,
+        left_kf_rx, right_kf_rx, stop_rx, None, Arc::new(std::sync::Mutex::new(StereoWire::default())),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_vr_stereo_streamer_at(
+    left_channel: Arc<AtomicU8>,
+    right_channel: Arc<AtomicU8>,
+    package_type: VideoPacketFormat,
+    frame_source: VrFrameSource,
     mut per_eye_cfg: VideoEncoderConfig,
     hub: Arc<VrTrackingHub>,
     sender: PeerSender,
     mut left_kf_rx: mpsc::Receiver<()>,
     mut right_kf_rx: mpsc::Receiver<()>,
     stop_rx: watch::Receiver<bool>,
+    encoded_path: Option<PathBuf>,
+    wire: Arc<std::sync::Mutex<StereoWire>>,
 ) {
     per_eye_cfg.width = per_eye_cfg.width.clamp(320, 8192) & !1;
     per_eye_cfg.height = per_eye_cfg.height.clamp(320, 8192) & !1;
     per_eye_cfg.fps = per_eye_cfg.fps.clamp(30, 144);
 
-    let wire = Arc::new(std::sync::Mutex::new(StereoWire::default()));
     let (fb_stop_tx, fb_stop_rx) = watch::channel(false);
     let (fb_lkf_tx, fb_lkf_rx) = mpsc::channel::<()>(8);
     let (fb_rkf_tx, fb_rkf_rx) = mpsc::channel::<()>(8);
@@ -2610,7 +2693,7 @@ pub fn spawn_vr_stereo_streamer(
         let direct_stop = stop_rx.clone();
         let fb_stop_tx_c = fb_stop_tx.clone();
         let fps = per_eye_cfg.fps;
-        hub.spawn_encoded_receiver(encoded_socket_path(), stop_rx.clone(), move |listener| async move {
+        hub.spawn_encoded_receiver(encoded_path.unwrap_or_else(encoded_socket_path), stop_rx.clone(), move |listener| async move {
             let mut logged_first_pair = false;
             let mut stat_admitted = 0_u64;
             let mut logged_unbound = false;
