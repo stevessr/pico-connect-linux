@@ -216,12 +216,23 @@ fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
             vec![choices(s, k, None, EncoderBackend::Auto, &formats)],
         ));
         for device in devices {
-            let rows: Vec<_> = device
+            let mut rows: Vec<_> = device
                 .encoders
                 .iter()
                 .filter(|e| e.formats.iter().any(|&f| allowed(s, f)))
                 .map(|e| choices(s, k, device.id.as_ref(), e.backend, &e.formats))
                 .collect();
+            if !rows.is_empty() && let Some(ready) = device.desktop_vulkan {
+                let caption = if ready {
+                    s.t("桌面 · Vulkan NV12 转换可用 → NVENC（AVC / HEVC 8 位，取决于采集方式）",
+                        "Desktop · Vulkan NV12 conversion available → NVENC (8-bit AVC/HEVC, capture dependent)")
+                } else {
+                    s.t("桌面 · 未确认 Vulkan NV12 转换能力，仍可选择 NVENC",
+                        "Desktop · Vulkan NV12 conversion unverified; NVENC remains selectable")
+                };
+                rows.push(ui::muted(k, caption).wrap()
+                    .key(format!("desktop-vulkan-{}", device.id.as_deref().unwrap_or_default())));
+            }
             if !rows.is_empty() {
                 list = list.child(ui::group(k, &device.label, None, rows).key(format!(
                     "encoder-device-{}",
