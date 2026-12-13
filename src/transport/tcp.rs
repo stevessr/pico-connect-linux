@@ -1601,6 +1601,24 @@ fn write_half_raw_fd(_w: &OwnedWriteHalf) -> i32 {
     -1
 }
 
+// Interpret the index only for a recognized fixed Dynamic header followed
+// by Annex-B. Other formats still get byte length and pacing telemetry,
+// but a raw NAL prefix must never be reported as a frame sequence.
+fn diagnostic_dynamic_index(payload: &[u8]) -> Option<u32> {
+    let annex_b = |offset| payload.get(offset..).is_some_and(|p|
+        p.starts_with(&[0, 0, 0, 1]) || p.starts_with(&[0, 0, 1]));
+    if !annex_b(48) && !annex_b(60) { return None; }
+    // A plausible quaternion is required as well; raw Annex-B and other
+    // formats may coincidentally contain a start code at either offset.
+    let orientation = payload.get(4..20)?;
+    let norm: f32 = orientation.chunks_exact(4).map(|v| {
+        let f = f32::from_le_bytes(v.try_into().unwrap());
+        f * f
+    }).sum();
+    if !(0.5..=1.5).contains(&norm) { return None; }
+    Some(u32::from_be_bytes(payload.first_chunk::<4>().copied()?))
+}
+
 async fn run_writer_half(
     mut writer: OwnedWriteHalf,
     mut ctrl_rx: PriorityReceiver,
@@ -1620,6 +1638,7 @@ async fn run_writer_half(
     // Once dequeued, finish both eyes on this connection, even across
     // a purge. Keep control/audio priority between the two wire packets.
     let mut pending_eye: Option<(TransportPacket, Instant)> = None;
+    let mut last_video_write: [Option<Instant>; 256] = [None; 256];
     loop {
         let (pkt, video_since) = tokio::select! {
             biased;
@@ -1746,6 +1765,7 @@ async fn run_writer_half(
             "{}", crate::i18n::tr("TCP TX", "TCP 发送")
         );
 
+        let write_started = video_since.map(|_| Instant::now());
         let write_res = tokio::select! {
             biased;
             res = cancel_rx.changed() => {
@@ -1762,9 +1782,22 @@ async fn run_writer_half(
             break;
         }
         if let Some(since) = video_since {
-            let window = &mut writes[pkt.channel as usize];
+            let completed = Instant::now();
+            let channel = pkt.channel as usize;
+            let window = &mut writes[channel];
             window.frames += 1;
             window.delayed += u32::from(since.elapsed() >= Duration::from_millis(15));
+            if tracing::enabled!(target: "pico_connect_linux::wire_video", tracing::Level::TRACE) {
+                let index = diagnostic_dynamic_index(&pkt.payload);
+                let gap_us = last_video_write[channel].map(|last| completed.saturating_duration_since(last).as_micros() as u64);
+                trace!(target: "pico_connect_linux::wire_video",
+                    channel = pkt.channel, frame_index = ?index, bytes = pkt.payload.len(),
+                    gap_us = ?gap_us,
+                    queue_us = write_started.unwrap_or(completed).saturating_duration_since(since).as_micros() as u64,
+                    write_us = completed.saturating_duration_since(write_started.unwrap_or(completed)).as_micros() as u64,
+                    unsent_bytes = tcp_unsent_bytes(raw_fd), "video socket write completed");
+            }
+            last_video_write[channel] = Some(completed);
         }
     }
 
@@ -2693,6 +2726,18 @@ mod tests {
             assert_eq!(q.purge_if_stale(STALE_VIDEO_AGE).0, 1);
             assert_eq!(q.try_pop().unwrap().pkt.payload.as_ref(), &[8]);
         }
+    }
+
+    #[test]
+    fn diagnostic_wire_index_recognizes_legacy_header() {
+        let mut p = vec![0u8; 48];
+        p[..4].copy_from_slice(&1u32.to_be_bytes());
+        p[16..20].copy_from_slice(&1f32.to_le_bytes());
+        p.extend_from_slice(&[0, 0, 0, 1, 0x40, 1]);
+        assert_eq!(diagnostic_dynamic_index(&p), Some(1));
+        assert_eq!(diagnostic_dynamic_index(&p[48..]), None);
+        p[16..20].fill(0);
+        assert_eq!(diagnostic_dynamic_index(&p), None);
     }
 
     #[test]
