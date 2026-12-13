@@ -785,16 +785,57 @@ impl CursorPolicy {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct StickProfile {
+    pub scroll_speed: f64,
+    pub scroll_acceleration: f64,
+    pub invert_scroll_y: bool,
+    pub swap_axes: Option<bool>,
+    pub stick_deadzone: f64,
+    pub stick_curve: f64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stick_points: Vec<[f64; 2]>,
+}
+
+impl Default for StickProfile {
+    fn default() -> Self {
+        Self {
+            scroll_speed: 1.0,
+            scroll_acceleration: JOYSTICK_ACCEL_MAX_DEFAULT,
+            invert_scroll_y: true,
+            swap_axes: None,
+            stick_deadzone: JOYSTICK_DEADZONE, stick_curve: 1.6, stick_points: Vec::new(),
+        }
+    }
+}
+
+impl StickProfile {
+    fn normalize(&mut self) {
+        let defaults = Self::default();
+        self.scroll_speed = if self.scroll_speed.is_finite() { self.scroll_speed.clamp(0.1, 5.0) } else { defaults.scroll_speed };
+        self.scroll_acceleration = if self.scroll_acceleration.is_finite() { self.scroll_acceleration.clamp(1.0, 10.0) } else { defaults.scroll_acceleration };
+        self.stick_deadzone = if self.stick_deadzone.is_finite() { self.stick_deadzone.clamp(0.0,0.8) } else { JOYSTICK_DEADZONE };
+        self.stick_curve = if self.stick_curve.is_finite() { self.stick_curve.clamp(0.5,3.0) } else { 1.6 };
+        self.stick_points.retain(|&[x, y]| x > 0.0 && x < 1.0 && y.is_finite());
+        self.stick_points.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        self.stick_points.dedup_by(|a, b| a[0] == b[0]);
+        for p in &mut self.stick_points { p[1] = p[1].clamp(0.0, 1.0); }
+    }
+}
+
 /// Optional GUI override of the existing environment-based desktop input tuning.
 /// When absent, the CLI and GUI keep the original environment/default behavior.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct DesktopInputTuning {
     pub scroll_enabled: bool,
-    pub scroll_speed: f64,
-    pub scroll_acceleration: f64,
-    pub invert_scroll_y: bool,
-    pub swap_axes: Option<bool>,
+    // Keep the original JSON keys for old settings and shared mode.
+    #[serde(flatten)]
+    pub shared: StickProfile,
+    pub split_sticks: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hand_profiles: Option<[StickProfile; 2]>,
     pub long_press_ms: u64,
     pub left_buttons: [u16;7],
     pub right_buttons: [u16;7],
@@ -809,20 +850,16 @@ pub struct DesktopInputTuning {
     pub stick_bindings: [[Vec<u16>; 4]; 2],
     pub left_stick_enabled: bool,
     pub right_stick_enabled: bool,
-    pub stick_deadzone: f64,
-    pub stick_curve: f64,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub stick_points: Vec<[f64; 2]>,
+
 }
 
 impl Default for DesktopInputTuning {
     fn default() -> Self {
         Self {
             scroll_enabled: true,
-            scroll_speed: 1.0,
-            scroll_acceleration: JOYSTICK_ACCEL_MAX_DEFAULT,
-            invert_scroll_y: true,
-            swap_axes: None,
+            shared: StickProfile::default(),
+            split_sticks: false,
+            hand_profiles: None,
             long_press_ms: LONG_PRESS_MIN.as_millis() as u64,
             left_buttons: default_button_bindings(),
             right_buttons: default_button_bindings(),
@@ -832,7 +869,7 @@ impl Default for DesktopInputTuning {
             stick_flick_legacy_axes: false,
             stick_bindings: Default::default(),
             left_stick_enabled: true, right_stick_enabled: true,
-            stick_deadzone: JOYSTICK_DEADZONE, stick_curve: 1.6, stick_points: Vec::new(),
+
         }
     }
 }
@@ -847,6 +884,28 @@ pub fn sort_binding(keys: &mut [u16]) {
 }
 
 impl DesktopInputTuning {
+    pub fn profile(&self, side: usize) -> &StickProfile {
+        if self.split_sticks && let Some(hands) = &self.hand_profiles {
+            return &hands[side];
+        }
+        &self.shared
+    }
+
+    pub fn profile_mut(&mut self, side: usize) -> &mut StickProfile {
+        if !self.split_sticks { return &mut self.shared; }
+        &mut self.hand_profiles.get_or_insert_with(|| [self.shared.clone(), self.shared.clone()])[side]
+    }
+
+    pub fn toggle_scroll(&mut self, side: usize) {
+        if !self.scroll_enabled {
+            self.scroll_enabled = true;
+            self.left_stick_enabled = false;
+            self.right_stick_enabled = false;
+        }
+        let enabled = if side == 0 { &mut self.left_stick_enabled } else { &mut self.right_stick_enabled };
+        *enabled = !*enabled;
+    }
+
     pub fn binding(&self, side: usize, slot: usize) -> Vec<u16> {
         let (first, extra) = if slot >= STICK_FIRST {
             let dir = slot - STICK_FIRST;
@@ -890,16 +949,11 @@ impl DesktopInputTuning {
 
     pub fn normalized(mut self) -> Self {
         self.stick_flick_limits_ms = self.stick_flick_limits_ms.map(|v| v.clamp(FLICK_MIN_MS, FLICK_MAX_MS));
-        let defaults = Self::default();
-        self.scroll_speed = if self.scroll_speed.is_finite() { self.scroll_speed.clamp(0.1, 5.0) } else { defaults.scroll_speed };
-        self.scroll_acceleration = if self.scroll_acceleration.is_finite() { self.scroll_acceleration.clamp(1.0, 10.0) } else { defaults.scroll_acceleration };
+        self.shared.normalize();
+        if let Some(hands) = &mut self.hand_profiles {
+            for profile in hands { profile.normalize(); }
+        }
         self.long_press_ms = self.long_press_ms.clamp(100, 2000);
-        self.stick_deadzone = if self.stick_deadzone.is_finite() { self.stick_deadzone.clamp(0.0,0.8) } else { JOYSTICK_DEADZONE };
-        self.stick_curve = if self.stick_curve.is_finite() { self.stick_curve.clamp(0.5,3.0) } else { 1.6 };
-        self.stick_points.retain(|&[x, y]| x > 0.0 && x < 1.0 && y.is_finite());
-        self.stick_points.sort_by(|a, b| a[0].total_cmp(&b[0]));
-        self.stick_points.dedup_by(|a, b| a[0] == b[0]);
-        for p in &mut self.stick_points { p[1] = p[1].clamp(0.0, 1.0); }
         for side in 0..2 {
             for slot in 0..BINDING_COUNT {
                 self.set_binding(side, slot, &self.binding(side, slot));
@@ -913,29 +967,23 @@ impl DesktopInputTuning {
 #[test]
 fn desktop_input_tuning_bounds_and_defaults() {
     let defaults = DesktopInputTuning::default();
-    assert_eq!(defaults.scroll_speed, 1.0);
-    assert_eq!(defaults.swap_axes, None);
+    assert_eq!(defaults.shared.scroll_speed, 1.0);
+    assert_eq!(defaults.shared.swap_axes, None);
     assert_eq!(defaults.long_press_ms, 450);
     let tuning = DesktopInputTuning {
-        scroll_speed: f64::NAN,
-        scroll_acceleration: 99.0,
+        shared: StickProfile { scroll_speed: f64::NAN, scroll_acceleration: 99.0, ..Default::default() },
         long_press_ms: 0,
         ..defaults.clone()
     }.normalized();
-    assert_eq!(tuning.scroll_speed, defaults.scroll_speed);
-    assert_eq!(tuning.scroll_acceleration, 10.0);
+    assert_eq!(tuning.shared.scroll_speed, defaults.shared.scroll_speed);
+    assert_eq!(tuning.shared.scroll_acceleration, 10.0);
     assert_eq!(tuning.long_press_ms, 100);
 }
 
 struct JoystickScroller {
     enabled: bool,
-    speed: f64,
-    accel_max: f64,
-    invert_y: bool,
-    swap_axes_override: Option<bool>,
-    deadzone: f64,
-    response_curve: f64,
-    points: Vec<[f64; 2]>,
+    profiles: [StickProfile; 2],
+    active_hand: Option<usize>,
     left_enabled: bool,
     right_enabled: bool,
     left: Option<(f32, f32, Instant)>,
@@ -974,11 +1022,11 @@ impl JoystickScroller {
         };
         Self {
             enabled,
-            speed,
-            accel_max,
-            invert_y,
-            swap_axes_override,
-            deadzone: JOYSTICK_DEADZONE, response_curve: 1.6, points: Vec::new(),
+            profiles: std::array::from_fn(|_| StickProfile {
+                scroll_speed: speed, scroll_acceleration: accel_max,
+                invert_scroll_y: invert_y, swap_axes: swap_axes_override, ..Default::default()
+            }),
+            active_hand: None,
             left_enabled: true, right_enabled: true,
             left: None,
             right: None,
@@ -1030,46 +1078,39 @@ impl JoystickScroller {
         }
     }
 
-    fn pick_velocity_with_norm(&self, now: Instant) -> (f64, f64, f64) {
-        if !self.enabled {
-            return (0.0, 0.0, 0.0);
-        }
-        if self
-            .last_native_scroll
-            .is_some_and(|t| now.saturating_duration_since(t) < NATIVE_SCROLL_SUPPRESS)
-        {
-            return (0.0, 0.0, 0.0);
-        }
-        let fresh = |slot: Option<(f32, f32, Instant)>| {
-            slot.filter(|&(_, _, ts)| now.saturating_duration_since(ts) < JOYSTICK_STALE_TIMEOUT)
-                .map(|(x, y, _)| (x, y))
-        };
-        let best = match (fresh(self.left.filter(|_|self.left_enabled)), fresh(self.right.filter(|_|self.right_enabled))) {
-            (Some((lx, ly)), Some((rx, ry))) => {
-                if rx * rx + ry * ry > lx * lx + ly * ly {
-                    Some((rx, ry))
-                } else {
-                    Some((lx, ly))
-                }
+    fn pick_velocity_with_norm(&self, now: Instant) -> Option<(usize, f64, f64, f64)> {
+        if !self.enabled || self.last_native_scroll.is_some_and(|t|
+            now.saturating_duration_since(t) < NATIVE_SCROLL_SUPPRESS) { return None; }
+        let mut best = None;
+        let mut strongest = 0.;
+        for (side, sample) in [self.left.filter(|_| self.left_enabled),
+                                self.right.filter(|_| self.right_enabled)].into_iter().enumerate() {
+            let Some((x, y, ts)) = sample else { continue };
+            let strength = x*x + y*y;
+            if now.saturating_duration_since(ts) >= JOYSTICK_STALE_TIMEOUT || strength <= strongest { continue; }
+            let p = &self.profiles[side];
+            let (vx, vy, norm) = joystick_scroll_velocity_with_norm(x, y,
+                p.scroll_speed, p.invert_scroll_y, p.stick_deadzone, p.stick_curve, &p.stick_points);
+            if vx != 0. || vy != 0. {
+                strongest = strength;
+                best = Some((side, vx, vy, norm));
             }
-            (l, r) => l.or(r),
-        };
-        match best {
-            Some((x, y)) => joystick_scroll_velocity_with_norm(x, y, self.speed, self.invert_y, self.deadzone, self.response_curve, &self.points),
-            None => (0.0, 0.0, 0.0),
         }
+        best
     }
 
     fn pick_velocity(&self, now: Instant) -> (f64, f64) {
-        let (vx, vy, _) = self.pick_velocity_with_norm(now);
-        (vx, vy)
+        self.pick_velocity_with_norm(now).map_or((0.,0.), |(_,x,y,_)| (x,y))
     }
 
     fn tick_velocity(&mut self, now: Instant) -> (f64, f64) {
-        let (vx, vy, norm) = self.pick_velocity_with_norm(now);
-        if vx == 0.0 && vy == 0.0 {
+        let Some((side, vx, vy, norm)) = self.pick_velocity_with_norm(now) else {
             self.reset_accel();
             return (0.0, 0.0);
+        };
+        if self.active_hand.replace(side) != Some(side) {
+            self.reset_accel();
+            self.wheel_acc = (0., 0.);
         }
         let reversed = self
             .last_dir
@@ -1082,7 +1123,7 @@ impl JoystickScroller {
             .accel_started
             .map(|t| now.saturating_duration_since(t).as_secs_f64())
             .unwrap_or(0.0);
-        let mult = joystick_accel_multiplier(hold_secs, norm, self.accel_max);
+        let mult = joystick_accel_multiplier(hold_secs, norm, self.profiles[side].scroll_acceleration);
         (vx * mult, vy * mult)
     }
 
@@ -1528,19 +1569,18 @@ impl VirtualInputDevice {
             state.limits = Some(tuning.stick_flick_limits_ms);
         }
         self.joystick.enabled = tuning.scroll_enabled;
-        self.joystick.speed = tuning.scroll_speed;
-        self.joystick.accel_max = tuning.scroll_acceleration;
-        self.joystick.invert_y = tuning.invert_scroll_y;
-        self.joystick.swap_axes_override = tuning.swap_axes;
-        self.joystick.deadzone = tuning.stick_deadzone;
-        self.joystick.response_curve = tuning.stick_curve;
         self.joystick.left_enabled = tuning.left_stick_enabled;
         self.joystick.right_enabled = tuning.right_stick_enabled;
         self.controller_bindings = std::array::from_fn(|side| std::array::from_fn(|slot| {
             let codes = tuning.binding(side, slot);
             if codes == [BUTTON_NATIVE] { Vec::new() } else { codes }
         }));
-        self.joystick.points = tuning.stick_points;
+        let profiles = std::array::from_fn(|side| tuning.profile(side).clone());
+        if self.joystick.profiles != profiles {
+            self.joystick.clear_sticks();
+            self.joystick.active_hand = None;
+            self.joystick.profiles = profiles;
+        }
         self.long_press_min = Duration::from_millis(tuning.long_press_ms);
     }
 
@@ -2132,7 +2172,8 @@ impl VirtualInputDevice {
             return;
         };
         // Retain the fork's per-firmware axis convention; environment override wins.
-        let swapped = self.joystick.swap_axes_override.unwrap_or(legacy_10_6_6);
+        let side = match hand { SideType::KSideLeft=>0,SideType::KSideRight=>1,_=>return };
+        let swapped = self.joystick.profiles[side].swap_axes.unwrap_or(legacy_10_6_6);
         let (hx, vy) = map_joystick_axes(ev.joystick_x, ev.joystick_y, swapped);
         if ev.active
             && (ev.joystick_x.abs() > 0.2 || ev.joystick_y.abs() > 0.2)
@@ -2148,7 +2189,6 @@ impl VirtualInputDevice {
                 "{}", crate::i18n::tr("desktop joystick ControllerButtonEvent", "桌面摇杆事件 ControllerButtonEvent")
             );
         }
-        let side = match hand { SideType::KSideLeft=>0,SideType::KSideRight=>1,_=>return };
         let bit = 1u8 << side;
         let mut suppress_select=false;
         self.flick[side].buttons = if ev.active { ev.state } else { 0 };
@@ -3012,11 +3052,8 @@ fn joystick_scroll_velocity_respects_deadzone_dominance_speed_and_invert() {
 fn joystick_scroller_respects_native_suppression_and_staleness() {
     let mut scroller = JoystickScroller {
         enabled: true,
-        speed: 1.0,
-        accel_max: JOYSTICK_ACCEL_MAX_DEFAULT,
-        invert_y: false,
-        swap_axes_override: None,
-            deadzone: JOYSTICK_DEADZONE, response_curve: 1.6, points: Vec::new(),
+        profiles: std::array::from_fn(|_| StickProfile { scroll_acceleration: JOYSTICK_ACCEL_MAX_DEFAULT, invert_scroll_y: false, ..Default::default() }),
+        active_hand: None,
             left_enabled: true, right_enabled: true,
         left: None,
         right: None,
@@ -3078,11 +3115,8 @@ fn joystick_accel_multiplier_ramps_smoothly_and_respects_gentle_tilt() {
 fn joystick_scroller_accelerates_on_hold_and_resets_on_reversal_or_release() {
     let mut scroller = JoystickScroller {
         enabled: true,
-        speed: 1.0,
-        accel_max: 5.0,
-        invert_y: false,
-        swap_axes_override: None,
-            deadzone: JOYSTICK_DEADZONE, response_curve: 1.6, points: Vec::new(),
+        profiles: std::array::from_fn(|_| StickProfile { scroll_acceleration: 5.0, invert_scroll_y: false, ..Default::default() }),
+        active_hand: None,
             left_enabled: true, right_enabled: true,
         left: None,
         right: None,
@@ -3860,11 +3894,8 @@ fn niri_test_device() -> (
         last_aim: None,
         joystick: JoystickScroller {
             enabled: true,
-            speed: 1.0,
-            accel_max: JOYSTICK_ACCEL_MAX_DEFAULT,
-            invert_y: false,
-            swap_axes_override: None,
-            deadzone: JOYSTICK_DEADZONE, response_curve: 1.6, points: Vec::new(),
+            profiles: std::array::from_fn(|_| StickProfile { scroll_acceleration: JOYSTICK_ACCEL_MAX_DEFAULT, invert_scroll_y: false, ..Default::default() }),
+            active_hand: None,
             left_enabled: true, right_enabled: true,
             left: None,
             right: None,
@@ -4749,9 +4780,9 @@ fn controller_maps_are_independent_and_shared_key_releases_once() {
 #[test]
 fn joystick_custom_curve_deadzone_and_hand_enable_are_effective() {
     let mut scroller=JoystickScroller::from_env();
-    scroller.enabled=true;scroller.invert_y=false;scroller.speed=1.0;
+    scroller.enabled=true;scroller.profiles[1].invert_scroll_y=false;scroller.profiles[1].scroll_speed=1.0;
     scroller.left_enabled=false;scroller.right_enabled=true;
-    scroller.deadzone=0.4;scroller.response_curve=1.0;
+    scroller.profiles[1].stick_deadzone=0.4;scroller.profiles[1].stick_curve=1.0;
     let now=Instant::now();
     scroller.update_hand(SideType::KSideLeft,true,1.0,0.0,now);
     scroller.update_hand(SideType::KSideRight,true,0.3,0.0,now);
@@ -4787,12 +4818,12 @@ fn shared_keyboard_owner_survives_controller_back_and_headset_release() {
 #[test]
 fn custom_stick_points_drive_scroll_after_deadzone() {
     let t = DesktopInputTuning {
-        stick_points: vec![[0.75, 2.0], [0.5, 0.25], [0.5, 0.1], [0., 1.], [1., 0.], [f64::NAN, 0.]],
+        shared: StickProfile { stick_points: vec![[0.75, 2.0], [0.5, 0.25], [0.5, 0.1], [0., 1.], [1., 0.], [f64::NAN, 0.]], ..Default::default() },
         ..Default::default()
     }.normalized();
-    assert_eq!(t.stick_points, [[0.5, 0.25], [0.75, 1.0]]);
-    assert!((0.0..0.125).contains(&stick_response(0.25, 1.6, &t.stick_points)));
-    let (vx, vy, _) = joystick_scroll_velocity_with_norm(-0.625, 0.1, 1., false, 0.25, 1.6, &t.stick_points);
+    assert_eq!(t.shared.stick_points, [[0.5, 0.25], [0.75, 1.0]]);
+    assert!((0.0..0.125).contains(&stick_response(0.25, 1.6, &t.shared.stick_points)));
+    let (vx, vy, _) = joystick_scroll_velocity_with_norm(-0.625, 0.1, 1., false, 0.25, 1.6, &t.shared.stick_points);
     assert_eq!(vx, -0.25 * JOYSTICK_MAX_RATE_TICKS_PER_SEC);
     assert_eq!(vy, 0.);
 }
@@ -5122,4 +5153,29 @@ fn stick_flick_calibration_measures_both_stages_without_taps_or_scroll() {
         capture.read_to_end(&mut buf).unwrap();
         assert!(!decode_reports(&buf).any(|e| e.0 == EV_KEY));
     }
+}
+
+#[test]
+fn independent_profiles_preserve_legacy_and_arbitrate_after_deadzone() {
+    let mut t: DesktopInputTuning = serde_json::from_str(r#"{"scroll_speed":2.5,"scroll_enabled":false}"#).unwrap();
+    assert_eq!(t.profile(1).scroll_speed, 2.5);
+    t.toggle_scroll(1);
+    assert!(!t.left_stick_enabled && t.right_stick_enabled);
+    t.split_sticks = true;
+    t.profile_mut(0).stick_deadzone = 0.8;
+    t.profile_mut(1).stick_points = vec![[0.5, 0.3]];
+    t.profile_mut(1).scroll_speed = 4.;
+    let mut t: DesktopInputTuning = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+    assert!(t.profile(0).stick_points.is_empty());
+    let mut j = JoystickScroller::from_env();
+    j.enabled = true;
+    j.profiles = std::array::from_fn(|i| t.profile(i).clone());
+    let now = Instant::now();
+    j.update_hand(SideType::KSideLeft, true, 0.7, 0., now);
+    j.update_hand(SideType::KSideRight, true, 0.6, 0., now);
+    assert_eq!(j.pick_velocity_with_norm(now).unwrap().0, 1);
+    t.split_sticks = false;
+    assert_eq!(t.profile(1).scroll_speed, 2.5);
+    t.split_sticks = true;
+    assert_eq!(t.profile(1).scroll_speed, 4.);
 }

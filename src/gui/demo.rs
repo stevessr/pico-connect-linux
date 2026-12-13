@@ -75,7 +75,7 @@ pub const SCENES: &[Scene] = &[
     ("p4u-custom", |s| {
         p4u(s);
         s.controller_yaw = [-std::f32::consts::FRAC_PI_2, std::f32::consts::PI];
-        s.cfg.desktop_input_tuning.as_mut().unwrap().stick_points =
+        s.cfg.desktop_input_tuning.as_mut().unwrap().shared.stick_points =
             vec![[0.22, 0.08], [0.43, 0.33], [0.7, 0.52], [0.86, 0.84]];
         s.service_settings = Some(crate::settings::Settings::capture(s));
     }),
