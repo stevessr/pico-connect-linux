@@ -280,7 +280,7 @@ async fn publish_audio_nodes() {
     let mut ids = (0u64, 0u64);
     for _ in 0..20 {
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        let Ok(out) = Command::new("pw-dump").output().await else {
+        let Ok(out) = Command::new("pw-dump").kill_on_drop(true).output().await else {
             return;
         };
         let Ok(objs) = serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout) else {
@@ -463,15 +463,17 @@ fn die_with_parent(cmd: &mut Command) {
 /// Pipe capacity towards the headset microphone source (~170 ms of audio, above `MIC_QUEUE_MAX`).
 const MIC_PIPE_BYTES: libc::c_int = 32768;
 
-/// Most audio queued in the pipe (~100 ms). PipeWire does not run a source nobody records from, so
-/// `pw-cat` stops reading; past this, new packets are dropped so a recording app that starts
-/// later does not get stale audio.
-const MIC_QUEUE_MAX: usize = 19200;
+/// A full session inbox may have lost live packets to
+/// try_send, so don't play its old contents after a slow device setup or a stalled task.
+pub(crate) const MIC_INBOX_PACKETS: usize = 64;
+const MIC_SAMPLE_BYTES: usize = (AUDIO_CHANNELS * AUDIO_SAMPLE_DEPTH / 8) as usize;
 
-/// Cushion rebuilt whenever the pipe ran dry (~40 ms). The headset delivers its 10 ms packets in
-/// bursts up to ~40 ms apart, while `pw-cat` pulls a whole graph quantum (1024 frames, 4 KiB) per
-/// cycle; with nothing queued it plays silence in between, heard as a crackling "electric" mic.
-const MIC_PREFILL: usize = 7680;
+/// Most audio queued in the pipe (100 ms). An idle source may stop reading altogether.
+const MIC_QUEUE_MAX: usize = 10 * AUDIO_FRAME_BYTES;
+
+/// Cushion rebuilt whenever the pipe ran dry (40 ms). The headset delivers its 10 ms packets
+/// in bursts up to ~40 ms apart; PipeWire pulls a graph quantum (e.g. 1024 frames) at once.
+const MIC_PREFILL: usize = 4 * AUDIO_FRAME_BYTES;
 
 /// Bytes queued in a pipe (`FIONREAD` works on either end).
 fn pipe_queued(fd: RawFd) -> Option<usize> {
@@ -480,43 +482,82 @@ fn pipe_queued(fd: RawFd) -> Option<usize> {
     (unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) } == 0).then_some(n.max(0) as usize)
 }
 
-/// Jitter buffer in front of the microphone pipe: holds packets back until `MIC_PREFILL` is
-/// available after the pipe ran dry, and caps the pipe at `MIC_QUEUE_MAX`.
 struct MicQueue {
     fd: RawFd,
     pending: Vec<u8>,
-    priming: bool,
+    pending_since: std::time::Instant,
 }
 
 impl MicQueue {
     fn new(fd: RawFd) -> Self {
         Self {
             fd,
-            pending: Vec::with_capacity(MIC_PREFILL + AUDIO_FRAME_BYTES),
-            priming: true,
+            pending: Vec::with_capacity(MIC_QUEUE_MAX),
+            pending_since: std::time::Instant::now(),
         }
     }
 
-    /// Queue one packet; returns the bytes dropped, or an error if the pipe broke.
-    fn push(&mut self, pcm: &[u8]) -> std::io::Result<usize> {
-        let queued = pipe_queued(self.fd).unwrap_or(0);
-        if !self.priming && queued == 0 {
-            self.priming = true;
-        }
-        if self.priming {
-            self.pending.extend_from_slice(pcm);
-            if self.pending.len() < MIC_PREFILL {
-                return Ok(0);
-            }
-            self.priming = false;
-            let res = write_mic_pcm(self.fd, &self.pending);
+    /// Consume only packets already available, without waiting for a batch to fill. One depth
+    /// query per burst, one direct write for a normal live packet. Returns bytes discarded.
+    fn push(&mut self, packets: &[Bytes], now: std::time::Instant) -> std::io::Result<usize> {
+        let received: usize = packets.iter().map(Bytes::len).sum();
+        if packets.len() == MIC_INBOX_PACKETS {
+            let dropped = received + self.pending.len();
             self.pending.clear();
-            return res;
+            return Ok(dropped);
         }
-        if queued + pcm.len() > MIC_QUEUE_MAX {
-            return Ok(pcm.len());
+        let mut dropped = 0;
+        if !self.pending.is_empty()
+            && now.duration_since(self.pending_since) >= std::time::Duration::from_millis(100)
+        {
+            dropped += self.pending.len();
+            self.pending.clear();
         }
-        write_mic_pcm(self.fd, pcm)
+
+        let queued = pipe_queued(self.fd).unwrap_or(0);
+        let room = MIC_QUEUE_MAX.saturating_sub(queued);
+        let valid = |p: &Bytes| {
+            !p.is_empty() && p.len().is_multiple_of(MIC_SAMPLE_BYTES) && p.len() <= MIC_QUEUE_MAX
+        };
+        // Prefer a fresh cushion to playing a long backlog. Never splice partial stereo frames,
+        // even if malformed or oversized packets arrive while priming.
+        let mut kept = 0;
+        let mut start = packets.len();
+        for (i, p) in packets.iter().enumerate().rev() {
+            if !valid(p) {
+                continue;
+            }
+            if kept + p.len() > room || (received > MIC_QUEUE_MAX && kept >= MIC_PREFILL) {
+                break;
+            }
+            start = i;
+            kept += p.len();
+        }
+        dropped += received - kept;
+        if kept == 0 {
+            return Ok(dropped);
+        }
+        if self.pending.len() + kept > room || received > MIC_QUEUE_MAX {
+            dropped += self.pending.len();
+            self.pending.clear();
+        }
+        let ready = queued != 0 || self.pending.len() + kept >= MIC_PREFILL;
+        if self.pending.is_empty() {
+            if ready && kept == packets[start].len() {
+                return Ok(dropped + write_mic_pcm(self.fd, &packets[start])?);
+            }
+            self.pending_since = now;
+        }
+        for p in &packets[start..] {
+            if valid(p) {
+                self.pending.extend_from_slice(p);
+            }
+        }
+        if ready {
+            dropped += write_mic_pcm(self.fd, &self.pending)?;
+            self.pending.clear();
+        }
+        Ok(dropped)
     }
 }
 
@@ -525,13 +566,19 @@ impl MicQueue {
 /// chunks and never misaligns samples. Returns the bytes dropped, or an error if the pipe broke.
 fn write_mic_pcm(fd: RawFd, pcm: &[u8]) -> std::io::Result<usize> {
     const CHUNK: usize = libc::PIPE_BUF;
+    const _: () = assert!(CHUNK.is_multiple_of(MIC_SAMPLE_BYTES));
+    debug_assert!(pcm.len().is_multiple_of(MIC_SAMPLE_BYTES));
     let mut dropped = 0;
     for chunk in pcm.chunks(CHUNK) {
         loop {
             // SAFETY: `chunk` is a valid buffer for its whole length.
             let n = unsafe { libc::write(fd, chunk.as_ptr().cast(), chunk.len()) };
-            if n >= 0 {
+            if n == chunk.len() as isize {
                 break;
+            }
+            if n >= 0 {
+                // Nonblocking FIFO writes <= PIPE_BUF are atomic; fail closed if not a FIFO.
+                return Err(std::io::Error::other("short microphone FIFO write"));
             }
             let err = std::io::Error::last_os_error();
             match err.kind() {
@@ -585,7 +632,7 @@ pub fn spawn_audio_sender(
             Ok(mut proc) => {
                 info!(
                     channel = channel.load(Ordering::Relaxed),
-                    headset_only = !routing.keep_pc_output,
+                    headset_only = headset_sink,
                     "{}",
                     crate::i18n::tr(
                         "started PipeWire desktop audio capture (48kHz s16le 2ch)",
@@ -595,46 +642,13 @@ pub fn spawn_audio_sender(
                 if headset_sink {
                     acquire_default(DefaultKind::Sink, HEADSET_SPEAKER_NODE).await;
                 }
-                tokio::spawn(publish_audio_nodes());
-                let mut stdout = proc.stdout.take().unwrap();
-                let mut buf = vec![0u8; AUDIO_FRAME_BYTES];
-                // Frames the transport had no room for are dropped (audio keeps headroom in the
-                // control queue for RPC); count them, since drops sound like a dull, gritty stream.
-                let (mut sent, mut dropped) = (0u64, 0u64);
-                let mut window = std::time::Instant::now();
-                let reason = loop {
-                    tokio::select! {
-                        res = stop_rx.changed() => {
-                            if res.is_err() || *stop_rx.borrow() {
-                                break "stopped";
-                            }
-                        }
-                        res = stdout.read_exact(&mut buf) => {
-                            if let Err(e) = res {
-                                debug!("{}", crate::tr_fmt!("PipeWire audio capture read failed: {e}", "读取 PipeWire 采集音频失败：{e}"));
-                                break "pw-cat capture ended";
-                            }
-                            if paused.load(Ordering::Relaxed) {
-                                continue;
-                            }
-                            let ch = channel.load(Ordering::Relaxed);
-                            match sender.try_send_audio(ch, Bytes::copy_from_slice(&buf)) {
-                                Ok(true) => sent += 1,
-                                Ok(false) => dropped += 1,
-                                Err(_) => break "transport closed",
-                            }
-                            if window.elapsed() >= std::time::Duration::from_secs(10) {
-                                if dropped > 0 {
-                                    warn!(channel = ch, sent, dropped, "{}", crate::i18n::tr("desktop audio frames dropped in the last 10 s", "过去 10 秒内发生桌面音频丢帧"));
-                                } else {
-                                    debug!(channel = ch, sent, "{}", crate::i18n::tr("desktop audio frames sent in the last 10 s", "过去 10 秒内发送的桌面音频帧"));
-                                }
-                                (sent, dropped) = (0, 0);
-                                window = std::time::Instant::now();
-                            }
-                        }
-                    }
-                };
+                let publish = tokio::spawn(publish_audio_nodes());
+                let reason = forward_speaker(
+                    proc.stdout.take().unwrap(), &sender, &channel, &paused, &mut stop_rx,
+                ).await;
+                publish.abort();
+                let _ = publish.await;
+                let _ = proc.kill().await;
                 info!(
                     channel = channel.load(Ordering::Relaxed),
                     reason, "{}", crate::i18n::tr("PipeWire desktop audio capture stopped", "PipeWire 桌面音频采集已停止")
@@ -642,7 +656,6 @@ pub fn spawn_audio_sender(
                 if headset_sink {
                     release_default(DefaultKind::Sink, HEADSET_SPEAKER_NODE).await;
                 }
-                let _ = proc.kill().await;
                 let _ = std::fs::remove_file(audio_nodes_path());
             }
             Err(e) => {
@@ -660,6 +673,115 @@ pub fn spawn_audio_sender(
             }
         }
     });
+}
+
+/// Keep reading the monitor while paused or waiting for the remote channel.
+/// Split owned PCM directly from a small slab instead of copying each frame.
+async fn forward_speaker(
+    mut capture: impl tokio::io::AsyncRead + Unpin,
+    sender: &PeerSender,
+    channel: &AtomicU8,
+    paused: &AtomicBool,
+    stop: &mut watch::Receiver<bool>,
+) -> &'static str {
+    let mut pcm = bytes::BytesMut::with_capacity(4 * AUDIO_FRAME_BYTES);
+    let mut admitted = 0u64;
+    let mut rejected = 0u64;
+    let mut previous_drops = sender.audio_drops();
+    let mut window = std::time::Instant::now();
+    loop {
+        let epoch = sender.audio_epoch();
+        if *stop.borrow() {
+            return "stopped";
+        }
+        if pcm.capacity() < AUDIO_FRAME_BYTES {
+            pcm.reserve(4 * AUDIO_FRAME_BYTES);
+        }
+        // Capture may fragment at any byte. Never send a partial frame or one
+        // that crossed a pause, channel reassignment, stop or reconnect.
+        let mut reader = (&mut capture).take(AUDIO_FRAME_BYTES as u64);
+        while pcm.len() < AUDIO_FRAME_BYTES {
+            tokio::select! {
+                biased;
+                res = stop.changed() => {
+                    if res.is_err() || *stop.borrow() {
+                        return "stopped";
+                    }
+                }
+                res = reader.read_buf(&mut pcm) => match res {
+                    Ok(0) => return "pw-cat capture ended",
+                    Ok(_) => {}
+                    Err(e) => {
+                        debug!("{}", crate::tr_fmt!("PipeWire audio capture read failed: {e}", "读取 PipeWire 采集音频失败：{e}"));
+                        return "pw-cat capture ended";
+                    }
+                }
+            }
+        }
+        let ch = channel.load(Ordering::Relaxed);
+        if ch == 0 || paused.load(Ordering::Relaxed) {
+            pcm.clear();
+            continue;
+        }
+        match sender.try_send_audio_at(epoch, ch, pcm.split().freeze()) {
+            Ok(true) => admitted += 1,
+            Ok(false) => rejected += 1,
+            Err(_) => return "transport closed",
+        }
+        if window.elapsed() >= std::time::Duration::from_secs(10) {
+            let current = sender.audio_drops();
+            let dropped = current.wrapping_sub(previous_drops) + rejected;
+            if dropped > 0 {
+                warn!(channel = ch, admitted, dropped, "{}", crate::i18n::tr("desktop audio frames dropped in the last 10 s", "过去 10 秒内发生桌面音频丢帧"));
+            } else {
+                debug!(channel = ch, admitted, "{}", crate::i18n::tr("desktop audio frames queued in the last 10 s", "过去 10 秒内入队的桌面音频帧"));
+            }
+            previous_drops = current;
+            (admitted, rejected) = (0, 0);
+            window = std::time::Instant::now();
+        }
+    }
+}
+
+#[cfg(test)]
+mod speaker_tests {
+    use super::*;
+    use crate::transport::tcp::spawn_tcp_transport;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn fragmented_monitor_pcm_reaches_tcp_only_on_active_remote_channel() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (server, addr) = listener.accept().await.unwrap();
+        let (sender, _rx) = spawn_tcp_transport(server, addr);
+        let (stop, mut rx) = watch::channel(false);
+        let ch = AtomicU8::new(0);
+        let paused = AtomicBool::new(false);
+        let silence = [0u8; AUDIO_FRAME_BYTES];
+        forward_speaker(&silence[..], &sender, &ch, &paused, &mut rx).await;
+        ch.store(9, Ordering::Relaxed);
+        paused.store(true, Ordering::Relaxed);
+        forward_speaker(&silence[..], &sender, &ch, &paused, &mut rx).await;
+        paused.store(false, Ordering::Relaxed);
+        let pcm: Vec<u8> = (0..AUDIO_FRAME_BYTES).map(|i| i as u8).collect();
+        let (mut source, capture) = tokio::io::duplex(73);
+        let work = forward_speaker(capture, &sender, &ch, &paused, &mut rx);
+        let check = async {
+            source.write_all(&pcm).await.unwrap();
+            let mut frame = [0u8; 5 + AUDIO_FRAME_BYTES];
+            client.read_exact(&mut frame).await.unwrap();
+            assert_eq!(&frame[..5], &[9, 0, 0, 7, 128]);
+            assert_eq!(&frame[5..], &pcm);
+            source.write_all(&pcm[..17]).await.unwrap();
+            stop.send(true).unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let (reason, ()) = tokio::join!(work, check);
+            assert_eq!(reason, "stopped");
+        }).await.unwrap();
+    }
 }
 
 /// Spawn headset microphone receiver (HMD mic -> "PICO Headset Microphone" input device).
@@ -704,7 +826,7 @@ pub fn spawn_audio_receiver(
         }
         let mut mic_bytes: u64 = 0;
         let mut dropped_bytes: u64 = 0;
-        // 10 s window: packets, bytes dropped at the pipe, largest gap between packets.
+        // 10 s window: packets, discarded PCM bytes, largest gap between batches.
         let mut win_start = std::time::Instant::now();
         let mut win_pkts: u32 = 0;
         let mut win_dropped: u64 = 0;
@@ -718,25 +840,27 @@ pub fn spawn_audio_receiver(
             }
         }
         let mut mic_queue = mic_fd.map(MicQueue::new);
+        let mut batch = Vec::with_capacity(MIC_INBOX_PACKETS);
 
         loop {
             tokio::select! {
+                biased;
                 res = stop_rx.changed() => {
                     if res.is_err() || *stop_rx.borrow() {
                         break;
                     }
                 }
-                pkt = rx.recv() => {
-                    let Some(pcm) = pkt else { break };
+                count = rx.recv_many(&mut batch, MIC_INBOX_PACKETS) => {
+                    if count == 0 { break; }
                     if mic_bytes == 0 {
-                        debug!(bytes = pcm.len(), "{}", crate::i18n::tr("first headset microphone audio received", "已收到首包头显麦克风音频"));
+                        debug!(bytes = batch[0].len(), "{}", crate::i18n::tr("first headset microphone audio received", "已收到首包头显麦克风音频"));
                     }
-                    mic_bytes += pcm.len() as u64;
+                    mic_bytes += batch.iter().map(Bytes::len).sum::<usize>() as u64;
                     let now = std::time::Instant::now();
                     if let Some(prev) = last_pkt.replace(now) {
                         win_max_gap = win_max_gap.max(now - prev);
                     }
-                    win_pkts += 1;
+                    win_pkts += count as u32;
                     if now - win_start >= std::time::Duration::from_secs(10) {
                         debug!(
                             packets = win_pkts,
@@ -750,7 +874,7 @@ pub fn spawn_audio_receiver(
                         win_max_gap = std::time::Duration::ZERO;
                     }
                     if let Some(q) = mic_queue.as_mut() {
-                        match q.push(&pcm) {
+                        match q.push(&batch, now) {
                             Ok(n) => {
                                 dropped_bytes += n as u64;
                                 win_dropped += n as u64;
@@ -761,6 +885,7 @@ pub fn spawn_audio_receiver(
                             }
                         }
                     }
+                    batch.clear();
                 }
             }
         }
@@ -789,19 +914,20 @@ mod tests {
             assert_eq!(libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK), 0);
             libc::fcntl(fds[1], libc::F_SETPIPE_SZ, MIC_PIPE_BYTES);
         }
-        let pcm = vec![7u8; AUDIO_FRAME_BYTES];
+        let pcm = [Bytes::from(vec![7u8; AUDIO_FRAME_BYTES])];
         let mut q = MicQueue::new(fds[1]);
+        let now = std::time::Instant::now();
         // Held back until the cushion is there, then written in one go.
         for _ in 0..MIC_PREFILL / AUDIO_FRAME_BYTES - 1 {
-            assert_eq!(q.push(&pcm).unwrap(), 0);
+            assert_eq!(q.push(&pcm, now).unwrap(), 0);
             assert_eq!(pipe_queued(fds[0]), Some(0));
         }
-        assert_eq!(q.push(&pcm).unwrap(), 0);
+        assert_eq!(q.push(&pcm, now).unwrap(), 0);
         assert_eq!(pipe_queued(fds[0]), Some(MIC_PREFILL));
         // Nobody reads: the pipe stops growing at the cap.
         let mut dropped = 0;
         for _ in 0..64 {
-            dropped += q.push(&pcm).unwrap();
+            dropped += q.push(&pcm, now).unwrap();
         }
         assert!(dropped > 0);
         let queued = pipe_queued(fds[0]).unwrap();
@@ -810,13 +936,67 @@ mod tests {
         let mut sink = vec![0u8; MIC_PIPE_BYTES as usize];
         // SAFETY: reading into our own buffer.
         unsafe { libc::read(fds[0], sink.as_mut_ptr().cast(), sink.len()) };
-        assert_eq!(q.push(&pcm).unwrap(), 0);
+        assert_eq!(q.push(&pcm, now).unwrap(), 0);
         assert_eq!(pipe_queued(fds[0]), Some(0));
         // SAFETY: closing our own fds.
         unsafe {
             libc::close(fds[0]);
             libc::close(fds[1]);
         }
+    }
+
+    #[test]
+    fn mic_bursts_recover_live_and_preserve_stereo_boundaries() {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+        use std::time::{Duration, Instant};
+
+        let mut fds = [0; 2];
+        // SAFETY: each end of the new nonblocking pipe is owned by exactly one File.
+        let (mut reader, writer) = unsafe {
+            assert_eq!(libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK), 0);
+            (
+                std::fs::File::from_raw_fd(fds[0]),
+                std::fs::File::from_raw_fd(fds[1]),
+            )
+        };
+        let mut q = MicQueue::new(writer.as_raw_fd());
+        let packet = |v: u8| Bytes::from(vec![v; AUDIO_FRAME_BYTES]);
+        let now = Instant::now();
+        let mut output = vec![0u8; MIC_PREFILL];
+
+        // A full try_send inbox may no longer contain any current audio.
+        q.push(&[packet(1)], now).unwrap();
+        let full = vec![packet(2); MIC_INBOX_PACKETS];
+        assert_eq!(
+            q.push(&full, now).unwrap(),
+            (MIC_INBOX_PACKETS + 1) * AUDIO_FRAME_BYTES
+        );
+        assert_eq!(pipe_queued(reader.as_raw_fd()), Some(0));
+
+        // For a smaller backlog longer than the pipe budget, resume at the newest cushion.
+        let burst: Vec<_> = (0..20).map(packet).collect();
+        assert_eq!(q.push(&burst, now).unwrap(), 16 * AUDIO_FRAME_BYTES);
+        reader.read_exact(&mut output).unwrap();
+        assert_eq!(output, burst[16..].concat());
+
+        // Never combine old partial prefill with new samples across a long silence.
+        q.push(&[packet(1)], now).unwrap();
+        let resumed = now + Duration::from_millis(101);
+        let bad = Bytes::from_static(&[1, 2, 3]);
+        let huge = Bytes::from(vec![0; MIC_QUEUE_MAX + MIC_SAMPLE_BYTES]);
+        let discarded = AUDIO_FRAME_BYTES + bad.len() + huge.len();
+        assert_eq!(q.push(&[bad, packet(3), huge], resumed).unwrap(), discarded);
+        assert_eq!(pipe_queued(reader.as_raw_fd()), Some(0));
+        assert_eq!(
+            q.push(&[packet(4), packet(5), packet(6)], resumed).unwrap(),
+            0
+        );
+        reader.read_exact(&mut output).unwrap();
+        assert_eq!(
+            output,
+            [packet(3), packet(4), packet(5), packet(6)].concat()
+        );
     }
 
     #[test]

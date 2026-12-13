@@ -21,6 +21,7 @@ use tracing::{debug, info, trace, warn};
 use uuid::Uuid;
 
 use super::framing::{PacketDecoder, packet_header, encode_reconnect_hello, parse_reconnect_hello};
+use super::speaker::{PriorityReceiver, SpeakerQueue};
 use super::{CHANNEL_RECONNECT_HELLO, TransportPacket};
 
 #[cfg(target_os = "linux")]
@@ -658,6 +659,7 @@ enum VideoTx {
 /// so congested video never head-of-line blocks KeepAlive, ClockSync, haptics, or audio.
 #[derive(Clone)]
 pub struct PeerSender {
+    speaker: Option<Arc<SpeakerQueue>>,
     ctrl_tx: mpsc::Sender<TransportPacket>,
     video_tx: VideoTx,
     peer_addr: String,
@@ -675,6 +677,7 @@ impl PeerSender {
         is_usb: bool,
     ) -> Self {
         Self {
+            speaker: None,
             ctrl_tx,
             video_tx: VideoTx::Mpsc(video_tx),
             peer_addr,
@@ -693,6 +696,7 @@ impl PeerSender {
         resync_rx: watch::Receiver<u64>,
     ) -> Self {
         Self {
+            speaker: None,
             ctrl_tx,
             video_tx: VideoTx::Managed(video_queue),
             peer_addr,
@@ -758,14 +762,42 @@ impl PeerSender {
         }
     }
 
-    /// Non-blocking audio send that reserves headroom in `ctrl_tx` for RPC/KeepAlive
-    /// (at most 16 queued 10ms audio frames = 160ms max audio latency) so audio bursts
-    /// or brief USB OUT pauses can NEVER fill `ctrl_tx` or deadlock `PeerSession::run`.
+    /// Install before cloning the peer. Plain channel-only peers keep the legacy API.
+    pub(super) fn priority_receiver(&mut self, ctrl: mpsc::Receiver<TransportPacket>) -> PriorityReceiver {
+        let speaker = Arc::new(SpeakerQueue::default());
+        self.speaker = Some(Arc::clone(&speaker));
+        PriorityReceiver { ctrl, speaker }
+    }
+
+    pub(crate) fn reset_audio(&self) {
+        if let Some(q) = &self.speaker {
+            q.reset();
+        }
+    }
+
+    pub(crate) fn audio_epoch(&self) -> u64 {
+        self.speaker.as_ref().map_or(0, |q| q.epoch())
+    }
+
+    pub(crate) fn audio_drops(&self) -> u64 {
+        self.speaker.as_ref().map_or(0, |q| q.dropped())
+    }
+
     pub fn try_send_audio(&self, channel: u8, payload: Bytes) -> Result<bool> {
+        self.try_send_audio_at(self.audio_epoch(), channel, payload)
+    }
+
+    pub(crate) fn try_send_audio_at(&self, epoch: u64, channel: u8, payload: Bytes) -> Result<bool> {
         if self.ctrl_tx.is_closed() {
             return Err(anyhow::anyhow!("transport control channel closed"));
         }
-        // Keep >= 240 of 256 slots free for RPC / KeepAlive / ClockSync.
+        // Channel zero is reserved for RPC; the speaker starts unassigned.
+        if channel == super::CHANNEL_RPC_MAIN {
+            return Ok(false);
+        }
+        if let Some(q) = &self.speaker {
+            return Ok(q.push(epoch, TransportPacket { channel, payload }));
+        }
         if self.ctrl_tx.capacity() < 240 {
             return Ok(false);
         }
@@ -851,6 +883,18 @@ impl PeerSender {
             ),
         };
         self.account_video(channel, len, accepted)
+    }
+
+    /// Retire only this encoder generation's still-bound pair. The writer
+    /// finishes a dequeued mate before taking another video item.
+    #[cfg(any(native_qsv, test))]
+    pub(crate) fn retire_stereo(&self, channels: [u8; 2]) {
+        if let VideoTx::Managed(q) = &self.video_tx {
+            let mut state = q.inner.lock().unwrap();
+            if state.stereo_channels == Some(channels) {
+                state.clear_stereo_binding();
+            }
+        }
     }
 
     pub(crate) fn try_send_stereo_pair(
@@ -1308,12 +1352,12 @@ fn write_half_raw_fd(_w: &OwnedWriteHalf) -> i32 {
 
 async fn run_writer_half(
     mut writer: OwnedWriteHalf,
-    mut ctrl_rx: mpsc::Receiver<TransportPacket>,
+    mut ctrl_rx: PriorityReceiver,
     video_queue: Arc<QueuedVideoQueue>,
     resync_tx: watch::Sender<u64>,
     mut cancel_rx: watch::Receiver<bool>,
     peer_addr: String,
-) -> (mpsc::Receiver<TransportPacket>, bool) {
+) -> (PriorityReceiver, bool) {
     let raw_fd = write_half_raw_fd(&writer);
     let mut writes = [WriteWindow::default(); 256];
     let mut tcp_tick = tokio::time::interval(TCP_INFO_POLL_INTERVAL);
@@ -1566,7 +1610,7 @@ fn spawn_tcp_transport_internal(
     peer_addr: SocketAddr,
     mut mode: ReconnectMode,
 ) -> (PeerSender, mpsc::Receiver<TransportPacket>) {
-    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<TransportPacket>(256);
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<TransportPacket>(256);
     let video_queue = Arc::new(QueuedVideoQueue::new());
     let (in_tx, in_rx) = mpsc::channel::<TransportPacket>(256);
     let (resync_tx, resync_rx) = watch::channel(0u64);
@@ -1576,6 +1620,8 @@ fn spawn_tcp_transport_internal(
     let vq_sup = Arc::clone(&video_queue);
     let addr_sup = addr_str.clone();
     let local_addr_sup = Arc::clone(&local_addr);
+    let mut sender = PeerSender::new_managed(ctrl_tx, video_queue, addr_str, local_addr, resync_rx);
+    let mut ctrl_rx = sender.priority_receiver(ctrl_rx);
     tokio::spawn(async move {
         let mut cur_stream = stream;
         let mut cur_in_tx = in_tx;
@@ -1699,6 +1745,7 @@ fn spawn_tcp_transport_internal(
                         crate::i18n::tr("[reconnect-diag][server] switched live session to proactive rebound socket", "[重连诊断][服务端] 已将活动会话切换至主动重绑的套接字")
                     );
                     cur_stream = new_stream;
+                    ctrl_rx.speaker.reset();
                     vq_sup.reset_after_reconnect();
                     bump_resync(&resync_tx);
                     continue;
@@ -1732,6 +1779,7 @@ fn spawn_tcp_transport_internal(
                             crate::i18n::tr("[reconnect-diag][server] transparent TCP recovery succeeded", "[重连诊断][服务端] 无感 TCP 恢复成功")
                         );
                         cur_stream = new_stream;
+                        ctrl_rx.speaker.reset();
                         vq_sup.reset_after_reconnect();
                         bump_resync(&resync_tx);
                         continue;
@@ -1799,6 +1847,7 @@ fn spawn_tcp_transport_internal(
                             crate::i18n::tr("[reconnect-diag][client] transparent TCP reconnect succeeded", "[重连诊断][客户端] 无感 TCP 重连成功")
                         );
                         cur_stream = new_stream;
+                        ctrl_rx.speaker.reset();
                         vq_sup.reset_after_reconnect();
                         bump_resync(&resync_tx);
                         continue;
@@ -1828,10 +1877,7 @@ fn spawn_tcp_transport_internal(
         vq_sup.close();
     });
 
-    (
-        PeerSender::new_managed(ctrl_tx, video_queue, addr_str, local_addr, resync_rx),
-        in_rx,
-    )
+    (sender, in_rx)
 }
 
 #[cfg(test)]
@@ -1863,6 +1909,24 @@ mod tests {
                 payload: Bytes::from_static(b"right"),
             },
         ]
+    }
+
+    #[test]
+    fn retiring_stereo_generation_preserves_unrelated_channels_and_requires_idr() {
+        let q = Arc::new(QueuedVideoQueue::new());
+        let sender = PeerSender::new_managed(
+            mpsc::channel(1).0, q.clone(), "test".into(),
+            Arc::new(Mutex::new(None)), watch::channel(0).1,
+        );
+        assert!(q.push_frame(TransportPacket { channel: 8, payload: Bytes::new() }, true));
+        assert!(q.push_stereo_pair(stereo_pair(1, 2), true, 90));
+        sender.retire_stereo([1, 3]);
+        assert!(q.push_stereo_pair(stereo_pair(1, 2), false, 90));
+        sender.retire_stereo([1, 2]);
+        assert_eq!(q.try_pop().unwrap().pkt.channel, 8);
+        assert!(q.try_pop().is_none());
+        assert!(!q.push_stereo_pair(stereo_pair(1, 2), false, 90));
+        assert!(q.push_stereo_pair(stereo_pair(1, 2), true, 90));
     }
 
     #[test]
@@ -1964,6 +2028,10 @@ mod tests {
         assert!(queue.push_stereo_pair(stereo_pair(1, 2), true, 90));
         let (resync, _resync_rx) = watch::channel(0);
         let (cancel, cancel_rx) = watch::channel(false);
+        let ctrl_rx = PriorityReceiver {
+            ctrl: ctrl_rx,
+            speaker: Arc::new(SpeakerQueue::default()),
+        };
         let writer = tokio::spawn(run_writer_half(
             write_half,
             ctrl_rx,
@@ -2321,6 +2389,7 @@ mod tests {
         assert_eq!(&p1.payload[..], b"msg-before-drop");
 
         // Simulate abrupt Wi-Fi drop on client socket #1
+        let before_drop = srv_sender.audio_epoch();
         drop(c1);
         tokio::time::sleep(Duration::from_millis(80)).await;
 
@@ -2338,6 +2407,9 @@ mod tests {
             .unwrap();
         assert_eq!(&p2.payload[..], b"msg-after-reconnect");
         assert!(*resync_rx.borrow_and_update() >= 1);
+
+        // A capture started on the first socket must not reach the second one.
+        assert!(!srv_sender.try_send_audio_at(before_drop, 7, Bytes::from_static(b"old")).unwrap());
 
         // Server reply also arrives on client socket #2
         srv_sender

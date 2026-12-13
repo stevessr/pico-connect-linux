@@ -71,6 +71,9 @@ programs.pico-connect-linux = {
 
 1. Install the build dependencies: Rust (stable), `protobuf` (protoc), `gcc`, `pkg-config`, OpenVR and Vulkan headers,
    FFmpeg, PipeWire, GStreamer (base/good/bad plugins), and the Wayland, X11 and xkbcommon development packages.
+   For native encoder detection install a C++17 compiler, libva headers for VA-API and oneVPL headers
+   (or legacy Media SDK headers) for Intel QSV **before building**. NVENC uses the bundled SDK header.
+   Driver libraries are loaded at runtime; missing probe support does not disable manual encoder settings.
 2. Build the server and the SteamVR driver:
 
    ```bash
@@ -113,7 +116,9 @@ driver.
 
 ### Using the control panel
 
-- Open **Streaming → Configuration → GPU & encoding** to run background FFmpeg probes. Select a format in a GPU/encoder row or the Auto row, then restart the service. Rescan after driver or device changes. Short test frames do not guarantee performance at the target resolution or frame rate. CLI: `--encoder qsv --encoder-gpu 0000:00:02.0` (or use a render node such as `/dev/dri/renderD128`). Auto tests the selected format at startup in NVENC, QSV, VA-API, CPU order. A pinned GPU excludes other GPUs. Timeouts or inconclusive probes retain the original fallback policy. This does not change the capture GPU. QSV requires codec support in the GPU, driver and FFmpeg. If HEVC stalls, try H.264 (shown as AVC on the headset).
+- Open **Streaming → Configuration → GPU & encoding** to query driver capabilities in the background without launching FFmpeg. Select a format in a GPU/encoder row or the Auto row, then restart the service. Rescan after driver or device changes. NVENC is matched by PCI address; VA-API and Intel QSV share the selected DRM render node. QSV prefers the oneVPL 2.x dispatcher and only uses the legacy Media SDK fallback when exactly one Intel render node is visible. Software formats come from the local libavcodec registry. Capabilities do not guarantee the external encoder build, throughput or headset compatibility. CLI: `--encoder qsv --encoder-gpu 0000:00:02.0` (or use a render node such as `/dev/dri/renderD128`). Auto queries the selected format at startup in NVENC, QSV, VA-API, CPU order. A pinned GPU excludes other GPUs. Timeouts or inconclusive probes retain the original fallback policy. This does not change the capture GPU. QSV requires codec support in the GPU, driver and FFmpeg. If HEVC stalls, try H.264 (shown as AVC on the headset).
+- For multi-GPU setups (such as hybrid Intel + NVIDIA laptops), switch **GPU routing policy** to **Nearest GPU** (`--encoder-routing nearest`) to automatically route each physical display to its physically connected DRM GPU (for example, external NVIDIA outputs via NVENC and the internal panel via Intel QSV) while VR independently uses its render GPU. You can also override individual displays (`--display-encoder HDMI-A-1=nvenc --display-encoder eDP-1=qsv:0000:00:02.0`) or VR (`--vr-encoder nvenc`) in the GUI or CLI.
+- Native NVIDIA NVENC desktop streaming enables a 2-slot zero-copy overlapped Vulkan → CUDA → NVENC pipeline with zero-copy bitstream readback, vblank-locked screencopy pacing up to 165 Hz, staggered IDRs across concurrent screens, and high-throughput P1/P2 presets without CUDA Spatial AQ (`PICO_DESKTOP_PIPELINE=0` restores serial encode, `PICO_DESKTOP_NVENC_PRESET=p3` and `PICO_DESKTOP_NVENC_AQ=1` restore P3 + Spatial AQ, and `PICO_DESKTOP_NVENC_SPLIT=0` disables split encoding).
 - On niri, H.264 / HEVC QSV desktop capture tries DMA-BUF → VA VPP → QSV by default. Build with PipeWire, libva, libavcodec and libavutil development packages. The compositor and QSV must share an Intel render node. Look for `direct QSV surface active`; unsupported setups fall back to the external encoder. Set `PICO_QSV_DMABUF=0` to opt out.
 - Native QSV uses tiled DMA-BUF when supported (`PICO_QSV_TILED=0`), overlapped capture/VPP/QSV pipelining (`PICO_QSV_PIPELINE=0`), VDEnc low-power encoding when supported by VA-API (`PICO_QSV_LOW_POWER=0`, using `low_delay_brc=1` for H.264), dual-column HEVC tiling for single-stream or 4K outputs (`PICO_QSV_TILE_COLS=1` to disable, switching automatically to independent VDBOX scheduling when 2+ sub-4K streams run concurrently), staggered 2 s GOPs, and vblank-locked screencopy cadence up to 165 Hz (`PICO_DESKTOP_MULTI_FPS_CAP=60` restores the multi-display cap). On failure it retries the standard linear native path with a fresh IDR before external fallback.
 - Under **Streaming → Configuration**, select Intel QSV or Auto. Below **GPU & encoding**, choose a native QSV matrix (BT.709 or BT.601), range (limited or full) and surface (NV12 or P010). Restart the service to apply. Defaults: BT.709, limited, NV12. CLI: `--qsv-bt601`, `--qsv-full-range`, `--qsv-p010`. P010 is HEVC Main10 SDR, not HDR. Protocol 10.x and H.264 stay 8-bit. Matrix/range preferences do not affect external fallback encoders or VR.
@@ -131,8 +136,14 @@ Build with the native QSV dependencies above. Select Intel QSV and its render no
 choose 8-bit H.264 or HEVC, then launch the service with `PICO_VR_NATIVE_QSV=1` (unset by default).
 Each eye uploads SHM RGB0 to VA VPP and gets complete packets from libavcodec/QSV in-process.
 This avoids the FFmpeg CLI pipe and HEVC boundary lookahead, **not** the CPU upload or hardware buffering.
-IDR requests stay in-process; bitrate changes reopen the codec. Look for `Native VR QSV: first complete AVPacket`
-for **both** eyes. A native failure switches the pair back to FFmpeg. Unset the variable and restart to compare.
+TCP only; USB keeps the usual path. IDR requests stay in-process; bitrate changes reopen both codecs.
+Check for `First SHM stereo IDR pair admitted` with `backend=Native`. If either encoder fails, both switch
+to FFmpeg QSV, then to software if needed. Each switch retires both queues and requires a fresh pair of
+keyframes with matching frame indices. Admission does not confirm headset decoding. Unset the variable and restart to compare.
+If live capture continues with a submitted pair but no paired output for 1.5 s, the session skips the
+unresponsive QSV backend and goes directly to software. Idle capture doesn't count. A blocked VA call
+can't be safely interrupted: teardown waits at most 250 ms and at most two native workers per process
+may remain blocked. Restart the service process to reclaim a persistently stuck driver thread.
 Hardware smoke test: `cargo nextest run --locked --lib --run-ignored only live_native_vr_qsv_stereo`.
 It uses two synthetic 1472×1472 HEVC streams, not the headset or an end-to-end latency measurement.
 

@@ -23,7 +23,7 @@ use tracing::{debug, info, trace, warn};
 use crate::media::dynamic_packet::{
     VideoPacketFormat, DynamicExtension, PicoDynamicHeader, PoseHeader,
 };
-use crate::media::encoder::{VideoEncoderConfig, is_vr_keyframe_au};
+use crate::media::encoder::{VideoEncoderConfig, is_vr_keyframe_au, spawn_rate_controlled_encoder};
 use crate::proto::ps_rpc::package_config::PackageType;
 use crate::proto::ps_rpc::pico_connect::{DevicePoseAdjustment, DevicePoseAdjustmentEvent};
 use crate::proto::ps_rpc::{
@@ -2225,6 +2225,10 @@ impl VrTrackingHub {
 
 /// Exact render/capture-time pose metadata paired 1:1 with each raw frame sent into the encoder,
 /// ensuring accurate HMD Asynchronous TimeWarp (ATW) and exact left/right `frame_index` pairing!
+#[cfg(native_qsv)]
+#[path = "shm_encoder.rs"]
+mod shm_encoder;
+
 #[derive(Clone, Copy)]
 struct FramePoseMeta {
     frame_index: u32,
@@ -2617,35 +2621,49 @@ pub fn spawn_vr_stereo_streamer(
         let (right_raw_tx, right_raw_rx) = mpsc::channel::<(Vec<u8>, FramePoseMeta)>(3);
         let (rate_tx, rate_rx) = watch::channel(per_eye_cfg.bitrate_kbps);
 
-        let native_failed = Arc::new(AtomicBool::new(false));
-        spawn_eye_encode_and_send(
-            "left_eye",
-            true,
-            left_channel,
-            package_type,
-            per_eye_cfg.clone(),
-            Arc::clone(&hub),
-            sender.clone(),
-            left_raw_rx,
-            fb_lkf_rx,
-            fb_stop_rx.clone(),
-            rate_rx.clone(),
-            native_failed.clone(),
-        );
-        spawn_eye_encode_and_send(
-            "right_eye",
-            false,
-            right_channel,
-            package_type,
-            per_eye_cfg.clone(),
-            Arc::clone(&hub),
-            sender,
-            right_raw_rx,
-            fb_rkf_rx,
-            fb_stop_rx.clone(),
-            rate_rx,
-            native_failed,
-        );
+        let requested = std::env::var_os("PICO_VR_NATIVE_QSV").is_some_and(|v| v == "1");
+        #[cfg(native_qsv)]
+        let native = shm_encoder::eligible(&per_eye_cfg, requested, sender.is_usb());
+        #[cfg(not(native_qsv))]
+        let native = false;
+        if native {
+            #[cfg(native_qsv)]
+            shm_encoder::spawn(
+                per_eye_cfg.clone(), [left_raw_rx, right_raw_rx], [fb_lkf_rx, fb_rkf_rx],
+                fb_stop_rx.clone(), rate_rx, [left_channel, right_channel], sender,
+                package_type, Arc::clone(&hub),
+            );
+        } else {
+            if requested {
+                warn!("Native VR QSV unavailable; using FFmpeg (requires TCP, 8-bit QSV and a render node)");
+            }
+            spawn_eye_encode_and_send(
+                "left_eye",
+                true,
+                left_channel,
+                package_type,
+                per_eye_cfg.clone(),
+                Arc::clone(&hub),
+                sender.clone(),
+                left_raw_rx,
+                fb_lkf_rx,
+                fb_stop_rx.clone(),
+                rate_rx.clone(),
+            );
+            spawn_eye_encode_and_send(
+                "right_eye",
+                false,
+                right_channel,
+                package_type,
+                per_eye_cfg.clone(),
+                Arc::clone(&hub),
+                sender,
+                right_raw_rx,
+                fb_rkf_rx,
+                fb_stop_rx.clone(),
+                rate_rx,
+            );
+        }
 
         let w = per_eye_cfg.width as usize;
         let h = per_eye_cfg.height as usize;
@@ -2849,20 +2867,20 @@ fn spawn_eye_encode_and_send(
     keyframe_rx: mpsc::Receiver<()>,
     mut stop_rx: watch::Receiver<bool>,
     rate: watch::Receiver<u32>,
-    native_failed: Arc<AtomicBool>,
 ) {
     tokio::spawn(async move {
         let (enc_tx, mut enc_rx) = mpsc::channel::<(Bytes, Option<FramePoseMeta>)>(8);
-        super::shm_encoder::ShmEye {
-            eye: eye_name,
-            cfg: cfg.clone(),
-            raw: raw_rx,
-            encoded: enc_tx,
-            keyframes: keyframe_rx,
-            stop: stop_rx.clone(),
+        // Use `rgb0` (4-byte RGBA ignoring alpha) so NVENC performs RGB->YUV420p directly in silicon
+        // with zero CPU swscale overhead, while VAAPI/SW automatically convert `rgb0` -> `nv12`/`yuv420p`.
+        spawn_rate_controlled_encoder(
+            cfg.clone(),
+            "rgb0",
+            raw_rx,
+            enc_tx,
+            keyframe_rx,
+            stop_rx.clone(),
             rate,
-            failed: native_failed,
-        }.spawn();
+        );
 
         info!(
             eye = eye_name,
@@ -2944,57 +2962,7 @@ fn spawn_eye_encode_and_send(
                     let frame_index = meta.frame_index;
                     fallback_frame_index = frame_index.wrapping_add(1).max(1);
 
-                    let pkt = match package_type.kind {
-                        PackageType::KDynamicExtension => {
-                            let exts = [
-                                DynamicExtension::LayerInfo(meta.pose),
-                                DynamicExtension::TimeStatics {
-                                    pose_generated_timestamp_ns: if package_type.legacy_dynamic { sdk_1067_pose_timestamp(meta.pose_ts) } else { meta.pose_ts },
-                                    capture_start_timestamp_ns: if package_type.legacy_dynamic { 0 } else { meta.capture_ns },
-                                    present_time_cost_ns: 0,
-                                },
-                                DynamicExtension::CodecInfo {
-                                    start_timestamp_ms: t_ms,
-                                    finish_timestamp_ms: t_ms,
-                                },
-                                DynamicExtension::GazePoint2D {
-                                    x: meta.gaze[0],
-                                    y: meta.gaze[1],
-                                },
-                            ];
-                            package_type.serialize_extensions(frame_index, &exts, &au)
-                        }
-                        PackageType::KRaw => au,
-                        _ => {
-                            let (timestamp_ns, stat_encode_start, stat_encode_finish) =
-                                if package_type.legacy_dynamic {
-                                    let ts = if meta.pose_ts > 0
-                                        && meta.pose_ts < 1_000_000_000_000_000_000
-                                    {
-                                        meta.pose_ts
-                                    } else {
-                                        0
-                                    };
-                                    let cap_ms = meta.capture_ns / 1_000_000;
-                                    let render_cost = hub.measure_render_time_ms(ts, cap_ms);
-                                    let enc_cost = t_ms.saturating_sub(cap_ms).clamp(1, 500) as u32;
-                                    (ts, render_cost, enc_cost)
-                                } else {
-                                    (meta.pose_ts, 0, 0)
-                                };
-                            let hdr = PicoDynamicHeader {
-                                frame_index,
-                                pose: meta.pose,
-                                gaze_x: meta.gaze[0],
-                                gaze_y: meta.gaze[1],
-                                timestamp_ns,
-                                stat_encode_start,
-                                stat_encode_finish,
-                                stat_present_cost: 0,
-                            };
-                            hdr.serialize_versioned(&au, package_type.legacy_dynamic)
-                        }
-                    };
+                    let pkt = package_shm_eye(package_type, &hub, meta, au, t_ms);
                     let bytes = pkt.len();
                     let queued = sender.try_send_video_frame(tx_ch, pkt, is_kf);
                     awaiting_idr = !queued;
@@ -3006,13 +2974,74 @@ fn spawn_eye_encode_and_send(
                             frame_index,
                             bytes,
                             "{}",
-                            crate::i18n::tr("first SHM VR eye frame admitted to the send queue", "首帧 SHM VR 眼图已进入发送队列")
+                            crate::i18n::tr("first FFmpeg VR eye frame admitted to the send queue", "首帧 FFmpeg VR 眼图已进入发送队列")
                         );
                     }
                 }
             }
         }
     });
+}
+
+fn package_shm_eye(
+    package_type: VideoPacketFormat,
+    hub: &VrTrackingHub,
+    meta: FramePoseMeta,
+    au: Bytes,
+    t_ms: i64,
+) -> Bytes {
+    let frame_index = meta.frame_index;
+    match package_type.kind {
+        PackageType::KDynamicExtension => {
+            let exts = [
+                DynamicExtension::LayerInfo(meta.pose),
+                DynamicExtension::TimeStatics {
+                    pose_generated_timestamp_ns: if package_type.legacy_dynamic { sdk_1067_pose_timestamp(meta.pose_ts) } else { meta.pose_ts },
+                    capture_start_timestamp_ns: if package_type.legacy_dynamic { 0 } else { meta.capture_ns },
+                    present_time_cost_ns: 0,
+                },
+                DynamicExtension::CodecInfo {
+                    start_timestamp_ms: t_ms,
+                    finish_timestamp_ms: t_ms,
+                },
+                DynamicExtension::GazePoint2D {
+                    x: meta.gaze[0],
+                    y: meta.gaze[1],
+                },
+            ];
+            package_type.serialize_extensions(frame_index, &exts, &au)
+        }
+        PackageType::KRaw => au,
+        _ => {
+            let (timestamp_ns, stat_encode_start, stat_encode_finish) =
+                if package_type.legacy_dynamic {
+                    let ts = if meta.pose_ts > 0
+                        && meta.pose_ts < 1_000_000_000_000_000_000
+                    {
+                        meta.pose_ts
+                    } else {
+                        0
+                    };
+                    let cap_ms = meta.capture_ns / 1_000_000;
+                    let render_cost = hub.measure_render_time_ms(ts, cap_ms);
+                    let enc_cost = t_ms.saturating_sub(cap_ms).clamp(1, 500) as u32;
+                    (ts, render_cost, enc_cost)
+                } else {
+                    (meta.pose_ts, 0, 0)
+                };
+            let hdr = PicoDynamicHeader {
+                frame_index,
+                pose: meta.pose,
+                gaze_x: meta.gaze[0],
+                gaze_y: meta.gaze[1],
+                timestamp_ns,
+                stat_encode_start,
+                stat_encode_finish,
+                stat_present_cost: 0,
+            };
+            hdr.serialize_versioned(&au, package_type.legacy_dynamic)
+        }
+    }
 }
 
 /// Fast CPU procedural stereo VR sky/grid renderer reacting to real-time HMD yaw & pitch.
@@ -3500,4 +3529,86 @@ fn hub_ownership_survives_a_stale_session_teardown() {
     assert!(hub.held_by(2));
     assert!(hub.release(2));
     assert!(hub.held_by(1));
+}
+
+
+/// Use a private file, not the active SteamVR session's shared-memory path.
+#[tokio::test]
+#[ignore = "requires FFmpeg with libx265; run explicitly in desktop CI"]
+async fn shm_fallback_pipeline_produces_hevc_access_units() {
+    use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
+    use crate::media::encoder::EncoderBackend;
+    use crate::vr::steamvr_bridge::{SteamVrShmReader, SHM_HEADER_SIZE, SHM_MAGIC};
+    use std::os::unix::fs::{DirBuilderExt, FileExt};
+
+    struct TestDir(std::path::PathBuf);
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const EYE: usize = 128;
+    const WIDTH: usize = EYE * 2;
+    const STRIDE: usize = WIDTH * 4;
+    let dir = std::env::temp_dir().join(format!("pico-shm-test-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let dir = TestDir(dir);
+    let path = dir.0.join("vr-frames.shm");
+    let mut reader = SteamVrShmReader::open_path(&path).unwrap();
+    let writer = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    for (offset, value) in [
+        (0, SHM_MAGIC), (4, 1), (16, WIDTH as u32), (20, EYE as u32),
+        (24, STRIDE as u32), (28, 1),
+    ] {
+        writer.write_all_at(&value.to_ne_bytes(), offset).unwrap();
+    }
+
+    let cfg = VideoEncoderConfig {
+        width: EYE as u32,
+        height: EYE as u32,
+        fps: 60,
+        codec: VideoCodecType::KH265,
+        backend: EncoderBackend::Software,
+        gop: 60,
+        ..Default::default()
+    };
+    let (stop, stop_rx) = watch::channel(false);
+    let (_rate_tx, rate_rx) = watch::channel(cfg.bitrate_kbps);
+    let mut eyes = std::array::from_fn::<_, 2, _>(|_| {
+        let (raw, raw_rx) = mpsc::channel(2);
+        let (encoded, output) = mpsc::channel(32);
+        let (request, keyframes) = mpsc::channel(1);
+        spawn_rate_controlled_encoder(
+            cfg.clone(), "rgb0", raw_rx, encoded, keyframes, stop_rx.clone(), rate_rx.clone(),
+        );
+        (raw, output, request)
+    });
+    let mut rgba = vec![0u8; STRIDE * EYE];
+    tokio::time::timeout(Duration::from_secs(12), async {
+        for n in 1..=16u64 {
+            for row in rgba.chunks_exact_mut(STRIDE) {
+                row[..EYE * 4].fill(n as u8);
+                row[EYE * 4..].fill(128 + n as u8);
+            }
+            writer.write_all_at(&(2 * n - 1).to_ne_bytes(), 8).unwrap();
+            writer.write_all_at(&rgba, SHM_HEADER_SIZE as u64).unwrap();
+            writer.write_all_at(&(2 * n).to_ne_bytes(), 8).unwrap();
+            let (left, right, ..) = reader.try_read_stereo_rgba(EYE, EYE).unwrap();
+            assert_eq!((left[0], right[0]), (n as u8, 128 + n as u8));
+            eyes[0].0.send((left, n)).await.unwrap();
+            eyes[1].0.send((right, n)).await.unwrap();
+        }
+        for (_, output, _) in &mut eyes {
+            for n in 1..=3 {
+                let (au, pose) = output.recv().await.expect("SHM encoder exited");
+                assert_eq!(pose, Some(n));
+                assert_eq!(is_vr_keyframe_au(VideoCodecType::KH265, &au), n == 1);
+            }
+        }
+    }).await.expect("software SHM-to-HEVC pipeline stalled");
+    stop.send_replace(true);
+    for (_, output, _) in &mut eyes {
+        while output.recv().await.is_some() {}
+    }
 }

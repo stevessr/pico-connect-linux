@@ -70,6 +70,8 @@ programs.pico-connect-linux = {
 
 1. 安装构建依赖：Rust（stable）、`protobuf`（protoc）、`gcc`、`pkg-config`、OpenVR 与 Vulkan 头文件、
    FFmpeg、PipeWire、GStreamer（base/good/bad 插件），以及 Wayland、X11、xkbcommon 开发包。
+   原生能力检测需在编译前安装 C++17 编译器；VA-API 需要 libva 头文件，Intel QSV 还需 oneVPL 或旧版 Media SDK 头文件。
+   NVENC 使用仓库内的 SDK 头文件。驱动库在运行时加载，缺少检测支持时仍可手动指定编码器。
 2. 构建服务端与 SteamVR 驱动：
 
    ```bash
@@ -104,7 +106,9 @@ programs.pico-connect-linux = {
 
 ### 图形界面操作
 
-- 「串流 → 配置 → 编码 GPU 与格式」会在后台用 FFmpeg 试编码。点击显卡和编码器所在行的格式即可选择，或在「自动」行选择格式。重启服务后生效。更换驱动或设备后可点「重新检测」。检测只验证短测试画面，不保证目标分辨率和帧率。命令行示例：`--encoder qsv --encoder-gpu 0000:00:02.0`，也可指定 `/dev/dri/renderD128`。自动模式在启动时按 NVENC、QSV、VA-API、CPU 的顺序试编码所选格式；指定显卡后不会改选其他显卡。探测超时或全部失败时保留原有回退策略。选择编码 GPU 不会更改桌面采集设备。QSV 需要支持相应编码格式的 Intel 显卡、驱动及 FFmpeg；若 HEVC 播放卡顿，请尝试 H.264（头显显示为 AVC）。
+- 「串流 → 配置 → 编码 GPU 与格式」会在后台查询原生驱动能力，不启动 FFmpeg。点击显卡和编码器所在行的格式即可选择，或在「自动」行选择格式。重启服务后生效。更换驱动或设备后可点「重新检测」。NVENC 按 PCI 地址查询；VA-API 和 Intel QSV 共用选定的 DRM 渲染节点。QSV 优先使用 oneVPL 2.x；只有系统中恰好一个 Intel 渲染节点可见时才尝试旧接口。软件格式来自本机 libavcodec 注册表。检测结果不保证外部编码器版本、实际吞吐量或头显兼容性。命令行示例：`--encoder qsv --encoder-gpu 0000:00:02.0`，也可指定 `/dev/dri/renderD128`。自动模式在启动时按 NVENC、QSV、VA-API、CPU 的顺序查询所选格式；指定显卡后不会改选其他显卡。探测超时或全部失败时保留原有回退策略。选择编码 GPU 不会更改桌面采集设备。QSV 需要支持相应编码格式的 Intel 显卡、驱动及 FFmpeg；若 HEVC 播放卡顿，请尝试 H.264（头显显示为 AVC）。
+- 多显卡笔记本（例如 Intel 核显 + NVIDIA 独显）可将「多显卡调度策略」切换为「按屏就近（智能）」（命令行 `--encoder-routing nearest`），按各显示器物理连接的 DRM 显卡自动分配（如外接独显口走 NVIDIA NVENC，笔记本内屏走 Intel QSV），同时 VR 独立走渲染卡；也可在界面或命令行分别为单块屏幕（`--display-encoder HDMI-A-1=nvenc --display-encoder eDP-1=qsv:0000:00:02.0`）和 VR（`--vr-encoder nvenc`）单独指定编码显卡。
+- 原生 NVIDIA NVENC 桌面默认开启双缓冲零拷贝 Vulkan → CUDA → NVENC 并行流水线、零拷贝码流回传、最高 165 Hz 的 vblank 锁定屏幕采集节奏与多屏错峰 IDR，并在高帧率/多屏场景下自动选用 P1/P2 低延迟高吞吐预设、默认关闭 CUDA Spatial AQ（`PICO_DESKTOP_PIPELINE=0` 可退回串行，`PICO_DESKTOP_NVENC_PRESET=p3` 与 `PICO_DESKTOP_NVENC_AQ=1` 可调回 P3+AQ，`PICO_DESKTOP_NVENC_SPLIT=0` 可禁用分片编码）。
 - 在 niri 下，H.264 / HEVC 的 QSV 桌面默认尝试 DMA-BUF → VA VPP → QSV。需安装 PipeWire、libva、libavcodec、libavutil 开发包后构建，且合成器与 QSV 使用同一 Intel 渲染节点。日志出现 `direct QSV surface active` 才表示已启用；不支持时回退到外部编码器。`PICO_QSV_DMABUF=0` 可禁用。
 - 原生 QSV 在支持时优先使用 tiled DMA-BUF（`PICO_QSV_TILED=0` 禁用）、采集/VPP/QSV 双线程流水线（`PICO_QSV_PIPELINE=0` 禁用）、VA-API 支持时的 VDEnc 低功耗编码（`PICO_QSV_LOW_POWER=0` 跳过；H.264 启用 `low_delay_brc=1`）、单屏或 4K 流在双 VDBOX Intel GPU 上自动开启双列 HEVC 分片并在多屏并发时切换为独立 VDBOX 调度（`PICO_QSV_TILE_COLS=1` 可强制单列）、错峰 2 秒 GOP，以及最高 165 Hz 的 vblank 锁定屏幕采集节奏（`PICO_DESKTOP_MULTI_FPS_CAP=60` 可恢复多屏限帧）。出错时先以新 IDR 重启标准线性原生路径，再回退到外部编码器。
 - 在「串流 → 配置 → 编码 GPU 与格式」下方，选择 Intel QSV 或自动后，可为原生 QSV 桌面选择 BT.709 / BT.601 矩阵、有限 / 全范围和 NV12 / P010，重启服务后生效。默认 BT.709、有限范围、NV12。命令行开关：`--qsv-bt601`、`--qsv-full-range`、`--qsv-p010`。P010 是 HEVC Main10 SDR，不是 HDR；10.x 协议或 H.264 保留 8 位。色彩矩阵与范围设置仅用于原生路径，不改变 VR。
@@ -122,7 +126,11 @@ programs.pico-connect-linux = {
 启动服务时设置 `PICO_VR_NATIVE_QSV=1`（默认关闭）。每眼将共享内存中的 RGB0 上传到 VA VPP，
 在进程内通过 libavcodec/QSV 获取完整压缩帧。省去了 FFmpeg 子进程、管道和 HEVC 分帧等待，
 **仍有 CPU 上传和硬件缓冲**。关键帧请求无需重启，码率变化仍会重建编码器。
-两眼都应出现 `Native VR QSV: first complete AVPacket` 日志。任一眼原生编码失败，双眼回退到 FFmpeg。
+仅用于 TCP 串流，USB 保持原路径。日志 `First SHM stereo IDR pair admitted` 和 `backend=Native` 表示原生双眼关键帧已入队，
+不代表头显已解码。任一眼失败，双眼一起回退到 FFmpeg QSV，仍失败则一起切换到软件编码。
+每次切换都会丢弃旧编码队列，等两眼同帧号的新关键帧到齐后再发。
+若持续采集且已有双眼画面送入编码器，1.5 秒仍无成对输出，就跳过卡住的 QSV，直接切到软件编码；空闲时不计时。
+驱动调用无法安全强制中断，退出等待最多 250 毫秒，每进程最多保留两个原生工作线程。若驱动长期卡住，需重启服务进程。
 取消环境变量并重启即可对照。硬件自测：`cargo nextest run --locked --lib --run-ignored only live_native_vr_qsv_stereo`，
 使用两路 1472×1472 HEVC 合成画面，不测头显端到端延迟。
 
