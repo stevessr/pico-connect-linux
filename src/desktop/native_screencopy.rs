@@ -100,12 +100,14 @@ impl Drop for Shm {
 }
 #[cfg(native_qsv)]
 pub(super) struct QsvFrame<'a> {
+    pub slot: usize,
     pub allocation: u64,
     pub fd: std::os::fd::BorrowedFd<'a>,
     pub width: u32,
     pub height: u32,
     pub stride: u32,
     pub fourcc: u32,
+    pub modifier: u64,
 }
 
 struct Dma {
@@ -138,7 +140,8 @@ pub(super) struct Capture {
     conn: Connection, queue: EventQueue<State>, state: State,
     manager: ZwlrScreencopyManagerV1, output: wl_output::WlOutput,
     shm: wl_shm::WlShm, dmabuf: Option<ZwpLinuxDmabufV1>,
-    buffer: Option<Buffer>, device: Option<GbmDevice>,
+    buffers: [Option<Buffer>; 2], ring_len: usize, slot: usize, prefer_tiled: bool,
+    device: Option<GbmDevice>,
     prefetched: Option<ZwlrScreencopyFrameV1>,
     pending: Option<ZwlrScreencopyFrameV1>, copied: bool, previous: bool,
     damage: bool, request_slot: Instant, pending_since: Instant, interval: Duration,
@@ -194,14 +197,15 @@ impl Capture {
                 .map_or_else(|| GbmDevice::open_for_dev(state.main_device), |p| GbmDevice::open_path(&p)).ok()
         } else { None };
         let interval = Duration::from_micros(1_000_000 / u64::from(fps.clamp(1, 144)));
-        Ok(Self { conn, queue, state, manager, output, shm, dmabuf, buffer: None, device,
+        Ok(Self { conn, queue, state, manager, output, shm, dmabuf,
+            buffers: [None, None], ring_len: 1, slot: 0, prefer_tiled: false, device,
             prefetched: None, pending: None, copied: false, previous: false,
             damage: std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0"),
             request_slot: Instant::now() - interval, pending_since: Instant::now(), interval,
             linear_bgra, linear_rgba, damage_copy: false, followups: None })
     }
     #[cfg(native_qsv)]
-    pub(super) fn open_qsv(name: &str, fps: u32, node: &str, continuous: bool) -> Result<Self> {
+    pub(super) fn open_qsv(name: &str, fps: u32, node: &str, continuous: bool, prefer_tiled: bool) -> Result<Self> {
         // Do not submit a foreign GPU's buffer to a hybrid compositor.
         let mut capture = Self::open(name, fps, true, false)?;
         let main = capture.state.main_device.and_then(gbm::drm_path_from_dev_t)
@@ -212,9 +216,16 @@ impl Capture {
         if let Some(path) = std::env::var_os("PICO_SCREENCOPY_RENDER_NODE") {
             anyhow::ensure!(std::fs::canonicalize(path)? == selected, "foreign screencopy override");
         }
+        capture.ring_len = 2;
+        capture.prefer_tiled = prefer_tiled && std::env::var_os("PICO_QSV_TILED").is_none_or(|v| v != "0");
         if continuous { capture.damage = false; }
         else if capture.damage { capture.followups = Some(0); }
         Ok(capture)
+    }
+
+    #[cfg(native_qsv)]
+    pub(super) fn next_slot(&self) -> usize {
+        self.slot
     }
 
     fn dispatch(&mut self, timeout: i32) -> Result<()> {
@@ -251,17 +262,10 @@ impl Capture {
         pool.destroy();
         Ok(Shm { ptr, len, spec, buffer })
     }
-    fn make_dma(&mut self, spec: DmaSpec) -> Result<Dma> {
-        let dev = self.device.as_ref().context(crate::i18n::tr("no GBM device", "没有可用的 GBM 设备"))?;
-        if spec.width == 0 || spec.height == 0 || spec.width > 8192 || spec.height > 8192 ||
-            super::vulkan_nv12::drm_fourcc_to_vk(spec.fourcc).is_none() { bail!("{}", crate::i18n::tr("unsupported DMA-BUF dimensions/format", "不支持的 DMA-BUF 尺寸或格式")); }
-        let bo = dev.alloc_linear(spec.width, spec.height, spec.fourcc)?;
-        if bo.modifier != 0 || bo.offset != 0 || bo.planes != 1 || valid_size(spec.width, spec.height, bo.stride).is_none() {
-            bail!("{}", crate::i18n::tr("GBM buffer is not a single-plane linear RGB image", "GBM 缓冲区不是单平面线性 RGB 图像"));
-        }
+    fn import_dmabuf(&mut self, bo: GbmBo, spec: DmaSpec) -> Result<Dma> {
         let qh = self.queue.handle();
         let params = self.dmabuf.as_ref().context(crate::i18n::tr("linux-dmabuf unavailable", "linux-dmabuf 不可用"))?.create_params(&qh, ());
-        params.add(bo.fd.as_fd(), 0, 0, bo.stride, 0, 0);
+        params.add(bo.fd.as_fd(), 0, 0, bo.stride, (bo.modifier >> 32) as u32, bo.modifier as u32);
         self.state.created = None;
         self.state.create_failed = false;
         // Async creation is important: an unsupported import must not kill the Wayland connection.
@@ -281,22 +285,68 @@ impl Capture {
             allocation: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
+    fn make_dma(&mut self, spec: DmaSpec) -> Result<Dma> {
+        if spec.width == 0 || spec.height == 0 || spec.width > 8192 || spec.height > 8192 ||
+            super::vulkan_nv12::drm_fourcc_to_vk(spec.fourcc).is_none() { bail!("{}", crate::i18n::tr("unsupported DMA-BUF dimensions/format", "不支持的 DMA-BUF 尺寸或格式")); }
+        if self.prefer_tiled {
+            let tiled = {
+                let dev = self.device.as_ref().context(crate::i18n::tr("no GBM device", "没有可用的 GBM 设备"))?;
+                dev.alloc_with_modifiers(spec.width, spec.height, spec.fourcc,
+                    &[gbm::I915_FORMAT_MOD_4_TILED, gbm::I915_FORMAT_MOD_Y_TILED])
+            };
+            match tiled {
+                Ok(bo) if bo.planes == 1 && bo.offset == 0
+                    && bo.modifier != gbm::DRM_FORMAT_MOD_INVALID
+                    && valid_size(spec.width, spec.height, bo.stride).is_some() =>
+                {
+                    match self.import_dmabuf(bo, spec) {
+                        Ok(dma) => return Ok(dma),
+                        Err(err) => {
+                            tracing::debug!(%err, "tiled GBM DMA-BUF import rejected; falling back to linear");
+                            self.prefer_tiled = false;
+                        }
+                    }
+                }
+                Ok(_) | Err(_) => {
+                    self.prefer_tiled = false;
+                }
+            }
+        }
+        let bo = {
+            let dev = self.device.as_ref().context(crate::i18n::tr("no GBM device", "没有可用的 GBM 设备"))?;
+            dev.alloc_linear(spec.width, spec.height, spec.fourcc)?
+        };
+        if bo.modifier != 0 || bo.offset != 0 || bo.planes != 1 || valid_size(spec.width, spec.height, bo.stride).is_none() {
+            bail!("{}", crate::i18n::tr("GBM buffer is not a single-plane linear RGB image", "GBM 缓冲区不是单平面线性 RGB 图像"));
+        }
+        self.import_dmabuf(bo, spec)
+    }
     fn select_buffer(&mut self) -> Result<()> {
+        let slot = self.slot;
         if let Some(spec) = self.state.dma && self.device.is_some()
             && match spec.fourcc {
                 gbm::DRM_FORMAT_XRGB8888 | gbm::DRM_FORMAT_ARGB8888 => self.linear_bgra,
                 gbm::DRM_FORMAT_XBGR8888 | gbm::DRM_FORMAT_ABGR8888 => self.linear_rgba,
                 _ => false,
             } {
-            if matches!(&self.buffer, Some(Buffer::Dma(b)) if b.spec == spec) { return Ok(()); }
+            if matches!(&self.buffers[slot], Some(Buffer::Dma(b)) if b.spec == spec) { return Ok(()); }
+            let same_mode = self.buffers.iter().any(|b| matches!(b, Some(Buffer::Dma(d)) if d.spec == spec));
             match self.make_dma(spec) {
-                Ok(b) => { self.buffer = Some(Buffer::Dma(b)); self.previous = false; return Ok(()); }
+                Ok(b) => {
+                    if !same_mode {
+                        self.buffers[1 - slot] = None;
+                        self.previous = false;
+                    }
+                    self.buffers[slot] = Some(Buffer::Dma(b));
+                    return Ok(());
+                }
                 Err(e) => { tracing::warn!(err=%e, "{}", crate::i18n::tr("native screencopy DMA-BUF allocation failed; using SHM", "原生屏幕采集 DMA-BUF 分配失败；正在使用共享内存")); self.device = None; }
             }
         }
         let spec = self.state.shm.context(crate::i18n::tr("compositor did not offer SHM capture", "合成器未提供共享内存采集"))?;
-        if !matches!(&self.buffer, Some(Buffer::Shm(b)) if b.spec == spec) {
-            self.buffer = Some(Buffer::Shm(self.make_shm(spec)?));
+        if !matches!(&self.buffers[slot], Some(Buffer::Shm(b)) if b.spec == spec) {
+            self.buffers[slot] = Some(Buffer::Shm(self.make_shm(spec)?));
+            self.buffers[1 - slot] = None;
             self.previous = false;
         }
         Ok(())
@@ -377,7 +427,7 @@ impl Capture {
         if !self.copied && self.state.enumerated {
             self.select_buffer()?;
             let pending = self.pending.as_ref().unwrap();
-            let buffer = self.buffer.as_ref().unwrap().wl();
+            let buffer = self.buffers[self.slot].as_ref().unwrap().wl();
             self.damage_copy = self.damage && wait_for_damage(self.previous, &mut self.followups);
             if self.damage_copy { pending.copy_with_damage(buffer); }
             else { pending.copy(buffer); }
@@ -402,20 +452,24 @@ impl Capture {
     pub(super) fn next_qsv(&mut self, timeout: i32) -> Result<Option<QsvFrame<'_>>> {
         if !self.poll_ready(timeout)? { return Ok(None); }
         anyhow::ensure!(!self.state.inverted, "inverted QSV source");
+        let ready_slot = self.slot;
+        self.slot = (self.slot + 1) % self.ring_len;
         self.prefetch_formats()?;
-        let Some(Buffer::Dma(b)) = &self.buffer else { bail!("QSV requires a DMA-BUF"); };
-        // make_dma validated single-plane linear storage and zero offset.
+        let Some(Buffer::Dma(b)) = &self.buffers[ready_slot] else { bail!("QSV requires a DMA-BUF"); };
+        // make_dma validated single-plane storage and zero offset.
         anyhow::ensure!(matches!(b.spec.fourcc, gbm::DRM_FORMAT_XRGB8888 | gbm::DRM_FORMAT_ARGB8888),
-            "QSV requires a linear RGB DMA-BUF");
+            "QSV requires an RGB DMA-BUF");
         Ok(Some(QsvFrame {
+            slot: ready_slot,
             allocation: b.allocation, fd: b.bo.fd.as_fd(), width: b.spec.width,
             height: b.spec.height, stride: b.bo.stride, fourcc: b.spec.fourcc,
+            modifier: b.bo.modifier,
         }))
     }
 
     pub(super) fn next_with_timeout(&mut self, out: &mut PwFrame, timeout:i32) -> Result<bool> {
         if !self.poll_ready(timeout)? { return Ok(false); }
-        *out = match self.buffer.as_ref().context(crate::i18n::tr("ready without buffer", "采集帧已就绪但没有缓冲区"))? {
+        *out = match self.buffers[0].as_ref().context(crate::i18n::tr("ready without buffer", "采集帧已就绪但没有缓冲区"))? {
             Buffer::Shm(b) => PwFrame { pixels: b.ptr.cast(), len: b.len, width: b.spec.width, height: b.spec.height,
                 stride: b.spec.stride, fourcc: fourcc(b.spec.format).unwrap(), modifier: 0, offset: 0, fd: -1, damage: 1 },
             Buffer::Dma(b) => PwFrame { pixels: std::ptr::null(), len: 0, width: b.spec.width, height: b.spec.height,
@@ -428,7 +482,8 @@ impl Drop for Capture {
     fn drop(&mut self) {
         if let Some(p) = self.pending.take() { p.destroy(); }
         if let Some(p) = self.prefetched.take() { p.destroy(); }
-        self.buffer.take();
+        self.buffers[0].take();
+        self.buffers[1].take();
         self.manager.destroy();
         let _ = self.conn.flush();
     }

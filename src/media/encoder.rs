@@ -183,13 +183,27 @@ pub fn resolve_ffmpeg_encoder(
             "av1_nvenc",
             vec!["-preset", "p1", "-tune", "ull", "-rc", "cbr", "-bf", "0"],
         ),
+        (VideoCodecType::KH265, EncoderBackend::Qsv) => (
+            "hevc_qsv",
+            vec![
+                "-preset",
+                "veryfast",
+                "-async_depth",
+                "1",
+                "-bf",
+                "0",
+                "-refs",
+                "1",
+                "-gpb",
+                "0",
+            ],
+        ),
         (codec, EncoderBackend::Qsv) => (
             match codec {
-                VideoCodecType::KH265 => "hevc_qsv",
                 VideoCodecType::KAv1 => "av1_qsv",
                 _ => "h264_qsv",
             },
-            vec!["-preset", "veryfast", "-async_depth", "1", "-bf", "0"],
+            vec!["-preset", "veryfast", "-async_depth", "1", "-bf", "0", "-refs", "1"],
         ),
         (VideoCodecType::KH264, EncoderBackend::Vaapi) => (
             "h264_vaapi",
@@ -262,27 +276,50 @@ pub fn build_ffmpeg_encoder_args(
     // About two frames of VBV (was half a second). A large buffer lets single pictures exceed
     // the average budget by hundreds of KB, which the headset receives as a burst of late
     // frames; two frames keeps the encoder honest without starving an IDR.
-    let buf_arg = format!(
-        "{}k",
-        (cfg.bitrate_kbps.saturating_mul(2) / cfg.fps.max(1)).max(1_000)
-    );
+    // HEVC QSV needs headroom for dense IDRs so oneVPL CBR does not reject frames.
+    let base_buf_k = (cfg.bitrate_kbps.saturating_mul(2) / cfg.fps.max(1)).max(1_000);
+    let buf_k = if is_qsv && cfg.codec == VideoCodecType::KH265 {
+        let px_buf_k = ((u64::from(cfg.width) * u64::from(cfg.height) * 2) / 1000).max(4_000) as u32;
+        base_buf_k.max(px_buf_k)
+    } else {
+        base_buf_k
+    };
+    let buf_arg = format!("{buf_k}k");
     let gop_arg = cfg.gop.max(1).to_string();
     let out_fmt = ffmpeg_output_format(cfg.codec);
 
+    let qsv_node = cfg.device.as_deref().unwrap_or("/dev/dri/renderD128");
     let mut pre_input_args = Vec::new();
     if is_vaapi {
-        pre_input_args.extend(["-vaapi_device".into(), cfg.device.clone().unwrap_or_else(|| "/dev/dri/renderD128".into())]);
-    } else if is_qsv && let Some(node) = &cfg.device {
-        pre_input_args.extend(["-qsv_device".into(), node.clone()]);
+        pre_input_args.extend(["-vaapi_device".into(), qsv_node.to_owned()]);
+    } else if is_qsv {
+        pre_input_args.extend([
+            "-init_hw_device".into(),
+            format!("vaapi=va:{qsv_node}"),
+            "-init_hw_device".into(),
+            "qsv=qs@va".into(),
+            "-filter_hw_device".into(),
+            "qs".into(),
+        ]);
     }
 
     let mut post_input_args: Vec<String> = Vec::new();
-    if is_vaapi {
-        let upload = if is_hevc_10 {
+    let hw_upload = if is_vaapi {
+        Some(if is_hevc_10 {
             "format=p010,hwupload"
         } else {
             "format=nv12,hwupload"
-        };
+        })
+    } else if is_qsv {
+        Some(if is_hevc_10 {
+            "format=p010le,hwupload=extra_hw_frames=64"
+        } else {
+            "format=nv12,hwupload=extra_hw_frames=64"
+        })
+    } else {
+        None
+    };
+    if let Some(upload) = hw_upload {
         let vf = match pre_filter {
             Some(pf) if !pf.is_empty() => format!("{pf},{upload}"),
             _ => upload.to_string(),
@@ -294,9 +331,7 @@ pub fn build_ffmpeg_encoder_args(
         {
             post_input_args.extend(["-vf".into(), pf.to_string()]);
         }
-        let pix_fmt = if is_qsv {
-            if is_hevc_10 { "p010le" } else { "nv12" }
-        } else if is_hevc_10 {
+        let pix_fmt = if is_hevc_10 {
             if enc_name.contains("nvenc") {
                 "p010le"
             } else {
@@ -325,6 +360,17 @@ pub fn build_ffmpeg_encoder_args(
     }
     for a in extra_args {
         post_input_args.push(a.into());
+    }
+    if enc_name == "hevc_qsv"
+        && crate::media::gpu::intel_vcs_engines(qsv_node) >= 2
+        && std::env::var_os("PICO_QSV_LOW_POWER").is_none_or(|v| v != "0")
+    {
+        post_input_args.extend(["-low_power".into(), "1".into()]);
+        if cfg.width >= 512
+            && std::env::var_os("PICO_QSV_TILE_COLS").is_none_or(|v| v != "0" && v != "1")
+        {
+            post_input_args.extend(["-tile_cols".into(), "2".into()]);
+        }
     }
     // Flush each access unit to the pipe immediately so muxer buffering never stalls a completed frame.
     post_input_args.extend([
@@ -1185,9 +1231,35 @@ mod tests {
             assert!(!cfg.direct_nvenc());
             let (enc, pre, post) = build_ffmpeg_encoder_args(&cfg, cfg.backend, Some("scale=640:480"));
             assert_eq!(enc, name);
-            assert_eq!(pre, ["-qsv_device", "/dev/dri/renderD130"]);
-            for pair in [["-pix_fmt", pixel], ["-async_depth", "1"], ["-bf", "0"], ["-vf", "scale=640:480"]] {
+            assert_eq!(
+                pre,
+                [
+                    "-init_hw_device",
+                    "vaapi=va:/dev/dri/renderD130",
+                    "-init_hw_device",
+                    "qsv=qs@va",
+                    "-filter_hw_device",
+                    "qs",
+                ]
+            );
+            let vf = format!("scale=640:480,format={pixel},hwupload=extra_hw_frames=64");
+            for pair in [
+                ["-vf", vf.as_str()],
+                ["-async_depth", "1"],
+                ["-bf", "0"],
+                ["-refs", "1"],
+            ] {
                 assert!(post.windows(2).any(|w| w == pair), "{post:?}");
+            }
+            if codec == VideoCodecType::KH265 {
+                assert!(post.windows(2).any(|w| w == ["-gpb", "0"]), "{post:?}");
+                let bufsize = post
+                    .windows(2)
+                    .find_map(|w| (w[0] == "-bufsize").then_some(w[1].as_str()))
+                    .and_then(|s| s.strip_suffix('k'))
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap();
+                assert!(bufsize >= 4000, "{post:?}");
             }
             let (_, pre, _) = build_ffmpeg_encoder_args(&cfg, EncoderBackend::Software, None);
             assert!(pre.is_empty());

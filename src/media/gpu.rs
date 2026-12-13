@@ -1,6 +1,7 @@
 //! Encoder selection is independent of the compositor's capture/render device.
 use super::encoder::EncoderBackend;
 use std::fs;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub struct EncoderGpu {
@@ -125,6 +126,51 @@ pub fn resolve_gpu(
     Ok((backend, device))
 }
 
+/// Count VDBOX (`vcs*`) engines on an Intel DRM render node (`/dev/dri/renderD*`).
+pub fn intel_vcs_engines(node: &str) -> usize {
+    let resolved = fs::canonicalize(node).unwrap_or_else(|_| PathBuf::from(node));
+    let Some(render_name) = resolved.file_name().and_then(|n| n.to_str()) else {
+        return 0;
+    };
+    if !render_name.starts_with("renderD") {
+        return 0;
+    }
+    intel_vcs_engines_in_drm_root(Path::new("/sys/class/drm"), render_name)
+}
+
+fn intel_vcs_engines_in_drm_root(drm_root: &Path, render_name: &str) -> usize {
+    let device_dir = drm_root.join(render_name).join("device");
+    let Ok(vendor) = fs::read_to_string(device_dir.join("vendor")) else {
+        return 0;
+    };
+    let Ok(vendor) = u16::from_str_radix(vendor.trim().trim_start_matches("0x"), 16) else {
+        return 0;
+    };
+    if vendor != 0x8086 {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(device_dir.join("drm")) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("card") {
+            continue;
+        }
+        let Ok(engines) = fs::read_dir(entry.path().join("engine")) else {
+            continue;
+        };
+        let count = engines
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("vcs"))
+            .count();
+        if count > 0 {
+            return count;
+        }
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,5 +205,31 @@ mod tests {
             (EncoderBackend::Auto, None)
         );
         assert!(resolve_gpu(EncoderBackend::Auto, Some("missing-gpu")).is_err());
+    }
+
+    #[test]
+    fn counts_intel_vcs_engines_from_drm_sysfs_layout() {
+        let root = std::env::temp_dir().join(format!(
+            "pico-drm-vcs-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let card = root.join("renderD128/device/drm/card1/engine");
+        fs::create_dir_all(&card).unwrap();
+        assert_eq!(intel_vcs_engines_in_drm_root(&root, "renderD128"), 0);
+        assert_eq!(intel_vcs_engines_in_drm_root(&root, "missing"), 0);
+
+        fs::write(root.join("renderD128/device/vendor"), "0x10de\n").unwrap();
+        for eng in ["rcs0", "vcs0", "vcs1", "vecs0"] {
+            fs::create_dir_all(card.join(eng)).unwrap();
+        }
+        assert_eq!(intel_vcs_engines_in_drm_root(&root, "renderD128"), 0);
+
+        fs::write(root.join("renderD128/device/vendor"), "0x8086\n").unwrap();
+        assert_eq!(intel_vcs_engines_in_drm_root(&root, "renderD128"), 2);
+        let _ = fs::remove_dir_all(&root);
     }
 }

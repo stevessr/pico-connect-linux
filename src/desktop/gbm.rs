@@ -13,6 +13,9 @@ pub const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
 pub const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
 pub const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
 pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+pub const I915_FORMAT_MOD_Y_TILED: u64 = 0x0100_0000_0000_0002;
+pub const I915_FORMAT_MOD_4_TILED: u64 = 0x0100_0000_0000_0009;
 
 const GBM_BO_USE_RENDERING: u32 = 1 << 2;
 const GBM_BO_USE_LINEAR: u32 = 1 << 4;
@@ -182,6 +185,66 @@ impl GbmDevice {
         })
     }
 
+    fn wrap_bo(&self, raw: *mut c_void) -> Result<GbmBo> {
+        let fd = unsafe { (self.api.bo_get_fd)(raw) };
+        if fd < 0 {
+            unsafe { (self.api.bo_destroy)(raw) };
+            bail!("{}", crate::i18n::tr("gbm_bo_get_fd failed", "gbm_bo_get_fd 调用失败"));
+        }
+        let stride = unsafe { (self.api.bo_get_stride)(raw) };
+        let modifier = self
+            .api
+            .bo_get_modifier
+            .map(|f| unsafe { f(raw) })
+            .unwrap_or(DRM_FORMAT_MOD_LINEAR);
+        Ok(GbmBo {
+            api: self.api,
+            raw,
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            stride,
+            modifier,
+            planes: unsafe { (self.api.bo_get_plane_count)(raw) },
+            offset: unsafe { (self.api.bo_get_offset)(raw, 0) },
+        })
+    }
+
+    /// Allocate a DMA-BUF-exportable GBM buffer object using one of the preferred DRM modifiers.
+    pub fn alloc_with_modifiers(
+        &self,
+        width: u32,
+        height: u32,
+        fourcc: u32,
+        modifiers: &[u64],
+    ) -> Result<GbmBo> {
+        let create_mod = self
+            .api
+            .bo_create_with_modifiers
+            .context("gbm_bo_create_with_modifiers unavailable")?;
+        if self.api.bo_get_modifier.is_none() || modifiers.is_empty() {
+            bail!("gbm modifier query unavailable");
+        }
+        let raw = unsafe {
+            create_mod(
+                self.raw,
+                width,
+                height,
+                fourcc,
+                modifiers.as_ptr(),
+                modifiers.len() as u32,
+            )
+        };
+        if raw.is_null() {
+            bail!(
+                "{}",
+                crate::tr_fmt!(
+                    "gbm_bo_create_with_modifiers({width}x{height}, fourcc=0x{fourcc:08x}) failed",
+                    "gbm_bo_create_with_modifiers({width}x{height}, fourcc=0x{fourcc:08x}) 调用失败"
+                )
+            );
+        }
+        self.wrap_bo(raw)
+    }
+
     /// Allocate a linear DMA-BUF-exportable GBM buffer object.
     pub fn alloc_linear(&self, width: u32, height: u32, fourcc: u32) -> Result<GbmBo> {
         let linear = DRM_FORMAT_MOD_LINEAR;
@@ -216,26 +279,7 @@ impl GbmDevice {
                 "{}", crate::tr_fmt!("gbm_bo_create({width}x{height}, fourcc=0x{fourcc:08x}) failed", "gbm_bo_create({width}x{height}, fourcc=0x{fourcc:08x}) 调用失败")
             );
         }
-        let fd = unsafe { (self.api.bo_get_fd)(raw) };
-        if fd < 0 {
-            unsafe { (self.api.bo_destroy)(raw) };
-            bail!("{}", crate::i18n::tr("gbm_bo_get_fd failed", "gbm_bo_get_fd 调用失败"));
-        }
-        let stride = unsafe { (self.api.bo_get_stride)(raw) };
-        let modifier = self
-            .api
-            .bo_get_modifier
-            .map(|f| unsafe { f(raw) })
-            .unwrap_or(DRM_FORMAT_MOD_LINEAR);
-        Ok(GbmBo {
-            api: self.api,
-            raw,
-            fd: unsafe { OwnedFd::from_raw_fd(fd) },
-            stride,
-            modifier,
-            planes: unsafe { (self.api.bo_get_plane_count)(raw) },
-            offset: unsafe { (self.api.bo_get_offset)(raw, 0) },
-        })
+        self.wrap_bo(raw)
     }
 }
 

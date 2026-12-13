@@ -38,20 +38,26 @@ unsafe extern "C" {
         full: i32,
         p010: i32,
         low_power: i32,
+        tile_cols: i32,
         error: *mut c_char,
     ) -> *mut c_void;
-    fn pico_qsv_bind(
+    fn pico_qsv_sync_slot(s: *mut c_void, slot: i32, error: *mut c_char) -> i32;
+    fn pico_qsv_bind_slot(
         s: *mut c_void,
+        slot: i32,
         fd: i32,
         w: u32,
         h: u32,
         stride: u32,
         drm: u32,
+        modifier: u64,
         error: *mut c_char,
     ) -> i32;
-    fn pico_qsv_frame(
+    fn pico_qsv_vpp(s: *mut c_void, slot: i32, error: *mut c_char) -> *mut c_void;
+    fn pico_qsv_surface_free(surface: *mut c_void);
+    fn pico_qsv_encode(
         s: *mut c_void,
-        fresh: i32,
+        surface: *mut c_void,
         idr: i32,
         data: *mut *const u8,
         error: *mut c_char,
@@ -59,9 +65,28 @@ unsafe extern "C" {
     fn pico_qsv_close(s: *mut c_void);
 }
 
+struct QsvSurface(*mut c_void);
+// SAFETY: AVFrame GPU surface references are ref-counted and thread-safe to pass
+// from the VA VPP producer thread to the QSV encoder thread.
+unsafe impl Send for QsvSurface {}
+impl Drop for QsvSurface {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { pico_qsv_surface_free(self.0) };
+        }
+    }
+}
+impl QsvSurface {
+    fn into_raw(mut self) -> *mut c_void {
+        let p = self.0;
+        self.0 = std::ptr::null_mut();
+        p
+    }
+}
+
 struct Encoder {
     raw: *mut c_void,
-    input: Option<u64>,
+    inputs: [Option<u64>; 2],
     #[cfg(test)]
     bindings: usize,
 }
@@ -72,7 +97,13 @@ impl Drop for Encoder {
 }
 
 impl Encoder {
-    fn open(cfg: &VideoEncoderConfig, pad: u32, rotation: u32, low_power: bool) -> Result<Self> {
+    fn open(
+        cfg: &VideoEncoderConfig,
+        pad: u32,
+        rotation: u32,
+        low_power: bool,
+        tile_cols: u32,
+    ) -> Result<Self> {
         ensure!(
             rotation < 4
                 && cfg.width <= 8192
@@ -99,6 +130,7 @@ impl Encoder {
                 i32::from(cfg.qsv_color.full_range),
                 i32::from(cfg.bit_depth_10),
                 i32::from(low_power),
+                tile_cols as i32,
                 error.as_mut_ptr(),
             )
         };
@@ -109,27 +141,39 @@ impl Encoder {
         );
         Ok(Self {
             raw: ptr,
-            input: None,
+            inputs: [None, None],
             #[cfg(test)]
             bindings: 0,
         })
     }
 
-    // The packet belongs to this encoder until the next mutable call.
-    fn encode(&mut self, frame: Option<&QsvFrame<'_>>, idr: bool) -> Result<Option<&[u8]>> {
+    fn sync_slot(&mut self, slot: usize) -> Result<()> {
+        ensure!(slot < 2, "invalid QSV slot");
         let mut error = [0; 256];
-        // Rebind only when capture has replaced its backing allocation.
-        if let Some(f) = frame
-            && self.input != Some(f.allocation)
-        {
+        let rc = unsafe { pico_qsv_sync_slot(self.raw, slot as i32, error.as_mut_ptr()) };
+        ensure!(
+            rc == 0,
+            "{}",
+            unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
+        );
+        Ok(())
+    }
+
+    fn vpp(&mut self, frame: &QsvFrame<'_>) -> Result<QsvSurface> {
+        ensure!(frame.slot < 2, "invalid QSV slot");
+        let mut error = [0; 256];
+        // Rebind only when capture has replaced its backing allocation in this slot.
+        if self.inputs[frame.slot] != Some(frame.allocation) {
             let rc = unsafe {
-                pico_qsv_bind(
+                pico_qsv_bind_slot(
                     self.raw,
-                    f.fd.as_raw_fd(),
-                    f.width,
-                    f.height,
-                    f.stride,
-                    f.fourcc,
+                    frame.slot as i32,
+                    frame.fd.as_raw_fd(),
+                    frame.width,
+                    frame.height,
+                    frame.stride,
+                    frame.fourcc,
+                    frame.modifier,
                     error.as_mut_ptr(),
                 )
             };
@@ -138,17 +182,35 @@ impl Encoder {
                 "{}",
                 unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
             );
-            self.input = Some(f.allocation);
+            self.inputs[frame.slot] = Some(frame.allocation);
             #[cfg(test)]
             {
                 self.bindings += 1;
             }
         }
+        let surface = unsafe { pico_qsv_vpp(self.raw, frame.slot as i32, error.as_mut_ptr()) };
+        ensure!(
+            !surface.is_null(),
+            "{}",
+            unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
+        );
+        Ok(QsvSurface(surface))
+    }
+
+    // Synchronous helper used when PICO_QSV_PIPELINE=0 and in tests.
+    // The returned slice belongs to this encoder until the next encode call.
+    fn encode(&mut self, frame: Option<&QsvFrame<'_>>, idr: bool) -> Result<Option<&[u8]>> {
+        let surface = match frame {
+            Some(f) => Some(self.vpp(f)?),
+            None => None,
+        };
+        let mut error = [0; 256];
         let mut data = std::ptr::null();
+        let raw_surface = surface.map_or(std::ptr::null_mut(), QsvSurface::into_raw);
         let n = unsafe {
-            pico_qsv_frame(
+            pico_qsv_encode(
                 self.raw,
-                i32::from(frame.is_some()),
+                raw_surface,
                 i32::from(idr),
                 &mut data,
                 error.as_mut_ptr(),
@@ -160,6 +222,9 @@ impl Encoder {
             unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
         );
         if n == 0 {
+            if let Some(f) = frame {
+                self.sync_slot(f.slot)?;
+            }
             return Ok(None);
         }
         ensure!(
@@ -170,6 +235,200 @@ impl Encoder {
             std::slice::from_raw_parts(data, n as usize)
         }))
     }
+}
+
+struct EncodeJob {
+    surface: Option<QsvSurface>,
+    channel: u8,
+    idr: bool,
+    fps: u32,
+    vpp_us: u64,
+}
+
+struct EncodeDone {
+    channel: u8,
+    accepted: bool,
+    produced: bool,
+    stopped: bool,
+    encode_us: u64,
+    vpp_us: u64,
+}
+
+struct Pipeline {
+    jobs: Option<std::sync::mpsc::SyncSender<EncodeJob>>,
+    done: std::sync::mpsc::Receiver<Result<EncodeDone>>,
+    thread: Option<std::thread::JoinHandle<u32>>,
+    fallback_index: u32,
+}
+
+impl Pipeline {
+    fn start(
+        encoder: &Encoder,
+        sender: PeerSender,
+        channel: Arc<AtomicU8>,
+        stop: watch::Receiver<bool>,
+        package: VideoPacketFormat,
+        codec: VideoCodecType,
+        initial_index: u32,
+    ) -> Result<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<EncodeJob>(1);
+        let (done_tx, done) = std::sync::mpsc::channel();
+        let raw_addr = encoder.raw as usize;
+        let thread = std::thread::Builder::new()
+            .name("pico-qsv-encode".into())
+            .spawn(move || {
+                let ptr = raw_addr as *mut c_void;
+                let mut frame_index = initial_index;
+                while let Ok(job) = rx.recv() {
+                    let start = Instant::now();
+                    let mut error = [0; 256];
+                    let mut data = std::ptr::null();
+                    let raw_surface = job.surface.map_or(std::ptr::null_mut(), QsvSurface::into_raw);
+                    let n = unsafe {
+                        pico_qsv_encode(
+                            ptr,
+                            raw_surface,
+                            i32::from(job.idr),
+                            &mut data,
+                            error.as_mut_ptr(),
+                        )
+                    };
+                    let encode_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                    if n < 0 {
+                        let msg = unsafe { CStr::from_ptr(error.as_ptr()) }
+                            .to_string_lossy()
+                            .into_owned();
+                        let _ = done_tx.send(Err(anyhow::anyhow!("{msg}")));
+                        break;
+                    }
+                    if n == 0 {
+                        if done_tx
+                            .send(Ok(EncodeDone {
+                                channel: job.channel,
+                                accepted: false,
+                                produced: false,
+                                stopped: false,
+                                encode_us,
+                                vpp_us: job.vpp_us,
+                            }))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    if data.is_null() || n > 16 * 1024 * 1024 {
+                        let _ = done_tx.send(Err(anyhow::anyhow!("invalid QSV packet")));
+                        break;
+                    }
+                    let au = unsafe { std::slice::from_raw_parts(data, n as usize) };
+                    let keyframe = is_keyframe_au(codec, au);
+                    if job.idr && !keyframe {
+                        let _ = done_tx.send(Err(anyhow::anyhow!("QSV did not honor forced IDR")));
+                        break;
+                    }
+                    if *stop.borrow() || stop.has_changed().is_err() {
+                        let _ = done_tx.send(Ok(EncodeDone {
+                            channel: job.channel,
+                            accepted: false,
+                            produced: false,
+                            stopped: true,
+                            encode_us,
+                            vpp_us: job.vpp_us,
+                        }));
+                        break;
+                    }
+                    if channel.load(Ordering::Acquire) != job.channel {
+                        if done_tx
+                            .send(Ok(EncodeDone {
+                                channel: job.channel,
+                                accepted: false,
+                                produced: true,
+                                stopped: false,
+                                encode_us,
+                                vpp_us: job.vpp_us,
+                            }))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    let pkt = package_desktop_au_slice(package, frame_index, au);
+                    frame_index = frame_index.wrapping_add(1);
+                    let accepted =
+                        sender.try_send_native_desktop_frame(job.channel, pkt, keyframe, job.fps);
+                    if done_tx
+                        .send(Ok(EncodeDone {
+                            channel: job.channel,
+                            accepted,
+                            produced: true,
+                            stopped: false,
+                            encode_us,
+                            vpp_us: job.vpp_us,
+                        }))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                frame_index
+            })?;
+        Ok(Self {
+            jobs: Some(tx),
+            done,
+            thread: Some(thread),
+            fallback_index: initial_index,
+        })
+    }
+
+    fn submit(&self, job: EncodeJob) -> Result<()> {
+        self.jobs
+            .as_ref()
+            .context("QSV encode pipeline closed")?
+            .send(job)
+            .map_err(|_| anyhow::anyhow!("QSV encode worker stopped"))
+    }
+
+    fn poll(&self) -> Result<Option<EncodeDone>> {
+        match self.done.try_recv() {
+            Ok(res) => res.map(Some),
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                anyhow::bail!("QSV encode worker disconnected")
+            }
+        }
+    }
+
+    fn wait(&self) -> Result<EncodeDone> {
+        self.done
+            .recv()
+            .map_err(|_| anyhow::anyhow!("QSV encode worker disconnected"))?
+    }
+
+    fn finish(mut self) -> u32 {
+        drop(self.jobs.take());
+        if let Some(thread) = self.thread.take() {
+            return thread.join().unwrap_or(self.fallback_index);
+        }
+        self.fallback_index
+    }
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        drop(self.jobs.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FastMode {
+    low_power: bool,
+    tile_cols: u32,
+    tiled: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -188,49 +447,84 @@ pub(super) fn run(
         .output_transform(output)
         .context("unknown transform")?;
     let rotation = super::capture::native_transform(&transform).context("unsupported rotation")?;
-    with_native_retry(
-        output,
-        low_power_enabled(cfg, rotation),
-        &stop,
-        |low_power| {
-            stream(
-                output, cfg, pad, rotation, low_power, &sender, &channel, package, &stop, keyframe,
-                index,
-            )
-        },
-    )
+    with_native_retry(output, fast_mode(cfg, pad), &stop, |mode| {
+        stream(
+            output, cfg, pad, rotation, mode, &sender, &channel, package, &stop, keyframe, index,
+        )
+    })
 }
 
 fn with_native_retry(
     output: &str,
-    low_power: bool,
+    mode: FastMode,
     stop: &watch::Receiver<bool>,
-    mut attempt: impl FnMut(bool) -> Result<()>,
+    mut attempt: impl FnMut(FastMode) -> Result<()>,
 ) -> Result<()> {
-    // Some drivers accept low_power at open but reject a later GOP. Recreate
-    // the capture too: an idle display needs a fresh RGB frame for the IDR.
-    // Preserve the transport index and retry only once, never on shutdown.
-    if low_power {
-        match attempt(true) {
+    // Some drivers accept low_power/tiled modes at open but reject a later GOP.
+    // Recreate the capture too: an idle display needs a fresh RGB frame for the
+    // IDR. Preserve the transport index and retry once on standard linear QSV.
+    let fallback = FastMode {
+        low_power: false,
+        tile_cols: 0,
+        tiled: false,
+    };
+    if mode != fallback {
+        match attempt(mode) {
             Ok(()) => return Ok(()),
             Err(_) if *stop.borrow() || stop.has_changed().is_err() => return Ok(()),
             Err(err) => {
-                tracing::warn!(%output, %err, "retrying native QSV without low_power request")
+                tracing::warn!(%output, %err, ?mode, "retrying standard native QSV")
             }
         }
     }
-    attempt(false)
+    attempt(fallback)
 }
 
-fn low_power_enabled(cfg: &VideoEncoderConfig, rotation: u32) -> bool {
-    prefer_low_power(cfg, rotation)
-        && std::env::var_os("PICO_QSV_LOW_POWER").is_none_or(|v| v != "0")
+fn prefer_low_power(cfg: &VideoEncoderConfig) -> bool {
+    cfg.codec == VideoCodecType::KH265
 }
 
-// Rotated portrait HEVC can return Invalid FrameType mid-stream in VDEnc.
-// Only prefer it where it has shown a throughput benefit over regular QSV.
-fn prefer_low_power(cfg: &VideoEncoderConfig, rotation: u32) -> bool {
-    cfg.codec == VideoCodecType::KH265 && cfg.fps > 60 && rotation == 0 && cfg.width >= cfg.height
+fn low_power_enabled(cfg: &VideoEncoderConfig) -> bool {
+    prefer_low_power(cfg) && std::env::var_os("PICO_QSV_LOW_POWER").is_none_or(|v| v != "0")
+}
+
+fn tile_cols_for(
+    cfg: &VideoEncoderConfig,
+    pad: u32,
+    low_power: bool,
+    vcs_engines: usize,
+) -> u32 {
+    if cfg.codec != VideoCodecType::KH265 {
+        return 0;
+    }
+    if let Ok(val) = std::env::var("PICO_QSV_TILE_COLS")
+        && let Ok(n) = val.trim().parse::<u32>()
+    {
+        let n = n.clamp(0, 4);
+        return if n <= 1 || cfg.width + pad < n * 256 {
+            0
+        } else {
+            n
+        };
+    }
+    if low_power && vcs_engines >= 2 && cfg.width + pad >= 512 {
+        2
+    } else {
+        0
+    }
+}
+
+fn fast_mode(cfg: &VideoEncoderConfig, pad: u32) -> FastMode {
+    let low_power = low_power_enabled(cfg);
+    let vcs_engines = cfg
+        .device
+        .as_deref()
+        .map_or(0, crate::media::gpu::intel_vcs_engines);
+    FastMode {
+        low_power,
+        tile_cols: tile_cols_for(cfg, pad, low_power, vcs_engines),
+        tiled: std::env::var_os("PICO_QSV_TILED").is_none_or(|v| v != "0"),
+    }
 }
 
 // Register only during a sustained damage wait. A permanent epoll subscription
@@ -268,146 +562,427 @@ async fn wait_idle(
     }
 }
 
+fn wait_for_idle(
+    cap: &Capture,
+    idle_runtime: &mut Option<tokio::runtime::Handle>,
+    idle_stop: &mut watch::Receiver<bool>,
+    keyframe: &mut mpsc::Receiver<()>,
+    remaining: Duration,
+    ch: u8,
+    channel: &AtomicU8,
+    sender: &PeerSender,
+    need_idr: &mut bool,
+) {
+    if let Some(rt) = idle_runtime.as_ref()
+        && let Some(fd) = cap.idle_fd()
+    {
+        match rt.block_on(wait_idle(fd, idle_stop, keyframe, remaining, || {
+            channel.load(Ordering::Acquire) != ch
+                || sender
+                    .video_network_feedback(&[ch])
+                    .is_some_and(|f| f.needs_idr)
+        })) {
+            Ok(force) => *need_idr |= force,
+            Err(err) => {
+                debug!(
+                    %err,
+                    "QSV idle notification unavailable; keeping bounded polls"
+                );
+                *idle_runtime = None;
+            }
+        }
+    }
+}
+
+fn log_active(
+    output: &str,
+    node: &str,
+    rotation: u32,
+    mode: FastMode,
+    pipeline: bool,
+    cfg: &VideoEncoderConfig,
+    pad: u32,
+) {
+    info!(
+        %output,
+        %node,
+        rotation,
+        low_power = mode.low_power,
+        tile_cols = mode.tile_cols,
+        tiled = mode.tiled,
+        pipeline,
+        width = cfg.width,
+        height = cfg.height,
+        pad,
+        fps = cfg.fps,
+        codec = ?cfg.codec,
+        format = if cfg.bit_depth_10 { "P010" } else { "NV12" },
+        matrix = if cfg.qsv_color.bt601 { "BT.601" } else { "BT.709" },
+        full_range = cfg.qsv_color.full_range,
+        "QSV DMA-BUF -> VA VPP -> direct QSV surface active"
+    );
+}
+
+struct CadenceStats {
+    report: Instant,
+    sent: u64,
+    deferred: u64,
+    encode_max_us: u64,
+    vpp_max_us: u64,
+    fresh: u64,
+    overlap: u64,
+    gap_max_us: u64,
+    last_fresh: Option<Instant>,
+}
+
+impl CadenceStats {
+    fn new() -> Self {
+        Self {
+            report: Instant::now(),
+            sent: 0,
+            deferred: 0,
+            encode_max_us: 0,
+            vpp_max_us: 0,
+            fresh: 0,
+            overlap: 0,
+            gap_max_us: 0,
+            last_fresh: None,
+        }
+    }
+
+    fn record_fresh(&mut self, overlapped: bool) {
+        let now = Instant::now();
+        self.fresh += 1;
+        if overlapped {
+            self.overlap += 1;
+        }
+        if let Some(prev) = self.last_fresh.replace(now) {
+            self.gap_max_us = self
+                .gap_max_us
+                .max(now.duration_since(prev).as_micros() as u64);
+        }
+    }
+
+    fn maybe_report(&mut self, output: &str) {
+        let elapsed = self.report.elapsed();
+        if elapsed < Duration::from_secs(5) {
+            return;
+        }
+        debug!(
+            %output,
+            accepted_fps = self.sent as f64 / elapsed.as_secs_f64(),
+            fresh = self.fresh,
+            overlap = self.overlap,
+            gap_max_us = self.gap_max_us,
+            vpp_max_us = self.vpp_max_us,
+            encode_max_us = self.encode_max_us,
+            deferred = self.deferred,
+            "QSV desktop cadence"
+        );
+        self.report = Instant::now();
+        self.sent = 0;
+        self.deferred = 0;
+        self.fresh = 0;
+        self.overlap = 0;
+        self.gap_max_us = 0;
+        self.vpp_max_us = 0;
+        self.encode_max_us = 0;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream(
     output: &str,
     cfg: &VideoEncoderConfig,
     pad: u32,
     rotation: u32,
-    low_power: bool,
+    mode: FastMode,
     sender: &PeerSender,
-    channel: &AtomicU8,
+    channel: &Arc<AtomicU8>,
     package: VideoPacketFormat,
     stop: &watch::Receiver<bool>,
     keyframe: &mut mpsc::Receiver<()>,
     index: &mut u32,
 ) -> Result<()> {
     let node = cfg.device.as_deref().context("missing QSV device")?;
-    let mut cap = Capture::open_qsv(output, cfg.fps, node, false)?;
-    let mut encoder = Encoder::open(cfg, pad, rotation, low_power)?;
+    let mut cap = Capture::open_qsv(output, cfg.fps, node, false, mode.tiled)?;
+    // Declare encoder before pipeline so pipeline always joins before pico_qsv_close.
+    let mut encoder = Encoder::open(cfg, pad, rotation, mode.low_power, mode.tile_cols)?;
+    let use_pipeline = std::env::var_os("PICO_QSV_PIPELINE").is_none_or(|v| v != "0");
+    let mut pipeline = if use_pipeline {
+        Some(Pipeline::start(
+            &encoder,
+            sender.clone(),
+            channel.clone(),
+            stop.clone(),
+            package,
+            cfg.codec,
+            *index,
+        )?)
+    } else {
+        None
+    };
     let mut last_channel = 0;
     let mut need_idr = true;
-    let mut report = Instant::now();
-    let mut sent = 0;
-    let mut deferred = 0;
-    let mut encode_max_us = 0;
-    let mut fresh = 0;
-    let mut gap_max_us = 0;
-    let mut last_fresh = None::<Instant>;
+    let mut stats = CadenceStats::new();
     let mut started = false;
     let mut buffered = 0;
     let mut last_encode = Instant::now();
     let mut waiting = false;
+    let mut in_flight = false;
+    let mut pending: Option<(QsvSurface, u64)> = None;
     let mut idle_stop = stop.clone();
     let mut idle_runtime = tokio::runtime::Handle::try_current().ok();
-    while !*stop.borrow() && stop.has_changed().is_ok() {
-        let ch = channel.load(Ordering::Acquire);
-        if ch != last_channel {
-            need_idr = true;
-            last_channel = ch;
+
+    let apply_done = |done: EncodeDone,
+                      started: &mut bool,
+                      buffered: &mut usize,
+                      need_idr: &mut bool,
+                      stats: &mut CadenceStats|
+     -> Result<bool> {
+        if done.stopped {
+            return Ok(true);
         }
-        if ch == 0 {
-            std::thread::sleep(Duration::from_millis(5));
-            continue;
+        stats.vpp_max_us = stats.vpp_max_us.max(done.vpp_us);
+        if !done.produced {
+            *buffered += 1;
+            ensure!(*buffered <= 8, "QSV returned no packets");
+        } else {
+            stats.encode_max_us = stats.encode_max_us.max(done.encode_us);
+            *buffered = 0;
+            if !*started {
+                log_active(output, node, rotation, mode, true, cfg, pad);
+                *started = true;
+            }
+            *need_idr = !done.accepted || channel.load(Ordering::Acquire) != done.channel;
+            if done.accepted {
+                stats.sent += 1;
+            }
         }
-        if keyframe.try_recv().is_ok() {
-            need_idr = true;
-        }
-        if let Some(f) = sender.video_network_feedback(&[ch]) {
-            need_idr |= f.needs_idr;
-            if f.pending_frames > 0 {
+        stats.maybe_report(output);
+        Ok(false)
+    };
+
+    let res = (|| -> Result<()> {
+        while !*stop.borrow() && stop.has_changed().is_ok() {
+            if in_flight
+                && let Some(p) = &pipeline
+                && let Some(done) = p.poll()?
+            {
+                in_flight = false;
+                if apply_done(done, &mut started, &mut buffered, &mut need_idr, &mut stats)? {
+                    break;
+                }
+            }
+
+            let ch = channel.load(Ordering::Acquire);
+            if ch != last_channel {
+                need_idr = true;
+                last_channel = ch;
+            }
+            if ch == 0 {
+                if in_flight
+                    && let Some(p) = &pipeline
+                {
+                    let done = p.wait()?;
+                    in_flight = false;
+                    if apply_done(done, &mut started, &mut buffered, &mut need_idr, &mut stats)? {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            if keyframe.try_recv().is_ok() {
+                need_idr = true;
+            }
+            let feedback = sender.video_network_feedback(&[ch]);
+            if let Some(f) = feedback {
+                need_idr |= f.needs_idr;
+            }
+            let backlog = feedback.is_some_and(|f| f.pending_frames > 0);
+
+            if let Some(p) = &pipeline {
+                if !in_flight && !backlog {
+                    if let Some((surface, vpp_us)) = pending.take() {
+                        waiting = false;
+                        last_encode = Instant::now();
+                        p.submit(EncodeJob {
+                            surface: Some(surface),
+                            channel: ch,
+                            idr: need_idr,
+                            fps: cfg.fps,
+                            vpp_us,
+                        })?;
+                        in_flight = true;
+                        continue;
+                    }
+                    let urgent =
+                        started && (need_idr || last_encode.elapsed() >= Duration::from_secs(1));
+                    if urgent {
+                        waiting = false;
+                        encoder.sync_slot(cap.next_slot())?;
+                        let (surface, vpp_us) = if let Some(frame) = cap.next_qsv(0)? {
+                            stats.record_fresh(false);
+                            let vpp_start = Instant::now();
+                            let surf = encoder.vpp(&frame)?;
+                            (
+                                Some(surf),
+                                vpp_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+                            )
+                        } else {
+                            (None, 0)
+                        };
+                        last_encode = Instant::now();
+                        p.submit(EncodeJob {
+                            surface,
+                            channel: ch,
+                            idr: need_idr,
+                            fps: cfg.fps,
+                            vpp_us,
+                        })?;
+                        in_flight = true;
+                        continue;
+                    }
+                }
+                if backlog && pending.is_some() {
+                    if !waiting {
+                        stats.deferred += 1;
+                    }
+                    waiting = true;
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                if in_flight && pending.is_some() {
+                    let done = p.wait()?;
+                    in_flight = false;
+                    if apply_done(done, &mut started, &mut buffered, &mut need_idr, &mut stats)? {
+                        break;
+                    }
+                    continue;
+                }
+                waiting = false;
+                encoder.sync_slot(cap.next_slot())?;
+                if let Some(frame) = cap.next_qsv(if in_flight { 1 } else { 10 })? {
+                    stats.record_fresh(in_flight);
+                    let vpp_start = Instant::now();
+                    let surf = encoder.vpp(&frame)?;
+                    pending = Some((
+                        surf,
+                        vpp_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+                    ));
+                    continue;
+                }
+                if in_flight {
+                    if cap.idle_fd().is_some() {
+                        let done = p.wait()?;
+                        in_flight = false;
+                        if apply_done(done, &mut started, &mut buffered, &mut need_idr, &mut stats)?
+                        {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if !started && buffered == 0 {
+                    continue;
+                }
+                let remaining = Duration::from_secs(1).saturating_sub(last_encode.elapsed());
+                if !need_idr && !remaining.is_zero() {
+                    wait_for_idle(
+                        &cap,
+                        &mut idle_runtime,
+                        &mut idle_stop,
+                        keyframe,
+                        remaining,
+                        ch,
+                        channel,
+                        sender,
+                        &mut need_idr,
+                    );
+                }
+                continue;
+            }
+
+            // Synchronous fallback (PICO_QSV_PIPELINE=0)
+            if backlog {
                 if !waiting {
-                    deferred += 1;
+                    stats.deferred += 1;
                 }
                 waiting = true;
                 std::thread::sleep(Duration::from_millis(2));
                 continue;
             }
-        }
-        waiting = false;
-        // An idle IDR can use the last completed GPU surface immediately;
-        // still consume a fresh frame if Wayland has already delivered one.
-        let urgent = started && (need_idr || last_encode.elapsed() >= Duration::from_secs(1));
-        let frame = cap.next_qsv(if urgent { 0 } else { 10 })?;
-        if frame.is_none() {
-            if !started && buffered == 0 {
-                continue;
-            }
-            let remaining = Duration::from_secs(1).saturating_sub(last_encode.elapsed());
-            if !need_idr && !remaining.is_zero() {
-                if let Some(rt) = &idle_runtime
-                    && let Some(fd) = cap.idle_fd()
-                {
-                    match rt.block_on(wait_idle(fd, &mut idle_stop, keyframe, remaining, || {
-                        channel.load(Ordering::Acquire) != ch
-                            || sender
-                                .video_network_feedback(&[ch])
-                                .is_some_and(|f| f.needs_idr)
-                    })) {
-                        Ok(force) => need_idr |= force,
-                        Err(err) => {
-                            debug!(%err, "QSV idle notification unavailable; keeping bounded polls");
-                            idle_runtime = None;
-                        }
-                    }
+            waiting = false;
+            let urgent = started && (need_idr || last_encode.elapsed() >= Duration::from_secs(1));
+            encoder.sync_slot(cap.next_slot())?;
+            let frame = cap.next_qsv(if urgent { 0 } else { 10 })?;
+            if frame.is_none() {
+                if !started && buffered == 0 {
+                    continue;
                 }
+                let remaining = Duration::from_secs(1).saturating_sub(last_encode.elapsed());
+                if !need_idr && !remaining.is_zero() {
+                    wait_for_idle(
+                        &cap,
+                        &mut idle_runtime,
+                        &mut idle_stop,
+                        keyframe,
+                        remaining,
+                        ch,
+                        channel,
+                        sender,
+                        &mut need_idr,
+                    );
+                    continue;
+                }
+            }
+            last_encode = Instant::now();
+            if frame.is_some() {
+                stats.record_fresh(false);
+            }
+            let Some(au) = encoder.encode(frame.as_ref(), need_idr)? else {
+                buffered += 1;
+                ensure!(buffered <= 8, "QSV returned no packets");
+                continue;
+            };
+            stats.encode_max_us = stats
+                .encode_max_us
+                .max(last_encode.elapsed().as_micros() as u64);
+            buffered = 0;
+            let key = is_keyframe_au(cfg.codec, au);
+            ensure!(!need_idr || key, "QSV did not honor forced IDR");
+            if !started {
+                log_active(output, node, rotation, mode, false, cfg, pad);
+                started = true;
+            }
+            if *stop.borrow() || stop.has_changed().is_err() {
+                break;
+            }
+            if channel.load(Ordering::Acquire) != ch {
+                need_idr = true;
                 continue;
             }
-        }
-        last_encode = Instant::now();
-        if frame.is_some() {
-            fresh += 1;
-            if let Some(prev) = last_fresh.replace(last_encode) {
-                gap_max_us = gap_max_us.max(last_encode.duration_since(prev).as_micros() as u64);
+            let pkt = package_desktop_au_slice(package, *index, au);
+            *index = index.wrapping_add(1);
+            need_idr = !sender.try_send_native_desktop_frame(ch, pkt, key, cfg.fps);
+            if !need_idr {
+                stats.sent += 1;
             }
+            stats.maybe_report(output);
         }
-        let Some(au) = encoder.encode(frame.as_ref(), need_idr)? else {
-            buffered += 1;
-            ensure!(buffered <= 8, "QSV returned no packets");
-            continue;
-        };
-        encode_max_us = encode_max_us.max(last_encode.elapsed().as_micros() as u64);
-        buffered = 0;
-        let key = is_keyframe_au(cfg.codec, au);
-        ensure!(!need_idr || key, "QSV did not honor forced IDR");
-        if !started {
-            info!(%output,%node,rotation,low_power,width=cfg.width,height=cfg.height,pad,fps=cfg.fps,codec=?cfg.codec,
-                format=if cfg.bit_depth_10 {"P010"} else {"NV12"},
-                matrix=if cfg.qsv_color.bt601 {"BT.601"} else {"BT.709"},
-                full_range=cfg.qsv_color.full_range,
-                "QSV DMA-BUF -> VA VPP -> direct QSV surface active");
-            started = true;
-        }
-        // Stop may race a slow hardware encode during stream replacement.
-        if *stop.borrow() || stop.has_changed().is_err() {
-            break;
-        }
-        if channel.load(Ordering::Acquire) != ch {
-            need_idr = true;
-            continue;
-        }
-        let pkt = package_desktop_au_slice(package, *index, au);
-        *index = index.wrapping_add(1);
-        need_idr = !sender.try_send_native_desktop_frame(ch, pkt, key, cfg.fps);
-        if !need_idr {
-            sent += 1;
-        }
-        if report.elapsed() >= Duration::from_secs(5) {
-            debug!(%output,accepted_fps=sent as f64/report.elapsed().as_secs_f64(),fresh,gap_max_us,encode_max_us,deferred,"QSV desktop cadence");
-            report = Instant::now();
-            sent = 0;
-            deferred = 0;
-            fresh = 0;
-            gap_max_us = 0;
-            encode_max_us = 0;
-        }
+        Ok(())
+    })();
+    if let Some(p) = pipeline.take() {
+        *index = p.finish();
     }
-    Ok(())
+    res
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[tokio::test]
     async fn idle_wait_wakes_for_input_idr_stop_and_timer() {
         use std::{
@@ -459,27 +1034,37 @@ mod tests {
     }
 
     #[test]
-    fn failed_low_power_retries_once_unless_stopped() {
+    fn failed_fast_mode_retries_once_unless_stopped() {
         let (tx, stop) = watch::channel(false);
+        let fast = FastMode {
+            low_power: true,
+            tile_cols: 2,
+            tiled: true,
+        };
+        let fallback = FastMode {
+            low_power: false,
+            tile_cols: 0,
+            tiled: false,
+        };
         let mut modes = Vec::new();
-        let result = with_native_retry("test", true, &stop, |lp| {
-            modes.push(lp);
+        let result = with_native_retry("test", fast, &stop, |mode| {
+            modes.push(mode);
             anyhow::bail!("encoder failure")
         });
         assert!(result.is_err());
-        assert_eq!(modes, [true, false]);
+        assert_eq!(modes, [fast, fallback]);
         modes.clear();
-        with_native_retry("test", true, &stop, |lp| {
-            modes.push(lp);
+        with_native_retry("test", fast, &stop, |mode| {
+            modes.push(mode);
             tx.send(true).unwrap();
             anyhow::bail!("stopped")
         })
         .unwrap();
-        assert_eq!(modes, [true]);
+        assert_eq!(modes, [fast]);
     }
 
     #[test]
-    fn low_power_is_limited_to_fast_landscape_hevc() {
+    fn hevc_prefers_low_power_and_dual_vdbox_tiling() {
         let mut cfg = VideoEncoderConfig {
             width: 1728,
             height: 1080,
@@ -487,16 +1072,24 @@ mod tests {
             codec: VideoCodecType::KH265,
             ..Default::default()
         };
-        assert!(prefer_low_power(&cfg, 0));
-        assert!(!prefer_low_power(&cfg, 1));
+        assert!(prefer_low_power(&cfg));
+        assert_eq!(tile_cols_for(&cfg, 0, true, 2), 2);
+        assert_eq!(tile_cols_for(&cfg, 0, true, 1), 0);
+        assert_eq!(tile_cols_for(&cfg, 0, false, 2), 0);
+
+        cfg.width = 480;
+        assert_eq!(tile_cols_for(&cfg, 0, true, 2), 0);
+        assert_eq!(tile_cols_for(&cfg, 32, true, 2), 2);
+
         cfg.width = 900;
-        assert!(!prefer_low_power(&cfg, 0));
-        cfg.width = 1728;
+        cfg.height = 1440;
         cfg.fps = 60;
-        assert!(!prefer_low_power(&cfg, 0));
-        cfg.fps = 120;
+        assert!(prefer_low_power(&cfg));
+        assert_eq!(tile_cols_for(&cfg, 0, true, 2), 2);
+
         cfg.codec = VideoCodecType::KH264;
-        assert!(!prefer_low_power(&cfg, 0));
+        assert!(!prefer_low_power(&cfg));
+        assert_eq!(tile_cols_for(&cfg, 0, true, 2), 0);
     }
 
     #[test]
@@ -517,7 +1110,7 @@ mod tests {
             cfg.bit_depth_10 = depth;
             cfg.codec = codec;
             assert_eq!(
-                Encoder::open(&cfg, 0, rotation, false)
+                Encoder::open(&cfg, 0, rotation, false, 0)
                     .err()
                     .unwrap()
                     .to_string(),
@@ -628,15 +1221,17 @@ mod tests {
                 ..Default::default()
             };
             let pad = 0;
-            let mut cap = Capture::open_qsv(&output, fps, device.as_deref().unwrap(), true)?;
-            let low_power = low_power_enabled(&cfg, rotation);
-            let mut encoder = Encoder::open(&cfg, pad, rotation, low_power)?;
+            let mode = fast_mode(&cfg, pad);
+            let mut cap =
+                Capture::open_qsv(&output, fps, device.as_deref().unwrap(), true, mode.tiled)?;
+            let mut encoder = Encoder::open(&cfg, pad, rotation, mode.low_power, mode.tile_cols)?;
             let start = Instant::now();
             let mut arrivals = Vec::new();
             let mut encode_times = Vec::new();
             let mut keys = 0;
             let mut requested = false;
             while start.elapsed() < Duration::from_secs(8) {
+                encoder.sync_slot(cap.next_slot())?;
                 let Some(frame) = cap.next_qsv(10)? else {
                     continue;
                 };
@@ -654,7 +1249,7 @@ mod tests {
                 }
             }
             ensure!(
-                encoder.bindings == 1,
+                (1..=2).contains(&encoder.bindings),
                 "unexpected QSV rebinds: {}",
                 encoder.bindings
             );
@@ -666,7 +1261,7 @@ mod tests {
             gaps.sort_unstable();
             encode_times.sort_unstable();
             eprintln!(
-                "{output} {codec:?} ten_bit={bit_depth_10} {width}x{height}+{pad} DMA-BUF low_power={low_power} target={fps} fps={:.2} p95_us={} encode_p95_us={} over_budget={}/{} over25ms={}/{} keys={keys}",
+                "{output} {codec:?} ten_bit={bit_depth_10} {width}x{height}+{pad} DMA-BUF mode={mode:?} target={fps} fps={:.2} p95_us={} encode_p95_us={} over_budget={}/{} over25ms={}/{} keys={keys}",
                 arrivals.len() as f64 / start.elapsed().as_secs_f64(),
                 gaps[gaps.len() * 95 / 100],
                 encode_times[encode_times.len() * 95 / 100],
@@ -680,21 +1275,193 @@ mod tests {
             );
             // Recreate the capture with the same geometry and encoder. A reused
             // fd must not leave VPP sampling the retired desktop allocation.
+            let initial_bindings = encoder.bindings;
             drop(cap);
             let mut replacement =
-                Capture::open_qsv(&output, fps, device.as_deref().unwrap(), true)?;
+                Capture::open_qsv(&output, fps, device.as_deref().unwrap(), true, mode.tiled)?;
             let deadline = Instant::now() + Duration::from_secs(4);
             loop {
                 ensure!(Instant::now() < deadline, "replacement capture timed out");
+                encoder.sync_slot(replacement.next_slot())?;
                 if let Some(frame) = replacement.next_qsv(10)? {
                     let au = encoder
                         .encode(Some(&frame), true)?
                         .context("missing rebind IDR")?;
                     ensure!(is_keyframe_au(codec, au), "rebind did not produce an IDR");
-                    assert_eq!(encoder.bindings, 2);
+                    assert!(encoder.bindings > initial_bindings);
                     break;
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "benchmarks native Intel QSV VPP+encode throughput directly on local GPU"]
+    fn live_qsv_throughput() -> Result<()> {
+        use super::super::gbm::{
+            DRM_FORMAT_XRGB8888, GbmDevice, I915_FORMAT_MOD_4_TILED, I915_FORMAT_MOD_Y_TILED,
+        };
+        use crate::proto::ps_rpc::package_config::PackageType;
+        use std::os::fd::AsFd;
+
+        let (_, device) =
+            crate::media::gpu::resolve_gpu(crate::media::encoder::EncoderBackend::Qsv, None)?;
+        let node = device.as_deref().context("missing Intel render node")?;
+        let gbm = GbmDevice::open_path(node)?;
+
+        let cases = [
+            ("1080p h264 nv12", 1920, 1080, 1920, 1080, 0, VideoCodecType::KH264, false, 120, 20_000),
+            ("1080p hevc nv12", 1920, 1080, 1920, 1080, 0, VideoCodecType::KH265, false, 120, 20_000),
+            ("1080p hevc p010", 1920, 1080, 1920, 1080, 0, VideoCodecType::KH265, true, 120, 20_000),
+            ("rot90 900x1440 hevc", 1440, 900, 900, 1440, 1, VideoCodecType::KH265, false, 120, 4_000),
+            ("1440p hevc nv12", 2560, 1440, 2560, 1440, 0, VideoCodecType::KH265, false, 120, 20_000),
+            ("4k hevc nv12", 3840, 2160, 3840, 2160, 0, VideoCodecType::KH265, false, 120, 20_000),
+        ];
+
+        for (label, src_w, src_h, width, height, rotation, codec, bit_depth_10, fps, bitrate_kbps) in
+            cases
+        {
+            let cfg = VideoEncoderConfig {
+                width,
+                height,
+                device: device.clone(),
+                fps,
+                bitrate_kbps,
+                codec,
+                bit_depth_10,
+                ..Default::default()
+            };
+            let mode = fast_mode(&cfg, 0);
+            let bos = [0u64, 1].map(|_| {
+                if mode.tiled {
+                    gbm.alloc_with_modifiers(
+                        src_w,
+                        src_h,
+                        DRM_FORMAT_XRGB8888,
+                        &[I915_FORMAT_MOD_4_TILED, I915_FORMAT_MOD_Y_TILED],
+                    )
+                    .or_else(|_| gbm.alloc_linear(src_w, src_h, DRM_FORMAT_XRGB8888))
+                } else {
+                    gbm.alloc_linear(src_w, src_h, DRM_FORMAT_XRGB8888)
+                }
+            });
+            let bo0 = bos[0].as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+            let bo1 = bos[1].as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+            let bos_ref = [bo0, bo1];
+
+            // 1. Synchronous VPP + Encode (160 frames, forced IDR on cached repeat @75)
+            let mut encoder = Encoder::open(&cfg, 0, rotation, mode.low_power, mode.tile_cols)?;
+            let mut sync_times = Vec::with_capacity(160);
+            let sync_start = Instant::now();
+            for i in 0..160usize {
+                let slot = i & 1;
+                let fresh = i != 75;
+                let idr = i == 0 || i == 75;
+                let t0 = Instant::now();
+                let au = if fresh {
+                    encoder.sync_slot(slot)?;
+                    let bo = bos_ref[slot];
+                    let frame = QsvFrame {
+                        slot,
+                        allocation: (slot as u64) + 1,
+                        fd: bo.fd.as_fd(),
+                        width: src_w,
+                        height: src_h,
+                        stride: bo.stride,
+                        fourcc: DRM_FORMAT_XRGB8888,
+                        modifier: bo.modifier,
+                    };
+                    encoder.encode(Some(&frame), idr)?
+                } else {
+                    encoder.encode(None, idr)?
+                }
+                .context("missing sync AU")?;
+                if idr {
+                    ensure!(is_keyframe_au(codec, au), "{label}: sync forced IDR failed @ {i}");
+                }
+                sync_times.push(t0.elapsed().as_micros());
+            }
+            let sync_fps = 160.0 / sync_start.elapsed().as_secs_f64();
+            sync_times.sort_unstable();
+
+            // 2. Overlapped 2-thread VPP || QSV Encode (240 frames, forced IDR on cached repeat @120)
+            let (ctrl, _) = mpsc::channel(1);
+            let (tx, mut rx) = mpsc::channel(32);
+            let sender = PeerSender::new(ctrl, tx, "bench".into(), false);
+            let ch = Arc::new(AtomicU8::new(3));
+            let (_quit, stop) = watch::channel(false);
+            let mut enc2 = Encoder::open(&cfg, 0, rotation, mode.low_power, mode.tile_cols)?;
+            let mut pipeline = Some(Pipeline::start(
+                &enc2,
+                sender,
+                ch,
+                stop,
+                VideoPacketFormat {
+                    kind: PackageType::KRaw,
+                    legacy_dynamic: false,
+                },
+                codec,
+                1,
+            )?);
+            let ovlp_start = Instant::now();
+            let mut in_flight = false;
+            let mut received = 0usize;
+            for i in 0..240usize {
+                let slot = i & 1;
+                let fresh = i != 120;
+                let idr = i == 0 || i == 120;
+                let surf = if fresh {
+                    enc2.sync_slot(slot)?;
+                    let bo = bos_ref[slot];
+                    let frame = QsvFrame {
+                        slot,
+                        allocation: (slot as u64) + 10,
+                        fd: bo.fd.as_fd(),
+                        width: src_w,
+                        height: src_h,
+                        stride: bo.stride,
+                        fourcc: DRM_FORMAT_XRGB8888,
+                        modifier: bo.modifier,
+                    };
+                    Some(enc2.vpp(&frame)?)
+                } else {
+                    None
+                };
+                if in_flight {
+                    let done = pipeline.as_ref().unwrap().wait()?;
+                    ensure!(done.produced, "{label}: missing overlapped packet");
+                    received += 1;
+                }
+                pipeline.as_ref().unwrap().submit(EncodeJob {
+                    surface: surf,
+                    channel: 3,
+                    idr,
+                    fps,
+                    vpp_us: 0,
+                })?;
+                in_flight = true;
+                while rx.try_recv().is_ok() {}
+            }
+            if in_flight {
+                let done = pipeline.as_ref().unwrap().wait()?;
+                ensure!(done.produced, "{label}: missing final overlapped packet");
+                received += 1;
+            }
+            while rx.try_recv().is_ok() {}
+            let next_idx = pipeline.take().unwrap().finish();
+            ensure!(received == 240 && next_idx == 241, "{label}: packet count {received}");
+            let ovlp_fps = 240.0 / ovlp_start.elapsed().as_secs_f64();
+
+            eprintln!(
+                "{label:22} mod=0x{:x} lp={} tile={} | sync={:6.1} fps (p95={:5} us) | overlap={:6.1} fps",
+                bo0.modifier,
+                mode.low_power,
+                mode.tile_cols,
+                sync_fps,
+                sync_times[sync_times.len() * 95 / 100],
+                ovlp_fps,
+            );
         }
         Ok(())
     }
