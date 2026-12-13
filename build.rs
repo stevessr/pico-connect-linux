@@ -4,6 +4,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     build_desktop_shader()?;
     validate_ada_ptx()?;
     println!("cargo:rustc-check-cfg=cfg(native_qsv)");
+    build_encoder_probe()?;
     build_native_desktop()?;
     let proto_root = PathBuf::from("proto");
     let protos = [
@@ -41,6 +42,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut config = prost_build::Config::new();
     config.compile_protos(&protos, &[&proto_root])?;
+    Ok(())
+}
+
+// Independent of capture: the picker is useful even without PipeWire headers.
+fn build_encoder_probe() -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+    println!("cargo:rustc-check-cfg=cfg(native_encoder_probe)");
+    println!("cargo:rerun-if-changed=src/media/native_probe.cpp");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") { return Ok(()); }
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR missing")?);
+    let obj = out.join("native_probe.o");
+    let mut compile = Command::new(std::env::var("CXX").unwrap_or_else(|_| "c++".into()));
+    for package in ["libva", "vpl", "libmfx"] {
+        if let Ok(flags) = Command::new("pkg-config").args(["--cflags", package]).output()
+            && flags.status.success() {
+            compile.args(String::from_utf8(flags.stdout)?.split_whitespace());
+        }
+    }
+    let result = compile.args(["-std=c++17", "-O2", "-fPIC", "-c", "src/media/native_probe.cpp", "-o"])
+        .arg(&obj).status();
+    if matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        println!("cargo:warning=native encoder detection disabled: install a C++17 compiler");
+        return Ok(());
+    }
+    if !result?.success() { return Err("native encoder probe build failed".into()); }
+    if !Command::new(std::env::var("AR").unwrap_or_else(|_| "ar".into()))
+        .arg("crs").arg(out.join("libpico_probe.a")).arg(obj).status()?.success() {
+        return Err("native encoder probe archive failed".into());
+    }
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=pico_probe");
+    println!("cargo:rustc-link-lib=stdc++");
+    println!("cargo:rustc-link-lib=dl");
+    println!("cargo:rustc-cfg=native_encoder_probe");
     Ok(())
 }
 

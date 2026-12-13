@@ -674,7 +674,8 @@ pub async fn start_server_runtime(
         codec: cfg.codec,
         ten_bit: cfg.effective_bit_depth() == 10,
     };
-    (cfg.encoder_backend, cfg.encoder_gpu) = crate::media::encoder_probe::resolve_for_format(
+    let mut resolver = crate::media::encoder_probe::Resolver::default();
+    (cfg.encoder_backend, cfg.encoder_gpu) = resolver.resolve_for_format(
         cfg.encoder_backend,
         cfg.encoder_gpu.as_deref(),
         runtime_fmt,
@@ -684,7 +685,7 @@ pub async fn start_server_runtime(
             codec: cfg.codec,
             ten_bit: cfg.qsv_color.ten_bit(sel.backend, cfg.codec, true),
         };
-        let (backend, gpu) = crate::media::encoder_probe::resolve_for_format(
+        let (backend, gpu) = resolver.resolve_for_format(
             sel.backend,
             sel.gpu.as_deref(),
             desktop_fmt,
@@ -694,7 +695,7 @@ pub async fn start_server_runtime(
         sel.gpu = gpu;
     }
     if let Some(ref mut vr_sel) = cfg.vr_encoder {
-        let (backend, gpu) = crate::media::encoder_probe::resolve_for_format(
+        let (backend, gpu) = resolver.resolve_for_format(
             vr_sel.backend,
             vr_sel.gpu.as_deref(),
             runtime_fmt,
@@ -703,7 +704,7 @@ pub async fn start_server_runtime(
         vr_sel.backend = backend;
         vr_sel.gpu = gpu;
     } else if cfg.encoder_routing == crate::media::gpu::EncoderRouting::Nearest {
-        let (backend, gpu) = crate::media::encoder_probe::resolve_for_format(
+        let (backend, gpu) = resolver.resolve_for_format(
             crate::media::encoder::EncoderBackend::Auto,
             None,
             runtime_fmt,
