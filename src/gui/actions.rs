@@ -726,6 +726,48 @@ impl Gui {
     // ---- Per-frame ---------------------------------------------------------------------
 
     /// Pull live state and background results. Runs at the start of every frame.
+    pub fn calibrate_flick(&mut self, side: usize) {
+        if self.flick_calibration.is_some() {
+            self.flick_calibration = None;
+            self.toast(self.t("已取消测量", "Measurement cancelled").to_owned(), false);
+        } else if !self.demo && (self.core.handle.is_none() || self.st.desktop_peer().is_none()) {
+            self.toast(self.t("请先连接头显并开启桌面串流", "Connect a headset and stream the desktop first").to_owned(), false);
+            return;
+        } else {
+            self.flick_calibration = Some(pico_connect_linux::desktop::input::FlickCalibration::new(side));
+        }
+        if let Some(h) = &self.core.handle { h.set_desktop_input(&self.cfg, self.flick_calibration.clone()); }
+    }
+
+    fn sync_desktop_input(&mut self) {
+        let mut changed = false;
+        if let Some(cal) = &self.flick_calibration {
+            let enabled = self.cfg.desktop_input_tuning.as_ref().is_some_and(|t| t.stick_flick[cal.side]);
+            if !enabled || (!self.demo && (self.core.handle.is_none() || self.st.desktop_peer().is_none())) {
+                self.flick_calibration = None;
+                self.toast(self.t("桌面或摇杆已停用，测量取消", "Desktop or flicks disabled; measurement cancelled").to_owned(), false);
+                changed = true;
+            } else if let (Some([out, back]), Some(limit)) = (cal.measured_ms(), cal.suggested_ms()) {
+                self.cfg.desktop_input_tuning.as_mut().unwrap().stick_flick_limits_ms = limit;
+                self.flick_calibration = None;
+                self.toast(format!("{} {out} → {} ms · {} {back} → {} ms", self.t("拨出", "Out"), limit[0], self.t("回中", "Back"), limit[1]), true);
+                changed = true;
+            } else if cal.expired() {
+                self.flick_calibration = None;
+                self.toast(self.t("测量超时：未收到完整拨动，原时限不变", "Timed out without a complete flick; window unchanged").to_owned(), false);
+                changed = true;
+            }
+        }
+        if let Some(base) = &mut self.service_settings {
+            if base.desktop_input_tuning != self.cfg.desktop_input_tuning || base.back_button_key != self.cfg.back_button_key {
+                base.desktop_input_tuning.clone_from(&self.cfg.desktop_input_tuning);
+                base.back_button_key = self.cfg.back_button_key;
+                changed = true;
+            }
+        }
+        if changed && let Some(h) = &self.core.handle { h.set_desktop_input(&self.cfg, self.flick_calibration.clone()); }
+    }
+
     pub fn tick(&mut self, now: f64) {
         self.now = now;
         while let Ok(ev) = self.core.rx.try_recv() {
@@ -769,6 +811,7 @@ impl Gui {
         }
         // Auto detection can change the protocol when a headset connects.
         self.ensure_visible_page();
+        self.sync_desktop_input();
         crate::pages::encoder_picker::stop_if_inactive(self);
         if self.st.displays_revision != self.displays_rev {
             self.set_displays(self.st.displays.clone(), self.st.displays_revision);

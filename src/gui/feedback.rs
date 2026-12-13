@@ -66,11 +66,6 @@ impl Gui {
         {
             groups.push(self.t("多屏与触控", "Displays & touch"));
         }
-        if c.back_button_key != base.back_button_key
-            || c.desktop_input_tuning != base.desktop_input_tuning
-        {
-            groups.push(self.t("手柄与滚动", "Controller & scrolling"));
-        }
         groups
     }
 

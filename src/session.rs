@@ -35,6 +35,8 @@ use crate::desktop::cursor::CursorStyleObserver;
 use crate::desktop::display::{
     apply_os_display_layout, detect_displays, detect_logical_rects, set_pico_hmd_outputs_enabled,
 };
+use crate::desktop::input::FlickCalibration;
+pub(crate) type LiveDesktopInput = (Option<DesktopInputTuning>, Option<u16>, Option<FlickCalibration>);
 use crate::desktop::input::{CursorPolicy, DesktopInputTuning, TouchConfig, VirtualInputDevice, is_headset_keyboard, is_input_reset};
 use crate::desktop::pch_portal::PchEdge;
 use crate::desktop::virtual_display::VirtualDisplayManager;
@@ -1034,6 +1036,8 @@ pub struct PeerSession {
     haptic_rx: Option<broadcast::Receiver<ControllerVibrationEvent>>,
     tracking_cmd_rx: Option<broadcast::Receiver<TrackingControlCmd>>,
     tracking_cmd_tx: Option<broadcast::Sender<TrackingControlCmd>>,
+    desktop_input_rx: Option<watch::Receiver<LiveDesktopInput>>,
+    calibration: Option<FlickCalibration>,
     pch_input_rx: Option<broadcast::Receiver<InputDeviceEvent>>,
     /// True while PC's Wayland InputCapture holds the cursor and requested PCH handover to HMD.
     pch_requested_by_pc: bool,
@@ -1167,6 +1171,8 @@ impl PeerSession {
             haptic_rx,
             tracking_cmd_rx,
             tracking_cmd_tx: None,
+            desktop_input_rx: None,
+            calibration: None,
             pch_input_rx: None,
             pch_requested_by_pc: false,
             pch_keyboard_pending: Vec::new(),
@@ -1298,6 +1304,19 @@ impl PeerSession {
         self
     }
 
+    pub(crate) fn with_desktop_input(mut self, mut rx: watch::Receiver<LiveDesktopInput>) -> Self {
+        self.apply_desktop_input(rx.borrow_and_update().clone());
+        self.desktop_input_rx = Some(rx);
+        self
+    }
+
+    fn apply_desktop_input(&mut self, (tuning, back, calibration): LiveDesktopInput) {
+        self.input.configure_desktop_input(tuning.as_ref(), back, calibration.clone());
+        self.cfg.desktop_input_tuning = tuning;
+        self.cfg.back_button_key = back;
+        self.calibration = calibration;
+    }
+
     pub fn with_pch_input(mut self, pch_input_rx: broadcast::Receiver<InputDeviceEvent>) -> Self {
         self.pch_input_rx = Some(pch_input_rx);
         self
@@ -1386,13 +1405,10 @@ impl PeerSession {
             enabled: self.cfg.touch_enabled,
             output: self.cfg.touch_output.clone(),
         });
-        if let Some(tuning) = &self.cfg.desktop_input_tuning {
-            input.apply_input_tuning(tuning);
-        }
+        input.configure_desktop_input(self.cfg.desktop_input_tuning.as_ref(), self.cfg.back_button_key, self.calibration.clone());
         if let Some(policy) = self.cfg.cursor_policy {
             input.set_cursor_policy(policy);
         }
-        input.set_back_button_key(self.cfg.back_button_key);
         input.set_layout(&self.displays);
         if self.cfg.desktop_touch {
             input.switch_touch_mode(true, &self.displays);
@@ -1771,6 +1787,7 @@ impl PeerSession {
         panel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let mut haptic_rx = self.haptic_rx.take();
+        let mut desktop_input_rx = self.desktop_input_rx.take();
         let mut tracking_cmd_rx = self.tracking_cmd_rx.take();
         let mut vdisp_done_rx = self.vdisp_done_rx.take();
         let mut pch_input_rx = self.pch_input_rx.take();
@@ -1916,6 +1933,14 @@ impl PeerSession {
                             haptic_rx = None;
                         }
                     }
+                }
+                settings = async {
+                    let Some(rx) = &mut desktop_input_rx else { return std::future::pending().await; };
+                    rx.changed().await.ok()?;
+                    Some(rx.borrow_and_update().clone())
+                } => {
+                    if let Some(settings) = settings { self.apply_desktop_input(settings); }
+                    else { desktop_input_rx = None; }
                 }
                 tcmd = async {
                     if let Some(rx) = tracking_cmd_rx.as_mut() {
@@ -6966,6 +6991,8 @@ impl PeerSession {
             }
         }
         if stopped_any && self.active_desktop.is_empty() {
+            // The input timer is now disabled, so retire any held stick click here.
+            self.input.reset_joystick_scroll();
             self.pch_keyboard_pending.clear();
             self.keyboard_sources.clear();
             self.input.release_headset_keys();
@@ -7911,6 +7938,49 @@ mod refresh_cap_tests {
                 "{version}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn stick_flick_live_calibration_consumes_target_and_rebinds_without_reopening_input() {
+        use crate::desktop::input::{emulated_input, decode_reports, STICK_FIRST};
+        use std::io::Read;
+        let (mut session, _client, _rx) = loopback_stereo().await;
+        let (input, mut capture) = emulated_input();
+        session.input = input;
+        session.active_desktop.insert("1".into(), ActiveStreamGroup {
+            desktop_encoder: None, stop_tx: watch::channel(false).0, channels: vec![],
+        });
+        let cal = FlickCalibration::new(0);
+        let mut tuning = DesktopInputTuning { stick_flick: [true; 2], ..Default::default() };
+        let (tx, rx) = watch::channel((Some(tuning.clone()), None, Some(cal.clone())));
+        session = session.with_desktop_input(rx);
+        for (index, hand) in [SideType::KSideLeft, SideType::KSideRight, SideType::KSideLeft].into_iter().enumerate() {
+            if index == 2 {
+                assert_eq!(cal.measured_ms(), Some([300, 400]));
+                tuning.stick_flick_limits_ms = cal.suggested_ms().unwrap();
+                assert_eq!(tuning.stick_flick_limits_ms, [325, 425]);
+                tuning.set_binding(0, STICK_FIRST + 3, &[30]);
+                tx.send_replace((Some(tuning.clone()), None, None));
+                let rx = session.desktop_input_rx.as_mut().unwrap();
+                rx.changed().await.unwrap();
+                let settings = rx.borrow_and_update().clone();
+                session.apply_desktop_input(settings);
+            }
+            let (peak, end) = if index == 1 { (200, 450) } else { (300, 700) };
+            for (ms, joystick_x) in [(0, 0.), (peak, 0.91), (end, 0.)] {
+                let ev = ControllerButtonEvent {
+                    active: true, hand_side: hand as i32, timestamp_ms: 1 + index as i64 * 1000 + ms,
+                    joystick_x, ..Default::default()
+                };
+                let packet = EventMessage { contents: ev.encode_to_vec(), ..Default::default() };
+                session.dispatch_switch_event(event_types::CONTROLLER_BUTTON, &packet, None, 1).await.unwrap();
+            }
+        }
+        drop(session);
+        let mut buf = Vec::new();
+        capture.read_to_end(&mut buf).unwrap();
+        let keys: Vec<_> = decode_reports(&buf).filter(|e| e.0 == 1).collect();
+        assert_eq!(keys, [(1, 106, 1), (1, 106, 0), (1, 30, 1), (1, 30, 0)]);
     }
 
     #[tokio::test]
