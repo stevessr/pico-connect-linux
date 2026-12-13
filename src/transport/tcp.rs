@@ -161,9 +161,20 @@ fn is_tcp_congested(prev: Option<TcpInfoSnapshot>, cur: TcpInfoSnapshot) -> bool
 
 struct QueuedVideoPacket {
     pkt: TransportPacket,
+    mate: Option<TransportPacket>,
     enqueued_at: Instant,
     max_age: Duration,
     is_keyframe: bool,
+}
+
+impl QueuedVideoPacket {
+    fn packet_count(&self) -> usize {
+        1 + usize::from(self.mate.is_some())
+    }
+
+    fn payload_bytes(&self) -> usize {
+        self.pkt.payload.len() + self.mate.as_ref().map_or(0, |mate| mate.payload.len())
+    }
 }
 
 #[derive(Default)]
@@ -181,6 +192,8 @@ struct ChannelVideoState {
 struct VideoQueueInner {
     channels: HashMap<u8, ChannelVideoState>,
     rr_order: VecDeque<u8>,
+    // The left queue owns both packets. Write telemetry remains per wire channel.
+    stereo_channels: Option<[u8; 2]>,
     link: LinkSample,
 }
 
@@ -195,7 +208,7 @@ impl VideoQueueInner {
         let Some(state) = self.channels.get_mut(&channel) else {
             return (0, 0, 0);
         };
-        let count = state.items.len();
+        let count = state.items.iter().map(QueuedVideoPacket::packet_count).sum::<usize>();
         let oldest_ms = state
             .items
             .front()
@@ -210,6 +223,36 @@ impl VideoQueueInner {
         }
         (count, bytes, oldest_ms)
     }
+
+    fn clear_stereo_binding(&mut self) {
+        if let Some([left, right]) = self.stereo_channels.take() {
+            self.clear_channel(left, true);
+            self.clear_channel(right, true);
+        }
+    }
+}
+
+fn stereo_fits_per_eye(state: &ChannelVideoState, incoming: [usize; 2]) -> bool {
+    // At most four pending pairs. Apply the original independent per-eye
+    // budgets without keeping duplicate counters or separate eye queues.
+    let sizes = |item: &QueuedVideoPacket| {
+        [item.pkt.payload.len(), item.mate.as_ref().map_or(0, |mate| mate.payload.len())]
+    };
+    let head = state.items.front().map_or([0; 2], sizes);
+    let mut totals = incoming;
+    for item in &state.items {
+        let [left, right] = sizes(item);
+        totals[0] += left;
+        totals[1] += right;
+    }
+    (0..2).all(|eye| {
+        let limit = if head[eye] > MAX_PER_CHANNEL_VIDEO_BYTES / 2 {
+            MAX_KEYFRAME_BYTES
+        } else {
+            MAX_PER_CHANNEL_VIDEO_BYTES
+        };
+        totals[eye] <= limit
+    })
 }
 
 /// Per-channel round-robin bounded lossy video queue supporting `DropQueuedMediaData`-style
@@ -244,6 +287,67 @@ impl QueuedVideoQueue {
         self.push_internal(pkt, is_keyframe, true, None, false)
     }
 
+    /// Admit and dequeue direct SteamVR eyes as one unit, but keep separate wire packets.
+    fn push_stereo_pair(&self, pair: [TransportPacket; 2], keyframe: bool, fps: u32) -> bool {
+        let [left, right] = pair;
+        let channels = [left.channel, right.channel];
+        if self.closed.load(Ordering::Acquire) || channels.contains(&0) || channels[0] == channels[1] {
+            return false;
+        }
+        let mut q = self.inner.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        if q.stereo_channels != Some(channels) {
+            q.clear_stereo_binding();
+            // A channel can be recycled on renegotiation. Discard its old queue.
+            q.clear_channel(channels[0], true);
+            q.clear_channel(channels[1], true);
+            // Forget any prior desktop/fallback gate on the secondary channel.
+            q.channels.insert(channels[1], ChannelVideoState::default());
+            q.stereo_channels = Some(channels);
+            q.channels.entry(channels[0]).or_default().awaiting_keyframe = true;
+        }
+        let st = q.channels.entry(channels[0]).or_default();
+        st.keyframe_gated = true;
+        st.native_desktop = false;
+        let sizes = [left.payload.len(), right.payload.len()];
+        let accepted = if keyframe {
+            sizes.iter().all(|&bytes| bytes <= MAX_KEYFRAME_BYTES)
+        } else {
+            !st.awaiting_keyframe && st.items.len() < MAX_PER_CHANNEL_VIDEO_PACKETS
+                && stereo_fits_per_eye(st, sizes)
+        };
+        if !accepted {
+            // The rejected pair breaks *future* references only. Keep the
+            // decodable prefix (especially the recovery IDR) while it is fresh.
+            st.dropped = st.dropped.saturating_add(2);
+            st.awaiting_keyframe = true;
+            self.overflowed.store(true, Ordering::Release);
+            return false;
+        }
+        if keyframe {
+            st.items.clear();
+            st.total_bytes = 0;
+            st.awaiting_keyframe = false;
+        }
+        st.total_bytes += sizes[0] + sizes[1];
+        st.items.push_back(QueuedVideoPacket {
+            pkt: left,
+            mate: Some(right),
+            enqueued_at: Instant::now(),
+            // Four refresh intervals match the depth limit. Do not replay
+            // a 100 ms backlog to a 90/120 Hz headset after a Wi-Fi stall.
+            max_age: Duration::from_micros((4_000_000 / u64::from(fps.clamp(30, 144)))
+                .clamp(40_000, 100_000)),
+            is_keyframe: keyframe,
+        });
+        q.ensure_rr(channels[0]);
+        drop(q);
+        self.notify.notify_one();
+        true
+    }
+
     fn push_desktop_frame(&self, pkt: TransportPacket, is_keyframe: bool, low_buffer_fps: Option<u32>, native: bool) -> bool {
         self.push_internal(pkt, is_keyframe, true, low_buffer_fps.map(desktop_frame_age), native)
     }
@@ -256,6 +360,9 @@ impl QueuedVideoQueue {
         let sz = pkt.payload.len();
         let now = Instant::now();
         let mut g = self.inner.lock().unwrap();
+        if g.stereo_channels.is_some_and(|pair| pair.contains(&ch)) {
+            g.clear_stereo_binding();
+        }
         let state = g.channels.entry(ch).or_default();
         // A binding may be reused by another encoder. Reading feedback must
         // never turn a VR/FFmpeg channel into a self-recovering native desktop.
@@ -284,6 +391,7 @@ impl QueuedVideoQueue {
             state.total_bytes += sz;
             state.items.push_back(QueuedVideoPacket {
                 pkt,
+                mate: None,
                 enqueued_at: now,
                 max_age: STALE_VIDEO_AGE,
                 is_keyframe: true,
@@ -335,6 +443,7 @@ impl QueuedVideoQueue {
         state.total_bytes += sz;
         state.items.push_back(QueuedVideoPacket {
             pkt,
+            mate: None,
             enqueued_at: now,
             max_age: desktop_age.unwrap_or(STALE_VIDEO_AGE),
             is_keyframe: false,
@@ -352,7 +461,7 @@ impl QueuedVideoQueue {
             let ch = g.rr_order.pop_front()?;
             let item_opt = g.channels.get_mut(&ch).and_then(|st| {
                 let item = st.items.pop_front()?;
-                st.total_bytes = st.total_bytes.saturating_sub(item.pkt.payload.len());
+                st.total_bytes = st.total_bytes.saturating_sub(item.payload_bytes());
                 Some(item)
             });
             if let Some(item) = item_opt {
@@ -386,8 +495,13 @@ impl QueuedVideoQueue {
 
     fn purge_channels(&self, include_native: bool) -> (usize, usize, u64) {
         let mut g = self.inner.lock().unwrap();
-        let keys: Vec<u8> = g.channels.iter().filter_map(|(&ch, s)|
-            (include_native || !s.native_desktop).then_some(ch)).collect();
+        let keys: Vec<u8> = g.channels.iter().filter_map(|(&ch, s)| {
+            // TCP_INFO describes the past interval. The age check already
+            // evicted stale pairs; a retransmit spike alone must not discard a
+            // freshly queued recovery pair and force another large IDR.
+            let stereo = g.stereo_channels.is_some_and(|pair| pair[0] == ch);
+            (include_native || !(s.native_desktop || stereo)).then_some(ch)
+        }).collect();
         let mut total_cnt = 0usize;
         let mut total_bytes = 0usize;
         let mut max_oldest = 0u64;
@@ -404,13 +518,22 @@ impl QueuedVideoQueue {
 
     // A popped frame was discarded before writing: even if the queue is now empty,
     // the next inter-frame depends on the dropped frame. Gate only this channel.
-    fn purge_after_dropped_frame(&self, channel: u8) -> (usize, usize, u64, bool) {
+    fn purge_after_dropped_frame(&self, channel: u8, count: usize) -> (usize, usize, u64, bool) {
         let mut g = self.inner.lock().unwrap();
+        // A new IDR could arrive between try_pop and this lock. It does
+        // not depend on the discarded frame. Do not erase its new GOP.
+        if count == 2
+            && let Some(st) = g.channels.get_mut(&channel)
+            && st.items.front().is_some_and(|p| p.is_keyframe)
+        {
+            st.dropped = st.dropped.saturating_add(count as u64);
+            return (0, 0, 0, false);
+        }
         let dropped = g.clear_channel(channel, true);
         let mut native = false;
         if let Some(state) = g.channels.get_mut(&channel) {
             state.awaiting_keyframe = state.keyframe_gated;
-            state.dropped = state.dropped.saturating_add(1);
+            state.dropped = state.dropped.saturating_add(count as u64);
             native = state.native_desktop;
         }
         g.rr_order.retain(|&ch| ch != channel);
@@ -491,6 +614,15 @@ impl QueuedVideoQueue {
             };
             f.written = if i == 0 { s.recent.frames } else { f.written.min(s.recent.frames) };
             f.delayed = f.delayed.max(s.recent.delayed);
+            // A single-channel keyframe request for the right eye must
+            // also observe the pair gate, without counting drops twice.
+            let s = match g.stereo_channels {
+                Some([left, right]) if *ch == right => {
+                    if channels.contains(&left) { continue; }
+                    &g.channels[&left]
+                }
+                _ => s,
+            };
             f.dropped = f.dropped.saturating_add(s.dropped);
             f.pending_frames = f.pending_frames.max(s.items.len());
             f.needs_idr |= s.awaiting_keyframe;
@@ -719,6 +851,29 @@ impl PeerSender {
             ),
         };
         self.account_video(channel, len, accepted)
+    }
+
+    pub(crate) fn try_send_stereo_pair(
+        &self, left: (u8, Bytes), right: (u8, Bytes), keyframe: bool, fps: u32,
+    ) -> bool {
+        let pair = [TransportPacket {channel: left.0, payload: left.1}, TransportPacket {channel: right.0, payload: right.1}];
+        if pair[0].channel == 0 || pair[1].channel == 0 || pair[0].channel == pair[1].channel {
+            return false;
+        }
+        for pkt in &pair { Self::dump_video_packet(pkt.channel, &pkt.payload); }
+        let sizes = [(pair[0].channel, pair[0].payload.len()), (pair[1].channel, pair[1].payload.len())];
+        let accepted = match &self.video_tx {
+            VideoTx::Managed(q) => q.push_stereo_pair(pair, keyframe, fps),
+            VideoTx::Mpsc(tx) => match tx.try_reserve_many(2) {
+                Ok(permits) => {
+                    for (permit, pkt) in permits.zip(pair) { permit.send(pkt); }
+                    true
+                }
+                Err(_) => false,
+            },
+        };
+        for (channel, len) in sizes { self.account_video(channel, len, accepted); }
+        accepted
     }
 
     /// Non-blocking keyframe-aware send on the bounded video queue.
@@ -1167,6 +1322,9 @@ async fn run_writer_half(
     let mut last_purge: Option<Instant> = None;
     let mut session_closed = false;
 
+    // Once dequeued, finish both eyes on this connection, even across
+    // a purge. Keep control/audio priority between the two wire packets.
+    let mut pending_eye: Option<(TransportPacket, Instant)> = None;
     loop {
         let (pkt, video_since) = tokio::select! {
             biased;
@@ -1183,6 +1341,10 @@ async fn run_writer_half(
                     break;
                 }
             },
+            _ = std::future::ready(()), if pending_eye.is_some() => {
+                let (pkt, since) = pending_eye.take().unwrap();
+                (pkt, Some(since))
+            }
             // Never replay missed samples in a burst after a blocked socket write.
             _ = tcp_tick.tick() => {
                 tcp_tick.reset();
@@ -1246,13 +1408,13 @@ async fn run_writer_half(
             v = video_queue.pop_async() => match v {
                 Some(q) => {
                     if q.enqueued_at.elapsed() > q.max_age {
-                        let (extra, extra_bytes, _, global_resync) = video_queue.purge_after_dropped_frame(q.pkt.channel);
+                        let (extra, extra_bytes, _, global_resync) = video_queue.purge_after_dropped_frame(q.pkt.channel, q.packet_count());
                         let cooldown_ok = last_purge.is_none_or(|t| t.elapsed() >= TCP_PURGE_COOLDOWN);
                         if cooldown_ok && global_resync {
                             warn!(
                                 peer = %peer_addr,
-                                dropped = extra + 1,
-                                bytes = extra_bytes + q.pkt.payload.len(),
+                                dropped = extra + q.packet_count(),
+                                bytes = extra_bytes + q.payload_bytes(),
                                 oldest_age_ms = q.enqueued_at.elapsed().as_millis() as u64,
                                 "{}",
                                 crate::i18n::tr("[ABR] dropped stale video frame(s) & requesting keyframe", "[ABR] 已丢弃过期视频帧并请求关键帧")
@@ -1262,6 +1424,7 @@ async fn run_writer_half(
                         }
                         continue;
                     }
+                    pending_eye = q.mate.map(|mate| (mate, q.enqueued_at));
                     (q.pkt, Some(q.enqueued_at))
                 }
                 None => {
@@ -1689,6 +1852,140 @@ mod tests {
         assert_eq!(stream.peer_addr().unwrap(), addr);
     }
 
+    fn stereo_pair(left: u8, right: u8) -> [TransportPacket; 2] {
+        [
+            TransportPacket {
+                channel: left,
+                payload: Bytes::from_static(b"left"),
+            },
+            TransportPacket {
+                channel: right,
+                payload: Bytes::from_static(b"right"),
+            },
+        ]
+    }
+
+    #[test]
+    fn stereo_queue_rejection_never_enqueues_only_one_eye() {
+        let q = QueuedVideoQueue::new();
+        assert!(!q.push_stereo_pair(stereo_pair(1, 2), false, 90));
+        assert!(q.push_stereo_pair(stereo_pair(1, 2), true, 90));
+        let initial_drops = q.feedback(&[1, 2]).dropped;
+        for _ in 1..MAX_PER_CHANNEL_VIDEO_PACKETS {
+            assert!(q.push_stereo_pair(stereo_pair(1, 2), false, 90));
+        }
+        assert!(!q.push_stereo_pair(stereo_pair(1, 2), false, 90));
+        assert!(q.feedback(&[2]).needs_idr);
+        assert_eq!(q.feedback(&[1, 2]).dropped, initial_drops + 2);
+        assert_eq!(q.purge_channels(false).0, 0);
+        assert!(q.try_pop().unwrap().is_keyframe);
+        assert!(!q.push_stereo_pair(stereo_pair(1, 2), false, 90));
+        assert!(q.push_stereo_pair(stereo_pair(1, 2), true, 90));
+        let pair = q.try_pop().unwrap();
+        assert!(pair.is_keyframe);
+        assert_eq!(pair.pkt.channel, 1);
+        assert_eq!(pair.mate.unwrap().channel, 2);
+        assert!(q.try_pop().is_none());
+    }
+
+    #[test]
+    fn stereo_purge_and_socket_change_require_a_new_idr() {
+        let q = QueuedVideoQueue::new();
+        assert!(q.push_stereo_pair(stereo_pair(1, 2), true, 90));
+        q.inner.lock().unwrap().channels.get_mut(&1).unwrap().items[0].enqueued_at =
+            Instant::now() - Duration::from_millis(65);
+        let (count, bytes, _, resync) = q.purge_if_stale(STALE_VIDEO_AGE);
+        assert_eq!((count, bytes, resync), (2, 9, true));
+        assert!(q.try_pop().is_none());
+        assert!(!q.push_stereo_pair(stereo_pair(1, 2), false, 90));
+
+        assert!(q.push_stereo_pair(stereo_pair(1, 2), true, 90));
+        let in_flight = q.try_pop().unwrap();
+        assert_eq!(in_flight.packet_count(), 2);
+        // Reconnect after both eyes were pulled from the queue, but potentially
+        // before both reached the wire; the empty queue still needs a keyframe.
+        q.reset_after_reconnect();
+        assert!(!q.push_stereo_pair(stereo_pair(1, 2), false, 90));
+        assert!(q.push_stereo_pair(stereo_pair(1, 2), true, 90));
+        assert!(q.try_pop().unwrap().is_keyframe);
+    }
+
+    #[test]
+    fn stereo_byte_budget_is_independent_for_each_eye() {
+        let q = QueuedVideoQueue::new();
+        let [left, mut right] = stereo_pair(1, 2);
+        right.payload = Bytes::from(vec![0; MAX_PER_CHANNEL_VIDEO_BYTES + 1]);
+        assert!(q.push_stereo_pair([left, right.clone()], true, 90));
+
+        let [left, _] = stereo_pair(1, 2);
+        assert!(!q.push_stereo_pair([left, right], false, 90));
+        assert!(q.try_pop().unwrap().is_keyframe);
+        assert!(q.push_stereo_pair(stereo_pair(1, 2), true, 90));
+        assert_eq!(q.purge_after_dropped_frame(1, 2), (0, 0, 0, false));
+        assert_eq!(q.try_pop().unwrap().packet_count(), 2);
+    }
+
+    #[test]
+    fn stereo_rebind_drops_old_pairs_without_flushing_unrelated_video() {
+        let q = QueuedVideoQueue::new();
+        assert!(q.push_stereo_pair(stereo_pair(1, 2), true, 90));
+        assert!(q.push_frame(
+            TransportPacket {
+                channel: 5,
+                payload: Bytes::new()
+            },
+            true
+        ));
+        assert!(!q.push_stereo_pair(stereo_pair(1, 3), false, 90));
+        assert!(q.push_stereo_pair(stereo_pair(1, 3), true, 90));
+        let pair = q.try_pop().unwrap();
+        assert_eq!(pair.pkt.channel, 1);
+        assert_eq!(pair.mate.unwrap().channel, 3);
+        assert_eq!(q.try_pop().unwrap().pkt.channel, 5);
+        assert!(q.try_pop().is_none());
+    }
+
+    #[tokio::test]
+    async fn stereo_writer_keeps_two_wire_packets_and_control_priority() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let (_, write_half) = server.into_split();
+        let (ctrl, ctrl_rx) = mpsc::channel(4);
+        ctrl.send(TransportPacket {
+            channel: 7,
+            payload: Bytes::from_static(b"control"),
+        })
+        .await
+        .unwrap();
+        let queue = Arc::new(QueuedVideoQueue::new());
+        assert!(queue.push_stereo_pair(stereo_pair(1, 2), true, 90));
+        let (resync, _resync_rx) = watch::channel(0);
+        let (cancel, cancel_rx) = watch::channel(false);
+        let writer = tokio::spawn(run_writer_half(
+            write_half,
+            ctrl_rx,
+            queue,
+            resync,
+            cancel_rx,
+            "test".into(),
+        ));
+        let mut expected = BytesMut::new();
+        encode_packet(7, b"control", &mut expected).unwrap();
+        encode_packet(1, b"left", &mut expected).unwrap();
+        encode_packet(2, b"right", &mut expected).unwrap();
+        let mut actual = vec![0; expected.len()];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut actual))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&expected[..], actual);
+        cancel.send(true).unwrap();
+        assert!(!writer.await.unwrap().1);
+    }
+
     #[test]
     fn feedback_is_read_only_and_stereo_uses_the_slower_eye() {
         let q = QueuedVideoQueue::new();
@@ -1827,7 +2124,7 @@ mod tests {
         assert!(q.push_frame(pkt(3), true));
         assert!(q.push_frame(pkt(4), true));
         assert_eq!(q.try_pop().unwrap().pkt.channel, 3);
-        assert_eq!(q.purge_after_dropped_frame(3).0, 0);
+        assert_eq!(q.purge_after_dropped_frame(3, 1).0, 0);
         assert!(!q.push_frame(pkt(3), false));
         assert!(q.push_frame(pkt(4), false));
         assert!(q.take_overflowed());
@@ -1851,7 +2148,7 @@ mod tests {
         assert_eq!(q.try_pop().unwrap().pkt.channel, 4);
         assert!(!q.take_overflowed());
         assert!(q.push_desktop_frame(pkt(3), true, Some(90), true));
-        assert!(!q.purge_after_dropped_frame(3).3);
+        assert!(!q.purge_after_dropped_frame(3, 1).3);
         assert!(q.feedback(&[3]).needs_idr);
         assert!(!q.take_overflowed());
     }
