@@ -318,22 +318,29 @@ pub async fn resolve_for_format(
 }
 
 #[cfg(all(native_encoder_probe, native_desktop))]
-async fn desktop_vulkan(pci: &str) -> bool {
+pub(crate) fn cuda_uuid(pci: &str) -> Option<[u8; 16]> {
     use std::ffi::{CString, c_char};
     unsafe extern "C" {
         fn pico_cuda_device_uuid(pci_id: *const c_char, out: *mut u8) -> bool;
     }
-    let Ok(id) = CString::new(pci) else { return false };
+    let id = CString::new(pci).ok()?;
+    let mut uuid = [0u8; 16];
+    (unsafe { pico_cuda_device_uuid(id.as_ptr(), uuid.as_mut_ptr()) } && uuid != [0;16]).then_some(uuid)
+}
+
+#[cfg(all(not(native_encoder_probe), native_desktop))]
+pub(crate) fn cuda_uuid(_: &str) -> Option<[u8; 16]> { None }
+
+#[cfg(all(native_encoder_probe, native_desktop))]
+async fn desktop_vulkan(pci: &str) -> bool {
+    let id = pci.to_owned();
     // Optional and isolated: a slow Vulkan loader must not erase valid NVENC
     // formats, stall stream startup, or spawn more workers on repeated scans.
     static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let Ok(permit) = GATE.try_acquire() else { return false };
     let scan = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let mut uuid = [0u8; 16];
-        if !unsafe { pico_cuda_device_uuid(id.as_ptr(), uuid.as_mut_ptr()) } {
-            return false;
-        }
+        let Some(uuid) = cuda_uuid(&id) else { return false };
         match crate::desktop::vulkan_nv12::VulkanNv12Context::probe(uuid) {
             Ok(()) => true,
             Err(err) => {

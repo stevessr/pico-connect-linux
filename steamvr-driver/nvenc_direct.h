@@ -95,8 +95,15 @@ public:
               int& ext_mem_fd, uint64_t ext_mem_size, uint64_t buf_size,
               uint32_t eye_w, uint32_t eye_h, uint32_t fps,
               uint32_t codec, uint32_t per_eye_bitrate_kbps,
-              std::string* err_out = nullptr, uint32_t desktop_pitch = 0, bool desktop_limited = false, uint32_t stereo_nv12_pitch = 0) {
+              std::string* err_out = nullptr, uint32_t desktop_pitch = 0, bool desktop_limited = false, uint32_t stereo_nv12_pitch = 0,
+              NV_ENC_BUFFER_FORMAT packed = NV_ENC_BUFFER_FORMAT_UNDEFINED) {
         Shutdown();
+        desktop_rgb_ = packed;
+        if (packed && ((packed != NV_ENC_BUFFER_FORMAT_ARGB && packed != NV_ENC_BUFFER_FORMAT_ABGR) ||
+            !desktop_limited || ext_mem_fd >= 0 || stereo_nv12_pitch ||
+            (codec != kCodecH264 && codec != kCodecH265) || !eye_w || !eye_h ||
+            ((eye_w | eye_h) & 1) || eye_w > 8192 || eye_h > 8192 ||
+            desktop_pitch < eye_w * 4 || desktop_pitch > 65536 || desktop_pitch % 4)) return false;
         desktop_pitch_ = desktop_pitch;
         desktop_limited_ = desktop_pitch != 0 && desktop_limited;
         stereo_nv12_pitch_ = desktop_pitch ? 0u : stereo_nv12_pitch;
@@ -155,25 +162,36 @@ public:
             return fail("cuCtxCreate_v2 failed");
         }
 
-        // Import Vulkan OPAQUE_FD device-local buffer into CUDA VRAM (zero-copy!)
-        CUDA_EXTERNAL_MEMORY_HANDLE_DESC hd{};
-        hd.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD;
-        hd.handle.fd = ext_mem_fd;
-        hd.size = ext_mem_size;
-        hd.flags = 1u; // CUDA dedicated external memory (both Vulkan exporters use dedicated allocations)
-        if (pfn_cu_import_ext_mem_(&ext_mem_, &hd) != CUDA_SUCCESS) {
-            PopCtx();
-            return fail("cuImportExternalMemory(OPAQUE_FD) failed");
-        }
-        ext_mem_fd = -1; // CUDA now owns the fd
+        if (desktop_rgb_) {
+            // Dedicated, reusable GPU input. This is an upload, not a DMA-BUF import.
+            const auto alloc = reinterpret_cast<CUresult (*)(CUdeviceptr*,size_t)>(
+                ::dlsym(cuda_lib_, "cuMemAlloc_v2"));
+            buf_size = uint64_t(desktop_pitch_) * eye_h;
+            if (!alloc || alloc(&dev_ptr_, size_t(buf_size)) != CUDA_SUCCESS || !dev_ptr_) {
+                PopCtx();
+                return fail("packed desktop allocation failed");
+            }
+        } else {
+            // Import Vulkan OPAQUE_FD device-local buffer into CUDA VRAM (zero-copy!)
+            CUDA_EXTERNAL_MEMORY_HANDLE_DESC hd{};
+            hd.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD;
+            hd.handle.fd = ext_mem_fd;
+            hd.size = ext_mem_size;
+            hd.flags = 1u; // CUDA dedicated external memory (both Vulkan exporters use dedicated allocations)
+            if (pfn_cu_import_ext_mem_(&ext_mem_, &hd) != CUDA_SUCCESS) {
+                PopCtx();
+                return fail("cuImportExternalMemory(OPAQUE_FD) failed");
+            }
+            ext_mem_fd = -1; // CUDA now owns the fd
 
-        CUDA_EXTERNAL_MEMORY_BUFFER_DESC bd{};
-        bd.offset = 0;
-        bd.size = buf_size;
-        bd.flags = 0;
-        if (pfn_cu_ext_mem_map_buf_(&dev_ptr_, ext_mem_, &bd) != CUDA_SUCCESS || dev_ptr_ == 0) {
-            PopCtx();
-            return fail("cuExternalMemoryGetMappedBuffer failed");
+            CUDA_EXTERNAL_MEMORY_BUFFER_DESC bd{};
+            bd.offset = 0;
+            bd.size = buf_size;
+            bd.flags = 0;
+            if (pfn_cu_ext_mem_map_buf_(&dev_ptr_, ext_mem_, &bd) != CUDA_SUCCESS || dev_ptr_ == 0) {
+                PopCtx();
+                return fail("cuExternalMemoryGetMappedBuffer failed");
+            }
         }
 
         // Load NVENC 12.1 function table
@@ -185,7 +203,7 @@ public:
         }
 
         const uint32_t nv12_pitch = desktop_pitch_ ? desktop_pitch_ : stereo_nv12_pitch_;
-        const uint64_t eye_stride_bytes = nv12_pitch ? uint64_t(nv12_pitch) * eye_h * 3 / 2 : uint64_t(eye_w) * eye_h * 4;
+        const uint64_t eye_stride_bytes = desktop_rgb_ ? buf_size : nv12_pitch ? uint64_t(nv12_pitch) * eye_h * 3 / 2 : uint64_t(eye_w) * eye_h * 4;
         const int session_count = desktop_pitch_ ? 1 : 2;
         if (buf_size < eye_stride_bytes * session_count) {
             PopCtx();
@@ -420,6 +438,7 @@ public:
     // CUDA context and NVENC session. Both slots can be converted directly.
     // Consumes fd on successful CUDA import, even if registration later fails.
     bool EnableDesktopExternalSlot(int& fd, uint64_t allocation, uint64_t bytes) {
+        if (desktop_rgb_) return false;
         if (!ready_ || !desktop_pitch_ || snapshot_ptr_ || fd<0 ||
             bytes!=uint64_t(desktop_pitch_)*height_*3/2 ||
             bytes>64u*1024u*1024u || allocation<bytes || !PushCtx()) return false;
@@ -448,6 +467,7 @@ public:
     // A second registered input in the same session, owned by the reader.
     // Compatibility fallback for devices that cannot import another allocation.
     bool EnableDesktopSnapshot() {
+        if (desktop_rgb_) return false;
         if (!ready_ || !desktop_pitch_ || snapshot_ptr_ || !PushCtx()) return false;
         auto alloc=reinterpret_cast<CUresult (*)(CUdeviceptr*,size_t)>(::dlsym(cuda_lib_,"cuMemAlloc_v2"));
         snapshot_copy_=reinterpret_cast<decltype(snapshot_copy_)>(::dlsym(cuda_lib_,"cuMemcpyDtoD_v2"));
@@ -468,12 +488,25 @@ public:
         PopCtx();return rc==CUDA_SUCCESS && synced==CUDA_SUCCESS;
     }
 
+    // Serial RGB path: WithDesktopBitstream retires its mapping before the
+    // next upload. Complete the transfer before NVENC or source recycling.
+    bool UploadDesktopRgb(const uint8_t* pixels, size_t len) {
+        if (!desktop_rgb_ || !ready_ || !pixels || len != size_t(desktop_pitch_) * height_ ||
+            !PushCtx()) return false;
+        const auto upload = reinterpret_cast<CUresult (*)(CUdeviceptr,const void*,size_t)>(
+            ::dlsym(cuda_lib_, "cuMemcpyHtoD_v2"));
+        const auto sync = reinterpret_cast<CUresult (*)()>(::dlsym(cuda_lib_, "cuCtxSynchronize"));
+        const bool ok = upload && sync && upload(dev_ptr_, pixels, len) == CUDA_SUCCESS && sync() == CUDA_SUCCESS;
+        PopCtx();
+        return ok;
+    }
+
     // Optional native desktop kernel runs inside this encoder's existing CUDA
     // context and writes the same imported NV12 buffer. Never expose the
     // device pointer to a different context or allow VR callers to use it.
     template <typename Fn>
     int WithDesktopCuda(Fn&& fn, bool second=false) {
-        if (!ready_ || !desktop_pitch_ || (second && !snapshot_ext_mem_) || !PushCtx()) return -1;
+        if (desktop_rgb_ || !ready_ || !desktop_pitch_ || (second && !snapshot_ext_mem_) || !PushCtx()) return -1;
         struct PopGuard {
             DirectStereoNvenc* self;
             ~PopGuard() { self->PopCtx(); }
@@ -581,6 +614,7 @@ private:
         if (nv_fns_.nvEncMapInputResource(s.encoder, &map_params) != NV_ENC_SUCCESS)
             return false;
         pending.mapped = map_params.mappedResource;
+        if (desktop_rgb_ && map_params.mappedBufferFmt != desktop_rgb_) return false;
 
         NV_ENC_PIC_PARAMS pic{};
         pic.version = NV_ENC_PIC_PARAMS_VER;
@@ -712,6 +746,22 @@ private:
             codec_guid = NV_ENC_CODEC_H264_GUID;
         } else if (codec == kCodecAv1) {
             codec_guid = NV_ENC_CODEC_AV1_GUID;
+        }
+        if (desktop_rgb_) {
+            // Enumerations are session- and codec-specific, never inferred from GPU generation.
+            if (!nv_fns_.nvEncGetInputFormats || !nv_fns_.nvEncGetEncodeProfileGUIDs) return false;
+            NV_ENC_BUFFER_FORMAT formats[64]{};
+            GUID profiles[64]{};
+            uint32_t count = 0, nprofiles = 0;
+            if (nv_fns_.nvEncGetInputFormats(s.encoder, codec_guid, formats, 64, &count) != NV_ENC_SUCCESS ||
+                count > 64 || nv_fns_.nvEncGetEncodeProfileGUIDs(s.encoder, codec_guid, profiles, 64,
+                &nprofiles) != NV_ENC_SUCCESS || nprofiles > 64) return false;
+            const GUID profile = codec == kCodecH264 ? NV_ENC_H264_PROFILE_HIGH_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
+            bool input_ok = false, profile_ok = false;
+            for (uint32_t i = 0; i < count; ++i) input_ok |= formats[i] == desktop_rgb_;
+            for (uint32_t i = 0; i < nprofiles; ++i)
+                profile_ok |= std::memcmp(&profiles[i], &profile, sizeof(profile)) == 0;
+            if (!input_ok || !profile_ok) return false;
         }
         // P1 + ULTRA_LOW_LATENCY finishes 2x 1600x1600 HEVC eyes in ~3.8 ms (rock-solid 90.0 FPS);
         // P4 + Spatial AQ took ~9.7 ms for 2 eyes, blowing the 11.1 ms 90 Hz budget and dropping to 84 FPS.
@@ -854,7 +904,7 @@ private:
         reg.height = h;
         reg.pitch = desktop_pitch_ ? desktop_pitch_ : (stereo_nv12_pitch_ ? stereo_nv12_pitch_ : w * 4u);
         reg.resourceToRegister = reinterpret_cast<void*>(eye_ptr);
-        reg.bufferFormat = (desktop_pitch_ || stereo_nv12_pitch_) ? NV_ENC_BUFFER_FORMAT_NV12 : NV_ENC_BUFFER_FORMAT_ABGR;
+        reg.bufferFormat = desktop_rgb_ ? desktop_rgb_ : (desktop_pitch_ || stereo_nv12_pitch_) ? NV_ENC_BUFFER_FORMAT_NV12 : NV_ENC_BUFFER_FORMAT_ABGR;
         reg.bufferUsage = NV_ENC_INPUT_IMAGE;
         st = nv_fns_.nvEncRegisterResource(s.encoder, &reg);
         if (st != NV_ENC_SUCCESS) {
@@ -948,6 +998,7 @@ private:
     uint32_t bitrate_kbps_ = 0;
     uint32_t desktop_pitch_ = 0;
     uint32_t stereo_nv12_pitch_ = 0;
+    NV_ENC_BUFFER_FORMAT desktop_rgb_ = NV_ENC_BUFFER_FORMAT_UNDEFINED;
     bool desktop_limited_ = false;
 };
 
