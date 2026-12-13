@@ -333,6 +333,7 @@ pub(crate) fn spawn_bridge_at(
 
         let conn_gen = Arc::new(AtomicU64::new(0));
         let mut clients = tokio::task::JoinSet::new();
+        let (stop_clients, _) = watch::channel(false);
 
         loop {
             tokio::select! {
@@ -352,7 +353,7 @@ pub(crate) fn spawn_bridge_at(
                             let hap_c = haptic_tx.clone();
                             let conn_tx = driver_connected_tx.clone();
                             let gen_c = Arc::clone(&conn_gen);
-                            let mut conn_stop = stop_rx.clone();
+                            let mut conn_stop = stop_clients.subscribe();
 
                             clients.spawn(async move {
                                 let (mut reader, mut writer) = stream.into_split();
@@ -535,6 +536,7 @@ pub(crate) fn spawn_bridge_at(
             }
         }
         // Even an accept error must retire clients before the shared hub is reused.
+        stop_clients.send_replace(true);
         while clients.join_next().await.is_some() {}
         let _ = driver_connected_tx.send(false);
         if let Some(id) = bound_id
