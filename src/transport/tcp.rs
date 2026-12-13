@@ -27,6 +27,9 @@ use super::{CHANNEL_RECONNECT_HELLO, TransportPacket};
 #[cfg(target_os = "linux")]
 const TCP_NOTSENT_LOWAT: libc::c_int = 25;
 pub(crate) const NOTSENT_LOWAT_BYTES: u32 = 128 * 1024;
+// Do not start another complete video AU behind a large kernel backlog
+// while real-time PCM is active. Never interleave bytes inside a PICO packet.
+const AUDIO_VIDEO_UNSENT_LIMIT: u32 = 32 * 1024;
 #[cfg(target_os = "linux")]
 const TCP_USER_TIMEOUT: libc::c_int = 18;
 #[cfg(target_os = "linux")]
@@ -987,6 +990,10 @@ impl PeerSender {
         self.speaker.as_ref().map_or(0, |q| q.dropped())
     }
 
+    pub(crate) fn audio_expired(&self) -> u64 {
+        self.speaker.as_ref().map_or(0, |q| q.expired())
+    }
+
     pub fn try_send_audio(&self, channel: u8, payload: Bytes) -> Result<bool> {
         self.try_send_audio_at(self.audio_epoch(), channel, payload)
     }
@@ -1619,6 +1626,26 @@ fn diagnostic_dynamic_index(payload: &[u8]) -> Option<u32> {
     Some(u32::from_be_bytes(payload.first_chunk::<4>().copied()?))
 }
 
+fn video_can_start(audio_active: bool, unsent_bytes: u32) -> bool {
+    !audio_active || unsent_bytes <= AUDIO_VIDEO_UNSENT_LIMIT
+}
+
+async fn next_writable_video(
+    writer: &OwnedWriteHalf, raw_fd: i32, queue: &QueuedVideoQueue, speaker: &SpeakerQueue,
+) -> std::io::Result<Option<QueuedVideoPacket>> {
+    // This entire wait is inside the biased writer select. A newly ready
+    // RPC or PCM packet cancels it before we remove a video AU from its queue.
+    loop {
+        writer.writable().await?;
+        if video_can_start(speaker.recently_active(Instant::now()), tcp_unsent_bytes(raw_fd)) {
+            return Ok(queue.pop_async().await);
+        }
+        // Only poll while a backed-up socket actually needs to drain.
+        // No fixed delay on the healthy path, no busy spinning.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
 async fn run_writer_half(
     mut writer: OwnedWriteHalf,
     mut ctrl_rx: PriorityReceiver,
@@ -1639,8 +1666,10 @@ async fn run_writer_half(
     // a purge. Keep control/audio priority between the two wire packets.
     let mut pending_eye: Option<(TransportPacket, Instant)> = None;
     let mut last_video_write: [Option<Instant>; 256] = [None; 256];
+    let speaker = Arc::clone(&ctrl_rx.speaker);
+    let mut last_audio_write: Option<Instant> = None;
     loop {
-        let (pkt, video_since) = tokio::select! {
+        let (pkt, video_since, audio_since) = tokio::select! {
             biased;
             res = cancel_rx.changed() => {
                 if res.is_err() || *cancel_rx.borrow() {
@@ -1648,8 +1677,8 @@ async fn run_writer_half(
                 }
                 continue;
             }
-            c = ctrl_rx.recv() => match c {
-                Some(p) => (p, None),
+            c = ctrl_rx.recv_timed() => match c {
+                Some((p, at)) => (p, None, at),
                 None => {
                     session_closed = true;
                     break;
@@ -1657,7 +1686,7 @@ async fn run_writer_half(
             },
             _ = std::future::ready(()), if pending_eye.is_some() => {
                 let (pkt, since) = pending_eye.take().unwrap();
-                (pkt, Some(since))
+                (pkt, Some(since), None)
             }
             // Never replay missed samples in a burst after a blocked socket write.
             _ = tcp_tick.tick() => {
@@ -1719,8 +1748,8 @@ async fn run_writer_half(
                 }
                 continue;
             }
-            v = video_queue.pop_async() => match v {
-                Some(q) => {
+            v = next_writable_video(&writer, raw_fd, &video_queue, &speaker) => match v {
+                Ok(Some(q)) => {
                     if q.enqueued_at.elapsed() > q.max_age {
                         let (extra, extra_bytes, _, global_resync) = video_queue.purge_after_dropped_frame(q.pkt.channel, q.packet_count());
                         let cooldown_ok = last_purge.is_none_or(|t| t.elapsed() >= TCP_PURGE_COOLDOWN);
@@ -1739,10 +1768,14 @@ async fn run_writer_half(
                         continue;
                     }
                     pending_eye = q.mate.map(|mate| (mate, q.enqueued_at));
-                    (q.pkt, Some(q.enqueued_at))
+                    (q.pkt, Some(q.enqueued_at), None)
                 }
-                None => {
+                Ok(None) => {
                     session_closed = true;
+                    break;
+                }
+                Err(e) => {
+                    debug!(peer = %peer_addr, err = %e, "TCP socket readiness failed");
                     break;
                 }
             },
@@ -1765,7 +1798,7 @@ async fn run_writer_half(
             "{}", crate::i18n::tr("TCP TX", "TCP 发送")
         );
 
-        let write_started = video_since.map(|_| Instant::now());
+        let write_started = video_since.or(audio_since).map(|_| Instant::now());
         let write_res = tokio::select! {
             biased;
             res = cancel_rx.changed() => {
@@ -1780,6 +1813,18 @@ async fn run_writer_half(
         if let Err(e) = write_res {
             debug!(peer = %peer_addr, "{}", crate::tr_fmt!("TCP write error: {e}", "TCP 写入错误：{e}"));
             break;
+        }
+        if let Some(since) = audio_since {
+            let completed = Instant::now();
+            if tracing::enabled!(target: "pico_connect_linux::wire_audio", tracing::Level::TRACE) {
+                trace!(target: "pico_connect_linux::wire_audio",
+                    channel = pkt.channel, bytes = pkt.payload.len(),
+                    gap_us = ?last_audio_write.map(|last| completed.saturating_duration_since(last).as_micros() as u64),
+                    queue_us = write_started.unwrap_or(completed).saturating_duration_since(since).as_micros() as u64,
+                    write_us = completed.saturating_duration_since(write_started.unwrap_or(completed)).as_micros() as u64,
+                    unsent_bytes = tcp_unsent_bytes(raw_fd), "audio socket write completed");
+            }
+            last_audio_write = Some(completed);
         }
         if let Some(since) = video_since {
             let completed = Instant::now();
@@ -2726,6 +2771,14 @@ mod tests {
             assert_eq!(q.purge_if_stale(STALE_VIDEO_AGE).0, 1);
             assert_eq!(q.try_pop().unwrap().pkt.payload.as_ref(), &[8]);
         }
+    }
+
+    #[test]
+    fn video_admission_reserves_socket_headroom_for_active_audio() {
+        assert!(video_can_start(false, u32::MAX));
+        assert!(video_can_start(true, 0));
+        assert!(video_can_start(true, AUDIO_VIDEO_UNSENT_LIMIT));
+        assert!(!video_can_start(true, AUDIO_VIDEO_UNSENT_LIMIT + 1));
     }
 
     #[test]

@@ -649,6 +649,7 @@ async fn forward_speaker(
     let mut admitted = 0u64;
     let mut rejected = 0u64;
     let mut previous_drops = sender.audio_drops();
+    let mut previous_expired = sender.audio_expired();
     let mut window = std::time::Instant::now();
     loop {
         let epoch = sender.audio_epoch();
@@ -687,13 +688,17 @@ async fn forward_speaker(
         }
         if window.elapsed() >= std::time::Duration::from_secs(10) {
             let current = sender.audio_drops();
-            let dropped = current.wrapping_sub(previous_drops) + rejected;
+            let expired = sender.audio_expired();
+            let queue_dropped = current.wrapping_sub(previous_drops);
+            let age_dropped = expired.wrapping_sub(previous_expired);
+            let dropped = queue_dropped + rejected;
             if dropped > 0 {
-                warn!(channel = ch, admitted, dropped, queue_dropped = current.wrapping_sub(previous_drops), rejected, "{}", crate::i18n::tr("desktop audio frames dropped in the last 10 s", "过去 10 秒内发生桌面音频丢帧"));
+                warn!(channel = ch, admitted, dropped, queue_dropped, expired = age_dropped, overflow = queue_dropped.saturating_sub(age_dropped), rejected, "{}", crate::i18n::tr("desktop audio frames dropped in the last 10 s", "过去 10 秒内发生桌面音频丢帧"));
             } else {
                 debug!(channel = ch, admitted, "{}", crate::i18n::tr("desktop audio frames queued in the last 10 s", "过去 10 秒内入队的桌面音频帧"));
             }
             previous_drops = current;
+            previous_expired = expired;
             (admitted, rejected) = (0, 0);
             window = std::time::Instant::now();
         }

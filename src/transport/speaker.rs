@@ -23,6 +23,7 @@ struct PendingAudio {
     items: VecDeque<(Instant, TransportPacket)>,
     discontinuity: bool,
     last: Option<(u8, [i16; 2])>,
+    last_enqueued: Option<Instant>,
 }
 
 // On actual packet loss, soften the discontinuity between the last
@@ -66,6 +67,7 @@ pub(super) struct SpeakerQueue {
     ready: Notify,
     epoch: AtomicU64,
     dropped: AtomicU64,
+    expired: AtomicU64,
 }
 
 impl SpeakerQueue {
@@ -75,6 +77,15 @@ impl SpeakerQueue {
 
     pub(super) fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn expired(&self) -> u64 {
+        self.expired.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn recently_active(&self, now: Instant) -> bool {
+        self.pending.lock().unwrap().last_enqueued
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(100))
     }
 
     pub(super) fn reset(&self) {
@@ -94,7 +105,9 @@ impl SpeakerQueue {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
         let wake = q.items.is_empty();
-        q.items.push_back((Instant::now(), packet));
+        let now = Instant::now();
+        q.last_enqueued = Some(now);
+        q.items.push_back((now, packet));
         drop(q);
         if wake {
             self.ready.notify_one();
@@ -102,22 +115,28 @@ impl SpeakerQueue {
         true
     }
 
-    fn pop(&self, now: Instant) -> Option<TransportPacket> {
+    fn pop_timed(&self, now: Instant) -> Option<(TransportPacket, Instant)> {
         let mut q = self.pending.lock().unwrap();
         while let Some((at, mut packet)) = q.items.pop_front() {
             if now.saturating_duration_since(at) < MAX_AGE {
                 smooth_pcm_boundary(&mut packet, &mut q);
-                return Some(packet);
+                return Some((packet, at));
             }
             q.discontinuity = true;
+            self.expired.fetch_add(1, Ordering::Relaxed);
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
         None
     }
 
-    async fn recv(&self) -> TransportPacket {
+    #[cfg(test)]
+    fn pop(&self, now: Instant) -> Option<TransportPacket> {
+        self.pop_timed(now).map(|(packet, _)| packet)
+    }
+
+    async fn recv(&self) -> (TransportPacket, Instant) {
         loop {
-            if let Some(packet) = self.pop(Instant::now()) {
+            if let Some(packet) = self.pop_timed(Instant::now()) {
                 return packet;
             }
             // Exactly one writer. notify_one retains a permit if a push races this await.
@@ -135,10 +154,14 @@ pub(super) struct PriorityReceiver {
 
 impl PriorityReceiver {
     pub(super) async fn recv(&mut self) -> Option<TransportPacket> {
+        self.recv_timed().await.map(|(packet, _)| packet)
+    }
+
+    pub(super) async fn recv_timed(&mut self) -> Option<(TransportPacket, Option<Instant>)> {
         tokio::select! {
             biased;
-            packet = self.ctrl.recv() => packet,
-            packet = self.speaker.recv() => Some(packet),
+            packet = self.ctrl.recv() => packet.map(|p| (p, None)),
+            (packet, at) = self.speaker.recv() => Some((packet, Some(at))),
         }
     }
 }
@@ -235,8 +258,12 @@ mod tests {
         assert!(q.push(old, packet.clone()));
         assert!(q.pop(Instant::now() + MAX_AGE).is_none());
         assert_eq!(q.dropped(), 1);
+        assert_eq!(q.expired(), 1);
+        assert!(q.recently_active(Instant::now()));
+        assert!(!q.recently_active(Instant::now() + Duration::from_millis(100)));
         assert!(q.push(old, packet.clone()));
         q.reset();
+        assert!(!q.recently_active(Instant::now()));
         assert!(!q.push(old, packet.clone()));
         assert!(q.pop(Instant::now()).is_none());
         assert!(q.push(q.epoch(), packet));
