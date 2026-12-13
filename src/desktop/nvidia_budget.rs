@@ -116,14 +116,15 @@ pub(crate) fn nvml_uuid(uuid: [u8; 16]) -> String {
     result
 }
 
-fn parse_nvml_uuid(raw: &str) -> Option<[u8; 16]> {
+pub(crate) fn parse_nvml_uuid(raw: &str) -> Option<[u8; 16]> {
+    if !raw.is_ascii() || raw.len() != 40 { return None; }
     let hex: String = raw.strip_prefix("GPU-")?.chars().filter(|&c| c != '-').collect();
     if hex.len() != 32 { return None; }
     let mut out = [0u8; 16];
     for (i, slot) in out.iter_mut().enumerate() {
         *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
     }
-    Some(out)
+    (out != [0; 16] && nvml_uuid(out).eq_ignore_ascii_case(raw)).then_some(out)
 }
 
 #[derive(Debug, Clone)]
@@ -295,6 +296,9 @@ mod tests {
         assert_eq!(parse_nvml_uuid("GPU-5d1c41e4-618d-d7d1-eb3a-5045544c85f6"), Some([0x5d,0x1c,0x41,0xe4,0x61,0x8d,0xd7,0xd1,0xeb,0x3a,0x50,0x45,0x54,0x4c,0x85,0xf6]));
         assert_eq!(parse_nvml_uuid("MIG-00010203-0405-0607-0809-0a0b0c0d0e0f"), None);
         assert_eq!(parse_nvml_uuid("GPU-short"), None);
+        assert_eq!(parse_nvml_uuid("GPU-00000000-0000-0000-0000-000000000000"), None);
+        assert_eq!(parse_nvml_uuid("GPU-0001020-30405-0607-0809-0a0b0c0d0e0f"), None);
+        assert_eq!(parse_nvml_uuid("GPU-00010203-0405-0607-0809-0a0b0c0d0eé"), None);
     }
     #[test]
     fn vr_reserves_headroom_and_recovers_slowly() {
