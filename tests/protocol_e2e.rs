@@ -428,12 +428,18 @@ async fn run_handshake(device_name: &str) {
                     };
                     cc.channel = 91 + i as u32;
                 }
+                // Exercise omitted proto3 metadata only on 10.6.6 TCP. The
+                // fresh stream UUID remains mandatory for correlation.
+                if p4u {
+                    param.session_id.clear();
+                    param.video_streams[0].connection_config.as_mut().unwrap().direction = 0;
+                }
                 let ack = make_event_message(
                     event_types::SET_STREAMING_SESSION_PARAM_RESP,
                     &SetStreamingSessionParamResponse {
-                        request_id: sp.request_id,
-                        result: Some(Default::default()),
-                        content_type: sp.content_type,
+                        request_id: if p4u { Vec::new() } else { sp.request_id },
+                        result: (!p4u).then(Default::default),
+                        content_type: if p4u { 0 } else { sp.content_type },
                         session_param: Some(param),
                     },
                 );
