@@ -548,13 +548,16 @@ pub type StereoRgba = (Vec<u8>, Vec<u8>, i64, [f32; 2], [f32; 2]);
 
 impl SteamVrShmReader {
     pub fn open_or_create() -> anyhow::Result<Self> {
-        let path = shm_frame_path();
+        Self::open_path(&shm_frame_path())
+    }
+
+    pub(super) fn open_path(path: &std::path::Path) -> anyhow::Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&path)?;
+            .open(path)?;
         file.set_len(SHM_TOTAL_SIZE as u64)?;
         use std::os::fd::AsRawFd;
         let ptr = unsafe {

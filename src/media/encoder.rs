@@ -440,6 +440,19 @@ impl VideoFrameSplitter {
         }
     }
 
+    /// A short pipe read is not an HEVC packet boundary. Large QSV slices can
+    /// span many writes, even with -flush_packets 1. Wait for the next AU header
+    /// (one frame of lookahead) instead of emitting a truncated IDR or tile.
+    fn push_raw_pipe_read(&mut self, data: &[u8], short_read: bool, out: &mut Vec<Bytes>) {
+        self.push_into(data, out);
+        // Keep the existing single-frame H.264 request/response behavior.
+        if short_read && matches!(self, Self::AnnexB(s) if s.codec == VideoCodecType::KH264) {
+            while let Some(au) = self.flush_pending() {
+                out.push(au);
+            }
+        }
+    }
+
     pub fn has_pending(&self) -> bool {
         match self {
             Self::AnnexB(s) => s.has_pending(),
@@ -794,6 +807,13 @@ pub(crate) fn find_start_code(buf: &[u8], from: usize) -> Option<(usize, usize)>
     None
 }
 
+/// The VR decoder needs an actual HEVC IRAP, not just parameter sets.
+/// Keep the fast first-slice rejection for P pictures and desktop semantics.
+pub(crate) fn is_vr_keyframe_au(codec: VideoCodecType, au: &[u8]) -> bool {
+    is_keyframe_au(codec, au)
+        && (codec != VideoCodecType::KH265 || annexb_is_keyframe(codec, au) == Some(true))
+}
+
 /// Return true if an encoded Access Unit starts a keyframe / sync point (IDR / VPS+SPS).
 ///
 /// Used to hold back VR frames until the headset has a decodable picture (stream gating).
@@ -1002,6 +1022,11 @@ pub(crate) fn spawn_rate_controlled_encoder<M: Send + Sync + 'static>(
                         }
                     }
                     Some(()) = keyframe_rx.recv() => {
+                        // A fresh HEVC process is already producing an IDR. Repeated HMD
+                        // requests must not kill it before the first complete picture.
+                        if cfg.codec == VideoCodecType::KH265 && frames_emitted == 0 {
+                            continue;
+                        }
                         if last_kf_restart.elapsed() >= Duration::from_millis(250) {
                             debug!(encoder = enc_name, "{}", crate::i18n::tr("HMD keyframe requested -> restarting encoder for immediate IDR", "头显请求关键帧，正在重启编码器以立即生成 IDR"));
                             last_kf_restart = Instant::now();
@@ -1049,21 +1074,12 @@ pub(crate) fn spawn_rate_controlled_encoder<M: Send + Sync + 'static>(
                         match res {
                             Ok(0) => break,
                             Ok(n) => {
-                                splitter.push_into(&buf[..n], &mut aus);
+                                splitter.push_raw_pipe_read(&buf[..n], n < buf.len(), &mut aus);
                                 for au in aus.drain(..) {
                                     frames_emitted += 1;
                                     let meta = inflight_meta.pop_front();
                                     if encoded_tx.try_send((au, meta)).is_err() {
                                         debug!("{}", crate::i18n::tr("dropped encoded AU due to consumer backpressure", "下游处理不及，已丢弃编码后的访问单元"));
-                                    }
-                                }
-                                if n < buf.len() {
-                                    while let Some(au) = splitter.flush_pending() {
-                                        frames_emitted += 1;
-                                        let meta = inflight_meta.pop_front();
-                                        if encoded_tx.try_send((au, meta)).is_err() {
-                                            debug!("{}", crate::i18n::tr("dropped encoded AU due to consumer backpressure", "下游处理不及，已丢弃编码后的访问单元"));
-                                        }
                                     }
                                 }
                             }
@@ -1170,6 +1186,72 @@ mod tests {
         assert_eq!(aus.len(), 2);
         assert!(aus[0].starts_with(&[0, 0, 0, 1, 0x67]));
         assert!(aus[1].starts_with(&[0, 0, 0, 1, 0x41, 0x9A]));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg with libx265"]
+    async fn ffmpeg_hevc_startup_feedback_preserves_first_pose_and_idr() {
+        let cfg = VideoEncoderConfig {
+            width: 256,
+            height: 256,
+            codec: VideoCodecType::KH265,
+            backend: EncoderBackend::Software,
+            ..Default::default()
+        };
+        let (raw, raw_rx) = mpsc::channel(1);
+        let (encoded, mut output) = mpsc::channel(16);
+        let (kf, keyframes) = mpsc::channel(1);
+        let (stop, stop_rx) = watch::channel(false);
+        let (_rate, rate_rx) = watch::channel(cfg.bitrate_kbps);
+        spawn_rate_controlled_encoder(cfg, "rgb0", raw_rx, encoded, keyframes, stop_rx, rate_rx);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            raw.send((vec![80; 256 * 256 * 4], 1)).await.unwrap();
+            // Wait for the process to take frame 1, then request an IDR before
+            // feeding frame 2. Restarting here loses the first pose and picture.
+            drop(raw.reserve().await.unwrap());
+            kf.send(()).await.unwrap();
+            drop(kf.reserve().await.unwrap());
+            // libx265 can buffer multiple frames for worker threads.
+            for n in 2..=16 {
+                raw.send((vec![80; 256 * 256 * 4], n)).await.unwrap();
+            }
+            for n in 1..=3 {
+                let (au, pose) = output.recv().await.unwrap();
+                assert_eq!(pose, Some(n));
+                assert_eq!(is_vr_keyframe_au(VideoCodecType::KH265, &au), n == 1);
+            }
+            stop.send_replace(true);
+            while output.recv().await.is_some() {}
+        }).await.expect("HEVC encoder stalled");
+    }
+
+    #[test]
+    fn hevc_raw_pipe_preserves_fragmented_idr_tiles_and_pose_order() {
+        let mut idr = vec![0, 0, 0, 1, 0x40, 1, 12, 0, 0, 1, 0x42, 1, 1, 0, 0, 1, 0x44, 1, 1];
+        assert!(!is_vr_keyframe_au(VideoCodecType::KH265, &idr));
+        idr.extend_from_slice(&[0, 0, 1, 0x26, 1, 0x80]);
+        idr.resize(300_000, 0xAB);
+        idr.extend_from_slice(&[0, 0, 1, 0x26, 1, 0x01, 0xCD, 0, 0, 1, 0x50, 1, 0x11]);
+        let p = [0, 0, 0, 1, 0x02, 1, 0x80, 0x33];
+        for chunk in [4096, 65536, 256 * 1024] {
+            let mut splitter = VideoFrameSplitter::new(VideoCodecType::KH265);
+            let mut aus = Vec::new();
+            for part in idr.chunks(chunk) {
+                splitter.push_raw_pipe_read(part, part.len() < 256 * 1024, &mut aus);
+                assert!(aus.is_empty(), "released an incomplete frame");
+            }
+            // A start code split between reads must not consume a pose early.
+            splitter.push_raw_pipe_read(&p[..3], true, &mut aus);
+            assert!(aus.is_empty());
+            splitter.push_raw_pipe_read(&p[3..], true, &mut aus);
+            assert_eq!(aus.len(), 1);
+            assert_eq!(&aus[0][..], &idr);
+            assert!(is_vr_keyframe_au(VideoCodecType::KH265, &aus[0]));
+            splitter.push_raw_pipe_read(&p, true, &mut aus);
+            assert_eq!(aus.len(), 1);
+            assert_eq!(&aus[0][..], &p);
+            assert!(!is_vr_keyframe_au(VideoCodecType::KH265, &aus[0]));
+        }
     }
 
     #[test]

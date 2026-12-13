@@ -66,6 +66,10 @@ jobs:
             'session::measured_video_rate_is_delta_not_configured_target' \
             'runtime::tracker_status_and_telemetry_are_session_local' \
             'vr::'
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          cargo +stable nextest run --locked --lib --run-ignored only \
+            'ffmpeg_hevc_startup_feedback_preserves_first_pose_and_idr' \
+            'shm_fallback_pipeline_produces_hevc_access_units'
           cargo +stable check --locked --bins
           cargo +stable nextest run --locked --bin pico-connect-gui \
             'pages::encoder_picker::bench::tests' 'benchmark_navigation_does_not_change_encoder'
