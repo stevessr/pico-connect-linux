@@ -689,7 +689,7 @@ async fn forward_speaker(
             let current = sender.audio_drops();
             let dropped = current.wrapping_sub(previous_drops) + rejected;
             if dropped > 0 {
-                warn!(channel = ch, admitted, dropped, "{}", crate::i18n::tr("desktop audio frames dropped in the last 10 s", "过去 10 秒内发生桌面音频丢帧"));
+                warn!(channel = ch, admitted, dropped, queue_dropped = current.wrapping_sub(previous_drops), rejected, "{}", crate::i18n::tr("desktop audio frames dropped in the last 10 s", "过去 10 秒内发生桌面音频丢帧"));
             } else {
                 debug!(channel = ch, admitted, "{}", crate::i18n::tr("desktop audio frames queued in the last 10 s", "过去 10 秒内入队的桌面音频帧"));
             }

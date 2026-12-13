@@ -11,12 +11,58 @@ use tokio::sync::{Notify, mpsc};
 
 use super::TransportPacket;
 
-const FRAMES: usize = 4; // absorb PipeWire bursts of 10 ms frames
-const MAX_AGE: Duration = Duration::from_millis(40);
+// Keep eight 10 ms PCM packets, without adding a fixed playback delay.
+// A video write can briefly block the shared socket; 40 ms was not
+// enough headroom for the observed PipeWire/TCP bursts.
+const FRAMES: usize = 8;
+const MAX_AGE: Duration = Duration::from_millis(80);
+const RAMP_FRAMES: usize = 96; // 2 ms at 48 kHz, interleaved stereo s16le
+
+#[derive(Default)]
+struct PendingAudio {
+    items: VecDeque<(Instant, TransportPacket)>,
+    discontinuity: bool,
+    last: Option<(u8, [i16; 2])>,
+}
+
+// On actual packet loss, soften the discontinuity between the last
+// emitted PCM sample and the next surviving packet. Do not modify the
+// normal PCM path or insert additional audio/latency.
+fn smooth_pcm_boundary(packet: &mut TransportPacket, state: &mut PendingAudio) {
+    if packet.payload.len() != crate::media::audio::AUDIO_FRAME_BYTES {
+        state.last = None;
+        state.discontinuity = false;
+        return;
+    }
+    if state.discontinuity {
+        if let Some((ch, prev)) = state.last
+            && ch == packet.channel
+        {
+            let mut pcm = packet.payload.to_vec();
+            for (i, frame) in pcm.chunks_exact_mut(4).take(RAMP_FRAMES).enumerate() {
+                let weight = (i + 1) as i32;
+                let denominator = RAMP_FRAMES as i32;
+                for (c, sample) in frame.chunks_exact_mut(2).enumerate() {
+                    let current = i32::from(i16::from_le_bytes([sample[0], sample[1]]));
+                    let blended = (i32::from(prev[c]) * (denominator - weight)
+                        + current * weight) / denominator;
+                    sample.copy_from_slice(&(blended as i16).to_le_bytes());
+                }
+            }
+            packet.payload = pcm.into();
+        }
+        state.discontinuity = false;
+    }
+    let tail = &packet.payload[packet.payload.len() - 4..];
+    state.last = Some((packet.channel, [
+        i16::from_le_bytes([tail[0], tail[1]]),
+        i16::from_le_bytes([tail[2], tail[3]]),
+    ]));
+}
 
 #[derive(Default)]
 pub(super) struct SpeakerQueue {
-    pending: Mutex<VecDeque<(Instant, TransportPacket)>>,
+    pending: Mutex<PendingAudio>,
     ready: Notify,
     epoch: AtomicU64,
     dropped: AtomicU64,
@@ -33,7 +79,7 @@ impl SpeakerQueue {
 
     pub(super) fn reset(&self) {
         let mut q = self.pending.lock().unwrap();
-        q.clear();
+        *q = PendingAudio::default();
         self.epoch.fetch_add(1, Ordering::Release);
     }
 
@@ -42,12 +88,13 @@ impl SpeakerQueue {
         if self.epoch() != epoch {
             return false;
         }
-        if q.len() == FRAMES {
-            q.pop_front();
+        if q.items.len() == FRAMES {
+            q.items.pop_front();
+            q.discontinuity = true;
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
-        let wake = q.is_empty();
-        q.push_back((Instant::now(), packet));
+        let wake = q.items.is_empty();
+        q.items.push_back((Instant::now(), packet));
         drop(q);
         if wake {
             self.ready.notify_one();
@@ -57,10 +104,12 @@ impl SpeakerQueue {
 
     fn pop(&self, now: Instant) -> Option<TransportPacket> {
         let mut q = self.pending.lock().unwrap();
-        while let Some((at, packet)) = q.pop_front() {
+        while let Some((at, mut packet)) = q.items.pop_front() {
             if now.saturating_duration_since(at) < MAX_AGE {
+                smooth_pcm_boundary(&mut packet, &mut q);
                 return Some(packet);
             }
+            q.discontinuity = true;
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
         None
@@ -116,10 +165,10 @@ mod tests {
         for n in 0..100u8 {
             assert!(peer.try_send_audio(7, Bytes::from(vec![n; 1920])).unwrap());
         }
-        assert_eq!(peer.audio_drops(), 96);
+        assert_eq!(peer.audio_drops(), (100 - FRAMES) as u64);
         assert!(peer.try_send_ctrl(0, Bytes::from_static(b"RPC")).unwrap());
         assert_eq!(writer.recv().await.unwrap().payload.as_ref(), b"RPC");
-        for n in 96..100u8 {
+        for n in (100 - FRAMES) as u8..100u8 {
             let p = writer.speaker.pop(Instant::now()).unwrap();
             assert_eq!(p.channel, 7);
             assert_eq!(p.payload.as_ref(), &[n; 1920]);
@@ -127,6 +176,52 @@ mod tests {
         assert!(writer.speaker.pop(Instant::now()).is_none());
         drop(writer);
         assert!(peer.try_send_audio(7, Bytes::new()).is_err());
+    }
+
+    #[test]
+    fn short_video_stall_keeps_all_pcm_in_order_without_fixed_delay() {
+        let q = SpeakerQueue::default();
+        let now = Instant::now();
+        for i in 0..6u8 {
+            assert!(q.push(q.epoch(), TransportPacket {
+                channel: 3,
+                payload: Bytes::from(vec![i; 1920]),
+            }));
+        }
+        for i in 0..6u8 {
+            let packet = q.pop(now + Duration::from_millis(60)).unwrap();
+            assert_eq!(packet.payload.as_ref(), &[i; 1920]);
+        }
+        assert_eq!(q.dropped(), 0);
+        assert!(q.pop(now).is_none());
+    }
+
+    #[test]
+    fn loss_softens_pcm_jump_only_on_first_surviving_packet() {
+        let q = SpeakerQueue::default();
+        let pcm = |left: i16, right: i16| {
+            let mut data = Vec::with_capacity(1920);
+            for _ in 0..480 {
+                data.extend_from_slice(&left.to_le_bytes());
+                data.extend_from_slice(&right.to_le_bytes());
+            }
+            TransportPacket { channel: 3, payload: data.into() }
+        };
+        let original = pcm(30000, -30000);
+        assert!(q.push(q.epoch(), original.clone()));
+        assert_eq!(q.pop(Instant::now()).unwrap().payload, original.payload);
+        let next = pcm(-30000, 30000);
+        for _ in 0..=FRAMES { assert!(q.push(q.epoch(), next.clone())); }
+        assert_eq!(q.dropped(), 1);
+        let first = q.pop(Instant::now()).unwrap().payload;
+        let left = i16::from_le_bytes([first[0], first[1]]);
+        let right = i16::from_le_bytes([first[2], first[3]]);
+        assert!(left > 28000 && right < -28000);
+        assert_eq!(&first[(RAMP_FRAMES - 1) * 4..], &next.payload[(RAMP_FRAMES - 1) * 4..]);
+        assert_eq!(q.pop(Instant::now()).unwrap().payload, next.payload);
+        q.reset();
+        assert!(q.push(q.epoch(), original.clone()));
+        assert_eq!(q.pop(Instant::now()).unwrap().payload, original.payload);
     }
 
     #[test]
