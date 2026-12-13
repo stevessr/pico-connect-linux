@@ -233,6 +233,41 @@ fn prefer_low_power(cfg: &VideoEncoderConfig, rotation: u32) -> bool {
     cfg.codec == VideoCodecType::KH265 && cfg.fps > 60 && rotation == 0 && cfg.width >= cfg.height
 }
 
+// Register only during a sustained damage wait. A permanent epoll subscription
+// would wake the Tokio reactor for every frame on an otherwise synchronous path.
+// The bool indicates an IDR request consumed here rather than by try_recv().
+async fn wait_idle(
+    fd: std::os::fd::BorrowedFd<'_>,
+    stop: &mut watch::Receiver<bool>,
+    keyframe: &mut mpsc::Receiver<()>,
+    remaining: Duration,
+    transport_changed: impl Fn() -> bool,
+) -> std::io::Result<bool> {
+    // SAFETY: BorrowedFd keeps the same Wayland socket open for this
+    // registration, which cannot escape the future or outlive the borrow.
+    let socket = unsafe {
+        tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE)?
+    };
+    let deadline = tokio::time::Instant::now() + remaining;
+    loop {
+        let next = deadline.min(tokio::time::Instant::now() + Duration::from_millis(100));
+        tokio::select! {
+            biased;
+            _ = stop.changed() => return Ok(false),
+            Some(()) = keyframe.recv() => return Ok(true),
+            ready = socket.readable() => {
+                // Leave the events for the Wayland queue; never read the fd here.
+                drop(ready?);
+                return Ok(false);
+            }
+            // Keep the registration until damage, heartbeat or a control change.
+            _ = tokio::time::sleep_until(next) => {
+                if next == deadline || transport_changed() { return Ok(false); }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream(
     output: &str,
@@ -263,6 +298,8 @@ fn stream(
     let mut buffered = 0;
     let mut last_encode = Instant::now();
     let mut waiting = false;
+    let mut idle_stop = stop.clone();
+    let mut idle_runtime = tokio::runtime::Handle::try_current().ok();
     while !*stop.borrow() && stop.has_changed().is_ok() {
         let ch = channel.load(Ordering::Acquire);
         if ch != last_channel {
@@ -288,12 +325,34 @@ fn stream(
             }
         }
         waiting = false;
-        let frame = cap.next_qsv()?;
-        if frame.is_none()
-            && ((!started && buffered == 0)
-                || (!need_idr && last_encode.elapsed() < Duration::from_secs(1)))
-        {
-            continue;
+        // An idle IDR can use the last completed GPU surface immediately;
+        // still consume a fresh frame if Wayland has already delivered one.
+        let urgent = started && (need_idr || last_encode.elapsed() >= Duration::from_secs(1));
+        let frame = cap.next_qsv(if urgent { 0 } else { 10 })?;
+        if frame.is_none() {
+            if !started && buffered == 0 {
+                continue;
+            }
+            let remaining = Duration::from_secs(1).saturating_sub(last_encode.elapsed());
+            if !need_idr && !remaining.is_zero() {
+                if let Some(rt) = &idle_runtime
+                    && let Some(fd) = cap.idle_fd()
+                {
+                    match rt.block_on(wait_idle(fd, &mut idle_stop, keyframe, remaining, || {
+                        channel.load(Ordering::Acquire) != ch
+                            || sender
+                                .video_network_feedback(&[ch])
+                                .is_some_and(|f| f.needs_idr)
+                    })) {
+                        Ok(force) => need_idr |= force,
+                        Err(err) => {
+                            debug!(%err, "QSV idle notification unavailable; keeping bounded polls");
+                            idle_runtime = None;
+                        }
+                    }
+                }
+                continue;
+            }
         }
         last_encode = Instant::now();
         if frame.is_some() {
@@ -349,6 +408,56 @@ fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn idle_wait_wakes_for_input_idr_stop_and_timer() {
+        use std::{
+            io::{Read, Write},
+            os::{fd::AsFd, unix::net::UnixStream},
+        };
+        let (mut socket, mut peer) = UnixStream::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let (quit, mut stop) = watch::channel(false);
+        let (tx, mut rx) = mpsc::channel(1);
+        let wait = Duration::from_secs(1);
+        let (wake, ()) = tokio::join!(
+            wait_idle(socket.as_fd(), &mut stop, &mut rx, wait, || false),
+            async {
+                tokio::task::yield_now().await;
+                peer.write_all(b"x").unwrap();
+            }
+        );
+        assert!(!wake.unwrap());
+        let mut byte = [0];
+        socket.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"x");
+        tx.send(()).await.unwrap();
+        assert!(
+            wait_idle(socket.as_fd(), &mut stop, &mut rx, wait, || false)
+                .await
+                .unwrap()
+        );
+        assert!(rx.try_recv().is_err());
+        drop(tx);
+        assert!(
+            !wait_idle(
+                socket.as_fd(),
+                &mut stop,
+                &mut rx,
+                Duration::from_millis(1),
+                || false
+            )
+            .await
+            .unwrap()
+        );
+        quit.send(true).unwrap();
+        assert!(
+            !wait_idle(socket.as_fd(), &mut stop, &mut rx, wait, || false)
+                .await
+                .unwrap()
+        );
+        assert!(!stop.has_changed().unwrap());
+    }
+
     #[test]
     fn failed_low_power_retries_once_unless_stopped() {
         let (tx, stop) = watch::channel(false);
@@ -465,6 +574,10 @@ mod tests {
                     ensure!(key, "missing initial IDR");
                 }
                 if count == 1 {
+                    // Let a static screen enter the event-driven wait before
+                    // requesting recovery. Drain already delivered packets.
+                    let until = tokio::time::Instant::now() + Duration::from_millis(450);
+                    while let Ok(Some(_)) = tokio::time::timeout_at(until, rx.recv()).await {}
                     force.send(()).await?;
                 }
                 if count >= 2 && key {
@@ -524,7 +637,7 @@ mod tests {
             let mut keys = 0;
             let mut requested = false;
             while start.elapsed() < Duration::from_secs(8) {
-                let Some(frame) = cap.next_qsv()? else {
+                let Some(frame) = cap.next_qsv(10)? else {
                     continue;
                 };
                 let force = !requested && arrivals.len() >= 75;
@@ -573,7 +686,7 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(4);
             loop {
                 ensure!(Instant::now() < deadline, "replacement capture timed out");
-                if let Some(frame) = replacement.next_qsv()? {
+                if let Some(frame) = replacement.next_qsv(10)? {
                     let au = encoder
                         .encode(Some(&frame), true)?
                         .context("missing rebind IDR")?;

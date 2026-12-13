@@ -318,7 +318,31 @@ impl Capture {
     pub(super) fn set_fps(&mut self, fps: u32) {
         self.interval = Duration::from_micros(1_000_000 / u64::from(fps.clamp(1, 144)));
     }
+    // Format events are normally already in the socket after encoding the
+    // previous QSV frame. A read guard performs a nonblocking read, so avoid
+    // the extra poll(2) and the return through the transport feedback loop.
+    fn read_prefetched(&mut self) -> Result<()> {
+        if let Some(guard) = self.queue.prepare_read() {
+            match guard.read() {
+                Ok(_) => (),
+                Err(wayland_client::backend::WaylandError::Io(e))
+                    if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.queue.dispatch_pending(&mut self.state)?;
+        Ok(())
+    }
+
+    #[cfg(native_qsv)]
+    pub(super) fn idle_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        (self.pending.is_some() && self.copied && self.damage_copy
+            && self.pending_since.elapsed() >= Duration::from_millis(100))
+            .then(|| self.conn.as_fd())
+    }
+
     fn poll_ready(&mut self, timeout: i32) -> Result<bool> {
+        let mut prefetched = false;
         if self.pending.is_none() {
             let due = self.request_slot + self.interval;
             let delay = due.saturating_duration_since(Instant::now());
@@ -332,18 +356,23 @@ impl Capture {
             self.damage_copy = false;
             self.state.damage_rect = None;
             self.state.invalid_damage = false;
+            prefetched = self.prefetched.is_some();
             self.pending = self.prefetched.take().or_else(||
                 Some(self.manager.capture_output(1, &self.output, &self.queue.handle(), ())));
             self.pending_since = Instant::now();
             self.request_slot = advance_slot(self.request_slot, self.interval, self.pending_since);
             // A pacing sleep already spent this poll's time budget. Flush
             // the request now without delaying encode completion or stop.
-            if !delay.is_zero() {
+            if !delay.is_zero() && !prefetched {
                 self.conn.flush()?;
                 return Ok(false);
             }
         }
-        self.dispatch(timeout)?;
+        if prefetched {
+            self.read_prefetched()?;
+        } else {
+            self.dispatch(timeout)?;
+        }
         if self.state.failed { bail!("{}", crate::i18n::tr("compositor rejected screencopy frame", "合成器拒绝屏幕采集帧")); }
         if !self.copied && self.state.enumerated {
             self.select_buffer()?;
@@ -370,8 +399,8 @@ impl Capture {
     // Borrow the actual GBM allocation until VPP has finished reading it.
     // The next mutable capture call cannot overwrite it while borrowed.
     #[cfg(native_qsv)]
-    pub(super) fn next_qsv(&mut self) -> Result<Option<QsvFrame<'_>>> {
-        if !self.poll_ready(10)? { return Ok(None); }
+    pub(super) fn next_qsv(&mut self, timeout: i32) -> Result<Option<QsvFrame<'_>>> {
+        if !self.poll_ready(timeout)? { return Ok(None); }
         anyhow::ensure!(!self.state.inverted, "inverted QSV source");
         self.prefetch_formats()?;
         let Some(Buffer::Dma(b)) = &self.buffer else { bail!("QSV requires a DMA-BUF"); };
