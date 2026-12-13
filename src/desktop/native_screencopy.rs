@@ -18,6 +18,10 @@ use super::{gbm::{self, GbmBo, GbmDevice}, native_desktop::PwFrame, desktop_adap
 struct ShmSpec { format: wl_shm::Format, width: u32, height: u32, stride: u32 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DmaSpec { fourcc: u32, width: u32, height: u32 }
+#[derive(Debug, thiserror::Error)]
+#[error("named Wayland output missing or inactive")]
+pub(super) struct OutputUnavailable;
+
 #[derive(Default)]
 struct State {
     outputs: HashMap<String, wl_output::WlOutput>,
@@ -212,7 +216,7 @@ impl Capture {
         let mut state = State::default();
         queue.roundtrip(&mut state)?;
         if let Some(feedback) = feedback { feedback.destroy(); }
-        let output = state.outputs.get(name).cloned().context(crate::i18n::tr("named Wayland output not found", "未找到指定名称的 Wayland 输出"))?;
+        let output = state.outputs.get(name).cloned().context(OutputUnavailable)?;
         let device = if dmabuf.is_some() {
             std::env::var("PICO_SCREENCOPY_RENDER_NODE").ok()
                 .map_or_else(|| GbmDevice::open_for_dev(state.main_device), |p| GbmDevice::open_path(&p)).ok()

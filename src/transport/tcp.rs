@@ -794,6 +794,17 @@ impl PeerSender {
         let mut state = old.0.lock().unwrap();
         state.retired = true;
         state.device = None;
+        self.clear_desktop_channel(channel);
+        DesktopEncoderObservation(Arc::new(Mutex::new(DesktopGeneration {
+            next_index: state.next_index,
+            waiting_for_idr: true,
+            ..Default::default()
+        })))
+    }
+
+    // Caller holds the generation lock: a retiring worker must never
+    // purge a replacement stream that has already acquired the channel.
+    fn clear_desktop_channel(&self, channel: u8) {
         if channel != 0 && let VideoTx::Managed(queue) = &self.video_tx {
             let mut q = queue.inner.lock().unwrap();
             if !q.stereo_channels.is_some_and(|pair| pair.contains(&channel)) {
@@ -801,11 +812,20 @@ impl PeerSender {
                 q.rr_order.retain(|&ch| ch != channel);
             }
         }
-        DesktopEncoderObservation(Arc::new(Mutex::new(DesktopGeneration {
-            next_index: state.next_index,
-            waiting_for_idr: true,
-            ..Default::default()
-        })))
+    }
+
+    #[cfg(any(native_qsv, test))]
+    pub(crate) fn pause_desktop_encoder(&self, channel: u8) -> bool {
+        let Some(observation) = &self.desktop_observation else { return true; };
+        let mut state = observation.0.lock().unwrap();
+        if state.retired {
+            return false;
+        }
+        state.attempt = state.attempt.wrapping_add(1);
+        state.device = None;
+        state.waiting_for_idr = true;
+        self.clear_desktop_channel(channel);
+        true
     }
 
     pub(crate) fn observing_desktop_encoder(&self, observation: DesktopEncoderObservation) -> Self {
@@ -2083,6 +2103,40 @@ mod tests {
             },
         ]
     }
+
+    #[test]
+    fn desktop_pause_only_fences_current_output_and_cannot_purge_replacement() {
+        use crate::media::{dynamic_packet::VideoPacketFormat, encoder::EncoderBackend};
+        use crate::proto::ps_rpc::package_config::PackageType;
+
+        let q = Arc::new(QueuedVideoQueue::new());
+        let peer = PeerSender::new_managed(
+            mpsc::channel(1).0, q.clone(), "test".into(),
+            Arc::new(Mutex::new(None)), watch::channel(0).1,
+        );
+        let format = VideoPacketFormat { kind: PackageType::KDynamicExtension, legacy_dynamic: true };
+        let packet = |n| format.serialize_extensions(n, &[], b"au");
+        let observation = DesktopEncoderObservation::new(format);
+        let worker = peer.observing_desktop_encoder(observation.clone());
+        let old = worker.for_desktop_encoder(EncoderBackend::Qsv, None);
+        let other = peer.observing_desktop_encoder(DesktopEncoderObservation::new(format));
+        assert!(old.try_send_native_desktop_frame(3, packet(41), true, 90));
+        assert!(other.try_send_desktop_frame(4, packet(9), true, 60));
+        assert!(worker.pause_desktop_encoder(3));
+        assert!(!old.try_send_native_desktop_frame(3, packet(42), true, 90));
+        let resumed = worker.for_desktop_encoder(EncoderBackend::Qsv, None);
+        assert!(!resumed.try_send_native_desktop_frame(3, packet(42), false, 90));
+        assert_eq!(q.try_pop().unwrap().pkt.channel, 4);
+        assert!(q.try_pop().is_none());
+        assert!(resumed.try_send_native_desktop_frame(3, packet(42), true, 90));
+        let next = peer.restart_desktop_encoder(&observation, 3);
+        let replacement = peer.observing_desktop_encoder(next);
+        assert_eq!(replacement.desktop_start_index(), 43);
+        assert!(replacement.try_send_desktop_frame(3, packet(43), true, 90));
+        assert!(!worker.pause_desktop_encoder(3));
+        assert_eq!(q.try_pop().unwrap().pkt.payload, packet(43));
+    }
+
 
     #[test]
     fn desktop_restart_fences_late_encoders_and_keeps_each_stream_sequence() {
