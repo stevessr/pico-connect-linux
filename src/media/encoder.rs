@@ -312,9 +312,9 @@ pub fn build_ffmpeg_encoder_args(
         })
     } else if is_qsv {
         Some(if is_hevc_10 {
-            "format=p010le,hwupload=extra_hw_frames=64"
+            "format=p010le,hwupload=extra_hw_frames=16"
         } else {
-            "format=nv12,hwupload=extra_hw_frames=64"
+            "format=nv12,hwupload=extra_hw_frames=16"
         })
     } else {
         None
@@ -363,17 +363,26 @@ pub fn build_ffmpeg_encoder_args(
     for a in extra_args {
         post_input_args.push(a.into());
     }
-    if enc_name == "hevc_qsv"
-        && crate::media::gpu::intel_vcs_engines(qsv_node) >= 2
-        && std::env::var_os("PICO_QSV_LOW_POWER").is_none_or(|v| v != "0")
-    {
-        post_input_args.extend(["-low_power".into(), "1".into()]);
-        if cfg.width >= 512
-            && std::env::var_os("PICO_QSV_TILE_COLS").is_none_or(|v| v != "0" && v != "1")
-        {
-            post_input_args.extend(["-tile_cols".into(), "2".into()]);
-        }
-    }
+    let qsv_low_power = std::env::var_os("PICO_QSV_LOW_POWER").is_none_or(|v| v != "0");
+    let qsv_tile_cols =
+        std::env::var_os("PICO_QSV_TILE_COLS").is_none_or(|v| v != "0" && v != "1");
+    let qsv_async_depth = std::env::var("PICO_QSV_ASYNC_DEPTH")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map(|d| d.clamp(1, 4));
+    apply_qsv_tuning_args(
+        enc_name,
+        cfg.width,
+        if is_qsv {
+            crate::media::gpu::intel_vcs_engines(qsv_node)
+        } else {
+            0
+        },
+        qsv_low_power,
+        qsv_tile_cols,
+        qsv_async_depth,
+        &mut post_input_args,
+    );
     // Flush each access unit to the pipe immediately so muxer buffering never stalls a completed frame.
     post_input_args.extend([
         "-flush_packets".into(),
@@ -384,6 +393,31 @@ pub fn build_ffmpeg_encoder_args(
     ]);
 
     (enc_name, pre_input_args, post_input_args)
+}
+
+fn apply_qsv_tuning_args(
+    enc_name: &str,
+    width: u32,
+    vcs_engines: usize,
+    low_power: bool,
+    tile_cols: bool,
+    async_depth: Option<u32>,
+    post_input_args: &mut Vec<String>,
+) {
+    if let Some(depth) = async_depth
+        && enc_name.ends_with("_qsv")
+        && let Some(pos) = post_input_args.windows(2).position(|w| w[0] == "-async_depth")
+    {
+        post_input_args[pos + 1] = depth.to_string();
+    }
+    if matches!(enc_name, "hevc_qsv" | "h264_qsv") && vcs_engines >= 1 && low_power {
+        post_input_args.extend(["-low_power".into(), "1".into()]);
+        if enc_name == "h264_qsv" {
+            post_input_args.extend(["-low_delay_brc".into(), "1".into()]);
+        } else if vcs_engines >= 2 && width >= 512 && tile_cols {
+            post_input_args.extend(["-tile_cols".into(), "2".into()]);
+        }
+    }
 }
 
 /// Spawn a lightweight background task draining FFmpeg's stderr pipe so it can never deadlock.
@@ -887,6 +921,21 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
 }
 
 pub(crate) fn spawn_rate_controlled_encoder<M: Send + Sync + 'static>(
+    cfg: VideoEncoderConfig,
+    input_pix_fmt: &'static str,
+    raw_rx: mpsc::Receiver<(Vec<u8>, M)>,
+    encoded_tx: mpsc::Sender<(Bytes, Option<M>)>,
+    keyframe_rx: mpsc::Receiver<()>,
+    stop_rx: watch::Receiver<bool>,
+    rate: watch::Receiver<u32>,
+) {
+    spawn_ffmpeg_worker(cfg, input_pix_fmt, raw_rx, encoded_tx, keyframe_rx, stop_rx, rate, true);
+}
+
+// A stereo supervisor must observe hardware failure before either eye changes
+// backend, while standalone workers keep the existing automatic fallback.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_ffmpeg_worker<M: Send + Sync + 'static>(
     mut cfg: VideoEncoderConfig,
     input_pix_fmt: &'static str,
     mut raw_rx: mpsc::Receiver<(Vec<u8>, M)>,
@@ -894,6 +943,7 @@ pub(crate) fn spawn_rate_controlled_encoder<M: Send + Sync + 'static>(
     mut keyframe_rx: mpsc::Receiver<()>,
     mut stop_rx: watch::Receiver<bool>,
     mut rate: watch::Receiver<u32>,
+    standalone: bool,
 ) {
     tokio::spawn(async move {
         let mut active_backend = cfg.backend;
@@ -1078,7 +1128,13 @@ pub(crate) fn spawn_rate_controlled_encoder<M: Send + Sync + 'static>(
                                 for au in aus.drain(..) {
                                     frames_emitted += 1;
                                     let meta = inflight_meta.pop_front();
-                                    if encoded_tx.try_send((au, meta)).is_err() {
+                                    if !standalone {
+                                        // The stereo owner already bounds raw admission. Preserve
+                                        // reference pictures until its generation is retired.
+                                        if encoded_tx.send((au, meta)).await.is_err() {
+                                            return;
+                                        }
+                                    } else if encoded_tx.try_send((au, meta)).is_err() {
                                         debug!("{}", crate::i18n::tr("dropped encoded AU due to consumer backpressure", "下游处理不及，已丢弃编码后的访问单元"));
                                     }
                                 }
@@ -1102,7 +1158,7 @@ pub(crate) fn spawn_rate_controlled_encoder<M: Send + Sync + 'static>(
                 continue;
             }
             // Automatic fallback from hardware (NVENC/VA-API) to Software if HW failed with 0 frames
-            if frames_emitted == 0 && effective_backend(active_backend) != EncoderBackend::Software
+            if standalone && frames_emitted == 0 && effective_backend(active_backend) != EncoderBackend::Software
             {
                 warn!(
                     failed_encoder = enc_name,
@@ -1587,5 +1643,37 @@ mod keyframe_tests {
             Some(false)
         );
         assert_eq!(annexb_is_keyframe(VideoCodecType::KAv1, &h264_idr), None);
+    }
+
+    #[test]
+    fn qsv_ffmpeg_args_reduce_hw_frames_and_enable_h264_low_power() {
+        let cfg = VideoEncoderConfig {
+            codec: VideoCodecType::KH264,
+            width: 1920,
+            height: 1080,
+            ..Default::default()
+        };
+        let (enc, _, post) = build_ffmpeg_encoder_args(&cfg, EncoderBackend::Qsv, None);
+        assert_eq!(enc, "h264_qsv");
+        assert!(post.iter().any(|a| a.contains("extra_hw_frames=16")));
+        assert!(!post.iter().any(|a| a.contains("extra_hw_frames=64")));
+
+        let mut args = vec!["-async_depth".to_string(), "1".to_string()];
+        apply_qsv_tuning_args("h264_qsv", 1920, 1, true, true, None, &mut args);
+        assert_eq!(
+            args,
+            ["-async_depth", "1", "-low_power", "1", "-low_delay_brc", "1"]
+        );
+
+        let mut disabled = vec!["-async_depth".to_string(), "1".to_string()];
+        apply_qsv_tuning_args("h264_qsv", 1920, 2, false, true, Some(2), &mut disabled);
+        assert_eq!(disabled, ["-async_depth", "2"]);
+
+        let mut hevc = vec!["-async_depth".to_string(), "1".to_string()];
+        apply_qsv_tuning_args("hevc_qsv", 1920, 2, true, true, None, &mut hevc);
+        assert_eq!(
+            hevc,
+            ["-async_depth", "1", "-low_power", "1", "-tile_cols", "2"]
+        );
     }
 }

@@ -1,0 +1,164 @@
+"""Select checks from the complete PR merge diff. Paths never become commands."""
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+# Tokens ending in :: are nextest library name filters. The other tokens select
+# complete test binaries, native checks or an explicitly supported ignored test.
+FULL_RUST = {"all-rust", "onevpl", "hevc", "x11"}
+FULL = FULL_RUST | {"driver", "vulkan"}
+HEVC_TESTS = [
+    "ffmpeg_hevc_startup_feedback_preserves_first_pose_and_idr",
+    "invalid_qsv_node_falls_back_to_ffmpeg_with_a_fresh_idr",
+    "shm_fallback_pipeline_produces_hevc_access_units",
+]
+DRIVER_SHARED = {"nvenc_direct.h", "cuda_timeline_abi.h", "third_party/nvEncodeAPI.h"}
+NV12_INPUTS = {
+    "build.sh", "bench-nv12.sh", "tests/nv12_gpu_bench.cpp", "aadt_axis_table.h",
+    "gpu_timestamp.h", "stereo_nv12_layout.h", "stream_aadt_spv.h",
+}
+
+
+def affected(path):
+    if path.endswith((".md", ".rst")) or path.startswith("docs/") or path in {".gitignore", "LICENSE", "NOTICE"}:
+        return set()
+    if path.startswith("steamvr-driver/"):
+        name = path.removeprefix("steamvr-driver/")
+        checks = {"driver"}
+        if name.startswith("shaders/") or name in NV12_INPUTS:
+            checks.add("vulkan")
+        if name in DRIVER_SHARED:
+            checks.add("desktop::")
+        if name == "third_party/nvEncodeAPI.h":
+            checks.update({"media::encoder_probe::", "onevpl"})
+        if name == "driver_pico_linux.cpp":
+            checks.add("vr::")  # IPC ABI shared with the Rust bridge
+        return checks
+    if path.startswith("src/gui/pages/encoder_picker"):
+        return {"gui", "x11"}
+    if path.startswith("src/gui/") or path == "tools/pack_controllers.py":
+        return {"gui"}
+    if path == "src/main.rs":
+        return {"cli"}
+    if path == "src/i18n.rs":
+        return {"i18n::", "gui", "cli"}
+    if path in {"src/desktop/benchmark.rs", "src/desktop/capture.rs", "src/desktop/virtual_display.rs"}:
+        return {"desktop::", "session::refresh_cap_tests::", "gui", "media::encoder_probe::", "x11"}
+    if path in {"src/desktop/native_qsv.c", "src/desktop/native_qsv.rs"}:
+        return {"desktop::", "session::refresh_cap_tests::", "vr::", "hevc"}
+    if path.startswith("src/desktop/"):
+        return {"desktop::", "session::refresh_cap_tests::"}
+    if path.startswith("src/vr/"):
+        checks = {"vr::", "runtime::", "session::"}
+        if path in {"src/vr/session.rs", "src/vr/mod.rs", "src/vr/shm_encoder.rs", "src/vr/steamvr_bridge.rs"}:
+            checks.add("hevc")
+        return checks
+    if path in {"src/transport/speaker.rs", "src/media/audio.rs"}:
+        return {"transport::speaker::", "media::audio::"}
+    if path.startswith("src/transport/"):
+        checks = {"transport::", "session::", "protocol"}
+        if path == "src/transport/tcp.rs":
+            checks.update({"desktop::benchmark::", "x11"})
+        return checks
+    if path.startswith("src/media/"):
+        if path in {"src/media/gpu.rs", "src/media/encoder_probe.rs", "src/media/native_probe.cpp"}:
+            return {"media::", "desktop::", "gui", "onevpl", "session::", "x11"}
+        if path in {"src/media/encoder.rs", "src/media/mod.rs"}:
+            return {"media::", "desktop::", "vr::", "session::", "onevpl", "hevc", "x11"}
+        return {"media::", "desktop::", "vr::", "session::", "transport::"}
+    if path == "src/refresh_rate.rs":
+        return {"refresh_rate::", "desktop::", "session::"}
+    if path.startswith("src/discovery/"):
+        return {"discovery::", "runtime::"}
+    if path.startswith("src/rpc/"):
+        return {"rpc::", "session::", "protocol"}
+    if path == "tests/onevpl_probe.cpp":
+        return {"onevpl", "media::encoder_probe::"}
+    if path == "tests/protocol_e2e.rs":
+        return {"protocol"}
+    if path == "tests/niri.rs":
+        return {"niri", "desktop::"}
+    if path.startswith("examples/"):
+        return {"examples"}
+    if path in {".github/workflows/ada-ptx.yml", ".github/workflows/release-linux.yml"}:
+        return set()  # independent workflows; fast syntax lint still applies
+    if path.startswith(".github/"):
+        return FULL
+    # Includes Cargo.lock, manifests, build.rs, proto, toolchains, shared
+    # session/runtime dispatch and new/unmapped modules. Never guess "no tests".
+    return FULL_RUST
+
+
+def plan(paths, manual=False):
+    checks = FULL.copy() if manual else set().union(*(affected(p) for p in paths))
+    if "all-rust" in checks:
+        return FULL_RUST | (checks & {"driver", "vulkan"})
+    return checks
+
+
+def commands(checks):
+    cargo = ["cargo", "+stable"]
+    test = cargo + ["nextest", "run", "--locked"]
+    check = cargo + ["check", "--locked"]
+    if "all-rust" in checks:
+        yield test
+    else:
+        filters = sorted(t for t in checks if t.endswith("::"))
+        if filters:
+            yield test + ["--lib", *filters]
+        for label, binary in [("gui", "pico-connect-gui"), ("cli", "pico-connect-linux")]:
+            if label in checks:
+                yield test + ["--bin", binary]
+        if "protocol" in checks:
+            yield test + ["--test", "protocol_e2e"]
+        if "niri" in checks:
+            # All current niri hooks require a consenting interactive session.
+            yield check + ["--test", "niri"]
+    if "hevc" in checks:
+        yield test + ["--lib", "--run-ignored", "only", *HEVC_TESTS]
+    if checks & {"examples", "all-rust"}:
+        yield check + ["--examples"]
+    rust = checks - {"driver", "vulkan", "examples", "x11"}
+    if rust:
+        if rust in ({"gui"}, {"cli"}):
+            yield check + ["--bin", "pico-connect-gui" if "gui" in checks else "pico-connect-linux"]
+        else:
+            yield check + ["--bins"]
+
+
+def changed():
+    # checkout fetch-depth: 2, HEAD is GitHub's test merge and HEAD^1 is its base.
+    # --no-renames keeps *both* sides; -z protects whitespace and unusual names.
+    raw = subprocess.check_output(["git", "diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD"])
+    return [os.fsdecode(p) for p in raw.split(b"\0") if p]
+
+
+def main():
+    if sys.argv[1:] == ["run"]:
+        for command in commands(set(os.environ["SCOPE"].split())):
+            print("+", shlex.join(command), flush=True)
+            subprocess.run(command, check=True)
+        return
+    manual = os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+    checks = plan([] if manual else changed(), manual)
+    selected = " ".join(sorted(checks))
+    outputs = {
+        "scope": selected, "rust": bool(list(commands(checks))),
+        "driver": "driver" in checks, "vulkan": "vulkan" in checks,
+        "onevpl": "onevpl" in checks, "ffmpeg": bool(checks & {"hevc", "protocol"}),
+        "x11": "x11" in checks,
+    }
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
+        for key, value in outputs.items():
+            print(f"{key}={str(value).lower()}", file=out)
+    with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
+        print("### Selected checks\n\n" + (f"`{selected}`" if selected else "Fast checks only"), file=summary)
+        for command in commands(checks):
+            print(f"- `{shlex.join(command)}`", file=summary)
+        print("\nAda PTX is selected independently by its own workflow.", file=summary)
+
+
+if __name__ == "__main__":
+    main()

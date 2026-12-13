@@ -2,19 +2,6 @@ name: PR fast checks
 
 on:
   pull_request:
-    paths:
-      - 'src/**'
-      - 'proto/**'
-      - 'tests/**'
-      - 'steamvr-driver/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'build.rs'
-      - 'rust-toolchain*'
-      - '.cargo/**'
-      - '.github/actions/pico-rust-cache/**'
-      - '.github/workflows/pr-fast.yml'
-      - '.github/workflows/desktop-check.yml'
   # Seed for other PRs when the dependency/toolchain configuration changes.
   push:
     branches: [main]
@@ -36,8 +23,37 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  syntax:
+    name: Diff and syntax
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check whitespace and changed scripts
+        run: |
+          git diff --check HEAD^1 HEAD
+          git diff --name-only -z --no-renames --diff-filter=AMT HEAD^1 HEAD | while IFS= read -r -d '' file; do
+            case "$file" in
+              *.sh) bash -n -- "$file" ;;
+              *.py) python3 -m py_compile -- "$file" ;;
+            esac
+          done
+      - name: Lint changed workflows
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- .github/workflows .github/actions; then exit 0; fi
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o actionlint.tar.gz
+          echo '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz' | sha256sum -c -
+          tar -xzf actionlint.tar.gz actionlint
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/actionlint" -shellcheck="" -pyflakes=""
   smoke:
-    name: Rust smoke tests
+    name: Warm Rust cache
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -52,9 +68,6 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Check PR diff whitespace
-        if: github.event_name == 'pull_request'
-        run: git diff --check HEAD^1 HEAD
       - name: Install build dependencies
         run: |
           sudo apt-get update

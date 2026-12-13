@@ -2,24 +2,6 @@ name: Desktop checks
 
 on:
   pull_request:
-    paths:
-      - 'src/desktop/**'
-      - 'src/media/**'
-      - 'src/transport/**'
-      - 'src/session.rs'
-      - 'src/runtime.rs'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'build.rs'
-      - 'steamvr-driver/**'
-      - 'src/vr/**'
-      - 'src/gui/**'
-      - 'src/headset.rs'
-      - 'src/main.rs'
-      - 'src/lib.rs'
-      - 'proto/**'
-      - '.github/workflows/desktop-check.yml'
-      - '.github/actions/pico-rust-cache/**'
   workflow_dispatch:
 
 permissions:
@@ -30,7 +12,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      scope: ${{ steps.plan.outputs.scope }}
+      rust: ${{ steps.plan.outputs.rust }}
+      driver: ${{ steps.plan.outputs.driver }}
+      vulkan: ${{ steps.plan.outputs.vulkan }}
+      onevpl: ${{ steps.plan.outputs.onevpl }}
+      ffmpeg: ${{ steps.plan.outputs.ffmpeg }}
+      x11: ${{ steps.plan.outputs.x11 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check path and command selection
+        run: python3 -B .github/scripts/test_ci_scope.py
+      - name: Select affected checks
+        id: plan
+        run: python3 -B .github/scripts/ci_scope.py
   desktop:
+    needs: scope
+    if: needs.scope.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
@@ -46,40 +51,48 @@ jobs:
           sudo apt-get install -y --no-install-recommends build-essential pkg-config protobuf-compiler libprotobuf-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libvulkan-dev libpipewire-0.3-dev libavcodec-dev libavutil-dev libva-dev libvpl-dev glslang-tools spirv-tools
       - name: Update stable Rust
         run: rustup update stable
-      - name: Restore dependency build cache
+      - name: Rust dependency cache
+        id: deps
         uses: ./.github/actions/pico-rust-cache
+        with:
+          save: 'true'
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
         with:
           tool: nextest@0.9.150
+      - name: Install software encoders for stream tests
+        if: needs.scope.outputs.ffmpeg == 'true'
+        run: sudo apt-get install -y --no-install-recommends ffmpeg
       - name: Verify oneVPL dispatcher and render-node selection
+        if: needs.scope.outputs.onevpl == 'true'
         run: |
           c++ -std=c++17 -Wall -Wextra -rdynamic $(pkg-config --cflags libva vpl) \
             tests/onevpl_probe.cpp -ldl -o "$RUNNER_TEMP/onevpl-probe-test"
           "$RUNNER_TEMP/onevpl-probe-test"
-      - name: Run desktop and TCP regression tests
+      - name: Run affected Rust targets
+        env:
+          SCOPE: ${{ needs.scope.outputs.scope }}
+          CACHE_HIT: ${{ steps.deps.outputs.cache-hit }}
+          PICO_REQUIRE_NATIVE_DESKTOP: '1'
+          PICO_REQUIRE_OPT_SHADER: '1'
+        run: |
+          start=$SECONDS
+          python3 -B .github/scripts/ci_scope.py run
+          printf 'Exact dependency cache hit: %s\n\nScoped Rust checks: %s s\n' \
+            "${CACHE_HIT:-false}" "$((SECONDS - start))" >> "$GITHUB_STEP_SUMMARY"
+      - name: Capture and encode two live X11 regions
+        if: needs.scope.outputs.x11 == 'true' && hashFiles('src/desktop/benchmark.rs') != ''
         env:
           PICO_REQUIRE_NATIVE_DESKTOP: '1'
           PICO_REQUIRE_OPT_SHADER: '1'
         run: |
-          cargo +stable nextest run --locked --lib \
-            'desktop::' \
-            'transport::tcp::tests' \
-            'transport::framing::' \
-            'media::bitrate::' \
-            'media::encoder_probe::' \
-            'media::encoder::' \
-            'session::refresh_cap_tests' \
-            'session::performance_panel_does_not_report_stale_or_unmeasured_values' \
-            'session::measured_video_rate_is_delta_not_configured_target' \
-            'runtime::tracker_status_and_telemetry_are_session_local' \
-            'vr::'
-          sudo apt-get install -y --no-install-recommends ffmpeg
-          cargo +stable nextest run --locked --lib --run-ignored only \
-            'ffmpeg_hevc_startup_feedback_preserves_first_pose_and_idr' \
-            'shm_fallback_pipeline_produces_hevc_access_units'
-          cargo +stable check --locked --bins
+          sudo apt-get install -y --no-install-recommends ffmpeg xvfb xauth
+          xvfb-run -a -s "-screen 0 1280x480x24 -nolisten tcp" \
+            cargo +stable nextest run --locked --lib --run-ignored only \
+            concurrent_x11_regions_and_cancel
   steamvr:
+    needs: scope
+    if: needs.scope.outputs.driver == 'true'
     runs-on: ubuntu-24.04
     # Software Vulkan pipeline compilation can take several minutes per mode.
     timeout-minutes: 35
@@ -100,6 +113,7 @@ jobs:
           curl --retry 5 --retry-all-errors -fsSL "https://raw.githubusercontent.com/ValveSoftware/openvr/${OPENVR_VERSION}/headers/openvr_driver.h" -o "$OPENVR_INCLUDE/openvr_driver.h"
           bash steamvr-driver/build.sh
       - name: Verify fused NV12 output on software Vulkan
+        if: needs.scope.outputs.vulkan == 'true'
         env:
           PICO_VR_BENCH_VERIFY_ONLY: '1'
         run: |

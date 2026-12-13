@@ -2225,6 +2225,10 @@ impl VrTrackingHub {
 
 /// Exact render/capture-time pose metadata paired 1:1 with each raw frame sent into the encoder,
 /// ensuring accurate HMD Asynchronous TimeWarp (ATW) and exact left/right `frame_index` pairing!
+#[cfg(native_qsv)]
+#[path = "shm_encoder.rs"]
+mod shm_encoder;
+
 #[derive(Clone, Copy)]
 struct FramePoseMeta {
     frame_index: u32,
@@ -2617,32 +2621,49 @@ pub fn spawn_vr_stereo_streamer(
         let (right_raw_tx, right_raw_rx) = mpsc::channel::<(Vec<u8>, FramePoseMeta)>(3);
         let (rate_tx, rate_rx) = watch::channel(per_eye_cfg.bitrate_kbps);
 
-        spawn_eye_encode_and_send(
-            "left_eye",
-            true,
-            left_channel,
-            package_type,
-            per_eye_cfg.clone(),
-            Arc::clone(&hub),
-            sender.clone(),
-            left_raw_rx,
-            fb_lkf_rx,
-            fb_stop_rx.clone(),
-            rate_rx.clone(),
-        );
-        spawn_eye_encode_and_send(
-            "right_eye",
-            false,
-            right_channel,
-            package_type,
-            per_eye_cfg.clone(),
-            Arc::clone(&hub),
-            sender,
-            right_raw_rx,
-            fb_rkf_rx,
-            fb_stop_rx.clone(),
-            rate_rx,
-        );
+        let requested = std::env::var_os("PICO_VR_NATIVE_QSV").is_some_and(|v| v == "1");
+        #[cfg(native_qsv)]
+        let native = shm_encoder::eligible(&per_eye_cfg, requested, sender.is_usb());
+        #[cfg(not(native_qsv))]
+        let native = false;
+        if native {
+            #[cfg(native_qsv)]
+            shm_encoder::spawn(
+                per_eye_cfg.clone(), [left_raw_rx, right_raw_rx], [fb_lkf_rx, fb_rkf_rx],
+                fb_stop_rx.clone(), rate_rx, [left_channel, right_channel], sender,
+                package_type, Arc::clone(&hub),
+            );
+        } else {
+            if requested {
+                warn!("Native VR QSV unavailable; using FFmpeg (requires TCP, 8-bit QSV and a render node)");
+            }
+            spawn_eye_encode_and_send(
+                "left_eye",
+                true,
+                left_channel,
+                package_type,
+                per_eye_cfg.clone(),
+                Arc::clone(&hub),
+                sender.clone(),
+                left_raw_rx,
+                fb_lkf_rx,
+                fb_stop_rx.clone(),
+                rate_rx.clone(),
+            );
+            spawn_eye_encode_and_send(
+                "right_eye",
+                false,
+                right_channel,
+                package_type,
+                per_eye_cfg.clone(),
+                Arc::clone(&hub),
+                sender,
+                right_raw_rx,
+                fb_rkf_rx,
+                fb_stop_rx.clone(),
+                rate_rx,
+            );
+        }
 
         let w = per_eye_cfg.width as usize;
         let h = per_eye_cfg.height as usize;
@@ -2941,57 +2962,7 @@ fn spawn_eye_encode_and_send(
                     let frame_index = meta.frame_index;
                     fallback_frame_index = frame_index.wrapping_add(1).max(1);
 
-                    let pkt = match package_type.kind {
-                        PackageType::KDynamicExtension => {
-                            let exts = [
-                                DynamicExtension::LayerInfo(meta.pose),
-                                DynamicExtension::TimeStatics {
-                                    pose_generated_timestamp_ns: if package_type.legacy_dynamic { sdk_1067_pose_timestamp(meta.pose_ts) } else { meta.pose_ts },
-                                    capture_start_timestamp_ns: if package_type.legacy_dynamic { 0 } else { meta.capture_ns },
-                                    present_time_cost_ns: 0,
-                                },
-                                DynamicExtension::CodecInfo {
-                                    start_timestamp_ms: t_ms,
-                                    finish_timestamp_ms: t_ms,
-                                },
-                                DynamicExtension::GazePoint2D {
-                                    x: meta.gaze[0],
-                                    y: meta.gaze[1],
-                                },
-                            ];
-                            package_type.serialize_extensions(frame_index, &exts, &au)
-                        }
-                        PackageType::KRaw => au,
-                        _ => {
-                            let (timestamp_ns, stat_encode_start, stat_encode_finish) =
-                                if package_type.legacy_dynamic {
-                                    let ts = if meta.pose_ts > 0
-                                        && meta.pose_ts < 1_000_000_000_000_000_000
-                                    {
-                                        meta.pose_ts
-                                    } else {
-                                        0
-                                    };
-                                    let cap_ms = meta.capture_ns / 1_000_000;
-                                    let render_cost = hub.measure_render_time_ms(ts, cap_ms);
-                                    let enc_cost = t_ms.saturating_sub(cap_ms).clamp(1, 500) as u32;
-                                    (ts, render_cost, enc_cost)
-                                } else {
-                                    (meta.pose_ts, 0, 0)
-                                };
-                            let hdr = PicoDynamicHeader {
-                                frame_index,
-                                pose: meta.pose,
-                                gaze_x: meta.gaze[0],
-                                gaze_y: meta.gaze[1],
-                                timestamp_ns,
-                                stat_encode_start,
-                                stat_encode_finish,
-                                stat_present_cost: 0,
-                            };
-                            hdr.serialize_versioned(&au, package_type.legacy_dynamic)
-                        }
-                    };
+                    let pkt = package_shm_eye(package_type, &hub, meta, au, t_ms);
                     let bytes = pkt.len();
                     let queued = sender.try_send_video_frame(tx_ch, pkt, is_kf);
                     awaiting_idr = !queued;
@@ -3010,6 +2981,67 @@ fn spawn_eye_encode_and_send(
             }
         }
     });
+}
+
+fn package_shm_eye(
+    package_type: VideoPacketFormat,
+    hub: &VrTrackingHub,
+    meta: FramePoseMeta,
+    au: Bytes,
+    t_ms: i64,
+) -> Bytes {
+    let frame_index = meta.frame_index;
+    match package_type.kind {
+        PackageType::KDynamicExtension => {
+            let exts = [
+                DynamicExtension::LayerInfo(meta.pose),
+                DynamicExtension::TimeStatics {
+                    pose_generated_timestamp_ns: if package_type.legacy_dynamic { sdk_1067_pose_timestamp(meta.pose_ts) } else { meta.pose_ts },
+                    capture_start_timestamp_ns: if package_type.legacy_dynamic { 0 } else { meta.capture_ns },
+                    present_time_cost_ns: 0,
+                },
+                DynamicExtension::CodecInfo {
+                    start_timestamp_ms: t_ms,
+                    finish_timestamp_ms: t_ms,
+                },
+                DynamicExtension::GazePoint2D {
+                    x: meta.gaze[0],
+                    y: meta.gaze[1],
+                },
+            ];
+            package_type.serialize_extensions(frame_index, &exts, &au)
+        }
+        PackageType::KRaw => au,
+        _ => {
+            let (timestamp_ns, stat_encode_start, stat_encode_finish) =
+                if package_type.legacy_dynamic {
+                    let ts = if meta.pose_ts > 0
+                        && meta.pose_ts < 1_000_000_000_000_000_000
+                    {
+                        meta.pose_ts
+                    } else {
+                        0
+                    };
+                    let cap_ms = meta.capture_ns / 1_000_000;
+                    let render_cost = hub.measure_render_time_ms(ts, cap_ms);
+                    let enc_cost = t_ms.saturating_sub(cap_ms).clamp(1, 500) as u32;
+                    (ts, render_cost, enc_cost)
+                } else {
+                    (meta.pose_ts, 0, 0)
+                };
+            let hdr = PicoDynamicHeader {
+                frame_index,
+                pose: meta.pose,
+                gaze_x: meta.gaze[0],
+                gaze_y: meta.gaze[1],
+                timestamp_ns,
+                stat_encode_start,
+                stat_encode_finish,
+                stat_present_cost: 0,
+            };
+            hdr.serialize_versioned(&au, package_type.legacy_dynamic)
+        }
+    }
 }
 
 /// Fast CPU procedural stereo VR sky/grid renderer reacting to real-time HMD yaw & pitch.
