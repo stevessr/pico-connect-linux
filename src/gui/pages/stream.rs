@@ -1,13 +1,15 @@
 use rune::{El, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, NumberField, TextInput};
 
+mod bitrate;
+pub(crate) use bitrate::Bitrate;
+
 use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
 use pico_connect_linux::media::gpu::{self, EncoderRouting, EncoderSelection};
 use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
 use pico_connect_linux::proto::ps_rpc::pico_connect::DisplayType;
 use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
 use pico_connect_linux::runtime::NetworkPriority;
-use pico_connect_linux::session::MAX_DESKTOP_BITRATE_KBPS;
 use pico_connect_linux::vr::session::VrFrameSource;
 
 use crate::actions::VrChange;
@@ -271,33 +273,9 @@ fn vr_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
         VrFrameSource::TestScene,
     ];
     let wifi_label = s.t("无线 VR 初始总码率上限", "Wi-Fi VR initial total bitrate limit");
-    let wifi_max = c.wireless_vr_initial_max_kbps();
-    let wifi_now = c.wireless_vr_initial_kbps();
-    let wifi_input = NumberField::new(&s.wifi_vr_bitrate_field)
-        .label(wifi_label)
-        .on_edit(|s: &mut Gui| &mut s.wifi_vr_bitrate_field)
-        .range(20.0..=wifi_max as f64 / 1000.0)
-        .decimals(3).step(1.0).allow_empty(false).suffix(" Mbps")
-        .on_commit(|s: &mut Gui, v| {
-            if let Some(v) = v {
-                s.cfg.p4u_tcp_max_bitrate_kbps = mbps_to_kbps(v, 20_000, s.cfg.wireless_vr_initial_max_kbps());
-            }
-            s.sync_bitrate_fields();
-        })
-        .build(k).w(122.0).key("p4u-wifi-cap-number");
-    let mut wifi_control = row().center_y().gap(8.0);
-    if wifi_max > 20_000 {
-        wifi_control = wifi_control.child(crate::ui::slider(k, wifi_label, "p4u-wifi-cap",
-            wifi_now as f32 / 1000.0, 20.0..=wifi_max as f32 / 1000.0, 1.0,
-            format!("{} Mbps", wifi_now as f64 / 1000.0),
-            |s, v, _| {
-                s.cfg.p4u_tcp_max_bitrate_kbps = mbps_to_kbps(v as f64, 20_000, s.cfg.wireless_vr_initial_max_kbps());
-                s.wifi_vr_bitrate_field.set_value(Some(s.cfg.p4u_tcp_max_bitrate_kbps as f64 / 1000.0));
-            }));
-    }
     let mut vr_rows = vec![
         explained(k, wifi_label, s.t("不能超过所选双眼总码率。建议从 120 Mbps 起步，USB 不使用此上限。", "Cannot exceed the selected stereo limit. Start at 120 Mbps; USB does not use this setting."),
-            wifi_control.child(wifi_input)),
+            Bitrate::Wifi.control(s, k)),
     ];
     if !show_wifi_cap(s) { vr_rows.clear(); }
     let vr = group(
@@ -531,26 +509,7 @@ fn desktop_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
             explained(
                 k, s.t("码率", "Bitrate"),
                 s.t("TCP 实验性上限 1000 Mbps，实际吞吐取决于网络和编码器。USB 上限不变。", "Experimental TCP ceiling: 1000 Mbps. Actual throughput depends on the encoder and network. USB is unchanged."),
-                row().center_y().gap(8.0)
-                    .child(crate::ui::slider(k, s.t("码率", "Bitrate"), "desk-br",
-                        c.desktop_bitrate_kbps as f32 / 1000.0,
-                        5.0..=MAX_DESKTOP_BITRATE_KBPS as f32 / 1000.0, 1.0,
-                        format!("{} Mbps", c.desktop_bitrate_kbps as f64 / 1000.0),
-                        |s, v, _| {
-                            s.cfg.desktop_bitrate_kbps = mbps_to_kbps(v as f64, 5_000, MAX_DESKTOP_BITRATE_KBPS);
-                            s.desktop_bitrate_field.set_value(Some(s.cfg.desktop_bitrate_kbps as f64 / 1000.0));
-                        }))
-                    .child(NumberField::new(&s.desktop_bitrate_field)
-                        .label(s.t("桌面码率", "Desktop bitrate"))
-                        .on_edit(|s: &mut Gui| &mut s.desktop_bitrate_field)
-                        .range(5.0..=MAX_DESKTOP_BITRATE_KBPS as f64 / 1000.0)
-                        .decimals(3).step(1.0).allow_empty(false).suffix(" Mbps")
-                        .on_commit(|s: &mut Gui, v| {
-                            if let Some(v) = v {
-                                s.cfg.desktop_bitrate_kbps = mbps_to_kbps(v, 5_000, MAX_DESKTOP_BITRATE_KBPS);
-                            }
-                            s.sync_bitrate_fields();
-                        }).build(k).w(122.0).key("desk-br-number")),
+                Bitrate::Desktop.control(s, k),
             ),
         ],
     );
@@ -1063,6 +1022,7 @@ pub(crate) fn apply_profile(s: &mut Gui) {
 #[cfg(test)]
 mod bitrate_ui_tests {
     use super::*;
+    use pico_connect_linux::session::MAX_DESKTOP_BITRATE_KBPS;
 
     #[test]
     fn high_vr_presets_use_nested_hundred_families() {

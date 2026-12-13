@@ -1022,6 +1022,86 @@ mod tests {
     }
 
     #[test]
+    fn bitrate_readout_edits_in_place_and_preserves_slider_and_limits() {
+        use rune::Key;
+        for (tab, key, initial, limit) in [
+            ("Desktop", "desk-br", 100_000, 1_000_000),
+            ("Vr", "p4u-wifi-cap", 135_000, 335_000),
+        ] {
+            let mut rt = scene("stream");
+            rt.state.cfg.app_version_name = Some("10.6.7".to_owned());
+            rt.state.cfg.vr_bitrate_kbps = 335_000;
+            rt.state.cfg.desktop_bitrate_kbps = 100_000;
+            rt.state.cfg.p4u_tcp_max_bitrate_kbps = 135_000;
+            let current = |s: &Gui| if tab == "Vr" { s.cfg.p4u_tcp_max_bitrate_kbps } else { s.cfg.desktop_bitrate_kbps };
+            let value = format!("{key}-value");
+            let number = format!("{key}-number");
+            settle(&mut rt);
+            rt.click(&format!("nav-Stream-{tab}"));
+            settle(&mut rt);
+            rt.click(&format!("jump-stream-{}", tab.to_lowercase()));
+            settle(&mut rt);
+            assert_eq!(current(&rt.state), initial);
+            assert!(rt.find(&number).is_none());
+            assert_eq!(rt.elements().iter().filter(|e| e.text.as_deref() == Some(&format!("{} Mbps", initial / 1000))).count(), 1);
+            let slot = element(&rt, &value).rect;
+            rt.click(&value);
+            settle(&mut rt);
+            assert!(rt.find(&value).is_none());
+            assert_eq!(element(&rt, &number).rect[2], slot[2]);
+            assert!(rt.elements().iter().any(|e| e.focused && e.role == "spinbutton"));
+            press(&mut rt, Key::Text("123.456".into()));
+            press(&mut rt, Key::Enter);
+            assert_eq!(current(&rt.state), 123_456);
+            assert!(rt.find(&number).is_none());
+
+            assert!(element(&rt, &value).focused);
+            press(&mut rt, Key::Enter);
+            assert!(rt.find(&number).is_some());
+            press(&mut rt, Key::Text("70".into()));
+            press(&mut rt, Key::Escape);
+            assert_eq!(current(&rt.state), 123_456);
+            assert!(rt.find(&number).is_none());
+
+            rt.click(&value);
+            settle(&mut rt);
+            press(&mut rt, Key::Text("1100".into()));
+            rt.update(|_, tx| tx.blur());
+            settle(&mut rt);
+            assert_eq!(current(&rt.state), limit);
+            assert!(rt.find(&number).is_none());
+
+            let [x, y, w, h] = element(&rt, key).rect;
+            rt.pointer_down(x + w / 2., y + h / 2.);
+            rt.pointer_move(x + w / 3., y + h / 2.);
+            rt.pointer_up(x + w / 3., y + h / 2.);
+            settle(&mut rt);
+            let dragged = current(&rt.state);
+            assert!(dragged > 20_000 && dragged < limit);
+            assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(&format!("{} Mbps", dragged / 1000))));
+        }
+    }
+
+    #[test]
+    fn wifi_bitrate_at_stereo_floor_has_one_non_drifting_value() {
+        let mut rt = scene("stream");
+        rt.state.cfg.app_version_name = Some("10.6.7".into());
+        rt.state.cfg.vr_bitrate_kbps = 20_000;
+        rt.state.clamp_bitrate();
+        settle(&mut rt);
+        rt.click("jump-stream-vr");
+        settle(&mut rt);
+        assert!(rt.find("p4u-wifi-cap").is_none());
+        rt.click("p4u-wifi-cap-value");
+        settle(&mut rt);
+        press(&mut rt, rune::Key::Text("55".into()));
+        press(&mut rt, rune::Key::Enter);
+        assert_eq!(rt.state.cfg.p4u_tcp_max_bitrate_kbps, 20_000);
+        assert!(rt.find("p4u-wifi-cap-number").is_none());
+        assert!(rt.find("p4u-wifi-cap-value").is_some());
+    }
+
+    #[test]
     fn stereo_dropdown_accepts_nonpreset_and_changes_limit() {
         let mut rt = scene("stream");
         rt.state.cfg.vr_bitrate_kbps = 335_000;
