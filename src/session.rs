@@ -987,6 +987,15 @@ struct ActiveStreamGroup {
     desktop_encoder: Option<crate::transport::tcp::DesktopEncoderObservation>,
 }
 
+impl ActiveStreamGroup {
+    fn stop_desktop(&self) {
+        if let Some(encoder) = &self.desktop_encoder {
+            encoder.retire();
+        }
+        let _ = self.stop_tx.send(true);
+    }
+}
+
 struct VrBitrate {
     control: AdaptiveBitrate,
     initial: u32,
@@ -5287,7 +5296,7 @@ impl PeerSession {
         // Only replace displays explicitly re-requested; keep other active displays running!
         for p in &params {
             if let Some(prev) = self.active_desktop.remove(&p.display_id) {
-                let _ = prev.stop_tx.send(true);
+                prev.stop_desktop();
                 for ch in prev.channels {
                     self.channel_roles.remove(&ch);
                 }
@@ -5545,7 +5554,10 @@ impl PeerSession {
             self.video_tx_channels
                 .insert(pv.stream_id, (Arc::clone(&pv.tx_ch), pv.kf_tx));
             let (d_stop_tx, d_stop_rx) = watch::channel(false);
-            let encoder = crate::transport::tcp::DesktopEncoderObservation::default();
+            let package = self.cfg.media_package(
+                self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
+            );
+            let encoder = crate::transport::tcp::DesktopEncoderObservation::new(package);
             spawn_desktop_video_streamer(
                 pv.display_id.clone(),
                 self.displays
@@ -5557,9 +5569,7 @@ impl PeerSession {
                     })
                     .map(|d| d.display_name.clone()),
                 pv.tx_ch,
-                self.cfg.media_package(
-                    self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
-                ),
+                package,
                 self.cfg.capture_source,
                 self.vdisp_mgr.clone(),
                 pv.enc_cfg,
@@ -5576,7 +5586,7 @@ impl PeerSession {
                     channels: vec![pv.vch],
                 },
             ) {
-                let _ = prev.stop_tx.send(true);
+                prev.stop_desktop();
                 for ch in prev.channels {
                     self.channel_roles.remove(&ch);
                 }
@@ -5936,7 +5946,9 @@ impl PeerSession {
 
         // Silence the old capture task BEFORE spawning the replacement so stale packets
         // cannot race onto the preserved HMD remote channel during teardown.
+        let active = self.active_desktop.get(display_id)?.desktop_encoder.as_ref()?;
         let current_remote_ch = existing_tx_ch.swap(0, Ordering::Relaxed);
+        let encoder = self.sender.restart_desktop_encoder(active, current_remote_ch);
         // Do not attribute a sampling interval spanning an encoder reconfiguration to its new mode.
         self.video_sample = None;
         let new_tx_ch = Arc::new(AtomicU8::new(current_remote_ch));
@@ -5967,7 +5979,6 @@ impl PeerSession {
         );
         self.video_tx_channels
             .insert(stream_id.clone(), (Arc::clone(&new_tx_ch), kf_tx));
-        let encoder = crate::transport::tcp::DesktopEncoderObservation::default();
         if let Some(prev) = self.active_desktop.insert(
             display_id.to_string(),
             ActiveStreamGroup {
@@ -6931,7 +6942,7 @@ impl PeerSession {
                         self.video_tx_channels.remove(&vs.stream_id);
                     }
                     if let Some(grp) = self.active_desktop.remove(id) {
-                        let _ = grp.stop_tx.send(true);
+                        grp.stop_desktop();
                         for ch in grp.channels {
                             self.channel_roles.remove(&ch);
                         }
@@ -6946,7 +6957,7 @@ impl PeerSession {
                     self.video_tx_channels.remove(&vs.stream_id);
                 }
                 for (_, grp) in self.active_desktop.drain() {
-                    let _ = grp.stop_tx.send(true);
+                    grp.stop_desktop();
                     for ch in grp.channels {
                         self.channel_roles.remove(&ch);
                     }
@@ -6990,7 +7001,7 @@ impl PeerSession {
         }
         if !self.active_desktop.is_empty() {
             for (_, grp) in self.active_desktop.drain() {
-                let _ = grp.stop_tx.send(true);
+                grp.stop_desktop();
                 for ch in grp.channels {
                     self.channel_roles.remove(&ch);
                 }
@@ -7595,6 +7606,57 @@ mod refresh_cap_tests {
         });
         session.adapt_vr_bitrate();
         (session, client, rx)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ffmpeg with libx264 and local TCP loopback"]
+    async fn desktop_restart_preserves_wire_sequence_with_software_capture() {
+        use crate::media::dynamic_packet::PicoDynamicHeader;
+        use crate::media::encoder::{CaptureSource, annexb_is_keyframe};
+        use crate::transport::tcp::DesktopEncoderObservation;
+        use tokio::io::AsyncReadExt;
+        let (mut session, mut client, _rx) = loopback_stereo().await;
+        session.cfg.app_version_name = Some("10.6.7".into());
+        session.cfg.capture_source = CaptureSource::TestPattern;
+        session.cfg.encoder_backend = EncoderBackend::Software;
+        session.cfg.codec = VideoCodecType::KH264;
+        session.cfg.package_type = PackageType::KDynamic;
+        let id = b"test-output".to_vec();
+        let format = session.cfg.media_package(None);
+        let original = DesktopEncoderObservation::new(format);
+        session.desktop_video_streams.insert("test".into(), VideoStream {
+            stream_id: id.clone(),
+            connection_config: Some(ConnectionConfig { channel: 5, ..Default::default() }),
+            video_codec_config: Some(VideoCodecConfig::default()),
+            ..Default::default()
+        });
+        session.active_desktop.insert("test".into(), ActiveStreamGroup {
+            stop_tx: watch::channel(false).0, channels: vec![5], desktop_encoder: Some(original),
+        });
+        session.video_tx_channels.insert(id.clone(), (Arc::new(AtomicU8::new(9)), mpsc::channel(1).0));
+        let mut previous = 0;
+        for rate in [4_000, 6_000, 5_000] {
+            assert_eq!(session.restart_active_desktop_stream("test", 320, 240, 15, rate), Some(true));
+            assert_eq!(session.desktop_video_streams["test"].stream_id, id);
+            let read = async {
+                for _ in 0..3 {
+                    let channel = client.read_u8().await.unwrap();
+                    assert_eq!(channel, 9);
+                    let len = client.read_u32().await.unwrap() as usize;
+                    let mut bytes = vec![0; len];
+                    client.read_exact(&mut bytes).await.unwrap();
+                    let (header, au) = PicoDynamicHeader::parse_versioned(&bytes, format.legacy_dynamic).unwrap();
+                    assert!(header.frame_index > previous);
+                    previous = header.frame_index;
+                    if annexb_is_keyframe(VideoCodecType::KH264, au) == Some(true) {
+                        return;
+                    }
+                }
+                panic!("no fresh IDR");
+            };
+            tokio::time::timeout(Duration::from_secs(5), read).await.unwrap();
+        }
+        session.stop_desktop_video_only(None);
     }
 
     #[tokio::test]

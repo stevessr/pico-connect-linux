@@ -656,7 +656,7 @@ pub fn spawn_desktop_video_streamer(
             false
         };
         let screencopy_output = managed_target.or(physical_output);
-        let mut frame_index: u32 = 1;
+        let mut frame_index = sender.desktop_start_index();
         #[cfg(native_qsv)]
         if native_qsv_quality_enabled(capture_source, cfg.backend, cfg.device.as_deref())
             && (cfg.codec == VideoCodecType::KH265 || (!cfg.bit_depth_10 && cfg.codec == VideoCodecType::KH264))
@@ -767,6 +767,7 @@ pub fn spawn_desktop_video_streamer(
                     package_type,
                     cfg.clone(),
                     sender.clone(),
+                    frame_index,
                     &mut keyframe_rx,
                     &mut stop_rx,
                     !measuring && niri_gpu && prefer_screencopy(),
@@ -1859,12 +1860,13 @@ async fn run_gstreamer_pipewire_capture(
     package_type: VideoPacketFormat,
     cfg: VideoEncoderConfig,
     sender: PeerSender,
+    start_index: u32,
     keyframe_rx: &mut mpsc::Receiver<()>,
     stop_rx: &mut watch::Receiver<bool>,
     fallback_screencopy: bool,
 ) -> bool {
     let mut backend = effective_backend(cfg.backend);
-    let mut frame_index: u32 = 1;
+    let mut frame_index = start_index;
     let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
     let measuring = sender.benchmark_origin.is_some();
     let mut skip_portal_fd = false;
@@ -1907,7 +1909,7 @@ async fn run_gstreamer_pipewire_capture(
                 },
                 None => {
                     warn!(display = %display_id, "{}", crate::i18n::tr("PipeWire source unavailable on pipeline launch", "启动管线时 PipeWire 采集源不可用"));
-                    return fallback_screencopy && frame_index == 1;
+                    return fallback_screencopy && frame_index == start_index;
                 }
             },
         };
@@ -2024,7 +2026,7 @@ async fn run_gstreamer_pipewire_capture(
                 Ok(c) => c,
                 Err(e) => {
                     warn!(display = %display_id, err = %e, "{}", crate::i18n::tr("gst-launch-1.0 spawn failed; falling back to FFmpeg", "gst-launch-1.0 启动失败；回退到 FFmpeg"));
-                    if fallback_screencopy && frame_index == 1 {
+                    if fallback_screencopy && frame_index == start_index {
                         return true;
                     }
                     direct_gst_nvenc = None;
@@ -2165,7 +2167,7 @@ async fn run_gstreamer_pipewire_capture(
                     nv_zero_copy = false;
                     continue;
                 }
-                if fallback_screencopy && frame_index == 1 {
+                if fallback_screencopy && frame_index == start_index {
                     return true;
                 }
                 if use_fd && !measuring {
