@@ -1211,6 +1211,9 @@ pub(crate) fn spawn_ffmpeg_worker<M: Send + Sync + 'static>(
                                 if finished
                                     && let Some((_, _, Some(meta))) = pending_write.take() {
                                         if inflight_meta.len() >= 16 {
+                                            // Losing one pose shifts every subsequent AU.
+                                            // Retire the entire pair rather than inventing metadata.
+                                            if !standalone { break; }
                                             inflight_meta.pop_front();
                                         }
                                         inflight_meta.push_back(meta);

@@ -187,6 +187,13 @@ struct Worker {
     channel: Arc<AtomicU8>, package: VideoPacketFormat, stop: watch::Receiver<bool>,
     force: Arc<AtomicBool>, frame_index: u32, dma: bool, pad: u32, transform: u32,
 }
+// Only while a *converted*, unencoded surface is waiting. Poll once
+// after recovery, bounded well below one 165 Hz refresh. A static source
+// keeps its last edit; submitted reference pictures are never displaced.
+fn refresh_due(age: Duration, fps: u32) -> bool {
+    age >= Duration::from_nanos(1_000_000_000 / u64::from(fps.max(1)))
+}
+
 impl ActiveCapture {
     fn next(&mut self, frame: &mut PwFrame, timeout: i32) -> Result<(bool, bool)> {
         match self {
@@ -540,6 +547,7 @@ impl Worker {
                 pacing.capture_delay(last_conversion_start.elapsed(), shared_cap)
             } else { Duration::ZERO };
             let mut completed_done = None;
+            let held_back = dirty && (in_flight || pending_before);
             let (ready, inverted) = if dirty && in_flight {
                 capture_deferred += 1;
                 completed_done = pipeline.as_ref().expect("pipeline active").poll_timeout(Duration::from_millis(5))?;
@@ -559,7 +567,7 @@ impl Worker {
                 frame = initial;
                 (true, inverted)
             } else {
-                startup.poll_unless_held(|| cap.next(&mut frame, if in_flight { 1 } else { 10 }))?
+                startup.poll_unless_held(|| cap.next(&mut frame, if in_flight || dirty { 1 } else { 10 }))?
             };
             if ready {
                 let target_slot=conversion_slot(zero_copy,in_flight,encoding_slot,latest_slot);
@@ -763,6 +771,14 @@ impl Worker {
             if !cached || channel == 0 { continue; }
             if feedback.is_some_and(|f| f.pending_frames > 0) {
                 if ready && dirty { preencode_skipped += 1; queue_skips = queue_skips.saturating_add(1); }
+                continue;
+            }
+            // Backpressure cleared *during* the wait: we have not polled
+            // capture this iteration. With no in-flight job or queued AU
+            // the next pass checks for a newer surface before submitting.
+            if held_back && startup.0.is_none()
+                && refresh_due(last_conversion_start.elapsed(), effective_fps)
+            {
                 continue;
             }
             // Avoid encoding frames that cannot repair a broken reference chain.
@@ -993,6 +1009,14 @@ mod tests {
 
 #[cfg(test)]
 mod slot_tests{
+    #[test]
+    fn delayed_165hz_surface_gets_one_refresh_opportunity() {
+        use std::time::Duration;
+        assert!(!super::refresh_due(Duration::from_micros(6060),165));
+        assert!(super::refresh_due(Duration::from_micros(6061),165));
+        assert!(!super::refresh_due(Duration::from_millis(10),60));
+    }
+
     use super::conversion_slot;
     #[test]
     fn never_overwrite_in_flight_external_slot(){

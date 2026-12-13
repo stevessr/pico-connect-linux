@@ -1085,7 +1085,6 @@ impl PeerSender {
 
     /// Retire only this encoder generation's still-bound pair. The writer
     /// finishes a dequeued mate before taking another video item.
-    #[cfg(any(native_qsv, test))]
     pub(crate) fn retire_stereo(&self, channels: [u8; 2]) {
         if let VideoTx::Managed(q) = &self.video_tx {
             let mut state = q.inner.lock().unwrap();
@@ -2183,6 +2182,21 @@ mod tests {
         assert_eq!(q.try_pop().unwrap().pkt.payload, packet(43));
     }
 
+
+    #[test]
+    fn usb_stereo_backpressure_cannot_admit_only_one_eye() {
+        let (peer, mut rx) = PeerSender::usb(mpsc::channel(1).0, "usb".into());
+        let queue = |n: u8| peer.try_send_stereo_pair(
+            (5, Bytes::from(vec![n, 0])), (7, Bytes::from(vec![n, 1])), true, 90);
+        assert!(queue(1));
+        let first = rx.try_recv().unwrap().into_current().unwrap();
+        assert_eq!((first.channel, first.payload.as_ref()), (5, &[1,0][..]));
+        assert!(!queue(2));
+        let mate = rx.try_recv().unwrap().into_current().unwrap();
+        assert_eq!((mate.channel, mate.payload.as_ref()), (7, &[1,1][..]));
+        assert!(rx.try_recv().is_err());
+        assert!(queue(3));
+    }
 
     #[test]
     fn desktop_restart_usb_drops_retired_packets_before_bulk_out() {
