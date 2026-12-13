@@ -52,6 +52,7 @@ pub struct Settings {
     pub desktop_dynamic_resolution: bool,
     pub qsv_color: pico_connect_linux::media::encoder::QsvColor,
     pub desktop_bitrate_kbps: u32,
+    pub desktop_budget: pico_connect_linux::desktop::budget::DesktopBudget,
     pub vr_width: u32,
     pub vr_height: u32,
     pub vr_fps: u32,
@@ -151,6 +152,7 @@ impl Settings {
             desktop_dynamic_resolution: c.desktop_dynamic_resolution,
             qsv_color: c.qsv_color,
             desktop_bitrate_kbps: c.desktop_bitrate_kbps,
+            desktop_budget: c.desktop_budget.clone(),
             vr_width: c.vr_width,
             vr_height: c.vr_height,
             vr_fps: c.vr_fps,
@@ -241,6 +243,8 @@ impl Settings {
         c.desktop_fps = if self.desktop_fps == 0 { 0 } else { self.desktop_fps.clamp(30, pico_connect_linux::refresh_rate::MAX_DESKTOP_FPS) };
         c.desktop_dynamic_resolution=self.desktop_dynamic_resolution;
         c.qsv_color = self.qsv_color;
+        c.desktop_budget = self.desktop_budget.clone();
+        c.desktop_budget.normalize();
         c.desktop_bitrate_kbps = self.desktop_bitrate_kbps.clamp(5_000, pico_connect_linux::session::MAX_DESKTOP_BITRATE_KBPS);
         c.vr_width = self.vr_width.clamp(320, 8192) & !1;
         c.vr_height = self.vr_height.clamp(320, 8192) & !1;

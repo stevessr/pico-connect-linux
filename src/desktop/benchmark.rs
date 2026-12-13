@@ -224,6 +224,8 @@ async fn measure(
     let manager = VirtualDisplayManager::new();
     let mut jobs = Vec::new();
     let mut samples = Vec::new();
+    let rates = super::budget::allocate(displays.iter().map(|d|
+        (d.display_id.clone(), cfg.display_target_kbps(Some(d)))).collect(), cfg.desktop_cap_kbps())?;
     let mut needs_portal = false;
     for d in &displays {
         let selection = route(&cfg, &d.display_name, candidate.as_ref().map(|v| &v.0));
@@ -292,7 +294,7 @@ async fn measure(
             fps,
             codec: format.codec,
             bit_depth_10: format.ten_bit,
-            bitrate_kbps: desktop_target_kbps(cfg.desktop_bitrate_kbps, 0, false, native, native_qsv),
+            bitrate_kbps: desktop_target_kbps(rates[&d.display_id], 0, false, native, native_qsv),
             gop: fps,
             backend,
             device,

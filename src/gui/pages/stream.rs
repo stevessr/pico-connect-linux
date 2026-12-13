@@ -507,7 +507,7 @@ fn desktop_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
                 }),
             ),
             explained(
-                k, s.t("码率", "Bitrate"),
+                k, s.t("每屏默认目标", "Default per display"),
                 s.t("TCP 实验性上限 1000 Mbps，实际吞吐取决于网络和编码器。USB 上限不变。", "Experimental TCP ceiling: 1000 Mbps. Actual throughput depends on the encoder and network. USB is unchanged."),
                 Bitrate::Desktop.control(s, k),
             ),
@@ -538,10 +538,12 @@ fn desktop_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
     );
     vec![
         ("stream-desktop", s.t("桌面", "Desktop"), desktop),
+        ("stream-desktop-budget", s.t("多屏码率", "Display budgets"), budget::panel(s, k)),
         ("stream-desktop-picture", s.t("桌面画质", "Desktop picture"), picture),
     ]
 }
 
+mod budget;
 mod gamut;
 
 fn qsv_color_rows(s: &Gui, k: &Kit) -> [El; 4] {
@@ -1013,6 +1015,7 @@ pub(crate) fn apply_profile(s: &mut Gui) {
     s.cfg.desktop_fps = pico_connect_linux::refresh_rate::DEFAULT_DESKTOP_FPS;
     s.cfg.qsv_color = Default::default();
     s.cfg.desktop_bitrate_kbps = 30_000;
+    s.cfg.desktop_budget = Default::default();
     s.clamp_bitrate();
     s.sync_fields();
 }

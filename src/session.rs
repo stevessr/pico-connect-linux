@@ -40,6 +40,7 @@ pub(crate) type LiveDesktopInput = (Option<DesktopInputTuning>, Option<u16>, Opt
 use crate::desktop::input::{CursorPolicy, DesktopInputTuning, TouchConfig, VirtualInputDevice, is_headset_keyboard, is_input_reset};
 use crate::desktop::pch_portal::PchEdge;
 use crate::desktop::virtual_display::VirtualDisplayManager;
+use crate::desktop::budget::{self, DesktopBudget, Rates};
 use crate::media::bitrate::AdaptiveBitrate;
 use crate::media::audio::{
     AUDIO_CHANNELS, AUDIO_SAMPLE_DEPTH, AUDIO_SAMPLE_RATE, AudioRouting, spawn_audio_receiver,
@@ -142,6 +143,7 @@ pub struct ServerConfig {
     pub desktop_dynamic_resolution: bool,
     pub qsv_color: crate::media::encoder::QsvColor,
     pub desktop_bitrate_kbps: u32,
+    pub desktop_budget: DesktopBudget,
     pub vr_width: u32,
     pub vr_height: u32,
     pub vr_fps: u32,
@@ -494,6 +496,7 @@ impl Default for ServerConfig {
             desktop_dynamic_resolution: false,
             qsv_color: Default::default(),
             desktop_bitrate_kbps: 30_000,
+            desktop_budget: DesktopBudget::default(),
             vr_width: 3840,
             vr_height: 3840,
             vr_fps: 90,
@@ -1071,6 +1074,8 @@ pub struct PeerSession {
     desktop_session_id: Option<Vec<u8>>,
     desktop_event_stream: Option<EventStream>,
     desktop_video_streams: HashMap<String, VideoStream>,
+    desktop_workers: budget::Workers,
+    desktop_demands: Rates,
     adaptive_resolutions: HashMap<String, crate::desktop::dynamic_resolution::AdaptiveResolution>,
     adaptive_resolution_last_change: Option<Instant>,
     vr_video_stream_ids: Vec<Vec<u8>>,
@@ -1193,6 +1198,8 @@ impl PeerSession {
             desktop_session_id: None,
             desktop_event_stream: None,
             desktop_video_streams: HashMap::new(),
+            desktop_workers: Default::default(),
+            desktop_demands: Rates::new(),
             adaptive_resolutions: HashMap::new(),
             adaptive_resolution_last_change: None,
             vr_video_stream_ids: Vec::new(),
@@ -2714,8 +2721,7 @@ impl PeerSession {
             }
             TrackingControlCmd::UpdateDisplayLayout(displays) | TrackingControlCmd::RefreshDisplayList(displays) => {
                 let previous = self.displays_for_hmd(&self.displays);
-                let removed: Vec<String> = self.displays.iter().filter(|d| !displays.iter().any(|n| n.display_id == d.display_id && n.connected)).map(|d| d.display_id.clone()).collect();
-                self.stop_desktop_video_only(Some(&removed));
+                self.reconcile_desktop_outputs(&displays);
                 self.release_idle_desktop();
                 self.displays = displays.clone();
                 let apply_here = desktop || (self.tracking_focus() && self.status.as_ref()
@@ -3887,7 +3893,9 @@ impl PeerSession {
                         }
                     }
                 };
-                self.displays = self.vdisp_mgr.merge_detected_displays(displays).await;
+                let displays = self.vdisp_mgr.merge_detected_displays(displays).await;
+                self.reconcile_desktop_outputs(&displays);
+                self.displays = displays;
                 self.sync_displays_to_runtime();
                 debug!(
                     count = self.displays.len(),
@@ -4062,10 +4070,17 @@ impl PeerSession {
                     "{}",
                     crate::i18n::tr("StartDisplayStreamingRequest", "收到 StartDisplayStreamingRequest 开始桌面串流请求")
                 );
-                let applied = self.start_desktop_streaming(&req.streaming_params).await?;
+                let (result, applied) = match self.start_desktop_streaming(&req.streaming_params).await {
+                    Ok(applied) => (ok_result(), applied),
+                    Err(e) => {
+                        push_runtime_log(&self.status, format!("Desktop stream request failed: {e}"));
+                        self.release_idle_desktop();
+                        (err_result(-1, e.to_string()), Vec::new())
+                    }
+                };
                 let resp = StartDisplayStreamingResponse {
                     request_id: req.request_id,
-                    result: ok_result(),
+                    result,
                     streaming_params: applied,
                 };
                 self.reply_event(
@@ -4092,10 +4107,17 @@ impl PeerSession {
                     "{}",
                     crate::i18n::tr("ChangeDisplayStreamingParamRequest", "收到 ChangeDisplayStreamingParamRequest 修改串流参数请求")
                 );
-                let applied = self.change_desktop_streaming_params(&req.streaming_params).await?;
+                let (result, applied) = match self.change_desktop_streaming_params(&req.streaming_params).await {
+                    Ok(applied) => (ok_result(), applied),
+                    Err(e) => {
+                        push_runtime_log(&self.status, format!("Desktop stream request failed: {e}"));
+                        self.release_idle_desktop();
+                        (err_result(-1, e.to_string()), Vec::new())
+                    }
+                };
                 let resp = ChangeDisplayStreamingParamResponse {
                     request_id: req.request_id,
-                    result: ok_result(),
+                    result,
                     streaming_params: applied,
                 };
                 self.reply_event(
@@ -5248,13 +5270,74 @@ impl PeerSession {
         Ok(())
     }
 
+    fn desktop_plan(&self, requested: &[DisplayStreamingParam]) -> anyhow::Result<(Rates, Rates)> {
+        let mut demands = self.desktop_demands.clone();
+        let mut seen = std::collections::HashSet::new();
+        for p in requested {
+            anyhow::ensure!(seen.insert(&p.display_id), "Duplicate desktop stream ID: {}", p.display_id);
+            let display = self.displays.iter().find(|d| d.display_id == p.display_id);
+            let host = self.cfg.display_target_kbps(display);
+            // USB keeps the lower headset/link ceiling. A TCP request cannot
+            // silently replace a configured per-output target or its default.
+            let demand = if self.sender.is_usb() {
+                desktop_target_kbps(host, p.bitrate_kbps, true, false, false).min(host)
+            } else { host };
+            demands.insert(p.display_id.clone(), demand);
+        }
+        let rates = budget::allocate(demands.clone(), self.cfg.desktop_cap_kbps())?;
+        for (id, &rate) in &rates {
+            let Some(active) = self.active_desktop.get(id) else { continue; };
+            let vs = self.desktop_video_streams.get(id).ok_or_else(|| anyhow::anyhow!("Missing active output {id}"))?;
+            if vs.video_codec_config.as_ref().is_some_and(|c| c.bitrate_kbps == rate as i32) { continue; }
+            anyhow::ensure!(active.desktop_encoder.is_some() && vs.video_codec_config.is_some()
+                && vs.connection_config.as_ref().is_some_and(|c| c.channel as u8 != 0)
+                && self.video_tx_channels.contains_key(&vs.stream_id)
+                && self.adaptive_resolutions.contains_key(id), "Cannot rebalance output {id}");
+        }
+        Ok((demands, rates))
+    }
+
+    fn apply_desktop_rates(&mut self, rates: &Rates) -> anyhow::Result<()> {
+        let mut changes = Vec::new();
+        for (id, &rate) in rates {
+            if !self.active_desktop.contains_key(id) { continue; }
+            let vs = self.desktop_video_streams.get(id).ok_or_else(|| anyhow::anyhow!("Missing stream for {id}"))?;
+            let vcc = vs.video_codec_config.as_ref().ok_or_else(|| anyhow::anyhow!("missing codec for {id}"))?;
+            if vcc.bitrate_kbps == rate as i32 { continue; }
+            // Use the unpadded content dimensions, not HEVC coded width.
+            let size = self.adaptive_resolutions.get(id).ok_or_else(|| anyhow::anyhow!("missing geometry for {id}"))?.current;
+            changes.push((rate as i32 > vcc.bitrate_kbps, id, size, vcc.fps as u32, rate));
+        }
+        // Complete all decreases before committing any increases. Each new
+        // worker is gated on actual termination of retired capture tasks.
+        changes.sort_unstable();
+        for (_, id, (w, h), fps, rate) in changes {
+            anyhow::ensure!(self.restart_active_desktop_stream(id, w, h, fps, rate).is_some(),
+                "Cannot reconfigure desktop output {id}");
+        }
+        Ok(())
+    }
+
+    fn reconcile_desktop_outputs(&mut self, displays: &[DisplayInfo]) {
+        let removed: Vec<_> = self.displays.iter().filter(|old| {
+            !displays.iter().any(|new| new.connected && new.display_id == old.display_id
+                && budget::output_key(old) == budget::output_key(new))
+        }).map(|d| d.display_id.clone()).collect();
+        self.stop_desktop_video_only(Some(&removed));
+    }
+
     async fn start_desktop_streaming(
         &mut self,
         requested: &[DisplayStreamingParam],
     ) -> anyhow::Result<Vec<DisplayStreamingParam>> {
-        if self.active_desktop.is_empty() {
-            self.open_desktop_input();
-        }
+        self.start_desktop_with_plan(requested, None).await
+    }
+
+    async fn start_desktop_with_plan(
+        &mut self,
+        requested: &[DisplayStreamingParam],
+        plan: Option<(Rates, Rates)>,
+    ) -> anyhow::Result<Vec<DisplayStreamingParam>> {
         let mut owned_channels = Vec::new();
         let mut applied_params = Vec::new();
         let mut new_video_streams: Vec<(String, VideoStream)> = Vec::new();
@@ -5318,21 +5401,14 @@ impl PeerSession {
 
         let conn_type = self.connection_type() as i32;
 
-        // Only replace displays explicitly re-requested; keep other active displays running!
-        for p in &params {
-            if let Some(prev) = self.active_desktop.remove(&p.display_id) {
-                prev.stop_desktop();
-                for ch in prev.channels {
-                    self.channel_roles.remove(&ch);
-                }
-            }
-            self.adaptive_resolutions.remove(&p.display_id);
-            if let Some(old_vs) = self.desktop_video_streams.remove(&p.display_id) {
-                self.video_tx_channels.remove(&old_vs.stream_id);
-            }
-        }
-
-        let total_desktop_displays = self.desktop_video_streams.len() + params.len();
+        // Stage replacement channels without touching old streams. A rejected
+        // budget, failed channel reservation or failed RPC leaves them intact.
+        let (demands, rates) = match plan {
+            Some(plan) => plan,
+            None => self.desktop_plan(&params)?,
+        };
+        if self.active_desktop.is_empty() { self.open_desktop_input(); }
+        let total_desktop_displays = rates.len();
 
         for p in &params {
             let vch = match self.alloc_channel() {
@@ -5368,6 +5444,7 @@ impl PeerSession {
                 .resolve_desktop_stream_params(
                     p,
                     total_desktop_displays,
+                    rates[&p.display_id],
                     enc_backend,
                     enc_device.as_deref(),
                 )
@@ -5518,8 +5595,15 @@ impl PeerSession {
             .clone();
 
         // Build complete active desktop VideoStream list (existing + newly requested displays)
-        let mut all_video_streams: Vec<VideoStream> =
-            self.desktop_video_streams.values().cloned().collect();
+        let mut all_video_streams = Vec::new();
+        for (id, vs) in &self.desktop_video_streams {
+            if params.iter().any(|p| p.display_id == *id) { continue; }
+            let mut vs = vs.clone();
+            if let (Some(vcc), Some(&rate)) = (&mut vs.video_codec_config, rates.get(id)) {
+                vcc.bitrate_kbps = rate as i32;
+            }
+            all_video_streams.push(vs);
+        }
         for (_, vs) in &new_video_streams {
             all_video_streams.push(vs.clone());
         }
@@ -5564,6 +5648,17 @@ impl PeerSession {
         }
 
         self.desktop_event_stream = Some(desktop_event_stream);
+        for p in &params {
+            if let Some(prev) = self.active_desktop.remove(&p.display_id) {
+                prev.stop_desktop();
+                for ch in prev.channels { self.channel_roles.remove(&ch); }
+            }
+            if let Some(old) = self.desktop_video_streams.remove(&p.display_id) {
+                self.video_tx_channels.remove(&old.stream_id);
+            }
+        }
+        self.apply_desktop_rates(&rates)?;
+        self.desktop_demands = demands;
         for (disp_id, vs) in new_video_streams {
             self.desktop_video_streams.insert(disp_id, vs);
         }
@@ -5583,26 +5678,15 @@ impl PeerSession {
                 self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
             );
             let encoder = crate::transport::tcp::DesktopEncoderObservation::new(package);
-            spawn_desktop_video_streamer(
-                pv.display_id.clone(),
-                self.displays
-                    .iter()
-                    .find(|d| {
-                        d.display_id == pv.display_id
-                            && d.display_type
-                                == crate::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePhysical as i32
-                    })
-                    .map(|d| d.display_name.clone()),
-                pv.tx_ch,
-                package,
-                self.cfg.capture_source,
-                self.vdisp_mgr.clone(),
-                pv.enc_cfg,
-                pv.pad_right,
-                self.sender.observing_desktop_encoder(encoder.clone()),
-                pv.kf_rx,
-                d_stop_rx,
-            );
+            let physical = self.physical_display_name(&pv.display_id);
+            let display_id = pv.display_id.clone();
+            let source = self.cfg.capture_source;
+            let manager = self.vdisp_mgr.clone();
+            let sender = self.sender.observing_desktop_encoder(encoder.clone());
+            self.desktop_workers.launch(d_stop_rx.clone(), move || spawn_desktop_video_streamer(
+                display_id, physical, pv.tx_ch, package, source, manager,
+                pv.enc_cfg, pv.pad_right, sender, pv.kf_rx, d_stop_rx,
+            ));
             if let Some(prev) = self.active_desktop.insert(
                 pv.display_id,
                 ActiveStreamGroup {
@@ -5715,6 +5799,7 @@ impl PeerSession {
         &self,
         p: &DisplayStreamingParam,
         total_desktop_displays: usize,
+        bitrate: u32,
         enc_backend: EncoderBackend,
         enc_device: Option<&str>,
     ) -> (u32, u32, u32, u32, DisplayStreamingParam) {
@@ -5771,28 +5856,6 @@ impl PeerSession {
             total_desktop_displays,
         );
         let fps = desktop_stream_fps(refresh, p.frame_rate, fps_limit);
-        // Keep USB's device/link guard. High TCP targets remain limited by the actual encoder and link.
-        let native_wifi = !self.sender.is_usb()
-            && enc_device.is_none()
-            && crate::desktop::capture::native_desktop_quality_enabled(
-                self.cfg.capture_source,
-                enc_backend,
-            );
-        let native_qsv_wifi = !self.sender.is_usb()
-            && crate::desktop::capture::native_qsv_quality_enabled(
-                self.cfg.capture_source,
-                enc_backend,
-                enc_device,
-            );
-        // Native routes prioritize the host's quality target over a lower headset default.
-        let bitrate = desktop_target_kbps(
-            self.cfg.desktop_bitrate_kbps,
-            p.bitrate_kbps,
-            self.sender.is_usb(),
-            native_wifi,
-            native_qsv_wifi,
-        );
-
         let mut ap = p.clone();
         ap.frame_rate = if p.frame_rate > 1000 {
             (fps * 1000) as i32
@@ -6036,20 +6099,15 @@ impl PeerSession {
         );
         self.input
             .set_display_stream_x_scale(display_id, width, geometry.input_pad);
-        spawn_desktop_video_streamer(
-            display_id.to_string(),
-            physical_name,
-            new_tx_ch,
-            self.cfg
-                .media_package(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())),
-            self.cfg.capture_source,
-            self.vdisp_mgr.clone(),
-            enc_cfg,
-            pad_right,
-            self.sender.observing_desktop_encoder(encoder),
-            kf_rx,
-            d_stop_rx,
-        );
+        let display_id = display_id.to_string();
+        let package = self.cfg.media_package(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()));
+        let source = self.cfg.capture_source;
+        let manager = self.vdisp_mgr.clone();
+        let sender = self.sender.observing_desktop_encoder(encoder);
+        self.desktop_workers.launch(d_stop_rx.clone(), move || spawn_desktop_video_streamer(
+            display_id, physical_name, new_tx_ch, package, source, manager,
+            enc_cfg, pad_right, sender, kf_rx, d_stop_rx,
+        ));
         Some(true)
     }
 
@@ -6237,17 +6295,27 @@ impl PeerSession {
             return Ok(Vec::new());
         }
 
-        let mut applied_by_idx: Vec<Option<DisplayStreamingParam>> = vec![None; requested.len()];
-        let mut unstarted: Vec<(usize, DisplayStreamingParam)> = Vec::new();
-
-        for (idx, p) in requested.iter().enumerate() {
-            if !self.desktop_video_streams.contains_key(&p.display_id)
-                || !self.active_desktop.contains_key(&p.display_id)
-            {
-                unstarted.push((idx, p.clone()));
+        // Preflight the union, including new screens in a mixed change request.
+        let (demands, rates) = self.desktop_plan(requested)?;
+        let new: Vec<_> = requested.iter()
+            .filter(|p| !self.active_desktop.contains_key(&p.display_id)).cloned().collect();
+        let mut started = HashMap::new();
+        if new.is_empty() {
+            self.apply_desktop_rates(&rates)?;
+            self.desktop_demands = demands;
+        } else {
+            // One plan for both existing and newly requested outputs. Never
+            // negotiate a different intermediate split for the new subset.
+            for p in self.start_desktop_with_plan(&new, Some((demands, rates.clone()))).await? {
+                started.insert(p.display_id.clone(), p);
+            }
+        }
+        let mut applied = Vec::with_capacity(requested.len());
+        for p in requested {
+            if let Some(param) = started.remove(&p.display_id) {
+                applied.push(param);
                 continue;
             }
-
             let total_desktop_displays = self.desktop_video_streams.len().max(1);
             let physical_name = self.physical_display_name(&p.display_id);
             let (enc_backend, enc_device) = self.resolve_display_encoder(physical_name.as_deref());
@@ -6255,6 +6323,7 @@ impl PeerSession {
                 .resolve_desktop_stream_params(
                     p,
                     total_desktop_displays,
+                    rates[&p.display_id],
                     enc_backend,
                     enc_device.as_deref(),
                 )
@@ -6264,39 +6333,12 @@ impl PeerSession {
                 res.width = geometry.render_width as f32;
             }
             self.adaptive_resolutions.insert(p.display_id.clone(),crate::desktop::dynamic_resolution::AdaptiveResolution::new((width,height),Instant::now()));
-            match self.restart_active_desktop_stream(&p.display_id, width, height, fps, bitrate) {
-                Some(false) => {
-                    debug!(
-                        display_id = %p.display_id,
-                        width,
-                        height,
-                        fps,
-                        bitrate,
-                        "{}",
-                        crate::i18n::tr("ChangeDisplayStreamingParamRequest unchanged; keeping active desktop stream untouched", "ChangeDisplayStreamingParamRequest 参数未变化；保持当前桌面流不变")
-                    );
-                    applied_by_idx[idx] = Some(applied_param);
-                }
-                Some(true) => {
-                    applied_by_idx[idx] = Some(applied_param);
-                }
-                None => {
-                    unstarted.push((idx, p.clone()));
-                }
-            }
+            anyhow::ensure!(self.restart_active_desktop_stream(&p.display_id, width, height, fps, bitrate).is_some(),
+                "Desktop stream {} unavailable", p.display_id);
+            applied.push(applied_param);
         }
-
-        if !unstarted.is_empty() {
-            let unstarted_params: Vec<DisplayStreamingParam> =
-                unstarted.iter().map(|(_, p)| p.clone()).collect();
-            let started = self.start_desktop_streaming(&unstarted_params).await?;
-            for ((idx, _), ap) in unstarted.into_iter().zip(started.into_iter()) {
-                applied_by_idx[idx] = Some(ap);
-            }
-        }
-
         self.sync_headset_refresh_rate();
-        Ok(applied_by_idx.into_iter().flatten().collect())
+        Ok(applied)
     }
 
     async fn start_vr_streaming(
@@ -6961,6 +7003,7 @@ impl PeerSession {
         match display_ids {
             Some(ids) => {
                 for id in ids {
+                    self.desktop_demands.remove(id);
                     self.adaptive_resolutions.remove(id);
                     self.input.clear_display_stream_x_scale(id);
                     if let Some(vs) = self.desktop_video_streams.remove(id) {
@@ -6976,6 +7019,7 @@ impl PeerSession {
                 }
             }
             None => {
+                self.desktop_demands.clear();
                 self.adaptive_resolutions.clear();
                 self.input.clear_all_display_stream_x_scales();
                 for (_, vs) in self.desktop_video_streams.drain() {
@@ -6988,6 +7032,13 @@ impl PeerSession {
                     }
                     stopped_any = true;
                 }
+            }
+        }
+        if stopped_any && !self.desktop_demands.is_empty() {
+            if let Err(e) = budget::allocate(self.desktop_demands.clone(), self.cfg.desktop_cap_kbps())
+                .and_then(|rates| self.apply_desktop_rates(&rates))
+            {
+                push_runtime_log(&self.status, format!("Desktop bitrate rebalance failed: {e}"));
             }
         }
         if stopped_any && self.active_desktop.is_empty() {
@@ -7010,6 +7061,7 @@ impl PeerSession {
     }
 
     fn stop_desktop_streaming(&mut self) {
+        self.desktop_demands.clear();
         self.adaptive_resolutions.clear();
         self.adaptive_resolution_last_change=None;
         self.record_desktop_telemetry(|st| {
@@ -7633,6 +7685,57 @@ mod refresh_cap_tests {
         });
         session.adapt_vr_bitrate();
         (session, client, rx)
+    }
+
+    #[tokio::test]
+    async fn desktop_budget_two_three_two_and_failed_replacement() {
+        let (mut session, _client, _rx) = loopback_stereo().await;
+        session.cfg.capture_source = crate::media::encoder::CaptureSource::TestPattern;
+        session.cfg.encoder_backend = EncoderBackend::Software;
+        session.cfg.codec = VideoCodecType::KH264;
+        session.cfg.desktop_budget.independent_kbps = 36_000;
+        session.remote_switch_channel = Some(1);
+        session.active_audio_streams.push(Default::default()); // no audio device
+        let param = |id: &str| DisplayStreamingParam {
+            display_id: id.into(), bitrate_kbps: 2_000_000, frame_rate: 15,
+            resolution: Some(Resolution { width: 320., height: 240., scale: 1. }), ..Default::default()
+        };
+        for (id, name, rate) in [("1", "DP-1", 36_000), ("2", "eDP-1", 18_000), ("3", "HDMI-A-1", 9_000)] {
+            session.displays.push(DisplayInfo {
+                display_id: id.into(), display_name: name.into(), connected: true,
+                display_type: DisplayType::KDisplayTypePhysical as i32, ..Default::default()
+            });
+            session.cfg.desktop_budget.targets.insert(format!("output:{name}"), rate);
+        }
+        let rates = |s: &PeerSession| s.desktop_video_streams.iter()
+            .map(|(id, vs)| (id.clone(), vs.video_codec_config.as_ref().unwrap().bitrate_kbps as u32))
+            .collect::<Rates>();
+        let applied = session.start_desktop_streaming(&[param("1"), param("2")]).await.unwrap();
+        assert_eq!(applied.iter().map(|p| p.bitrate_kbps).collect::<Vec<_>>(), [24_000, 12_000]);
+        let initial = rates(&session);
+        let id = session.desktop_video_streams["1"].stream_id.clone();
+        let applied = session.change_desktop_streaming_params(&[param("3"), param("1")]).await.unwrap();
+        let three = rates(&session);
+        assert_eq!(three.values().sum::<u32>(), 36_000);
+        assert_eq!(applied[0].bitrate_kbps as u32, three["3"]);
+        assert_eq!(applied[1].bitrate_kbps as u32, three["1"]);
+        assert_eq!(session.desktop_video_streams["1"].stream_id, id);
+        assert!(session.start_desktop_streaming(&[param("2"), param("2")]).await.is_err());
+        assert_eq!(rates(&session), three);
+        let mut screens = session.displays.clone();
+        screens.retain(|d| d.display_id != "3");
+        session.reconcile_desktop_outputs(&screens);
+        assert_eq!(rates(&session), initial);
+        // A channel reservation failure must not evict a working display.
+        for channel in 1..=240 {
+            session.channel_roles.entry(channel).or_insert(ChannelRole::VrEventStream);
+        }
+        assert!(session.start_desktop_streaming(&[param("1")]).await.is_err());
+        assert_eq!(rates(&session), initial);
+        assert_eq!(session.desktop_video_streams["1"].stream_id, id);
+        assert_eq!(session.active_desktop.len(), 2);
+        session.stop_desktop_video_only(None);
+        assert!(session.desktop_demands.is_empty());
     }
 
     #[tokio::test]

@@ -1,3 +1,4 @@
+pub mod budget;
 pub mod benchmark;
 pub mod capture;
 pub mod backend;
