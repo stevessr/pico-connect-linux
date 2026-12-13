@@ -23,7 +23,7 @@ use tracing::{debug, info, trace, warn};
 use crate::media::dynamic_packet::{
     VideoPacketFormat, DynamicExtension, PicoDynamicHeader, PoseHeader,
 };
-use crate::media::encoder::{VideoEncoderConfig, is_keyframe_au, spawn_rate_controlled_encoder};
+use crate::media::encoder::{VideoEncoderConfig, is_vr_keyframe_au, spawn_rate_controlled_encoder};
 use crate::proto::ps_rpc::package_config::PackageType;
 use crate::proto::ps_rpc::pico_connect::{DevicePoseAdjustment, DevicePoseAdjustmentEvent};
 use crate::proto::ps_rpc::{
@@ -2235,44 +2235,64 @@ struct FramePoseMeta {
 }
 
 #[derive(Default)]
-struct EncodedEyeGate {
-    channel: u8,
+struct EncodedStereoGate {
+    channels: [u8; 2],
     ready: bool,
+    requested_at: Option<Instant>,
 }
 
-impl EncodedEyeGate {
-    /// Returns (forward, request IDR). A fresh socket has no decodable reference chain.
-    fn frame(&mut self, channel: u8, is_idr: bool) -> (bool, bool) {
-        let rebound = self.channel != channel;
-        if rebound {
-            self.channel = channel;
+impl EncodedStereoGate {
+    /// After Unix reconnect, channel change (including between the eyes), or
+    /// queue rejection, neither reference chain is usable without a joint IDR.
+    fn admit(&mut self, left: [u8; 2], right: [u8; 2], joint_idr: bool) -> bool {
+        if self.channels != right || left != right {
+            self.channels = right;
             self.ready = false;
         }
-        if channel == 0 {
-            return (false, false);
+        if left != right || right.contains(&0) || right[0] == right[1] {
+            return false;
         }
-        self.ready |= is_idr;
-        (self.ready, rebound)
+        self.ready |= joint_idr;
+        self.ready
+    }
+
+    // Retry even when the gate is closed. A second overflow during the old
+    // 500 ms cooldown otherwise waited for the next GOP or the global TCP tick.
+    fn request_due(&mut self, now: Instant) -> bool {
+        self.ready = false;
+        if self.channels.contains(&0) || self.channels[0] == self.channels[1]
+            || self.requested_at.is_some_and(|t| now.duration_since(t) < Duration::from_millis(150))
+        {
+            return false;
+        }
+        self.requested_at = Some(now);
+        true
     }
 }
 
 #[cfg(test)]
 #[test]
-fn encoded_eye_requires_a_fresh_idr_after_reconnect_or_rebind() {
-    let mut eyes: [EncodedEyeGate; 2] = Default::default();
-    assert_eq!(eyes[0].frame(7, true), (true, true));
-    assert_eq!(eyes[0].frame(7, false), (true, false));
-    assert_eq!(eyes[1].frame(8, false), (false, true));
-    assert_eq!(eyes[0].frame(0, false), (false, false));
-    assert_eq!(eyes[0].frame(7, false), (false, true));
-    assert_eq!(eyes[0].frame(7, true), (true, false));
+fn encoded_stereo_requires_a_joint_idr_after_reconnect_rebind_or_drop() {
+    let mut gate = EncodedStereoGate::default();
+    let a = [7, 8];
+    let b = [7, 9];
+    assert!(!gate.admit(a, a, false));
+    assert!(gate.admit(a, a, true));
+    assert!(gate.admit(a, a, false));
+    assert!(!gate.admit(a, b, true));
+    assert!(!gate.admit(b, b, false));
+    assert!(gate.admit(b, b, true));
+    assert!(!gate.admit([0, 9], [0, 9], true));
+    assert!(!gate.admit(b, b, false));
+    assert!(gate.admit(b, b, true));
 
-    let mut reconnected: [EncodedEyeGate; 2] = Default::default();
-    assert_eq!(reconnected[0].frame(7, false), (false, true));
-    assert_eq!(reconnected[1].frame(8, false), (false, true));
-    assert_eq!(reconnected[0].frame(7, true), (true, false));
-    reconnected[0].ready = false; // queue dropped part of the reference chain
-    assert_eq!(reconnected[0].frame(7, false), (false, false));
+    let now = Instant::now();
+    assert!(gate.request_due(now));
+    assert!(!gate.admit(b, b, false));
+    assert!(!gate.request_due(now + Duration::from_millis(30)));
+    assert!(gate.request_due(now + Duration::from_millis(150)));
+    assert!(gate.admit(b, b, true));
+    assert!(!EncodedStereoGate::default().admit(b, b, false));
 }
 
 /// Spawn synchronized dual-eye VR streaming (`left_eye` + `right_eye`):
@@ -2345,6 +2365,7 @@ pub fn spawn_vr_stereo_streamer(
         let direct_c = Arc::clone(&direct_active);
         let fb_stop_tx_c = fb_stop_tx.clone();
         let mut stop_enc = stop_rx.clone();
+        let fps = per_eye_cfg.fps;
 
         tokio::spawn(async move {
             let sock_path = encoded_socket_path();
@@ -2361,9 +2382,8 @@ pub fn spawn_vr_stereo_streamer(
                 .map(|m| (m.dev(), m.ino()));
             info!(path = %sock_path.display(), "{}", crate::i18n::tr("zero-copy VR encoded stream socket listening", "零拷贝 VR 编码流套接字正在监听"));
 
-            let mut logged_first_l = false;
-            let mut logged_first_r = false;
-            let mut last_drop_kf_req = Instant::now() - Duration::from_secs(10);
+            let mut logged_first_pair = false;
+            let mut stat_admitted = 0_u64;
             let mut logged_unbound = false;
             let mut stat_frames_l: u64 = 0;
             let mut stat_bytes_l: u64 = 0;
@@ -2382,7 +2402,10 @@ pub fn spawn_vr_stereo_streamer(
                         };
                         info!("{}", crate::i18n::tr("driver_pico_linux.so connected to vr-encoded.sock (zero-copy NVENC active!)", "driver_pico_linux.so 已连接到 vr-encoded.sock（零拷贝 NVENC 已激活！）"));
                         hub_c.request_vr_keyframe();
-                        let mut eyes: [EncodedEyeGate; 2] = Default::default();
+                        let mut gate = EncodedStereoGate {
+                            requested_at: Some(Instant::now()), ..Default::default()
+                        };
+                        let mut pending_left = None::<(EncodedEyePacketHeader, [u8; 2], Bytes)>;
                         let mut hdr_buf = [0u8; std::mem::size_of::<EncodedEyePacketHeader>()];
                         let mut payload_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
 
@@ -2402,6 +2425,7 @@ pub fn spawn_vr_stereo_streamer(
                             let hdr: EncodedEyePacketHeader =
                                 unsafe { std::ptr::read_unaligned(hdr_buf.as_ptr() as *const _) };
                             if hdr.magic != ENCODED_MAGIC
+                                || hdr.eye != u32::from(pending_left.is_some())
                                 || hdr.payload_len == 0
                                 || hdr.payload_len > 16 * 1024 * 1024
                             {
@@ -2422,30 +2446,7 @@ pub fn spawn_vr_stereo_streamer(
                                 break;
                             }
 
-                            if !direct_c.swap(true, Ordering::AcqRel) {
-                                // Stop any SHM/FFmpeg fallback immediately once direct NVENC delivers frames
-                                let _ = fb_stop_tx_c.send(true);
-                            }
-
-                            let is_left = hdr.eye == 0;
-                            let is_idr = (hdr.flags & 1) != 0;
-                            let tx_ch = if is_left {
-                                lch.load(Ordering::Relaxed)
-                            } else {
-                                rch.load(Ordering::Relaxed)
-                            };
-                            let (forward, request_idr) = eyes[usize::from(!is_left)].frame(tx_ch, is_idr);
-                            if request_idr {
-                                hub_c.request_vr_keyframe();
-                            }
-                            if !forward {
-                                if tx_ch == 0 && !logged_unbound {
-                                    logged_unbound = true;
-                                    debug!(eye = hdr.eye, "{}", crate::i18n::tr("dropping VR frames until the HMD binds the eye streams (SetStreamingSessionParamResponse)", "头显绑定双眼视频流前暂时丢弃 VR 帧（SetStreamingSessionParamResponse）"));
-                                }
-                                continue;
-                            }
-
+                            let channels = [lch.load(Ordering::Acquire), rch.load(Ordering::Acquire)];
                             let pose = PoseHeader {
                                 orientation: hdr.orientation,
                                 position: hdr.position,
@@ -2519,63 +2520,62 @@ pub fn spawn_vr_stereo_streamer(
                                 }
                             };
 
-                            let pkt_len = pkt.len();
-                            let queued = sender_c.try_send_video_frame(tx_ch, pkt, is_idr);
-                            if is_left {
-                                hub_c.steamvr_frames_captured.fetch_add(1, Ordering::Relaxed);
-                                stat_frames_l += 1;
-                                stat_bytes_l += payload_buf.len() as u64;
-                                if queued && !logged_first_l {
-                                    logged_first_l = true;
-                                    debug!(
-                                        eye = "left_eye",
-                                        channel = tx_ch,
-                                        frame_index = hdr.frame_index,
-                                        width = hdr.width,
-                                        height = hdr.height,
-                                        codec = hdr.codec,
-                                        bytes = pkt_len,
-                                        idr = (hdr.flags & 1) != 0,
-                                        "{}",
-                                        crate::i18n::tr("first zero-copy NVENC VR eye frame admitted to the send queue", "首帧零拷贝 NVENC VR 画面已进入发送队列")
-                                    );
-                                }
-                                if last_stat_at.elapsed() >= Duration::from_secs(5) {
-                                    let avg_kb = stat_bytes_l.checked_div(stat_frames_l).unwrap_or(0) / 1024;
-                                    debug!(
-                                        direct_nvenc_frames_5s = stat_frames_l,
-                                        avg_eye_kb = avg_kb,
-                                        res = format_args!("{}x{}", hdr.width, hdr.height),
-                                        "{}",
-                                        crate::i18n::tr("zero-copy NVENC VR stats", "零拷贝 NVENC VR 统计")
-                                    );
-                                    stat_frames_l = 0;
-                                    stat_bytes_l = 0;
-                                    last_stat_at = Instant::now();
-                                }
-                            } else if queued && !logged_first_r {
-                                logged_first_r = true;
+                            if hdr.eye == 0 {
+                                pending_left = Some((hdr, channels, pkt));
+                                continue;
+                            }
+                            // SendEncodedStereoLocked writes L then R for one index.
+                            // Never publish a partial pair, including at Unix EOF.
+                            let Some((left, bound, left_pkt)) = pending_left.take() else { break };
+                            if left.frame_index != hdr.frame_index || left.codec != hdr.codec
+                                || left.width != hdr.width || left.height != hdr.height
+                            {
+                                warn!("vr-encoded.sock stereo metadata mismatch");
+                                break;
+                            }
+                            if !direct_c.swap(true, Ordering::AcqRel) {
+                                let _ = fb_stop_tx_c.send(true);
+                            }
+                            if channels.contains(&0) && !logged_unbound {
+                                logged_unbound = true;
+                                debug!("{}", crate::i18n::tr("dropping VR frames until the HMD binds the eye streams (SetStreamingSessionParamResponse)", "头显绑定双眼视频流前暂时丢弃 VR 帧（SetStreamingSessionParamResponse）"));
+                            }
+                            let joint_idr = (left.flags & hdr.flags & 1) != 0;
+                            let queued = gate.admit(bound, channels, joint_idr)
+                                && sender_c.try_send_stereo_pair(
+                                    (channels[0], left_pkt), (channels[1], pkt), joint_idr, fps,
+                                );
+                            if !queued && gate.request_due(Instant::now()) {
+                                hub_c.request_vr_keyframe();
+                            }
+                            if queued && !logged_first_pair {
+                                logged_first_pair = true;
                                 debug!(
-                                    eye = "right_eye",
-                                    channel = tx_ch,
-                                    frame_index = hdr.frame_index,
-                                    width = hdr.width,
-                                    height = hdr.height,
-                                    codec = hdr.codec,
-                                    bytes = pkt_len,
-                                    idr = (hdr.flags & 1) != 0,
+                                    ?channels, frame_index = hdr.frame_index, width = hdr.width,
+                                    height = hdr.height, codec = hdr.codec, idr = joint_idr,
                                     "{}",
-                                    crate::i18n::tr("first zero-copy NVENC VR eye frame admitted to the send queue", "首帧零拷贝 NVENC VR 画面已进入发送队列")
+                                    crate::i18n::tr("first zero-copy NVENC VR stereo pair admitted to the send queue", "首对零拷贝 NVENC VR 双眼画面已进入发送队列")
                                 );
                             }
-                            if !queued {
-                                for eye in &mut eyes {
-                                    eye.ready = false;
-                                }
-                                if last_drop_kf_req.elapsed() >= Duration::from_millis(500) {
-                                    last_drop_kf_req = Instant::now();
-                                    hub_c.request_vr_keyframe();
-                                }
+                            hub_c.steamvr_frames_captured.fetch_add(1, Ordering::Relaxed);
+                            stat_frames_l += 1;
+                            stat_bytes_l += u64::from(left.payload_len);
+                            stat_admitted += u64::from(queued);
+                            if last_stat_at.elapsed() >= Duration::from_secs(5) {
+                                let avg_kb = stat_bytes_l.checked_div(stat_frames_l).unwrap_or(0) / 1024;
+                                debug!(
+                                    direct_nvenc_frames_5s = stat_frames_l,
+                                    stereo_pairs_admitted_5s = stat_admitted,
+                                    stereo_pairs_skipped_5s = stat_frames_l - stat_admitted,
+                                    avg_eye_kb = avg_kb,
+                                    res = format_args!("{}x{}", hdr.width, hdr.height),
+                                    "{}",
+                                    crate::i18n::tr("zero-copy NVENC VR stats", "零拷贝 NVENC VR 统计")
+                                );
+                                stat_admitted = 0;
+                                stat_frames_l = 0;
+                                stat_bytes_l = 0;
+                                last_stat_at = Instant::now();
                             }
                         }
                         debug!("{}", crate::i18n::tr("driver_pico_linux.so disconnected from vr-encoded.sock", "driver_pico_linux.so 已断开与 vr-encoded.sock 的连接"));
@@ -2893,6 +2893,10 @@ fn spawn_eye_encode_and_send(
                         break;
                     };
                     let tx_ch = video_channel.load(Ordering::Relaxed);
+                    if tx_ch != last_ch {
+                        last_ch = tx_ch;
+                        awaiting_idr = true;
+                    }
                     if tx_ch == 0 {
                         // the HMD has not bound this eye's stream yet
                         if !logged_unbound {
@@ -2901,15 +2905,9 @@ fn spawn_eye_encode_and_send(
                         }
                         continue;
                     }
-                    if tx_ch != last_ch {
-                        last_ch = tx_ch;
-                        awaiting_idr = true;
-                    }
-                    if awaiting_idr {
-                        if !is_keyframe_au(cfg.codec, &au) {
-                            continue;
-                        }
-                        awaiting_idr = false;
+                    let is_kf = is_vr_keyframe_au(cfg.codec, &au);
+                    if awaiting_idr && !is_kf {
+                        continue;
                     }
                     let t_ms = now_ms();
                     let t_ns = now_ns();
@@ -2943,7 +2941,6 @@ fn spawn_eye_encode_and_send(
                     let frame_index = meta.frame_index;
                     fallback_frame_index = frame_index.wrapping_add(1).max(1);
 
-                    let is_kf = is_keyframe_au(cfg.codec, &au);
                     let pkt = match package_type.kind {
                         PackageType::KDynamicExtension => {
                             let exts = [
@@ -2995,18 +2992,20 @@ fn spawn_eye_encode_and_send(
                             hdr.serialize_versioned(&au, package_type.legacy_dynamic)
                         }
                     };
-                    if !logged_first_sent {
+                    let bytes = pkt.len();
+                    let queued = sender.try_send_video_frame(tx_ch, pkt, is_kf);
+                    awaiting_idr = !queued;
+                    if queued && !logged_first_sent {
                         logged_first_sent = true;
-                        debug!(
+                        info!(
                             eye = eye_name,
                             channel = tx_ch,
                             frame_index,
-                            bytes = pkt.len(),
+                            bytes,
                             "{}",
-                            crate::i18n::tr("first VR eye video frame transmitted to HMD", "已向头显发送首帧 VR 眼图视频帧")
+                            crate::i18n::tr("first FFmpeg VR eye frame admitted to the send queue", "首帧 FFmpeg VR 眼图已进入发送队列")
                         );
                     }
-                    sender.try_send_video_frame(tx_ch, pkt, is_kf);
                 }
             }
         }
@@ -3501,130 +3500,83 @@ fn hub_ownership_survives_a_stale_session_teardown() {
 }
 
 
-/// E2E: a simulated driver writes stereo RGBA into `vr-frames.shm` (seqlock like
-/// `driver_pico_linux.cpp`); the real `SteamVrShmReader` + real FFmpeg QSV encoder
-/// pipeline must produce H.265 access units with an initial keyframe.
-#[test]
-fn shm_fallback_pipeline_produces_qsv_access_units() {
-    use crate::media::encoder::EncoderBackend;
+/// Use a private file, not the active SteamVR session's shared-memory path.
+#[tokio::test]
+#[ignore = "requires FFmpeg with libx265; run explicitly in desktop CI"]
+async fn shm_fallback_pipeline_produces_hevc_access_units() {
     use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
-    use crate::vr::steamvr_bridge::{SteamVrShmReader, SHM_HEADER_SIZE, SHM_MAGIC, SHM_TOTAL_SIZE};
+    use crate::media::encoder::EncoderBackend;
+    use crate::vr::steamvr_bridge::{SteamVrShmReader, SHM_HEADER_SIZE, SHM_MAGIC};
+    use std::os::unix::fs::{DirBuilderExt, FileExt};
 
-    // --- simulated driver side (seqlock writer) ---
-    std::thread::spawn(|| {
-        use std::os::fd::AsRawFd;
-        let path = crate::vr::steamvr_bridge::shm_frame_path();
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .expect("open shm");
-        let _ = file.set_len(SHM_TOTAL_SIZE as u64);
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                SHM_TOTAL_SIZE,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        assert_ne!(ptr, libc::MAP_FAILED);
-        unsafe {
-            let base = ptr as *mut u8;
-            (base as *mut u32).add(0).write_volatile(SHM_MAGIC);
-            (base as *mut u32).add(1).write_volatile(1); // version
-            let seq: *mut std::sync::atomic::AtomicU64 =
-                unsafe { base.cast::<std::sync::atomic::AtomicU64>().add(1) }; // offset 8
-            (base as *mut u32).add(4).write_volatile(2944); // width
-            (base as *mut u32).add(5).write_volatile(1472); // height
-            (base as *mut u32).add(6).write_volatile(2944 * 4); // stride
-            (base as *mut u32).add(7).write_volatile(1); // RGBA8
-            let mut seqv = unsafe { (*seq).load(std::sync::atomic::Ordering::Relaxed) }.max(2);
-            for i in 0..240u32 {
-                let v = ((i * 7) & 0xff) as u8;
-                let mut img = vec![0u8; 2944 * 1472 * 4];
-                for (pi, px) in img.chunks_mut(4).enumerate() {
-                    px[0] = v.wrapping_add(pi as u8);
-                    px[1] = i as u8;
-                    px[2] = 255u8.wrapping_sub(v);
-                    px[3] = 255;
-                }
-                unsafe { (*seq).store(seqv + 1, std::sync::atomic::Ordering::Release) }; // odd = writing
-                std::ptr::copy_nonoverlapping(img.as_ptr(), base.add(SHM_HEADER_SIZE), img.len());
-                unsafe { (*seq).store(seqv + 2, std::sync::atomic::Ordering::Release) }; // even = stable
-                seqv += 2;
-                std::thread::sleep(std::time::Duration::from_millis(11));
-            }
+    struct TestDir(std::path::PathBuf);
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
         }
-    });
+    }
 
-    // --- server side: capture thread feeding the real QSV encoder ---
-    let (enc_tx, mut enc_rx) = mpsc::channel::<(bytes::Bytes, Option<()>)>(8);
+    const EYE: usize = 128;
+    const WIDTH: usize = EYE * 2;
+    const STRIDE: usize = WIDTH * 4;
+    let dir = std::env::temp_dir().join(format!("pico-shm-test-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let dir = TestDir(dir);
+    let path = dir.0.join("vr-frames.shm");
+    let mut reader = SteamVrShmReader::open_path(&path).unwrap();
+    let writer = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    for (offset, value) in [
+        (0, SHM_MAGIC), (4, 1), (16, WIDTH as u32), (20, EYE as u32),
+        (24, STRIDE as u32), (28, 1),
+    ] {
+        writer.write_all_at(&value.to_ne_bytes(), offset).unwrap();
+    }
+
     let cfg = VideoEncoderConfig {
-        width: 1472,
-        height: 1472,
-        fps: 90,
-        bitrate_kbps: 67_500,
+        width: EYE as u32,
+        height: EYE as u32,
+        fps: 60,
         codec: VideoCodecType::KH265,
-        backend: EncoderBackend::Qsv,
-        device: crate::media::gpu::resolve_gpu(EncoderBackend::Qsv, None)
-            .ok()
-            .and_then(|(_, d)| d),
-        gop: 90,
-        bit_depth_10: false,
-        qsv_color: Default::default(),
+        backend: EncoderBackend::Software,
+        gop: 60,
+        ..Default::default()
     };
-    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let (_rate_tx, rate_rx) = tokio::sync::watch::channel(cfg.bitrate_kbps);
-    let (_kf_tx, kf_rx) = mpsc::channel::<()>(8);
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("rt");
-    let aus: Vec<(usize, bool)> = rt.block_on(async move {
-        let (raw_tx, raw_rx) = mpsc::channel::<(Vec<u8>, ())>(3);
-        spawn_rate_controlled_encoder(cfg.clone(), "rgb0", raw_rx, enc_tx, kf_rx, stop_rx, rate_rx);
-        let push_tx = raw_tx;
-        std::thread::spawn(move || {
-            let mut reader = SteamVrShmReader::open_or_create().expect("open shm reader");
-            for _ in 0..2400 {
-                if let Some((l, r, _ts, _lg, _rg)) = reader.try_read_stereo_rgba(1472, 1472) {
-                    let _ = push_tx.try_send((l, ()));
-                    let _ = push_tx.try_send((r, ()));
-                }
-                std::thread::sleep(std::time::Duration::from_micros(11_100));
+    let (stop, stop_rx) = watch::channel(false);
+    let (_rate_tx, rate_rx) = watch::channel(cfg.bitrate_kbps);
+    let mut eyes = std::array::from_fn::<_, 2, _>(|_| {
+        let (raw, raw_rx) = mpsc::channel(2);
+        let (encoded, output) = mpsc::channel(32);
+        let (request, keyframes) = mpsc::channel(1);
+        spawn_rate_controlled_encoder(
+            cfg.clone(), "rgb0", raw_rx, encoded, keyframes, stop_rx.clone(), rate_rx.clone(),
+        );
+        (raw, output, request)
+    });
+    let mut rgba = vec![0u8; STRIDE * EYE];
+    tokio::time::timeout(Duration::from_secs(12), async {
+        for n in 1..=16u64 {
+            for row in rgba.chunks_exact_mut(STRIDE) {
+                row[..EYE * 4].fill(n as u8);
+                row[EYE * 4..].fill(128 + n as u8);
             }
-        });
-        let mut aus = Vec::new();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-        loop {
-            let next = tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => None,
-                msg = enc_rx.recv() => msg,
-            };
-            match next {
-                Some((au, _)) => {
-                    let kf = is_keyframe_au(VideoCodecType::KH265, &au);
-                    aus.push((au.len(), kf));
-                    if aus.len() >= 30 {
-                        break;
-                    }
-                }
-                None => break,
+            writer.write_all_at(&(2 * n - 1).to_ne_bytes(), 8).unwrap();
+            writer.write_all_at(&rgba, SHM_HEADER_SIZE as u64).unwrap();
+            writer.write_all_at(&(2 * n).to_ne_bytes(), 8).unwrap();
+            let (left, right, ..) = reader.try_read_stereo_rgba(EYE, EYE).unwrap();
+            assert_eq!((left[0], right[0]), (n as u8, 128 + n as u8));
+            eyes[0].0.send((left, n)).await.unwrap();
+            eyes[1].0.send((right, n)).await.unwrap();
+        }
+        for (_, output, _) in &mut eyes {
+            for n in 1..=3 {
+                let (au, pose) = output.recv().await.expect("SHM encoder exited");
+                assert_eq!(pose, Some(n));
+                assert_eq!(is_vr_keyframe_au(VideoCodecType::KH265, &au), n == 1);
             }
         }
-        aus
-    });
-    assert!(
-        !aus.is_empty(),
-        "no encoded AUs produced by the QSV fallback pipeline"
-    );
-    assert!(aus.iter().any(|(_, kf)| *kf), "no keyframe among the first AUs");
-    eprintln!("SHM->QSV e2e AUs: {} first={:?}", aus.len(), &aus[..aus.len().min(6)]);
+    }).await.expect("software SHM-to-HEVC pipeline stalled");
+    stop.send_replace(true);
+    for (_, output, _) in &mut eyes {
+        while output.recv().await.is_some() {}
+    }
 }
-
