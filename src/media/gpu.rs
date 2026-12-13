@@ -35,7 +35,7 @@ pub struct EncoderGpu {
     pub id: String,
     pub node: String,
     pub label: String,
-    vendor: u16,
+    pub(super) vendor: u16,
 }
 
 impl EncoderGpu {

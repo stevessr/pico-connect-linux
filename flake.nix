@@ -103,6 +103,7 @@
             libusb1
             ffmpeg-full.dev
             libva.dev
+            libvpl
             pipewire.dev
             glslang
             spirv-tools
@@ -131,7 +132,7 @@
                 --set PICO_CONNECT_DRIVER_DIR "$out/share/pico-connect-linux" \
                 --set PICO_CONNECT_CJK_FONT "${pkgs'.wqy_microhei}/share/fonts/truetype/wqy-microhei.ttc" \
                 --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${gstPluginPath}" \
-                --prefix LD_LIBRARY_PATH : "/run/opengl-driver/lib:${lib.makeLibraryPath (guiLibs ++ cudaLibs)}" \
+                --prefix LD_LIBRARY_PATH : "/run/opengl-driver/lib:${lib.makeLibraryPath (guiLibs ++ cudaLibs ++ [ pkgs'.libva pkgs'.libvpl ])}" \
                 --prefix PATH : "${lib.makeBinPath runtimeBins}"
             done
           '';
@@ -173,6 +174,7 @@
           ffmpeg-full
           ffmpeg-full.dev
           libva.dev
+          libvpl
           pipewire
           gst_all_1.gstreamer
           gst_all_1.gst-plugins-base
@@ -188,7 +190,7 @@
         PROTOC = "${pkgs.protobuf}/bin/protoc";
         OPENVR_INCLUDE = "${pkgs.openvr}/include/openvr";
         VULKAN_INCLUDE = "${pkgs.vulkan-headers}/include";
-        LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (guiLibs ++ extraLibs);
+        LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (guiLibs ++ extraLibs ++ [ pkgs.libva pkgs.libvpl ]);
       };
       mkKWinPicoDrmLease = pkgs': pkgs'.kdePackages.kwin.overrideAttrs (old: {
         patches = (old.patches or [ ]) ++ [ ./patches/kwin/kwin-pico-drm-lease.patch ];

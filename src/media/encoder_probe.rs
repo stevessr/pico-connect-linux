@@ -1,4 +1,4 @@
-//! Smoke-test the actual FFmpeg command on synthetic frames, never a live desktop.
+//! Per-device native encoder inventory. Only the explicit benchmark encodes test frames.
 use super::encoder::{EncoderBackend, VideoEncoderConfig, build_ffmpeg_encoder_args};
 use super::gpu::{EncoderGpu, encoder_gpus, resolve_gpu};
 use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
@@ -44,45 +44,6 @@ pub struct DeviceChoices {
     pub id: Option<String>,
     pub label: String,
     pub encoders: Vec<EncoderChoice>,
-}
-
-async fn works(backend: EncoderBackend, device: Option<String>, format: Format) -> bool {
-    let cfg = VideoEncoderConfig {
-        width: 640,
-        height: 360,
-        fps: 30,
-        bitrate_kbps: 2500,
-        gop: 30,
-        codec: format.codec,
-        bit_depth_10: format.ten_bit,
-        qsv_color: Default::default(),
-        backend,
-        device,
-    };
-    let (name, pre, post) = build_ffmpeg_encoder_args(&cfg, backend, None);
-    let mut cmd = cfg.ffmpeg_command();
-    cmd.kill_on_drop(true)
-        .stdin(Stdio::null())
-        .args(["-nostdin", "-v", "error", "-filter_threads", "1"])
-        .args(pre)
-        .args([
-            "-f",
-            "lavfi",
-            "-i",
-            "color=size=640x360:rate=30",
-            "-frames:v",
-            "3",
-            "-threads",
-            "2",
-        ])
-        .args(post);
-    match timeout(Duration::from_secs(5), cmd.output()).await {
-        Ok(Ok(out)) if out.status.success() && out.stdout.len() > 32 => true,
-        result => {
-            tracing::debug!(encoder = name, ?format, device = ?cfg.device, timeout = result.is_err(), "encoder probe failed");
-            false
-        }
-    }
 }
 
 /// A fixed synthetic workload for comparing the FFmpeg paths. No desktop
@@ -166,59 +127,192 @@ pub async fn benchmark(
     Ok(120.0 / elapsed)
 }
 
-const BACKENDS: [EncoderBackend; 4] = [
-    EncoderBackend::Nvenc,
-    EncoderBackend::Qsv,
-    EncoderBackend::Vaapi,
-    EncoderBackend::Software,
-];
+// One native query returns all four format bits, in Format::ALL order.
+fn choice(backend: EncoderBackend, mask: u32) -> Option<EncoderChoice> {
+    let formats: Vec<_> = Format::ALL
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, f)| (mask & (1 << i) != 0).then_some(f))
+        .collect();
+    (!formats.is_empty()).then_some(EncoderChoice { backend, formats })
+}
 
-/// Check just the requested format at service start, including after a cold start
-/// without a GUI inventory. Do not probe a different card when the user pinned one.
+#[cfg(native_encoder_probe)]
+fn native_choices(gpu: Option<&EncoderGpu>) -> Vec<EncoderChoice> {
+    use std::ffi::{CString, c_char};
+    unsafe extern "C" {
+        fn pico_nvenc_formats(pci_id: *const c_char) -> u32;
+        fn pico_va_formats(node: *const c_char, qsv: *mut u32) -> u32;
+        fn pico_software_formats() -> u32;
+    }
+
+    let Some(gpu) = gpu else {
+        return choice(EncoderBackend::Software, unsafe { pico_software_formats() })
+            .into_iter()
+            .collect();
+    };
+    if gpu.supports(EncoderBackend::Nvenc) {
+        let Ok(id) = CString::new(gpu.id.as_str()) else {
+            return vec![];
+        };
+        // Query by PCI even when a single GPU has no CUDA_VISIBLE_DEVICES override.
+        return choice(EncoderBackend::Nvenc, unsafe {
+            pico_nvenc_formats(id.as_ptr())
+        })
+        .into_iter()
+        .collect();
+    }
+    let Ok(node) = CString::new(gpu.node.as_str()) else {
+        return vec![];
+    };
+    let mut qsv = 0;
+    let intel = gpu.supports(EncoderBackend::Qsv);
+    // SAFETY: pointers remain alive for this synchronous call. The drivers
+    // release their QSV session before the shared VA display and render fd.
+    let va = unsafe {
+        pico_va_formats(
+            node.as_ptr(),
+            if intel {
+                &mut qsv
+            } else {
+                std::ptr::null_mut()
+            },
+        )
+    };
+    [
+        choice(EncoderBackend::Qsv, qsv & va),
+        choice(EncoderBackend::Vaapi, va),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+#[cfg(not(native_encoder_probe))]
+fn native_choices(_: Option<&EncoderGpu>) -> Vec<EncoderChoice> {
+    vec![]
+}
+
+async fn probe(gpu: Option<EncoderGpu>) -> Vec<EncoderChoice> {
+    // Timing out a blocking driver call cannot kill it. Keep its permit until
+    // the worker actually returns so repeated scans cannot flood the pool.
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let scan = async {
+        let permit = SLOTS
+            .acquire()
+            .await
+            .expect("probe semaphore is never closed");
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            native_choices(gpu.as_ref())
+        })
+        .await
+    };
+    match timeout(Duration::from_secs(3), scan).await {
+        Ok(Ok(choices)) => choices,
+        _ => {
+            tracing::warn!("Native encoder capability query failed or timed out");
+            vec![]
+        }
+    }
+}
+
+/// Per-startup snapshots only: a GUI rescan or the next start must see driver
+/// and hotplug changes. A pinned GPU must not cause probes of other cards.
+#[derive(Default)]
+pub(crate) struct Resolver {
+    cache: std::collections::HashMap<Option<String>, Vec<EncoderChoice>>,
+}
+
+impl Resolver {
+    async fn supports(
+        &mut self,
+        gpu: Option<&EncoderGpu>,
+        backend: EncoderBackend,
+        format: Format,
+    ) -> bool {
+        use std::collections::hash_map::Entry;
+        let key = gpu.map(|g| g.node.clone());
+        let choices = match self.cache.entry(key) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(probe(gpu.cloned()).await),
+        };
+        choices
+            .iter()
+            .any(|e| e.backend == backend && e.formats.contains(&format))
+    }
+
+    async fn select(
+        &mut self,
+        gpus: &[EncoderGpu],
+        id: Option<&str>,
+        format: Format,
+    ) -> Option<(EncoderBackend, Option<String>)> {
+        for candidate in [
+            EncoderBackend::Nvenc,
+            EncoderBackend::Qsv,
+            EncoderBackend::Vaapi,
+        ] {
+            for gpu in gpus {
+                if !gpu.supports(candidate) || id.is_some_and(|id| id != gpu.id && id != gpu.node) {
+                    continue;
+                }
+                if self.supports(Some(gpu), candidate, format).await
+                    && let Ok(resolved) = resolve_gpu(candidate, Some(&gpu.id))
+                {
+                    tracing::info!(gpu = %gpu.label, ?candidate, ?format, "Native encoder capability found");
+                    return Some(resolved);
+                }
+            }
+        }
+        if id.is_some() {
+            // A missing profile or unavailable API is not permission to reroute
+            // a pinned display or VR stream to the CPU.
+            return None;
+        }
+        self.supports(None, EncoderBackend::Software, format)
+            .await
+            .then_some((EncoderBackend::Software, None))
+    }
+
+    pub(crate) async fn resolve_for_format(
+        &mut self,
+        backend: EncoderBackend,
+        id: Option<&str>,
+        format: Format,
+    ) -> anyhow::Result<(EncoderBackend, Option<String>)> {
+        let fallback = resolve_gpu(backend, id)?;
+        if backend != EncoderBackend::Auto {
+            return Ok(fallback);
+        }
+        let gpus = encoder_gpus();
+        if gpus.is_empty() {
+            return Ok(fallback);
+        }
+        // Preserve the previous fallback for inconclusive scans, including
+        // installations relying exclusively on the in-driver native path.
+        match timeout(Duration::from_secs(3), self.select(&gpus, id, format)).await {
+            Ok(Some(selection)) => Ok(selection),
+            _ => {
+                tracing::warn!(
+                    ?id,
+                    ?format,
+                    "No confirmed native format; retaining original encoder route"
+                );
+                Ok(fallback)
+            }
+        }
+    }
+}
+
 pub async fn resolve_for_format(
     backend: EncoderBackend,
     id: Option<&str>,
     format: Format,
 ) -> anyhow::Result<(EncoderBackend, Option<String>)> {
-    let fallback = resolve_gpu(backend, id)?;
-    if backend != EncoderBackend::Auto {
-        return Ok(fallback);
-    }
-    let gpus = encoder_gpus();
-    if gpus.is_empty() {
-        return Ok(fallback);
-    }
-    let probe = async {
-        for candidate in BACKENDS {
-            if candidate == EncoderBackend::Software {
-                if works(candidate, None, format).await {
-                    return Some((candidate, None));
-                }
-                break;
-            }
-            for gpu in &gpus {
-                if !gpu.supports(candidate) || id.is_some_and(|id| id != gpu.id && id != gpu.node) {
-                    continue;
-                }
-                let Ok((_, device)) = resolve_gpu(candidate, Some(&gpu.id)) else {
-                    continue;
-                };
-                if works(candidate, device.clone(), format).await {
-                    tracing::info!(gpu = %gpu.label, ?candidate, ?format, "Auto encoder probe succeeded");
-                    // Keep the tested backend. A single NVIDIA GPU still has no device
-                    // override, so native desktop and in-driver VR encoding stay enabled.
-                    return Some((candidate, device));
-                }
-            }
-        }
-        None
-    };
-    // A slow or missing FFmpeg should never prevent native-only installations starting.
-    Ok(timeout(Duration::from_secs(3), probe)
+    Resolver::default()
+        .resolve_for_format(backend, id, format)
         .await
-        .ok()
-        .flatten()
-        .unwrap_or(fallback))
 }
 
 async fn device_choices(gpu: Option<EncoderGpu>) -> DeviceChoices {
@@ -226,27 +320,7 @@ async fn device_choices(gpu: Option<EncoderGpu>) -> DeviceChoices {
     let label = gpu
         .as_ref()
         .map_or_else(|| "CPU".to_owned(), |g| g.label.clone());
-    let mut encoders = Vec::new();
-    for backend in BACKENDS {
-        if !gpu
-            .as_ref()
-            .map_or(backend == EncoderBackend::Software, |g| g.supports(backend))
-        {
-            continue;
-        }
-        let Ok((_, device)) = resolve_gpu(backend, id.as_deref()) else {
-            continue;
-        };
-        let mut formats = Vec::new();
-        for format in Format::ALL {
-            if works(backend, device.clone(), format).await {
-                formats.push(format);
-            }
-        }
-        if !formats.is_empty() {
-            encoders.push(EncoderChoice { backend, formats });
-        }
-    }
+    let encoders = probe(gpu).await;
     DeviceChoices {
         id,
         label,
@@ -276,7 +350,7 @@ fn model<'a>(names: &'a str, id: &str) -> Option<&'a str> {
     )
 }
 
-/// Limit concurrent processes and serialize probes for the same device.
+/// Serialize each device’s driver queries and bound concurrent initializations.
 pub async fn detect() -> Vec<DeviceChoices> {
     let devices = encoder_gpus()
         .into_iter()
@@ -301,6 +375,88 @@ pub async fn detect() -> Vec<DeviceChoices> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn masks_preserve_profile_and_depth_without_broadening() {
+        use EncoderBackend::Vaapi;
+        assert!(choice(Vaapi, 0).is_none());
+        assert!(choice(Vaapi, 16).is_none());
+        assert_eq!(choice(Vaapi, 4).unwrap().formats, [Format::ALL[2]]);
+        assert_eq!(
+            choice(Vaapi, 11).unwrap().formats,
+            [Format::ALL[0], Format::ALL[1], Format::ALL[3]]
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_inventory_and_auto_use_native_queries() {
+        let inventory = detect().await;
+        let cpu = inventory.iter().find(|d| d.id.is_none()).unwrap();
+        assert!(
+            cpu.encoders
+                .iter()
+                .all(|e| e.backend == EncoderBackend::Software)
+        );
+        eprintln!("Native inventory: {inventory:#?}");
+        let mut resolver = Resolver::default();
+        for f in Format::ALL {
+            resolver
+                .resolve_for_format(EncoderBackend::Auto, None, f)
+                .await
+                .unwrap();
+        }
+        assert!(resolver.cache.len() <= inventory.len());
+        assert!(
+            resolve_for_format(EncoderBackend::Auto, Some("missing-gpu"), Format::ALL[0])
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_gpu_does_not_fall_through_to_cpu() {
+        let gpu = EncoderGpu {
+            id: "0000:00:02.0".into(),
+            label: "Intel".into(),
+            node: "/dev/dri/renderD130".into(),
+            vendor: 0x8086,
+        };
+        let mut resolver = Resolver::default();
+        resolver.cache.insert(Some(gpu.node.clone()), vec![]);
+        resolver
+            .cache
+            .insert(None, vec![choice(EncoderBackend::Software, 15).unwrap()]);
+        for id in [&gpu.node, &gpu.id] {
+            assert_eq!(
+                resolver
+                    .select(std::slice::from_ref(&gpu), Some(id), Format::ALL[1])
+                    .await,
+                None
+            );
+        }
+        assert_eq!(
+            resolver.select(&[gpu], None, Format::ALL[1]).await,
+            Some((EncoderBackend::Software, None))
+        );
+    }
+
+    #[cfg(native_encoder_probe)]
+    #[test]
+    fn nonexistent_hardware_is_not_a_capability() {
+        for (vendor, backend) in [
+            (0x8086, EncoderBackend::Qsv),
+            (0x10de, EncoderBackend::Nvenc),
+        ] {
+            let missing = EncoderGpu {
+                id: "not-a-pci-address".into(),
+                label: String::new(),
+                node: "/dev/dri/no-such-render-device".into(),
+                vendor,
+            };
+            assert!(missing.supports(backend));
+            assert!(native_choices(Some(&missing)).is_empty());
+        }
+    }
+
     #[tokio::test]
     #[ignore = "runs a real serial FFmpeg benchmark on local GPUs and CPU"]
     async fn live_serial_benchmark() {
@@ -319,7 +475,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires FFmpeg and an Intel GPU supporting H.264 QSV"]
+    #[ignore = "requires an Intel GPU with VA-API and oneVPL H.264 encoding"]
     async fn live_encoder_inventory() {
         let devices = detect().await;
         eprintln!("{devices:#?}");
