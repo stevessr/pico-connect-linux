@@ -366,7 +366,11 @@ esac
             (
                 "pw-metadata",
                 r#"#!/bin/sh
+if [ -f "$HOME/no-object" ]; then exit 0; fi
+echo 'Found "default" metadata 12'
 if [ "$#" = 4 ]; then
+    if [ -f "$HOME/offline" ]; then exit 1; fi
+    if [ ! -f "$HOME/default" ]; then exit 0; fi
     read -r value < "$HOME/default"
     printf "key:'%s' value:'%s' type:JSON\n" "$4" "$value"
 else
@@ -429,19 +433,19 @@ fi
             }
             release_default(sink, HEADSET_SPEAKER_NODE).await;
             assert_eq!(
-                get_configured_default(sink).await.as_deref(),
+                get_default_entry(sink.key()).await.unwrap().as_deref(),
                 Some(HEADSET_SPEAKER_NODE)
             );
             release_default(sink, HEADSET_SPEAKER_NODE).await;
             assert_eq!(
-                get_configured_default(sink).await.as_deref(),
+                get_default_entry(sink.key()).await.unwrap().as_deref(),
                 Some("system")
             );
             acquire_default(sink, HEADSET_SPEAKER_NODE).await;
             assert!(set_configured_default(sink, Some("chosen")).await);
             release_default(sink, HEADSET_SPEAKER_NODE).await;
             assert_eq!(
-                get_configured_default(sink).await.as_deref(),
+                get_default_entry(sink.key()).await.unwrap().as_deref(),
                 Some("chosen")
             );
             // Failed restoration and a server restart must not replace the
@@ -458,7 +462,7 @@ fi
             assert_eq!(load_routing_state()["sink"], "original");
             release_default(sink, HEADSET_SPEAKER_NODE).await;
             assert_eq!(
-                get_configured_default(sink).await.as_deref(),
+                get_default_entry(sink.key()).await.unwrap().as_deref(),
                 Some("original")
             );
 
@@ -488,7 +492,7 @@ fi
                 acquire_default(kind, kind.name()).await;
                 release_default(kind, kind.name()).await;
                 assert_eq!(
-                    get_configured_default(sink).await.as_deref(),
+                    get_default_entry(sink.key()).await.unwrap().as_deref(),
                     Some("original")
                 );
                 assert!(automatic());
@@ -504,7 +508,21 @@ fi
             assert!(ensure_device(DefaultKind::Source, true).await.is_err());
             fs::remove_file(&fifo).unwrap();
             fs::rename(saved, fifo).unwrap();
+            // No metadata server, a failed command and an explicitly unset
+            // configured key must not all be interpreted as "Auto".
+            acquire_default(sink, HEADSET_SPEAKER_NODE).await;
+            fs::write(dir.join("offline"), "").unwrap();
+            release_default(sink, HEADSET_SPEAKER_NODE).await;
+            assert!(manage_devices(Uninstall).await.is_err());
+            fs::remove_file(dir.join("offline")).unwrap();
+            fs::write(dir.join("no-object"), "").unwrap();
+            assert!(manage_devices(Uninstall).await.is_err());
+            assert_eq!(load_routing_state()["sink"], "original");
+            fs::remove_file(dir.join("no-object")).unwrap();
+            fs::remove_file(dir.join("default")).unwrap();
             let removed = manage_devices(Uninstall).await.unwrap();
+            assert!(!dir.join("default").exists());
+            assert!(load_routing_state().is_empty());
             assert!(!removed.speaker && !removed.mic && !removed.automatic);
             assert!(!ensure_device(DefaultKind::Sink, automatic()).await.unwrap());
             assert!(manage_devices(Auto(true)).await.unwrap().automatic);

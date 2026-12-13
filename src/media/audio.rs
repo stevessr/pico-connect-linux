@@ -121,8 +121,11 @@ fn save_routing_state(map: &serde_json::Map<String, serde_json::Value>) -> bool 
         && std::fs::rename(tmp, path).is_ok()
 }
 
-async fn get_configured_default(kind: DefaultKind) -> Option<String> {
-    get_default_entry(kind.key()).await.ok().flatten()
+// pw-metadata can exit successfully even if no metadata object exists.
+// Only a matching object with no configured key means user-selected Auto.
+fn found_default_metadata(text: &str) -> bool {
+    text.lines().any(|l| l.strip_prefix("Found \"default\" metadata ")
+        .is_some_and(|id| id.trim().parse::<u32>().is_ok()))
 }
 
 /// Distinguish a valid empty key from an unavailable or malformed metadata server.
@@ -132,8 +135,10 @@ async fn get_default_entry(key: &str) -> anyhow::Result<Option<String>> {
         Command::new("pw-metadata").args(["-n", "default", "0", key])
           .kill_on_drop(true).output()).await??;
     anyhow::ensure!(out.status.success(), "pw-metadata");
-    let text = String::from_utf8_lossy(&out.stdout);
-    let Some(line) = text.lines().find(|l| l.contains(&format!("key:'{key}'"))) else { return Ok(None); };
+    let text = std::str::from_utf8(&out.stdout)?;
+    anyhow::ensure!(found_default_metadata(text), "default metadata unavailable");
+    let Some(line) = text.lines().rev().find(|l| l.contains(&format!("key:'{key}'"))) else { return Ok(None); };
+    if line.starts_with("remove:") { return Ok(None); }
     let v = line.split("value:'").nth(1).context("metadata value")?.split("' type:").next().unwrap_or("");
     let value = serde_json::from_str::<serde_json::Value>(v)?;
     Ok(Some(value["name"].as_str().context("metadata name")?.to_owned()))
@@ -170,7 +175,7 @@ async fn write_default(kind: DefaultKind, name: Option<&str>) -> bool {
                 .await
         }
     };
-    let ok = res.is_ok_and(|o| o.status.success());
+    let ok = res.is_ok_and(|o| o.status.success() && found_default_metadata(&String::from_utf8_lossy(&o.stdout)));
     if !ok { warn!(key = kind.key(), "pw-metadata failed"); }
     ok
 }
@@ -236,10 +241,10 @@ async fn restore_default(kind: DefaultKind, node: &str, saved: Option<&str>) -> 
         None => saved.filter(|s| *s != node),
     };
     // Query after enumeration so an intervening user choice wins.
-    match get_configured_default(kind).await {
-        Some(current) if current == node => set_configured_default(kind, target).await,
-        Some(_) => true,
-        None => false, // Keep recovery state if metadata is temporarily unavailable.
+    match get_default_entry(kind.key()).await {
+        Ok(Some(current)) if current == node => set_configured_default(kind, target).await,
+        Ok(_) => true, // User selected another device or returned to automatic selection.
+        Err(_) => false, // Keep recovery state if metadata is temporarily unavailable.
     }
 }
 
