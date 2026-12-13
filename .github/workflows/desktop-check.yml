@@ -32,6 +32,9 @@ jobs:
         run: python3 -B .github/scripts/test_ci_scope.py
       - name: Select affected checks
         id: plan
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 -B .github/scripts/ci_scope.py
   desktop:
     needs: scope
@@ -45,6 +48,8 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -60,9 +65,16 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: nextest@0.9.150
-      - name: Install software encoders for stream tests
-        if: needs.scope.outputs.ffmpeg == 'true'
-        run: sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Install optional test dependencies
+        if: needs.scope.outputs.ffmpeg == 'true' || needs.scope.outputs.x11 == 'true'
+        env:
+          NEED_FFMPEG: ${{ needs.scope.outputs.ffmpeg }}
+          NEED_X11: ${{ needs.scope.outputs.x11 }}
+        run: |
+          packages=()
+          if [[ "$NEED_FFMPEG" == true ]]; then packages+=(ffmpeg); fi
+          if [[ "$NEED_X11" == true ]]; then packages+=(xvfb xauth); fi
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
       - name: Verify oneVPL dispatcher and render-node selection
         if: needs.scope.outputs.onevpl == 'true'
         run: |
@@ -81,14 +93,13 @@ jobs:
           printf 'Exact dependency cache hit: %s\n\nScoped Rust checks: %s s\n' \
             "${CACHE_HIT:-false}" "$((SECONDS - start))" >> "$GITHUB_STEP_SUMMARY"
       - name: Capture and encode two live X11 regions
-        if: needs.scope.outputs.x11 == 'true' && hashFiles('src/desktop/benchmark.rs') != ''
+        if: needs.scope.outputs.x11 == 'true'
         env:
           PICO_REQUIRE_NATIVE_DESKTOP: '1'
           PICO_REQUIRE_OPT_SHADER: '1'
         run: |
-          sudo apt-get install -y --no-install-recommends ffmpeg xvfb xauth
           xvfb-run -a -s "-screen 0 1280x480x24 -nolisten tcp" \
-            cargo +stable nextest run --locked --lib --run-ignored only \
+            cargo +stable nextest run --locked --no-tests fail --lib --run-ignored only \
             concurrent_x11_regions_and_cancel
   steamvr:
     needs: scope
@@ -98,6 +109,8 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install native driver and software Vulkan dependencies
         run: |
           sudo apt-get update
@@ -136,3 +149,24 @@ jobs:
           # Reuse shaders from the full pinned-SDK build; only the OpenVR API differs.
           g++ -std=c++20 -fsyntax-only -Isteamvr-driver/build \
             -I"$OPENVR_INCLUDE" -I"$VULKAN_INCLUDE" steamvr-driver/driver_pico_linux.cpp
+
+
+  affected-checks:
+    name: Affected checks
+    needs: [scope, desktop, steamvr]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Verify selected jobs completed
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          RUST_SELECTED: ${{ needs.scope.outputs.rust }}
+          RUST_RESULT: ${{ needs.desktop.result }}
+          DRIVER_SELECTED: ${{ needs.scope.outputs.driver }}
+          DRIVER_RESULT: ${{ needs.steamvr.result }}
+        run: |
+          set -euo pipefail
+          test "$SCOPE_RESULT" = success
+          case "$RUST_SELECTED:$RUST_RESULT" in true:success|false:skipped) ;; *) exit 1 ;; esac
+          case "$DRIVER_SELECTED:$DRIVER_RESULT" in true:success|false:skipped) ;; *) exit 1 ;; esac

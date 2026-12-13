@@ -282,7 +282,7 @@ void pico_qsv_surface_free(void *surface) {
     av_frame_free(&f);
 }
 
-int pico_qsv_encode(PicoQsv *s, void *surface, int idr, const uint8_t **data, char *error) {
+int pico_qsv_encode(PicoQsv *s, void *surface, int idr, const uint8_t **data, int64_t *pts, char *error) {
     if (surface) {
         av_frame_free(&s->cached);
         s->cached = (AVFrame *)surface;
@@ -304,6 +304,7 @@ int pico_qsv_encode(PicoQsv *s, void *surface, int idr, const uint8_t **data, ch
         REQUIRE(s->packet->pts > s->last_packet_pts);
         s->last_packet_pts = s->packet->pts;
     }
+    *pts = s->packet->pts;
     *data = s->packet->data;
     return s->packet->size;
 fail:
@@ -353,7 +354,5 @@ int pico_qsv_encode_rgb0(PicoQsv *s, const uint8_t *src, size_t len, int idr,
     if (upload_rgb0(s, slot, src, len, error) < 0) return -1;
     void *surface = pico_qsv_vpp(s, slot, error);
     if (!surface) return -1;
-    int n = pico_qsv_encode(s, surface, idr, data, error);
-    if (n > 0) *pts = s->packet->pts;
-    return n;
+    return pico_qsv_encode(s, surface, idr, data, pts, error);
 }

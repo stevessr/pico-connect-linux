@@ -1,15 +1,17 @@
 # Pull request checks
 
 Every pull request gets a lightweight **Diff and syntax** job and a **Desktop checks / scope**
-summary. Scope compares the checkout's test merge with its first parent using a NUL-delimited
-Git diff. Both sides of a rename count, including deleted files. This avoids the 300-file limit
-on GitHub workflow path filters. Multiple edits take the union of the following checks:
+summary. Scope verifies the two test-merge parents supplied by the PR event and compares the
+merge tree with its base parent using a NUL-delimited Git diff. Both sides of a rename count,
+including deleted files; unrelated base-only commits are ignored. The main check planner does
+not depend on GitHub's 300-file workflow path filter. Multiple edits take the union of the
+following checks:
 
 | Change | Selected checks |
 | --- | --- |
 | Documentation only | Whitespace, syntax and scope; no Rust, driver or Vulkan builds |
 | GUI / CLI | The corresponding binary's tests and check. Encoder-picker changes also exercise X11 where available. |
-| Desktop | Desktop and session refresh tests. Capture, portal and benchmark changes also cover the GUI, encoder probe and isolated X11 capture. |
+| Desktop | Desktop and session refresh tests. Input mapping also exercises its GUI editor. Capture and benchmark changes exercise encoder probing and isolated X11 capture. Capture and transport restart paths run the actual H.264-over-TCP reconfiguration regression. |
 | VR / transport | VR and session/runtime, or transport and session/protocol. SHM and encoder changes include the software HEVC regressions. |
 | Audio / speaker | Media audio and speaker tests |
 | Native encoder discovery | Media, desktop, GUI, session and the oneVPL stub |
@@ -29,3 +31,5 @@ does not change which tests run.
 
 Run `python3 -B .github/scripts/test_ci_scope.py` locally to check the path-to-command mapping.
 The Actions summary lists selected targets and exact Cargo commands, plus cache hit and duration.
+The stable **Affected checks** job succeeds only if every selected job passed and each unselected
+job was skipped. Empty nextest selections fail rather than silently passing.

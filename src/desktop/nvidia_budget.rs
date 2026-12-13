@@ -106,7 +106,7 @@ impl Api {
 
 fn valid_percent(v: u32) -> Option<u32> { (v <= 100).then_some(v) }
 
-fn nvml_uuid(uuid: [u8; 16]) -> String {
+pub(crate) fn nvml_uuid(uuid: [u8; 16]) -> String {
     let mut result = String::from("GPU-");
     for (i, b) in uuid.iter().enumerate() {
         if matches!(i, 4 | 6 | 8 | 10) { result.push('-'); }
@@ -274,7 +274,7 @@ pub(crate) fn latest_unique() -> Option<GpuSample> {
 }
 
 pub(crate) fn desktop_fps_cap(requested: u32, percent: u32) -> u32 {
-    let requested = requested.clamp(1, 165);
+    let requested = requested.clamp(1, crate::refresh_rate::MAX_DESKTOP_FPS);
     (requested * percent.clamp(35, 100) / 100).max(requested.min(30)).min(requested)
 }
 

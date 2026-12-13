@@ -7,13 +7,20 @@ from pathlib import Path
 
 # Tokens ending in :: are nextest library name filters. The other tokens select
 # complete test binaries, native checks or an explicitly supported ignored test.
-FULL_RUST = {"all-rust", "onevpl", "hevc", "x11"}
+FULL_RUST = {"all-rust", "onevpl", "hevc", "desktop-wire", "x11"}
 FULL = FULL_RUST | {"driver", "vulkan"}
 HEVC_TESTS = [
     "ffmpeg_hevc_startup_feedback_preserves_first_pose_and_idr",
     "invalid_qsv_node_falls_back_to_ffmpeg_with_a_fresh_idr",
     "shm_fallback_pipeline_produces_hevc_access_units",
 ]
+WIRE_TEST = "desktop_restart_preserves_wire_sequence_with_software_capture"
+
+# These include suites which invoke FFmpeg or software-capture checks that
+# otherwise might silently skip on a minimal hosted runner.
+FFMPEG_SCOPES = {"all-rust", "hevc", "desktop-wire", "protocol", "x11", "media::",
+                 "media::encoder::", "media::encoder_probe::"}
+
 DRIVER_SHARED = {"nvenc_direct.h", "cuda_timeline_abi.h", "third_party/nvEncodeAPI.h"}
 NV12_INPUTS = {
     "build.sh", "bench-nv12.sh", "tests/nv12_gpu_bench.cpp", "aadt_axis_table.h",
@@ -45,7 +52,13 @@ def affected(path):
     if path == "src/i18n.rs":
         return {"i18n::", "gui", "cli"}
     if path in {"src/desktop/benchmark.rs", "src/desktop/capture.rs", "src/desktop/virtual_display.rs"}:
-        return {"desktop::", "session::refresh_cap_tests::", "gui", "media::encoder_probe::", "x11"}
+        checks = {"desktop::", "session::refresh_cap_tests::", "gui", "media::encoder_probe::", "x11"}
+        if path == "src/desktop/capture.rs":
+            checks.add("desktop-wire")
+        return checks
+    if path == "src/desktop/input.rs":
+        # The GUI editor round-trips desktop input bindings and tuning.
+        return {"desktop::", "session::refresh_cap_tests::", "gui"}
     if path in {"src/desktop/native_qsv.c", "src/desktop/native_qsv.rs"}:
         return {"desktop::", "session::refresh_cap_tests::", "vr::", "hevc"}
     if path.startswith("src/desktop/"):
@@ -60,13 +73,13 @@ def affected(path):
     if path.startswith("src/transport/"):
         checks = {"transport::", "session::", "protocol"}
         if path == "src/transport/tcp.rs":
-            checks.update({"desktop::benchmark::", "x11"})
+            checks.update({"desktop::benchmark::", "desktop-wire", "x11"})
         return checks
     if path.startswith("src/media/"):
         if path in {"src/media/gpu.rs", "src/media/encoder_probe.rs", "src/media/native_probe.cpp"}:
             return {"media::", "desktop::", "gui", "onevpl", "session::", "x11"}
         if path in {"src/media/encoder.rs", "src/media/mod.rs"}:
-            return {"media::", "desktop::", "vr::", "session::", "onevpl", "hevc", "x11"}
+            return {"media::", "desktop::", "vr::", "session::", "onevpl", "hevc", "desktop-wire", "x11"}
         return {"media::", "desktop::", "vr::", "session::", "transport::"}
     if path == "src/refresh_rate.rs":
         return {"refresh_rate::", "desktop::", "session::"}
@@ -100,7 +113,7 @@ def plan(paths, manual=False):
 
 def commands(checks):
     cargo = ["cargo", "+stable"]
-    test = cargo + ["nextest", "run", "--locked"]
+    test = cargo + ["nextest", "run", "--locked", "--no-tests", "fail"]
     check = cargo + ["check", "--locked"]
     if "all-rust" in checks:
         yield test
@@ -118,6 +131,8 @@ def commands(checks):
             yield check + ["--test", "niri"]
     if "hevc" in checks:
         yield test + ["--lib", "--run-ignored", "only", *HEVC_TESTS]
+    if "desktop-wire" in checks:
+        yield test + ["--lib", "--run-ignored", "only", WIRE_TEST]
     if checks & {"examples", "all-rust"}:
         yield check + ["--examples"]
     rust = checks - {"driver", "vulkan", "examples", "x11"}
@@ -128,11 +143,29 @@ def commands(checks):
             yield check + ["--bins"]
 
 
-def changed():
-    # checkout fetch-depth: 2, HEAD is GitHub's test merge and HEAD^1 is its base.
-    # --no-renames keeps *both* sides; -z protects whitespace and unusual names.
-    raw = subprocess.check_output(["git", "diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD"])
+def changed(base=None, head=None, *, cwd=None):
+    # Checkout is GitHub's test merge, not the PR head. Compare the merge tree
+    # to the actual base parent, so unrelated base-branch commits do not affect
+    # scope and conflict resolutions on the PR still count. A shallow checkout
+    # retains the parent IDs in the raw commit.
+    parents = subprocess.check_output(
+        ["git", "show", "-s", "--format=%P", "HEAD"], cwd=cwd, text=True).split()
+    if len(parents) != 2 or (base and parents[0] != base) or (head and parents[1] != head):
+        raise ValueError("expected the pull request test merge with the reported base/head parents")
+    raw = subprocess.check_output(
+        ["git", "diff", "--no-ext-diff", "--name-only", "--no-renames", "-z", parents[0], "HEAD"],
+        cwd=cwd)
     return [os.fsdecode(p) for p in raw.split(b"\0") if p]
+
+
+def job_outputs(checks):
+    return {
+        "scope": " ".join(sorted(checks)), "rust": bool(list(commands(checks))),
+        "driver": "driver" in checks, "vulkan": "vulkan" in checks,
+        "onevpl": "onevpl" in checks, "ffmpeg": bool(checks & FFMPEG_SCOPES),
+        "x11": "x11" in checks,
+    }
+
 
 
 def main():
@@ -141,15 +174,15 @@ def main():
             print("+", shlex.join(command), flush=True)
             subprocess.run(command, check=True)
         return
-    manual = os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
-    checks = plan([] if manual else changed(), manual)
-    selected = " ".join(sorted(checks))
-    outputs = {
-        "scope": selected, "rust": bool(list(commands(checks))),
-        "driver": "driver" in checks, "vulkan": "vulkan" in checks,
-        "onevpl": "onevpl" in checks, "ffmpeg": bool(checks & {"hevc", "protocol"}),
-        "x11": "x11" in checks,
-    }
+    event = os.environ["GITHUB_EVENT_NAME"]
+    if event == "workflow_dispatch":
+        checks = plan([], manual=True)
+    elif event == "pull_request":
+        checks = plan(changed(os.environ["PR_BASE_SHA"], os.environ["PR_HEAD_SHA"]))
+    else:
+        raise ValueError(f"unsupported scope event: {event}")
+    outputs = job_outputs(checks)
+    selected = outputs["scope"]
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
         for key, value in outputs.items():
             print(f"{key}={str(value).lower()}", file=out)

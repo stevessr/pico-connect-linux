@@ -1,7 +1,9 @@
+import subprocess
+import tempfile
 import unittest
-from unittest.mock import patch
+from pathlib import Path
 
-from ci_scope import FULL, FULL_RUST, HEVC_TESTS, changed, commands, plan
+from ci_scope import FULL, FULL_RUST, HEVC_TESTS, WIRE_TEST, changed, commands, job_outputs, plan
 
 
 class ScopeTests(unittest.TestCase):
@@ -14,7 +16,7 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(plan(["src/gui/pages/logs.rs"]), {"gui"})
         self.assertEqual(plan(["src/main.rs"]), {"cli"})
         self.assertEqual(plan(["src/media/audio.rs"]), {"media::audio::", "transport::speaker::"})
-        self.assertEqual(plan(["src/desktop/input.rs"]), {"desktop::", "session::refresh_cap_tests::"})
+        self.assertEqual(plan(["src/desktop/input.rs"]), {"desktop::", "session::refresh_cap_tests::", "gui"})
         self.assertEqual(plan(["src/transport/lan.rs"]), {"transport::", "session::", "protocol"})
         self.assertEqual(plan(["src/vr/vrcft.rs"]), {"vr::", "session::", "runtime::"})
         self.assertIn("onevpl", plan(["src/media/native_probe.cpp"]))
@@ -37,7 +39,7 @@ class ScopeTests(unittest.TestCase):
             self.assertEqual(plan([path]), FULL)
         self.assertEqual(plan([], manual=True), FULL)
         full = list(commands(FULL))
-        self.assertIn(["cargo", "+stable", "nextest", "run", "--locked"], full)
+        self.assertIn(["cargo", "+stable", "nextest", "run", "--locked", "--no-tests", "fail"], full)
         self.assertTrue(any(cmd[-3:] == HEVC_TESTS for cmd in full))
         self.assertIn(["cargo", "+stable", "check", "--locked", "--bins"], full)
 
@@ -51,14 +53,68 @@ class ScopeTests(unittest.TestCase):
         self.assertFalse(any("pico-connect-linux" in cmd for cmd in jobs))
         self.assertNotIn("--lib", sum(commands({"gui"}), []))
 
-    def test_merge_diff_keeps_deletions_renames_and_unusual_paths(self):
-        with patch("ci_scope.subprocess.check_output", return_value=b"src/vr/old.rs\0src/gui/new\nname.rs\0") as diff:
-            checks = plan(changed())
-            diff.assert_called_once_with(["git", "diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD"])
-        self.assertIn("vr::", checks)
-        self.assertIn("gui", checks)
-        self.assertNotIn("all-rust", checks)
-        self.assertIn("gui", plan(["README.md"] * 301 + ["src/gui/main.rs"]))
+    def test_optional_software_dependencies_and_nextest_fail_closed(self):
+        for paths in [
+            ["src/desktop/capture.rs"], ["src/transport/tcp.rs"],
+            ["src/media/encoder.rs"], ["src/session.rs"],
+        ]:
+            chosen = plan(paths)
+            self.assertIn("desktop-wire", chosen)
+            self.assertTrue(job_outputs(chosen)["ffmpeg"])
+            self.assertTrue(any(cmd[-1] == WIRE_TEST for cmd in commands(chosen)))
+        self.assertTrue(job_outputs(plan(["src/desktop/benchmark.rs"]))["x11"])
+        self.assertTrue(job_outputs(plan(["src/media/gpu.rs"]))["ffmpeg"])
+        for paths in [["src/gui/main.rs"], ["src/media/audio.rs"], ["README.md"]]:
+            self.assertFalse(job_outputs(plan(paths))["ffmpeg"])
+        self.assertTrue(all("--no-tests" in cmd for cmd in commands(FULL) if "nextest" in cmd))
+
+    def test_real_merge_diff_keeps_both_paths_and_ignores_base_only_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=CI Test", "-c", "user.email=ci@example.invalid", *args],
+                    cwd=root, text=True, stderr=subprocess.PIPE).strip()
+
+            def write(path, text="test"):
+                file = root / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(text)
+
+            git("init", "-b", "base")
+            write("src/vr/old.rs")
+            write("src/desktop/input.rs")
+            git("add", ".")
+            git("commit", "-m", "Initial tree")
+            git("switch", "-c", "proposal")
+            renamed = "src/gui/new\x1fname\nwith space.rs"
+            write(renamed)
+            (root / "src/vr/old.rs").unlink()
+            (root / "src/desktop/input.rs").unlink()
+            for i in range(305):
+                write(f"docs/a{i:03d}.md")
+            git("add", "-A")
+            git("commit", "-m", "Mixed large change")
+            head = git("rev-parse", "HEAD")
+            with self.assertRaises(ValueError):
+                changed(cwd=root)
+            git("switch", "base")
+            write("src/new_shared.rs")
+            git("add", ".")
+            git("commit", "-m", "Base-only change")
+            base = git("rev-parse", "HEAD")
+            git("merge", "--no-ff", "proposal", "-m", "Synthetic merge")
+            paths = changed(base, head, cwd=root)
+            self.assertEqual(len(paths), 308)
+            self.assertTrue({renamed, "src/vr/old.rs", "src/desktop/input.rs"}.issubset(paths))
+            self.assertNotIn("src/new_shared.rs", paths)
+            self.assertNotIn("all-rust", plan(paths))
+            self.assertIn("gui", plan(paths))
+            self.assertIn("vr::", plan(paths))
+            for wrong_base, wrong_head in [(head, head), (base, base)]:
+                with self.assertRaises(ValueError):
+                    changed(wrong_base, wrong_head, cwd=root)
 
 
 if __name__ == "__main__":

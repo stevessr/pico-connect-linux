@@ -35,6 +35,7 @@ jobs:
           persist-credentials: false
       - name: Check whitespace and changed scripts
         run: |
+          set -euo pipefail
           git diff --check HEAD^1 HEAD
           git diff --name-only -z --no-renames --diff-filter=AMT HEAD^1 HEAD | while IFS= read -r -d '' file; do
             case "$file" in
@@ -44,6 +45,7 @@ jobs:
           done
       - name: Lint changed workflows
         run: |
+          set -euo pipefail
           if git diff --quiet HEAD^1 HEAD -- .github/workflows .github/actions; then exit 0; fi
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o actionlint.tar.gz

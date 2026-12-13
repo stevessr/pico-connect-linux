@@ -400,9 +400,9 @@ fn release_dpvr_output_owner(session_id: u64) {
 /// Cap each display's reported refresh rate (`refresh_rate_khz`, millihertz) at `fps`.
 fn cap_refresh_rates(displays: &[DisplayInfo], fps: u32) -> Vec<DisplayInfo> {
     let cap = if fps == 0 {
-        165_000
+        (crate::refresh_rate::MAX_DESKTOP_FPS * 1000) as i32
     } else {
-        (fps.clamp(15, 240) * 1000) as i32
+        (fps.clamp(15, crate::refresh_rate::MAX_DESKTOP_FPS) * 1000) as i32
     };
     let fallback = if fps == 0 { 60_000 } else { cap };
     displays
@@ -676,7 +676,7 @@ impl ServerConfig {
             && self.headset_package_type(peer_name) == PackageType::KDynamicExtension
     }
 
-    fn media_package(&self, peer_name: Option<&str>) -> VideoPacketFormat {
+    pub(crate) fn media_package(&self, peer_name: Option<&str>) -> VideoPacketFormat {
         let legacy_dynamic = !self.protocol_profile(peer_name).modern();
         VideoPacketFormat {
             kind: self.headset_package_type(peer_name),
@@ -984,6 +984,16 @@ impl Drop for PortalDialogGuard {
 struct ActiveStreamGroup {
     stop_tx: watch::Sender<bool>,
     channels: Vec<u8>,
+    desktop_encoder: Option<crate::transport::tcp::DesktopEncoderObservation>,
+}
+
+impl ActiveStreamGroup {
+    fn stop_desktop(&self) {
+        if let Some(encoder) = &self.desktop_encoder {
+            encoder.retire();
+        }
+        let _ = self.stop_tx.send(true);
+    }
 }
 
 struct VrBitrate {
@@ -1502,6 +1512,14 @@ impl PeerSession {
     fn publish_stream_statistics(&mut self) -> anyhow::Result<()> {
         use crate::proto::ps_rpc::pico_connect::VideoStreamStatisticData;
         let now = Instant::now();
+        let mut desktop_encoders = self.active_desktop.iter().filter_map(|(id, active)| {
+            let device = active.desktop_encoder.as_ref()?.current()?;
+            let output = self.displays.iter().find(|d| &d.display_id == id)
+                .map_or_else(|| id.clone(), |d| d.display_name.clone());
+            Some(crate::runtime::DesktopEncoderStatus { output, device })
+        }).collect::<Vec<_>>();
+        desktop_encoders.sort_by(|a, b| a.output.cmp(&b.output));
+        self.record_desktop_telemetry(|st| st.host_desktop_encoders.clone_from(&desktop_encoders));
         if !self.app_connected || (self.active_vr.is_none() && self.active_desktop.is_empty()) {
             self.video_sample = None;
             self.session_gpu_monitor = None;
@@ -1540,6 +1558,12 @@ impl PeerSession {
         }
         reports.sort_by(|a,b| a.description.cmp(&b.description));
         if reports.is_empty() { return Ok(()); }
+        let mut devices = desktop_encoders.iter().filter_map(|e| e.device.label.as_deref()).collect::<Vec<_>>();
+        devices.sort_unstable();
+        devices.dedup();
+        let has_nvenc = desktop_encoders.iter().any(|e| e.device.backend == EncoderBackend::Nvenc);
+        let desktop_active = !self.active_desktop.is_empty();
+        let encoder_nvml = gpu.as_ref().filter(|_| !desktop_active || has_nvenc);
         let payload = UpdateStreamingStatisticsEvent {
             timestamp_ms: now_ms(),
             auto_bitrate: self.cfg.auto_bitrate,
@@ -1547,10 +1571,12 @@ impl PeerSession {
             use_wire_network_flag: self.sender.is_usb() || crate::transport::lan::is_wired(self.sender.local_addr()),
             power_cable_plug_flag: host_ac_power_connected(),
             video_stream_stats: reports,
-            gpu_total_usage: gpu.as_ref().and_then(|g| g.gpu_percent).unwrap_or(0) as i32,
-            gpu_encode_usage: gpu.as_ref().and_then(|g| g.encoder_percent).unwrap_or(0) as i32,
-            gpu_memory_usage: gpu.as_ref().and_then(|g| g.vram_percent).unwrap_or(0) as i32,
-            gpu_device_type: gpu.as_ref().map(|g| g.name.clone()).unwrap_or_default(),
+            gpu_total_usage: encoder_nvml.and_then(|g| g.gpu_percent).unwrap_or(0) as i32,
+            gpu_encode_usage: encoder_nvml.and_then(|g| g.encoder_percent).unwrap_or(0) as i32,
+            gpu_memory_usage: encoder_nvml.and_then(|g| g.vram_percent).unwrap_or(0) as i32,
+            gpu_device_type: if desktop_active { devices.join(" / ") } else {
+                encoder_nvml.map(|g| g.name.clone()).unwrap_or_default()
+            },
             ..Default::default()
         };
         self.record_telemetry(|st| st.host_stream_telemetry = Some((now,payload.clone())));
@@ -5270,7 +5296,7 @@ impl PeerSession {
         // Only replace displays explicitly re-requested; keep other active displays running!
         for p in &params {
             if let Some(prev) = self.active_desktop.remove(&p.display_id) {
-                let _ = prev.stop_tx.send(true);
+                prev.stop_desktop();
                 for ch in prev.channels {
                     self.channel_roles.remove(&ch);
                 }
@@ -5528,6 +5554,10 @@ impl PeerSession {
             self.video_tx_channels
                 .insert(pv.stream_id, (Arc::clone(&pv.tx_ch), pv.kf_tx));
             let (d_stop_tx, d_stop_rx) = watch::channel(false);
+            let package = self.cfg.media_package(
+                self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
+            );
+            let encoder = crate::transport::tcp::DesktopEncoderObservation::new(package);
             spawn_desktop_video_streamer(
                 pv.display_id.clone(),
                 self.displays
@@ -5539,25 +5569,24 @@ impl PeerSession {
                     })
                     .map(|d| d.display_name.clone()),
                 pv.tx_ch,
-                self.cfg.media_package(
-                    self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
-                ),
+                package,
                 self.cfg.capture_source,
                 self.vdisp_mgr.clone(),
                 pv.enc_cfg,
                 pv.pad_right,
-                self.sender.clone(),
+                self.sender.observing_desktop_encoder(encoder.clone()),
                 pv.kf_rx,
                 d_stop_rx,
             );
             if let Some(prev) = self.active_desktop.insert(
                 pv.display_id,
                 ActiveStreamGroup {
+                    desktop_encoder: Some(encoder),
                     stop_tx: d_stop_tx,
                     channels: vec![pv.vch],
                 },
             ) {
-                let _ = prev.stop_tx.send(true);
+                prev.stop_desktop();
                 for ch in prev.channels {
                     self.channel_roles.remove(&ch);
                 }
@@ -5917,7 +5946,9 @@ impl PeerSession {
 
         // Silence the old capture task BEFORE spawning the replacement so stale packets
         // cannot race onto the preserved HMD remote channel during teardown.
+        let active = self.active_desktop.get(display_id)?.desktop_encoder.as_ref()?;
         let current_remote_ch = existing_tx_ch.swap(0, Ordering::Relaxed);
+        let encoder = self.sender.restart_desktop_encoder(active, current_remote_ch);
         // Do not attribute a sampling interval spanning an encoder reconfiguration to its new mode.
         self.video_sample = None;
         let new_tx_ch = Arc::new(AtomicU8::new(current_remote_ch));
@@ -5951,6 +5982,7 @@ impl PeerSession {
         if let Some(prev) = self.active_desktop.insert(
             display_id.to_string(),
             ActiveStreamGroup {
+                desktop_encoder: Some(encoder.clone()),
                 stop_tx: d_stop_tx,
                 channels: vec![vch],
             },
@@ -5989,7 +6021,7 @@ impl PeerSession {
             self.vdisp_mgr.clone(),
             enc_cfg,
             pad_right,
-            self.sender.clone(),
+            self.sender.observing_desktop_encoder(encoder),
             kf_rx,
             d_stop_rx,
         );
@@ -6348,6 +6380,7 @@ impl PeerSession {
                 self.activate_pending_audio(pa);
             }
             self.active_vr = Some(ActiveStreamGroup {
+                desktop_encoder: None,
                 stop_tx,
                 channels: owned_channels,
             });
@@ -6687,6 +6720,7 @@ impl PeerSession {
         }
 
         self.active_vr = Some(ActiveStreamGroup {
+            desktop_encoder: None,
             stop_tx,
             channels: owned_channels,
         });
@@ -6830,6 +6864,7 @@ impl PeerSession {
         );
         spawn_audio_receiver(pending.mic_rx, stop_rx, routing);
         self.active_audio = Some(ActiveStreamGroup {
+            desktop_encoder: None,
             stop_tx,
             channels: vec![pending.spk_ch, pending.mic_ch],
         });
@@ -6907,7 +6942,7 @@ impl PeerSession {
                         self.video_tx_channels.remove(&vs.stream_id);
                     }
                     if let Some(grp) = self.active_desktop.remove(id) {
-                        let _ = grp.stop_tx.send(true);
+                        grp.stop_desktop();
                         for ch in grp.channels {
                             self.channel_roles.remove(&ch);
                         }
@@ -6922,7 +6957,7 @@ impl PeerSession {
                     self.video_tx_channels.remove(&vs.stream_id);
                 }
                 for (_, grp) in self.active_desktop.drain() {
-                    let _ = grp.stop_tx.send(true);
+                    grp.stop_desktop();
                     for ch in grp.channels {
                         self.channel_roles.remove(&ch);
                     }
@@ -6934,7 +6969,10 @@ impl PeerSession {
             self.pch_keyboard_pending.clear();
             self.keyboard_sources.clear();
             self.input.release_headset_keys();
-            self.record_desktop_telemetry(|st| st.desktop_telemetry = None);
+            self.record_desktop_telemetry(|st| {
+                st.desktop_telemetry = None;
+                st.host_desktop_encoders.clear();
+            });
         }
         if stopped_any && self.app_connected {
             self.update_connected_status();
@@ -6947,7 +6985,10 @@ impl PeerSession {
     fn stop_desktop_streaming(&mut self) {
         self.adaptive_resolutions.clear();
         self.adaptive_resolution_last_change=None;
-        self.record_desktop_telemetry(|st| st.desktop_telemetry = None);
+        self.record_desktop_telemetry(|st| {
+            st.desktop_telemetry = None;
+            st.host_desktop_encoders.clear();
+        });
         self.input.reset_joystick_scroll();
         self.input.clear_all_display_stream_x_scales();
         if let Some(ch) = self.desktop_event_channel.take() {
@@ -6960,7 +7001,7 @@ impl PeerSession {
         }
         if !self.active_desktop.is_empty() {
             for (_, grp) in self.active_desktop.drain() {
-                let _ = grp.stop_tx.send(true);
+                grp.stop_desktop();
                 for ch in grp.channels {
                     self.channel_roles.remove(&ch);
                 }
@@ -7180,7 +7221,7 @@ pub const MAX_VR_BITRATE_KBPS: u32 = 1_200_000;
 pub const MAX_DESKTOP_BITRATE_KBPS: u32 = 1_000_000;
 const MAX_USB_DESKTOP_BITRATE_KBPS: u32 = 20_000;
 
-fn desktop_target_kbps(host: u32, peer: i32, usb: bool, native_nvenc: bool, native_qsv: bool) -> u32 {
+pub(crate) fn desktop_target_kbps(host: u32, peer: i32, usb: bool, native_nvenc: bool, native_qsv: bool) -> u32 {
     let requested = u32::try_from(peer).ok().filter(|&v| v > 0).unwrap_or(host);
     if usb {
         return requested.clamp(4_000, MAX_USB_DESKTOP_BITRATE_KBPS);
@@ -7435,7 +7476,7 @@ where
     (cfg.encoder_backend, cfg.encoder_gpu.clone())
 }
 
-fn desktop_video_codec_for(
+pub(crate) fn desktop_video_codec_for(
     cfg: &ServerConfig,
     peer_name: Option<&str>,
     backend: EncoderBackend,
@@ -7465,7 +7506,7 @@ fn separate_desktop_geometry_for(
 
 /// Compute right-side black padding (in pixels) for NVENC HEVC so `coded_width`
 /// is 32px-aligned without scaling the desktop content or smearing the right edge.
-fn nvenc_hevc_pad_right(width: u32, codec: VideoCodecType, backend: EncoderBackend) -> u32 {
+pub(crate) fn nvenc_hevc_pad_right(width: u32, codec: VideoCodecType, backend: EncoderBackend) -> u32 {
     if codec == VideoCodecType::KH265
         && crate::media::encoder::effective_backend(backend) == EncoderBackend::Nvenc
         && !width.is_multiple_of(32)
@@ -7568,6 +7609,57 @@ mod refresh_cap_tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires ffmpeg with libx264 and local TCP loopback"]
+    async fn desktop_restart_preserves_wire_sequence_with_software_capture() {
+        use crate::media::dynamic_packet::PicoDynamicHeader;
+        use crate::media::encoder::{CaptureSource, annexb_is_keyframe};
+        use crate::transport::tcp::DesktopEncoderObservation;
+        use tokio::io::AsyncReadExt;
+        let (mut session, mut client, _rx) = loopback_stereo().await;
+        session.cfg.app_version_name = Some("10.6.7".into());
+        session.cfg.capture_source = CaptureSource::TestPattern;
+        session.cfg.encoder_backend = EncoderBackend::Software;
+        session.cfg.codec = VideoCodecType::KH264;
+        session.cfg.package_type = PackageType::KDynamic;
+        let id = b"test-output".to_vec();
+        let format = session.cfg.media_package(None);
+        let original = DesktopEncoderObservation::new(format);
+        session.desktop_video_streams.insert("test".into(), VideoStream {
+            stream_id: id.clone(),
+            connection_config: Some(ConnectionConfig { channel: 5, ..Default::default() }),
+            video_codec_config: Some(VideoCodecConfig::default()),
+            ..Default::default()
+        });
+        session.active_desktop.insert("test".into(), ActiveStreamGroup {
+            stop_tx: watch::channel(false).0, channels: vec![5], desktop_encoder: Some(original),
+        });
+        session.video_tx_channels.insert(id.clone(), (Arc::new(AtomicU8::new(9)), mpsc::channel(1).0));
+        let mut previous = 0;
+        for rate in [4_000, 6_000, 5_000] {
+            assert_eq!(session.restart_active_desktop_stream("test", 320, 240, 15, rate), Some(true));
+            assert_eq!(session.desktop_video_streams["test"].stream_id, id);
+            let read = async {
+                for _ in 0..3 {
+                    let channel = client.read_u8().await.unwrap();
+                    assert_eq!(channel, 9);
+                    let len = client.read_u32().await.unwrap() as usize;
+                    let mut bytes = vec![0; len];
+                    client.read_exact(&mut bytes).await.unwrap();
+                    let (header, au) = PicoDynamicHeader::parse_versioned(&bytes, format.legacy_dynamic).unwrap();
+                    assert!(header.frame_index > previous);
+                    previous = header.frame_index;
+                    if annexb_is_keyframe(VideoCodecType::KH264, au) == Some(true) {
+                        return;
+                    }
+                }
+                panic!("no fresh IDR");
+            };
+            tokio::time::timeout(Duration::from_secs(5), read).await.unwrap();
+        }
+        session.stop_desktop_video_only(None);
+    }
+
+    #[tokio::test]
     async fn qsv_desktop_depth_tracks_protocol_without_changing_vr() {
         let (mut session, _client, _rx) = loopback_stereo().await;
         session.cfg.encoder_backend = EncoderBackend::Qsv;
@@ -7662,6 +7754,7 @@ mod refresh_cap_tests {
         a.active_desktop.insert(
             "1".into(),
             ActiveStreamGroup {
+                desktop_encoder: None,
                 stop_tx: watch::channel(false).0,
                 channels: vec![],
             },
@@ -7741,6 +7834,7 @@ mod refresh_cap_tests {
         session.handle_switch_channel(1, packet()).await.unwrap();
         assert!(!session.vr_hub.snapshot().right_controller_pose.active);
         session.active_desktop.insert("1".into(), ActiveStreamGroup {
+            desktop_encoder: None,
             stop_tx: watch::channel(false).0,
             channels: vec![],
         });
@@ -7783,6 +7877,7 @@ mod refresh_cap_tests {
                 session.active_desktop.insert(
                     id.into(),
                     ActiveStreamGroup {
+                        desktop_encoder: None,
                         stop_tx: watch::channel(false).0,
                         channels: vec![],
                     },
@@ -7934,7 +8029,7 @@ mod refresh_cap_tests {
             0,
         );
         let auto_rates: Vec<i32> = auto.iter().map(|d| d.refresh_rate_khz).collect();
-        assert_eq!(auto_rates, [165_000, 120_006, 60_002, 60_000]);
+        assert_eq!(auto_rates, [240_000, 120_006, 60_002, 60_000]);
     }
 
     #[test]

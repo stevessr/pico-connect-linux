@@ -852,6 +852,59 @@ pub(crate) fn is_vr_keyframe_au(codec: VideoCodecType, au: &[u8]) -> bool {
 ///
 /// Used to hold back VR frames until the headset has a decodable picture (stream gating).
 pub fn is_keyframe_au(codec: VideoCodecType, au: &[u8]) -> bool {
+    classify_annexb_sync(codec, au, true)
+}
+
+/// Desktop queue recovery requires an actual random-access picture.
+pub(crate) fn is_desktop_keyframe_au(codec: VideoCodecType, au: &[u8]) -> bool {
+    if codec == VideoCodecType::KAv1 {
+        return av1_sync_picture(au).unwrap_or(false);
+    }
+    classify_annexb_sync(codec, au, false)
+}
+
+/// IVF frame bodies use low-overhead AV1 OBUs, not Annex B. Inspect only the
+/// first frame header and skip tile data by length. In particular, neither
+/// a sequence header by itself nor show_existing_frame can restart decoding.
+fn av1_sync_picture(mut au: &[u8]) -> Option<bool> {
+    let mut reduced_still = false;
+    while !au.is_empty() {
+        let header = au.split_off_first().copied()?;
+        if header & 0x81 != 0 { return None; }
+        if header & 4 != 0 { au = au.get(1..)?; } // OBU extension
+        let len = if header & 2 == 0 {
+            au.len()
+        } else {
+            let mut size = 0u64;
+            for shift in (0..56).step_by(7) {
+                let byte = au.split_off_first().copied()?;
+                size |= u64::from(byte & 0x7f) << shift;
+                if byte & 0x80 == 0 { break; }
+                if shift == 49 { return None; }
+            }
+            usize::try_from(size).ok()?
+        };
+        let (body, rest) = au.split_at_checked(len)?;
+        match (header >> 3) & 15 {
+            1 => {
+                let bits = *body.first()?;
+                reduced_still = bits & 8 != 0;
+                if reduced_still && bits & 16 == 0 { return None; }
+            }
+            3 | 6 => {
+                // reduced_still_picture_header implies a shown KEY_FRAME.
+                // Otherwise: show_existing_frame=0, frame_type=00, show_frame=1.
+                let first = *body.first()?;
+                return Some(reduced_still || first & 0xf0 == 0x10);
+            }
+            _ => {}
+        }
+        au = rest;
+    }
+    None
+}
+
+fn classify_annexb_sync(codec: VideoCodecType, au: &[u8], allow_parameter_sets: bool) -> bool {
     match codec {
         VideoCodecType::KH265 => {
             let mut pos = 0;
@@ -859,7 +912,7 @@ pub fn is_keyframe_au(codec: VideoCodecType, au: &[u8]) -> bool {
                 let hdr_idx = sc_pos + sc_len;
                 if hdr_idx < au.len() {
                     let nal_type = (au[hdr_idx] >> 1) & 0x3F;
-                    if matches!(nal_type, 16..=21 | 32 | 33) {
+                    if matches!(nal_type, 16..=21) || (allow_parameter_sets && matches!(nal_type, 32 | 33)) {
                         return true;
                     }
                     // Exit at the first non-IRAP VCL slice so P-frames never scan the payload.
@@ -877,7 +930,7 @@ pub fn is_keyframe_au(codec: VideoCodecType, au: &[u8]) -> bool {
                 let hdr_idx = sc_pos + sc_len;
                 if hdr_idx < au.len() {
                     let nal_type = au[hdr_idx] & 0x1F;
-                    if matches!(nal_type, 5 | 7) {
+                    if nal_type == 5 || (allow_parameter_sets && nal_type == 7) {
                         return true;
                     }
                     if matches!(nal_type, 1..=4) {
@@ -888,6 +941,21 @@ pub fn is_keyframe_au(codec: VideoCodecType, au: &[u8]) -> bool {
             }
             false
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_recovery_requires_a_random_access_picture() {
+    for (codec, parameter, inter, random_access) in [
+        (VideoCodecType::KH264, 0x67, 0x41, 0x65),
+        (VideoCodecType::KH265, 0x40, 0x02, 0x26),
+    ] {
+        let parameter_au = [0, 0, 0, 1, parameter, 1, 0x80];
+        let with_picture = |nal| [parameter_au.as_slice(), &[0, 0, 1, nal, 1, 0x80]].concat();
+        assert!(!is_desktop_keyframe_au(codec, &parameter_au));
+        assert!(!is_desktop_keyframe_au(codec, &with_picture(inter)));
+        assert!(is_desktop_keyframe_au(codec, &with_picture(random_access)));
     }
 }
 
@@ -1384,7 +1452,7 @@ mod tests {
                     "qs",
                 ]
             );
-            let vf = format!("scale=640:480,format={pixel},hwupload=extra_hw_frames=64");
+            let vf = format!("scale=640:480,format={pixel},hwupload=extra_hw_frames=16");
             for pair in [
                 ["-vf", vf.as_str()],
                 ["-async_depth", "1"],

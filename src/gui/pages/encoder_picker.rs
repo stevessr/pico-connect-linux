@@ -11,8 +11,14 @@ use crate::ui;
 
 mod bench;
 
-pub fn finish_benchmark(s: &mut Gui, fps: Option<f64>) {
-    bench::finish(s, fps);
+pub fn finish_benchmark(s: &mut Gui, report: Option<pico_connect_linux::desktop::benchmark::Report>) {
+    bench::finish(s, report);
+}
+
+pub fn stop_if_inactive(s: &mut Gui) {
+    if s.encoder_picker.bench.busy() && !bench::can_sample(s) {
+        s.encoder_picker.bench.stop();
+    }
 }
 
 fn close(s: &mut Gui) {
@@ -237,7 +243,7 @@ fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
                 .key("encoder-rescan"),
         );
     }
-    if !picker.scanning && !formats.is_empty() {
+    if !picker.scanning {
         footer = footer.child(Button::new(s.t("编码测速", "Benchmark"))
             .variant(ButtonVariant::Outline)
             .on_press(|s: &mut Gui| s.open = Some("encoder-benchmark"))

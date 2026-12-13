@@ -730,7 +730,7 @@ impl Gui {
         self.now = now;
         while let Ok(ev) = self.core.rx.try_recv() {
             match ev {
-                Event::EncoderSpeed(fps) => crate::pages::encoder_picker::finish_benchmark(self, fps),
+                Event::EncoderSpeed(report) => crate::pages::encoder_picker::finish_benchmark(self, report),
                 Event::Encoders(devices) => {
                     self.encoder_picker.devices = Some(devices);
                     self.encoder_picker.scanning = false;
@@ -769,6 +769,7 @@ impl Gui {
         }
         // Auto detection can change the protocol when a headset connects.
         self.ensure_visible_page();
+        crate::pages::encoder_picker::stop_if_inactive(self);
         if self.st.displays_revision != self.displays_rev {
             self.set_displays(self.st.displays.clone(), self.st.displays_revision);
         }

@@ -2,7 +2,7 @@
 //!
 //! Aligns the PC streaming cadence (VR and desktop capture/encode FPS) with the headset's hardware
 //! panel refresh rate via ADB + `pico_window_suite` (`fpspatch.sh` + `pxrfps`) when available:
-//! - VR sessions and high-refresh monitors (e.g. `eDP-1`, `HDMI-A-1`) can run up to 90 Hz (1:1).
+//! - Desktop capture follows each output independently; the panel still uses 60/72/90 Hz.
 //! - 60 Hz desktop monitors (e.g. `DP-1`) switch the headset to 60 Hz when streamed alone, while
 //!   multi-display sessions pick the highest active desktop refresh bucket (`90 Hz` when any monitor
 //!   runs above `80 Hz`).
@@ -17,7 +17,9 @@ use tokio::process::Command;
 use tokio::sync::{oneshot, watch};
 use tracing::{debug, info, warn};
 
-pub const DEFAULT_DESKTOP_FPS: u32 = 90;
+pub const DEFAULT_DESKTOP_FPS: u32 = 0;
+/// Common bound for advertised modes, native capture, and the PipeWire fallback.
+pub const MAX_DESKTOP_FPS: u32 = 240;
 pub const DEFAULT_VR_FPS: u32 = 90;
 
 const PWS_BIN: &str = "/data/adb/modules/pico_window_suite/system/bin";
@@ -52,9 +54,9 @@ pub fn desktop_target_fps(refresh_mhz: i32, request: i32, limit: u32) -> u32 {
         60
     };
     let cap = if limit == 0 {
-        165
+        MAX_DESKTOP_FPS
     } else {
-        limit.clamp(15, 165)
+        limit.clamp(15, MAX_DESKTOP_FPS)
     };
     rate.clamp(15, cap)
 }
@@ -66,7 +68,7 @@ fn multi_display_fps_cap() -> Option<u32> {
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|&c| c > 0)
-            .map(|c| c.clamp(15, 165))
+            .map(|c| c.clamp(15, MAX_DESKTOP_FPS))
     })
 }
 
@@ -527,6 +529,15 @@ mod tests {
         assert_eq!(headset_hz_for_fps(90), 90);
         assert_eq!(headset_hz_for_fps(120), 90);
         assert_eq!(headset_hz_for_fps(165), 90);
+    }
+
+    #[test]
+    fn auto_preserves_independent_output_rates_and_panel_buckets() {
+        let targets = [165_002, 120_006, 59_997, 239_990, 360_000]
+            .map(|mhz| desktop_target_fps(mhz, 90, DEFAULT_DESKTOP_FPS));
+        assert_eq!(targets, [165, 120, 60, 240, 240]);
+        assert_eq!(target_headset_hz(false, 90, &targets), Some(90));
+        assert_eq!(desktop_target_fps(240_000, 60, 180), 180);
     }
 
     #[test]
