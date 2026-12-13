@@ -187,6 +187,64 @@ struct Worker {
     channel: Arc<AtomicU8>, package: VideoPacketFormat, stop: watch::Receiver<bool>,
     force: Arc<AtomicBool>, frame_index: u32, dma: bool, pad: u32, transform: u32,
 }
+// Keep periodic IDRs on separate phases of one monotonic clock. A real
+// startup or repair IDR may satisfy an approaching slot, never shift it.
+struct IdrCadence {
+    next: Instant,
+    last: Option<Instant>,
+}
+
+impl IdrCadence {
+    const RETRY: Duration = Duration::from_millis(100);
+    const PERIOD: Duration = Duration::from_secs(4);
+
+    fn new(epoch: Instant, stream: u64, now: Instant) -> Self {
+        let mut cadence = Self {
+            next: epoch + Duration::from_secs(1 + stream % 4),
+            last: None,
+        };
+        cadence.advance(now);
+        cadence
+    }
+
+    fn advance(&mut self, now: Instant) {
+        if now >= self.next {
+            let periods = now.duration_since(self.next).as_secs() / Self::PERIOD.as_secs() + 1;
+            self.next += Duration::from_secs(periods * Self::PERIOD.as_secs());
+        }
+    }
+
+    fn completed(&mut self, now: Instant) {
+        self.last = Some(now);
+        self.advance(now + Self::RETRY);
+    }
+
+    fn cooling(&self, now: Instant) -> bool {
+        self.last.is_some_and(|last| now.saturating_duration_since(last) < Self::RETRY)
+    }
+
+    fn periodic(&self, now: Instant) -> bool {
+        now >= self.next
+    }
+}
+
+// Only while a *converted*, unencoded surface is waiting. Poll once
+// after recovery, bounded well below one 165 Hz refresh. A static source
+// keeps its last edit; submitted reference pictures are never displaced.
+#[derive(Default)]
+struct RecoveryPoll(bool);
+
+impl RecoveryPoll {
+    fn arm(&mut self, age: Duration, fps: u32) -> bool {
+        self.0 = age >= Duration::from_nanos(1_000_000_000 / u64::from(fps.max(1)));
+        self.0
+    }
+
+    fn take<T>(&mut self, poll: impl FnOnce(i32) -> T) -> Option<T> {
+        std::mem::take(&mut self.0).then(|| poll(1))
+    }
+}
+
 impl ActiveCapture {
     fn next(&mut self, frame: &mut PwFrame, timeout: i32) -> Result<(bool, bool)> {
         match self {
@@ -424,10 +482,12 @@ impl Worker {
         let mut snapshot_total_us=0u128;
         let mut overlap_frames=0u64;
         static NVENC_STREAM_SEQ: AtomicU64 = AtomicU64::new(0);
+        static NVENC_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let epoch = *NVENC_EPOCH.get_or_init(Instant::now);
         let stream_seq = NVENC_STREAM_SEQ.fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
         let mut last_encode = started - Duration::from_secs(2);
-        let mut last_idr = started - Duration::from_secs(2) + Duration::from_millis((stream_seq % 4) * 750);
+        let mut cadence = IdrCadence::new(epoch, stream_seq, started);
         let mut last_abr = started;
         let mut damage = DamageTracker::default();
         let mut cached = false;
@@ -440,6 +500,7 @@ impl Worker {
         let mut ada_graph_frames = 0u64;
         let mut ada_scaled_frames = 0u64;
         let mut dirty = false;
+        let mut recovery = RecoveryPoll::default();
         let mut need_idr = true;
         // A replacement encoder opens at the live rate. Keep the same ABR
         // baseline; only a real subsequent channel rebind resets the rate.
@@ -540,6 +601,7 @@ impl Worker {
                 pacing.capture_delay(last_conversion_start.elapsed(), shared_cap)
             } else { Duration::ZERO };
             let mut completed_done = None;
+            let held_back = dirty && (in_flight || pending_before);
             let (ready, inverted) = if dirty && in_flight {
                 capture_deferred += 1;
                 completed_done = pipeline.as_ref().expect("pipeline active").poll_timeout(Duration::from_millis(5))?;
@@ -551,6 +613,9 @@ impl Worker {
                 capture_deferred += 1;
                 std::thread::sleep(Duration::from_millis(1));
                 (false, false)
+            } else if let Some(sample) = recovery.take(|ms| cap.next(&mut frame, ms)) {
+                // A timeout leaves the cached conversion and dirty bit intact.
+                sample?
             } else if !pacing_delay.is_zero() {
                 gpu_deferred += 1;
                 std::thread::sleep(pacing_delay.min(Duration::from_millis(5)));
@@ -703,7 +768,7 @@ impl Worker {
                     // This is an estimate, not end-to-end frame latency.
                     if adaptive_gpu {let _=pacing.sample(us.max(done.elapsed_us).saturating_add(done.snapshot_us));}
                 }
-                if done.keyframe {last_idr=Instant::now();idrs+=1;}
+                if done.keyframe {cadence.completed(Instant::now());idrs+=1;}
                 last_encode=Instant::now();
                 if !done.accepted || self.channel.load(Ordering::Relaxed) != done.channel {
                     need_idr = true;
@@ -765,14 +830,23 @@ impl Worker {
                 if ready && dirty { preencode_skipped += 1; queue_skips = queue_skips.saturating_add(1); }
                 continue;
             }
+            // Backpressure cleared *during* the wait: we have not polled
+            // capture this iteration. With no in-flight job or queued AU
+            // the next pass checks for a newer surface before submitting.
+            if held_back && startup.0.is_none()
+                && recovery.arm(last_conversion_start.elapsed(), effective_fps)
+            {
+                continue;
+            }
             // Avoid encoding frames that cannot repair a broken reference chain.
             // A forced IDR can use cached NV12 even when the desktop is static.
-            if need_idr && last_idr.elapsed() < Duration::from_millis(100) {
+            let now = Instant::now();
+            if need_idr && cadence.cooling(now) {
                 if startup.0.is_some() { std::thread::sleep(Duration::from_millis(1)); }
                 continue;
             }
-            if !dirty && !need_idr && last_encode.elapsed() < Duration::from_secs(1) { continue; }
-            let force_idr = need_idr || last_idr.elapsed() >= Duration::from_secs(4);
+            let force_idr = need_idr || cadence.periodic(now);
+            if !dirty && !force_idr && last_encode.elapsed() < Duration::from_secs(1) { continue; }
             if let Some(p)=&pipeline {
                 // On the external-memory path the latest completed conversion
                 // is already registered; hand it directly to the reader.
@@ -816,7 +890,7 @@ impl Worker {
                 debug!(%output, fps = effective_fps, local_fps = fps, budget_percent, max_fps = self.cfg.fps, "{}", crate::i18n::tr("adaptive desktop GPU pacing", "桌面 GPU 自适应帧率调整"));
             }
             encoded += 1;
-            if keyframe { last_idr = Instant::now(); idrs += 1; }
+            if keyframe { cadence.completed(Instant::now()); idrs += 1; }
             last_encode = Instant::now();
             self.frame_index = self.frame_index.wrapping_add(1);
             let packet_bytes = pkt.len() as u64;
@@ -993,6 +1067,55 @@ mod tests {
 
 #[cfg(test)]
 mod slot_tests{
+    #[test]
+    fn native_idrs_start_immediately_and_keep_distinct_phases_after_recovery() {
+        use std::time::{Duration, Instant};
+        let epoch = Instant::now();
+        let mut streams = (0..4).map(|n| {
+            let start = epoch + Duration::from_millis(n * 30);
+            let mut s = super::IdrCadence::new(epoch, n, start);
+            assert!(!s.cooling(start));
+            s.completed(start);
+            assert!(s.cooling(start + Duration::from_millis(99)));
+            assert!(!s.cooling(start + Duration::from_millis(100)));
+            s
+        }).collect::<Vec<_>>();
+        for sec in 1..=12 {
+            let now = epoch + Duration::from_secs(sec);
+            for (slot, s) in streams.iter_mut().enumerate() {
+                if sec == 5 {
+                    // Simultaneous repair, including just before slot zero.
+                    s.completed(now - Duration::from_millis(50));
+                }
+                assert_eq!(s.periodic(now), sec != 5 && slot == (sec as usize - 1) % 4);
+                if s.periodic(now) { s.completed(now); }
+            }
+        }
+        // A long pause must not replay missed deadlines.
+        let later = epoch + Duration::from_secs(300);
+        streams[0].completed(later);
+        assert!(!streams[0].periodic(later));
+        assert!(streams[0].periodic(later + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn delayed_165hz_surface_gets_one_refresh_opportunity() {
+        use std::time::Duration;
+        for (damage, expected) in [(Some(42),42), (None,41)] {
+            let mut recovery = super::RecoveryPoll::default();
+            let mut surface = 41;
+            assert!(!recovery.arm(Duration::from_micros(6060),165));
+            assert!(recovery.take(|_| panic!("fresh frame was deferred")).is_none());
+            assert!(recovery.arm(Duration::from_micros(6061),165));
+            if let Some(Some(newer)) = recovery.take(|ms| { assert_eq!(ms,1); damage }) {
+                surface = newer;
+            }
+            assert_eq!(surface, expected);
+            assert!(recovery.take(|_| panic!("static frame starved")).is_none());
+            assert!(!recovery.arm(Duration::from_millis(10),60));
+        }
+    }
+
     use super::conversion_slot;
     #[test]
     fn never_overwrite_in_flight_external_slot(){

@@ -476,6 +476,66 @@ pub fn align_stream_size(codec: VideoCodecType, width: u32, height: u32) -> (u32
     (up(width), up(height))
 }
 
+// Raw stdout read sizes and idle gaps say nothing about access-unit boundaries.
+// The tee muxer writes each AVPacket synchronously to its slaves in order:
+// framecrc gives us its exact length, rawvideo forwards the same encoded bytes
+// unchanged (no codec framing conversions). Neither slave buffers across AUs.
+// This keeps the last static picture and requires no extra frame of lookahead.
+pub(crate) struct EncoderPipe {
+    plain: Option<VideoFrameSplitter>,
+    buf: BytesMut,
+    remaining: Option<usize>,
+}
+
+impl EncoderPipe {
+    pub(crate) fn new(codec: VideoCodecType, ffmpeg_args: Option<&mut Vec<String>>) -> Self {
+        let framed = codec != VideoCodecType::KAv1 && ffmpeg_args.is_some();
+        if framed && let Some(args) = ffmpeg_args {
+            debug_assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
+            args.truncate(args.len() - 3);
+            args.extend([
+                "-map".into(), "0:v:0".into(), "-f".into(), "tee".into(),
+                "[f=framecrc:flush_packets=1]pipe:1|[f=rawvideo:flush_packets=1]pipe:1".into(),
+            ]);
+        }
+        Self {
+            plain: (!framed).then(|| VideoFrameSplitter::new(codec)),
+            buf: BytesMut::new(),
+            remaining: None,
+        }
+    }
+
+    pub(crate) fn push(&mut self, data: &[u8], out: &mut Vec<Bytes>) -> Result<(), &'static str> {
+        use bytes::Buf;
+        if let Some(plain) = &mut self.plain {
+            plain.push_into(data, out);
+            return Ok(());
+        }
+        out.clear();
+        self.buf.extend_from_slice(data);
+        loop {
+            if let Some(len) = self.remaining {
+                if self.buf.len() < len { return Ok(()); }
+                out.push(self.buf.split_to(len).freeze());
+                self.remaining = None;
+            }
+            const MAX_LINE: usize = 4096;
+            let Some(end) = self.buf.iter().take(MAX_LINE).position(|&b| b == b'\n') else {
+                return if self.buf.len() < MAX_LINE { Ok(()) } else { Err("oversized framecrc header") };
+            };
+            if !self.buf.starts_with(b"#") {
+                let line = std::str::from_utf8(&self.buf[..end]).map_err(|_| "invalid framecrc line")?;
+                let len = line.split(',').nth(4)
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .filter(|v| (1..=32 * 1024 * 1024).contains(v))
+                    .ok_or("invalid framecrc packet size")?;
+                self.remaining = Some(len);
+            }
+            self.buf.advance(end + 1);
+        }
+    }
+}
+
 /// Unified frame splitter supporting Annex-B (H.264 / H.265) and IVF (AV1).
 pub enum VideoFrameSplitter {
     AnnexB(AnnexBAuSplitter),
@@ -501,19 +561,6 @@ impl VideoFrameSplitter {
         match self {
             Self::AnnexB(s) => s.push_into(data, out),
             Self::Ivf(s) => s.push_into(data, out),
-        }
-    }
-
-    /// A short pipe read is not an HEVC packet boundary. Large QSV slices can
-    /// span many writes, even with -flush_packets 1. Wait for the next AU header
-    /// (one frame of lookahead) instead of emitting a truncated IDR or tile.
-    fn push_raw_pipe_read(&mut self, data: &[u8], short_read: bool, out: &mut Vec<Bytes>) {
-        self.push_into(data, out);
-        // Keep the existing single-frame H.264 request/response behavior.
-        if short_read && matches!(self, Self::AnnexB(s) if s.codec == VideoCodecType::KH264) {
-            while let Some(au) = self.flush_pending() {
-                out.push(au);
-            }
         }
     }
 
@@ -773,8 +820,7 @@ impl AnnexBAuSplitter {
         false
     }
 
-    /// Flush a completed Access Unit held waiting for the next frame's start code.
-    /// Avoids a full 1-frame lookahead stall when an encoder flushes one frame at a time.
+    /// Finalize a raw Annex-B stream at a known end-of-input, never a short or idle read.
     pub fn flush_pending(&mut self) -> Option<Bytes> {
         use bytes::Buf as _;
         let min_peek = if self.codec == VideoCodecType::KH265 {
@@ -788,16 +834,11 @@ impl AnnexBAuSplitter {
                 self.scan_offset = 0;
             }
             if self.buf.len() < first_len + min_peek {
-                // A trailing prefix shorter than a slice header is not a frame: hand it out as
-                // soon as a complete access unit is pending, otherwise the last frame of a
-                // short burst is stuck behind a NAL that will never grow.
+                // Idle is not EOF. Release the complete AU but keep the
+                // following start code and partial header for the next read.
                 if self.has_vcl_in_pending && !self.pending_au.is_empty() {
                     self.has_vcl_in_pending = false;
-                    if !self.buf.is_empty() {
-                        self.pending_au.extend_from_slice(&self.buf);
-                        self.buf.clear();
-                        self.scan_offset = 0;
-                    }
+                    self.scan_offset = 0;
                     return Some(self.take_pending_au());
                 }
                 return None;
@@ -1088,6 +1129,10 @@ pub(crate) fn spawn_ffmpeg_worker<M: Send + Sync + 'static>(
                 "-i".into(),
                 "pipe:0".into(),
             ]);
+            // One input pose per packet; never synthesize or drop pictures
+            // to repair the raw producer's cadence.
+            args.extend(["-fps_mode".into(), "passthrough".into()]);
+            let mut splitter = EncoderPipe::new(cfg.codec, Some(&mut post_args));
             args.extend(post_args);
 
             info!(
@@ -1127,7 +1172,7 @@ pub(crate) fn spawn_ffmpeg_worker<M: Send + Sync + 'static>(
                 }
             };
 
-            let mut stdin = child.stdin.take().unwrap();
+            let stdin = child.stdin.take().unwrap();
             let mut stdout = child.stdout.take().unwrap();
             #[cfg(target_os = "linux")]
             {
@@ -1141,7 +1186,7 @@ pub(crate) fn spawn_ffmpeg_worker<M: Send + Sync + 'static>(
                 spawn_stderr_drain(stderr, enc_name);
             }
 
-            let mut splitter = VideoFrameSplitter::new(cfg.codec);
+            let mut stdin = Some(stdin);
             let mut buf = vec![0u8; 256 * 1024];
             let mut aus = Vec::with_capacity(8);
             let mut frames_emitted: u64 = 0;
@@ -1182,7 +1227,7 @@ pub(crate) fn spawn_ffmpeg_worker<M: Send + Sync + 'static>(
                             break;
                         }
                     }
-                    frame = raw_rx.recv(), if pending_write.is_none() => {
+                    frame = raw_rx.recv(), if !input_closed && pending_write.is_none() => {
                         match frame {
                             Some((rgb, meta)) => {
                                 if !rgb.is_empty() {
@@ -1191,13 +1236,13 @@ pub(crate) fn spawn_ffmpeg_worker<M: Send + Sync + 'static>(
                             }
                             None => {
                                 input_closed = true;
-                                break;
+                                drop(stdin.take()); // drain the final encoded packets through stdout EOF
                             }
                         }
                     }
                     res = async {
                         let (data, off, _) = pending_write.as_ref().unwrap();
-                        stdin.write(&data[*off..]).await
+                        stdin.as_mut().unwrap().write(&data[*off..]).await
                     }, if pending_write.is_some() => {
                         match res {
                             Ok(0) | Err(_) => break,
@@ -1211,6 +1256,9 @@ pub(crate) fn spawn_ffmpeg_worker<M: Send + Sync + 'static>(
                                 if finished
                                     && let Some((_, _, Some(meta))) = pending_write.take() {
                                         if inflight_meta.len() >= 16 {
+                                            // Losing one pose shifts every subsequent AU.
+                                            // Retire the entire pair rather than inventing metadata.
+                                            if !standalone { break; }
                                             inflight_meta.pop_front();
                                         }
                                         inflight_meta.push_back(meta);
@@ -1222,7 +1270,10 @@ pub(crate) fn spawn_ffmpeg_worker<M: Send + Sync + 'static>(
                         match res {
                             Ok(0) => break,
                             Ok(n) => {
-                                splitter.push_raw_pipe_read(&buf[..n], n < buf.len(), &mut aus);
+                                if let Err(e) = splitter.push(&buf[..n], &mut aus) {
+                                    warn!(encoder = enc_name, "FFmpeg frame reader: {e}");
+                                    break;
+                                }
                                 for au in aus.drain(..) {
                                     frames_emitted += 1;
                                     let meta = inflight_meta.pop_front();
@@ -1468,17 +1519,17 @@ mod tests {
             let mut splitter = VideoFrameSplitter::new(VideoCodecType::KH265);
             let mut aus = Vec::new();
             for part in idr.chunks(chunk) {
-                splitter.push_raw_pipe_read(part, part.len() < 256 * 1024, &mut aus);
+                splitter.push_into(part, &mut aus);
                 assert!(aus.is_empty(), "released an incomplete frame");
             }
             // A start code split between reads must not consume a pose early.
-            splitter.push_raw_pipe_read(&p[..3], true, &mut aus);
+            splitter.push_into(&p[..3], &mut aus);
             assert!(aus.is_empty());
-            splitter.push_raw_pipe_read(&p[3..], true, &mut aus);
+            splitter.push_into(&p[3..], &mut aus);
             assert_eq!(aus.len(), 1);
             assert_eq!(&aus[0][..], &idr);
             assert!(is_vr_keyframe_au(VideoCodecType::KH265, &aus[0]));
-            splitter.push_raw_pipe_read(&p, true, &mut aus);
+            splitter.push_into(&p, &mut aus);
             assert_eq!(aus.len(), 1);
             assert_eq!(&aus[0][..], &p);
             assert!(!is_vr_keyframe_au(VideoCodecType::KH265, &aus[0]));
@@ -1722,6 +1773,96 @@ mod tests {
                 0, 0, 0, 1, 0x41, 0x9A, 0x01, 0x02, // Frame 2 slice
             ]
         );
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libx264 and libx265"]
+    fn ffmpeg_hevc_startup_feedback_preserves_first_pose_and_idr_multislice_tail() {
+        for (codec, encoder, params, opts) in [
+            (VideoCodecType::KH264, "libx264", "-x264-params", "slices=2:threads=2"),
+            (VideoCodecType::KH265, "libx265", "-x265-params", "slices=2:pools=2:log-level=error"),
+        ] {
+            let mut args = vec!["-f".into(), ffmpeg_output_format(codec).into(), "pipe:1".into()];
+            let mut pipe = EncoderPipe::new(codec, Some(&mut args));
+            let output = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=2",
+                    "-frames:v", "1", "-c:v", encoder, "-preset", "ultrafast", "-tune", "zerolatency",
+                    params, opts]).args(&args).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let mut out = Vec::new();
+            pipe.push(&output.stdout, &mut out).unwrap();
+            assert_eq!(out.len(), 1);
+            let picture = out.pop().unwrap();
+            let mut off = 0;
+            let mut slices = Vec::new();
+            while let Some((i, n)) = find_start_code(&picture, off) {
+                off = i + n;
+                let idr = if codec == VideoCodecType::KH264 { picture[off] & 31 == 5 }
+                    else { matches!((picture[off] >> 1) & 63, 16..=21) };
+                if idr { slices.push((i,n)); }
+            }
+            assert!(slices.len() >= 2);
+            let (start, prefix) = slices[1];
+            let second = output.stdout.len() - picture.len() + start;
+            for split in [second/2, second, second+prefix, second+prefix+1, second+prefix+2, output.stdout.len()-1] {
+                let mut pipe = EncoderPipe::new(codec, Some(&mut vec!["-f".into(), ffmpeg_output_format(codec).into(), "pipe:1".into()]));
+                pipe.push(&output.stdout[..split], &mut out).unwrap();
+                assert!(out.is_empty());
+                pipe.push(&output.stdout[split..], &mut out).unwrap();
+                assert_eq!(out.as_slice(), std::slice::from_ref(&picture));
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg with libx264 and libx265"]
+    async fn ffmpeg_hevc_startup_feedback_preserves_first_pose_and_idr_on_input_eof() {
+        for codec in [VideoCodecType::KH264, VideoCodecType::KH265] {
+            let cfg = VideoEncoderConfig {
+                width: 320, height: 240, fps: 2, codec,
+                backend: EncoderBackend::Software, ..Default::default()
+            };
+            let (raw, input) = mpsc::channel(2);
+            let (encoded, mut output) = mpsc::channel(8);
+            let (_kf, keyframes) = mpsc::channel(1);
+            let (_stop, stop) = watch::channel(false);
+            let (_rate, rate) = watch::channel(cfg.bitrate_kbps);
+            spawn_ffmpeg_worker(cfg, "rgb0", input, encoded, keyframes, stop, rate, false);
+            tokio::time::timeout(Duration::from_secs(8), async {
+                for pose in 1..=3 {
+                    raw.send((vec![pose; 320 * 240 * 4], pose)).await.unwrap();
+                }
+                drop(raw);
+                for pose in 1..=3 {
+                    let (au, meta) = output.recv().await.unwrap();
+                    assert_eq!(meta, Some(pose));
+                    if pose == 1 { assert!(is_vr_keyframe_au(codec, &au)); }
+                }
+                assert!(output.recv().await.is_none());
+            }).await.unwrap();
+        }
+    }
+
+    #[test]
+    fn framed_pipe_keeps_both_slices_and_static_tail_across_every_split() {
+        for codec in [VideoCodecType::KH264, VideoCodecType::KH265] {
+            let slice = if codec == VideoCodecType::KH264 { [0x65, 0x88, 0x21] } else { [0x26, 1, 0x80] };
+            let pic = [&[0,0,0,1][..], &slice, &[0,0,1, slice[0], 1, 0x22]].concat();
+            let header = format!("0, 1, 1, 1, {}, 0xdeadbeef\n", pic.len());
+            let data = [b"#software: test\n".as_slice(), header.as_bytes(), &pic, header.as_bytes(), &pic].concat();
+            for split in 0..=data.len() {
+                let (_, _, mut args) = build_ffmpeg_encoder_args(&VideoEncoderConfig::default(), EncoderBackend::Software, None);
+                let mut reader = EncoderPipe::new(codec, Some(&mut args));
+                let mut frames = Vec::new();
+                let mut out = Vec::new();
+                for chunk in [&data[..split], &[], &data[split..]] {
+                    reader.push(chunk, &mut out).unwrap();
+                    frames.append(&mut out);
+                }
+                assert_eq!(frames.len(), 2);
+                assert!(frames.iter().all(|f| f.as_ref() == pic));
+            }
+        }
     }
 
     #[test]

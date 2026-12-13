@@ -181,9 +181,6 @@ pub struct ServerConfig {
     pub auto_bitrate: bool,
     /// Frame buffering for jitter smoothing (`game.frameBuffer`).
     pub frame_buffer: bool,
-    /// Automatically sync PICO headset refresh rate with the active scene via ADB
-    /// (`pico_window_suite`): 90 Hz for VR / high-refresh screens, 60 Hz for 60 Hz screens.
-    pub auto_headset_refresh: bool,
     /// Show headset performance overlay (`game.performancePanel`).
     pub performance_panel: bool,
     /// Enable PC-to-HMD reverse keyboard/mouse sharing (PCH / 鼠标跨屏联动).
@@ -518,7 +515,6 @@ impl Default for ServerConfig {
             color_mode: "default".to_string(),
             auto_bitrate: true,
             frame_buffer: false,
-            auto_headset_refresh: false,
             performance_panel: false,
             pch_enabled: true,
             pch_edge_capture: true,
@@ -1255,7 +1251,6 @@ pub struct PeerSession {
     /// Device name the panel resolution decision was last evaluated for.
     render_size_device: Option<String>,
     vr_driver_fps: u32,
-    refresh_ctl: crate::refresh_rate::HeadsetRefreshController,
     vr_config_dirty: bool,
     /// Present only for a negotiated, non-USB stereo session.
     vr_abr: Option<VrBitrate>,
@@ -1301,7 +1296,6 @@ impl PeerSession {
         let vr_w = (eff_w.clamp(320, 8192)) & !1;
         let vr_h = (eff_h.clamp(320, 8192)) & !1;
         let vr_fps = cfg.effective_vr_fps();
-        let auto_headset_refresh = cfg.auto_headset_refresh;
         let initial_displays = status
             .as_ref()
             .and_then(|s| s.read().ok().map(|g| g.displays.clone()))
@@ -1372,9 +1366,6 @@ impl PeerSession {
             vr_driver_width: vr_w,
             vr_driver_height: vr_h,
             vr_driver_fps: vr_fps,
-            refresh_ctl: crate::refresh_rate::HeadsetRefreshController::new(
-                auto_headset_refresh,
-            ),
             vr_config_dirty: false,
             vr_abr: None,
             headset_render_resolution: None,
@@ -2241,7 +2232,6 @@ impl PeerSession {
         self.release_pch_on_disconnect();
         self.stop_desktop_streaming();
         self.stop_vr_streaming();
-        self.refresh_ctl.restore_and_shutdown().await;
         self.stop_audio_streams();
         self.restore_dp_output().await;
         self.clear_connected_status();
@@ -4573,14 +4563,7 @@ impl PeerSession {
                     if req.height > 0 {
                         self.vr_driver_height = (req.height as u32).clamp(320, 8192) & !1;
                     }
-                    if self.cfg.auto_headset_refresh {
-                        self.refresh_ctl.set_target(Some(
-                            crate::refresh_rate::headset_hz_for_fps(self.cfg.effective_vr_fps()),
-                        ));
-                    }
-                    if self.cfg.auto_headset_refresh && self.refresh_ctl.is_active() {
-                        self.vr_driver_fps = self.cfg.effective_vr_fps();
-                    } else if req.frame_rate > 0 {
+                    if req.frame_rate > 0 {
                         self.vr_driver_fps = (req.frame_rate as u32).clamp(30, 144);
                     }
                 }
@@ -4801,24 +4784,7 @@ impl PeerSession {
                             "{}",
                             crate::i18n::tr("ignoring ChangeFrameRateEvent in DP-VR mode (pinned to 90Hz)", "DP-VR 模式下忽略 ChangeFrameRateEvent（固定为 90Hz）")
                         );
-                    } else if self.cfg.auto_headset_refresh && self.refresh_ctl.is_active() {
-                        self.vr_driver_fps = self.cfg.effective_vr_fps();
-                        self.vr_hub.set_refresh_rate(self.vr_driver_fps as f32);
-                        self.refresh_ctl.set_target(Some(
-                            crate::refresh_rate::headset_hz_for_fps(self.vr_driver_fps),
-                        ));
-                        debug!(
-                            requested = ev.frame_rate,
-                            pinned = self.vr_driver_fps,
-                            "{}",
-                            crate::i18n::tr("keeping VR FPS pinned while auto headset refresh sync is active", "自动头显刷新率同步已启用，保持 VR 帧率锁定")
-                        );
                     } else if ev.frame_rate > 0 {
-                        if self.cfg.auto_headset_refresh {
-                            self.refresh_ctl.set_target(Some(
-                                crate::refresh_rate::headset_hz_for_fps(self.cfg.effective_vr_fps()),
-                            ));
-                        }
                         self.vr_driver_fps = (ev.frame_rate as u32).clamp(30, 144);
                         self.vr_hub.set_refresh_rate(self.vr_driver_fps as f32);
                         let _ = write_driver_full_config(
@@ -5464,6 +5430,8 @@ impl PeerSession {
             // silently replace a configured per-output target or its default.
             let demand = if self.sender.is_usb() {
                 desktop_target_kbps(host, p.bitrate_kbps, true, false, false).min(host)
+            } else if desktop_peer_limits_enabled() {
+                desktop_peer_bitrate(host, p.bitrate_kbps)
             } else { host };
             demands.insert(p.display_id.clone(), demand);
         }
@@ -6092,27 +6060,7 @@ impl PeerSession {
 
     fn sync_stream_activity(&mut self) {
         self.sync_audio_activity();
-        let desktop_fps: Vec<u32> = self
-            .desktop_video_streams
-            .values()
-            .filter_map(|vs| vs.video_codec_config.as_ref().map(|c| c.fps as u32))
-            .filter(|&fps| fps > 0)
-            .collect();
-        let target = crate::refresh_rate::target_headset_hz(
-            self.active_vr.is_some(),
-            self.vr_driver_fps,
-            &desktop_fps,
-        );
-        if self.refresh_ctl.set_target(target) {
-            match target {
-                Some(hz) => {
-                    push_runtime_log(&self.status, format!("Headset refresh rate -> {hz}Hz"))
-                }
-                None => push_runtime_log(&self.status, "Headset refresh rate restored"),
-            }
-        }
     }
-
 
     async fn resolve_desktop_stream_params(
         &self,
@@ -6184,7 +6132,13 @@ impl PeerSession {
             self.cfg.desktop_fps,
             total_desktop_displays,
         );
-        let fps = desktop_stream_fps(refresh, p.frame_rate, fps_limit);
+        let host_fps = desktop_stream_fps(refresh, p.frame_rate, fps_limit);
+        let fps = if desktop_peer_limits_enabled() {
+            desktop_peer_fps(host_fps, p.frame_rate)
+        } else { host_fps };
+        debug!(display = %p.display_id, peer_fps = p.frame_rate, peer_kbps = p.bitrate_kbps,
+            host_fps, actual_fps = fps, actual_kbps = bitrate,
+            peer_limits = desktop_peer_limits_enabled(), "desktop negotiated video cadence");
         let mut ap = p.clone();
         ap.frame_rate = if p.frame_rate > 1000 {
             (fps * 1000) as i32
@@ -7996,7 +7950,41 @@ pub(crate) fn nvenc_hevc_pad_right(width: u32, codec: VideoCodecType, backend: E
     }
 }
 
-// Physical output refresh, not the headset's request, sets the cadence.
+// Diagnostic compatibility mode: keep the saved host targets as upper bounds
+// but do not exceed the headset's requested decoding workload. Do not change
+// the normal host-driven policy until it is validated on actual headsets.
+fn desktop_peer_limits_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("PICO_DESKTOP_PEER_LIMITS").is_some_and(|v| v == "1"))
+}
+
+fn desktop_peer_fps(host: u32, requested: i32) -> u32 {
+    let Ok(rate) = u32::try_from(requested) else { return host; };
+    if rate == 0 { return host; }
+    let rate = if rate > 1000 { (rate + 500) / 1000 } else { rate };
+    host.min(rate.max(15))
+}
+
+fn desktop_peer_bitrate(host: u32, requested: i32) -> u32 {
+    let Ok(rate) = u32::try_from(requested) else { return host; };
+    if rate == 0 { return host; }
+    // The desktop budget allocator and GStreamer paths require a 4 Mbps floor.
+    host.min(rate.max(budget::FLOOR))
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_peer_limits_handle_millihertz_and_budget_floor() {
+    assert_eq!(desktop_peer_fps(90, 30), 30);
+    assert_eq!(desktop_peer_fps(90, 60_000), 60);
+    assert_eq!(desktop_peer_fps(60, 90), 60);
+    assert_eq!(desktop_peer_fps(60, 0), 60);
+    assert_eq!(desktop_peer_bitrate(80_000, 9_216), 9_216);
+    assert_eq!(desktop_peer_bitrate(20_000, 3_200), 4_000);
+    assert_eq!(desktop_peer_bitrate(20_000, 0), 20_000);
+}
+
+// Physical output refresh, not the headset's request, sets the default cadence.
 // A host ceiling allows trading smoothness for encoder/network headroom.
 fn desktop_stream_fps(refresh_mhz: i32, request: i32, limit: u32) -> u32 {
     crate::refresh_rate::desktop_target_fps(refresh_mhz, request, limit)
@@ -8497,6 +8485,68 @@ mod refresh_cap_tests {
         }).await.unwrap();
         assert_eq!(ids, ["3", "1", "2"]);
         s.stop_desktop_streaming();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ffmpeg with libx264 and local TCP loopback"]
+    async fn desktop_restart_preserves_wire_sequence_with_software_capture_1080p60_motion() {
+        use crate::media::dynamic_packet::PicoDynamicHeader;
+        use crate::media::encoder::CaptureSource;
+        use crate::transport::tcp::DesktopEncoderObservation;
+        use tokio::io::AsyncReadExt;
+        let (mut session, mut client, _rx) = loopback_stereo().await;
+        session.cfg.app_version_name = Some("10.6.7".into());
+        session.cfg.capture_source = CaptureSource::TestPattern;
+        session.cfg.encoder_backend = EncoderBackend::Software;
+        session.cfg.codec = VideoCodecType::KH264;
+        session.cfg.package_type = PackageType::KDynamic;
+        let id = b"test-output".to_vec();
+        let format = session.cfg.media_package(None);
+        let original = DesktopEncoderObservation::new(format);
+        session.desktop_video_streams.insert("test".into(), VideoStream {
+            stream_id: id.clone(),
+            connection_config: Some(ConnectionConfig { channel: 5, ..Default::default() }),
+            video_codec_config: Some(VideoCodecConfig::default()),
+            ..Default::default()
+        });
+        session.active_desktop.insert("test".into(), ActiveStreamGroup {
+            stop_tx: watch::channel(false).0, channels: vec![5], desktop_encoder: Some(original),
+        });
+        session.video_tx_channels.insert(id.clone(), (Arc::new(AtomicU8::new(9)), mpsc::channel(1).0));
+        assert_eq!(session.restart_active_desktop_stream("test", 1920, 1080, 60, 20_000), Some(true));
+        let mut frames = Vec::new();
+        let mut samples = Vec::new();
+        let mut prev = 0;
+        const COUNT: usize = 120;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            for _ in 0..COUNT {
+                assert_eq!(client.read_u8().await.unwrap(), 9);
+                let mut bytes = vec![0; client.read_u32().await.unwrap() as usize];
+                client.read_exact(&mut bytes).await.unwrap();
+                samples.push(std::time::Instant::now());
+                let (head, au) = PicoDynamicHeader::parse_versioned(&bytes, format.legacy_dynamic).unwrap();
+                assert!(head.frame_index > prev);
+                prev = head.frame_index;
+                frames.extend_from_slice(au);
+            }
+        }).await.unwrap();
+        session.stop_desktop_streaming();
+        // FFmpeg -re may emit an initial half-second burst. Report steady
+        // intervals separately; hosted runner timing is not a hardware SLA.
+        let mut gaps: Vec<_> = samples[40..].windows(2).map(|t| (t[1] - t[0]).as_micros()).collect();
+        gaps.sort_unstable();
+        eprintln!("1080p60 TCP: received {COUNT}, span {:?}, post-warmup p50/p95/max gaps (us): {}/{}/{}",
+            samples[COUNT-1]-samples[0], gaps[gaps.len()/2], gaps[gaps.len()*95/100], gaps.last().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("motion.h264");
+        std::fs::write(&path, frames).unwrap();
+        let decode = std::process::Command::new("ffmpeg")
+            .args(["-v","error","-xerror","-i"]).arg(path)
+            .args(["-vsync","0","-f","framecrc","-"]).output().unwrap();
+        assert!(decode.status.success(), "{}", String::from_utf8_lossy(&decode.stderr));
+        let report = String::from_utf8(decode.stdout).unwrap();
+        assert!(report.contains("1920x1080"));
+        assert_eq!(report.lines().filter(|l| l.starts_with("0,")).count(), COUNT);
     }
 
     #[tokio::test]

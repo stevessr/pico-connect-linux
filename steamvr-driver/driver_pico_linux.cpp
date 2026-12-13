@@ -907,6 +907,9 @@ public:
                 ShutdownLocked();
                 return false;
             }
+            // Fence any Present delayed across shutdown/re-init.
+            std::lock_guard<std::mutex> jlk(job_mu_);
+            publication_.BeginEpoch(++swap_generation_);
         }
         StartBackgroundThreads();
         return true;
@@ -1124,10 +1127,9 @@ public:
 
     void DestroySwapTextureSet(vr::SharedTextureHandle_t h) {
         if (h == 0) return;
-        DrainPendingJob();
         std::lock_guard<std::mutex> elk(enc_mu_);
         std::lock_guard<std::mutex> plk(present_mu_);
-        ++swap_generation_;
+        AdvanceSwapEpochAndDrainLocked();
         if (!WaitSwapTextureReadsLocked()) return;
         auto it = std::find_if(swap_sets_.begin(), swap_sets_.end(), [h](const SwapSet& s) {
             return s.handles[0] == h || s.handles[1] == h || s.handles[2] == h;
@@ -1140,10 +1142,9 @@ public:
     }
 
     void DestroyAllSwapTextureSets(uint32_t pid) {
-        DrainPendingJob();
         std::lock_guard<std::mutex> elk(enc_mu_);
         std::lock_guard<std::mutex> plk(present_mu_);
-        ++swap_generation_;
+        AdvanceSwapEpochAndDrainLocked();
         if (!WaitSwapTextureReadsLocked()) return;
         for (auto it = swap_sets_.begin(); it != swap_sets_.end();) {
             if (it->pid == pid) {
@@ -1714,7 +1715,8 @@ public:
             uint64_t replaced_frame = 0;
             {
                 std::lock_guard<std::mutex> jlk(job_mu_);
-                if (worker_stop_) {
+                if (worker_stop_ || !publication_.Publish(job.generation, job.frame)) {
+                    // Not yet registered with read_tracker_; only these FDs belong to us.
                     CloseWaitFds(job.wait_fds);
                     return;
                 }
@@ -2193,10 +2195,12 @@ private:
         }
     }
 
-    void DrainPendingJob() {
+    // Destroy holds enc_mu_ -> present_mu_ before taking the job leaf lock.
+    void AdvanceSwapEpochAndDrainLocked() {
         uint64_t dropped = 0;
         {
             std::lock_guard<std::mutex> jlk(job_mu_);
+            publication_.BeginEpoch(++swap_generation_);
             if (job_pending_) {
                 CloseWaitFds(pending_job_.wait_fds);
                 dropped = pending_job_.frame;
@@ -2441,6 +2445,8 @@ private:
     }
 
     void EncodeWorkerLoop() {
+        pico_nv12::CaptureCatchUp catch_up;
+        uint32_t stat_superseded = 0;
         auto stat_window_start = std::chrono::steady_clock::now();
         uint32_t stat_enc = 0;
         uint32_t stat_skip_age = 0;
@@ -2592,6 +2598,26 @@ private:
                 ++stat_skip_age;
                 continue;
             }
+            // Writer waits can leave a full refresh of lag while a newer
+            // complete stereo job is pending. No vkQueueSubmit or NVENC
+            // reference yet. Both writer wait FDs have already been closed.
+            const auto checked_at = std::chrono::steady_clock::now();
+            const auto age = checked_at - job.enqueue_tp;
+            uint64_t newer = 0, newer_epoch = 0;
+            std::chrono::nanoseconds newer_age{};
+            if (age >= interval) {
+                std::lock_guard<std::mutex> jlk(job_mu_);
+                if (job_pending_) {
+                    newer = pending_job_.frame;
+                    newer_epoch = pending_job_.generation;
+                    newer_age = std::chrono::steady_clock::now() - pending_job_.enqueue_tp;
+                }
+            }
+            if (catch_up.Yield(job.frame, job.generation, age, newer, newer_epoch, newer_age, interval)) {
+                MarkRead(job.frame);
+                ++stat_superseded;
+                continue;
+            }
             int64_t aadt_us = 0;
             int64_t nvenc_us = 0;
             if (ProcessEncodeJobLocked(job, &aadt_us, &nvenc_us)) {
@@ -2636,8 +2662,8 @@ private:
                         gpu_samples_=gpu_us_sum_=0;
                         std::snprintf(
                             msg, sizeof(msg),
-                            "[pico_linux] Worker 5s: enc=%u skip_age=%u skip_tl=%u skip_syncfd=%u tl=%u(avg=%lldus partial=%u) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) fused_gpu=%lluus(n=%llu) read_timeout=%u backpressure_drop=%u early_tl=%u/%u deferred=%u/%llu(avg=%lluus) capture_drop=%u socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d fp16=%d warp=%d tune=%u/%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
-                            stat_enc, stat_skip_age, stat_skip_tl, stat_skip_syncfd, stat_tl_used,
+                            "[pico_linux] Worker 5s: enc=%u skip_age=%u superseded=%u skip_tl=%u skip_syncfd=%u tl=%u(avg=%lldus partial=%u) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) fused_gpu=%lluus(n=%llu) read_timeout=%u backpressure_drop=%u early_tl=%u/%u deferred=%u/%llu(avg=%lluus) capture_drop=%u socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d fp16=%d warp=%d tune=%u/%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
+                            stat_enc, stat_skip_age, stat_superseded, stat_skip_tl, stat_skip_syncfd, stat_tl_used,
                             static_cast<long long>(avg_tl), stat_tl_partial, static_cast<long long>(avg_aadt),
                             static_cast<long long>(avg_nvenc), static_cast<long long>(async_wait_us_),
                             static_cast<unsigned long long>(gpu_avg),static_cast<unsigned long long>(gpu_samples),
@@ -2661,6 +2687,7 @@ private:
                 stat_window_start = now_tp;
                 stat_enc = 0;
                 stat_skip_age = 0;
+                stat_superseded = 0;
                 stat_skip_tl = 0;
                 stat_skip_syncfd = 0;
                 stat_hist_hit = 0;
@@ -5007,7 +5034,10 @@ private:
         }
 
         nvenc_export_pitch_ = nv12_pitch;
-        enc_frame_index_ = 0;
+        // Keep the IPC serial alive across same-socket encoder recreation:
+        // if the first IDR fails to encode, its retry must not look older
+        // than the previous encoder's final pair.
+        enc_sock_reconnected_ = true;
         const bool async_enabled=nv12_pitch && TryEnableAsyncNvencLocked(buf_bytes);
         if(nv12_pitch)TryEnableEncodeTimelineLocked(async_enabled?2u:1u);
         if (auto* log = vr::VRDriverLog()) {
@@ -5438,6 +5468,7 @@ private:
 
     std::thread encode_thread_;
     std::mutex job_mu_;
+    pico_nv12::FramePublication publication_;
     std::condition_variable job_cv_;
     EncodeJob pending_job_{};
     bool job_pending_ = false;

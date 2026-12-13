@@ -50,7 +50,9 @@ pub(crate) fn desktop_low_buffer() -> bool {
 }
 
 fn desktop_frame_age(fps: u32) -> Duration {
-    Duration::from_micros((2_000_000 / u64::from(fps.clamp(15, crate::refresh_rate::MAX_DESKTOP_FPS))).clamp(15_000, 40_000))
+    // Allow three refresh intervals for multiplexed desktop writes, not just
+    // one queued P-frame competing with other screens, audio and control.
+    Duration::from_micros((3_000_000 / u64::from(fps.clamp(15, crate::refresh_rate::MAX_DESKTOP_FPS))).clamp(25_000, 75_000))
 }
 pub(crate) const TCP_INFO_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const TCP_PURGE_COOLDOWN: Duration = Duration::from_millis(1000);
@@ -186,6 +188,7 @@ struct ChannelVideoState {
     awaiting_keyframe: bool,
     dropped: u64,
     native_desktop: bool,
+    desktop: bool,
     recent: WriteWindow,
 }
 
@@ -281,11 +284,11 @@ impl QueuedVideoQueue {
     }
 
     pub fn push(&self, pkt: TransportPacket) -> bool {
-        self.push_internal(pkt, false, false, None, false)
+        self.push_internal(pkt, false, false, None, false, false)
     }
 
     pub fn push_frame(&self, pkt: TransportPacket, is_keyframe: bool) -> bool {
-        self.push_internal(pkt, is_keyframe, true, None, false)
+        self.push_internal(pkt, is_keyframe, true, None, false, false)
     }
 
     /// Admit and dequeue direct SteamVR eyes as one unit, but keep separate wire packets.
@@ -312,6 +315,7 @@ impl QueuedVideoQueue {
         let st = q.channels.entry(channels[0]).or_default();
         st.keyframe_gated = true;
         st.native_desktop = false;
+        st.desktop = false;
         let sizes = [left.payload.len(), right.payload.len()];
         let accepted = if keyframe {
             sizes.iter().all(|&bytes| bytes <= MAX_KEYFRAME_BYTES)
@@ -350,10 +354,10 @@ impl QueuedVideoQueue {
     }
 
     fn push_desktop_frame(&self, pkt: TransportPacket, is_keyframe: bool, low_buffer_fps: Option<u32>, native: bool) -> bool {
-        self.push_internal(pkt, is_keyframe, true, low_buffer_fps.map(desktop_frame_age), native)
+        self.push_internal(pkt, is_keyframe, true, low_buffer_fps.map(desktop_frame_age), native, true)
     }
 
-    fn push_internal(&self, pkt: TransportPacket, is_keyframe: bool, keyframe_gated: bool, desktop_age: Option<Duration>, native: bool) -> bool {
+    fn push_internal(&self, pkt: TransportPacket, is_keyframe: bool, keyframe_gated: bool, desktop_age: Option<Duration>, native: bool, desktop: bool) -> bool {
         if self.closed.load(Ordering::Acquire) {
             return false;
         }
@@ -368,25 +372,33 @@ impl QueuedVideoQueue {
         // A binding may be reused by another encoder. Reading feedback must
         // never turn a VR/FFmpeg channel into a self-recovering native desktop.
         state.native_desktop = native;
+        state.desktop = desktop;
         if keyframe_gated {
             state.keyframe_gated = true;
         }
 
         if is_keyframe {
-            // A fresh IDR supersedes whatever is still queued behind it: stale P-frames must
-            // never be sent *before* a newly encoded IDR (that decodes as garbage and then
-            // freezes until the next IDR), and a full queue must not reject the IDR the
-            // decoder is waiting for. Only an empty queue is left untouched.
-            if state.awaiting_keyframe || !state.items.is_empty() {
-                state.items.clear();
-                state.total_bytes = 0;
-            }
-            // Dropping an oversized IDR also invalidates its dependent P-frames.
+            // A rejected oversized IDR breaks future references, but does not
+            // invalidate the already queued, decodable prefix.
             if sz > MAX_KEYFRAME_BYTES {
                 state.dropped = state.dropped.saturating_add(1);
                 state.awaiting_keyframe = state.keyframe_gated;
                 if !state.native_desktop { self.overflowed.store(true, Ordering::Release); }
                 return false;
+            }
+            // A healthy periodic IDR is the next picture in display order.
+            // Preserve its fresh prefix when it fits; only replace backlog
+            // for actual recovery, expiry, or capacity pressure.
+            let preserve = desktop && !state.awaiting_keyframe
+                && state.items.len() < MAX_PER_CHANNEL_VIDEO_PACKETS
+                && state.total_bytes.saturating_add(sz) <= MAX_KEYFRAME_BYTES
+                && state.items.iter().all(|q| now.saturating_duration_since(q.enqueued_at) <= q.max_age);
+            if !preserve {
+                if desktop {
+                    state.dropped = state.dropped.saturating_add(state.items.len() as u64);
+                }
+                state.items.clear();
+                state.total_bytes = 0;
             }
             state.awaiting_keyframe = false;
             state.total_bytes += sz;
@@ -417,10 +429,12 @@ impl QueuedVideoQueue {
         } else {
             MAX_PER_CHANNEL_VIDEO_BYTES
         };
-        // Desktop normally has one waiting P-frame; permit an additional frame
-        // behind an IDR so the decoder can recover without immediately dropping it.
+        // Native capture already observes backpressure before encoding.
+        // External encoders can deliver short bursts of complete access units;
+        // give them three pending frames, plus an optional recovery IDR.
         let packet_limit = if desktop_age.is_some() {
-            if state.items.front().is_some_and(|q| q.is_keyframe) { 2 } else { 1 }
+            let p = if native { 1 } else { 3 };
+            p + usize::from(state.items.front().is_some_and(|q| q.is_keyframe))
         } else {
             MAX_PER_CHANNEL_VIDEO_PACKETS
         };
@@ -431,7 +445,7 @@ impl QueuedVideoQueue {
                 state.dropped = state.dropped.saturating_add(1);
                 // Preserve a queued recovery IDR and its first dependent frame.
                 // The rejected P-frame breaks the chain; accept nothing else until an IDR.
-                if !state.native_desktop && (desktop_age.is_none() || !state.items.front().is_some_and(|q| q.is_keyframe)) {
+                if !desktop {
                     state.dropped = state.dropped.saturating_add(state.items.len() as u64);
                     state.items.clear();
                     state.total_bytes = 0;
@@ -501,7 +515,7 @@ impl QueuedVideoQueue {
             // evicted stale pairs; a retransmit spike alone must not discard a
             // freshly queued recovery pair and force another large IDR.
             let stereo = g.stereo_channels.is_some_and(|pair| pair[0] == ch);
-            (include_native || !(s.native_desktop || stereo)).then_some(ch)
+            (include_native || !(s.desktop || stereo)).then_some(ch)
         }).collect();
         let mut total_cnt = 0usize;
         let mut total_bytes = 0usize;
@@ -524,10 +538,21 @@ impl QueuedVideoQueue {
         // A new IDR could arrive between try_pop and this lock. It does
         // not depend on the discarded frame. Do not erase its new GOP.
         if let Some(st) = g.channels.get_mut(&channel)
-            && st.items.front().is_some_and(|p| p.is_keyframe)
+            && let Some(pos) = st.items.iter().position(|p| p.is_keyframe)
         {
-            st.dropped = st.dropped.saturating_add(count as u64);
-            return (0, 0, 0, false);
+            // A periodic IDR can now be behind dependent frames. Remove
+            // only the invalid prefix and keep the independent GOP.
+            let mut removed = 0;
+            let mut bytes = 0;
+            let oldest = st.items.front().map_or(0, |p| p.enqueued_at.elapsed().as_millis() as u64);
+            for _ in 0..pos {
+                let p = st.items.pop_front().unwrap();
+                removed += p.packet_count();
+                bytes += p.payload_bytes();
+            }
+            st.total_bytes = st.total_bytes.saturating_sub(bytes);
+            st.dropped = st.dropped.saturating_add((count + removed) as u64);
+            return (removed, bytes, if removed == 0 { 0 } else { oldest }, false);
         }
         let dropped = g.clear_channel(channel, true);
         let mut native = false;
@@ -558,6 +583,23 @@ impl QueuedVideoQueue {
         let mut max_oldest = 0u64;
         let mut needs_global_resync = false;
         for ch in stale_channels {
+            // Keep the next fresh independent GOP, if already queued.
+            if let Some(st) = g.channels.get_mut(&ch)
+                && let Some(pos) = st.items.iter().position(|p| p.is_keyframe
+                    && now.saturating_duration_since(p.enqueued_at) <= max_age.min(p.max_age))
+            {
+                for _ in 0..pos {
+                    let p = st.items.pop_front().unwrap();
+                    let count = p.packet_count();
+                    let bytes = p.payload_bytes();
+                    st.total_bytes = st.total_bytes.saturating_sub(bytes);
+                    st.dropped = st.dropped.saturating_add(count as u64);
+                    total_cnt += count;
+                    total_bytes += bytes;
+                    max_oldest = max_oldest.max(now.saturating_duration_since(p.enqueued_at).as_millis() as u64);
+                }
+                continue;
+            }
             needs_global_resync |= g.channels.get(&ch).is_some_and(|s| !s.native_desktop);
             let (c, b, oldest) = g.clear_channel(ch, true);
             total_cnt += c;
@@ -1085,7 +1127,6 @@ impl PeerSender {
 
     /// Retire only this encoder generation's still-bound pair. The writer
     /// finishes a dequeued mate before taking another video item.
-    #[cfg(any(native_qsv, test))]
     pub(crate) fn retire_stereo(&self, channels: [u8; 2]) {
         if let VideoTx::Managed(q) = &self.video_tx {
             let mut state = q.inner.lock().unwrap();
@@ -1560,6 +1601,24 @@ fn write_half_raw_fd(_w: &OwnedWriteHalf) -> i32 {
     -1
 }
 
+// Interpret the index only for a recognized fixed Dynamic header followed
+// by Annex-B. Other formats still get byte length and pacing telemetry,
+// but a raw NAL prefix must never be reported as a frame sequence.
+fn diagnostic_dynamic_index(payload: &[u8]) -> Option<u32> {
+    let annex_b = |offset| payload.get(offset..).is_some_and(|p|
+        p.starts_with(&[0, 0, 0, 1]) || p.starts_with(&[0, 0, 1]));
+    if !annex_b(48) && !annex_b(60) { return None; }
+    // A plausible quaternion is required as well; raw Annex-B and other
+    // formats may coincidentally contain a start code at either offset.
+    let orientation = payload.get(4..20)?;
+    let norm: f32 = orientation.chunks_exact(4).map(|v| {
+        let f = f32::from_le_bytes(v.try_into().unwrap());
+        f * f
+    }).sum();
+    if !(0.5..=1.5).contains(&norm) { return None; }
+    Some(u32::from_be_bytes(payload.first_chunk::<4>().copied()?))
+}
+
 async fn run_writer_half(
     mut writer: OwnedWriteHalf,
     mut ctrl_rx: PriorityReceiver,
@@ -1579,6 +1638,7 @@ async fn run_writer_half(
     // Once dequeued, finish both eyes on this connection, even across
     // a purge. Keep control/audio priority between the two wire packets.
     let mut pending_eye: Option<(TransportPacket, Instant)> = None;
+    let mut last_video_write: [Option<Instant>; 256] = [None; 256];
     loop {
         let (pkt, video_since) = tokio::select! {
             biased;
@@ -1705,6 +1765,7 @@ async fn run_writer_half(
             "{}", crate::i18n::tr("TCP TX", "TCP 发送")
         );
 
+        let write_started = video_since.map(|_| Instant::now());
         let write_res = tokio::select! {
             biased;
             res = cancel_rx.changed() => {
@@ -1721,9 +1782,22 @@ async fn run_writer_half(
             break;
         }
         if let Some(since) = video_since {
-            let window = &mut writes[pkt.channel as usize];
+            let completed = Instant::now();
+            let channel = pkt.channel as usize;
+            let window = &mut writes[channel];
             window.frames += 1;
             window.delayed += u32::from(since.elapsed() >= Duration::from_millis(15));
+            if tracing::enabled!(target: "pico_connect_linux::wire_video", tracing::Level::TRACE) {
+                let index = diagnostic_dynamic_index(&pkt.payload);
+                let gap_us = last_video_write[channel].map(|last| completed.saturating_duration_since(last).as_micros() as u64);
+                trace!(target: "pico_connect_linux::wire_video",
+                    channel = pkt.channel, frame_index = ?index, bytes = pkt.payload.len(),
+                    gap_us = ?gap_us,
+                    queue_us = write_started.unwrap_or(completed).saturating_duration_since(since).as_micros() as u64,
+                    write_us = completed.saturating_duration_since(write_started.unwrap_or(completed)).as_micros() as u64,
+                    unsent_bytes = tcp_unsent_bytes(raw_fd), "video socket write completed");
+            }
+            last_video_write[channel] = Some(completed);
         }
     }
 
@@ -2185,6 +2259,21 @@ mod tests {
 
 
     #[test]
+    fn usb_stereo_backpressure_cannot_admit_only_one_eye() {
+        let (peer, mut rx) = PeerSender::usb(mpsc::channel(1).0, "usb".into());
+        let queue = |n: u8| peer.try_send_stereo_pair(
+            (5, Bytes::from(vec![n, 0])), (7, Bytes::from(vec![n, 1])), true, 90);
+        assert!(queue(1));
+        let first = rx.try_recv().unwrap().into_current().unwrap();
+        assert_eq!((first.channel, first.payload.as_ref()), (5, &[1,0][..]));
+        assert!(!queue(2));
+        let mate = rx.try_recv().unwrap().into_current().unwrap();
+        assert_eq!((mate.channel, mate.payload.as_ref()), (7, &[1,1][..]));
+        assert!(rx.try_recv().is_err());
+        assert!(queue(3));
+    }
+
+    #[test]
     fn desktop_restart_usb_drops_retired_packets_before_bulk_out() {
         let (peer, mut rx) = PeerSender::usb(mpsc::channel(1).0, "usb".into());
         let old = DesktopEncoderObservation::default();
@@ -2588,38 +2677,82 @@ mod tests {
     }
 
     #[test]
-    fn desktop_queue_has_one_pending_p_frame_and_protects_recovery_idr() {
+    fn desktop_queue_absorbs_short_bursts_and_keeps_decodable_prefix() {
         let q = QueuedVideoQueue::new();
         let pkt = |channel| TransportPacket { channel, payload: Bytes::from_static(b"frame") };
         assert!(q.push_desktop_frame(pkt(3), true, Some(90), false));
-        assert!(q.push_desktop_frame(pkt(3), false, Some(90), false));
+        for _ in 0..3 { assert!(q.push_desktop_frame(pkt(3), false, Some(90), false)); }
         assert!(!q.push_desktop_frame(pkt(3), false, Some(90), false));
         assert!(q.try_pop().unwrap().is_keyframe);
-        assert!(!q.try_pop().unwrap().is_keyframe);
+        for _ in 0..3 { assert!(!q.try_pop().unwrap().is_keyframe); }
         assert!(!q.push_desktop_frame(pkt(3), false, Some(90), false));
         assert!(q.push_desktop_frame(pkt(3), true, Some(90), false));
         assert!(q.try_pop().unwrap().is_keyframe);
-        assert!(q.push_desktop_frame(pkt(3), false, Some(90), false));
+        for _ in 0..3 { assert!(q.push_desktop_frame(pkt(3), false, Some(90), false)); }
         assert!(!q.push_desktop_frame(pkt(3), false, Some(90), false));
-        assert!(q.try_pop().is_none());
+        assert_eq!(q.feedback(&[3]).pending_frames, 3);
+        // A historical TCP_INFO spike must not purge a fresh desktop prefix.
+        assert_eq!(q.purge_channels(false).0, 0);
         // Normal VR queue is unchanged.
         assert!(q.push_frame(pkt(4), true));
         for _ in 0..3 { assert!(q.push_frame(pkt(4), false)); }
     }
 
     #[test]
+    fn desktop_periodic_idr_preserves_fresh_prefix_and_recovers_after_loss() {
+        for native in [false, true] {
+            let q = QueuedVideoQueue::new();
+            let pkt = |v| TransportPacket { channel: 3, payload: Bytes::from(vec![v]) };
+            assert!(q.push_desktop_frame(pkt(1), true, Some(60), native));
+            assert!(q.try_pop().unwrap().is_keyframe);
+            assert!(q.push_desktop_frame(pkt(2), false, Some(60), native));
+            assert!(q.push_desktop_frame(pkt(3), true, Some(60), native));
+            assert_eq!(q.try_pop().unwrap().pkt.payload.as_ref(), &[2]);
+            assert_eq!(q.try_pop().unwrap().pkt.payload.as_ref(), &[3]);
+
+            assert!(q.push_desktop_frame(pkt(4), false, Some(60), native));
+            assert_eq!(q.try_pop().unwrap().pkt.payload.as_ref(), &[4]);
+            assert!(q.push_desktop_frame(pkt(5), false, Some(60), native));
+            assert!(q.push_desktop_frame(pkt(6), true, Some(60), native));
+            let (count, bytes, _, resync) = q.purge_after_dropped_frame(3, 1);
+            assert_eq!((count, bytes, resync), (1, 1, false));
+            assert_eq!(q.try_pop().unwrap().pkt.payload.as_ref(), &[6]);
+            assert!(!q.feedback(&[3]).needs_idr);
+
+            assert!(q.push_desktop_frame(pkt(7), false, Some(60), native));
+            assert!(q.push_desktop_frame(pkt(8), true, Some(60), native));
+            q.inner.lock().unwrap().channels.get_mut(&3).unwrap().items.front_mut().unwrap().enqueued_at =
+                Instant::now() - Duration::from_millis(80);
+            assert_eq!(q.purge_if_stale(STALE_VIDEO_AGE).0, 1);
+            assert_eq!(q.try_pop().unwrap().pkt.payload.as_ref(), &[8]);
+        }
+    }
+
+    #[test]
+    fn diagnostic_wire_index_recognizes_legacy_header() {
+        let mut p = vec![0u8; 48];
+        p[..4].copy_from_slice(&1u32.to_be_bytes());
+        p[16..20].copy_from_slice(&1f32.to_le_bytes());
+        p.extend_from_slice(&[0, 0, 0, 1, 0x40, 1]);
+        assert_eq!(diagnostic_dynamic_index(&p), Some(1));
+        assert_eq!(diagnostic_dynamic_index(&p[48..]), None);
+        p[16..20].fill(0);
+        assert_eq!(diagnostic_dynamic_index(&p), None);
+    }
+
+    #[test]
     fn desktop_frame_expiry_tracks_refresh_rate() {
-        assert_eq!(desktop_frame_age(60), Duration::from_micros(33_333));
-        assert_eq!(desktop_frame_age(90), Duration::from_micros(22_222));
-        assert_eq!(desktop_frame_age(120), Duration::from_micros(16_666));
-        assert_eq!(desktop_frame_age(165), Duration::from_micros(15_000));
+        assert_eq!(desktop_frame_age(60), Duration::from_micros(50_000));
+        assert_eq!(desktop_frame_age(90), Duration::from_micros(33_333));
+        assert_eq!(desktop_frame_age(120), Duration::from_micros(25_000));
+        assert_eq!(desktop_frame_age(165), Duration::from_micros(25_000));
         let q = QueuedVideoQueue::new();
         let pkt = TransportPacket { channel: 3, payload: Bytes::from_static(b"frame") };
         assert!(q.push_desktop_frame(pkt, false, Some(90), false));
         {
             let mut g = q.inner.lock().unwrap();
             g.channels.get_mut(&3).unwrap().items.front_mut().unwrap().enqueued_at =
-                Instant::now() - Duration::from_millis(30);
+                Instant::now() - Duration::from_millis(45);
         }
         assert_eq!(q.purge_if_stale(STALE_VIDEO_AGE).0, 1);
         assert!(q.try_pop().is_none());

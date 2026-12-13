@@ -30,15 +30,20 @@ use crate::media::dynamic_packet::{
     DynamicExtension, PicoDynamicHeader, PoseHeader, VideoPacketFormat,
 };
 use crate::media::encoder::{
-    CaptureSource, EncoderBackend, VideoEncoderConfig, VideoFrameSplitter,
+    CaptureSource, EncoderBackend, EncoderPipe, VideoEncoderConfig,
     build_ffmpeg_encoder_args, effective_backend, is_desktop_keyframe_au, spawn_stderr_drain,
 };
 use crate::proto::ps_rpc::package_config::PackageType;
 use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
 use crate::transport::tcp::PeerSender;
 
-const AU_IDLE_FLUSH: Duration = Duration::from_millis(2);
 const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+// Allow one complete configured GOP plus a short scheduling margin. Requests
+// are coalesced against the first deadline, never extended by repeated loss.
+fn desktop_idr_recovery_timeout(gop: u32, fps: u32) -> Duration {
+    Duration::from_millis((u64::from(gop.max(1)) * 1000 / u64::from(fps.max(1)) + 250).clamp(250, 2000))
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -860,7 +865,6 @@ pub fn spawn_desktop_video_streamer(
             return;
         }
         let mut backend = effective_backend(cfg.backend);
-        let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
         let scale_filter = if pad_right > 0 {
             format!(
                 "scale={}:{}:flags=fast_bilinear,pad={}:{}:0:0:black",
@@ -907,7 +911,7 @@ pub fn spawn_desktop_video_streamer(
                 EncoderBackend::Nvenc
             } else { backend };
             let active_sender = sender.for_desktop_encoder(actual_backend, cfg.device.as_deref());
-            let (mut enc_name, pre_input, post_input) =
+            let (mut enc_name, pre_input, mut post_input) =
                 build_ffmpeg_encoder_args(&cfg, backend, Some(&scale_filter));
             let size_arg = format!("{}x{}", cfg.width, cfg.height);
             let fps_arg = cfg.fps.to_string();
@@ -1036,6 +1040,7 @@ pub fn spawn_desktop_video_streamer(
                 // requested rate. Do not let FFmpeg duplicate frames at 1 kHz.
                 args.extend(["-r".into(), cfg.fps.to_string()]);
             }
+            let mut splitter = EncoderPipe::new(cfg.codec, (!direct).then_some(&mut post_input));
             if !direct {
                 args.extend(post_input);
             }
@@ -1110,7 +1115,7 @@ pub fn spawn_desktop_video_streamer(
                 );
             }
 
-            let mut splitter = VideoFrameSplitter::new(cfg.codec);
+            let mut aus = Vec::new();
             let mut buf = vec![0u8; 64 * 1024];
             let mut frames_this_run: u64 = 0;
             let mut frames_sent: u64 = 0;
@@ -1118,34 +1123,12 @@ pub fn spawn_desktop_video_streamer(
             let mut awaiting_initial_idr = true;
             let mut restart_for_keyframe = false;
             let mut stalled = false;
-            let mut flush_pending = false;
+            let mut recovery_deadline: Option<tokio::time::Instant> = None;
 
             let stall_sleep = tokio::time::sleep(STREAM_STALL_TIMEOUT);
             tokio::pin!(stall_sleep);
-            let flush_sleep = tokio::time::sleep(AU_IDLE_FLUSH);
-            tokio::pin!(flush_sleep);
             loop {
                 tokio::select! {
-                    _ = &mut flush_sleep, if flush_pending => {
-                        flush_pending = false;
-                        if let Some(au) = splitter.flush_pending() {
-                            emit_desktop_au(
-                                au,
-                                cfg.codec,
-                                cfg.fps,
-                                package_type,
-                                &mut frame_index,
-                                &mut frames_this_run,
-                                &mut frames_sent,
-                                &video_channel,
-                                &active_sender,
-                                &mut last_sent_ch,
-                                &mut awaiting_initial_idr,
-                                &display_id,
-                                None,
-                            );
-                        }
-                    }
                     _ = &mut stall_sleep => {
                         if frames_this_run == 0 && dma.is_some() {
                             warn!(%display_id, "{}", crate::i18n::tr("DMA-BUF capture timed out before first access unit", "DMA-BUF 采集在首个编码单元前超时"));
@@ -1174,14 +1157,22 @@ pub fn spawn_desktop_video_streamer(
                         }
                     }
                     Some(()) = keyframe_rx.recv() => {
-                        // Direct stream emits an IDR every <=0.5s. Restarting the
-                        // capture client would take longer and interrupt every pending frame.
-                        if !direct && last_kf_restart.elapsed() >= Duration::from_millis(250) {
-                            last_kf_restart = Instant::now();
-                            debug!(display = %display_id, "{}", crate::i18n::tr("keyframe requested by HMD -> restarting desktop encoder for immediate IDR", "头显请求关键帧；正在重启桌面编码器以立即生成 IDR"));
-                            restart_for_keyframe = true;
-                            break;
+                        // The first AU of a fresh encoder is already an IDR.
+                        // A running FFmpeg encoder emits one every configured
+                        // GOP. Do not tear down capture on a transient queue
+                        // overflow: wait for an admitted independent AU first.
+                        if !direct && frames_this_run != 0 && recovery_deadline.is_none() {
+                            awaiting_initial_idr = true;
+                            recovery_deadline = Some(tokio::time::Instant::now()
+                                + desktop_idr_recovery_timeout(cfg.gop, cfg.fps));
+                            debug!(%display_id, "desktop recovery requested; waiting for periodic IDR");
                         }
+                    }
+                    _ = tokio::time::sleep_until(recovery_deadline.unwrap_or_else(tokio::time::Instant::now)),
+                        if recovery_deadline.is_some() => {
+                        warn!(%display_id, "desktop IDR recovery timed out; restarting encoder");
+                        restart_for_keyframe = true;
+                        break;
                     }
                     res = stdout.read(&mut buf) => {
                         match res {
@@ -1191,7 +1182,11 @@ pub fn spawn_desktop_video_streamer(
                             }
                             Ok(n) => {
                                 stall_sleep.as_mut().reset(tokio::time::Instant::now() + STREAM_STALL_TIMEOUT);
-                                for au in splitter.push(&buf[..n]) {
+                                if let Err(e) = splitter.push(&buf[..n], &mut aus) {
+                                    warn!(%display_id, "desktop frame reader: {e}");
+                                    break;
+                                }
+                                for au in aus.drain(..) {
                                     emit_desktop_au(
                                         au,
                                         cfg.codec,
@@ -1207,12 +1202,10 @@ pub fn spawn_desktop_video_streamer(
                                         &display_id,
                                         None,
                                     );
-                                }
-                                // Reads may split large NALs. Flush the trailing data only
-                                // after the pipe has been quiet, rather than after every read.
-                                flush_pending = splitter.has_pending();
-                                if flush_pending {
-                                    flush_sleep.as_mut().reset(tokio::time::Instant::now() + AU_IDLE_FLUSH);
+                                    if recovery_deadline.is_some() && !awaiting_initial_idr {
+                                        recovery_deadline = None;
+                                        debug!(%display_id, "desktop recovery IDR admitted without encoder restart");
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -1779,8 +1772,8 @@ pub(crate) fn keyframe_interval(fps: u32) -> u32 {
 
 // The normal GStreamer fast path negotiates NV12, not P010/Main10.
 // Keep 10-bit jobs on the explicit pixel-format/profile encoder path.
-fn supports_gst_nvenc(cfg: &VideoEncoderConfig, backend: EncoderBackend) -> bool {
-    cfg.device.is_none() && backend == EncoderBackend::Nvenc && !cfg.bit_depth_10
+fn supports_gst_nvenc(cfg: &VideoEncoderConfig, backend: EncoderBackend, gdp: bool) -> bool {
+    gdp && cfg.device.is_none() && backend == EncoderBackend::Nvenc && !cfg.bit_depth_10
 }
 
 /// `gst-launch-1.0` arguments for an NVENC desktop stream writing Annex-B access units to stdout.
@@ -1987,15 +1980,14 @@ async fn run_gstreamer_pipewire_capture(
     let mut portal_reopens: u32 = 0;
     let mut reconnect = Reconnect::new();
     let mut import_dmabuf = false;
-    let mut direct_gst_nvenc = if supports_gst_nvenc(&cfg, backend) {
+    let has_gdp = backend == EncoderBackend::Nvenc && gst_element_available("gdppay");
+    let mut direct_gst_nvenc = if supports_gst_nvenc(&cfg, backend, has_gdp) {
         nvenc_encoder(cfg.codec)
     } else {
         None
     };
     // GPU-resident DMA-BUF -> GL -> NVENC; turned off for this stream if it yields no frames.
     let mut nv_zero_copy = direct_gst_nvenc.is_some();
-    let mut framed_output =
-        direct_gst_nvenc.is_some_and(|enc| enc.parser.is_some()) && gst_element_available("gdppay");
     let cuda_scale = direct_gst_nvenc.is_some() && gst_element_available("cudaconvertscale");
     // The headset was told this size; the encoder always outputs exactly it.
     let (out_w, out_h) = (cfg.width.max(2) & !1, cfg.height.max(2) & !1);
@@ -2106,11 +2098,9 @@ async fn run_gstreamer_pipewire_capture(
                     encoder,
                 })
             };
-            if framed_output {
-                // The parser already emits whole access units. Preserve the
-                // boundaries across stdout so we can send each AU immediately.
-                insert_gdp_framing(&mut gst_args);
-            }
+            // Direct capture deliberately has no keepalive: an isolated edit
+            // must be delimited by GDP, not by waiting for another picture.
+            insert_gdp_framing(&mut gst_args);
             let bitrate_kbps = cfg.bitrate_kbps.clamp(4_000, crate::session::MAX_DESKTOP_BITRATE_KBPS);
 
             // Our helper instead of gst-launch-1.0: it takes keyframe requests on stdin.
@@ -2137,7 +2127,7 @@ async fn run_gstreamer_pipewire_capture(
                 capture_size = ?pw.capture_size,
                 encoded_size = %format!("{out_w}x{out_h}"),
                 path = input.describe(),
-                framed_output,
+                framed_output = true,
                 max_fps = cfg.fps,
                 bitrate_kbps,
                 "{}",
@@ -2163,7 +2153,7 @@ async fn run_gstreamer_pipewire_capture(
                 spawn_stderr_drain(stderr, "pipewire-nvenc-gst");
             }
 
-            let mut splitter = VideoFrameSplitter::new(cfg.codec);
+            let mut framing_failed = false;
             let mut gdp = GdpFrames::default();
             let mut buf = vec![0u8; 64 * 1024];
             let mut frames_this_run: u64 = 0;
@@ -2171,9 +2161,6 @@ async fn run_gstreamer_pipewire_capture(
             let mut last_sent_ch: u8 = 0;
             let mut awaiting_initial_idr = true;
             let mut restart_for_keyframe = false;
-            let mut flush_pending = false;
-            let flush_sleep = tokio::time::sleep(AU_IDLE_FLUSH);
-            tokio::pin!(flush_sleep);
             let mut pacing = FramePacing::default();
             let startup_timeout = tokio::time::sleep(STREAM_STALL_TIMEOUT);
             tokio::pin!(startup_timeout);
@@ -2181,35 +2168,9 @@ async fn run_gstreamer_pipewire_capture(
             loop {
                 tokio::select! {
                     _ = &mut startup_timeout, if frames_this_run == 0 => {
+                        framing_failed = true;
                         warn!(display = %display_id, "{}", crate::i18n::tr("GPU PipeWire startup stalled; trying fallback", "GPU PipeWire 启动超时；正在尝试备用路径"));
                         break;
-                    }
-                    _ = &mut flush_sleep, if flush_pending => {
-                        flush_pending = false;
-                        while let Some(au) = splitter.flush_pending() {
-                            let au = strip_leading_aud(cfg.codec, au);
-                            let au = match hdr_meta {
-                                Some(m) => insert_hevc_cll_sei(au, m.max_cll, m.max_fall),
-                                None => au,
-                            };
-                            let bytes = au.len();
-                            emit_desktop_au(
-                                au,
-                                cfg.codec,
-                                cfg.fps,
-                                package_type,
-                                &mut frame_index,
-                                &mut frames_this_run,
-                                &mut frames_sent,
-                                &video_channel,
-                                &active_sender,
-                                &mut last_sent_ch,
-                                &mut awaiting_initial_idr,
-                                &display_id,
-                                Some(crate::i18n::tr("first GPU PipeWire desktop video frame transmitted to HMD", "已向头显发送首帧 GPU PipeWire 桌面视频帧")),
-                            );
-                            pacing.frame(bytes, &display_id);
-                        }
                     }
                     res = stop_rx.changed() => {
                         if res.is_err() || *stop_rx.borrow() {
@@ -2249,16 +2210,13 @@ async fn run_gstreamer_pipewire_capture(
                                 break;
                             }
                             Ok(n) => {
-                                let frames = if framed_output {
-                                    match gdp.push(&buf[..n]) {
-                                        Ok(frames) => frames,
-                                        Err(e) => {
-                                            warn!(display = %display_id, "GPU PipeWire frame reader: {e}");
-                                            break;
-                                        }
+                                let frames = match gdp.push(&buf[..n]) {
+                                    Ok(frames) => frames,
+                                    Err(e) => {
+                                        warn!(display = %display_id, "GPU PipeWire frame reader: {e}");
+                                        framing_failed = true;
+                                        break;
                                     }
-                                } else {
-                                    splitter.push(&buf[..n])
                                 };
                                 for au in frames {
                                     let au = strip_leading_aud(cfg.codec, au);
@@ -2284,12 +2242,6 @@ async fn run_gstreamer_pipewire_capture(
                                     );
                                     pacing.frame(bytes, &display_id);
                                 }
-                                // A pipe read is not an access-unit boundary. Wait for a
-                                // short quiet period before flushing the trailing NAL.
-                                flush_pending = splitter.has_pending();
-                                if flush_pending {
-                                    flush_sleep.as_mut().reset(tokio::time::Instant::now() + AU_IDLE_FLUSH);
-                                }
                             }
                             Err(e) => {
                                 warn!(display = %display_id, err = %e, "{}", crate::i18n::tr("GPU PipeWire read error", "GPU PipeWire 读取错误"));
@@ -2305,34 +2257,15 @@ async fn run_gstreamer_pipewire_capture(
             if restart_for_keyframe {
                 continue;
             }
-            if frames_this_run == 0 {
-                if framed_output {
-                    warn!(display = %display_id, "framed GPU PipeWire stream produced 0 frames; retrying Annex-B output");
-                    framed_output = false;
-                    continue;
-                }
-                if zero_copy {
-                    warn!(display = %display_id, "{}", crate::i18n::tr("zero-copy DMA-BUF -> GL -> NVENC produced 0 frames; retrying with system-memory frames", "零拷贝 DMA-BUF -> GL -> NVENC 未输出帧；改用系统内存帧重试"));
+            if framing_failed || frames_this_run == 0 {
+                if zero_copy && !framing_failed {
+                    // A DMA import failure can still use GDP with CPU input.
                     nv_zero_copy = false;
                     continue;
                 }
-                if fallback_screencopy && frame_index == start_index {
-                    return true;
-                }
-                // Only physical monitors share the re-openable session; re-opening it for a
-                // virtual display would end the physical streams instead.
-                if use_fd && !measuring && portal_reopens == 0 && let Some(generation) = pw.physical_generation {
-                    portal_reopens += 1;
-                    warn!(display = %display_id, "GPU PipeWire with portal fd=3 produced 0 frames; re-opening ScreenCast session");
-                    vdisp_mgr.reopen_physical(generation).await;
-                    continue;
-                }
-                if use_fd && !measuring {
-                    warn!(display = %display_id, "{}", crate::i18n::tr("GPU PipeWire with portal fd=3 produced 0 frames; retrying direct PipeWire socket", "使用门户 fd=3 的 GPU PipeWire 未输出帧；重试直连 PipeWire 套接字"));
-                    skip_portal_fd = true;
-                    continue;
-                }
-                warn!(display = %display_id, "{}", crate::i18n::tr("direct GStreamer NVENC produced 0 frames; falling back to PipeWire -> FFmpeg", "直通 GStreamer NVENC 未输出帧；回退到 PipeWire -> FFmpeg"));
+                // Re-open the exclusive portal and switch permanently to the
+                // paced NV12 + length-framed FFmpeg path for this stream.
+                warn!(display = %display_id, "GPU PipeWire framing unavailable; using PipeWire -> FFmpeg");
                 direct_gst_nvenc = None;
                 skip_portal_fd = false;
                 continue;
@@ -2349,8 +2282,6 @@ async fn run_gstreamer_pipewire_capture(
         let enc_h = cfg.height.max(240) & !1;
         let (src_w, src_h) = pw.capture_size.unwrap_or((enc_w, enc_h));
         let rotation = rotation_of(&physical_output);
-        let size_arg = format!("{enc_w}x{enc_h}");
-        let fps_arg = cfg.fps.to_string();
         let gst_caps = format!("video/x-raw,format=NV12,width={enc_w},height={enc_h}");
 
         let mut gst_args: Vec<String> = vec!["-q".into(), "pipewiresrc".into()];
@@ -2509,34 +2440,7 @@ async fn run_gstreamer_pipewire_capture(
         let mut ff_cfg = cfg.clone();
         ff_cfg.width = enc_w;
         ff_cfg.height = enc_h;
-        let (enc_name, pre_input, post_input) = build_ffmpeg_encoder_args(&ff_cfg, backend, None);
-        let mut ff_args: Vec<String> = vec![
-            "-hide_banner".into(),
-            "-loglevel".into(),
-            "error".into(),
-            "-fflags".into(),
-            "nobuffer".into(),
-            "-flags".into(),
-            "low_delay".into(),
-            "-probesize".into(),
-            "32".into(),
-            "-analyzeduration".into(),
-            "0".into(),
-        ];
-        ff_args.extend(pre_input);
-        ff_args.extend([
-            "-f".into(),
-            "rawvideo".into(),
-            "-pix_fmt".into(),
-            "nv12".into(),
-            "-s".into(),
-            size_arg,
-            "-framerate".into(),
-            fps_arg,
-            "-i".into(),
-            "pipe:0".into(),
-        ]);
-        ff_args.extend(post_input);
+        let (enc_name, ff_args, mut splitter) = pipewire_encoder(&ff_cfg, backend);
 
         info!(
             display = %display_id,
@@ -2580,38 +2484,21 @@ async fn run_gstreamer_pipewire_capture(
             spawn_stderr_drain(stderr, "desktop-pw-ffmpeg");
         }
 
-        let mut splitter = VideoFrameSplitter::new(cfg.codec);
+        let mut aus = Vec::new();
         let mut buf = vec![0u8; 64 * 1024];
         let mut frames_this_run: u64 = 0;
         let mut frames_sent: u64 = 0;
         let mut last_sent_ch: u8 = 0;
         let mut awaiting_initial_idr = true;
         let mut restart_for_keyframe = false;
-        let mut flush_pending = false;
-        let flush_sleep = tokio::time::sleep(AU_IDLE_FLUSH);
-        tokio::pin!(flush_sleep);
+        let startup_timeout = tokio::time::sleep(STREAM_STALL_TIMEOUT);
+        tokio::pin!(startup_timeout);
 
         loop {
             tokio::select! {
-                _ = &mut flush_sleep, if flush_pending => {
-                    flush_pending = false;
-                    if let Some(au) = splitter.flush_pending() {
-                        emit_desktop_au(
-                            au,
-                            cfg.codec,
-                            cfg.fps,
-                            package_type,
-                            &mut frame_index,
-                            &mut frames_this_run,
-                            &mut frames_sent,
-                            &video_channel,
-                            &active_sender,
-                            &mut last_sent_ch,
-                            &mut awaiting_initial_idr,
-                            &display_id,
-                            Some(crate::i18n::tr("first PipeWire desktop video frame transmitted to HMD", "已向头显发送首帧 PipeWire 桌面视频帧")),
-                        );
-                    }
+                _ = &mut startup_timeout, if frames_this_run == 0 => {
+                    warn!(%display_id, "PipeWire -> FFmpeg startup stalled");
+                    break;
                 }
                 res = stop_rx.changed() => {
                     if res.is_err() || *stop_rx.borrow() {
@@ -2642,7 +2529,11 @@ async fn run_gstreamer_pipewire_capture(
                             break;
                         }
                         Ok(n) => {
-                            for au in splitter.push(&buf[..n]) {
+                            if let Err(e) = splitter.push(&buf[..n], &mut aus) {
+                                warn!(%display_id, "desktop frame reader: {e}");
+                                break;
+                            }
+                            for au in aus.drain(..) {
                                 emit_desktop_au(
                                     au,
                                     cfg.codec,
@@ -2658,10 +2549,6 @@ async fn run_gstreamer_pipewire_capture(
                                     &display_id,
                                     Some(crate::i18n::tr("first PipeWire desktop video frame transmitted to HMD", "已向头显发送首帧 PipeWire 桌面视频帧")),
                                 );
-                            }
-                            flush_pending = splitter.has_pending();
-                            if flush_pending {
-                                flush_sleep.as_mut().reset(tokio::time::Instant::now() + AU_IDLE_FLUSH);
                             }
                         }
                         Err(e) => {
@@ -2720,12 +2607,46 @@ async fn run_gstreamer_pipewire_capture(
             backend = EncoderBackend::Software;
             continue;
         }
+        if frames_this_run == 0 && fallback_screencopy && frame_index == start_index { return true; }
         if frames_this_run > 0 && reconnect.should_retry(stop_rx, &display_id).await {
             continue;
         }
         break;
     }
     false
+}
+
+// Input is raw NV12 with a known size. FFmpeg's "nobuffer" discards
+// the first probed picture, which may be the only desktop update.
+fn pipewire_encoder(cfg: &VideoEncoderConfig, backend: EncoderBackend) -> (&'static str, Vec<String>, EncoderPipe) {
+    let (enc_name, pre_input, mut post_input) = build_ffmpeg_encoder_args(cfg, backend, None);
+    let mut ff_args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-flags".into(),
+        "low_delay".into(),
+        "-probesize".into(),
+        "32".into(),
+        "-analyzeduration".into(),
+        "0".into(),
+    ];
+    ff_args.extend(pre_input);
+    ff_args.extend([
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "nv12".into(),
+        "-s".into(),
+        format!("{}x{}", cfg.width, cfg.height),
+        "-framerate".into(),
+        cfg.fps.to_string(),
+        "-i".into(),
+        "pipe:0".into(),
+    ]);
+    let splitter = EncoderPipe::new(cfg.codec, Some(&mut post_input));
+    ff_args.extend(post_input);
+    (enc_name, ff_args, splitter)
 }
 
 fn insert_gdp_framing(args: &mut Vec<String>) {
@@ -2811,6 +2732,13 @@ mod direct_screencopy_tests {
     }
 
     #[test]
+    fn desktop_recovery_timeout_covers_one_gop_and_is_bounded() {
+        assert_eq!(super::desktop_idr_recovery_timeout(60, 60), std::time::Duration::from_millis(1250));
+        assert_eq!(super::desktop_idr_recovery_timeout(45, 90), std::time::Duration::from_millis(750));
+        assert_eq!(super::desktop_idr_recovery_timeout(u32::MAX, 0), std::time::Duration::from_secs(2));
+    }
+
+    #[test]
     fn pipewire_retry_negotiates_dmabuf_without_changing_pacing() {
         assert_eq!(super::pipewire_input_caps(false, 165), "video/x-raw,max-framerate=165/1");
         assert_eq!(super::pipewire_input_caps(true, 165), "video/x-raw(memory:DMABuf),max-framerate=165/1");
@@ -2828,6 +2756,7 @@ mod direct_screencopy_tests {
     }
 
     use super::*;
+    use crate::media::encoder::VideoFrameSplitter;
 
     #[cfg(native_qsv)]
     #[tokio::test]
@@ -2977,9 +2906,9 @@ mod direct_screencopy_tests {
             backend: EncoderBackend::Nvenc,
             ..Default::default()
         };
-        assert!(supports_gst_nvenc(&cfg, cfg.backend));
+        assert!(supports_gst_nvenc(&cfg, cfg.backend, true));
         let cfg = VideoEncoderConfig { bit_depth_10: true, ..cfg };
-        assert!(!supports_gst_nvenc(&cfg, cfg.backend));
+        assert!(!supports_gst_nvenc(&cfg, cfg.backend, true));
         let (_, _, args) = build_ffmpeg_encoder_args(&cfg, cfg.backend, None);
         assert!(args.windows(2).any(|w| w == ["-pix_fmt", "p010le"]));
         assert!(args.windows(2).any(|w| w == ["-profile:v", "main10"]));
@@ -3390,6 +3319,51 @@ mod direct_screencopy_tests {
         p[6..10].copy_from_slice(&(payload.len() as u32).to_be_bytes());
         p.extend_from_slice(payload);
         p
+    }
+
+    #[test]
+    fn static_direct_output_requires_gdp_and_releases_each_isolated_edit() {
+        let cfg = VideoEncoderConfig::default();
+        assert!(!supports_gst_nvenc(&cfg, EncoderBackend::Nvenc, false));
+        let mut gdp = GdpFrames::default();
+        for frame in [[0, 0, 1, 0x65, 0x80], [0, 0, 1, 0x41, 0x80]] {
+            let mut out = gdp.push(&gdp_packet(1, &frame)).unwrap();
+            assert_eq!(out.len(), 1);
+            assert_eq!(out.pop().unwrap().as_ref(), frame);
+            assert!(gdp.push(&[]).unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg with libx264"]
+    async fn desktop_restart_preserves_wire_sequence_with_software_capture_isolated_pipewire_edits() {
+        let cfg = VideoEncoderConfig {
+            codec: VideoCodecType::KH264, width: 320, height: 240, fps: 60,
+            backend: EncoderBackend::Software, ..Default::default()
+        };
+        let (_, args, mut reader) = pipewire_encoder(&cfg, cfg.backend);
+        let mut child = cfg.ffmpeg_command().args(args).stdin(Stdio::piped())
+            .stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut buf = [0; 4096];
+        let mut frames = Vec::new();
+        for value in [80, 128] {
+            // Do not send a keepalive, next picture or EOF to release this AU.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                input.write_all(&vec![value; 320 * 240 * 3 / 2]).await.unwrap();
+                loop {
+                    let n = stdout.read(&mut buf).await.unwrap();
+                    assert_ne!(n, 0);
+                    reader.push(&buf[..n], &mut frames).unwrap();
+                    if !frames.is_empty() { break; }
+                }
+                assert_eq!(frames.len(), 1);
+                assert_eq!(is_desktop_keyframe_au(cfg.codec, &frames[0]), value == 80);
+            }).await.unwrap();
+        }
+        drop(input);
+        assert!(tokio::time::timeout(Duration::from_secs(5), child.wait()).await.unwrap().unwrap().success());
     }
 
     #[test]

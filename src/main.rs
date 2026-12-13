@@ -292,14 +292,6 @@ struct Args {
     #[arg(long)]
     no_frame_buffer: bool,
 
-    /// Enable automatic headset display refresh-rate sync via ADB (`pico_window_suite`, opt-in)
-    #[arg(long)]
-    auto_headset_refresh: bool,
-
-    /// Disable automatic headset display refresh-rate sync (kept for compatibility; off is default)
-    #[arg(long)]
-    no_auto_headset_refresh: bool,
-
     /// Show headset performance overlay panel
     #[arg(long)]
     performance_panel: bool,
@@ -556,8 +548,6 @@ const ZH_CN_ARG_HELP: &[(&str, &str)] = &[
     ("auto_bitrate", "TCP VR 动态码率（默认开启；--auto-bitrate=false 固定码率）"),
     ("frame_buffer", "启用头显端帧缓冲（默认关闭以避免 2 帧延迟与抖动）"),
     ("no_frame_buffer", "禁用帧缓冲（仅为兼容保留；默认已关闭）"),
-    ("auto_headset_refresh", "通过 ADB 自动同步头显屏幕刷新率（`pico_window_suite`，需显式启用）"),
-    ("no_auto_headset_refresh", "禁用自动同步头显屏幕刷新率（仅为兼容保留；默认已关闭）"),
     ("performance_panel", "显示头显性能统计浮窗"),
     ("no_pch", "禁用 PC 到头显的反向键鼠共享（PCH）"),
     ("no_edge_capture", "不启用 Wayland 屏幕边缘穿越（鼠标移出桌面边缘进入头显）"),
@@ -866,7 +856,6 @@ async fn main() -> anyhow::Result<()> {
         color_mode: args.color_mode,
         auto_bitrate: args.auto_bitrate,
         frame_buffer: args.frame_buffer && !args.no_frame_buffer,
-        auto_headset_refresh: args.auto_headset_refresh && !args.no_auto_headset_refresh,
         performance_panel: args.performance_panel,
         pch_enabled: !args.no_pch,
         pch_edge_capture: !args.no_edge_capture,
