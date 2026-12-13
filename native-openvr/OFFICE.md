@@ -29,7 +29,7 @@ env PICO_NATIVE_HOME=office ./target/release/pico-connect-linux --vr-source nati
 ./target/release/pico-connect-linux office clear
 ```
 
-默认以初次枚举为准。若明确要让随后打开的窗口（包括新对话框）也加入，请改用 `office share-all --follow`。切换模式前先 `office clear`。用 list 确认模式、页数和当前页面板 ID；只有多页时才需要 page。每页最多 6 个窗口，翻页释放旧页采集，保留手动位置。remove 从本次共享中移除单窗。
+默认以初次枚举为准。若明确要让随后打开的窗口（包括新对话框）也加入，请改用 `office share-all --follow`。切换模式前先 `office clear`。用 list 确认模式、页数和当前页面板 ID；只有多页时才需要 page。每页最多 6 个窗口，翻页释放旧页采集，保留手动位置。记下 list 中的 ID 后，可在其他页使用 place、remove 调整或撤销该窗口，无需重新打开它。
 
 需要 `ext_foreign_toplevel_list_v1`、`ext_foreign_toplevel_image_capture_source_manager_v1`、`ext_image_copy_capture_manager_v1` 和 `wl_shm`。缺协议时请手动改用下方逐窗授权；不会回退到桌面截图。受保护内容可能由合成器涂黑，live 仅表示收到了帧。停止或拒绝的源不会自动重试。仅支持普通方向的 32 位 RGB/BGR 共享内存，每窗最高 20 帧/秒，原始缓冲上限 40 MiB。
 
@@ -71,6 +71,8 @@ ID 以 list 为准；关闭或取消的槽位用 remove 释放。
 - 这是观看和排布功能，操作应用仍用电脑键鼠，没有 VR 手柄点选、拖动或输入注入。
   游戏接管后窗口不会覆盖游戏，但授权采集仍在后台，游戏停止出帧约 750 毫秒后恢复显示。
   临时离开请先 clear；移除、撤销或停止服务会结束相应采集。授权与排布不跨会话持久化。
+  双眼合成后、进入编码队列前会再次检查每个窗口的采集会话。若期间已收到撤权、移除或翻页，
+  整对旧画面都会丢弃；已进入编码队列、网络或头显的画面无法追回。
 - 检查步骤：打开两个不同颜色的窗口，再移动头部、改变距离、拖动窗口内容；
   确认每眼视差、内容变化和重叠遮挡正确。撤销一个窗口，确认另一个继续；
   clear 后应只有原房间。重启时去掉环境变量即可回到普通 Home。

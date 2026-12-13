@@ -157,7 +157,13 @@ enum Status {
     Closed(String),
 }
 
+// An ID survives paging; its capture does not. Never keep a receiver alive
+// through rendering: removing a slot must cancel the producer immediately.
+#[derive(Default)]
+pub(super) struct Grants(Vec<(u32, std::sync::Weak<()>)>);
+
 struct Window {
+    generation: Arc<()>,
     label: String,
     position: Option<Layout>,
     capture: watch::Receiver<Status>,
@@ -234,6 +240,7 @@ impl Wall {
                 self.windows.insert(
                     id,
                     Window {
+                        generation: Arc::new(()),
                         label,
                         position: None,
                         capture,
@@ -341,18 +348,25 @@ impl Wall {
         Ok("OK".to_owned())
     }
 
+    #[cfg(test)]
     fn snapshot(&self) -> Vec<Panel> {
+        self.render_inputs().0
+    }
+
+    fn render_inputs(&self) -> (Vec<Panel>, Grants) {
+        let mut grants = Grants::default();
         let mut panels: Vec<_> = self
             .windows
-            .values()
+            .iter()
             .enumerate()
-            .filter_map(|(i, w)| {
+            .filter_map(|(i, (&id, w))| {
                 if w.capture.has_changed().is_err() {
                     return None;
                 }
                 let Status::Streaming(pixels) = &*w.capture.borrow() else {
                     return None;
                 };
+                grants.0.push((id, Arc::downgrade(&w.generation)));
                 Some(Panel {
                     layout: w
                         .position
@@ -362,7 +376,27 @@ impl Wall {
             })
             .collect();
         panels.sort_by(|a, b| b.layout.distance.total_cmp(&a.layout.distance));
-        panels
+        (panels, grants)
+    }
+
+    fn admit(&self, grants: &Grants, submit: impl FnOnce() -> bool) -> bool {
+        // The wall lock serializes remove/clear/page. Hold the stream read
+        // guards only across non-blocking stereo admission, never rendering.
+        let mut live = Vec::with_capacity(grants.0.len());
+        for (id, generation) in &grants.0 {
+            let Some(w) = self.windows.get(id) else {
+                return false;
+            };
+            if !generation.ptr_eq(&Arc::downgrade(&w.generation)) {
+                return false;
+            }
+            let status = w.capture.borrow();
+            if !matches!(*status, Status::Streaming(_)) || w.capture.has_changed().is_err() {
+                return false;
+            }
+            live.push(status);
+        }
+        submit()
     }
 }
 
@@ -400,8 +434,12 @@ impl Office {
         Ok(Self { wall, _close })
     }
 
-    pub fn snapshot(&self) -> Vec<Panel> {
-        self.wall.lock().unwrap().snapshot()
+    pub fn render_inputs(&self) -> (Vec<Panel>, Grants) {
+        self.wall.lock().unwrap().render_inputs()
+    }
+
+    pub fn admit(&self, grants: &Grants, submit: impl FnOnce() -> bool) -> bool {
+        self.wall.lock().unwrap().admit(grants, submit)
     }
 }
 
@@ -459,6 +497,7 @@ mod tests {
             wall.windows.insert(
                 id,
                 Window {
+                    generation: Arc::new(()),
                     label: String::new(),
                     position: None,
                     capture,
@@ -507,6 +546,44 @@ mod tests {
         wall.command(Command::Clear).unwrap();
         assert!(wall.snapshot().is_empty());
         assert!(senders.iter().all(watch::Sender::is_closed));
+    }
+
+    #[test]
+    fn native_home_office_revalidate_both_eyes_after_render() {
+        let mut wall = Wall::default();
+        let frame = |byte| Status::Streaming(Arc::new(vec![byte]));
+        let mut sources = vec![];
+        for id in 1..=2 {
+            let (tx, capture) = watch::channel(frame(id as u8));
+            sources.push(tx);
+            wall.windows.insert(
+                id,
+                Window {
+                    generation: Arc::new(()),
+                    label: String::new(),
+                    position: None,
+                    capture,
+                },
+            );
+        }
+        let (panels, grants) = wall.render_inputs();
+        let eye = || panels.iter().map(|p| p.pixels[0]).collect::<Vec<_>>();
+        let left = eye();
+        sources[0].send_replace(frame(9));
+        assert!(wall.admit(&grants, || true)); // live video must not starve
+        sources[1].send_replace(Status::Closed("revoked".into()));
+        let right = eye();
+        assert_eq!(left, right); // in-flight textures are still readable
+        assert!(!wall.admit(&grants, || panic!("stale stereo pair admitted")));
+
+        let (_, remaining) = wall.render_inputs();
+        assert_eq!(remaining.0.len(), 1);
+        assert!(wall.admit(&remaining, || true));
+        wall.command(Command::Remove { id: 1 }).unwrap();
+        assert!(sources[0].is_closed());
+        assert!(!wall.admit(&remaining, || panic!("removed window admitted")));
+        wall.command(Command::Clear).unwrap();
+        assert!(wall.admit(&wall.render_inputs().1, || true));
     }
 
     #[tokio::test]

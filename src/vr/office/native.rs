@@ -289,6 +289,7 @@ impl State {
             wall.windows.insert(
                 id,
                 Window {
+                    generation: Arc::new(()),
                     label: e.app.clone(),
                     position: browser.positions.get(&id).copied(),
                     capture,

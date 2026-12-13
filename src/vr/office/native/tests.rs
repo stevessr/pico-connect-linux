@@ -354,6 +354,7 @@ fn native_home_wayland_granted_pixels_reach_both_eyes_and_revoke() {
 fn native_home_wayland_page_follow_and_clear() {
     let mut rig = Rig::new(true, PAGE, true);
     rig.pump(|s, w| s.opened.len() == PAGE && w.snapshot().len() == PAGE - 1);
+    let (_, first_page) = rig.wall.lock().unwrap().render_inputs();
     rig.open();
     rig.pump(|_, w| w.native.as_ref().unwrap().pages() == 2);
     assert_eq!(rig.server.opened.len(), PAGE);
@@ -365,6 +366,13 @@ fn native_home_wayland_page_follow_and_clear() {
             && !s.sessions[&7].is_alive()
             && w.snapshot().len() == PAGE - 1
     });
+    // Same IDs after switching back, different capture lifetimes.
+    assert!(
+        !rig.wall
+            .lock()
+            .unwrap()
+            .admit(&first_page, || panic!("old page submitted"))
+    );
     assert_eq!(rig.server.opened.iter().filter(|&&id| id == 2).count(), 1);
     rig.command(Command::Clear);
     rig.pump(|s, w| w.windows.is_empty() && s.sessions.values().all(|v| !v.is_alive()));
