@@ -63,5 +63,15 @@ CI 的功能构建运行 `cargo nextest run --locked --features vulkan-video --l
 - 混合显卡笔记本使用上面的 NVIDIA UUID，先跑合成色条再测实屏。UUID 只负责选卡，不能证明当前 Linux 驱动可编码。若形如 vkCreateDevice 失败，先用 vulkaninfo 确认同一 NVIDIA 设备公开上述四项扩展、同步 2 和 H.264 编码队列。缺失的驱动能力不能靠切换采集模式补齐。
 - 提示 level 超限时先降分辨率和帧率；CBR 超限按日志中的 kbps 上限调低；参考帧格式或时间基不符时停止该路，不把受损码流发给头显。SPS 只标出名义时钟，不声称静止桌面或阻塞时仍有恒定帧率。
 - 实屏测试只选无敏感内容的输出。脚本只写本机临时目录并在退出时删除，不上传。随后连接头显，以持续移动画面测试，断开并重连，检查新通道的首帧及实际画面。独立解码成功并不代表网络端收到数据。
-- 每 5 秒查看“Vulkan Video desktop (host, not headset)”日志。capture_fps 为新采集且转换成功的帧率，encode_fps 包含缓存画面重编码，queued_fps 仅表示入队。capture_convert_ms 为成功采集、等待和转换的平均耗时，encode_validate_ms 包括设备复制、编码、等待栅栏和码流校验，均为主机墙钟，不是 GPU 时间戳或头显端到端延迟。
+- 每 5 秒查看“Vulkan Video desktop (host, not headset)”日志。capture_fps 为新采集且转换成功的帧率，encode_fps 包含缓存画面重编码，queued_fps 仅表示入队。capture_convert_ms 为成功采集、等待和转换的平均耗时，encode_validate_ms 包括设备复制、编码、等待栅栏、封包和码流校验，均为主机墙钟，不是 GPU 时间戳或头显端到端延迟。
 - deferred 统计因队列繁忙而推迟编码的新画面（可能被更新画面替换），不是丢包；rejected 是完整包未获入队，channel_changed 是切换通道时抛弃的旧结果。无新画面的空轮询不计丢帧。TCP 有待发画面、USB 队列无空位时暂缓编码。若编码完成后仍因竞争未能入队，下一帧请求 IDR 并复用尚未发送的序号。已入队后被传输层清理的帧不会重新编号。指标按通道汇总，不写入画面、窗口名或 GPU UUID。
+
+## 压缩帧封包微基准（无需显卡）
+
+```fish
+cargo nextest run --locked --features vulkan-video --lib --run-ignored only --no-capture packet_copy_bench
+```
+
+同一进程交替测三轮，每轮合计 64 MiB。取同一尺寸各自三轮 ns/frame 的中位数。旧路径用复用的 Vec 模拟 C++ 暂存，再复制到 Rust Vec 和最终协议包；新路径从合成只读切片直接写入最终包。P 帧整段负载复制从 3 次降到 1 次，每帧少一次整帧分配；IDR 单独拼入只读 SPS/PPS，仅额外生成短协议头。单路始终只有一张在途图片，队列仅持有已拥有的 Bytes，不借用 GPU 指针。
+
+这里只测主机内存中的 P 帧封包，不含驱动映射读取、编解码、网络与头显时间。仍有显存内的转换与复制、压缩结果回读和套接字发送，不能由此推断端到端增益。

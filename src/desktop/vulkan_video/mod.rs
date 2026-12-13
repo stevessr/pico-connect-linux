@@ -16,6 +16,7 @@ use crate::{
     transport::tcp::PeerSender,
 };
 use anyhow::{Context, Result, ensure};
+use bytes::{Bytes, BytesMut};
 use std::{
     ffi::{CStr, OsString, c_char, c_void},
     os::fd::BorrowedFd,
@@ -51,6 +52,8 @@ unsafe extern "C" {
         encoder: *mut c_void,
         idr: bool,
         data: *mut *const u8,
+        prefix: *mut *const u8,
+        prefix_len: *mut usize,
         error: *mut c_char,
     ) -> usize;
     fn pico_video_close(encoder: *mut c_void);
@@ -124,22 +127,73 @@ impl Encoder {
         })
     }
 
-    fn frame(&mut self, force: bool) -> Result<(&[u8], bool)> {
+    fn frame(&mut self, force: bool, format: VideoPacketFormat, index: u32) -> Result<Packet> {
         let mut error = [0; 256];
         let mut data = std::ptr::null();
-        let len = unsafe { pico_video_frame(self.raw, force, &mut data, error.as_mut_ptr()) };
+        let mut prefix = std::ptr::null();
+        let mut prefix_len = 0;
+        let len = unsafe {
+            pico_video_frame(
+                self.raw,
+                force,
+                &mut data,
+                &mut prefix,
+                &mut prefix_len,
+                error.as_mut_ptr(),
+            )
+        };
         ensure!(
-            !data.is_null() && (1..=16 * 1024 * 1024).contains(&len),
+            !data.is_null()
+                && prefix_len <= 65536
+                && (1..=16 * 1024 * 1024 - prefix_len).contains(&len)
+                && (prefix_len == 0 || !prefix.is_null()),
             "Vulkan Video output ({len}): {}",
             unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
         );
-        // Access unit storage belongs to this encoder until its next mutable call.
-        let au = unsafe { std::slice::from_raw_parts(data, len) };
-        Ok((
-            au,
-            annex::validate(au, force, self.stream.padded_w, self.stream.dst_h, self.fps)?,
-        ))
+        // SAFETY: the encode fence and host barrier completed, and the C++
+        // feedback bounds check passed. Neither mapping nor parameter sets
+        // can be reused until this exclusive call returns an owned packet.
+        let picture = unsafe { std::slice::from_raw_parts(data, len) };
+        let headers = if prefix_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(prefix, prefix_len) }
+        };
+        let bytes = pack(format, index, headers, picture);
+        let au_len = prefix_len + len;
+        let key = annex::validate(
+            &bytes[bytes.len() - au_len..],
+            force,
+            self.stream.padded_w,
+            self.stream.dst_h,
+            self.fps,
+        )?;
+        ensure!(
+            key == !headers.is_empty(),
+            "Vulkan Video unexpected parameter sets"
+        );
+        Ok(Packet { bytes, key, au_len })
     }
+}
+
+struct Packet {
+    bytes: Bytes,
+    key: bool,
+    au_len: usize,
+}
+
+fn pack(format: VideoPacketFormat, index: u32, headers: &[u8], picture: &[u8]) -> Bytes {
+    if headers.is_empty() {
+        return package_desktop_au_slice(format, index, picture);
+    }
+    // Only IDR needs a prefix. Keep legacy timestamp/extension logic shared;
+    // the small protocol header contains no bitstream bytes.
+    let wire = package_desktop_au_slice(format, index, &[]);
+    let mut out = BytesMut::with_capacity(wire.len() + headers.len() + picture.len());
+    out.extend_from_slice(&wire);
+    out.extend_from_slice(headers);
+    out.extend_from_slice(picture);
+    out.freeze()
 }
 
 // The capture and its bounded DMA-BUF import cache live on the encoder thread.
@@ -277,18 +331,9 @@ struct Wire {
 }
 
 impl Wire {
-    fn send(
-        &mut self,
-        sender: &PeerSender,
-        ch: u8,
-        format: VideoPacketFormat,
-        au: &[u8],
-        key: bool,
-        fps: u32,
-    ) -> Result<bool> {
-        ensure!(!self.force || key, "missing recovery IDR");
-        let packet = package_desktop_au_slice(format, self.next, au);
-        let accepted = sender.try_send_vulkan_frame(ch, packet, key, fps)?;
+    fn send(&mut self, sender: &PeerSender, ch: u8, packet: Packet, fps: u32) -> Result<bool> {
+        ensure!(!self.force || packet.key, "missing recovery IDR");
+        let accepted = sender.try_send_vulkan_frame(ch, packet.bytes, packet.key, fps)?;
         self.force = !accepted;
         if accepted {
             self.next = self.next.wrapping_add(1);
@@ -325,7 +370,7 @@ pub(super) async fn run(
         let mut cached = false;
         let mut dirty = false;
         let mut last = Instant::now() - Duration::from_secs(1);
-        Ok(move |(admit, force): (bool, bool)| {
+        Ok(move |(admit, force, index): (bool, bool, u32)| {
             let start = Instant::now();
             let captured = capture(&mut encoder.stream)?;
             let elapsed = start.elapsed();
@@ -341,11 +386,11 @@ pub(super) async fn run(
                 return Ok((captured, elapsed, None));
             }
             let start = Instant::now();
-            let (au, key) = encoder.frame(force)?;
+            let packet = encoder.frame(force, format, index)?;
             let encode = start.elapsed();
             dirty = false;
             last = Instant::now();
-            Ok((captured, elapsed, Some((au.to_vec(), key, encode))))
+            Ok((captured, elapsed, Some((packet, encode))))
         })
     })?;
     let mut wire = Wire {
@@ -371,7 +416,7 @@ pub(super) async fn run(
             wire.force = true;
         }
         let Some(response) = worker
-            .step((admit, wire.force), &mut stop, deadline)
+            .step((admit, wire.force, wire.next), &mut stop, deadline)
             .await?
         else {
             return Ok(());
@@ -379,7 +424,7 @@ pub(super) async fn run(
         deadline = Duration::from_secs(3);
         let (captured, elapsed, frame) = response;
         stats.sample(captured, elapsed, !admit && ch != 0);
-        let Some((au, key, encode)) = frame else {
+        let Some((packet, encode)) = frame else {
             continue;
         };
         stats.encoded += 1;
@@ -392,7 +437,8 @@ pub(super) async fn run(
             wire.force = true;
             continue;
         }
-        if !wire.send(&sender, ch, format, &au, key, fps)? {
+        let bytes = packet.au_len;
+        if !wire.send(&sender, ch, packet, fps)? {
             stats.rejected += 1;
             continue;
         }
@@ -400,7 +446,7 @@ pub(super) async fn run(
             tracing::info!(
                 channel = ch,
                 fps,
-                bytes = au.len(),
+                bytes,
                 "Vulkan Video H.264 first AU queued"
             );
             logged = true;
@@ -442,6 +488,73 @@ mod tests {
     }
 
     #[test]
+    fn packet_owns_only_the_reported_span_across_encoder_reuse() {
+        use crate::proto::ps_rpc::package_config::PackageType;
+        for kind in [
+            PackageType::KRaw,
+            PackageType::KDynamic,
+            PackageType::KDynamicExtension,
+        ] {
+            let format = VideoPacketFormat {
+                kind,
+                legacy_dynamic: true,
+            };
+            let mut memory = [0xa5; 128];
+            let mut retained = Vec::new();
+            for (index, offset) in [0usize, 19, 8, 0].into_iter().enumerate() {
+                let headers: &[u8] = if index % 2 == 0 { b"sps-pps" } else { &[] };
+                let picture = &mut memory[offset..offset + 64];
+                picture.fill(index as u8);
+                let expected =
+                    package_desktop_au_slice(format, index as u32, &[headers, picture].concat());
+                let bytes = pack(format, index as u32, headers, picture);
+                retained.push((bytes, expected));
+                memory.fill(0x5a);
+            }
+            for (actual, expected) in retained {
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    // Run manually with --run-ignored only --no-capture. Synthetic mapped
+    // memory; compares CPU packet handoff only, not GPU or transport time.
+    #[test]
+    #[ignore]
+    fn packet_copy_bench() {
+        use crate::proto::ps_rpc::package_config::PackageType;
+        use std::hint::black_box;
+        let format = VideoPacketFormat {
+            kind: PackageType::KDynamic,
+            legacy_dynamic: true,
+        };
+        for size in [65536, 1048576] {
+            let mapped = vec![42u8; size];
+            let n = 67108864 / size;
+            let mut scratch = Vec::with_capacity(size);
+            for round in 0..6 {
+                let old = round % 2 == 0;
+                let start = Instant::now();
+                for i in 0..n {
+                    let bytes = if old {
+                        scratch.clear();
+                        scratch.extend_from_slice(black_box(&mapped));
+                        let owned = black_box(&scratch).to_vec();
+                        package_desktop_au_slice(format, i as u32, black_box(&owned))
+                    } else {
+                        pack(format, i as u32, &[], black_box(&mapped))
+                    };
+                    black_box(bytes);
+                }
+                eprintln!(
+                    "size={size} old={old} ns/frame={}",
+                    start.elapsed().as_nanos() / n as u128
+                );
+            }
+        }
+    }
+
+    #[test]
     fn rejected_frame_reuses_wire_index_on_recovery_and_wraps_only_once() {
         use crate::proto::ps_rpc::package_config::PackageType;
         use crate::transport::tcp::DesktopEncoderObservation;
@@ -457,9 +570,21 @@ mod tests {
                 next: u32::MAX - 1,
                 force: true,
             };
-            assert!(wire.send(&sender, 3, format, b"first", true, 90).unwrap());
+            let packet = |index, data: &[u8], key| Packet {
+                bytes: pack(format, index, &[], data),
+                key,
+                au_len: data.len(),
+            };
+            assert!(
+                wire.send(&sender, 3, packet(wire.next, b"first", true), 90)
+                    .unwrap()
+            );
             // A different producer may consume the final slot after preflight.
-            assert!(!wire.send(&sender, 3, format, b"lost", false, 90).unwrap());
+            assert!(
+                !wire
+                    .send(&sender, 3, packet(wire.next, b"lost", false), 90)
+                    .unwrap()
+            );
             assert!(wire.force);
             assert_eq!(wire.next, u32::MAX);
             assert_eq!(wire.next, sender.desktop_start_index());
@@ -468,7 +593,7 @@ mod tests {
                 &(u32::MAX - 1).to_be_bytes()
             );
             assert!(
-                wire.send(&sender, 3, format, b"recovery", true, 90)
+                wire.send(&sender, 3, packet(wire.next, b"recovery", true), 90)
                     .unwrap()
             );
             assert_eq!(
@@ -577,9 +702,13 @@ mod tests {
                     swap,
                 )?;
             }
-            let (au, idr) = encoder.frame(i == cfg.fps + 2)?;
-            assert_eq!(idr, [0, cfg.fps, cfg.fps + 2].contains(&i));
-            result.extend_from_slice(au);
+            let format = VideoPacketFormat {
+                kind: crate::proto::ps_rpc::package_config::PackageType::KRaw,
+                legacy_dynamic: false,
+            };
+            let packet = encoder.frame(i == cfg.fps + 2, format, i)?;
+            assert_eq!(packet.key, [0, cfg.fps, cfg.fps + 2].contains(&i));
+            result.extend_from_slice(&packet.bytes);
         }
         if let Some(path) = std::env::var_os("PICO_VK_TEST_OUTPUT") {
             use std::io::Write;

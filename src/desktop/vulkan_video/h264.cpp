@@ -23,6 +23,12 @@ constexpr uint32_t kFeedback = VK_VIDEO_ENCODE_FEEDBACK_BITSTREAM_BUFFER_OFFSET_
 constexpr auto kVideo = VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR;
 constexpr auto kWrite = VK_ACCESS_2_VIDEO_ENCODE_WRITE_BIT_KHR;
 constexpr auto kRead = VK_ACCESS_2_VIDEO_ENCODE_READ_BIT_KHR;
+constexpr bool valid_span(uint32_t offset, uint32_t size, VkDeviceSize capacity) {
+    return size && uint64_t(offset) + size <= capacity;
+}
+static_assert(valid_span(0, 16, 16) && valid_span(12, 4, 16) && !valid_span(12, 5, 16) &&
+              !valid_span(0, 0, 16) && !valid_span(UINT32_MAX, 1, 16));
+
 void require(bool valid, const char *message) {
     if (!valid)
         throw std::runtime_error(message);
@@ -151,7 +157,7 @@ struct Encoder {
     VkDeviceSize dst_bytes{};
     void *mapped{};
     std::vector<VkDeviceMemory> bindings;
-    std::vector<uint8_t> headers, access_unit;
+    std::vector<uint8_t> headers;
     Surface source, dpb;
     Commands copy, video;
     VkFence fences[2]{}; // copy, encode
@@ -464,6 +470,7 @@ struct Encoder {
         require(n && n <= 65536, "invalid parameter set size");
         headers.resize(n);
         VK_TRY(get_parameters(d, &gi, nullptr, &n, headers.data()));
+        require(n && n <= headers.size(), "incomplete parameter sets");
         headers.resize(n);
     }
 
@@ -497,7 +504,7 @@ struct Encoder {
         VK_TRY(vkEndCommandBuffer(copy.cmd));
     }
 
-    void frame(bool force) {
+    size_t frame(bool force, const uint8_t **data, const uint8_t **prefix, size_t *prefix_size) {
         const auto cadence = picture_for(layer.frameRateNumerator, next_frame, force);
         const bool idr = cadence.idr();
         const uint32_t frame_num = cadence.number;
@@ -629,18 +636,19 @@ struct Encoder {
         } result{};
         VK_TRY(vkGetQueryPoolResults(d, feedback, 0, 1, sizeof result, &result, sizeof result,
                                      VK_QUERY_RESULT_WITH_STATUS_BIT_KHR));
-        require(result.status == VK_QUERY_RESULT_STATUS_COMPLETE_KHR && result.size &&
-                    uint64_t(result.offset) + result.size <= dst_bytes,
+        require(result.status == VK_QUERY_RESULT_STATUS_COMPLETE_KHR &&
+                    valid_span(result.offset, result.size, dst_bytes),
                 "incomplete Vulkan Video encode");
-        auto start = static_cast<uint8_t *>(mapped) + result.offset;
-        access_unit.clear();
-        if (idr)
-            access_unit.insert(access_unit.end(), headers.begin(), headers.end());
-        access_unit.insert(access_unit.end(), start, start + result.size);
         last = current;
         previous_slot = slot;
         next_frame = frame_num + 1;
         first = false;
+        // Borrow until the next submit. No pointers leave this worker; Rust
+        // copies both slices straight into the final owned packet.
+        *data = static_cast<const uint8_t *>(mapped) + result.offset;
+        *prefix = idr ? headers.data() : nullptr;
+        *prefix_size = idr ? headers.size() : 0;
+        return result.size;
     }
 };
 } // namespace
@@ -718,10 +726,11 @@ extern "C" Encoder *pico_video_open(Handles h, uint32_t w, uint32_t height, uint
     return nullptr;
 }
 
-extern "C" size_t pico_video_frame(Encoder *e, bool idr, const uint8_t **data, char *error) try {
-    e->frame(idr);
-    *data = e->access_unit.data();
-    return e->access_unit.size();
+extern "C" size_t pico_video_frame(Encoder *e, bool idr, const uint8_t **data,
+                                   const uint8_t **prefix, size_t *prefix_size, char *error) try {
+    *data = *prefix = nullptr;
+    *prefix_size = 0;
+    return e->frame(idr, data, prefix, prefix_size);
 } catch (const std::exception &ex) {
     snprintf(error, 256, "%s", ex.what());
     return 0;
