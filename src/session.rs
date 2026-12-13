@@ -140,6 +140,7 @@ pub struct ServerConfig {
     pub capture_source: CaptureSource,
     pub desktop_fps: u32,
     pub desktop_dynamic_resolution: bool,
+    pub nvenc_vulkan_fallback: bool,
     pub qsv_color: crate::media::encoder::QsvColor,
     pub desktop_bitrate_kbps: u32,
     pub vr_width: u32,
@@ -492,6 +493,7 @@ impl Default for ServerConfig {
             capture_source: CaptureSource::Auto,
             desktop_fps: crate::refresh_rate::DEFAULT_DESKTOP_FPS,
             desktop_dynamic_resolution: false,
+            nvenc_vulkan_fallback: true,
             qsv_color: Default::default(),
             desktop_bitrate_kbps: 30_000,
             vr_width: 3840,
@@ -5891,6 +5893,7 @@ impl PeerSession {
             device,
             gop: fps,
             bit_depth_10: self.desktop_qsv_10bit_for(backend),
+            nvenc_vulkan_fallback: self.cfg.nvenc_vulkan_fallback,
             qsv_color: self.cfg.qsv_color,
         }
     }
@@ -6692,6 +6695,7 @@ impl PeerSession {
             device: vr_device,
             gop: encode_fps,
             bit_depth_10: is_10bit,
+            nvenc_vulkan_fallback: true,
             qsv_color: Default::default(),
         };
         // The HMD normally binds both eyes within a few hundred ms. If it never answers, fall back
