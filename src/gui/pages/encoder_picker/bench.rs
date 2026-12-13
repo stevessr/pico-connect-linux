@@ -1,11 +1,14 @@
-//! Only advance after the previous FFmpeg process has exited, including
-//! cancellation. The selection and live streaming configuration stay untouched.
+//! Compare candidates sequentially, but sample every active display together.
+//! The current-route job respects per-output overrides and nearest-GPU policy.
 use super::*;
+use pico_connect_linux::desktop::benchmark::{self, Missing, Report};
+use pico_connect_linux::media::gpu::EncoderSelection;
 use std::collections::VecDeque;
 use tokio::sync::oneshot;
 
 #[derive(Clone, PartialEq, Eq)]
 struct Job {
+    routed: bool,
     id: Option<String>,
     backend: EncoderBackend,
     format: Format,
@@ -16,7 +19,7 @@ pub(super) struct Bench {
     current: Option<Job>,
     cancel: Option<oneshot::Sender<()>>,
     queue: VecDeque<Job>,
-    results: Vec<(Job, Option<f64>)>,
+    results: Vec<(Job, Option<Report>)>,
     total: usize,
 }
 
@@ -33,7 +36,17 @@ impl Bench {
     }
 }
 
+pub(super) fn streaming(s: &Gui) -> bool {
+    s.st.connected_peers
+        .values()
+        .chain(s.st.connected_peer.iter())
+        .any(|peer| peer.desktop_streaming || peer.vr_streaming)
+}
+
 fn start(s: &mut Gui, jobs: Vec<Job>) {
+    if streaming(s) {
+        return;
+    }
     let picker = &mut s.encoder_picker;
     if picker.scanning || picker.bench.busy() || s.demo {
         return;
@@ -52,8 +65,16 @@ fn advance(s: &mut Gui) {
     b.cancel = Some(cancel);
     b.current = Some(job.clone());
     let tx = s.core.tx.clone();
+    let cfg = s.cfg.clone();
+    let peer = s.peer_name().map(str::to_owned);
+    let candidate = (!job.routed).then(|| {
+        (
+            EncoderSelection::new(job.backend, job.id.clone()),
+            job.format,
+        )
+    });
     s.core.rt.spawn(async move {
-        let result = encoder_probe::benchmark(job.backend, job.id.as_deref(), job.format, rx).await;
+        let result = benchmark::run(cfg, peer, candidate, rx).await;
         if let Err(ref error) = result {
             tracing::debug!(%error, backend=?job.backend, format=?job.format, "encoder benchmark stopped or failed");
         }
@@ -61,20 +82,124 @@ fn advance(s: &mut Gui) {
     });
 }
 
-pub(super) fn finish(s: &mut Gui, fps: Option<f64>) {
+pub(super) fn finish(s: &mut Gui, report: Option<Report>) {
     let b = &mut s.encoder_picker.bench;
     let Some(job) = b.current.take() else { return };
     if b.cancel.take().is_some() {
         b.results.retain(|(old, _)| *old != job);
-        b.results.push((job, fps));
+        // No silent loop of permission prompts after a refusal.
+        if report.as_ref().is_none_or(|r| {
+            r.samples
+                .iter()
+                .any(|v| v.frames == Err(Missing::NotShared))
+        }) {
+            b.queue.clear();
+        }
+        b.results.push((job, report));
     }
     advance(s);
+}
+
+fn entry(s: &Gui, k: &Kit, job: Job, key: String) -> El {
+    let b = &s.encoder_picker.bench;
+    let found = b.results.iter().find(|(old, _)| *old == job);
+    let busy = b.current.as_ref() == Some(&job) || b.queue.contains(&job);
+    let result = if b.current.as_ref() == Some(&job) {
+        s.t("测速中…", "Running…").to_owned()
+    } else if busy {
+        s.t("等待中", "Queued").to_owned()
+    } else {
+        match found {
+            Some((_, Some(report))) => {
+                let (n, fps) = report.rates();
+                if n == 0 {
+                    s.t("无有效样本", "No samples").to_owned()
+                } else {
+                    format!("Σ {fps:.1} FPS · {n}/{}", report.samples.len())
+                }
+            }
+            Some((_, None)) => s.t("无法采集或超时", "Unavailable or timed out").to_owned(),
+            None => "—".into(),
+        }
+    };
+    let label = if job.routed {
+        s.t("当前分屏路由", "Current routes").to_owned()
+    } else {
+        format!(
+            "{} · {}",
+            backend_name(s, job.backend),
+            format_name(job.format)
+        )
+    };
+    let mut output = col().w_full().gap(4.).px(12.).py(6.).child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(12.)
+            .child(text(label).font(k.ty.ui_medium).color(k.c.text_base))
+            .child(spacer())
+            .child(text(result).font(k.ty.ui_medium).color(k.c.text_accent))
+            .child(
+                Button::new(s.t("测速", "Run"))
+                    .variant(ButtonVariant::Outline)
+                    .disabled(b.busy() || s.demo || streaming(s))
+                    .on_press(move |s: &mut Gui| start(s, vec![job.clone()]))
+                    .build(k)
+                    .key(key),
+            ),
+    );
+    if !busy && let Some((_, Some(report))) = found {
+        for row in &report.samples {
+            let rate = match row.frames {
+                Ok(n) => format!(
+                    "{:.1} FPS · {} {}",
+                    n as f64 / report.seconds,
+                    n,
+                    s.t("帧", "frames")
+                ),
+                Err(Missing::Route) => s.t("路由或尺寸不可用", "Invalid route or size").to_owned(),
+                Err(Missing::NotShared) => s.t("未共享", "Not shared").to_owned(),
+                Err(Missing::Stopped) => {
+                    s.t("采集或编码中断", "Capture/encoder stopped").to_owned()
+                }
+                Err(Missing::NoFrames) => s.t("未收到完整帧", "No complete frames").to_owned(),
+            };
+            output = output.child(ui::muted(
+                k,
+                format!(
+                    "{} · {}×{} @ {} · {} · {rate}",
+                    row.output,
+                    row.size.0,
+                    row.size.1,
+                    row.target,
+                    row.route.trim()
+                ),
+            ));
+        }
+    }
+    output
 }
 
 pub(super) fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
     let picker = &s.encoder_picker;
     let b = &picker.bench;
     let mut list = col().w_full().px(16.).gap(12.).pb(12.);
+    if streaming(s) {
+        list = list.child(ui::muted(
+            k,
+            s.t(
+                "请先停止串流再测速。",
+                "Stop streaming before benchmarking.",
+            ),
+        ));
+    }
+    let active = Job {
+        routed: true,
+        id: s.cfg.encoder_gpu.clone(),
+        backend: s.cfg.encoder_backend,
+        format: current(s),
+    };
+    list = list.child(entry(s, k, active, "bench-routed".into()));
     let mut jobs = Vec::new();
     for device in picker.devices.iter().flatten() {
         let mut rows = Vec::new();
@@ -84,49 +209,13 @@ pub(super) fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
                     continue;
                 }
                 let job = Job {
+                    routed: false,
                     id: device.id.clone(),
                     backend: enc.backend,
                     format,
                 };
                 jobs.push(job.clone());
-                let result = if b.current.as_ref() == Some(&job) {
-                    s.t("测速中…", "Running…").to_owned()
-                } else if b.queue.contains(&job) {
-                    s.t("等待中", "Queued").to_owned()
-                } else {
-                    match b.results.iter().find(|(old, _)| *old == job) {
-                        Some((_, Some(fps))) => format!("{fps:.1} FPS"),
-                        Some((_, None)) => s.t("失败或超时", "Failed or timed out").to_owned(),
-                        None => "—".into(),
-                    }
-                };
-                rows.push(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(16.)
-                        .px(12.)
-                        .py(6.)
-                        .child(
-                            text(format!(
-                                "{}  ·  {}",
-                                backend_name(s, job.backend),
-                                format_name(format)
-                            ))
-                            .font(k.ty.ui_medium)
-                            .color(k.c.text_base),
-                        )
-                        .child(spacer())
-                        .child(text(result).font(k.ty.ui_medium).color(k.c.text_accent))
-                        .child(
-                            Button::new(s.t("测速", "Run"))
-                                .variant(ButtonVariant::Outline)
-                                .disabled(b.busy() || s.demo)
-                                .on_press(move |s: &mut Gui| start(s, vec![job.clone()]))
-                                .build(k)
-                                .key(format!("bench-run-{}", jobs.len())),
-                        ),
-                );
+                rows.push(entry(s, k, job, format!("bench-run-{}", jobs.len())));
             }
         }
         if !rows.is_empty() {
@@ -163,16 +252,16 @@ pub(super) fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
             )
             .child(spacer())
             .child(
-                Button::new(s.t("串行测速全部", "Run all serially"))
-                    .disabled(jobs.is_empty() || s.demo)
+                Button::new(s.t("逐项对比全部", "Compare all"))
+                    .disabled(jobs.is_empty() || s.demo || streaming(s))
                     .on_press(move |s: &mut Gui| start(s, jobs.clone()))
                     .build(k)
                     .key("bench-all"),
             );
     }
     Dialog::new("encoder-benchmark-dialog",s.t("编码测速","Encoder benchmark"))
-        .description(s.t("FFmpeg 合成画面 · 1080p60 · 20 Mbps · 120 帧。含启动耗时，不代表串流帧率。测速会占用 GPU / CPU。",
-        "FFmpeg synthetic 1080p60 · 20 Mbps · 120 frames. Includes startup, not streaming FPS. Uses GPU / CPU."))
+        .description(s.t("点击测速将并发采集所有活动屏幕，仅本机编码，不保存、不发送。预热 2 秒，统计 4 秒。静止画面可能降帧。选择下方编码器会让所有屏幕使用该项。",
+        "Run captures all active screens together, locally only. No recording or sending. 2 s warmup + 4 s sample. Static screens may slow down. Each candidate runs on all outputs."))
         .open(true).width(720.).height(520.).on_close(close).close_label(s.t("关闭","Close"))
         .child(col().w_full().grow(1.).shrink().min_h(0.).scroll(ScrollSpec::default()).child(list).key("bench-list"))
         .footer(footer).build(k,layer);
@@ -183,13 +272,37 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires FFmpeg with libx264 and libx265"]
+    fn incoming_stream_cancels_current_and_pending_samples() {
+        let mut s = Gui::new(true);
+        crate::demo::fill(&mut s);
+        s.open = Some("encoder-benchmark");
+        let job = Job {
+            routed: true,
+            id: None,
+            backend: EncoderBackend::Software,
+            format: Format::ALL[0],
+        };
+        let (tx, mut rx) = oneshot::channel();
+        let b = &mut s.encoder_picker.bench;
+        b.current = Some(job.clone());
+        b.queue.push_back(job);
+        b.cancel = Some(tx);
+        crate::pages::encoder_picker::stop_if_inactive(&mut s);
+        assert!(rx.try_recv().is_ok());
+        finish(&mut s, None);
+        assert!(!s.encoder_picker.bench.busy());
+        assert!(s.encoder_picker.bench.results.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a consenting desktop session and FFmpeg with libx264 and libx265"]
     fn live_serial_queue_and_stop() {
         let mut s = Gui::new(true);
         s.demo = false;
         let jobs: Vec<_> = Format::ALL[..2]
             .iter()
             .map(|&format| Job {
+                routed: false,
                 id: None,
                 backend: EncoderBackend::Software,
                 format,
@@ -216,7 +329,11 @@ mod tests {
         assert!(!s.encoder_picker.bench.busy());
         let results = s.encoder_picker.bench.results.clone();
         assert_eq!(results.len(), 2);
-        assert!(results.iter().all(|(_, fps)| fps.is_some_and(|v| v > 0.)));
+        assert!(
+            results
+                .iter()
+                .all(|(_, report)| report.as_ref().is_some_and(|r| r.rates().1 > 0.))
+        );
         start(&mut s, jobs);
         s.encoder_picker.bench.stop();
         receive(&mut s);

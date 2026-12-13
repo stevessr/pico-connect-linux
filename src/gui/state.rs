@@ -71,7 +71,7 @@ impl Page {
 
 /// Results from background work, drained on the UI thread every frame.
 pub enum Event {
-    EncoderSpeed(Option<f64>),
+    EncoderSpeed(Option<pico_connect_linux::desktop::benchmark::Report>),
     Encoders(Vec<pico_connect_linux::media::encoder_probe::DeviceChoices>),
     SteamVr(SteamVrStatus),
     SteamVrLogs(Vec<pico_connect_linux::vr::steamvr_logs::SteamVrLogSource>),

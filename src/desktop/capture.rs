@@ -174,7 +174,7 @@ fn emit_desktop_au(
     }
     *awaiting_initial_idr = false;
     let pkt = package_desktop_au(package_type, *frame_index, au);
-    if *frames_sent == 0
+    if sender.benchmark_origin.is_none() && *frames_sent == 0
         && let Some(msg) = first_tx_msg
     {
         debug!(display = %display_id, channel = ch, bytes = pkt.len(), "{msg}");
@@ -295,16 +295,16 @@ pub(crate) fn needs_physical_portal(source: CaptureSource, backend: EncoderBacke
 // wf-recorder hardcodes /tmp/wf-recorder-shared-* for its mmap buffers.
 // With a disk-backed /tmp, compositor writes to those mappings can block even
 // the physical pointer on writeback. Isolate only the recorder's /tmp.
-fn screencopy_command() -> Command {
+fn recorder_tmp() -> (bool, bool) {
     use std::sync::OnceLock;
-    static PRIVATE_TMP: OnceLock<bool> = OnceLock::new();
-    let private = *PRIVATE_TMP.get_or_init(|| {
+    static PRIVATE_TMP: OnceLock<(bool, bool)> = OnceLock::new();
+    *PRIVATE_TMP.get_or_init(|| {
         let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
         // SAFETY: statfs initializes fs on success; the pathname is NUL terminated.
         if unsafe { libc::statfs(c"/tmp".as_ptr(), fs.as_mut_ptr()) } == 0
             && unsafe { fs.assume_init() }.f_type == libc::TMPFS_MAGIC
         {
-            return false;
+            return (false, true);
         }
         let ok = std::process::Command::new("bwrap")
             .args([
@@ -315,9 +315,16 @@ fn screencopy_command() -> Command {
         if !ok {
             warn!("{}", crate::i18n::tr("disk-backed /tmp: install bubblewrap or mount /tmp on tmpfs to avoid screencopy writeback stalls; continuing without private /tmp", "磁盘后端的 /tmp：建议安装 bubblewrap 或将 /tmp 挂载为 tmpfs 以避免录屏回写卡顿；继续以无私有 /tmp 模式运行"));
         }
-        ok
-    });
-    if private {
+        (ok, ok)
+    })
+}
+
+fn recorder_in_memory() -> bool {
+    recorder_tmp().1
+}
+
+fn screencopy_command() -> Command {
+    if recorder_tmp().0 {
         let mut cmd = Command::new("bwrap");
         cmd.args([
             "--die-with-parent",
@@ -608,13 +615,14 @@ pub fn spawn_desktop_video_streamer(
     sender: PeerSender,
     mut keyframe_rx: mpsc::Receiver<()>,
     mut stop_rx: watch::Receiver<bool>,
-) {
+) -> tokio::task::JoinHandle<()> {
     // Normalize dimensions to valid even values
     cfg.width = (cfg.width.max(320)) & !1;
     cfg.height = (cfg.height.max(240)) & !1;
     cfg.fps = cfg.fps.clamp(15, 165);
 
     tokio::spawn(async move {
+        let measuring = sender.benchmark_origin.is_some();
         let managed_target = vdisp_mgr.screencopy_target(&display_id);
         let niri_gpu = capture_source == CaptureSource::Auto
             && prefer_niri_pipewire(cfg.backend)
@@ -752,7 +760,7 @@ pub fn spawn_desktop_video_streamer(
                     sender.clone(),
                     &mut keyframe_rx,
                     &mut stop_rx,
-                    niri_gpu && prefer_screencopy(),
+                    !measuring && niri_gpu && prefer_screencopy(),
                 )
                 .await;
                 if !retry_screencopy || *stop_rx.borrow() {
@@ -769,7 +777,7 @@ pub fn spawn_desktop_video_streamer(
         }
 
         let effective_capture = if resolved_capture == CaptureSource::PipeWire {
-            if niri_gpu && screencopy_output.is_some() && prefer_screencopy() {
+            if !measuring && niri_gpu && screencopy_output.is_some() && prefer_screencopy() {
                 CaptureSource::Screencopy
             } else {
                 CaptureSource::TestPattern
@@ -778,6 +786,12 @@ pub fn spawn_desktop_video_streamer(
             resolved_capture
         };
 
+        if measuring && effective_capture == CaptureSource::TestPattern {
+            return;
+        }
+        if measuring && effective_capture == CaptureSource::Screencopy && !recorder_in_memory() {
+            return;
+        }
         let mut backend = effective_backend(cfg.backend);
         let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
         let scale_filter = if pad_right > 0 {
@@ -921,7 +935,10 @@ pub fn spawn_desktop_video_streamer(
                     ]);
                 }
                 CaptureSource::X11 => {
-                    let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
+                    let mut display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
+                    if let Some((x, y)) = sender.benchmark_origin {
+                        display.push_str(&format!("+{x},{y}"));
+                    }
                     args.extend([
                         "-f".into(),
                         "x11grab".into(),
@@ -987,7 +1004,7 @@ pub fn spawn_desktop_video_streamer(
                         warn!(%e, "{}", crate::i18n::tr("direct screencopy unavailable; trying next capture path", "直通录屏不可用；尝试下一个采集路径"));
                         continue;
                     }
-                    if backend != EncoderBackend::Software {
+                    if !measuring && backend != EncoderBackend::Software {
                         warn!(
                             display = %display_id,
                             encoder = enc_name,
@@ -1140,7 +1157,9 @@ pub fn spawn_desktop_video_streamer(
 
             let _ = child.kill().await;
 
-            drop(producer);
+            if let Some(mut producer) = producer {
+                let _ = producer.kill().await;
+            }
             if restart_for_keyframe {
                 continue;
             }
@@ -1149,7 +1168,7 @@ pub fn spawn_desktop_video_streamer(
                 vaapi_low_power = false;
                 continue;
             }
-            if stalled && !direct && backend != EncoderBackend::Software {
+            if !measuring && stalled && !direct && backend != EncoderBackend::Software {
                 warn!(%display_id, "{}", crate::i18n::tr("hardware desktop encoder stalled mid-stream; trying software", "硬件桌面编码器中途卡顿；尝试软件编码"));
                 backend = EncoderBackend::Software;
                 continue;
@@ -1163,7 +1182,7 @@ pub fn spawn_desktop_video_streamer(
                 warn!(%display_id, frames_this_run, "{}", crate::i18n::tr("direct screencopy stopped; trying next capture path", "直通录屏已停止；尝试下一个采集路径"));
                 continue;
             }
-            if frames_this_run == 0 && backend != EncoderBackend::Software {
+            if !measuring && frames_this_run == 0 && backend != EncoderBackend::Software {
                 warn!(
                     display = %display_id,
                     encoder = enc_name,
@@ -1175,7 +1194,7 @@ pub fn spawn_desktop_video_streamer(
             }
             break;
         }
-    });
+    })
 }
 
 /// Frame pacing of an encoded desktop stream, logged every 10 s (compare with the headset's
@@ -1828,6 +1847,7 @@ async fn run_gstreamer_pipewire_capture(
     let mut backend = effective_backend(cfg.backend);
     let mut frame_index: u32 = 1;
     let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
+    let measuring = sender.benchmark_origin.is_some();
     let mut skip_portal_fd = false;
     let mut direct_gst_nvenc = if cfg.device.is_none() && backend == EncoderBackend::Nvenc {
         nvenc_encoder(cfg.codec)
@@ -1855,6 +1875,7 @@ async fn run_gstreamer_pipewire_capture(
     'pipeline_loop: while !*stop_rx.borrow() {
         let pw = match vdisp_mgr.open_pipewire_source(&display_id).await {
             Some(src) => src,
+            None if measuring => return false,
             None => match std::env::var("PICO_PW_NODE")
                 .ok()
                 .and_then(|s| s.parse::<u32>().ok())
@@ -2127,7 +2148,7 @@ async fn run_gstreamer_pipewire_capture(
                 if fallback_screencopy && frame_index == 1 {
                     return true;
                 }
-                if use_fd {
+                if use_fd && !measuring {
                     warn!(display = %display_id, "{}", crate::i18n::tr("GPU PipeWire with portal fd=3 produced 0 frames; retrying direct PipeWire socket", "使用门户 fd=3 的 GPU PipeWire 未输出帧；重试直连 PipeWire 套接字"));
                     skip_portal_fd = true;
                     continue;
@@ -2350,7 +2371,7 @@ async fn run_gstreamer_pipewire_capture(
             Ok(c) => c,
             Err(e) => {
                 let _ = gst_child.kill().await;
-                if backend != EncoderBackend::Software {
+                if !measuring && backend != EncoderBackend::Software {
                     warn!(display = %display_id, encoder = enc_name, err = %e, "{}", crate::i18n::tr("ffmpeg spawn failed; falling back to software", "ffmpeg 启动失败；回退到软件编码"));
                     backend = EncoderBackend::Software;
                     continue;
@@ -2464,7 +2485,7 @@ async fn run_gstreamer_pipewire_capture(
         if restart_for_keyframe {
             continue;
         }
-        if frames_this_run == 0 && use_fd {
+        if frames_this_run == 0 && use_fd && !measuring {
             warn!(
                 display = %display_id,
                 "{}",
@@ -2473,7 +2494,7 @@ async fn run_gstreamer_pipewire_capture(
             skip_portal_fd = true;
             continue;
         }
-        if frames_this_run == 0 && backend != EncoderBackend::Software {
+        if !measuring && frames_this_run == 0 && backend != EncoderBackend::Software {
             warn!(
                 display = %display_id,
                 encoder = enc_name,
