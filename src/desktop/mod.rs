@@ -18,7 +18,7 @@ pub mod nvidia_budget;
 #[cfg(native_desktop)]
 mod native_desktop;
 #[cfg(native_desktop)]
-mod vulkan_nv12;
+pub(crate) mod vulkan_nv12;
 #[cfg(native_desktop)]
 mod gbm;
 #[cfg(any(native_desktop, test))]

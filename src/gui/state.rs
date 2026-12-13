@@ -133,6 +133,7 @@ pub struct Gui {
     pub port_field: NumberFieldState,
     pub vr_w_field: NumberFieldState,
     pub vr_h_field: NumberFieldState,
+    pub bitrate_edit: Option<crate::pages::stream::Bitrate>,
     pub desktop_bitrate_field: NumberFieldState,
     pub wifi_vr_bitrate_field: NumberFieldState,
 
@@ -215,6 +216,7 @@ impl Gui {
             port_field: NumberFieldState::new(Some(DEFAULT_PORT as f64)),
             vr_w_field: NumberFieldState::new(Some(cfg.vr_width as f64)),
             vr_h_field: NumberFieldState::new(Some(cfg.vr_height as f64)),
+            bitrate_edit: None,
             desktop_bitrate_field: NumberFieldState::new(Some(cfg.desktop_bitrate_kbps as f64 / 1000.0)),
             wifi_vr_bitrate_field: NumberFieldState::new(Some(cfg.wireless_vr_initial_kbps() as f64 / 1000.0)),
             cfg,

@@ -215,6 +215,11 @@ fn prefer_screencopy() -> bool {
         })
 }
 
+// Only the Vulkan path can honor explicit NVENC UUIDs. GStreamer still requires automatic selection.
+pub(crate) fn native_nvenc_device(device: Option<&str>) -> bool {
+    device.is_none_or(|id| super::nvidia_budget::parse_nvml_uuid(id).is_some())
+}
+
 // On hybrid NVIDIA laptops niri's PipeWire DMA-BUF path avoids wf-recorder's
 // SHM/NVENC path. Keep explicit capture choices and a compatibility opt-out.
 fn native_desktop_requested() -> bool {
@@ -736,7 +741,7 @@ pub fn spawn_desktop_video_streamer(
         }
         #[cfg(native_desktop)]
         if matches!(capture_source, CaptureSource::Auto | CaptureSource::Screencopy)
-            && cfg.device.is_none() && prefer_native_screencopy(cfg.backend) && !cfg.bit_depth_10
+            && native_nvenc_device(cfg.device.as_deref()) && prefer_native_screencopy(cfg.backend) && !cfg.bit_depth_10
             && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
             && let Some(output) = screencopy_output.as_ref() {
             let name = output.clone();
@@ -1932,7 +1937,7 @@ async fn run_gstreamer_pipewire_capture(
     let (out_w, out_h) = (cfg.width.max(2) & !1, cfg.height.max(2) & !1);
     let mut hdr_test_frame: Option<std::path::PathBuf> = None;
     #[cfg(native_desktop)]
-    let try_native = cfg.device.is_none() && native_desktop_requested()
+    let try_native = native_nvenc_device(cfg.device.as_deref()) && native_desktop_requested()
         && backend == EncoderBackend::Nvenc && !cfg.bit_depth_10 && (package_type.legacy_dynamic || !hdr_test_mode())
         && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
         && physical_output.as_ref().is_some_and(|name| {

@@ -261,6 +261,21 @@ uint32_t nv_formats(const NV_ENCODE_API_FUNCTION_LIST &api, void *session) {
 }
 } // namespace
 
+// Match the CUDA adapter selected by the DRM device's PCI address to
+// VkPhysicalDeviceIDProperties::deviceUUID. Never assume ordinal zero.
+extern "C" bool pico_cuda_device_uuid(const char *pci_id, uint8_t *out) {
+    struct Uuid { char bytes[16]; } uuid{};
+    const Library cuda("libcuda.so.1");
+    const auto init = cuda.symbol<int (*)(unsigned)>("cuInit");
+    const auto device = cuda.symbol<int (*)(int *, const char *)>("cuDeviceGetByPCIBusId");
+    const auto get_uuid = cuda.symbol<int (*)(Uuid *, int)>("cuDeviceGetUuid");
+    int ordinal = -1;
+    if (!init || !device || !get_uuid || init(0) || device(&ordinal, pci_id) ||
+        get_uuid(&uuid, ordinal)) return false;
+    std::memcpy(out, uuid.bytes, sizeof(uuid.bytes));
+    return true;
+}
+
 extern "C" uint32_t pico_nvenc_formats(const char *pci_id) {
     const Library cuda("libcuda.so.1"), nv("libnvidia-encode.so.1");
     const auto init = cuda.symbol<int (*)(unsigned)>("cuInit");
