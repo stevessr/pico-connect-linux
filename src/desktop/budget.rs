@@ -2,7 +2,7 @@
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, DisplayType};
 use crate::session::{MAX_DESKTOP_BITRATE_KBPS, ServerConfig};
 use std::collections::BTreeMap;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 pub const FLOOR: u32 = 4_000; // The GStreamer routes clamp to at least 4 Mbps.
 pub type Rates = BTreeMap<String, u32>;
@@ -115,24 +115,39 @@ pub(crate) fn allocate(mut rates: Rates, cap: u32) -> anyhow::Result<Rates> {
 /// A stop signal alone does not mean the old encoder has shut down. Await
 /// actual worker exits outside the RPC loop (which must keep serving pings).
 /// Even a cancelled replacement cannot remove an earlier worker's barrier.
-#[derive(Default)]
-pub(crate) struct Workers(Vec<(watch::Receiver<bool>, watch::Receiver<()>)>);
+pub(crate) struct Workers {
+    live: Vec<(watch::Receiver<bool>, watch::Receiver<()>)>,
+    failed: mpsc::UnboundedSender<watch::Receiver<bool>>,
+    failures: mpsc::UnboundedReceiver<watch::Receiver<bool>>,
+}
+
+impl Default for Workers {
+    fn default() -> Self {
+        let (failed, failures) = mpsc::unbounded_channel();
+        Self { live: Vec::new(), failed, failures }
+    }
+}
 
 impl Workers {
+    pub(crate) async fn failed(&mut self) -> Option<watch::Receiver<bool>> {
+        self.failures.recv().await
+    }
+
     pub(crate) fn launch(
         &mut self,
         stop: watch::Receiver<bool>,
         start: impl FnOnce() -> tokio::task::JoinHandle<()> + Send + 'static,
     ) {
-        self.0.retain(|(_, done)| done.has_changed().is_ok());
+        self.live.retain(|(_, done)| done.has_changed().is_ok());
         let retiring: Vec<_> = self
-            .0
+            .live
             .iter()
             .filter(|(s, _)| *s.borrow() || s.has_changed().is_err())
             .map(|(_, done)| done.clone())
             .collect();
         let (finished, done) = watch::channel(());
-        self.0.push((stop.clone(), done));
+        self.live.push((stop.clone(), done));
+        let failed = self.failed.clone();
         tokio::spawn(async move {
             for mut worker in retiring {
                 let _ = worker.changed().await;
@@ -143,6 +158,9 @@ impl Workers {
                 }
             }
             drop(finished);
+            if !*stop.borrow() && stop.has_changed().is_ok() {
+                let _ = failed.send(stop);
+            }
         });
     }
 }

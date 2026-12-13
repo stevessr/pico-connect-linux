@@ -986,6 +986,82 @@ impl Drop for PortalDialogGuard {
     }
 }
 
+struct PendingDesktopStream {
+    display_id: String,
+    stream_id: Vec<u8>,
+    vch: u8,
+    tx_ch: Arc<AtomicU8>,
+    kf_tx: mpsc::Sender<()>,
+    enc_cfg: VideoEncoderConfig,
+    pad_right: u32,
+    input_pad: u32,
+    kf_rx: mpsc::Receiver<()>,
+}
+
+struct PendingDesktop {
+    request_id: Vec<u8>,
+    proposal: SessionParam,
+    deadline: tokio::time::Instant,
+    demands: Rates,
+    rates: Rates,
+    streams: Vec<(String, VideoStream)>,
+    videos: Vec<PendingDesktopStream>,
+    audio: Option<PendingAudioStreams>,
+    event_ch: Option<u8>,
+    changes: Vec<(String, u32, u32, u32)>,
+}
+
+impl PendingDesktop {
+    fn channels(&self, ack: &SetStreamingSessionParamResponse, extension: bool)
+        -> anyhow::Result<HashMap<Vec<u8>, u8>>
+    {
+        use anyhow::ensure;
+        ensure!(tokio::time::Instant::now() < self.deadline, "expired");
+        ensure!(ack.result.as_ref().is_some_and(|r| r.result_code == 0), "no explicit success");
+        let sp = ack.session_param.as_ref().ok_or_else(|| anyhow::anyhow!("missing session"))?;
+        ensure!(sp.session_id == self.proposal.session_id, "stale session");
+        ensure!(sp.video_streams.len() == self.proposal.video_streams.len(), "incomplete video set");
+        let mut used = std::collections::HashSet::new();
+        let mut channels = HashMap::new();
+        for stream in &sp.video_streams {
+            ensure!(self.proposal.video_streams.iter().any(|v| v.stream_id == stream.stream_id),
+                "unexpected video ID");
+            ensure!(!extension || stream.package_config.as_ref().is_none_or(|pc|
+                pc.packet_type == PackageType::KDynamicExtension as i32), "packet format mismatch");
+            let cc = stream.connection_config.as_ref().ok_or_else(|| anyhow::anyhow!("missing video binding"))?;
+            ensure!(cc.direction == Direction::KReceive as i32, "wrong video direction");
+            let ch = u8::try_from(cc.channel)?;
+            ensure!(ch != 0 && used.insert(ch), "invalid or duplicate channel");
+            ensure!(channels.insert(stream.stream_id.clone(), ch).is_none(), "duplicate video ID");
+        }
+        let mut audio_ids = std::collections::HashSet::new();
+        for stream in &sp.audio_streams {
+            let local = self.proposal.audio_streams.iter().find(|a| a.stream_id == stream.stream_id)
+                .and_then(|a| a.connection_config.as_ref()).ok_or_else(|| anyhow::anyhow!("unknown audio"))?;
+            let cc = stream.connection_config.as_ref().ok_or_else(|| anyhow::anyhow!("missing audio binding"))?;
+            ensure!(audio_ids.insert(&stream.stream_id), "duplicate audio ID");
+            let expected = if local.direction == Direction::KSend as i32 { Direction::KReceive } else { Direction::KSend };
+            ensure!(cc.direction == expected as i32, "wrong audio direction");
+            let ch = u8::try_from(cc.channel)?;
+            ensure!(ch != 0 && used.insert(ch), "invalid audio channel");
+        }
+        if self.audio.is_some() {
+            ensure!(sp.audio_streams.len() == self.proposal.audio_streams.len(), "missing audio streams");
+        }
+        ensure!(sp.event_streams.len() <= 1, "duplicate event channel");
+        if let Some(event) = sp.event_streams.first() {
+            ensure!(self.proposal.event_streams.iter().any(|e| e.stream_id == event.stream_id), "unknown event stream");
+            let cc = event.connection_config.as_ref().ok_or_else(|| anyhow::anyhow!("missing event binding"))?;
+            let ch = u8::try_from(cc.channel)?;
+            ensure!(cc.direction == Direction::KSendAndReceive as i32 && ch != 0 && used.insert(ch),
+                "invalid event channel");
+        } else {
+            ensure!(self.event_ch.is_none(), "missing new event channel");
+        }
+        Ok(channels)
+    }
+}
+
 struct ActiveStreamGroup {
     stop_tx: watch::Sender<bool>,
     channels: Vec<u8>,
@@ -1074,6 +1150,7 @@ pub struct PeerSession {
     desktop_session_id: Option<Vec<u8>>,
     desktop_event_stream: Option<EventStream>,
     desktop_video_streams: HashMap<String, VideoStream>,
+    pending_desktop: Option<PendingDesktop>,
     desktop_workers: budget::Workers,
     desktop_demands: Rates,
     adaptive_resolutions: HashMap<String, crate::desktop::dynamic_resolution::AdaptiveResolution>,
@@ -1198,6 +1275,7 @@ impl PeerSession {
             desktop_session_id: None,
             desktop_event_stream: None,
             desktop_video_streams: HashMap::new(),
+            pending_desktop: None,
             desktop_workers: Default::default(),
             desktop_demands: Rates::new(),
             adaptive_resolutions: HashMap::new(),
@@ -1468,7 +1546,7 @@ impl PeerSession {
     }
 
     fn release_idle_desktop(&mut self) {
-        if self.active_desktop.is_empty() && self.desktop_control.is_some() {
+        if self.pending_desktop.is_none() && self.active_desktop.is_empty() && self.desktop_control.is_some() {
             self.release_pch_on_disconnect();
             self.input = VirtualInputDevice::inactive();
             self.cursor_observer = None;
@@ -2002,6 +2080,15 @@ impl PeerSession {
                     self.dpvr_param_retry_at = None;
                     self.resend_dpvr_session_param().await;
                 }
+                _ = async {
+                    match &self.pending_desktop {
+                        Some(plan) => tokio::time::sleep_until(plan.deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => self.cancel_desktop_plan("Desktop channel acknowledgement timed out"),
+                Some(stopped) = self.desktop_workers.failed() => {
+                    self.desktop_worker_failed(stopped);
+                }
                 _ = keepalive_tick.tick() => {
                     if self.peer_connected {
                         let req = KeepAliveReq {
@@ -2021,6 +2108,7 @@ impl PeerSession {
                     }
                 }
                 Ok(()) = shared_monitors.changed() => {
+                    self.cancel_desktop_plan("Shared displays changed");
                     // The user (re)chose the monitors to share: update the headset's list.
                     if self.app_connected && !self.displays.is_empty() {
                         let ev = UpdateDisplayLayoutEvent {
@@ -4580,6 +4668,7 @@ impl PeerSession {
                 require_control!(SteamVr, req, STOP_STEAMVR_STREAMING_RESP, StopSteamVrStreamingResponse);
                 info!("{}", crate::i18n::tr("StopSteamVRStreamingRequest", "收到 StopSteamVRStreamingRequest 停止 VR 串流请求"));
                 // Keep the headset audio streams open for the switch back to desktop.
+                self.cancel_desktop_plan("VR mode changed");
                 self.stop_vr_streaming_keep_audio(true);
                 self.announce_dp_mode(false).await;
                 if let Some(session_id) = self.desktop_session_id.clone() {
@@ -4835,6 +4924,10 @@ impl PeerSession {
                         "{}",
                         crate::i18n::tr("HMD SetStreamingSessionParamResponse", "收到头显 SetStreamingSessionParamResponse")
                     );
+                    if resp.content_type == StreamingContentType::KStreamingContentDesktop as i32 {
+                        self.accept_desktop_ack(&resp).await?;
+                        return Ok(());
+                    }
                     if resp.content_type == StreamingContentType::KStreamingContentSteamVrApp as i32
                         && self.cfg.dpvr_mode
                         && self.active_vr.is_some()
@@ -4891,6 +4984,7 @@ impl PeerSession {
                                     "{}", crate::i18n::tr("HMD remote VideoStream channel", "头显远端 VideoStream 通道")
                                 );
                                 if remote_ch > 0
+                                    && !self.desktop_video_streams.values().any(|d| d.stream_id == vs.stream_id)
                                     && let Some((tx_ch, kf_tx)) =
                                         self.video_tx_channels.get(&vs.stream_id)
                                 {
@@ -5271,11 +5365,16 @@ impl PeerSession {
     }
 
     fn desktop_plan(&self, requested: &[DisplayStreamingParam]) -> anyhow::Result<(Rates, Rates)> {
+        anyhow::ensure!(self.pending_desktop.is_none(), "Desktop channel negotiation in progress");
+        let visible = self.displays_for_hmd(&self.displays);
         let mut demands = self.desktop_demands.clone();
         let mut seen = std::collections::HashSet::new();
         for p in requested {
             anyhow::ensure!(seen.insert(&p.display_id), "Duplicate desktop stream ID: {}", p.display_id);
-            let display = self.displays.iter().find(|d| d.display_id == p.display_id);
+            let display = visible.iter().find(|d| d.connected && d.display_id == p.display_id);
+            let synthetic = self.displays.is_empty() && p.display_id == "1"
+                && self.cfg.capture_source == crate::media::encoder::CaptureSource::TestPattern;
+            anyhow::ensure!(display.is_some() || synthetic, "Unavailable desktop output {}", p.display_id);
             let host = self.cfg.display_target_kbps(display);
             // USB keeps the lower headset/link ceiling. A TCP request cannot
             // silently replace a configured per-output target or its default.
@@ -5319,6 +5418,7 @@ impl PeerSession {
     }
 
     fn reconcile_desktop_outputs(&mut self, displays: &[DisplayInfo]) {
+        if self.displays == displays { return; }
         let removed: Vec<_> = self.displays.iter().filter(|old| {
             !displays.iter().any(|new| new.connected && new.display_id == old.display_id
                 && budget::output_key(old) == budget::output_key(new))
@@ -5342,17 +5442,6 @@ impl PeerSession {
         let mut applied_params = Vec::new();
         let mut new_video_streams: Vec<(String, VideoStream)> = Vec::new();
 
-        struct PendingDesktopStream {
-            display_id: String,
-            stream_id: Vec<u8>,
-            vch: u8,
-            tx_ch: Arc<AtomicU8>,
-            kf_tx: mpsc::Sender<()>,
-            enc_cfg: VideoEncoderConfig,
-            pad_right: u32,
-            input_pad: u32,
-            kf_rx: mpsc::Receiver<()>,
-        }
         let mut pending_videos: Vec<PendingDesktopStream> = Vec::new();
 
         // On Wayland, trigger physical monitor ScreenCast portal in the background if not already
@@ -5379,9 +5468,8 @@ impl PeerSession {
 
         let params: Vec<DisplayStreamingParam> = if requested.is_empty() {
             vec![DisplayStreamingParam {
-                display_id: self
-                    .displays
-                    .first()
+                display_id: self.displays_for_hmd(&self.displays)
+                    .iter().find(|d| d.connected)
                     .map(|d| d.display_id.clone())
                     .unwrap_or_else(|| "1".to_string()),
                 resolution: Some(Resolution {
@@ -5407,7 +5495,7 @@ impl PeerSession {
             Some(plan) => plan,
             None => self.desktop_plan(&params)?,
         };
-        if self.active_desktop.is_empty() { self.open_desktop_input(); }
+
         let total_desktop_displays = rates.len();
 
         for p in &params {
@@ -5575,7 +5663,7 @@ impl PeerSession {
                     }
                 };
                 self.channel_roles.insert(ch, ChannelRole::VrEventStream);
-                self.desktop_event_channel = Some(ch);
+
                 let es = EventStream {
                     stream_id: Uuid::new_v4().to_string().into_bytes(),
                     connection_config: Some(ConnectionConfig {
@@ -5589,10 +5677,8 @@ impl PeerSession {
                 (es, Some(ch))
             };
 
-        let session_id = self
-            .desktop_session_id
-            .get_or_insert_with(|| Uuid::new_v4().to_string().into_bytes())
-            .clone();
+        let session_id = self.desktop_session_id.clone()
+            .unwrap_or_else(|| Uuid::new_v4().to_string().into_bytes());
 
         // Build complete active desktop VideoStream list (existing + newly requested displays)
         let mut all_video_streams = Vec::new();
@@ -5647,17 +5733,97 @@ impl PeerSession {
             return Err(e);
         }
 
-        self.desktop_event_stream = Some(desktop_event_stream);
-        for p in &params {
+        // The Start/Change reply acknowledges negotiation, not channel binding.
+        // Keep serving the previous streams until the matching switch ACK.
+        self.pending_desktop = Some(PendingDesktop {
+            request_id: set_req.request_id,
+            proposal: set_req.session_param.unwrap(),
+            deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+            demands, rates, streams: new_video_streams, videos: pending_videos,
+            audio: pending_audio, event_ch: newly_allocated_dev_ch, changes: Vec::new(),
+        });
+        Ok(applied_params)
+    }
+
+    fn desktop_worker_failed(&mut self, stopped: watch::Receiver<bool>) {
+        // A completion can race with a replacement for the very same display.
+        let Some(id) = self.active_desktop.iter().find_map(|(id, group)| {
+            group.stop_tx.subscribe().same_channel(&stopped).then(|| id.clone())
+        }) else { return; };
+        push_runtime_log(&self.status, format!("Desktop capture exited for {id}; releasing budget"));
+        self.stop_desktop_video_only(Some(&[id]));
+        self.release_idle_desktop();
+    }
+
+    fn cancel_desktop_plan(&mut self, reason: &str) {
+        let Some(plan) = self.pending_desktop.take() else { return; };
+        for video in plan.videos { self.channel_roles.remove(&video.vch); }
+        if let Some(ch) = plan.event_ch { self.channel_roles.remove(&ch); }
+        if let Some(audio) = plan.audio { self.rollback_pending_audio(&audio); }
+        push_runtime_log(&self.status, reason);
+        self.release_idle_desktop();
+    }
+
+    async fn accept_desktop_ack(&mut self, resp: &SetStreamingSessionParamResponse) -> anyhow::Result<()> {
+        let Some(plan) = &self.pending_desktop else { return Ok(()); };
+        if resp.request_id != plan.request_id { return Ok(()); }
+        let channels = match plan.channels(resp, self.cfg.uses_experimental_1067_extension(
+            self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
+        )) {
+            Ok(channels) => channels,
+            Err(e) => {
+                self.cancel_desktop_plan(&format!("Desktop negotiation rejected: {e}"));
+                return Ok(());
+            }
+        };
+        // Existing streams keep their remote channel throughout negotiation.
+        // Reject a remap instead of letting a still-running producer target a
+        // newly assigned screen, even for one frame.
+        for (sid, &ch) in &channels {
+            if let Some((tx, _)) = self.video_tx_channels.get(sid)
+                && tx.load(Ordering::Relaxed) != ch
+            {
+                self.cancel_desktop_plan("Unexpected desktop channel reassignment");
+                return Ok(());
+            }
+        }
+        let plan = self.pending_desktop.take().unwrap();
+        for video in &plan.videos {
+            video.tx_ch.store(channels[&video.stream_id], Ordering::Relaxed);
+        }
+        self.commit_desktop(plan).await?;
+        let sp = resp.session_param.as_ref().unwrap();
+        for audio in &sp.audio_streams { self.bind_speaker_channel(audio); }
+        if let Some(event) = sp.event_streams.first().and_then(|e| e.connection_config.as_ref()) {
+            self.remote_event_channel = Some(event.channel as u8);
+        }
+        Ok(())
+    }
+
+    async fn commit_desktop(&mut self, plan: PendingDesktop) -> anyhow::Result<()> {
+        let PendingDesktop { proposal, demands, rates, streams: new_video_streams,
+            videos: pending_videos, audio: pending_audio, event_ch, changes, .. } = plan;
+        self.desktop_session_id = Some(proposal.session_id);
+        self.desktop_event_stream = proposal.event_streams.into_iter().next();
+        if let Some(ch) = event_ch { self.desktop_event_channel = Some(ch); }
+        if self.active_desktop.is_empty() { self.open_desktop_input(); }
+        for p in &pending_videos {
             if let Some(prev) = self.active_desktop.remove(&p.display_id) {
                 prev.stop_desktop();
                 for ch in prev.channels { self.channel_roles.remove(&ch); }
             }
             if let Some(old) = self.desktop_video_streams.remove(&p.display_id) {
-                self.video_tx_channels.remove(&old.stream_id);
+                if let Some((ch, _)) = self.video_tx_channels.remove(&old.stream_id) {
+                    self.sender.clear_desktop_channel(ch.swap(0, Ordering::Relaxed));
+                }
             }
         }
         self.apply_desktop_rates(&rates)?;
+        for (id, width, height, fps) in changes {
+            self.adaptive_resolutions.insert(id.clone(),
+                crate::desktop::dynamic_resolution::AdaptiveResolution::new((width,height),Instant::now()));
+            self.restart_active_desktop_stream(&id, width, height, fps, rates[&id]);
+        }
         self.desktop_demands = demands;
         for (disp_id, vs) in new_video_streams {
             self.desktop_video_streams.insert(disp_id, vs);
@@ -5712,12 +5878,12 @@ impl PeerSession {
         self.app_connected = true;
         self.update_connected_status();
         push_runtime_log(&self.status, "Desktop streaming started");
-        Ok(applied_params)
+        Ok(())
     }
 
     fn adapt_desktop_resolution(&mut self) {
         use crate::desktop::dynamic_resolution::{Pressure, ladder, network_pressure};
-        if !self.cfg.desktop_dynamic_resolution || !self.app_connected || self.active_vr.is_some() {
+        if self.pending_desktop.is_some() || !self.cfg.desktop_dynamic_resolution || !self.app_connected || self.active_vr.is_some() {
             return;
         }
         let now=Instant::now();
@@ -6119,6 +6285,7 @@ impl PeerSession {
     }
 
     async fn handle_set_display_mode(&mut self, req: SetDisplayResolutionRequest, requested_fps: Option<u32>) -> SetDisplayResolutionResponse {
+        self.cancel_desktop_plan("Desktop topology or mode changed");
         let Some(r) = req.resolution.filter(|r| {
             r.width.is_finite()
                 && r.height.is_finite()
@@ -6332,6 +6499,11 @@ impl PeerSession {
             if let Some(res) = applied_param.resolution.as_mut() {
                 res.width = geometry.render_width as f32;
             }
+            if let Some(plan) = &mut self.pending_desktop {
+                plan.changes.push((p.display_id.clone(), width, height, fps));
+                applied.push(applied_param);
+                continue;
+            }
             self.adaptive_resolutions.insert(p.display_id.clone(),crate::desktop::dynamic_resolution::AdaptiveResolution::new((width,height),Instant::now()));
             anyhow::ensure!(self.restart_active_desktop_stream(&p.display_id, width, height, fps, bitrate).is_some(),
                 "Desktop stream {} unavailable", p.display_id);
@@ -6345,6 +6517,7 @@ impl PeerSession {
         &mut self,
         content_type: StreamingContentType,
     ) -> anyhow::Result<()> {
+        self.cancel_desktop_plan("VR mode changed");
         self.input.reset_joystick_scroll();
         self.stop_vr_streaming();
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -6998,7 +7171,19 @@ impl PeerSession {
     /// `None`) while preserving the desktop `session_id`, `audio_streams`, and `event_stream` so
     /// subsequent `StartDisplayStreamingRequest` calls within the same headset connection never
     /// fail with `268436501: Invalid Stream ID`.
+    fn retire_desktop_channel(&mut self, id: &str) {
+        if let Some(encoder) = self.active_desktop.get(id).and_then(|g| g.desktop_encoder.as_ref()) {
+            encoder.retire();
+        }
+        if let Some(vs) = self.desktop_video_streams.remove(id)
+            && let Some((ch, _)) = self.video_tx_channels.remove(&vs.stream_id)
+        {
+            self.sender.clear_desktop_channel(ch.swap(0, Ordering::Relaxed));
+        }
+    }
+
     fn stop_desktop_video_only(&mut self, display_ids: Option<&[String]>) {
+        self.cancel_desktop_plan("Desktop topology or mode changed");
         let mut stopped_any = false;
         match display_ids {
             Some(ids) => {
@@ -7006,9 +7191,7 @@ impl PeerSession {
                     self.desktop_demands.remove(id);
                     self.adaptive_resolutions.remove(id);
                     self.input.clear_display_stream_x_scale(id);
-                    if let Some(vs) = self.desktop_video_streams.remove(id) {
-                        self.video_tx_channels.remove(&vs.stream_id);
-                    }
+                    self.retire_desktop_channel(id);
                     if let Some(grp) = self.active_desktop.remove(id) {
                         grp.stop_desktop();
                         for ch in grp.channels {
@@ -7022,8 +7205,8 @@ impl PeerSession {
                 self.desktop_demands.clear();
                 self.adaptive_resolutions.clear();
                 self.input.clear_all_display_stream_x_scales();
-                for (_, vs) in self.desktop_video_streams.drain() {
-                    self.video_tx_channels.remove(&vs.stream_id);
+                for id in self.desktop_video_streams.keys().cloned().collect::<Vec<_>>() {
+                    self.retire_desktop_channel(&id);
                 }
                 for (_, grp) in self.active_desktop.drain() {
                     grp.stop_desktop();
@@ -7061,6 +7244,7 @@ impl PeerSession {
     }
 
     fn stop_desktop_streaming(&mut self) {
+        self.cancel_desktop_plan("Desktop topology or mode changed");
         self.desktop_demands.clear();
         self.adaptive_resolutions.clear();
         self.adaptive_resolution_last_change=None;
@@ -7075,8 +7259,8 @@ impl PeerSession {
         }
         self.desktop_event_stream = None;
         self.desktop_session_id = None;
-        for (_, vs) in self.desktop_video_streams.drain() {
-            self.video_tx_channels.remove(&vs.stream_id);
+        for id in self.desktop_video_streams.keys().cloned().collect::<Vec<_>>() {
+            self.retire_desktop_channel(&id);
         }
         if !self.active_desktop.is_empty() {
             for (_, grp) in self.active_desktop.drain() {
@@ -7687,6 +7871,102 @@ mod refresh_cap_tests {
         (session, client, rx)
     }
 
+    fn desktop_ack(s: &PeerSession) -> SetStreamingSessionParamResponse {
+        let plan = s.pending_desktop.as_ref().unwrap();
+        let mut sp = plan.proposal.clone();
+        for (i, stream) in sp.video_streams.iter_mut().enumerate() {
+            let cc = stream.connection_config.as_mut().unwrap();
+            cc.direction = Direction::KReceive as i32;
+            cc.channel = s.video_tx_channels.get(&stream.stream_id)
+                .map_or(20 + i as u32, |(ch, _)| ch.load(Ordering::Relaxed) as u32);
+        }
+        for (i, stream) in sp.audio_streams.iter_mut().enumerate() {
+            if let Some(cc) = &mut stream.connection_config {
+                cc.channel = 50 + i as u32;
+                cc.direction = if cc.direction == Direction::KSend as i32 {
+                    Direction::KReceive as i32
+                } else { Direction::KSend as i32 };
+            }
+        }
+        sp.audio_streams.retain(|a| a.connection_config.is_some());
+        sp.event_streams[0].connection_config.as_mut().unwrap().channel = 60;
+        SetStreamingSessionParamResponse {
+            request_id: plan.request_id.clone(),
+            result: ok_result(),
+            session_param: Some(sp),
+            content_type: StreamingContentType::KStreamingContentDesktop as i32,
+        }
+    }
+
+    async fn deliver_ack(s: &mut PeerSession, ack: &SetStreamingSessionParamResponse) {
+        let kind = event_types::SET_STREAMING_SESSION_PARAM_RESP;
+        s.dispatch_switch_event(kind, &make_event_message(kind, ack), None, 1).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn desktop_budget_ack_rejects_partial_stale_duplicate_and_late_replies() {
+        let (mut s, _client, _rx) = loopback_stereo().await;
+        s.cfg.capture_source = crate::media::encoder::CaptureSource::TestPattern;
+        s.remote_switch_channel = Some(1);
+        let param = DisplayStreamingParam { display_id: "1".into(), ..Default::default() };
+        let roles = s.channel_roles.len();
+        for case in 0..8 {
+            s.start_desktop_streaming(std::slice::from_ref(&param)).await.unwrap();
+            let mut ack = desktop_ack(&s);
+            assert!(s.active_desktop.is_empty() && s.desktop_demands.is_empty());
+            assert!(s.start_desktop_streaming(std::slice::from_ref(&param)).await.is_err());
+            let sp = ack.session_param.as_mut().unwrap();
+            match case {
+                0 => ack.result = err_result(-1, "rejected"),
+                1 => sp.video_streams.clear(),
+                2 => sp.session_id.clear(),
+                3 => sp.video_streams[0].connection_config.as_mut().unwrap().direction = Direction::KSend as i32,
+                4 => sp.video_streams[0].connection_config.as_mut().unwrap().channel = 60,
+                5 => s.pending_desktop.as_mut().unwrap().deadline = tokio::time::Instant::now(),
+                6 => s.stop_desktop_video_only(None),
+                _ => {
+                    ack.request_id.clear();
+                    deliver_ack(&mut s, &ack).await;
+                    assert!(s.pending_desktop.is_some());
+                    s.stop_desktop_streaming();
+                }
+            }
+            deliver_ack(&mut s, &ack).await;
+            assert!(s.pending_desktop.is_none() && s.active_desktop.is_empty());
+            assert_eq!(s.channel_roles.len(), roles);
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_budget_usb_ack_keeps_the_peer_ceiling() {
+        let (ctrl, mut requests) = mpsc::channel(10);
+        let (video, _rx) = mpsc::channel(2);
+        let sender = PeerSender::new(ctrl, video, "usb".into(), true);
+        let mut s = PeerSession::new(ServerConfig::default(), sender, VrTrackingHub::new());
+        s.cfg.capture_source = crate::media::encoder::CaptureSource::TestPattern;
+        s.remote_switch_channel = Some(1);
+        s.active_audio_streams.push(Default::default());
+        s.app_connected = true;
+        let kind = event_types::START_DISPLAY_STREAMING_REQ;
+        let req = StartDisplayStreamingRequest {
+            request_id: "usb".into(),
+            streaming_params: vec![DisplayStreamingParam {
+                display_id: "1".into(), bitrate_kbps: 12_000, ..Default::default()
+            }],
+        };
+        s.dispatch_switch_event(kind, &make_event_message(kind, &req), None, 1).await.unwrap();
+        let packet = requests.recv().await.unwrap();
+        let em = EventMessage::decode(packet.payload).unwrap();
+        let sent = SetStreamingSessionParamRequest::decode(em.contents.as_slice()).unwrap();
+        assert_eq!(sent.session_param.unwrap().connection_type, ConnectionType::KConnectionUsb as i32);
+        let ack = desktop_ack(&s);
+        assert_eq!(ack.request_id, sent.request_id);
+        assert!(s.desktop_demands.is_empty());
+        deliver_ack(&mut s, &ack).await;
+        assert_eq!(s.desktop_demands["1"], 12_000);
+        s.stop_desktop_streaming();
+    }
+
     #[tokio::test]
     async fn desktop_budget_two_three_two_and_failed_replacement() {
         let (mut session, _client, _rx) = loopback_stereo().await;
@@ -7712,9 +7992,27 @@ mod refresh_cap_tests {
             .collect::<Rates>();
         let applied = session.start_desktop_streaming(&[param("1"), param("2")]).await.unwrap();
         assert_eq!(applied.iter().map(|p| p.bitrate_kbps).collect::<Vec<_>>(), [24_000, 12_000]);
+        let ack = desktop_ack(&session);
+        deliver_ack(&mut session, &ack).await;
         let initial = rates(&session);
+        let old = session.active_desktop["1"].stop_tx.subscribe();
+        session.start_desktop_streaming(&[param("1")]).await.unwrap();
+        let mut rejected = desktop_ack(&session);
+        rejected.result = err_result(-1, "rejected");
+        deliver_ack(&mut session, &rejected).await;
+        assert!(!*old.borrow());
+        assert_eq!(rates(&session), initial);
+        assert!(session.start_desktop_streaming(&[param("missing")]).await.is_err());
         let id = session.desktop_video_streams["1"].stream_id.clone();
         let applied = session.change_desktop_streaming_params(&[param("3"), param("1")]).await.unwrap();
+        assert_eq!(rates(&session), initial);
+        deliver_ack(&mut session, &ack).await;
+        assert_eq!(rates(&session), initial);
+        let next = desktop_ack(&session);
+        deliver_ack(&mut session, &next).await;
+        deliver_ack(&mut session, &next).await;
+        assert!(*old.borrow());
+        session.desktop_worker_failed(old);
         let three = rates(&session);
         assert_eq!(three.values().sum::<u32>(), 36_000);
         assert_eq!(applied[0].bitrate_kbps as u32, three["3"]);
@@ -7734,6 +8032,16 @@ mod refresh_cap_tests {
         assert_eq!(rates(&session), initial);
         assert_eq!(session.desktop_video_streams["1"].stream_id, id);
         assert_eq!(session.active_desktop.len(), 2);
+        let (worker_tx, worker_rx) = watch::channel(false);
+        let group = session.active_desktop.get_mut("2").unwrap();
+        group.stop_tx.send_replace(true);
+        group.stop_tx = worker_tx;
+        session.desktop_workers.launch(worker_rx, || tokio::spawn(async {}));
+        let failed = tokio::time::timeout(Duration::from_secs(2), session.desktop_workers.failed())
+            .await.unwrap().unwrap();
+        session.desktop_worker_failed(failed);
+        assert_eq!(rates(&session)["1"], 36_000);
+        assert!(!session.desktop_demands.contains_key("2"));
         session.stop_desktop_video_only(None);
         assert!(session.desktop_demands.is_empty());
     }
@@ -7785,6 +8093,48 @@ mod refresh_cap_tests {
                 panic!("no fresh IDR");
             };
             tokio::time::timeout(Duration::from_secs(5), read).await.unwrap();
+        }
+        // Exercise the real switch entry point while libx264 continues sending
+        // on the old channel. Neither a pending nor a negative ACK may stop it.
+        session.remote_switch_channel = Some(1);
+        session.app_connected = true;
+        session.active_audio_streams.push(Default::default());
+        session.displays.push(DisplayInfo {
+            display_id: "test".into(), display_name: "DP-1".into(), connected: true,
+            display_type: DisplayType::KDisplayTypePhysical as i32, ..Default::default()
+        });
+        session.desktop_demands.insert("test".into(), 5_000);
+        session.adaptive_resolutions.insert("test".into(),
+            crate::desktop::dynamic_resolution::AdaptiveResolution::new((320,240), Instant::now()));
+        let req = StartDisplayStreamingRequest {
+            request_id: "replace".into(),
+            streaming_params: vec![DisplayStreamingParam {
+                display_id: "test".into(), bitrate_kbps: 6_000, frame_rate: 15, ..Default::default()
+            }],
+        };
+        let kind = event_types::START_DISPLAY_STREAMING_REQ;
+        session.dispatch_switch_event(kind, &make_event_message(kind, &req), None, 1).await.unwrap();
+        let mut reject = desktop_ack(&session);
+        reject.result = err_result(-1, "rejected");
+        for reject_now in [false, true] {
+            if reject_now { deliver_ack(&mut session, &reject).await; }
+            let read = async {
+                let mut frames = 0;
+                while frames < 3 {
+                    let channel = client.read_u8().await.unwrap();
+                    let len = client.read_u32().await.unwrap() as usize;
+                    let mut bytes = vec![0; len];
+                    client.read_exact(&mut bytes).await.unwrap();
+                    if channel == 1 { continue; }
+                    assert_eq!(channel, 9);
+                    let (header, _) = PicoDynamicHeader::parse_versioned(&bytes, format.legacy_dynamic).unwrap();
+                    assert!(header.frame_index > previous);
+                    previous = header.frame_index;
+                    frames += 1;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), read).await.unwrap();
+            assert_eq!(session.desktop_video_streams["test"].stream_id, id);
         }
         session.stop_desktop_video_only(None);
     }
