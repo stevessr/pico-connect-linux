@@ -305,10 +305,19 @@ pub fn spawn_steamvr_driver_bridge(
     hub: Arc<VrTrackingHub>,
     haptic_tx: broadcast::Sender<ControllerVibrationEvent>,
     driver_connected_tx: watch::Sender<bool>,
+    stop_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_bridge_at(bridge_socket_path(), hub, haptic_tx, driver_connected_tx, stop_rx)
+}
+
+pub(crate) fn spawn_bridge_at(
+    sock_path: PathBuf,
+    hub: Arc<VrTrackingHub>,
+    haptic_tx: broadcast::Sender<ControllerVibrationEvent>,
+    driver_connected_tx: watch::Sender<bool>,
     mut stop_rx: watch::Receiver<bool>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let sock_path = bridge_socket_path();
         let _ = std::fs::remove_file(&sock_path);
         let listener = match UnixListener::bind(&sock_path) {
             Ok(l) => l,
@@ -323,9 +332,12 @@ pub fn spawn_steamvr_driver_bridge(
         info!(path = %sock_path.display(), "{}", crate::i18n::tr("SteamVR OpenVR driver bridge socket listening", "SteamVR OpenVR 驱动桥接套接字正在监听"));
 
         let conn_gen = Arc::new(AtomicU64::new(0));
+        let mut clients = tokio::task::JoinSet::new();
+        let (stop_clients, _) = watch::channel(false);
 
         loop {
             tokio::select! {
+                Some(_) = clients.join_next(), if !clients.is_empty() => {}
                 res = stop_rx.changed() => {
                     if res.is_err() || *stop_rx.borrow() {
                         break;
@@ -341,9 +353,9 @@ pub fn spawn_steamvr_driver_bridge(
                             let hap_c = haptic_tx.clone();
                             let conn_tx = driver_connected_tx.clone();
                             let gen_c = Arc::clone(&conn_gen);
-                            let mut conn_stop = stop_rx.clone();
+                            let mut conn_stop = stop_clients.subscribe();
 
-                            tokio::spawn(async move {
+                            clients.spawn(async move {
                                 let (mut reader, mut writer) = stream.into_split();
                                 // Reader task: receive haptic vibration commands from SteamVR
                                 let hub_status = Arc::clone(&hub_c);
@@ -499,13 +511,15 @@ pub fn spawn_steamvr_driver_bridge(
                                                 std::mem::size_of::<BridgeTrackingPacket>(),
                                             )
                                         };
-                                        if writer.write_all(bytes).await.is_err() {
-                                            break;
+                                        tokio::select! {
+                                            _ = conn_stop.wait_for(|stop| *stop) => break,
+                                            res = writer.write_all(bytes) => if res.is_err() { break; },
                                         }
                                     }
                                 }
 
                                 h_reader.abort();
+                                let _ = h_reader.await;
                                 if gen_c.load(Ordering::Acquire) == my_gen {
                                     let _ = conn_tx.send(false);
                                     hub_c.set_dp_driver_status(None);
@@ -521,6 +535,9 @@ pub fn spawn_steamvr_driver_bridge(
                 }
             }
         }
+        // Even an accept error must retire clients before the shared hub is reused.
+        stop_clients.send_replace(true);
+        while clients.join_next().await.is_some() {}
         let _ = driver_connected_tx.send(false);
         if let Some(id) = bound_id
             && std::fs::metadata(&sock_path)
@@ -531,7 +548,7 @@ pub fn spawn_steamvr_driver_bridge(
             let _ = std::fs::remove_file(&sock_path);
         }
         debug!("{}", crate::i18n::tr("SteamVR driver bridge stopped", "SteamVR 驱动桥接服务已停止"));
-    });
+    })
 }
 
 /// Memory-mapped reader for Vulkan captured SteamVR stereo frames (`vr-frames.shm`).

@@ -130,8 +130,13 @@ async fn preempt_sessions(sessions: &mut Vec<ActiveSession>) {
         let _ = session.stop_tx.send(true);
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    for session in sessions.drain(..) {
-        let _ = tokio::time::timeout_at(deadline, session.join).await;
+    for mut session in sessions.drain(..) {
+        // Dropping a timed-out JoinHandle detaches a session that can still
+        // spawn a receiver against the next service's socket path.
+        if tokio::time::timeout_at(deadline, &mut session.join).await.is_err() {
+            session.join.abort();
+            let _ = session.join.await;
+        }
     }
 }
 
@@ -482,20 +487,42 @@ pub struct RuntimeHandle {
     live_cfg: Arc<RwLock<ServerConfig>>,
     edge_portal: Mutex<Option<PchPortalHandle>>,
     stop_tx: watch::Sender<bool>,
+    service_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl RuntimeHandle {
+    /// Resolve after the listener, active sessions and virtual displays have drained.
+    pub async fn shutdown(mut self) -> anyhow::Result<()> {
+        if let Some(displays) = self.signal_stop() {
+            self.service_tasks.push(displays);
+        }
+        // A failing worker must not detach the remaining socket owners.
+        let mut result = Ok(());
+        for task in self.service_tasks.drain(..) {
+            result = result.and(task.await);
+        }
+        let encoded = self.vr_hub.stop_encoded_receiver().await;
+        result?;
+        encoded?;
+        Ok(())
+    }
+
     pub fn stop(&self) {
-        let already_stopped = *self.stop_tx.borrow();
-        let _ = self.stop_tx.send(true);
+        drop(self.signal_stop());
+    }
+
+    fn signal_stop(&self) -> Option<tokio::task::JoinHandle<()>> {
+        if self.stop_tx.send_replace(true) {
+            return None; // Drop must not close displays twice.
+        }
         self.set_edge_capture(None);
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let displays = tokio::runtime::Handle::try_current().ok().map(|rt| {
             let mgr = self.vdisp_mgr.clone();
             rt.spawn(async move {
                 mgr.close_all().await;
-            });
-        }
-        if !already_stopped && let Ok(mut st) = self.status.write() {
+            })
+        });
+        if let Ok(mut st) = self.status.write() {
             st.running = false;
             if let Some(peer) = &st.connected_peer {
                 self.vr_hub.release(peer.session_id);
@@ -523,6 +550,7 @@ impl RuntimeHandle {
                 "PICO Connect 服务已停止",
             ));
         }
+        displays
     }
 
     pub fn send_tracking_cmd(&self, cmd: TrackingControlCmd) {
@@ -685,6 +713,12 @@ pub async fn start_server_runtime(
     vr_hub: Arc<VrTrackingHub>,
     status: Arc<RwLock<RuntimeState>>,
 ) -> anyhow::Result<RuntimeHandle> {
+    // Reserve the endpoint before probing devices, changing driver settings
+    // or spawning the IPC/discovery stack. A failed bind has no side effects.
+    let listener = TcpListener::bind(("0.0.0.0", bind_port)).await
+        .map_err(|e| anyhow::Error::new(e).context(format!("TCP :{bind_port}")))?;
+    let local_port = listener.local_addr()?.port();
+
     let mut cfg = cfg;
     // Keep saved GUI preferences intact; enforce the selected legacy profile on the runtime copy.
     cfg.restrict_protocol_features(None);
@@ -849,8 +883,9 @@ pub async fn start_server_runtime(
         });
     }
 
+    let mut service_tasks = Vec::new();
     if let Some(ipc_path) = vr_ipc_socket {
-        vr_hub.spawn_ipc_server(ipc_path, stop_rx.clone());
+        service_tasks.push(vr_hub.spawn_ipc_server(ipc_path, stop_rx.clone()));
     }
 
     // Ensure SteamVR OpenVR driver (`driver_pico_linux.so`) is installed, registered in
@@ -872,12 +907,12 @@ pub async fn start_server_runtime(
 
     // Start SteamVR OpenVR driver bridge socket (`~/.local/share/pico-connect-linux/vr-bridge.sock`)
     let (driver_conn_tx, mut driver_conn_rx) = watch::channel(false);
-    spawn_steamvr_driver_bridge(
+    service_tasks.push(spawn_steamvr_driver_bridge(
         Arc::clone(&vr_hub),
         haptic_tx.clone(),
         driver_conn_tx,
         stop_rx.clone(),
-    );
+    ));
     {
         let st_c = Arc::clone(&status);
         let cmd_c = tracking_cmd_tx.clone();
@@ -912,9 +947,6 @@ pub async fn start_server_runtime(
         });
     }
 
-    // Bind main TCP listener
-    let listener = TcpListener::bind(("0.0.0.0", bind_port)).await?;
-    let local_port = listener.local_addr()?.port();
     info!(
         port = local_port,
         service_id = %cfg.service_id,
@@ -1008,7 +1040,7 @@ pub async fn start_server_runtime(
             None
         };
 
-    let handle = RuntimeHandle {
+    let mut handle = RuntimeHandle {
         status: Arc::clone(&status),
         vr_hub: Arc::clone(&vr_hub),
         vdisp_mgr: vdisp_mgr.clone(),
@@ -1019,9 +1051,10 @@ pub async fn start_server_runtime(
         live_cfg: Arc::clone(&live_cfg),
         edge_portal: Mutex::new(auto_pch_handle),
         stop_tx: stop_tx.clone(),
+        service_tasks,
     };
 
-    tokio::spawn(async move {
+    handle.service_tasks.push(tokio::spawn(async move {
         let dialed_peers = Arc::new(Mutex::new(HashSet::<SocketAddr>::new()));
         let tcp_reconnect_registry = TcpReconnectRegistry::new();
         let (tcp_ready_tx, mut tcp_ready_rx) =
@@ -1285,7 +1318,7 @@ pub async fn start_server_runtime(
                 }
             }
         }
-    });
+    }));
 
     Ok(handle)
 }
@@ -1293,6 +1326,53 @@ pub async fn start_server_runtime(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn restart_shutdown_releases_ipc_and_bridge_before_rebinding() {
+        use tokio::net::UnixStream;
+        use crate::vr::steamvr_bridge::spawn_bridge_at;
+
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&root).unwrap();
+        let ipc = root.join("ipc");
+        let bridge = root.join("bridge");
+        let hub = VrTrackingHub::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..2 {
+                let (stop_tx, stop) = watch::channel(false);
+                let (driver_tx, mut connected) = watch::channel(false);
+                let (haptic_tx, _) = broadcast::channel(1);
+                let cfg = ServerConfig::default();
+                let handle = RuntimeHandle {
+                    status: Default::default(),
+                    vr_hub: hub.clone(),
+                    vdisp_mgr: VirtualDisplayManager::new(),
+                    service_tasks: vec![
+                        hub.spawn_ipc_server(ipc.clone(), stop.clone()),
+                        spawn_bridge_at(bridge.clone(), hub.clone(), haptic_tx.clone(), driver_tx, stop),
+                    ],
+                    haptic_tx,
+                    tracking_cmd_tx: broadcast::channel(1).0,
+                    desktop_input_tx: watch::channel((None, cfg.back_button_key, None)).0,
+                    pch_input_tx: broadcast::channel(1).0,
+                    live_cfg: Arc::new(RwLock::new(cfg)),
+                    edge_portal: Mutex::new(None),
+                    stop_tx,
+                };
+                while !ipc.exists() || !bridge.exists() {
+                    tokio::task::yield_now().await;
+                }
+                let _json = UnixStream::connect(&ipc).await.unwrap();
+                let _driver = UnixStream::connect(&bridge).await.unwrap();
+                drop(connected.wait_for(|v| *v).await.unwrap());
+                handle.shutdown().await.unwrap();
+                assert!(!*connected.borrow());
+                assert!(!ipc.exists() && !bridge.exists());
+            }
+        }).await.unwrap();
+        hub.shutdown();
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn discovery_keeps_coexisting_ports_merges_transports_and_expires_stale_entries() {

@@ -57,6 +57,8 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
                     )),
             );
             card = card.child(muted(k, format!("{} · {}", peer.hmd_name, peer.peer_addr)).w_full().wrap());
+        } else if s.pending_start.is_some() {
+            card = card.child(muted(k, s.t("正在应用设置…", "Applying settings…")));
         } else if s.running() {
             card = card.child(muted(
                 k,
@@ -240,6 +242,12 @@ fn controller_card(s: &Gui, k: &Kit, hand: Hand) -> El {
 }
 
 pub fn status_line(s: &Gui) -> (String, Tone) {
+    if s.pending_start.is_some() {
+        return (s.t("正在启动", "Starting").to_owned(), Tone::Busy);
+    }
+    if s.core.service_busy {
+        return (s.t("正在停止", "Stopping").to_owned(), Tone::Busy);
+    }
     if s.st.connected_peer.is_some() {
         (s.t("已连接", "Connected").to_owned(), Tone::Good)
     } else if s.st.running {

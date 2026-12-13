@@ -1233,6 +1233,25 @@ mod tests {
     }
 
     #[test]
+    fn restart_cancel_button_prevents_a_delayed_service_start() {
+        let mut rt = scene("stream");
+        rt.state.core.service_busy = true;
+        settle(&mut rt);
+        rt.click("restart");
+        settle(&mut rt);
+        rt.click("confirm-action");
+        settle(&mut rt);
+        assert!(rt.find("restart").is_none() && rt.find("service").is_none());
+        assert!(!rt.state.running());
+        rt.click("cancel-start");
+        rt.state.core.service_busy = false;
+        rt.state.tick(1.0);
+        settle(&mut rt);
+        assert!(rt.find("service").is_some() && !rt.state.running());
+        assert!(rt.state.pending_start.is_none());
+    }
+
+    #[test]
     fn offline_requests_explain_what_is_missing_and_do_not_claim_success() {
         let mut rt = scene("waiting");
         settle(&mut rt);

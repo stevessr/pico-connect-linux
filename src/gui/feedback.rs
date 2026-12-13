@@ -106,6 +106,14 @@ impl Gui {
 }
 
 pub fn service_buttons(s: &Gui, k: &Kit) -> El {
+    if s.pending_start.is_some() {
+        return Button::new(s.t("取消启动", "Cancel start"))
+            .variant(ButtonVariant::Outline)
+            .on_press(Gui::stop_service)
+            .build(k)
+            .w_full()
+            .key("cancel-start");
+    }
     if !s.running() {
         return Button::new(s.t("启动服务", "Start service"))
             .variant(ButtonVariant::Submit)

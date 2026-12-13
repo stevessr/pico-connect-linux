@@ -71,6 +71,7 @@ impl Page {
 
 /// Results from background work, drained on the UI thread every frame.
 pub enum Event {
+    Service(crate::actions::Completion),
     EncoderSpeed(Option<pico_connect_linux::desktop::benchmark::Report>),
     Encoders(Vec<pico_connect_linux::media::encoder_probe::DeviceChoices>),
     SteamVr(SteamVrStatus),
@@ -91,6 +92,8 @@ pub struct Core {
     pub hub: Arc<VrTrackingHub>,
     pub status: Arc<RwLock<RuntimeState>>,
     pub handle: Option<RuntimeHandle>,
+    pub service_busy: bool,
+    pub generation: u64,
     pub tx: mpsc::Sender<Event>,
     pub rx: mpsc::Receiver<Event>,
 }
@@ -109,6 +112,7 @@ pub struct Gui {
     pub confirm: Option<crate::feedback::Action>,
     pub flick_calibration: Option<pico_connect_linux::desktop::input::FlickCalibration>,
     pub service_settings: Option<crate::settings::Settings>,
+    pub pending_start: Option<u64>,
 
     pub binding_draft: Vec<u16>,
     pub controller_yaw: [f32; 2],
@@ -182,6 +186,8 @@ impl Gui {
                 hub,
                 status,
                 handle: None,
+                service_busy: false,
+                generation: 0,
                 tx,
                 rx,
             },
@@ -195,6 +201,7 @@ impl Gui {
             confirm: None,
             flick_calibration: None,
             service_settings: None,
+            pending_start: None,
             binding_draft: Vec::new(),
             controller_yaw: [0.0; 2],
             open: None,

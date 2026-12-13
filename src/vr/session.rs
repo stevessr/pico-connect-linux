@@ -995,10 +995,24 @@ impl Default for VrTrackingState {
     }
 }
 
+// A rapid stream switch may replace this listener without restarting the server.
+struct EncodedReceiver {
+    cancel: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl EncodedReceiver {
+    async fn stop(self) -> Result<(), tokio::task::JoinError> {
+        let _ = self.cancel.send(());
+        self.task.await
+    }
+}
+
 /// Shared VR tracking hub receiving 6DoF poses, controller inputs, face tracking & eye tracking.
 pub struct VrTrackingHub {
     state: RwLock<VrTrackingState>,
     ipc_tx: broadcast::Sender<String>,
+    encoded_receiver: std::sync::Mutex<Option<EncodedReceiver>>,
     osc_tx: mpsc::Sender<()>,
     osc_stop_tx: watch::Sender<bool>,
     bridge_notify: Arc<Notify>,
@@ -1088,6 +1102,7 @@ impl VrTrackingHub {
         let hub = Arc::new(Self {
             state: RwLock::new(VrTrackingState::default()),
             ipc_tx,
+            encoded_receiver: Default::default(),
             osc_tx,
             osc_stop_tx,
             bridge_notify: Arc::new(Notify::new()),
@@ -2145,12 +2160,70 @@ impl VrTrackingHub {
         }
     }
 
+    pub(crate) async fn stop_encoded_receiver(&self) -> Result<(), tokio::task::JoinError> {
+        let previous = self.encoded_receiver.lock().unwrap().take();
+        if let Some(previous) = previous {
+            previous.stop().await?;
+        }
+        Ok(())
+    }
+
+    fn spawn_encoded_receiver<F: Future<Output = ()> + Send + 'static>(
+        &self,
+        sock_path: PathBuf,
+        mut stop: watch::Receiver<bool>,
+        serve: impl FnOnce(UnixListener) -> F + Send + 'static,
+    ) {
+        let mut slot = self.encoded_receiver.lock().unwrap();
+        let previous = slot.take();
+        let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            if let Some(previous) = previous {
+                let _ = previous.stop().await;
+            }
+            if *stop.borrow() || stop.has_changed().is_err() || cancelled.try_recv().is_ok() {
+                return;
+            }
+            let _ = std::fs::remove_file(&sock_path);
+            let listener = match UnixListener::bind(&sock_path) {
+                Ok(l) => l,
+                Err(e) => {
+                    warn!(path = %sock_path.display(), err = %e, "{}", crate::i18n::tr("failed to bind vr-encoded.sock; will use SHM fallback", "绑定 vr-encoded.sock 失败；将使用 SHM 回退管线"));
+                    return;
+                }
+            };
+            let bound_id = std::fs::metadata(&sock_path)
+                .ok()
+                .map(|m| (m.dev(), m.ino()));
+            info!(path = %sock_path.display(), "{}", crate::i18n::tr("zero-copy VR encoded stream socket listening", "零拷贝 VR 编码流套接字正在监听"));
+
+            // One stop branch covers accept, header and payload reads. An inner
+            // read must not consume the only stop event and fall back to accept.
+            tokio::select! {
+                biased;
+                _ = &mut cancelled => {}
+                _ = stop.wait_for(|s| *s) => {}
+                _ = serve(listener) => {}
+            }
+            if let Some(id) = bound_id
+                && std::fs::metadata(&sock_path)
+                    .ok()
+                    .map(|m| (m.dev(), m.ino()))
+                    == Some(id)
+            {
+                let _ = std::fs::remove_file(&sock_path);
+            }
+            debug!("{}", crate::i18n::tr("zero-copy VR encoded receiver stopped", "零拷贝 VR 编码流接收已停止"));
+        });
+        *slot = Some(EncodedReceiver { cancel, task });
+    }
+
     /// Spawn a Unix domain socket server streaming live 6DoF + face/eye tracking JSON lines.
     pub fn spawn_ipc_server(
         self: &Arc<Self>,
         sock_path: PathBuf,
         mut stop_rx: watch::Receiver<bool>,
-    ) {
+    ) -> tokio::task::JoinHandle<()> {
         let hub = Arc::clone(self);
         tokio::spawn(async move {
             let _ = std::fs::remove_file(&sock_path);
@@ -2164,9 +2237,11 @@ impl VrTrackingHub {
             let bound_id = std::fs::metadata(&sock_path)
                 .ok()
                 .map(|m| (m.dev(), m.ino()));
+            let mut clients = tokio::task::JoinSet::new();
             info!(path = %sock_path.display(), "{}", crate::i18n::tr("VR 6DoF + Face/Eye tracking JSON IPC listening", "VR 6DoF + 面部/眼动追踪 JSON IPC 正在监听"));
             loop {
                 tokio::select! {
+                    Some(_) = clients.join_next(), if !clients.is_empty() => {}
                     res = stop_rx.changed() => {
                         if res.is_err() || *stop_rx.borrow() {
                             break;
@@ -2177,7 +2252,7 @@ impl VrTrackingHub {
                             Ok((mut stream, _)) => {
                                 let mut rx = hub.ipc_tx.subscribe();
                                 let mut client_stop = stop_rx.clone();
-                                tokio::spawn(async move {
+                                clients.spawn(async move {
                                     loop {
                                         tokio::select! {
                                             res = client_stop.changed() => {
@@ -2210,6 +2285,7 @@ impl VrTrackingHub {
                     }
                 }
             }
+            clients.shutdown().await;
             if let Some(id) = bound_id
                 && std::fs::metadata(&sock_path)
                     .ok()
@@ -2219,7 +2295,7 @@ impl VrTrackingHub {
                 let _ = std::fs::remove_file(&sock_path);
             }
             debug!("{}", crate::i18n::tr("VR JSON IPC server stopped", "VR JSON IPC 服务已停止"));
-        });
+        })
     }
 }
 
@@ -2368,24 +2444,8 @@ pub fn spawn_vr_stereo_streamer(
         let sender_c = sender.clone();
         let direct_c = Arc::clone(&direct_active);
         let fb_stop_tx_c = fb_stop_tx.clone();
-        let mut stop_enc = stop_rx.clone();
         let fps = per_eye_cfg.fps;
-
-        tokio::spawn(async move {
-            let sock_path = encoded_socket_path();
-            let _ = std::fs::remove_file(&sock_path);
-            let listener = match UnixListener::bind(&sock_path) {
-                Ok(l) => l,
-                Err(e) => {
-                    warn!(path = %sock_path.display(), err = %e, "{}", crate::i18n::tr("failed to bind vr-encoded.sock; will use SHM fallback", "绑定 vr-encoded.sock 失败；将使用 SHM 回退管线"));
-                    return;
-                }
-            };
-            let bound_id = std::fs::metadata(&sock_path)
-                .ok()
-                .map(|m| (m.dev(), m.ino()));
-            info!(path = %sock_path.display(), "{}", crate::i18n::tr("zero-copy VR encoded stream socket listening", "零拷贝 VR 编码流套接字正在监听"));
-
+        hub.spawn_encoded_receiver(encoded_socket_path(), stop_rx.clone(), move |listener| async move {
             let mut logged_first_pair = false;
             let mut stat_admitted = 0_u64;
             let mut logged_unbound = false;
@@ -2393,209 +2453,169 @@ pub fn spawn_vr_stereo_streamer(
             let mut stat_bytes_l: u64 = 0;
             let mut last_stat_at = Instant::now();
 
-            loop {
-                tokio::select! {
-                    res = stop_enc.changed() => {
-                        if res.is_err() || *stop_enc.borrow() {
-                            break;
-                        }
+            while let Ok((mut stream, _)) = listener.accept().await {
+                info!("{}", crate::i18n::tr("driver_pico_linux.so connected to vr-encoded.sock (zero-copy NVENC active!)", "driver_pico_linux.so 已连接到 vr-encoded.sock（零拷贝 NVENC 已激活！）"));
+                hub_c.request_vr_keyframe();
+                let mut gate = EncodedStereoGate {
+                    requested_at: Some(Instant::now()), ..Default::default()
+                };
+                let mut pending_left = None::<(EncodedEyePacketHeader, [u8; 2], Bytes)>;
+                let mut hdr_buf = [0u8; std::mem::size_of::<EncodedEyePacketHeader>()];
+                let mut payload_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+
+                loop {
+                    if stream.read_exact(&mut hdr_buf).await.is_err() {
+                        break;
                     }
-                    accept_res = listener.accept() => {
-                        let Ok((mut stream, _)) = accept_res else {
-                            break;
-                        };
-                        info!("{}", crate::i18n::tr("driver_pico_linux.so connected to vr-encoded.sock (zero-copy NVENC active!)", "driver_pico_linux.so 已连接到 vr-encoded.sock（零拷贝 NVENC 已激活！）"));
-                        hub_c.request_vr_keyframe();
-                        let mut gate = EncodedStereoGate {
-                            requested_at: Some(Instant::now()), ..Default::default()
-                        };
-                        let mut pending_left = None::<(EncodedEyePacketHeader, [u8; 2], Bytes)>;
-                        let mut hdr_buf = [0u8; std::mem::size_of::<EncodedEyePacketHeader>()];
-                        let mut payload_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+                    let hdr: EncodedEyePacketHeader =
+                        unsafe { std::ptr::read_unaligned(hdr_buf.as_ptr() as *const _) };
+                    if hdr.magic != ENCODED_MAGIC
+                        || hdr.eye != u32::from(pending_left.is_some())
+                        || hdr.payload_len == 0
+                        || hdr.payload_len > 16 * 1024 * 1024
+                    {
+                        warn!(magic = format_args!("{:#x}", hdr.magic), len = hdr.payload_len, "{}", crate::i18n::tr("invalid vr-encoded.sock header", "无效的 vr-encoded.sock 帧头"));
+                        break;
+                    }
+                    payload_buf.resize(hdr.payload_len as usize, 0);
+                    if stream.read_exact(&mut payload_buf).await.is_err() {
+                        break;
+                    }
 
-                        loop {
-                            let read_hdr = tokio::select! {
-                                res = stop_enc.changed() => {
-                                    if res.is_err() || *stop_enc.borrow() {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                r = stream.read_exact(&mut hdr_buf) => r,
-                            };
-                            if read_hdr.is_err() {
-                                break;
-                            }
-                            let hdr: EncodedEyePacketHeader =
-                                unsafe { std::ptr::read_unaligned(hdr_buf.as_ptr() as *const _) };
-                            if hdr.magic != ENCODED_MAGIC
-                                || hdr.eye != u32::from(pending_left.is_some())
-                                || hdr.payload_len == 0
-                                || hdr.payload_len > 16 * 1024 * 1024
-                            {
-                                warn!(magic = format_args!("{:#x}", hdr.magic), len = hdr.payload_len, "{}", crate::i18n::tr("invalid vr-encoded.sock header", "无效的 vr-encoded.sock 帧头"));
-                                break;
-                            }
-                            payload_buf.resize(hdr.payload_len as usize, 0);
-                            let read_pay = tokio::select! {
-                                res = stop_enc.changed() => {
-                                    if res.is_err() || *stop_enc.borrow() {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                r = stream.read_exact(&mut payload_buf) => r,
-                            };
-                            if read_pay.is_err() {
-                                break;
-                            }
+                    let channels = [lch.load(Ordering::Acquire), rch.load(Ordering::Acquire)];
+                    let pose = PoseHeader {
+                        orientation: hdr.orientation,
+                        position: hdr.position,
+                    };
+                    let pose_ts = if hdr.pose_ts_ns > 0 {
+                        hdr.pose_ts_ns
+                    } else {
+                        now_ns()
+                    };
+                    let cap_ts = if hdr.capture_ts_ns > 0 {
+                        hdr.capture_ts_ns
+                    } else {
+                        now_ns()
+                    };
 
-                            let channels = [lch.load(Ordering::Acquire), rch.load(Ordering::Acquire)];
-                            let pose = PoseHeader {
-                                orientation: hdr.orientation,
-                                position: hdr.position,
-                            };
-                            let pose_ts = if hdr.pose_ts_ns > 0 {
-                                hdr.pose_ts_ns
-                            } else {
-                                now_ns()
-                            };
-                            let cap_ts = if hdr.capture_ts_ns > 0 {
-                                hdr.capture_ts_ns
-                            } else {
-                                now_ns()
-                            };
-
-                            let pkt = match package_type.kind {
-                                PackageType::KDynamicExtension => {
-                                    let exts = [
-                                        DynamicExtension::LayerInfo(pose),
-                                        DynamicExtension::TimeStatics {
-                                            pose_generated_timestamp_ns: if package_type.legacy_dynamic { sdk_1067_pose_timestamp(hdr.pose_ts_ns) } else { pose_ts },
-                                            capture_start_timestamp_ns: if package_type.legacy_dynamic { 0 } else { cap_ts },
-                                            present_time_cost_ns: 0,
-                                        },
-                                        DynamicExtension::CodecInfo {
-                                            start_timestamp_ms: hdr.encode_start_ms,
-                                            finish_timestamp_ms: hdr.encode_finish_ms,
-                                        },
-                                        DynamicExtension::GazePoint2D {
-                                            x: hdr.gaze[0],
-                                            y: hdr.gaze[1],
-                                        },
-                                    ];
-                                    package_type.serialize_extensions(
-                                        hdr.frame_index,
-                                        &exts,
-                                        &payload_buf,
-                                    )
-                                }
-                                PackageType::KRaw => Bytes::copy_from_slice(&payload_buf),
-                                _ => {
-                                    let (timestamp_ns, stat_encode_start, stat_encode_finish) =
-                                        if package_type.legacy_dynamic {
-                                            let ts = if hdr.pose_ts_ns > 0 {
-                                                hdr.pose_ts_ns
-                                            } else {
-                                                0
-                                            };
-                                            let render_cost =
-                                                hub_c.measure_render_time_ms(ts, hdr.encode_start_ms);
-                                            let enc_cost = hdr
-                                                .encode_finish_ms
-                                                .saturating_sub(hdr.encode_start_ms)
-                                                .clamp(1, 500)
-                                                as u32;
-                                            (ts, render_cost, enc_cost)
-                                        } else {
-                                            (pose_ts, 0, 0)
-                                        };
-                                    let ph = PicoDynamicHeader {
-                                        frame_index: hdr.frame_index,
-                                        pose,
-                                        gaze_x: hdr.gaze[0],
-                                        gaze_y: hdr.gaze[1],
-                                        timestamp_ns,
-                                        stat_encode_start,
-                                        stat_encode_finish,
-                                        stat_present_cost: 0,
-                                    };
-                                    ph.serialize_versioned(&payload_buf, package_type.legacy_dynamic)
-                                }
-                            };
-
-                            if hdr.eye == 0 {
-                                pending_left = Some((hdr, channels, pkt));
-                                continue;
-                            }
-                            // SendEncodedStereoLocked writes L then R for one index.
-                            // Never publish a partial pair, including at Unix EOF.
-                            let Some((left, bound, left_pkt)) = pending_left.take() else { break };
-                            if left.frame_index != hdr.frame_index || left.codec != hdr.codec
-                                || left.width != hdr.width || left.height != hdr.height
-                            {
-                                warn!("vr-encoded.sock stereo metadata mismatch");
-                                break;
-                            }
-                            if !direct_c.swap(true, Ordering::AcqRel) {
-                                let _ = fb_stop_tx_c.send(true);
-                            }
-                            if channels.contains(&0) && !logged_unbound {
-                                logged_unbound = true;
-                                debug!("{}", crate::i18n::tr("dropping VR frames until the HMD binds the eye streams (SetStreamingSessionParamResponse)", "头显绑定双眼视频流前暂时丢弃 VR 帧（SetStreamingSessionParamResponse）"));
-                            }
-                            let joint_idr = (left.flags & hdr.flags & 1) != 0;
-                            let queued = gate.admit(bound, channels, joint_idr)
-                                && sender_c.try_send_stereo_pair(
-                                    (channels[0], left_pkt), (channels[1], pkt), joint_idr, fps,
-                                );
-                            if !queued && gate.request_due(Instant::now()) {
-                                hub_c.request_vr_keyframe();
-                            }
-                            if queued && !logged_first_pair {
-                                logged_first_pair = true;
-                                debug!(
-                                    ?channels, frame_index = hdr.frame_index, width = hdr.width,
-                                    height = hdr.height, codec = hdr.codec, idr = joint_idr,
-                                    "{}",
-                                    crate::i18n::tr("first zero-copy NVENC VR stereo pair admitted to the send queue", "首对零拷贝 NVENC VR 双眼画面已进入发送队列")
-                                );
-                            }
-                            hub_c.steamvr_frames_captured.fetch_add(1, Ordering::Relaxed);
-                            stat_frames_l += 1;
-                            stat_bytes_l += u64::from(left.payload_len);
-                            stat_admitted += u64::from(queued);
-                            if last_stat_at.elapsed() >= Duration::from_secs(5) {
-                                let avg_kb = stat_bytes_l.checked_div(stat_frames_l).unwrap_or(0) / 1024;
-                                debug!(
-                                    direct_nvenc_frames_5s = stat_frames_l,
-                                    stereo_pairs_admitted_5s = stat_admitted,
-                                    stereo_pairs_skipped_5s = stat_frames_l - stat_admitted,
-                                    avg_eye_kb = avg_kb,
-                                    res = format_args!("{}x{}", hdr.width, hdr.height),
-                                    "{}",
-                                    crate::i18n::tr("zero-copy NVENC VR stats", "零拷贝 NVENC VR 统计")
-                                );
-                                stat_admitted = 0;
-                                stat_frames_l = 0;
-                                stat_bytes_l = 0;
-                                last_stat_at = Instant::now();
-                            }
+                    let pkt = match package_type.kind {
+                        PackageType::KDynamicExtension => {
+                            let exts = [
+                                DynamicExtension::LayerInfo(pose),
+                                DynamicExtension::TimeStatics {
+                                    pose_generated_timestamp_ns: if package_type.legacy_dynamic { sdk_1067_pose_timestamp(hdr.pose_ts_ns) } else { pose_ts },
+                                    capture_start_timestamp_ns: if package_type.legacy_dynamic { 0 } else { cap_ts },
+                                    present_time_cost_ns: 0,
+                                },
+                                DynamicExtension::CodecInfo {
+                                    start_timestamp_ms: hdr.encode_start_ms,
+                                    finish_timestamp_ms: hdr.encode_finish_ms,
+                                },
+                                DynamicExtension::GazePoint2D {
+                                    x: hdr.gaze[0],
+                                    y: hdr.gaze[1],
+                                },
+                            ];
+                            package_type.serialize_extensions(
+                                hdr.frame_index,
+                                &exts,
+                                &payload_buf,
+                            )
                         }
-                        debug!("{}", crate::i18n::tr("driver_pico_linux.so disconnected from vr-encoded.sock", "driver_pico_linux.so 已断开与 vr-encoded.sock 的连接"));
+                        PackageType::KRaw => Bytes::copy_from_slice(&payload_buf),
+                        _ => {
+                            let (timestamp_ns, stat_encode_start, stat_encode_finish) =
+                                if package_type.legacy_dynamic {
+                                    let ts = if hdr.pose_ts_ns > 0 {
+                                        hdr.pose_ts_ns
+                                    } else {
+                                        0
+                                    };
+                                    let render_cost =
+                                        hub_c.measure_render_time_ms(ts, hdr.encode_start_ms);
+                                    let enc_cost = hdr
+                                        .encode_finish_ms
+                                        .saturating_sub(hdr.encode_start_ms)
+                                        .clamp(1, 500)
+                                        as u32;
+                                    (ts, render_cost, enc_cost)
+                                } else {
+                                    (pose_ts, 0, 0)
+                                };
+                            let ph = PicoDynamicHeader {
+                                frame_index: hdr.frame_index,
+                                pose,
+                                gaze_x: hdr.gaze[0],
+                                gaze_y: hdr.gaze[1],
+                                timestamp_ns,
+                                stat_encode_start,
+                                stat_encode_finish,
+                                stat_present_cost: 0,
+                            };
+                            ph.serialize_versioned(&payload_buf, package_type.legacy_dynamic)
+                        }
+                    };
+
+                    if hdr.eye == 0 {
+                        pending_left = Some((hdr, channels, pkt));
+                        continue;
+                    }
+                    // SendEncodedStereoLocked writes L then R for one index.
+                    // Never publish a partial pair, including at Unix EOF.
+                    let Some((left, bound, left_pkt)) = pending_left.take() else { break };
+                    if left.frame_index != hdr.frame_index || left.codec != hdr.codec
+                        || left.width != hdr.width || left.height != hdr.height
+                    {
+                        warn!("vr-encoded.sock stereo metadata mismatch");
+                        break;
+                    }
+                    if !direct_c.swap(true, Ordering::AcqRel) {
+                        let _ = fb_stop_tx_c.send(true);
+                    }
+                    if channels.contains(&0) && !logged_unbound {
+                        logged_unbound = true;
+                        debug!("{}", crate::i18n::tr("dropping VR frames until the HMD binds the eye streams (SetStreamingSessionParamResponse)", "头显绑定双眼视频流前暂时丢弃 VR 帧（SetStreamingSessionParamResponse）"));
+                    }
+                    let joint_idr = (left.flags & hdr.flags & 1) != 0;
+                    let queued = gate.admit(bound, channels, joint_idr)
+                        && sender_c.try_send_stereo_pair(
+                            (channels[0], left_pkt), (channels[1], pkt), joint_idr, fps,
+                        );
+                    if !queued && gate.request_due(Instant::now()) {
+                        hub_c.request_vr_keyframe();
+                    }
+                    if queued && !logged_first_pair {
+                        logged_first_pair = true;
+                        debug!(
+                            ?channels, frame_index = hdr.frame_index, width = hdr.width,
+                            height = hdr.height, codec = hdr.codec, idr = joint_idr,
+                            "{}",
+                            crate::i18n::tr("first zero-copy NVENC VR stereo pair admitted to the send queue", "首对零拷贝 NVENC VR 双眼画面已进入发送队列")
+                        );
+                    }
+                    hub_c.steamvr_frames_captured.fetch_add(1, Ordering::Relaxed);
+                    stat_frames_l += 1;
+                    stat_bytes_l += u64::from(left.payload_len);
+                    stat_admitted += u64::from(queued);
+                    if last_stat_at.elapsed() >= Duration::from_secs(5) {
+                        let avg_kb = stat_bytes_l.checked_div(stat_frames_l).unwrap_or(0) / 1024;
+                        debug!(
+                            direct_nvenc_frames_5s = stat_frames_l,
+                            stereo_pairs_admitted_5s = stat_admitted,
+                            stereo_pairs_skipped_5s = stat_frames_l - stat_admitted,
+                            avg_eye_kb = avg_kb,
+                            res = format_args!("{}x{}", hdr.width, hdr.height),
+                            "{}",
+                            crate::i18n::tr("zero-copy NVENC VR stats", "零拷贝 NVENC VR 统计")
+                        );
+                        stat_admitted = 0;
+                        stat_frames_l = 0;
+                        stat_bytes_l = 0;
+                        last_stat_at = Instant::now();
                     }
                 }
+                debug!("{}", crate::i18n::tr("driver_pico_linux.so disconnected from vr-encoded.sock", "driver_pico_linux.so 已断开与 vr-encoded.sock 的连接"));
             }
-
-            if let Some(id) = bound_id
-                && std::fs::metadata(&sock_path)
-                    .ok()
-                    .map(|m| (m.dev(), m.ino()))
-                    == Some(id)
-            {
-                let _ = std::fs::remove_file(&sock_path);
-            }
-            debug!("{}", crate::i18n::tr("zero-copy VR encoded receiver stopped", "零拷贝 VR 编码流接收已停止"));
         });
     }
 
@@ -3099,6 +3119,47 @@ fn render_vr_horizon_frame(
 mod tests {
     use super::*;
     use crate::proto::ps_rpc::{HandAimState, HandJointLocation, Pose, Quaternion, Vector};
+
+    #[tokio::test]
+    async fn restart_encoded_socket_retires_stalled_client_and_preserves_replacement() {
+        use tokio::net::UnixStream;
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let hub = VrTrackingHub::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (stop, rx) = watch::channel(false);
+            let (ready, bound) = tokio::sync::oneshot::channel();
+            let (accepted, reading) = tokio::sync::oneshot::channel();
+            hub.spawn_encoded_receiver(path.clone(), rx, move |listener| async move {
+                ready.send(()).unwrap();
+                let (mut stream, _) = listener.accept().await.unwrap();
+                accepted.send(()).unwrap();
+                stream.read_exact(&mut [0; 32]).await.unwrap();
+            });
+            bound.await.unwrap();
+            let _stalled = UnixStream::connect(&path).await.unwrap();
+            reading.await.unwrap();
+            // The session stop alone must end the read, even with a live sender.
+            stop.send(true).unwrap();
+            let receiver = hub.encoded_receiver.lock().unwrap().take().unwrap();
+            receiver.task.await.unwrap();
+            assert!(!path.exists());
+
+            let (_stop, rx) = watch::channel(false);
+            for _ in 0..2 {
+                let (ready, bound) = tokio::sync::oneshot::channel();
+                hub.spawn_encoded_receiver(path.clone(), rx.clone(), move |listener| async move {
+                    ready.send(()).unwrap();
+                    let _client = listener.accept().await.unwrap();
+                    std::future::pending::<()>().await;
+                });
+                bound.await.unwrap();
+                let _client = UnixStream::connect(&path).await.unwrap();
+            }
+            hub.stop_encoded_receiver().await.unwrap();
+            assert!(!path.exists());
+        }).await.unwrap();
+        hub.shutdown();
+    }
 
     #[test]
     fn rate_updates_cannot_revive_a_stopped_or_replaced_session() {
