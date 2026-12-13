@@ -295,10 +295,36 @@ fn telemetry(s: &Gui, k: &Kit) -> El {
                 [v.game_render_time_cost, v.encode_time_cost, v.decode_time_cost, v.transport_delay].map(|x| number(x, "ms")).join(" / ")),
         ]);
     }
-    if let Some(gpu) = &st.host_gpu_telemetry && gpu.sampled_at.elapsed().as_secs() < 3 {
+    if !st.host_desktop_encoders.is_empty() {
+        use pico_connect_linux::media::encoder::EncoderBackend;
+        rows.push(row_pad(muted(k, s.t("桌面实际编码设备", "Active desktop encoders"))));
+        for route in &st.host_desktop_encoders {
+            let d = &route.device;
+            let cached = d.pci_id.as_deref().and_then(|id| {
+                s.encoder_picker.devices.as_ref()?.iter().find(|g| g.id.as_deref() == Some(id))
+            }).map(|g| g.label.as_str());
+            let name = cached.or(d.label.as_deref()).unwrap_or(s.t("GPU 未识别", "Unknown GPU"));
+            let label = match d.backend {
+                EncoderBackend::Qsv => format!("{name} · Intel QSV"),
+                EncoderBackend::Vaapi => format!("{name} · VA-API"),
+                EncoderBackend::Nvenc => format!("{name} · NVENC"),
+                EncoderBackend::Software => s.t("CPU · 软件编码", "CPU · Software encoding").to_owned(),
+                EncoderBackend::Auto => s.t("编码器未确认", "Encoder not confirmed").to_owned(),
+            };
+            rows.push(line(&route.output, label));
+        }
+    } else if st.desktop_peer().is_some() {
+        rows.push(row_pad(muted(k, s.t("桌面编码设备：等待首帧", "Desktop encoder: waiting for a first frame"))));
+    }
+    let exclusively_non_nvidia_desktop = !st.host_desktop_encoders.is_empty()
+        && st.host_desktop_encoders.iter().all(|e| e.device.backend != pico_connect_linux::media::encoder::EncoderBackend::Nvenc)
+        && !st.connected_peers.values().any(|p| p.vr_streaming);
+    if !exclusively_non_nvidia_desktop
+        && let Some(gpu) = &st.host_gpu_telemetry && gpu.sampled_at.elapsed().as_secs() < 3
+    {
         let percent = |v: Option<u32>| v.map(|n| format!("{n}%")).unwrap_or_else(|| "—".into());
         rows.push(row_pad(muted(k, s.t("NVIDIA NVML · 主机 GPU 实测", "NVIDIA NVML · measured host GPU"))));
-        if !gpu.name.is_empty() { rows.push(line("GPU", gpu.name.clone())); }
+        if !gpu.name.is_empty() { rows.push(line(s.t("传感器设备（非编码选择）", "Sensor device (not encoder selection)"), gpu.name.clone())); }
         rows.extend([
             line(s.t("GPU 利用率", "GPU utilization"), percent(gpu.gpu_percent)),
             line(s.t("NVENC 利用率", "NVENC utilization"), percent(gpu.encoder_percent)),
@@ -324,7 +350,7 @@ fn telemetry(s: &Gui, k: &Kit) -> El {
     }
     if let Some((t, v)) = &st.stream_telemetry && fresh(t) {
         rows.push(row_pad(muted(k, s.t("串流统计 · 对端报告", "Streaming statistics · peer report"))));
-        if !v.gpu_device_type.is_empty() { rows.push(line("GPU", v.gpu_device_type.clone())); }
+        if !v.gpu_device_type.is_empty() { rows.push(line(s.t("对端报告 GPU", "Peer-reported GPU"), v.gpu_device_type.clone())); }
         for (i, stream) in v.video_stream_stats.iter().enumerate() {
             let name = String::from_utf8_lossy(&stream.description);
             rows.push(row_pad(muted(k, format!("{} {} · {}", s.t("视频流", "Video stream"), i+1, name))));

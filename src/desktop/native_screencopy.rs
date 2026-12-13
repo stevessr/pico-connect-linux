@@ -150,8 +150,14 @@ pub(super) struct Capture {
     damage_copy: bool,
     followups: Option<u8>,
 }
+// Flooring the remaining fraction turned almost every 1 ms in-flight
+// QSV poll into a busy loop. Keep true zero-timeout probes nonblocking.
+fn poll_budget_ms(remaining: Duration) -> i32 {
+    remaining.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
+}
+
 fn frame_interval(fps: u32) -> Duration {
-    Duration::from_nanos(1_000_000_000 / u64::from(fps.clamp(1, 165)))
+    Duration::from_nanos(1_000_000_000 / u64::from(fps.clamp(1, crate::refresh_rate::MAX_DESKTOP_FPS)))
 }
 fn will_wait_for_damage(previous: bool, followups: Option<u8>) -> bool {
     previous && followups.is_none_or(|left| left == 0)
@@ -217,7 +223,7 @@ impl Capture {
             prefetched: None, pending: None, copied: false, previous: false,
             damage: std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0"),
             request_slot: Instant::now() - interval, pending_since: Instant::now(), interval,
-            fps: fps.clamp(1, 165), output_refresh_mhz: None, last_ready: None,
+            fps: fps.clamp(1, crate::refresh_rate::MAX_DESKTOP_FPS), output_refresh_mhz: None, last_ready: None,
             linear_bgra, linear_rgba, damage_copy: false, followups: None })
     }
     #[cfg(native_qsv)]
@@ -381,7 +387,7 @@ impl Capture {
         if self.damage_copy && !self.state.invalid_damage { self.state.damage_rect } else { None }
     }
     pub(super) fn set_fps(&mut self, fps: u32) {
-        self.fps = fps.clamp(1, 165);
+        self.fps = fps.clamp(1, crate::refresh_rate::MAX_DESKTOP_FPS);
         self.interval = frame_interval(fps);
     }
     pub(super) fn set_output_refresh_mhz(&mut self, mhz: Option<u32>) {
@@ -458,7 +464,7 @@ impl Capture {
         if prefetched {
             self.read_prefetched()?;
         } else {
-            let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis().min(i32::MAX as u128) as i32;
+            let rem_ms = poll_budget_ms(deadline.saturating_duration_since(Instant::now()));
             self.dispatch(rem_ms)?;
         }
         if self.state.failed { bail!("{}", crate::i18n::tr("compositor rejected screencopy frame", "合成器拒绝屏幕采集帧")); }
@@ -472,7 +478,7 @@ impl Capture {
             self.copied = true;
             self.conn.flush()?;
             if !self.state.ready && timeout > 0 {
-                let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis().min(i32::MAX as u128) as i32;
+                let rem_ms = poll_budget_ms(deadline.saturating_duration_since(Instant::now()));
                 self.dispatch(rem_ms)?;
                 if self.state.failed { bail!("{}", crate::i18n::tr("compositor rejected screencopy frame", "合成器拒绝屏幕采集帧")); }
             }
@@ -573,6 +579,13 @@ mod tests {
         assert!(valid_size(1920,1080,7679).is_none());
         assert!(valid_size(9000,1080,36000).is_none());
         assert_eq!(fourcc(wl_shm::Format::Xrgb8888), Some(gbm::DRM_FORMAT_XRGB8888));
+    }
+    #[test]
+    fn short_worker_poll_does_not_spin_or_block_a_zero_probe() {
+        assert_eq!(poll_budget_ms(Duration::ZERO), 0);
+        assert_eq!(poll_budget_ms(Duration::from_micros(975)), 1);
+        assert_eq!(poll_budget_ms(Duration::from_millis(10)), 10);
+        assert_eq!(frame_interval(240), Duration::from_nanos(4_166_666));
     }
     #[test]
     fn vblank_guard_locks_native_rates_and_skips_downpacing() {

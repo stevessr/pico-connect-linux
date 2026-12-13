@@ -485,11 +485,11 @@ fn desktop_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
                 s.t("刷新率上限", "Refresh rate limit"),
                 {
                     let mut options = vec![("0".to_owned(), s.t("自动（跟随屏幕）", "Auto (follow display)").to_owned())];
-                    options.extend([30u32,45,60,72,90,120,144,165].into_iter().map(|f| (f.to_string(),format!("{f} Hz"))));
+                    options.extend([30u32,45,60,72,90,120,144,165,180,200,240].into_iter().map(|f| (f.to_string(),format!("{f} Hz"))));
                     let current = c.desktop_fps.to_string();
                     if !options.iter().any(|(id,_)| id == &current) { options.push((current.clone(),format!("{} Hz",c.desktop_fps))); }
                     select_owned(s,k,layer,"desk-fps",options,&current,|s,id| {
-                        if let Ok(fps)=id.parse::<u32>() { s.cfg.desktop_fps=if fps==0 {0} else {fps.clamp(30,165)}; }
+                        if let Ok(fps)=id.parse::<u32>() { s.cfg.desktop_fps=if fps==0 {0} else {fps.clamp(30,pico_connect_linux::refresh_rate::MAX_DESKTOP_FPS)}; }
                     })
                 },
             ),
@@ -1021,7 +1021,7 @@ pub(crate) fn apply_profile(s: &mut Gui) {
     s.cfg.enable_eye_tracking = false;
     s.cfg.enable_face_tracking = false;
     s.cfg.enable_hand_tracking = true;
-    s.cfg.desktop_fps = 90;
+    s.cfg.desktop_fps = pico_connect_linux::refresh_rate::DEFAULT_DESKTOP_FPS;
     s.cfg.qsv_color = Default::default();
     s.cfg.desktop_bitrate_kbps = 30_000;
     s.clamp_bitrate();

@@ -254,6 +254,12 @@ impl ConnectedPeerInfo {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopEncoderStatus {
+    pub output: String,
+    pub device: crate::media::gpu::DesktopEncoderDevice,
+}
+
 #[derive(Debug, Clone)]
 pub struct RuntimeState {
     pub running: bool,
@@ -285,6 +291,7 @@ pub struct RuntimeState {
     /// Last reported power-key event per tracker; diagnostics only, no power action.
     pub motion_tracker_power_keys: std::collections::BTreeMap<u64, (std::time::Instant, bool)>,
     pub motion_tracker_locations: std::collections::BTreeMap<u32, (std::time::Instant, crate::proto::ps_rpc::MotionTrackerSpaceLocation)>,
+    pub host_desktop_encoders: Vec<DesktopEncoderStatus>,
     pub host_gpu_telemetry: Option<crate::desktop::nvidia_budget::GpuSample>,
     pub host_stream_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::UpdateStreamingStatisticsEvent)>,
     pub stream_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::UpdateStreamingStatisticsEvent)>,
@@ -319,6 +326,7 @@ impl Default for RuntimeState {
             motion_tracker_inventory: None,
             motion_tracker_power_keys: Default::default(),
             motion_tracker_locations: Default::default(),
+            host_desktop_encoders: Vec::new(),
             host_gpu_telemetry: None,
             host_stream_telemetry: None,
             stream_telemetry: None,
@@ -337,6 +345,7 @@ impl RuntimeState {
         self.motion_tracker_inventory = None;
         self.motion_tracker_power_keys.clear();
         self.motion_tracker_locations.clear();
+        self.host_desktop_encoders.clear();
         self.host_gpu_telemetry = None;
         self.host_stream_telemetry = None;
         self.stream_telemetry = None;

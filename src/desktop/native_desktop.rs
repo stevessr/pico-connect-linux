@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 use crate::media::bitrate::AdaptiveBitrate;
-use crate::media::{dynamic_packet::VideoPacketFormat, encoder::{VideoEncoderConfig, is_keyframe_au}};
+use crate::media::{dynamic_packet::VideoPacketFormat, encoder::{VideoEncoderConfig, is_desktop_keyframe_au}};
 use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
 use crate::transport::tcp::PeerSender;
 use super::dynamic_resolution::{Pressure, network_pressure};
@@ -69,7 +69,7 @@ unsafe extern "C" fn on_nvenc_bitstream(
         return;
     }
     let au = unsafe { std::slice::from_raw_parts(data, len) };
-    state.keyframe = is_keyframe_au(state.codec, au);
+    state.keyframe = is_desktop_keyframe_au(state.codec, au);
     state.pkt = Some(package_desktop_au_slice(state.package, state.frame_index, au));
 }
 
@@ -188,6 +188,10 @@ impl Worker {
     fn run(&mut self) -> Result<()> {
         let output = match &self.source { Source::Wayland(name) => name.clone(), Source::PipeWire(pw) => format!("pipewire:{}", pw.node_id) };
         let ctx = VulkanNv12Context::shared_nvidia()?;
+        self.sender = self.sender.for_desktop_encoder(
+            crate::media::encoder::EncoderBackend::Nvenc,
+            Some(&super::nvidia_budget::nvml_uuid(ctx.device_uuid)),
+        );
         let (mut vk, fd) = VulkanNv12Stream::new(ctx.clone(), self.cfg.width, self.cfg.height, self.pad)?;
         let codec = match self.cfg.codec { VideoCodecType::KH264 => 1, VideoCodecType::KH265 => 2,
             _ => bail!("{}", crate::i18n::tr("native desktop supports H.264/HEVC", "原生桌面仅支持 H.264/HEVC")) };

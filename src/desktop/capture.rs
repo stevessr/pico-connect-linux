@@ -31,7 +31,7 @@ use crate::media::dynamic_packet::{
 };
 use crate::media::encoder::{
     CaptureSource, EncoderBackend, VideoEncoderConfig, VideoFrameSplitter,
-    build_ffmpeg_encoder_args, effective_backend, is_keyframe_au, spawn_stderr_drain,
+    build_ffmpeg_encoder_args, effective_backend, is_desktop_keyframe_au, spawn_stderr_drain,
 };
 use crate::proto::ps_rpc::package_config::PackageType;
 use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
@@ -177,7 +177,7 @@ fn emit_desktop_au(
         *last_sent_ch = ch;
         *awaiting_initial_idr = true;
     }
-    let is_kf = is_keyframe_au(codec, &au);
+    let is_kf = is_desktop_keyframe_au(codec, &au);
     if *awaiting_initial_idr && !is_kf {
         return;
     }
@@ -628,7 +628,7 @@ pub fn spawn_desktop_video_streamer(
     // Normalize dimensions to valid even values
     cfg.width = (cfg.width.max(320)) & !1;
     cfg.height = (cfg.height.max(240)) & !1;
-    cfg.fps = cfg.fps.clamp(15, 165);
+    cfg.fps = cfg.fps.clamp(15, crate::refresh_rate::MAX_DESKTOP_FPS);
 
     tokio::spawn(async move {
         let measuring = sender.benchmark_origin.is_some();
@@ -664,7 +664,7 @@ pub fn spawn_desktop_video_streamer(
             && !std::env::var("PICO_NATIVE_SHM_OUTPUTS").is_ok_and(|names|
                 names.split(',').any(|name| name.trim() == output))
         {
-            let (config, tx, ch, stop) = (cfg.clone(), sender.clone(), video_channel.clone(), stop_rx.clone());
+            let (config, tx, ch, stop) = (cfg.clone(), sender.for_desktop_encoder(EncoderBackend::Qsv, cfg.device.as_deref()), video_channel.clone(), stop_rx.clone());
             let worker = tokio::task::spawn_blocking(move || {
                 let result = super::native_qsv::run(&output, &config, pad_right, tx, ch,
                     package_type, stop, &mut keyframe_rx, &mut frame_index);
@@ -845,6 +845,10 @@ pub fn spawn_desktop_video_streamer(
 
         'encoder_loop: while !*stop_rx.borrow() {
             let direct = dma.is_some() || nvenc.is_some();
+            let actual_backend = if dma.is_some() { EncoderBackend::Vaapi } else if nvenc.is_some() {
+                EncoderBackend::Nvenc
+            } else { backend };
+            let active_sender = sender.for_desktop_encoder(actual_backend, cfg.device.as_deref());
             let (mut enc_name, pre_input, post_input) =
                 build_ffmpeg_encoder_args(&cfg, backend, Some(&scale_filter));
             let size_arg = format!("{}x{}", cfg.width, cfg.height);
@@ -1081,7 +1085,7 @@ pub fn spawn_desktop_video_streamer(
                                 &mut frames_this_run,
                                 &mut frames_sent,
                                 &video_channel,
-                                &sender,
+                                &active_sender,
                                 &mut last_sent_ch,
                                 &mut awaiting_initial_idr,
                                 &display_id,
@@ -1141,7 +1145,7 @@ pub fn spawn_desktop_video_streamer(
                                         &mut frames_this_run,
                                         &mut frames_sent,
                                         &video_channel,
-                                        &sender,
+                                        &active_sender,
                                         &mut last_sent_ch,
                                         &mut awaiting_initial_idr,
                                         &display_id,
@@ -1509,7 +1513,7 @@ pub fn hdr_test_gst_args(
     // `capssetter` adds the HDR fields: the raw parser cannot produce them and a capsfilter
     // only matches what is already there.
     let mut caps = vec![
-        format!("video/x-raw,framerate={}/1", fps.clamp(15, 240)),
+        format!("video/x-raw,framerate={}/1", fps.clamp(15, crate::refresh_rate::MAX_DESKTOP_FPS)),
         "!".into(),
     ];
     if let Some(m) = meta {
@@ -1533,7 +1537,7 @@ pub fn hdr_test_gst_args(
         "format=p010-10le".into(),
         format!("width={}", w & !1),
         format!("height={}", h & !1),
-        format!("framerate={}/1", fps.clamp(15, 240)),
+        format!("framerate={}/1", fps.clamp(15, crate::refresh_rate::MAX_DESKTOP_FPS)),
         "colorimetry=bt2100-pq".into(),
         "!".into(),
         "imagefreeze".into(),
@@ -1718,7 +1722,7 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
         // pushed downstream (added latency).
         "max-buffers=1".into(),
     ]);
-    let fps = p.max_fps.clamp(15, 240);
+    let fps = p.max_fps.clamp(15, crate::refresh_rate::MAX_DESKTOP_FPS);
     let size =
         |feature: &str| format!("video/x-raw{feature},width={},height={}", p.width, p.height);
     let mut tail: Vec<String> = Vec::new();
@@ -1929,6 +1933,7 @@ async fn run_gstreamer_pipewire_capture(
 
         // ---- FAST PATH: Single-process GStreamer PipeWire -> CUDA -> NVENC (zero CPU convert/scale!) ----
         if let Some(encoder) = direct_gst_nvenc {
+            let active_sender = sender.for_desktop_encoder(EncoderBackend::Nvenc, cfg.device.as_deref());
             // videocrop works on system memory only, so cropped streams skip the GL path.
             let crop = pw.crop.filter(|c| !c.is_empty());
             let zero_copy = nv_zero_copy && crop.is_none();
@@ -2071,7 +2076,7 @@ async fn run_gstreamer_pipewire_capture(
                                 &mut frames_this_run,
                                 &mut frames_sent,
                                 &video_channel,
-                                &sender,
+                                &active_sender,
                                 &mut last_sent_ch,
                                 &mut awaiting_initial_idr,
                                 &display_id,
@@ -2126,7 +2131,7 @@ async fn run_gstreamer_pipewire_capture(
                                         &mut frames_this_run,
                                         &mut frames_sent,
                                         &video_channel,
-                                        &sender,
+                                        &active_sender,
                                         &mut last_sent_ch,
                                         &mut awaiting_initial_idr,
                                         &display_id,
@@ -2374,6 +2379,7 @@ async fn run_gstreamer_pipewire_capture(
             crate::i18n::tr("starting PipeWire -> FFmpeg desktop video stream", "正在启动 PipeWire -> FFmpeg 桌面视频流")
         );
 
+        let active_sender = sender.for_desktop_encoder(backend, ff_cfg.device.as_deref());
         let mut ff_cmd = ff_cfg.ffmpeg_command();
         ff_cmd
             .args(&ff_args)
@@ -2426,7 +2432,7 @@ async fn run_gstreamer_pipewire_capture(
                             &mut frames_this_run,
                             &mut frames_sent,
                             &video_channel,
-                            &sender,
+                            &active_sender,
                             &mut last_sent_ch,
                             &mut awaiting_initial_idr,
                             &display_id,
@@ -2473,7 +2479,7 @@ async fn run_gstreamer_pipewire_capture(
                                     &mut frames_this_run,
                                     &mut frames_sent,
                                     &video_channel,
-                                    &sender,
+                                    &active_sender,
                                     &mut last_sent_ch,
                                     &mut awaiting_initial_idr,
                                     &display_id,

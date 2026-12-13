@@ -12,7 +12,7 @@ pub(super) struct GpuPacing {
 }
 impl GpuPacing {
     pub(super) fn new(fps: u32) -> Self {
-        let max = fps.clamp(1, 165);
+        let max = fps.clamp(1, crate::refresh_rate::MAX_DESKTOP_FPS);
         Self { max, fps: max, ema_us: 0, busy: 0, healthy: 0 }
     }
     /// PipeWire cannot renegotiate its producer FPS cheaply. When the measured
@@ -57,7 +57,7 @@ impl GpuPacing {
 pub(super) struct RefreshGovernor { rates:Vec<u32>, network_cap:u32, current:u32, busy:u8, healthy:u8 }
 impl RefreshGovernor {
     pub(super) fn new(max:u32,hardware:&[u32])->Self{
-        let max=max.clamp(1,165);
+        let max=max.clamp(1,crate::refresh_rate::MAX_DESKTOP_FPS);
         let mut rates=vec![max,max.min(15)];
         rates.extend([24,30,40,45,48,50,60,72,75,80,90,100,120,144,165].into_iter().filter(|&v|v<=max));
         rates.extend(hardware.iter().copied().filter(|&v|v>=15 && v<=max));

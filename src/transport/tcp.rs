@@ -50,7 +50,7 @@ pub(crate) fn desktop_low_buffer() -> bool {
 }
 
 fn desktop_frame_age(fps: u32) -> Duration {
-    Duration::from_micros((2_000_000 / u64::from(fps.clamp(15, 165))).clamp(15_000, 40_000))
+    Duration::from_micros((2_000_000 / u64::from(fps.clamp(15, crate::refresh_rate::MAX_DESKTOP_FPS))).clamp(15_000, 40_000))
 }
 pub(crate) const TCP_INFO_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const TCP_PURGE_COOLDOWN: Duration = Duration::from_millis(1000);
@@ -523,8 +523,7 @@ impl QueuedVideoQueue {
         let mut g = self.inner.lock().unwrap();
         // A new IDR could arrive between try_pop and this lock. It does
         // not depend on the discarded frame. Do not erase its new GOP.
-        if count == 2
-            && let Some(st) = g.channels.get_mut(&channel)
+        if let Some(st) = g.channels.get_mut(&channel)
             && st.items.front().is_some_and(|p| p.is_keyframe)
         {
             st.dropped = st.dropped.saturating_add(count as u64);
@@ -654,6 +653,51 @@ enum VideoTx {
     Managed(Arc<QueuedVideoQueue>),
 }
 
+/// Per-output observation shared with the owning session. Each attempt gets
+/// an epoch so teardown of a retired encoder cannot erase a newer route.
+#[derive(Clone, Default)]
+pub(crate) struct DesktopEncoderObservation(
+    Arc<Mutex<(u64, Option<crate::media::gpu::DesktopEncoderDevice>)>>,
+);
+
+impl DesktopEncoderObservation {
+    pub(crate) fn current(&self) -> Option<crate::media::gpu::DesktopEncoderDevice> {
+        self.0.lock().ok()?.1.clone()
+    }
+
+    fn begin(&self, device: crate::media::gpu::DesktopEncoderDevice) -> Arc<DesktopEncoderTag> {
+        let mut state = self.0.lock().unwrap();
+        state.0 = state.0.wrapping_add(1);
+        state.1 = None;
+        Arc::new(DesktopEncoderTag {
+            owner: self.clone(), epoch: state.0, device, reported: AtomicBool::new(false),
+        })
+    }
+}
+
+struct DesktopEncoderTag {
+    owner: DesktopEncoderObservation,
+    epoch: u64,
+    device: crate::media::gpu::DesktopEncoderDevice,
+    reported: AtomicBool,
+}
+
+impl DesktopEncoderTag {
+    fn frame_admitted(&self) {
+        if !self.reported.load(Ordering::Relaxed) && !self.reported.swap(true, Ordering::Relaxed) {
+            let mut state = self.owner.0.lock().unwrap();
+            if state.0 == self.epoch { state.1 = Some(self.device.clone()); }
+        }
+    }
+}
+
+impl Drop for DesktopEncoderTag {
+    fn drop(&mut self) {
+        let mut state = self.owner.0.lock().unwrap();
+        if state.0 == self.epoch { state.1 = None; }
+    }
+}
+
 /// Handle for sending multiplexed packets to a connected peer (TCP or USB).
 /// Uses a dedicated high-priority control/audio queue and a small bounded video queue
 /// so congested video never head-of-line blocks KeepAlive, ClockSync, haptics, or audio.
@@ -669,6 +713,8 @@ pub struct PeerSender {
     video_counters: Arc<[(AtomicU64, AtomicU64); 256]>,
     // Local desktop benchmark sink only. Its dummy channels are disconnected.
     pub(crate) benchmark_origin: Option<(u32, u32)>,
+    desktop_observation: Option<DesktopEncoderObservation>,
+    desktop_encoder: Option<Arc<DesktopEncoderTag>>,
 }
 
 impl PeerSender {
@@ -693,6 +739,8 @@ impl PeerSender {
             is_usb,
             resync_rx: None,
             benchmark_origin: None,
+            desktop_observation: None,
+            desktop_encoder: None,
             video_counters: Arc::new(std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0)))),
         }
     }
@@ -713,8 +761,24 @@ impl PeerSender {
             is_usb: false,
             resync_rx: Some(resync_rx),
             benchmark_origin: None,
+            desktop_observation: None,
+            desktop_encoder: None,
             video_counters: Arc::new(std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0)))),
         }
+    }
+
+    pub(crate) fn observing_desktop_encoder(&self, observation: DesktopEncoderObservation) -> Self {
+        let mut sender = self.clone();
+        sender.desktop_observation = Some(observation);
+        sender
+    }
+
+    pub(crate) fn for_desktop_encoder(&self, backend: crate::media::encoder::EncoderBackend, device: Option<&str>) -> Self {
+        let mut sender = self.clone();
+        sender.desktop_encoder = self.desktop_observation.as_ref().map(|o| {
+            o.begin(crate::media::gpu::desktop_encoder_device(backend, device))
+        });
+        sender
     }
 
     pub(crate) fn video_network_feedback(&self, channels: &[u8]) -> Option<VideoNetworkFeedback> {
@@ -897,6 +961,7 @@ impl PeerSender {
                 TransportPacket { channel, payload }, is_keyframe, desktop_low_buffer().then_some(fps), native,
             ),
         };
+        if accepted && let Some(tag) = &self.desktop_encoder { tag.frame_admitted(); }
         self.account_video(channel, len, accepted)
     }
 
@@ -1897,6 +1962,35 @@ fn spawn_tcp_transport_internal(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn desktop_encoder_is_reported_only_for_an_admitted_current_generation() {
+        use crate::media::encoder::EncoderBackend;
+        let (ctrl, _ctrl_rx) = mpsc::channel(1);
+        let (video, mut rx) = mpsc::channel(1);
+        let observation = DesktopEncoderObservation::default();
+        let peer = PeerSender::new(ctrl, video, "test".into(), false)
+            .observing_desktop_encoder(observation.clone());
+        let intel = peer.for_desktop_encoder(EncoderBackend::Qsv, Some("/dev/dri/renderD999999"));
+        assert!(observation.current().is_none());
+        assert!(peer.try_send_video(7, Bytes::from_static(b"fill")));
+        assert!(!intel.try_send_desktop_frame(7, Bytes::from_static(b"rejected"), true, 60));
+        assert!(observation.current().is_none());
+        rx.try_recv().unwrap();
+        assert!(intel.try_send_desktop_frame(7, Bytes::from_static(b"encoded"), true, 60));
+        let route = observation.current().unwrap();
+        assert_eq!(route.backend, EncoderBackend::Qsv);
+        assert_eq!(route.label.as_deref(), Some("/dev/dri/renderD999999"));
+        rx.try_recv().unwrap();
+
+        let fallback = peer.for_desktop_encoder(EncoderBackend::Software, None);
+        assert!(observation.current().is_none());
+        assert!(fallback.try_send_native_desktop_frame(7, Bytes::from_static(b"fresh"), true, 60));
+        drop(intel);
+        assert_eq!(observation.current().unwrap().backend, EncoderBackend::Software);
+        drop(fallback);
+        assert!(observation.current().is_none());
+    }
+
     use super::*;
     use crate::transport::framing::encode_packet;
     use bytes::BytesMut;
@@ -2216,6 +2310,25 @@ mod tests {
     }
 
     #[test]
+    fn dropped_desktop_frame_preserves_a_new_recovery_gop() {
+        for native in [false, true] {
+            let q = QueuedVideoQueue::new();
+            let pkt = |payload: &'static [u8]| TransportPacket { channel: 3, payload: Bytes::from_static(payload) };
+            assert!(q.push_desktop_frame(pkt(b"initial IDR"), true, Some(90), native));
+            assert!(q.try_pop().unwrap().is_keyframe);
+            assert!(q.push_desktop_frame(pkt(b"expired P"), false, Some(90), native));
+            assert!(!q.try_pop().unwrap().is_keyframe);
+            assert!(q.push_desktop_frame(pkt(b"new IDR"), true, Some(90), native));
+            assert!(q.push_desktop_frame(pkt(b"new P"), false, Some(90), native));
+            assert_eq!(q.purge_after_dropped_frame(3, 1), (0, 0, 0, false));
+            assert_eq!(q.inner.lock().unwrap().channels[&3].dropped, 1);
+            assert!(!q.take_overflowed());
+            assert_eq!(q.try_pop().unwrap().pkt.payload.as_ref(), b"new IDR");
+            assert_eq!(q.try_pop().unwrap().pkt.payload.as_ref(), b"new P");
+        }
+    }
+
+    #[test]
     fn native_desktop_congestion_preserves_reference_prefix_and_other_displays() {
         let q = QueuedVideoQueue::new();
         let pkt = |channel| TransportPacket { channel, payload: Bytes::from_static(b"frame") };
@@ -2231,6 +2344,7 @@ mod tests {
         assert_eq!(q.try_pop().unwrap().pkt.channel, 4);
         assert!(!q.take_overflowed());
         assert!(q.push_desktop_frame(pkt(3), true, Some(90), true));
+        assert!(q.try_pop().unwrap().is_keyframe);
         assert!(!q.purge_after_dropped_frame(3, 1).3);
         assert!(q.feedback(&[3]).needs_idr);
         assert!(!q.take_overflowed());

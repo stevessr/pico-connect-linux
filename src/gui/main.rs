@@ -650,6 +650,32 @@ mod tests {
     }
 
     #[test]
+    fn overview_reports_the_active_encoder_not_an_installed_gpu_sensor() {
+        use pico_connect_linux::{
+            desktop::nvidia_budget::GpuSample,
+            media::{encoder::EncoderBackend, gpu::DesktopEncoderDevice},
+            runtime::DesktopEncoderStatus,
+        };
+        let mut rt = scene("overview");
+        rt.state.st.connected_peers.values_mut().for_each(|p| p.vr_streaming = false);
+        rt.state.st.host_gpu_telemetry = Some(GpuSample {
+            sampled_at: std::time::Instant::now(), name: "Unrelated NVIDIA adapter".into(),
+            gpu_percent: Some(10), memory_controller_percent: None, encoder_percent: Some(0),
+            temperature_c: None, power_mw: None, vram_percent: None, desktop_budget_percent: 100,
+        });
+        rt.state.st.host_desktop_encoders = vec![DesktopEncoderStatus {
+            output: "eDP-1".into(),
+            device: DesktopEncoderDevice {
+                backend: EncoderBackend::Qsv, pci_id: None, label: Some("Intel · renderD128".into()),
+            },
+        }];
+        settle(&mut rt);
+        let elements = rt.elements();
+        assert!(elements.iter().any(|e| e.text.as_deref() == Some("Intel · renderD128 · Intel QSV")));
+        assert!(!elements.iter().any(|e| e.text.as_deref() == Some("Unrelated NVIDIA adapter")));
+    }
+
+    #[test]
     fn overview_tracks_each_hand_independently_and_reverts_to_fixed_view() {
         let mut rt = scene("overview");
         settle(&mut rt);
