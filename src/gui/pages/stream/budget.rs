@@ -84,17 +84,11 @@ pub(super) fn panel(s: &Gui, k: &Kit) -> El {
                     })
                     .build(k)
                     .key(slider_key),
-            );
+            ).child(muted(k, &format!("{rate} Mbps")));
         } else {
             control = control.child(muted(k, s.t("每屏默认", "Default")));
         }
-        rows.push(item(
-            k,
-            &name,
-            control
-                .child(muted(k, &format!("{rate} Mbps")))
-                .child(toggle),
-        ));
+        rows.push(item(k, &name, control.child(toggle)));
     }
     group(k, s.t("多屏码率", "Display budgets"), Some(info(k, s.t(
         "重启生效。仅串流中的屏幕分配预算，超出总上限时按比例缩减。每屏至少 4 Mbps，不足时拒绝新增请求。限制编码目标，不限制网络瞬时峰值。",
