@@ -1,6 +1,9 @@
 #pragma once
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
+#include <string>
 namespace pico_nv12 {
 // Snapshot once per Vulkan initialization. Explicit 0/1 flags override presets.
 struct PerfOptions {
@@ -41,6 +44,80 @@ struct PerfOptions {
         if(o.joint)o.tune=true;
         return o;
     }
-    static PerfOptions FromEnv(){return Load([](const char* k){return std::getenv(k);});}
+    static PerfOptions FromEnv(){return Load([](const char* k)->const char*{return std::getenv(k);});}
+    // Server-managed profile: `~/.local/share/pico-connect-linux/vr-perf-profile` (one
+    // `key=value` per line, `profile=balanced|latency` selects a preset). Environment
+    // variables keep priority so manual experiments always win.
+    static PerfOptions FromEnvOrFile(){
+        struct KV{char k[260];char v[260];};
+        static const unsigned kMaxKvs=24;
+        static KV kvs[kMaxKvs];
+        static unsigned kv_count=0;
+        static bool loaded=false;
+        if(!loaded){
+            loaded=true;
+            const char* home=std::getenv("HOME");
+            if(home){
+                std::string path=std::string(home)+"/.local/share/pico-connect-linux/vr-perf-profile";
+                FILE* fp=std::fopen(path.c_str(),"r");
+                if(fp){
+                    char line[256];
+                    while(kv_count<kMaxKvs&&std::fgets(line,sizeof(line),fp)){
+                        char* end=std::strchr(line,'\n');
+                        if(end)*end=0;
+                        end=std::strchr(line,'\r');
+                        if(end)*end=0;
+                        char* eq=std::strchr(line,'=');
+                        char* key=line;
+                        const char* value="1";
+                        if(eq){*eq=0;value=eq+1;}
+                        // Trim leading spaces; skip comments (#) and empties.
+                        while(*key==' ')++key;
+                        if(*key==0||*key=='#')continue;
+                        KV& dst=kvs[kv_count++];
+                        std::snprintf(dst.k,sizeof(dst.k),"%s",key);
+                        std::snprintf(dst.v,sizeof(dst.v),"%s",value);
+                    }
+                    std::fclose(fp);
+                }
+            }
+        }
+        return Load([](const char* k)->const char*{
+            const char* env=std::getenv(k);
+            if(env)return env;
+            // Accept bare, lower-case aliases (`fused=1`, `async_nvenc=0`, `profile=balanced`).
+            for(unsigned i=0;i<kv_count;++i){
+                if(std::strcmp(kvs[i].k,k)==0)return (const char*)kvs[i].v;
+                if(std::strncmp(k,"PICO_VR_",8)==0&&
+                    strcasecmp(kvs[i].k,k+8)==0)return (const char*)kvs[i].v;
+            }
+            // Short aliases for the long PICO_VR_* flag names.
+            static const struct{const char* short_key;const char* full_key;} aliases[]={
+                {"fused","PICO_VR_FUSED_NV12"},{"async","PICO_VR_ASYNC_NVENC"},
+                {"timing","PICO_VR_GPU_TIMING"},{"lut","PICO_VR_AADT_LUT"},
+                {"specialize","PICO_VR_SPECIALIZE_AADT"},{"joint","PICO_VR_AUTOTUNE_VARIANTS"},
+                {"half","PICO_VR_FP16_SAMPLING"},{"warp","PICO_VR_WARP_COORD"},
+                {"wide","PICO_VR_WIDE_WORKGROUP"},{"axis","PICO_VR_AXIS_SAMPLING"},
+                {"merge","PICO_VR_MERGE_TAPS"},{"adaptive","PICO_VR_ADAPTIVE_SAMPLING"},
+                {"strict","PICO_VR_STRICT_READ_HOLD"},{"nonblocking","PICO_VR_NONBLOCKING_ENCODE"},
+                {"early","PICO_VR_EARLY_TIMELINE_DISPATCH"},{"deferred","PICO_VR_DEFERRED_CAPTURE"},
+                {"external","PICO_VR_EXTERNAL_TIMELINE"},{"copy","PICO_VR_COPY_BITSTREAM"},
+                {"tune","PICO_VR_AUTOTUNE"},
+            };
+            for(const auto& a:aliases){
+                if(std::strcmp(k,a.full_key)==0){
+                    for(unsigned i=0;i<kv_count;++i){
+                        if(strcasecmp(kvs[i].k,a.short_key)==0)return (const char*)kvs[i].v;
+                    }
+                }
+            }
+            if(std::strcmp(k,"PICO_VR_PERF_PROFILE")==0){
+                for(unsigned i=0;i<kv_count;++i){
+                    if(strcasecmp(kvs[i].k,"profile")==0)return (const char*)kvs[i].v;
+                }
+            }
+            return (const char*)nullptr;
+        });
+    }
 };
 }

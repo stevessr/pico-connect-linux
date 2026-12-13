@@ -1,4 +1,4 @@
-//! One selection binds the format to a tested device and encoder.
+//! One selection binds the format to a detected device and encoder.
 use pico_connect_linux::media::encoder::EncoderBackend;
 use pico_connect_linux::media::encoder_probe::{self, DeviceChoices, Format};
 use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
@@ -15,7 +15,7 @@ pub fn finish_benchmark(s: &mut Gui, report: Option<pico_connect_linux::desktop:
 }
 
 pub fn stop_if_inactive(s: &mut Gui) {
-    if s.encoder_picker.bench.busy() && (s.open != Some("encoder-benchmark") || bench::streaming(s)) {
+    if s.encoder_picker.bench.busy() && !bench::can_sample(s) {
         s.encoder_picker.bench.stop();
     }
 }
@@ -194,8 +194,8 @@ fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
                 ui::muted(
                     k,
                     s.t(
-                        "未检测到可用格式，请检查 FFmpeg 和驱动后重新检测。",
-                        "No usable formats. Check FFmpeg and GPU drivers, then rescan.",
+                        "未检测到可用格式，请检查驱动和编码库后重新检测。",
+                        "No formats detected. Check drivers and codec libraries, then rescan.",
                     ),
                 )
                 .wrap(),
@@ -226,7 +226,7 @@ fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
     let mut footer = row().w_full().center_y().gap(12.0);
     if picker.scanning {
         footer = footer
-            .child(ui::muted(k, s.t("正在试编码，请稍候…", "Testing encoders…")).role("status"));
+            .child(ui::muted(k, s.t("正在查询编码能力…", "Querying encoder capabilities…")).role("status"));
     } else {
         footer = footer.child(
             Button::new(s.t("重新检测", "Rescan"))
@@ -236,7 +236,7 @@ fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
                 .key("encoder-rescan"),
         );
     }
-    if !picker.scanning && !formats.is_empty() {
+    if !picker.scanning {
         footer = footer.child(Button::new(s.t("编码测速", "Benchmark"))
             .variant(ButtonVariant::Outline)
             .on_press(|s: &mut Gui| s.open = Some("encoder-benchmark"))
@@ -250,8 +250,8 @@ fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
             .key("encoder-cancel"),
     );
     Dialog::new("encoder-picker", s.t("选择 GPU、编码器与视频格式", "Choose GPU, encoder and video format"))
-        .description(s.t("点击格式即可选择。仅列出试编码通过且符合当前协议的格式，重启服务后生效。",
-            "Select a tested format compatible with the current protocol. Restart the service to apply."))
+        .description(s.t("仅显示本机报告且符合当前协议的格式。点击选择，重启服务后生效。",
+            "Select a detected format compatible with the current protocol. Restart the service to apply."))
         .open(true).width(720.0).height(520.0)
         .on_close(|s: &mut Gui| s.open = None).close_label(s.t("关闭", "Close"))
         .child(col().w_full().grow(1.0).shrink().min_h(0.0).scroll(ScrollSpec::default()).child(list).key("encoder-list"))

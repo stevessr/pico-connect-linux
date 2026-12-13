@@ -37,13 +37,18 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config protobuf-compiler libprotobuf-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libvulkan-dev libpipewire-0.3-dev libavcodec-dev libavutil-dev libva-dev glslang-tools spirv-tools
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config protobuf-compiler libprotobuf-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libvulkan-dev libpipewire-0.3-dev libavcodec-dev libavutil-dev libva-dev libvpl-dev glslang-tools spirv-tools
       - name: Update stable Rust
         run: rustup update stable
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
         with:
           tool: nextest@0.9.150
+      - name: Verify oneVPL dispatcher and render-node selection
+        run: |
+          c++ -std=c++17 -Wall -Wextra -rdynamic $(pkg-config --cflags libva vpl) \
+            tests/onevpl_probe.cpp -ldl -o "$RUNNER_TEMP/onevpl-probe-test"
+          "$RUNNER_TEMP/onevpl-probe-test"
       - name: Run desktop and TCP regression tests
         env:
           PICO_REQUIRE_NATIVE_DESKTOP: '1'
@@ -54,6 +59,7 @@ jobs:
             'transport::tcp::tests' \
             'transport::framing::' \
             'media::bitrate::' \
+            'media::encoder_probe::' \
             'media::encoder::' \
             'session::refresh_cap_tests' \
             'session::performance_panel_does_not_report_stale_or_unmeasured_values' \
@@ -61,6 +67,8 @@ jobs:
             'runtime::tracker_status_and_telemetry_are_session_local' \
             'vr::'
           cargo +stable check --locked --bins
+          cargo +stable nextest run --locked --bin pico-connect-gui \
+            'pages::encoder_picker::bench::tests' 'benchmark_navigation_does_not_change_encoder'
   steamvr:
     runs-on: ubuntu-24.04
     # Software Vulkan pipeline compilation can take several minutes per mode.

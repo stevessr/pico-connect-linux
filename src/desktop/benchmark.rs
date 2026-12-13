@@ -4,10 +4,13 @@ use super::{backend, capture, virtual_display::VirtualDisplayManager};
 use crate::{
     media::{
         encoder::{CaptureSource, VideoEncoderConfig, effective_backend},
-        encoder_probe::Format,
-        gpu::{EncoderRouting, EncoderSelection, nearest_display_selection, resolve_selection},
+        encoder_probe::{Format, Resolver},
+        gpu::{EncoderRouting, EncoderSelection, nearest_display_selection},
     },
-    proto::ps_rpc::pico_connect::{DisplayInfo, Resolution},
+    proto::ps_rpc::{
+        pico_connect::{DisplayInfo, Resolution},
+        video_codec_config::VideoCodecType,
+    },
     refresh_rate::{desktop_target_fps, effective_desktop_fps_limit},
     session::{ServerConfig, nvenc_hevc_pad_right},
     transport::tcp::PeerSender,
@@ -162,6 +165,21 @@ fn route(cfg: &ServerConfig, name: &str, forced: Option<&EncoderSelection>) -> E
         .unwrap_or_else(|| EncoderSelection::new(cfg.encoder_backend, cfg.encoder_gpu.clone()))
 }
 
+// Match start_server_runtime: global Auto uses the protocol-adjusted format;
+// explicit per-display overrides use the desktop QSV color setting. Nearest
+// already names a concrete backend; only Auto probes codec capabilities.
+fn probe_format(cfg: &ServerConfig, output: &str, route: &EncoderSelection) -> Format {
+    let ten_bit = if cfg.display_encoders.contains_key(output) {
+        cfg.qsv_color.ten_bit(route.backend, cfg.codec, true)
+    } else {
+        cfg.effective_bit_depth() == 10
+    };
+    Format {
+        codec: cfg.codec,
+        ten_bit,
+    }
+}
+
 struct Workers {
     stop: watch::Sender<bool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -192,14 +210,16 @@ pub async fn run(
 }
 
 async fn measure(
-    cfg: ServerConfig,
+    mut cfg: ServerConfig,
     peer: Option<String>,
     candidate: Option<(EncoderSelection, Format)>,
     mut cancel: oneshot::Receiver<()>,
     displays: Vec<DisplayInfo>,
     source: CaptureSource,
 ) -> Result<Report> {
+    cfg.restrict_protocol_features(None);
     let package = cfg.media_package(peer.as_deref());
+    let mut resolver = Resolver::default();
     let limit = effective_desktop_fps_limit(cfg.desktop_fps, displays.len());
     let manager = VirtualDisplayManager::new();
     let mut jobs = Vec::new();
@@ -229,7 +249,20 @@ async fn measure(
         if !(320..=16384).contains(&width) || !(240..=16384).contains(&height) {
             continue;
         }
-        let Ok((backend, device)) = resolve_selection(&selection) else {
+        // One native cache across all outputs. Never guess Auto from the
+        // presence of a device file before asking the per-format resolver.
+        let requested = candidate
+            .as_ref()
+            .map(|v| v.1)
+            .unwrap_or_else(|| probe_format(&cfg, &d.display_name, &selection));
+        let resolved = tokio::select! {
+            biased;
+            _ = &mut cancel => anyhow::bail!("cancelled"),
+            route = resolver.resolve_for_format(
+                selection.backend, selection.gpu.as_deref(), requested
+            ) => route,
+        };
+        let Ok((backend, device)) = resolved else {
             continue;
         };
         let codec = crate::session::desktop_video_codec_for(&cfg, peer.as_deref(), backend);
@@ -243,7 +276,13 @@ async fn measure(
                 && matches!(source, CaptureSource::Auto | CaptureSource::Screencopy),
         });
         samples[index].route = format!(
-            "{backend:?} {}",
+            "{backend:?} {} {}",
+            match format.codec {
+                VideoCodecType::KH265 if format.ten_bit => "HEVC 10-bit",
+                VideoCodecType::KH265 => "HEVC",
+                VideoCodecType::KAv1 => "AV1",
+                _ => "H.264",
+            },
             selection.gpu.as_deref().or(device.as_deref()).unwrap_or("")
         );
         let config = VideoEncoderConfig {
@@ -384,6 +423,26 @@ mod tests {
             samples: vec![row(Ok(200)), row(Err(Missing::NoFrames)), row(Ok(240))],
         };
         assert_eq!(report.rates(), (2, 110.));
+    }
+
+    #[test]
+    fn auto_resolution_uses_the_requested_format_per_output() {
+        let mut cfg = ServerConfig {
+            codec: Format::ALL[2].codec,
+            bit_depth_10: true,
+            encoder_backend: EncoderBackend::Auto,
+            ..Default::default()
+        };
+        let pinned = EncoderSelection::new(EncoderBackend::Auto, Some("0000:00:02.0".into()));
+        cfg.display_encoders.insert("left".into(), pinned.clone());
+        let global = route(&cfg, "right", None);
+        assert_eq!(probe_format(&cfg, "right", &global), Format::ALL[2]);
+        let local = route(&cfg, "left", None);
+        assert_eq!(local, pinned);
+        assert_eq!(probe_format(&cfg, "left", &local), Format::ALL[1]);
+        cfg.qsv_color.p010 = true;
+        let qsv = EncoderSelection::new(EncoderBackend::Qsv, None);
+        assert_eq!(probe_format(&cfg, "left", &qsv), Format::ALL[2]);
     }
 
     #[tokio::test]

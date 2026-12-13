@@ -3545,7 +3545,7 @@ private:
         return true;
     }
     bool InitLocked() {
-        perf_options_=pico_nv12::PerfOptions::FromEnv();
+        perf_options_=pico_nv12::PerfOptions::FromEnvOrFile();
         if(auto* log=vr::VRDriverLog()) {
             char msg[256];std::snprintf(msg,sizeof(msg),"[pico_linux] VR profile=%s requested fused=%d async=%d deferred=%d nonblock=%d external=%d fp16=%d adaptive=%d\\n",perf_options_.name,int(perf_options_.fused),int(perf_options_.async),int(perf_options_.deferred),int(perf_options_.nonblocking),int(perf_options_.external),int(perf_options_.half),int(perf_options_.adaptive));log->Log(msg);
         }

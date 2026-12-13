@@ -3,6 +3,7 @@
 use super::*;
 use pico_connect_linux::desktop::benchmark::{self, Missing, Report};
 use pico_connect_linux::media::gpu::EncoderSelection;
+use pico_connect_linux::runtime::RuntimeState;
 use std::collections::VecDeque;
 use tokio::sync::oneshot;
 
@@ -36,15 +37,23 @@ impl Bench {
     }
 }
 
-pub(super) fn streaming(s: &Gui) -> bool {
-    s.st.connected_peers
+fn streaming(st: &RuntimeState) -> bool {
+    st.connected_peers
         .values()
-        .chain(s.st.connected_peer.iter())
+        .chain(st.connected_peer.iter())
         .any(|peer| peer.desktop_streaming || peer.vr_streaming)
 }
 
+// EncoderSpeed is drained before Gui::tick refreshes the displayed snapshot.
+// Never admit the next capture solely on the previous frame's peer state.
+pub(super) fn can_sample(s: &Gui) -> bool {
+    s.open == Some("encoder-benchmark")
+        && !streaming(&s.st)
+        && s.core.status.read().is_ok_and(|state| !streaming(&state))
+}
+
 fn start(s: &mut Gui, jobs: Vec<Job>) {
-    if streaming(s) {
+    if !can_sample(s) {
         return;
     }
     let picker = &mut s.encoder_picker;
@@ -57,6 +66,10 @@ fn start(s: &mut Gui, jobs: Vec<Job>) {
 }
 
 fn advance(s: &mut Gui) {
+    if !can_sample(s) {
+        s.encoder_picker.bench.stop();
+        return;
+    }
     let b = &mut s.encoder_picker.bench;
     let Some(job) = b.queue.pop_front() else {
         return;
@@ -73,8 +86,33 @@ fn advance(s: &mut Gui) {
             job.format,
         )
     });
+    let status = s.core.status.clone();
     s.core.rt.spawn(async move {
-        let result = benchmark::run(cfg, peer, candidate, rx).await;
+        // The window may be minimized. Keep cancellation independent of GUI
+        // ticks and await worker/portal cleanup before notifying the queue.
+        let (stop, stopped) = oneshot::channel();
+        let run = benchmark::run(cfg, peer, candidate, stopped);
+        tokio::pin!(run);
+        let interrupted = async {
+            loop {
+                if !status.read().is_ok_and(|state| !streaming(&state)) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        };
+        let outcome = tokio::select! {
+            biased;
+            _ = rx => None,
+            _ = interrupted => None,
+            result = &mut run => Some(result),
+        };
+        let Some(result) = outcome else {
+            let _ = stop.send(());
+            let _ = run.await;
+            let _ = tx.send(Event::EncoderSpeed(None));
+            return;
+        };
         if let Err(ref error) = result {
             tracing::debug!(%error, backend=?job.backend, format=?job.format, "encoder benchmark stopped or failed");
         }
@@ -83,6 +121,7 @@ fn advance(s: &mut Gui) {
 }
 
 pub(super) fn finish(s: &mut Gui, report: Option<Report>) {
+    super::stop_if_inactive(s);
     let b = &mut s.encoder_picker.bench;
     let Some(job) = b.current.take() else { return };
     if b.cancel.take().is_some() {
@@ -142,7 +181,7 @@ fn entry(s: &Gui, k: &Kit, job: Job, key: String) -> El {
             .child(
                 Button::new(s.t("测速", "Run"))
                     .variant(ButtonVariant::Outline)
-                    .disabled(b.busy() || s.demo || streaming(s))
+                    .disabled(b.busy() || s.demo || streaming(&s.st))
                     .on_press(move |s: &mut Gui| start(s, vec![job.clone()]))
                     .build(k)
                     .key(key),
@@ -184,7 +223,7 @@ pub(super) fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
     let picker = &s.encoder_picker;
     let b = &picker.bench;
     let mut list = col().w_full().px(16.).gap(12.).pb(12.);
-    if streaming(s) {
+    if streaming(&s.st) {
         list = list.child(ui::muted(
             k,
             s.t(
@@ -253,7 +292,7 @@ pub(super) fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
             .child(spacer())
             .child(
                 Button::new(s.t("逐项对比全部", "Compare all"))
-                    .disabled(jobs.is_empty() || s.demo || streaming(s))
+                    .disabled(jobs.is_empty() || s.demo || streaming(&s.st))
                     .on_press(move |s: &mut Gui| start(s, jobs.clone()))
                     .build(k)
                     .key("bench-all"),
@@ -295,10 +334,43 @@ mod tests {
     }
 
     #[test]
+    fn late_result_cannot_advance_when_runtime_is_already_streaming() {
+        let mut s = Gui::new(true);
+        crate::demo::fill(&mut s);
+        s.open = Some("encoder-benchmark");
+        s.demo = false;
+        *s.core.status.write().unwrap() = std::mem::take(&mut s.st);
+        assert!(!streaming(&s.st)); // stale frame, live runtime is busy
+        assert!(!can_sample(&s));
+        let job = Job {
+            routed: true,
+            id: None,
+            backend: EncoderBackend::Software,
+            format: Format::ALL[0],
+        };
+        let (tx, mut rx) = oneshot::channel();
+        let b = &mut s.encoder_picker.bench;
+        b.current = Some(job.clone());
+        b.queue.push_back(job);
+        b.cancel = Some(tx);
+        finish(
+            &mut s,
+            Some(Report {
+                samples: vec![],
+                seconds: 4.0,
+            }),
+        );
+        assert!(rx.try_recv().is_ok());
+        let b = &s.encoder_picker.bench;
+        assert!(!b.busy() && b.queue.is_empty() && b.results.is_empty());
+    }
+
+    #[test]
     #[ignore = "requires a consenting desktop session and FFmpeg with libx264 and libx265"]
     fn live_serial_queue_and_stop() {
         let mut s = Gui::new(true);
         s.demo = false;
+        s.open = Some("encoder-benchmark");
         let jobs: Vec<_> = Format::ALL[..2]
             .iter()
             .map(|&format| Job {

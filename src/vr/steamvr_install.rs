@@ -166,6 +166,22 @@ pub fn write_driver_display_config(eye_width: u32, eye_height: u32, fps: u32) ->
     write_driver_full_config(eye_width, eye_height, fps, 0, 0)
 }
 
+/// Seed the driver's VR performance profile (`vr-perf-profile`, read by `driver_pico_linux.so` at
+/// init). The balanced preset overlaps NVENC with capture (`fused` + `async`), removing the serial
+/// encode stall that made 90 Hz direct NVENC fall to ~72 fps with visible judder. Only writes when
+/// the file is absent, so explicit user edits and `PICO_VR_*` environment experiments always win.
+pub fn ensure_vr_perf_profile() -> Result<()> {
+    let path = pico_data_dir().join("vr-perf-profile");
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    if fs::exists(&path)? {
+        return Ok(());
+    }
+    fs::write(&path, "profile=balanced\n")?;
+    Ok(())
+}
+
 /// Locate pre-built C++ driver `.so` via `PICO_CONNECT_DRIVER_DIR`, Nix package `share/`/`lib/`,
 /// next to current executable, or in `./steamvr-driver/build/`.
 pub fn find_built_so(filename: &str) -> Option<PathBuf> {
@@ -737,6 +753,7 @@ pub fn launch_steamvr() -> Result<()> {
 /// Write/refresh OpenVR input profiles & SteamVR Dashboard bindings for both physical PICO
 /// controllers and native PICO optical hand tracking (`pico_hand`).
 pub fn ensure_driver_input_profiles() -> Result<()> {
+    let _ = ensure_vr_perf_profile();
     let input_dir = installed_driver_dir().join("resources/input");
     fs::create_dir_all(&input_dir)?;
     fs::write(

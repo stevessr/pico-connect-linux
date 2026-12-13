@@ -2750,7 +2750,7 @@ impl PeerSession {
                 );
             }
             TrackingControlCmd::SetAudioPaused(paused) => {
-                self.audio_paused.store(paused, Ordering::Relaxed);
+                self.set_audio_paused(paused);
                 let ev = ChangeAudioPauseStateEvent { pause_flag: paused };
                 self.send_switch_notify(event_types::CHANGE_AUDIO_PAUSE_STATE, &ev)
                     .await?;
@@ -4828,28 +4828,7 @@ impl PeerSession {
                             }
                         }
                         for aus in &sp.audio_streams {
-                            if let Some(cc) = &aus.connection_config {
-                                let remote_ch = cc.channel as u8;
-                                tracing::debug!(
-                                    stream_id = %String::from_utf8_lossy(&aus.stream_id),
-                                    remote_ch,
-                                    dir = cc.direction,
-                                    "{}", crate::i18n::tr("HMD remote AudioStream channel", "头显远端 AudioStream 通道")
-                                );
-                                if remote_ch > 0
-                                    && let Some(tx_ch) = self.audio_tx_channels.get(&aus.stream_id)
-                                {
-                                    let prev = tx_ch.swap(remote_ch, Ordering::Relaxed);
-                                    if prev != remote_ch {
-                                        debug!(
-                                            prev_ch = prev,
-                                            remote_ch,
-                                            "{}",
-                                            crate::i18n::tr("retargeted audio sender to HMD remote channel", "已将音频发送器重定向到头显远端通道")
-                                        );
-                                    }
-                                }
-                            }
+                            self.bind_speaker_channel(aus);
                         }
                         for es in &sp.event_streams {
                             if let Some(cc) = &es.connection_config {
@@ -5035,7 +5014,7 @@ impl PeerSession {
             }
             event_types::CHANGE_AUDIO_PAUSE_STATE => {
                 if let Ok(ev) = ChangeAudioPauseStateEvent::decode(em.contents.as_slice()) {
-                    self.audio_paused.store(ev.pause_flag, Ordering::Relaxed);
+                    self.set_audio_paused(ev.pause_flag);
                     debug!(
                         paused = ev.pause_flag,
                         "{}", crate::i18n::tr("HMD ChangeAudioPauseStateEvent updated", "头显已更新音频暂停状态（ChangeAudioPauseStateEvent）")
@@ -5045,14 +5024,7 @@ impl PeerSession {
             event_types::CHANGE_AUDIO_STREAM_PARAM => {
                 if let Ok(ev) = ChangeAudioStreamParamEvent::decode(em.contents.as_slice()) {
                     for aus in &ev.audio_streams {
-                        if let Some(cc) = &aus.connection_config {
-                            let remote_ch = cc.channel as u8;
-                            if remote_ch > 0
-                                && let Some(tx_ch) = self.audio_tx_channels.get(&aus.stream_id)
-                            {
-                                tx_ch.store(remote_ch, Ordering::Relaxed);
-                            }
-                        }
+                        self.bind_speaker_channel(aus);
                     }
                     debug!(
                         streams = ev.audio_streams.len(),
@@ -6767,7 +6739,7 @@ impl PeerSession {
                 return Err(e);
             }
         };
-        let (mic_tx, mic_rx) = mpsc::channel(64);
+        let (mic_tx, mic_rx) = mpsc::channel(crate::media::audio::MIC_INBOX_PACKETS);
         self.channel_roles
             .insert(mic_ch, ChannelRole::AudioMicReceiver { mic_tx });
 
@@ -6815,6 +6787,31 @@ impl PeerSession {
     fn rollback_pending_audio(&mut self, pending: &PendingAudioStreams) {
         self.channel_roles.remove(&pending.spk_ch);
         self.channel_roles.remove(&pending.mic_ch);
+    }
+
+    fn bind_speaker_channel(&self, stream: &AudioStream) {
+        let Some(cc) = &stream.connection_config else { return };
+        let Ok(remote_ch) = u8::try_from(cc.channel) else {
+            warn!(channel = cc.channel, "{}", crate::i18n::tr("headset audio channel exceeds transport channel range", "头显音频通道超出传输通道范围"));
+            return;
+        };
+        if remote_ch > 0 && let Some(tx_ch) = self.audio_tx_channels.get(&stream.stream_id) {
+            let prev_ch = tx_ch.swap(remote_ch, Ordering::Relaxed);
+            if prev_ch != remote_ch {
+                self.sender.reset_audio();
+                debug!(
+                    prev_ch, remote_ch,
+                    stream_id = %String::from_utf8_lossy(&stream.stream_id),
+                    "{}", crate::i18n::tr("retargeted audio sender to HMD remote channel", "已将音频发送器重定向到头显远端通道")
+                );
+            }
+        }
+    }
+
+    fn set_audio_paused(&self, paused: bool) {
+        if self.audio_paused.swap(paused, Ordering::Relaxed) != paused {
+            self.sender.reset_audio();
+        }
     }
 
     fn activate_pending_audio(&mut self, pending: PendingAudioStreams) {
@@ -6894,6 +6891,7 @@ impl PeerSession {
         }
         if let Some(grp) = self.active_audio.take() {
             let _ = grp.stop_tx.send(true);
+            self.sender.reset_audio();
             for ch in grp.channels {
                 self.channel_roles.remove(&ch);
             }

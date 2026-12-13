@@ -164,6 +164,15 @@ fn emit_desktop_au(
     if ch == 0 {
         return;
     }
+    // IVF yields complete AV1 OBUs, not Annex-B NALs. A local meter has
+    // no decoder to synchronize; never bypass the IDR gate on a real peer.
+    if codec == VideoCodecType::KAv1 && sender.benchmark_origin.is_some() {
+        if !au.is_empty() && sender.try_send_desktop_frame(ch, au, false, fps) {
+            *frames_sent += 1;
+            *frame_index = frame_index.wrapping_add(1);
+        }
+        return;
+    }
     if ch != *last_sent_ch {
         *last_sent_ch = ch;
         *awaiting_initial_idr = true;
@@ -1685,6 +1694,12 @@ pub(crate) fn keyframe_interval(fps: u32) -> u32 {
     fps.max(30)
 }
 
+// The normal GStreamer fast path negotiates NV12, not P010/Main10.
+// Keep 10-bit jobs on the explicit pixel-format/profile encoder path.
+fn supports_gst_nvenc(cfg: &VideoEncoderConfig, backend: EncoderBackend) -> bool {
+    cfg.device.is_none() && backend == EncoderBackend::Nvenc && !cfg.bit_depth_10
+}
+
 /// `gst-launch-1.0` arguments for an NVENC desktop stream writing Annex-B access units to stdout.
 pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
     let mut a: Vec<String> = vec!["-q".into(), "pipewiresrc".into()];
@@ -1849,7 +1864,7 @@ async fn run_gstreamer_pipewire_capture(
     let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
     let measuring = sender.benchmark_origin.is_some();
     let mut skip_portal_fd = false;
-    let mut direct_gst_nvenc = if cfg.device.is_none() && backend == EncoderBackend::Nvenc {
+    let mut direct_gst_nvenc = if supports_gst_nvenc(&cfg, backend) {
         nvenc_encoder(cfg.codec)
     } else {
         None
@@ -2512,6 +2527,45 @@ async fn run_gstreamer_pipewire_capture(
 #[cfg(test)]
 mod direct_screencopy_tests {
     use super::*;
+
+    #[test]
+    fn live_meter_counts_complete_ivf_frames_without_annex_b_start_codes() {
+        let mut ivf = vec![0u8; 32];
+        ivf[..4].copy_from_slice(b"DKIF");
+        let obu = [0x12, 0x00, 0x32, 0x01, 0x10];
+        ivf.extend_from_slice(&(obu.len() as u32).to_le_bytes());
+        ivf.extend_from_slice(&[0; 8]);
+        ivf.extend_from_slice(&obu);
+        let mut splitter = VideoFrameSplitter::new(VideoCodecType::KAv1);
+        assert!(splitter.push(&ivf[..45]).is_empty());
+        let mut frames = splitter.push(&ivf[45..]);
+        assert_eq!(frames.len(), 1);
+        let sink = PeerSender::benchmark_sink((0, 0));
+        let (mut index, mut aus, mut sent, mut last, mut wait) = (1, 0, 0, 0, true);
+        emit_desktop_au(
+            frames.pop().unwrap(), VideoCodecType::KAv1, 60,
+            crate::session::ServerConfig::default().media_package(None),
+            &mut index, &mut aus, &mut sent, &AtomicU8::new(1), &sink, &mut last,
+            &mut wait, "local", None,
+        );
+        assert_eq!(sink.video_counts(1), (1, obu.len() as u64));
+        assert_eq!((index, aus, sent), (2, 1, 1));
+    }
+
+    #[test]
+    fn main10_never_benchmarks_the_eight_bit_gstreamer_pipeline() {
+        let cfg = VideoEncoderConfig {
+            codec: VideoCodecType::KH265,
+            backend: EncoderBackend::Nvenc,
+            ..Default::default()
+        };
+        assert!(supports_gst_nvenc(&cfg, cfg.backend));
+        let cfg = VideoEncoderConfig { bit_depth_10: true, ..cfg };
+        assert!(!supports_gst_nvenc(&cfg, cfg.backend));
+        let (_, _, args) = build_ffmpeg_encoder_args(&cfg, cfg.backend, None);
+        assert!(args.windows(2).any(|w| w == ["-pix_fmt", "p010le"]));
+        assert!(args.windows(2).any(|w| w == ["-profile:v", "main10"]));
+    }
 
     #[test]
     fn niri_gpu_route_preserves_virtual_and_padded_output_geometry() {

@@ -70,6 +70,8 @@ programs.pico-connect-linux = {
 
 1. 安装构建依赖：Rust（stable）、`protobuf`（protoc）、`gcc`、`pkg-config`、OpenVR 与 Vulkan 头文件、
    FFmpeg、PipeWire、GStreamer（base/good/bad 插件），以及 Wayland、X11、xkbcommon 开发包。
+   原生能力检测需在编译前安装 C++17 编译器；VA-API 需要 libva 头文件，Intel QSV 还需 oneVPL 或旧版 Media SDK 头文件。
+   NVENC 使用仓库内的 SDK 头文件。驱动库在运行时加载，缺少检测支持时仍可手动指定编码器。
 2. 构建服务端与 SteamVR 驱动：
 
    ```bash
@@ -104,7 +106,7 @@ programs.pico-connect-linux = {
 
 ### 图形界面操作
 
-- 「串流 → 配置 → 编码 GPU 与格式」会在后台用 FFmpeg 试编码。点击显卡和编码器所在行的格式即可选择，或在「自动」行选择格式。重启服务后生效。更换驱动或设备后可点「重新检测」。检测只验证短测试画面，不保证目标分辨率和帧率。命令行示例：`--encoder qsv --encoder-gpu 0000:00:02.0`，也可指定 `/dev/dri/renderD128`。自动模式在启动时按 NVENC、QSV、VA-API、CPU 的顺序试编码所选格式；指定显卡后不会改选其他显卡。探测超时或全部失败时保留原有回退策略。选择编码 GPU 不会更改桌面采集设备。QSV 需要支持相应编码格式的 Intel 显卡、驱动及 FFmpeg；若 HEVC 播放卡顿，请尝试 H.264（头显显示为 AVC）。
+- 「串流 → 配置 → 编码 GPU 与格式」会在后台查询原生驱动能力，不启动 FFmpeg。点击显卡和编码器所在行的格式即可选择，或在「自动」行选择格式。重启服务后生效。更换驱动或设备后可点「重新检测」。NVENC 按 PCI 地址查询；VA-API 和 Intel QSV 共用选定的 DRM 渲染节点。QSV 优先使用 oneVPL 2.x；只有系统中恰好一个 Intel 渲染节点可见时才尝试旧接口。软件格式来自本机 libavcodec 注册表。检测结果不保证外部编码器版本、实际吞吐量或头显兼容性。命令行示例：`--encoder qsv --encoder-gpu 0000:00:02.0`，也可指定 `/dev/dri/renderD128`。自动模式在启动时按 NVENC、QSV、VA-API、CPU 的顺序查询所选格式；指定显卡后不会改选其他显卡。探测超时或全部失败时保留原有回退策略。选择编码 GPU 不会更改桌面采集设备。QSV 需要支持相应编码格式的 Intel 显卡、驱动及 FFmpeg；若 HEVC 播放卡顿，请尝试 H.264（头显显示为 AVC）。
 - 在 niri 下，H.264 / HEVC 的 QSV 桌面默认尝试 DMA-BUF → VA VPP → QSV。需安装 PipeWire、libva、libavcodec、libavutil 开发包后构建，且合成器与 QSV 使用同一 Intel 渲染节点。日志出现 `direct QSV surface active` 才表示已启用；不支持时回退到外部编码器。`PICO_QSV_DMABUF=0` 可禁用。
 - 原生 QSV 在支持时优先使用 tiled DMA-BUF（`PICO_QSV_TILED=0` 禁用）、采集/VPP/QSV 双线程流水线（`PICO_QSV_PIPELINE=0` 禁用）、VA-API 支持时的 VDEnc 低功耗编码（`PICO_QSV_LOW_POWER=0` 跳过；H.264 启用 `low_delay_brc=1`）、单屏或 4K 流在双 VDBOX Intel GPU 上自动开启双列 HEVC 分片并在多屏并发时切换为独立 VDBOX 调度（`PICO_QSV_TILE_COLS=1` 可强制单列）、错峰 2 秒 GOP，以及最高 165 Hz 的 vblank 锁定屏幕采集节奏（`PICO_DESKTOP_MULTI_FPS_CAP=60` 可恢复多屏限帧）。出错时先以新 IDR 重启标准线性原生路径，再回退到外部编码器。
 - 在「串流 → 配置 → 编码 GPU 与格式」下方，选择 Intel QSV 或自动后，可为原生 QSV 桌面选择 BT.709 / BT.601 矩阵、有限 / 全范围和 NV12 / P010，重启服务后生效。默认 BT.709、有限范围、NV12。命令行开关：`--qsv-bt601`、`--qsv-full-range`、`--qsv-p010`。P010 是 HEVC Main10 SDR，不是 HDR；10.x 协议或 H.264 保留 8 位。色彩矩阵与范围设置仅用于原生路径，不改变 VR。
