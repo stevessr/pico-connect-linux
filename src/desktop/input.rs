@@ -489,6 +489,44 @@ fn map_joystick_axes(jx: f32, jy: f32, swapped_legacy: bool) -> (f32, f32) {
     if swapped_legacy { (-jy, -jx) } else { (jx, jy) }
 }
 
+/// Virtual binding slots follow the physical buttons, in up/down/left/right order.
+pub const STICK_FIRST: usize = CONTROLLER_BUTTON_MASKS.len();
+const STICK_ARROWS: [u16; 4] = [103, 108, 105, 106];
+const BINDING_COUNT: usize = STICK_FIRST + STICK_ARROWS.len();
+const STICK_CLICK: usize = 2;
+
+#[derive(Default)]
+struct StickFlick {
+    enabled: bool,
+    latched: bool,
+    click_blocked: bool,
+}
+
+impl StickFlick {
+    /// One tap per excursion. Never change direction on the return stroke.
+    fn sample(&mut self, active: bool, x: f32, y: f32) -> Option<usize> {
+        if !self.enabled || !active || !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let (ax, ay) = (x.abs(), y.abs());
+        if ax.max(ay) <= 0.32 {
+            self.latched = false;
+        }
+        if self.latched || ax.max(ay) < 0.70 || (ax - ay).abs() < 0.12 {
+            return None;
+        }
+        self.latched = true;
+        let direction = if ay > ax {
+            if y > 0.0 { 0 } else { 1 }
+        } else if x < 0.0 {
+            2
+        } else {
+            3
+        };
+        Some(STICK_FIRST + direction)
+    }
+}
+
 /// Both the editor and the scroller use travel normalized after the deadzone.
 /// Endpoints are implicit; old profiles with no interior knots retain the power law.
 pub fn stick_response(x: f64, power: f64, points: &[[f64; 2]]) -> f64 {
@@ -630,6 +668,9 @@ pub struct DesktopInputTuning {
     pub right_buttons: [u16;7],
     /// First action remains in the legacy arrays for single-key profile compatibility.
     pub button_extras: [[Vec<u16>; 7]; 2],
+    /// Independent opt-in; keep old profiles and the other hand scrolling.
+    pub stick_flick: [bool; 2],
+    pub stick_bindings: [[Vec<u16>; 4]; 2],
     pub left_stick_enabled: bool,
     pub right_stick_enabled: bool,
     pub stick_deadzone: f64,
@@ -650,6 +691,8 @@ impl Default for DesktopInputTuning {
             left_buttons: default_button_bindings(),
             right_buttons: default_button_bindings(),
             button_extras: Default::default(),
+            stick_flick: [false; 2],
+            stick_bindings: Default::default(),
             left_stick_enabled: true, right_stick_enabled: true,
             stick_deadzone: JOYSTICK_DEADZONE, stick_curve: 1.6, stick_points: Vec::new(),
         }
@@ -667,11 +710,22 @@ pub fn sort_binding(keys: &mut [u16]) {
 
 impl DesktopInputTuning {
     pub fn binding(&self, side: usize, slot: usize) -> Vec<u16> {
-        let first = [self.left_buttons, self.right_buttons][side][slot];
+        let (first, extra) = if slot >= STICK_FIRST {
+            let dir = slot - STICK_FIRST;
+            let Some((&first, extra)) = self.stick_bindings[side][dir].split_first() else {
+                return vec![STICK_ARROWS[dir]];
+            };
+            if first == BUTTON_NATIVE || !valid_button_binding(first) {
+                return vec![STICK_ARROWS[dir]];
+            }
+            (first, extra)
+        } else {
+            ([self.left_buttons, self.right_buttons][side][slot], self.button_extras[side][slot].as_slice())
+        };
         if !valid_button_binding(first) { return vec![BUTTON_NATIVE]; }
         let mut codes = vec![first];
         if first != BUTTON_NATIVE && first != 0 {
-            for &code in &self.button_extras[side][slot] {
+            for &code in extra {
                 if valid_button_binding(code) && code != 0 && code != BUTTON_NATIVE && !codes.contains(&code) {
                     codes.push(code);
                 }
@@ -682,6 +736,15 @@ impl DesktopInputTuning {
     }
 
     pub fn set_binding(&mut self, side: usize, slot: usize, codes: &[u16]) {
+        if slot >= STICK_FIRST {
+            let dir = slot - STICK_FIRST;
+            self.stick_bindings[side][dir] = if codes == [STICK_ARROWS[dir]] || codes == [BUTTON_NATIVE] {
+                Vec::new()
+            } else {
+                codes.to_vec()
+            };
+            return;
+        }
         let (&first, extra) = codes.split_first().unwrap_or((&BUTTON_NATIVE, &[]));
         [ &mut self.left_buttons, &mut self.right_buttons ][side][slot] = first;
         self.button_extras[side][slot] = extra.to_vec();
@@ -699,7 +762,7 @@ impl DesktopInputTuning {
         self.stick_points.dedup_by(|a, b| a[0] == b[0]);
         for p in &mut self.stick_points { p[1] = p[1].clamp(0.0, 1.0); }
         for side in 0..2 {
-            for slot in 0..7 {
+            for slot in 0..BINDING_COUNT {
                 self.set_binding(side, slot, &self.binding(side, slot));
             }
         }
@@ -1166,10 +1229,11 @@ pub struct VirtualInputDevice {
     /// A / X held per hand (bit 0 left, bit 1 right): the right mouse button.
     ax_held: u8,
     // Empty = native, [0] = disabled, otherwise an ordered chord.
-    controller_bindings: [[Vec<u16>; 7]; 2],
+    controller_bindings: [[Vec<u16>; BINDING_COUNT]; 2],
+    flick: [StickFlick; 2],
     // Per physical button held mapping. Multiple buttons mapped to the same
     // key share one logical press; release only after the last owner.
-    controller_held: [[Vec<u16>; 7]; 2],
+    controller_held: [[Vec<u16>; BINDING_COUNT]; 2],
     /// Touch input mode (KDE): presses become touches, on one virtual touchscreen per output
     /// (KWin maps a touchscreen to a single output), keyed by output name with the output's
     /// transform. By default the headset draws its own cursor in this mode.
@@ -1281,6 +1345,7 @@ impl VirtualInputDevice {
             click_release: None,
             ax_held: 0,
             controller_bindings: Default::default(),
+            flick: Default::default(),
             controller_held: Default::default(),
             kde_touch: None,
             long_press_min: parse_long_press_ms(
@@ -1293,9 +1358,17 @@ impl VirtualInputDevice {
         }
     }
 
-    /// Called at session creation, before any input can be held.
+    /// Initially applied at session creation. Retire old held bindings on reconfiguration.
     pub fn apply_input_tuning(&mut self, tuning: &DesktopInputTuning) {
+        if self.controller_held.iter().flatten().any(|keys| !keys.is_empty()) {
+            self.release_buttons();
+        } else if self.joystick.left.is_some() || self.joystick.right.is_some() {
+            self.reset_joystick_scroll();
+        }
         let tuning = tuning.clone().normalized();
+        for (state, enabled) in self.flick.iter_mut().zip(tuning.stick_flick) {
+            state.enabled = enabled;
+        }
         self.joystick.enabled = tuning.scroll_enabled;
         self.joystick.speed = tuning.scroll_speed;
         self.joystick.accel_max = tuning.scroll_acceleration;
@@ -1303,8 +1376,8 @@ impl VirtualInputDevice {
         self.joystick.swap_axes_override = tuning.swap_axes;
         self.joystick.deadzone = tuning.stick_deadzone;
         self.joystick.response_curve = tuning.stick_curve;
-        self.joystick.left_enabled = tuning.left_stick_enabled;
-        self.joystick.right_enabled = tuning.right_stick_enabled;
+        self.joystick.left_enabled = tuning.left_stick_enabled && !tuning.stick_flick[0];
+        self.joystick.right_enabled = tuning.right_stick_enabled && !tuning.stick_flick[1];
         self.controller_bindings = std::array::from_fn(|side| std::array::from_fn(|slot| {
             let codes = tuning.binding(side, slot);
             if codes == [BUTTON_NATIVE] { Vec::new() } else { codes }
@@ -1866,6 +1939,36 @@ impl VirtualInputDevice {
         emit
     }
 
+    fn set_controller_binding(&mut self, side: usize, slot: usize, down: bool) {
+        let configured = &self.controller_bindings[side][slot];
+        let held = !self.controller_held[side][slot].is_empty();
+        if down == held { return; }
+        if down {
+            let keys = match configured.as_slice() {
+                [] if slot == 0 => vec![BTN_RIGHT],
+                [] | [0] => return,
+                _ => configured.clone(),
+            };
+            for &code in &keys {
+                if !self.keyboard_owned(code) {
+                    if (BTN_LEFT..=BTN_MIDDLE).contains(&code) {
+                        // Flush keyboard modifiers before native compositor pointer events.
+                        self.sync();
+                        self.reaim_last_position();
+                    }
+                    self.emit(EV_KEY, code, 1);
+                }
+            }
+            self.controller_held[side][slot] = keys;
+        } else {
+            let keys = std::mem::take(&mut self.controller_held[side][slot]);
+            for code in keys.into_iter().rev() {
+                if !self.keyboard_owned(code) { self.emit(EV_KEY, code, 0); }
+            }
+        }
+        self.sync();
+    }
+
     pub fn handle_controller_button(&mut self, ev: &ControllerButtonEvent, legacy_10_6_6: bool) {
         let Ok(hand) = SideType::try_from(ev.hand_side) else {
             return;
@@ -1890,38 +1993,21 @@ impl VirtualInputDevice {
         let side = match hand { SideType::KSideLeft=>0,SideType::KSideRight=>1,_=>return };
         let bit = 1u8 << side;
         let mut suppress_select=false;
-        for (slot,mask) in CONTROLLER_BUTTON_MASKS.into_iter().enumerate() {
-            let configured = &self.controller_bindings[side][slot];
-            let down = ev.active && ev.state & mask != 0;
-            if down && (slot == 0 || (slot == 3 && !configured.is_empty())) {
+        if ev.state & CONTROLLER_BUTTON_MASKS[STICK_CLICK] == 0 && ev.active {
+            self.flick[side].click_blocked = false;
+        }
+        for (slot, mask) in CONTROLLER_BUTTON_MASKS.into_iter().enumerate() {
+            let down = ev.active && ev.state & mask != 0
+                && !(slot == STICK_CLICK && self.flick[side].click_blocked);
+            if down && (slot == 0 || (slot == 3 && !self.controller_bindings[side][slot].is_empty())) {
                 suppress_select = true;
             }
-            let held = !self.controller_held[side][slot].is_empty();
-            if down == held { continue; }
-            if down {
-                let keys = match configured.as_slice() {
-                    [] if slot == 0 => vec![BTN_RIGHT],
-                    [] | [0] => continue,
-                    _ => configured.clone(),
-                };
-                for &code in &keys {
-                    if !self.keyboard_owned(code) {
-                        if (BTN_LEFT..=BTN_MIDDLE).contains(&code) {
-                            // Flush keyboard modifiers before native compositor pointer events.
-                            self.sync();
-                            self.reaim_last_position();
-                        }
-                        self.emit(EV_KEY, code, 1);
-                    }
-                }
-                self.controller_held[side][slot] = keys;
-            } else {
-                let keys = std::mem::take(&mut self.controller_held[side][slot]);
-                for code in keys.into_iter().rev() {
-                    if !self.keyboard_owned(code) { self.emit(EV_KEY, code, 0); }
-                }
-            }
-            self.sync();
+            self.set_controller_binding(side, slot, down);
+        }
+        if let Some(slot) = self.flick[side].sample(ev.active, hx, vy) {
+            // Two separate reports: no held movement key, even if the next packet is lost.
+            self.set_controller_binding(side, slot, true);
+            self.set_controller_binding(side, slot, false);
         }
         if suppress_select {
             // If the compositor already delivered a touch before the button
@@ -1951,10 +2037,23 @@ impl VirtualInputDevice {
 
     pub fn joystick_scroll_active(&self) -> bool {
         self.joystick.is_active_at(Instant::now())
+            || self.controller_held.iter().any(|hand| !hand[STICK_CLICK].is_empty())
+    }
+
+    fn expire_stick_clicks(&mut self, now: Instant) {
+        for (side, sample) in [self.joystick.left, self.joystick.right].into_iter().enumerate() {
+            if !self.controller_held[side][STICK_CLICK].is_empty()
+                && sample.is_none_or(|(_, _, at)| now.saturating_duration_since(at) >= JOYSTICK_STALE_TIMEOUT)
+            {
+                self.set_controller_binding(side, STICK_CLICK, false);
+                self.flick[side].click_blocked = true;
+            }
+        }
     }
 
     pub fn tick_joystick_scroll(&mut self) {
         let now = Instant::now();
+        self.expire_stick_clicks(now);
         let (vx, vy) = self.joystick.tick_velocity(now);
         if vx != 0.0 || vy != 0.0 {
             let dt = self.joystick.last_tick.map(|t| now.saturating_duration_since(t).as_secs_f64().clamp(0.001, 0.050)).unwrap_or(0.016);
@@ -1983,6 +2082,7 @@ impl VirtualInputDevice {
 
     pub fn reset_joystick_scroll(&mut self) {
         self.joystick.clear_sticks();
+        self.expire_stick_clicks(Instant::now());
         self.pointer.reset_scroll();
         if self.joystick.scrolling {
             self.joystick.scrolling = false;
@@ -2899,6 +2999,7 @@ fn input_device_wheel_keycode_101_does_not_click_left_button() {
         click_release: None,
         ax_held: 0,
             controller_bindings: Default::default(),
+            flick: Default::default(),
             controller_held: Default::default(),
         kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
@@ -2963,6 +3064,7 @@ pub(crate) fn emulated_input() -> (VirtualInputDevice, std::os::unix::net::UnixS
         click_release: None,
         ax_held: 0,
             controller_bindings: Default::default(),
+            flick: Default::default(),
             controller_held: Default::default(),
         kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
@@ -3180,6 +3282,7 @@ fn emulate_frames(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, u16, i32
         click_release: None,
         ax_held: 0,
             controller_bindings: Default::default(),
+            flick: Default::default(),
             controller_held: Default::default(),
         kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
@@ -3334,6 +3437,7 @@ fn kde_uinput_path_carries_pointer_and_keyboard_together() {
         click_release: None,
         ax_held: 0,
             controller_bindings: Default::default(),
+            flick: Default::default(),
             controller_held: Default::default(),
         kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
@@ -3503,6 +3607,7 @@ fn kde_virtual_display_and_unmapped_uinput_aim_succeed() {
         click_release: None,
         ax_held: 0,
             controller_bindings: Default::default(),
+            flick: Default::default(),
             controller_held: Default::default(),
         kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
@@ -3617,6 +3722,7 @@ fn niri_test_device() -> (
         click_release: None,
         ax_held: 0,
             controller_bindings: Default::default(),
+            flick: Default::default(),
             controller_held: Default::default(),
         kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
@@ -4095,6 +4201,7 @@ fn xr_shell_back_button_tracks_press_release_and_ignores_other_buttons() {
         click_release: None,
         ax_held: 0,
             controller_bindings: Default::default(),
+            flick: Default::default(),
             controller_held: Default::default(),
         kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
@@ -4612,4 +4719,89 @@ fn smooth_curve_passes_knots_without_overshoot_or_corners() {
         }
         prev = [x,y];
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stick_flick_requires_dominance_and_return_to_center() {
+    let mut flick = StickFlick { enabled: true, ..Default::default() };
+    for (dir, (x, y)) in [(0., 1.), (0., -1.), (-1., 0.), (1., 0.)].into_iter().enumerate() {
+        assert_eq!(flick.sample(true, 0.68, 0.1), None);
+        assert_eq!(flick.sample(true, 0.75, 0.73), None);
+        assert_eq!(flick.sample(true, x, y), Some(STICK_FIRST + dir));
+        for (a, b) in [(x, y), (y, x), (0.42, -0.6), (f32::NAN, 1.), (-x, -y)] {
+            assert_eq!(flick.sample(true, a, b), None);
+        }
+        assert_eq!(flick.sample(false, 0., 0.), None);
+        assert_eq!(flick.sample(true, x, y), None);
+        assert_eq!(flick.sample(true, -0.1, 0.12), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stick_flicks_are_independent_taps_and_never_hold_a_key() {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    let (mut dev, _) = niri_test_device();
+    let (tx, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
+    dev.file = Some(File::from(OwnedFd::from(tx)));
+    let mut t: DesktopInputTuning = serde_json::from_str(r#"{"scroll_speed":2.0}"#).unwrap();
+    assert_eq!(t.stick_flick, [false; 2]);
+    for (dir, code) in [103, 108, 105, 106].into_iter().enumerate() {
+        assert_eq!(t.binding(0, STICK_FIRST + dir), [code]);
+    }
+    t.stick_flick = [true, true];
+    t.set_binding(1, STICK_FIRST + 3, &[46, 29]);
+    t.set_binding(1, STICK_FIRST + 1, &[0]);
+    t.set_binding(0, STICK_CLICK, &[29]);
+    let saved: DesktopInputTuning = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+    dev.apply_input_tuning(&saved);
+    let ev = |hand: SideType, x, y, state| ControllerButtonEvent {
+        hand_side: hand as i32, joystick_x: x, joystick_y: y, state, active: true, ..Default::default()
+    };
+    let up = ev(SideType::KSideLeft, -1., 0., 1 << 5);
+    dev.handle_controller_button(&up, true); // legacy X points up, click holds Ctrl
+    dev.handle_controller_button(&up, true);
+    dev.handle_controller_button(&ev(SideType::KSideRight, 1., 0., 0), false);
+    dev.handle_controller_button(&ev(SideType::KSideRight, 0., 0., 0), false);
+    dev.handle_controller_button(&ev(SideType::KSideRight, 0., -1., 0), false);
+    assert_eq!(dev.joystick.pick_velocity(Instant::now()), (0., 0.));
+    assert!(dev.controller_held.iter().all(|hand| hand[STICK_FIRST..].iter().all(Vec::is_empty)));
+    assert!(dev.joystick_scroll_active()); // click watchdog runs without scrolling
+    dev.expire_stick_clicks(Instant::now() + JOYSTICK_STALE_TIMEOUT);
+    dev.handle_controller_button(&up, true); // stale held click must not fire twice
+    assert!(!dev.joystick_scroll_active());
+    dev.handle_controller_button(&ev(SideType::KSideLeft, 0., 0., 0), false);
+    dev.handle_controller_button(&ev(SideType::KSideLeft, 0., 0., 1 << 5), false);
+    dev.reset_joystick_scroll(); // desktop -> VR
+    assert!(dev.controller_held.iter().flatten().all(Vec::is_empty));
+    drop(dev.file.take());
+    let mut bytes = Vec::new();
+    rx.read_to_end(&mut bytes).unwrap();
+    let keys: Vec<_> = decode_reports(&bytes).filter(|(ty, _, _)| *ty == EV_KEY)
+        .map(|(_, code, value)| (code, value)).collect();
+    assert_eq!(keys, [(29,1), (103,1), (103,0), (46,1), (46,0), (29,0), (29,1), (29,0)]);
+}
+
+#[cfg(test)]
+#[test]
+fn stick_flick_preserves_other_hand_scrolling_and_releases_click_on_rebind() {
+    let (mut dev, _) = niri_test_device();
+    let mut tuning = DesktopInputTuning { stick_flick: [true, false], ..Default::default() };
+    tuning.set_binding(0, STICK_CLICK, &[57]);
+    dev.apply_input_tuning(&tuning);
+    let mut ev = ControllerButtonEvent {
+        hand_side: SideType::KSideLeft as i32, joystick_x: 1., active: true, state: 1 << 5,
+        ..Default::default()
+    };
+    dev.handle_controller_button(&ev, false);
+    assert_eq!(dev.joystick.pick_velocity(Instant::now()), (0., 0.));
+    assert!(dev.keyboard_owned(57));
+    ev.hand_side = SideType::KSideRight as i32;
+    ev.state = 0;
+    dev.handle_controller_button(&ev, false);
+    assert!(dev.joystick.pick_velocity(Instant::now()).0 > 0.);
+    dev.apply_input_tuning(&DesktopInputTuning::default());
+    assert!(!dev.keyboard_owned(57));
 }

@@ -5,13 +5,13 @@ mod picker;
 use crate::state::Gui;
 use crate::ui::{dot, explained, info, muted, row_pad, tag};
 use picker::binding;
-use pico_connect_linux::desktop::input::CONTROLLER_BUTTON_MASKS;
+use pico_connect_linux::desktop::input::{CONTROLLER_BUTTON_MASKS, STICK_FIRST};
 use pico_connect_linux::vr::session::ControllerSnapshot;
 use rune::{Color, El, col, el, row, spacer, text};
 use rune_kit::Kit;
 
 const SIZE: f32 = 248.0;
-const IDS: [[&str; 7]; 2] = [
+const IDS: [[&str; STICK_FIRST + 4]; 2] = [
     [
         "map-l-x",
         "map-l-y",
@@ -20,6 +20,10 @@ const IDS: [[&str; 7]; 2] = [
         "map-l-grip",
         "map-l-home",
         "map-l-menu",
+        "map-l-stick-up",
+        "map-l-stick-down",
+        "map-l-stick-left",
+        "map-l-stick-right",
     ],
     [
         "map-r-a",
@@ -29,6 +33,10 @@ const IDS: [[&str; 7]; 2] = [
         "map-r-grip",
         "map-r-home",
         "map-r-menu",
+        "map-r-stick-up",
+        "map-r-stick-down",
+        "map-r-stick-left",
+        "map-r-stick-right",
     ],
 ];
 
@@ -237,6 +245,34 @@ pub(super) fn rows(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
                 .child(spacer())
                 .child(control),
             );
+        }
+        let side = hand as usize;
+        let flick = s.cfg.desktop_input_tuning.as_ref().is_some_and(|t| t.stick_flick[side]);
+        body = body.child(el().w_full().h(1.).fill(k.c.border_base)).child(
+            row().w_full().center_y().gap(4.).h(36.)
+                .child(text(s.t("摇杆四向轻拨", "Stick flicks")).font(k.ty.ui_medium).color(k.c.text_base))
+                .child(info(k, s.t(
+                    "每次拨动只敲一次，回中后可再拨；替代这只手的滚动。摇杆按压单独设置。重启服务生效。",
+                    "Tap once per flick, then recenter. Replaces scrolling on this hand only. Stick click is separate. Restart to apply.",
+                )))
+                .child(spacer())
+                .child(crate::ui::switch(k, flick, move |s| {
+                    let tuning = s.cfg.desktop_input_tuning.get_or_insert_with(Default::default);
+                    tuning.stick_flick[side] = !tuning.stick_flick[side];
+                }).key(if left { "map-l-flick" } else { "map-r-flick" })),
+        );
+        if flick {
+            for (dir, label) in [
+                s.t("上拨", "Flick up"), s.t("下拨", "Flick down"),
+                s.t("左拨", "Flick left"), s.t("右拨", "Flick right"),
+            ].into_iter().enumerate() {
+                body = body.child(
+                    row().w_full().center_y().h(32.).px(3.)
+                        .child(text(label).font(k.ty.ui_medium).color(k.c.text_base))
+                        .child(spacer())
+                        .child(binding(s, k, layer, hand, STICK_FIRST + dir, format!("{title} · {label}"))),
+                );
+            }
         }
         body.key(if left {
             "controller-left"

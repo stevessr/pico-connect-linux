@@ -6955,6 +6955,8 @@ impl PeerSession {
             }
         }
         if stopped_any && self.active_desktop.is_empty() {
+            // The input timer is now disabled, so retire any held stick click here.
+            self.input.reset_joystick_scroll();
             self.pch_keyboard_pending.clear();
             self.keyboard_sources.clear();
             self.input.release_headset_keys();

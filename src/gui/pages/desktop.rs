@@ -159,8 +159,20 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
     if let Some(t) = &c.desktop_input_tuning {
         tuning.extend([
             item(k, s.t("摇杆滚动", "Stick scrolling"), switch(k, t.scroll_enabled, |s| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_enabled = !t.scroll_enabled; } })),
-            item(k, s.t("左摇杆滚动", "Left stick scrolling"), switch(k,t.left_stick_enabled,|s| {if let Some(t)=&mut s.cfg.desktop_input_tuning {t.left_stick_enabled=!t.left_stick_enabled;}})),
-            item(k, s.t("右摇杆滚动", "Right stick scrolling"), switch(k,t.right_stick_enabled,|s| {if let Some(t)=&mut s.cfg.desktop_input_tuning {t.right_stick_enabled=!t.right_stick_enabled;}})),
+            if t.stick_flick[0] {
+                item(k, s.t("左摇杆滚动", "Left stick scrolling"), muted(k, s.t("四向轻拨已接管", "Using stick flicks")))
+            } else {
+                item(k, s.t("左摇杆滚动", "Left stick scrolling"), switch(k, t.left_stick_enabled, |s| {
+                    if let Some(t) = &mut s.cfg.desktop_input_tuning { t.left_stick_enabled = !t.left_stick_enabled; }
+                }))
+            },
+            if t.stick_flick[1] {
+                item(k, s.t("右摇杆滚动", "Right stick scrolling"), muted(k, s.t("四向轻拨已接管", "Using stick flicks")))
+            } else {
+                item(k, s.t("右摇杆滚动", "Right stick scrolling"), switch(k, t.right_stick_enabled, |s| {
+                    if let Some(t) = &mut s.cfg.desktop_input_tuning { t.right_stick_enabled = !t.right_stick_enabled; }
+                }))
+            },
             slider_item(k, s.t("摇杆死区", "Stick deadzone"), "p4u-stick-deadzone",t.stick_deadzone as f32,0.0..=0.8,0.05,format!("{:.0}%",t.stick_deadzone*100.0),|s,v,_| {if let Some(t)=&mut s.cfg.desktop_input_tuning {t.stick_deadzone=v as f64;}}),
             super::curve::editor(s, k, t),
             slider_item(k, s.t("滚动速度", "Scroll speed"), "p4u-scroll-speed", t.scroll_speed as f32, 0.1..=5.0, 0.1, format!("{:.1}×", t.scroll_speed), |s, v, _| { if let Some(t) = &mut s.cfg.desktop_input_tuning { t.scroll_speed = v as f64; } }),

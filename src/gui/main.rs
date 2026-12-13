@@ -1043,6 +1043,39 @@ mod tests {
     }
 
     #[test]
+    fn stick_flick_editor_keeps_click_and_directions_independent() {
+        use pico_connect_linux::desktop::input::STICK_FIRST;
+        let mut rt = scene("p4u-input");
+        rt.state.cfg.desktop_input_tuning = None;
+        settle(&mut rt);
+        rt.click("jump-desktop-input");
+        settle(&mut rt);
+        rt.wheel(480., 350., -420.);
+        settle(&mut rt);
+        rt.click("map-l-flick");
+        settle(&mut rt);
+        assert_eq!(rt.state.cfg.desktop_input_tuning.as_ref().unwrap().stick_flick, [true, false]);
+        assert!(rt.find("map-r-stick-up-trigger").is_none());
+        for (key, code) in [("map-l-stick-up", 30), ("map-l-stick", 28)] {
+            rt.click(&format!("{key}-trigger"));
+            settle(&mut rt);
+            if key == "map-l-stick-up" {
+                assert_eq!(rt.state.binding_draft, [103]);
+                rt.click("binding-clear");
+                settle(&mut rt);
+            }
+            rt.click(&format!("{key}-option-{code}"));
+            settle(&mut rt);
+            rt.click("binding-confirm");
+            settle(&mut rt);
+        }
+        let tuning = rt.state.cfg.desktop_input_tuning.as_ref().unwrap();
+        assert_eq!(tuning.binding(0, STICK_FIRST), [30]);
+        assert_eq!(tuning.binding(0, 2), [28]);
+        assert_eq!(tuning.binding(1, STICK_FIRST), [103]);
+    }
+
+    #[test]
     fn chord_picker_only_applies_on_confirmation() {
         let mut rt = scene("p4u-input");
         rt.state.cfg.desktop_input_tuning = None;
