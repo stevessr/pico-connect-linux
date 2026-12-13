@@ -3608,7 +3608,7 @@ fn shm_fallback_pipeline_produces_qsv_access_units() {
             };
             match next {
                 Some((au, _)) => {
-                    let kf = is_keyframe_au(VideoCodecType::KH265, &au);
+                    let kf = is_vr_keyframe_au(VideoCodecType::KH265, &au);
                     aus.push((au.len(), kf));
                     if aus.len() >= 30 {
                         break;
