@@ -50,7 +50,11 @@ Run `pico-connect-linux office add` on the host once per window. Each grant
 opens a window-only ScreenCast portal picker and an independent PipeWire
 stream. Use `office list`, `office place ID X Y DISTANCE WIDTH` (metres),
 `office distance METRES`, `office grid`, `office remove ID`, and `office clear`.
-No automatic capture; only explicitly granted windows are shown. Planar panels
+Alternatively, on a compositor advertising the Wayland toplevel image-copy
+protocols, explicitly run `office share-all` to page through current windows
+(six at a time, including other workspaces). Only `office share-all --follow`
+includes future windows. Use `office page 2` to switch, `office clear` to stop.
+No monitor fallback. Planar panels
 are composed in stereo in Home, not injected into games or direct GPU mode.
 Use host keyboard/mouse. Sharing continues behind games until removed or
 revoked. See [setup, limits and validation (中文)](OFFICE.md).

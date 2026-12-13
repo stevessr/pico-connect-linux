@@ -891,6 +891,15 @@ mod tests {
         assert!(matches!(args.command, Some(Commands::Office {
             action: Command::Place { id: 2, x: -0.7, y: -0.2, distance: 1.5, width: 1.0 }
         })));
+        for follow in [false, true] {
+            let mut cli = vec!["pico-connect-linux", "office", "share-all"];
+            if follow { cli.push("--follow"); }
+            let parsed = Args::try_parse_from(cli).unwrap();
+            assert!(matches!(parsed.command, Some(Commands::Office {
+                action: Command::ShareAll { follow: value }
+            }) if value == follow));
+        }
+        Args::try_parse_from(["pico-connect-linux", "office", "page", "2"]).unwrap();
         for verb in ["list", "grid", "add", "clear", "windows"] {
             Args::try_parse_from(["pico-connect-linux", "office", verb]).unwrap();
         }

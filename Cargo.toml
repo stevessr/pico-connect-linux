@@ -57,3 +57,8 @@ accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "7e158f0a
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "7e158f0a5db3a7845d274c82d29d51c23104c0e1" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "7e158f0a5db3a7845d274c82d29d51c23104c0e1" }
 accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "7e158f0a5db3a7845d274c82d29d51c23104c0e1" }
+
+[dev-dependencies]
+# In-process compositor for the window capture protocol tests; not linked into the CLI.
+wayland-server = "0.31.14"
+wayland-protocols = { version = "0.32", features = ["server", "staging"] }

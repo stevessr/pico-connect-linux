@@ -1,4 +1,5 @@
 //! Opt-in window wall for the raw native Home. No camera or input injection.
+mod native;
 mod portal;
 
 use anyhow::{Context, Result, ensure};
@@ -26,6 +27,14 @@ pub enum Command {
     /// List local niri windows (not a capture grant, not a panel ID).
     #[serde(skip)]
     Windows,
+    /// Share existing Wayland toplevels without a Portal chooser (explicit local opt-in).
+    ShareAll {
+        /// Also include windows opened later, until clear or disconnect.
+        #[arg(long)]
+        follow: bool,
+    },
+    /// Select a one-based page of shared native windows.
+    Page { number: usize },
     /// Open a system picker for ONE window. Optional short local label.
     Add { label: Option<String> },
     /// Show granted/pending window slots, coordinates and stream state.
@@ -155,6 +164,8 @@ struct Window {
 }
 
 struct Wall {
+    owner: std::sync::Weak<std::sync::Mutex<Wall>>,
+    native: Option<native::Browser>,
     windows: BTreeMap<u32, Window>,
     next_id: u32,
     distance: f32,
@@ -163,6 +174,8 @@ struct Wall {
 impl Default for Wall {
     fn default() -> Self {
         Self {
+            owner: Default::default(),
+            native: None,
             windows: BTreeMap::new(),
             next_id: 1,
             distance: 1.5,
@@ -174,7 +187,31 @@ impl Wall {
     fn command(&mut self, command: Command) -> Result<String> {
         match command {
             Command::Windows => anyhow::bail!("inventory is client-only"),
+            Command::ShareAll { follow } => {
+                ensure!(
+                    self.native.is_none() && self.windows.is_empty(),
+                    "run office clear first"
+                );
+                let browser = native::Browser::start(self.owner.clone(), follow, self.next_id)?;
+                self.native = Some(browser);
+                return Ok("OK requested native window sharing; check office list for status; office clear stops it".into());
+            }
+            Command::Page { number } => {
+                let browser = self
+                    .native
+                    .as_mut()
+                    .context("start office share-all first")?;
+                ensure!((1..=browser.pages()).contains(&number), "page out of range");
+                if browser.page != number {
+                    browser.page = number;
+                    self.windows.clear();
+                }
+            }
             Command::Add { label } => {
+                ensure!(
+                    self.native.is_none(),
+                    "run office clear to leave native mode first"
+                );
                 ensure!(
                     self.windows.len() < LIMIT,
                     "at most {LIMIT} windows; remove unused slots"
@@ -208,7 +245,11 @@ impl Wall {
                 ));
             }
             Command::List => {
-                let mut out = String::from("OK #id state x y distance width (m) label");
+                let mut out = String::from("OK ");
+                if let Some(browser) = &self.native {
+                    out.push_str(&browser.description());
+                }
+                out.push_str("#id state x y distance width (m) label");
                 for (i, (id, w)) in self.windows.iter().enumerate() {
                     let p = w
                         .position
@@ -242,19 +283,28 @@ impl Wall {
                         && (0.15..=4.).contains(&width),
                     "expected x ±3, y -1.5..1.4, distance 0.4..2.9, width 0.15..4 (m)"
                 );
-                self.windows
-                    .get_mut(&id)
-                    .context("unknown window")?
-                    .position = Some(Layout {
+                let position = Layout {
                     x,
                     y,
                     distance,
                     width,
-                });
+                };
+                self.windows
+                    .get_mut(&id)
+                    .context("unknown window")?
+                    .position = Some(position);
+                if let Some(browser) = &mut self.native {
+                    browser.positions.insert(id, position);
+                }
             }
             Command::Distance { metres } => {
                 ensure!((0.4..=2.9).contains(&metres), "expected 0.4..2.9 metres");
                 self.distance = metres;
+                if let Some(browser) = &mut self.native {
+                    for p in browser.positions.values_mut() {
+                        p.distance = metres;
+                    }
+                }
                 for w in self.windows.values_mut() {
                     if let Some(p) = &mut w.position {
                         p.distance = metres;
@@ -262,14 +312,23 @@ impl Wall {
                 }
             }
             Command::Grid => {
+                if let Some(browser) = &mut self.native {
+                    browser.positions.clear();
+                }
                 for w in self.windows.values_mut() {
                     w.position = None;
                 }
             }
             Command::Remove { id } => {
                 self.windows.remove(&id).context("unknown window")?;
+                if let Some(browser) = &mut self.native {
+                    browser.removed.insert(id);
+                }
             }
-            Command::Clear => self.windows.clear(),
+            Command::Clear => {
+                self.native.take();
+                self.windows.clear();
+            }
         }
         Ok("OK".to_owned())
     }
@@ -309,7 +368,12 @@ impl Office {
         let path = path();
         let listener = super::native_openvr::bind_local(&path).await?;
         let identity = std::fs::symlink_metadata(&path)?;
-        let wall = Arc::new(std::sync::Mutex::new(Wall::default()));
+        let wall = Arc::new_cyclic(|owner| {
+            std::sync::Mutex::new(Wall {
+                owner: owner.clone(),
+                ..Wall::default()
+            })
+        });
         let (_close, mut end) = oneshot::channel();
         let state = wall.clone();
         tokio::spawn(async move {
@@ -317,7 +381,7 @@ impl Office {
                 _ = &mut end => {},
                 _ = serve(listener, &state) => {},
             }
-            state.lock().unwrap().windows.clear();
+            let _ = state.lock().unwrap().command(Command::Clear);
             if std::fs::symlink_metadata(&path)
                 .is_ok_and(|m| (m.dev(), m.ino()) == (identity.dev(), identity.ino()))
             {
