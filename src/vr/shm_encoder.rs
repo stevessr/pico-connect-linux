@@ -1,9 +1,8 @@
-//! TCP-only opt-in stereo SHM pipeline. Each generation owns two encoders,
+//! Paired SHM pipeline for FFmpeg and opt-in TCP native QSV. Each generation owns two encoders,
 //! their raw/encoded queues and a fresh reference gate. No worker can switch
 //! the backend of a single eye.
 use super::{EncodedStereoGate, FramePoseMeta, VrTrackingHub, now_ms, package_shm_eye};
 use crate::{
-    desktop::VrQsv,
     media::{
         dynamic_packet::VideoPacketFormat,
         encoder::{
@@ -41,7 +40,7 @@ pub(super) fn eligible(cfg: &VideoEncoderConfig, enabled: bool, usb: bool) -> bo
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backend {
     Native,
-    FfmpegQsv,
+    Ffmpeg,
     Software,
 }
 
@@ -110,8 +109,10 @@ fn start(
     let (input, raw) = mpsc::channel(1);
     let (encoded, output) = mpsc::channel(8);
     let mut cfg = cfg.clone();
+    #[allow(unused_mut)]
     let mut done = None;
     if backend == Backend::Native {
+        #[cfg(native_qsv)]
         if let Ok(slot) = NATIVE_SLOTS.try_acquire() {
             let (finished, wait) = tokio::sync::oneshot::channel();
             done = Some(wait);
@@ -145,13 +146,14 @@ fn start(
     }
 }
 
+#[cfg(native_qsv)]
 fn encode_native(
     cfg: VideoEncoderConfig,
     mut raw: mpsc::Receiver<Job>,
     encoded: mpsc::Sender<Packet>,
     stop: watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut encoder = VrQsv::open(&cfg)?;
+    let mut encoder = crate::desktop::VrQsv::open(&cfg)?;
     let mut poses = PoseQueue::default();
     // This is a blocking worker. Dropping the generation closes both channels,
     // including a blocked output send. The codec never crosses threads.
@@ -196,10 +198,24 @@ pub(super) fn spawn(
     sender: PeerSender,
     format: VideoPacketFormat,
     hub: Arc<VrTrackingHub>,
+    native: bool,
+    wire: Arc<std::sync::Mutex<super::StereoWire>>,
+    session_stop: watch::Receiver<bool>,
 ) {
     let fps = cfg.fps;
     let retire = sender.clone();
+    let retire_wire = wire.clone();
+    let retire_stop = session_stop.clone();
+    let current_channels = channels.clone();
+    let initial = if native {
+        Backend::Native
+    } else if cfg.backend == EncoderBackend::Software {
+        Backend::Software
+    } else {
+        Backend::Ffmpeg
+    };
     tokio::spawn(run(
+        initial,
         cfg,
         raw,
         requests,
@@ -207,17 +223,35 @@ pub(super) fn spawn(
         rate,
         channels,
         start,
-        move |bound| retire.retire_stereo(bound),
+        move |bound| {
+            let guard = retire_wire.lock().unwrap();
+            if !guard.direct && !*retire_stop.borrow() && retire_stop.has_changed().is_ok() {
+                retire.retire_stereo(bound);
+            }
+        },
         move |channels, pair, joint| {
             let now = now_ms();
             let [left, right] = pair.map(|(au, meta)| package_shm_eye(format, &hub, meta, au, now));
-            sender.try_send_stereo_pair((channels[0], left), (channels[1], right), joint, fps)
+            let mut output = wire.lock().unwrap();
+            if *session_stop.borrow()
+                || session_stop.has_changed().is_err()
+                || channels
+                    != current_channels
+                        .each_ref()
+                        .map(|c| c.load(Ordering::Acquire))
+            {
+                return false;
+            }
+            output.submit(false, joint, format.kind, [left, right], |[l, r]| {
+                sender.try_send_stereo_pair((channels[0], l), (channels[1], r), joint, fps)
+            })
         },
     ));
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run(
+    mut backend: Backend,
     mut cfg: VideoEncoderConfig,
     [mut left, mut right]: [mpsc::Receiver<Raw>; 2],
     mut requests: [mpsc::Receiver<()>; 2],
@@ -228,7 +262,6 @@ async fn run(
     mut retire: impl FnMut([u8; 2]),
     mut queue: impl FnMut([u8; 2], [(Bytes, FramePoseMeta); 2], bool) -> bool,
 ) {
-    let mut backend = Backend::Native;
     let read_channels = || channels.each_ref().map(|c| c.load(Ordering::Acquire));
     'generations: while !*stop.borrow() {
         cfg.bitrate_kbps = *rate.borrow_and_update();
@@ -262,6 +295,7 @@ async fn run(
                         // An FFmpeg process starts with an IDR. Never interrupt
                         // startup, and never restart only one side.
                         if has_output && started.elapsed() >= Duration::from_millis(250) { break Exit::Reload; }
+                        if has_output && !gate.ready { continue; }
                         force = false;
                     }
                     // Either submit both or drop both before encoding.
@@ -298,7 +332,12 @@ async fn run(
                 break Exit::Reload;
             }
             let joint = [&la, &ra].iter().all(|au| {
-                is_vr_keyframe_au(cfg.codec, au) && annexb_is_keyframe(cfg.codec, au) == Some(true)
+                if cfg.codec == VideoCodecType::KAv1 {
+                    crate::media::encoder::is_desktop_keyframe_au(cfg.codec, au)
+                } else {
+                    is_vr_keyframe_au(cfg.codec, au)
+                        && annexb_is_keyframe(cfg.codec, au) == Some(true)
+                }
             });
             if gate.admit(lc, rc, joint)
                 && rc == read_channels()
@@ -344,8 +383,8 @@ async fn run(
             {
                 Backend::Software
             }
-            Backend::Native => Backend::FfmpegQsv,
-            Backend::FfmpegQsv => Backend::Software,
+            Backend::Native => Backend::Ffmpeg,
+            Backend::Ffmpeg => Backend::Software,
             Backend::Software => {
                 tracing::warn!("Both VR software encoders stopped");
                 return;
@@ -483,6 +522,7 @@ mod tests {
         let (workers, mut launched) = mpsc::unbounded_channel();
         let (output, mut received) = mpsc::unbounded_channel();
         let task = tokio::spawn(run(
+            Backend::Native,
             config(),
             [lr, rr],
             [0, 1].map(|_| mpsc::channel(1).1),
@@ -571,6 +611,7 @@ mod tests {
         let (workers, mut launched) = mpsc::unbounded_channel();
         let (admitted, mut logged) = mpsc::unbounded_channel();
         let task = tokio::spawn(run(
+            Backend::Native,
             config(),
             [raw_rx, raw_rx2],
             [0, 1].map(|_| mpsc::channel(1).1),
@@ -599,8 +640,10 @@ mod tests {
             let (a, _, left, retired, _in_l) = launched.recv().await.unwrap();
             let (b, _, right, _, _in_r) = launched.recv().await.unwrap();
             assert_eq!([a, b], [Backend::Native; 2]);
-            left.send(packet(1, true)).await.unwrap();
             right.send(packet(1, true)).await.unwrap();
+            tokio::task::yield_now().await;
+            assert!(logged.try_recv().is_err());
+            left.send(packet(1, true)).await.unwrap();
             assert_eq!(logged.recv().await, Some((1, true)));
             left.send(packet(2, false)).await.unwrap();
             right.send(packet(2, false)).await.unwrap();
@@ -610,7 +653,7 @@ mod tests {
             drop(right);
             let (a, _, l, _, _l) = launched.recv().await.unwrap();
             let (b, _, r, _, _r) = launched.recv().await.unwrap();
-            assert_eq!([a, b], [Backend::FfmpegQsv; 2]);
+            assert_eq!([a, b], [Backend::Ffmpeg; 2]);
             assert!(*retired.borrow() && left.is_closed());
             l.send(packet(3, false)).await.unwrap();
             r.send(packet(3, true)).await.unwrap();
@@ -645,6 +688,7 @@ mod tests {
         let (r, rr) = mpsc::channel(2);
         let (output, mut received) = mpsc::unbounded_channel();
         let task = tokio::spawn(run(
+            Backend::Native,
             cfg,
             [lr, rr],
             [0, 1].map(|_| mpsc::channel(1).1),
@@ -685,6 +729,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires an Intel GPU with two HEVC Main QSV sessions"]
+    #[cfg(native_qsv)]
     fn live_native_vr_qsv_stereo() {
         let mut cfg = config();
         (_, cfg.device) = crate::media::gpu::resolve_gpu(EncoderBackend::Qsv, None).unwrap();

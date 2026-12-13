@@ -14,6 +14,10 @@ It is developed and tested primarily on **PICO Space Pro** and is compatible wit
 
 No PICO account sign-in is required; all communication stays on the local network.
 
+> If you play VR on Linux, you may also like my other projects:
+> [ImmersiveVR](https://github.com/xkeyC/ImmersiveVR) (real-time 2D-to-3D for the desktop) and
+> [utk-steamvr](https://github.com/xkeyC/utk-steamvr) (VIVE Ultimate Trackers on Linux).
+
 ## Feature Support
 
 | Connection Mode | Feature | Status |
@@ -70,7 +74,7 @@ programs.pico-connect-linux = {
 ### Other distributions (build from source)
 
 1. Install the build dependencies: Rust (stable), `protobuf` (protoc), `gcc`, `pkg-config`, OpenVR and Vulkan headers,
-   FFmpeg, PipeWire, GStreamer (base/good/bad plugins), and the Wayland, X11 and xkbcommon development packages.
+   FFmpeg, PipeWire, GStreamer (base/good/bad plugins and development headers: libgstreamer1.0-dev, libgstreamer-plugins-base1.0-dev on Debian/Ubuntu), and the Wayland, X11 and xkbcommon development packages.
    For native encoder detection install a C++17 compiler, libva headers for VA-API and oneVPL headers
    (or legacy Media SDK headers) for Intel QSV **before building**. NVENC uses the bundled SDK header.
    Driver libraries are loaded at runtime; missing probe support does not disable manual encoder settings.
@@ -208,3 +212,7 @@ cargo nextest run --locked --lib --run-ignored only 'stereo_loopback_' 'ffmpeg_r
 This project is licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** — see [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.
 
 > **Disclaimer**: This project is **NOT** an official PICO application and is **NOT** affiliated with, endorsed, authorized, or supported by PICO. It is provided solely as an independent alternative for Linux desktop environments. All PICO software, hardware, trademarks, and related products belong exclusively to their respective official PICO entities. This software is provided "AS IS", without warranty of any kind.
+
+### TCP audio bandwidth headroom
+
+`PICO_AUDIO_RESERVE_KBPS` defaults to `3000` (accepted range 2000–4000 kbps). While the headset speaker route is active, the reserve is shared across negotiated video lanes, including both VR eyes. Native NVENC desktop and TCP VR bitrate controllers subtract their share from the video ceiling even with ABR disabled; pausing or stopping audio releases it. Minimum encoder rates still apply. Fixed-rate desktop fallback encoders do not support live bitrate updates. This is an application-level encoder budget, not a guaranteed Wi-Fi QoS reservation; PCM format, USB transport and playback buffering are unchanged.

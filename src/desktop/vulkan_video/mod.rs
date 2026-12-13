@@ -269,6 +269,34 @@ impl Window {
     }
 }
 
+// Only admitted packets own a wire index. Keep this cursor in lockstep
+// with DesktopGeneration::next_index, which a replacement worker inherits.
+struct Wire {
+    next: u32,
+    force: bool,
+}
+
+impl Wire {
+    fn send(
+        &mut self,
+        sender: &PeerSender,
+        ch: u8,
+        format: VideoPacketFormat,
+        au: &[u8],
+        key: bool,
+        fps: u32,
+    ) -> Result<bool> {
+        ensure!(!self.force || key, "missing recovery IDR");
+        let packet = package_desktop_au_slice(format, self.next, au);
+        let accepted = sender.try_send_vulkan_frame(ch, packet, key, fps)?;
+        self.force = !accepted;
+        if accepted {
+            self.next = self.next.wrapping_add(1);
+        }
+        Ok(accepted)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     uuid: OsString,
@@ -320,9 +348,11 @@ pub(super) async fn run(
             Ok((captured, elapsed, Some((au.to_vec(), key, encode))))
         })
     })?;
-    let mut index = sender.desktop_start_index();
+    let mut wire = Wire {
+        next: sender.desktop_start_index(),
+        force: true,
+    };
     let mut previous = 0;
-    let mut force = true;
     let mut logged = false;
     let mut stats = Window::default();
     let mut since = Instant::now();
@@ -333,17 +363,17 @@ pub(super) async fn run(
             since = Instant::now();
         }
         let ch = channel.load(Ordering::Acquire);
-        force |= previous != ch;
+        let (ready, needs_idr) = sender.vulkan_ready(ch)?;
+        let admit = ch != 0 && ready;
+        wire.force |= previous != ch || needs_idr;
         previous = ch;
         while keys.try_recv().is_ok() {
-            force = true;
+            wire.force = true;
         }
-        let mut admit = ch != 0;
-        if admit && let Some(link) = sender.video_network_feedback(&[ch]) {
-            force |= link.needs_idr;
-            admit = link.pending_frames == 0;
-        }
-        let Some(response) = worker.step((admit, force), &mut stop, deadline).await? else {
+        let Some(response) = worker
+            .step((admit, wire.force), &mut stop, deadline)
+            .await?
+        else {
             return Ok(());
         };
         deadline = Duration::from_secs(3);
@@ -359,13 +389,14 @@ pub(super) async fn run(
         }
         if channel.load(Ordering::Acquire) != ch {
             stats.stale += 1;
-            force = true;
+            wire.force = true;
             continue;
         }
-        let packet = package_desktop_au_slice(format, index, &au);
-        force = !sender.try_send_vulkan_frame(ch, packet, key, fps)?;
-        stats.rejected += u64::from(force);
-        if !logged && !force {
+        if !wire.send(&sender, ch, format, &au, key, fps)? {
+            stats.rejected += 1;
+            continue;
+        }
+        if !logged {
             tracing::info!(
                 channel = ch,
                 fps,
@@ -374,7 +405,6 @@ pub(super) async fn run(
             );
             logged = true;
         }
-        index = index.wrapping_add(1);
     }
 }
 #[cfg(test)]
@@ -409,6 +439,48 @@ mod tests {
             (stats.captured, stats.pressure, stats.admitted()),
             (0, 0, 0)
         );
+    }
+
+    #[test]
+    fn rejected_frame_reuses_wire_index_on_recovery_and_wraps_only_once() {
+        use crate::proto::ps_rpc::package_config::PackageType;
+        use crate::transport::tcp::DesktopEncoderObservation;
+        for kind in [PackageType::KDynamic, PackageType::KDynamicExtension] {
+            let format = VideoPacketFormat {
+                kind,
+                legacy_dynamic: true,
+            };
+            let (tx, mut rx) = mpsc::channel(1);
+            let sender = PeerSender::new(mpsc::channel(1).0, tx, "test".into(), false)
+                .observing_desktop_encoder(DesktopEncoderObservation::new(format));
+            let mut wire = Wire {
+                next: u32::MAX - 1,
+                force: true,
+            };
+            assert!(wire.send(&sender, 3, format, b"first", true, 90).unwrap());
+            // A different producer may consume the final slot after preflight.
+            assert!(!wire.send(&sender, 3, format, b"lost", false, 90).unwrap());
+            assert!(wire.force);
+            assert_eq!(wire.next, u32::MAX);
+            assert_eq!(wire.next, sender.desktop_start_index());
+            assert_eq!(
+                &rx.try_recv().unwrap().payload[..4],
+                &(u32::MAX - 1).to_be_bytes()
+            );
+            assert!(
+                wire.send(&sender, 3, format, b"recovery", true, 90)
+                    .unwrap()
+            );
+            assert_eq!(
+                &rx.try_recv().unwrap().payload[..4],
+                &u32::MAX.to_be_bytes()
+            );
+            assert_eq!(wire.next, 0);
+            assert_eq!(wire.next, sender.desktop_start_index());
+            assert!(!wire.force);
+            drop(rx);
+            assert!(sender.vulkan_ready(3).is_err());
+        }
     }
 
     #[test]

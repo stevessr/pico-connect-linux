@@ -486,6 +486,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for VrLogLayer {
 }
 
 fn main() {
+    pico_connect_linux::desktop::gst_pipeline::run_if_requested();
     use tracing_subscriber::prelude::*;
     pico_connect_linux::vr::steamvr_logs::enable_gui_capture();
     tracing_subscriber::registry()

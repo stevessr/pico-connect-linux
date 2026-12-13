@@ -46,6 +46,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.15", features = ["v4"] }
 clap_complete = "4.6.12"
 clap_complete_nushell = "4.6.3"
+gstreamer = "0.24"
+gstreamer-video = "0.24"
+
+[dev-dependencies]
+tempfile = "3"
 
 [build-dependencies]
 prost-build = "0.13"

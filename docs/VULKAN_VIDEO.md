@@ -4,7 +4,14 @@
 
 ## 验证
 
-在仓库根目录运行（fish）：
+主程序还依赖 GStreamer 与 GStreamer Video 开发包。先用 `pkg-config --modversion gstreamer-1.0 gstreamer-video-1.0 vulkan` 确认可见。单张 NVIDIA 卡可在仓库根目录做一次合成色条快测（fish，不采集桌面）：
+
+```fish
+set gpu (nvidia-smi --query-gpu=uuid --format=csv,noheader)
+test (count $gpu) -eq 1; and env PICO_VULKAN_VIDEO=$gpu bash tests/vulkan_video_h264.sh
+```
+
+多张卡请显式指定对应 UUID。完整三档测试（fish）：
 
 ```fish
 nvidia-smi --query-gpu=uuid --format=csv,noheader
@@ -57,4 +64,4 @@ CI 的功能构建运行 `cargo nextest run --locked --features vulkan-video --l
 - 提示 level 超限时先降分辨率和帧率；CBR 超限按日志中的 kbps 上限调低；参考帧格式或时间基不符时停止该路，不把受损码流发给头显。SPS 只标出名义时钟，不声称静止桌面或阻塞时仍有恒定帧率。
 - 实屏测试只选无敏感内容的输出。脚本只写本机临时目录并在退出时删除，不上传。随后连接头显，以持续移动画面测试，断开并重连，检查新通道的首帧及实际画面。独立解码成功并不代表网络端收到数据。
 - 每 5 秒查看“Vulkan Video desktop (host, not headset)”日志。capture_fps 为新采集且转换成功的帧率，encode_fps 包含缓存画面重编码，queued_fps 仅表示入队。capture_convert_ms 为成功采集、等待和转换的平均耗时，encode_validate_ms 包括设备复制、编码、等待栅栏和码流校验，均为主机墙钟，不是 GPU 时间戳或头显端到端延迟。
-- deferred 统计因队列繁忙而推迟编码的新画面（可能被更新画面替换），不是丢包；rejected 是完整包未获入队，channel_changed 是切换通道时抛弃的旧结果。无新画面的空轮询不计丢帧。指标按通道汇总，不写入画面、窗口名或 GPU UUID。
+- deferred 统计因队列繁忙而推迟编码的新画面（可能被更新画面替换），不是丢包；rejected 是完整包未获入队，channel_changed 是切换通道时抛弃的旧结果。无新画面的空轮询不计丢帧。TCP 有待发画面、USB 队列无空位时暂缓编码。若编码完成后仍因竞争未能入队，下一帧请求 IDR 并复用尚未发送的序号。已入队后被传输层清理的帧不会重新编号。指标按通道汇总，不写入画面、窗口名或 GPU UUID。

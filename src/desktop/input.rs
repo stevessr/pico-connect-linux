@@ -5,7 +5,7 @@
 //! clicks, scrolling, and keyboard typing work on both Wayland (KDE Plasma) and X11!
 
 use super::{
-    display::LogicalMonitorRect,
+    display::{LogicalMonitorRect, fill_missing_display_rects},
     pointer::{LayoutBounds, Pointer, PointerBackend, point_with_bounds},
 };
 use std::collections::HashMap;
@@ -2960,29 +2960,6 @@ fn map_basic_keycode(dev_type: InputDeviceType, kc: i32) -> Option<u16> {
             _ => None,
         },
         _ => None,
-    }
-}
-
-fn fill_missing_display_rects(
-    rects: &mut HashMap<String, LogicalMonitorRect>,
-    displays: &[DisplayInfo],
-) {
-    for d in displays {
-        let Some(r) = d
-            .current_resolution
-            .as_ref()
-            .filter(|r| r.width.is_finite() && r.height.is_finite())
-        else {
-            continue;
-        };
-        rects
-            .entry(d.display_name.clone())
-            .or_insert(LogicalMonitorRect {
-                x: d.origin_x.round() as i32,
-                y: d.origin_y.round() as i32,
-                width: (r.width.round() as i32).max(1),
-                height: (r.height.round() as i32).max(1),
-            });
     }
 }
 

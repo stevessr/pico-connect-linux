@@ -57,7 +57,6 @@ impl Gui {
             || c.desktop_bitrate_kbps != base.desktop_bitrate_kbps
             || c.desktop_budget != base.desktop_budget
             || (c.desktop_budget.follow_vr && c.vr_bitrate_kbps != base.vr_bitrate_kbps)
-            || c.auto_headset_refresh != base.auto_headset_refresh
         {
             groups.push(self.t("桌面串流", "Desktop streaming"));
         }

@@ -52,6 +52,7 @@ pub struct Settings {
     pub desktop_dynamic_resolution: bool,
     pub nvenc_vulkan_fallback: bool,
     pub qsv_color: pico_connect_linux::media::encoder::QsvColor,
+    #[serde(alias = "desktop_bitrate_max_kbps")]
     pub desktop_bitrate_kbps: u32,
     pub desktop_budget: pico_connect_linux::desktop::budget::DesktopBudget,
     pub vr_width: u32,
@@ -67,7 +68,6 @@ pub struct Settings {
     pub super_resolution: bool,
     pub auto_bitrate: bool,
     pub frame_buffer: bool,
-    pub auto_headset_refresh: bool,
     pub performance_panel: bool,
     pub sharpen_rate: u32,
     pub desktop_sharpen_rate: u32,
@@ -167,7 +167,6 @@ impl Settings {
             super_resolution: c.super_resolution,
             auto_bitrate: c.auto_bitrate,
             frame_buffer: c.frame_buffer,
-            auto_headset_refresh: c.auto_headset_refresh,
             performance_panel: c.performance_panel,
             sharpen_rate: c.sharpen_rate,
             desktop_sharpen_rate: c.desktop_sharpen_rate,
@@ -261,7 +260,6 @@ impl Settings {
         c.super_resolution = self.super_resolution;
         c.auto_bitrate = self.auto_bitrate;
         c.frame_buffer = self.frame_buffer;
-        c.auto_headset_refresh = self.auto_headset_refresh;
         c.performance_panel = self.performance_panel;
         c.sharpen_rate = self.sharpen_rate.min(100);
         c.desktop_sharpen_rate = self.desktop_sharpen_rate.min(100);
@@ -401,5 +399,13 @@ mod tests {
         assert!(s.display_encoders.is_empty());
         assert_eq!(s.vr_encoder, None);
         assert!(serde_json::from_str::<Settings>(r#"{"edge": "diagonal"}"#).is_err());
+    }
+
+    #[test]
+    fn desktop_target_accepts_fork_and_upstream_settings() {
+        let old: Settings = serde_json::from_str(r#"{"desktop_bitrate_kbps": 30000}"#).unwrap();
+        assert_eq!(old.desktop_bitrate_kbps, 30_000);
+        let new: Settings = serde_json::from_str(r#"{"desktop_bitrate_max_kbps": 20000}"#).unwrap();
+        assert_eq!(new.desktop_bitrate_kbps, 20_000);
     }
 }
