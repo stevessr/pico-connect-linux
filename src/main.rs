@@ -199,7 +199,7 @@ struct Args {
     #[arg(long, value_enum, default_value_t = PackageArg::Auto)]
     package: PackageArg,
 
-    /// Desktop FPS ceiling (0 = follow monitor, up to 165; default 90 to match 90Hz HMD)
+    /// Desktop FPS ceiling (default 0 = follow each display, up to 240)
     #[arg(long, default_value_t = pico_connect_linux::refresh_rate::DEFAULT_DESKTOP_FPS)]
     desktop_fps: u32,
 
@@ -532,7 +532,7 @@ const ZH_CN_ARG_HELP: &[(&str, &str)] = &[
     ("capture", "桌面捕获后端"),
     ("primary_display", "主显示器输出名称（例如 eDP-1、DP-1、HDMI-A-1；在 niri/DRM 上默认使用内置 eDP-* 显示器）"),
     ("package", "视频分包模式"),
-    ("desktop_fps", "桌面串流帧率上限（0 = 跟随显示器，最高 165；默认 90 以匹配 90Hz 头显）"),
+    ("desktop_fps", "桌面串流帧率上限（默认 0 = 分别跟随各显示器，最高 240）"),
     ("qsv_bt601", "原生 QSV 桌面使用 BT.601 矩阵（默认 BT.709）"),
     ("qsv_full_range", "原生 QSV 桌面使用全范围 YUV（默认有限范围）"),
     ("qsv_p010", "QSV HEVC 桌面使用 10 位 P010 SDR（仅现代协议）"),

@@ -58,6 +58,44 @@ impl EncoderGpu {
     }
 }
 
+/// Encoder actually producing a video stream, not the compositor or a card
+/// that happens to expose a utilization sensor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopEncoderDevice {
+    pub backend: EncoderBackend,
+    pub pci_id: Option<String>,
+    pub label: Option<String>,
+}
+
+pub(crate) fn desktop_encoder_device(backend: EncoderBackend, device: Option<&str>) -> DesktopEncoderDevice {
+    let mut observed = DesktopEncoderDevice { backend, pci_id: None, label: None };
+    if matches!(backend, EncoderBackend::Auto | EncoderBackend::Software) { return observed; }
+    let gpus = encoder_gpus();
+    let mut compatible = gpus.iter().filter(|g| g.supports(backend));
+    let gpu = match device {
+        Some(id) => compatible.find(|gpu| {
+            id == gpu.id || id == gpu.node || (backend == EncoderBackend::Nvenc && id.starts_with("GPU-")
+                && fs::read_to_string(format!("/proc/driver/nvidia/gpus/{}/information", gpu.id)).is_ok_and(|info|
+                    info.lines().any(|line| line.strip_prefix("GPU UUID:").is_some_and(|v| v.trim() == id))))
+        }),
+        // Never guess the default device on a multi-adapter system. VA-API's
+        // implicit render node need not be the only locally enumerated device.
+        None if backend == EncoderBackend::Nvenc => {
+            let only = compatible.next();
+            if compatible.next().is_none()
+                && fs::read_dir("/proc/driver/nvidia/gpus").is_ok_and(|d| d.count() == 1) { only } else { None }
+        }
+        None => None,
+    };
+    if let Some(gpu) = gpu {
+        observed.pci_id = Some(gpu.id.clone());
+        observed.label = Some(gpu.label.clone());
+    } else if let Some(node) = device.filter(|v| v.starts_with("/dev/dri/renderD")) {
+        observed.label = Some(node.to_owned());
+    }
+    observed
+}
+
 pub fn encoder_gpus() -> Vec<EncoderGpu> {
     let mut gpus = Vec::new();
     let Ok(entries) = fs::read_dir("/sys/class/drm") else {

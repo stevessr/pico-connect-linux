@@ -852,6 +852,15 @@ pub(crate) fn is_vr_keyframe_au(codec: VideoCodecType, au: &[u8]) -> bool {
 ///
 /// Used to hold back VR frames until the headset has a decodable picture (stream gating).
 pub fn is_keyframe_au(codec: VideoCodecType, au: &[u8]) -> bool {
+    classify_annexb_sync(codec, au, true)
+}
+
+/// Desktop queue recovery requires an actual random-access picture.
+pub(crate) fn is_desktop_keyframe_au(codec: VideoCodecType, au: &[u8]) -> bool {
+    classify_annexb_sync(codec, au, false)
+}
+
+fn classify_annexb_sync(codec: VideoCodecType, au: &[u8], allow_parameter_sets: bool) -> bool {
     match codec {
         VideoCodecType::KH265 => {
             let mut pos = 0;
@@ -859,7 +868,7 @@ pub fn is_keyframe_au(codec: VideoCodecType, au: &[u8]) -> bool {
                 let hdr_idx = sc_pos + sc_len;
                 if hdr_idx < au.len() {
                     let nal_type = (au[hdr_idx] >> 1) & 0x3F;
-                    if matches!(nal_type, 16..=21 | 32 | 33) {
+                    if matches!(nal_type, 16..=21) || (allow_parameter_sets && matches!(nal_type, 32 | 33)) {
                         return true;
                     }
                     // Exit at the first non-IRAP VCL slice so P-frames never scan the payload.
@@ -877,7 +886,7 @@ pub fn is_keyframe_au(codec: VideoCodecType, au: &[u8]) -> bool {
                 let hdr_idx = sc_pos + sc_len;
                 if hdr_idx < au.len() {
                     let nal_type = au[hdr_idx] & 0x1F;
-                    if matches!(nal_type, 5 | 7) {
+                    if nal_type == 5 || (allow_parameter_sets && nal_type == 7) {
                         return true;
                     }
                     if matches!(nal_type, 1..=4) {
@@ -888,6 +897,21 @@ pub fn is_keyframe_au(codec: VideoCodecType, au: &[u8]) -> bool {
             }
             false
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_recovery_requires_a_random_access_picture() {
+    for (codec, parameter, inter, random_access) in [
+        (VideoCodecType::KH264, 0x67, 0x41, 0x65),
+        (VideoCodecType::KH265, 0x40, 0x02, 0x26),
+    ] {
+        let parameter_au = [0, 0, 0, 1, parameter, 1, 0x80];
+        let with_picture = |nal| [parameter_au.as_slice(), &[0, 0, 1, nal, 1, 0x80]].concat();
+        assert!(!is_desktop_keyframe_au(codec, &parameter_au));
+        assert!(!is_desktop_keyframe_au(codec, &with_picture(inter)));
+        assert!(is_desktop_keyframe_au(codec, &with_picture(random_access)));
     }
 }
 
