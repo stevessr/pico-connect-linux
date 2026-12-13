@@ -23,7 +23,7 @@ use tracing::{debug, info, trace, warn};
 use crate::media::dynamic_packet::{
     VideoPacketFormat, DynamicExtension, PicoDynamicHeader, PoseHeader,
 };
-use crate::media::encoder::{VideoEncoderConfig, is_vr_keyframe_au, spawn_rate_controlled_encoder};
+use crate::media::encoder::{VideoEncoderConfig, is_vr_keyframe_au};
 use crate::proto::ps_rpc::package_config::PackageType;
 use crate::proto::ps_rpc::pico_connect::{DevicePoseAdjustment, DevicePoseAdjustmentEvent};
 use crate::proto::ps_rpc::{
@@ -2617,6 +2617,7 @@ pub fn spawn_vr_stereo_streamer(
         let (right_raw_tx, right_raw_rx) = mpsc::channel::<(Vec<u8>, FramePoseMeta)>(3);
         let (rate_tx, rate_rx) = watch::channel(per_eye_cfg.bitrate_kbps);
 
+        let native_failed = Arc::new(AtomicBool::new(false));
         spawn_eye_encode_and_send(
             "left_eye",
             true,
@@ -2629,6 +2630,7 @@ pub fn spawn_vr_stereo_streamer(
             fb_lkf_rx,
             fb_stop_rx.clone(),
             rate_rx.clone(),
+            native_failed.clone(),
         );
         spawn_eye_encode_and_send(
             "right_eye",
@@ -2642,6 +2644,7 @@ pub fn spawn_vr_stereo_streamer(
             fb_rkf_rx,
             fb_stop_rx.clone(),
             rate_rx,
+            native_failed,
         );
 
         let w = per_eye_cfg.width as usize;
@@ -2846,20 +2849,20 @@ fn spawn_eye_encode_and_send(
     keyframe_rx: mpsc::Receiver<()>,
     mut stop_rx: watch::Receiver<bool>,
     rate: watch::Receiver<u32>,
+    native_failed: Arc<AtomicBool>,
 ) {
     tokio::spawn(async move {
         let (enc_tx, mut enc_rx) = mpsc::channel::<(Bytes, Option<FramePoseMeta>)>(8);
-        // Use `rgb0` (4-byte RGBA ignoring alpha) so NVENC performs RGB->YUV420p directly in silicon
-        // with zero CPU swscale overhead, while VAAPI/SW automatically convert `rgb0` -> `nv12`/`yuv420p`.
-        spawn_rate_controlled_encoder(
-            cfg.clone(),
-            "rgb0",
-            raw_rx,
-            enc_tx,
-            keyframe_rx,
-            stop_rx.clone(),
+        super::shm_encoder::ShmEye {
+            eye: eye_name,
+            cfg: cfg.clone(),
+            raw: raw_rx,
+            encoded: enc_tx,
+            keyframes: keyframe_rx,
+            stop: stop_rx.clone(),
             rate,
-        );
+            failed: native_failed,
+        }.spawn();
 
         info!(
             eye = eye_name,
@@ -3003,7 +3006,7 @@ fn spawn_eye_encode_and_send(
                             frame_index,
                             bytes,
                             "{}",
-                            crate::i18n::tr("first FFmpeg VR eye frame admitted to the send queue", "首帧 FFmpeg VR 眼图已进入发送队列")
+                            crate::i18n::tr("first SHM VR eye frame admitted to the send queue", "首帧 SHM VR 眼图已进入发送队列")
                         );
                     }
                 }

@@ -125,6 +125,17 @@ driver.
 - The number on **Apply** counts groups awaiting a restart. Click it to review the changes, or restore a setting's original value to remove the change. Stopping or restarting with a headset connected requires confirmation.
 - On **Logs**, press **Ctrl+F** to filter. **Pause** freezes the view without stopping collection. **Copy results** copies only the matching lines.
 
+### Experimental Intel SteamVR encoder
+
+Build with the native QSV dependencies above. Select Intel QSV and its render node for VR,
+choose 8-bit H.264 or HEVC, then launch the service with `PICO_VR_NATIVE_QSV=1` (unset by default).
+Each eye uploads SHM RGB0 to VA VPP and gets complete packets from libavcodec/QSV in-process.
+This avoids the FFmpeg CLI pipe and HEVC boundary lookahead, **not** the CPU upload or hardware buffering.
+IDR requests stay in-process; bitrate changes reopen the codec. Look for `Native VR QSV: first complete AVPacket`
+for **both** eyes. A native failure switches the pair back to FFmpeg. Unset the variable and restart to compare.
+Hardware smoke test: `cargo nextest run --locked --lib --run-ignored only live_native_vr_qsv_stereo`.
+It uses two synthetic 1472×1472 HEVC streams, not the headset or an end-to-end latency measurement.
+
 ### Wi-Fi streaming bitrate
 
 - **SteamVR:** *Adaptive Wi-Fi VR bitrate* defaults to on for new settings. If previously disabled, turn it on

@@ -116,6 +116,16 @@ programs.pico-connect-linux = {
 - 侧栏「应用」后的数字表示等待重启的设置组数。点击可查看明细，改回原值可撤销待应用的变更。已连接头显时，停止或重启服务前需确认断开。
 - 在「日志」页按 **Ctrl+F** 筛选。暂停只冻结当前显示，不会停止记录；「复制结果」仅复制匹配的行。
 
+### 实验性 Intel SteamVR 编码
+
+按上文安装原生 QSV 构建依赖，VR 编码选择 Intel QSV 和对应的渲染节点，使用 8 位 H.264 或 HEVC。
+启动服务时设置 `PICO_VR_NATIVE_QSV=1`（默认关闭）。每眼将共享内存中的 RGB0 上传到 VA VPP，
+在进程内通过 libavcodec/QSV 获取完整压缩帧。省去了 FFmpeg 子进程、管道和 HEVC 分帧等待，
+**仍有 CPU 上传和硬件缓冲**。关键帧请求无需重启，码率变化仍会重建编码器。
+两眼都应出现 `Native VR QSV: first complete AVPacket` 日志。任一眼原生编码失败，双眼回退到 FFmpeg。
+取消环境变量并重启即可对照。硬件自测：`cargo nextest run --locked --lib --run-ignored only live_native_vr_qsv_stereo`，
+使用两路 1472×1472 HEVC 合成画面，不测头显端到端延迟。
+
 ### 无线串流码率
 
 - **SteamVR**：新配置默认开启「无线 VR 动态码率」。如果旧配置已关闭，可在「画质」中直接开启。
