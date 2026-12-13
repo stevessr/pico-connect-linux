@@ -1,6 +1,7 @@
 //! One selection binds the format to a detected device and encoder.
 use pico_connect_linux::media::encoder::EncoderBackend;
 use pico_connect_linux::media::encoder_probe::{self, DeviceChoices, Format};
+use pico_connect_linux::media::gpu::EncoderRouting;
 use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
 use rune::{El, ScrollSpec, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Dialog, Kit};
@@ -71,8 +72,14 @@ fn allowed(s: &Gui, format: Format) -> bool {
 }
 
 fn pick(s: &mut Gui, id: Option<String>, backend: EncoderBackend, format: Format) {
+    let pinned = backend != EncoderBackend::Auto || id.is_some();
     s.cfg.encoder_gpu = id;
     s.cfg.encoder_backend = backend;
+    if pinned {
+        s.cfg.encoder_routing = EncoderRouting::Global;
+        s.cfg.vr_encoder = None;
+        s.cfg.display_encoders.clear();
+    }
     s.cfg.codec = format.codec;
     s.cfg.bit_depth_10 = format.ten_bit;
     s.clamp_bitrate();

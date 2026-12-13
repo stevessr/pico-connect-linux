@@ -1320,9 +1320,9 @@ mod tests {
         use pico_connect_linux::media::encoder::EncoderBackend;
         use pico_connect_linux::media::encoder_probe::{DeviceChoices, EncoderChoice, Format};
         use pico_connect_linux::media::gpu::EncoderRouting;
+        use pico_connect_linux::proto::ps_rpc::pico_connect::DisplayType;
 
         let mut rt = scene("stream-qsv");
-        rt.state.cfg.encoder_backend = EncoderBackend::Nvenc;
         rt.state.encoder_picker.devices = Some(vec![
             DeviceChoices {
                 id: Some("0000:01:00.0".into()),
@@ -1341,10 +1341,52 @@ mod tests {
                 }],
             },
         ]);
-        settle(&mut rt);
-        assert!(rt.find("qsv-matrix").is_none());
+        let mut d = rt.state.st.displays.clone();
+        for display in &mut d {
+            if display.display_name.starts_with("DP-2") {
+                display.display_type = DisplayType::KDisplayTypePhysical as i32;
+            }
+        }
+        let r = rt.state.st.displays_revision;
+        rt.state.set_displays(d, r);
 
-        // Switching to Nearest GPU reveals QSV options even when global is Nvenc, and marks pending restart.
+        // Non-Auto specific GPUs (NVENC, VA-API, Software) hide both QSV and multi-GPU routing.
+        for backend in [
+            EncoderBackend::Nvenc,
+            EncoderBackend::Vaapi,
+            EncoderBackend::Software,
+        ] {
+            rt.state.cfg.encoder_backend = backend;
+            rt.state.cfg.encoder_gpu = None;
+            settle(&mut rt);
+            assert!(rt.find("qsv-matrix").is_none(), "{backend:?} should hide qsv-matrix");
+            assert!(rt.find("encoder-routing").is_none(), "{backend:?} should hide encoder-routing");
+            assert!(rt.find("vr-encoder-trigger").is_none(), "{backend:?} should hide vr-encoder");
+            assert!(
+                rt.find("display-encoder-DP-2-trigger").is_none(),
+                "{backend:?} should hide display-encoder-DP-2"
+            );
+        }
+
+        // Intel QSV shows QSV options while still hiding multi-GPU routing controls.
+        rt.state.cfg.encoder_backend = EncoderBackend::Qsv;
+        rt.state.cfg.encoder_gpu = Some("0000:00:02.0".into());
+        settle(&mut rt);
+        assert!(rt.find("qsv-matrix").is_some());
+        assert!(rt.find("encoder-routing").is_none());
+        assert!(rt.find("vr-encoder-trigger").is_none());
+        assert!(rt.find("display-encoder-DP-2-trigger").is_none());
+
+        // Switching to Auto shows both QSV options and multi-GPU routing controls.
+        rt.state.cfg.encoder_backend = EncoderBackend::Auto;
+        rt.state.cfg.encoder_gpu = None;
+        settle(&mut rt);
+        assert!(rt.find("qsv-matrix").is_some());
+        assert!(rt.find("encoder-routing").is_some());
+        assert!(rt.find("vr-encoder-trigger").is_some());
+        assert!(rt.find("display-encoder-DP-2-trigger").is_some());
+
+        // Switching to Nearest GPU persists and marks pending restart.
         // (The scene sets app_version_name after the base capture, so Protocol stays pending as well.)
         rt.click("encoder-routing/segment1");
         settle(&mut rt);
@@ -1364,19 +1406,7 @@ mod tests {
             Some((EncoderBackend::Nvenc, Some("0000:01:00.0")))
         );
 
-        // Select a per-display override for a physical display; populate the editable list
-        // (the stream-qsv scene does not do it itself).
-        use pico_connect_linux::proto::ps_rpc::pico_connect::DisplayType;
-        let mut d = rt.state.st.displays.clone();
-        for display in &mut d {
-            if display.display_name.starts_with("DP-2") {
-                display.display_type = DisplayType::KDisplayTypePhysical as i32;
-            }
-        }
-        let r = rt.state.st.displays_revision;
-        rt.state.set_displays(d, r);
-        settle(&mut rt);
-        assert!(rt.find("display-encoder-DP-2-trigger").is_some());
+        // Select a per-display override for a physical display.
         rt.update(|_, tx| tx.scroll_center("display-encoder-DP-2-trigger"));
         settle(&mut rt);
         rt.click("display-encoder-DP-2-trigger");
@@ -1407,5 +1437,20 @@ mod tests {
             rt.state.cfg.display_encoders.get("DP-2").map(|e| e.backend),
             Some(EncoderBackend::Qsv)
         );
+
+        // Pinning a specific GPU (NVENC) in the picker clears stale routing overrides
+        // and hides routing & QSV controls.
+        rt.click("encoder-picker-trigger");
+        settle(&mut rt);
+        rt.click("encode-0000:01:00.0-Nvenc-1");
+        settle(&mut rt);
+        assert_eq!(rt.state.cfg.encoder_backend, EncoderBackend::Nvenc);
+        assert_eq!(rt.state.cfg.encoder_routing, EncoderRouting::Global);
+        assert!(rt.state.cfg.vr_encoder.is_none());
+        assert!(rt.state.cfg.display_encoders.is_empty());
+        assert!(rt.find("qsv-matrix").is_none());
+        assert!(rt.find("encoder-routing").is_none());
+        assert!(rt.find("vr-encoder-trigger").is_none());
+        assert!(rt.find("display-encoder-DP-2-trigger").is_none());
     }
 }
