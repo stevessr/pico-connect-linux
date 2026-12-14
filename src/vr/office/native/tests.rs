@@ -422,3 +422,57 @@ fn native_home_wayland_off_page_revoke_and_place_without_reopening() {
     assert!(!guard.windows.contains_key(&1));
     assert_eq!(rig.server.opened.iter().filter(|&&id| id == 1).count(), 1);
 }
+
+#[test]
+fn native_home_wayland_inspect_depth_reset_without_capture() {
+    let mut rig = Rig::new(false, PAGE + 2, true);
+    rig.pump(|s, w| s.opened.len() == PAGE && w.snapshot().len() == PAGE - 1);
+    {
+        let mut w = rig.wall.lock().unwrap();
+        let inspect = |w: &mut Wall| {
+            let reply = w.command(Command::Inspect { page: Some(2) }).unwrap();
+            serde_json::from_str::<serde_json::Value>(reply.strip_prefix("OK ").unwrap()).unwrap()
+        };
+        let first = inspect(&mut w);
+        assert_eq!(first["active_page"], 1);
+        assert_eq!(first["panels"][0]["label"], "app-7");
+        assert_eq!(first["panels"][0]["state"], "off-page");
+        assert_eq!(first["panels"][1]["id"], 8);
+        assert!(w.command(Command::Inspect { page: Some(0) }).is_err());
+        assert!(w.command(Command::Inspect { page: Some(3) }).is_err());
+        assert!(w.command(Command::Depth { id: 7, metres: 3.5 }).is_err());
+        assert!(w.command(Command::Reset { id: 99 }).is_err());
+        w.command(Command::Depth {
+            id: 7,
+            metres: 1.25,
+        })
+        .unwrap();
+        let changed = inspect(&mut w);
+        assert_eq!(changed["panels"][0]["manual"], true);
+        assert_eq!(changed["panels"][0]["metres"]["distance"], 1.25);
+        for name in ["x", "y", "width"] {
+            assert_eq!(
+                changed["panels"][0]["metres"][name],
+                first["panels"][0]["metres"][name]
+            );
+        }
+        assert_eq!(changed["panels"][1], first["panels"][1]);
+        w.command(Command::Reset { id: 7 }).unwrap();
+        assert_eq!(inspect(&mut w), first);
+        w.command(Command::Depth {
+            id: 8,
+            metres: 2.25,
+        })
+        .unwrap();
+    }
+    assert_eq!(rig.server.opened.len(), PAGE);
+    rig.command(Command::Page { number: 2 });
+    rig.pump(|_, w| w.snapshot().len() == 2 && w.windows.contains_key(&8));
+    assert_eq!(
+        rig.wall.lock().unwrap().windows[&8]
+            .position
+            .unwrap()
+            .distance,
+        2.25
+    );
+}

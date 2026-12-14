@@ -76,3 +76,18 @@ ID 以 list 为准；关闭或取消的槽位用 remove 释放。
 - 检查步骤：打开两个不同颜色的窗口，再移动头部、改变距离、拖动窗口内容；
   确认每眼视差、内容变化和重叠遮挡正确。撤销一个窗口，确认另一个继续；
   clear 后应只有原房间。重启时去掉环境变量即可回到普通 Home。
+
+### 不翻页查看和调整
+
+在正在运行的 Office 会话中，以下命令只查询已有清单或修改虚拟布局，不请求新授权，也不切换正在采集的页面：
+
+```sh
+./target/release/pico-connect-linux office inspect     # 当前页 JSON
+./target/release/pico-connect-linux office inspect 2   # Wayland 模式第二页
+./target/release/pico-connect-linux office depth 7 1.25 # 将面板 7 固定在 1.25 米，保留横纵位置和宽度
+./target/release/pico-connect-linux office reset 7      # 仅让面板 7 回到自动网格
+```
+
+先看 `pages` 确认页数，再用 `panels[].id` 指定面板，不用 niri 窗口 ID。页码从 1 开始，Portal 只有一页。
+`off-page` 表示未在当前页采集，不代表已成功取得窗口画面。切到该页后再看状态。
+`manual` 表示手动定位；`metres` 的 x、y、distance、width 均以米为单位。

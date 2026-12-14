@@ -39,6 +39,12 @@ pub enum Command {
     Add { label: Option<String> },
     /// Show granted/pending window slots, coordinates and stream state.
     List,
+    /// Print one page as JSON without switching to it or starting capture.
+    Inspect { page: Option<usize> },
+    /// Set one panel's distance, keeping its current offsets and width.
+    Depth { id: u32, metres: f32 },
+    /// Return just one panel to automatic grid layout.
+    Reset { id: u32 },
     /// Position one window in metres relative to the initial view (right, up, forward, width).
     Place {
         id: u32,
@@ -114,13 +120,21 @@ pub async fn control(cmd: Command) -> Result<()> {
         let mut reply = String::new();
         socket.take(8192).read_to_string(&mut reply).await?;
         ensure!(reply.starts_with("OK"), "office: {reply}");
-        println!("{reply}");
+        if matches!(cmd, Command::Inspect { .. }) {
+            let data = reply
+                .strip_prefix("OK ")
+                .context("invalid inspection reply")?;
+            let _: serde_json::Value = serde_json::from_str(data)?;
+            println!("{data}");
+        } else {
+            println!("{reply}");
+        }
         Ok(())
     })
     .await?
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub(super) struct Layout {
     pub x: f32,
     pub y: f32,
@@ -169,6 +183,17 @@ struct Window {
     capture: watch::Receiver<Status>,
 }
 
+impl Window {
+    fn state(&self) -> String {
+        match &*self.capture.borrow() {
+            Status::Picking if self.capture.has_changed().is_ok() => "pending".into(),
+            Status::Streaming(_) if self.capture.has_changed().is_ok() => "live".into(),
+            Status::Closed(reason) => format!("closed({reason})"),
+            _ => "closed".into(),
+        }
+    }
+}
+
 struct Wall {
     owner: std::sync::Weak<std::sync::Mutex<Wall>>,
     native: Option<native::Browser>,
@@ -190,6 +215,73 @@ impl Default for Wall {
 }
 
 impl Wall {
+    // Compute automatic positions in page-local order, even for windows
+    // that have never been opened. This is metadata only, not a grant.
+    fn layout(&self, id: u32) -> Result<(Layout, bool)> {
+        let (i, n, manual) = if let Some(b) = &self.native {
+            let rank = b
+                .listed
+                .keys()
+                .position(|&k| k == id)
+                .context("unknown window")?;
+            let first = rank / native::PAGE * native::PAGE;
+            (
+                rank - first,
+                (b.listed.len() - first).min(native::PAGE),
+                b.positions.get(&id).copied(),
+            )
+        } else {
+            let rank = self
+                .windows
+                .keys()
+                .position(|&k| k == id)
+                .context("unknown window")?;
+            (rank, self.windows.len(), self.windows[&id].position)
+        };
+        Ok((
+            manual.unwrap_or_else(|| Layout::grid(i, n, self.distance)),
+            manual.is_some(),
+        ))
+    }
+
+    fn inspect(&self, page: Option<usize>) -> Result<String> {
+        let (active, pages) = self.native.as_ref().map_or((1, 1), |b| (b.page, b.pages()));
+        let page = page.unwrap_or(active);
+        ensure!((1..=pages).contains(&page), "page out of range");
+        let mut panels = Vec::new();
+        let mut append = |id, label: &str, state: String| -> Result<()> {
+            let (layout, manual) = self.layout(id)?;
+            panels.push(serde_json::json!({ "id": id, "label": label, "state": state, "manual": manual, "metres": layout }));
+            Ok(())
+        };
+        if let Some(b) = &self.native {
+            for (&id, (label, disabled)) in b
+                .listed
+                .iter()
+                .skip((page - 1) * native::PAGE)
+                .take(native::PAGE)
+            {
+                let state = if let Some(reason) = disabled {
+                    format!("closed({reason})")
+                } else if page != active {
+                    "off-page".into()
+                } else {
+                    self.windows
+                        .get(&id)
+                        .map_or_else(|| "pending".into(), Window::state)
+                };
+                append(id, label, state)?;
+            }
+        } else {
+            for (&id, w) in &self.windows {
+                append(id, &w.label, w.state())?;
+            }
+        }
+        let data =
+            serde_json::json!({"page":page,"active_page":active,"pages":pages,"panels":panels});
+        Ok(format!("OK {data}"))
+    }
+
     fn command(&mut self, command: Command) -> Result<String> {
         match command {
             Command::Windows => anyhow::bail!("inventory is client-only"),
@@ -251,6 +343,26 @@ impl Wall {
                     "OK #{id}: select a window on the host, then run office list"
                 ));
             }
+            Command::Inspect { page } => return self.inspect(page),
+            Command::Depth { id, metres } => {
+                let (p, _) = self.layout(id)?;
+                return self.command(Command::Place {
+                    id,
+                    x: p.x,
+                    y: p.y,
+                    distance: metres,
+                    width: p.width,
+                });
+            }
+            Command::Reset { id } => {
+                self.layout(id)?;
+                if let Some(b) = &mut self.native {
+                    b.positions.remove(&id);
+                }
+                if let Some(w) = self.windows.get_mut(&id) {
+                    w.position = None;
+                }
+            }
             Command::List => {
                 let mut out = String::from("OK ");
                 if let Some(browser) = &self.native {
@@ -261,14 +373,7 @@ impl Wall {
                     let p = w
                         .position
                         .unwrap_or_else(|| Layout::grid(i, self.windows.len(), self.distance));
-                    let state = match &*w.capture.borrow() {
-                        Status::Picking => "pending".to_owned(),
-                        Status::Streaming(_) if w.capture.has_changed().is_ok() => {
-                            "live".to_owned()
-                        }
-                        Status::Closed(reason) => format!("closed({reason})"),
-                        _ => "closed".to_owned(),
-                    };
+                    let state = w.state();
                     out.push_str(&format!(
                         "\n#{id} {state} {:.2} {:.2} {:.2} {:.2} {}",
                         p.x, p.y, p.distance, p.width, w.label
@@ -297,7 +402,7 @@ impl Wall {
                     width,
                 };
                 if let Some(browser) = &mut self.native {
-                    ensure!(browser.listed.contains(&id), "unknown window");
+                    ensure!(browser.listed.contains_key(&id), "unknown window");
                     browser.positions.insert(id, position);
                 } else {
                     ensure!(self.windows.contains_key(&id), "unknown window");
@@ -331,7 +436,7 @@ impl Wall {
             Command::Remove { id } => {
                 // Revocation must not require re-opening an off-page capture.
                 if let Some(browser) = &mut self.native {
-                    ensure!(browser.listed.remove(&id), "unknown window");
+                    ensure!(browser.listed.remove(&id).is_some(), "unknown window");
                     browser.positions.remove(&id);
                     browser.removed.insert(id);
                     browser.page = browser.page.min(browser.pages());
@@ -504,6 +609,19 @@ mod tests {
                 },
             );
         }
+        let json = wall.command(Command::Inspect { page: None }).unwrap();
+        let data: serde_json::Value =
+            serde_json::from_str(json.strip_prefix("OK ").unwrap()).unwrap();
+        assert_eq!(data["panels"][1]["state"], "live");
+        assert_eq!(data["panels"].as_array().unwrap().len(), 3);
+        wall.command(Command::Depth {
+            id: 2,
+            metres: 1.25,
+        })
+        .unwrap();
+        assert_eq!(wall.windows[&2].position.unwrap().distance, 1.25);
+        wall.command(Command::Reset { id: 2 }).unwrap();
+        assert!(wall.windows[&2].position.is_none());
         let before = wall.snapshot();
         assert!(before[0].layout.x < 0. && before[1].layout.x > 0. && before[2].layout.x == 0.);
         assert!(before[2].layout.y < before[0].layout.y);
@@ -615,6 +733,10 @@ mod tests {
         });
         for (cmd, ok) in [
             (Command::List, true),
+            (Command::Inspect { page: None }, true),
+            (Command::Inspect { page: Some(2) }, false),
+            (Command::Depth { id: 7, metres: 1.2 }, false),
+            (Command::Reset { id: 7 }, false),
             (Command::Distance { metres: 0.1 }, false),
             (Command::Grid, true),
         ] {

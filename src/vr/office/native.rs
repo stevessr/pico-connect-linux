@@ -37,7 +37,7 @@ use wayland_protocols::ext::{
     },
 };
 
-const PAGE: usize = 6;
+pub(super) const PAGE: usize = 6;
 const INTERVAL: Duration = Duration::from_millis(50);
 type Owner = Weak<Mutex<Wall>>;
 
@@ -45,7 +45,7 @@ pub(super) struct Browser {
     generation: Arc<()>,
     follow: bool,
     pub page: usize,
-    pub listed: BTreeSet<u32>,
+    pub listed: BTreeMap<u32, (String, Option<&'static str>)>,
     message: String,
     pub removed: BTreeSet<u32>,
     pub positions: BTreeMap<u32, Layout>,
@@ -107,7 +107,7 @@ impl Browser {
             generation,
             follow,
             page: 1,
-            listed: BTreeSet::new(),
+            listed: BTreeMap::new(),
             message: "connecting".into(),
             removed: BTreeSet::new(),
             positions: BTreeMap::new(),
@@ -243,14 +243,14 @@ impl State {
             .entries
             .iter()
             .filter(|(_, e)| e.listed)
-            .map(|(&id, _)| id)
+            .map(|(&id, e)| (id, (e.app.clone(), e.disabled)))
             .collect();
         browser.message = "active".into();
         browser.page = browser.page.min(browser.pages());
         wall.next_id = self.next;
         let mut ids = browser
             .listed
-            .iter()
+            .keys()
             .copied()
             .skip((browser.page - 1) * PAGE)
             .take(PAGE)
