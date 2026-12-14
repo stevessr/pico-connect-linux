@@ -844,6 +844,18 @@ impl PeerSender {
     }
 
     #[cfg(all(test, feature = "vulkan-video"))]
+    pub(crate) fn vulkan_test_link(usb: bool) -> (Self, Box<dyn FnMut() -> Option<TransportPacket> + Send>) {
+        let ctrl = mpsc::channel(1).0;
+        if usb {
+            let (peer, mut rx) = Self::usb(ctrl, "usb".into());
+            return (peer, Box::new(move || rx.try_recv().ok()?.into_current()));
+        }
+        let q = Arc::new(QueuedVideoQueue::new());
+        let peer = Self::new_managed(ctrl, q.clone(), "tcp".into(), Arc::new(Mutex::new(None)), watch::channel(0).1);
+        (peer, Box::new(move || Some(q.try_pop()?.pkt)))
+    }
+
+    #[cfg(all(test, feature = "vulkan-video"))]
     pub(crate) fn stalled_desktop(ctrl: mpsc::Sender<TransportPacket>) -> Self {
         Self::new_managed(ctrl, Arc::new(QueuedVideoQueue::new()), "127.0.0.1:9999".into(),
             Arc::new(Mutex::new(None)), watch::channel(0).1)

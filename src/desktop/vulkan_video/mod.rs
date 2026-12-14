@@ -352,8 +352,8 @@ pub(super) async fn run(
     sender: PeerSender,
     channel: Arc<AtomicU8>,
     format: VideoPacketFormat,
-    mut stop: watch::Receiver<bool>,
-    mut keys: mpsc::Receiver<()>,
+    stop: watch::Receiver<bool>,
+    keys: mpsc::Receiver<()>,
 ) -> Result<()> {
     let uuid = uuid.to_str().context("non-UTF8 GPU UUID")?;
     let id = selected(uuid, &cfg, source)?;
@@ -363,7 +363,7 @@ pub(super) async fn run(
     let name = output.clone();
     // The driver worker receives no sender, socket or session references.
     // Only the session task can commit a completed access unit to the wire.
-    let mut worker = worker::Worker::start(move || {
+    let worker = worker::Worker::start(move || {
         let ctx = VulkanNv12Context::exclusive_video(id)?;
         let mut encoder = Encoder::new(ctx.clone(), &cfg, pad)?;
         let mut capture = screencopy(&ctx, &name, fps)?;
@@ -393,6 +393,19 @@ pub(super) async fn run(
             Ok((captured, elapsed, Some((packet, encode))))
         })
     })?;
+    pump(worker, sender, channel, fps, stop, keys).await
+}
+
+type FrameWorker = worker::Worker<(bool, bool, u32), (bool, Duration, Option<(Packet, Duration)>)>;
+
+async fn pump(
+    mut worker: FrameWorker,
+    sender: PeerSender,
+    channel: Arc<AtomicU8>,
+    fps: u32,
+    mut stop: watch::Receiver<bool>,
+    mut keys: mpsc::Receiver<()>,
+) -> Result<()> {
     let mut wire = Wire {
         next: sender.desktop_start_index(),
         force: true,
@@ -412,9 +425,8 @@ pub(super) async fn run(
         let admit = ch != 0 && ready;
         wire.force |= previous != ch || needs_idr;
         previous = ch;
-        while keys.try_recv().is_ok() {
-            wire.force = true;
-        }
+        // Desktop feedback is a one-slot mailbox, not a count of IDRs.
+        wire.force |= keys.try_recv().is_ok();
         let Some(response) = worker
             .step((admit, wire.force, wire.next), &mut stop, deadline)
             .await?
@@ -432,7 +444,11 @@ pub(super) async fn run(
         if *stop.borrow() || stop.has_changed().is_err() {
             return Ok(());
         }
-        if channel.load(Ordering::Acquire) != ch {
+        // A decoder can request resync while the worker is encoding. Sample
+        // once more before admission: a completed IDR can satisfy the request,
+        // but its dependent P cannot. Requests after this check stay queued.
+        let resync = keys.try_recv().is_ok();
+        if channel.load(Ordering::Acquire) != ch || (resync && !packet.key) {
             stats.stale += 1;
             wire.force = true;
             continue;
@@ -485,6 +501,82 @@ mod tests {
             (stats.captured, stats.pressure, stats.admitted()),
             (0, 0, 0)
         );
+    }
+
+    #[tokio::test]
+    async fn late_key_request_suppresses_inflight_p_but_accepts_current_idr() -> Result<()> {
+        use crate::proto::ps_rpc::package_config::PackageType;
+        use crate::transport::tcp::DesktopEncoderObservation;
+        for usb in [false, true] {
+            let format = VideoPacketFormat {
+                kind: PackageType::KDynamic,
+                legacy_dynamic: true,
+            };
+            let (peer, mut read) = PeerSender::vulkan_test_link(usb);
+            let sender = peer.observing_desktop_encoder(DesktopEncoderObservation::new(format));
+            let (request, keys) = mpsc::channel(1);
+            let (lifetime, stop) = watch::channel(false);
+            let done = lifetime.clone();
+            let channel = Arc::new(AtomicU8::new(5));
+            let target = channel.clone();
+            let (seen, arrivals) = std::sync::mpsc::channel();
+            let worker = worker::Worker::start(move || {
+                let mut turn = 0;
+                Ok(move |(admit, force, index): (bool, bool, u32)| {
+                    // Drain the previous turn synchronously. TCP may have observed
+                    // the pending frame before we popped it; allow one idle turn.
+                    if let Some(pkt) = read() {
+                        seen.send((
+                            pkt.channel,
+                            u32::from_be_bytes(pkt.payload[..4].try_into()?),
+                            pkt.payload[48],
+                        ))?;
+                    }
+                    if !admit {
+                        return Ok((false, Duration::ZERO, None));
+                    }
+                    match turn {
+                        0 => ensure!(force && index == 1),
+                        1 => {
+                            ensure!(!force && index == 2);
+                            request.try_send(())?;
+                        }
+                        2 => {
+                            ensure!(force && index == 2);
+                            request.try_send(())?;
+                        }
+                        3 => {
+                            ensure!(!force && index == 3);
+                            target.store(6, Ordering::Release);
+                        }
+                        4 => ensure!(force && index == 3),
+                        _ => {
+                            done.send(true)?;
+                            return Ok((false, Duration::ZERO, None));
+                        }
+                    }
+                    let bytes = pack(format, index, &[], &[turn]);
+                    turn += 1;
+                    let packet = Packet {
+                        bytes,
+                        key: force,
+                        au_len: 1,
+                    };
+                    Ok((true, Duration::ZERO, Some((packet, Duration::ZERO))))
+                })
+            })?;
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                pump(worker, sender, channel, 90, stop, keys),
+            )
+            .await??;
+            assert_eq!(
+                arrivals.try_iter().collect::<Vec<_>>(),
+                [(5, 1, 0), (5, 2, 2), (6, 3, 4)],
+                "USB={usb}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
