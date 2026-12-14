@@ -142,6 +142,17 @@ pub(super) async fn receive(
     let mut displaying_home = false;
     let enabled = std::env::var("PICO_NATIVE_HOME").as_deref() != Ok("0");
     let mut home = Home::default();
+    let office = if std::env::var("PICO_NATIVE_HOME").as_deref() == Ok("office") {
+        match super::office::Office::start().await {
+            Ok(office) => Some(office),
+            Err(error) => {
+                tracing::warn!(%error, "VR Office control unavailable; using normal Home");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut tick = tokio::time::interval(Duration::from_nanos(1_000_000_000 / u64::from(FPS)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tracing::info!(?path, width, height, "native OpenVR frames ready");
@@ -164,15 +175,19 @@ pub(super) async fn receive(
                     capture_ns: super::session::now_ns(),
                     gaze: [0.5, 0.5],
                 };
+                let (panels, grants) = office.as_ref().map(|o| o.render_inputs()).unwrap_or_default();
                 let Ok((next_home, pair)) = tokio::task::spawn_blocking(move || {
-                    let pair = home.render(width as usize, height as usize, &state);
+                    let pair = home.render(width as usize, height as usize, &state, &panels);
                     (home, pair)
                 }).await else { break };
                 home = next_home;
-                if !*stop.borrow() && let Some(pair) = pair
-                    && enqueue_pair(&left, &right, pair, meta, &mut index)
-                    && !displaying_home
-                {
+                let Some(pair) = pair else { continue };
+                let submit = || !*stop.borrow() && enqueue_pair(&left, &right, pair, meta, &mut index);
+                let sent = match &office {
+                    Some(o) => o.admit(&grants, submit),
+                    None => submit(),
+                };
+                if sent && !displaying_home {
                     displaying_home = true;
                     tracing::info!("native VR Home active");
                 }
@@ -261,8 +276,18 @@ mod home_tests {
             frame,
             &mut next
         ));
-        assert_eq!(lrx.try_recv().unwrap().1.frame_index, 2);
         assert_eq!(rrx.try_recv().unwrap().1.frame_index, 2);
+        // Mirror the full-right case: a full left eye cannot orphan a right.
+        assert!(!enqueue_pair(
+            &left,
+            &right,
+            [vec![5], vec![6]],
+            frame,
+            &mut next
+        ));
+        assert!(rrx.try_recv().is_err());
+        assert_eq!(lrx.try_recv().unwrap().1.frame_index, 2);
+        assert_eq!(next, 3);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 //! Small, dependency-free waiting room rendered in headset space, not a game launcher.
+use super::office::{HEIGHT, Panel, WIDTH};
 use super::session::{FovSnapshot, VrTrackingState};
 
 pub(super) const FPS: u32 = 30;
@@ -17,6 +18,7 @@ impl Home {
         width: usize,
         height: usize,
         state: &VrTrackingState,
+        panels: &[Panel],
     ) -> Option<[Vec<u8>; 2]> {
         let hmd = &state.hmd;
         if !hmd.active || hmd.timestamp_ns <= 0 || !hmd.position.iter().all(|p| p.is_finite()) {
@@ -61,6 +63,7 @@ impl Home {
                 fov,
                 state.enc_aadt_mode,
                 state.render_eye_width >= 3000,
+                panels,
             )
         };
         Some([render(0, &state.left_fov), render(1, &state.right_fov)])
@@ -138,6 +141,7 @@ fn draw_eye(
     fov: &FovSnapshot,
     mode: u32,
     large: bool,
+    panels: &[Panel],
 ) -> Vec<u8> {
     // Raycast a stylized low-detail room, then expand to the negotiated AADT size.
     // Work per frame is bounded even on 4K headsets.
@@ -184,7 +188,82 @@ fn draw_eye(
             image.extend_from_slice(&row);
         }
     }
+    if !panels.is_empty() {
+        // Project text at native eye resolution, not the coarse room resolution.
+        let xs: Vec<_> = (0..width)
+            .map(|x| l + (r - l) * source_uv((x as f32 + 0.5) / width as f32, mode, large))
+            .collect();
+        let ys: Vec<_> = (0..height)
+            .map(|y| u + (b - u) * source_uv((y as f32 + 0.5) / height as f32, mode, large))
+            .collect();
+        let world = |ray| rotate(q, rotate(eye_q, ray));
+        let right = world([1., 0., 0.]);
+        for panel in panels {
+            overlay(&mut image, &xs, &ys, origin, right, &world, panel);
+        }
+    }
     image
+}
+
+// For each row the rotated sightline is base + x*right. Intersect the
+// panel's four half-spaces in tangent coordinates before sampling. This
+// skips off-screen windows without scanning the full eye once per panel.
+fn overlay(
+    image: &mut [u8],
+    xs: &[f32],
+    ys: &[f32],
+    origin: Vec3,
+    right: Vec3,
+    world: &impl Fn(Vec3) -> Vec3,
+    panel: &Panel,
+) {
+    let p = panel.layout;
+    let depth = origin[2] + p.distance;
+    if depth <= 0.01 || panel.pixels.len() != WIDTH * HEIGHT * 4 {
+        return;
+    }
+    let h = p.width * HEIGHT as f32 / WIDTH as f32;
+    let left = p.x - p.width * 0.5 - origin[0];
+    let bottom = 1.58 + p.y - h * 0.5 - origin[1];
+    let bounds = |v: Vec3| {
+        [
+            -v[2],
+            depth * v[0] + left * v[2],
+            -depth * v[0] - (left + p.width) * v[2],
+            depth * v[1] + bottom * v[2],
+            -depth * v[1] - (bottom + h) * v[2],
+        ]
+    };
+    let slopes = bounds(right);
+    let scale = WIDTH as f32 / p.width;
+    'rows: for (&y, row) in ys.iter().zip(image.chunks_exact_mut(xs.len() * 4)) {
+        let base = world([0., y, -1.]);
+        let (mut lo, mut hi) = (xs[0], xs[xs.len() - 1]);
+        for (a, b) in slopes.into_iter().zip(bounds(base)) {
+            if a > 0. {
+                lo = lo.max(-b / a);
+            } else if a < 0. {
+                hi = hi.min(-b / a);
+            } else if b < 0. {
+                continue 'rows;
+            }
+        }
+        if hi < lo {
+            continue;
+        }
+        let start = xs.partition_point(|&x| x < lo);
+        let end = xs.partition_point(|&x| x <= hi);
+        for (&x, pixel) in xs[start..end]
+            .iter()
+            .zip(row[start * 4..end * 4].chunks_exact_mut(4))
+        {
+            let t = -depth / (base[2] + x * right[2]);
+            let u = (((base[0] + x * right[0]) * t - left) * scale) as usize;
+            let v = ((bottom + h - (base[1] + x * right[1]) * t) * scale) as usize;
+            let offset = 4 * (u.min(WIDTH - 1) + WIDTH * v.min(HEIGHT - 1));
+            pixel.copy_from_slice(&panel.pixels[offset..offset + 4]);
+        }
+    }
 }
 
 fn room_color(p: Vec3, d: Vec3) -> [u8; 4] {
@@ -245,16 +324,68 @@ mod tests {
     fn native_home_stereo_room_tracks_motion() {
         let mut house = Home::default();
         let mut state = VrTrackingState::default();
-        assert!(house.render(173, 137, &state).is_none());
+        assert!(house.render(173, 137, &state, &[]).is_none());
         state.hmd.active = true;
         state.hmd.timestamp_ns = 72;
-        let [l, r] = house.render(173, 137, &state).unwrap();
+        let [l, r] = house.render(173, 137, &state, &[]).unwrap();
         assert_eq!(l.len(), 173 * 137 * 4);
         assert_eq!(l.len(), r.len());
         assert_ne!(l, r);
         assert!(l.chunks_exact(4).any(|p| p == [239, 108, 82, 255]));
         state.hmd.position[0] += 0.4;
-        let moved = house.render(173, 137, &state).unwrap();
+        let moved = house.render(173, 137, &state, &[]).unwrap();
         assert_ne!(moved[0], l);
+    }
+
+    #[test]
+    fn native_home_office_uses_stereo_projection_and_full_resolution() {
+        let mut home = Home::default();
+        let mut state = VrTrackingState::default();
+        state.hmd.active = true;
+        state.hmd.timestamp_ns = 72;
+        let panel = |distance, c: [u8; 4]| Panel {
+            layout: super::super::office::Layout {
+                x: 0.,
+                y: 0.,
+                width: 1.,
+                distance,
+            },
+            pixels: std::sync::Arc::new(c.repeat(WIDTH * HEIGHT)),
+        };
+        let marker = [8, 9, 10, 255];
+        let bounds = |img: &[u8]| {
+            let row = &img[120 * 321 * 4..121 * 321 * 4];
+            let l = row.chunks_exact(4).position(|p| p == marker).unwrap();
+            let r = row.chunks_exact(4).rposition(|p| p == marker).unwrap();
+            (l, r)
+        };
+        for mode in [0, 1, 2] {
+            state.enc_aadt_mode = mode;
+            let near = home
+                .render(
+                    321,
+                    241,
+                    &state,
+                    &[panel(2.0, [1, 2, 3, 255]), panel(1.0, marker)],
+                )
+                .unwrap();
+            let far = home
+                .render(321, 241, &state, &[panel(2.0, marker)])
+                .unwrap();
+            let (l, r) = bounds(&near[0]);
+            let (a, b) = bounds(&far[0]);
+            assert!(r - l > b - a && l > bounds(&near[1]).0);
+            state.hmd.position[0] = 0.12;
+            let moved = home
+                .render(321, 241, &state, &[panel(1.0, marker)])
+                .unwrap();
+            assert!(bounds(&moved[0]).0 < l);
+            state.hmd.position[0] = 0.;
+        }
+        state.hmd.orientation = [0., 1., 0., 0.];
+        let behind = home
+            .render(321, 241, &state, &[panel(1.0, marker)])
+            .unwrap();
+        assert!(!behind[0].chunks_exact(4).any(|p| p == marker));
     }
 }
