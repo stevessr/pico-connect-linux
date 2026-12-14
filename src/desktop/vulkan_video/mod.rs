@@ -295,6 +295,9 @@ struct Window {
     recovery_since: Option<Instant>,
     recovered: u64,
     recovery_time: Duration,
+    recovery_max: Duration,
+    feedback: u64,
+    repeated_feedback: u64,
 }
 
 impl Window {
@@ -314,9 +317,19 @@ impl Window {
         self.recovery_since.get_or_insert_with(Instant::now);
     }
 
+    // Count observed one-slot messages, not polls of the persistent TCP gate.
+    fn feedback_request(&mut self) {
+        self.feedback += 1;
+        self.repeated_feedback += u64::from(self.recovery_since.is_some());
+        self.need_idr();
+    }
+
     fn discard(&mut self, changed: bool, late: bool, key: bool) -> bool {
         self.late_requests += u64::from(late);
-        if changed || late {
+        if late {
+            self.feedback_request();
+        }
+        if changed {
             self.need_idr();
         }
         if changed {
@@ -336,7 +349,9 @@ impl Window {
             self.need_idr();
         } else if key && let Some(start) = self.recovery_since.take() {
             self.recovered += 1;
-            self.recovery_time += start.elapsed();
+            let elapsed = start.elapsed();
+            self.recovery_time += elapsed;
+            self.recovery_max = self.recovery_max.max(elapsed);
         }
     }
 
@@ -353,6 +368,9 @@ impl Window {
             deferred = self.pressure,
             rejected = self.rejected,
             channel_changed = self.stale,
+            idr_feedback = self.feedback,
+            feedback_while_pending = self.repeated_feedback,
+            recovery_max_ms = self.recovery_max.as_secs_f64() * 1000.0,
             late_idr_requests = self.late_requests,
             late_p_drops = self.late_p_drops,
             stale_link_rejected = self.stale_link,
@@ -368,6 +386,39 @@ impl Window {
             recovery_since: self.recovery_since,
             ..Self::default()
         };
+    }
+}
+
+// A stop, failed worker or task cancellation can end the stream before
+// the periodic report. Don't infer admission for a packet still in flight.
+#[derive(Default)]
+struct Monitor {
+    channel: u8,
+    window: Window,
+}
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        let w = &self.window;
+        if w.recovery_since.is_none() && w.recovered == 0 {
+            return;
+        }
+        tracing::info!(
+            channel = self.channel,
+            idr_feedback = w.feedback,
+            feedback_while_pending = w.repeated_feedback,
+            late_idr_requests = w.late_requests,
+            late_p_drops = w.late_p_drops,
+            rejected = w.rejected,
+            stale_link_rejected = w.stale_link,
+            recovery_idr_queued = w.recovered,
+            recovery_max_ms = w.recovery_max.as_secs_f64() * 1000.0,
+            recovery_pending = w.recovery_since.is_some(),
+            recovery_pending_ms = w
+                .recovery_since
+                .map_or(0, |t| t.elapsed().as_millis() as u64),
+            "Vulkan Video recovery at stream end (partial window, host only)"
+        );
     }
 }
 
@@ -467,7 +518,8 @@ async fn pump(
     };
     let mut previous = 0;
     let mut logged = false;
-    let mut stats = Window::default();
+    let mut monitor = Monitor::default();
+    let stats = &mut monitor.window;
     let mut since = Instant::now();
     let mut deadline = Duration::from_secs(8);
     loop {
@@ -476,6 +528,7 @@ async fn pump(
             since = Instant::now();
         }
         let ch = channel.load(Ordering::Acquire);
+        monitor.channel = ch;
         let (ready, needs_idr, generation) = sender.vulkan_ready(ch)?;
         let admit = ch != 0 && ready;
         wire.force |= previous != ch || needs_idr;
@@ -484,7 +537,10 @@ async fn pump(
         // Desktop feedback is a one-slot mailbox, not a count of IDRs.
         let requested = keys.try_recv().is_ok();
         wire.force |= requested;
-        if requested || needs_idr || (logged && previous_channel != ch) {
+        if requested {
+            stats.feedback_request();
+        }
+        if needs_idr || (logged && previous_channel != ch) {
             stats.need_idr();
         }
         let Some(response) = worker
@@ -705,6 +761,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn recovery_peak_and_feedback_survive_repeated_gates() {
+        let mut w = Window::default();
+        w.feedback_request();
+        for _ in 0..10 {
+            w.need_idr();
+        }
+        assert_eq!((w.feedback, w.repeated_feedback), (1, 0));
+        w.report(Duration::from_secs(5), 4);
+        w.recovery_since = Some(Instant::now() - Duration::from_secs(6));
+        assert!(!w.discard(false, true, true));
+        assert_eq!((w.feedback, w.repeated_feedback), (1, 1));
+        w.encoded = 2;
+        w.record(VulkanAdmission::Queued, true);
+        let first = w.recovery_time;
+        assert!(first >= Duration::from_secs(6));
+        w.feedback_request();
+        w.record(VulkanAdmission::Queued, true);
+        assert_eq!(w.recovered, 2);
+        assert_eq!(w.recovery_max, first.max(w.recovery_time - first));
+        w.report(Duration::from_secs(5), 4);
+        assert_eq!(
+            (w.recovery_max, w.feedback, w.repeated_feedback),
+            (Duration::ZERO, 0, 0)
+        );
     }
 
     #[test]
