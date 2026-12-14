@@ -13,7 +13,7 @@ use crate::{
         encoder::{CaptureSource, EncoderBackend, VideoEncoderConfig},
     },
     proto::ps_rpc::video_codec_config::VideoCodecType,
-    transport::tcp::PeerSender,
+    transport::tcp::{PeerSender, VulkanAdmission},
 };
 use anyhow::{Context, Result, ensure};
 use bytes::{Bytes, BytesMut};
@@ -289,6 +289,12 @@ struct Window {
     encode_time: Duration,
     rejected: u64,
     stale: u64,
+    late_requests: u64,
+    late_p_drops: u64,
+    stale_link: u64,
+    recovery_since: Option<Instant>,
+    recovered: u64,
+    recovery_time: Duration,
 }
 
 impl Window {
@@ -301,7 +307,37 @@ impl Window {
     }
 
     fn admitted(&self) -> u64 {
-        self.encoded - self.rejected - self.stale
+        self.encoded - self.rejected - self.stale - self.late_p_drops
+    }
+
+    fn need_idr(&mut self) {
+        self.recovery_since.get_or_insert_with(Instant::now);
+    }
+
+    fn discard(&mut self, changed: bool, late: bool, key: bool) -> bool {
+        self.late_requests += u64::from(late);
+        if changed || late {
+            self.need_idr();
+        }
+        if changed {
+            self.stale += 1;
+        } else if late && !key {
+            self.late_p_drops += 1;
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn record(&mut self, outcome: VulkanAdmission, key: bool) {
+        if outcome != VulkanAdmission::Queued {
+            self.rejected += 1;
+            self.stale_link += u64::from(outcome == VulkanAdmission::StaleLink);
+            self.need_idr();
+        } else if key && let Some(start) = self.recovery_since.take() {
+            self.recovered += 1;
+            self.recovery_time += start.elapsed();
+        }
     }
 
     fn report(&mut self, elapsed: Duration, channel: u8) {
@@ -317,9 +353,21 @@ impl Window {
             deferred = self.pressure,
             rejected = self.rejected,
             channel_changed = self.stale,
+            late_idr_requests = self.late_requests,
+            late_p_drops = self.late_p_drops,
+            stale_link_rejected = self.stale_link,
+            recovery_idr_queued = self.recovered,
+            recovery_mean_ms = mean_ms(self.recovery_time, self.recovered),
+            recovery_pending = self.recovery_since.is_some(),
+            recovery_pending_ms = self
+                .recovery_since
+                .map_or(0, |t| t.elapsed().as_millis() as u64),
             "Vulkan Video desktop (host, not headset)"
         );
-        *self = Self::default();
+        *self = Self {
+            recovery_since: self.recovery_since,
+            ..Self::default()
+        };
     }
 }
 
@@ -338,12 +386,11 @@ impl Wire {
         packet: Packet,
         fps: u32,
         generation: u64,
-    ) -> Result<bool> {
+    ) -> Result<VulkanAdmission> {
         ensure!(!self.force || packet.key, "missing recovery IDR");
-        let accepted =
-            sender.try_send_vulkan_frame(ch, packet.bytes, packet.key, fps, generation)?;
-        self.force = !accepted;
-        if accepted {
+        let accepted = sender.admit_vulkan_frame(ch, packet.bytes, packet.key, fps, generation)?;
+        self.force = accepted != VulkanAdmission::Queued;
+        if !self.force {
             self.next = self.next.wrapping_add(1);
         }
         Ok(accepted)
@@ -432,9 +479,14 @@ async fn pump(
         let (ready, needs_idr, generation) = sender.vulkan_ready(ch)?;
         let admit = ch != 0 && ready;
         wire.force |= previous != ch || needs_idr;
+        let previous_channel = previous;
         previous = ch;
         // Desktop feedback is a one-slot mailbox, not a count of IDRs.
-        wire.force |= keys.try_recv().is_ok();
+        let requested = keys.try_recv().is_ok();
+        wire.force |= requested;
+        if requested || needs_idr || (logged && previous_channel != ch) {
+            stats.need_idr();
+        }
         let Some(response) = worker
             .step((admit, wire.force, wire.next), &mut stop, deadline)
             .await?
@@ -456,14 +508,15 @@ async fn pump(
         // once more before admission: a completed IDR can satisfy the request,
         // but its dependent P cannot. Requests after this check stay queued.
         let resync = keys.try_recv().is_ok();
-        if channel.load(Ordering::Acquire) != ch || (resync && !packet.key) {
-            stats.stale += 1;
+        if stats.discard(channel.load(Ordering::Acquire) != ch, resync, packet.key) {
             wire.force = true;
             continue;
         }
         let bytes = packet.au_len;
-        if !wire.send(&sender, ch, packet, fps, generation)? {
-            stats.rejected += 1;
+        let key = packet.key;
+        let outcome = wire.send(&sender, ch, packet, fps, generation)?;
+        stats.record(outcome, key);
+        if outcome != VulkanAdmission::Queued {
             continue;
         }
         if !logged {
@@ -655,6 +708,34 @@ mod tests {
     }
 
     #[test]
+    fn recovery_only_counts_admitted_idr_and_survives_window_boundary() {
+        let mut w = Window::default();
+        w.encoded = 4;
+        w.record(VulkanAdmission::Queued, true); // startup
+        assert!(w.discard(false, true, false));
+        assert!(w.discard(true, true, false));
+        let start = w.recovery_since.unwrap();
+        w.record(VulkanAdmission::StaleLink, true);
+        assert_eq!(
+            (w.admitted(), w.stale, w.late_p_drops, w.late_requests),
+            (1, 1, 1, 2)
+        );
+        assert_eq!((w.recovered, w.stale_link, w.rejected), (0, 1, 1));
+        w.report(Duration::from_secs(5), 5);
+        assert_eq!(w.recovery_since, Some(start));
+        w.encoded = 3;
+        w.record(VulkanAdmission::Rejected, true);
+        assert!(!w.discard(false, true, true));
+        w.record(VulkanAdmission::Queued, true);
+        w.record(VulkanAdmission::Queued, true); // periodic
+        assert_eq!(
+            (w.recovered, w.stale_link, w.rejected, w.admitted()),
+            (1, 0, 1, 2)
+        );
+        assert!(w.recovery_since.is_none());
+    }
+
+    #[test]
     fn rejected_frame_reuses_wire_index_on_recovery_and_wraps_only_once() {
         use crate::proto::ps_rpc::package_config::PackageType;
         use crate::transport::tcp::DesktopEncoderObservation;
@@ -678,12 +759,13 @@ mod tests {
             assert!(
                 wire.send(&sender, 3, packet(wire.next, b"first", true), 90, 0)
                     .unwrap()
+                    == VulkanAdmission::Queued
             );
             // A different producer may consume the final slot after preflight.
             assert!(
-                !wire
-                    .send(&sender, 3, packet(wire.next, b"lost", false), 90, 0)
+                wire.send(&sender, 3, packet(wire.next, b"lost", false), 90, 0)
                     .unwrap()
+                    == VulkanAdmission::Rejected
             );
             assert!(wire.force);
             assert_eq!(wire.next, u32::MAX);
@@ -695,6 +777,7 @@ mod tests {
             assert!(
                 wire.send(&sender, 3, packet(wire.next, b"recovery", true), 90, 0)
                     .unwrap()
+                    == VulkanAdmission::Queued
             );
             assert_eq!(
                 &rx.try_recv().unwrap().payload[..4],

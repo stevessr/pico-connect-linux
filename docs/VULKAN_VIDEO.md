@@ -65,6 +65,8 @@ CI 的功能构建运行 `cargo nextest run --locked --features vulkan-video --l
 - 实屏测试只选无敏感内容的输出。脚本只写本机临时目录并在退出时删除，不上传。随后连接头显，以持续移动画面测试，断开并重连，检查新通道的首帧及实际画面。独立解码成功并不代表网络端收到数据。
 - 每 5 秒查看“Vulkan Video desktop (host, not headset)”日志。capture_fps 为新采集且转换成功的帧率，encode_fps 包含缓存画面重编码，queued_fps 仅表示入队。capture_convert_ms 为成功采集、等待和转换的平均耗时，encode_validate_ms 包括设备复制、编码、等待栅栏、封包和码流校验，均为主机墙钟，不是 GPU 时间戳或头显端到端延迟。
 - deferred 统计因队列繁忙而推迟编码的新画面（可能被更新画面替换），不是丢包；rejected 是完整包未获入队，channel_changed 是切换通道时抛弃的旧结果。无新画面的空轮询不计丢帧。TCP 有待发画面、USB 队列无空位时暂缓编码。若编码完成后仍因竞争未能入队，下一帧请求 IDR 并复用尚未发送的序号。已入队后被传输层清理的帧不会重新编号。指标按通道汇总，不写入画面、窗口名或 GPU UUID。
+- late_idr_requests 计编码返回后、入队前读到的合并请求；late_p_drops 只计因此抛弃的同通道 P 帧。若同时换通道，该帧仅归 channel_changed；若刚完成 IDR 则仍尝试入队。stale_link_rejected 是 rejected 的子集，表明 PRC1 重连使这次提交过期，不能再与 rejected 相加。
+- recovery_pending 和 recovery_pending_ms 表示主机首次观察到恢复需求后仍在等待 IDR 入队，跨 5 秒窗口保留起点。重复请求不重置计时。recovery_idr_queued 只计此后成功入队的 IDR，recovery_mean_ms 是这些事件的平均等待时间（无事件时为 0）。单纯启动或周期 IDR 不算恢复。这里不测头显端解码，也不表示套接字写入成功。
 
 ## 压缩帧封包微基准（无需显卡）
 

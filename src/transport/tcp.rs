@@ -266,11 +266,15 @@ fn stereo_fits_per_eye(state: &ChannelVideoState, incoming: [usize; 2]) -> bool 
     })
 }
 
+#[cfg(any(feature = "vulkan-video", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VulkanAdmission { Queued, StaleLink, Rejected }
+
 #[derive(Clone, Copy)]
-struct DesktopAdmission {
+struct DesktopAdmission<'a> {
     native: bool,
     // Only strict Vulkan preflights an AU against a specific PRC1 socket.
-    link_generation: Option<u64>,
+    link_generation: Option<(u64, &'a std::cell::Cell<bool>)>,
 }
 
 /// Per-channel round-robin bounded lossy video queue supporting `DropQueuedMediaData`-style
@@ -372,12 +376,12 @@ impl QueuedVideoQueue {
         self.push_desktop(pkt, is_keyframe, low_buffer_fps, DesktopAdmission { native, link_generation: None })
     }
 
-    fn push_desktop(&self, pkt: TransportPacket, is_keyframe: bool, low_buffer_fps: Option<u32>, admission: DesktopAdmission) -> bool {
+    fn push_desktop(&self, pkt: TransportPacket, is_keyframe: bool, low_buffer_fps: Option<u32>, admission: DesktopAdmission<'_>) -> bool {
         self.push_internal(pkt, is_keyframe, true, low_buffer_fps.map(desktop_frame_age), Some(admission))
     }
 
     fn push_internal(&self, pkt: TransportPacket, is_keyframe: bool, keyframe_gated: bool,
-                     desktop_age: Option<Duration>, admission: Option<DesktopAdmission>) -> bool {
+                     desktop_age: Option<Duration>, admission: Option<DesktopAdmission<'_>>) -> bool {
         if self.closed.load(Ordering::Acquire) {
             return false;
         }
@@ -387,7 +391,10 @@ impl QueuedVideoQueue {
         let mut g = self.inner.lock().unwrap();
         // Serialize with reset_after_reconnect before touching the channel.
         // Even an old IDR must not reopen the new socket's reference chain.
-        if admission.and_then(|a| a.link_generation).is_some_and(|epoch| epoch != g.link.generation) {
+        if let Some((epoch, stale)) = admission.and_then(|a| a.link_generation)
+            && epoch != g.link.generation
+        {
+            stale.set(true);
             return false;
         }
         let desktop = admission.is_some();
@@ -1005,10 +1012,15 @@ impl PeerSender {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn try_send_vulkan_frame(&self, ch: u8, packet: Bytes, key: bool, fps: u32, generation: u64) -> anyhow::Result<bool> {
+        Ok(self.admit_vulkan_frame(ch, packet, key, fps, generation)? == VulkanAdmission::Queued)
+    }
+
     /// Validate the complete PICO packet (including dynamic extensions), not
     /// the Annex B payload. Only a transient rejection should request an IDR.
     #[cfg(any(feature = "vulkan-video", test))]
-    pub(crate) fn try_send_vulkan_frame(&self, ch: u8, packet: Bytes, key: bool, fps: u32, generation: u64) -> anyhow::Result<bool> {
+    pub(crate) fn admit_vulkan_frame(&self, ch: u8, packet: Bytes, key: bool, fps: u32, generation: u64) -> anyhow::Result<VulkanAdmission> {
         super::framing::packet_header(ch, packet.len())?;
         match &self.video_tx {
             VideoTx::Managed(queue) => {
@@ -1020,7 +1032,15 @@ impl PeerSender {
             VideoTx::Usb(tx) => anyhow::ensure!(!tx.is_closed(), "USB video channel closed"),
             VideoTx::Mpsc(tx) => anyhow::ensure!(!tx.is_closed(), "video channel closed"),
         }
-        Ok(self.send_desktop_frame(ch, packet, key, fps, DesktopAdmission { native: true, link_generation: Some(generation) }))
+        // Stack-only rejection detail, set synchronously under the existing queue lock.
+        // Sampling generation again after a rejection could attribute a later reconnect to it.
+        let stale = std::cell::Cell::new(false);
+        let accepted = self.send_desktop_frame(ch, packet, key, fps, DesktopAdmission {
+            native: true, link_generation: Some((generation, &stale)),
+        });
+        Ok(if accepted { VulkanAdmission::Queued } else if stale.get() {
+            VulkanAdmission::StaleLink
+        } else { VulkanAdmission::Rejected })
     }
 
     pub(crate) fn for_desktop_encoder(&self, backend: crate::media::encoder::EncoderBackend, device: Option<&str>) -> Self {
@@ -1219,7 +1239,7 @@ impl PeerSender {
         self.send_desktop_frame(channel, payload, is_keyframe, fps, DesktopAdmission { native: true, link_generation: None })
     }
 
-    fn send_desktop_frame(&self, channel: u8, payload: Bytes, is_keyframe: bool, fps: u32, admission: DesktopAdmission) -> bool {
+    fn send_desktop_frame(&self, channel: u8, payload: Bytes, is_keyframe: bool, fps: u32, admission: DesktopAdmission<'_>) -> bool {
         if self.benchmark_origin.is_some() {
             // Count complete encoded access units, then discard immediately.
             // In particular never honor PICO_DUMP_VIDEO_DIR for local samples.
@@ -3235,8 +3255,10 @@ mod tests {
 
         let (true, true, fresh) = video.vulkan_ready(5).unwrap() else { panic!("no IDR gate") };
         assert_ne!(inflight, fresh);
-        assert!(!send(2, b"stale IDR", true, inflight));
-        assert!(!send(2, b"missing dependency", false, fresh));
+        assert_eq!(video.admit_vulkan_frame(5, format.serialize_extensions(2, &[], b"stale IDR"),
+            true, 90, inflight).unwrap(), VulkanAdmission::StaleLink);
+        assert_eq!(video.admit_vulkan_frame(5, format.serialize_extensions(2, &[], b"missing dependency"),
+            false, 90, fresh).unwrap(), VulkanAdmission::Rejected);
         assert_eq!(video.desktop_start_index(), 2);
         assert!(send(2, b"recovery", true, fresh));
         expect_frame(&mut c2, &format.serialize_extensions(2, &[], b"recovery")).await;
