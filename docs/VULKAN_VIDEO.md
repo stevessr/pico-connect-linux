@@ -67,7 +67,8 @@ CI 的功能构建运行 `cargo nextest run --locked --features vulkan-video --l
 - deferred 统计因队列繁忙而推迟编码的新画面（可能被更新画面替换），不是丢包；rejected 是完整包未获入队，channel_changed 是切换通道时抛弃的旧结果。无新画面的空轮询不计丢帧。TCP 有待发画面、USB 队列无空位时暂缓编码。若编码完成后仍因竞争未能入队，下一帧请求 IDR 并复用尚未发送的序号。已入队后被传输层清理的帧不会重新编号。指标按通道汇总，不写入画面、窗口名或 GPU UUID。
 - late_idr_requests 计编码返回后、入队前读到的合并请求；late_p_drops 只计因此抛弃的同通道 P 帧。若同时换通道，该帧仅归 channel_changed；若刚完成 IDR 则仍尝试入队。stale_link_rejected 是 rejected 的子集，表明 PRC1 重连使这次提交过期，不能再与 rejected 相加。
 - recovery_pending 和 recovery_pending_ms 表示主机首次观察到恢复需求后仍在等待 IDR 入队，跨 5 秒窗口保留起点。重复请求不重置计时。recovery_idr_queued 只计此后成功入队的 IDR，recovery_mean_ms 是这些事件的平均等待时间（无事件时为 0）。单纯启动或周期 IDR 不算恢复。这里不测头显端解码，也不表示套接字写入成功。
-- recovery_max_ms 是本窗口内成功入队的恢复 IDR 最长等待时间，可能超过 5 秒。idr_feedback 统计实际读到的合并反馈；feedback_while_pending 是等待恢复期间又读到的子集，不包含每轮检查 TCP 门控。若本窗口发生恢复或仍在等待，退出时会输出一次 “Vulkan Video recovery at stream end” 尾窗摘要，避免短会话或异常退出漏报。进程被强杀时不能保证输出。TCP 写入统计按通道聚合，不能据此判定某一张 IDR 已经送达。
+- recovery_max_ms 是本窗口内成功入队的恢复 IDR 最长等待时间，可能超过 5 秒。idr_feedback 统计实际读到的合并反馈；feedback_while_pending 是等待恢复期间又读到的子集，不包含每轮检查 TCP 门控。若本窗口发生恢复或仍在等待，退出时会输出一次 “Vulkan Video recovery at stream end” 尾窗摘要，避免短会话或异常退出漏报。进程被强杀时不能保证输出。
+- tcp_recovery_tracked=true 时，以下是单个编码会话的累计值，不是 5 秒增量。每张已入队的 TCP 恢复 IDR 带一张进程内票据。tcp_recovery_written_total 仅统计主机完整写完包头和载荷的票据；tcp_recovery_unfinished_total 统计未确认完整写入就结束的票据（清队列、写错误或取消，可能已写出一部分）；tcp_recovery_outstanding 是采样时尚未结算的数量。退出摘要不等待队列排空，不能把未决算成失败。重建编码会话后重新计数。过期连接拒绝的帧没有入队，不获票据。USB 不跟踪写入；主机写完不等于 TCP ACK 或头显解码。
 
 ## 压缩帧封包微基准（无需显卡）
 

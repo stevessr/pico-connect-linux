@@ -13,7 +13,7 @@ use crate::{
         encoder::{CaptureSource, EncoderBackend, VideoEncoderConfig},
     },
     proto::ps_rpc::video_codec_config::VideoCodecType,
-    transport::tcp::{PeerSender, VulkanAdmission},
+    transport::tcp::{PeerSender, RecoveryWrites, VulkanAdmission},
 };
 use anyhow::{Context, Result, ensure};
 use bytes::{Bytes, BytesMut};
@@ -282,6 +282,7 @@ fn screencopy(
 // identifiers, GPU timestamps or implied headset delivery.
 #[derive(Default)]
 struct Window {
+    writes: Option<Arc<RecoveryWrites>>,
     captured: u64,
     capture_time: Duration,
     pressure: u64,
@@ -356,10 +357,16 @@ impl Window {
     }
 
     fn report(&mut self, elapsed: Duration, channel: u8) {
+        let (written, unfinished, outstanding) =
+            self.writes.as_ref().map(|s| s.totals()).unwrap_or_default();
         let seconds = elapsed.as_secs_f64();
         let mean_ms = |total: Duration, n: u64| total.as_secs_f64() * 1000.0 / n.max(1) as f64;
         tracing::info!(
             channel,
+            tcp_recovery_tracked = self.writes.is_some(),
+            tcp_recovery_written_total = written,
+            tcp_recovery_unfinished_total = unfinished,
+            tcp_recovery_outstanding = outstanding,
             capture_fps = self.captured as f64 / seconds,
             encode_fps = self.encoded as f64 / seconds,
             queued_fps = self.admitted() as f64 / seconds,
@@ -383,6 +390,7 @@ impl Window {
             "Vulkan Video desktop (host, not headset)"
         );
         *self = Self {
+            writes: self.writes.take(),
             recovery_since: self.recovery_since,
             ..Self::default()
         };
@@ -400,11 +408,22 @@ struct Monitor {
 impl Drop for Monitor {
     fn drop(&mut self) {
         let w = &self.window;
-        if w.recovery_since.is_none() && w.recovered == 0 {
+        let (written, unfinished, outstanding) =
+            w.writes.as_ref().map(|s| s.totals()).unwrap_or_default();
+        if w.recovery_since.is_none()
+            && w.recovered == 0
+            && written == 0
+            && unfinished == 0
+            && outstanding == 0
+        {
             return;
         }
         tracing::info!(
             channel = self.channel,
+            tcp_recovery_tracked = w.writes.is_some(),
+            tcp_recovery_written_total = written,
+            tcp_recovery_unfinished_total = unfinished,
+            tcp_recovery_outstanding = outstanding,
             idr_feedback = w.feedback,
             feedback_while_pending = w.repeated_feedback,
             late_idr_requests = w.late_requests,
@@ -437,9 +456,11 @@ impl Wire {
         packet: Packet,
         fps: u32,
         generation: u64,
+        recovery: Option<&Arc<RecoveryWrites>>,
     ) -> Result<VulkanAdmission> {
         ensure!(!self.force || packet.key, "missing recovery IDR");
-        let accepted = sender.admit_vulkan_frame(ch, packet.bytes, packet.key, fps, generation)?;
+        let accepted =
+            sender.admit_vulkan_frame(ch, packet.bytes, packet.key, fps, generation, recovery)?;
         self.force = accepted != VulkanAdmission::Queued;
         if !self.force {
             self.next = self.next.wrapping_add(1);
@@ -520,6 +541,7 @@ async fn pump(
     let mut logged = false;
     let mut monitor = Monitor::default();
     let stats = &mut monitor.window;
+    stats.writes = sender.vulkan_write_monitor();
     let mut since = Instant::now();
     let mut deadline = Duration::from_secs(8);
     loop {
@@ -570,7 +592,11 @@ async fn pump(
         }
         let bytes = packet.au_len;
         let key = packet.key;
-        let outcome = wire.send(&sender, ch, packet, fps, generation)?;
+        let recovery = stats
+            .writes
+            .as_ref()
+            .filter(|_| key && stats.recovery_since.is_some());
+        let outcome = wire.send(&sender, ch, packet, fps, generation, recovery)?;
         stats.record(outcome, key);
         if outcome != VulkanAdmission::Queued {
             continue;
@@ -840,13 +866,13 @@ mod tests {
                 au_len: data.len(),
             };
             assert!(
-                wire.send(&sender, 3, packet(wire.next, b"first", true), 90, 0)
+                wire.send(&sender, 3, packet(wire.next, b"first", true), 90, 0, None)
                     .unwrap()
                     == VulkanAdmission::Queued
             );
             // A different producer may consume the final slot after preflight.
             assert!(
-                wire.send(&sender, 3, packet(wire.next, b"lost", false), 90, 0)
+                wire.send(&sender, 3, packet(wire.next, b"lost", false), 90, 0, None)
                     .unwrap()
                     == VulkanAdmission::Rejected
             );
@@ -858,8 +884,15 @@ mod tests {
                 &(u32::MAX - 1).to_be_bytes()
             );
             assert!(
-                wire.send(&sender, 3, packet(wire.next, b"recovery", true), 90, 0)
-                    .unwrap()
+                wire.send(
+                    &sender,
+                    3,
+                    packet(wire.next, b"recovery", true),
+                    90,
+                    0,
+                    None
+                )
+                .unwrap()
                     == VulkanAdmission::Queued
             );
             assert_eq!(
