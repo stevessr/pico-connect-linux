@@ -8201,12 +8201,12 @@ mod refresh_cap_tests {
         });
         peer.video_tx_channels.insert(sid, (remote.clone(), mpsc::channel(1).0));
         let sender = peer.desktop_sender(obs).for_vulkan_video(GPU);
-        assert!(sender.try_send_vulkan_frame(15, bytes::Bytes::from_static(b"init"), true, 60).unwrap());
+        assert!(sender.try_send_vulkan_frame(15, bytes::Bytes::from_static(b"init"), true, 60, 0).unwrap());
         peer.desktop_worker_failed(failed);
         assert!(peer.active_desktop.contains_key(id));
         assert_eq!(sender.video_network_feedback(&[15]).unwrap().pending_frames, 1);
         let oversized = bytes::Bytes::from(vec![0; 4 * 1024 * 1024 + 1]);
-        let err = sender.try_send_vulkan_frame(15, oversized, true, 60).unwrap_err();
+        let err = sender.try_send_vulkan_frame(15, oversized, true, 60, 0).unwrap_err();
         sender.report_desktop_failure(err.to_string());
         peer.desktop_worker_failed(stop);
         assert_eq!(remote.load(Ordering::Acquire), 0);

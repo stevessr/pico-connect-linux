@@ -331,9 +331,17 @@ struct Wire {
 }
 
 impl Wire {
-    fn send(&mut self, sender: &PeerSender, ch: u8, packet: Packet, fps: u32) -> Result<bool> {
+    fn send(
+        &mut self,
+        sender: &PeerSender,
+        ch: u8,
+        packet: Packet,
+        fps: u32,
+        generation: u64,
+    ) -> Result<bool> {
         ensure!(!self.force || packet.key, "missing recovery IDR");
-        let accepted = sender.try_send_vulkan_frame(ch, packet.bytes, packet.key, fps)?;
+        let accepted =
+            sender.try_send_vulkan_frame(ch, packet.bytes, packet.key, fps, generation)?;
         self.force = !accepted;
         if accepted {
             self.next = self.next.wrapping_add(1);
@@ -421,7 +429,7 @@ async fn pump(
             since = Instant::now();
         }
         let ch = channel.load(Ordering::Acquire);
-        let (ready, needs_idr) = sender.vulkan_ready(ch)?;
+        let (ready, needs_idr, generation) = sender.vulkan_ready(ch)?;
         let admit = ch != 0 && ready;
         wire.force |= previous != ch || needs_idr;
         previous = ch;
@@ -454,7 +462,7 @@ async fn pump(
             continue;
         }
         let bytes = packet.au_len;
-        if !wire.send(&sender, ch, packet, fps)? {
+        if !wire.send(&sender, ch, packet, fps, generation)? {
             stats.rejected += 1;
             continue;
         }
@@ -668,13 +676,13 @@ mod tests {
                 au_len: data.len(),
             };
             assert!(
-                wire.send(&sender, 3, packet(wire.next, b"first", true), 90)
+                wire.send(&sender, 3, packet(wire.next, b"first", true), 90, 0)
                     .unwrap()
             );
             // A different producer may consume the final slot after preflight.
             assert!(
                 !wire
-                    .send(&sender, 3, packet(wire.next, b"lost", false), 90)
+                    .send(&sender, 3, packet(wire.next, b"lost", false), 90, 0)
                     .unwrap()
             );
             assert!(wire.force);
@@ -685,7 +693,7 @@ mod tests {
                 &(u32::MAX - 1).to_be_bytes()
             );
             assert!(
-                wire.send(&sender, 3, packet(wire.next, b"recovery", true), 90)
+                wire.send(&sender, 3, packet(wire.next, b"recovery", true), 90, 0)
                     .unwrap()
             );
             assert_eq!(
