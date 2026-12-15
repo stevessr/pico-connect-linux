@@ -1,57 +1,56 @@
 #!/usr/bin/env bash
-# Install pico-connect-linux from a release tarball.
-#
-#   ./install.sh                  # install into ~/.local
-#   ./install.sh --prefix /usr/local
-#
-# Set PREFIX to change the default install prefix.
+# Install this unpacked release into a prefix.
+#   ./install.sh                 per user, into ~/.local (no root; no udev/firewall files)
+#   sudo ./install.sh /usr/local system-wide, plus udev rules, uinput autoload, firewalld service
+#   ./install.sh --uninstall [prefix]
 set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-prefix="${PREFIX:-${HOME}/.local}"
+uninstall=0
+if [ "${1:-}" = "--uninstall" ]; then uninstall=1; shift; fi
+if [ "$(id -u)" = 0 ]; then default_prefix=/usr/local; else default_prefix="$HOME/.local"; fi
+PREFIX="${1:-$default_prefix}"
 
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --prefix)
-      prefix="${2:?--prefix requires a directory}"
-      shift 2
-      ;;
-    -h|--help)
-      sed -n '2,10p' "$0"
-      exit 0
-      ;;
-    *)
-      echo "unknown argument: $1" >&2
-      exit 1
-      ;;
-  esac
-done
+files=(
+  bin/pico-connect-linux
+  bin/pico-connect-gui
+  lib/pico-connect-linux/driver_pico_linux.so
+  lib/pico-connect-linux/libpico_vulkan_layer.so
+  share/applications/pico-connect-gui.desktop
+)
+# /usr/local/lib/udev is not read by udev; system files go under /etc.
+system_files=(
+  "lib/udev/rules.d/70-pico-connect-linux.rules:/etc/udev/rules.d/70-pico-connect-linux.rules"
+  "lib/modules-load.d/pico-connect-linux.conf:/etc/modules-load.d/pico-connect-linux.conf"
+  "lib/firewalld/services/pico-connect-linux.xml:/etc/firewalld/services/pico-connect-linux.xml"
+)
 
-install -d "${prefix}/bin" "${prefix}/share/pico-connect-linux" "${prefix}/share/applications"
-install -m755 "${src}/bin/pico-connect-linux" "${prefix}/bin/pico-connect-linux"
-install -m755 "${src}/bin/pico-connect-gui" "${prefix}/bin/pico-connect-gui"
-install -m755 "${src}/share/pico-connect-linux/driver_pico_linux.so" "${prefix}/share/pico-connect-linux/driver_pico_linux.so"
-install -m755 "${src}/share/pico-connect-linux/libpico_vulkan_layer.so" "${prefix}/share/pico-connect-linux/libpico_vulkan_layer.so"
-install -m644 "${src}/share/pico-connect-linux/99-pico-connect.rules" "${prefix}/share/pico-connect-linux/99-pico-connect.rules"
-install -m644 "${src}/share/applications/pico-connect-gui.desktop" "${prefix}/share/applications/pico-connect-gui.desktop"
-
-if command -v update-desktop-database >/dev/null 2>&1; then
-  update-desktop-database "${prefix}/share/applications" >/dev/null 2>&1 || true
+if [ "$uninstall" = 1 ]; then
+  for f in "${files[@]}"; do rm -fv "$PREFIX/$f"; done
+  rmdir "$PREFIX/lib/pico-connect-linux" 2>/dev/null || true
+  if [ "$(id -u)" = 0 ]; then
+    for pair in "${system_files[@]}"; do rm -fv "${pair#*:}"; done
+  fi
+  exit 0
 fi
 
-cat <<EOF
-Installed pico-connect-linux into ${prefix}
+for f in "${files[@]}"; do
+  mode=644; case "$f" in bin/*|*.so) mode=755 ;; esac
+  install -Dm"$mode" "$HERE/$f" "$PREFIX/$f"
+done
+echo "Installed into $PREFIX"
 
-Next steps:
-  1. Make sure ${prefix}/bin is on your PATH, then start the GUI:
-       pico-connect-gui
-  2. In the GUI open "SteamVR & Logs" and click
-     "Install & Register SteamVR Driver", or run:
-       ${prefix}/bin/pico-connect-linux --install-steamvr
-  3. For USB / DP-VR mode install the udev rules (once):
-       sudo install -Dm644 ${prefix}/share/pico-connect-linux/99-pico-connect.rules /etc/udev/rules.d/99-pico-connect.rules
-       sudo udevadm control --reload-rules && sudo udevadm trigger
-       sudo modprobe uinput
-
-Runtime dependencies (ffmpeg, PipeWire, GStreamer, Vulkan) are listed in INSTALL.md.
-EOF
+if [ "$(id -u)" = 0 ]; then
+  for pair in "${system_files[@]}"; do install -Dm644 "$HERE/${pair%%:*}" "${pair#*:}"; done
+  modprobe uinput 2>/dev/null || true
+  udevadm control --reload-rules 2>/dev/null && udevadm trigger 2>/dev/null || true
+  command -v firewall-cmd >/dev/null && firewall-cmd --reload >/dev/null 2>&1 || true
+  echo "udev rules, uinput autoload and the firewalld service 'pico-connect-linux' installed."
+  echo "Open the firewall with: firewall-cmd --permanent --add-service=pico-connect-linux && firewall-cmd --reload"
+else
+  echo "Per-user install: for USB/DP-VR and desktop input, also run as root:"
+  echo "  sudo install -Dm644 $HERE/lib/udev/rules.d/70-pico-connect-linux.rules /etc/udev/rules.d/"
+  echo "  sudo install -Dm644 $HERE/lib/modules-load.d/pico-connect-linux.conf /etc/modules-load.d/"
+  echo "and open TCP 56137, UDP 5353/61375/61537/61735 in your firewall."
+fi
+case ":$PATH:" in *":$PREFIX/bin:"*) ;; *) echo "Note: $PREFIX/bin is not on PATH." ;; esac

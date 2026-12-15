@@ -1,0 +1,156 @@
+# One description for the Debian/Ubuntu (.deb), Fedora/openSUSE (.rpm) and Arch (.pkg.tar.zst)
+# packages, all made from the unpacked release tarball (packaging/build-release.sh):
+#
+#   packaging/nfpm-package.sh dist/pico-connect-linux-0.1.0-x86_64 0.1.0 dist/ [deb rpm archlinux]
+#
+# ${STAGE}, ${VERSION} and ${ROOT} (the repository) are filled in by that script with envsubst.
+#
+# Binaries are built on Ubuntu 22.04, so every package needs glibc >= 2.35.
+name: pico-connect-linux
+arch: amd64
+platform: linux
+version: ${VERSION}
+version_schema: semver
+release: "1"
+section: games
+priority: optional
+maintainer: xkeyC <xkeyc@qq.com>
+description: |
+  Open-source PICO Connect for Linux.
+  Streams the Linux desktop and SteamVR to PICO headsets over Wi-Fi or USB, drives PICO Space
+  Pro DP-VR direct mode, and forwards hand, face and eye tracking. Includes the CLI server,
+  the GUI and the SteamVR driver.
+vendor: pico-connect-linux
+homepage: https://github.com/xkeyC/pico-connect-linux
+license: AGPL-3.0-or-later
+
+contents:
+  - src: ${STAGE}/bin/pico-connect-linux
+    dst: /usr/bin/pico-connect-linux
+    file_info: { mode: 0755 }
+  - src: ${STAGE}/bin/pico-connect-gui
+    dst: /usr/bin/pico-connect-gui
+    file_info: { mode: 0755 }
+  # Found by the binaries at ../lib/pico-connect-linux and copied into SteamVR's driver dir.
+  - src: ${STAGE}/lib/pico-connect-linux/driver_pico_linux.so
+    dst: /usr/lib/pico-connect-linux/driver_pico_linux.so
+    file_info: { mode: 0755 }
+  - src: ${STAGE}/lib/pico-connect-linux/libpico_vulkan_layer.so
+    dst: /usr/lib/pico-connect-linux/libpico_vulkan_layer.so
+    file_info: { mode: 0755 }
+  - src: ${STAGE}/lib/udev/rules.d/70-pico-connect-linux.rules
+    dst: /usr/lib/udev/rules.d/70-pico-connect-linux.rules
+  - src: ${STAGE}/lib/modules-load.d/pico-connect-linux.conf
+    dst: /usr/lib/modules-load.d/pico-connect-linux.conf
+  - src: ${STAGE}/lib/firewalld/services/pico-connect-linux.xml
+    dst: /usr/lib/firewalld/services/pico-connect-linux.xml
+  - src: ${STAGE}/share/applications/pico-connect-gui.desktop
+    dst: /usr/share/applications/pico-connect-gui.desktop
+  - src: ${STAGE}/share/doc/pico-connect-linux/
+    dst: /usr/share/doc/pico-connect-linux/
+  - src: ${STAGE}/share/licenses/pico-connect-linux/
+    dst: /usr/share/licenses/pico-connect-linux/
+
+scripts:
+  postinstall: ${ROOT}/packaging/linux/postinstall.sh
+
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.35)
+      - libgcc-s1
+      - libstdc++6
+      - libgstreamer1.0-0
+      - libgstreamer-plugins-base1.0-0
+      - gstreamer1.0-plugins-base
+      - gstreamer1.0-plugins-good
+      - gstreamer1.0-plugins-bad
+      - gstreamer1.0-pipewire
+      - libxkbcommon0
+      - libvulkan1
+      - libwayland-client0
+      - libx11-6
+      - libxcursor1
+      - libxi6
+      - libxrandr2
+      - libgl1
+      - pipewire
+      - ffmpeg
+      - pulseaudio-utils
+      - xdg-utils
+      - procps
+    recommends:
+      - bubblewrap
+      - fonts-noto-cjk
+    suggests:
+      - wf-recorder
+      - steam
+  # One .rpm for Fedora (incl. Atomic/Bazzite via rpm-ostree) and openSUSE: libraries by soname,
+  # tools by path, and rich `(fedora or suse)` dependencies where the package names differ.
+  rpm:
+    depends:
+      - libgstreamer-1.0.so.0()(64bit)
+      - libgstvideo-1.0.so.0()(64bit)
+      - (gstreamer1-plugins-base or gstreamer-plugins-base)
+      - (gstreamer1-plugins-good or gstreamer-plugins-good)
+      # Both ship nvcodec (NVENC, CUDA upload/scaling).
+      - (gstreamer1-plugins-bad-free or gstreamer-plugins-bad)
+      - (pipewire-gstreamer or gstreamer-plugin-pipewire)
+      - libxkbcommon.so.0()(64bit)
+      - libvulkan.so.1()(64bit)
+      - libwayland-client.so.0()(64bit)
+      - libX11.so.6()(64bit)
+      - libXcursor.so.1()(64bit)
+      - libXi.so.6()(64bit)
+      - libXrandr.so.2()(64bit)
+      - libGL.so.1()(64bit)
+      - pipewire
+      # ffmpeg-free / ffmpeg (RPM Fusion) on Fedora, ffmpeg-7 on openSUSE
+      - /usr/bin/ffmpeg
+      - /usr/bin/pactl
+      - /usr/bin/pgrep
+      - xdg-utils
+    recommends:
+      - bubblewrap
+      - (google-noto-sans-cjk-fonts or noto-sans-cjk-fonts)
+    suggests:
+      - wf-recorder
+  archlinux:
+    depends:
+      - glibc
+      - gcc-libs
+      - gstreamer
+      - gst-plugins-base
+      - gst-plugins-base-libs
+      - gst-plugins-good
+      - gst-plugins-bad
+      - gst-plugin-pipewire
+      - libxkbcommon
+      - vulkan-icd-loader
+      - wayland
+      - libx11
+      - libxcursor
+      - libxi
+      - libxrandr
+      - libglvnd
+      - pipewire
+      - ffmpeg
+      - libpulse
+      - xdg-utils
+      - procps-ng
+    recommends:
+      - bubblewrap
+      - noto-fonts-cjk
+      - wf-recorder
+
+rpm:
+  summary: Open-source PICO Connect for Linux (desktop/SteamVR streaming, DP-VR)
+  group: Amusements/Games
+  compression: zstd
+
+deb:
+  compression: zstd
+
+archlinux:
+  pkgbase: pico-connect-linux
+  packager: xkeyC <xkeyc@qq.com>

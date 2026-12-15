@@ -2,10 +2,8 @@
 Type=Application
 Name=PICO Connect Linux
 GenericName=VR & Desktop Streaming Host
-Comment=Linux PICO Connect host: desktop/VR streaming, SteamVR Direct Mode, DP-VR, face/eye/hand tracking
+Comment=Linux PICO Connect (v20.6.7) Desktop, SteamVR Direct-Mode, DP-VR & Face/Eye Tracking
 Exec=pico-connect-gui
 Icon=video-display
 Terminal=false
-Categories=Game;Network;Utility;
-Keywords=PICO;VR;SteamVR;Streaming;FaceTracking;
-StartupNotify=true
+Categories=Game;Utility;Network;
