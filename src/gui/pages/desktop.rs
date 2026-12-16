@@ -565,7 +565,7 @@ fn virtual_displays(s: &Gui, k: &Kit, layer: &mut Vec<El>, title: &str) -> El {
     }
     // Only niri-controlled virtual DRM outputs support live resizing in the current backend.
     if niri {
-        let virtuals: Vec<_> = s.displays_edit.iter().filter(|d| d.connected && d.display_name.starts_with("Virtual-") && d.display_type == pico_connect_linux::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePicoVirtual as i32).collect();
+        let virtuals: Vec<_> = s.displays_edit.iter().filter(|d| d.connected && pico_connect_linux::desktop::virtual_display::is_niri_virtual_output(&d.display_name) && d.display_type == pico_connect_linux::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePicoVirtual as i32).collect();
         if let Some(target) = virtuals.iter().copied().find(|d| Some(d.display_id.as_str()) == s.resize_target.as_deref()).or_else(|| virtuals.first().copied()) {
             let choices = virtuals.iter().map(|d| (d.display_id.clone(), format!("{} · {}", d.display_name, d.display_id))).collect();
             disp_rows.push(item(k, s.t("调整虚拟显示器", "Resize virtual display"), select_owned(s, k, layer, "resize-virtual-target", choices, &target.display_id, |s,id| s.resize_target = Some(id.to_owned()))));
