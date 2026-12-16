@@ -15,8 +15,14 @@ if args[:1] == ["msg"] and args[1] in verbs and args[2:] == ["--help"]:
         sys.exit(2)
     sys.exit(0)
 
-assert args[:2] == ["msg", "--json"], args
-verb, *tail = args[2:]
+# Control existing outputs through the ordinary CLI, just as stock niri.
+# Creation/removal and enumeration still have to request machine-readable replies.
+if args[:2] == ["msg", "output"]:
+    verb, *tail = args[1:]
+else:
+    assert args[:2] == ["msg", "--json"], args
+    verb, *tail = args[2:]
+    assert verb != "output", args
 
 
 def output(width, height, hz, enabled):
@@ -51,10 +57,16 @@ elif verb == "remove-virtual-output":
     del outputs[tail[0]]
     state.write_text(json.dumps(outputs))
 elif verb == "output":
-    name, action, *_ = tail
+    name, action, *rest = tail
     assert name in outputs and name != "external", tail
-    if kind != "stock":
-        assert action == "off", tail
+    if kind == "stock":
+        assert (action, rest) in (
+            ("on", []),
+            ("custom-mode", ["1200x1920@60.000"]),
+            ("position", ["set", "--", "0", "0"]),
+        ), tail
+    else:
+        assert action == "off" and not rest, tail
         mode = outputs[name]["modes"][0]
         outputs[name] = output(mode["width"], mode["height"], mode["refresh_rate"] // 1000, False)
         state.write_text(json.dumps(outputs))
