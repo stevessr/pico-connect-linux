@@ -12,11 +12,15 @@ VULKAN_HEADERS_VERSION="${VULKAN_HEADERS_VERSION:-vulkan-sdk-1.4.363.0}"
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
+# The fork regenerates and validates embedded shaders in steamvr-driver/build.sh.
+# Rust refresh-cap tests also spawn real FFmpeg TestPattern workers.
+test_deps=()
+if [ "${INSTALL_RUST:-1}" = 1 ]; then test_deps+=(ffmpeg); fi
 apt-get install -y --no-install-recommends \
   build-essential ca-certificates curl git pkg-config unzip xz-utils file \
   libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
   libxkbcommon-dev libwayland-dev libvulkan-dev libfontconfig-dev \
-  linux-libc-dev
+  linux-libc-dev glslang-tools spirv-tools "${test_deps[@]}"
 
 fetch() { curl --proto '=https' --tlsv1.2 --retry 8 --retry-all-errors --retry-delay 3 -fsSL "$@"; }
 
