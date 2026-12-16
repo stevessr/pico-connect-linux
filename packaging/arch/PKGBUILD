@@ -1,0 +1,40 @@
+# AUR-style package of the prebuilt release tarball (pico-connect-linux-bin).
+# CI also publishes a ready .pkg.tar.zst made with nfpm; this PKGBUILD is for the AUR.
+# Bump: set pkgver, then `updpkgsums` (or put the .sha256 from the release into sha256sums).
+pkgname=pico-connect-linux-bin
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='Open-source PICO Connect for Linux: desktop/SteamVR streaming, DP-VR, hand/face/eye tracking'
+arch=('x86_64')
+url='https://github.com/xkeyC/pico-connect-linux'
+license=('AGPL-3.0-or-later')
+depends=(
+  glibc gcc-libs
+  gstreamer gst-plugins-base gst-plugins-base-libs gst-plugins-good gst-plugins-bad gst-plugin-pipewire
+  libxkbcommon vulkan-icd-loader wayland libx11 libxcursor libxi libxrandr libglvnd
+  pipewire ffmpeg libpulse xdg-utils procps-ng
+)
+optdepends=(
+  'bubblewrap: sandboxed screen capture helper'
+  'wf-recorder: wlroots screen capture fallback'
+  'noto-fonts-cjk: Chinese UI text'
+  'steam: SteamVR streaming'
+)
+provides=('pico-connect-linux')
+conflicts=('pico-connect-linux')
+options=('!strip' '!debug')
+install=pico-connect-linux-bin.install
+source=("${url}/releases/download/v${pkgver}/pico-connect-linux-${pkgver}-x86_64.tar.gz")
+sha256sums=('66c0339f627666837d6e476a00730fdcf7ba7fe2deef080a3c9b5a1b9db0c60f')
+
+package() {
+  cd "pico-connect-linux-${pkgver}-x86_64"
+  install -Dm755 -t "${pkgdir}/usr/bin" bin/pico-connect-linux bin/pico-connect-gui
+  install -Dm755 -t "${pkgdir}/usr/lib/pico-connect-linux" lib/pico-connect-linux/*.so
+  install -Dm644 -t "${pkgdir}/usr/lib/udev/rules.d" lib/udev/rules.d/*.rules
+  install -Dm644 -t "${pkgdir}/usr/lib/modules-load.d" lib/modules-load.d/*.conf
+  install -Dm644 -t "${pkgdir}/usr/lib/firewalld/services" lib/firewalld/services/*.xml
+  install -Dm644 -t "${pkgdir}/usr/share/applications" share/applications/*.desktop
+  install -Dm644 -t "${pkgdir}/usr/share/doc/${pkgname}" share/doc/pico-connect-linux/*
+  install -Dm644 -t "${pkgdir}/usr/share/licenses/${pkgname}" share/licenses/pico-connect-linux/*
+}

@@ -78,11 +78,14 @@ def affected(path):
     if path.startswith("src/transport/"):
         checks = {"transport::", "session::", "protocol"}
         if path == "src/transport/tcp.rs":
-            checks.update({"desktop::benchmark::", "desktop-wire", "x11"})
+            checks.update({"desktop::benchmark::", "desktop-wire", "x11", "vulkan-video"})
         return checks
     if path.startswith("src/media/"):
         if path in {"src/media/gpu.rs", "src/media/encoder_probe.rs", "src/media/native_probe.cpp"}:
-            return {"media::", "desktop::", "gui", "onevpl", "session::", "x11"}
+            checks = {"media::", "desktop::", "gui", "onevpl", "session::", "x11"}
+            if path in {"src/media/gpu.rs", "src/media/encoder_probe.rs"}:
+                checks.add("vulkan-video")
+            return checks
         if path in {"src/media/encoder.rs", "src/media/mod.rs"}:
             return {"media::", "desktop::", "vr::", "session::", "onevpl", "hevc", "desktop-wire", "x11"}
         return {"media::", "desktop::", "vr::", "session::", "transport::"}

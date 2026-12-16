@@ -1,0 +1,57 @@
+name: Test
+
+# Changes that only touch documentation do not run CI. Branches of this repository are tested on
+# push; the pull_request trigger only covers forks (whose pushes do not run here), so a PR from a
+# branch here is not tested twice.
+on:
+  push:
+    branches: ["**"]
+    paths-ignore: &docs
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+      - "LICENSES/**"
+      - "NOTICE"
+  pull_request:
+    paths-ignore: *docs
+  workflow_dispatch:
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  rust:
+    name: Rust unit & integration tests
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # The release baseline: tests link against the same libraries the packages are built with.
+    container: ubuntu:22.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install build dependencies
+        run: bash packaging/ci/ubuntu-build-deps.sh
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test
+        # Tests that need a live session or hardware are #[ignore]d.
+        run: cargo test --locked --all-targets
+
+  driver:
+    name: SteamVR driver build & C++ tests
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    container: ubuntu:22.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install build dependencies
+        run: bash packaging/ci/ubuntu-build-deps.sh
+        env:
+          INSTALL_RUST: "0"
+      - name: Build driver and Vulkan layer, run C++ tests
+        run: bash steamvr-driver/build.sh

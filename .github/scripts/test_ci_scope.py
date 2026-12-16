@@ -33,7 +33,8 @@ class ScopeTests(unittest.TestCase):
 
     def test_vulkan_video_is_actually_built(self):
         for path in ("src/desktop/vulkan_video/h264.cpp", "src/desktop/vulkan_nv12.rs",
-                     "src/desktop/capture.rs", "build.rs", "tests/vulkan_video_h264.sh"):
+                     "src/desktop/capture.rs", "src/transport/tcp.rs", "src/media/gpu.rs",
+                     "src/media/encoder_probe.rs", "build.rs", "tests/vulkan_video_h264.sh"):
             jobs = list(commands(plan([path])))
             self.assertTrue(any("nextest" in cmd and "vulkan-video" in cmd and
                                 "desktop::vulkan_video::" in cmd for cmd in jobs), path)

@@ -8,8 +8,8 @@ if [[ ! -e /dev/nvidiactl ]]; then
 fi
 export PICO_VK_TEST_FPS="${PICO_VK_TEST_FPS:-60}"
 case "$PICO_VK_TEST_FPS" in
-    60|90|120) ;;
-    *) echo "PICO_VK_TEST_FPS must be 60, 90 or 120" >&2; exit 2 ;;
+    60|90|120|165) ;;
+    *) echo "PICO_VK_TEST_FPS must be 60, 90, 120 or 165" >&2; exit 2 ;;
 esac
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT

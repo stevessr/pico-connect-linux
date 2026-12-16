@@ -66,7 +66,7 @@ constexpr bool check_gop(uint32_t period) {
     }
     return true;
 }
-static_assert(check_gop(60) && check_gop(90) && check_gop(120) && check_gop(240));
+static_assert(check_gop(60) && check_gop(90) && check_gop(120) && check_gop(165) && check_gop(240));
 
 uint32_t align_up(uint32_t n, uint32_t granularity) {
     require(granularity && granularity <= 65536, "unexpected alignment");

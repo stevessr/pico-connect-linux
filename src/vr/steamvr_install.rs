@@ -872,23 +872,23 @@ const PICO_CONTROLLER_PROFILE_JSON: &str = r#"{
     "image": "{vrlink}/icons/pico4ultracontroller_right.svg"
   },
   "input_source": {
-    "/input/a": { "type": "button", "side": "right", "click": true, "touch": true, "order": 1 },
-    "/input/b": { "type": "button", "side": "right", "click": true, "touch": true, "order": 2 },
-    "/input/x": { "type": "button", "side": "left", "click": true, "touch": true, "order": 3 },
-    "/input/y": { "type": "button", "side": "left", "click": true, "touch": true, "order": 4 },
-    "/input/system": { "type": "button", "click": true, "touch": true, "order": 5 },
-    "/input/trigger": { "type": "trigger", "value": true, "click": true, "touch": true, "order": 6 },
-    "/input/grip": { "type": "trigger", "value": true, "click": true, "touch": true, "order": 7 },
-    "/input/joystick": { "type": "joystick", "click": true, "touch": true, "order": 8 },
-    "/input/thumbrest": { "type": "button", "touch": true, "order": 9 },
-    "/input/skeleton/left": { "type": "skeleton", "skeleton": "/skeleton/hand/left", "side": "left", "order": 10 },
-    "/input/skeleton/right": { "type": "skeleton", "skeleton": "/skeleton/hand/right", "side": "right", "order": 11 },
-    "/pose/raw": { "type": "pose" },
-    "/pose/base": { "type": "pose" },
-    "/pose/handgrip": { "type": "pose" },
-    "/pose/tip": { "type": "pose" },
-    "/pose/openxr_aim": { "type": "pose" },
-    "/output/haptic": { "type": "vibration" }
+    "/input/a": { "type": "button", "binding_image_point": [27, 35], "side": "right", "click": true, "touch": true, "order": 1 },
+    "/input/b": { "type": "button", "binding_image_point": [20, 23], "side": "right", "click": true, "touch": true, "order": 2 },
+    "/input/x": { "type": "button", "binding_image_point": [34, 33], "side": "left", "click": true, "touch": true, "order": 3 },
+    "/input/y": { "type": "button", "binding_image_point": [25, 23], "side": "left", "click": true, "touch": true, "order": 4 },
+    "/input/system": { "type": "button", "binding_image_point": [55, 33], "click": true, "touch": true, "order": 5 },
+    "/input/trigger": { "type": "trigger", "binding_image_point": [37, 6], "value": true, "click": true, "touch": true, "order": 6 },
+    "/input/grip": { "type": "trigger", "binding_image_point": [20, 53], "value": true, "click": true, "touch": true, "order": 7 },
+    "/input/joystick": { "type": "joystick", "binding_image_point": [42, 18], "click": true, "touch": true, "order": 8 },
+    "/input/thumbrest": { "type": "button", "binding_image_point": [35, 15], "touch": true, "order": 9 },
+    "/input/skeleton/left": { "type": "skeleton", "binding_image_point": [25, 25], "skeleton": "/skeleton/hand/left", "side": "left", "order": 10 },
+    "/input/skeleton/right": { "type": "skeleton", "binding_image_point": [25, 25], "skeleton": "/skeleton/hand/right", "side": "right", "order": 11 },
+    "/pose/raw": { "type": "pose", "binding_image_point": [25, 25] },
+    "/pose/base": { "type": "pose", "binding_image_point": [25, 25] },
+    "/pose/handgrip": { "type": "pose", "binding_image_point": [25, 25] },
+    "/pose/tip": { "type": "pose", "binding_image_point": [25, 25] },
+    "/pose/openxr_aim": { "type": "pose", "binding_image_point": [25, 25] },
+    "/output/haptic": { "type": "vibration", "binding_image_point": [25, 25] }
   },
   "default_bindings": [
     {
@@ -1145,21 +1145,21 @@ const PICO_HAND_PROFILE_JSON: &str = r#"{
     "image": "{vrlink}/icons/handtracking_right.svg"
   },
   "input_source": {
-    "/input/trigger": { "type": "trigger", "value": true, "click": true, "touch": true, "order": 0 },
-    "/input/index_pinch": { "type": "trigger", "value": true, "click": true, "order": 1 },
-    "/input/middle_pinch": { "type": "trigger", "value": true, "click": true, "order": 2 },
-    "/input/ring_pinch": { "type": "trigger", "value": true, "click": true, "order": 3 },
-    "/input/pinky_pinch": { "type": "trigger", "value": true, "click": true, "order": 4 },
-    "/input/grip": { "type": "trigger", "value": true, "click": true, "order": 5 },
-    "/input/index_point": { "type": "trigger", "touch": true, "order": 6 },
-    "/input/system": { "type": "button", "click": true, "order": 7 },
-    "/input/skeleton/left": { "type": "skeleton", "side": "left", "skeleton": "/skeleton/hand/left" },
-    "/input/skeleton/right": { "type": "skeleton", "side": "right", "skeleton": "/skeleton/hand/right" },
-    "/pose/raw": { "type": "pose" },
-    "/pose/grip": { "type": "pose" },
-    "/pose/handgrip": { "type": "pose" },
-    "/pose/tip": { "type": "pose" },
-    "/output/haptic": { "type": "vibration" }
+    "/input/trigger": { "type": "trigger", "binding_image_point": [15, 25], "value": true, "touch": true, "order": 0 },
+    "/input/index_pinch": { "type": "trigger", "binding_image_point": [15, 25], "value": true, "click": true, "order": 1 },
+    "/input/middle_pinch": { "type": "trigger", "binding_image_point": [35, 6], "value": true, "click": true, "order": 2 },
+    "/input/ring_pinch": { "type": "trigger", "binding_image_point": [47, 8], "value": true, "click": true, "order": 3 },
+    "/input/pinky_pinch": { "type": "trigger", "binding_image_point": [57, 15], "value": true, "click": true, "order": 4 },
+    "/input/grip": { "type": "trigger", "binding_image_point": [45, 50], "value": true, "click": true, "order": 5 },
+    "/input/index_point": { "type": "trigger", "binding_image_point": [25, 10], "touch": true, "order": 6 },
+    "/input/system": { "type": "button", "binding_image_point": [72, 39], "click": true, "order": 7 },
+    "/input/skeleton/left": { "type": "skeleton", "binding_image_point": [40, 50], "side": "left", "skeleton": "/skeleton/hand/left" },
+    "/input/skeleton/right": { "type": "skeleton", "binding_image_point": [40, 50], "side": "right", "skeleton": "/skeleton/hand/right" },
+    "/pose/raw": { "type": "pose", "binding_image_point": [14, 16] },
+    "/pose/grip": { "type": "pose", "binding_image_point": [14, 16] },
+    "/pose/tip": { "type": "pose", "binding_image_point": [14, 16] },
+    "/output/haptic": { "type": "vibration", "binding_image_point": [5, 35] },
+    "/pose/handgrip": { "type": "pose", "binding_image_point": [14, 16] }
   },
   "default_bindings": [
     {
@@ -1500,6 +1500,25 @@ mod input_profile_tests {
                 serde_json::from_str::<serde_json::Value>(body).is_ok(),
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn every_input_source_has_a_binding_image_point() {
+        // The SteamVR binding UI indexes `binding_image_point[0]` for every input source and
+        // throws (blank page) when one is missing.
+        for (name, body) in [
+            ("controller", PICO_CONTROLLER_PROFILE_JSON),
+            ("hand", PICO_HAND_PROFILE_JSON),
+        ] {
+            let profile: serde_json::Value = serde_json::from_str(body).unwrap();
+            for (path, source) in profile["input_source"].as_object().unwrap() {
+                let point = source["binding_image_point"].as_array();
+                assert!(
+                    point.is_some_and(|p| p.len() == 2),
+                    "{name} {path} has no binding_image_point"
+                );
+            }
         }
     }
 

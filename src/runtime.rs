@@ -1372,6 +1372,37 @@ pub(crate) async fn prepare_encoders(cfg: &mut ServerConfig, target: Option<&std
 mod tests {
     use super::*;
 
+    // Exercise both default builds and feature-enabled builds without an
+    // opt-in. A stale runtime copy must not silently re-enable strict video.
+    #[tokio::test]
+    async fn strict_vulkan_requires_explicit_opt_in_on_every_start() {
+        use crate::media::encoder::EncoderBackend;
+        use crate::media::gpu::EncoderSelection;
+        const GPU: &str = "GPU-11112222-3333-4444-aaaa-bbbbccccdddd";
+        let software = EncoderSelection::new(EncoderBackend::Software, None);
+        let mut cfg = ServerConfig {
+            encoder_backend: EncoderBackend::Software,
+            encoder_gpu: None,
+            vulkan_video_gpu: Some(GPU.to_owned()),
+            vr_encoder: Some(software.clone()),
+            ..Default::default()
+        };
+        cfg.display_encoders.insert("test-output".into(), software.clone());
+        prepare_encoders(&mut cfg, None).await.unwrap();
+        assert!(cfg.vulkan_video_gpu.is_none());
+        assert_eq!(cfg.encoder_backend, EncoderBackend::Software);
+        assert_eq!(cfg.display_encoders["test-output"], software);
+        assert_eq!(cfg.vr_encoder.as_ref(), Some(&software));
+
+        #[cfg(not(feature = "vulkan-video"))]
+        {
+            let err = prepare_encoders(&mut cfg, Some(std::ffi::OsStr::new(GPU)))
+                .await.unwrap_err();
+            assert!(err.to_string().contains("requires --features vulkan-video"));
+            assert!(cfg.vulkan_video_gpu.is_none());
+        }
+    }
+
     #[tokio::test]
     async fn restart_shutdown_releases_ipc_and_bridge_before_rebinding() {
         use tokio::net::UnixStream;

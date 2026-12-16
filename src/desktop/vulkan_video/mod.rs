@@ -952,7 +952,7 @@ mod tests {
         let mut cfg = config();
         if let Ok(rate) = std::env::var("PICO_VK_TEST_FPS") {
             cfg.fps = rate.parse()?;
-            ensure!(matches!(cfg.fps, 60 | 90 | 120), "smoke fps: 60, 90 or 120");
+            ensure!(matches!(cfg.fps, 60 | 90 | 120 | 165), "smoke fps: 60, 90, 120 or 165");
             cfg.gop = cfg.fps;
         }
         let id = selected(
@@ -962,9 +962,14 @@ mod tests {
         )?;
         let ctx = VulkanNv12Context::exclusive_video(id)?;
         let mut encoder = Encoder::new(ctx.clone(), &cfg, 0)?;
-        let mut screen = std::env::var("PICO_VK_TEST_SCREEN")
-            .ok()
-            .map(|output| screencopy(&ctx, &output, cfg.fps))
+        // An invalid live-screen selector must not turn the run into a
+        // synthetic one while the decoder oracle still reports live success.
+        let mut screen = std::env::var_os("PICO_VK_TEST_SCREEN")
+            .map(|output| {
+                let name = output.to_str().context("non-UTF8 PICO_VK_TEST_SCREEN")?;
+                ensure!(!name.trim().is_empty(), "empty PICO_VK_TEST_SCREEN");
+                screencopy(&ctx, name, cfg.fps)
+            })
             .transpose()?;
         let (fmt, swap) = drm_fourcc_to_vk(super::super::gbm::DRM_FORMAT_XRGB8888).unwrap();
         let mut pixels = vec![0; (cfg.width * cfg.height * 4) as usize];
