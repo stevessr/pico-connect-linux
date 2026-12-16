@@ -1872,10 +1872,16 @@ impl PeerSession {
         }
         let Some(f) = self.sender.video_network_feedback(&channels) else { return };
         let previous = abr.control.current;
-        if let Some(next) = abr.control.update(f, 0, Instant::now()) {
+        let next = if self.cfg.auto_bitrate {
+            abr.control.update(f, 0, Instant::now())
+        } else {
+            abr.control.update_fixed(abr.initial, f)
+        };
+        if let Some(next) = next {
             self.vr_hub.set_stream_bitrate(self.session_id, next);
             debug!(previous_per_eye_kbps = previous, per_eye_kbps = next, total_kbps = next * 2,
                 rtt_us = f.link.rtt_us, unsent_bytes = f.link.unsent_bytes,
+                audio_reserve_kbps = f.audio_reserve_kbps,
                 dropped = f.dropped, delayed = f.delayed, queue_us = f.queue_age_us,
                 "{}", crate::i18n::tr("SteamVR TCP adaptive bitrate", "SteamVR TCP 动态码率调整"));
         }
@@ -1886,9 +1892,12 @@ impl PeerSession {
         self.cfg.auto_bitrate = enabled;
         if let Some(abr) = &mut self.vr_abr {
             abr.control.reset_feedback();
-            if !enabled && abr.control.current != abr.initial {
-                abr.control.current = abr.initial;
-                self.vr_hub.set_stream_bitrate(self.session_id, abr.initial);
+            if !enabled {
+                let channels = abr.channels.each_ref().map(|ch| ch.load(Ordering::Acquire));
+                let feedback = self.sender.video_network_feedback(&channels).unwrap_or_default();
+                if let Some(next) = abr.control.update_fixed(abr.initial, feedback) {
+                    self.vr_hub.set_stream_bitrate(self.session_id, next);
+                }
             }
         }
     }
@@ -2009,7 +2018,7 @@ impl PeerSession {
                     }
                 }
                 // Run before the potentially continuous pose/input stream.
-                _ = abr_tick.tick(), if self.cfg.auto_bitrate && self.vr_abr.is_some() => {
+                _ = abr_tick.tick(), if self.vr_abr.is_some() => {
                     self.adapt_vr_bitrate();
                 }
                 pinp = async {
@@ -7228,10 +7237,17 @@ impl PeerSession {
     }
 
     fn sync_audio_activity(&self) {
-        let Some(audio) = &self.active_audio else { return; };
+        let Some(audio) = &self.active_audio else {
+            self.sender.set_audio_reservation_lanes(0);
+            return;
+        };
         let idle = self.closing || (self.active_desktop.is_empty() && self.active_vr.is_none());
         let muted = idle || self.audio_paused.load(Ordering::Relaxed)
             || !self.audio_tx_channels.values().any(|ch| ch.load(Ordering::Relaxed) != 0);
+        // Count negotiated video lanes, not recently written packets: static
+        // desktops and both stereo eyes must keep a stable share.
+        let video_lanes = self.active_desktop.len() + self.vr_video_stream_ids.len();
+        self.sender.set_audio_reservation_lanes(if muted { 0 } else { video_lanes as u32 });
         // Changing preferences while active affects the next start only.
         // Preserve negotiated channels across video-only transitions.
         let transition = |prev: &mut Option<bool>, suspended: bool, keep_pc| {
@@ -7314,6 +7330,7 @@ impl PeerSession {
     }
 
     fn stop_audio_streams(&mut self) {
+        self.sender.set_audio_reservation_lanes(0);
         self.remote_mic_channel = None;
         for s in self.active_audio_streams.drain(..) {
             self.audio_tx_channels.remove(&s.stream_id);

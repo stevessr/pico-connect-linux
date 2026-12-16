@@ -1,0 +1,194 @@
+name: Build
+
+# Pull requests, manual runs and `v*` tags: the generic tarball, the .deb/.rpm/Arch packages made
+# from it, install tests per distro family and the Nix release wrapper. Each package format is
+# uploaded as its own artifact (pico-connect-linux-{tarball,deb,rpm,arch}) for testing a PR build;
+# a `v*` tag also creates a draft GitHub release with all of them attached.
+# Pull requests that only touch documentation are skipped (tags always build).
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+      - "LICENSES/**"
+      - "NOTICE"
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "10"
+  NFPM_VERSION: "2.49.2"
+
+jobs:
+  tarball:
+    name: Release tarball (Ubuntu 22.04, glibc 2.35)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container: ubuntu:22.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      name: ${{ steps.version.outputs.name }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install build dependencies
+        run: bash packaging/ci/ubuntu-build-deps.sh
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="${cargo_version}-dev.${GITHUB_RUN_NUMBER}+g${GITHUB_SHA::7}"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "name=pico-connect-linux-${version}-x86_64" >> "$GITHUB_OUTPUT"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and assemble
+        run: bash packaging/build-release.sh "${{ steps.version.outputs.version }}"
+      - name: Check binaries (glibc baseline, RUNPATH, NEEDED)
+        run: bash packaging/ci/check-binaries.sh "dist/${{ steps.version.outputs.name }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pico-connect-linux-tarball
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  packages:
+    name: deb / rpm / Arch packages (nfpm)
+    needs: tarball
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: pico-connect-linux-tarball
+          path: dist
+      - name: Install nfpm
+        run: |
+          curl -fsSL --retry 5 -o /tmp/nfpm.deb \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_amd64.deb"
+          sudo dpkg -i /tmp/nfpm.deb
+      - name: Package
+        run: |
+          set -euo pipefail
+          tar -C dist -xzf "dist/${{ needs.tarball.outputs.name }}.tar.gz"
+          bash packaging/nfpm-package.sh "dist/${{ needs.tarball.outputs.name }}" "${{ needs.tarball.outputs.version }}" out
+          ls -l out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pico-connect-linux-deb
+          path: out/*.deb
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pico-connect-linux-rpm
+          path: out/*.rpm
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pico-connect-linux-arch
+          path: out/*.pkg.tar.zst
+          if-no-files-found: error
+
+  install-test:
+    name: Install on ${{ matrix.image }}
+    needs: packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "ubuntu:22.04", kind: deb }
+          - { image: "ubuntu:24.04", kind: deb }
+          - { image: "debian:12", kind: deb }
+          - { image: "debian:13", kind: deb }
+          - { image: "fedora:latest", kind: rpm }
+          - { image: "opensuse/tumbleweed:latest", kind: suse }
+          - { image: "opensuse/leap:16.0", kind: suse }
+          - { image: "archlinux:latest", kind: arch }
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: pico-connect-linux-${{ matrix.kind == 'suse' && 'rpm' || matrix.kind }}
+          path: pkgs
+      - name: Install package with its dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          case "${{ matrix.kind }}" in
+            deb)
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ./pkgs/*.deb ;;
+            rpm)
+              dnf install -y --setopt=install_weak_deps=False ./pkgs/*.rpm ;;
+            suse)
+              zypper --non-interactive install --allow-unsigned-rpm --no-recommends ./pkgs/*.rpm ;;
+            arch)
+              pacman -Syu --noconfirm
+              pacman -U --noconfirm ./pkgs/*.pkg.tar.zst ;;
+          esac
+      - name: Smoke test
+        shell: bash
+        run: |
+          set -euxo pipefail
+          pico-connect-linux --help >/dev/null
+          for f in /usr/bin/pico-connect-linux /usr/bin/pico-connect-gui /usr/lib/pico-connect-linux/*.so; do
+            if /lib64/ld-linux-x86-64.so.2 --list "$f" | grep 'not found'; then echo "::error::$f has unresolved libraries"; exit 1; fi
+          done
+          test -f /usr/lib/udev/rules.d/70-pico-connect-linux.rules
+          test -f /usr/share/applications/pico-connect-gui.desktop
+
+  nix-bin:
+    name: Nix release wrapper (CI tarball)
+    needs: tarball
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - uses: actions/download-artifact@v8
+        with:
+          name: pico-connect-linux-tarball
+          path: dist
+      - name: Wrap the CI tarball with nix/pico-connect-linux-bin.nix
+        run: |
+          nix build -L --impure -o result-bin --expr "
+            (builtins.getFlake (toString ./.)).packages.x86_64-linux.pico-connect-linux-bin.override {
+              tarball = $PWD/dist/${{ needs.tarball.outputs.name }}.tar.gz;
+            }"
+          ./result-bin/bin/pico-connect-linux --help >/dev/null
+
+  release:
+    name: Draft GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [tarball, packages, install-test, nix-bin]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Checksums
+        run: cd assets && sha256sum -- *.tar.gz *.deb *.rpm *.pkg.tar.zst > SHA256SUMS && cat SHA256SUMS
+      - uses: softprops/action-gh-release@v3
+        with:
+          draft: true
+          generate_release_notes: true
+          files: assets/*

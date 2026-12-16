@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<service>
+  <short>PICO Connect Linux</short>
+  <description>PICO headset streaming: TCP service port, mDNS and PICO UDP broadcast discovery.</description>
+  <port protocol="tcp" port="56137"/>
+  <port protocol="udp" port="5353"/>
+  <port protocol="udp" port="61375"/>
+  <port protocol="udp" port="61537"/>
+  <port protocol="udp" port="61735"/>
+</service>
