@@ -19,7 +19,7 @@ WIRE_TEST = "desktop_restart_preserves_wire_sequence_with_software_capture"
 # These include suites which invoke FFmpeg or software-capture checks that
 # otherwise might silently skip on a minimal hosted runner.
 FFMPEG_SCOPES = {"all-rust", "hevc", "desktop-wire", "protocol", "x11", "media::",
-                 "media::encoder::", "media::encoder_probe::"}
+                 "media::encoder::", "media::encoder_probe::", "session::refresh_cap_tests::"}
 
 DRIVER_SHARED = {"nvenc_direct.h", "cuda_timeline_abi.h", "third_party/nvEncodeAPI.h"}
 NV12_INPUTS = {
