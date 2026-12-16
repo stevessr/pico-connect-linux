@@ -876,10 +876,14 @@ impl Default for DesktopInputTuning {
     }
 }
 
+fn is_modifier(code: u16) -> bool {
+    matches!(code, 29 | 97 | 42 | 54 | 56 | 100 | 125 | 126)
+}
+
 /// Shortcuts press modifiers first and pointer buttons last, independent of pick order.
 pub fn sort_binding(keys: &mut [u16]) {
     keys.sort_by_key(|code| match *code {
-        29 | 97 | 42 | 54 | 56 | 100 | 125 | 126 => 0,
+        c if is_modifier(c) => 0,
         BTN_LEFT..=BTN_MIDDLE => 2,
         _ => 1,
     });
@@ -1417,6 +1421,9 @@ pub struct VirtualInputDevice {
     touch_target: Option<(String, String)>,
     /// Press-and-hold gesture recogniser for the headset pointer (`None` = no press).
     press: Option<(Press, Instant, f32, f32)>,
+    /// Buttons actually sent to the pointer, including raw mouse/multi-motion
+    /// paths which do not go through the headset press recogniser.
+    pointer_buttons: u8,
     /// Button of a synthesized click still held, and when to release it.
     click_release: Option<(u16, Instant)>,
     /// A / X held per hand (bit 0 left, bit 1 right): the right mouse button.
@@ -1535,6 +1542,7 @@ impl VirtualInputDevice {
             touch_config,
             touch_target: None,
             press: None,
+            pointer_buttons: 0,
             click_release: None,
             ax_held: 0,
             controller_bindings: Default::default(),
@@ -1635,12 +1643,9 @@ impl VirtualInputDevice {
             .iter()
             .map(|d| (d.display_id.clone(), d.display_name.clone()))
             .collect();
-        if self.pointer.native()
-            && self
-                .last_aim
-                .as_ref()
-                .is_some_and(|(id, _, _)| self.outputs.get(id).is_none() || previous_outputs.get(id) != self.outputs.get(id))
-        {
+        if self.last_aim.as_ref().is_some_and(|(id, _, _)| {
+            !self.outputs.contains_key(id) || previous_outputs.get(id) != self.outputs.get(id)
+        }) {
             self.last_aim = None;
         }
         self.stream_x_scales
@@ -1944,6 +1949,12 @@ impl VirtualInputDevice {
     fn emit(&mut self, type_: u16, code: u16, value: i32) {
         match (type_, code) {
             (EV_KEY, BTN_LEFT | BTN_RIGHT | BTN_MIDDLE) => {
+                let mask = 1u8 << (code - BTN_LEFT);
+                if value != 0 {
+                    self.pointer_buttons |= mask;
+                } else {
+                    self.pointer_buttons &= !mask;
+                }
                 self.pointer.button(&mut self.pending, code, value != 0)
             }
             (EV_REL, REL_HWHEEL | REL_WHEEL) => self.pointer.scroll(
@@ -2032,13 +2043,14 @@ impl VirtualInputDevice {
         }
     }
 
+    fn mapped_aim(&self, id: &str, x: f32, y: f32) -> Option<(u32, u32, u32, u32)> {
+        let output = self.outputs.get(id)?;
+        point_with_bounds(&self.rects, self.bounds, output, x, y)
+    }
+
     fn aim(&mut self, id: &str, x: f32, y: f32) -> bool {
         self.sync_layout();
-        let mapped = self
-            .outputs
-            .get(id)
-            .and_then(|o| point_with_bounds(&self.rects, self.bounds, o, x, y));
-        let Some((px, py, w, h)) = mapped else {
+        let Some((px, py, w, h)) = self.mapped_aim(id, x, y) else {
             // Preserve upstream KDE/X11 direct uinput positioning when display_id is
             // empty or the output rect wasn't mapped (e.g. X11 or early events).
             if !self.pointer.native() && x.is_finite() && y.is_finite() {
@@ -2065,6 +2077,41 @@ impl VirtualInputDevice {
         self.aim(&id, x, y)
     }
 
+    // Keyboard reports carry no coordinates. In OnInput mode commit the latest
+    // ray in a separate pointer frame *before* the actual key down. Never use
+    // the unmapped uinput fallback for an unknown or retired screen.
+    fn reaim_for_key(&mut self, code: u16) -> bool {
+        if is_modifier(code)
+            || self.cursor_policy() != CursorPolicy::OnInput
+            || self.press.is_some()
+            || self.click_release.is_some()
+            || self.pointer_buttons != 0
+            || self.touch.as_ref().is_some_and(|touch| touch.down)
+            || self.kde_touch.as_ref().is_some_and(|screens| {
+                screens.values().any(|(touch, _)| touch.down)
+            })
+        {
+            return false;
+        }
+        self.sync_layout();
+        let Some((id, x, y)) = &self.last_aim else { return false };
+        if !(0.0..=1.0).contains(x) || !(0.0..=1.0).contains(y) {
+            return false;
+        }
+        let Some((px, py, w, h)) = self.mapped_aim(id, *x, *y) else {
+            return false;
+        };
+        // sync() flushes a native pointer *before* pending uinput keys.
+        // Give a chord's modifiers their own report first, then issue a
+        // pointer-only frame. This orders host submission, not OS focus.
+        if !self.pending.is_empty() {
+            self.sync();
+        }
+        self.pointer.absolute(&mut self.pending, px, py, w, h);
+        self.sync();
+        true
+    }
+
     fn stop_smooth_scroll(&mut self) {
         self.pointer.stop_smooth_scroll();
     }
@@ -2079,6 +2126,8 @@ impl VirtualInputDevice {
 
     pub fn release_buttons(&mut self) {
         self.reset_joystick_scroll();
+        // Cancel, disconnect and PCH take-over retire the previous ray.
+        self.last_aim = None;
         // Forget any press still being classified so it cannot fire a click afterwards.
         self.press = None;
         self.click_release = None;
@@ -2142,7 +2191,10 @@ impl VirtualInputDevice {
             "{}", crate::i18n::tr("controller back button -> evdev key", "手柄返回键已映射到 evdev 按键")
         );
         let owned=self.keyboard_owned(code);
-        if owned!=was_owned {self.emit(EV_KEY,code,i32::from(owned));}
+        if owned != was_owned {
+            if owned { self.reaim_for_key(code); }
+            self.emit(EV_KEY, code, i32::from(owned));
+        }
         self.sync();
     }
 
@@ -2173,12 +2225,15 @@ impl VirtualInputDevice {
                 [] | [0] => return,
                 _ => configured.clone(),
             };
+            let mut aimed = false;
             for &code in &keys {
                 if !self.keyboard_owned(code) {
                     if (BTN_LEFT..=BTN_MIDDLE).contains(&code) {
                         // Flush keyboard modifiers before native compositor pointer events.
                         self.sync();
-                        self.reaim_last_position();
+                        if !aimed { aimed = self.reaim_last_position(); }
+                    } else if !aimed {
+                        aimed = self.reaim_for_key(code);
                     }
                     self.emit(EV_KEY, code, 1);
                 }
@@ -2575,6 +2630,7 @@ impl VirtualInputDevice {
             if !self.headset_keys.insert(owner) {
                 self.emit(EV_KEY, code, 2);
             } else if !held {
+                self.reaim_for_key(code);
                 self.emit(EV_KEY, code, 1);
             }
         } else if self.headset_keys.remove(&owner) && !self.keyboard_owned(code) {
@@ -3194,6 +3250,7 @@ fn input_device_wheel_keycode_101_does_not_click_left_button() {
         touch: None,
         touch_target: None,
         press: None,
+        pointer_buttons: 0,
         click_release: None,
         ax_held: 0,
             controller_bindings: Default::default(),
@@ -3259,6 +3316,7 @@ pub(crate) fn emulated_input() -> (VirtualInputDevice, std::os::unix::net::UnixS
         touch: None,
         touch_target: None,
         press: None,
+        pointer_buttons: 0,
         click_release: None,
         ax_held: 0,
             controller_bindings: Default::default(),
@@ -3477,6 +3535,7 @@ fn emulate_frames(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, u16, i32
         touch: None,
         touch_target: None,
         press: None,
+        pointer_buttons: 0,
         click_release: None,
         ax_held: 0,
             controller_bindings: Default::default(),
@@ -3632,6 +3691,7 @@ fn kde_uinput_path_carries_pointer_and_keyboard_together() {
         touch: None,
         touch_target: None,
         press: None,
+        pointer_buttons: 0,
         click_release: None,
         ax_held: 0,
             controller_bindings: Default::default(),
@@ -3802,6 +3862,7 @@ fn kde_virtual_display_and_unmapped_uinput_aim_succeed() {
         touch: None,
         touch_target: None,
         press: None,
+        pointer_buttons: 0,
         click_release: None,
         ax_held: 0,
             controller_bindings: Default::default(),
@@ -3914,6 +3975,7 @@ fn niri_test_device() -> (
         touch: None,
         touch_target: None,
         press: None,
+        pointer_buttons: 0,
         click_release: None,
         ax_held: 0,
             controller_bindings: Default::default(),
@@ -4393,6 +4455,7 @@ fn xr_shell_back_button_tracks_press_release_and_ignores_other_buttons() {
         touch: None,
         touch_target: None,
         press: None,
+        pointer_buttons: 0,
         click_release: None,
         ax_held: 0,
             controller_bindings: Default::default(),
@@ -5219,4 +5282,209 @@ fn independent_profiles_preserve_legacy_and_arbitrate_after_deadzone() {
     assert_eq!(t.profile(1).scroll_speed, 2.5);
     t.split_sticks = true;
     assert_eq!(t.profile(1).scroll_speed, 4.);
+}
+
+#[cfg(test)]
+#[test]
+fn controller_shortcuts_back_and_flicks_aim_once_at_latest_hover() {
+    let (mut dev, ops) = niri_test_device();
+    let mut tuning = DesktopInputTuning { stick_flick: [true; 2], ..Default::default() };
+    tuning.set_binding(0, 0, &[29, 46, BTN_LEFT]);
+    tuning.set_binding(1, 0, &[46]);
+    dev.apply_input_tuning(&tuning);
+    for id in ["1", "2"] {
+        dev.handle_motion(&MotionEvent {
+            display_id: id.into(), action_event: 7, normalized_x: 0.25,
+            normalized_y: 0.5, ..Default::default()
+        });
+    }
+    let (x, y, w, h) = dev.mapped_aim("2", 0.25, 0.5).unwrap();
+    let movement = PointerOp::Absolute(x, y, w, h);
+    assert!(ops.lock().unwrap().is_empty());
+    use SideType::{KSideLeft as L, KSideRight as R};
+    for (hand, active) in [(L, true), (L, true), (R, true), (L, false), (R, false)] {
+        dev.handle_controller_button(&ControllerButtonEvent {
+            hand_side: hand as i32, state: 1, active, ..Default::default()
+        }, false);
+    }
+    assert_eq!(*ops.lock().unwrap(), [movement.clone()]);
+    for active in [true, true, false] {
+        dev.handle_xr_shell_input_button(&XrShellInputButtonEvent {
+            source_type: 4, button_id: XR_SHELL_BUTTON_BACK, active, ..Default::default()
+        });
+    }
+    assert_eq!(ops.lock().unwrap().len(), 2);
+    for hand in [L, R] {
+        for (timestamp_ms, joystick_x) in [(1, 0.), (80, 0.99), (160, 0.)] {
+            dev.handle_controller_button(&ControllerButtonEvent {
+                hand_side: hand as i32, active: true, timestamp_ms, joystick_x,
+                ..Default::default()
+            }, true);
+        }
+    }
+    assert_eq!(*ops.lock().unwrap(), vec![movement; 4]);
+}
+
+#[cfg(test)]
+#[test]
+fn keyboard_commits_pointer_before_key_not_repeat_modifier_release_or_retired_output() {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    let (mut dev, _) = niri_test_device();
+    let (tx, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
+    dev.file = Some(File::from(OwnedFd::from(tx)));
+    dev.pointer = Box::new(UinputPointer::default());
+    dev.handle_motion(&MotionEvent {
+        display_id: "2".into(), action_event: 7, normalized_x: 0.5,
+        normalized_y: 0.25, ..Default::default()
+    });
+    let key = |code, down| key_event(InputDeviceType::KInputDeviceKeyboardWindows, code, down);
+    for ev in [key(0xA0, true), key(65, true), key(65, true), key(65, false), key(0xA0, false)] {
+        dev.handle_input_device(&ev);
+    }
+    dev.outputs.remove("2");
+    dev.handle_input_device(&key(66, true));
+    dev.handle_input_device(&key(66, false));
+    drop(dev);
+    let mut bytes = vec![];
+    rx.read_to_end(&mut bytes).unwrap();
+    let reports: Vec<_> = decode_reports(&bytes).collect();
+    let events: Vec<_> = reports.iter().filter(|e| e.0 != EV_SYN).copied().collect();
+    assert_eq!(events[0], (EV_KEY, 42, 1));
+    assert_eq!((events[1].0, events[2].0), (EV_ABS, EV_ABS));
+    assert_eq!(reports[4], (EV_SYN, SYN_REPORT, 0));
+    assert_eq!(&events[3..], &[
+        (EV_KEY, 30, 1), (EV_KEY, 30, 2), (EV_KEY, 30, 0), (EV_KEY, 42, 0),
+        (EV_KEY, 48, 1), (EV_KEY, 48, 0),
+    ]);
+}
+
+#[cfg(test)]
+#[test]
+fn mixed_shortcut_orders_modifier_pointer_letter_and_button_on_both_backends() {
+    use std::io::{ErrorKind, Read};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    let syn = (EV_SYN, SYN_REPORT, 0);
+    for native in [false, true] {
+        let (mut dev, _) = niri_test_device();
+        let (tx, mut rx) = UnixStream::pair().unwrap();
+        dev.file = Some(File::from(OwnedFd::from(tx)));
+        let (x, y, w, h) = dev.mapped_aim("2", 0.5, 0.75).unwrap();
+        if native {
+            // Observe the keyboard socket at the actual native frame and
+            // button callbacks, rather than only checking final event counts.
+            struct Probe {
+                reader: UnixStream,
+                moved: bool,
+                framed: bool,
+                target: (u32, u32, u32, u32),
+            }
+            impl Probe {
+                fn expect_report(&mut self, code: u16) {
+                    let mut buf = [0; 2 * std::mem::size_of::<InputEvent>()];
+                    self.reader.read_exact(&mut buf).unwrap();
+                    assert_eq!(decode_reports(&buf).collect::<Vec<_>>(), [
+                        (EV_KEY, code, 1), (EV_SYN, SYN_REPORT, 0),
+                    ]);
+                }
+            }
+            impl PointerBackend for Probe {
+                fn native(&self) -> bool { true }
+                fn absolute_norm(&mut self, _: &mut Vec<InputEvent>, _: f32, _: f32) { unreachable!() }
+                fn relative(&mut self, _: &mut Vec<InputEvent>, _: f64, _: f64) { unreachable!() }
+                fn scroll(&mut self, _: &mut Vec<InputEvent>, _: bool, _: f64, _: bool) { unreachable!() }
+                fn absolute(&mut self, _: &mut Vec<InputEvent>, x: u32, y: u32, w: u32, h: u32) {
+                    assert_eq!((x, y, w, h), self.target);
+                    assert!(!self.moved);
+                    self.expect_report(29);
+                    self.moved = true;
+                }
+                fn frame(&mut self) {
+                    if self.moved && !self.framed {
+                        assert_eq!(self.reader.read(&mut [0]).unwrap_err().kind(), ErrorKind::WouldBlock);
+                        self.framed = true;
+                    }
+                }
+                fn button(&mut self, _: &mut Vec<InputEvent>, code: u16, down: bool) {
+                    assert!(self.framed);
+                    assert_eq!((code, down), (BTN_LEFT, true));
+                    self.expect_report(46);
+                }
+            }
+            rx.set_nonblocking(true).unwrap();
+            dev.pointer = Box::new(Probe {
+                reader: rx.try_clone().unwrap(), target: (x, y, w, h), moved: false, framed: false,
+            });
+        } else {
+            dev.pointer = Box::new(UinputPointer::default());
+        }
+        let mut tuning = DesktopInputTuning::default();
+        tuning.set_binding(0, 0, &[BTN_LEFT, 46, 29]);
+        dev.apply_input_tuning(&tuning);
+        dev.handle_motion(&MotionEvent {
+            display_id: "2".into(), action_event: 7, normalized_x: 0.5,
+            normalized_y: 0.75, ..Default::default()
+        });
+        dev.handle_controller_button(&ControllerButtonEvent {
+            hand_side: SideType::KSideLeft as i32, active: true, state: CONTROLLER_BUTTON_MASKS[0],
+            ..Default::default()
+        }, false);
+        assert_eq!(dev.pointer_buttons, 1);
+        drop(dev);
+        let mut buf = Vec::new();
+        rx.read_to_end(&mut buf).unwrap();
+        if native {
+            assert!(buf.is_empty(), "expected exactly the reports read by the probe");
+        } else {
+            let norm = |p: u32, extent: u32| (p as f32 / extent as f32 * ABS_MAX as f32) as i32;
+            assert_eq!(decode_reports(&buf).collect::<Vec<_>>(), [
+                (EV_KEY, 29, 1), syn,
+                (EV_ABS, ABS_X, norm(x, w)), (EV_ABS, ABS_Y, norm(y, h)), syn,
+                (EV_KEY, 46, 1), syn, (EV_KEY, BTN_LEFT, 1), syn,
+            ]);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn keyboard_respects_mouse_drag_and_forgets_cancelled_or_rescaled_rays() {
+    let (mut dev, ops) = niri_test_device();
+    let hover = MotionEvent {
+        display_id: "1".into(), action_event: 7, normalized_x: 0.25,
+        normalized_y: 0.6, ..Default::default()
+    };
+    let tap = |dev: &mut VirtualInputDevice| {
+        for down in [true, false] {
+            dev.handle_input_device(&key_event(InputDeviceType::KInputDeviceKeyboardUInput, 30, down));
+            assert_eq!(dev.keyboard_owned(30), down);
+        }
+    };
+    dev.handle_motion(&hover);
+    for (btn, down) in [(1, true), (2, true), (1, false), (2, false)] {
+        dev.handle_input_device(&key_event(InputDeviceType::KInputDeviceMouse, btn, down));
+        tap(&mut dev);
+        assert_eq!(ops.lock().unwrap().len(), usize::from(btn == 2 && !down));
+    }
+    dev.set_controller_binding(0, 0, true); // native X maps to right button
+    ops.lock().unwrap().clear();
+    tap(&mut dev);
+    assert!(ops.lock().unwrap().is_empty());
+    dev.release_buttons();
+    tap(&mut dev);
+    assert!(ops.lock().unwrap().is_empty());
+    dev.handle_motion(&hover);
+    dev.set_display_stream_x_scale("1", 1200, 16);
+    tap(&mut dev);
+    assert!(ops.lock().unwrap().is_empty());
+    dev.handle_motion(&hover);
+    dev.rects.get_mut("DP-1").unwrap().x = -250;
+    dev.bounds = LayoutBounds::from_rects(&dev.rects);
+    let (x, y, w, h) = dev.mapped_aim("1", dev.unpad_x("1", 0.25), 0.6).unwrap();
+    tap(&mut dev);
+    assert_eq!(*ops.lock().unwrap(), [PointerOp::Absolute(x, y, w, h)]);
+    dev.set_cursor_policy(CursorPolicy::Always);
+    tap(&mut dev);
+    assert_eq!(ops.lock().unwrap().len(), 1);
 }
