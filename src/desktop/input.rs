@@ -1420,7 +1420,7 @@ pub struct VirtualInputDevice {
     touch: Option<Touchscreen>,
     touch_target: Option<(String, String)>,
     /// Press-and-hold gesture recogniser for the headset pointer (`None` = no press).
-    press: Option<(Press, Instant, f32, f32)>,
+    press: Option<(Press, Instant, f32, f32, String)>,
     /// Buttons actually sent to the pointer, including raw mouse/multi-motion
     /// paths which do not go through the headset press recogniser.
     pointer_buttons: u8,
@@ -2005,7 +2005,8 @@ impl VirtualInputDevice {
         if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
             return;
         }
-        let dragging = self.press.is_some_and(|(p, ..)| p == Press::LeftDown)
+        let dragging = self.press.as_ref().is_some_and(|(p, ..)| *p == Press::LeftDown)
+            || (self.pointer.native() && self.pointer_buttons != 0 && self.click_release.is_none())
             || self.controller_held.iter().flatten().any(|v| {
                 v.iter().any(|code| (BTN_LEFT..=BTN_MIDDLE).contains(code))
             });
@@ -2297,7 +2298,7 @@ impl VirtualInputDevice {
                 for (touch,_) in self.kde_touch.iter_mut().flat_map(|m|m.values_mut()) {touch.report(3,None);}
             }
             self.ax_held |= bit;
-            if self.press.is_some_and(|(p,..)|p==Press::Pending) {self.press=None;}
+            if self.press.as_ref().is_some_and(|(p,..)|*p==Press::Pending) {self.press=None;}
         } else {self.ax_held &= !bit;}
         // Never replay a failed gesture.
         let (sx, sy) = if self.flick[side].allow_scroll() { (hx, vy) } else { (0., 0.) };
@@ -2452,9 +2453,16 @@ impl VirtualInputDevice {
             }
             return;
         }
-        let pending = self.press.is_some_and(|(p, ..)| p == Press::Pending);
-        let within_slop = self.press.is_some_and(|(_, started, sx, sy)| {
-            !beyond_slop(now.saturating_duration_since(started), x - sx, y - sy)
+        let pending = self.press.as_ref().is_some_and(|(p, ..)| *p == Press::Pending);
+        // Identical normalized coordinates on different outputs are different
+        // desktop points. Reject invalid native moves before committing a drag.
+        let native = self.pointer.native();
+        if native && action == 2 && self.mapped_aim(id, x, y).is_none() {
+            return;
+        }
+        let within_slop = self.press.as_ref().is_some_and(|(_, started, sx, sy, origin)| {
+            (!native || origin.as_str() == id || self.mapped_aim(id, x, y).is_none())
+                && !beyond_slop(now.saturating_duration_since(*started), x - sx, y - sy)
         });
         if pending && within_slop && matches!(action, 1 | 2) {
             if action == 1 {
@@ -2472,7 +2480,7 @@ impl VirtualInputDevice {
             return;
         }
         match action {
-            0 => self.press_begin(now, x, y),
+            0 => self.press_begin(now, x, y, id),
             1 => self.press_end(now),
             _ => {}
         }
@@ -2513,18 +2521,18 @@ impl VirtualInputDevice {
     /// Pointer went down. The button is chosen when the intent is known: a quick tap or a
     /// drag is the left button, a press that is held without moving and then released is the
     /// right button.
-    fn press_begin(&mut self, now: Instant, x: f32, y: f32) {
+    fn press_begin(&mut self, now: Instant, x: f32, y: f32, id: &str) {
         // A second down without an up in between: keep whatever the host already sees.
         if self.press.is_some() {
             return;
         }
-        self.press = Some((Press::Pending, now, x, y));
+        self.press = Some((Press::Pending, now, x, y, id.to_owned()));
     }
 
     /// Resolve a pending press to a held left button once the pointer actually moves,
     /// i.e. the gesture turned out to be a click or a drag rather than a long press.
     fn commit_left(&mut self) {
-        if self.press.is_some_and(|(p, ..)| p == Press::Pending) {
+        if self.press.as_ref().is_some_and(|(p, ..)| *p == Press::Pending) {
             self.emit(EV_KEY, BTN_LEFT, 1);
             if let Some((p, ..)) = self.press.as_mut() {
                 *p = Press::LeftDown;
@@ -4171,6 +4179,45 @@ fn joystick_scroll_tracks_latest_hover_after_click_and_while_scrolling() {
         ops.lock().unwrap()[0],
         PointerOp::Absolute(aim_d1.0, aim_d1.1, aim_d1.2, aim_d1.3)
     );
+}
+
+#[cfg(test)]
+#[test]
+fn niri_cross_output_drag_commits_even_at_same_normalized_point() {
+    let (mut dev, ops) = niri_test_device();
+    let event = |id: &str, action_event| MotionEvent {
+        display_id: id.into(), action_event, normalized_x: 0.5,
+        normalized_y: 0.5, ..Default::default()
+    };
+    let destination = dev.mapped_aim("2", 0.5, 0.5).unwrap();
+    dev.handle_motion(&event("1", 0));
+    dev.handle_motion(&event("retired", 2));
+    assert_eq!(dev.pointer_buttons, 0);
+    dev.handle_motion(&event("2", 2));
+    assert_eq!(dev.pointer_buttons, 1);
+    dev.handle_motion(&event("2", 7));
+    assert_eq!(ops.lock().unwrap().last(),
+        Some(&PointerOp::Absolute(destination.0, destination.1, destination.2, destination.3)));
+    dev.handle_motion(&event("2", 1));
+    assert_eq!(dev.pointer_buttons, 0);
+    assert!(dev.click_release.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn niri_held_mouse_passive_hover_tracks_across_outputs_without_repress() {
+    let (mut dev, ops) = niri_test_device();
+    dev.emit(EV_KEY, BTN_LEFT, 1);
+    let destination = dev.mapped_aim("2", 0.25, 0.75).unwrap();
+    dev.handle_motion(&MotionEvent {
+        display_id: "2".into(), action_event: 7, normalized_x: 0.25,
+        normalized_y: 0.75, ..Default::default()
+    });
+    assert_eq!(*ops.lock().unwrap(),
+        [PointerOp::Absolute(destination.0, destination.1, destination.2, destination.3)]);
+    assert_eq!(dev.pointer_buttons, 1);
+    dev.release_buttons();
+    assert_eq!(dev.pointer_buttons, 0);
 }
 
 #[cfg(test)]
