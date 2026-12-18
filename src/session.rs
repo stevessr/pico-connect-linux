@@ -2192,13 +2192,16 @@ impl PeerSession {
                     }
                 }
                 _ = joystick_scroll_tick.tick(),
-                    if (self.input.joystick_scroll_active() || self.input.click_release_pending())
-                        && self.active_vr.is_none()
-                        && !self.active_desktop.is_empty()
-                        && !self.pch_requested_by_pc =>
+                    if self.input.pointer_release_pending()
+                        || (self.input.joystick_scroll_active() && self.active_vr.is_none()
+                            && !self.active_desktop.is_empty() && !self.pch_requested_by_pc) =>
                 {
+                    // Release deadlines must still run during a stream or
+                    // input-mode transition, even if scrolling is suspended.
                     self.input.tick_click_release();
-                    self.input.tick_joystick_scroll();
+                    if self.active_vr.is_none() && !self.active_desktop.is_empty() && !self.pch_requested_by_pc {
+                        self.input.tick_joystick_scroll();
+                    }
                 }
                 _ = cursor_style_tick.tick(),
                     if self.cursor_observer.is_some()
@@ -7403,8 +7406,9 @@ impl PeerSession {
             }
         }
         if stopped_any && self.active_desktop.is_empty() {
-            // The input timer is now disabled, so retire any held stick click here.
-            self.input.reset_joystick_scroll();
+            // With no desktop left the input timer stops. Release any grab
+            // now; retiring just one output does not recreate the pointer.
+            self.input.pause_desktop_pointer();
             self.pch_keyboard_pending.clear();
             self.keyboard_sources.clear();
             self.input.release_headset_keys();
@@ -7430,7 +7434,7 @@ impl PeerSession {
             st.desktop_telemetry = None;
             st.host_desktop_encoders.clear();
         });
-        self.input.reset_joystick_scroll();
+        self.input.pause_desktop_pointer();
         self.input.clear_all_display_stream_x_scales();
         if let Some(ch) = self.desktop_event_channel.take() {
             self.channel_roles.remove(&ch);
