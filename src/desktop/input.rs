@@ -1077,7 +1077,6 @@ struct DesktopStickFocus {
     motion_ms: [i64; 3],
     /// Centered per the last independent sample, not a value recovered from a view event.
     centered: [Option<bool>; 2],
-    needs_center: [bool; 2],
     streams: Option<std::collections::HashSet<String>>,
 }
 
@@ -2461,41 +2460,47 @@ impl VirtualInputDevice {
                     self.joystick.scrolling = false;
                     self.sync();
                 }
-                self.stick_focus.needs_center[side] = self.stick_focus.centered[side] != Some(true);
                 let flick = &mut self.flick[side];
                 flick.phase = FlickPhase::WaitForCenter;
                 flick.last_source = None;
                 flick.blocked |= flick.buttons & CONTROLLER_BUTTON_MASKS[STICK_CLICK];
                 self.set_controller_binding(side, STICK_CLICK, false);
-            } else if self.stick_focus.centered[side] == Some(true) {
-                // A change-driven controller need not report center again.
-                // Prime a new gesture, never continue a stroke from the old panel.
-                self.flick[side].phase = FlickPhase::Ready(FlickTime {
-                    received: Instant::now(), source_ms: 0,
-                });
+            } else {
+                self.flick[side].phase = match self.stick_focus.centered[side] {
+                    // A change-driven controller need not report center again.
+                    Some(true) => FlickPhase::Ready(FlickTime {
+                        received: Instant::now(), source_ms: 0,
+                    }),
+                    // Resume ordinary scrolling, not a shortcut begun outside.
+                    Some(false) => FlickPhase::Scroll,
+                    None => FlickPhase::WaitForCenter,
+                };
             }
         }
     }
 
-    fn observe_stick_ray(&mut self, ev: &MotionEvent, x: f32, seam_exit: bool) {
+    fn observe_stick_ray(&mut self, ev: &MotionEvent, x: f32, axis_report: bool) {
         let side = controller_ray_side(ev);
-        if side.is_none() && ev.device_id != 0 {
-            return; // Bare hands and physical mouse events cannot identify a controller ray.
+        if side.is_none() && (ev.device_id != 0 || axis_report) {
+            return; // Bare hands and ordinary wheels do not identify a controller ray.
         }
-        let no_contact = seam_exit || matches!(ev.action_event, 4 | 10);
-        if !no_contact && !matches!(ev.action_event, 0 | 2 | 7 | 9) {
-            return; // A normal view UP does not imply that panel focus has left.
+        let no_contact = matches!(ev.action_event, 4 | 10);
+        if !no_contact && !axis_report && !matches!(ev.action_event, 0 | 2 | 7 | 9) {
+            return; // A view UP alone does not imply that panel focus has left.
         }
-        let stream_ok = self.stick_focus.streamed(&ev.display_id);
         let coordinates_ok = (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&ev.normalized_y);
-        let hit = !no_contact
-            && stream_ok
-            && coordinates_ok
-            && self.outputs.contains_key(&ev.display_id)
-            && (!self.pointer.native() || self.mapped_aim(&ev.display_id, x, ev.normalized_y).is_some());
-        if !hit && !no_contact && side.is_none() && ev.display_id.is_empty() && coordinates_ok {
-            return; // No positive evidence of a miss on legacy devices with no target id.
+        let stream_ok = self.stick_focus.streams.as_ref().map_or_else(
+            || self.outputs.contains_key(&ev.display_id),
+            |ids| ids.contains(&ev.display_id),
+        );
+        if axis_report && (!stream_ok || !coordinates_ok || (x == 0.0 && ev.normalized_y == 0.0)) {
+            return; // A delta-only scroll is never a hit, a miss, or a focus transition.
         }
+        if !no_contact && ev.display_id.is_empty() && coordinates_ok {
+            return; // Missing target metadata is not a departure.
+        }
+        // Headset panel focus is independent of whether the compositor has mapped its output yet.
+        let hit = !no_contact && stream_ok && coordinates_ok;
         let before = [0, 1].map(|side| self.stick_focus.outside(side));
         let slot = side.unwrap_or(2);
         if ev.timestamp_ms > 0 && ev.timestamp_ms < self.stick_focus.motion_ms[slot] {
@@ -2585,12 +2590,7 @@ impl VirtualInputDevice {
         let centered = (ev.active && ev.joystick_x.is_finite() && ev.joystick_y.is_finite())
             .then_some(ev.joystick_x.abs().max(ev.joystick_y.abs()) <= 0.18);
         self.stick_focus.centered[side] = centered;
-        if outside {
-            self.stick_focus.needs_center[side] = centered != Some(true);
-        } else if centered == Some(true) {
-            self.stick_focus.needs_center[side] = false;
-        }
-        let stick_active = ev.active && !outside && !self.stick_focus.needs_center[side];
+        let stick_active = ev.active && !outside;
         let swapped = self.joystick.profiles[side].swap_axes.unwrap_or(legacy_10_6_6);
         let (hx, vy) = map_joystick_axes(ev.joystick_x, ev.joystick_y, swapped);
         if ev.active
@@ -2909,10 +2909,11 @@ impl VirtualInputDevice {
         }
         let x = self.unpad_x(&ev.display_id, ev.normalized_x);
         if let Some((axis, steps)) = scroll_motion(ev.action_event, ev.axis_type, ev.axis_value) {
+            // Some versions send the next positioned scroll instead of HOVER_ENTER.
+            self.observe_stick_ray(ev, x, true);
             if let Some(side) = controller_ray_side(ev)
                 && (self.stick_focus.outside(side)
                     || (ev.timestamp_ms > 0 && ev.timestamp_ms < self.stick_focus.motion_ms[side])
-                    || (self.stick_focus.needs_center[side] && self.stick_focus.centered[side].is_some())
                     || (!ev.display_id.is_empty() && !self.stick_focus.streamed(&ev.display_id)))
             {
                 return;
@@ -2922,6 +2923,9 @@ impl VirtualInputDevice {
             if self.outputs.contains_key(&ev.display_id)
                 || ev.display_id.is_empty()
                 || !self.pointer.native()
+                || controller_ray_side(ev).is_some_and(|side| {
+                    self.stick_focus.aimed_position(side).is_some()
+                })
             {
                 let has_pos = (0.0..=1.0).contains(&x)
                     && (0.0..=1.0).contains(&ev.normalized_y)
@@ -2944,11 +2948,6 @@ impl VirtualInputDevice {
         self.observe_stick_ray(ev, x, false);
         self.trace_controller_seam_motion(ev, x);
         if self.route_controller_seam(ev, x) {
-            if ev.action_event == 1 && self.native_seam.owner.is_some_and(|owner| {
-                owner.deadline.is_some() && controller_ray_side(ev) == Some(owner.side)
-            }) {
-                self.observe_stick_ray(ev, x, true);
-            }
             return;
         }
         match ev.action_event {
@@ -5498,7 +5497,7 @@ pub(crate) fn niri_input_fixture() -> VirtualInputDevice {
 
 #[cfg(test)]
 #[test]
-fn stick_focus_preserves_other_hand_and_requires_center_after_a_held_exit() {
+fn stick_focus_preserves_other_hand_and_resumes_in_panel_without_center() {
     use SideType::{KSideLeft as L, KSideRight as R};
     let (mut dev, ops) = niri_test_device();
     stick_ray(&mut dev, 1, "2", 9, 0.25);
@@ -5520,9 +5519,7 @@ fn stick_focus_preserves_other_hand_and_requires_center_after_a_held_exit() {
 
     stick_ray(&mut dev, 0, "2", 9, 0.7);
     stick_report(&mut dev, L, -0.95, 0, 12);
-    assert!(dev.joystick.left.is_none(), "do not revive the deflection across the gap");
-    stick_report(&mut dev, L, 0.0, 0, 13);
-    stick_report(&mut dev, L, -0.95, 0, 14);
+    assert!(dev.joystick.left.is_some(), "a fresh in-panel report must scroll without a center packet");
     dev.tick_joystick_scroll();
     assert_eq!(dev.joystick.active_hand, Some(0));
 
@@ -5629,6 +5626,48 @@ fn stick_focus_gates_tagged_axis_without_swallowing_the_raw_mouse_wheel() {
     stick_ray(&mut dev, 0, "1", 9, 0.5);
     dev.handle_motion(&axis(100001)); // An axis-only headset has no analog-center packet.
     assert!(ops.lock().unwrap().iter().any(|op| matches!(op, PointerOp::Scroll { .. })));
+}
+
+#[cfg(test)]
+#[test]
+fn stick_focus_recovers_from_a_positioned_axis_report_without_hover_enter() {
+    use SideType::KSideLeft as L;
+    let (mut dev, ops) = niri_test_device();
+    let ids = ["1".to_string(), "2".to_string()];
+    dev.set_stick_streams(ids.iter());
+    dev.handle_motion(&MotionEvent {
+        device_id: 100001, display_id: "1".into(), action_event: 10, timestamp_ms: 20,
+        ..Default::default()
+    });
+    stick_report(&mut dev, L, -0.9, 0, 21);
+    let axis = |timestamp_ms, x, y| MotionEvent {
+        device_id: 100001, display_id: "2".into(), action_event: 8,
+        axis_type: 9, axis_value: 1, timestamp_ms, normalized_x: x, normalized_y: y,
+        ..Default::default()
+    };
+    dev.handle_motion(&axis(19, 0.5, 0.6)); // stale positioned report
+    dev.handle_motion(&axis(22, 0.0, 0.0)); // delta only, not a new hit
+    assert!(ops.lock().unwrap().is_empty());
+    dev.handle_motion(&axis(23, 0.5, 0.6));
+    assert!(ops.lock().unwrap().iter().any(|op| matches!(op, PointerOp::Scroll { .. })));
+    assert!(!dev.stick_focus.outside(0));
+}
+
+#[cfg(test)]
+#[test]
+fn stick_focus_does_not_mute_active_stream_without_an_output_mapping() {
+    use SideType::KSideLeft as L;
+    let (mut dev, _) = niri_test_device();
+    let id = "awaiting-layout".to_string();
+    dev.set_stick_streams([&id].into_iter());
+    stick_ray(&mut dev, 0, &id, 9, 0.5);
+    stick_report(&mut dev, L, -0.9, 0, 1);
+    assert!(dev.joystick_scroll_active());
+    stick_ray(&mut dev, 0, "", 7, 0.5); // missing metadata, not evidence of departure
+    stick_report(&mut dev, L, -0.9, 0, 2);
+    assert!(dev.joystick_scroll_active());
+    stick_ray(&mut dev, 0, &id, 10, 0.5);
+    assert!(!dev.joystick_scroll_active());
 }
 
 #[cfg(test)]

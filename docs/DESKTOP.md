@@ -24,8 +24,9 @@ In **Streaming → Desktop**, set the default target per display. Use **Display 
 | Bluetooth keyboard paired to the headset | The stock 10.6.6 desktop does not forward ordinary physical keys; pair the keyboard directly with the PC |
 
 On the streamed desktop, a controller's thumbstick scroll, flick shortcuts, and
-mapped stick click stop when its ray leaves a screen. A held tilt must return to
-center before it can act again; a held click must be released and pressed again.
+mapped stick click stop when its ray leaves a screen. Scrolling resumes on the next
+in-screen stick report, without a separate center report. A shortcut cannot span
+the gap, and a stick button held across it must be released before it can click again.
 The other controller can keep working if it still points at a streamed screen.
 Older headsets without ray information, and ordinary mouse wheels, keep their
 existing behavior. This does not change VR input or controller trigger drags.

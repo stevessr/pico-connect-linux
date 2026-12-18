@@ -8955,7 +8955,7 @@ mod refresh_cap_tests {
         session.handle_switch_channel(1, controls(KSideRight, -0.9)).await.unwrap();
         assert!(!session.input.joystick_scroll_active());
         session.handle_switch_channel(1, ray(100002, "1", 9)).await.unwrap();
-        session.handle_switch_channel(1, controls(KSideRight, 0.0)).await.unwrap();
+        // A change-driven stick may not send a separate center report after re-entry.
         session.handle_switch_channel(1, controls(KSideRight, -0.9)).await.unwrap();
         assert!(session.input.joystick_scroll_active());
         session.stop_desktop_video_only(None);
