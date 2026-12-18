@@ -1648,6 +1648,12 @@ impl VirtualInputDevice {
         }) {
             self.last_aim = None;
         }
+        if self.pointer.native() && self.press.as_ref().is_some_and(|(state, _, _, _, id)| {
+            *state == Press::Pending && previous_outputs.get(id) != self.outputs.get(id)
+        }) {
+            // A reused display id is not the screen on which this press started.
+            self.press = None;
+        }
         self.stream_x_scales
             .retain(|id, _| self.outputs.get(id).is_some() && previous_outputs.get(id) == self.outputs.get(id));
         let backend = super::backend::primary();
@@ -2005,8 +2011,23 @@ impl VirtualInputDevice {
         if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
             return;
         }
+        let native = self.pointer.native();
+        if native && let Some((Press::Pending, _, _, _, origin)) = &self.press {
+            // The first packet from another panel can be a hover rather than
+            // an ACTION_MOVE. Resolve it before aiming, so even Always mode
+            // doesn't move the still-uncommitted press to the destination.
+            if origin != id {
+                self.pointer_press(id, 2, x, y);
+            } else if self.mapped_aim(id, x, y).is_some() {
+                // Keep the latest ray for independent wheel handling without
+                // moving the cursor until the press has been classified.
+                self.last_aim = Some((id.to_owned(), x, y));
+            }
+            return;
+        }
+        let synthetic = self.click_release.map_or(0, |(code, _)| 1 << (code - BTN_LEFT));
         let dragging = self.press.as_ref().is_some_and(|(p, ..)| *p == Press::LeftDown)
-            || (self.pointer.native() && self.pointer_buttons != 0 && self.click_release.is_none())
+            || (native && self.pointer_buttons & !synthetic != 0)
             || self.controller_held.iter().flatten().any(|v| {
                 v.iter().any(|code| (BTN_LEFT..=BTN_MIDDLE).contains(code))
             });
@@ -2045,6 +2066,14 @@ impl VirtualInputDevice {
     }
 
     fn mapped_aim(&self, id: &str, x: f32, y: f32) -> Option<(u32, u32, u32, u32)> {
+        // Out-of-range values can be sent as position sentinels. The layout
+        // mapper clamps for uinput compatibility; a native drag must not jump
+        // to an output edge on a packet that carries no usable position.
+        if self.pointer.native()
+            && (!(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y))
+        {
+            return None;
+        }
         let output = self.outputs.get(id)?;
         point_with_bounds(&self.rects, self.bounds, output, x, y)
     }
@@ -2441,8 +2470,13 @@ impl VirtualInputDevice {
 
     fn pointer_press(&mut self, id: &str, action: i32, x: f32, y: f32) {
         let now = input_now();
-        // A new press must not overlap the previous click's release.
+        let native = self.pointer.native();
         if action == 0 {
+            if native && (self.press.is_some() || self.mapped_aim(id, x, y).is_none()) {
+                // A duplicate DOWN or an invalid target must not retarget a grab.
+                return;
+            }
+            // A new press must not overlap the previous click's release.
             self.flush_click_release(None);
         }
         // A pointer press while A / X is held is the headset's select for that button: the
@@ -2453,28 +2487,49 @@ impl VirtualInputDevice {
             }
             return;
         }
-        let pending = self.press.as_ref().is_some_and(|(p, ..)| *p == Press::Pending);
-        // Identical normalized coordinates on different outputs are different
-        // desktop points. Reject invalid native moves before committing a drag.
-        let native = self.pointer.native();
-        if native && action == 2 && self.mapped_aim(id, x, y).is_none() {
-            return;
-        }
-        let within_slop = self.press.as_ref().is_some_and(|(_, started, sx, sy, origin)| {
-            (!native || origin.as_str() == id || self.mapped_aim(id, x, y).is_none())
-                && !beyond_slop(now.saturating_duration_since(*started), x - sx, y - sy)
-        });
-        if pending && within_slop && matches!(action, 1 | 2) {
-            if action == 1 {
-                self.press_end(now);
+        if let Some((Press::Pending, started, sx, sy, origin)) = &self.press {
+            if native && self.mapped_aim(id, x, y).is_none() {
+                // An invalid MOVE is ignorable; an invalid UP cancels a press
+                // not yet sent to the host, rather than clicking at stale XY.
+                if action == 1 {
+                    self.press = None;
+                }
+                return;
             }
-            self.sync();
-            return;
-        }
-        // A press that just left the slop becomes a drag starting where it went down.
-        if pending && action == 2 {
-            self.commit_left();
-            self.sync();
+            // Identical normalized coordinates can be different desktop points.
+            let crossed = native && origin != id;
+            let within_slop = !crossed
+                && !beyond_slop(now.saturating_duration_since(*started), x - sx, y - sy);
+            if within_slop && matches!(action, 1 | 2) {
+                if action == 1 {
+                    if native && !self.restore_press_origin() {
+                        self.press = None;
+                        return;
+                    }
+                    self.press_end(now);
+                }
+                self.sync();
+                return;
+            }
+            if action == 2 || (crossed && action == 1) {
+                if native && !self.restore_press_origin() {
+                    self.press = None;
+                    return;
+                }
+                // Start the drag at the origin, before sending destination XY.
+                self.commit_left();
+                self.sync();
+                if action == 1 {
+                    // UP can be the first destination packet. Finish the
+                    // drag there, instead of synthesizing a click on that panel.
+                    if self.aim(id, x, y) {
+                        self.sync();
+                    }
+                    self.press_end(now);
+                    self.sync();
+                    return;
+                }
+            }
         }
         if !self.aim(id, x, y) && action != 1 {
             return;
@@ -2487,10 +2542,35 @@ impl VirtualInputDevice {
         self.sync();
     }
 
+    /// A wheel event can have moved the pointer while a click was still pending.
+    /// Re-establish a valid origin in a separate frame before submitting the button.
+    fn restore_press_origin(&mut self) -> bool {
+        let Some((Press::Pending, _, x, y, id)) = &self.press else {
+            return false;
+        };
+        if self.mapped_aim(id, *x, *y).is_none() {
+            return false;
+        }
+        if self.last_aim.as_ref().is_some_and(|(last_id, last_x, last_y)| {
+            last_id == id && last_x == x && last_y == y
+        }) {
+            return true;
+        }
+        let (id, x, y) = (id.clone(), *x, *y);
+        if !self.aim(&id, x, y) {
+            return false;
+        }
+        self.sync();
+        true
+    }
+
     /// Press `code` now (in its own input frame) and release it `CLICK_HOLD` later, from
     /// `flush_click_release`.
     fn click(&mut self, code: u16, now: Instant) {
         self.flush_click_release(None);
+        if self.pointer_buttons & (1 << (code - BTN_LEFT)) != 0 {
+            return;
+        }
         self.emit(EV_KEY, code, 1);
         self.sync();
         self.click_release = Some((code, now + CLICK_HOLD));
@@ -2507,6 +2587,12 @@ impl VirtualInputDevice {
         self.click_release = None;
         self.emit(EV_KEY, code, 0);
         self.sync();
+    }
+
+    fn finish_click_before_mouse_down(&mut self, code: u16) {
+        if self.click_release.is_some_and(|(button, _)| button == code) {
+            self.flush_click_release(None);
+        }
     }
 
     /// Whether a click still waits for its button release (drive `tick_click_release`).
@@ -2588,18 +2674,25 @@ impl VirtualInputDevice {
                     return;
                 }
             }
+            let action = MultiMotionActionMasked::try_from(ev.action_masked).ok();
+            let btn = match ev.buttons.unwrap_or(1) {
+                2 => BTN_RIGHT,
+                4 => BTN_MIDDLE,
+                _ => BTN_LEFT,
+            };
+            if matches!(action, Some(
+                MultiMotionActionMasked::KMultiMotionActionDown
+                | MultiMotionActionMasked::KMultiMotionActionButtonPress
+            )) {
+                self.finish_click_before_mouse_down(btn);
+            }
             if !self.aim(&ev.display_id, x, p.y_norm) && !matches!(ev.action_masked, 1 | 12) {
                 return;
             }
 
-            match MultiMotionActionMasked::try_from(ev.action_masked).ok() {
+            match action {
                 Some(MultiMotionActionMasked::KMultiMotionActionDown)
                 | Some(MultiMotionActionMasked::KMultiMotionActionButtonPress) => {
-                    let btn = match ev.buttons.unwrap_or(1) {
-                        2 => BTN_RIGHT,
-                        4 => BTN_MIDDLE,
-                        _ => BTN_LEFT,
-                    };
                     self.emit(EV_KEY, btn, 1);
                 }
                 Some(MultiMotionActionMasked::KMultiMotionActionUp)
@@ -2694,6 +2787,15 @@ impl VirtualInputDevice {
                     }
                     return;
                 }
+                let btn = match ev.keycode {
+                    1 | 272 => Some(BTN_LEFT),
+                    2 | 273 => Some(BTN_RIGHT),
+                    3 | 274 => Some(BTN_MIDDLE),
+                    _ => None,
+                };
+                if ev.down && let Some(btn) = btn {
+                    self.finish_click_before_mouse_down(btn);
+                }
                 if let Some(rel) = ev
                     .relative
                     .as_ref()
@@ -2708,16 +2810,8 @@ impl VirtualInputDevice {
                 } else if let Some(abs) = &ev.absolute {
                     self.move_abs_norm(abs.x, abs.y);
                 }
-                if ev.keycode > 0 {
-                    let btn = match ev.keycode {
-                        1 | 272 => Some(BTN_LEFT),
-                        2 | 273 => Some(BTN_RIGHT),
-                        3 | 274 => Some(BTN_MIDDLE),
-                        _ => None,
-                    };
-                    if let Some(btn) = btn {
-                        self.emit(EV_KEY, btn, if ev.down { 1 } else { 0 });
-                    }
+                if let Some(btn) = btn {
+                    self.emit(EV_KEY, btn, if ev.down { 1 } else { 0 });
                 }
                 self.sync();
             }
@@ -4218,6 +4312,229 @@ fn niri_held_mouse_passive_hover_tracks_across_outputs_without_repress() {
     assert_eq!(dev.pointer_buttons, 1);
     dev.release_buttons();
     assert_eq!(dev.pointer_buttons, 0);
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NativeDragOp {
+    Aim(u32, u32, u32, u32),
+    Key(u16, bool),
+    Frame,
+}
+
+#[cfg(test)]
+fn trace_native_drag(dev: &mut VirtualInputDevice) -> std::sync::Arc<std::sync::Mutex<Vec<NativeDragOp>>> {
+    struct Trace(std::sync::Arc<std::sync::Mutex<Vec<NativeDragOp>>>);
+    impl PointerBackend for Trace {
+        fn native(&self) -> bool { true }
+        fn absolute_norm(&mut self, _: &mut Vec<InputEvent>, _: f32, _: f32) { unreachable!() }
+        fn absolute(&mut self, _: &mut Vec<InputEvent>, x: u32, y: u32, w: u32, h: u32) {
+            self.0.lock().unwrap().push(NativeDragOp::Aim(x, y, w, h));
+        }
+        fn relative(&mut self, _: &mut Vec<InputEvent>, _: f64, _: f64) { unreachable!() }
+        fn button(&mut self, _: &mut Vec<InputEvent>, code: u16, down: bool) {
+            self.0.lock().unwrap().push(NativeDragOp::Key(code, down));
+        }
+        fn scroll(&mut self, _: &mut Vec<InputEvent>, _: bool, _: f64, _: bool) { unreachable!() }
+        fn frame(&mut self) { self.0.lock().unwrap().push(NativeDragOp::Frame); }
+    }
+    let ops = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    dev.pointer = Box::new(Trace(ops.clone()));
+    ops
+}
+
+#[cfg(test)]
+fn native_drag_trace(ops: &std::sync::Mutex<Vec<NativeDragOp>>) -> Vec<NativeDragOp> {
+    ops.lock().unwrap().clone()
+}
+
+#[cfg(test)]
+fn native_drag_motion(id: &str, action_event: i32, normalized_x: f32) -> MotionEvent {
+    MotionEvent {
+        display_id: id.into(),
+        action_event,
+        normalized_x,
+        normalized_y: 0.5,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_drag_crossing_hover_keeps_origin_and_button_order_on_round_trip() {
+    use NativeDragOp::*;
+    use crate::proto::ps_rpc::pico_connect::{MultiMotionPointer, TouchEvent};
+
+    for cursor in [CursorPolicy::OnInput, CursorPolicy::Always] {
+        let (mut dev, _) = niri_test_device();
+        let ops = trace_native_drag(&mut dev);
+        dev.set_cursor_policy(cursor);
+        // Different logical sizes (portrait and scaled landscape) plus stream padding.
+        dev.set_display_stream_x_scale("1", 1200, 16);
+        let from_x = dev.pad_x("1", 0.5);
+        let aim = |id| {
+            let (x, y, w, h) = dev.mapped_aim(id, 0.5, 0.5).unwrap();
+            Aim(x, y, w, h)
+        };
+        let (from, to, back) = (aim("1"), aim("2"), aim("1"));
+        dev.handle_motion(&native_drag_motion("1", 0, from_x));
+        // Passive local jitter and a duplicate DOWN must not retarget the grab.
+        dev.handle_motion(&native_drag_motion("1", 7, from_x + 0.001));
+        dev.handle_motion(&native_drag_motion("2", 0, 0.5));
+        dev.handle_motion(&native_drag_motion("2", 2, -1.0));
+        dev.handle_motion(&native_drag_motion("2", 2, f32::NAN));
+        dev.handle_motion(&native_drag_motion("retired", 2, 0.5));
+        assert_eq!(native_drag_trace(&ops), [from.clone(), Frame]);
+        // The next screen may start reporting hover, rather than a contact MOVE.
+        dev.handle_multi_motion(&MultiMotionEvent {
+            display_id: "2".into(),
+            action_masked: 9,
+            pointers: vec![MultiMotionPointer {
+                x_norm: 0.5,
+                y_norm: 0.5,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        dev.handle_touch(&MultipleTouchEvent {
+            display_id: "1".into(),
+            events: vec![TouchEvent {
+                event_type: TouchEventType::KTouchEventTypeHover as i32,
+                pos_x: from_x,
+                pos_y: 0.5,
+                ..Default::default()
+            }],
+        });
+        dev.handle_motion(&native_drag_motion("retired", 1, f32::NAN));
+        assert_eq!(native_drag_trace(&ops), [
+            from.clone(), Frame, from, Frame, Key(BTN_LEFT, true), Frame, to, Frame, back, Frame,
+            Key(BTN_LEFT, false), Frame,
+        ]);
+        assert_eq!(dev.pointer_buttons, 0);
+        assert!(dev.press.is_none() && !dev.click_release_pending());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_drag_synthesized_right_click_does_not_mask_held_mouse_left() {
+    use NativeDragOp::*;
+    let (mut dev, _) = niri_test_device();
+    let ops = trace_native_drag(&mut dev);
+    let now = input_now();
+    dev.click(BTN_RIGHT, now);
+    dev.handle_input_device(&key_event(InputDeviceType::KInputDeviceMouse, 1, true));
+    ops.lock().unwrap().clear();
+    dev.handle_motion(&native_drag_motion("2", 7, 0.5));
+    let (x, y, w, h) = dev.mapped_aim("2", 0.5, 0.5).unwrap();
+    assert_eq!(native_drag_trace(&ops), [Aim(x, y, w, h), Frame]);
+    dev.flush_click_release(Some(now + CLICK_HOLD));
+    assert_eq!(dev.pointer_buttons, 1);
+    dev.handle_input_device(&key_event(InputDeviceType::KInputDeviceMouse, 1, false));
+    assert_eq!(dev.pointer_buttons, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn native_drag_pending_invalid_up_and_active_cancel_do_not_click() {
+    use NativeDragOp::*;
+    let (mut dev, _) = niri_test_device();
+    let ops = trace_native_drag(&mut dev);
+    dev.handle_motion(&native_drag_motion("1", 0, 0.5));
+    dev.handle_motion(&native_drag_motion("retired", 1, -1.0));
+    assert!(dev.press.is_none() && !dev.click_release_pending());
+    assert!(!native_drag_trace(&ops).iter().any(|op| matches!(op, Key(_, true))));
+
+    dev.handle_motion(&native_drag_motion("1", 0, 0.5));
+    dev.handle_motion(&native_drag_motion("2", 7, 0.5));
+    assert_eq!(dev.pointer_buttons, 1);
+    dev.handle_motion(&native_drag_motion("2", 3, 0.5));
+    assert!(dev.press.is_none() && !dev.click_release_pending());
+    assert_eq!(dev.pointer_buttons, 0);
+    ops.lock().unwrap().clear();
+    dev.handle_motion(&native_drag_motion("1", 7, 0.5));
+    dev.handle_motion(&native_drag_motion("1", 1, 0.5));
+    assert!(!native_drag_trace(&ops).iter().any(|op| matches!(op, Key(_, true))));
+}
+
+#[cfg(test)]
+#[test]
+fn native_drag_destination_up_can_complete_crossing_without_a_move() {
+    use NativeDragOp::*;
+    let (mut dev, _) = niri_test_device();
+    let ops = trace_native_drag(&mut dev);
+    let (x, y, w, h) = dev.mapped_aim("1", 0.5, 0.5).unwrap();
+    let (dx, dy, dw, dh) = dev.mapped_aim("2", 0.5, 0.5).unwrap();
+    dev.handle_motion(&native_drag_motion("1", 0, 0.5));
+    dev.handle_motion(&native_drag_motion("2", 1, 0.5));
+    assert_eq!(native_drag_trace(&ops), [
+        Aim(x, y, w, h), Frame, Key(BTN_LEFT, true), Frame,
+        Aim(dx, dy, dw, dh), Frame, Key(BTN_LEFT, false), Frame,
+    ]);
+    assert_eq!(dev.pointer_buttons, 0);
+    assert!(!dev.click_release_pending());
+}
+
+#[cfg(test)]
+#[test]
+fn native_drag_stationary_long_press_remains_right_click_at_origin() {
+    use NativeDragOp::*;
+    let (mut dev, _) = niri_test_device();
+    let ops = trace_native_drag(&mut dev);
+    dev.set_cursor_policy(CursorPolicy::Always);
+    let now = input_now();
+    let (x, y, w, h) = dev.mapped_aim("1", 0.5, 0.5).unwrap();
+    dev.handle_motion(&native_drag_motion("1", 0, 0.5));
+    TEST_NOW.with(|c| c.set(now + LONG_PRESS_MIN));
+    dev.handle_motion(&native_drag_motion("1", 7, 0.501));
+    dev.handle_motion(&native_drag_motion("retired", 7, 0.5));
+    dev.handle_motion(&native_drag_motion("1", 1, 0.5));
+    TEST_NOW.with(|c| c.set(now + LONG_PRESS_MIN + CLICK_HOLD));
+    dev.tick_click_release();
+    let actions: Vec<_> = ops.lock().unwrap().iter().filter(|op| **op != Frame).cloned().collect();
+    assert_eq!(actions, [
+        Aim(x, y, w, h), Aim(x, y, w, h), Key(BTN_RIGHT, true), Key(BTN_RIGHT, false),
+    ]);
+    assert_eq!(dev.pointer_buttons, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn native_drag_raw_mouse_down_finishes_same_button_click_before_taking_over() {
+    use NativeDragOp::*;
+    let (mut dev, _) = niri_test_device();
+    let ops = trace_native_drag(&mut dev);
+    let now = input_now();
+    for multi in [false, true] {
+        dev.click(BTN_LEFT, now);
+        if multi {
+            dev.handle_multi_motion(&MultiMotionEvent {
+                display_id: "1".into(),
+                action_masked: 11,
+                buttons: Some(1),
+                pointers: vec![crate::proto::ps_rpc::pico_connect::MultiMotionPointer {
+                    tool_type: 3,
+                    x_norm: 0.5,
+                    y_norm: 0.5,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+        } else {
+            dev.handle_input_device(&key_event(InputDeviceType::KInputDeviceMouse, 1, true));
+        }
+        dev.flush_click_release(Some(now + CLICK_HOLD));
+        assert_eq!(dev.pointer_buttons, 1);
+        let (x, y, w, h) = dev.mapped_aim("2", 0.5, 0.5).unwrap();
+        dev.handle_motion(&native_drag_motion("2", 7, 0.5));
+        assert_eq!(native_drag_trace(&ops).last(), Some(&Frame));
+        assert!(native_drag_trace(&ops).contains(&Aim(x, y, w, h)));
+        dev.handle_input_device(&key_event(InputDeviceType::KInputDeviceMouse, 1, false));
+        let keys: Vec<_> = ops.lock().unwrap().iter().filter(|op| matches!(op, Key(..))).cloned().collect();
+        assert_eq!(keys, [Key(BTN_LEFT, true), Key(BTN_LEFT, false), Key(BTN_LEFT, true), Key(BTN_LEFT, false)]);
+        assert_eq!(dev.pointer_buttons, 0);
+        ops.lock().unwrap().clear();
+    }
 }
 
 #[cfg(test)]

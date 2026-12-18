@@ -14,10 +14,16 @@ It is a compositor feature, not an effect applied to the captured streams.
 It does not keep a dropped window spanning outputs. Two existing outputs
 are sufficient; the native virtual-output creation experiment is separate.
 
-Hardware smoke check: with both streams open, drag left to right and back
-without releasing; check that each panel shows its part of the same window as
-it crosses. Release on the second output: the window should stay there and
-the mouse button should be up. Repeat with mixed scaling and a rotated
-screen; confirm disconnect cancels a held drag. Check wall-clock alignment
-separately: independent capture streams need not present the same frame at
-the same instant.
+Hardware smoke check on **stock niri**, with both streams open:
+
+1. Drag from the first output to the second and back without releasing, then
+   drop on the second output. The window should follow the pointer and stay on
+   the destination; the button should be up. No simultaneous preview of both
+   halves is required on stock niri.
+2. Repeat with different output scales and a rotated screen. Try a stationary
+   long press (right click), and then cancel or disconnect mid-drag (no button
+   remains held).
+3. With the optional cross-output compositor branch only, check that each
+   panel shows its part of the same moving window when it overlaps both.
+   Check presentation timing separately: independent capture streams need not
+   show the same frame at the same instant.
