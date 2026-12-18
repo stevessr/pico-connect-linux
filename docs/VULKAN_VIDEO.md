@@ -41,7 +41,7 @@ env PICO_VULKAN_VIDEO=$gpu target/release/pico-connect-linux --codec h264 --capt
 
 严格模式仅覆盖实际桌面串流，不接管测速、VR 或音频。日志 `Vulkan Video H.264 first AU queued` 仅代表首帧进入发送队列；还要在头显验证画面、旋转、延迟和断链重连。初始化或运行失败会报告错误并停止该路，不会换成 NVENC、CUDA 或 FFmpeg。去掉环境变量后重新启动恢复默认路径。
 
-采集优先使用线性 DMA-BUF；共享内存输入需要上传，可用 `PICO_NATIVE_DMABUF=0` 显式选择。Vulkan 着色器输出 BT.709 有限范围 NV12，设备内复制到双平面编码图像，通过信号量交给视频队列。仅回读压缩数据。首版固定 CBR、单参考帧、无 B 帧、每路单个在途编码任务。尚未接入动态码率、HEVC、HDR、跨 GPU 中转或 PipeWire 门户。此处“纯 Vulkan”指桌面像素转换和编码 API，不承诺绕过 GPU 内部硬编单元，也不表示应用其他模块不依赖 FFmpeg 或 NVENC。
+采集优先使用线性 DMA-BUF；共享内存输入需要上传，可用 `PICO_NATIVE_DMABUF=0` 显式选择。Vulkan 着色器输出 BT.709 有限范围 NV12，设备内复制到双平面编码图像，通过信号量交给视频队列。源图像按驱动访问/编码粒度与 AVC 宏块对齐，仅将画面外的右侧和底部补为有限范围黑色（Y=16、Cb/Cr=128）；画面尺寸和 SPS 裁剪不变。补边用一次初始化的常量缓冲区，仅回读压缩数据。固定 CBR 向驱动提供一秒名义 GOP/IDR 周期；需要恢复时仍可以提前插入 IDR。单参考帧、无 B 帧、每路单个在途编码任务。尚未接入动态码率、HEVC、HDR、跨 GPU 中转或 PipeWire 门户。此处“纯 Vulkan”指桌面像素转换和编码 API，不承诺绕过 GPU 内部硬编单元，也不表示应用其他模块不依赖 FFmpeg 或 NVENC。
 
 
 ## 验收条件

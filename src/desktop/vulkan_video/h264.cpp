@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -72,6 +73,68 @@ uint32_t align_up(uint32_t n, uint32_t granularity) {
     require(granularity && granularity <= 65536, "unexpected alignment");
     return (n + granularity - 1) / granularity * granularity;
 }
+
+// Allocate enough source texels for both the implementation's picture
+// access and encode-input granularity, including the AVC macroblock edge.
+// Keep codedExtent/SPS based on the *visible* dimensions.
+uint32_t input_alignment(uint32_t access, uint32_t encode) {
+    require(access && access <= 65536 && encode && encode <= 65536, "invalid video granularity");
+    const auto combined = std::lcm(std::lcm(uint64_t(access), uint64_t(encode)), uint64_t(16));
+    require(combined <= 65536, "unsupported combined video granularity");
+    return static_cast<uint32_t>(combined);
+}
+
+struct SourcePadding {
+    std::array<VkBufferImageCopy, 4> regions{};
+    uint32_t count{};
+    VkDeviceSize luma_bytes{}, total_bytes{};
+};
+
+constexpr SourcePadding source_padding(VkExtent2D visible, VkExtent2D input) {
+    SourcePadding plan{};
+    // Only copy nonoverlapping right/bottom strips. Reuse the same constant
+    // bytes for both strips within a plane; the active picture is untouched.
+    for (uint32_t plane = 0; plane != 2; ++plane) {
+        const uint32_t divisor = 1 + plane;
+        const VkImageAspectFlags aspect =
+            plane ? VK_IMAGE_ASPECT_PLANE_1_BIT : VK_IMAGE_ASPECT_PLANE_0_BIT;
+        const VkExtent2D v{visible.width / divisor, visible.height / divisor};
+        const VkExtent2D a{input.width / divisor, input.height / divisor};
+        const VkDeviceSize offset = plan.total_bytes;
+        VkDeviceSize bytes = 0;
+        const auto add = [&](uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+            if (!w || !h)
+                return;
+            auto &region = plan.regions[plan.count++];
+            region.bufferOffset = offset;
+            region.imageSubresource = {aspect, 0, 0, 1};
+            region.imageOffset = {static_cast<int32_t>(x), static_cast<int32_t>(y), 0};
+            region.imageExtent = {w, h, 1};
+            bytes = std::max(bytes, VkDeviceSize(w) * h * divisor);
+        };
+        add(v.width, 0, a.width - v.width, v.height);
+        add(0, v.height, a.width, a.height - v.height);
+        // Four-byte buffer offsets also satisfy transfer-only queue rules.
+        plan.total_bytes += (bytes + 3) & ~VkDeviceSize(3);
+        if (!plane)
+            plan.luma_bytes = plan.total_bytes;
+    }
+    return plan;
+}
+
+constexpr auto kSmokePadding = source_padding({640, 358}, {640, 368});
+static_assert(kSmokePadding.count == 2 && kSmokePadding.luma_bytes == 6400 &&
+              kSmokePadding.total_bytes == 9600 &&
+              kSmokePadding.regions[0].imageOffset.y == 358 &&
+              kSmokePadding.regions[1].imageOffset.y == 179 &&
+              kSmokePadding.regions[1].bufferOffset == 6400);
+constexpr auto kCornerPadding = source_padding({638, 358}, {640, 368});
+static_assert(kCornerPadding.count == 4 && kCornerPadding.regions[0].imageExtent.width == 2 &&
+              kCornerPadding.regions[0].imageExtent.height == 358 &&
+              kCornerPadding.regions[2].imageOffset.x == 319 &&
+              kCornerPadding.regions[2].imageExtent.width == 1 &&
+              kCornerPadding.total_bytes == 9600);
+static_assert(source_padding({640, 368}, {640, 368}).total_bytes == 0);
 
 // H.264 Annex A, progressive High profile. Don't advertise an insufficient
 // level for a high-refresh desktop. Avoid unnecessarily high level signaling.
@@ -154,6 +217,9 @@ struct Encoder {
     VkQueryPool feedback{};
     VkBuffer dst{};
     VkDeviceMemory dst_memory{};
+    VkBuffer padding{};
+    VkDeviceMemory padding_memory{};
+    SourcePadding padding_plan{};
     VkDeviceSize dst_bytes{};
     void *mapped{};
     std::vector<VkDeviceMemory> bindings;
@@ -163,7 +229,7 @@ struct Encoder {
     VkFence fences[2]{}; // copy, encode
     uint32_t submitted = 0;
     VkSemaphore ready{};
-    VkExtent2D visible{}, extent{};
+    VkExtent2D visible{}, extent{}, input_extent{};
     uint32_t next_frame{};
     uint16_t idr_id{};
     bool first = true;
@@ -171,6 +237,7 @@ struct Encoder {
     uint32_t previous_slot = 1;
     VkVideoEncodeRateControlLayerInfoKHR layer{VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_LAYER_INFO_KHR};
     VkVideoEncodeRateControlInfoKHR rate{VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR};
+    VkVideoEncodeH264RateControlInfoKHR avc_rate{VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_RATE_CONTROL_INFO_KHR};
     PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR capabilities{};
     PFN_vkGetPhysicalDeviceVideoFormatPropertiesKHR formats{};
     PFN_vkCreateVideoSessionKHR create_session{};
@@ -209,6 +276,8 @@ struct Encoder {
             vkUnmapMemory(d, dst_memory);
         vkDestroyBuffer(d, dst, nullptr);
         vkFreeMemory(d, dst_memory, nullptr);
+        vkDestroyBuffer(d, padding, nullptr);
+        vkFreeMemory(d, padding_memory, nullptr);
         for (Surface *s : {&dpb, &source}) {
             vkDestroyImageView(d, s->view, nullptr);
             vkDestroyImage(d, s->image, nullptr);
@@ -283,7 +352,8 @@ struct Encoder {
         VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &profiles};
         ci.imageType = VK_IMAGE_TYPE_2D;
         ci.format = kFormat;
-        ci.extent = {extent.width, extent.height, 1};
+        const auto image_extent = is_source ? input_extent : extent;
+        ci.extent = {image_extent.width, image_extent.height, 1};
         ci.mipLevels = 1;
         ci.arrayLayers = is_source ? 1 : 2;
         ci.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -308,6 +378,28 @@ struct Encoder {
         view.components = it->componentMapping;
         view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, ci.arrayLayers};
         VK_TRY(vkCreateImageView(d, &view, nullptr, &surface.view));
+    }
+
+    void prepare_padding() {
+        padding_plan = source_padding(visible, input_extent);
+        if (!padding_plan.count)
+            return;
+        VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        buffer.size = padding_plan.total_bytes;
+        buffer.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        VK_TRY(vkCreateBuffer(d, &buffer, nullptr, &padding));
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(d, padding, &req);
+        padding_memory =
+            allocate(req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VK_TRY(vkBindBufferMemory(d, padding, padding_memory, 0));
+        void *mapped_padding = nullptr;
+        VK_TRY(vkMapMemory(d, padding_memory, 0, buffer.size, 0, &mapped_padding));
+        // Limited-range BT.709 black: the same neutral chroma byte for Cb/Cr.
+        std::memset(mapped_padding, 16, padding_plan.luma_bytes);
+        std::memset(static_cast<uint8_t *>(mapped_padding) + padding_plan.luma_bytes, 128,
+                    padding_plan.total_bytes - padding_plan.luma_bytes);
+        vkUnmapMemory(d, padding_memory);
     }
 
     void init(Handles handles, uint32_t width, uint32_t height, uint32_t fps, uint32_t kbps) {
@@ -345,14 +437,23 @@ struct Encoder {
         visible = {width, height};
         extent = {align_up(width, caps.pictureAccessGranularity.width),
                   align_up(height, caps.pictureAccessGranularity.height)};
+        input_extent = {align_up(width, input_alignment(caps.pictureAccessGranularity.width,
+                                                        ecaps.encodeInputPictureGranularity.width)),
+                        align_up(height, input_alignment(caps.pictureAccessGranularity.height,
+                                                         ecaps.encodeInputPictureGranularity.height))};
         require(width >= caps.minCodedExtent.width && height >= caps.minCodedExtent.height &&
-                    extent.width <= caps.maxCodedExtent.width &&
-                    extent.height <= caps.maxCodedExtent.height,
-                "extent outside encoder limits");
+                    input_extent.width <= caps.maxCodedExtent.width &&
+                    input_extent.height <= caps.maxCodedExtent.height,
+                "visible or aligned source extent outside encoder limits");
         layer.averageBitrate = layer.maxBitrate = kbps * 1000;
         layer.frameRateNumerator = fps;
         layer.frameRateDenominator = 1;
         rate.rateControlMode = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR;
+        // Supply nominal one-second cadence (rather than driver defaults).
+        // Do not claim REGULAR_GOP: a forced recovery IDR can shorten it.
+        avc_rate.gopFrameCount = avc_rate.idrPeriod = fps;
+        avc_rate.temporalLayerCount = 1;
+        rate.pNext = &avc_rate;
         rate.layerCount = 1;
         rate.pLayers = &layer;
         rate.virtualBufferSizeInMs = 100;
@@ -391,6 +492,7 @@ struct Encoder {
         parameters(level);
         picture(source, true);
         picture(dpb, false);
+        prepare_padding();
         VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &profiles};
         dst_bytes = buffer.size = align_up(16u << 20, caps.minBitstreamBufferSizeAlignment);
         buffer.usage = VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR;
@@ -496,6 +598,9 @@ struct Encoder {
         planes[1].imageSubresource = {VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 0, 1};
         planes[1].imageExtent = {visible.width / 2, visible.height / 2, 1};
         vkCmdCopyBufferToImage(copy.cmd, (VkBuffer)h.buffer, source.image, b.newLayout, 2, planes);
+        if (padding_plan.count)
+            vkCmdCopyBufferToImage(copy.cmd, padding, source.image, b.newLayout, padding_plan.count,
+                                   padding_plan.regions.data());
         b.oldLayout = b.newLayout;
         b.newLayout = VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR;
         std::swap(b.srcStageMask, b.dstStageMask);
