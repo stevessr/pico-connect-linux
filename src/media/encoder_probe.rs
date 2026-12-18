@@ -226,6 +226,12 @@ pub(crate) struct Resolver {
     cache: std::collections::HashMap<Option<String>, Vec<EncoderChoice>>,
 }
 
+// Per-thread because the strict service test uses Tokio's current-thread runtime.
+#[cfg(all(test, feature = "vulkan-video"))]
+thread_local! {
+    pub(crate) static LEGACY_RESOLUTIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 impl Resolver {
     async fn supports(
         &mut self,
@@ -283,6 +289,8 @@ impl Resolver {
         id: Option<&str>,
         format: Format,
     ) -> anyhow::Result<(EncoderBackend, Option<String>)> {
+        #[cfg(all(test, feature = "vulkan-video"))]
+        LEGACY_RESOLUTIONS.with(|count| count.set(count.get() + 1));
         let fallback = resolve_gpu(backend, id)?;
         if backend != EncoderBackend::Auto {
             return Ok(fallback);

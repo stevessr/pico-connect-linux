@@ -792,6 +792,7 @@ async fn main() -> anyhow::Result<()> {
             CodecArg::H265 => VideoCodecType::KH265,
             CodecArg::Av1 => VideoCodecType::KAv1,
         },
+        vulkan_video_gpu: None,
         encoder_backend: match args.encoder {
             EncoderArg::Auto => EncoderBackend::Auto,
             EncoderArg::Nvenc => EncoderBackend::Nvenc,

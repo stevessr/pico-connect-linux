@@ -61,14 +61,39 @@ impl EncoderGpu {
 /// Encoder actually producing a video stream, not the compositor or a card
 /// that happens to expose a utilization sensor.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DesktopEncoderApi {
+    Backend(EncoderBackend),
+    VulkanVideo,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesktopEncoderDevice {
-    pub backend: EncoderBackend,
+    pub api: DesktopEncoderApi,
     pub pci_id: Option<String>,
     pub label: Option<String>,
 }
 
+impl DesktopEncoderDevice {
+    pub fn nvidia(&self) -> bool {
+        matches!(self.api, DesktopEncoderApi::VulkanVideo | DesktopEncoderApi::Backend(EncoderBackend::Nvenc))
+    }
+}
+
+/// Match preferences by PCI or render node, without creating a CUDA context.
+/// resolve_gpu intentionally drops single-GPU overrides, which is unsafe here.
+pub(crate) fn vulkan_device(uuid: &str) -> DesktopEncoderDevice {
+    let gpu = encoder_gpus().into_iter().find(|g| g.vendor == 0x10de &&
+        fs::read_to_string(format!("/proc/driver/nvidia/gpus/{}/information", g.id)).is_ok_and(|info|
+            info.lines().any(|line| line.strip_prefix("GPU UUID:").is_some_and(|v| v.trim().eq_ignore_ascii_case(uuid)))));
+    DesktopEncoderDevice {
+        api: DesktopEncoderApi::VulkanVideo,
+        pci_id: gpu.as_ref().map(|g| g.id.clone()),
+        label: Some(gpu.map_or_else(|| uuid.to_owned(), |g| g.label)),
+    }
+}
+
 pub(crate) fn desktop_encoder_device(backend: EncoderBackend, device: Option<&str>) -> DesktopEncoderDevice {
-    let mut observed = DesktopEncoderDevice { backend, pci_id: None, label: None };
+    let mut observed = DesktopEncoderDevice { api: DesktopEncoderApi::Backend(backend), pci_id: None, label: None };
     if matches!(backend, EncoderBackend::Auto | EncoderBackend::Software) { return observed; }
     let gpus = encoder_gpus();
     let mut compatible = gpus.iter().filter(|g| g.supports(backend));

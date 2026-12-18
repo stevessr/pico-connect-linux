@@ -13,6 +13,10 @@ path = "src/main.rs"
 name = "pico-connect-gui"
 path = "src/gui/main.rs"
 
+[features]
+# Strict experimental Vulkan Video backend; normal builds do not link Vulkan.
+vulkan-video = []
+
 [dependencies]
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }

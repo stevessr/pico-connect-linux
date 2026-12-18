@@ -699,6 +699,24 @@ pub fn spawn_desktop_video_streamer(
     tokio::spawn(async move {
         let measuring = sender.benchmark_origin.is_some();
         let managed_target = vdisp_mgr.screencopy_target(&display_id);
+        // The service snapshots and validates the strict target before any
+        // Auto probes. Benchmark sinks have no desktop generation or route.
+        if let Some(uuid) = &sender.strict_video {
+            #[cfg(feature = "vulkan-video")]
+            let result = tokio::spawn(super::vulkan_video::run(
+                uuid.clone().into(), managed_target.or(physical_output), cfg, capture_source, pad_right,
+                sender.clone(), video_channel, package_type, stop_rx.clone(), keyframe_rx,
+            )).await.map_err(anyhow::Error::from).and_then(|r| r);
+            #[cfg(not(feature = "vulkan-video"))]
+            let result: anyhow::Result<()> = Err(anyhow::anyhow!(
+                "Vulkan Video {uuid} requires --features vulkan-video"));
+            if !*stop_rx.borrow() && stop_rx.has_changed().is_ok() {
+                let reason = result.err().map_or_else(
+                    || "encoder exited unexpectedly".to_owned(), |err| format!("{err:#}"));
+                sender.report_desktop_failure(reason);
+            }
+            return;
+        }
         let niri_gpu = capture_source == CaptureSource::Auto
             && prefer_niri_pipewire(cfg.backend)
             && niri_gpu_candidate(

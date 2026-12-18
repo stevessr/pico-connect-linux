@@ -131,6 +131,8 @@ pub struct ServerConfig {
     pub device_os_type: String,
     pub codec: VideoCodecType,
     pub encoder_backend: EncoderBackend,
+    /// Runtime-only strict desktop route. Never reuse this UUID for VR.
+    pub vulkan_video_gpu: Option<String>,
     /// PCI address or render path in preferences; normalized to a device override at startup.
     pub encoder_gpu: Option<String>,
     /// Multi-GPU routing policy (`global` vs `nearest` DRM connector GPU per physical display).
@@ -486,6 +488,7 @@ impl Default for ServerConfig {
             device_os_type: "Windows".to_string(),
             codec: VideoCodecType::KH265,
             encoder_backend: EncoderBackend::Auto,
+            vulkan_video_gpu: None,
             encoder_gpu: None,
             encoder_routing: EncoderRouting::Global,
             display_encoders: BTreeMap::new(),
@@ -1724,7 +1727,7 @@ impl PeerSession {
         let mut devices = desktop_encoders.iter().filter_map(|e| e.device.label.as_deref()).collect::<Vec<_>>();
         devices.sort_unstable();
         devices.dedup();
-        let has_nvenc = desktop_encoders.iter().any(|e| e.device.backend == EncoderBackend::Nvenc);
+        let has_nvenc = desktop_encoders.iter().any(|e| e.device.nvidia());
         let desktop_active = !self.active_desktop.is_empty();
         let encoder_nvml = gpu.as_ref().filter(|_| !desktop_active || has_nvenc);
         let payload = UpdateStreamingStatisticsEvent {
@@ -5534,7 +5537,7 @@ impl PeerSession {
         // On Wayland, trigger physical monitor ScreenCast portal in the background if not already
         // pre-warmed at server startup. NEVER await the user's KDE dialog inside PeerSession::run(),
         // or KeepAliveReq replies will stall and the headset will drop the TCP link!
-        let use_wayland_portal = crate::desktop::capture::needs_physical_portal(
+        let use_wayland_portal = self.cfg.vulkan_video_gpu.is_none() && (crate::desktop::capture::needs_physical_portal(
             self.cfg.capture_source,
             self.cfg.encoder_backend,
         ) || self.displays.iter().any(|d| {
@@ -5547,7 +5550,7 @@ impl PeerSession {
                         backend,
                     )
                 }
-        });
+        }));
         if use_wayland_portal {
             self.vdisp_mgr
                 .ensure_physical_monitors_bg(self.displays.clone());
@@ -5838,7 +5841,15 @@ impl PeerSession {
         let Some(id) = self.active_desktop.iter().find_map(|(id, group)| {
             group.stop_tx.subscribe().same_channel(&stopped).then(|| id.clone())
         }) else { return; };
-        push_runtime_log(&self.status, format!("Desktop capture exited for {id}; releasing budget"));
+        // The capture task records its error before the budget supervisor
+        // observes completion. One notification handles cleanup and reallocation.
+        let reason = self.active_desktop[&id].desktop_encoder.as_ref().and_then(|o| o.take_failure());
+        let message = match reason {
+            Some(reason) => format!("Vulkan Video [{id}]: {reason}"),
+            None => format!("Desktop capture exited for {id}; releasing budget"),
+        };
+        warn!(display = %id, %message);
+        push_runtime_log(&self.status, message);
         self.stop_desktop_video_only(Some(&[id]));
         self.release_idle_desktop();
     }
@@ -5937,14 +5948,10 @@ impl PeerSession {
         if let Some(ch) = event_ch { self.desktop_event_channel = Some(ch); }
         if self.active_desktop.is_empty() { self.open_desktop_input(); }
         for p in &pending_videos {
+            self.retire_desktop_channel(&p.display_id);
             if let Some(prev) = self.active_desktop.remove(&p.display_id) {
                 prev.stop_desktop();
                 for ch in prev.channels { self.channel_roles.remove(&ch); }
-            }
-            if let Some(old) = self.desktop_video_streams.remove(&p.display_id) {
-                if let Some((ch, _)) = self.video_tx_channels.remove(&old.stream_id) {
-                    self.sender.clear_desktop_channel(ch.swap(0, Ordering::Relaxed));
-                }
             }
         }
         self.apply_desktop_rates(&rates)?;
@@ -5977,7 +5984,7 @@ impl PeerSession {
             let display_id = pv.display_id.clone();
             let source = self.cfg.capture_source;
             let manager = self.vdisp_mgr.clone();
-            let sender = self.sender.observing_desktop_encoder(encoder.clone());
+            let sender = self.desktop_sender(encoder.clone());
             self.desktop_workers.launch(d_stop_rx.clone(), move || spawn_desktop_video_streamer(
                 display_id, physical, pv.tx_ch, package, source, manager,
                 pv.enc_cfg, pv.pad_right, sender, pv.kf_rx, d_stop_rx,
@@ -6006,7 +6013,9 @@ impl PeerSession {
             .await;
         self.app_connected = true;
         self.update_connected_status();
-        push_runtime_log(&self.status, "Desktop streaming started");
+        push_runtime_log(&self.status, if self.cfg.vulkan_video_gpu.is_some() {
+            "Vulkan Video: waiting for desktop encoder"
+        } else { "Desktop streaming started" });
         Ok(())
     }
 
@@ -6164,7 +6173,16 @@ impl PeerSession {
         (width, height, fps, bitrate, ap)
     }
 
+    fn desktop_sender(&self, observation: crate::transport::tcp::DesktopEncoderObservation) -> PeerSender {
+        let mut sender = self.sender.observing_desktop_encoder(observation);
+        sender.strict_video = self.cfg.vulkan_video_gpu.clone();
+        sender
+    }
+
     fn resolve_display_encoder(&self, physical_output: Option<&str>) -> (EncoderBackend, Option<String>) {
+        if let Some(uuid) = &self.cfg.vulkan_video_gpu {
+            return (EncoderBackend::Auto, Some(uuid.clone()));
+        }
         resolve_display_encoder_with(
             &self.cfg,
             physical_output,
@@ -6396,7 +6414,7 @@ impl PeerSession {
         let package = self.cfg.media_package(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()));
         let source = self.cfg.capture_source;
         let manager = self.vdisp_mgr.clone();
-        let sender = self.sender.observing_desktop_encoder(encoder);
+        let sender = self.desktop_sender(encoder);
         self.desktop_workers.launch(d_stop_rx.clone(), move || spawn_desktop_video_streamer(
             display_id, physical_name, new_tx_ch, package, source, manager,
             enc_cfg, pad_right, sender, kf_rx, d_stop_rx,
@@ -6661,6 +6679,24 @@ impl PeerSession {
         &mut self,
         content_type: StreamingContentType,
     ) -> anyhow::Result<()> {
+        // Strict desktop startup intentionally performs no legacy capability
+        // probes. Resolve the original VR choice only on actual VR demand,
+        // before allocating channels or changing a running VR stream.
+        let (vr_backend, vr_device) = if self.cfg.vulkan_video_gpu.is_some() {
+            let (backend, gpu) = if let Some(sel) = &self.cfg.vr_encoder {
+                (sel.backend, sel.gpu.as_deref())
+            } else if self.cfg.encoder_routing == EncoderRouting::Nearest {
+                (EncoderBackend::Auto, None)
+            } else {
+                (self.cfg.encoder_backend, self.cfg.encoder_gpu.as_deref())
+            };
+            crate::media::encoder_probe::resolve_for_format(backend, gpu, crate::media::encoder_probe::Format {
+                codec: self.cfg.codec,
+                ten_bit: self.cfg.effective_bit_depth() == 10,
+            }).await?
+        } else {
+            self.resolve_vr_encoder()
+        };
         self.cancel_desktop_plan("VR mode changed");
         self.input.reset_joystick_scroll();
         self.stop_vr_streaming();
@@ -6879,7 +6915,6 @@ impl PeerSession {
             VideoCodecType::KAv1 => 3u32,
             _ => 2u32,
         };
-        let (vr_backend, vr_device) = self.resolve_vr_encoder();
         let use_direct_nvenc = vr_device.is_none() && matches!(
             vr_backend,
             EncoderBackend::Auto | EncoderBackend::Nvenc
@@ -7345,21 +7380,23 @@ impl PeerSession {
         }
     }
 
+    fn retire_desktop_channel(&mut self, id: &str) {
+        let stream = self.desktop_video_streams.get(id).map(|vs| vs.stream_id.clone());
+        let remote = stream.as_ref().and_then(|sid| self.video_tx_channels.get(sid))
+            .map_or(0, |(ch, _)| ch.swap(0, Ordering::AcqRel));
+        if let Some(encoder) = self.active_desktop.get(id).and_then(|g| g.desktop_encoder.as_ref()) {
+            self.sender.retire_desktop_encoder(encoder, remote);
+        }
+        if let Some(sid) = stream {
+            self.video_tx_channels.remove(&sid);
+            self.desktop_video_streams.remove(id);
+        }
+    }
+
     /// Stop requested desktop video stream(s) (or all desktop video streams if `display_ids` is
     /// `None`) while preserving the desktop `session_id`, `audio_streams`, and `event_stream` so
     /// subsequent `StartDisplayStreamingRequest` calls within the same headset connection never
     /// fail with `268436501: Invalid Stream ID`.
-    fn retire_desktop_channel(&mut self, id: &str) {
-        if let Some(encoder) = self.active_desktop.get(id).and_then(|g| g.desktop_encoder.as_ref()) {
-            encoder.retire();
-        }
-        if let Some(vs) = self.desktop_video_streams.remove(id)
-            && let Some((ch, _)) = self.video_tx_channels.remove(&vs.stream_id)
-        {
-            self.sender.clear_desktop_channel(ch.swap(0, Ordering::Relaxed));
-        }
-    }
-
     fn stop_desktop_video_only(&mut self, display_ids: Option<&[String]>) {
         self.cancel_desktop_plan("Desktop topology or mode changed");
         let mut stopped_any = false;
@@ -8090,6 +8127,92 @@ mod refresh_cap_tests {
         });
         session.adapt_vr_bitrate();
         (session, client, rx)
+    }
+
+    #[cfg(feature = "vulkan-video")]
+    #[tokio::test]
+    async fn strict_vulkan_service_rejects_conflicts_and_reaps_only_failed_generation() {
+        use crate::media::encoder::CaptureSource;
+        use crate::runtime::prepare_encoders;
+        const GPU: &str = "GPU-11112222-3333-4444-aaaa-bbbbccccdddd";
+        let target = Some(std::ffi::OsStr::new(GPU));
+        let mut cfg = ServerConfig {
+            codec: VideoCodecType::KH264,
+            capture_source: CaptureSource::Screencopy,
+            encoder_backend: EncoderBackend::Auto,
+            encoder_gpu: Some("missing-device".into()),
+            ..Default::default()
+        };
+        use crate::media::encoder_probe::LEGACY_RESOLUTIONS;
+        LEGACY_RESOLUTIONS.set(0);
+        assert!(prepare_encoders(&mut cfg, target).await.is_err());
+        cfg.encoder_gpu = None;
+        prepare_encoders(&mut cfg, target).await.unwrap();
+        assert_eq!(cfg.vulkan_video_gpu.as_deref(), Some(GPU));
+        // Neither pin is a valid legacy PCI/node selector: this cannot pass
+        // by selecting another GPU or running the ordinary Auto resolver.
+        cfg.encoder_gpu = Some(GPU.into());
+        cfg.vr_encoder = Some(EncoderSelection::new(EncoderBackend::Qsv, Some("vr-only".into())));
+        let vr = cfg.vr_encoder.clone();
+        prepare_encoders(&mut cfg, target).await.unwrap();
+        assert_eq!(cfg.vr_encoder, vr);
+        assert_eq!(cfg.vulkan_video_gpu.as_deref(), Some(GPU));
+        let status = Arc::new(RwLock::new(RuntimeState::default()));
+        // A stalled managed writer lets this test inspect queue state before
+        // and after a failure without a network listener or GPU.
+        let (ctrl, _rx) = mpsc::channel(32);
+        let mut peer = PeerSession::new(cfg, PeerSender::stalled_desktop(ctrl), VrTrackingHub::new());
+        peer.status = Some(status.clone());
+        peer.remote_switch_channel = Some(3);
+        peer.app_connected = true;
+        assert!(peer.try_control(Control::Desktop));
+        peer.active_audio_streams.push(AudioStream::default());
+        let request = DisplayStreamingParam { display_id: "missing-output".into(), ..Default::default() };
+        peer.displays.push(DisplayInfo {
+            display_id: request.display_id.clone(), connected: true,
+            display_type: DisplayType::KDisplayTypePicoVirtual as i32, ..Default::default()
+        });
+        peer.start_desktop_streaming(std::slice::from_ref(&request)).await.unwrap();
+        let id = &request.display_id;
+        let ack = desktop_ack(&peer);
+        assert!(peer.active_desktop.is_empty());
+        deliver_ack(&mut peer, &ack).await;
+        let channel = peer.active_desktop[id].channels[0];
+        let failed = tokio::time::timeout(Duration::from_secs(2), peer.desktop_workers.failed())
+            .await.unwrap().unwrap();
+        assert_eq!(LEGACY_RESOLUTIONS.get(), 0);
+        peer.desktop_worker_failed(failed.clone());
+        assert!(peer.active_desktop.is_empty() && peer.desktop_video_streams.is_empty());
+        assert!(peer.desktop_demands.is_empty());
+        assert!(peer.video_tx_channels.is_empty() && !peer.channel_roles.contains_key(&channel));
+        assert!(peer.desktop_control.is_none());
+        assert!(status.read().unwrap().logs.iter().any(|s| s.contains("screencopy target")));
+        assert!(status.read().unwrap().desktop_peer().is_none());
+        // Late completion of the old generation cannot touch the replacement.
+        let obs = crate::transport::tcp::DesktopEncoderObservation::new(peer.cfg.media_package(None));
+        let (tx, stop) = watch::channel(false);
+        peer.active_desktop.insert(id.clone(), ActiveStreamGroup {
+            desktop_encoder: Some(obs.clone()), stop_tx: tx, channels: vec![channel],
+        });
+        let sid = b"replacement".to_vec();
+        let remote = Arc::new(AtomicU8::new(15));
+        peer.desktop_video_streams.insert(id.clone(), VideoStream {
+            stream_id: sid.clone(), ..Default::default()
+        });
+        peer.video_tx_channels.insert(sid, (remote.clone(), mpsc::channel(1).0));
+        let sender = peer.desktop_sender(obs).for_vulkan_video(GPU);
+        assert!(sender.try_send_vulkan_frame(15, bytes::Bytes::from_static(b"init"), true, 60, 0).unwrap());
+        peer.desktop_worker_failed(failed);
+        assert!(peer.active_desktop.contains_key(id));
+        assert_eq!(sender.video_network_feedback(&[15]).unwrap().pending_frames, 1);
+        let oversized = bytes::Bytes::from(vec![0; 4 * 1024 * 1024 + 1]);
+        let err = sender.try_send_vulkan_frame(15, oversized, true, 60, 0).unwrap_err();
+        sender.report_desktop_failure(err.to_string());
+        peer.desktop_worker_failed(stop);
+        assert_eq!(remote.load(Ordering::Acquire), 0);
+        assert_eq!(sender.video_network_feedback(&[15]).unwrap().pending_frames, 0);
+        assert!(peer.active_desktop.is_empty());
+        assert!(status.read().unwrap().logs.iter().any(|s| s.contains("exceeds queue limit")));
     }
 
     fn desktop_ack(s: &PeerSession) -> SetStreamingSessionParamResponse {

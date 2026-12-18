@@ -21,6 +21,10 @@ pub mod nvidia_budget;
 mod native_desktop;
 #[cfg(native_desktop)]
 pub(crate) mod vulkan_nv12;
+#[cfg(all(feature = "vulkan-video", native_desktop))]
+mod vulkan_video;
+#[cfg(all(feature = "vulkan-video", not(native_desktop)))]
+compile_error!("vulkan-video requires the native Linux desktop capture build");
 #[cfg(native_desktop)]
 mod gbm;
 #[cfg(any(native_desktop, test))]

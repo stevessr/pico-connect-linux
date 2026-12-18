@@ -580,6 +580,7 @@ impl RuntimeHandle {
             let running_encoder = (
                 guard.encoder_backend,
                 guard.encoder_gpu.take(),
+                guard.vulkan_video_gpu.take(),
                 guard.encoder_routing,
                 std::mem::take(&mut guard.display_encoders),
                 guard.vr_encoder.take(),
@@ -595,6 +596,7 @@ impl RuntimeHandle {
             (
                 guard.encoder_backend,
                 guard.encoder_gpu,
+                guard.vulkan_video_gpu,
                 guard.encoder_routing,
                 guard.display_encoders,
                 guard.vr_encoder,
@@ -727,48 +729,7 @@ pub async fn start_server_runtime(
     let mut cfg = cfg;
     // Keep saved GUI preferences intact; enforce the selected legacy profile on the runtime copy.
     cfg.restrict_protocol_features(None);
-    let runtime_fmt = crate::media::encoder_probe::Format {
-        codec: cfg.codec,
-        ten_bit: cfg.effective_bit_depth() == 10,
-    };
-    let mut resolver = crate::media::encoder_probe::Resolver::default();
-    (cfg.encoder_backend, cfg.encoder_gpu) = resolver.resolve_for_format(
-        cfg.encoder_backend,
-        cfg.encoder_gpu.as_deref(),
-        runtime_fmt,
-    ).await?;
-    for (output, sel) in &mut cfg.display_encoders {
-        let desktop_fmt = crate::media::encoder_probe::Format {
-            codec: cfg.codec,
-            ten_bit: cfg.qsv_color.ten_bit(sel.backend, cfg.codec, true),
-        };
-        let (backend, gpu) = resolver.resolve_for_format(
-            sel.backend,
-            sel.gpu.as_deref(),
-            desktop_fmt,
-        ).await?;
-        tracing::info!(output = %output, ?backend, ?gpu, "Resolved display encoder override");
-        sel.backend = backend;
-        sel.gpu = gpu;
-    }
-    if let Some(ref mut vr_sel) = cfg.vr_encoder {
-        let (backend, gpu) = resolver.resolve_for_format(
-            vr_sel.backend,
-            vr_sel.gpu.as_deref(),
-            runtime_fmt,
-        ).await?;
-        tracing::info!(?backend, ?gpu, "Resolved VR encoder override");
-        vr_sel.backend = backend;
-        vr_sel.gpu = gpu;
-    } else if cfg.encoder_routing == crate::media::gpu::EncoderRouting::Nearest {
-        let (backend, gpu) = resolver.resolve_for_format(
-            crate::media::encoder::EncoderBackend::Auto,
-            None,
-            runtime_fmt,
-        ).await?;
-        tracing::info!(?backend, ?gpu, "Resolved nearest-policy VR encoder");
-        cfg.vr_encoder = Some(crate::media::gpu::EncoderSelection::new(backend, gpu));
-    }
+    prepare_encoders(&mut cfg, std::env::var_os("PICO_VULKAN_VIDEO").as_deref()).await?;
     // Undo audio default-device switching left behind by a server that exited while streaming.
     crate::media::audio::recover_audio_routing().await;
     crate::desktop::display::set_primary_display(cfg.primary_display.clone());
@@ -814,6 +775,7 @@ pub async fn start_server_runtime(
         let st_c = Arc::clone(&status);
         let mgr_c = vdisp_mgr.clone();
         let capture_source = cfg.capture_source;
+        let strict = cfg.vulkan_video_gpu.is_some();
         let global_backend = cfg.encoder_backend;
         let routing = cfg.encoder_routing;
         let display_overrides = cfg.display_encoders.clone();
@@ -822,7 +784,7 @@ pub async fn start_server_runtime(
                 .await
                 .unwrap_or_default();
             displays = mgr_c.merge_detected_displays(displays).await;
-            let prewarm_portal = crate::desktop::capture::needs_physical_portal(capture_source, global_backend)
+            let prewarm_portal = !strict && (crate::desktop::capture::needs_physical_portal(capture_source, global_backend)
                 || display_overrides
                     .values()
                     .any(|s| crate::desktop::capture::needs_physical_portal(capture_source, s.backend))
@@ -832,7 +794,7 @@ pub async fn start_server_runtime(
                             == crate::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePhysical as i32
                             && crate::media::gpu::display_gpu(&d.display_name)
                                 .is_some_and(|g| crate::desktop::capture::needs_physical_portal(capture_source, g.preferred()))
-                    }));
+                    })));
             if let Ok(mut guard) = st_c.write() {
                 guard.displays = displays.clone();
                 guard.displays_revision = guard.displays_revision.wrapping_add(1);
@@ -1328,9 +1290,118 @@ pub async fn start_server_runtime(
     Ok(handle)
 }
 
+/// Keep strict Vulkan selection ahead of the native Auto resolver: that
+/// resolver probes CUDA/NVENC and can choose a different GPU or even CPU.
+pub(crate) async fn prepare_encoders(cfg: &mut ServerConfig, target: Option<&std::ffi::OsStr>) -> anyhow::Result<()> {
+    cfg.vulkan_video_gpu = None;
+    if let Some(raw) = target {
+        use crate::media::encoder::{CaptureSource, EncoderBackend};
+        use crate::desktop::nvidia_budget::{parse_nvml_uuid, nvml_uuid};
+        anyhow::ensure!(cfg!(feature = "vulkan-video"), "PICO_VULKAN_VIDEO requires --features vulkan-video");
+        let id = raw.to_str().and_then(parse_nvml_uuid)
+            .ok_or_else(|| anyhow::anyhow!("PICO_VULKAN_VIDEO requires an NVIDIA GPU-UUID"))?;
+        let uuid = nvml_uuid(id);
+        anyhow::ensure!(matches!(cfg.capture_source, CaptureSource::Auto | CaptureSource::Screencopy),
+            "Vulkan Video requires Wayland screencopy");
+        anyhow::ensure!(cfg.codec == crate::proto::ps_rpc::video_codec_config::VideoCodecType::KH264,
+            "Vulkan Video requires H.264 SDR");
+        let check = |backend, pin: Option<&str>| -> anyhow::Result<()> {
+            anyhow::ensure!(matches!(backend, EncoderBackend::Auto | EncoderBackend::Nvenc),
+                "conflicting desktop backend for PICO_VULKAN_VIDEO");
+            if let Some(pin) = pin && !uuid.eq_ignore_ascii_case(pin) {
+                let selected = crate::media::gpu::vulkan_device(&uuid);
+                let matches = selected.pci_id.is_some_and(|pci| pci == pin ||
+                    crate::media::gpu::encoder_gpus().iter().any(|g| g.id == pci && g.node == pin));
+                anyhow::ensure!(matches, "desktop GPU {pin} does not match PICO_VULKAN_VIDEO");
+            }
+            Ok(())
+        };
+        check(cfg.encoder_backend, cfg.encoder_gpu.as_deref())?;
+        for sel in cfg.display_encoders.values() {
+            check(sel.backend, sel.gpu.as_deref())?;
+        }
+        cfg.vulkan_video_gpu = Some(uuid);
+        return Ok(());
+    }
+    let runtime_fmt = crate::media::encoder_probe::Format {
+        codec: cfg.codec,
+        ten_bit: cfg.effective_bit_depth() == 10,
+    };
+    let mut resolver = crate::media::encoder_probe::Resolver::default();
+    (cfg.encoder_backend, cfg.encoder_gpu) = resolver.resolve_for_format(
+        cfg.encoder_backend,
+        cfg.encoder_gpu.as_deref(),
+        runtime_fmt,
+    ).await?;
+    for (output, sel) in &mut cfg.display_encoders {
+        let desktop_fmt = crate::media::encoder_probe::Format {
+            codec: cfg.codec,
+            ten_bit: cfg.qsv_color.ten_bit(sel.backend, cfg.codec, true),
+        };
+        let (backend, gpu) = resolver.resolve_for_format(
+            sel.backend,
+            sel.gpu.as_deref(),
+            desktop_fmt,
+        ).await?;
+        tracing::info!(output = %output, ?backend, ?gpu, "Resolved display encoder override");
+        sel.backend = backend;
+        sel.gpu = gpu;
+    }
+    if let Some(ref mut vr_sel) = cfg.vr_encoder {
+        let (backend, gpu) = resolver.resolve_for_format(
+            vr_sel.backend,
+            vr_sel.gpu.as_deref(),
+            runtime_fmt,
+        ).await?;
+        tracing::info!(?backend, ?gpu, "Resolved VR encoder override");
+        vr_sel.backend = backend;
+        vr_sel.gpu = gpu;
+    } else if cfg.encoder_routing == crate::media::gpu::EncoderRouting::Nearest {
+        let (backend, gpu) = resolver.resolve_for_format(
+            crate::media::encoder::EncoderBackend::Auto,
+            None,
+            runtime_fmt,
+        ).await?;
+        tracing::info!(?backend, ?gpu, "Resolved nearest-policy VR encoder");
+        cfg.vr_encoder = Some(crate::media::gpu::EncoderSelection::new(backend, gpu));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Exercise both default builds and feature-enabled builds without an
+    // opt-in. A stale runtime copy must not silently re-enable strict video.
+    #[tokio::test]
+    async fn strict_vulkan_requires_explicit_opt_in_on_every_start() {
+        use crate::media::encoder::EncoderBackend;
+        use crate::media::gpu::EncoderSelection;
+        const GPU: &str = "GPU-11112222-3333-4444-aaaa-bbbbccccdddd";
+        let software = EncoderSelection::new(EncoderBackend::Software, None);
+        let mut cfg = ServerConfig {
+            encoder_backend: EncoderBackend::Software,
+            encoder_gpu: None,
+            vulkan_video_gpu: Some(GPU.to_owned()),
+            vr_encoder: Some(software.clone()),
+            ..Default::default()
+        };
+        cfg.display_encoders.insert("test-output".into(), software.clone());
+        prepare_encoders(&mut cfg, None).await.unwrap();
+        assert!(cfg.vulkan_video_gpu.is_none());
+        assert_eq!(cfg.encoder_backend, EncoderBackend::Software);
+        assert_eq!(cfg.display_encoders["test-output"], software);
+        assert_eq!(cfg.vr_encoder.as_ref(), Some(&software));
+
+        #[cfg(not(feature = "vulkan-video"))]
+        {
+            let err = prepare_encoders(&mut cfg, Some(std::ffi::OsStr::new(GPU)))
+                .await.unwrap_err();
+            assert!(err.to_string().contains("requires --features vulkan-video"));
+            assert!(cfg.vulkan_video_gpu.is_none());
+        }
+    }
 
     #[tokio::test]
     async fn restart_shutdown_releases_ipc_and_bridge_before_rebinding() {

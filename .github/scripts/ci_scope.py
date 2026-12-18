@@ -7,7 +7,7 @@ from pathlib import Path
 
 # Tokens ending in :: are nextest library name filters. The other tokens select
 # complete test binaries, native checks or an explicitly supported ignored test.
-FULL_RUST = {"all-rust", "onevpl", "hevc", "desktop-wire", "x11"}
+FULL_RUST = {"all-rust", "vulkan-video", "onevpl", "hevc", "desktop-wire", "x11"}
 FULL = FULL_RUST | {"driver", "vulkan"}
 HEVC_TESTS = [
     "ffmpeg_hevc_startup_feedback_preserves_first_pose_and_idr",
@@ -54,13 +54,18 @@ def affected(path):
     if path in {"src/desktop/benchmark.rs", "src/desktop/capture.rs", "src/desktop/virtual_display.rs"}:
         checks = {"desktop::", "session::refresh_cap_tests::", "gui", "media::encoder_probe::", "x11"}
         if path == "src/desktop/capture.rs":
-            checks.add("desktop-wire")
+            checks.update({"desktop-wire", "vulkan-video"})
         return checks
     if path == "src/desktop/input.rs":
         # The GUI editor round-trips desktop input bindings and tuning.
         return {"desktop::", "session::refresh_cap_tests::", "gui"}
     if path in {"src/desktop/native_qsv.c", "src/desktop/native_qsv.rs"}:
         return {"desktop::", "session::refresh_cap_tests::", "vr::", "hevc"}
+    if path.startswith("src/desktop/vulkan_video/") or path in {
+        "src/desktop/vulkan_nv12.rs", "src/desktop/native_screencopy.rs",
+        "src/desktop/shaders/bgra_to_nv12.comp", "tests/vulkan_video_h264.sh",
+    }:
+        return {"desktop::", "session::refresh_cap_tests::", "vulkan-video"}
     if path.startswith("src/desktop/"):
         return {"desktop::", "session::refresh_cap_tests::"}
     if path.startswith("src/vr/"):
@@ -73,11 +78,14 @@ def affected(path):
     if path.startswith("src/transport/"):
         checks = {"transport::", "session::", "protocol"}
         if path == "src/transport/tcp.rs":
-            checks.update({"desktop::benchmark::", "desktop-wire", "x11"})
+            checks.update({"desktop::benchmark::", "desktop-wire", "x11", "vulkan-video"})
         return checks
     if path.startswith("src/media/"):
         if path in {"src/media/gpu.rs", "src/media/encoder_probe.rs", "src/media/native_probe.cpp"}:
-            return {"media::", "desktop::", "gui", "onevpl", "session::", "x11"}
+            checks = {"media::", "desktop::", "gui", "onevpl", "session::", "x11"}
+            if path in {"src/media/gpu.rs", "src/media/encoder_probe.rs"}:
+                checks.add("vulkan-video")
+            return checks
         if path in {"src/media/encoder.rs", "src/media/mod.rs"}:
             return {"media::", "desktop::", "vr::", "session::", "onevpl", "hevc", "desktop-wire", "x11"}
         return {"media::", "desktop::", "vr::", "session::", "transport::"}
@@ -129,6 +137,10 @@ def commands(checks):
         if "niri" in checks:
             # All current niri hooks require a consenting interactive session.
             yield check + ["--test", "niri"]
+    if "vulkan-video" in checks:
+        # The default build deliberately excludes the video queue backend.
+        yield test + ["--features", "vulkan-video", "--lib", "desktop::vulkan_video::", "strict_vulkan"]
+        yield check + ["--features", "vulkan-video", "--bins"]
     if "hevc" in checks:
         yield test + ["--lib", "--run-ignored", "only", *HEVC_TESTS]
     if "desktop-wire" in checks:

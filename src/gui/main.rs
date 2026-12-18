@@ -667,7 +667,7 @@ mod tests {
         rt.state.st.host_desktop_encoders = vec![DesktopEncoderStatus {
             output: "eDP-1".into(),
             device: DesktopEncoderDevice {
-                backend: EncoderBackend::Qsv, pci_id: None, label: Some("Intel · renderD128".into()),
+                api: pico_connect_linux::media::gpu::DesktopEncoderApi::Backend(EncoderBackend::Qsv), pci_id: None, label: Some("Intel · renderD128".into()),
             },
         }];
         settle(&mut rt);

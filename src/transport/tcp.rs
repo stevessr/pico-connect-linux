@@ -169,7 +169,51 @@ fn is_tcp_congested(prev: Option<TcpInfoSnapshot>, cur: TcpInfoSnapshot) -> bool
     high_rtt && saturated_cwnd
 }
 
+// One counter set per strict pump, never per channel. No frame identifiers,
+// peer handle or payload are retained; a ticket moves with its exact packet.
+#[derive(Default)]
+pub(crate) struct RecoveryWrites {
+    admitted: AtomicU64,
+    written: AtomicU64,
+    unfinished: AtomicU64,
+}
+
+impl RecoveryWrites {
+    #[cfg(any(feature = "vulkan-video", test))]
+    pub(crate) fn totals(&self) -> (u64, u64, u64) {
+        let written = self.written.load(Ordering::Acquire);
+        let unfinished = self.unfinished.load(Ordering::Acquire);
+        let admitted = self.admitted.load(Ordering::Acquire);
+        (written, unfinished, admitted.saturating_sub(written + unfinished))
+    }
+
+    fn ticket(self: &Arc<Self>) -> RecoveryTicket {
+        self.admitted.fetch_add(1, Ordering::Release);
+        RecoveryTicket(Some(self.clone()))
+    }
+}
+
+// A dropped ticket means no confirmed full write (including partial writes).
+struct RecoveryTicket(Option<Arc<RecoveryWrites>>);
+
+impl RecoveryTicket {
+    fn complete(mut self) {
+        if let Some(stats) = self.0.take() {
+            stats.written.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for RecoveryTicket {
+    fn drop(&mut self) {
+        if let Some(stats) = &self.0 {
+            stats.unfinished.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
 struct QueuedVideoPacket {
+    recovery: Option<RecoveryTicket>,
     pkt: TransportPacket,
     mate: Option<TransportPacket>,
     enqueued_at: Instant,
@@ -266,6 +310,18 @@ fn stereo_fits_per_eye(state: &ChannelVideoState, incoming: [usize; 2]) -> bool 
     })
 }
 
+#[cfg(any(feature = "vulkan-video", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VulkanAdmission { Queued, StaleLink, Rejected }
+
+#[derive(Clone, Copy)]
+struct DesktopAdmission<'a> {
+    recovery: Option<&'a Arc<RecoveryWrites>>,
+    native: bool,
+    // Only strict Vulkan preflights an AU against a specific PRC1 socket.
+    link_generation: Option<(u64, &'a std::cell::Cell<bool>)>,
+}
+
 /// Per-channel round-robin bounded lossy video queue supporting `DropQueuedMediaData`-style
 /// purging and optional keyframe-gated recovery (drops orphaned P-frames until the next IDR arrives).
 pub struct QueuedVideoQueue {
@@ -291,11 +347,11 @@ impl QueuedVideoQueue {
     }
 
     pub fn push(&self, pkt: TransportPacket) -> bool {
-        self.push_internal(pkt, false, false, None, false, false)
+        self.push_internal(pkt, false, false, None, None)
     }
 
     pub fn push_frame(&self, pkt: TransportPacket, is_keyframe: bool) -> bool {
-        self.push_internal(pkt, is_keyframe, true, None, false, false)
+        self.push_internal(pkt, is_keyframe, true, None, None)
     }
 
     /// Admit and dequeue direct SteamVR eyes as one unit, but keep separate wire packets.
@@ -345,6 +401,7 @@ impl QueuedVideoQueue {
         }
         st.total_bytes += sizes[0] + sizes[1];
         st.items.push_back(QueuedVideoPacket {
+            recovery: None,
             pkt: left,
             mate: Some(right),
             enqueued_at: Instant::now(),
@@ -360,11 +417,17 @@ impl QueuedVideoQueue {
         true
     }
 
+    #[cfg(test)]
     fn push_desktop_frame(&self, pkt: TransportPacket, is_keyframe: bool, low_buffer_fps: Option<u32>, native: bool) -> bool {
-        self.push_internal(pkt, is_keyframe, true, low_buffer_fps.map(desktop_frame_age), native, true)
+        self.push_desktop(pkt, is_keyframe, low_buffer_fps, DesktopAdmission { native, link_generation: None, recovery: None })
     }
 
-    fn push_internal(&self, pkt: TransportPacket, is_keyframe: bool, keyframe_gated: bool, desktop_age: Option<Duration>, native: bool, desktop: bool) -> bool {
+    fn push_desktop(&self, pkt: TransportPacket, is_keyframe: bool, low_buffer_fps: Option<u32>, admission: DesktopAdmission<'_>) -> bool {
+        self.push_internal(pkt, is_keyframe, true, low_buffer_fps.map(desktop_frame_age), Some(admission))
+    }
+
+    fn push_internal(&self, pkt: TransportPacket, is_keyframe: bool, keyframe_gated: bool,
+                     desktop_age: Option<Duration>, admission: Option<DesktopAdmission<'_>>) -> bool {
         if self.closed.load(Ordering::Acquire) {
             return false;
         }
@@ -372,6 +435,16 @@ impl QueuedVideoQueue {
         let sz = pkt.payload.len();
         let now = Instant::now();
         let mut g = self.inner.lock().unwrap();
+        // Serialize with reset_after_reconnect before touching the channel.
+        // Even an old IDR must not reopen the new socket's reference chain.
+        if let Some((epoch, stale)) = admission.and_then(|a| a.link_generation)
+            && epoch != g.link.generation
+        {
+            stale.set(true);
+            return false;
+        }
+        let desktop = admission.is_some();
+        let native = admission.is_some_and(|a| a.native);
         if g.stereo_channels.is_some_and(|pair| pair.contains(&ch)) {
             g.clear_stereo_binding();
         }
@@ -410,6 +483,7 @@ impl QueuedVideoQueue {
             state.awaiting_keyframe = false;
             state.total_bytes += sz;
             state.items.push_back(QueuedVideoPacket {
+                recovery: admission.and_then(|a| a.recovery).map(RecoveryWrites::ticket),
                 pkt,
                 mate: None,
                 enqueued_at: now,
@@ -464,6 +538,7 @@ impl QueuedVideoQueue {
         }
         state.total_bytes += sz;
         state.items.push_back(QueuedVideoPacket {
+            recovery: None,
             pkt,
             mate: None,
             enqueued_at: now,
@@ -730,6 +805,7 @@ pub(crate) struct DesktopEncoderObservation(Arc<Mutex<DesktopGeneration>>);
 
 #[derive(Default)]
 struct DesktopGeneration {
+    failure: Option<String>,
     attempt: u64,
     device: Option<crate::media::gpu::DesktopEncoderDevice>,
     retired: bool,
@@ -749,6 +825,10 @@ impl DesktopEncoderObservation {
 
     pub(crate) fn current(&self) -> Option<crate::media::gpu::DesktopEncoderDevice> {
         self.0.lock().ok()?.device.clone()
+    }
+
+    pub(crate) fn take_failure(&self) -> Option<String> {
+        self.0.lock().unwrap().failure.take()
     }
 
     pub(crate) fn retire(&self) {
@@ -796,6 +876,7 @@ pub struct PeerSender {
     // Local desktop benchmark sink only. Its dummy channels are disconnected.
     pub(crate) benchmark_origin: Option<(u32, u32)>,
     desktop_observation: Option<DesktopEncoderObservation>,
+    pub(crate) strict_video: Option<String>,
     desktop_encoder: Option<Arc<DesktopEncoderTag>>,
 }
 
@@ -822,6 +903,7 @@ impl PeerSender {
             resync_rx: None,
             benchmark_origin: None,
             desktop_observation: None,
+            strict_video: None,
             desktop_encoder: None,
             video_counters: Arc::new(std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0)))),
         }
@@ -834,6 +916,24 @@ impl PeerSender {
         let mut peer = Self::new(ctrl_tx, mpsc::channel(1).0, peer_addr, true);
         peer.video_tx = VideoTx::Usb(tx);
         (peer, rx)
+    }
+
+    #[cfg(all(test, feature = "vulkan-video"))]
+    pub(crate) fn vulkan_test_link(usb: bool) -> (Self, Box<dyn FnMut() -> Option<TransportPacket> + Send>) {
+        let ctrl = mpsc::channel(1).0;
+        if usb {
+            let (peer, mut rx) = Self::usb(ctrl, "usb".into());
+            return (peer, Box::new(move || rx.try_recv().ok()?.into_current()));
+        }
+        let q = Arc::new(QueuedVideoQueue::new());
+        let peer = Self::new_managed(ctrl, q.clone(), "tcp".into(), Arc::new(Mutex::new(None)), watch::channel(0).1);
+        (peer, Box::new(move || Some(q.try_pop()?.pkt)))
+    }
+
+    #[cfg(all(test, feature = "vulkan-video"))]
+    pub(crate) fn stalled_desktop(ctrl: mpsc::Sender<TransportPacket>) -> Self {
+        Self::new_managed(ctrl, Arc::new(QueuedVideoQueue::new()), "127.0.0.1:9999".into(),
+            Arc::new(Mutex::new(None)), watch::channel(0).1)
     }
 
     fn new_managed(
@@ -853,6 +953,7 @@ impl PeerSender {
             resync_rx: Some(resync_rx),
             benchmark_origin: None,
             desktop_observation: None,
+            strict_video: None,
             desktop_encoder: None,
             video_counters: Arc::new(std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0)))),
         }
@@ -869,20 +970,30 @@ impl PeerSender {
     pub(crate) fn restart_desktop_encoder(
         &self, old: &DesktopEncoderObservation, channel: u8,
     ) -> DesktopEncoderObservation {
-        let mut state = old.0.lock().unwrap();
-        state.retired = true;
-        state.device = None;
-        self.clear_desktop_channel(channel);
+        let next_index = self.retire_desktop_encoder(old, channel);
         DesktopEncoderObservation(Arc::new(Mutex::new(DesktopGeneration {
-            next_index: state.next_index,
+            next_index,
             waiting_for_idr: true,
             ..Default::default()
         })))
     }
 
+    // Stop and resize share admission ordering. USB drops retired entries
+    // at dequeue; TCP can discard still-queued packets immediately. Never
+    // clear a channel twice: another generation may already be using it.
+    pub(crate) fn retire_desktop_encoder(&self, old: &DesktopEncoderObservation, channel: u8) -> Option<u32> {
+        let mut state = old.0.lock().unwrap();
+        if !state.retired {
+            state.retired = true;
+            state.device = None;
+            self.clear_desktop_channel(channel);
+        }
+        state.next_index
+    }
+
     // Caller holds the generation lock: a retiring worker must never
     // purge a replacement stream that has already acquired the channel.
-    pub(crate) fn clear_desktop_channel(&self, channel: u8) {
+    fn clear_desktop_channel(&self, channel: u8) {
         if channel != 0 && let VideoTx::Managed(queue) = &self.video_tx {
             let mut q = queue.inner.lock().unwrap();
             if !q.stereo_channels.is_some_and(|pair| pair.contains(&channel)) {
@@ -910,6 +1021,80 @@ impl PeerSender {
         let mut sender = self.clone();
         sender.desktop_observation = Some(observation);
         sender
+    }
+
+    pub(crate) fn report_desktop_failure(&self, reason: String) {
+        if let Some(obs) = &self.desktop_observation {
+            let mut state = obs.0.lock().unwrap();
+            if !state.retired { state.failure = Some(reason); }
+        }
+    }
+
+    #[cfg(any(feature = "vulkan-video", test))]
+    pub(crate) fn for_vulkan_video(&self, uuid: &str) -> Self {
+        let mut sender = self.clone();
+        sender.desktop_encoder = self.desktop_observation.as_ref().map(|o| {
+            o.begin(crate::media::gpu::vulkan_device(uuid))
+        });
+        sender
+    }
+
+    #[cfg(any(feature = "vulkan-video", test))]
+    pub(crate) fn vulkan_write_monitor(&self) -> Option<Arc<RecoveryWrites>> {
+        matches!(&self.video_tx, VideoTx::Managed(_)).then(Arc::default)
+    }
+
+    /// Advisory only: another display may take the last USB slot while
+    /// the GPU is encoding. The actual enqueue remains authoritative.
+    #[cfg(any(feature = "vulkan-video", test))]
+    pub(crate) fn vulkan_ready(&self, ch: u8) -> anyhow::Result<(bool, bool, u64)> {
+        match &self.video_tx {
+            VideoTx::Managed(queue) => {
+                anyhow::ensure!(!queue.closed.load(Ordering::Acquire), "video queue closed");
+                let feedback = queue.feedback(&[ch]);
+                Ok((feedback.pending_frames == 0, feedback.needs_idr, feedback.link.generation))
+            }
+            VideoTx::Usb(tx) => {
+                anyhow::ensure!(!tx.is_closed(), "USB video channel closed");
+                Ok((tx.capacity() != 0, false, 0))
+            }
+            VideoTx::Mpsc(tx) => {
+                anyhow::ensure!(!tx.is_closed(), "video channel closed");
+                Ok((tx.capacity() != 0, false, 0))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_send_vulkan_frame(&self, ch: u8, packet: Bytes, key: bool, fps: u32, generation: u64) -> anyhow::Result<bool> {
+        Ok(self.admit_vulkan_frame(ch, packet, key, fps, generation, None)? == VulkanAdmission::Queued)
+    }
+
+    /// Validate the complete PICO packet (including dynamic extensions), not
+    /// the Annex B payload. Only a transient rejection should request an IDR.
+    #[cfg(any(feature = "vulkan-video", test))]
+    pub(crate) fn admit_vulkan_frame(&self, ch: u8, packet: Bytes, key: bool, fps: u32, generation: u64,
+                                     recovery: Option<&Arc<RecoveryWrites>>) -> anyhow::Result<VulkanAdmission> {
+        super::framing::packet_header(ch, packet.len())?;
+        match &self.video_tx {
+            VideoTx::Managed(queue) => {
+                let max = if key { MAX_KEYFRAME_BYTES } else { MAX_PER_CHANNEL_VIDEO_BYTES };
+                anyhow::ensure!(packet.len() <= max,
+                    "Vulkan Video packet {} bytes exceeds queue limit {max}; lower desktop bitrate or resolution", packet.len());
+                anyhow::ensure!(!queue.closed.load(Ordering::Acquire), "video queue closed");
+            }
+            VideoTx::Usb(tx) => anyhow::ensure!(!tx.is_closed(), "USB video channel closed"),
+            VideoTx::Mpsc(tx) => anyhow::ensure!(!tx.is_closed(), "video channel closed"),
+        }
+        // Stack-only rejection detail, set synchronously under the existing queue lock.
+        // Sampling generation again after a rejection could attribute a later reconnect to it.
+        let stale = std::cell::Cell::new(false);
+        let accepted = self.send_desktop_frame(ch, packet, key, fps, DesktopAdmission {
+            native: true, link_generation: Some((generation, &stale)), recovery,
+        });
+        Ok(if accepted { VulkanAdmission::Queued } else if stale.get() {
+            VulkanAdmission::StaleLink
+        } else { VulkanAdmission::Rejected })
     }
 
     pub(crate) fn for_desktop_encoder(&self, backend: crate::media::encoder::EncoderBackend, device: Option<&str>) -> Self {
@@ -1101,14 +1286,14 @@ impl PeerSender {
 
     /// Desktop-specific low-buffer path; VR and generic video retain their queue policy.
     pub fn try_send_desktop_frame(&self, channel: u8, payload: Bytes, is_keyframe: bool, fps: u32) -> bool {
-        self.send_desktop_frame(channel, payload, is_keyframe, fps, false)
+        self.send_desktop_frame(channel, payload, is_keyframe, fps, DesktopAdmission { native: false, link_generation: None, recovery: None })
     }
 
     pub(crate) fn try_send_native_desktop_frame(&self, channel: u8, payload: Bytes, is_keyframe: bool, fps: u32) -> bool {
-        self.send_desktop_frame(channel, payload, is_keyframe, fps, true)
+        self.send_desktop_frame(channel, payload, is_keyframe, fps, DesktopAdmission { native: true, link_generation: None, recovery: None })
     }
 
-    fn send_desktop_frame(&self, channel: u8, payload: Bytes, is_keyframe: bool, fps: u32, native: bool) -> bool {
+    fn send_desktop_frame(&self, channel: u8, payload: Bytes, is_keyframe: bool, fps: u32, admission: DesktopAdmission<'_>) -> bool {
         if self.benchmark_origin.is_some() {
             // Count complete encoded access units, then discard immediately.
             // In particular never honor PICO_DUMP_VIDEO_DIR for local samples.
@@ -1139,8 +1324,8 @@ impl PeerSender {
                 desktop: self.desktop_observation.clone().zip(gate.as_ref().map(|state| state.attempt)),
             }).is_ok(),
             VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
-            VideoTx::Managed(q) => q.push_desktop_frame(
-                TransportPacket { channel, payload }, is_keyframe, desktop_low_buffer().then_some(fps), native,
+            VideoTx::Managed(q) => q.push_desktop(
+                TransportPacket { channel, payload }, is_keyframe, desktop_low_buffer().then_some(fps), admission,
             ),
         };
         if accepted && let Some(state) = gate.as_mut() {
@@ -1695,6 +1880,7 @@ async fn run_writer_half(
     let speaker = Arc::clone(&ctrl_rx.speaker);
     let mut last_audio_write: Option<Instant> = None;
     loop {
+        let mut recovery = None;
         let (pkt, video_since, audio_since) = tokio::select! {
             biased;
             res = cancel_rx.changed() => {
@@ -1799,6 +1985,7 @@ async fn run_writer_half(
                         }
                         continue;
                     }
+                    recovery = q.recovery;
                     pending_eye = q.mate.map(|mate| (mate, q.enqueued_at));
                     (q.pkt, Some(q.enqueued_at), None)
                 }
@@ -1845,6 +2032,7 @@ async fn run_writer_half(
             debug!(peer = %peer_addr, "{}", crate::tr_fmt!("TCP write error: {e}", "TCP 写入错误：{e}"));
             break;
         }
+        if let Some(ticket) = recovery { ticket.complete(); }
         if let Some(since) = audio_since {
             let completed = Instant::now();
             speaker.record_write(completed.saturating_duration_since(since));
@@ -2259,7 +2447,7 @@ mod tests {
         rx.try_recv().unwrap();
         assert!(intel.try_send_desktop_frame(7, Bytes::from_static(b"encoded"), true, 60));
         let route = observation.current().unwrap();
-        assert_eq!(route.backend, EncoderBackend::Qsv);
+        assert_eq!(route.api, crate::media::gpu::DesktopEncoderApi::Backend(EncoderBackend::Qsv));
         assert_eq!(route.label.as_deref(), Some("/dev/dri/renderD999999"));
         rx.try_recv().unwrap();
 
@@ -2267,7 +2455,7 @@ mod tests {
         assert!(observation.current().is_none());
         assert!(fallback.try_send_native_desktop_frame(7, Bytes::from_static(b"fresh"), true, 60));
         drop(intel);
-        assert_eq!(observation.current().unwrap().backend, EncoderBackend::Software);
+        assert_eq!(observation.current().unwrap().api, crate::media::gpu::DesktopEncoderApi::Backend(EncoderBackend::Software));
         drop(fallback);
         assert!(observation.current().is_none());
     }
@@ -2299,6 +2487,95 @@ mod tests {
                 payload: Bytes::from_static(b"right"),
             },
         ]
+    }
+
+    #[tokio::test]
+    async fn strict_vulkan_stop_purges_only_queued_desktop_generation() {
+        // No consumer until stop: the writer is stuck on an earlier packet.
+        let q = Arc::new(QueuedVideoQueue::new());
+        let (tx, rx) = mpsc::channel(2);
+        let mut peer = PeerSender::new_managed(tx, q.clone(), "test".into(),
+            Arc::new(Mutex::new(None)), watch::channel(0).1);
+        let mut priority = peer.priority_receiver(rx);
+        let old = DesktopEncoderObservation::default();
+        let sender = peer.observing_desktop_encoder(old.clone());
+        let writes = sender.vulkan_write_monitor().unwrap();
+        assert_eq!(sender.admit_vulkan_frame(5, Bytes::from_static(b"old"), true, 90, 0, Some(&writes)).unwrap(),
+            VulkanAdmission::Queued);
+        assert_eq!(writes.totals(), (0, 0, 1));
+        assert!(peer.try_send_desktop_frame(6, Bytes::from_static(b"other"), true, 90));
+        assert!(q.push_stereo_pair(stereo_pair(1, 2), true, 90));
+        assert!(peer.try_send_ctrl(0, Bytes::from_static(b"ctrl")).unwrap());
+        assert!(peer.try_send_audio(4, Bytes::from_static(b"pcm")).unwrap());
+        peer.retire_desktop_encoder(&old, 5);
+        assert_eq!(writes.totals(), (0, 1, 0));
+        assert_eq!(q.feedback(&[5]).pending_frames, 0);
+        assert!(!sender.try_send_vulkan_frame(5, Bytes::from_static(b"late"), true, 90, 0).unwrap());
+        let fresh = peer.observing_desktop_encoder(DesktopEncoderObservation::default());
+        assert!(fresh.try_send_vulkan_frame(5, Bytes::from_static(b"new"), true, 90, 0).unwrap());
+        // A duplicate failure may arrive after this channel has been reused.
+        peer.retire_desktop_encoder(&old, 5);
+        // Even a bad stale binding must not purge either eye.
+        peer.retire_desktop_encoder(&DesktopEncoderObservation::default(), 1);
+        assert_eq!(priority.recv().await.unwrap().channel, 0);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), priority.recv()).await.unwrap().unwrap().channel, 4);
+        assert_eq!(q.try_pop().unwrap().pkt.payload.as_ref(), b"other");
+        let pair = q.try_pop().unwrap();
+        assert_eq!((pair.pkt.channel, pair.mate.unwrap().channel), (1, 2));
+        assert_eq!(q.try_pop().unwrap().pkt.payload.as_ref(), b"new");
+        assert!(q.try_pop().is_none());
+    }
+
+    #[test]
+    fn strict_vulkan_usb_stop_discards_only_retired_generation_and_reports_close() {
+        let (peer, mut rx) = PeerSender::usb(mpsc::channel(1).0, "usb".into());
+        let old = DesktopEncoderObservation::default();
+        let sender = peer.observing_desktop_encoder(old.clone());
+        assert!(sender.vulkan_write_monitor().is_none());
+        assert_eq!(sender.vulkan_ready(5).unwrap(), (true, false, 0));
+        assert!(sender.try_send_vulkan_frame(5, Bytes::from_static(b"old"), true, 90, 0).unwrap());
+        peer.retire_desktop_encoder(&old, 5);
+        let fresh = peer.observing_desktop_encoder(DesktopEncoderObservation::default());
+        assert!(fresh.try_send_vulkan_frame(5, Bytes::from_static(b"new"), true, 90, 0).unwrap());
+        assert_eq!(fresh.vulkan_ready(5).unwrap(), (false, false, 0));
+        assert!(rx.try_recv().unwrap().into_current().is_none());
+        assert_eq!(fresh.vulkan_ready(5).unwrap(), (true, false, 0));
+        assert_eq!(rx.try_recv().unwrap().into_current().unwrap().payload.as_ref(), b"new");
+        drop(rx);
+        assert!(fresh.vulkan_ready(5).is_err());
+        assert!(fresh.try_send_vulkan_frame(5, Bytes::new(), true, 90, 0).is_err());
+    }
+
+    #[test]
+    fn strict_vulkan_packet_checks_packed_limits_and_recovers_from_congestion() {
+        use crate::media::{dynamic_packet::VideoPacketFormat, gpu::DesktopEncoderApi};
+        use crate::proto::ps_rpc::package_config::PackageType;
+        let queue = Arc::new(QueuedVideoQueue::new());
+        let peer = PeerSender::new_managed(mpsc::channel(1).0, queue.clone(), "test".into(),
+            Arc::new(Mutex::new(None)), watch::channel(0).1);
+        let format = VideoPacketFormat { kind: PackageType::KDynamicExtension, legacy_dynamic: true };
+        let obs = DesktopEncoderObservation::new(format);
+        let worker = peer.observing_desktop_encoder(obs.clone())
+            .for_vulkan_video("GPU-11112222-3333-4444-aaaa-bbbbccccdddd");
+        for (key, limit) in [(true, MAX_KEYFRAME_BYTES), (false, MAX_PER_CHANNEL_VIDEO_BYTES)] {
+            let packet = format.serialize_extensions(1, &[], &vec![0; limit]);
+            assert!(packet.len() > limit);
+            assert!(worker.try_send_vulkan_frame(3, packet, key, 60, 0).is_err());
+        }
+        assert!(obs.current().is_none());
+        let send = |index, key| worker.try_send_vulkan_frame(3,
+            format.serialize_extensions(index, &[], b"encoded"), key, 60, 0).unwrap();
+        assert!(send(1, true));
+        assert_eq!(obs.current().unwrap().api, DesktopEncoderApi::VulkanVideo);
+        queue.try_pop().unwrap();
+        let mut rejected = false;
+        for n in 2..10 {
+            if !send(n, false) { rejected = true; break; }
+        }
+        assert!(rejected);
+        assert!(send(10, true));
+        assert!(queue.try_pop().unwrap().is_keyframe);
+        assert_eq!(worker.desktop_start_index(), 11);
     }
 
     #[test]
@@ -2984,6 +3261,38 @@ mod tests {
             .unwrap();
         assert_eq!(&p1.payload[..], b"msg-before-drop");
 
+        // Drive the actual queue -> TCP writer -> decoder. Hold the preflight
+        // generation across the drop to model an IDR still on the GPU.
+        async fn expect_frame(socket: &mut TcpStream, expected: &[u8]) {
+            let mut decoder = PacketDecoder::new();
+            let mut buf = [0; 128];
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert_ne!(n, 0);
+                    decoder.push(&buf[..n]);
+                    if let Some(pkt) = decoder.decode_next().unwrap() {
+                        assert_eq!(pkt.channel, 5);
+                        assert_eq!(pkt.payload.as_ref(), expected);
+                        break;
+                    }
+                }
+            }).await.unwrap();
+        }
+        let format = crate::media::dynamic_packet::VideoPacketFormat {
+            kind: crate::proto::ps_rpc::package_config::PackageType::KDynamicExtension,
+            legacy_dynamic: true,
+        };
+        let observation = DesktopEncoderObservation::new(format);
+        let video = srv_sender.observing_desktop_encoder(observation.clone());
+        let send = |index, body: &[u8], key, generation| video.try_send_vulkan_frame(
+            5, format.serialize_extensions(index, &[], body), key, 90, generation,
+        ).unwrap();
+        let (true, _, first) = video.vulkan_ready(5).unwrap() else { panic!("not ready") };
+        assert!(send(1, b"initial", true, first));
+        expect_frame(&mut c1, &format.serialize_extensions(1, &[], b"initial")).await;
+        let (true, false, inflight) = video.vulkan_ready(5).unwrap() else { panic!("blocked") };
+
         // Simulate abrupt Wi-Fi drop on client socket #1
         let before_drop = srv_sender.audio_epoch();
         drop(c1);
@@ -3007,6 +3316,42 @@ mod tests {
         // A capture started on the first socket must not reach the second one.
         assert!(!srv_sender.try_send_audio_at(before_drop, 7, Bytes::from_static(b"old")).unwrap());
 
+        let (true, true, fresh) = video.vulkan_ready(5).unwrap() else { panic!("no IDR gate") };
+        assert_ne!(inflight, fresh);
+        let stats = video.vulkan_write_monitor().unwrap();
+        assert_eq!(video.admit_vulkan_frame(5, format.serialize_extensions(2, &[], b"stale IDR"),
+            true, 90, inflight, Some(&stats)).unwrap(), VulkanAdmission::StaleLink);
+        assert_eq!(video.admit_vulkan_frame(5, format.serialize_extensions(2, &[], b"missing dependency"),
+            false, 90, fresh, None).unwrap(), VulkanAdmission::Rejected);
+        assert_eq!(video.desktop_start_index(), 2);
+        assert_eq!(stats.totals(), (0, 0, 0)); // stale IDR never acquired a ticket
+        assert_eq!(video.admit_vulkan_frame(5, format.serialize_extensions(2, &[], b"recovery"),
+            true, 90, fresh, Some(&stats)).unwrap(), VulkanAdmission::Queued);
+        expect_frame(&mut c2, &format.serialize_extensions(2, &[], b"recovery")).await;
+        assert!(!send(3, b"stale P", false, inflight));
+        assert_eq!(video.desktop_start_index(), 3);
+        assert!(send(3, b"live P", false, fresh));
+        expect_frame(&mut c2, &format.serialize_extensions(3, &[], b"live P")).await;
+
+        // The subsequent P reached this socket, so its preceding IDR was
+        // necessarily completed by the same serial writer. P has no ticket.
+        assert_eq!(stats.totals(), (1, 0, 0));
+
+        // On the current-thread runtime no writer runs between admission and
+        // retirement. Reuse the same channel without inheriting the old ticket.
+        assert_eq!(video.admit_vulkan_frame(5, format.serialize_extensions(4, &[], b"retired"),
+            true, 90, fresh, Some(&stats)).unwrap(), VulkanAdmission::Queued);
+        assert_eq!(stats.totals(), (1, 0, 1));
+        let replacement = srv_sender.restart_desktop_encoder(&observation, 5);
+        assert_eq!(stats.totals(), (1, 1, 0));
+        let next = srv_sender.observing_desktop_encoder(replacement);
+        let next_stats = next.vulkan_write_monitor().unwrap();
+        assert_eq!(next.desktop_start_index(), 5);
+        let replacement_frame = format.serialize_extensions(5, &[], b"replacement");
+        assert_eq!(next.admit_vulkan_frame(5, replacement_frame.clone(), true, 90, fresh,
+            Some(&next_stats)).unwrap(), VulkanAdmission::Queued);
+        expect_frame(&mut c2, &replacement_frame).await;
+
         // Server reply also arrives on client socket #2
         srv_sender
             .send(0, Bytes::from_static(b"reply-on-c2"))
@@ -3021,6 +3366,8 @@ mod tests {
         dec.push(&buf[..n]);
         let reply = dec.decode_next().unwrap().unwrap();
         assert_eq!(&reply.payload[..], b"reply-on-c2");
+        assert_eq!(stats.totals(), (1, 1, 0));
+        assert_eq!(next_stats.totals(), (1, 0, 0));
 
         // No second PeerSession was created
         assert!(srv_sess_rx.try_recv().is_err());
