@@ -71,6 +71,9 @@ enum ActiveVirtualBackend {
     NiriDrmVirtual {
         output_name: String,
     },
+    NiriNativeVirtual {
+        output_name: String,
+    },
 }
 
 pub struct ActiveVirtualDisplay {
@@ -229,6 +232,9 @@ impl VirtualDisplayManager {
         if !super::niri::active() {
             return true;
         }
+        if !matches!(super::niri_virtual::supported(), Ok(false)) {
+            return false;
+        }
         let is_non_root = unsafe { libc::geteuid() } != 0;
         is_non_root
             && super::niri::find_available_virtual_output(managed_outputs).is_none()
@@ -238,9 +244,8 @@ impl VirtualDisplayManager {
 
     /// Create a virtual monitor.
     ///
-    /// On niri (which does not implement `org.gnome.Mutter.ScreenCast.Session.RecordVirtual`),
-    /// uses a niri-controlled `Virtual-*` DRM output (via `vkms`) so niri manages its layout,
-    /// windows, screencopy capture, and virtual pointer input natively.
+    /// On niri, prefer its native virtual-output IPC when available. Stock niri uses
+    /// a niri-controlled `Virtual-*` DRM output (VKMS). Both use native screencopy.
     /// Elsewhere (KDE Plasma 6, GNOME), uses `org.freedesktop.portal.ScreenCast` (`SourceType::Virtual`).
     pub async fn create_virtual_display(
         &self,
@@ -464,6 +469,30 @@ fi
             "CLI virtual display creation is only supported under niri"
         );
         let max = max_displays.clamp(1, 31);
+        let native = tokio::task::spawn_blocking(move || -> Result<Option<DisplayInfo>> {
+            if !super::niri_virtual::supported()? {
+                return Ok(None);
+            }
+            let (width, height, fps) = validate_virtual_mode(width, height, fps)?;
+            let standalone = super::niri_virtual::Standalone::current()?;
+            let active = standalone.summaries()?.iter().filter(|(_, mode)| mode.is_some()).count();
+            anyhow::ensure!(active < max, "virtual display limit reached ({active}/{max})");
+            let mut info = super::niri_virtual::create(width, height, fps)?;
+            let name = &info.display_name;
+            if let Err(error) = standalone.remember(name) {
+                if let Err(cleanup) = super::niri_virtual::remove(name) {
+                    warn!(%name, %cleanup, "could not remove unrecorded niri output");
+                }
+                return Err(error.context("recording ownership of niri virtual output"));
+            }
+            info.display_id = name.clone();
+            info.display_type = DisplayType::KDisplayTypePicoVirtual as i32;
+            info.main_display = false;
+            Ok(Some(info))
+        }).await.context("niri native virtual output task panicked")??;
+        if let Some(info) = native {
+            return Ok(info);
+        }
         let virtuals = tokio::task::spawn_blocking(super::niri::list_virtual_outputs)
             .await
             .context("listing niri virtual outputs panicked")?;
@@ -507,13 +536,16 @@ fi
         })
     }
 
-    /// List all niri `Virtual-*` outputs and their active geometry if enabled.
+    /// List standalone native outputs, or legacy VKMS outputs on stock niri.
     pub fn list_niri_virtual_displays()
-    -> Result<Vec<(String, Option<(u32, u32, i32, i32, i32)>)>> {
+    -> Result<Vec<super::niri::OutputSummary>> {
         anyhow::ensure!(
             super::niri::active(),
             "CLI virtual display listing is only supported under niri"
         );
+        if super::niri_virtual::supported()? {
+            return super::niri_virtual::Standalone::current()?.summaries();
+        }
         super::niri::virtual_output_summaries()
     }
 
@@ -523,6 +555,18 @@ fi
             super::niri::active(),
             "CLI virtual display disable is only supported under niri"
         );
+        if super::niri_virtual::supported()? {
+            let standalone = super::niri_virtual::Standalone::current()?;
+            let outputs = standalone.targets(target)?;
+            let mut disabled = Vec::new();
+            for (name, mode) in outputs {
+                if mode.is_some() {
+                    super::niri::set_virtual_output_enabled(&name, false, 0, 0, 0, None)?;
+                    disabled.push(name);
+                }
+            }
+            return Ok(disabled);
+        }
         let virtuals = super::niri::list_virtual_outputs();
         let requested = target.map(str::trim).filter(|s| !s.is_empty());
         let to_disable: Vec<String> = match requested {
@@ -559,6 +603,17 @@ fi
             super::niri::active(),
             "CLI virtual display deletion is only supported under niri"
         );
+        if super::niri_virtual::supported()? {
+            let standalone = super::niri_virtual::Standalone::current()?;
+            let outputs = standalone.targets(target)?;
+            let mut removed = Vec::new();
+            for (name, _) in outputs {
+                super::niri_virtual::remove(&name)?;
+                standalone.forget(&name)?;
+                removed.push(name);
+            }
+            return Ok(removed);
+        }
         let virtuals = super::niri::list_virtual_outputs();
         let requested = target.map(str::trim).filter(|s| !s.is_empty());
 
@@ -676,6 +731,21 @@ modprobe -r vkms 2>/dev/null || true
         fps: u32,
     ) -> Result<(DisplayInfo, Option<u32>)> {
         let _create_guard = self.niri_create_lock.lock().await;
+        let native = tokio::task::spawn_blocking(move || -> Result<Option<DisplayInfo>> {
+            if super::niri_virtual::supported()? {
+                return super::niri_virtual::create(width, height, fps).map(Some);
+            }
+            Ok(None)
+        }).await.context("niri native virtual output task panicked")??;
+        if let Some(mut info) = native {
+            let output_name = info.display_name.clone();
+            info.display_id = display_id.to_owned();
+            info.display_type = DisplayType::KDisplayTypePicoVirtual as i32;
+            info.main_display = false;
+            return Ok((self.register_niri_virtual(
+                info, width, height, ActiveVirtualBackend::NiriNativeVirtual { output_name },
+            ).await, None));
+        }
         let managed_outputs: Vec<String> = self
             .targets
             .read()
@@ -711,6 +781,17 @@ modprobe -r vkms 2>/dev/null || true
             resolution_list: super::display::standard_resolutions(width as f32, height as f32),
             rotation_clockwise_degree: 0,
         };
+        let info = self.register_niri_virtual(
+            info, width, height, ActiveVirtualBackend::NiriDrmVirtual { output_name },
+        ).await;
+        Ok((info, None))
+    }
+
+    async fn register_niri_virtual(
+        &self, info: DisplayInfo, width: u32, height: u32, backend: ActiveVirtualBackend,
+    ) -> DisplayInfo {
+        let display_id = &info.display_id;
+        let output_name = &info.display_name;
         if let Ok(mut t) = self.targets.write() {
             t.insert(
                 display_id.to_string(),
@@ -727,13 +808,12 @@ modprobe -r vkms 2>/dev/null || true
                 display_id: display_id.to_string(),
                 pipewire_node_id: 0,
                 info: info.clone(),
-                backend: Some(ActiveVirtualBackend::NiriDrmVirtual {
-                    output_name: output_name.clone(),
-                }),
+                backend: Some(backend),
             },
         );
-        info!(id = %display_id, output = %output_name, width, height, "{}", crate::i18n::tr("enabled niri-controlled Virtual DRM output", "已启用 niri 控制的虚拟 DRM 输出"));
-        Ok((info, None))
+        info!(id = %display_id, output = %output_name, width, height, "{}",
+            crate::i18n::tr("enabled niri virtual output", "已启用 niri 虚拟输出"));
+        info
     }
 
     /// Spawn a background task to acquire the Wayland `org.freedesktop.portal.ScreenCast`
@@ -1215,11 +1295,13 @@ modprobe -r vkms 2>/dev/null || true
             let v = guard
                 .get(display_id)
                 .with_context(|| format!("unknown virtual display: {display_id}"))?;
-            let fps = requested_fps.unwrap_or((v.info.refresh_rate_khz.max(60_000) / 1000) as u32);
             match &v.backend {
-                Some(ActiveVirtualBackend::NiriDrmVirtual { output_name }) => {
-                    (output_name.clone(), fps)
-                }
+                Some(ActiveVirtualBackend::NiriDrmVirtual { output_name }) => (
+                    output_name.clone(), requested_fps.unwrap_or((v.info.refresh_rate_khz.max(60_000) / 1000) as u32)
+                ),
+                Some(ActiveVirtualBackend::NiriNativeVirtual { output_name }) => (
+                    output_name.clone(), requested_fps.unwrap_or((v.info.refresh_rate_khz.max(1000) / 1000) as u32)
+                ),
                 Some(ActiveVirtualBackend::Portal { .. }) | None => {
                     anyhow::bail!(
                         "live resolution change is not supported for ScreenCast portal virtual displays"
@@ -1279,6 +1361,13 @@ modprobe -r vkms 2>/dev/null || true
                     super::niri::set_virtual_output_enabled(&output_name, false, 0, 0, 0, None)
                 })
                 .await;
+            }
+            Some(ActiveVirtualBackend::NiriNativeVirtual { output_name }) => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(error) = super::niri_virtual::remove(&output_name) {
+                        warn!(%output_name, %error, "could not remove PICO niri virtual output");
+                    }
+                }).await;
             }
             None => {}
         }
@@ -1521,11 +1610,16 @@ modprobe -r vkms 2>/dev/null || true
     }
 }
 
-/// Merge by manager ID and, for niri DRM virtual connectors, by exact connector name.
+/// Whether this name can identify a PICO-managed niri virtual output.
+pub fn is_niri_virtual_output(name: &str) -> bool {
+    name.starts_with("Virtual-") || super::niri_virtual::is_pico_name(name)
+}
+
+/// Merge by manager ID and, for managed niri outputs, by exact connector name.
 pub fn merge_display_lists(mut detected: Vec<DisplayInfo>, managed: Vec<DisplayInfo>) -> Vec<DisplayInfo> {
     for mut v in managed {
         let matches = |d: &DisplayInfo| d.display_id == v.display_id
-            || (v.display_name.starts_with("Virtual-") && d.display_name == v.display_name);
+            || (is_niri_virtual_output(&v.display_name) && d.display_name == v.display_name);
         if let Some(os) = detected.iter().find(|d| matches(d) && d.display_type != DisplayType::KDisplayTypePicoVirtual as i32) {
             v.origin_x = os.origin_x;
             v.origin_y = os.origin_y;
@@ -1535,7 +1629,7 @@ pub fn merge_display_lists(mut detected: Vec<DisplayInfo>, managed: Vec<DisplayI
             if os.current_resolution.is_some() { v.current_resolution = os.current_resolution.clone(); }
         }
         detected.retain(|d| d.display_id != v.display_id
-            && !(v.display_name.starts_with("Virtual-") && d.display_name == v.display_name));
+            && !(is_niri_virtual_output(&v.display_name) && d.display_name == v.display_name));
         detected.push(v);
     }
     let mut ids = std::collections::HashSet::new();

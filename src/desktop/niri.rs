@@ -44,6 +44,8 @@ struct Logical {
     transform: String,
 }
 
+pub(super) type OutputSummary = (String, Option<(u32, u32, i32, i32, i32)>);
+
 pub(super) struct Layout {
     outputs: BTreeMap<String, Output>,
 }
@@ -184,6 +186,15 @@ impl Layout {
         self.enabled().any(|(output, _, _)| output == name)
     }
 
+    pub(super) fn output_summary(&self, name: &str) -> Option<Option<(u32, u32, i32, i32, i32)>> {
+        let o = self.outputs.get(name)?;
+        Some(o.logical.as_ref().and_then(|l| {
+            let m = o.modes.get(o.current_mode?)?;
+            let (w, h) = l.pixels(m);
+            Some((w, h, m.refresh_rate, l.x, l.y))
+        }))
+    }
+
     pub(super) fn output_transform(&self, output: &str) -> Option<&str> {
         Some(&self.outputs.get(output)?.logical.as_ref()?.transform)
     }
@@ -279,7 +290,8 @@ impl Layout {
                 // The ScreenCast stream is already transformed by the compositor.
                 let (w, h) = l.pixels(m);
                 let is_main = primary.is_some_and(|p| p == name.as_str());
-                let resolution_list = if name.starts_with("Virtual-") {
+                let resolution_list = if name.starts_with("Virtual-")
+                    || super::niri_virtual::is_pico_name(name) {
                     super::display::standard_resolutions(w as f32, h as f32)
                 } else {
                     let mut modes = vec![Resolution {
@@ -481,6 +493,9 @@ pub(super) fn set_output_resolution(name: &str, width: u32, height: u32, fps: u3
         width >= 320 && height >= 240,
         "invalid output resolution {width}x{height}"
     );
+    if super::niri_virtual::is_pico_name(name) {
+        return super::niri_virtual::set_mode(name, width, height, fps);
+    }
     let mode_arg = format!("{width}x{height}");
     if name.starts_with("Virtual-") {
         let fps = fps.max(60);

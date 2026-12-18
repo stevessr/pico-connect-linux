@@ -51,7 +51,8 @@ def affected(path):
         return {"cli"}
     if path == "src/i18n.rs":
         return {"i18n::", "gui", "cli"}
-    if path in {"src/desktop/benchmark.rs", "src/desktop/capture.rs", "src/desktop/virtual_display.rs"}:
+    if path in {"src/desktop/benchmark.rs", "src/desktop/capture.rs",
+                "src/desktop/virtual_display.rs", "src/desktop/niri_virtual.rs"}:
         checks = {"desktop::", "session::refresh_cap_tests::", "gui", "media::encoder_probe::", "x11"}
         if path == "src/desktop/capture.rs":
             checks.add("desktop-wire")
