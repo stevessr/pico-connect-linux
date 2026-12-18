@@ -6001,6 +6001,7 @@ impl PeerSession {
             self.activate_pending_audio(pa);
         }
 
+        self.input.set_stick_streams(self.active_desktop.keys());
         self.sync_stream_activity();
         let _ = self
             .send_mouse_cursor_style(MouseCursorStyle::KMouseCursorStyleDefault)
@@ -7396,6 +7397,9 @@ impl PeerSession {
                 }
             }
         }
+        if stopped_any {
+            self.input.set_stick_streams(self.active_desktop.keys());
+        }
         if stopped_any && !self.desktop_demands.is_empty() {
             if let Err(e) = budget::allocate(self.desktop_demands.clone(), self.cfg.desktop_cap_kbps())
                 .and_then(|rates| self.apply_desktop_rates(&rates))
@@ -7433,6 +7437,7 @@ impl PeerSession {
             st.host_desktop_encoders.clear();
         });
         self.input.pause_desktop_pointer();
+        self.input.set_stick_streams(std::iter::empty());
         self.input.clear_all_display_stream_x_scales();
         if let Some(ch) = self.desktop_event_channel.take() {
             self.channel_roles.remove(&ch);
@@ -8902,6 +8907,59 @@ mod refresh_cap_tests {
         assert!(!snap.left_controller_pose.active);
         assert!(snap.right_controller_pose.active);
         assert_eq!(snap.right_controller_pose.orientation, [0., 0.6, 0., 0.8]);
+    }
+
+    #[tokio::test]
+    async fn desktop_stick_focus_follows_switch_rays_and_active_streams() {
+        use crate::desktop::input::niri_input_fixture;
+        use crate::proto::ps_rpc::SideType::{KSideLeft, KSideRight};
+
+        let (mut session, _client, _rx) = loopback_stereo().await;
+        session.input = niri_input_fixture();
+        session.app_connected = true;
+        for id in ["1", "2"] {
+            session.active_desktop.insert(id.into(), ActiveStreamGroup {
+                desktop_encoder: None, stop_tx: watch::channel(false).0, channels: vec![],
+            });
+        }
+        session.input.set_stick_streams(session.active_desktop.keys());
+        let ray = |device_id, id: &str, action_event| {
+            let motion = MotionEvent {
+                device_id, display_id: id.into(), action_event,
+                normalized_x: 0.5, normalized_y: 0.5, ..Default::default()
+            };
+            Bytes::from(make_event_message(event_types::MOTION_EVENT, &motion).encode_to_vec())
+        };
+        let controls = |hand: crate::proto::ps_rpc::SideType, joystick_y| {
+            let sample = ControllerButtonEvent {
+                active: true, hand_side: hand as i32, joystick_y, ..Default::default()
+            };
+            Bytes::from(make_event_message(event_types::CONTROLLER_BUTTON, &sample).encode_to_vec())
+        };
+
+        session.handle_switch_channel(1, ray(100001, "1", 9)).await.unwrap();
+        session.handle_switch_channel(1, ray(100002, "2", 9)).await.unwrap();
+        session.handle_switch_channel(1, controls(KSideLeft, -0.9)).await.unwrap();
+        assert!(session.input.joystick_scroll_active());
+        session.handle_switch_channel(1, ray(100001, "1", 10)).await.unwrap();
+        session.handle_switch_channel(1, controls(KSideLeft, -0.9)).await.unwrap();
+        assert!(!session.input.joystick_scroll_active());
+        session.handle_switch_channel(1, controls(KSideRight, -0.9)).await.unwrap();
+        assert!(session.input.joystick_scroll_active());
+
+        session.stop_desktop_video_only(Some(&["2".into()]));
+        assert!(!session.input.joystick_scroll_active());
+        assert_eq!(session.active_desktop.len(), 1);
+        // Late packets for the retired panel cannot resurrect the right stick.
+        session.handle_switch_channel(1, ray(100002, "2", 9)).await.unwrap();
+        session.handle_switch_channel(1, controls(KSideRight, -0.9)).await.unwrap();
+        assert!(!session.input.joystick_scroll_active());
+        session.handle_switch_channel(1, ray(100002, "1", 9)).await.unwrap();
+        session.handle_switch_channel(1, controls(KSideRight, 0.0)).await.unwrap();
+        session.handle_switch_channel(1, controls(KSideRight, -0.9)).await.unwrap();
+        assert!(session.input.joystick_scroll_active());
+        session.stop_desktop_video_only(None);
+        assert!(!session.input.joystick_scroll_active());
     }
 
     #[tokio::test]

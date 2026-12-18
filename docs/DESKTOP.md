@@ -23,6 +23,13 @@ In **Streaming → Desktop**, set the default target per display. Use **Display 
 | Headset on-screen keyboard | Maps the keys sent by PicoIME to the PC |
 | Bluetooth keyboard paired to the headset | The stock 10.6.6 desktop does not forward ordinary physical keys; pair the keyboard directly with the PC |
 
+On the streamed desktop, a controller's thumbstick scroll, flick shortcuts, and
+mapped stick click stop when its ray leaves a screen. A held tilt must return to
+center before it can act again; a held click must be released and pressed again.
+The other controller can keep working if it still points at a streamed screen.
+Older headsets without ray information, and ordinary mouse wheels, keep their
+existing behavior. This does not change VR input or controller trigger drags.
+
 Change **Desktop & Input → Controller & mouse → Cursor policy** at any time. The GUI saves the selection
 and applies it immediately, independently of the input tuning override.
 

@@ -498,17 +498,17 @@ struct NativeControllerSeam {
     retired_side: Option<usize>,
 }
 
-impl NativeControllerSeam {
-    fn source(ev: &MotionEvent) -> Option<usize> {
-        // XRShell's EventDispatcher adds 100000 to the device tag. Only
-        // controller rays have a matching independent ControllerButtonEvent.
-        match ev.device_id {
-            100001 => Some(0),
-            100002 => Some(1),
-            _ => None,
-        }
+fn controller_ray_side(ev: &MotionEvent) -> Option<usize> {
+    // XRShell's EventDispatcher adds 100000 to the device tag. Only
+    // these controller rays have a matching ControllerButtonEvent.
+    match ev.device_id {
+        100001 => Some(0),
+        100002 => Some(1),
+        _ => None,
     }
+}
 
+impl NativeControllerSeam {
     fn pressed_at(&self, side: usize) -> Option<Instant> {
         self.reports[side].and_then(|report| report.pressed_at)
     }
@@ -1059,6 +1059,60 @@ fn desktop_input_tuning_bounds_and_defaults() {
     assert_eq!(tuning.long_press_ms, 100);
 }
 
+type RayPosition = (String, f32, f32);
+
+#[derive(Default)]
+enum StickRay {
+    /// Some firmware sends stick reports without ever identifying its ray.
+    #[default]
+    Unreported,
+    OnPanel(RayPosition),
+    Outside,
+}
+
+#[derive(Default)]
+struct DesktopStickFocus {
+    hands: [StickRay; 2],
+    untagged: StickRay,
+    motion_ms: [i64; 3],
+    /// Centered per the last independent sample, not a value recovered from a view event.
+    centered: [Option<bool>; 2],
+    needs_center: [bool; 2],
+    streams: Option<std::collections::HashSet<String>>,
+}
+
+impl DesktopStickFocus {
+    fn outside(&self, side: usize) -> bool {
+        match self.hands[side] {
+            StickRay::Outside => true,
+            StickRay::OnPanel(_) => false,
+            StickRay::Unreported => match self.untagged {
+                StickRay::Outside => true,
+                StickRay::OnPanel(_) => false,
+                StickRay::Unreported => matches!(self.hands[1 - side], StickRay::Outside),
+            },
+        }
+    }
+
+    fn aimed_position(&self, side: usize) -> Option<RayPosition> {
+        match &self.hands[side] {
+            StickRay::OnPanel(hit) => Some(hit.clone()),
+            StickRay::Unreported if matches!(self.untagged, StickRay::Unreported) => {
+                if let StickRay::OnPanel(hit) = &self.hands[1 - side] {
+                    Some(hit.clone())
+                } else {
+                    None
+                }
+            }
+            _ => None, // Preserve legacy shared aim across all three pointer packet types.
+        }
+    }
+
+    fn streamed(&self, id: &str) -> bool {
+        self.streams.as_ref().is_none_or(|ids| ids.contains(id))
+    }
+}
+
 struct JoystickScroller {
     enabled: bool,
     profiles: [StickProfile; 2],
@@ -1488,6 +1542,7 @@ pub struct VirtualInputDevice {
     /// tracks the headset ray without moving the host cursor during passive hover.
     last_aim: Option<(String, f32, f32)>,
     joystick: JoystickScroller,
+    stick_focus: DesktopStickFocus,
     last_scroll_log: Option<(Instant, u8, i32, i32)>,
     touch_config: TouchConfig,
     touch: Option<Touchscreen>,
@@ -1606,6 +1661,7 @@ impl VirtualInputDevice {
             cursor_policy: CursorPolicy::platform_override(),
             last_aim: None,
             joystick: JoystickScroller::from_env(),
+            stick_focus: DesktopStickFocus::default(),
             last_scroll_log: None,
             pending: Vec::with_capacity(8),
             touch: want_touch
@@ -1786,6 +1842,16 @@ impl VirtualInputDevice {
             fill_missing_display_rects(&mut self.rects, displays);
         }
         self.bounds = LayoutBounds::from_rects(&self.rects);
+        let rebound: Vec<_> = previous_outputs
+            .keys()
+            .filter(|id| {
+                previous_outputs.get(*id) != self.outputs.get(*id)
+                    || (self.pointer.native()
+                        && self.outputs.get(*id).is_some_and(|name| !self.rects.contains_key(name)))
+            })
+            .cloned()
+            .collect();
+        self.invalidate_stick_rays(|id| rebound.iter().any(|old| old == id));
         self.refresh_touchscreens();
         if self.native_seam.trace {
             tracing::info!(target: "pico_connect_linux::input_seam",
@@ -2205,6 +2271,10 @@ impl VirtualInputDevice {
     // ray in a separate pointer frame *before* the actual key down. Never use
     // the unmapped uinput fallback for an unknown or retired screen.
     fn reaim_for_key(&mut self, code: u16) -> bool {
+        self.reaim_for_key_at(code, None)
+    }
+
+    fn reaim_for_key_at(&mut self, code: u16, position: Option<&RayPosition>) -> bool {
         if is_modifier(code)
             || self.cursor_policy() != CursorPolicy::OnInput
             || self.press.is_some()
@@ -2218,7 +2288,7 @@ impl VirtualInputDevice {
             return false;
         }
         self.sync_layout();
-        let Some((id, x, y)) = &self.last_aim else { return false };
+        let Some((id, x, y)) = position.or(self.last_aim.as_ref()) else { return false };
         if !(0.0..=1.0).contains(x) || !(0.0..=1.0).contains(y) {
             return false;
         }
@@ -2359,25 +2429,131 @@ impl VirtualInputDevice {
         emit
     }
 
+    /// Stream retirement does not necessarily remove the output from the compositor layout.
+    pub(crate) fn set_stick_streams<'a>(&mut self, ids: impl Iterator<Item = &'a String>) {
+        let ids: std::collections::HashSet<_> = ids.cloned().collect();
+        self.invalidate_stick_rays(|id| !ids.contains(id));
+        self.stick_focus.streams = Some(ids);
+    }
+
+    fn invalidate_stick_rays(&mut self, retired: impl Fn(&str) -> bool) {
+        let before = [0, 1].map(|side| self.stick_focus.outside(side));
+        for ray in self.stick_focus.hands.iter_mut().chain([&mut self.stick_focus.untagged]) {
+            if matches!(ray, StickRay::OnPanel((id, ..)) if retired(id)) {
+                *ray = StickRay::Outside;
+            }
+        }
+        self.apply_stick_focus_transition(before);
+    }
+
+    fn apply_stick_focus_transition(&mut self, before: [bool; 2]) {
+        for (side, was_outside) in before.into_iter().enumerate() {
+            let outside = self.stick_focus.outside(side);
+            if outside == was_outside {
+                continue;
+            }
+            if outside {
+                let ended_scroll = self.joystick.active_hand == Some(side) && self.joystick.scrolling;
+                self.joystick.clear_hand(side);
+                if ended_scroll {
+                    self.stop_smooth_scroll();
+                    self.pointer.reset_scroll();
+                    self.joystick.scrolling = false;
+                    self.sync();
+                }
+                self.stick_focus.needs_center[side] = self.stick_focus.centered[side] != Some(true);
+                let flick = &mut self.flick[side];
+                flick.phase = FlickPhase::WaitForCenter;
+                flick.last_source = None;
+                flick.blocked |= flick.buttons & CONTROLLER_BUTTON_MASKS[STICK_CLICK];
+                self.set_controller_binding(side, STICK_CLICK, false);
+            } else if self.stick_focus.centered[side] == Some(true) {
+                // A change-driven controller need not report center again.
+                // Prime a new gesture, never continue a stroke from the old panel.
+                self.flick[side].phase = FlickPhase::Ready(FlickTime {
+                    received: Instant::now(), source_ms: 0,
+                });
+            }
+        }
+    }
+
+    fn observe_stick_ray(&mut self, ev: &MotionEvent, x: f32, seam_exit: bool) {
+        let side = controller_ray_side(ev);
+        if side.is_none() && ev.device_id != 0 {
+            return; // Bare hands and physical mouse events cannot identify a controller ray.
+        }
+        let no_contact = seam_exit || matches!(ev.action_event, 4 | 10);
+        if !no_contact && !matches!(ev.action_event, 0 | 2 | 7 | 9) {
+            return; // A normal view UP does not imply that panel focus has left.
+        }
+        let stream_ok = self.stick_focus.streamed(&ev.display_id);
+        let coordinates_ok = (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&ev.normalized_y);
+        let hit = !no_contact
+            && stream_ok
+            && coordinates_ok
+            && self.outputs.contains_key(&ev.display_id)
+            && (!self.pointer.native() || self.mapped_aim(&ev.display_id, x, ev.normalized_y).is_some());
+        if !hit && !no_contact && side.is_none() && ev.display_id.is_empty() && coordinates_ok {
+            return; // No positive evidence of a miss on legacy devices with no target id.
+        }
+        let before = [0, 1].map(|side| self.stick_focus.outside(side));
+        let slot = side.unwrap_or(2);
+        if ev.timestamp_ms > 0 && ev.timestamp_ms < self.stick_focus.motion_ms[slot] {
+            return;
+        }
+        let ray = if let Some(side) = side {
+            &mut self.stick_focus.hands[side]
+        } else {
+            &mut self.stick_focus.untagged
+        };
+        if (no_contact || !stream_ok)
+            && !ev.display_id.is_empty()
+            && matches!(ray, StickRay::OnPanel((id, ..)) if id != &ev.display_id)
+        {
+            return; // Late exit or packet from a retired panel after a valid re-entry.
+        }
+        if ev.timestamp_ms > 0 {
+            self.stick_focus.motion_ms[slot] = ev.timestamp_ms;
+        }
+        if hit && let StickRay::OnPanel((id, last_x, last_y)) = ray && *id == ev.display_id {
+            *last_x = x;
+            *last_y = ev.normalized_y;
+            return;
+        }
+        *ray = if hit {
+            StickRay::OnPanel((ev.display_id.clone(), x, ev.normalized_y))
+        } else {
+            StickRay::Outside
+        };
+        self.apply_stick_focus_transition(before);
+    }
+
     fn set_controller_binding(&mut self, side: usize, slot: usize, down: bool) {
         let configured = &self.controller_bindings[side][slot];
         let held = !self.controller_held[side][slot].is_empty();
         if down == held { return; }
+        let stick = slot == STICK_CLICK || slot >= STICK_FIRST;
         if down {
             let keys = match configured.as_slice() {
                 [] if slot == 0 => vec![BTN_RIGHT],
                 [] | [0] => return,
                 _ => configured.clone(),
             };
+            let stick_target = stick.then(|| self.stick_focus.aimed_position(side)).flatten();
             let mut aimed = false;
             for &code in &keys {
                 if !self.keyboard_owned(code) {
                     if (BTN_LEFT..=BTN_MIDDLE).contains(&code) {
                         // Flush keyboard modifiers before native compositor pointer events.
                         self.sync();
-                        if !aimed { aimed = self.reaim_last_position(); }
+                        if !aimed {
+                            aimed = match &stick_target {
+                                Some((id, x, y)) => self.aim(id, *x, *y),
+                                None => self.reaim_last_position(),
+                            };
+                        }
                     } else if !aimed {
-                        aimed = self.reaim_for_key(code);
+                        aimed = self.reaim_for_key_at(code, stick_target.as_ref());
                     }
                     self.emit(EV_KEY, code, 1);
                 }
@@ -2386,7 +2562,13 @@ impl VirtualInputDevice {
         } else {
             let keys = std::mem::take(&mut self.controller_held[side][slot]);
             for code in keys.into_iter().rev() {
-                if !self.keyboard_owned(code) { self.emit(EV_KEY, code, 0); }
+                // A stick binding can share BTN_LEFT with an independent
+                // trigger drag. Retiring that binding must not drop the drag.
+                let trigger_drag = stick && code == BTN_LEFT
+                    && matches!(self.press.as_ref(), Some((Press::LeftDown, ..)));
+                if !trigger_drag && !self.keyboard_owned(code) {
+                    self.emit(EV_KEY, code, 0);
+                }
             }
         }
         self.sync();
@@ -2399,6 +2581,16 @@ impl VirtualInputDevice {
         // Retain the fork's per-firmware axis convention; environment override wins.
         let side = match hand { SideType::KSideLeft=>0,SideType::KSideRight=>1,_=>return };
         self.record_seam_trigger(side, ev);
+        let outside = self.stick_focus.outside(side);
+        let centered = (ev.active && ev.joystick_x.is_finite() && ev.joystick_y.is_finite())
+            .then_some(ev.joystick_x.abs().max(ev.joystick_y.abs()) <= 0.18);
+        self.stick_focus.centered[side] = centered;
+        if outside {
+            self.stick_focus.needs_center[side] = centered != Some(true);
+        } else if centered == Some(true) {
+            self.stick_focus.needs_center[side] = false;
+        }
+        let stick_active = ev.active && !outside && !self.stick_focus.needs_center[side];
         let swapped = self.joystick.profiles[side].swap_axes.unwrap_or(legacy_10_6_6);
         let (hx, vy) = map_joystick_axes(ev.joystick_x, ev.joystick_y, swapped);
         if ev.active
@@ -2419,6 +2611,9 @@ impl VirtualInputDevice {
         let mut suppress_select=false;
         self.flick[side].buttons = if ev.active { ev.state } else { 0 };
         self.flick[side].blocked &= self.flick[side].buttons;
+        if outside {
+            self.flick[side].blocked |= self.flick[side].buttons & CONTROLLER_BUTTON_MASKS[STICK_CLICK];
+        }
         for (slot, mask) in CONTROLLER_BUTTON_MASKS.into_iter().enumerate() {
             let down = ev.active && ev.state & mask != 0 && self.flick[side].blocked & mask == 0;
             if down && (slot == 0 || (slot == 3 && !self.controller_bindings[side][slot].is_empty())) {
@@ -2429,7 +2624,7 @@ impl VirtualInputDevice {
         let now = Instant::now();
         self.flick[side].last_report = ev.active.then_some(now);
         let sample = FlickTime { received: now, source_ms: ev.timestamp_ms };
-        if let Some(slot) = self.flick[side].sample(ev.active, ev.joystick_x, ev.joystick_y, sample) {
+        if let Some(slot) = self.flick[side].sample(stick_active, ev.joystick_x, ev.joystick_y, sample) {
             // Two separate reports: no held movement key, even if the next packet is lost.
             self.set_controller_binding(side, slot, true);
             self.set_controller_binding(side, slot, false);
@@ -2449,7 +2644,7 @@ impl VirtualInputDevice {
         } else {self.ax_held &= !bit;}
         // Never replay a failed gesture.
         let (sx, sy) = if self.flick[side].allow_scroll() { (hx, vy) } else { (0., 0.) };
-        self.joystick.update_hand(hand, ev.active, sx, sy, now);
+        self.joystick.update_hand(hand, stick_active, sx, sy, now);
         let (vx, vy) = self.joystick.pick_velocity(now);
         if vx == 0.0 && vy == 0.0 {
             self.joystick.reset_accel();
@@ -2487,7 +2682,15 @@ impl VirtualInputDevice {
         if vx != 0.0 || vy != 0.0 {
             let dt = self.joystick.last_tick.map(|t| now.saturating_duration_since(t).as_secs_f64().clamp(0.001, 0.050)).unwrap_or(0.016);
             self.joystick.last_tick = Some(now);
-            self.reaim_last_position();
+            if let Some(side) = self.joystick.active_hand
+                && !self.native_seam.owner.is_some_and(|owner| owner.side != side)
+            {
+                if let Some((id, x, y)) = self.stick_focus.aimed_position(side) {
+                    self.aim(&id, x, y);
+                } else if self.last_aim.as_ref().is_some_and(|(id, ..)| self.stick_focus.streamed(id)) {
+                    self.reaim_last_position();
+                }
+            }
             if self.pointer.native() {
                 self.emit_scroll_ticks(false, vy * dt, true);
                 self.emit_scroll_ticks(true, vx * dt, true);
@@ -2510,6 +2713,7 @@ impl VirtualInputDevice {
     }
 
     pub fn reset_joystick_scroll(&mut self) {
+        self.invalidate_stick_rays(|_| true);
         self.joystick.clear_sticks();
         for state in &mut self.flick { state.phase = FlickPhase::WaitForCenter; state.last_report = None; }
         self.expire_stick_clicks(Instant::now());
@@ -2594,7 +2798,7 @@ impl VirtualInputDevice {
         }
         let now = input_now();
         self.expire_seam_drag(now);
-        let source = NativeControllerSeam::source(ev);
+        let source = controller_ray_side(ev);
         if source.is_some() && source == self.native_seam.retired_side {
             match ev.action_event {
                 0 => self.native_seam.retired_side = None,
@@ -2705,6 +2909,14 @@ impl VirtualInputDevice {
         }
         let x = self.unpad_x(&ev.display_id, ev.normalized_x);
         if let Some((axis, steps)) = scroll_motion(ev.action_event, ev.axis_type, ev.axis_value) {
+            if let Some(side) = controller_ray_side(ev)
+                && (self.stick_focus.outside(side)
+                    || (ev.timestamp_ms > 0 && ev.timestamp_ms < self.stick_focus.motion_ms[side])
+                    || (self.stick_focus.needs_center[side] && self.stick_focus.centered[side].is_some())
+                    || (!ev.display_id.is_empty() && !self.stick_focus.streamed(&ev.display_id)))
+            {
+                return;
+            }
             // Scrolling is independent of hover/touch mode. Some packets carry only
             // the axis delta: do not require a usable absolute position in that case.
             if self.outputs.contains_key(&ev.display_id)
@@ -2716,6 +2928,10 @@ impl VirtualInputDevice {
                     && (x != 0.0 || ev.normalized_y != 0.0);
                 if has_pos {
                     self.aim(&ev.display_id, x, ev.normalized_y);
+                } else if let Some((id, x, y)) = controller_ray_side(ev)
+                    .and_then(|side| self.stick_focus.aimed_position(side))
+                {
+                    self.aim(&id, x, y);
                 } else {
                     self.reaim_last_position();
                 }
@@ -2725,8 +2941,14 @@ impl VirtualInputDevice {
             }
             return;
         }
+        self.observe_stick_ray(ev, x, false);
         self.trace_controller_seam_motion(ev, x);
         if self.route_controller_seam(ev, x) {
+            if ev.action_event == 1 && self.native_seam.owner.is_some_and(|owner| {
+                owner.deadline.is_some() && controller_ray_side(ev) == Some(owner.side)
+            }) {
+                self.observe_stick_ray(ev, x, true);
+            }
             return;
         }
         match ev.action_event {
@@ -2736,7 +2958,7 @@ impl VirtualInputDevice {
                 if self.press.is_none() {
                     self.native_seam.owner = None;
                 } else if starting {
-                    self.native_seam.owner = NativeControllerSeam::source(ev)
+                    self.native_seam.owner = controller_ray_side(ev)
                         .map(|side| NativeRayOwner {
                             side,
                             trigger_edge: self.native_seam.matching_edge(side, input_now()),
@@ -3662,6 +3884,7 @@ fn input_device_wheel_keycode_101_does_not_click_left_button() {
         cursor_policy: Some(CursorPolicy::OnInput),
         last_aim: None,
         joystick: JoystickScroller::from_env(),
+        stick_focus: DesktopStickFocus::default(),
         last_scroll_log: None,
         touch_config: TouchConfig::default(),
         touch: None,
@@ -3729,6 +3952,7 @@ pub(crate) fn emulated_input() -> (VirtualInputDevice, std::os::unix::net::UnixS
         cursor_policy: Some(CursorPolicy::OnInput),
         last_aim: None,
         joystick: JoystickScroller::from_env(),
+        stick_focus: DesktopStickFocus::default(),
         last_scroll_log: None,
         touch_config: TouchConfig::default(),
         touch: None,
@@ -3949,6 +4173,7 @@ fn emulate_frames(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, u16, i32
         cursor_policy: Some(CursorPolicy::OnInput),
         last_aim: None,
         joystick: JoystickScroller::from_env(),
+        stick_focus: DesktopStickFocus::default(),
         last_scroll_log: None,
         touch_config: TouchConfig::default(),
         touch: None,
@@ -4106,6 +4331,7 @@ fn kde_uinput_path_carries_pointer_and_keyboard_together() {
         cursor_policy: Some(CursorPolicy::Always),
         last_aim: None,
         joystick: JoystickScroller::from_env(),
+        stick_focus: DesktopStickFocus::default(),
         last_scroll_log: None,
         touch_config: TouchConfig::default(),
         touch: None,
@@ -4278,6 +4504,7 @@ fn kde_virtual_display_and_unmapped_uinput_aim_succeed() {
         cursor_policy: Some(CursorPolicy::Always),
         last_aim: None,
         joystick: JoystickScroller::from_env(),
+        stick_focus: DesktopStickFocus::default(),
         last_scroll_log: None,
         touch_config: TouchConfig::default(),
         touch: None,
@@ -4392,6 +4619,7 @@ fn niri_test_device() -> (
             scrolling: false,
             wheel_acc: (0.0, 0.0),
         },
+        stick_focus: DesktopStickFocus::default(),
         last_scroll_log: None,
         touch_config: TouchConfig::default(),
         touch: None,
@@ -5208,7 +5436,7 @@ fn native_drag_raw_mouse_down_finishes_same_button_click_before_taking_over() {
 
 #[cfg(test)]
 #[test]
-fn joystick_scroll_keeps_aim_after_hover_exit() {
+fn joystick_scroll_stops_after_untagged_hover_exit() {
     let (mut dev, ops) = niri_test_device();
     dev.handle_motion(&MotionEvent {
         display_id: "2".to_string(),
@@ -5236,19 +5464,171 @@ fn joystick_scroll_keeps_aim_after_hover_exit() {
         false,
     );
     dev.tick_joystick_scroll();
-    let expected = point_with_bounds(&dev.rects, dev.bounds, "HDMI-A-1", 0.4, 0.6).unwrap();
-    let log = ops.lock().unwrap();
-    assert_eq!(
-        log[0],
-        PointerOp::Absolute(expected.0, expected.1, expected.2, expected.3)
-    );
-    assert!(log.iter().any(|op| matches!(
-        op,
-        PointerOp::Scroll {
-            horizontal: false,
-            continuous: true
-        }
-    )));
+    assert!(ops.lock().unwrap().is_empty(), "an explicit ray exit must not scroll or re-aim at the old panel");
+}
+
+#[cfg(test)]
+fn stick_ray(dev: &mut VirtualInputDevice, side: i32, id: &str, action_event: i32, x: f32) {
+    dev.handle_motion(&MotionEvent {
+        device_id: 100001 + side,
+        display_id: id.to_owned(),
+        action_event,
+        normalized_x: x,
+        normalized_y: 0.5,
+        ..Default::default()
+    });
+}
+
+#[cfg(test)]
+fn stick_report(dev: &mut VirtualInputDevice, hand: SideType, y: f32, state: u32, timestamp_ms: i64) {
+    dev.handle_controller_button(&ControllerButtonEvent {
+        hand_side: hand as i32,
+        active: true,
+        state,
+        joystick_y: y,
+        timestamp_ms,
+        ..Default::default()
+    }, false);
+}
+
+#[cfg(test)]
+pub(crate) fn niri_input_fixture() -> VirtualInputDevice {
+    niri_test_device().0
+}
+
+#[cfg(test)]
+#[test]
+fn stick_focus_preserves_other_hand_and_requires_center_after_a_held_exit() {
+    use SideType::{KSideLeft as L, KSideRight as R};
+    let (mut dev, ops) = niri_test_device();
+    stick_ray(&mut dev, 1, "2", 9, 0.25);
+    stick_ray(&mut dev, 0, "1", 9, 0.6);
+    stick_report(&mut dev, R, -0.65, 0, 10);
+    stick_report(&mut dev, L, -0.95, 0, 10);
+    dev.tick_joystick_scroll();
+    assert_eq!(dev.joystick.active_hand, Some(0));
+
+    stick_ray(&mut dev, 0, "1", 10, 0.6);
+    assert!(!dev.joystick.scrolling);
+    stick_report(&mut dev, L, -0.95, 0, 11); // Left still held outside.
+    ops.lock().unwrap().clear();
+    dev.tick_joystick_scroll();
+    let (x, y, w, h) = dev.mapped_aim("2", 0.25, 0.5).unwrap();
+    assert_eq!(ops.lock().unwrap().first(), Some(&PointerOp::Absolute(x, y, w, h)));
+    assert_eq!(dev.joystick.active_hand, Some(1));
+    assert!(dev.joystick.left.is_none());
+
+    stick_ray(&mut dev, 0, "2", 9, 0.7);
+    stick_report(&mut dev, L, -0.95, 0, 12);
+    assert!(dev.joystick.left.is_none(), "do not revive the deflection across the gap");
+    stick_report(&mut dev, L, 0.0, 0, 13);
+    stick_report(&mut dev, L, -0.95, 0, 14);
+    dev.tick_joystick_scroll();
+    assert_eq!(dev.joystick.active_hand, Some(0));
+
+    // An overlapping exit from the old panel cannot invalidate the new hit.
+    stick_ray(&mut dev, 0, "1", 10, 0.6);
+    assert!(!dev.stick_focus.outside(0));
+    assert!(dev.joystick.left.is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn stick_focus_discards_a_pending_flick_and_releases_only_its_chord() {
+    use SideType::KSideLeft as L;
+    let (mut dev, mut wire) = emulated_input();
+    dev.outputs.insert("1".into(), "DP-1".into());
+    let mut tuning = DesktopInputTuning { stick_flick: [true, false], ..Default::default() };
+    tuning.set_binding(0, STICK_CLICK, &[29, 30]);
+    tuning.set_binding(0, 1, &[48]);  // Another controller button stays held across the exit.
+    tuning.set_binding(0, STICK_FIRST + 1, &[46]); // y < 0: down flick, C.
+    dev.apply_input_tuning(&tuning);
+    let stick = CONTROLLER_BUTTON_MASKS[STICK_CLICK];
+    let other = CONTROLLER_BUTTON_MASKS[1];
+    stick_ray(&mut dev, 0, "1", 9, 0.5);
+    stick_report(&mut dev, L, 0.0, stick | other, 100);
+    stick_report(&mut dev, L, -0.98, stick | other, 200);
+    assert!(matches!(dev.flick[0].phase, FlickPhase::Returning { .. }));
+    stick_ray(&mut dev, 0, "", 4, -1.0);
+    assert!(dev.controller_held[0][STICK_CLICK].is_empty());
+    assert_eq!(dev.controller_held[0][1], [48]);
+    stick_report(&mut dev, L, 0.0, stick | other, 260); // Center outside; not a completed flick.
+    stick_ray(&mut dev, 0, "1", 9, 0.5);
+    stick_report(&mut dev, L, -0.98, stick | other, 300);
+    stick_report(&mut dev, L, 0.0, stick | other, 360); // A genuinely new flick after re-entry.
+    assert!(dev.controller_held[0][STICK_CLICK].is_empty()); // Still the old click.
+    stick_report(&mut dev, L, 0.0, 0, 400);
+    stick_report(&mut dev, L, 0.0, stick, 450);
+    stick_report(&mut dev, L, 0.0, 0, 500);
+
+    drop(dev);
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut wire, &mut buf).unwrap();
+    let keys: Vec<_> = decode_reports(&buf).filter(|e| e.0 == EV_KEY).map(|e| (e.1, e.2)).collect();
+    assert_eq!(keys, [
+        (48,1), (29,1), (30,1), (30,0), (29,0), (46,1), (46,0), (48,0),
+        (29,1), (30,1), (30,0), (29,0),
+    ]);
+}
+
+#[cfg(test)]
+#[test]
+fn stick_focus_rejects_retired_unmapped_and_reordered_rays_until_a_real_hit() {
+    use SideType::KSideLeft as L;
+    let (mut dev, _) = niri_test_device();
+    let ids = ["1".to_string(), "2".to_string()];
+    dev.set_stick_streams(ids.iter());
+    let ray = |id: &str, action_event, timestamp_ms, x| MotionEvent {
+        display_id: id.to_owned(), device_id: 100001, timestamp_ms, action_event,
+        normalized_x: x, normalized_y: 0.5, ..Default::default()
+    };
+    dev.handle_motion(&ray("1", 9, 1, 0.6));
+    stick_report(&mut dev, L, 0.0, 0, 1);
+    dev.set_stick_streams(ids[1..].iter()); // still in the OS layout; no longer streamed
+    dev.handle_motion(&ray("1", 7, 2, 0.6));
+    assert!(dev.stick_focus.outside(0));
+    dev.handle_motion(&ray("2", 9, 3, 0.6));
+    dev.handle_motion(&ray("2", 10, 2, 0.6)); // delayed event for same panel
+    dev.handle_motion(&ray("1", 7, 4, 0.6)); // delayed packet for retired panel
+    assert!(!dev.stick_focus.outside(0));
+    dev.handle_motion(&ray("2", 2, 5, f32::NAN)); // explicit no hit
+    stick_report(&mut dev, L, -0.90, 0, 5);
+    assert!(!dev.joystick_scroll_active());
+    dev.handle_motion(&ray("2", 9, 6, 0.6));
+    stick_report(&mut dev, L, 0.0, 0, 6);
+    stick_report(&mut dev, L, -0.90, 0, 7);
+    assert!(dev.joystick_scroll_active());
+
+    dev.handle_input_device(&InputDeviceEvent::default());
+    stick_report(&mut dev, L, -0.90, 0, 8);
+    assert!(!dev.joystick_scroll_active());
+    let (mut reconnected, _) = niri_test_device();
+    stick_report(&mut reconnected, L, -0.90, 0, 8); // Old firmware with no ray metadata.
+    assert!(reconnected.joystick_scroll_active());
+}
+
+#[cfg(test)]
+#[test]
+fn stick_focus_gates_tagged_axis_without_swallowing_the_raw_mouse_wheel() {
+    let (mut dev, ops) = niri_test_device();
+    stick_ray(&mut dev, 0, "1", 9, 0.5);
+    stick_ray(&mut dev, 0, "1", 10, 0.5);
+    let axis = |device_id| MotionEvent {
+        device_id, display_id: "1".into(), action_event: 8,
+        axis_type: 9, axis_value: 1, ..Default::default()
+    };
+    dev.handle_motion(&axis(100001));
+    assert!(ops.lock().unwrap().is_empty());
+    dev.handle_input_device(&InputDeviceEvent {
+        r#type: InputDeviceType::KInputDeviceMouse as i32, keycode: 101,
+        relative: Some(crate::proto::ps_rpc::Vector { y: 1.0, ..Default::default() }),
+        ..Default::default()
+    });
+    assert!(ops.lock().unwrap().iter().any(|op| matches!(op, PointerOp::Scroll { .. })));
+    ops.lock().unwrap().clear();
+    stick_ray(&mut dev, 0, "1", 9, 0.5);
+    dev.handle_motion(&axis(100001)); // An axis-only headset has no analog-center packet.
+    assert!(ops.lock().unwrap().iter().any(|op| matches!(op, PointerOp::Scroll { .. })));
 }
 
 #[cfg(test)]
@@ -5483,6 +5863,7 @@ fn xr_shell_back_button_tracks_press_release_and_ignores_other_buttons() {
         cursor_policy: Some(CursorPolicy::OnInput),
         last_aim: None,
         joystick: JoystickScroller::from_env(),
+        stick_focus: DesktopStickFocus::default(),
         last_scroll_log: None,
         touch_config: TouchConfig::default(),
         touch: None,
