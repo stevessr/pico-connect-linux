@@ -36,21 +36,34 @@ PICO Connect can reuse valid coordinates for that synthetic UP. This is
 different from niri's move grab: stock niri keeps the grab over a logical
 gap but ends it when the initiating button is released.
 
-Experimental on stock niri: start the host with
-`PICO_NIRI_CONTROLLER_SEAM_HOLD=1 ./target/release/pico-connect-gui` (or put the
-same variable before your installed command), choose default mouse-pointer
-mode, and reconnect. It uses fresh independent trigger-click reports for the
-left/right controller only; it does not guess physical state for hand
-pinches, other input styles, or firmware without those reports. A stationary
-long press remains a right click. Release outside the panels is recognized
-from the matching controller; cancel/disconnect always releases the grab.
-Without new trigger reports, the retained grab is released after at most
-about 250 ms from the last sample, plus input-timer scheduling.
+Experimental on stock niri: run this revision's host with
+`PICO_NIRI_CONTROLLER_SEAM_HOLD=1 ./target/release/pico-connect-gui` (or set the
+same variable before your installed CLI/GUI command), keep default
+mouse-pointer mode, and reconnect. Start with a normal controller trigger
+press on a floating window titlebar or niri's Mod + left-drag.
 
-Hold and drag out of panel A for about a second, enter B, then return to A
-before releasing; repeat and release while outside. Check that the window
-keeps following on re-entry and the next click doesn't act like a drag. If
-the headset still drops the grab, repeat with
-`RUST_LOG=pico_connect_linux::desktop::input=debug` and look for only the
-`niri controller seam retains drag` / `niri controller seam drag finished`
-lines. No live dual-screen or headset test is implied by the host replays.
+The host pairs a view DOWN with a nearby physical trigger-down edge from
+that controller. PICO's desktop sender may omit unchanged controller state;
+a long hold needs no heartbeat after it is paired. Only a matched physical
+hold can defer an ambiguous view UP. Real trigger release, explicit cancel,
+and disconnect end the drag. A new contact ends the gap; if release is lost
+or the headset suspends controller reports, an off-panel hold ends after
+two seconds without contact. Passive hover does not extend that limit.
+Bare-hand gestures, firmware without controller reports and stationary
+long-press right-clicks are unchanged.
+
+Hold still for a second, start dragging, cross the gap from A to B and back
+while holding, then release. Repeat and release outside both panels. The
+next click and niri's drag state should both be normal after release.
+
+If it still drops, add `PICO_NIRI_SEAM_TRACE=1` and run with
+`RUST_LOG=off,pico_connect_linux::input_seam=info`. Capture only the test:
+```sh
+PICO_NIRI_CONTROLLER_SEAM_HOLD=1 PICO_NIRI_SEAM_TRACE=1 \
+  RUST_LOG=off,pico_connect_linux::input_seam=info \
+  ./target/release/pico-connect-linux 2>&1 | grep --line-buffered input_seam
+```
+Keep any CLI flags you normally use. This trace is off by default and reports
+only routing, controller side and button transitions, action codes, and
+whether a panel matched. It logs no coordinates, IDs, keycodes or screen
+contents. Hardware results still need a headset test.

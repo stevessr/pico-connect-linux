@@ -2616,6 +2616,14 @@ impl PeerSession {
         self.input.handle_input_device(&ev);
     }
 
+    fn dispatch_desktop_controller(&mut self, ev: &ControllerButtonEvent, stream: bool) {
+        let accepted = self.active_vr.is_none() && !self.active_desktop.is_empty() && !self.pch_requested_by_pc;
+        self.input.trace_seam_controller_ingress(stream, accepted);
+        if accepted {
+            self.input.handle_controller_button(ev, self.uses_legacy_protocol());
+        }
+    }
+
     fn finish_pch_keyboard_release(&mut self) {
         self.pch_keyboard_releasing = false;
         for ev in std::mem::take(&mut self.pch_keyboard_pending) {
@@ -2799,6 +2807,7 @@ impl PeerSession {
                 if active {
                     self.pch_keyboard_pending.clear();
                     self.pch_keyboard_releasing = false;
+                    self.input.trace_seam_boundary("pch_takeover");
                     self.input.release_buttons();
                     self.input.release_headset_keys();
                 }
@@ -2847,6 +2856,7 @@ impl PeerSession {
                 if active {
                     self.pch_keyboard_pending.clear();
                     self.pch_keyboard_releasing = false;
+                    self.input.trace_seam_boundary("pch_takeover");
                     self.input.release_buttons();
                     self.input.release_headset_keys();
                 }
@@ -5240,13 +5250,7 @@ impl PeerSession {
             event_types::CONTROLLER_BUTTON => {
                 if let Ok(ev) = ControllerButtonEvent::decode(em.contents.as_slice()) {
                     if self.tracking_focus() { self.vr_hub.on_controller_button(&ev); }
-                    if self.active_vr.is_none()
-                        && !self.active_desktop.is_empty()
-                        && !self.pch_requested_by_pc
-                    {
-                        self.input
-                            .handle_controller_button(&ev, self.uses_legacy_protocol());
-                    }
+                    self.dispatch_desktop_controller(&ev, false);
                 }
             }
             event_types::CHANGE_AUDIO_PAUSE_STATE => {
@@ -5343,13 +5347,7 @@ impl PeerSession {
                 if let Ok(ev) = ControllerButtonEvent::decode(em.contents.as_slice()) {
                     if self.tracking_focus() { self.vr_hub.on_controller_button(&ev); }
                     // Outside VR and PCH, thumbsticks scroll the streamed desktop.
-                    if self.active_vr.is_none()
-                        && !self.active_desktop.is_empty()
-                        && !self.pch_requested_by_pc
-                    {
-                        self.input
-                            .handle_controller_button(&ev, self.uses_legacy_protocol());
-                    }
+                    self.dispatch_desktop_controller(&ev, true);
                 }
             }
             event_types::CONTROLLER_STATE => {
