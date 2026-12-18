@@ -36,11 +36,14 @@ PICO Connect can reuse valid coordinates for that synthetic UP. This is
 different from niri's move grab: stock niri keeps the grab over a logical
 gap but ends it when the initiating button is released.
 
-Experimental on stock niri: run this revision's host with
-`PICO_NIRI_CONTROLLER_SEAM_HOLD=1 ./target/release/pico-connect-gui` (or set the
-same variable before your installed CLI/GUI command), keep default
-mouse-pointer mode, and reconnect. Start with a normal controller trigger
-press on a floating window titlebar or niri's Mod + left-drag.
+This is enabled by default for stock niri's native mouse-pointer path. Launch
+the CLI or GUI as usual, keep mouse-pointer mode, and reconnect. Start with a
+normal controller trigger press on a floating window titlebar or niri's Mod +
+left-drag. Set `PICO_NIRI_CONTROLLER_SEAM_HOLD=0` before starting the host to
+disable gap retention; `=1` still enables it explicitly. This does not affect
+the uinput fallback or other compositors. A source checkout must be rebuilt
+after updating, and the old host process must be stopped before launching the
+new binary. Pulling the branch alone does not replace `target/release`.
 
 The host pairs a view DOWN with a nearby physical trigger-down edge from
 that controller. PICO's desktop sender may omit unchanged controller state;
@@ -59,11 +62,13 @@ next click and niri's drag state should both be normal after release.
 If it still drops, add `PICO_NIRI_SEAM_TRACE=1` and run with
 `RUST_LOG=off,pico_connect_linux::input_seam=info`. Capture only the test:
 ```sh
-PICO_NIRI_CONTROLLER_SEAM_HOLD=1 PICO_NIRI_SEAM_TRACE=1 \
+PICO_NIRI_SEAM_TRACE=1 \
   RUST_LOG=off,pico_connect_linux::input_seam=info \
   ./target/release/pico-connect-linux 2>&1 | grep --line-buffered input_seam
 ```
-Keep any CLI flags you normally use. This trace is off by default and reports
-only routing, controller side and button transitions, action codes, and
-whether a panel matched. It logs no coordinates, IDs, keycodes or screen
-contents. Hardware results still need a headset test.
+Keep any CLI flags you normally use. Save `layout`, `controller_ingress`,
+`trigger_state`, `contact_started`, `motion`, `boundary` and `left_button`
+lines from one short reproduction. They distinguish a missing controller
+report, unmatched contact, and host release. This trace is off by default.
+It logs no coordinates, IDs, keycodes or screen contents. Hardware results
+still need a headset test.
