@@ -462,6 +462,79 @@ enum Press {
     LeftDown,
 }
 
+/// Match the physical trigger edge to the corresponding XRShell VIEW DOWN.
+const CONTROLLER_EDGE_WINDOW: Duration = Duration::from_millis(250);
+/// Bound an off-panel grab if the independent UP is lost or the
+/// headset suspends controller reporting. Repeated seam packets cannot
+/// renew this deadline without an actual contact on a mapped panel.
+const CONTROLLER_SEAM_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy)]
+struct TriggerReport {
+    timestamp_ms: i64,
+    /// Arrival time of the physical rising edge, not the last sample.
+    pressed_at: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+struct NativeRayOwner {
+    side: usize,
+    /// The one physical trigger press associated with this view contact.
+    trigger_edge: Option<Instant>,
+    /// Once UP/no-hit occurs, the independent trigger owns the remaining release.
+    bridged: bool,
+    deadline: Option<Instant>,
+}
+
+#[derive(Default)]
+struct NativeControllerSeam {
+    enabled: bool,
+    trace: bool,
+    trace_routes: [Option<bool>; 2],
+    trace_triggers: [Option<(bool, bool)>; 2],
+    reports: [Option<TriggerReport>; 2],
+    owner: Option<NativeRayOwner>,
+    // A seam-ended controller can still send a trailing view UP.
+    retired_side: Option<usize>,
+}
+
+impl NativeControllerSeam {
+    fn source(ev: &MotionEvent) -> Option<usize> {
+        // XRShell's EventDispatcher adds 100000 to the device tag. Only
+        // controller rays have a matching independent ControllerButtonEvent.
+        match ev.device_id {
+            100001 => Some(0),
+            100002 => Some(1),
+            _ => None,
+        }
+    }
+
+    fn pressed_at(&self, side: usize) -> Option<Instant> {
+        self.reports[side].and_then(|report| report.pressed_at)
+    }
+
+    fn matching_edge(&self, side: usize, started: Instant) -> Option<Instant> {
+        self.pressed_at(side).filter(|edge| {
+            started.saturating_duration_since(*edge) <= CONTROLLER_EDGE_WINDOW
+                && edge.saturating_duration_since(started) <= CONTROLLER_EDGE_WINDOW
+        })
+    }
+
+    fn owner_held(&self, owner: NativeRayOwner) -> bool {
+        owner.trigger_edge.is_some() && self.pressed_at(owner.side) == owner.trigger_edge
+    }
+
+    fn retire_owner(&mut self) {
+        if let Some(owner) = self.owner.take().filter(|owner| owner.bridged) {
+            self.retired_side = Some(owner.side);
+        }
+    }
+
+    fn parked(&self) -> bool {
+        self.owner.is_some_and(|owner| owner.deadline.is_some())
+    }
+}
+
 /// Clock used for the press gesture. Tests replace it to drive time deterministically.
 #[cfg(not(test))]
 fn input_now() -> Instant {
@@ -1420,7 +1493,8 @@ pub struct VirtualInputDevice {
     touch: Option<Touchscreen>,
     touch_target: Option<(String, String)>,
     /// Press-and-hold gesture recogniser for the headset pointer (`None` = no press).
-    press: Option<(Press, Instant, f32, f32)>,
+    press: Option<(Press, Instant, f32, f32, String)>,
+    native_seam: NativeControllerSeam,
     /// Buttons actually sent to the pointer, including raw mouse/multi-motion
     /// paths which do not go through the headset press recogniser.
     pointer_buttons: u8,
@@ -1517,6 +1591,8 @@ impl VirtualInputDevice {
         touch_config: TouchConfig,
         want_touch: bool,
     ) -> Self {
+        let seam_enabled = pointer.native()
+            && std::env::var("PICO_NIRI_CONTROLLER_SEAM_HOLD").as_deref() != Ok("0");
         Self {
             file,
             pointer,
@@ -1542,6 +1618,11 @@ impl VirtualInputDevice {
             touch_config,
             touch_target: None,
             press: None,
+            native_seam: NativeControllerSeam {
+                enabled: seam_enabled,
+                trace: std::env::var("PICO_NIRI_SEAM_TRACE").as_deref() == Ok("1"),
+                ..Default::default()
+            },
             pointer_buttons: 0,
             click_release: None,
             ax_held: 0,
@@ -1648,6 +1729,13 @@ impl VirtualInputDevice {
         }) {
             self.last_aim = None;
         }
+        if self.pointer.native() && self.press.as_ref().is_some_and(|(state, _, _, _, id)| {
+            *state == Press::Pending && previous_outputs.get(id) != self.outputs.get(id)
+        }) {
+            // A reused display id is not the screen on which this press started.
+            self.press = None;
+            self.native_seam.owner = None;
+        }
         self.stream_x_scales
             .retain(|id, _| self.outputs.get(id).is_some() && previous_outputs.get(id) == self.outputs.get(id));
         let backend = super::backend::primary();
@@ -1699,6 +1787,12 @@ impl VirtualInputDevice {
         }
         self.bounds = LayoutBounds::from_rects(&self.rects);
         self.refresh_touchscreens();
+        if self.native_seam.trace {
+            tracing::info!(target: "pico_connect_linux::input_seam",
+                kind = "layout", native_pointer = self.pointer.native(),
+                niri_touch = self.touch_target.is_some(), kde_touch = self.kde_touch.is_some(),
+                panels = self.outputs.len(), seam_enabled = self.native_seam.enabled);
+        }
     }
 
     /// Turn touch input mode on or off (uinput backends, i.e. KDE; niri uses
@@ -1950,6 +2044,12 @@ impl VirtualInputDevice {
         match (type_, code) {
             (EV_KEY, BTN_LEFT | BTN_RIGHT | BTN_MIDDLE) => {
                 let mask = 1u8 << (code - BTN_LEFT);
+                if self.native_seam.trace && code == BTN_LEFT
+                    && (self.pointer_buttons & mask != 0) != (value != 0)
+                {
+                    tracing::info!(target: "pico_connect_linux::input_seam",
+                        kind = "left_button", down = value != 0, native_pointer = self.pointer.native());
+                }
                 if value != 0 {
                     self.pointer_buttons |= mask;
                 } else {
@@ -2005,7 +2105,23 @@ impl VirtualInputDevice {
         if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
             return;
         }
-        let dragging = self.press.is_some_and(|(p, ..)| p == Press::LeftDown)
+        let native = self.pointer.native();
+        if native && let Some((Press::Pending, _, _, _, origin)) = &self.press {
+            // The first packet from another panel can be a hover rather than
+            // an ACTION_MOVE. Resolve it before aiming, so even Always mode
+            // doesn't move the still-uncommitted press to the destination.
+            if origin != id {
+                self.pointer_press(id, 2, x, y);
+            } else if self.mapped_aim(id, x, y).is_some() {
+                // Keep the latest ray for independent wheel handling without
+                // moving the cursor until the press has been classified.
+                self.last_aim = Some((id.to_owned(), x, y));
+            }
+            return;
+        }
+        let synthetic = self.click_release.map_or(0, |(code, _)| 1 << (code - BTN_LEFT));
+        let dragging = self.press.as_ref().is_some_and(|(p, ..)| *p == Press::LeftDown)
+            || (native && self.pointer_buttons & !synthetic != 0)
             || self.controller_held.iter().flatten().any(|v| {
                 v.iter().any(|code| (BTN_LEFT..=BTN_MIDDLE).contains(code))
             });
@@ -2044,6 +2160,14 @@ impl VirtualInputDevice {
     }
 
     fn mapped_aim(&self, id: &str, x: f32, y: f32) -> Option<(u32, u32, u32, u32)> {
+        // Out-of-range values can be sent as position sentinels. The layout
+        // mapper clamps for uinput compatibility; a native drag must not jump
+        // to an output edge on a packet that carries no usable position.
+        if self.pointer.native()
+            && (!(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y))
+        {
+            return None;
+        }
         let output = self.outputs.get(id)?;
         point_with_bounds(&self.rects, self.bounds, output, x, y)
     }
@@ -2124,12 +2248,32 @@ impl VirtualInputDevice {
             .scroll(&mut self.pending, horizontal, ticks, continuous);
     }
 
+    pub(crate) fn pause_desktop_pointer(&mut self) {
+        self.reset_joystick_scroll();
+        // Do not emit synthetic mouse releases for non-native backends that
+        // have no seam owner. Only the last desktop stream calls this.
+        if self.native_seam.owner.is_some() {
+            self.finish_seam_drag("all desktop streams stopped");
+        }
+        self.native_seam.reports = [None; 2];
+    }
+
+    pub(crate) fn trace_seam_boundary(&self, reason: &'static str) {
+        if self.native_seam.trace {
+            tracing::info!(target: "pico_connect_linux::input_seam",
+                kind = "boundary", reason, left_held = self.pointer_buttons & 1 != 0);
+        }
+    }
+
     pub fn release_buttons(&mut self) {
+        self.trace_seam_boundary("cancel_or_reset");
         self.reset_joystick_scroll();
         // Cancel, disconnect and PCH take-over retire the previous ray.
         self.last_aim = None;
         // Forget any press still being classified so it cannot fire a click afterwards.
         self.press = None;
+        self.native_seam.retire_owner();
+        self.native_seam.reports = [None; 2];
         self.click_release = None;
         self.ax_held = 0;
         let mapped = std::mem::take(&mut self.controller_held);
@@ -2254,6 +2398,7 @@ impl VirtualInputDevice {
         };
         // Retain the fork's per-firmware axis convention; environment override wins.
         let side = match hand { SideType::KSideLeft=>0,SideType::KSideRight=>1,_=>return };
+        self.record_seam_trigger(side, ev);
         let swapped = self.joystick.profiles[side].swap_axes.unwrap_or(legacy_10_6_6);
         let (hx, vy) = map_joystick_axes(ev.joystick_x, ev.joystick_y, swapped);
         if ev.active
@@ -2297,7 +2442,10 @@ impl VirtualInputDevice {
                 for (touch,_) in self.kde_touch.iter_mut().flat_map(|m|m.values_mut()) {touch.report(3,None);}
             }
             self.ax_held |= bit;
-            if self.press.is_some_and(|(p,..)|p==Press::Pending) {self.press=None;}
+            if self.press.as_ref().is_some_and(|(p,..)|*p==Press::Pending) {
+                self.press = None;
+                self.native_seam.owner = None;
+            }
         } else {self.ax_held &= !bit;}
         // Never replay a failed gesture.
         let (sx, sy) = if self.flick[side].allow_scroll() { (hx, vy) } else { (0., 0.) };
@@ -2374,6 +2522,163 @@ impl VirtualInputDevice {
         }
     }
 
+    pub(crate) fn trace_seam_controller_ingress(&mut self, stream: bool, accepted: bool) {
+        if !self.native_seam.trace {
+            return;
+        }
+        let route = usize::from(stream);
+        if self.native_seam.trace_routes[route] == Some(accepted) {
+            return;
+        }
+        self.native_seam.trace_routes[route] = Some(accepted);
+        tracing::info!(target: "pico_connect_linux::input_seam", kind = "controller_ingress",
+            transport = if stream { "tracking" } else { "switch" }, accepted);
+    }
+
+    fn record_seam_trigger(&mut self, side: usize, ev: &ControllerButtonEvent) {
+        let held = ev.active && ev.state & CONTROLLER_BUTTON_MASKS[3] != 0;
+        if self.native_seam.trace && self.native_seam.trace_triggers[side] != Some((ev.active, held)) {
+            self.native_seam.trace_triggers[side] = Some((ev.active, held));
+            tracing::info!(target: "pico_connect_linux::input_seam", kind = "trigger_state",
+                hand = if side == 0 { "left" } else { "right" }, active = ev.active, held);
+        }
+        if !self.native_seam.enabled {
+            return;
+        }
+        let now = input_now();
+        self.expire_seam_drag(now);
+        if ev.timestamp_ms > 0
+            && self.native_seam.reports[side].is_some_and(|report| report.timestamp_ms >= ev.timestamp_ms)
+        {
+            return; // stale or duplicate sample, including from another transport
+        }
+        let pressed_at = held.then(|| self.native_seam.pressed_at(side).unwrap_or(now));
+        self.native_seam.reports[side] = Some(TriggerReport { timestamp_ms: ev.timestamp_ms, pressed_at });
+        if let Some(mut owner) = self.native_seam.owner.filter(|owner| owner.side == side) {
+            if owner.trigger_edge.is_none()
+                && let Some((_, started, ..)) = &self.press
+            {
+                owner.trigger_edge = self.native_seam.matching_edge(side, *started);
+                self.native_seam.owner = Some(owner);
+            }
+            if owner.bridged && !self.native_seam.owner_held(owner) {
+                self.finish_seam_drag("trigger released or inactive");
+            }
+        }
+    }
+
+    fn finish_seam_drag(&mut self, reason: &'static str) {
+        self.trace_seam_boundary(reason);
+        self.native_seam.retire_owner();
+        if self.press.take().is_some_and(|(state, ..)| state == Press::LeftDown) {
+            self.emit(EV_KEY, BTN_LEFT, 0);
+            self.sync();
+            debug!(reason, "niri controller seam drag finished");
+        }
+    }
+
+    fn expire_seam_drag(&mut self, now: Instant) {
+        if self.native_seam.owner.is_some_and(|owner| owner.deadline.is_some_and(|stop| now >= stop)) {
+            self.finish_seam_drag("gap deadline elapsed");
+        }
+    }
+
+    /// XRShell synthesizes a per-window UP/DOWN while the trigger is physically
+    /// held. Its independent desktop controller sender sends state changes,
+    /// not idle heartbeats: it compares the controls (not the timestamp) and
+    /// also emits when a stick is deflected. Qualify the rising edge once,
+    /// then bound each off-panel gap, rather than expiring an unchanged hold.
+    fn route_controller_seam(&mut self, ev: &MotionEvent, x: f32) -> bool {
+        if !self.native_seam.enabled {
+            return false;
+        }
+        let now = input_now();
+        self.expire_seam_drag(now);
+        let source = NativeControllerSeam::source(ev);
+        if source.is_some() && source == self.native_seam.retired_side {
+            match ev.action_event {
+                0 => self.native_seam.retired_side = None,
+                1 => return true, // Late view UP after release, cancel, or watchdog.
+                _ => {}
+            }
+        }
+        let Some(mut owner) = self.native_seam.owner else {
+            return false;
+        };
+        if source != Some(owner.side) {
+            // Protect a confirmed physical contact from other rays. Without a
+            // matching report, leave the original pointer path in charge.
+            // A source-less CANCEL still cancels the device's whole gesture.
+            return self.native_seam.owner_held(owner)
+                && matches!(ev.action_event, 0..=4 | 7 | 9 | 10)
+                && !(ev.device_id == 0 && ev.action_event == 3);
+        }
+        let Some((Press::LeftDown, ..)) = &self.press else {
+            return false;
+        };
+        let mapped = self.mapped_aim(&ev.display_id, x, ev.normalized_y).is_some();
+        if owner.deadline.is_some() && matches!(ev.action_event, 0 | 2) && mapped {
+            // Only an actual contact, not passive hover, ends a gap.
+            owner.deadline = None;
+            self.native_seam.owner = Some(owner);
+            self.trace_seam_boundary("contact_resumed");
+            if ev.action_event == 0 {
+                // Re-entry DOWN continues the existing grab, never re-presses.
+                if self.aim(&ev.display_id, x, ev.normalized_y) {
+                    self.sync();
+                }
+                return true;
+            }
+        } else if ev.action_event == 0 && owner.deadline.is_some() {
+            return true; // Still no mapped contact position.
+        }
+        let no_hit = matches!(ev.action_event, 4 | 10) || (ev.action_event == 2 && !mapped);
+        if (ev.action_event == 1 || no_hit) && self.native_seam.owner_held(owner) {
+            if owner.deadline.is_none() {
+                owner.deadline = Some(now + CONTROLLER_SEAM_TIMEOUT);
+                self.trace_seam_boundary("gap_retained");
+            }
+            owner.bridged = true;
+            self.native_seam.owner = Some(owner);
+            return true;
+        }
+        false
+    }
+
+    fn trace_controller_seam_motion(&self, ev: &MotionEvent, x: f32) {
+        if !self.native_seam.trace || !matches!(ev.action_event, 0 | 1 | 3 | 4 | 9 | 10) {
+            return;
+        }
+        let (source, side) = match ev.device_id {
+            100001 => ("controller_left", Some(0)),
+            100002 => ("controller_right", Some(1)),
+            100003 | 100004 => ("hand", None),
+            100000 => ("headset", None),
+            0 => ("untagged", None),
+            _ => ("other", None),
+        };
+        let phase = match &self.press {
+            Some((Press::Pending, ..)) => "pending",
+            Some((Press::LeftDown, ..)) => "drag",
+            None => "idle",
+        };
+        let panel = if ev.display_id.is_empty() {
+            "missing"
+        } else if self.outputs.contains_key(&ev.display_id) {
+            "known"
+        } else {
+            "unmapped"
+        };
+        let report_present = side.is_some_and(|side| self.native_seam.reports[side].is_some());
+        let matched_trigger = self.native_seam.owner.is_some_and(|owner| {
+            Some(owner.side) == side && self.native_seam.owner_held(owner)
+        });
+        tracing::info!(target: "pico_connect_linux::input_seam", kind = "motion",
+            source, action = ev.action_event, panel,
+            mapped = self.mapped_aim(&ev.display_id, x, ev.normalized_y).is_some(),
+            phase, report_present, matched_trigger, parked = self.native_seam.parked());
+    }
+
     pub fn handle_motion(&mut self, ev: &MotionEvent) {
         debug!(
             display = %ev.display_id,
@@ -2420,8 +2725,31 @@ impl VirtualInputDevice {
             }
             return;
         }
+        self.trace_controller_seam_motion(ev, x);
+        if self.route_controller_seam(ev, x) {
+            return;
+        }
         match ev.action_event {
-            0..=2 => self.route_contact(&ev.display_id, ev.action_event, x, ev.normalized_y),
+            0..=2 => {
+                let starting = self.native_seam.enabled && ev.action_event == 0 && self.press.is_none();
+                self.route_contact(&ev.display_id, ev.action_event, x, ev.normalized_y);
+                if self.press.is_none() {
+                    self.native_seam.owner = None;
+                } else if starting {
+                    self.native_seam.owner = NativeControllerSeam::source(ev)
+                        .map(|side| NativeRayOwner {
+                            side,
+                            trigger_edge: self.native_seam.matching_edge(side, input_now()),
+                            bridged: false,
+                            deadline: None,
+                        });
+                    if self.native_seam.trace {
+                        tracing::info!(target: "pico_connect_linux::input_seam", kind = "contact_started",
+                            controller = self.native_seam.owner.is_some(),
+                            matched_trigger = self.native_seam.owner.is_some_and(|owner| owner.trigger_edge.is_some()));
+                    }
+                }
+            }
             3 => self.release_buttons(),
             7 | 9 => self.hover(&ev.display_id, x, ev.normalized_y),
             _ => {} // Hover exit carries no actionable position.
@@ -2440,8 +2768,13 @@ impl VirtualInputDevice {
 
     fn pointer_press(&mut self, id: &str, action: i32, x: f32, y: f32) {
         let now = input_now();
-        // A new press must not overlap the previous click's release.
+        let native = self.pointer.native();
         if action == 0 {
+            if native && (self.press.is_some() || self.mapped_aim(id, x, y).is_none()) {
+                // A duplicate DOWN or an invalid target must not retarget a grab.
+                return;
+            }
+            // A new press must not overlap the previous click's release.
             self.flush_click_release(None);
         }
         // A pointer press while A / X is held is the headset's select for that button: the
@@ -2452,37 +2785,90 @@ impl VirtualInputDevice {
             }
             return;
         }
-        let pending = self.press.is_some_and(|(p, ..)| p == Press::Pending);
-        let within_slop = self.press.is_some_and(|(_, started, sx, sy)| {
-            !beyond_slop(now.saturating_duration_since(started), x - sx, y - sy)
-        });
-        if pending && within_slop && matches!(action, 1 | 2) {
-            if action == 1 {
-                self.press_end(now);
+        if let Some((Press::Pending, started, sx, sy, origin)) = &self.press {
+            if native && self.mapped_aim(id, x, y).is_none() {
+                // An invalid MOVE is ignorable; an invalid UP cancels a press
+                // not yet sent to the host, rather than clicking at stale XY.
+                if action == 1 {
+                    self.press = None;
+                }
+                return;
             }
-            self.sync();
-            return;
-        }
-        // A press that just left the slop becomes a drag starting where it went down.
-        if pending && action == 2 {
-            self.commit_left();
-            self.sync();
+            // Identical normalized coordinates can be different desktop points.
+            let crossed = native && origin != id;
+            let within_slop = !crossed
+                && !beyond_slop(now.saturating_duration_since(*started), x - sx, y - sy);
+            if within_slop && matches!(action, 1 | 2) {
+                if action == 1 {
+                    if native && !self.restore_press_origin() {
+                        self.press = None;
+                        return;
+                    }
+                    self.press_end(now);
+                }
+                self.sync();
+                return;
+            }
+            if action == 2 || (crossed && action == 1) {
+                if native && !self.restore_press_origin() {
+                    self.press = None;
+                    return;
+                }
+                // Start the drag at the origin, before sending destination XY.
+                self.commit_left();
+                self.sync();
+                if action == 1 {
+                    // UP can be the first destination packet. Finish the
+                    // drag there, instead of synthesizing a click on that panel.
+                    if self.aim(id, x, y) {
+                        self.sync();
+                    }
+                    self.press_end(now);
+                    self.sync();
+                    return;
+                }
+            }
         }
         if !self.aim(id, x, y) && action != 1 {
             return;
         }
         match action {
-            0 => self.press_begin(now, x, y),
+            0 => self.press_begin(now, x, y, id),
             1 => self.press_end(now),
             _ => {}
         }
         self.sync();
     }
 
+    /// A wheel event can have moved the pointer while a click was still pending.
+    /// Re-establish a valid origin in a separate frame before submitting the button.
+    fn restore_press_origin(&mut self) -> bool {
+        let Some((Press::Pending, _, x, y, id)) = &self.press else {
+            return false;
+        };
+        if self.mapped_aim(id, *x, *y).is_none() {
+            return false;
+        }
+        if self.last_aim.as_ref().is_some_and(|(last_id, last_x, last_y)| {
+            last_id == id && last_x == x && last_y == y
+        }) {
+            return true;
+        }
+        let (id, x, y) = (id.clone(), *x, *y);
+        if !self.aim(&id, x, y) {
+            return false;
+        }
+        self.sync();
+        true
+    }
+
     /// Press `code` now (in its own input frame) and release it `CLICK_HOLD` later, from
     /// `flush_click_release`.
     fn click(&mut self, code: u16, now: Instant) {
         self.flush_click_release(None);
+        if self.pointer_buttons & (1 << (code - BTN_LEFT)) != 0 {
+            return;
+        }
         self.emit(EV_KEY, code, 1);
         self.sync();
         self.click_release = Some((code, now + CLICK_HOLD));
@@ -2501,30 +2887,42 @@ impl VirtualInputDevice {
         self.sync();
     }
 
+    fn finish_click_before_mouse_down(&mut self, code: u16) {
+        if self.click_release.is_some_and(|(button, _)| button == code) {
+            self.flush_click_release(None);
+        }
+    }
+
     /// Whether a click still waits for its button release (drive `tick_click_release`).
     pub fn click_release_pending(&self) -> bool {
         self.click_release.is_some()
     }
 
+    pub fn pointer_release_pending(&self) -> bool {
+        self.click_release_pending() || self.native_seam.parked()
+    }
+
     pub fn tick_click_release(&mut self) {
-        self.flush_click_release(Some(input_now()));
+        let now = input_now();
+        self.flush_click_release(Some(now));
+        self.expire_seam_drag(now);
     }
 
     /// Pointer went down. The button is chosen when the intent is known: a quick tap or a
     /// drag is the left button, a press that is held without moving and then released is the
     /// right button.
-    fn press_begin(&mut self, now: Instant, x: f32, y: f32) {
+    fn press_begin(&mut self, now: Instant, x: f32, y: f32, id: &str) {
         // A second down without an up in between: keep whatever the host already sees.
         if self.press.is_some() {
             return;
         }
-        self.press = Some((Press::Pending, now, x, y));
+        self.press = Some((Press::Pending, now, x, y, id.to_owned()));
     }
 
     /// Resolve a pending press to a held left button once the pointer actually moves,
     /// i.e. the gesture turned out to be a click or a drag rather than a long press.
     fn commit_left(&mut self) {
-        if self.press.is_some_and(|(p, ..)| p == Press::Pending) {
+        if self.press.as_ref().is_some_and(|(p, ..)| *p == Press::Pending) {
             self.emit(EV_KEY, BTN_LEFT, 1);
             if let Some((p, ..)) = self.press.as_mut() {
                 *p = Press::LeftDown;
@@ -2547,6 +2945,10 @@ impl VirtualInputDevice {
     }
 
     pub fn handle_multi_motion(&mut self, ev: &MultiMotionEvent) {
+        if self.native_seam.trace && matches!(ev.action_masked, 0 | 1 | 3 | 4 | 9 | 10 | 11 | 12) {
+            tracing::info!(target: "pico_connect_linux::input_seam",
+                kind = "multi_motion", action = ev.action_masked);
+        }
         if ev.action_masked == 3 {
             self.release_buttons();
             return;
@@ -2580,18 +2982,25 @@ impl VirtualInputDevice {
                     return;
                 }
             }
+            let action = MultiMotionActionMasked::try_from(ev.action_masked).ok();
+            let btn = match ev.buttons.unwrap_or(1) {
+                2 => BTN_RIGHT,
+                4 => BTN_MIDDLE,
+                _ => BTN_LEFT,
+            };
+            if matches!(action, Some(
+                MultiMotionActionMasked::KMultiMotionActionDown
+                | MultiMotionActionMasked::KMultiMotionActionButtonPress
+            )) {
+                self.finish_click_before_mouse_down(btn);
+            }
             if !self.aim(&ev.display_id, x, p.y_norm) && !matches!(ev.action_masked, 1 | 12) {
                 return;
             }
 
-            match MultiMotionActionMasked::try_from(ev.action_masked).ok() {
+            match action {
                 Some(MultiMotionActionMasked::KMultiMotionActionDown)
                 | Some(MultiMotionActionMasked::KMultiMotionActionButtonPress) => {
-                    let btn = match ev.buttons.unwrap_or(1) {
-                        2 => BTN_RIGHT,
-                        4 => BTN_MIDDLE,
-                        _ => BTN_LEFT,
-                    };
                     self.emit(EV_KEY, btn, 1);
                 }
                 Some(MultiMotionActionMasked::KMultiMotionActionUp)
@@ -2619,6 +3028,9 @@ impl VirtualInputDevice {
                 }
                 _ => continue,
             };
+            if self.native_seam.trace && matches!(action, 0 | 1) {
+                tracing::info!(target: "pico_connect_linux::input_seam", kind = "multiple_touch", action);
+            }
             self.route_contact(&ev.display_id, action, x, t.pos_y);
         }
     }
@@ -2686,6 +3098,18 @@ impl VirtualInputDevice {
                     }
                     return;
                 }
+                let btn = match ev.keycode {
+                    1 | 272 => Some(BTN_LEFT),
+                    2 | 273 => Some(BTN_RIGHT),
+                    3 | 274 => Some(BTN_MIDDLE),
+                    _ => None,
+                };
+                if self.native_seam.trace && btn == Some(BTN_LEFT) {
+                    tracing::info!(target: "pico_connect_linux::input_seam", kind = "raw_mouse_left", down = ev.down);
+                }
+                if ev.down && let Some(btn) = btn {
+                    self.finish_click_before_mouse_down(btn);
+                }
                 if let Some(rel) = ev
                     .relative
                     .as_ref()
@@ -2700,16 +3124,8 @@ impl VirtualInputDevice {
                 } else if let Some(abs) = &ev.absolute {
                     self.move_abs_norm(abs.x, abs.y);
                 }
-                if ev.keycode > 0 {
-                    let btn = match ev.keycode {
-                        1 | 272 => Some(BTN_LEFT),
-                        2 | 273 => Some(BTN_RIGHT),
-                        3 | 274 => Some(BTN_MIDDLE),
-                        _ => None,
-                    };
-                    if let Some(btn) = btn {
-                        self.emit(EV_KEY, btn, if ev.down { 1 } else { 0 });
-                    }
+                if let Some(btn) = btn {
+                    self.emit(EV_KEY, btn, if ev.down { 1 } else { 0 });
                 }
                 self.sync();
             }
@@ -2733,6 +3149,7 @@ impl VirtualInputDevice {
 
 impl Drop for VirtualInputDevice {
     fn drop(&mut self) {
+        self.trace_seam_boundary("pointer_device_drop");
         self.release_headset_keys();
         if let Some(ref f) = self.file {
             unsafe {
@@ -3250,6 +3667,7 @@ fn input_device_wheel_keycode_101_does_not_click_left_button() {
         touch: None,
         touch_target: None,
         press: None,
+        native_seam: NativeControllerSeam::default(),
         pointer_buttons: 0,
         click_release: None,
         ax_held: 0,
@@ -3316,6 +3734,7 @@ pub(crate) fn emulated_input() -> (VirtualInputDevice, std::os::unix::net::UnixS
         touch: None,
         touch_target: None,
         press: None,
+        native_seam: NativeControllerSeam::default(),
         pointer_buttons: 0,
         click_release: None,
         ax_held: 0,
@@ -3535,6 +3954,7 @@ fn emulate_frames(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, u16, i32
         touch: None,
         touch_target: None,
         press: None,
+        native_seam: NativeControllerSeam::default(),
         pointer_buttons: 0,
         click_release: None,
         ax_held: 0,
@@ -3691,6 +4111,7 @@ fn kde_uinput_path_carries_pointer_and_keyboard_together() {
         touch: None,
         touch_target: None,
         press: None,
+        native_seam: NativeControllerSeam::default(),
         pointer_buttons: 0,
         click_release: None,
         ax_held: 0,
@@ -3862,6 +4283,7 @@ fn kde_virtual_display_and_unmapped_uinput_aim_succeed() {
         touch: None,
         touch_target: None,
         press: None,
+        native_seam: NativeControllerSeam::default(),
         pointer_buttons: 0,
         click_release: None,
         ax_held: 0,
@@ -3975,6 +4397,7 @@ fn niri_test_device() -> (
         touch: None,
         touch_target: None,
         press: None,
+        native_seam: NativeControllerSeam::default(),
         pointer_buttons: 0,
         click_release: None,
         ax_held: 0,
@@ -4171,6 +4594,616 @@ fn joystick_scroll_tracks_latest_hover_after_click_and_while_scrolling() {
         ops.lock().unwrap()[0],
         PointerOp::Absolute(aim_d1.0, aim_d1.1, aim_d1.2, aim_d1.3)
     );
+}
+
+#[cfg(test)]
+#[test]
+fn niri_cross_output_drag_commits_even_at_same_normalized_point() {
+    let (mut dev, ops) = niri_test_device();
+    let event = |id: &str, action_event| MotionEvent {
+        display_id: id.into(), action_event, normalized_x: 0.5,
+        normalized_y: 0.5, ..Default::default()
+    };
+    let destination = dev.mapped_aim("2", 0.5, 0.5).unwrap();
+    dev.handle_motion(&event("1", 0));
+    dev.handle_motion(&event("retired", 2));
+    assert_eq!(dev.pointer_buttons, 0);
+    dev.handle_motion(&event("2", 2));
+    assert_eq!(dev.pointer_buttons, 1);
+    dev.handle_motion(&event("2", 7));
+    assert_eq!(ops.lock().unwrap().last(),
+        Some(&PointerOp::Absolute(destination.0, destination.1, destination.2, destination.3)));
+    dev.handle_motion(&event("2", 1));
+    assert_eq!(dev.pointer_buttons, 0);
+    assert!(dev.click_release.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn niri_held_mouse_passive_hover_tracks_across_outputs_without_repress() {
+    let (mut dev, ops) = niri_test_device();
+    dev.emit(EV_KEY, BTN_LEFT, 1);
+    let destination = dev.mapped_aim("2", 0.25, 0.75).unwrap();
+    dev.handle_motion(&MotionEvent {
+        display_id: "2".into(), action_event: 7, normalized_x: 0.25,
+        normalized_y: 0.75, ..Default::default()
+    });
+    assert_eq!(*ops.lock().unwrap(),
+        [PointerOp::Absolute(destination.0, destination.1, destination.2, destination.3)]);
+    assert_eq!(dev.pointer_buttons, 1);
+    dev.release_buttons();
+    assert_eq!(dev.pointer_buttons, 0);
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NativeDragOp {
+    Aim(u32, u32, u32, u32),
+    Key(u16, bool),
+    Frame,
+}
+
+#[cfg(test)]
+fn trace_native_drag(dev: &mut VirtualInputDevice) -> std::sync::Arc<std::sync::Mutex<Vec<NativeDragOp>>> {
+    struct Trace(std::sync::Arc<std::sync::Mutex<Vec<NativeDragOp>>>);
+    impl PointerBackend for Trace {
+        fn native(&self) -> bool { true }
+        fn absolute_norm(&mut self, _: &mut Vec<InputEvent>, _: f32, _: f32) { unreachable!() }
+        fn absolute(&mut self, _: &mut Vec<InputEvent>, x: u32, y: u32, w: u32, h: u32) {
+            self.0.lock().unwrap().push(NativeDragOp::Aim(x, y, w, h));
+        }
+        fn relative(&mut self, _: &mut Vec<InputEvent>, _: f64, _: f64) { unreachable!() }
+        fn button(&mut self, _: &mut Vec<InputEvent>, code: u16, down: bool) {
+            self.0.lock().unwrap().push(NativeDragOp::Key(code, down));
+        }
+        fn scroll(&mut self, _: &mut Vec<InputEvent>, _: bool, _: f64, _: bool) { unreachable!() }
+        fn frame(&mut self) { self.0.lock().unwrap().push(NativeDragOp::Frame); }
+    }
+    let ops = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    dev.pointer = Box::new(Trace(ops.clone()));
+    ops
+}
+
+#[cfg(test)]
+fn native_drag_trace(ops: &std::sync::Mutex<Vec<NativeDragOp>>) -> Vec<NativeDragOp> {
+    ops.lock().unwrap().clone()
+}
+
+#[cfg(test)]
+fn native_drag_motion(id: &str, action_event: i32, normalized_x: f32) -> MotionEvent {
+    MotionEvent {
+        display_id: id.into(),
+        action_event,
+        normalized_x,
+        normalized_y: 0.5,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_drag_crossing_hover_keeps_origin_and_button_order_on_round_trip() {
+    use NativeDragOp::*;
+    use crate::proto::ps_rpc::pico_connect::{MultiMotionPointer, TouchEvent};
+
+    for cursor in [CursorPolicy::OnInput, CursorPolicy::Always] {
+        let (mut dev, _) = niri_test_device();
+        let ops = trace_native_drag(&mut dev);
+        dev.set_cursor_policy(cursor);
+        // Different logical sizes (portrait and scaled landscape) plus stream padding.
+        dev.set_display_stream_x_scale("1", 1200, 16);
+        let from_x = dev.pad_x("1", 0.5);
+        let aim = |id| {
+            let (x, y, w, h) = dev.mapped_aim(id, 0.5, 0.5).unwrap();
+            Aim(x, y, w, h)
+        };
+        let (from, to, back) = (aim("1"), aim("2"), aim("1"));
+        dev.handle_motion(&native_drag_motion("1", 0, from_x));
+        // Passive local jitter and a duplicate DOWN must not retarget the grab.
+        dev.handle_motion(&native_drag_motion("1", 7, from_x + 0.001));
+        dev.handle_motion(&native_drag_motion("2", 0, 0.5));
+        dev.handle_motion(&native_drag_motion("2", 2, -1.0));
+        dev.handle_motion(&native_drag_motion("2", 2, f32::NAN));
+        dev.handle_motion(&native_drag_motion("retired", 2, 0.5));
+        assert_eq!(native_drag_trace(&ops), [from.clone(), Frame]);
+        // The next screen may start reporting hover, rather than a contact MOVE.
+        dev.handle_multi_motion(&MultiMotionEvent {
+            display_id: "2".into(),
+            action_masked: 9,
+            pointers: vec![MultiMotionPointer {
+                x_norm: 0.5,
+                y_norm: 0.5,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        dev.handle_touch(&MultipleTouchEvent {
+            display_id: "1".into(),
+            events: vec![TouchEvent {
+                event_type: TouchEventType::KTouchEventTypeHover as i32,
+                pos_x: from_x,
+                pos_y: 0.5,
+                ..Default::default()
+            }],
+        });
+        dev.handle_motion(&native_drag_motion("retired", 1, f32::NAN));
+        assert_eq!(native_drag_trace(&ops), [
+            from.clone(), Frame, from, Frame, Key(BTN_LEFT, true), Frame, to, Frame, back, Frame,
+            Key(BTN_LEFT, false), Frame,
+        ]);
+        assert_eq!(dev.pointer_buttons, 0);
+        assert!(dev.press.is_none() && !dev.click_release_pending());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_drag_synthesized_right_click_does_not_mask_held_mouse_left() {
+    use NativeDragOp::*;
+    let (mut dev, _) = niri_test_device();
+    let ops = trace_native_drag(&mut dev);
+    let now = input_now();
+    dev.click(BTN_RIGHT, now);
+    dev.handle_input_device(&key_event(InputDeviceType::KInputDeviceMouse, 1, true));
+    ops.lock().unwrap().clear();
+    dev.handle_motion(&native_drag_motion("2", 7, 0.5));
+    let (x, y, w, h) = dev.mapped_aim("2", 0.5, 0.5).unwrap();
+    assert_eq!(native_drag_trace(&ops), [Aim(x, y, w, h), Frame]);
+    dev.flush_click_release(Some(now + CLICK_HOLD));
+    assert_eq!(dev.pointer_buttons, 1);
+    dev.handle_input_device(&key_event(InputDeviceType::KInputDeviceMouse, 1, false));
+    assert_eq!(dev.pointer_buttons, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn native_drag_pending_invalid_up_and_active_cancel_do_not_click() {
+    use NativeDragOp::*;
+    let (mut dev, _) = niri_test_device();
+    let ops = trace_native_drag(&mut dev);
+    dev.handle_motion(&native_drag_motion("1", 0, 0.5));
+    dev.handle_motion(&native_drag_motion("retired", 1, -1.0));
+    assert!(dev.press.is_none() && !dev.click_release_pending());
+    assert!(!native_drag_trace(&ops).iter().any(|op| matches!(op, Key(_, true))));
+
+    dev.handle_motion(&native_drag_motion("1", 0, 0.5));
+    dev.handle_motion(&native_drag_motion("2", 7, 0.5));
+    assert_eq!(dev.pointer_buttons, 1);
+    dev.handle_motion(&native_drag_motion("2", 3, 0.5));
+    assert!(dev.press.is_none() && !dev.click_release_pending());
+    assert_eq!(dev.pointer_buttons, 0);
+    ops.lock().unwrap().clear();
+    dev.handle_motion(&native_drag_motion("1", 7, 0.5));
+    dev.handle_motion(&native_drag_motion("1", 1, 0.5));
+    assert!(!native_drag_trace(&ops).iter().any(|op| matches!(op, Key(_, true))));
+}
+
+#[cfg(test)]
+fn controller_seam_motion(side: i32, id: &str, action: i32, x: f32) -> MotionEvent {
+    MotionEvent {
+        device_id: 100001 + side,
+        ..native_drag_motion(id, action, x)
+    }
+}
+
+#[cfg(test)]
+fn controller_seam_sample(
+    dev: &mut VirtualInputDevice,
+    side: SideType,
+    timestamp_ms: i64,
+    active: bool,
+    held: bool,
+) {
+    dev.handle_controller_button(&ControllerButtonEvent {
+        hand_side: side as i32,
+        timestamp_ms,
+        active,
+        state: if held { CONTROLLER_BUTTON_MASKS[3] } else { 0 },
+        ..Default::default()
+    }, false);
+}
+
+#[cfg(test)]
+fn controller_seam_drag(
+    dev: &mut VirtualInputDevice,
+    now: Instant,
+    sample: Option<Duration>,
+) {
+    TEST_NOW.with(|c| c.set(now));
+    if sample.is_some() {
+        controller_seam_sample(dev, SideType::KSideLeft, 100, true, true);
+    }
+    // Normally the physical report arrives just before the Android view DOWN.
+    TEST_NOW.with(|c| c.set(now + sample.unwrap_or(Duration::from_millis(35))));
+    dev.handle_motion(&controller_seam_motion(0, "1", 0, 0.5));
+    TEST_NOW.with(|c| c.set(now + Duration::from_millis(1200)));
+    dev.handle_motion(&controller_seam_motion(0, "1", 2, 0.95));
+    assert_eq!(dev.pointer_buttons, 1);
+}
+
+#[cfg(test)]
+#[test]
+fn controller_seam_is_enabled_by_default_only_for_native_pointer() {
+    const SETTING: &str = "PICO_NIRI_CONTROLLER_SEAM_HOLD";
+    const CHILD: &str = "PICO_TEST_EXPECT_NATIVE_SEAM";
+    let expected = match std::env::var(CHILD).as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => {
+            // Exercise real startup settings without mutating the process env
+            // shared with other tests (including under the standard harness).
+            for (override_value, expected) in [(None, "1"), (Some("0"), "0"), (Some("1"), "1")] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args(["--exact", "desktop::input::controller_seam_is_enabled_by_default_only_for_native_pointer"])
+                    .env(CHILD, expected);
+                if let Some(value) = override_value {
+                    child.env(SETTING, value);
+                } else {
+                    child.env_remove(SETTING);
+                }
+                let output = child.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success() && stdout.contains("1 passed"),
+                    "setting {override_value:?}: {stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+            }
+            return;
+        }
+    };
+    assert!(!VirtualInputDevice::inactive().native_seam.enabled);
+    let (fixture, ops) = niri_test_device();
+    let mut dev = VirtualInputDevice::with_backend(None, Box::new(RecordingPointer(ops)), TouchConfig::default(), false);
+    dev.outputs = fixture.outputs.clone();
+    dev.rects = fixture.rects.clone();
+    dev.bounds = fixture.bounds;
+    assert_eq!(dev.native_seam.enabled, expected);
+
+    let trace = trace_native_drag(&mut dev);
+    let start = input_now();
+    controller_seam_drag(&mut dev, start, Some(Duration::from_millis(35)));
+    dev.handle_motion(&controller_seam_motion(0, "1", 1, 0.95));
+    assert_eq!(dev.pointer_release_pending(), expected);
+    assert_eq!(dev.pointer_buttons, u8::from(expected));
+    if expected {
+        dev.handle_motion(&controller_seam_motion(0, "2", 0, 0.5));
+        assert!(!dev.pointer_release_pending());
+        assert_eq!(dev.pointer_buttons, 1);
+        controller_seam_sample(&mut dev, SideType::KSideLeft, 1300, true, false);
+    }
+    assert_eq!(dev.pointer_buttons, 0);
+    assert_eq!(native_drag_trace(&trace).into_iter().filter_map(|op| match op {
+        NativeDragOp::Key(BTN_LEFT, down) => Some(down),
+        _ => None,
+    }).collect::<Vec<_>>(), [true, false]);
+}
+
+#[cfg(test)]
+#[test]
+fn controller_seam_keeps_unqualified_rays_on_the_ordinary_pointer_path() {
+    // A controller without independent telemetry and bare-hand pinch both
+    // release immediately, without hiding a later packet from either ray.
+    for (device, telemetry) in [(100001, false), (100003, true)] {
+        let (mut dev, _) = niri_test_device();
+        dev.native_seam.enabled = true;
+        let trace = trace_native_drag(&mut dev);
+        let event = |id, action, x| MotionEvent { device_id: device, ..native_drag_motion(id, action, x) };
+        if telemetry {
+            controller_seam_sample(&mut dev, SideType::KSideLeft, 100, true, true);
+        }
+        dev.handle_motion(&event("1", 0, 0.5));
+        dev.handle_motion(&event("1", 2, 0.95));
+        assert_eq!(dev.pointer_buttons, 1);
+        // Some input paths do not preserve the device tag on the final UP.
+        dev.handle_motion(&native_drag_motion("1", 1, 0.95));
+        assert_eq!(dev.pointer_buttons, 0);
+        assert!(!dev.pointer_release_pending());
+        let (x, y, w, h) = dev.mapped_aim("2", 0.5, 0.5).unwrap();
+        dev.handle_motion(&event("2", 1, 0.5));
+        assert!(native_drag_trace(&trace).ends_with(&[NativeDragOp::Aim(x, y, w, h), NativeDragOp::Frame]));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn edge_only_controller_report_precedes_view_down_and_does_not_heartbeat() {
+    use NativeDragOp::*;
+    let (mut dev, _) = niri_test_device();
+    dev.native_seam.enabled = true;
+    let trace = trace_native_drag(&mut dev);
+    let start = input_now();
+    controller_seam_drag(&mut dev, start, Some(Duration::from_millis(35)));
+    let aim = |id| {
+        let (x, y, w, h) = dev.mapped_aim(id, 0.5, 0.5).unwrap();
+        Aim(x, y, w, h)
+    };
+    let (output2, output1) = (aim("2"), aim("1"));
+
+    // XRShell clamps off-window, then the view forwards a plausible UP using
+    // last good XY. A stationary held trigger emitted just one state report.
+    dev.handle_motion(&controller_seam_motion(0, "1", 1, 0.95));
+    dev.handle_motion(&controller_seam_motion(0, "1", 10, 0.95));
+    dev.handle_motion(&controller_seam_motion(0, "", 4, -1.0));
+    dev.handle_motion(&controller_seam_motion(0, "retired", 2, f32::NAN));
+    assert_eq!(dev.pointer_buttons, 1, "same-hand physical trigger never released");
+    assert!(dev.pointer_release_pending());
+    trace.lock().unwrap().clear();
+
+    TEST_NOW.with(|c| c.set(start + Duration::from_millis(2220)));
+    controller_seam_sample(&mut dev, SideType::KSideLeft, 99, true, false);
+    controller_seam_sample(&mut dev, SideType::KSideRight, 2100, true, false);
+    dev.handle_motion(&controller_seam_motion(1, "2", 1, 0.5));
+    dev.handle_motion(&controller_seam_motion(1, "2", 7, 0.5));
+    dev.handle_motion(&controller_seam_motion(1, "2", 3, 0.5));
+    dev.tick_click_release();
+    assert_eq!(dev.pointer_buttons, 1);
+    assert!(native_drag_trace(&trace).is_empty());
+    dev.handle_motion(&controller_seam_motion(0, "2", 0, 0.5)); // first valid re-entry
+    assert!(!dev.pointer_release_pending());
+
+    // Passing the earlier gap deadline after re-entry must not drop the
+    // grab. A new gap has a new deadline and accepts either DOWN or MOVE.
+    TEST_NOW.with(|c| c.set(start + Duration::from_millis(4000)));
+    dev.tick_click_release();
+    assert_eq!(dev.pointer_buttons, 1);
+    dev.handle_motion(&controller_seam_motion(0, "2", 1, 0.5));
+    dev.handle_motion(&controller_seam_motion(0, "1", 2, 0.5));
+    assert_eq!(native_drag_trace(&trace), [output2, Frame, output1, Frame]);
+    dev.handle_motion(&controller_seam_motion(0, "1", 10, 0.5));
+    dev.handle_motion(&controller_seam_motion(0, "", 2, -1.0));
+    controller_seam_sample(&mut dev, SideType::KSideLeft, 4100, true, false);
+    assert_eq!(dev.pointer_buttons, 0);
+    assert!(!dev.pointer_release_pending());
+    assert!(dev.press.is_none());
+    let ended = native_drag_trace(&trace);
+    assert_eq!(&ended[ended.len() - 2..], [Key(BTN_LEFT, false), Frame]);
+    // Physical release may precede Android's delayed UP; don't warp back.
+    dev.handle_motion(&controller_seam_motion(0, "2", 1, 0.75));
+    dev.tick_click_release();
+    assert_eq!(native_drag_trace(&trace), ended);
+}
+
+#[cfg(test)]
+#[test]
+fn controller_seam_dropped_release_has_a_bounded_gap_not_renewed_by_hover_or_reports() {
+    use NativeDragOp::*;
+    let (mut dev, _) = niri_test_device();
+    dev.native_seam.enabled = true;
+    let trace = trace_native_drag(&mut dev);
+    let start = input_now();
+    controller_seam_drag(&mut dev, start, Some(Duration::from_millis(35)));
+    dev.handle_motion(&controller_seam_motion(0, "1", 10, 0.95));
+    assert!(dev.pointer_release_pending());
+    // New samples (even same-hand held) and stray passive hover are not
+    // an active contact re-entry and must not extend the deadline.
+    TEST_NOW.with(|c| c.set(start + Duration::from_millis(3199)));
+    controller_seam_sample(&mut dev, SideType::KSideLeft, 3000, true, true);
+    controller_seam_sample(&mut dev, SideType::KSideRight, 3000, true, true);
+    dev.handle_motion(&controller_seam_motion(0, "2", 7, 0.5));
+    dev.handle_motion(&controller_seam_motion(0, "", 4, -1.0));
+    dev.tick_click_release();
+    assert_eq!(dev.pointer_buttons, 1);
+    trace.lock().unwrap().clear();
+    TEST_NOW.with(|c| c.set(start + Duration::from_millis(3200)));
+    dev.tick_click_release();
+    controller_seam_sample(&mut dev, SideType::KSideLeft, 3001, true, true);
+    dev.tick_click_release();
+    assert_eq!(native_drag_trace(&trace), [Key(BTN_LEFT, false), Frame]);
+    assert_eq!(dev.pointer_buttons, 0);
+    assert!(!dev.pointer_release_pending());
+}
+
+#[cfg(test)]
+#[test]
+fn controller_seam_does_not_bind_old_or_unrelated_edges_or_delay_stationary_taps() {
+    let quick = Duration::from_millis(35);
+    let unrelated = CONTROLLER_EDGE_WINDOW + Duration::from_millis(1);
+    for (enabled, sample) in [(false, Some(quick)), (true, None), (true, Some(unrelated))] {
+        let (mut dev, _) = niri_test_device();
+        dev.native_seam.enabled = enabled;
+        let trace = trace_native_drag(&mut dev);
+        let start = input_now();
+        controller_seam_drag(&mut dev, start, sample);
+        // A newer report whose trigger is still down is not a fresh edge
+        // and cannot silently enroll a previous (already held) gesture.
+        controller_seam_sample(&mut dev, SideType::KSideLeft, 2000, true, sample.is_some());
+        controller_seam_sample(&mut dev, SideType::KSideRight, 2000, true, true);
+        dev.handle_motion(&controller_seam_motion(0, "1", 1, 0.95));
+        assert_eq!(dev.pointer_buttons, 0);
+        assert!(!dev.pointer_release_pending());
+        assert!(native_drag_trace(&trace).contains(&NativeDragOp::Key(BTN_LEFT, false)));
+    }
+
+    let (mut dev, _) = niri_test_device();
+    dev.native_seam.enabled = true;
+    let trace = trace_native_drag(&mut dev);
+    let start = input_now();
+    dev.handle_motion(&controller_seam_motion(0, "1", 0, 0.5));
+    controller_seam_sample(&mut dev, SideType::KSideLeft, 101, true, true);
+    TEST_NOW.with(|c| c.set(start + LONG_PRESS_MIN));
+    dev.handle_motion(&controller_seam_motion(0, "1", 1, 0.5));
+    TEST_NOW.with(|c| c.set(start + LONG_PRESS_MIN + CLICK_HOLD));
+    dev.tick_click_release();
+    let keys: Vec<_> = native_drag_trace(&trace).into_iter().filter(|op| matches!(op, NativeDragOp::Key(..))).collect();
+    assert_eq!(keys, [NativeDragOp::Key(BTN_RIGHT, true), NativeDragOp::Key(BTN_RIGHT, false)]);
+}
+
+#[cfg(test)]
+#[test]
+fn controller_seam_accepts_a_nearby_edge_after_view_down_and_honors_a_known_release() {
+    let (mut dev, _) = niri_test_device();
+    dev.native_seam.enabled = true;
+    let start = input_now();
+    dev.handle_motion(&controller_seam_motion(0, "1", 0, 0.5));
+    TEST_NOW.with(|c| c.set(start + Duration::from_millis(40)));
+    controller_seam_sample(&mut dev, SideType::KSideLeft, 40, true, true);
+    dev.handle_motion(&controller_seam_motion(0, "1", 2, 0.95));
+    TEST_NOW.with(|c| c.set(start + Duration::from_millis(1200)));
+    // Here physical UP is already known before the Android view UP. No
+    // wait for the gap timer and no qualified physical hold remains.
+    controller_seam_sample(&mut dev, SideType::KSideLeft, 1200, true, false);
+    dev.handle_motion(&controller_seam_motion(0, "1", 1, 0.95));
+    assert_eq!(dev.pointer_buttons, 0);
+    assert!(!dev.pointer_release_pending());
+}
+
+#[cfg(test)]
+#[test]
+fn controller_seam_cancel_disconnect_and_controller_loss_release_once_and_isolate_sessions() {
+    use NativeDragOp::*;
+    for end in 0..5 {
+        let (mut dev, _) = niri_test_device();
+        let (mut other, _) = niri_test_device();
+        dev.native_seam.enabled = true;
+        other.native_seam.enabled = true;
+        let trace = trace_native_drag(&mut dev);
+        let start = input_now();
+        controller_seam_drag(&mut dev, start, Some(Duration::from_millis(35)));
+        dev.handle_motion(&controller_seam_motion(0, "1", 1, 0.95));
+        assert!(dev.pointer_release_pending());
+        trace.lock().unwrap().clear();
+        controller_seam_sample(&mut other, SideType::KSideLeft, 801, true, false);
+        other.release_buttons();
+        assert!(native_drag_trace(&trace).is_empty());
+        match end {
+            0 => dev.handle_motion(&controller_seam_motion(0, "1", 3, 0.5)),
+            1 => dev.handle_motion(&native_drag_motion("", 3, -1.0)),
+            2 => dev.handle_input_device(&InputDeviceEvent::default()), // transport reset
+            3 => controller_seam_sample(&mut dev, SideType::KSideLeft, 802, false, false),
+            _ => dev.pause_desktop_pointer(),
+        }
+        assert_eq!(dev.pointer_buttons, 0);
+        assert!(!dev.pointer_release_pending());
+        dev.handle_motion(&controller_seam_motion(0, "1", 1, 0.5));
+        dev.tick_click_release();
+        let left: Vec<_> = native_drag_trace(&trace).into_iter()
+            .filter(|op| matches!(op, Key(BTN_LEFT, _))).collect();
+        assert_eq!(left, [Key(BTN_LEFT, false)]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn controller_seam_diagnostic_filter_only_writes_opt_in_metadata() {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    struct Writer(Arc<Mutex<Vec<u8>>>);
+    impl Write for Writer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let writer = bytes.clone();
+    let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false)
+        .with_env_filter("off,pico_connect_linux::input_seam=info")
+        .with_writer(move || Writer(writer.clone())).finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let (mut dev, _) = niri_test_device();
+        let panel = "private-label-not-for-diagnostics";
+        dev.outputs.insert(panel.to_string(), "DP-1".to_string());
+        let sample = controller_seam_motion(0, panel, 0, 0.731842);
+        dev.trace_seam_controller_ingress(false, true);
+        dev.handle_motion(&controller_seam_motion(0, panel, 10, 0.731842));
+        assert!(bytes.lock().unwrap().is_empty());
+
+        dev.native_seam.trace = true;
+        dev.native_seam.enabled = true;
+        dev.trace_seam_controller_ingress(false, true);
+        controller_seam_sample(&mut dev, SideType::KSideLeft, 7777, true, true);
+        dev.handle_motion(&sample);
+        dev.handle_motion(&controller_seam_motion(0, panel, 2, 0.951240));
+        dev.handle_motion(&controller_seam_motion(0, panel, 10, 0.951240));
+        controller_seam_sample(&mut dev, SideType::KSideLeft, 7778, true, false);
+    });
+    let copy = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+    assert!(copy.contains("controller_ingress") && copy.contains("gap_retained"));
+    assert!(copy.contains("left_button") && copy.contains("down=false"));
+    for private in ["private-label-", "0.731842", "0.95124", "100001", "7777", "DP-1"] {
+        assert!(!copy.contains(private), "trace included a private test field");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_drag_destination_up_can_complete_crossing_without_a_move() {
+    use NativeDragOp::*;
+    let (mut dev, _) = niri_test_device();
+    let ops = trace_native_drag(&mut dev);
+    let (x, y, w, h) = dev.mapped_aim("1", 0.5, 0.5).unwrap();
+    let (dx, dy, dw, dh) = dev.mapped_aim("2", 0.5, 0.5).unwrap();
+    dev.handle_motion(&native_drag_motion("1", 0, 0.5));
+    dev.handle_motion(&native_drag_motion("2", 1, 0.5));
+    assert_eq!(native_drag_trace(&ops), [
+        Aim(x, y, w, h), Frame, Key(BTN_LEFT, true), Frame,
+        Aim(dx, dy, dw, dh), Frame, Key(BTN_LEFT, false), Frame,
+    ]);
+    assert_eq!(dev.pointer_buttons, 0);
+    assert!(!dev.click_release_pending());
+}
+
+#[cfg(test)]
+#[test]
+fn native_drag_stationary_long_press_remains_right_click_at_origin() {
+    use NativeDragOp::*;
+    let (mut dev, _) = niri_test_device();
+    let ops = trace_native_drag(&mut dev);
+    dev.set_cursor_policy(CursorPolicy::Always);
+    let now = input_now();
+    let (x, y, w, h) = dev.mapped_aim("1", 0.5, 0.5).unwrap();
+    dev.handle_motion(&native_drag_motion("1", 0, 0.5));
+    TEST_NOW.with(|c| c.set(now + LONG_PRESS_MIN));
+    dev.handle_motion(&native_drag_motion("1", 7, 0.501));
+    dev.handle_motion(&native_drag_motion("retired", 7, 0.5));
+    dev.handle_motion(&native_drag_motion("1", 1, 0.5));
+    TEST_NOW.with(|c| c.set(now + LONG_PRESS_MIN + CLICK_HOLD));
+    dev.tick_click_release();
+    let actions: Vec<_> = ops.lock().unwrap().iter().filter(|op| **op != Frame).cloned().collect();
+    assert_eq!(actions, [
+        Aim(x, y, w, h), Aim(x, y, w, h), Key(BTN_RIGHT, true), Key(BTN_RIGHT, false),
+    ]);
+    assert_eq!(dev.pointer_buttons, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn native_drag_raw_mouse_down_finishes_same_button_click_before_taking_over() {
+    use NativeDragOp::*;
+    let (mut dev, _) = niri_test_device();
+    let ops = trace_native_drag(&mut dev);
+    let now = input_now();
+    for multi in [false, true] {
+        dev.click(BTN_LEFT, now);
+        if multi {
+            dev.handle_multi_motion(&MultiMotionEvent {
+                display_id: "1".into(),
+                action_masked: 11,
+                buttons: Some(1),
+                pointers: vec![crate::proto::ps_rpc::pico_connect::MultiMotionPointer {
+                    tool_type: 3,
+                    x_norm: 0.5,
+                    y_norm: 0.5,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+        } else {
+            dev.handle_input_device(&key_event(InputDeviceType::KInputDeviceMouse, 1, true));
+        }
+        dev.flush_click_release(Some(now + CLICK_HOLD));
+        assert_eq!(dev.pointer_buttons, 1);
+        let (x, y, w, h) = dev.mapped_aim("2", 0.5, 0.5).unwrap();
+        dev.handle_motion(&native_drag_motion("2", 7, 0.5));
+        assert_eq!(native_drag_trace(&ops).last(), Some(&Frame));
+        assert!(native_drag_trace(&ops).contains(&Aim(x, y, w, h)));
+        dev.handle_input_device(&key_event(InputDeviceType::KInputDeviceMouse, 1, false));
+        let keys: Vec<_> = ops.lock().unwrap().iter().filter(|op| matches!(op, Key(..))).cloned().collect();
+        assert_eq!(keys, [Key(BTN_LEFT, true), Key(BTN_LEFT, false), Key(BTN_LEFT, true), Key(BTN_LEFT, false)]);
+        assert_eq!(dev.pointer_buttons, 0);
+        ops.lock().unwrap().clear();
+    }
 }
 
 #[cfg(test)]
@@ -4455,6 +5488,7 @@ fn xr_shell_back_button_tracks_press_release_and_ignores_other_buttons() {
         touch: None,
         touch_target: None,
         press: None,
+        native_seam: NativeControllerSeam::default(),
         pointer_buttons: 0,
         click_release: None,
         ax_held: 0,
