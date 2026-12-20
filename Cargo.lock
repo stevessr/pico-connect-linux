@@ -3019,6 +3019,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "wayland-client",
+ "wayland-protocols",
  "wayland-protocols-wlr",
  "wl-clipboard-rs",
  "x11rb",
