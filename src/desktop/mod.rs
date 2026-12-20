@@ -1,3 +1,10 @@
+mod x11_pointer;
+mod wayfire;
+pub mod kms_wire;
+pub mod kms_src;
+pub mod kms_hdr;
+mod hyprland;
+pub mod hdr;
 pub mod budget;
 pub mod benchmark;
 pub mod capture;
