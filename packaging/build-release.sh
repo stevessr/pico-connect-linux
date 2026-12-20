@@ -36,6 +36,9 @@ install -Dm755 -t "$STAGE/bin" target/release/pico-connect-linux target/release/
 strip --strip-unneeded "$STAGE/bin/"*
 install -Dm755 -t "$STAGE/lib/pico-connect-linux" \
   steamvr-driver/build/driver_pico_linux.so steamvr-driver/build/libpico_vulkan_layer.so
+# HDR desktop capture helper; needs `setcap cap_sys_admin+ep` to be used (docs/HDR.md).
+install -Dm755 target/release/pico-kms-fd "$STAGE/lib/pico-connect-linux/pico-kms-fd"
+strip --strip-unneeded "$STAGE/lib/pico-connect-linux/pico-kms-fd"
 install -Dm644 packaging/linux/70-pico-connect-linux.rules "$STAGE/lib/udev/rules.d/70-pico-connect-linux.rules"
 install -Dm644 packaging/linux/modules-load.conf "$STAGE/lib/modules-load.d/pico-connect-linux.conf"
 install -Dm644 packaging/linux/firewalld.xml "$STAGE/lib/firewalld/services/pico-connect-linux.xml"

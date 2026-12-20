@@ -17,6 +17,7 @@ depends=(
 optdepends=(
   'bubblewrap: sandboxed screen capture helper'
   'wf-recorder: wlroots screen capture fallback'
+  'wlr-randr: Wayfire virtual display layout'
   'noto-fonts-cjk: Chinese UI text'
   'steam: SteamVR streaming'
 )
@@ -31,6 +32,7 @@ package() {
   cd "pico-connect-linux-${pkgver}-x86_64"
   install -Dm755 -t "${pkgdir}/usr/bin" bin/pico-connect-linux bin/pico-connect-gui
   install -Dm755 -t "${pkgdir}/usr/lib/pico-connect-linux" lib/pico-connect-linux/*.so
+  install -Dm755 -t "${pkgdir}/usr/lib/pico-connect-linux" lib/pico-connect-linux/pico-kms-fd
   install -Dm644 -t "${pkgdir}/usr/lib/udev/rules.d" lib/udev/rules.d/*.rules
   install -Dm644 -t "${pkgdir}/usr/lib/modules-load.d" lib/modules-load.d/*.conf
   install -Dm644 -t "${pkgdir}/usr/lib/firewalld/services" lib/firewalld/services/*.xml

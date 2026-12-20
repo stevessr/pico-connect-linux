@@ -12,7 +12,9 @@ pub enum HeadsetModel {
     PicoSpacePro,
     /// PICO 4 Ultra (product code A9210; "P4U").
     Pico4Ultra,
-    /// PICO 4 / PICO 4 Pro.
+    /// PICO 4 Pro / PICO 4 Enterprise (eye and face tracking).
+    Pico4Pro,
+    /// PICO 4.
     Pico4,
     PicoNeo3,
     PicoNeo2,
@@ -35,7 +37,9 @@ impl HeadsetModel {
             Self::PicoNeo3
         } else if has("neo2") || has("neo 2") {
             Self::PicoNeo2
-        } else if has("pico 4") || has("a8150") || has("a8110") {
+        } else if has("4 pro") || has("4 enterprise") || has("a8150") {
+            Self::Pico4Pro
+        } else if has("pico 4") || has("a8110") {
             Self::Pico4
         } else {
             Self::Unknown
@@ -47,6 +51,7 @@ impl HeadsetModel {
         match self {
             Self::PicoSpacePro => "PICO Space Pro",
             Self::Pico4Ultra => "PICO 4 Ultra",
+            Self::Pico4Pro => "PICO 4 Pro",
             Self::Pico4 => "PICO 4",
             Self::PicoNeo3 => "PICO Neo 3",
             Self::PicoNeo2 => "PICO Neo 2",
@@ -59,7 +64,7 @@ impl HeadsetModel {
     pub fn controller_model(self, device_name: &str) -> ControllerModel {
         match self {
             Self::PicoSpacePro | Self::Pico4Ultra => ControllerModel::Pico4S,
-            Self::Pico4 => ControllerModel::Pico4,
+            Self::Pico4 | Self::Pico4Pro => ControllerModel::Pico4,
             Self::PicoNeo3 => ControllerModel::Neo3,
             Self::PicoNeo2 => ControllerModel::Neo2,
             Self::Unknown => ControllerModel::from_device_name(device_name),
@@ -67,9 +72,221 @@ impl HeadsetModel {
     }
 }
 
+/// Hardware features of one headset model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadsetCaps {
+    pub eye_tracking: bool,
+    pub face_tracking: bool,
+    pub av1: bool,
+    /// DisplayPort input for DP-VR.
+    pub dp_input: bool,
+}
+
+/// What can be used with one headset, from its hardware and the protocol it speaks. The
+/// session switches the rest off and the GUI hides their settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Features {
+    /// Mouse/keyboard sharing (PCH) and edge crossing.
+    pub pch: bool,
+    pub clipboard: bool,
+    pub dpvr: bool,
+    pub ten_bit: bool,
+    /// Foveated (ET-AADT) streaming that follows the gaze.
+    pub live_gaze: bool,
+    pub eye_tracking: bool,
+    pub face_tracking: bool,
+    pub av1: bool,
+}
+
+impl Features {
+    /// Everything: no headset connected yet, or one that is not restricted.
+    pub const ALL: Self = Self {
+        pch: true,
+        clipboard: true,
+        dpvr: true,
+        ten_bit: true,
+        live_gaze: true,
+        eye_tracking: true,
+        face_tracking: true,
+        av1: true,
+    };
+
+    /// PICO Connect 10.6 carries no PCH, clipboard, DP-VR, 10-bit or live gaze (stevessr fork,
+    /// `restrict_protocol_features`); the hardware limits the rest.
+    pub fn of(model: HeadsetModel, protocol: PeerProtocol) -> Self {
+        let caps = model.caps();
+        let modern = protocol == PeerProtocol::Modern;
+        Self {
+            pch: modern,
+            clipboard: modern,
+            dpvr: modern && caps.dp_input,
+            ten_bit: modern,
+            live_gaze: modern && caps.eye_tracking,
+            eye_tracking: caps.eye_tracking,
+            face_tracking: caps.face_tracking,
+            av1: caps.av1,
+        }
+    }
+}
+
+/// Which PICO Connect protocol a headset speaks.
+///
+/// The headset's own PICO Connect version (`PICOConnectAppInfo`) only arrives in
+/// `ConnectToExternalDeviceRequest`, after it has already checked ours, so the protocol is
+/// inferred from the model and from how the TCP connection was established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PeerProtocol {
+    /// PICO Connect 20.x (PICO Space Pro): `PRC1` reconnect hello, 60-byte video header,
+    /// clock sync.
+    #[default]
+    Modern,
+    /// PICO Connect 10.6.x (PICO 4, PICO 4 Ultra): no `PRC1`, 48-byte video header, no
+    /// outbound clock sync, and it only accepts a host whose version starts with `10.6`.
+    Connect10,
+}
+
+impl PeerProtocol {
+    /// The version we report in `PICOConnectAppInfo`. 10.6.x compares the first two parts.
+    pub fn app_version_name(self) -> &'static str {
+        match self {
+            Self::Modern => "20.6.7.8",
+            Self::Connect10 => "10.6.7",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Modern => "PICO Connect 20",
+            Self::Connect10 => "PICO Connect 10.6",
+        }
+    }
+}
+
+/// The user's protocol choice. `Auto` picks per headset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtocolMode {
+    #[default]
+    Auto,
+    Modern,
+    Connect10,
+}
+
+impl ProtocolMode {
+    /// Resolve the protocol for one headset. `prc1_rejected` is set when the headset dropped
+    /// a connection that started with the `PRC1` hello, which only 20.x understands.
+    pub fn resolve(self, model: HeadsetModel, prc1_rejected: bool) -> PeerProtocol {
+        match self {
+            Self::Modern => PeerProtocol::Modern,
+            Self::Connect10 => PeerProtocol::Connect10,
+            Self::Auto => model.protocol().unwrap_or(if prc1_rejected {
+                PeerProtocol::Connect10
+            } else {
+                PeerProtocol::Modern
+            }),
+        }
+    }
+}
+
+impl HeadsetModel {
+    /// What this model can do (as the official client and the stevessr fork restrict it).
+    /// Unknown headsets are assumed to be capable.
+    pub fn caps(self) -> HeadsetCaps {
+        let (eye_tracking, face_tracking, av1, dp_input) = match self {
+            Self::PicoSpacePro | Self::Unknown => (true, true, true, true),
+            // AV1 decode needs PICO 4 Ultra (`PICO4S_SERIES`) or newer.
+            Self::Pico4Ultra => (false, false, true, false),
+            Self::Pico4Pro => (true, true, false, false),
+            Self::Pico4 | Self::PicoNeo3 | Self::PicoNeo2 => (false, false, false, false),
+        };
+        HeadsetCaps {
+            eye_tracking,
+            face_tracking,
+            av1,
+            dp_input,
+        }
+    }
+
+    /// The protocol this model's PICO Connect speaks, where that is known: the PICO 4 was
+    /// tested on 10.6.6 (upstream PR #9) and the PICO 4 Ultra on 10.6.6 (stevessr fork).
+    pub fn protocol(self) -> Option<PeerProtocol> {
+        match self {
+            Self::PicoSpacePro => Some(PeerProtocol::Modern),
+            Self::Pico4 | Self::Pico4Pro | Self::Pico4Ultra => Some(PeerProtocol::Connect10),
+            Self::PicoNeo3 | Self::PicoNeo2 | Self::Unknown => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_requires_the_modern_protocol() {
+        for model in [
+            HeadsetModel::Pico4,
+            HeadsetModel::PicoSpacePro,
+            HeadsetModel::Unknown,
+        ] {
+            assert!(!Features::of(model, PeerProtocol::Connect10).clipboard);
+            assert!(Features::of(model, PeerProtocol::Modern).clipboard);
+        }
+    }
+
+    #[test]
+    fn older_headsets_lose_the_features_they_lack() {
+        let caps = |n: &str| HeadsetModel::from_device_name(n).caps();
+        assert!(!caps("PICO 4 Ultra").eye_tracking && caps("PICO 4 Ultra").av1);
+        assert!(caps("PICO 4 Pro").face_tracking && !caps("PICO 4 Pro").av1);
+        assert!(!caps("PICO 4").eye_tracking && !caps("PICO 4").av1);
+        assert!(caps("swan").dp_input && !caps("PICO 4 Ultra").dp_input);
+        assert!(caps("something new").eye_tracking);
+    }
+
+    #[test]
+    fn connect10_and_missing_hardware_turn_features_off() {
+        use PeerProtocol::*;
+        let p4u = Features::of(HeadsetModel::Pico4Ultra, Connect10);
+        assert!(!p4u.pch && !p4u.dpvr && !p4u.ten_bit && !p4u.eye_tracking && p4u.av1);
+        let p4pro = Features::of(HeadsetModel::Pico4Pro, Connect10);
+        assert!(p4pro.eye_tracking && !p4pro.live_gaze && !p4pro.av1);
+        assert_eq!(
+            Features::of(HeadsetModel::PicoSpacePro, Modern),
+            Features::ALL
+        );
+        assert_eq!(Features::of(HeadsetModel::Unknown, Modern), Features::ALL);
+        assert!(!Features::of(HeadsetModel::Unknown, Connect10).pch);
+    }
+
+    #[test]
+    fn protocol_follows_the_model_then_the_prc1_outcome() {
+        use PeerProtocol::*;
+        let auto = ProtocolMode::Auto;
+        assert_eq!(
+            auto.resolve(HeadsetModel::from_device_name("swan"), true),
+            Modern
+        );
+        assert_eq!(
+            auto.resolve(HeadsetModel::from_device_name("PICO 4"), false),
+            Connect10
+        );
+        assert_eq!(
+            auto.resolve(HeadsetModel::from_device_name("A9210"), false),
+            Connect10
+        );
+        assert_eq!(auto.resolve(HeadsetModel::Unknown, false), Modern);
+        assert_eq!(auto.resolve(HeadsetModel::Unknown, true), Connect10);
+        assert_eq!(
+            ProtocolMode::Modern.resolve(HeadsetModel::Pico4, true),
+            Modern
+        );
+        assert_eq!(
+            ProtocolMode::Connect10.resolve(HeadsetModel::PicoSpacePro, false),
+            Connect10
+        );
+        assert!(Connect10.app_version_name().starts_with("10.6."));
+    }
 
     #[test]
     fn recognises_headsets_by_codename_code_and_name() {
@@ -97,6 +314,15 @@ mod tests {
             HeadsetModel::from_device_name("PICO 4"),
             HeadsetModel::Pico4
         );
+        assert_eq!(
+            HeadsetModel::from_device_name("PICO 4 Pro"),
+            HeadsetModel::Pico4Pro
+        );
+        assert_eq!(
+            HeadsetModel::from_device_name("A8150"),
+            HeadsetModel::Pico4Pro
+        );
+        assert_eq!(HeadsetModel::from_device_name("A8110"), HeadsetModel::Pico4);
         assert_eq!(
             HeadsetModel::from_device_name("Pico Neo3 Link"),
             HeadsetModel::PicoNeo3

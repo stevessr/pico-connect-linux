@@ -327,11 +327,16 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
         }
     };
     let face = BLENDSHAPES.iter().fold(
-        panel(k).grow(1.0).w(0.0).gap(9.0).child(card_head(
-            k,
-            s.t("面部", "Face"),
-            live(vr.face.active),
-        )),
+        panel(k)
+            .grow(1.0)
+            .min_w(260.0)
+            .clip_rounded(12.0)
+            .gap(9.0)
+            .child(card_head(
+                k,
+                s.t("面部", "Face"),
+                live(vr.face.active),
+            )),
         |p, &i| {
             p.child(meter(
                 k,
@@ -366,7 +371,8 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
         );
     let eyes = panel(k)
         .grow(1.0)
-        .w(0.0)
+        .min_w(260.0)
+        .clip_rounded(12.0)
         .gap(12.0)
         .child(card_head(k, s.t("眼动", "Eyes"), live(vr.eye.active)))
         .child(meter(k, s.t("左眼睁开", "Left open"), vr.eye.left_openness))
@@ -389,7 +395,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
     let hand = |name: &str, h: &HandSnapshot| {
         col()
             .grow(1.0)
-            .w(0.0)
+            .min_w(200.0)
             .gap(9.0)
             .child(
                 row()
@@ -430,7 +436,8 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
         .child(
             row()
                 .w_full()
-                .gap(28.0)
+                .flex_wrap()
+                .gap(20.0)
                 .child(hand(s.t("左手", "Left"), &vr.left_hand))
                 .child(hand(s.t("右手", "Right"), &vr.right_hand)),
         );

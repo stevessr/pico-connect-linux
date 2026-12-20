@@ -18,6 +18,63 @@ What the PICO Space Pro (`ro.product.device=swan`) does with an HDR desktop stre
   bright saturated colours drift towards yellow / white. Avoid that by compressing highlights on the
   PC before encoding.
 
+## HDR desktop streaming
+
+A physical monitor that runs HDR is streamed from its HDR desktop, tone mapped on the PC for the
+headset's panel. It is used automatically whenever it can work; the GUI shows the status under
+**Streaming → HDR**.
+
+What is needed:
+
+- An NVIDIA GPU and the CUDA build (NVENC, `cudaconvertscale`). H.265 for the HDR10 output.
+- The monitor in HDR mode, so the compositor scans out PQ / BT.2020 at more than 8 bits (KWin uses
+  FP16 or 10-bit buffers).
+- `pico-kms-fd` allowed to read scanout buffers (CAP_SYS_ADMIN):
+  - NixOS: `programs.pico-connect-linux.desktopHdr = true;`
+  - Other distributions: `sudo setcap cap_sys_admin+ep /usr/lib/pico-connect-linux/pico-kms-fd`
+    (`<prefix>/lib/pico-connect-linux/pico-kms-fd` for `install.sh`).
+
+  The helper only hands out the current framebuffers of a monitor as read-only DMA-BUFs over a
+  socket. It loads no plugins and runs no other program. Still, once it is granted, any local user can
+  read what the monitors show.
+
+The GUI checks all of this every few seconds while the Streaming page is open. If something is
+missing, the HDR section is greyed out and says what to do; otherwise it lists the monitors that
+run HDR. `pico-kms-fd --check` prints the same result.
+
+What is affected:
+
+- Only physical monitors, and only when all of the above holds. Virtual displays, SDR monitors and
+  every failure keep their usual capture (ScreenCast / screencopy / X11). If HDR capture produces no
+  frame, the stream falls back to it.
+- Keyboard and mouse sharing (PCH), the clipboard and the display layout work as before.
+- The hardware cursor plane is drawn into the picture, because the scanout buffer does not hold it.
+
+How the colours are mapped (`src/desktop/hdr.rs`, the same idea as ImmersiveVR's `blit.frag`):
+
+1. BT.2446 method A maps signal nits up to the brightness limit onto the panel range with a soft
+   shoulder, by MaxRGB so the hue holds.
+2. With **Headset HDR mode** (the default) the result goes out as 10-bit HDR10, through the
+   inverse of the headset's own curve (measured with MaxCLL 1000, which is then always sent), so
+   the headset's luminance scaling lands on that colour without per-channel clipping.
+3. With it off (`--desktop-hdr-sdr`) the result goes out as an ordinary SDR stream: converted to
+   BT.709 with a luminance-keeping gamut clip and sRGB encoded, as ImmersiveVR renders into an SDR
+   swapchain.
+
+| Setting | Default | |
+| --- | ---: | --- |
+| Headset HDR mode | on | Applies to the next stream. |
+| Brightness limit | 320 nits | Applies at once. |
+
+```sh
+pico-connect-linux --desktop-hdr-max-nits 320     # --desktop-hdr-sdr, --no-desktop-hdr
+```
+
+To test the capture without CAP_SYS_ADMIN, `examples/kms_fake_helper.rs` serves a buffer of known
+patches (and a cursor with `PICO_KMS_FAKE_CURSOR=1`) through the same protocol. Pass it as
+`helper=` to `picokmssrc` in a `--gst-pipeline`; `--patches MIN MAX [sdr]` prints the values the
+stream should carry.
+
 ## How the headset handles it
 
 1. The stream is decoded and handed to the spatial compositor (`com.pico.spatial.runtime_service`,

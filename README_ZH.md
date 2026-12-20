@@ -37,7 +37,7 @@ pico-connect-linux 是 PICO 互联（PICO Connect）PC 端的开源 Linux 实现
 
 - [桌面串流、输入与音频](docs/DESKTOP_ZH.md)
 - [DP-VR 配置、清晰度档位与调试](docs/DPVR_ZH.md)
-- [头显 HDR：行为、实测与测试模式](docs/HDR_ZH.md)
+- [头显 HDR：HDR 桌面串流、行为与实测](docs/HDR_ZH.md)
 
 ## 系统支持
 
@@ -45,10 +45,25 @@ pico-connect-linux 是 PICO 互联（PICO Connect）PC 端的开源 Linux 实现
 | :--- | :--- |
 | **桌面环境** | KDE Plasma 6（Wayland，完整支持）、niri、X11（基础支持） |
 | **视频编码** | NVIDIA NVENC、Intel Quick Sync (QSV)、VA-API（AMD / Intel）、软件编码 |
+| **桌面环境** | 见[窗口管理器支持](#窗口管理器支持) |
+| **视频编码** | NVIDIA NVENC、VA-API（AMD / Intel）、软件编码 |
 | **VR 运行时** | SteamVR（Linux） |
 | **DP-VR** | PICO Space Pro；显卡需支持 DisplayPort 1.4 与 DSC；KDE Plasma 6 需应用 KWin 补丁（[`patches/kwin`](patches/kwin/README.md)）；已在 RTX 4090 上验证 |
 | **音频** | PipeWire |
-| **发行版** | NixOS（提供 flake 与 NixOS 模块）；其他发行版需从源码构建 |
+| **发行版** | NixOS（提供 flake 与 NixOS 模块）；Debian / Ubuntu、Fedora / openSUSE、Arch 有[预编译包](#预编译包)，另有通用 tarball |
+
+## 窗口管理器支持
+
+| 窗口管理器 | 桌面串流 | 虚拟显示器 | 键鼠共享（PCH） | DP-VR | 贡献者 |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **KDE Plasma 6**（Wayland） | ✅ | ✅ | ✅ | ✅（[KWin 补丁](patches/kwin/README.md)） | [@xkeyC](https://github.com/xkeyC) |
+| **niri** | ✅ | — | — | — | [@stevessr](https://github.com/stevessr) |
+| **Hyprland** | ✅ | ✅（headless 输出） | — | — | [@shilai-li](https://github.com/shilai-li) |
+| **Wayfire** | ✅ | ✅（headless 输出） | ⚠️ 需要 [Wayfire 插件](https://github.com/xiaohuirong/wayfire-plugins-pico-inputcapture)和[定制 InputCapture Portal](docs/DESKTOP_ZH.md#wayfire-键鼠共享) | — | [@xiaohuirong](https://github.com/xiaohuirong) |
+| **GNOME**（Wayland） | ✅ | — | ⚠️ | — | [@domexie](https://github.com/domexie) |
+| **GNOME**（X11） | ✅（基础） | — | — | — | [@Cdbbb](https://github.com/Cdbbb) |
+
+✅ 可用 · ⚠️ 部分可用或未验证 · — 暂不支持。
 
 ## 安装
 
@@ -71,6 +86,12 @@ programs.pico-connect-linux = {
 ```
 
 ### 其他发行版（源码构建）
+### 预编译包
+
+每个 [release](https://github.com/xkeyC/pico-connect-linux/releases) 都提供 `.deb`（Ubuntu 22.04+、Debian 12+）、`.rpm`（Fedora、openSUSE）、
+Arch 的 `.pkg.tar.zst` 和通用 `.tar.gz`（`./install.sh`）；Nix 用户可以用 `.#pico-connect-linux-bin`。详见 [docs/PACKAGING_ZH.md](docs/PACKAGING_ZH.md)。
+
+### 源码构建
 
 1. 安装构建依赖：Rust（stable）、`protobuf`（protoc）、`gcc`、`pkg-config`、OpenVR 与 Vulkan 头文件、
    FFmpeg、PipeWire、GStreamer（base/good/bad 插件及开发头文件，Debian/Ubuntu 下为 libgstreamer1.0-dev、libgstreamer-plugins-base1.0-dev），以及 Wayland、X11、xkbcommon 开发包。
@@ -100,6 +121,11 @@ programs.pico-connect-linux = {
 2. 在 **SteamVR** 页「安装并注册驱动」一项点击 **安装**（仅需一次）。
 3. 在头显中打开 PICO 互联，选择本机，开始桌面或 SteamVR 串流。
    头显 PICO 互联设置中的「**仅允许同一账号连接 / Private Access**」需保持关闭，否则未登录时无法发现主机。
+
+默认关窗会同时停止服务。使用 `pico-connect-gui --tray` 可在关窗后保留后台服务，
+使用 `pico-connect-gui --background`（或 `PICO_TRAY=1 pico-connect-gui`）可直接启动到托盘。
+再次启动图形界面可唤回窗口。在窗口或托盘菜单选择「退出 PICO Connect」即可停止服务并退出。
+若桌面没有 StatusNotifier 托盘宿主或宿主消失，程序会显示窗口，此时关窗即退出。
 
 命令行方式：`pico-connect-linux --install-steamvr` 注册驱动，`pico-connect-linux` 启动服务端，
 `pico-connect-linux --help` 查看全部选项。DP-VR 配置见 [docs/DPVR_ZH.md](docs/DPVR_ZH.md)。
@@ -155,6 +181,9 @@ programs.pico-connect-linux = {
 
 调速使用本地 TCP 反馈，不需要额外的 UDP 探测，不调整 USB 或 DP-VR。NVENC 直通支持在线调速；
 SteamVR 的 FFmpeg 备用路径会合并变更后重启编码进程，可能短暂停顿。码率是编码目标，不是带宽保证或硬限流。
+### PICO 4 / PICO 4 Ultra
+
+运行 PICO 互联 10.6 的头显（PICO 4、PICO 4 Ultra）通过 Wi-Fi 连接时会自动识别。需要手动指定时，用 GUI 的 **头显协议** 或 `--protocol`。参阅 [协议说明](docs/PICO4_WIFI_ZH.md) 和 [桌面测试说明](docs/DESKTOP_TESTS_ZH.md)。
 
 ## 开发与贡献
 

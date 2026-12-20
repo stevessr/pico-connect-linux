@@ -52,6 +52,7 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
                 k,
                 s.t("安装并注册驱动", "Install and register driver"),
                 row()
+                    .flex_wrap()
                     .gap(8.0)
                     .child(
                         Button::new(s.t("安装", "Install"))

@@ -7,13 +7,20 @@ pub mod cursor;
 pub mod display;
 pub(crate) mod dynamic_resolution;
 pub mod evdev_pch;
+pub mod hdr;
+mod hyprland;
 pub mod input;
 pub mod keyboard;
+pub mod kms_hdr;
+pub mod kms_src;
+pub mod kms_wire;
 pub mod niri_pch;
 pub mod pch_portal;
 pub mod virtual_display;
 mod niri;
 mod pointer;
+mod wayfire;
+mod x11_pointer;
 #[cfg_attr(not(native_desktop), allow(dead_code))]
 pub mod nvidia_budget;
 

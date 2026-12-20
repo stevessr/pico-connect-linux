@@ -213,6 +213,14 @@ impl VirtualDisplayManager {
         self.max_displays.load(Ordering::Acquire).clamp(1, 31)
     }
 
+    pub(crate) async fn clean_up_wayfire_outputs(&self) {
+        if super::wayfire::is_wayfire()
+            && let Err(error) = super::wayfire::OutputRegistry::open().await
+        {
+            warn!(%error, "could not clean up Wayfire virtual outputs");
+        }
+    }
+
     /// Whether virtual display creation on the current desktop may show a desktop dialog
     /// (ScreenCast portal on KDE/GNOME, or `pkexec` on niri when `vkms` / configfs outputs must be created).
     pub fn needs_dialog_for_virtual() -> bool {

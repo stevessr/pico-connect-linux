@@ -84,6 +84,10 @@
             install -m755 steamvr-driver/build/libpico_vulkan_layer.so $out/share/pico-connect-linux/
             cp ${desktopItem}/share/applications/*.desktop $out/share/applications/
 
+            # HDR desktop capture helper: not on PATH; the NixOS module can give it CAP_SYS_ADMIN.
+            install -Dm755 $out/bin/pico-kms-fd $out/libexec/pico-connect-linux/pico-kms-fd
+            rm $out/bin/pico-kms-fd
+
             for bin in pico-connect-linux pico-connect-gui; do
               wrapProgram "$out/bin/$bin" ${lib.escapeShellArgs (runtime.wrapperArgs "${placeholder "out"}/share/pico-connect-linux")}
             done
@@ -194,6 +198,18 @@
               '';
             };
 
+            desktopHdr = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = ''
+                Let pico-kms-fd read the scanout buffers of physical monitors (a CAP_SYS_ADMIN
+                wrapper), so a monitor running HDR is streamed to the headset as HDR (NVENC with
+                the CUDA build). The helper only exports framebuffers as read-only DMA-BUFs; any
+                local user can then read what the monitors show. Virtual displays and SDR monitors
+                are not affected.
+              '';
+            };
+
             enableUdevRules = lib.mkOption {
               type = lib.types.bool;
               default = true;
@@ -206,6 +222,13 @@
 
             security.wrappers.kwin_wayland.source =
               lib.mkIf cfg.patchKWin (lib.mkForce "${mkKWinPicoDrmLease pkgs}/bin/kwin_wayland");
+
+            security.wrappers.pico-kms-fd = lib.mkIf cfg.desktopHdr {
+              source = "${cfg.package}/libexec/pico-connect-linux/pico-kms-fd";
+              capabilities = "cap_sys_admin+ep";
+              owner = "root";
+              group = "root";
+            };
 
             networking.firewall = lib.mkIf cfg.openFirewall {
               allowedTCPPorts = [ cfg.tcpPort ];

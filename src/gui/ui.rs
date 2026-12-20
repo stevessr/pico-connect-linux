@@ -130,6 +130,7 @@ pub fn page(
 ) -> PageContent {
     let mut head = row()
         .w_full()
+        .flex_wrap()
         .center_y()
         .gap(12.0)
         .child(text(title.to_owned()).font(HEADLINE).color(k.c.text_strong));
@@ -199,10 +200,11 @@ pub fn item(k: &Kit, label: &str, control: El) -> El {
 pub fn item_row(k: &Kit, label: &str, control: El) -> El {
     row()
         .w_full()
+        .flex_wrap()
         .min_h(48.0)
         .px(16.0)
         .py(8.0)
-        .gap(16.0)
+        .gap(12.0)
         .center_y()
         .child(
             text(label.to_owned())
@@ -347,7 +349,16 @@ pub fn meter(k: &Kit, label: &str, value: f32) -> El {
 // ---- Controls ---------------------------------------------------------------------------
 
 pub fn switch(k: &Kit, on: bool, f: impl Fn(&mut Gui) + 'static) -> El {
-    Switch::new(on).hide_label().on_toggle(f).build(k)
+    switch_with(k, on, false, f)
+}
+
+/// A switch that can be greyed out (`disabled`: shown, not operable).
+pub fn switch_with(k: &Kit, on: bool, disabled: bool, f: impl Fn(&mut Gui) + 'static) -> El {
+    Switch::new(on)
+        .hide_label()
+        .disabled(disabled)
+        .on_toggle(f)
+        .build(k)
 }
 
 pub fn seg<S: AsRef<str>>(
@@ -385,10 +396,27 @@ pub fn slider(
     shown: String,
     f: impl Fn(&mut Gui, f32, bool) + 'static,
 ) -> El {
+    slider_with(k, label, key, value, range, step, shown, false, f)
+}
+
+/// A slider that can be greyed out (`disabled`: shown, not operable).
+#[allow(clippy::too_many_arguments)]
+pub fn slider_with(
+    k: &Kit,
+    label: &str,
+    key: &'static str,
+    value: f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+    shown: String,
+    disabled: bool,
+    f: impl Fn(&mut Gui, f32, bool) + 'static,
+) -> El {
     Slider::new(key, value)
         .label(label)
         .range(range)
         .step(step)
+        .disabled(disabled)
         .hide_label()
         .value_text(shown.clone())
         .width(240.0)

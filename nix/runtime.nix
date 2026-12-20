@@ -25,6 +25,7 @@ rec {
 
   runtimeBins = with pkgs; [
     wf-recorder
+    wlr-randr
     bubblewrap
     ffmpeg-full
     pipewire

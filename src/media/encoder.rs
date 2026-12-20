@@ -1418,6 +1418,15 @@ mod tests {
             let (w, h) = align_stream_size(codec, w, h);
             let scratch = tempfile::tempdir().unwrap();
             let file = scratch.path().join("aligned.es");
+            let format = if codec == VideoCodecType::KH265 {
+                "hevc"
+            } else {
+                "h264"
+            };
+            let stream = format!(
+                "video/x-{},stream-format=byte-stream,alignment=au",
+                if codec == VideoCodecType::KH265 { "h265" } else { "h264" }
+            );
             let caps = format!("video/x-raw,width={w},height={h},framerate=60/1");
             let ok = std::process::Command::new("gst-launch-1.0")
                 .args([
@@ -1429,7 +1438,7 @@ mod tests {
                     "!",
                     "cudaupload",
                 ])
-                .args(["!", enc, "!", parse, "!", "filesink"])
+                .args(["!", enc, "!", parse, "!", &stream, "!", "filesink"])
                 .arg(format!("location={}", file.display()))
                 .status()
                 .unwrap();
@@ -1441,11 +1450,15 @@ mod tests {
                     "-show_entries",
                     "stream=coded_width,coded_height",
                 ])
-                .args(["-of", "csv=p=0"])
+                .args(["-of", "csv=p=0", "-f", format])
                 .arg(&file)
                 .output()
                 .unwrap();
-            assert!(out.status.success());
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             assert_eq!(
                 String::from_utf8_lossy(&out.stdout).trim(),
                 format!("{w},{h}"),

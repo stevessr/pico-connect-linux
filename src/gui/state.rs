@@ -1,5 +1,6 @@
 //! GUI state: configuration being edited, live runtime snapshots and transient UI state.
 
+use pico_connect_linux::headset::Features;
 use std::sync::mpsc;
 use std::sync::{Arc, RwLock};
 
@@ -16,6 +17,15 @@ use pico_connect_linux::vr::steamvr_install::SteamVrStatus;
 pub const DEFAULT_PORT: u16 = 56137;
 pub const TOAST_SECS: f64 = 4.0;
 pub const STEAMVR_POLL_SECS: f64 = 2.0;
+/// How often the Streaming page re-checks whether the HDR desktop can work (helper granted,
+/// monitors in HDR mode).
+pub const HDR_POLL_SECS: f64 = 5.0;
+
+/// What `kms_hdr::check_support` found.
+pub type HdrSupport = Result<
+    Vec<pico_connect_linux::desktop::kms_hdr::HdrOutput>,
+    pico_connect_linux::desktop::kms_hdr::HdrBlocked,
+>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lang {
@@ -46,6 +56,12 @@ pub enum Page {
 }
 
 impl Page {
+    /// Whether this page applies to the connected headset: only headsets with a DisplayPort
+    /// input on the 20 protocol (PICO Space Pro) have DP-VR.
+    pub fn applies_to(self, f: Features) -> bool {
+        self != Page::DpVr || f.dpvr
+    }
+
     pub const ALL: [Page; 7] = [
         Page::Overview,
         Page::Stream,
@@ -82,6 +98,7 @@ pub enum Event {
     Toast(String, bool),
     /// A SteamVR / Steam restart finished: message, success.
     SteamRestarted(String, bool),
+    HdrSupport(HdrSupport),
 }
 
 pub struct Toast {
@@ -106,6 +123,7 @@ pub struct Gui {
     pub core: Core,
     /// Headless snapshot or demo scene: the view shows fixed data and no service runs.
     pub demo: bool,
+    pub tray: Option<rune::Tray>,
     pub lang: Lang,
     pub page: Page,
     pub stream_tab: crate::pages::stream::StreamTab,
@@ -176,6 +194,10 @@ pub struct Gui {
     pub audio_pending: Option<DeviceAction>,
     pub audio_error: Option<String>,
     pub audio_checked_at: f64,
+    /// Whether the HDR desktop can work here; `None` until the first check finished.
+    pub hdr_support: Option<HdrSupport>,
+    pub hdr_inflight: bool,
+    pub last_hdr_poll: f64,
 
     /// Settings as last written to disk, and when the current ones started to differ.
     pub saved_settings: Option<crate::settings::Settings>,
@@ -183,13 +205,23 @@ pub struct Gui {
 }
 
 impl Gui {
+    /// What the connected headset can use; everything while none is connected, so settings
+    /// for other headsets stay reachable.
+    pub fn features(&self) -> Features {
+        self.st
+            .connected_peer
+            .as_ref()
+            .map_or(Features::ALL, |p| Features::of(p.hmd_model, p.protocol))
+    }
+
     pub fn new(demo: bool) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .expect("tokio runtime");
         let hub = {
-            let _g = rt.enter();
+            // Entering the runtime also starts OSCQuery discovery, even without a server.
+            let _g = (!demo).then(|| rt.enter());
             VrTrackingHub::new()
         };
         let (tx, rx) = mpsc::channel();
@@ -208,6 +240,7 @@ impl Gui {
                 rx,
             },
             demo,
+            tray: None,
             lang: Lang::detect(),
             page: Page::Overview,
             stream_tab: crate::pages::stream::StreamTab::Vr,
@@ -265,6 +298,9 @@ impl Gui {
             steam_restarting: false,
             steam_restart_armed_at: None,
             last_steamvr_poll: -10.0,
+            hdr_support: None,
+            hdr_inflight: false,
+            last_hdr_poll: -10.0,
             saved_settings: None,
             settings_dirty_since: None,
         };

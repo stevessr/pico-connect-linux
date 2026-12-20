@@ -1,4 +1,4 @@
-use rune::{El, col, el, row, text};
+use rune::{El, col, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, NumberField, TextInput};
 
 mod bitrate;
@@ -234,6 +234,8 @@ fn vr_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
                 format!("{w}×{h}")
             };
             col()
+                .grow(1.0)
+                .min_w(105.0)
                 .gap(2.0)
                 .px(12.0)
                 .py(10.0)
@@ -302,8 +304,9 @@ fn vr_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
             .w_full()
             .gap(8.0)
             .child(
-                el().w_full()
-                    .equal_columns(5)
+                row()
+                    .w_full()
+                    .flex_wrap()
                     .gap(8.0)
                     .children((0..VR_PRESETS.len()).map(tile)),
             )

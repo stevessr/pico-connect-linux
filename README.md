@@ -38,7 +38,7 @@ Documentation:
 
 - [Desktop streaming, input & audio](docs/DESKTOP.md)
 - [DP-VR configuration, clarity modes & debugging](docs/DPVR.md)
-- [HDR on the headset: behaviour, measurements & test mode](docs/HDR.md)
+- [HDR on the headset: HDR desktop streaming, behaviour & measurements](docs/HDR.md)
 
 ## System Support
 
@@ -46,10 +46,25 @@ Documentation:
 | :--- | :--- |
 | **Desktop environment** | KDE Plasma 6 (Wayland, full support), niri, X11 (basic support) |
 | **Video encoding** | NVIDIA NVENC, Intel Quick Sync (QSV), VA-API (AMD / Intel), software encoding |
+| **Desktop environment** | See [Window Manager Support](#window-manager-support) |
+| **Video encoding** | NVIDIA NVENC, VA-API (AMD / Intel), software encoding |
 | **VR runtime** | SteamVR (Linux) |
 | **DP-VR** | PICO Space Pro; GPU with DisplayPort 1.4 and DSC; KDE Plasma 6 requires the KWin patch ([`patches/kwin`](patches/kwin/README.md)); verified on RTX 4090 |
 | **Audio** | PipeWire |
-| **Distributions** | NixOS (flake and NixOS module); other distributions build from source |
+| **Distributions** | NixOS (flake and NixOS module); [prebuilt packages](#prebuilt-packages) for Debian / Ubuntu, Fedora / openSUSE and Arch, plus a generic tarball |
+
+## Window Manager Support
+
+| Window manager | Desktop streaming | Virtual displays | Keyboard & mouse sharing (PCH) | DP-VR | Contributors |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **KDE Plasma 6** (Wayland) | ✅ | ✅ | ✅ | ✅ ([KWin patch](patches/kwin/README.md)) | [@xkeyC](https://github.com/xkeyC) |
+| **niri** | ✅ | — | — | — | [@stevessr](https://github.com/stevessr) |
+| **Hyprland** | ✅ | ✅ (headless outputs) | — | — | [@shilai-li](https://github.com/shilai-li) |
+| **Wayfire** | ✅ | ✅ (headless outputs) | ⚠️ [Wayfire plugin](https://github.com/xiaohuirong/wayfire-plugins-pico-inputcapture) + [patched InputCapture portal](docs/DESKTOP.md#keyboard-and-mouse-sharing-on-wayfire) | — | [@xiaohuirong](https://github.com/xiaohuirong) |
+| **GNOME** (Wayland) | ✅ | — | ⚠️ | — | [@domexie](https://github.com/domexie) |
+| **GNOME** (X11) | ✅ (basic) | — | — | — | [@Cdbbb](https://github.com/Cdbbb) |
+
+✅ working · ⚠️ partial or untested · — not supported yet.
 
 ## Installation
 
@@ -72,6 +87,13 @@ programs.pico-connect-linux = {
 ```
 
 ### Other distributions (build from source)
+### Prebuilt packages
+
+Each [release](https://github.com/xkeyC/pico-connect-linux/releases) has a `.deb` (Ubuntu 22.04+, Debian 12+), an `.rpm`
+(Fedora, openSUSE), an Arch `.pkg.tar.zst` and a generic `.tar.gz` (`./install.sh`); Nix users can use
+`.#pico-connect-linux-bin`. See [docs/PACKAGING.md](docs/PACKAGING.md).
+
+### Build from source
 
 1. Install the build dependencies: Rust (stable), `protobuf` (protoc), `gcc`, `pkg-config`, OpenVR and Vulkan headers,
    FFmpeg, PipeWire, GStreamer (base/good/bad plugins and development headers: libgstreamer1.0-dev, libgstreamer-plugins-base1.0-dev on Debian/Ubuntu), and the Wayland, X11 and xkbcommon development packages.
@@ -109,6 +131,11 @@ programs.pico-connect-linux = {
 3. On the headset, open PICO Connect, select this PC and start desktop or SteamVR streaming.
    **"Private Access (same account only)"** in the headset's PICO Connect settings must stay disabled; otherwise the
    PC cannot be discovered without signing in.
+
+By default, closing the GUI also stops its service. Use `pico-connect-gui --tray` to keep it running when you close
+its window, or `pico-connect-gui --background` (also `PICO_TRAY=1 pico-connect-gui`) to start in the tray.
+Launch the GUI again to reopen it. **Quit PICO Connect** in the window or tray stops the service and exits.
+If the desktop has no StatusNotifier tray host or loses it, the window appears and closing it exits.
 
 Command line: `pico-connect-linux --install-steamvr` registers the driver, `pico-connect-linux` starts the server, and
 `pico-connect-linux --help` lists all options. DP-VR configuration: [docs/DPVR.md](docs/DPVR.md).
@@ -170,6 +197,9 @@ It uses two synthetic 1472×1472 HEVC streams, not the headset or an end-to-end 
 This uses local TCP feedback, not a UDP probe, and does not adjust USB or DP-VR. Direct NVENC reconfigures in
 place; the SteamVR FFmpeg fallback batches changes and may pause briefly to restart its encoders. These are
 encoder targets, not hard traffic limits or guaranteed throughput.
+### PICO 4 and PICO 4 Ultra
+
+Headsets on PICO Connect 10.6 (PICO 4, PICO 4 Ultra) are detected automatically over Wi-Fi. To force a protocol, use **Headset protocol** in the GUI or `--protocol`. See the [protocol notes (Chinese)](docs/PICO4_WIFI_ZH.md) and [desktop tests](docs/DESKTOP_TESTS_ZH.md).
 
 ## Development & Contributing
 

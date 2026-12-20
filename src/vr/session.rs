@@ -21,7 +21,7 @@ use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tracing::{debug, info, trace, warn};
 
 use crate::media::dynamic_packet::{
-    VideoPacketFormat, DynamicExtension, PicoDynamicHeader, PoseHeader,
+    DynamicExtension, PicoDynamicHeader, PoseHeader, VideoPacketFormat,
 };
 use crate::media::encoder::VideoEncoderConfig;
 #[cfg(test)]

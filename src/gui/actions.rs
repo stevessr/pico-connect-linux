@@ -7,17 +7,17 @@ use std::sync::atomic::Ordering;
 
 use uuid::Uuid;
 
-use pico_connect_linux::desktop::display::{apply_os_display_layout, detect_displays};
+use pico_connect_linux::desktop::display::{apply_os_display_layout_async, detect_displays};
 use pico_connect_linux::desktop::pch_portal::PchEdge;
 use pico_connect_linux::proto::ps_rpc::pico_connect::{InputDeviceEvent, InputDeviceType};
 use pico_connect_linux::proto::ps_rpc::{SideType, Vector};
-use pico_connect_linux::runtime::{RuntimeHandle, TrackingControlCmd, start_server_runtime};
+use pico_connect_linux::runtime::{PortalDialogGuard, RuntimeHandle, TrackingControlCmd, start_server_runtime};
 use pico_connect_linux::vr::steamvr_install::{
     inspect_steamvr_status, install_and_register_steamvr, launch_steamvr, unregister_steamvr,
     write_driver_full_config, write_hand_gestures,
 };
 
-use crate::state::{Event, Gui, STEAMVR_POLL_SECS, TOAST_SECS};
+use crate::state::{Event, Gui, HDR_POLL_SECS, STEAMVR_POLL_SECS, TOAST_SECS};
 use pico_connect_linux::vr::steam_control::{self, Stopped};
 
 /// How long a first press of "Restart Steam" waits for the confirming second one.
@@ -634,8 +634,8 @@ impl Gui {
     pub fn apply_layout_to_os(&self) {
         let tx = self.core.tx.clone();
         let displays = self.displays_edit.clone();
-        self.core.rt.spawn_blocking(move || {
-            let ev = match apply_os_display_layout(&displays) {
+        self.core.rt.spawn(async move {
+            let ev = match apply_os_display_layout_async(displays).await {
                 Ok(msg) => Event::Toast(msg, true),
                 Err(e) => Event::Toast(format!("{e}"), false),
             };
@@ -662,15 +662,13 @@ impl Gui {
         let tx = self.core.tx.clone();
         self.core.rt.spawn(async move {
             let needs_dialog = mgr.needs_dialog();
-            if needs_dialog {
-                if let Ok(mut g) = status.write() {
-                    g.portal_dialog_active = true;
-                }
+            let portal_guard = needs_dialog.then(|| {
                 let _ = cmd_tx.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None });
-            }
+                PortalDialogGuard::new(Some(Arc::clone(&status)))
+            });
             let res = mgr.create_virtual_display(width, height, fps).await;
+            drop(portal_guard);
             if let Ok(mut g) = status.write() {
-                g.portal_dialog_active = false;
                 match res {
                     Ok((info, node)) => {
                         g.displays = pico_connect_linux::desktop::virtual_display::merge_display_lists(std::mem::take(&mut g.displays), vec![info.clone()]);
@@ -739,6 +737,23 @@ impl Gui {
                 ));
                 let _ = cmd_tx.send(TrackingControlCmd::RefreshDisplayList(g.displays.clone()));
             }
+        });
+    }
+
+    // ---- Desktop HDR -------------------------------------------------------------------
+
+    /// Re-check in the background whether the HDR desktop can work (`kms_hdr::check_support`).
+    pub fn poll_hdr_support(&mut self) {
+        if self.demo || self.hdr_inflight {
+            return;
+        }
+        self.hdr_inflight = true;
+        self.last_hdr_poll = self.now;
+        let tx = self.core.tx.clone();
+        self.core.rt.spawn_blocking(move || {
+            let _ = tx.send(Event::HdrSupport(
+                pico_connect_linux::desktop::kms_hdr::check_support(),
+            ));
         });
     }
 
@@ -961,6 +976,10 @@ impl Gui {
                     }
                 }
                 Event::SteamVrLogs(logs) => self.steamvr_logs = logs,
+                Event::HdrSupport(h) => {
+                    self.hdr_support = Some(h);
+                    self.hdr_inflight = false;
+                }
                 Event::Displays(d) => {
                     let mut rev = self.displays_rev;
                     if let Ok(mut g) = self.core.status.write() {
@@ -1009,6 +1028,10 @@ impl Gui {
             && self.now - self.last_steamvr_poll > STEAMVR_POLL_SECS
         {
             self.poll_steamvr();
+        }
+        if self.page == crate::state::Page::Stream && self.now - self.last_hdr_poll > HDR_POLL_SECS
+        {
+            self.poll_hdr_support();
         }
         if self
             .toast

@@ -53,6 +53,10 @@ stdenv.mkDerivation (finalAttrs: {
 
     install -Dm755 -t $out/bin bin/pico-connect-linux bin/pico-connect-gui
     install -Dm755 -t $out/lib/pico-connect-linux lib/pico-connect-linux/*.so
+    # HDR desktop capture helper (releases after 0.0.1); the NixOS module wraps it.
+    if [ -e lib/pico-connect-linux/pico-kms-fd ]; then
+      install -Dm755 lib/pico-connect-linux/pico-kms-fd $out/libexec/pico-connect-linux/pico-kms-fd
+    fi
     # services.udev.packages = [ this ] picks these up.
     install -Dm644 -t $out/lib/udev/rules.d lib/udev/rules.d/*.rules
     install -Dm644 -t $out/share/doc/pico-connect-linux share/doc/pico-connect-linux/*

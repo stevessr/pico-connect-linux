@@ -142,6 +142,10 @@ pub struct ServerConfig {
     pub capture_source: CaptureSource,
     pub desktop_fps: u32,
     pub desktop_dynamic_resolution: bool,
+    pub desktop_clipboard: bool,
+    pub desktop_hdr: crate::desktop::hdr::DesktopHdr,
+    pub desktop_bitrate_unlock: bool,
+    pub protocol: crate::headset::ProtocolMode,
     pub nvenc_vulkan_fallback: bool,
     pub qsv_color: crate::media::encoder::QsvColor,
     pub desktop_bitrate_kbps: u32,
@@ -493,6 +497,10 @@ impl Default for ServerConfig {
             capture_source: CaptureSource::Auto,
             desktop_fps: crate::refresh_rate::DEFAULT_DESKTOP_FPS,
             desktop_dynamic_resolution: false,
+            desktop_clipboard: false,
+            desktop_hdr: Default::default(),
+            desktop_bitrate_unlock: false,
+            protocol: crate::headset::ProtocolMode::Auto,
             nvenc_vulkan_fallback: true,
             qsv_color: Default::default(),
             desktop_bitrate_kbps: 30_000,
@@ -925,7 +933,8 @@ impl ServerConfig {
     }
 
     pub fn default_config_json_for(&self, peer_name: Option<&str>) -> String {
-        let modern = self.protocol_profile(peer_name).modern();
+        let modern = self.protocol_profile(peer_name).modern()
+            && self.protocol != crate::headset::ProtocolMode::Connect10;
         let mut wire_cfg = self.clone();
         wire_cfg.restrict_protocol_features(peer_name);
         let desk_sharpen = (self.desktop_sharpen_rate.min(95) as f64) / 100.0;
@@ -935,7 +944,7 @@ impl ServerConfig {
             "desktop": {
                 "sharpenRate": desk_sharpen,
                 "mipmapBias": -0.25,
-                "clipboard": modern,
+                "clipboard": modern && self.desktop_clipboard,
                 "privacyMode": false
             },
             "connect": {
@@ -961,26 +970,13 @@ enum ChannelRole {
 }
 
 struct PortalDialogGuard {
-    status: Option<Arc<RwLock<RuntimeState>>>,
+    _inner: crate::runtime::PortalDialogGuard,
 }
 
 impl PortalDialogGuard {
     fn new(status: Option<Arc<RwLock<RuntimeState>>>) -> Self {
-        if let Some(st) = &status
-            && let Ok(mut guard) = st.write()
-        {
-            guard.portal_dialog_active = true;
-        }
-        Self { status }
-    }
-}
-
-impl Drop for PortalDialogGuard {
-    fn drop(&mut self) {
-        if let Some(st) = &self.status
-            && let Ok(mut guard) = st.write()
-        {
-            guard.portal_dialog_active = false;
+        Self {
+            _inner: crate::runtime::PortalDialogGuard::new(status),
         }
     }
 }
@@ -1469,6 +1465,14 @@ impl PeerSession {
         self
     }
 
+    pub fn with_clipboard(self, _clipboard_rx: watch::Receiver<bool>) -> Self {
+        self
+    }
+
+    pub fn with_rpc_first_dial(self, _rpc_first: bool) -> Self {
+        self
+    }
+
     pub fn with_tracking_cmd_tx(
         mut self,
         tracking_cmd_tx: broadcast::Sender<TrackingControlCmd>,
@@ -1639,6 +1643,11 @@ impl PeerSession {
                 ConnectedPeerInfo {
                     session_id: self.session_id,
                     protocol_version: self.cfg.reported_app_version(Some(&hmd_name)).to_owned(),
+                    protocol: if self.uses_legacy_protocol() {
+                        crate::headset::PeerProtocol::Connect10
+                    } else {
+                        crate::headset::PeerProtocol::Modern
+                    },
                     hmd_name,
                     hmd_model,
                     hmd_os,
@@ -7671,6 +7680,7 @@ pub const P4U_TCP_DEFAULT_MAX_BITRATE_KBPS: u32 = 120_000;
 pub const MAX_VR_BITRATE_KBPS: u32 = 1_200_000;
 /// Configurable desktop-over-TCP ceiling, not a network or encoder guarantee.
 pub const MAX_DESKTOP_BITRATE_KBPS: u32 = 1_000_000;
+pub const DESKTOP_UNLOCKED_MAX_KBPS: u32 = 300_000;
 const MAX_USB_DESKTOP_BITRATE_KBPS: u32 = 20_000;
 
 pub(crate) fn desktop_target_kbps(host: u32, peer: i32, usb: bool, native_nvenc: bool, native_qsv: bool) -> u32 {

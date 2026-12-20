@@ -1,3 +1,4 @@
+use pico_connect_linux::headset::PeerProtocol;
 use rune::{El, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Kit};
 
@@ -16,6 +17,7 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
             .padding(26.0)
             .gap(22.0)
             .radius(16.0)
+            .clip_rounded(16.0)
             .border(1.0, k.c.border_weak)
             .linear_gradient(
                 160.0,
@@ -38,11 +40,18 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
                 (false, false) => s.t("待机", "Idle"),
             };
             let link = if peer.is_usb { "USB" } else { "Wi-Fi" };
+            let connect10 = peer.protocol == PeerProtocol::Connect10;
+            // 10.6.x does not take part in clock sync.
+            let clock_offset = if connect10 || vr.clock_offset_us.abs() > 10_000_000 {
+                "—".to_owned()
+            } else {
+                format!("{:.2} ms", vr.clock_offset_us as f64 / 1000.0)
+            };
             card = card.child(
                 row()
                     .w_full()
                     .flex_wrap()
-                    .gap(40.0)
+                    .gap(24.0)
                     .child(metric(
                         k,
                         battery_label(vr.hmd_battery_percent),
@@ -52,9 +61,10 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
                     .child(metric(k, link.to_owned(), s.t("连接方式", "Link")))
                     .child(metric(
                         k,
-                        format!("{:.2} ms", vr.clock_offset_us as f64 / 1000.0),
-                        s.t("时钟偏移", "Clock offset"),
-                    )),
+                        if connect10 { "10.6" } else { "20" }.to_owned(),
+                        s.t("互联协议", "Protocol"),
+                    ))
+                    .child(metric(k, clock_offset, s.t("时钟偏移", "Clock offset"))),
             );
             card = card.child(muted(k, format!("{} · {}", peer.hmd_name, peer.peer_addr)).w_full().wrap());
         } else if s.pending_start.is_some() {
@@ -107,7 +117,7 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
                     .font(k.ty.mono)
                     .color(k.c.text_base),
             )
-            .child(muted(k, peer.service_id.clone()).shrink().min_w(0.0).wrap())
+            .child(muted(k, peer.service_id.clone()).grow(1.0).shrink().min_w(0.0).wrap())
             .child(spacer());
         if let Some(app) = app {
             if app.desktop_streaming {
@@ -160,6 +170,7 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
         .child(
             row()
                 .w_full()
+                .flex_wrap()
                 .gap(12.0)
                 .child(controller_card(s, k, Hand::Left))
                 .child(controller_card(s, k, Hand::Right)),
@@ -226,7 +237,7 @@ fn controller_card(s: &Gui, k: &Kit, hand: Hand) -> El {
     } else {
         "—".into()
     };
-    ui::panel(k).grow(1.).w(0.).gap(9.)
+    ui::panel(k).grow(1.).min_w(210.0).gap(9.)
         .key(format!("live-controller-{id}"))
         .child(row().w_full().center_y()
             .child(text(title).font(k.ty.ui_medium).color(k.c.text_strong))

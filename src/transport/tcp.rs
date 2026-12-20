@@ -1544,6 +1544,14 @@ pub(crate) async fn connect_tcp_on(
     connect_tcp_inner(addr, prc1, interface, allow_fallback).await
 }
 
+/// Older peers require a channel-0 RPC first and never negotiate a recovery token.
+pub(crate) async fn connect_tcp_with_recovery(
+    addr: SocketAddr,
+    enable_prc1: bool,
+) -> Result<(PeerSender, mpsc::Receiver<TransportPacket>)> {
+    connect_tcp_inner(addr, enable_prc1, None, true).await
+}
+
 /// Dial an HMD with an explicit choice of the PRC1 reconnect hello.
 pub async fn connect_tcp_with_prc1(
     addr: SocketAddr,
@@ -1589,6 +1597,7 @@ async fn connect_tcp_inner(
         .with_context(|| format!("connecting to PICO HMD at {addr}"))?;
     configure_tcp_stream(&stream);
     if !prc1 {
+        info!(peer = %addr, "Wi-Fi RPC-first handshake (PRC1 disabled)");
         return Ok(spawn_tcp_transport(stream, addr));
     }
     let token = generate_reconnect_token();
@@ -3028,6 +3037,38 @@ mod tests {
         drop(c2);
         drop(srv_rx);
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn rpc_first_dial_starts_with_connect_peer_service() {
+        use crate::proto::ps_rpc::{ConnectPeerServiceReq, Request};
+        use crate::session::{PeerSession, ServerConfig};
+        use crate::vr::session::VrTrackingHub;
+        use prost::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = connect_tcp_with_recovery(addr, false).await.unwrap();
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let session = PeerSession::new(ServerConfig::default(), tx, VrTrackingHub::new())
+            .with_rpc_first_dial(true);
+        let task = tokio::spawn(session.run(rx, true));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            assert_eq!(socket.read_u8().await.unwrap(), 0);
+            let len = socket.read_u32().await.unwrap() as usize;
+            assert!((2..=65536).contains(&len));
+            let mut payload = vec![0; len];
+            socket.read_exact(&mut payload).await.unwrap();
+            assert_eq!(payload[0], 0x30);
+            let rpc = Request::decode(&payload[1..]).unwrap();
+            assert_eq!(rpc.cmd_id, 101);
+            let req = ConnectPeerServiceReq::decode(&rpc.body[..]).unwrap();
+            assert!(req.device_info.is_some() && req.service_info.is_some());
+            assert!(!req.connection_id.is_empty());
+        })
+        .await
+        .unwrap();
+        task.abort();
     }
 
     #[tokio::test]

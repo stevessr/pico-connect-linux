@@ -47,13 +47,14 @@ pub fn view(s: &Gui, k: &Kit) -> El {
     let mut count = 0;
     let lines = col()
         .w_full()
+        .min_w(0.0)
         .gap(4.0)
         .padding(16.0)
         .children(visible(s).map(|(i, line)| {
             count += 1;
             text(line)
                 .w_full()
-                .wrap()
+                .wrap_anywhere()
                 .font(k.ty.mono)
                 .color(k.c.text_base)
                 .selectable(true)

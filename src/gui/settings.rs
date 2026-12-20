@@ -10,8 +10,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use pico_connect_linux::desktop::hdr::DesktopHdr;
 use pico_connect_linux::desktop::pch_portal::PchEdge;
 use pico_connect_linux::desktop::input::{CursorPolicy, DesktopInputTuning};
+use pico_connect_linux::headset::ProtocolMode;
 use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
 use pico_connect_linux::media::gpu::{EncoderRouting, EncoderSelection};
 use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
@@ -37,6 +39,7 @@ pub struct Settings {
     pub port: u16,
     pub usb: bool,
     pub network_priority: NetworkPriority,
+    pub protocol: ProtocolMode,
     // Encoding and streaming
     pub codec: i32,
     pub bit_depth_10: bool,
@@ -50,10 +53,13 @@ pub struct Settings {
     pub capture_source: CaptureSource,
     pub desktop_fps: u32,
     pub desktop_dynamic_resolution: bool,
+    pub desktop_clipboard: bool,
+    pub desktop_hdr: DesktopHdr,
     pub nvenc_vulkan_fallback: bool,
     pub qsv_color: pico_connect_linux::media::encoder::QsvColor,
     #[serde(alias = "desktop_bitrate_max_kbps")]
     pub desktop_bitrate_kbps: u32,
+    pub desktop_bitrate_unlock: bool,
     pub desktop_budget: pico_connect_linux::desktop::budget::DesktopBudget,
     pub vr_width: u32,
     pub vr_height: u32,
@@ -139,6 +145,7 @@ impl Settings {
             port,
             usb,
             network_priority: c.network_priority,
+            protocol: c.protocol,
             codec: c.codec as i32,
             bit_depth_10: c.bit_depth_10,
             encoder_backend: c.encoder_backend,
@@ -151,9 +158,12 @@ impl Settings {
             capture_source: c.capture_source,
             desktop_fps: c.desktop_fps,
             desktop_dynamic_resolution: c.desktop_dynamic_resolution,
+            desktop_clipboard: c.desktop_clipboard,
+            desktop_hdr: c.desktop_hdr,
             nvenc_vulkan_fallback: c.nvenc_vulkan_fallback,
             qsv_color: c.qsv_color,
             desktop_bitrate_kbps: c.desktop_bitrate_kbps,
+            desktop_bitrate_unlock: c.desktop_bitrate_unlock,
             desktop_budget: c.desktop_budget.clone(),
             vr_width: c.vr_width,
             vr_height: c.vr_height,
@@ -221,6 +231,7 @@ impl Settings {
     pub fn apply(&self, g: &mut Gui) {
         let d = ServerConfig::default();
         let c = &mut g.cfg;
+        c.protocol = self.protocol;
         c.device_name = self.device_name.clone();
         c.app_version_name = self.app_version_name.as_ref().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
         c.device_os_type = self.device_os_type.clone();
@@ -242,12 +253,19 @@ impl Settings {
         c.experimental_1067_dynamic_extension = self.experimental_1067_dynamic_extension;
         c.capture_source = self.capture_source;
         c.desktop_fps = if self.desktop_fps == 0 { 0 } else { self.desktop_fps.clamp(30, pico_connect_linux::refresh_rate::MAX_DESKTOP_FPS) };
-        c.desktop_dynamic_resolution=self.desktop_dynamic_resolution;
+        c.desktop_dynamic_resolution = self.desktop_dynamic_resolution;
+        c.desktop_clipboard = self.desktop_clipboard;
+        // No GUI switch: used whenever it can work (the Streaming page shows whether it can).
+        c.desktop_hdr = DesktopHdr {
+            enabled: true,
+            ..self.desktop_hdr.sanitized()
+        };
         c.nvenc_vulkan_fallback = self.nvenc_vulkan_fallback;
         c.qsv_color = self.qsv_color;
         c.desktop_budget = self.desktop_budget.clone();
         c.desktop_budget.normalize();
         c.desktop_bitrate_kbps = self.desktop_bitrate_kbps.clamp(5_000, pico_connect_linux::session::MAX_DESKTOP_BITRATE_KBPS);
+        c.desktop_bitrate_unlock = self.desktop_bitrate_unlock;
         c.vr_width = self.vr_width.clamp(320, 8192) & !1;
         c.vr_height = self.vr_height.clamp(320, 8192) & !1;
         c.vr_fps = self.vr_fps;
@@ -350,6 +368,8 @@ mod tests {
     fn round_trips_through_json() {
         let s = Settings {
             nvenc_vulkan_fallback: false,
+            protocol: ProtocolMode::Connect10,
+            desktop_clipboard: true,
             edge: PchEdge::Left,
             encoder_backend: EncoderBackend::Qsv,
             qsv_color: pico_connect_linux::media::encoder::QsvColor { bt601: true, full_range: true, p010: true },
@@ -388,6 +408,8 @@ mod tests {
         assert_eq!(s.qsv_color, Default::default());
         assert!(s.auto_bitrate);
         assert!(!serde_json::from_str::<Settings>(r#"{"auto_bitrate":false}"#).unwrap().auto_bitrate);
+        assert!(!s.desktop_clipboard);
+        assert_eq!(s.protocol, ProtocolMode::Auto);
         assert!(s.edge_capture);
         assert!(!s.experimental_1067_dynamic_extension);
         assert_eq!(s.edge, PchEdge::All);
@@ -398,6 +420,13 @@ mod tests {
         assert_eq!(s.encoder_routing, EncoderRouting::Global);
         assert!(s.display_encoders.is_empty());
         assert_eq!(s.vr_encoder, None);
+        assert_eq!(s.desktop_hdr, DesktopHdr::default());
+        let s: Settings = serde_json::from_str(r#"{"desktop_hdr": {"max_nits": 210.0}}"#).unwrap();
+        assert!(s.desktop_hdr.enabled && s.desktop_hdr.hdr10);
+        assert_eq!(
+            (s.desktop_hdr.min_nits, s.desktop_hdr.max_nits),
+            (0.0, 210.0)
+        );
         assert!(serde_json::from_str::<Settings>(r#"{"edge": "diagonal"}"#).is_err());
     }
 

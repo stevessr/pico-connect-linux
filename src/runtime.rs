@@ -21,12 +21,14 @@ use crate::desktop::virtual_display::VirtualDisplayManager;
 use crate::discovery::DiscoveredPeer;
 use crate::discovery::broadcast::spawn_udp_broadcast_discovery;
 use crate::discovery::mdns::spawn_mdns_discovery;
+use crate::headset::{PeerProtocol, ProtocolMode};
 use crate::proto::ps_rpc::ControllerVibrationEvent;
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, InputDeviceEvent};
 use crate::session::{PeerSession, ServerConfig};
 use crate::transport::TransportPacket;
 use crate::transport::tcp::{
     PeerSender, TcpReconnectRegistry, accept_tcp_with_reconnect, connect_tcp_on,
+    connect_tcp_with_recovery,
 };
 use crate::transport::usb::spawn_usb_watcher;
 use crate::vr::face_tracking::FaceTrackingMode;
@@ -246,6 +248,8 @@ pub struct ConnectedPeerInfo {
     /// The headset recognised from `hmd_name`.
     pub hmd_model: crate::headset::HeadsetModel,
     pub protocol_version: String,
+    /// The PICO Connect protocol used with this headset.
+    pub protocol: crate::headset::PeerProtocol,
     pub hmd_os: String,
     pub peer_addr: String,
     pub is_usb: bool,
@@ -281,9 +285,12 @@ pub struct RuntimeState {
     pub steamvr_driver_connected: bool,
     pub pch_active: bool,
     pub pch_portal_status: String,
-    /// True while a desktop Wayland portal dialog (e.g. KDE Create Virtual Display) is open,
+    /// False while the connected headset cannot take the PC's keyboard and mouse (PICO
+    /// Connect 10.6, or PCH switched off): the edge barrier then lets the pointer stay.
+    pub pch_available: bool,
+    /// Count outstanding desktop portal dialogs,
     /// temporarily suppressing PCH edge-barrier capture so the user can always interact with it.
-    pub portal_dialog_active: bool,
+    portal_dialogs: usize,
     pub displays: Vec<DisplayInfo>,
     pub displays_revision: u64,
     pub display_resize_result: Option<(String, bool)>,
@@ -320,7 +327,8 @@ impl Default for RuntimeState {
             steamvr_driver_connected: false,
             pch_active: false,
             pch_portal_status: "Inactive".to_string(),
-            portal_dialog_active: false,
+            pch_available: true,
+            portal_dialogs: 0,
             displays: Vec::new(),
             displays_revision: 0,
             display_resize_result: None,
@@ -475,6 +483,37 @@ pub fn push_runtime_log(status: &Option<Arc<RwLock<RuntimeState>>>, msg: impl In
     }
 }
 
+impl RuntimeState {
+    pub fn portal_dialog_active(&self) -> bool {
+        self.portal_dialogs != 0
+    }
+}
+
+pub struct PortalDialogGuard {
+    status: Option<Arc<RwLock<RuntimeState>>>,
+}
+
+impl PortalDialogGuard {
+    pub fn new(status: Option<Arc<RwLock<RuntimeState>>>) -> Self {
+        if let Some(st) = &status
+            && let Ok(mut guard) = st.write()
+        {
+            guard.portal_dialogs += 1;
+        }
+        Self { status }
+    }
+}
+
+impl Drop for PortalDialogGuard {
+    fn drop(&mut self) {
+        if let Some(st) = &self.status
+            && let Ok(mut guard) = st.write()
+        {
+            guard.portal_dialogs -= 1;
+        }
+    }
+}
+
 /// Live handle to a running PICO Connect server instance.
 pub struct RuntimeHandle {
     pub status: Arc<RwLock<RuntimeState>>,
@@ -485,6 +524,7 @@ pub struct RuntimeHandle {
     desktop_input_tx: watch::Sender<crate::session::LiveDesktopInput>,
     pub pch_input_tx: broadcast::Sender<InputDeviceEvent>,
     live_cfg: Arc<RwLock<ServerConfig>>,
+    clipboard_tx: watch::Sender<bool>,
     edge_portal: Mutex<Option<PchPortalHandle>>,
     stop_tx: watch::Sender<bool>,
     service_tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -552,6 +592,27 @@ impl RuntimeHandle {
             ));
         }
         displays
+    }
+
+    /// Unlike broadcast commands, revocation must reach lagging and connecting peers.
+    pub fn set_desktop_clipboard(&self, enabled: bool) {
+        self.clipboard_tx.send_if_modified(|current| {
+            let changed = *current != enabled;
+            *current = enabled;
+            changed
+        });
+        if let Ok(mut cfg) = self.live_cfg.write() {
+            cfg.desktop_clipboard = enabled;
+        }
+    }
+
+    /// Desktop HDR switch and calibration. The calibration reaches running HDR streams at
+    /// once; the switch applies to desktop streams started from now on.
+    pub fn set_desktop_hdr(&self, hdr: crate::desktop::hdr::DesktopHdr) {
+        crate::desktop::hdr::set_live(hdr);
+        if let Ok(mut cfg) = self.live_cfg.write() {
+            cfg.desktop_hdr = hdr.sanitized();
+        }
     }
 
     pub fn send_tracking_cmd(&self, cmd: TrackingControlCmd) {
@@ -804,7 +865,10 @@ pub async fn start_server_runtime(
     }
 
     let live_cfg = Arc::new(RwLock::new(cfg.clone()));
+    crate::desktop::hdr::set_live(cfg.desktop_hdr);
+    let (clipboard_tx, clipboard_rx) = watch::channel(cfg.desktop_clipboard);
 
+    let (tracking_cmd_tx, _) = broadcast::channel::<TrackingControlCmd>(64);
     let vdisp_mgr = VirtualDisplayManager::with_max_displays(cfg.max_virtual_displays);
 
     // Populate initial display list off the Tokio async worker thread, and pre-warm
@@ -818,6 +882,7 @@ pub async fn start_server_runtime(
         let routing = cfg.encoder_routing;
         let display_overrides = cfg.display_encoders.clone();
         tokio::spawn(async move {
+            mgr_c.clean_up_wayfire_outputs().await;
             let mut displays = tokio::task::spawn_blocking(detect_displays)
                 .await
                 .unwrap_or_default();
@@ -846,7 +911,6 @@ pub async fn start_server_runtime(
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let (haptic_tx, _) = broadcast::channel::<ControllerVibrationEvent>(64);
     let (desktop_input_tx, desktop_input_rx) = watch::channel((cfg.desktop_input_tuning.clone(), cfg.back_button_key, None));
-    let (tracking_cmd_tx, _) = broadcast::channel::<TrackingControlCmd>(64);
     let (pch_input_tx, _) = broadcast::channel::<InputDeviceEvent>(512);
 
     // Use only successful native niri enumeration, never a synthetic fallback monitor.
@@ -877,7 +941,7 @@ pub async fn start_server_runtime(
                         }
                         if candidate.as_ref() != Some(&detected) { candidate = Some(detected); continue; }
                         if let Ok(mut g) = st.write() {
-                            if g.displays_revision != revision || g.portal_dialog_active || g.displays == detected { continue; }
+                            if g.displays_revision != revision || g.portal_dialog_active() || g.displays == detected { continue; }
                             g.displays = detected.clone();
                             g.displays_revision = g.displays_revision.wrapping_add(1);
                             let _ = commands.send(TrackingControlCmd::RefreshDisplayList(detected));
@@ -984,7 +1048,7 @@ pub async fn start_server_runtime(
     // Start USB bulk watcher
     let (usb_tx, mut usb_rx) = mpsc::channel(8);
     if enable_usb && cfg.network_priority != NetworkPriority::WirelessOnly {
-        spawn_usb_watcher(usb_tx, stop_rx.clone());
+        spawn_usb_watcher(usb_tx, stop_rx.clone(), clipboard_rx.clone());
     }
 
     // DP-desktop keeper: KWin remembers the PICO DP output as disabled after a DP-VR lease
@@ -1054,6 +1118,7 @@ pub async fn start_server_runtime(
         desktop_input_tx,
         pch_input_tx: pch_input_tx.clone(),
         live_cfg: Arc::clone(&live_cfg),
+        clipboard_tx,
         edge_portal: Mutex::new(auto_pch_handle),
         stop_tx: stop_tx.clone(),
         service_tasks,
@@ -1061,6 +1126,10 @@ pub async fn start_server_runtime(
 
     handle.service_tasks.push(tokio::spawn(async move {
         let dialed_peers = Arc::new(Mutex::new(HashSet::<SocketAddr>::new()));
+        // Headsets whose next Wi-Fi dial skips the PRC1 hello: 10.6.x drops a connection
+        // that starts with it. Set from the protocol of each answered handshake (so a PICO
+        // Space Pro goes back to PRC1 and its reconnection), flipped when one goes unanswered.
+        let rpc_first_peers = Arc::new(Mutex::new(HashSet::<std::net::IpAddr>::new()));
         let tcp_reconnect_registry = TcpReconnectRegistry::new();
         let (tcp_ready_tx, mut tcp_ready_rx) =
             mpsc::channel::<(PeerSender, mpsc::Receiver<TransportPacket>, bool, Option<SocketAddr>)>(16);
@@ -1139,6 +1208,7 @@ pub async fn start_server_runtime(
                         Some(tracking_cmd_tx.subscribe()),
                         Some(sess_stop_rx),
                     )
+                    .with_clipboard(clipboard_rx.clone())
                     .with_pch_input(pch_input_tx.subscribe())
                     .with_desktop_input(desktop_input_rx.clone())
                     .with_tracking_cmd_tx(tracking_cmd_tx.clone())
@@ -1289,6 +1359,19 @@ pub async fn start_server_runtime(
                         );
                         let ready_tx = tcp_ready_tx.clone();
                         let dialed = Arc::clone(&dialed_peers);
+                        let rpc_first_set = Arc::clone(&rpc_first_peers);
+                        let ip = peer.addr.ip();
+                        let (protocol, rpc_first, auto) = {
+                            let cur = live_cfg.read().unwrap();
+                            let p = cur.protocol;
+                            let rf = match p {
+                                ProtocolMode::Auto => rpc_first_set.lock().is_ok_and(|s| s.contains(&ip)),
+                                ProtocolMode::Modern => false,
+                                ProtocolMode::Connect10 => true,
+                            };
+                            (p, rf, p == ProtocolMode::Auto)
+                        };
+                        let _ = (protocol, rpc_first, auto);
                         tokio::spawn(async move {
                             let interface = if priority == NetworkPriority::WiredFirst {
                                 crate::transport::lan::interface_for(peer.addr)
@@ -1361,6 +1444,7 @@ mod tests {
                     desktop_input_tx: watch::channel((None, cfg.back_button_key, None)).0,
                     pch_input_tx: broadcast::channel(1).0,
                     live_cfg: Arc::new(RwLock::new(cfg)),
+                    clipboard_tx: watch::channel(false).0,
                     edge_portal: Mutex::new(None),
                     stop_tx,
                 };
@@ -1377,6 +1461,17 @@ mod tests {
         }).await.unwrap();
         hub.shutdown();
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn overlapping_portal_dialogs_hold_capture_until_the_last_drop() {
+        let state = Arc::new(RwLock::new(RuntimeState::default()));
+        let first = PortalDialogGuard::new(Some(state.clone()));
+        let second = PortalDialogGuard::new(Some(state.clone()));
+        drop(first);
+        assert!(state.read().unwrap().portal_dialog_active());
+        drop(second);
+        assert!(!state.read().unwrap().portal_dialog_active());
     }
 
     #[test]

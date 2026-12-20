@@ -40,9 +40,9 @@ const REL_HWHEEL_HI_RES: u16 = 0x0c;
 const ABS_X: u16 = 0x00;
 const ABS_Y: u16 = 0x01;
 
-const BTN_LEFT: u16 = 0x110;
-const BTN_RIGHT: u16 = 0x111;
-const BTN_MIDDLE: u16 = 0x112;
+pub(super) const BTN_LEFT: u16 = 0x110;
+pub(super) const BTN_RIGHT: u16 = 0x111;
+pub(super) const BTN_MIDDLE: u16 = 0x112;
 
 // uinput ioctl numbers (x86_64 Linux)
 const UI_DEV_CREATE: libc::c_ulong = 0x5501;

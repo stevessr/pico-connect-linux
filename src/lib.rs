@@ -1,5 +1,10 @@
+mod clipboard;
+mod clipboard_image;
+mod clipboard_wayland;
+mod clipboard_x11;
 pub mod desktop;
 pub mod discovery;
+mod gnome_clipboard;
 pub mod headset;
 pub mod i18n;
 pub mod media;

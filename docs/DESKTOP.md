@@ -72,6 +72,35 @@ On KDE, the system screen-sharing dialog decides which monitors the headset can 
 lists monitors shared there. To share another monitor later, press *Choose shared monitors* on the GUI's
 *Desktop* page. The dialog opens again and the headset's list updates without reconnecting.
 
+## Virtual displays on Wayfire
+
+Enable Wayfire's `ipc` and `ipc-rules` plugins, and install `xdg-desktop-portal-wlr` and
+`wlr-randr`. Launch PICO Connect inside the Wayfire session so it can locate the compositor's
+IPC socket. For a systemd user service, pass the session's `WAYFIRE_SOCKET` or its
+`WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR`.
+
+When a virtual display starts streaming, select the named `HEADLESS-*` output in the portal's
+monitor picker. Use an interactive chooser in the xdg-desktop-portal-wlr configuration.
+With `chooser_type=none`, xdpw uses the configured `output_name` or automatically picks an
+output. This can select a physical monitor. The client rejects a grant for a different output. Wayfire creates these headless outputs at 60 Hz.
+
+The client removes its output when the virtual display is closed. On the next startup in the
+same Wayfire session, it can also remove outputs it recorded under
+`$XDG_RUNTIME_DIR/pico-connect-linux/` before a crash.
+
+## Keyboard and mouse sharing on Wayfire
+
+Pointer handover into the headset (PCH) needs two matching components:
+
+- The [Wayfire PICO InputCapture plugin](https://github.com/xiaohuirong/wayfire-plugins-pico-inputcapture). Its Wayfire plugin name is `pico-inputcapture`.
+- An [xdg-desktop-portal-wlr build with the matching Wayfire InputCapture patch](https://github.com/xiaohuirong/lilac/tree/main/archoream/xdg-desktop-portal-wlr-inputcapture)
+  selected as the backend for `org.freedesktop.impl.portal.InputCapture`.
+
+Enable `pico-inputcapture` in Wayfire and use PCH on a headset that supports it.
+PICO Connect uses the standard InputCapture portal and EIS. The patched backend connects
+to the Wayfire plugin over `pico_input_capture_v1`. Ordinary desktop and virtual display
+streaming through the ScreenCast monitor picker work without this bridge.
+
 ## Audio
 
 While streaming, PC audio plays only in the headset and the headset microphone becomes the default input
@@ -90,6 +119,8 @@ speakers / microphone.
 | `PICO_JOYSTICK_SCROLL_INVERT=…` | Invert the thumbstick's vertical scroll direction |
 | `PICO_JOYSTICK_SWAP_AXES=0` | The headset reports the stick with swapped axes, so this is compensated by default; `0` turns the compensation off |
 | `PICO_POINTER_HOVER=1` / `0` | Always follow / On input, unless explicitly set in the GUI or CLI |
+| `PICO_POINTER_HOVER=1` | niri: also move the host pointer while the headset ray only hovers |
+| `PICO_NIRI_CONTROLLER_SEAM_HOLD=0` | niri: turn off the drag handling between streamed panels (trigger-held gaps, off-panel and cross-display presses) |
 | `PICO_VAAPI_LOW_POWER=0` | niri screencopy: disable Intel `low_power` VA-API encoding |
 | `PICO_PW_NODE=<id>` | Capture a specific PipeWire node instead of the detected monitor |
 
@@ -137,3 +168,19 @@ Upright, unscaled Wayland DMA-BUF capture tracks damage separately for each NV12
 ### Portrait stream geometry
 
 Native niri HEVC keeps the full 1200×1920 active image, encoded at 1216×1920 with 16 black pixels on the right (NV12 pitch 1280 bytes). Codec/effective dimensions describe the padded texture, while render dimensions and applied display resolution describe the active image. Input defaults to compensation for coded-texture-normalized APK coordinates, with inverse mapping for reverse-control handoff. Set `PICO_DESKTOP_CODED_INPUT=0` if the headset already normalizes against the active image, or `PICO_DESKTOP_LEGACY_PADDING=1` for the original padded render geometry. Reconnect the headset to renegotiate; firmware behavior must be verified on hardware.
+### Dragging between streamed displays
+
+Stream both displays and use the default virtual mouse (not native touchscreen mode).
+On stock niri, drag a floating window's titlebar from one display to the other.
+The window can move between outputs; this does not make stock niri draw a drag
+preview on both outputs at once.
+
+Some headset versions report a view release when a controller ray leaves a
+panel, even if the trigger is still held. With a matching physical trigger
+report, the host keeps the same drag until the ray enters the next panel or
+the trigger is released. A gap without contact is capped at two seconds if
+the release report is lost. No physical trigger report means no gap retention.
+On niri every press also ignores off-panel coordinates instead of pinning the
+pointer to the panel edge, and a press released on the other display becomes a
+drag; `PICO_NIRI_CONTROLLER_SEAM_HOLD=0` restores the previous handling. Native
+touch, X11 and KDE are unchanged.

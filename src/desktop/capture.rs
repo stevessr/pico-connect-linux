@@ -1262,7 +1262,7 @@ pub fn spawn_desktop_video_streamer(
 /// Frame pacing of an encoded desktop stream, logged every 10 s (compare with the headset's
 /// `[VIDEO_DECODE] input_interval_ms_*` statistics).
 #[derive(Default)]
-struct FramePacing {
+pub(crate) struct FramePacing {
     window_start: Option<Instant>,
     last: Option<Instant>,
     frames: u32,
@@ -1274,7 +1274,7 @@ struct FramePacing {
 impl FramePacing {
     const WINDOW: Duration = Duration::from_secs(10);
 
-    fn frame(&mut self, bytes: usize, display_id: &str) {
+    pub(crate) fn frame(&mut self, bytes: usize, display_id: &str) {
         let now = Instant::now();
         let start = *self.window_start.get_or_insert(now);
         if let Some(last) = self.last {
@@ -1499,7 +1499,7 @@ pub fn hdr_test_metadata() -> Option<HdrMetadata> {
 
 /// GStreamer `mastering-display-info` for a BT.2020 mastering display (D65) peaking at
 /// `max_nits` (0.005 nits black); NVENC turns it into the mastering display colour volume SEI.
-fn bt2020_mastering_display_info(max_nits: u16) -> String {
+pub(crate) fn bt2020_mastering_display_info(max_nits: u16) -> String {
     // Chromaticity in 0.00002 units (R, G, B, white), luminance in 0.0001 nits.
     format!(
         "35400:14600:8500:39850:6550:2300:15635:16450:{}:50",
@@ -1620,7 +1620,7 @@ pub fn hdr_test_gst_args(
 
 /// Make a capture child die with the server: a leftover `gst-launch-1.0` keeps the ScreenCast
 /// stream busy (the next one fails with "target not found").
-fn die_with_parent(cmd: &mut Command) {
+pub(crate) fn die_with_parent(cmd: &mut Command) {
     // SAFETY: only an async-signal-safe syscall runs between fork and exec.
     unsafe {
         cmd.pre_exec(|| {
@@ -1645,7 +1645,7 @@ unsafe fn inherit_portal_fd(fd: i32) -> std::io::Result<()> {
 /// Whether GStreamer can actually create `name`. `gst-inspect-1.0 --exists` only reads the
 /// registry: nvcodec registers `cudaconvertscale` without NVRTC, and the element then fails to
 /// load in the pipeline ("link has no sink"). A full inspect loads the plugin. Cached per name.
-fn gst_element_available(name: &str) -> bool {
+pub(crate) fn gst_element_available(name: &str) -> bool {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
@@ -1665,6 +1665,49 @@ fn gst_element_available(name: &str) -> bool {
     }
     cache.lock().unwrap().insert(name.to_string(), ok);
     ok
+}
+
+/// Some GStreamer releases call these `zero-reorder-delay` / `b-frames` (Ubuntu 24.04), others
+/// keep the older names (1.28 on NixOS). An unknown property makes the whole pipeline fail.
+pub(crate) fn nvenc_low_latency_props(element: &str) -> [&'static str; 2] {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, [&'static str; 2]>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(&known) = cache.lock().unwrap().get(element) {
+        return known;
+    }
+    let inspect = std::process::Command::new("gst-inspect-1.0")
+        .arg(element)
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let has = |prop: &str| {
+        inspect.lines().any(|l| {
+            l.trim_start()
+                .strip_prefix(prop)
+                .is_some_and(|rest| rest.trim_start().starts_with(':'))
+        })
+    };
+    let props = [
+        if has("zero-reorder-delay") && !has("zerolatency") {
+            "zero-reorder-delay=true"
+        } else {
+            "zerolatency=true"
+        },
+        if has("b-frames") && !has("bframes") {
+            "b-frames=0"
+        } else {
+            "bframes=0"
+        },
+    ];
+    cache.lock().unwrap().insert(element.to_string(), props);
+    props
+}
+
+pub(super) fn missing_pipewire_target(line: &str) -> bool {
+    line.contains("GstPipeWireSrc") && line.contains("defined target not found")
 }
 
 /// The NVENC element for desktop streams and how its output is finished.
@@ -1910,12 +1953,12 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
 }
 
 #[derive(Default)]
-struct GdpFrames {
+pub(crate) struct GdpFrames {
     pending: BytesMut,
 }
 
 impl GdpFrames {
-    fn push(&mut self, data: &[u8]) -> std::io::Result<Vec<Bytes>> {
+    pub(crate) fn push(&mut self, data: &[u8]) -> std::io::Result<Vec<Bytes>> {
         const HEADER_LEN: usize = 62;
         const BUFFER_TYPE: u16 = 1;
         const MAX_PAYLOAD: usize = 64 * 1024 * 1024;

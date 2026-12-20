@@ -35,6 +35,16 @@ fn parse_back_button_key_arg(raw: &str) -> Result<BackButtonKeyArg, String> {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+enum ProtocolArg {
+    /// Per headset: PICO 4 / 4 Ultra use 10.6, PICO Space Pro uses 20
+    Auto,
+    /// PICO Connect 20.x
+    Modern,
+    /// PICO Connect 10.6.x (PICO 4, PICO 4 Ultra)
+    Connect10,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum CodecArg {
     H264,
     H265,
@@ -203,6 +213,36 @@ struct Args {
     #[arg(long, default_value_t = pico_connect_linux::refresh_rate::DEFAULT_DESKTOP_FPS)]
     desktop_fps: u32,
 
+    /// Share new text, HTML, RTF and image clipboard offers in both directions (PICO Connect 20).
+    #[arg(long)]
+    desktop_clipboard: bool,
+
+    /// Stream HDR physical monitors as SDR (no scanout capture through pico-kms-fd)
+    #[arg(long)]
+    no_desktop_hdr: bool,
+
+    /// Desktop HDR: signal level shown as black on the headset, nits
+    #[arg(long, default_value_t = 0.0)]
+    desktop_hdr_min_nits: f32,
+
+    /// Desktop HDR: brightness limit, the signal level shown as full panel white, nits
+    #[arg(long, default_value_t = 320.0)]
+    desktop_hdr_max_nits: f32,
+
+    /// Desktop HDR: send the mapped picture as SDR instead of HDR10 (headset HDR mode off)
+    #[arg(long)]
+    desktop_hdr_sdr: bool,
+
+    /// Most desktop bitrate (kbps) given to the headset's request (Wi-Fi allows up to 60000,
+    /// USB 20000)
+    #[arg(long, default_value_t = 60_000)]
+    desktop_bitrate: u32,
+
+    /// Wi-Fi desktop streams use --desktop-bitrate up to 300000 instead of at most the
+    /// headset's request and 60000 (not on USB, not while VR is streaming)
+    #[arg(long)]
+    desktop_bitrate_unlock: bool,
+
     /// Experimental adaptive encoded desktop resolution
     #[arg(long)]
     desktop_dynamic_resolution: bool,
@@ -222,10 +262,6 @@ struct Args {
     /// Use 10-bit P010 SDR for QSV HEVC desktops (modern protocol only)
     #[arg(long)]
     qsv_p010: bool,
-
-    /// Desktop target bitrate (kbps)
-    #[arg(long, default_value_t = 25_000)]
-    desktop_bitrate: u32,
 
     /// VR per-eye width (up to 8192; 3840 -> 1600 ET-AADT native 4K-class fovea sharpness)
     #[arg(long, default_value_t = 3840)]
@@ -404,6 +440,10 @@ struct Args {
     /// Network priority policy (default wired-first: Ethernet LAN, then USB, then Wi-Fi)
     #[arg(long, value_enum, default_value_t = NetworkPriorityArg::WiredFirst)]
     network_priority: NetworkPriorityArg,
+
+    /// PICO Connect protocol to speak with headsets
+    #[arg(long, value_enum, default_value_t = ProtocolArg::Auto)]
+    protocol: ProtocolArg,
 
     /// Path for the local Unix socket streaming 6DoF + Face/Eye tracking JSON lines
     #[arg(long)]
@@ -782,6 +822,11 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let cfg = ServerConfig {
+        protocol: match args.protocol {
+            ProtocolArg::Auto => pico_connect_linux::headset::ProtocolMode::Auto,
+            ProtocolArg::Modern => pico_connect_linux::headset::ProtocolMode::Modern,
+            ProtocolArg::Connect10 => pico_connect_linux::headset::ProtocolMode::Connect10,
+        },
         service_id: format!("xre_{}", &Uuid::new_v4().to_string()[..8]),
         device_id: Uuid::new_v4().to_string(),
         device_name: args.name.unwrap_or_else(default_device_name),
@@ -815,6 +860,14 @@ async fn main() -> anyhow::Result<()> {
         },
         desktop_fps: args.desktop_fps,
         desktop_dynamic_resolution: args.desktop_dynamic_resolution,
+        desktop_clipboard: args.desktop_clipboard,
+        desktop_hdr: pico_connect_linux::desktop::hdr::DesktopHdr {
+            enabled: !args.no_desktop_hdr,
+            min_nits: args.desktop_hdr_min_nits,
+            max_nits: args.desktop_hdr_max_nits,
+            hdr10: !args.desktop_hdr_sdr,
+        }
+        .sanitized(),
         nvenc_vulkan_fallback: !args.no_nvenc_vulkan_fallback,
         qsv_color: pico_connect_linux::media::encoder::QsvColor {
             bt601: args.qsv_bt601,
@@ -823,6 +876,7 @@ async fn main() -> anyhow::Result<()> {
         },
         desktop_budget: Default::default(),
         desktop_bitrate_kbps: args.desktop_bitrate.clamp(5_000, pico_connect_linux::session::MAX_DESKTOP_BITRATE_KBPS),
+        desktop_bitrate_unlock: args.desktop_bitrate_unlock,
         vr_width: args.vr_width,
         vr_height: args.vr_height,
         vr_fps: args.vr_fps,
@@ -1058,6 +1112,33 @@ mod tests {
                 action: VirtualDisplayCmd::Create { resolution },
             }) => assert_eq!(resolution, "2560x1440"),
             other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clipboard_is_opt_in() {
+        assert!(
+            !Args::try_parse_from(["pico-connect-linux"])
+                .unwrap()
+                .desktop_clipboard
+        );
+        assert!(
+            Args::try_parse_from(["pico-connect-linux", "--desktop-clipboard"])
+                .unwrap()
+                .desktop_clipboard
+        );
+    }
+
+    #[test]
+    fn completions_generate_for_every_shell() {
+        let nu = Args::try_parse_from(["pico-connect-linux", "--completions", "nu"]).unwrap();
+        assert_eq!(nu.completions, Some(CompletionShellArg::Nushell));
+        for shell in CompletionShellArg::value_variants() {
+            let mut cmd = build_command(Locale::En);
+            let mut buf = Vec::new();
+            generate_completions(*shell, &mut cmd, &mut buf);
+            let script = String::from_utf8(buf).unwrap();
+            assert!(script.contains("pico-connect-linux"), "{shell:?}");
         }
     }
 
