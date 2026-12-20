@@ -25,7 +25,7 @@ use ashpd::desktop::input_capture::{
     CreateSessionOptions, EnableOptions, GetZonesOptions, InputCapture, ReleaseOptions,
     SetPointerBarriersOptions, StartOptions, Zones,
 };
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use reis::ei;
 use reis::event::{DeviceCapability, EiEvent};
 use tokio::sync::{broadcast, watch};
@@ -80,18 +80,6 @@ pub struct PchPortalHandle {
 }
 
 impl PchPortalHandle {
-    pub(crate) fn from_parts(
-        stop_tx: watch::Sender<bool>,
-        release_tx: tokio::sync::mpsc::Sender<()>,
-        alive: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            stop_tx,
-            release_tx,
-            alive,
-        }
-    }
-
     pub fn stop(&self) {
         let _ = self.stop_tx.send(true);
     }
@@ -116,6 +104,18 @@ impl Drop for AliveGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
+}
+
+/// Wait before the first InputCapture reconnect; doubles with every further attempt.
+const RECONNECT_BASE_DELAY: Duration = Duration::from_millis(350);
+/// Reconnects in a row before the barrier gives up.
+const MAX_RECONNECTS: u32 = 6;
+/// A session that stayed up this long resets the reconnect count.
+const RECONNECT_STABLE_AFTER: Duration = Duration::from_secs(30);
+
+/// Delay before reconnect `attempt` (counted from 0), or `None` once the attempts are used up.
+fn reconnect_delay(attempt: u32) -> Option<Duration> {
+    (attempt < MAX_RECONNECTS).then(|| RECONNECT_BASE_DELAY * 2u32.pow(attempt))
 }
 
 /// Start the native Wayland `org.freedesktop.portal.InputCapture` + `reis` EIS barrier loop.
@@ -148,30 +148,66 @@ pub fn spawn_wayland_pch_barrier(
                     &status,
                     "Requesting Wayland InputCapture portal permission...",
                 );
-                if let Err(e) = run_input_capture_loop(
-                    edge,
-                    cmd_tx,
-                    pch_input_tx,
-                    Arc::clone(&status),
-                    stop_rx,
-                    release_rx,
-                )
-                .await
-                {
-                    let msg = format!("{e:#}");
-                    if msg.contains("CreateSession failed") || super::niri::active() {
-                        info!(reason = %msg, "{}", crate::i18n::tr("Wayland InputCapture PCH unavailable", "Wayland InputCapture PCH 不可用"));
-                    } else {
-                        warn!(reason = %msg, "{}", crate::i18n::tr("Wayland InputCapture PCH stopped", "Wayland InputCapture PCH 已停止"));
+                let mut stop_rx = stop_rx;
+                let mut release_rx = release_rx;
+                // Reconnects since the last session that stayed up for a while.
+                let mut attempt: u32 = 0;
+                loop {
+                    let started = Instant::now();
+                    match run_input_capture_loop(
+                        edge,
+                        &cmd_tx,
+                        &pch_input_tx,
+                        &status,
+                        &mut stop_rx,
+                        &mut release_rx,
+                    )
+                    .await
+                    {
+                        Ok(true) => {
+                            if started.elapsed() >= RECONNECT_STABLE_AFTER {
+                                attempt = 0;
+                            }
+                        }
+                        Ok(false) => break,
+                        // The zones that made the old session fail may still be settling.
+                        Err(e) if attempt > 0 => {
+                            warn!(attempt, "re-opening Wayland InputCapture failed: {e:#}");
+                        }
+                        Err(e) => {
+                            warn!("Wayland InputCapture PCH stopped: {e:#}");
+                            set_portal_status(&status, format!("Inactive: {e}"));
+                            push_runtime_log(
+                                &Some(Arc::clone(&status)),
+                                format!("PCH edge input capture ended: {e}"),
+                            );
+                            return;
+                        }
                     }
-                    set_portal_status(&status, format!("Inactive: {e}"));
-                    push_runtime_log(
-                        &Some(Arc::clone(&status)),
-                        format!("PCH edge input capture ended: {e}"),
-                    );
-                } else {
-                    set_portal_status(&status, "Stopped");
+                    let Some(delay) = reconnect_delay(attempt) else {
+                        warn!(
+                            attempt,
+                            "Wayland InputCapture kept failing to re-arm, giving up"
+                        );
+                        set_portal_status(&status, "Inactive: InputCapture kept failing to re-arm");
+                        push_runtime_log(
+                            &Some(Arc::clone(&status)),
+                            "PCH edge input capture ended: re-arming kept failing",
+                        );
+                        return;
+                    };
+                    attempt += 1;
+                    set_portal_status(&status, "Reconnecting Wayland InputCapture...");
+                    // Compositors may publish another zone set as the output is positioned.
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {},
+                        _ = stop_rx.changed() => break,
+                    }
+                    if *stop_rx.borrow() {
+                        break;
+                    }
                 }
+                set_portal_status(&status, "Stopped");
             });
         });
 
@@ -186,7 +222,7 @@ pub fn spawn_wayland_pch_barrier(
     }
 }
 
-pub(crate) fn set_portal_status(status: &Arc<RwLock<RuntimeState>>, msg: impl Into<String>) {
+fn set_portal_status(status: &Arc<RwLock<RuntimeState>>, msg: impl Into<String>) {
     if let Ok(mut guard) = status.write() {
         guard.pch_portal_status = msg.into();
     }
@@ -295,14 +331,26 @@ fn edge_barriers(
     (barriers, barrier_edges)
 }
 
+async fn next_eis_capture_event(
+    events: &mut (impl Stream<Item = Result<EiEvent, reis::Error>> + Unpin),
+) -> Result<EiEvent> {
+    match events.next().await {
+        Some(Ok(EiEvent::Disconnected(_))) => anyhow::bail!("EIS disconnected"),
+        Some(Ok(event)) => Ok(event),
+        Some(Err(error)) => Err(error).context("EIS stream failed"),
+        // Some backends close the socket directly when they shut down.
+        None => anyhow::bail!("EIS stream ended"),
+    }
+}
+
 async fn run_input_capture_loop(
     edge: PchEdge,
-    cmd_tx: broadcast::Sender<TrackingControlCmd>,
-    pch_input_tx: broadcast::Sender<InputDeviceEvent>,
-    status: Arc<RwLock<RuntimeState>>,
-    mut stop_rx: watch::Receiver<bool>,
-    mut release_rx: tokio::sync::mpsc::Receiver<()>,
-) -> Result<()> {
+    cmd_tx: &broadcast::Sender<TrackingControlCmd>,
+    pch_input_tx: &broadcast::Sender<InputDeviceEvent>,
+    status: &Arc<RwLock<RuntimeState>>,
+    stop_rx: &mut watch::Receiver<bool>,
+    release_rx: &mut tokio::sync::mpsc::Receiver<()>,
+) -> Result<bool> {
     // Use a private session-bus connection. `InputCapture::new()` would use ashpd's process-wide
     // shared connection, and if this thread happened to create it, zbus would run that
     // connection's I/O on this thread's runtime: stopping the barrier would then break the
@@ -338,6 +386,8 @@ async fn run_input_capture_loop(
         Err(e) => return Err(e.into()),
     };
 
+    let mut closed_stream = session.receive_closed().await?;
+
     let zones = portal
         .zones(&session, GetZonesOptions::default())
         .await
@@ -363,7 +413,7 @@ async fn run_input_capture_loop(
         .context("SetPointerBarriers failed")?
         .response()?;
     if !barrier_resp.failed_barriers().is_empty() {
-        warn!(failed = ?barrier_resp.failed_barriers(), "{}", crate::i18n::tr("some InputCapture pointer barriers failed", "部分 InputCapture 指针屏障创建失败"));
+        warn!(failed = ?barrier_resp.failed_barriers(), "some InputCapture pointer barriers failed");
     }
 
     // Connect to KWin EIS (Emulated Input Server) socket
@@ -392,19 +442,23 @@ async fn run_input_capture_loop(
 
     let _ = cmd_tx.send(TrackingControlCmd::SetPchEnabled(true));
     set_portal_status(
-        &status,
+        status,
         format!(
             "Armed: {} (move back onto PC window or press Ctrl+Alt+Esc to return)",
             edge.label_en()
         ),
     );
     push_runtime_log(
-        &Some(Arc::clone(&status)),
+        &Some(Arc::clone(status)),
         format!("Wayland InputCapture PCH armed ({})", edge.label_en()),
     );
 
+    info!(?edge, "Wayland InputCapture PCH armed");
+
     let mut cmd_rx = cmd_tx.subscribe();
     let mut captured = false;
+    let mut reconnect = false;
+    let mut session_closed = false;
     let mut activation_id: Option<u32> = None;
     let mut last_release_at: Option<Instant> = None;
     let mut safe_return_pos: Option<(f64, f64)> = None;
@@ -451,9 +505,15 @@ async fn run_input_capture_loop(
                     break;
                 }
             }
+            closed = closed_stream.next() => {
+                session_closed = closed.is_some();
+                warn!("Wayland InputCapture session closed, reopening");
+                reconnect = true;
+                break;
+            }
             Ok(TrackingControlCmd::ReleasePchCapture { cursor_pos }) = cmd_rx.recv() => {
                 if captured {
-                    release_held_inputs(&pch_input_tx, &mut pressed_keys, &mut pressed_buttons);
+                    release_held_inputs(pch_input_tx, &mut pressed_keys, &mut pressed_buttons);
                     left_ctrl_down = false;
                     right_ctrl_down = false;
                     left_alt_down = false;
@@ -465,21 +525,26 @@ async fn run_input_capture_loop(
                     if let Some(pos) = cursor_pos.or(safe_return_pos) {
                         ropts = ropts.set_cursor_position(pos);
                     }
-                    if let Err(err) = portal.release(&session, ropts).await {
-                        warn!(%err, "{}", crate::i18n::tr("PCH capture release failed; withholding headset keyboard replay", "释放 PCH 输入捕获失败，暂不回放头显键盘事件"));
-                        continue;
+                    if let Err(e) = portal.release(&session, ropts).await {
+                        // Usually the compositor already ended this activation: count the pointer
+                        // as released and reopen only if the session cannot be armed again.
+                        warn!("failed to release the Wayland pointer: {e}");
+                        if let Err(e) = portal.enable(&session, EnableOptions::default()).await {
+                            warn!("failed to re-enable InputCapture after release, reopening: {e}");
+                            captured = false;
+                            reconnect = true;
+                            break;
+                        }
                     }
                     captured = false;
                     last_release_at = Some(Instant::now());
-                    set_portal_status(&status, format!("Armed: {}", edge.label_en()));
-                    info!(?cursor_pos, "{}", crate::i18n::tr("HMD returned cursor focus -> released Wayland InputCapture back to Linux desktop", "头显交还光标焦点 -> 已释放 Wayland InputCapture 回 Linux 桌面"));
-                    // Acknowledge the completed release before replaying headset IME input.
-                    let _ = cmd_tx.send(TrackingControlCmd::SetPchActive { active: false, show_cursor: false });
+                    set_portal_status(status, format!("Armed: {}", edge.label_en()));
+                    info!(?cursor_pos, "HMD returned cursor focus -> released Wayland InputCapture back to Linux desktop");
                 }
             }
             Some(()) = release_rx.recv() => {
                 if captured {
-                    release_held_inputs(&pch_input_tx, &mut pressed_keys, &mut pressed_buttons);
+                    release_held_inputs(pch_input_tx, &mut pressed_keys, &mut pressed_buttons);
                     left_ctrl_down = false;
                     right_ctrl_down = false;
                     left_alt_down = false;
@@ -495,7 +560,7 @@ async fn run_input_capture_loop(
                     captured = false;
                     last_release_at = Some(Instant::now());
                     let _ = cmd_tx.send(TrackingControlCmd::SetPchActive { active: false, show_cursor: false });
-                    set_portal_status(&status, format!("Armed: {}", edge.label_en()));
+                    set_portal_status(status, format!("Armed: {}", edge.label_en()));
                 }
             }
             Some(act) = activated_stream.next() => {
@@ -503,12 +568,13 @@ async fn run_input_capture_loop(
                 // Do not trap the user's cursor on the Linux desktop if no HMD is actively connected,
                 // if a KDE/Wayland portal dialog (e.g. virtual display authorization) is open,
                 // or during the brief post-release cooldown window (prevents immediate edge bounce-back).
-                let (hmd_connected, portal_dialog_active) = status
+                // A headset without PCH (PICO Connect 10.6, or PCH off) leaves the cursor where it is.
+                let (hmd_connected, pch_available, portal_dialog_active) = status
                     .read()
-                    .map(|s| (s.desktop_peer().is_some_and(|p| p.supports_pch()), s.portal_dialog_active))
-                    .unwrap_or((false, false));
+                    .map(|s| (s.connected_peer.is_some(), s.pch_available, s.portal_dialog_active()))
+                    .unwrap_or((false, false, false));
                 let in_cooldown = last_release_at.is_some_and(|t| t.elapsed() < REENTRY_COOLDOWN);
-                if !hmd_connected || portal_dialog_active || in_cooldown {
+                if !hmd_connected || !pch_available || portal_dialog_active || in_cooldown {
                     let mut ropts = ReleaseOptions::default();
                     if let Some(aid) = activation_id {
                         ropts = ropts.set_activation_id(aid);
@@ -640,12 +706,12 @@ async fn run_input_capture_loop(
                     pos_x: exit_x,
                     pos_y: exit_y,
                 });
-                set_portal_status(&status, "Active: cursor inside PICO HMD (move back onto PC window or press Ctrl+Alt+Esc to return)");
-                info!(aid = ?activation_id, edge = ?active_edge, display_id = exit_display_id, exit_x, exit_y, pos = ?act.cursor_position(), "{}", crate::i18n::tr("PCH edge barrier triggered -> cursor entered HMD", "触发 PCH 边缘屏障 -> 光标已进入头显"));
+                set_portal_status(status, "Active: cursor inside PICO HMD (move back onto PC window or press Ctrl+Alt+Esc to return)");
+                info!(aid = ?activation_id, edge = ?active_edge, display_id = exit_display_id, exit_x, exit_y, pos = ?act.cursor_position(), "PCH edge barrier triggered -> cursor entered HMD");
             }
             Some(_deact) = deactivated_stream.next() => {
                 if captured {
-                    release_held_inputs(&pch_input_tx, &mut pressed_keys, &mut pressed_buttons);
+                    release_held_inputs(pch_input_tx, &mut pressed_keys, &mut pressed_buttons);
                     captured = false;
                     left_ctrl_down = false;
                     right_ctrl_down = false;
@@ -653,12 +719,12 @@ async fn run_input_capture_loop(
                     right_alt_down = false;
                     last_release_at = Some(Instant::now());
                     let _ = cmd_tx.send(TrackingControlCmd::SetPchActive { active: false, show_cursor: false });
-                    set_portal_status(&status, format!("Armed: {}", edge.label_en()));
+                    set_portal_status(status, format!("Armed: {}", edge.label_en()));
                 }
             }
             Some(_dis) = disabled_stream.next() => {
                 if captured {
-                    release_held_inputs(&pch_input_tx, &mut pressed_keys, &mut pressed_buttons);
+                    release_held_inputs(pch_input_tx, &mut pressed_keys, &mut pressed_buttons);
                     captured = false;
                     left_ctrl_down = false;
                     right_ctrl_down = false;
@@ -666,18 +732,18 @@ async fn run_input_capture_loop(
                     right_alt_down = false;
                     let _ = cmd_tx.send(TrackingControlCmd::SetPchActive { active: false, show_cursor: false });
                 }
-                warn!("{}", crate::i18n::tr("Wayland InputCapture session was disabled by compositor; attempting to re-enable", "Wayland InputCapture 会话被合成器禁用；正在尝试重新启用"));
+                warn!("Wayland InputCapture session was disabled by compositor; attempting to re-enable");
                 if let Err(e) = portal.enable(&session, EnableOptions::default()).await {
-                    warn!(err = %e, "{}", crate::i18n::tr("failed to re-enable InputCapture after Disabled signal", "收到 Disabled 信号后重新启用 InputCapture 失败"));
-                    set_portal_status(&status, format!("Disabled by compositor: {e}"));
+                    warn!("failed to re-enable InputCapture after Disabled signal, reopening: {e}");
+                    reconnect = true;
                     break;
                 }
-                set_portal_status(&status, format!("Armed: {}", edge.label_en()));
-                info!("{}", crate::i18n::tr("re-enabled Wayland InputCapture barriers after Disabled signal", "收到 Disabled 信号后已重新启用 Wayland InputCapture 屏障"));
+                set_portal_status(status, format!("Armed: {}", edge.label_en()));
+                info!("re-enabled Wayland InputCapture barriers after Disabled signal");
             }
             Some(_zc) = zones_changed_stream.next() => {
                 if captured {
-                    release_held_inputs(&pch_input_tx, &mut pressed_keys, &mut pressed_buttons);
+                    release_held_inputs(pch_input_tx, &mut pressed_keys, &mut pressed_buttons);
                     captured = false;
                     left_ctrl_down = false;
                     right_ctrl_down = false;
@@ -688,40 +754,52 @@ async fn run_input_capture_loop(
                 // A virtual output that grew to its stream's size may touch another again; if
                 // this moves outputs, the zones change once more and the barriers follow.
                 let _ = tokio::task::spawn_blocking(arrange_virtual_outputs).await;
-                if let Ok(req) = portal.zones(&session, GetZonesOptions::default()).await
-                    && let Ok(new_zones) = req.response() {
-                        let (new_barriers, new_edges) = build_edge_barriers(&new_zones, edge);
-                        if !new_barriers.is_empty() {
-                            barrier_edges = new_edges;
-                            match portal
-                                .set_pointer_barriers(
-                                    &session,
-                                    &new_barriers,
-                                    new_zones.zone_set(),
-                                    SetPointerBarriersOptions::default(),
-                                )
-                                .await
-                            {
-                                Ok(req) => {
-                                    if let Ok(resp) = req.response()
-                                        && !resp.failed_barriers().is_empty() {
-                                            warn!(failed = ?resp.failed_barriers(), "{}", crate::i18n::tr("some updated InputCapture barriers failed", "部分更新后的 InputCapture 屏障创建失败"));
-                                        }
-                                    if let Err(e) = portal.enable(&session, EnableOptions::default()).await {
-                                        warn!(err = %e, "{}", crate::i18n::tr("failed to re-enable InputCapture after ZonesChanged", "ZonesChanged 后重新启用 InputCapture 失败"));
-                                        set_portal_status(&status, format!("Failed to re-arm barriers: {e}"));
-                                        break;
-                                    } else {
-                                        set_portal_status(&status, format!("Armed: {}", edge.label_en()));
-                                        debug!("{}", crate::i18n::tr("updated and re-enabled InputCapture pointer barriers after monitor layout change", "显示器布局变化后已更新并重新启用 InputCapture 指针屏障"));
-                                    }
-                                }
-                                Err(e) => warn!(err = %e, "{}", crate::i18n::tr("SetPointerBarriers after ZonesChanged failed", "ZonesChanged 后调用 SetPointerBarriers 失败")),
-                            }
-                        }
+                let rearm = async {
+                    let new_zones = portal
+                        .zones(&session, GetZonesOptions::default())
+                        .await?
+                        .response()?;
+                    let (new_barriers, new_edges) = build_edge_barriers(&new_zones, edge);
+                    if new_barriers.is_empty() {
+                        return Ok(new_edges);
                     }
+                    let resp = portal
+                        .set_pointer_barriers(
+                            &session,
+                            &new_barriers,
+                            new_zones.zone_set(),
+                            SetPointerBarriersOptions::default(),
+                        )
+                        .await?
+                        .response()?;
+                    if resp.failed_barriers().len() == new_barriers.len() {
+                        return Ok(Default::default());
+                    }
+                    if !resp.failed_barriers().is_empty() {
+                        warn!(failed = ?resp.failed_barriers(), "some updated InputCapture barriers failed");
+                    }
+                    portal.enable(&session, EnableOptions::default()).await?;
+                    Ok::<_, ashpd::Error>(new_edges)
+                }
+                .await;
+                match rearm {
+                    Ok(new_edges) if !new_edges.is_empty() => {
+                        barrier_edges = new_edges;
+                        set_portal_status(status, format!("Armed: {}", edge.label_en()));
+                        debug!("updated and re-enabled Wayland InputCapture pointer barriers after monitor layout change");
+                    }
+                    Ok(_) => {
+                        reconnect = true;
+                        break;
+                    }
+                    Err(e) => {
+                        warn!("InputCapture re-arm after ZonesChanged failed, reopening session: {e}");
+                        reconnect = true;
+                        break;
+                    }
+                }
             }
-            Some(item) = ei_stream.next() => {
+            item = next_eis_capture_event(&mut ei_stream) => {
                 match item {
                     Ok(EiEvent::SeatAdded(ev)) => {
                         ev.seat.bind_capabilities(
@@ -769,7 +847,7 @@ async fn run_input_capture_loop(
                             state = ?b.state,
                             down,
                             pico_btn = ?pico_btn,
-                            "{}", crate::i18n::tr("PCH mouse button -> HMD", "向头显发送 PCH 鼠标按键事件")
+                            "PCH mouse button -> HMD"
                         );
                         if let Some(keycode) = pico_btn {
                             if down {
@@ -832,7 +910,7 @@ async fn run_input_capture_loop(
                             && (left_ctrl_down || right_ctrl_down)
                             && (left_alt_down || right_alt_down)
                         {
-                            release_held_inputs(&pch_input_tx, &mut pressed_keys, &mut pressed_buttons);
+                            release_held_inputs(pch_input_tx, &mut pressed_keys, &mut pressed_buttons);
                             left_ctrl_down = false;
                             right_ctrl_down = false;
                             left_alt_down = false;
@@ -848,8 +926,8 @@ async fn run_input_capture_loop(
                             captured = false;
                             last_release_at = Some(Instant::now());
                             let _ = cmd_tx.send(TrackingControlCmd::SetPchActive { active: false, show_cursor: false });
-                            set_portal_status(&status, format!("Armed: {}", edge.label_en()));
-                            info!("{}", crate::i18n::tr("Ctrl+Alt+Esc emergency release pressed -> cursor returned to Linux desktop", "按下 Ctrl+Alt+Esc 紧急释放快捷键 -> 光标已返回 Linux 桌面"));
+                            set_portal_status(status, format!("Armed: {}", edge.label_en()));
+                            info!("Ctrl+Alt+Esc emergency release pressed -> cursor returned to Linux desktop");
                             continue;
                         }
                         if down {
@@ -865,9 +943,9 @@ async fn run_input_capture_loop(
                             absolute: None,
                         });
                     }
-                    Ok(EiEvent::Disconnected(_)) => break,
-                    Err(e) => {
-                        debug!("{}", crate::tr_fmt!("EIS stream error: {e:?}", "EIS 流错误：{e:?}"));
+                    Err(error) => {
+                        warn!("Wayland InputCapture {error:#}, reopening session");
+                        reconnect = true;
                         break;
                     }
                     _ => {}
@@ -876,24 +954,51 @@ async fn run_input_capture_loop(
         }
     }
 
-    if captured {
-        let mut ropts = ReleaseOptions::default();
-        if let Some(aid) = activation_id {
-            ropts = ropts.set_activation_id(aid);
-        }
-        let _ = portal.release(&session, ropts).await;
-    }
+    release_held_inputs(pch_input_tx, &mut pressed_keys, &mut pressed_buttons);
     let _ = cmd_tx.send(TrackingControlCmd::SetPchActive {
         active: false,
         show_cursor: false,
     });
-    let _ = session.close().await;
-    Ok(())
+    if !session_closed {
+        let cleanup = async {
+            if captured {
+                let mut ropts = ReleaseOptions::default();
+                if let Some(aid) = activation_id {
+                    ropts = ropts.set_activation_id(aid);
+                }
+                let _ = portal.release(&session, ropts).await;
+            }
+            let _ = session.close().await;
+        };
+        if reconnect {
+            // A vanished backend may never answer cleanup of the old session.
+            if tokio::time::timeout(Duration::from_secs(1), cleanup)
+                .await
+                .is_err()
+            {
+                debug!("timed out cleaning up closed InputCapture transport");
+            }
+        } else {
+            cleanup.await;
+        }
+    }
+    Ok(reconnect)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn eis_eof_keeps_the_capture_select_arm_enabled() {
+        let mut events = futures_util::stream::empty();
+        tokio::select! {
+            item = next_eis_capture_event(&mut events) => {
+                assert_eq!(item.unwrap_err().to_string(), "EIS stream ended");
+            }
+            else => panic!("EOF disabled the InputCapture event arm"),
+        }
+    }
 
     fn rect(x: i32, y: i32, width: i32, height: i32) -> LogicalMonitorRect {
         LogicalMonitorRect {
@@ -943,6 +1048,17 @@ mod tests {
         let all = vec![PchEdge::Left, PchEdge::Right, PchEdge::Top, PchEdge::Bottom];
         assert_eq!((a, b), (all.clone(), all));
         assert_eq!(got.len(), 9);
+    }
+
+    #[test]
+    fn reconnects_back_off_and_stop() {
+        assert_eq!(reconnect_delay(0), Some(RECONNECT_BASE_DELAY));
+        assert_eq!(reconnect_delay(1), Some(RECONNECT_BASE_DELAY * 2));
+        assert_eq!(
+            reconnect_delay(MAX_RECONNECTS - 1),
+            Some(RECONNECT_BASE_DELAY * 32)
+        );
+        assert_eq!(reconnect_delay(MAX_RECONNECTS), None);
     }
 
     #[test]
