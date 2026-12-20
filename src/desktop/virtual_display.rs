@@ -9,10 +9,9 @@
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use ashpd::desktop::screencast::{
@@ -20,13 +19,16 @@ use ashpd::desktop::screencast::{
     StartCastOptions,
 };
 use ashpd::desktop::{CreateSessionOptions, PersistMode, Session};
-use tokio::sync::{Mutex, Notify, watch};
+use tokio::sync::{Mutex, Notify, OnceCell, broadcast, watch};
 use tracing::{info, warn};
 
 use crate::desktop::display::{
-    LogicalMonitorRect, detect_displays, detect_logical_rects, detect_virtual_output_rects, isolate_virtual_output,
+    LogicalMonitorRect, detect_logical_rects, detect_virtual_output_rects, isolate_virtual_output,
 };
+use crate::desktop::hyprland;
+use crate::desktop::wayfire::{self, HeadlessOutput, OutputRegistry};
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, DisplayType, Resolution};
+use crate::runtime::{PortalDialogGuard, RuntimeState, TrackingControlCmd};
 
 /// Pixel margins to crop from a combined workspace PipeWire stream (GStreamer `videocrop`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,57 +49,51 @@ impl PipeWireCrop {
 /// Each GStreamer `pipewiresrc` process MUST receive its own exclusive `pw_fd`
 /// (a PipeWire remote fd is a stateful client Unix socket and cannot be shared).
 pub struct PipeWireSource {
+    /// A node number may be reused immediately after a portal restart.
+    pub(super) physical_session: Option<Arc<()>>,
     pub node_id: u32,
-    pub(super) physical_generation: Option<u64>,
     pub pw_fd: Option<OwnedFd>,
     pub crop: Option<PipeWireCrop>,
     /// Native (or post-crop) pixel dimensions `(width, height)` of this stream if known.
     pub capture_size: Option<(u32, u32)>,
 }
 
-/// Screencopy target for a niri-managed virtual DRM output (e.g. `Virtual-1` via `vkms`).
-#[derive(Debug, Clone)]
-pub struct VirtualCaptureTarget {
-    pub output_name: String,
-    pub width: u32,
-    pub height: u32,
-}
-
-enum ActiveVirtualBackend {
-    Portal {
-        proxy: Screencast,
-        session: Session<Screencast>,
-    },
-    NiriDrmVirtual {
-        output_name: String,
-    },
-}
-
 pub struct ActiveVirtualDisplay {
     pub display_id: String,
     pub pipewire_node_id: u32,
     pub info: DisplayInfo,
-    backend: Option<ActiveVirtualBackend>,
+    // Holding the portal proxy & session keeps the KWin virtual display alive until closed
+    // and lets us call `open_pipe_wire_remote` fresh for every GStreamer pipeline spawn.
+    proxy: Option<Arc<Screencast>>,
+    session: Option<Arc<Session<Screencast>>>,
+    /// Hyprland headless output name (`pico-v1`, ...) to remove when this display closes.
+    hyprland_output: Option<String>,
+    wayfire_output: Option<HeadlessOutput>,
+}
+
+/// What `reopen_physical` did about a failed physical-monitor ScreenCast session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PhysicalReopen {
+    /// This call closed the failed session and a new one is active.
+    Reopened,
+    /// Another stream already replaced the failed session; nothing was closed.
+    AlreadyReplaced,
+    /// No session is active afterwards.
+    Failed,
+}
+
+impl PhysicalReopen {
+    /// Whether a physical session is active, so the stream can open its source again.
+    pub(super) fn is_active(self) -> bool {
+        self != Self::Failed
+    }
 }
 
 /// `(PipeWire node_id, optional workspace crop, native/cropped size)` of one mapped display.
 type NodeMapping = (u32, Option<PipeWireCrop>, Option<(u32, u32)>);
 
-// If a benchmark is cancelled while the screen picker is visible, close its
-// session as well. The portal library does not close sessions on Drop.
-struct PendingPortal(Option<Session<Screencast>>);
-impl Drop for PendingPortal {
-    fn drop(&mut self) {
-        if let Some(session) = self.0.take()
-            && let Ok(rt) = tokio::runtime::Handle::try_current()
-        {
-            rt.spawn(async move { let _ = session.close().await; });
-        }
-    }
-}
-
 struct PhysicalPortalState {
-    temporary: bool,
+    identity: Arc<()>,
     proxy: Screencast,
     session: Session<Screencast>,
     /// Mapped `display_id` -> `(PipeWire node_id, optional workspace crop, native/cropped size)`.
@@ -109,21 +105,20 @@ struct PhysicalPortalState {
     displays: Vec<DisplayInfo>,
 }
 
-/// Default maximum number of virtual displays allowed per session / CLI invocation.
-pub const DEFAULT_MAX_VIRTUAL_DISPLAYS: usize = 3;
-
 #[derive(Clone)]
 pub struct VirtualDisplayManager {
     inner: Arc<Mutex<HashMap<String, ActiveVirtualDisplay>>>,
-    targets: Arc<std::sync::RwLock<HashMap<String, VirtualCaptureTarget>>>,
     physical: Arc<Mutex<Option<PhysicalPortalState>>>,
-    physical_request: Arc<Mutex<()>>,
-    physical_generation: Arc<AtomicU64>,
+    physical_reopen: Arc<Mutex<()>>,
     physical_in_flight: Arc<AtomicBool>,
     physical_notify: Arc<Notify>,
-    niri_create_lock: Arc<Mutex<()>>,
-    create_lock: Arc<Mutex<()>>,
-    max_displays: Arc<AtomicUsize>,
+    wayfire_capture: Arc<Mutex<()>>,
+    wayfire_virtual_creation: Arc<Mutex<()>>,
+    wayfire_outputs: Arc<OnceCell<Arc<OutputRegistry>>>,
+    portal_input: Option<(
+        Arc<RwLock<RuntimeState>>,
+        broadcast::Sender<TrackingControlCmd>,
+    )>,
     next_id: Arc<AtomicU64>,
     /// Physical display ids shared in the ScreenCast dialog; `None` while unknown (no session
     /// yet, or a compositor whose streams cannot be matched to monitors).
@@ -134,15 +129,14 @@ impl Default for VirtualDisplayManager {
     fn default() -> Self {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
-            targets: Arc::new(std::sync::RwLock::new(HashMap::new())),
             physical: Arc::new(Mutex::new(None)),
-            physical_request: Arc::new(Mutex::new(())),
-            physical_generation: Arc::new(AtomicU64::new(0)),
+            physical_reopen: Arc::new(Mutex::new(())),
             physical_in_flight: Arc::new(AtomicBool::new(false)),
             physical_notify: Arc::new(Notify::new()),
-            niri_create_lock: Arc::new(Mutex::new(())),
-            create_lock: Arc::new(Mutex::new(())),
-            max_displays: Arc::new(AtomicUsize::new(DEFAULT_MAX_VIRTUAL_DISPLAYS)),
+            wayfire_capture: Arc::new(Mutex::new(())),
+            wayfire_virtual_creation: Arc::new(Mutex::new(())),
+            wayfire_outputs: Arc::new(OnceCell::new()),
+            portal_input: None,
             shared: Arc::new(watch::channel(None).0),
             next_id: Arc::new(AtomicU64::new(1)),
         }
@@ -178,18 +172,7 @@ fn save_restore_token(token: &str) {
         if let Some(parent) = p.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let tmp = p.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| -> std::io::Result<()> {
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-            file.write_all(token.as_bytes())?;
-            std::fs::rename(&tmp, &p)
-        })();
-        if let Err(e) = result {
-            let _ = std::fs::remove_file(&tmp);
-            warn!(err = %e, "{}", crate::i18n::tr("could not persist ScreenCast restore token", "无法保存 ScreenCast 授权恢复令牌"));
-        }
+        let _ = std::fs::write(p, token);
     }
 }
 
@@ -198,75 +181,131 @@ impl VirtualDisplayManager {
         Self::default()
     }
 
-    pub fn with_max_displays(max_displays: usize) -> Self {
-        let mgr = Self::default();
-        mgr.set_max_displays(max_displays);
-        mgr
-    }
-
-    pub fn set_max_displays(&self, max_displays: usize) {
-        self.max_displays
-            .store(max_displays.clamp(1, 31), Ordering::Release);
-    }
-
-    pub fn max_displays(&self) -> usize {
-        self.max_displays.load(Ordering::Acquire).clamp(1, 31)
-    }
-
-    /// Whether virtual display creation on the current desktop may show a desktop dialog
-    /// (ScreenCast portal on KDE/GNOME, or `pkexec` on niri when `vkms` / configfs outputs must be created).
-    pub fn needs_dialog_for_virtual() -> bool {
-        Self::needs_dialog_for_outputs(&[])
-    }
-
-    /// Instance-aware check that accounts for `Virtual-*` outputs already managed by this manager.
-    pub fn needs_dialog(&self) -> bool {
-        let managed = self.managed_output_names();
-        Self::needs_dialog_for_outputs(&managed)
-    }
-
-    fn needs_dialog_for_outputs(managed_outputs: &[String]) -> bool {
-        if !super::niri::active() {
-            return true;
+    pub(crate) fn with_portal_input(
+        status: Arc<RwLock<RuntimeState>>,
+        commands: broadcast::Sender<TrackingControlCmd>,
+    ) -> Self {
+        Self {
+            portal_input: Some((status, commands)),
+            ..Self::default()
         }
-        let is_non_root = unsafe { libc::geteuid() } != 0;
-        is_non_root
-            && super::niri::find_available_virtual_output(managed_outputs).is_none()
-            && (!std::path::Path::new("/sys/module/vkms").exists()
-                || !std::path::Path::new("/sys/kernel/config/vkms/pico").exists())
     }
 
-    /// Create a virtual monitor.
-    ///
-    /// On niri (which does not implement `org.gnome.Mutter.ScreenCast.Session.RecordVirtual`),
-    /// uses a niri-controlled `Virtual-*` DRM output (via `vkms`) so niri manages its layout,
-    /// windows, screencopy capture, and virtual pointer input natively.
-    /// Elsewhere (KDE Plasma 6, GNOME), uses `org.freedesktop.portal.ScreenCast` (`SourceType::Virtual`).
+    /// Hold off new PCH edge captures while a portal request runs; with `release_pch`, also
+    /// hand an active PCH session back to the desktop so the user can use the picker.
+    fn portal_dialog(&self, release_pch: bool) -> Option<PortalDialogGuard> {
+        self.portal_input.as_ref().map(|(status, commands)| {
+            let guard = PortalDialogGuard::new(Some(Arc::clone(status)));
+            if release_pch {
+                let _ = commands.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None });
+            }
+            guard
+        })
+    }
+
+    async fn wayfire_output_registry(&self) -> Result<&Arc<OutputRegistry>> {
+        self.wayfire_outputs.get_or_try_init(OutputRegistry::open).await
+    }
+
+    pub(crate) async fn clean_up_wayfire_outputs(&self) {
+        if wayfire::is_wayfire()
+            && let Err(error) = self.wayfire_output_registry().await
+        {
+            warn!(%error, "could not clean up Wayfire virtual outputs");
+        }
+    }
+
+    /// Create a compositor-owned virtual output and keep its capture or IPC handle alive.
     pub async fn create_virtual_display(
         &self,
         width: u32,
         height: u32,
         fps: u32,
     ) -> Result<(DisplayInfo, Option<u32>)> {
-        let (width, height, fps) = validate_virtual_mode(width, height, fps)?;
-        let _creation = self.create_lock.lock().await;
-        let current_count = self.inner.lock().await.len();
-        let max = self.max_displays();
-        anyhow::ensure!(
-            current_count < max,
-            "virtual display limit reached ({current_count}/{max}); raise with --max-virtual-displays"
-        );
-
         let idx = self.next_id.fetch_add(1, Ordering::Relaxed);
         let display_id = (1000 + idx).to_string();
-
-        if super::niri::active() {
-            return self
-                .create_niri_virtual_display(&display_id, width, height, fps)
-                .await;
+        if wayfire::is_wayfire() {
+            let _creation = self.wayfire_virtual_creation.lock().await;
+            let registry = self.wayfire_output_registry().await?;
+            let (output, info) =
+                HeadlessOutput::create(registry.clone(), display_id.clone(), width, height).await?;
+            info!(id = %display_id, output = %info.display_name, "created Wayfire virtual display");
+            self.inner.lock().await.insert(
+                display_id.clone(),
+                ActiveVirtualDisplay {
+                    display_id,
+                    pipewire_node_id: 0,
+                    info: info.clone(),
+                    proxy: None,
+                    session: None,
+                    hyprland_output: None,
+                    wayfire_output: Some(output),
+                },
+            );
+            return Ok((info, None));
         }
 
         let outputs_before = layout_outputs().await;
+
+        // On Hyprland, create a real headless output directly via `hyprctl` and capture it
+        // via wlr-screencopy (`wf-recorder -o pico-vN`), bypassing xdg-desktop-portal-hyprland
+        // and hyprland-preview-share-picker (which panics on headless outputs).
+        if hyprland::active() {
+            let output_name = format!("{}{idx}", hyprland::VIRTUAL_PREFIX);
+            let mon = hyprland::create_headless_output(&output_name, width, height, fps)?;
+            let (sw, sh) = mon
+                .as_ref()
+                .map(|m| (m.width, m.height))
+                .unwrap_or((width as i32, height as i32));
+            let (ox, oy) = mon.as_ref().map(|m| (m.x, m.y)).unwrap_or((1920, 0));
+            // Physical pixels: the headset multiplies by `scale`, so keep it 1.0.
+            let scale = 1.0;
+            let info = DisplayInfo {
+                display_id: display_id.clone(),
+                display_type: DisplayType::KDisplayTypePicoVirtual as i32,
+                display_name: output_name.clone(),
+                refresh_rate_khz: fps.max(60) as i32 * 1000,
+                main_display: false,
+                connected: true,
+                capturable: Some(true),
+                origin_x: ox as f32,
+                origin_y: oy as f32,
+                current_resolution: Some(Resolution {
+                    width: sw.max(320) as f32,
+                    height: sh.max(240) as f32,
+                    scale,
+                }),
+                resolution_list: vec![Resolution {
+                    width: sw.max(320) as f32,
+                    height: sh.max(240) as f32,
+                    scale,
+                }],
+                rotation_clockwise_degree: 0,
+            };
+            info!(
+                id = %display_id,
+                output = %output_name,
+                w = sw,
+                h = sh,
+                x = ox,
+                y = oy,
+                "created Hyprland headless virtual display"
+            );
+            self.inner.lock().await.insert(
+                display_id.clone(),
+                ActiveVirtualDisplay {
+                    display_id,
+                    pipewire_node_id: 0,
+                    info: info.clone(),
+                    proxy: None,
+                    session: None,
+                    hyprland_output: Some(output_name),
+                    wayfire_output: None,
+                },
+            );
+            return Ok((info, None));
+        }
+
         match self
             .try_create_portal_virtual(&display_id, width, height, fps)
             .await
@@ -292,8 +331,7 @@ impl VirtualDisplayManager {
                     node_id,
                     w = info.current_resolution.as_ref().map(|r| r.width).unwrap_or(width as f32),
                     h = info.current_resolution.as_ref().map(|r| r.height).unwrap_or(height as f32),
-                    "{}",
-                    crate::i18n::tr("created native Wayland/KDE virtual display via ScreenCast portal", "已通过 ScreenCast 门户创建原生 Wayland/KDE 虚拟显示器")
+                    "created native Wayland/KDE virtual display via ScreenCast portal"
                 );
                 self.inner.lock().await.insert(
                     display_id.clone(),
@@ -301,439 +339,19 @@ impl VirtualDisplayManager {
                         display_id,
                         pipewire_node_id: node_id,
                         info: info.clone(),
-                        backend: Some(ActiveVirtualBackend::Portal { proxy, session }),
+                        proxy: Some(Arc::new(proxy)),
+                        session: Some(Arc::new(session)),
+                        hyprland_output: None,
+                        wayfire_output: None,
                     },
                 );
                 Ok((info, Some(node_id)))
             }
             Err(e) => {
-                warn!(err = %e, "{}", crate::i18n::tr("ScreenCast virtual display creation failed or rejected by user", "ScreenCast 虚拟显示器创建失败或被用户拒绝"));
+                warn!("ScreenCast virtual display creation failed or rejected by user: {e}");
                 Err(e)
             }
         }
-    }
-
-    fn ensure_niri_virtual_output_blocking(
-        exclude: &[String],
-        connector_count: usize,
-    ) -> Result<String> {
-        if let Some(name) = super::niri::find_available_virtual_output(exclude) {
-            return Ok(name);
-        }
-        let before_virtuals: Vec<String> = super::niri::list_virtual_outputs()
-            .into_iter()
-            .map(|(n, _)| n)
-            .collect();
-
-        let need_vkms_setup = !std::path::Path::new("/sys/module/vkms").exists()
-            || !std::path::Path::new("/sys/kernel/config/vkms/pico").exists();
-        if need_vkms_setup {
-            let max_idx = connector_count.clamp(1, 31) - 1;
-            let script = format!(
-                r#"
-set -e
-if [ ! -d /sys/module/vkms ]; then
-  modprobe vkms create_default_dev=0 2>/dev/null || modprobe vkms
-  i=0
-  while [ ! -d /sys/kernel/config/vkms ] && [ "$i" -lt 20 ]; do
-    sleep 0.05
-    i=$((i + 1))
-  done
-fi
-if [ -d /sys/kernel/config/vkms ] && [ ! -d /sys/kernel/config/vkms/pico ]; then
-  DEV=/sys/kernel/config/vkms/pico
-  mkdir -p "$DEV"
-  i=0
-  while [ "$i" -le {max_idx} ]; do
-    n=$((i + 1))
-    st=1
-    for p in /sys/class/drm/card*-Virtual-"$n"/status; do
-      if [ -e "$p" ]; then st=2; break; fi
-    done
-    mkdir -p "$DEV/crtcs/crtc$i"
-    mkdir -p "$DEV/planes/primary$i"
-    echo 1 > "$DEV/planes/primary$i/type"
-    ln -s "$DEV/crtcs/crtc$i" "$DEV/planes/primary$i/possible_crtcs/crtc$i"
-    mkdir -p "$DEV/planes/cursor$i"
-    echo 2 > "$DEV/planes/cursor$i/type"
-    ln -s "$DEV/crtcs/crtc$i" "$DEV/planes/cursor$i/possible_crtcs/crtc$i"
-    mkdir -p "$DEV/encoders/enc$i"
-    ln -s "$DEV/crtcs/crtc$i" "$DEV/encoders/enc$i/possible_crtcs/crtc$i"
-    mkdir -p "$DEV/connectors/conn$i"
-    echo "$st" > "$DEV/connectors/conn$i/status"
-    ln -s "$DEV/encoders/enc$i" "$DEV/connectors/conn$i/possible_encoders/enc$i"
-    i=$((i + 1))
-  done
-  echo 1 > "$DEV/enabled"
-fi
-"#
-            );
-            let is_root = unsafe { libc::geteuid() } == 0;
-            let status = if is_root {
-                Command::new("sh").args(["-c", &script]).status()
-            } else {
-                Command::new("pkexec").args(["sh", "-c", &script]).status()
-            };
-            if let Ok(st) = status
-                && st.success()
-            {
-                let deadline = Instant::now() + Duration::from_secs(3);
-                while Instant::now() < deadline {
-                    if let Some(chosen) = super::niri::find_available_virtual_output(exclude) {
-                        // Niri may auto-enable newly connected Virtual-* outputs; disable any
-                        // extra ones that were not requested so they stay idle until needed.
-                        for (vname, is_enabled) in super::niri::list_virtual_outputs() {
-                            if is_enabled
-                                && vname != chosen
-                                && !before_virtuals.contains(&vname)
-                                && !exclude.contains(&vname)
-                            {
-                                let _ = super::niri::set_virtual_output_enabled(
-                                    &vname, false, 0, 0, 0, None,
-                                );
-                            }
-                        }
-                        return Ok(chosen);
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-            }
-        }
-        super::niri::find_available_virtual_output(exclude).ok_or_else(|| {
-            anyhow::anyhow!(
-                "no Virtual-* output available in niri; load `vkms` and ensure /sys/kernel/config/vkms is available so niri can provide multiple virtual displays"
-            )
-        })
-    }
-
-    async fn enable_niri_virtual_output_right(
-        output_name: &str,
-        width: u32,
-        height: u32,
-        fps: u32,
-    ) -> Result<f32> {
-        let out_for_pos = output_name.to_string();
-        let existing = tokio::task::spawn_blocking(detect_displays)
-            .await
-            .unwrap_or_default();
-        let origin_x = existing
-            .iter()
-            .filter(|d| d.display_name != out_for_pos)
-            .filter_map(|d| {
-                d.current_resolution
-                    .as_ref()
-                    .map(|r| d.origin_x + r.width)
-            })
-            .fold(0.0_f32, f32::max);
-
-        let out_c = output_name.to_string();
-        tokio::task::spawn_blocking(move || {
-            let logical_right = super::niri::Layout::query()
-                .map(|l| {
-                    l.rects()
-                        .into_iter()
-                        .filter(|(n, _)| n != &out_c)
-                        .map(|(_, r)| r.x + r.width)
-                        .max()
-                        .unwrap_or(0)
-                })
-                .unwrap_or(0);
-            super::niri::set_virtual_output_enabled(
-                &out_c,
-                true,
-                width,
-                height,
-                fps,
-                Some((logical_right, 0)),
-            )
-        })
-        .await
-        .context("niri Virtual output task panicked")??;
-        Ok(origin_x)
-    }
-
-    /// Create and enable a niri `Virtual-*` display from CLI without tying its lifetime to a session.
-    pub async fn create_niri_virtual_display_standalone(
-        width: u32,
-        height: u32,
-        fps: u32,
-        max_displays: usize,
-    ) -> Result<DisplayInfo> {
-        anyhow::ensure!(
-            super::niri::active(),
-            "CLI virtual display creation is only supported under niri"
-        );
-        let max = max_displays.clamp(1, 31);
-        let virtuals = tokio::task::spawn_blocking(super::niri::list_virtual_outputs)
-            .await
-            .context("listing niri virtual outputs panicked")?;
-        let active_virtuals: Vec<String> = virtuals
-            .into_iter()
-            .filter_map(|(name, enabled)| enabled.then_some(name))
-            .collect();
-        anyhow::ensure!(
-            active_virtuals.len() < max,
-            "virtual display limit reached ({}/{}); raise with --max-virtual-displays",
-            active_virtuals.len(),
-            max
-        );
-
-        let output_name = tokio::task::spawn_blocking(move || {
-            Self::ensure_niri_virtual_output_blocking(&active_virtuals, max.max(5))
-        })
-        .await
-        .context("niri Virtual output lookup panicked")??;
-
-        let origin_x =
-            Self::enable_niri_virtual_output_right(&output_name, width, height, fps).await?;
-
-        Ok(DisplayInfo {
-            display_id: output_name.clone(),
-            display_type: DisplayType::KDisplayTypePicoVirtual as i32,
-            display_name: output_name,
-            refresh_rate_khz: fps.max(60) as i32 * 1000,
-            main_display: false,
-            connected: true,
-            capturable: Some(true),
-            origin_x,
-            origin_y: 0.0,
-            current_resolution: Some(Resolution {
-                width: width as f32,
-                height: height as f32,
-                scale: 1.0,
-            }),
-            resolution_list: super::display::standard_resolutions(width as f32, height as f32),
-            rotation_clockwise_degree: 0,
-        })
-    }
-
-    /// List all niri `Virtual-*` outputs and their active geometry if enabled.
-    pub fn list_niri_virtual_displays()
-    -> Result<Vec<(String, Option<(u32, u32, i32, i32, i32)>)>> {
-        anyhow::ensure!(
-            super::niri::active(),
-            "CLI virtual display listing is only supported under niri"
-        );
-        super::niri::virtual_output_summaries()
-    }
-
-    /// Disable a specific niri `Virtual-*` output, or all enabled `Virtual-*` outputs when `target` is `None`/empty.
-    pub fn disable_niri_virtual_displays(target: Option<&str>) -> Result<Vec<String>> {
-        anyhow::ensure!(
-            super::niri::active(),
-            "CLI virtual display disable is only supported under niri"
-        );
-        let virtuals = super::niri::list_virtual_outputs();
-        let requested = target.map(str::trim).filter(|s| !s.is_empty());
-        let to_disable: Vec<String> = match requested {
-            None => virtuals
-                .into_iter()
-                .filter_map(|(name, enabled)| enabled.then_some(name))
-                .collect(),
-            Some(spec) => {
-                let normalized = if spec.chars().all(|c| c.is_ascii_digit()) {
-                    format!("Virtual-{spec}")
-                } else {
-                    spec.to_string()
-                };
-                let found = virtuals
-                    .into_iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case(&normalized))
-                    .map(|(name, _)| name)
-                    .ok_or_else(|| anyhow::anyhow!("unknown niri virtual output: {spec}"))?;
-                vec![found]
-            }
-        };
-
-        for name in &to_disable {
-            super::niri::set_virtual_output_enabled(name, false, 0, 0, 0, None)?;
-        }
-        Ok(to_disable)
-    }
-
-    /// Delete a specific niri `Virtual-*` output (disconnecting its VKMS ConfigFS connector),
-    /// or delete all virtual displays when `target` is `None`/empty (tearing down `/sys/kernel/config/vkms/pico`
-    /// and unloading `vkms` if unused).
-    pub fn delete_niri_virtual_displays(target: Option<&str>) -> Result<Vec<String>> {
-        anyhow::ensure!(
-            super::niri::active(),
-            "CLI virtual display deletion is only supported under niri"
-        );
-        let virtuals = super::niri::list_virtual_outputs();
-        let requested = target.map(str::trim).filter(|s| !s.is_empty());
-
-        let targets_to_delete: Vec<String> = match requested {
-            None => virtuals.iter().map(|(name, _)| name.clone()).collect(),
-            Some(spec) => {
-                let normalized = if spec.chars().all(|c| c.is_ascii_digit()) {
-                    format!("Virtual-{spec}")
-                } else {
-                    spec.to_string()
-                };
-                let found = virtuals
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case(&normalized))
-                    .map(|(name, _)| name.clone())
-                    .ok_or_else(|| anyhow::anyhow!("unknown niri virtual output: {spec}"))?;
-                vec![found]
-            }
-        };
-
-        for (name, enabled) in &virtuals {
-            if *enabled && targets_to_delete.contains(name) {
-                let _ = super::niri::set_virtual_output_enabled(name, false, 0, 0, 0, None);
-            }
-        }
-
-        let is_root = unsafe { libc::geteuid() } == 0;
-        let run_priv = |script: &str| -> Result<()> {
-            let status = if is_root {
-                Command::new("sh").args(["-c", script]).status()
-            } else {
-                Command::new("pkexec").args(["sh", "-c", script]).status()
-            }
-            .context("running privileged vkms cleanup")?;
-            anyhow::ensure!(status.success(), "vkms cleanup failed (exit {status})");
-            Ok(())
-        };
-
-        if requested.is_none() {
-            let has_configfs = std::path::Path::new("/sys/kernel/config/vkms/pico").exists();
-            let has_vkms = std::path::Path::new("/sys/module/vkms").exists();
-            if has_configfs || has_vkms {
-                let script = r#"
-set -e
-for DEV in /sys/kernel/config/vkms/*; do
-  [ -d "$DEV" ] || continue
-  if [ -e "$DEV/enabled" ]; then
-    echo 0 > "$DEV/enabled" 2>/dev/null || true
-  fi
-  rm -f "$DEV"/planes/*/possible_crtcs/* "$DEV"/encoders/*/possible_crtcs/* "$DEV"/connectors/*/possible_encoders/* 2>/dev/null || true
-  rmdir "$DEV"/connectors/* "$DEV"/encoders/* "$DEV"/planes/* "$DEV"/crtcs/* "$DEV" 2>/dev/null || true
-done
-modprobe -r vkms 2>/dev/null || true
-"#;
-                run_priv(script)?;
-            }
-            return Ok(targets_to_delete);
-        }
-
-        let target_name = &targets_to_delete[0];
-        let mut conn_idx: Option<usize> = None;
-        if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
-            let mut pico_card: Option<String> = None;
-            for entry in entries.flatten() {
-                let fname = entry.file_name().to_string_lossy().to_string();
-                if fname.ends_with(&format!("-{target_name}"))
-                    && let Ok(link) = std::fs::read_link(entry.path())
-                    && link.to_string_lossy().contains("/faux/pico/")
-                {
-                    pico_card = fname.split('-').next().map(str::to_string);
-                    break;
-                }
-            }
-            if let Some(card) = pico_card {
-                let prefix = format!("{card}-Virtual-");
-                let mut nums: Vec<u32> = std::fs::read_dir("/sys/class/drm")
-                    .ok()
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter_map(|e| {
-                        let s = e.file_name().to_string_lossy().to_string();
-                        s.strip_prefix(&prefix)?.parse::<u32>().ok()
-                    })
-                    .collect();
-                nums.sort_unstable();
-                if let Some(target_num) = target_name
-                    .strip_prefix("Virtual-")
-                    .and_then(|s| s.parse::<u32>().ok())
-                {
-                    conn_idx = nums.iter().position(|&n| n == target_num);
-                }
-            }
-        }
-
-        if let Some(idx) = conn_idx {
-            let conn_status = format!("/sys/kernel/config/vkms/pico/connectors/conn{idx}/status");
-            if std::path::Path::new(&conn_status).exists() {
-                let script = format!("echo 2 > '{conn_status}'");
-                run_priv(&script)?;
-                return Ok(targets_to_delete);
-            }
-        }
-
-        anyhow::bail!(
-            "{target_name} belongs to the default vkms device and cannot be removed individually; use `virtual-display disable {target_name}` or `virtual-display delete` to remove all"
-        );
-    }
-
-    async fn create_niri_virtual_display(
-        &self,
-        display_id: &str,
-        width: u32,
-        height: u32,
-        fps: u32,
-    ) -> Result<(DisplayInfo, Option<u32>)> {
-        let _create_guard = self.niri_create_lock.lock().await;
-        let managed_outputs: Vec<String> = self
-            .targets
-            .read()
-            .map(|t| t.values().map(|v| v.output_name.clone()).collect())
-            .unwrap_or_default();
-
-        let connector_count = self.max_displays().max(5);
-        let managed_for_lookup = managed_outputs.clone();
-        let output_name = tokio::task::spawn_blocking(move || {
-            Self::ensure_niri_virtual_output_blocking(&managed_for_lookup, connector_count)
-        })
-        .await
-        .context("niri Virtual output lookup panicked")??;
-
-        let origin_x =
-            Self::enable_niri_virtual_output_right(&output_name, width, height, fps).await?;
-
-        let info = DisplayInfo {
-            display_id: display_id.to_string(),
-            display_type: DisplayType::KDisplayTypePicoVirtual as i32,
-            display_name: output_name.clone(),
-            refresh_rate_khz: fps.max(60) as i32 * 1000,
-            main_display: false,
-            connected: true,
-            capturable: Some(true),
-            origin_x,
-            origin_y: 0.0,
-            current_resolution: Some(Resolution {
-                width: width as f32,
-                height: height as f32,
-                scale: 1.0,
-            }),
-            resolution_list: super::display::standard_resolutions(width as f32, height as f32),
-            rotation_clockwise_degree: 0,
-        };
-        if let Ok(mut t) = self.targets.write() {
-            t.insert(
-                display_id.to_string(),
-                VirtualCaptureTarget {
-                    output_name: output_name.clone(),
-                    width,
-                    height,
-                },
-            );
-        }
-        self.inner.lock().await.insert(
-            display_id.to_string(),
-            ActiveVirtualDisplay {
-                display_id: display_id.to_string(),
-                pipewire_node_id: 0,
-                info: info.clone(),
-                backend: Some(ActiveVirtualBackend::NiriDrmVirtual {
-                    output_name: output_name.clone(),
-                }),
-            },
-        );
-        info!(id = %display_id, output = %output_name, width, height, "{}", crate::i18n::tr("enabled niri-controlled Virtual DRM output", "已启用 niri 控制的虚拟 DRM 输出"));
-        Ok((info, None))
     }
 
     /// Spawn a background task to acquire the Wayland `org.freedesktop.portal.ScreenCast`
@@ -771,49 +389,40 @@ modprobe -r vkms 2>/dev/null || true
     /// session for physical desktop displays. Uses `PersistMode::ExplicitlyRevoked` + restore token
     /// so the KDE/GNOME permission dialog is shown at most once.
     pub async fn ensure_physical_monitors(&self, displays: &[DisplayInfo]) {
-        let _request = self.physical_request.lock().await;
-        self.ensure_physical_monitors_locked(displays).await;
+        let _open = self.physical_reopen.lock().await;
+        self.ensure_physical_locked(displays).await;
     }
 
-    async fn ensure_physical_monitors_locked(&self, displays: &[DisplayInfo]) {
+    async fn ensure_physical_locked(&self, displays: &[DisplayInfo]) {
         if self.physical.lock().await.is_some() {
             return;
         }
-        match Self::open_physical_portal(displays, false, false).await {
+        match self.open_physical_portal(displays, false).await {
             Ok(state) => {
                 info!(
                     mapped = ?state.nodes,
-                    "{}",
-                    crate::i18n::tr("Wayland ScreenCast portal physical monitor capture active", "Wayland ScreenCast 门户物理显示器采集已激活")
+                    "Wayland ScreenCast portal physical monitor capture active"
                 );
                 let mut guard = self.physical.lock().await;
                 if guard.is_none() {
                     self.publish_shared(&state);
                     *guard = Some(state);
-                    self.physical_generation.fetch_add(1, Ordering::AcqRel);
                 } else {
                     let _ = state.session.close().await;
                 }
             }
             Err(e) => {
-                warn!(err = %e, "{}", crate::i18n::tr("Wayland ScreenCast physical monitor portal unavailable", "Wayland ScreenCast 物理显示器门户不可用"));
+                warn!("Wayland ScreenCast physical monitor portal unavailable: {e}");
             }
         }
-    }
-
-    /// One explicit, nonpersistent grant. This manager is never shared with a live peer.
-    pub(super) async fn open_benchmark_portal(&self, displays: &[DisplayInfo]) -> Result<()> {
-        let state = Self::open_physical_portal(displays, true, true).await?;
-        *self.physical.lock().await = Some(state);
-        Ok(())
     }
 
     /// Open the physical-monitor ScreenCast session. With `ask_again` the saved restore token
     /// is not used, so the portal shows its monitor dialog.
     async fn open_physical_portal(
+        &self,
         displays: &[DisplayInfo],
         ask_again: bool,
-        temporary: bool,
     ) -> Result<PhysicalPortalState> {
         let proxy = Screencast::new()
             .await
@@ -823,45 +432,41 @@ modprobe -r vkms 2>/dev/null || true
             .await
             .context("ScreenCast CreateSession")?;
 
-        let mut pending = PendingPortal(Some(session));
-        let session = pending.0.as_ref().unwrap();
         let saved_token = if ask_again {
             None
         } else {
             load_restore_token()
         };
-        if !temporary { info!(restore = saved_token.is_some(), "{}", crate::i18n::tr("requesting one persistent ScreenCast session for all physical monitors", "正在为所有物理显示器申请统一的持久 ScreenCast 会话")); }
+        // A saved choice restores without a picker (stream recovery reopens this way), so an
+        // active PCH session stays in the headset; only a picker takes the input back.
+        let _input_guard = self.portal_dialog(saved_token.is_none());
         let select_opts = SelectSourcesOptions::default()
             .set_cursor_mode(CursorMode::EMBEDDED)
             .set_sources(SourceType::MONITOR)
             .set_multiple(true)
             .set_restore_token(saved_token.as_deref())
-            .set_persist_mode(if temporary { PersistMode::DoNot } else { PersistMode::ExplicitlyRevoked });
+            .set_persist_mode(PersistMode::ExplicitlyRevoked);
         proxy
-            .select_sources(session, select_opts)
+            .select_sources(&session, select_opts)
             .await
             .context("ScreenCast SelectSources(Monitor)")?
             .response()
             .context("ScreenCast SelectSources response")?;
 
         let response = proxy
-            .start(session, None, StartCastOptions::default())
+            .start(&session, None, StartCastOptions::default())
             .await
             .context("ScreenCast Start")?
             .response()
             .context("ScreenCast Start response")?;
 
-        if !temporary && let Some(tok) = response.restore_token() {
+        if let Some(tok) = response.restore_token() {
             save_restore_token(tok);
-        } else if !temporary {
-            if let Some(path) = restore_token_path() {
-                let _ = std::fs::remove_file(path);
-            }
-            info!("{}", crate::i18n::tr("ScreenCast portal did not grant persistent authorization", "ScreenCast 门户未授予持久授权"));
         }
 
         let streams = response.streams();
         if streams.is_empty() {
+            let _ = session.close().await;
             return Err(anyhow::anyhow!(
                 "ScreenCast portal returned 0 monitor streams"
             ));
@@ -923,8 +528,7 @@ modprobe -r vkms 2>/dev/null || true
                             stream_h = sh,
                             bbox_w,
                             bbox_h,
-                            "{}",
-                            crate::i18n::tr("portal granted combined workspace PipeWire stream; splitting per monitor via videocrop", "门户授予了合并工作区 PipeWire 流；正在通过 videocrop 按显示器拆分")
+                            "portal granted combined workspace PipeWire stream; splitting per monitor via videocrop"
                         );
                         for d in &physical_displays {
                             let Some(rect) = logical_rects.get(&d.display_name) else {
@@ -964,8 +568,7 @@ modprobe -r vkms 2>/dev/null || true
                                 bottom,
                                 crop_w = cw,
                                 crop_h = ch,
-                                "{}",
-                                crate::i18n::tr("mapped physical monitor via combined workspace videocrop", "已通过合并工作区 videocrop 映射物理显示器")
+                                "mapped physical monitor via combined workspace videocrop"
                             );
                             nodes.insert(
                                 d.display_id.clone(),
@@ -988,13 +591,12 @@ modprobe -r vkms 2>/dev/null || true
                     pw_node = nid,
                     pos = ?pos,
                     size = ?size,
-                    "{}",
-                    crate::i18n::tr("portal granted physical monitor PipeWire stream", "门户已授予物理显示器 PipeWire 流")
+                    "portal granted physical monitor PipeWire stream"
                 );
 
                 // Match to DisplayInfo by exact logical (x, y) from kscreen-doctor first,
                 // falling back to DisplayInfo origin or orientation if pos is None.
-                let best = if exact || temporary {
+                let best = if exact {
                     // Portal size is logical, not necessarily the encoded frame size.
                     // Do not guess between two monitors of the same size/orientation.
                     let name = cast_outputs.get(&nid);
@@ -1073,35 +675,30 @@ modprobe -r vkms 2>/dev/null || true
                         nid,
                         ?pos,
                         backend = backend.name(),
-                        "{}",
-                        crate::i18n::tr("could not identify the granted monitor", "无法识别门户授予的显示器")
+                        "could not identify the granted monitor"
                     );
                 }
             }
         }
 
         if nodes.is_empty() && exact {
+            let _ = session.close().await;
             anyhow::bail!(
                 "no granted {} monitor could be mapped to a ScreenCast stream",
                 backend.name()
             );
         }
-        let missing: Vec<_> = physical_displays.iter().filter(|d| !nodes.contains_key(&d.display_id))
-            .map(|d| d.display_name.as_str()).collect();
-        if !missing.is_empty() {
-            warn!(?missing, "{}", crate::i18n::tr("not all physical monitors mapped to authorized streams; preserving the user's selection", "部分物理显示器未映射到已授权视频流；保留用户的选择"));
-        }
         // Only when no stream could be matched to a monitor at all: a monitor the user did not
         // share must not stream another monitor's picture (squeezed into its size).
-        let fallback_node = if temporary || exact || !nodes.is_empty() {
+        let fallback_node = if exact || !nodes.is_empty() {
             None
         } else {
             first_node
         };
         Ok(PhysicalPortalState {
-            temporary,
+            identity: Arc::new(()),
             proxy,
-            session: pending.0.take().unwrap(),
+            session,
             nodes,
             fallback_node,
             displays: displays.to_vec(),
@@ -1175,128 +772,35 @@ modprobe -r vkms 2>/dev/null || true
         Ok((info, node_id, proxy, session))
     }
 
-    /// Close and destroy an active virtual display (closes KWin's portal session,
-    /// disables a niri `Virtual-*` output, or stops the headless `labwc` compositor).
+    /// Look up the Hyprland headless Wayland output name (`pico-v1`, ...) for a virtual display.
+    pub async fn hyprland_output(&self, display_id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .await
+            .get(display_id)
+            .and_then(|v| v.hyprland_output.clone())
+    }
+
+    /// Close the ScreenCast session and remove any compositor output owned by the client.
     pub async fn close_virtual_display(&self, display_id: &str) -> bool {
-        let _operation = self.create_lock.lock().await;
-        if let Ok(mut t) = self.targets.write() {
-            t.remove(display_id);
-        }
-        if let Some(mut v) = self.inner.lock().await.remove(display_id) {
-            Self::shutdown_backend(v.backend.take()).await;
-            crate::desktop::display::register_virtual_output(&v.info.display_name, None);
-            info!(id = %display_id, "{}", crate::i18n::tr("closed virtual display", "已关闭虚拟显示器"));
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Returns whether `display_id` is an active virtual display managed by this manager.
-    pub async fn is_virtual_display(&self, display_id: &str) -> bool {
-        self.inner.lock().await.contains_key(display_id)
-    }
-
-    /// Resize an active virtual display (currently supported for niri-managed `Virtual-*` outputs).
-    pub async fn resize_virtual_display(
-        &self,
-        display_id: &str,
-        width: u32,
-        height: u32,
-    ) -> Result<DisplayInfo> {
-        self.resize_virtual_display_mode(display_id, width, height, None).await
-    }
-
-    /// Change an existing virtual output mode and read the compositor's actual applied mode.
-    pub async fn resize_virtual_display_mode(&self, display_id: &str, width: u32, height: u32, requested_fps: Option<u32>) -> Result<DisplayInfo> {
-        let _operation = self.create_lock.lock().await;
-        let (output_name, fps) = {
-            let guard = self.inner.lock().await;
-            let v = guard
-                .get(display_id)
-                .with_context(|| format!("unknown virtual display: {display_id}"))?;
-            let fps = requested_fps.unwrap_or((v.info.refresh_rate_khz.max(60_000) / 1000) as u32);
-            match &v.backend {
-                Some(ActiveVirtualBackend::NiriDrmVirtual { output_name }) => {
-                    (output_name.clone(), fps)
-                }
-                Some(ActiveVirtualBackend::Portal { .. }) | None => {
-                    anyhow::bail!(
-                        "live resolution change is not supported for ScreenCast portal virtual displays"
-                    );
-                }
-            }
+        let _layout_update = self.wayfire_virtual_creation.lock().await;
+        let Some(mut display) = self.inner.lock().await.remove(display_id) else {
+            return false;
         };
-
-        let (width,height,fps) = validate_virtual_mode(width,height,fps)?;
-        let out_c = output_name.clone();
-        let actual = tokio::task::spawn_blocking(move || -> Result<DisplayInfo> {
-            super::niri::set_output_resolution(&out_c, width, height, fps)?;
-            // niri custom-mode can fall back to a resolution-only mode. Verify the result.
-            for attempt in 0..5 {
-                if let Ok(layout) = super::niri::Layout::query()
-                    && let Some(d) = layout.displays().into_iter().find(|d| d.display_name == out_c)
-                    && d.current_resolution.as_ref().is_some_and(|r| r.width as u32 == width && r.height as u32 == height)
-                    && (d.refresh_rate_khz - fps as i32 * 1000).abs() <= 1500
-                {
-                    return Ok(d);
-                }
-                if attempt < 4 { std::thread::sleep(std::time::Duration::from_millis(100)); }
-            }
-            anyhow::bail!("niri did not confirm requested {width}x{height}@{fps} mode; rescan for actual mode")
-        })
-        .await
-        .context("niri virtual output resize task panicked")??;
-
-        if let Ok(mut t) = self.targets.write()
-            && let Some(entry) = t.get_mut(display_id)
+        if let Some(session) = display.session.take() {
+            let _ = session.close().await;
+        }
+        if let Some(output) = display.wayfire_output.take()
+            && let Err(e) = output.close().await
         {
-            entry.width = width;
-            entry.height = height;
+            warn!(id = %display_id, "could not destroy Wayfire output: {e:#}");
         }
-
-        let mut guard = self.inner.lock().await;
-        let v = guard
-            .get_mut(display_id)
-            .with_context(|| format!("virtual display {display_id} closed during resize"))?;
-        v.info.current_resolution = actual.current_resolution;
-        v.info.refresh_rate_khz = actual.refresh_rate_khz;
-        v.info.origin_x = actual.origin_x;
-        v.info.origin_y = actual.origin_y;
-        v.info.resolution_list =
-            super::display::standard_resolutions(width as f32, height as f32);
-        info!(id = %display_id, output = %output_name, width, height, "{}", crate::i18n::tr("resized niri virtual display", "已调整 niri 虚拟显示器分辨率"));
-        Ok(v.info.clone())
-    }
-
-    async fn shutdown_backend(backend: Option<ActiveVirtualBackend>) {
-        match backend {
-            Some(ActiveVirtualBackend::Portal { session, .. }) => {
-                let _ = session.close().await;
-            }
-            Some(ActiveVirtualBackend::NiriDrmVirtual { output_name }) => {
-                let _ = tokio::task::spawn_blocking(move || {
-                    super::niri::set_virtual_output_enabled(&output_name, false, 0, 0, 0, None)
-                })
-                .await;
-            }
-            None => {}
+        crate::desktop::display::register_virtual_output(&display.info.display_name, None);
+        if let Some(name) = display.hyprland_output {
+            hyprland::remove_headless_output(&name);
         }
-    }
-
-    /// Look up the screencopy output name for a DRM-virtual display managed by `VirtualDisplayManager`.
-    pub fn screencopy_target(&self, display_id: &str) -> Option<String> {
-        let t = self.targets.read().ok()?;
-        t.get(display_id).map(|e| e.output_name.clone())
-    }
-
-    /// Output names of DRM virtual displays managed by `VirtualDisplayManager` (so `detect_displays`
-    /// results can be deduplicated cleanly).
-    pub fn managed_output_names(&self) -> Vec<String> {
-        let Ok(t) = self.targets.read() else {
-            return Vec::new();
-        };
-        t.values().map(|v| v.output_name.clone()).collect()
+        info!(id = %display_id, "closed virtual display");
+        true
     }
 
     /// Look up the PipeWire node ID for an active virtual or physical portal display.
@@ -1317,13 +821,13 @@ modprobe -r vkms 2>/dev/null || true
         None
     }
 
+    /// Whether `display_id` is one of our virtual displays (each has its own portal session).
+    pub async fn is_virtual(&self, display_id: &str) -> bool {
+        self.inner.lock().await.contains_key(display_id)
+    }
+
     /// Look up the actual native (or post-crop) capture dimensions for a display if known.
     pub async fn pipewire_capture_size(&self, display_id: &str) -> Option<(u32, u32)> {
-        if let Ok(t) = self.targets.read()
-            && let Some(entry) = t.get(display_id)
-        {
-            return Some((entry.width & !1, entry.height & !1));
-        }
         if let Some(v) = self.inner.lock().await.get(display_id)
             && let Some(res) = &v.info.current_resolution
         {
@@ -1345,44 +849,77 @@ modprobe -r vkms 2>/dev/null || true
     /// virtual or physical display so each `gst-launch-1.0 pipewiresrc` process has its own
     /// independent PipeWire client connection (safe for multi-display & IDR restarts!).
     pub async fn open_pipewire_source(&self, display_id: &str) -> Option<PipeWireSource> {
-        {
-            let map = self.inner.lock().await;
-            if let Some(v) = map.get(display_id)
-                && v.pipewire_node_id > 0
-            {
-                let pw_fd = match &v.backend {
-                    Some(ActiveVirtualBackend::Portal { proxy, session }) => proxy
-                        .open_pipe_wire_remote(session, OpenPipeWireRemoteOptions::default())
-                        .await
-                        .ok(),
-                    _ => None,
-                };
-                let capture_size = v.info.current_resolution.as_ref().map(|r| {
-                    (
-                        ((r.width.round() as u32) & !1).max(320),
-                        ((r.height.round() as u32) & !1).max(240),
-                    )
-                });
-                return Some(PipeWireSource {
-                    node_id: v.pipewire_node_id,
-                    physical_generation: None,
-                    pw_fd,
-                    crop: None,
-                    capture_size,
-                });
+        let wayfire_monitor = self.uses_wayfire_monitor(display_id).await;
+        self.open_pipewire_source_for_stream(display_id, wayfire_monitor)
+            .await
+    }
+
+    pub(super) async fn open_pipewire_source_for_stream(
+        &self,
+        display_id: &str,
+        wayfire_monitor: bool,
+    ) -> Option<PipeWireSource> {
+        for attempt in 0..2 {
+            if wayfire_monitor && let Err(error) = self.ensure_wayfire_capture(display_id).await {
+                warn!(display = %display_id, "Wayfire virtual output sharing failed: {error:#}");
+                return None;
             }
+            let virtual_source = {
+                let map = self.inner.lock().await;
+                map.get(display_id).and_then(|v| {
+                    if v.pipewire_node_id == 0 {
+                        return None;
+                    }
+                    let size = v.info.current_resolution.as_ref().map(|r| {
+                        (
+                            ((r.width.round() as u32) & !1).max(320),
+                            ((r.height.round() as u32) & !1).max(240),
+                        )
+                    });
+                    Some((v.pipewire_node_id, size, v.proxy.clone().zip(v.session.clone())))
+                })
+            };
+            let Some((node_id, capture_size, portal)) = virtual_source else {
+                break;
+            };
+            let pw_fd = match portal {
+                Some((proxy, session)) => proxy
+                    .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
+                    .await
+                    .ok(),
+                None => None,
+            };
+            if wayfire_monitor && pw_fd.is_none() {
+                if attempt == 0 {
+                    self.invalidate_wayfire_capture(display_id, node_id).await;
+                    continue;
+                }
+                return None;
+            }
+            return Some(PipeWireSource {
+                physical_session: None,
+                node_id,
+                pw_fd,
+                crop: None,
+                capture_size,
+            });
+        }
+        if wayfire_monitor {
+            return None;
         }
         for attempt in 0..2 {
-            let failed_generation;
+            let failed_session;
             {
+                // A concurrent reopen may have taken the old session out of the slot.
+                let _open = self.physical_reopen.lock().await;
                 let guard = self.physical.lock().await;
                 let phys = guard.as_ref()?;
-                failed_generation = self.physical_generation.load(Ordering::Acquire);
                 let (nid, crop, capture_size) = phys
                     .nodes
                     .get(display_id)
                     .copied()
                     .or_else(|| phys.fallback_node.map(|n| (n, None, None)))?;
+                failed_session = phys.identity.clone();
                 match phys
                     .proxy
                     .open_pipe_wire_remote(&phys.session, OpenPipeWireRemoteOptions::default())
@@ -1390,8 +927,8 @@ modprobe -r vkms 2>/dev/null || true
                 {
                     Ok(fd) => {
                         return Some(PipeWireSource {
+                            physical_session: Some(phys.identity.clone()),
                             node_id: nid,
-                            physical_generation: (!phys.temporary).then_some(failed_generation),
                             pw_fd: Some(fd),
                             crop,
                             capture_size,
@@ -1400,12 +937,11 @@ modprobe -r vkms 2>/dev/null || true
                     Err(e) => {
                         // The session is gone (its node ids may now belong to unrelated PipeWire
                         // objects): never hand out a stale node id without the portal fd.
-                        if phys.temporary { return None; }
-                        warn!(display = %display_id, attempt, err = %e, "{}", crate::i18n::tr("ScreenCast portal remote unavailable", "ScreenCast 门户远端不可用"));
+                        warn!(display = %display_id, attempt, "ScreenCast portal remote unavailable: {e}");
                     }
                 }
             }
-            if attempt == 0 && !self.reopen_physical(failed_generation).await {
+            if attempt == 0 && !self.reopen_physical(&failed_session).await.is_active() {
                 break;
             }
         }
@@ -1442,12 +978,13 @@ modprobe -r vkms 2>/dev/null || true
         &self,
         displays: Vec<DisplayInfo>,
     ) -> Result<Vec<String>> {
+        let _open = self.physical_reopen.lock().await;
         if let Some(old) = self.physical.lock().await.take() {
             let _ = old.session.close().await;
         }
-        match Self::open_physical_portal(&displays, true, false).await {
+        match self.open_physical_portal(&displays, true).await {
             Ok(state) => {
-                info!(mapped = ?state.nodes, "{}", crate::i18n::tr("Wayland ScreenCast physical monitors re-selected", "已重新选择 Wayland ScreenCast 物理显示器"));
+                info!(mapped = ?state.nodes, "Wayland ScreenCast physical monitors re-selected");
                 self.publish_shared(&state);
                 let mut ids: Vec<String> = state.nodes.keys().cloned().collect();
                 ids.sort();
@@ -1455,7 +992,7 @@ modprobe -r vkms 2>/dev/null || true
                 Ok(ids)
             }
             Err(e) => {
-                self.ensure_physical_monitors(&displays).await;
+                self.ensure_physical_locked(&displays).await;
                 Err(e)
             }
         }
@@ -1463,52 +1000,57 @@ modprobe -r vkms 2>/dev/null || true
 
     /// Drop the physical-monitor ScreenCast session (its streams can end when monitors are
     /// disabled/enabled or KWin restarts the stream) and open a new one with the saved restore
-    /// token. Returns whether a session is active afterwards.
-    pub(super) async fn reopen_physical(&self, failed_generation: u64) -> bool {
-        let _request = self.physical_request.lock().await;
-        if self.physical_generation.load(Ordering::Acquire) != failed_generation {
-            return self.physical.lock().await.is_some();
-        }
-        let old = self.physical.lock().await.take();
+    /// token. A session another stream already replaced is left alone.
+    pub(super) async fn reopen_physical(&self, failed_session: &Arc<()>) -> PhysicalReopen {
+        let _reopen = self.physical_reopen.lock().await;
+        let old = {
+            let mut current = self.physical.lock().await;
+            if let Some(state) = current.as_ref()
+                && !Arc::ptr_eq(&state.identity, failed_session)
+            {
+                return PhysicalReopen::AlreadyReplaced;
+            }
+            current.take()
+        };
         let Some(old) = old else {
-            return false;
+            return PhysicalReopen::Failed;
         };
         let displays = old.displays.clone();
         let _ = old.session.close().await;
-        warn!("{}", crate::i18n::tr("re-opening Wayland ScreenCast physical monitor session", "正在重新打开 Wayland ScreenCast 物理显示器会话"));
-        self.ensure_physical_monitors_locked(&displays).await;
-        self.physical.lock().await.is_some()
+        warn!("re-opening Wayland ScreenCast physical monitor session");
+        self.ensure_physical_locked(&displays).await;
+        if self.physical.lock().await.is_some() {
+            PhysicalReopen::Reopened
+        } else {
+            PhysicalReopen::Failed
+        }
     }
 
     /// Close all active virtual displays and their Wayland ScreenCast portal sessions.
     pub async fn close_all(&self) {
+        let _layout_update = self.wayfire_virtual_creation.lock().await;
         if let Some(phys) = self.physical.lock().await.take() {
             let _ = phys.session.close().await;
-            info!("{}", crate::i18n::tr("closed physical monitor ScreenCast portal session", "已关闭物理显示器 ScreenCast 门户会话"));
-        }
-        if let Ok(mut t) = self.targets.write() {
-            t.clear();
+            info!("closed physical monitor ScreenCast portal session");
         }
         let drained: Vec<ActiveVirtualDisplay> = {
             let mut map = self.inner.lock().await;
             map.drain().map(|(_, v)| v).collect()
         };
         for mut v in drained {
-            Self::shutdown_backend(v.backend.take()).await;
-            crate::desktop::display::register_virtual_output(&v.info.display_name, None);
-            info!(id = %v.display_id, "{}", crate::i18n::tr("closed virtual display on shutdown", "关闭时已关闭虚拟显示器"));
+            if let Some(output) = v.wayfire_output.take()
+                && let Err(e) = output.close().await
+            {
+                warn!(id = %v.display_id, "failed to close Wayfire virtual display: {e:#}");
+            }
+            if let Some(sess) = v.session.take() {
+                let _ = sess.close().await;
+            }
+            if let Some(name) = v.hyprland_output.take() {
+                hyprland::remove_headless_output(&name);
+            }
+            info!(id = %v.display_id, "closed virtual display on shutdown");
         }
-    }
-
-    /// Reconcile compositor enumeration with managed virtual screens. The compositor may
-    /// enumerate the same niri DRM connector under a physical ID; keep the manager's protocol
-    /// ID and virtual type, but use the detected geometry. Portal virtual names are not
-    /// interpreted as DRM connector aliases.
-    pub async fn merge_detected_displays(&self, detected: Vec<DisplayInfo>) -> Vec<DisplayInfo> {
-        let managed = self.inner.lock().await;
-        let mut virtuals: Vec<_> = managed.values().map(|v| v.info.clone()).collect();
-        virtuals.sort_by(|a, b| a.display_id.cmp(&b.display_id));
-        merge_display_lists(detected, virtuals)
     }
 
     pub async fn list_virtual_displays(&self) -> Vec<(DisplayInfo, u32)> {
@@ -1519,97 +1061,134 @@ modprobe -r vkms 2>/dev/null || true
             .map(|v| (v.info.clone(), v.pipewire_node_id))
             .collect()
     }
-}
 
-/// Merge by manager ID and, for niri DRM virtual connectors, by exact connector name.
-pub fn merge_display_lists(mut detected: Vec<DisplayInfo>, managed: Vec<DisplayInfo>) -> Vec<DisplayInfo> {
-    for mut v in managed {
-        let matches = |d: &DisplayInfo| d.display_id == v.display_id
-            || (v.display_name.starts_with("Virtual-") && d.display_name == v.display_name);
-        if let Some(os) = detected.iter().find(|d| matches(d) && d.display_type != DisplayType::KDisplayTypePicoVirtual as i32) {
-            v.origin_x = os.origin_x;
-            v.origin_y = os.origin_y;
-            v.main_display = os.main_display;
-            v.rotation_clockwise_degree = os.rotation_clockwise_degree;
-            if os.refresh_rate_khz > 0 { v.refresh_rate_khz = os.refresh_rate_khz; }
-            if os.current_resolution.is_some() { v.current_resolution = os.current_resolution.clone(); }
+    pub async fn merge_virtual_displays(&self, displays: &mut Vec<DisplayInfo>) {
+        let leftovers = self.wayfire_outputs.get()
+            .and_then(|registry| registry.recorded_outputs().ok())
+            .unwrap_or_default();
+        let mut active = self.inner.lock().await;
+        let mut virtual_displays: Vec<_> = active.values_mut().collect();
+        virtual_displays.sort_unstable_by(|a, b| a.display_id.cmp(&b.display_id));
+        for v in virtual_displays {
+            if v.wayfire_output.is_some()
+                && let Some(output) = displays
+                    .iter()
+                    .find(|d| d.display_name == v.info.display_name)
+            {
+                v.info.origin_x = output.origin_x;
+                v.info.origin_y = output.origin_y;
+            }
+            if v.wayfire_output.is_none() && displays.iter().any(|d| d.display_id == v.display_id) {
+                continue;
+            }
+            displays.retain(|d| {
+                d.display_id != v.display_id
+                    && (v.wayfire_output.is_none() || d.display_name != v.info.display_name)
+            });
+            displays.push(v.info.clone());
         }
-        detected.retain(|d| d.display_id != v.display_id
-            && !(v.display_name.starts_with("Virtual-") && d.display_name == v.display_name));
-        detected.push(v);
-    }
-    let mut ids = std::collections::HashSet::new();
-    detected.retain(|d| ids.insert(d.display_id.clone()));
-    detected
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn managed_virtual_output_replaces_os_alias_without_hiding_other_outputs() {
-        let physical = DisplayInfo { display_id: "1".into(), display_name: "Virtual-1".into(), origin_x: 2561.0, origin_y: -1067.0, display_type: DisplayType::KDisplayTypePhysical as i32, ..Default::default() };
-        let other = DisplayInfo { display_id: "2".into(), display_name: "eDP-1".into(), ..Default::default() };
-        let unmanaged = DisplayInfo { display_id: "3".into(), display_name: "Virtual-2".into(), ..Default::default() };
-        let managed = DisplayInfo { display_id: "1003".into(), display_name: "Virtual-1".into(), display_type: DisplayType::KDisplayTypePicoVirtual as i32, ..Default::default() };
-        let merged = merge_display_lists(vec![physical, other, unmanaged, managed.clone()], vec![managed]);
-        assert_eq!(merged.len(), 3);
-        let v = merged.iter().find(|d| d.display_id == "1003").unwrap();
-        assert_eq!(v.display_type, DisplayType::KDisplayTypePicoVirtual as i32);
-        assert_eq!((v.origin_x, v.origin_y), (2561.0, -1067.0));
-        assert!(merged.iter().any(|d| d.display_name == "Virtual-2"));
-        assert!(!merged.iter().any(|d| d.display_id == "1"));
-        let canonical = v.clone();
-        assert_eq!(merge_display_lists(merged.clone(), vec![canonical]), merged);
+        // A best-effort destroy can fail. Keep our recorded outputs out of the physical list.
+        displays.retain(|display| {
+            display.display_type == DisplayType::KDisplayTypePicoVirtual as i32
+                || !leftovers.iter().any(|(_, name)| *name == display.display_name)
+        });
     }
 
-    #[tokio::test]
-    async fn virtual_display_limit_defaults_to_three_and_can_be_raised() {
-        let mgr = VirtualDisplayManager::new();
-        assert_eq!(mgr.max_displays(), 3);
+    pub async fn uses_wayfire_monitor(&self, display_id: &str) -> bool {
+        self.inner
+            .lock()
+            .await
+            .get(display_id)
+            .is_some_and(|display| display.wayfire_output.is_some())
+    }
 
-        mgr.set_max_displays(5);
-        assert_eq!(mgr.max_displays(), 5);
+    pub async fn invalidate_wayfire_capture(&self, display_id: &str, node_id: u32) {
+        let session = {
+            let mut displays = self.inner.lock().await;
+            let Some(display) = displays.get_mut(display_id) else {
+                return;
+            };
+            if display.wayfire_output.is_none() || display.pipewire_node_id != node_id {
+                return;
+            }
+            display.pipewire_node_id = 0;
+            display.proxy = None;
+            display.session.take()
+        };
+        if let Some(session) = session {
+            let _ = session.close().await;
+        }
+    }
 
-        let raised = VirtualDisplayManager::with_max_displays(8);
-        assert_eq!(raised.max_displays(), 8);
+    async fn ensure_wayfire_capture(&self, display_id: &str) -> Result<()> {
+        // Overlapping stream requests must share the same dialog and portal session.
+        let _capture = self.wayfire_capture.lock().await;
+        let name = {
+            let displays = self.inner.lock().await;
+            let display = displays
+                .get(display_id)
+                .context("virtual display was closed")?;
+            if display.session.is_some() {
+                return Ok(());
+            }
+            display.info.display_name.clone()
+        };
 
-        // Pre-fill 3 entries to verify create_virtual_display enforces the configured limit.
-        {
-            let mut inner = mgr.inner.lock().await;
-            for i in 1..=5 {
-                inner.insert(
-                    format!("100{i}"),
-                    ActiveVirtualDisplay {
-                        display_id: format!("100{i}"),
-                        pipewire_node_id: 0,
-                        info: DisplayInfo::default(),
-                        backend: None,
-                    },
-                );
+        let _input_guard = self.portal_dialog(true);
+
+        let proxy = Screencast::new().await?;
+        let session = proxy
+            .create_session(CreateSessionOptions::default())
+            .await?;
+        let result = tokio::time::timeout(wayfire::CHOOSER_TIMEOUT, async {
+            info!(display = %display_id, output = %name, "waiting for Wayfire virtual output sharing confirmation");
+            proxy
+                .select_sources(
+                    &session,
+                    SelectSourcesOptions::default()
+                        .set_sources(SourceType::MONITOR)
+                        .set_cursor_mode(CursorMode::EMBEDDED)
+                        .set_multiple(false),
+                )
+                .await?
+                .response()?;
+            let response = proxy
+                .start(&session, None, StartCastOptions::default())
+                .await?
+                .response()?;
+            let [stream] = response.streams() else {
+                anyhow::bail!("ScreenCast did not grant exactly one output");
+            };
+            anyhow::ensure!(
+                wayfire::matches_selected_output(&name, stream.position()).await?,
+                "choose {name} in the ScreenCast dialog"
+            );
+            Ok(stream.pipe_wire_node_id())
+        })
+        .await
+        .context("timed out waiting for Wayfire output sharing confirmation")
+        .and_then(|result| result);
+
+        match result {
+            Ok(node_id) => {
+                let mut displays = self.inner.lock().await;
+                if let Some(display) = displays.get_mut(display_id) {
+                    display.pipewire_node_id = node_id;
+                    display.proxy = Some(Arc::new(proxy));
+                    display.session = Some(Arc::new(session));
+                    info!(display = %display_id, output = %name, node_id, "Wayfire virtual output PipeWire capture active");
+                    return Ok(());
+                }
+                drop(displays);
+                let _ = session.close().await;
+                anyhow::bail!("virtual display was closed");
+            }
+            Err(error) => {
+                let _ = session.close().await;
+                Err(error)
             }
         }
-        let err = mgr.create_virtual_display(1920, 1080, 60).await.unwrap_err();
-        assert!(err.to_string().contains("5/5"));
     }
-}
-
-/// Validate before allocating a compositor resource, including encoder alignment.
-pub fn validate_virtual_mode(width: u32, height: u32, fps: u32) -> anyhow::Result<(u32,u32,u32)> {
-    anyhow::ensure!((320..=4096).contains(&width) && (240..=4096).contains(&height) && width % 2 == 0 && height % 2 == 0, "virtual display requires even dimensions within 320×240–4096×4096");
-    anyhow::ensure!((1..=165).contains(&fps), "virtual display refresh must be 1–165 Hz");
-    Ok((width,height,fps.max(60)))
-}
-#[cfg(test)]
-#[test]
-fn custom_virtual_mode_validation() {
-    assert_eq!(validate_virtual_mode(1200,1920,90).unwrap(), (1200,1920,90));
-    assert_eq!(validate_virtual_mode(2560,1600,165).unwrap(), (2560,1600,165));
-    assert!(validate_virtual_mode(2560,1600,166).is_err());
-    assert!(validate_virtual_mode(1201,1920,90).is_err());
-    assert!(validate_virtual_mode(4098,1920,90).is_err());
-    assert!(validate_virtual_mode(1920,1080,0).is_err());
 }
 
 /// The compositor's virtual outputs (name -> logical rect).
@@ -1644,4 +1223,76 @@ async fn new_layout_output(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     None
+}
+
+#[cfg(test)]
+mod wayfire_monitor_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unreachable_wayfire_ipc_does_not_leave_a_virtual_display_on_reconnect() {
+        let manager = VirtualDisplayManager::new();
+        let display_id = "1001".to_string();
+        let name = "HEADLESS-9";
+        let info = DisplayInfo {
+            display_id: display_id.clone(),
+            display_name: name.into(),
+            display_type: DisplayType::KDisplayTypePicoVirtual as i32,
+            ..Default::default()
+        };
+        manager.inner.lock().await.insert(
+            display_id.clone(),
+            ActiveVirtualDisplay {
+                display_id: display_id.clone(),
+                pipewire_node_id: 0,
+                info,
+                proxy: None,
+                session: None,
+                hyprland_output: None,
+                wayfire_output: Some(wayfire::test_output(name)),
+            },
+        );
+
+        let mut discovered = vec![DisplayInfo {
+            display_id: "2".into(),
+            display_name: name.into(),
+            ..Default::default()
+        }];
+        manager.merge_virtual_displays(&mut discovered).await;
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].display_id, display_id);
+
+        assert!(manager.close_virtual_display(&display_id).await);
+        assert!(!manager.close_virtual_display(&display_id).await);
+        discovered.clear();
+        manager.merge_virtual_displays(&mut discovered).await;
+        assert!(discovered.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod portal_input_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_picker_takes_pch_input_back() {
+        let status = Arc::new(RwLock::new(RuntimeState::default()));
+        let (tx, mut commands) = broadcast::channel(4);
+        let mgr = VirtualDisplayManager::with_portal_input(Arc::clone(&status), tx);
+
+        let silent = mgr.portal_dialog(false);
+        assert!(status.read().unwrap().portal_dialog_active());
+        assert!(commands.try_recv().is_err());
+        drop(silent);
+        assert!(!status.read().unwrap().portal_dialog_active());
+
+        let picker = mgr.portal_dialog(true);
+        assert!(status.read().unwrap().portal_dialog_active());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(TrackingControlCmd::ReleasePchCapture { cursor_pos: None })
+        ));
+        drop(picker);
+        assert!(!status.read().unwrap().portal_dialog_active());
+    }
 }
