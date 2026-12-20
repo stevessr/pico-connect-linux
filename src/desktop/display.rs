@@ -445,8 +445,14 @@ pub fn detect_displays() -> Vec<DisplayInfo> {
     vec![default_display()]
 }
 
-/// Apply display `origin_x`/`origin_y` coordinates back to the Linux desktop (niri IPC,
-/// `kscreen-doctor` on KDE Plasma, `xrandr` on X11 — first backend that can).
+/// Apply display `origin_x`/`origin_y` coordinates back to the Linux desktop.
+pub async fn apply_os_display_layout_async(displays: Vec<DisplayInfo>) -> Result<String> {
+    if super::wayfire::is_wayfire() {
+        return super::wayfire::apply_layout(&displays).await;
+    }
+    tokio::task::spawn_blocking(move || apply_os_display_layout(&displays)).await?
+}
+
 pub fn apply_os_display_layout(displays: &[DisplayInfo]) -> Result<String> {
     let on_niri = super::niri::active();
     let physical: Vec<&DisplayInfo> = displays
@@ -1045,11 +1051,22 @@ pub(super) fn detect_via_xrandr() -> Option<Vec<DisplayInfo>> {
             });
         }
     }
-    out.sort_by(|a, b| {
-        a.origin_x
-            .total_cmp(&b.origin_x)
-            .then_with(|| a.origin_y.total_cmp(&b.origin_y))
-    });
+    if super::wayfire::is_wayfire() {
+        // Moving a headless output across the main screen must not change the
+        // physical display IDs used by the existing ScreenCast session.
+        out.sort_by(|a, b| {
+            a.display_name
+                .starts_with("HEADLESS-")
+                .cmp(&b.display_name.starts_with("HEADLESS-"))
+                .then_with(|| a.display_name.cmp(&b.display_name))
+        });
+    } else {
+        out.sort_by(|a, b| {
+            a.origin_x
+                .total_cmp(&b.origin_x)
+                .then_with(|| a.origin_y.total_cmp(&b.origin_y))
+        });
+    }
     for (idx, d) in out.iter_mut().enumerate() {
         d.display_id = (idx + 1).to_string();
     }

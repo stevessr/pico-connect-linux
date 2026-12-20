@@ -14,6 +14,7 @@ use std::sync::OnceLock;
 use anyhow::Result;
 
 use super::display::{self, LogicalMonitorRect};
+use super::hyprland;
 use super::niri;
 use crate::proto::ps_rpc::pico_connect::DisplayInfo;
 
@@ -96,6 +97,30 @@ impl DesktopBackend for Niri {
     }
 }
 
+/// Hyprland (`hyprctl`), wlr-screencopy (`wf-recorder`) and headless virtual outputs.
+pub struct Hyprland;
+
+impl DesktopBackend for Hyprland {
+    fn name(&self) -> &'static str {
+        "hyprland"
+    }
+    fn detect_displays(&self) -> Option<Vec<DisplayInfo>> {
+        hyprland::detect_displays()
+    }
+    fn logical_rects(&self) -> HashMap<String, LogicalMonitorRect> {
+        hyprland::logical_rects()
+    }
+    fn apply_layout(&self, _physical: &[&DisplayInfo]) -> Option<Result<String>> {
+        None
+    }
+    fn prefers_screencopy(&self) -> bool {
+        true
+    }
+    fn output_transform(&self, output: &str) -> Option<String> {
+        hyprland::output_transform(output)
+    }
+}
+
 /// KDE Plasma (`kscreen-doctor`).
 pub struct KScreen;
 
@@ -153,6 +178,8 @@ pub fn chain() -> &'static [&'static dyn DesktopBackend] {
     CHAIN.get_or_init(|| {
         let chain: Vec<&'static dyn DesktopBackend> = if niri::active() {
             vec![&Niri, &Drm]
+        } else if hyprland::active() {
+            vec![&Hyprland, &Drm]
         } else {
             vec![&KScreen, &Xrandr, &Drm]
         };

@@ -254,7 +254,7 @@ async fn run_variant(
 async fn run_hdr_chart(out: &str, secs: u64) {
     let (w, h) = (3840, 2160);
     let frame = std::env::temp_dir().join("pico-hdr-probe.p010");
-    std::fs::write(&frame, hdr_test_frame_p010(w, h)).expect("write chart");
+    std::fs::write(&frame, hdr_test_frame_p010(w, h, None)).expect("write chart");
     let meta = hdr_test_metadata();
     let args = hdr_test_gst_args(&frame.to_string_lossy(), w, h, 90, 60_000, meta);
     let mut child = Command::new("gst-launch-1.0")

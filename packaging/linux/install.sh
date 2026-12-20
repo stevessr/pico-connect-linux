@@ -16,6 +16,7 @@ files=(
   bin/pico-connect-gui
   lib/pico-connect-linux/driver_pico_linux.so
   lib/pico-connect-linux/libpico_vulkan_layer.so
+  lib/pico-connect-linux/pico-kms-fd
   share/applications/pico-connect-gui.desktop
 )
 # /usr/local/lib/udev is not read by udev; system files go under /etc.
@@ -35,7 +36,7 @@ if [ "$uninstall" = 1 ]; then
 fi
 
 for f in "${files[@]}"; do
-  mode=644; case "$f" in bin/*|*.so) mode=755 ;; esac
+  mode=644; case "$f" in bin/*|*.so|*/pico-kms-fd) mode=755 ;; esac
   install -Dm"$mode" "$HERE/$f" "$PREFIX/$f"
 done
 echo "Installed into $PREFIX"

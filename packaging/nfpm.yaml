@@ -38,6 +38,10 @@ contents:
   - src: ${STAGE}/lib/pico-connect-linux/libpico_vulkan_layer.so
     dst: /usr/lib/pico-connect-linux/libpico_vulkan_layer.so
     file_info: { mode: 0755 }
+  # HDR desktop capture; only used after `setcap cap_sys_admin+ep` (docs/HDR.md).
+  - src: ${STAGE}/lib/pico-connect-linux/pico-kms-fd
+    dst: /usr/lib/pico-connect-linux/pico-kms-fd
+    file_info: { mode: 0755 }
   - src: ${STAGE}/lib/udev/rules.d/70-pico-connect-linux.rules
     dst: /usr/lib/udev/rules.d/70-pico-connect-linux.rules
   - src: ${STAGE}/lib/modules-load.d/pico-connect-linux.conf
@@ -84,6 +88,7 @@ overrides:
       - fonts-noto-cjk
     suggests:
       - wf-recorder
+      - wlr-randr
       - steam
   # One .rpm for Fedora (incl. Atomic/Bazzite via rpm-ostree) and openSUSE: libraries by soname,
   # tools by path, and rich `(fedora or suse)` dependencies where the package names differ.
@@ -115,6 +120,7 @@ overrides:
       - (google-noto-sans-cjk-fonts or noto-sans-cjk-fonts)
     suggests:
       - wf-recorder
+      - wlr-randr
   archlinux:
     depends:
       - glibc
@@ -142,6 +148,7 @@ overrides:
       - bubblewrap
       - noto-fonts-cjk
       - wf-recorder
+      - wlr-randr
 
 rpm:
   summary: Open-source PICO Connect for Linux (desktop/SteamVR streaming, DP-VR)

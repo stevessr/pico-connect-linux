@@ -115,29 +115,18 @@ glyph!(
 
 // ---- Layout pieces ----------------------------------------------------------------------
 
-/// Keep anchors with the actual panels: capability-gated panels must never
-/// leave dead links in the sidebar.
-pub struct PageContent {
-    pub body: El,
-    pub sections: Vec<(&'static str, &'static str)>,
-}
-
-pub fn page(
-    k: &Kit,
-    title: &str,
-    trailing: Option<El>,
-    body: Vec<(&'static str, &'static str, El)>,
-) -> PageContent {
+/// Page scaffold: a large title, an optional trailing element and the page body.
+pub fn page(k: &Kit, title: &str, trailing: Option<El>, body: Vec<El>) -> El {
     let mut head = row()
         .w_full()
+        .flex_wrap()
         .center_y()
         .gap(12.0)
         .child(text(title.to_owned()).font(HEADLINE).color(k.c.text_strong));
     if let Some(t) = trailing {
         head = head.child(spacer()).child(t);
     }
-    let sections = body.iter().map(|&(key, label, _)| (key, label)).collect();
-    let body = col()
+    col()
         .w_full()
         .max_w(880.0)
         .gap(22.0)
@@ -145,9 +134,7 @@ pub fn page(
         .pt(30.0)
         .pb(40.0)
         .child(head)
-        .children(body.into_iter().map(|(key, _, panel)| panel.key(key)))
-        .key("page-content");
-    PageContent { body, sections }
+        .children(body)
 }
 
 /// A titled list of rows on one surface, separated by hairlines.
@@ -191,43 +178,22 @@ pub fn panel(k: &Kit) -> El {
 
 /// One setting: label on the left, control on the right.
 pub fn item(k: &Kit, label: &str, control: El) -> El {
-    item_row(k, label, control.label(label))
-}
-
-/// An action already has a name such as “Remove”. Keep that verb rather
-/// than replacing it with the setting's name in the accessibility tree.
-pub fn item_row(k: &Kit, label: &str, control: El) -> El {
     row()
         .w_full()
+        .flex_wrap()
         .min_h(48.0)
         .px(16.0)
         .py(8.0)
-        .gap(16.0)
+        .gap(12.0)
         .center_y()
         .child(
             text(label.to_owned())
                 .font(k.ty.ui)
                 .color(k.c.text_base)
                 .grow(1.0)
-                .min_w(0.0)
-                .wrap(),
+                .min_w(120.0),
         )
         .child(control)
-}
-
-/// Raised, hoverable note. Keep the full text available to assistive technology.
-pub fn info(k: &Kit, hint: &str) -> El {
-    col().size(18.0, 22.0).items_start().child(
-        row().size(15.0, 15.0).radius(7.5).center()
-            .border(1.0, k.c.border_strong).hover_fill(k.c.hover)
-            .child(text("?").font(k.ty.text_xsmall_medium).color(k.c.text_muted))
-    ).label(hint.to_owned()).help(hint.to_owned()).help_delay(0.18)
-}
-
-pub fn explained(k: &Kit, label: &str, hint: &str, control: El) -> El {
-    row().w_full().min_h(48.0).px(16.0).py(8.0).gap(6.0).center_y()
-        .child(text(label.to_owned()).font(k.ty.ui).color(k.c.text_base).shrink().min_w(0.0).wrap())
-        .child(info(k, hint)).child(spacer()).child(control.label(label))
 }
 
 /// A setting whose control sits under its label (wide controls).
@@ -255,7 +221,7 @@ pub fn row_pad(content: El) -> El {
         .py(12.0)
         .gap(10.0)
         .center_y()
-        .child(content.shrink().min_w(0.0).wrap())
+        .child(content)
 }
 
 pub fn dot(c: Color, size: f32) -> El {
@@ -347,7 +313,16 @@ pub fn meter(k: &Kit, label: &str, value: f32) -> El {
 // ---- Controls ---------------------------------------------------------------------------
 
 pub fn switch(k: &Kit, on: bool, f: impl Fn(&mut Gui) + 'static) -> El {
-    Switch::new(on).hide_label().on_toggle(f).build(k)
+    switch_with(k, on, false, f)
+}
+
+/// A switch that can be greyed out (`disabled`: shown, not operable).
+pub fn switch_with(k: &Kit, on: bool, disabled: bool, f: impl Fn(&mut Gui) + 'static) -> El {
+    Switch::new(on)
+        .hide_label()
+        .disabled(disabled)
+        .on_toggle(f)
+        .build(k)
 }
 
 pub fn seg<S: AsRef<str>>(
@@ -362,9 +337,8 @@ pub fn seg<S: AsRef<str>>(
         .build(k)
 }
 
-pub fn slider_item(
+pub fn slider(
     k: &Kit,
-    label: &str,
     key: &'static str,
     value: f32,
     range: std::ops::RangeInclusive<f32>,
@@ -372,23 +346,25 @@ pub fn slider_item(
     shown: String,
     f: impl Fn(&mut Gui, f32, bool) + 'static,
 ) -> El {
-    item(k, label, slider(k, label, key, value, range, step, shown, f))
+    slider_with(k, key, value, range, step, shown, false, f)
 }
 
-pub fn slider(
+/// A slider that can be greyed out (`disabled`: shown, not operable).
+#[allow(clippy::too_many_arguments)]
+pub fn slider_with(
     k: &Kit,
-    label: &str,
     key: &'static str,
     value: f32,
     range: std::ops::RangeInclusive<f32>,
     step: f32,
     shown: String,
+    disabled: bool,
     f: impl Fn(&mut Gui, f32, bool) + 'static,
 ) -> El {
     Slider::new(key, value)
-        .label(label)
         .range(range)
         .step(step)
+        .disabled(disabled)
         .hide_label()
         .value_text(shown.clone())
         .width(240.0)
@@ -415,82 +391,20 @@ pub fn select(
     current: &str,
     f: impl Fn(&mut Gui, &str) + Clone + 'static,
 ) -> El {
-    select_owned(s, k, layer, key, opts.into_iter().map(|(id, label)| (id.to_owned(), label)).collect(), current, f)
-}
-
-/// Select with runtime-discovered stable identifiers (e.g. monitor connector names).
-pub fn select_owned(
-    s: &Gui,
-    k: &Kit,
-    layer: &mut Vec<El>,
-    key: &'static str,
-    opts: Vec<(String, String)>,
-    current: &str,
-    f: impl Fn(&mut Gui, &str) + Clone + 'static,
-) -> El {
-    select_owned_width(s, k, layer, key, opts, current, 250.0, f)
-}
-
-pub fn select_owned_width(s: &Gui, k: &Kit, layer: &mut Vec<El>, key: &'static str, opts: Vec<(String, String)>, current: &str, width: f32, f: impl Fn(&mut Gui, &str) + Clone + 'static) -> El {
     let options: Vec<SelectOption> = opts
         .into_iter()
         .map(|(id, l)| SelectOption::new(id, l))
         .collect();
     Select::options(key, options)
         .appearance(SelectAppearance::Field)
-        .width(width)
-        .menu_width(width)
+        .width(250.0)
+        .menu_width(250.0)
         .current(Some(current))
         .open(s.open == Some(key))
         .on_toggle(move |s: &mut Gui| s.open = if s.open == Some(key) { None } else { Some(key) })
         .on_close(|s: &mut Gui| s.open = None)
         .on_choose(move |s: &mut Gui, v: &str, _: &mut Tx| {
             s.open = None;
-            f(s, v);
-        })
-        .build(k, layer)
-}
-
-pub fn select_dynamic(
-    s: &Gui,
-    k: &Kit,
-    layer: &mut Vec<El>,
-    key: String,
-    opts: Vec<(String, String)>,
-    current: &str,
-    f: impl Fn(&mut Gui, &str) + Clone + 'static,
-) -> El {
-    let options: Vec<SelectOption> = opts
-        .into_iter()
-        .map(|(id, l)| SelectOption::new(id, l))
-        .collect();
-    let is_open = s.open == Some("display-encoder")
-        && s.open_display.as_deref() == Some(key.as_str());
-    let toggle_key = key.clone();
-    Select::options(key, options)
-        .appearance(SelectAppearance::Field)
-        .width(250.0)
-        .menu_width(250.0)
-        .current(Some(current))
-        .open(is_open)
-        .on_toggle(move |s: &mut Gui| {
-            let same = s.open == Some("display-encoder")
-                && s.open_display.as_deref() == Some(toggle_key.as_str());
-            if same {
-                s.open = None;
-                s.open_display = None;
-            } else {
-                s.open = Some("display-encoder");
-                s.open_display = Some(toggle_key.clone());
-            }
-        })
-        .on_close(|s: &mut Gui| {
-            s.open = None;
-            s.open_display = None;
-        })
-        .on_choose(move |s: &mut Gui, v: &str, _: &mut Tx| {
-            s.open = None;
-            s.open_display = None;
             f(s, v);
         })
         .build(k, layer)

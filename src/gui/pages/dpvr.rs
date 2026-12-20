@@ -67,12 +67,14 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
 
     let tiles = row()
         .w_full()
+        .flex_wrap()
         .gap(10.0)
         .children(CLARITY.iter().map(|&(mode, zh, en, res)| {
             let sel = c.dpvr_clarity_mode == mode;
             let mut t = col()
                 .grow(1.0)
-                .w(0.0)
+                .min_w(140.0)
+                .clip_rounded(10.0)
                 .gap(4.0)
                 .padding(14.0)
                 .radius(10.0)
@@ -92,6 +94,7 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
             if mode == 3 {
                 t = t.child(
                     text(s.t("注视点增强", "Foveated enhancement").to_owned())
+                        .wrap()
                         .font(k.ty.small)
                         .color(k.c.text_accent),
                 );

@@ -1,9 +1,9 @@
 //! GUI state: configuration being edited, live runtime snapshots and transient UI state.
 
+use pico_connect_linux::headset::Features;
 use std::sync::mpsc;
 use std::sync::{Arc, RwLock};
 
-use pico_connect_linux::media::audio::{DeviceAction, DeviceStatus};
 use rune::TextEdit;
 use rune_kit::NumberFieldState;
 
@@ -16,6 +16,15 @@ use pico_connect_linux::vr::steamvr_install::SteamVrStatus;
 pub const DEFAULT_PORT: u16 = 56137;
 pub const TOAST_SECS: f64 = 4.0;
 pub const STEAMVR_POLL_SECS: f64 = 2.0;
+/// How often the Streaming page re-checks whether the HDR desktop can work (helper granted,
+/// monitors in HDR mode).
+pub const HDR_POLL_SECS: f64 = 5.0;
+
+/// What `kms_hdr::check_support` found.
+pub type HdrSupport = Result<
+    Vec<pico_connect_linux::desktop::kms_hdr::HdrOutput>,
+    pico_connect_linux::desktop::kms_hdr::HdrBlocked,
+>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lang {
@@ -46,6 +55,12 @@ pub enum Page {
 }
 
 impl Page {
+    /// Whether this page applies to the connected headset: only headsets with a DisplayPort
+    /// input on the 20 protocol (PICO Space Pro) have DP-VR.
+    pub fn applies_to(self, f: Features) -> bool {
+        self != Page::DpVr || f.dpvr
+    }
+
     pub const ALL: [Page; 7] = [
         Page::Overview,
         Page::Stream,
@@ -62,7 +77,7 @@ impl Page {
             Page::Stream => ("串流", "Streaming"),
             Page::DpVr => ("DP-VR", "DP-VR"),
             Page::Desktop => ("桌面与键鼠", "Desktop & Input"),
-            Page::Tracking => ("追踪", "Tracking"),
+            Page::Tracking => ("面部与眼动", "Face & Eyes"),
             Page::SteamVr => ("SteamVR", "SteamVR"),
             Page::Logs => ("日志", "Logs"),
         };
@@ -72,16 +87,13 @@ impl Page {
 
 /// Results from background work, drained on the UI thread every frame.
 pub enum Event {
-    Service(crate::actions::Completion),
-    AudioDevices(anyhow::Result<DeviceStatus>),
-    EncoderSpeed(Option<pico_connect_linux::desktop::benchmark::Report>),
-    Encoders(Vec<pico_connect_linux::media::encoder_probe::DeviceChoices>),
     SteamVr(SteamVrStatus),
     SteamVrLogs(Vec<pico_connect_linux::vr::steamvr_logs::SteamVrLogSource>),
     Displays(Vec<DisplayInfo>),
     Toast(String, bool),
     /// A SteamVR / Steam restart finished: message, success.
     SteamRestarted(String, bool),
+    HdrSupport(HdrSupport),
 }
 
 pub struct Toast {
@@ -96,8 +108,6 @@ pub struct Core {
     pub hub: Arc<VrTrackingHub>,
     pub status: Arc<RwLock<RuntimeState>>,
     pub handle: Option<RuntimeHandle>,
-    pub service_busy: bool,
-    pub generation: u64,
     pub tx: mpsc::Sender<Event>,
     pub rx: mpsc::Receiver<Event>,
 }
@@ -106,32 +116,15 @@ pub struct Gui {
     pub core: Core,
     /// Headless snapshot or demo scene: the view shows fixed data and no service runs.
     pub demo: bool,
+    pub tray: Option<rune::Tray>,
     pub lang: Lang,
     pub page: Page,
-    pub stream_tab: crate::pages::stream::StreamTab,
-    /// Disambiguates short sections that all clamp to the end of a page.
-    pub last_jump: Option<&'static str>,
-    pub finder: crate::search::Finder,
-    pub logs: crate::pages::logs::LogView,
-    pub confirm: Option<crate::feedback::Action>,
-    pub stick_side: usize,
-    pub measure_press: Option<(std::time::Instant, Option<rune::Key>)>,
-    pub flick_calibration: Option<pico_connect_linux::desktop::input::FlickCalibration>,
-    pub service_settings: Option<crate::settings::Settings>,
-    pub pending_start: Option<u64>,
-
-    pub binding_draft: Vec<u16>,
-    pub controller_yaw: [f32; 2],
-    /// Key of the open dropdown or binding picker.
+    /// Key of the open dropdown, if any.
     pub open: Option<&'static str>,
-    pub bitrate_submenu: Option<u32>,
-    /// Specific dynamic dropdown key when `open == Some("display-encoder")`.
-    pub open_display: Option<String>,
     pub now: f64,
     pub toast: Option<Toast>,
 
     pub cfg: ServerConfig,
-    pub encoder_picker: crate::pages::encoder_picker::Picker,
     pub bind_port: u16,
     pub enable_usb: bool,
     pub host_name: TextEdit,
@@ -139,16 +132,8 @@ pub struct Gui {
     pub port_field: NumberFieldState,
     pub vr_w_field: NumberFieldState,
     pub vr_h_field: NumberFieldState,
-    pub bitrate_edit: Option<crate::pages::stream::Bitrate>,
-    pub desktop_bitrate_field: NumberFieldState,
-    pub wifi_vr_bitrate_field: NumberFieldState,
 
     pub displays_edit: Vec<DisplayInfo>,
-    pub resize_target: Option<String>,
-    pub virtual_options_open: bool,
-    pub virtual_width: u32,
-    pub virtual_height: u32,
-    pub virtual_fps: u32,
     pub displays_rev: u64,
     pub origin_fields: Vec<(NumberFieldState, NumberFieldState)>,
 
@@ -172,10 +157,10 @@ pub struct Gui {
     /// When "Restart Steam" was pressed once; a second press within a few seconds confirms.
     pub steam_restart_armed_at: Option<f64>,
     pub last_steamvr_poll: f64,
-    pub audio_status: Option<DeviceStatus>,
-    pub audio_pending: Option<DeviceAction>,
-    pub audio_error: Option<String>,
-    pub audio_checked_at: f64,
+    /// Whether the HDR desktop can work here; `None` until the first check finished.
+    pub hdr_support: Option<HdrSupport>,
+    pub hdr_inflight: bool,
+    pub last_hdr_poll: f64,
 
     /// Settings as last written to disk, and when the current ones started to differ.
     pub saved_settings: Option<crate::settings::Settings>,
@@ -183,13 +168,23 @@ pub struct Gui {
 }
 
 impl Gui {
+    /// What the connected headset can use; everything while none is connected, so settings
+    /// for other headsets stay reachable.
+    pub fn features(&self) -> Features {
+        self.st
+            .connected_peer
+            .as_ref()
+            .map_or(Features::ALL, |p| Features::of(p.hmd_model, p.protocol))
+    }
+
     pub fn new(demo: bool) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .expect("tokio runtime");
         let hub = {
-            let _g = rt.enter();
+            // Entering the runtime also starts OSCQuery discovery, even without a server.
+            let _g = (!demo).then(|| rt.enter());
             VrTrackingHub::new()
         };
         let (tx, rx) = mpsc::channel();
@@ -202,29 +197,14 @@ impl Gui {
                 hub,
                 status,
                 handle: None,
-                service_busy: false,
-                generation: 0,
                 tx,
                 rx,
             },
             demo,
+            tray: None,
             lang: Lang::detect(),
             page: Page::Overview,
-            stream_tab: crate::pages::stream::StreamTab::Vr,
-            last_jump: None,
-            finder: Default::default(),
-            logs: Default::default(),
-            confirm: None,
-            stick_side: 0,
-            measure_press: None,
-            flick_calibration: None,
-            service_settings: None,
-            pending_start: None,
-            binding_draft: Vec::new(),
-            controller_yaw: [0.0; 2],
             open: None,
-            bitrate_submenu: None,
-            open_display: None,
             now: 0.0,
             toast: None,
             host_name: TextEdit::new(cfg.device_name.clone()),
@@ -232,19 +212,10 @@ impl Gui {
             port_field: NumberFieldState::new(Some(DEFAULT_PORT as f64)),
             vr_w_field: NumberFieldState::new(Some(cfg.vr_width as f64)),
             vr_h_field: NumberFieldState::new(Some(cfg.vr_height as f64)),
-            bitrate_edit: None,
-            desktop_bitrate_field: NumberFieldState::new(Some(cfg.desktop_bitrate_kbps as f64 / 1000.0)),
-            wifi_vr_bitrate_field: NumberFieldState::new(Some(cfg.wireless_vr_initial_kbps() as f64 / 1000.0)),
             cfg,
-            encoder_picker: Default::default(),
             bind_port: DEFAULT_PORT,
             enable_usb: true,
             displays_edit: Vec::new(),
-            resize_target: None,
-            virtual_options_open: false,
-            virtual_width: 1920,
-            virtual_height: 1080,
-            virtual_fps: 60,
             displays_rev: 0,
             origin_fields: Vec::new(),
             edge_armed: false,
@@ -257,14 +228,13 @@ impl Gui {
             steamvr_logs: Vec::new(),
             steamvr_log_source: 0,
             steamvr_inflight: false,
-            audio_status: None,
-            audio_pending: None,
-            audio_error: None,
-            audio_checked_at: -5.0,
             steamvr_repoll: false,
             steam_restarting: false,
             steam_restart_armed_at: None,
             last_steamvr_poll: -10.0,
+            hdr_support: None,
+            hdr_inflight: false,
+            last_hdr_poll: -10.0,
             saved_settings: None,
             settings_dirty_since: None,
         };
@@ -274,47 +244,6 @@ impl Gui {
 
     pub fn t<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
         if self.lang == Lang::Zh { zh } else { en }
-    }
-
-    pub fn peer_name(&self) -> Option<&str> {
-        self.st.connected_peer.as_ref().map(|p| p.hmd_name.as_str())
-    }
-
-    pub fn modern_protocol(&self) -> bool {
-        self.cfg.protocol_profile(self.peer_name()).modern()
-    }
-
-    pub fn page_visible(&self, page: Page) -> bool {
-        page != Page::DpVr || self.modern_protocol()
-    }
-
-    pub fn visible_pages(&self) -> impl Iterator<Item = Page> + '_ {
-        Page::ALL.into_iter().filter(|&page| self.page_visible(page))
-    }
-
-    pub fn set_page(&mut self, page: Page) {
-        if self.page != page { self.measure_press = None; }
-        self.page = page;
-        self.last_jump = None;
-        self.open = None;
-    }
-
-    pub fn ensure_visible_page(&mut self) {
-        if !self.page_visible(self.page) {
-            self.set_page(Page::Stream);
-        }
-    }
-
-    pub fn select_protocol_version(&mut self, id: &str) {
-        self.cfg.app_version_name = match id {
-            "auto" => None,
-            "10.6.6" | "10.6.7" | "20.6.7.8" => Some(id.to_owned()),
-            _ => return,
-        };
-        self.ensure_visible_page();
-        self.sync_fields();
-        let msg = self.t("协议版本已选择，应用并重启服务后生效", "Protocol selected; apply and restart the service").to_owned();
-        self.toast(msg, true);
     }
 
     pub fn running(&self) -> bool {
@@ -349,15 +278,9 @@ impl Gui {
         self.vr_h_field.set_value(Some(self.cfg.vr_height as f64));
     }
 
-    pub fn sync_bitrate_fields(&mut self) {
-        self.desktop_bitrate_field.set_value(Some(self.cfg.desktop_bitrate_kbps as f64 / 1000.0));
-        self.wifi_vr_bitrate_field.set_value(Some(self.cfg.wireless_vr_initial_kbps() as f64 / 1000.0));
-    }
-
     /// Refresh every text and number field from `cfg` (after loading settings).
     pub fn sync_fields(&mut self) {
         self.sync_vr_fields();
-        self.sync_bitrate_fields();
         self.host_name = TextEdit::new(self.cfg.device_name.clone());
         self.osc_target = TextEdit::new(self.cfg.osc_target.to_string());
         self.port_field.set_value(Some(self.bind_port as f64));

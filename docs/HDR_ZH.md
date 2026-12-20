@@ -11,6 +11,45 @@
 - **头显会读 HDR10 静态元数据**：MaxCLL（内容亮度 SEI）决定色调曲线的输入范围，应按内容的实际峰值发送。
 - **饱和色的高光会偏色**：映射后每个通道单独截断，饱和色变亮时会偏黄、发白。要避免这种情况，需要在电脑端编码前先压缩高光。
 
+## HDR 桌面串流
+
+运行在 HDR 模式下的物理显示器，会直接从它的 HDR 桌面采集，在电脑端按头显面板做色调映射后串流。条件满足时自动启用，GUI 的 **串流 → HDR** 里显示当前状态。
+
+需要满足：
+
+- NVIDIA 显卡和 CUDA 版本（NVENC、`cudaconvertscale`）。HDR10 输出需要 H.265。
+- 显示器处于 HDR 模式，合成器以高于 8 bit 的 PQ / BT.2020 扫描输出（KWin 用 FP16 或 10 bit 缓冲）。
+- `pico-kms-fd` 有权读取扫描输出缓冲（CAP_SYS_ADMIN）：
+  - NixOS：`programs.pico-connect-linux.desktopHdr = true;`
+  - 其他发行版：`sudo setcap cap_sys_admin+ep /usr/lib/pico-connect-linux/pico-kms-fd`（用 `install.sh` 安装的在 `<prefix>/lib/pico-connect-linux/pico-kms-fd`）。
+
+  这个辅助程序只做一件事：通过 socket 把某个显示器当前的帧缓冲以只读 DMA-BUF 交出去。它不加载插件，也不执行其他程序。但授权之后，本机任何用户都能读到显示器上的画面。
+
+GUI 停留在串流页时，每隔几秒检测一次上面这些条件。缺少任何一项，HDR 分组就会变灰禁用，并说明该怎么处理；条件都满足时，列出当前处于 HDR 模式的显示器。`pico-kms-fd --check` 输出的是同样的检测结果。
+
+影响范围：
+
+- 只作用于物理显示器，且上面的条件都满足时才启用。虚拟显示器、SDR 显示器以及任何失败情况都走原来的采集（ScreenCast / screencopy / X11）；HDR 采集一帧都没出时，也会回退到原路径。
+- 键鼠共享（PCH）、剪贴板、显示器布局照常工作。
+- 扫描输出缓冲里没有硬件光标，所以会把光标平面合成进画面。
+
+颜色映射（`src/desktop/hdr.rs`，思路同 ImmersiveVR 的 `blit.frag`）：
+
+1. 用 BT.2446 方法 A 把亮度缩限以内的信号亮度映射到面板范围，高光柔和过渡；按 MaxRGB 计算，保持色相。
+2. **头显 HDR 模式**（默认打开）下按 10-bit HDR10 发出：先套用头显自身曲线的反函数（在 MaxCLL 1000 下实测，此时始终发送 MaxCLL 1000），头显按亮度缩放后正好得到目标颜色，不会出现单通道截断。
+3. 关闭后（`--desktop-hdr-sdr`）按普通 SDR 串流发出：用保持亮度的色域裁剪转到 BT.709，再做 sRGB 编码，和 ImmersiveVR 写入 SDR 交换链的做法一样。
+
+| 设置 | 默认 | |
+| --- | ---: | --- |
+| 头显 HDR 模式 | 开 | 下次串流生效。 |
+| 亮度缩限 | 320 nits | 实时生效。 |
+
+```sh
+pico-connect-linux --desktop-hdr-max-nits 320     # 另有 --desktop-hdr-sdr、--no-desktop-hdr
+```
+
+没有 CAP_SYS_ADMIN 也能测试采集：`examples/kms_fake_helper.rs` 用同样的协议提供一块已知色块的缓冲（设 `PICO_KMS_FAKE_CURSOR=1` 再加一个光标）。在 `--gst-pipeline` 里把它作为 `picokmssrc` 的 `helper=` 传入；`--patches MIN MAX [sdr]` 会打印串流里应有的数值。
+
 ## 头显的处理流程
 
 1. 解码后的画面作为 HDR 缓冲交给空间合成器（`com.pico.spatial.runtime_service`，`libspatial.engine.so`）。
