@@ -21,14 +21,12 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::proto::ps_rpc::{ControllerVibrationEvent, SideType};
-use crate::vr::session::{
-    BODY_TRACKER_JOINTS, HAND_JOINT_COUNT, HandSnapshot, VrTrackingHub,
-};
+use crate::vr::session::{HAND_JOINT_COUNT, HandSnapshot, VrTrackingHub};
 
 pub const BRIDGE_MAGIC: u32 = 0x5049_434F; // "PICO"
 /// Driver -> GUI DP output status record (`BridgeDpStatusPacket`, same 20 bytes as haptics).
 pub const DP_STATUS_MAGIC: u32 = 0x5044_5354; // "PDST"
-pub const BRIDGE_VERSION: u32 = 10;
+pub const BRIDGE_VERSION: u32 = 9;
 pub const SHM_MAGIC: u32 = 0x5056_4B46; // "PVKF" (PICO Vulkan Frame)
 pub const ENCODED_MAGIC: u32 = 0x5045_4E43; // "PENC" (Zero-copy NVENC encoded eye frame)
 pub const SHM_MAX_W: usize = 16384;
@@ -126,36 +124,7 @@ impl From<&HandSnapshot> for BridgeHandData {
     }
 }
 
-pub const BODY_TRACKER_COUNT: usize = 8;
-
-/// Binary SteamVR generic tracker payload sent per body tracker in `BridgeTrackingPacket` (64 bytes).
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct BridgeBodyTrackerData {
-    pub active: u32,
-    pub joint_type: u32,
-    pub pos: [f32; 3],
-    pub rot: [f32; 4], // x, y, z, w
-    pub lin_vel: [f32; 3],
-    pub ang_vel: [f32; 3],
-    pub pad: u32,
-}
-
-impl Default for BridgeBodyTrackerData {
-    fn default() -> Self {
-        Self {
-            active: 0,
-            joint_type: 0,
-            pos: [0.0; 3],
-            rot: [0.0, 0.0, 0.0, 1.0],
-            lin_vel: [0.0; 3],
-            ang_vel: [0.0; 3],
-            pad: 0,
-        }
-    }
-}
-
-/// Binary tracking packet sent from Rust server -> C++ `driver_pico_linux.so` over `vr-bridge.sock` (2536 bytes).
+/// Binary tracking packet sent from Rust server -> C++ `driver_pico_linux.so` over `vr-bridge.sock` (2016 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BridgeTrackingPacket {
@@ -180,9 +149,7 @@ pub struct BridgeTrackingPacket {
     pub enc_codec: u32,
     pub enc_bitrate_kbps: u32,
     pub enc_force_idr_seq: u32,
-    /// 0 = ET-AADT + Fixed-AADT Curve 1 (20.6.7+), 1 = Fixed-AADT Curve 1/2 (10.6.6 / PICO 4 Ultra),
-    /// 2 = plain uniformly-sampled copy. Formerly `enc_plain_copy` / `enc_pad`.
-    pub enc_aadt_mode: u32,
+    pub dp_relink_seq: u32,
     pub left_gaze: [f32; 2],
     pub right_gaze: [f32; 2],
     pub left_fov: [f32; 4],  // left, right, up, down (tan or rad)
@@ -219,22 +186,18 @@ pub struct BridgeTrackingPacket {
     pub left_eye_rot: [f32; 4], // x, y, z, w
     pub right_eye_pos: [f32; 3],
     pub right_eye_rot: [f32; 4], // x, y, z, w
-    // Tracking origin (0=undef, 1=eye, 2=floor, 3=stage) & local space height (m)
-    pub tracking_origin: u32,
-    pub local_space_height: f32,
-    // Normalized battery levels [0.0, 1.0] for HMD and controllers
+    // Battery levels in [0.0, 1.0] for the headset and the controllers.
     pub hmd_battery: f32,
     pub left_battery: f32,
     pub right_battery: f32,
-    /// Optional v10 extension. Older drivers ignore the former battery padding.
-    pub dp_relink_seq: u32,
+    pub battery_pad: u32,
+    // Controller linear acceleration (m/s^2), filled into the SteamVR pose like the official driver.
     pub left_lin_acc: [f32; 3],
     pub right_lin_acc: [f32; 3],
-    /// Combined gaze in head space (-Z forward, +Y up), valid when gaze_valid is 1.
+    /// Combined eye gaze for SteamVR's `/eyetracking` input: unit direction in head space
+    /// (-Z forward, +Y up), meaningful when `gaze_valid` is 1.
     pub gaze_valid: u32,
     pub gaze_dir: [f32; 3],
-    // 8-slot Full-Body Tracking (PICO Motion Tracker)
-    pub body_trackers: [BridgeBodyTrackerData; BODY_TRACKER_COUNT],
 }
 
 /// Wire header sent from `driver_pico_linux.so` zero-copy NVENC over `vr-encoded.sock` (104 bytes).
@@ -259,8 +222,7 @@ pub struct EncodedEyePacketHeader {
     pub encode_finish_ms: i64,
 }
 
-const _: () = assert!(std::mem::size_of::<BridgeBodyTrackerData>() == 64);
-const _: () = assert!(std::mem::size_of::<BridgeTrackingPacket>() == 2536);
+const _: () = assert!(std::mem::size_of::<BridgeTrackingPacket>() == 2016);
 const _: () = assert!(std::mem::size_of::<EncodedEyePacketHeader>() == 104);
 
 /// Binary haptic feedback packet sent from C++ `driver_pico_linux.so` -> Rust server.
@@ -305,39 +267,27 @@ pub fn spawn_steamvr_driver_bridge(
     hub: Arc<VrTrackingHub>,
     haptic_tx: broadcast::Sender<ControllerVibrationEvent>,
     driver_connected_tx: watch::Sender<bool>,
-    stop_rx: watch::Receiver<bool>,
-) -> tokio::task::JoinHandle<()> {
-    spawn_bridge_at(bridge_socket_path(), hub, haptic_tx, driver_connected_tx, stop_rx)
-}
-
-pub(crate) fn spawn_bridge_at(
-    sock_path: PathBuf,
-    hub: Arc<VrTrackingHub>,
-    haptic_tx: broadcast::Sender<ControllerVibrationEvent>,
-    driver_connected_tx: watch::Sender<bool>,
     mut stop_rx: watch::Receiver<bool>,
-) -> tokio::task::JoinHandle<()> {
+) {
     tokio::spawn(async move {
+        let sock_path = bridge_socket_path();
         let _ = std::fs::remove_file(&sock_path);
         let listener = match UnixListener::bind(&sock_path) {
             Ok(l) => l,
             Err(e) => {
-                warn!(path = %sock_path.display(), err = %e, "{}", crate::i18n::tr("failed to bind SteamVR driver bridge socket", "绑定 SteamVR 驱动桥接套接字失败"));
+                warn!(path = %sock_path.display(), "failed to bind SteamVR driver bridge socket: {e}");
                 return;
             }
         };
         let bound_id = std::fs::metadata(&sock_path)
             .ok()
             .map(|m| (m.dev(), m.ino()));
-        info!(path = %sock_path.display(), "{}", crate::i18n::tr("SteamVR OpenVR driver bridge socket listening", "SteamVR OpenVR 驱动桥接套接字正在监听"));
+        info!(path = %sock_path.display(), "SteamVR OpenVR driver bridge socket listening");
 
         let conn_gen = Arc::new(AtomicU64::new(0));
-        let mut clients = tokio::task::JoinSet::new();
-        let (stop_clients, _) = watch::channel(false);
 
         loop {
             tokio::select! {
-                Some(_) = clients.join_next(), if !clients.is_empty() => {}
                 res = stop_rx.changed() => {
                     if res.is_err() || *stop_rx.borrow() {
                         break;
@@ -347,15 +297,15 @@ pub(crate) fn spawn_bridge_at(
                     match accept_res {
                         Ok((stream, _)) => {
                             let my_gen = conn_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                            info!(gen = my_gen, "{}", crate::i18n::tr("SteamVR driver_pico_linux.so connected!", "SteamVR driver_pico_linux.so 已连接！"));
+                            info!(gen = my_gen, "SteamVR driver_pico_linux.so connected!");
                             let _ = driver_connected_tx.send(true);
                             let hub_c = Arc::clone(&hub);
                             let hap_c = haptic_tx.clone();
                             let conn_tx = driver_connected_tx.clone();
                             let gen_c = Arc::clone(&conn_gen);
-                            let mut conn_stop = stop_clients.subscribe();
+                            let mut conn_stop = stop_rx.clone();
 
-                            clients.spawn(async move {
+                            tokio::spawn(async move {
                                 let (mut reader, mut writer) = stream.into_split();
                                 // Reader task: receive haptic vibration commands from SteamVR
                                 let hub_status = Arc::clone(&hub_c);
@@ -431,7 +381,6 @@ pub(crate) fn spawn_bridge_at(
                                             enc_codec: snap.enc_codec,
                                             enc_bitrate_kbps: snap.enc_bitrate_kbps,
                                             enc_force_idr_seq: snap.enc_force_idr_seq,
-                                            enc_aadt_mode: snap.enc_aadt_mode,
                                             dp_relink_seq: snap.dp_relink_seq,
                                             left_gaze: snap.eye.left_gaze_2d,
                                             right_gaze: snap.eye.right_gaze_2d,
@@ -475,35 +424,14 @@ pub(crate) fn spawn_bridge_at(
                                             left_eye_rot: snap.left_eye_rot,
                                             right_eye_pos: snap.right_eye_pos,
                                             right_eye_rot: snap.right_eye_rot,
-                                            tracking_origin: snap.tracking_origin as u32,
-                                            local_space_height: snap.local_space_height,
                                             hmd_battery: battery_fraction(snap.hmd_battery_percent),
                                             left_battery: battery_fraction(snap.left_controller.battery_percent),
                                             right_battery: battery_fraction(snap.right_controller.battery_percent),
+                                            battery_pad: 0,
                                             left_lin_acc: snap.left_controller_pose.linear_acceleration,
                                             right_lin_acc: snap.right_controller_pose.linear_acceleration,
                                             gaze_valid: u32::from(steamvr_gaze.is_some()),
                                             gaze_dir: steamvr_gaze.unwrap_or([0.0, 0.0, -1.0]),
-                                            body_trackers: std::array::from_fn(|slot| {
-                                                let j_idx = BODY_TRACKER_JOINTS[slot];
-                                                let enabled = (snap.body_tracking.enabled_tracker_mask
-                                                    & (1u32 << slot))
-                                                    != 0;
-                                                let mapped = snap.motion_trackers.roles[slot];
-                                                let j = if let Some(id) = mapped {
-                                                    snap.motion_trackers.poses.get(&id).copied().unwrap_or_default()
-                                                } else { snap.body_tracking.joints[j_idx] };
-                                                let active = enabled && j.valid && (mapped.is_some() || snap.body_tracking.active);
-                                                BridgeBodyTrackerData {
-                                                    active: u32::from(active),
-                                                    joint_type: j_idx as u32,
-                                                    pos: j.pos,
-                                                    rot: j.rot,
-                                                    lin_vel: j.lin_vel,
-                                                    ang_vel: j.ang_vel,
-                                                    pad: 0,
-                                                }
-                                            }),
                                         };
                                         let bytes = unsafe {
                                             std::slice::from_raw_parts(
@@ -511,33 +439,28 @@ pub(crate) fn spawn_bridge_at(
                                                 std::mem::size_of::<BridgeTrackingPacket>(),
                                             )
                                         };
-                                        tokio::select! {
-                                            _ = conn_stop.wait_for(|stop| *stop) => break,
-                                            res = writer.write_all(bytes) => if res.is_err() { break; },
+                                        if writer.write_all(bytes).await.is_err() {
+                                            break;
                                         }
                                     }
                                 }
 
                                 h_reader.abort();
-                                let _ = h_reader.await;
                                 if gen_c.load(Ordering::Acquire) == my_gen {
                                     let _ = conn_tx.send(false);
                                     hub_c.set_dp_driver_status(None);
                                 }
-                                info!(gen = my_gen, "{}", crate::i18n::tr("SteamVR driver_pico_linux.so disconnected", "SteamVR driver_pico_linux.so 已断开"));
+                                info!(gen = my_gen, "SteamVR driver_pico_linux.so disconnected");
                             });
                         }
                         Err(e) => {
-                            debug!("{}", crate::tr_fmt!("SteamVR bridge accept error: {e}", "SteamVR 桥接服务接受连接失败：{e}"));
+                            debug!("SteamVR bridge accept error: {e}");
                             break;
                         }
                     }
                 }
             }
         }
-        // Even an accept error must retire clients before the shared hub is reused.
-        stop_clients.send_replace(true);
-        while clients.join_next().await.is_some() {}
         let _ = driver_connected_tx.send(false);
         if let Some(id) = bound_id
             && std::fs::metadata(&sock_path)
@@ -547,8 +470,8 @@ pub(crate) fn spawn_bridge_at(
         {
             let _ = std::fs::remove_file(&sock_path);
         }
-        debug!("{}", crate::i18n::tr("SteamVR driver bridge stopped", "SteamVR 驱动桥接服务已停止"));
-    })
+        debug!("SteamVR driver bridge stopped");
+    });
 }
 
 /// Memory-mapped reader for Vulkan captured SteamVR stereo frames (`vr-frames.shm`).
@@ -565,16 +488,13 @@ pub type StereoRgba = (Vec<u8>, Vec<u8>, i64, [f32; 2], [f32; 2]);
 
 impl SteamVrShmReader {
     pub fn open_or_create() -> anyhow::Result<Self> {
-        Self::open_path(&shm_frame_path())
-    }
-
-    pub(super) fn open_path(path: &std::path::Path) -> anyhow::Result<Self> {
+        let path = shm_frame_path();
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(path)?;
+            .open(&path)?;
         file.set_len(SHM_TOTAL_SIZE as u64)?;
         use std::os::fd::AsRawFd;
         let ptr = unsafe {
@@ -801,11 +721,7 @@ mod tests {
     #[test]
     fn bridge_abi_struct_sizes_match_cpp() {
         assert_eq!(std::mem::size_of::<BridgeHandData>(), 792);
-        assert_eq!(std::mem::size_of::<BridgeBodyTrackerData>(), 64);
-        assert_eq!(std::mem::size_of::<BridgeTrackingPacket>(), 2536);
-        assert_eq!(BRIDGE_VERSION, 10);
-        assert_eq!(std::mem::offset_of!(BridgeTrackingPacket, dp_relink_seq), 1980);
-        assert_eq!(BridgeTrackingPacket::default().dp_relink_seq, 0);
+        assert_eq!(std::mem::size_of::<BridgeTrackingPacket>(), 2016);
         assert_eq!(std::mem::size_of::<EncodedEyePacketHeader>(), 104);
         assert_eq!(std::mem::size_of::<BridgeHapticPacket>(), 20);
         assert_eq!(std::mem::size_of::<ShmFrameHeader>(), 128);
