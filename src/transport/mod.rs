@@ -1,7 +1,5 @@
 pub mod framing;
-mod speaker;
 pub mod tcp;
-pub(crate) mod lan;
 pub mod usb;
 
 use bytes::Bytes;
