@@ -1,4 +1,4 @@
-use rune::{col, row, spacer, text};
+use rune::{El, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Kit};
 
 use crate::actions::VrChange;
@@ -16,12 +16,7 @@ fn apply(s: &mut Gui) {
     s.push_config();
 }
 
-pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
-    if !s.modern_protocol() {
-        let title = s.t("协议兼容性", "Protocol compatibility");
-        let message = crate::ui::row_pad(crate::ui::muted(k, s.t("当前 10.x 兼容基线不启用 DP-VR。请在左侧协议版本中选择 20.6.7.8 后重启服务。", "DP-VR is disabled in the 10.x compatibility baseline. Select 20.6.7.8 in the sidebar and restart.")));
-        return page(k, "DP-VR", None, vec![("dp-compat", title, group(k, title, None, vec![message]))]);
-    }
+pub fn view(s: &Gui, k: &Kit) -> El {
     let c = &s.cfg;
     let on = c.dpvr_mode;
 
@@ -52,7 +47,7 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
                 .child(switch(k, on, |s| {
                     s.cfg.dpvr_mode = !s.cfg.dpvr_mode;
                     apply(s);
-                }).label(s.t("DP 直连", "DisplayPort direct"))),
+                })),
         )
         .child(
             col()
@@ -156,7 +151,7 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
         None,
         vec![
             item(k, s.t("单眼面板旋转", "Eye panel rotation"), rot),
-            crate::ui::item_row(
+            item(
                 k,
                 s.t("头显卡在加载画面时", "Headset stuck on the loading screen"),
                 reconnect,
@@ -164,9 +159,5 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
         ],
     );
 
-    page(k, "DP-VR", None, vec![
-        ("dp-mode", s.t("连接模式", "Connection mode"), hero),
-        ("dp-clarity", s.t("清晰度", "Clarity"), clarity),
-        ("dp-panel", s.t("面板", "Panel"), panel),
-    ])
+    page(k, "DP-VR", None, vec![hero, clarity, panel])
 }
