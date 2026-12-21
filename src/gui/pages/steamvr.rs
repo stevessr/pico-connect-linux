@@ -1,10 +1,10 @@
-use rune::{ScrollSpec, col, row, text};
+use rune::{El, ScrollSpec, col, row, text};
 use rune_kit::{Button, ButtonVariant, Kit};
 
 use crate::state::Gui;
 use crate::ui::{Tone, group, item, page, panel, pill};
 
-pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
+pub fn view(s: &Gui, k: &Kit) -> El {
     let sv = &s.steamvr;
     let chip = |label: String, ok: bool| pill(k, &label, if ok { Tone::Good } else { Tone::Idle });
     let mut chips = row()
@@ -152,37 +152,102 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
                 ),
         )],
     );
-    let labels=["Launcher","PICO VR","VR Server","Compositor","Monitor","VR Startup","Steam Console"];
-    let tabs=row().w_full().gap(5.0).flex_wrap().children(labels.iter().enumerate().map(|(i,&name)| {
-        let label=if i==0 {s.t("启动输出","Launcher")} else {name};
-        Button::new(label).variant(if i==s.steamvr_log_source{ButtonVariant::Submit}else{ButtonVariant::Outline})
-            .on_press(move |s:&mut Gui|{s.steamvr_log_source=i;}).build(k)
-    }));
-    let source=s.steamvr_logs.get(s.steamvr_log_source);
-    let detail=source.and_then(|l|l.path.as_ref()).map(|p|p.display().to_string())
-        .unwrap_or_else(||s.t("进程内日志 / 尚无日志文件","In-process log / no log file yet").to_owned());
-    let lines=col().w_full().gap(3.0).padding(8.0).children(
-        source.into_iter().flat_map(|l|l.lines.iter()).enumerate().map(|(i,l)|
-            text(l.clone()).w_full().wrap().font(k.ty.mono).color(k.c.text_base).selectable(true).key(format!("vr-log-{i}"))));
-    let body=if source.is_none_or(|l|l.lines.is_empty()){
-        col().w_full().h(300.0).center().child(text(s.t("暂无该来源的日志","No logs from this source yet")).color(k.c.text_faint))
-    }else{
-        col().w_full().h(300.0).min_h(0.0).scroll(ScrollSpec::stick_bottom()).child(lines)
-            .key(format!("steamvr-log-scroll-{}",s.steamvr_log_source))
-    };
-    let logs=panel(k).w_full()
-        .child(row().w_full().center_y().gap(8.0)
-            .child(text(s.t("SteamVR 日志","SteamVR logs")).font(k.ty.body_medium).color(k.c.text_strong))
-            .child(crate::ui::info(k, s.t("每 2 秒刷新 · 每个来源保留最近 160 行 · 可选中文字复制","Refreshes every 2 seconds · latest 160 lines per source · select text to copy")))
-            .child(Button::new(s.t("刷新","Refresh")).variant(ButtonVariant::Outline).on_press(|s:&mut Gui|s.poll_steamvr()).build(k)))
+    page(
+        k,
+        "SteamVR",
+        None,
+        vec![status, driver, tools, haptics, logs_panel(s, k)],
+    )
+}
+
+/// Tail of SteamVR's log files plus our own VR log, one source at a time.
+fn logs_panel(s: &Gui, k: &Kit) -> El {
+    let tabs = row()
+        .w_full()
+        .gap(5.0)
+        .flex_wrap()
+        .children(s.steamvr_logs.iter().enumerate().map(|(i, l)| {
+            Button::new(l.name)
+                .variant(if i == s.steamvr_log_source {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .on_press(move |s: &mut Gui| s.steamvr_log_source = i)
+                .build(k)
+        }));
+    let source = s.steamvr_logs.get(s.steamvr_log_source);
+    let detail = source
+        .and_then(|l| l.path.as_ref())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| {
+            s.t(
+                "进程内日志 / 尚无日志文件",
+                "In-process log / no log file yet",
+            )
+            .to_owned()
+        });
+    let body =
+        match source.filter(|l| !l.lines.is_empty()) {
+            None => col().w_full().h(300.0).center().child(
+                text(s.t("暂无该来源的日志", "No logs from this source yet")).color(k.c.text_faint),
+            ),
+            Some(l) => col()
+                .w_full()
+                .h(300.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::stick_bottom())
+                .child(col().w_full().gap(3.0).padding(8.0).children(
+                    l.lines.iter().enumerate().map(|(i, line)| {
+                        text(line.clone())
+                            .font(k.ty.mono)
+                            .color(k.c.text_base)
+                            .selectable(true)
+                            .key(format!("vr-log-{i}"))
+                    }),
+                ))
+                .key(format!("steamvr-log-scroll-{}", s.steamvr_log_source)),
+        };
+    panel(k)
+        .w_full()
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(s.t("SteamVR 日志", "SteamVR logs"))
+                        .font(k.ty.body_medium)
+                        .color(k.c.text_strong),
+                )
+                .child(
+                    Button::new(s.t("刷新", "Refresh"))
+                        .variant(ButtonVariant::Outline)
+                        .on_press(|s: &mut Gui| s.poll_steamvr())
+                        .build(k),
+                ),
+        )
         .child(tabs)
-        .child(text(detail).w_full().wrap().font(k.ty.ui).color(k.c.text_muted).selectable(true))
-        .child(col().w_full().border(1.0,k.c.border_weak).radius(8.0).clip_rounded(8.0).child(body));
-    page(k, "SteamVR", None, vec![
-        ("vr-status", s.t("状态", "Status"), status),
-        ("vr-driver", s.t("驱动", "Driver"), driver),
-        ("vr-tools", s.t("重启工具", "Restart tools"), tools),
-        ("vr-haptics", s.t("手柄振动", "Controller haptics"), haptics),
-        ("vr-logs", s.t("SteamVR 日志", "SteamVR logs"), logs),
-    ])
+        .child(
+            text(detail)
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .selectable(true),
+        )
+        .child(
+            col()
+                .w_full()
+                .border(1.0, k.c.border_weak)
+                .radius(8.0)
+                .clip_rounded(8.0)
+                .child(body),
+        )
+        .child(
+            text(s.t(
+                "每 2 秒刷新 · 每个来源保留最近 160 行 · 可选中文字复制",
+                "Refreshes every 2 seconds · latest 160 lines per source · select text to copy",
+            ))
+            .font(k.ty.ui)
+            .color(k.c.text_muted),
+        )
 }
