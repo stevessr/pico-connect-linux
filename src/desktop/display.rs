@@ -460,7 +460,7 @@ pub fn apply_os_display_layout(displays: &[DisplayInfo]) -> Result<String> {
         .filter(|d| {
             d.connected
                 && (d.display_type != DisplayType::KDisplayTypePicoVirtual as i32
-                    || (on_niri && d.display_name.starts_with("Virtual-")))
+                    || (on_niri && super::virtual_display::is_niri_virtual_output(&d.display_name)))
         })
         .collect();
     if physical.is_empty() {

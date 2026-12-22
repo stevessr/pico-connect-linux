@@ -272,7 +272,7 @@ fn live_niri_pointer() {
 }
 
 #[tokio::test]
-#[ignore = "requires an active niri session with vkms Virtual-* output and wf-recorder"]
+#[ignore = "requires niri native virtual output or VKMS setup, and a capture encoder"]
 async fn live_niri_virtual_display_stream_and_input() {
     use pico_connect_linux::{
         desktop::capture::spawn_desktop_video_streamer,
@@ -298,7 +298,10 @@ async fn live_niri_virtual_display_stream_and_input() {
         DisplayType::KDisplayTypePicoVirtual as i32
     );
     assert!(node_id.is_none());
-    assert!(vdisp.display_name.starts_with("Virtual-"));
+    assert!(vdisp.display_name.starts_with("Virtual-") || vdisp.display_name.starts_with("PICO-Virtual-"));
+    if std::env::var("PICO_NIRI_REQUIRE_NATIVE").is_ok_and(|value| value == "1") {
+        assert!(vdisp.display_name.starts_with("PICO-Virtual-"));
+    }
 
     let (ctrl, _) = mpsc::channel(4);
     let (video, mut rx) = mpsc::channel(16);
@@ -355,4 +358,68 @@ async fn live_niri_virtual_display_stream_and_input() {
     );
 
     assert!(mgr.close_virtual_display(&vdisp.display_id).await);
+}
+
+
+#[test]
+fn standalone_niri_native_lifecycle_does_not_elevate_or_adopt_other_outputs() {
+    use std::{fs, os::unix::{fs::PermissionsExt, net::UnixListener}};
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("niri.sock");
+    let _session = UnixListener::bind(&socket).unwrap();
+    let state = tmp.path().join("state.json");
+    let elevated = tmp.path().join("pkexec");
+    let fake_niri = tmp.path().join("niri");
+    fs::write(&fake_niri, include_str!("fixtures/niri_virtual_mock.py")).unwrap();
+    fs::set_permissions(&fake_niri, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&elevated, "#!/bin/sh\n: > \"$TEST_ELEVATED\"\nexit 1\n").unwrap();
+    fs::set_permissions(&elevated, fs::Permissions::from_mode(0o700)).unwrap();
+    let marker = tmp.path().join("attempted-elevation");
+    let path = std::env::join_paths(
+        std::iter::once(tmp.path().to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    ).unwrap();
+    let run = |kind: &str, require_native: bool, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pico-connect-linux"))
+            .arg("vd")
+            .args(args)
+            .env("PATH", &path)
+            .env("NIRI_SOCKET", &socket)
+            .env("XDG_RUNTIME_DIR", tmp.path())
+            .env("TEST_STATE", &state)
+            .env("TEST_ELEVATED", &marker)
+            .env("TEST_NIRI", kind)
+            .env("PICO_NIRI_REQUIRE_NATIVE", if require_native { "1" } else { "0" })
+            .output()
+            .unwrap()
+    };
+    let check = |output: std::process::Output| {
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    // Even when legacy VKMS setup would be possible, a failing native server
+    // must never enter the privileged path or silently reuse another output.
+    let failed = run("fail", false, &["create", "1200x1920"]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("native request rejected"));
+    assert!(!marker.exists());
+    assert!(check(run("native", true, &["list"])).lines().all(|s| !s.contains("external")));
+    check(run("native", true, &["create", "1200x1920"]));
+    let list = check(run("native", true, &["list"]));
+    let name = list.lines().find_map(|line| line.split_whitespace().next()
+        .filter(|name| name.starts_with("PICO-Virtual-"))).unwrap();
+    assert!(list.contains("1200x1920@60.000Hz"), "{list}");
+    assert!(!run("native", true, &["delete", "external"]).status.success());
+    check(run("native", true, &["disable", name]));
+    let list = check(run("native", true, &["list"]));
+    assert!(list.contains(name) && !list.contains("1200x1920"));
+    check(run("native", true, &["delete", name]));
+    assert!(!check(run("native", true, &["list"])).contains(name));
+    assert!(fs::read_to_string(&state).unwrap().contains("external"));
+    let strict_stock = run("stock", true, &["create", "1200x1920"]);
+    assert!(!strict_stock.status.success());
+    assert!(String::from_utf8_lossy(&strict_stock.stderr).contains("PICO_NIRI_REQUIRE_NATIVE"));
+    assert!(check(run("stock", false, &["list"])).contains("Virtual-1"));
+    assert!(check(run("stock", false, &["create", "1200x1920"])).contains("Virtual-1"));
+    assert!(!marker.exists());
 }

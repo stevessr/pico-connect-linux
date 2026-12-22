@@ -18,6 +18,7 @@ pub mod niri_pch;
 pub mod pch_portal;
 pub mod virtual_display;
 mod niri;
+mod niri_virtual;
 mod pointer;
 mod wayfire;
 mod x11_pointer;

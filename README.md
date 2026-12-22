@@ -5,7 +5,7 @@
 pico-connect-linux is an open-source, unofficial Linux implementation of the PICO Connect PC application.
 It is developed and tested primarily on **PICO Space Pro** and is compatible with other headsets that support PICO Connect.
 
-- Desktop streaming with virtual displays and keyboard & mouse sharing (PCH)
+- Desktop streaming with virtual displays and keyboard & mouse sharing (PCH) ([experimental native niri outputs](docs/NIRI_VIRTUAL_OUTPUT.md))
 - SteamVR streaming with controllers and hand tracking, with bare-hand gestures (left palm-up pinch opens the
   Dashboard, steady pinch clicks, fist as grip) and One Euro hand smoothing
 - Face and eye tracking with built-in VRCFaceTracking output (for VRChat)

@@ -5,7 +5,7 @@
 pico-connect-linux 是 PICO 互联（PICO Connect）PC 端的开源 Linux 实现，非官方项目。
 主要基于 **PICO Space Pro** 开发与测试，兼容其他支持 PICO 互联的头显。
 
-- 桌面串流，支持虚拟显示器与键鼠共享（PCH）
+- 桌面串流，支持虚拟显示器与键鼠共享（PCH）（[niri 原生免提权虚拟屏（实验性）](docs/NIRI_VIRTUAL_OUTPUT.md)）
 - SteamVR 串流，支持手柄与手势追踪；裸手手势（左手掌心朝上捏合打开菜单、捏合点击防偏移、握拳当握把）与 One Euro 手部防抖
 - 面部与眼动追踪，内置 VRCFaceTracking 输出（适用于 VRChat）
 - **DP-VR**：经 DisplayPort 传输无压缩画面，低延迟（PICO Space Pro）
