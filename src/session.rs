@@ -7620,12 +7620,15 @@ mod headset_version_tests {
         cfg.pch_enabled = true;
         cfg.pch_edge_capture = true;
         cfg.stream_live_gaze = true;
+        // Clipboard sharing is opt-in; explicitly enable it to test legacy gating.
+        assert!(!cfg.desktop_clipboard);
+        cfg.desktop_clipboard = true;
         let json: serde_json::Value = serde_json::from_str(&cfg.connection_config_json_for(true, Some("swan"))).unwrap();
         assert_eq!(json["game"]["dpMode"], 0);
         assert_eq!(json["game"]["bitDepth"], 8);
         assert_eq!(json["connect"]["autoKmReverseControl"], false);
         assert_eq!(json["desktop"]["clipboard"], false);
-        assert!(cfg.dpvr_mode && cfg.bit_depth_10 && cfg.pch_enabled && cfg.stream_live_gaze);
+        assert!(cfg.dpvr_mode && cfg.bit_depth_10 && cfg.pch_enabled && cfg.stream_live_gaze && cfg.desktop_clipboard);
         let mut runtime = cfg.clone();
         runtime.restrict_protocol_features(Some("swan"));
         assert!(!runtime.dpvr_mode && !runtime.bit_depth_10 && !runtime.pch_enabled && !runtime.pch_edge_capture && !runtime.stream_live_gaze);
@@ -8327,9 +8330,13 @@ mod refresh_cap_tests {
         let group = session.active_desktop.get_mut("2").unwrap();
         group.stop_tx.send_replace(true);
         group.stop_tx = worker_tx;
-        session.desktop_workers.launch(worker_rx, || tokio::spawn(async {}));
-        let failed = tokio::time::timeout(Duration::from_secs(2), session.desktop_workers.failed())
+        // Isolate the injected failure from real encoder exits. The default
+        // test image can lack FFmpeg; that must not choose which display fails.
+        let mut injected_workers = budget::Workers::default();
+        injected_workers.launch(worker_rx, || tokio::spawn(async {}));
+        let failed = tokio::time::timeout(Duration::from_secs(2), injected_workers.failed())
             .await.unwrap().unwrap();
+        assert!(session.active_desktop["2"].stop_tx.subscribe().same_channel(&failed));
         session.desktop_worker_failed(failed);
         assert_eq!(rates(&session)["1"], 36_000);
         assert!(!session.desktop_demands.contains_key("2"));
@@ -8571,7 +8578,7 @@ mod refresh_cap_tests {
         std::fs::write(&path, frames).unwrap();
         let decode = std::process::Command::new("ffmpeg")
             .args(["-v","error","-xerror","-i"]).arg(path)
-            .args(["-vsync","0","-f","framecrc","-"]).output().unwrap();
+            .args(["-fps_mode","passthrough","-f","framecrc","-"]).output().unwrap();
         assert!(decode.status.success(), "{}", String::from_utf8_lossy(&decode.stderr));
         let report = String::from_utf8(decode.stdout).unwrap();
         assert!(report.contains("1920x1080"));
