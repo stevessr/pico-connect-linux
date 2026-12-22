@@ -1,7 +1,7 @@
-use std::fs::{self, File};
+use std::fs::{self, File, Metadata};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -10,10 +10,11 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::process::Command;
+use tokio::sync::Mutex;
 
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, DisplayType, Resolution};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct HeadlessOutput {
     registry: Arc<OutputRegistry>,
     id: u64,
@@ -23,9 +24,48 @@ pub(super) struct HeadlessOutput {
 /// A lease and recovery directory for one live Wayfire compositor.
 #[derive(Debug)]
 pub(super) struct OutputRegistry {
-    socket: PathBuf,
+    socket: IpcSocket,
     directory: PathBuf,
+    layout: Mutex<()>,
     _lease: File,
+}
+
+#[derive(Debug)]
+struct IpcSocket {
+    path: PathBuf,
+    identity: (u64, u64, i64, i64),
+}
+
+impl IpcSocket {
+    fn read(path: PathBuf) -> Result<Self> {
+        let metadata = fs::metadata(&path).context("reading Wayfire IPC socket")?;
+        ensure!(
+            metadata.file_type().is_socket(),
+            "Wayfire IPC socket is unavailable"
+        );
+        Ok(Self {
+            identity: Self::identity(&metadata),
+            path,
+        })
+    }
+
+    fn identity(metadata: &Metadata) -> (u64, u64, i64, i64) {
+        (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.mtime(),
+            metadata.mtime_nsec(),
+        )
+    }
+
+    fn ensure_current(&self) -> Result<()> {
+        let metadata = fs::metadata(&self.path).context("reading Wayfire IPC socket")?;
+        ensure!(
+            metadata.file_type().is_socket() && Self::identity(&metadata) == self.identity,
+            "Wayfire IPC socket has changed"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -85,14 +125,15 @@ pub(super) async fn apply_layout(displays: &[DisplayInfo]) -> Result<String> {
     Ok(format!("Synced {count} display(s) via Wayfire"))
 }
 
-pub(super) async fn matches_selected_output(
+async fn matches_selected_output(
+    socket: &IpcSocket,
     name: &str,
     portal_position: Option<(i32, i32)>,
 ) -> Result<bool> {
     let Some(position) = portal_position else {
         return Ok(false);
     };
-    let outputs = output_layout(&ipc_socket()?).await?;
+    let outputs = output_layout(socket).await?;
     let mut matching = outputs.iter().filter(|output| {
         (
             output.geometry.x.round() as i32,
@@ -104,7 +145,7 @@ pub(super) async fn matches_selected_output(
     Ok(matching.next().is_some_and(|output| output.name == name) && matching.next().is_none())
 }
 
-fn ipc_socket() -> Result<PathBuf> {
+fn ipc_socket() -> Result<IpcSocket> {
     let socket = if let Some(socket) = std::env::var_os("WAYFIRE_SOCKET") {
         PathBuf::from(socket)
     } else {
@@ -115,28 +156,35 @@ fn ipc_socket() -> Result<PathBuf> {
             .context("invalid WAYLAND_DISPLAY")?;
         PathBuf::from(runtime).join(format!("wayfire-{}-.socket", display.to_string_lossy()))
     };
-    ensure!(
-        fs::metadata(&socket).is_ok_and(|metadata| metadata.file_type().is_socket()),
-        "Wayfire IPC socket is unavailable"
-    );
-    Ok(socket)
+    IpcSocket::read(socket)
 }
 
 impl OutputRegistry {
     pub(super) async fn open() -> Result<Arc<Self>> {
         let socket = ipc_socket()?;
-        let metadata = fs::metadata(&socket).context("reading Wayfire IPC socket")?;
         let runtime = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is unset")?;
+        Self::open_at(socket, Path::new(&runtime)).await
+    }
+
+    async fn open_at(socket: IpcSocket, runtime: &Path) -> Result<Arc<Self>> {
+        static REGISTRIES: Mutex<Vec<Weak<OutputRegistry>>> = Mutex::const_new(Vec::new());
+        let mut registries = REGISTRIES.lock().await;
+        registries.retain(|entry| entry.strong_count() > 0);
+        if let Some(registry) = registries
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|registry| {
+                registry.socket.identity == socket.identity
+                    && registry.socket.ensure_current().is_ok()
+            })
+        {
+            return Ok(registry);
+        }
         // Scope recycled Wayfire output IDs to the compositor that created them.
-        let directory = PathBuf::from(runtime)
+        let (device, inode, mtime, mtime_nsec) = socket.identity;
+        let directory = runtime
             .join("pico-connect-linux")
-            .join(format!(
-                "wayfire-{}-{}-{}-{}",
-                metadata.dev(),
-                metadata.ino(),
-                metadata.mtime(),
-                metadata.mtime_nsec()
-            ));
+            .join(format!("wayfire-{device}-{inode}-{mtime}-{mtime_nsec}"));
         fs::create_dir_all(&directory).context("creating Wayfire virtual output registry")?;
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
         let lease = File::options()
@@ -150,9 +198,11 @@ impl OutputRegistry {
         let registry = Arc::new(Self {
             socket,
             directory,
+            layout: Mutex::new(()),
             _lease: lease,
         });
         registry.clean_up().await?;
+        registries.push(Arc::downgrade(&registry));
         Ok(registry)
     }
 
@@ -161,6 +211,7 @@ impl OutputRegistry {
     }
 
     pub(super) fn recorded_outputs(&self) -> Result<Vec<(u64, String)>> {
+        self.socket.ensure_current()?;
         let mut stale = Vec::new();
         for entry in fs::read_dir(&self.directory)? {
             let path = entry?.path();
@@ -231,6 +282,7 @@ impl HeadlessOutput {
         width: u32,
         height: u32,
     ) -> Result<(Self, DisplayInfo)> {
+        let _layout = registry.layout.lock().await;
         let socket = &registry.socket;
         let previous_layout = output_layout(socket).await;
         let response = call(
@@ -242,13 +294,13 @@ impl HeadlessOutput {
         let output: Output =
             serde_json::from_value(response["output"].clone()).context("invalid Wayfire output")?;
         let handle = Self {
-            registry,
+            registry: registry.clone(),
             id: output.id,
             name: output.name.clone(),
         };
         let marker = handle.registry.marker(handle.id);
         if let Err(error) = fs::write(&marker, &handle.name) {
-            if let Err(close_error) = handle.close().await {
+            if let Err(close_error) = handle.close_locked().await {
                 tracing::warn!(%close_error, "could not undo untracked Wayfire output creation");
             }
             return Err(error).context("recording Wayfire virtual output");
@@ -281,6 +333,18 @@ impl HeadlessOutput {
             Err(e) => tracing::warn!("could not read the previous Wayfire output layout: {e:#}"),
         }
         Ok((handle, info))
+    }
+
+    pub(super) fn ensure_current(&self) -> Result<()> {
+        self.registry.socket.ensure_current()
+    }
+
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(super) async fn matches_selected(&self, position: Option<(i32, i32)>) -> Result<bool> {
+        matches_selected_output(&self.registry.socket, &self.name, position).await
     }
 
     async fn restore_and_place(
@@ -317,6 +381,11 @@ impl HeadlessOutput {
     }
 
     pub(super) async fn close(&self) -> Result<()> {
+        let _layout = self.registry.layout.lock().await;
+        self.close_locked().await
+    }
+
+    async fn close_locked(&self) -> Result<()> {
         let socket = &self.registry.socket;
         let previous = output_layout(socket).await?;
         self.registry
@@ -332,7 +401,7 @@ impl HeadlessOutput {
     }
 }
 
-async fn output_layout(socket: &Path) -> Result<Vec<Output>> {
+async fn output_layout(socket: &IpcSocket) -> Result<Vec<Output>> {
     serde_json::from_value(call(socket, "window-rules/list-outputs", json!({})).await?)
         .context("invalid Wayfire output layout")
 }
@@ -354,11 +423,13 @@ fn layout_changes(previous: &[Output], current: &[Output]) -> Vec<DisplayInfo> {
         .collect()
 }
 
-async fn call(socket: &Path, method: &str, data: Value) -> Result<Value> {
+async fn call(socket: &IpcSocket, method: &str, data: Value) -> Result<Value> {
     tokio::time::timeout(Duration::from_secs(2), async {
-        let mut stream = UnixStream::connect(socket)
+        let mut stream = UnixStream::connect(&socket.path)
             .await
             .context("connecting to Wayfire IPC (enable the ipc and ipc-rules plugins)")?;
+        // Validate after connect so a socket replaced between lookup and connect receives no request.
+        socket.ensure_current()?;
         let request = serde_json::to_vec(&json!({"method": method, "data": data}))?;
         stream.write_u32_le(request.len() as u32).await?;
         stream.write_all(&request).await?;
@@ -402,8 +473,12 @@ pub(super) fn test_output(name: &str) -> HeadlessOutput {
     let missing = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
     HeadlessOutput {
         registry: Arc::new(OutputRegistry {
-            socket: missing.clone(),
+            socket: IpcSocket {
+                path: missing.clone(),
+                identity: (0, 0, 0, 0),
+            },
             directory: missing,
+            layout: Mutex::new(()),
             _lease: File::open("/dev/null").unwrap(),
         }),
         id: 0,
@@ -414,17 +489,68 @@ pub(super) fn test_output(name: &str) -> HeadlessOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn reopening_the_registry_reuses_its_lease_without_recovering_live_outputs() {
+        let directory = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("ipc");
+        let _listener = UnixListener::bind(&path).unwrap();
+        let registry = OutputRegistry::open_at(IpcSocket::read(path.clone()).unwrap(), &directory)
+            .await
+            .unwrap();
+        fs::write(registry.marker(4), "HEADLESS-4").unwrap();
+
+        let next = OutputRegistry::open_at(IpcSocket::read(path).unwrap(), &directory)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&registry, &next));
+        assert!(registry.marker(4).exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_an_old_output_does_not_send_ipc_to_the_replacement_socket() {
+        let directory = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("ipc");
+        let listener = UnixListener::bind(&path).unwrap();
+        let registry = OutputRegistry::open_at(IpcSocket::read(path.clone()).unwrap(), &directory)
+            .await
+            .unwrap();
+        let output = HeadlessOutput {
+            registry,
+            id: 4,
+            name: "HEADLESS-4".into(),
+        };
+
+        // Keep the first socket's inode alive while binding a new socket at its old path.
+        fs::rename(&path, directory.join("old-ipc")).unwrap();
+        let replacement = UnixListener::bind(&path).unwrap();
+        let next = OutputRegistry::open_at(IpcSocket::read(path).unwrap(), &directory)
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&output.registry, &next));
+        assert_eq!(
+            output.close().await.unwrap_err().to_string(),
+            "Wayfire IPC socket has changed"
+        );
+        let (mut connection, _) = replacement.accept().await.unwrap();
+        assert_eq!(connection.read(&mut [0]).await.unwrap(), 0);
+        drop(listener);
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[tokio::test]
     async fn recovery_destroys_only_outputs_whose_recorded_id_and_name_match() {
-        use tokio::net::UnixListener;
-
         let directory = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         fs::create_dir(&directory).unwrap();
         let socket = directory.join("ipc");
         let listener = UnixListener::bind(&socket).unwrap();
         let registry = OutputRegistry {
-            socket,
+            socket: IpcSocket::read(socket).unwrap(),
+            layout: Mutex::new(()),
             _lease: File::open("/dev/null").unwrap(),
             directory: directory.clone(),
         };
