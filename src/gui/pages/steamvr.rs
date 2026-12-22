@@ -152,10 +152,17 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
                 ),
         )],
     );
-    let labels=["Launcher","PICO VR","VR Server","Compositor","Monitor","VR Startup","Steam Console"];
-    let tabs=row().w_full().gap(5.0).flex_wrap().children(labels.iter().enumerate().map(|(i,&name)| {
-        let label=if i==0 {s.t("启动输出","Launcher")} else {name};
-        Button::new(label).variant(if i==s.steamvr_log_source{ButtonVariant::Submit}else{ButtonVariant::Outline})
+    let labels = [
+        ("启动输出", "Launcher"),
+        ("PICO VR", "PICO VR"),
+        ("VR 服务", "VR Server"),
+        ("合成器", "Compositor"),
+        ("监视器", "Monitor"),
+        ("VR 启动", "VR Startup"),
+        ("Steam 控制台", "Steam Console"),
+    ];
+    let tabs=row().w_full().gap(5.0).flex_wrap().children(labels.iter().enumerate().map(|(i,&(zh,en))| {
+        Button::new(s.t(zh, en)).variant(if i==s.steamvr_log_source{ButtonVariant::Submit}else{ButtonVariant::Outline})
             .on_press(move |s:&mut Gui|{s.steamvr_log_source=i;}).build(k)
     }));
     let source=s.steamvr_logs.get(s.steamvr_log_source);

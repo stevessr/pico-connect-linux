@@ -150,11 +150,11 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
     };
     let hmd = ui::panel(k).w_full().py(12.).child(
         row().w_full().center_y().gap(12.).flex_wrap()
-            .child(text("HMD").font(k.ty.ui_medium).color(k.c.text_strong))
+            .child(text(s.t("头显", "HMD")).font(k.ty.ui_medium).color(k.c.text_strong))
             .child(muted(k, s.t("位置 (m)", "Position (m)")))
             .child(ui::mono(k, position))
             .child(spacer())
-            .child(muted(k, "IPD"))
+            .child(muted(k, s.t("瞳距", "IPD")))
             .child(ui::mono(k, format!("{:.1} mm", vr.ipd * 1000.))),
     );
     let tracking = col()
@@ -186,7 +186,7 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
         if !st.motion_tracker_connections.is_empty() {
             let title = s.t("体感追踪器", "Motion trackers");
             body.push(("overview-trackers", title, group(k, title, None, st.motion_tracker_connections.iter().map(|(id, connected)| {
-                ui::item(k, &format!("Tracker {id}"), muted(k, if *connected { s.t("在线 · 电量未知", "Connected · battery unknown") } else { s.t("离线", "Disconnected") }))
+                ui::item(k, &format!("{} {id}", s.t("追踪器", "Tracker")), muted(k, if *connected { s.t("在线 · 电量未知", "Connected · battery unknown") } else { s.t("离线", "Disconnected") }))
             }).collect())));
         }
     }

@@ -681,7 +681,13 @@ impl Gui {
                         let _ = cmd_tx
                             .send(TrackingControlCmd::RefreshDisplayList(g.displays.clone()));
                     }
-                    Err(e) => { g.push_log(format!("Failed to create virtual display: {e}")); let _ = tx.send(Event::Toast(format!("{e:#}"), false)); },
+                    Err(e) => {
+                        g.push_log(pico_connect_linux::tr_fmt!(
+                            "Failed to create virtual display: {e}",
+                            "创建虚拟显示器失败: {e}"
+                        ));
+                        let _ = tx.send(Event::Toast(format!("{e:#}"), false));
+                    }
                 }
             }
         });

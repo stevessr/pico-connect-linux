@@ -2958,7 +2958,15 @@ impl PeerSession {
             TrackingControlCmd::ResizeVirtualDisplay { session_id, display_id, resolution, fps } => {
                 if session_id != self.session_id || !self.app_connected { return Ok(()); }
                 if !self.vdisp_mgr.is_virtual_display(&display_id).await { 
-                    self.record_desktop_telemetry(|st| st.display_resize_result = Some(("Virtual display no longer exists".into(), false)));
+                    self.record_desktop_telemetry(|st| {
+                        st.display_resize_result = Some((
+                            crate::i18n::tr(
+                                "Virtual display no longer exists",
+                                "虚拟显示器已不存在",
+                            ).into(),
+                            false,
+                        ));
+                    });
                     return Ok(());
                 }
                 let resp = self.handle_set_display_mode(SetDisplayResolutionRequest {
@@ -2969,7 +2977,11 @@ impl PeerSession {
                     let r = resp.resolution.as_ref().unwrap_or(&resolution);
                     let hz = self.displays.iter().find(|d| d.display_id == resp.display_id).map_or(0.0, |d| d.refresh_rate_khz as f32/1000.0);
                     format!("{}: {}×{} @ {:.1} Hz", resp.display_id, r.width, r.height, hz)
-                } else { resp.result.map(|r| r.description).unwrap_or_else(|| "Resize failed".into()) };
+                } else {
+                    resp.result
+                        .map(|r| r.description)
+                        .unwrap_or_else(|| crate::i18n::tr("Resize failed", "调整分辨率失败").into())
+                };
                 self.record_desktop_telemetry(|st| st.display_resize_result = Some((message, ok)));
             }
             TrackingControlCmd::SetTouchInput(enable) => {

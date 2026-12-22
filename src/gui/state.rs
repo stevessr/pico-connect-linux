@@ -35,12 +35,37 @@ pub enum Lang {
 
 impl Lang {
     pub fn detect() -> Self {
-        let lang = std::env::var("LANG").unwrap_or_default().to_lowercase();
-        if lang.starts_with("zh") {
-            Lang::Zh
-        } else {
-            Lang::En
+        Self::from_env(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_env<F>(get_var: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Some(val) = get_var(key) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return if trimmed.to_ascii_lowercase().starts_with("zh") {
+                        Lang::Zh
+                    } else {
+                        Lang::En
+                    };
+                }
+            }
         }
+        Lang::En
+    }
+
+    pub fn to_locale(self) -> pico_connect_linux::i18n::Locale {
+        match self {
+            Lang::Zh => pico_connect_linux::i18n::Locale::ZhCn,
+            Lang::En => pico_connect_linux::i18n::Locale::En,
+        }
+    }
+
+    pub fn sync_locale(self) {
+        pico_connect_linux::i18n::Locale::set_current(self.to_locale());
     }
 }
 
@@ -304,6 +329,9 @@ impl Gui {
             saved_settings: None,
             settings_dirty_since: None,
         };
+        if !demo {
+            gui.lang.sync_locale();
+        }
         gui.set_displays(gui.st.displays.clone(), gui.st.displays_revision);
         gui
     }
@@ -397,5 +425,40 @@ impl Gui {
         self.host_name = TextEdit::new(self.cfg.device_name.clone());
         self.osc_target = TextEdit::new(self.cfg.osc_target.to_string());
         self.port_field.set_value(Some(self.bind_port as f64));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn lang_from_env_respects_posix_precedence() {
+        let env = HashMap::from([
+            ("LC_ALL", "C"),
+            ("LC_MESSAGES", "zh_CN.UTF-8"),
+            ("LANG", "zh_CN.UTF-8"),
+        ]);
+        assert_eq!(
+            Lang::from_env(|k| env.get(k).map(|v| (*v).to_string())),
+            Lang::En
+        );
+
+        let env = HashMap::from([
+            ("LC_ALL", ""),
+            ("LC_MESSAGES", "zh_CN.UTF-8"),
+            ("LANG", "en_US.UTF-8"),
+        ]);
+        assert_eq!(
+            Lang::from_env(|k| env.get(k).map(|v| (*v).to_string())),
+            Lang::Zh
+        );
+
+        let env = HashMap::from([("LANG", "zh_TW.UTF-8")]);
+        assert_eq!(
+            Lang::from_env(|k| env.get(k).map(|v| (*v).to_string())),
+            Lang::Zh
+        );
     }
 }

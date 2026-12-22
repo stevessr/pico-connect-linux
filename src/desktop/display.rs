@@ -464,7 +464,10 @@ pub fn apply_os_display_layout(displays: &[DisplayInfo]) -> Result<String> {
         })
         .collect();
     if physical.is_empty() {
-        return Ok("No physical displays available to apply layout".to_string());
+        return Ok(crate::i18n::tr(
+            "No physical displays available to apply layout",
+            "没有可用于应用布局的物理显示器",
+        ).to_string());
     }
     for backend in super::backend::chain() {
         if let Some(res) = backend.apply_layout(&physical) {
@@ -472,7 +475,11 @@ pub fn apply_os_display_layout(displays: &[DisplayInfo]) -> Result<String> {
         }
     }
     Err(anyhow::anyhow!(
-        "Neither kscreen-doctor nor xrandr found; cannot apply OS display layout"
+        "{}",
+        crate::i18n::tr(
+            "Neither kscreen-doctor nor xrandr found; cannot apply OS display layout",
+            "未找到 kscreen-doctor 或 xrandr，无法应用系统显示布局",
+        )
     ))
 }
 
@@ -501,7 +508,11 @@ pub fn set_os_display_resolution(
         return Ok(());
     }
     Err(anyhow::anyhow!(
-        "Cannot change resolution of output {output_name} to {width}x{height} on this desktop"
+        "{}",
+        crate::tr_fmt!(
+            "Cannot change resolution of output {output_name} to {width}x{height} on this desktop",
+            "无法在当前桌面将输出 {output_name} 的分辨率修改为 {width}x{height}"
+        )
     ))
 }
 
@@ -571,13 +582,17 @@ pub(super) fn apply_layout_kscreen(physical: &[&DisplayInfo]) -> Option<Result<S
         };
         if out.status.success() {
             info!(args = ?args, "{}", crate::i18n::tr("applied display layout via kscreen-doctor", "已通过 kscreen-doctor 应用显示器布局"));
-            return Some(Ok(format!(
+            return Some(Ok(crate::tr_fmt!(
                 "Synced {} display(s) via kscreen-doctor",
+                "已通过 kscreen-doctor 同步 {} 台显示器",
                 physical.len()
             )));
         } else {
             let err = String::from_utf8_lossy(&out.stderr);
-            return Some(Err(anyhow::anyhow!("kscreen-doctor failed: {err}")));
+            return Some(Err(anyhow::anyhow!(
+                "{}",
+                crate::tr_fmt!("kscreen-doctor failed: {err}", "kscreen-doctor 执行失败: {err}")
+            )));
         }
     }
 
@@ -614,13 +629,17 @@ pub(super) fn apply_layout_xrandr(physical: &[&DisplayInfo]) -> Option<Result<St
         };
         if out.status.success() {
             info!(args = ?args, "{}", crate::i18n::tr("applied display layout via xrandr", "已通过 xrandr 应用显示器布局"));
-            return Some(Ok(format!(
+            return Some(Ok(crate::tr_fmt!(
                 "Synced {} display(s) via xrandr",
+                "已通过 xrandr 同步 {} 台显示器",
                 physical.len()
             )));
         }
         let err = String::from_utf8_lossy(&out.stderr);
-        return Some(Err(anyhow::anyhow!("xrandr failed: {err}")));
+        return Some(Err(anyhow::anyhow!(
+            "{}",
+            crate::tr_fmt!("xrandr failed: {err}", "xrandr 执行失败: {err}")
+        )));
     }
 
     None

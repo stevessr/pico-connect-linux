@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Supported CLI locales.
 ///
@@ -9,12 +9,47 @@ pub enum Locale {
     ZhCn,
 }
 
-static CURRENT_LOCALE: OnceLock<Locale> = OnceLock::new();
+/// 0 = uninitialized, 1 = En, 2 = ZhCn.
+static CURRENT_LOCALE: AtomicU8 = AtomicU8::new(0);
 
 impl Locale {
-    /// Return the cached process locale (detected once from `LC_ALL`, `LC_MESSAGES`, and `LANG`).
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Locale::En),
+            2 => Some(Locale::ZhCn),
+            _ => None,
+        }
+    }
+
+    fn to_code(self) -> u8 {
+        match self {
+            Locale::En => 1,
+            Locale::ZhCn => 2,
+        }
+    }
+
+    /// Return the cached process locale (detected once from `LC_ALL`, `LC_MESSAGES`, and `LANG`,
+    /// or updated via [`Self::set_current`]).
     pub fn current() -> Self {
-        *CURRENT_LOCALE.get_or_init(Self::detect)
+        let code = CURRENT_LOCALE.load(Ordering::Acquire);
+        if let Some(locale) = Self::from_code(code) {
+            return locale;
+        }
+        let detected = Self::detect();
+        match CURRENT_LOCALE.compare_exchange(
+            0,
+            detected.to_code(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => detected,
+            Err(existing) => Self::from_code(existing).unwrap_or(detected),
+        }
+    }
+
+    /// Override the active process locale at runtime (for example when the GUI language changes).
+    pub fn set_current(locale: Self) {
+        CURRENT_LOCALE.store(locale.to_code(), Ordering::Release);
     }
 
     /// Detect the active locale from `LC_ALL`, `LC_MESSAGES`, and `LANG` in POSIX precedence order.
@@ -127,5 +162,21 @@ mod tests {
             Locale::from_env(|k| env.get(k).map(|v| (*v).to_string())),
             Locale::ZhCn
         );
+    }
+
+    #[test]
+    fn set_current_switches_tr_and_tr_fmt_at_runtime() {
+        let prev = Locale::current();
+        Locale::set_current(Locale::ZhCn);
+        assert_eq!(Locale::current(), Locale::ZhCn);
+        assert_eq!(tr("Hello", "你好"), "你好");
+        assert_eq!(tr_fmt!("Port {}", "端口 {}", 56137), "端口 56137");
+
+        Locale::set_current(Locale::En);
+        assert_eq!(Locale::current(), Locale::En);
+        assert_eq!(tr("Hello", "你好"), "Hello");
+        assert_eq!(tr_fmt!("Port {}", "端口 {}", 56137), "Port 56137");
+
+        Locale::set_current(prev);
     }
 }

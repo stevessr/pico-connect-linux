@@ -41,12 +41,20 @@ pub fn run(app: App<Gui>) {
         .iter()
         .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
     {
-        eprintln!(
-            "pico-connect-gui [--tray | --background] [--demo]\n\
-            --tray        Keep running in the tray when the window closes\n\
-            --background  Start in the tray (also PICO_TRAY=1)\n\
-            --demo        Use sample data without starting the service"
-        );
+        match Lang::detect() {
+            Lang::Zh => eprintln!(
+                "pico-connect-gui [--tray | --background] [--demo]\n\
+                --tray        关闭窗口后继续在系统托盘中运行\n\
+                --background  启动时直接驻留系统托盘（也可设置 PICO_TRAY=1）\n\
+                --demo        使用示例数据运行，不启动后台服务"
+            ),
+            Lang::En => eprintln!(
+                "pico-connect-gui [--tray | --background] [--demo]\n\
+                --tray        Keep running in the tray when the window closes\n\
+                --background  Start in the tray (also PICO_TRAY=1)\n\
+                --demo        Use sample data without starting the service"
+            ),
+        }
         // Also print Rune's tooling options where they are available.
         #[cfg(debug_assertions)]
         app.run();

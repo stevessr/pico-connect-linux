@@ -51,6 +51,16 @@ pub enum PchEdge {
 }
 
 impl PchEdge {
+    pub fn label(self) -> &'static str {
+        match self {
+            PchEdge::All => crate::i18n::tr("All outer desktop edges -> HMD", "全部桌面外边缘 -> 头显"),
+            PchEdge::Right => crate::i18n::tr("Right desktop edge -> HMD", "桌面右边缘 -> 头显"),
+            PchEdge::Left => crate::i18n::tr("Left desktop edge -> HMD", "桌面左边缘 -> 头显"),
+            PchEdge::Top => crate::i18n::tr("Top desktop edge -> HMD", "桌面上边缘 -> 头显"),
+            PchEdge::Bottom => crate::i18n::tr("Bottom desktop edge -> HMD", "桌面下边缘 -> 头显"),
+        }
+    }
+
     pub fn label_en(self) -> &'static str {
         match self {
             PchEdge::All => "All outer desktop edges -> HMD",
@@ -151,14 +161,23 @@ pub fn spawn_wayland_pch_barrier(
                 .enable_all()
                 .build()
             else {
-                set_portal_status(&status, "Failed to initialize InputCapture runtime");
+                set_portal_status(
+                    &status,
+                    crate::i18n::tr(
+                        "Failed to initialize InputCapture runtime",
+                        "初始化 InputCapture 运行时失败",
+                    ),
+                );
                 return;
             };
             let local = tokio::task::LocalSet::new();
             local.block_on(&rt, async move {
                 set_portal_status(
                     &status,
-                    "Requesting Wayland InputCapture portal permission...",
+                    crate::i18n::tr(
+                        "Requesting Wayland InputCapture portal permission...",
+                        "正在请求 Wayland InputCapture 门户权限…",
+                    ),
                 );
                 let mut stop_rx = stop_rx;
                 let mut release_rx = release_rx;
@@ -188,10 +207,16 @@ pub fn spawn_wayland_pch_barrier(
                         }
                         Err(e) => {
                             warn!("Wayland InputCapture PCH stopped: {e:#}");
-                            set_portal_status(&status, format!("Inactive: {e}"));
+                            set_portal_status(
+                                &status,
+                                crate::tr_fmt!("Inactive: {e}", "未激活: {e}"),
+                            );
                             push_runtime_log(
                                 &Some(Arc::clone(&status)),
-                                format!("PCH edge input capture ended: {e}"),
+                                crate::tr_fmt!(
+                                    "PCH edge input capture ended: {e}",
+                                    "PCH 边缘输入捕获已结束: {e}"
+                                ),
                             );
                             return;
                         }
@@ -201,15 +226,30 @@ pub fn spawn_wayland_pch_barrier(
                             attempt,
                             "Wayland InputCapture kept failing to re-arm, giving up"
                         );
-                        set_portal_status(&status, "Inactive: InputCapture kept failing to re-arm");
+                        set_portal_status(
+                            &status,
+                            crate::i18n::tr(
+                                "Inactive: InputCapture kept failing to re-arm",
+                                "未激活: InputCapture 持续重新布防失败",
+                            ),
+                        );
                         push_runtime_log(
                             &Some(Arc::clone(&status)),
-                            "PCH edge input capture ended: re-arming kept failing",
+                            crate::i18n::tr(
+                                "PCH edge input capture ended: re-arming kept failing",
+                                "PCH 边缘输入捕获已结束: 持续重新布防失败",
+                            ),
                         );
                         return;
                     };
                     attempt += 1;
-                    set_portal_status(&status, "Reconnecting Wayland InputCapture...");
+                    set_portal_status(
+                        &status,
+                        crate::i18n::tr(
+                            "Reconnecting Wayland InputCapture...",
+                            "正在重新连接 Wayland InputCapture…",
+                        ),
+                    );
                     // Compositors may publish another zone set as the output is positioned.
                     tokio::select! {
                         _ = tokio::time::sleep(delay) => {},
@@ -219,7 +259,7 @@ pub fn spawn_wayland_pch_barrier(
                         break;
                     }
                 }
-                set_portal_status(&status, "Stopped");
+                set_portal_status(&status, crate::i18n::tr("Stopped", "已停止"));
             });
         });
 
@@ -455,14 +495,19 @@ async fn run_input_capture_loop(
     let _ = cmd_tx.send(TrackingControlCmd::SetPchEnabled(true));
     set_portal_status(
         status,
-        format!(
+        crate::tr_fmt!(
             "Armed: {} (move back onto PC window or press Ctrl+Alt+Esc to return)",
-            edge.label_en()
+            "已就绪: {}（移回电脑窗口或按 Ctrl+Alt+Esc 返回）",
+            edge.label()
         ),
     );
     push_runtime_log(
         &Some(Arc::clone(status)),
-        format!("Wayland InputCapture PCH armed ({})", edge.label_en()),
+        crate::tr_fmt!(
+            "Wayland InputCapture PCH armed ({})",
+            "Wayland InputCapture PCH 已就绪（{}）",
+            edge.label()
+        ),
     );
 
     info!(?edge, "Wayland InputCapture PCH armed");
@@ -548,7 +593,7 @@ async fn run_input_capture_loop(
                     }
                     captured = false;
                     last_release_at = Some(Instant::now());
-                    set_portal_status(status, format!("Armed: {}", edge.label_en()));
+                    set_portal_status(status, crate::tr_fmt!("Armed: {}", "已就绪: {}", edge.label()));
                     info!(?cursor_pos, "{}", crate::i18n::tr("HMD returned cursor focus -> released Wayland InputCapture back to Linux desktop", "头显交还光标焦点 -> 已释放 Wayland InputCapture 回 Linux 桌面"));
                     // Acknowledge the completed release before replaying headset IME input.
                     let _ = cmd_tx.send(TrackingControlCmd::SetPchActive { active: false, show_cursor: false });
@@ -572,7 +617,7 @@ async fn run_input_capture_loop(
                     captured = false;
                     last_release_at = Some(Instant::now());
                     let _ = cmd_tx.send(TrackingControlCmd::SetPchActive { active: false, show_cursor: false });
-                    set_portal_status(status, format!("Armed: {}", edge.label_en()));
+                    set_portal_status(status, crate::tr_fmt!("Armed: {}", "已就绪: {}", edge.label()));
                 }
             }
             Some(act) = activated_stream.next() => {
@@ -718,7 +763,13 @@ async fn run_input_capture_loop(
                     pos_x: exit_x,
                     pos_y: exit_y,
                 });
-                set_portal_status(status, "Active: cursor inside PICO HMD (move back onto PC window or press Ctrl+Alt+Esc to return)");
+                set_portal_status(
+                    status,
+                    crate::i18n::tr(
+                        "Active: cursor inside PICO HMD (move back onto PC window or press Ctrl+Alt+Esc to return)",
+                        "已激活: 光标在 PICO 头显内（移回电脑窗口或按 Ctrl+Alt+Esc 返回）",
+                    ),
+                );
                 info!(aid = ?activation_id, edge = ?active_edge, display_id = exit_display_id, exit_x, exit_y, pos = ?act.cursor_position(), "{}", crate::i18n::tr("PCH edge barrier triggered -> cursor entered HMD", "触发 PCH 边缘屏障 -> 光标已进入头显"));
             }
             Some(_deact) = deactivated_stream.next() => {
@@ -731,7 +782,7 @@ async fn run_input_capture_loop(
                     right_alt_down = false;
                     last_release_at = Some(Instant::now());
                     let _ = cmd_tx.send(TrackingControlCmd::SetPchActive { active: false, show_cursor: false });
-                    set_portal_status(status, format!("Armed: {}", edge.label_en()));
+                    set_portal_status(status, crate::tr_fmt!("Armed: {}", "已就绪: {}", edge.label()));
                 }
             }
             Some(_dis) = disabled_stream.next() => {
@@ -750,7 +801,7 @@ async fn run_input_capture_loop(
                     reconnect = true;
                     break;
                 }
-                set_portal_status(status, format!("Armed: {}", edge.label_en()));
+                set_portal_status(status, crate::tr_fmt!("Armed: {}", "已就绪: {}", edge.label()));
                 info!("{}", crate::i18n::tr("re-enabled Wayland InputCapture barriers after Disabled signal", "收到 Disabled 信号后已重新启用 Wayland InputCapture 屏障"));
             }
             Some(_zc) = zones_changed_stream.next() => {
@@ -797,7 +848,7 @@ async fn run_input_capture_loop(
                 match rearm {
                     Ok(new_edges) if !new_edges.is_empty() => {
                         barrier_edges = new_edges;
-                        set_portal_status(status, format!("Armed: {}", edge.label_en()));
+                        set_portal_status(status, crate::tr_fmt!("Armed: {}", "已就绪: {}", edge.label()));
                         debug!("updated and re-enabled Wayland InputCapture pointer barriers after monitor layout change");
                     }
                     Ok(_) => {
@@ -938,7 +989,7 @@ async fn run_input_capture_loop(
                             captured = false;
                             last_release_at = Some(Instant::now());
                             let _ = cmd_tx.send(TrackingControlCmd::SetPchActive { active: false, show_cursor: false });
-                            set_portal_status(status, format!("Armed: {}", edge.label_en()));
+                            set_portal_status(status, crate::tr_fmt!("Armed: {}", "已就绪: {}", edge.label()));
                             info!("{}", crate::i18n::tr("Ctrl+Alt+Esc emergency release pressed -> cursor returned to Linux desktop", "按下 Ctrl+Alt+Esc 紧急释放快捷键 -> 光标已返回 Linux 桌面"));
                             continue;
                         }

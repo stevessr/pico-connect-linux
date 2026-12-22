@@ -16,18 +16,18 @@ use crate::actions::VrChange;
 use crate::state::Gui;
 use crate::ui::{group, item, item_block, muted, explained, seg, select, select_dynamic, select_owned, slider_item, switch, info};
 
-/// Per-eye render presets: (preset id, name, width, height).
-pub const VR_PRESETS: [(&str, &str, u32, u32); 10] = [
-    ("smooth", "Smooth", 1728, 1728),
-    ("sd", "SD", 1920, 1920),
-    ("p4u", "P4U", 2160, 2160),
-    ("hd", "HD", 2208, 2208),
-    ("ultra", "Ultra", 2592, 2592),
-    ("uhd", "UHD", 3120, 3120),
-    ("uhdplus", "UHD+", 3480, 3480),
-    ("legend", "Legend", 4320, 4320),
-    ("legendplus", "Legend+", 5184, 5184),
-    ("legendplus", "DP Max", 5600, 5176),
+/// Per-eye render presets: (preset id, zh label, en label, width, height).
+pub const VR_PRESETS: [(&str, &str, &str, u32, u32); 10] = [
+    ("smooth", "流畅", "Smooth", 1728, 1728),
+    ("sd", "标清", "SD", 1920, 1920),
+    ("p4u", "P4U", "P4U", 2160, 2160),
+    ("hd", "高清", "HD", 2208, 2208),
+    ("ultra", "超清", "Ultra", 2592, 2592),
+    ("uhd", "极清", "UHD", 3120, 3120),
+    ("uhdplus", "极清+", "UHD+", 3480, 3480),
+    ("legend", "传奇", "Legend", 4320, 4320),
+    ("legendplus", "传奇+", "Legend+", 5184, 5184),
+    ("legendplus", "DP 最高", "DP Max", 5600, 5176),
 ];
 const REFRESH: [u32; 3] = [72, 90, 120];
 
@@ -226,7 +226,8 @@ fn vr_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
     // ---- VR ---------------------------------------------------------------------------
     let presets = {
         let tile = |i: usize| {
-            let (id, name, w, h) = VR_PRESETS[i];
+            let (id, zh, en, w, h) = VR_PRESETS[i];
+            let name = s.t(zh, en);
             let on = c.vr_width == w && c.vr_height == h;
             let res = if w == h {
                 format!("{w}²")
@@ -482,15 +483,15 @@ fn desktop_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
     let restart = info(k, s.t("重启服务后生效", "Applies on restart"));
     // ---- Desktop ----------------------------------------------------------------------
     let capture = [
-        ("auto", CaptureSource::Auto, "Auto"),
+        ("auto", CaptureSource::Auto, s.t("自动", "Auto")),
         ("x11", CaptureSource::X11, "X11"),
         (
             "screencopy",
             CaptureSource::Screencopy,
-            "Wayland screencopy",
+            s.t("Wayland 截屏", "Wayland screencopy"),
         ),
         ("pipewire", CaptureSource::PipeWire, "PipeWire"),
-        ("test", CaptureSource::TestPattern, ""),
+        ("test", CaptureSource::TestPattern, s.t("测试画面", "Test pattern")),
     ];
     let cap_id = capture
         .iter()
@@ -511,16 +512,7 @@ fn desktop_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
                     "capture",
                     capture
                         .iter()
-                        .map(|(id, _, l)| {
-                            (
-                                *id,
-                                if l.is_empty() {
-                                    s.t("测试画面", "Test pattern").to_owned()
-                                } else {
-                                    (*l).to_owned()
-                                },
-                            )
-                        })
+                        .map(|(id, _, l)| (*id, (*l).to_owned()))
                         .collect(),
                     cap_id,
                     move |s, v| {

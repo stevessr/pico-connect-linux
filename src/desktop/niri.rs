@@ -401,7 +401,11 @@ impl Layout {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
-        Ok(format!("Synced {} display(s) via niri", displays.len()))
+        Ok(crate::tr_fmt!(
+            "Synced {} display(s) via niri",
+            "已通过 niri 同步 {} 台显示器",
+            displays.len()
+        ))
     }
 }
 

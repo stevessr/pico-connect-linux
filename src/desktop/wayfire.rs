@@ -110,7 +110,10 @@ pub(super) async fn apply_layout(displays: &[DisplayInfo]) -> Result<String> {
         count += 1;
     }
     if count == 0 {
-        return Ok("No connected Wayfire displays to apply layout".into());
+        return Ok(crate::i18n::tr(
+            "No connected Wayfire displays to apply layout",
+            "没有可用于应用布局的已连接 Wayfire 显示器",
+        ).into());
     }
     // One output-management transaction keeps the two screen positions in sync.
     let output = tokio::time::timeout(Duration::from_secs(3), command.kill_on_drop(true).output())
@@ -122,7 +125,10 @@ pub(super) async fn apply_layout(displays: &[DisplayInfo]) -> Result<String> {
         "wlr-randr failed to apply Wayfire layout: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
-    Ok(format!("Synced {count} display(s) via Wayfire"))
+    Ok(crate::tr_fmt!(
+        "Synced {count} display(s) via Wayfire",
+        "已通过 Wayfire 同步 {count} 台显示器"
+    ))
 }
 
 async fn matches_selected_output(

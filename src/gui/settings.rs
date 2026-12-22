@@ -337,6 +337,9 @@ impl Settings {
             Some("en") => g.lang = Lang::En,
             _ => {}
         }
+        if !g.demo {
+            g.lang.sync_locale();
+        }
         g.sync_fields();
     }
 

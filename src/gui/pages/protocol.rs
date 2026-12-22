@@ -9,9 +9,9 @@ pub fn selector(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     let current = s.cfg.app_version_name.as_deref().unwrap_or("auto");
     let mut options = vec![
         ("auto".to_owned(), s.t("自动识别", "Auto detect").to_owned()),
-        ("10.6.6".to_owned(), "10.6.6 · Legacy".into()),
+        ("10.6.6".to_owned(), s.t("10.6.6 · 旧版", "10.6.6 · Legacy").to_owned()),
         ("10.6.7".to_owned(), "10.6.7 · SDK".into()),
-        ("20.6.7.8".to_owned(), "20.6.7.8 · Modern".into()),
+        ("20.6.7.8".to_owned(), s.t("20.6.7.8 · 新版", "20.6.7.8 · Modern").to_owned()),
     ];
     if !options.iter().any(|(id, _)| id == current) {
         options.push((current.to_owned(), format!("{current} · {}", s.t("自定义", "Custom"))));

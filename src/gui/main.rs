@@ -253,6 +253,7 @@ fn sidebar(
     .width(Some(204.0))
     .on_pick(|s: &mut Gui, i, _: &mut Tx| {
         s.lang = if i == 0 { Lang::Zh } else { Lang::En };
+        s.lang.sync_locale();
         if let Some(tray) = &s.tray {
             tray.set_menu(tray::menu(s.lang));
         }
@@ -1949,5 +1950,87 @@ mod tests {
         assert!(rt.find("encoder-routing").is_none());
         assert!(rt.find("vr-encoder-trigger").is_none());
         assert!(rt.find("display-encoder-DP-2-trigger").is_none());
+    }
+
+    #[test]
+    fn gui_switches_newly_localized_labels_between_zh_and_en() {
+        use rune::Key;
+        let has = |rt: &Runtime<Gui>, needle: &str| {
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(needle))
+        };
+        let has_prefix = |rt: &Runtime<Gui>, prefix: &str| {
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.starts_with(prefix)))
+        };
+
+        // Overview: HMD / IPD
+        let mut rt = scene("overview");
+        rt.state.lang = Lang::Zh;
+        settle(&mut rt);
+        assert!(has(&rt, "头显"));
+        assert!(has(&rt, "瞳距"));
+        rt.state.lang = Lang::En;
+        settle(&mut rt);
+        assert!(has(&rt, "HMD"));
+        assert!(has(&rt, "IPD"));
+
+        // Protocol selector options
+        rt.click("global-protocol-version-trigger");
+        settle(&mut rt);
+        assert!(has(&rt, "10.6.6 · Legacy"));
+        assert!(has(&rt, "20.6.7.8 · Modern"));
+        rt.state.lang = Lang::Zh;
+        settle(&mut rt);
+        assert!(has(&rt, "10.6.6 · 旧版"));
+        assert!(has(&rt, "20.6.7.8 · 新版"));
+        press(&mut rt, Key::Escape);
+
+        // SteamVR log tabs
+        rt.state.page = Page::SteamVr;
+        rt.state.lang = Lang::Zh;
+        settle(&mut rt);
+        for tab in ["启动输出", "VR 服务", "合成器", "监视器", "VR 启动", "Steam 控制台"] {
+            assert!(has(&rt, tab), "missing zh SteamVR tab: {tab}");
+        }
+        rt.state.lang = Lang::En;
+        settle(&mut rt);
+        for tab in ["Launcher", "VR Server", "Compositor", "Monitor", "VR Startup", "Steam Console"] {
+            assert!(has(&rt, tab), "missing en SteamVR tab: {tab}");
+        }
+
+        // Streaming VR presets & Desktop capture options
+        rt.state.page = Page::Stream;
+        rt.state.stream_tab = pages::stream::StreamTab::Vr;
+        rt.state.lang = Lang::Zh;
+        settle(&mut rt);
+        assert!(has(&rt, "流畅"));
+        assert!(has(&rt, "DP 最高"));
+        rt.state.lang = Lang::En;
+        settle(&mut rt);
+        assert!(has(&rt, "Smooth"));
+        assert!(has(&rt, "DP Max"));
+
+        // Tracking body card summary
+        rt.state.page = Page::Tracking;
+        rt.state.lang = Lang::Zh;
+        settle(&mut rt);
+        assert!(has_prefix(&rt, "关节 "));
+        rt.state.lang = Lang::En;
+        settle(&mut rt);
+        assert!(has_prefix(&rt, "joints "));
+
+        // Finder alias for restart tools
+        rt.click("find-settings");
+        settle(&mut rt);
+        press(&mut rt, Key::Text("重启 Steam".into()));
+        assert!(rt.find("find-result-0").is_some());
+        press(&mut rt, Key::Escape);
+        rt.click("find-settings");
+        settle(&mut rt);
+        press(&mut rt, Key::Text("restart steam".into()));
+        assert!(rt.find("find-result-0").is_some());
     }
 }

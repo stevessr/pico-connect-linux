@@ -269,7 +269,13 @@ pub fn install_and_register_steamvr(install_vk_layer: bool) -> Result<String> {
     fs::create_dir_all(&settings_dir)?;
 
     let src_driver = find_built_so("driver_pico_linux.so").ok_or_else(|| {
-        anyhow::anyhow!("driver_pico_linux.so not found; run `./steamvr-driver/build.sh` first")
+        anyhow::anyhow!(
+            "{}",
+            crate::i18n::tr(
+                "driver_pico_linux.so not found; run `./steamvr-driver/build.sh` first",
+                "未找到 driver_pico_linux.so；请先运行 `./steamvr-driver/build.sh`",
+            )
+        )
     })?;
     copy_writable_so(&src_driver, &bin_dir.join("driver_pico_linux.so"))?;
 
@@ -310,7 +316,7 @@ pub fn install_and_register_steamvr(install_vk_layer: bool) -> Result<String> {
     }
 
     // Optionally install legacy ALVR-style Vulkan implicit capture layer
-    let mut layer_note = String::from(" (native Direct Mode API built-in)");
+    let mut installed_layer = false;
     if install_vk_layer {
         if let Some(src_layer) = find_built_so("libpico_vulkan_layer.so") {
             let dst_so = installed_vk_layer_so();
@@ -334,7 +340,7 @@ pub fn install_and_register_steamvr(install_vk_layer: bool) -> Result<String> {
                 }
             });
             fs::write(&json_path, serde_json::to_string_pretty(&layer_json)?)?;
-            layer_note = " + optional fallback Vulkan capture layer installed".to_string();
+            installed_layer = true;
         }
     } else {
         // Ensure stale legacy implicit layer manifest does not interfere with Direct Mode
@@ -342,9 +348,18 @@ pub fn install_and_register_steamvr(install_vk_layer: bool) -> Result<String> {
     }
 
     info!(dir = %driver_dir.display(), "{}", crate::i18n::tr("installed & registered PICO Linux SteamVR driver", "已安装并注册 PICO Linux SteamVR 驱动"));
-    Ok(format!(
-        "SteamVR driver installed and registered{layer_note}"
-    ))
+    let msg = if installed_layer {
+        crate::i18n::tr(
+            "SteamVR driver installed and registered + optional fallback Vulkan capture layer installed",
+            "SteamVR 驱动已安装并注册（同时安装了可选的回退 Vulkan 捕获层）",
+        )
+    } else {
+        crate::i18n::tr(
+            "SteamVR driver installed and registered (native Direct Mode API built-in)",
+            "SteamVR 驱动已安装并注册（内置原生直连模式 API）",
+        )
+    };
+    Ok(msg.to_string())
 }
 
 /// Unregister driver from `openvrpaths.vrpath` and remove Vulkan capture layer manifest.
@@ -361,7 +376,10 @@ pub fn unregister_steamvr() -> Result<String> {
         fs::write(&vrpath, serde_json::to_string_pretty(&v)?)?;
     }
     let _ = fs::remove_file(installed_vk_layer_json());
-    Ok("Unregistered SteamVR driver and Vulkan capture layer".to_string())
+    Ok(crate::i18n::tr(
+        "Unregistered SteamVR driver and Vulkan capture layer",
+        "已注销 SteamVR 驱动及 Vulkan 捕获层",
+    ).to_string())
 }
 
 fn register_driver_in_openvrpaths(driver_dir: &Path) -> Result<()> {

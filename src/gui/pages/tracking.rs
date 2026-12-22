@@ -385,9 +385,11 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
         .child(mono(
             k,
             format!(
-                "L {:.2} {:.2}   R {:.2} {:.2}",
+                "{} {:.2} {:.2}   {} {:.2} {:.2}",
+                s.t("左", "L"),
                 vr.eye.left_gaze_2d[0],
                 vr.eye.left_gaze_2d[1],
+                s.t("右", "R"),
                 vr.eye.right_gaze_2d[0],
                 vr.eye.right_gaze_2d[1]
             ),
@@ -536,6 +538,12 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
         .iter()
         .filter(|j| j.valid)
         .count();
+    let origin_label = match vr.tracking_origin {
+        TrackingOriginLevel::Undefined => s.t("未定义", "Undefined"),
+        TrackingOriginLevel::FloorLevel => s.t("地面", "Floor"),
+        TrackingOriginLevel::EyeLevel => s.t("眼平", "Eye"),
+        TrackingOriginLevel::StageLevel => s.t("舞台", "Stage"),
+    };
     let mut body_card = panel(k)
         .w_full()
         .child(card_head(
@@ -546,18 +554,30 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
         .child(mono(
             k,
             format!(
-                "joints {}/24 · calibrated={} · trackers={:?} · origin={:?} ({:+.2}m)",
-                body_valid,
-                vr.body_tracking.calibrated,
+                "{} {body_valid}/24 · {}={} · {}={:?} · {}={origin_label} ({:+.2}m)",
+                s.t("关节", "joints"),
+                s.t("已校准", "calibrated"),
+                if vr.body_tracking.calibrated { s.t("是", "yes") } else { s.t("否", "no") },
+                s.t("追踪器", "trackers"),
                 vr.body_tracking.connected_tracker_ids,
-                vr.tracking_origin,
+                s.t("原点", "origin"),
                 vr.local_space_height,
             ),
         ));
 
     if s.st.connected_peer.is_some() {
+        let tracker_word = s.t("追踪器", "Tracker");
         if let Some(req) = &s.st.motion_tracker_request {
-            body_card = body_card.child(mono(k, format!("{}: count={} · ids={:?} · result={}", s.t("追踪器设备申请结果（原始值）", "Tracker device request result (raw)"), req.tracker_count, req.tracker_ids, req.result)));
+            body_card = body_card.child(mono(k, format!(
+                "{}: {}={} · {}={:?} · {}={}",
+                s.t("追踪器设备申请结果（原始值）", "Tracker device request result (raw)"),
+                s.t("数量", "count"),
+                req.tracker_count,
+                s.t("编号", "ids"),
+                req.tracker_ids,
+                s.t("结果", "result"),
+                req.result
+            )));
         }
         if let Some(inventory) = &s.st.motion_tracker_inventory {
             body_card = body_card.child(mono(k, format!("{}: {} · {}",
@@ -565,12 +585,12 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
                 inventory.tracker_sum, inventory.tracker_sn.join(", "))));
         }
         for (id, connected) in &s.st.motion_tracker_connections {
-            body_card = body_card.child(mono(k, format!("Tracker {id} · {}",
+            body_card = body_card.child(mono(k, format!("{tracker_word} {id} · {}",
                 if *connected { s.t("已连接", "Connected") } else { s.t("已断开", "Disconnected") })));
         }
         for (id, (at, long_click)) in &s.st.motion_tracker_power_keys {
             if at.elapsed().as_secs() >= 10 { continue; }
-            body_card = body_card.child(mono(k, format!("Tracker {id} · {}",
+            body_card = body_card.child(mono(k, format!("{tracker_word} {id} · {}",
                 if *long_click { s.t("电源键长按", "Power key: long press") }
                 else { s.t("电源键短按", "Power key: short press") })));
         }
@@ -582,11 +602,12 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
             let position = loc.pose.as_ref().and_then(|p| p.position.as_ref())
                 .filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
                 .map(|p| format!("{:+.3}, {:+.3}, {:+.3}", p.x, p.y, p.z)).unwrap_or_else(|| "—".into());
-            body_card = body_card.child(mono(k, format!("Tracker {id} · {}: 0x{:X} · {}: {position}", s.t("原始位置标志", "Raw location flags"), loc.location_flags, s.t("原始坐标", "Raw position"))));
+            body_card = body_card.child(mono(k, format!("{tracker_word} {id} · {}: 0x{:X} · {}: {position}", s.t("原始位置标志", "Raw location flags"), loc.location_flags, s.t("原始坐标", "Raw position"))));
         }
     }
 
     if s.st.connected_peer.is_some() && (!s.st.motion_tracker_connections.is_empty() || !s.st.motion_tracker_locations.is_empty() || s.st.motion_tracker_request.is_some() || !vr.body_tracking.connected_tracker_ids.is_empty() || vr.motion_trackers.roles.iter().any(Option::is_some)) {
+        let tracker_word = s.t("追踪器", "Tracker");
         let keys = ["motion-waist","motion-chest","motion-lfoot","motion-rfoot","motion-lknee","motion-rknee","motion-lelbow","motion-relbow"];
         let labels = [s.t("腰部", "Waist"),s.t("胸部", "Chest"),s.t("左脚", "Left foot"),s.t("右脚", "Right foot"),s.t("左膝", "Left knee"),s.t("右膝", "Right knee"),s.t("左肘", "Left elbow"),s.t("右肘", "Right elbow")];
         let mut ids: std::collections::BTreeSet<u32> = s.st.motion_tracker_connections.keys().filter_map(|id| u32::try_from(*id).ok()).collect();
@@ -604,7 +625,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
                     None if vr.body_tracking.connected_tracker_ids.contains(id) => s.t("身体追踪清单", "Body tracker inventory"),
                     None => s.t("连接状态未知", "Connection unknown"),
                 };
-                choices.push((id.to_string(), format!("Tracker {id} · {status}")));
+                choices.push((id.to_string(), format!("{tracker_word} {id} · {status}")));
             }
             let current = vr.motion_trackers.roles[slot].map(|id| id.to_string()).unwrap_or_else(|| "body".to_owned());
             body_card = body_card.child(item(k,label,select_owned(s,k,layer,keys[slot],choices,&current,move |s,id| s.assign_motion_tracker(slot,id.parse::<u32>().ok()))));

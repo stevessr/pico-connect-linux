@@ -104,7 +104,7 @@ pub const SCENES: &[Scene] = &[
     ("tracking", |s| s.page = Page::Tracking),
     ("steamvr", |s| s.page = Page::SteamVr),
     ("logs", |s| s.page = Page::Logs),
-    ("toast", |s| s.toast("Display list refreshed", true)),
+    ("toast", |s| s.toast(s.t("显示器列表已刷新", "Display list refreshed").to_owned(), true)),
     ("select", |s| {
         s.page = Page::Tracking;
         s.open = Some("face-mode");

@@ -326,7 +326,7 @@ impl Default for RuntimeState {
             discovery_seen: HashMap::new(),
             steamvr_driver_connected: false,
             pch_active: false,
-            pch_portal_status: "Inactive".to_string(),
+            pch_portal_status: crate::i18n::tr("Inactive", "未激活").to_string(),
             pch_available: true,
             portal_dialogs: 0,
             displays: Vec::new(),
