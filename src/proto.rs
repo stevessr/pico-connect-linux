@@ -166,8 +166,9 @@ pub mod controller_buttons {
     pub const AX_TOUCH: u32 = 1 << 1;
     pub const BY_CLICK: u32 = 1 << 2;
     pub const BY_TOUCH: u32 = 1 << 3;
-    pub const ROCKER_TOUCH: u32 = 1 << 4;
-    pub const ROCKER_CLICK: u32 = 1 << 5;
+    // Swapped in the pdb: the headset and PICO's own SteamVR driver use bit 4 for the click.
+    pub const ROCKER_CLICK: u32 = 1 << 4;
+    pub const ROCKER_TOUCH: u32 = 1 << 5;
     pub const TRIGGER_CLICK: u32 = 1 << 6;
     pub const TRIGGER_TOUCH: u32 = 1 << 7;
     pub const HOME_CLICK: u32 = 1 << 8;

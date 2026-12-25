@@ -2,7 +2,7 @@
 # CI also publishes a ready .pkg.tar.zst made with nfpm; this PKGBUILD is for the AUR.
 # Bump: set pkgver, then `updpkgsums` (or put the .sha256 from the release into sha256sums).
 pkgname=pico-connect-linux-bin
-pkgver=0.0.1
+pkgver=0.0.2
 pkgrel=1
 pkgdesc='Open-source PICO Connect for Linux: desktop/SteamVR streaming, DP-VR, hand/face/eye tracking'
 arch=('x86_64')
@@ -26,7 +26,7 @@ conflicts=('pico-connect-linux')
 options=('!strip' '!debug')
 install=pico-connect-linux-bin.install
 source=("${url}/releases/download/v${pkgver}/pico-connect-linux-${pkgver}-x86_64.tar.gz")
-sha256sums=('66c0339f627666837d6e476a00730fdcf7ba7fe2deef080a3c9b5a1b9db0c60f')
+sha256sums=('c82ba9c9256fa695b15827a22c048730519ea6c732b1ee7e05886a646a3b87da')
 
 package() {
   cd "pico-connect-linux-${pkgver}-x86_64"

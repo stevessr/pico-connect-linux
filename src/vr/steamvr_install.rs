@@ -411,10 +411,15 @@ fn register_driver_in_openvrpaths(driver_dir: &Path) -> Result<()> {
         .as_object_mut()
         .context("openvrpaths root not object")?
         .entry("external_drivers")
-        .or_insert_with(|| serde_json::json!([]));
-    if let Some(list) = arr.as_array_mut()
-        && !list.iter().any(|x| x.as_str() == Some(driver_str.as_str()))
-    {
+        .or_insert(serde_json::Value::Null);
+    // SteamVR writes null when no external drivers are registered.
+    if arr.is_null() {
+        *arr = serde_json::json!([]);
+    }
+    let list = arr
+        .as_array_mut()
+        .context("external_drivers must be an array or null")?;
+    if !list.iter().any(|x| x.as_str() == Some(driver_str.as_str())) {
         list.push(serde_json::Value::String(driver_str));
     }
 

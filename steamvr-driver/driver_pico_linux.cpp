@@ -292,8 +292,10 @@ constexpr uint32_t kBtnAXClick = 1u << 0;
 constexpr uint32_t kBtnAXTouch = 1u << 1;
 constexpr uint32_t kBtnBYClick = 1u << 2;
 constexpr uint32_t kBtnBYTouch = 1u << 3;
-constexpr uint32_t kBtnRockerTouch = 1u << 4;
-constexpr uint32_t kBtnRockerClick = 1u << 5;
+// The pdb names these two the other way round, but the headset sends click in bit 4 and touch in
+// bit 5, and PICO's own driver_pico.dll reads them so.
+constexpr uint32_t kBtnRockerClick = 1u << 4;
+constexpr uint32_t kBtnRockerTouch = 1u << 5;
 constexpr uint32_t kBtnTriggerClick = 1u << 6;
 constexpr uint32_t kBtnTriggerTouch = 1u << 7;
 constexpr uint32_t kBtnHomeClick = 1u << 8;
