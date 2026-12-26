@@ -1832,10 +1832,13 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
         "stream-properties=props,node.dont-fallback=(boolean)true,node.dont-reconnect=(boolean)true"
             .into(),
         "do-timestamp=true".into(),
-        // `max-buffers` is the buffer count negotiated with PipeWire and must be >= 1; a
-        // larger value only lets the source queue whole frames before the first samples are
-        // pushed downstream (added latency).
-        "max-buffers=1".into(),
+        // `max-buffers` caps the PipeWire buffer range negotiated with the ScreenCast
+        // source. KWin advertises SPA_PARAM_BUFFERS_buffers as 3 (range 2..4); PipeWire 1.6
+        // rejects a consumer range whose maximum is below that minimum with EINVAL
+        // ("error alloc buffers: Invalid argument"), so `max-buffers=1` breaks KDE capture.
+        // Ask for the smallest count KWin accepts; the leaky queue below, not the PipeWire
+        // buffer pool, is what bounds frame latency.
+        "max-buffers=2".into(),
     ]);
     let fps = p.max_fps.clamp(15, crate::refresh_rate::MAX_DESKTOP_FPS);
     let size =
@@ -2336,7 +2339,9 @@ async fn run_gstreamer_pipewire_capture(
             no_fallback_arg,
             "do-timestamp=true".into(),
             format!("keepalive-time={}", (1000 / cfg.fps.max(1)).max(1)),
-            "max-buffers=1".into(),
+            // Keep the same PipeWire buffer floor as the NVENC pipeline above: KWin needs
+            // at least two negotiated buffers (max-buffers=1 fails with EINVAL).
+            "max-buffers=2".into(),
             "!".into(),
             pipewire_input_caps(import_dmabuf, cfg.fps),
             "!".into(),
@@ -3185,7 +3190,8 @@ mod direct_screencopy_tests {
         assert!(!a.iter().any(|x| x == "gop-size=-1"), "infinite GOP freezes on loss");
         // No lookahead-based adaptive I-frames and no frame buffering in the source.
         assert!(a.contains(&"i-adapt=false".to_string()));
-        assert!(a.contains(&"max-buffers=1".to_string()), "minimal source buffering");
+        assert!(a.contains(&"max-buffers=2".to_string()), "minimal source buffering KWin accepts");
+        assert!(!a.contains(&"max-buffers=1".to_string()), "KWin ScreenCast rejects a max below 2");
         let q = a.iter().position(|x| x == "queue").unwrap();
         assert_eq!(&a[q..q + 5], ["queue", "max-size-buffers=1", "max-size-time=0", "max-size-bytes=0", "leaky=downstream"]);
         let enc = a.iter().position(|x| x == "nvautogpuh265enc").unwrap();
