@@ -82,7 +82,7 @@ fn build_encoder_probe() -> Result<(), Box<dyn std::error::Error>> {
 fn build_native_desktop() -> Result<(), Box<dyn std::error::Error>> {
     use std::process::Command;
     println!("cargo:rustc-check-cfg=cfg(native_desktop)");
-    for path in ["src/desktop/native_pipewire.c", "src/desktop/native_nvenc.cpp", "src/desktop/shaders/ada_nv12_ptx.inc",
+    for path in ["src/desktop/native_pipewire.c", "src/media/native_audio.c", "src/desktop/native_nvenc.cpp", "src/desktop/shaders/ada_nv12_ptx.inc",
         "steamvr-driver/nvenc_direct.h", "steamvr-driver/third_party/nvEncodeAPI.h"] {
         println!("cargo:rerun-if-changed={path}");
     }
@@ -100,6 +100,7 @@ fn build_native_desktop() -> Result<(), Box<dyn std::error::Error>> {
     }
     let out = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR missing")?);
     let c = out.join("native_pipewire.o");
+    let audio_c = out.join("native_audio.o");
     let cpp = out.join("native_nvenc.o");
     let lib = out.join("libpico_native_desktop.a");
     let cflags = String::from_utf8(flags.stdout)?;
@@ -116,9 +117,13 @@ fn build_native_desktop() -> Result<(), Box<dyn std::error::Error>> {
         .arg(&c).args(cflags.split_whitespace());
     if hdr { compile_c.arg("-DPICO_SPA_HDR_TRANSFER=1"); }
     if !compile_c.status()?.success() { return Err("native PipeWire build failed".into()); }
+    if !Command::new(&cc).args(["-std=gnu11", "-O2", "-fPIC", "-c", "src/media/native_audio.c", "-o"])
+        .arg(&audio_c).args(cflags.split_whitespace()).status()?.success() {
+        return Err("native PipeWire audio build failed".into());
+    }
     if !Command::new(cxx).args(["-std=c++17", "-O2", "-fPIC", "-c", "src/desktop/native_nvenc.cpp", "-o"])
         .arg(&cpp).status()?.success() { return Err("native NVENC build failed".into()); }
-    if !Command::new(ar).arg("crs").arg(&lib).arg(&c).arg(&cpp).status()?.success() { return Err("native archive failed".into()); }
+    if !Command::new(ar).arg("crs").arg(&lib).arg(&c).arg(&audio_c).arg(&cpp).status()?.success() { return Err("native archive failed".into()); }
     let libs = Command::new("pkg-config").args(["--libs", "libpipewire-0.3"]).output()?;
     if !libs.status.success() { return Err("PipeWire linker flags unavailable".into()); }
     println!("cargo:rustc-link-search=native={}", out.display());

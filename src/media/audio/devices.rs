@@ -100,6 +100,21 @@ impl DefaultKind {
                 ],
             ),
             Self::Source => (
+                "module-null-sink",
+                vec![
+                    format!("sink_name={HEADSET_MIC_NODE}"),
+                    "rate=48000".into(),
+                    "channels=2".into(),
+                    "sink_properties='media.class=Audio/Source/Virtual device.description=\"PICO Headset Microphone\" device.icon-name=audio-input-microphone'".into(),
+                ],
+            ),
+        }
+    }
+
+    fn legacy_spec(self) -> Option<(&'static str, Vec<String>)> {
+        match self {
+            Self::Sink => None,
+            Self::Source => Some((
                 "module-pipe-source",
                 vec![
                     format!("source_name={HEADSET_MIC_NODE}"),
@@ -109,9 +124,25 @@ impl DefaultKind {
                     "channels=2".into(),
                     "source_properties='device.description=\"PICO Headset Microphone\"'".into(),
                 ],
-            ),
+            )),
         }
     }
+}
+
+fn spec_matches(module_name: &str, argument: &str, target_module: &str, args: &[String]) -> bool {
+    if module_name != target_module {
+        return false;
+    }
+    let signature = args.join(" ");
+    if argument == signature {
+        return true;
+    }
+    // Devices created by older builds used an unquoted properties block.
+    let legacy = signature
+        .replace("_properties='device.description=", "_properties=device.description=")
+        .replace("_properties='media.class=", "_properties=media.class=");
+    let legacy = legacy.strip_suffix('\'').unwrap_or(&legacy);
+    argument == legacy
 }
 
 pub(super) fn number(v: &serde_json::Value) -> Option<u32> {
@@ -133,6 +164,18 @@ fn fifo_identity() -> Result<Option<(u64, u64)>> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
+    }
+}
+
+fn remove_legacy_fifo() {
+    match fifo_identity() {
+        Ok(Some(_)) => {
+            let _ = std::fs::remove_file(mic_fifo_path());
+        }
+        Ok(None) => {}
+        Err(err) => {
+            warn!(%err, "skipping unsafe legacy microphone FIFO removal");
+        }
     }
 }
 
@@ -164,14 +207,12 @@ impl Inventory {
             serde_json::json!({ "sinks":sinks, "sources":sources, "modules":modules }),
         ))
     }
+
     // Never trust the name alone. Match the unique live node to the exact
-    // original creation signature via its Pulse module, including the FIFO.
-    pub fn owner(&self, kind: DefaultKind) -> Result<Option<u32>> {
+    // original creation signature via its Pulse module, returning `(id, is_legacy_pipe)`.
+    pub fn owner_detail(&self, kind: DefaultKind) -> Result<Option<(u32, bool)>> {
         let (module, args) = kind.spec();
-        let signature = args.join(" ");
-        // Devices created by older builds used an unquoted properties block.
-        let legacy = signature.replace("_properties='device.description=", "_properties=device.description=");
-        let legacy = legacy.strip_suffix('\'').unwrap_or(&legacy);
+        let legacy = kind.legacy_spec();
         let nodes = if kind == DefaultKind::Sink {
             "sinks"
         } else {
@@ -186,7 +227,19 @@ impl Inventory {
             .as_array()
             .context("pactl modules")?
             .iter()
-            .filter(|m| m["name"] == module && (m["argument"] == signature || m["argument"] == legacy));
+            .filter_map(|m| {
+                let name = m["name"].as_str()?;
+                let argument = m["argument"].as_str()?;
+                if spec_matches(name, argument, module, &args) {
+                    Some((m, false))
+                } else if let Some((l_mod, ref l_args)) = legacy
+                    && spec_matches(name, argument, l_mod, l_args)
+                {
+                    Some((m, true))
+                } else {
+                    None
+                }
+            });
         let node = candidates.next();
         let matching = modules.next();
         if node.is_none() && matching.is_none() {
@@ -195,9 +248,10 @@ impl Inventory {
         let owner = node.and_then(|n| {
             number(&n["properties"]["pulse.module.id"]).or_else(|| number(&n["owner_module"]))
         });
-        let id = matching
-            .and_then(|m| number(&m["index"]))
-            .filter(|&n| n != u32::MAX);
+        let (id, is_legacy) = match matching {
+            Some((m, is_legacy)) => (number(&m["index"]).filter(|&n| n != u32::MAX), is_legacy),
+            None => (None, false),
+        };
         ensure!(
             id.is_some() && owner == id && candidates.next().is_none() && modules.next().is_none(),
             "{}: {}",
@@ -207,11 +261,16 @@ impl Inventory {
                 "设备同名冲突或归属未确认"
             )
         );
-        if kind == DefaultKind::Source {
+        if is_legacy {
             ensure!(fifo_identity()?.is_some(), "PICO microphone FIFO missing");
         }
-        Ok(id)
+        Ok(id.map(|id| (id, is_legacy)))
     }
+
+    pub fn owner(&self, kind: DefaultKind) -> Result<Option<u32>> {
+        Ok(self.owner_detail(kind)?.map(|(id, _)| id))
+    }
+
     fn status(&self) -> Result<DeviceStatus> {
         Ok(DeviceStatus {
             speaker: self.owner(DefaultKind::Sink)?.is_some(),
@@ -223,14 +282,41 @@ impl Inventory {
 }
 
 pub(super) async fn ensure_device(kind: DefaultKind, create: bool) -> Result<bool> {
-    if Inventory::read().await?.owner(kind)?.is_some() {
-        return Ok(true);
-    }
-    if !create {
-        return Ok(false);
-    }
-    if kind == DefaultKind::Source {
-        fifo_identity()?;
+    match Inventory::read().await?.owner_detail(kind)? {
+        Some((_, false)) => return Ok(true),
+        Some((legacy_id, true)) => {
+            // Migrate verified legacy module-pipe-source even when auto-install is off,
+            // because the native playback feeder cannot link to a source without input ports.
+            info!(
+                node = kind.name(),
+                module_id = legacy_id,
+                "{}",
+                crate::i18n::tr(
+                    "migrating legacy module-pipe-source microphone to virtual null-sink",
+                    "正在将旧版 module-pipe-source 麦克风迁移为虚拟 null-sink",
+                )
+            );
+            pactl(&["unload-module", &legacy_id.to_string()])
+                .await
+                .context("pactl unload-module (legacy mic)")?;
+            let mut removed = false;
+            for _ in 0..10 {
+                if matches!(Inventory::read().await?.owner_detail(kind), Ok(None)) {
+                    removed = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+            }
+            ensure!(
+                removed,
+                "{}: {}",
+                kind.name(),
+                crate::i18n::tr("Legacy microphone unload not verified", "旧版麦克风卸载未确认")
+            );
+            remove_legacy_fifo();
+        }
+        None if !create => return Ok(false),
+        None => {}
     }
     let (module, args) = kind.spec();
     let mut command = vec!["load-module", module];
@@ -241,7 +327,7 @@ pub(super) async fn ensure_device(kind: DefaultKind, create: bool) -> Result<boo
         .trim()
         .parse()?;
     for _ in 0..10 {
-        if matches!(Inventory::read().await?.owner(kind), Ok(Some(found)) if found == id) {
+        if matches!(Inventory::read().await?.owner_detail(kind), Ok(Some((found, false))) if found == id) {
             return Ok(true);
         }
         tokio::time::sleep(std::time::Duration::from_millis(75)).await;
@@ -251,21 +337,6 @@ pub(super) async fn ensure_device(kind: DefaultKind, create: bool) -> Result<boo
         kind.name(),
         crate::i18n::tr("Installation not verified", "未确认安装成功")
     )
-}
-
-pub(super) fn open_fifo() -> Result<std::fs::File> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let expected = fifo_identity()?.context("missing microphone FIFO")?;
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(mic_fifo_path())?;
-    let meta = file.metadata()?;
-    ensure!(
-        expected == (meta.dev(), meta.ino()),
-        "microphone FIFO changed"
-    );
-    Ok(file)
 }
 
 pub async fn manage_devices(action: DeviceAction) -> Result<DeviceStatus> {
@@ -306,6 +377,7 @@ pub async fn manage_devices(action: DeviceAction) -> Result<DeviceStatus> {
                         .context("pactl unload-module")?;
                 }
             }
+            remove_legacy_fifo();
             let _ = std::fs::remove_file(audio_nodes_path());
             for _ in 0..10 {
                 if let Ok(state) = Inventory::read().await?.status()
@@ -345,7 +417,7 @@ case "$1 $2 $3 $4" in
             printf '[{"name":"pico_headset_speaker","owner_module":%s}]' "$(read -r id < sink-id && echo "$id" || echo 2)"
         else printf '[]'; fi ;;
     "-f json list sources")
-        if read -r line < mic; then
+        if read -r line < mic || read -r line < legacy-mic; then
             printf '[{"name":"pico_headset_mic","properties":{"pulse.module.id":"%s"}}]' "$(read -r id < source-id && echo "$id" || echo 3)"
         else printf '[]'; fi ;;
     "list short sinks ")
@@ -353,12 +425,14 @@ case "$1 $2 $3 $4" in
         if read -r line < speaker; then printf '2\tpico_headset_speaker\n'; fi ;;
     "list short modules ")
         while read -r line; do printf '2\tmodule-null-sink\t%s\n' "$line"; done < speaker
-        while read -r line; do printf '3\tmodule-pipe-source\t%s\n' "$line"; done < mic
+        while read -r line; do printf '3\tmodule-null-sink\t%s\n' "$line"; done < mic
+        while read -r line; do printf '3\tmodule-pipe-source\t%s\n' "$line"; done < legacy-mic
         printf '4\tmodule-null-sink\tsink_name=another\n' ;;
-    "load-module module-null-sink "*) shift 2; printf '%s\n' "$*" > speaker; echo 2 ;;
-    "load-module module-pipe-source "*) shift 2; printf '%s\n' "$*" > mic; echo 3 ;;
+    "load-module module-null-sink sink_name=pico_headset_speaker"*) shift 2; printf '%s\n' "$*" > speaker; echo 2 ;;
+    "load-module module-null-sink sink_name=pico_headset_mic"*) shift 2; printf '%s\n' "$*" > mic; echo 3 ;;
+    "load-module module-pipe-source "*) shift 2; printf '%s\n' "$*" > legacy-mic; echo 3 ;;
     "unload-module 2  " ) : > speaker ;;
-    "unload-module 3  " ) : > mic ;;
+    "unload-module 3  " ) : > mic; : > legacy-mic ;;
     *) exit 1 ;;
 esac
 "#,
@@ -385,18 +459,11 @@ fi
             fs::write(&file, script).unwrap();
             fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
         }
-        for f in ["speaker", "mic", "sink-id", "source-id"] {
+        for f in ["speaker", "mic", "legacy-mic", "sink-id", "source-id"] {
             fs::write(root.join(f), "").unwrap();
         }
         let dir = root.join(".local/share/pico-connect-linux");
         fs::create_dir_all(&dir).unwrap();
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(dir.join("headset-mic.fifo"))
-                .status()
-                .unwrap()
-                .success()
-        );
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("virtual_audio_lifecycle")
             .arg("--nocapture")
@@ -501,14 +568,39 @@ fi
                 assert_eq!(manage_devices(Inspect).await.unwrap(), installed);
             }
 
+            // Fresh install uses module-null-sink with Audio/Source/Virtual (no FIFO needed).
+            assert!(!mic_fifo_path().exists());
+            let mic_mod = fs::read_to_string(dir.join("mic")).unwrap();
+            assert!(mic_mod.contains("media.class=Audio/Source/Virtual"), "{mic_mod}");
+
+            // Legacy module-pipe-source + FIFO is recognized by Inspect, rejects a symlinked FIFO,
+            // and is seamlessly migrated to module-null-sink even when create=false.
             let fifo = mic_fifo_path();
+            let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            // SAFETY: valid NUL-terminated path in our test temp dir.
+            assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
             let saved = fifo.with_extension("saved");
+            let (_, legacy_args) = DefaultKind::Source.legacy_spec().unwrap();
+            fs::write(dir.join("mic"), "").unwrap();
+            fs::write(dir.join("legacy-mic"), format!("{}\n", legacy_args.join(" "))).unwrap();
+            assert_eq!(
+                Inventory::read().await.unwrap().owner_detail(DefaultKind::Source).unwrap(),
+                Some((3, true))
+            );
+            assert!(manage_devices(Inspect).await.unwrap().mic);
             fs::rename(&fifo, &saved).unwrap();
             std::os::unix::fs::symlink(&saved, &fifo).unwrap();
             assert!(manage_devices(Inspect).await.is_err());
             assert!(ensure_device(DefaultKind::Source, true).await.is_err());
             fs::remove_file(&fifo).unwrap();
-            fs::rename(saved, fifo).unwrap();
+            fs::rename(saved, &fifo).unwrap();
+            assert!(ensure_device(DefaultKind::Source, false).await.unwrap());
+            assert_eq!(
+                Inventory::read().await.unwrap().owner_detail(DefaultKind::Source).unwrap(),
+                Some((3, false))
+            );
+            assert!(fs::read_to_string(dir.join("legacy-mic")).unwrap().is_empty());
+            assert!(!fifo.exists());
             // Successful command with no server-side mutation: the sink is
             // still PICO, so retain the journal and refuse removal.
             acquire_default(sink, HEADSET_SPEAKER_NODE).await;

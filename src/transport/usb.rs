@@ -7,18 +7,45 @@
 //! - Vendor-specific CSP interface (class 0xFF, subclass 0xFF, protocol 0x00; fallback 0xFF)
 //!   with bulk IN/OUT endpoints.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bytes::BytesMut;
 use nusb::transfer::{Direction, EndpointType, RequestBuffer, TransferError};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 use super::TransportPacket;
-use super::framing::{PacketDecoder, encode_packet};
+use super::framing::{PacketDecoder, packet_header};
 use super::tcp::PeerSender;
+
+// Chunk large frames (e.g. 200-400 KB IDR video frames) into 16 KiB USB bulk URBs
+// with up to 4 pipelined in flight so Android `/dev/usb_csp` gadget buffers stay
+// fed without stop-and-wait latency.
+const USB_BULK_CHUNK: usize = 16 * 1024;
+const USB_OUT_INFLIGHT: usize = 4;
+
+fn fill_usb_chunk(header: &[u8; 5], payload: &[u8], offset: usize, out: &mut Vec<u8>) -> usize {
+    out.clear();
+    let total = header.len() + payload.len();
+    if offset >= total {
+        return total;
+    }
+    let mut rem = USB_BULK_CHUNK.min(total - offset);
+    let mut pos = offset;
+    if pos < header.len() {
+        let take = rem.min(header.len() - pos);
+        out.extend_from_slice(&header[pos..pos + take]);
+        pos += take;
+        rem -= take;
+    }
+    if rem > 0 {
+        let pay_off = pos - header.len();
+        out.extend_from_slice(&payload[pay_off..pay_off + rem]);
+        pos += rem;
+    }
+    pos
+}
 
 /// HMD -> PC carries RPC/Switch/Audio/Tracking only (never > 64 KiB in practice);
 /// cap it so any framing desync fails fast instead of silently swallowing 32 MiB.
@@ -248,7 +275,10 @@ fn open_pico_usb_bulk(
     let label_out = label.clone();
     let mut stop_out = stop_rx.clone();
     tokio::spawn(async move {
-        let mut frame_buf = BytesMut::with_capacity(64 * 1024);
+        let mut pool: Vec<Vec<u8>> = (0..USB_OUT_INFLIGHT)
+            .map(|_| Vec::with_capacity(USB_BULK_CHUNK))
+            .collect();
+        let mut submit_times: VecDeque<Instant> = VecDeque::with_capacity(USB_OUT_INFLIGHT);
         let mut out_queue = iface_out.bulk_out_queue(ep_out);
         let mut tx_pkts: u64 = 0;
         let mut tx_bytes: u64 = 0;
@@ -277,52 +307,60 @@ fn open_pico_usb_bulk(
                 },
             };
 
-            frame_buf.clear();
-            if let Err(e) = encode_packet(pkt.channel, &pkt.payload, &mut frame_buf) {
-                warn!(device = %label_out, err = %e, "{}", crate::i18n::tr("USB encode error", "USB 编码错误"));
-                continue;
-            }
-            // Chunk large frames (e.g. 200-400 KB IDR video frames) into 16 KiB USB bulk URBs
-            // with a per-chunk timeout so Android `/dev/usb_csp` gadget buffers never stall.
-            const USB_BULK_CHUNK: usize = 16 * 1024;
+            let header = match packet_header(pkt.channel, pkt.payload.len()) {
+                Ok(h) => h,
+                Err(e) => {
+                    warn!(device = %label_out, err = %e, "{}", crate::i18n::tr("USB encode error", "USB 编码错误"));
+                    continue;
+                }
+            };
+            let wire_len = header.len() + pkt.payload.len();
+            let mut offset = 0usize;
             let mut failed = false;
-            for chunk in frame_buf.chunks(USB_BULK_CHUNK) {
-                let t0 = Instant::now();
-                out_queue.submit(chunk.to_vec());
+            submit_times.clear();
+            while offset < wire_len || out_queue.pending() > 0 {
+                while offset < wire_len && out_queue.pending() < USB_OUT_INFLIGHT {
+                    let mut buf = pool
+                        .pop()
+                        .unwrap_or_else(|| Vec::with_capacity(USB_BULK_CHUNK));
+                    offset = fill_usb_chunk(&header, &pkt.payload, offset, &mut buf);
+                    out_queue.submit(buf);
+                    submit_times.push_back(Instant::now());
+                }
                 let deadline = tokio::time::sleep(Duration::from_secs(10));
                 tokio::pin!(deadline);
-                let comp = loop {
-                    tokio::select! {
-                        res = stop_out.changed() => {
-                            if res.is_err() || *stop_out.borrow() {
-                                out_queue.cancel_all();
-                                failed = true;
-                                break None;
-                            }
-                        }
-                        _ = &mut deadline => {
-                            out_queue.cancel_all();
-                            warn!(
-                                device = %label_out,
-                                ch = pkt.channel,
-                                bytes = frame_buf.len(),
-                                "{}",
-                                crate::i18n::tr("USB bulk OUT chunk timed out (10s)", "USB bulk OUT 分块发送超时 (10s)")
-                            );
+                let comp = tokio::select! {
+                    res = stop_out.changed() => {
+                        if res.is_err() || *stop_out.borrow() {
                             failed = true;
-                            break None;
-                        }
-                        c = out_queue.next_complete() => {
-                            break Some(c);
+                            None
+                        } else {
+                            continue;
                         }
                     }
+                    _ = &mut deadline => {
+                        warn!(
+                            device = %label_out,
+                            ch = pkt.channel,
+                            bytes = wire_len,
+                            "{}",
+                            crate::i18n::tr("USB bulk OUT chunk timed out (10s)", "USB bulk OUT 分块发送超时 (10s)")
+                        );
+                        failed = true;
+                        None
+                    }
+                    c = out_queue.next_complete() => Some(c),
                 };
                 if let Some(c) = comp {
-                    let dt_ms = t0.elapsed().as_millis() as u64;
-                    if dt_ms > max_chunk_ms {
-                        max_chunk_ms = dt_ms;
+                    if let Some(t0) = submit_times.pop_front() {
+                        let dt_ms = t0.elapsed().as_millis() as u64;
+                        if dt_ms > max_chunk_ms {
+                            max_chunk_ms = dt_ms;
+                        }
                     }
-                    if let Err(e) = c.status {
+                    let status = c.status;
+                    pool.push(c.data.reuse());
+                    if let Err(e) = status {
                         if matches!(e, TransferError::Stall) {
                             warn!(device = %label_out, ch = pkt.channel, "{}", crate::i18n::tr("USB bulk OUT stalled, clearing halt", "USB bulk OUT 停滞，正在清除 halt 状态"));
                             let _ = out_queue.clear_halt();
@@ -330,9 +368,20 @@ fn open_pico_usb_bulk(
                             debug!(device = %label_out, ch = pkt.channel, "{}", crate::tr_fmt!("USB bulk OUT stopped: {e}", "USB 批量输出已停止：{e}"));
                         }
                         failed = true;
-                        break;
                     }
-                } else {
+                }
+                if failed {
+                    out_queue.cancel_all();
+                    let drain = tokio::time::sleep(Duration::from_millis(300));
+                    tokio::pin!(drain);
+                    while out_queue.pending() > 0 {
+                        tokio::select! {
+                            _ = &mut drain => break,
+                            c = out_queue.next_complete() => {
+                                pool.push(c.data.reuse());
+                            }
+                        }
+                    }
                     break;
                 }
             }
@@ -340,7 +389,7 @@ fn open_pico_usb_bulk(
                 break;
             }
             tx_pkts += 1;
-            tx_bytes += frame_buf.len() as u64;
+            tx_bytes += wire_len as u64;
             if last_stat.elapsed() >= Duration::from_secs(2) {
                 if max_chunk_ms >= 200 {
                     warn!(
@@ -637,4 +686,37 @@ fn open_pico_usb_bulk(
     });
 
     Ok((sender, in_rx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::BytesMut;
+
+    #[test]
+    fn fill_usb_chunk_matches_encode_packet() {
+        for len in [
+            0usize,
+            1,
+            123,
+            USB_BULK_CHUNK - 5,
+            USB_BULK_CHUNK,
+            100 * 1024 + 17,
+        ] {
+            let payload: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+            let mut expected = BytesMut::new();
+            super::super::framing::encode_packet(7, &payload, &mut expected).unwrap();
+
+            let header = packet_header(7, payload.len()).unwrap();
+            let mut got = Vec::new();
+            let mut buf = Vec::with_capacity(USB_BULK_CHUNK);
+            let mut off = 0;
+            while off < expected.len() {
+                off = fill_usb_chunk(&header, &payload, off, &mut buf);
+                assert!(!buf.is_empty() && buf.len() <= USB_BULK_CHUNK);
+                got.extend_from_slice(&buf);
+            }
+            assert_eq!(got, expected.as_ref(), "mismatch for len={len}");
+        }
+    }
 }

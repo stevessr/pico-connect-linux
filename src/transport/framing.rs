@@ -147,6 +147,13 @@ impl PacketDecoder {
         self.buf.extend_from_slice(data);
     }
 
+    pub fn read_buf_mut(&mut self, min_spare: usize) -> &mut BytesMut {
+        if self.buf.capacity() - self.buf.len() < min_spare {
+            self.buf.reserve(min_spare);
+        }
+        &mut self.buf
+    }
+
     pub fn buffered_len(&self) -> usize {
         self.buf.len()
     }

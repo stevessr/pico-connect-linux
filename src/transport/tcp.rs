@@ -1900,8 +1900,12 @@ async fn run_reader_half(
     peer_addr: String,
 ) -> (mpsc::Sender<TransportPacket>, bool) {
     let mut dec = PacketDecoder::new();
-    let mut tmp = vec![0u8; 64 * 1024];
     let mut session_closed = false;
+    #[cfg(target_os = "linux")]
+    let raw_fd = {
+        use std::os::unix::io::AsRawFd;
+        reader.as_ref().as_raw_fd()
+    };
 
     loop {
         let read_res = tokio::select! {
@@ -1917,7 +1921,7 @@ async fn run_reader_half(
                 session_closed = true;
                 break;
             }
-            res = reader.read(&mut tmp) => res,
+            res = reader.read_buf(dec.read_buf_mut(64 * 1024)) => res,
         };
 
         match read_res {
@@ -1925,8 +1929,9 @@ async fn run_reader_half(
                 debug!(peer = %peer_addr, "{}", crate::i18n::tr("TCP peer closed connection", "TCP 对端已关闭连接"));
                 break;
             }
-            Ok(n) => {
-                dec.push(&tmp[..n]);
+            Ok(_n) => {
+                #[cfg(target_os = "linux")]
+                set_tcp_quickack(raw_fd);
                 loop {
                     match dec.decode_next() {
                         Ok(Some(pkt)) => {
