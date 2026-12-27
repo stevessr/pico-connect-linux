@@ -669,7 +669,10 @@ public:
         bitrate_kbps_ = 0;
         desktop_10bit_ = false;
         desktop_quality_tier_ = 0;
+        intra_refresh_active_ = false;
     }
+
+    bool IntraRefreshActive() const { return intra_refresh_active_; }
 
 private:
     bool RegisterDesktopSecondSlot(){
@@ -894,9 +897,23 @@ private:
 
         NV_ENC_CONFIG enc_cfg = preset_cfg.presetCfg;
         enc_cfg.version = NV_ENC_CONFIG_VER;
-        // Desktop uses a 10s GOP so Rust IdrCadence controls 4s (degraded) vs 10s+ (healthy)
-        // periodic forced IDRs; VR keeps 4s GOP.
-        enc_cfg.gopLength = desktop_pitch_ ? safe_fps * 10u : safe_fps * 4u;
+        const uint32_t default_gop = desktop_pitch_ ? safe_fps * 10u : safe_fps * 4u;
+        bool want_gdr = true;
+        if (const char* gdr_env = std::getenv("PICO_INTRA_REFRESH")) {
+            want_gdr = std::strcmp(gdr_env, "0") != 0;
+        }
+        uint32_t refresh_cnt = std::max(16u, std::min(60u, safe_fps / 2u));
+        if (const char* cnt_env = std::getenv("PICO_INTRA_REFRESH_FRAMES")) {
+            const int parsed = std::atoi(cnt_env);
+            if (parsed >= 4 && parsed <= 240) refresh_cnt = static_cast<uint32_t>(parsed);
+        }
+        const uint32_t refresh_period = std::max(
+            refresh_cnt * 2u,
+            desktop_pitch_ ? safe_fps * 4u : safe_fps * 2u);
+        // With GDR (intra-refresh) enabled, NVENC requires NVENC_INFINITE_GOPLENGTH so periodic
+        // full-IDR spikes are replaced by rolling intra macroblock/CTU refreshes. Forced IDRs on
+        // startup, reconnect, and packet loss still work via NV_ENC_PIC_FLAG_FORCEIDR.
+        enc_cfg.gopLength = want_gdr ? NVENC_INFINITE_GOPLENGTH : default_gop;
         enc_cfg.frameIntervalP = 1; // zero B-frames (I/P only -> zero reordering latency)
         enc_cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
         enc_cfg.rcParams.averageBitRate = bitrate_kbps * 1000u;
@@ -930,6 +947,12 @@ private:
             enc_cfg.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
             enc_cfg.encodeCodecConfig.h264Config.idrPeriod = enc_cfg.gopLength;
             enc_cfg.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
+            if (want_gdr) {
+                enc_cfg.encodeCodecConfig.h264Config.enableIntraRefresh = 1;
+                enc_cfg.encodeCodecConfig.h264Config.intraRefreshPeriod = refresh_period;
+                enc_cfg.encodeCodecConfig.h264Config.intraRefreshCnt = refresh_cnt;
+                enc_cfg.encodeCodecConfig.h264Config.outputRecoveryPointSEI = 1;
+            }
             if (desktop_pitch_) enc_cfg.encodeCodecConfig.h264Config.enableFillerDataInsertion = 0;
             enc_cfg.encodeCodecConfig.h264Config.chromaFormatIDC = 1; // YUV 4:2:0
             enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.colourDescriptionPresentFlag = 1;
@@ -942,6 +965,12 @@ private:
             enc_cfg.profileGUID = desktop_10bit_ ? NV_ENC_HEVC_PROFILE_MAIN10_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
             enc_cfg.encodeCodecConfig.hevcConfig.idrPeriod = enc_cfg.gopLength;
             enc_cfg.encodeCodecConfig.hevcConfig.repeatSPSPPS = 1;
+            if (want_gdr) {
+                enc_cfg.encodeCodecConfig.hevcConfig.enableIntraRefresh = 1;
+                enc_cfg.encodeCodecConfig.hevcConfig.intraRefreshPeriod = refresh_period;
+                enc_cfg.encodeCodecConfig.hevcConfig.intraRefreshCnt = refresh_cnt;
+                enc_cfg.encodeCodecConfig.hevcConfig.outputRecoveryPointSEI = 1;
+            }
             if (desktop_pitch_) enc_cfg.encodeCodecConfig.hevcConfig.enableFillerDataInsertion = 0;
             enc_cfg.encodeCodecConfig.hevcConfig.chromaFormatIDC = 1; // YUV 4:2:0
             enc_cfg.encodeCodecConfig.hevcConfig.pixelBitDepthMinus8 = desktop_10bit_ ? 2 : 0;
@@ -955,6 +984,11 @@ private:
             enc_cfg.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
             enc_cfg.encodeCodecConfig.av1Config.idrPeriod = enc_cfg.gopLength;
             enc_cfg.encodeCodecConfig.av1Config.repeatSeqHdr = 1;
+            if (want_gdr) {
+                enc_cfg.encodeCodecConfig.av1Config.enableIntraRefresh = 1;
+                enc_cfg.encodeCodecConfig.av1Config.intraRefreshPeriod = refresh_period;
+                enc_cfg.encodeCodecConfig.av1Config.intraRefreshCnt = refresh_cnt;
+            }
             enc_cfg.encodeCodecConfig.av1Config.chromaFormatIDC = 1;
             enc_cfg.encodeCodecConfig.av1Config.inputPixelBitDepthMinus8 = desktop_10bit_ ? 2 : 0;
             enc_cfg.encodeCodecConfig.av1Config.pixelBitDepthMinus8 = desktop_10bit_ ? 2 : 0;
@@ -1003,6 +1037,29 @@ private:
             s.enc_cfg.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
             st = nv_fns_.nvEncInitializeEncoder(s.encoder, &s.init_params);
         }
+        if (st != NV_ENC_SUCCESS && want_gdr) {
+            want_gdr = false;
+            s.enc_cfg.gopLength = default_gop;
+            if (codec == kCodecH264) {
+                s.enc_cfg.encodeCodecConfig.h264Config.idrPeriod = default_gop;
+                s.enc_cfg.encodeCodecConfig.h264Config.enableIntraRefresh = 0;
+                s.enc_cfg.encodeCodecConfig.h264Config.intraRefreshPeriod = 0;
+                s.enc_cfg.encodeCodecConfig.h264Config.intraRefreshCnt = 0;
+                s.enc_cfg.encodeCodecConfig.h264Config.outputRecoveryPointSEI = 0;
+            } else if (codec == kCodecH265) {
+                s.enc_cfg.encodeCodecConfig.hevcConfig.idrPeriod = default_gop;
+                s.enc_cfg.encodeCodecConfig.hevcConfig.enableIntraRefresh = 0;
+                s.enc_cfg.encodeCodecConfig.hevcConfig.intraRefreshPeriod = 0;
+                s.enc_cfg.encodeCodecConfig.hevcConfig.intraRefreshCnt = 0;
+                s.enc_cfg.encodeCodecConfig.hevcConfig.outputRecoveryPointSEI = 0;
+            } else if (codec == kCodecAv1) {
+                s.enc_cfg.encodeCodecConfig.av1Config.idrPeriod = default_gop;
+                s.enc_cfg.encodeCodecConfig.av1Config.enableIntraRefresh = 0;
+                s.enc_cfg.encodeCodecConfig.av1Config.intraRefreshPeriod = 0;
+                s.enc_cfg.encodeCodecConfig.av1Config.intraRefreshCnt = 0;
+            }
+            st = nv_fns_.nvEncInitializeEncoder(s.encoder, &s.init_params);
+        }
         if (st != NV_ENC_SUCCESS) {
             if (err_out) {
                 char buf[96];
@@ -1011,6 +1068,7 @@ private:
             }
             return false;
         }
+        intra_refresh_active_ = want_gdr;
 
         // Register zero-copy VRAM CUdeviceptr directly as ABGR (= Vulkan R8G8B8A8_SRGB in LE memory)
         NV_ENC_REGISTER_RESOURCE reg{};
@@ -1109,6 +1167,7 @@ private:
     bool ready_ = false;
     bool desktop_10bit_ = false;
     uint32_t desktop_quality_tier_ = 0;
+    bool intra_refresh_active_ = false;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     uint32_t fps_ = 0;

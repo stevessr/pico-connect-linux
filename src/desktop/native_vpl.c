@@ -94,6 +94,7 @@ typedef struct {
 
     unsigned width, height, pad, rotation;
     int codec_id, fps, bt601, full, p010, low_power;
+    int intra_refresh_active;
     int64_t pts, last_packet_pts;
 } PicoVpl;
 
@@ -404,6 +405,32 @@ PicoVpl *pico_vpl_open(const char *node, unsigned w, unsigned h, unsigned pad,
     s->param.mfx.GopRefDist = 1;
     s->param.mfx.NumRefFrame = 1;
     s->param.mfx.IdrInterval = (codec_id == 2) ? 1 : 0;
+
+    int want_gdr = (codec_id == 1 || codec_id == 2);
+    if (want_gdr) {
+        const char *gdr_env = getenv("PICO_INTRA_REFRESH");
+        if (gdr_env && strcmp(gdr_env, "0") == 0) want_gdr = 0;
+    }
+    if (want_gdr) {
+        int refresh_cnt = fps / 2;
+        if (refresh_cnt < 16) refresh_cnt = 16;
+        if (refresh_cnt > 60) refresh_cnt = 60;
+        const char *cnt_env = getenv("PICO_INTRA_REFRESH_FRAMES");
+        if (cnt_env) {
+            int parsed = atoi(cnt_env);
+            if (parsed >= 2 && parsed <= 240) refresh_cnt = parsed;
+        }
+        int refresh_dist = refresh_cnt * 2;
+        if (refresh_dist < fps * 2) refresh_dist = fps * 2;
+        if (refresh_dist > 65535) refresh_dist = 65535;
+        s->co.RecoveryPointSEI = MFX_CODINGOPTION_ON;
+        s->co2.IntRefType = MFX_REFRESH_HORIZONTAL;
+        s->co2.IntRefCycleSize = (mfxU16)refresh_cnt;
+        s->co2.IntRefQPDelta = -2;
+        s->co3.IntRefCycleDist = (mfxU16)refresh_dist;
+        s->param.mfx.GopPicSize = 0xFFFF;
+        s->intra_refresh_active = 1;
+    }
     s->param.mfx.LowPower = low_power ? MFX_CODINGOPTION_ON : MFX_CODINGOPTION_OFF;
     s->param.mfx.FrameInfo.FourCC = p010 ? MFX_FOURCC_P010 : MFX_FOURCC_NV12;
     s->param.mfx.FrameInfo.ChromaFormat = MFX_CHROMAFORMAT_YUV420;
@@ -425,6 +452,16 @@ PicoVpl *pico_vpl_open(const char *node, unsigned w, unsigned h, unsigned pad,
     apply_bitrate(s, kbps);
 
     st = s->fn_init(s->session, &s->param);
+    if (st < MFX_ERR_NONE && s->intra_refresh_active) {
+        s->co.RecoveryPointSEI = MFX_CODINGOPTION_OFF;
+        s->co2.IntRefType = MFX_REFRESH_NO;
+        s->co2.IntRefCycleSize = 0;
+        s->co2.IntRefQPDelta = 0;
+        s->co3.IntRefCycleDist = 0;
+        s->param.mfx.GopPicSize = (mfxU16)(fps * 2);
+        s->intra_refresh_active = 0;
+        st = s->fn_init(s->session, &s->param);
+    }
     if (st < MFX_ERR_NONE) {
         snprintf(error, 256, "MFXVideoENCODE_Init failed: %d", st);
         goto fail;
@@ -675,6 +712,10 @@ int pico_vpl_bind_slot(PicoVpl *s, int slot, int fd, unsigned w, unsigned h,
 
 int pico_vpl_direct_nv12_used(const PicoVpl *s) {
     return s ? s->direct_nv12_used : 0;
+}
+
+int pico_vpl_intra_refresh_active(const PicoVpl *s) {
+    return s ? s->intra_refresh_active : 0;
 }
 
 static mfxFrameSurface1 *try_direct_nv12(PicoVpl *s, int slot) {

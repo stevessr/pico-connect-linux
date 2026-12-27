@@ -101,6 +101,7 @@ unsafe extern "C" {
     ) -> i32;
     fn pico_vpl_vpp(s: *mut c_void, slot: i32, error: *mut c_char) -> *mut c_void;
     fn pico_vpl_direct_nv12_used(s: *const c_void) -> i32;
+    fn pico_vpl_intra_refresh_active(s: *const c_void) -> i32;
     fn pico_vpl_surface_free(surface: *mut c_void);
     fn pico_vpl_inflight(s: *const c_void) -> i32;
     fn pico_vpl_submit(
@@ -227,6 +228,11 @@ impl Encoder {
             raw: ptr,
             inputs: [None, None],
         })
+    }
+
+    #[allow(dead_code)]
+    fn intra_refresh_active(&self) -> bool {
+        unsafe { pico_vpl_intra_refresh_active(self.raw) != 0 }
     }
 
     fn set_bitrate(&mut self, kbps: u32) -> Result<()> {
@@ -486,6 +492,11 @@ impl VrVpl {
     #[allow(dead_code)]
     pub(crate) fn direct_nv12_used(&self) -> bool {
         unsafe { pico_vpl_direct_nv12_used(self.0.raw) != 0 }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn intra_refresh_active(&self) -> bool {
+        self.0.intra_refresh_active()
     }
 
     pub(crate) fn encode_dmabuf_slot(
@@ -1076,8 +1087,9 @@ mod tests {
         }
         let elapsed = t0.elapsed().as_secs_f64();
         eprintln!(
-            "oneVPL VR NV12 DMA-BUF: direct_nv12_used={} emitted={emitted:?} ({:.1} stereo FPS)",
+            "oneVPL VR NV12 DMA-BUF: direct_nv12_used={} intra_refresh={} emitted={emitted:?} ({:.1} stereo FPS)",
             eyes[0].direct_nv12_used(),
+            eyes[0].intra_refresh_active(),
             f64::from(emitted[0].min(emitted[1])) / elapsed
         );
         assert!(emitted.iter().all(|&n| n >= 10), "unexpected buffering: {emitted:?}");
@@ -1152,6 +1164,10 @@ mod tests {
                     count += 1;
                 }
             }
+            eprintln!(
+                "oneVPL desktop {codec:?}: intra_refresh={} emitted={count}/20",
+                enc.intra_refresh_active()
+            );
             assert!(
                 count >= 19,
                 "{codec:?} async pipeline unexpected buffering: {count}/20"

@@ -58,6 +58,7 @@ unsafe extern "C" {
         active_w: u32, src_w: u32, src_h: u32, src_pitch: u32, transform: u32,
         is_rgb: u32, invert_y: u32, slot:u32) -> i32;
     fn pico_nvenc_bitrate(p: *mut c_void, kbps: u32) -> i32;
+    fn pico_nvenc_intra_refresh_active(p: *mut c_void) -> i32;
     fn pico_nvenc_import_slot(p:*mut c_void,fd:i32,allocation:u64,bytes:u64)->i32;
     fn pico_nvenc_import_timeline(p: *mut c_void, slot: u32, fd: i32) -> i32;
     fn pico_nvenc_enable_snapshot(p:*mut c_void)->i32;
@@ -282,6 +283,10 @@ impl IdrCadence {
                 .last
                 .is_none_or(|last| now.saturating_duration_since(last) >= Self::HEALTHY_PERIOD)
     }
+}
+
+fn gdr_suppresses_periodic_idr(intra_refresh_active: bool, healthy_link: bool) -> bool {
+    intra_refresh_active && healthy_link
 }
 
 /// Deterministic desktop NVENC quality tier:
@@ -619,6 +624,8 @@ impl Worker {
             Some(&super::nvidia_budget::nvml_uuid(uuid)),
         );
         let external_registered=secondary_vk.is_some();
+        let gdr_active = unsafe { pico_nvenc_intra_refresh_active(enc.0) != 0 };
+        info!(%output, codec = ?self.cfg.codec, intra_refresh = gdr_active, "native desktop NVENC session initialized");
         let mut timeline_active = false;
         let pipeline=if want_pipeline && (external_registered || unsafe{pico_nvenc_enable_snapshot(enc.0)}!=0) {
             if external_registered
@@ -1084,7 +1091,9 @@ impl Worker {
                     || feedback.is_some_and(|f| {
                         f.pending_frames == 0 && f.link.rtt_us > 0 && f.link.rtt_us < 15_000
                     }));
-            let force_idr = need_idr || cadence.periodic_with_health(now, healthy_link);
+            let periodic_idr = !gdr_suppresses_periodic_idr(gdr_active, healthy_link)
+                && cadence.periodic_with_health(now, healthy_link);
+            let force_idr = need_idr || periodic_idr;
             if !dirty && !force_idr && last_encode.elapsed() < Duration::from_secs(1) { continue; }
             if let Some(p)=&pipeline {
                 // On the external-memory path the latest completed conversion
@@ -1625,6 +1634,83 @@ mod live_bench_tests {
         let achieved = frames as f64 / total.as_secs_f64();
         eprintln!("{label} overlap2: fps={achieved:.1} enc_avg_us={avg} enc_p95_us={p95} enc_max_us={max}");
         Ok((achieved, avg, p95, max))
+    }
+
+    #[test]
+    fn gdr_suppresses_periodic_idr_only_when_healthy() {
+        assert!(gdr_suppresses_periodic_idr(true, true));
+        assert!(!gdr_suppresses_periodic_idr(true, false));
+        assert!(!gdr_suppresses_periodic_idr(false, true));
+        assert!(!gdr_suppresses_periodic_idr(false, false));
+    }
+
+    #[test]
+    #[ignore = "verifies NVENC GDR intra-refresh on RTX 4070"]
+    fn live_nvenc_intra_refresh_gdr() -> Result<()> {
+        use super::super::gbm::{DRM_FORMAT_XRGB8888, GbmDevice};
+        let ctx = VulkanNv12Context::shared_nvidia(None)?;
+        let (width, height, fps) = (1920u32, 1080u32, 60u32);
+        let pad = (32 - (width % 32)) % 32;
+        let (mut vk, fd) = VulkanNv12Stream::new_with_format(ctx.clone(), width, height, pad, false)?;
+        let mut error = [0 as std::ffi::c_char; 512];
+        let enc = Encoder(unsafe {
+            pico_nvenc_open(
+                ctx.device_uuid.as_ptr(),
+                fd.into_raw_fd(),
+                vk.mem_alloc_size,
+                vk.buf_size,
+                vk.padded_w,
+                vk.dst_h,
+                vk.y_stride,
+                fps,
+                2,
+                20_000,
+                0,
+                0,
+                0,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        });
+        anyhow::ensure!(!enc.0.is_null(), "pico_nvenc_open failed");
+        let active = unsafe { pico_nvenc_intra_refresh_active(enc.0) != 0 };
+        anyhow::ensure!(active, "expected NVENC GDR intra-refresh active");
+        let node = crate::media::gpu::encoder_gpus()
+            .into_iter()
+            .find(|g| g.supports(crate::media::encoder::EncoderBackend::Nvenc))
+            .map(|g| g.node)
+            .context("missing NVIDIA render node")?;
+        let gbm = GbmDevice::open_path(&node)?;
+        let bo = gbm.alloc_linear(width, height, DRM_FORMAT_XRGB8888)?;
+        let (fmt, swap) = drm_fourcc_to_vk(DRM_FORMAT_XRGB8888).context("fmt")?;
+        let ds = vk.add_dmabuf_slot(bo.fd.as_fd(), width, height, bo.stride, bo.offset, bo.modifier, fmt)?;
+        vk.convert_dmabuf(ds, 0, false, swap, None)?;
+        let pkg = crate::session::ServerConfig::default().media_package(None);
+        let mut idr_bytes = 0usize;
+        let mut p_sizes = Vec::new();
+        let mut unexpected_idrs = 0u32;
+        let t0 = Instant::now();
+        for i in 0..90u32 {
+            let (pkt, kf) = encode_nvenc_slot(enc.0, 0, i == 0, pkg, i, VideoCodecType::KH265)?;
+            if i == 0 {
+                anyhow::ensure!(kf, "frame 0 must be forced IDR");
+                idr_bytes = pkt.len();
+            } else {
+                if kf {
+                    unexpected_idrs += 1;
+                }
+                p_sizes.push(pkt.len());
+            }
+        }
+        let fps_out = 90.0 / t0.elapsed().as_secs_f64();
+        p_sizes.sort_unstable();
+        let median_p = p_sizes[p_sizes.len() / 2];
+        let max_p = *p_sizes.last().unwrap_or(&0);
+        eprintln!(
+            "NVENC GDR 1080p HEVC: active={active} idr={idr_bytes}B median_p={median_p}B max_p={max_p}B unexpected_idrs={unexpected_idrs} ({fps_out:.1} FPS)"
+        );
+        anyhow::ensure!(unexpected_idrs == 0, "unexpected periodic IDRs under GDR: {unexpected_idrs}");
+        Ok(())
     }
 
     #[test]

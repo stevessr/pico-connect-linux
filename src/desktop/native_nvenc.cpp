@@ -492,6 +492,10 @@ int pico_nvenc_bitrate(void* ptr, uint32_t kbps) noexcept {
     try { return static_cast<DesktopEncoder*>(ptr)->encoder.ReconfigureBitrate(kbps); }
     catch (...) { return 0; }
 }
+int pico_nvenc_intra_refresh_active(void* ptr) noexcept {
+    try { return ptr && static_cast<DesktopEncoder*>(ptr)->encoder.IntraRefreshActive() ? 1 : 0; }
+    catch (...) { return 0; }
+}
 int pico_nvenc_frame(void* ptr, int idr, const uint8_t** data, size_t* len) noexcept {
     try {
         auto* d = static_cast<DesktopEncoder*>(ptr);
