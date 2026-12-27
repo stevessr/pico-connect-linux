@@ -353,7 +353,9 @@ fn build_vaapi(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error
 fn build_vulkan_video(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error::Error>> {
     use std::process::Command;
     println!("cargo:rerun-if-changed=src/desktop/native_vulkan_video.c");
+    println!("cargo:rerun-if-changed=src/desktop/native_vk_raw.c");
     println!("cargo:rerun-if-changed=src/desktop/shaders/bgra_to_nv12_img.comp");
+    println!("cargo:rustc-check-cfg=cfg(native_vk_raw)");
     let flags = Command::new("pkg-config")
         .args(["--cflags", "--libs", "libavcodec", "libavfilter", "libavutil"])
         .output()?;
@@ -431,13 +433,28 @@ fn build_vulkan_video(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std
     {
         return Err("native Vulkan Video build failed".into());
     }
-    if !Command::new(std::env::var("AR").unwrap_or_else(|_| "ar".into()))
-        .arg("crs")
-        .arg(out.join("libpico_vkvideo.a"))
-        .arg(obj)
-        .status()?
-        .success()
-    {
+    let mut objs = vec![obj];
+    if direct_spv && std::path::Path::new("src/desktop/native_vk_raw.c").exists() {
+        let raw_obj = out.join("native_vk_raw.o");
+        let ok = Command::new(cc)
+            .args(["-std=gnu11", "-O2", "-fPIC", "-c", "src/desktop/native_vk_raw.c", "-o"])
+            .arg(&raw_obj)
+            .arg(format!("-I{}", out.display()))
+            .status()?
+            .success();
+        if ok {
+            objs.push(raw_obj);
+            println!("cargo:rustc-cfg=native_vk_raw");
+        } else {
+            return Err("native raw Vulkan Video H.264 build failed".into());
+        }
+    }
+    let mut ar_cmd = Command::new(std::env::var("AR").unwrap_or_else(|_| "ar".into()));
+    ar_cmd.arg("crs").arg(out.join("libpico_vkvideo.a"));
+    for o in &objs {
+        ar_cmd.arg(o);
+    }
+    if !ar_cmd.status()?.success() {
         return Err("native Vulkan Video archive failed".into());
     }
     println!("cargo:rustc-link-lib=static=pico_vkvideo");

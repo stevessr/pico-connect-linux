@@ -66,6 +66,47 @@ unsafe extern "C" {
     fn pico_vkvideo_using_direct_compute(s: *const c_void) -> i32;
     fn pico_vkvideo_close(s: *mut c_void);
 
+    #[cfg(native_vk_raw)]
+    fn pico_vkraw_open(
+        drm_node: *const c_char,
+        w: u32,
+        h: u32,
+        pad: u32,
+        rotation: u32,
+        fps: i32,
+        kbps: i32,
+        error: *mut c_char,
+    ) -> *mut c_void;
+    #[cfg(native_vk_raw)]
+    fn pico_vkraw_encode_dmabuf(
+        s: *mut c_void,
+        num_planes: u32,
+        fds: *const i32,
+        strides: *const u32,
+        offsets: *const u32,
+        src_w: u32,
+        src_h: u32,
+        drm_fourcc: u32,
+        modifier: u64,
+        kbps: i32,
+        idr: i32,
+        data: *mut *const u8,
+        pts: *mut i64,
+        error: *mut c_char,
+    ) -> i32;
+    #[cfg(native_vk_raw)]
+    fn pico_vkraw_repeat_cached(
+        s: *mut c_void,
+        idr: i32,
+        data: *mut *const u8,
+        pts: *mut i64,
+        error: *mut c_char,
+    ) -> i32;
+    #[cfg(native_vk_raw)]
+    fn pico_vkraw_intra_refresh_active(s: *const c_void) -> i32;
+    #[cfg(native_vk_raw)]
+    fn pico_vkraw_close(s: *mut c_void);
+
     fn pico_pw_open(
         fd: i32,
         node: u32,
@@ -80,11 +121,18 @@ unsafe extern "C" {
     fn pico_pw_close(p: *mut c_void);
 }
 
-struct VkVideoEncoder(*mut c_void);
+enum VkVideoEncoder {
+    #[cfg(native_vk_raw)]
+    Raw(*mut c_void),
+    Ffmpeg(*mut c_void),
+}
 impl Drop for VkVideoEncoder {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { pico_vkvideo_close(self.0) };
+        match *self {
+            #[cfg(native_vk_raw)]
+            Self::Raw(p) if !p.is_null() => unsafe { pico_vkraw_close(p) },
+            Self::Ffmpeg(p) if !p.is_null() => unsafe { pico_vkvideo_close(p) },
+            _ => {}
         }
     }
 }
@@ -119,6 +167,32 @@ impl VkVideoEncoder {
         let kbps = cfg
             .bitrate_kbps
             .clamp(500, crate::session::MAX_DESKTOP_BITRATE_KBPS);
+        #[cfg(native_vk_raw)]
+        if cfg.codec == VideoCodecType::KH264
+            && !cfg.bit_depth_10
+            && std::env::var_os("PICO_VKVIDEO_RAW").is_none_or(|v| v != "0")
+        {
+            let mut raw_err = [0 as c_char; 256];
+            let ptr = unsafe {
+                pico_vkraw_open(
+                    cdev.as_ptr(),
+                    cfg.width,
+                    cfg.height,
+                    pad,
+                    rotation,
+                    cfg.fps as i32,
+                    kbps as i32,
+                    raw_err.as_mut_ptr(),
+                )
+            };
+            if !ptr.is_null() {
+                return Ok(Self::Raw(ptr));
+            }
+            tracing::debug!(
+                err = %unsafe { CStr::from_ptr(raw_err.as_ptr()) }.to_string_lossy(),
+                "raw VK_KHR_video_encode_h264 unavailable; falling back to FFmpeg Vulkan Video"
+            );
+        }
         let mut error = [0 as c_char; 256];
         let ptr = unsafe {
             pico_vkvideo_open(
@@ -139,11 +213,15 @@ impl VkVideoEncoder {
             "{}",
             unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
         );
-        Ok(Self(ptr))
+        Ok(Self::Ffmpeg(ptr))
     }
 
     fn using_direct_compute(&self) -> bool {
-        unsafe { pico_vkvideo_using_direct_compute(self.0) != 0 }
+        match *self {
+            #[cfg(native_vk_raw)]
+            Self::Raw(_) => true,
+            Self::Ffmpeg(p) => unsafe { pico_vkvideo_using_direct_compute(p) != 0 },
+        }
     }
 
     fn encode_frame(&mut self, f: &PwFrame, kbps: u32, idr: bool) -> Result<Option<(i64, &[u8])>> {
@@ -160,23 +238,44 @@ impl VkVideoEncoder {
         let mut error = [0 as c_char; 256];
         let mut data = std::ptr::null();
         let mut pts = -1;
-        let n = unsafe {
-            pico_vkvideo_encode_dmabuf(
-                self.0,
-                num_planes,
-                fds.as_ptr(),
-                strides.as_ptr(),
-                offsets.as_ptr(),
-                f.width,
-                f.height,
-                f.fourcc,
-                f.modifier,
-                kbps as i32,
-                i32::from(idr),
-                &mut data,
-                &mut pts,
-                error.as_mut_ptr(),
-            )
+        let n = match *self {
+            #[cfg(native_vk_raw)]
+            Self::Raw(p) => unsafe {
+                pico_vkraw_encode_dmabuf(
+                    p,
+                    num_planes,
+                    fds.as_ptr(),
+                    strides.as_ptr(),
+                    offsets.as_ptr(),
+                    f.width,
+                    f.height,
+                    f.fourcc,
+                    f.modifier,
+                    kbps as i32,
+                    i32::from(idr),
+                    &mut data,
+                    &mut pts,
+                    error.as_mut_ptr(),
+                )
+            },
+            Self::Ffmpeg(p) => unsafe {
+                pico_vkvideo_encode_dmabuf(
+                    p,
+                    num_planes,
+                    fds.as_ptr(),
+                    strides.as_ptr(),
+                    offsets.as_ptr(),
+                    f.width,
+                    f.height,
+                    f.fourcc,
+                    f.modifier,
+                    kbps as i32,
+                    i32::from(idr),
+                    &mut data,
+                    &mut pts,
+                    error.as_mut_ptr(),
+                )
+            },
         };
         ensure!(
             n >= 0,
@@ -197,7 +296,11 @@ impl VkVideoEncoder {
         let mut error = [0 as c_char; 256];
         let mut data = std::ptr::null();
         let mut pts = -1;
-        let n = unsafe { pico_vkvideo_repeat_cached(self.0, i32::from(idr), &mut data, &mut pts, error.as_mut_ptr()) };
+        let n = match *self {
+            #[cfg(native_vk_raw)]
+            Self::Raw(p) => unsafe { pico_vkraw_repeat_cached(p, i32::from(idr), &mut data, &mut pts, error.as_mut_ptr()) },
+            Self::Ffmpeg(p) => unsafe { pico_vkvideo_repeat_cached(p, i32::from(idr), &mut data, &mut pts, error.as_mut_ptr()) },
+        };
         ensure!(
             n >= 0,
             "{}",
@@ -376,6 +479,70 @@ mod tests {
     use super::*;
     use crate::media::encoder::EncoderBackend;
     use std::os::fd::AsRawFd;
+
+    #[cfg(native_vk_raw)]
+    #[test]
+    #[ignore = "requires RTX 4070m raw VK_KHR_video_encode_h264 /dev/dri/renderD129"]
+    fn live_native_vk_raw_h264_rtx4070() -> Result<()> {
+        use super::super::gbm::{DRM_FORMAT_XRGB8888, GbmDevice};
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let node = "/dev/dri/renderD129";
+        let cdev = CString::new(node)?;
+        let gbm = GbmDevice::open_path(node)?;
+        let bo = gbm.alloc_linear(1920, 1080, DRM_FORMAT_XRGB8888)?;
+        let mut error = [0 as c_char; 256];
+        let ptr = unsafe {
+            pico_vkraw_open(cdev.as_ptr(), 1920, 1080, 0, 0, 60, 20_000, error.as_mut_ptr())
+        };
+        ensure!(
+            !ptr.is_null(),
+            "pico_vkraw_open failed: {}",
+            unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
+        );
+        let enc = VkVideoEncoder::Raw(ptr);
+        let ir = unsafe { pico_vkraw_intra_refresh_active(ptr) != 0 };
+        let mut frame = PwFrame::empty();
+        frame.width = 1920;
+        frame.height = 1080;
+        frame.stride = bo.stride;
+        frame.fourcc = DRM_FORMAT_XRGB8888;
+        frame.modifier = bo.modifier;
+        frame.fd = bo.fd.as_raw_fd();
+        frame.num_planes = 1;
+        frame.plane_fds[0] = frame.fd;
+        frame.plane_strides[0] = bo.stride;
+
+        let mut bitstream = Vec::new();
+        let t0 = Instant::now();
+        let mut enc_mut = enc;
+        for i in 0..30u32 {
+            let (_, au) = enc_mut.encode_frame(&frame, 20_000, i == 0)?.expect("raw vk h264 AU");
+            if i == 0 {
+                ensure!(is_desktop_keyframe_au(VideoCodecType::KH264, au), "frame 0 not H.264 IDR");
+            }
+            bitstream.extend_from_slice(au);
+        }
+        let fps = 30.0 / t0.elapsed().as_secs_f64();
+        eprintln!(
+            "raw VK_KHR_video_encode_h264 1080p: 30/30 frames ({fps:.1} FPS) intra_refresh={ir} bytes={}",
+            bitstream.len()
+        );
+        let mut child = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "h264", "-i", "pipe:0", "-f", "null", "-"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(&bitstream)?;
+        let out = child.wait_with_output()?;
+        ensure!(
+            out.status.success() && out.stderr.is_empty(),
+            "ffmpeg decode validation failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires RTX 4070m Vulkan Video /dev/dri/renderD129"]
