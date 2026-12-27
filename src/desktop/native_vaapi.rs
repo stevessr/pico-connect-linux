@@ -278,7 +278,7 @@ pub(super) fn run(
         }
         let (_, _, congested) = abr.poll(&sender, "vaapi", output, ch, &mut need_idr);
         if congested {
-            std::thread::sleep(Duration::from_millis(1));
+            sender.wait_desktop_drain(ch, Duration::from_millis(5));
             continue;
         }
         let (encoded, encode_us) = if cap.next_with_timeout(&mut frame, 15)? {
@@ -381,7 +381,7 @@ pub(super) fn run_pipewire(
         }
         let (_, _, congested) = abr.poll(&sender, "vaapi", &node_label, ch, &mut need_idr);
         if congested {
-            std::thread::sleep(Duration::from_millis(1));
+            sender.wait_desktop_drain(ch, Duration::from_millis(5));
             continue;
         }
         let rc = unsafe { pico_pw_next(cap.0, 15, &mut frame) };
