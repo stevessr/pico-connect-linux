@@ -63,6 +63,7 @@ unsafe extern "C" {
         pts: *mut i64,
         error: *mut c_char,
     ) -> i32;
+    fn pico_vkvideo_using_direct_compute(s: *const c_void) -> i32;
     fn pico_vkvideo_close(s: *mut c_void);
 
     fn pico_pw_open(
@@ -139,6 +140,10 @@ impl VkVideoEncoder {
             unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
         );
         Ok(Self(ptr))
+    }
+
+    fn using_direct_compute(&self) -> bool {
+        unsafe { pico_vkvideo_using_direct_compute(self.0) != 0 }
     }
 
     fn encode_frame(&mut self, f: &PwFrame, kbps: u32, idr: bool) -> Result<Option<(i64, &[u8])>> {
@@ -219,6 +224,7 @@ pub(super) fn run(
     keyframe: &mut mpsc::Receiver<()>,
     index: &mut u32,
 ) -> Result<()> {
+    crate::thread_sched::configure_realtime_media_thread("desktop-vkvideo");
     let mut cap = Capture::open(output, cfg.fps, true, true)?;
     if sender.benchmark_origin.is_some() {
         cap.set_damage(false);
@@ -228,7 +234,13 @@ pub(super) fn run(
     let kbps = cfg
         .bitrate_kbps
         .clamp(500, crate::session::MAX_DESKTOP_BITRATE_KBPS);
-    info!(%output, codec = ?cfg.codec, bit_depth_10 = cfg.bit_depth_10, "native in-process Vulkan Video DMA-BUF active");
+    info!(
+        %output,
+        codec = ?cfg.codec,
+        bit_depth_10 = cfg.bit_depth_10,
+        direct_compute = enc.using_direct_compute(),
+        "native in-process Vulkan Video DMA-BUF active"
+    );
     let mut frame = PwFrame::empty();
     let mut started = false;
     let mut need_idr = true;
@@ -286,6 +298,7 @@ pub(super) fn run_pipewire(
     keyframe: &mut mpsc::Receiver<()>,
     index: &mut u32,
 ) -> Result<()> {
+    crate::thread_sched::configure_realtime_media_thread("desktop-vkvideo-pw");
     struct PwGuard(*mut c_void);
     impl Drop for PwGuard {
         fn drop(&mut self) {
@@ -304,7 +317,12 @@ pub(super) fn run_pipewire(
     let kbps = cfg
         .bitrate_kbps
         .clamp(500, crate::session::MAX_DESKTOP_BITRATE_KBPS);
-    info!(node = pw.node_id, codec = ?cfg.codec, "native PipeWire DMA-BUF -> Vulkan Video active");
+    info!(
+        node = pw.node_id,
+        codec = ?cfg.codec,
+        direct_compute = enc.using_direct_compute(),
+        "native PipeWire DMA-BUF -> Vulkan Video active"
+    );
     let mut frame = PwFrame::empty();
     let mut started = false;
     let mut need_idr = true;
@@ -405,8 +423,10 @@ mod tests {
                 }
             }
             let fps = f64::from(produced) / t0.elapsed().as_secs_f64();
-            eprintln!("native Vulkan Video {codec:?} 10bit={ten_bit}: {produced}/30 frames ({fps:.1} FPS)");
-            ensure!(produced >= 25, "too few frames: {produced}");
+            let direct = enc.using_direct_compute();
+            eprintln!("native Vulkan Video {codec:?} 10bit={ten_bit} direct_compute={direct}: {produced}/30 frames ({fps:.1} FPS)");
+            ensure!(direct, "expected direct Vulkan compute path for {codec:?} 10bit={ten_bit}");
+            ensure!(produced == 30, "expected 30/30 frames without EAGAIN buffering, got {produced}");
         }
         Ok(())
     }

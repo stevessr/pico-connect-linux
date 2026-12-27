@@ -1,0 +1,111 @@
+#version 450
+#ifndef P010
+#define P010 0
+#endif
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D srcTex;
+#if P010
+layout(binding = 1, r16) uniform writeonly image2D dstY;
+layout(binding = 2, rg16) uniform writeonly image2D dstUV;
+#else
+layout(binding = 1, r8) uniform writeonly image2D dstY;
+layout(binding = 2, rg8) uniform writeonly image2D dstUV;
+#endif
+
+layout(push_constant) uniform Params {
+    uint dst_w;     // active (unpadded) width in output orientation
+    uint dst_h;     // height (even) in output orientation
+    uint padded_w;  // dst_w + pad_right
+    uint rotation;  // 0=0, 1=90 CW, 2=180, 3=90 CCW
+    uint swap_rb;   // 1 if B/R swapped
+    uint limited;   // 1 for BT.709 limited range (16..235 / 16..240)
+} p;
+
+vec2 map_uv(uint x, uint y) {
+    float u = (float(x) + 0.5) / float(p.dst_w);
+    float v = (float(y) + 0.5) / float(p.dst_h);
+    uint rot = p.rotation & 3u;
+    if (rot == 1u) return vec2(v, 1.0 - u);
+    if (rot == 2u) return vec2(1.0 - u, 1.0 - v);
+    if (rot == 3u) return vec2(1.0 - v, u);
+    return vec2(u, v);
+}
+
+ivec2 map_texel(ivec2 q, ivec2 size) {
+    uint rot = p.rotation & 3u;
+    ivec2 m = size - ivec2(1);
+    if (rot == 1u) return ivec2(q.y, m.y - q.x);
+    if (rot == 2u) return m - q;
+    if (rot == 3u) return ivec2(m.x - q.y, q.x);
+    return q;
+}
+
+vec3 sample_rgb(uint x, uint y, ivec2 size, bool exact, bool swap_rb) {
+    if (x >= p.dst_w || y >= p.dst_h) return vec3(0.0);
+    vec4 c = exact
+        ? texelFetch(srcTex, map_texel(ivec2(x, y), size), 0)
+        : textureLod(srcTex, map_uv(x, y), 0.0);
+    return swap_rb ? c.bgr : c.rgb;
+}
+
+float encode_y(vec3 rgb, bool limited) {
+    float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+#if P010
+    float v10 = clamp(round(limited ? 64.0 + 876.0 * y : 1023.0 * y),
+                      limited ? 64.0 : 0.0, limited ? 940.0 : 1023.0);
+    return (v10 * 64.0) / 65535.0;
+#else
+    float v8 = clamp(round(limited ? 16.0 + 219.0 * y : 255.0 * y),
+                     limited ? 16.0 : 0.0, limited ? 235.0 : 255.0);
+    return v8 / 255.0;
+#endif
+}
+
+vec2 encode_uv(vec3 rgb, bool limited) {
+#if P010
+    float scale = limited ? 896.0 : 1023.0;
+    float cb = 512.0 + dot(rgb, vec3(-0.114572, -0.385428, 0.5)) * scale;
+    float cr = 512.0 + dot(rgb, vec3(0.5, -0.454153, -0.045847)) * scale;
+    float u10 = clamp(round(cb), limited ? 64.0 : 0.0, limited ? 960.0 : 1023.0);
+    float v10 = clamp(round(cr), limited ? 64.0 : 0.0, limited ? 960.0 : 1023.0);
+    return vec2((u10 * 64.0) / 65535.0, (v10 * 64.0) / 65535.0);
+#else
+    float scale = limited ? 224.0 : 255.0;
+    float cb = 128.0 + dot(rgb, vec3(-0.114572, -0.385428, 0.5)) * scale;
+    float cr = 128.0 + dot(rgb, vec3(0.5, -0.454153, -0.045847)) * scale;
+    float u8 = clamp(round(cb), limited ? 16.0 : 0.0, limited ? 240.0 : 255.0);
+    float v8 = clamp(round(cr), limited ? 16.0 : 0.0, limited ? 240.0 : 255.0);
+    return vec2(u8 / 255.0, v8 / 255.0);
+#endif
+}
+
+void main() {
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    uint x0 = gx * 2u;
+    uint y0 = gy * 2u;
+    if (x0 >= p.padded_w || y0 >= p.dst_h) {
+        return;
+    }
+    bool swap_rb = p.swap_rb != 0u;
+    bool limited = p.limited != 0u;
+    ivec2 size = textureSize(srcTex, 0);
+    uvec2 active_size = uvec2(p.dst_w, p.dst_h);
+    if ((p.rotation & 1u) != 0u) active_size = active_size.yx;
+    bool exact = all(equal(uvec2(size), active_size));
+
+    vec3 c00 = sample_rgb(x0, y0, size, exact, swap_rb);
+    vec3 c10 = sample_rgb(x0 + 1u, y0, size, exact, swap_rb);
+    vec3 c01 = sample_rgb(x0, y0 + 1u, size, exact, swap_rb);
+    vec3 c11 = sample_rgb(x0 + 1u, y0 + 1u, size, exact, swap_rb);
+
+    imageStore(dstY, ivec2(int(x0), int(y0)), vec4(encode_y(c00, limited), 0.0, 0.0, 0.0));
+    imageStore(dstY, ivec2(int(x0 + 1u), int(y0)), vec4(encode_y(c10, limited), 0.0, 0.0, 0.0));
+    imageStore(dstY, ivec2(int(x0), int(y0 + 1u)), vec4(encode_y(c01, limited), 0.0, 0.0, 0.0));
+    imageStore(dstY, ivec2(int(x0 + 1u), int(y0 + 1u)), vec4(encode_y(c11, limited), 0.0, 0.0, 0.0));
+
+    vec3 avg = (c00 + c10 + c01 + c11) * 0.25;
+    imageStore(dstUV, ivec2(int(gx), int(gy)), vec4(encode_uv(avg, limited), 0.0, 0.0));
+}

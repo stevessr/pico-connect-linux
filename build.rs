@@ -353,6 +353,7 @@ fn build_vaapi(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error
 fn build_vulkan_video(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error::Error>> {
     use std::process::Command;
     println!("cargo:rerun-if-changed=src/desktop/native_vulkan_video.c");
+    println!("cargo:rerun-if-changed=src/desktop/shaders/bgra_to_nv12_img.comp");
     let flags = Command::new("pkg-config")
         .args(["--cflags", "--libs", "libavcodec", "libavfilter", "libavutil"])
         .output()?;
@@ -361,10 +362,69 @@ fn build_vulkan_video(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std
         return Ok(());
     }
     let flags = String::from_utf8(flags.stdout)?;
+
+    // Optionally compile direct compute shaders (NV12 & P010 imageStore) into a C header.
+    let mut direct_spv = false;
+    let img_src = "src/desktop/shaders/bgra_to_nv12_img.comp";
+    if std::path::Path::new(img_src).exists() {
+        let compiler = std::env::var_os("GLSLANG_VALIDATOR").unwrap_or_else(|| "glslangValidator".into());
+        let nv12_spv = out.join("bgra_to_nv12_img.spv");
+        let p010_spv = out.join("bgra_to_p010_img.spv");
+        let ok_nv12 = Command::new(&compiler)
+            .args(["-V", "--target-env", "vulkan1.2", "-Os", "-DP010=0", "-o"])
+            .arg(&nv12_spv)
+            .arg(img_src)
+            .status()
+            .is_ok_and(|s| s.success());
+        let ok_p010 = ok_nv12
+            && Command::new(&compiler)
+                .args(["-V", "--target-env", "vulkan1.2", "-Os", "-DP010=1", "-o"])
+                .arg(&p010_spv)
+                .arg(img_src)
+                .status()
+                .is_ok_and(|s| s.success());
+        if ok_nv12 && ok_p010 {
+            for spv in [&nv12_spv, &p010_spv] {
+                if let Ok(st) = Command::new("spirv-val").args(["--target-env", "vulkan1.2"]).arg(spv).status()
+                    && !st.success()
+                {
+                    return Err("Vulkan Video direct compute shader validation failed".into());
+                }
+            }
+            let write_array = |buf: &mut String, name: &str, bytes: &[u8]| {
+                use std::fmt::Write;
+                writeln!(buf, "static const uint32_t {name}[] = {{").unwrap();
+                for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+                    let w = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    if i % 8 == 0 {
+                        buf.push_str("    ");
+                    }
+                    write!(buf, "0x{w:08x}u,").unwrap();
+                    if i % 8 == 7 {
+                        buf.push('\n');
+                    } else {
+                        buf.push(' ');
+                    }
+                }
+                writeln!(buf, "\n}};").unwrap();
+            };
+            let mut header = String::from("#pragma once\n#include <stdint.h>\n");
+            write_array(&mut header, "kBgToNv12ImgSpv", &std::fs::read(&nv12_spv)?);
+            write_array(&mut header, "kBgToP010ImgSpv", &std::fs::read(&p010_spv)?);
+            std::fs::write(out.join("bgra_to_nv12_img_spv.h"), header)?;
+            direct_spv = true;
+        }
+    }
+
     let obj = out.join("native_vulkan_video.o");
-    if !Command::new(cc)
-        .args(["-std=gnu11", "-O2", "-fPIC", "-c", "src/desktop/native_vulkan_video.c", "-o"])
-        .arg(&obj)
+    let mut cmd = Command::new(cc);
+    cmd.args(["-std=gnu11", "-O2", "-fPIC", "-c", "src/desktop/native_vulkan_video.c", "-o"])
+        .arg(&obj);
+    if direct_spv {
+        cmd.arg(format!("-I{}", out.display()))
+            .arg("-DPICO_HAS_VKVIDEO_DIRECT_SPV=1");
+    }
+    if !cmd
         .args(flags.split_whitespace().filter(|f| !f.starts_with("-l") && !f.starts_with("-L")))
         .status()?
         .success()
