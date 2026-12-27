@@ -100,6 +100,7 @@ unsafe extern "C" {
         error: *mut c_char,
     ) -> i32;
     fn pico_vpl_vpp(s: *mut c_void, slot: i32, error: *mut c_char) -> *mut c_void;
+    fn pico_vpl_direct_nv12_used(s: *const c_void) -> i32;
     fn pico_vpl_surface_free(surface: *mut c_void);
     fn pico_vpl_inflight(s: *const c_void) -> i32;
     fn pico_vpl_submit(
@@ -482,6 +483,11 @@ impl VrVpl {
         Ok(())
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn direct_nv12_used(&self) -> bool {
+        unsafe { pico_vpl_direct_nv12_used(self.0.raw) != 0 }
+    }
+
     pub(crate) fn encode_dmabuf_slot(
         &mut self,
         slot: usize,
@@ -580,6 +586,7 @@ pub(super) fn run_pipewire(
     keyframe: &mut mpsc::Receiver<()>,
     index: &mut u32,
 ) -> Result<()> {
+    crate::thread_sched::configure_realtime_media_thread("desktop-vpl-pw");
     use std::collections::HashMap;
     use std::os::fd::IntoRawFd;
     use super::native_desktop::PwFrame;
@@ -707,6 +714,7 @@ pub(super) fn run(
     keyframe: &mut mpsc::Receiver<()>,
     index: &mut u32,
 ) -> Result<()> {
+    crate::thread_sched::configure_realtime_media_thread("desktop-vpl");
     if *stop.borrow() || stop.has_changed().is_err() {
         return Ok(());
     }
@@ -1053,6 +1061,7 @@ mod tests {
                     .unwrap();
             }
         }
+        let t0 = Instant::now();
         let mut emitted = [0u32; 2];
         for i in 0..12 {
             let slot = i & 1;
@@ -1065,6 +1074,12 @@ mod tests {
                 }
             }
         }
+        let elapsed = t0.elapsed().as_secs_f64();
+        eprintln!(
+            "oneVPL VR NV12 DMA-BUF: direct_nv12_used={} emitted={emitted:?} ({:.1} stereo FPS)",
+            eyes[0].direct_nv12_used(),
+            f64::from(emitted[0].min(emitted[1])) / elapsed
+        );
         assert!(emitted.iter().all(|&n| n >= 10), "unexpected buffering: {emitted:?}");
     }
 

@@ -3,6 +3,7 @@
 // hints, and fast in-session bitrate reconfiguration.
 #define _GNU_SOURCE
 #define MFX_DEPRECATED_OFF
+#define ONEVPL_EXPERIMENTAL
 #include <vpl/mfxdispatcher.h>
 #include <vpl/mfxmemory.h>
 #include <vpl/mfxvideo.h>
@@ -26,6 +27,7 @@ typedef mfxStatus (*pfn_MFXSetConfigFilterProperty)(mfxConfig, const mfxU8 *, mf
 typedef mfxStatus (*pfn_MFXCreateSession)(mfxLoader, mfxU32, mfxSession *);
 typedef mfxStatus (*pfn_MFXClose)(mfxSession);
 typedef mfxStatus (*pfn_MFXVideoCORE_SetHandle)(mfxSession, mfxHandleType, mfxHDL);
+typedef mfxStatus (*pfn_MFXVideoCORE_GetHandle)(mfxSession, mfxHandleType, mfxHDL *);
 typedef mfxStatus (*pfn_MFXVideoCORE_SyncOperation)(mfxSession, mfxSyncPoint, mfxU32);
 typedef mfxStatus (*pfn_MFXVideoENCODE_Init)(mfxSession, mfxVideoParam *);
 typedef mfxStatus (*pfn_MFXVideoENCODE_Reset)(mfxSession, mfxVideoParam *);
@@ -43,7 +45,13 @@ typedef struct {
     pfn_MFXCreateSession fn_create;
     pfn_MFXClose fn_close;
     pfn_MFXVideoCORE_SetHandle fn_sethdl;
+    pfn_MFXVideoCORE_GetHandle fn_gethdl;
     pfn_MFXVideoCORE_SyncOperation fn_sync;
+    mfxMemoryInterface *mem_iface;
+    int slot_is_nv12[2];
+    unsigned slot_w[2], slot_h[2];
+    int direct_nv12_disabled;
+    int direct_nv12_used;
     pfn_MFXVideoENCODE_Init fn_init;
     pfn_MFXVideoENCODE_Reset fn_reset;
     pfn_MFXVideoENCODE_Close fn_eclose;
@@ -254,6 +262,7 @@ static int load_vpl_syms(PicoVpl *s, char *error) {
     LOAD(fn_eclose, "MFXVideoENCODE_Close");
     LOAD(fn_enc, "MFXVideoENCODE_EncodeFrameAsync");
     LOAD(fn_getsurf, "MFXMemory_GetSurfaceForEncode");
+    s->fn_gethdl = dlsym(s->vpl_lib, "MFXVideoCORE_GetHandle");
 #undef LOAD
     return 0;
 }
@@ -421,6 +430,15 @@ PicoVpl *pico_vpl_open(const char *node, unsigned w, unsigned h, unsigned pad,
         goto fail;
     }
     s->enc_open = 1;
+    const char *dnv12_env = getenv("PICO_VPL_DIRECT_NV12");
+    if (dnv12_env && strcmp(dnv12_env, "0") == 0) {
+        s->direct_nv12_disabled = 1;
+    } else if (s->fn_gethdl) {
+        mfxMemoryInterface *iface = NULL;
+        if (s->fn_gethdl(s->session, MFX_HANDLE_MEMORY_INTERFACE, (mfxHDL *)&iface) == MFX_ERR_NONE && iface) {
+            s->mem_iface = iface;
+        }
+    }
 
     for (int i = 0; i < VPL_MAX_INFLIGHT; i++) {
         s->bs[i].MaxLength = 4u * 1024u * 1024u;
@@ -578,6 +596,7 @@ int pico_vpl_bind_slot_planes(PicoVpl *s, int slot, unsigned num_planes,
     } else {
         s->has_src_region[slot] = 0;
     }
+    s->slot_is_nv12[slot] = 0;
     return create_pipeline(s, slot, error);
 fail:
     return -1;
@@ -640,6 +659,9 @@ int pico_vpl_bind_slot_nv12(PicoVpl *s, int slot, int fd, unsigned eye_w, unsign
     };
     CHECK_VA(vaCreateSurfaces(s->display, VA_RT_FORMAT_YUV420, eye_w, eye_h, &s->inputs[slot], 1, attrs, 2));
     s->has_src_region[slot] = 0;
+    s->slot_is_nv12[slot] = 1;
+    s->slot_w[slot] = eye_w;
+    s->slot_h[slot] = eye_h;
     return create_pipeline(s, slot, error);
 fail:
     return -1;
@@ -651,9 +673,50 @@ int pico_vpl_bind_slot(PicoVpl *s, int slot, int fd, unsigned w, unsigned h,
                                    0, 0, 0, 0, error);
 }
 
+int pico_vpl_direct_nv12_used(const PicoVpl *s) {
+    return s ? s->direct_nv12_used : 0;
+}
+
+static mfxFrameSurface1 *try_direct_nv12(PicoVpl *s, int slot) {
+    if (s->direct_nv12_disabled || !s->mem_iface || !s->mem_iface->ImportFrameSurface) {
+        return NULL;
+    }
+    if (!s->slot_is_nv12[slot] || s->inputs[slot] == VA_INVALID_ID ||
+        s->p010 || s->pad != 0 || s->rotation != 0 ||
+        s->slot_w[slot] != s->width || s->slot_h[slot] != s->height) {
+        return NULL;
+    }
+    mfxSurfaceVAAPI va_surf = {0};
+    va_surf.SurfaceInterface.Header.SurfaceType = MFX_SURFACE_TYPE_VAAPI;
+    va_surf.SurfaceInterface.Header.SurfaceFlags = MFX_SURFACE_FLAG_IMPORT_SHARED;
+    va_surf.SurfaceInterface.Header.StructSize = sizeof(va_surf);
+    va_surf.vaDisplay = s->display;
+    va_surf.vaSurfaceID = s->inputs[slot];
+    mfxFrameSurface1 *imported = NULL;
+    mfxStatus st = s->mem_iface->ImportFrameSurface(
+        s->mem_iface,
+        MFX_SURFACE_COMPONENT_ENCODE,
+        &va_surf.SurfaceInterface.Header,
+        &imported);
+    if (st == MFX_ERR_NONE && imported) {
+        s->direct_nv12_used = 1;
+        if (imported->FrameInterface && imported->FrameInterface->AddRef) {
+            imported->FrameInterface->AddRef(imported);
+        }
+        release_surface(&s->slot_fence_surf[slot]);
+        s->slot_fence_surf[slot] = imported;
+        s->slot_fence_dst[slot] = s->inputs[slot];
+        return imported;
+    }
+    s->direct_nv12_disabled = 1;
+    return NULL;
+}
+
 void *pico_vpl_vpp(PicoVpl *s, int slot, char *error) {
     mfxFrameSurface1 *surf = NULL;
     REQUIRE(s && (slot == 0 || slot == 1));
+    mfxFrameSurface1 *direct = try_direct_nv12(s, slot);
+    if (direct) return direct;
     REQUIRE(s->pipelines[slot] != VA_INVALID_ID);
     mfxStatus st = s->fn_getsurf(s->session, &surf);
     if (st != MFX_ERR_NONE || !surf) {
@@ -814,6 +877,7 @@ static int upload_rgb0(PicoVpl *s, int slot, const uint8_t *src, size_t len, cha
         CHECK_VA(vaCreateSurfaces(s->display, VA_RT_FORMAT_RGB32, s->width, s->height,
                                   &s->inputs[slot], 1, &attr, 1));
         s->has_src_region[slot] = 0;
+        s->slot_is_nv12[slot] = 0;
         if (create_pipeline(s, slot, error) < 0) return -1;
     }
     CHECK_VA(vaDeriveImage(s->display, s->inputs[slot], &img));
