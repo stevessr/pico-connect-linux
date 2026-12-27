@@ -332,6 +332,10 @@ pub(super) fn run(
     if sender.benchmark_origin.is_some() {
         cap.set_damage(false);
     }
+    let output_refresh_mhz = super::niri::Layout::query()
+        .ok()
+        .and_then(|l| l.output_refresh_mhz(output));
+    cap.set_output_refresh_mhz(output_refresh_mhz);
     cap.enable_ring();
     let mut enc = VkVideoEncoder::open(cfg, pad, rotation)?;
     let kbps = cfg
@@ -365,7 +369,11 @@ pub(super) fn run(
         }
         let encoded = if cap.next_with_timeout(&mut frame, 15)? {
             ensure!(frame.fd >= 0, "native Vulkan Video requires DMA-BUF");
-            enc.encode_frame(&frame, kbps, need_idr)?
+            let res = enc.encode_frame(&frame, kbps, need_idr)?;
+            if cap.next_copy_delay().is_some_and(|d| d.is_zero()) {
+                cap.kick_next_copy()?;
+            }
+            res
         } else if started && (need_idr || last_encode.elapsed() >= heartbeat) {
             enc.repeat_cached(need_idr)?
         } else {

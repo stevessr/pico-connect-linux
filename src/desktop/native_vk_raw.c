@@ -682,6 +682,7 @@ PicoVkRaw *pico_vkraw_open(const char *drm_node, unsigned w, unsigned h, unsigne
             .color_description_present_flag = 1,
             .timing_info_present_flag = 1,
             .fixed_frame_rate_flag = 1,
+            .bitstream_restriction_flag = 1,
         },
         .video_format = 5,
         .colour_primaries = 1,
@@ -1226,8 +1227,8 @@ static int run_encode_only(PicoVkRaw *s, int idr, const uint8_t **data, int64_t 
             .rateControlMode = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR,
             .layerCount = 1,
             .pLayers = &rcl,
-            .virtualBufferSizeInMs = 500,
-            .initialVirtualBufferSizeInMs = 250,
+            .virtualBufferSizeInMs = 100,
+            .initialVirtualBufferSizeInMs = 50,
         };
         VkVideoCodingControlFlagsKHR cflags = VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR;
         if (!s->dpb_valid) cflags |= VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR;
