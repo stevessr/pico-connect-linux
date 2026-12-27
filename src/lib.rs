@@ -13,5 +13,6 @@ pub mod refresh_rate;
 pub mod rpc;
 pub mod runtime;
 pub mod session;
+pub mod thread_sched;
 pub mod transport;
 pub mod vr;

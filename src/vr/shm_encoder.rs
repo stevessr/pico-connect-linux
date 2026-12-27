@@ -148,6 +148,7 @@ fn start(
             if let Err(err) = std::thread::Builder::new()
                 .name(format!("vr-qsv-{eye}"))
                 .spawn(move || {
+                    crate::thread_sched::configure_realtime_media_thread("vr-qsv");
                     if let Err(err) = encode_native(cfg, raw, encoded, stop, eye, dmabuf_failed) {
                         tracing::warn!(eye, %err, "Native VR QSV eye failed");
                     }
@@ -166,6 +167,7 @@ fn start(
             if let Err(err) = std::thread::Builder::new()
                 .name(format!("vr-vpl-{eye}"))
                 .spawn(move || {
+                    crate::thread_sched::configure_realtime_media_thread("vr-vpl");
                     if let Err(err) =
                         encode_native_vpl(cfg, raw, encoded, stop, rate, eye, dmabuf_failed)
                     {
@@ -186,6 +188,7 @@ fn start(
             if let Err(err) = std::thread::Builder::new()
                 .name(format!("vr-svt-hevc-{eye}"))
                 .spawn(move || {
+                    crate::thread_sched::configure_realtime_media_thread("vr-svt-hevc");
                     if let Err(err) = encode_native_svt_hevc(cfg, raw, encoded, stop, eye) {
                         tracing::warn!(eye, %err, "Native VR SVT-HEVC eye failed");
                     }

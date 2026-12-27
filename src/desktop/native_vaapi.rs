@@ -241,6 +241,7 @@ pub(super) fn run(
     keyframe: &mut mpsc::Receiver<()>,
     index: &mut u32,
 ) -> Result<()> {
+    crate::thread_sched::configure_realtime_media_thread("desktop-vaapi");
     let node = cfg.device.as_deref().unwrap_or("/dev/dri/renderD128");
     let measuring = sender.benchmark_origin.is_some();
     let mut cap = Capture::open_qsv(output, cfg.fps, node, measuring, true)?;
@@ -325,6 +326,7 @@ pub(super) fn run_pipewire(
     keyframe: &mut mpsc::Receiver<()>,
     index: &mut u32,
 ) -> Result<()> {
+    crate::thread_sched::configure_realtime_media_thread("desktop-vaapi-pw");
     struct PwGuard(*mut c_void);
     impl Drop for PwGuard {
         fn drop(&mut self) {

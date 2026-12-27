@@ -182,6 +182,7 @@ impl Pipeline {
         let(done_tx,done)=std::sync::mpsc::channel();
         let address=enc.0 as usize;
         let thread=std::thread::Builder::new().name("pico-nvenc-reader".into()).spawn(move||{
+            crate::thread_sched::configure_realtime_media_thread("nvenc-reader");
             let ptr=address as *mut c_void;
             while let Ok(job)=rx.recv(){
                 let start=Instant::now();
@@ -426,6 +427,7 @@ impl StartupSample {
 
 impl Worker {
     fn run(&mut self) -> Result<()> {
+        crate::thread_sched::configure_realtime_media_thread("desktop-capture");
         let codec = match self.cfg.codec {
             VideoCodecType::KH264 => 1,
             VideoCodecType::KH265 => 2,
