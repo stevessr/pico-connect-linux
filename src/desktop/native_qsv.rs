@@ -1531,7 +1531,7 @@ fn stream(
                     // Never throw away the final edit on a now-static display.
                     // Replace only an unencoded surface and only when fresher
                     // damage is available, never an AU in the prediction chain.
-                    std::thread::sleep(Duration::from_millis(1));
+                    sender.wait_desktop_drain(ch, Duration::from_millis(1));
                     if pending.as_ref().is_some_and(|(_, _, at)| at.elapsed() < frame_interval) {
                         continue;
                     }
@@ -1565,7 +1565,7 @@ fn stream(
                 }
                 if backlog {
                     if pending.is_none() {
-                        std::thread::sleep(Duration::from_millis(1));
+                        sender.wait_desktop_drain(ch, Duration::from_millis(1));
                     }
                     continue;
                 }
@@ -1613,7 +1613,7 @@ fn stream(
                     stats.deferred += 1;
                 }
                 waiting = true;
-                std::thread::sleep(Duration::from_millis(1));
+                sender.wait_desktop_drain(ch, Duration::from_millis(1));
                 continue;
             }
             waiting = false;

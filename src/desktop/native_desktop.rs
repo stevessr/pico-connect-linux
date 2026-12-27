@@ -802,7 +802,7 @@ impl Worker {
                 (false, false)
             } else if dirty && pending_before {
                 capture_deferred += 1;
-                std::thread::sleep(Duration::from_millis(1));
+                self.sender.wait_desktop_drain(channel_before, Duration::from_millis(1));
                 (false, false)
             } else if let Some(sample) = recovery.take(|ms| cap.next(&mut frame, ms)) {
                 // A timeout leaves the cached conversion and dirty bit intact.
