@@ -404,8 +404,8 @@ static int init_direct_compute(PicoVkVideo *s, int kbps, char *error) {
     dc->get_queue(dc->dev, dc->queue_family, 0, &dc->queue);
 
     unsigned coded_w = s->dst_w + s->pad;
-    unsigned out_w = (s->rotation == 1 || s->rotation == 3) ? s->dst_h : coded_w;
-    unsigned out_h = (s->rotation == 1 || s->rotation == 3) ? coded_w : s->dst_h;
+    unsigned out_w = coded_w;
+    unsigned out_h = s->dst_h;
     dc->coded_w = coded_w;
     dc->out_w = out_w;
     dc->out_h = out_h;
@@ -894,8 +894,8 @@ static int encode_direct_dmabuf(PicoVkVideo *s, unsigned num_planes,
     dc->cmd_bind_pipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dc->pipeline);
     dc->cmd_bind_ds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dc->pl, 0, 1, &dst->desc_set, 0, NULL);
     DirectPushParams push = {
-        .dst_w = (s->rotation == 1 || s->rotation == 3) ? s->dst_h : s->dst_w,
-        .dst_h = (s->rotation == 1 || s->rotation == 3) ? s->dst_w : s->dst_h,
+        .dst_w = s->dst_w,
+        .dst_h = s->dst_h,
         .padded_w = dc->out_w,
         .padded_h = dc->out_h,
         .rotation = s->rotation,
@@ -1058,6 +1058,7 @@ PicoVkVideo *pico_vkvideo_open(const char *drm_node, unsigned w, unsigned h, uns
         char dc_err[256] = {0};
         if (init_direct_compute(s, kbps, dc_err) != 0) {
             // Fall back cleanly to libplacebo filtergraph on unsupported drivers.
+            fprintf(stderr, "pico_vkvideo: direct compute unavailable (%s); falling back to FFmpeg filtergraph\n", dc_err);
             error[0] = '\0';
         }
     }

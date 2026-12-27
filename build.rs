@@ -365,9 +365,14 @@ fn build_vulkan_video(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std
     }
     let flags = String::from_utf8(flags.stdout)?;
 
-    // Optionally compile direct compute shaders (NV12 & P010 imageStore) into a C header.
+    // Optionally compile direct compute shaders (NV12 & P010 imageStore) into a C header,
+    // falling back to prebuilt .spv binaries when glslangValidator is unavailable.
     let mut direct_spv = false;
     let img_src = "src/desktop/shaders/bgra_to_nv12_img.comp";
+    let prebuilt_nv12 = std::path::Path::new("src/desktop/shaders/bgra_to_nv12_img.spv");
+    let prebuilt_p010 = std::path::Path::new("src/desktop/shaders/bgra_to_p010_img.spv");
+    println!("cargo:rerun-if-changed={}", prebuilt_nv12.display());
+    println!("cargo:rerun-if-changed={}", prebuilt_p010.display());
     if std::path::Path::new(img_src).exists() {
         let compiler = std::env::var_os("GLSLANG_VALIDATOR").unwrap_or_else(|| "glslangValidator".into());
         let nv12_spv = out.join("bgra_to_nv12_img.spv");
@@ -385,7 +390,7 @@ fn build_vulkan_video(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std
                 .arg(img_src)
                 .status()
                 .is_ok_and(|s| s.success());
-        if ok_nv12 && ok_p010 {
+        let (nv12_bytes, p010_bytes) = if ok_nv12 && ok_p010 {
             for spv in [&nv12_spv, &p010_spv] {
                 if let Ok(st) = Command::new("spirv-val").args(["--target-env", "vulkan1.2"]).arg(spv).status()
                     && !st.success()
@@ -393,6 +398,13 @@ fn build_vulkan_video(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std
                     return Err("Vulkan Video direct compute shader validation failed".into());
                 }
             }
+            (Some(std::fs::read(&nv12_spv)?), Some(std::fs::read(&p010_spv)?))
+        } else if prebuilt_nv12.exists() && prebuilt_p010.exists() {
+            (Some(std::fs::read(prebuilt_nv12)?), Some(std::fs::read(prebuilt_p010)?))
+        } else {
+            (None, None)
+        };
+        if let (Some(nv12_bytes), Some(p010_bytes)) = (nv12_bytes, p010_bytes) {
             let write_array = |buf: &mut String, name: &str, bytes: &[u8]| {
                 use std::fmt::Write;
                 writeln!(buf, "static const uint32_t {name}[] = {{").unwrap();
@@ -411,8 +423,8 @@ fn build_vulkan_video(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std
                 writeln!(buf, "\n}};").unwrap();
             };
             let mut header = String::from("#pragma once\n#include <stdint.h>\n");
-            write_array(&mut header, "kBgToNv12ImgSpv", &std::fs::read(&nv12_spv)?);
-            write_array(&mut header, "kBgToP010ImgSpv", &std::fs::read(&p010_spv)?);
+            write_array(&mut header, "kBgToNv12ImgSpv", &nv12_bytes);
+            write_array(&mut header, "kBgToP010ImgSpv", &p010_bytes);
             std::fs::write(out.join("bgra_to_nv12_img_spv.h"), header)?;
             direct_spv = true;
         }

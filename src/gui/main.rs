@@ -1170,21 +1170,27 @@ mod tests {
         }
         let list = rt.presented("encoder-list").unwrap().0;
         assert!(list[2] > 600.0 && list[3] > 240.0, "{list:?}");
-        for index in 0..4 {
+        for index in [0, 1, 3] {
             let r = rt.presented(&format!("encode-gpu-Nvenc-{index}")).unwrap().0;
             assert!(r[0] >= list[0] && r[0] + r[2] <= list[0] + list[2], "{r:?}");
         }
+        assert!(rt.find("encode-gpu-Nvenc-2").is_none());
         rt.update(|s, _| {
             s.cfg.app_version_name = Some("10.6.6".into());
             s.st.connected_peer.as_mut().unwrap().hmd_name = "PICO 4".into();
         });
         settle(&mut rt);
-        assert!(rt.find("encode-gpu-Nvenc-2").is_none());
         assert!(rt.find("encode-default-Auto-3").is_none());
         assert!(rt.find("encode-gpu-Nvenc-3").is_none());
         rt.click("encode-gpu-Nvenc-1");
         assert!(!rt.state.cfg.bit_depth_10);
         assert_eq!(rt.state.cfg.encoder_backend, EncoderBackend::Nvenc);
+        settle(&mut rt);
+        assert!(rt.find("hevc-10bit-switch").is_none());
+        rt.update(|s, _| s.cfg.app_version_name = None);
+        settle(&mut rt);
+        rt.click("hevc-10bit-switch");
+        assert!(rt.state.cfg.bit_depth_10);
     }
 
     #[test]

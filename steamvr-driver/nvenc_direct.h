@@ -384,9 +384,8 @@ public:
 
     bool BindIoCudaStreams() {
         if (io_streams_bound_) return true;
-        if (const char* env = std::getenv("PICO_NVENC_IO_STREAMS")) {
-            if (std::strcmp(env, "0") == 0) return false;
-        }
+        const char* env = std::getenv("PICO_NVENC_IO_STREAMS");
+        if (!env || std::strcmp(env, "1") != 0) return false;
         if (!timeline_stream_ || !nv_fns_.nvEncSetIOCudaStreams) return false;
         const int n_eyes = desktop_pitch_ ? 1 : 2;
         for (int i = 0; i < n_eyes; ++i) {
@@ -427,8 +426,10 @@ public:
         if(slot>1||!value||!stereo_timeline_[slot]||!PushCtx())return false;
         TimelineWaitParams params{};params.params.value=value;
         void* stream=EnsureTimelineStream()?timeline_stream_:nullptr;
+        // NVENC is a separate engine, not an ordinary CUDA stream kernel.
+        // Complete the wait on a dedicated non-blocking stream before mapping/submitting.
         bool ok=timeline_wait_(&stereo_timeline_[slot],&params,1,stream)==CUDA_SUCCESS;
-        if(ok && !io_streams_bound_)ok=timeline_sync_(stream)==CUDA_SUCCESS;
+        if(ok)ok=timeline_sync_(stream)==CUDA_SUCCESS;
         PopCtx();return ok;
     }
     bool SignalStereoTimeline(unsigned slot,uint64_t value) {
@@ -481,11 +482,11 @@ public:
         void* sem = stereo_timeline_[slot];
         void* stream = (sem && EnsureTimelineStream()) ? timeline_stream_ : nullptr;
         bool ok = true;
-        if (wait_val > 0 && sem && timeline_wait_ && (io_streams_bound_ || timeline_sync_)) {
+        if (wait_val > 0 && sem && timeline_wait_ && timeline_sync_) {
             TimelineWaitParams params{};
             params.params.value = wait_val;
             ok = timeline_wait_(&sem, &params, 1, stream) == CUDA_SUCCESS &&
-                 (io_streams_bound_ || timeline_sync_(stream) == CUDA_SUCCESS);
+                 timeline_sync_(stream) == CUDA_SUCCESS;
         }
         PendingEye pending{};
         LockedEye locked{};

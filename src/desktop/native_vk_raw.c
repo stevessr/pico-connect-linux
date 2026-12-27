@@ -665,11 +665,10 @@ PicoVkRaw *pico_vkraw_open(const char *drm_node, unsigned w, unsigned h, unsigne
     s->kbps = kbps > 0 ? kbps : 20000;
     s->rc_dirty = 1;
     s->rotation = rotation & 3u;
-    s->active_w = (s->rotation == 1 || s->rotation == 3) ? h : w;
-    s->active_h = (s->rotation == 1 || s->rotation == 3) ? w : h;
-    unsigned padded_w = w + pad;
-    s->out_w = (s->rotation == 1 || s->rotation == 3) ? h : padded_w;
-    s->out_h = (s->rotation == 1 || s->rotation == 3) ? padded_w : h;
+    s->active_w = w;
+    s->active_h = h;
+    s->out_w = w + pad;
+    s->out_h = h;
     s->coded_w = (unsigned)align_up(s->out_w, 16);
     s->coded_h = (unsigned)align_up(s->out_h, 16);
     const char *async_env = getenv("PICO_VKRAW_ASYNC");

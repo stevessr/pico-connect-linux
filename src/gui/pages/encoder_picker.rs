@@ -90,7 +90,6 @@ fn pick(s: &mut Gui, id: Option<String>, backend: EncoderBackend, format: Format
         s.cfg.display_encoders.clear();
     }
     s.cfg.codec = format.codec;
-    s.cfg.bit_depth_10 = format.ten_bit;
     s.clamp_bitrate();
     s.open = None;
 }
@@ -190,12 +189,12 @@ fn choices(
         .child(title)
         .child(spacer());
     for (index, format) in Format::ALL.into_iter().enumerate() {
-        if !formats.contains(&format) || !allowed(s, format) {
+        if format.ten_bit || !formats.contains(&format) || !allowed(s, format) {
             continue;
         }
         let selected = s.cfg.encoder_backend == backend
             && s.cfg.encoder_gpu.as_ref() == id
-            && current(s) == format;
+            && current(s).codec == format.codec;
         let key = format!(
             "encode-{}-{backend:?}-{index}",
             id.map_or("default", String::as_str)
@@ -223,7 +222,8 @@ fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
     let formats: Vec<_> = Format::ALL
         .into_iter()
         .filter(|f| {
-            allowed(s, *f)
+            !f.ten_bit
+                && allowed(s, *f)
                 && devices
                     .iter()
                     .flat_map(|d| &d.encoders)

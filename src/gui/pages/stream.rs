@@ -733,7 +733,29 @@ fn shared_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
 
 
     // ---- Encoding -------------------------------------------------------------------
-    let mut enc_rows = vec![super::encoder_picker::control(s, k, layer)];
+    let mut enc_rows = vec![
+        super::encoder_picker::control(s, k, layer),
+        explained(
+            k,
+            s.t("HEVC 10-bit (P010)", "HEVC 10-bit (P010)"),
+            s.t(
+                "仅在现代协议且编码格式为 HEVC 时生效，提升渐变与暗部色深（保持 SDR）。重启生效。",
+                "Active only on modern protocols with HEVC selected; improves gradients and dark detail (stays SDR). Restart to apply.",
+            ),
+            if !modern {
+                muted(k, s.t("需现代协议", "Modern protocol required"))
+            } else if c.codec != VideoCodecType::KH265 {
+                muted(k, s.t("需切换到 HEVC", "Requires HEVC"))
+            } else {
+                switch(k, c.bit_depth_10, |s| {
+                    s.cfg.bit_depth_10 = !s.cfg.bit_depth_10;
+                    s.clamp_bitrate();
+                })
+                .key("hevc-10bit-switch")
+            },
+        )
+        .key("hevc-10bit-row"),
+    ];
     let uses_svt_hevc = (c.encoder_backend == EncoderBackend::Svt && c.codec == VideoCodecType::KH265)
         || c.vr_encoder
             .as_ref()

@@ -55,6 +55,8 @@
             protobuf
             pkg-config
             makeWrapper
+            glslang
+            spirv-tools
           ];
 
           buildInputs = guiLibs ++ (with pkgs'; [
@@ -114,6 +116,8 @@
           openvr
           vulkan-headers
           vulkan-loader
+          glslang
+          spirv-tools
           wf-recorder
           bubblewrap
           ffmpeg-full
