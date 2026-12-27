@@ -17,7 +17,18 @@ use tracing::{debug, info, warn};
 
 use super::TransportPacket;
 use super::framing::{PacketDecoder, packet_header};
-use super::tcp::PeerSender;
+use super::tcp::{PeerSender, UsbLinkSpeed};
+
+fn classify_usb_speed(speed: Option<nusb::Speed>, ep_out_mps: usize) -> UsbLinkSpeed {
+    match speed {
+        Some(nusb::Speed::Low | nusb::Speed::Full | nusb::Speed::High) => UsbLinkSpeed::HighSpeed,
+        Some(nusb::Speed::Super | nusb::Speed::SuperPlus) => UsbLinkSpeed::SuperSpeed,
+        Some(_) => UsbLinkSpeed::SuperSpeed,
+        None if ep_out_mps >= 1024 => UsbLinkSpeed::SuperSpeed,
+        None if ep_out_mps > 0 => UsbLinkSpeed::HighSpeed,
+        None => UsbLinkSpeed::Unknown,
+    }
+}
 
 // Chunk large frames (e.g. 200-400 KB IDR video frames) into 16 KiB USB bulk URBs
 // with up to 4 pipelined in flight so Android `/dev/usb_csp` gadget buffers stay
@@ -247,6 +258,7 @@ fn open_pico_usb_bulk(
     // Match official `ps_base::UsbDeviceAsync::Activate` receive buffer sizing:
     // `4 * wMaxPacketSize` (2048 B on USB 2.0 HS, 4096 B on USB 3.0 SS).
     let rx_buf_size = (ep_in_mps.max(512) * 4).clamp(2048, 16384);
+    let usb_speed = classify_usb_speed(dev_info.speed(), ep_out_mps);
 
     let interface = device.claim_interface(iface_num)?;
     // In DP desktop mode (2d40:00cb) the HMD only runs the permission handshake and then
@@ -261,14 +273,27 @@ fn open_pico_usb_bulk(
         rx_buf_size,
         ep_out = format_args!("0x{:02x}", ep_out),
         ep_out_mps,
+        usb_speed = ?usb_speed,
         "{}",
         crate::i18n::tr("claimed PICO USB CSP interface", "已认领 PICO USB CSP 接口")
     );
+    if usb_speed == UsbLinkSpeed::HighSpeed {
+        warn!(
+            device = %label,
+            ep_out_mps,
+            "{}",
+            crate::i18n::tr(
+                "PICO USB device negotiated USB 2.0 (480 Mbps); VR bitrate will be capped to protect the link and audio",
+                "PICO USB 设备协商为 USB 2.0（480 Mbps）；将自动限制 VR 码率以保护链路与音频"
+            )
+        );
+    }
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<TransportPacket>(256);
     let (in_tx, in_rx) = mpsc::channel::<TransportPacket>(1024);
 
-    let (mut sender, mut video_rx) = PeerSender::usb(ctrl_tx, label.clone());
+    let (mut sender, mut video_rx, usb_feedback) = PeerSender::usb(ctrl_tx, label.clone(), usb_speed);
     let mut ctrl_rx = sender.priority_receiver(ctrl_rx);
+    let speaker = Arc::clone(&ctrl_rx.speaker);
 
     // USB Bulk OUT task (priority control/audio before bounded video, cancel-safe Queue)
     let iface_out = interface.clone();
@@ -285,23 +310,23 @@ fn open_pico_usb_bulk(
         let mut max_chunk_ms: u64 = 0;
         let mut last_stat = Instant::now();
         loop {
-            let pkt = tokio::select! {
+            let (pkt, audio_since, is_video) = tokio::select! {
                 biased;
                 res = stop_out.changed() => {
                     if res.is_err() || *stop_out.borrow() { break; }
                     continue;
                 }
-                c = ctrl_rx.recv() => match c {
-                    Some(p) => p,
+                c = ctrl_rx.recv_timed() => match c {
+                    Some((p, at)) => (p, at, false),
                     None => break,
                 },
                 v = video_rx.recv() => match v {
                     Some(video) => match video.into_current() {
-                        Some(packet) => packet,
+                        Some(packet) => (packet, None, true),
                         None => continue,
                     },
-                    None => match ctrl_rx.recv().await {
-                        Some(p) => p,
+                    None => match ctrl_rx.recv_timed().await {
+                        Some((p, at)) => (p, at, false),
                         None => break,
                     },
                 },
@@ -317,6 +342,8 @@ fn open_pico_usb_bulk(
             let wire_len = header.len() + pkt.payload.len();
             let mut offset = 0usize;
             let mut failed = false;
+            let pkt_start = Instant::now();
+            let mut pkt_max_chunk_ms: u64 = 0;
             submit_times.clear();
             while offset < wire_len || out_queue.pending() > 0 {
                 while offset < wire_len && out_queue.pending() < USB_OUT_INFLIGHT {
@@ -357,6 +384,7 @@ fn open_pico_usb_bulk(
                         if dt_ms > max_chunk_ms {
                             max_chunk_ms = dt_ms;
                         }
+                        pkt_max_chunk_ms = pkt_max_chunk_ms.max(dt_ms);
                     }
                     let status = c.status;
                     pool.push(c.data.reuse());
@@ -387,6 +415,11 @@ fn open_pico_usb_bulk(
             }
             if failed {
                 break;
+            }
+            if let Some(since) = audio_since {
+                speaker.record_write(Instant::now().saturating_duration_since(since));
+            } else if is_video {
+                usb_feedback.record_video_write(pkt_start.elapsed(), pkt_max_chunk_ms);
             }
             tx_pkts += 1;
             tx_bytes += wire_len as u64;
@@ -718,5 +751,17 @@ mod tests {
             }
             assert_eq!(got, expected.as_ref(), "mismatch for len={len}");
         }
+    }
+
+    #[test]
+    fn classify_usb_speed_maps_known_and_fallback_values() {
+        assert_eq!(classify_usb_speed(Some(nusb::Speed::Low), 64), UsbLinkSpeed::HighSpeed);
+        assert_eq!(classify_usb_speed(Some(nusb::Speed::Full), 64), UsbLinkSpeed::HighSpeed);
+        assert_eq!(classify_usb_speed(Some(nusb::Speed::High), 512), UsbLinkSpeed::HighSpeed);
+        assert_eq!(classify_usb_speed(Some(nusb::Speed::Super), 1024), UsbLinkSpeed::SuperSpeed);
+        assert_eq!(classify_usb_speed(Some(nusb::Speed::SuperPlus), 1024), UsbLinkSpeed::SuperSpeed);
+        assert_eq!(classify_usb_speed(None, 1024), UsbLinkSpeed::SuperSpeed);
+        assert_eq!(classify_usb_speed(None, 512), UsbLinkSpeed::HighSpeed);
+        assert_eq!(classify_usb_speed(None, 0), UsbLinkSpeed::Unknown);
     }
 }

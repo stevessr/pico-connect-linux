@@ -42,7 +42,7 @@ use crate::desktop::input::{CursorPolicy, DesktopInputTuning, TouchConfig, Virtu
 use crate::desktop::pch_portal::PchEdge;
 use crate::desktop::virtual_display::VirtualDisplayManager;
 use crate::desktop::budget::{self, DesktopBudget, Rates};
-use crate::media::bitrate::AdaptiveBitrate;
+use crate::media::bitrate::{AdaptiveBitrate, UsbBitrateGuard};
 use crate::media::audio::{
     AUDIO_CHANNELS, AUDIO_SAMPLE_DEPTH, AUDIO_SAMPLE_RATE, spawn_audio_receiver,
     spawn_audio_sender,
@@ -102,7 +102,10 @@ use crate::rpc::wire::{
     event_cmd, streaming_cmd,
 };
 use crate::runtime::{ConnectedPeerInfo, RuntimeState, TrackingControlCmd, push_runtime_log};
-use crate::transport::{CHANNEL_RPC_MAIN, TransportPacket, tcp::PeerSender};
+use crate::transport::{
+    CHANNEL_RPC_MAIN, TransportPacket,
+    tcp::{PeerSender, UsbLinkSpeed},
+};
 use crate::vr::face_tracking::{FaceTrackingMode, VrcftOutputMode};
 use crate::vr::session::{
     BODY_TRACKER_JOINTS, PoseAdjustment, TrackingOriginLevel, VrFrameSource, VrTrackingHub,
@@ -147,6 +150,7 @@ pub struct ServerConfig {
     pub desktop_bitrate_unlock: bool,
     pub protocol: crate::headset::ProtocolMode,
     pub nvenc_vulkan_fallback: bool,
+    pub qsv_low_power: bool,
     pub qsv_color: crate::media::encoder::QsvColor,
     pub desktop_bitrate_kbps: u32,
     pub desktop_budget: DesktopBudget,
@@ -502,6 +506,7 @@ impl Default for ServerConfig {
             desktop_bitrate_unlock: false,
             protocol: crate::headset::ProtocolMode::Auto,
             nvenc_vulkan_fallback: true,
+            qsv_low_power: true,
             qsv_color: Default::default(),
             desktop_bitrate_kbps: 30_000,
             desktop_budget: DesktopBudget::default(),
@@ -591,11 +596,39 @@ impl ServerConfig {
         self.p4u_tcp_max_bitrate_kbps.clamp(20_000, self.wireless_vr_initial_max_kbps())
     }
 
+    pub fn usb_vr_initial_bitrate_kbps(&self, fixed_aadt: bool, speed: UsbLinkSpeed) -> u32 {
+        match speed {
+            UsbLinkSpeed::HighSpeed => USB_HIGH_SPEED_VR_INITIAL_BITRATE_KBPS,
+            UsbLinkSpeed::Unknown => USB_UNKNOWN_SPEED_VR_INITIAL_BITRATE_KBPS,
+            UsbLinkSpeed::SuperSpeed if fixed_aadt => USB_SUPERSPEED_FIXED_AADT_VR_INITIAL_BITRATE_KBPS,
+            UsbLinkSpeed::SuperSpeed => USB_SUPERSPEED_VR_MAX_BITRATE_KBPS,
+        }
+    }
+
+    pub fn usb_vr_max_bitrate_kbps(&self, fixed_aadt: bool, speed: UsbLinkSpeed) -> u32 {
+        match speed {
+            UsbLinkSpeed::HighSpeed => USB_HIGH_SPEED_VR_MAX_BITRATE_KBPS,
+            UsbLinkSpeed::Unknown => USB_UNKNOWN_SPEED_VR_MAX_BITRATE_KBPS,
+            UsbLinkSpeed::SuperSpeed if fixed_aadt => USB_SUPERSPEED_FIXED_AADT_VR_MAX_BITRATE_KBPS,
+            UsbLinkSpeed::SuperSpeed => USB_SUPERSPEED_VR_MAX_BITRATE_KBPS,
+        }
+    }
+
     /// Per-eye startup rate and recovery ceiling. The Fixed-AADT TCP limit
     /// constrains startup (and fixed mode), not an explicit higher ABR target.
-    fn vr_eye_rates(&self, fixed_aadt: bool, usb: bool) -> (u32, u32) {
+    /// USB applies link-speed caps independently of the Wi-Fi initial limit.
+    fn vr_eye_rates(&self, fixed_aadt: bool, usb_speed: Option<UsbLinkSpeed>) -> (u32, u32) {
+        if let Some(speed) = usb_speed {
+            let max_total = self
+                .max_vr_bitrate_kbps()
+                .min(self.usb_vr_max_bitrate_kbps(fixed_aadt, speed));
+            let ceiling = (self.vr_bitrate_kbps.min(max_total) / 2).max(5_000);
+            let initial_cap = (self.usb_vr_initial_bitrate_kbps(fixed_aadt, speed) / 2).max(5_000);
+            let initial = ceiling.min(initial_cap);
+            return (initial, ceiling);
+        }
         let ceiling = (self.vr_bitrate_kbps.min(self.max_vr_bitrate_kbps()) / 2).max(5_000);
-        let initial = if fixed_aadt && !usb {
+        let initial = if fixed_aadt {
             ceiling.min(self.wireless_vr_initial_kbps() / 2)
         } else {
             ceiling
@@ -1023,7 +1056,7 @@ impl PendingDesktop {
     // device based; the configured app version need not be "10.6.6".
     fn compact_ack(&self, peer: &PeerSession, ack: &SetStreamingSessionParamResponse) -> bool {
         let Some(sp) = &ack.session_param else { return false; };
-        if peer.sender.is_usb() || self.videos.is_empty() || self.missing_videos(sp) != 0 {
+        if self.videos.is_empty() || self.missing_videos(sp) != 0 {
             return false;
         }
         let correlated = ack.content_type == StreamingContentType::KStreamingContentUndef as i32
@@ -1145,6 +1178,12 @@ struct VrBitrate {
     bound: [u8; 2],
 }
 
+struct UsbVrBitrate {
+    control: UsbBitrateGuard,
+    channels: [Arc<AtomicU8>; 2],
+    bound: [u8; 2],
+}
+
 struct AddVirtualDisplayDone {
     request_id: String,
     reply_req_id: Option<u32>,
@@ -1250,6 +1289,8 @@ pub struct PeerSession {
     vr_config_dirty: bool,
     /// Present only for a negotiated, non-USB stereo session.
     vr_abr: Option<VrBitrate>,
+    /// Present only for a negotiated USB stereo session.
+    usb_vr_guard: Option<UsbVrBitrate>,
     /// Stage 1: Channel 0 `ConnectPeerService` discovery/standby link is active.
     peer_connected: bool,
     /// Stage 2: Headset actually connected via `ConnectToExternalDeviceRequest` (or active stream).
@@ -1364,6 +1405,7 @@ impl PeerSession {
             vr_driver_fps: vr_fps,
             vr_config_dirty: false,
             vr_abr: None,
+            usb_vr_guard: None,
             headset_render_resolution: None,
             render_size_device: None,
             peer_connected: false,
@@ -1870,29 +1912,75 @@ impl PeerSession {
     }
 
     fn adapt_vr_bitrate(&mut self) {
-        let Some(abr) = &mut self.vr_abr else { return };
-        let channels = abr.channels.each_ref().map(|ch| ch.load(Ordering::Acquire));
-        if channels != abr.bound {
-            abr.bound = channels;
-            abr.control.reset_feedback();
+        if let Some(abr) = &mut self.vr_abr {
+            let channels = abr.channels.each_ref().map(|ch| ch.load(Ordering::Acquire));
+            if channels != abr.bound {
+                abr.bound = channels;
+                abr.control.reset_feedback();
+            }
+            if channels.contains(&0) || channels[0] == channels[1] {
+                return;
+            }
+            let Some(f) = self.sender.video_network_feedback(&channels) else { return };
+            let previous = abr.control.current;
+            let next = if self.cfg.auto_bitrate {
+                abr.control.update(f, 0, Instant::now())
+            } else {
+                abr.control.update_fixed(abr.initial, f)
+            };
+            if let Some(next) = next {
+                self.vr_hub.set_stream_bitrate(self.session_id, next);
+                debug!(previous_per_eye_kbps = previous, per_eye_kbps = next, total_kbps = next * 2,
+                    rtt_us = f.link.rtt_us, unsent_bytes = f.link.unsent_bytes,
+                    audio_reserve_kbps = f.audio_reserve_kbps,
+                    dropped = f.dropped, delayed = f.delayed, queue_us = f.queue_age_us,
+                    "{}", crate::i18n::tr("SteamVR TCP adaptive bitrate", "SteamVR TCP 动态码率调整"));
+            }
+            return;
+        }
+        let Some(guard) = &mut self.usb_vr_guard else { return };
+        let channels = guard.channels.each_ref().map(|ch| ch.load(Ordering::Acquire));
+        if channels != guard.bound {
+            guard.bound = channels;
+            guard.control.reset_feedback();
         }
         if channels.contains(&0) || channels[0] == channels[1] {
             return;
         }
-        let Some(f) = self.sender.video_network_feedback(&channels) else { return };
-        let previous = abr.control.current;
-        let next = if self.cfg.auto_bitrate {
-            abr.control.update(f, 0, Instant::now())
-        } else {
-            abr.control.update_fixed(abr.initial, f)
-        };
-        if let Some(next) = next {
+        let Some(f) = self.sender.usb_video_feedback() else { return };
+        let previous = guard.control.current;
+        if let Some(next) = guard.control.update(f) {
             self.vr_hub.set_stream_bitrate(self.session_id, next);
-            debug!(previous_per_eye_kbps = previous, per_eye_kbps = next, total_kbps = next * 2,
-                rtt_us = f.link.rtt_us, unsent_bytes = f.link.unsent_bytes,
-                audio_reserve_kbps = f.audio_reserve_kbps,
-                dropped = f.dropped, delayed = f.delayed, queue_us = f.queue_age_us,
-                "{}", crate::i18n::tr("SteamVR TCP adaptive bitrate", "SteamVR TCP 动态码率调整"));
+            if next < previous {
+                warn!(
+                    previous_per_eye_kbps = previous,
+                    per_eye_kbps = next,
+                    total_kbps = next * 2,
+                    dropped = f.dropped,
+                    slow_writes = f.slow_writes,
+                    audio_dropped = f.audio_dropped,
+                    audio_late_writes = f.audio_late_writes,
+                    audio_queue_age_us = f.audio_queue_age_us,
+                    "{}",
+                    crate::i18n::tr(
+                        "SteamVR USB bitrate reduced due to link or audio pressure",
+                        "USB 链路或音频压力过高，已降低 SteamVR USB 码率"
+                    )
+                );
+            } else {
+                debug!(
+                    previous_per_eye_kbps = previous,
+                    per_eye_kbps = next,
+                    total_kbps = next * 2,
+                    dropped = f.dropped,
+                    slow_writes = f.slow_writes,
+                    "{}",
+                    crate::i18n::tr(
+                        "SteamVR USB bitrate recovered",
+                        "SteamVR USB 码率已恢复"
+                    )
+                );
+            }
         }
     }
 
@@ -2027,7 +2115,7 @@ impl PeerSession {
                     }
                 }
                 // Run before the potentially continuous pose/input stream.
-                _ = abr_tick.tick(), if self.vr_abr.is_some() => {
+                _ = abr_tick.tick(), if self.vr_abr.is_some() || self.usb_vr_guard.is_some() => {
                     self.adapt_vr_bitrate();
                 }
                 pinp = async {
@@ -5907,6 +5995,15 @@ impl PeerSession {
             return Ok(());
         }
         if !compact && resp.content_type == StreamingContentType::KStreamingContentUndef as i32 {
+            warn!(
+                content_type = resp.content_type,
+                result = ?resp.result,
+                request_match = resp.request_id == plan.request_id,
+                session_match = resp.session_param.as_ref().is_some_and(|sp| sp.session_id == plan.proposal.session_id),
+                usb = self.sender.is_usb(),
+                description = ?resp.session_param.as_ref().map(|sp| String::from_utf8_lossy(&sp.description).into_owned()),
+                "Rejected desktop Set reply details"
+            );
             self.cancel_desktop_plan("Unrecognized or rejected desktop Set reply");
             return Ok(());
         }
@@ -6269,6 +6366,7 @@ impl PeerSession {
             gop: fps,
             bit_depth_10: self.desktop_qsv_10bit_for(backend),
             nvenc_vulkan_fallback: self.cfg.nvenc_vulkan_fallback,
+            qsv_low_power: self.cfg.qsv_low_power,
             qsv_color: self.cfg.qsv_color,
         }
     }
@@ -6619,7 +6717,7 @@ impl PeerSession {
         let (demands, rates) = if let Some(plan) = &self.pending_desktop {
             let [p] = requested else { anyhow::bail!("Desktop negotiation in progress"); };
             let id = &p.display_id;
-            anyhow::ensure!(!self.sender.is_usb() && self.active_desktop.contains_key(id)
+            anyhow::ensure!(self.active_desktop.contains_key(id)
                 && !plan.videos.iter().any(|v| &v.display_id == id)
                 && !plan.changes.iter().any(|change| &change.0 == id), "Desktop negotiation in progress");
             let rate = self.desktop_video_streams.get(id).and_then(|v| v.video_codec_config.as_ref())
@@ -6818,8 +6916,38 @@ impl PeerSession {
         );
 
         // Allocate dual-eye video channels: "left_eye" & "right_eye" (verified from BuildSteamVRVideoStreamParam!)
+        let usb_speed = self.sender.usb_link_speed();
         let (per_eye_bitrate, per_eye_ceiling) =
-            self.cfg.vr_eye_rates(self.hmd_uses_fixed_aadt_only(), self.sender.is_usb());
+            self.cfg.vr_eye_rates(self.hmd_uses_fixed_aadt_only(), usb_speed);
+        if let Some(speed) = usb_speed {
+            let requested_total = self.cfg.vr_bitrate_kbps.min(self.cfg.max_vr_bitrate_kbps());
+            let start_total = per_eye_bitrate * 2;
+            let capped_total = per_eye_ceiling * 2;
+            if capped_total < requested_total || start_total < capped_total {
+                let speed_label = speed.label();
+                let start_mbps = start_total / 1_000;
+                let capped_mbps = capped_total / 1_000;
+                let requested_mbps = requested_total / 1_000;
+                warn!(
+                    usb_speed = speed_label,
+                    requested_kbps = requested_total,
+                    start_kbps = start_total,
+                    capped_kbps = capped_total,
+                    "{}",
+                    crate::tr_fmt!(
+                        "USB link protection set VR total bitrate to start at {start_mbps} Mbps (cap {capped_mbps} Mbps, requested {requested_mbps} Mbps) on {speed_label}",
+                        "USB 链路保护已将 {speed_label} 上的 VR 总码率设为起步 {start_mbps} Mbps（上限 {capped_mbps} Mbps，请求 {requested_mbps} Mbps）"
+                    )
+                );
+                push_runtime_log(
+                    &self.status,
+                    crate::tr_fmt!(
+                        "USB link protection: VR total bitrate {start_mbps}->{capped_mbps} Mbps ({speed_label})",
+                        "USB 链路保护：VR 总码率 {start_mbps}->{capped_mbps} Mbps（{speed_label}）"
+                    ),
+                );
+            }
+        }
         let encode_fps = if self.cfg.asw_enabled {
             (self.vr_driver_fps / 2).max(36)
         } else {
@@ -7074,6 +7202,7 @@ impl PeerSession {
             gop: encode_fps,
             bit_depth_10: is_10bit,
             nvenc_vulkan_fallback: true,
+            qsv_low_power: self.cfg.qsv_low_power,
             qsv_color: Default::default(),
         };
         // The HMD normally binds both eyes within a few hundred ms. If it never answers, fall back
@@ -7105,6 +7234,12 @@ impl PeerSession {
             self.vr_abr = Some(VrBitrate {
                 control: AdaptiveBitrate::stereo(per_eye_bitrate, per_eye_ceiling),
                 initial: per_eye_bitrate,
+                channels: [Arc::clone(&left_tx_ch), Arc::clone(&right_tx_ch)],
+                bound: [0; 2],
+            });
+        } else {
+            self.usb_vr_guard = Some(UsbVrBitrate {
+                control: UsbBitrateGuard::stereo(per_eye_bitrate, per_eye_ceiling),
                 channels: [Arc::clone(&left_tx_ch), Arc::clone(&right_tx_ch)],
                 bound: [0; 2],
             });
@@ -7509,6 +7644,7 @@ impl PeerSession {
             self.vr_hub.reset_tracking_inputs();
         }
         self.vr_abr = None;
+        self.usb_vr_guard = None;
         if let Some(grp) = self.active_vr.take() {
             let _ = grp.stop_tx.send(true);
             for ch in grp.channels {
@@ -7693,6 +7829,14 @@ pub const P4U_PER_EYE_RES: u32 = 2160;
 pub const P4U_TCP_DEFAULT_MAX_BITRATE_KBPS: u32 = 120_000;
 /// Experimental configurable total VR bitrate ceiling (both eyes).
 pub const MAX_VR_BITRATE_KBPS: u32 = 1_200_000;
+/// Automatic USB link-speed caps and startup targets for total VR bitrate (both eyes).
+pub const USB_HIGH_SPEED_VR_INITIAL_BITRATE_KBPS: u32 = 40_000;
+pub const USB_HIGH_SPEED_VR_MAX_BITRATE_KBPS: u32 = 80_000;
+pub const USB_UNKNOWN_SPEED_VR_INITIAL_BITRATE_KBPS: u32 = 40_000;
+pub const USB_UNKNOWN_SPEED_VR_MAX_BITRATE_KBPS: u32 = 80_000;
+pub const USB_SUPERSPEED_FIXED_AADT_VR_INITIAL_BITRATE_KBPS: u32 = 150_000;
+pub const USB_SUPERSPEED_FIXED_AADT_VR_MAX_BITRATE_KBPS: u32 = 300_000;
+pub const USB_SUPERSPEED_VR_MAX_BITRATE_KBPS: u32 = 600_000;
 /// Configurable desktop-over-TCP ceiling, not a network or encoder guarantee.
 pub const MAX_DESKTOP_BITRATE_KBPS: u32 = 1_000_000;
 pub const DESKTOP_UNLOCKED_MAX_KBPS: u32 = 300_000;
@@ -8082,21 +8226,41 @@ mod refresh_cap_tests {
         assert_eq!(cfg.wireless_vr_initial_kbps(), 970_000);
         cfg.p4u_tcp_max_bitrate_kbps = 912_345;
         assert_eq!(cfg.wireless_vr_initial_kbps(), 912_345);
-        assert_eq!(cfg.vr_eye_rates(true, false), (456_172, 485_000));
-        assert_eq!(cfg.vr_eye_rates(true, true), (485_000, 485_000));
+        assert_eq!(cfg.vr_eye_rates(true, None), (456_172, 485_000));
+        assert_eq!(cfg.vr_eye_rates(true, Some(UsbLinkSpeed::SuperSpeed)), (75_000, 150_000));
     }
 
     #[test]
     fn vr_bitrate_startup_cap_is_specific_to_fixed_aadt_tcp() {
         let mut cfg = ServerConfig::default();
         assert!(cfg.auto_bitrate);
-        assert_eq!(cfg.vr_eye_rates(true, false), (60_000, 100_000));
-        assert_eq!(cfg.vr_eye_rates(true, true), (100_000, 100_000));
-        assert_eq!(cfg.vr_eye_rates(false, false), (100_000, 100_000));
+        assert_eq!(cfg.vr_eye_rates(true, None), (60_000, 100_000));
+        assert_eq!(cfg.vr_eye_rates(true, Some(UsbLinkSpeed::SuperSpeed)), (75_000, 100_000));
+        assert_eq!(cfg.vr_eye_rates(false, None), (100_000, 100_000));
         cfg.vr_bitrate_kbps = 70_000;
-        assert_eq!(cfg.vr_eye_rates(true, false), (35_000, 35_000));
+        assert_eq!(cfg.vr_eye_rates(true, None), (35_000, 35_000));
         cfg.vr_bitrate_kbps = u32::MAX;
-        assert_eq!(cfg.vr_eye_rates(true, false), (60_000, 600_000));
+        assert_eq!(cfg.vr_eye_rates(true, None), (60_000, 600_000));
+    }
+
+    #[test]
+    fn usb_vr_bitrate_protection_caps_by_link_speed_and_headset() {
+        let mut cfg = ServerConfig {
+            vr_bitrate_kbps: 1_000_000,
+            p4u_tcp_max_bitrate_kbps: 100_000,
+            ..Default::default()
+        };
+        assert_eq!(cfg.vr_eye_rates(true, Some(UsbLinkSpeed::HighSpeed)), (20_000, 40_000));
+        assert_eq!(cfg.vr_eye_rates(false, Some(UsbLinkSpeed::HighSpeed)), (20_000, 40_000));
+        assert_eq!(cfg.vr_eye_rates(true, Some(UsbLinkSpeed::Unknown)), (20_000, 40_000));
+        assert_eq!(cfg.vr_eye_rates(false, Some(UsbLinkSpeed::Unknown)), (20_000, 40_000));
+        assert_eq!(cfg.vr_eye_rates(true, Some(UsbLinkSpeed::SuperSpeed)), (75_000, 150_000));
+        assert_eq!(cfg.vr_eye_rates(false, Some(UsbLinkSpeed::SuperSpeed)), (300_000, 300_000));
+        // Lower user bitrate stays respected without applying the Wi-Fi initial limit.
+        cfg.vr_bitrate_kbps = 30_000;
+        cfg.p4u_tcp_max_bitrate_kbps = 20_000;
+        assert_eq!(cfg.vr_eye_rates(true, Some(UsbLinkSpeed::HighSpeed)), (15_000, 15_000));
+        assert_eq!(cfg.vr_eye_rates(true, Some(UsbLinkSpeed::SuperSpeed)), (15_000, 15_000));
     }
 
     pub(super) async fn loopback_stereo() -> (PeerSession, tokio::net::TcpStream, mpsc::Receiver<TransportPacket>) {
@@ -8413,6 +8577,63 @@ mod refresh_cap_tests {
         assert_eq!(s.desktop_video_streams["3"].stream_id, stream);
         assert_eq!(s.active_desktop.len(), 3);
         s.stop_desktop_streaming();
+    }
+
+    #[tokio::test]
+    async fn desktop_undef_correlated_ack_works_over_usb() {
+        let make_usb_session = || {
+            let (ctrl, requests) = mpsc::channel(10);
+            let (video, _rx) = mpsc::channel(2);
+            let sender = PeerSender::new(ctrl, video, "usb".into(), true);
+            let mut s = PeerSession::new(ServerConfig::default(), sender, VrTrackingHub::new());
+            s.cfg.app_version_name = Some("10.6.7".into());
+            s.cfg.capture_source = crate::media::encoder::CaptureSource::TestPattern;
+            s.remote_switch_channel = Some(1);
+            s.app_connected = true;
+            s.cfg.audio_keep_pc_output = true;
+            s.cfg.audio_keep_pc_mic = true;
+            s.active_audio_streams.push(Default::default());
+            s.displays.push(DisplayInfo {
+                display_id: "2".into(),
+                display_name: "eDP-1".into(),
+                connected: true,
+                display_type: DisplayType::KDisplayTypePhysical as i32,
+                ..Default::default()
+            });
+            (s, requests)
+        };
+        let req = StartDisplayStreamingRequest {
+            request_id: "usb-2".into(),
+            streaming_params: vec![DisplayStreamingParam {
+                display_id: "2".into(),
+                frame_rate: 60,
+                bitrate_kbps: 9216,
+                resolution: Some(Resolution { width: 1728., height: 1080., scale: 1.0 }),
+                ..Default::default()
+            }],
+        };
+        let kind = event_types::START_DISPLAY_STREAMING_REQ;
+
+        let (mut s, _requests) = make_usb_session();
+        s.handle_pico_connect_event(make_event_message(kind, &req), None, 1).await.unwrap();
+        let mut ack = desktop_ack(&s);
+        ack.content_type = 0;
+        ack.result = None;
+        deliver_ack(&mut s, &ack).await;
+        assert!(s.pending_desktop.is_none());
+        assert!(s.active_desktop.contains_key("2"));
+        assert!(s.desktop_demands.contains_key("2"));
+        s.stop_desktop_streaming();
+
+        // A negative result must still be rejected even when correlated over USB.
+        let (mut s, _requests) = make_usb_session();
+        s.handle_pico_connect_event(make_event_message(kind, &req), None, 1).await.unwrap();
+        let mut rejected = desktop_ack(&s);
+        rejected.content_type = 0;
+        rejected.result = err_result(-1, "rejected");
+        deliver_ack(&mut s, &rejected).await;
+        assert!(s.pending_desktop.is_none());
+        assert!(!s.active_desktop.contains_key("2"));
     }
 
     async fn start_burst(s: &mut PeerSession) {

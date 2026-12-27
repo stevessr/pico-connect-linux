@@ -53,6 +53,21 @@ unsafe extern "C" {
         modifier: u64,
         error: *mut c_char,
     ) -> i32;
+    fn pico_qsv_bind_slot_crop(
+        s: *mut c_void,
+        slot: i32,
+        fd: i32,
+        w: u32,
+        h: u32,
+        stride: u32,
+        drm: u32,
+        modifier: u64,
+        src_x: u32,
+        src_y: u32,
+        src_w: u32,
+        src_h: u32,
+        error: *mut c_char,
+    ) -> i32;
     fn pico_qsv_vpp(s: *mut c_void, slot: i32, error: *mut c_char) -> *mut c_void;
     fn pico_qsv_surface_free(surface: *mut c_void);
     fn pico_qsv_encode(
@@ -279,7 +294,93 @@ pub(crate) struct VrQsv(Encoder);
 impl VrQsv {
     pub(crate) fn open(cfg: &VideoEncoderConfig) -> Result<Self> {
         ensure!((500..=1_000_000).contains(&cfg.bitrate_kbps), "invalid VR QSV rate");
+        if low_power_enabled(cfg) {
+            match Encoder::open_at_rate(cfg, 0, 0, true, 0, cfg.bitrate_kbps) {
+                Ok(enc) => return Ok(Self(enc)),
+                Err(err) => {
+                    debug!(%err, "VR QSV low_power unavailable; retrying standard QSV");
+                }
+            }
+        }
         Encoder::open_at_rate(cfg, 0, 0, false, 0, cfg.bitrate_kbps).map(Self)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bind_dmabuf_slot(
+        &mut self,
+        slot: usize,
+        fd: std::os::fd::RawFd,
+        width: u32,
+        height: u32,
+        stride: u32,
+        drm_fourcc: u32,
+        modifier: u64,
+        crop: (u32, u32, u32, u32),
+    ) -> Result<()> {
+        ensure!(slot < 2, "invalid QSV slot");
+        let mut error = [0; 256];
+        let rc = unsafe {
+            pico_qsv_bind_slot_crop(
+                self.0.raw,
+                slot as i32,
+                fd,
+                width,
+                height,
+                stride,
+                drm_fourcc,
+                modifier,
+                crop.0,
+                crop.1,
+                crop.2,
+                crop.3,
+                error.as_mut_ptr(),
+            )
+        };
+        ensure!(
+            rc == 0,
+            "{}",
+            unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
+        );
+        self.0.inputs[slot] = None;
+        Ok(())
+    }
+
+    pub(crate) fn encode_dmabuf_slot(
+        &mut self,
+        slot: usize,
+        idr: bool,
+        on_vpp_done: impl FnOnce(),
+    ) -> Result<Option<(i64, &[u8])>> {
+        ensure!(slot < 2, "invalid QSV slot");
+        let mut error = [0; 256];
+        let raw_surface = unsafe { pico_qsv_vpp(self.0.raw, slot as i32, error.as_mut_ptr()) };
+        ensure!(
+            !raw_surface.is_null(),
+            "{}",
+            unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
+        );
+        let surface = QsvSurface(raw_surface);
+        // Fence Intel VA VPP reads of the shared DMA-BUF slot before releasing the lease.
+        self.0.sync_slot(slot)?;
+        on_vpp_done();
+        let mut data = std::ptr::null();
+        let mut pts = -1;
+        let n = unsafe {
+            pico_qsv_encode(
+                self.0.raw,
+                surface.into_raw(),
+                i32::from(idr),
+                &mut data,
+                &mut pts,
+                error.as_mut_ptr(),
+            )
+        };
+        ensure!(n >= 0, "{}", unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy());
+        if n == 0 {
+            return Ok(None);
+        }
+        ensure!(!data.is_null() && n <= 16 * 1024 * 1024 && pts >= 0, "invalid VR QSV packet");
+        Ok(Some((pts, unsafe { std::slice::from_raw_parts(data, n as usize) })))
     }
 
     pub(crate) fn encode(&mut self, rgb: &[u8], idr: bool) -> Result<Option<(i64, &[u8])>> {
@@ -648,7 +749,13 @@ fn prefer_low_power(cfg: &VideoEncoderConfig) -> bool {
 }
 
 fn low_power_enabled(cfg: &VideoEncoderConfig) -> bool {
-    prefer_low_power(cfg) && std::env::var_os("PICO_QSV_LOW_POWER").is_none_or(|v| v != "0")
+    if !prefer_low_power(cfg) {
+        return false;
+    }
+    match std::env::var_os("PICO_QSV_LOW_POWER") {
+        Some(v) => v != "0",
+        None => cfg.qsv_low_power,
+    }
 }
 
 fn tile_cols_for(
@@ -1583,6 +1690,18 @@ mod tests {
         cfg.codec = VideoCodecType::KH264;
         assert!(prefer_low_power(&cfg));
         assert_eq!(tile_cols_for(&cfg, 0, true, 2, 1), 0);
+
+        if std::env::var_os("PICO_QSV_LOW_POWER").is_none() {
+            cfg.codec = VideoCodecType::KH265;
+            cfg.qsv_low_power = true;
+            assert!(low_power_enabled(&cfg));
+            assert_eq!(fast_mode_for(&cfg, 0, 1).low_power, true);
+            cfg.qsv_low_power = false;
+            assert!(!low_power_enabled(&cfg));
+            let mode = fast_mode_for(&cfg, 0, 1);
+            assert!(!mode.low_power);
+            assert_eq!(mode.tile_cols, 0);
+        }
     }
 
     #[test]
@@ -2289,6 +2408,74 @@ mod tests {
             }
         }
         Ok(())
+    }
+    #[test]
+    #[ignore = "requires an Intel GPU with two HEVC Main QSV sessions"]
+    fn live_native_vr_qsv_dmabuf_stereo() {
+        use super::super::gbm::{DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, GbmDevice};
+        use crate::media::encoder::EncoderBackend;
+        use std::os::fd::AsRawFd;
+
+        let (_, device) = crate::media::gpu::resolve_gpu(EncoderBackend::Qsv, None).unwrap();
+        let node = device.as_deref().unwrap();
+        let cfg = VideoEncoderConfig {
+            backend: EncoderBackend::Qsv,
+            device: device.clone(),
+            codec: VideoCodecType::KH265,
+            width: 1472,
+            height: 1472,
+            fps: 90,
+            bitrate_kbps: 30_000,
+            ..Default::default()
+        };
+
+        let gbm = GbmDevice::open_path(node).unwrap();
+        let bos = [0, 1].map(|_| gbm.alloc_linear(2944, 1472, DRM_FORMAT_ABGR8888).unwrap());
+        let mut eyes = [0, 1].map(|_| VrQsv::open(&cfg).unwrap());
+        for (eye, encoder) in eyes.iter_mut().enumerate() {
+            let crop = if eye == 0 {
+                (0, 0, 1472, 1472)
+            } else {
+                (1472, 0, 1472, 1472)
+            };
+            for (slot, bo) in bos.iter().enumerate() {
+                encoder
+                    .bind_dmabuf_slot(
+                        slot,
+                        bo.fd.as_raw_fd(),
+                        2944,
+                        1472,
+                        bo.stride,
+                        DRM_FORMAT_ABGR8888,
+                        DRM_FORMAT_MOD_LINEAR,
+                        crop,
+                    )
+                    .unwrap();
+            }
+        }
+        let mut next = [0; 2];
+        let mut vpp_releases = 0usize;
+        for i in 0..16 {
+            let slot = i & 1;
+            let idr = i == 0 || i == 4;
+            for (eye, encoder) in eyes.iter_mut().enumerate() {
+                if let Some((pts, au)) = encoder
+                    .encode_dmabuf_slot(slot, idr, || vpp_releases += 1)
+                    .unwrap()
+                {
+                    assert_eq!(pts, next[eye]);
+                    if pts == 0 || pts == 4 {
+                        assert!(crate::media::encoder::is_vr_keyframe_au(cfg.codec, au));
+                    }
+                    next[eye] += 1;
+                }
+            }
+        }
+        assert_eq!(vpp_releases, 32);
+        assert!(
+            next.iter().all(|n| *n >= 9),
+            "excessive buffering: {next:?}"
+        );
     }
 }
 

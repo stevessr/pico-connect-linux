@@ -56,6 +56,7 @@ pub struct Settings {
     pub desktop_clipboard: bool,
     pub desktop_hdr: DesktopHdr,
     pub nvenc_vulkan_fallback: bool,
+    pub qsv_low_power: bool,
     pub qsv_color: pico_connect_linux::media::encoder::QsvColor,
     #[serde(alias = "desktop_bitrate_max_kbps")]
     pub desktop_bitrate_kbps: u32,
@@ -161,6 +162,7 @@ impl Settings {
             desktop_clipboard: c.desktop_clipboard,
             desktop_hdr: c.desktop_hdr,
             nvenc_vulkan_fallback: c.nvenc_vulkan_fallback,
+            qsv_low_power: c.qsv_low_power,
             qsv_color: c.qsv_color,
             desktop_bitrate_kbps: c.desktop_bitrate_kbps,
             desktop_bitrate_unlock: c.desktop_bitrate_unlock,
@@ -261,6 +263,7 @@ impl Settings {
             ..self.desktop_hdr.sanitized()
         };
         c.nvenc_vulkan_fallback = self.nvenc_vulkan_fallback;
+        c.qsv_low_power = self.qsv_low_power;
         c.qsv_color = self.qsv_color;
         c.desktop_budget = self.desktop_budget.clone();
         c.desktop_budget.normalize();
@@ -371,6 +374,7 @@ mod tests {
     fn round_trips_through_json() {
         let s = Settings {
             nvenc_vulkan_fallback: false,
+            qsv_low_power: false,
             protocol: ProtocolMode::Connect10,
             desktop_clipboard: true,
             edge: PchEdge::Left,
@@ -408,6 +412,7 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"vr_fps": 120, "future_option": 1}"#).unwrap();
         assert_eq!(s.vr_fps, 120);
         assert!(s.nvenc_vulkan_fallback);
+        assert!(s.qsv_low_power);
         assert_eq!(s.qsv_color, Default::default());
         assert!(s.auto_bitrate);
         assert!(!serde_json::from_str::<Settings>(r#"{"auto_bitrate":false}"#).unwrap().auto_bitrate);

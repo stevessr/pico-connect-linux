@@ -39,6 +39,7 @@ impl Gui {
             || c.display_encoders != base.display_encoders
             || c.vr_encoder != base.vr_encoder
             || c.nvenc_vulkan_fallback != base.nvenc_vulkan_fallback
+            || c.qsv_low_power != base.qsv_low_power
             || c.qsv_color != base.qsv_color
             || c.package_type as i32 != base.package_type
             || c.experimental_1067_dynamic_extension != base.experimental_1067_dynamic_extension

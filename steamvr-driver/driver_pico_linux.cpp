@@ -57,7 +57,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <cerrno>
 #include <fcntl.h>
+#include <poll.h>
+#include <drm/drm_fourcc.h>
 #include <mutex>
 #include <string>
 #include <span>
@@ -77,6 +80,11 @@ constexpr uint32_t kBridgeMagic = 0x5049434Fu; // "PICO"
 constexpr uint32_t kBridgeVersion = 10u;
 constexpr uint32_t kShmMagic = 0x50564B46u;    // "PVKF"
 constexpr uint32_t kEncodedMagic = 0x50454E43u; // "PENC"
+constexpr uint32_t kDmabufInitMagic = 0x50444D49u;  // "PDMI"
+constexpr uint32_t kDmabufFrameMagic = 0x50444D46u; // "PDMF"
+constexpr uint32_t kDmabufAckMagic = 0x50444D41u;   // "PDMA"
+constexpr uint32_t kDmabufProtocolVersion = 1u;
+constexpr uint32_t kDmabufSlots = 2u;
 constexpr size_t kShmHeaderSize = 128;
 // 256 MiB stereo RGBA8 SHM slot (supports up to 5792x5792 per eye raw, plus GPU blit-downscale
 // for even higher 6xxx/8xxx SteamVR supersampled swapchains without ever dropping frames).
@@ -240,9 +248,69 @@ struct ShmFrameHeader {
     int64_t timestamp_ns;
     float left_gaze[2];
     float right_gaze[2];
-    uint8_t reserved[72];
+    float pose_rot[4];
+    float pose_pos[3];
+    uint32_t pose_flags; // bit 0 = render-time pose valid
+    int64_t pose_ts_ns;
+    uint8_t reserved[32];
 };
 static_assert(sizeof(ShmFrameHeader) == kShmHeaderSize, "ShmFrameHeader must be 128 bytes");
+static_assert(offsetof(ShmFrameHeader, pose_rot) == 56, "ShmFrameHeader pose_rot offset");
+static_assert(offsetof(ShmFrameHeader, pose_pos) == 72, "ShmFrameHeader pose_pos offset");
+static_assert(offsetof(ShmFrameHeader, pose_flags) == 84, "ShmFrameHeader pose_flags offset");
+static_assert(offsetof(ShmFrameHeader, pose_ts_ns) == 88, "ShmFrameHeader pose_ts_ns offset");
+
+// Must match `DmabufInitPacket`, `DmabufFramePacket`, `DmabufAckPacket` in `src/vr/steamvr_bridge.rs`.
+struct DmabufInitPacket {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t generation;
+    uint32_t slot_count;
+    uint32_t width;
+    uint32_t height;
+    uint32_t drm_fourcc;
+    uint32_t pad;
+    uint64_t modifier;
+    uint32_t strides[2];
+    uint32_t sizes[2];
+};
+static_assert(sizeof(DmabufInitPacket) == 56, "DmabufInitPacket must be 56 bytes");
+static_assert(offsetof(DmabufInitPacket, modifier) == 32, "DmabufInitPacket modifier offset");
+static_assert(offsetof(DmabufInitPacket, strides) == 40, "DmabufInitPacket strides offset");
+static_assert(offsetof(DmabufInitPacket, sizes) == 48, "DmabufInitPacket sizes offset");
+
+struct DmabufFramePacket {
+    uint32_t magic;
+    uint32_t generation;
+    uint32_t slot;
+    uint32_t frame_index;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pose_flags;
+    uint32_t pad;
+    float pose_rot[4];
+    float pose_pos[3];
+    float pad2;
+    float left_gaze[2];
+    float right_gaze[2];
+    int64_t pose_ts_ns;
+    int64_t capture_ts_ns;
+};
+static_assert(sizeof(DmabufFramePacket) == 96, "DmabufFramePacket must be 96 bytes");
+static_assert(offsetof(DmabufFramePacket, pose_rot) == 32, "DmabufFramePacket pose_rot offset");
+static_assert(offsetof(DmabufFramePacket, pose_pos) == 48, "DmabufFramePacket pose_pos offset");
+static_assert(offsetof(DmabufFramePacket, left_gaze) == 64, "DmabufFramePacket left_gaze offset");
+static_assert(offsetof(DmabufFramePacket, right_gaze) == 72, "DmabufFramePacket right_gaze offset");
+static_assert(offsetof(DmabufFramePacket, pose_ts_ns) == 80, "DmabufFramePacket pose_ts_ns offset");
+static_assert(offsetof(DmabufFramePacket, capture_ts_ns) == 88, "DmabufFramePacket capture_ts_ns offset");
+
+struct DmabufAckPacket {
+    uint32_t magic;
+    uint32_t generation;
+    uint32_t slot;
+    uint32_t status;
+};
+static_assert(sizeof(DmabufAckPacket) == 16, "DmabufAckPacket must be 16 bytes");
 
 constexpr uint32_t kAadtHighResThreshold = 3000u;
 
@@ -316,6 +384,7 @@ std::string GetDataDir() {
 std::string GetBridgeSocketPath() { return GetDataDir() + "/vr-bridge.sock"; }
 std::string GetShmFramePath() { return GetDataDir() + "/vr-frames.shm"; }
 std::string GetEncodedSocketPath() { return GetDataDir() + "/vr-encoded.sock"; }
+std::string GetDmabufSocketPath() { return GetDataDir() + "/vr-dmabuf.sock"; }
 std::string GetDriverConfigPath() { return GetDataDir() + "/driver-config.txt"; }
 
 // Eye gaze is offered to SteamVR apps unless `PICO_STEAMVR_EYE_TRACKING=0` (read once, at HMD
@@ -972,7 +1041,13 @@ public:
             SetRefreshRate(static_cast<float>(fps));
         }
         std::lock_guard<std::mutex> lk(dp_meta_mu_);
+        const uint32_t prev_codec = enc_codec_;
         enc_codec_ = enc_codec;
+        if (prev_codec == 0 && enc_codec != 0) {
+            dmabuf_reset_pending_.store(true, std::memory_order_release);
+        } else if (prev_codec != 0 && enc_codec == 0) {
+            dmabuf_reset_pending_.store(true, std::memory_order_release);
+        }
         // 0 = ET-AADT + Fixed Curve 1 (20.6.7+), 1 = Fixed-AADT Curve 1/2 (10.6.6 / PICO 4 Ultra), 2 = plain copy
         enc_aadt_mode_ = (aadt_mode <= 2u) ? aadt_mode : 0u;
         if (enc_bitrate_kbps >= 2000) enc_bitrate_kbps_ = enc_bitrate_kbps;
@@ -1907,7 +1982,6 @@ public:
 
 private:
     static constexpr int kGuardSleepMs = 4;
-    static constexpr double kJobAgeLimitFrames = 1.5;
     static constexpr auto kVsyncRunningStart = std::chrono::microseconds(2000);
 
     static constexpr uint32_t kMaxStreamLayers = pico_dp::LinuxDpDirectOutput::kMaxDpLayers;
@@ -2477,8 +2551,7 @@ private:
             }
 
             const auto interval = GetVsyncInterval();
-            const auto age_limit = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::duration<double, std::nano>(interval.count() * kJobAgeLimitFrames));
+            const auto age_limit = pico_nv12::FrameAgeBudget::WriterWait(interval);
             const auto age_deadline = job.enqueue_tp + age_limit;
             if (std::chrono::steady_clock::now() >= age_deadline) {
                 CloseWaitFds(job.wait_fds);
@@ -2938,8 +3011,6 @@ private:
             use_aadt = (aadt_layer_cnt > 0);
         }
         const bool use_nvenc = try_nvenc && (use_fused || use_aadt || direct_eye_copy);
-        if (!use_nvenc && !shm_ptr_) return false;
-
         const bool need_blit =
             !use_fused && !use_aadt && !direct_eye_copy &&
             (same_image || resized ||
@@ -2956,23 +3027,62 @@ private:
             return false;
         }
 
+        if (dmabuf_reset_pending_.exchange(false, std::memory_order_acq_rel)) {
+            CloseDmabufSocketLocked();
+            dmabuf_rejected_ = false;
+        }
+        const bool dmabuf_is_bgra = !use_aadt && !use_blit && IsBgraFormat(tl->format);
+        bool use_dmabuf = false;
+        uint32_t dmabuf_slot = 0;
+        if (!use_nvenc && TryConnectDmabufSocketLocked() && DrainDmabufAcksLocked() &&
+            EnsureDmabufExportLocked(total_w, eye_h, dmabuf_is_bgra) &&
+            (dmabuf_sent_init_ || SendDmabufInitLocked())) {
+            if (!dmabuf_slot_busy_[dmabuf_next_slot_]) {
+                dmabuf_slot = dmabuf_next_slot_;
+                use_dmabuf = true;
+            } else if (!dmabuf_slot_busy_[1u - dmabuf_next_slot_]) {
+                dmabuf_slot = 1u - dmabuf_next_slot_;
+                use_dmabuf = true;
+            } else {
+                // Both DMA-BUF slots are still in use by VA VPP; wait at most 2ms.
+                struct pollfd pfd{};
+                pfd.fd = dmabuf_sock_;
+                pfd.events = POLLIN;
+                const int pr = ::poll(&pfd, 1, 2);
+                if (pr > 0 && DrainDmabufAcksLocked()) {
+                    if (!dmabuf_slot_busy_[dmabuf_next_slot_]) {
+                        dmabuf_slot = dmabuf_next_slot_;
+                        use_dmabuf = true;
+                    } else if (!dmabuf_slot_busy_[1u - dmabuf_next_slot_]) {
+                        dmabuf_slot = 1u - dmabuf_next_slot_;
+                        use_dmabuf = true;
+                    }
+                }
+                if (!use_dmabuf && dmabuf_sock_ >= 0) {
+                    return false; // Drop cleanly instead of stalling vrcompositor
+                }
+            }
+        }
+        if (!use_nvenc && !use_dmabuf && !shm_ptr_) return false;
+
         if (!logged_first_present_) {
             logged_first_present_ = true;
             if (auto* log = vr::VRDriverLog()) {
-                char msg[384];
+                char msg[416];
                 std::snprintf(
                     msg, sizeof(msg),
-                    "[pico_linux] Present first frame: tl=%ux%u(fmt=%d) tr=%ux%u render=%ux%u eye=%ux%u aadt=%d(large=%d) aadt_mode=%u nvenc=%d(codec=%u,%ukbps) blit=%d direct_copy=%d fused_nv12=%d fused_layers=%u raw_gazeL=[%.3f,%.3f] raw_gazeR=[%.3f,%.3f]\n",
+                    "[pico_linux] Present first frame: tl=%ux%u(fmt=%d) tr=%ux%u render=%ux%u eye=%ux%u aadt=%d(large=%d) aadt_mode=%u nvenc=%d(codec=%u,%ukbps) dmabuf=%d blit=%d direct_copy=%d fused_nv12=%d fused_layers=%u raw_gazeL=[%.3f,%.3f] raw_gazeR=[%.3f,%.3f]\n",
                     tl->width, tl->height, static_cast<int>(tl->format),
                     tr->width, tr->height, render_w, render_h, eye_w, eye_h,
                     use_aadt ? 1 : 0, aadt_large ? 1 : 0, aadt_mode,
-                    use_nvenc ? 1 : 0, cur_enc_codec, cur_enc_bitrate_kbps, use_blit ? 1 : 0,
+                    use_nvenc ? 1 : 0, cur_enc_codec, cur_enc_bitrate_kbps,
+                    use_dmabuf ? 1 : 0, use_blit ? 1 : 0,
                     direct_eye_copy ? 1 : 0, use_fused ? 1 : 0, use_fused ? resolved_cnt : 0u,
                     cur_meta_l.gaze[0], cur_meta_l.gaze[1], cur_meta_r.gaze[0], cur_meta_r.gaze[1]);
                 log->Log(msg);
             }
         }
-        if (!use_nvenc && !EnsureStagingLocked(bytes)) return false;
+        if (!use_nvenc && !use_dmabuf && !EnsureStagingLocked(bytes)) return false;
 
         if (use_aadt) {
             VkDescriptorImageInfo dii[kMaxStreamLayers * 2u]{};
@@ -3277,14 +3387,48 @@ private:
             pfn_cmd_end_rp_(cmd_buf_);
 
             // RenderPass finalLayout is VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL (with external subpass dep)
-            VkBufferImageCopy reg{};
-            reg.bufferOffset = 0;
-            reg.bufferRowLength = res_w;
-            reg.bufferImageHeight = res_h;
-            reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            reg.imageExtent = {res_w, res_h, 1};
-            pfn_cmd_copy_img_to_buf_(cmd_buf_, resolve_img_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                     use_nvenc ? nvenc_export_buf_ : staging_buf_, 1, &reg);
+            if (use_dmabuf) {
+                VkImageMemoryBarrier to_dst{};
+                to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                to_dst.srcAccessMask = 0;
+                to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                to_dst.image = dmabuf_imgs_[dmabuf_slot];
+                to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
+                VkImageCopy copy{};
+                copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                copy.extent = {res_w, res_h, 1};
+                pfn_cmd_copy_img_(cmd_buf_, resolve_img_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                  dmabuf_imgs_[dmabuf_slot], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                  1, &copy);
+                VkImageMemoryBarrier release{};
+                release.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                release.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                release.dstAccessMask = 0;
+                release.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                release.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                release.srcQueueFamilyIndex = queue_family_;
+                release.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+                release.image = dmabuf_imgs_[dmabuf_slot];
+                release.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &release);
+            } else {
+                VkBufferImageCopy reg{};
+                reg.bufferOffset = 0;
+                reg.bufferRowLength = res_w;
+                reg.bufferImageHeight = res_h;
+                reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                reg.imageExtent = {res_w, res_h, 1};
+                pfn_cmd_copy_img_to_buf_(cmd_buf_, resolve_img_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                         use_nvenc ? nvenc_export_buf_ : staging_buf_, 1, &reg);
+            }
             out_shm_format = 1u; // resolve_img_ is VK_FORMAT_R8G8B8A8_SRGB
         } else if (use_blit) {
             VkImageMemoryBarrier res_to_dst{};
@@ -3346,30 +3490,103 @@ private:
             pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &res_to_src);
 
-            VkBufferImageCopy reg{};
-            reg.bufferOffset = 0;
-            reg.bufferRowLength = total_w;
-            reg.bufferImageHeight = eye_h;
-            reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            reg.imageExtent = {total_w, eye_h, 1};
-            pfn_cmd_copy_img_to_buf_(cmd_buf_, resolve_img_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                     staging_buf_, 1, &reg);
+            if (use_dmabuf) {
+                VkImageMemoryBarrier to_dst{};
+                to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                to_dst.srcAccessMask = 0;
+                to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                to_dst.image = dmabuf_imgs_[dmabuf_slot];
+                to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
+                VkImageCopy copy{};
+                copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                copy.extent = {total_w, eye_h, 1};
+                pfn_cmd_copy_img_(cmd_buf_, resolve_img_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                  dmabuf_imgs_[dmabuf_slot], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                  1, &copy);
+                VkImageMemoryBarrier release{};
+                release.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                release.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                release.dstAccessMask = 0;
+                release.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                release.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                release.srcQueueFamilyIndex = queue_family_;
+                release.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+                release.image = dmabuf_imgs_[dmabuf_slot];
+                release.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &release);
+            } else {
+                VkBufferImageCopy reg{};
+                reg.bufferOffset = 0;
+                reg.bufferRowLength = total_w;
+                reg.bufferImageHeight = eye_h;
+                reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                reg.imageExtent = {total_w, eye_h, 1};
+                pfn_cmd_copy_img_to_buf_(cmd_buf_, resolve_img_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                         staging_buf_, 1, &reg);
+            }
             out_shm_format = 1u;
         } else {
             // Direct 4-BPP copy: Left eye to [0..eye_w) and Right eye to [eye_w..2*eye_w)
-            VkBufferImageCopy reg_l{};
-            reg_l.bufferOffset = 0;
-            reg_l.bufferRowLength = total_w;
-            reg_l.bufferImageHeight = eye_h;
-            reg_l.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            reg_l.imageExtent = {eye_w, eye_h, 1};
-            pfn_cmd_copy_img_to_buf_(cmd_buf_, tl->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                     staging_buf_, 1, &reg_l);
+            if (use_dmabuf) {
+                VkImageMemoryBarrier to_dst{};
+                to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                to_dst.srcAccessMask = 0;
+                to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                to_dst.image = dmabuf_imgs_[dmabuf_slot];
+                to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
+                VkImageCopy copy_l{};
+                copy_l.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                copy_l.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                copy_l.extent = {eye_w, eye_h, 1};
+                pfn_cmd_copy_img_(cmd_buf_, tl->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                  dmabuf_imgs_[dmabuf_slot], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                  1, &copy_l);
+                VkImageCopy copy_r = copy_l;
+                copy_r.dstOffset = {static_cast<int32_t>(eye_w), 0, 0};
+                pfn_cmd_copy_img_(cmd_buf_, tr->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                  dmabuf_imgs_[dmabuf_slot], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                  1, &copy_r);
+                VkImageMemoryBarrier release{};
+                release.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                release.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                release.dstAccessMask = 0;
+                release.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                release.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                release.srcQueueFamilyIndex = queue_family_;
+                release.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+                release.image = dmabuf_imgs_[dmabuf_slot];
+                release.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &release);
+            } else {
+                VkBufferImageCopy reg_l{};
+                reg_l.bufferOffset = 0;
+                reg_l.bufferRowLength = total_w;
+                reg_l.bufferImageHeight = eye_h;
+                reg_l.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                reg_l.imageExtent = {eye_w, eye_h, 1};
+                pfn_cmd_copy_img_to_buf_(cmd_buf_, tl->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                         staging_buf_, 1, &reg_l);
 
-            VkBufferImageCopy reg_r = reg_l;
-            reg_r.bufferOffset = static_cast<VkDeviceSize>(eye_w) * 4;
-            pfn_cmd_copy_img_to_buf_(cmd_buf_, tr->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                     staging_buf_, 1, &reg_r);
+                VkBufferImageCopy reg_r = reg_l;
+                reg_r.bufferOffset = static_cast<VkDeviceSize>(eye_w) * 4;
+                pfn_cmd_copy_img_to_buf_(cmd_buf_, tr->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                         staging_buf_, 1, &reg_r);
+            }
             out_shm_format = IsBgraFormat(tl->format) ? 2u : 1u;
         }
 
@@ -3534,10 +3751,56 @@ private:
             return result==EncodeFrameResult::Encoded;
         }
 
+        if (use_dmabuf) {
+            const float q2 = job.pose_rot[0] * job.pose_rot[0] + job.pose_rot[1] * job.pose_rot[1] +
+                             job.pose_rot[2] * job.pose_rot[2] + job.pose_rot[3] * job.pose_rot[3];
+            const bool pose_ok = std::isfinite(q2) && q2 > 0.5f && q2 < 1.5f &&
+                                 std::isfinite(job.pose_pos[0]) && std::isfinite(job.pose_pos[1]) &&
+                                 std::isfinite(job.pose_pos[2]);
+            DmabufFramePacket pkt{};
+            pkt.magic = kDmabufFrameMagic;
+            pkt.generation = dmabuf_gen_;
+            pkt.slot = dmabuf_slot;
+            pkt.frame_index = ++dmabuf_frame_index_;
+            if (pkt.frame_index == 0) pkt.frame_index = ++dmabuf_frame_index_;
+            pkt.width = total_w;
+            pkt.height = eye_h;
+            pkt.pose_flags = pose_ok ? 1u : 0u;
+            for (int i = 0; i < 4; ++i) pkt.pose_rot[i] = job.pose_rot[i];
+            for (int i = 0; i < 3; ++i) pkt.pose_pos[i] = job.pose_pos[i];
+            pkt.left_gaze[0] = used_gaze_l[0];
+            pkt.left_gaze[1] = used_gaze_l[1];
+            pkt.right_gaze[0] = used_gaze_r[0];
+            pkt.right_gaze[1] = used_gaze_r[1];
+            pkt.pose_ts_ns = job.pose_ts_ns;
+            pkt.capture_ts_ns = cap_ns;
+            const ssize_t sent = ::send(dmabuf_sock_, &pkt, sizeof(pkt), MSG_NOSIGNAL);
+            if (sent != static_cast<ssize_t>(sizeof(pkt))) {
+                CloseDmabufSocketLocked();
+                return false;
+            }
+            dmabuf_slot_busy_[dmabuf_slot] = true;
+            dmabuf_next_slot_ = 1u - dmabuf_slot;
+            if (out_aadt_us) *out_aadt_us = vk_aadt_us;
+            if (out_nvenc_us) *out_nvenc_us = 0;
+            if (timing_log_count_ < 5) {
+                ++timing_log_count_;
+                if (auto* log = vr::VRDriverLog()) {
+                    char msg[192];
+                    std::snprintf(msg, sizeof(msg),
+                                  "[pico_linux] Present DMA-BUF timing #%u: gpu_wait=%lldus slot=%u %ux%u\n",
+                                  timing_log_count_, static_cast<long long>(vk_aadt_us),
+                                  dmabuf_slot, total_w, eye_h);
+                    log->Log(msg);
+                }
+            }
+            return true;
+        }
+
         // Fallback SHM path (non-NVIDIA GPUs)
         auto* hdr = reinterpret_cast<ShmFrameHeader*>(shm_ptr_);
         hdr->magic = kShmMagic;
-        hdr->version = 1;
+        hdr->version = 2;
         uint64_t seq = (hdr->seq.load(std::memory_order_relaxed) + 1ULL) & ~1ULL;
         hdr->seq.store(seq + 1, std::memory_order_release); // odd = writing
         std::atomic_thread_fence(std::memory_order_release);
@@ -3550,6 +3813,15 @@ private:
         hdr->left_gaze[1] = used_gaze_l[1];
         hdr->right_gaze[0] = used_gaze_r[0];
         hdr->right_gaze[1] = used_gaze_r[1];
+        const float q2 = job.pose_rot[0] * job.pose_rot[0] + job.pose_rot[1] * job.pose_rot[1] +
+                         job.pose_rot[2] * job.pose_rot[2] + job.pose_rot[3] * job.pose_rot[3];
+        const bool pose_ok = std::isfinite(q2) && q2 > 0.5f && q2 < 1.5f &&
+                             std::isfinite(job.pose_pos[0]) && std::isfinite(job.pose_pos[1]) &&
+                             std::isfinite(job.pose_pos[2]);
+        for (int i = 0; i < 4; ++i) hdr->pose_rot[i] = job.pose_rot[i];
+        for (int i = 0; i < 3; ++i) hdr->pose_pos[i] = job.pose_pos[i];
+        hdr->pose_ts_ns = job.pose_ts_ns;
+        hdr->pose_flags = pose_ok ? 1u : 0u;
         std::memcpy(shm_ptr_ + kShmHeaderSize, staging_mapped_, bytes);
         hdr->seq.store(seq + 2, std::memory_order_release); // even = stable
         auto t_copied = std::chrono::steady_clock::now();
@@ -3766,6 +4038,7 @@ private:
                     has_ext(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME)) {
                     dev_exts.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
                     dev_exts.push_back(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+                    has_dmabuf_ext_ = true;
                     if (has_ext(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME)) {
                         dev_exts.push_back(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
                     }
@@ -3927,6 +4200,8 @@ private:
         DestroyFusedNv12Locked();
         DestroyStreamAadtLocked();
         DestroyStagingLocked();
+        DestroyDmabufExportLocked();
+        CloseDmabufSocketLocked();
         if (device_) {
             tile_cache_.Save();
             SavePipelineCacheLocked();
@@ -4796,9 +5071,301 @@ private:
         staging_size_ = 0;
     }
 
+    void CloseDmabufSocketLocked() {
+        if (dmabuf_sock_ >= 0) {
+            ::close(dmabuf_sock_);
+            dmabuf_sock_ = -1;
+        }
+        dmabuf_sent_init_ = false;
+        dmabuf_slot_busy_[0] = false;
+        dmabuf_slot_busy_[1] = false;
+    }
+
+    void DestroyDmabufExportLocked() {
+        for (uint32_t i = 0; i < kDmabufSlots; ++i) {
+            if (dmabuf_fds_[i] >= 0) {
+                ::close(dmabuf_fds_[i]);
+                dmabuf_fds_[i] = -1;
+            }
+            if (device_) {
+                if (dmabuf_imgs_[i] && pfn_destroy_image_) {
+                    pfn_destroy_image_(device_, dmabuf_imgs_[i], nullptr);
+                }
+                if (dmabuf_mems_[i] && pfn_free_mem_) {
+                    pfn_free_mem_(device_, dmabuf_mems_[i], nullptr);
+                }
+            }
+            dmabuf_imgs_[i] = VK_NULL_HANDLE;
+            dmabuf_mems_[i] = VK_NULL_HANDLE;
+            dmabuf_strides_[i] = 0;
+            dmabuf_sizes_[i] = 0;
+            dmabuf_slot_busy_[i] = false;
+        }
+        dmabuf_w_ = 0;
+        dmabuf_h_ = 0;
+        dmabuf_fourcc_ = 0;
+        dmabuf_vk_fmt_ = VK_FORMAT_UNDEFINED;
+        dmabuf_sent_init_ = false;
+    }
+
+    bool TryConnectDmabufSocketLocked() {
+        if (dmabuf_sock_ >= 0) return true;
+        if (dmabuf_vk_unsupported_ || dmabuf_rejected_) return false;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - dmabuf_last_connect_try_ < std::chrono::milliseconds(250)) return false;
+        dmabuf_last_connect_try_ = now;
+        const std::string path = GetDmabufSocketPath();
+        struct sockaddr_un addr{};
+        if (path.empty() || path.size() >= sizeof(addr.sun_path)) return false;
+        const int fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (fd < 0) return false;
+        addr.sun_family = AF_UNIX;
+        std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+        if (::connect(fd, reinterpret_cast<const struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::close(fd);
+            return false;
+        }
+        dmabuf_sock_ = fd;
+        dmabuf_sent_init_ = false;
+        dmabuf_slot_busy_[0] = false;
+        dmabuf_slot_busy_[1] = false;
+        if (auto* log = vr::VRDriverLog()) {
+            log->Log("[pico_linux] Connected to vr-dmabuf.sock for zero-copy QSV VR\n");
+        }
+        return true;
+    }
+
+    bool DrainDmabufAcksLocked() {
+        if (dmabuf_sock_ < 0) return false;
+        for (;;) {
+            DmabufAckPacket ack{};
+            const ssize_t n = ::recv(dmabuf_sock_, &ack, sizeof(ack), MSG_DONTWAIT);
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                if (errno == EINTR) continue;
+                CloseDmabufSocketLocked();
+                return false;
+            }
+            if (n == 0) {
+                CloseDmabufSocketLocked();
+                return false;
+            }
+            if (n == static_cast<ssize_t>(sizeof(ack)) && ack.magic == kDmabufAckMagic) {
+                if (ack.status != 0) {
+                    if (auto* log = vr::VRDriverLog()) {
+                        log->Log("[pico_linux] Consumer rejected DMA-BUF import; falling back to SHM\n");
+                    }
+                    dmabuf_rejected_ = true;
+                    CloseDmabufSocketLocked();
+                    return false;
+                }
+                if (ack.generation == dmabuf_gen_ && ack.slot < kDmabufSlots) {
+                    dmabuf_slot_busy_[ack.slot] = false;
+                }
+            }
+        }
+        return dmabuf_sock_ >= 0;
+    }
+
+    bool EnsureDmabufExportLocked(uint32_t w, uint32_t h, bool is_bgra) {
+        const uint32_t fourcc = is_bgra ? DRM_FORMAT_ARGB8888 : DRM_FORMAT_ABGR8888;
+        if (dmabuf_imgs_[0] && dmabuf_imgs_[1] && dmabuf_fds_[0] >= 0 && dmabuf_fds_[1] >= 0 &&
+            dmabuf_w_ == w && dmabuf_h_ == h && dmabuf_fourcc_ == fourcc) {
+            return true;
+        }
+        if (!has_dmabuf_ext_ || !pfn_get_mem_fd_ || !pfn_cmd_copy_img_ ||
+            !pfn_get_img_subres_layout_ || !pfn_create_image_ || !pfn_get_img_mem_reqs_ ||
+            !pfn_alloc_mem_ || !pfn_bind_img_mem_) {
+            dmabuf_vk_unsupported_ = true;
+            return false;
+        }
+        DestroyDmabufExportLocked();
+        ++dmabuf_gen_;
+        if (dmabuf_gen_ == 0) ++dmabuf_gen_;
+
+        const uint64_t linear_mod = DRM_FORMAT_MOD_LINEAR;
+        const VkFormat candidates[2] = {
+            is_bgra ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_R8G8B8A8_SRGB,
+            is_bgra ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM,
+        };
+        VkFormat chosen_fmt = VK_FORMAT_UNDEFINED;
+
+        for (uint32_t i = 0; i < kDmabufSlots; ++i) {
+            VkImage img = VK_NULL_HANDLE;
+            if (i == 0) {
+                for (VkFormat fmt : candidates) {
+                    VkImageDrmFormatModifierListCreateInfoEXT mlci{};
+                    mlci.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT;
+                    mlci.drmFormatModifierCount = 1;
+                    mlci.pDrmFormatModifiers = &linear_mod;
+                    VkExternalMemoryImageCreateInfo emci{};
+                    emci.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+                    emci.pNext = &mlci;
+                    emci.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                    VkImageCreateInfo ici{};
+                    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+                    ici.pNext = &emci;
+                    ici.imageType = VK_IMAGE_TYPE_2D;
+                    ici.format = fmt;
+                    ici.extent = {w, h, 1};
+                    ici.mipLevels = 1;
+                    ici.arrayLayers = 1;
+                    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+                    ici.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+                    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+                    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                    if (pfn_create_image_(device_, &ici, nullptr, &img) == VK_SUCCESS) {
+                        chosen_fmt = fmt;
+                        break;
+                    }
+                }
+            } else {
+                VkImageDrmFormatModifierListCreateInfoEXT mlci{};
+                mlci.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT;
+                mlci.drmFormatModifierCount = 1;
+                mlci.pDrmFormatModifiers = &linear_mod;
+                VkExternalMemoryImageCreateInfo emci{};
+                emci.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+                emci.pNext = &mlci;
+                emci.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                VkImageCreateInfo ici{};
+                ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+                ici.pNext = &emci;
+                ici.imageType = VK_IMAGE_TYPE_2D;
+                ici.format = chosen_fmt;
+                ici.extent = {w, h, 1};
+                ici.mipLevels = 1;
+                ici.arrayLayers = 1;
+                ici.samples = VK_SAMPLE_COUNT_1_BIT;
+                ici.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+                ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+                ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                if (pfn_create_image_(device_, &ici, nullptr, &img) != VK_SUCCESS) {
+                    img = VK_NULL_HANDLE;
+                }
+            }
+            if (!img) {
+                DestroyDmabufExportLocked();
+                dmabuf_vk_unsupported_ = true;
+                return false;
+            }
+            dmabuf_imgs_[i] = img;
+
+            VkMemoryRequirements req{};
+            pfn_get_img_mem_reqs_(device_, img, &req);
+            // CRITICAL for cross-GPU NVIDIA -> Intel PRIME: prefer coherent sysmem FIRST.
+            uint32_t mt = FindMemoryType(
+                req.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            if (mt == UINT32_MAX) {
+                mt = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            }
+            if (mt == UINT32_MAX) mt = FindMemoryType(req.memoryTypeBits, 0);
+            if (mt == UINT32_MAX || req.size > UINT32_MAX) {
+                DestroyDmabufExportLocked();
+                dmabuf_vk_unsupported_ = true;
+                return false;
+            }
+            VkMemoryDedicatedAllocateInfo dai{};
+            dai.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+            dai.image = img;
+            VkExportMemoryAllocateInfo eai{};
+            eai.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+            eai.pNext = &dai;
+            eai.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+            VkMemoryAllocateInfo mai{};
+            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            mai.pNext = &eai;
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = mt;
+            if (pfn_alloc_mem_(device_, &mai, nullptr, &dmabuf_mems_[i]) != VK_SUCCESS ||
+                pfn_bind_img_mem_(device_, img, dmabuf_mems_[i], 0) != VK_SUCCESS) {
+                DestroyDmabufExportLocked();
+                dmabuf_vk_unsupported_ = true;
+                return false;
+            }
+            VkImageSubresource sub{VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, 0, 0};
+            VkSubresourceLayout lay{};
+            pfn_get_img_subres_layout_(device_, img, &sub, &lay);
+            if (lay.offset != 0 || lay.rowPitch < static_cast<VkDeviceSize>(w) * 4u ||
+                lay.rowPitch > UINT32_MAX) {
+                DestroyDmabufExportLocked();
+                dmabuf_vk_unsupported_ = true;
+                return false;
+            }
+            VkMemoryGetFdInfoKHR gfi{};
+            gfi.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
+            gfi.memory = dmabuf_mems_[i];
+            gfi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+            int fd = -1;
+            if (pfn_get_mem_fd_(device_, &gfi, &fd) != VK_SUCCESS || fd < 0) {
+                DestroyDmabufExportLocked();
+                dmabuf_vk_unsupported_ = true;
+                return false;
+            }
+            dmabuf_fds_[i] = fd;
+            dmabuf_strides_[i] = static_cast<uint32_t>(lay.rowPitch);
+            dmabuf_sizes_[i] = static_cast<uint32_t>(req.size);
+        }
+        dmabuf_w_ = w;
+        dmabuf_h_ = h;
+        dmabuf_fourcc_ = fourcc;
+        dmabuf_vk_fmt_ = chosen_fmt;
+        dmabuf_sent_init_ = false;
+        if (auto* log = vr::VRDriverLog()) {
+            char msg[192];
+            std::snprintf(msg, sizeof(msg),
+                          "[pico_linux] Allocated DMA-BUF stereo export: %ux%u fmt=%d fourcc=0x%x pitch=%u gen=%u\n",
+                          w, h, static_cast<int>(chosen_fmt), fourcc, dmabuf_strides_[0], dmabuf_gen_);
+            log->Log(msg);
+        }
+        return true;
+    }
+
+    bool SendDmabufInitLocked() {
+        if (dmabuf_sock_ < 0 || dmabuf_fds_[0] < 0 || dmabuf_fds_[1] < 0) return false;
+        DmabufInitPacket pkt{};
+        pkt.magic = kDmabufInitMagic;
+        pkt.version = kDmabufProtocolVersion;
+        pkt.generation = dmabuf_gen_;
+        pkt.slot_count = kDmabufSlots;
+        pkt.width = dmabuf_w_;
+        pkt.height = dmabuf_h_;
+        pkt.drm_fourcc = dmabuf_fourcc_;
+        pkt.modifier = DRM_FORMAT_MOD_LINEAR;
+        pkt.strides[0] = dmabuf_strides_[0];
+        pkt.strides[1] = dmabuf_strides_[1];
+        pkt.sizes[0] = dmabuf_sizes_[0];
+        pkt.sizes[1] = dmabuf_sizes_[1];
+        struct iovec iov{};
+        iov.iov_base = &pkt;
+        iov.iov_len = sizeof(pkt);
+        alignas(struct cmsghdr) char cmsg_buf[CMSG_SPACE(sizeof(int) * kDmabufSlots)]{};
+        struct msghdr msg{};
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf;
+        msg.msg_controllen = sizeof(cmsg_buf);
+        struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        cmsg->cmsg_len = CMSG_LEN(sizeof(int) * kDmabufSlots);
+        std::memcpy(CMSG_DATA(cmsg), dmabuf_fds_, sizeof(int) * kDmabufSlots);
+        if (::sendmsg(dmabuf_sock_, &msg, MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof(pkt))) {
+            CloseDmabufSocketLocked();
+            return false;
+        }
+        dmabuf_sent_init_ = true;
+        dmabuf_slot_busy_[0] = false;
+        dmabuf_slot_busy_[1] = false;
+        return true;
+    }
+
     bool IsEncodeJobStale(const EncodeJob& job) const {
-        const auto budget=std::chrono::duration<double,std::nano>(GetVsyncInterval().count()*kJobAgeLimitFrames);
-        return std::chrono::steady_clock::now()-job.enqueue_tp>budget;
+        const auto budget = pico_nv12::FrameAgeBudget::EncodeStale(GetVsyncInterval());
+        return std::chrono::steady_clock::now() - job.enqueue_tp > budget;
     }
 
     enum class EncodeFrameResult { Skipped, Encoded, Failed };
@@ -5224,7 +5791,9 @@ private:
         LoadDev(pfn_end_cmd_buf_, "vkEndCommandBuffer");
         LoadDev(pfn_cmd_barrier_, "vkCmdPipelineBarrier");
         LoadDev(pfn_cmd_blit_img_, "vkCmdBlitImage");
+        LoadDev(pfn_cmd_copy_img_, "vkCmdCopyImage");
         LoadDev(pfn_cmd_copy_img_to_buf_, "vkCmdCopyImageToBuffer");
+        LoadDev(pfn_get_img_subres_layout_, "vkGetImageSubresourceLayout");
         LoadDev(pfn_create_fence_, "vkCreateFence");
         LoadDev(pfn_destroy_fence_, "vkDestroyFence");
         LoadDev(pfn_reset_fences_, "vkResetFences");
@@ -5481,6 +6050,24 @@ private:
     void* staging_mapped_ = nullptr;
     size_t staging_size_ = 0;
 
+    bool has_dmabuf_ext_ = false;
+    int dmabuf_sock_ = -1;
+    bool dmabuf_vk_unsupported_ = false;
+    bool dmabuf_rejected_ = false;
+    bool dmabuf_sent_init_ = false;
+    std::atomic<bool> dmabuf_reset_pending_{false};
+    std::chrono::steady_clock::time_point dmabuf_last_connect_try_{};
+    VkImage dmabuf_imgs_[kDmabufSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDeviceMemory dmabuf_mems_[kDmabufSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+    int dmabuf_fds_[kDmabufSlots]{-1, -1};
+    uint32_t dmabuf_strides_[kDmabufSlots]{0, 0};
+    uint32_t dmabuf_sizes_[kDmabufSlots]{0, 0};
+    uint32_t dmabuf_w_ = 0, dmabuf_h_ = 0, dmabuf_fourcc_ = 0, dmabuf_gen_ = 0;
+    VkFormat dmabuf_vk_fmt_ = VK_FORMAT_UNDEFINED;
+    bool dmabuf_slot_busy_[kDmabufSlots]{false, false};
+    uint32_t dmabuf_next_slot_ = 0;
+    uint32_t dmabuf_frame_index_ = 0;
+
     int shm_fd_ = -1;
     uint8_t* shm_ptr_ = nullptr;
     std::atomic<uint32_t> target_eye_w_{0};
@@ -5557,7 +6144,9 @@ private:
     PFN_vkEndCommandBuffer pfn_end_cmd_buf_ = nullptr;
     PFN_vkCmdPipelineBarrier pfn_cmd_barrier_ = nullptr;
     PFN_vkCmdBlitImage pfn_cmd_blit_img_ = nullptr;
+    PFN_vkCmdCopyImage pfn_cmd_copy_img_ = nullptr;
     PFN_vkCmdCopyImageToBuffer pfn_cmd_copy_img_to_buf_ = nullptr;
+    PFN_vkGetImageSubresourceLayout pfn_get_img_subres_layout_ = nullptr;
     PFN_vkCreateFence pfn_create_fence_ = nullptr;
     PFN_vkDestroyFence pfn_destroy_fence_ = nullptr;
     PFN_vkResetFences pfn_reset_fences_ = nullptr;

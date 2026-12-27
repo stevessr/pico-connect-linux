@@ -18,15 +18,14 @@ use bytes::Bytes;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch};
 
-pub(super) fn eligible(cfg: &VideoEncoderConfig, enabled: bool, usb: bool) -> bool {
+pub(super) fn eligible(cfg: &VideoEncoderConfig, enabled: bool) -> bool {
     enabled
-        && !usb
         && cfg.backend == EncoderBackend::Qsv
         && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
         && !cfg.bit_depth_10
@@ -44,8 +43,18 @@ enum Backend {
     Software,
 }
 
-type Raw = (Vec<u8>, FramePoseMeta);
-type Job = (Vec<u8>, (FramePoseMeta, bool));
+pub(super) enum RawEyeFrame {
+    Shm(Vec<u8>),
+    #[cfg(native_qsv)]
+    Dmabuf {
+        set: Arc<crate::vr::steamvr_bridge::DmabufSlotSet>,
+        slot: usize,
+        lease: Arc<crate::vr::steamvr_bridge::DmabufSlotLease>,
+    },
+}
+
+type Raw = (RawEyeFrame, FramePoseMeta);
+type Job = (RawEyeFrame, (FramePoseMeta, bool));
 type Packet = (Bytes, Option<(FramePoseMeta, bool)>);
 
 // An unreturning VA call cannot safely be cancelled. Do not turn repeated
@@ -105,6 +114,7 @@ fn start(
     cfg: &VideoEncoderConfig,
     stop: watch::Receiver<bool>,
     eye: usize,
+    dmabuf_failed: Arc<AtomicBool>,
 ) -> Worker {
     let (input, raw) = mpsc::channel(1);
     let (encoded, output) = mpsc::channel(8);
@@ -119,7 +129,7 @@ fn start(
             if let Err(err) = std::thread::Builder::new()
                 .name(format!("vr-qsv-{eye}"))
                 .spawn(move || {
-                    if let Err(err) = encode_native(cfg, raw, encoded, stop) {
+                    if let Err(err) = encode_native(cfg, raw, encoded, stop, eye, dmabuf_failed) {
                         tracing::warn!(eye, %err, "Native VR QSV eye failed");
                     }
                     drop(slot);
@@ -134,10 +144,23 @@ fn start(
             cfg.backend = EncoderBackend::Software;
             cfg.device = None;
         }
+        let (ff_tx, ff_rx) = mpsc::channel::<(Vec<u8>, (FramePoseMeta, bool))>(1);
+        tokio::spawn(async move {
+            let mut raw = raw;
+            while let Some((frame, meta)) = raw.recv().await {
+                let RawEyeFrame::Shm(rgb) = frame else {
+                    // Drop stale DMA-BUF frames while falling back to SHM FFmpeg/SW.
+                    continue;
+                };
+                if ff_tx.send((rgb, meta)).await.is_err() {
+                    break;
+                }
+            }
+        });
         // Keyframe requests and bitrate changes are handled by the pair owner.
         let (_, rate) = watch::channel(cfg.bitrate_kbps);
         let (_, keyframes) = mpsc::channel(1);
-        spawn_ffmpeg_worker(cfg, "rgb0", raw, encoded, keyframes, stop, rate, false);
+        spawn_ffmpeg_worker(cfg, "rgb0", ff_rx, encoded, keyframes, stop, rate, false);
     }
     Worker {
         input,
@@ -152,18 +175,84 @@ fn encode_native(
     mut raw: mpsc::Receiver<Job>,
     encoded: mpsc::Sender<Packet>,
     stop: watch::Receiver<bool>,
+    eye: usize,
+    dmabuf_failed: Arc<AtomicBool>,
 ) -> Result<()> {
+    use std::os::fd::AsRawFd;
     let mut encoder = crate::desktop::VrQsv::open(&cfg)?;
     let mut poses = PoseQueue::default();
+    let mut bound_gen: Option<u32> = None;
+    let mut logged_dmabuf = false;
     // This is a blocking worker. Dropping the generation closes both channels,
     // including a blocked output send. The codec never crosses threads.
-    while let Some((rgb, (pose, force))) = raw.blocking_recv() {
+    while let Some((frame, (pose, force))) = raw.blocking_recv() {
         if *stop.borrow() {
             break;
         }
         let idr = force || poses.next % i64::from(cfg.gop.max(1)) == 0;
         poses.push(pose, idr)?;
-        let Some((pts, au)) = encoder.encode(&rgb, idr)? else {
+        let packet = match frame {
+            RawEyeFrame::Dmabuf { set, slot, lease } => {
+                if bound_gen != Some(set.generation) {
+                    let eye_w = set.width / 2;
+                    let crop = if eye == 0 {
+                        (0, 0, eye_w, set.height)
+                    } else {
+                        (eye_w, 0, eye_w, set.height)
+                    };
+                    for s in 0..crate::vr::steamvr_bridge::DMABUF_SLOTS {
+                        if let Err(err) = encoder.bind_dmabuf_slot(
+                            s,
+                            set.fds[s].as_raw_fd(),
+                            set.width,
+                            set.height,
+                            set.strides[s],
+                            set.drm_fourcc,
+                            set.modifier,
+                            crop,
+                        ) {
+                            lease.mark_failed();
+                            dmabuf_failed.store(true, Ordering::Release);
+                            return Err(err);
+                        }
+                    }
+                    bound_gen = Some(set.generation);
+                }
+                let mut lease_slot = Some(lease);
+                let encoded_res = encoder.encode_dmabuf_slot(slot, idr, || {
+                    // VA VPP completed and fenced; release the shared DMA-BUF slot
+                    // while QSV encodes the private NV12 surface.
+                    drop(lease_slot.take());
+                });
+                match encoded_res {
+                    Ok(opt) => {
+                        if !logged_dmabuf {
+                            logged_dmabuf = true;
+                            tracing::info!(
+                                eye,
+                                width = set.width,
+                                height = set.height,
+                                fourcc = format_args!("{:#x}", set.drm_fourcc),
+                                "Zero-copy DMA-BUF -> VA VPP -> Native QSV VR eye active"
+                            );
+                        }
+                        opt
+                    }
+                    Err(err) => {
+                        if let Some(l) = lease_slot.take() {
+                            l.mark_failed();
+                            dmabuf_failed.store(true, Ordering::Release);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            RawEyeFrame::Shm(rgb) => {
+                bound_gen = None;
+                encoder.encode(&rgb, idr)?
+            }
+        };
+        let Some((pts, au)) = packet else {
             continue;
         };
         let (pose, requested) = poses.take(pts)?;
@@ -199,6 +288,8 @@ pub(super) fn spawn(
     format: VideoPacketFormat,
     hub: Arc<VrTrackingHub>,
     native: bool,
+    dmabuf_failed: Arc<AtomicBool>,
+    dmabuf_stop: watch::Sender<bool>,
     wire: Arc<std::sync::Mutex<super::StereoWire>>,
     session_stop: watch::Receiver<bool>,
 ) {
@@ -222,6 +313,8 @@ pub(super) fn spawn(
         stop,
         rate,
         channels,
+        dmabuf_failed,
+        dmabuf_stop,
         start,
         move |bound| {
             let guard = retire_wire.lock().unwrap();
@@ -258,15 +351,20 @@ async fn run(
     mut stop: watch::Receiver<bool>,
     mut rate: watch::Receiver<u32>,
     channels: [Arc<AtomicU8>; 2],
-    mut launch: impl FnMut(Backend, &VideoEncoderConfig, watch::Receiver<bool>, usize) -> Worker,
+    dmabuf_failed: Arc<AtomicBool>,
+    dmabuf_stop: watch::Sender<bool>,
+    mut launch: impl FnMut(Backend, &VideoEncoderConfig, watch::Receiver<bool>, usize, Arc<AtomicBool>) -> Worker,
     mut retire: impl FnMut([u8; 2]),
     mut queue: impl FnMut([u8; 2], [(Bytes, FramePoseMeta); 2], bool) -> bool,
 ) {
     let read_channels = || channels.each_ref().map(|c| c.load(Ordering::Acquire));
+    let mut native_shm_retried = false;
+    let mut native_std_qsv_retried = false;
     'generations: while !*stop.borrow() {
         cfg.bitrate_kbps = *rate.borrow_and_update();
         let (cancel, cancelled) = watch::channel(false);
-        let [mut l, mut r] = [0, 1].map(|i| launch(backend, &cfg, cancelled.clone(), i));
+        let [mut l, mut r] =
+            [0, 1].map(|i| launch(backend, &cfg, cancelled.clone(), i, Arc::clone(&dmabuf_failed)));
         let mut gate = EncodedStereoGate::default();
         let mut pending = [None, None];
         let mut force = false;
@@ -376,14 +474,44 @@ async fn run(
         if reason == Exit::Reload && !stuck {
             continue 'generations;
         }
+        if backend == Backend::Native
+            && reason == Exit::Fault
+            && !stuck
+            && dmabuf_failed.load(Ordering::Acquire)
+            && !native_shm_retried
+        {
+            native_shm_retried = true;
+            dmabuf_stop.send_replace(true);
+            tracing::warn!(
+                "Zero-copy DMA-BUF QSV failed; disabling vr-dmabuf.sock and retrying native QSV over SHM v2"
+            );
+            continue 'generations;
+        }
+        if backend == Backend::Native
+            && reason == Exit::Fault
+            && !stuck
+            && cfg.qsv_low_power
+            && !native_std_qsv_retried
+        {
+            native_std_qsv_retried = true;
+            cfg.qsv_low_power = false;
+            tracing::warn!(
+                "Native VR QSV high-efficiency bypass (VDENC) failed; retrying standard native QSV"
+            );
+            continue 'generations;
+        }
         let previous = backend;
         backend = match backend {
             Backend::Native
                 if reason == Exit::Stall || stuck || NATIVE_SLOTS.available_permits() < 2 =>
             {
+                dmabuf_stop.send_replace(true);
                 Backend::Software
             }
-            Backend::Native => Backend::Ffmpeg,
+            Backend::Native => {
+                dmabuf_stop.send_replace(true);
+                Backend::Ffmpeg
+            }
             Backend::Ffmpeg => Backend::Software,
             Backend::Software => {
                 tracing::warn!("Both VR software encoders stopped");
@@ -448,28 +576,28 @@ mod tests {
             width: 256,
             height: 256,
             bitrate_kbps: 8_000,
+            qsv_low_power: false,
             ..Default::default()
         }
     }
 
     #[test]
-    fn native_requires_opt_in_and_resolved_sdr_qsv() {
+    fn native_requires_enabled_and_resolved_sdr_qsv() {
         let mut cfg = config();
-        assert!(!eligible(&cfg, true, true));
-        assert!(!eligible(&cfg, false, false));
-        assert!(eligible(&cfg, true, false));
+        assert!(!eligible(&cfg, false));
+        assert!(eligible(&cfg, true));
         cfg.bit_depth_10 = true;
-        assert!(!eligible(&cfg, true, false));
+        assert!(!eligible(&cfg, true));
         cfg.bit_depth_10 = false;
         cfg.codec = VideoCodecType::KAv1;
-        assert!(!eligible(&cfg, true, false));
+        assert!(!eligible(&cfg, true));
         cfg.codec = VideoCodecType::KH264;
-        assert!(eligible(&cfg, true, false));
+        assert!(eligible(&cfg, true));
         cfg.backend = EncoderBackend::Nvenc;
-        assert!(!eligible(&cfg, true, false));
+        assert!(!eligible(&cfg, true));
         cfg.backend = EncoderBackend::Qsv;
         cfg.device = None;
-        assert!(!eligible(&cfg, true, false));
+        assert!(!eligible(&cfg, true));
     }
 
     #[test]
@@ -521,6 +649,7 @@ mod tests {
         let (r, rr) = mpsc::channel(2);
         let (workers, mut launched) = mpsc::unbounded_channel();
         let (output, mut received) = mpsc::unbounded_channel();
+        let (dmabuf_stop, _dmabuf_stop_rx) = watch::channel(false);
         let task = tokio::spawn(run(
             Backend::Native,
             config(),
@@ -529,7 +658,9 @@ mod tests {
             stop_rx,
             rate_rx,
             [5, 7].map(|c| Arc::new(AtomicU8::new(c))),
-            move |backend, _, _, _| {
+            Arc::new(AtomicBool::new(false)),
+            dmabuf_stop,
+            move |backend, _, _, _, _| {
                 let (input, raw) = mpsc::channel(1);
                 let (tx, output) = mpsc::channel(8);
                 let (hang, done) = tokio::sync::oneshot::channel();
@@ -550,8 +681,8 @@ mod tests {
         ));
         let feeder = tokio::spawn(async move {
             for i in 1.. {
-                if l.send((vec![0; 4], meta(i))).await.is_err()
-                    || r.send((vec![0; 4], meta(i))).await.is_err()
+                if l.send((RawEyeFrame::Shm(vec![0; 4]), meta(i))).await.is_err()
+                    || r.send((RawEyeFrame::Shm(vec![0; 4]), meta(i))).await.is_err()
                 {
                     break;
                 }
@@ -610,6 +741,7 @@ mod tests {
         let (_raw2, raw_rx2) = mpsc::channel(1);
         let (workers, mut launched) = mpsc::unbounded_channel();
         let (admitted, mut logged) = mpsc::unbounded_channel();
+        let (dmabuf_stop, _dmabuf_stop_rx) = watch::channel(false);
         let task = tokio::spawn(run(
             Backend::Native,
             config(),
@@ -618,7 +750,9 @@ mod tests {
             stop_rx,
             rate_rx,
             [5, 7].map(|c| Arc::new(AtomicU8::new(c))),
-            move |backend, _, cancelled, eye| {
+            Arc::new(AtomicBool::new(false)),
+            dmabuf_stop,
+            move |backend, _, cancelled, eye, _| {
                 let (input, raw) = mpsc::channel(1);
                 let (tx, output) = mpsc::channel(8);
                 workers.send((backend, eye, tx, cancelled, raw)).unwrap();
@@ -687,6 +821,7 @@ mod tests {
         let (l, lr) = mpsc::channel(2);
         let (r, rr) = mpsc::channel(2);
         let (output, mut received) = mpsc::unbounded_channel();
+        let (dmabuf_stop, _dmabuf_stop_rx) = watch::channel(false);
         let task = tokio::spawn(run(
             Backend::Native,
             cfg,
@@ -695,6 +830,8 @@ mod tests {
             stop_rx,
             rate_rx,
             [5, 7].map(|c| Arc::new(AtomicU8::new(c))),
+            Arc::new(AtomicBool::new(false)),
+            dmabuf_stop,
             start,
             |_| {},
             move |_, [(_, lm), (_, rm)], joint| {
@@ -706,8 +843,8 @@ mod tests {
         ));
         let input = tokio::spawn(async move {
             for i in 1.. {
-                if l.send((vec![80; 256 * 256 * 4], meta(i))).await.is_err()
-                    || r.send((vec![140; 256 * 256 * 4], meta(i))).await.is_err()
+                if l.send((RawEyeFrame::Shm(vec![80; 256 * 256 * 4]), meta(i))).await.is_err()
+                    || r.send((RawEyeFrame::Shm(vec![140; 256 * 256 * 4]), meta(i))).await.is_err()
                 {
                     break;
                 }
@@ -725,6 +862,121 @@ mod tests {
         })
         .await
         .expect("software fallback stalled");
+    }
+
+    #[tokio::test]
+    async fn dmabuf_failure_retries_native_shm_once_before_escalating() {
+        let (stop, stop_rx) = watch::channel(false);
+        let (_rate, rate_rx) = watch::channel(config().bitrate_kbps);
+        let (_raw_l, lr) = mpsc::channel(1);
+        let (_raw_r, rr) = mpsc::channel(1);
+        let (workers, mut launched) = mpsc::unbounded_channel();
+        let dmabuf_failed = Arc::new(AtomicBool::new(false));
+        let (dmabuf_stop, dmabuf_stop_rx) = watch::channel(false);
+        let task = tokio::spawn(run(
+            Backend::Native,
+            config(),
+            [lr, rr],
+            [0, 1].map(|_| mpsc::channel(1).1),
+            stop_rx,
+            rate_rx,
+            [5, 7].map(|c| Arc::new(AtomicU8::new(c))),
+            Arc::clone(&dmabuf_failed),
+            dmabuf_stop,
+            move |backend, _, _, _, failed| {
+                let (input, raw) = mpsc::channel(1);
+                let (tx, output) = mpsc::channel(8);
+                workers.send((backend, tx, raw, failed)).unwrap();
+                Worker {
+                    input,
+                    output,
+                    done: None,
+                }
+            },
+            |_| {},
+            |_, _, _| true,
+        ));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            // Generation 1: Native DMA-BUF fails -> sets dmabuf_failed -> retries Native (SHM)
+            let (a, tx_l, _rl, flag) = launched.recv().await.unwrap();
+            let (b, tx_r, _rr, _) = launched.recv().await.unwrap();
+            assert_eq!([a, b], [Backend::Native; 2]);
+            assert!(!*dmabuf_stop_rx.borrow());
+            flag.store(true, Ordering::Release);
+            drop((tx_l, tx_r));
+
+            // Generation 2: Native SHM is tried with dmabuf_stop == true
+            let (a, tx_l, _rl, _) = launched.recv().await.unwrap();
+            let (b, tx_r, _rr, _) = launched.recv().await.unwrap();
+            assert_eq!([a, b], [Backend::Native; 2]);
+            assert!(*dmabuf_stop_rx.borrow());
+            drop((tx_l, tx_r));
+
+            // Generation 3: escalates to Ffmpeg (does not loop on Native)
+            let (a, _, _rl, _) = launched.recv().await.unwrap();
+            let (b, _, _rr, _) = launched.recv().await.unwrap();
+            assert_eq!([a, b], [Backend::Ffmpeg; 2]);
+            stop.send_replace(true);
+            task.await.unwrap();
+        })
+        .await
+        .expect("DMA-BUF -> native SHM -> FFmpeg fallback failed");
+    }
+
+    #[tokio::test]
+    async fn low_power_fault_retries_standard_native_qsv_once() {
+        let (stop, stop_rx) = watch::channel(false);
+        let (_rate, rate_rx) = watch::channel(config().bitrate_kbps);
+        let (_raw_l, lr) = mpsc::channel(1);
+        let (_raw_r, rr) = mpsc::channel(1);
+        let (workers, mut launched) = mpsc::unbounded_channel();
+        let (dmabuf_stop, _dmabuf_stop_rx) = watch::channel(false);
+        let mut cfg = config();
+        cfg.qsv_low_power = true;
+        let task = tokio::spawn(run(
+            Backend::Native,
+            cfg,
+            [lr, rr],
+            [0, 1].map(|_| mpsc::channel(1).1),
+            stop_rx,
+            rate_rx,
+            [5, 7].map(|c| Arc::new(AtomicU8::new(c))),
+            Arc::new(AtomicBool::new(false)),
+            dmabuf_stop,
+            move |backend, cfg, _, _, _| {
+                let (input, raw) = mpsc::channel(1);
+                let (tx, output) = mpsc::channel(8);
+                workers.send((backend, cfg.qsv_low_power, tx, raw)).unwrap();
+                Worker {
+                    input,
+                    output,
+                    done: None,
+                }
+            },
+            |_| {},
+            |_, _, _| true,
+        ));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (a, lp_a, tx_l, _rl) = launched.recv().await.unwrap();
+            let (b, lp_b, tx_r, _rr) = launched.recv().await.unwrap();
+            assert_eq!([a, b], [Backend::Native; 2]);
+            assert_eq!([lp_a, lp_b], [true, true]);
+            drop((tx_l, tx_r));
+
+            let (a, lp_a, tx_l, _rl) = launched.recv().await.unwrap();
+            let (b, lp_b, tx_r, _rr) = launched.recv().await.unwrap();
+            assert_eq!([a, b], [Backend::Native; 2]);
+            assert_eq!([lp_a, lp_b], [false, false]);
+            drop((tx_l, tx_r));
+
+            let (a, _, _, _rl) = launched.recv().await.unwrap();
+            let (b, _, _, _rr) = launched.recv().await.unwrap();
+            assert_eq!([a, b], [Backend::Ffmpeg; 2]);
+            stop.send_replace(true);
+            task.await.unwrap();
+        })
+        .await
+        .expect("low_power -> standard QSV -> FFmpeg fallback failed");
     }
 
     #[test]

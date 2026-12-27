@@ -81,6 +81,17 @@ impl VideoPacketFormat {
     pub fn serialize_extensions(self, frame_index: u32, extensions: &[DynamicExtension], encoded_frame: &[u8]) -> Bytes {
         serialize_extensions_filtered(frame_index, extensions, encoded_frame, self.legacy_dynamic)
     }
+
+    /// Write the `PICODynamicExtensionPacket` header + filtered TLVs into a new
+    /// `BytesMut` pre-reserved for `payload_len` additional access-unit bytes.
+    pub fn write_extensions_header(
+        self,
+        frame_index: u32,
+        extensions: &[DynamicExtension],
+        payload_len: usize,
+    ) -> BytesMut {
+        write_extensions_header_filtered(frame_index, extensions, payload_len, self.legacy_dynamic)
+    }
 }
 
 pub const DYNAMIC_HEADER_SIZE: usize = 60;
@@ -142,6 +153,14 @@ pub struct PicoDynamicHeader {
 }
 
 impl PicoDynamicHeader {
+    pub const fn header_size(legacy: bool) -> usize {
+        if legacy {
+            LEGACY_DYNAMIC_HEADER_SIZE
+        } else {
+            DYNAMIC_HEADER_SIZE
+        }
+    }
+
     fn write_frame_pose(&self, buf: &mut BytesMut) {
         buf.put_u32(self.frame_index);
         for &v in &self.pose.orientation {
@@ -152,14 +171,9 @@ impl PicoDynamicHeader {
         }
     }
 
-    pub fn serialize(&self, encoded_frame: &[u8]) -> Bytes {
-        self.serialize_versioned(encoded_frame, false)
-    }
-
-    pub fn serialize_versioned(&self, encoded_frame: &[u8], legacy: bool) -> Bytes {
-        let header_size = if legacy { LEGACY_DYNAMIC_HEADER_SIZE } else { DYNAMIC_HEADER_SIZE };
-        let mut buf = BytesMut::with_capacity(header_size + encoded_frame.len());
-        self.write_frame_pose(&mut buf);
+    pub fn write_header_versioned(&self, buf: &mut BytesMut, legacy: bool) {
+        let start = buf.len();
+        self.write_frame_pose(buf);
         if !legacy {
             buf.put_f32_le(self.gaze_x);
             buf.put_f32_le(self.gaze_y);
@@ -176,7 +190,17 @@ impl PicoDynamicHeader {
         if !legacy {
             buf.put_u32(self.stat_present_cost);
         }
-        debug_assert_eq!(buf.len(), header_size);
+        debug_assert_eq!(buf.len() - start, Self::header_size(legacy));
+    }
+
+    pub fn serialize(&self, encoded_frame: &[u8]) -> Bytes {
+        self.serialize_versioned(encoded_frame, false)
+    }
+
+    pub fn serialize_versioned(&self, encoded_frame: &[u8], legacy: bool) -> Bytes {
+        let header_size = Self::header_size(legacy);
+        let mut buf = BytesMut::with_capacity(header_size + encoded_frame.len());
+        self.write_header_versioned(&mut buf, legacy);
         buf.put_slice(encoded_frame);
         buf.freeze()
     }
@@ -314,12 +338,12 @@ pub fn serialize_dynamic_extension_packet(
     serialize_extensions_filtered(frame_index, extensions, encoded_frame, false)
 }
 
-fn serialize_extensions_filtered(
+fn write_extensions_header_filtered(
     frame_index: u32,
     extensions: &[DynamicExtension],
-    encoded_frame: &[u8],
+    payload_len: usize,
     sdk_1067: bool,
-) -> Bytes {
+) -> BytesMut {
     let selected = extensions.iter().filter(|ext| !sdk_1067 || matches!(ext,
         DynamicExtension::LayerInfo(_) | DynamicExtension::TimeStatics { .. } | DynamicExtension::CodecInfo { .. }
     )).take(u8::MAX as usize);
@@ -334,12 +358,22 @@ fn serialize_extensions_filtered(
         };
         (count + 1, size + 6 + len)
     });
-    let mut out = BytesMut::with_capacity(size + encoded_frame.len());
+    let mut out = BytesMut::with_capacity(size + payload_len);
     out.put_u32(frame_index);
     out.put_u8(count as u8);
     for ext in selected {
         ext.write_tlv(&mut out);
     }
+    out
+}
+
+fn serialize_extensions_filtered(
+    frame_index: u32,
+    extensions: &[DynamicExtension],
+    encoded_frame: &[u8],
+    sdk_1067: bool,
+) -> Bytes {
+    let mut out = write_extensions_header_filtered(frame_index, extensions, encoded_frame.len(), sdk_1067);
     out.put_slice(encoded_frame);
     out.freeze()
 }
@@ -576,5 +610,51 @@ mod tests {
         let pkt = serialize_control_packet(CONTROL_REQUEST_KEYFRAME);
         assert_eq!(&pkt[..], &[0xBD, 0x01]);
         assert_eq!(parse_control_packet(&pkt).unwrap(), CONTROL_REQUEST_KEYFRAME);
+    }
+
+    #[test]
+    fn header_writers_match_serialize_helpers() {
+        let au = [0, 0, 0, 1, 0x40, 0x01, 0xAA, 0xBB];
+        let header = PicoDynamicHeader {
+            frame_index: 99,
+            pose: PoseHeader {
+                orientation: [0.1, 0.2, 0.3, 0.9],
+                position: [1.0, 2.0, -3.0],
+            },
+            gaze_x: 0.42,
+            gaze_y: 0.67,
+            timestamp_ns: 123_456_789,
+            stat_encode_start: 4,
+            stat_encode_finish: 9,
+            stat_present_cost: 2,
+        };
+        for legacy in [false, true] {
+            let mut buf = BytesMut::with_capacity(PicoDynamicHeader::header_size(legacy) + au.len());
+            header.write_header_versioned(&mut buf, legacy);
+            assert_eq!(buf.len(), PicoDynamicHeader::header_size(legacy));
+            buf.put_slice(&au);
+            assert_eq!(buf.freeze(), header.serialize_versioned(&au, legacy));
+        }
+        let exts = [
+            DynamicExtension::LayerInfo(header.pose),
+            DynamicExtension::TimeStatics {
+                pose_generated_timestamp_ns: 10,
+                capture_start_timestamp_ns: 20,
+                present_time_cost_ns: 30,
+            },
+            DynamicExtension::CodecInfo {
+                start_timestamp_ms: 40,
+                finish_timestamp_ms: 50,
+            },
+            DynamicExtension::GazePoint2D { x: 0.3, y: 0.7 },
+            DynamicExtension::Raw { ext_type: 8, data: vec![1, 2, 3] },
+        ];
+        for legacy_dynamic in [false, true] {
+            let fmt = VideoPacketFormat { kind: PackageType::KDynamicExtension, legacy_dynamic };
+            let mut buf = fmt.write_extensions_header(0x0A0B_0C0D, &exts, au.len());
+            assert!(buf.capacity() >= buf.len() + au.len());
+            buf.put_slice(&au);
+            assert_eq!(buf.freeze(), fmt.serialize_extensions(0x0A0B_0C0D, &exts, &au));
+        }
     }
 }

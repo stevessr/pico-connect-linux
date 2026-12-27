@@ -3,7 +3,7 @@
 use super::{backend, capture, virtual_display::VirtualDisplayManager};
 use crate::{
     media::{
-        encoder::{CaptureSource, VideoEncoderConfig, effective_backend},
+        encoder::{CaptureSource, EncoderBackend, VideoEncoderConfig, effective_backend},
         encoder_probe::{Format, Resolver},
         gpu::{EncoderRouting, EncoderSelection, nearest_display_selection},
     },
@@ -168,6 +168,26 @@ fn route(cfg: &ServerConfig, name: &str, forced: Option<&EncoderSelection>) -> E
 // Match start_server_runtime: global Auto uses the protocol-adjusted format;
 // explicit per-display overrides use the desktop QSV color setting. Nearest
 // already names a concrete backend; only Auto probes codec capabilities.
+fn qsv_route_mode(
+    backend: EncoderBackend,
+    codec: VideoCodecType,
+    native_qsv: bool,
+    qsv_low_power: bool,
+) -> &'static str {
+    if backend == EncoderBackend::Qsv
+        && native_qsv
+        && matches!(codec, VideoCodecType::KH264 | VideoCodecType::KH265)
+    {
+        if qsv_low_power && std::env::var_os("PICO_QSV_LOW_POWER").is_none_or(|v| v != "0") {
+            " (VDENC)"
+        } else {
+            " (Standard)"
+        }
+    } else {
+        ""
+    }
+}
+
 fn probe_format(cfg: &ServerConfig, output: &str, route: &EncoderSelection) -> Format {
     let ten_bit = if cfg.display_encoders.contains_key(output) {
         cfg.qsv_color.ten_bit(route.backend, cfg.codec, true)
@@ -279,7 +299,8 @@ async fn measure(
                 && matches!(source, CaptureSource::Auto | CaptureSource::Screencopy),
         });
         samples[index].route = format!(
-            "{backend:?} {} {}",
+            "{backend:?}{} {} {}",
+            qsv_route_mode(backend, format.codec, native_qsv, cfg.qsv_low_power),
             match format.codec {
                 VideoCodecType::KH265 if format.ten_bit => "HEVC 10-bit",
                 VideoCodecType::KH265 => "HEVC",
@@ -299,6 +320,7 @@ async fn measure(
             backend,
             device,
             nvenc_vulkan_fallback: cfg.nvenc_vulkan_fallback,
+            qsv_low_power: cfg.qsv_low_power,
             qsv_color: cfg.qsv_color,
         };
         let portal = capture::needs_physical_portal(source, backend) && !native_qsv;
@@ -395,6 +417,19 @@ async fn measure(
 mod tests {
     use super::*;
     use crate::media::encoder::EncoderBackend;
+
+    #[test]
+    fn qsv_route_mode_labels_vdenc_and_standard_only_for_native_avc_hevc() {
+        if std::env::var_os("PICO_QSV_LOW_POWER").is_none() {
+            assert_eq!(qsv_route_mode(EncoderBackend::Qsv, VideoCodecType::KH264, true, true), " (VDENC)");
+            assert_eq!(qsv_route_mode(EncoderBackend::Qsv, VideoCodecType::KH265, true, true), " (VDENC)");
+        }
+        assert_eq!(qsv_route_mode(EncoderBackend::Qsv, VideoCodecType::KH264, true, false), " (Standard)");
+        assert_eq!(qsv_route_mode(EncoderBackend::Qsv, VideoCodecType::KH265, true, false), " (Standard)");
+        assert_eq!(qsv_route_mode(EncoderBackend::Qsv, VideoCodecType::KAv1, true, true), "");
+        assert_eq!(qsv_route_mode(EncoderBackend::Qsv, VideoCodecType::KH265, false, true), "");
+        assert_eq!(qsv_route_mode(EncoderBackend::Nvenc, VideoCodecType::KH265, true, true), "");
+    }
 
     const LAYOUT: &str = "left connected primary 640x480+0+0\n  640x480 59.94*+\noff connected (normal)\nright connected 640x480+640+0\n  640x480 120.0*";
 

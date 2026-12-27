@@ -342,7 +342,7 @@ fn vr_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
                         }
                     }),
             ),
-            explained(k, s.t("双眼总码率上限", "Total stereo bitrate limit"), s.t("1200 Mbps 为实验性配置上限，非 Wi-Fi 实际吞吐保证。", "1200 Mbps is experimental, not guaranteed Wi-Fi throughput."), bitrate).key("vr-bitrate"),
+            explained(k, s.t("双眼总码率上限", "Total stereo bitrate limit"), s.t("1200 Mbps 为实验性配置上限，非 Wi-Fi 实际吞吐保证。USB 会按链路速率自动保护（USB 2.0 起步 40 Mbps、上限 80 Mbps，USB 3.x 上限 300/600 Mbps）并在拥塞时降码率。", "1200 Mbps is experimental, not guaranteed Wi-Fi throughput. USB automatically protects bitrate by link speed (40→80 Mbps on USB 2.0, up to 300/600 Mbps on USB 3.x) with congestion backoff."), bitrate).key("vr-bitrate"),
             item(
                 k,
                 s.t("画面来源", "Frame source"),
@@ -403,8 +403,8 @@ fn vr_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
             explained(
                 k,
                 s.t("无线 VR 动态码率", "Adaptive Wi-Fi VR bitrate"), s.t(
-                "拥塞时自动降码率，双眼传输稳定后逐步升至总码率上限。关闭后固定在起始码率。USB 和 DP-VR 不受影响。",
-                "Back off on congestion, then increase toward the stereo limit while both eyes stream smoothly. Off fixes the starting rate. Does not affect USB or DP-VR.",
+                "拥塞时自动降码率，双眼传输稳定后逐步升至总码率上限。关闭后固定在起始码率。USB 独立使用链路速率上限与拥塞保护，不受此开关影响；DP-VR 不受影响。",
+                "Back off on congestion, then increase toward the stereo limit while both eyes stream smoothly. Off fixes the starting rate. USB uses its own automatic link-speed cap and congestion protection independently of this toggle; DP-VR is unaffected.",
             ),
                 live_switch(c.auto_bitrate, |s| {
                     s.cfg.auto_bitrate = !s.cfg.auto_bitrate;
@@ -734,6 +734,18 @@ fn shared_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
     }
     if show_qsv {
         enc_rows.extend(qsv_color_rows(s, k));
+        enc_rows.push(
+            explained(
+                k,
+                s.t("QSV 高效能旁路（VDENC）", "QSV high-efficiency bypass (VDENC)"),
+                s.t(
+                    "优先走 Intel 独立固定功能编码管线（VDENC），编码速度可快 2~3 倍且不占 3D/EU 算力；同时作用于桌面与 VR，硬件不支持或异常时自动回退标准管线。重启生效。",
+                    "Prefer Intel's dedicated fixed-function VDENC pipeline (2-3x faster without using 3D/EU shaders) for desktop and VR. Automatically falls back to standard QSV if unsupported or on fault. Restart to apply.",
+                ),
+                switch(k, c.qsv_low_power, |s| s.cfg.qsv_low_power = !s.cfg.qsv_low_power)
+                    .key("qsv-low-power"),
+            ),
+        );
     }
     if (c.encoder_backend == EncoderBackend::Qsv
         || (show_routing && c.encoder_routing == EncoderRouting::Nearest))
@@ -1043,6 +1055,7 @@ pub(crate) fn apply_profile(s: &mut Gui) {
     s.cfg.enable_hand_tracking = true;
     s.cfg.desktop_fps = pico_connect_linux::refresh_rate::DEFAULT_DESKTOP_FPS;
     s.cfg.nvenc_vulkan_fallback = true;
+    s.cfg.qsv_low_power = true;
     s.cfg.qsv_color = Default::default();
     s.cfg.desktop_bitrate_kbps = 30_000;
     s.cfg.desktop_budget = Default::default();

@@ -1346,20 +1346,12 @@ pub async fn start_server_runtime(
                             .map(|mut set| set.len() < MAX_WIFI_PEERS && set.insert(peer.addr))
                             .unwrap_or(false);
                     if should_dial {
-                        info!(
-                            service_id = %peer.service_id,
-                            addr = %peer.addr,
-                            method = peer.method,
-                            "{}",
-                            crate::i18n::tr("discovered PICO HMD, initiating peer connection", "已发现 PICO 头显，正在发起对等连接")
-                        );
-                        push_runtime_log(
-                            &Some(Arc::clone(&status)),
-                            format!("Discovered HMD {} ({}, {})", peer.addr, peer.service_id, peer.method),
-                        );
                         let ready_tx = tcp_ready_tx.clone();
                         let dialed = Arc::clone(&dialed_peers);
                         let rpc_first_set = Arc::clone(&rpc_first_peers);
+                        let status = Arc::clone(&status);
+                        let service_id = peer.service_id.clone();
+                        let method = peer.method;
                         let ip = peer.addr.ip();
                         let (protocol, rpc_first, auto) = {
                             let cur = live_cfg.read().unwrap();
@@ -1384,6 +1376,17 @@ pub async fn start_server_runtime(
                                 }
                                 return;
                             }
+                            info!(
+                                service_id = %service_id,
+                                addr = %peer.addr,
+                                method = method,
+                                "{}",
+                                crate::i18n::tr("discovered PICO HMD, initiating peer connection", "已发现 PICO 头显，正在发起对等连接")
+                            );
+                            push_runtime_log(
+                                &Some(status),
+                                format!("Discovered HMD {} ({}, {})", peer.addr, service_id, method),
+                            );
                             match connect_tcp_on(peer.addr, interface, allow_fallback).await {
                                 Ok((sender, rx)) => {
                                     if ready_tx.send((sender, rx, true, Some(peer.addr))).await.is_err()

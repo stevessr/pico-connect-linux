@@ -266,6 +266,10 @@ struct Args {
     #[arg(long)]
     no_nvenc_vulkan_fallback: bool,
 
+    /// Disable QSV high-efficiency bypass (VDENC); use standard QSV pipeline
+    #[arg(long)]
+    no_qsv_low_power: bool,
+
     /// Use the BT.601 matrix instead of BT.709 on native QSV desktops
     #[arg(long)]
     qsv_bt601: bool,
@@ -593,6 +597,7 @@ const ZH_CN_ARG_HELP: &[(&str, &str)] = &[
     ("desktop_bitrate_unlock", "Wi-Fi 桌面串流允许使用最高 300000 kbps 的 --desktop-bitrate，而不再受限于头显请求与 60000（不适用于 USB，也不在 VR 串流期间生效）"),
     ("desktop_dynamic_resolution", "实验性自适应桌面编码分辨率"),
     ("no_nvenc_vulkan_fallback", "关闭桌面 NVENC Vulkan 转换；尝试共享内存 RGB，失败仍可使用外部编码器"),
+    ("no_qsv_low_power", "关闭 QSV 高效能旁路（VDENC），改用标准 QSV 编码管线"),
     ("qsv_bt601", "原生 QSV 桌面使用 BT.601 矩阵（默认 BT.709）"),
     ("qsv_full_range", "原生 QSV 桌面使用全范围 YUV（默认有限范围）"),
     ("qsv_p010", "QSV HEVC 桌面使用 10 位 P010 SDR（仅现代协议）"),
@@ -933,6 +938,7 @@ async fn main() -> anyhow::Result<()> {
         }
         .sanitized(),
         nvenc_vulkan_fallback: !args.no_nvenc_vulkan_fallback,
+        qsv_low_power: !args.no_qsv_low_power,
         qsv_color: pico_connect_linux::media::encoder::QsvColor {
             bt601: args.qsv_bt601,
             full_range: args.qsv_full_range,

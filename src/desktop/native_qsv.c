@@ -24,6 +24,8 @@ typedef struct {
     VASurfaceID slot_fence_dst[2];
     AVFrame *slot_fence_frame[2];
     VARectangle region;
+    VARectangle src_region[2];
+    int has_src_region[2];
     unsigned width, height, rotation;
     int64_t pts, last_packet_pts;
 } PicoQsv;
@@ -180,12 +182,23 @@ fail:
     return -1;
 }
 
+static unsigned drm_to_va_fourcc(unsigned drm) {
+    if (drm == VA_FOURCC('X','R','2','4')) return VA_FOURCC_BGRX;
+    if (drm == VA_FOURCC('A','R','2','4')) return VA_FOURCC_BGRA;
+    if (drm == VA_FOURCC('X','B','2','4')) return VA_FOURCC_RGBX;
+    if (drm == VA_FOURCC('A','B','2','4')) return VA_FOURCC_RGBA;
+    return 0;
+}
+
 static int create_pipeline(PicoQsv *s, int slot, char *error) {
     // Only the destination changes per frame (vaBeginPicture). Keep the
-    // pointed-to rectangle alive for the full VA parameter buffer lifetime.
+    // pointed-to rectangles alive for the full VA parameter buffer lifetime.
     s->region = (VARectangle){0, 0, s->width, s->height};
     VAProcPipelineParameterBuffer p = {0};
     p.surface = s->inputs[slot];
+    if (s->has_src_region[slot]) {
+        p.surface_region = &s->src_region[slot];
+    }
     p.output_region = &s->region;
     p.output_background_color = 0xff000000;
     p.rotation_state = s->rotation;
@@ -202,11 +215,21 @@ fail:
     return -1;
 }
 
-// The GBM allocation is stable until a mode change. PRIME imports borrow
+// The GBM/Vulkan allocation is stable until a mode change. PRIME imports borrow
 // the fd; the VA surface holds its own reference to the underlying object.
-int pico_qsv_bind_slot(PicoQsv *s, int slot, int fd, unsigned w, unsigned h,
-                       unsigned stride, unsigned drm, uint64_t modifier, char *error) {
+int pico_qsv_bind_slot_crop(PicoQsv *s, int slot, int fd, unsigned w, unsigned h,
+                            unsigned stride, unsigned drm, uint64_t modifier,
+                            unsigned src_x, unsigned src_y, unsigned src_w, unsigned src_h,
+                            char *error) {
     REQUIRE(slot == 0 || slot == 1);
+    unsigned va_fourcc = drm_to_va_fourcc(drm);
+    REQUIRE(va_fourcc != 0);
+    if (src_w != 0 || src_h != 0) {
+        REQUIRE(src_w >= 4 && src_h >= 4 &&
+                src_x <= INT16_MAX && src_y <= INT16_MAX &&
+                src_w <= UINT16_MAX && src_h <= UINT16_MAX &&
+                src_x + src_w <= w && src_y + src_h <= h);
+    }
     if (pico_qsv_sync_slot(s, slot, error) < 0) goto fail;
     if (s->pipelines[slot] != VA_INVALID_ID) {
         CHECK_VA(vaDestroyBuffer(s->display, s->pipelines[slot]));
@@ -221,7 +244,7 @@ int pico_qsv_bind_slot(PicoQsv *s, int slot, int fd, unsigned w, unsigned h,
     uint64_t size = (end > 0 && (uint64_t)end >= min_size) ? (uint64_t)end : min_size;
     REQUIRE(size <= UINT32_MAX);
     VADRMPRIMESurfaceDescriptor d = {0};
-    d.fourcc = drm == VA_FOURCC('X','R','2','4') ? VA_FOURCC_BGRX : VA_FOURCC_BGRA;
+    d.fourcc = va_fourcc;
     d.width = w;
     d.height = h;
     d.num_objects = d.num_layers = 1;
@@ -238,9 +261,22 @@ int pico_qsv_bind_slot(PicoQsv *s, int slot, int fd, unsigned w, unsigned h,
          {VAGenericValueTypePointer, {.p = &d}}}
     };
     CHECK_VA(vaCreateSurfaces(s->display, VA_RT_FORMAT_RGB32, w, h, &s->inputs[slot], 1, attrs, 2));
+    if (src_w != 0 || src_h != 0) {
+        s->src_region[slot] = (VARectangle){(int16_t)src_x, (int16_t)src_y,
+                                            (uint16_t)src_w, (uint16_t)src_h};
+        s->has_src_region[slot] = 1;
+    } else {
+        s->has_src_region[slot] = 0;
+    }
     return create_pipeline(s, slot, error);
 fail:
     return -1;
+}
+
+int pico_qsv_bind_slot(PicoQsv *s, int slot, int fd, unsigned w, unsigned h,
+                       unsigned stride, unsigned drm, uint64_t modifier, char *error) {
+    return pico_qsv_bind_slot_crop(s, slot, fd, w, h, stride, drm, modifier,
+                                   0, 0, 0, 0, error);
 }
 
 void *pico_qsv_vpp(PicoQsv *s, int slot, char *error) {
@@ -324,11 +360,15 @@ static int upload_rgb0(PicoQsv *s, int slot, const uint8_t *src, size_t len, cha
             {VAGenericValueTypeInteger, {.i = VA_FOURCC_RGBX}}};
         CHECK_VA(vaCreateSurfaces(s->display, VA_RT_FORMAT_RGB32, s->width, s->height,
                                   &s->inputs[slot], 1, &attr, 1));
+        s->has_src_region[slot] = 0;
         if (create_pipeline(s, slot, error) < 0) return -1;
     }
     CHECK_VA(vaDeriveImage(s->display, s->inputs[slot], &img));
     derived = 1;
-    REQUIRE(img.format.fourcc == VA_FOURCC_RGBX && img.num_planes == 1);
+    // Intel iHD 26.3+ reports little-endian R,G,B,X surfaces as 'XBGR' (0x52474258).
+    REQUIRE((img.format.fourcc == VA_FOURCC_RGBX ||
+             img.format.fourcc == VA_FOURCC('X', 'B', 'G', 'R')) &&
+            img.num_planes == 1);
     REQUIRE(img.width >= s->width && img.height >= s->height && img.pitches[0] >= row);
     REQUIRE((uint64_t)img.offsets[0] + (uint64_t)(s->height - 1) * img.pitches[0] + row <= img.data_size);
     void *mapped = NULL;

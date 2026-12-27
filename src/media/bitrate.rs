@@ -2,7 +2,9 @@
 //! VR eyes. Rates are encoder targets in kbps (per eye for VR), not goodput.
 use std::time::Instant;
 
-use crate::transport::tcp::{NOTSENT_LOWAT_BYTES, TCP_INFO_POLL_INTERVAL, VideoNetworkFeedback};
+use crate::transport::tcp::{
+    NOTSENT_LOWAT_BYTES, TCP_INFO_POLL_INTERVAL, UsbVideoFeedback, VideoNetworkFeedback,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stream {
@@ -197,6 +199,66 @@ impl AdaptiveBitrate {
             }
         }
         (original != self.current).then_some(self.current)
+    }
+}
+
+pub(crate) struct UsbBitrateGuard {
+    ceiling: u32,
+    pub(crate) current: u32,
+    previous: Option<UsbVideoFeedback>,
+    healthy: u8,
+}
+
+impl UsbBitrateGuard {
+    pub(crate) fn stereo(initial: u32, ceiling: u32) -> Self {
+        Self {
+            ceiling,
+            current: initial.min(ceiling),
+            previous: None,
+            healthy: 0,
+        }
+    }
+
+    pub(crate) fn reset_feedback(&mut self) {
+        self.previous = None;
+        self.healthy = 0;
+    }
+
+    pub(crate) fn update(&mut self, f: UsbVideoFeedback) -> Option<u32> {
+        let old = self.current;
+        let floor = 5_000u32.min(self.ceiling);
+        let prev = self.previous.replace(f);
+        let video_written = prev.map_or(0, |p| f.written.saturating_sub(p.written));
+        let video_dropped = prev.map_or(0, |p| f.dropped.saturating_sub(p.dropped));
+        let slow_writes = prev.map_or(0, |p| f.slow_writes.saturating_sub(p.slow_writes));
+        let audio_dropped = prev.map_or(0, |p| f.audio_dropped.saturating_sub(p.audio_dropped));
+        let audio_late = prev.map_or(0, |p| f.audio_late_writes.saturating_sub(p.audio_late_writes));
+
+        let video_active = video_written > 0 || video_dropped > 0 || slow_writes > 0;
+        let audio_severe =
+            video_active && (audio_dropped > 0 || f.audio_queue_age_us >= 25_000 || audio_late >= 2);
+        let audio_busy =
+            video_active && (audio_severe || f.audio_queue_age_us >= 15_000 || audio_late > 0);
+        let severe = audio_severe || video_dropped >= 4 || slow_writes >= 2;
+        let mild = audio_busy || video_dropped > 0 || slow_writes > 0;
+
+        if severe {
+            self.healthy = 0;
+            self.current = (old * 75 / 100).max(floor.min(old));
+        } else if mild {
+            self.healthy = 0;
+            self.current = (old * 90 / 100).max(floor.min(old));
+        } else if video_written > 0 && f.audio_queue_age_us < 10_000 {
+            self.healthy = self.healthy.saturating_add(1);
+            if self.healthy >= 16 {
+                self.healthy = 0;
+                let step = (old / 10).clamp(2_000, 5_000);
+                self.current = old.saturating_add(step).min(self.ceiling);
+            }
+        } else {
+            self.healthy = 0;
+        }
+        (old != self.current).then_some(self.current)
     }
 }
 
@@ -447,5 +509,99 @@ mod tests {
         a.reset_feedback(); // remote channel rebind, same TCP socket
         assert_eq!(tick(&mut a, healthy(), 0), None);
         assert_eq!(a.current, 33_000);
+    }
+
+    #[test]
+    fn usb_guard_ignores_first_baseline_and_backs_off_on_video_or_audio_pressure() {
+        let mut g = UsbBitrateGuard::stereo(75_000, 75_000);
+        // First sample establishes baseline without treating historical counters as fresh drops.
+        let baseline = UsbVideoFeedback {
+            written: 100,
+            dropped: 5,
+            slow_writes: 3,
+            audio_dropped: 2,
+            audio_late_writes: 4,
+            audio_queue_age_us: 30_000,
+            ..Default::default()
+        };
+        assert_eq!(g.update(baseline), None);
+        assert_eq!(g.current, 75_000);
+
+        // Mild single video drop backs off to 90%.
+        let mut f = UsbVideoFeedback {
+            written: 110,
+            dropped: 6,
+            audio_queue_age_us: 0,
+            ..baseline
+        };
+        assert_eq!(g.update(f), Some(67_500));
+
+        // Severe slow writes back off to 75%.
+        f.written = 120;
+        f.slow_writes = 5;
+        assert_eq!(g.update(f), Some(50_625));
+
+        // Audio drop while video is active triggers severe backoff.
+        f.written = 130;
+        f.audio_dropped = 3;
+        assert_eq!(g.update(f), Some(37_968));
+
+        // Audio queue age >= 25ms triggers severe backoff; 15..25ms triggers mild backoff.
+        f.written = 140;
+        f.audio_queue_age_us = 25_000;
+        assert_eq!(g.update(f), Some(28_476));
+        f.written = 150;
+        f.audio_queue_age_us = 15_000;
+        assert_eq!(g.update(f), Some(25_628));
+
+        // Audio late writes >= 2 triggers severe backoff.
+        f.written = 160;
+        f.audio_queue_age_us = 0;
+        f.audio_late_writes = 6;
+        assert_eq!(g.update(f), Some(19_221));
+
+        // Sustained pressure clamps at 5_000 floor.
+        for i in 0..20 {
+            f.written += 10;
+            f.dropped += 4;
+            g.update(f);
+            let _ = i;
+        }
+        assert_eq!(g.current, 5_000);
+    }
+
+    #[test]
+    fn usb_guard_recovers_after_clean_active_ticks_and_never_probes_when_idle() {
+        let mut g = UsbBitrateGuard::stereo(20_000, 40_000);
+        let mut f = UsbVideoFeedback { written: 10, ..Default::default() };
+        assert_eq!(g.update(f), None);
+        assert_eq!(g.current, 20_000);
+
+        // Idle ticks must never probe upward.
+        for _ in 0..20 {
+            assert_eq!(g.update(f), None);
+        }
+        assert_eq!(g.current, 20_000);
+
+        // 16 clean active ticks recover cautiously (+10%, clamped 2..=5 Mbps/eye).
+        for _ in 0..15 {
+            f.written += 10;
+            assert_eq!(g.update(f), None);
+        }
+        f.written += 10;
+        assert_eq!(g.update(f), Some(22_000));
+
+        // Backoff drops from the current rate.
+        f.written += 10;
+        f.dropped = 4;
+        assert_eq!(g.update(f), Some(16_500));
+
+        // Sustained clean ticks climb toward ceiling and never exceed it.
+        for _ in 0..200 {
+            f.written += 10;
+            g.update(f);
+            assert!(g.current <= 40_000);
+        }
+        assert_eq!(g.current, 40_000);
     }
 }

@@ -21,9 +21,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::proto::ps_rpc::{ControllerVibrationEvent, SideType};
-use crate::vr::session::{
-    BODY_TRACKER_JOINTS, HAND_JOINT_COUNT, HandSnapshot, VrTrackingHub,
-};
+use crate::vr::session::{HAND_JOINT_COUNT, HandSnapshot, VrTrackingHub};
 
 pub const BRIDGE_MAGIC: u32 = 0x5049_434F; // "PICO"
 /// Driver -> GUI DP output status record (`BridgeDpStatusPacket`, same 20 bytes as haptics).
@@ -31,6 +29,11 @@ pub const DP_STATUS_MAGIC: u32 = 0x5044_5354; // "PDST"
 pub const BRIDGE_VERSION: u32 = 10;
 pub const SHM_MAGIC: u32 = 0x5056_4B46; // "PVKF" (PICO Vulkan Frame)
 pub const ENCODED_MAGIC: u32 = 0x5045_4E43; // "PENC" (Zero-copy NVENC encoded eye frame)
+pub const DMABUF_INIT_MAGIC: u32 = 0x5044_4D49; // "PDMI"
+pub const DMABUF_FRAME_MAGIC: u32 = 0x5044_4D46; // "PDMF"
+pub const DMABUF_ACK_MAGIC: u32 = 0x5044_4D41; // "PDMA"
+pub const DMABUF_PROTOCOL_VERSION: u32 = 1;
+pub const DMABUF_SLOTS: usize = 2;
 pub const SHM_MAX_W: usize = 16384;
 pub const SHM_MAX_H: usize = 8192;
 /// 256 MiB stereo RGBA8 frame slot (supports up to 5792x5792 per eye raw, plus GPU blit-downscale
@@ -57,6 +60,10 @@ pub fn shm_frame_path() -> PathBuf {
 
 pub fn encoded_socket_path() -> PathBuf {
     pico_data_dir().join("vr-encoded.sock")
+}
+
+pub fn dmabuf_socket_path() -> PathBuf {
+    pico_data_dir().join("vr-dmabuf.sock")
 }
 
 /// Binary 26-joint OpenXR hand tracking payload sent per hand in `BridgeTrackingPacket` (792 bytes).
@@ -263,6 +270,67 @@ const _: () = assert!(std::mem::size_of::<BridgeBodyTrackerData>() == 64);
 const _: () = assert!(std::mem::size_of::<BridgeTrackingPacket>() == 2536);
 const _: () = assert!(std::mem::size_of::<EncodedEyePacketHeader>() == 104);
 
+/// Sent with `SCM_RIGHTS` carrying `DMABUF_SLOTS` (2) DMA-BUF fds over `vr-dmabuf.sock` (56 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DmabufInitPacket {
+    pub magic: u32,        // offset 0: DMABUF_INIT_MAGIC
+    pub version: u32,      // offset 4: DMABUF_PROTOCOL_VERSION (1)
+    pub generation: u32,   // offset 8
+    pub slot_count: u32,   // offset 12: DMABUF_SLOTS (2)
+    pub width: u32,        // offset 16: total stereo width (eye_w * 2)
+    pub height: u32,       // offset 20: eye_h
+    pub drm_fourcc: u32,   // offset 24: e.g. AB24 or AR24
+    pub pad: u32,          // offset 28: 0
+    pub modifier: u64,     // offset 32: DRM_FORMAT_MOD_LINEAR (0)
+    pub strides: [u32; 2], // offset 40
+    pub sizes: [u32; 2],   // offset 48
+}
+
+/// Sent per frame after Vulkan capture fence retires over `vr-dmabuf.sock` (96 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DmabufFramePacket {
+    pub magic: u32,          // offset 0: DMABUF_FRAME_MAGIC
+    pub generation: u32,     // offset 4
+    pub slot: u32,           // offset 8: 0 or 1
+    pub frame_index: u32,    // offset 12
+    pub width: u32,          // offset 16
+    pub height: u32,         // offset 20
+    pub pose_flags: u32,     // offset 24: bit 0 = SHM_POSE_VALID
+    pub pad: u32,            // offset 28
+    pub pose_rot: [f32; 4],  // offset 32
+    pub pose_pos: [f32; 3],  // offset 48
+    pub pad2: f32,           // offset 60
+    pub left_gaze: [f32; 2], // offset 64
+    pub right_gaze: [f32; 2],// offset 72
+    pub pose_ts_ns: i64,     // offset 80
+    pub capture_ts_ns: i64,  // offset 88
+}
+
+/// Sent back to `driver_pico_linux.so` when VA VPP finishes reading a DMA-BUF slot (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DmabufAckPacket {
+    pub magic: u32,      // offset 0: DMABUF_ACK_MAGIC
+    pub generation: u32, // offset 4
+    pub slot: u32,       // offset 8
+    pub status: u32,     // offset 12: 0 = released OK, 1 = import/encode failed
+}
+
+const _: () = assert!(std::mem::size_of::<DmabufInitPacket>() == 56);
+const _: () = assert!(std::mem::offset_of!(DmabufInitPacket, modifier) == 32);
+const _: () = assert!(std::mem::offset_of!(DmabufInitPacket, strides) == 40);
+const _: () = assert!(std::mem::offset_of!(DmabufInitPacket, sizes) == 48);
+const _: () = assert!(std::mem::size_of::<DmabufFramePacket>() == 96);
+const _: () = assert!(std::mem::offset_of!(DmabufFramePacket, pose_rot) == 32);
+const _: () = assert!(std::mem::offset_of!(DmabufFramePacket, pose_pos) == 48);
+const _: () = assert!(std::mem::offset_of!(DmabufFramePacket, left_gaze) == 64);
+const _: () = assert!(std::mem::offset_of!(DmabufFramePacket, right_gaze) == 72);
+const _: () = assert!(std::mem::offset_of!(DmabufFramePacket, pose_ts_ns) == 80);
+const _: () = assert!(std::mem::offset_of!(DmabufFramePacket, capture_ts_ns) == 88);
+const _: () = assert!(std::mem::size_of::<DmabufAckPacket>() == 16);
+
 /// Binary haptic feedback packet sent from C++ `driver_pico_linux.so` -> Rust server.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -272,6 +340,15 @@ pub struct BridgeHapticPacket {
     pub amplitude: f32,
     pub duration: f32,
     pub frequency: f32,
+}
+
+pub const SHM_POSE_VALID: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShmFramePose {
+    pub orientation: [f32; 4],
+    pub position: [f32; 3],
+    pub timestamp_ns: i64,
 }
 
 /// Shared memory header at offset 0 of `vr-frames.shm` (128 bytes, matches `driver_pico_linux.cpp`).
@@ -287,12 +364,16 @@ pub struct ShmFrameHeader {
     pub timestamp_ns: i64,
     pub left_gaze: [f32; 2],
     pub right_gaze: [f32; 2],
-    pub _reserved: [u8; 72],
+    pub pose_rot: [f32; 4],
+    pub pose_pos: [f32; 3],
+    pub pose_flags: u32,
+    pub pose_ts_ns: i64,
+    pub _reserved: [u8; 32],
 }
 
 /// Battery for the driver: 0.0..=1.0, or NaN when there is no valid reading (the driver then
 /// reports no battery to SteamVR instead of a made-up level).
-fn battery_fraction(percent: i32) -> f32 {
+pub(crate) fn battery_fraction(percent: i32) -> f32 {
     if (0..=100).contains(&percent) {
         percent as f32 / 100.0
     } else {
@@ -405,106 +486,7 @@ pub(crate) fn spawn_bridge_at(
                                         first_send = false;
                                     }
                                     {
-                                        let snap = hub_c.snapshot();
-                                        // The official driver's controller origin (render models and bindings expect it).
-                                        let model = hub_c.controller_model();
-                                        let (mut left_pos, mut left_rot) = (snap.left_controller_pose.position, snap.left_controller_pose.orientation);
-                                        let (mut right_pos, mut right_rot) = (snap.right_controller_pose.position, snap.right_controller_pose.orientation);
-                                        crate::vr::controller_offset::apply(&model.offset(true), &mut left_pos, &mut left_rot);
-                                        crate::vr::controller_offset::apply(&model.offset(false), &mut right_pos, &mut right_rot);
-                                        let steamvr_gaze = snap.eye.steamvr_gaze_dir();
-                                        let pkt = BridgeTrackingPacket {
-                                            magic: BRIDGE_MAGIC,
-                                            version: BRIDGE_VERSION,
-                                            timestamp_ns: snap.hmd.timestamp_ns,
-                                            hmd_active: u32::from(snap.hmd.active),
-                                            hmd_pos: snap.hmd.position,
-                                            hmd_rot: snap.hmd.orientation,
-                                            hmd_lin_vel: snap.hmd.linear_velocity,
-                                            hmd_ang_vel: snap.hmd.angular_velocity,
-                                            ipd: snap.ipd,
-                                            refresh_rate: snap.refresh_rate.clamp(30.0, 144.0),
-                                            eye_width: snap.render_eye_width.clamp(320, 8192) & !1,
-                                            eye_height: snap.render_eye_height.clamp(320, 8192) & !1,
-                                            dp_mode: snap.dp_mode,
-                                            dp_rotation: snap.dp_rotation,
-                                            enc_codec: snap.enc_codec,
-                                            enc_bitrate_kbps: snap.enc_bitrate_kbps,
-                                            enc_force_idr_seq: snap.enc_force_idr_seq,
-                                            enc_aadt_mode: snap.enc_aadt_mode,
-                                            dp_relink_seq: snap.dp_relink_seq,
-                                            left_gaze: snap.eye.left_gaze_2d,
-                                            right_gaze: snap.eye.right_gaze_2d,
-                                            left_fov: [
-                                                snap.left_fov.left,
-                                                snap.left_fov.right,
-                                                snap.left_fov.up,
-                                                snap.left_fov.down,
-                                            ],
-                                            right_fov: [
-                                                snap.right_fov.left,
-                                                snap.right_fov.right,
-                                                snap.right_fov.up,
-                                                snap.right_fov.down,
-                                            ],
-                                            left_active: u32::from(snap.left_controller_pose.active),
-                                            left_pos,
-                                            left_rot,
-                                            left_lin_vel: snap.left_controller_pose.linear_velocity,
-                                            left_ang_vel: snap.left_controller_pose.angular_velocity,
-                                            left_buttons: snap.left_controller.state_bitmask,
-                                            left_joy_x: snap.left_controller.joystick_x,
-                                            left_joy_y: snap.left_controller.joystick_y,
-                                            left_trigger: snap.left_controller.trigger,
-                                            left_grip: snap.left_controller.grip,
-                                            right_active: u32::from(snap.right_controller_pose.active),
-                                            right_pos,
-                                            right_rot,
-                                            right_lin_vel: snap.right_controller_pose.linear_velocity,
-                                            right_ang_vel: snap.right_controller_pose.angular_velocity,
-                                            right_buttons: snap.right_controller.state_bitmask,
-                                            right_joy_x: snap.right_controller.joystick_x,
-                                            right_joy_y: snap.right_controller.joystick_y,
-                                            right_trigger: snap.right_controller.trigger,
-                                            right_grip: snap.right_controller.grip,
-                                            left_hand: BridgeHandData::from(&snap.left_hand),
-                                            right_hand: BridgeHandData::from(&snap.right_hand),
-                                            eye_to_head_valid: u32::from(snap.eye_to_head_valid),
-                                            eye_to_head_pad: 0,
-                                            left_eye_pos: snap.left_eye_pos,
-                                            left_eye_rot: snap.left_eye_rot,
-                                            right_eye_pos: snap.right_eye_pos,
-                                            right_eye_rot: snap.right_eye_rot,
-                                            tracking_origin: snap.tracking_origin as u32,
-                                            local_space_height: snap.local_space_height,
-                                            hmd_battery: battery_fraction(snap.hmd_battery_percent),
-                                            left_battery: battery_fraction(snap.left_controller.battery_percent),
-                                            right_battery: battery_fraction(snap.right_controller.battery_percent),
-                                            left_lin_acc: snap.left_controller_pose.linear_acceleration,
-                                            right_lin_acc: snap.right_controller_pose.linear_acceleration,
-                                            gaze_valid: u32::from(steamvr_gaze.is_some()),
-                                            gaze_dir: steamvr_gaze.unwrap_or([0.0, 0.0, -1.0]),
-                                            body_trackers: std::array::from_fn(|slot| {
-                                                let j_idx = BODY_TRACKER_JOINTS[slot];
-                                                let enabled = (snap.body_tracking.enabled_tracker_mask
-                                                    & (1u32 << slot))
-                                                    != 0;
-                                                let mapped = snap.motion_trackers.roles[slot];
-                                                let j = if let Some(id) = mapped {
-                                                    snap.motion_trackers.poses.get(&id).copied().unwrap_or_default()
-                                                } else { snap.body_tracking.joints[j_idx] };
-                                                let active = enabled && j.valid && (mapped.is_some() || snap.body_tracking.active);
-                                                BridgeBodyTrackerData {
-                                                    active: u32::from(active),
-                                                    joint_type: j_idx as u32,
-                                                    pos: j.pos,
-                                                    rot: j.rot,
-                                                    lin_vel: j.lin_vel,
-                                                    ang_vel: j.ang_vel,
-                                                    pad: 0,
-                                                }
-                                            }),
-                                        };
+                                        let pkt = hub_c.build_bridge_packet();
                                         let bytes = unsafe {
                                             std::slice::from_raw_parts(
                                                 (&pkt as *const BridgeTrackingPacket) as *const u8,
@@ -560,8 +542,8 @@ pub struct SteamVrShmReader {
 
 unsafe impl Send for SteamVrShmReader {}
 
-/// Left eye RGBA, right eye RGBA, frame timestamp (ns), left and right 2D gaze.
-pub type StereoRgba = (Vec<u8>, Vec<u8>, i64, [f32; 2], [f32; 2]);
+/// Left eye RGBA, right eye RGBA, frame timestamp (ns), left and right 2D gaze, optional render-time pose.
+pub type StereoRgba = (Vec<u8>, Vec<u8>, i64, [f32; 2], [f32; 2], Option<ShmFramePose>);
 
 impl SteamVrShmReader {
     pub fn open_or_create() -> anyhow::Result<Self> {
@@ -612,6 +594,8 @@ impl SteamVrShmReader {
             return None;
         }
         let hdr = unsafe { &*hdr_ptr };
+        let mut left = Vec::new();
+        let mut right = Vec::new();
         for _attempt in 0..8 {
             let seq1 = hdr.seq.load(Ordering::Acquire);
             if seq1 == 0 || seq1 == self.last_seq {
@@ -621,6 +605,7 @@ impl SteamVrShmReader {
                 std::thread::sleep(Duration::from_micros(500));
                 continue;
             }
+            let version = unsafe { std::ptr::read_volatile(&(*hdr_ptr).version) };
             let src_w = unsafe { std::ptr::read_volatile(&(*hdr_ptr).width) } as usize;
             let src_h = unsafe { std::ptr::read_volatile(&(*hdr_ptr).height) } as usize;
             let stride = unsafe { std::ptr::read_volatile(&(*hdr_ptr).stride) } as usize;
@@ -628,6 +613,10 @@ impl SteamVrShmReader {
             let ts = unsafe { std::ptr::read_volatile(&(*hdr_ptr).timestamp_ns) };
             let left_gaze = unsafe { std::ptr::read_volatile(&(*hdr_ptr).left_gaze) };
             let right_gaze = unsafe { std::ptr::read_volatile(&(*hdr_ptr).right_gaze) };
+            let pose_rot = unsafe { std::ptr::read_volatile(&(*hdr_ptr).pose_rot) };
+            let pose_pos = unsafe { std::ptr::read_volatile(&(*hdr_ptr).pose_pos) };
+            let pose_flags = unsafe { std::ptr::read_volatile(&(*hdr_ptr).pose_flags) };
+            let pose_ts_ns = unsafe { std::ptr::read_volatile(&(*hdr_ptr).pose_ts_ns) };
             let is_bgra = format == 2;
 
             if src_w < 4
@@ -646,8 +635,8 @@ impl SteamVrShmReader {
             };
             let eye_src_w = src_w / 2;
             let row_bytes = dst_w * 4;
-            let mut left = vec![0u8; row_bytes * dst_h];
-            let mut right = vec![0u8; row_bytes * dst_h];
+            left.resize(row_bytes * dst_h, 0);
+            right.resize(row_bytes * dst_h, 0);
 
             if eye_src_w == dst_w && src_h == dst_h && !is_bgra {
                 for y in 0..dst_h {
@@ -690,7 +679,21 @@ impl SteamVrShmReader {
             let seq2 = hdr.seq.load(Ordering::Acquire);
             if seq1 == seq2 {
                 self.last_seq = seq1;
-                return Some((left, right, ts, left_gaze, right_gaze));
+                let q2 = pose_rot[0] * pose_rot[0]
+                    + pose_rot[1] * pose_rot[1]
+                    + pose_rot[2] * pose_rot[2]
+                    + pose_rot[3] * pose_rot[3];
+                let pose_valid = version >= 2
+                    && (pose_flags & SHM_POSE_VALID) != 0
+                    && q2.is_finite()
+                    && (0.5..1.5).contains(&q2)
+                    && pose_pos.iter().all(|v| v.is_finite());
+                let pose = pose_valid.then_some(ShmFramePose {
+                    orientation: pose_rot,
+                    position: pose_pos,
+                    timestamp_ns: pose_ts_ns,
+                });
+                return Some((left, right, ts, left_gaze, right_gaze, pose));
             }
         }
         None
@@ -794,6 +797,461 @@ pub struct StereoFrameChannels {
     pub right_tx: mpsc::Sender<Vec<u8>>,
 }
 
+#[cfg(any(native_qsv, test))]
+#[allow(dead_code)]
+pub(crate) struct DmabufSlotSet {
+    pub generation: u32,
+    pub width: u32,
+    pub height: u32,
+    pub drm_fourcc: u32,
+    pub modifier: u64,
+    pub strides: [u32; DMABUF_SLOTS],
+    pub sizes: [u32; DMABUF_SLOTS],
+    pub fds: [std::os::fd::OwnedFd; DMABUF_SLOTS],
+}
+
+#[cfg(any(native_qsv, test))]
+pub(crate) struct DmabufAckChannel {
+    fd: std::os::fd::OwnedFd,
+    rejected: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(any(native_qsv, test))]
+impl DmabufAckChannel {
+    fn new(fd: std::os::fd::OwnedFd) -> Self {
+        Self {
+            fd,
+            rejected: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn send_ack(&self, generation: u32, slot: u32, status: u32) {
+        use std::os::fd::AsRawFd;
+        let pkt = DmabufAckPacket {
+            magic: DMABUF_ACK_MAGIC,
+            generation,
+            slot,
+            status,
+        };
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&pkt as *const DmabufAckPacket).cast::<u8>(),
+                std::mem::size_of::<DmabufAckPacket>(),
+            )
+        };
+        let _ = unsafe {
+            libc::send(
+                self.fd.as_raw_fd(),
+                bytes.as_ptr().cast::<libc::c_void>(),
+                bytes.len(),
+                libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+            )
+        };
+    }
+
+    pub(crate) fn reject(&self, generation: u32, slot: u32) {
+        self.rejected.store(true, Ordering::Release);
+        self.send_ack(generation, slot, 1);
+    }
+
+    pub(crate) fn is_rejected(&self) -> bool {
+        self.rejected.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(any(native_qsv, test))]
+pub(crate) struct DmabufSlotLease {
+    ack: Arc<DmabufAckChannel>,
+    generation: u32,
+    slot: u32,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(any(native_qsv, test))]
+impl DmabufSlotLease {
+    pub(crate) fn mark_failed(&self) {
+        self.failed.store(true, Ordering::Release);
+        self.ack.reject(self.generation, self.slot);
+    }
+}
+
+#[cfg(any(native_qsv, test))]
+impl Drop for DmabufSlotLease {
+    fn drop(&mut self) {
+        let status = u32::from(self.failed.load(Ordering::Acquire));
+        if status == 0 {
+            self.ack.send_ack(self.generation, self.slot, 0);
+        }
+    }
+}
+
+#[cfg(any(native_qsv, test))]
+pub(crate) struct DmabufFrame {
+    pub set: Arc<DmabufSlotSet>,
+    pub slot: usize,
+    pub lease: Arc<DmabufSlotLease>,
+    pub frame_index: u32,
+    pub timestamp_ns: i64,
+    pub left_gaze: [f32; 2],
+    pub right_gaze: [f32; 2],
+    pub pose: Option<ShmFramePose>,
+}
+
+#[cfg(any(native_qsv, test))]
+pub(crate) struct SteamVrDmabufReceiver {
+    listener: std::os::fd::OwnedFd,
+    path: PathBuf,
+    bound_id: Option<(u64, u64)>,
+    client: Option<std::os::fd::OwnedFd>,
+    ack: Option<Arc<DmabufAckChannel>>,
+    current_set: Option<Arc<DmabufSlotSet>>,
+    rejected: bool,
+}
+
+#[cfg(any(native_qsv, test))]
+impl SteamVrDmabufReceiver {
+    pub(crate) fn bind(path: PathBuf) -> anyhow::Result<Self> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let path_bytes = path.as_os_str().as_bytes();
+        let mut sun: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        anyhow::ensure!(
+            !path_bytes.is_empty() && path_bytes.len() < sun.sun_path.len(),
+            "DMA-BUF socket path too long: {}",
+            path.display()
+        );
+        let c_path = CString::new(path_bytes)?;
+        let _ = std::fs::remove_file(&path);
+
+        let raw_fd = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                0,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let listener = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+        sun.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                c_path.as_ptr(),
+                sun.sun_path.as_mut_ptr(),
+                c_path.as_bytes_with_nul().len(),
+            );
+        }
+        let rc = unsafe {
+            libc::bind(
+                listener.as_raw_fd(),
+                (&sun as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let bound_id = std::fs::metadata(&path).ok().map(|m| (m.dev(), m.ino()));
+        if unsafe { libc::listen(listener.as_raw_fd(), 2) } < 0 {
+            let err = std::io::Error::last_os_error();
+            if let Some(id) = bound_id
+                && std::fs::metadata(&path)
+                    .ok()
+                    .map(|m| (m.dev(), m.ino()))
+                    == Some(id)
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+            return Err(err.into());
+        }
+        Ok(Self {
+            listener,
+            path,
+            bound_id,
+            client: None,
+            ack: None,
+            current_set: None,
+            rejected: false,
+        })
+    }
+
+    pub(crate) fn is_connected(&self) -> bool {
+        self.client.is_some()
+    }
+
+    pub(crate) fn was_rejected(&self) -> bool {
+        self.rejected
+    }
+
+    fn close_client(&mut self) {
+        self.current_set = None;
+        self.ack = None;
+        self.client = None;
+    }
+
+    pub(crate) fn poll_next(&mut self, timeout_ms: i32) -> Option<DmabufFrame> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        if self.ack.as_ref().is_some_and(|a| a.is_rejected()) {
+            self.rejected = true;
+            self.close_client();
+            return None;
+        }
+
+        let deadline = (timeout_ms > 0)
+            .then(|| std::time::Instant::now() + Duration::from_millis(timeout_ms as u64));
+
+        loop {
+            let wait_ms = match deadline {
+                Some(dl) => dl
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_millis()
+                    .min(i32::MAX as u128) as i32,
+                None => 0,
+            };
+
+            let mut fds = [
+                libc::pollfd {
+                    fd: self.listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.client.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let nfds = if self.client.is_some() { 2 } else { 1 };
+            let pr = unsafe { libc::poll(fds.as_mut_ptr(), nfds, wait_ms) };
+            if pr < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return None;
+            }
+            if pr == 0 {
+                return None;
+            }
+
+            if (fds[0].revents & libc::POLLIN) != 0 {
+                let cfd = unsafe {
+                    libc::accept4(
+                        self.listener.as_raw_fd(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                    )
+                };
+                if cfd >= 0 {
+                    let client = unsafe { OwnedFd::from_raw_fd(cfd) };
+                    let ack_fd = match client.try_clone() {
+                        Ok(f) => f,
+                        Err(_) => {
+                            drop(client);
+                            continue;
+                        }
+                    };
+                    self.close_client();
+                    self.client = Some(client);
+                    self.ack = Some(Arc::new(DmabufAckChannel::new(ack_fd)));
+                    debug!("driver_pico_linux.so connected to vr-dmabuf.sock");
+                    // Continue loop to read any immediately queued init/frame packet.
+                    if (fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) == 0 {
+                        continue;
+                    }
+                }
+            }
+
+            if self.client.is_none() || fds[1].revents == 0 {
+                if deadline.is_none() {
+                    return None;
+                }
+                continue;
+            }
+
+            let cfd = self.client.as_ref()?.as_raw_fd();
+            let mut payload = [0u8; 128];
+            let mut iov = libc::iovec {
+                iov_base: payload.as_mut_ptr().cast::<libc::c_void>(),
+                iov_len: payload.len(),
+            };
+            const CMSG_CAP: usize = unsafe {
+                libc::CMSG_SPACE((DMABUF_SLOTS * std::mem::size_of::<libc::c_int>()) as u32)
+            } as usize;
+            #[repr(C, align(8))]
+            struct CmsgBuf([u8; CMSG_CAP]);
+            let mut cmsg_buf = CmsgBuf([0u8; CMSG_CAP]);
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cmsg_buf.0.as_mut_ptr().cast::<libc::c_void>();
+            msg.msg_controllen = cmsg_buf.0.len();
+
+            let n = unsafe { libc::recvmsg(cfd, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::EAGAIN) => {
+                        if deadline.is_none() {
+                            return None;
+                        }
+                        continue;
+                    }
+                    Some(libc::EINTR) => continue,
+                    _ => {
+                        self.close_client();
+                        return None;
+                    }
+                }
+            }
+            if n == 0 {
+                debug!("driver_pico_linux.so disconnected from vr-dmabuf.sock");
+                self.close_client();
+                return None;
+            }
+
+            // Always drain all received SCM_RIGHTS fds so none can ever leak.
+            let mut rx_fds: Vec<OwnedFd> = Vec::with_capacity(DMABUF_SLOTS);
+            unsafe {
+                let mut chdr = libc::CMSG_FIRSTHDR(&msg);
+                while !chdr.is_null() {
+                    if (*chdr).cmsg_level == libc::SOL_SOCKET
+                        && (*chdr).cmsg_type == libc::SCM_RIGHTS
+                    {
+                        let hdr_len = libc::CMSG_LEN(0) as usize;
+                        let data_len = (*chdr).cmsg_len.saturating_sub(hdr_len);
+                        let fd_count = data_len / std::mem::size_of::<libc::c_int>();
+                        let data_ptr = libc::CMSG_DATA(chdr);
+                        for i in 0..fd_count {
+                            let mut raw = -1i32;
+                            std::ptr::copy_nonoverlapping(
+                                data_ptr.add(i * std::mem::size_of::<libc::c_int>()),
+                                (&mut raw as *mut i32).cast::<u8>(),
+                                std::mem::size_of::<libc::c_int>(),
+                            );
+                            if raw >= 0 {
+                                rx_fds.push(OwnedFd::from_raw_fd(raw));
+                            }
+                        }
+                    }
+                    chdr = libc::CMSG_NXTHDR(&msg, chdr);
+                }
+            }
+
+            let n = n as usize;
+            if n >= 4 {
+                let magic = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+                if magic == DMABUF_INIT_MAGIC && n == std::mem::size_of::<DmabufInitPacket>() {
+                    let pkt: DmabufInitPacket =
+                        unsafe { std::ptr::read_unaligned(payload.as_ptr().cast()) };
+                    let rx_fd_count = rx_fds.len();
+                    let valid = pkt.version == DMABUF_PROTOCOL_VERSION
+                        && pkt.slot_count as usize == DMABUF_SLOTS
+                        && pkt.width >= 8
+                        && pkt.width % 2 == 0
+                        && pkt.height >= 4
+                        && rx_fd_count == DMABUF_SLOTS
+                        && pkt.strides.iter().all(|&s| s >= pkt.width.saturating_mul(4));
+                    if valid && let Ok(fds) = <[OwnedFd; DMABUF_SLOTS]>::try_from(rx_fds) {
+                        self.current_set = Some(Arc::new(DmabufSlotSet {
+                            generation: pkt.generation,
+                            width: pkt.width,
+                            height: pkt.height,
+                            drm_fourcc: pkt.drm_fourcc,
+                            modifier: pkt.modifier,
+                            strides: pkt.strides,
+                            sizes: pkt.sizes,
+                            fds,
+                        }));
+                        continue;
+                    }
+                    warn!(
+                        version = pkt.version,
+                        slots = pkt.slot_count,
+                        rx_fd_count,
+                        width = pkt.width,
+                        height = pkt.height,
+                        "invalid DmabufInitPacket on vr-dmabuf.sock"
+                    );
+                    continue;
+                }
+                if magic == DMABUF_FRAME_MAGIC && n == std::mem::size_of::<DmabufFramePacket>() {
+                    drop(rx_fds);
+                    let pkt: DmabufFramePacket =
+                        unsafe { std::ptr::read_unaligned(payload.as_ptr().cast()) };
+                    let Some(set) = self.current_set.as_ref() else {
+                        continue;
+                    };
+                    let Some(ack) = self.ack.as_ref() else {
+                        continue;
+                    };
+                    if pkt.generation != set.generation
+                        || (pkt.slot as usize) >= DMABUF_SLOTS
+                        || pkt.width != set.width
+                        || pkt.height != set.height
+                    {
+                        continue;
+                    }
+                    let q2 = pkt.pose_rot[0] * pkt.pose_rot[0]
+                        + pkt.pose_rot[1] * pkt.pose_rot[1]
+                        + pkt.pose_rot[2] * pkt.pose_rot[2]
+                        + pkt.pose_rot[3] * pkt.pose_rot[3];
+                    let pose_valid = (pkt.pose_flags & SHM_POSE_VALID) != 0
+                        && q2.is_finite()
+                        && (0.5..1.5).contains(&q2)
+                        && pkt.pose_pos.iter().all(|v| v.is_finite());
+                    let pose = pose_valid.then_some(ShmFramePose {
+                        orientation: pkt.pose_rot,
+                        position: pkt.pose_pos,
+                        timestamp_ns: pkt.pose_ts_ns,
+                    });
+                    let lease = Arc::new(DmabufSlotLease {
+                        ack: Arc::clone(ack),
+                        generation: pkt.generation,
+                        slot: pkt.slot,
+                        failed: std::sync::atomic::AtomicBool::new(false),
+                    });
+                    return Some(DmabufFrame {
+                        set: Arc::clone(set),
+                        slot: pkt.slot as usize,
+                        lease,
+                        frame_index: pkt.frame_index,
+                        timestamp_ns: pkt.capture_ts_ns,
+                        left_gaze: pkt.left_gaze,
+                        right_gaze: pkt.right_gaze,
+                        pose,
+                    });
+                }
+            }
+            drop(rx_fds);
+            if deadline.is_none() {
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(any(native_qsv, test))]
+impl Drop for SteamVrDmabufReceiver {
+    fn drop(&mut self) {
+        self.close_client();
+        if let Some(id) = self.bound_id
+            && std::fs::metadata(&self.path)
+                .ok()
+                .map(|m| (m.dev(), m.ino()))
+                == Some(id)
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -809,5 +1267,245 @@ mod tests {
         assert_eq!(std::mem::size_of::<EncodedEyePacketHeader>(), 104);
         assert_eq!(std::mem::size_of::<BridgeHapticPacket>(), 20);
         assert_eq!(std::mem::size_of::<ShmFrameHeader>(), 128);
+        assert_eq!(std::mem::offset_of!(ShmFrameHeader, pose_rot), 56);
+        assert_eq!(std::mem::offset_of!(ShmFrameHeader, pose_pos), 72);
+        assert_eq!(std::mem::offset_of!(ShmFrameHeader, pose_flags), 84);
+        assert_eq!(std::mem::offset_of!(ShmFrameHeader, pose_ts_ns), 88);
+        assert_eq!(std::mem::size_of::<DmabufInitPacket>(), 56);
+        assert_eq!(std::mem::offset_of!(DmabufInitPacket, modifier), 32);
+        assert_eq!(std::mem::offset_of!(DmabufInitPacket, strides), 40);
+        assert_eq!(std::mem::offset_of!(DmabufInitPacket, sizes), 48);
+        assert_eq!(std::mem::size_of::<DmabufFramePacket>(), 96);
+        assert_eq!(std::mem::offset_of!(DmabufFramePacket, pose_rot), 32);
+        assert_eq!(std::mem::offset_of!(DmabufFramePacket, pose_pos), 48);
+        assert_eq!(std::mem::offset_of!(DmabufFramePacket, left_gaze), 64);
+        assert_eq!(std::mem::offset_of!(DmabufFramePacket, right_gaze), 72);
+        assert_eq!(std::mem::offset_of!(DmabufFramePacket, pose_ts_ns), 80);
+        assert_eq!(std::mem::offset_of!(DmabufFramePacket, capture_ts_ns), 88);
+        assert_eq!(std::mem::size_of::<DmabufAckPacket>(), 16);
+    }
+
+    #[test]
+    fn dmabuf_seqpacket_init_frame_and_lease_ack_roundtrip() {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = std::env::temp_dir().join(format!(
+            "pico-dmabuf-test-{}.sock",
+            uuid::Uuid::new_v4()
+        ));
+        let mut rx = SteamVrDmabufReceiver::bind(path.clone()).unwrap();
+        assert!(path.exists());
+
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let client_raw = unsafe {
+            libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0)
+        };
+        assert!(client_raw >= 0);
+        let client = unsafe { OwnedFd::from_raw_fd(client_raw) };
+        let mut sun: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        sun.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                c_path.as_ptr(),
+                sun.sun_path.as_mut_ptr(),
+                c_path.as_bytes_with_nul().len(),
+            );
+            assert_eq!(
+                libc::connect(
+                    client.as_raw_fd(),
+                    (&sun as *const libc::sockaddr_un).cast(),
+                    std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+                ),
+                0
+            );
+        }
+
+        // Create two memfds simulating DMA-BUF slot fds
+        let fds = [0, 1].map(|_| {
+            let fd = unsafe { libc::memfd_create(c"pico-dmabuf-test".as_ptr(), libc::MFD_CLOEXEC) };
+            assert!(fd >= 0);
+            unsafe { OwnedFd::from_raw_fd(fd) }
+        });
+        let raw_fds = [fds[0].as_raw_fd(), fds[1].as_raw_fd()];
+        let init = DmabufInitPacket {
+            magic: DMABUF_INIT_MAGIC,
+            version: DMABUF_PROTOCOL_VERSION,
+            generation: 7,
+            slot_count: 2,
+            width: 16,
+            height: 8,
+            drm_fourcc: u32::from_le_bytes(*b"AB24"),
+            pad: 0,
+            modifier: 0,
+            strides: [64, 64],
+            sizes: [512, 512],
+        };
+        let mut iov = libc::iovec {
+            iov_base: (&init as *const DmabufInitPacket).cast_mut().cast(),
+            iov_len: std::mem::size_of::<DmabufInitPacket>(),
+        };
+        const CTRL_LEN: usize = unsafe {
+            libc::CMSG_SPACE((2 * std::mem::size_of::<libc::c_int>()) as u32)
+        } as usize;
+        #[repr(C, align(8))]
+        struct Ctrl([u8; CTRL_LEN]);
+        let mut ctrl = Ctrl([0u8; CTRL_LEN]);
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = ctrl.0.as_mut_ptr().cast();
+        msg.msg_controllen = ctrl.0.len();
+        unsafe {
+            let chdr = libc::CMSG_FIRSTHDR(&msg);
+            (*chdr).cmsg_level = libc::SOL_SOCKET;
+            (*chdr).cmsg_type = libc::SCM_RIGHTS;
+            (*chdr).cmsg_len = libc::CMSG_LEN((2 * std::mem::size_of::<libc::c_int>()) as u32) as usize;
+            std::ptr::copy_nonoverlapping(
+                raw_fds.as_ptr().cast::<u8>(),
+                libc::CMSG_DATA(chdr),
+                2 * std::mem::size_of::<libc::c_int>(),
+            );
+            assert_eq!(
+                libc::sendmsg(client.as_raw_fd(), &msg, libc::MSG_NOSIGNAL),
+                std::mem::size_of::<DmabufInitPacket>() as isize
+            );
+        }
+
+        let rot = [0.0, 0.70710677, 0.0, 0.70710677];
+        let pos = [0.2, 1.5, -0.3];
+        let send_frame = |slot: u32, idx: u32| {
+            let frame = DmabufFramePacket {
+                magic: DMABUF_FRAME_MAGIC,
+                generation: 7,
+                slot,
+                frame_index: idx,
+                width: 16,
+                height: 8,
+                pose_flags: SHM_POSE_VALID,
+                pad: 0,
+                pose_rot: rot,
+                pose_pos: pos,
+                pad2: 0.0,
+                left_gaze: [0.4, 0.6],
+                right_gaze: [0.5, 0.5],
+                pose_ts_ns: 123_456,
+                capture_ts_ns: 789_012,
+            };
+            let rc = unsafe {
+                libc::send(
+                    client.as_raw_fd(),
+                    (&frame as *const DmabufFramePacket).cast(),
+                    std::mem::size_of::<DmabufFramePacket>(),
+                    libc::MSG_NOSIGNAL,
+                )
+            };
+            assert_eq!(rc, std::mem::size_of::<DmabufFramePacket>() as isize);
+        };
+        let recv_ack = || {
+            let mut ack = DmabufAckPacket::default();
+            let rc = unsafe {
+                libc::recv(
+                    client.as_raw_fd(),
+                    (&mut ack as *mut DmabufAckPacket).cast(),
+                    std::mem::size_of::<DmabufAckPacket>(),
+                    0,
+                )
+            };
+            assert_eq!(rc, std::mem::size_of::<DmabufAckPacket>() as isize);
+            ack
+        };
+
+        // Frame 0: normal drop sends status = 0
+        send_frame(0, 10);
+        let f0 = rx.poll_next(500).expect("expected DMA-BUF frame 0");
+        assert_eq!(f0.slot, 0);
+        assert_eq!(f0.frame_index, 10);
+        assert_eq!(f0.timestamp_ns, 789_012);
+        assert_eq!(f0.left_gaze, [0.4, 0.6]);
+        assert_eq!(
+            f0.pose,
+            Some(ShmFramePose {
+                orientation: rot,
+                position: pos,
+                timestamp_ns: 123_456,
+            })
+        );
+        drop(f0);
+        let a0 = recv_ack();
+        assert_eq!((a0.magic, a0.generation, a0.slot, a0.status), (DMABUF_ACK_MAGIC, 7, 0, 0));
+
+        // Frame 1: mark_failed() sends status = 1 and marks receiver rejected
+        send_frame(1, 11);
+        let f1 = rx.poll_next(500).expect("expected DMA-BUF frame 1");
+        f1.lease.mark_failed();
+        drop(f1);
+        let a1 = recv_ack();
+        assert_eq!((a1.magic, a1.generation, a1.slot, a1.status), (DMABUF_ACK_MAGIC, 7, 1, 1));
+        assert!(rx.poll_next(50).is_none());
+        assert!(rx.was_rejected());
+
+        drop(rx);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn shm_reader_extracts_render_time_pose_and_falls_back_on_v1() {
+        use std::os::unix::fs::FileExt;
+        let path = std::env::temp_dir().join(format!(
+            "pico-shm-pose-test-{}.bin",
+            uuid::Uuid::new_v4()
+        ));
+        let mut reader = SteamVrShmReader::open_path(&path).unwrap();
+        let writer = OpenOptions::new().write(true).open(&path).unwrap();
+
+        let write_header = |seq: u64, version: u32, rot: [f32; 4], pos: [f32; 3], flags: u32, ts: i64| {
+            writer.write_all_at(&SHM_MAGIC.to_ne_bytes(), 0).unwrap();
+            writer.write_all_at(&version.to_ne_bytes(), 4).unwrap();
+            writer.write_all_at(&8u32.to_ne_bytes(), 16).unwrap(); // width
+            writer.write_all_at(&4u32.to_ne_bytes(), 20).unwrap(); // height
+            writer.write_all_at(&32u32.to_ne_bytes(), 24).unwrap(); // stride
+            writer.write_all_at(&1u32.to_ne_bytes(), 28).unwrap(); // RGBA8
+            for (i, v) in rot.iter().enumerate() {
+                writer.write_all_at(&v.to_ne_bytes(), 56 + (i as u64) * 4).unwrap();
+            }
+            for (i, v) in pos.iter().enumerate() {
+                writer.write_all_at(&v.to_ne_bytes(), 72 + (i as u64) * 4).unwrap();
+            }
+            writer.write_all_at(&flags.to_ne_bytes(), 84).unwrap();
+            writer.write_all_at(&ts.to_ne_bytes(), 88).unwrap();
+            writer.write_all_at(&seq.to_ne_bytes(), 8).unwrap();
+        };
+
+        // v2 valid pose
+        let rot = [0.0, 0.70710677, 0.0, 0.70710677];
+        let pos = [0.1, 1.65, -0.25];
+        write_header(2, 2, rot, pos, SHM_POSE_VALID, 987_654_321);
+        let (_, _, _, _, _, pose) = reader.try_read_stereo_rgba(4, 4).unwrap();
+        assert_eq!(
+            pose,
+            Some(ShmFramePose {
+                orientation: rot,
+                position: pos,
+                timestamp_ns: 987_654_321,
+            })
+        );
+
+        // v2 with flag cleared -> None
+        write_header(4, 2, rot, pos, 0, 987_654_321);
+        assert_eq!(reader.try_read_stereo_rgba(4, 4).unwrap().5, None);
+
+        // v2 with invalid quaternion norm -> None
+        write_header(6, 2, [0.0; 4], pos, SHM_POSE_VALID, 987_654_321);
+        assert_eq!(reader.try_read_stereo_rgba(4, 4).unwrap().5, None);
+
+        // v1 legacy header -> None
+        write_header(8, 1, rot, pos, SHM_POSE_VALID, 987_654_321);
+        assert_eq!(reader.try_read_stereo_rgba(4, 4).unwrap().5, None);
+
+        drop(writer);
+        drop(reader);
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -13,6 +13,17 @@ struct Job {
     id: Option<String>,
     backend: EncoderBackend,
     format: Format,
+    qsv_low_power: Option<bool>,
+}
+
+fn qsv_modes(backend: EncoderBackend, format: Format) -> &'static [Option<bool>] {
+    if backend == EncoderBackend::Qsv
+        && matches!(format.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
+    {
+        &[Some(true), Some(false)]
+    } else {
+        &[None]
+    }
 }
 
 #[derive(Default)]
@@ -34,6 +45,14 @@ impl Bench {
         if let Some(tx) = self.cancel.take() {
             let _ = tx.send(());
         }
+    }
+
+    pub(super) fn cancel_queued(&mut self, job: &Job) -> bool {
+        let before = self.queue.len();
+        self.queue.retain(|q| q != job);
+        let removed = before - self.queue.len();
+        self.total = self.total.saturating_sub(removed);
+        removed > 0
     }
 }
 
@@ -78,7 +97,10 @@ fn advance(s: &mut Gui) {
     b.cancel = Some(cancel);
     b.current = Some(job.clone());
     let tx = s.core.tx.clone();
-    let cfg = s.cfg.clone();
+    let mut cfg = s.cfg.clone();
+    if let Some(lp) = job.qsv_low_power {
+        cfg.qsv_low_power = lp;
+    }
     let peer = s.peer_name().map(str::to_owned);
     let candidate = (!job.routed).then(|| {
         (
@@ -142,10 +164,12 @@ pub(super) fn finish(s: &mut Gui, report: Option<Report>) {
 fn entry(s: &Gui, k: &Kit, job: Job, key: String) -> El {
     let b = &s.encoder_picker.bench;
     let found = b.results.iter().find(|(old, _)| *old == job);
-    let busy = b.current.as_ref() == Some(&job) || b.queue.contains(&job);
-    let result = if b.current.as_ref() == Some(&job) {
+    let running = b.current.as_ref() == Some(&job);
+    let queued = b.queue.contains(&job);
+    let busy = running || queued;
+    let result = if running {
         s.t("测速中…", "Running…").to_owned()
-    } else if busy {
+    } else if queued {
         s.t("等待中", "Queued").to_owned()
     } else {
         match found {
@@ -164,11 +188,33 @@ fn entry(s: &Gui, k: &Kit, job: Job, key: String) -> El {
     let label = if job.routed {
         s.t("当前分屏路由", "Current routes").to_owned()
     } else {
+        let mode = match job.qsv_low_power {
+            Some(true) => s.t(" · VDENC 高效能旁路", " · VDENC"),
+            Some(false) => s.t(" · 标准管线", " · Standard"),
+            None => "",
+        };
         format!(
-            "{} · {}",
+            "{} · {}{mode}",
             backend_name(s, job.backend),
             format_name(job.format)
         )
+    };
+    let action_job = job.clone();
+    let action_btn = if queued {
+        Button::new(s.t("取消", "Cancel"))
+            .variant(ButtonVariant::Outline)
+            .on_press(move |s: &mut Gui| {
+                s.encoder_picker.bench.cancel_queued(&action_job);
+            })
+            .build(k)
+            .key(key)
+    } else {
+        Button::new(s.t("测速", "Run"))
+            .variant(ButtonVariant::Outline)
+            .disabled(b.busy() || s.demo || streaming(&s.st))
+            .on_press(move |s: &mut Gui| start(s, vec![action_job.clone()]))
+            .build(k)
+            .key(key)
     };
     let mut output = col().w_full().gap(4.).px(12.).py(6.).child(
         row()
@@ -178,14 +224,7 @@ fn entry(s: &Gui, k: &Kit, job: Job, key: String) -> El {
             .child(text(label).font(k.ty.ui_medium).color(k.c.text_base))
             .child(spacer())
             .child(text(result).font(k.ty.ui_medium).color(k.c.text_accent))
-            .child(
-                Button::new(s.t("测速", "Run"))
-                    .variant(ButtonVariant::Outline)
-                    .disabled(b.busy() || s.demo || streaming(&s.st))
-                    .on_press(move |s: &mut Gui| start(s, vec![job.clone()]))
-                    .build(k)
-                    .key(key),
-            ),
+            .child(action_btn),
     );
     if !busy && let Some((_, Some(report))) = found {
         for row in &report.samples {
@@ -237,6 +276,7 @@ pub(super) fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
         id: s.cfg.encoder_gpu.clone(),
         backend: s.cfg.encoder_backend,
         format: current(s),
+        qsv_low_power: None,
     };
     list = list.child(entry(s, k, active, "bench-routed".into()));
     let mut jobs = Vec::new();
@@ -247,14 +287,17 @@ pub(super) fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
                 if !allowed(s, format) {
                     continue;
                 }
-                let job = Job {
-                    routed: false,
-                    id: device.id.clone(),
-                    backend: enc.backend,
-                    format,
-                };
-                jobs.push(job.clone());
-                rows.push(entry(s, k, job, format!("bench-run-{}", jobs.len())));
+                for &qsv_low_power in qsv_modes(enc.backend, format) {
+                    let job = Job {
+                        routed: false,
+                        id: device.id.clone(),
+                        backend: enc.backend,
+                        format,
+                        qsv_low_power,
+                    };
+                    jobs.push(job.clone());
+                    rows.push(entry(s, k, job, format!("bench-run-{}", jobs.len())));
+                }
             }
         }
         if !rows.is_empty() {
@@ -311,6 +354,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn queued_benchmark_items_can_be_cancelled_individually() {
+        let job = |format, lp| Job {
+            routed: false,
+            id: Some("intel".into()),
+            backend: EncoderBackend::Qsv,
+            format,
+            qsv_low_power: lp,
+        };
+        let j1 = job(Format::ALL[0], Some(true));
+        let j2 = job(Format::ALL[0], Some(false));
+        let j3 = job(Format::ALL[1], Some(true));
+        let mut b = Bench {
+            current: Some(j1.clone()),
+            queue: [j2.clone(), j3.clone()].into(),
+            total: 3,
+            ..Default::default()
+        };
+        assert!(!b.cancel_queued(&j1));
+        assert_eq!(b.total, 3);
+        assert!(b.cancel_queued(&j2));
+        assert_eq!(b.total, 2);
+        assert!(b.current.as_ref() == Some(&j1));
+        assert!(b.queue.iter().collect::<Vec<_>>() == vec![&j3]);
+        assert!(!b.cancel_queued(&j2));
+        assert_eq!(b.total, 2);
+    }
+
+    #[test]
     fn incoming_stream_cancels_current_and_pending_samples() {
         let mut s = Gui::new(true);
         crate::demo::fill(&mut s);
@@ -320,6 +391,7 @@ mod tests {
             id: None,
             backend: EncoderBackend::Software,
             format: Format::ALL[0],
+            qsv_low_power: None,
         };
         let (tx, mut rx) = oneshot::channel();
         let b = &mut s.encoder_picker.bench;
@@ -347,6 +419,7 @@ mod tests {
             id: None,
             backend: EncoderBackend::Software,
             format: Format::ALL[0],
+            qsv_low_power: None,
         };
         let (tx, mut rx) = oneshot::channel();
         let b = &mut s.encoder_picker.bench;
@@ -378,6 +451,7 @@ mod tests {
                 id: None,
                 backend: EncoderBackend::Software,
                 format,
+                qsv_low_power: None,
             })
             .collect();
         let receive = |s: &mut Gui| {

@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -780,6 +780,69 @@ impl Drop for DesktopEncoderTag {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsbLinkSpeed {
+    HighSpeed,
+    SuperSpeed,
+    Unknown,
+}
+
+impl UsbLinkSpeed {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::HighSpeed => "USB 2.0 (480 Mbps)",
+            Self::SuperSpeed => "USB 3.x (SuperSpeed)",
+            Self::Unknown => "USB",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct UsbVideoFeedback {
+    pub(crate) written: u64,
+    pub(crate) dropped: u64,
+    pub(crate) slow_writes: u64,
+    pub(crate) last_write_us: u32,
+    pub(crate) audio_dropped: u64,
+    pub(crate) audio_late_writes: u64,
+    pub(crate) audio_queue_age_us: u32,
+}
+
+#[derive(Default)]
+pub(super) struct UsbLinkFeedback {
+    written_video: AtomicU64,
+    dropped_video: AtomicU64,
+    slow_writes: AtomicU64,
+    last_write_us: AtomicU32,
+}
+
+impl UsbLinkFeedback {
+    pub(super) fn record_video_write(&self, elapsed: Duration, max_chunk_ms: u64) {
+        self.written_video.fetch_add(1, Ordering::Relaxed);
+        self.last_write_us.store(
+            elapsed.as_micros().min(u128::from(u32::MAX)) as u32,
+            Ordering::Relaxed,
+        );
+        if elapsed >= Duration::from_millis(12) || max_chunk_ms >= 25 {
+            self.slow_writes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn record_video_drop(&self) {
+        self.dropped_video.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> UsbVideoFeedback {
+        UsbVideoFeedback {
+            written: self.written_video.load(Ordering::Relaxed),
+            dropped: self.dropped_video.load(Ordering::Relaxed),
+            slow_writes: self.slow_writes.load(Ordering::Relaxed),
+            last_write_us: self.last_write_us.load(Ordering::Relaxed),
+            ..Default::default()
+        }
+    }
+}
+
 /// Handle for sending multiplexed packets to a connected peer (TCP or USB).
 /// Uses a dedicated high-priority control/audio queue and a small bounded video queue
 /// so congested video never head-of-line blocks KeepAlive, ClockSync, haptics, or audio.
@@ -790,7 +853,8 @@ pub struct PeerSender {
     video_tx: VideoTx,
     peer_addr: String,
     local_addr: Arc<Mutex<Option<SocketAddr>>>,
-    is_usb: bool,
+    usb_speed: Option<UsbLinkSpeed>,
+    usb_feedback: Option<Arc<UsbLinkFeedback>>,
     resync_rx: Option<watch::Receiver<u64>>,
     video_counters: Arc<[(AtomicU64, AtomicU64); 256]>,
     // Local desktop benchmark sink only. Its dummy channels are disconnected.
@@ -818,7 +882,8 @@ impl PeerSender {
             video_tx: VideoTx::Mpsc(video_tx),
             peer_addr,
             local_addr: Arc::new(Mutex::new(None)),
-            is_usb,
+            usb_speed: is_usb.then_some(UsbLinkSpeed::Unknown),
+            usb_feedback: is_usb.then(|| Arc::new(UsbLinkFeedback::default())),
             resync_rx: None,
             benchmark_origin: None,
             desktop_observation: None,
@@ -828,12 +893,17 @@ impl PeerSender {
     }
 
     pub(super) fn usb(
-        ctrl_tx: mpsc::Sender<TransportPacket>, peer_addr: String,
-    ) -> (Self, mpsc::Receiver<UsbVideo>) {
+        ctrl_tx: mpsc::Sender<TransportPacket>,
+        peer_addr: String,
+        speed: UsbLinkSpeed,
+    ) -> (Self, mpsc::Receiver<UsbVideo>, Arc<UsbLinkFeedback>) {
         let (tx, rx) = mpsc::channel(2);
+        let feedback = Arc::new(UsbLinkFeedback::default());
         let mut peer = Self::new(ctrl_tx, mpsc::channel(1).0, peer_addr, true);
         peer.video_tx = VideoTx::Usb(tx);
-        (peer, rx)
+        peer.usb_speed = Some(speed);
+        peer.usb_feedback = Some(Arc::clone(&feedback));
+        (peer, rx, feedback)
     }
 
     fn new_managed(
@@ -849,7 +919,8 @@ impl PeerSender {
             video_tx: VideoTx::Managed(video_queue),
             peer_addr,
             local_addr,
-            is_usb: false,
+            usb_speed: None,
+            usb_feedback: None,
             resync_rx: Some(resync_rx),
             benchmark_origin: None,
             desktop_observation: None,
@@ -944,8 +1015,22 @@ impl PeerSender {
         self.local_addr.lock().ok().and_then(|g| *g)
     }
 
+    pub(crate) fn usb_video_feedback(&self) -> Option<UsbVideoFeedback> {
+        let mut feedback = self.usb_feedback.as_ref()?.snapshot();
+        if let Some(speaker) = &self.speaker {
+            feedback.audio_dropped = speaker.dropped();
+            feedback.audio_late_writes = speaker.late_writes();
+            feedback.audio_queue_age_us = speaker.oldest_age_us(Instant::now());
+        }
+        Some(feedback)
+    }
+
     pub fn is_usb(&self) -> bool {
-        self.is_usb
+        self.usb_speed.is_some()
+    }
+
+    pub fn usb_link_speed(&self) -> Option<UsbLinkSpeed> {
+        self.usb_speed
     }
 
     /// Subscribe to transport keyframe-resync events (fired on `TCP_INFO` congestion purge or
@@ -992,7 +1077,7 @@ impl PeerSender {
     }
 
     pub(crate) fn set_audio_reservation_lanes(&self, lanes: u32) {
-        if !self.is_usb && let Some(speaker) = &self.speaker {
+        if !self.is_usb() && let Some(speaker) = &self.speaker {
             speaker.set_reservation_lanes(lanes);
         }
     }
@@ -1090,9 +1175,15 @@ impl PeerSender {
         Self::dump_video_packet(channel, &payload);
         let len = payload.len();
         let accepted = match &self.video_tx {
-            VideoTx::Usb(tx) => tx.try_send(UsbVideo {
-                packet: TransportPacket { channel, payload }, desktop: None,
-            }).is_ok(),
+            VideoTx::Usb(tx) => {
+                let ok = tx.try_send(UsbVideo {
+                    packet: TransportPacket { channel, payload }, desktop: None,
+                }).is_ok();
+                if !ok && let Some(fb) = &self.usb_feedback {
+                    fb.record_video_drop();
+                }
+                ok
+            }
             VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
             VideoTx::Managed(q) => q.push(TransportPacket { channel, payload }),
         };
@@ -1134,10 +1225,16 @@ impl PeerSender {
         }
         let len = payload.len();
         let accepted = match &self.video_tx {
-            VideoTx::Usb(tx) => tx.try_send(UsbVideo {
-                packet: TransportPacket { channel, payload },
-                desktop: self.desktop_observation.clone().zip(gate.as_ref().map(|state| state.attempt)),
-            }).is_ok(),
+            VideoTx::Usb(tx) => {
+                let ok = tx.try_send(UsbVideo {
+                    packet: TransportPacket { channel, payload },
+                    desktop: self.desktop_observation.clone().zip(gate.as_ref().map(|state| state.attempt)),
+                }).is_ok();
+                if !ok && let Some(fb) = &self.usb_feedback {
+                    fb.record_video_drop();
+                }
+                ok
+            }
             VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
             VideoTx::Managed(q) => q.push_desktop_frame(
                 TransportPacket { channel, payload }, is_keyframe, desktop_low_buffer().then_some(fps), native,
@@ -1182,7 +1279,12 @@ impl PeerSender {
                     }
                     true
                 }
-                Err(_) => false,
+                Err(_) => {
+                    if let Some(fb) = &self.usb_feedback {
+                        fb.record_video_drop();
+                    }
+                    false
+                }
             },
             VideoTx::Mpsc(tx) => match tx.try_reserve_many(2) {
                 Ok(permits) => {
@@ -1204,9 +1306,15 @@ impl PeerSender {
         Self::dump_video_packet(channel, &payload);
         let len = payload.len();
         let accepted = match &self.video_tx {
-            VideoTx::Usb(tx) => tx.try_send(UsbVideo {
-                packet: TransportPacket { channel, payload }, desktop: None,
-            }).is_ok(),
+            VideoTx::Usb(tx) => {
+                let ok = tx.try_send(UsbVideo {
+                    packet: TransportPacket { channel, payload }, desktop: None,
+                }).is_ok();
+                if !ok && let Some(fb) = &self.usb_feedback {
+                    fb.record_video_drop();
+                }
+                ok
+            }
             VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
             VideoTx::Managed(q) => q.push_frame(TransportPacket { channel, payload }, is_keyframe),
         };
@@ -1667,7 +1775,8 @@ async fn next_writable_video(
     // RPC or PCM packet cancels it before we remove a video AU from its queue.
     while queue.wait_pending().await {
         writer.writable().await?;
-        if video_can_start(speaker.recently_active(Instant::now()), tcp_unsent_bytes(raw_fd)) {
+        let audio_active = speaker.recently_active(Instant::now());
+        if !audio_active || video_can_start(true, tcp_unsent_bytes(raw_fd)) {
             if let Some(packet) = queue.try_pop() {
                 return Ok(Some(packet));
             }
@@ -2351,7 +2460,7 @@ mod tests {
 
     #[test]
     fn usb_stereo_backpressure_cannot_admit_only_one_eye() {
-        let (peer, mut rx) = PeerSender::usb(mpsc::channel(1).0, "usb".into());
+        let (peer, mut rx, _fb) = PeerSender::usb(mpsc::channel(1).0, "usb".into(), UsbLinkSpeed::HighSpeed);
         let queue = |n: u8| peer.try_send_stereo_pair(
             (5, Bytes::from(vec![n, 0])), (7, Bytes::from(vec![n, 1])), true, 90);
         assert!(queue(1));
@@ -2365,8 +2474,47 @@ mod tests {
     }
 
     #[test]
+    fn usb_video_feedback_tracks_drops_slow_writes_and_audio_pressure() {
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(4);
+        let (mut peer, mut rx, fb) =
+            PeerSender::usb(ctrl_tx, "usb".into(), UsbLinkSpeed::HighSpeed);
+        let writer = peer.priority_receiver(ctrl_rx);
+        assert_eq!(peer.usb_link_speed(), Some(UsbLinkSpeed::HighSpeed));
+        assert!(peer.try_send_stereo_pair(
+            (5, Bytes::from_static(b"l1")),
+            (7, Bytes::from_static(b"r1")),
+            true,
+            90,
+        ));
+        // Queue capacity is 2; next stereo pair is rejected and counted once.
+        assert!(!peer.try_send_stereo_pair(
+            (5, Bytes::from_static(b"l2")),
+            (7, Bytes::from_static(b"r2")),
+            false,
+            90,
+        ));
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_ok());
+        fb.record_video_write(Duration::from_millis(15), 10);
+        fb.record_video_write(Duration::from_millis(10), 30);
+        fb.record_video_write(Duration::from_millis(5), 5);
+        for _ in 0..10 {
+            assert!(peer.try_send_audio(3, Bytes::from_static(b"pcm")).unwrap());
+        }
+        writer.speaker.record_write(Duration::from_millis(25));
+        let snap = peer.usb_video_feedback().unwrap();
+        assert_eq!(snap.written, 3);
+        assert_eq!(snap.dropped, 1);
+        assert_eq!(snap.slow_writes, 2);
+        assert_eq!(snap.last_write_us, 5_000);
+        assert_eq!(snap.audio_dropped, 2);
+        assert_eq!(snap.audio_late_writes, 1);
+        drop(writer);
+    }
+
+    #[test]
     fn desktop_restart_usb_drops_retired_packets_before_bulk_out() {
-        let (peer, mut rx) = PeerSender::usb(mpsc::channel(1).0, "usb".into());
+        let (peer, mut rx, _fb) = PeerSender::usb(mpsc::channel(1).0, "usb".into(), UsbLinkSpeed::SuperSpeed);
         let old = DesktopEncoderObservation::default();
         let sender = peer.observing_desktop_encoder(old.clone());
         assert!(sender.try_send_desktop_frame(5, Bytes::from_static(b"old"), true, 60));

@@ -988,6 +988,15 @@ mod tests {
         assert!(rt.find("bench-run-1").is_some());
         assert!(rt.find("bench-all").is_some());
         assert!(rt.find("bench-stop").is_none());
+        let texts: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        for expected in [
+            "Intel QSV · H.264 (AVC) · VDENC",
+            "Intel QSV · H.264 (AVC) · Standard",
+            "Intel QSV · HEVC · VDENC",
+            "Intel QSV · HEVC · Standard",
+        ] {
+            assert!(texts.iter().any(|t| t == expected), "missing {expected}");
+        }
         rt.click("bench-back");
         settle(&mut rt);
         rt.click("encoder-benchmark");
@@ -1013,6 +1022,27 @@ mod tests {
         rt.state.cfg.nvenc_vulkan_fallback = true;
         saved.apply(&mut rt.state);
         assert!(!rt.state.cfg.nvenc_vulkan_fallback);
+    }
+
+    #[test]
+    fn qsv_low_power_is_persisted_and_requests_restart() {
+        use pico_connect_linux::media::encoder::EncoderBackend;
+        let mut rt = scene("stream-qsv");
+        rt.state.service_settings = Some(settings::Settings::capture(&rt.state));
+        settle(&mut rt);
+        assert!(rt.state.cfg.qsv_low_power);
+        assert!(rt.state.pending_groups().is_empty());
+        rt.click("qsv-low-power");
+        settle(&mut rt);
+        assert!(!rt.state.cfg.qsv_low_power);
+        assert_eq!(rt.state.pending_groups(), ["Encoding & packets"]);
+        let saved = settings::Settings::capture(&rt.state);
+        rt.state.cfg.qsv_low_power = true;
+        saved.apply(&mut rt.state);
+        assert!(!rt.state.cfg.qsv_low_power);
+        rt.state.cfg.encoder_backend = EncoderBackend::Nvenc;
+        settle(&mut rt);
+        assert!(rt.find("qsv-low-power").is_none());
     }
 
     #[test]
@@ -1883,6 +1913,8 @@ mod tests {
 
         // Switching to Nearest GPU persists and marks pending restart.
         // (The scene sets app_version_name after the base capture, so Protocol stays pending as well.)
+        rt.update(|_, tx| tx.scroll_center("encoder-routing/segment1"));
+        settle(&mut rt);
         rt.click("encoder-routing/segment1");
         settle(&mut rt);
         assert_eq!(rt.state.cfg.encoder_routing, EncoderRouting::Nearest);

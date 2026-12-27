@@ -36,7 +36,6 @@ struct PendingAudio {
     items: VecDeque<(Instant, TransportPacket)>,
     discontinuity: bool,
     last: Option<(u8, [i16; 2])>,
-    last_enqueued: Option<Instant>,
 }
 
 // On actual packet loss, soften the discontinuity between the last
@@ -74,7 +73,6 @@ fn smooth_pcm_boundary(packet: &mut TransportPacket, state: &mut PendingAudio) {
     ]));
 }
 
-#[derive(Default)]
 pub(super) struct SpeakerQueue {
     pending: Mutex<PendingAudio>,
     ready: Notify,
@@ -84,9 +82,37 @@ pub(super) struct SpeakerQueue {
     late_writes: AtomicU64,
     // Zero means audio paused/stopped; otherwise number of negotiated video lanes.
     reservation_lanes: std::sync::atomic::AtomicU32,
+    created_at: Instant,
+    // 0 = never enqueued / reset; otherwise elapsed_us(now) starting at 1.
+    last_enqueued_us: AtomicU64,
+}
+
+impl Default for SpeakerQueue {
+    fn default() -> Self {
+        Self {
+            pending: Mutex::new(PendingAudio::default()),
+            ready: Notify::new(),
+            epoch: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            expired: AtomicU64::new(0),
+            late_writes: AtomicU64::new(0),
+            reservation_lanes: std::sync::atomic::AtomicU32::new(0),
+            created_at: Instant::now(),
+            last_enqueued_us: AtomicU64::new(0),
+        }
+    }
 }
 
 impl SpeakerQueue {
+    #[inline]
+    fn elapsed_us(&self, now: Instant) -> u64 {
+        1u64.saturating_add(
+            now.saturating_duration_since(self.created_at)
+                .as_micros()
+                .min(u128::from(u64::MAX - 1)) as u64,
+        )
+    }
+
     pub(super) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
     }
@@ -125,13 +151,14 @@ impl SpeakerQueue {
     }
 
     pub(super) fn recently_active(&self, now: Instant) -> bool {
-        self.pending.lock().unwrap().last_enqueued
-            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(100))
+        let last = self.last_enqueued_us.load(Ordering::Acquire);
+        last != 0 && self.elapsed_us(now).saturating_sub(last) < 100_000
     }
 
     pub(super) fn reset(&self) {
         let mut q = self.pending.lock().unwrap();
         *q = PendingAudio::default();
+        self.last_enqueued_us.store(0, Ordering::Release);
         self.epoch.fetch_add(1, Ordering::Release);
     }
 
@@ -147,7 +174,7 @@ impl SpeakerQueue {
         }
         let wake = q.items.is_empty();
         let now = Instant::now();
-        q.last_enqueued = Some(now);
+        self.last_enqueued_us.store(self.elapsed_us(now), Ordering::Release);
         q.items.push_back((now, packet));
         drop(q);
         if wake {

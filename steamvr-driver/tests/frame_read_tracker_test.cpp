@@ -43,4 +43,17 @@ int main(){
     }
     t.Queue(10001);t.Queue(10001);t.Retire(10001);assert(t.CompleteThrough(10001));
     t.Queue(10002);t.Clear();assert(t.CompleteThrough(10002));
+
+    // FrameAgeBudget checks at 120 Hz, 90 Hz, and 72 Hz.
+    const auto w120 = pico_nv12::FrameAgeBudget::WriterWait(8333333ns);
+    const auto s120 = pico_nv12::FrameAgeBudget::EncodeStale(8333333ns);
+    assert(w120 == 45ms && s120 == 65ms);
+
+    const auto w90 = pico_nv12::FrameAgeBudget::WriterWait(11111111ns);
+    const auto s90 = pico_nv12::FrameAgeBudget::EncodeStale(11111111ns);
+    assert(w90 == 45ms && s90 >= 65ms && (s90 - w90) >= 20ms);
+
+    const auto w72 = pico_nv12::FrameAgeBudget::WriterWait(13888888ns);
+    const auto s72 = pico_nv12::FrameAgeBudget::EncodeStale(13888888ns);
+    assert(w72 > 55ms && s72 > 83ms);
 }

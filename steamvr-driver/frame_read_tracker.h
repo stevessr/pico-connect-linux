@@ -56,4 +56,26 @@ public:
 private:
     std::vector<uint64_t> pending_;
 };
+
+// Keep writer-timeline waits and encode staleness checks well above a single
+// frame interval so GPU-bound apps (e.g. 17-35 ms frames at 90 Hz) do not hit
+// a starvation cliff while still timing out genuinely hung GPUs.
+struct FrameAgeBudget {
+    static constexpr double kWriterWaitFrames = 4.0;
+    static constexpr std::chrono::nanoseconds kMinWriterWait = std::chrono::milliseconds(45);
+    static constexpr double kEncodeStaleFrames = 6.0;
+    static constexpr std::chrono::nanoseconds kMinEncodeStale = std::chrono::milliseconds(65);
+
+    static std::chrono::nanoseconds WriterWait(std::chrono::nanoseconds interval) {
+        const auto scaled = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::duration<double, std::nano>(interval.count() * kWriterWaitFrames));
+        return std::max(scaled, kMinWriterWait);
+    }
+
+    static std::chrono::nanoseconds EncodeStale(std::chrono::nanoseconds interval) {
+        const auto scaled = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::duration<double, std::nano>(interval.count() * kEncodeStaleFrames));
+        return std::max(scaled, kMinEncodeStale);
+    }
+};
 }
