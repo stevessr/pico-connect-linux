@@ -622,7 +622,9 @@ fn selection_id(sel: Option<&EncoderSelection>) -> String {
         EncoderBackend::Auto => "auto",
         EncoderBackend::Nvenc => "nvenc",
         EncoderBackend::Qsv => "qsv",
+        EncoderBackend::Vpl => "vpl",
         EncoderBackend::Vaapi => "vaapi",
+        EncoderBackend::Svt => "svt",
         EncoderBackend::Software => "software",
     };
     match &sel.gpu {
@@ -643,7 +645,9 @@ fn parse_selection_id(id: &str) -> Option<EncoderSelection> {
         "auto" => EncoderBackend::Auto,
         "nvenc" => EncoderBackend::Nvenc,
         "qsv" => EncoderBackend::Qsv,
+        "vpl" => EncoderBackend::Vpl,
         "vaapi" => EncoderBackend::Vaapi,
+        "svt" | "svt_hevc" | "svt-hevc" => EncoderBackend::Svt,
         "software" => EncoderBackend::Software,
         _ => return None,
     };
@@ -655,7 +659,9 @@ fn selection_label(s: &Gui, sel: &EncoderSelection) -> String {
         EncoderBackend::Auto => s.t("自动", "Auto"),
         EncoderBackend::Nvenc => "NVIDIA NVENC",
         EncoderBackend::Qsv => "Intel QSV",
+        EncoderBackend::Vpl => "Intel VPL (oneVPL)",
         EncoderBackend::Vaapi => "VA-API",
+        EncoderBackend::Svt => "Intel SVT",
         EncoderBackend::Software => s.t("软件编码", "Software"),
     };
     match &sel.gpu {
@@ -690,6 +696,7 @@ fn encoder_choice_options(
             for backend in [
                 EncoderBackend::Nvenc,
                 EncoderBackend::Qsv,
+                EncoderBackend::Vpl,
                 EncoderBackend::Vaapi,
             ] {
                 if !gpu.supports(backend) {
@@ -703,6 +710,7 @@ fn encoder_choice_options(
             }
         }
         opts.push(("software".to_owned(), s.t("软件编码", "Software").to_owned()));
+        opts.push(("svt".to_owned(), "Intel SVT".to_owned()));
     }
     if let Some(sel) = current {
         let id = selection_id(Some(sel));
@@ -722,8 +730,26 @@ fn shared_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
 
     // ---- Encoding -------------------------------------------------------------------
     let mut enc_rows = vec![super::encoder_picker::control(s, k, layer)];
+    let uses_svt_hevc = (c.encoder_backend == EncoderBackend::Svt && c.codec == VideoCodecType::KH265)
+        || c.vr_encoder
+            .as_ref()
+            .is_some_and(|e| e.backend == EncoderBackend::Svt && c.codec == VideoCodecType::KH265)
+        || c.display_encoders
+            .values()
+            .any(|e| e.backend == EncoderBackend::Svt && c.codec == VideoCodecType::KH265);
+    if uses_svt_hevc {
+        enc_rows.push(crate::ui::row_pad(
+            text(s.t(
+                "⚠ 高内存警告：当前已选择 Intel SVT-HEVC，每路约占 2.3–3.3 GB 物理内存与 96 线程（双屏或双目 VR 约 4.6–6.6 GB）；SVT-AV1 仅约 47 MB。",
+                "⚠ High memory warning: Intel SVT-HEVC uses ~2.3–3.3 GB RAM and 96 threads per stream (~4.6–6.6 GB for dual displays / stereo VR); SVT-AV1 uses ~47 MB.",
+            ))
+            .font(k.ty.ui)
+            .color(k.c.danger.icon)
+            .wrap(),
+        ));
+    }
     let show_routing = c.encoder_backend == EncoderBackend::Auto && c.encoder_gpu.is_none();
-    let show_qsv = c.encoder_backend == EncoderBackend::Qsv || show_routing;
+    let show_qsv = matches!(c.encoder_backend, EncoderBackend::Qsv | EncoderBackend::Vpl) || show_routing;
     if show_routing || c.encoder_backend == EncoderBackend::Nvenc {
         enc_rows.push(explained(k,
             s.t("NVENC 桌面 · 允许 Vulkan 转换", "NVENC desktop · Allow Vulkan conversion"),
@@ -747,7 +773,7 @@ fn shared_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
             ),
         );
     }
-    if (c.encoder_backend == EncoderBackend::Qsv
+    if (matches!(c.encoder_backend, EncoderBackend::Qsv | EncoderBackend::Vpl)
         || (show_routing && c.encoder_routing == EncoderRouting::Nearest))
         && c.codec == VideoCodecType::KH265
     {
@@ -820,6 +846,7 @@ fn shared_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
                     let backend = match g.preferred() {
                         EncoderBackend::Nvenc => "NVIDIA NVENC",
                         EncoderBackend::Qsv => "Intel QSV",
+                        EncoderBackend::Vpl => "Intel VPL",
                         _ => "VA-API",
                     };
                     format!(

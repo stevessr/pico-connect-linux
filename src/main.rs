@@ -57,6 +57,8 @@ enum EncoderArg {
     Nvenc,
     Vaapi,
     Qsv,
+    Vpl,
+    Svt,
     Software,
 }
 
@@ -72,10 +74,12 @@ fn parse_backend_name(raw: &str) -> Result<EncoderBackend, String> {
         "nvenc" => Ok(EncoderBackend::Nvenc),
         "vaapi" => Ok(EncoderBackend::Vaapi),
         "qsv" => Ok(EncoderBackend::Qsv),
+        "vpl" => Ok(EncoderBackend::Vpl),
+        "svt" | "svt_hevc" | "svt-hevc" => Ok(EncoderBackend::Svt),
         "software" | "sw" => Ok(EncoderBackend::Software),
         other => Err(pico_connect_linux::tr_fmt!(
-            "unknown encoder backend '{other}' (expected auto, nvenc, qsv, vaapi, software)",
-            "未知的编码器后端 '{other}'（应为 auto、nvenc、qsv、vaapi 或 software）"
+            "unknown encoder backend '{other}' (expected auto, nvenc, qsv, vpl, vaapi, svt, software)",
+            "未知的编码器后端 '{other}'（应为 auto、nvenc、qsv、vpl、vaapi、svt 或 software）"
         )),
     }
 }
@@ -911,6 +915,8 @@ async fn main() -> anyhow::Result<()> {
             EncoderArg::Nvenc => EncoderBackend::Nvenc,
             EncoderArg::Vaapi => EncoderBackend::Vaapi,
             EncoderArg::Qsv => EncoderBackend::Qsv,
+            EncoderArg::Vpl => EncoderBackend::Vpl,
+            EncoderArg::Svt => EncoderBackend::Svt,
             EncoderArg::Software => EncoderBackend::Software,
         },
         encoder_gpu: args.encoder_gpu,

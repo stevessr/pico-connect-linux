@@ -3265,18 +3265,18 @@ fn spawn_vr_stereo_streamer_at(
         let (rate_tx, rate_rx) = watch::channel(per_eye_cfg.bitrate_kbps);
 
         let requested = std::env::var_os("PICO_VR_NATIVE_QSV").is_none_or(|v| v != "0");
-        #[cfg(native_qsv)]
+        #[cfg(any(native_qsv, native_vpl))]
         let native = shm_encoder::eligible(&per_eye_cfg, requested);
-        #[cfg(not(native_qsv))]
+        #[cfg(not(any(native_qsv, native_vpl)))]
         let native = false;
         if std::env::var_os("PICO_VR_NATIVE_QSV").is_some_and(|v| v == "1") && !native {
-            warn!("Native VR QSV unavailable; using paired FFmpeg encoders");
+            warn!("Native VR QSV/VPL unavailable; using paired FFmpeg encoders");
         }
-        #[cfg(native_qsv)]
+        #[cfg(any(native_qsv, native_vpl))]
         let use_dmabuf = native
             && frame_source != VrFrameSource::TestScene
             && std::env::var_os("PICO_VR_DMABUF").is_none_or(|v| v != "0");
-        #[cfg(not(native_qsv))]
+        #[cfg(not(any(native_qsv, native_vpl)))]
         let use_dmabuf = false;
         let dmabuf_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (dmabuf_stop_tx, dmabuf_stop_rx) = watch::channel(!use_dmabuf);
@@ -3296,7 +3296,7 @@ fn spawn_vr_stereo_streamer_at(
         let _ = std::thread::Builder::new()
             .name("pico-vr-capture".into())
             .spawn(move || {
-                #[cfg(native_qsv)]
+                #[cfg(any(native_qsv, native_vpl))]
                 let mut dmabuf_receiver = if use_dmabuf {
                     match super::steamvr_bridge::SteamVrDmabufReceiver::bind(
                         super::steamvr_bridge::dmabuf_socket_path(),
@@ -3398,7 +3398,7 @@ fn spawn_vr_stereo_streamer_at(
                         }
                     };
 
-                    #[cfg(native_qsv)]
+                    #[cfg(any(native_qsv, native_vpl))]
                     {
                         if let Some(rx) = dmabuf_receiver.as_ref()
                             && (*dmabuf_stop_rx.borrow()

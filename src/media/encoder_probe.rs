@@ -145,13 +145,27 @@ fn native_choices(gpu: Option<&EncoderGpu>) -> Vec<EncoderChoice> {
     unsafe extern "C" {
         fn pico_nvenc_formats(pci_id: *const c_char) -> u32;
         fn pico_va_formats(node: *const c_char, qsv: *mut u32) -> u32;
+        #[cfg(native_vpl)]
+        fn pico_vpl_formats(node: *const c_char) -> u32;
+        #[cfg(native_svt_hevc)]
+        fn pico_svt_hevc_formats() -> u32;
+        fn pico_svt_av1_formats() -> u32;
         fn pico_software_formats() -> u32;
     }
 
     let Some(gpu) = gpu else {
-        return choice(EncoderBackend::Software, unsafe { pico_software_formats() })
-            .into_iter()
-            .collect();
+        let mut svt_mask = unsafe { pico_svt_av1_formats() };
+        #[cfg(native_svt_hevc)]
+        {
+            svt_mask |= unsafe { pico_svt_hevc_formats() };
+        }
+        return [
+            choice(EncoderBackend::Software, unsafe { pico_software_formats() }),
+            choice(EncoderBackend::Svt, svt_mask),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
     };
     if gpu.supports(EncoderBackend::Nvenc) {
         let Ok(id) = CString::new(gpu.id.as_str()) else {
@@ -181,8 +195,17 @@ fn native_choices(gpu: Option<&EncoderGpu>) -> Vec<EncoderChoice> {
             },
         )
     };
+    #[cfg(native_vpl)]
+    let vpl = if intel {
+        unsafe { pico_vpl_formats(node.as_ptr()) }
+    } else {
+        0
+    };
+    #[cfg(not(native_vpl))]
+    let vpl = 0;
     [
         choice(EncoderBackend::Qsv, qsv & va),
+        choice(EncoderBackend::Vpl, vpl & va),
         choice(EncoderBackend::Vaapi, va),
     ]
     .into_iter()
@@ -253,6 +276,7 @@ impl Resolver {
         for candidate in [
             EncoderBackend::Nvenc,
             EncoderBackend::Qsv,
+            EncoderBackend::Vpl,
             EncoderBackend::Vaapi,
         ] {
             for gpu in gpus {
@@ -271,6 +295,11 @@ impl Resolver {
             // A missing profile or unavailable API is not permission to reroute
             // a pinned display or VR stream to the CPU.
             return None;
+        }
+        if format.codec == VideoCodecType::KAv1
+            && self.supports(None, EncoderBackend::Svt, format).await
+        {
+            return Some((EncoderBackend::Svt, None));
         }
         self.supports(None, EncoderBackend::Software, format)
             .await
@@ -444,7 +473,7 @@ mod tests {
         assert!(
             cpu.encoders
                 .iter()
-                .all(|e| e.backend == EncoderBackend::Software)
+                .all(|e| matches!(e.backend, EncoderBackend::Software | EncoderBackend::Svt))
         );
         eprintln!("Native inventory: {inventory:#?}");
         let mut resolver = Resolver::default();

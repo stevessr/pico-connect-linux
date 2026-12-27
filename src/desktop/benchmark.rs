@@ -174,7 +174,7 @@ fn qsv_route_mode(
     native_qsv: bool,
     qsv_low_power: bool,
 ) -> &'static str {
-    if backend == EncoderBackend::Qsv
+    if matches!(backend, EncoderBackend::Qsv | EncoderBackend::Vpl)
         && native_qsv
         && matches!(codec, VideoCodecType::KH264 | VideoCodecType::KH265)
     {
@@ -291,6 +291,8 @@ async fn measure(
         let backend = effective_backend(backend);
         let native = capture::native_nvenc_device(device.as_deref()) && capture::native_desktop_quality_enabled(source, backend);
         let native_qsv = capture::native_qsv_quality_enabled(source, backend, device.as_deref());
+        let native_vpl = capture::native_vpl_quality_enabled(source, backend, device.as_deref());
+        let native_intel = native_qsv || native_vpl;
         let format = candidate.as_ref().map(|v| v.1).unwrap_or(Format {
             codec,
             ten_bit: cfg
@@ -298,24 +300,42 @@ async fn measure(
                 .ten_bit(backend, codec, !package.legacy_dynamic)
                 && matches!(source, CaptureSource::Auto | CaptureSource::Screencopy),
         });
-        samples[index].route = format!(
-            "{backend:?}{} {} {}",
-            qsv_route_mode(backend, format.codec, native_qsv, cfg.qsv_low_power),
+        let native_svt_hevc =
+            capture::native_svt_hevc_enabled(source, backend, format.codec);
+        samples[index].route = if backend == EncoderBackend::Software {
             match format.codec {
-                VideoCodecType::KH265 if format.ten_bit => "HEVC 10-bit",
-                VideoCodecType::KH265 => "HEVC",
-                VideoCodecType::KAv1 => "AV1",
-                _ => "H.264",
-            },
-            selection.gpu.as_deref().or(device.as_deref()).unwrap_or("")
-        );
+                VideoCodecType::KAv1 => "Software (libaom-av1)",
+                VideoCodecType::KH265 => "Software (x265)",
+                _ => "Software (x264)",
+            }
+            .to_owned()
+        } else if backend == EncoderBackend::Svt {
+            match format.codec {
+                VideoCodecType::KAv1 => "Intel SVT-AV1",
+                VideoCodecType::KH265 if format.ten_bit => "Intel SVT-HEVC 10-bit",
+                _ => "Intel SVT-HEVC",
+            }
+            .to_owned()
+        } else {
+            format!(
+                "{backend:?}{} {} {}",
+                qsv_route_mode(backend, format.codec, native_intel, cfg.qsv_low_power),
+                match format.codec {
+                    VideoCodecType::KH265 if format.ten_bit => "HEVC 10-bit",
+                    VideoCodecType::KH265 => "HEVC",
+                    VideoCodecType::KAv1 => "AV1",
+                    _ => "H.264",
+                },
+                selection.gpu.as_deref().or(device.as_deref()).unwrap_or("")
+            )
+        };
         let config = VideoEncoderConfig {
             width,
             height,
             fps,
             codec: format.codec,
             bit_depth_10: format.ten_bit,
-            bitrate_kbps: desktop_target_kbps(rates[&d.display_id], 0, false, native, native_qsv),
+            bitrate_kbps: desktop_target_kbps(rates[&d.display_id], 0, false, native, native_intel),
             gop: fps,
             backend,
             device,
@@ -323,7 +343,8 @@ async fn measure(
             qsv_low_power: cfg.qsv_low_power,
             qsv_color: cfg.qsv_color,
         };
-        let portal = capture::needs_physical_portal(source, backend) && !native_qsv;
+        let portal =
+            capture::needs_physical_portal(source, backend) && !native_intel && !native_svt_hevc;
         needs_portal |= portal;
         jobs.push((index, d, config, portal));
     }
@@ -426,6 +447,12 @@ mod tests {
         }
         assert_eq!(qsv_route_mode(EncoderBackend::Qsv, VideoCodecType::KH264, true, false), " (Standard)");
         assert_eq!(qsv_route_mode(EncoderBackend::Qsv, VideoCodecType::KH265, true, false), " (Standard)");
+        assert_eq!(qsv_route_mode(EncoderBackend::Vpl, VideoCodecType::KH265, true, false), " (Standard)");
+        if std::env::var_os("PICO_QSV_LOW_POWER").is_none() {
+            assert_eq!(qsv_route_mode(EncoderBackend::Vpl, VideoCodecType::KH264, true, true), " (VDENC)");
+            assert_eq!(qsv_route_mode(EncoderBackend::Vpl, VideoCodecType::KH265, true, true), " (VDENC)");
+        }
+        assert_eq!(qsv_route_mode(EncoderBackend::Vpl, VideoCodecType::KAv1, true, true), "");
         assert_eq!(qsv_route_mode(EncoderBackend::Qsv, VideoCodecType::KAv1, true, true), "");
         assert_eq!(qsv_route_mode(EncoderBackend::Qsv, VideoCodecType::KH265, false, true), "");
         assert_eq!(qsv_route_mode(EncoderBackend::Nvenc, VideoCodecType::KH265, true, true), "");

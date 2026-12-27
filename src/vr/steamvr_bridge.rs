@@ -797,7 +797,7 @@ pub struct StereoFrameChannels {
     pub right_tx: mpsc::Sender<Vec<u8>>,
 }
 
-#[cfg(any(native_qsv, test))]
+#[cfg(any(native_qsv, native_vpl, test))]
 #[allow(dead_code)]
 pub(crate) struct DmabufSlotSet {
     pub generation: u32,
@@ -810,13 +810,13 @@ pub(crate) struct DmabufSlotSet {
     pub fds: [std::os::fd::OwnedFd; DMABUF_SLOTS],
 }
 
-#[cfg(any(native_qsv, test))]
+#[cfg(any(native_qsv, native_vpl, test))]
 pub(crate) struct DmabufAckChannel {
     fd: std::os::fd::OwnedFd,
     rejected: std::sync::atomic::AtomicBool,
 }
 
-#[cfg(any(native_qsv, test))]
+#[cfg(any(native_qsv, native_vpl, test))]
 impl DmabufAckChannel {
     fn new(fd: std::os::fd::OwnedFd) -> Self {
         Self {
@@ -859,7 +859,7 @@ impl DmabufAckChannel {
     }
 }
 
-#[cfg(any(native_qsv, test))]
+#[cfg(any(native_qsv, native_vpl, test))]
 pub(crate) struct DmabufSlotLease {
     ack: Arc<DmabufAckChannel>,
     generation: u32,
@@ -867,7 +867,7 @@ pub(crate) struct DmabufSlotLease {
     failed: std::sync::atomic::AtomicBool,
 }
 
-#[cfg(any(native_qsv, test))]
+#[cfg(any(native_qsv, native_vpl, test))]
 impl DmabufSlotLease {
     pub(crate) fn mark_failed(&self) {
         self.failed.store(true, Ordering::Release);
@@ -875,7 +875,7 @@ impl DmabufSlotLease {
     }
 }
 
-#[cfg(any(native_qsv, test))]
+#[cfg(any(native_qsv, native_vpl, test))]
 impl Drop for DmabufSlotLease {
     fn drop(&mut self) {
         let status = u32::from(self.failed.load(Ordering::Acquire));
@@ -885,7 +885,7 @@ impl Drop for DmabufSlotLease {
     }
 }
 
-#[cfg(any(native_qsv, test))]
+#[cfg(any(native_qsv, native_vpl, test))]
 pub(crate) struct DmabufFrame {
     pub set: Arc<DmabufSlotSet>,
     pub slot: usize,
@@ -897,7 +897,7 @@ pub(crate) struct DmabufFrame {
     pub pose: Option<ShmFramePose>,
 }
 
-#[cfg(any(native_qsv, test))]
+#[cfg(any(native_qsv, native_vpl, test))]
 pub(crate) struct SteamVrDmabufReceiver {
     listener: std::os::fd::OwnedFd,
     path: PathBuf,
@@ -908,7 +908,7 @@ pub(crate) struct SteamVrDmabufReceiver {
     rejected: bool,
 }
 
-#[cfg(any(native_qsv, test))]
+#[cfg(any(native_qsv, native_vpl, test))]
 impl SteamVrDmabufReceiver {
     pub(crate) fn bind(path: PathBuf) -> anyhow::Result<Self> {
         use std::ffi::CString;
@@ -1237,7 +1237,7 @@ impl SteamVrDmabufReceiver {
     }
 }
 
-#[cfg(any(native_qsv, test))]
+#[cfg(any(native_qsv, native_vpl, test))]
 impl Drop for SteamVrDmabufReceiver {
     fn drop(&mut self) {
         self.close_client();

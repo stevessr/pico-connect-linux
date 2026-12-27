@@ -325,8 +325,10 @@ fn telemetry(s: &Gui, k: &Kit) -> El {
             let name = cached.or(d.label.as_deref()).unwrap_or(s.t("GPU 未识别", "Unknown GPU"));
             let label = match d.backend {
                 EncoderBackend::Qsv => format!("{name} · Intel QSV"),
+                EncoderBackend::Vpl => format!("{name} · Intel VPL"),
                 EncoderBackend::Vaapi => format!("{name} · VA-API"),
                 EncoderBackend::Nvenc => format!("{name} · NVENC"),
+                EncoderBackend::Svt => "CPU · Intel SVT".to_owned(),
                 EncoderBackend::Software => s.t("CPU · 软件编码", "CPU · Software encoding").to_owned(),
                 EncoderBackend::Auto => s.t("编码器未确认", "Encoder not confirmed").to_owned(),
             };

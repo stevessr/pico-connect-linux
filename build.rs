@@ -4,7 +4,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     build_desktop_shader()?;
     validate_ada_ptx()?;
     println!("cargo:rustc-check-cfg=cfg(native_qsv)");
+    println!("cargo:rustc-check-cfg=cfg(native_vpl)");
+    println!("cargo:rustc-check-cfg=cfg(native_svt_hevc)");
     build_encoder_probe()?;
+    build_svt_hevc()?;
     build_native_desktop()?;
     let proto_root = PathBuf::from("proto");
     let protos = [
@@ -136,6 +139,7 @@ fn build_native_desktop() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rustc-link-lib=dl");
     println!("cargo:rustc-cfg=native_desktop");
     build_qsv(&out, &cc)?;
+    build_vpl(&out, &cc)?;
     Ok(())
 }
 
@@ -217,5 +221,112 @@ fn build_qsv(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error::
         if let Some(lib) = flag.strip_prefix("-l") { println!("cargo:rustc-link-lib={lib}"); }
     }
     println!("cargo:rustc-cfg=native_qsv");
+    Ok(())
+}
+
+// Optional direct Intel oneVPL (libvpl.so.2 loaded at runtime) + libva backend.
+fn build_vpl(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+    println!("cargo:rerun-if-changed=src/desktop/native_vpl.c");
+    let va_flags = Command::new("pkg-config")
+        .args(["--cflags", "--libs", "libva", "libva-drm"])
+        .output()?;
+    if !va_flags.status.success() {
+        println!("cargo:warning=native VPL disabled: install libva and libva-drm headers");
+        return Ok(());
+    }
+    let mut cflags: Vec<String> = Vec::new();
+    let vpl_cflags = Command::new("pkg-config").args(["--cflags", "vpl"]).output();
+    if let Ok(out) = vpl_cflags
+        && out.status.success()
+    {
+        cflags.extend(
+            String::from_utf8(out.stdout)?
+                .split_whitespace()
+                .map(str::to_owned),
+        );
+    } else if !std::path::Path::new("/usr/include/vpl/mfxvideo.h").exists() {
+        println!("cargo:warning=native VPL disabled: install oneVPL development headers");
+        return Ok(());
+    }
+    let va_str = String::from_utf8(va_flags.stdout)?;
+    cflags.extend(
+        va_str
+            .split_whitespace()
+            .filter(|f| !f.starts_with("-l") && !f.starts_with("-L"))
+            .map(str::to_owned),
+    );
+    let obj = out.join("native_vpl.o");
+    if !Command::new(cc)
+        .args(["-std=gnu11", "-O2", "-fPIC", "-c", "src/desktop/native_vpl.c", "-o"])
+        .arg(&obj)
+        .args(&cflags)
+        .status()?
+        .success()
+    {
+        return Err("native VPL build failed".into());
+    }
+    if !Command::new(std::env::var("AR").unwrap_or_else(|_| "ar".into()))
+        .arg("crs")
+        .arg(out.join("libpico_vpl.a"))
+        .arg(obj)
+        .status()?
+        .success()
+    {
+        return Err("native VPL archive failed".into());
+    }
+    println!("cargo:rustc-link-lib=static=pico_vpl");
+    for flag in va_str.split_whitespace() {
+        if let Some(path) = flag.strip_prefix("-L") {
+            println!("cargo:rustc-link-search=native={path}");
+        }
+        if let Some(lib) = flag.strip_prefix("-l") {
+            println!("cargo:rustc-link-lib={lib}");
+        }
+    }
+    println!("cargo:rustc-cfg=native_vpl");
+    Ok(())
+}
+
+// Optional Intel SVT-HEVC backend (libSvtHevcEnc.so.1 loaded via dlopen at runtime).
+fn build_svt_hevc() -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+    println!("cargo:rerun-if-changed=src/desktop/native_svt_hevc.c");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+        return Ok(());
+    }
+    let flags = Command::new("pkg-config")
+        .args(["--cflags", "SvtHevcEnc"])
+        .output();
+    let Ok(flags) = flags else { return Ok(()); };
+    if !flags.status.success() {
+        return Ok(());
+    }
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR missing")?);
+    let obj = out.join("native_svt_hevc.o");
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let cflags = String::from_utf8(flags.stdout)?;
+    if !Command::new(&cc)
+        .args(["-std=gnu11", "-O2", "-fPIC", "-c", "src/desktop/native_svt_hevc.c", "-o"])
+        .arg(&obj)
+        .args(cflags.split_whitespace())
+        .status()?
+        .success()
+    {
+        return Err("native SVT-HEVC build failed".into());
+    }
+    if !Command::new(std::env::var("AR").unwrap_or_else(|_| "ar".into()))
+        .arg("crs")
+        .arg(out.join("libpico_svt_hevc.a"))
+        .arg(obj)
+        .status()?
+        .success()
+    {
+        return Err("native SVT-HEVC archive failed".into());
+    }
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=pico_svt_hevc");
+    println!("cargo:rustc-link-lib=dl");
+    println!("cargo:rustc-cfg=native_svt_hevc");
     Ok(())
 }

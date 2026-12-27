@@ -40,3 +40,13 @@ mod native_screencopy;
 mod native_qsv;
 #[cfg(native_qsv)]
 pub(crate) use native_qsv::VrQsv;
+
+#[cfg(native_vpl)]
+mod native_vpl;
+#[cfg(native_vpl)]
+pub(crate) use native_vpl::VrVpl;
+
+#[cfg(native_svt_hevc)]
+mod native_svt_hevc;
+#[cfg(native_svt_hevc)]
+pub(crate) use native_svt_hevc::VrSvtHevc;

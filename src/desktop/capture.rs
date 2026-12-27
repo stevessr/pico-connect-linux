@@ -267,6 +267,49 @@ pub(crate) fn native_qsv_quality_enabled(
     }
 }
 
+pub(crate) fn native_svt_hevc_enabled(
+    source: CaptureSource,
+    backend: EncoderBackend,
+    codec: VideoCodecType,
+) -> bool {
+    #[cfg(all(native_svt_hevc, native_desktop))]
+    {
+        matches!(source, CaptureSource::Auto | CaptureSource::Screencopy)
+            && backend == EncoderBackend::Svt
+            && codec == VideoCodecType::KH265
+            && super::niri::active()
+            && std::env::var_os("PICO_PW_NODE").is_none()
+    }
+    #[cfg(not(all(native_svt_hevc, native_desktop)))]
+    {
+        let _ = (source, backend, codec);
+        false
+    }
+}
+
+pub(crate) fn native_vpl_quality_enabled(
+    source: CaptureSource,
+    backend: EncoderBackend,
+    device: Option<&str>,
+) -> bool {
+    #[cfg(native_vpl)]
+    {
+        matches!(source, CaptureSource::Auto | CaptureSource::Screencopy)
+            && backend == EncoderBackend::Vpl
+            && device.is_some()
+            && super::niri::active()
+            && std::env::var_os("PICO_PW_NODE").is_none()
+            && ["PICO_NATIVE_DESKTOP", "PICO_NATIVE_DMABUF", "PICO_VPL_DMABUF"]
+                .iter()
+                .all(|key| std::env::var_os(key).is_none_or(|v| v != "0"))
+    }
+    #[cfg(not(native_vpl))]
+    {
+        let _ = (source, backend, device);
+        false
+    }
+}
+
 /// Keep encoder padding separate from the desktop's advertised render geometry.
 /// The legacy setting retains the old padded render size for incompatible peers.
 pub(crate) fn native_desktop_separate_geometry(source: CaptureSource, backend: EncoderBackend) -> bool {
@@ -623,7 +666,7 @@ fn dmabuf_args(
 
 // Return the feedback receiver and cursor only for an actual encoder fallback.
 // While a connector is missing, release GPU/worker resources between probes.
-#[cfg(native_qsv)]
+#[cfg(any(native_qsv, native_vpl, all(native_svt_hevc, native_desktop)))]
 async fn run_qsv_until_fallback(
     output: &str,
     sender: &PeerSender,
@@ -649,13 +692,28 @@ async fn run_qsv_until_fallback(
             Ok((Ok(()), _, _)) => return None,
             Ok((Err(err), rx, next)) => (err, rx, next),
             Err(err) => {
-                warn!(%output, %err, "QSV desktop worker failed");
+                warn!(%output, %err, "QSV/VPL desktop worker failed");
                 return None;
             }
         };
         if *stop.borrow() || stop.has_changed().is_err() { return None; }
-        if !super::native_qsv::waiting_for_output(&err) {
-            warn!(%output, %err, "QSV DMA-BUF unavailable; falling back to external encoder");
+        let waiting = {
+            #[cfg(native_qsv)]
+            let q = super::native_qsv::waiting_for_output(&err);
+            #[cfg(not(native_qsv))]
+            let q = false;
+            #[cfg(native_vpl)]
+            let v = super::native_vpl::waiting_for_output(&err);
+            #[cfg(not(native_vpl))]
+            let v = false;
+            #[cfg(all(native_svt_hevc, native_desktop))]
+            let svt = super::native_svt_hevc::waiting_for_output(&err);
+            #[cfg(not(all(native_svt_hevc, native_desktop)))]
+            let svt = false;
+            q || v || svt
+        };
+        if !waiting {
+            warn!(%output, %err, "QSV/VPL DMA-BUF unavailable; falling back to external encoder");
             return Some((keyframes, index));
         }
         // A completed pipeline joins before we invalidate its admission tag.
@@ -740,6 +798,50 @@ pub fn spawn_desktop_video_streamer(
                 move |rx, index| super::native_qsv::run(
                     &name, &config, pad_right,
                     sender_qsv.for_desktop_encoder(EncoderBackend::Qsv, config.device.as_deref()),
+                    ch.clone(), package_type, stop.clone(), rx, index,
+                ),
+            ).await else { return; };
+            keyframe_rx = rx;
+            frame_index = next;
+        }
+        #[cfg(native_vpl)]
+        if native_vpl_quality_enabled(capture_source, cfg.backend, cfg.device.as_deref())
+            && (!cfg.bit_depth_10 || cfg.codec == VideoCodecType::KH265)
+            && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265 | VideoCodecType::KAv1)
+            && let Some(output) = screencopy_output.clone()
+            && !std::env::var("PICO_NATIVE_SHM_OUTPUTS").is_ok_and(|names|
+                names.split(',').any(|name| name.trim() == output))
+        {
+            let sender_vpl = sender.clone();
+            let config = cfg.clone();
+            let ch = video_channel.clone();
+            let stop = stop_rx.clone();
+            let name = output.clone();
+            let Some((rx, next)) = run_qsv_until_fallback(
+                &output, &sender, &video_channel, &mut stop_rx, keyframe_rx, frame_index,
+                move |rx, index| super::native_vpl::run(
+                    &name, &config, pad_right,
+                    sender_vpl.for_desktop_encoder(EncoderBackend::Vpl, config.device.as_deref()),
+                    ch.clone(), package_type, stop.clone(), rx, index,
+                ),
+            ).await else { return; };
+            keyframe_rx = rx;
+            frame_index = next;
+        }
+        #[cfg(all(native_svt_hevc, native_desktop))]
+        if native_svt_hevc_enabled(capture_source, cfg.backend, cfg.codec)
+            && let Some(output) = screencopy_output.clone()
+        {
+            let sender_svt = sender.clone();
+            let config = cfg.clone();
+            let ch = video_channel.clone();
+            let stop = stop_rx.clone();
+            let name = output.clone();
+            let Some((rx, next)) = run_qsv_until_fallback(
+                &output, &sender, &video_channel, &mut stop_rx, keyframe_rx, frame_index,
+                move |rx, index| super::native_svt_hevc::run(
+                    &name, &config,
+                    sender_svt.for_desktop_encoder(EncoderBackend::Svt, None),
                     ch.clone(), package_type, stop.clone(), rx, index,
                 ),
             ).await else { return; };

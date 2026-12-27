@@ -28,6 +28,9 @@ pub enum EncoderBackend {
     Nvenc,
     Vaapi,
     Qsv,
+    Vpl,
+    #[serde(alias = "svt_hevc")]
+    Svt,
     Software,
 }
 
@@ -52,7 +55,10 @@ pub struct QsvColor {
 
 impl QsvColor {
     pub fn ten_bit(self, backend: EncoderBackend, codec: VideoCodecType, modern: bool) -> bool {
-        self.p010 && modern && backend == EncoderBackend::Qsv && codec == VideoCodecType::KH265
+        self.p010
+            && modern
+            && matches!(backend, EncoderBackend::Qsv | EncoderBackend::Vpl)
+            && codec == VideoCodecType::KH265
     }
 }
 
@@ -141,6 +147,24 @@ pub fn effective_backend(backend: EncoderBackend) -> EncoderBackend {
     }
 }
 
+fn svt_av1_supports_rtc() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let handle = libc::dlopen(
+                c"libSvtAv1Enc.so.4".as_ptr(),
+                libc::RTLD_LAZY | libc::RTLD_LOCAL,
+            );
+            if !handle.is_null() {
+                libc::dlclose(handle);
+                return true;
+            }
+        }
+        false
+    })
+}
+
 /// Choose the concrete FFmpeg encoder name & extra flags based on codec and backend.
 pub fn resolve_ffmpeg_encoder(
     codec: VideoCodecType,
@@ -200,7 +224,7 @@ pub fn resolve_ffmpeg_encoder(
                 "0",
             ],
         ),
-        (VideoCodecType::KH265, EncoderBackend::Qsv) => (
+        (VideoCodecType::KH265, EncoderBackend::Qsv | EncoderBackend::Vpl) => (
             "hevc_qsv",
             vec![
                 "-preset",
@@ -215,7 +239,7 @@ pub fn resolve_ffmpeg_encoder(
                 "0",
             ],
         ),
-        (codec, EncoderBackend::Qsv) => (
+        (codec, EncoderBackend::Qsv | EncoderBackend::Vpl) => (
             match codec {
                 VideoCodecType::KAv1 => "av1_qsv",
                 _ => "h264_qsv",
@@ -234,13 +258,42 @@ pub fn resolve_ffmpeg_encoder(
             "av1_vaapi",
             vec!["-rc_mode", "CBR", "-bf", "0", "-async_depth", "1"],
         ),
+        (VideoCodecType::KAv1, EncoderBackend::Svt) => {
+            if svt_av1_supports_rtc() {
+                (
+                    "libsvtav1",
+                    vec![
+                        "-preset",
+                        "12",
+                        "-svtav1-params",
+                        "rtc=1:pred-struct=1:rc=2:lookahead=0:fast-decode=2",
+                    ],
+                )
+            } else {
+                (
+                    "libsvtav1",
+                    vec![
+                        "-preset",
+                        "12",
+                        "-svtav1-params",
+                        "pred-struct=1:rc=2:lookahead=0:fast-decode=1",
+                    ],
+                )
+            }
+        }
         (VideoCodecType::KAv1, _) => (
-            "libsvtav1",
+            "libaom-av1",
             vec![
-                "-preset",
-                "10",
-                "-svtav1-params",
-                "pred-struct=1:low-delay=1",
+                "-usage",
+                "realtime",
+                "-cpu-used",
+                "8",
+                "-lag-in-frames",
+                "0",
+                "-row-mt",
+                "1",
+                "-tiles",
+                "2x2",
             ],
         ),
         (VideoCodecType::KH265, _) => (
@@ -1675,6 +1728,66 @@ mod tests {
             assert_eq!(frames.len(), 60, "{name}, 10-bit={bit_depth_10}");
             assert!(is_keyframe_au(codec, &frames[0]));
         }
+    }
+
+    #[test]
+    fn svt_av1_uses_svt_low_delay_params() {
+        let (name, args) = resolve_ffmpeg_encoder(VideoCodecType::KAv1, EncoderBackend::Svt);
+        assert_eq!(name, "libsvtav1");
+        let preset = args
+            .windows(2)
+            .find_map(|w| (w[0] == "-preset").then_some(w[1]))
+            .expect("missing -preset");
+        assert_eq!(preset, "12");
+        let params = args
+            .windows(2)
+            .find_map(|w| (w[0] == "-svtav1-params").then_some(w[1]))
+            .expect("missing -svtav1-params");
+        assert!(params.contains("pred-struct=1"), "{params}");
+        assert!(params.contains("rc=2"), "{params}");
+        assert!(params.contains("lookahead=0"), "{params}");
+        assert!(!params.contains("low-delay=1"), "{params}");
+        let (sw_name, _) = resolve_ffmpeg_encoder(VideoCodecType::KAv1, EncoderBackend::Software);
+        assert_eq!(sw_name, "libaom-av1");
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg built with libsvtav1"]
+    fn live_svt_av1_ivf_frames() {
+        let cfg = VideoEncoderConfig {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            gop: 60,
+            bitrate_kbps: 15_000,
+            codec: VideoCodecType::KAv1,
+            backend: EncoderBackend::Svt,
+            ..Default::default()
+        };
+        let (name, pre, post) = build_ffmpeg_encoder_args(&cfg, EncoderBackend::Svt, None);
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-v", "error"])
+            .args(pre)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1280x720:rate=60",
+                "-frames:v",
+                "60",
+            ])
+            .args(post)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut splitter = VideoFrameSplitter::new(VideoCodecType::KAv1);
+        let mut frames = splitter.push(&output.stdout);
+        frames.extend(splitter.flush_pending());
+        assert_eq!(frames.len(), 60, "{name}");
     }
 
     #[test]

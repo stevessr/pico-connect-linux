@@ -330,6 +330,39 @@ extern "C" uint32_t pico_va_formats(const char *node, uint32_t *qsv) {
 #endif
 }
 
+// Probe Intel oneVPL 2.x (libvpl.so.2 modern dispatcher only, no legacy libmfx).
+extern "C" uint32_t pico_vpl_formats(const char *node) {
+#if defined(VA_MAJOR_VERSION) && defined(MFX_VERSION) && MFX_VERSION >= 2000
+    const Library va("libva.so.2"), drm("libva-drm.so.2"), vpl("libvpl.so.2");
+    if (!vpl.handle) return 0;
+    const auto display_for = LOAD(drm, vaGetDisplayDRM);
+    const auto init = LOAD(va, vaInitialize);
+    const auto terminate = LOAD(va, vaTerminate);
+    if (!display_for || !init || !terminate) return 0;
+    const int fd = open(node, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return 0;
+    const VADisplay display = display_for(fd);
+    int major = 0, minor = 0;
+    uint32_t result = 0;
+    if (display && init(display, &major, &minor) == VA_STATUS_SUCCESS) {
+        const uint32_t va_mask = va_formats(va, display);
+        struct stat st{};
+        if (va_mask && !fstat(fd, &st) && S_ISCHR(st.st_mode) && major(st.st_rdev) == 226
+                && minor(st.st_rdev) >= 128) {
+            if (const auto modern = qsv_modern(vpl, display, minor(st.st_rdev), va_mask)) {
+                result = *modern & va_mask;
+            }
+        }
+        terminate(display);
+    }
+    close(fd);
+    return result;
+#else
+    (void)node;
+    return 0;
+#endif
+}
+
 // Software codecs do not have a GPU capability API. Inspect libavcodec's
 // registry in-process, not the PATH executable (which may be a different build).
 extern "C" uint32_t pico_software_formats() {
@@ -356,7 +389,35 @@ extern "C" uint32_t pico_software_formats() {
             return !list || (count > 0 && std::find(list, list + count, target) != list + count);
         };
         return (supports("libx264") ? AVC : 0u) | (supports("libx265") ? HEVC : 0u)
-             | (supports("libx265", true) ? MAIN10 : 0u) | (supports("libsvtav1") ? AV1 : 0u);
+             | (supports("libx265", true) ? MAIN10 : 0u) | (supports("libaom-av1") ? AV1 : 0u);
     }
     return 0;
+}
+
+extern "C" uint32_t pico_svt_av1_formats() {
+    for (const char *name : {"libavcodec.so", "libavcodec.so.63", "libavcodec.so.62",
+                             "libavcodec.so.61", "libavcodec.so.60", "libavcodec.so.59", "libavcodec.so.58"}) {
+        const Library av(name);
+        const auto find = av.symbol<const void *(*)(const char *)>("avcodec_find_encoder_by_name");
+        if (!find) continue;
+        return find("libsvtav1") ? AV1 : 0u;
+    }
+    return 0;
+}
+
+// Probe libSvtHevcEnc.so.1 symbols ONLY (never call EbInitEncoder here, since
+// initializing SVT-HEVC allocates ~2.3-3.3 GB RAM and ~96 worker threads).
+extern "C" uint32_t pico_svt_hevc_formats() {
+    const Library svt("libSvtHevcEnc.so.1");
+    if (!svt.handle) return 0;
+    const bool ok =
+        svt.symbol<void *>("EbInitHandle") &&
+        svt.symbol<void *>("EbH265EncSetParameter") &&
+        svt.symbol<void *>("EbInitEncoder") &&
+        svt.symbol<void *>("EbH265EncSendPicture") &&
+        svt.symbol<void *>("EbH265GetPacket") &&
+        svt.symbol<void *>("EbH265ReleaseOutBuffer") &&
+        svt.symbol<void *>("EbDeinitEncoder") &&
+        svt.symbol<void *>("EbDeinitHandle");
+    return ok ? (HEVC | MAIN10) : 0u;
 }

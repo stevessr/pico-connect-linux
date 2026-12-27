@@ -992,21 +992,17 @@ mod tests {
         assert!(rt.find("bench-stop").is_none());
         let texts: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
         for expected in [
-            "Encoder",
-            "Format",
-            "Pipeline",
-            "Throughput",
-            "Action",
-            "Intel QSV",
+            "Hardware / Pipeline",
             "H.264 (AVC)",
             "HEVC",
-            "VDENC",
-            "Standard",
+            "HEVC 10-bit",
+            "Current routes",
+            "Intel QSV · VDENC",
+            "Intel QSV · Standard",
+            "VA-API",
         ] {
             assert!(texts.iter().any(|t| t == expected), "missing {expected}");
         }
-        assert!(texts.iter().filter(|t| t.as_str() == "VDENC").count() >= 2);
-        assert!(texts.iter().filter(|t| t.as_str() == "Standard").count() >= 2);
         rt.click("bench-back");
         settle(&mut rt);
         rt.click("encoder-benchmark");

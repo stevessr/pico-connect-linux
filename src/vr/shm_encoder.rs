@@ -25,27 +25,45 @@ use std::{
 use tokio::sync::{mpsc, watch};
 
 pub(super) fn eligible(cfg: &VideoEncoderConfig, enabled: bool) -> bool {
+    if cfg.backend == EncoderBackend::Svt {
+        return enabled && cfg!(native_svt_hevc) && cfg.codec == VideoCodecType::KH265;
+    }
+    let valid_node = cfg
+        .device
+        .as_deref()
+        .and_then(|n| n.strip_prefix("/dev/dri/renderD"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
     enabled
-        && cfg.backend == EncoderBackend::Qsv
-        && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
         && !cfg.bit_depth_10
-        && cfg
-            .device
-            .as_deref()
-            .and_then(|n| n.strip_prefix("/dev/dri/renderD"))
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        && valid_node
+        && match cfg.backend {
+            EncoderBackend::Qsv => {
+                cfg!(native_qsv)
+                    && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
+            }
+            EncoderBackend::Vpl => {
+                cfg!(native_vpl)
+                    && matches!(
+                        cfg.codec,
+                        VideoCodecType::KH264 | VideoCodecType::KH265 | VideoCodecType::KAv1
+                    )
+            }
+            _ => false,
+        }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backend {
     Native,
+    NativeVpl,
+    NativeSvtHevc,
     Ffmpeg,
     Software,
 }
 
 pub(super) enum RawEyeFrame {
     Shm(Vec<u8>),
-    #[cfg(native_qsv)]
+    #[cfg(any(native_qsv, native_vpl))]
     Dmabuf {
         set: Arc<crate::vr::steamvr_bridge::DmabufSlotSet>,
         slot: usize,
@@ -113,6 +131,7 @@ fn start(
     backend: Backend,
     cfg: &VideoEncoderConfig,
     stop: watch::Receiver<bool>,
+    rate: watch::Receiver<u32>,
     eye: usize,
     dmabuf_failed: Arc<AtomicBool>,
 ) -> Worker {
@@ -137,6 +156,44 @@ fn start(
                 })
             {
                 tracing::warn!(eye, %err, "Could not start VR QSV thread");
+            }
+        }
+    } else if backend == Backend::NativeVpl {
+        #[cfg(native_vpl)]
+        if let Ok(slot) = NATIVE_SLOTS.try_acquire() {
+            let (finished, wait) = tokio::sync::oneshot::channel();
+            done = Some(wait);
+            if let Err(err) = std::thread::Builder::new()
+                .name(format!("vr-vpl-{eye}"))
+                .spawn(move || {
+                    if let Err(err) =
+                        encode_native_vpl(cfg, raw, encoded, stop, rate, eye, dmabuf_failed)
+                    {
+                        tracing::warn!(eye, %err, "Native VR oneVPL eye failed");
+                    }
+                    drop(slot);
+                    let _ = finished.send(());
+                })
+            {
+                tracing::warn!(eye, %err, "Could not start VR oneVPL thread");
+            }
+        }
+    } else if backend == Backend::NativeSvtHevc {
+        #[cfg(native_svt_hevc)]
+        if let Ok(slot) = NATIVE_SLOTS.try_acquire() {
+            let (finished, wait) = tokio::sync::oneshot::channel();
+            done = Some(wait);
+            if let Err(err) = std::thread::Builder::new()
+                .name(format!("vr-svt-hevc-{eye}"))
+                .spawn(move || {
+                    if let Err(err) = encode_native_svt_hevc(cfg, raw, encoded, stop, eye) {
+                        tracing::warn!(eye, %err, "Native VR SVT-HEVC eye failed");
+                    }
+                    drop(slot);
+                    let _ = finished.send(());
+                })
+            {
+                tracing::warn!(eye, %err, "Could not start VR SVT-HEVC thread");
             }
         }
     } else {
@@ -167,6 +224,158 @@ fn start(
         output,
         done,
     }
+}
+
+#[cfg(native_svt_hevc)]
+fn encode_native_svt_hevc(
+    cfg: VideoEncoderConfig,
+    mut raw: mpsc::Receiver<Job>,
+    encoded: mpsc::Sender<Packet>,
+    stop: watch::Receiver<bool>,
+    _eye: usize,
+) -> Result<()> {
+    let mut encoder = crate::desktop::VrSvtHevc::open(&cfg)?;
+    let mut poses = PoseQueue::default();
+    while let Some((frame, (pose, force))) = raw.blocking_recv() {
+        if *stop.borrow() {
+            break;
+        }
+        let RawEyeFrame::Shm(rgb) = frame else {
+            continue;
+        };
+        let idr = force || poses.next % i64::from(cfg.gop.max(1)) == 0;
+        poses.push(pose, idr)?;
+        let Some((pts, au)) = encoder.encode(&rgb, idr)? else {
+            continue;
+        };
+        let (pose, requested) = poses.take(pts)?;
+        ensure!(
+            matches!(find_start_code(au, 0), Some((0, _))),
+            "non-Annex-B packet"
+        );
+        if encoded
+            .blocking_send((Bytes::copy_from_slice(au), Some((pose, requested))))
+            .is_err()
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(native_vpl)]
+fn encode_native_vpl(
+    cfg: VideoEncoderConfig,
+    mut raw: mpsc::Receiver<Job>,
+    encoded: mpsc::Sender<Packet>,
+    stop: watch::Receiver<bool>,
+    mut rate: watch::Receiver<u32>,
+    eye: usize,
+    dmabuf_failed: Arc<AtomicBool>,
+) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let mut encoder = crate::desktop::VrVpl::open(&cfg)?;
+    let mut cur_rate = *rate.borrow_and_update();
+    let mut poses = PoseQueue::default();
+    let mut bound_gen: Option<u32> = None;
+    let mut logged_dmabuf = false;
+    while let Some((frame, (pose, force))) = raw.blocking_recv() {
+        if *stop.borrow() {
+            break;
+        }
+        let desired_rate = *rate.borrow_and_update();
+        if desired_rate != cur_rate {
+            if let Err(err) = encoder.set_bitrate(desired_rate) {
+                tracing::warn!(eye, desired_rate, %err, "oneVPL live bitrate update failed");
+                return Err(err);
+            }
+            cur_rate = desired_rate;
+        }
+        let idr = force || poses.next % i64::from(cfg.gop.max(1)) == 0;
+        poses.push(pose, idr)?;
+        let packet = match frame {
+            RawEyeFrame::Dmabuf { set, slot, lease } => {
+                if bound_gen != Some(set.generation) {
+                    let eye_w = set.width / 2;
+                    let crop = if eye == 0 {
+                        (0, 0, eye_w, set.height)
+                    } else {
+                        (eye_w, 0, eye_w, set.height)
+                    };
+                    for s in 0..crate::vr::steamvr_bridge::DMABUF_SLOTS {
+                        if let Err(err) = encoder.bind_dmabuf_slot(
+                            s,
+                            set.fds[s].as_raw_fd(),
+                            set.width,
+                            set.height,
+                            set.strides[s],
+                            set.drm_fourcc,
+                            set.modifier,
+                            crop,
+                        ) {
+                            lease.mark_failed();
+                            dmabuf_failed.store(true, Ordering::Release);
+                            return Err(err);
+                        }
+                    }
+                    bound_gen = Some(set.generation);
+                }
+                let mut lease_slot = Some(lease);
+                let encoded_res = encoder.encode_dmabuf_slot(slot, idr, || {
+                    drop(lease_slot.take());
+                });
+                match encoded_res {
+                    Ok(opt) => {
+                        if !logged_dmabuf {
+                            logged_dmabuf = true;
+                            tracing::info!(
+                                eye,
+                                width = set.width,
+                                height = set.height,
+                                fourcc = format_args!("{:#x}", set.drm_fourcc),
+                                "Zero-copy DMA-BUF -> VA VPP -> Intel oneVPL VR eye active"
+                            );
+                        }
+                        opt
+                    }
+                    Err(err) => {
+                        if let Some(l) = lease_slot.take() {
+                            l.mark_failed();
+                            dmabuf_failed.store(true, Ordering::Release);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            RawEyeFrame::Shm(rgb) => {
+                bound_gen = None;
+                encoder.encode(&rgb, idr)?
+            }
+        };
+        let Some((pts, au)) = packet else {
+            continue;
+        };
+        let (pose, requested) = poses.take(pts)?;
+        if cfg.codec != VideoCodecType::KAv1 {
+            ensure!(
+                matches!(find_start_code(au, 0), Some((0, _))),
+                "non-Annex-B packet"
+            );
+            if requested {
+                ensure!(
+                    annexb_is_keyframe(cfg.codec, au) == Some(true),
+                    "missing forced IDR"
+                );
+            }
+        }
+        if encoded
+            .blocking_send((Bytes::copy_from_slice(au), Some((pose, requested))))
+            .is_err()
+        {
+            break;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(native_qsv)]
@@ -298,7 +507,11 @@ pub(super) fn spawn(
     let retire_wire = wire.clone();
     let retire_stop = session_stop.clone();
     let current_channels = channels.clone();
-    let initial = if native {
+    let initial = if native && cfg.backend == EncoderBackend::Vpl {
+        Backend::NativeVpl
+    } else if native && cfg.backend == EncoderBackend::Svt && cfg.codec == VideoCodecType::KH265 {
+        Backend::NativeSvtHevc
+    } else if native {
         Backend::Native
     } else if cfg.backend == EncoderBackend::Software {
         Backend::Software
@@ -353,7 +566,7 @@ async fn run(
     channels: [Arc<AtomicU8>; 2],
     dmabuf_failed: Arc<AtomicBool>,
     dmabuf_stop: watch::Sender<bool>,
-    mut launch: impl FnMut(Backend, &VideoEncoderConfig, watch::Receiver<bool>, usize, Arc<AtomicBool>) -> Worker,
+    mut launch: impl FnMut(Backend, &VideoEncoderConfig, watch::Receiver<bool>, watch::Receiver<u32>, usize, Arc<AtomicBool>) -> Worker,
     mut retire: impl FnMut([u8; 2]),
     mut queue: impl FnMut([u8; 2], [(Bytes, FramePoseMeta); 2], bool) -> bool,
 ) {
@@ -363,8 +576,16 @@ async fn run(
     'generations: while !*stop.borrow() {
         cfg.bitrate_kbps = *rate.borrow_and_update();
         let (cancel, cancelled) = watch::channel(false);
-        let [mut l, mut r] =
-            [0, 1].map(|i| launch(backend, &cfg, cancelled.clone(), i, Arc::clone(&dmabuf_failed)));
+        let [mut l, mut r] = [0, 1].map(|i| {
+            launch(
+                backend,
+                &cfg,
+                cancelled.clone(),
+                rate.clone(),
+                i,
+                Arc::clone(&dmabuf_failed),
+            )
+        });
         let mut gate = EncodedStereoGate::default();
         let mut pending = [None, None];
         let mut force = false;
@@ -377,7 +598,13 @@ async fn run(
             tokio::select! {
                 _ = stop.changed() => break Exit::Stop,
                 Ok(()) = rate.changed() => {
-                    if has_output && *rate.borrow() != cfg.bitrate_kbps { break Exit::Reload; }
+                    let next = *rate.borrow();
+                    if backend == Backend::NativeVpl {
+                        // oneVPL workers apply bitrate changes live without restarting.
+                        cfg.bitrate_kbps = next;
+                    } else if has_output && next != cfg.bitrate_kbps {
+                        break Exit::Reload;
+                    }
                 }
                 item = left.recv() => {
                     let Some((lrgb, lm)) = item else { break Exit::Stop };
@@ -389,7 +616,10 @@ async fn run(
                     for rx in &mut requests {
                         for _ in 0..rx.len() { force |= rx.try_recv().is_ok(); }
                     }
-                    if backend != Backend::Native && force {
+                    if !matches!(
+                        backend,
+                        Backend::Native | Backend::NativeVpl | Backend::NativeSvtHevc
+                    ) && force {
                         // An FFmpeg process starts with an IDR. Never interrupt
                         // startup, and never restart only one side.
                         if has_output && started.elapsed() >= Duration::from_millis(250) { break Exit::Reload; }
@@ -426,7 +656,7 @@ async fn run(
             }
             progress.completed(Instant::now());
             has_output = true;
-            if *rate.borrow() != cfg.bitrate_kbps {
+            if backend != Backend::NativeVpl && *rate.borrow() != cfg.bitrate_kbps {
                 break Exit::Reload;
             }
             let joint = [&la, &ra].iter().all(|au| {
@@ -474,7 +704,7 @@ async fn run(
         if reason == Exit::Reload && !stuck {
             continue 'generations;
         }
-        if backend == Backend::Native
+        if matches!(backend, Backend::Native | Backend::NativeVpl)
             && reason == Exit::Fault
             && !stuck
             && dmabuf_failed.load(Ordering::Acquire)
@@ -483,11 +713,12 @@ async fn run(
             native_shm_retried = true;
             dmabuf_stop.send_replace(true);
             tracing::warn!(
-                "Zero-copy DMA-BUF QSV failed; disabling vr-dmabuf.sock and retrying native QSV over SHM v2"
+                ?backend,
+                "Zero-copy DMA-BUF failed; disabling vr-dmabuf.sock and retrying over SHM v2"
             );
             continue 'generations;
         }
-        if backend == Backend::Native
+        if matches!(backend, Backend::Native | Backend::NativeVpl)
             && reason == Exit::Fault
             && !stuck
             && cfg.qsv_low_power
@@ -496,23 +727,24 @@ async fn run(
             native_std_qsv_retried = true;
             cfg.qsv_low_power = false;
             tracing::warn!(
-                "Native VR QSV high-efficiency bypass (VDENC) failed; retrying standard native QSV"
+                ?backend,
+                "Native VR QSV/VPL high-efficiency bypass (VDENC) failed; retrying standard pipeline"
             );
             continue 'generations;
         }
         let previous = backend;
         backend = match backend {
-            Backend::Native
+            Backend::Native | Backend::NativeVpl
                 if reason == Exit::Stall || stuck || NATIVE_SLOTS.available_permits() < 2 =>
             {
                 dmabuf_stop.send_replace(true);
                 Backend::Software
             }
-            Backend::Native => {
+            Backend::Native | Backend::NativeVpl => {
                 dmabuf_stop.send_replace(true);
                 Backend::Ffmpeg
             }
-            Backend::Ffmpeg => Backend::Software,
+            Backend::NativeSvtHevc | Backend::Ffmpeg => Backend::Software,
             Backend::Software => {
                 tracing::warn!("Both VR software encoders stopped");
                 return;
@@ -585,14 +817,20 @@ mod tests {
     fn native_requires_enabled_and_resolved_sdr_qsv() {
         let mut cfg = config();
         assert!(!eligible(&cfg, false));
-        assert!(eligible(&cfg, true));
+        assert_eq!(eligible(&cfg, true), cfg!(native_qsv));
         cfg.bit_depth_10 = true;
         assert!(!eligible(&cfg, true));
         cfg.bit_depth_10 = false;
         cfg.codec = VideoCodecType::KAv1;
         assert!(!eligible(&cfg, true));
         cfg.codec = VideoCodecType::KH264;
-        assert!(eligible(&cfg, true));
+        assert_eq!(eligible(&cfg, true), cfg!(native_qsv));
+        cfg.backend = EncoderBackend::Vpl;
+        assert_eq!(eligible(&cfg, true), cfg!(native_vpl));
+        cfg.codec = VideoCodecType::KH265;
+        assert_eq!(eligible(&cfg, true), cfg!(native_vpl));
+        cfg.codec = VideoCodecType::KAv1;
+        assert_eq!(eligible(&cfg, true), cfg!(native_vpl));
         cfg.backend = EncoderBackend::Nvenc;
         assert!(!eligible(&cfg, true));
         cfg.backend = EncoderBackend::Qsv;
@@ -660,7 +898,7 @@ mod tests {
             [5, 7].map(|c| Arc::new(AtomicU8::new(c))),
             Arc::new(AtomicBool::new(false)),
             dmabuf_stop,
-            move |backend, _, _, _, _| {
+            move |backend, _, _, _, _, _| {
                 let (input, raw) = mpsc::channel(1);
                 let (tx, output) = mpsc::channel(8);
                 let (hang, done) = tokio::sync::oneshot::channel();
@@ -752,7 +990,7 @@ mod tests {
             [5, 7].map(|c| Arc::new(AtomicU8::new(c))),
             Arc::new(AtomicBool::new(false)),
             dmabuf_stop,
-            move |backend, _, cancelled, eye, _| {
+            move |backend, _, cancelled, _, eye, _| {
                 let (input, raw) = mpsc::channel(1);
                 let (tx, output) = mpsc::channel(8);
                 workers.send((backend, eye, tx, cancelled, raw)).unwrap();
@@ -883,7 +1121,7 @@ mod tests {
             [5, 7].map(|c| Arc::new(AtomicU8::new(c))),
             Arc::clone(&dmabuf_failed),
             dmabuf_stop,
-            move |backend, _, _, _, failed| {
+            move |backend, _, _, _, _, failed| {
                 let (input, raw) = mpsc::channel(1);
                 let (tx, output) = mpsc::channel(8);
                 workers.send((backend, tx, raw, failed)).unwrap();
@@ -943,7 +1181,7 @@ mod tests {
             [5, 7].map(|c| Arc::new(AtomicU8::new(c))),
             Arc::new(AtomicBool::new(false)),
             dmabuf_stop,
-            move |backend, cfg, _, _, _| {
+            move |backend, cfg, _, _, _, _| {
                 let (input, raw) = mpsc::channel(1);
                 let (tx, output) = mpsc::channel(8);
                 workers.send((backend, cfg.qsv_low_power, tx, raw)).unwrap();

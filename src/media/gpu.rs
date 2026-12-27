@@ -43,9 +43,9 @@ impl EncoderGpu {
         match backend {
             EncoderBackend::Auto => true,
             EncoderBackend::Nvenc => self.vendor == 0x10de,
-            EncoderBackend::Qsv => self.vendor == 0x8086,
+            EncoderBackend::Qsv | EncoderBackend::Vpl => self.vendor == 0x8086,
             EncoderBackend::Vaapi => self.vendor != 0x10de,
-            EncoderBackend::Software => false,
+            EncoderBackend::Svt | EncoderBackend::Software => false,
         }
     }
 
@@ -69,7 +69,12 @@ pub struct DesktopEncoderDevice {
 
 pub(crate) fn desktop_encoder_device(backend: EncoderBackend, device: Option<&str>) -> DesktopEncoderDevice {
     let mut observed = DesktopEncoderDevice { backend, pci_id: None, label: None };
-    if matches!(backend, EncoderBackend::Auto | EncoderBackend::Software) { return observed; }
+    if matches!(
+        backend,
+        EncoderBackend::Auto | EncoderBackend::Software | EncoderBackend::Svt
+    ) {
+        return observed;
+    }
     let gpus = encoder_gpus();
     let mut compatible = gpus.iter().filter(|g| g.supports(backend));
     let gpu = match device {
@@ -149,7 +154,9 @@ pub fn resolve_gpu(
     backend: EncoderBackend,
     id: Option<&str>,
 ) -> anyhow::Result<(EncoderBackend, Option<String>)> {
-    if id.is_none() && backend != EncoderBackend::Qsv {
+    if id.is_none()
+        && !matches!(backend, EncoderBackend::Qsv | EncoderBackend::Vpl)
+    {
         return Ok((backend, None));
     }
     let gpus = encoder_gpus();

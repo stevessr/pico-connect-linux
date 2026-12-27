@@ -49,8 +49,10 @@ fn backend_name(s: &Gui, backend: EncoderBackend) -> &'static str {
     match backend {
         EncoderBackend::Auto => s.t("自动", "Auto"),
         EncoderBackend::Qsv => "Intel QSV",
+        EncoderBackend::Vpl => "Intel VPL",
         EncoderBackend::Vaapi => "VA-API",
         EncoderBackend::Nvenc => "NVENC",
+        EncoderBackend::Svt => "Intel SVT",
         EncoderBackend::Software => s.t("软件编码", "Software"),
     }
 }
@@ -125,6 +127,31 @@ pub fn control(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     )
 }
 
+fn software_subtitle(formats: &[Format]) -> Option<String> {
+    let mut names = Vec::new();
+    if formats.iter().any(|f| f.codec == VideoCodecType::KH264) {
+        names.push("x264");
+    }
+    if formats.iter().any(|f| f.codec == VideoCodecType::KH265) {
+        names.push("x265");
+    }
+    if formats.iter().any(|f| f.codec == VideoCodecType::KAv1) {
+        names.push("aom");
+    }
+    (!names.is_empty()).then(|| names.join(" · "))
+}
+
+fn svt_subtitle(formats: &[Format]) -> Option<String> {
+    let mut names = Vec::new();
+    if formats.iter().any(|f| f.codec == VideoCodecType::KH265) {
+        names.push("SVT-HEVC");
+    }
+    if formats.iter().any(|f| f.codec == VideoCodecType::KAv1) {
+        names.push("SVT-AV1");
+    }
+    (!names.is_empty()).then(|| names.join(" · "))
+}
+
 fn choices(
     s: &Gui,
     k: &Kit,
@@ -132,17 +159,34 @@ fn choices(
     backend: EncoderBackend,
     formats: &[Format],
 ) -> El {
+    let sub = match backend {
+        EncoderBackend::Software => software_subtitle(formats),
+        EncoderBackend::Svt => svt_subtitle(formats),
+        _ => None,
+    };
+    let title = if let Some(sub) = sub {
+        col()
+            .gap(1.0)
+            .child(
+                text(backend_name(s, backend))
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base),
+            )
+            .child(text(sub).font(ui::EYEBROW).color(k.c.text_muted))
+    } else {
+        col().child(
+            text(backend_name(s, backend))
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base),
+        )
+    };
     let mut line = row()
         .w_full()
         .center_y()
         .gap(8.0)
         .px(12.0)
         .py(8.0)
-        .child(
-            text(backend_name(s, backend))
-                .font(k.ty.ui_medium)
-                .color(k.c.text_base),
-        )
+        .child(title)
         .child(spacer());
     for (index, format) in Format::ALL.into_iter().enumerate() {
         if !formats.contains(&format) || !allowed(s, format) {
@@ -222,6 +266,25 @@ fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
                 .filter(|e| e.formats.iter().any(|&f| allowed(s, f)))
                 .map(|e| {
                     let line = choices(s, k, device.id.as_ref(), e.backend, &e.formats);
+                    if e.backend == EncoderBackend::Svt
+                        && e.formats
+                            .iter()
+                            .any(|f| f.codec == VideoCodecType::KH265 && allowed(s, *f))
+                    {
+                        return col().w_full().child(line).child(
+                            col().w_full().px(12.0).pb(10.0).child(
+                                text(s.t(
+                                    "⚠ 高内存警告：SVT-HEVC（HEVC / HEVC 10-bit）每路约占 2.3–3.3 GB 物理内存与 96 线程（双屏或双目 VR 约 4.6–6.6 GB），16 GB 内存设备慎用；SVT-AV1 仅约 47 MB。",
+                                    "⚠ High memory warning: SVT-HEVC (HEVC / 10-bit) uses ~2.3–3.3 GB RAM and 96 threads per stream (~4.6–6.6 GB for dual displays / stereo VR); SVT-AV1 uses ~47 MB.",
+                                ))
+                                .font(ui::EYEBROW)
+                                .color(k.c.danger.icon)
+                                .w_full()
+                                .wrap()
+                                .key("svt-hevc-warning"),
+                            ),
+                        );
+                    }
                     let Some(ready) = device.desktop_vulkan else { return line };
                     if e.backend != EncoderBackend::Nvenc || !e.formats.iter().any(|f| {
                         !f.ten_bit && matches!(f.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
