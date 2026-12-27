@@ -13,12 +13,12 @@
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use tokio::io::unix::AsyncFd;
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
 
@@ -237,7 +237,7 @@ fn probe_evdev_devices() -> Result<Vec<EvdevDevice>> {
     Ok(devices)
 }
 
-fn read_input_events(file: &File) -> std::io::Result<Vec<libc::input_event>> {
+fn read_input_events_into(file: &File, out: &mut Vec<libc::input_event>) -> std::io::Result<usize> {
     let mut buf = [0u8; std::mem::size_of::<libc::input_event>() * 64];
     let fd = file.as_raw_fd();
     let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
@@ -246,7 +246,6 @@ fn read_input_events(file: &File) -> std::io::Result<Vec<libc::input_event>> {
     }
     let sz = std::mem::size_of::<libc::input_event>();
     let count = (n as usize) / sz;
-    let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let mut ev = std::mem::MaybeUninit::<libc::input_event>::uninit();
         unsafe {
@@ -258,7 +257,31 @@ fn read_input_events(file: &File) -> std::io::Result<Vec<libc::input_event>> {
             out.push(ev.assume_init());
         }
     }
-    Ok(out)
+    Ok(count)
+}
+
+fn create_evdev_epoll(devices: &[EvdevDevice]) -> Result<AsyncFd<OwnedFd>> {
+    let epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    if epfd < 0 {
+        return Err(std::io::Error::last_os_error()).context("epoll_create1 for evdev PCH failed");
+    }
+    let epfd = unsafe { OwnedFd::from_raw_fd(epfd) };
+    for (idx, dev) in devices.iter().enumerate() {
+        let mut ev = libc::epoll_event {
+            events: libc::EPOLLIN as u32,
+            u64: idx as u64,
+        };
+        let rc = unsafe {
+            libc::epoll_ctl(epfd.as_raw_fd(), libc::EPOLL_CTL_ADD, dev.file.as_raw_fd(), &mut ev)
+        };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("epoll_ctl ADD failed for {}", dev.name));
+        }
+    }
+    // SAFETY: `epfd` is an exclusively owned `OwnedFd` created for this `AsyncFd`
+    // and will not be closed independently while registered with tokio.
+    unsafe { AsyncFd::register(epfd) }.context("registering evdev epoll fd with tokio failed")
 }
 
 pub async fn run_evdev_pch_loop(
@@ -342,8 +365,9 @@ pub async fn run_evdev_pch_loop(
         }
     };
 
-    let mut poll_tick = tokio::time::interval(Duration::from_millis(8));
-    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let epoll = create_evdev_epoll(&devices)?;
+    let mut ready_events = [libc::epoll_event { events: 0, u64: 0 }; 32];
+    let mut events_buf: Vec<libc::input_event> = Vec::with_capacity(64);
 
     loop {
         tokio::select! {
@@ -366,20 +390,49 @@ pub async fn run_evdev_pch_loop(
                     let _ = cmd_tx.send(TrackingControlCmd::SetPchActive { active: false, show_cursor: false });
                 }
             }
-            _ = poll_tick.tick() => {
+            ready = epoll.readable() => {
+                let mut guard = ready?;
+                let n_ready = unsafe {
+                    libc::epoll_wait(
+                        guard.get_inner().as_raw_fd(),
+                        ready_events.as_mut_ptr(),
+                        ready_events.len() as libc::c_int,
+                        0,
+                    )
+                };
+                if n_ready <= 0 {
+                    guard.clear_ready();
+                    continue;
+                }
+                guard.clear_ready();
                 let mut release_now = false;
-                for dev in devices.iter_mut() {
-                    let mut events = Vec::new();
+                for re in &ready_events[..n_ready as usize] {
+                    let Some(dev) = devices.get_mut(re.u64 as usize) else {
+                        continue;
+                    };
+                    if (re.events & (libc::EPOLLERR as u32 | libc::EPOLLHUP as u32)) != 0 {
+                        // Detach hung/disconnected device fd so epoll never busy-spins.
+                        let _ = unsafe {
+                            libc::epoll_ctl(
+                                guard.get_inner().as_raw_fd(),
+                                libc::EPOLL_CTL_DEL,
+                                dev.file.as_raw_fd(),
+                                std::ptr::null_mut(),
+                            )
+                        };
+                        continue;
+                    }
+                    events_buf.clear();
                     loop {
-                        match read_input_events(&dev.file) {
-                            Ok(batch) if !batch.is_empty() => events.extend(batch),
+                        match read_input_events_into(&dev.file, &mut events_buf) {
+                            Ok(n) if n > 0 => continue,
                             _ => break,
                         }
                     }
-                    if events.is_empty() {
+                    if events_buf.is_empty() {
                         continue;
                     }
-                    for ev in events {
+                    for ev in events_buf.iter().copied() {
                         match ev.type_ {
                             EV_KEY => {
                                 let down = ev.value != 0;

@@ -221,6 +221,10 @@ struct VideoQueueInner {
 }
 
 impl VideoQueueInner {
+    fn has_pending(&self) -> bool {
+        self.channels.values().any(|s| !s.items.is_empty())
+    }
+
     fn ensure_rr(&mut self, channel: u8) {
         if !self.rr_order.contains(&channel) {
             self.rr_order.push_back(channel);
@@ -286,6 +290,7 @@ pub struct QueuedVideoQueue {
     notify: Notify,
     closed: AtomicBool,
     overflowed: AtomicBool,
+    has_pending: AtomicBool,
 }
 
 impl QueuedVideoQueue {
@@ -295,6 +300,7 @@ impl QueuedVideoQueue {
             notify: Notify::new(),
             closed: AtomicBool::new(false),
             overflowed: AtomicBool::new(false),
+            has_pending: AtomicBool::new(false),
         }
     }
 
@@ -304,15 +310,7 @@ impl QueuedVideoQueue {
     }
 
     fn has_pending_or_overflowed(&self) -> bool {
-        if self.overflowed.load(Ordering::Acquire) {
-            return true;
-        }
-        self.inner
-            .lock()
-            .unwrap()
-            .channels
-            .values()
-            .any(|s| !s.items.is_empty())
+        self.overflowed.load(Ordering::Acquire) || self.has_pending.load(Ordering::Acquire)
     }
 
     pub fn push(&self, pkt: TransportPacket) -> bool {
@@ -380,6 +378,7 @@ impl QueuedVideoQueue {
             is_keyframe: keyframe,
         });
         q.ensure_rr(channels[0]);
+        self.has_pending.store(true, Ordering::Release);
         drop(q);
         self.notify.notify_one();
         true
@@ -442,6 +441,7 @@ impl QueuedVideoQueue {
                 is_keyframe: true,
             });
             g.ensure_rr(ch);
+            self.has_pending.store(true, Ordering::Release);
             drop(g);
             self.notify.notify_one();
             return true;
@@ -497,6 +497,7 @@ impl QueuedVideoQueue {
             is_keyframe: false,
         });
         g.ensure_rr(ch);
+        self.has_pending.store(true, Ordering::Release);
         drop(g);
         self.notify.notify_one();
         true
@@ -533,10 +534,12 @@ impl QueuedVideoQueue {
                     g.rr_order.push_back(ch);
                 } else {
                     g.channels[&ch].notify_drained();
+                    self.has_pending.store(g.has_pending(), Ordering::Release);
                 }
                 return Some(item);
             }
         }
+        self.has_pending.store(g.has_pending(), Ordering::Release);
         None
     }
 
@@ -550,7 +553,7 @@ impl QueuedVideoQueue {
             if self.closed.load(Ordering::Acquire) {
                 return false;
             }
-            if self.inner.lock().unwrap().channels.values().any(|s| !s.items.is_empty()) {
+            if self.has_pending.load(Ordering::Acquire) {
                 return true;
             }
             notified.await;
@@ -563,24 +566,42 @@ impl QueuedVideoQueue {
 
     fn purge_channels(&self, include_native: bool) -> (usize, usize, u64) {
         let mut g = self.inner.lock().unwrap();
-        let keys: Vec<u8> = g.channels.iter().filter_map(|(&ch, s)| {
+        let mut keys = [0u8; 256];
+        let mut nkeys = 0usize;
+        for (&ch, s) in &g.channels {
             // TCP_INFO describes the past interval. The age check already
             // evicted stale pairs; a retransmit spike alone must not discard a
             // freshly queued recovery pair and force another large IDR.
             let stereo = g.stereo_channels.is_some_and(|pair| pair[0] == ch);
-            (include_native || !(s.desktop || stereo)).then_some(ch)
-        }).collect();
+            if include_native || !(s.desktop || stereo) {
+                keys[nkeys] = ch;
+                nkeys += 1;
+            }
+        }
         let mut total_cnt = 0usize;
         let mut total_bytes = 0usize;
         let mut max_oldest = 0u64;
-        for ch in keys {
+        for &ch in &keys[..nkeys] {
             let (c, b, oldest) = g.clear_channel(ch, true);
             total_cnt += c;
             total_bytes += b;
             max_oldest = max_oldest.max(oldest);
         }
-        if include_native { g.rr_order.clear(); }
-        else { let pending: std::collections::HashSet<u8> = g.channels.iter().filter_map(|(&ch, s)| (!s.items.is_empty()).then_some(ch)).collect(); g.rr_order.retain(|ch| pending.contains(ch)); }
+        if include_native {
+            g.rr_order.clear();
+            self.has_pending.store(false, Ordering::Release);
+        } else {
+            let mut pending = [false; 256];
+            let mut any_pending = false;
+            for (&ch, s) in &g.channels {
+                if !s.items.is_empty() {
+                    pending[ch as usize] = true;
+                    any_pending = true;
+                }
+            }
+            g.rr_order.retain(|&ch| pending[ch as usize]);
+            self.has_pending.store(any_pending, Ordering::Release);
+        }
         (total_cnt, total_bytes, max_oldest)
     }
 
@@ -615,6 +636,7 @@ impl QueuedVideoQueue {
             native = state.native_desktop;
         }
         g.rr_order.retain(|&ch| ch != channel);
+        self.has_pending.store(g.has_pending(), Ordering::Release);
         if !native { self.overflowed.store(true, Ordering::Release); }
         (dropped.0, dropped.1, dropped.2, !native)
     }
@@ -659,6 +681,7 @@ impl QueuedVideoQueue {
             total_bytes += b;
             max_oldest = max_oldest.max(oldest);
         }
+        self.has_pending.store(g.has_pending(), Ordering::Release);
         (total_cnt, total_bytes, max_oldest, needs_global_resync)
     }
 
@@ -676,6 +699,7 @@ impl QueuedVideoQueue {
             state.awaiting_keyframe = state.keyframe_gated;
             state.recent = WriteWindow::default();
         }
+        self.has_pending.store(false, Ordering::Release);
         self.overflowed.store(false, Ordering::Release);
     }
 
@@ -1007,6 +1031,7 @@ impl PeerSender {
             if !q.stereo_channels.is_some_and(|pair| pair.contains(&channel)) {
                 q.clear_channel(channel, true);
                 q.rr_order.retain(|&ch| ch != channel);
+                queue.has_pending.store(q.has_pending(), Ordering::Release);
             }
         }
     }

@@ -622,6 +622,10 @@ fn open_pico_usb_bulk(
         let mut last_rx = Instant::now();
 
         loop {
+            let poll_fast = !dp_desktop_mode
+                && (last_window_pkts >= 100
+                    || rx_pkts >= 50
+                    || total_rx_urbs >= CONNECTED_MIN_URBS);
             tokio::select! {
                 res = stop_in.changed() => {
                     if res.is_err() || *stop_in.borrow() { break; }
@@ -683,18 +687,11 @@ fn open_pico_usb_bulk(
                     rx_pkts = 0;
                     dropped_ch3 = 0;
                 }
-                _ = fast_tick.tick() => {
+                _ = fast_tick.tick(), if poll_fast => {
                     let active = last_window_pkts >= 100 || rx_pkts >= 50;
-                    let threshold = if active {
-                        Some(ACTIVE_STALL)
-                    } else if total_rx_urbs >= CONNECTED_MIN_URBS {
-                        Some(CONNECTED_STALL)
-                    } else {
-                        None
-                    };
+                    let threshold = if active { ACTIVE_STALL } else { CONNECTED_STALL };
                     let backoff_ok = last_fast_reset.is_none_or(|t| t.elapsed() >= FAST_RESET_BACKOFF);
-                    if !dp_desktop_mode
-                        && threshold.is_some_and(|t| last_rx.elapsed() >= t)
+                    if last_rx.elapsed() >= threshold
                         && backoff_ok
                         && in_queue.pending() > 0
                     {

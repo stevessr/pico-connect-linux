@@ -799,14 +799,9 @@ pub(super) fn run_pipewire(
                 unsafe { pico_pw_release(cap.0) };
                 anyhow::bail!("PipeWire did not negotiate DMA-BUF");
             }
-            let n = if (1..=4).contains(&frame.num_planes) { frame.num_planes as usize } else { 1 };
-            let (fds, strides, offsets) = if frame.num_planes >= 1 {
-                (frame.plane_fds, frame.plane_strides, frame.plane_offsets)
-            } else {
-                ([frame.fd, -1, -1, -1], [frame.stride, 0, 0, 0], [frame.offset, 0, 0, 0])
-            };
             let key = DmabufPlaneKey::from_frame(&frame)?;
             let slot = if let Some(s) = bound.get(key) { s } else {
+                let (n, fds, strides, offsets) = DmabufPlaneKey::plane_layout(&frame);
                 let s = next_slot & 1;
                 next_slot = next_slot.wrapping_add(1);
                 let mut err = [0 as c_char; 256];

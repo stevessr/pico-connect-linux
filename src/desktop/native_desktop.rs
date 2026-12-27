@@ -39,27 +39,30 @@ impl PwFrame {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(any(native_vaapi, native_qsv, native_vpl, test)), allow(dead_code))]
 pub(super) struct DmabufPlaneKey {
     len: u8,
     planes: [(u64, u64, u32); 4],
 }
 
 impl DmabufPlaneKey {
+    pub(super) fn plane_layout(f: &PwFrame) -> (usize, [i32; 4], [u32; 4], [u32; 4]) {
+        if f.num_planes >= 1 {
+            let n = (f.num_planes as usize).min(4);
+            (n, f.plane_fds, f.plane_strides, f.plane_offsets)
+        } else {
+            (1, [f.fd, -1, -1, -1], [f.stride, 0, 0, 0], [f.offset, 0, 0, 0])
+        }
+    }
+
     pub(super) fn from_frame(f: &PwFrame) -> Result<Self> {
-        let n = if (1..=4).contains(&f.num_planes) { f.num_planes as usize } else { 1 };
+        let (n, fds, _, offsets) = Self::plane_layout(f);
         let mut planes = [(0u64, 0u64, 0u32); 4];
         for (p, entry) in planes.iter_mut().take(n).enumerate() {
-            let (fd, off) = if f.num_planes >= 1 {
-                (f.plane_fds[p], f.plane_offsets[p])
-            } else {
-                (f.fd, f.offset)
-            };
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            if unsafe { libc::fstat(fds[p], &mut st) } != 0 {
                 bail!("{}", crate::i18n::tr("DMA-BUF fstat failed", "DMA-BUF fstat 调用失败"));
             }
-            *entry = (st.st_dev, st.st_ino, off);
+            *entry = (st.st_dev, st.st_ino, offsets[p]);
         }
         Ok(Self { len: n as u8, planes })
     }
@@ -1028,16 +1031,12 @@ impl Worker {
                                     if imported.len() >= 8 {
                                         bail!("{}", crate::i18n::tr("PipeWire DMA-BUF pool changed", "PipeWire DMA-BUF 缓冲池已变更"));
                                     }
-                                    let mut raw_planes = Vec::with_capacity(plane_count);
-                                    for p in 0..plane_count {
-                                        let (pfd, pstride, poff) = if frame.num_planes >= 1 {
-                                            (frame.plane_fds[p], frame.plane_strides[p], frame.plane_offsets[p])
-                                        } else {
-                                            (frame.fd, frame.stride, frame.offset)
-                                        };
-                                        raw_planes.push((unsafe { BorrowedFd::borrow_raw(pfd) }, pstride, poff));
+                                    let (n, fds, strides, offsets) = DmabufPlaneKey::plane_layout(&frame);
+                                    let mut raw_planes = [(unsafe { BorrowedFd::borrow_raw(frame.fd) }, 0u32, 0u32); 4];
+                                    for p in 0..n {
+                                        raw_planes[p] = (unsafe { BorrowedFd::borrow_raw(fds[p]) }, strides[p], offsets[p]);
                                     }
-                                    vk.add_dmabuf_slot_planes(&raw_planes, frame.width, frame.height, frame.modifier, fmt)
+                                    vk.add_dmabuf_slot_planes(&raw_planes[..n], frame.width, frame.height, frame.modifier, fmt)
                                         .inspect(|&slot| imported.insert(key, slot))
                                 };
                                 let slot = match slot_res {
