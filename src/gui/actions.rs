@@ -937,13 +937,12 @@ impl Gui {
                 changed = true;
             }
         }
-        if let Some(base) = &mut self.service_settings {
-            if base.desktop_input_tuning != self.cfg.desktop_input_tuning || base.back_button_key != self.cfg.back_button_key {
+        if let Some(base) = &mut self.service_settings
+            && (base.desktop_input_tuning != self.cfg.desktop_input_tuning || base.back_button_key != self.cfg.back_button_key) {
                 base.desktop_input_tuning.clone_from(&self.cfg.desktop_input_tuning);
                 base.back_button_key = self.cfg.back_button_key;
                 changed = true;
             }
-        }
         if changed && let Some(h) = &self.core.handle { h.set_desktop_input(&self.cfg, self.flick_calibration.clone()); }
     }
 

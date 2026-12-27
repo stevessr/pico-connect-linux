@@ -66,7 +66,7 @@ fn render<const EDITOR: bool>(data: &[u8], pose: Pose, pixels: Pixels) -> Frame 
         vec![]
     };
     let mut rgba = vec![0u8; width * height * 4];
-    for tri in data[ATLAS..].chunks_exact(TRI) {
+    for tri in data[ATLAS..].as_chunks::<TRI>().0 {
         let slot = tri[0];
         let vertex = |n: usize| {
             let at = |i: usize| {

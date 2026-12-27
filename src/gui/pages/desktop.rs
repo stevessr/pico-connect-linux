@@ -97,11 +97,10 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
         }
     }
     let primary_current = c.primary_display.as_ref().map_or_else(|| "auto".to_owned(), |name| format!("output:{name}"));
-    if let Some(name) = &c.primary_display {
-        if !primary_options.iter().any(|(id, _)| id == &primary_current) {
+    if let Some(name) = &c.primary_display
+        && !primary_options.iter().any(|(id, _)| id == &primary_current) {
             primary_options.push((primary_current.clone(), format!("{} · {}", name, s.t("未检测到", "Not detected"))));
         }
-    }
     let mut touch_options = vec![
         ("adaptive".to_owned(), s.t("按屏幕自适应", "Adapt to target display").to_owned()),
         ("primary".to_owned(), s.t("主显示器 / 环境变量", "Primary / environment").to_owned()),
@@ -157,7 +156,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
     ]);
     let mut input = vec![
         item(k, s.t("系统返回键映射", "System Back key"), select(s, k, layer, "p4u-back-key", options, key_id, |s, id| {
-            if id != "custom" { if let Ok(key) = pico_connect_linux::desktop::input::parse_back_button_key(id) { s.cfg.back_button_key = key; } }
+            if id != "custom" && let Ok(key) = pico_connect_linux::desktop::input::parse_back_button_key(id) { s.cfg.back_button_key = key; }
         })),
         explained(k, s.t("GUI 覆盖输入参数", "Override input tuning in GUI"), s.t("关闭时保留 PICO_JOYSTICK_* / PICO_LONG_PRESS_MS 环境配置。改键会自动开启覆盖。","Off uses PICO_JOYSTICK_* / PICO_LONG_PRESS_MS. Editing a binding enables overrides."), switch(k, c.desktop_input_tuning.is_some(), |s| {
             s.cfg.desktop_input_tuning = if s.cfg.desktop_input_tuning.is_some() { None } else { Some(DesktopInputTuning::default()) };

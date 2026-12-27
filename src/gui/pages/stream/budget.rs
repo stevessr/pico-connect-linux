@@ -20,7 +20,7 @@ pub(super) fn panel(s: &Gui, k: &Kit) -> El {
     let label = s.t("桌面总上限", "Desktop total cap");
     let cap = cfg.desktop_cap_kbps() as f64 / 1000.;
     if budget.follow_vr {
-        rows.push(item(k, label, muted(k, &format!("{cap} Mbps"))));
+        rows.push(item(k, label, muted(k, format!("{cap} Mbps"))));
     } else {
         rows.push(slider_item(
             k,
@@ -84,7 +84,7 @@ pub(super) fn panel(s: &Gui, k: &Kit) -> El {
                     })
                     .build(k)
                     .key(slider_key),
-            ).child(muted(k, &format!("{rate} Mbps")));
+            ).child(muted(k, format!("{rate} Mbps")));
         } else {
             control = control.child(muted(k, s.t("每屏默认", "Default")));
         }

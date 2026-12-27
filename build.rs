@@ -165,15 +165,13 @@ fn build_desktop_shader() -> Result<(), Box<dyn std::error::Error>> {
         .arg(&out).arg(source).status() {
         Ok(status) if status.success() => {
             println!("cargo:rustc-cfg=desktop_color_shader");
-            if let Ok(status) = Command::new("spirv-val").args(["--target-env", "vulkan1.2"]).arg(&out).status() {
-                if !status.success() { return Err("optimized desktop shader validation failed".into()); }
-            }
+            if let Ok(status) = Command::new("spirv-val").args(["--target-env", "vulkan1.2"]).arg(&out).status()
+                && !status.success() { return Err("optimized desktop shader validation failed".into()); }
             if Command::new(&compiler).args(["-V", "--target-env", "vulkan1.2", "-Os", "-DUSE_FP16=1", "-o"])
                 .arg(&out_fp16).arg(source).status().is_ok_and(|s| s.success())
             {
-                if let Ok(status) = Command::new("spirv-val").args(["--target-env", "vulkan1.2"]).arg(&out_fp16).status() {
-                    if !status.success() { return Err("FP16 desktop shader validation failed".into()); }
-                }
+                if let Ok(status) = Command::new("spirv-val").args(["--target-env", "vulkan1.2"]).arg(&out_fp16).status()
+                    && !status.success() { return Err("FP16 desktop shader validation failed".into()); }
                 println!("cargo:rustc-cfg=desktop_fp16_shader");
             } else {
                 std::fs::copy(&out, &out_fp16)?;
@@ -408,7 +406,7 @@ fn build_vulkan_video(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std
             let write_array = |buf: &mut String, name: &str, bytes: &[u8]| {
                 use std::fmt::Write;
                 writeln!(buf, "static const uint32_t {name}[] = {{").unwrap();
-                for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+                for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
                     let w = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                     if i % 8 == 0 {
                         buf.push_str("    ");

@@ -337,9 +337,8 @@ fn vr_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
                 select_owned(s, k, layer, "vr-refresh",
                     REFRESH.iter().map(|f| (f.to_string(), format!("{f} Hz"))).collect(),
                     &c.vr_fps.to_string(), |s, id| {
-                        if let Ok(fps) = id.parse::<u32>() {
-                            if REFRESH.contains(&fps) { s.cfg.vr_fps = fps; s.apply_vr(VrChange::RefreshRate); }
-                        }
+                        if let Ok(fps) = id.parse::<u32>()
+                            && REFRESH.contains(&fps) { s.cfg.vr_fps = fps; s.apply_vr(VrChange::RefreshRate); }
                     }),
             ),
             explained(k, s.t("双眼总码率上限", "Total stereo bitrate limit"), s.t("1200 Mbps 为实验性配置上限，非 Wi-Fi 实际吞吐保证。USB 会按链路速率自动保护（USB 2.0 起步 40 Mbps、上限 80 Mbps，USB 3.x 上限 300/600 Mbps）并在拥塞时降码率。", "1200 Mbps is experimental, not guaranteed Wi-Fi throughput. USB automatically protects bitrate by link speed (40→80 Mbps on USB 2.0, up to 300/600 Mbps on USB 3.x) with congestion backoff."), bitrate).key("vr-bitrate"),
