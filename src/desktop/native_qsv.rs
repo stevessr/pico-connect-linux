@@ -996,72 +996,9 @@ fn fast_mode(cfg: &VideoEncoderConfig, pad: u32) -> FastMode {
     fast_mode_for(cfg, pad, ACTIVE_QSV_STREAMS.load(Ordering::Acquire).max(1))
 }
 
-// Register only during a sustained damage wait. A permanent epoll subscription
-// would wake the Tokio reactor for every frame on an otherwise synchronous path.
-// The bool indicates an IDR request consumed here rather than by try_recv().
-async fn wait_idle(
-    fd: std::os::fd::BorrowedFd<'_>,
-    stop: &mut watch::Receiver<bool>,
-    keyframe: &mut mpsc::Receiver<()>,
-    remaining: Duration,
-    transport_changed: impl Fn() -> bool,
-) -> std::io::Result<bool> {
-    // SAFETY: BorrowedFd keeps the same Wayland socket open for this
-    // registration, which cannot escape the future or outlive the borrow.
-    let socket = unsafe {
-        tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE)?
-    };
-    let deadline = tokio::time::Instant::now() + remaining;
-    loop {
-        let next = deadline.min(tokio::time::Instant::now() + Duration::from_millis(100));
-        tokio::select! {
-            biased;
-            _ = stop.changed() => return Ok(false),
-            Some(()) = keyframe.recv() => return Ok(true),
-            ready = socket.readable() => {
-                // Leave the events for the Wayland queue; never read the fd here.
-                drop(ready?);
-                return Ok(false);
-            }
-            // Keep the registration until damage, heartbeat or a control change.
-            _ = tokio::time::sleep_until(next) => {
-                if next == deadline || transport_changed() { return Ok(false); }
-            }
-        }
-    }
-}
-
-fn wait_for_idle(
-    cap: &Capture,
-    idle_runtime: &mut Option<tokio::runtime::Handle>,
-    idle_stop: &mut watch::Receiver<bool>,
-    keyframe: &mut mpsc::Receiver<()>,
-    remaining: Duration,
-    ch: u8,
-    channel: &AtomicU8,
-    sender: &PeerSender,
-    need_idr: &mut bool,
-) {
-    if let Some(rt) = idle_runtime.as_ref()
-        && let Some(fd) = cap.idle_fd()
-    {
-        match rt.block_on(wait_idle(fd, idle_stop, keyframe, remaining, || {
-            channel.load(Ordering::Acquire) != ch
-                || sender
-                    .desktop_feedback(ch, false)
-                    .is_some_and(|f| f.needs_idr)
-        })) {
-            Ok(force) => *need_idr |= force,
-            Err(err) => {
-                debug!(
-                    %err,
-                    "QSV idle notification unavailable; keeping bounded polls"
-                );
-                *idle_runtime = None;
-            }
-        }
-    }
-}
+use super::native_screencopy::wait_for_idle;
+#[cfg(test)]
+use super::native_screencopy::wait_idle;
 
 fn log_active(
     output: &str,

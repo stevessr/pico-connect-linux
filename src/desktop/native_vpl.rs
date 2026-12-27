@@ -868,6 +868,8 @@ fn stream(
     let mut last_channel = 0u8;
     let mut last_encode = Instant::now();
 
+    let mut idle_stop = stop.clone();
+    let mut idle_runtime = tokio::runtime::Handle::try_current().ok();
     let emit_au = |au: &[u8],
                        ch: u8,
                        encode_us: u64,
@@ -916,6 +918,17 @@ fn stream(
         if congested && encoder.inflight() == 0 {
             abr.wait_for_writer(sender, ch);
             continue;
+        }
+        if started && !need_idr && encoder.inflight() == 0 && cap.idle_fd().is_some() {
+            let remaining = heartbeat.saturating_sub(last_encode.elapsed());
+            if !remaining.is_zero() && idle_runtime.is_some() {
+                super::native_screencopy::wait_for_idle(
+                    &cap, &mut idle_runtime, &mut idle_stop, keyframe, remaining,
+                    ch, &channel, &sender, &mut need_idr,
+                );
+                if *stop.borrow() || stop.has_changed().is_err() { break; }
+                if channel.load(Ordering::Acquire) != ch { continue; }
+            }
         }
         if async_depth >= 2 {
             let slot = cap.next_slot();

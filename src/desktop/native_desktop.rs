@@ -4,7 +4,7 @@
 use std::ffi::c_void;
 use std::os::fd::{IntoRawFd, BorrowedFd};
 use std::collections::HashMap;
-use std::sync::{Arc, atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering}};
+use std::sync::{Arc, atomic::{AtomicU8, AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use tokio::sync::{mpsc, watch};
@@ -238,7 +238,7 @@ enum ActiveCapture { PipeWire(Capture), Wayland(super::native_screencopy::Captur
 struct Worker {
     source: Source, cfg: VideoEncoderConfig, sender: PeerSender,
     channel: Arc<AtomicU8>, package: VideoPacketFormat, stop: watch::Receiver<bool>,
-    force: Arc<AtomicBool>, frame_index: u32, dma: bool, pad: u32, transform: u32,
+    force: mpsc::Receiver<()>, frame_index: u32, dma: bool, pad: u32, transform: u32,
 }
 // Keep periodic IDRs on separate phases of one monotonic clock. A real
 // startup or repair IDR may satisfy an approaching slot, never shift it.
@@ -693,6 +693,8 @@ impl Worker {
         let mut dirty = false;
         let mut recovery = RecoveryPoll::default();
         let mut need_idr = true;
+        let mut idle_stop = self.stop.clone();
+        let mut idle_runtime = tokio::runtime::Handle::try_current().ok();
         // A replacement encoder opens at the live rate. Keep the same ABR
         // baseline; only a real subsequent channel rebind resets the rate.
         let mut last_channel = self.channel.load(Ordering::Relaxed);
@@ -827,7 +829,7 @@ impl Worker {
                 // A cached surface can repair the stream immediately. Prefer
                 // fresh damage if ready, but don't wait 10 ms for a static desktop.
                 let urgent = cached && !in_flight && !cadence.cooling(Instant::now())
-                    && (need_idr || self.force.load(Ordering::Acquire) || channel_before != last_channel);
+                    && (need_idr || !self.force.is_empty() || channel_before != last_channel);
                 let timeout = if urgent { 0 } else if in_flight { 1 } else { 10 };
                 startup.poll_unless_held(|| cap.next(&mut frame, timeout))?
             };
@@ -1139,7 +1141,7 @@ impl Worker {
                     bail!("{}", crate::i18n::tr("NVENC bitrate reset failed", "NVENC 码率重置失败"));
                 }
             }
-            if self.force.swap(false, Ordering::AcqRel) { need_idr = true; }
+            if self.force.try_recv().is_ok() { need_idr = true; }
             // Check the actual per-channel queue before NVENC creates a reference.
             // Keep the most recent converted image, and let the previous AU drain.
             let abr_tick = channel != 0 && last_abr.elapsed() >= Duration::from_millis(250);
@@ -1197,7 +1199,16 @@ impl Worker {
             let periodic_idr = !gdr_suppresses_periodic_idr(gdr_active, healthy_link)
                 && cadence.periodic_with_health(now, healthy_link);
             let force_idr = need_idr || periodic_idr;
-            if !dirty && !force_idr && last_encode.elapsed() < Duration::from_secs(1) { continue; }
+            if !dirty && !force_idr && last_encode.elapsed() < Duration::from_secs(1) {
+                if let ActiveCapture::Wayland(w) = &*cap {
+                    super::native_screencopy::wait_for_idle(
+                        w, &mut idle_runtime, &mut idle_stop, &mut self.force,
+                        Duration::from_secs(1).saturating_sub(last_encode.elapsed()),
+                        channel, &self.channel, &self.sender, &mut need_idr,
+                    );
+                }
+                continue;
+            }
             if let Some(p)=&pipeline {
                 // On the external-memory path the latest completed conversion
                 // is already registered; hand it directly to the reader.
@@ -1294,9 +1305,9 @@ pub(super) async fn run(pw: PipeWireSource, cfg: VideoEncoderConfig, sender: Pee
 pub(super) async fn run_source(source: Source, cfg: VideoEncoderConfig, sender: PeerSender,
     channel: Arc<AtomicU8>, package: VideoPacketFormat, stop: &mut watch::Receiver<bool>,
     keyframe: &mut mpsc::Receiver<()>, index: u32, dma: bool, pad: u32, transform: u32) -> u32 {
-    let force = Arc::new(AtomicBool::new(true));
+    let (force_tx, force) = mpsc::channel(1);
     let mut worker = Worker { source, cfg, sender, channel, package, stop: stop.clone(),
-        force: force.clone(), frame_index: index, dma, pad, transform };
+        force, frame_index: index, dma, pad, transform };
     let mut join = tokio::task::spawn_blocking(move || {
         let res = worker.run();
         (worker.frame_index, res)
@@ -1312,7 +1323,7 @@ pub(super) async fn run_source(source: Source, cfg: VideoEncoderConfig, sender: 
                     Err(e) => { warn!(err = %e, "{}", crate::i18n::tr("native desktop worker failed", "原生桌面工作线程失败")); index }
                 };
             }
-            Some(()) = keyframe.recv() => { force.store(true, Ordering::Release); }
+            Some(()) = keyframe.recv() => { let _ = force_tx.try_send(()); }
         }
     }
 }
@@ -1413,7 +1424,7 @@ mod tests {
         let mut worker = Worker {
             source: Source::Wayland(name), cfg, sender: sink.clone(),
             channel: Arc::new(AtomicU8::new(1)), package, stop: rx,
-            force: Arc::new(AtomicBool::new(true)), frame_index: 0,
+            force: mpsc::channel(1).1, frame_index: 0,
             dma: false, pad: 0, transform: 0,
         };
         let timeout = std::thread::spawn(move || {

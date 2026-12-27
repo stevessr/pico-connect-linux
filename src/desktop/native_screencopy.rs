@@ -1,6 +1,9 @@
 //! Portal-free native capture via the compositor's advertised wlr-screencopy v3.
 //! A single reusable buffer and at most one outstanding capture. The worker
 //! waits for Ready before reading and waits for Vulkan before reusing it.
+use std::sync::atomic::{AtomicU8, Ordering};
+use tokio::sync::{mpsc, watch};
+use crate::transport::tcp::PeerSender;
 use anyhow::{Context, Result, bail};
 use std::{collections::HashMap, ffi::c_void, os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd}, time::{Duration, Instant}};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop,
@@ -213,6 +216,74 @@ fn poll_budget(remaining: Duration) -> libc::timespec {
     libc::timespec {
         tv_sec: remaining.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
         tv_nsec: remaining.subsec_nanos().into(),
+    }
+}
+
+// Register only during a sustained damage wait. A permanent epoll subscription
+// would wake the Tokio reactor for every frame on an otherwise synchronous path.
+// The bool indicates an IDR request consumed here rather than by try_recv().
+pub(super) async fn wait_idle(
+    fd: std::os::fd::BorrowedFd<'_>,
+    stop: &mut watch::Receiver<bool>,
+    keyframe: &mut mpsc::Receiver<()>,
+    remaining: Duration,
+    transport_changed: impl Fn() -> bool,
+) -> std::io::Result<bool> {
+    // SAFETY: BorrowedFd keeps the same Wayland socket open for this
+    // registration, which cannot escape the future or outlive the borrow.
+    let socket = unsafe {
+        tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE)?
+    };
+    let deadline = tokio::time::Instant::now() + remaining;
+    loop {
+        let next = deadline.min(tokio::time::Instant::now() + Duration::from_millis(100));
+        tokio::select! {
+            biased;
+            _ = stop.changed() => return Ok(false),
+            Some(()) = keyframe.recv() => return Ok(true),
+            ready = socket.readable() => {
+                // Leave the events for the Wayland queue; never read the fd here.
+                drop(ready?);
+                return Ok(false);
+            }
+            // Keep the registration until damage, heartbeat or a control change.
+            _ = tokio::time::sleep_until(next) => {
+                if next == deadline || transport_changed() { return Ok(false); }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn wait_for_idle(
+    cap: &Capture,
+    idle_runtime: &mut Option<tokio::runtime::Handle>,
+    idle_stop: &mut watch::Receiver<bool>,
+    keyframe: &mut mpsc::Receiver<()>,
+    remaining: Duration,
+    ch: u8,
+    channel: &AtomicU8,
+    sender: &PeerSender,
+    need_idr: &mut bool,
+) {
+    if let Some(rt) = idle_runtime.as_ref()
+        && let Some(fd) = cap.idle_fd()
+    {
+        match rt.block_on(wait_idle(fd, idle_stop, keyframe, remaining, || {
+            channel.load(Ordering::Acquire) != ch
+                || sender
+                    .desktop_feedback(ch, false)
+                    .is_some_and(|f| f.needs_idr)
+        })) {
+            Ok(force) => *need_idr |= force,
+            Err(err) => {
+                tracing::debug!(
+                    %err,
+                    "Wayland idle notification unavailable; keeping bounded polls"
+                );
+                *idle_runtime = None;
+            }
+        }
     }
 }
 
@@ -524,7 +595,6 @@ impl Capture {
         Ok(())
     }
 
-    #[cfg(native_qsv)]
     pub(super) fn idle_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
         (self.pending.is_some() && self.copied && self.damage_copy
             && self.pending_since.elapsed() >= Duration::from_millis(100))
