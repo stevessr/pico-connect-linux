@@ -1463,14 +1463,10 @@ impl PeerSession {
     fn apply_headset_render_resolution(&mut self) {
         // Re-evaluated from the session loop: the headset reports its name through several
         // different requests, so key the decision on the name rather than on one call site.
-        let device = self
-            .hmd_device_info
-            .as_ref()
-            .map(|d| d.device_name.trim().to_ascii_lowercase());
-        if device == self.render_size_device {
+        let device = self.hmd_device_info.as_ref().map(|d| d.device_name.as_str());
+        if !update_render_size_device_name(&mut self.render_size_device, device) {
             return;
         }
-        self.render_size_device = device;
         if !self.hmd_device_info.as_ref().is_some_and(|d| is_p4u_device_name(&d.device_name)) {
             return;
         }
@@ -7984,6 +7980,17 @@ mod peer_version_tests {
         s
     }
 
+    #[test]
+    fn render_size_device_name_cache_only_changes_on_normalized_identity() {
+        let mut cached = None;
+        for raw in [None, Some(" PICO 4 Ultra\t"), Some("pico 4 ultra"), Some("A9210"), Some("A9210 "), Some("ßA"), Some("ßa"), None] {
+            let previous = cached.clone();
+            let expected = raw.map(|s| s.trim().to_ascii_lowercase());
+            assert_eq!(update_render_size_device_name(&mut cached, raw), expected != previous);
+            assert_eq!(cached, expected);
+        }
+    }
+
     fn everything_on() -> ServerConfig {
         ServerConfig {
             pch_enabled: true,
@@ -8576,6 +8583,22 @@ pub(crate) fn calc_fixed_aadt_dim(render_dim: u32, large_size: bool) -> u32 {
         (render_dim * 2) / 3
     };
     ((raw + 63) & !63).max(320)
+}
+
+// This runs before every session select (pose/input/audio as well as control).
+// Compare the borrowed name first; only allocate when the normalized name changes.
+fn update_render_size_device_name(cached: &mut Option<String>, device: Option<&str>) -> bool {
+    let device = device.map(str::trim);
+    let unchanged = match (device, cached.as_deref()) {
+        (Some(name), Some(old)) => name.eq_ignore_ascii_case(old),
+        (None, None) => true,
+        _ => false,
+    };
+    if unchanged {
+        return false;
+    }
+    *cached = device.map(str::to_ascii_lowercase);
+    true
 }
 
 fn is_p4u_device_name(name: &str) -> bool {
