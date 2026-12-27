@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 typedef mfxLoader (*pfn_MFXLoad)(void);
 typedef void (*pfn_MFXUnload)(mfxLoader);
@@ -501,11 +502,14 @@ fail:
     return -1;
 }
 
-int pico_vpl_bind_slot_crop(PicoVpl *s, int slot, int fd, unsigned w, unsigned h,
-                            unsigned stride, unsigned drm, uint64_t modifier,
-                            unsigned src_x, unsigned src_y, unsigned src_w, unsigned src_h,
-                            char *error) {
+int pico_vpl_bind_slot_planes(PicoVpl *s, int slot, unsigned num_planes,
+                              const int fds[4], const unsigned strides[4],
+                              const unsigned offsets[4], unsigned w, unsigned h,
+                              unsigned drm, uint64_t modifier,
+                              unsigned src_x, unsigned src_y, unsigned src_w, unsigned src_h,
+                              char *error) {
     REQUIRE(s && (slot == 0 || slot == 1));
+    REQUIRE(num_planes >= 1 && num_planes <= 4 && fds && strides && offsets);
     unsigned va_fourcc = drm_to_va_fourcc(drm);
     REQUIRE(va_fourcc != 0);
     if (src_w != 0 || src_h != 0) {
@@ -523,21 +527,43 @@ int pico_vpl_bind_slot_crop(PicoVpl *s, int slot, int fd, unsigned w, unsigned h
         CHECK_VA(vaDestroySurfaces(s->display, &s->inputs[slot], 1));
         s->inputs[slot] = VA_INVALID_ID;
     }
-    uint64_t min_size = (uint64_t)stride * h;
-    off_t end = lseek(fd, 0, SEEK_END);
-    uint64_t size = (end > 0 && (uint64_t)end >= min_size) ? (uint64_t)end : min_size;
-    REQUIRE(size <= UINT32_MAX);
     VADRMPRIMESurfaceDescriptor d = {0};
     d.fourcc = va_fourcc;
     d.width = w;
     d.height = h;
-    d.num_objects = d.num_layers = 1;
-    d.objects[0].fd = fd;
-    d.objects[0].size = (uint32_t)size;
-    d.objects[0].drm_format_modifier = modifier;
+    d.num_layers = 1;
     d.layers[0].drm_format = drm;
-    d.layers[0].num_planes = 1;
-    d.layers[0].pitch[0] = stride;
+    d.layers[0].num_planes = num_planes;
+    struct stat obj_stats[4] = {0};
+    uint32_t obj_count = 0;
+    for (unsigned p = 0; p < num_planes; p++) {
+        REQUIRE(fds[p] >= 0 && strides[p] > 0);
+        struct stat st = {0};
+        REQUIRE(fstat(fds[p], &st) == 0);
+        int obj_idx = -1;
+        for (uint32_t j = 0; j < obj_count; j++) {
+            if (obj_stats[j].st_dev == st.st_dev && obj_stats[j].st_ino == st.st_ino) {
+                obj_idx = (int)j;
+                break;
+            }
+        }
+        if (obj_idx < 0) {
+            REQUIRE(obj_count < 4);
+            obj_idx = (int)obj_count++;
+            obj_stats[obj_idx] = st;
+            uint64_t min_size = (uint64_t)offsets[p] + (uint64_t)strides[p] * h;
+            off_t end = lseek(fds[p], 0, SEEK_END);
+            uint64_t size = (end > 0 && (uint64_t)end >= min_size) ? (uint64_t)end : min_size;
+            REQUIRE(size <= UINT32_MAX);
+            d.objects[obj_idx].fd = fds[p];
+            d.objects[obj_idx].size = (uint32_t)size;
+            d.objects[obj_idx].drm_format_modifier = modifier;
+        }
+        d.layers[0].object_index[p] = (uint32_t)obj_idx;
+        d.layers[0].offset[p] = offsets[p];
+        d.layers[0].pitch[p] = strides[p];
+    }
+    d.num_objects = obj_count;
     VASurfaceAttrib attrs[] = {
         {VASurfaceAttribMemoryType, VA_SURFACE_ATTRIB_SETTABLE,
          {VAGenericValueTypeInteger, {.i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2}}},
@@ -552,6 +578,68 @@ int pico_vpl_bind_slot_crop(PicoVpl *s, int slot, int fd, unsigned w, unsigned h
     } else {
         s->has_src_region[slot] = 0;
     }
+    return create_pipeline(s, slot, error);
+fail:
+    return -1;
+}
+
+int pico_vpl_bind_slot_crop(PicoVpl *s, int slot, int fd, unsigned w, unsigned h,
+                            unsigned stride, unsigned drm, uint64_t modifier,
+                            unsigned src_x, unsigned src_y, unsigned src_w, unsigned src_h,
+                            char *error) {
+    int fds[4] = {fd, -1, -1, -1};
+    unsigned strides[4] = {stride, 0, 0, 0};
+    unsigned offsets[4] = {0, 0, 0, 0};
+    return pico_vpl_bind_slot_planes(s, slot, 1, fds, strides, offsets,
+                                     w, h, drm, modifier,
+                                     src_x, src_y, src_w, src_h, error);
+}
+
+// Import a linear NV12 DMA-BUF slice (e.g. one eye from a stacked stereo VkBuffer) into VA VPP.
+int pico_vpl_bind_slot_nv12(PicoVpl *s, int slot, int fd, unsigned eye_w, unsigned eye_h,
+                            unsigned pitch, unsigned eye_offset, unsigned total_size,
+                            char *error) {
+    REQUIRE(s && (slot == 0 || slot == 1));
+    REQUIRE(fd >= 0 && eye_w >= 4 && eye_h >= 4 && pitch >= eye_w);
+    if (pico_vpl_sync_slot(s, slot, error) < 0) goto fail;
+    if (s->pipelines[slot] != VA_INVALID_ID) {
+        CHECK_VA(vaDestroyBuffer(s->display, s->pipelines[slot]));
+        s->pipelines[slot] = VA_INVALID_ID;
+    }
+    if (s->inputs[slot] != VA_INVALID_ID) {
+        CHECK_VA(vaDestroySurfaces(s->display, &s->inputs[slot], 1));
+        s->inputs[slot] = VA_INVALID_ID;
+    }
+    uint64_t min_size = (uint64_t)eye_offset + (uint64_t)pitch * eye_h * 3u / 2u;
+    off_t end = lseek(fd, 0, SEEK_END);
+    uint64_t size = total_size > min_size ? total_size : min_size;
+    if (end > 0 && (uint64_t)end >= min_size) size = (uint64_t)end;
+    REQUIRE(size <= UINT32_MAX);
+    VADRMPRIMESurfaceDescriptor d = {0};
+    d.fourcc = VA_FOURCC_NV12;
+    d.width = eye_w;
+    d.height = eye_h;
+    d.num_objects = 1;
+    d.objects[0].fd = fd;
+    d.objects[0].size = (uint32_t)size;
+    d.objects[0].drm_format_modifier = 0;
+    d.num_layers = 1;
+    d.layers[0].drm_format = VA_FOURCC('N', 'V', '1', '2');
+    d.layers[0].num_planes = 2;
+    d.layers[0].object_index[0] = 0;
+    d.layers[0].offset[0] = eye_offset;
+    d.layers[0].pitch[0] = pitch;
+    d.layers[0].object_index[1] = 0;
+    d.layers[0].offset[1] = eye_offset + pitch * eye_h;
+    d.layers[0].pitch[1] = pitch;
+    VASurfaceAttrib attrs[] = {
+        {VASurfaceAttribMemoryType, VA_SURFACE_ATTRIB_SETTABLE,
+         {VAGenericValueTypeInteger, {.i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2}}},
+        {VASurfaceAttribExternalBufferDescriptor, VA_SURFACE_ATTRIB_SETTABLE,
+         {VAGenericValueTypePointer, {.p = &d}}}
+    };
+    CHECK_VA(vaCreateSurfaces(s->display, VA_RT_FORMAT_YUV420, eye_w, eye_h, &s->inputs[slot], 1, attrs, 2));
+    s->has_src_region[slot] = 0;
     return create_pipeline(s, slot, error);
 fail:
     return -1;

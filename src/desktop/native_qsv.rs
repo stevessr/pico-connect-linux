@@ -68,6 +68,34 @@ unsafe extern "C" {
         src_h: u32,
         error: *mut c_char,
     ) -> i32;
+    fn pico_qsv_bind_slot_planes(
+        s: *mut c_void,
+        slot: i32,
+        num_planes: u32,
+        fds: *const i32,
+        strides: *const u32,
+        offsets: *const u32,
+        w: u32,
+        h: u32,
+        drm: u32,
+        modifier: u64,
+        src_x: u32,
+        src_y: u32,
+        src_w: u32,
+        src_h: u32,
+        error: *mut c_char,
+    ) -> i32;
+    fn pico_qsv_bind_slot_nv12(
+        s: *mut c_void,
+        slot: i32,
+        fd: i32,
+        eye_w: u32,
+        eye_h: u32,
+        pitch: u32,
+        eye_offset: u32,
+        total_size: u32,
+        error: *mut c_char,
+    ) -> i32;
     fn pico_qsv_vpp(s: *mut c_void, slot: i32, error: *mut c_char) -> *mut c_void;
     fn pico_qsv_surface_free(surface: *mut c_void);
     fn pico_qsv_encode(
@@ -333,6 +361,41 @@ impl VrQsv {
                 crop.1,
                 crop.2,
                 crop.3,
+                error.as_mut_ptr(),
+            )
+        };
+        ensure!(
+            rc == 0,
+            "{}",
+            unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
+        );
+        self.0.inputs[slot] = None;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bind_dmabuf_nv12_slot(
+        &mut self,
+        slot: usize,
+        fd: std::os::fd::RawFd,
+        eye_w: u32,
+        eye_h: u32,
+        pitch: u32,
+        eye_offset: u32,
+        total_size: u32,
+    ) -> Result<()> {
+        ensure!(slot < 2, "invalid QSV slot");
+        let mut error = [0; 256];
+        let rc = unsafe {
+            pico_qsv_bind_slot_nv12(
+                self.0.raw,
+                slot as i32,
+                fd,
+                eye_w,
+                eye_h,
+                pitch,
+                eye_offset,
+                total_size,
                 error.as_mut_ptr(),
             )
         };
@@ -667,6 +730,126 @@ fn active_layout(output: &str, stop: &watch::Receiver<bool>) -> Result<super::ni
         .context(OutputUnknown)?;
     ensure!(layout.output_enabled(output), OutputUnavailable);
     Ok(layout)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_pipewire(
+    mut pw: super::virtual_display::PipeWireSource,
+    cfg: &VideoEncoderConfig,
+    pad: u32,
+    rotation: u32,
+    sender: PeerSender,
+    channel: Arc<AtomicU8>,
+    package: VideoPacketFormat,
+    stop: &watch::Receiver<bool>,
+    keyframe: &mut mpsc::Receiver<()>,
+    index: &mut u32,
+) -> Result<()> {
+    use std::collections::HashMap;
+    use std::os::fd::IntoRawFd;
+    use super::native_desktop::PwFrame;
+    unsafe extern "C" {
+        fn pico_pw_open(
+            fd: i32, node: u32, fps: u32,
+            bgra: *const u64, bgra_count: usize,
+            rgba: *const u64, rgba_count: usize,
+        ) -> *mut c_void;
+        fn pico_pw_next(p: *mut c_void, timeout: i32, frame: *mut PwFrame) -> i32;
+        fn pico_pw_release(p: *mut c_void);
+        fn pico_pw_close(p: *mut c_void);
+    }
+    struct PwGuard(*mut c_void);
+    impl Drop for PwGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() { unsafe { pico_pw_close(self.0) }; }
+        }
+    }
+    let mods = [0u64];
+    let fd = pw.pw_fd.take().map_or(-1, IntoRawFd::into_raw_fd);
+    let cap = PwGuard(unsafe {
+        pico_pw_open(fd, pw.node_id, cfg.fps, mods.as_ptr(), mods.len(), mods.as_ptr(), mods.len())
+    });
+    ensure!(!cap.0.is_null(), "native PipeWire open failed for QSV");
+    let _guard = ActiveQsvGuard::enter();
+    let mode = fast_mode(cfg, pad);
+    let mut encoder = Encoder::open(cfg, pad, rotation, mode.low_power, mode.tile_cols)?;
+    info!(node = pw.node_id, codec = ?cfg.codec, "native PipeWire DMA-BUF -> QSV active");
+    let mut bound: HashMap<Vec<(u64, u64, u32)>, usize> = HashMap::new();
+    let mut next_slot = 0usize;
+    let mut frame = PwFrame::empty();
+    let mut started = false;
+    let mut need_idr = true;
+    let mut last_ch = 0u8;
+    let mut last_encode = Instant::now();
+    let heartbeat = Duration::from_secs(1);
+
+    while !*stop.borrow() && stop.has_changed().is_ok() {
+        let ch = channel.load(Ordering::Acquire);
+        if ch != last_ch { last_ch = ch; need_idr = true; }
+        while keyframe.try_recv().is_ok() { need_idr = true; }
+        let rc = unsafe { pico_pw_next(cap.0, 15, &mut frame) };
+        ensure!(rc >= 0, "native PipeWire capture failed");
+        let encoded = if rc > 0 {
+            if frame.fd < 0 {
+                unsafe { pico_pw_release(cap.0) };
+                anyhow::bail!("PipeWire did not negotiate DMA-BUF");
+            }
+            let n = if (1..=4).contains(&frame.num_planes) { frame.num_planes as usize } else { 1 };
+            let (fds, strides, offsets) = if frame.num_planes >= 1 {
+                (frame.plane_fds, frame.plane_strides, frame.plane_offsets)
+            } else {
+                ([frame.fd, -1, -1, -1], [frame.stride, 0, 0, 0], [frame.offset, 0, 0, 0])
+            };
+            let mut key = Vec::with_capacity(n);
+            for p in 0..n {
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                ensure!(unsafe { libc::fstat(fds[p], &mut st) } == 0, "DMA-BUF fstat failed");
+                key.push((st.st_dev, st.st_ino, offsets[p]));
+            }
+            let slot = if let Some(&s) = bound.get(&key) { s } else {
+                let s = next_slot & 1;
+                next_slot = next_slot.wrapping_add(1);
+                let mut err = [0 as c_char; 256];
+                let brc = unsafe {
+                    pico_qsv_bind_slot_planes(
+                        encoder.raw, s as i32, n as u32,
+                        fds.as_ptr(), strides.as_ptr(), offsets.as_ptr(),
+                        frame.width, frame.height, frame.fourcc, frame.modifier,
+                        0, 0, 0, 0, err.as_mut_ptr(),
+                    )
+                };
+                ensure!(brc == 0, "{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
+                if bound.len() >= 2 { bound.clear(); }
+                bound.insert(key, s);
+                s
+            };
+            let mut err = [0 as c_char; 256];
+            let surf = unsafe { pico_qsv_vpp(encoder.raw, slot as i32, err.as_mut_ptr()) };
+            if surf.is_null() {
+                unsafe { pico_pw_release(cap.0) };
+                anyhow::bail!("{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
+            }
+            let sync_res = encoder.sync_slot(slot);
+            unsafe { pico_pw_release(cap.0) };
+            sync_res?;
+            let mut data = std::ptr::null();
+            let mut pts = -1;
+            let bytes = unsafe { pico_qsv_encode(encoder.raw, surf, i32::from(need_idr), &mut data, &mut pts, err.as_mut_ptr()) };
+            ensure!(bytes >= 0, "{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
+            if bytes == 0 { None } else { Some((pts, unsafe { std::slice::from_raw_parts(data, bytes as usize) })) }
+        } else if started && (need_idr || last_encode.elapsed() >= heartbeat) {
+            encoder.encode_packet(None, need_idr)?
+        } else { None };
+        if let Some((_, au)) = encoded {
+            let is_key = is_desktop_keyframe_au(cfg.codec, au);
+            let pkt = package_desktop_au_slice(package, *index, au);
+            *index = index.wrapping_add(1);
+            let ok = sender.try_send_native_desktop_frame(ch, pkt, is_key, cfg.fps);
+            if ok { started = true; need_idr = false; last_encode = Instant::now(); }
+            else { need_idr = true; }
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

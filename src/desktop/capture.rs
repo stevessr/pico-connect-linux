@@ -884,6 +884,77 @@ pub fn spawn_desktop_video_streamer(
             keyframe_rx = rx;
             frame_index = next;
         }
+        #[cfg(native_vaapi)]
+        if matches!(capture_source, CaptureSource::Auto | CaptureSource::Screencopy)
+            && cfg.backend == EncoderBackend::Vaapi
+            && vaapi_dmabuf_device_eligible(cfg.device.as_deref())
+            && (!cfg.bit_depth_10 || cfg.codec == VideoCodecType::KH265)
+            && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265 | VideoCodecType::KAv1)
+            && std::env::var_os("PICO_NATIVE_VAAPI").is_none_or(|v| v != "0")
+            && let Some(output) = screencopy_output.clone()
+        {
+            let name = output.clone();
+            let rotation = tokio::task::spawn_blocking(move || {
+                native_transform(&super::backend::primary().output_transform(&name)?)
+            }).await.ok().flatten().unwrap_or(0);
+            if rotation < 4 {
+                let sender_va = sender.for_desktop_encoder(EncoderBackend::Vaapi, cfg.device.as_deref());
+                let config = cfg.clone();
+                let ch = video_channel.clone();
+                let stop = stop_rx.clone();
+                let mut rx = keyframe_rx;
+                let mut next = frame_index;
+                let res = tokio::task::spawn_blocking(move || {
+                    let r = super::native_vaapi::run(&output, &config, pad_right, rotation, sender_va, ch, package_type, stop, &mut rx, &mut next);
+                    (r, rx, next)
+                }).await;
+                if let Ok((r, rx_back, next_idx)) = res {
+                    keyframe_rx = rx_back;
+                    frame_index = next_idx;
+                    if r.is_ok() || *stop_rx.borrow() || stop_rx.has_changed().is_err() {
+                        return;
+                    }
+                    warn!(%display_id, err = %r.unwrap_err(), "native VA-API failed; falling back to wf-recorder");
+                } else {
+                    return;
+                }
+            }
+        }
+        #[cfg(native_vulkan_video)]
+        if matches!(capture_source, CaptureSource::Auto | CaptureSource::Screencopy)
+            && cfg.backend == EncoderBackend::Vulkan
+            && (!cfg.bit_depth_10 || cfg.codec == VideoCodecType::KH265)
+            && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265 | VideoCodecType::KAv1)
+            && std::env::var_os("PICO_NATIVE_VULKAN_VIDEO").is_none_or(|v| v != "0")
+            && let Some(output) = screencopy_output.clone()
+        {
+            let name = output.clone();
+            let rotation = tokio::task::spawn_blocking(move || {
+                native_transform(&super::backend::primary().output_transform(&name)?)
+            }).await.ok().flatten().unwrap_or(0);
+            if rotation < 4 {
+                let sender_vk = sender.for_desktop_encoder(EncoderBackend::Vulkan, cfg.device.as_deref());
+                let config = cfg.clone();
+                let ch = video_channel.clone();
+                let stop = stop_rx.clone();
+                let mut rx = keyframe_rx;
+                let mut next = frame_index;
+                let res = tokio::task::spawn_blocking(move || {
+                    let r = super::native_vulkan_video::run(&output, &config, pad_right, rotation, sender_vk, ch, package_type, stop, &mut rx, &mut next);
+                    (r, rx, next)
+                }).await;
+                if let Ok((r, rx_back, next_idx)) = res {
+                    keyframe_rx = rx_back;
+                    frame_index = next_idx;
+                    if r.is_ok() || *stop_rx.borrow() || stop_rx.has_changed().is_err() {
+                        return;
+                    }
+                    warn!(%display_id, err = %r.unwrap_err(), "native Vulkan Video failed; falling back to FFmpeg");
+                } else {
+                    return;
+                }
+            }
+        }
         #[cfg(native_desktop)]
         if matches!(capture_source, CaptureSource::Auto | CaptureSource::Screencopy)
             && native_nvenc_device(cfg.device.as_deref()) && prefer_native_screencopy(cfg.backend)
@@ -967,6 +1038,7 @@ pub fn spawn_desktop_video_streamer(
                     video_channel.clone(),
                     package_type,
                     cfg.clone(),
+                    pad_right,
                     sender.clone(),
                     frame_index,
                     &mut keyframe_rx,
@@ -2097,6 +2169,75 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
     a
 }
 
+#[allow(dead_code)]
+pub(crate) fn vaapi_gst_args(
+    node_id: u32,
+    portal_fd: bool,
+    width: u32,
+    height: u32,
+    max_fps: u32,
+    bitrate_kbps: u32,
+    codec: VideoCodecType,
+    low_power: bool,
+) -> Option<Vec<String>> {
+    let fps = max_fps.max(1);
+    let (enc, parser, out_caps) = match codec {
+        VideoCodecType::KH264 => (
+            if low_power { "vah264lpenc" } else { "vah264enc" },
+            "h264parse",
+            "video/x-h264,stream-format=byte-stream,alignment=au",
+        ),
+        VideoCodecType::KH265 => (
+            if low_power { "vah265lpenc" } else { "vah265enc" },
+            "h265parse",
+            "video/x-h265,stream-format=byte-stream,alignment=au",
+        ),
+        _ => return None,
+    };
+    let mut a = vec!["-q".into(), "pipewiresrc".into()];
+    if portal_fd {
+        a.push("fd=3".into());
+    }
+    a.extend([
+        format!("path={node_id}"),
+        "stream-properties=props,node.dont-fallback=(boolean)true,node.dont-reconnect=(boolean)true".into(),
+        "do-timestamp=true".into(),
+        format!("keepalive-time={}", (1000 / fps).max(1)),
+        "max-buffers=2".into(),
+        "!".into(),
+        format!("video/x-raw(memory:DMABuf),max-framerate={fps}/1"),
+        "!".into(),
+        "queue".into(),
+        "max-size-buffers=1".into(),
+        "max-size-time=0".into(),
+        "max-size-bytes=0".into(),
+        "leaky=downstream".into(),
+        "!".into(),
+        "vapostproc".into(),
+        "!".into(),
+        format!("video/x-raw(memory:VAMemory),format=NV12,width={width},height={height}"),
+        "!".into(),
+        enc.into(),
+        "rate-control=cbr".into(),
+        format!("bitrate={}", bitrate_kbps.clamp(500, crate::session::MAX_DESKTOP_BITRATE_KBPS)),
+        format!("key-int-max={}", keyframe_interval(fps)),
+        "b-frames=0".into(),
+        "!".into(),
+        parser.into(),
+        "config-interval=-1".into(),
+        "!".into(),
+        out_caps.into(),
+        "!".into(),
+        "gdppay".into(),
+        "!".into(),
+        "fdsink".into(),
+        "fd=1".into(),
+        "sync=false".into(),
+        "async=false".into(),
+    ]);
+    Some(a)
+}
+
 #[derive(Default)]
 pub(crate) struct GdpFrames {
     pending: BytesMut,
@@ -2154,6 +2295,7 @@ async fn run_gstreamer_pipewire_capture(
     video_channel: Arc<AtomicU8>,
     package_type: VideoPacketFormat,
     cfg: VideoEncoderConfig,
+    pad_right: u32,
     sender: PeerSender,
     start_index: u32,
     keyframe_rx: &mut mpsc::Receiver<()>,
@@ -2181,18 +2323,24 @@ async fn run_gstreamer_pipewire_capture(
     let (out_w, out_h) = (cfg.width.max(2) & !1, cfg.height.max(2) & !1);
     let mut hdr_test_frame: Option<std::path::PathBuf> = None;
     #[cfg(native_desktop)]
-    let try_native = native_nvenc_device(cfg.device.as_deref()) && native_desktop_requested()
+    let pw_transform = physical_output
+        .as_ref()
+        .and_then(|name| native_transform(&super::backend::primary().output_transform(name)?))
+        .unwrap_or(0);
+    #[cfg(native_desktop)]
+    let try_native = native_nvenc_device(cfg.device.as_deref())
+        && std::env::var_os("PICO_NATIVE_DESKTOP").is_none_or(|v| v != "0")
         && backend == EncoderBackend::Nvenc
         && (!cfg.bit_depth_10 || (cfg!(desktop_color_shader) && cfg.codec == VideoCodecType::KH265))
         && (package_type.legacy_dynamic || !hdr_test_mode())
-        && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265 | VideoCodecType::KAv1)
-        && physical_output.as_ref().is_some_and(|name| {
-            super::backend::primary().output_transform(name).as_deref() == Some("Normal")
-        }) && (cfg.codec != VideoCodecType::KH265 || cfg.width.is_multiple_of(32));
+        && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265 | VideoCodecType::KAv1);
     #[cfg(native_desktop)]
     let mut native_attempts = if try_native {
         if cfg.nvenc_vulkan_fallback && std::env::var_os("PICO_NATIVE_DMABUF").is_none_or(|v| v != "0") { 2 } else { 1 }
     } else { 0 };
+    #[cfg(any(native_vpl, native_qsv, native_vaapi, native_vulkan_video))]
+    let mut tried_non_nvenc_native = false;
+    let mut tried_vaapi_gst = false;
 
     'pipeline_loop: while !*stop_rx.borrow() && stop_rx.has_changed().is_ok() {
         let pw = match vdisp_mgr.open_pipewire_source(&display_id).await {
@@ -2220,12 +2368,70 @@ async fn run_gstreamer_pipewire_capture(
         if native_attempts > 0 && pw.crop.is_none_or(|c| c.is_empty()) {
             let dma = native_attempts == 2;
             native_attempts -= 1;
-            info!(display = %display_id, dma, "{}", crate::i18n::tr("trying native PipeWire / NVENC desktop", "正在尝试原生 PipeWire / NVENC 桌面串流"));
-            frame_index = super::native_desktop::run(pw, cfg.clone(), sender.clone(), video_channel.clone(),
-                package_type, stop_rx, keyframe_rx, frame_index, dma).await;
+            info!(display = %display_id, dma, pad_right, transform = pw_transform, "{}", crate::i18n::tr("trying native PipeWire / NVENC desktop", "正在尝试原生 PipeWire / NVENC 桌面串流"));
+            frame_index = super::native_desktop::run_source(
+                super::native_desktop::Source::PipeWire(pw),
+                cfg.clone(),
+                sender.clone(),
+                video_channel.clone(),
+                package_type,
+                stop_rx,
+                keyframe_rx,
+                frame_index,
+                dma,
+                pad_right,
+                pw_transform,
+            ).await;
             if *stop_rx.borrow() { return false; }
             // Native consumed its exclusive remote; reopen a fresh portal connection.
             continue;
+        }
+        #[cfg(any(native_vpl, native_qsv, native_vaapi, native_vulkan_video))]
+        if !tried_non_nvenc_native
+            && pw.crop.is_none_or(|c| c.is_empty())
+            && std::env::var_os("PICO_NATIVE_DMABUF").is_none_or(|v| v != "0")
+            && matches!(cfg.backend, EncoderBackend::Vpl | EncoderBackend::Qsv | EncoderBackend::Vaapi | EncoderBackend::Vulkan)
+        {
+            tried_non_nvenc_native = true;
+            let rotation = physical_output
+                .as_ref()
+                .and_then(|name| native_transform(&super::backend::primary().output_transform(name)?))
+                .unwrap_or(0);
+            if rotation < 4 {
+                let b = cfg.backend;
+                let config = cfg.clone();
+                let ch = video_channel.clone();
+                let stop = stop_rx.clone();
+                let s = sender.for_desktop_encoder(b, cfg.device.as_deref());
+                let (rx_tx, rx_rx) = tokio::sync::oneshot::channel();
+                let mut rx_moved = std::mem::replace(keyframe_rx, tokio::sync::mpsc::channel(1).1);
+                let mut next = frame_index;
+                let joined = tokio::task::spawn_blocking(move || {
+                    let res = match b {
+                        #[cfg(native_vpl)]
+                        EncoderBackend::Vpl => super::native_vpl::run_pipewire(pw, &config, pad_right, rotation, s, ch, package_type, &stop, &mut rx_moved, &mut next),
+                        #[cfg(native_qsv)]
+                        EncoderBackend::Qsv => super::native_qsv::run_pipewire(pw, &config, pad_right, rotation, s, ch, package_type, &stop, &mut rx_moved, &mut next),
+                        #[cfg(native_vaapi)]
+                        EncoderBackend::Vaapi => super::native_vaapi::run_pipewire(pw, &config, pad_right, rotation, s, ch, package_type, &stop, &mut rx_moved, &mut next),
+                        #[cfg(native_vulkan_video)]
+                        EncoderBackend::Vulkan => super::native_vulkan_video::run_pipewire(pw, &config, pad_right, rotation, s, ch, package_type, &stop, &mut rx_moved, &mut next),
+                        _ => Err(anyhow::anyhow!("native PipeWire backend unavailable")),
+                    };
+                    let _ = rx_tx.send(rx_moved);
+                    (res, next)
+                }).await;
+                if let Ok(rx_back) = rx_rx.await {
+                    *keyframe_rx = rx_back;
+                }
+                if let Ok((res, next_idx)) = joined {
+                    frame_index = next_idx;
+                    if *stop_rx.borrow() { return false; }
+                    if res.is_ok() { return false; }
+                    warn!(display = %display_id, backend = ?b, err = %res.unwrap_err(), "native PipeWire DMA-BUF encoder failed; falling back");
+                }
+                continue;
+            }
         }
         let use_fd = pw.pw_fd.is_some() && !skip_portal_fd;
         let path_arg = format!("path={}", pw.node_id);
@@ -2464,6 +2670,100 @@ async fn run_gstreamer_pipewire_capture(
                 continue;
             }
             break;
+        }
+
+        // ---- FAST PATH 2: Single-process GStreamer PipeWire DMA-BUF -> vapostproc -> va*enc -> gdppay ----
+        let vaapi_gst_el = if !tried_vaapi_gst
+            && backend == EncoderBackend::Vaapi
+            && direct_gst_nvenc.is_none()
+            && pw.crop.is_none_or(|c| c.is_empty())
+            && !cfg.bit_depth_10
+            && gst_element_available("vapostproc")
+            && gst_element_available("gdppay")
+        {
+            match cfg.codec {
+                VideoCodecType::KH264 if gst_element_available("vah264lpenc") => Some(true),
+                VideoCodecType::KH264 if gst_element_available("vah264enc") => Some(false),
+                VideoCodecType::KH265 if gst_element_available("vah265lpenc") => Some(true),
+                VideoCodecType::KH265 if gst_element_available("vah265enc") => Some(false),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(lp) = vaapi_gst_el
+            && let Some(va_args) = vaapi_gst_args(
+                pw.node_id, use_fd, out_w, out_h, cfg.fps, cfg.bitrate_kbps, cfg.codec, lp,
+            )
+        {
+            tried_vaapi_gst = true;
+            let active_sender = sender.for_desktop_encoder(EncoderBackend::Vaapi, cfg.device.as_deref());
+            let mut gst_cmd = crate::desktop::gst_pipeline::command(&va_args);
+            gst_cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+            die_with_parent(&mut gst_cmd);
+            if use_fd && let Some(ref owned_fd) = pw.pw_fd {
+                let raw_fd = owned_fd.as_raw_fd();
+                unsafe { gst_cmd.pre_exec(move || inherit_portal_fd(raw_fd)); }
+            }
+            if let Ok(mut gst_child) = gst_cmd.spawn() {
+                drop(pw.pw_fd);
+                let mut stdout = gst_child.stdout.take().unwrap();
+                let mut control = gst_child.stdin.take();
+                if let Some(stderr) = gst_child.stderr.take() {
+                    spawn_stderr_drain(stderr, "pipewire-vaapi-gst");
+                }
+                let mut gdp = GdpFrames::default();
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut frames_this_run: u64 = 0;
+                let mut frames_sent: u64 = 0;
+                let mut last_sent_ch: u8 = 0;
+                let mut awaiting_initial_idr = true;
+                let startup_timeout = tokio::time::sleep(STREAM_STALL_TIMEOUT);
+                tokio::pin!(startup_timeout);
+                loop {
+                    tokio::select! {
+                        _ = &mut startup_timeout, if frames_this_run == 0 => break,
+                        res = stop_rx.changed() => {
+                            if res.is_err() || *stop_rx.borrow() {
+                                let _ = gst_child.kill().await;
+                                break 'pipeline_loop;
+                            }
+                        }
+                        Some(()) = keyframe_rx.recv() => {
+                            if let Some(c) = control.as_mut() {
+                                let _ = c.write_all(b"k").await;
+                            }
+                        }
+                        res = stdout.read(&mut buf) => {
+                            match res {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    let Ok(frames) = gdp.push(&buf[..n]) else { break; };
+                                    for au in frames {
+                                        let au = strip_leading_aud(cfg.codec, au);
+                                        emit_desktop_au(
+                                            au, cfg.codec, cfg.fps, package_type,
+                                            &mut frame_index, &mut frames_this_run, &mut frames_sent,
+                                            &video_channel, &active_sender, &mut last_sent_ch,
+                                            &mut awaiting_initial_idr, &display_id,
+                                            Some("first GStreamer VA-API DMA-BUF desktop frame sent"),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = gst_child.kill().await;
+                if *stop_rx.borrow() || stop_rx.has_changed().is_err() { return false; }
+                if frames_this_run > 0 && reconnect.should_retry(stop_rx, &display_id).await {
+                    tried_vaapi_gst = false;
+                    continue;
+                }
+            } else {
+                drop(pw.pw_fd);
+            }
+            continue;
         }
 
         // ---- FALLBACK PATH: PipeWire (GStreamer) -> FFmpeg (VA-API / Software / AV1) ----
@@ -3184,6 +3484,17 @@ mod direct_screencopy_tests {
         assert!(!args_av1.windows(2).any(|p| p == ["-p", "low_power=1"]));
         assert!(!vaapi_dmabuf_device_eligible(Some("GPU-00000000-0000-0000-0000-000000000000")));
         assert!(vaapi_dmabuf_device_eligible(None));
+    }
+
+    #[test]
+    fn vaapi_gst_args_stay_zero_copy_on_dmabuf() {
+        let h265 = vaapi_gst_args(42, true, 1920, 1080, 60, 20_000, VideoCodecType::KH265, true).unwrap();
+        assert!(h265.contains(&"video/x-raw(memory:DMABuf),max-framerate=60/1".into()));
+        assert!(h265.contains(&"vapostproc".into()));
+        assert!(h265.contains(&"vah265lpenc".into()));
+        assert!(h265.contains(&"gdppay".into()));
+        assert!(!h265.iter().any(|s| s.contains("gldownload") || s.contains("hwupload")));
+        assert!(vaapi_gst_args(42, false, 1920, 1080, 60, 20_000, VideoCodecType::KAv1, true).is_none());
     }
 
     #[test]

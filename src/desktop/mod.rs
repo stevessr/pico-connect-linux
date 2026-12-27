@@ -46,6 +46,12 @@ mod native_vpl;
 #[cfg(native_vpl)]
 pub(crate) use native_vpl::VrVpl;
 
+#[cfg(native_vaapi)]
+mod native_vaapi;
+
+#[cfg(native_vulkan_video)]
+mod native_vulkan_video;
+
 #[cfg(native_svt_hevc)]
 mod native_svt_hevc;
 #[cfg(native_svt_hevc)]

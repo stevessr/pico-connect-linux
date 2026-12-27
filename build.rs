@@ -5,6 +5,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     validate_ada_ptx()?;
     println!("cargo:rustc-check-cfg=cfg(native_qsv)");
     println!("cargo:rustc-check-cfg=cfg(native_vpl)");
+    println!("cargo:rustc-check-cfg=cfg(native_vaapi)");
+    println!("cargo:rustc-check-cfg=cfg(native_vulkan_video)");
     println!("cargo:rustc-check-cfg=cfg(native_svt_hevc)");
     build_encoder_probe()?;
     build_svt_hevc()?;
@@ -140,6 +142,8 @@ fn build_native_desktop() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rustc-cfg=native_desktop");
     build_qsv(&out, &cc)?;
     build_vpl(&out, &cc)?;
+    build_vaapi(&out, &cc)?;
+    build_vulkan_video(&out, &cc)?;
     Ok(())
 }
 
@@ -285,6 +289,94 @@ fn build_vpl(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error::
         }
     }
     println!("cargo:rustc-cfg=native_vpl");
+    Ok(())
+}
+
+// Optional direct in-process VA-API (libavcodec + libva DRM_PRIME_2).
+fn build_vaapi(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+    println!("cargo:rerun-if-changed=src/desktop/native_vaapi.c");
+    let flags = Command::new("pkg-config")
+        .args(["--cflags", "--libs", "libavcodec", "libavutil", "libva"])
+        .output()?;
+    if !flags.status.success() {
+        println!("cargo:warning=native VA-API disabled: install libavcodec, libavutil and libva headers");
+        return Ok(());
+    }
+    let flags = String::from_utf8(flags.stdout)?;
+    let obj = out.join("native_vaapi.o");
+    if !Command::new(cc)
+        .args(["-std=gnu11", "-O2", "-fPIC", "-c", "src/desktop/native_vaapi.c", "-o"])
+        .arg(&obj)
+        .args(flags.split_whitespace().filter(|f| !f.starts_with("-l") && !f.starts_with("-L")))
+        .status()?
+        .success()
+    {
+        return Err("native VA-API build failed".into());
+    }
+    if !Command::new(std::env::var("AR").unwrap_or_else(|_| "ar".into()))
+        .arg("crs")
+        .arg(out.join("libpico_vaapi.a"))
+        .arg(obj)
+        .status()?
+        .success()
+    {
+        return Err("native VA-API archive failed".into());
+    }
+    println!("cargo:rustc-link-lib=static=pico_vaapi");
+    for flag in flags.split_whitespace() {
+        if let Some(path) = flag.strip_prefix("-L") {
+            println!("cargo:rustc-link-search=native={path}");
+        }
+        if let Some(lib) = flag.strip_prefix("-l") {
+            println!("cargo:rustc-link-lib={lib}");
+        }
+    }
+    println!("cargo:rustc-cfg=native_vaapi");
+    Ok(())
+}
+
+// Optional direct in-process Vulkan Video DMA-BUF (libavcodec + libavfilter + libavutil).
+fn build_vulkan_video(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+    println!("cargo:rerun-if-changed=src/desktop/native_vulkan_video.c");
+    let flags = Command::new("pkg-config")
+        .args(["--cflags", "--libs", "libavcodec", "libavfilter", "libavutil"])
+        .output()?;
+    if !flags.status.success() {
+        println!("cargo:warning=native Vulkan Video disabled: install libavcodec, libavfilter and libavutil headers");
+        return Ok(());
+    }
+    let flags = String::from_utf8(flags.stdout)?;
+    let obj = out.join("native_vulkan_video.o");
+    if !Command::new(cc)
+        .args(["-std=gnu11", "-O2", "-fPIC", "-c", "src/desktop/native_vulkan_video.c", "-o"])
+        .arg(&obj)
+        .args(flags.split_whitespace().filter(|f| !f.starts_with("-l") && !f.starts_with("-L")))
+        .status()?
+        .success()
+    {
+        return Err("native Vulkan Video build failed".into());
+    }
+    if !Command::new(std::env::var("AR").unwrap_or_else(|_| "ar".into()))
+        .arg("crs")
+        .arg(out.join("libpico_vkvideo.a"))
+        .arg(obj)
+        .status()?
+        .success()
+    {
+        return Err("native Vulkan Video archive failed".into());
+    }
+    println!("cargo:rustc-link-lib=static=pico_vkvideo");
+    for flag in flags.split_whitespace() {
+        if let Some(path) = flag.strip_prefix("-L") {
+            println!("cargo:rustc-link-search=native={path}");
+        }
+        if let Some(lib) = flag.strip_prefix("-l") {
+            println!("cargo:rustc-link-lib={lib}");
+        }
+    }
+    println!("cargo:rustc-cfg=native_vulkan_video");
     Ok(())
 }
 

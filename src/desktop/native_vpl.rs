@@ -71,6 +71,34 @@ unsafe extern "C" {
         src_h: u32,
         error: *mut c_char,
     ) -> i32;
+    fn pico_vpl_bind_slot_planes(
+        s: *mut c_void,
+        slot: i32,
+        num_planes: u32,
+        fds: *const i32,
+        strides: *const u32,
+        offsets: *const u32,
+        w: u32,
+        h: u32,
+        drm: u32,
+        modifier: u64,
+        src_x: u32,
+        src_y: u32,
+        src_w: u32,
+        src_h: u32,
+        error: *mut c_char,
+    ) -> i32;
+    fn pico_vpl_bind_slot_nv12(
+        s: *mut c_void,
+        slot: i32,
+        fd: i32,
+        eye_w: u32,
+        eye_h: u32,
+        pitch: u32,
+        eye_offset: u32,
+        total_size: u32,
+        error: *mut c_char,
+    ) -> i32;
     fn pico_vpl_vpp(s: *mut c_void, slot: i32, error: *mut c_char) -> *mut c_void;
     fn pico_vpl_surface_free(surface: *mut c_void);
     fn pico_vpl_inflight(s: *const c_void) -> i32;
@@ -419,6 +447,41 @@ impl VrVpl {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bind_dmabuf_nv12_slot(
+        &mut self,
+        slot: usize,
+        fd: std::os::fd::RawFd,
+        eye_w: u32,
+        eye_h: u32,
+        pitch: u32,
+        eye_offset: u32,
+        total_size: u32,
+    ) -> Result<()> {
+        ensure!(slot < 2, "invalid VPL slot");
+        let mut error = [0; 256];
+        let rc = unsafe {
+            pico_vpl_bind_slot_nv12(
+                self.0.raw,
+                slot as i32,
+                fd,
+                eye_w,
+                eye_h,
+                pitch,
+                eye_offset,
+                total_size,
+                error.as_mut_ptr(),
+            )
+        };
+        ensure!(
+            rc == 0,
+            "{}",
+            unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
+        );
+        self.0.inputs[slot] = None;
+        Ok(())
+    }
+
     pub(crate) fn encode_dmabuf_slot(
         &mut self,
         slot: usize,
@@ -502,6 +565,134 @@ fn active_layout(output: &str, stop: &watch::Receiver<bool>) -> Result<super::ni
         .context(OutputUnknown)?;
     ensure!(layout.output_enabled(output), OutputUnavailable);
     Ok(layout)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_pipewire(
+    mut pw: super::virtual_display::PipeWireSource,
+    cfg: &VideoEncoderConfig,
+    pad: u32,
+    rotation: u32,
+    sender: PeerSender,
+    channel: Arc<AtomicU8>,
+    package: VideoPacketFormat,
+    stop: &watch::Receiver<bool>,
+    keyframe: &mut mpsc::Receiver<()>,
+    index: &mut u32,
+) -> Result<()> {
+    use std::collections::HashMap;
+    use std::os::fd::IntoRawFd;
+    use super::native_desktop::PwFrame;
+    unsafe extern "C" {
+        fn pico_pw_open(
+            fd: i32, node: u32, fps: u32,
+            bgra: *const u64, bgra_count: usize,
+            rgba: *const u64, rgba_count: usize,
+        ) -> *mut c_void;
+        fn pico_pw_next(p: *mut c_void, timeout: i32, frame: *mut PwFrame) -> i32;
+        fn pico_pw_release(p: *mut c_void);
+        fn pico_pw_close(p: *mut c_void);
+    }
+    struct PwGuard(*mut c_void);
+    impl Drop for PwGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() { unsafe { pico_pw_close(self.0) }; }
+        }
+    }
+    let mods = [0u64];
+    let fd = pw.pw_fd.take().map_or(-1, IntoRawFd::into_raw_fd);
+    let cap = PwGuard(unsafe {
+        pico_pw_open(fd, pw.node_id, cfg.fps, mods.as_ptr(), mods.len(), mods.as_ptr(), mods.len())
+    });
+    ensure!(!cap.0.is_null(), "native PipeWire open failed for oneVPL");
+    let lp = low_power_enabled(cfg);
+    let vcs = cfg.device.as_deref().map_or(0, crate::media::gpu::intel_vcs_engines);
+    let tile_cols = if cfg.codec == VideoCodecType::KH265 && lp && vcs >= 2 && cfg.width + pad >= 512 { 2 } else { 0 };
+    let kbps = cfg.bitrate_kbps.clamp(500, crate::session::MAX_DESKTOP_BITRATE_KBPS);
+    let mut encoder = match Encoder::open_at_rate(cfg, pad, rotation, lp, tile_cols, kbps, 1) {
+        Ok(e) => e,
+        Err(err) if lp => {
+            warn!(%err, "oneVPL PipeWire low_power unavailable; retrying standard");
+            Encoder::open_at_rate(cfg, pad, rotation, false, 0, kbps, 1)?
+        }
+        Err(err) => return Err(err),
+    };
+    info!(node = pw.node_id, codec = ?cfg.codec, "native PipeWire DMA-BUF -> Intel oneVPL active");
+    let mut bound: HashMap<Vec<(u64, u64, u32)>, usize> = HashMap::new();
+    let mut next_slot = 0usize;
+    let mut frame = PwFrame::empty();
+    let mut started = false;
+    let mut need_idr = true;
+    let mut last_ch = 0u8;
+    let mut last_encode = Instant::now();
+    let heartbeat = Duration::from_secs(1);
+
+    while !*stop.borrow() && stop.has_changed().is_ok() {
+        let ch = channel.load(Ordering::Acquire);
+        if ch != last_ch { last_ch = ch; need_idr = true; }
+        while keyframe.try_recv().is_ok() { need_idr = true; }
+        let rc = unsafe { pico_pw_next(cap.0, 15, &mut frame) };
+        ensure!(rc >= 0, "native PipeWire capture failed");
+        let encoded = if rc > 0 {
+            if frame.fd < 0 {
+                unsafe { pico_pw_release(cap.0) };
+                anyhow::bail!("PipeWire did not negotiate DMA-BUF");
+            }
+            let n = if (1..=4).contains(&frame.num_planes) { frame.num_planes as usize } else { 1 };
+            let (fds, strides, offsets) = if frame.num_planes >= 1 {
+                (frame.plane_fds, frame.plane_strides, frame.plane_offsets)
+            } else {
+                ([frame.fd, -1, -1, -1], [frame.stride, 0, 0, 0], [frame.offset, 0, 0, 0])
+            };
+            let mut key = Vec::with_capacity(n);
+            for p in 0..n {
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                ensure!(unsafe { libc::fstat(fds[p], &mut st) } == 0, "DMA-BUF fstat failed");
+                key.push((st.st_dev, st.st_ino, offsets[p]));
+            }
+            let slot = if let Some(&s) = bound.get(&key) { s } else {
+                let s = next_slot & 1;
+                next_slot = next_slot.wrapping_add(1);
+                let mut err = [0 as c_char; 256];
+                let brc = unsafe {
+                    pico_vpl_bind_slot_planes(
+                        encoder.raw, s as i32, n as u32,
+                        fds.as_ptr(), strides.as_ptr(), offsets.as_ptr(),
+                        frame.width, frame.height, frame.fourcc, frame.modifier,
+                        0, 0, 0, 0, err.as_mut_ptr(),
+                    )
+                };
+                ensure!(brc == 0, "{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
+                if bound.len() >= 2 { bound.clear(); }
+                bound.insert(key, s);
+                s
+            };
+            let mut err = [0 as c_char; 256];
+            let surf = unsafe { pico_vpl_vpp(encoder.raw, slot as i32, err.as_mut_ptr()) };
+            if surf.is_null() {
+                unsafe { pico_pw_release(cap.0) };
+                anyhow::bail!("{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
+            }
+            let vpl_surf = VplSurface(surf);
+            let sub = unsafe { pico_vpl_submit(encoder.raw, vpl_surf.into_raw(), i32::from(need_idr), err.as_mut_ptr()) };
+            let sync_res = encoder.sync_slot(slot);
+            unsafe { pico_pw_release(cap.0) };
+            ensure!(sub >= 0, "{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
+            sync_res?;
+            if sub == 0 { None } else { encoder.collect()? }
+        } else if started && (need_idr || last_encode.elapsed() >= heartbeat) {
+            encoder.encode_packet(None, need_idr)?
+        } else { None };
+        if let Some((_, au)) = encoded {
+            let is_key = is_desktop_keyframe_au(cfg.codec, au);
+            let pkt = package_desktop_au_slice(package, *index, au);
+            *index = index.wrapping_add(1);
+            let ok = sender.try_send_native_desktop_frame(ch, pkt, is_key, cfg.fps);
+            if ok { started = true; need_idr = false; last_encode = Instant::now(); }
+            else { need_idr = true; }
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -818,6 +1009,63 @@ mod tests {
             }
         }
         assert!(next.iter().all(|n| *n >= 14), "unexpected buffering: {next:?}");
+    }
+
+    #[test]
+    #[ignore = "requires Intel oneVPL /dev/dri/renderD128 and verifies stacked NV12 DMA-BUF + sync_file"]
+    fn live_native_vpl_vr_dmabuf_nv12_and_sync_file() {
+        use super::super::gbm::{DRM_FORMAT_ABGR8888, GbmDevice};
+        let (_, device) = crate::media::gpu::resolve_gpu(EncoderBackend::Vpl, None).unwrap();
+        let node = device.as_deref().unwrap();
+        let cfg = VideoEncoderConfig {
+            backend: EncoderBackend::Vpl,
+            device: device.clone(),
+            codec: VideoCodecType::KH265,
+            width: 1472,
+            height: 1472,
+            fps: 90,
+            bitrate_kbps: 30_000,
+            ..Default::default()
+        };
+        let gbm = GbmDevice::open_path(node).unwrap();
+        let eye_w = 1472u32;
+        let eye_h = 1472u32;
+        let pitch = eye_w.next_multiple_of(128);
+        // Allocate a linear GBM buffer large enough for stacked stereo NV12 (pitch * eye_h * 3).
+        let alloc_h = (pitch * eye_h * 3).div_ceil(eye_w * 4).max(eye_h);
+        let bos = [0, 1].map(|_| gbm.alloc_linear(eye_w, alloc_h, DRM_FORMAT_ABGR8888).unwrap());
+        let total_size = bos[0].stride * alloc_h;
+        assert!(total_size >= pitch * eye_h * 3);
+        let mut eyes = [0, 1].map(|_| VrVpl::open(&cfg).unwrap());
+        for (eye, encoder) in eyes.iter_mut().enumerate() {
+            let eye_offset = if eye == 0 { 0 } else { pitch * eye_h * 3 / 2 };
+            for (slot, bo) in bos.iter().enumerate() {
+                encoder
+                    .bind_dmabuf_nv12_slot(
+                        slot,
+                        bo.fd.as_raw_fd(),
+                        eye_w,
+                        eye_h,
+                        pitch,
+                        eye_offset,
+                        total_size,
+                    )
+                    .unwrap();
+            }
+        }
+        let mut emitted = [0u32; 2];
+        for i in 0..12 {
+            let slot = i & 1;
+            for (eye, encoder) in eyes.iter_mut().enumerate() {
+                if let Some((_pts, au)) = encoder.encode_dmabuf_slot(slot, i == 0, || {}).unwrap() {
+                    if emitted[eye] == 0 {
+                        assert!(crate::media::encoder::is_vr_keyframe_au(cfg.codec, au));
+                    }
+                    emitted[eye] += 1;
+                }
+            }
+        }
+        assert!(emitted.iter().all(|&n| n >= 10), "unexpected buffering: {emitted:?}");
     }
 
     #[test]
