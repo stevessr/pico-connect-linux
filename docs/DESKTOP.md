@@ -228,3 +228,9 @@ Linux TCP disables busy polling after two seconds without media writes and reque
 Native Linux Wayland pacing and timer-only NVENC PipeWire throttling reuse a monotonic `timerfd` by default. Workers block without spinning; encoder completion, backpressure and damage waits remain event-driven. Set `PICO_DESKTOP_PRECISE_WAIT=0` to use ordinary sleep for comparison. Sleep is also the fallback if timer setup or use fails. Scheduler latency still applies.
 
 At native refresh rates, repeated late Wayland damage completions can advance the next capture request. The minimum interval adjusts from 75% down to 62.5% of the refresh period, recovers gradually on stable frames and resets after prolonged idle. Set `PICO_DESKTOP_ADAPTIVE_LEAD=0` to keep the fixed 75% guard.
+
+### Optional QSV Main10 tile tuning
+
+Set `PICO_QSV_AUTOTUNE=1` to compare dual-column tiling against the driver default for one native Wayland async low-power HEVC 10-bit stream below 3840 coded pixels wide. Only the normal two-column policy is eligible; explicit `PICO_QSV_TILE_COLS` overrides disable trials. This is off by default because switching requires encoder recreation and an IDR and can briefly interrupt playback.
+
+Only accepted jobs with nonzero VPP time and no requested IDR count. Two consecutive 128-frame windows must each reach 80% of the frame budget at P99 (VPP plus encode). Keep driver defaults only if the next two windows reduce mean P99 by at least 10%. Decisions last for the current single-stream phase only; multi-stream policy takes precedence. No profile is written to disk.

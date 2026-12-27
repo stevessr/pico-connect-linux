@@ -1062,7 +1062,53 @@ fn select_for_submit<T>(
     Ok(pending)
 }
 
+// Limit the experiment to one comparison per single-display session.
+// A mode switch requires a new encoder and IDR, so never chase isolated spikes.
+#[derive(Default)]
+struct TileTrial {
+    samples: Vec<u64>,
+    previous: Option<u64>,
+    baseline: Option<u64>,
+    winner: Option<u32>,
+}
+
+impl TileTrial {
+    fn desired(&self) -> u32 {
+        self.winner.unwrap_or(if self.baseline.is_some() { 0 } else { 2 })
+    }
+
+    fn observe(&mut self, tiles: u32, cost_us: u64, budget_us: u64) {
+        if self.winner.is_some() || tiles != self.desired() { return; }
+        const WINDOW: usize = 128;
+        if self.samples.capacity() == 0 { self.samples.reserve_exact(WINDOW); }
+        self.samples.push(cost_us);
+        if self.samples.len() < WINDOW { return; }
+        let rank = (WINDOW * 99).div_ceil(100) - 1;
+        let p99 = *self.samples.select_nth_unstable(rank).1;
+        self.samples.clear();
+        if self.baseline.is_none() && p99 < budget_us * 4 / 5 {
+            self.previous = None;
+            return;
+        }
+        let Some(first) = self.previous.take() else {
+            self.previous = Some(p99);
+            return;
+        };
+        let score = first.saturating_add(p99) / 2;
+        if let Some(baseline) = self.baseline {
+            // Prefer the existing dual-tile policy unless the trial wins by 10%.
+            let winner = if score <= baseline * 9 / 10 { 0 } else { 2 };
+            self.winner = Some(winner);
+            info!(baseline, trial_us = score, winner, "QSV Main10 tile trial finished");
+        } else {
+            self.baseline = Some(score);
+            info!(baseline_us = score, budget_us, "QSV Main10 testing driver-default tiling");
+        }
+    }
+}
+
 struct CadenceStats {
+    trial: Option<TileTrial>,
     report: Instant,
     sent: u64,
     deferred: u64,
@@ -1085,6 +1131,7 @@ struct CadenceStats {
 impl CadenceStats {
     fn new() -> Self {
         Self {
+            trial: None,
             report: Instant::now(),
             sent: 0,
             deferred: 0,
@@ -1223,6 +1270,11 @@ fn stream(
     let mut last_channel = 0;
     let mut need_idr = true;
     let mut stats = CadenceStats::new();
+    let tune_tiles = use_pipeline && cfg.bit_depth_10 && mode.low_power
+        && cfg.codec == VideoCodecType::KH265 && cfg.width + pad < 3840
+        && sender.benchmark_origin.is_none()
+        && std::env::var_os("PICO_QSV_TILE_COLS").is_none()
+        && std::env::var_os("PICO_QSV_AUTOTUNE").is_some_and(|v| v == "1");
     let mut started = false;
     let mut buffered = 0;
     let mut last_encode = Instant::now();
@@ -1253,6 +1305,11 @@ fn stream(
         stats.vpp_max_us = stats.vpp_max_us.max(done.vpp_us);
         if let Some(input) = done.submission {
             stats.record_packet(input, done.finished_at, done.accepted);
+            if done.accepted && !input.idr && done.vpp_us > 0
+                && let Some(trial) = stats.trial.as_mut()
+            {
+                trial.observe(current_mode.tile_cols, done.vpp_us.saturating_add(done.encode_us), frame_budget_us);
+            }
         }
         if !done.produced {
             *buffered += 1;
@@ -1305,8 +1362,13 @@ fn stream(
             if tile_check_at.elapsed() >= Duration::from_millis(100) {
                 tile_check_at = Instant::now();
                 let active = ACTIVE_QSV_STREAMS.load(Ordering::Acquire).max(1);
-                let desired_tiles =
-                    tile_cols_for(cfg, pad, current_mode.low_power, vcs_engines, active);
+                let policy = tile_cols_for(cfg, pad, current_mode.low_power, vcs_engines, active);
+                let desired_tiles = if tune_tiles && active == 1 && policy == 2 {
+                    stats.trial.get_or_insert_with(TileTrial::default).desired()
+                } else {
+                    stats.trial = None;
+                    policy
+                };
                 let switch_now = if desired_tiles < current_mode.tile_cols {
                     solo_since = None;
                     true
@@ -1335,17 +1397,26 @@ fn stream(
                             break;
                         }
                     }
+                    // Probe before discarding the working pipeline. On a trial
+                    // failure keep the current mode, pending surface and index.
+                    let replacement = match Encoder::open(
+                        cfg, pad, rotation, current_mode.low_power, desired_tiles,
+                    ) {
+                        Ok(enc) => enc,
+                        Err(err) if stats.trial.is_some() => {
+                            tracing::warn!(%output, %err, "keeping current QSV tiling");
+                            if let Some(trial) = &mut stats.trial {
+                                trial.winner = Some(current_mode.tile_cols);
+                            }
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    };
                     pending = None;
                     if let Some(p) = pipeline.take() {
                         *index = p.finish();
                     }
-                    encoder = Encoder::open(
-                        cfg,
-                        pad,
-                        rotation,
-                        current_mode.low_power,
-                        desired_tiles,
-                    )?;
+                    encoder = replacement;
                     pipeline = if use_pipeline {
                         Some(Pipeline::start(
                             &encoder,
@@ -1370,7 +1441,7 @@ fn stream(
                         %output,
                         tile_cols = desired_tiles,
                         active_streams = active,
-                        "reconfigured QSV VDBOX tiling for active stream count"
+                        "reconfigured QSV VDBOX tiling"
                     );
                 }
             }
@@ -1664,6 +1735,25 @@ fn stream(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn main10_trial_requires_sustained_pressure_and_a_clear_win() {
+        for (trial_cost, winner) in [(7000, 0), (8500, 2), (11000, 2)] {
+            let mut trial = TileTrial::default();
+            for cost in [9000, 2000, 9000] {
+                for _ in 0..128 { trial.observe(2, cost, 10000); }
+                assert_eq!(trial.desired(), 2);
+            }
+            for _ in 0..128 { trial.observe(2, 9000, 10000); }
+            assert_eq!(trial.desired(), 0);
+            for _ in 0..256 { trial.observe(2, 100, 10000); }
+            assert_eq!(trial.winner, None);
+            for _ in 0..256 { trial.observe(0, trial_cost, 10000); }
+            assert_eq!(trial.winner, Some(winner));
+            for _ in 0..512 { trial.observe(winner, 20000, 10000); }
+            assert_eq!(trial.desired(), winner);
+        }
+    }
+
     #[test]
     fn completion_wait_preserves_capture_and_replacement_deadlines() {
         let period = Duration::from_nanos(6_060_606);
@@ -2052,10 +2142,11 @@ mod tests {
             gaps.sort_unstable();
             encode_times.sort_unstable();
             eprintln!(
-                "{output} {codec:?} ten_bit={bit_depth_10} {width}x{height}+{pad} DMA-BUF mode={mode:?} target={fps} fps={:.2} p95_us={} encode_p95_us={} over_budget={}/{} over25ms={}/{} keys={keys}",
+                "{output} {codec:?} ten_bit={bit_depth_10} {width}x{height}+{pad} DMA-BUF mode={mode:?} target={fps} fps={:.2} p95_us={} encode_p95_us={} encode_p99_us={} over_budget={}/{} over25ms={}/{} keys={keys}",
                 arrivals.len() as f64 / start.elapsed().as_secs_f64(),
                 gaps[gaps.len() * 95 / 100],
                 encode_times[encode_times.len() * 95 / 100],
+                encode_times[(encode_times.len() * 99).div_ceil(100) - 1],
                 encode_times
                     .iter()
                     .filter(|&&n| n * u128::from(fps) > 1_000_000)
