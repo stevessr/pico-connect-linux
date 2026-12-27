@@ -102,12 +102,23 @@ const VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT: i32 
 const VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO: i32 = 9;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: i32 = 1000059000;
 const VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO: i32 = 1000077000;
+const VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR: i32 = 1000079000;
 const VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR: i32 = 1000079001;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES: i32 = 1000207000;
 const VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO: i32 = 1000207002;
 const VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO: i32 = 1000207003;
 const VK_SEMAPHORE_TYPE_TIMELINE: u32 = 1;
+const VK_SEMAPHORE_IMPORT_TEMPORARY_BIT: u32 = 1;
 const VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT: u32 = 1;
+const VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT: u32 = 0x10;
+const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: libc::c_ulong = 0xC008_6202;
+const DMA_BUF_SYNC_READ: u32 = 1;
+
+#[repr(C)]
+struct DmaBufExportSyncFile {
+    flags: u32,
+    fd: i32,
+}
 
 type VkInstance = *mut c_void;
 type VkPhysicalDevice = *mut c_void;
@@ -716,6 +727,17 @@ struct VkSemaphoreGetFdInfoKHR {
 
 #[repr(C)]
 #[derive(Default)]
+struct VkImportSemaphoreFdInfoKHR {
+    s_type: i32,
+    p_next: *const c_void,
+    semaphore: VkSemaphore,
+    flags: u32,
+    handle_type: u32,
+    fd: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
 struct VkTimelineSemaphoreSubmitInfo {
     s_type: i32,
     p_next: *const c_void,
@@ -957,6 +979,8 @@ struct VkFns {
     destroy_semaphore: Option<unsafe extern "C" fn(VkDevice, VkSemaphore, *const c_void)>,
     get_semaphore_fd_khr:
         Option<unsafe extern "C" fn(VkDevice, *const VkSemaphoreGetFdInfoKHR, *mut i32) -> i32>,
+    import_semaphore_fd_khr:
+        Option<unsafe extern "C" fn(VkDevice, *const VkImportSemaphoreFdInfoKHR) -> i32>,
     queue_submit: unsafe extern "C" fn(VkQueue, u32, *const VkSubmitInfo, VkFence) -> i32,
     device_wait_idle: unsafe extern "C" fn(VkDevice) -> i32,
 }
@@ -1234,10 +1258,10 @@ impl VulkanNv12Context {
                 list.properties = items.as_mut_ptr();
                 get_format_properties(phys, format, &mut props);
                 items.truncate(list.count as usize);
-                // The importer handles packed single-plane RGB only. Sampling and
-                // linear-filter support are required by the compute shader.
+                // Accept 1..=4 planes (single-plane linear/tiled and CCS/DCC multi-plane).
+                // Sampling and linear-filter support are required by the compute shader.
                 let mut result: Vec<u64> = items.into_iter().filter(|m|
-                    m.plane_count == 1 && m.features & 0x1001 == 0x1001)
+                    (1..=4).contains(&m.plane_count) && m.features & 0x1001 == 0x1001)
                     .map(|m| m.modifier).collect();
                 result.truncate(32);
                 result
@@ -1358,6 +1382,9 @@ impl VulkanNv12Context {
                 } else { None },
                 get_semaphore_fd_khr: if enable_timeline {
                     get_dev_proc(get_device_proc_addr, device, c"vkGetSemaphoreFdKHR").ok().map(|p| std::mem::transmute(p))
+                } else { None },
+                import_semaphore_fd_khr: if enable_timeline {
+                    get_dev_proc(get_device_proc_addr, device, c"vkImportSemaphoreFdKHR").ok().map(|p| std::mem::transmute(p))
                 } else { None },
                 queue_submit: dproc!(c"vkQueueSubmit"),
                 device_wait_idle: dproc!(c"vkDeviceWaitIdle"),
@@ -1586,6 +1613,8 @@ pub struct VulkanNv12Stream {
     timeline_sem: VkSemaphore,
     timeline_val: std::cell::Cell<u64>,
     timeline_wait: std::cell::Cell<u64>,
+    acquire_sem: VkSemaphore,
+    acquire_sem_armed: std::cell::Cell<bool>,
     submitted: std::cell::Cell<bool>,
     output_external: std::cell::Cell<bool>,
     slots: Vec<ImportedImage>,
@@ -1782,6 +1811,19 @@ impl VulkanNv12Stream {
                 bail!("{}", crate::tr_fmt!("vkCreateFence failed: {rc}", "vkCreateFence 调用失败：{rc}"));
             }
 
+            let mut acquire_sem: VkSemaphore = 0;
+            if let Some(create_sem) = ctx.fns.create_semaphore
+                && ctx.fns.import_semaphore_fd_khr.is_some()
+            {
+                let sem_ci = VkSemaphoreCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+                    ..Default::default()
+                };
+                if create_sem(ctx.device, &sem_ci, std::ptr::null(), &mut acquire_sem) != VK_SUCCESS {
+                    acquire_sem = 0;
+                }
+            }
+
             Ok((
                 Self {
                     ctx,
@@ -1801,6 +1843,8 @@ impl VulkanNv12Stream {
                     timeline_sem: 0,
                     timeline_val: std::cell::Cell::new(0),
                     timeline_wait: std::cell::Cell::new(0),
+                    acquire_sem,
+                    acquire_sem_armed: std::cell::Cell::new(false),
                     submitted: std::cell::Cell::new(false),
                     output_external: std::cell::Cell::new(false),
                     color_flags: 0,
@@ -1823,23 +1867,53 @@ impl VulkanNv12Stream {
         modifier: u64,
         vk_format: u32,
     ) -> Result<usize> {
+        self.add_dmabuf_slot_planes(&[(dmabuf_fd, stride, offset)], src_w, src_h, modifier, vk_format)
+    }
+
+    pub fn add_dmabuf_slot_planes(
+        &mut self,
+        planes: &[(BorrowedFd<'_>, u32, u32)],
+        src_w: u32,
+        src_h: u32,
+        modifier: u64,
+        vk_format: u32,
+    ) -> Result<usize> {
+        if planes.is_empty() || planes.len() > 4 {
+            bail!("unsupported DMA-BUF plane count: {}", planes.len());
+        }
         unsafe {
-            let dup_fd = libc::fcntl(dmabuf_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0);
+            let mut primary_stat: Option<(u64, u64)> = None;
+            let mut layouts = [VkSubresourceLayout::default(); 4];
+            for (idx, &(fd, stride, offset)) in planes.iter().enumerate() {
+                let mut st: libc::stat = std::mem::zeroed();
+                if libc::fstat(fd.as_raw_fd(), &mut st) != 0 {
+                    bail!("{}", crate::i18n::tr("DMA-BUF fstat failed", "DMA-BUF fstat 调用失败"));
+                }
+                let id = (st.st_dev, st.st_ino);
+                match primary_stat {
+                    None => primary_stat = Some(id),
+                    Some(first) if first != id => {
+                        bail!("disjoint multi-object DMA-BUF planes not supported");
+                    }
+                    Some(_) => {}
+                }
+                layouts[idx] = VkSubresourceLayout {
+                    offset: u64::from(offset),
+                    size: 0,
+                    row_pitch: u64::from(stride),
+                    array_pitch: 0,
+                    depth_pitch: 0,
+                };
+            }
+            let dup_fd = libc::fcntl(planes[0].0.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0);
             if dup_fd < 0 {
                 bail!("{}", crate::i18n::tr("fcntl(F_DUPFD_CLOEXEC) on dmabuf failed", "DMA-BUF 的 fcntl(F_DUPFD_CLOEXEC) 调用失败"));
             }
-            let layout = VkSubresourceLayout {
-                offset: u64::from(offset),
-                size: 0,
-                row_pitch: u64::from(stride),
-                array_pitch: 0,
-                depth_pitch: 0,
-            };
             let mod_ci = VkImageDrmFormatModifierExplicitCreateInfoEXT {
                 s_type: VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
                 drm_format_modifier: modifier,
-                drm_format_modifier_plane_count: 1,
-                p_plane_layouts: &layout,
+                drm_format_modifier_plane_count: planes.len() as u32,
+                p_plane_layouts: layouts.as_ptr(),
                 ..Default::default()
             };
             let emici = VkExternalMemoryImageCreateInfo {
@@ -2341,6 +2415,43 @@ impl VulkanNv12Stream {
         self.timeline_wait.set(val);
     }
 
+    /// Export the DMA-BUF's current implicit write fence as a `sync_file` and
+    /// import it into this stream's binary acquire semaphore so Vulkan waits
+    /// on the GPU without stalling the CPU in `poll()`.
+    pub fn import_dmabuf_sync_fd(&self, dmabuf_fd: std::os::fd::RawFd) -> bool {
+        if self.acquire_sem == 0 {
+            return false;
+        }
+        let Some(import_fd) = self.ctx.fns.import_semaphore_fd_khr else {
+            return false;
+        };
+        let mut info = DmaBufExportSyncFile {
+            flags: DMA_BUF_SYNC_READ,
+            fd: -1,
+        };
+        let rc = unsafe { libc::ioctl(dmabuf_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &mut info) };
+        if rc != 0 || info.fd < 0 {
+            return false;
+        }
+        let import_info = VkImportSemaphoreFdInfoKHR {
+            s_type: VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+            p_next: std::ptr::null(),
+            semaphore: self.acquire_sem,
+            flags: VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+            handle_type: VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+            fd: info.fd,
+        };
+        let vrc = unsafe { import_fd(self.ctx.device, &import_info) };
+        if vrc != VK_SUCCESS {
+            unsafe { libc::close(info.fd) };
+            self.acquire_sem_armed.set(false);
+            return false;
+        }
+        // Vulkan owns info.fd on success.
+        self.acquire_sem_armed.set(true);
+        true
+    }
+
     /// Wait up to `timeout` for the submitted conversion fence.
     /// Returns `Ok(true)` once complete, `Ok(false)` on `VK_TIMEOUT`.
     pub fn wait_convert_timeout(&self, timeout: std::time::Duration) -> Result<bool> {
@@ -2611,12 +2722,27 @@ impl VulkanNv12Stream {
             } else {
                 0
             };
-            let wait_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            let mut wait_sems = [0u64; 2];
+            let mut wait_stages = [0u32; 2];
+            let mut wait_vals = [0u64; 2];
+            let mut wait_count = 0usize;
+            if self.timeline_sem != 0 && wait_val > 0 {
+                wait_sems[wait_count] = self.timeline_sem;
+                wait_stages[wait_count] = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                wait_vals[wait_count] = wait_val;
+                wait_count += 1;
+            }
+            if shm_upload.is_none() && self.acquire_sem_armed.replace(false) && self.acquire_sem != 0 {
+                wait_sems[wait_count] = self.acquire_sem;
+                wait_stages[wait_count] = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                wait_vals[wait_count] = 0; // Ignored for binary semaphores per Vulkan 1.2 spec
+                wait_count += 1;
+            }
             let tl_info = VkTimelineSemaphoreSubmitInfo {
                 s_type: VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
                 p_next: std::ptr::null(),
-                wait_semaphore_value_count: u32::from(wait_val > 0),
-                p_wait_semaphore_values: if wait_val > 0 { &wait_val } else { std::ptr::null() },
+                wait_semaphore_value_count: wait_count as u32,
+                p_wait_semaphore_values: if wait_count > 0 { wait_vals.as_ptr() } else { std::ptr::null() },
                 signal_semaphore_value_count: 1,
                 p_signal_semaphore_values: &signal_val,
             };
@@ -2627,17 +2753,9 @@ impl VulkanNv12Stream {
                 } else {
                     std::ptr::null()
                 },
-                wait_semaphore_count: u32::from(self.timeline_sem != 0 && wait_val > 0),
-                p_wait_semaphores: if self.timeline_sem != 0 && wait_val > 0 {
-                    &self.timeline_sem
-                } else {
-                    std::ptr::null()
-                },
-                p_wait_dst_stage_mask: if self.timeline_sem != 0 && wait_val > 0 {
-                    &wait_stage
-                } else {
-                    std::ptr::null()
-                },
+                wait_semaphore_count: wait_count as u32,
+                p_wait_semaphores: if wait_count > 0 { wait_sems.as_ptr() } else { std::ptr::null() },
+                p_wait_dst_stage_mask: if wait_count > 0 { wait_stages.as_ptr() } else { std::ptr::null() },
                 command_buffer_count: 1,
                 p_command_buffers: &self.cmd_buf,
                 signal_semaphore_count: u32::from(self.timeline_sem != 0),
@@ -2689,6 +2807,12 @@ impl Drop for VulkanNv12Stream {
     fn drop(&mut self) {
         self.clear_slots();
         unsafe {
+            if self.acquire_sem != 0
+                && let Some(destroy_sem) = self.ctx.fns.destroy_semaphore
+            {
+                destroy_sem(self.ctx.device, self.acquire_sem, std::ptr::null());
+                self.acquire_sem = 0;
+            }
             if self.timeline_sem != 0
                 && let Some(destroy_sem) = self.ctx.fns.destroy_semaphore
             {
@@ -2719,7 +2843,10 @@ pub fn drm_fourcc_to_vk(fourcc: u32) -> Option<(u32, bool)> {
 #[cfg(test)]
 mod abi_tests {
     use super::*;
-    unsafe extern "C" { fn pico_vk_abi_size(id: u32) -> usize; }
+    unsafe extern "C" {
+        fn pico_vk_abi_size(id: u32) -> usize;
+        fn pico_dmabuf_sync_file_ioctls(export_req: *mut libc::c_ulong, import_req: *mut libc::c_ulong);
+    }
     #[test]
     fn vulkan_uuid_selection_is_independent_of_enumeration_order() {
         let a = [1; 16];
@@ -2785,10 +2912,16 @@ mod abi_tests {
             std::mem::size_of::<VkSemaphoreGetFdInfoKHR>(),
             std::mem::size_of::<VkTimelineSemaphoreSubmitInfo>(),
             std::mem::size_of::<VkPhysicalDeviceFeatures2>(),
+            std::mem::size_of::<VkImportSemaphoreFdInfoKHR>(),
         ];
         for (i, size) in sizes.into_iter().enumerate() {
             let native = unsafe { pico_vk_abi_size(i as u32) };
             if native != 0 { assert_eq!(size, native, "Vulkan ABI struct {i}"); }
+        }
+        let (mut export_req, mut import_req) = (0, 0);
+        unsafe { pico_dmabuf_sync_file_ioctls(&mut export_req, &mut import_req) };
+        if export_req != 0 {
+            assert_eq!(DMA_BUF_IOCTL_EXPORT_SYNC_FILE, export_req);
         }
     }
 }

@@ -586,9 +586,23 @@ extern "C" size_t pico_vk_abi_size(uint32_t id) {
         case 15: return sizeof(VkSemaphoreGetFdInfoKHR);
         case 16: return sizeof(VkTimelineSemaphoreSubmitInfo);
         case 17: return sizeof(VkPhysicalDeviceFeatures2);
+        case 18: return sizeof(VkImportSemaphoreFdInfoKHR);
         default: return 0;
     }
 }
 #else
 extern "C" size_t pico_vk_abi_size(uint32_t) { return 0; }
+#endif
+
+#if __has_include(<linux/dma-buf.h>)
+#include <linux/dma-buf.h>
+extern "C" void pico_dmabuf_sync_file_ioctls(unsigned long* export_req, unsigned long* import_req) {
+    if (export_req) *export_req = static_cast<unsigned long>(DMA_BUF_IOCTL_EXPORT_SYNC_FILE);
+    if (import_req) *import_req = static_cast<unsigned long>(DMA_BUF_IOCTL_IMPORT_SYNC_FILE);
+}
+#else
+extern "C" void pico_dmabuf_sync_file_ioctls(unsigned long* export_req, unsigned long* import_req) {
+    if (export_req) *export_req = 0;
+    if (import_req) *import_req = 0;
+}
 #endif

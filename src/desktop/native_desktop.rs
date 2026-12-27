@@ -18,10 +18,25 @@ use super::{capture::package_desktop_au_slice, desktop_adaptation::{DamageTracke
     virtual_display::PipeWireSource, vulkan_nv12::{VulkanNv12Context, VulkanNv12Stream, drm_fourcc_to_vk}};
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(super) struct PwFrame {
     pub(super) pixels: *const u8, pub(super) len: usize, pub(super) width: u32, pub(super) height: u32,
     pub(super) stride: u32, pub(super) fourcc: u32, pub(super) modifier: u64, pub(super) offset: u32,
     pub(super) fd: i32, pub(super) damage: i32,
+    pub(super) num_planes: u32,
+    pub(super) plane_fds: [i32; 4],
+    pub(super) plane_strides: [u32; 4],
+    pub(super) plane_offsets: [u32; 4],
+}
+
+impl PwFrame {
+    pub(super) fn empty() -> Self {
+        Self {
+            pixels: std::ptr::null(), len: 0, width: 0, height: 0, stride: 0,
+            fourcc: 0, modifier: 0, offset: 0, fd: -1, damage: -1,
+            num_planes: 0, plane_fds: [-1; 4], plane_strides: [0; 4], plane_offsets: [0; 4],
+        }
+    }
 }
 type PicoNvencBitstreamCb = unsafe extern "C" fn(*const u8, usize, i32, *mut c_void);
 
@@ -453,6 +468,21 @@ impl Worker {
                 let (bgra, rgba) = modifiers;
                 let mut w = super::native_screencopy::Capture::open(output, self.cfg.fps,
                     self.dma && bgra.contains(&0), self.dma && rgba.contains(&0))?;
+                if self.dma && !prefer_packed_rgb {
+                    let nv_node = crate::media::gpu::encoder_gpus()
+                        .into_iter()
+                        .find(|g| g.supports(crate::media::encoder::EncoderBackend::Nvenc))
+                        .map(|g| std::fs::canonicalize(&g.node).ok())
+                        .flatten();
+                    let main_node = w.main_device_path().and_then(|p| std::fs::canonicalize(p).ok());
+                    if nv_node.is_some() && main_node == nv_node {
+                        let mut tiled = Vec::new();
+                        tiled.extend_from_slice(bgra);
+                        tiled.extend_from_slice(rgba);
+                        w.set_preferred_modifiers(&tiled);
+                        debug!(%output, "same-GPU NVENC screencopy; tiled modifiers enabled");
+                    }
+                }
                 if measuring { w.set_damage(false); }
                 if !prefer_packed_rgb { w.enable_ring(); }
                 ActiveCapture::Wayland(w)
@@ -465,8 +495,7 @@ impl Worker {
         if prefer_packed_rgb && requested_limited && self.transform == 0 && self.pad == 0
             && input_override.unwrap_or(0) == 0 {
             let start = Instant::now();
-            let mut frame = PwFrame { pixels: std::ptr::null(), len: 0, width: 0,
-                height: 0, stride: 0, fourcc: 0, modifier: 0, offset: 0, fd: -1, damage: -1 };
+            let mut frame = PwFrame::empty();
             while !*self.stop.borrow() && self.stop.has_changed().is_ok() {
                 let (ready, inverted) = cap.next(&mut frame, 10)?;
                 if !ready {
@@ -718,8 +747,7 @@ impl Worker {
                     debug!(%output, fps = next, local_fps = pacing.fps, gpu_cap, ?pressure, budget_percent, "{}", crate::i18n::tr("NVIDIA desktop shared GPU budget", "NVIDIA 桌面共享 GPU 预算"));
                 }
             }
-            let mut frame = PwFrame { pixels: std::ptr::null(), len: 0, width: 0,
-                height: 0, stride: 0, fourcc: 0, modifier: 0, offset: 0, fd: -1, damage: -1 };
+            let mut frame = PwFrame::empty();
             // If the previously converted latest frame is waiting for the sender,
             // don't spend GPU bandwidth converting yet another frame. A pending
             // screencopy buffer stays owned by the capture object until consumed.
@@ -808,22 +836,39 @@ impl Worker {
                         vk.color_flags = (if limited { 2 } else { 0 }) | color_flags;
                         let (fmt, swap) = drm_fourcc_to_vk(frame.fourcc).ok_or_else(|| anyhow::anyhow!("{}", crate::i18n::tr("unsupported RGB format", "不支持的 RGB 格式")))?;
                         if frame.fd >= 0 {
-                            // Without SyncTimeline negotiation this is implicit DMA-BUF
-                            // fencing. Hold the PipeWire buffer until Vulkan has finished.
-                            let mut pollfd = libc::pollfd { fd: frame.fd, events: libc::POLLIN, revents: 0 };
-                            if unsafe { libc::poll(&mut pollfd, 1, 20) } != 1 ||
-                                pollfd.revents & libc::POLLIN == 0 ||
-                                pollfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                                bail!("{}", crate::i18n::tr("DMA-BUF acquire fence not ready", "DMA-BUF 获取同步栅栏未就绪"));
+                            let use_sync_file = std::env::var_os("PICO_DESKTOP_SYNC_FILE").is_none_or(|v| v != "0");
+                            let gpu_synced = use_sync_file && vk.import_dmabuf_sync_fd(frame.fd);
+                            if !gpu_synced {
+                                // Fallback: implicit DMA-BUF CPU poll.
+                                let mut pollfd = libc::pollfd { fd: frame.fd, events: libc::POLLIN, revents: 0 };
+                                if unsafe { libc::poll(&mut pollfd, 1, 20) } != 1 ||
+                                    pollfd.revents & libc::POLLIN == 0 ||
+                                    pollfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                                    bail!("{}", crate::i18n::tr("DMA-BUF acquire fence not ready", "DMA-BUF 获取同步栅栏未就绪"));
+                                }
                             }
-                            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                            if unsafe { libc::fstat(frame.fd, &mut st) } != 0 { bail!("{}", crate::i18n::tr("DMA-BUF fstat failed", "DMA-BUF fstat 调用失败")); }
-                            let key = (st.st_dev, st.st_ino, frame.offset);
+                            let plane_count = if (1..=4).contains(&frame.num_planes) {
+                                frame.num_planes as usize
+                            } else {
+                                1
+                            };
+                            let mut key = Vec::with_capacity(plane_count);
+                            let mut raw_planes = Vec::with_capacity(plane_count);
+                            for p in 0..plane_count {
+                                let (pfd, pstride, poff) = if frame.num_planes >= 1 {
+                                    (frame.plane_fds[p], frame.plane_strides[p], frame.plane_offsets[p])
+                                } else {
+                                    (frame.fd, frame.stride, frame.offset)
+                                };
+                                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                                if unsafe { libc::fstat(pfd, &mut st) } != 0 { bail!("{}", crate::i18n::tr("DMA-BUF fstat failed", "DMA-BUF fstat 调用失败")); }
+                                key.push((st.st_dev, st.st_ino, poff));
+                                raw_planes.push((unsafe { BorrowedFd::borrow_raw(pfd) }, pstride, poff));
+                            }
                             let slot = if let Some(&slot) = imported.get(&key) { slot } else {
                                 if imported.len() >= 8 { bail!("{}", crate::i18n::tr("PipeWire DMA-BUF pool changed", "PipeWire DMA-BUF 缓冲池已变更")); }
-                                let fd = unsafe { BorrowedFd::borrow_raw(frame.fd) };
-                                let slot = vk.add_dmabuf_slot(fd, frame.width, frame.height,
-                                    frame.stride, frame.offset, frame.modifier, fmt)?;
+                                let slot = vk.add_dmabuf_slot_planes(&raw_planes, frame.width, frame.height,
+                                    frame.modifier, fmt)?;
                                 imported.insert(key, slot);
                                 slot
                             };
@@ -839,7 +884,10 @@ impl Worker {
                             };
                             if groups.is_some() { partial_frames += 1; }
                             vk.submit_dmabuf(slot, self.transform, inverted, swap, groups)?;
-                            if timeline_active {
+                            // PipeWire releases its buffer immediately at the end of this loop
+                            // iteration, so only skip CPU wait when Wayland ring holds the slot.
+                            let async_timeline = timeline_active && matches!(&cap, ActiveCapture::Wayland(_));
+                            if async_timeline {
                                 pending_timeline_ready = Some(vk.last_timeline_value());
                                 if let ActiveCapture::Wayland(w) = &mut *cap
                                     && let Some(delay) = w.next_copy_delay()
@@ -1165,7 +1213,8 @@ mod tests {
             let mut startup = StartupSample::default();
             let frame = PwFrame { pixels: pixels.as_ptr(), len: pixels.len(), width: 64, height: 32,
                 stride: 256, fourcc: super::super::gbm::DRM_FORMAT_XRGB8888,
-                modifier: 0, offset: 0, fd: -1, damage: 1 };
+                modifier: 0, offset: 0, fd: -1, damage: 1,
+                num_planes: 0, plane_fds: [-1; 4], plane_strides: [0; 4], plane_offsets: [0; 4] };
             let result = startup.upload(frame, false, allow_vk, |_| upload_ok)
                 .and_then(|_| -> Result<()> {
                     // Warm upload with channel 0, then bind and re-enter the
@@ -1192,6 +1241,7 @@ mod tests {
         let mut frame = PwFrame {
             pixels: pixels.as_ptr(), len: pixels.len(), width: 64, height: 32,
             stride: 256, fourcc: DRM_FORMAT_XRGB8888, modifier: 0, offset: 0, fd: -1, damage: 1,
+            num_planes: 0, plane_fds: [-1; 4], plane_strides: [0; 4], plane_offsets: [0; 4],
         };
         let check = |f: &PwFrame, c: &VideoEncoderConfig| rgb_input(f, c, 0, 0, false, 0, true);
         assert_eq!(check(&frame, &cfg), Some(false));

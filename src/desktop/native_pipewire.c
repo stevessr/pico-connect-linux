@@ -23,6 +23,10 @@ struct pico_pw_frame {
     uint32_t offset;
     int fd;
     int damage; /* -1 unknown, 0 unchanged, 1 changed */
+    uint32_t num_planes;
+    int plane_fds[4];
+    uint32_t plane_strides[4];
+    uint32_t plane_offsets[4];
 };
 size_t pico_pw_frame_size(void) { return sizeof(struct pico_pw_frame); }
 struct capture {
@@ -65,7 +69,7 @@ static void format(void *arg, uint32_t id, const struct spa_pod *param) {
     if (dma) {
         params[0] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
             SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(2, 2, 4),
-            SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
+            SPA_PARAM_BUFFERS_blocks, SPA_POD_CHOICE_RANGE_Int(1, 1, 4),
             SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(1 << SPA_DATA_DmaBuf));
     } else params[0] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
         SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(2, 2, 4),
@@ -223,21 +227,41 @@ int pico_pw_next(void *ptr, int timeout, struct pico_pw_frame *out) {
     }
     if (!c->held) return 0;
     struct spa_buffer *buf = c->held->buffer;
-    if (buf->n_datas != 1) return -1;
-    struct spa_data *d = &buf->datas[0];
-    if (!d->chunk || d->chunk->stride <= 0) return -1;
     uint32_t w = c->fmt.size.width, h = c->fmt.size.height;
-    uint32_t stride = d->chunk->stride, off = d->chunk->offset;
-    size_t len = (size_t)stride * h;
-    if (stride < w * 4 || stride % 4) return -1;
     int fd = -1;
+    uint32_t stride = 0, off = 0;
+    size_t len = 0;
     const uint8_t *pixels = NULL;
+    uint32_t num_planes = 0;
+    int plane_fds[4] = {-1, -1, -1, -1};
+    uint32_t plane_strides[4] = {0, 0, 0, 0};
+    uint32_t plane_offsets[4] = {0, 0, 0, 0};
     if (c->dma) {
-        if (d->type != SPA_DATA_DmaBuf || d->fd < 0 || d->fd > INT_MAX ||
-            d->mapoffset > UINT32_MAX - off) return -1;
-        fd = (int)d->fd;
-        off += d->mapoffset;
+        if (buf->n_datas < 1 || buf->n_datas > 4) return -1;
+        num_planes = buf->n_datas;
+        for (uint32_t p = 0; p < num_planes; ++p) {
+            struct spa_data *pd = &buf->datas[p];
+            if (pd->type != SPA_DATA_DmaBuf || pd->fd < 0 || pd->fd > INT_MAX ||
+                !pd->chunk || pd->chunk->stride <= 0) return -1;
+            uint32_t po = pd->chunk->offset;
+            if (pd->mapoffset > UINT32_MAX - po) return -1;
+            plane_fds[p] = (int)pd->fd;
+            plane_strides[p] = (uint32_t)pd->chunk->stride;
+            plane_offsets[p] = po + pd->mapoffset;
+        }
+        if (plane_strides[0] < w * 4 || (plane_strides[0] % 4)) return -1;
+        fd = plane_fds[0];
+        stride = plane_strides[0];
+        off = plane_offsets[0];
+        len = (size_t)stride * h;
     } else {
+        if (buf->n_datas != 1) return -1;
+        struct spa_data *d = &buf->datas[0];
+        if (!d->chunk || d->chunk->stride <= 0) return -1;
+        stride = (uint32_t)d->chunk->stride;
+        off = d->chunk->offset;
+        len = (size_t)stride * h;
+        if (stride < w * 4 || stride % 4) return -1;
         if ((d->type != SPA_DATA_MemFd && d->type != SPA_DATA_MemPtr) ||
             !d->data || off > d->maxsize || len > d->maxsize - off ||
             len > d->chunk->size) return -1;
@@ -252,6 +276,9 @@ int pico_pw_next(void *ptr, int timeout, struct pico_pw_frame *out) {
         default: return -1;
     }
     *out = (struct pico_pw_frame){pixels, len, w, h, stride, fourcc,
-        c->fmt.modifier, off, fd, dirty};
+        c->fmt.modifier, off, fd, dirty, num_planes,
+        {plane_fds[0], plane_fds[1], plane_fds[2], plane_fds[3]},
+        {plane_strides[0], plane_strides[1], plane_strides[2], plane_strides[3]},
+        {plane_offsets[0], plane_offsets[1], plane_offsets[2], plane_offsets[3]}};
     return 1;
 }

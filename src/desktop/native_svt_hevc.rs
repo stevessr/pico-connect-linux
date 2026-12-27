@@ -190,18 +190,7 @@ pub(super) fn run(
         capture.set_damage(false);
     }
     let mut encoder = VrSvtHevc::open(cfg)?;
-    let mut pw = super::native_desktop::PwFrame {
-        pixels: std::ptr::null(),
-        len: 0,
-        width: 0,
-        height: 0,
-        stride: 0,
-        fourcc: 0,
-        modifier: 0,
-        offset: 0,
-        fd: -1,
-        damage: 0,
-    };
+    let mut pw = super::native_desktop::PwFrame::empty();
     let mut awaiting_idr = true;
     let mut last_ch = 0u8;
     while !*stop.borrow() && stop.has_changed().is_ok() {

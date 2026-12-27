@@ -29,6 +29,10 @@ struct State {
     enumerated: bool, ready: bool, failed: bool, inverted: bool,
     created: Option<wl_buffer::WlBuffer>, create_failed: bool,
     main_device: Option<u64>,
+    format_table: Vec<(u32, u64)>,
+    tranche_device: Option<u64>,
+    tranche_formats: Vec<(u32, u64)>,
+    main_modifiers: HashMap<u32, Vec<u64>>,
     damage_rect: Option<DamageRect>,
     invalid_damage: bool,
 }
@@ -80,10 +84,57 @@ impl Dispatch<ZwpLinuxBufferParamsV1, ()> for State {
 impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for State {
     fn event(s: &mut Self, _: &ZwpLinuxDmabufFeedbackV1, e: zwp_linux_dmabuf_feedback_v1::Event,
         _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let zwp_linux_dmabuf_feedback_v1::Event::MainDevice { device } = e {
-            if let Ok(bytes) = <[u8; std::mem::size_of::<libc::dev_t>()]>::try_from(device.as_slice()) {
-                s.main_device = Some(libc::dev_t::from_ne_bytes(bytes) as u64);
+        match e {
+            zwp_linux_dmabuf_feedback_v1::Event::MainDevice { device } => {
+                if let Ok(bytes) = <[u8; std::mem::size_of::<libc::dev_t>()]>::try_from(device.as_slice()) {
+                    s.main_device = Some(libc::dev_t::from_ne_bytes(bytes) as u64);
+                }
             }
+            zwp_linux_dmabuf_feedback_v1::Event::FormatTable { fd, size } => {
+                s.format_table.clear();
+                let len = size as usize;
+                if len >= 16 && len <= 4 * 1024 * 1024 && len % 16 == 0 {
+                    let ptr = unsafe {
+                        libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, fd.as_raw_fd(), 0)
+                    };
+                    if ptr != libc::MAP_FAILED {
+                        let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+                        for chunk in bytes.chunks_exact(16) {
+                            let fourcc = u32::from_ne_bytes(chunk[0..4].try_into().unwrap());
+                            let modifier = u64::from_ne_bytes(chunk[8..16].try_into().unwrap());
+                            s.format_table.push((fourcc, modifier));
+                        }
+                        unsafe { libc::munmap(ptr, len) };
+                    }
+                }
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheTargetDevice { device } => {
+                s.tranche_device = <[u8; std::mem::size_of::<libc::dev_t>()]>::try_from(device.as_slice())
+                    .ok()
+                    .map(|b| libc::dev_t::from_ne_bytes(b) as u64);
+                s.tranche_formats.clear();
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheFormats { indices } => {
+                for chunk in indices.chunks_exact(2) {
+                    let idx = u16::from_ne_bytes([chunk[0], chunk[1]]) as usize;
+                    if let Some(&entry) = s.format_table.get(idx) {
+                        s.tranche_formats.push(entry);
+                    }
+                }
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheDone => {
+                if s.tranche_device == s.main_device || s.tranche_device.is_none() {
+                    for (fourcc, modifier) in s.tranche_formats.drain(..) {
+                        let list = s.main_modifiers.entry(fourcc).or_default();
+                        if !list.contains(&modifier) && list.len() < 64 {
+                            list.push(modifier);
+                        }
+                    }
+                } else {
+                    s.tranche_formats.clear();
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -145,6 +196,7 @@ pub(super) struct Capture {
     manager: ZwlrScreencopyManagerV1, output: wl_output::WlOutput,
     shm: wl_shm::WlShm, dmabuf: Option<ZwpLinuxDmabufV1>,
     buffers: [Option<Buffer>; 2], ring_len: usize, slot: usize, prefer_tiled: bool,
+    preferred_modifiers: Vec<u64>,
     device: Option<GbmDevice>,
     prefetched: Option<ZwlrScreencopyFrameV1>,
     pending: Option<ZwlrScreencopyFrameV1>, copied: bool, previous: bool,
@@ -223,7 +275,8 @@ impl Capture {
         } else { None };
         let interval = frame_interval(fps);
         Ok(Self { conn, queue, state, manager, output, shm, dmabuf,
-            buffers: [None, None], ring_len: 1, slot: 0, prefer_tiled: false, device,
+            buffers: [None, None], ring_len: 1, slot: 0, prefer_tiled: false,
+            preferred_modifiers: Vec::new(), device,
             prefetched: None, pending: None, copied: false, previous: false,
             damage: std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0"),
             request_slot: Instant::now() - interval, pending_since: Instant::now(), interval,
@@ -232,21 +285,39 @@ impl Capture {
     }
     #[cfg(native_qsv)]
     pub(super) fn open_qsv(name: &str, fps: u32, node: &str, continuous: bool, prefer_tiled: bool) -> Result<Self> {
-        // Do not submit a foreign GPU's buffer to a hybrid compositor.
         let mut capture = Self::open(name, fps, true, false)?;
-        let main = capture.state.main_device.and_then(gbm::drm_path_from_dev_t)
-            .context("missing compositor DRM feedback")?;
         let selected = std::fs::canonicalize(node)?;
-        anyhow::ensure!(std::fs::canonicalize(main)? == selected && capture.device.is_some(),
-            "QSV and compositor DRM devices differ");
-        if let Some(path) = std::env::var_os("PICO_SCREENCOPY_RENDER_NODE") {
-            anyhow::ensure!(std::fs::canonicalize(path)? == selected, "foreign screencopy override");
+        let same_gpu = capture
+            .state
+            .main_device
+            .and_then(gbm::drm_path_from_dev_t)
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .is_some_and(|main| main == selected);
+        if !same_gpu {
+            // Hybrid dual-GPU (e.g. niri on NVIDIA renderD129, Intel renderD128 QSV/VPL/VAAPI):
+            // force linear PRIME DMA-BUF allocation on the compositor's DRM device.
+            tracing::debug!(node, same_gpu, "cross-GPU QSV/VPL screencopy; using linear PRIME DMA-BUF");
         }
+        anyhow::ensure!(capture.device.is_some(), "missing GBM device for QSV/VPL DMA-BUF");
         capture.ring_len = 2;
-        capture.prefer_tiled = prefer_tiled && std::env::var_os("PICO_QSV_TILED").is_none_or(|v| v != "0");
+        capture.prefer_tiled = same_gpu && prefer_tiled && std::env::var_os("PICO_QSV_TILED").is_none_or(|v| v != "0");
         if continuous { capture.damage = false; }
         else if capture.damage { capture.followups = Some(0); }
         Ok(capture)
+    }
+
+    pub(super) fn main_device_path(&self) -> Option<std::path::PathBuf> {
+        self.state.main_device.and_then(gbm::drm_path_from_dev_t)
+    }
+
+    pub(super) fn set_preferred_modifiers(&mut self, mods: &[u64]) {
+        self.preferred_modifiers.clear();
+        for &m in mods {
+            if m != gbm::DRM_FORMAT_MOD_LINEAR && m != gbm::DRM_FORMAT_MOD_INVALID && !self.preferred_modifiers.contains(&m) {
+                self.preferred_modifiers.push(m);
+            }
+        }
+        self.prefer_tiled = !self.preferred_modifiers.is_empty();
     }
 
     pub(super) fn set_damage(&mut self, enabled: bool) {
@@ -330,10 +401,24 @@ impl Capture {
         if spec.width == 0 || spec.height == 0 || spec.width > 8192 || spec.height > 8192 ||
             super::vulkan_nv12::drm_fourcc_to_vk(spec.fourcc).is_none() { bail!("{}", crate::i18n::tr("unsupported DMA-BUF dimensions/format", "不支持的 DMA-BUF 尺寸或格式")); }
         if self.prefer_tiled {
+            let candidates: Vec<u64> = if !self.preferred_modifiers.is_empty() {
+                if let Some(comp_mods) = self.state.main_modifiers.get(&spec.fourcc) {
+                    let inter: Vec<u64> = self
+                        .preferred_modifiers
+                        .iter()
+                        .copied()
+                        .filter(|m| comp_mods.contains(m))
+                        .collect();
+                    if !inter.is_empty() { inter } else { self.preferred_modifiers.clone() }
+                } else {
+                    self.preferred_modifiers.clone()
+                }
+            } else {
+                vec![gbm::I915_FORMAT_MOD_4_TILED, gbm::I915_FORMAT_MOD_Y_TILED]
+            };
             let tiled = {
                 let dev = self.device.as_ref().context(crate::i18n::tr("no GBM device", "没有可用的 GBM 设备"))?;
-                dev.alloc_with_modifiers(spec.width, spec.height, spec.fourcc,
-                    &[gbm::I915_FORMAT_MOD_4_TILED, gbm::I915_FORMAT_MOD_Y_TILED])
+                dev.alloc_with_modifiers(spec.width, spec.height, spec.fourcc, &candidates)
             };
             match tiled {
                 Ok(bo) if bo.planes == 1 && bo.offset == 0
@@ -631,9 +716,11 @@ impl Capture {
         self.slot = advance_ring_slot(self.slot, self.ring_len);
         *out = match self.buffers[ready_slot].as_ref().context(crate::i18n::tr("ready without buffer", "采集帧已就绪但没有缓冲区"))? {
             Buffer::Shm(b) => PwFrame { pixels: b.ptr.cast(), len: b.len, width: b.spec.width, height: b.spec.height,
-                stride: b.spec.stride, fourcc: fourcc(b.spec.format).unwrap(), modifier: 0, offset: 0, fd: -1, damage: 1 },
+                stride: b.spec.stride, fourcc: fourcc(b.spec.format).unwrap(), modifier: 0, offset: 0, fd: -1, damage: 1,
+                num_planes: 0, plane_fds: [-1; 4], plane_strides: [0; 4], plane_offsets: [0; 4] },
             Buffer::Dma(b) => PwFrame { pixels: std::ptr::null(), len: 0, width: b.spec.width, height: b.spec.height,
-                stride: b.bo.stride, fourcc: b.spec.fourcc, modifier: b.bo.modifier, offset: 0, fd: b.bo.fd.as_raw_fd(), damage: 1 },
+                stride: b.bo.stride, fourcc: b.spec.fourcc, modifier: b.bo.modifier, offset: 0, fd: b.bo.fd.as_raw_fd(), damage: 1,
+                num_planes: 1, plane_fds: [b.bo.fd.as_raw_fd(), -1, -1, -1], plane_strides: [b.bo.stride, 0, 0, 0], plane_offsets: [0; 4] },
         };
         self.prefetch_formats()?;
         Ok(true)
@@ -731,10 +818,7 @@ mod tests {
 fn live_screencopy_cadence() -> Result<()> {
     let output = std::env::var("PICO_PROBE_OUTPUT")?;
     let mut capture = Capture::open(&output, 60, true, true)?;
-    let mut frame = PwFrame {
-        pixels: std::ptr::null(), len: 0, width: 0, height: 0, stride: 0,
-        fourcc: 0, modifier: 0, offset: 0, fd: -1, damage: -1,
-    };
+    let mut frame = PwFrame::empty();
     let start = Instant::now();
     let mut times = Vec::new();
     while start.elapsed() < Duration::from_secs(10) {
