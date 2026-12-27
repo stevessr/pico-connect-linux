@@ -2042,7 +2042,17 @@ public:
 
 private:
     static constexpr int kGuardSleepMs = 4;
-    static constexpr auto kVsyncRunningStart = std::chrono::microseconds(2000);
+    static std::chrono::microseconds GetVsyncRunningStart() {
+        static const std::chrono::microseconds lead = []() {
+            int us = 2000;
+            if (const char* env = std::getenv("PICO_VSYNC_RUNNING_START_US")) {
+                const int parsed = std::atoi(env);
+                if (parsed >= 500 && parsed <= 6000) us = parsed;
+            }
+            return std::chrono::microseconds(us);
+        }();
+        return lead;
+    }
 
     static constexpr uint32_t kMaxStreamLayers = pico_dp::LinuxDpDirectOutput::kMaxDpLayers;
 
@@ -2454,6 +2464,9 @@ private:
 
     void VsyncAnnouncerLoop() {
         ConfigureRealtimeMediaThread("vr-vsync");
+        const auto running_start = GetVsyncRunningStart();
+        std::fprintf(stderr, "[pico_linux] Vsync running-start lead: %lldus\n",
+                     static_cast<long long>(running_start.count()));
         {
             std::lock_guard<std::mutex> vlk(vsync_mu_);
             vsync_next_ = std::chrono::steady_clock::now() + GetVsyncInterval();
@@ -2544,7 +2557,7 @@ private:
                 std::lock_guard<std::mutex> vlk(vsync_mu_);
                 next = vsync_next_;
             }
-            const auto announce = next - kVsyncRunningStart;
+            const auto announce = next - GetVsyncRunningStart();
             const auto before = std::chrono::steady_clock::now();
             if (announce > before) {
                 std::this_thread::sleep_until(announce);
