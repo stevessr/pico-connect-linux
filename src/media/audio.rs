@@ -447,8 +447,9 @@ fn target_audio_latency_frames(usb: bool) -> u32 {
 pub(crate) const MIC_INBOX_PACKETS: usize = 64;
 const MIC_SAMPLE_BYTES: usize = (AUDIO_CHANNELS * AUDIO_SAMPLE_DEPTH / 8) as usize;
 
-/// Initial/minimum jitter cushion (20 ms = 2 packets = 3,840 bytes).
+/// Initial/minimum jitter cushion (20 ms = 2 packets = 3,840 bytes on Wi-Fi; 10 ms on USB).
 const MIC_MIN_PREFILL: usize = 2 * AUDIO_FRAME_BYTES;
+const MIC_USB_MIN_PREFILL: usize = AUDIO_FRAME_BYTES;
 /// Maximum adaptive jitter cushion (40 ms = 4 packets = 7,680 bytes).
 const MIC_MAX_PREFILL: usize = 4 * AUDIO_FRAME_BYTES;
 /// Extra ring headroom above effective prefill before trimming oldest audio (40 ms).
@@ -692,6 +693,7 @@ struct MicShared {
     ring: SpscRing,
     reset_to_idx: std::sync::atomic::AtomicU64,
     streaming: AtomicBool,
+    min_prefill: usize,
     epoch_origin: std::time::Instant,
     last_push_ns: std::sync::atomic::AtomicU64,
     underruns: std::sync::atomic::AtomicU64,
@@ -703,16 +705,22 @@ struct MicShared {
 
 impl MicShared {
     fn new(streaming: bool) -> Self {
+        Self::new_with_prefill(streaming, MIC_MIN_PREFILL)
+    }
+
+    fn new_with_prefill(streaming: bool, min_prefill: usize) -> Self {
+        let clamped = min_prefill.clamp(AUDIO_FRAME_BYTES, MIC_MAX_PREFILL);
         Self {
             ring: SpscRing::new(),
             reset_to_idx: std::sync::atomic::AtomicU64::new(0),
             streaming: AtomicBool::new(streaming),
+            min_prefill: clamped,
             epoch_origin: std::time::Instant::now(),
             last_push_ns: std::sync::atomic::AtomicU64::new(u64::MAX),
             underruns: std::sync::atomic::AtomicU64::new(0),
             overruns: std::sync::atomic::AtomicU64::new(0),
             drift_trims: std::sync::atomic::AtomicU64::new(0),
-            prefill_bytes: std::sync::atomic::AtomicUsize::new(MIC_MIN_PREFILL),
+            prefill_bytes: std::sync::atomic::AtomicUsize::new(clamped),
             buffered_bytes: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -759,9 +767,10 @@ struct MicProducer {
 
 impl MicProducer {
     fn new(shared: Arc<MicShared>) -> Self {
+        let cap = shared.min_prefill;
         Self {
             shared,
-            staging: Vec::with_capacity(MIC_MIN_PREFILL),
+            staging: Vec::with_capacity(cap),
             last_push: None,
         }
     }
@@ -798,6 +807,7 @@ impl MicProducer {
 
         let streaming = self.shared.streaming.load(Ordering::Acquire);
         let mut any_valid = false;
+        let min_prefill = self.shared.min_prefill;
         if !streaming {
             for p in packets {
                 if !valid(p) {
@@ -805,15 +815,15 @@ impl MicProducer {
                     continue;
                 }
                 any_valid = true;
-                if p.len() >= MIC_MIN_PREFILL {
-                    let start = (p.len() - MIC_MIN_PREFILL) & !(MIC_SAMPLE_BYTES - 1);
+                if p.len() >= min_prefill {
+                    let start = (p.len() - min_prefill) & !(MIC_SAMPLE_BYTES - 1);
                     dropped += self.staging.len() + start;
                     self.staging.clear();
                     self.staging.extend_from_slice(&p[start..]);
                 } else {
                     let total = self.staging.len() + p.len();
-                    if total > MIC_MIN_PREFILL {
-                        let excess = (total - MIC_MIN_PREFILL) & !(MIC_SAMPLE_BYTES - 1);
+                    if total > min_prefill {
+                        let excess = (total - min_prefill) & !(MIC_SAMPLE_BYTES - 1);
                         let drop = excess.min(self.staging.len());
                         self.staging.drain(..drop);
                         dropped += drop;
@@ -873,12 +883,13 @@ struct MicConsumer {
 
 impl MicConsumer {
     fn new(shared: Arc<MicShared>) -> Self {
+        let min_prefill = shared.min_prefill;
         Self {
             shared,
             priming: true,
             discontinuity: true,
             last_sample: [0, 0],
-            prefill: MIC_MIN_PREFILL,
+            prefill: min_prefill,
             max_quantum: 0,
             last_underrun: None,
             drift_window_start: None,
@@ -985,12 +996,12 @@ impl MicConsumer {
 
             if let Some(last_u) = self.last_underrun
                 && now.saturating_duration_since(last_u) >= MIC_PREFILL_DECAY
-                && self.prefill > MIC_MIN_PREFILL
+                && self.prefill > self.shared.min_prefill
             {
                 self.prefill = self
                     .prefill
                     .saturating_sub(AUDIO_FRAME_BYTES)
-                    .max(MIC_MIN_PREFILL);
+                    .max(self.shared.min_prefill);
                 self.last_underrun = Some(now);
             }
             self.shared
@@ -1659,6 +1670,7 @@ mod speaker_tests {
 pub fn spawn_audio_receiver(
     mut rx: mpsc::Receiver<Bytes>,
     mut stop_rx: watch::Receiver<Option<bool>>,
+    is_usb: bool,
 ) {
     tokio::spawn(async move {
         loop {
@@ -1683,10 +1695,11 @@ pub fn spawn_audio_receiver(
             if stop_rx.has_changed().unwrap_or(true) { continue; }
             #[cfg(native_desktop)]
             {
-                let shared = Arc::new(MicShared::new(false));
+                let min_prefill = if is_usb { MIC_USB_MIN_PREFILL } else { MIC_MIN_PREFILL };
+                let shared = Arc::new(MicShared::new_with_prefill(false, min_prefill));
                 let mut producer = MicProducer::new(Arc::clone(&shared));
                 let dead = Arc::new(tokio::sync::Notify::new());
-                let mic_latency_frames = target_audio_latency_frames(false);
+                let mic_latency_frames = target_audio_latency_frames(is_usb);
                 let mut stream = if mic_ready {
                     let s = native_pw_audio::NativeMicStream::open(
                         HEADSET_MIC_NODE,
@@ -2049,6 +2062,17 @@ mod tests {
         assert_eq!(target_audio_latency_frames_with_override(true, Some(320)), 320);
         assert_eq!(target_audio_latency_frames_with_override(false, Some(64)), 128);
         assert_eq!(target_audio_latency_frames_with_override(false, Some(2000)), 960);
+    }
+
+    #[test]
+    fn mic_usb_starts_with_10ms_prefill() {
+        let shared = Arc::new(MicShared::new_with_prefill(true, MIC_USB_MIN_PREFILL));
+        let consumer = MicConsumer::new(Arc::clone(&shared));
+        assert_eq!(shared.min_prefill, MIC_USB_MIN_PREFILL);
+        assert_eq!(consumer.effective_prefill(), MIC_USB_MIN_PREFILL);
+        let wifi = Arc::new(MicShared::new(true));
+        let wifi_consumer = MicConsumer::new(Arc::clone(&wifi));
+        assert_eq!(wifi_consumer.effective_prefill(), MIC_MIN_PREFILL);
     }
 
     #[test]

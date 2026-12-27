@@ -2,7 +2,7 @@
 //! Supports both Wayland `wlr-screencopy` (including hybrid cross-GPU linear PRIME)
 //! and PipeWire multi-plane DMA-BUF streams without spawning `wf-recorder`.
 use super::{
-    capture::package_desktop_au_slice,
+    capture::package_desktop_au_slice_timed,
     native_desktop::PwFrame,
     native_screencopy::Capture,
     virtual_display::PipeWireSource,
@@ -277,7 +277,7 @@ pub(super) fn run(
         if sender.video_network_feedback(&[ch]).is_some_and(|f| f.needs_idr) {
             need_idr = true;
         }
-        let encoded = if cap.next_with_timeout(&mut frame, 15)? {
+        let (encoded, encode_us) = if cap.next_with_timeout(&mut frame, 15)? {
             ensure!(frame.fd >= 0, "native VA-API requires DMA-BUF");
             let key = plane_key(&frame)?;
             let slot = if let Some(&s) = bound.get(&key) {
@@ -290,16 +290,21 @@ pub(super) fn run(
                 bound.insert(key, s);
                 s
             };
-            enc.encode_slot(Some(slot), need_idr)?
+            let t0 = Instant::now();
+            let res = enc.encode_slot(Some(slot), need_idr)?;
+            (res, t0.elapsed().as_micros().max(1) as u64)
         } else if started && (need_idr || last_encode.elapsed() >= heartbeat) {
-            enc.encode_slot(None, need_idr)?
+            let t0 = Instant::now();
+            let res = enc.encode_slot(None, need_idr)?;
+            (res, t0.elapsed().as_micros().max(1) as u64)
         } else {
-            None
+            (None, 0)
         };
         if let Some((_, au)) = encoded {
             let is_key = is_desktop_keyframe_au(cfg.codec, au);
-            let pkt = package_desktop_au_slice(package, *index, au);
+            let pkt = package_desktop_au_slice_timed(package, *index, au, encode_us);
             *index = index.wrapping_add(1);
+            sender.record_desktop_encode_us(ch, encode_us);
             let ok = sender.try_send_native_desktop_frame(ch, pkt, is_key, cfg.fps);
             if ok {
                 started = true;
@@ -369,7 +374,7 @@ pub(super) fn run_pipewire(
         }
         let rc = unsafe { pico_pw_next(cap.0, 15, &mut frame) };
         ensure!(rc >= 0, "native PipeWire capture failed");
-        let encoded = if rc > 0 {
+        let (encoded, encode_us) = if rc > 0 {
             if frame.fd < 0 {
                 unsafe { pico_pw_release(cap.0) };
                 anyhow::bail!("PipeWire did not negotiate DMA-BUF");
@@ -385,18 +390,23 @@ pub(super) fn run_pipewire(
                 bound.insert(key, s);
                 s
             };
+            let t0 = Instant::now();
             let res = enc.encode_slot(Some(slot), need_idr);
+            let us = t0.elapsed().as_micros().max(1) as u64;
             unsafe { pico_pw_release(cap.0) };
-            res?
+            (res?, us)
         } else if started && (need_idr || last_encode.elapsed() >= heartbeat) {
-            enc.encode_slot(None, need_idr)?
+            let t0 = Instant::now();
+            let res = enc.encode_slot(None, need_idr)?;
+            (res, t0.elapsed().as_micros().max(1) as u64)
         } else {
-            None
+            (None, 0)
         };
         if let Some((_, au)) = encoded {
             let is_key = is_desktop_keyframe_au(cfg.codec, au);
-            let pkt = package_desktop_au_slice(package, *index, au);
+            let pkt = package_desktop_au_slice_timed(package, *index, au, encode_us);
             *index = index.wrapping_add(1);
+            sender.record_desktop_encode_us(ch, encode_us);
             let ok = sender.try_send_native_desktop_frame(ch, pkt, is_key, cfg.fps);
             if ok {
                 started = true;

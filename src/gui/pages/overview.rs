@@ -339,7 +339,7 @@ fn telemetry(s: &Gui, k: &Kit) -> El {
         rows.push(row_pad(muted(k, s.t("桌面编码设备：等待首帧", "Desktop encoder: waiting for a first frame"))));
     }
     let exclusively_non_nvidia_desktop = !st.host_desktop_encoders.is_empty()
-        && st.host_desktop_encoders.iter().all(|e| e.device.backend != pico_connect_linux::media::encoder::EncoderBackend::Nvenc)
+        && st.host_desktop_encoders.iter().all(|e| !e.device.is_nvidia())
         && !st.connected_peers.values().any(|p| p.vr_streaming);
     if !exclusively_non_nvidia_desktop
         && let Some(gpu) = &st.host_gpu_telemetry && gpu.sampled_at.elapsed().as_secs() < 3
@@ -367,7 +367,20 @@ fn telemetry(s: &Gui, k: &Kit) -> El {
         rows.push(row_pad(muted(k, s.t("主机编码队列 · 实测，不等于头显解码 FPS", "Host video queue · measured, not headset decode FPS"))));
         for stream in &v.video_stream_stats {
             let name = String::from_utf8_lossy(&stream.description);
-            rows.push(line(&name, format!("{} fps / {:.1} Mbps", stream.frame_rate, stream.bitrate_kbps as f64 / 1000.0)));
+            let value = if stream.encode_time_cost > 0 || stream.transport_delay > 0 {
+                format!(
+                    "{} fps / {:.1} Mbps · {} {} ms / {} {} ms",
+                    stream.frame_rate,
+                    stream.bitrate_kbps as f64 / 1000.0,
+                    s.t("编码", "enc"),
+                    stream.encode_time_cost,
+                    s.t("传输", "tx"),
+                    stream.transport_delay
+                )
+            } else {
+                format!("{} fps / {:.1} Mbps", stream.frame_rate, stream.bitrate_kbps as f64 / 1000.0)
+            };
+            rows.push(line(&name, value));
         }
     }
     if let Some((t, v)) = &st.stream_telemetry && fresh(t) {

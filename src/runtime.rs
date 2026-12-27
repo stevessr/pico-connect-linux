@@ -895,8 +895,10 @@ pub async fn start_server_runtime(
                     && displays.iter().any(|d| {
                         d.display_type
                             == crate::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePhysical as i32
-                            && crate::media::gpu::display_gpu(&d.display_name)
-                                .is_some_and(|g| crate::desktop::capture::needs_physical_portal(capture_source, g.preferred()))
+                            && crate::media::gpu::smart_desktop_selection(&d.display_name)
+                                .map(|s| s.backend)
+                                .or_else(|| crate::media::gpu::display_gpu(&d.display_name).map(|g| g.preferred()))
+                                .is_some_and(|b| crate::desktop::capture::needs_physical_portal(capture_source, b))
                     }));
             if let Ok(mut guard) = st_c.write() {
                 guard.displays = displays.clone();

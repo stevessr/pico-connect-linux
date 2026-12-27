@@ -704,6 +704,41 @@ mod tests {
     }
 
     #[test]
+    fn overview_shows_nvml_sensor_for_nvidia_vulkan_video() {
+        use pico_connect_linux::{
+            desktop::nvidia_budget::GpuSample,
+            media::{encoder::EncoderBackend, gpu::DesktopEncoderDevice},
+            runtime::DesktopEncoderStatus,
+        };
+        let mut rt = scene("overview");
+        rt.state.st.connected_peers.values_mut().for_each(|p| p.vr_streaming = false);
+        rt.state.st.host_gpu_telemetry = Some(GpuSample {
+            sampled_at: std::time::Instant::now(),
+            name: "NVIDIA GeForce RTX 4070 Laptop GPU".into(),
+            gpu_percent: Some(42),
+            memory_controller_percent: Some(12),
+            encoder_percent: Some(67),
+            temperature_c: Some(65),
+            power_mw: Some(45_000),
+            vram_percent: Some(25),
+            desktop_budget_percent: 100,
+        });
+        rt.state.st.host_desktop_encoders = vec![DesktopEncoderStatus {
+            output: "DP-1".into(),
+            device: DesktopEncoderDevice {
+                backend: EncoderBackend::Vulkan,
+                pci_id: None,
+                label: Some("NVIDIA GeForce RTX 4070 Laptop GPU".into()),
+            },
+        }];
+        settle(&mut rt);
+        let elements = rt.elements();
+        assert!(elements.iter().any(|e| e.text.as_deref() == Some("NVIDIA GeForce RTX 4070 Laptop GPU · Vulkan Video")));
+        assert!(elements.iter().any(|e| e.text.as_deref() == Some("NVIDIA GeForce RTX 4070 Laptop GPU")));
+        assert!(elements.iter().any(|e| e.text.as_deref() == Some("67%")));
+    }
+
+    #[test]
     fn overview_tracks_each_hand_independently_and_reverts_to_fixed_view() {
         let mut rt = scene("overview");
         settle(&mut rt);

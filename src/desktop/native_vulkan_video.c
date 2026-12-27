@@ -1338,6 +1338,55 @@ fail:
     return -1;
 }
 
+size_t pico_vkvideo_get_modifiers(const PicoVkVideo *s, uint32_t drm_fourcc,
+                                   uint64_t *out, size_t max_out) {
+    if (!s || !s->vk_dev || !out || max_out == 0) return 0;
+    AVHWDeviceContext *hwdev = (AVHWDeviceContext *)s->vk_dev->data;
+    if (!hwdev || !hwdev->hwctx) return 0;
+    AVVulkanDeviceContext *vkctx = (AVVulkanDeviceContext *)hwdev->hwctx;
+    if (!vkctx->phys_dev || !vkctx->get_proc_addr) return 0;
+    PFN_vkGetPhysicalDeviceFormatProperties2 get_fp2 =
+        (PFN_vkGetPhysicalDeviceFormatProperties2)vkctx->get_proc_addr(
+            vkctx->inst, "vkGetPhysicalDeviceFormatProperties2");
+    if (!get_fp2) return 0;
+    uint32_t swap = 0;
+    VkFormat fmt = drm_to_vk_format(drm_fourcc, &swap);
+    if (fmt == VK_FORMAT_UNDEFINED) return 0;
+    VkDrmFormatModifierPropertiesListEXT list = {
+        .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
+    };
+    VkFormatProperties2 fp2 = {
+        .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+        .pNext = &list,
+    };
+    get_fp2(vkctx->phys_dev, fmt, &fp2);
+    if (list.drmFormatModifierCount == 0) return 0;
+    uint32_t count = list.drmFormatModifierCount;
+    VkDrmFormatModifierPropertiesEXT *props = calloc(count, sizeof(*props));
+    if (!props) return 0;
+    list.pDrmFormatModifierProperties = props;
+    get_fp2(vkctx->phys_dev, fmt, &fp2);
+    size_t n = 0;
+    int has_linear = 0;
+    for (uint32_t i = 0; i < list.drmFormatModifierCount && n < max_out; i++) {
+        if ((props[i].drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) == 0) continue;
+        if (props[i].drmFormatModifierPlaneCount < 1 || props[i].drmFormatModifierPlaneCount > 4) continue;
+        uint64_t mod = props[i].drmFormatModifier;
+        if (mod == 0) {
+            has_linear = 1;
+            continue;
+        }
+        int dup = 0;
+        for (size_t j = 0; j < n; j++) {
+            if (out[j] == mod) { dup = 1; break; }
+        }
+        if (!dup) out[n++] = mod;
+    }
+    if (has_linear && n < max_out) out[n++] = 0;
+    free(props);
+    return n;
+}
+
 int pico_vkvideo_repeat_cached(PicoVkVideo *s, int idr,
                                const uint8_t **data, int64_t *pts, char *error) {
     REQUIRE(s && s->codec && s->cached);

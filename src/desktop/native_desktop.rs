@@ -57,7 +57,6 @@ unsafe extern "C" {
     fn pico_nvenc_ada_convert(p: *mut c_void, pixels: *const u8, len: usize,
         active_w: u32, src_w: u32, src_h: u32, src_pitch: u32, transform: u32,
         is_rgb: u32, invert_y: u32, slot:u32) -> i32;
-    #[cfg(test)]
     fn pico_nvenc_ada_convert_dmabuf(p: *mut c_void, dmabuf_fd: i32, dmabuf_len: usize, offset: u32,
         active_w: u32, src_w: u32, src_h: u32, src_pitch: u32, transform: u32,
         is_rgb: u32, invert_y: u32, slot: u32) -> i32;
@@ -65,6 +64,7 @@ unsafe extern "C" {
     fn pico_nvenc_intra_refresh_active(p: *mut c_void) -> i32;
     fn pico_nvenc_temporal_aq_active(p: *mut c_void) -> i32;
     fn pico_nvenc_active_slices(p: *mut c_void) -> u32;
+    fn pico_nvenc_io_streams_bound(p: *mut c_void) -> i32;
     fn pico_nvenc_import_slot(p:*mut c_void,fd:i32,allocation:u64,bytes:u64)->i32;
     fn pico_nvenc_import_timeline(p: *mut c_void, slot: u32, fd: i32) -> i32;
     fn pico_nvenc_enable_snapshot(p:*mut c_void)->i32;
@@ -197,6 +197,7 @@ impl Pipeline {
                 let elapsed_us=start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
                 let result = encoded.map(|(pkt, keyframe)| {
                     let bytes = pkt.len() as u64;
+                    sender.record_desktop_encode_us(job.channel, elapsed_us);
                     let accepted = !*stop.borrow() && channel.load(Ordering::Acquire) == job.channel &&
                         sender.try_send_native_desktop_frame(job.channel, pkt, keyframe, job.fps);
                     EncodeDone{channel:job.channel,keyframe,accepted,bytes,elapsed_us,conversion_us:job.conversion_us,snapshot_us:job.snapshot_us}
@@ -468,6 +469,7 @@ impl Worker {
         } else { None };
         let modifiers = dma_ctx.as_ref().map_or((&[][..], &[][..]), |ctx| ctx.dma_modifiers());
         let measuring = self.sender.benchmark_origin.is_some();
+        let mut same_gpu_capture = false;
         let mut cap = match &mut self.source {
             Source::PipeWire(pw) => {
                 let fd = pw.pw_fd.take().map_or(-1, IntoRawFd::into_raw_fd);
@@ -489,6 +491,7 @@ impl Worker {
                         .flatten();
                     let main_node = w.main_device_path().and_then(|p| std::fs::canonicalize(p).ok());
                     if nv_node.is_some() && main_node == nv_node {
+                        same_gpu_capture = true;
                         let mut tiled = Vec::new();
                         tiled.extend_from_slice(bgra);
                         tiled.extend_from_slice(rgba);
@@ -526,7 +529,7 @@ impl Worker {
                         self.cfg.height, pitch, self.cfg.fps, codec, abr.current, abgr.into()) });
                     if !enc.0.is_null() {
                         let result = self.stream(&mut cap, &mut first, &mut abr, Some((enc, uuid)), codec,
-                            requested_limited, input_override);
+                            requested_limited, input_override, same_gpu_capture);
                         if result.is_ok() || !allow_vk || *self.stop.borrow() { return result; }
                         warn!(error=?result, "NVENC packed input failed; retrying with Vulkan NV12");
                         // If the startup sample was already returned, re-open the same
@@ -546,13 +549,13 @@ impl Worker {
         }
         if *self.stop.borrow() || self.stop.has_changed().is_err() { return Ok(()); }
         if !allow_vk { bail!("native NVENC RGB unavailable; Vulkan conversion disabled"); }
-        self.stream(&mut cap, &mut first, &mut abr, None, codec, requested_limited, input_override)
+        self.stream(&mut cap, &mut first, &mut abr, None, codec, requested_limited, input_override, same_gpu_capture)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn stream(&mut self, cap: &mut ActiveCapture, startup: &mut StartupSample, abr: &mut AdaptiveBitrate,
               rgb: Option<(Encoder, [u8;16])>, codec: u32, requested_limited: bool,
-              input_override: Option<u32>) -> Result<()> {
+              input_override: Option<u32>, same_gpu_capture: bool) -> Result<()> {
         let output = match &self.source { Source::Wayland(name) => name.clone(), Source::PipeWire(pw) => format!("pipewire:{}", pw.node_id) };
         let mut input_color = None;
         let mut first = startup.0.take();
@@ -657,6 +660,10 @@ impl Worker {
         }else{None};
         let zero_copy=external_registered && pipeline.is_some();
         let timeline_active = timeline_active && zero_copy;
+        let io_streams = unsafe { pico_nvenc_io_streams_bound(enc.0) != 0 };
+        if timeline_active {
+            info!(%output, io_streams, "NVENC Vulkan<->CUDA timeline sync ready");
+        }
         let mut pending_timeline_ready: Option<u64> = None;
         let mut latest_slot=0usize;
         let mut encoding_slot=0usize;
@@ -869,55 +876,128 @@ impl Worker {
                             } else {
                                 1
                             };
-                            let mut key = Vec::with_capacity(plane_count);
-                            let mut raw_planes = Vec::with_capacity(plane_count);
-                            for p in 0..plane_count {
-                                let (pfd, pstride, poff) = if frame.num_planes >= 1 {
-                                    (frame.plane_fds[p], frame.plane_strides[p], frame.plane_offsets[p])
+                            let rgb = matches!(frame.fourcc, super::gbm::DRM_FORMAT_XBGR8888 | super::gbm::DRM_FORMAT_ABGR8888);
+                            let exact = if self.transform & 1 != 0 {
+                                frame.width == vk.dst_h && frame.height == vk.dst_w
+                            } else {
+                                frame.width == vk.dst_w && frame.height == vk.dst_h
+                            };
+                            let dmabuf_ada_env = std::env::var("PICO_NVENC_ADA_DMABUF").ok();
+                            let ada_dmabuf_eligible = plane_count == 1 && frame.modifier == 0
+                                && ada_ptx && slot_cached[target_slot] && color_flags == 0
+                                && self.transform <= 7 && !swap && (exact || scale_enabled)
+                                && vk.dst_w % 4 == 0 && frame.stride % 4 == 0;
+                            let prefer_ada_dmabuf = ada_dmabuf_eligible && match dmabuf_ada_env.as_deref() {
+                                Some("0") => false,
+                                Some("1") => true,
+                                _ => !same_gpu_capture,
+                            };
+                            let vk_dst_w = vk.dst_w;
+                            let mut try_ada_dmabuf = |f: &PwFrame| -> Result<bool> {
+                                let (dfd, dstride, doff) = if f.num_planes >= 1 {
+                                    (f.plane_fds[0], f.plane_strides[0], f.plane_offsets[0])
                                 } else {
-                                    (frame.fd, frame.stride, frame.offset)
+                                    (f.fd, f.stride, f.offset)
                                 };
-                                let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                                if unsafe { libc::fstat(pfd, &mut st) } != 0 { bail!("{}", crate::i18n::tr("DMA-BUF fstat failed", "DMA-BUF fstat 调用失败")); }
-                                key.push((st.st_dev, st.st_ino, poff));
-                                raw_planes.push((unsafe { BorrowedFd::borrow_raw(pfd) }, pstride, poff));
-                            }
-                            let slot = if let Some(&slot) = imported.get(&key) { slot } else {
-                                if imported.len() >= 8 { bail!("{}", crate::i18n::tr("PipeWire DMA-BUF pool changed", "PipeWire DMA-BUF 缓冲池已变更")); }
-                                let slot = vk.add_dmabuf_slot_planes(&raw_planes, frame.width, frame.height,
-                                    frame.modifier, fmt)?;
-                                imported.insert(key, slot);
-                                slot
-                            };
-                            // Only upright 1:1 DMA-BUFs use buffer damage directly.
-                            let groups = if partial_damage && self.transform == 0 && !inverted
-                                && frame.width == vk.dst_w && frame.height == vk.dst_h
-                                && let ActiveCapture::Wayland(w) = &*cap {
-                                let rect = if color_changed { None } else { w.damage_rect() };
-                                surfaces.plan(target_slot, rect, vk.dst_w, vk.dst_h, vk.padded_w, convert_start)
-                            } else {
-                                surfaces = SurfaceDamage::default();
-                                None
-                            };
-                            if groups.is_some() { partial_frames += 1; }
-                            vk.submit_dmabuf(slot, self.transform, inverted, swap, groups)?;
-                            // PipeWire releases its buffer immediately at the end of this loop
-                            // iteration, so only skip CPU wait when Wayland ring holds the slot.
-                            let async_timeline = timeline_active && matches!(&cap, ActiveCapture::Wayland(_));
-                            if async_timeline {
-                                pending_timeline_ready = Some(vk.last_timeline_value());
-                                if let ActiveCapture::Wayland(w) = &mut *cap
-                                    && let Some(delay) = w.next_copy_delay()
-                                    && delay.is_zero()
-                                {
-                                    if let Some(other) = other_vk {
-                                        other.wait_convert()?;
-                                    }
-                                    w.kick_next_copy()?;
+                                let dlen = (doff as usize)
+                                    .saturating_add((dstride as usize).saturating_mul(f.height as usize));
+                                let rc = unsafe {
+                                    pico_nvenc_ada_convert_dmabuf(
+                                        enc.0,
+                                        dfd,
+                                        dlen,
+                                        doff,
+                                        vk_dst_w,
+                                        f.width,
+                                        f.height,
+                                        dstride,
+                                        self.transform,
+                                        u32::from(rgb) | (u32::from(limited) << 1),
+                                        u32::from(inverted),
+                                        target_slot as u32,
+                                    )
+                                };
+                                if rc < 0 {
+                                    bail!("Ada PTX linear DMA-BUF conversion failed rc={rc}");
                                 }
-                            } else {
+                                if rc == 0 {
+                                    return Ok(false);
+                                }
+                                ada_frames += 1;
+                                if rc == 2 { ada_graph_frames += 1; }
+                                if rc == 3 { ada_scaled_frames += 1; }
+                                if !ada_logged {
+                                    ada_logged = true;
+                                    info!(%output, graph = rc == 2, scaled = rc == 3, transform = self.transform, "Ada SM 8.9 PTX linear DMA-BUF converter active");
+                                }
                                 pending_timeline_ready = None;
-                                wait_convert_and_pump(vk, cap)?;
+                                Ok(true)
+                            };
+                            let converted_dmabuf_ada = if prefer_ada_dmabuf {
+                                try_ada_dmabuf(&frame)?
+                            } else {
+                                false
+                            };
+                            if !converted_dmabuf_ada {
+                                let mut key = Vec::with_capacity(plane_count);
+                                let mut raw_planes = Vec::with_capacity(plane_count);
+                                for p in 0..plane_count {
+                                    let (pfd, pstride, poff) = if frame.num_planes >= 1 {
+                                        (frame.plane_fds[p], frame.plane_strides[p], frame.plane_offsets[p])
+                                    } else {
+                                        (frame.fd, frame.stride, frame.offset)
+                                    };
+                                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                                    if unsafe { libc::fstat(pfd, &mut st) } != 0 { bail!("{}", crate::i18n::tr("DMA-BUF fstat failed", "DMA-BUF fstat 调用失败")); }
+                                    key.push((st.st_dev, st.st_ino, poff));
+                                    raw_planes.push((unsafe { BorrowedFd::borrow_raw(pfd) }, pstride, poff));
+                                }
+                                let slot_res = if let Some(&slot) = imported.get(&key) {
+                                    Ok(slot)
+                                } else {
+                                    if imported.len() >= 8 { bail!("{}", crate::i18n::tr("PipeWire DMA-BUF pool changed", "PipeWire DMA-BUF 缓冲池已变更")); }
+                                    vk.add_dmabuf_slot_planes(&raw_planes, frame.width, frame.height,
+                                        frame.modifier, fmt)
+                                        .map(|slot| { imported.insert(key, slot); slot })
+                                };
+                                let slot = match slot_res {
+                                    Ok(s) => s,
+                                    Err(e) if ada_dmabuf_eligible && try_ada_dmabuf(&frame)? => {
+                                        debug!(%output, err = %e, "Vulkan DMA-BUF import failed; used Ada PTX linear DMA-BUF fallback");
+                                        continue;
+                                    }
+                                    Err(e) => return Err(e),
+                                };
+                                // Only upright 1:1 DMA-BUFs use buffer damage directly.
+                                let groups = if partial_damage && self.transform == 0 && !inverted
+                                    && frame.width == vk.dst_w && frame.height == vk.dst_h
+                                    && let ActiveCapture::Wayland(w) = &*cap {
+                                    let rect = if color_changed { None } else { w.damage_rect() };
+                                    surfaces.plan(target_slot, rect, vk.dst_w, vk.dst_h, vk.padded_w, convert_start)
+                                } else {
+                                    surfaces = SurfaceDamage::default();
+                                    None
+                                };
+                                if groups.is_some() { partial_frames += 1; }
+                                vk.submit_dmabuf(slot, self.transform, inverted, swap, groups)?;
+                                // PipeWire releases its buffer immediately at the end of this loop
+                                // iteration, so only skip CPU wait when Wayland ring holds the slot.
+                                let async_timeline = timeline_active && matches!(&cap, ActiveCapture::Wayland(_));
+                                if async_timeline {
+                                    pending_timeline_ready = Some(vk.last_timeline_value());
+                                    if let ActiveCapture::Wayland(w) = &mut *cap
+                                        && let Some(delay) = w.next_copy_delay()
+                                        && delay.is_zero()
+                                    {
+                                        if let Some(other) = other_vk {
+                                            other.wait_convert()?;
+                                        }
+                                        w.kick_next_copy()?;
+                                    }
+                                } else {
+                                    pending_timeline_ready = None;
+                                    wait_convert_and_pump(vk, cap)?;
+                                }
                             }
                         } else {
                             if frame.pixels.is_null() { bail!("{}", crate::i18n::tr("null PipeWire buffer", "PipeWire 缓冲区为空")); }
@@ -1162,6 +1242,7 @@ impl Worker {
             last_encode = Instant::now();
             self.frame_index = self.frame_index.wrapping_add(1);
             let packet_bytes = pkt.len() as u64;
+            self.sender.record_desktop_encode_us(channel, encode_elapsed.min(u128::from(u64::MAX)) as u64);
             let accepted = self.sender.try_send_native_desktop_frame(channel, pkt, keyframe, effective_fps);
             need_idr = !accepted;
             dirty = false;
@@ -1914,7 +1995,8 @@ mod live_bench_tests {
             }
         }
         let fps_out = f64::from(frames) / t0.elapsed().as_secs_f64();
-        eprintln!("1080p HEVC DMA-BUF timeline zero-wait: {fps_out:.1} FPS");
+        let io_streams = unsafe { pico_nvenc_io_streams_bound(enc.0) != 0 };
+        eprintln!("1080p HEVC DMA-BUF timeline zero-wait: {fps_out:.1} FPS (io_streams_bound={io_streams})");
         anyhow::ensure!(fps_out >= 120.0, "timeline path too slow: {fps_out:.1}");
         Ok(())
     }

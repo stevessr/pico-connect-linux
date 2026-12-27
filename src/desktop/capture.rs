@@ -104,20 +104,45 @@ pub(super) fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u
 /// Native NVENC lends its access unit until the next encode. Copy it directly
 /// into the final packet instead of allocating a second intermediate Bytes.
 pub(super) fn package_desktop_au_slice(package_type: VideoPacketFormat, frame_index: u32, au: &[u8]) -> Bytes {
+    package_desktop_au_slice_timed(package_type, frame_index, au, 0)
+}
+
+/// Same as [`package_desktop_au_slice`], stamping measured encode duration (`encode_us`)
+/// into the packet header timing stats when non-zero.
+pub(super) fn package_desktop_au_slice_timed(
+    package_type: VideoPacketFormat,
+    frame_index: u32,
+    au: &[u8],
+    encode_us: u64,
+) -> Bytes {
+    let encode_ms = if encode_us > 0 {
+        encode_us.div_ceil(1000).min(u64::from(u32::MAX))
+    } else {
+        0
+    };
     match package_type.kind {
         PackageType::KDynamicExtension => {
-            // No tracked pose or capture/encode timestamp is available here for a
-            // desktop AU. On 10.6.7 don't substitute a PC epoch for HMD time.
-            let (t_ns, t_ms) = if package_type.legacy_dynamic { (0, 0) } else { (now_ns(), now_ms()) };
+            // On 10.6.7 don't substitute a PC epoch for HMD time.
+            let (capture_start_ns, start_ms, finish_ms) = if package_type.legacy_dynamic {
+                (0, 0, 0)
+            } else {
+                let finish_ns = now_ns();
+                let finish_ms = now_ms();
+                let start_ms = finish_ms.saturating_sub(encode_ms as i64);
+                let capture_start_ns = finish_ns.saturating_sub(
+                    encode_us.saturating_mul(1000).min(i64::MAX as u64) as i64,
+                );
+                (capture_start_ns, start_ms, finish_ms)
+            };
             let exts = [
                 DynamicExtension::TimeStatics {
-                    pose_generated_timestamp_ns: t_ns,
-                    capture_start_timestamp_ns: t_ns,
+                    pose_generated_timestamp_ns: capture_start_ns,
+                    capture_start_timestamp_ns: capture_start_ns,
                     present_time_cost_ns: 0,
                 },
                 DynamicExtension::CodecInfo {
-                    start_timestamp_ms: t_ms,
-                    finish_timestamp_ms: t_ms,
+                    start_timestamp_ms: start_ms,
+                    finish_timestamp_ms: finish_ms,
                 },
             ];
             package_type.serialize_extensions(frame_index, &exts, au)
@@ -129,9 +154,9 @@ pub(super) fn package_desktop_au_slice(package_type: VideoPacketFormat, frame_in
             // (~1.79e18 ns) or 0 stats here, or frames look expired / trigger invalid stats.
             let (timestamp_ns, stat_encode_start, stat_encode_finish) =
                 if package_type.legacy_dynamic {
-                    (0, 1, 1)
+                    (0, 1, (encode_ms as u32).max(1))
                 } else {
-                    (now_ns(), 0, 0)
+                    (now_ns(), 0, encode_ms as u32)
                 };
             let hdr = PicoDynamicHeader {
                 frame_index,
@@ -3587,6 +3612,35 @@ mod direct_screencopy_tests {
         }
         let raw = VideoPacketFormat { kind: PackageType::KRaw, legacy_dynamic: true };
         assert_eq!(package_desktop_au(raw, 42, au.clone()).as_ptr(), au.as_ptr());
+    }
+
+    #[test]
+    fn package_desktop_au_slice_timed_records_encode_ms() {
+        use crate::media::dynamic_packet::{DynamicExtension, PicoDynamicHeader, parse_dynamic_extension_packet};
+        let au = [0, 0, 0, 1, 0x40, 1];
+        let ext_pkt = package_desktop_au_slice_timed(
+            VideoPacketFormat { kind: PackageType::KDynamicExtension, legacy_dynamic: false },
+            7,
+            &au,
+            2_500,
+        );
+        let (_, exts, _) = parse_dynamic_extension_packet(&ext_pkt).unwrap();
+        let codec_info = exts.iter().find_map(|e| match e {
+            DynamicExtension::CodecInfo { start_timestamp_ms, finish_timestamp_ms } => {
+                Some((start_timestamp_ms, finish_timestamp_ms))
+            }
+            _ => None,
+        }).unwrap();
+        assert_eq!(codec_info.1.saturating_sub(*codec_info.0), 3);
+
+        let dyn_pkt = package_desktop_au_slice_timed(
+            VideoPacketFormat { kind: PackageType::KDynamic, legacy_dynamic: false },
+            8,
+            &au,
+            1_800,
+        );
+        let (hdr, _) = PicoDynamicHeader::parse_versioned(&dyn_pkt, false).unwrap();
+        assert_eq!(hdr.stat_encode_finish, 2);
     }
 
     #[test]

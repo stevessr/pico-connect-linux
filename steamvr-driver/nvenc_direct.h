@@ -382,6 +382,30 @@ public:
         return true;
     }
 
+    bool BindIoCudaStreams() {
+        if (io_streams_bound_) return true;
+        if (const char* env = std::getenv("PICO_NVENC_IO_STREAMS")) {
+            if (std::strcmp(env, "0") == 0) return false;
+        }
+        if (!timeline_stream_ || !nv_fns_.nvEncSetIOCudaStreams) return false;
+        const int n_eyes = desktop_pitch_ ? 1 : 2;
+        for (int i = 0; i < n_eyes; ++i) {
+            if (!eyes_[i].encoder) return false;
+            if (nv_fns_.nvEncSetIOCudaStreams(eyes_[i].encoder, &timeline_stream_, &timeline_stream_) != NV_ENC_SUCCESS) {
+                for (int j = 0; j < i; ++j) {
+                    if (eyes_[j].encoder) {
+                        (void)nv_fns_.nvEncSetIOCudaStreams(eyes_[j].encoder, nullptr, nullptr);
+                    }
+                }
+                return false;
+            }
+        }
+        io_streams_bound_ = true;
+        return true;
+    }
+
+    bool IoCudaStreamsBound() const { return io_streams_bound_; }
+
     // Import timeline semaphores in the encoder's existing CUDA context.
     // CUDA takes ownership of fd on successful import.
     bool ImportStereoTimeline(unsigned slot,int& fd) {
@@ -395,7 +419,7 @@ public:
         if(timeline_import_&&timeline_wait_&&timeline_signal_&&timeline_destroy_&&timeline_sync_) {
             TimelineHandleDesc desc{};desc.type=kTimelineFdType;desc.handle.fd=fd;
             ok=timeline_import_(&stereo_timeline_[slot],&desc)==CUDA_SUCCESS;
-            if(ok){fd=-1;(void)EnsureTimelineStream();}else stereo_timeline_[slot]=nullptr;
+            if(ok){fd=-1;if(EnsureTimelineStream())(void)BindIoCudaStreams();}else stereo_timeline_[slot]=nullptr;
         }
         PopCtx();return ok;
     }
@@ -403,10 +427,8 @@ public:
         if(slot>1||!value||!stereo_timeline_[slot]||!PushCtx())return false;
         TimelineWaitParams params{};params.params.value=value;
         void* stream=EnsureTimelineStream()?timeline_stream_:nullptr;
-        // NVENC is a separate engine, not an ordinary CUDA stream kernel.
-        // Complete the wait on a dedicated non-blocking stream before mapping/submitting.
         bool ok=timeline_wait_(&stereo_timeline_[slot],&params,1,stream)==CUDA_SUCCESS;
-        if(ok)ok=timeline_sync_(stream)==CUDA_SUCCESS;
+        if(ok && !io_streams_bound_)ok=timeline_sync_(stream)==CUDA_SUCCESS;
         PopCtx();return ok;
     }
     bool SignalStereoTimeline(unsigned slot,uint64_t value) {
@@ -436,7 +458,7 @@ public:
             ok = timeline_import_(&stereo_timeline_[slot], &desc) == CUDA_SUCCESS;
             if (ok) {
                 fd = -1;
-                (void)EnsureTimelineStream();
+                if (EnsureTimelineStream()) (void)BindIoCudaStreams();
             } else {
                 stereo_timeline_[slot] = nullptr;
             }
@@ -459,11 +481,11 @@ public:
         void* sem = stereo_timeline_[slot];
         void* stream = (sem && EnsureTimelineStream()) ? timeline_stream_ : nullptr;
         bool ok = true;
-        if (wait_val > 0 && sem && timeline_wait_ && timeline_sync_) {
+        if (wait_val > 0 && sem && timeline_wait_ && (io_streams_bound_ || timeline_sync_)) {
             TimelineWaitParams params{};
             params.params.value = wait_val;
             ok = timeline_wait_(&sem, &params, 1, stream) == CUDA_SUCCESS &&
-                 timeline_sync_(stream) == CUDA_SUCCESS;
+                 (io_streams_bound_ || timeline_sync_(stream) == CUDA_SUCCESS);
         }
         PendingEye pending{};
         LockedEye locked{};
@@ -672,6 +694,7 @@ public:
         intra_refresh_active_ = false;
         temporal_aq_active_ = false;
         active_slices_ = 1;
+        io_streams_bound_ = false;
     }
 
     bool IntraRefreshActive() const { return intra_refresh_active_; }
@@ -1214,6 +1237,7 @@ private:
     bool intra_refresh_active_ = false;
     bool temporal_aq_active_ = false;
     uint32_t active_slices_ = 1;
+    bool io_streams_bound_ = false;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     uint32_t fps_ = 0;

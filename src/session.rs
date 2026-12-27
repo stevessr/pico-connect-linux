@@ -1767,6 +1767,26 @@ impl PeerSession {
                 (format!("Video channel {ch}"), None)
             };
             let mut report = VideoStreamStatisticData { description: description.into_bytes(), frame_rate: fps, bitrate_kbps: kbps, ..Default::default() };
+            let encode_us = self.sender.desktop_encode_us(ch);
+            if encode_us > 0 {
+                report.encode_time_cost = encode_us.div_ceil(1000) as i64;
+            }
+            let transport_ms = self
+                .sender
+                .video_network_feedback(&[ch])
+                .and_then(|f| (f.link.rtt_us > 0).then(|| (f.link.rtt_us / 2).div_ceil(1000) as i64))
+                .or_else(|| {
+                    self.sender
+                        .usb_video_feedback()
+                        .and_then(|f| (f.last_write_us > 0).then(|| f.last_write_us.div_ceil(1000) as i64))
+                })
+                .unwrap_or(0);
+            if transport_ms > 0 {
+                report.transport_delay = transport_ms;
+            }
+            if report.encode_time_cost > 0 || report.transport_delay > 0 {
+                report.total_delay = report.encode_time_cost + report.transport_delay;
+            }
             apply_stream_codec_statistics(&mut report, codec);
             reports.push(report);
         }
@@ -1775,9 +1795,9 @@ impl PeerSession {
         let mut devices = desktop_encoders.iter().filter_map(|e| e.device.label.as_deref()).collect::<Vec<_>>();
         devices.sort_unstable();
         devices.dedup();
-        let has_nvenc = desktop_encoders.iter().any(|e| e.device.backend == EncoderBackend::Nvenc);
+        let has_nvidia_encoder = desktop_encoders.iter().any(|e| e.device.is_nvidia());
         let desktop_active = !self.active_desktop.is_empty();
-        let encoder_nvml = gpu.as_ref().filter(|_| !desktop_active || has_nvenc);
+        let encoder_nvml = gpu.as_ref().filter(|_| !desktop_active || has_nvidia_encoder);
         let payload = UpdateStreamingStatisticsEvent {
             timestamp_ms: now_ms(),
             auto_bitrate: self.cfg.auto_bitrate,
@@ -6284,10 +6304,17 @@ impl PeerSession {
     }
 
     fn resolve_display_encoder(&self, physical_output: Option<&str>) -> (EncoderBackend, Option<String>) {
+        let use_smart = std::env::var_os("PICO_SMART_GPU_ROUTING").is_none_or(|v| v != "0");
         resolve_display_encoder_with(
             &self.cfg,
             physical_output,
-            crate::media::gpu::nearest_display_selection,
+            move |name| {
+                if use_smart {
+                    crate::media::gpu::smart_desktop_selection(name)
+                } else {
+                    crate::media::gpu::nearest_display_selection(name)
+                }
+            },
         )
     }
 
@@ -7434,7 +7461,7 @@ impl PeerSession {
             Arc::clone(&self.audio_paused),
             speaker,
         );
-        spawn_audio_receiver(pending.mic_rx, mic);
+        spawn_audio_receiver(pending.mic_rx, mic, self.sender.is_usb());
         self.active_audio = Some(ActiveAudio {
             speaker_route,
             mic_route,

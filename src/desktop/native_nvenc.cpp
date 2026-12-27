@@ -548,6 +548,10 @@ uint32_t pico_nvenc_active_slices(void* ptr) noexcept {
     try { return ptr ? static_cast<DesktopEncoder*>(ptr)->encoder.ActiveSlices() : 1u; }
     catch (...) { return 1u; }
 }
+int pico_nvenc_io_streams_bound(void* ptr) noexcept {
+    try { return ptr && static_cast<DesktopEncoder*>(ptr)->encoder.IoCudaStreamsBound() ? 1 : 0; }
+    catch (...) { return 0; }
+}
 int pico_nvenc_frame(void* ptr, int idr, const uint8_t** data, size_t* len) noexcept {
     try {
         auto* d = static_cast<DesktopEncoder*>(ptr);

@@ -38,6 +38,13 @@ const USB_OUT_INFLIGHT: usize = 4;
 const USB_BULK_CHUNK_SS: usize = 128 * 1024;
 const USB_OUT_INFLIGHT_SS: usize = 6;
 
+fn usb_in_concurrent(speed: UsbLinkSpeed) -> usize {
+    match speed {
+        UsbLinkSpeed::SuperSpeed => 16,
+        _ => 8,
+    }
+}
+
 fn usb_out_tuning(speed: UsbLinkSpeed) -> (usize, usize) {
     let (mut chunk, mut inflight) = match speed {
         UsbLinkSpeed::SuperSpeed => (USB_BULK_CHUNK_SS, USB_OUT_INFLIGHT_SS),
@@ -288,6 +295,7 @@ fn open_pico_usb_bulk(
     let rx_buf_size = (ep_in_mps.max(512) * 4).clamp(2048, 16384);
     let usb_speed = classify_usb_speed(dev_info.speed(), ep_out_mps);
     let (usb_chunk, usb_inflight) = usb_out_tuning(usb_speed);
+    let usb_in_depth = usb_in_concurrent(usb_speed);
 
     let interface = device.claim_interface(iface_num)?;
     // In DP desktop mode (2d40:00cb) the HMD only runs the permission handshake and then
@@ -570,11 +578,9 @@ fn open_pico_usb_bulk(
     let label_in = label.clone();
     let mut stop_in = stop_rx;
     tokio::spawn(async move {
-        const USB_IN_CONCURRENT: usize = 8;
-
         let mut dec = PacketDecoder::new();
         let mut in_queue = interface.bulk_in_queue(ep_in);
-        for _ in 0..USB_IN_CONCURRENT {
+        for _ in 0..usb_in_depth {
             in_queue.submit(RequestBuffer::new(rx_buf_size));
         }
 
@@ -737,7 +743,7 @@ fn open_pico_usb_bulk(
                             warn!(device = %label_in, err = %e, "{}", crate::i18n::tr("USB bulk IN fast clear_halt failed", "USB bulk IN 快速 clear_halt 失败"));
                             break;
                         }
-                        for _ in 0..USB_IN_CONCURRENT {
+                        for _ in 0..usb_in_depth {
                             in_queue.submit(RequestBuffer::new(rx_buf_size));
                         }
                     }
@@ -817,7 +823,7 @@ fn open_pico_usb_bulk(
                                 warn!(device = %label_in, err = %e, "{}", crate::i18n::tr("USB bulk IN clear_halt failed", "USB bulk IN clear_halt 失败"));
                                 break;
                             }
-                            for _ in 0..USB_IN_CONCURRENT {
+                            for _ in 0..usb_in_depth {
                                 in_queue.submit(RequestBuffer::new(rx_buf_size));
                             }
                         }
@@ -875,6 +881,9 @@ mod tests {
         assert_eq!(usb_out_tuning(UsbLinkSpeed::HighSpeed), (USB_BULK_CHUNK, USB_OUT_INFLIGHT));
         assert_eq!(usb_out_tuning(UsbLinkSpeed::Unknown), (USB_BULK_CHUNK, USB_OUT_INFLIGHT));
         assert_eq!(usb_out_tuning(UsbLinkSpeed::SuperSpeed), (USB_BULK_CHUNK_SS, USB_OUT_INFLIGHT_SS));
+        assert_eq!(usb_in_concurrent(UsbLinkSpeed::SuperSpeed), 16);
+        assert_eq!(usb_in_concurrent(UsbLinkSpeed::HighSpeed), 8);
+        assert_eq!(usb_in_concurrent(UsbLinkSpeed::Unknown), 8);
     }
 
     #[test]

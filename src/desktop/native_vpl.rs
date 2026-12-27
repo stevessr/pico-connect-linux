@@ -1,7 +1,7 @@
 //! Wayland DMA-BUF -> VA VPP -> direct Intel oneVPL (`libvpl.so.2` via dlopen).
 //! Bypasses `libavcodec` completely for desktop and SteamVR streaming.
 use super::{
-    capture::package_desktop_au_slice,
+    capture::package_desktop_au_slice_timed,
     native_screencopy::{Capture, OutputUnavailable, QsvFrame},
 };
 use crate::{
@@ -651,7 +651,7 @@ pub(super) fn run_pipewire(
         while keyframe.try_recv().is_ok() { need_idr = true; }
         let rc = unsafe { pico_pw_next(cap.0, 15, &mut frame) };
         ensure!(rc >= 0, "native PipeWire capture failed");
-        let encoded = if rc > 0 {
+        let (encoded, encode_us) = if rc > 0 {
             if frame.fd < 0 {
                 unsafe { pico_pw_release(cap.0) };
                 anyhow::bail!("PipeWire did not negotiate DMA-BUF");
@@ -686,6 +686,7 @@ pub(super) fn run_pipewire(
                 s
             };
             let mut err = [0 as c_char; 256];
+            let enc_t0 = Instant::now();
             let surf = unsafe { pico_vpl_vpp(encoder.raw, slot as i32, err.as_mut_ptr()) };
             if surf.is_null() {
                 unsafe { pico_pw_release(cap.0) };
@@ -697,14 +698,18 @@ pub(super) fn run_pipewire(
             unsafe { pico_pw_release(cap.0) };
             ensure!(sub >= 0, "{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
             sync_res?;
-            if sub == 0 { None } else { encoder.collect()? }
+            let res = if sub == 0 { None } else { encoder.collect()? };
+            (res, enc_t0.elapsed().as_micros().max(1) as u64)
         } else if started && (need_idr || last_encode.elapsed() >= heartbeat) {
-            encoder.encode_packet(None, need_idr)?
-        } else { None };
+            let enc_t0 = Instant::now();
+            let res = encoder.encode_packet(None, need_idr)?;
+            (res, enc_t0.elapsed().as_micros().max(1) as u64)
+        } else { (None, 0) };
         if let Some((_, au)) = encoded {
             let is_key = is_desktop_keyframe_au(cfg.codec, au);
-            let pkt = package_desktop_au_slice(package, *index, au);
+            let pkt = package_desktop_au_slice_timed(package, *index, au, encode_us);
             *index = index.wrapping_add(1);
+            sender.record_desktop_encode_us(ch, encode_us);
             let ok = sender.try_send_native_desktop_frame(ch, pkt, is_key, cfg.fps);
             if ok { started = true; need_idr = false; last_encode = Instant::now(); }
             else { need_idr = true; }
@@ -842,13 +847,15 @@ fn stream(
 
     let emit_au = |au: &[u8],
                        ch: u8,
+                       encode_us: u64,
                        index: &mut u32,
                        started: &mut bool,
                        need_idr: &mut bool,
                        last_encode: &mut Instant| {
         let key = is_desktop_keyframe_au(cfg.codec, au);
-        let pkt = package_desktop_au_slice(package, *index, au);
+        let pkt = package_desktop_au_slice_timed(package, *index, au, encode_us);
         *index = index.wrapping_add(1);
+        sender.record_desktop_encode_us(ch, encode_us);
         let accepted = sender.try_send_native_desktop_frame(ch, pkt, key, cfg.fps);
         if accepted {
             *started = true;
@@ -882,15 +889,19 @@ fn stream(
             };
             let fresh = cap.next_qsv(timeout_ms)?;
             if let Some(frame) = fresh.as_ref() {
+                let enc_t0 = Instant::now();
                 if encoder.inflight() >= 2
                     && let Some((_, au)) = encoder.collect()?
                 {
-                    emit_au(au, ch, index, &mut started, &mut need_idr, &mut last_encode);
+                    let us = enc_t0.elapsed().as_micros().max(1) as u64;
+                    emit_au(au, ch, us, index, &mut started, &mut need_idr, &mut last_encode);
                 }
                 let _ = encoder.submit(Some(frame), need_idr)?;
             } else if encoder.inflight() > 0 {
+                let enc_t0 = Instant::now();
                 if let Some((_, au)) = encoder.collect()? {
-                    emit_au(au, ch, index, &mut started, &mut need_idr, &mut last_encode);
+                    let us = enc_t0.elapsed().as_micros().max(1) as u64;
+                    emit_au(au, ch, us, index, &mut started, &mut need_idr, &mut last_encode);
                 }
             } else if started && (need_idr || last_encode.elapsed() >= heartbeat) {
                 let _ = encoder.submit(None, need_idr)?;
@@ -899,6 +910,7 @@ fn stream(
             let slot = cap.next_slot();
             encoder.sync_slot(slot)?;
             let fresh = cap.next_qsv(frame_interval.as_millis().clamp(1, 50) as i32)?;
+            let enc_t0 = Instant::now();
             let encoded = if let Some(frame) = fresh.as_ref() {
                 encoder.encode_packet(Some(frame), need_idr)?
             } else if started && (need_idr || last_encode.elapsed() >= heartbeat) {
@@ -906,15 +918,18 @@ fn stream(
             } else {
                 None
             };
+            let us = enc_t0.elapsed().as_micros().max(1) as u64;
             if let Some((_, au)) = encoded {
-                emit_au(au, ch, index, &mut started, &mut need_idr, &mut last_encode);
+                emit_au(au, ch, us, index, &mut started, &mut need_idr, &mut last_encode);
             }
         }
     }
     while encoder.inflight() > 0 {
         let ch = channel.load(Ordering::Acquire);
+        let enc_t0 = Instant::now();
         if let Some((_, au)) = encoder.collect()? {
-            emit_au(au, ch, index, &mut started, &mut need_idr, &mut last_encode);
+            let us = enc_t0.elapsed().as_micros().max(1) as u64;
+            emit_au(au, ch, us, index, &mut started, &mut need_idr, &mut last_encode);
         }
     }
     Ok(())

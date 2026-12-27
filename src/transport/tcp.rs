@@ -859,6 +859,7 @@ pub struct PeerSender {
     usb_feedback: Option<Arc<UsbLinkFeedback>>,
     resync_rx: Option<watch::Receiver<u64>>,
     video_counters: Arc<[(AtomicU64, AtomicU64); 256]>,
+    desktop_encode_us: Arc<[AtomicU64; 256]>,
     // Local desktop benchmark sink only. Its dummy channels are disconnected.
     pub(crate) benchmark_origin: Option<(u32, u32)>,
     desktop_observation: Option<DesktopEncoderObservation>,
@@ -891,6 +892,7 @@ impl PeerSender {
             desktop_observation: None,
             desktop_encoder: None,
             video_counters: Arc::new(std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0)))),
+            desktop_encode_us: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
         }
     }
 
@@ -928,6 +930,7 @@ impl PeerSender {
             desktop_observation: None,
             desktop_encoder: None,
             video_counters: Arc::new(std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0)))),
+            desktop_encode_us: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
         }
     }
 
@@ -991,6 +994,24 @@ impl PeerSender {
             o.begin(crate::media::gpu::desktop_encoder_device(backend, device))
         });
         sender
+    }
+
+    pub(crate) fn record_desktop_encode_us(&self, channel: u8, encode_us: u64) {
+        if encode_us == 0 {
+            return;
+        }
+        let slot = &self.desktop_encode_us[channel as usize];
+        let prev = slot.load(Ordering::Relaxed);
+        let next = if prev == 0 {
+            encode_us
+        } else {
+            (prev.saturating_mul(3).saturating_add(encode_us)) / 4
+        };
+        slot.store(next, Ordering::Relaxed);
+    }
+
+    pub(crate) fn desktop_encode_us(&self, channel: u8) -> u64 {
+        self.desktop_encode_us[channel as usize].load(Ordering::Relaxed)
     }
 
     pub(crate) fn video_network_feedback(&self, channels: &[u8]) -> Option<VideoNetworkFeedback> {
@@ -1831,7 +1852,7 @@ async fn run_writer_half(
     let speaker = Arc::clone(&ctrl_rx.speaker);
     let mut last_audio_write: Option<Instant> = None;
     loop {
-        let (pkt, video_since, audio_since) = tokio::select! {
+        let (pkt, mate_pkt, video_since, audio_since) = tokio::select! {
             biased;
             res = cancel_rx.changed() => {
                 if res.is_err() || *cancel_rx.borrow() {
@@ -1840,7 +1861,7 @@ async fn run_writer_half(
                 continue;
             }
             c = ctrl_rx.recv_timed() => match c {
-                Some((p, at)) => (p, None, at),
+                Some((p, at)) => (p, None, None, at),
                 None => {
                     session_closed = true;
                     break;
@@ -1854,7 +1875,7 @@ async fn run_writer_half(
                 // Keep stereo ordering; let ready RPC/PCM run while waiting
                 // for the mate's socket, but never drop an already-started pair.
                 let (pkt, since) = pending_eye.take().unwrap();
-                (pkt, Some(since), None)
+                (pkt, None, Some(since), None)
             }
             // Never replay missed samples in a burst after a blocked socket write.
             _ = tcp_tick.tick() => {
@@ -1935,8 +1956,7 @@ async fn run_writer_half(
                         }
                         continue;
                     }
-                    pending_eye = q.mate.map(|mate| (mate, q.enqueued_at));
-                    (q.pkt, Some(q.enqueued_at), None)
+                    (q.pkt, q.mate, Some(q.enqueued_at), None)
                 }
                 Ok(None) => {
                     session_closed = true;
@@ -1953,29 +1973,60 @@ async fn run_writer_half(
             Ok(header) => header,
             Err(e) => {
                 warn!(peer = %peer_addr, err = %e, "{}", crate::i18n::tr("encode error", "编码错误"));
+                if let (Some(mate), Some(since)) = (mate_pkt, video_since) {
+                    pending_eye = Some((mate, since));
+                }
                 continue;
             }
         };
-        // Tokio advances both slices across short writes. Keep one writer for
-        // the complete packet; don't copy a full AU into a second framing buffer.
-        let mut frame = Buf::chain(header.as_slice(), pkt.payload.as_ref());
-        trace!(
-            peer = %peer_addr,
-            channel = pkt.channel,
-            len = pkt.payload.len(),
-            "{}", crate::i18n::tr("TCP TX", "TCP 发送")
-        );
-
+        let mate_header = match mate_pkt.as_ref() {
+            Some(mate) => match packet_header(mate.channel, mate.payload.len()) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    warn!(peer = %peer_addr, err = %e, "{}", crate::i18n::tr("stereo mate encode error", "双目配对帧编码错误"));
+                    None
+                }
+            },
+            None => None,
+        };
         let write_started = video_since.or(audio_since).map(|_| Instant::now());
-        let write_res = tokio::select! {
-            biased;
-            _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
-                // Never treat a false watch update as a completed partial
-                // frame. Only actual cancellation/close can abandon it.
-                debug!(peer = %peer_addr, "{}", crate::i18n::tr("[reconnect-diag] cancelled in-flight TCP write", "[reconnect-diag] 已取消进行中的 TCP 写入"));
-                break;
+        // Coalesce single packet (or stereo pair: hdr1 + eye1 + hdr2 + eye2) into
+        // one writev syscall without copying payloads into a staging buffer.
+        let write_res = if let (Some(mate), Some(mhdr)) = (mate_pkt.as_ref(), mate_header.as_ref()) {
+            let mut frame = Buf::chain(
+                Buf::chain(header.as_slice(), pkt.payload.as_ref()),
+                Buf::chain(mhdr.as_slice(), mate.payload.as_ref()),
+            );
+            trace!(
+                peer = %peer_addr,
+                ch_l = pkt.channel, len_l = pkt.payload.len(),
+                ch_r = mate.channel, len_r = mate.payload.len(),
+                "TCP TX stereo pair writev"
+            );
+            tokio::select! {
+                biased;
+                _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
+                    debug!(peer = %peer_addr, "{}", crate::i18n::tr("[reconnect-diag] cancelled in-flight TCP write", "[reconnect-diag] 已取消进行中的 TCP 写入"));
+                    break;
+                }
+                res = writer.write_all_buf(&mut frame) => res,
             }
-            res = writer.write_all_buf(&mut frame) => res,
+        } else {
+            let mut frame = Buf::chain(header.as_slice(), pkt.payload.as_ref());
+            trace!(
+                peer = %peer_addr,
+                channel = pkt.channel,
+                len = pkt.payload.len(),
+                "{}", crate::i18n::tr("TCP TX", "TCP 发送")
+            );
+            tokio::select! {
+                biased;
+                _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
+                    debug!(peer = %peer_addr, "{}", crate::i18n::tr("[reconnect-diag] cancelled in-flight TCP write", "[reconnect-diag] 已取消进行中的 TCP 写入"));
+                    break;
+                }
+                res = writer.write_all_buf(&mut frame) => res,
+            }
         };
         if let Err(e) = write_res {
             debug!(peer = %peer_addr, "{}", crate::tr_fmt!("TCP write error: {e}", "TCP 写入错误：{e}"));
@@ -2011,6 +2062,13 @@ async fn run_writer_half(
                     unsent_bytes = tcp_unsent_bytes(raw_fd), "video socket write completed");
             }
             last_video_write[channel] = Some(completed);
+            if let (Some(mate), Some(_)) = (mate_pkt.as_ref(), mate_header.as_ref()) {
+                let mch = mate.channel as usize;
+                let mwin = &mut writes[mch];
+                mwin.frames += 1;
+                mwin.delayed += u32::from(since.elapsed() >= Duration::from_millis(15));
+                last_video_write[mch] = Some(completed);
+            }
         }
     }
 

@@ -97,6 +97,31 @@ pub struct DesktopEncoderDevice {
     pub label: Option<String>,
 }
 
+impl DesktopEncoderDevice {
+    /// True when the active encoder runs on an NVIDIA GPU (either `Nvenc` or `Vulkan` Video
+    /// targeting an NVIDIA adapter, both of which drive NVENC hardware measured by NVML).
+    pub fn is_nvidia(&self) -> bool {
+        match self.backend {
+            EncoderBackend::Nvenc => true,
+            EncoderBackend::Vulkan => {
+                if let Some(pci_id) = self.pci_id.as_deref()
+                    && let Ok(vendor) = fs::read_to_string(format!("/sys/bus/pci/devices/{pci_id}/vendor"))
+                    && vendor.trim().eq_ignore_ascii_case("0x10de")
+                {
+                    return true;
+                }
+                self.label.as_deref().is_some_and(|label| {
+                    let lower = label.to_ascii_lowercase();
+                    ["nvidia", "geforce", "rtx", "gtx", "quadro"]
+                        .iter()
+                        .any(|needle| lower.contains(needle))
+                })
+            }
+            _ => false,
+        }
+    }
+}
+
 pub(crate) fn desktop_encoder_device(backend: EncoderBackend, device: Option<&str>) -> DesktopEncoderDevice {
     let mut observed = DesktopEncoderDevice { backend, pci_id: None, label: None };
     if matches!(
@@ -128,6 +153,10 @@ pub(crate) fn desktop_encoder_device(backend: EncoderBackend, device: Option<&st
             let only = compatible.next();
             if compatible.next().is_none()
                 && fs::read_dir("/proc/driver/nvidia/gpus").is_ok_and(|d| d.count() == 1) { only } else { None }
+        }
+        None if backend == EncoderBackend::Vulkan => {
+            let only = compatible.next();
+            if compatible.next().is_none() { only } else { None }
         }
         None => None,
     };
@@ -613,5 +642,37 @@ mod tests {
         assert!(smart_desktop_selection_from_gpus(None, None, true).is_none());
         // Smoke check on current host.
         let _ = compositor_render_gpu();
+    }
+
+    #[test]
+    fn desktop_encoder_device_is_nvidia_covers_vulkan_video() {
+        let nv_enc = DesktopEncoderDevice {
+            backend: EncoderBackend::Nvenc,
+            pci_id: None,
+            label: None,
+        };
+        assert!(nv_enc.is_nvidia());
+
+        let nv_vk = DesktopEncoderDevice {
+            backend: EncoderBackend::Vulkan,
+            pci_id: None,
+            label: Some("NVIDIA GeForce RTX 4070 Laptop GPU".into()),
+        };
+        assert!(nv_vk.is_nvidia());
+
+        let intel_vk = DesktopEncoderDevice {
+            backend: EncoderBackend::Vulkan,
+            pci_id: None,
+            label: Some("Intel(R) UHD Graphics (ADL-S GT1)".into()),
+        };
+        assert!(!intel_vk.is_nvidia());
+
+        for backend in [EncoderBackend::Qsv, EncoderBackend::Vpl, EncoderBackend::Vaapi] {
+            assert!(!DesktopEncoderDevice {
+                backend,
+                pci_id: None,
+                label: Some("NVIDIA GeForce RTX 4070 Laptop GPU".into()),
+            }.is_nvidia());
+        }
     }
 }
