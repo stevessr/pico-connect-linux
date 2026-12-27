@@ -3442,6 +3442,13 @@ fn spawn_vr_stereo_streamer_at(
                                         pair_frame_index = pair_frame_index.wrapping_add(1).max(1);
                                         next
                                     };
+                                    if let Some(ref sfd) = df.sync_fd {
+                                        use std::os::fd::AsRawFd;
+                                        super::steamvr_bridge::import_dmabuf_write_sync_fd(
+                                            df.set.fds[df.slot].as_raw_fd(),
+                                            sfd.as_raw_fd(),
+                                        );
+                                    }
                                     let _ = left_raw_tx.try_send((
                                         shm_encoder::RawEyeFrame::Dmabuf {
                                             set: Arc::clone(&df.set),

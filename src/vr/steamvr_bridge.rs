@@ -34,6 +34,35 @@ pub const DMABUF_FRAME_MAGIC: u32 = 0x5044_4D46; // "PDMF"
 pub const DMABUF_ACK_MAGIC: u32 = 0x5044_4D41; // "PDMA"
 pub const DMABUF_PROTOCOL_VERSION: u32 = 1;
 pub const DMABUF_SLOTS: usize = 2;
+pub const DMABUF_INIT_FLAG_STACKED_NV12: u32 = 1 << 0;
+pub const DMABUF_INIT_FLAG_SYNC_FD: u32 = 1 << 1;
+pub const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
+
+/// Attach an explicit writer `sync_file` onto a DMA-BUF so Intel i915/xe waits
+/// GPU-to-GPU before reading. Falls back to a bounded CPU `poll()` if ioctl fails.
+#[cfg(any(native_qsv, native_vpl, test))]
+pub(crate) fn import_dmabuf_write_sync_fd(dmabuf_fd: std::os::fd::RawFd, sync_fd: std::os::fd::RawFd) {
+    const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: libc::c_ulong = 0x4008_6203;
+    const DMA_BUF_SYNC_WRITE: u32 = 2;
+    #[repr(C)]
+    struct DmaBufImportSyncFile {
+        flags: u32,
+        fd: i32,
+    }
+    let info = DmaBufImportSyncFile {
+        flags: DMA_BUF_SYNC_WRITE,
+        fd: sync_fd,
+    };
+    let rc = unsafe { libc::ioctl(dmabuf_fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &info) };
+    if rc != 0 {
+        let mut pfd = libc::pollfd {
+            fd: sync_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let _ = unsafe { libc::poll(&mut pfd, 1, 50) };
+    }
+}
 pub const SHM_MAX_W: usize = 16384;
 pub const SHM_MAX_H: usize = 8192;
 /// 256 MiB stereo RGBA8 frame slot (supports up to 5792x5792 per eye raw, plus GPU blit-downscale
@@ -804,6 +833,7 @@ pub(crate) struct DmabufSlotSet {
     pub width: u32,
     pub height: u32,
     pub drm_fourcc: u32,
+    pub flags: u32,
     pub modifier: u64,
     pub strides: [u32; DMABUF_SLOTS],
     pub sizes: [u32; DMABUF_SLOTS],
@@ -895,6 +925,7 @@ pub(crate) struct DmabufFrame {
     pub left_gaze: [f32; 2],
     pub right_gaze: [f32; 2],
     pub pose: Option<ShmFramePose>,
+    pub sync_fd: Option<Arc<std::os::fd::OwnedFd>>,
 }
 
 #[cfg(any(native_qsv, native_vpl, test))]
@@ -1151,19 +1182,32 @@ impl SteamVrDmabufReceiver {
                     let pkt: DmabufInitPacket =
                         unsafe { std::ptr::read_unaligned(payload.as_ptr().cast()) };
                     let rx_fd_count = rx_fds.len();
+                    let is_stacked_nv12 = pkt.drm_fourcc == DRM_FORMAT_NV12
+                        && (pkt.pad & DMABUF_INIT_FLAG_STACKED_NV12) != 0;
+                    let geometry_ok = if is_stacked_nv12 {
+                        let min_pitch = pkt.width / 2;
+                        let min_size = min_pitch as u64 * pkt.height as u64 * 3;
+                        pkt.strides.iter().all(|&s| s >= min_pitch)
+                            && pkt.sizes.iter().zip(pkt.strides.iter()).all(|(&sz, &st)| {
+                                sz as u64 >= st as u64 * pkt.height as u64 * 3 && sz as u64 >= min_size
+                            })
+                    } else {
+                        pkt.strides.iter().all(|&s| s >= pkt.width.saturating_mul(4))
+                    };
                     let valid = pkt.version == DMABUF_PROTOCOL_VERSION
                         && pkt.slot_count as usize == DMABUF_SLOTS
                         && pkt.width >= 8
                         && pkt.width % 2 == 0
                         && pkt.height >= 4
                         && rx_fd_count == DMABUF_SLOTS
-                        && pkt.strides.iter().all(|&s| s >= pkt.width.saturating_mul(4));
+                        && geometry_ok;
                     if valid && let Ok(fds) = <[OwnedFd; DMABUF_SLOTS]>::try_from(rx_fds) {
                         self.current_set = Some(Arc::new(DmabufSlotSet {
                             generation: pkt.generation,
                             width: pkt.width,
                             height: pkt.height,
                             drm_fourcc: pkt.drm_fourcc,
+                            flags: pkt.pad,
                             modifier: pkt.modifier,
                             strides: pkt.strides,
                             sizes: pkt.sizes,
@@ -1182,7 +1226,7 @@ impl SteamVrDmabufReceiver {
                     continue;
                 }
                 if magic == DMABUF_FRAME_MAGIC && n == std::mem::size_of::<DmabufFramePacket>() {
-                    drop(rx_fds);
+                    let sync_fd = rx_fds.into_iter().next().map(Arc::new);
                     let pkt: DmabufFramePacket =
                         unsafe { std::ptr::read_unaligned(payload.as_ptr().cast()) };
                     let Some(set) = self.current_set.as_ref() else {
@@ -1226,6 +1270,7 @@ impl SteamVrDmabufReceiver {
                         left_gaze: pkt.left_gaze,
                         right_gaze: pkt.right_gaze,
                         pose,
+                        sync_fd,
                     });
                 }
             }
@@ -1446,6 +1491,102 @@ mod tests {
         assert!(rx.poll_next(50).is_none());
         assert!(rx.was_rejected());
 
+        drop(rx);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn dmabuf_seqpacket_stacked_nv12_and_sync_fd_roundtrip() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let path = std::env::temp_dir().join(format!(
+            "pico-dmabuf-nv12-test-{}.sock",
+            uuid::Uuid::new_v4()
+        ));
+        let mut rx = SteamVrDmabufReceiver::bind(path.clone()).unwrap();
+        let client_raw = unsafe {
+            libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0)
+        };
+        assert!(client_raw >= 0);
+        let client = unsafe { OwnedFd::from_raw_fd(client_raw) };
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as u16;
+        let bytes = path.as_os_str().as_encoded_bytes();
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr.sun_path.as_mut_ptr().cast(), bytes.len());
+            assert_eq!(
+                libc::connect(
+                    client.as_raw_fd(),
+                    (&addr as *const libc::sockaddr_un).cast(),
+                    std::mem::size_of::<libc::sockaddr_un>() as u32
+                ),
+                0
+            );
+        }
+        let slot_fds = [0, 1].map(|_| unsafe {
+            OwnedFd::from_raw_fd(libc::memfd_create(c"pico-nv12-slot".as_ptr(), libc::MFD_CLOEXEC))
+        });
+        let init = DmabufInitPacket {
+            magic: DMABUF_INIT_MAGIC,
+            version: DMABUF_PROTOCOL_VERSION,
+            generation: 9,
+            slot_count: 2,
+            width: 256,
+            height: 64,
+            drm_fourcc: DRM_FORMAT_NV12,
+            pad: DMABUF_INIT_FLAG_STACKED_NV12 | DMABUF_INIT_FLAG_SYNC_FD,
+            modifier: 0,
+            strides: [128, 128],
+            sizes: [128 * 64 * 3, 128 * 64 * 3],
+        };
+        let send_with_fds = |ptr: *const u8, len: usize, fds: &[i32]| {
+            let mut iov = libc::iovec { iov_base: ptr.cast_mut().cast(), iov_len: len };
+            let cmsg_len = unsafe { libc::CMSG_SPACE((fds.len() * std::mem::size_of::<libc::c_int>()) as u32) } as usize;
+            let mut ctrl = vec![0u8; cmsg_len];
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = ctrl.as_mut_ptr().cast();
+            msg.msg_controllen = ctrl.len();
+            unsafe {
+                let chdr = libc::CMSG_FIRSTHDR(&msg);
+                (*chdr).cmsg_level = libc::SOL_SOCKET;
+                (*chdr).cmsg_type = libc::SCM_RIGHTS;
+                (*chdr).cmsg_len = libc::CMSG_LEN((fds.len() * std::mem::size_of::<libc::c_int>()) as u32) as usize;
+                std::ptr::copy_nonoverlapping(
+                    fds.as_ptr().cast::<u8>(),
+                    libc::CMSG_DATA(chdr),
+                    fds.len() * std::mem::size_of::<libc::c_int>(),
+                );
+                assert_eq!(libc::sendmsg(client.as_raw_fd(), &msg, libc::MSG_NOSIGNAL), len as isize);
+            }
+        };
+        send_with_fds(
+            (&init as *const DmabufInitPacket).cast(),
+            std::mem::size_of::<DmabufInitPacket>(),
+            &[slot_fds[0].as_raw_fd(), slot_fds[1].as_raw_fd()],
+        );
+        let fake_sync = unsafe {
+            OwnedFd::from_raw_fd(libc::memfd_create(c"pico-sync-fd".as_ptr(), libc::MFD_CLOEXEC))
+        };
+        let frame = DmabufFramePacket {
+            magic: DMABUF_FRAME_MAGIC,
+            generation: 9,
+            slot: 1,
+            frame_index: 42,
+            width: 256,
+            height: 64,
+            ..Default::default()
+        };
+        send_with_fds(
+            (&frame as *const DmabufFramePacket).cast(),
+            std::mem::size_of::<DmabufFramePacket>(),
+            &[fake_sync.as_raw_fd()],
+        );
+        let got = rx.poll_next(500).expect("expected NV12 DMA-BUF frame");
+        assert_eq!(got.set.drm_fourcc, DRM_FORMAT_NV12);
+        assert_eq!(got.set.flags, DMABUF_INIT_FLAG_STACKED_NV12 | DMABUF_INIT_FLAG_SYNC_FD);
+        assert!(got.sync_fd.is_some());
+        drop(got);
         drop(rx);
         assert!(!path.exists());
     }

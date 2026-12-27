@@ -85,6 +85,9 @@ constexpr uint32_t kDmabufFrameMagic = 0x50444D46u; // "PDMF"
 constexpr uint32_t kDmabufAckMagic = 0x50444D41u;   // "PDMA"
 constexpr uint32_t kDmabufProtocolVersion = 1u;
 constexpr uint32_t kDmabufSlots = 2u;
+constexpr uint32_t kDmabufInitFlagStackedNv12 = 1u << 0;
+constexpr uint32_t kDmabufInitFlagSyncFd = 1u << 1;
+constexpr uint32_t kDrmFormatNv12 = 0x3231564Eu; // "NV12"
 constexpr size_t kShmHeaderSize = 128;
 // 256 MiB stereo RGBA8 SHM slot (supports up to 5792x5792 per eye raw, plus GPU blit-downscale
 // for even higher 6xxx/8xxx SteamVR supersampled swapchains without ever dropping frames).
@@ -3032,36 +3035,64 @@ private:
             dmabuf_rejected_ = false;
         }
         const bool dmabuf_is_bgra = !use_aadt && !use_blit && IsBgraFormat(tl->format);
+        static const bool env_dmabuf_nv12 = [] {
+            const char* v = std::getenv("PICO_VR_DMABUF_NV12");
+            return !v || std::strcmp(v, "0") != 0;
+        }();
+        bool want_dmabuf_nv12 = !use_nvenc && env_dmabuf_nv12 && perf_options_.fused &&
+            can_aadt && layer_count_supported && fused_layout && EnsureFusedNv12PipelineLocked();
+        if (want_dmabuf_nv12) {
+            for (uint32_t li = 0; li < resolved_cnt; ++li) {
+                const auto& layer = resolved_layers[li];
+                if (!supported_fused_format(layer.tl.format) || !supported_fused_format(layer.tr.format)) {
+                    want_dmabuf_nv12 = false; break;
+                }
+                fused_views[0][li] = GetOrCreateStreamEyeViewLocked(layer.tl.image, layer.tl.format);
+                fused_views[1][li] = GetOrCreateStreamEyeViewLocked(layer.tr.image, layer.tr.format);
+                if (!fused_views[0][li] || !fused_views[1][li]) { want_dmabuf_nv12 = false; break; }
+            }
+        }
         bool use_dmabuf = false;
+        bool dmabuf_is_nv12 = false;
         uint32_t dmabuf_slot = 0;
-        if (!use_nvenc && TryConnectDmabufSocketLocked() && DrainDmabufAcksLocked() &&
-            EnsureDmabufExportLocked(total_w, eye_h, dmabuf_is_bgra) &&
-            (dmabuf_sent_init_ || SendDmabufInitLocked())) {
-            if (!dmabuf_slot_busy_[dmabuf_next_slot_]) {
-                dmabuf_slot = dmabuf_next_slot_;
-                use_dmabuf = true;
-            } else if (!dmabuf_slot_busy_[1u - dmabuf_next_slot_]) {
-                dmabuf_slot = 1u - dmabuf_next_slot_;
-                use_dmabuf = true;
-            } else {
-                // Both DMA-BUF slots are still in use by VA VPP; wait at most 2ms.
-                struct pollfd pfd{};
-                pfd.fd = dmabuf_sock_;
-                pfd.events = POLLIN;
-                const int pr = ::poll(&pfd, 1, 2);
-                if (pr > 0 && DrainDmabufAcksLocked()) {
-                    if (!dmabuf_slot_busy_[dmabuf_next_slot_]) {
-                        dmabuf_slot = dmabuf_next_slot_;
-                        use_dmabuf = true;
-                    } else if (!dmabuf_slot_busy_[1u - dmabuf_next_slot_]) {
-                        dmabuf_slot = 1u - dmabuf_next_slot_;
-                        use_dmabuf = true;
+        if (!use_nvenc && TryConnectDmabufSocketLocked() && DrainDmabufAcksLocked()) {
+            bool export_ok = false;
+            if (want_dmabuf_nv12 && EnsureDmabufNv12ExportLocked(eye_w, eye_h)) {
+                dmabuf_is_nv12 = true;
+                export_ok = true;
+            } else if (EnsureDmabufExportLocked(total_w, eye_h, dmabuf_is_bgra)) {
+                export_ok = true;
+            }
+            if (export_ok && (dmabuf_sent_init_ || SendDmabufInitLocked())) {
+                if (!dmabuf_slot_busy_[dmabuf_next_slot_]) {
+                    dmabuf_slot = dmabuf_next_slot_;
+                    use_dmabuf = true;
+                } else if (!dmabuf_slot_busy_[1u - dmabuf_next_slot_]) {
+                    dmabuf_slot = 1u - dmabuf_next_slot_;
+                    use_dmabuf = true;
+                } else {
+                    struct pollfd pfd{};
+                    pfd.fd = dmabuf_sock_;
+                    pfd.events = POLLIN;
+                    const int pr = ::poll(&pfd, 1, 2);
+                    if (pr > 0 && DrainDmabufAcksLocked()) {
+                        if (!dmabuf_slot_busy_[dmabuf_next_slot_]) {
+                            dmabuf_slot = dmabuf_next_slot_;
+                            use_dmabuf = true;
+                        } else if (!dmabuf_slot_busy_[1u - dmabuf_next_slot_]) {
+                            dmabuf_slot = 1u - dmabuf_next_slot_;
+                            use_dmabuf = true;
+                        }
+                    }
+                    if (!use_dmabuf && dmabuf_sock_ >= 0) {
+                        return false; // Drop cleanly instead of stalling vrcompositor
                     }
                 }
-                if (!use_dmabuf && dmabuf_sock_ >= 0) {
-                    return false; // Drop cleanly instead of stalling vrcompositor
-                }
             }
+        }
+        if (use_dmabuf && dmabuf_is_nv12) {
+            use_fused = true;
+            use_aadt = false;
         }
         if (!use_nvenc && !use_dmabuf && !shm_ptr_) return false;
 
@@ -3111,13 +3142,25 @@ private:
             pfn_update_desc_(device_, aadt_layer_cnt * 2u, writes, 0, nullptr);
         }
 
-        if(pfn_reset_fences_(device_,1,&fence_)!=VK_SUCCESS ||
-           pfn_reset_cmd_buf_(cmd_buf_,0)!=VK_SUCCESS)return false;
+        const bool use_dmabuf_sync = use_dmabuf && dmabuf_sync_sems_[dmabuf_slot] &&
+            dmabuf_fences_[dmabuf_slot] && dmabuf_cmd_bufs_[dmabuf_slot] && pfn_get_sem_fd_;
+        const VkCommandBuffer active_cmd = use_dmabuf_sync ? dmabuf_cmd_bufs_[dmabuf_slot] : cmd_buf_;
+        const VkFence active_fence = use_dmabuf_sync ? dmabuf_fences_[dmabuf_slot] : fence_;
+        if (use_dmabuf_sync && dmabuf_fence_inflight_[dmabuf_slot]) {
+            const VkResult wr = pfn_wait_fences_(device_, 1, &active_fence, VK_TRUE, 200'000'000ULL);
+            if (wr != VK_SUCCESS) return false;
+            dmabuf_fence_inflight_[dmabuf_slot] = false;
+        }
+        if(pfn_reset_fences_(device_,1,&active_fence)!=VK_SUCCESS ||
+           pfn_reset_cmd_buf_(active_cmd,0)!=VK_SUCCESS)return false;
 
         VkCommandBufferBeginInfo bi{};
         bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        if(pfn_begin_cmd_buf_(cmd_buf_,&bi)!=VK_SUCCESS)return false;
+        if(pfn_begin_cmd_buf_(active_cmd,&bi)!=VK_SUCCESS)return false;
+        const VkCommandBuffer saved_cmd_buf = cmd_buf_;
+        cmd_buf_ = active_cmd;
+        struct CmdRestore { VkCommandBuffer& dst; VkCommandBuffer orig; ~CmdRestore() { dst = orig; } } cmd_restore{cmd_buf_, saved_cmd_buf};
         if(timestamp_pool_) {
             pfn_reset_query_pool_cmd_(cmd_buf_,timestamp_pool_,0,4);
             pfn_write_timestamp_(cmd_buf_,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,timestamp_pool_,0);
@@ -3179,26 +3222,28 @@ private:
                 0,0,nullptr,1,&acquire,0,nullptr);
         }
         if (use_fused) {
-            // Acquire shared storage after the preceding synchronous NVENC encode.
-            if (nvenc_external_owned_[encode_slot]) {
+            const VkBuffer target_buf = (use_dmabuf && dmabuf_is_nv12) ? dmabuf_nv12_bufs_[dmabuf_slot] : fused_buffer;
+            const unsigned target_slot = (use_dmabuf && dmabuf_is_nv12) ? dmabuf_slot : encode_slot;
+            // Acquire shared storage after the preceding encode/consumer read.
+            if ((use_dmabuf && dmabuf_is_nv12) ? dmabuf_nv12_owned_[dmabuf_slot] : nvenc_external_owned_[encode_slot]) {
                 VkBufferMemoryBarrier acquire{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
                 acquire.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
                 acquire.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
                 acquire.dstQueueFamilyIndex = queue_family_;
-                acquire.buffer = fused_buffer;
+                acquire.buffer = target_buf;
                 acquire.size = VK_WHOLE_SIZE;
                 pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &acquire, 0, nullptr);
             }
             // Per-slot descriptors: the output buffer binding stays fixed across frames.
             // Image bindings only change when SteamVR rotates swapchain views.
-            VkDescriptorBufferInfo storage{fused_buffer,0,VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo storage{target_buf,0,VK_WHOLE_SIZE};
             VkDescriptorImageInfo images[2][kFusedNv12Layers]{};
             VkWriteDescriptorSet writes[6]{};
             VkDescriptorBufferInfo axes[2]{};
             uint32_t write_count=0;
             for(uint32_t eye=0;eye<2;++eye) {
-                auto& cached=fused_desc_cache_[encode_slot][eye];
+                auto& cached=fused_desc_cache_[target_slot][eye];
                 bool image_changed=!cached.valid;
                 VkImageView views[kFusedNv12Layers]{};
                 for(uint32_t li=0;li<kFusedNv12Layers;++li) {
@@ -3209,24 +3254,24 @@ private:
                 if(image_changed) {
                     auto& w=writes[write_count++];
                     w.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                    w.dstSet=fused_sets_[encode_slot][eye];w.dstBinding=0;
+                    w.dstSet=fused_sets_[target_slot][eye];w.dstBinding=0;
                     w.descriptorCount=kFusedNv12Layers;
                     w.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                     w.pImageInfo=images[eye];
                     std::copy_n(views,kFusedNv12Layers,cached.views);
                 }
-                if(!cached.valid || cached.buffer!=fused_buffer) {
+                if(!cached.valid || cached.buffer!=target_buf) {
                     auto& w=writes[write_count++];
                     w.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                    w.dstSet=fused_sets_[encode_slot][eye];w.dstBinding=1;
+                    w.dstSet=fused_sets_[target_slot][eye];w.dstBinding=1;
                     w.descriptorCount=1;w.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                     w.pBufferInfo=&storage;
-                    cached.buffer=fused_buffer;
+                    cached.buffer=target_buf;
                 }
                 if(!cached.valid) {
                     axes[eye]={fused_axis_buf_,VkDeviceSize(eye)*pico_nv12::kAxisBytes,pico_nv12::kAxisBytes};
                     auto& w=writes[write_count++];w.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                    w.dstSet=fused_sets_[encode_slot][eye];w.dstBinding=2;
+                    w.dstSet=fused_sets_[target_slot][eye];w.dstBinding=2;
                     w.descriptorCount=1;w.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;w.pBufferInfo=&axes[eye];
                 }
                 cached.valid=true;
@@ -3266,7 +3311,7 @@ private:
                 axis_pending[eye]=pico_nv12::AxisKey::Make(eye_w,eye_h,aadt_mode,pc.large_size,pc.gaze[0],pc.gaze[1]);
                 pc.use_lut=fused_lut_pipe_ && axis_pending[eye].Valid() && aadt_mode!=2;
                 pfn_cmd_bind_desc_(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, fused_layout_,
-                    0, 1, &fused_sets_[encode_slot][eye], 0, nullptr);
+                    0, 1, &fused_sets_[target_slot][eye], 0, nullptr);
                 pfn_cmd_push_const_(cmd_buf_, fused_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
                 if(pc.use_lut && !(axis_pending[eye]==fused_axis_keys_[eye])) {
                     // The preceding frame's fence has retired reads of this eye's table.
@@ -3296,7 +3341,7 @@ private:
             release.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
             release.srcQueueFamilyIndex = queue_family_;
             release.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-            release.buffer = fused_buffer;
+            release.buffer = target_buf;
             release.size = VK_WHOLE_SIZE;
             pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 1, &release, 0, nullptr);
@@ -3621,8 +3666,8 @@ private:
         VkSubmitInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmd_buf_;
-        const VkSemaphore timeline=use_fused?encode_timeline_[encode_slot]:VK_NULL_HANDLE;
+        si.pCommandBuffers = &active_cmd;
+        const VkSemaphore timeline=use_fused && !use_dmabuf?encode_timeline_[encode_slot]:VK_NULL_HANDLE;
         auto& timeline_state=encode_timeline_state_[encode_slot];
         const uint64_t ready_value=timeline?timeline_state.NextReady():0;
         const uint64_t returned_value=timeline?timeline_state.WaitBeforeWrite():0;
@@ -3635,10 +3680,71 @@ private:
                 timeline_info.waitSemaphoreValueCount=1;timeline_info.pWaitSemaphoreValues=&returned_value;
                 si.waitSemaphoreCount=1;si.pWaitSemaphores=&timeline;si.pWaitDstStageMask=&wait_stage;
             }
+        } else if (use_dmabuf_sync) {
+            si.signalSemaphoreCount = 1;
+            si.pSignalSemaphores = &dmabuf_sync_sems_[dmabuf_slot];
         }
         auto t_submit = std::chrono::steady_clock::now();
-        if (pfn_queue_submit_(queue_, 1, &si, fence_) != VK_SUCCESS) return false;
+        if (pfn_queue_submit_(queue_, 1, &si, active_fence) != VK_SUCCESS) return false;
         if(timeline)timeline_state.Submitted(ready_value);
+        if (use_dmabuf_sync) {
+            dmabuf_fence_inflight_[dmabuf_slot] = true;
+            if (dmabuf_is_nv12) dmabuf_nv12_owned_[dmabuf_slot] = true;
+            VkSemaphoreGetFdInfoKHR sfi{VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR};
+            sfi.semaphore = dmabuf_sync_sems_[dmabuf_slot];
+            sfi.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+            int sync_fd = -1;
+            const bool got_sync = pfn_get_sem_fd_(device_, &sfi, &sync_fd) == VK_SUCCESS && sync_fd >= 0;
+            const float q2 = job.pose_rot[0] * job.pose_rot[0] + job.pose_rot[1] * job.pose_rot[1] +
+                             job.pose_rot[2] * job.pose_rot[2] + job.pose_rot[3] * job.pose_rot[3];
+            const bool pose_ok = std::isfinite(q2) && q2 > 0.5f && q2 < 1.5f &&
+                                 std::isfinite(job.pose_pos[0]) && std::isfinite(job.pose_pos[1]) &&
+                                 std::isfinite(job.pose_pos[2]);
+            DmabufFramePacket pkt{};
+            pkt.magic = kDmabufFrameMagic;
+            pkt.generation = dmabuf_gen_;
+            pkt.slot = dmabuf_slot;
+            pkt.frame_index = ++dmabuf_frame_index_;
+            if (pkt.frame_index == 0) pkt.frame_index = ++dmabuf_frame_index_;
+            pkt.width = total_w;
+            pkt.height = eye_h;
+            pkt.pose_flags = pose_ok ? 1u : 0u;
+            for (int i = 0; i < 4; ++i) pkt.pose_rot[i] = job.pose_rot[i];
+            for (int i = 0; i < 3; ++i) pkt.pose_pos[i] = job.pose_pos[i];
+            pkt.left_gaze[0] = used_gaze_l[0];
+            pkt.left_gaze[1] = used_gaze_l[1];
+            pkt.right_gaze[0] = used_gaze_r[0];
+            pkt.right_gaze[1] = used_gaze_r[1];
+            pkt.pose_ts_ns = job.pose_ts_ns;
+            pkt.capture_ts_ns = NowNs();
+            struct iovec iov{};
+            iov.iov_base = &pkt;
+            iov.iov_len = sizeof(pkt);
+            alignas(struct cmsghdr) char cmsg_buf[CMSG_SPACE(sizeof(int))]{};
+            struct msghdr msg{};
+            msg.msg_iov = &iov;
+            msg.msg_iovlen = 1;
+            if (got_sync) {
+                msg.msg_control = cmsg_buf;
+                msg.msg_controllen = sizeof(cmsg_buf);
+                struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+                cmsg->cmsg_level = SOL_SOCKET;
+                cmsg->cmsg_type = SCM_RIGHTS;
+                cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+                std::memcpy(CMSG_DATA(cmsg), &sync_fd, sizeof(int));
+            }
+            const ssize_t sent = ::sendmsg(dmabuf_sock_, &msg, MSG_NOSIGNAL);
+            if (sync_fd >= 0) ::close(sync_fd);
+            if (sent != static_cast<ssize_t>(sizeof(pkt))) {
+                CloseDmabufSocketLocked();
+                return false;
+            }
+            dmabuf_slot_busy_[dmabuf_slot] = true;
+            dmabuf_next_slot_ = 1u - dmabuf_slot;
+            if (out_aadt_us) *out_aadt_us = 0;
+            if (out_nvenc_us) *out_nvenc_us = 0;
+            return true;
+        }
         fence_in_flight_ = true;
         capture_fence_frame_=job.frame;
         if (use_nvenc) nvenc_external_owned_[encode_slot] = true;
@@ -3947,6 +4053,7 @@ private:
         if (pfn_get_phys_props2_) {
             VkPhysicalDeviceProperties dev_props{};
             pfn_get_phys_props_(phys_, &dev_props);
+            phys_vendor_id_ = dev_props.vendorID;
             std::snprintf(gpu_name_, sizeof(gpu_name_), "%s", dev_props.deviceName);
 
             VkPhysicalDeviceIDProperties id_props{};
@@ -5083,6 +5190,10 @@ private:
 
     void DestroyDmabufExportLocked() {
         for (uint32_t i = 0; i < kDmabufSlots; ++i) {
+            if (device_ && dmabuf_fence_inflight_[i] && dmabuf_fences_[i] && pfn_wait_fences_) {
+                pfn_wait_fences_(device_, 1, &dmabuf_fences_[i], VK_TRUE, 200'000'000ULL);
+            }
+            dmabuf_fence_inflight_[i] = false;
             if (dmabuf_fds_[i] >= 0) {
                 ::close(dmabuf_fds_[i]);
                 dmabuf_fds_[i] = -1;
@@ -5091,12 +5202,26 @@ private:
                 if (dmabuf_imgs_[i] && pfn_destroy_image_) {
                     pfn_destroy_image_(device_, dmabuf_imgs_[i], nullptr);
                 }
+                if (dmabuf_nv12_bufs_[i] && pfn_destroy_buf_) {
+                    pfn_destroy_buf_(device_, dmabuf_nv12_bufs_[i], nullptr);
+                }
                 if (dmabuf_mems_[i] && pfn_free_mem_) {
                     pfn_free_mem_(device_, dmabuf_mems_[i], nullptr);
                 }
+                if (dmabuf_sync_sems_[i] && pfn_destroy_sem_) {
+                    pfn_destroy_sem_(device_, dmabuf_sync_sems_[i], nullptr);
+                }
+                if (dmabuf_fences_[i] && pfn_destroy_fence_) {
+                    pfn_destroy_fence_(device_, dmabuf_fences_[i], nullptr);
+                }
             }
             dmabuf_imgs_[i] = VK_NULL_HANDLE;
+            dmabuf_nv12_bufs_[i] = VK_NULL_HANDLE;
             dmabuf_mems_[i] = VK_NULL_HANDLE;
+            dmabuf_sync_sems_[i] = VK_NULL_HANDLE;
+            dmabuf_fences_[i] = VK_NULL_HANDLE;
+            dmabuf_cmd_bufs_[i] = VK_NULL_HANDLE;
+            dmabuf_nv12_owned_[i] = false;
             dmabuf_strides_[i] = 0;
             dmabuf_sizes_[i] = 0;
             dmabuf_slot_busy_[i] = false;
@@ -5104,8 +5229,137 @@ private:
         dmabuf_w_ = 0;
         dmabuf_h_ = 0;
         dmabuf_fourcc_ = 0;
+        dmabuf_flags_ = 0;
         dmabuf_vk_fmt_ = VK_FORMAT_UNDEFINED;
         dmabuf_sent_init_ = false;
+    }
+
+    uint32_t FindDmabufMemoryType(uint32_t type_bits) const {
+        static const bool force_same_gpu = [] {
+            const char* v = std::getenv("PICO_VR_DMABUF_SAME_GPU");
+            return v && std::strcmp(v, "1") == 0;
+        }();
+        const bool prefer_vram = force_same_gpu || phys_vendor_id_ == 0x8086u;
+        uint32_t mt = UINT32_MAX;
+        if (prefer_vram) {
+            mt = FindMemoryType(type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (mt == UINT32_MAX) mt = FindMemoryType(type_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        } else {
+            mt = FindMemoryType(type_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            if (mt == UINT32_MAX) mt = FindMemoryType(type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        }
+        if (mt == UINT32_MAX) mt = FindMemoryType(type_bits, 0);
+        return mt;
+    }
+
+    void EnsureDmabufSyncObjectsLocked() {
+        static const bool env_sync_fd = [] {
+            const char* v = std::getenv("PICO_VR_DMABUF_SYNC_FD");
+            return !v || std::strcmp(v, "0") != 0;
+        }();
+        if (!env_sync_fd || !pfn_create_sem_ || !pfn_get_sem_fd_ || !pfn_create_fence_ || !pfn_alloc_cmd_buf_ || !cmd_pool_) return;
+        for (uint32_t i = 0; i < kDmabufSlots; ++i) {
+            if (!dmabuf_sync_sems_[i]) {
+                VkExportSemaphoreCreateInfo ext{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
+                ext.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+                VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+                sci.pNext = &ext;
+                if (pfn_create_sem_(device_, &sci, nullptr, &dmabuf_sync_sems_[i]) != VK_SUCCESS) {
+                    dmabuf_sync_sems_[i] = VK_NULL_HANDLE;
+                }
+            }
+            if (!dmabuf_fences_[i]) {
+                VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+                if (pfn_create_fence_(device_, &fci, nullptr, &dmabuf_fences_[i]) != VK_SUCCESS) {
+                    dmabuf_fences_[i] = VK_NULL_HANDLE;
+                }
+            }
+            if (!dmabuf_cmd_bufs_[i]) {
+                VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+                cbai.commandPool = cmd_pool_;
+                cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+                cbai.commandBufferCount = 1;
+                if (pfn_alloc_cmd_buf_(device_, &cbai, &dmabuf_cmd_bufs_[i]) != VK_SUCCESS) {
+                    dmabuf_cmd_bufs_[i] = VK_NULL_HANDLE;
+                }
+            }
+        }
+    }
+
+    bool EnsureDmabufNv12ExportLocked(uint32_t eye_w, uint32_t eye_h) {
+        const auto layout = pico_nv12::MakeStereoLayout(eye_w, eye_h);
+        if (!layout) return false;
+        const uint32_t total_w = eye_w * 2u;
+        if (dmabuf_nv12_bufs_[0] && dmabuf_nv12_bufs_[1] && dmabuf_fds_[0] >= 0 && dmabuf_fds_[1] >= 0 &&
+            dmabuf_w_ == total_w && dmabuf_h_ == eye_h && dmabuf_fourcc_ == kDrmFormatNv12) {
+            return true;
+        }
+        if (!has_dmabuf_ext_ || !pfn_get_mem_fd_ || !pfn_create_buf_ || !pfn_get_buf_mem_reqs_ ||
+            !pfn_alloc_mem_ || !pfn_bind_buf_mem_) {
+            return false;
+        }
+        DestroyDmabufExportLocked();
+        ++dmabuf_gen_;
+        if (dmabuf_gen_ == 0) ++dmabuf_gen_;
+        for (uint32_t i = 0; i < kDmabufSlots; ++i) {
+            VkExternalMemoryBufferCreateInfo embci{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+            embci.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+            VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            bci.pNext = &embci;
+            bci.size = layout.bytes;
+            bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+            bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            if (pfn_create_buf_(device_, &bci, nullptr, &dmabuf_nv12_bufs_[i]) != VK_SUCCESS) {
+                DestroyDmabufExportLocked();
+                return false;
+            }
+            VkMemoryRequirements req{};
+            pfn_get_buf_mem_reqs_(device_, dmabuf_nv12_bufs_[i], &req);
+            const uint32_t mt = FindDmabufMemoryType(req.memoryTypeBits);
+            if (mt == UINT32_MAX || req.size > UINT32_MAX) {
+                DestroyDmabufExportLocked();
+                return false;
+            }
+            VkMemoryDedicatedAllocateInfo dai{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+            dai.buffer = dmabuf_nv12_bufs_[i];
+            VkExportMemoryAllocateInfo eai{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+            eai.pNext = &dai;
+            eai.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            mai.pNext = &eai;
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = mt;
+            if (pfn_alloc_mem_(device_, &mai, nullptr, &dmabuf_mems_[i]) != VK_SUCCESS ||
+                pfn_bind_buf_mem_(device_, dmabuf_nv12_bufs_[i], dmabuf_mems_[i], 0) != VK_SUCCESS) {
+                DestroyDmabufExportLocked();
+                return false;
+            }
+            VkMemoryGetFdInfoKHR gfi{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+            gfi.memory = dmabuf_mems_[i];
+            gfi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+            int fd = -1;
+            if (pfn_get_mem_fd_(device_, &gfi, &fd) != VK_SUCCESS || fd < 0) {
+                DestroyDmabufExportLocked();
+                return false;
+            }
+            dmabuf_fds_[i] = fd;
+            dmabuf_strides_[i] = layout.pitch;
+            dmabuf_sizes_[i] = static_cast<uint32_t>(req.size);
+        }
+        EnsureDmabufSyncObjectsLocked();
+        dmabuf_w_ = total_w;
+        dmabuf_h_ = eye_h;
+        dmabuf_fourcc_ = kDrmFormatNv12;
+        dmabuf_flags_ = kDmabufInitFlagStackedNv12 | ((dmabuf_sync_sems_[0] && dmabuf_sync_sems_[1]) ? kDmabufInitFlagSyncFd : 0u);
+        dmabuf_sent_init_ = false;
+        if (auto* log = vr::VRDriverLog()) {
+            char msg[192];
+            std::snprintf(msg, sizeof(msg),
+                          "[pico_linux] Allocated stacked NV12 DMA-BUF export: 2x %ux%u pitch=%u sync_fd=%d gen=%u\n",
+                          eye_w, eye_h, layout.pitch, (dmabuf_flags_ & kDmabufInitFlagSyncFd) ? 1 : 0, dmabuf_gen_);
+            log->Log(msg);
+        }
+        return true;
     }
 
     bool TryConnectDmabufSocketLocked() {
@@ -5255,14 +5509,8 @@ private:
 
             VkMemoryRequirements req{};
             pfn_get_img_mem_reqs_(device_, img, &req);
-            // CRITICAL for cross-GPU NVIDIA -> Intel PRIME: prefer coherent sysmem FIRST.
-            uint32_t mt = FindMemoryType(
-                req.memoryTypeBits,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-            if (mt == UINT32_MAX) {
-                mt = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            }
-            if (mt == UINT32_MAX) mt = FindMemoryType(req.memoryTypeBits, 0);
+            // Prefer DEVICE_LOCAL on same-GPU (e.g. single Intel/AMD), coherent sysmem for cross-GPU PRIME.
+            uint32_t mt = FindDmabufMemoryType(req.memoryTypeBits);
             if (mt == UINT32_MAX || req.size > UINT32_MAX) {
                 DestroyDmabufExportLocked();
                 dmabuf_vk_unsupported_ = true;
@@ -5309,9 +5557,11 @@ private:
             dmabuf_strides_[i] = static_cast<uint32_t>(lay.rowPitch);
             dmabuf_sizes_[i] = static_cast<uint32_t>(req.size);
         }
+        EnsureDmabufSyncObjectsLocked();
         dmabuf_w_ = w;
         dmabuf_h_ = h;
         dmabuf_fourcc_ = fourcc;
+        dmabuf_flags_ = (dmabuf_sync_sems_[0] && dmabuf_sync_sems_[1]) ? kDmabufInitFlagSyncFd : 0u;
         dmabuf_vk_fmt_ = chosen_fmt;
         dmabuf_sent_init_ = false;
         if (auto* log = vr::VRDriverLog()) {
@@ -5334,6 +5584,7 @@ private:
         pkt.width = dmabuf_w_;
         pkt.height = dmabuf_h_;
         pkt.drm_fourcc = dmabuf_fourcc_;
+        pkt.pad = dmabuf_flags_;
         pkt.modifier = DRM_FORMAT_MOD_LINEAR;
         pkt.strides[0] = dmabuf_strides_[0];
         pkt.strides[1] = dmabuf_strides_[1];
@@ -5874,6 +6125,7 @@ private:
 
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice phys_ = VK_NULL_HANDLE;
+    uint32_t phys_vendor_id_ = 0;
     VkPhysicalDeviceMemoryProperties mem_props_{};
     uint32_t queue_family_ = 0;
     VkDevice device_ = VK_NULL_HANDLE;
@@ -6058,11 +6310,17 @@ private:
     std::atomic<bool> dmabuf_reset_pending_{false};
     std::chrono::steady_clock::time_point dmabuf_last_connect_try_{};
     VkImage dmabuf_imgs_[kDmabufSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkBuffer dmabuf_nv12_bufs_[kDmabufSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkDeviceMemory dmabuf_mems_[kDmabufSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkSemaphore dmabuf_sync_sems_[kDmabufSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkFence dmabuf_fences_[kDmabufSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkCommandBuffer dmabuf_cmd_bufs_[kDmabufSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+    bool dmabuf_fence_inflight_[kDmabufSlots]{false, false};
+    bool dmabuf_nv12_owned_[kDmabufSlots]{false, false};
     int dmabuf_fds_[kDmabufSlots]{-1, -1};
     uint32_t dmabuf_strides_[kDmabufSlots]{0, 0};
     uint32_t dmabuf_sizes_[kDmabufSlots]{0, 0};
-    uint32_t dmabuf_w_ = 0, dmabuf_h_ = 0, dmabuf_fourcc_ = 0, dmabuf_gen_ = 0;
+    uint32_t dmabuf_w_ = 0, dmabuf_h_ = 0, dmabuf_fourcc_ = 0, dmabuf_flags_ = 0, dmabuf_gen_ = 0;
     VkFormat dmabuf_vk_fmt_ = VK_FORMAT_UNDEFINED;
     bool dmabuf_slot_busy_[kDmabufSlots]{false, false};
     uint32_t dmabuf_next_slot_ = 0;

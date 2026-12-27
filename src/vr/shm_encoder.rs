@@ -297,22 +297,41 @@ fn encode_native_vpl(
             RawEyeFrame::Dmabuf { set, slot, lease } => {
                 if bound_gen != Some(set.generation) {
                     let eye_w = set.width / 2;
+                    let is_nv12 = set.drm_fourcc == crate::vr::steamvr_bridge::DRM_FORMAT_NV12;
                     let crop = if eye == 0 {
                         (0, 0, eye_w, set.height)
                     } else {
                         (eye_w, 0, eye_w, set.height)
                     };
                     for s in 0..crate::vr::steamvr_bridge::DMABUF_SLOTS {
-                        if let Err(err) = encoder.bind_dmabuf_slot(
-                            s,
-                            set.fds[s].as_raw_fd(),
-                            set.width,
-                            set.height,
-                            set.strides[s],
-                            set.drm_fourcc,
-                            set.modifier,
-                            crop,
-                        ) {
+                        let res = if is_nv12 {
+                            let eye_offset = if eye == 0 {
+                                0
+                            } else {
+                                set.strides[s].saturating_mul(set.height).saturating_mul(3) / 2
+                            };
+                            encoder.bind_dmabuf_nv12_slot(
+                                s,
+                                set.fds[s].as_raw_fd(),
+                                eye_w,
+                                set.height,
+                                set.strides[s],
+                                eye_offset,
+                                set.sizes[s],
+                            )
+                        } else {
+                            encoder.bind_dmabuf_slot(
+                                s,
+                                set.fds[s].as_raw_fd(),
+                                set.width,
+                                set.height,
+                                set.strides[s],
+                                set.drm_fourcc,
+                                set.modifier,
+                                crop,
+                            )
+                        };
+                        if let Err(err) = res {
                             lease.mark_failed();
                             dmabuf_failed.store(true, Ordering::Release);
                             return Err(err);
@@ -404,22 +423,41 @@ fn encode_native(
             RawEyeFrame::Dmabuf { set, slot, lease } => {
                 if bound_gen != Some(set.generation) {
                     let eye_w = set.width / 2;
+                    let is_nv12 = set.drm_fourcc == crate::vr::steamvr_bridge::DRM_FORMAT_NV12;
                     let crop = if eye == 0 {
                         (0, 0, eye_w, set.height)
                     } else {
                         (eye_w, 0, eye_w, set.height)
                     };
                     for s in 0..crate::vr::steamvr_bridge::DMABUF_SLOTS {
-                        if let Err(err) = encoder.bind_dmabuf_slot(
-                            s,
-                            set.fds[s].as_raw_fd(),
-                            set.width,
-                            set.height,
-                            set.strides[s],
-                            set.drm_fourcc,
-                            set.modifier,
-                            crop,
-                        ) {
+                        let res = if is_nv12 {
+                            let eye_offset = if eye == 0 {
+                                0
+                            } else {
+                                set.strides[s].saturating_mul(set.height).saturating_mul(3) / 2
+                            };
+                            encoder.bind_dmabuf_nv12_slot(
+                                s,
+                                set.fds[s].as_raw_fd(),
+                                eye_w,
+                                set.height,
+                                set.strides[s],
+                                eye_offset,
+                                set.sizes[s],
+                            )
+                        } else {
+                            encoder.bind_dmabuf_slot(
+                                s,
+                                set.fds[s].as_raw_fd(),
+                                set.width,
+                                set.height,
+                                set.strides[s],
+                                set.drm_fourcc,
+                                set.modifier,
+                                crop,
+                            )
+                        };
+                        if let Err(err) = res {
                             lease.mark_failed();
                             dmabuf_failed.store(true, Ordering::Release);
                             return Err(err);
