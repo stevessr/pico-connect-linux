@@ -660,7 +660,7 @@ pub(super) fn run_pipewire(
             warn!(%err, next_kbps, "oneVPL PipeWire bitrate update failed");
         }
         if congested {
-            sender.wait_desktop_drain(ch, Duration::from_millis(5));
+            abr.wait_for_writer(&sender, ch);
             continue;
         }
         let rc = unsafe { pico_pw_next(cap.0, 15, &mut frame) };
@@ -897,7 +897,7 @@ fn stream(
             warn!(%output, %err, next_kbps, "oneVPL bitrate update failed");
         }
         if congested && encoder.inflight() == 0 {
-            sender.wait_desktop_drain(ch, Duration::from_millis(5));
+            abr.wait_for_writer(sender, ch);
             continue;
         }
         if async_depth >= 2 {

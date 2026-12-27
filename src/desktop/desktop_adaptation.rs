@@ -11,10 +11,22 @@ pub(super) struct DesktopAbrState {
     requested_kbps: u32,
     last_abr: Instant,
     last_dropped: u64,
-    skips: u32,
+    blocked: Duration,
+}
+
+// ABR historically counted 1 ms retries. Preserve the 4 ms stall
+// threshold without counting early notifications as full retries.
+fn wait_pressure(blocked: Duration) -> u32 {
+    if blocked.is_zero() { 0 } else { blocked.as_millis().clamp(1, 4) as u32 }
 }
 
 impl DesktopAbrState {
+    pub(super) fn wait_for_writer(&mut self, sender: &PeerSender, ch: u8) {
+        let start = Instant::now();
+        sender.wait_desktop_drain(ch, Duration::from_millis(5));
+        self.blocked = self.blocked.saturating_add(start.elapsed());
+    }
+
     pub(super) fn new(requested_kbps: u32) -> Self {
         Self {
             abr: AdaptiveBitrate::desktop(requested_kbps),
@@ -22,14 +34,14 @@ impl DesktopAbrState {
             requested_kbps,
             last_abr: Instant::now(),
             last_dropped: 0,
-            skips: 0,
+            blocked: Duration::ZERO,
         }
     }
 
     pub(super) fn reset_channel(&mut self) {
         self.abr = AdaptiveBitrate::desktop(self.requested_kbps);
         self.last_dropped = 0;
-        self.skips = 0;
+        self.blocked = Duration::ZERO;
     }
 
     /// Returns `(current_kbps, rate_changed, congested)`.
@@ -58,7 +70,7 @@ impl DesktopAbrState {
                 let now = Instant::now();
                 self.last_abr = now;
                 let next = if self.enabled {
-                    self.abr.update(f, self.skips, now)
+                    self.abr.update(f, wait_pressure(self.blocked), now)
                 } else {
                     self.abr.update_fixed(self.requested_kbps, f)
                 };
@@ -77,13 +89,10 @@ impl DesktopAbrState {
                         crate::i18n::tr("desktop Wi-Fi ABR", "桌面 Wi-Fi 动态码率调整")
                     );
                 }
-                self.skips = 0;
+                self.blocked = Duration::ZERO;
             }
         }
         let congested = feedback.is_some_and(|f| f.pending_frames > 0);
-        if congested {
-            self.skips = self.skips.saturating_add(1);
-        }
         (self.abr.current, rate_changed, congested)
     }
 }
@@ -288,6 +297,15 @@ impl DamageTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn backpressure_uses_elapsed_time_not_wake_count() {
+        assert_eq!(wait_pressure(Duration::ZERO), 0);
+        assert_eq!(wait_pressure(Duration::from_micros(100) * 8), 1);
+        assert_eq!(wait_pressure(Duration::from_micros(3999)), 3);
+        assert_eq!(wait_pressure(Duration::from_millis(4)), 4);
+        assert_eq!(wait_pressure(Duration::from_millis(5)), 4);
+    }
+
     #[test]
     fn gpu_pacing_reduces_overload_then_recovers_without_changing_bitrate() {
         let mut p = GpuPacing::new(90);

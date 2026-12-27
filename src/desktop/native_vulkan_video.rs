@@ -466,7 +466,7 @@ pub(super) fn run(
         }
         let (kbps, _, congested) = abr.poll(&sender, "vkvideo", output, ch, &mut need_idr);
         if congested {
-            sender.wait_desktop_drain(ch, Duration::from_millis(5));
+            abr.wait_for_writer(&sender, ch);
             continue;
         }
         let (encoded, encode_us) = if cap.next_with_timeout(&mut frame, 15)? {
@@ -570,7 +570,7 @@ pub(super) fn run_pipewire(
         }
         let (kbps, _, congested) = abr.poll(&sender, "vkvideo", &node_label, ch, &mut need_idr);
         if congested {
-            sender.wait_desktop_drain(ch, Duration::from_millis(5));
+            abr.wait_for_writer(&sender, ch);
             continue;
         }
         let rc = unsafe { pico_pw_next(cap.0, 15, &mut frame) };
