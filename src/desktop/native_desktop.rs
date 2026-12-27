@@ -717,6 +717,7 @@ impl Worker {
         let mut surfaces = SurfaceDamage::default();
         let mut pending_conversion_us: Option<u64> = None;
         let mut last_conversion_start = last_encode;
+        let mut pacing_timer = None;
         let mut gpu_deferred = 0u64;
         let mut unbound_deferred = 0u64;
         let mut pacing = GpuPacing::new(self.cfg.fps);
@@ -790,8 +791,9 @@ impl Worker {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
+            let pacing_at = Instant::now();
             let pacing_delay = if (adaptive_gpu || dynamic_refresh) && cached && matches!(&cap, ActiveCapture::PipeWire(_)) {
-                pacing.capture_delay(last_conversion_start.elapsed(), shared_cap)
+                pacing.capture_delay(pacing_at.saturating_duration_since(last_conversion_start), shared_cap)
             } else { Duration::ZERO };
             let mut completed_done = None;
             let held_back = dirty && (in_flight || pending_before);
@@ -819,7 +821,8 @@ impl Worker {
                     completed_done = pipeline.as_ref().expect("pipeline active").poll_timeout(budget)?;
                     if completed_done.is_none() { continue; }
                 } else {
-                    std::thread::sleep(budget);
+                    pacing_timer.get_or_insert_with(super::frame_timer::FrameTimer::new)
+                        .wait_until(pacing_at + budget);
                 }
                 (false, false)
             } else if let Some((initial, inverted)) = first.take() {

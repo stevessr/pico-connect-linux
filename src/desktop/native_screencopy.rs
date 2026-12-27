@@ -195,6 +195,7 @@ fn valid_size(w: u32, h: u32, stride: u32) -> Option<usize> {
     (len <= 512 * 1024 * 1024).then_some(len as usize)
 }
 pub(super) struct Capture {
+    timer: super::frame_timer::FrameTimer,
     timing: [crate::media::timing::Samples; 2],
     output_name: String,
     conn: Connection, queue: EventQueue<State>, state: State,
@@ -350,6 +351,7 @@ impl Capture {
         } else { None };
         let interval = frame_interval(fps);
         Ok(Self { conn, queue, state, manager, output, shm, dmabuf,
+            timer: super::frame_timer::FrameTimer::new(),
             timing: Default::default(), output_name: name.to_owned(),
             buffers: [None, None], ring_len: 1, slot: 0, prefer_tiled: false,
             preferred_modifiers: Vec::new(), device,
@@ -698,10 +700,7 @@ impl Capture {
                 if timeout <= 0 {
                     return Ok(false);
                 }
-                let budget = deadline.saturating_duration_since(now);
-                if !budget.is_zero() {
-                    std::thread::sleep(delay.min(budget));
-                }
+                self.timer.wait_until(due.min(deadline));
                 if Instant::now() < due {
                     return Ok(false);
                 }
