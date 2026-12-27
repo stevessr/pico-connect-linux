@@ -347,6 +347,7 @@ impl Worker {
             Some(VulkanNv12Context::shared_nvidia(self.cfg.device.as_deref())?)
         } else { None };
         let modifiers = dma_ctx.as_ref().map_or((&[][..], &[][..]), |ctx| ctx.dma_modifiers());
+        let measuring = self.sender.benchmark_origin.is_some();
         let mut cap = match &mut self.source {
             Source::PipeWire(pw) => {
                 let fd = pw.pw_fd.take().map_or(-1, IntoRawFd::into_raw_fd);
@@ -358,8 +359,10 @@ impl Worker {
             }
             Source::Wayland(output) => {
                 let (bgra, rgba) = modifiers;
-                ActiveCapture::Wayland(super::native_screencopy::Capture::open(output, self.cfg.fps,
-                    self.dma && bgra.contains(&0), self.dma && rgba.contains(&0))?)
+                let mut w = super::native_screencopy::Capture::open(output, self.cfg.fps,
+                    self.dma && bgra.contains(&0), self.dma && rgba.contains(&0))?;
+                if measuring { w.set_damage(false); }
+                ActiveCapture::Wayland(w)
             }
         };
         // Look at the *negotiated* surface. Never force a compositor readback
@@ -395,8 +398,10 @@ impl Worker {
                         // If the startup sample was already returned, re-open the same
                         // output for an unconditional copy, not copy_with_damage.
                         if first.0.is_none() && let Source::Wayland(name) = &self.source {
-                            cap = ActiveCapture::Wayland(super::native_screencopy::Capture::open(
-                                name, self.cfg.fps, false, false)?);
+                            let mut w = super::native_screencopy::Capture::open(
+                                name, self.cfg.fps, false, false)?;
+                            if measuring { w.set_damage(false); }
+                            cap = ActiveCapture::Wayland(w);
                         }
                     } else {
                         debug!(abgr, "NVENC declined packed input on selected GPU");
@@ -530,7 +535,8 @@ impl Worker {
         let mut encoded = 0u64;
         let mut cached_rgb_logged = false;
         let mut encode_us = 0u128;
-        let damage_enabled = std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0");
+        let measuring = self.sender.benchmark_origin.is_some();
+        let damage_enabled = !measuring && std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0");
         let abr_enabled = std::env::var_os("PICO_DESKTOP_ABR").is_none_or(|v| v != "0");
         let adaptive_gpu = std::env::var_os("PICO_DESKTOP_GPU_ADAPTIVE").is_none_or(|v| v != "0");
         let monitor = super::nvidia_budget::Monitor::for_gpu(uuid);

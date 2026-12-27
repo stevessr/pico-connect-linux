@@ -624,6 +624,7 @@ fn selection_id(sel: Option<&EncoderSelection>) -> String {
         EncoderBackend::Qsv => "qsv",
         EncoderBackend::Vpl => "vpl",
         EncoderBackend::Vaapi => "vaapi",
+        EncoderBackend::Vulkan => "vulkan",
         EncoderBackend::Svt => "svt",
         EncoderBackend::Software => "software",
     };
@@ -647,6 +648,7 @@ fn parse_selection_id(id: &str) -> Option<EncoderSelection> {
         "qsv" => EncoderBackend::Qsv,
         "vpl" => EncoderBackend::Vpl,
         "vaapi" => EncoderBackend::Vaapi,
+        "vulkan" => EncoderBackend::Vulkan,
         "svt" | "svt_hevc" | "svt-hevc" => EncoderBackend::Svt,
         "software" => EncoderBackend::Software,
         _ => return None,
@@ -661,6 +663,7 @@ fn selection_label(s: &Gui, sel: &EncoderSelection) -> String {
         EncoderBackend::Qsv => "Intel QSV",
         EncoderBackend::Vpl => "Intel VPL (oneVPL)",
         EncoderBackend::Vaapi => "VA-API",
+        EncoderBackend::Vulkan => "Vulkan Video",
         EncoderBackend::Svt => "Intel SVT",
         EncoderBackend::Software => s.t("软件编码", "Software"),
     };
@@ -698,6 +701,7 @@ fn encoder_choice_options(
                 EncoderBackend::Qsv,
                 EncoderBackend::Vpl,
                 EncoderBackend::Vaapi,
+                EncoderBackend::Vulkan,
             ] {
                 if !gpu.supports(backend) {
                     continue;

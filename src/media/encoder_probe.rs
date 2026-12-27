@@ -147,6 +147,11 @@ fn native_choices(gpu: Option<&EncoderGpu>) -> Vec<EncoderChoice> {
         fn pico_va_formats(node: *const c_char, qsv: *mut u32) -> u32;
         #[cfg(native_vpl)]
         fn pico_vpl_formats(node: *const c_char) -> u32;
+        fn pico_vulkan_formats(
+            pci_id: *const c_char,
+            uuid_out: *mut c_char,
+            uuid_cap: usize,
+        ) -> u32;
         #[cfg(native_svt_hevc)]
         fn pico_svt_hevc_formats() -> u32;
         fn pico_svt_av1_formats() -> u32;
@@ -167,15 +172,24 @@ fn native_choices(gpu: Option<&EncoderGpu>) -> Vec<EncoderChoice> {
         .flatten()
         .collect();
     };
+    let vk = CString::new(gpu.id.as_str()).ok().and_then(|id| {
+        choice(EncoderBackend::Vulkan, unsafe {
+            pico_vulkan_formats(id.as_ptr(), std::ptr::null_mut(), 0)
+        })
+    });
     if gpu.supports(EncoderBackend::Nvenc) {
         let Ok(id) = CString::new(gpu.id.as_str()) else {
             return vec![];
         };
         // Query by PCI even when a single GPU has no CUDA_VISIBLE_DEVICES override.
-        return choice(EncoderBackend::Nvenc, unsafe {
-            pico_nvenc_formats(id.as_ptr())
-        })
+        return [
+            choice(EncoderBackend::Nvenc, unsafe {
+                pico_nvenc_formats(id.as_ptr())
+            }),
+            vk,
+        ]
         .into_iter()
+        .flatten()
         .collect();
     }
     let Ok(node) = CString::new(gpu.node.as_str()) else {
@@ -207,6 +221,7 @@ fn native_choices(gpu: Option<&EncoderGpu>) -> Vec<EncoderChoice> {
         choice(EncoderBackend::Qsv, qsv & va),
         choice(EncoderBackend::Vpl, vpl & va),
         choice(EncoderBackend::Vaapi, va),
+        vk,
     ]
     .into_iter()
     .flatten()
@@ -278,6 +293,7 @@ impl Resolver {
             EncoderBackend::Qsv,
             EncoderBackend::Vpl,
             EncoderBackend::Vaapi,
+            EncoderBackend::Vulkan,
         ] {
             for gpu in gpus {
                 if !gpu.supports(candidate) || id.is_some_and(|id| id != gpu.id && id != gpu.node) {
@@ -551,6 +567,37 @@ mod tests {
             }
         }
         assert!(passed > 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires GPU with Vulkan Video encode"]
+    async fn live_vulkan_probe_inventory() {
+        let devices = detect().await;
+        if let Some(intel) = devices.iter().find(|d| d.label.contains("Intel")) {
+            let intel_vk = intel
+                .encoders
+                .iter()
+                .find(|e| e.backend == EncoderBackend::Vulkan)
+                .unwrap_or_else(|| panic!("expected Vulkan Video on Intel iGPU: {intel:?}"));
+            for fmt in &Format::ALL[..3] {
+                assert!(intel_vk.formats.contains(fmt), "Intel missing {fmt:?}: {intel_vk:?}");
+            }
+        }
+        if let Some(nv) = devices.iter().find(|d| d.label.contains("NVIDIA")) {
+            let nv_vk = nv
+                .encoders
+                .iter()
+                .find(|e| e.backend == EncoderBackend::Vulkan)
+                .unwrap_or_else(|| panic!("expected Vulkan Video on NVIDIA GPU: {nv:?}"));
+            for fmt in &Format::ALL {
+                assert!(nv_vk.formats.contains(fmt), "NVIDIA missing {fmt:?}: {nv_vk:?}");
+            }
+        }
+        let any_vk = devices
+            .iter()
+            .flat_map(|d| &d.encoders)
+            .any(|e| e.backend == EncoderBackend::Vulkan);
+        assert!(any_vk, "expected at least one Vulkan Video encoder");
     }
 
     #[tokio::test]

@@ -186,6 +186,9 @@ pub(super) fn run(
 ) -> Result<()> {
     use std::sync::atomic::Ordering;
     let mut capture = super::native_screencopy::Capture::open(output, cfg.fps, false, false)?;
+    if sender.benchmark_origin.is_some() {
+        capture.set_damage(false);
+    }
     let mut encoder = VrSvtHevc::open(cfg)?;
     let mut pw = super::native_desktop::PwFrame {
         pixels: std::ptr::null(),

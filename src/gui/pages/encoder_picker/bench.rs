@@ -35,7 +35,6 @@ pub(super) struct Bench {
     cancel: Option<oneshot::Sender<()>>,
     queue: VecDeque<Job>,
     results: Vec<(Job, Option<Report>)>,
-    selected: Option<Job>,
     pending_svt_confirm: Option<Job>,
     total: usize,
 }
@@ -163,7 +162,6 @@ pub(super) fn finish(s: &mut Gui, report: Option<Report>) {
         }) {
             b.queue.clear();
         }
-        b.selected = Some(job.clone());
         b.results.push((job, report));
     }
     advance(s);
@@ -400,7 +398,7 @@ fn section_row(k: &Kit, title: &str) -> El {
         )
 }
 
-fn matrix_cell(s: &Gui, k: &Kit, cell: Option<Job>, key: Option<String>, selected_job: Option<&Job>) -> El {
+fn matrix_cell(s: &Gui, k: &Kit, cell: Option<Job>, key: Option<String>) -> El {
     let centered = |child: El| {
         row()
             .grow(1.0)
@@ -491,144 +489,96 @@ fn matrix_cell(s: &Gui, k: &Kit, cell: Option<Job>, key: Option<String>, selecte
         }
         None => (s.t("失败/超时", "Failed").to_owned(), k.c.danger.icon, false),
     };
-    let mut actions = row().w_full().justify_center().center_y().gap(4.0);
-    if has_samples {
-        let sel_job = job.clone();
-        let is_selected = selected_job == Some(&job);
-        actions = actions.child(
-            Button::new(s.t("详情", "Info"))
-                .variant(if is_selected {
-                    ButtonVariant::Outline
-                } else {
-                    ButtonVariant::GhostMuted
-                })
-                .on_press(move |s: &mut Gui| {
-                    s.encoder_picker.bench.selected = Some(sel_job.clone());
-                })
-                .build(k)
-                .key(format!("{key}-info")),
-        );
-    }
     let rerun_job = job.clone();
-    actions = actions.child(
-        Button::new(s.t("重测", "Run"))
-            .variant(ButtonVariant::Outline)
-            .disabled(disabled)
-            .on_press(move |s: &mut Gui| {
-                if is_svt_hevc(&rerun_job) {
-                    s.encoder_picker.bench.pending_svt_confirm = Some(rerun_job.clone());
-                } else {
-                    start(s, vec![rerun_job.clone()]);
-                }
-            })
-            .build(k)
-            .key(key),
-    );
+    let metric_text = text(metric)
+        .font(k.ty.ui_medium.features("'tnum' 1"))
+        .color(metric_color);
+    let metric_line = if has_samples && let Some(report) = report_opt {
+        let badge = row()
+            .size(14.0, 14.0)
+            .radius(7.0)
+            .center()
+            .border(1.0, k.c.border_strong)
+            .hover_fill(k.c.hover)
+            .child(text("?").font(k.ty.text_xsmall_medium).color(k.c.text_muted));
+        apply_tooltip(
+            row()
+                .center_y()
+                .gap(4.0)
+                .child(metric_text)
+                .child(badge),
+            detail_tooltip_rows(s, &job, report),
+        )
+        .key(format!("{key}-info"))
+    } else {
+        metric_text
+    };
+    let rerun_btn = Button::new(s.t("重测", "Run"))
+        .variant(ButtonVariant::Outline)
+        .disabled(disabled)
+        .on_press(move |s: &mut Gui| {
+            if is_svt_hevc(&rerun_job) {
+                s.encoder_picker.bench.pending_svt_confirm = Some(rerun_job.clone());
+            } else {
+                start(s, vec![rerun_job.clone()]);
+            }
+        })
+        .build(k)
+        .key(key);
     centered(
         col()
             .gap(4.0)
-            .child(
-                row().w_full().justify_center().child(
-                    text(metric)
-                        .font(k.ty.ui_medium.features("'tnum' 1"))
-                        .color(metric_color),
-                ),
-            )
-            .child(actions),
+            .child(row().w_full().justify_center().child(metric_line))
+            .child(row().w_full().justify_center().child(rerun_btn)),
     )
 }
 
-fn detail_strip(s: &Gui, k: &Kit, job: &Job, report: &Report) -> El {
+fn detail_tooltip_rows(s: &Gui, job: &Job, report: &Report) -> Vec<String> {
     let (n, fps) = report.rates();
     let header_metric = if n == 0 {
         s.t("无有效样本", "No samples").to_owned()
     } else {
         format!("Σ {fps:.1} FPS · {n}/{}", report.samples.len())
     };
-    let mut card = col()
-        .w_full()
-        .fill(k.c.layer_02)
-        .border(1.0, k.c.border_weak)
-        .radius(8.0)
-        .px(12.0)
-        .py(8.0)
-        .gap(4.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(
-                    text(format!("{} · {}", job_label(s, job), format_name(job.format)))
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base),
-                )
-                .child(spacer())
-                .child(
-                    text(header_metric)
-                        .font(k.ty.ui_medium.features("'tnum' 1"))
-                        .color(if n > 0 { k.c.text_accent } else { k.c.text_muted }),
-                ),
-        );
+    let mut rows = vec![format!(
+        "{} · {} — {header_metric}",
+        job_label(s, job),
+        format_name(job.format)
+    )];
     for sample in &report.samples {
-        let (rate, rate_color) = match sample.frames {
-            Ok(frames) => (
-                format!(
-                    "{:.1} FPS · {} {}",
-                    frames as f64 / report.seconds,
-                    frames,
-                    s.t("帧", "frames")
-                ),
-                k.c.text_base,
+        let rate = match sample.frames {
+            Ok(frames) => format!(
+                "{:.1} FPS · {} {}",
+                frames as f64 / report.seconds,
+                frames,
+                s.t("帧", "frames")
             ),
-            Err(Missing::Route) => (
-                s.t("路由或尺寸不可用", "Invalid route or size").to_owned(),
-                k.c.text_muted,
-            ),
-            Err(Missing::NotShared) => (s.t("未共享", "Not shared").to_owned(), k.c.text_muted),
-            Err(Missing::Stopped) => (
-                s.t("采集或编码中断", "Capture/encoder stopped").to_owned(),
-                k.c.danger.icon,
-            ),
-            Err(Missing::NoFrames) => (
-                s.t("未收到完整帧", "No complete frames").to_owned(),
-                k.c.text_muted,
-            ),
+            Err(Missing::Route) => s.t("路由或尺寸不可用", "Invalid route or size").to_owned(),
+            Err(Missing::NotShared) => s.t("未共享", "Not shared").to_owned(),
+            Err(Missing::Stopped) => s.t("采集或编码中断", "Capture/encoder stopped").to_owned(),
+            Err(Missing::NoFrames) => s.t("未收到完整帧", "No complete frames").to_owned(),
         };
-        card = card.child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(10.0)
-                .child(
-                    text(sample.output.clone())
-                        .font(k.ty.mono)
-                        .color(k.c.text_muted)
-                        .w(88.0),
-                )
-                .child(
-                    text(format!("{}×{} @ {}", sample.size.0, sample.size.1, sample.target))
-                        .font(k.ty.ui.features("'tnum' 1"))
-                        .color(k.c.text_muted)
-                        .w(118.0),
-                )
-                .child(
-                    text(sample.route.trim().to_owned())
-                        .font(k.ty.ui)
-                        .color(k.c.text_muted)
-                        .grow(1.0)
-                        .min_w(120.0),
-                )
-                .child(
-                    text(rate)
-                        .font(k.ty.ui_medium.features("'tnum' 1"))
-                        .color(rate_color)
-                        .w(148.0)
-                        .align(rune::Align::End),
-                ),
-        );
+        rows.push(format!(
+            "{} ({}×{} @ {}) · {} · {rate}",
+            sample.output,
+            sample.size.0,
+            sample.size.1,
+            sample.target,
+            sample.route.trim()
+        ));
     }
-    card.key("bench-detail")
+    rows
+}
+
+fn apply_tooltip(mut el: El, rows: Vec<String>) -> El {
+    let mut iter = rows.into_iter();
+    if let Some(first) = iter.next() {
+        el = el.help(first).help_delay(0.12);
+        for row in iter {
+            el = el.help_row(row);
+        }
+    }
+    el
 }
 
 pub(super) fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
@@ -661,21 +611,6 @@ pub(super) fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
     let columns = build_columns(s, active.format);
     let devices = picker.devices.as_deref().unwrap_or_default();
     let sections = build_matrix(s, active, devices, &columns);
-    let active_detail = b
-        .selected
-        .as_ref()
-        .and_then(|sel| {
-            b.results
-                .iter()
-                .find(|(j, r)| j == sel && r.as_ref().is_some_and(|rep| !rep.samples.is_empty()))
-        })
-        .or_else(|| {
-            b.results
-                .iter()
-                .rev()
-                .find(|(_, r)| r.as_ref().is_some_and(|rep| !rep.samples.is_empty()))
-        });
-    let selected_job = active_detail.map(|(j, _)| j);
 
     let mut body = col().w_full();
     let mut all_jobs = Vec::new();
@@ -724,7 +659,7 @@ pub(super) fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
                         format!("bench-run-{}", all_jobs.len())
                     }
                 });
-                line = line.child(matrix_cell(s, k, cell, key, selected_job));
+                line = line.child(matrix_cell(s, k, cell, key));
             }
             body = body.child(line);
         }
@@ -795,9 +730,6 @@ pub(super) fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
                 )
                 .key("bench-svt-warn"),
         );
-    }
-    if let Some((job, Some(report))) = active_detail {
-        wrap = wrap.child(detail_strip(s, k, job, report));
     }
     let compare_all_jobs: Vec<_> = all_jobs
         .into_iter()
@@ -994,6 +926,42 @@ mod tests {
                 .any(|j| j.backend == EncoderBackend::Svt && j.format.codec == VideoCodecType::KAv1)
         );
         assert_eq!(compare_all.len(), 5);
+    }
+
+    #[test]
+    fn detail_tooltip_rows_formats_header_and_per_display_samples() {
+        let s = Gui::new(true);
+        let job = Job {
+            routed: false,
+            id: Some("0000:00:02.0".into()),
+            backend: EncoderBackend::Vpl,
+            format: Format::ALL[1],
+            qsv_low_power: Some(true),
+        };
+        let report = Report {
+            seconds: 4.0,
+            samples: vec![
+                benchmark::Sample {
+                    output: "eDP-1".into(),
+                    route: "Vpl (VDENC) HEVC".into(),
+                    size: (2560, 1600),
+                    target: 60,
+                    frames: Ok(240),
+                },
+                benchmark::Sample {
+                    output: "DP-1".into(),
+                    route: "Vpl (VDENC) HEVC".into(),
+                    size: (1920, 1080),
+                    target: 60,
+                    frames: Err(Missing::NoFrames),
+                },
+            ],
+        };
+        let rows = detail_tooltip_rows(&s, &job, &report);
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].contains("Σ 60.0 FPS · 1/2"), "{rows:?}");
+        assert!(rows[1].contains("eDP-1 (2560×1600 @ 60)") && rows[1].contains("60.0 FPS · 240 帧"), "{rows:?}");
+        assert!(rows[2].contains("DP-1 (1920×1080 @ 60)") && rows[2].contains("未收到完整帧"), "{rows:?}");
     }
 
     #[test]

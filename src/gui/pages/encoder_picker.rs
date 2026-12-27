@@ -51,6 +51,7 @@ fn backend_name(s: &Gui, backend: EncoderBackend) -> &'static str {
         EncoderBackend::Qsv => "Intel QSV",
         EncoderBackend::Vpl => "Intel VPL",
         EncoderBackend::Vaapi => "VA-API",
+        EncoderBackend::Vulkan => "Vulkan Video",
         EncoderBackend::Nvenc => "NVENC",
         EncoderBackend::Svt => "Intel SVT",
         EncoderBackend::Software => s.t("软件编码", "Software"),

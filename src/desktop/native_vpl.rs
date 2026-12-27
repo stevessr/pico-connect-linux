@@ -591,7 +591,8 @@ fn stream(
     index: &mut u32,
 ) -> Result<()> {
     let node = cfg.device.as_deref().context("missing VPL DRM node")?;
-    let mut cap = Capture::open_qsv(output, cfg.fps, node, false, tiled)?;
+    let measuring = sender.benchmark_origin.is_some();
+    let mut cap = Capture::open_qsv(output, cfg.fps, node, measuring, tiled)?;
     cap.set_output_refresh_mhz(output_refresh_mhz);
     let kbps = cfg
         .bitrate_kbps
@@ -619,6 +620,11 @@ fn stream(
 
     let fps = u64::from(cfg.fps.clamp(1, crate::refresh_rate::MAX_DESKTOP_FPS));
     let frame_interval = Duration::from_nanos(1_000_000_000 / fps);
+    let heartbeat = if measuring {
+        frame_interval
+    } else {
+        Duration::from_secs(1)
+    };
     let mut need_idr = true;
     let mut started = false;
     let mut last_channel = 0u8;
@@ -676,7 +682,7 @@ fn stream(
                 if let Some((_, au)) = encoder.collect()? {
                     emit_au(au, ch, index, &mut started, &mut need_idr, &mut last_encode);
                 }
-            } else if started && (need_idr || last_encode.elapsed() >= frame_interval) {
+            } else if started && (need_idr || last_encode.elapsed() >= heartbeat) {
                 let _ = encoder.submit(None, need_idr)?;
             }
         } else {
@@ -685,7 +691,7 @@ fn stream(
             let fresh = cap.next_qsv(frame_interval.as_millis().clamp(1, 50) as i32)?;
             let encoded = if let Some(frame) = fresh.as_ref() {
                 encoder.encode_packet(Some(frame), need_idr)?
-            } else if started && (need_idr || last_encode.elapsed() >= frame_interval) {
+            } else if started && (need_idr || last_encode.elapsed() >= heartbeat) {
                 encoder.encode_packet(None, need_idr)?
             } else {
                 None

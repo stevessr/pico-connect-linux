@@ -45,6 +45,7 @@ impl EncoderGpu {
             EncoderBackend::Nvenc => self.vendor == 0x10de,
             EncoderBackend::Qsv | EncoderBackend::Vpl => self.vendor == 0x8086,
             EncoderBackend::Vaapi => self.vendor != 0x10de,
+            EncoderBackend::Vulkan => true,
             EncoderBackend::Svt | EncoderBackend::Software => false,
         }
     }
@@ -56,6 +57,35 @@ impl EncoderGpu {
             _ => EncoderBackend::Vaapi,
         }
     }
+}
+
+#[cfg(native_encoder_probe)]
+pub(crate) fn vulkan_device_caps(pci_id: &str) -> Option<(u32, String)> {
+    use std::ffi::{CStr, CString, c_char};
+    unsafe extern "C" {
+        fn pico_vulkan_formats(
+            pci_id: *const c_char,
+            uuid_out: *mut c_char,
+            uuid_cap: usize,
+        ) -> u32;
+    }
+    let id = CString::new(pci_id).ok()?;
+    let mut uuid = [0 as c_char; 64];
+    let mask = unsafe { pico_vulkan_formats(id.as_ptr(), uuid.as_mut_ptr(), uuid.len()) };
+    if mask == 0 {
+        return None;
+    }
+    let s = unsafe { CStr::from_ptr(uuid.as_ptr()) }.to_string_lossy();
+    (!s.is_empty()).then(|| (mask, s.into_owned()))
+}
+
+#[cfg(not(native_encoder_probe))]
+pub(crate) fn vulkan_device_caps(_pci_id: &str) -> Option<(u32, String)> {
+    None
+}
+
+pub(crate) fn vulkan_device_uuid(pci_id: &str) -> Option<String> {
+    vulkan_device_caps(pci_id).map(|(_, u)| u)
 }
 
 /// Encoder actually producing a video stream, not the compositor or a card
@@ -79,9 +109,18 @@ pub(crate) fn desktop_encoder_device(backend: EncoderBackend, device: Option<&st
     let mut compatible = gpus.iter().filter(|g| g.supports(backend));
     let gpu = match device {
         Some(id) => compatible.find(|gpu| {
-            id == gpu.id || id == gpu.node || (backend == EncoderBackend::Nvenc && id.starts_with("GPU-")
-                && fs::read_to_string(format!("/proc/driver/nvidia/gpus/{}/information", gpu.id)).is_ok_and(|info|
-                    info.lines().any(|line| line.strip_prefix("GPU UUID:").is_some_and(|v| v.trim() == id))))
+            id == gpu.id
+                || id == gpu.node
+                || (backend == EncoderBackend::Nvenc
+                    && id.starts_with("GPU-")
+                    && fs::read_to_string(format!("/proc/driver/nvidia/gpus/{}/information", gpu.id))
+                        .is_ok_and(|info| {
+                            info.lines().any(|line| {
+                                line.strip_prefix("GPU UUID:").is_some_and(|v| v.trim() == id)
+                            })
+                        }))
+                || (backend == EncoderBackend::Vulkan
+                    && vulkan_device_uuid(&gpu.id).as_deref() == Some(id))
         }),
         // Never guess the default device on a multi-adapter system. VA-API's
         // implicit render node need not be the only locally enumerated device.
@@ -154,6 +193,31 @@ pub fn resolve_gpu(
     backend: EncoderBackend,
     id: Option<&str>,
 ) -> anyhow::Result<(EncoderBackend, Option<String>)> {
+    if backend == EncoderBackend::Vulkan {
+        let gpus = encoder_gpus();
+        let (gpu, uuid) = match id {
+            Some(id) => {
+                let gpu = gpus
+                    .iter()
+                    .find(|g| id == g.id || id == g.node)
+                    .ok_or_else(|| anyhow::anyhow!("Encoder GPU not found: {id}"))?;
+                let uuid = vulkan_device_uuid(&gpu.id);
+                #[cfg(native_encoder_probe)]
+                if uuid.is_none() {
+                    anyhow::bail!("{} does not expose Vulkan Video encode", gpu.label);
+                }
+                (gpu, uuid)
+            }
+            None => gpus
+                .iter()
+                .filter_map(|g| vulkan_device_caps(&g.id).map(|(mask, u)| (g, mask, u)))
+                .max_by_key(|(g, mask, _)| (mask.count_ones(), usize::from(g.vendor != 0x8086)))
+                .map(|(g, _, u)| (g, Some(u)))
+                .ok_or_else(|| anyhow::anyhow!("No GPU with Vulkan Video encode found"))?,
+        };
+        tracing::info!(gpu = %gpu.label, ?backend, device = ?uuid, "Selected video encoder GPU");
+        return Ok((EncoderBackend::Vulkan, uuid));
+    }
     if id.is_none()
         && !matches!(backend, EncoderBackend::Qsv | EncoderBackend::Vpl)
     {

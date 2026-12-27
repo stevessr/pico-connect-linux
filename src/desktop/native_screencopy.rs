@@ -249,6 +249,10 @@ impl Capture {
         Ok(capture)
     }
 
+    pub(super) fn set_damage(&mut self, enabled: bool) {
+        self.damage = enabled;
+    }
+
     #[cfg(native_qsv)]
     pub(super) fn next_slot(&self) -> usize {
         self.slot

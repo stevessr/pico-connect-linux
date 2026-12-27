@@ -1048,7 +1048,13 @@ fn stream(
     let node = cfg.device.as_deref().context("missing QSV device")?;
     let vcs_engines = crate::media::gpu::intel_vcs_engines(node);
     let mut current_mode = mode;
-    let mut cap = Capture::open_qsv(output, cfg.fps, node, false, current_mode.tiled)?;
+    let mut cap = Capture::open_qsv(
+        output,
+        cfg.fps,
+        node,
+        sender.benchmark_origin.is_some(),
+        current_mode.tiled,
+    )?;
     cap.set_output_refresh_mhz(output_refresh_mhz);
     // Declare encoder before pipeline so pipeline always joins before pico_qsv_close.
     let mut encoder = Encoder::open(

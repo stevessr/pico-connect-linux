@@ -543,6 +543,33 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires active Wayland desktop with NVIDIA GPU"]
+    async fn live_nvenc_benchmark_all_outputs_full_rate() {
+        let cfg = ServerConfig {
+            desktop_fps: 60,
+            codec: Format::ALL[1].codec,
+            ..Default::default()
+        };
+        let (_tx, rx) = oneshot::channel();
+        let report = run(
+            cfg,
+            None,
+            Some((EncoderSelection::new(EncoderBackend::Nvenc, None), Format::ALL[1])),
+            rx,
+        )
+        .await
+        .unwrap();
+        eprintln!("NVENC benchmark report: {report:#?}");
+        assert!(!report.samples.is_empty());
+        for s in &report.samples {
+            let frames = s.frames.unwrap_or_else(|e| panic!("{} failed: {e:?}", s.output));
+            let fps = frames as f64 / report.seconds;
+            eprintln!("{} ({}): {:.1} FPS ({} frames)", s.output, s.route.trim(), fps, frames);
+            assert!(fps >= 25.0, "{} too slow: {:.1} FPS", s.output, fps);
+        }
+    }
+
+    #[tokio::test]
     #[ignore = "requires an isolated X11 framebuffer >=1280x480 and ffmpeg/libx264"]
     async fn concurrent_x11_regions_and_cancel() {
         let cfg = ServerConfig {

@@ -4,12 +4,15 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <string>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
@@ -24,6 +27,36 @@
 #elif __has_include(<mfx/mfxvideo.h>)
 #include <mfx/mfxvideo.h>
 #endif
+#endif
+
+#if __has_include(<vulkan/vulkan.h>)
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+#endif
+
+// Opt into Mesa ANV's Vulkan Video encode extensions before main() spawns
+// threads or loads the Vulkan ICD (unless explicitly disabled via env = 0).
+#if defined(__linux__)
+__attribute__((constructor)) static void pico_enable_anv_video_encode() {
+    const char *opt = std::getenv("PICO_ANV_VIDEO_ENCODE");
+    if (opt && std::strcmp(opt, "0") == 0) return;
+    const char *cur = std::getenv("ANV_DEBUG");
+    if (!cur || !*cur) {
+        setenv("ANV_DEBUG", "video-encode", 1);
+        return;
+    }
+    std::string s(cur);
+    size_t pos = 0;
+    while (pos <= s.size()) {
+        size_t comma = s.find(',', pos);
+        std::string tok = (comma == std::string::npos) ? s.substr(pos) : s.substr(pos, comma - pos);
+        if (tok == "video-encode") return;
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    s.append(",video-encode");
+    setenv("ANV_DEBUG", s.c_str(), 1);
+}
 #endif
 
 namespace {
@@ -420,4 +453,128 @@ extern "C" uint32_t pico_svt_hevc_formats() {
         svt.symbol<void *>("EbDeinitEncoder") &&
         svt.symbol<void *>("EbDeinitHandle");
     return ok ? (HEVC | MAIN10) : 0u;
+}
+
+extern "C" uint32_t pico_vulkan_formats(const char *pci_id, char *uuid_out, size_t uuid_cap) {
+#if __has_include(<vulkan/vulkan.h>) && defined(VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME)
+    if (!pci_id || !*pci_id) return 0;
+    uint32_t av_mask = 0;
+    for (const char *name : {"libavcodec.so", "libavcodec.so.63", "libavcodec.so.62",
+                             "libavcodec.so.61", "libavcodec.so.60", "libavcodec.so.59", "libavcodec.so.58"}) {
+        const Library av(name);
+        const auto find = av.symbol<const void *(*)(const char *)>("avcodec_find_encoder_by_name");
+        if (!find) continue;
+        if (find("h264_vulkan")) av_mask |= AVC;
+        if (find("hevc_vulkan")) av_mask |= HEVC | MAIN10;
+        if (find("av1_vulkan")) av_mask |= AV1;
+        break;
+    }
+    if (!av_mask) return 0;
+
+    const Library vk("libvulkan.so.1");
+    const auto gipa = vk.symbol<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr");
+    if (!gipa) return 0;
+    const auto create_inst = reinterpret_cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    if (!create_inst) return 0;
+
+    VkApplicationInfo app{};
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.apiVersion = VK_API_VERSION_1_3;
+    VkInstanceCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ci.pApplicationInfo = &app;
+    VkInstance instance = VK_NULL_HANDLE;
+    if (create_inst(&ci, nullptr, &instance) != VK_SUCCESS || !instance) return 0;
+
+    const auto destroy_inst = reinterpret_cast<PFN_vkDestroyInstance>(gipa(instance, "vkDestroyInstance"));
+    const auto enum_devs = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(gipa(instance, "vkEnumeratePhysicalDevices"));
+    const auto get_props2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(gipa(instance, "vkGetPhysicalDeviceProperties2"));
+    const auto enum_ext = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(gipa(instance, "vkEnumerateDeviceExtensionProperties"));
+    const auto get_vcap = reinterpret_cast<PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR>(gipa(instance, "vkGetPhysicalDeviceVideoCapabilitiesKHR"));
+
+    uint32_t result = 0;
+    uint32_t dev_count = 0;
+    if (enum_devs && get_props2 && enum_ext &&
+        enum_devs(instance, &dev_count, nullptr) == VK_SUCCESS && dev_count > 0 && dev_count <= 32) {
+        std::vector<VkPhysicalDevice> devs(dev_count);
+        if (enum_devs(instance, &dev_count, devs.data()) == VK_SUCCESS) {
+            for (VkPhysicalDevice dev : devs) {
+                VkPhysicalDevicePCIBusInfoPropertiesEXT pci{};
+                pci.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
+                VkPhysicalDeviceIDProperties idp{};
+                idp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+                idp.pNext = &pci;
+                VkPhysicalDeviceProperties2 p2{};
+                p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                p2.pNext = &idp;
+                get_props2(dev, &p2);
+                char addr[32]{};
+                std::snprintf(addr, sizeof(addr), "%04x:%02x:%02x.%x",
+                              pci.pciDomain, pci.pciBus, pci.pciDevice, pci.pciFunction);
+                if (std::strcmp(addr, pci_id) != 0) continue;
+
+                uint32_t ext_count = 0;
+                if (enum_ext(dev, nullptr, &ext_count, nullptr) != VK_SUCCESS || ext_count == 0) break;
+                std::vector<VkExtensionProperties> exts(ext_count);
+                if (enum_ext(dev, nullptr, &ext_count, exts.data()) != VK_SUCCESS) break;
+                const auto has_ext = [&](const char *name) {
+                    return std::any_of(exts.begin(), exts.end(), [&](const VkExtensionProperties &e) {
+                        return std::strcmp(e.extensionName, name) == 0;
+                    });
+                };
+                if (!has_ext(VK_KHR_VIDEO_QUEUE_EXTENSION_NAME) ||
+                    !has_ext(VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME)) {
+                    break;
+                }
+                if ((av_mask & AVC) && has_ext(VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME)) {
+                    result |= AVC;
+                }
+                if ((av_mask & HEVC) && has_ext(VK_KHR_VIDEO_ENCODE_H265_EXTENSION_NAME)) {
+                    result |= HEVC;
+                    if (get_vcap) {
+                        VkVideoEncodeH265ProfileInfoKHR h265_prof{};
+                        h265_prof.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_PROFILE_INFO_KHR;
+                        h265_prof.stdProfileIdc = STD_VIDEO_H265_PROFILE_IDC_MAIN_10;
+                        VkVideoProfileInfoKHR prof{};
+                        prof.sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR;
+                        prof.pNext = &h265_prof;
+                        prof.videoCodecOperation = VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
+                        prof.chromaSubsampling = VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR;
+                        prof.lumaBitDepth = VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR;
+                        prof.chromaBitDepth = VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR;
+                        VkVideoEncodeH265CapabilitiesKHR h265_cap{};
+                        h265_cap.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR;
+                        VkVideoEncodeCapabilitiesKHR enc_cap{};
+                        enc_cap.sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR;
+                        enc_cap.pNext = &h265_cap;
+                        VkVideoCapabilitiesKHR vcap{};
+                        vcap.sType = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR;
+                        vcap.pNext = &enc_cap;
+                        if (get_vcap(dev, &prof, &vcap) == VK_SUCCESS) {
+                            result |= MAIN10;
+                        }
+                    }
+                }
+#ifdef VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME
+                if ((av_mask & AV1) && has_ext(VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME)) {
+                    result |= AV1;
+                }
+#endif
+                if (result && uuid_out && uuid_cap >= 37) {
+                    const uint8_t *u = idp.deviceUUID;
+                    std::snprintf(uuid_out, uuid_cap,
+                                  "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                                  u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
+                                  u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+                }
+                break;
+            }
+        }
+    }
+    if (destroy_inst) destroy_inst(instance, nullptr);
+    return result;
+#else
+    (void)pci_id; (void)uuid_out; (void)uuid_cap;
+    return 0;
+#endif
 }

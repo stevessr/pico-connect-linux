@@ -57,7 +57,7 @@ fn build_encoder_probe() -> Result<(), Box<dyn std::error::Error>> {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR missing")?);
     let obj = out.join("native_probe.o");
     let mut compile = Command::new(std::env::var("CXX").unwrap_or_else(|_| "c++".into()));
-    for package in ["libva", "vpl", "libmfx"] {
+    for package in ["libva", "vpl", "libmfx", "vulkan"] {
         if let Ok(flags) = Command::new("pkg-config").args(["--cflags", package]).output()
             && flags.status.success() {
             compile.args(String::from_utf8(flags.stdout)?.split_whitespace());

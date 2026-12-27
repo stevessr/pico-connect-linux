@@ -27,6 +27,7 @@ pub enum EncoderBackend {
     Auto,
     Nvenc,
     Vaapi,
+    Vulkan,
     Qsv,
     Vpl,
     #[serde(alias = "svt_hevc")]
@@ -115,11 +116,32 @@ impl Default for VideoEncoderConfig {
     }
 }
 
+fn merge_anv_debug(existing: Option<&str>) -> String {
+    match existing.map(str::trim) {
+        None | Some("") => "video-encode".to_owned(),
+        Some(s) if s.split(',').any(|tok| tok.trim() == "video-encode") => s.to_owned(),
+        Some(s) => format!("{s},video-encode"),
+    }
+}
+
+pub(crate) fn anv_debug_with_video_encode() -> Option<String> {
+    if std::env::var_os("PICO_ANV_VIDEO_ENCODE").is_some_and(|v| v == "0") {
+        return None;
+    }
+    let existing = std::env::var("ANV_DEBUG").ok();
+    Some(merge_anv_debug(existing.as_deref()))
+}
+
 impl VideoEncoderConfig {
     pub fn ffmpeg_command(&self) -> Command {
         let mut cmd = Command::new("ffmpeg");
         if self.backend == EncoderBackend::Nvenc && let Some(uuid) = &self.device {
             cmd.env("CUDA_VISIBLE_DEVICES", uuid);
+        }
+        if self.backend == EncoderBackend::Vulkan
+            && let Some(anv) = anv_debug_with_video_encode()
+        {
+            cmd.env("ANV_DEBUG", anv);
         }
         cmd
     }
@@ -258,6 +280,51 @@ pub fn resolve_ffmpeg_encoder(
             "av1_vaapi",
             vec!["-rc_mode", "CBR", "-bf", "0", "-async_depth", "1"],
         ),
+        (VideoCodecType::KH264, EncoderBackend::Vulkan) => (
+            "h264_vulkan",
+            vec![
+                "-rc_mode",
+                "cbr",
+                "-tune",
+                "ull",
+                "-usage",
+                "stream",
+                "-async_depth",
+                "1",
+                "-bf",
+                "0",
+            ],
+        ),
+        (VideoCodecType::KH265, EncoderBackend::Vulkan) => (
+            "hevc_vulkan",
+            vec![
+                "-rc_mode",
+                "cbr",
+                "-tune",
+                "ull",
+                "-usage",
+                "stream",
+                "-async_depth",
+                "1",
+                "-bf",
+                "0",
+            ],
+        ),
+        (VideoCodecType::KAv1, EncoderBackend::Vulkan) => (
+            "av1_vulkan",
+            vec![
+                "-rc_mode",
+                "cbr",
+                "-tune",
+                "ull",
+                "-usage",
+                "stream",
+                "-async_depth",
+                "1",
+                "-bf",
+                "0",
+            ],
+        ),
         (VideoCodecType::KAv1, EncoderBackend::Svt) => {
             if svt_av1_supports_rtc() {
                 (
@@ -341,6 +408,7 @@ pub fn build_ffmpeg_encoder_args(
     let (enc_name, extra_args) = resolve_ffmpeg_encoder(cfg.codec, backend_override);
     let is_qsv = enc_name.ends_with("_qsv");
     let is_vaapi = enc_name.ends_with("_vaapi");
+    let is_vulkan = enc_name.ends_with("_vulkan");
     let is_hevc_10 = cfg.bit_depth_10 && cfg.codec == VideoCodecType::KH265;
     let br_arg = format!("{}k", cfg.bitrate_kbps.max(500));
     // About two frames of VBV (was half a second). A large buffer lets single pictures exceed
@@ -362,6 +430,17 @@ pub fn build_ffmpeg_encoder_args(
     let mut pre_input_args = Vec::new();
     if is_vaapi {
         pre_input_args.extend(["-vaapi_device".into(), qsv_node.to_owned()]);
+    } else if is_vulkan {
+        let vk_init = match cfg.device.as_deref() {
+            Some(dev) if !dev.is_empty() => format!("vulkan=vk:{dev}"),
+            _ => "vulkan=vk".to_owned(),
+        };
+        pre_input_args.extend([
+            "-init_hw_device".into(),
+            vk_init,
+            "-filter_hw_device".into(),
+            "vk".into(),
+        ]);
     } else if is_qsv {
         pre_input_args.extend([
             "-init_hw_device".into(),
@@ -374,7 +453,7 @@ pub fn build_ffmpeg_encoder_args(
     }
 
     let mut post_input_args: Vec<String> = Vec::new();
-    let hw_upload = if is_vaapi {
+    let hw_upload = if is_vaapi || is_vulkan {
         Some(if is_hevc_10 {
             "format=p010,hwupload"
         } else {
@@ -1788,6 +1867,159 @@ mod tests {
         let mut frames = splitter.push(&output.stdout);
         frames.extend(splitter.flush_pending());
         assert_eq!(frames.len(), 60, "{name}");
+    }
+
+    #[test]
+    fn vulkan_video_ffmpeg_args_support_all_four_formats() {
+        for (codec, bit_depth_10, expected_name, expected_upload) in [
+            (VideoCodecType::KH264, false, "h264_vulkan", "format=nv12,hwupload"),
+            (VideoCodecType::KH265, false, "hevc_vulkan", "format=nv12,hwupload"),
+            (VideoCodecType::KH265, true, "hevc_vulkan", "format=p010,hwupload"),
+            (VideoCodecType::KAv1, false, "av1_vulkan", "format=nv12,hwupload"),
+        ] {
+            let cfg = VideoEncoderConfig {
+                codec,
+                bit_depth_10,
+                backend: EncoderBackend::Vulkan,
+                device: Some("5d1c41e4-618d-d7d1-eb3a-5045544c85f6".into()),
+                ..Default::default()
+            };
+            let (name, pre, post) = build_ffmpeg_encoder_args(&cfg, EncoderBackend::Vulkan, None);
+            assert_eq!(name, expected_name);
+            assert_eq!(
+                pre,
+                [
+                    "-init_hw_device",
+                    "vulkan=vk:5d1c41e4-618d-d7d1-eb3a-5045544c85f6",
+                    "-filter_hw_device",
+                    "vk",
+                ]
+            );
+            assert!(post.windows(2).any(|w| w == ["-vf", expected_upload]), "{post:?}");
+            assert!(post.windows(2).any(|w| w == ["-rc_mode", "cbr"]), "{post:?}");
+            assert!(post.windows(2).any(|w| w == ["-tune", "ull"]), "{post:?}");
+            if bit_depth_10 {
+                assert!(post.windows(2).any(|w| w == ["-profile:v", "main10"]), "{post:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn anv_debug_merges_video_encode_token() {
+        assert_eq!(merge_anv_debug(None), "video-encode");
+        assert_eq!(merge_anv_debug(Some("")), "video-encode");
+        assert_eq!(merge_anv_debug(Some("video-encode")), "video-encode");
+        assert_eq!(merge_anv_debug(Some("sync,video-encode")), "sync,video-encode");
+        assert_eq!(merge_anv_debug(Some("sync")), "sync,video-encode");
+    }
+
+    #[test]
+    #[ignore = "requires Intel iGPU with Mesa ANV Vulkan Video encode"]
+    fn live_vulkan_video_intel_igpu() {
+        let intel = crate::media::gpu::encoder_gpus()
+            .into_iter()
+            .find(|g| g.vendor == 0x8086)
+            .expect("expected Intel GPU");
+        let (backend, device) =
+            crate::media::gpu::resolve_gpu(EncoderBackend::Vulkan, Some(&intel.id)).unwrap();
+        assert_eq!(backend, EncoderBackend::Vulkan);
+        let anv = anv_debug_with_video_encode();
+        for (codec, bit_depth_10) in [
+            (VideoCodecType::KH264, false),
+            (VideoCodecType::KH265, false),
+            (VideoCodecType::KH265, true),
+        ] {
+            let cfg = VideoEncoderConfig {
+                codec,
+                backend,
+                bit_depth_10,
+                device: device.clone(),
+                ..Default::default()
+            };
+            let (name, pre, post) = build_ffmpeg_encoder_args(&cfg, backend, None);
+            let mut cmd = std::process::Command::new("ffmpeg");
+            if let Some(ref v) = anv {
+                cmd.env("ANV_DEBUG", v);
+            }
+            let output = cmd
+                .args(["-v", "error"])
+                .args(pre)
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=1280x720:rate=60",
+                    "-frames:v",
+                    "60",
+                ])
+                .args(post)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "Intel {name} (10-bit={bit_depth_10}): {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let mut splitter = VideoFrameSplitter::new(codec);
+            let mut frames = splitter.push(&output.stdout);
+            frames.extend(splitter.flush_pending());
+            assert_eq!(frames.len(), 60, "Intel {name}, 10-bit={bit_depth_10}");
+            assert!(is_keyframe_au(codec, &frames[0]), "Intel {name} missing keyframe");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GPU with Vulkan Video encode"]
+    fn live_vulkan_video_all_formats() {
+        let (backend, device) =
+            crate::media::gpu::resolve_gpu(EncoderBackend::Vulkan, None).unwrap();
+        assert_eq!(backend, EncoderBackend::Vulkan);
+        let anv = anv_debug_with_video_encode();
+        for (codec, bit_depth_10) in [
+            (VideoCodecType::KH264, false),
+            (VideoCodecType::KH265, false),
+            (VideoCodecType::KH265, true),
+            (VideoCodecType::KAv1, false),
+        ] {
+            let cfg = VideoEncoderConfig {
+                codec,
+                backend,
+                bit_depth_10,
+                device: device.clone(),
+                ..Default::default()
+            };
+            let (name, pre, post) = build_ffmpeg_encoder_args(&cfg, backend, None);
+            let mut cmd = std::process::Command::new("ffmpeg");
+            if let Some(ref v) = anv {
+                cmd.env("ANV_DEBUG", v);
+            }
+            let output = cmd
+                .args(["-v", "error"])
+                .args(pre)
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=1280x720:rate=60",
+                    "-frames:v",
+                    "60",
+                ])
+                .args(post)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{name} (10-bit={bit_depth_10}): {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let mut splitter = VideoFrameSplitter::new(codec);
+            let mut frames = splitter.push(&output.stdout);
+            frames.extend(splitter.flush_pending());
+            assert_eq!(frames.len(), 60, "{name}, 10-bit={bit_depth_10}");
+            if codec != VideoCodecType::KAv1 {
+                assert!(is_keyframe_au(codec, &frames[0]), "{name} missing keyframe");
+            }
+        }
     }
 
     #[test]

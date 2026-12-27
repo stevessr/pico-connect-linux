@@ -327,6 +327,7 @@ fn telemetry(s: &Gui, k: &Kit) -> El {
                 EncoderBackend::Qsv => format!("{name} · Intel QSV"),
                 EncoderBackend::Vpl => format!("{name} · Intel VPL"),
                 EncoderBackend::Vaapi => format!("{name} · VA-API"),
+                EncoderBackend::Vulkan => format!("{name} · Vulkan Video"),
                 EncoderBackend::Nvenc => format!("{name} · NVENC"),
                 EncoderBackend::Svt => "CPU · Intel SVT".to_owned(),
                 EncoderBackend::Software => s.t("CPU · 软件编码", "CPU · Software encoding").to_owned(),
