@@ -614,6 +614,17 @@ impl SteamVrShmReader {
     /// When dimensions match (`eye_src_w == dst_w && src_h == dst_h && !is_bgra`),
     /// uses contiguous row `copy_from_slice` memcpys (~50x faster than pixel-wise RGB24).
     pub fn try_read_stereo_rgba(&mut self, dst_w: usize, dst_h: usize) -> Option<StereoRgba> {
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        let (ts, lg, rg, pose) = self.try_read_stereo_rgba_into(dst_w, dst_h, &mut left, &mut right)?;
+        Some((left, right, ts, lg, rg, pose))
+    }
+
+    /// Fully overwrites both caller-owned buffers on a successful seqlock read.
+    /// Keeping the Vec length between frames avoids reallocation/zero-fill.
+    pub(super) fn try_read_stereo_rgba_into(
+        &mut self, dst_w: usize, dst_h: usize, left: &mut Vec<u8>, right: &mut Vec<u8>,
+    ) -> Option<(i64, [f32; 2], [f32; 2], Option<ShmFramePose>)> {
         if dst_w == 0 || dst_h == 0 {
             return None;
         }
@@ -623,8 +634,6 @@ impl SteamVrShmReader {
             return None;
         }
         let hdr = unsafe { &*hdr_ptr };
-        let mut left = Vec::new();
-        let mut right = Vec::new();
         for _attempt in 0..8 {
             let seq1 = hdr.seq.load(Ordering::Acquire);
             if seq1 == 0 || seq1 == self.last_seq {
@@ -722,7 +731,7 @@ impl SteamVrShmReader {
                     position: pose_pos,
                     timestamp_ns: pose_ts_ns,
                 });
-                return Some((left, right, ts, left_gaze, right_gaze, pose));
+                return Some((ts, left_gaze, right_gaze, pose));
             }
         }
         None
@@ -1644,6 +1653,33 @@ mod tests {
         // v1 legacy header -> None
         write_header(8, 1, rot, pos, SHM_POSE_VALID, 987_654_321);
         assert_eq!(reader.try_read_stereo_rgba(4, 4).unwrap().5, None);
+
+        // Reuse the same two allocations across exact-size RGBA and scaled BGRA,
+        // and ensure an unconsumed/duplicate sequence does not modify them.
+        let mut left = vec![0xaau8; 64];
+        let mut right = vec![0xbbu8; 64];
+        let (lp, rp) = (left.as_ptr(), right.as_ptr());
+        let mut pixels = Vec::new();
+        for y in 0..4u8 {
+            for x in 0..8u8 { pixels.extend_from_slice(&[x, y, 50, 90]); }
+        }
+        writer.write_all_at(&pixels, SHM_HEADER_SIZE as u64).unwrap();
+        write_header(10, 2, rot, pos, SHM_POSE_VALID, 987_654_321);
+        assert!(reader.try_read_stereo_rgba_into(4, 4, &mut left, &mut right).is_some());
+        for y in 0..4usize {
+            assert_eq!(&left[y*16..(y+1)*16], &pixels[y*32..y*32+16]);
+            assert_eq!(&right[y*16..(y+1)*16], &pixels[y*32+16..(y+1)*32]);
+        }
+        assert_eq!((lp, rp), (left.as_ptr(), right.as_ptr()));
+        let last = left.clone();
+        assert!(reader.try_read_stereo_rgba_into(4, 4, &mut left, &mut right).is_none());
+        assert_eq!(left, last);
+        write_header(12, 2, rot, pos, SHM_POSE_VALID, 987_654_321);
+        writer.write_all_at(&2u32.to_ne_bytes(), 28).unwrap(); // BGRA8
+        assert!(reader.try_read_stereo_rgba_into(2, 2, &mut left, &mut right).is_some());
+        assert_eq!(left, [50,0,0,255, 50,0,2,255, 50,2,0,255, 50,2,2,255]);
+        assert_eq!(right, [50,0,4,255, 50,0,6,255, 50,2,4,255, 50,2,6,255]);
+        assert_eq!((lp, rp), (left.as_ptr(), right.as_ptr()));
 
         drop(writer);
         drop(reader);

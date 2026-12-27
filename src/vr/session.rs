@@ -3333,6 +3333,7 @@ fn spawn_vr_stereo_streamer_at(
                 let mut next_tick = Instant::now();
                 let mut frame_no: u32 = 0;
                 let mut pair_frame_index: u32 = 1;
+                let shm_pool = Arc::new(shm_encoder::ShmBufferPool::default());
                 let mut last_shm_frame_at = Instant::now() - Duration::from_secs(10);
                 let mut last_stat_at = Instant::now();
                 let mut stat_shm_frames: u64 = 0;
@@ -3507,10 +3508,19 @@ fn spawn_vr_stereo_streamer_at(
                     }
 
                     let mut pushed_real = false;
+                    // Do not memcpy tens of MiB and then discover that the pair
+                    // cannot enter the raw queues. The latest SHM seq is retained
+                    // for the next tick. Only synthesize when a real read was tried.
+                    let mut checked_shm = shm_reader.is_none();
                     if let Some(reader) = shm_reader.as_mut()
-                        && let Some((left_rgba, right_rgba, shm_ts, shm_lg, shm_rg, shm_pose)) =
-                            reader.try_read_stereo_rgba(w, h)
-                        {
+                        && let Some((left_slot, right_slot)) = shm_encoder::reserve_raw_pair(&left_raw_tx, &right_raw_tx)
+                    {
+                        checked_shm = true;
+                        let mut left_rgba = shm_pool.acquire();
+                        let mut right_rgba = shm_pool.acquire();
+                        if let Some((shm_ts, shm_lg, shm_rg, shm_pose)) = reader.try_read_stereo_rgba_into(
+                            w, h, left_rgba.bytes_mut(), right_rgba.bytes_mut(),
+                        ) {
                             let meta_ts = if shm_ts > 0 { shm_ts } else { capture_ns };
                             let (frame_pose, frame_pose_ts) = if let Some(p) = shm_pose {
                                 (
@@ -3529,35 +3539,34 @@ fn spawn_vr_stereo_streamer_at(
                             };
                             let lg = sanitize_gaze(shm_lg, left_gaze);
                             let rg = sanitize_gaze(shm_rg, right_gaze);
-                            if left_raw_tx.capacity() > 0 && right_raw_tx.capacity() > 0 {
-                                let fidx = pair_frame_index;
-                                pair_frame_index = pair_frame_index.wrapping_add(1).max(1);
-                                let _ = left_raw_tx.try_send((
-                                    shm_encoder::RawEyeFrame::Shm(left_rgba),
-                                    FramePoseMeta {
-                                        frame_index: fidx,
-                                        pose: frame_pose,
-                                        pose_ts: frame_pose_ts,
-                                        capture_ns: meta_ts,
-                                        gaze: lg,
-                                    },
-                                ));
-                                let _ = right_raw_tx.try_send((
-                                    shm_encoder::RawEyeFrame::Shm(right_rgba),
-                                    FramePoseMeta {
-                                        frame_index: fidx,
-                                        pose: frame_pose,
-                                        pose_ts: frame_pose_ts,
-                                        capture_ns: meta_ts,
-                                        gaze: rg,
-                                    },
-                                ));
-                                hub.steamvr_frames_captured.fetch_add(1, Ordering::Relaxed);
-                                stat_shm_frames += 1;
-                            }
+                            let fidx = pair_frame_index;
+                            pair_frame_index = pair_frame_index.wrapping_add(1).max(1);
+                            left_slot.send((
+                                shm_encoder::RawEyeFrame::Shm(left_rgba),
+                                FramePoseMeta {
+                                    frame_index: fidx,
+                                    pose: frame_pose,
+                                    pose_ts: frame_pose_ts,
+                                    capture_ns: meta_ts,
+                                    gaze: lg,
+                                },
+                            ));
+                            right_slot.send((
+                                shm_encoder::RawEyeFrame::Shm(right_rgba),
+                                FramePoseMeta {
+                                    frame_index: fidx,
+                                    pose: frame_pose,
+                                    pose_ts: frame_pose_ts,
+                                    capture_ns: meta_ts,
+                                    gaze: rg,
+                                },
+                            ));
+                            hub.steamvr_frames_captured.fetch_add(1, Ordering::Relaxed);
+                            stat_shm_frames += 1;
                             last_shm_frame_at = Instant::now();
                             pushed_real = true;
                         }
+                    }
                     if last_stat_at.elapsed() >= Duration::from_secs(5) {
                         debug!(
                             shm_frames_5s = stat_shm_frames,
@@ -3570,17 +3579,17 @@ fn spawn_vr_stereo_streamer_at(
                         last_stat_at = Instant::now();
                     }
 
-                    if !pushed_real
+                    if checked_shm && !pushed_real
                         && frame_source != VrFrameSource::SteamVrOnly
                         && last_shm_frame_at.elapsed() > Duration::from_millis(500)
-                        && left_raw_tx.capacity() > 0 && right_raw_tx.capacity() > 0 {
+                        && let Some((left_slot, right_slot)) = shm_encoder::reserve_raw_pair(&left_raw_tx, &right_raw_tx) {
                             let fidx = pair_frame_index;
                             pair_frame_index = pair_frame_index.wrapping_add(1).max(1);
-                            let left_rgba =
-                                render_vr_horizon_frame(w, h, &snap.hmd_orientation, -0.5, frame_no);
-                            let right_rgba =
-                                render_vr_horizon_frame(w, h, &snap.hmd_orientation, 0.5, frame_no);
-                            let _ = left_raw_tx.try_send((
+                            let mut left_rgba = shm_pool.acquire();
+                            let mut right_rgba = shm_pool.acquire();
+                            render_vr_horizon_frame(w, h, &snap.hmd_orientation, -0.5, frame_no, left_rgba.bytes_mut());
+                            render_vr_horizon_frame(w, h, &snap.hmd_orientation, 0.5, frame_no, right_rgba.bytes_mut());
+                            left_slot.send((
                                 shm_encoder::RawEyeFrame::Shm(left_rgba),
                                 FramePoseMeta {
                                     frame_index: fidx,
@@ -3590,7 +3599,7 @@ fn spawn_vr_stereo_streamer_at(
                                     gaze: left_gaze,
                                 },
                             ));
-                            let _ = right_raw_tx.try_send((
+                            right_slot.send((
                                 shm_encoder::RawEyeFrame::Shm(right_rgba),
                                 FramePoseMeta {
                                     frame_index: fidx,
@@ -3710,7 +3719,8 @@ fn render_vr_horizon_frame(
     quat: &[f32; 4],
     eye_offset: f32,
     frame_no: u32,
-) -> Vec<u8> {
+    rgba: &mut Vec<u8>,
+) {
     let [qx, qy, qz, qw] = *quat;
     let sinp = (2.0 * (qw * qx - qy * qz)).clamp(-1.0, 1.0);
     let pitch = sinp.asin();
@@ -3720,13 +3730,14 @@ fn render_vr_horizon_frame(
     let yaw_px = ((yaw * 220.0 + eye_offset * 40.0) as i32).rem_euclid(128);
     let pulse = ((frame_no % 120) as i32 - 60).unsigned_abs() as u8;
 
-    let mut rgba = vec![255u8; width * height * 4];
+    rgba.resize(width * height * 4, 255);
     for y in 0..height {
         let row_off = y * width * 4;
         let is_sky = (y as i32) < horizon_y;
         let is_horizon = ((y as i32) - horizon_y).abs() <= 2;
         for x in 0..width {
             let px = row_off + x * 4;
+            rgba[px + 3] = 255; // pooled buffers may have come from a real capture
             if is_horizon {
                 rgba[px] = 255;
                 rgba[px + 1] = 210;
@@ -3751,12 +3762,24 @@ fn render_vr_horizon_frame(
             }
         }
     }
-    rgba
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthetic_rgba_fully_overwrites_reused_shm_buffer() {
+        let mut pooled = vec![13; 4*8*8];
+        let ptr = pooled.as_ptr();
+        let mut fresh = Vec::new();
+        render_vr_horizon_frame(8, 8, &[0.0, 0.0, 0.0, 1.0], -0.5, 5, &mut pooled);
+        render_vr_horizon_frame(8, 8, &[0.0, 0.0, 0.0, 1.0], -0.5, 5, &mut fresh);
+        assert_eq!(pooled, fresh);
+        assert_eq!(ptr, pooled.as_ptr());
+        assert!(pooled.chunks_exact(4).all(|p| p[3] == 255));
+    }
+
     use crate::proto::ps_rpc::{HandAimState, HandJointLocation, Pose, Quaternion, Vector};
 
     #[tokio::test]
