@@ -226,3 +226,5 @@ Linux TCP disables busy polling after two seconds without media writes and reque
 `tcp_total` measures enqueue to local write completion for each frame rather than adding percentiles. For short diagnostics, `RUST_LOG=pico_connect_linux::wire_video=trace` correlates async QSV admission with TCP writes by channel and frame index when dynamic headers are identifiable. Admission includes surface preparation or cached repeat work, not headset decoding or presentation.
 
 Native Linux Wayland pacing and timer-only NVENC PipeWire throttling reuse a monotonic `timerfd` by default. Workers block without spinning; encoder completion, backpressure and damage waits remain event-driven. Set `PICO_DESKTOP_PRECISE_WAIT=0` to use ordinary sleep for comparison. Sleep is also the fallback if timer setup or use fails. Scheduler latency still applies.
+
+At native refresh rates, repeated late Wayland damage completions can advance the next capture request. The minimum interval adjusts from 75% down to 62.5% of the refresh period, recovers gradually on stable frames and resets after prolonged idle. Set `PICO_DESKTOP_ADAPTIVE_LEAD=0` to keep the fixed 75% guard.

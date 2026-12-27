@@ -207,6 +207,7 @@ pub(super) struct Capture {
     prefetched: Option<ZwlrScreencopyFrameV1>,
     pending: Option<ZwlrScreencopyFrameV1>, copied: bool, previous: bool,
     damage: bool, request_slot: Instant, pending_since: Instant, interval: Duration,
+    lead: Option<DamageLead>,
     fps: u32, output_refresh_mhz: Option<u32>, last_ready: Option<Instant>,
     linear_bgra: bool, linear_rgba: bool,
     damage_copy: bool,
@@ -302,6 +303,47 @@ fn native_vblank_guard(target_fps: u32, output_refresh_mhz: Option<u32>) -> Opti
     let native_ns = 1_000_000_000_000u64 / u64::from(mhz);
     Some(Duration::from_nanos(native_ns * 3 / 4))
 }
+// Only advance damage requests. A late response can reflect a static screen,
+// so require repeated misses after timely requests, and decay slowly.
+#[derive(Default)]
+struct DamageLead {
+    steps: u32,
+    late: u8,
+    stable: u8,
+}
+
+impl DamageLead {
+    fn guard(&self, base: Duration) -> Duration {
+        // 3/4 to 5/8 of a native period, in 1/32-period steps.
+        base - base * self.steps / 24
+    }
+
+    fn observe(&mut self, base: Duration, request_age: Duration, gap: Duration) {
+        let period = base * 4 / 3;
+        if gap > period * 9 / 4 {
+            *self = Self::default();
+        } else if request_age >= period || gap < period * 3 / 4 {
+            // Downstream stall or early wake: not compositor pressure.
+            self.late = 0;
+            self.stable = 0;
+        } else if gap > period * 9 / 8 {
+            self.stable = 0;
+            self.late += 1;
+            if self.late == 2 {
+                self.steps = (self.steps + 1).min(4);
+                self.late = 0;
+            }
+        } else {
+            self.late = 0;
+            self.stable += 1;
+            if self.stable == 32 {
+                self.steps = self.steps.saturating_sub(1);
+                self.stable = 0;
+            }
+        }
+    }
+}
+
 // Keep the scheduled phase through small wake-up delays. Rebase after a
 // missed slot or idle damage wait instead of issuing catch-up requests.
 fn advance_slot(previous: Instant, interval: Duration, now: Instant) -> Instant {
@@ -358,6 +400,8 @@ impl Capture {
             prefetched: None, pending: None, copied: false, previous: false,
             damage: std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0"),
             request_slot: Instant::now() - interval, pending_since: Instant::now(), interval,
+            lead: std::env::var_os("PICO_DESKTOP_ADAPTIVE_LEAD")
+                .is_none_or(|v| v != "0").then(DamageLead::default),
             fps: fps.clamp(1, crate::refresh_rate::MAX_DESKTOP_FPS), output_refresh_mhz: None, last_ready: None,
             linear_bgra, linear_rgba, damage_copy: false, followups: None })
     }
@@ -577,9 +621,11 @@ impl Capture {
     pub(super) fn set_fps(&mut self, fps: u32) {
         self.fps = fps.clamp(1, crate::refresh_rate::MAX_DESKTOP_FPS);
         self.interval = frame_interval(fps);
+        if let Some(lead) = &mut self.lead { *lead = DamageLead::default(); }
     }
     pub(super) fn set_output_refresh_mhz(&mut self, mhz: Option<u32>) {
         self.output_refresh_mhz = mhz;
+        if let Some(lead) = &mut self.lead { *lead = DamageLead::default(); }
     }
     // Format events are normally already in the socket after encoding the
     // previous QSV frame. A read guard performs a nonblocking read, so avoid
@@ -609,7 +655,7 @@ impl Capture {
             && let Some(guard) = native_vblank_guard(self.fps, self.output_refresh_mhz)
             && let Some(ready_at) = self.last_ready
         {
-            ready_at + guard
+            ready_at + self.lead.as_ref().map_or(guard, |lead| lead.guard(guard))
         } else {
             self.request_slot + self.interval
         }
@@ -751,6 +797,13 @@ impl Capture {
             return Ok(false);
         }
         let now = Instant::now();
+        if self.damage_copy
+            && let Some(lead) = &mut self.lead
+            && let Some(last) = self.last_ready
+            && let Some(base) = native_vblank_guard(self.fps, self.output_refresh_mhz)
+        {
+            lead.observe(base, self.pending_since.saturating_duration_since(last), now.duration_since(last));
+        }
         self.last_ready = Some(now);
         if crate::media::timing::enabled() {
             // Damage waits include static desktop time, not just GPU work.
@@ -832,6 +885,22 @@ fn advance_ring_slot(slot: usize, ring_len: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn damage_lead_is_bounded_and_ignores_idle_and_late_submissions() {
+        let base = Duration::from_millis(12);
+        let mut lead = DamageLead::default();
+        for _ in 0..8 { lead.observe(base, Duration::from_millis(17), base * 2); }
+        assert_eq!(lead.guard(base), base);
+        lead.observe(base, base, base * 2);
+        assert_eq!(lead.guard(base), base);
+        for _ in 0..15 { lead.observe(base, base, base * 2); }
+        assert_eq!(lead.guard(base), Duration::from_millis(10));
+        for _ in 0..32 { lead.observe(base, base, Duration::from_millis(16)); }
+        assert_eq!(lead.guard(base), Duration::from_micros(10_500));
+        lead.observe(base, base, Duration::from_secs(2));
+        assert_eq!(lead.guard(base), base);
+    }
+
     #[test]
     fn ring_slot_alternates_when_double_buffered_and_stays_zero_when_single() {
         assert_eq!(advance_ring_slot(0, 1), 0);
