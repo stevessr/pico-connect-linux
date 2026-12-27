@@ -288,6 +288,81 @@ pub fn nearest_display_selection(output_name: &str) -> Option<EncoderSelection> 
     })
 }
 
+/// Detect the GPU currently used by the active Wayland compositor via `SO_PEERCRED` on
+/// `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY` and `/proc/<pid>/fd`.
+#[cfg(target_os = "linux")]
+pub fn compositor_render_gpu() -> Option<EncoderGpu> {
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let display = std::env::var_os("WAYLAND_DISPLAY")?;
+    let sock_path = Path::new(&runtime_dir).join(display);
+    let stream = UnixStream::connect(&sock_path).ok()?;
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if rc != 0 || cred.pid <= 0 {
+        return None;
+    }
+    let fd_dir = format!("/proc/{}/fd", cred.pid);
+    let entries = fs::read_dir(fd_dir).ok()?;
+    let gpus = encoder_gpus();
+    let mut found: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(target) = fs::read_link(entry.path()) else {
+            continue;
+        };
+        let Some(s) = target.to_str() else { continue };
+        if s.starts_with("/dev/dri/renderD") && !found.iter().any(|x| x == s) {
+            found.push(s.to_owned());
+        }
+    }
+    // Prefer discrete NVIDIA render node if compositor holds both (e.g. niri on RTX 4070m).
+    found
+        .into_iter()
+        .filter_map(|node| gpus.iter().find(|g| g.node == node).cloned())
+        .max_by_key(|g| usize::from(g.vendor == 0x10de))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn compositor_render_gpu() -> Option<EncoderGpu> {
+    None
+}
+
+fn smart_desktop_selection_from_gpus(
+    compositor_gpu: Option<EncoderGpu>,
+    display_gpu: Option<EncoderGpu>,
+    prefer_vpl: bool,
+) -> Option<EncoderSelection> {
+    let gpu = compositor_gpu.or(display_gpu)?;
+    let backend = match gpu.vendor {
+        0x10de => EncoderBackend::Nvenc,
+        0x8086 if prefer_vpl => EncoderBackend::Vpl,
+        0x8086 => EncoderBackend::Qsv,
+        _ => EncoderBackend::Vaapi,
+    };
+    Some(EncoderSelection {
+        backend,
+        gpu: Some(gpu.id),
+    })
+}
+
+/// Prefer the active Wayland compositor's render GPU (zero-PCIe copy on hybrid laptops where
+/// e.g. `niri` renders on RTX 4070m while `eDP-1` is wired to Intel iGPU); fall back to the
+/// physical connector owner. On Intel, prefers in-process oneVPL when built.
+pub fn smart_desktop_selection(output_name: &str) -> Option<EncoderSelection> {
+    let prefer_vpl = cfg!(native_vpl) && std::env::var_os("PICO_PREFER_VPL").is_none_or(|v| v != "0");
+    smart_desktop_selection_from_gpus(compositor_render_gpu(), display_gpu(output_name), prefer_vpl)
+}
+
 fn display_gpu_in_drm_root(
     drm_root: &Path,
     output_name: &str,
@@ -511,5 +586,32 @@ mod tests {
         assert!(display_gpu_in_drm_root(&drm, "eDP-2", &gpus).is_none());
         assert!(display_gpu_in_drm_root(&drm, "virtual-1", &gpus).is_none());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn smart_desktop_selection_prefers_compositor_gpu_and_vpl() {
+        let intel = EncoderGpu {
+            id: "0000:00:02.0".into(),
+            node: "/dev/dri/renderD128".into(),
+            label: "Intel".into(),
+            vendor: 0x8086,
+        };
+        let nvidia = EncoderGpu {
+            id: "0000:01:00.0".into(),
+            node: "/dev/dri/renderD129".into(),
+            label: "NVIDIA".into(),
+            vendor: 0x10de,
+        };
+        // Hybrid: eDP-1 on Intel, compositor on NVIDIA -> pick NVIDIA NVENC (0 PCIe copy).
+        let sel = smart_desktop_selection_from_gpus(Some(nvidia.clone()), Some(intel.clone()), true).unwrap();
+        assert_eq!((sel.backend, sel.gpu.as_deref()), (EncoderBackend::Nvenc, Some("0000:01:00.0")));
+        // Fallback to display GPU when compositor GPU unknown -> Intel VPL or QSV.
+        let sel_vpl = smart_desktop_selection_from_gpus(None, Some(intel.clone()), true).unwrap();
+        assert_eq!(sel_vpl.backend, EncoderBackend::Vpl);
+        let sel_qsv = smart_desktop_selection_from_gpus(None, Some(intel), false).unwrap();
+        assert_eq!(sel_qsv.backend, EncoderBackend::Qsv);
+        assert!(smart_desktop_selection_from_gpus(None, None, true).is_none());
+        // Smoke check on current host.
+        let _ = compositor_render_gpu();
     }
 }
