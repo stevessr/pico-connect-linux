@@ -932,10 +932,8 @@ fn stream(
             }
         }
         if async_depth >= 2 {
-            let slot = cap.next_slot();
-            encoder.sync_slot(slot)?;
             let timeout = if encoder.inflight() > 0 { Duration::ZERO } else { capture_budget };
-            let fresh = cap.next_qsv_for(timeout)?;
+            let fresh = cap.next_qsv_fenced(timeout, |slot| encoder.sync_slot(slot))?;
             if let Some(frame) = fresh.as_ref() {
                 let enc_t0 = Instant::now();
                 if encoder.inflight() >= 2
@@ -955,9 +953,7 @@ fn stream(
                 let _ = encoder.submit(None, need_idr)?;
             }
         } else {
-            let slot = cap.next_slot();
-            encoder.sync_slot(slot)?;
-            let fresh = cap.next_qsv_for(capture_budget)?;
+            let fresh = cap.next_qsv_fenced(capture_budget, |slot| encoder.sync_slot(slot))?;
             let enc_t0 = Instant::now();
             let encoded = if let Some(frame) = fresh.as_ref() {
                 encoder.encode_packet(Some(frame), need_idr)?

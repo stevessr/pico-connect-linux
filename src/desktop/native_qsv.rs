@@ -1449,8 +1449,8 @@ fn stream(
                         started && (need_idr || last_encode.elapsed() >= Duration::from_secs(1));
                     if urgent {
                         waiting = false;
-                        encoder.sync_slot(cap.next_slot())?;
-                        let (surface, vpp_us) = if let Some(frame) = cap.next_qsv(0)? {
+                        let fresh = cap.next_qsv_fenced(Duration::ZERO, |slot| encoder.sync_slot(slot))?;
+                        let (surface, vpp_us) = if let Some(frame) = fresh {
                             stats.record_fresh(false);
                             let vpp_start = Instant::now();
                             let surf = encoder.vpp(&frame)?;
@@ -1515,11 +1515,6 @@ fn stream(
                     continue;
                 }
                 waiting = backlog;
-                // An issued copy was already fenced; don't sync the same RGB
-                // slot again every time a nonblocking readiness probe misses.
-                if !cap.copy_in_progress() {
-                    encoder.sync_slot(cap.next_slot())?;
-                }
                 let timeout = if backlog {
                     Duration::ZERO
                 } else if in_flight {
@@ -1527,7 +1522,7 @@ fn stream(
                 } else {
                     Duration::from_millis(10)
                 };
-                if let Some(frame) = cap.next_qsv_for(timeout)? {
+                if let Some(frame) = cap.next_qsv_fenced(timeout, |slot| encoder.sync_slot(slot))? {
                     stats.record_fresh(in_flight);
                     stats.replaced += u64::from(pending.is_some());
                     pending = Some(encoder.prepare_surface(&frame)?);
@@ -1588,8 +1583,8 @@ fn stream(
             }
             waiting = false;
             let urgent = started && (need_idr || last_encode.elapsed() >= Duration::from_secs(1));
-            encoder.sync_slot(cap.next_slot())?;
-            let frame = cap.next_qsv(if urgent { 0 } else { 10 })?;
+            let timeout = if urgent { Duration::ZERO } else { Duration::from_millis(10) };
+            let frame = cap.next_qsv_fenced(timeout, |slot| encoder.sync_slot(slot))?;
             if frame.is_none() {
                 if !started && buffered == 0 {
                     continue;
@@ -2028,8 +2023,7 @@ mod tests {
             let mut keys = 0;
             let mut requested = false;
             while start.elapsed() < Duration::from_secs(8) {
-                encoder.sync_slot(cap.next_slot())?;
-                let Some(frame) = cap.next_qsv(10)? else {
+                let Some(frame) = cap.next_qsv_fenced(Duration::from_millis(10), |slot| encoder.sync_slot(slot))? else {
                     continue;
                 };
                 let force = !requested && arrivals.len() >= 75;

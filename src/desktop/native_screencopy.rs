@@ -735,7 +735,7 @@ impl Capture {
         Ok(())
     }
 
-    fn poll_ready(&mut self, timeout: Duration) -> Result<bool> {
+    fn poll_ready(&mut self, timeout: Duration, before_copy: impl FnOnce(usize) -> Result<()>) -> Result<bool> {
         let deadline = Instant::now() + timeout;
         let mut prefetched = false;
         if self.pending.is_none() {
@@ -776,6 +776,9 @@ impl Capture {
         }
         if self.state.failed { bail!("{}", crate::i18n::tr("compositor rejected screencopy frame", "合成器拒绝屏幕采集帧")); }
         if !self.copied && self.state.enumerated {
+            // Defer the RGB read fence through pacing and format negotiation.
+            // Fence before allocation replacement or compositor ownership.
+            before_copy(self.slot)?;
             self.select_buffer()?;
             let pending = self.pending.as_ref().unwrap();
             let buffer = self.buffers[self.slot].as_ref().unwrap().wl();
@@ -830,7 +833,16 @@ impl Capture {
 
     #[cfg(native_qsv)]
     pub(super) fn next_qsv_for(&mut self, timeout: Duration) -> Result<Option<QsvFrame<'_>>> {
-        if !self.poll_ready(timeout)? { return Ok(None); }
+        self.next_qsv_fenced(timeout, |_| Ok(()))
+    }
+
+    #[cfg(native_qsv)]
+    pub(super) fn next_qsv_fenced(
+        &mut self,
+        timeout: Duration,
+        before_copy: impl FnOnce(usize) -> Result<()>,
+    ) -> Result<Option<QsvFrame<'_>>> {
+        if !self.poll_ready(timeout, before_copy)? { return Ok(None); }
         anyhow::ensure!(!self.state.inverted, "inverted QSV source");
         let ready_slot = self.slot;
         self.slot = (self.slot + 1) % self.ring_len;
@@ -848,7 +860,7 @@ impl Capture {
     }
 
     pub(super) fn next_with_timeout(&mut self, out: &mut PwFrame, timeout:i32) -> Result<bool> {
-        if !self.poll_ready(Duration::from_millis(timeout.max(0) as u64))? { return Ok(false); }
+        if !self.poll_ready(Duration::from_millis(timeout.max(0) as u64), |_| Ok(()))? { return Ok(false); }
         let ready_slot = self.slot;
         self.slot = advance_ring_slot(self.slot, self.ring_len);
         *out = match self.buffers[ready_slot].as_ref().context(crate::i18n::tr("ready without buffer", "采集帧已就绪但没有缓冲区"))? {
