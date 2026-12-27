@@ -1793,9 +1793,12 @@ public:
                         const double fps = static_cast<double>(dp_stat_frames_) / secs;
                         const double vb_hz = static_cast<double>(vb_delta) / secs;
                         const double pose_hz = static_cast<double>(pose_delta) / secs;
+                        const auto pacing = dp_out_.TakePacingStats();
                         pico_dp::DpLog(
-                            "[pico_dp] Stats 2s: frames=%u fps=%.1f hw_vb=%d vb_hz=%.1f pose_hz=%.1f tl=%lldus acq=%lldus sub=%lldus pres=%lldus fence=%lldus sc=%u layers_max=%u q=[%.3f,%.3f,%.3f,%.3f]\n",
-                            dp_stat_frames_, fps, hw_vb ? 1 : 0, vb_hz, pose_hz,
+                            "[pico_dp] Stats 2s: frames=%u fps=%.1f lat=%lldus drop=%llu drain=%llu hw_vb=%d vb_hz=%.1f pose_hz=%.1f tl=%lldus acq=%lldus sub=%lldus pres=%lldus fence=%lldus sc=%u layers_max=%u q=[%.3f,%.3f,%.3f,%.3f]\n",
+                            dp_stat_frames_, fps, static_cast<long long>(pacing.avg_latency_us),
+                            static_cast<unsigned long long>(pacing.dropped),
+                            static_cast<unsigned long long>(pacing.drains), hw_vb ? 1 : 0, vb_hz, pose_hz,
                             static_cast<long long>(dp_stat_tl_sum_ / dp_stat_frames_),
                             static_cast<long long>(dp_stat_acq_sum_ / dp_stat_frames_),
                             static_cast<long long>(dp_stat_sub_sum_ / dp_stat_frames_),
@@ -1889,11 +1892,10 @@ public:
         {
             std::unique_lock<std::mutex> dvlk(dp_vblank_mu_);
             if (dp_present_pending_ && dp_async_frame_ != 0 && dp_out_.IsKmsAsync()) {
-                // Async KMS: wait (at most ~1 frame) for our own frame to land, then release the
-                // compositor at the next running-start point (`lead` before a real vblank). On time,
-                // the frame lands first and nothing extra is waited; if a flip queue built up, the
-                // bounded wait skips one compositor frame and restores 1 frame in flight; when the
-                // GPU is the bottleneck, we stop waiting after ~1 frame so the GPU stays fed.
+                // Async KMS: wait (at most ~1 frame) until the previous frame is on screen, then
+                // release the compositor at the next running-start point (`lead` before a real
+                // vblank). Our own frame may still be rendering, which keeps the GPU fed and lets
+                // the rate follow the GPU instead of falling to half the refresh rate.
                 dp_present_pending_ = false;
                 int64_t period_ns = dp_hw_vblank_period_ns_;
                 if (period_ns < 5'000'000LL || period_ns > 25'000'000LL) {
@@ -1902,8 +1904,8 @@ public:
                 const uint64_t frame = dp_async_frame_;
                 const auto present_tp = dp_async_present_tp_;
                 dvlk.unlock();
-                dp_out_.WaitFrameLanded(frame, present_tp + std::chrono::nanoseconds(period_ns) +
-                                                   std::chrono::milliseconds(1));
+                dp_out_.WaitPipelineSlot(frame, present_tp + std::chrono::nanoseconds(period_ns) +
+                                                    std::chrono::milliseconds(1));
                 std::chrono::steady_clock::time_point vb_tp;
                 {
                     std::lock_guard<std::mutex> plk(dp_vblank_mu_);

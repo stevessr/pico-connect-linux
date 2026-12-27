@@ -620,11 +620,42 @@ public:
         int64_t margin_us = 0;
         bool missed = false;
     };
-    // Wait (bounded) until frame `frame` or a newer one is on screen.
-    bool WaitFrameLanded(uint64_t frame, std::chrono::steady_clock::time_point deadline) {
+    // Wait (bounded) until the compositor may start its next frame after submitting `frame`: the
+    // previous frame is on screen and `frame` itself is committed, so one frame can still render
+    // while the app already works on the next one. Waiting for `frame` itself to land instead
+    // serializes the app and the GPU: any frame a little longer than the lead then costs two whole
+    // vblanks, and the rate sticks at half the refresh rate even after the load drops.
+    // The price is that a hitch can leave a finished frame waiting in front of every vblank (+1
+    // refresh of latency for good), so once that is seen, wait for `frame` itself one time.
+    void WaitPipelineSlot(uint64_t frame, std::chrono::steady_clock::time_point deadline) {
         std::unique_lock<std::mutex> lk(kq_mu_);
-        return kq_cv_.wait_until(lk, deadline, [this, frame] { return kq_landed_frame_ >= frame || kq_stop_; }) &&
-               kq_landed_frame_ >= frame;
+        const bool drain = kq_late_run_ >= kStandingQueueFrames;
+        if (drain) {
+            kq_late_run_ = 0;
+            ++kq_drains_;
+        }
+        kq_cv_.wait_until(lk, deadline, [this, frame, drain] {
+            return kq_stop_ || kq_landed_frame_ >= frame || (!drain && kq_pending_.buf < 0);
+        });
+    }
+
+    // Present -> on screen latency and queue counters since the last call.
+    struct PacingStats {
+        int64_t avg_latency_us = 0;
+        uint64_t dropped = 0;
+        uint64_t drains = 0;
+    };
+    PacingStats TakePacingStats() {
+        std::lock_guard<std::mutex> lk(kq_mu_);
+        PacingStats st;
+        if (kq_latency_n_ > 0) st.avg_latency_us = kq_latency_sum_us_ / static_cast<int64_t>(kq_latency_n_);
+        st.dropped = kq_dropped_ - kq_dropped_reported_;
+        st.drains = kq_drains_ - kq_drains_reported_;
+        kq_latency_sum_us_ = 0;
+        kq_latency_n_ = 0;
+        kq_dropped_reported_ = kq_dropped_;
+        kq_drains_reported_ = kq_drains_;
+        return st;
     }
 
     // Wait (bounded) until every async render submitted so far has finished on the GPU, so the
@@ -2332,6 +2363,7 @@ private:
             kq_on_screen_ = -1;
             kq_queued_ = -1;
             kq_pending_ = KqPending{};
+            kq_late_run_ = 0;
             kq_watch_.clear();
             lead_samples_.clear();
         }
@@ -2454,8 +2486,16 @@ private:
                 if (!landed) continue;
                 const auto when = kms_.LastFlipTime();
                 KmsBuf& kb = kms_bufs_[kq_queued_];
+                // Rendered more than a full refresh before it landed: not late, but held up by the
+                // flip in front of it. More lead would not help, WaitPipelineSlot() drains it.
+                const bool held_up = period_ns > 0 && !kb.watch_pending &&
+                                     (when - kb.gpu_done) > std::chrono::nanoseconds(period_ns);
+                kq_late_run_ = held_up ? kq_late_run_ + 1u : 0u;
+                kq_latency_sum_us_ +=
+                    std::chrono::duration_cast<std::chrono::microseconds>(when - kq_queued_present_).count();
+                ++kq_latency_n_;
                 LeadSample smp;
-                smp.missed = period_ns > 0 &&
+                smp.missed = period_ns > 0 && !held_up &&
                              (when - kq_queued_present_) > std::chrono::nanoseconds(period_ns + 500'000);
                 smp.margin_us = (kb.gpu_done.time_since_epoch().count() != 0)
                                     ? std::chrono::duration_cast<std::chrono::microseconds>(when - kb.gpu_done).count()
@@ -2845,6 +2885,15 @@ private:
     std::vector<int> kq_watch_;
     std::vector<LeadSample> lead_samples_;
     uint64_t kq_dropped_ = 0;
+    uint64_t kq_dropped_reported_ = 0;
+    // Consecutive landed frames that had been ready for more than a full refresh (see
+    // WaitPipelineSlot). A few are normal while the frame time varies around the refresh period.
+    static constexpr uint32_t kStandingQueueFrames = 3;
+    uint32_t kq_late_run_ = 0;
+    uint64_t kq_drains_ = 0;
+    uint64_t kq_drains_reported_ = 0;
+    int64_t kq_latency_sum_us_ = 0;
+    uint64_t kq_latency_n_ = 0;
     uint64_t kq_busy_drops_ = 0;
     std::thread kq_flip_thread_;
     std::thread kq_watch_thread_;

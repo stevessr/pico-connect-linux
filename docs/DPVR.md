@@ -96,6 +96,8 @@ tiled buffers, broken on NVIDIA), `PICO_DP_LIVE_GAZE=0`, `PICO_DP_KMS_EDID_RATE=
   `IN_FENCE_FD` sync_file, and `Present()` returns in microseconds.
 - Running start: SteamVR is told vsync happens `lead` before the real vblank so the frame lands on that vblank;
   the lead adapts to the measured GPU-done → vblank margin.
+- Pacing: the next frame starts once the *previous* one is on screen, so one frame can still render meanwhile and the
+  rate follows the GPU (e.g. 70 fps) instead of locking to 45; a finished frame left waiting in the queue is drained.
 - nvidia-drm has no CRTC vblank events; vblanks are predicted from page flips with the exact mode period.
 
 ## Known issues

@@ -89,6 +89,7 @@ vrserver 环境变量：`PICO_DP_VK_DISPLAY=1`、`PICO_DP_KMS_TILED=1`（直接�
 - 扫描缓冲是 **nvidia-drm 自己分配的 DRM dumb buffer**，再导入 Vulkan。由 Vulkan 导出的 dma-buf 在 NVIDIA 上会被扫描成别处的显存内容。
 - 全异步：GPU 自己等 SteamVR 的 timeline 信号，显示引擎通过 `IN_FENCE_FD` 等 GPU 渲染完，`Present()` 微秒级返回。
 - 提前起跑：告诉 SteamVR 垂直同步比真实时刻早 `lead`，让画面正好赶上这次刷新；`lead` 根据“GPU 完成到垂直同步”的余量自动调整。
+- 帧节拍：*上一帧*上屏后就开始下一帧，允许一帧同时在渲染，帧率跟随 GPU（例如 70 帧）而不会锁在 45；若有渲染好的帧一直在排队，会自动排空。
 - nvidia-drm 没有 CRTC vblank 事件，垂直同步由翻页事件加显示模式的精确周期推算。
 
 ## 已知问题
