@@ -146,12 +146,43 @@ pub enum PeerProtocol {
 }
 
 impl PeerProtocol {
-    /// The version we report in `PICOConnectAppInfo`. 10.6.x compares the first two parts.
+    /// The default version we report in `PICOConnectAppInfo`.
+    /// 10.6.x and 20.x compare the first two dot-separated components (`major.minor`) against
+    /// their own version (`PSSDeviceContainer.Companion` in the headset app).
     pub fn app_version_name(self) -> &'static str {
         match self {
             Self::Modern => "20.6.7.8",
             Self::Connect10 => "10.6.7",
         }
+    }
+
+    /// The `PICOConnectAppInfo.app_version_name` to advertise to a headset whose Channel 0
+    /// `ServiceInfo.service_version` (sent in `ConnectPeerServiceReq`/`Resp` before
+    /// `ApplyConnectPermissionRequest`) was observed.
+    ///
+    /// Official PICO Connect 20.x headsets embed `2.5.<minor>.<patch>` as their `service_version`
+    /// (`2.5.6.7` for 20.6.7, `2.5.7.5` for 20.7.5). Matching `20.<minor>.<patch>.<build>` keeps
+    /// both 20.6.x and 20.7.x (and future 20.x) headsets free of version-mismatch dialogs.
+    pub fn app_version_name_for_service(self, hmd_service_version: Option<&str>) -> String {
+        if self == Self::Modern
+            && let Some(ver) = hmd_service_version
+        {
+            let mut parts = ver.trim().split('.');
+            let major = parts.next().and_then(|s| s.parse::<u32>().ok());
+            let sub = parts.next().and_then(|s| s.parse::<u32>().ok());
+            let minor = parts.next().and_then(|s| s.parse::<u32>().ok());
+            let patch = parts.next().and_then(|s| s.parse::<u32>().ok());
+            if let (Some(2), Some(5), Some(minor), Some(patch)) = (major, sub, minor, patch)
+                && minor >= 6
+            {
+                return match (minor, patch) {
+                    (6, 7) => "20.6.7.8".to_string(),
+                    (7, 5) => "20.7.5.1".to_string(),
+                    _ => format!("20.{minor}.{patch}.1"),
+                };
+            }
+        }
+        self.app_version_name().to_string()
     }
 
     pub fn label(self) -> &'static str {
@@ -286,6 +317,29 @@ mod tests {
             Connect10
         );
         assert!(Connect10.app_version_name().starts_with("10.6."));
+        assert!(Modern.app_version_name().starts_with("20.6."));
+    }
+
+    #[test]
+    fn modern_version_matches_hmd_service_version() {
+        use PeerProtocol::*;
+        assert_eq!(Modern.app_version_name_for_service(None), "20.6.7.8");
+        assert_eq!(
+            Modern.app_version_name_for_service(Some("2.5.7.5")),
+            "20.7.5.1"
+        );
+        assert_eq!(
+            Modern.app_version_name_for_service(Some("2.5.6.7")),
+            "20.6.7.8"
+        );
+        assert_eq!(
+            Modern.app_version_name_for_service(Some("2.5.8.2")),
+            "20.8.2.1"
+        );
+        assert_eq!(
+            Connect10.app_version_name_for_service(Some("2.5.7.5")),
+            "10.6.7"
+        );
     }
 
     #[test]

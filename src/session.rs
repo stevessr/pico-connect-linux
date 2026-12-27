@@ -1280,6 +1280,7 @@ pub struct PeerSession {
     vr_event_channel: Option<u8>,
     connection_id: String,
     hmd_device_info: Option<DeviceInfo>,
+    hmd_service_version: Option<String>,
     channel_roles: HashMap<u8, ChannelRole>,
     displays: Vec<DisplayInfo>,
     /// PCH window mappings successfully sent to this headset.
@@ -1413,6 +1414,7 @@ impl PeerSession {
             vr_event_channel: None,
             connection_id: Uuid::new_v4().to_string(),
             hmd_device_info: None,
+            hmd_service_version: None,
             channel_roles: HashMap::new(),
             displays: initial_displays,
             pch_window_maps: BTreeMap::new(),
@@ -1510,6 +1512,19 @@ impl PeerSession {
         self.vr_hub.set_dp_mode(dp_mode, self.cfg.dpvr_rotation);
         self.vr_hub.set_refresh_rate(eff_fps as f32);
         let _ = write_driver_full_config(eff_w, eff_h, eff_fps, dp_mode, self.cfg.dpvr_rotation);
+    }
+
+    fn local_service_version(&self) -> String {
+        self.hmd_service_version
+            .clone()
+            .unwrap_or_else(|| self.cfg.local_service_info().service_version)
+    }
+
+    fn local_service_info(&self) -> ServiceInfo {
+        ServiceInfo {
+            service_version: self.local_service_version(),
+            ..self.cfg.local_service_info()
+        }
     }
 
     pub fn with_virtual_displays(mut self, vdisp_mgr: VirtualDisplayManager) -> Self {
@@ -2327,7 +2342,7 @@ impl PeerSession {
                             timestamp: now_ms(),
                             service_id: self.cfg.service_id.clone(),
                             connection_id: self.connection_id.clone(),
-                            service_version: "2.5.6.7".to_string(),
+                            service_version: self.local_service_version(),
                         };
                         let wire = encode_request_proto(
                             streaming_cmd::KEEP_ALIVE,
@@ -3684,6 +3699,14 @@ impl PeerSession {
                             return Ok(());
                         }
                         self.hmd_device_info = c.device_info;
+                        if let Some(sv) = c
+                            .service_info
+                            .as_ref()
+                            .map(|s| s.service_version.trim())
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.hmd_service_version = Some(sv.to_string());
+                        }
                         self.sync_controller_model();
                         if !c.connection_id.is_empty() {
                             self.connection_id = c.connection_id.clone();
@@ -3703,7 +3726,7 @@ impl PeerSession {
                         let resp = ConnectPeerServiceResp {
                             result: ok_result(),
                             device_info: Some(self.cfg.local_device_info()),
-                            service_info: Some(self.cfg.local_service_info()),
+                            service_info: Some(self.local_service_info()),
                             connection_id: self.connection_id.clone(),
                             telemetry_trace_id: c.telemetry_trace_id,
                         };
@@ -3714,6 +3737,9 @@ impl PeerSession {
                     streaming_cmd::COMPATIBLE_CONNECT_PEER_SERVICE => {
                         let c = CompatibleConnectPeerServiceReq::decode(req.body.as_slice())?;
                         debug!(device_name = %c.device_name, "{}", crate::i18n::tr("HMD CompatibleConnectPeerServiceReq", "收到头显 CompatibleConnectPeerServiceReq"));
+                        if !c.service_version.trim().is_empty() {
+                            self.hmd_service_version = Some(c.service_version.trim().to_string());
+                        }
                         self.hmd_device_info = Some(DeviceInfo {
                             device_id: c.device_id,
                             device_name: c.device_name,
@@ -3727,7 +3753,7 @@ impl PeerSession {
                             result: ok_result(),
                             service_id: self.cfg.service_id.clone(),
                             service_name: "StreamingServiceExternal".to_string(),
-                            service_version: "2.5.6.7".to_string(),
+                            service_version: self.local_service_version(),
                             device_id: self.cfg.device_id.clone(),
                             device_name: self.cfg.device_name.clone(),
                             device_os_type: self.cfg.device_os_type.clone(),
@@ -3775,11 +3801,16 @@ impl PeerSession {
                         } else {
                             trace!(ts = ka.timestamp, "{}", crate::i18n::tr("KeepAliveReq", "收到保活请求 KeepAliveReq"));
                         }
+                        if !ka.service_version.trim().is_empty()
+                            && self.hmd_service_version.is_none()
+                        {
+                            self.hmd_service_version = Some(ka.service_version.trim().to_string());
+                        }
                         let resp = KeepAliveResp {
                             timestamp: ka.timestamp,
                             service_id: self.cfg.service_id.clone(),
                             connection_id: self.connection_id.clone(),
-                            service_version: "2.5.6.7".to_string(),
+                            service_version: self.local_service_version(),
                         };
                         let wire = encode_response_proto(req.request_id, 0, &resp);
                         self.sender.try_send_ctrl(CHANNEL_RPC_MAIN, wire)?;
@@ -3872,6 +3903,14 @@ impl PeerSession {
                         crate::i18n::tr("ConnectPeerServiceResp accepted (standby discovery link ready)", "ConnectPeerServiceResp 已接受（待命发现链路就绪）")
                     );
                     self.hmd_device_info = c.device_info;
+                    if let Some(sv) = c
+                        .service_info
+                        .as_ref()
+                        .map(|s| s.service_version.trim())
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.hmd_service_version = Some(sv.to_string());
+                    }
                     self.sync_controller_model();
                     self.peer_connected = true;
                     push_runtime_log(
@@ -4103,12 +4142,23 @@ impl PeerSession {
                         self.sender.peer_addr()
                     ),
                 );
+                let peer_name = self.hmd_device_info.as_ref().map(|d| d.device_name.as_str());
+                let mut app_info = self.cfg.app_info(peer_name);
+                if self.cfg.app_version_name.is_none() && app_info.app_version_name == DEFAULT_APP_VERSION {
+                    app_info.app_version_name = crate::headset::PeerProtocol::Modern
+                        .app_version_name_for_service(self.hmd_service_version.as_deref());
+                }
+                info!(
+                    advertised = %app_info.app_version_name,
+                    hmd_service_version = ?self.hmd_service_version,
+                    "PICO Connect version reported to the headset"
+                );
                 let resp = ApplyConnectPermissionResponse {
                     result: ok_result(),
                     device_info: Some(self.cfg.local_device_info()),
                     connection_type: self.connection_type() as i32,
                     state_type: PicoConnectStateType::KPicoConnectStateIdle as i32,
-                    app_info: Some(self.cfg.app_info(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()))),
+                    app_info: Some(app_info),
                     config_json_string: self.cfg.connection_config_json_for(self.dp_announced, self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())),
                 };
                 self.reply_event(

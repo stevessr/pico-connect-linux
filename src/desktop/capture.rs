@@ -2377,6 +2377,7 @@ async fn run_gstreamer_pipewire_capture(
             {
                 Some(node_id) => PipeWireSource {
                     physical_generation: None,
+                    portal_fd_required: false,
                     node_id,
                     pw_fd: None,
                     crop: None,
@@ -2458,7 +2459,7 @@ async fn run_gstreamer_pipewire_capture(
                 continue;
             }
         }
-        let use_fd = pw.pw_fd.is_some() && !skip_portal_fd;
+        let use_fd = pw.pw_fd.is_some() && (!skip_portal_fd || pw.portal_fd_required);
         let path_arg = format!("path={}", pw.node_id);
         // Never let WirePlumber link a different source (e.g. a USB capture card / webcam) when
         // the target node is gone: a stale portal node id must fail, not stream the wrong video.
@@ -3105,7 +3106,7 @@ async fn run_gstreamer_pipewire_capture(
             vdisp_mgr.reopen_physical(generation).await;
             continue;
         }
-        if frames_this_run == 0 && use_fd && !measuring {
+        if frames_this_run == 0 && use_fd && !measuring && !pw.portal_fd_required {
             warn!(
                 display = %display_id,
                 "{}",

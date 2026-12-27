@@ -155,6 +155,7 @@ async fn run_handshake(device_name: &str) {
                 let cr = ConnectPeerServiceResp::decode(resp.body.as_slice()).unwrap();
                 assert_eq!(cr.result.unwrap().result_code, 0);
                 assert_eq!(cr.device_info.unwrap().device_name, "Linux-Test-PC");
+                assert_eq!(cr.service_info.unwrap().service_version, "2.5.6.7");
                 got_connect_resp = true;
             }
             RpcMessage::Request(req) => {
@@ -310,6 +311,7 @@ async fn run_handshake(device_name: &str) {
     let pr = ApplyConnectPermissionResponse::decode(em.contents.as_slice()).unwrap();
     assert_eq!(pr.result.unwrap().result_code, 0);
     assert_eq!(pr.app_info.as_ref().unwrap().app_version_code, 10);
+    assert_eq!(pr.app_info.as_ref().unwrap().app_version_name, if p4u { "10.6.6" } else { pico_connect_linux::session::DEFAULT_APP_VERSION });
     assert_eq!(pr.app_info.as_ref().unwrap().platform_type, "win32");
     // Verify official wire config_json_string schema (matches Electron InitializePICOConnectInfoEvent)
     let cfg_json: serde_json::Value = serde_json::from_str(&pr.config_json_string).unwrap();
@@ -994,4 +996,107 @@ async fn run_handshake(device_name: &str) {
         }
         assert!(got_resp, "expected SetDisplayResolutionResponse for {req_id}");
     }
+}
+
+#[tokio::test]
+async fn connect_20_7_5_handshake_matches_service_version() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let cfg = ServerConfig {
+        device_name: "Linux-Test-PC".to_string(),
+        audio_keep_pc_output: true,
+        audio_keep_pc_mic: true,
+        ..Default::default()
+    };
+    let vr_hub = VrTrackingHub::new();
+    let server_hub = vr_hub.clone();
+    tokio::spawn(async move {
+        let (stream, peer) = listener.accept().await.unwrap();
+        let (tx, rx) = spawn_tcp_transport(stream, peer);
+        let session = PeerSession::new(cfg, tx, server_hub);
+        session.run(rx, false).await;
+    });
+
+    let client_stream = TcpStream::connect(addr).await.unwrap();
+    let (hmd_tx, mut hmd_rx) = spawn_tcp_transport(client_stream, addr);
+
+    let conn_req = ConnectPeerServiceReq {
+        device_info: Some(DeviceInfo {
+            device_id: "space-pro-20-7".into(),
+            device_name: "swan".into(),
+            device_os_type: "Android".into(),
+            device_version: "6.4.0".into(),
+        }),
+        service_info: Some(ServiceInfo {
+            service_id: "hmd-svc".into(),
+            service_name: "PICO HMD".into(),
+            service_version: "2.5.7.5".into(),
+            service_type: 0,
+        }),
+        connection_id: "conn-20-7".into(),
+        telemetry_trace_id: "trace-20-7".into(),
+    };
+    hmd_tx
+        .send(
+            CHANNEL_RPC_MAIN,
+            encode_request_proto(streaming_cmd::CONNECT_PEER_SERVICE, 1, &conn_req),
+        )
+        .await
+        .unwrap();
+
+    let mut switch_channel = None;
+    let mut got_connect_resp = false;
+    for _ in 0..2 {
+        let pkt = tokio::time::timeout(Duration::from_secs(3), hmd_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match decode_rpc(pkt.payload).unwrap() {
+            RpcMessage::Response(resp) => {
+                let cr = ConnectPeerServiceResp::decode(resp.body.as_slice()).unwrap();
+                assert_eq!(cr.result.unwrap().result_code, 0);
+                assert_eq!(cr.service_info.unwrap().service_version, "2.5.7.5");
+                got_connect_resp = true;
+            }
+            RpcMessage::Request(req) => {
+                let em = EventMessage::decode(req.body.as_slice()).unwrap();
+                let alloc = AllocateSwitchChannelEvent::decode(em.contents.as_slice()).unwrap();
+                switch_channel = Some(alloc.channel_id as u8);
+            }
+            RpcMessage::Notify { body, .. } => {
+                let em = EventMessage::decode(body.as_ref()).unwrap();
+                let alloc = AllocateSwitchChannelEvent::decode(em.contents.as_slice()).unwrap();
+                switch_channel = Some(alloc.channel_id as u8);
+            }
+            other => panic!("unexpected msg: {other:?}"),
+        }
+    }
+    assert!(got_connect_resp);
+    let sw_ch = switch_channel.expect("switch channel allocated");
+
+    let perm_em = make_event_message(
+        event_types::APPLY_CONNECT_PERMISSION_REQ,
+        &ApplyConnectPermissionRequest {
+            device_info: None,
+            connection_type: ConnectionType::KConnectionTcp as i32,
+            token: String::new(),
+        },
+    );
+    hmd_tx
+        .send(sw_ch, Bytes::from(perm_em.encode_to_vec()))
+        .await
+        .unwrap();
+
+    let pkt = tokio::time::timeout(Duration::from_secs(3), hmd_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let em = EventMessage::decode(pkt.payload.as_ref()).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&em.event_type),
+        event_types::APPLY_CONNECT_PERMISSION_RESP
+    );
+    let pr = ApplyConnectPermissionResponse::decode(em.contents.as_slice()).unwrap();
+    assert_eq!(pr.app_info.as_ref().unwrap().app_version_name, "20.7.5.1");
 }

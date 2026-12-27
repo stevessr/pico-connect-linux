@@ -77,6 +77,34 @@ xdg-desktop-portal-wlr 需要配置交互式选择器。`chooser_type=none` 会�
 关闭虚拟屏时，客户端会移除自己创建的输出。若客户端崩溃，在同一个 Wayfire 会话里
 再次启动时，会根据 `$XDG_RUNTIME_DIR/pico-connect-linux/` 下的记录清理残留输出。
 
+### 实验性的 Wayfire VIRTUAL 源
+
+启用此模式时，安装 [`xdg-desktop-portal-wlr-inputcapture`](https://github.com/xiaohuirong/lilac/tree/main/archoream/xdg-desktop-portal-wlr-inputcapture)
+作为 `xdg-desktop-portal-wlr` 后端。这个包提供 Wayfire VIRTUAL 源，并将输出名作为
+ScreenCast 流 ID 返回。
+
+确认 Wayfire 的 ScreenCast 使用 `wlr` 后端。如果需要手动指定，在
+`~/.config/xdg-desktop-portal/wayfire-portals.conf` 的 `[preferred]` 段加入以下设置，
+然后重新登录 Wayfire。
+
+```ini
+[preferred]
+org.freedesktop.impl.portal.ScreenCast=wlr
+```
+
+首次授权需要 `wofi`，也可以在 `xdg-desktop-portal-wlr` 中配置兼容 dmenu 的选择器。
+启动 PICO Connect 时设置 `PICO_WAYFIRE_EXPERIMENTAL_VIRTUAL=1`，例如运行下面的命令。
+
+```sh
+PICO_WAYFIRE_EXPERIMENTAL_VIRTUAL=1 pico-connect-gui
+```
+
+在头显里创建虚拟屏并确认授权。如需重新授权，删除 `$XDG_DATA_HOME` 下的
+`pico-connect-linux/wayfire_virtual_restore_token`（默认位于 `~/.local/share` 下）。
+
+后端重启后，请关闭受影响的头显窗口，再创建虚拟屏。客户端可以清理它在同一
+Wayfire 会话中记录过的输出。授权期间中断所留下的输出需要后端支持恢复清理。
+
 ## Wayfire 键鼠共享
 
 鼠标从电脑屏幕边缘进入头显（PCH）需要两项配套组件。
