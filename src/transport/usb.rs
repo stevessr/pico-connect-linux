@@ -30,19 +30,47 @@ fn classify_usb_speed(speed: Option<nusb::Speed>, ep_out_mps: usize) -> UsbLinkS
     }
 }
 
-// Chunk large frames (e.g. 200-400 KB IDR video frames) into 16 KiB USB bulk URBs
-// with up to 4 pipelined in flight so Android `/dev/usb_csp` gadget buffers stay
-// fed without stop-and-wait latency.
+// Chunk large frames (e.g. 200-400 KB IDR video frames) into pipelined USB bulk URBs
+// so Android `/dev/usb_csp` gadget buffers stay fed without stop-and-wait latency.
+// USB 3.0 SuperSpeed uses 128 KiB x 6 in-flight URBs (4-8x fewer usbfs submits/IRQs).
 const USB_BULK_CHUNK: usize = 16 * 1024;
 const USB_OUT_INFLIGHT: usize = 4;
+const USB_BULK_CHUNK_SS: usize = 128 * 1024;
+const USB_OUT_INFLIGHT_SS: usize = 6;
 
-fn fill_usb_chunk(header: &[u8; 5], payload: &[u8], offset: usize, out: &mut Vec<u8>) -> usize {
+fn usb_out_tuning(speed: UsbLinkSpeed) -> (usize, usize) {
+    let (mut chunk, mut inflight) = match speed {
+        UsbLinkSpeed::SuperSpeed => (USB_BULK_CHUNK_SS, USB_OUT_INFLIGHT_SS),
+        _ => (USB_BULK_CHUNK, USB_OUT_INFLIGHT),
+    };
+    if let Some(kb) = std::env::var("PICO_USB_BULK_CHUNK_KB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        chunk = kb.clamp(16, 256) * 1024;
+    }
+    if let Some(n) = std::env::var("PICO_USB_OUT_INFLIGHT")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        inflight = n.clamp(2, 8);
+    }
+    (chunk, inflight)
+}
+
+fn fill_usb_chunk(
+    header: &[u8; 5],
+    payload: &[u8],
+    offset: usize,
+    chunk_size: usize,
+    out: &mut Vec<u8>,
+) -> usize {
     out.clear();
     let total = header.len() + payload.len();
     if offset >= total {
         return total;
     }
-    let mut rem = USB_BULK_CHUNK.min(total - offset);
+    let mut rem = chunk_size.min(total - offset);
     let mut pos = offset;
     if pos < header.len() {
         let take = rem.min(header.len() - pos);
@@ -259,6 +287,7 @@ fn open_pico_usb_bulk(
     // `4 * wMaxPacketSize` (2048 B on USB 2.0 HS, 4096 B on USB 3.0 SS).
     let rx_buf_size = (ep_in_mps.max(512) * 4).clamp(2048, 16384);
     let usb_speed = classify_usb_speed(dev_info.speed(), ep_out_mps);
+    let (usb_chunk, usb_inflight) = usb_out_tuning(usb_speed);
 
     let interface = device.claim_interface(iface_num)?;
     // In DP desktop mode (2d40:00cb) the HMD only runs the permission handshake and then
@@ -274,6 +303,8 @@ fn open_pico_usb_bulk(
         ep_out = format_args!("0x{:02x}", ep_out),
         ep_out_mps,
         usb_speed = ?usb_speed,
+        usb_chunk,
+        usb_inflight,
         "{}",
         crate::i18n::tr("claimed PICO USB CSP interface", "已认领 PICO USB CSP 接口")
     );
@@ -300,10 +331,10 @@ fn open_pico_usb_bulk(
     let label_out = label.clone();
     let mut stop_out = stop_rx.clone();
     tokio::spawn(async move {
-        let mut pool: Vec<Vec<u8>> = (0..USB_OUT_INFLIGHT)
-            .map(|_| Vec::with_capacity(USB_BULK_CHUNK))
+        let mut pool: Vec<Vec<u8>> = (0..usb_inflight)
+            .map(|_| Vec::with_capacity(usb_chunk))
             .collect();
-        let mut submit_times: VecDeque<Instant> = VecDeque::with_capacity(USB_OUT_INFLIGHT);
+        let mut submit_times: VecDeque<Instant> = VecDeque::with_capacity(usb_inflight);
         let mut out_queue = iface_out.bulk_out_queue(ep_out);
         let mut tx_pkts: u64 = 0;
         let mut tx_bytes: u64 = 0;
@@ -346,11 +377,11 @@ fn open_pico_usb_bulk(
             let mut pkt_max_chunk_ms: u64 = 0;
             submit_times.clear();
             while offset < wire_len || out_queue.pending() > 0 {
-                while offset < wire_len && out_queue.pending() < USB_OUT_INFLIGHT {
+                while offset < wire_len && out_queue.pending() < usb_inflight {
                     let mut buf = pool
                         .pop()
-                        .unwrap_or_else(|| Vec::with_capacity(USB_BULK_CHUNK));
-                    offset = fill_usb_chunk(&header, &pkt.payload, offset, &mut buf);
+                        .unwrap_or_else(|| Vec::with_capacity(usb_chunk));
+                    offset = fill_usb_chunk(&header, &pkt.payload, offset, usb_chunk, &mut buf);
                     out_queue.submit(buf);
                     submit_times.push_back(Instant::now());
                 }
@@ -728,29 +759,38 @@ mod tests {
 
     #[test]
     fn fill_usb_chunk_matches_encode_packet() {
-        for len in [
-            0usize,
-            1,
-            123,
-            USB_BULK_CHUNK - 5,
-            USB_BULK_CHUNK,
-            100 * 1024 + 17,
-        ] {
-            let payload: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
-            let mut expected = BytesMut::new();
-            super::super::framing::encode_packet(7, &payload, &mut expected).unwrap();
+        for chunk_size in [USB_BULK_CHUNK, USB_BULK_CHUNK_SS] {
+            for len in [
+                0usize,
+                1,
+                123,
+                chunk_size - 5,
+                chunk_size,
+                200 * 1024 + 17,
+            ] {
+                let payload: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+                let mut expected = BytesMut::new();
+                super::super::framing::encode_packet(7, &payload, &mut expected).unwrap();
 
-            let header = packet_header(7, payload.len()).unwrap();
-            let mut got = Vec::new();
-            let mut buf = Vec::with_capacity(USB_BULK_CHUNK);
-            let mut off = 0;
-            while off < expected.len() {
-                off = fill_usb_chunk(&header, &payload, off, &mut buf);
-                assert!(!buf.is_empty() && buf.len() <= USB_BULK_CHUNK);
-                got.extend_from_slice(&buf);
+                let header = packet_header(7, payload.len()).unwrap();
+                let mut got = Vec::new();
+                let mut buf = Vec::with_capacity(chunk_size);
+                let mut off = 0;
+                while off < expected.len() {
+                    off = fill_usb_chunk(&header, &payload, off, chunk_size, &mut buf);
+                    assert!(!buf.is_empty() && buf.len() <= chunk_size);
+                    got.extend_from_slice(&buf);
+                }
+                assert_eq!(got, expected.as_ref(), "mismatch for chunk={chunk_size} len={len}");
             }
-            assert_eq!(got, expected.as_ref(), "mismatch for len={len}");
         }
+    }
+
+    #[test]
+    fn usb_out_tuning_scales_for_superspeed() {
+        assert_eq!(usb_out_tuning(UsbLinkSpeed::HighSpeed), (USB_BULK_CHUNK, USB_OUT_INFLIGHT));
+        assert_eq!(usb_out_tuning(UsbLinkSpeed::Unknown), (USB_BULK_CHUNK, USB_OUT_INFLIGHT));
+        assert_eq!(usb_out_tuning(UsbLinkSpeed::SuperSpeed), (USB_BULK_CHUNK_SS, USB_OUT_INFLIGHT_SS));
     }
 
     #[test]

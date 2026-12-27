@@ -36,6 +36,8 @@ const TCP_USER_TIMEOUT: libc::c_int = 18;
 const TCP_USER_TIMEOUT_MS: u32 = 8_000;
 #[cfg(target_os = "linux")]
 const TCP_QUICKACK: libc::c_int = 12;
+#[cfg(target_os = "linux")]
+const SO_BUSY_POLL: libc::c_int = 46;
 const MAX_PER_CHANNEL_VIDEO_PACKETS: usize = 4;
 const MAX_PER_CHANNEL_VIDEO_BYTES: usize = 2 * 1024 * 1024;
 /// A keyframe is far larger than the per-channel byte budget of a P-frame (measured ~200 KB vs
@@ -1385,6 +1387,22 @@ pub fn configure_tcp_stream(stream: &TcpStream) {
                 );
             }
             set_tcp_quickack(fd);
+            // Best-effort busy-poll on ingress to trim pose/gaze receive jitter.
+            let busy_poll_us: libc::c_int = std::env::var("PICO_TCP_BUSY_POLL_US")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(50);
+            if busy_poll_us > 0 {
+                unsafe {
+                    let _ = libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        SO_BUSY_POLL,
+                        (&busy_poll_us as *const libc::c_int).cast::<libc::c_void>(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                }
+            }
         }
         // DSCP AF41 (34 << 2 = 0x88): maps to Wi-Fi WMM AC_VI (Video) on compliant routers
         let tos: libc::c_int = 34 << 2;
