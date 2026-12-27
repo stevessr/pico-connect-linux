@@ -1523,7 +1523,7 @@ fn stream(
                         continue;
                     }
                 }
-                if backlog && pending.is_some() {
+                if backlog && let Some((_, _, captured_at)) = &pending {
                     if !waiting {
                         stats.deferred += 1;
                     }
@@ -1531,8 +1531,11 @@ fn stream(
                     // Never throw away the final edit on a now-static display.
                     // Replace only an unencoded surface and only when fresher
                     // damage is available, never an AU in the prediction chain.
-                    sender.wait_desktop_drain(ch, Duration::from_millis(1));
-                    if pending.as_ref().is_some_and(|(_, _, at)| at.elapsed() < frame_interval) {
+                    // Wake for writer progress or the next replacement deadline.
+                    // On drain re-read the IDR gate before touching another slot.
+                    let remaining = frame_interval.saturating_sub(captured_at.elapsed());
+                    let budget = if remaining.is_zero() { Duration::from_millis(1) } else { remaining };
+                    if sender.wait_desktop_drain(ch, budget) || captured_at.elapsed() < frame_interval {
                         continue;
                     }
                 }
@@ -1613,7 +1616,7 @@ fn stream(
                     stats.deferred += 1;
                 }
                 waiting = true;
-                sender.wait_desktop_drain(ch, Duration::from_millis(1));
+                sender.wait_desktop_drain(ch, frame_interval);
                 continue;
             }
             waiting = false;
