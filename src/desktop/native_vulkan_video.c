@@ -67,6 +67,7 @@ typedef struct {
     uint32_t dst_w;
     uint32_t dst_h;
     uint32_t padded_w;
+    uint32_t padded_h;
     uint32_t rotation;
     uint32_t swap_rb;
     uint32_t limited;
@@ -894,8 +895,9 @@ static int encode_direct_dmabuf(PicoVkVideo *s, unsigned num_planes,
     dc->cmd_bind_ds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dc->pl, 0, 1, &dst->desc_set, 0, NULL);
     DirectPushParams push = {
         .dst_w = (s->rotation == 1 || s->rotation == 3) ? s->dst_h : s->dst_w,
-        .dst_h = dc->out_h,
+        .dst_h = (s->rotation == 1 || s->rotation == 3) ? s->dst_w : s->dst_h,
         .padded_w = dc->out_w,
+        .padded_h = dc->out_h,
         .rotation = s->rotation,
         .swap_rb = swap_rb,
         .limited = 1u,

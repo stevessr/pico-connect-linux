@@ -42,7 +42,7 @@ typedef struct {
 } RawDmabufEntry;
 
 typedef struct {
-    uint32_t dst_w, dst_h, padded_w, rotation, swap_rb, limited;
+    uint32_t dst_w, dst_h, padded_w, padded_h, rotation, swap_rb, limited;
 } RawPushParams;
 
 typedef struct {
@@ -1443,7 +1443,7 @@ int pico_vkraw_encode_dmabuf(PicoVkRaw *s, unsigned num_planes,
     s->cmd_barrier(s->comp_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 2, bars);
     s->cmd_bind_pipe(s->comp_cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe);
     s->cmd_bind_ds(s->comp_cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl, 0, 1, &s->ds, 0, NULL);
-    RawPushParams push = {.dst_w = s->out_w, .dst_h = s->out_h, .padded_w = s->coded_w, .rotation = 0, .swap_rb = 0, .limited = 1};
+    RawPushParams push = {.dst_w = s->out_w, .dst_h = s->out_h, .padded_w = s->coded_w, .padded_h = s->coded_h, .rotation = 0, .swap_rb = 0, .limited = 1};
     s->cmd_push(s->comp_cb, s->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     s->cmd_dispatch(s->comp_cb, (s->coded_w + 15u) / 16u, (s->coded_h + 15u) / 16u, 1);
     VkImageMemoryBarrier rel = {

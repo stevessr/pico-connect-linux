@@ -16,8 +16,9 @@ layout(binding = 2, rg8) uniform writeonly image2D dstUV;
 
 layout(push_constant) uniform Params {
     uint dst_w;     // active (unpadded) width in output orientation
-    uint dst_h;     // height (even) in output orientation
-    uint padded_w;  // dst_w + pad_right
+    uint dst_h;     // active (unpadded) height (even) in output orientation
+    uint padded_w;  // coded width (>= dst_w)
+    uint padded_h;  // coded height (>= dst_h)
     uint rotation;  // 0=0, 1=90 CW, 2=180, 3=90 CCW
     uint swap_rb;   // 1 if B/R swapped
     uint limited;   // 1 for BT.709 limited range (16..235 / 16..240)
@@ -86,7 +87,7 @@ void main() {
     uint gy = gl_GlobalInvocationID.y;
     uint x0 = gx * 2u;
     uint y0 = gy * 2u;
-    if (x0 >= p.padded_w || y0 >= p.dst_h) {
+    if (x0 >= p.padded_w || y0 >= p.padded_h) {
         return;
     }
     bool swap_rb = p.swap_rb != 0u;
