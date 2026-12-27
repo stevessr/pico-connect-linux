@@ -256,6 +256,7 @@ pub(super) fn run(
         Err(err) => return Err(err),
     };
     info!(%output, %node, codec = ?cfg.codec, bit_depth_10 = cfg.bit_depth_10, low_power, "native in-process VA-API DMA-BUF active");
+    let mut abr = super::desktop_adaptation::DesktopAbrState::new(cfg.bitrate_kbps);
     let mut bound: HashMap<Vec<(u64, u64, u32)>, usize> = HashMap::new();
     let mut next_slot = 0usize;
     let mut frame = PwFrame::empty();
@@ -270,12 +271,15 @@ pub(super) fn run(
         if ch != last_ch {
             last_ch = ch;
             need_idr = true;
+            abr.reset_channel();
         }
         while keyframe.try_recv().is_ok() {
             need_idr = true;
         }
-        if sender.video_network_feedback(&[ch]).is_some_and(|f| f.needs_idr) {
-            need_idr = true;
+        let (_, _, congested) = abr.poll(&sender, "vaapi", output, ch, &mut need_idr);
+        if congested {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
         }
         let (encoded, encode_us) = if cap.next_with_timeout(&mut frame, 15)? {
             ensure!(frame.fd >= 0, "native VA-API requires DMA-BUF");
@@ -354,6 +358,8 @@ pub(super) fn run_pipewire(
         Err(err) => return Err(err),
     };
     info!(node = pw.node_id, codec = ?cfg.codec, "native PipeWire DMA-BUF -> VA-API active");
+    let mut abr = super::desktop_adaptation::DesktopAbrState::new(cfg.bitrate_kbps);
+    let node_label = format!("pw-{}", pw.node_id);
     let mut bound: HashMap<Vec<(u64, u64, u32)>, usize> = HashMap::new();
     let mut next_slot = 0usize;
     let mut frame = PwFrame::empty();
@@ -368,9 +374,15 @@ pub(super) fn run_pipewire(
         if ch != last_ch {
             last_ch = ch;
             need_idr = true;
+            abr.reset_channel();
         }
         while keyframe.try_recv().is_ok() {
             need_idr = true;
+        }
+        let (_, _, congested) = abr.poll(&sender, "vaapi", &node_label, ch, &mut need_idr);
+        if congested {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
         }
         let rc = unsafe { pico_pw_next(cap.0, 15, &mut frame) };
         ensure!(rc >= 0, "native PipeWire capture failed");

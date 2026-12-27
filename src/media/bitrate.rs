@@ -138,19 +138,24 @@ impl AdaptiveBitrate {
             || f.queue_age_us >= 35_000
             || (persistent && (inflated || busy))
             || (active && (retrans >= 4 || rtt >= 70_000));
+        let extreme = (video_active && f.audio_queue_age_us >= 50_000)
+            || f.queue_age_us >= 100_000
+            || (active && (retrans >= 12 || rtt >= 120_000));
         let mild =
             audio_busy || drops || busy || (active && (persistent || rtt >= 45_000 || (inflated && retrans > 0)));
         let old = self.current;
-        if severe || mild {
+        if extreme || severe || mild {
             self.healthy = 0;
             self.pressure = self.pressure.saturating_add(1);
             let (percent, floor) = match self.stream {
-                Stream::Stereo => (if severe { 75 } else { 90 }, 5_000),
+                Stream::Stereo => (if extreme { 60 } else if severe { 75 } else { 90 }, 5_000),
                 Stream::Desktop => {
-                    // Keep a short quality cushion, but let sustained pressure
-                    // break through it even without packet loss on lossless TCP.
+                    // Keep a short quality cushion for mild/transient pressure,
+                    // but bypass it immediately on extreme stalls or audio loss.
                     let floor = if audio_severe {
                         4_000
+                    } else if extreme {
+                        if link.active_channels > 1 { 4_000 } else { 8_000 }
                     } else if self.pressure < 8 {
                         (self.ceiling / 2).max(12_000)
                     } else if link.active_channels > 1 {
@@ -158,7 +163,7 @@ impl AdaptiveBitrate {
                     } else {
                         8_000
                     };
-                    (if severe { 80 } else { 95 }, floor)
+                    (if extreme { 60 } else if severe { 80 } else { 95 }, floor)
                 }
             };
             self.current = (old * percent / 100).max(floor.min(old));
@@ -445,6 +450,21 @@ mod tests {
             a.update(f, 0, now);
         }
         assert_eq!(a.current, 5_000);
+    }
+
+    #[test]
+    fn extreme_weak_network_converges_rapidly_past_quality_cushion() {
+        let mut desktop = AdaptiveBitrate::desktop(60_000);
+        let mut f = healthy();
+        f.link.rtt_us = 200_000;
+        f.queue_age_us = 220_000;
+        assert_eq!(tick(&mut desktop, f, 0), Some(36_000));
+        assert_eq!(tick(&mut desktop, f, 0), Some(21_600));
+        assert_eq!(tick(&mut desktop, f, 0), Some(12_960));
+        assert_eq!(tick(&mut desktop, f, 0), Some(8_000));
+
+        let mut stereo = AdaptiveBitrate::stereo(100_000, 100_000);
+        assert_eq!(tick(&mut stereo, f, 0), Some(60_000));
     }
 
     #[test]

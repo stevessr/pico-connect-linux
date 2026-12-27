@@ -636,6 +636,8 @@ pub(super) fn run_pipewire(
         Err(err) => return Err(err),
     };
     info!(node = pw.node_id, codec = ?cfg.codec, "native PipeWire DMA-BUF -> Intel oneVPL active");
+    let mut abr = super::desktop_adaptation::DesktopAbrState::new(kbps);
+    let node_label = format!("pw-{}", pw.node_id);
     let mut bound: HashMap<Vec<(u64, u64, u32)>, usize> = HashMap::new();
     let mut next_slot = 0usize;
     let mut frame = PwFrame::empty();
@@ -647,8 +649,20 @@ pub(super) fn run_pipewire(
 
     while !*stop.borrow() && stop.has_changed().is_ok() {
         let ch = channel.load(Ordering::Acquire);
-        if ch != last_ch { last_ch = ch; need_idr = true; }
+        if ch != last_ch {
+            last_ch = ch;
+            need_idr = true;
+            abr.reset_channel();
+        }
         while keyframe.try_recv().is_ok() { need_idr = true; }
+        let (next_kbps, changed, congested) = abr.poll(&sender, "vpl", &node_label, ch, &mut need_idr);
+        if changed && let Err(err) = encoder.set_bitrate(next_kbps) {
+            warn!(%err, next_kbps, "oneVPL PipeWire bitrate update failed");
+        }
+        if congested {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
         let rc = unsafe { pico_pw_next(cap.0, 15, &mut frame) };
         ensure!(rc >= 0, "native PipeWire capture failed");
         let (encoded, encode_us) = if rc > 0 {
@@ -840,6 +854,7 @@ fn stream(
     } else {
         Duration::from_secs(1)
     };
+    let mut abr = super::desktop_adaptation::DesktopAbrState::new(kbps);
     let mut need_idr = true;
     let mut started = false;
     let mut last_channel = 0u8;
@@ -872,12 +887,18 @@ fn stream(
         if ch != last_channel {
             last_channel = ch;
             need_idr = true;
+            abr.reset_channel();
         }
         while keyframe.try_recv().is_ok() {
             need_idr = true;
         }
-        if sender.video_network_feedback(&[ch]).is_some_and(|f| f.needs_idr) {
-            need_idr = true;
+        let (next_kbps, changed, congested) = abr.poll(sender, "vpl", output, ch, &mut need_idr);
+        if changed && let Err(err) = encoder.set_bitrate(next_kbps) {
+            warn!(%output, %err, next_kbps, "oneVPL bitrate update failed");
+        }
+        if congested && encoder.inflight() == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
         }
         if async_depth >= 2 {
             let slot = cap.next_slot();

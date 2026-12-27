@@ -1,5 +1,91 @@
 //! Desktop adaptation policy, independent of the capture backend.
+use crate::{media::bitrate::AdaptiveBitrate, transport::tcp::PeerSender};
 use std::time::{Duration, Instant};
+use tracing::debug;
+
+/// Shared desktop ABR + queue-backpressure state for native encoders
+/// (Vulkan Video, oneVPL, VA-API) that do not run NVENC's full pipeline.
+pub(super) struct DesktopAbrState {
+    abr: AdaptiveBitrate,
+    enabled: bool,
+    requested_kbps: u32,
+    last_abr: Instant,
+    last_dropped: u64,
+    skips: u32,
+}
+
+impl DesktopAbrState {
+    pub(super) fn new(requested_kbps: u32) -> Self {
+        Self {
+            abr: AdaptiveBitrate::desktop(requested_kbps),
+            enabled: std::env::var_os("PICO_DESKTOP_ABR").is_none_or(|v| v != "0"),
+            requested_kbps,
+            last_abr: Instant::now(),
+            last_dropped: 0,
+            skips: 0,
+        }
+    }
+
+    pub(super) fn reset_channel(&mut self) {
+        self.abr = AdaptiveBitrate::desktop(self.requested_kbps);
+        self.last_dropped = 0;
+        self.skips = 0;
+    }
+
+    /// Returns `(current_kbps, rate_changed, congested)`.
+    /// When `congested` is true (`pending_frames > 0`), callers should defer
+    /// capturing/encoding to avoid overflowing the per-channel queue.
+    pub(super) fn poll(
+        &mut self,
+        sender: &PeerSender,
+        backend: &str,
+        output: &str,
+        ch: u8,
+        need_idr: &mut bool,
+    ) -> (u32, bool, bool) {
+        if ch == 0 {
+            return (self.abr.current, false, false);
+        }
+        let mut rate_changed = false;
+        let feedback = sender.video_network_feedback(&[ch]);
+        if let Some(f) = feedback {
+            if f.needs_idr || f.dropped > self.last_dropped {
+                *need_idr = true;
+            }
+            self.last_dropped = f.dropped;
+            if self.last_abr.elapsed() >= Duration::from_millis(250) {
+                let now = Instant::now();
+                self.last_abr = now;
+                let next = if self.enabled {
+                    self.abr.update(f, self.skips, now)
+                } else {
+                    self.abr.update_fixed(self.requested_kbps, f)
+                };
+                if let Some(next) = next {
+                    rate_changed = true;
+                    debug!(
+                        %backend,
+                        %output,
+                        channel = ch,
+                        kbps = next,
+                        audio_reserve_kbps = f.audio_reserve_kbps,
+                        rtt_us = f.link.rtt_us,
+                        queue_us = f.queue_age_us,
+                        unsent_bytes = f.link.unsent_bytes,
+                        "{}",
+                        crate::i18n::tr("desktop Wi-Fi ABR", "桌面 Wi-Fi 动态码率调整")
+                    );
+                }
+                self.skips = 0;
+            }
+        }
+        let congested = feedback.is_some_and(|f| f.pending_frames > 0);
+        if congested {
+            self.skips = self.skips.saturating_add(1);
+        }
+        (self.abr.current, rate_changed, congested)
+    }
+}
 
 /// GPU-side frame budget control. Only real converted+encoded frames are
 /// sampled; a static desktop or a network stall is not GPU overload.

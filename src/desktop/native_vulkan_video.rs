@@ -2,6 +2,7 @@
 //! Uses `AV_PIX_FMT_DRM_PRIME -> hwmap=vulkan -> scale_vulkan` with zero CPU pixel readback.
 use super::{
     capture::package_desktop_au_slice_timed,
+    desktop_adaptation::DesktopAbrState,
     native_desktop::PwFrame,
     native_screencopy::Capture,
     virtual_display::PipeWireSource,
@@ -436,9 +437,7 @@ pub(super) fn run(
         .and_then(|l| l.output_refresh_mhz(output));
     cap.set_output_refresh_mhz(output_refresh_mhz);
     cap.enable_ring();
-    let kbps = cfg
-        .bitrate_kbps
-        .clamp(500, crate::session::MAX_DESKTOP_BITRATE_KBPS);
+    let mut abr = DesktopAbrState::new(cfg.bitrate_kbps);
     info!(
         %output,
         codec = ?cfg.codec,
@@ -460,12 +459,15 @@ pub(super) fn run(
         if ch != last_ch {
             last_ch = ch;
             need_idr = true;
+            abr.reset_channel();
         }
         while keyframe.try_recv().is_ok() {
             need_idr = true;
         }
-        if sender.video_network_feedback(&[ch]).is_some_and(|f| f.needs_idr) {
-            need_idr = true;
+        let (kbps, _, congested) = abr.poll(&sender, "vkvideo", output, ch, &mut need_idr);
+        if congested {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
         }
         let (encoded, encode_us) = if cap.next_with_timeout(&mut frame, 15)? {
             ensure!(frame.fd >= 0, "native Vulkan Video requires DMA-BUF");
@@ -539,9 +541,8 @@ pub(super) fn run_pipewire(
         )
     });
     ensure!(!cap.0.is_null(), "native PipeWire open failed for Vulkan Video");
-    let kbps = cfg
-        .bitrate_kbps
-        .clamp(500, crate::session::MAX_DESKTOP_BITRATE_KBPS);
+    let mut abr = DesktopAbrState::new(cfg.bitrate_kbps);
+    let node_label = format!("pw-{}", pw.node_id);
     info!(
         node = pw.node_id,
         codec = ?cfg.codec,
@@ -562,9 +563,15 @@ pub(super) fn run_pipewire(
         if ch != last_ch {
             last_ch = ch;
             need_idr = true;
+            abr.reset_channel();
         }
         while keyframe.try_recv().is_ok() {
             need_idr = true;
+        }
+        let (kbps, _, congested) = abr.poll(&sender, "vkvideo", &node_label, ch, &mut need_idr);
+        if congested {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
         }
         let rc = unsafe { pico_pw_next(cap.0, 15, &mut frame) };
         ensure!(rc >= 0, "native PipeWire capture failed");
