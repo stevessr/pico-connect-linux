@@ -208,10 +208,12 @@ pub(super) struct Capture {
     damage_copy: bool,
     followups: Option<u8>,
 }
-// Flooring the remaining fraction turned almost every 1 ms in-flight
-// QSV poll into a busy loop. Keep true zero-timeout probes nonblocking.
-fn poll_budget_ms(remaining: Duration) -> i32 {
-    remaining.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
+// Preserve sub-millisecond budgets and true nonblocking recovery probes.
+fn poll_budget(remaining: Duration) -> libc::timespec {
+    libc::timespec {
+        tv_sec: remaining.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
+        tv_nsec: remaining.subsec_nanos().into(),
+    }
 }
 
 fn frame_interval(fps: u32) -> Duration {
@@ -343,13 +345,15 @@ impl Capture {
         self.pending.is_some() && self.copied
     }
 
-    fn dispatch(&mut self, timeout: i32) -> Result<()> {
+    fn dispatch(&mut self, deadline: Instant) -> Result<()> {
         let dispatched = self.queue.dispatch_pending(&mut self.state)?;
         self.conn.flush()?;
         if dispatched > 0 { return Ok(()); }
         if let Some(guard) = self.queue.prepare_read() {
             let mut fd = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            let rc = unsafe { libc::poll(&mut fd, 1, timeout) };
+            // Dispatch and flush above also consume the caller's frame budget.
+            let timeout = poll_budget(deadline.saturating_duration_since(Instant::now()));
+            let rc = unsafe { libc::ppoll(&mut fd, 1, &timeout, std::ptr::null()) };
             if rc < 0 {
                 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { return Ok(()); }
                 bail!("{}", crate::i18n::tr("Wayland poll failed", "Wayland 事件轮询失败"));
@@ -387,7 +391,7 @@ impl Capture {
         params.create(spec.width as i32, spec.height as i32, spec.fourcc, zwp_linux_buffer_params_v1::Flags::empty());
         let start = Instant::now();
         while self.state.created.is_none() && !self.state.create_failed && start.elapsed() < Duration::from_millis(500) {
-            self.dispatch(10)?;
+            self.dispatch(Instant::now() + Duration::from_millis(10))?;
         }
         params.destroy();
         let buffer = self.state.created.take().context(crate::i18n::tr("compositor rejected GBM DMA-BUF", "合成器拒绝 GBM DMA-BUF"))?;
@@ -571,10 +575,10 @@ impl Capture {
         if prefetched {
             self.read_prefetched()?;
         } else {
-            self.dispatch(1)?;
+            self.dispatch(Instant::now() + Duration::from_millis(1))?;
         }
         if !self.state.enumerated && !self.state.failed {
-            self.dispatch(1)?;
+            self.dispatch(Instant::now() + Duration::from_millis(1))?;
         }
         if self.state.failed {
             bail!("{}", crate::i18n::tr("compositor rejected screencopy frame", "合成器拒绝屏幕采集帧"));
@@ -653,8 +657,7 @@ impl Capture {
         if prefetched {
             self.read_prefetched()?;
         } else {
-            let rem_ms = poll_budget_ms(deadline.saturating_duration_since(Instant::now()));
-            self.dispatch(rem_ms)?;
+            self.dispatch(deadline)?;
         }
         if self.state.failed { bail!("{}", crate::i18n::tr("compositor rejected screencopy frame", "合成器拒绝屏幕采集帧")); }
         if !self.copied && self.state.enumerated {
@@ -667,8 +670,7 @@ impl Capture {
             self.copied = true;
             self.conn.flush()?;
             if !self.state.ready && timeout > 0 {
-                let rem_ms = poll_budget_ms(deadline.saturating_duration_since(Instant::now()));
-                self.dispatch(rem_ms)?;
+                self.dispatch(deadline)?;
                 if self.state.failed { bail!("{}", crate::i18n::tr("compositor rejected screencopy frame", "合成器拒绝屏幕采集帧")); }
             }
         }
@@ -797,9 +799,11 @@ mod tests {
     }
     #[test]
     fn short_worker_poll_does_not_spin_or_block_a_zero_probe() {
-        assert_eq!(poll_budget_ms(Duration::ZERO), 0);
-        assert_eq!(poll_budget_ms(Duration::from_micros(975)), 1);
-        assert_eq!(poll_budget_ms(Duration::from_millis(10)), 10);
+        for budget in [Duration::ZERO, Duration::from_micros(975),
+            Duration::from_millis(10), Duration::from_nanos(1_000_000_001)] {
+            let ts = poll_budget(budget);
+            assert_eq!(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32), budget);
+        }
         assert_eq!(frame_interval(240), Duration::from_nanos(4_166_666));
     }
     #[test]
