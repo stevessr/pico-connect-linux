@@ -1024,6 +1024,7 @@ impl PeerSender {
         if encode_us == 0 {
             return;
         }
+        crate::media::timing::encode(self.peer_addr(), channel, encode_us);
         let slot = &self.desktop_encode_us[channel as usize];
         let prev = slot.load(Ordering::Relaxed);
         let next = if prev == 0 {
@@ -1882,6 +1883,7 @@ async fn run_writer_half(
     peer_addr: String,
 ) -> (PriorityReceiver, bool) {
     let raw_fd = write_half_raw_fd(&writer);
+    let mut timings = HashMap::<u8, [crate::media::timing::Samples; 2]>::new();
     let mut writes = [WriteWindow::default(); 256];
     let mut tcp_tick = tokio::time::interval(TCP_INFO_POLL_INTERVAL);
     tcp_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2092,6 +2094,12 @@ async fn run_writer_half(
         if let Some(since) = video_since {
             let completed = Instant::now();
             let channel = pkt.channel as usize;
+            if crate::media::timing::enabled() {
+                let [queue, write] = timings.entry(pkt.channel).or_default();
+                let start = write_started.unwrap_or(completed);
+                queue.record("tcp_queue", &peer_addr, pkt.channel, start.saturating_duration_since(since).as_micros() as u64);
+                write.record("tcp_write", &peer_addr, pkt.channel, completed.saturating_duration_since(start).as_micros() as u64);
+            }
             let window = &mut writes[channel];
             window.frames += 1;
             window.delayed += u32::from(since.elapsed() >= Duration::from_millis(15));

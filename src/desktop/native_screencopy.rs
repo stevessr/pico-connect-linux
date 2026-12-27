@@ -192,6 +192,8 @@ fn valid_size(w: u32, h: u32, stride: u32) -> Option<usize> {
     (len <= 512 * 1024 * 1024).then_some(len as usize)
 }
 pub(super) struct Capture {
+    timing: [crate::media::timing::Samples; 2],
+    output_name: String,
     conn: Connection, queue: EventQueue<State>, state: State,
     manager: ZwlrScreencopyManagerV1, output: wl_output::WlOutput,
     shm: wl_shm::WlShm, dmabuf: Option<ZwpLinuxDmabufV1>,
@@ -275,6 +277,7 @@ impl Capture {
         } else { None };
         let interval = frame_interval(fps);
         Ok(Self { conn, queue, state, manager, output, shm, dmabuf,
+            timing: Default::default(), output_name: name.to_owned(),
             buffers: [None, None], ring_len: 1, slot: 0, prefer_tiled: false,
             preferred_modifiers: Vec::new(), device,
             prefetched: None, pending: None, copied: false, previous: false,
@@ -678,6 +681,11 @@ impl Capture {
         }
         let now = Instant::now();
         self.last_ready = Some(now);
+        if crate::media::timing::enabled() {
+            // Damage waits include static desktop time, not just GPU work.
+            let stage = if self.damage_copy { "capture_damage_wait" } else { "capture" };
+            self.timing[usize::from(self.damage_copy)].record(stage, &self.output_name, 0, now.duration_since(self.pending_since).as_micros() as u64);
+        }
         if self.damage_copy
             && now.saturating_duration_since(self.pending_since) < self.interval * 2
             && let Some(left) = self.followups.as_mut()

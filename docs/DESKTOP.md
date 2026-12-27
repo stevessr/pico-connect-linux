@@ -216,3 +216,7 @@ On niri every press also ignores off-panel coordinates instead of pinning the
 pointer to the panel edge, and a press released on the other display becomes a
 drag; `PICO_NIRI_CONTROLLER_SEAM_HOLD=0` restores the previous handling. Native
 touch, X11 and KDE are unchanged.
+
+### Frame timing percentiles
+
+Set `RUST_LOG=pico_connect_linux::frame_timing=debug` for P50/P95/P99 in microseconds per 256 samples. Wayland screencopy reports request-to-consumption time by output (`capture`); `capture_damage_wait` includes idle time and is counted separately. Native desktop workers report `encode` by channel. TCP distinguishes queue time (`tcp_queue`) from local socket writes (`tcp_write`); paired writes count once on the first channel. Windows are independent, not additive end-to-end headset latency.
