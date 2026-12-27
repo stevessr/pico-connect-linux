@@ -191,6 +191,8 @@ impl QueuedVideoPacket {
 
 #[derive(Default)]
 struct ChannelVideoState {
+    // Allocate only for channels that have actually blocked a producer.
+    drained: Option<Arc<std::sync::Condvar>>,
     items: VecDeque<QueuedVideoPacket>,
     total_bytes: usize,
     keyframe_gated: bool,
@@ -199,6 +201,14 @@ struct ChannelVideoState {
     native_desktop: bool,
     desktop: bool,
     recent: WriteWindow,
+}
+
+impl ChannelVideoState {
+    fn notify_drained(&self) {
+        if let Some(cv) = &self.drained {
+            cv.notify_all();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -230,6 +240,7 @@ impl VideoQueueInner {
         let bytes = state.total_bytes;
         state.items.clear();
         state.total_bytes = 0;
+        if count > 0 { state.notify_drained(); }
         if mark_awaiting_kf && count > 0 && state.keyframe_gated {
             state.dropped = state.dropped.saturating_add(count as u64);
             state.awaiting_keyframe = true;
@@ -272,7 +283,6 @@ fn stereo_fits_per_eye(state: &ChannelVideoState, incoming: [usize; 2]) -> bool 
 /// purging and optional keyframe-gated recovery (drops orphaned P-frames until the next IDR arrives).
 pub struct QueuedVideoQueue {
     inner: Mutex<VideoQueueInner>,
-    drained: std::sync::Condvar,
     notify: Notify,
     closed: AtomicBool,
     overflowed: AtomicBool,
@@ -282,7 +292,6 @@ impl QueuedVideoQueue {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(VideoQueueInner::default()),
-            drained: std::sync::Condvar::new(),
             notify: Notify::new(),
             closed: AtomicBool::new(false),
             overflowed: AtomicBool::new(false),
@@ -314,7 +323,6 @@ impl QueuedVideoQueue {
             return false;
         }
         if q.stereo_channels != Some(channels) {
-            self.drained.notify_all();
             q.clear_stereo_binding();
             // A channel can be recycled on renegotiation. Discard its old queue.
             q.clear_channel(channels[0], true);
@@ -378,7 +386,6 @@ impl QueuedVideoQueue {
         let now = Instant::now();
         let mut g = self.inner.lock().unwrap();
         if g.stereo_channels.is_some_and(|pair| pair.contains(&ch)) {
-            self.drained.notify_all();
             g.clear_stereo_binding();
         }
         let state = g.channels.entry(ch).or_default();
@@ -460,8 +467,8 @@ impl QueuedVideoQueue {
                 // The rejected P-frame breaks the chain; accept nothing else until an IDR.
                 if !desktop {
                     state.dropped = state.dropped.saturating_add(state.items.len() as u64);
-                    self.drained.notify_all();
                     state.items.clear();
+                    state.notify_drained();
                     state.total_bytes = 0;
                 }
                 state.awaiting_keyframe = true;
@@ -486,8 +493,12 @@ impl QueuedVideoQueue {
     // Dedicated desktop workers only. Check under the queue mutex so a pop
     // between the feedback sample and parking cannot lose a wakeup.
     fn wait_drained(&self, channel: u8, budget: Duration) -> bool {
-        let (g, _) = self.drained.wait_timeout_while(
-            self.inner.lock().unwrap(), budget, |g| {
+        let mut g = self.inner.lock().unwrap();
+        let Some(state) = g.channels.get_mut(&channel) else { return true; };
+        if state.items.is_empty() { return true; }
+        let drained = state.drained.get_or_insert_with(Default::default).clone();
+        let (g, _) = drained.wait_timeout_while(
+            g, budget, |g| {
                 !self.closed.load(Ordering::Acquire)
                     && g.channels.get(&channel).is_some_and(|s| !s.items.is_empty())
             },
@@ -509,7 +520,7 @@ impl QueuedVideoQueue {
                 if g.channels.get(&ch).is_some_and(|st| !st.items.is_empty()) {
                     g.rr_order.push_back(ch);
                 } else {
-                    self.drained.notify_all();
+                    g.channels[&ch].notify_drained();
                 }
                 return Some(item);
             }
@@ -558,7 +569,6 @@ impl QueuedVideoQueue {
         }
         if include_native { g.rr_order.clear(); }
         else { let pending: std::collections::HashSet<u8> = g.channels.iter().filter_map(|(&ch, s)| (!s.items.is_empty()).then_some(ch)).collect(); g.rr_order.retain(|ch| pending.contains(ch)); }
-        if total_cnt > 0 { self.drained.notify_all(); }
         (total_cnt, total_bytes, max_oldest)
     }
 
@@ -583,7 +593,6 @@ impl QueuedVideoQueue {
             }
             st.total_bytes = st.total_bytes.saturating_sub(bytes);
             st.dropped = st.dropped.saturating_add((count + removed) as u64);
-            self.drained.notify_all();
             return (removed, bytes, if removed == 0 { 0 } else { oldest }, false);
         }
         let dropped = g.clear_channel(channel, true);
@@ -595,7 +604,6 @@ impl QueuedVideoQueue {
         }
         g.rr_order.retain(|&ch| ch != channel);
         if !native { self.overflowed.store(true, Ordering::Release); }
-        self.drained.notify_all();
         (dropped.0, dropped.1, dropped.2, !native)
     }
 
@@ -639,7 +647,6 @@ impl QueuedVideoQueue {
             total_bytes += b;
             max_oldest = max_oldest.max(oldest);
         }
-        if total_cnt > 0 { self.drained.notify_all(); }
         (total_cnt, total_bytes, max_oldest, needs_global_resync)
     }
 
@@ -652,11 +659,11 @@ impl QueuedVideoQueue {
         g.rr_order.clear();
         for state in g.channels.values_mut() {
             state.items.clear();
+            state.notify_drained();
             state.total_bytes = 0;
             state.awaiting_keyframe = state.keyframe_gated;
             state.recent = WriteWindow::default();
         }
-        self.drained.notify_all();
         self.overflowed.store(false, Ordering::Release);
     }
 
@@ -3162,6 +3169,22 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert!(!peer.defer_unbound_desktop(3));
         assert!(!PeerSender::benchmark_sink((0, 0)).defer_unbound_desktop(0));
+    }
+
+    #[test]
+    fn desktop_drain_isolated_by_channel() {
+        let q = QueuedVideoQueue::new();
+        for channel in [3, 4] {
+            assert!(q.push_frame(TransportPacket { channel, payload: Bytes::from_static(b"idr") }, true));
+            assert!(!q.wait_drained(channel, Duration::ZERO));
+        }
+        {
+            let g = q.inner.lock().unwrap();
+            assert!(!Arc::ptr_eq(g.channels[&3].drained.as_ref().unwrap(), g.channels[&4].drained.as_ref().unwrap()));
+        }
+        assert_eq!(q.try_pop().unwrap().pkt.channel, 3);
+        assert!(q.wait_drained(3, Duration::ZERO));
+        assert!(!q.wait_drained(4, Duration::ZERO));
     }
 
     #[test]
