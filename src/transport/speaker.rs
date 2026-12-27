@@ -232,6 +232,15 @@ impl PriorityReceiver {
             (packet, at) = self.speaker.recv() => Some((packet, Some(at))),
         }
     }
+
+    pub(super) fn try_recv_timed(&mut self) -> Option<(TransportPacket, Option<Instant>)> {
+        if let Ok(packet) = self.ctrl.try_recv() {
+            return Some((packet, None));
+        }
+        self.speaker
+            .pop_timed(Instant::now())
+            .map(|(packet, at)| (packet, Some(at)))
+    }
 }
 
 impl Drop for PriorityReceiver {

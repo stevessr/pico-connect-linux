@@ -326,134 +326,218 @@ fn open_pico_usb_bulk(
     let mut ctrl_rx = sender.priority_receiver(ctrl_rx);
     let speaker = Arc::clone(&ctrl_rx.speaker);
 
-    // USB Bulk OUT task (priority control/audio before bounded video, cancel-safe Queue)
+    // USB Bulk OUT task: continuous cross-packet URB pipelining (priority control/audio
+    // ahead of bounded video) so SuperSpeed gadget endpoints never drain between frames.
     let iface_out = interface.clone();
     let label_out = label.clone();
     let mut stop_out = stop_rx.clone();
     tokio::spawn(async move {
+        struct UsbPacketDone {
+            started: Instant,
+            is_video: bool,
+            audio_since: Option<Instant>,
+            max_chunk_ms: u64,
+        }
+        struct UsbChunkMeta {
+            submitted_at: Instant,
+            pkt_done: Option<UsbPacketDone>,
+        }
+        struct ActiveUsbPacket {
+            header: [u8; 5],
+            payload: bytes::Bytes,
+            offset: usize,
+            started: Instant,
+            is_video: bool,
+            audio_since: Option<Instant>,
+            channel: u8,
+            wire_len: usize,
+            max_chunk_ms: u64,
+        }
+        fn make_active(
+            pkt: TransportPacket,
+            audio_since: Option<Instant>,
+            is_video: bool,
+            label: &str,
+        ) -> Option<ActiveUsbPacket> {
+            let header = match packet_header(pkt.channel, pkt.payload.len()) {
+                Ok(h) => h,
+                Err(e) => {
+                    warn!(device = %label, err = %e, "{}", crate::i18n::tr("USB encode error", "USB 编码错误"));
+                    return None;
+                }
+            };
+            let wire_len = header.len() + pkt.payload.len();
+            Some(ActiveUsbPacket {
+                header,
+                payload: pkt.payload,
+                offset: 0,
+                started: Instant::now(),
+                is_video,
+                audio_since,
+                channel: pkt.channel,
+                wire_len,
+                max_chunk_ms: 0,
+            })
+        }
+
         let mut pool: Vec<Vec<u8>> = (0..usb_inflight)
             .map(|_| Vec::with_capacity(usb_chunk))
             .collect();
-        let mut submit_times: VecDeque<Instant> = VecDeque::with_capacity(usb_inflight);
+        let mut inflight_meta: VecDeque<UsbChunkMeta> = VecDeque::with_capacity(usb_inflight);
         let mut out_queue = iface_out.bulk_out_queue(ep_out);
+        let mut cur_pkt: Option<ActiveUsbPacket> = None;
         let mut tx_pkts: u64 = 0;
         let mut tx_bytes: u64 = 0;
         let mut max_chunk_ms: u64 = 0;
         let mut last_stat = Instant::now();
+        let mut stopped = false;
+        let mut ctrl_closed = false;
+
         loop {
-            let (pkt, audio_since, is_video) = tokio::select! {
+            // Fill all available URB slots across packet boundaries without draining between packets.
+            while out_queue.pending() < usb_inflight {
+                if cur_pkt.is_none() {
+                    if let Some((p, at)) = ctrl_rx.try_recv_timed() {
+                        cur_pkt = make_active(p, at, false, &label_out);
+                    } else if let Ok(video) = video_rx.try_recv() {
+                        if let Some(p) = video.into_current() {
+                            cur_pkt = make_active(p, None, true, &label_out);
+                        }
+                    } else {
+                        break;
+                    }
+                    continue;
+                }
+                let active = cur_pkt.as_mut().unwrap();
+                let mut buf = pool
+                    .pop()
+                    .unwrap_or_else(|| Vec::with_capacity(usb_chunk));
+                active.offset = fill_usb_chunk(
+                    &active.header,
+                    &active.payload,
+                    active.offset,
+                    usb_chunk,
+                    &mut buf,
+                );
+                let finished = active.offset >= active.wire_len;
+                let pkt_done = if finished {
+                    let done = cur_pkt.take().unwrap();
+                    tx_pkts += 1;
+                    tx_bytes += done.wire_len as u64;
+                    Some(UsbPacketDone {
+                        started: done.started,
+                        is_video: done.is_video,
+                        audio_since: done.audio_since,
+                        max_chunk_ms: done.max_chunk_ms,
+                    })
+                } else {
+                    None
+                };
+                out_queue.submit(buf);
+                inflight_meta.push_back(UsbChunkMeta {
+                    submitted_at: Instant::now(),
+                    pkt_done,
+                });
+            }
+
+            if cur_pkt.is_none() && out_queue.pending() == 0 && ctrl_closed {
+                break;
+            }
+
+            let can_accept_next = cur_pkt.is_none() && out_queue.pending() < usb_inflight && !ctrl_closed;
+            let has_pending = out_queue.pending() > 0;
+            let mut failed = false;
+            let deadline = tokio::time::sleep(Duration::from_secs(10));
+            tokio::pin!(deadline);
+
+            tokio::select! {
                 biased;
                 res = stop_out.changed() => {
-                    if res.is_err() || *stop_out.borrow() { break; }
-                    continue;
-                }
-                c = ctrl_rx.recv_timed() => match c {
-                    Some((p, at)) => (p, at, false),
-                    None => break,
-                },
-                v = video_rx.recv() => match v {
-                    Some(video) => match video.into_current() {
-                        Some(packet) => (packet, None, true),
-                        None => continue,
-                    },
-                    None => match ctrl_rx.recv_timed().await {
-                        Some((p, at)) => (p, at, false),
-                        None => break,
-                    },
-                },
-            };
-
-            let header = match packet_header(pkt.channel, pkt.payload.len()) {
-                Ok(h) => h,
-                Err(e) => {
-                    warn!(device = %label_out, err = %e, "{}", crate::i18n::tr("USB encode error", "USB 编码错误"));
-                    continue;
-                }
-            };
-            let wire_len = header.len() + pkt.payload.len();
-            let mut offset = 0usize;
-            let mut failed = false;
-            let pkt_start = Instant::now();
-            let mut pkt_max_chunk_ms: u64 = 0;
-            submit_times.clear();
-            while offset < wire_len || out_queue.pending() > 0 {
-                while offset < wire_len && out_queue.pending() < usb_inflight {
-                    let mut buf = pool
-                        .pop()
-                        .unwrap_or_else(|| Vec::with_capacity(usb_chunk));
-                    offset = fill_usb_chunk(&header, &pkt.payload, offset, usb_chunk, &mut buf);
-                    out_queue.submit(buf);
-                    submit_times.push_back(Instant::now());
-                }
-                let deadline = tokio::time::sleep(Duration::from_secs(10));
-                tokio::pin!(deadline);
-                let comp = tokio::select! {
-                    res = stop_out.changed() => {
-                        if res.is_err() || *stop_out.borrow() {
-                            failed = true;
-                            None
-                        } else {
-                            continue;
-                        }
-                    }
-                    _ = &mut deadline => {
-                        warn!(
-                            device = %label_out,
-                            ch = pkt.channel,
-                            bytes = wire_len,
-                            "{}",
-                            crate::i18n::tr("USB bulk OUT chunk timed out (10s)", "USB bulk OUT 分块发送超时 (10s)")
-                        );
+                    if res.is_err() || *stop_out.borrow() {
+                        stopped = true;
                         failed = true;
-                        None
                     }
-                    c = out_queue.next_complete() => Some(c),
-                };
-                if let Some(c) = comp {
-                    if let Some(t0) = submit_times.pop_front() {
-                        let dt_ms = t0.elapsed().as_millis() as u64;
-                        if dt_ms > max_chunk_ms {
-                            max_chunk_ms = dt_ms;
-                        }
-                        pkt_max_chunk_ms = pkt_max_chunk_ms.max(dt_ms);
+                }
+                c = out_queue.next_complete(), if has_pending => {
+                    let meta = inflight_meta.pop_front();
+                    let dt_ms = meta
+                        .as_ref()
+                        .map_or(0, |m| m.submitted_at.elapsed().as_millis() as u64);
+                    if dt_ms > max_chunk_ms {
+                        max_chunk_ms = dt_ms;
                     }
                     let status = c.status;
                     pool.push(c.data.reuse());
                     if let Err(e) = status {
                         if matches!(e, TransferError::Stall) {
-                            warn!(device = %label_out, ch = pkt.channel, "{}", crate::i18n::tr("USB bulk OUT stalled, clearing halt", "USB bulk OUT 停滞，正在清除 halt 状态"));
+                            warn!(device = %label_out, "{}", crate::i18n::tr("USB bulk OUT stalled, clearing halt", "USB bulk OUT 停滞，正在清除 halt 状态"));
                             let _ = out_queue.clear_halt();
                         } else {
-                            debug!(device = %label_out, ch = pkt.channel, "{}", crate::tr_fmt!("USB bulk OUT stopped: {e}", "USB 批量输出已停止：{e}"));
+                            debug!(device = %label_out, "{}", crate::tr_fmt!("USB bulk OUT stopped: {e}", "USB 批量输出已停止：{e}"));
                         }
                         failed = true;
+                    } else if let Some(done) = meta.and_then(|m| m.pkt_done) {
+                        let pkt_max = done.max_chunk_ms.max(dt_ms);
+                        if let Some(since) = done.audio_since {
+                            speaker.record_write(Instant::now().saturating_duration_since(since));
+                        } else if done.is_video {
+                            usb_feedback.record_video_write(done.started.elapsed(), pkt_max);
+                        }
                     }
                 }
-                if failed {
-                    out_queue.cancel_all();
-                    let drain = tokio::time::sleep(Duration::from_millis(300));
-                    tokio::pin!(drain);
-                    while out_queue.pending() > 0 {
-                        tokio::select! {
-                            _ = &mut drain => break,
-                            c = out_queue.next_complete() => {
-                                pool.push(c.data.reuse());
+                c = ctrl_rx.recv_timed(), if can_accept_next => {
+                    match c {
+                        Some((p, at)) => cur_pkt = make_active(p, at, false, &label_out),
+                        None => ctrl_closed = true,
+                    }
+                }
+                v = video_rx.recv(), if can_accept_next => {
+                    match v {
+                        Some(video) => {
+                            if let Some(p) = video.into_current() {
+                                cur_pkt = make_active(p, None, true, &label_out);
+                            }
+                        }
+                        None => {
+                            match ctrl_rx.recv_timed().await {
+                                Some((p, at)) => cur_pkt = make_active(p, at, false, &label_out),
+                                None => ctrl_closed = true,
                             }
                         }
                     }
-                    break;
+                }
+                _ = &mut deadline, if has_pending => {
+                    let ch = cur_pkt.as_ref().map_or(0, |a| a.channel);
+                    let bytes = cur_pkt.as_ref().map_or(0, |a| a.wire_len);
+                    warn!(
+                        device = %label_out,
+                        ch,
+                        bytes,
+                        "{}",
+                        crate::i18n::tr("USB bulk OUT chunk timed out (10s)", "USB bulk OUT 分块发送超时 (10s)")
+                    );
+                    failed = true;
                 }
             }
+
             if failed {
+                out_queue.cancel_all();
+                let drain = tokio::time::sleep(Duration::from_millis(300));
+                tokio::pin!(drain);
+                while out_queue.pending() > 0 {
+                    tokio::select! {
+                        _ = &mut drain => break,
+                        c = out_queue.next_complete() => {
+                            pool.push(c.data.reuse());
+                        }
+                    }
+                }
+                inflight_meta.clear();
                 break;
             }
-            if let Some(since) = audio_since {
-                speaker.record_write(Instant::now().saturating_duration_since(since));
-            } else if is_video {
-                usb_feedback.record_video_write(pkt_start.elapsed(), pkt_max_chunk_ms);
+            if stopped {
+                break;
             }
-            tx_pkts += 1;
-            tx_bytes += wire_len as u64;
             if last_stat.elapsed() >= Duration::from_secs(2) {
                 if max_chunk_ms >= 200 {
                     warn!(
