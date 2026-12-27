@@ -10,7 +10,7 @@ use crate::ui::{HEADLINE, Tone, muted, pill};
 pub struct LogView {
     query: TextEdit,
     // Freeze just the view, not the producer or the service's bounded log.
-    frozen: Option<VecDeque<String>>,
+    frozen: Option<std::sync::Arc<VecDeque<String>>>,
 }
 
 fn source(s: &Gui) -> &VecDeque<String> {

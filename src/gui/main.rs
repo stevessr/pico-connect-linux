@@ -404,13 +404,31 @@ fn view(s: &Gui, cx: &mut Cx<Gui>) -> El {
     rune_kit::root(shell, layer)
 }
 
-fn poll(s: &mut Gui, t: f64, tx: &mut Tx) -> bool {
-    s.tick(t);
+fn poll_interval_ms(s: &Gui) -> u64 {
     let live_preview = s.page == Page::Overview
         && s.st.connected_peer.is_some()
         && (s.vr.left_controller_pose.active || s.vr.right_controller_pose.active
             || s.vr.left_controller.active || s.vr.right_controller.active);
-    tx.wake_after(Duration::from_millis(if live_preview { 33 } else { 100 }));
+    if live_preview { return 33; }
+    // Discovery/status still uses a bounded poll. Keep the normal cadence for
+    // all connected sessions, calibration, lifecycle operations and UI timers.
+    if !s.demo && s.st.connected_peer.is_none() && s.st.connected_peers.is_empty()
+        && !s.core.service_busy && s.pending_start.is_none() && s.toast.is_none()
+        && s.settings_dirty_since.is_none() && s.flick_calibration.is_none()
+        && s.measure_press.is_none() && s.steam_restart_armed_at.is_none() {
+        500
+    } else {
+        100
+    }
+}
+
+fn setup_gui(s: &mut Gui, waker: rune::Waker) {
+    s.core.tx.setup(waker);
+}
+
+fn poll(s: &mut Gui, t: f64, tx: &mut Tx) -> bool {
+    s.tick(t);
+    tx.wake_after(Duration::from_millis(poll_interval_ms(s)));
     true
 }
 
@@ -528,6 +546,7 @@ fn main() {
     let spec = AppSpec {
         min_size: Some((900.0, 600.0)),
         scenes: demo::SCENES,
+        setup: Some(setup_gui),
         poll: Some(poll),
         on_key: Some(on_key),
         ..AppSpec::new("PICO Connect", (1120.0, 760.0), init, view)
@@ -539,6 +558,30 @@ fn main() {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn ui_idle_poll_reduces_only_disconnected_quiet_status_rate() {
+        let mut s = Gui::new(true);
+        assert_eq!(poll_interval_ms(&s), 100);
+        s.demo = false;
+        assert_eq!(poll_interval_ms(&s), 500);
+        s.settings_dirty_since = Some(0.0);
+        assert_eq!(poll_interval_ms(&s), 100);
+        s.settings_dirty_since = None;
+        s.core.service_busy = true;
+        assert_eq!(poll_interval_ms(&s), 100);
+        s.core.service_busy = false;
+        s.toast("warning", false);
+        assert_eq!(poll_interval_ms(&s), 100);
+        s.toast = None;
+        demo::fill(&mut s);
+        assert!(s.st.connected_peer.is_some());
+        s.page = Page::Overview;
+        s.vr.left_controller_pose.active = true;
+        assert_eq!(poll_interval_ms(&s), 33);
+        s.page = Page::Desktop;
+        assert_eq!(poll_interval_ms(&s), 100);
+    }
 
     fn scene(name: &str) -> Runtime<Gui> {
         let mut gui = Gui::new(true);
@@ -1649,7 +1692,7 @@ mod tests {
         press(&mut rt, rune::Key::Text("vR".into()));
         assert_eq!(element(&rt, "log-count").text.as_deref(), Some("2 / 7"));
         rt.click("log-pause");
-        rt.state.st.logs.push_back("VR: subsequent line".to_owned());
+        std::sync::Arc::make_mut(&mut rt.state.st.logs).push_back("VR: subsequent line".to_owned());
         settle(&mut rt);
         rt.click("log-copy");
         settle(&mut rt);

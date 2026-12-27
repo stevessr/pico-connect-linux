@@ -126,6 +126,33 @@ pub enum Event {
     HdrSupport(HdrSupport),
 }
 
+/// Worker completions wake Rune's poll immediately; the periodic snapshot
+/// tick is still needed for service status/poses updated outside this queue.
+#[derive(Clone)]
+pub struct EventSender {
+    tx: mpsc::Sender<Event>,
+    waker: Arc<RwLock<Option<rune::Waker>>>,
+}
+
+impl EventSender {
+    fn new(tx: mpsc::Sender<Event>) -> Self {
+        Self { tx, waker: Arc::new(RwLock::new(None)) }
+    }
+
+    pub fn setup(&self, waker: rune::Waker) {
+        if let Ok(mut slot) = self.waker.write() { *slot = Some(waker.clone()); }
+        // A service completion may have been queued before AppSpec::setup.
+        waker();
+    }
+
+    pub fn send(&self, event: Event) -> Result<(), mpsc::SendError<Event>> {
+        self.tx.send(event)?;
+        let wake = self.waker.read().ok().and_then(|slot| slot.clone());
+        if let Some(wake) = wake { wake(); }
+        Ok(())
+    }
+}
+
 pub struct Toast {
     pub msg: String,
     pub ok: bool,
@@ -140,7 +167,7 @@ pub struct Core {
     pub handle: Option<RuntimeHandle>,
     pub service_busy: bool,
     pub generation: u64,
-    pub tx: mpsc::Sender<Event>,
+    pub tx: EventSender,
     pub rx: mpsc::Receiver<Event>,
 }
 
@@ -261,7 +288,7 @@ impl Gui {
                 handle: None,
                 service_busy: false,
                 generation: 0,
-                tx,
+                tx: EventSender::new(tx),
                 rx,
             },
             demo,
@@ -460,5 +487,30 @@ mod tests {
             Lang::from_env(|k| env.get(k).map(|v| (*v).to_string())),
             Lang::Zh
         );
+    }
+}
+
+#[cfg(test)]
+mod event_wake_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn event_sender_wakes_worker_completions_and_already_queued_results() {
+        let (raw_tx, rx) = mpsc::channel();
+        let tx = EventSender::new(raw_tx);
+        let worker = tx.clone();
+        assert!(worker.send(Event::Toast("early".into(), true)).is_ok());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        tx.setup(Arc::new(move || { c.fetch_add(1, Ordering::Relaxed); }));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(matches!(rx.try_recv(), Ok(Event::Toast(s, true)) if s == "early"));
+        std::thread::spawn(move || assert!(worker.send(Event::Toast("worker".into(), true)).is_ok())).join().unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(matches!(rx.try_recv(), Ok(Event::Toast(s, true)) if s == "worker"));
+        drop(rx);
+        assert!(tx.send(Event::Toast("closed".into(), false)).is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 }

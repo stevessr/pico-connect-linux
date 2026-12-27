@@ -295,7 +295,7 @@ pub struct RuntimeState {
     pub displays_revision: u64,
     pub display_resize_result: Option<(String, bool)>,
     pub peer_performance_panel: Option<bool>,
-    pub logs: VecDeque<String>,
+    pub logs: Arc<VecDeque<String>>,
     pub motion_tracker_connections: std::collections::BTreeMap<u64, bool>,
     pub motion_tracker_request: Option<crate::proto::ps_rpc::RequestMotionTrackerCompleteEvent>,
     /// Peer-reported aggregate inventory; no positional association with numeric IDs.
@@ -333,7 +333,7 @@ impl Default for RuntimeState {
             displays_revision: 0,
             display_resize_result: None,
             peer_performance_panel: None,
-            logs: VecDeque::new(),
+            logs: Arc::default(),
             motion_tracker_connections: Default::default(),
             motion_tracker_request: None,
             motion_tracker_inventory: None,
@@ -411,10 +411,13 @@ impl RuntimeState {
         let m = (secs / 60) % 60;
         let s = secs % 60;
         let line = format!("[{h:02}:{m:02}:{s:02}] {}", msg.into());
-        if self.logs.len() >= MAX_LOG_LINES {
-            self.logs.pop_front();
+        // Snapshots share logs until the next actual producer update. A GUI
+        // frame no longer allocates/clones every log string on every tick.
+        let logs = Arc::make_mut(&mut self.logs);
+        if logs.len() >= MAX_LOG_LINES {
+            logs.pop_front();
         }
-        self.logs.push_back(line);
+        logs.push_back(line);
     }
 
     pub fn desktop_peer(&self) -> Option<&ConnectedPeerInfo> {
@@ -1597,4 +1600,24 @@ fn tracker_inventory_and_power_keys_are_session_scoped() {
     state.clear_telemetry();
     assert!(state.motion_tracker_inventory.is_none());
     assert!(state.motion_tracker_power_keys.is_empty());
+}
+
+#[cfg(test)]
+mod log_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn runtime_log_snapshot_is_shared_until_a_write() {
+        let mut state = RuntimeState::default();
+        for i in 0..MAX_LOG_LINES { state.push_log(format!("entry {i}")); }
+        let snapshot = state.clone();
+        assert!(Arc::ptr_eq(&state.logs, &snapshot.logs));
+        state.push_log("new entry");
+        assert_eq!(state.logs.len(), MAX_LOG_LINES);
+        assert_eq!(snapshot.logs.len(), MAX_LOG_LINES);
+        assert!(snapshot.logs.front().unwrap().ends_with("entry 0"));
+        assert!(state.logs.front().unwrap().ends_with("entry 1"));
+        assert!(state.logs.back().unwrap().ends_with("new entry"));
+        assert!(!Arc::ptr_eq(&state.logs, &snapshot.logs));
+    }
 }

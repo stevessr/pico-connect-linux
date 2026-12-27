@@ -154,7 +154,7 @@ pub fn fill(s: &mut Gui) {
         disp("virtual-1", "Virtual 1", 4480.0, 1920, 1080, 90_000),
     ];
     st.displays_revision = 1;
-    st.logs = [
+    st.logs = std::sync::Arc::new([
         "pico-connect-linux 0.2 listening on TCP 56137",
         "mDNS: advertising _pico-connect._tcp",
         "Discovered peer 192.168.1.42:54321 via mDNS",
@@ -165,7 +165,7 @@ pub fn fill(s: &mut Gui) {
     ]
     .into_iter()
     .map(String::from)
-    .collect();
+    .collect());
 
     let vr = &mut s.vr;
     vr.hmd.position = [0.12, 1.64, -0.08];
