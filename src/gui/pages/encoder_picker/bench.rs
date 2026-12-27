@@ -47,7 +47,7 @@ impl Bench {
         }
     }
 
-    pub(super) fn cancel_queued(&mut self, job: &Job) -> bool {
+    fn cancel_queued(&mut self, job: &Job) -> bool {
         let before = self.queue.len();
         self.queue.retain(|q| q != job);
         let removed = before - self.queue.len();
@@ -161,43 +161,102 @@ pub(super) fn finish(s: &mut Gui, report: Option<Report>) {
     advance(s);
 }
 
+const COL_ENCODER: f32 = 118.0;
+const COL_FORMAT: f32 = 104.0;
+const COL_MODE: f32 = 122.0;
+const COL_ACTION: f32 = 84.0;
+
+fn divider(k: &Kit) -> El {
+    rune::el().w_full().h(1.0).fill(k.c.border_weak)
+}
+
+fn table_header(s: &Gui, k: &Kit) -> El {
+    let hdr = |label: &str| {
+        text(label.to_owned())
+            .font(ui::EYEBROW)
+            .color(k.c.text_muted)
+    };
+    row()
+        .w_full()
+        .center_y()
+        .gap(10.0)
+        .px(12.0)
+        .py(8.0)
+        .fill(k.c.layer_02)
+        .child(hdr(s.t("编码器", "Encoder")).w(COL_ENCODER))
+        .child(hdr(s.t("格式", "Format")).w(COL_FORMAT))
+        .child(hdr(s.t("管线", "Pipeline")).w(COL_MODE))
+        .child(hdr(s.t("测速结果", "Throughput")).grow(1.0).min_w(160.0))
+        .child(
+            row()
+                .w(COL_ACTION)
+                .justify_end()
+                .child(hdr(s.t("操作", "Action"))),
+        )
+        .key("bench-header")
+}
+
+fn section_row(k: &Kit, title: &str) -> El {
+    row()
+        .w_full()
+        .center_y()
+        .px(12.0)
+        .py(5.0)
+        .fill(k.c.layer_02)
+        .child(
+            text(title.to_uppercase())
+                .font(ui::EYEBROW)
+                .color(k.c.text_muted)
+                .shrink()
+                .min_w(0.0)
+                .wrap(),
+        )
+}
+
 fn entry(s: &Gui, k: &Kit, job: Job, key: String) -> El {
     let b = &s.encoder_picker.bench;
     let found = b.results.iter().find(|(old, _)| *old == job);
     let running = b.current.as_ref() == Some(&job);
     let queued = b.queue.contains(&job);
     let busy = running || queued;
-    let result = if running {
-        s.t("测速中…", "Running…").to_owned()
+    let (result, result_color) = if running {
+        (s.t("测速中…", "Running…").to_owned(), k.c.bg_accent)
     } else if queued {
-        s.t("等待中", "Queued").to_owned()
+        (s.t("等待中", "Queued").to_owned(), k.c.text_muted)
     } else {
         match found {
             Some((_, Some(report))) => {
                 let (n, fps) = report.rates();
                 if n == 0 {
-                    s.t("无有效样本", "No samples").to_owned()
+                    (s.t("无有效样本", "No samples").to_owned(), k.c.text_muted)
                 } else {
-                    format!("Σ {fps:.1} FPS · {n}/{}", report.samples.len())
+                    (
+                        format!("Σ {fps:.1} FPS · {n}/{}", report.samples.len()),
+                        k.c.text_accent,
+                    )
                 }
             }
-            Some((_, None)) => s.t("无法采集或超时", "Unavailable or timed out").to_owned(),
-            None => "—".into(),
+            Some((_, None)) => (
+                s.t("无法采集或超时", "Unavailable or timed out").to_owned(),
+                k.c.danger.icon,
+            ),
+            None => ("—".into(), k.c.text_faint),
         }
     };
-    let label = if job.routed {
-        s.t("当前分屏路由", "Current routes").to_owned()
+    let encoder_label = if job.routed {
+        s.t("当前分屏路由", "Current routes")
     } else {
-        let mode = match job.qsv_low_power {
-            Some(true) => s.t(" · VDENC 高效能旁路", " · VDENC"),
-            Some(false) => s.t(" · 标准管线", " · Standard"),
-            None => "",
-        };
-        format!(
-            "{} · {}{mode}",
-            backend_name(s, job.backend),
-            format_name(job.format)
-        )
+        backend_name(s, job.backend)
+    };
+    let format_label = format_name(job.format);
+    let (mode_label, mode_color) = if job.routed {
+        (s.t("当前配置", "Active"), k.c.text_muted)
+    } else {
+        match job.qsv_low_power {
+            Some(true) => (s.t("VDENC 高效能", "VDENC"), k.c.text_accent),
+            Some(false) => (s.t("标准管线", "Standard"), k.c.text_muted),
+            None => (s.t("默认", "Default"), k.c.text_muted),
+        }
     };
     let action_job = job.clone();
     let action_btn = if queued {
@@ -216,44 +275,106 @@ fn entry(s: &Gui, k: &Kit, job: Job, key: String) -> El {
             .build(k)
             .key(key)
     };
-    let mut output = col().w_full().gap(4.).px(12.).py(6.).child(
+    let mut output = col().w_full().child(
         row()
             .w_full()
             .center_y()
-            .gap(12.)
-            .child(text(label).font(k.ty.ui_medium).color(k.c.text_base))
-            .child(spacer())
-            .child(text(result).font(k.ty.ui_medium).color(k.c.text_accent))
-            .child(action_btn),
+            .gap(10.0)
+            .px(12.0)
+            .py(7.0)
+            .child(
+                text(encoder_label.to_owned())
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base)
+                    .w(COL_ENCODER),
+            )
+            .child(
+                text(format_label.to_owned())
+                    .font(k.ty.ui)
+                    .color(k.c.text_base)
+                    .w(COL_FORMAT),
+            )
+            .child(
+                text(mode_label.to_owned())
+                    .font(k.ty.ui_medium)
+                    .color(mode_color)
+                    .w(COL_MODE),
+            )
+            .child(
+                text(result)
+                    .font(k.ty.ui_medium.features("'tnum' 1"))
+                    .color(result_color)
+                    .grow(1.0)
+                    .min_w(160.0),
+            )
+            .child(row().w(COL_ACTION).justify_end().child(action_btn)),
     );
-    if !busy && let Some((_, Some(report))) = found {
-        for row in &report.samples {
-            let rate = match row.frames {
-                Ok(n) => format!(
-                    "{:.1} FPS · {} {}",
-                    n as f64 / report.seconds,
-                    n,
-                    s.t("帧", "frames")
+    if !busy && let Some((_, Some(report))) = found && !report.samples.is_empty() {
+        let mut details = col()
+            .w_full()
+            .fill(k.c.layer_02)
+            .px(12.0)
+            .py(6.0)
+            .gap(4.0);
+        for sample in &report.samples {
+            let (rate, rate_color) = match sample.frames {
+                Ok(n) => (
+                    format!(
+                        "{:.1} FPS · {} {}",
+                        n as f64 / report.seconds,
+                        n,
+                        s.t("帧", "frames")
+                    ),
+                    k.c.text_base,
                 ),
-                Err(Missing::Route) => s.t("路由或尺寸不可用", "Invalid route or size").to_owned(),
-                Err(Missing::NotShared) => s.t("未共享", "Not shared").to_owned(),
-                Err(Missing::Stopped) => {
-                    s.t("采集或编码中断", "Capture/encoder stopped").to_owned()
-                }
-                Err(Missing::NoFrames) => s.t("未收到完整帧", "No complete frames").to_owned(),
+                Err(Missing::Route) => (
+                    s.t("路由或尺寸不可用", "Invalid route or size").to_owned(),
+                    k.c.text_muted,
+                ),
+                Err(Missing::NotShared) => (s.t("未共享", "Not shared").to_owned(), k.c.text_muted),
+                Err(Missing::Stopped) => (
+                    s.t("采集或编码中断", "Capture/encoder stopped").to_owned(),
+                    k.c.danger.icon,
+                ),
+                Err(Missing::NoFrames) => (
+                    s.t("未收到完整帧", "No complete frames").to_owned(),
+                    k.c.text_muted,
+                ),
             };
-            output = output.child(ui::muted(
-                k,
-                format!(
-                    "{} · {}×{} @ {} · {} · {rate}",
-                    row.output,
-                    row.size.0,
-                    row.size.1,
-                    row.target,
-                    row.route.trim()
-                ),
-            ));
+            details = details.child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(10.0)
+                    .child(
+                        text(sample.output.clone())
+                            .font(k.ty.mono)
+                            .color(k.c.text_muted)
+                            .w(88.0),
+                    )
+                    .child(
+                        text(format!("{}×{} @ {}", sample.size.0, sample.size.1, sample.target))
+                            .font(k.ty.ui.features("'tnum' 1"))
+                            .color(k.c.text_muted)
+                            .w(118.0),
+                    )
+                    .child(
+                        text(sample.route.trim().to_owned())
+                            .font(k.ty.ui)
+                            .color(k.c.text_muted)
+                            .grow(1.0)
+                            .min_w(120.0),
+                    )
+                    .child(
+                        text(rate)
+                            .font(k.ty.ui_medium.features("'tnum' 1"))
+                            .color(rate_color)
+                            .w(148.0)
+                            .align(rune::Align::End),
+                    ),
+            );
         }
+        output = output.child(divider(k)).child(details);
     }
     output
 }
@@ -261,9 +382,16 @@ fn entry(s: &Gui, k: &Kit, job: Job, key: String) -> El {
 pub(super) fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
     let picker = &s.encoder_picker;
     let b = &picker.bench;
-    let mut list = col().w_full().px(16.).gap(12.).pb(12.);
+    let mut wrap = col()
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .px(16.0)
+        .pb(8.0)
+        .gap(8.0);
     if streaming(&s.st) {
-        list = list.child(ui::muted(
+        wrap = wrap.child(ui::muted(
             k,
             s.t(
                 "请先停止串流再测速。",
@@ -278,7 +406,9 @@ pub(super) fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
         format: current(s),
         qsv_low_power: None,
     };
-    list = list.child(entry(s, k, active, "bench-routed".into()));
+    let mut body = col()
+        .w_full()
+        .child(entry(s, k, active, "bench-routed".into()));
     let mut jobs = Vec::new();
     for device in picker.devices.iter().flatten() {
         let mut rows = Vec::new();
@@ -301,9 +431,35 @@ pub(super) fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
             }
         }
         if !rows.is_empty() {
-            list = list.child(ui::group(k, &device.label, None, rows));
+            body = body.child(divider(k)).child(section_row(k, &device.label));
+            for item in rows {
+                body = body.child(divider(k)).child(item);
+            }
         }
     }
+    let table = col()
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .border(1.0, k.c.border_weak)
+        .radius(10.0)
+        .clip_rounded(10.0)
+        .fill(k.c.layer_01)
+        .child(table_header(s, k))
+        .child(divider(k))
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(body)
+                .key("bench-list"),
+        )
+        .key("bench-table");
+    wrap = wrap.child(table);
     let mut footer = row().w_full().center_y().gap(12.);
     if b.busy() {
         footer = footer
@@ -344,8 +500,8 @@ pub(super) fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
     Dialog::new("encoder-benchmark-dialog",s.t("编码测速","Encoder benchmark"))
         .description(s.t("点击测速将并发采集所有活动屏幕，仅本机编码，不保存、不发送。预热 2 秒，统计 4 秒。静止画面可能降帧。选择下方编码器会让所有屏幕使用该项。",
         "Run captures all active screens together, locally only. No recording or sending. 2 s warmup + 4 s sample. Static screens may slow down. Each candidate runs on all outputs."))
-        .open(true).width(720.).height(520.).on_close(close).close_label(s.t("关闭","Close"))
-        .child(col().w_full().grow(1.).shrink().min_h(0.).scroll(ScrollSpec::default()).child(list).key("bench-list"))
+        .open(true).width(780.).height(520.).on_close(close).close_label(s.t("关闭","Close"))
+        .child(wrap)
         .footer(footer).build(k,layer);
 }
 

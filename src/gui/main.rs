@@ -985,18 +985,28 @@ mod tests {
         let mut rt = scene("stream-benchmark");
         let saved = settings::Settings::capture(&rt.state);
         settle(&mut rt);
+        assert!(rt.find("bench-table").is_some());
+        assert!(rt.find("bench-list").is_some());
         assert!(rt.find("bench-run-1").is_some());
         assert!(rt.find("bench-all").is_some());
         assert!(rt.find("bench-stop").is_none());
         let texts: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
         for expected in [
-            "Intel QSV · H.264 (AVC) · VDENC",
-            "Intel QSV · H.264 (AVC) · Standard",
-            "Intel QSV · HEVC · VDENC",
-            "Intel QSV · HEVC · Standard",
+            "Encoder",
+            "Format",
+            "Pipeline",
+            "Throughput",
+            "Action",
+            "Intel QSV",
+            "H.264 (AVC)",
+            "HEVC",
+            "VDENC",
+            "Standard",
         ] {
             assert!(texts.iter().any(|t| t == expected), "missing {expected}");
         }
+        assert!(texts.iter().filter(|t| t.as_str() == "VDENC").count() >= 2);
+        assert!(texts.iter().filter(|t| t.as_str() == "Standard").count() >= 2);
         rt.click("bench-back");
         settle(&mut rt);
         rt.click("encoder-benchmark");
