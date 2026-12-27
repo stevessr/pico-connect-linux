@@ -857,6 +857,7 @@ fn stream(
 
     let fps = u64::from(cfg.fps.clamp(1, crate::refresh_rate::MAX_DESKTOP_FPS));
     let frame_interval = Duration::from_nanos(1_000_000_000 / fps);
+    let capture_budget = frame_interval.min(Duration::from_millis(50));
     let heartbeat = if measuring {
         frame_interval
     } else {
@@ -933,12 +934,8 @@ fn stream(
         if async_depth >= 2 {
             let slot = cap.next_slot();
             encoder.sync_slot(slot)?;
-            let timeout_ms = if encoder.inflight() > 0 {
-                0
-            } else {
-                frame_interval.as_millis().clamp(1, 50) as i32
-            };
-            let fresh = cap.next_qsv(timeout_ms)?;
+            let timeout = if encoder.inflight() > 0 { Duration::ZERO } else { capture_budget };
+            let fresh = cap.next_qsv_for(timeout)?;
             if let Some(frame) = fresh.as_ref() {
                 let enc_t0 = Instant::now();
                 if encoder.inflight() >= 2
@@ -960,7 +957,7 @@ fn stream(
         } else {
             let slot = cap.next_slot();
             encoder.sync_slot(slot)?;
-            let fresh = cap.next_qsv(frame_interval.as_millis().clamp(1, 50) as i32)?;
+            let fresh = cap.next_qsv_for(capture_budget)?;
             let enc_t0 = Instant::now();
             let encoded = if let Some(frame) = fresh.as_ref() {
                 encoder.encode_packet(Some(frame), need_idr)?

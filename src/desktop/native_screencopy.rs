@@ -689,15 +689,15 @@ impl Capture {
         Ok(())
     }
 
-    fn poll_ready(&mut self, timeout: i32) -> Result<bool> {
-        let deadline = Instant::now() + Duration::from_millis(timeout.max(0) as u64);
+    fn poll_ready(&mut self, timeout: Duration) -> Result<bool> {
+        let deadline = Instant::now() + timeout;
         let mut prefetched = false;
         if self.pending.is_none() {
             let due = self.next_due();
             let now = Instant::now();
             let delay = due.saturating_duration_since(now);
             if !delay.is_zero() {
-                if timeout <= 0 {
+                if timeout.is_zero() {
                     return Ok(false);
                 }
                 self.timer.wait_until(due.min(deadline));
@@ -738,7 +738,7 @@ impl Capture {
             else { pending.copy(buffer); }
             self.copied = true;
             self.conn.flush()?;
-            if !self.state.ready && timeout > 0 {
+            if !self.state.ready && !timeout.is_zero() {
                 self.dispatch(deadline)?;
                 if self.state.failed { bail!("{}", crate::i18n::tr("compositor rejected screencopy frame", "合成器拒绝屏幕采集帧")); }
             }
@@ -772,6 +772,11 @@ impl Capture {
     // The next mutable capture call cannot overwrite it while borrowed.
     #[cfg(native_qsv)]
     pub(super) fn next_qsv(&mut self, timeout: i32) -> Result<Option<QsvFrame<'_>>> {
+        self.next_qsv_for(Duration::from_millis(timeout.max(0) as u64))
+    }
+
+    #[cfg(native_qsv)]
+    pub(super) fn next_qsv_for(&mut self, timeout: Duration) -> Result<Option<QsvFrame<'_>>> {
         if !self.poll_ready(timeout)? { return Ok(None); }
         anyhow::ensure!(!self.state.inverted, "inverted QSV source");
         let ready_slot = self.slot;
@@ -790,7 +795,7 @@ impl Capture {
     }
 
     pub(super) fn next_with_timeout(&mut self, out: &mut PwFrame, timeout:i32) -> Result<bool> {
-        if !self.poll_ready(timeout)? { return Ok(false); }
+        if !self.poll_ready(Duration::from_millis(timeout.max(0) as u64))? { return Ok(false); }
         let ready_slot = self.slot;
         self.slot = advance_ring_slot(self.slot, self.ring_len);
         *out = match self.buffers[ready_slot].as_ref().context(crate::i18n::tr("ready without buffer", "采集帧已就绪但没有缓冲区"))? {
