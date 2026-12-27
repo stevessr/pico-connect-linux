@@ -365,6 +365,23 @@ public:
         return true;
     }
 
+    bool EnsureTimelineStream() {
+        if (timeline_stream_) return true;
+        if (!cu_stream_create_) {
+            cu_stream_create_ = reinterpret_cast<decltype(cu_stream_create_)>(::dlsym(cuda_lib_, "cuStreamCreate"));
+        }
+        if (!cu_stream_destroy_) {
+            cu_stream_destroy_ = reinterpret_cast<decltype(cu_stream_destroy_)>(::dlsym(cuda_lib_, "cuStreamDestroy_v2"));
+        }
+        if (!cu_stream_create_ || !cu_stream_destroy_) return false;
+        // CU_STREAM_NON_BLOCKING = 1: never implicitly synchronizes with default stream 0.
+        if (cu_stream_create_(&timeline_stream_, 1u) != CUDA_SUCCESS) {
+            timeline_stream_ = nullptr;
+            return false;
+        }
+        return true;
+    }
+
     // Import timeline semaphores in the encoder's existing CUDA context.
     // CUDA takes ownership of fd on successful import.
     bool ImportStereoTimeline(unsigned slot,int& fd) {
@@ -378,24 +395,26 @@ public:
         if(timeline_import_&&timeline_wait_&&timeline_signal_&&timeline_destroy_&&timeline_sync_) {
             TimelineHandleDesc desc{};desc.type=kTimelineFdType;desc.handle.fd=fd;
             ok=timeline_import_(&stereo_timeline_[slot],&desc)==CUDA_SUCCESS;
-            if(ok)fd=-1;else stereo_timeline_[slot]=nullptr;
+            if(ok){fd=-1;(void)EnsureTimelineStream();}else stereo_timeline_[slot]=nullptr;
         }
         PopCtx();return ok;
     }
     bool WaitStereoTimeline(unsigned slot,uint64_t value) {
         if(slot>1||!value||!stereo_timeline_[slot]||!PushCtx())return false;
         TimelineWaitParams params{};params.params.value=value;
+        void* stream=EnsureTimelineStream()?timeline_stream_:nullptr;
         // NVENC is a separate engine, not an ordinary CUDA stream kernel.
-        // Complete the CUDA wait before mapping/submitting an encoder input.
-        bool ok=timeline_wait_(&stereo_timeline_[slot],&params,1,nullptr)==CUDA_SUCCESS;
-        if(ok)ok=timeline_sync_(nullptr)==CUDA_SUCCESS;
+        // Complete the wait on a dedicated non-blocking stream before mapping/submitting.
+        bool ok=timeline_wait_(&stereo_timeline_[slot],&params,1,stream)==CUDA_SUCCESS;
+        if(ok)ok=timeline_sync_(stream)==CUDA_SUCCESS;
         PopCtx();return ok;
     }
     bool SignalStereoTimeline(unsigned slot,uint64_t value) {
         if(slot>1||!value||!stereo_timeline_[slot]||!PushCtx())return false;
         TimelineSignalParams params{};params.params.value=value;
-        bool ok=timeline_signal_(&stereo_timeline_[slot],&params,1,nullptr)==CUDA_SUCCESS;
-        if(ok)ok=timeline_sync_(nullptr)==CUDA_SUCCESS;
+        void* stream=EnsureTimelineStream()?timeline_stream_:nullptr;
+        // Enqueue the GPU semaphore signal without stalling the host; Vulkan waits on the GPU.
+        bool ok=timeline_signal_(&stereo_timeline_[slot],&params,1,stream)==CUDA_SUCCESS;
         PopCtx();return ok;
     }
 
@@ -415,8 +434,12 @@ public:
             desc.type = kTimelineFdType;
             desc.handle.fd = fd;
             ok = timeline_import_(&stereo_timeline_[slot], &desc) == CUDA_SUCCESS;
-            if (ok) fd = -1;
-            else stereo_timeline_[slot] = nullptr;
+            if (ok) {
+                fd = -1;
+                (void)EnsureTimelineStream();
+            } else {
+                stereo_timeline_[slot] = nullptr;
+            }
         }
         PopCtx();
         return ok;
@@ -434,12 +457,13 @@ public:
         }
         const unsigned slot = snapshot ? 1u : 0u;
         void* sem = stereo_timeline_[slot];
+        void* stream = (sem && EnsureTimelineStream()) ? timeline_stream_ : nullptr;
         bool ok = true;
         if (wait_val > 0 && sem && timeline_wait_ && timeline_sync_) {
             TimelineWaitParams params{};
             params.params.value = wait_val;
-            ok = timeline_wait_(&sem, &params, 1, nullptr) == CUDA_SUCCESS &&
-                 timeline_sync_(nullptr) == CUDA_SUCCESS;
+            ok = timeline_wait_(&sem, &params, 1, stream) == CUDA_SUCCESS &&
+                 timeline_sync_(stream) == CUDA_SUCCESS;
         }
         PendingEye pending{};
         LockedEye locked{};
@@ -454,11 +478,11 @@ public:
             retired = RetireEye(0, pending, locked);
         }
         bool signaled = true;
-        if (signal_val > 0 && sem && timeline_signal_ && timeline_sync_) {
+        if (signal_val > 0 && sem && timeline_signal_) {
             TimelineSignalParams params{};
             params.params.value = signal_val;
-            signaled = timeline_signal_(&sem, &params, 1, nullptr) == CUDA_SUCCESS &&
-                       timeline_sync_(nullptr) == CUDA_SUCCESS;
+            // Enqueue GPU semaphore signal without host-blocking stream sync.
+            signaled = timeline_signal_(&sem, &params, 1, stream) == CUDA_SUCCESS;
         }
         PopCtx();
         return ok && retired && signaled;
@@ -583,7 +607,14 @@ public:
         if (cu_ctx_ && pfn_cu_ctx_push_) {
             pfn_cu_ctx_push_(cu_ctx_);
         }
+        if (timeline_stream_ && timeline_sync_) {
+            (void)timeline_sync_(timeline_stream_);
+        }
         for(auto& sem:stereo_timeline_) {if(sem && timeline_destroy_)timeline_destroy_(sem);sem=nullptr;}
+        if (timeline_stream_ && cu_stream_destroy_) {
+            (void)cu_stream_destroy_(timeline_stream_);
+            timeline_stream_ = nullptr;
+        }
         if(snapshot_registered_ && eyes_[0].encoder && nv_fns_.nvEncUnregisterResource)
             nv_fns_.nvEncUnregisterResource(eyes_[0].encoder,snapshot_registered_);
         snapshot_registered_=nullptr;
@@ -1035,6 +1066,9 @@ private:
     using PFN_NvEncodeAPICreateInstance = NVENCSTATUS (*)(NV_ENCODE_API_FUNCTION_LIST*);
 
     void* stereo_timeline_[2]{};
+    void* timeline_stream_ = nullptr;
+    CUresult (*cu_stream_create_)(void**, unsigned) = nullptr;
+    CUresult (*cu_stream_destroy_)(void*) = nullptr;
     CUresult (*timeline_import_)(void**,const TimelineHandleDesc*)=nullptr;
     CUresult (*timeline_wait_)(void* const*,const TimelineWaitParams*,unsigned,void*)=nullptr;
     CUresult (*timeline_signal_)(void* const*,const TimelineSignalParams*,unsigned,void*)=nullptr;

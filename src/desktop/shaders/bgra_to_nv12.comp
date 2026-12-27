@@ -1,4 +1,12 @@
 #version 450
+#ifdef USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define F16 float16_t
+#define F16VEC3 f16vec3
+#else
+#define F16 float
+#define F16VEC3 vec3
+#endif
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -71,14 +79,14 @@ ivec2 map_texel(ivec2 q, ivec2 size) {
     return t;
 }
 
-// Explicit BT.2020 HDR input only. Ordinary compositor SDR is not remapped.
+// Explicit BT.2020 HDR input only (kept in FP32 for precision).
 vec3 hdr_to_sdr(vec3 signal, uint mode) {
     vec3 linear2020;
     if (mode == 1u) {
         // ST 2084 EOTF, normalized to 203 nit reference white.
-        vec3 p = pow(clamp(signal, 0.0, 1.0), vec3(1.0 / 78.84375));
-        linear2020 = pow(max(p - 0.8359375, vec3(0.0)) /
-            max(18.8515625 - 18.6875 * p, vec3(1e-6)), vec3(1.0 / 0.1593017578)) * (10000.0 / 203.0);
+        vec3 pw = pow(clamp(signal, 0.0, 1.0), vec3(1.0 / 78.84375));
+        linear2020 = pow(max(pw - 0.8359375, vec3(0.0)) /
+            max(18.8515625 - 18.6875 * pw, vec3(1e-6)), vec3(1.0 / 0.1593017578)) * (10000.0 / 203.0);
     } else {
         // BT.2100 HLG inverse OETF and nominal 1000 nit / gamma 1.2 OOTF.
         vec3 e = clamp(signal, 0.0, 1.0);
@@ -106,53 +114,51 @@ vec3 hdr_to_sdr(vec3 signal, uint mode) {
                lessThan(rgb709,vec3(0.018)));
 }
 
-vec3 sample_rgb(uint x, uint y, ivec2 size, bool exact) {
-    if (x >= p.dst_w || y >= p.dst_h) return vec3(0.0);
+F16VEC3 sample_rgb(uint x, uint y, ivec2 size, bool exact, bool swap_rb, bool limited_in, uint hdr_mode) {
+    if (x >= p.dst_w || y >= p.dst_h) return F16VEC3(0.0);
     vec4 c;
     if (exact) {
         c = texelFetch(srcTex, map_texel(ivec2(x, y), size), 0);
     } else {
         c = textureLod(srcTex, map_uv(float(x), float(y)), 0.0);
     }
-    vec3 rgb = (p.swap_rb & 1u) != 0u ? c.bgr : c.rgb;
-    if ((p.swap_rb & 16u) != 0u)
+    vec3 rgb = swap_rb ? c.bgr : c.rgb;
+    if (limited_in)
         rgb = clamp((rgb * 255.0 - 16.0) / 219.0, 0.0, 1.0);
-    uint mode = (p.swap_rb >> 2u) & 3u;
-    return mode == 1u || mode == 2u ? hdr_to_sdr(rgb, mode) : rgb;
+    if (hdr_mode == 1u || hdr_mode == 2u)
+        rgb = hdr_to_sdr(rgb, hdr_mode);
+    return F16VEC3(rgb);
 }
 
-uint luma_byte(vec3 rgb) {
-    // BT.709 full range [0, 255]
-    float y = dot(rgb, vec3(0.2126,0.7152,0.0722));
-    bool limited = (p.swap_rb & 2u) != 0u;
-    return uint(clamp(round(limited ? 16.0 + 219.0*y : 255.0*y), limited ? 16.0 : 0.0, limited ? 235.0 : 255.0));
+uint luma_byte(F16VEC3 rgb, bool limited_out) {
+    F16 y = dot(rgb, F16VEC3(0.2126, 0.7152, 0.0722));
+    float yf = float(y);
+    return uint(clamp(round(limited_out ? 16.0 + 219.0 * yf : 255.0 * yf),
+                      limited_out ? 16.0 : 0.0, limited_out ? 235.0 : 255.0));
 }
 
-uint uv_bytes(vec3 rgb) {
-    // BT.709 full range Cb, Cr [0, 255]
-    bool limited = (p.swap_rb & 2u) != 0u;
-    float scale = limited ? 224.0 : 255.0;
-    float cb = 128.0 + dot(rgb, vec3(-0.114572,-0.385428,0.5))*scale;
-    float cr = 128.0 + dot(rgb, vec3(0.5,-0.454153,-0.045847))*scale;
-    uint u8 = uint(clamp(round(cb), limited ? 16.0 : 0.0, limited ? 240.0 : 255.0));
-    uint v8 = uint(clamp(round(cr), limited ? 16.0 : 0.0, limited ? 240.0 : 255.0));
+uint uv_bytes(F16VEC3 rgb, bool limited_out) {
+    float scale = limited_out ? 224.0 : 255.0;
+    float cb = 128.0 + float(dot(rgb, F16VEC3(-0.114572, -0.385428, 0.5))) * scale;
+    float cr = 128.0 + float(dot(rgb, F16VEC3(0.5, -0.454153, -0.045847))) * scale;
+    uint u8 = uint(clamp(round(cb), limited_out ? 16.0 : 0.0, limited_out ? 240.0 : 255.0));
+    uint v8 = uint(clamp(round(cr), limited_out ? 16.0 : 0.0, limited_out ? 240.0 : 255.0));
     return u8 | (v8 << 8);
 }
 
-uint luma_u16(vec3 rgb) {
-    float y = dot(rgb, vec3(0.2126,0.7152,0.0722));
-    bool limited = (p.swap_rb & 2u) != 0u;
-    uint v10 = uint(clamp(round(limited ? 64.0 + 876.0*y : 1023.0*y), limited ? 64.0 : 0.0, limited ? 940.0 : 1023.0));
+uint luma_u16(F16VEC3 rgb, bool limited_out) {
+    float y = float(dot(rgb, F16VEC3(0.2126, 0.7152, 0.0722)));
+    uint v10 = uint(clamp(round(limited_out ? 64.0 + 876.0 * y : 1023.0 * y),
+                          limited_out ? 64.0 : 0.0, limited_out ? 940.0 : 1023.0));
     return v10 << 6u;
 }
 
-uint uv_word_p010(vec3 rgb) {
-    bool limited = (p.swap_rb & 2u) != 0u;
-    float scale = limited ? 896.0 : 1023.0;
-    float cb = 512.0 + dot(rgb, vec3(-0.114572,-0.385428,0.5))*scale;
-    float cr = 512.0 + dot(rgb, vec3(0.5,-0.454153,-0.045847))*scale;
-    uint u10 = uint(clamp(round(cb), limited ? 64.0 : 0.0, limited ? 960.0 : 1023.0));
-    uint v10 = uint(clamp(round(cr), limited ? 64.0 : 0.0, limited ? 960.0 : 1023.0));
+uint uv_word_p010(F16VEC3 rgb, bool limited_out) {
+    float scale = limited_out ? 896.0 : 1023.0;
+    float cb = 512.0 + float(dot(rgb, F16VEC3(-0.114572, -0.385428, 0.5))) * scale;
+    float cr = 512.0 + float(dot(rgb, F16VEC3(0.5, -0.454153, -0.045847))) * scale;
+    uint u10 = uint(clamp(round(cb), limited_out ? 64.0 : 0.0, limited_out ? 960.0 : 1023.0));
+    uint v10 = uint(clamp(round(cr), limited_out ? 64.0 : 0.0, limited_out ? 960.0 : 1023.0));
     return (u10 << 6u) | ((v10 << 6u) << 16u);
 }
 
@@ -165,46 +171,55 @@ void main() {
         return;
     }
 
+    uint flags = p.swap_rb;
+    bool swap_rb = (flags & 1u) != 0u;
+    bool limited_out = (flags & 2u) != 0u;
+    uint hdr_mode = (flags >> 2u) & 3u;
+    bool limited_in = (flags & 16u) != 0u;
+    bool is_p010 = (flags & 32u) != 0u;
+
     ivec2 size = textureSize(srcTex, 0);
     uvec2 active_size = uvec2(p.dst_w, p.dst_h);
     if ((p.transform & 1u) != 0u) active_size = active_size.yx;
     bool exact = all(equal(uvec2(size), active_size));
-    vec3 r00 = sample_rgb(x0 + 0u, y0, size, exact);
-    vec3 r01 = sample_rgb(x0 + 1u, y0, size, exact);
-    vec3 r02 = sample_rgb(x0 + 2u, y0, size, exact);
-    vec3 r03 = sample_rgb(x0 + 3u, y0, size, exact);
 
-    vec3 r10 = sample_rgb(x0 + 0u, y0 + 1u, size, exact);
-    vec3 r11 = sample_rgb(x0 + 1u, y0 + 1u, size, exact);
-    vec3 r12 = sample_rgb(x0 + 2u, y0 + 1u, size, exact);
-    vec3 r13 = sample_rgb(x0 + 3u, y0 + 1u, size, exact);
+    F16VEC3 r00 = sample_rgb(x0 + 0u, y0, size, exact, swap_rb, limited_in, hdr_mode);
+    F16VEC3 r01 = sample_rgb(x0 + 1u, y0, size, exact, swap_rb, limited_in, hdr_mode);
+    F16VEC3 r02 = sample_rgb(x0 + 2u, y0, size, exact, swap_rb, limited_in, hdr_mode);
+    F16VEC3 r03 = sample_rgb(x0 + 3u, y0, size, exact, swap_rb, limited_in, hdr_mode);
 
+    F16VEC3 r10 = sample_rgb(x0 + 0u, y0 + 1u, size, exact, swap_rb, limited_in, hdr_mode);
+    F16VEC3 r11 = sample_rgb(x0 + 1u, y0 + 1u, size, exact, swap_rb, limited_in, hdr_mode);
+    F16VEC3 r12 = sample_rgb(x0 + 2u, y0 + 1u, size, exact, swap_rb, limited_in, hdr_mode);
+    F16VEC3 r13 = sample_rgb(x0 + 3u, y0 + 1u, size, exact, swap_rb, limited_in, hdr_mode);
+
+    F16 quarter = F16(0.25);
     uint w_stride = p.y_stride >> 2;
     uint uv_base = p.dst_h * w_stride;
-    if ((p.swap_rb & 32u) != 0u) {
+    if (is_p010) {
         uint xw = gx * 2u;
-        dst[y0 * w_stride + xw] = luma_u16(r00) | (luma_u16(r01) << 16u);
-        dst[y0 * w_stride + xw + 1u] = luma_u16(r02) | (luma_u16(r03) << 16u);
-        dst[(y0 + 1u) * w_stride + xw] = luma_u16(r10) | (luma_u16(r11) << 16u);
-        dst[(y0 + 1u) * w_stride + xw + 1u] = luma_u16(r12) | (luma_u16(r13) << 16u);
-        dst[uv_base + gy * w_stride + xw] = uv_word_p010((r00 + r01 + r10 + r11) * 0.25);
-        dst[uv_base + gy * w_stride + xw + 1u] = uv_word_p010((r02 + r03 + r12 + r13) * 0.25);
+        dst[y0 * w_stride + xw] = luma_u16(r00, limited_out) | (luma_u16(r01, limited_out) << 16u);
+        dst[y0 * w_stride + xw + 1u] = luma_u16(r02, limited_out) | (luma_u16(r03, limited_out) << 16u);
+        dst[(y0 + 1u) * w_stride + xw] = luma_u16(r10, limited_out) | (luma_u16(r11, limited_out) << 16u);
+        dst[(y0 + 1u) * w_stride + xw + 1u] = luma_u16(r12, limited_out) | (luma_u16(r13, limited_out) << 16u);
+        dst[uv_base + gy * w_stride + xw] = uv_word_p010((r00 + r01 + r10 + r11) * quarter, limited_out);
+        dst[uv_base + gy * w_stride + xw + 1u] = uv_word_p010((r02 + r03 + r12 + r13) * quarter, limited_out);
         return;
     }
 
-    uint y_word0 = luma_byte(r00)
-                 | (luma_byte(r01) << 8)
-                 | (luma_byte(r02) << 16)
-                 | (luma_byte(r03) << 24);
-    uint y_word1 = luma_byte(r10)
-                 | (luma_byte(r11) << 8)
-                 | (luma_byte(r12) << 16)
-                 | (luma_byte(r13) << 24);
+    uint y_word0 = luma_byte(r00, limited_out)
+                 | (luma_byte(r01, limited_out) << 8)
+                 | (luma_byte(r02, limited_out) << 16)
+                 | (luma_byte(r03, limited_out) << 24);
+    uint y_word1 = luma_byte(r10, limited_out)
+                 | (luma_byte(r11, limited_out) << 8)
+                 | (luma_byte(r12, limited_out) << 16)
+                 | (luma_byte(r13, limited_out) << 24);
 
     dst[y0 * w_stride + gx] = y_word0;
     dst[(y0 + 1u) * w_stride + gx] = y_word1;
 
-    uint uv0 = uv_bytes((r00 + r01 + r10 + r11) * 0.25);
-    uint uv1 = uv_bytes((r02 + r03 + r12 + r13) * 0.25);
+    uint uv0 = uv_bytes((r00 + r01 + r10 + r11) * quarter, limited_out);
+    uint uv1 = uv_bytes((r02 + r03 + r12 + r13) * quarter, limited_out);
     dst[uv_base + gy * w_stride + gx] = uv0 | (uv1 << 16);
 }

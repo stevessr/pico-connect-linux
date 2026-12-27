@@ -11,6 +11,7 @@ use anyhow::{Result, bail};
 
 const BGRA_TO_NV12_SPV: &[u8] = include_bytes!("shaders/bgra_to_nv12.spv");
 const BGRA_TO_NV12_OPT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bgra_to_nv12_opt.spv"));
+const BGRA_TO_NV12_FP16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bgra_to_nv12_fp16.spv"));
 
 const VK_SUCCESS: i32 = 0;
 const VK_API_VERSION_1_2: u32 = (1 << 22) | (2 << 12);
@@ -105,6 +106,7 @@ const VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO: i32 = 1000077000;
 const VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR: i32 = 1000079000;
 const VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR: i32 = 1000079001;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES: i32 = 1000207000;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: i32 = 1000082000;
 const VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO: i32 = 1000207002;
 const VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO: i32 = 1000207003;
 const VK_SEMAPHORE_TYPE_TIMELINE: u32 = 1;
@@ -693,6 +695,19 @@ struct VkPhysicalDeviceTimelineSemaphoreFeatures {
 
 #[repr(C)]
 #[derive(Default)]
+struct VkPhysicalDeviceShaderFloat16Int8Features {
+    s_type: i32,
+    p_next: *mut c_void,
+    shader_float16: u32,
+    shader_int8: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<VkPhysicalDeviceShaderFloat16Int8Features>() == 24);
+};
+
+#[repr(C)]
+#[derive(Default)]
 struct VkSemaphoreCreateInfo {
     s_type: i32,
     p_next: *const c_void,
@@ -1024,6 +1039,7 @@ pub struct VulkanNv12Context {
     mem_props: VkPhysicalDeviceMemoryProperties,
     pub device_uuid: [u8; 16],
     pub color_shader: bool,
+    pub fp16_shader: bool,
     pub timeline_supported: bool,
     bgra_modifiers: Vec<u64>,
     rgba_modifiers: Vec<u64>,
@@ -1081,6 +1097,13 @@ impl VulkanNv12Context {
     }
 
     fn new_nvidia(requested: Option<DeviceId>) -> Result<Self> {
+        Self::new_nvidia_with_fp16(
+            requested,
+            std::env::var_os("PICO_DESKTOP_FP16_SHADER").is_none_or(|v| v != "0"),
+        )
+    }
+
+    fn new_nvidia_with_fp16(requested: Option<DeviceId>, allow_fp16: bool) -> Result<Self> {
         unsafe {
             let lib = [c"libvulkan.so.1", c"libvulkan.so"]
                 .into_iter()
@@ -1271,40 +1294,63 @@ impl VulkanNv12Context {
             let sem_exts = [c"VK_KHR_external_semaphore", c"VK_KHR_external_semaphore_fd"];
             let has_sem_exts = sem_exts.iter().all(|name| extensions.iter().any(|e|
                 CStr::from_ptr(e.name.as_ptr()) == *name));
+            let mut fp16_features = VkPhysicalDeviceShaderFloat16Int8Features {
+                s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
+                ..Default::default()
+            };
             let mut tl_features = VkPhysicalDeviceTimelineSemaphoreFeatures {
                 s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+                p_next: (&mut fp16_features as *mut VkPhysicalDeviceShaderFloat16Int8Features).cast(),
                 ..Default::default()
             };
             let get_features2: Option<unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures2)> =
                 get_inst_proc(gipa, instance, c"vkGetPhysicalDeviceFeatures2").ok().map(|p| std::mem::transmute(p));
-            let has_timeline_feature = if let Some(gf2) = get_features2 {
+            let (has_timeline_feature, has_fp16_feature) = if let Some(gf2) = get_features2 {
                 let mut f2 = VkPhysicalDeviceFeatures2 {
                     p_next: (&mut tl_features as *mut VkPhysicalDeviceTimelineSemaphoreFeatures).cast(),
                     ..Default::default()
                 };
                 gf2(phys, &mut f2);
-                tl_features.timeline_semaphore != 0
+                (tl_features.timeline_semaphore != 0, fp16_features.shader_float16 != 0)
             } else {
-                false
+                (false, false)
             };
+            let optimized_shader = std::env::var_os("PICO_DESKTOP_FAST_SHADER").is_none_or(|v| v != "0");
+            let enable_fp16 = allow_fp16
+                && optimized_shader
+                && cfg!(desktop_fp16_shader)
+                && has_fp16_feature;
             let enable_timeline = has_sem_exts
                 && has_timeline_feature
                 && std::env::var_os("PICO_DESKTOP_NVENC_TIMELINE").is_none_or(|v| v != "0");
             if enable_timeline {
                 dev_exts.extend(sem_exts.iter().map(|e| e.as_ptr()));
             }
+            let mut dci_fp16 = VkPhysicalDeviceShaderFloat16Int8Features {
+                s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
+                p_next: std::ptr::null_mut(),
+                shader_float16: 1,
+                shader_int8: 0,
+            };
             let mut dci_tl = VkPhysicalDeviceTimelineSemaphoreFeatures {
                 s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
-                p_next: std::ptr::null_mut(),
+                p_next: if enable_fp16 {
+                    (&mut dci_fp16 as *mut VkPhysicalDeviceShaderFloat16Int8Features).cast()
+                } else {
+                    std::ptr::null_mut()
+                },
                 timeline_semaphore: 1,
+            };
+            let dci_pnext = if enable_timeline {
+                (&mut dci_tl as *mut VkPhysicalDeviceTimelineSemaphoreFeatures).cast()
+            } else if enable_fp16 {
+                (&mut dci_fp16 as *mut VkPhysicalDeviceShaderFloat16Int8Features).cast()
+            } else {
+                std::ptr::null()
             };
             let dci = VkDeviceCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-                p_next: if enable_timeline {
-                    (&mut dci_tl as *mut VkPhysicalDeviceTimelineSemaphoreFeatures).cast()
-                } else {
-                    std::ptr::null()
-                },
+                p_next: dci_pnext,
                 queue_create_info_count: 1,
                 p_queue_create_infos: &qci,
                 enabled_extension_count: dev_exts.len() as u32,
@@ -1476,8 +1522,13 @@ impl VulkanNv12Context {
                 bail!("{}", crate::tr_fmt!("vkCreatePipelineLayout failed: {rc}", "vkCreatePipelineLayout 调用失败：{rc}"));
             }
 
-            let optimized_shader = std::env::var_os("PICO_DESKTOP_FAST_SHADER").is_none_or(|v| v != "0");
-            let shader_bytes = if optimized_shader { BGRA_TO_NV12_OPT_SPV } else { BGRA_TO_NV12_SPV };
+            let shader_bytes = if !optimized_shader {
+                BGRA_TO_NV12_SPV
+            } else if enable_fp16 {
+                BGRA_TO_NV12_FP16_SPV
+            } else {
+                BGRA_TO_NV12_OPT_SPV
+            };
             let spv_words: Vec<u32> = shader_bytes
                 .chunks_exact(4)
                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -1525,7 +1576,7 @@ impl VulkanNv12Context {
                 bail!("{}", crate::tr_fmt!("vkCreateComputePipelines failed: {rc}", "vkCreateComputePipelines 调用失败：{rc}"));
             }
 
-            tracing::debug!(gpu = %dev_name, queue_count, "{}", crate::i18n::tr("initialized headless Vulkan NV12 compute context", "已初始化无窗口 Vulkan NV12 计算上下文"));
+            tracing::debug!(gpu = %dev_name, queue_count, fp16_shader = enable_fp16, "{}", crate::i18n::tr("initialized headless Vulkan NV12 compute context", "已初始化无窗口 Vulkan NV12 计算上下文"));
             let timeline_supported = enable_timeline
                 && fns.create_semaphore.is_some()
                 && fns.destroy_semaphore.is_some()
@@ -1541,6 +1592,7 @@ impl VulkanNv12Context {
                 mem_props,
                 device_uuid,
                 color_shader: optimized_shader && cfg!(desktop_color_shader),
+                fp16_shader: enable_fp16,
                 timeline_supported,
                 bgra_modifiers,
                 rgba_modifiers,
@@ -2923,5 +2975,41 @@ mod abi_tests {
         if export_req != 0 {
             assert_eq!(DMA_BUF_IOCTL_EXPORT_SYNC_FILE, export_req);
         }
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA GPU with Vulkan shaderFloat16"]
+    fn live_fp16_desktop_shader_matches_fp32() -> Result<()> {
+        let ctx_f32 = Arc::new(VulkanNv12Context::new_nvidia_with_fp16(None, false)?);
+        let ctx_f16 = Arc::new(VulkanNv12Context::new_nvidia_with_fp16(None, true)?);
+        assert!(ctx_f16.fp16_shader, "expected shaderFloat16 active on RTX 4070m");
+        let (w, h) = (128u32, 64u32);
+        let stride = w * 4;
+        let mut pixels = vec![0u8; (stride * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                pixels[i] = ((x * 2) & 0xff) as u8;
+                pixels[i + 1] = ((y * 4) & 0xff) as u8;
+                pixels[i + 2] = (((x + y) * 3) & 0xff) as u8;
+                pixels[i + 3] = 255;
+            }
+        }
+        for p010 in [false, true] {
+            let (mut s32, _fd32) = VulkanNv12Stream::new_with_format(Arc::clone(&ctx_f32), w, h, 0, p010)?;
+            let (mut s16, _fd16) = VulkanNv12Stream::new_with_format(Arc::clone(&ctx_f16), w, h, 0, p010)?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..20 {
+                s32.convert_shm(&pixels, w, h, stride, VK_FORMAT_B8G8R8A8_UNORM, 0, false, true)?;
+            }
+            let d32 = t0.elapsed();
+            let t1 = std::time::Instant::now();
+            for _ in 0..20 {
+                s16.convert_shm(&pixels, w, h, stride, VK_FORMAT_B8G8R8A8_UNORM, 0, false, true)?;
+            }
+            let d16 = t1.elapsed();
+            eprintln!("desktop shader p010={p010}: fp32={d32:?} fp16={d16:?}");
+        }
+        Ok(())
     }
 }

@@ -156,20 +156,33 @@ fn build_desktop_shader() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-env-changed=PICO_REQUIRE_OPT_SHADER");
     println!("cargo:rerun-if-env-changed=GLSLANG_VALIDATOR");
     println!("cargo:rustc-check-cfg=cfg(desktop_color_shader)");
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR missing")?)
-        .join("bgra_to_nv12_opt.spv");
+    println!("cargo:rustc-check-cfg=cfg(desktop_fp16_shader)");
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR missing")?);
+    let out = out_dir.join("bgra_to_nv12_opt.spv");
+    let out_fp16 = out_dir.join("bgra_to_nv12_fp16.spv");
     let compiler = std::env::var_os("GLSLANG_VALIDATOR").unwrap_or_else(|| "glslangValidator".into());
-    match Command::new(compiler).args(["-V", "--target-env", "vulkan1.2", "-Os", "-o"])
+    match Command::new(&compiler).args(["-V", "--target-env", "vulkan1.2", "-Os", "-o"])
         .arg(&out).arg(source).status() {
         Ok(status) if status.success() => {
             println!("cargo:rustc-cfg=desktop_color_shader");
             if let Ok(status) = Command::new("spirv-val").args(["--target-env", "vulkan1.2"]).arg(&out).status() {
                 if !status.success() { return Err("optimized desktop shader validation failed".into()); }
             }
+            if Command::new(&compiler).args(["-V", "--target-env", "vulkan1.2", "-Os", "-DUSE_FP16=1", "-o"])
+                .arg(&out_fp16).arg(source).status().is_ok_and(|s| s.success())
+            {
+                if let Ok(status) = Command::new("spirv-val").args(["--target-env", "vulkan1.2"]).arg(&out_fp16).status() {
+                    if !status.success() { return Err("FP16 desktop shader validation failed".into()); }
+                }
+                println!("cargo:rustc-cfg=desktop_fp16_shader");
+            } else {
+                std::fs::copy(&out, &out_fp16)?;
+            }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound
             && std::env::var_os("PICO_REQUIRE_OPT_SHADER").is_none() => {
             std::fs::copy(baseline, &out)?;
+            std::fs::copy(baseline, &out_fp16)?;
             println!("cargo:warning=glslangValidator unavailable; using baseline desktop shader");
         }
         _ => return Err("optimized desktop shader compilation failed".into()),
