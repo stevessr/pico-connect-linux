@@ -835,13 +835,14 @@ pub(super) fn run_pipewire(
                 unsafe { pico_pw_release(cap.0) };
                 anyhow::bail!("{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
             }
+            let surf = QsvSurface(surf);
             let sync_res = encoder.sync_slot(slot);
             unsafe { pico_pw_release(cap.0) };
             sync_res?;
             let mut data = std::ptr::null();
             let mut pts = -1;
             let enc_t0 = Instant::now();
-            let bytes = unsafe { pico_qsv_encode(encoder.raw, surf, i32::from(need_idr), &mut data, &mut pts, err.as_mut_ptr()) };
+            let bytes = unsafe { pico_qsv_encode(encoder.raw, surf.into_raw(), i32::from(need_idr), &mut data, &mut pts, err.as_mut_ptr()) };
             let encode_us = enc_t0.elapsed().as_micros().max(1) as u64;
             ensure!(bytes >= 0, "{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
             if bytes == 0 { (None, encode_us) } else { (Some((pts, unsafe { std::slice::from_raw_parts(data, bytes as usize) })), encode_us) }

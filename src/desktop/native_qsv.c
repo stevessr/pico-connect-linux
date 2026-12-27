@@ -6,6 +6,7 @@
 #include <va/va_drmcommon.h>
 #include <va/va_vpp.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -19,6 +20,9 @@ typedef struct {
     AVCodecContext *codec;
     AVPacket *packet;
     AVFrame *cached, *view;
+    // One empty header handed back from the encoder to the VPP thread.
+    // Outstanding Rust-owned surfaces remain independently freeable.
+    _Atomic(AVFrame *) spare;
     VADisplay display;
     VAConfigID config;
     VAContextID context;
@@ -44,6 +48,8 @@ void pico_qsv_close(PicoQsv *s) {
     av_packet_free(&s->packet);
     av_frame_free(&s->view);
     av_frame_free(&s->cached);
+    AVFrame *spare = atomic_load(&s->spare);
+    av_frame_free(&spare);
     avcodec_free_context(&s->codec);
     for (int i = 0; i < 2; i++) {
         if (s->pipelines[i] != VA_INVALID_ID) vaDestroyBuffer(s->display, s->pipelines[i]);
@@ -89,6 +95,7 @@ PicoQsv *pico_qsv_open(const char *node, unsigned w, unsigned h, unsigned pad,
                        int tile_cols, char *error) {
     PicoQsv *s = calloc(1, sizeof(*s));
     REQUIRE(s);
+    atomic_init(&s->spare, NULL);
     s->config = s->context = VA_INVALID_ID;
     for (int i = 0; i < 2; i++) {
         s->inputs[i] = s->slot_fence_dst[i] = VA_INVALID_ID;
@@ -125,6 +132,10 @@ PicoQsv *pico_qsv_open(const char *node, unsigned w, unsigned h, unsigned pad,
     s->packet = av_packet_alloc();
     s->view = av_frame_alloc();
     REQUIRE(c && s->packet && s->view);
+    for (int i = 0; i < 2; ++i) {
+        s->slot_fence_frame[i] = av_frame_alloc();
+        REQUIRE(s->slot_fence_frame[i]);
+    }
     c->hw_frames_ctx = av_buffer_ref(s->pool);
     REQUIRE(c->hw_frames_ctx);
     c->width = w + pad;
@@ -174,7 +185,7 @@ int pico_qsv_sync_slot(PicoQsv *s, int slot, char *error) {
     if (s->slot_fence_dst[slot] != VA_INVALID_ID) {
         VAStatus rc = vaSyncSurface(s->display, s->slot_fence_dst[slot]);
         s->slot_fence_dst[slot] = VA_INVALID_ID;
-        av_frame_free(&s->slot_fence_frame[slot]);
+        av_frame_unref(s->slot_fence_frame[slot]);
         if (rc != VA_STATUS_SUCCESS) {
             snprintf(error, 256, "vaSyncSurface: %s", vaErrorStr(rc));
             return -1;
@@ -374,28 +385,29 @@ void *pico_qsv_vpp(PicoQsv *s, int slot, char *error) {
     AVFrame *q = NULL;
     REQUIRE(slot == 0 || slot == 1);
     REQUIRE(s->pipelines[slot] != VA_INVALID_ID);
-    q = av_frame_alloc();
+    // No header may be reused until its previous VPP input is fenced.
+    if (s->slot_fence_dst[slot] != VA_INVALID_ID && pico_qsv_sync_slot(s, slot, error) < 0)
+        goto fail;
+    q = atomic_exchange(&s->spare, NULL);
+    if (!q) q = av_frame_alloc();
     REQUIRE(q);
     CHECK_AV(av_hwframe_get_buffer(s->pool, q, 0));
     s->view->format = AV_PIX_FMT_VAAPI;
     CHECK_AV(av_hwframe_map(s->view, q, AV_HWFRAME_MAP_WRITE | AV_HWFRAME_MAP_DIRECT));
     VASurfaceID dst = (VASurfaceID)(uintptr_t)s->view->data[3];
-    CHECK_VA(vaBeginPicture(s->display, s->context, dst));
-    CHECK_VA(vaRenderPicture(s->display, s->context, &s->pipelines[slot], 1));
-    CHECK_VA(vaEndPicture(s->display, s->context));
-    av_frame_unref(s->view);
     q->width = s->codec->width;
     q->height = s->codec->height;
     q->colorspace = s->codec->colorspace;
     q->color_range = s->codec->color_range;
     q->color_primaries = s->codec->color_primaries;
     q->color_trc = s->codec->color_trc;
-    // Clone a separate AVFrame header to keep the destination surface alive until
-    // pico_qsv_sync_slot() fences the slot's RGB input buffer, without racing pts.
-    AVFrame *fence = av_frame_clone(q);
-    REQUIRE(fence);
-    av_frame_free(&s->slot_fence_frame[slot]);
-    s->slot_fence_frame[slot] = fence;
+    // Take the independent reference before submitting GPU work. Encoder
+    // PTS updates must not race the capture thread releasing its fence.
+    CHECK_AV(av_frame_ref(s->slot_fence_frame[slot], q));
+    CHECK_VA(vaBeginPicture(s->display, s->context, dst));
+    CHECK_VA(vaRenderPicture(s->display, s->context, &s->pipelines[slot], 1));
+    CHECK_VA(vaEndPicture(s->display, s->context));
+    av_frame_unref(s->view);
     s->slot_fence_dst[slot] = dst;
     return q;
 fail:
@@ -411,8 +423,13 @@ void pico_qsv_surface_free(void *surface) {
 
 int pico_qsv_encode(PicoQsv *s, void *surface, int idr, const uint8_t **data, int64_t *pts, char *error) {
     if (surface) {
-        av_frame_free(&s->cached);
+        AVFrame *previous = s->cached;
         s->cached = (AVFrame *)surface;
+        if (previous) {
+            av_frame_unref(previous);
+            AVFrame *unused = atomic_exchange(&s->spare, previous);
+            av_frame_free(&unused);
+        }
     } else {
         // The compositor may already own the RGB buffer. Repeat only the
         // last completed YUV surface, retaining a GPU reference, not pixels.
