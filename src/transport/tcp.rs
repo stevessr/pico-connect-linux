@@ -1869,12 +1869,35 @@ fn write_half_raw_fd(_w: &OwnedWriteHalf) -> i32 {
     -1
 }
 
-// Interpret the index only for a recognized fixed Dynamic header followed
-// by Annex-B. Other formats still get byte length and pacing telemetry,
-// but a raw NAL prefix must never be reported as a frame sequence.
+// Walk the extension headers without allocating or copying an encoded AU.
+// Require at least one known, correctly sized field to avoid guessing indices
+// from arbitrary raw NALs. Unknown TLVs can accompany known fields.
+fn diagnostic_extension_offset(payload: &[u8]) -> Option<usize> {
+    let count = *payload.get(4)?;
+    let mut known = false;
+    let mut pos: usize = 5;
+    for _ in 0..count {
+        let header = payload.get(pos..)?.first_chunk::<6>()?;
+        let kind = u16::from_be_bytes([header[0], header[1]]);
+        let size = u32::from_be_bytes(header[2..].try_into().ok()?) as usize;
+        match (kind, size) {
+            (1, 28) | (2, 24) | (3, 16) | (9, 8) => known = true,
+            (1..=3 | 9, _) => return None,
+            _ => {}
+        }
+        pos = (pos + 6).checked_add(size)?;
+        if pos > payload.len() { return None; }
+    }
+    known.then_some(pos)
+}
+
+// Require a recognized Dynamic or DynamicExtension header and Annex-B AU.
 fn diagnostic_dynamic_index(payload: &[u8]) -> Option<u32> {
     let annex_b = |offset| payload.get(offset..).is_some_and(|p|
         p.starts_with(&[0, 0, 0, 1]) || p.starts_with(&[0, 0, 1]));
+    if diagnostic_extension_offset(payload).is_some_and(annex_b) {
+        return Some(u32::from_be_bytes(*payload.first_chunk::<4>()?));
+    }
     if !annex_b(48) && !annex_b(60) { return None; }
     // A plausible quaternion is required as well; raw Annex-B and other
     // formats may coincidentally contain a start code at either offset.
@@ -3189,6 +3212,28 @@ mod tests {
         assert!(video_can_start(true, 0));
         assert!(video_can_start(true, AUDIO_VIDEO_UNSENT_LIMIT));
         assert!(!video_can_start(true, AUDIO_VIDEO_UNSENT_LIMIT + 1));
+    }
+
+    #[test]
+    fn diagnostic_wire_index_checks_extension_boundaries() {
+        use crate::media::dynamic_packet::{DynamicExtension, serialize_dynamic_extension_packet};
+        let exts = [
+            DynamicExtension::TimeStatics {
+                pose_generated_timestamp_ns: 0, capture_start_timestamp_ns: 0, present_time_cost_ns: 0,
+            },
+            DynamicExtension::CodecInfo { start_timestamp_ms: 1, finish_timestamp_ms: 2 },
+        ];
+        for au in [&[0, 0, 1, 0x65][..], &[0, 0, 0, 1, 0x40, 1]] {
+            let pkt = serialize_dynamic_extension_packet(42, &exts, au);
+            assert_eq!(diagnostic_dynamic_index(&pkt), Some(42));
+            for len in 0..=pkt.len() - au.len() {
+                assert_eq!(diagnostic_dynamic_index(&pkt[..len]), None);
+            }
+            let mut invalid = pkt.to_vec();
+            invalid[7..11].copy_from_slice(&u32::MAX.to_be_bytes());
+            assert_eq!(diagnostic_dynamic_index(&invalid), None);
+            assert_eq!(diagnostic_dynamic_index(au), None);
+        }
     }
 
     #[test]
