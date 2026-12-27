@@ -802,20 +802,34 @@ impl Worker {
                 (false, false)
             } else if dirty && pending_before {
                 capture_deferred += 1;
-                self.sender.wait_desktop_drain(channel_before, Duration::from_millis(1));
+                // No free conversion slot is needed until this AU drains.
+                self.sender.wait_desktop_drain(channel_before, Duration::from_millis(5));
                 (false, false)
             } else if let Some(sample) = recovery.take(|ms| cap.next(&mut frame, ms)) {
                 // A timeout leaves the cached conversion and dirty bit intact.
                 sample?
             } else if !pacing_delay.is_zero() {
                 gpu_deferred += 1;
-                std::thread::sleep(pacing_delay.min(Duration::from_millis(5)));
+                let budget = pacing_delay.min(Duration::from_millis(5));
+                if in_flight {
+                    // Account for a completed job promptly without pulling the
+                    // next PipeWire buffer ahead of its pacing deadline.
+                    completed_done = pipeline.as_ref().expect("pipeline active").poll_timeout(budget)?;
+                    if completed_done.is_none() { continue; }
+                } else {
+                    std::thread::sleep(budget);
+                }
                 (false, false)
             } else if let Some((initial, inverted)) = first.take() {
                 frame = initial;
                 (true, inverted)
             } else {
-                startup.poll_unless_held(|| cap.next(&mut frame, if in_flight { 1 } else { 10 }))?
+                // A cached surface can repair the stream immediately. Prefer
+                // fresh damage if ready, but don't wait 10 ms for a static desktop.
+                let urgent = cached && !in_flight && !cadence.cooling(Instant::now())
+                    && (need_idr || self.force.load(Ordering::Acquire) || channel_before != last_channel);
+                let timeout = if urgent { 0 } else if in_flight { 1 } else { 10 };
+                startup.poll_unless_held(|| cap.next(&mut frame, timeout))?
             };
             if ready {
                 let target_slot=conversion_slot(zero_copy,in_flight,encoding_slot,latest_slot);
