@@ -1223,10 +1223,18 @@ mod tests {
                 true
             },
         ));
+        let pool = Arc::new(ShmBufferPool::default());
         let input = tokio::spawn(async move {
             for i in 1.. {
-                if l.send((RawEyeFrame::Shm(vec![80; 256 * 256 * 4].into()), meta(i))).await.is_err()
-                    || r.send((RawEyeFrame::Shm(vec![140; 256 * 256 * 4].into()), meta(i))).await.is_err()
+                let mut left = pool.acquire();
+                let mut right = pool.acquire();
+                left.bytes_mut().resize(256 * 256 * 4, 80);
+                right.bytes_mut().resize(256 * 256 * 4, 140);
+                // Reused slots might previously have belonged to the other eye.
+                left.bytes_mut().fill(80);
+                right.bytes_mut().fill(140);
+                if l.send((RawEyeFrame::Shm(left), meta(i))).await.is_err()
+                    || r.send((RawEyeFrame::Shm(right), meta(i))).await.is_err()
                 {
                     break;
                 }
