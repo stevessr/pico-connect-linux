@@ -50,6 +50,7 @@ glib::wrapper! {
 // ---- GL / EGL entry points ---------------------------------------------------------------------
 
 const GL_TEXTURE_2D: u32 = 0x0DE1;
+const GL_TEXTURE_EXTERNAL_OES: u32 = 0x8D65;
 const GL_TEXTURE0: u32 = 0x84C0;
 const GL_TEXTURE1: u32 = 0x84C1;
 const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
@@ -213,16 +214,89 @@ struct Uniforms {
     max_nits: i32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PrimaryKey {
+    fb_id: u32,
+    inode: u64,
+    width: u32,
+    height: u32,
+    fourcc: u32,
+    pitch: u32,
+    offset: u32,
+    modifier: u64,
+    external: bool,
+}
+
+impl PrimaryKey {
+    fn from_plane(p: &Plane, external: bool) -> Self {
+        Self {
+            fb_id: p.fb_id,
+            inode: p.inode,
+            width: p.width,
+            height: p.height,
+            fourcc: p.fourcc,
+            pitch: p.pitch,
+            offset: p.offset,
+            modifier: p.modifier,
+            external,
+        }
+    }
+}
+
+struct PrimaryImageCache<T: Copy> {
+    entries: Vec<(PrimaryKey, T)>,
+    cap: usize,
+}
+
+impl<T: Copy> PrimaryImageCache<T> {
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(cap),
+            cap: cap.max(1),
+        }
+    }
+
+    fn get(&mut self, key: PrimaryKey) -> Option<T> {
+        let idx = self.entries.iter().position(|(k, _)| *k == key)?;
+        let item = self.entries.remove(idx);
+        let val = item.1;
+        self.entries.push(item);
+        Some(val)
+    }
+
+    fn insert(&mut self, key: PrimaryKey, val: T) -> Option<T> {
+        if let Some(idx) = self.entries.iter().position(|(k, _)| *k == key) {
+            let (_, old) = self.entries.remove(idx);
+            self.entries.push((key, val));
+            return Some(old);
+        }
+        let evicted = if self.entries.len() >= self.cap {
+            Some(self.entries.remove(0).1)
+        } else {
+            None
+        };
+        self.entries.push((key, val));
+        evicted
+    }
+
+    fn drain(&mut self) -> Vec<T> {
+        self.entries.drain(..).map(|(_, v)| v).collect()
+    }
+}
+
 /// GL objects; made and freed on the GL thread.
 struct GlState {
     gl: Gl,
     display: *mut c_void,
     program: u32,
     u: Uniforms,
+    program_ext: Option<(u32, Uniforms)>,
     vao: u32,
     fbo: u32,
     src_tex: u32,
+    src_ext_tex: u32,
     cursor_tex: u32,
+    primary_cache: PrimaryImageCache<EglImage>,
     /// The cursor buffer in `cursor_tex` (FB id, inode) and its channel order. A new cursor
     /// shape is always drawn into another buffer, so a change of buffer means a new upload.
     cursor_loaded: Option<(u32, u64, bool)>,
@@ -261,63 +335,75 @@ impl GlState {
         if display.is_null() {
             return Err("the GL context is not EGL (set GST_GL_PLATFORM=egl)".into());
         }
-        let header = if ctx.gl_api().contains(gst_gl::GLAPI::OPENGL3) {
+        let is_desktop_gl = ctx.gl_api().contains(gst_gl::GLAPI::OPENGL3);
+        let header = if is_desktop_gl {
             "#version 330 core\n"
         } else if ctx.gl_version().0 >= 3 {
             "#version 300 es\nprecision highp float;\n"
         } else {
             return Err("needs OpenGL 3.3 or OpenGL ES 3".into());
         };
-        let vs = compile(
-            &gl,
-            GL_VERTEX_SHADER,
-            &format!("{header}{}", super::hdr::VERTEX_SHADER),
-        )?;
-        let fs = compile(
-            &gl,
-            GL_FRAGMENT_SHADER,
-            &format!("{header}{}", super::hdr::fragment_shader()),
-        )?;
+        let link_prog = |frag_src: &str| -> Result<(u32, Uniforms), String> {
+            let vs = compile(&gl, GL_VERTEX_SHADER, &format!("{header}{}", super::hdr::VERTEX_SHADER))?;
+            let fs = match compile(&gl, GL_FRAGMENT_SHADER, frag_src) {
+                Ok(s) => s,
+                Err(e) => {
+                    unsafe { (gl.delete_shader)(vs) };
+                    return Err(e);
+                }
+            };
+            unsafe {
+                let program = (gl.create_program)();
+                (gl.attach_shader)(program, vs);
+                (gl.attach_shader)(program, fs);
+                (gl.link_program)(program);
+                (gl.delete_shader)(vs);
+                (gl.delete_shader)(fs);
+                let mut ok = 0;
+                (gl.get_programiv)(program, GL_LINK_STATUS, &mut ok);
+                if ok == 0 {
+                    let mut log = vec![0i8; 4096];
+                    let mut n = 0;
+                    (gl.get_program_info_log)(program, log.len() as i32, &mut n, log.as_mut_ptr());
+                    (gl.delete_program)(program);
+                    let log: Vec<u8> = log[..n.max(0) as usize].iter().map(|&b| b as u8).collect();
+                    return Err(format!("link: {}", String::from_utf8_lossy(&log)));
+                }
+                let loc = |name: &std::ffi::CStr| (gl.get_uniform_location)(program, name.as_ptr());
+                Ok((
+                    program,
+                    Uniforms {
+                        src: loc(c"u_src"),
+                        cursor: loc(c"u_cursor"),
+                        src_bgr: loc(c"u_src_bgr"),
+                        cursor_bgr: loc(c"u_cursor_bgr"),
+                        src_rect: loc(c"u_src_rect"),
+                        has_cursor: loc(c"u_has_cursor"),
+                        cursor_rect: loc(c"u_cursor_rect"),
+                        cursor_src: loc(c"u_cursor_src"),
+                        cursor_premult: loc(c"u_cursor_premult"),
+                        map: loc(c"u_map"),
+                        sdr: loc(c"u_sdr"),
+                        min_nits: loc(c"u_min_nits"),
+                        max_nits: loc(c"u_max_nits"),
+                    },
+                ))
+            }
+        };
+        let (program, u) = link_prog(&format!("{header}{}", super::hdr::fragment_shader()))?;
+        let program_ext = link_prog(&format!(
+            "{header}{}",
+            super::hdr::fragment_shader_external(!is_desktop_gl)
+        ))
+        .ok();
         // SAFETY: GL calls on the current context with valid pointers.
         unsafe {
-            let program = (gl.create_program)();
-            (gl.attach_shader)(program, vs);
-            (gl.attach_shader)(program, fs);
-            (gl.link_program)(program);
-            (gl.delete_shader)(vs);
-            (gl.delete_shader)(fs);
-            let mut ok = 0;
-            (gl.get_programiv)(program, GL_LINK_STATUS, &mut ok);
-            if ok == 0 {
-                let mut log = vec![0i8; 4096];
-                let mut n = 0;
-                (gl.get_program_info_log)(program, log.len() as i32, &mut n, log.as_mut_ptr());
-                (gl.delete_program)(program);
-                let log: Vec<u8> = log[..n.max(0) as usize].iter().map(|&b| b as u8).collect();
-                return Err(format!("link: {}", String::from_utf8_lossy(&log)));
-            }
-            let loc = |name: &std::ffi::CStr| (gl.get_uniform_location)(program, name.as_ptr());
-            let u = Uniforms {
-                src: loc(c"u_src"),
-                cursor: loc(c"u_cursor"),
-                src_bgr: loc(c"u_src_bgr"),
-                cursor_bgr: loc(c"u_cursor_bgr"),
-                src_rect: loc(c"u_src_rect"),
-                has_cursor: loc(c"u_has_cursor"),
-                cursor_rect: loc(c"u_cursor_rect"),
-                cursor_src: loc(c"u_cursor_src"),
-                cursor_premult: loc(c"u_cursor_premult"),
-                map: loc(c"u_map"),
-                sdr: loc(c"u_sdr"),
-                min_nits: loc(c"u_min_nits"),
-                max_nits: loc(c"u_max_nits"),
-            };
             let (mut vao, mut fbo) = (0, 0);
-            let mut tex = [0u32; 2];
+            let mut tex = [0u32; 3];
             (gl.gen_vertex_arrays)(1, &mut vao);
             (gl.gen_framebuffers)(1, &mut fbo);
-            (gl.gen_textures)(2, tex.as_mut_ptr());
-            for t in tex {
+            (gl.gen_textures)(3, tex.as_mut_ptr());
+            for t in [tex[0], tex[1]] {
                 (gl.bind_texture)(GL_TEXTURE_2D, t);
                 (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
                 (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -325,15 +411,24 @@ impl GlState {
                 (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             }
             (gl.bind_texture)(GL_TEXTURE_2D, 0);
+            (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, tex[2]);
+            (gl.tex_parameteri)(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            (gl.tex_parameteri)(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            (gl.tex_parameteri)(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (gl.tex_parameteri)(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);
             Ok(GlState {
                 gl,
                 display,
                 program,
                 u,
+                program_ext,
                 vao,
                 fbo,
                 src_tex: tex[0],
+                src_ext_tex: tex[2],
                 cursor_tex: tex[1],
+                primary_cache: PrimaryImageCache::new(4),
                 cursor_loaded: None,
             })
         }
@@ -442,6 +537,18 @@ impl GlState {
         Ok(bgr)
     }
 
+    fn import_cached(&mut self, p: &Plane, fd: RawFd, external: bool) -> Result<EglImage, String> {
+        let key = PrimaryKey::from_plane(p, external);
+        if let Some(img) = self.primary_cache.get(key) {
+            return Ok(img);
+        }
+        let img = self.import(p, fd)?;
+        if let Some(evicted) = self.primary_cache.insert(key, img) {
+            unsafe { (self.gl.egl_destroy_image)(self.display, evicted) };
+        }
+        Ok(img)
+    }
+
     /// Draw `frame` into `target` (a texture of `w` x `h`).
     fn draw(
         &mut self,
@@ -451,19 +558,24 @@ impl GlState {
         (w, h): (i32, i32),
         settings: &Settings,
     ) -> Result<(), String> {
-        let mut images = Vec::new();
         let mut fd_iter = fds.iter();
-        // Primary plane: zero copy through an EGL image, or uploaded when it is linear.
+        // Primary plane: zero-copy via cached EGLImage (including external OES for linear),
+        // falling back to CPU upload only if external import is unavailable or rejected.
         let primary = match frame.primary {
             Some(p) => {
                 let fd = fd_iter.next().ok_or("primary plane without a buffer")?;
                 if p.modifier == DRM_FORMAT_MOD_LINEAR {
-                    let bgr = self.upload(&p, fd.as_raw_fd(), self.src_tex)?;
-                    Some((p, None, bgr))
+                    if self.program_ext.is_some()
+                        && let Ok(img) = self.import_cached(&p, fd.as_raw_fd(), true)
+                    {
+                        Some((p, Some((img, true)), false))
+                    } else {
+                        let bgr = self.upload(&p, fd.as_raw_fd(), self.src_tex)?;
+                        Some((p, None, bgr))
+                    }
                 } else {
-                    let img = self.import(&p, fd.as_raw_fd())?;
-                    images.push(img);
-                    Some((p, Some(img), false))
+                    let img = self.import_cached(&p, fd.as_raw_fd(), false)?;
+                    Some((p, Some((img, false)), false))
                 }
             }
             None => None,
@@ -492,7 +604,7 @@ impl GlState {
             _ => None,
         };
         let gl = &self.gl;
-        // SAFETY: GL calls on the current context; the images live until the end.
+        // SAFETY: GL calls on the current context; cached images remain owned by `primary_cache`.
         unsafe {
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.fbo);
             (gl.framebuffer_texture_2d)(
@@ -505,9 +617,6 @@ impl GlState {
             let status = (gl.check_framebuffer_status)(GL_FRAMEBUFFER);
             if status != GL_FRAMEBUFFER_COMPLETE {
                 (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
-                for img in images {
-                    (gl.egl_destroy_image)(self.display, img);
-                }
                 return Err(format!("framebuffer incomplete: 0x{status:x}"));
             }
             (gl.viewport)(0, 0, w, h);
@@ -519,71 +628,83 @@ impl GlState {
                     (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
                     (gl.clear)(GL_COLOR_BUFFER_BIT);
                 }
-                Some((p, img, bgr)) => {
-                    (gl.use_program)(self.program);
+                Some((p, img_opt, bgr)) => {
+                    let is_ext = matches!(img_opt, Some((_, true)));
+                    let (prog, u) = if is_ext {
+                        let (ep, eu) = self.program_ext.as_ref().unwrap();
+                        (*ep, eu)
+                    } else {
+                        (self.program, &self.u)
+                    };
+                    let tex_target = if is_ext { GL_TEXTURE_EXTERNAL_OES } else { GL_TEXTURE_2D };
+                    let tex_id = if is_ext { self.src_ext_tex } else { self.src_tex };
+                    (gl.use_program)(prog);
                     (gl.active_texture)(GL_TEXTURE0);
-                    (gl.bind_texture)(GL_TEXTURE_2D, self.src_tex);
-                    if let Some(img) = img {
-                        (gl.image_target_texture)(GL_TEXTURE_2D, img);
+                    (gl.bind_texture)(tex_target, tex_id);
+                    if let Some((img, _)) = img_opt {
+                        (gl.image_target_texture)(tex_target, img);
                     }
-                    (gl.uniform1i)(self.u.src, 0);
-                    (gl.uniform1i)(self.u.src_bgr, i32::from(bgr));
+                    (gl.uniform1i)(u.src, 0);
+                    (gl.uniform1i)(u.src_bgr, i32::from(bgr));
                     let [sx, sy, sw, sh] = rect_in_buffer(&p);
-                    (gl.uniform4f)(self.u.src_rect, sx, sy, sw, sh);
-                    (gl.uniform1i)(self.u.cursor, 1);
+                    (gl.uniform4f)(u.src_rect, sx, sy, sw, sh);
+                    (gl.uniform1i)(u.cursor, 1);
                     match cursor {
                         Some((c, bgr)) => {
                             (gl.active_texture)(GL_TEXTURE1);
                             (gl.bind_texture)(GL_TEXTURE_2D, self.cursor_tex);
                             (gl.active_texture)(GL_TEXTURE0);
-                            (gl.uniform1i)(self.u.cursor_bgr, i32::from(bgr));
+                            (gl.uniform1i)(u.cursor_bgr, i32::from(bgr));
                             let (mw, mh) = (frame.mode_w.max(1) as f32, frame.mode_h.max(1) as f32);
-                            (gl.uniform1i)(self.u.has_cursor, 1);
+                            (gl.uniform1i)(u.has_cursor, 1);
                             (gl.uniform4f)(
-                                self.u.cursor_rect,
+                                u.cursor_rect,
                                 c.crtc[0] as f32 / mw,
                                 c.crtc[1] as f32 / mh,
                                 c.crtc[2] as f32 / mw,
                                 c.crtc[3] as f32 / mh,
                             );
                             let [cx, cy, cw, ch] = rect_in_buffer(&c);
-                            (gl.uniform4f)(self.u.cursor_src, cx, cy, cw, ch);
+                            (gl.uniform4f)(u.cursor_src, cx, cy, cw, ch);
                             // "pixel blend mode" 1 = coverage (straight alpha).
-                            (gl.uniform1i)(self.u.cursor_premult, i32::from(c.blend != 1));
+                            (gl.uniform1i)(u.cursor_premult, i32::from(c.blend != 1));
                         }
-                        None => (gl.uniform1i)(self.u.has_cursor, 0),
+                        None => (gl.uniform1i)(u.has_cursor, 0),
                     }
-                    (gl.uniform1i)(self.u.map, i32::from(settings.map));
-                    (gl.uniform1i)(self.u.sdr, i32::from(settings.sdr));
-                    (gl.uniform1f)(self.u.min_nits, settings.min_nits);
-                    (gl.uniform1f)(self.u.max_nits, settings.max_nits);
+                    (gl.uniform1i)(u.map, i32::from(settings.map));
+                    (gl.uniform1i)(u.sdr, i32::from(settings.sdr));
+                    (gl.uniform1f)(u.min_nits, settings.min_nits);
+                    (gl.uniform1f)(u.max_nits, settings.max_nits);
                     (gl.bind_vertex_array)(self.vao);
                     (gl.draw_arrays)(GL_TRIANGLES, 0, 3);
                     (gl.bind_vertex_array)(0);
                     (gl.active_texture)(GL_TEXTURE1);
                     (gl.bind_texture)(GL_TEXTURE_2D, 0);
                     (gl.active_texture)(GL_TEXTURE0);
-                    (gl.bind_texture)(GL_TEXTURE_2D, 0);
+                    (gl.bind_texture)(tex_target, 0);
                     (gl.use_program)(0);
                 }
             }
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
-            for img in images {
-                (gl.egl_destroy_image)(self.display, img);
-            }
         }
         Ok(())
     }
 
-    fn free(self) {
+    fn free(mut self) {
         let gl = &self.gl;
         // SAFETY: GL calls on the current context.
         unsafe {
+            for img in self.primary_cache.drain() {
+                (gl.egl_destroy_image)(self.display, img);
+            }
             (gl.delete_program)(self.program);
+            if let Some((ep, _)) = self.program_ext.take() {
+                (gl.delete_program)(ep);
+            }
             (gl.delete_vertex_arrays)(1, &self.vao);
             (gl.delete_framebuffers)(1, &self.fbo);
-            let tex = [self.src_tex, self.cursor_tex];
-            (gl.delete_textures)(2, tex.as_ptr());
+            let tex = [self.src_tex, self.cursor_tex, self.src_ext_tex];
+            (gl.delete_textures)(3, tex.as_ptr());
         }
     }
 }
@@ -994,5 +1115,38 @@ mod imp {
             *n += 1;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(id: u32, ext: bool) -> PrimaryKey {
+        PrimaryKey {
+            fb_id: id,
+            inode: u64::from(id) + 100,
+            width: 1920,
+            height: 1080,
+            fourcc: 0x3432_5258,
+            pitch: 7680,
+            offset: 0,
+            modifier: if ext { DRM_FORMAT_MOD_LINEAR } else { 1 },
+            external: ext,
+        }
+    }
+
+    #[test]
+    fn primary_image_cache_reuses_and_evicts_lru() {
+        let mut cache = PrimaryImageCache::new(4);
+        for i in 1..=4 {
+            assert!(cache.insert(key(i, false), i).is_none());
+        }
+        assert_eq!(cache.get(key(1, false)), Some(1));
+        assert_eq!(cache.insert(key(5, false), 5), Some(2));
+        assert!(cache.get(key(2, false)).is_none());
+        assert_eq!(cache.get(key(1, false)), Some(1));
+        assert_eq!(cache.get(key(1, true)), None);
+        assert_eq!(cache.drain().len(), 4);
     }
 }

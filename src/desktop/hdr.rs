@@ -267,6 +267,18 @@ void main() {
 /// Fragment shader of the KMS HDR capture: scanout plane (PQ / BT.2020 signal), hardware
 /// cursor blended the way the display blends planes, then `sdr_for_headset` when `u_sdr` is set
 /// (sRGB, BT.709 out) or `map_for_headset` when `u_map` is (PQ, BT.2020 out). Written to a
+/// Fragment shader variant sampling linear DMA-BUFs through `samplerExternalOES`
+/// (`GL_OES_EGL_image_external` / `GL_OES_EGL_image_external_essl3`) without a CPU `mmap` upload.
+pub fn fragment_shader_external(es3: bool) -> String {
+    let ext = if es3 {
+        "#extension GL_OES_EGL_image_external_essl3 : require\n"
+    } else {
+        "#extension GL_OES_EGL_image_external : require\n"
+    };
+    let base = fragment_shader().replacen("uniform sampler2D u_src;", "uniform samplerExternalOES u_src;", 1);
+    format!("{ext}{base}")
+}
+
 /// 10-bit RGB target. Without a `#version` line, which the caller puts first for the GL flavour
 /// of the context.
 pub fn fragment_shader() -> String {
@@ -554,5 +566,16 @@ mod tests {
             assert!(src.contains(&format!("{v:.6}")));
         }
         assert!(src.contains("const float CURVE[17]"));
+    }
+
+    #[test]
+    fn external_shader_uses_sampler_external_oes() {
+        let es3 = fragment_shader_external(true);
+        assert!(es3.starts_with("#extension GL_OES_EGL_image_external_essl3 : require\n"));
+        assert!(es3.contains("uniform samplerExternalOES u_src;"));
+        assert!(!es3.contains("uniform sampler2D u_src;"));
+        let gl = fragment_shader_external(false);
+        assert!(gl.starts_with("#extension GL_OES_EGL_image_external : require\n"));
+        assert!(gl.contains("uniform samplerExternalOES u_src;"));
     }
 }
