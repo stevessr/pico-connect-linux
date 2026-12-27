@@ -399,6 +399,71 @@ public:
         PopCtx();return ok;
     }
 
+    // Import timeline semaphores in the desktop encoder's existing CUDA context.
+    // CUDA takes ownership of fd on successful import.
+    bool ImportDesktopTimeline(unsigned slot, int& fd) {
+        if (!ready_ || !desktop_pitch_ || desktop_rgb_ || slot > 1 || fd < 0 ||
+            stereo_timeline_[slot] || !PushCtx()) return false;
+        timeline_import_ = reinterpret_cast<decltype(timeline_import_)>(::dlsym(cuda_lib_, "cuImportExternalSemaphore"));
+        timeline_wait_ = reinterpret_cast<decltype(timeline_wait_)>(::dlsym(cuda_lib_, "cuWaitExternalSemaphoresAsync"));
+        timeline_signal_ = reinterpret_cast<decltype(timeline_signal_)>(::dlsym(cuda_lib_, "cuSignalExternalSemaphoresAsync"));
+        timeline_destroy_ = reinterpret_cast<decltype(timeline_destroy_)>(::dlsym(cuda_lib_, "cuDestroyExternalSemaphore"));
+        timeline_sync_ = reinterpret_cast<decltype(timeline_sync_)>(::dlsym(cuda_lib_, "cuStreamSynchronize"));
+        bool ok = false;
+        if (timeline_import_ && timeline_wait_ && timeline_signal_ && timeline_destroy_ && timeline_sync_) {
+            TimelineHandleDesc desc{};
+            desc.type = kTimelineFdType;
+            desc.handle.fd = fd;
+            ok = timeline_import_(&stereo_timeline_[slot], &desc) == CUDA_SUCCESS;
+            if (ok) fd = -1;
+            else stereo_timeline_[slot] = nullptr;
+        }
+        PopCtx();
+        return ok;
+    }
+
+    // Zero-copy desktop path with optional Vulkan<->CUDA timeline sync.
+    // Always signals `signal_val` on exit (even if wait/encode failed) so Vulkan never hangs.
+    template <typename Consumer>
+    bool WithDesktopBitstreamTimeline(bool force_idr, bool snapshot,
+                                      uint64_t wait_val, uint64_t signal_val,
+                                      Consumer&& consume) {
+        if (!ready_ || !desktop_pitch_ ||
+            (snapshot && !snapshot_registered_) || !PushCtx()) {
+            return false;
+        }
+        const unsigned slot = snapshot ? 1u : 0u;
+        void* sem = stereo_timeline_[slot];
+        bool ok = true;
+        if (wait_val > 0 && sem && timeline_wait_ && timeline_sync_) {
+            TimelineWaitParams params{};
+            params.params.value = wait_val;
+            ok = timeline_wait_(&sem, &params, 1, nullptr) == CUDA_SUCCESS &&
+                 timeline_sync_(nullptr) == CUDA_SUCCESS;
+        }
+        PendingEye pending{};
+        LockedEye locked{};
+        bool retired = true;
+        if (ok) {
+            const bool submitted = SubmitEye(0, force_idr, pending, snapshot);
+            ok = LockEye(0, submitted, locked);
+            if (ok) {
+                try { consume(locked.view); }
+                catch (...) { ok = false; }
+            }
+            retired = RetireEye(0, pending, locked);
+        }
+        bool signaled = true;
+        if (signal_val > 0 && sem && timeline_signal_ && timeline_sync_) {
+            TimelineSignalParams params{};
+            params.params.value = signal_val;
+            signaled = timeline_signal_(&sem, &params, 1, nullptr) == CUDA_SUCCESS &&
+                       timeline_sync_(nullptr) == CUDA_SUCCESS;
+        }
+        PopCtx();
+        return ok && retired && signaled;
+    }
+
     // Zero-copy desktop path: invoke `consume(BitstreamView)` directly while
     // `nvEncLockBitstream` holds the host-visible NVENC output buffer, avoiding
     // an intermediate `std::vector<uint8_t>` copy per frame.

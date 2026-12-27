@@ -99,11 +99,21 @@ const VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR: i32 = 1000074001;
 const VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR: i32 = 1000074002;
 const VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO: i32 = 1000127001;
 const VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT: i32 = 1000158004;
+const VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO: i32 = 9;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: i32 = 1000059000;
+const VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO: i32 = 1000077000;
+const VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR: i32 = 1000079001;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES: i32 = 1000207000;
+const VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO: i32 = 1000207002;
+const VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO: i32 = 1000207003;
+const VK_SEMAPHORE_TYPE_TIMELINE: u32 = 1;
+const VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT: u32 = 1;
 
 type VkInstance = *mut c_void;
 type VkPhysicalDevice = *mut c_void;
 type VkDevice = *mut c_void;
 type VkQueue = *mut c_void;
+type VkSemaphore = u64;
 type VkCommandBuffer = *mut c_void;
 
 type VkImage = u64;
@@ -664,6 +674,76 @@ struct VkFenceCreateInfo {
 
 #[repr(C)]
 #[derive(Default)]
+struct VkPhysicalDeviceTimelineSemaphoreFeatures {
+    s_type: i32,
+    p_next: *mut c_void,
+    timeline_semaphore: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct VkSemaphoreCreateInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct VkSemaphoreTypeCreateInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    semaphore_type: u32,
+    initial_value: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct VkExportSemaphoreCreateInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    handle_types: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct VkSemaphoreGetFdInfoKHR {
+    s_type: i32,
+    p_next: *const c_void,
+    semaphore: VkSemaphore,
+    handle_type: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct VkTimelineSemaphoreSubmitInfo {
+    s_type: i32,
+    p_next: *const c_void,
+    wait_semaphore_value_count: u32,
+    p_wait_semaphore_values: *const u64,
+    signal_semaphore_value_count: u32,
+    p_signal_semaphore_values: *const u64,
+}
+
+#[repr(C)]
+struct VkPhysicalDeviceFeatures2 {
+    s_type: i32,
+    p_next: *mut c_void,
+    features: [u32; 55],
+}
+
+impl Default for VkPhysicalDeviceFeatures2 {
+    fn default() -> Self {
+        Self {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            p_next: std::ptr::null_mut(),
+            features: [0; 55],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
 struct VkImageSubresourceLayers {
     aspect_mask: u32,
     mip_level: u32,
@@ -866,6 +946,17 @@ struct VkFns {
     destroy_fence: unsafe extern "C" fn(VkDevice, VkFence, *const c_void),
     reset_fences: unsafe extern "C" fn(VkDevice, u32, *const VkFence) -> i32,
     wait_for_fences: unsafe extern "C" fn(VkDevice, u32, *const VkFence, u32, u64) -> i32,
+    create_semaphore: Option<
+        unsafe extern "C" fn(
+            VkDevice,
+            *const VkSemaphoreCreateInfo,
+            *const c_void,
+            *mut VkSemaphore,
+        ) -> i32,
+    >,
+    destroy_semaphore: Option<unsafe extern "C" fn(VkDevice, VkSemaphore, *const c_void)>,
+    get_semaphore_fd_khr:
+        Option<unsafe extern "C" fn(VkDevice, *const VkSemaphoreGetFdInfoKHR, *mut i32) -> i32>,
     queue_submit: unsafe extern "C" fn(VkQueue, u32, *const VkSubmitInfo, VkFence) -> i32,
     device_wait_idle: unsafe extern "C" fn(VkDevice) -> i32,
 }
@@ -909,6 +1000,7 @@ pub struct VulkanNv12Context {
     mem_props: VkPhysicalDeviceMemoryProperties,
     pub device_uuid: [u8; 16],
     pub color_shader: bool,
+    pub timeline_supported: bool,
     bgra_modifiers: Vec<u64>,
     rgba_modifiers: Vec<u64>,
     sampler: VkSampler,
@@ -1152,8 +1244,43 @@ impl VulkanNv12Context {
             };
             let bgra_modifiers = modifiers(VK_FORMAT_B8G8R8A8_UNORM);
             let rgba_modifiers = modifiers(VK_FORMAT_R8G8B8A8_UNORM);
+            let sem_exts = [c"VK_KHR_external_semaphore", c"VK_KHR_external_semaphore_fd"];
+            let has_sem_exts = sem_exts.iter().all(|name| extensions.iter().any(|e|
+                CStr::from_ptr(e.name.as_ptr()) == *name));
+            let mut tl_features = VkPhysicalDeviceTimelineSemaphoreFeatures {
+                s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+                ..Default::default()
+            };
+            let get_features2: Option<unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures2)> =
+                get_inst_proc(gipa, instance, c"vkGetPhysicalDeviceFeatures2").ok().map(|p| std::mem::transmute(p));
+            let has_timeline_feature = if let Some(gf2) = get_features2 {
+                let mut f2 = VkPhysicalDeviceFeatures2 {
+                    p_next: (&mut tl_features as *mut VkPhysicalDeviceTimelineSemaphoreFeatures).cast(),
+                    ..Default::default()
+                };
+                gf2(phys, &mut f2);
+                tl_features.timeline_semaphore != 0
+            } else {
+                false
+            };
+            let enable_timeline = has_sem_exts
+                && has_timeline_feature
+                && std::env::var_os("PICO_DESKTOP_NVENC_TIMELINE").is_none_or(|v| v != "0");
+            if enable_timeline {
+                dev_exts.extend(sem_exts.iter().map(|e| e.as_ptr()));
+            }
+            let mut dci_tl = VkPhysicalDeviceTimelineSemaphoreFeatures {
+                s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+                p_next: std::ptr::null_mut(),
+                timeline_semaphore: 1,
+            };
             let dci = VkDeviceCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                p_next: if enable_timeline {
+                    (&mut dci_tl as *mut VkPhysicalDeviceTimelineSemaphoreFeatures).cast()
+                } else {
+                    std::ptr::null()
+                },
                 queue_create_info_count: 1,
                 p_queue_create_infos: &qci,
                 enabled_extension_count: dev_exts.len() as u32,
@@ -1223,6 +1350,15 @@ impl VulkanNv12Context {
                 destroy_fence: dproc!(c"vkDestroyFence"),
                 reset_fences: dproc!(c"vkResetFences"),
                 wait_for_fences: dproc!(c"vkWaitForFences"),
+                create_semaphore: if enable_timeline {
+                    get_dev_proc(get_device_proc_addr, device, c"vkCreateSemaphore").ok().map(|p| std::mem::transmute(p))
+                } else { None },
+                destroy_semaphore: if enable_timeline {
+                    get_dev_proc(get_device_proc_addr, device, c"vkDestroySemaphore").ok().map(|p| std::mem::transmute(p))
+                } else { None },
+                get_semaphore_fd_khr: if enable_timeline {
+                    get_dev_proc(get_device_proc_addr, device, c"vkGetSemaphoreFdKHR").ok().map(|p| std::mem::transmute(p))
+                } else { None },
                 queue_submit: dproc!(c"vkQueueSubmit"),
                 device_wait_idle: dproc!(c"vkDeviceWaitIdle"),
             };
@@ -1363,6 +1499,10 @@ impl VulkanNv12Context {
             }
 
             tracing::debug!(gpu = %dev_name, queue_count, "{}", crate::i18n::tr("initialized headless Vulkan NV12 compute context", "已初始化无窗口 Vulkan NV12 计算上下文"));
+            let timeline_supported = enable_timeline
+                && fns.create_semaphore.is_some()
+                && fns.destroy_semaphore.is_some()
+                && fns.get_semaphore_fd_khr.is_some();
             Ok(Self {
                 _loader: loader,
                 fns,
@@ -1374,6 +1514,7 @@ impl VulkanNv12Context {
                 mem_props,
                 device_uuid,
                 color_shader: optimized_shader && cfg!(desktop_color_shader),
+                timeline_supported,
                 bgra_modifiers,
                 rgba_modifiers,
                 sampler,
@@ -1442,6 +1583,9 @@ pub struct VulkanNv12Stream {
     cmd_pool: VkCommandPool,
     cmd_buf: VkCommandBuffer,
     fence: VkFence,
+    timeline_sem: VkSemaphore,
+    timeline_val: std::cell::Cell<u64>,
+    timeline_wait: std::cell::Cell<u64>,
     submitted: std::cell::Cell<bool>,
     output_external: std::cell::Cell<bool>,
     slots: Vec<ImportedImage>,
@@ -1474,6 +1618,7 @@ fn nv12_geometry(width: u32, height: u32, pad: u32) -> Result<(u32, u32, u64)> {
 
 impl VulkanNv12Stream {
     /// Allocate an `OPAQUE_FD` NV12 output buffer in GPU VRAM and return `(stream, opaque_fd)`.
+    #[allow(dead_code)]
     pub fn new(
         ctx: Arc<VulkanNv12Context>,
         dst_w: u32,
@@ -1653,6 +1798,9 @@ impl VulkanNv12Stream {
                     cmd_pool,
                     cmd_buf,
                     fence,
+                    timeline_sem: 0,
+                    timeline_val: std::cell::Cell::new(0),
+                    timeline_wait: std::cell::Cell::new(0),
                     submitted: std::cell::Cell::new(false),
                     output_external: std::cell::Cell::new(false),
                     color_flags: 0,
@@ -2129,6 +2277,70 @@ impl VulkanNv12Stream {
         self.wait_convert()
     }
 
+    pub fn timeline_supported(&self) -> bool {
+        self.ctx.timeline_supported
+    }
+
+    /// Create and export a Vulkan 1.2 timeline semaphore (`OPAQUE_FD`) for
+    /// zero-CPU-wait Vulkan<->CUDA synchronization on this output slot.
+    pub fn export_timeline(&mut self) -> Result<OwnedFd> {
+        if self.timeline_sem != 0 {
+            bail!("timeline semaphore already exported");
+        }
+        let (Some(create_sem), Some(destroy_sem), Some(get_fd)) = (
+            self.ctx.fns.create_semaphore,
+            self.ctx.fns.destroy_semaphore,
+            self.ctx.fns.get_semaphore_fd_khr,
+        ) else {
+            bail!("Vulkan timeline semaphore extensions unavailable");
+        };
+        unsafe {
+            let export_ci = VkExportSemaphoreCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
+                handle_types: VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT,
+                ..Default::default()
+            };
+            let type_ci = VkSemaphoreTypeCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                p_next: (&export_ci as *const VkExportSemaphoreCreateInfo).cast(),
+                semaphore_type: VK_SEMAPHORE_TYPE_TIMELINE,
+                initial_value: 0,
+            };
+            let ci = VkSemaphoreCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+                p_next: (&type_ci as *const VkSemaphoreTypeCreateInfo).cast(),
+                flags: 0,
+            };
+            let mut sem: VkSemaphore = 0;
+            let rc = create_sem(self.ctx.device, &ci, std::ptr::null(), &mut sem);
+            if rc != VK_SUCCESS || sem == 0 {
+                bail!("vkCreateSemaphore(timeline) failed: {rc}");
+            }
+            let get = VkSemaphoreGetFdInfoKHR {
+                s_type: VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
+                semaphore: sem,
+                handle_type: VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT,
+                ..Default::default()
+            };
+            let mut raw_fd: i32 = -1;
+            let rc = get_fd(self.ctx.device, &get, &mut raw_fd);
+            if rc != VK_SUCCESS || raw_fd < 0 {
+                destroy_sem(self.ctx.device, sem, std::ptr::null());
+                bail!("vkGetSemaphoreFdKHR failed: {rc}");
+            }
+            self.timeline_sem = sem;
+            Ok(OwnedFd::from_raw_fd(raw_fd))
+        }
+    }
+
+    pub fn last_timeline_value(&self) -> u64 {
+        self.timeline_val.get()
+    }
+
+    pub fn set_timeline_wait(&self, val: u64) {
+        self.timeline_wait.set(val);
+    }
+
     /// Wait up to `timeout` for the submitted conversion fence.
     /// Returns `Ok(true)` once complete, `Ok(false)` on `VK_TIMEOUT`.
     pub fn wait_convert_timeout(&self, timeout: std::time::Duration) -> Result<bool> {
@@ -2185,6 +2397,9 @@ impl VulkanNv12Stream {
             y_invert: u32::from(y_invert),
             swap_rb: u32::from(swap_rb) | self.color_flags | p010_flag,
         };
+        if self.submitted.get() {
+            self.wait_convert()?;
+        }
         unsafe {
             (self.ctx.fns.reset_fences)(self.ctx.device, 1, &self.fence);
             (self.ctx.fns.reset_command_buffer)(self.cmd_buf, 0);
@@ -2390,11 +2605,47 @@ impl VulkanNv12Stream {
                 bail!("{}", crate::tr_fmt!("vkEndCommandBuffer failed: {rc}", "vkEndCommandBuffer 调用失败：{rc}"));
             }
 
+            let wait_val = self.timeline_wait.get();
+            let signal_val = if self.timeline_sem != 0 {
+                self.timeline_val.get().max(wait_val) + 1
+            } else {
+                0
+            };
+            let wait_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            let tl_info = VkTimelineSemaphoreSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                p_next: std::ptr::null(),
+                wait_semaphore_value_count: u32::from(wait_val > 0),
+                p_wait_semaphore_values: if wait_val > 0 { &wait_val } else { std::ptr::null() },
+                signal_semaphore_value_count: 1,
+                p_signal_semaphore_values: &signal_val,
+            };
             let si = VkSubmitInfo {
                 s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: if self.timeline_sem != 0 {
+                    (&tl_info as *const VkTimelineSemaphoreSubmitInfo).cast()
+                } else {
+                    std::ptr::null()
+                },
+                wait_semaphore_count: u32::from(self.timeline_sem != 0 && wait_val > 0),
+                p_wait_semaphores: if self.timeline_sem != 0 && wait_val > 0 {
+                    &self.timeline_sem
+                } else {
+                    std::ptr::null()
+                },
+                p_wait_dst_stage_mask: if self.timeline_sem != 0 && wait_val > 0 {
+                    &wait_stage
+                } else {
+                    std::ptr::null()
+                },
                 command_buffer_count: 1,
                 p_command_buffers: &self.cmd_buf,
-                ..Default::default()
+                signal_semaphore_count: u32::from(self.timeline_sem != 0),
+                p_signal_semaphores: if self.timeline_sem != 0 {
+                    &self.timeline_sem
+                } else {
+                    std::ptr::null()
+                },
             };
             {
                 let q = self.ctx.queues[self.queue_index].lock().unwrap();
@@ -2403,6 +2654,10 @@ impl VulkanNv12Stream {
                     bail!("{}", crate::tr_fmt!("vkQueueSubmit failed: {rc}", "vkQueueSubmit 调用失败：{rc}"));
                 }
                 self.submitted.set(true);
+                self.output_external.set(true);
+                if self.timeline_sem != 0 {
+                    self.timeline_val.set(signal_val);
+                }
             }
             Ok(())
         }
@@ -2434,6 +2689,12 @@ impl Drop for VulkanNv12Stream {
     fn drop(&mut self) {
         self.clear_slots();
         unsafe {
+            if self.timeline_sem != 0
+                && let Some(destroy_sem) = self.ctx.fns.destroy_semaphore
+            {
+                destroy_sem(self.ctx.device, self.timeline_sem, std::ptr::null());
+                self.timeline_sem = 0;
+            }
             (self.ctx.fns.destroy_fence)(self.ctx.device, self.fence, std::ptr::null());
             (self.ctx.fns.destroy_command_pool)(self.ctx.device, self.cmd_pool, std::ptr::null());
             (self.ctx.fns.destroy_descriptor_pool)(self.ctx.device, self.desc_pool, std::ptr::null());
@@ -2517,6 +2778,13 @@ mod abi_tests {
             std::mem::size_of::<VkImageMemoryBarrier>(),
             std::mem::size_of::<VkImageCreateInfo>(),
             std::mem::size_of::<VkMemoryAllocateInfo>(),
+            std::mem::size_of::<VkPhysicalDeviceTimelineSemaphoreFeatures>(),
+            std::mem::size_of::<VkSemaphoreCreateInfo>(),
+            std::mem::size_of::<VkSemaphoreTypeCreateInfo>(),
+            std::mem::size_of::<VkExportSemaphoreCreateInfo>(),
+            std::mem::size_of::<VkSemaphoreGetFdInfoKHR>(),
+            std::mem::size_of::<VkTimelineSemaphoreSubmitInfo>(),
+            std::mem::size_of::<VkPhysicalDeviceFeatures2>(),
         ];
         for (i, size) in sizes.into_iter().enumerate() {
             let native = unsafe { pico_vk_abi_size(i as u32) };

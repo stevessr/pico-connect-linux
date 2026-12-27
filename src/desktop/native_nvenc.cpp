@@ -509,6 +509,16 @@ int pico_nvenc_import_slot(void* ptr,int fd,uint64_t allocation,uint64_t bytes) 
     if(fd>=0)::close(fd);
     return result;
 }
+int pico_nvenc_import_timeline(void* ptr, uint32_t slot, int fd) noexcept {
+    int result = 0;
+    try {
+        if (ptr && slot <= 1) {
+            result = static_cast<DesktopEncoder*>(ptr)->encoder.ImportDesktopTimeline(slot, fd) ? 1 : 0;
+        }
+    } catch (...) {}
+    if (fd >= 0) ::close(fd);
+    return result;
+}
 int pico_nvenc_enable_snapshot(void* ptr) noexcept {
     try{return static_cast<DesktopEncoder*>(ptr)->encoder.EnableDesktopSnapshot();}catch(...){return 0;}
 }
@@ -523,6 +533,19 @@ int pico_nvenc_encode_cb(void* ptr, uint32_t slot, int idr,
         if (slot > 1 || !cb) return 0;
         auto* d = static_cast<DesktopEncoder*>(ptr);
         return d->encoder.WithDesktopBitstream(idr != 0, slot == 1,
+            [&](const pico_nvenc::DirectStereoNvenc::BitstreamView& view) {
+                cb(view.data, view.size, view.idr ? 1 : 0, user);
+            }) ? 1 : 0;
+    } catch (...) { return 0; }
+}
+
+int pico_nvenc_encode_cb_timeline(void* ptr, uint32_t slot, int idr,
+                                  uint64_t wait_val, uint64_t signal_val,
+                                  PicoNvencBitstreamCb cb, void* user) noexcept {
+    try {
+        if (!ptr || slot > 1 || !cb) return 0;
+        auto* d = static_cast<DesktopEncoder*>(ptr);
+        return d->encoder.WithDesktopBitstreamTimeline(idr != 0, slot == 1, wait_val, signal_val,
             [&](const pico_nvenc::DirectStereoNvenc::BitstreamView& view) {
                 cb(view.data, view.size, view.idr ? 1 : 0, user);
             }) ? 1 : 0;
@@ -556,6 +579,13 @@ extern "C" size_t pico_vk_abi_size(uint32_t id) {
         case 8: return sizeof(VkImageMemoryBarrier);
         case 9: return sizeof(VkImageCreateInfo);
         case 10: return sizeof(VkMemoryAllocateInfo);
+        case 11: return sizeof(VkPhysicalDeviceTimelineSemaphoreFeatures);
+        case 12: return sizeof(VkSemaphoreCreateInfo);
+        case 13: return sizeof(VkSemaphoreTypeCreateInfo);
+        case 14: return sizeof(VkExportSemaphoreCreateInfo);
+        case 15: return sizeof(VkSemaphoreGetFdInfoKHR);
+        case 16: return sizeof(VkTimelineSemaphoreSubmitInfo);
+        case 17: return sizeof(VkPhysicalDeviceFeatures2);
         default: return 0;
     }
 }

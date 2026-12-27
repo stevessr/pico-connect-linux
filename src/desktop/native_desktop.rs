@@ -44,9 +44,11 @@ unsafe extern "C" {
         is_rgb: u32, invert_y: u32, slot:u32) -> i32;
     fn pico_nvenc_bitrate(p: *mut c_void, kbps: u32) -> i32;
     fn pico_nvenc_import_slot(p:*mut c_void,fd:i32,allocation:u64,bytes:u64)->i32;
+    fn pico_nvenc_import_timeline(p: *mut c_void, slot: u32, fd: i32) -> i32;
     fn pico_nvenc_enable_snapshot(p:*mut c_void)->i32;
     fn pico_nvenc_copy_snapshot(p:*mut c_void)->i32;
     fn pico_nvenc_encode_cb(p: *mut c_void, slot: u32, idr: i32, cb: PicoNvencBitstreamCb, user: *mut c_void) -> i32;
+    fn pico_nvenc_encode_cb_timeline(p: *mut c_void, slot: u32, idr: i32, wait_val: u64, signal_val: u64, cb: PicoNvencBitstreamCb, user: *mut c_void) -> i32;
     #[cfg(test)]
     fn pico_nvenc_slot_frame(p:*mut c_void,slot:u32,idr:i32,data:*mut *const u8,len:*mut usize)->i32;
     fn pico_nvenc_close(p: *mut c_void);
@@ -85,6 +87,20 @@ fn encode_nvenc_slot(
     frame_index: u32,
     codec: VideoCodecType,
 ) -> Result<(bytes::Bytes, bool)> {
+    encode_nvenc_slot_timeline(ptr, slot, idr, 0, 0, package, frame_index, codec)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_nvenc_slot_timeline(
+    ptr: *mut c_void,
+    slot: u32,
+    idr: bool,
+    wait_val: u64,
+    signal_val: u64,
+    package: VideoPacketFormat,
+    frame_index: u32,
+    codec: VideoCodecType,
+) -> Result<(bytes::Bytes, bool)> {
     let mut state = EncodedAuState {
         package,
         frame_index,
@@ -94,13 +110,25 @@ fn encode_nvenc_slot(
         too_large: false,
     };
     let rc = unsafe {
-        pico_nvenc_encode_cb(
-            ptr,
-            slot,
-            i32::from(idr),
-            on_nvenc_bitstream,
-            (&raw mut state).cast(),
-        )
+        if wait_val > 0 || signal_val > 0 {
+            pico_nvenc_encode_cb_timeline(
+                ptr,
+                slot,
+                i32::from(idr),
+                wait_val,
+                signal_val,
+                on_nvenc_bitstream,
+                (&raw mut state).cast(),
+            )
+        } else {
+            pico_nvenc_encode_cb(
+                ptr,
+                slot,
+                i32::from(idr),
+                on_nvenc_bitstream,
+                (&raw mut state).cast(),
+            )
+        }
     };
     if rc == 0 || state.too_large {
         bail!("{}", crate::i18n::tr("native NVENC failed to produce a complete access unit", "原生 NVENC 未能生成完整访问单元"));
@@ -121,7 +149,7 @@ impl Drop for Encoder { fn drop(&mut self) { unsafe { pico_nvenc_close(self.0) }
 // One job and one completion per active screen. In zero-copy mode the
 // reader owns the selected shared surface until completion; the capture
 // worker may write only the other surface. Join before releasing GPU memory.
-struct EncodeJob {channel:u8,idr:bool,index:u32,fps:u32,conversion_us:Option<u64>,snapshot_us:u64,slot:usize}
+struct EncodeJob {channel:u8,idr:bool,index:u32,fps:u32,conversion_us:Option<u64>,snapshot_us:u64,slot:usize,wait_val:u64,signal_val:u64}
 fn conversion_slot(zero_copy:bool,in_flight:bool,encoding_slot:usize,latest_slot:usize)->usize{
     if !zero_copy {0} else if in_flight {1-encoding_slot} else {latest_slot}
 }
@@ -142,7 +170,7 @@ impl Pipeline {
             let ptr=address as *mut c_void;
             while let Ok(job)=rx.recv(){
                 let start=Instant::now();
-                let encoded = encode_nvenc_slot(ptr, job.slot as u32, job.idr, package, job.index, codec);
+                let encoded = encode_nvenc_slot_timeline(ptr, job.slot as u32, job.idr, job.wait_val, job.signal_val, package, job.index, codec);
                 let elapsed_us=start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
                 let result = encoded.map(|(pkt, keyframe)| {
                     let bytes = pkt.len() as u64;
@@ -560,13 +588,30 @@ impl Worker {
             Some(&super::nvidia_budget::nvml_uuid(uuid)),
         );
         let external_registered=secondary_vk.is_some();
+        let mut timeline_active = false;
         let pipeline=if want_pipeline && (external_registered || unsafe{pico_nvenc_enable_snapshot(enc.0)}!=0) {
+            if external_registered
+                && primary.as_ref().is_some_and(VulkanNv12Stream::timeline_supported)
+            {
+                let mut ok = false;
+                if let (Some(p0), Some(p1)) = (primary.as_mut(), secondary_vk.as_mut())
+                    && let Ok(fd0) = p0.export_timeline()
+                    && let Ok(fd1) = p1.export_timeline()
+                {
+                    let r0 = unsafe { pico_nvenc_import_timeline(enc.0, 0, fd0.into_raw_fd()) } != 0;
+                    let r1 = unsafe { pico_nvenc_import_timeline(enc.0, 1, fd1.into_raw_fd()) } != 0;
+                    ok = r0 && r1;
+                }
+                timeline_active = ok;
+            }
             match Pipeline::start(&enc,self.sender.clone(),self.channel.clone(),self.stop.clone(),self.package,self.cfg.codec){
-                Ok(p)=>{debug!(%output,slots=2,zero_copy=external_registered,"{}", crate::i18n::tr("native desktop overlapping pipeline", "原生桌面并行流水线"));Some(p)}
+                Ok(p)=>{debug!(%output,slots=2,zero_copy=external_registered,timeline=timeline_active,"{}", crate::i18n::tr("native desktop overlapping pipeline", "原生桌面并行流水线"));Some(p)}
                 Err(e)=>{warn!(%output,err=%e,"{}", crate::i18n::tr("NVENC reader unavailable; serial fallback", "NVENC 读取器不可用，回退到串行处理"));None}
             }
         }else{None};
         let zero_copy=external_registered && pipeline.is_some();
+        let timeline_active = timeline_active && zero_copy;
+        let mut pending_timeline_ready: Option<u64> = None;
         let mut latest_slot=0usize;
         let mut encoding_slot=0usize;
         let mut slot_cached=[false;2];
@@ -722,7 +767,11 @@ impl Worker {
             };
             if ready {
                 let target_slot=conversion_slot(zero_copy,in_flight,encoding_slot,latest_slot);
-                let vk = if target_slot == 1 { secondary_vk.as_mut() } else { primary.as_mut() };
+                let (vk, other_vk) = if target_slot == 1 {
+                    (secondary_vk.as_mut(), primary.as_ref())
+                } else {
+                    (primary.as_mut(), secondary_vk.as_ref())
+                };
                 let imported=&mut imported[target_slot];
                 let detected = cap.color();
                 if vk.is_none() && rgb_input(&frame, &self.cfg, self.pad, self.transform, inverted, detected, limited).is_none() {
@@ -790,7 +839,21 @@ impl Worker {
                             };
                             if groups.is_some() { partial_frames += 1; }
                             vk.submit_dmabuf(slot, self.transform, inverted, swap, groups)?;
-                            wait_convert_and_pump(vk, cap)?;
+                            if timeline_active {
+                                pending_timeline_ready = Some(vk.last_timeline_value());
+                                if let ActiveCapture::Wayland(w) = &mut *cap
+                                    && let Some(delay) = w.next_copy_delay()
+                                    && delay.is_zero()
+                                {
+                                    if let Some(other) = other_vk {
+                                        other.wait_convert()?;
+                                    }
+                                    w.kick_next_copy()?;
+                                }
+                            } else {
+                                pending_timeline_ready = None;
+                                wait_convert_and_pump(vk, cap)?;
+                            }
                         } else {
                             if frame.pixels.is_null() { bail!("{}", crate::i18n::tr("null PipeWire buffer", "PipeWire 缓冲区为空")); }
                             let pixels = unsafe { std::slice::from_raw_parts(frame.pixels, frame.len) };
@@ -827,7 +890,23 @@ impl Worker {
                             } else { false };
                             if !converted_by_ada {
                                 vk.submit_shm(pixels, frame.width, frame.height, frame.stride, fmt, self.transform, inverted, swap)?;
-                                wait_convert_and_pump(vk, cap)?;
+                                if timeline_active {
+                                    pending_timeline_ready = Some(vk.last_timeline_value());
+                                    if let ActiveCapture::Wayland(w) = &mut *cap
+                                        && let Some(delay) = w.next_copy_delay()
+                                        && delay.is_zero()
+                                    {
+                                        if let Some(other) = other_vk {
+                                            other.wait_convert()?;
+                                        }
+                                        w.kick_next_copy()?;
+                                    }
+                                } else {
+                                    pending_timeline_ready = None;
+                                    wait_convert_and_pump(vk, cap)?;
+                                }
+                            } else {
+                                pending_timeline_ready = None;
                             }
                         }
                     } else {
@@ -965,8 +1044,20 @@ impl Worker {
                     if unsafe{pico_nvenc_copy_snapshot(enc.0)}==0 {bail!("NVENC snapshot copy failed");}
                     (1,start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64)
                 };
+                let (wait_val, signal_val) = if timeline_active {
+                    let w = pending_timeline_ready.take().unwrap_or(0);
+                    (w, if w > 0 { w + 1 } else { 0 })
+                } else {
+                    (0, 0)
+                };
                 p.submit(EncodeJob{channel,idr:force_idr,index:self.frame_index,fps:effective_fps,
-                    conversion_us:pending_conversion_us.take(),snapshot_us,slot})?;
+                    conversion_us:pending_conversion_us.take(),snapshot_us,slot,wait_val,signal_val})?;
+                if signal_val > 0 {
+                    let slot_vk = if slot == 1 { secondary_vk.as_ref() } else { primary.as_ref() };
+                    if let Some(svk) = slot_vk {
+                        svk.set_timeline_wait(signal_val);
+                    }
+                }
                 if force_idr { need_idr = false; }
                 encoding_slot=slot;
                 self.frame_index=self.frame_index.wrapping_add(1);
@@ -1460,6 +1551,8 @@ mod live_bench_tests {
                 conversion_us: Some(conv_us),
                 snapshot_us: 0,
                 slot: latest_slot,
+                wait_val: 0,
+                signal_val: 0,
             })?;
             encoding_slot = latest_slot;
             in_flight = true;
@@ -1480,6 +1573,91 @@ mod live_bench_tests {
         let achieved = frames as f64 / total.as_secs_f64();
         eprintln!("{label} overlap2: fps={achieved:.1} enc_avg_us={avg} enc_p95_us={p95} enc_max_us={max}");
         Ok((achieved, avg, p95, max))
+    }
+
+    #[test]
+    #[ignore = "verifies zero-CPU-wait Vulkan<->CUDA timeline semaphores on RTX 4070"]
+    fn live_nvenc_timeline_zero_wait() -> Result<()> {
+        use super::super::gbm::{DRM_FORMAT_XRGB8888, GbmDevice};
+        let ctx = VulkanNv12Context::shared_nvidia(None)?;
+        anyhow::ensure!(ctx.timeline_supported, "Vulkan timeline semaphores unsupported");
+        let (width, height, fps) = (1920u32, 1080u32, 120u32);
+        let pad = (32 - (width % 32)) % 32;
+        let (mut vk0, fd0) = VulkanNv12Stream::new_with_format(ctx.clone(), width, height, pad, false)?;
+        let (mut vk1, fd1) = VulkanNv12Stream::new_with_format(ctx.clone(), width, height, pad, false)?;
+        let mut error = [0 as std::ffi::c_char; 512];
+        let enc = Encoder(unsafe {
+            pico_nvenc_open(
+                ctx.device_uuid.as_ptr(),
+                fd0.into_raw_fd(),
+                vk0.mem_alloc_size,
+                vk0.buf_size,
+                vk0.padded_w,
+                vk0.dst_h,
+                vk0.y_stride,
+                fps,
+                2,
+                20_000,
+                0,
+                0,
+                0,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        });
+        anyhow::ensure!(!enc.0.is_null(), "pico_nvenc_open failed");
+        anyhow::ensure!(
+            unsafe { pico_nvenc_import_slot(enc.0, fd1.into_raw_fd(), vk1.mem_alloc_size, vk1.buf_size) } != 0,
+            "import slot 1 failed"
+        );
+        let tfd0 = vk0.export_timeline()?;
+        let tfd1 = vk1.export_timeline()?;
+        anyhow::ensure!(
+            unsafe { pico_nvenc_import_timeline(enc.0, 0, tfd0.into_raw_fd()) } != 0,
+            "import timeline 0 failed"
+        );
+        anyhow::ensure!(
+            unsafe { pico_nvenc_import_timeline(enc.0, 1, tfd1.into_raw_fd()) } != 0,
+            "import timeline 1 failed"
+        );
+        let node = crate::media::gpu::encoder_gpus()
+            .into_iter()
+            .find(|g| g.supports(crate::media::encoder::EncoderBackend::Nvenc))
+            .map(|g| g.node)
+            .context("missing NVIDIA render node")?;
+        let gbm = GbmDevice::open_path(&node)?;
+        let bo = gbm.alloc_linear(width, height, DRM_FORMAT_XRGB8888)?;
+        let (fmt, swap) = drm_fourcc_to_vk(DRM_FORMAT_XRGB8888).context("fmt")?;
+        let s0 = vk0.add_dmabuf_slot(bo.fd.as_fd(), width, height, bo.stride, bo.offset, bo.modifier, fmt)?;
+        let s1 = vk1.add_dmabuf_slot(bo.fd.as_fd(), width, height, bo.stride, bo.offset, bo.modifier, fmt)?;
+        let pkg = crate::session::ServerConfig::default().media_package(None);
+        let frames = 120u32;
+        let t0 = Instant::now();
+        for i in 0..frames {
+            let slot = (i & 1) as usize;
+            let (vk, ds) = if slot == 0 { (&mut vk0, s0) } else { (&mut vk1, s1) };
+            vk.submit_dmabuf(ds, 0, false, swap, None)?;
+            let wait_val = vk.last_timeline_value();
+            let signal_val = wait_val + 1;
+            let (_pkt, kf) = encode_nvenc_slot_timeline(
+                enc.0,
+                slot as u32,
+                i == 0,
+                wait_val,
+                signal_val,
+                pkg,
+                i,
+                VideoCodecType::KH265,
+            )?;
+            vk.set_timeline_wait(signal_val);
+            if i == 0 {
+                anyhow::ensure!(kf, "frame 0 must be keyframe");
+            }
+        }
+        let fps_out = f64::from(frames) / t0.elapsed().as_secs_f64();
+        eprintln!("1080p HEVC DMA-BUF timeline zero-wait: {fps_out:.1} FPS");
+        anyhow::ensure!(fps_out >= 120.0, "timeline path too slow: {fps_out:.1}");
+        Ok(())
     }
 
     #[test]

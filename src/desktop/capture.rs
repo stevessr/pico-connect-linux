@@ -603,6 +603,13 @@ fn vaapi_prefer_low_power() -> bool {
     is_intel_vaapi_render_node()
 }
 
+fn vaapi_dmabuf_device_eligible(device: Option<&str>) -> bool {
+    match device {
+        None => true,
+        Some(d) => d.starts_with("/dev/dri/renderD") && std::path::Path::new(d).exists(),
+    }
+}
+
 fn dmabuf_args(
     cfg: &VideoEncoderConfig,
     output: &str,
@@ -610,7 +617,7 @@ fn dmabuf_args(
     low_power: bool,
 ) -> Vec<String> {
     // No hwupload/hwdownload: the VAAPI-only filter must accept a hardware frame
-    // or fail. Let wf-recorder select the compositor's DRM device on hybrid GPUs.
+    // or fail. When an explicit DRM render node is selected, pass `-d <node>`.
     // Place scale_vaapi before wf-recorder's implicit trailing fps=<fps> filter
     // so downscaling happens before rate pacing without stalling 3-display VDENC.
     let (w, h) = if transform.swap {
@@ -618,15 +625,20 @@ fn dmabuf_args(
     } else {
         (cfg.width, cfg.height)
     };
-    let (enc, mux) = if cfg.codec == VideoCodecType::KH265 {
-        ("hevc_vaapi", "hevc")
+    let (enc, mux) = match cfg.codec {
+        VideoCodecType::KAv1 => ("av1_vaapi", "ivf"),
+        VideoCodecType::KH265 => ("hevc_vaapi", "hevc"),
+        _ => ("h264_vaapi", "h264"),
+    };
+    let pix_fmt = if cfg.bit_depth_10 && cfg.codec == VideoCodecType::KH265 {
+        "p010"
     } else {
-        ("h264_vaapi", "h264")
+        "nv12"
     };
     let rate = cfg.bitrate_kbps.max(500);
     let gop = (cfg.fps / 2).max(15);
     let filter = format!(
-        "scale_vaapi=w={w}:h={h}:format=nv12:mode=fast{}",
+        "scale_vaapi=w={w}:h={h}:format={pix_fmt}:mode=fast{}",
         transform.filters
     );
     let mut args: Vec<String> = [
@@ -657,7 +669,13 @@ fn dmabuf_args(
     .into_iter()
     .map(String::from)
     .collect();
-    if low_power {
+    if let Some(dev) = cfg.device.as_deref() {
+        args.extend(["-d".into(), dev.into()]);
+    }
+    if cfg.bit_depth_10 && cfg.codec == VideoCodecType::KH265 {
+        args.extend(["-p".into(), "profile=main10".into()]);
+    }
+    if low_power && cfg.codec != VideoCodecType::KAv1 {
         args.extend(["-p".into(), "low_power=1".into()]);
     }
     args.extend(["-m".into(), mux.into(), "-f".into(), "pipe:1".into()]);
@@ -998,12 +1016,17 @@ pub fn spawn_desktop_video_streamer(
             format!("scale={}:{}", cfg.width, cfg.height)
         };
 
+        let vaapi_candidate = matches!(cfg.backend, EncoderBackend::Auto | EncoderBackend::Vaapi)
+            && vaapi_dmabuf_device_eligible(cfg.device.as_deref())
+            && (!cfg.bit_depth_10 || cfg.codec == VideoCodecType::KH265)
+            && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265 | VideoCodecType::KAv1);
+        let nvenc_candidate = backend == EncoderBackend::Nvenc
+            && cfg.device.is_none()
+            && !cfg.bit_depth_10
+            && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265);
         let mut transform = None;
         if effective_capture == CaptureSource::Screencopy
-            && cfg.device.is_none()
-            && cfg.backend != EncoderBackend::Software
-            && !cfg.bit_depth_10
-            && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
+            && (vaapi_candidate || nvenc_candidate)
             && let Some(output) = screencopy_output.clone()
         {
             transform = tokio::task::spawn_blocking(move || {
@@ -1020,10 +1043,8 @@ pub fn spawn_desktop_video_streamer(
             cfg.codec,
             vaapi_hevc_lacks_pframes(),
         );
-        let mut dma = transform.filter(|_| {
-            matches!(cfg.backend, EncoderBackend::Auto | EncoderBackend::Vaapi) && !skip_vaapi_hevc
-        });
-        let mut nvenc = transform.filter(|_| backend == EncoderBackend::Nvenc);
+        let mut dma = transform.filter(|_| vaapi_candidate && !skip_vaapi_hevc);
+        let mut nvenc = transform.filter(|_| nvenc_candidate);
         let mut vaapi_low_power = vaapi_prefer_low_power();
 
         'encoder_loop: while !*stop_rx.borrow() {
@@ -1054,10 +1075,10 @@ pub fn spawn_desktop_video_streamer(
                         dma.unwrap(),
                         vaapi_low_power,
                     );
-                    enc_name = if cfg.codec == VideoCodecType::KH265 {
-                        "hevc_vaapi"
-                    } else {
-                        "h264_vaapi"
+                    enc_name = match cfg.codec {
+                        VideoCodecType::KAv1 => "av1_vaapi",
+                        VideoCodecType::KH265 => "hevc_vaapi",
+                        _ => "h264_vaapi",
                     };
                 }
                 CaptureSource::Screencopy if nvenc.is_some() => {
@@ -3128,6 +3149,41 @@ mod direct_screencopy_tests {
             );
         }
         assert!(OutputTransform::parse("unknown").is_none());
+    }
+
+    #[test]
+    fn dmabuf_args_support_explicit_device_p010_and_av1() {
+        let hevc10 = VideoEncoderConfig {
+            width: 1920,
+            height: 1080,
+            codec: VideoCodecType::KH265,
+            bit_depth_10: true,
+            device: Some("/dev/dri/renderD128".into()),
+            backend: EncoderBackend::Vaapi,
+            ..Default::default()
+        };
+        let args10 = dmabuf_args(&hevc10, "eDP-1", OutputTransform::parse("Normal").unwrap(), true);
+        assert!(args10.contains(&"scale_vaapi=w=1920:h=1080:format=p010:mode=fast".into()));
+        assert!(args10.windows(2).any(|p| p == ["-d", "/dev/dri/renderD128"]));
+        assert!(args10.windows(2).any(|p| p == ["-p", "profile=main10"]));
+        assert!(args10.windows(2).any(|p| p == ["-p", "low_power=1"]));
+        assert!(args10.contains(&"hevc_vaapi".into()));
+
+        let av1 = VideoEncoderConfig {
+            width: 1920,
+            height: 1080,
+            codec: VideoCodecType::KAv1,
+            device: Some("/dev/dri/renderD128".into()),
+            backend: EncoderBackend::Vaapi,
+            ..Default::default()
+        };
+        let args_av1 = dmabuf_args(&av1, "eDP-1", OutputTransform::parse("Normal").unwrap(), true);
+        assert!(args_av1.contains(&"av1_vaapi".into()));
+        assert!(args_av1.windows(2).any(|p| p == ["-m", "ivf"]));
+        assert!(args_av1.windows(2).any(|p| p == ["-d", "/dev/dri/renderD128"]));
+        assert!(!args_av1.windows(2).any(|p| p == ["-p", "low_power=1"]));
+        assert!(!vaapi_dmabuf_device_eligible(Some("GPU-00000000-0000-0000-0000-000000000000")));
+        assert!(vaapi_dmabuf_device_eligible(None));
     }
 
     #[test]

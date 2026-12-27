@@ -599,6 +599,44 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires active Wayland desktop with Intel VA-API renderD128"]
+    async fn live_vaapi_dmabuf_benchmark() {
+        for fmt in [Format::ALL[0], Format::ALL[1], Format::ALL[2]] {
+            let cfg = ServerConfig {
+                codec: fmt.codec,
+                bit_depth_10: fmt.ten_bit,
+                ..Default::default()
+            };
+            let (_tx, rx) = oneshot::channel();
+            let report = run(
+                cfg,
+                None,
+                Some((
+                    EncoderSelection::new(EncoderBackend::Vaapi, Some("/dev/dri/renderD128".into())),
+                    fmt,
+                )),
+                rx,
+            )
+            .await
+            .unwrap();
+            for s in &report.samples {
+                let frames = s.frames.unwrap_or_else(|e| panic!("VA-API {:?} {} failed: {e:?}", fmt, s.output));
+                let fps = frames as f64 / report.seconds;
+                eprintln!(
+                    "VA-API {:?} {} ({}): {:.1} FPS ({} frames, target {} Hz)",
+                    fmt,
+                    s.output,
+                    s.route.trim(),
+                    fps,
+                    frames,
+                    s.target
+                );
+                assert!(fps >= 25.0, "VA-API {:?} {} too slow: {:.1} FPS", fmt, s.output, fps);
+            }
+        }
+    }
+
+    #[tokio::test]
     #[ignore = "requires an isolated X11 framebuffer >=1280x480 and ffmpeg/libx264"]
     async fn concurrent_x11_regions_and_cancel() {
         let cfg = ServerConfig {
