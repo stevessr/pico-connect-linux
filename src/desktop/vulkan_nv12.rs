@@ -1435,6 +1435,7 @@ pub struct VulkanNv12Stream {
     pub buf_size: u64,
     pub mem_alloc_size: u64,
     pub color_flags: u32,
+    pub bit_depth_10: bool,
     dst_buffer: VkBuffer,
     dst_memory: VkDeviceMemory,
     desc_pool: VkDescriptorPool,
@@ -1451,14 +1452,24 @@ unsafe impl Send for VulkanNv12Stream {}
 
 // The coded width is a protocol property, while the device pitch is an
 // internal byte stride. Align the latter independently for GPU memory access.
-fn nv12_geometry(width: u32, height: u32, pad: u32) -> Result<(u32, u32, u64)> {
+fn yuv420_geometry(width: u32, height: u32, pad: u32, bit_depth_10: bool) -> Result<(u32, u32, u64)> {
     let coded = width.checked_add(pad).unwrap_or(0);
     if width == 0 || height == 0 || coded == 0 || coded > 8192 || height > 8192
         || !coded.is_multiple_of(2) || !height.is_multiple_of(2) {
         bail!("{}", crate::i18n::tr("invalid NV12 dimensions", "NV12 尺寸无效"));
     }
-    let pitch = coded.next_multiple_of(256);
+    let row_bytes = if bit_depth_10 {
+        coded.checked_mul(2).ok_or_else(|| anyhow::anyhow!("{}", crate::i18n::tr("invalid NV12 dimensions", "NV12 尺寸无效")))?
+    } else {
+        coded
+    };
+    let pitch = row_bytes.next_multiple_of(256);
     Ok((coded, pitch, u64::from(pitch) * u64::from(height) * 3 / 2))
+}
+
+#[cfg(test)]
+fn nv12_geometry(width: u32, height: u32, pad: u32) -> Result<(u32, u32, u64)> {
+    yuv420_geometry(width, height, pad, false)
 }
 
 impl VulkanNv12Stream {
@@ -1469,7 +1480,18 @@ impl VulkanNv12Stream {
         dst_h: u32,
         pad_right: u32,
     ) -> Result<(Self, OwnedFd)> {
-        let (padded_w, y_stride, buf_size) = nv12_geometry(dst_w, dst_h, pad_right)?;
+        Self::new_with_format(ctx, dst_w, dst_h, pad_right, false)
+    }
+
+    /// Allocate an `OPAQUE_FD` NV12 (8-bit) or P010 (10-bit) output buffer in GPU VRAM.
+    pub fn new_with_format(
+        ctx: Arc<VulkanNv12Context>,
+        dst_w: u32,
+        dst_h: u32,
+        pad_right: u32,
+        bit_depth_10: bool,
+    ) -> Result<(Self, OwnedFd)> {
+        let (padded_w, y_stride, buf_size) = yuv420_geometry(dst_w, dst_h, pad_right, bit_depth_10)?;
         let queue_index = ctx.next_queue.fetch_add(1, Ordering::Relaxed) % ctx.queues.len();
 
         unsafe {
@@ -1634,6 +1656,7 @@ impl VulkanNv12Stream {
                     submitted: std::cell::Cell::new(false),
                     output_external: std::cell::Cell::new(false),
                     color_flags: 0,
+                    bit_depth_10,
                     slots: Vec::new(),
                     shm_staging: None,
                 },
@@ -2009,8 +2032,8 @@ impl VulkanNv12Stream {
         Ok(desc_set)
     }
 
-    /// Convert an imported DMA-BUF slot into the NV12 VRAM buffer.
-    pub fn convert_dmabuf(
+    /// Submit an imported DMA-BUF slot conversion into the NV12/P010 VRAM buffer without waiting.
+    pub fn submit_dmabuf(
         &mut self,
         slot_idx: usize,
         transform: u32,
@@ -2027,7 +2050,7 @@ impl VulkanNv12Stream {
         let old_layout = slot.layout;
         slot.layout = VK_IMAGE_LAYOUT_GENERAL;
 
-        self.dispatch_convert(
+        self.submit_convert(
             image,
             desc_set,
             old_layout,
@@ -2039,8 +2062,21 @@ impl VulkanNv12Stream {
         )
     }
 
-    /// Upload an SHM pixel buffer and convert it into the NV12 VRAM buffer.
-    pub fn convert_shm(
+    /// Convert an imported DMA-BUF slot into the NV12/P010 VRAM buffer.
+    pub fn convert_dmabuf(
+        &mut self,
+        slot_idx: usize,
+        transform: u32,
+        y_invert: bool,
+        swap_rb: bool,
+        groups: Option<[u32; 4]>,
+    ) -> Result<()> {
+        self.submit_dmabuf(slot_idx, transform, y_invert, swap_rb, groups)?;
+        self.wait_convert()
+    }
+
+    /// Upload an SHM pixel buffer and submit conversion into the NV12/P010 VRAM buffer without waiting.
+    pub fn submit_shm(
         &mut self,
         pixels: &[u8],
         src_w: u32,
@@ -2065,7 +2101,7 @@ impl VulkanNv12Stream {
         let old_layout = self.slots[0].layout;
         self.slots[0].layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-        self.dispatch_convert(
+        self.submit_convert(
             image,
             desc_set,
             old_layout,
@@ -2077,8 +2113,58 @@ impl VulkanNv12Stream {
         )
     }
 
+    /// Upload an SHM pixel buffer and convert it into the NV12/P010 VRAM buffer.
+    pub fn convert_shm(
+        &mut self,
+        pixels: &[u8],
+        src_w: u32,
+        src_h: u32,
+        stride: u32,
+        vk_format: u32,
+        transform: u32,
+        y_invert: bool,
+        swap_rb: bool,
+    ) -> Result<()> {
+        self.submit_shm(pixels, src_w, src_h, stride, vk_format, transform, y_invert, swap_rb)?;
+        self.wait_convert()
+    }
+
+    /// Wait up to `timeout` for the submitted conversion fence.
+    /// Returns `Ok(true)` once complete, `Ok(false)` on `VK_TIMEOUT`.
+    pub fn wait_convert_timeout(&self, timeout: std::time::Duration) -> Result<bool> {
+        if !self.submitted.get() {
+            return Ok(true);
+        }
+        const VK_TIMEOUT: i32 = 2;
+        let ns = timeout.as_nanos().min(u64::MAX as u128) as u64;
+        let rc = unsafe { (self.ctx.fns.wait_for_fences)(self.ctx.device, 1, &self.fence, 1, ns) };
+        if rc == VK_SUCCESS {
+            self.submitted.set(false);
+            self.output_external.set(true);
+            Ok(true)
+        } else if rc == VK_TIMEOUT {
+            Ok(false)
+        } else {
+            bail!("{}", crate::tr_fmt!("vkWaitForFences failed: {rc}", "vkWaitForFences 调用失败：{rc}"));
+        }
+    }
+
+    /// Wait indefinitely for the submitted conversion fence to complete.
+    pub fn wait_convert(&self) -> Result<()> {
+        if !self.submitted.get() {
+            return Ok(());
+        }
+        let rc = unsafe { (self.ctx.fns.wait_for_fences)(self.ctx.device, 1, &self.fence, 1, u64::MAX) };
+        if rc != VK_SUCCESS {
+            bail!("{}", crate::tr_fmt!("vkWaitForFences failed: {rc}", "vkWaitForFences 调用失败：{rc}"));
+        }
+        self.submitted.set(false);
+        self.output_external.set(true);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_convert(
+    fn submit_convert(
         &self,
         image: VkImage,
         desc_set: VkDescriptorSet,
@@ -2089,6 +2175,7 @@ impl VulkanNv12Stream {
         swap_rb: bool,
         groups: Option<[u32; 4]>,
     ) -> Result<()> {
+        let p010_flag = if self.bit_depth_10 { 32u32 } else { 0u32 };
         let params = PushParams {
             dst_w: self.dst_w,
             dst_h: self.dst_h,
@@ -2096,7 +2183,7 @@ impl VulkanNv12Stream {
             y_stride: self.y_stride,
             transform,
             y_invert: u32::from(y_invert),
-            swap_rb: u32::from(swap_rb) | self.color_flags,
+            swap_rb: u32::from(swap_rb) | self.color_flags | p010_flag,
         };
         unsafe {
             (self.ctx.fns.reset_fences)(self.ctx.device, 1, &self.fence);
@@ -2317,12 +2404,6 @@ impl VulkanNv12Stream {
                 }
                 self.submitted.set(true);
             }
-            let rc = (self.ctx.fns.wait_for_fences)(self.ctx.device, 1, &self.fence, 1, u64::MAX);
-            if rc != VK_SUCCESS {
-                bail!("{}", crate::tr_fmt!("vkWaitForFences failed: {rc}", "vkWaitForFences 调用失败：{rc}"));
-            }
-            self.submitted.set(false);
-            self.output_external.set(true);
             Ok(())
         }
     }
@@ -2411,6 +2492,16 @@ mod abi_tests {
         assert_eq!(nv12_geometry(2560, 1600, 0).unwrap(), (2560, 2560, 6_144_000));
         assert_eq!(nv12_geometry(1200, 1920, 0).unwrap().1, 1280);
         assert!(nv12_geometry(1200, 1919, 16).is_err());
+    }
+
+    #[test]
+    fn p010_geometry_doubles_row_bytes_and_aligns_pitch_to_256() {
+        assert_eq!(yuv420_geometry(1920, 1080, 0, false).unwrap(), (1920, 2048, 3_317_760));
+        assert_eq!(yuv420_geometry(1920, 1080, 0, true).unwrap(), (1920, 3840, 6_220_800));
+        assert_eq!(yuv420_geometry(1200, 1920, 16, true).unwrap(), (1216, 2560, 7_372_800));
+        assert_eq!(yuv420_geometry(2560, 1600, 0, true).unwrap(), (2560, 5120, 12_288_000));
+        assert_eq!(yuv420_geometry(3840, 2160, 0, true).unwrap(), (3840, 7680, 24_883_200));
+        assert!(yuv420_geometry(1200, 1919, 16, true).is_err());
     }
     #[test]
     fn native_vulkan_ffi_layout_matches_installed_headers() {

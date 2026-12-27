@@ -14,7 +14,7 @@ layout(push_constant) uniform Params {
     uint y_stride;   // bytes per row (multiple of 4)
     uint transform;  // 0..7 matching wl_output_transform
     uint y_invert;   // 0 or 1
-    uint swap_rb;    // bit 0 swap R/B, bit 1 limited output, bits 2..3 input PQ/HLG, bit 4 limited RGB input
+    uint swap_rb;    // bit 0 swap R/B, bit 1 limited output, bits 2..3 input PQ/HLG, bit 4 limited RGB input, bit 5 P010 10-bit output
 } p;
 
 vec2 map_uv(float x, float y) {
@@ -139,6 +139,23 @@ uint uv_bytes(vec3 rgb) {
     return u8 | (v8 << 8);
 }
 
+uint luma_u16(vec3 rgb) {
+    float y = dot(rgb, vec3(0.2126,0.7152,0.0722));
+    bool limited = (p.swap_rb & 2u) != 0u;
+    uint v10 = uint(clamp(round(limited ? 64.0 + 876.0*y : 1023.0*y), limited ? 64.0 : 0.0, limited ? 940.0 : 1023.0));
+    return v10 << 6u;
+}
+
+uint uv_word_p010(vec3 rgb) {
+    bool limited = (p.swap_rb & 2u) != 0u;
+    float scale = limited ? 896.0 : 1023.0;
+    float cb = 512.0 + dot(rgb, vec3(-0.114572,-0.385428,0.5))*scale;
+    float cr = 512.0 + dot(rgb, vec3(0.5,-0.454153,-0.045847))*scale;
+    uint u10 = uint(clamp(round(cb), limited ? 64.0 : 0.0, limited ? 960.0 : 1023.0));
+    uint v10 = uint(clamp(round(cr), limited ? 64.0 : 0.0, limited ? 960.0 : 1023.0));
+    return (u10 << 6u) | ((v10 << 6u) << 16u);
+}
+
 void main() {
     uint gx = gl_GlobalInvocationID.x;
     uint gy = gl_GlobalInvocationID.y;
@@ -163,6 +180,18 @@ void main() {
     vec3 r13 = sample_rgb(x0 + 3u, y0 + 1u, size, exact);
 
     uint w_stride = p.y_stride >> 2;
+    uint uv_base = p.dst_h * w_stride;
+    if ((p.swap_rb & 32u) != 0u) {
+        uint xw = gx * 2u;
+        dst[y0 * w_stride + xw] = luma_u16(r00) | (luma_u16(r01) << 16u);
+        dst[y0 * w_stride + xw + 1u] = luma_u16(r02) | (luma_u16(r03) << 16u);
+        dst[(y0 + 1u) * w_stride + xw] = luma_u16(r10) | (luma_u16(r11) << 16u);
+        dst[(y0 + 1u) * w_stride + xw + 1u] = luma_u16(r12) | (luma_u16(r13) << 16u);
+        dst[uv_base + gy * w_stride + xw] = uv_word_p010((r00 + r01 + r10 + r11) * 0.25);
+        dst[uv_base + gy * w_stride + xw + 1u] = uv_word_p010((r02 + r03 + r12 + r13) * 0.25);
+        return;
+    }
+
     uint y_word0 = luma_byte(r00)
                  | (luma_byte(r01) << 8)
                  | (luma_byte(r02) << 16)
@@ -177,6 +206,5 @@ void main() {
 
     uint uv0 = uv_bytes((r00 + r01 + r10 + r11) * 0.25);
     uint uv1 = uv_bytes((r02 + r03 + r12 + r13) * 0.25);
-    uint uv_base = p.dst_h * w_stride;
     dst[uv_base + gy * w_stride + gx] = uv0 | (uv1 << 16);
 }

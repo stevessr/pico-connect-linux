@@ -37,6 +37,7 @@ unsafe extern "C" {
     fn pico_nvenc_upload_rgb(p: *mut c_void, pixels: *const u8, len: usize) -> i32;
     fn pico_nvenc_open(uuid: *const u8, fd: i32, alloc: u64, size: u64,
         width: u32, height: u32, pitch: u32, fps: u32, codec: u32, kbps: u32, limited: u32,
+        bit_depth_10: u32, quality_tier: u32,
         error: *mut std::ffi::c_char, error_len: usize) -> *mut c_void;
     fn pico_nvenc_ada_convert(p: *mut c_void, pixels: *const u8, len: usize,
         active_w: u32, src_w: u32, src_h: u32, src_pitch: u32, transform: u32,
@@ -197,6 +198,7 @@ struct IdrCadence {
 impl IdrCadence {
     const RETRY: Duration = Duration::from_millis(100);
     const PERIOD: Duration = Duration::from_secs(4);
+    const HEALTHY_PERIOD: Duration = Duration::from_secs(10);
 
     fn new(epoch: Instant, stream: u64, now: Instant) -> Self {
         let mut cadence = Self {
@@ -226,6 +228,57 @@ impl IdrCadence {
     fn periodic(&self, now: Instant) -> bool {
         now >= self.next
     }
+
+    fn periodic_with_health(&self, now: Instant, healthy: bool) -> bool {
+        if !healthy {
+            return self.periodic(now);
+        }
+        self.periodic(now)
+            && self
+                .last
+                .is_none_or(|last| now.saturating_duration_since(last) >= Self::HEALTHY_PERIOD)
+    }
+}
+
+/// Deterministic desktop NVENC quality tier:
+/// `0` = ultra-low-latency speed (P1, single-pass, no AQ) for high-FPS, multi-display,
+///       VR-active, benchmark, or >2560x1600 streams.
+/// `1` = quality (P2, quarter-res two-pass, Spatial AQ) for single <=60 Hz desktops.
+fn nvenc_quality_tier(
+    fps: u32,
+    width: u32,
+    height: u32,
+    active_streams: usize,
+    vr_active: bool,
+    measuring: bool,
+) -> u32 {
+    if measuring
+        || vr_active
+        || fps > 60
+        || active_streams > 1
+        || u64::from(width) * u64::from(height) > 2560 * 1600
+    {
+        0
+    } else {
+        1
+    }
+}
+
+fn wait_convert_and_pump(vk: &VulkanNv12Stream, cap: &mut ActiveCapture) -> Result<()> {
+    if let ActiveCapture::Wayland(w) = cap
+        && let Some(delay) = w.next_copy_delay()
+    {
+        if delay.is_zero() {
+            w.kick_next_copy()?;
+            return vk.wait_convert();
+        }
+        if !vk.wait_convert_timeout(delay)? {
+            w.kick_next_copy()?;
+            return vk.wait_convert();
+        }
+        return Ok(());
+    }
+    vk.wait_convert()
 }
 
 // Only while a *converted*, unencoded surface is waiting. Poll once
@@ -330,8 +383,17 @@ impl StartupSample {
 
 impl Worker {
     fn run(&mut self) -> Result<()> {
-        let codec = match self.cfg.codec { VideoCodecType::KH264 => 1, VideoCodecType::KH265 => 2,
-            _ => bail!("{}", crate::i18n::tr("native desktop supports H.264/HEVC", "原生桌面仅支持 H.264/HEVC")) };
+        let codec = match self.cfg.codec {
+            VideoCodecType::KH264 => 1,
+            VideoCodecType::KH265 => 2,
+            VideoCodecType::KAv1 => 3,
+            _ => bail!("{}", crate::i18n::tr("native desktop supports H.264/HEVC/AV1", "原生桌面仅支持 H.264/HEVC/AV1")),
+        };
+        if self.cfg.bit_depth_10
+            && (!cfg!(desktop_color_shader) || self.cfg.codec != VideoCodecType::KH265)
+        {
+            bail!("native desktop 10-bit requires compiled color shader and HEVC");
+        }
         // Prefer legal-range SDR for 10.x; the old full-range path can be
         // forced for comparison. Baseline SPIR-V only supports full range.
         let requested_limited = match std::env::var("PICO_DESKTOP_COLOR_RANGE").as_deref() {
@@ -343,6 +405,8 @@ impl Worker {
             Ok("sdr") => Some(0u32), Ok("pq") => Some(1), Ok("hlg") => Some(2), _ => None,
         };
         let allow_vk = self.cfg.nvenc_vulkan_fallback;
+        let prefer_packed_rgb = !allow_vk
+            || std::env::var_os("PICO_DESKTOP_RGB").is_some_and(|v| v == "1");
         let dma_ctx = if allow_vk && self.dma {
             Some(VulkanNv12Context::shared_nvidia(self.cfg.device.as_deref())?)
         } else { None };
@@ -362,6 +426,7 @@ impl Worker {
                 let mut w = super::native_screencopy::Capture::open(output, self.cfg.fps,
                     self.dma && bgra.contains(&0), self.dma && rgba.contains(&0))?;
                 if measuring { w.set_damage(false); }
+                if !prefer_packed_rgb { w.enable_ring(); }
                 ActiveCapture::Wayland(w)
             }
         };
@@ -369,9 +434,8 @@ impl Worker {
         // for RGB when a working DMA-BUF path was negotiated.
         let mut first = StartupSample::default();
         let mut abr = AdaptiveBitrate::desktop(self.cfg.bitrate_kbps);
-        if requested_limited && self.transform == 0 && self.pad == 0
-            && input_override.unwrap_or(0) == 0
-            && std::env::var_os("PICO_DESKTOP_RGB").is_none_or(|v| v != "0") {
+        if prefer_packed_rgb && requested_limited && self.transform == 0 && self.pad == 0
+            && input_override.unwrap_or(0) == 0 {
             let start = Instant::now();
             let mut frame = PwFrame { pixels: std::ptr::null(), len: 0, width: 0,
                 height: 0, stride: 0, fourcc: 0, modifier: 0, offset: 0, fd: -1, damage: -1 };
@@ -428,12 +492,27 @@ impl Worker {
         let mut primary = None;
         let mode = std::env::var("PICO_DESKTOP_PIPELINE").unwrap_or_default();
         let want_pipeline = rgb.is_none() && !matches!(mode.as_str(), "0" | "off" | "serial" | "false");
+        let measuring = self.sender.benchmark_origin.is_some();
+        let quality_tier = nvenc_quality_tier(
+            self.cfg.fps,
+            self.cfg.width,
+            self.cfg.height,
+            super::capture::active_desktop_streams(),
+            super::nvidia_budget::vr_active(),
+            measuring,
+        );
         let (enc, uuid, limited, color_shader) = if let Some((enc, uuid)) = rgb {
             (enc, uuid, true, false)
         } else {
             anyhow::ensure!(self.cfg.nvenc_vulkan_fallback, "Vulkan conversion disabled");
             let ctx = VulkanNv12Context::shared_nvidia(self.cfg.device.as_deref())?;
-            let (mut vk, fd) = VulkanNv12Stream::new(ctx.clone(), self.cfg.width, self.cfg.height, self.pad)?;
+            let (mut vk, fd) = VulkanNv12Stream::new_with_format(
+                ctx.clone(),
+                self.cfg.width,
+                self.cfg.height,
+                self.pad,
+                self.cfg.bit_depth_10,
+            )?;
             let limited = requested_limited && ctx.color_shader;
             if requested_limited && !limited {
                 warn!(%output, "{}", crate::i18n::tr("Limited range requested but baseline shader is active; retaining matched full-range conversion/VUI", "请求了有限范围，但当前使用基础着色器，保留匹配的全范围转换和 VUI"));
@@ -442,7 +521,9 @@ impl Worker {
             let mut error = [0 as std::ffi::c_char; 512];
             let enc = Encoder(unsafe { pico_nvenc_open(ctx.device_uuid.as_ptr(), fd.into_raw_fd(),
                 vk.mem_alloc_size, vk.buf_size, vk.padded_w, vk.dst_h, vk.y_stride,
-                self.cfg.fps, codec, abr.current, u32::from(limited), error.as_mut_ptr(), error.len()) });
+                self.cfg.fps, codec, abr.current, u32::from(limited),
+                u32::from(self.cfg.bit_depth_10), quality_tier,
+                error.as_mut_ptr(), error.len()) });
             if enc.0.is_null() {
                 std::mem::forget(enc);
                 let detail = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
@@ -454,7 +535,13 @@ impl Worker {
             // "0" / "off" / "serial" restores the synchronous path, and "copy"
             // permits A/B tests.
             if want_pipeline && mode!="copy" && vk.buf_size<=64*1024*1024 {
-                match VulkanNv12Stream::new(ctx.clone(),self.cfg.width,self.cfg.height,self.pad) {
+                match VulkanNv12Stream::new_with_format(
+                    ctx.clone(),
+                    self.cfg.width,
+                    self.cfg.height,
+                    self.pad,
+                    self.cfg.bit_depth_10,
+                ) {
                     Ok((mut second,fd))=>{
                         if second.padded_w==vk.padded_w && second.dst_h==vk.dst_h && second.y_stride==vk.y_stride
                             && unsafe{pico_nvenc_import_slot(enc.0,fd.into_raw_fd(),second.mem_alloc_size,second.buf_size)}!=0 {
@@ -496,9 +583,10 @@ impl Worker {
         let mut last_abr = started;
         let mut damage = DamageTracker::default();
         let mut cached = false;
-        // Hardware validation is pending: explicitly opt in. The first frame
-        // uses Vulkan to establish external ownership of the exported buffer.
-        let mut ada_ptx = std::env::var_os("PICO_DESKTOP_CUDA_PTX").is_some_and(|v| v == "1");
+        // Default-on on Ada SM89 (after C++ self-test) for 8-bit SHM frames.
+        // The first frame uses Vulkan to establish external ownership of the exported buffer.
+        let mut ada_ptx = !self.cfg.bit_depth_10
+            && std::env::var_os("PICO_DESKTOP_CUDA_PTX").is_none_or(|v| v != "0");
         let scale_enabled = std::env::var_os("PICO_DESKTOP_CUDA_SCALE").is_some_and(|v| v == "1");
         let mut ada_logged = false;
         let mut ada_frames = 0u64;
@@ -518,6 +606,7 @@ impl Worker {
         let mut preencode_skipped = 0u64;
         let mut queue_skips = 0u32;
         let mut last_channel_feedback = 0u64;
+        let mut last_drop_at: Option<Instant> = None;
         let mut converted = 0u64;
         let mut convert_max_us = 0u128;
         let mut idrs = 0u64;
@@ -535,7 +624,6 @@ impl Worker {
         let mut encoded = 0u64;
         let mut cached_rgb_logged = false;
         let mut encode_us = 0u128;
-        let measuring = self.sender.benchmark_origin.is_some();
         let damage_enabled = !measuring && std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0");
         let abr_enabled = std::env::var_os("PICO_DESKTOP_ABR").is_none_or(|v| v != "0");
         let adaptive_gpu = !measuring && std::env::var_os("PICO_DESKTOP_GPU_ADAPTIVE").is_none_or(|v| v != "0");
@@ -701,7 +789,8 @@ impl Worker {
                                 None
                             };
                             if groups.is_some() { partial_frames += 1; }
-                            vk.convert_dmabuf(slot, self.transform, inverted, swap, groups)?;
+                            vk.submit_dmabuf(slot, self.transform, inverted, swap, groups)?;
+                            wait_convert_and_pump(vk, cap)?;
                         } else {
                             if frame.pixels.is_null() { bail!("{}", crate::i18n::tr("null PipeWire buffer", "PipeWire 缓冲区为空")); }
                             let pixels = unsafe { std::slice::from_raw_parts(frame.pixels, frame.len) };
@@ -737,7 +826,8 @@ impl Worker {
                                 }
                             } else { false };
                             if !converted_by_ada {
-                                vk.convert_shm(pixels, frame.width, frame.height, frame.stride, fmt, self.transform, inverted, swap)?;
+                                vk.submit_shm(pixels, frame.width, frame.height, frame.stride, fmt, self.transform, inverted, swap)?;
+                                wait_convert_and_pump(vk, cap)?;
                             }
                         }
                     } else {
@@ -816,7 +906,10 @@ impl Worker {
             // Keep the most recent converted image, and let the previous AU drain.
             let feedback = if channel != 0 { self.sender.video_network_feedback(&[channel]) } else { None };
             if let Some(f) = feedback {
-                if f.needs_idr || f.dropped > last_channel_feedback { need_idr = true; }
+                if f.needs_idr || f.dropped > last_channel_feedback {
+                    need_idr = true;
+                    last_drop_at = Some(Instant::now());
+                }
                 last_channel_feedback = f.dropped;
             }
             if channel != 0 && last_abr.elapsed() >= Duration::from_millis(250) {
@@ -856,7 +949,13 @@ impl Worker {
                 if startup.0.is_some() { std::thread::sleep(Duration::from_millis(1)); }
                 continue;
             }
-            let force_idr = need_idr || cadence.periodic(now);
+            let healthy_link = !measuring
+                && last_drop_at.is_none_or(|t| now.saturating_duration_since(t) >= IdrCadence::HEALTHY_PERIOD)
+                && (self.sender.is_usb()
+                    || feedback.is_some_and(|f| {
+                        f.pending_frames == 0 && f.link.rtt_us > 0 && f.link.rtt_us < 15_000
+                    }));
+            let force_idr = need_idr || cadence.periodic_with_health(now, healthy_link);
             if !dirty && !force_idr && last_encode.elapsed() < Duration::from_secs(1) { continue; }
             if let Some(p)=&pipeline {
                 // On the external-memory path the latest completed conversion
@@ -1110,6 +1209,30 @@ mod slot_tests{
     }
 
     #[test]
+    fn nvenc_quality_tier_selects_speed_or_quality() {
+        assert_eq!(super::nvenc_quality_tier(60, 1920, 1080, 1, false, false), 1);
+        assert_eq!(super::nvenc_quality_tier(60, 2560, 1600, 1, false, false), 1);
+        assert_eq!(super::nvenc_quality_tier(61, 1920, 1080, 1, false, false), 0);
+        assert_eq!(super::nvenc_quality_tier(165, 2560, 1600, 1, false, false), 0);
+        assert_eq!(super::nvenc_quality_tier(60, 1920, 1080, 2, false, false), 0);
+        assert_eq!(super::nvenc_quality_tier(60, 1920, 1080, 1, true, false), 0);
+        assert_eq!(super::nvenc_quality_tier(60, 1920, 1080, 1, false, true), 0);
+        assert_eq!(super::nvenc_quality_tier(60, 3840, 2160, 1, false, false), 0);
+    }
+
+    #[test]
+    fn healthy_link_idr_cadence_relaxes_to_10s_while_keeping_phases() {
+        use std::time::{Duration, Instant};
+        let epoch = Instant::now();
+        let mut s = super::IdrCadence::new(epoch, 0, epoch);
+        s.completed(epoch);
+        assert!(!s.periodic_with_health(epoch + Duration::from_secs(5), true));
+        assert!(s.periodic_with_health(epoch + Duration::from_secs(5), false));
+        assert!(!s.periodic_with_health(epoch + Duration::from_secs(9), true));
+        assert!(s.periodic_with_health(epoch + Duration::from_secs(13), true));
+    }
+
+    #[test]
     fn delayed_165hz_surface_gets_one_refresh_opportunity() {
         use std::time::Duration;
         for (damage, expected) in [(Some(42),42), (None,41)] {
@@ -1165,7 +1288,7 @@ mod live_bench_tests {
             _ => VideoCodecType::KAv1,
         };
         let pad = if codec_id == 2 { (32 - (width % 32)) % 32 } else { 0 };
-        let (mut vk0, fd0) = VulkanNv12Stream::new(ctx.clone(), width, height, pad)?;
+        let (mut vk0, fd0) = VulkanNv12Stream::new_with_format(ctx.clone(), width, height, pad, false)?;
         let mut error = [0 as std::ffi::c_char; 512];
         let enc = Encoder(unsafe {
             pico_nvenc_open(
@@ -1180,6 +1303,8 @@ mod live_bench_tests {
                 codec_id,
                 bitrate_kbps,
                 0,
+                0,
+                0,
                 error.as_mut_ptr(),
                 error.len(),
             )
@@ -1189,7 +1314,7 @@ mod live_bench_tests {
         });
 
         let mut vk1 = if overlapped {
-            let (second, fd1) = VulkanNv12Stream::new(ctx.clone(), width, height, pad)?;
+            let (second, fd1) = VulkanNv12Stream::new_with_format(ctx.clone(), width, height, pad, false)?;
             anyhow::ensure!(
                 unsafe { pico_nvenc_import_slot(enc.0, fd1.into_raw_fd(), second.mem_alloc_size, second.buf_size) } != 0,
                 "pico_nvenc_import_slot failed"
@@ -1355,6 +1480,64 @@ mod live_bench_tests {
         let achieved = frames as f64 / total.as_secs_f64();
         eprintln!("{label} overlap2: fps={achieved:.1} enc_avg_us={avg} enc_p95_us={p95} enc_max_us={max}");
         Ok((achieved, avg, p95, max))
+    }
+
+    #[test]
+    #[ignore = "benchmarks native NVIDIA Vulkan+NVENC AV1 and 10-bit HEVC P010 + Tier 1"]
+    fn live_nvenc_av1_and_10bit_hevc() -> Result<()> {
+        use super::super::gbm::DRM_FORMAT_XRGB8888;
+        let ctx = VulkanNv12Context::shared_nvidia(None)?;
+        let (fmt, swap) = drm_fourcc_to_vk(DRM_FORMAT_XRGB8888).context("fmt")?;
+        let cases = [
+            ("1080p AV1 8-bit Tier0", 1920u32, 1080u32, 3u32, VideoCodecType::KAv1, 120u32, false, 0u32),
+            ("1080p AV1 8-bit Tier1", 1920u32, 1080u32, 3u32, VideoCodecType::KAv1, 60u32, false, 1u32),
+            ("1080p HEVC 10-bit P010 Tier0", 1920u32, 1080u32, 2u32, VideoCodecType::KH265, 120u32, true, 0u32),
+            ("1080p HEVC 10-bit P010 Tier1", 1920u32, 1080u32, 2u32, VideoCodecType::KH265, 60u32, true, 1u32),
+        ];
+        for (label, width, height, codec_id, codec_enum, fps, bit_depth_10, tier) in cases {
+            let pad = if codec_id == 2 { (32 - (width % 32)) % 32 } else { 0 };
+            let (mut vk, fd) = VulkanNv12Stream::new_with_format(ctx.clone(), width, height, pad, bit_depth_10)?;
+            vk.color_flags = if ctx.color_shader { 2 } else { 0 };
+            let mut error = [0 as std::ffi::c_char; 512];
+            let enc = Encoder(unsafe {
+                pico_nvenc_open(
+                    ctx.device_uuid.as_ptr(),
+                    fd.into_raw_fd(),
+                    vk.mem_alloc_size,
+                    vk.buf_size,
+                    vk.padded_w,
+                    vk.dst_h,
+                    vk.y_stride,
+                    fps,
+                    codec_id,
+                    20_000,
+                    u32::from(ctx.color_shader),
+                    u32::from(bit_depth_10),
+                    tier,
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            });
+            anyhow::ensure!(!enc.0.is_null(), "{label} pico_nvenc_open failed: {:?}", unsafe {
+                std::ffi::CStr::from_ptr(error.as_ptr())
+            });
+            let pixels = vec![0x60u8; (width * height * 4) as usize];
+            let pkg = crate::session::ServerConfig::default().media_package(None);
+            let mut got_kf = false;
+            let t0 = Instant::now();
+            for i in 0..30u32 {
+                vk.convert_shm(&pixels, width, height, width * 4, fmt, 0, false, swap)?;
+                let (_pkt, kf) = encode_nvenc_slot(enc.0, 0, i == 0, pkg, i, codec_enum)?;
+                if i == 0 {
+                    got_kf = kf;
+                    anyhow::ensure!(kf, "{label}: frame 0 must be recognized as keyframe");
+                }
+            }
+            let elapsed = t0.elapsed();
+            let achieved = 30.0 / elapsed.as_secs_f64();
+            eprintln!("{label}: ok, keyframe={got_kf}, fps={achieved:.1}");
+        }
+        Ok(())
     }
 
     #[test]

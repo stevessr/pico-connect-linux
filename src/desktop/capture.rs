@@ -733,6 +733,20 @@ async fn run_qsv_until_fallback(
     }
 }
 
+static ACTIVE_DESKTOP_STREAMS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct DesktopStreamGuard;
+impl Drop for DesktopStreamGuard {
+    fn drop(&mut self) {
+        ACTIVE_DESKTOP_STREAMS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub(super) fn active_desktop_streams() -> usize {
+    ACTIVE_DESKTOP_STREAMS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Spawn a desktop video streaming task sending frames on `video_channel` (updated dynamically
 /// when the HMD returns its remote RX channel in `SetStreamingSessionParamResponse`).
 #[allow(clippy::too_many_arguments)]
@@ -754,7 +768,11 @@ pub fn spawn_desktop_video_streamer(
     cfg.height = (cfg.height.max(240)) & !1;
     cfg.fps = cfg.fps.clamp(15, crate::refresh_rate::MAX_DESKTOP_FPS);
 
+    ACTIVE_DESKTOP_STREAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _stream_guard = DesktopStreamGuard;
+
     tokio::spawn(async move {
+        let _stream_guard = _stream_guard;
         let measuring = sender.benchmark_origin.is_some();
         let managed_target = vdisp_mgr.screencopy_target(&display_id);
         let niri_gpu = capture_source == CaptureSource::Auto
@@ -850,8 +868,9 @@ pub fn spawn_desktop_video_streamer(
         }
         #[cfg(native_desktop)]
         if matches!(capture_source, CaptureSource::Auto | CaptureSource::Screencopy)
-            && native_nvenc_device(cfg.device.as_deref()) && prefer_native_screencopy(cfg.backend) && !cfg.bit_depth_10
-            && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
+            && native_nvenc_device(cfg.device.as_deref()) && prefer_native_screencopy(cfg.backend)
+            && (!cfg.bit_depth_10 || (cfg!(desktop_color_shader) && cfg.codec == VideoCodecType::KH265))
+            && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265 | VideoCodecType::KAv1)
             && let Some(output) = screencopy_output.as_ref() {
             let name = output.clone();
             let transform = tokio::task::spawn_blocking(move || {
@@ -2142,8 +2161,10 @@ async fn run_gstreamer_pipewire_capture(
     let mut hdr_test_frame: Option<std::path::PathBuf> = None;
     #[cfg(native_desktop)]
     let try_native = native_nvenc_device(cfg.device.as_deref()) && native_desktop_requested()
-        && backend == EncoderBackend::Nvenc && !cfg.bit_depth_10 && (package_type.legacy_dynamic || !hdr_test_mode())
-        && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265)
+        && backend == EncoderBackend::Nvenc
+        && (!cfg.bit_depth_10 || (cfg!(desktop_color_shader) && cfg.codec == VideoCodecType::KH265))
+        && (package_type.legacy_dynamic || !hdr_test_mode())
+        && matches!(cfg.codec, VideoCodecType::KH264 | VideoCodecType::KH265 | VideoCodecType::KAv1)
         && physical_output.as_ref().is_some_and(|name| {
             super::backend::primary().output_transform(name).as_deref() == Some("Normal")
         }) && (cfg.codec != VideoCodecType::KH265 || cfg.width.is_multiple_of(32));

@@ -194,6 +194,7 @@ impl VrPriority {
 impl Drop for VrPriority {
     fn drop(&mut self) { VR_SESSIONS.fetch_sub(1, Ordering::Relaxed); }
 }
+pub(crate) fn vr_active() -> bool { VR_SESSIONS.load(Ordering::Relaxed) != 0 }
 
 pub(crate) struct Monitor { latest: Mutex<Option<GpuSample>> }
 type Registry = HashMap<[u8; 16], Weak<Monitor>>;

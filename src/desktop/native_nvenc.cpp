@@ -68,11 +68,11 @@ struct AdaConverter {
     Result (*stream_sync)(void*) = nullptr;
     Result (*download)(void*, DevicePtr, size_t) = nullptr;
 
-    // Graph is an optional, separately measured path: pinned host staging
-    // allows HtoDAsync and the conversion kernel to be captured together.
+    // Graph is a default-on pinned-host + CUDA Graph path with per-slot caching
+    // so alternating external NV12 slots avoid destroying/recreating graphs.
     void* pinned = nullptr;
-    void* graph = nullptr;
-    void* graph_exec = nullptr;
+    void* graph[2]{};
+    void* graph_exec[2]{};
     bool graph_enabled = false;
     size_t pinned_bytes = 0;
     struct GraphKey {
@@ -85,7 +85,8 @@ struct AdaConverter {
                 && h==b.h && sp==b.sp && dp==b.dp && rgb==b.rgb && inv==b.inv
                 && origin==b.origin && dx==b.dx && dy==b.dy && vector==b.vector;
         }
-    } graph_key{};
+    } graph_key[2]{};
+    bool graph_key_valid[2]{};
     Result (*host_alloc)(void**, size_t, unsigned) = nullptr;
     Result (*host_free)(void*) = nullptr;
     Result (*upload_async)(DevicePtr, const void*, size_t, void*) = nullptr;
@@ -96,10 +97,17 @@ struct AdaConverter {
     Result (*graph_destroy)(void*) = nullptr;
     Result (*exec_destroy)(void*) = nullptr;
 
+    void clear_graph_slot(uint32_t slot) {
+        if (slot >= 2) return;
+        if (graph_exec[slot] && exec_destroy) exec_destroy(graph_exec[slot]);
+        if (graph[slot] && graph_destroy) graph_destroy(graph[slot]);
+        graph_exec[slot] = nullptr;
+        graph[slot] = nullptr;
+        graph_key_valid[slot] = false;
+    }
     void clear_graph() {
-        if (graph_exec && exec_destroy) exec_destroy(graph_exec);
-        if (graph && graph_destroy) graph_destroy(graph);
-        graph_exec=nullptr; graph=nullptr;
+        clear_graph_slot(0);
+        clear_graph_slot(1);
     }
     void release_graph() {
         clear_graph();
@@ -108,10 +116,11 @@ struct AdaConverter {
     }
 
     void init_graph(void* lib, size_t bytes) {
-        const char* setting=std::getenv("PICO_DESKTOP_CUDA_GRAPH");
-        if (!setting || std::strcmp(setting,"1")!=0) return;
-        // Limit extra pinned system RAM per screen to 128 MiB.
-        if (!bytes || bytes>128u*1024u*1024u) return;
+        const char* setting = std::getenv("PICO_DESKTOP_CUDA_GRAPH");
+        if (setting && std::strcmp(setting, "0") == 0) return;
+        const bool explicit_on = setting && std::strcmp(setting, "1") == 0;
+        const size_t cap = explicit_on ? (128u * 1024u * 1024u) : (64u * 1024u * 1024u);
+        if (!bytes || bytes > cap) return;
         host_alloc=reinterpret_cast<decltype(host_alloc)>(::dlsym(lib,"cuMemHostAlloc"));
         host_free=reinterpret_cast<decltype(host_free)>(::dlsym(lib,"cuMemFreeHost"));
         upload_async=reinterpret_cast<decltype(upload_async)>(::dlsym(lib,"cuMemcpyHtoDAsync_v2"));
@@ -121,20 +130,21 @@ struct AdaConverter {
         graph_launch=reinterpret_cast<decltype(graph_launch)>(::dlsym(lib,"cuGraphLaunch"));
         graph_destroy=reinterpret_cast<decltype(graph_destroy)>(::dlsym(lib,"cuGraphDestroy"));
         exec_destroy=reinterpret_cast<decltype(exec_destroy)>(::dlsym(lib,"cuGraphExecDestroy"));
-        if (!host_alloc || !host_free || !upload_async || !begin_capture || !end_capture
-            || !instantiate || !graph_launch || !graph_destroy || !exec_destroy) return;
+        if (!host_alloc || !host_free || !upload_async) return;
         if (host_alloc(&pinned,bytes,0)!=0) return;
         pinned_bytes=bytes;
-        graph_enabled=true;
+        if (begin_capture && end_capture && instantiate && graph_launch && graph_destroy && exec_destroy) {
+            graph_enabled=true;
+        }
     }
 
-    // Build once for stable buffers and geometry, not once per frame.
+    // Build once per slot for stable buffers and geometry, not once per frame.
     // 0: unsupported graph setup, safe to use direct path; -1: submitted
     // graph failed, surface state cannot be trusted; 1: completed.
-    int run_graph(const uint8_t* pixels, size_t bytes, const GraphKey& key) {
-        if (!graph_enabled || bytes!=pinned_bytes) return 0;
-        if (!graph_exec || !(graph_key==key)) {
-            clear_graph();
+    int run_graph(const uint8_t* pixels, size_t bytes, const GraphKey& key, uint32_t slot) {
+        if (!graph_enabled || slot >= 2 || bytes!=pinned_bytes) return 0;
+        if (!graph_exec[slot] || !graph_key_valid[slot] || !(graph_key[slot]==key)) {
+            clear_graph_slot(slot);
             if (begin_capture(stream,2)!=0) { release_graph(); return 0; } // RELAXED
             const Result uploaded=upload_async(key.input,pinned,bytes,stream);
             auto input=key.input, output=key.output;
@@ -143,21 +153,32 @@ struct AdaConverter {
             void* args[]={&input,&output,&w,&coded,&h,&sp,&dp,&rgb,&inv,&origin,&dx,&dy};
             const Result launched=uploaded==0 ? launch(key.vector?kernel:affine_kernel,
                 (coded+127)/128,(h+7)/8,1,32,4,1,0,stream,args,nullptr) : uploaded;
-            const Result ended=end_capture(stream,&graph);
+            const Result ended=end_capture(stream,&graph[slot]);
             if (ended!=0) {
                 // EndCapture errors can indicate an invalidated capture;
                 // never submit direct work to a stream of uncertain state.
                 return -1;
             }
-            if (uploaded!=0 || launched!=0 || !graph || instantiate(&graph_exec,graph,0)!=0) {
+            if (uploaded!=0 || launched!=0 || !graph[slot] || instantiate(&graph_exec[slot],graph[slot],0)!=0) {
                 release_graph(); return 0;
             }
-            graph_key=key;
+            graph_key[slot]=key;
+            graph_key_valid[slot]=true;
         }
         std::memcpy(pinned,pixels,bytes);
-        const Result submitted=graph_launch(graph_exec,stream);
+        const Result submitted=graph_launch(graph_exec[slot],stream);
         const Result completed=stream_sync(stream);
         return submitted==0 && completed==0 ? 1 : -1;
+    }
+
+    // Prefer pinned HtoDAsync on `stream` so conversion kernel ordering avoids
+    // synchronizing the default stream.
+    bool upload_async_or_ready(DevicePtr dst, const uint8_t* pixels, size_t bytes) {
+        if (pinned && upload_async && bytes == pinned_bytes) {
+            std::memcpy(pinned, pixels, bytes);
+            return upload_async(dst, pinned, bytes, stream) == 0;
+        }
+        return upload_ready(dst, pixels, bytes);
     }
 
     void release() {
@@ -366,13 +387,13 @@ struct AdaConverter {
     int convert(void* lib, DevicePtr output, uint32_t coded_w, uint32_t h, uint32_t dst_pitch,
                 const uint8_t* pixels, size_t len, uint32_t active_w, uint32_t src_w, uint32_t src_h,
                 uint32_t src_pitch, uint32_t transform, uint32_t is_rgb, uint32_t invert_y,
-                bool allow_graph) {
+                uint32_t slot) {
         Affine map{};
         const uint32_t lw=(transform&1)?src_h:src_w, lh=(transform&1)?src_w:src_h;
         const bool scaled=lw!=active_w || lh!=h;
         if (!pixels || !active_w || !h || h % 2 || active_w % 4 ||
             coded_w % 4 || coded_w < active_w || dst_pitch < coded_w || dst_pitch % 4 ||
-            coded_w > 8192 || h > 8192 || is_rgb > 3 ||
+            coded_w > 8192 || h > 8192 || is_rgb > 3 || slot >= 2 ||
             !affine_map(src_w,src_h,lw,lh,src_pitch,transform,invert_y,map) ||
             uint64_t(src_pitch)*src_h > len) return 0;
         const size_t bytes = size_t(src_pitch) * src_h;
@@ -381,20 +402,18 @@ struct AdaConverter {
         // A runtime failure after launch is fatal to this native worker. Do not
         // reuse a potentially corrupted CUDA/Vulkan shared surface.
         // The scaled kernel retains direct submission; graph acceleration
-        // is only used for stable exact-size vector/affine conversions.
+        // is used for stable exact-size vector/affine conversions on both slots.
         if (scaled) {
-            if (!upload_ready(staging,pixels,bytes)) return -1;
+            if (!upload_async_or_ready(staging,pixels,bytes)) return -1;
             return run_scaled(staging,output,active_w,coded_w,h,src_pitch,dst_pitch,is_rgb,invert_y,map,lw,lh)?3:-1;
         }
         const bool vector_path=transform==0 && src_pitch%16==0;
         const GraphKey key{staging,output,active_w,coded_w,h,src_pitch,dst_pitch,is_rgb,invert_y,
                            map.origin,map.dx,map.dy,vector_path};
-        // Keep the first slot's graph cached. The second slot uses direct
-        // kernel submission, avoiding graph destruction/recreation on alternation.
-        const int graph_result=allow_graph?run_graph(pixels,bytes,key):0;
+        const int graph_result=run_graph(pixels,bytes,key,slot);
         if (graph_result<0) return -1;
         if (graph_result>0) return 2;
-        if (!upload_ready(staging,pixels,bytes)) return -1;
+        if (!upload_async_or_ready(staging,pixels,bytes)) return -1;
         return run(staging,output,active_w,coded_w,h,src_pitch,dst_pitch,is_rgb,invert_y,
                    map,vector_path) ? 1 : -1;
     }
@@ -435,14 +454,17 @@ int pico_nvenc_upload_rgb(void* ptr, const uint8_t* pixels, size_t len) noexcept
 
 void* pico_nvenc_open(const uint8_t* uuid, int fd, uint64_t allocation, uint64_t size,
                       uint32_t width, uint32_t height, uint32_t pitch, uint32_t fps,
-                      uint32_t codec, uint32_t kbps, uint32_t limited, char* error_out, size_t error_len) noexcept {
+                      uint32_t codec, uint32_t kbps, uint32_t limited,
+                      uint32_t bit_depth_10, uint32_t quality_tier,
+                      char* error_out, size_t error_len) noexcept {
     // The bridge always consumes the passed descriptor, including on failure.
     DesktopEncoder* d = nullptr;
     try {
         d = new DesktopEncoder;
         std::string error;
         if (d->encoder.Init(uuid, true, fd, allocation, size, width, height, fps,
-                            codec, kbps, &error, pitch, limited != 0)) return d;
+                            codec, kbps, &error, pitch, limited != 0, 0,
+                            NV_ENC_BUFFER_FORMAT_UNDEFINED, bit_depth_10 != 0, quality_tier)) return d;
         if (error_out && error_len) std::snprintf(error_out, error_len, "%s", error.c_str());
     } catch (...) {
         if (error_out && error_len) std::snprintf(error_out, error_len, "%s", "native encoder exception");
@@ -462,7 +484,7 @@ int pico_nvenc_ada_convert(void* ptr, const uint8_t* pixels, size_t len,
         auto* d = static_cast<DesktopEncoder*>(ptr);
         return d->encoder.WithDesktopCuda([&](void* lib, DevicePtr dst, uint32_t w, uint32_t h, uint32_t pitch) {
             return d->ada.convert(lib, dst, w, h, pitch, pixels, len, active_w, src_w, src_h,
-                                  src_pitch, transform, is_rgb, invert_y, slot==0);
+                                  src_pitch, transform, is_rgb, invert_y, slot);
         },slot==1);
     } catch (...) { return -1; }
 }

@@ -253,6 +253,10 @@ impl Capture {
         self.damage = enabled;
     }
 
+    pub(super) fn enable_ring(&mut self) {
+        self.ring_len = 2;
+    }
+
     #[cfg(native_qsv)]
     pub(super) fn next_slot(&self) -> usize {
         self.slot
@@ -382,9 +386,13 @@ impl Capture {
         }
         let spec = self.state.shm.context(crate::i18n::tr("compositor did not offer SHM capture", "合成器未提供共享内存采集"))?;
         if !matches!(&self.buffers[slot], Some(Buffer::Shm(b)) if b.spec == spec) {
-            self.buffers[slot] = Some(Buffer::Shm(self.make_shm(spec)?));
-            self.buffers[1 - slot] = None;
-            self.previous = false;
+            let same_mode = shm_same_mode(&self.buffers, spec);
+            let shm = self.make_shm(spec)?;
+            if !same_mode {
+                self.buffers[1 - slot] = None;
+                self.previous = false;
+            }
+            self.buffers[slot] = Some(Buffer::Shm(shm));
         }
         Ok(())
     }
@@ -431,19 +439,97 @@ impl Capture {
             .then(|| self.conn.as_fd())
     }
 
+    fn next_due(&self) -> Instant {
+        let upcoming_damage = self.damage && will_wait_for_damage(self.previous, self.followups);
+        if upcoming_damage
+            && let Some(guard) = native_vblank_guard(self.fps, self.output_refresh_mhz)
+            && let Some(ready_at) = self.last_ready
+        {
+            ready_at + guard
+        } else {
+            self.request_slot + self.interval
+        }
+    }
+
+    pub(super) fn next_copy_delay(&self) -> Option<Duration> {
+        (self.ring_len >= 2 && self.pending.is_none())
+            .then(|| self.next_due().saturating_duration_since(Instant::now()))
+    }
+
+    /// Start the next ring slot's screencopy while the caller is still
+    /// reading the previously returned slot (`buffers[1 - self.slot]`).
+    /// If the compositor advertises a changed format/size while the other
+    /// slot is borrowed, defer reallocation until `poll_ready`.
+    pub(super) fn kick_next_copy(&mut self) -> Result<()> {
+        if self.ring_len < 2 || self.pending.is_some() || Instant::now() < self.next_due() {
+            return Ok(());
+        }
+        self.state.shm = None;
+        self.state.dma = None;
+        self.state.enumerated = false;
+        self.state.ready = false;
+        self.state.failed = false;
+        self.state.inverted = false;
+        self.copied = false;
+        self.damage_copy = false;
+        self.state.damage_rect = None;
+        self.state.invalid_damage = false;
+        let prefetched = self.prefetched.is_some();
+        self.pending = self.prefetched.take().or_else(|| {
+            Some(self.manager.capture_output(1, &self.output, &self.queue.handle(), ()))
+        });
+        self.pending_since = Instant::now();
+        self.request_slot = advance_slot(self.request_slot, self.interval, self.pending_since);
+        if prefetched {
+            self.read_prefetched()?;
+        } else {
+            self.dispatch(1)?;
+        }
+        if !self.state.enumerated && !self.state.failed {
+            self.dispatch(1)?;
+        }
+        if self.state.failed {
+            bail!("{}", crate::i18n::tr("compositor rejected screencopy frame", "合成器拒绝屏幕采集帧"));
+        }
+        if !self.copied && self.state.enumerated {
+            let borrowed = &self.buffers[1 - self.slot];
+            let compatible = if let Some(spec) = self.state.dma
+                && self.device.is_some()
+                && match spec.fourcc {
+                    gbm::DRM_FORMAT_XRGB8888 | gbm::DRM_FORMAT_ARGB8888 => self.linear_bgra,
+                    gbm::DRM_FORMAT_XBGR8888 | gbm::DRM_FORMAT_ABGR8888 => self.linear_rgba,
+                    _ => false,
+                }
+            {
+                matches!(borrowed, Some(Buffer::Dma(d)) if d.spec == spec)
+            } else if let Some(spec) = self.state.shm {
+                matches!(borrowed, Some(Buffer::Shm(s)) if s.spec == spec)
+            } else {
+                false
+            };
+            if !compatible {
+                return Ok(());
+            }
+            self.select_buffer()?;
+            let pending = self.pending.as_ref().unwrap();
+            let buffer = self.buffers[self.slot].as_ref().unwrap().wl();
+            self.damage_copy = self.damage && wait_for_damage(self.previous, &mut self.followups);
+            if self.damage_copy {
+                pending.copy_with_damage(buffer);
+            } else {
+                pending.copy(buffer);
+            }
+            self.copied = true;
+            self.conn.flush()?;
+        }
+        Ok(())
+    }
+
     fn poll_ready(&mut self, timeout: i32) -> Result<bool> {
         let deadline = Instant::now() + Duration::from_millis(timeout.max(0) as u64);
         let mut prefetched = false;
         if self.pending.is_none() {
-            let upcoming_damage = self.damage && will_wait_for_damage(self.previous, self.followups);
-            let due = if upcoming_damage
-                && let Some(guard) = native_vblank_guard(self.fps, self.output_refresh_mhz)
-                && let Some(ready_at) = self.last_ready
-            {
-                ready_at + guard
-            } else {
-                self.request_slot + self.interval
-            };
+            let due = self.next_due();
             let now = Instant::now();
             let delay = due.saturating_duration_since(now);
             if !delay.is_zero() {
@@ -541,7 +627,9 @@ impl Capture {
 
     pub(super) fn next_with_timeout(&mut self, out: &mut PwFrame, timeout:i32) -> Result<bool> {
         if !self.poll_ready(timeout)? { return Ok(false); }
-        *out = match self.buffers[0].as_ref().context(crate::i18n::tr("ready without buffer", "采集帧已就绪但没有缓冲区"))? {
+        let ready_slot = self.slot;
+        self.slot = advance_ring_slot(self.slot, self.ring_len);
+        *out = match self.buffers[ready_slot].as_ref().context(crate::i18n::tr("ready without buffer", "采集帧已就绪但没有缓冲区"))? {
             Buffer::Shm(b) => PwFrame { pixels: b.ptr.cast(), len: b.len, width: b.spec.width, height: b.spec.height,
                 stride: b.spec.stride, fourcc: fourcc(b.spec.format).unwrap(), modifier: 0, offset: 0, fd: -1, damage: 1 },
             Buffer::Dma(b) => PwFrame { pixels: std::ptr::null(), len: 0, width: b.spec.width, height: b.spec.height,
@@ -562,9 +650,26 @@ impl Drop for Capture {
     }
 }
 
+fn shm_same_mode(buffers: &[Option<Buffer>; 2], spec: ShmSpec) -> bool {
+    buffers.iter().any(|b| matches!(b, Some(Buffer::Shm(s)) if s.spec == spec))
+}
+
+fn advance_ring_slot(slot: usize, ring_len: usize) -> usize {
+    (slot + 1) % ring_len.max(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ring_slot_alternates_when_double_buffered_and_stays_zero_when_single() {
+        assert_eq!(advance_ring_slot(0, 1), 0);
+        assert_eq!(advance_ring_slot(0, 2), 1);
+        assert_eq!(advance_ring_slot(1, 2), 0);
+        let empty: [Option<Buffer>; 2] = [None, None];
+        let spec = ShmSpec { width: 1920, height: 1080, stride: 7680, format: wl_shm::Format::Xrgb8888 };
+        assert!(!shm_same_mode(&empty, spec));
+    }
     #[test]
     fn isolated_edits_get_bounded_fresh_followups() {
         let mut remaining = Some(0);

@@ -96,7 +96,8 @@ public:
               uint32_t eye_w, uint32_t eye_h, uint32_t fps,
               uint32_t codec, uint32_t per_eye_bitrate_kbps,
               std::string* err_out = nullptr, uint32_t desktop_pitch = 0, bool desktop_limited = false, uint32_t stereo_nv12_pitch = 0,
-              NV_ENC_BUFFER_FORMAT packed = NV_ENC_BUFFER_FORMAT_UNDEFINED) {
+              NV_ENC_BUFFER_FORMAT packed = NV_ENC_BUFFER_FORMAT_UNDEFINED,
+              bool desktop_10bit = false, uint32_t desktop_quality_tier = 0) {
         Shutdown();
         desktop_rgb_ = packed;
         if (packed && ((packed != NV_ENC_BUFFER_FORMAT_ARGB && packed != NV_ENC_BUFFER_FORMAT_ABGR) ||
@@ -106,6 +107,9 @@ public:
             desktop_pitch < eye_w * 4 || desktop_pitch > 65536 || desktop_pitch % 4)) return false;
         desktop_pitch_ = desktop_pitch;
         desktop_limited_ = desktop_pitch != 0 && desktop_limited;
+        desktop_10bit_ = desktop_pitch_ != 0 && !desktop_rgb_ && desktop_10bit &&
+                         (codec == kCodecH265 || codec == kCodecAv1);
+        desktop_quality_tier_ = desktop_pitch_ ? desktop_quality_tier : 0u;
         stereo_nv12_pitch_ = desktop_pitch ? 0u : stereo_nv12_pitch;
         if (stereo_nv12_pitch_ && ((eye_w | eye_h | stereo_nv12_pitch_) & 1u || stereo_nv12_pitch_ < eye_w)) return false;
 
@@ -208,10 +212,6 @@ public:
         if (buf_size < eye_stride_bytes * session_count) {
             PopCtx();
             return fail("external buffer smaller than encoder input");
-        }
-        if (desktop_pitch_ && !desktop_counted_) {
-            DesktopSessionCount().fetch_add(1, std::memory_order_relaxed);
-            desktop_counted_ = true;
         }
 
         for (int eye = 0; eye < session_count; ++eye) {
@@ -565,16 +565,14 @@ public:
             }
             cu_ctx_ = nullptr;
         }
-        if (desktop_counted_) {
-            DesktopSessionCount().fetch_sub(1, std::memory_order_relaxed);
-            desktop_counted_ = false;
-        }
         ready_ = false;
         width_ = 0;
         height_ = 0;
         fps_ = 0;
         codec_ = 0;
         bitrate_kbps_ = 0;
+        desktop_10bit_ = false;
+        desktop_quality_tier_ = 0;
     }
 
 private:
@@ -584,7 +582,8 @@ private:
         reg.resourceType=NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
         reg.width=width_;reg.height=height_;reg.pitch=desktop_pitch_;
         reg.resourceToRegister=reinterpret_cast<void*>(snapshot_ptr_);
-        reg.bufferFormat=NV_ENC_BUFFER_FORMAT_NV12;reg.bufferUsage=NV_ENC_INPUT_IMAGE;
+        reg.bufferFormat=desktop_10bit_ ? NV_ENC_BUFFER_FORMAT_YUV420_10BIT : NV_ENC_BUFFER_FORMAT_NV12;
+        reg.bufferUsage=NV_ENC_INPUT_IMAGE;
         if(nv_fns_.nvEncRegisterResource(eyes_[0].encoder,&reg)!=NV_ENC_SUCCESS)return false;
         snapshot_registered_=reg.registeredResource;
         return true;
@@ -765,16 +764,15 @@ private:
         }
         // P1 + ULTRA_LOW_LATENCY finishes 2x 1600x1600 HEVC eyes in ~3.8 ms (rock-solid 90.0 FPS);
         // P4 + Spatial AQ took ~9.7 ms for 2 eyes, blowing the 11.1 ms 90 Hz budget and dropping to 84 FPS.
-        // For desktop streams, default to P1 on high-FPS (>60 Hz) or multi-display workloads and
-        // P2 on single <=60 Hz desktops; PICO_DESKTOP_NVENC_PRESET overrides explicitly (p1/p2/p3/p4).
+        // For desktop streams, caller passes deterministic desktop_quality_tier_ (0 = speed/multi/high-fps/VR,
+        // >=1 = quality single <=60 Hz desktop). PICO_DESKTOP_NVENC_PRESET overrides explicitly (p1/p2/p3/p4).
         // Never affect the SteamVR preset.
         const uint32_t safe_fps = fps > 0 ? fps : 90;
         GUID preset_guid = NV_ENC_PRESET_P1_GUID;
         if (desktop_pitch_) {
-            const uint32_t active_desktops = DesktopSessionCount().load(std::memory_order_relaxed);
-            preset_guid = (safe_fps > 60u || active_desktops > 1u)
-                ? NV_ENC_PRESET_P1_GUID
-                : NV_ENC_PRESET_P2_GUID;
+            preset_guid = (desktop_quality_tier_ >= 1u)
+                ? NV_ENC_PRESET_P2_GUID
+                : NV_ENC_PRESET_P1_GUID;
             const char* preset = std::getenv("PICO_DESKTOP_NVENC_PRESET");
             if (preset) {
                 if (std::strcmp(preset, "p1") == 0 || std::strcmp(preset, "P1") == 0) preset_guid = NV_ENC_PRESET_P1_GUID;
@@ -800,9 +798,9 @@ private:
 
         NV_ENC_CONFIG enc_cfg = preset_cfg.presetCfg;
         enc_cfg.version = NV_ENC_CONFIG_VER;
-        // 4s GOP (on-demand force-IDR handles packet loss instantly) + 2-frame VBV prevents
-        // 1 Hz IDR QP pulsing/blurring on detailed VR floors while keeping latency < 1 frame.
-        enc_cfg.gopLength = safe_fps * 4u;
+        // Desktop uses a 10s GOP so Rust IdrCadence controls 4s (degraded) vs 10s+ (healthy)
+        // periodic forced IDRs; VR keeps 4s GOP.
+        enc_cfg.gopLength = desktop_pitch_ ? safe_fps * 10u : safe_fps * 4u;
         enc_cfg.frameIntervalP = 1; // zero B-frames (I/P only -> zero reordering latency)
         enc_cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
         enc_cfg.rcParams.averageBitRate = bitrate_kbps * 1000u;
@@ -814,11 +812,22 @@ private:
         if (desktop_pitch_) {
             enc_cfg.rcParams.enableLookahead = 0;
             enc_cfg.rcParams.lookaheadDepth = 0;
-            const char* aq = std::getenv("PICO_DESKTOP_NVENC_AQ");
-            const bool want_aq = aq && std::strcmp(aq, "1") == 0;
+            bool want_aq = (desktop_quality_tier_ >= 1u);
+            if (const char* aq = std::getenv("PICO_DESKTOP_NVENC_AQ")) {
+                want_aq = std::strcmp(aq, "0") != 0;
+            }
             enc_cfg.rcParams.enableAQ = want_aq ? 1 : 0;
             enc_cfg.rcParams.aqStrength = want_aq ? 6 : 0;
             enc_cfg.rcParams.enableTemporalAQ = 0;
+            NV_ENC_MULTI_PASS multi_pass = (desktop_quality_tier_ >= 1u)
+                ? NV_ENC_TWO_PASS_QUARTER_RESOLUTION
+                : NV_ENC_MULTI_PASS_DISABLED;
+            if (const char* mp = std::getenv("PICO_DESKTOP_NVENC_MULTIPASS")) {
+                if (std::strcmp(mp, "0") == 0) multi_pass = NV_ENC_MULTI_PASS_DISABLED;
+                else if (std::strcmp(mp, "quarter") == 0) multi_pass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
+                else if (std::strcmp(mp, "full") == 0) multi_pass = NV_ENC_TWO_PASS_FULL_RESOLUTION;
+            }
+            enc_cfg.rcParams.multiPass = multi_pass;
         }
 
         if (codec == kCodecH264) {
@@ -834,12 +843,12 @@ private:
             enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.videoSignalTypePresentFlag = 1;
             enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.videoFullRangeFlag = desktop_limited_ ? 0 : 1;
         } else if (codec == kCodecH265) {
-            enc_cfg.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
+            enc_cfg.profileGUID = desktop_10bit_ ? NV_ENC_HEVC_PROFILE_MAIN10_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
             enc_cfg.encodeCodecConfig.hevcConfig.idrPeriod = enc_cfg.gopLength;
             enc_cfg.encodeCodecConfig.hevcConfig.repeatSPSPPS = 1;
             if (desktop_pitch_) enc_cfg.encodeCodecConfig.hevcConfig.enableFillerDataInsertion = 0;
             enc_cfg.encodeCodecConfig.hevcConfig.chromaFormatIDC = 1; // YUV 4:2:0
-            enc_cfg.encodeCodecConfig.hevcConfig.pixelBitDepthMinus8 = 0; // 8-bit
+            enc_cfg.encodeCodecConfig.hevcConfig.pixelBitDepthMinus8 = desktop_10bit_ ? 2 : 0;
             enc_cfg.encodeCodecConfig.hevcConfig.hevcVUIParameters.colourDescriptionPresentFlag = 1;
             enc_cfg.encodeCodecConfig.hevcConfig.hevcVUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
             enc_cfg.encodeCodecConfig.hevcConfig.hevcVUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
@@ -851,8 +860,15 @@ private:
             enc_cfg.encodeCodecConfig.av1Config.idrPeriod = enc_cfg.gopLength;
             enc_cfg.encodeCodecConfig.av1Config.repeatSeqHdr = 1;
             enc_cfg.encodeCodecConfig.av1Config.chromaFormatIDC = 1;
-            enc_cfg.encodeCodecConfig.av1Config.inputPixelBitDepthMinus8 = 0;
-            enc_cfg.encodeCodecConfig.av1Config.pixelBitDepthMinus8 = 0;
+            enc_cfg.encodeCodecConfig.av1Config.inputPixelBitDepthMinus8 = desktop_10bit_ ? 2 : 0;
+            enc_cfg.encodeCodecConfig.av1Config.pixelBitDepthMinus8 = desktop_10bit_ ? 2 : 0;
+            if (desktop_pitch_) {
+                enc_cfg.encodeCodecConfig.av1Config.enableBitstreamPadding = 0;
+                enc_cfg.encodeCodecConfig.av1Config.colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+                enc_cfg.encodeCodecConfig.av1Config.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+                enc_cfg.encodeCodecConfig.av1Config.matrixCoefficients = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+                enc_cfg.encodeCodecConfig.av1Config.colorRange = desktop_limited_ ? 0 : 1;
+            }
         }
 
         NV_ENC_INITIALIZE_PARAMS init_params{};
@@ -887,6 +903,10 @@ private:
             s.init_params.splitEncodeMode = NV_ENC_SPLIT_AUTO_MODE;
             st = nv_fns_.nvEncInitializeEncoder(s.encoder, &s.init_params);
         }
+        if (st != NV_ENC_SUCCESS && s.enc_cfg.rcParams.multiPass != NV_ENC_MULTI_PASS_DISABLED) {
+            s.enc_cfg.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
+            st = nv_fns_.nvEncInitializeEncoder(s.encoder, &s.init_params);
+        }
         if (st != NV_ENC_SUCCESS) {
             if (err_out) {
                 char buf[96];
@@ -904,7 +924,10 @@ private:
         reg.height = h;
         reg.pitch = desktop_pitch_ ? desktop_pitch_ : (stereo_nv12_pitch_ ? stereo_nv12_pitch_ : w * 4u);
         reg.resourceToRegister = reinterpret_cast<void*>(eye_ptr);
-        reg.bufferFormat = desktop_rgb_ ? desktop_rgb_ : (desktop_pitch_ || stereo_nv12_pitch_) ? NV_ENC_BUFFER_FORMAT_NV12 : NV_ENC_BUFFER_FORMAT_ABGR;
+        reg.bufferFormat = desktop_rgb_ ? desktop_rgb_
+            : (desktop_pitch_ && desktop_10bit_) ? NV_ENC_BUFFER_FORMAT_YUV420_10BIT
+            : (desktop_pitch_ || stereo_nv12_pitch_) ? NV_ENC_BUFFER_FORMAT_NV12
+            : NV_ENC_BUFFER_FORMAT_ABGR;
         reg.bufferUsage = NV_ENC_INPUT_IMAGE;
         st = nv_fns_.nvEncRegisterResource(s.encoder, &reg);
         if (st != NV_ENC_SUCCESS) {
@@ -984,13 +1007,9 @@ private:
     NV_ENCODE_API_FUNCTION_LIST nv_fns_{};
     EyeSession eyes_[2]{};
 
-    static std::atomic<uint32_t>& DesktopSessionCount() {
-        static std::atomic<uint32_t> count{0};
-        return count;
-    }
-
     bool ready_ = false;
-    bool desktop_counted_ = false;
+    bool desktop_10bit_ = false;
+    uint32_t desktop_quality_tier_ = 0;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     uint32_t fps_ = 0;
