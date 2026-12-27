@@ -1048,7 +1048,7 @@ fn wait_for_idle(
         match rt.block_on(wait_idle(fd, idle_stop, keyframe, remaining, || {
             channel.load(Ordering::Acquire) != ch
                 || sender
-                    .video_network_feedback(&[ch])
+                    .desktop_feedback(ch, false)
                     .is_some_and(|f| f.needs_idr)
         })) {
             Ok(force) => *need_idr |= force,
@@ -1459,7 +1459,7 @@ fn stream(
             if keyframe.try_recv().is_ok() {
                 need_idr = true;
             }
-            let feedback = sender.video_network_feedback(&[ch]);
+            let feedback = sender.desktop_feedback(ch, false);
             if let Some(f) = feedback {
                 stats.writer_queue_max_us = stats.writer_queue_max_us.max(f.queue_age_us);
                 need_idr |= f.needs_idr;

@@ -1046,6 +1046,18 @@ impl PeerSender {
         }
     }
 
+    // Per-frame checks do not consume audio pressure. Only sample the speaker
+    // queue on ABR ticks; still read the live IDR gate before submission.
+    pub(crate) fn desktop_feedback(&self, ch: u8, abr_tick: bool) -> Option<VideoNetworkFeedback> {
+        if abr_tick {
+            return self.video_network_feedback(&[ch]);
+        }
+        match &self.video_tx {
+            VideoTx::Managed(q) => Some(q.feedback(&[ch])),
+            _ => None,
+        }
+    }
+
     pub(crate) fn video_network_feedback(&self, channels: &[u8]) -> Option<VideoNetworkFeedback> {
         match &self.video_tx {
             VideoTx::Managed(q) => {

@@ -777,7 +777,7 @@ impl Worker {
             // screencopy buffer stays owned by the capture object until consumed.
             let channel_before = self.channel.load(Ordering::Relaxed);
             let pending_before = dirty && !in_flight && channel_before != 0
-                && self.sender.video_network_feedback(&[channel_before])
+                && self.sender.desktop_feedback(channel_before, false)
                 .is_some_and(|f| f.pending_frames > 0);
             // Warm one frame, then wait for the actual media channel. Avoid
             // hammering the compositor/GPU while negotiation is pending.
@@ -1128,7 +1128,8 @@ impl Worker {
             if self.force.swap(false, Ordering::AcqRel) { need_idr = true; }
             // Check the actual per-channel queue before NVENC creates a reference.
             // Keep the most recent converted image, and let the previous AU drain.
-            let feedback = if channel != 0 { self.sender.video_network_feedback(&[channel]) } else { None };
+            let abr_tick = channel != 0 && last_abr.elapsed() >= Duration::from_millis(250);
+            let feedback = if channel != 0 { self.sender.desktop_feedback(channel, abr_tick) } else { None };
             if let Some(f) = feedback {
                 if f.needs_idr || f.dropped > last_channel_feedback {
                     need_idr = true;
@@ -1136,7 +1137,7 @@ impl Worker {
                 }
                 last_channel_feedback = f.dropped;
             }
-            if channel != 0 && last_abr.elapsed() >= Duration::from_millis(250) {
+            if abr_tick {
                 last_abr = Instant::now();
                 if let Some(feedback) = feedback {
                     let previous = abr.current;

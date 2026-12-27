@@ -47,13 +47,14 @@ impl DesktopAbrState {
             return (self.abr.current, false, false);
         }
         let mut rate_changed = false;
-        let feedback = sender.video_network_feedback(&[ch]);
+        let abr_tick = self.last_abr.elapsed() >= Duration::from_millis(250);
+        let feedback = sender.desktop_feedback(ch, abr_tick);
         if let Some(f) = feedback {
             if f.needs_idr || f.dropped > self.last_dropped {
                 *need_idr = true;
             }
             self.last_dropped = f.dropped;
-            if self.last_abr.elapsed() >= Duration::from_millis(250) {
+            if abr_tick {
                 let now = Instant::now();
                 self.last_abr = now;
                 let next = if self.enabled {
