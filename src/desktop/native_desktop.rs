@@ -57,6 +57,10 @@ unsafe extern "C" {
     fn pico_nvenc_ada_convert(p: *mut c_void, pixels: *const u8, len: usize,
         active_w: u32, src_w: u32, src_h: u32, src_pitch: u32, transform: u32,
         is_rgb: u32, invert_y: u32, slot:u32) -> i32;
+    #[cfg(test)]
+    fn pico_nvenc_ada_convert_dmabuf(p: *mut c_void, dmabuf_fd: i32, dmabuf_len: usize, offset: u32,
+        active_w: u32, src_w: u32, src_h: u32, src_pitch: u32, transform: u32,
+        is_rgb: u32, invert_y: u32, slot: u32) -> i32;
     fn pico_nvenc_bitrate(p: *mut c_void, kbps: u32) -> i32;
     fn pico_nvenc_intra_refresh_active(p: *mut c_void) -> i32;
     fn pico_nvenc_temporal_aq_active(p: *mut c_void) -> i32;
@@ -1646,6 +1650,65 @@ mod live_bench_tests {
         assert!(!gdr_suppresses_periodic_idr(true, false));
         assert!(!gdr_suppresses_periodic_idr(false, true));
         assert!(!gdr_suppresses_periodic_idr(false, false));
+    }
+
+    #[test]
+    #[ignore = "verifies Ada SM 8.9 PTX linear DMA-BUF conversion on RTX 4070"]
+    fn live_nvenc_ada_ptx_dmabuf_rtx4070() -> Result<()> {
+        use super::super::gbm::{DRM_FORMAT_XRGB8888, GbmDevice};
+        use std::os::fd::AsRawFd;
+        let ctx = VulkanNv12Context::shared_nvidia(None)?;
+        let (width, height, fps) = (1920u32, 1080u32, 60u32);
+        let pad = (32 - (width % 32)) % 32;
+        let (vk, fd) = VulkanNv12Stream::new_with_format(ctx.clone(), width, height, pad, false)?;
+        let mut error = [0 as std::ffi::c_char; 512];
+        let enc = Encoder(unsafe {
+            pico_nvenc_open(
+                ctx.device_uuid.as_ptr(),
+                fd.into_raw_fd(),
+                vk.mem_alloc_size,
+                vk.buf_size,
+                vk.padded_w,
+                vk.dst_h,
+                vk.y_stride,
+                fps,
+                2,
+                20_000,
+                0,
+                0,
+                0,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        });
+        anyhow::ensure!(!enc.0.is_null(), "pico_nvenc_open failed");
+        // Prefer Intel renderD128 linear DMA-BUF (real hybrid cross-GPU path); fall back to NVIDIA.
+        let gbm = GbmDevice::open_path("/dev/dri/renderD128")
+            .or_else(|_| GbmDevice::open_path("/dev/dri/renderD129"))?;
+        let bo = gbm.alloc_linear(width, height, DRM_FORMAT_XRGB8888)?;
+        let dmabuf_len = (bo.offset as usize) + (bo.stride as usize) * (height as usize);
+        let rc = unsafe {
+            pico_nvenc_ada_convert_dmabuf(
+                enc.0,
+                bo.fd.as_raw_fd(),
+                dmabuf_len,
+                bo.offset,
+                width,
+                width,
+                height,
+                bo.stride,
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+        anyhow::ensure!(rc >= 0, "pico_nvenc_ada_convert_dmabuf fault rc={rc}");
+        let pkg = crate::session::ServerConfig::default().media_package(None);
+        let (pkt, kf) = encode_nvenc_slot(enc.0, 0, true, pkg, 0, VideoCodecType::KH265)?;
+        anyhow::ensure!(kf && !pkt.is_empty(), "expected valid IDR after Ada PTX DMA-BUF convert");
+        eprintln!("Ada SM 8.9 PTX linear DMA-BUF: rc={rc} idr_bytes={}", pkt.len());
+        Ok(())
     }
 
     #[test]

@@ -2,6 +2,11 @@
 #include <new>
 #include <algorithm>
 #include <cmath>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#if __has_include(<linux/dma-buf.h>)
+#include <linux/dma-buf.h>
+#endif
 
 namespace {
 using DevicePtr = pico_nvenc::CUdeviceptr;
@@ -486,6 +491,45 @@ int pico_nvenc_ada_convert(void* ptr, const uint8_t* pixels, size_t len,
             return d->ada.convert(lib, dst, w, h, pitch, pixels, len, active_w, src_w, src_h,
                                   src_pitch, transform, is_rgb, invert_y, slot);
         },slot==1);
+    } catch (...) { return -1; }
+}
+// Direct linear DMA-BUF -> Ada SM 8.9 PTX / CUDA Graph converter (zero intermediate CPU copy).
+int pico_nvenc_ada_convert_dmabuf(void* ptr, int dmabuf_fd, size_t dmabuf_len, uint32_t offset,
+                                  uint32_t active_w, uint32_t src_w, uint32_t src_h,
+                                  uint32_t src_pitch, uint32_t transform, uint32_t is_rgb,
+                                  uint32_t invert_y, uint32_t slot) noexcept {
+    try {
+        if (!ptr || dmabuf_fd < 0 || slot > 1 || dmabuf_len == 0 || offset >= dmabuf_len) return -1;
+        const size_t min_len = static_cast<size_t>(offset) + static_cast<size_t>(src_pitch) * src_h;
+        if (dmabuf_len < min_len) return -1;
+#if __has_include(<linux/dma-buf.h>)
+        struct dma_buf_sync sync_start{};
+        sync_start.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
+        (void)::ioctl(dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync_start);
+#endif
+        void* mapped = ::mmap(nullptr, dmabuf_len, PROT_READ, MAP_SHARED, dmabuf_fd, 0);
+        if (mapped == MAP_FAILED) {
+#if __has_include(<linux/dma-buf.h>)
+            struct dma_buf_sync sync_end{};
+            sync_end.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+            (void)::ioctl(dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync_end);
+#endif
+            return 0; // fall back cleanly to Vulkan DMA-BUF import
+        }
+        auto* d = static_cast<DesktopEncoder*>(ptr);
+        const uint8_t* pixels = static_cast<const uint8_t*>(mapped) + offset;
+        const size_t avail = dmabuf_len - offset;
+        const int rc = d->encoder.WithDesktopCuda([&](void* lib, DevicePtr dst, uint32_t w, uint32_t h, uint32_t pitch) {
+            return d->ada.convert(lib, dst, w, h, pitch, pixels, avail, active_w, src_w, src_h,
+                                  src_pitch, transform, is_rgb, invert_y, slot);
+        }, slot == 1);
+        ::munmap(mapped, dmabuf_len);
+#if __has_include(<linux/dma-buf.h>)
+        struct dma_buf_sync sync_end{};
+        sync_end.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+        (void)::ioctl(dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync_end);
+#endif
+        return rc;
     } catch (...) { return -1; }
 }
 int pico_nvenc_bitrate(void* ptr, uint32_t kbps) noexcept {
