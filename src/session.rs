@@ -1277,6 +1277,7 @@ pub struct PeerSession {
     /// The exact negotiated coded dimensions/codec, not the SteamVR render target.
     vr_video_codec_config: Option<VideoCodecConfig>,
     video_sample: Option<(Instant, HashMap<Vec<u8>, (u8,u64,u64)>)>,
+    modern_panel_wire_sent_at: Option<Instant>,
     vr_event_channel: Option<u8>,
     connection_id: String,
     hmd_device_info: Option<DeviceInfo>,
@@ -1411,6 +1412,7 @@ impl PeerSession {
             vr_video_stream_ids: Vec::new(),
             vr_video_codec_config: None,
             video_sample: None,
+            modern_panel_wire_sent_at: None,
             vr_event_channel: None,
             connection_id: Uuid::new_v4().to_string(),
             hmd_device_info: None,
@@ -1780,8 +1782,12 @@ impl PeerSession {
         if !self.app_connected || (self.active_vr.is_none() && self.active_desktop.is_empty()) {
             self.video_sample = None;
             self.session_gpu_monitor = None;
+            self.modern_panel_wire_sent_at = None;
             self.record_telemetry(|st| { st.host_stream_telemetry = None; st.host_gpu_telemetry = None; });
             return Ok(());
+        }
+        if self.active_vr.is_none() {
+            self.modern_panel_wire_sent_at = None;
         }
         if self.session_gpu_monitor.is_none() && crate::desktop::nvidia_budget::latest_unique().is_none() {
             self.session_gpu_monitor = crate::desktop::nvidia_budget::Monitor::for_sole_nvidia_gpu();
@@ -1794,74 +1800,101 @@ impl PeerSession {
             let (frames, bytes) = self.sender.video_counts(ch);
             Some((id.clone(), (ch,frames,bytes)))
         }).collect();
-        let Some((previous_at, previous)) = self.video_sample.replace((now,current.clone())) else { return Ok(()); };
-        let seconds = now.saturating_duration_since(previous_at).as_secs_f64();
-        if seconds < 0.25 || seconds > 5.0 { return Ok(()); }
         let mut reports = Vec::new();
-        for (id,(ch,frames,bytes)) in current {
-            let Some(&(old_ch,old_frames,old_bytes)) = previous.get(&id) else { continue; };
-            if old_ch != ch { continue; }
-            let (fps,kbps) = sampled_video_rate(old_frames,old_bytes,frames,bytes,seconds);
-            let (description, codec) = if let Some((name, stream)) = self.desktop_video_streams.iter().find(|(_,v)| v.stream_id == id) {
-                (format!("Desktop {name}"), stream.video_codec_config.as_ref())
-            } else if let Some(i) = self.vr_video_stream_ids.iter().position(|v| v == &id) {
-                (format!("VR eye {}", i + 1), self.vr_video_codec_config.as_ref())
-            } else {
-                (format!("Video channel {ch}"), None)
-            };
-            let mut report = VideoStreamStatisticData { description: description.into_bytes(), frame_rate: fps, bitrate_kbps: kbps, ..Default::default() };
-            let encode_us = self.sender.desktop_encode_us(ch);
-            if encode_us > 0 {
-                report.encode_time_cost = encode_us.div_ceil(1000) as i64;
+        if let Some((previous_at, previous)) = self.video_sample.replace((now,current.clone())) {
+            let seconds = now.saturating_duration_since(previous_at).as_secs_f64();
+            if (0.25..=5.0).contains(&seconds) {
+                for (id,(ch,frames,bytes)) in current {
+                    let Some(&(old_ch,old_frames,old_bytes)) = previous.get(&id) else { continue; };
+                    if old_ch != ch { continue; }
+                    let (fps,kbps) = sampled_video_rate(old_frames,old_bytes,frames,bytes,seconds);
+                    let (description, codec) = if let Some((name, stream)) = self.desktop_video_streams.iter().find(|(_,v)| v.stream_id == id) {
+                        (format!("Desktop {name}"), stream.video_codec_config.as_ref())
+                    } else if let Some(i) = self.vr_video_stream_ids.iter().position(|v| v == &id) {
+                        (format!("VR eye {}", i + 1), self.vr_video_codec_config.as_ref())
+                    } else {
+                        (format!("Video channel {ch}"), None)
+                    };
+                    let mut report = VideoStreamStatisticData { description: description.into_bytes(), frame_rate: fps, bitrate_kbps: kbps, ..Default::default() };
+                    let encode_us = self.sender.desktop_encode_us(ch);
+                    if encode_us > 0 {
+                        report.encode_time_cost = encode_us.div_ceil(1000) as i64;
+                    }
+                    let transport_ms = self
+                        .sender
+                        .video_network_feedback(&[ch])
+                        .and_then(|f| (f.link.rtt_us > 0).then(|| (f.link.rtt_us / 2).div_ceil(1000) as i64))
+                        .or_else(|| {
+                            self.sender
+                                .usb_video_feedback()
+                                .and_then(|f| (f.last_write_us > 0).then(|| f.last_write_us.div_ceil(1000) as i64))
+                        })
+                        .unwrap_or(0);
+                    if transport_ms > 0 {
+                        report.transport_delay = transport_ms;
+                    }
+                    if report.encode_time_cost > 0 || report.transport_delay > 0 {
+                        report.total_delay = report.encode_time_cost + report.transport_delay;
+                    }
+                    apply_stream_codec_statistics(&mut report, codec);
+                    reports.push(report);
+                }
+                reports.sort_by(|a,b| a.description.cmp(&b.description));
             }
-            let transport_ms = self
-                .sender
-                .video_network_feedback(&[ch])
-                .and_then(|f| (f.link.rtt_us > 0).then(|| (f.link.rtt_us / 2).div_ceil(1000) as i64))
-                .or_else(|| {
-                    self.sender
-                        .usb_video_feedback()
-                        .and_then(|f| (f.last_write_us > 0).then(|| f.last_write_us.div_ceil(1000) as i64))
-                })
-                .unwrap_or(0);
-            if transport_ms > 0 {
-                report.transport_delay = transport_ms;
-            }
-            if report.encode_time_cost > 0 || report.transport_delay > 0 {
-                report.total_delay = report.encode_time_cost + report.transport_delay;
-            }
-            apply_stream_codec_statistics(&mut report, codec);
-            reports.push(report);
         }
-        reports.sort_by(|a,b| a.description.cmp(&b.description));
-        if reports.is_empty() { return Ok(()); }
+        let wired = self.sender.is_usb() || crate::transport::lan::is_wired(self.sender.local_addr());
+        let ac_power = host_ac_power_connected();
         let mut devices = desktop_encoders.iter().filter_map(|e| e.device.label.as_deref()).collect::<Vec<_>>();
         devices.sort_unstable();
         devices.dedup();
         let has_nvidia_encoder = desktop_encoders.iter().any(|e| e.device.is_nvidia());
         let desktop_active = !self.active_desktop.is_empty();
         let encoder_nvml = gpu.as_ref().filter(|_| !desktop_active || has_nvidia_encoder);
-        let payload = UpdateStreamingStatisticsEvent {
-            timestamp_ms: now_ms(),
-            auto_bitrate: self.cfg.auto_bitrate,
-            enable_interpolated_frame: self.cfg.asw_enabled,
-            use_wire_network_flag: self.sender.is_usb() || crate::transport::lan::is_wired(self.sender.local_addr()),
-            power_cable_plug_flag: host_ac_power_connected(),
-            video_stream_stats: reports,
-            gpu_total_usage: encoder_nvml.and_then(|g| g.gpu_percent).unwrap_or(0) as i32,
-            gpu_encode_usage: encoder_nvml.and_then(|g| g.encoder_percent).unwrap_or(0) as i32,
-            gpu_memory_usage: encoder_nvml.and_then(|g| g.vram_percent).unwrap_or(0) as i32,
-            gpu_device_type: if desktop_active { devices.join(" / ") } else {
-                encoder_nvml.map(|g| g.name.clone()).unwrap_or_default()
-            },
-            ..Default::default()
-        };
-        self.record_telemetry(|st| st.host_stream_telemetry = Some((now,payload.clone())));
-        // APK ProcessPeerUpdateStreamingStatisticsEvent is the verified network handler.
-        // UpdatePerformancePanelDataEvent is handled by a local client interface instead.
-        if let Some(ch) = self.remote_switch_channel {
-            let em = make_event_message(event_types::UPDATE_STREAMING_STATISTICS, &payload);
+        let legacy = self.uses_legacy_protocol();
+        if !reports.is_empty() {
+            let host_payload = UpdateStreamingStatisticsEvent {
+                timestamp_ms: now_ms(),
+                auto_bitrate: self.cfg.auto_bitrate,
+                enable_interpolated_frame: self.cfg.asw_enabled,
+                use_wire_network_flag: wired,
+                power_cable_plug_flag: ac_power,
+                video_stream_stats: reports,
+                gpu_total_usage: encoder_nvml.and_then(|g| g.gpu_percent).unwrap_or(0) as i32,
+                gpu_encode_usage: encoder_nvml.and_then(|g| g.encoder_percent).unwrap_or(0) as i32,
+                gpu_memory_usage: encoder_nvml.and_then(|g| g.vram_percent).unwrap_or(0) as i32,
+                gpu_device_type: if desktop_active { devices.join(" / ") } else {
+                    encoder_nvml.map(|g| g.name.clone()).unwrap_or_default()
+                },
+                ..Default::default()
+            };
+            self.record_telemetry(|st| st.host_stream_telemetry = Some((now, host_payload.clone())));
+            // APK ProcessPeerUpdateStreamingStatisticsEvent is the verified network handler.
+            // UpdatePerformancePanelDataEvent is handled by a local client interface instead.
+            if legacy && let Some(ch) = self.remote_switch_channel {
+                let em = make_event_message(event_types::UPDATE_STREAMING_STATISTICS, &host_payload);
+                let _ = self.sender.try_send_ctrl(ch, Bytes::from(em.encode_to_vec()))?;
+            }
+        }
+        // Official PICO Connect 20.6.7.8 only sends UpdateStreamingStatisticsEvent every 2 s
+        // while SteamVR is streaming, with GPU, power and network fields (empty video_stream_stats).
+        if !legacy
+            && self.active_vr.is_some()
+            && self.modern_panel_wire_sent_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(2))
+            && let Some(ch) = self.remote_switch_channel
+        {
+            let wire_payload = UpdateStreamingStatisticsEvent {
+                timestamp_ms: now_ms(),
+                use_wire_network_flag: wired,
+                power_cable_plug_flag: ac_power,
+                gpu_total_usage: gpu.as_ref().and_then(|g| g.gpu_percent).unwrap_or(0) as i32,
+                gpu_encode_usage: gpu.as_ref().and_then(|g| g.encoder_percent).unwrap_or(0) as i32,
+                gpu_memory_usage: gpu.as_ref().and_then(|g| g.vram_percent).unwrap_or(0) as i32,
+                gpu_device_type: gpu.as_ref().map(|g| g.name.clone()).unwrap_or_default(),
+                ..Default::default()
+            };
+            let em = make_event_message(event_types::UPDATE_STREAMING_STATISTICS, &wire_payload);
             let _ = self.sender.try_send_ctrl(ch, Bytes::from(em.encode_to_vec()))?;
+            self.modern_panel_wire_sent_at = Some(now);
         }
         Ok(())
     }
@@ -10346,6 +10379,108 @@ fn ac_power_classification_distinguishes_mains_battery_and_peripherals() {
         e("Battery", "System", None),
         e("Battery", "Device", Some(true)),
     ]));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn publishes_measured_vr_stats_on_remote_control_channel() {
+    let (ctrl, mut rx) = mpsc::channel(1);
+    let (video, _video_rx) = mpsc::channel(1);
+    let tx = PeerSender::new(ctrl, video, "test".into(), false);
+    let mut session = PeerSession::new(ServerConfig::default(), tx.clone(), VrTrackingHub::new());
+    session.cfg.app_version_name = Some("10.6.6".into());
+    session.app_connected = true;
+    session.remote_switch_channel = Some(7);
+    session.active_vr = Some(ActiveStreamGroup {
+        stop_tx: watch::channel(false).0,
+        channels: vec![3],
+        desktop_encoder: None,
+    });
+    let id = b"left_eye".to_vec();
+    session.vr_video_stream_ids.push(id.clone());
+    session
+        .video_tx_channels
+        .insert(id.clone(), (Arc::new(AtomicU8::new(3)), mpsc::channel(1).0));
+    session.video_sample = Some((
+        Instant::now() - Duration::from_secs(1),
+        HashMap::from([(id, (3, 0, 0))]),
+    ));
+    assert!(tx.try_send_video(3, Bytes::from(vec![0; 1000])));
+    assert!(!tx.try_send_video(3, Bytes::from(vec![0; 1000])));
+    session.publish_stream_statistics().unwrap();
+    let packet = rx.try_recv().unwrap();
+    assert_eq!(packet.channel, 7);
+    let event = crate::proto::ps_rpc::EventMessage::decode(packet.payload).unwrap();
+    assert_eq!(
+        event.event_type,
+        event_types::UPDATE_STREAMING_STATISTICS.as_bytes()
+    );
+    let stats = UpdateStreamingStatisticsEvent::decode(event.contents.as_slice()).unwrap();
+    let stream = &stats.video_stream_stats[0];
+    assert_eq!(stream.description, b"VR eye 1");
+    assert_eq!((stream.frame_rate, stream.bitrate_kbps), (1, 8));
+}
+
+/// Fields of official PICO Connect 20.6.7.8, without per-stream data.
+#[cfg(test)]
+#[tokio::test]
+async fn modern_headsets_get_the_official_fields_while_vr_streams() {
+    let (ctrl, mut rx) = mpsc::channel(1);
+    let (video, _video_rx) = mpsc::channel(1);
+    let tx = PeerSender::new(ctrl, video, "test".into(), true);
+    let mut session = PeerSession::new(ServerConfig::default(), tx, VrTrackingHub::new());
+    session.cfg.auto_bitrate = true;
+    session.cfg.asw_enabled = true;
+    session.app_connected = true;
+    session.remote_switch_channel = Some(7);
+    session.publish_stream_statistics().unwrap();
+    assert!(rx.try_recv().is_err(), "nothing without a VR stream");
+
+    session.active_vr = Some(ActiveStreamGroup {
+        stop_tx: watch::channel(false).0,
+        channels: vec![],
+        desktop_encoder: None,
+    });
+    session.publish_stream_statistics().unwrap();
+    let packet = rx.try_recv().unwrap();
+    let event = crate::proto::ps_rpc::EventMessage::decode(packet.payload).unwrap();
+    let stats = UpdateStreamingStatisticsEvent::decode(event.contents.as_slice()).unwrap();
+    assert!(stats.timestamp_ms > 0 && stats.use_wire_network_flag);
+    assert!(stats.video_stream_stats.is_empty());
+    assert!(!stats.auto_bitrate && !stats.enable_interpolated_frame);
+}
+
+#[cfg(test)]
+#[test]
+fn usb_protocol_tracks_handshake_model_and_respects_overrides() {
+    let (ctrl, _) = mpsc::channel(1);
+    let (video, _) = mpsc::channel(1);
+    let tx = PeerSender::new(ctrl, video, "usb".into(), true);
+    let mut s = PeerSession::new(ServerConfig::default(), tx, VrTrackingHub::new())
+        .with_rpc_first_dial(true);
+    assert!(!s.uses_legacy_protocol());
+    for (name, expected_legacy) in [
+        ("A9210", true),
+        ("PICO 4 Ultra", true),
+        ("swan", false),
+        ("unknown", false),
+    ] {
+        s.hmd_device_info = Some(DeviceInfo {
+            device_name: name.into(),
+            ..Default::default()
+        });
+        s.cfg.app_version_name = None;
+        assert_eq!(s.uses_legacy_protocol(), expected_legacy, "{name}");
+        assert_eq!(
+            s.cfg.media_package(Some(name)).legacy_dynamic,
+            expected_legacy,
+            "{name}"
+        );
+        s.cfg.app_version_name = Some(DEFAULT_APP_VERSION.into());
+        assert!(!s.uses_legacy_protocol(), "{name} override modern");
+        s.cfg.app_version_name = Some("10.6.6".into());
+        assert!(s.uses_legacy_protocol(), "{name} override 10.6.6");
+    }
 }
 
 #[cfg(test)]

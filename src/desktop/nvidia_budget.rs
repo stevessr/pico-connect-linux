@@ -203,6 +203,11 @@ fn registry() -> &'static Mutex<Registry> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn sole_slot() -> &'static Mutex<Weak<Monitor>> {
+    static SOLE: OnceLock<Mutex<Weak<Monitor>>> = OnceLock::new();
+    SOLE.get_or_init(|| Mutex::new(Weak::new()))
+}
+
 impl Monitor {
     pub(crate) fn for_gpu(uuid: [u8; 16]) -> Option<Arc<Self>> {
         if std::env::var_os("PICO_DESKTOP_NVML").is_some_and(|v| v == "0") { return None; }
@@ -242,19 +247,59 @@ impl Monitor {
     /// Start or reuse a monitor when the host has exactly one NVIDIA GPU.
     /// Used by VR streaming (which encodes inside SteamVR rather than a local
     /// native desktop worker) without guessing on multi-NVIDIA systems.
+    /// Loads and initializes NVML on the sampling thread so callers never block.
     pub(crate) fn for_sole_nvidia_gpu() -> Option<Arc<Self>> {
         if std::env::var_os("PICO_DESKTOP_NVML").is_some_and(|v| v == "0") { return None; }
-        let api = Api::get()?;
-        let (count_fn, by_index_fn, uuid_fn) = (api.device_count?, api.handle_by_index?, api.device_uuid?);
-        let mut count = 0u32;
-        if unsafe { count_fn(&mut count) } != 0 || count != 1 { return None; }
-        let mut device: Device = std::ptr::null_mut();
-        if unsafe { by_index_fn(0, &mut device) } != 0 || device.is_null() { return None; }
-        let mut buf = [0u8; 96];
-        if unsafe { uuid_fn(device, buf.as_mut_ptr().cast(), buf.len() as u32) } != 0 { return None; }
-        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        let uuid = parse_nvml_uuid(std::str::from_utf8(&buf[..len]).ok()?)?;
-        Self::for_gpu(uuid)
+        let mut sole = sole_slot().lock().ok()?;
+        if let Some(existing) = sole.upgrade() { return Some(existing); }
+        let monitor = Arc::new(Self { latest: Mutex::new(None) });
+        let weak = Arc::downgrade(&monitor);
+        std::thread::Builder::new().name("pico-nvml".into()).spawn(move || {
+            let Some(api) = Api::get() else { return; };
+            let (Some(count_fn), Some(by_index_fn), Some(uuid_fn)) =
+                (api.device_count, api.handle_by_index, api.device_uuid)
+            else {
+                return;
+            };
+            let mut count = 0u32;
+            if unsafe { count_fn(&mut count) } != 0 || count != 1 { return; }
+            let mut device: Device = std::ptr::null_mut();
+            if unsafe { by_index_fn(0, &mut device) } != 0 || device.is_null() { return; }
+            let mut buf = [0u8; 96];
+            if unsafe { uuid_fn(device, buf.as_mut_ptr().cast(), buf.len() as u32) } != 0 { return; }
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let Some(uuid) = std::str::from_utf8(&buf[..len]).ok().and_then(parse_nvml_uuid) else { return; };
+            let mut name_buf = [0u8; 128];
+            let name = if api.name.is_some_and(|f| unsafe { f(device, name_buf.as_mut_ptr().cast(), name_buf.len() as u32) } == 0) {
+                let len = name_buf.iter().position(|&b| b == 0).unwrap_or(name_buf.len());
+                String::from_utf8_lossy(&name_buf[..len]).into_owned()
+            } else { String::new() };
+            let mut budget = Budget::default();
+            loop {
+                let Some(monitor) = weak.upgrade() else { break; };
+                let owns = if let Ok(mut devices) = registry().lock() {
+                    devices.retain(|_, m| m.strong_count() > 0);
+                    match devices.get(&uuid).and_then(Weak::upgrade) {
+                        None => {
+                            devices.insert(uuid, weak.clone());
+                            true
+                        }
+                        Some(existing) => Arc::ptr_eq(&existing, &monitor),
+                    }
+                } else {
+                    false
+                };
+                if owns {
+                    let mut sample = api.sample(device, &name);
+                    sample.desktop_budget_percent = budget.sample(&sample, VR_SESSIONS.load(Ordering::Relaxed) != 0);
+                    if let Ok(mut slot) = monitor.latest.lock() { *slot = Some(sample); }
+                }
+                drop(monitor);
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }).ok()?;
+        *sole = Arc::downgrade(&monitor);
+        Some(monitor)
     }
 
     fn snapshot(&self) -> Option<GpuSample> {

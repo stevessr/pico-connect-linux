@@ -183,7 +183,7 @@ Arch 的 `.pkg.tar.zst` 和通用 `.tar.gz`（`./install.sh`）；Nix 用户可�
 SteamVR 的 FFmpeg 备用路径会合并变更后重启编码进程，可能短暂停顿。码率是编码目标，不是带宽保证或硬限流。
 ### PICO 4 / PICO 4 Ultra
 
-运行 PICO 互联 10.6 的头显（PICO 4、PICO 4 Ultra）通过 Wi-Fi 连接时会自动识别。需要手动指定时，用 GUI 的 **头显协议** 或 `--protocol`。参阅 [协议说明](docs/PICO4_WIFI_ZH.md) 和 [桌面测试说明](docs/DESKTOP_TESTS_ZH.md)。
+运行 PICO 互联 10.6 的头显（PICO 4、PICO 4 Ultra）通过 Wi-Fi 或 USB 连接时会自动识别。需要手动指定时，用 GUI 的 **头显协议** 或 `--protocol`。参阅 [协议说明](docs/PICO4_WIFI_ZH.md) 和 [桌面测试说明](docs/DESKTOP_TESTS_ZH.md)。
 
 ## 开发与贡献
 

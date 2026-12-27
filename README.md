@@ -199,7 +199,7 @@ place; the SteamVR FFmpeg fallback batches changes and may pause briefly to rest
 encoder targets, not hard traffic limits or guaranteed throughput.
 ### PICO 4 and PICO 4 Ultra
 
-Headsets on PICO Connect 10.6 (PICO 4, PICO 4 Ultra) are detected automatically over Wi-Fi. To force a protocol, use **Headset protocol** in the GUI or `--protocol`. See the [protocol notes (Chinese)](docs/PICO4_WIFI_ZH.md) and [desktop tests](docs/DESKTOP_TESTS_ZH.md).
+Headsets on PICO Connect 10.6 (PICO 4, PICO 4 Ultra) are detected automatically over Wi-Fi and USB. To force a protocol, use **Headset protocol** in the GUI or `--protocol`. See the [protocol notes (Chinese)](docs/PICO4_WIFI_ZH.md) and [desktop tests](docs/DESKTOP_TESTS_ZH.md).
 
 ## Development & Contributing
 

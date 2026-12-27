@@ -1000,6 +1000,7 @@ mod tests {
             pose: Default::default(),
             pose_ts: 1,
             capture_ns: 1,
+            capture_ms: 1,
             gaze: [0.5, 0.5],
         }
     }

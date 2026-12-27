@@ -19,7 +19,7 @@ PC 主动连接头显时，默认先发 17 字节的 PRC1 重连前缀。10.6.6 
 pico-connect-linux --protocol connect10 --capture x11 --name PICO-Linux
 ```
 
-可选值为 `auto`（默认）、`modern`（20）、`connect10`（10.6）。USB 连接在自动模式下保持 20 的协议。
+可选值为 `auto`（默认）、`modern`（20）、`connect10`（10.6）。USB 连接同样按握手中的头显型号选择协议，未知型号默认使用 20，不使用 Wi-Fi 的 PRC1 回退。
 
 ## 10.6 的差异
 
