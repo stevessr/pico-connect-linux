@@ -1039,6 +1039,14 @@ impl PeerSender {
         self.desktop_encode_us[channel as usize].load(Ordering::Relaxed)
     }
 
+    // Channel zero is RPC, not video. Keep benchmark counting sinks usable
+    // before negotiation and bound the delay on a real channel rebind.
+    pub(crate) fn defer_unbound_desktop(&self, channel: u8) -> bool {
+        if channel != 0 || self.benchmark_origin.is_some() { return false; }
+        std::thread::sleep(Duration::from_millis(5));
+        true
+    }
+
     /// Bounded to allow cancellation and channel changes even on stalled TCP.
     pub(crate) fn wait_desktop_drain(&self, channel: u8, budget: Duration) -> bool {
         match &self.video_tx {
@@ -1273,6 +1281,7 @@ impl PeerSender {
             // In particular never honor PICO_DUMP_VIDEO_DIR for local samples.
             return self.account_video(channel, payload.len(), true);
         }
+        if channel == 0 { return false; }
         // Keep optional packet dumping outside the handover lock. Lock order
         // is always generation -> managed queue, never the reverse.
         Self::dump_video_packet(channel, &payload);
@@ -3143,6 +3152,16 @@ mod tests {
         }
         assert_eq!(q.purge_if_stale(STALE_VIDEO_AGE).0, 1);
         assert!(q.try_pop().is_none());
+    }
+
+    #[test]
+    fn unbound_desktop_never_writes_rpc() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let peer = PeerSender::new(mpsc::channel(1).0, tx, "test".into(), false);
+        assert!(!peer.try_send_native_desktop_frame(0, Bytes::from_static(b"idr"), true, 60));
+        assert!(rx.try_recv().is_err());
+        assert!(!peer.defer_unbound_desktop(3));
+        assert!(!PeerSender::benchmark_sink((0, 0)).defer_unbound_desktop(0));
     }
 
     #[test]

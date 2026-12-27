@@ -649,6 +649,14 @@ pub(super) fn run_pipewire(
 
     while !*stop.borrow() && stop.has_changed().is_ok() {
         let ch = channel.load(Ordering::Acquire);
+        if sender.defer_unbound_desktop(ch) {
+            if last_ch != 0 {
+                last_ch = 0;
+                started = false;
+                need_idr = true;
+            }
+            continue;
+        }
         if ch != last_ch {
             last_ch = ch;
             need_idr = true;
@@ -884,6 +892,15 @@ fn stream(
 
     while !*stop.borrow() && stop.has_changed().is_ok() {
         let ch = channel.load(Ordering::Acquire);
+        if sender.defer_unbound_desktop(ch) {
+            while encoder.inflight() > 0 { let _ = encoder.collect()?; }
+            if last_channel != 0 {
+                last_channel = 0;
+                started = false;
+                need_idr = true;
+            }
+            continue;
+        }
         if ch != last_channel {
             last_channel = ch;
             need_idr = true;

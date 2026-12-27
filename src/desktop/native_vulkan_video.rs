@@ -456,6 +456,14 @@ pub(super) fn run(
 
     while !*stop.borrow() && stop.has_changed().is_ok() {
         let ch = channel.load(Ordering::Acquire);
+        if sender.defer_unbound_desktop(ch) {
+            if last_ch != 0 {
+                last_ch = 0;
+                started = false;
+                need_idr = true;
+            }
+            continue;
+        }
         if ch != last_ch {
             last_ch = ch;
             need_idr = true;
@@ -560,6 +568,14 @@ pub(super) fn run_pipewire(
 
     while !*stop.borrow() && stop.has_changed().is_ok() {
         let ch = channel.load(Ordering::Acquire);
+        if sender.defer_unbound_desktop(ch) {
+            if last_ch != 0 {
+                last_ch = 0;
+                started = false;
+                need_idr = true;
+            }
+            continue;
+        }
         if ch != last_ch {
             last_ch = ch;
             need_idr = true;
