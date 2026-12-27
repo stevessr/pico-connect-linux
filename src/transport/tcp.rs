@@ -1868,15 +1868,37 @@ fn video_can_start(audio_active: bool, unsent_bytes: u32) -> bool {
     !audio_active || unsent_bytes <= AUDIO_VIDEO_UNSENT_LIMIT
 }
 
+// Readiness uses TCP_NOTSENT_LOWAT, which is higher than the PCM guard.
+// Back off only after several probes without progress. A PCM/RPC arrival
+// cancels the enclosing select branch and resets the backoff.
+#[derive(Default)]
+struct AdmissionWait {
+    previous: Option<u32>,
+    stalled: u8,
+}
+
+impl AdmissionWait {
+    fn next(&mut self, unsent: u32) -> Duration {
+        if self.previous.replace(unsent).is_some_and(|last| unsent >= last) {
+            self.stalled = self.stalled.saturating_add(1);
+        } else {
+            self.stalled = 0;
+        }
+        Duration::from_millis(if self.stalled >= 3 { 2 } else { 1 })
+    }
+}
+
 async fn next_writable_video(
     writer: &OwnedWriteHalf, raw_fd: i32, queue: &QueuedVideoQueue, speaker: &SpeakerQueue,
 ) -> std::io::Result<Option<QueuedVideoPacket>> {
     // This entire wait is inside the biased writer select. A newly ready
     // RPC or PCM packet cancels it before we remove a video AU from its queue.
+    let mut wait = AdmissionWait::default();
     while queue.wait_pending().await {
         writer.writable().await?;
         let audio_active = speaker.recently_active(Instant::now());
-        if !audio_active || video_can_start(true, tcp_unsent_bytes(raw_fd)) {
+        let unsent = if audio_active { tcp_unsent_bytes(raw_fd) } else { 0 };
+        if video_can_start(audio_active, unsent) {
             if let Some(packet) = queue.try_pop() {
                 return Ok(Some(packet));
             }
@@ -1885,7 +1907,7 @@ async fn next_writable_video(
         }
         // Only poll while a backed-up socket actually needs to drain.
         // No fixed delay on the healthy path, no busy spinning.
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        tokio::time::sleep(wait.next(unsent)).await;
     }
     Ok(None)
 }
@@ -3169,6 +3191,13 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert!(!peer.defer_unbound_desktop(3));
         assert!(!PeerSender::benchmark_sink((0, 0)).defer_unbound_desktop(0));
+    }
+
+    #[test]
+    fn audio_guard_backoff_requires_sustained_stall() {
+        let mut wait = AdmissionWait::default();
+        let delays = [90, 90, 90, 90, 91, 80].map(|kb| wait.next(kb * 1024).as_millis());
+        assert_eq!(delays, [1, 1, 1, 2, 2, 1]);
     }
 
     #[test]
