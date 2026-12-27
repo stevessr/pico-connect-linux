@@ -653,7 +653,9 @@ static struct pico_pw_audio *open_audio_stream(
     }
 
     char latency_buf[64];
+    char rate_buf[64];
     snprintf(latency_buf, sizeof(latency_buf), "%u/%u", latency_frames ? latency_frames : 480, rate);
+    snprintf(rate_buf, sizeof(rate_buf), "1/%u", rate ? rate : 48000);
 
     struct pw_properties *props = is_capture
         ? pw_properties_new(
@@ -665,6 +667,7 @@ static struct pico_pw_audio *open_audio_stream(
               PW_KEY_NODE_DESCRIPTION, "PICO Headset Speaker Capture",
               PW_KEY_STREAM_CAPTURE_SINK, "true",
               PW_KEY_NODE_LATENCY, latency_buf,
+              PW_KEY_NODE_RATE, rate_buf,
               NULL
           )
         : pw_properties_new(
@@ -678,6 +681,7 @@ static struct pico_pw_audio *open_audio_stream(
               PW_KEY_NODE_DONT_RECONNECT, "true",
               "node.dont-move", "true",
               PW_KEY_NODE_LATENCY, latency_buf,
+              PW_KEY_NODE_RATE, rate_buf,
               NULL
           );
     if (!props) {

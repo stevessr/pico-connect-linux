@@ -422,6 +422,26 @@ fn die_with_parent(cmd: &mut Command) {
 #[cfg(native_desktop)]
 const AUDIO_LATENCY_FRAMES: u32 = 480;
 
+#[cfg(any(native_desktop, test))]
+fn target_audio_latency_frames_with_override(usb: bool, env_override: Option<u32>) -> u32 {
+    if let Some(frames) = env_override {
+        return frames.clamp(128, 960);
+    }
+    #[cfg(native_desktop)]
+    let default_net = AUDIO_LATENCY_FRAMES;
+    #[cfg(not(native_desktop))]
+    let default_net = 480;
+    if usb { 240 } else { default_net }
+}
+
+#[cfg(native_desktop)]
+fn target_audio_latency_frames(usb: bool) -> u32 {
+    let env_override = std::env::var("PICO_AUDIO_LATENCY_FRAMES")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok());
+    target_audio_latency_frames_with_override(usb, env_override)
+}
+
 /// A full session inbox may have lost live packets to
 /// try_send, so don't play its old contents after a slow device setup or a stalled task.
 pub(crate) const MIC_INBOX_PACKETS: usize = 64;
@@ -1338,16 +1358,18 @@ pub fn spawn_audio_sender(
                     Arc::clone(&channel),
                     Arc::clone(&paused),
                 ));
+                let latency_frames = target_audio_latency_frames(sender.is_usb());
                 if let Some(stream) = native_pw_audio::NativeCaptureStream::open(
                     target,
                     AUDIO_SAMPLE_RATE,
                     AUDIO_CHANNELS,
-                    AUDIO_LATENCY_FRAMES,
+                    latency_frames,
                     Arc::clone(&shared),
                 ) {
                     info!(
                         channel = channel.load(Ordering::Relaxed),
                         headset_only = headset_sink,
+                        latency_frames,
                         "{}",
                         crate::i18n::tr(
                             "started native PipeWire desktop audio capture (48kHz s16le 2ch)",
@@ -1664,12 +1686,13 @@ pub fn spawn_audio_receiver(
                 let shared = Arc::new(MicShared::new(false));
                 let mut producer = MicProducer::new(Arc::clone(&shared));
                 let dead = Arc::new(tokio::sync::Notify::new());
+                let mic_latency_frames = target_audio_latency_frames(false);
                 let mut stream = if mic_ready {
                     let s = native_pw_audio::NativeMicStream::open(
                         HEADSET_MIC_NODE,
                         AUDIO_SAMPLE_RATE,
                         AUDIO_CHANNELS,
-                        AUDIO_LATENCY_FRAMES,
+                        mic_latency_frames,
                         Arc::clone(&shared),
                         Arc::clone(&dead),
                     );
@@ -2017,6 +2040,15 @@ mod tests {
         jb.pull(&mut out, now);
         assert_eq!(sample_at(&out, 0), 10_000);
         assert_eq!(jb.stats().underruns, 0);
+    }
+
+    #[test]
+    fn target_audio_latency_frames_prefers_5ms_on_usb() {
+        assert_eq!(target_audio_latency_frames_with_override(true, None), 240);
+        assert_eq!(target_audio_latency_frames_with_override(false, None), 480);
+        assert_eq!(target_audio_latency_frames_with_override(true, Some(320)), 320);
+        assert_eq!(target_audio_latency_frames_with_override(false, Some(64)), 128);
+        assert_eq!(target_audio_latency_frames_with_override(false, Some(2000)), 960);
     }
 
     #[test]
