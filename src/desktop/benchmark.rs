@@ -11,7 +11,7 @@ use crate::{
         pico_connect::{DisplayInfo, Resolution},
         video_codec_config::VideoCodecType,
     },
-    refresh_rate::{desktop_target_fps, effective_desktop_fps_limit},
+    refresh_rate::desktop_target_fps,
     session::{ServerConfig, desktop_target_kbps, nvenc_hevc_pad_right},
     transport::tcp::PeerSender,
 };
@@ -229,6 +229,12 @@ pub async fn run(
     measure(cfg, peer, candidate, cancel, displays, source).await
 }
 
+/// Benchmark captures at each display's native refresh rate, ignoring the
+/// configured desktop FPS cap and multi-display FPS ceiling.
+fn benchmark_target_fps(refresh_rate_khz: i32) -> u32 {
+    desktop_target_fps(refresh_rate_khz, 0, 0)
+}
+
 async fn measure(
     mut cfg: ServerConfig,
     peer: Option<String>,
@@ -240,7 +246,6 @@ async fn measure(
     cfg.restrict_protocol_features(None);
     let package = cfg.media_package(peer.as_deref());
     let mut resolver = Resolver::default();
-    let limit = effective_desktop_fps_limit(cfg.desktop_fps, displays.len());
     let manager = VirtualDisplayManager::new();
     let mut jobs = Vec::new();
     let mut samples = Vec::new();
@@ -259,7 +264,7 @@ async fn measure(
                 )
             })
             .unwrap_or_default();
-        let fps = desktop_target_fps(d.refresh_rate_khz, 0, limit);
+        let fps = benchmark_target_fps(d.refresh_rate_khz);
         let index = samples.len();
         samples.push(Sample {
             output: d.display_name.clone(),
@@ -542,6 +547,16 @@ mod tests {
         assert_eq!(sink.video_counts(1), (2, 12));
     }
 
+    #[test]
+    fn benchmark_target_fps_ignores_configured_cap() {
+        assert_eq!(benchmark_target_fps(165_002), 165);
+        assert_eq!(benchmark_target_fps(60_002), 60);
+        assert_eq!(benchmark_target_fps(120_000), 120);
+        assert_eq!(benchmark_target_fps(240_000), 240);
+        assert_eq!(benchmark_target_fps(360_000), 240);
+        assert_eq!(benchmark_target_fps(0), 60);
+    }
+
     #[tokio::test]
     #[ignore = "requires active Wayland desktop with NVIDIA GPU"]
     async fn live_nvenc_benchmark_all_outputs_full_rate() {
@@ -550,6 +565,7 @@ mod tests {
             codec: Format::ALL[1].codec,
             ..Default::default()
         };
+        let (displays, _) = detect(cfg.capture_source).await.unwrap();
         let (_tx, rx) = oneshot::channel();
         let report = run(
             cfg,
@@ -564,7 +580,20 @@ mod tests {
         for s in &report.samples {
             let frames = s.frames.unwrap_or_else(|e| panic!("{} failed: {e:?}", s.output));
             let fps = frames as f64 / report.seconds;
-            eprintln!("{} ({}): {:.1} FPS ({} frames)", s.output, s.route.trim(), fps, frames);
+            let expected_target = displays
+                .iter()
+                .find(|d| d.display_name == s.output)
+                .map(|d| benchmark_target_fps(d.refresh_rate_khz))
+                .expect("sample display must exist in detected outputs");
+            eprintln!(
+                "{} ({}): {:.1} FPS ({} frames, target {} Hz)",
+                s.output,
+                s.route.trim(),
+                fps,
+                frames,
+                s.target
+            );
+            assert_eq!(s.target, expected_target, "{} target mismatch", s.output);
             assert!(fps >= 25.0, "{} too slow: {:.1} FPS", s.output, fps);
         }
     }

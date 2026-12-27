@@ -538,13 +538,13 @@ impl Worker {
         let measuring = self.sender.benchmark_origin.is_some();
         let damage_enabled = !measuring && std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0");
         let abr_enabled = std::env::var_os("PICO_DESKTOP_ABR").is_none_or(|v| v != "0");
-        let adaptive_gpu = std::env::var_os("PICO_DESKTOP_GPU_ADAPTIVE").is_none_or(|v| v != "0");
+        let adaptive_gpu = !measuring && std::env::var_os("PICO_DESKTOP_GPU_ADAPTIVE").is_none_or(|v| v != "0");
         let monitor = super::nvidia_budget::Monitor::for_gpu(uuid);
         let mut shared_cap = self.cfg.fps;
         let mut effective_fps = self.cfg.fps;
         let mut budget_percent = 100;
         let mut budget_checked = started.checked_sub(Duration::from_secs(1)).unwrap_or(started);
-        let dynamic_refresh=std::env::var_os("PICO_DESKTOP_DYNAMIC_REFRESH").is_none_or(|v|v!="0");
+        let dynamic_refresh=!measuring && std::env::var_os("PICO_DESKTOP_DYNAMIC_REFRESH").is_none_or(|v|v!="0");
         let (rates, vrr_supported, vrr_enabled, output_refresh_mhz) = match &self.source {
             Source::Wayland(name) => super::niri::Layout::query()
                 .ok()

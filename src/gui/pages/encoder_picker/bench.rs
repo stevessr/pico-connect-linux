@@ -773,8 +773,8 @@ pub(super) fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
             );
     }
     Dialog::new("encoder-benchmark-dialog",s.t("编码测速","Encoder benchmark"))
-        .description(s.t("点击测速将并发采集所有活动屏幕，仅本机编码，不保存、不发送。预热 2 秒，统计 4 秒。静止画面可能降帧。选择下方编码器会让所有屏幕使用该项。",
-        "Run captures all active screens together, locally only. No recording or sending. 2 s warmup + 4 s sample. Static screens may slow down. Each candidate runs on all outputs."))
+        .description(s.t("点击测速将按各屏幕原生刷新率并发采集所有活动屏幕（忽略帧率上限设置），仅本机编码，不保存、不发送。预热 2 秒，统计 4 秒。选择下方编码器会让所有屏幕使用该项。",
+        "Run captures all active screens at their native refresh rate (ignoring the FPS cap), locally only. No recording or sending. 2 s warmup + 4 s sample. Each candidate runs on all outputs."))
         .open(true).width(840.).height(540.).on_close(close).close_label(s.t("关闭","Close"))
         .child(wrap)
         .footer(footer).build(k,layer);
