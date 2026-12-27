@@ -1034,6 +1034,15 @@ fn log_active(
     );
 }
 
+// If no surface is queued, let encode completion interrupt frame pacing.
+// A pending Wayland request has no next_due delay: service its fd immediately.
+fn completion_budget(pending_age: Option<Duration>, period: Duration, next_copy: Option<Duration>) -> Duration {
+    match pending_age {
+        Some(age) => period.saturating_sub(age),
+        None => next_copy.unwrap_or_default().min(Duration::from_millis(5)),
+    }
+}
+
 // A compositor copy may have finished while we waited for the encoder
 // or writer. Sample once, without waiting for another refresh. Never
 // loop on continuous motion or lose the last edit on a static screen.
@@ -1483,8 +1492,12 @@ fn stream(
                 }
                 // Bound head-of-line waiting to a display period. During a
                 // long encode, keep sampling into the same single pending slot.
-                if in_flight && !backlog && let Some((_, _, at)) = &pending
-                    && let Some(done) = p.wait_for(frame_interval.saturating_sub(at.elapsed()))?
+                if in_flight && !backlog
+                    && let budget = completion_budget(
+                        pending.as_ref().map(|(_, _, at)| at.elapsed()), frame_interval, cap.next_copy_delay(),
+                    )
+                    && !budget.is_zero()
+                    && let Some(done) = p.wait_for(budget)?
                 {
                     in_flight = false;
                     if apply_done(
@@ -1501,8 +1514,19 @@ fn stream(
                     continue;
                 }
                 waiting = backlog;
-                encoder.sync_slot(cap.next_slot())?;
-                if let Some(frame) = cap.next_qsv(if backlog { 0 } else if in_flight { 1 } else { 10 })? {
+                // An issued copy was already fenced; don't sync the same RGB
+                // slot again every time a nonblocking readiness probe misses.
+                if !cap.copy_in_progress() {
+                    encoder.sync_slot(cap.next_slot())?;
+                }
+                let timeout = if backlog {
+                    Duration::ZERO
+                } else if in_flight {
+                    Duration::from_millis(1)
+                } else {
+                    Duration::from_millis(10)
+                };
+                if let Some(frame) = cap.next_qsv_for(timeout)? {
                     stats.record_fresh(in_flight);
                     stats.replaced += u64::from(pending.is_some());
                     pending = Some(encoder.prepare_surface(&frame)?);
@@ -1644,6 +1668,16 @@ fn stream(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn completion_wait_preserves_capture_and_replacement_deadlines() {
+        let period = Duration::from_nanos(6_060_606);
+        assert_eq!(completion_budget(None, period, None), Duration::ZERO);
+        assert_eq!(completion_budget(None, period, Some(period)), Duration::from_millis(5));
+        assert_eq!(completion_budget(None, period, Some(Duration::from_micros(477))), Duration::from_micros(477));
+        assert_eq!(completion_budget(Some(period), period, None), Duration::ZERO);
+        assert_eq!(completion_budget(Some(Duration::from_millis(6)), period, None), Duration::from_nanos(60_606));
+    }
+
     use super::*;
 
     #[test]
