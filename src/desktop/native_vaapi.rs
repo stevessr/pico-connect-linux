@@ -3,7 +3,7 @@
 //! and PipeWire multi-plane DMA-BUF streams without spawning `wf-recorder`.
 use super::{
     capture::package_desktop_au_slice_timed,
-    native_desktop::PwFrame,
+    native_desktop::{DmabufPlaneKey, DmabufSlotCache, PwFrame},
     native_screencopy::Capture,
     virtual_display::PipeWireSource,
 };
@@ -17,7 +17,6 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use std::{
-    collections::HashMap,
     ffi::{CStr, CString, c_char, c_void},
     os::fd::IntoRawFd,
     sync::{
@@ -208,26 +207,6 @@ impl VaapiEncoder {
     }
 }
 
-fn plane_key(f: &PwFrame) -> Result<Vec<(u64, u64, u32)>> {
-    let n = if (1..=4).contains(&f.num_planes) {
-        f.num_planes as usize
-    } else {
-        1
-    };
-    let mut key = Vec::with_capacity(n);
-    for p in 0..n {
-        let (fd, off) = if f.num_planes >= 1 {
-            (f.plane_fds[p], f.plane_offsets[p])
-        } else {
-            (f.fd, f.offset)
-        };
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        ensure!(unsafe { libc::fstat(fd, &mut st) } == 0, "DMA-BUF fstat failed");
-        key.push((st.st_dev, st.st_ino, off));
-    }
-    Ok(key)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     output: &str,
@@ -257,7 +236,7 @@ pub(super) fn run(
     };
     info!(%output, %node, codec = ?cfg.codec, bit_depth_10 = cfg.bit_depth_10, low_power, "native in-process VA-API DMA-BUF active");
     let mut abr = super::desktop_adaptation::DesktopAbrState::new(cfg.bitrate_kbps);
-    let mut bound: HashMap<Vec<(u64, u64, u32)>, usize> = HashMap::new();
+    let mut bound = DmabufSlotCache::<8>::new();
     let mut next_slot = 0usize;
     let mut frame = PwFrame::empty();
     let mut started = false;
@@ -304,8 +283,8 @@ pub(super) fn run(
         }
         let (encoded, encode_us) = if cap.next_with_timeout(&mut frame, 15)? {
             ensure!(frame.fd >= 0, "native VA-API requires DMA-BUF");
-            let key = plane_key(&frame)?;
-            let slot = if let Some(&s) = bound.get(&key) {
+            let key = DmabufPlaneKey::from_frame(&frame)?;
+            let slot = if let Some(s) = bound.get(key) {
                 s
             } else {
                 ensure!(next_slot < 8, "VA-API DMA-BUF pool exceeded");
@@ -381,7 +360,7 @@ pub(super) fn run_pipewire(
     info!(node = pw.node_id, codec = ?cfg.codec, "native PipeWire DMA-BUF -> VA-API active");
     let mut abr = super::desktop_adaptation::DesktopAbrState::new(cfg.bitrate_kbps);
     let node_label = format!("pw-{}", pw.node_id);
-    let mut bound: HashMap<Vec<(u64, u64, u32)>, usize> = HashMap::new();
+    let mut bound = DmabufSlotCache::<8>::new();
     let mut next_slot = 0usize;
     let mut frame = PwFrame::empty();
     let mut started = false;
@@ -420,8 +399,8 @@ pub(super) fn run_pipewire(
                 unsafe { pico_pw_release(cap.0) };
                 anyhow::bail!("PipeWire did not negotiate DMA-BUF");
             }
-            let key = plane_key(&frame)?;
-            let slot = if let Some(&s) = bound.get(&key) {
+            let key = DmabufPlaneKey::from_frame(&frame)?;
+            let slot = if let Some(s) = bound.get(key) {
                 s
             } else {
                 ensure!(next_slot < 8, "VA-API PipeWire DMA-BUF pool exceeded");

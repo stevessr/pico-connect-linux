@@ -751,9 +751,8 @@ pub(super) fn run_pipewire(
     keyframe: &mut mpsc::Receiver<()>,
     index: &mut u32,
 ) -> Result<()> {
-    use std::collections::HashMap;
     use std::os::fd::IntoRawFd;
-    use super::native_desktop::PwFrame;
+    use super::native_desktop::{DmabufPlaneKey, DmabufSlotCache, PwFrame};
     unsafe extern "C" {
         fn pico_pw_open(
             fd: i32, node: u32, fps: u32,
@@ -780,7 +779,7 @@ pub(super) fn run_pipewire(
     let mode = fast_mode(cfg, pad);
     let mut encoder = Encoder::open(cfg, pad, rotation, mode.low_power, mode.tile_cols)?;
     info!(node = pw.node_id, codec = ?cfg.codec, "native PipeWire DMA-BUF -> QSV active");
-    let mut bound: HashMap<Vec<(u64, u64, u32)>, usize> = HashMap::new();
+    let mut bound = DmabufSlotCache::<2>::new();
     let mut next_slot = 0usize;
     let mut frame = PwFrame::empty();
     let mut started = false;
@@ -806,13 +805,8 @@ pub(super) fn run_pipewire(
             } else {
                 ([frame.fd, -1, -1, -1], [frame.stride, 0, 0, 0], [frame.offset, 0, 0, 0])
             };
-            let mut key = Vec::with_capacity(n);
-            for p in 0..n {
-                let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                ensure!(unsafe { libc::fstat(fds[p], &mut st) } == 0, "DMA-BUF fstat failed");
-                key.push((st.st_dev, st.st_ino, offsets[p]));
-            }
-            let slot = if let Some(&s) = bound.get(&key) { s } else {
+            let key = DmabufPlaneKey::from_frame(&frame)?;
+            let slot = if let Some(s) = bound.get(key) { s } else {
                 let s = next_slot & 1;
                 next_slot = next_slot.wrapping_add(1);
                 let mut err = [0 as c_char; 256];
@@ -825,7 +819,6 @@ pub(super) fn run_pipewire(
                     )
                 };
                 ensure!(brc == 0, "{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
-                if bound.len() >= 2 { bound.clear(); }
                 bound.insert(key, s);
                 s
             };
@@ -1999,6 +1992,69 @@ mod tests {
                 "unsupported QSV mode"
             );
         }
+    }
+
+    /// A real capture/encode/TCP writer and receiver, no headset or frame files.
+    /// Compare the same static display with PICO_DESKTOP_DAMAGE=0 and =1.
+    #[tokio::test]
+    #[ignore = "needs Intel QSV and an active named Wayland output"]
+    async fn live_qsv_loopback_profile() -> Result<()> {
+        use crate::proto::ps_rpc::package_config::PackageType;
+        use crate::transport::tcp::spawn_tcp_transport;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let output = std::env::var("PICO_PROBE_OUTPUT")?;
+        let (backend, device) = crate::media::gpu::resolve_gpu(
+            crate::media::encoder::EncoderBackend::Qsv, None,
+        )?;
+        let cfg = VideoEncoderConfig {
+            width: 900,
+            height: 1440,
+            device,
+            backend,
+            fps: 60,
+            bitrate_kbps: 4000,
+            codec: VideoCodecType::KH265,
+            bit_depth_10: true,
+            ..Default::default()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let client = TcpStream::connect(addr).await?;
+        let (socket, peer) = listener.accept().await?;
+        let (sender, _incoming) = spawn_tcp_transport(socket, peer);
+        let (_receiver, mut rx) = spawn_tcp_transport(client, addr);
+        let (quit, stop) = watch::channel(false);
+        let (_force, mut keys) = mpsc::channel(1);
+        let worker = tokio::task::spawn_blocking(move || {
+            let mut index = 1;
+            run(&output, &cfg, 0, sender, Arc::new(AtomicU8::new(3)),
+                VideoPacketFormat { kind: PackageType::KDynamicExtension, legacy_dynamic: false },
+                stop, &mut keys, &mut index)
+        });
+        let mut gaps = Vec::with_capacity(800);
+        let mut last = None;
+        let mut bytes = 0usize;
+        let warm = Instant::now() + Duration::from_secs(2);
+        let end = warm + Duration::from_secs(10);
+        while let Ok(Some(pkt)) = tokio::time::timeout_at(end.into(), rx.recv()).await {
+            let now = Instant::now();
+            if pkt.channel != 3 || now < warm { continue; }
+            bytes += pkt.payload.len();
+            if let Some(prev) = last.replace(now) {
+                gaps.push(now.duration_since(prev).as_micros());
+            }
+            if now >= end { break; }
+        }
+        let _ = quit.send(true);
+        worker.await??;
+        ensure!(!gaps.is_empty(), "no sustained loopback packets");
+        gaps.sort_unstable();
+        let pct = |n: usize| gaps[(gaps.len() * n).div_ceil(100) - 1];
+        eprintln!("loopback 10s packets={} bytes={bytes} gap_us p50={} p95={} p99={} max={} over25ms={}",
+            gaps.len() + 1, pct(50usize), pct(95), pct(99), gaps.last().unwrap(),
+            gaps.iter().filter(|&&v| v > 25_000).count());
+        Ok(())
     }
 
     #[tokio::test]

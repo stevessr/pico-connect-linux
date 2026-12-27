@@ -770,9 +770,6 @@ async fn run_wayland_niri_pch(
         *last_release_at = Some(Instant::now());
     };
 
-    let mut lock_check_tick = tokio::time::interval(Duration::from_millis(50));
-    lock_check_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
     loop {
         queue.dispatch_pending(&mut state)?;
         let _ = conn.flush();
@@ -1118,30 +1115,30 @@ async fn run_wayland_niri_pch(
                     set_portal_status(&status, armed_msg.clone());
                 }
             }
-            _ = lock_check_tick.tick() => {
-                drop(read_guard);
-                if captured
-                    && !pointer_locked
-                    && lock_deadline.is_some_and(|d| Instant::now() >= d)
-                {
-                    release_held_inputs(&pch_input_tx, &mut pressed_keys, &mut pressed_buttons);
-                    disarm_capture(
-                        &mut state,
-                        &mut locked_pointer,
-                        &mut relative_pointer,
-                        &mut shortcuts_inhibitor,
-                        &mut captured,
-                        &mut pointer_locked,
-                        &mut lock_deadline,
-                        &mut last_release_at,
-                        safe_return_pos,
-                    );
-                    let _ = cmd_tx.send(TrackingControlCmd::SetPchActive {
-                        active: false,
-                        show_cursor: false,
-                    });
-                    bail!("compositor did not grant zwp_locked_pointer_v1 on layer-shell surface");
+            _ = async {
+                match lock_deadline {
+                    Some(d) => tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await,
+                    None => std::future::pending::<()>().await,
                 }
+            }, if captured && !pointer_locked && lock_deadline.is_some() => {
+                drop(read_guard);
+                release_held_inputs(&pch_input_tx, &mut pressed_keys, &mut pressed_buttons);
+                disarm_capture(
+                    &mut state,
+                    &mut locked_pointer,
+                    &mut relative_pointer,
+                    &mut shortcuts_inhibitor,
+                    &mut captured,
+                    &mut pointer_locked,
+                    &mut lock_deadline,
+                    &mut last_release_at,
+                    safe_return_pos,
+                );
+                let _ = cmd_tx.send(TrackingControlCmd::SetPchActive {
+                    active: false,
+                    show_cursor: false,
+                });
+                bail!("compositor did not grant zwp_locked_pointer_v1 on layer-shell surface");
             }
             ready = async_fd.readable() => {
                 let mut guard = ready?;

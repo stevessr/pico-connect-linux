@@ -303,6 +303,18 @@ impl QueuedVideoQueue {
         self.overflowed.swap(false, Ordering::AcqRel)
     }
 
+    fn has_pending_or_overflowed(&self) -> bool {
+        if self.overflowed.load(Ordering::Acquire) {
+            return true;
+        }
+        self.inner
+            .lock()
+            .unwrap()
+            .channels
+            .values()
+            .any(|s| !s.items.is_empty())
+    }
+
     pub fn push(&self, pkt: TransportPacket) -> bool {
         self.push_internal(pkt, false, false, None, false, false)
     }
@@ -1418,6 +1430,32 @@ fn set_busy_poll(fd: i32, us: libc::c_int) {
     }
 }
 
+const TCP_IDLE_POLL_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct TcpTickGate {
+    active: bool,
+    last_media: Instant,
+}
+
+impl TcpTickGate {
+    fn new(now: Instant) -> Self {
+        Self { active: true, last_media: now }
+    }
+
+    fn on_media(&mut self, now: Instant) -> bool {
+        self.last_media = now;
+        let resumed = !self.active;
+        self.active = true;
+        resumed
+    }
+
+    fn on_tick(&mut self, now: Instant, has_work: bool) -> bool {
+        self.active = has_work
+            || now.saturating_duration_since(self.last_media) < TCP_IDLE_POLL_TIMEOUT;
+        self.active
+    }
+}
+
 #[cfg(target_os = "linux")]
 struct BusyPoll {
     adaptive: bool,
@@ -1967,11 +2005,13 @@ async fn run_writer_half(
     peer_addr: String,
 ) -> (PriorityReceiver, bool) {
     let raw_fd = write_half_raw_fd(&writer);
+    let now = Instant::now();
+    let mut tick_gate = TcpTickGate::new(now);
     #[cfg(target_os = "linux")]
     let mut busy = BusyPoll {
         adaptive: std::env::var_os("PICO_TCP_BUSY_POLL_US").is_none(),
         active: true,
-        last_media: Instant::now(),
+        last_media: now,
     };
     let mut timings = HashMap::<u8, [crate::media::timing::Samples; 3]>::new();
     let mut writes = [WriteWindow::default(); 256];
@@ -1988,6 +2028,11 @@ async fn run_writer_half(
     let speaker = Arc::clone(&ctrl_rx.speaker);
     let mut last_audio_write: Option<Instant> = None;
     loop {
+        // Short-circuit via `tick_gate.active` so the active media hot path
+        // takes zero extra queue locks.
+        let poll_tcp = tick_gate.active
+            || pending_eye.is_some()
+            || video_queue.has_pending_or_overflowed();
         let (pkt, mate_pkt, video_since, audio_since) = tokio::select! {
             biased;
             res = cancel_rx.changed() => {
@@ -2014,10 +2059,11 @@ async fn run_writer_half(
                 (pkt, None, Some(since), None)
             }
             // Never replay missed samples in a burst after a blocked socket write.
-            _ = tcp_tick.tick() => {
+            _ = tcp_tick.tick(), if poll_tcp => {
                 tcp_tick.reset();
+                let tick_now = Instant::now();
                 #[cfg(target_os = "linux")]
-                if let Some(us) = busy.update(Instant::now(), false) {
+                if let Some(us) = busy.update(tick_now, false) {
                     set_busy_poll(raw_fd, us);
                 }
                 let tcp_info = read_tcp_info(raw_fd);
@@ -2075,6 +2121,14 @@ async fn run_writer_half(
                     }
                     prev_info = Some(cur);
                 }
+                if !tick_gate.on_tick(
+                    tick_now,
+                    pending_eye.is_some() || video_queue.has_pending_or_overflowed(),
+                ) {
+                    // Drop stale TCP_INFO baseline so retransmits accrued during idle
+                    // standby do not trigger a false congestion purge upon resuming.
+                    prev_info = None;
+                }
                 continue;
             }
             v = next_writable_video(&writer, raw_fd, &video_queue, &speaker), if pending_eye.is_none() => match v {
@@ -2130,9 +2184,14 @@ async fn run_writer_half(
             None => None,
         };
         let write_started = video_since.or(audio_since).map(|_| Instant::now());
-        #[cfg(target_os = "linux")]
-        if let Some(now) = write_started && let Some(us) = busy.update(now, true) {
-            set_busy_poll(raw_fd, us);
+        if let Some(now) = write_started {
+            if tick_gate.on_media(now) {
+                tcp_tick.reset();
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(us) = busy.update(now, true) {
+                set_busy_poll(raw_fd, us);
+            }
         }
         // Coalesce single packet (or stereo pair: hdr1 + eye1 + hdr2 + eye2) into
         // one writev syscall without copying payloads into a staging buffer.
@@ -3289,6 +3348,21 @@ mod tests {
         assert_eq!(busy.update(later, true), None);
         busy.adaptive = false;
         assert_eq!(busy.update(later + Duration::from_secs(5), false), None);
+    }
+
+    #[test]
+    fn tcp_tick_gate_pauses_after_idle_and_resumes_on_media() {
+        let now = Instant::now();
+        let mut gate = TcpTickGate::new(now);
+        assert!(gate.on_tick(now, false));
+        assert!(gate.on_tick(now + Duration::from_millis(1999), false));
+        let idle = now + Duration::from_secs(2);
+        assert!(gate.on_tick(idle, true));
+        assert!(!gate.on_tick(idle, false));
+        assert!(gate.on_media(idle + Duration::from_secs(1)));
+        assert!(!gate.on_media(idle + Duration::from_secs(1)));
+        assert!(gate.on_tick(idle + Duration::from_secs(2), false));
+        assert!(!gate.on_tick(idle + Duration::from_secs(3), false));
     }
 
     #[test]

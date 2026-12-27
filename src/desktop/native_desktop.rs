@@ -3,7 +3,6 @@
 //! Tokio channel, no encoder child process or Annex-B splitting is needed.
 use std::ffi::c_void;
 use std::os::fd::{IntoRawFd, BorrowedFd};
-use std::collections::HashMap;
 use std::sync::{Arc, atomic::{AtomicU8, AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
@@ -35,6 +34,70 @@ impl PwFrame {
             pixels: std::ptr::null(), len: 0, width: 0, height: 0, stride: 0,
             fourcc: 0, modifier: 0, offset: 0, fd: -1, damage: -1,
             num_planes: 0, plane_fds: [-1; 4], plane_strides: [0; 4], plane_offsets: [0; 4],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(any(native_vaapi, native_qsv, native_vpl, test)), allow(dead_code))]
+pub(super) struct DmabufPlaneKey {
+    len: u8,
+    planes: [(u64, u64, u32); 4],
+}
+
+impl DmabufPlaneKey {
+    pub(super) fn from_frame(f: &PwFrame) -> Result<Self> {
+        let n = if (1..=4).contains(&f.num_planes) { f.num_planes as usize } else { 1 };
+        let mut planes = [(0u64, 0u64, 0u32); 4];
+        for (p, entry) in planes.iter_mut().take(n).enumerate() {
+            let (fd, off) = if f.num_planes >= 1 {
+                (f.plane_fds[p], f.plane_offsets[p])
+            } else {
+                (f.fd, f.offset)
+            };
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(fd, &mut st) } != 0 {
+                bail!("{}", crate::i18n::tr("DMA-BUF fstat failed", "DMA-BUF fstat 调用失败"));
+            }
+            *entry = (st.st_dev, st.st_ino, off);
+        }
+        Ok(Self { len: n as u8, planes })
+    }
+}
+
+pub(super) struct DmabufSlotCache<const N: usize> {
+    entries: [(DmabufPlaneKey, usize); N],
+    len: usize,
+}
+
+impl<const N: usize> DmabufSlotCache<N> {
+    pub(super) const fn new() -> Self {
+        Self {
+            entries: [(DmabufPlaneKey { len: 0, planes: [(0, 0, 0); 4] }, 0); N],
+            len: 0,
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(super) fn get(&self, key: DmabufPlaneKey) -> Option<usize> {
+        self.entries[..self.len]
+            .iter()
+            .find_map(|&(k, slot)| (k == key).then_some(slot))
+    }
+
+    pub(super) fn insert(&mut self, key: DmabufPlaneKey, slot: usize) {
+        for entry in &mut self.entries[..self.len] {
+            if entry.1 == slot {
+                entry.0 = key;
+                return;
+            }
+        }
+        if self.len < N {
+            self.entries[self.len] = (key, slot);
+            self.len += 1;
         }
     }
 }
@@ -699,7 +762,7 @@ impl Worker {
         // baseline; only a real subsequent channel rebind resets the rate.
         let mut last_channel = self.channel.load(Ordering::Relaxed);
         let mut format = None;
-        let mut imported = [HashMap::new(),HashMap::new()];
+        let mut imported = [DmabufSlotCache::<8>::new(), DmabufSlotCache::<8>::new()];
         let mut skipped: u64 = 0;
         let mut sent: u64 = 0;
         let mut report_at = started;
@@ -958,26 +1021,24 @@ impl Worker {
                                 false
                             };
                             if !converted_dmabuf_ada {
-                                let mut key = Vec::with_capacity(plane_count);
-                                let mut raw_planes = Vec::with_capacity(plane_count);
-                                for p in 0..plane_count {
-                                    let (pfd, pstride, poff) = if frame.num_planes >= 1 {
-                                        (frame.plane_fds[p], frame.plane_strides[p], frame.plane_offsets[p])
-                                    } else {
-                                        (frame.fd, frame.stride, frame.offset)
-                                    };
-                                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                                    if unsafe { libc::fstat(pfd, &mut st) } != 0 { bail!("{}", crate::i18n::tr("DMA-BUF fstat failed", "DMA-BUF fstat 调用失败")); }
-                                    key.push((st.st_dev, st.st_ino, poff));
-                                    raw_planes.push((unsafe { BorrowedFd::borrow_raw(pfd) }, pstride, poff));
-                                }
-                                let slot_res = if let Some(&slot) = imported.get(&key) {
+                                let key = DmabufPlaneKey::from_frame(&frame)?;
+                                let slot_res = if let Some(slot) = imported.get(key) {
                                     Ok(slot)
                                 } else {
-                                    if imported.len() >= 8 { bail!("{}", crate::i18n::tr("PipeWire DMA-BUF pool changed", "PipeWire DMA-BUF 缓冲池已变更")); }
-                                    vk.add_dmabuf_slot_planes(&raw_planes, frame.width, frame.height,
-                                        frame.modifier, fmt)
-                                        .map(|slot| { imported.insert(key, slot); slot })
+                                    if imported.len() >= 8 {
+                                        bail!("{}", crate::i18n::tr("PipeWire DMA-BUF pool changed", "PipeWire DMA-BUF 缓冲池已变更"));
+                                    }
+                                    let mut raw_planes = Vec::with_capacity(plane_count);
+                                    for p in 0..plane_count {
+                                        let (pfd, pstride, poff) = if frame.num_planes >= 1 {
+                                            (frame.plane_fds[p], frame.plane_strides[p], frame.plane_offsets[p])
+                                        } else {
+                                            (frame.fd, frame.stride, frame.offset)
+                                        };
+                                        raw_planes.push((unsafe { BorrowedFd::borrow_raw(pfd) }, pstride, poff));
+                                    }
+                                    vk.add_dmabuf_slot_planes(&raw_planes, frame.width, frame.height, frame.modifier, fmt)
+                                        .inspect(|&slot| imported.insert(key, slot))
                                 };
                                 let slot = match slot_res {
                                     Ok(s) => s,
@@ -2166,5 +2227,35 @@ mod live_bench_tests {
         anyhow::ensure!(fps_edp >= 160.0, "Intel QSV eDP-1 slowed below 160 fps: {fps_edp:.2}");
         anyhow::ensure!(max_edp <= 25_000, "Intel QSV eDP-1 max latency > 25ms: {max_edp}us");
         Ok(())
+    }
+
+    #[test]
+    fn dmabuf_slot_cache_looks_up_replaces_and_caps() {
+        let key = |ino: u64, off: u32| DmabufPlaneKey {
+            len: 1,
+            planes: [(7, ino, off), (0, 0, 0), (0, 0, 0), (0, 0, 0)],
+        };
+        let mut cache = DmabufSlotCache::<2>::new();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.get(key(1, 0)), None);
+
+        cache.insert(key(1, 0), 0);
+        cache.insert(key(2, 0), 1);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(key(1, 0)), Some(0));
+        assert_eq!(cache.get(key(2, 0)), Some(1));
+        assert_eq!(cache.get(key(1, 64)), None);
+
+        // Replacing slot 0 keeps slot 1 cached.
+        cache.insert(key(3, 0), 0);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(key(1, 0)), None);
+        assert_eq!(cache.get(key(3, 0)), Some(0));
+        assert_eq!(cache.get(key(2, 0)), Some(1));
+
+        // Beyond capacity N, a brand new slot index is ignored.
+        cache.insert(key(4, 0), 2);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(key(4, 0)), None);
     }
 }

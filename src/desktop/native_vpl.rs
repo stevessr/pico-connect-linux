@@ -598,9 +598,8 @@ pub(super) fn run_pipewire(
     index: &mut u32,
 ) -> Result<()> {
     crate::thread_sched::configure_realtime_media_thread("desktop-vpl-pw");
-    use std::collections::HashMap;
     use std::os::fd::IntoRawFd;
-    use super::native_desktop::PwFrame;
+    use super::native_desktop::{DmabufPlaneKey, DmabufSlotCache, PwFrame};
     unsafe extern "C" {
         fn pico_pw_open(
             fd: i32, node: u32, fps: u32,
@@ -638,7 +637,7 @@ pub(super) fn run_pipewire(
     info!(node = pw.node_id, codec = ?cfg.codec, "native PipeWire DMA-BUF -> Intel oneVPL active");
     let mut abr = super::desktop_adaptation::DesktopAbrState::new(kbps);
     let node_label = format!("pw-{}", pw.node_id);
-    let mut bound: HashMap<Vec<(u64, u64, u32)>, usize> = HashMap::new();
+    let mut bound = DmabufSlotCache::<2>::new();
     let mut next_slot = 0usize;
     let mut frame = PwFrame::empty();
     let mut started = false;
@@ -684,13 +683,8 @@ pub(super) fn run_pipewire(
             } else {
                 ([frame.fd, -1, -1, -1], [frame.stride, 0, 0, 0], [frame.offset, 0, 0, 0])
             };
-            let mut key = Vec::with_capacity(n);
-            for p in 0..n {
-                let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                ensure!(unsafe { libc::fstat(fds[p], &mut st) } == 0, "DMA-BUF fstat failed");
-                key.push((st.st_dev, st.st_ino, offsets[p]));
-            }
-            let slot = if let Some(&s) = bound.get(&key) { s } else {
+            let key = DmabufPlaneKey::from_frame(&frame)?;
+            let slot = if let Some(s) = bound.get(key) { s } else {
                 let s = next_slot & 1;
                 next_slot = next_slot.wrapping_add(1);
                 let mut err = [0 as c_char; 256];
@@ -703,7 +697,6 @@ pub(super) fn run_pipewire(
                     )
                 };
                 ensure!(brc == 0, "{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
-                if bound.len() >= 2 { bound.clear(); }
                 bound.insert(key, s);
                 s
             };
