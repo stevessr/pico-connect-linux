@@ -670,9 +670,13 @@ public:
         desktop_10bit_ = false;
         desktop_quality_tier_ = 0;
         intra_refresh_active_ = false;
+        temporal_aq_active_ = false;
+        active_slices_ = 1;
     }
 
     bool IntraRefreshActive() const { return intra_refresh_active_; }
+    bool TemporalAqActive() const { return temporal_aq_active_; }
+    uint32_t ActiveSlices() const { return active_slices_; }
 
 private:
     bool RegisterDesktopSecondSlot(){
@@ -922,6 +926,7 @@ private:
         enc_cfg.rcParams.vbvInitialDelay = enc_cfg.rcParams.vbvBufferSize;
         enc_cfg.rcParams.zeroReorderDelay = 1;
         enc_cfg.rcParams.lowDelayKeyFrameScale = 2;
+        bool want_temporal_aq = false;
         if (desktop_pitch_) {
             enc_cfg.rcParams.enableLookahead = 0;
             enc_cfg.rcParams.lookaheadDepth = 0;
@@ -931,7 +936,15 @@ private:
             }
             enc_cfg.rcParams.enableAQ = want_aq ? 1 : 0;
             enc_cfg.rcParams.aqStrength = want_aq ? 6 : 0;
-            enc_cfg.rcParams.enableTemporalAQ = 0;
+            want_temporal_aq = want_aq && codec != kCodecAv1;
+            if (const char* taq = std::getenv("PICO_DESKTOP_NVENC_TEMPORAL_AQ")) {
+                want_temporal_aq = std::strcmp(taq, "0") != 0 && codec != kCodecAv1;
+                if (want_temporal_aq && !enc_cfg.rcParams.enableAQ) {
+                    enc_cfg.rcParams.enableAQ = 1;
+                    enc_cfg.rcParams.aqStrength = 6;
+                }
+            }
+            enc_cfg.rcParams.enableTemporalAQ = want_temporal_aq ? 1 : 0;
             NV_ENC_MULTI_PASS multi_pass = (desktop_quality_tier_ >= 1u)
                 ? NV_ENC_TWO_PASS_QUARTER_RESOLUTION
                 : NV_ENC_MULTI_PASS_DISABLED;
@@ -941,6 +954,11 @@ private:
                 else if (std::strcmp(mp, "full") == 0) multi_pass = NV_ENC_TWO_PASS_FULL_RESOLUTION;
             }
             enc_cfg.rcParams.multiPass = multi_pass;
+        }
+        uint32_t want_slices = 1;
+        if (const char* sl = std::getenv("PICO_NVENC_SLICES")) {
+            const int parsed = std::atoi(sl);
+            if (parsed > 1) want_slices = static_cast<uint32_t>(std::min(8, parsed));
         }
 
         if (codec == kCodecH264) {
@@ -952,6 +970,10 @@ private:
                 enc_cfg.encodeCodecConfig.h264Config.intraRefreshPeriod = refresh_period;
                 enc_cfg.encodeCodecConfig.h264Config.intraRefreshCnt = refresh_cnt;
                 enc_cfg.encodeCodecConfig.h264Config.outputRecoveryPointSEI = 1;
+            }
+            if (want_slices > 1) {
+                enc_cfg.encodeCodecConfig.h264Config.sliceMode = 3;
+                enc_cfg.encodeCodecConfig.h264Config.sliceModeData = want_slices;
             }
             if (desktop_pitch_) enc_cfg.encodeCodecConfig.h264Config.enableFillerDataInsertion = 0;
             enc_cfg.encodeCodecConfig.h264Config.chromaFormatIDC = 1; // YUV 4:2:0
@@ -970,6 +992,10 @@ private:
                 enc_cfg.encodeCodecConfig.hevcConfig.intraRefreshPeriod = refresh_period;
                 enc_cfg.encodeCodecConfig.hevcConfig.intraRefreshCnt = refresh_cnt;
                 enc_cfg.encodeCodecConfig.hevcConfig.outputRecoveryPointSEI = 1;
+            }
+            if (want_slices > 1) {
+                enc_cfg.encodeCodecConfig.hevcConfig.sliceMode = 3;
+                enc_cfg.encodeCodecConfig.hevcConfig.sliceModeData = want_slices;
             }
             if (desktop_pitch_) enc_cfg.encodeCodecConfig.hevcConfig.enableFillerDataInsertion = 0;
             enc_cfg.encodeCodecConfig.hevcConfig.chromaFormatIDC = 1; // YUV 4:2:0
@@ -1037,6 +1063,22 @@ private:
             s.enc_cfg.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
             st = nv_fns_.nvEncInitializeEncoder(s.encoder, &s.init_params);
         }
+        if (st != NV_ENC_SUCCESS && want_temporal_aq) {
+            want_temporal_aq = false;
+            s.enc_cfg.rcParams.enableTemporalAQ = 0;
+            st = nv_fns_.nvEncInitializeEncoder(s.encoder, &s.init_params);
+        }
+        if (st != NV_ENC_SUCCESS && want_slices > 1) {
+            want_slices = 1;
+            if (codec == kCodecH264) {
+                s.enc_cfg.encodeCodecConfig.h264Config.sliceMode = 0;
+                s.enc_cfg.encodeCodecConfig.h264Config.sliceModeData = 0;
+            } else if (codec == kCodecH265) {
+                s.enc_cfg.encodeCodecConfig.hevcConfig.sliceMode = 0;
+                s.enc_cfg.encodeCodecConfig.hevcConfig.sliceModeData = 0;
+            }
+            st = nv_fns_.nvEncInitializeEncoder(s.encoder, &s.init_params);
+        }
         if (st != NV_ENC_SUCCESS && want_gdr) {
             want_gdr = false;
             s.enc_cfg.gopLength = default_gop;
@@ -1069,6 +1111,8 @@ private:
             return false;
         }
         intra_refresh_active_ = want_gdr;
+        temporal_aq_active_ = want_temporal_aq;
+        active_slices_ = (codec == kCodecH264 || codec == kCodecH265) ? want_slices : 1u;
 
         // Register zero-copy VRAM CUdeviceptr directly as ABGR (= Vulkan R8G8B8A8_SRGB in LE memory)
         NV_ENC_REGISTER_RESOURCE reg{};
@@ -1168,6 +1212,8 @@ private:
     bool desktop_10bit_ = false;
     uint32_t desktop_quality_tier_ = 0;
     bool intra_refresh_active_ = false;
+    bool temporal_aq_active_ = false;
+    uint32_t active_slices_ = 1;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     uint32_t fps_ = 0;

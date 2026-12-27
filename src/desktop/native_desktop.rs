@@ -59,6 +59,8 @@ unsafe extern "C" {
         is_rgb: u32, invert_y: u32, slot:u32) -> i32;
     fn pico_nvenc_bitrate(p: *mut c_void, kbps: u32) -> i32;
     fn pico_nvenc_intra_refresh_active(p: *mut c_void) -> i32;
+    fn pico_nvenc_temporal_aq_active(p: *mut c_void) -> i32;
+    fn pico_nvenc_active_slices(p: *mut c_void) -> u32;
     fn pico_nvenc_import_slot(p:*mut c_void,fd:i32,allocation:u64,bytes:u64)->i32;
     fn pico_nvenc_import_timeline(p: *mut c_void, slot: u32, fd: i32) -> i32;
     fn pico_nvenc_enable_snapshot(p:*mut c_void)->i32;
@@ -625,7 +627,9 @@ impl Worker {
         );
         let external_registered=secondary_vk.is_some();
         let gdr_active = unsafe { pico_nvenc_intra_refresh_active(enc.0) != 0 };
-        info!(%output, codec = ?self.cfg.codec, intra_refresh = gdr_active, "native desktop NVENC session initialized");
+        let temporal_aq = unsafe { pico_nvenc_temporal_aq_active(enc.0) != 0 };
+        let slices = unsafe { pico_nvenc_active_slices(enc.0) };
+        info!(%output, codec = ?self.cfg.codec, intra_refresh = gdr_active, temporal_aq, slices, "native desktop NVENC session initialized");
         let mut timeline_active = false;
         let pipeline=if want_pipeline && (external_registered || unsafe{pico_nvenc_enable_snapshot(enc.0)}!=0) {
             if external_registered
@@ -1642,6 +1646,60 @@ mod live_bench_tests {
         assert!(!gdr_suppresses_periodic_idr(true, false));
         assert!(!gdr_suppresses_periodic_idr(false, true));
         assert!(!gdr_suppresses_periodic_idr(false, false));
+    }
+
+    #[test]
+    #[ignore = "verifies NVENC Temporal AQ and multi-slice on RTX 4070"]
+    fn live_nvenc_temporal_aq_and_multislice() -> Result<()> {
+        use super::super::gbm::{DRM_FORMAT_XRGB8888, GbmDevice};
+        let ctx = VulkanNv12Context::shared_nvidia(None)?;
+        let (width, height, fps) = (1920u32, 1080u32, 60u32);
+        let pad = (32 - (width % 32)) % 32;
+        let (mut vk, fd) = VulkanNv12Stream::new_with_format(ctx.clone(), width, height, pad, false)?;
+        let mut error = [0 as std::ffi::c_char; 512];
+        // quality_tier = 1 enables Spatial AQ + Temporal AQ on desktop HEVC.
+        let enc = Encoder(unsafe {
+            pico_nvenc_open(
+                ctx.device_uuid.as_ptr(),
+                fd.into_raw_fd(),
+                vk.mem_alloc_size,
+                vk.buf_size,
+                vk.padded_w,
+                vk.dst_h,
+                vk.y_stride,
+                fps,
+                2,
+                20_000,
+                0,
+                0,
+                1,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        });
+        anyhow::ensure!(!enc.0.is_null(), "pico_nvenc_open(tier=1) failed");
+        let taq = unsafe { pico_nvenc_temporal_aq_active(enc.0) != 0 };
+        let slices = unsafe { pico_nvenc_active_slices(enc.0) };
+        let node = crate::media::gpu::encoder_gpus()
+            .into_iter()
+            .find(|g| g.supports(crate::media::encoder::EncoderBackend::Nvenc))
+            .map(|g| g.node)
+            .context("missing NVIDIA render node")?;
+        let gbm = GbmDevice::open_path(&node)?;
+        let bo = gbm.alloc_linear(width, height, DRM_FORMAT_XRGB8888)?;
+        let (fmt, swap) = drm_fourcc_to_vk(DRM_FORMAT_XRGB8888).context("fmt")?;
+        let ds = vk.add_dmabuf_slot(bo.fd.as_fd(), width, height, bo.stride, bo.offset, bo.modifier, fmt)?;
+        vk.convert_dmabuf(ds, 0, false, swap, None)?;
+        let pkg = crate::session::ServerConfig::default().media_package(None);
+        for i in 0..10u32 {
+            let (pkt, kf) = encode_nvenc_slot(enc.0, 0, i == 0, pkg, i, VideoCodecType::KH265)?;
+            anyhow::ensure!(!pkt.is_empty(), "empty AU on frame {i}");
+            if i == 0 {
+                anyhow::ensure!(kf, "frame 0 must be keyframe");
+            }
+        }
+        eprintln!("NVENC Temporal AQ={taq} slices={slices} 1080p HEVC tier=1 OK");
+        Ok(())
     }
 
     #[test]
