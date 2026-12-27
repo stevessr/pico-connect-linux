@@ -53,23 +53,45 @@ fn gbm_api() -> Result<&'static GbmApi> {
         };
         let opt_sym = |name: &CStr| -> *mut c_void { libc::dlsym(lib, name.as_ptr()) };
 
-        let create_device = std::mem::transmute(sym(c"gbm_create_device")?);
-        let device_destroy = std::mem::transmute(sym(c"gbm_device_destroy")?);
-        let bo_create = std::mem::transmute(sym(c"gbm_bo_create")?);
+        let create_device = std::mem::transmute::<
+            *mut c_void,
+            unsafe extern "C" fn(c_int) -> *mut c_void,
+        >(sym(c"gbm_create_device")?);
+        let device_destroy = std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void)>(
+            sym(c"gbm_device_destroy")?,
+        );
+        let bo_create = std::mem::transmute::<
+            *mut c_void,
+            unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32) -> *mut c_void,
+        >(sym(c"gbm_bo_create")?);
         let p_mod = opt_sym(c"gbm_bo_create_with_modifiers");
         let bo_create_with_modifiers = if p_mod.is_null() {
             None
         } else {
-            Some(std::mem::transmute(p_mod))
+            Some(std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(*mut c_void, u32, u32, u32, *const u64, u32) -> *mut c_void,
+            >(p_mod))
         };
-        let bo_destroy = std::mem::transmute(sym(c"gbm_bo_destroy")?);
-        let bo_get_fd = std::mem::transmute(sym(c"gbm_bo_get_fd")?);
-        let bo_get_stride = std::mem::transmute(sym(c"gbm_bo_get_stride")?);
+        let bo_destroy = std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void)>(
+            sym(c"gbm_bo_destroy")?,
+        );
+        let bo_get_fd = std::mem::transmute::<
+            *mut c_void,
+            unsafe extern "C" fn(*mut c_void) -> c_int,
+        >(sym(c"gbm_bo_get_fd")?);
+        let bo_get_stride = std::mem::transmute::<
+            *mut c_void,
+            unsafe extern "C" fn(*mut c_void) -> u32,
+        >(sym(c"gbm_bo_get_stride")?);
         let p_get_mod = opt_sym(c"gbm_bo_get_modifier");
         let bo_get_modifier = if p_get_mod.is_null() {
             None
         } else {
-            Some(std::mem::transmute(p_get_mod))
+            Some(std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(*mut c_void) -> u64,
+            >(p_get_mod))
         };
 
         Ok(GbmApi {
@@ -81,8 +103,14 @@ fn gbm_api() -> Result<&'static GbmApi> {
             bo_get_fd,
             bo_get_stride,
             bo_get_modifier,
-            bo_get_plane_count: std::mem::transmute(sym(c"gbm_bo_get_plane_count")?),
-            bo_get_offset: std::mem::transmute(sym(c"gbm_bo_get_offset")?),
+            bo_get_plane_count: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(*mut c_void) -> c_int,
+            >(sym(c"gbm_bo_get_plane_count")?),
+            bo_get_offset: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(*mut c_void, c_int) -> u32,
+            >(sym(c"gbm_bo_get_offset")?),
         })
     });
     res.as_ref().map_err(|e| anyhow::anyhow!("{e}"))

@@ -145,10 +145,11 @@ impl CursorStyleObserver {
                 libc::dlclose(x11_lib);
                 return None;
             }
-            let x_open: FnXOpenDisplay = std::mem::transmute(sym_open);
-            let x_close_display: FnXCloseDisplay = std::mem::transmute(sym_close);
-            let x_free: FnXFree = std::mem::transmute(sym_free);
-            let xfixes_get_cursor_image: FnXFixesGetCursorImage = std::mem::transmute(sym_img);
+            let x_open = std::mem::transmute::<*mut c_void, FnXOpenDisplay>(sym_open);
+            let x_close_display = std::mem::transmute::<*mut c_void, FnXCloseDisplay>(sym_close);
+            let x_free = std::mem::transmute::<*mut c_void, FnXFree>(sym_free);
+            let xfixes_get_cursor_image =
+                std::mem::transmute::<*mut c_void, FnXFixesGetCursorImage>(sym_img);
 
             let display = x_open(std::ptr::null());
             if display.is_null() {

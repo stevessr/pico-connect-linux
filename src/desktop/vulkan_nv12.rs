@@ -835,169 +835,222 @@ struct PushParams {
     swap_rb: u32,
 }
 
-struct VkFns {
-    destroy_instance: unsafe extern "C" fn(VkInstance, *const c_void),
-    destroy_device: unsafe extern "C" fn(VkDevice, *const c_void),
-    get_device_queue: unsafe extern "C" fn(VkDevice, u32, u32, *mut VkQueue),
-    create_image: unsafe extern "C" fn(
-        VkDevice,
-        *const VkImageCreateInfo,
-        *const c_void,
-        *mut VkImage,
-    ) -> i32,
-    destroy_image: unsafe extern "C" fn(VkDevice, VkImage, *const c_void),
-    get_image_memory_requirements:
-        unsafe extern "C" fn(VkDevice, VkImage, *mut VkMemoryRequirements),
-    bind_image_memory: unsafe extern "C" fn(VkDevice, VkImage, VkDeviceMemory, u64) -> i32,
-    create_buffer: unsafe extern "C" fn(
-        VkDevice,
-        *const VkBufferCreateInfo,
-        *const c_void,
-        *mut VkBuffer,
-    ) -> i32,
-    destroy_buffer: unsafe extern "C" fn(VkDevice, VkBuffer, *const c_void),
-    get_buffer_memory_requirements:
-        unsafe extern "C" fn(VkDevice, VkBuffer, *mut VkMemoryRequirements),
-    bind_buffer_memory: unsafe extern "C" fn(VkDevice, VkBuffer, VkDeviceMemory, u64) -> i32,
-    allocate_memory: unsafe extern "C" fn(
-        VkDevice,
-        *const VkMemoryAllocateInfo,
-        *const c_void,
-        *mut VkDeviceMemory,
-    ) -> i32,
-    free_memory: unsafe extern "C" fn(VkDevice, VkDeviceMemory, *const c_void),
-    map_memory:
-        unsafe extern "C" fn(VkDevice, VkDeviceMemory, u64, u64, u32, *mut *mut c_void) -> i32,
-    unmap_memory: unsafe extern "C" fn(VkDevice, VkDeviceMemory),
-    get_memory_fd_khr: unsafe extern "C" fn(VkDevice, *const VkMemoryGetFdInfoKHR, *mut i32) -> i32,
-    get_memory_fd_properties_khr:
-        unsafe extern "C" fn(VkDevice, u32, i32, *mut VkMemoryFdPropertiesKHR) -> i32,
-    create_image_view: unsafe extern "C" fn(
-        VkDevice,
-        *const VkImageViewCreateInfo,
-        *const c_void,
-        *mut VkImageView,
-    ) -> i32,
-    destroy_image_view: unsafe extern "C" fn(VkDevice, VkImageView, *const c_void),
-    create_sampler: unsafe extern "C" fn(
-        VkDevice,
-        *const VkSamplerCreateInfo,
-        *const c_void,
-        *mut VkSampler,
-    ) -> i32,
-    destroy_sampler: unsafe extern "C" fn(VkDevice, VkSampler, *const c_void),
-    create_shader_module: unsafe extern "C" fn(
-        VkDevice,
-        *const VkShaderModuleCreateInfo,
-        *const c_void,
-        *mut VkShaderModule,
-    ) -> i32,
-    destroy_shader_module: unsafe extern "C" fn(VkDevice, VkShaderModule, *const c_void),
-    create_descriptor_set_layout: unsafe extern "C" fn(
-        VkDevice,
-        *const VkDescriptorSetLayoutCreateInfo,
-        *const c_void,
-        *mut VkDescriptorSetLayout,
-    ) -> i32,
-    destroy_descriptor_set_layout:
-        unsafe extern "C" fn(VkDevice, VkDescriptorSetLayout, *const c_void),
-    create_descriptor_pool: unsafe extern "C" fn(
-        VkDevice,
-        *const VkDescriptorPoolCreateInfo,
-        *const c_void,
-        *mut VkDescriptorPool,
-    ) -> i32,
-    destroy_descriptor_pool: unsafe extern "C" fn(VkDevice, VkDescriptorPool, *const c_void),
-    allocate_descriptor_sets: unsafe extern "C" fn(
-        VkDevice,
-        *const VkDescriptorSetAllocateInfo,
-        *mut VkDescriptorSet,
-    ) -> i32,
-    update_descriptor_sets:
-        unsafe extern "C" fn(VkDevice, u32, *const VkWriteDescriptorSet, u32, *const c_void),
-    create_pipeline_layout: unsafe extern "C" fn(
-        VkDevice,
-        *const VkPipelineLayoutCreateInfo,
-        *const c_void,
-        *mut VkPipelineLayout,
-    ) -> i32,
-    destroy_pipeline_layout: unsafe extern "C" fn(VkDevice, VkPipelineLayout, *const c_void),
-    create_compute_pipelines: unsafe extern "C" fn(
-        VkDevice,
-        u64,
-        u32,
-        *const VkComputePipelineCreateInfo,
-        *const c_void,
-        *mut VkPipeline,
-    ) -> i32,
-    destroy_pipeline: unsafe extern "C" fn(VkDevice, VkPipeline, *const c_void),
-    create_command_pool: unsafe extern "C" fn(
-        VkDevice,
-        *const VkCommandPoolCreateInfo,
-        *const c_void,
-        *mut VkCommandPool,
-    ) -> i32,
-    destroy_command_pool: unsafe extern "C" fn(VkDevice, VkCommandPool, *const c_void),
-    allocate_command_buffers: unsafe extern "C" fn(
-        VkDevice,
-        *const VkCommandBufferAllocateInfo,
-        *mut VkCommandBuffer,
-    ) -> i32,
-    reset_command_buffer: unsafe extern "C" fn(VkCommandBuffer, u32) -> i32,
-    begin_command_buffer:
-        unsafe extern "C" fn(VkCommandBuffer, *const VkCommandBufferBeginInfo) -> i32,
-    end_command_buffer: unsafe extern "C" fn(VkCommandBuffer) -> i32,
-    cmd_pipeline_barrier: unsafe extern "C" fn(
-        VkCommandBuffer,
-        u32,
-        u32,
-        u32,
-        u32,
-        *const VkMemoryBarrier,
-        u32,
-        *const c_void,
-        u32,
-        *const VkImageMemoryBarrier,
-    ),
-    cmd_bind_pipeline: unsafe extern "C" fn(VkCommandBuffer, u32, VkPipeline),
-    cmd_bind_descriptor_sets:
-        unsafe extern "C" fn(VkCommandBuffer, u32, VkPipelineLayout, u32, u32, *const VkDescriptorSet, u32, *const u32),
-    cmd_push_constants:
-        unsafe extern "C" fn(VkCommandBuffer, VkPipelineLayout, u32, u32, u32, *const c_void),
-    cmd_dispatch: unsafe extern "C" fn(VkCommandBuffer, u32, u32, u32),
-    cmd_dispatch_base: unsafe extern "C" fn(VkCommandBuffer, u32, u32, u32, u32, u32, u32),
-    cmd_copy_buffer_to_image: unsafe extern "C" fn(
-        VkCommandBuffer,
-        VkBuffer,
-        VkImage,
-        u32,
-        u32,
-        *const VkBufferImageCopy,
-    ),
-    create_fence: unsafe extern "C" fn(
-        VkDevice,
-        *const VkFenceCreateInfo,
-        *const c_void,
-        *mut VkFence,
-    ) -> i32,
-    destroy_fence: unsafe extern "C" fn(VkDevice, VkFence, *const c_void),
-    reset_fences: unsafe extern "C" fn(VkDevice, u32, *const VkFence) -> i32,
-    wait_for_fences: unsafe extern "C" fn(VkDevice, u32, *const VkFence, u32, u64) -> i32,
-    create_semaphore: Option<
-        unsafe extern "C" fn(
+macro_rules! vk_fns {
+    (
+        instance {
+            destroy_instance: unsafe extern "C" fn($($di_arg:ty),* $(,)?),
+        }
+        required {
+            $($rfield:ident: unsafe extern "C" fn($($rarg:ty),* $(,)?) $(-> $rret:ty)? = $rsym:expr,)*
+        }
+        optional {
+            $($ofield:ident: unsafe extern "C" fn($($oarg:ty),* $(,)?) $(-> $oret:ty)? = $osym:expr,)*
+        }
+    ) => {
+        struct VkFns {
+            destroy_instance: unsafe extern "C" fn($($di_arg),*),
+            $($rfield: unsafe extern "C" fn($($rarg),*) $(-> $rret)?,)*
+            $($ofield: Option<unsafe extern "C" fn($($oarg),*) $(-> $oret)?>,)*
+        }
+
+        impl VkFns {
+            unsafe fn load(
+                gdpa: unsafe extern "C" fn(VkDevice, *const c_char) -> *const c_void,
+                device: VkDevice,
+                enable_timeline: bool,
+                destroy_instance: unsafe extern "C" fn($($di_arg),*),
+            ) -> Result<Self> {
+                unsafe {
+                    Ok(Self {
+                        destroy_instance,
+                        $($rfield: std::mem::transmute::<
+                            *const c_void,
+                            unsafe extern "C" fn($($rarg),*) $(-> $rret)?,
+                        >(get_dev_proc(gdpa, device, $rsym)?),)*
+                        $($ofield: if enable_timeline {
+                            get_dev_proc(gdpa, device, $osym).ok().map(|p| {
+                                std::mem::transmute::<
+                                    *const c_void,
+                                    unsafe extern "C" fn($($oarg),*) $(-> $oret)?,
+                                >(p)
+                            })
+                        } else {
+                            None
+                        },)*
+                    })
+                }
+            }
+        }
+    };
+}
+
+vk_fns! {
+    instance {
+        destroy_instance: unsafe extern "C" fn(VkInstance, *const c_void),
+    }
+    required {
+        destroy_device: unsafe extern "C" fn(VkDevice, *const c_void) = c"vkDestroyDevice",
+        get_device_queue: unsafe extern "C" fn(VkDevice, u32, u32, *mut VkQueue) = c"vkGetDeviceQueue",
+        create_image: unsafe extern "C" fn(
+            VkDevice,
+            *const VkImageCreateInfo,
+            *const c_void,
+            *mut VkImage,
+        ) -> i32 = c"vkCreateImage",
+        destroy_image: unsafe extern "C" fn(VkDevice, VkImage, *const c_void) = c"vkDestroyImage",
+        get_image_memory_requirements:
+            unsafe extern "C" fn(VkDevice, VkImage, *mut VkMemoryRequirements) = c"vkGetImageMemoryRequirements",
+        bind_image_memory: unsafe extern "C" fn(VkDevice, VkImage, VkDeviceMemory, u64) -> i32 = c"vkBindImageMemory",
+        create_buffer: unsafe extern "C" fn(
+            VkDevice,
+            *const VkBufferCreateInfo,
+            *const c_void,
+            *mut VkBuffer,
+        ) -> i32 = c"vkCreateBuffer",
+        destroy_buffer: unsafe extern "C" fn(VkDevice, VkBuffer, *const c_void) = c"vkDestroyBuffer",
+        get_buffer_memory_requirements:
+            unsafe extern "C" fn(VkDevice, VkBuffer, *mut VkMemoryRequirements) = c"vkGetBufferMemoryRequirements",
+        bind_buffer_memory: unsafe extern "C" fn(VkDevice, VkBuffer, VkDeviceMemory, u64) -> i32 = c"vkBindBufferMemory",
+        allocate_memory: unsafe extern "C" fn(
+            VkDevice,
+            *const VkMemoryAllocateInfo,
+            *const c_void,
+            *mut VkDeviceMemory,
+        ) -> i32 = c"vkAllocateMemory",
+        free_memory: unsafe extern "C" fn(VkDevice, VkDeviceMemory, *const c_void) = c"vkFreeMemory",
+        map_memory:
+            unsafe extern "C" fn(VkDevice, VkDeviceMemory, u64, u64, u32, *mut *mut c_void) -> i32 = c"vkMapMemory",
+        unmap_memory: unsafe extern "C" fn(VkDevice, VkDeviceMemory) = c"vkUnmapMemory",
+        get_memory_fd_khr: unsafe extern "C" fn(VkDevice, *const VkMemoryGetFdInfoKHR, *mut i32) -> i32 = c"vkGetMemoryFdKHR",
+        get_memory_fd_properties_khr:
+            unsafe extern "C" fn(VkDevice, u32, i32, *mut VkMemoryFdPropertiesKHR) -> i32 = c"vkGetMemoryFdPropertiesKHR",
+        create_image_view: unsafe extern "C" fn(
+            VkDevice,
+            *const VkImageViewCreateInfo,
+            *const c_void,
+            *mut VkImageView,
+        ) -> i32 = c"vkCreateImageView",
+        destroy_image_view: unsafe extern "C" fn(VkDevice, VkImageView, *const c_void) = c"vkDestroyImageView",
+        create_sampler: unsafe extern "C" fn(
+            VkDevice,
+            *const VkSamplerCreateInfo,
+            *const c_void,
+            *mut VkSampler,
+        ) -> i32 = c"vkCreateSampler",
+        destroy_sampler: unsafe extern "C" fn(VkDevice, VkSampler, *const c_void) = c"vkDestroySampler",
+        create_shader_module: unsafe extern "C" fn(
+            VkDevice,
+            *const VkShaderModuleCreateInfo,
+            *const c_void,
+            *mut VkShaderModule,
+        ) -> i32 = c"vkCreateShaderModule",
+        destroy_shader_module: unsafe extern "C" fn(VkDevice, VkShaderModule, *const c_void) = c"vkDestroyShaderModule",
+        create_descriptor_set_layout: unsafe extern "C" fn(
+            VkDevice,
+            *const VkDescriptorSetLayoutCreateInfo,
+            *const c_void,
+            *mut VkDescriptorSetLayout,
+        ) -> i32 = c"vkCreateDescriptorSetLayout",
+        destroy_descriptor_set_layout:
+            unsafe extern "C" fn(VkDevice, VkDescriptorSetLayout, *const c_void) = c"vkDestroyDescriptorSetLayout",
+        create_descriptor_pool: unsafe extern "C" fn(
+            VkDevice,
+            *const VkDescriptorPoolCreateInfo,
+            *const c_void,
+            *mut VkDescriptorPool,
+        ) -> i32 = c"vkCreateDescriptorPool",
+        destroy_descriptor_pool: unsafe extern "C" fn(VkDevice, VkDescriptorPool, *const c_void) = c"vkDestroyDescriptorPool",
+        allocate_descriptor_sets: unsafe extern "C" fn(
+            VkDevice,
+            *const VkDescriptorSetAllocateInfo,
+            *mut VkDescriptorSet,
+        ) -> i32 = c"vkAllocateDescriptorSets",
+        update_descriptor_sets:
+            unsafe extern "C" fn(VkDevice, u32, *const VkWriteDescriptorSet, u32, *const c_void) = c"vkUpdateDescriptorSets",
+        create_pipeline_layout: unsafe extern "C" fn(
+            VkDevice,
+            *const VkPipelineLayoutCreateInfo,
+            *const c_void,
+            *mut VkPipelineLayout,
+        ) -> i32 = c"vkCreatePipelineLayout",
+        destroy_pipeline_layout: unsafe extern "C" fn(VkDevice, VkPipelineLayout, *const c_void) = c"vkDestroyPipelineLayout",
+        create_compute_pipelines: unsafe extern "C" fn(
+            VkDevice,
+            u64,
+            u32,
+            *const VkComputePipelineCreateInfo,
+            *const c_void,
+            *mut VkPipeline,
+        ) -> i32 = c"vkCreateComputePipelines",
+        destroy_pipeline: unsafe extern "C" fn(VkDevice, VkPipeline, *const c_void) = c"vkDestroyPipeline",
+        create_command_pool: unsafe extern "C" fn(
+            VkDevice,
+            *const VkCommandPoolCreateInfo,
+            *const c_void,
+            *mut VkCommandPool,
+        ) -> i32 = c"vkCreateCommandPool",
+        destroy_command_pool: unsafe extern "C" fn(VkDevice, VkCommandPool, *const c_void) = c"vkDestroyCommandPool",
+        allocate_command_buffers: unsafe extern "C" fn(
+            VkDevice,
+            *const VkCommandBufferAllocateInfo,
+            *mut VkCommandBuffer,
+        ) -> i32 = c"vkAllocateCommandBuffers",
+        reset_command_buffer: unsafe extern "C" fn(VkCommandBuffer, u32) -> i32 = c"vkResetCommandBuffer",
+        begin_command_buffer:
+            unsafe extern "C" fn(VkCommandBuffer, *const VkCommandBufferBeginInfo) -> i32 = c"vkBeginCommandBuffer",
+        end_command_buffer: unsafe extern "C" fn(VkCommandBuffer) -> i32 = c"vkEndCommandBuffer",
+        cmd_pipeline_barrier: unsafe extern "C" fn(
+            VkCommandBuffer,
+            u32,
+            u32,
+            u32,
+            u32,
+            *const VkMemoryBarrier,
+            u32,
+            *const c_void,
+            u32,
+            *const VkImageMemoryBarrier,
+        ) = c"vkCmdPipelineBarrier",
+        cmd_bind_pipeline: unsafe extern "C" fn(VkCommandBuffer, u32, VkPipeline) = c"vkCmdBindPipeline",
+        cmd_bind_descriptor_sets:
+            unsafe extern "C" fn(VkCommandBuffer, u32, VkPipelineLayout, u32, u32, *const VkDescriptorSet, u32, *const u32) = c"vkCmdBindDescriptorSets",
+        cmd_push_constants:
+            unsafe extern "C" fn(VkCommandBuffer, VkPipelineLayout, u32, u32, u32, *const c_void) = c"vkCmdPushConstants",
+        cmd_dispatch: unsafe extern "C" fn(VkCommandBuffer, u32, u32, u32) = c"vkCmdDispatch",
+        cmd_dispatch_base: unsafe extern "C" fn(VkCommandBuffer, u32, u32, u32, u32, u32, u32) = c"vkCmdDispatchBase",
+        cmd_copy_buffer_to_image: unsafe extern "C" fn(
+            VkCommandBuffer,
+            VkBuffer,
+            VkImage,
+            u32,
+            u32,
+            *const VkBufferImageCopy,
+        ) = c"vkCmdCopyBufferToImage",
+        create_fence: unsafe extern "C" fn(
+            VkDevice,
+            *const VkFenceCreateInfo,
+            *const c_void,
+            *mut VkFence,
+        ) -> i32 = c"vkCreateFence",
+        destroy_fence: unsafe extern "C" fn(VkDevice, VkFence, *const c_void) = c"vkDestroyFence",
+        reset_fences: unsafe extern "C" fn(VkDevice, u32, *const VkFence) -> i32 = c"vkResetFences",
+        wait_for_fences: unsafe extern "C" fn(VkDevice, u32, *const VkFence, u32, u64) -> i32 = c"vkWaitForFences",
+        queue_submit: unsafe extern "C" fn(VkQueue, u32, *const VkSubmitInfo, VkFence) -> i32 = c"vkQueueSubmit",
+        device_wait_idle: unsafe extern "C" fn(VkDevice) -> i32 = c"vkDeviceWaitIdle",
+    }
+    optional {
+        create_semaphore: unsafe extern "C" fn(
             VkDevice,
             *const VkSemaphoreCreateInfo,
             *const c_void,
             *mut VkSemaphore,
-        ) -> i32,
-    >,
-    destroy_semaphore: Option<unsafe extern "C" fn(VkDevice, VkSemaphore, *const c_void)>,
-    get_semaphore_fd_khr:
-        Option<unsafe extern "C" fn(VkDevice, *const VkSemaphoreGetFdInfoKHR, *mut i32) -> i32>,
-    import_semaphore_fd_khr:
-        Option<unsafe extern "C" fn(VkDevice, *const VkImportSemaphoreFdInfoKHR) -> i32>,
-    queue_submit: unsafe extern "C" fn(VkQueue, u32, *const VkSubmitInfo, VkFence) -> i32,
-    device_wait_idle: unsafe extern "C" fn(VkDevice) -> i32,
+        ) -> i32 = c"vkCreateSemaphore",
+        destroy_semaphore: unsafe extern "C" fn(VkDevice, VkSemaphore, *const c_void) = c"vkDestroySemaphore",
+        get_semaphore_fd_khr:
+            unsafe extern "C" fn(VkDevice, *const VkSemaphoreGetFdInfoKHR, *mut i32) -> i32 = c"vkGetSemaphoreFdKHR",
+        import_semaphore_fd_khr:
+            unsafe extern "C" fn(VkDevice, *const VkImportSemaphoreFdInfoKHR) -> i32 = c"vkImportSemaphoreFdKHR",
+    }
 }
 
 unsafe impl Send for VkFns {}
@@ -1118,14 +1171,19 @@ impl VulkanNv12Context {
             if sym.is_null() {
                 bail!("{}", crate::i18n::tr("missing vkGetInstanceProcAddr", "缺少 vkGetInstanceProcAddr"));
             }
-            let gipa: unsafe extern "C" fn(VkInstance, *const c_char) -> *const c_void =
-                std::mem::transmute(sym);
+            let gipa = std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(VkInstance, *const c_char) -> *const c_void,
+            >(sym);
 
-            let create_instance: unsafe extern "C" fn(
-                *const VkInstanceCreateInfo,
+            let create_instance = std::mem::transmute::<
                 *const c_void,
-                *mut VkInstance,
-            ) -> i32 = std::mem::transmute(get_inst_proc(
+                unsafe extern "C" fn(
+                    *const VkInstanceCreateInfo,
+                    *const c_void,
+                    *mut VkInstance,
+                ) -> i32,
+            >(get_inst_proc(
                 gipa,
                 std::ptr::null_mut(),
                 c"vkCreateInstance",
@@ -1156,40 +1214,45 @@ impl VulkanNv12Context {
             }
 
             macro_rules! iproc {
-                ($name:expr) => {
-                    std::mem::transmute(get_inst_proc(gipa, instance, $name)?)
+                ($name:expr, $ty:ty) => {
+                    std::mem::transmute::<*const c_void, $ty>(get_inst_proc(
+                        gipa, instance, $name,
+                    )?)
                 };
             }
-            let destroy_instance: unsafe extern "C" fn(VkInstance, *const c_void) =
-                iproc!(c"vkDestroyInstance");
-            let enumerate_physical_devices: unsafe extern "C" fn(
-                VkInstance,
-                *mut u32,
-                *mut VkPhysicalDevice,
-            ) -> i32 = iproc!(c"vkEnumeratePhysicalDevices");
-            let get_physical_device_properties2: unsafe extern "C" fn(
-                VkPhysicalDevice,
-                *mut VkPhysicalDeviceProperties2,
-            ) = iproc!(c"vkGetPhysicalDeviceProperties2");
-            let get_physical_device_queue_family_properties: unsafe extern "C" fn(
-                VkPhysicalDevice,
-                *mut u32,
-                *mut VkQueueFamilyProperties,
-            ) = iproc!(c"vkGetPhysicalDeviceQueueFamilyProperties");
-            let get_physical_device_memory_properties: unsafe extern "C" fn(
-                VkPhysicalDevice,
-                *mut VkPhysicalDeviceMemoryProperties,
-            ) = iproc!(c"vkGetPhysicalDeviceMemoryProperties");
-            let create_device: unsafe extern "C" fn(
-                VkPhysicalDevice,
-                *const VkDeviceCreateInfo,
-                *const c_void,
-                *mut VkDevice,
-            ) -> i32 = iproc!(c"vkCreateDevice");
-            let get_device_proc_addr: unsafe extern "C" fn(
-                VkDevice,
-                *const c_char,
-            ) -> *const c_void = iproc!(c"vkGetDeviceProcAddr");
+            let destroy_instance = iproc!(
+                c"vkDestroyInstance",
+                unsafe extern "C" fn(VkInstance, *const c_void)
+            );
+            let enumerate_physical_devices = iproc!(
+                c"vkEnumeratePhysicalDevices",
+                unsafe extern "C" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> i32
+            );
+            let get_physical_device_properties2 = iproc!(
+                c"vkGetPhysicalDeviceProperties2",
+                unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties2)
+            );
+            let get_physical_device_queue_family_properties = iproc!(
+                c"vkGetPhysicalDeviceQueueFamilyProperties",
+                unsafe extern "C" fn(VkPhysicalDevice, *mut u32, *mut VkQueueFamilyProperties)
+            );
+            let get_physical_device_memory_properties = iproc!(
+                c"vkGetPhysicalDeviceMemoryProperties",
+                unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties)
+            );
+            let create_device = iproc!(
+                c"vkCreateDevice",
+                unsafe extern "C" fn(
+                    VkPhysicalDevice,
+                    *const VkDeviceCreateInfo,
+                    *const c_void,
+                    *mut VkDevice,
+                ) -> i32
+            );
+            let get_device_proc_addr = iproc!(
+                c"vkGetDeviceProcAddr",
+                unsafe extern "C" fn(VkDevice, *const c_char) -> *const c_void
+            );
 
             let mut dev_count = 0u32;
             if enumerate_physical_devices(instance, &mut dev_count, std::ptr::null_mut()) != VK_SUCCESS || dev_count == 0 {
@@ -1247,9 +1310,15 @@ impl VulkanNv12Context {
                 p_queue_priorities: priorities.as_ptr(),
                 ..Default::default()
             };
-            let enumerate_ext: unsafe extern "C" fn(VkPhysicalDevice, *const c_char,
-                *mut u32, *mut VkExtensionProperties) -> i32 =
-                iproc!(c"vkEnumerateDeviceExtensionProperties");
+            let enumerate_ext = iproc!(
+                c"vkEnumerateDeviceExtensionProperties",
+                unsafe extern "C" fn(
+                    VkPhysicalDevice,
+                    *const c_char,
+                    *mut u32,
+                    *mut VkExtensionProperties,
+                ) -> i32
+            );
             let mut ext_count = 0;
             if enumerate_ext(phys, std::ptr::null(), &mut ext_count, std::ptr::null_mut()) != VK_SUCCESS {
                 destroy_instance(instance, std::ptr::null());
@@ -1268,8 +1337,10 @@ impl VulkanNv12Context {
                 CStr::from_ptr(e.name.as_ptr()) == *name));
             let mut dev_exts = vec![c"VK_KHR_external_memory".as_ptr(), c"VK_KHR_external_memory_fd".as_ptr()];
             if supports_dma { dev_exts.extend(dma_exts.iter().map(|e| e.as_ptr())); }
-            let get_format_properties: unsafe extern "C" fn(VkPhysicalDevice, u32, *mut VkFormatProperties2) =
-                iproc!(c"vkGetPhysicalDeviceFormatProperties2");
+            let get_format_properties = iproc!(
+                c"vkGetPhysicalDeviceFormatProperties2",
+                unsafe extern "C" fn(VkPhysicalDevice, u32, *mut VkFormatProperties2)
+            );
             let modifiers = |format| {
                 if !supports_dma { return Vec::new(); }
                 let mut list = VkDrmModifierList { s_type: 1000158000, ..Default::default() };
@@ -1303,8 +1374,14 @@ impl VulkanNv12Context {
                 p_next: (&mut fp16_features as *mut VkPhysicalDeviceShaderFloat16Int8Features).cast(),
                 ..Default::default()
             };
-            let get_features2: Option<unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures2)> =
-                get_inst_proc(gipa, instance, c"vkGetPhysicalDeviceFeatures2").ok().map(|p| std::mem::transmute(p));
+            let get_features2 = get_inst_proc(gipa, instance, c"vkGetPhysicalDeviceFeatures2")
+                .ok()
+                .map(|p| {
+                    std::mem::transmute::<
+                        *const c_void,
+                        unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures2),
+                    >(p)
+                });
             let (has_timeline_feature, has_fp16_feature) = if let Some(gf2) = get_features2 {
                 let mut f2 = VkPhysicalDeviceFeatures2 {
                     p_next: (&mut tl_features as *mut VkPhysicalDeviceTimelineSemaphoreFeatures).cast(),
@@ -1364,77 +1441,7 @@ impl VulkanNv12Context {
                 bail!("{}", crate::tr_fmt!("vkCreateDevice({dev_name}) failed: {rc}", "vkCreateDevice({dev_name}) 调用失败：{rc}"));
             }
 
-            macro_rules! dproc {
-                ($name:expr) => {
-                    std::mem::transmute(get_dev_proc(get_device_proc_addr, device, $name)?)
-                };
-            }
-            let fns = VkFns {
-                destroy_instance,
-                destroy_device: dproc!(c"vkDestroyDevice"),
-                get_device_queue: dproc!(c"vkGetDeviceQueue"),
-                create_image: dproc!(c"vkCreateImage"),
-                destroy_image: dproc!(c"vkDestroyImage"),
-                get_image_memory_requirements: dproc!(c"vkGetImageMemoryRequirements"),
-                bind_image_memory: dproc!(c"vkBindImageMemory"),
-                create_buffer: dproc!(c"vkCreateBuffer"),
-                destroy_buffer: dproc!(c"vkDestroyBuffer"),
-                get_buffer_memory_requirements: dproc!(c"vkGetBufferMemoryRequirements"),
-                bind_buffer_memory: dproc!(c"vkBindBufferMemory"),
-                allocate_memory: dproc!(c"vkAllocateMemory"),
-                free_memory: dproc!(c"vkFreeMemory"),
-                map_memory: dproc!(c"vkMapMemory"),
-                unmap_memory: dproc!(c"vkUnmapMemory"),
-                get_memory_fd_khr: dproc!(c"vkGetMemoryFdKHR"),
-                get_memory_fd_properties_khr: dproc!(c"vkGetMemoryFdPropertiesKHR"),
-                create_image_view: dproc!(c"vkCreateImageView"),
-                destroy_image_view: dproc!(c"vkDestroyImageView"),
-                create_sampler: dproc!(c"vkCreateSampler"),
-                destroy_sampler: dproc!(c"vkDestroySampler"),
-                create_shader_module: dproc!(c"vkCreateShaderModule"),
-                destroy_shader_module: dproc!(c"vkDestroyShaderModule"),
-                create_descriptor_set_layout: dproc!(c"vkCreateDescriptorSetLayout"),
-                destroy_descriptor_set_layout: dproc!(c"vkDestroyDescriptorSetLayout"),
-                create_descriptor_pool: dproc!(c"vkCreateDescriptorPool"),
-                destroy_descriptor_pool: dproc!(c"vkDestroyDescriptorPool"),
-                allocate_descriptor_sets: dproc!(c"vkAllocateDescriptorSets"),
-                update_descriptor_sets: dproc!(c"vkUpdateDescriptorSets"),
-                create_pipeline_layout: dproc!(c"vkCreatePipelineLayout"),
-                destroy_pipeline_layout: dproc!(c"vkDestroyPipelineLayout"),
-                create_compute_pipelines: dproc!(c"vkCreateComputePipelines"),
-                destroy_pipeline: dproc!(c"vkDestroyPipeline"),
-                create_command_pool: dproc!(c"vkCreateCommandPool"),
-                destroy_command_pool: dproc!(c"vkDestroyCommandPool"),
-                allocate_command_buffers: dproc!(c"vkAllocateCommandBuffers"),
-                reset_command_buffer: dproc!(c"vkResetCommandBuffer"),
-                begin_command_buffer: dproc!(c"vkBeginCommandBuffer"),
-                end_command_buffer: dproc!(c"vkEndCommandBuffer"),
-                cmd_pipeline_barrier: dproc!(c"vkCmdPipelineBarrier"),
-                cmd_bind_pipeline: dproc!(c"vkCmdBindPipeline"),
-                cmd_bind_descriptor_sets: dproc!(c"vkCmdBindDescriptorSets"),
-                cmd_push_constants: dproc!(c"vkCmdPushConstants"),
-                cmd_dispatch: dproc!(c"vkCmdDispatch"),
-                cmd_dispatch_base: dproc!(c"vkCmdDispatchBase"),
-                cmd_copy_buffer_to_image: dproc!(c"vkCmdCopyBufferToImage"),
-                create_fence: dproc!(c"vkCreateFence"),
-                destroy_fence: dproc!(c"vkDestroyFence"),
-                reset_fences: dproc!(c"vkResetFences"),
-                wait_for_fences: dproc!(c"vkWaitForFences"),
-                create_semaphore: if enable_timeline {
-                    get_dev_proc(get_device_proc_addr, device, c"vkCreateSemaphore").ok().map(|p| std::mem::transmute(p))
-                } else { None },
-                destroy_semaphore: if enable_timeline {
-                    get_dev_proc(get_device_proc_addr, device, c"vkDestroySemaphore").ok().map(|p| std::mem::transmute(p))
-                } else { None },
-                get_semaphore_fd_khr: if enable_timeline {
-                    get_dev_proc(get_device_proc_addr, device, c"vkGetSemaphoreFdKHR").ok().map(|p| std::mem::transmute(p))
-                } else { None },
-                import_semaphore_fd_khr: if enable_timeline {
-                    get_dev_proc(get_device_proc_addr, device, c"vkImportSemaphoreFdKHR").ok().map(|p| std::mem::transmute(p))
-                } else { None },
-                queue_submit: dproc!(c"vkQueueSubmit"),
-                device_wait_idle: dproc!(c"vkDeviceWaitIdle"),
-            };
+            let fns = VkFns::load(get_device_proc_addr, device, enable_timeline, destroy_instance)?;
 
             let mut queues = Vec::with_capacity(queue_count as usize);
             for index in 0..queue_count {
