@@ -1950,7 +1950,7 @@ async fn run_writer_half(
         active: true,
         last_media: Instant::now(),
     };
-    let mut timings = HashMap::<u8, [crate::media::timing::Samples; 2]>::new();
+    let mut timings = HashMap::<u8, [crate::media::timing::Samples; 3]>::new();
     let mut writes = [WriteWindow::default(); 256];
     let mut tcp_tick = tokio::time::interval(TCP_INFO_POLL_INTERVAL);
     tcp_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2170,8 +2170,9 @@ async fn run_writer_half(
             let completed = Instant::now();
             let channel = pkt.channel as usize;
             if crate::media::timing::enabled() {
-                let [queue, write] = timings.entry(pkt.channel).or_default();
+                let [queue, write, total] = timings.entry(pkt.channel).or_default();
                 let start = write_started.unwrap_or(completed);
+                total.record("tcp_total", &peer_addr, pkt.channel, completed.saturating_duration_since(since).as_micros() as u64);
                 queue.record("tcp_queue", &peer_addr, pkt.channel, start.saturating_duration_since(since).as_micros() as u64);
                 write.record("tcp_write", &peer_addr, pkt.channel, completed.saturating_duration_since(start).as_micros() as u64);
             }

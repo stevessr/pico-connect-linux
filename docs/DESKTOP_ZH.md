@@ -220,3 +220,5 @@ Wayfire 会话中记录过的输出。授权期间中断所留下的输出需要
 设置 `RUST_LOG=pico_connect_linux::frame_timing=debug`，各阶段每 256 个样本输出一次 P50、P95、P99（微秒）。Wayland 截屏按输出统计请求至取到帧的时间（`capture`）；等待画面变化的 `capture_damage_wait` 单独统计，含静止时间。原生桌面编码线程按通道记录 `encode`。TCP 按通道区分排队（`tcp_queue`）和写入本机套接字（`tcp_write`）；双目合并写入计入首通道。各窗口独立，不可相加推断头显端到端延迟。
 
 Linux TCP 默认在连续两秒没有音视频写入后关闭忙轮询，恢复媒体写入时重新请求 50 微秒。设置 `PICO_TCP_BUSY_POLL_US` 可固定该值（0 禁用）；实际支持取决于内核和网卡。
+
+`tcp_total` 按同一帧从入队到本机写入完成计时，不能用两个阶段的 P99 相加代替。排查偶发卡顿时短期开启 `RUST_LOG=pico_connect_linux::wire_video=trace`，可以按通道和帧序号关联 QSV 异步编码提交与 TCP 写入（限可识别序号的动态包）。提交耗时包含表面准备或缓存重发，不包含头显解码及显示时间。

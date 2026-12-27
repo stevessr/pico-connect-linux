@@ -17,8 +17,12 @@ impl Samples {
         if self.0.len() < WINDOW {
             return None;
         }
-        self.0.sort_unstable();
-        let result = [50, 95, 99].map(|p| self.0[(WINDOW * p).div_ceil(100) - 1]);
+        // Partition only the remaining upper tail after each exact rank.
+        let [mid, high, tail] = [50, 95, 99].map(|p| (WINDOW * p).div_ceil(100) - 1);
+        let (_, median, upper) = self.0.select_nth_unstable(mid);
+        let (_, p95, upper) = upper.select_nth_unstable(high - mid - 1);
+        let (_, p99, _) = upper.select_nth_unstable(tail - high - 1);
+        let result = [*median, *p95, *p99];
         self.0.clear();
         Some(result)
     }
@@ -60,4 +64,13 @@ fn nearest_rank_and_window_reset() {
         }
         assert_eq!(samples.push(1 + offset), Some([128, 244, 254].map(|n| n + offset)));
     }
+}
+
+#[test]
+fn selection_matches_sorted_ranks_with_ties() {
+    let mut samples = Samples::default();
+    let mut data: Vec<_> = (0..WINDOW).map(|n| ((n * 193) % 73) as u64).collect();
+    let actual = data.iter().filter_map(|&us| samples.push(us)).next().unwrap();
+    data.sort_unstable();
+    assert_eq!(actual, [data[127], data[243], data[253]]);
 }

@@ -620,6 +620,11 @@ impl Pipeline {
                                     done.accepted = sender.try_send_native_desktop_frame(
                                         input.channel, pkt, keyframe, job.fps,
                                     );
+                                    tracing::trace!(target: "pico_connect_linux::wire_video",
+                                        channel = input.channel, frame_index = frame_index.wrapping_sub(1),
+                                        pts, accepted = done.accepted, encode_us,
+                                        source_to_admission_us = input.captured_at.elapsed().as_micros() as u64,
+                                        "QSV frame admission");
                                 }
                             }
                         }
