@@ -1406,6 +1406,37 @@ impl PeerSender {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn set_busy_poll(fd: i32, us: libc::c_int) {
+    // Best effort: some kernels/NICs do not support busy polling.
+    unsafe {
+        libc::setsockopt(
+            fd, libc::SOL_SOCKET, SO_BUSY_POLL,
+            (&us as *const libc::c_int).cast(),
+            std::mem::size_of_val(&us) as libc::socklen_t,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct BusyPoll {
+    adaptive: bool,
+    active: bool,
+    last_media: Instant,
+}
+
+#[cfg(target_os = "linux")]
+impl BusyPoll {
+    fn update(&mut self, now: Instant, media: bool) -> Option<i32> {
+        if !self.adaptive { return None; }
+        if media { self.last_media = now; }
+        let active = now.saturating_duration_since(self.last_media) < Duration::from_secs(2);
+        if active == self.active { return None; }
+        self.active = active;
+        Some(if active { 50 } else { 0 })
+    }
+}
+
 /// Configure low-latency TCP socket options:
 /// - `TCP_NODELAY` (disable Nagle's algorithm)
 /// - 4 MiB send/recv buffers
@@ -1475,15 +1506,7 @@ pub fn configure_tcp_stream(stream: &TcpStream) {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(50);
             if busy_poll_us > 0 {
-                unsafe {
-                    let _ = libc::setsockopt(
-                        fd,
-                        libc::SOL_SOCKET,
-                        SO_BUSY_POLL,
-                        (&busy_poll_us as *const libc::c_int).cast::<libc::c_void>(),
-                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                    );
-                }
+                set_busy_poll(fd, busy_poll_us);
             }
         }
         // DSCP AF41 (34 << 2 = 0x88): maps to Wi-Fi WMM AC_VI (Video) on compliant routers
@@ -1921,6 +1944,12 @@ async fn run_writer_half(
     peer_addr: String,
 ) -> (PriorityReceiver, bool) {
     let raw_fd = write_half_raw_fd(&writer);
+    #[cfg(target_os = "linux")]
+    let mut busy = BusyPoll {
+        adaptive: std::env::var_os("PICO_TCP_BUSY_POLL_US").is_none(),
+        active: true,
+        last_media: Instant::now(),
+    };
     let mut timings = HashMap::<u8, [crate::media::timing::Samples; 2]>::new();
     let mut writes = [WriteWindow::default(); 256];
     let mut tcp_tick = tokio::time::interval(TCP_INFO_POLL_INTERVAL);
@@ -1964,6 +1993,10 @@ async fn run_writer_half(
             // Never replay missed samples in a burst after a blocked socket write.
             _ = tcp_tick.tick() => {
                 tcp_tick.reset();
+                #[cfg(target_os = "linux")]
+                if let Some(us) = busy.update(Instant::now(), false) {
+                    set_busy_poll(raw_fd, us);
+                }
                 let tcp_info = read_tcp_info(raw_fd);
                 video_queue.sample_link(tcp_info, tcp_unsent_bytes(raw_fd), &mut writes);
                 let cooldown_ok = last_purge.is_none_or(|t| t.elapsed() >= TCP_PURGE_COOLDOWN);
@@ -2074,6 +2107,10 @@ async fn run_writer_half(
             None => None,
         };
         let write_started = video_since.or(audio_since).map(|_| Instant::now());
+        #[cfg(target_os = "linux")]
+        if let Some(now) = write_started && let Some(us) = busy.update(now, true) {
+            set_busy_poll(raw_fd, us);
+        }
         // Coalesce single packet (or stereo pair: hdr1 + eye1 + hdr2 + eye2) into
         // one writev syscall without copying payloads into a staging buffer.
         let write_res = if let (Some(mate), Some(mhdr)) = (mate_pkt.as_ref(), mate_header.as_ref()) {
@@ -3191,6 +3228,21 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert!(!peer.defer_unbound_desktop(3));
         assert!(!PeerSender::benchmark_sink((0, 0)).defer_unbound_desktop(0));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn busy_poll_changes_only_on_media_transitions() {
+        let now = Instant::now();
+        let mut busy = BusyPoll { adaptive: true, active: true, last_media: now };
+        let later = now + Duration::from_secs(2);
+        assert_eq!(busy.update(now, false), None);
+        assert_eq!(busy.update(later, false), Some(0));
+        assert_eq!(busy.update(later, false), None);
+        assert_eq!(busy.update(later, true), Some(50));
+        assert_eq!(busy.update(later, true), None);
+        busy.adaptive = false;
+        assert_eq!(busy.update(later + Duration::from_secs(5), false), None);
     }
 
     #[test]

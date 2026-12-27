@@ -220,3 +220,5 @@ touch, X11 and KDE are unchanged.
 ### Frame timing percentiles
 
 Set `RUST_LOG=pico_connect_linux::frame_timing=debug` for P50/P95/P99 in microseconds per 256 samples. Wayland screencopy reports request-to-consumption time by output (`capture`); `capture_damage_wait` includes idle time and is counted separately. Native desktop workers report `encode` by channel. TCP distinguishes queue time (`tcp_queue`) from local socket writes (`tcp_write`); paired writes count once on the first channel. Windows are independent, not additive end-to-end headset latency.
+
+Linux TCP disables busy polling after two seconds without media writes and requests 50 µs when media resumes. Set `PICO_TCP_BUSY_POLL_US` to pin the value (0 disables it). Support depends on the kernel and NIC.
