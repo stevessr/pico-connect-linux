@@ -454,6 +454,8 @@ pub(super) fn run(
     let mut last_encode = Instant::now();
     let heartbeat = Duration::from_secs(1);
 
+    let mut idle_stop = stop.clone();
+    let mut idle_runtime = tokio::runtime::Handle::try_current().ok();
     while !*stop.borrow() && stop.has_changed().is_ok() {
         let ch = channel.load(Ordering::Acquire);
         if sender.defer_unbound_desktop(ch) {
@@ -476,6 +478,17 @@ pub(super) fn run(
         if congested {
             abr.wait_for_writer(&sender, ch);
             continue;
+        }
+        if started && !need_idr && cap.idle_fd().is_some() {
+            let remaining = heartbeat.saturating_sub(last_encode.elapsed());
+            if !remaining.is_zero() && idle_runtime.is_some() {
+                super::native_screencopy::wait_for_idle(
+                    &cap, &mut idle_runtime, &mut idle_stop, keyframe, remaining,
+                    ch, &channel, &sender, &mut need_idr,
+                );
+                if *stop.borrow() || stop.has_changed().is_err() { break; }
+                if channel.load(Ordering::Acquire) != ch { continue; }
+            }
         }
         let (encoded, encode_us) = if cap.next_with_timeout(&mut frame, 15)? {
             ensure!(frame.fd >= 0, "native Vulkan Video requires DMA-BUF");
