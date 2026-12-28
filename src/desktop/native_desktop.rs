@@ -792,6 +792,8 @@ impl Worker {
         let mut cached_rgb_logged = false;
         let mut encode_us = 0u128;
         let damage_enabled = !measuring && std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0");
+        let use_sync_file = std::env::var_os("PICO_DESKTOP_SYNC_FILE").is_none_or(|v| v != "0");
+        let dmabuf_ada_env = std::env::var("PICO_NVENC_ADA_DMABUF").ok();
         let abr_enabled = std::env::var_os("PICO_DESKTOP_ABR").is_none_or(|v| v != "0");
         let adaptive_gpu = !measuring && std::env::var_os("PICO_DESKTOP_GPU_ADAPTIVE").is_none_or(|v| v != "0");
         let monitor = super::nvidia_budget::Monitor::for_gpu(uuid);
@@ -945,17 +947,16 @@ impl Worker {
                         vk.color_flags = (if limited { 2 } else { 0 }) | color_flags;
                         let (fmt, swap) = drm_fourcc_to_vk(frame.fourcc).ok_or_else(|| anyhow::anyhow!("{}", crate::i18n::tr("unsupported RGB format", "不支持的 RGB 格式")))?;
                         if frame.fd >= 0 {
-                            let use_sync_file = std::env::var_os("PICO_DESKTOP_SYNC_FILE").is_none_or(|v| v != "0");
-                            let gpu_synced = use_sync_file && vk.import_dmabuf_sync_fd(frame.fd);
-                            if !gpu_synced {
-                                // Fallback: implicit DMA-BUF CPU poll.
-                                let mut pollfd = libc::pollfd { fd: frame.fd, events: libc::POLLIN, revents: 0 };
+                            let poll_dmabuf_cpu = |fd: i32| -> Result<()> {
+                                // Implicit DMA-BUF CPU poll (also required before Ada CPU mmap reads).
+                                let mut pollfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
                                 if unsafe { libc::poll(&mut pollfd, 1, 20) } != 1 ||
                                     pollfd.revents & libc::POLLIN == 0 ||
                                     pollfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
                                     bail!("{}", crate::i18n::tr("DMA-BUF acquire fence not ready", "DMA-BUF 获取同步栅栏未就绪"));
                                 }
-                            }
+                                Ok(())
+                            };
                             let plane_count = if (1..=4).contains(&frame.num_planes) {
                                 frame.num_planes as usize
                             } else {
@@ -967,7 +968,6 @@ impl Worker {
                             } else {
                                 frame.width == vk.dst_w && frame.height == vk.dst_h
                             };
-                            let dmabuf_ada_env = std::env::var("PICO_NVENC_ADA_DMABUF").ok();
                             let ada_dmabuf_eligible = plane_count == 1 && frame.modifier == 0
                                 && ada_ptx && slot_cached[target_slot] && color_flags == 0
                                 && self.transform <= 7 && !swap && (exact || scale_enabled)
@@ -1019,6 +1019,7 @@ impl Worker {
                                 Ok(true)
                             };
                             let converted_dmabuf_ada = if prefer_ada_dmabuf {
+                                poll_dmabuf_cpu(frame.fd)?;
                                 try_ada_dmabuf(&frame)?
                             } else {
                                 false
@@ -1040,42 +1041,55 @@ impl Worker {
                                         .inspect(|&slot| imported.insert(key, slot))
                                 };
                                 let slot = match slot_res {
-                                    Ok(s) => s,
-                                    Err(e) if ada_dmabuf_eligible && try_ada_dmabuf(&frame)? => {
-                                        debug!(%output, err = %e, "Vulkan DMA-BUF import failed; used Ada PTX linear DMA-BUF fallback");
-                                        continue;
+                                    Ok(s) => Some(s),
+                                    Err(e) if ada_dmabuf_eligible => {
+                                        poll_dmabuf_cpu(frame.fd)?;
+                                        if try_ada_dmabuf(&frame)? {
+                                            debug!(%output, err = %e, "Vulkan DMA-BUF import failed; used Ada PTX linear DMA-BUF fallback");
+                                            None
+                                        } else {
+                                            return Err(e);
+                                        }
                                     }
                                     Err(e) => return Err(e),
                                 };
-                                // Only upright 1:1 DMA-BUFs use buffer damage directly.
-                                let groups = if partial_damage && self.transform == 0 && !inverted
-                                    && frame.width == vk.dst_w && frame.height == vk.dst_h
-                                    && let ActiveCapture::Wayland(w) = &*cap {
-                                    let rect = if color_changed { None } else { w.damage_rect() };
-                                    surfaces.plan(target_slot, rect, vk.dst_w, vk.dst_h, vk.padded_w, convert_start)
-                                } else {
-                                    surfaces = SurfaceDamage::default();
-                                    None
-                                };
-                                if groups.is_some() { partial_frames += 1; }
-                                vk.submit_dmabuf(slot, self.transform, inverted, swap, groups)?;
-                                // PipeWire releases its buffer immediately at the end of this loop
-                                // iteration, so only skip CPU wait when Wayland ring holds the slot.
-                                let async_timeline = timeline_active && matches!(&cap, ActiveCapture::Wayland(_));
-                                if async_timeline {
-                                    pending_timeline_ready = Some(vk.last_timeline_value());
-                                    if let ActiveCapture::Wayland(w) = &mut *cap
-                                        && let Some(delay) = w.next_copy_delay()
-                                        && delay.is_zero()
-                                    {
-                                        if let Some(other) = other_vk {
-                                            other.wait_convert()?;
-                                        }
-                                        w.kick_next_copy()?;
+                                if let Some(slot) = slot {
+                                    // Import the acquire sync_file only when submitting to Vulkan so
+                                    // Ada CPU mmap paths never leave acquire_sem_armed dangling.
+                                    let gpu_synced = use_sync_file && vk.import_dmabuf_sync_fd(frame.fd);
+                                    if !gpu_synced {
+                                        poll_dmabuf_cpu(frame.fd)?;
                                     }
-                                } else {
-                                    pending_timeline_ready = None;
-                                    wait_convert_and_pump(vk, cap)?;
+                                    // Only upright 1:1 DMA-BUFs use buffer damage directly.
+                                    let groups = if partial_damage && self.transform == 0 && !inverted
+                                        && frame.width == vk.dst_w && frame.height == vk.dst_h
+                                        && let ActiveCapture::Wayland(w) = &*cap {
+                                        let rect = if color_changed { None } else { w.damage_rect() };
+                                        surfaces.plan(target_slot, rect, vk.dst_w, vk.dst_h, vk.padded_w, convert_start)
+                                    } else {
+                                        surfaces = SurfaceDamage::default();
+                                        None
+                                    };
+                                    if groups.is_some() { partial_frames += 1; }
+                                    vk.submit_dmabuf(slot, self.transform, inverted, swap, groups)?;
+                                    // PipeWire releases its buffer immediately at the end of this loop
+                                    // iteration, so only skip CPU wait when Wayland ring holds the slot.
+                                    let async_timeline = timeline_active && matches!(&cap, ActiveCapture::Wayland(_));
+                                    if async_timeline {
+                                        pending_timeline_ready = Some(vk.last_timeline_value());
+                                        if let ActiveCapture::Wayland(w) = &mut *cap
+                                            && let Some(delay) = w.next_copy_delay()
+                                            && delay.is_zero()
+                                        {
+                                            if let Some(other) = other_vk {
+                                                other.wait_convert()?;
+                                            }
+                                            w.kick_next_copy()?;
+                                        }
+                                    } else {
+                                        pending_timeline_ready = None;
+                                        wait_convert_and_pump(vk, cap)?;
+                                    }
                                 }
                             }
                         } else {
