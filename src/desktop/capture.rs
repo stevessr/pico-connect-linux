@@ -1006,26 +1006,31 @@ pub fn spawn_desktop_video_streamer(
                 warn!(%display_id, "{}", crate::i18n::tr("native niri capture failed; falling back to existing screencopy", "原生 niri 采集失败；正在回退至原有屏幕采集路径"));
             }
         }
-        let resolved_capture = match capture_source {
-            CaptureSource::Auto if niri_gpu => CaptureSource::PipeWire,
-            CaptureSource::Auto if screencopy_output.is_some() && (prefer_screencopy() || prefer_native_screencopy(cfg.backend)) => {
-                CaptureSource::Screencopy
-            }
-            CaptureSource::Screencopy if screencopy_output.is_none() => CaptureSource::PipeWire,
-            CaptureSource::Auto => {
-                // On Wayland (e.g. KDE Plasma 6), WAYLAND_DISPLAY is set even when XWayland
-                // also sets DISPLAY=:0; always prefer PipeWire ScreenCast over X11 on Wayland!
-                if vdisp_mgr.pipewire_node_id(&display_id).await.is_some()
-                    || std::env::var("WAYLAND_DISPLAY").is_ok()
-                {
-                    CaptureSource::PipeWire
-                } else if std::env::var("DISPLAY").is_ok() {
-                    CaptureSource::X11
-                } else {
-                    CaptureSource::TestPattern
+        let wayfire_monitor = vdisp_mgr.uses_wayfire_monitor(&display_id).await;
+        let resolved_capture = if wayfire_monitor {
+            CaptureSource::PipeWire
+        } else {
+            match capture_source {
+                CaptureSource::Auto if niri_gpu => CaptureSource::PipeWire,
+                CaptureSource::Auto if screencopy_output.is_some() && (prefer_screencopy() || prefer_native_screencopy(cfg.backend)) => {
+                    CaptureSource::Screencopy
                 }
+                CaptureSource::Screencopy if screencopy_output.is_none() => CaptureSource::PipeWire,
+                CaptureSource::Auto => {
+                    // On Wayland (e.g. KDE Plasma 6), WAYLAND_DISPLAY is set even when XWayland
+                    // also sets DISPLAY=:0; always prefer PipeWire ScreenCast over X11 on Wayland!
+                    if vdisp_mgr.pipewire_node_id(&display_id).await.is_some()
+                        || std::env::var("WAYLAND_DISPLAY").is_ok()
+                    {
+                        CaptureSource::PipeWire
+                    } else if std::env::var("DISPLAY").is_ok() {
+                        CaptureSource::X11
+                    } else {
+                        CaptureSource::TestPattern
+                    }
+                }
+                other => other,
             }
-            other => other,
         };
 
         if resolved_capture == CaptureSource::PipeWire {
@@ -1049,7 +1054,8 @@ pub fn spawn_desktop_video_streamer(
                 }
             }
 
-            let has_pw = vdisp_mgr.pipewire_node_id(&display_id).await.is_some()
+            let has_pw = wayfire_monitor
+                || vdisp_mgr.pipewire_node_id(&display_id).await.is_some()
                 || std::env::var("PICO_PW_NODE")
                     .ok()
                     .and_then(|s| s.parse::<u32>().ok())
@@ -2333,6 +2339,7 @@ async fn run_gstreamer_pipewire_capture(
     let measuring = sender.benchmark_origin.is_some();
     let mut skip_portal_fd = false;
     let mut portal_reopens: u32 = 0;
+    let wayfire_monitor = vdisp_mgr.uses_wayfire_monitor(&display_id).await;
     let mut reconnect = Reconnect::new();
     let mut import_dmabuf = false;
     let has_gdp = backend == EncoderBackend::Nvenc && gst_element_available("gdppay");
@@ -2370,7 +2377,7 @@ async fn run_gstreamer_pipewire_capture(
     'pipeline_loop: while !*stop_rx.borrow() && stop_rx.has_changed().is_ok() {
         let pw = match vdisp_mgr.open_pipewire_source(&display_id).await {
             Some(src) => src,
-            None if measuring => return false,
+            None if measuring || wayfire_monitor => return false,
             None => match std::env::var("PICO_PW_NODE")
                 .ok()
                 .and_then(|s| s.parse::<u32>().ok())
@@ -2677,6 +2684,16 @@ async fn run_gstreamer_pipewire_capture(
             let _ = gst_child.kill().await;
             if *stop_rx.borrow() || stop_rx.has_changed().is_err() { return false; }
             if restart_for_keyframe {
+                continue;
+            }
+            if frames_this_run == 0
+                && wayfire_monitor
+                && portal_reopens == 0
+                && !measuring
+                && !*stop_rx.borrow()
+            {
+                portal_reopens += 1;
+                vdisp_mgr.invalidate_wayfire_capture(&display_id, pw.node_id).await;
                 continue;
             }
             if framing_failed || frames_this_run == 0 {
@@ -3094,6 +3111,16 @@ async fn run_gstreamer_pipewire_capture(
         {
             warn!(display = %display_id, "PipeWire capture produced 0 frames; retrying with GL DMA-BUF import");
             import_dmabuf = true;
+            continue;
+        }
+        if frames_this_run == 0
+            && wayfire_monitor
+            && portal_reopens == 0
+            && !measuring
+            && !*stop_rx.borrow()
+        {
+            portal_reopens += 1;
+            vdisp_mgr.invalidate_wayfire_capture(&display_id, pw.node_id).await;
             continue;
         }
         if frames_this_run == 0

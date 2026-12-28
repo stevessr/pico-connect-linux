@@ -110,6 +110,11 @@ enum ActiveVirtualBackend {
         session: Arc<Session<Screencast>>,
         output: HeadlessOutput,
     },
+    WayfireMonitor {
+        output: HeadlessOutput,
+        proxy: Option<Arc<Screencast>>,
+        session: Option<Arc<Session<Screencast>>>,
+    },
     NiriDrmVirtual {
         output_name: String,
     },
@@ -166,6 +171,8 @@ pub struct VirtualDisplayManager {
     physical_generation: Arc<AtomicU64>,
     physical_in_flight: Arc<AtomicBool>,
     physical_notify: Arc<Notify>,
+    wayfire_capture: Arc<Mutex<()>>,
+    wayfire_outputs: Arc<std::sync::RwLock<Option<Arc<OutputRegistry>>>>,
     pending_wayfire_portal_cleanup: Arc<Mutex<HashMap<String, WayfirePortalCleanup>>>,
     niri_create_lock: Arc<Mutex<()>>,
     create_lock: Arc<Mutex<()>>,
@@ -186,6 +193,8 @@ impl Default for VirtualDisplayManager {
             physical_generation: Arc::new(AtomicU64::new(0)),
             physical_in_flight: Arc::new(AtomicBool::new(false)),
             physical_notify: Arc::new(Notify::new()),
+            wayfire_capture: Arc::new(Mutex::new(())),
+            wayfire_outputs: Arc::new(std::sync::RwLock::new(None)),
             pending_wayfire_portal_cleanup: Arc::new(Mutex::new(HashMap::new())),
             niri_create_lock: Arc::new(Mutex::new(())),
             create_lock: Arc::new(Mutex::new(())),
@@ -260,9 +269,15 @@ impl VirtualDisplayManager {
         self.max_displays.load(Ordering::Acquire).clamp(1, 31)
     }
 
+    async fn wayfire_output_registry(&self) -> Result<Arc<OutputRegistry>> {
+        let registry = OutputRegistry::open().await?;
+        *self.wayfire_outputs.write().unwrap() = Some(registry.clone());
+        Ok(registry)
+    }
+
     pub(crate) async fn clean_up_wayfire_outputs(&self) {
         if super::wayfire::is_wayfire()
-            && let Err(error) = super::wayfire::OutputRegistry::open().await
+            && let Err(error) = self.wayfire_output_registry().await
         {
             warn!(%error, "could not clean up Wayfire virtual outputs");
         }
@@ -383,12 +398,33 @@ impl VirtualDisplayManager {
             return Ok((info, None));
         }
 
-        if wayfire::is_wayfire()
-            && std::env::var_os("PICO_WAYFIRE_EXPERIMENTAL_VIRTUAL").as_deref()
-                == Some(std::ffi::OsStr::new("1"))
-        {
+        if wayfire::is_wayfire() {
             self.retry_wayfire_portal_cleanup().await;
-            return self.create_experimental_wayfire_virtual(display_id, width, height).await;
+            if std::env::var_os("PICO_WAYFIRE_EXPERIMENTAL_VIRTUAL").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                return self
+                    .create_experimental_wayfire_virtual(display_id, width, height)
+                    .await;
+            }
+            let registry = self.wayfire_output_registry().await?;
+            let (output, info) =
+                HeadlessOutput::create(registry, display_id.clone(), width, height).await?;
+            info!(id = %display_id, output = %info.display_name, "created Wayfire virtual display");
+            self.inner.lock().await.insert(
+                display_id.clone(),
+                ActiveVirtualDisplay {
+                    display_id,
+                    pipewire_node_id: 0,
+                    info: info.clone(),
+                    backend: Some(ActiveVirtualBackend::WayfireMonitor {
+                        output,
+                        proxy: None,
+                        session: None,
+                    }),
+                },
+            );
+            return Ok((info, None));
         }
 
         let outputs_before = layout_outputs().await;
@@ -1350,7 +1386,12 @@ modprobe -r vkms 2>/dev/null || true
                         "live resolution change is not supported for Hyprland headless virtual displays"
                     );
                 }
-                Some(ActiveVirtualBackend::Portal { .. } | ActiveVirtualBackend::WayfirePortal { .. }) | None => {
+                Some(
+                    ActiveVirtualBackend::Portal { .. }
+                    | ActiveVirtualBackend::WayfirePortal { .. }
+                    | ActiveVirtualBackend::WayfireMonitor { .. },
+                )
+                | None => {
                     anyhow::bail!(
                         "live resolution change is not supported for ScreenCast portal virtual displays"
                     );
@@ -1417,7 +1458,7 @@ modprobe -r vkms 2>/dev/null || true
         })
         .await
         .context("waiting for the Wayfire ScreenCast portal")??;
-        let registry = OutputRegistry::open().await?;
+        let registry = self.wayfire_output_registry().await?;
         let _layout_guard = registry.lock_layout().await;
         let layout = wayfire::PortalLayout::capture(&registry).await?;
         let token_path =
@@ -1645,6 +1686,14 @@ modprobe -r vkms 2>/dev/null || true
 
     async fn shutdown_backend(&self, display_id: &str, backend: Option<ActiveVirtualBackend>) {
         match backend {
+            Some(ActiveVirtualBackend::WayfireMonitor { output, session, .. }) => {
+                if let Err(e) = output.close().await {
+                    warn!(id = %display_id, "failed to close Wayfire virtual display: {e:#}");
+                }
+                if let Some(session) = session {
+                    let _ = session.close().await;
+                }
+            }
             Some(ActiveVirtualBackend::WayfirePortal { session, output, .. }) => {
                 let cleanup = WayfirePortalCleanup {
                     registry: output.registry().clone(),
@@ -1732,10 +1781,181 @@ modprobe -r vkms 2>/dev/null || true
         None
     }
 
+    pub async fn uses_wayfire_monitor(&self, display_id: &str) -> bool {
+        matches!(
+            self.inner
+                .lock()
+                .await
+                .get(display_id)
+                .and_then(|v| v.backend.as_ref()),
+            Some(ActiveVirtualBackend::WayfireMonitor { .. })
+        )
+    }
+
+    pub async fn invalidate_wayfire_capture(&self, display_id: &str, node_id: u32) {
+        let session = {
+            let mut displays = self.inner.lock().await;
+            let Some(display) = displays.get_mut(display_id) else {
+                return;
+            };
+            if display.pipewire_node_id != node_id {
+                return;
+            }
+            let Some(ActiveVirtualBackend::WayfireMonitor { proxy, session, .. }) =
+                display.backend.as_mut()
+            else {
+                return;
+            };
+            display.pipewire_node_id = 0;
+            *proxy = None;
+            session.take()
+        };
+        if let Some(session) = session {
+            let _ = session.close().await;
+        }
+    }
+
+    async fn ensure_wayfire_capture(&self, display_id: &str) -> Result<()> {
+        // Overlapping stream requests must share the same dialog and portal session.
+        let _capture = self.wayfire_capture.lock().await;
+        let output = {
+            let displays = self.inner.lock().await;
+            let display = displays
+                .get(display_id)
+                .context("virtual display was closed")?;
+            let Some(ActiveVirtualBackend::WayfireMonitor { output, session, .. }) =
+                display.backend.as_ref()
+            else {
+                anyhow::bail!("not a Wayfire monitor");
+            };
+            output.ensure_current()?;
+            if session.is_some() && display.pipewire_node_id > 0 {
+                return Ok(());
+            }
+            output.clone()
+        };
+        let name = output.name().to_owned();
+        let proxy = Screencast::new().await?;
+        let session = proxy
+            .create_session(CreateSessionOptions::default())
+            .await?;
+        let result = tokio::time::timeout(wayfire::CHOOSER_TIMEOUT, async {
+            info!(display = %display_id, output = %name, "waiting for Wayfire virtual output sharing confirmation");
+            proxy
+                .select_sources(
+                    &session,
+                    SelectSourcesOptions::default()
+                        .set_sources(SourceType::MONITOR)
+                        .set_cursor_mode(CursorMode::EMBEDDED)
+                        .set_multiple(false),
+                )
+                .await?
+                .response()?;
+            let response = proxy
+                .start(&session, None, StartCastOptions::default())
+                .await?
+                .response()?;
+            let [stream] = response.streams() else {
+                anyhow::bail!("ScreenCast did not grant exactly one output");
+            };
+            anyhow::ensure!(
+                output.matches_selected(stream.position()).await?,
+                "choose {name} in the ScreenCast dialog"
+            );
+            Ok(stream.pipe_wire_node_id())
+        })
+        .await
+        .context("timed out waiting for Wayfire output sharing confirmation")
+        .and_then(|result| result);
+
+        match result {
+            Ok(node_id) => {
+                let mut displays = self.inner.lock().await;
+                if let Some(display) = displays.get_mut(display_id)
+                    && let Some(ActiveVirtualBackend::WayfireMonitor {
+                        proxy: slot_proxy,
+                        session: slot_session,
+                        ..
+                    }) = display.backend.as_mut()
+                {
+                    display.pipewire_node_id = node_id;
+                    *slot_proxy = Some(Arc::new(proxy));
+                    *slot_session = Some(Arc::new(session));
+                    info!(display = %display_id, output = %name, node_id, "Wayfire virtual output PipeWire capture active");
+                    return Ok(());
+                }
+                drop(displays);
+                let _ = session.close().await;
+                anyhow::bail!("virtual display was closed");
+            }
+            Err(error) => {
+                let _ = session.close().await;
+                Err(error)
+            }
+        }
+    }
+
     /// Open a BRAND-NEW exclusive PipeWire remote FD (`OpenPipeWireRemote`) + `node_id` for a
     /// virtual or physical display so each `gst-launch-1.0 pipewiresrc` process has its own
     /// independent PipeWire client connection (safe for multi-display & IDR restarts!).
     pub async fn open_pipewire_source(&self, display_id: &str) -> Option<PipeWireSource> {
+        let wayfire_monitor = self.uses_wayfire_monitor(display_id).await;
+        if wayfire_monitor {
+            for attempt in 0..2 {
+                if let Err(error) = self.ensure_wayfire_capture(display_id).await {
+                    warn!(display = %display_id, "Wayfire virtual output sharing failed: {error:#}");
+                    return None;
+                }
+                let source = {
+                    let map = self.inner.lock().await;
+                    let v = map.get(display_id)?;
+                    if v.pipewire_node_id == 0 {
+                        return None;
+                    }
+                    let size = v.info.current_resolution.as_ref().map(|r| {
+                        (
+                            ((r.width.round() as u32) & !1).max(320),
+                            ((r.height.round() as u32) & !1).max(240),
+                        )
+                    });
+                    let Some(ActiveVirtualBackend::WayfireMonitor { proxy, session, .. }) =
+                        v.backend.as_ref()
+                    else {
+                        return None;
+                    };
+                    (
+                        v.pipewire_node_id,
+                        size,
+                        proxy.clone().zip(session.clone()),
+                    )
+                };
+                let (node_id, capture_size, portal) = source;
+                let pw_fd = match portal {
+                    Some((proxy, session)) => proxy
+                        .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
+                        .await
+                        .ok(),
+                    None => None,
+                };
+                if pw_fd.is_none() {
+                    if attempt == 0 {
+                        self.invalidate_wayfire_capture(display_id, node_id).await;
+                        continue;
+                    }
+                    warn!(display = %display_id, "Wayfire virtual display's ScreenCast remote is unavailable");
+                    return None;
+                }
+                return Some(PipeWireSource {
+                    node_id,
+                    physical_generation: None,
+                    portal_fd_required: true,
+                    pw_fd,
+                    crop: None,
+                    capture_size,
+                });
+            }
+            return None;
+        }
         {
             let map = self.inner.lock().await;
             if let Some(v) = map.get(display_id)
@@ -1908,9 +2128,22 @@ modprobe -r vkms 2>/dev/null || true
     /// ID and virtual type, but use the detected geometry. Portal virtual names are not
     /// interpreted as DRM connector aliases.
     pub async fn merge_detected_displays(&self, mut detected: Vec<DisplayInfo>) -> Vec<DisplayInfo> {
+        let leftovers = self
+            .wayfire_outputs
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|registry| registry.recorded_outputs().ok())
+            .unwrap_or_default();
         let mut managed = self.inner.lock().await;
         for v in managed.values_mut() {
-            if matches!(v.backend, Some(ActiveVirtualBackend::WayfirePortal { .. })) {
+            if matches!(
+                v.backend,
+                Some(
+                    ActiveVirtualBackend::WayfirePortal { .. }
+                        | ActiveVirtualBackend::WayfireMonitor { .. }
+                )
+            ) {
                 if let Some(os) = detected.iter().find(|d| d.display_name == v.info.display_name) {
                     v.info.origin_x = os.origin_x;
                     v.info.origin_y = os.origin_y;
@@ -1920,7 +2153,15 @@ modprobe -r vkms 2>/dev/null || true
         }
         let mut virtuals: Vec<_> = managed.values().map(|v| v.info.clone()).collect();
         virtuals.sort_by(|a, b| a.display_id.cmp(&b.display_id));
-        merge_display_lists(detected, virtuals)
+        let mut merged = merge_display_lists(detected, virtuals);
+        // A best-effort destroy can fail. Keep our recorded outputs out of the physical list.
+        merged.retain(|display| {
+            display.display_type == DisplayType::KDisplayTypePicoVirtual as i32
+                || !leftovers
+                    .iter()
+                    .any(|(_, name)| *name == display.display_name)
+        });
+        merged
     }
 
     pub async fn list_virtual_displays(&self) -> Vec<(DisplayInfo, u32)> {
@@ -2056,4 +2297,49 @@ async fn new_layout_output(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     None
+}
+
+#[cfg(test)]
+mod wayfire_monitor_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unreachable_wayfire_ipc_does_not_leave_a_virtual_display_on_reconnect() {
+        let manager = VirtualDisplayManager::new();
+        let display_id = "1001".to_string();
+        let name = "HEADLESS-9";
+        let info = DisplayInfo {
+            display_id: display_id.clone(),
+            display_name: name.into(),
+            display_type: DisplayType::KDisplayTypePicoVirtual as i32,
+            ..Default::default()
+        };
+        manager.inner.lock().await.insert(
+            display_id.clone(),
+            ActiveVirtualDisplay {
+                display_id: display_id.clone(),
+                pipewire_node_id: 0,
+                info,
+                backend: Some(ActiveVirtualBackend::WayfireMonitor {
+                    output: wayfire::test_output(name),
+                    proxy: None,
+                    session: None,
+                }),
+            },
+        );
+
+        let discovered = manager
+            .merge_detected_displays(vec![DisplayInfo {
+                display_id: "2".into(),
+                display_name: name.into(),
+                ..Default::default()
+            }])
+            .await;
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].display_id, display_id);
+
+        assert!(manager.close_virtual_display(&display_id).await);
+        assert!(!manager.close_virtual_display(&display_id).await);
+        assert!(manager.merge_detected_displays(Vec::new()).await.is_empty());
+    }
 }
