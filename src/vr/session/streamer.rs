@@ -234,6 +234,7 @@ pub(super) fn spawn_vr_stereo_streamer_at(
                 let mut order = DriverOrder::default();
                 let mut pending_left = None::<(EncodedEyePacketHeader, [u8; 2], Bytes)>;
                 let mut hdr_buf = [0u8; std::mem::size_of::<EncodedEyePacketHeader>()];
+                let mut rx_slab = BytesMut::with_capacity(256 * 1024);
 
                 loop {
                     if stream.read_exact(&mut hdr_buf).await.is_err() {
@@ -266,7 +267,8 @@ pub(super) fn spawn_vr_stereo_streamer_at(
                         now_ns()
                     };
 
-                    let mut pkt_buf = match package_type.kind {
+                    rx_slab.clear();
+                    match package_type.kind {
                         PackageType::KDynamicExtension => {
                             let exts = [
                                 DynamicExtension::LayerInfo(pose),
@@ -284,13 +286,18 @@ pub(super) fn spawn_vr_stereo_streamer_at(
                                     y: hdr.gaze[1],
                                 },
                             ];
-                            package_type.write_extensions_header(
+                            package_type.write_extensions_header_into(
+                                &mut rx_slab,
                                 hdr.frame_index,
                                 &exts,
                                 payload_len,
-                            )
+                            );
                         }
-                        PackageType::KRaw => BytesMut::with_capacity(payload_len),
+                        PackageType::KRaw => {
+                            if rx_slab.capacity() < payload_len {
+                                rx_slab.reserve(payload_len.max(256 * 1024));
+                            }
+                        }
                         _ => {
                             let (timestamp_ns, stat_encode_start, stat_encode_finish) =
                                 if package_type.legacy_dynamic {
@@ -320,21 +327,21 @@ pub(super) fn spawn_vr_stereo_streamer_at(
                                 stat_encode_finish,
                                 stat_present_cost: 0,
                             };
-                            let mut buf = BytesMut::with_capacity(
-                                PicoDynamicHeader::header_size(package_type.legacy_dynamic)
-                                    + payload_len,
-                            );
-                            ph.write_header_versioned(&mut buf, package_type.legacy_dynamic);
-                            buf
+                            let need = PicoDynamicHeader::header_size(package_type.legacy_dynamic)
+                                + payload_len;
+                            if rx_slab.capacity() < need {
+                                rx_slab.reserve(need.max(256 * 1024));
+                            }
+                            ph.write_header_versioned(&mut rx_slab, package_type.legacy_dynamic);
                         }
-                    };
-                    if read_exact_into_bytes_mut(&mut stream, &mut pkt_buf, payload_len)
+                    }
+                    if read_exact_into_bytes_mut(&mut stream, &mut rx_slab, payload_len)
                         .await
                         .is_err()
                     {
                         break;
                     }
-                    let pkt = pkt_buf.freeze();
+                    let pkt = rx_slab.split().freeze();
 
                     if hdr.eye == 0 {
                         pending_left = Some((hdr, channels, pkt));

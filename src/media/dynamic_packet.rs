@@ -90,7 +90,33 @@ impl VideoPacketFormat {
         extensions: &[DynamicExtension],
         payload_len: usize,
     ) -> BytesMut {
-        write_extensions_header_filtered(frame_index, extensions, payload_len, self.legacy_dynamic)
+        let mut out = BytesMut::new();
+        write_extensions_header_filtered_into(
+            &mut out,
+            frame_index,
+            extensions,
+            payload_len,
+            self.legacy_dynamic,
+        );
+        out
+    }
+
+    /// Append the `PICODynamicExtensionPacket` header + filtered TLVs into a
+    /// reusable `BytesMut` slab pre-reserved for `payload_len` additional bytes.
+    pub fn write_extensions_header_into(
+        self,
+        out: &mut BytesMut,
+        frame_index: u32,
+        extensions: &[DynamicExtension],
+        payload_len: usize,
+    ) {
+        write_extensions_header_filtered_into(
+            out,
+            frame_index,
+            extensions,
+            payload_len,
+            self.legacy_dynamic,
+        );
     }
 }
 
@@ -338,12 +364,13 @@ pub fn serialize_dynamic_extension_packet(
     serialize_extensions_filtered(frame_index, extensions, encoded_frame, false)
 }
 
-fn write_extensions_header_filtered(
+fn write_extensions_header_filtered_into(
+    out: &mut BytesMut,
     frame_index: u32,
     extensions: &[DynamicExtension],
     payload_len: usize,
     sdk_1067: bool,
-) -> BytesMut {
+) {
     let selected = extensions.iter().filter(|ext| !sdk_1067 || matches!(ext,
         DynamicExtension::LayerInfo(_) | DynamicExtension::TimeStatics { .. } | DynamicExtension::CodecInfo { .. }
     )).take(u8::MAX as usize);
@@ -358,13 +385,15 @@ fn write_extensions_header_filtered(
         };
         (count + 1, size + 6 + len)
     });
-    let mut out = BytesMut::with_capacity(size + payload_len);
+    let need = size + payload_len;
+    if out.capacity() - out.len() < need {
+        out.reserve(need);
+    }
     out.put_u32(frame_index);
     out.put_u8(count as u8);
     for ext in selected {
-        ext.write_tlv(&mut out);
+        ext.write_tlv(out);
     }
-    out
 }
 
 fn serialize_extensions_filtered(
@@ -373,7 +402,8 @@ fn serialize_extensions_filtered(
     encoded_frame: &[u8],
     sdk_1067: bool,
 ) -> Bytes {
-    let mut out = write_extensions_header_filtered(frame_index, extensions, encoded_frame.len(), sdk_1067);
+    let mut out = BytesMut::new();
+    write_extensions_header_filtered_into(&mut out, frame_index, extensions, encoded_frame.len(), sdk_1067);
     out.put_slice(encoded_frame);
     out.freeze()
 }
