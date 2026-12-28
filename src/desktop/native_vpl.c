@@ -834,8 +834,9 @@ int pico_vpl_submit(PicoVpl *s, void *surface, int idr, char *error) {
     for (;;) {
         st = s->fn_enc(s->session, idr ? &ctrl : NULL, in_surf, bs, &sp);
         if (st == MFX_WRN_DEVICE_BUSY && retries < 50) {
+            unsigned int delay_us = retries < 2 ? 25u : (retries < 5 ? 50u : 100u);
             retries++;
-            usleep(100);
+            usleep(delay_us);
             continue;
         }
         if (st == MFX_ERR_NOT_ENOUGH_BUFFER && bs->MaxLength < 16u * 1024u * 1024u) {

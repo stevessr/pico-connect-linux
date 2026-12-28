@@ -714,7 +714,7 @@ mod tests {
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        child.stdin.take().unwrap().write_all(&bitstream)?;
+        anyhow::Context::context(child.stdin.take(), "missing ffmpeg stdin")?.write_all(&bitstream)?;
         let out = child.wait_with_output()?;
         ensure!(
             out.status.success() && out.stderr.is_empty(),
@@ -790,7 +790,7 @@ mod tests {
                 .stdin(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()?;
-            child.stdin.take().unwrap().write_all(&bitstream)?;
+            anyhow::Context::context(child.stdin.take(), "missing ffmpeg stdin")?.write_all(&bitstream)?;
             let out = child.wait_with_output()?;
             ensure!(
                 out.status.success() && out.stderr.is_empty(),

@@ -645,19 +645,24 @@ impl QueuedVideoQueue {
     pub fn purge_if_stale(&self, max_age: Duration) -> (usize, usize, u64, bool) {
         let now = Instant::now();
         let mut g = self.inner.lock().unwrap();
-        let stale_channels: Vec<u8> = g
-            .channels
-            .iter()
-            .filter_map(|(&ch, st)| {
-                let front = st.items.front()?;
-                (now.saturating_duration_since(front.enqueued_at) > max_age.min(front.max_age)).then_some(ch)
-            })
-            .collect();
+        let mut stale_channels = [0u8; 256];
+        let mut nstale = 0usize;
+        for (&ch, st) in &g.channels {
+            if let Some(front) = st.items.front()
+                && now.saturating_duration_since(front.enqueued_at) > max_age.min(front.max_age)
+            {
+                stale_channels[nstale] = ch;
+                nstale += 1;
+            }
+        }
+        if nstale == 0 {
+            return (0, 0, 0, false);
+        }
         let mut total_cnt = 0usize;
         let mut total_bytes = 0usize;
         let mut max_oldest = 0u64;
         let mut needs_global_resync = false;
-        for ch in stale_channels {
+        for &ch in &stale_channels[..nstale] {
             // Keep the next fresh independent GOP, if already queued.
             if let Some(st) = g.channels.get_mut(&ch)
                 && let Some(pos) = st.items.iter().position(|p| p.is_keyframe
