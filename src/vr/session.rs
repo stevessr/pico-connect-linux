@@ -2713,6 +2713,8 @@ struct FramePoseMeta {
     capture_ns: i64,
     /// PC wall-clock epoch ms when the frame was captured/generated, for local latency stats.
     capture_ms: i64,
+    /// Monotonic capture/generation timestamp for queue-age diagnostics.
+    captured_at: Option<Instant>,
     gaze: [f32; 2],
 }
 
@@ -2846,7 +2848,7 @@ fn stereo_reconnect_only_updates_the_serial_of_dynamic_headers() {
     for legacy_dynamic in [false,true] {
         for kind in [PackageType::KDynamic,PackageType::KDynamicExtension,PackageType::KRaw] {
             let format = VideoPacketFormat {kind,legacy_dynamic};
-            let meta = FramePoseMeta {frame_index:1,pose:Default::default(),pose_ts:123,capture_ns:456,capture_ms:456,gaze:[0.4,0.6]};
+            let meta = FramePoseMeta {frame_index:1,pose:Default::default(),pose_ts:123,capture_ns:456,capture_ms:456,captured_at:None,gaze:[0.4,0.6]};
             let packet = package_shm_eye(format,&hub,meta,Bytes::from_static(b"raw-picture"),9);
             assert_eq!(
                 package_shm_eye_slice(format, &hub, meta, b"raw-picture", 9),
@@ -3496,36 +3498,41 @@ fn spawn_vr_stereo_streamer_at(
                                         );
                                     }
                                     let capture_ms = now_ms();
-                                    let _ = left_raw_tx.try_send((
-                                        shm_encoder::RawEyeFrame::Dmabuf {
-                                            set: Arc::clone(&df.set),
-                                            slot: df.slot,
-                                            lease: Arc::clone(&df.lease),
-                                        },
-                                        FramePoseMeta {
-                                            frame_index: fidx,
-                                            pose: frame_pose,
-                                            pose_ts: frame_pose_ts,
-                                            capture_ns: meta_ts,
-                                            capture_ms,
-                                            gaze: lg,
-                                        },
-                                    ));
-                                    let _ = right_raw_tx.try_send((
-                                        shm_encoder::RawEyeFrame::Dmabuf {
-                                            set: Arc::clone(&df.set),
-                                            slot: df.slot,
-                                            lease: Arc::clone(&df.lease),
-                                        },
-                                        FramePoseMeta {
-                                            frame_index: fidx,
-                                            pose: frame_pose,
-                                            pose_ts: frame_pose_ts,
-                                            capture_ns: meta_ts,
-                                            capture_ms,
-                                            gaze: rg,
-                                        },
-                                    ));
+                                    let captured_at = Some(Instant::now());
+                                    if let Some((left_slot, right_slot)) = shm_encoder::reserve_raw_pair(&left_raw_tx, &right_raw_tx) {
+                                        left_slot.send((
+                                            shm_encoder::RawEyeFrame::Dmabuf {
+                                                set: Arc::clone(&df.set),
+                                                slot: df.slot,
+                                                lease: Arc::clone(&df.lease),
+                                            },
+                                            FramePoseMeta {
+                                                frame_index: fidx,
+                                                pose: frame_pose,
+                                                pose_ts: frame_pose_ts,
+                                                capture_ns: meta_ts,
+                                                capture_ms,
+                                                captured_at,
+                                                gaze: lg,
+                                            },
+                                        ));
+                                        right_slot.send((
+                                            shm_encoder::RawEyeFrame::Dmabuf {
+                                                set: Arc::clone(&df.set),
+                                                slot: df.slot,
+                                                lease: Arc::clone(&df.lease),
+                                            },
+                                            FramePoseMeta {
+                                                frame_index: fidx,
+                                                pose: frame_pose,
+                                                pose_ts: frame_pose_ts,
+                                                capture_ns: meta_ts,
+                                                capture_ms,
+                                                captured_at,
+                                                gaze: rg,
+                                            },
+                                        ));
+                                    }
                                     hub.steamvr_frames_captured.fetch_add(1, Ordering::Relaxed);
                                     stat_shm_frames += 1;
                                 }
@@ -3590,6 +3597,7 @@ fn spawn_vr_stereo_streamer_at(
                             let fidx = pair_frame_index;
                             pair_frame_index = pair_frame_index.wrapping_add(1).max(1);
                             let capture_ms = now_ms();
+                            let captured_at = Some(Instant::now());
                             left_slot.send((
                                 shm_encoder::RawEyeFrame::Shm(left_rgba),
                                 FramePoseMeta {
@@ -3598,6 +3606,7 @@ fn spawn_vr_stereo_streamer_at(
                                     pose_ts: frame_pose_ts,
                                     capture_ns: meta_ts,
                                     capture_ms,
+                                    captured_at,
                                     gaze: lg,
                                 },
                             ));
@@ -3609,6 +3618,7 @@ fn spawn_vr_stereo_streamer_at(
                                     pose_ts: frame_pose_ts,
                                     capture_ns: meta_ts,
                                     capture_ms,
+                                    captured_at,
                                     gaze: rg,
                                 },
                             ));
@@ -3641,6 +3651,7 @@ fn spawn_vr_stereo_streamer_at(
                             render_vr_horizon_frame(w, h, &snap.hmd_orientation, -0.5, frame_no, left_rgba.bytes_mut());
                             render_vr_horizon_frame(w, h, &snap.hmd_orientation, 0.5, frame_no, right_rgba.bytes_mut());
                             let capture_ms = now_ms();
+                            let captured_at = Some(Instant::now());
                             left_slot.send((
                                 shm_encoder::RawEyeFrame::Shm(left_rgba),
                                 FramePoseMeta {
@@ -3649,6 +3660,7 @@ fn spawn_vr_stereo_streamer_at(
                                     pose_ts,
                                     capture_ns,
                                     capture_ms,
+                                    captured_at,
                                     gaze: left_gaze,
                                 },
                             ));
@@ -3660,6 +3672,7 @@ fn spawn_vr_stereo_streamer_at(
                                     pose_ts,
                                     capture_ns,
                                     capture_ms,
+                                    captured_at,
                                     gaze: right_gaze,
                                 },
                             ));

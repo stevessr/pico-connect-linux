@@ -590,12 +590,26 @@ VKAPI_ATTR VkResult VKAPI_CALL Hook_vkQueuePresentKHR(VkQueue queue, const VkPre
 
             dd->end_cmd_buf(st->cmd_buf);
 
-            std::vector<VkPipelineStageFlags> wait_stages(
-                pPresentInfo->waitSemaphoreCount, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            constexpr uint32_t kStackWaitStages = 8;
+            VkPipelineStageFlags stack_stages[kStackWaitStages];
+            std::vector<VkPipelineStageFlags> heap_stages;
+            const VkPipelineStageFlags* wait_stages_ptr = nullptr;
+            if (pPresentInfo->waitSemaphoreCount > 0) {
+                if (pPresentInfo->waitSemaphoreCount <= kStackWaitStages) {
+                    for (uint32_t i = 0; i < pPresentInfo->waitSemaphoreCount; ++i) {
+                        stack_stages[i] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+                    }
+                    wait_stages_ptr = stack_stages;
+                } else {
+                    heap_stages.assign(pPresentInfo->waitSemaphoreCount,
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    wait_stages_ptr = heap_stages.data();
+                }
+            }
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
             si.waitSemaphoreCount = pPresentInfo->waitSemaphoreCount;
             si.pWaitSemaphores = pPresentInfo->pWaitSemaphores;
-            si.pWaitDstStageMask = wait_stages.empty() ? nullptr : wait_stages.data();
+            si.pWaitDstStageMask = wait_stages_ptr;
             si.commandBufferCount = 1;
             si.pCommandBuffers = &st->cmd_buf;
             if (sem != VK_NULL_HANDLE) {

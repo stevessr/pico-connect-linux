@@ -65,6 +65,12 @@ fn usb_out_tuning(speed: UsbLinkSpeed) -> (usize, usize) {
     (chunk, inflight)
 }
 
+const USB_OUT_CHUNK_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn usb_out_timeout_remaining(oldest_elapsed: Duration, limit: Duration) -> Option<Duration> {
+    limit.checked_sub(oldest_elapsed).filter(|d| !d.is_zero())
+}
+
 fn fill_usb_chunk(
     header: &[u8; 5],
     payload: &[u8],
@@ -400,6 +406,9 @@ fn open_pico_usb_bulk(
         let mut last_stat = Instant::now();
         let mut stopped = false;
         let mut ctrl_closed = false;
+        let deadline = tokio::time::sleep(USB_OUT_CHUNK_TIMEOUT);
+        tokio::pin!(deadline);
+        let mut deadline_armed = false;
 
         loop {
             // Fill all available URB slots across packet boundaries without draining between packets.
@@ -455,8 +464,20 @@ fn open_pico_usb_bulk(
             let can_accept_next = cur_pkt.is_none() && out_queue.pending() < usb_inflight && !ctrl_closed;
             let has_pending = out_queue.pending() > 0;
             let mut failed = false;
-            let deadline = tokio::time::sleep(Duration::from_secs(10));
-            tokio::pin!(deadline);
+            if has_pending {
+                if !deadline_armed {
+                    let oldest_age = inflight_meta
+                        .front()
+                        .map_or(Duration::ZERO, |m| m.submitted_at.elapsed());
+                    let remaining = USB_OUT_CHUNK_TIMEOUT.saturating_sub(oldest_age);
+                    deadline
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + remaining);
+                    deadline_armed = true;
+                }
+            } else {
+                deadline_armed = false;
+            }
 
             tokio::select! {
                 biased;
@@ -515,16 +536,27 @@ fn open_pico_usb_bulk(
                     }
                 }
                 _ = &mut deadline, if has_pending => {
-                    let ch = cur_pkt.as_ref().map_or(0, |a| a.channel);
-                    let bytes = cur_pkt.as_ref().map_or(0, |a| a.wire_len);
-                    warn!(
-                        device = %label_out,
-                        ch,
-                        bytes,
-                        "{}",
-                        crate::i18n::tr("USB bulk OUT chunk timed out (10s)", "USB bulk OUT 分块发送超时 (10s)")
-                    );
-                    failed = true;
+                    let oldest_age = inflight_meta
+                        .front()
+                        .map_or(Duration::ZERO, |m| m.submitted_at.elapsed());
+                    if let Some(remaining) =
+                        usb_out_timeout_remaining(oldest_age, USB_OUT_CHUNK_TIMEOUT)
+                    {
+                        deadline
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + remaining);
+                    } else {
+                        let ch = cur_pkt.as_ref().map_or(0, |a| a.channel);
+                        let bytes = cur_pkt.as_ref().map_or(0, |a| a.wire_len);
+                        warn!(
+                            device = %label_out,
+                            ch,
+                            bytes,
+                            "{}",
+                            crate::i18n::tr("USB bulk OUT chunk timed out (10s)", "USB bulk OUT 分块发送超时 (10s)")
+                        );
+                        failed = true;
+                    }
                 }
             }
 
@@ -893,5 +925,23 @@ mod tests {
         assert_eq!(classify_usb_speed(None, 1024), UsbLinkSpeed::SuperSpeed);
         assert_eq!(classify_usb_speed(None, 512), UsbLinkSpeed::HighSpeed);
         assert_eq!(classify_usb_speed(None, 0), UsbLinkSpeed::Unknown);
+    }
+
+    #[test]
+    fn usb_out_timeout_remaining_rearms_while_progressing_and_expires_on_stall() {
+        let limit = Duration::from_secs(10);
+        assert_eq!(
+            usb_out_timeout_remaining(Duration::from_secs(0), limit),
+            Some(limit)
+        );
+        assert_eq!(
+            usb_out_timeout_remaining(Duration::from_secs(3), limit),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(usb_out_timeout_remaining(limit, limit), None);
+        assert_eq!(
+            usb_out_timeout_remaining(Duration::from_secs(11), limit),
+            None
+        );
     }
 }

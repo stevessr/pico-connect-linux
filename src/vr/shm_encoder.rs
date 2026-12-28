@@ -710,6 +710,30 @@ pub(super) fn spawn(
     ));
 }
 
+/// Drop already-buffered stale unencoded raw pairs so the worker always encodes
+/// the newest capture. Never drops anything after encoding started.
+async fn drain_to_newest_pair(
+    first: (Raw, Raw),
+    left: &mut mpsc::Receiver<Raw>,
+    right: &mut mpsc::Receiver<Raw>,
+) -> Option<((Raw, Raw), usize)> {
+    let mut cur = first;
+    let mut dropped = 0usize;
+    loop {
+        match left.try_recv() {
+            Ok(nl) => {
+                // The sole producer always sends matched pairs via `reserve_raw_pair`.
+                let nr = right.recv().await?;
+                cur = (nl, nr);
+                dropped += 1;
+            }
+            Err(mpsc::error::TryRecvError::Empty)
+            | Err(mpsc::error::TryRecvError::Disconnected) => break,
+        }
+    }
+    Some((cur, dropped))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
     mut backend: Backend,
@@ -747,6 +771,8 @@ async fn run(
         let mut first = true;
         let mut has_output = false;
         let mut progress = Progress::default();
+        let mut raw_queue_samples = crate::media::timing::Samples::default();
+        let mut shm_total_samples = crate::media::timing::Samples::default();
         let mut admitted = None;
         let started = Instant::now();
         let reason = loop {
@@ -765,6 +791,18 @@ async fn run(
                     let Some((lrgb, lm)) = item else { break Exit::Stop };
                     // The sole capture producer enqueues left and right together.
                     let Some((rrgb, rm)) = right.recv().await else { break Exit::Stop };
+                    let Some((((lrgb, lm), (rrgb, rm)), skipped_raw)) =
+                        drain_to_newest_pair(((lrgb, lm), (rrgb, rm)), &mut left, &mut right).await
+                    else {
+                        break Exit::Stop;
+                    };
+                    if skipped_raw > 0 {
+                        tracing::trace!(
+                            skipped_raw,
+                            frame_index = lm.frame_index,
+                            "dropped stale unencoded VR raw pair(s) in favor of newest capture"
+                        );
+                    }
                     let now = Instant::now();
                     if progress.stalled(now) { break Exit::Stall; }
                     if l.input.is_closed() || r.input.is_closed() { break Exit::Fault; }
@@ -784,6 +822,16 @@ async fn run(
                     // Either submit both or drop both before encoding.
                     if lm.frame_index == rm.frame_index
                         && let (Ok(lp), Ok(rp)) = (l.input.try_reserve(), r.input.try_reserve()) {
+                        if crate::media::timing::enabled()
+                            && let Some(at) = lm.captured_at
+                        {
+                            raw_queue_samples.record(
+                                "vr_raw_queue",
+                                "vr",
+                                read_channels()[0],
+                                now.saturating_duration_since(at).as_micros() as u64,
+                            );
+                        }
                         progress.submitted(now);
                         lp.send((lrgb, (lm, force)));
                         rp.send((rrgb, (rm, force)));
@@ -823,6 +871,16 @@ async fn run(
                 && rc == read_channels()
                 && queue(rc, [(la, lm), (ra, rm)], joint, already_packaged)
             {
+                if crate::media::timing::enabled()
+                    && let Some(at) = lm.captured_at
+                {
+                    shm_total_samples.record(
+                        "vr_shm_total",
+                        "vr",
+                        rc[0],
+                        Instant::now().saturating_duration_since(at).as_micros() as u64,
+                    );
+                }
                 admitted = Some(rc);
                 if first {
                     tracing::info!(
@@ -1159,8 +1217,36 @@ mod tests {
             pose_ts: 1,
             capture_ns: 1,
             capture_ms: 1,
+            captured_at: None,
             gaze: [0.5, 0.5],
         }
+    }
+
+    #[tokio::test]
+    async fn drain_to_newest_pair_drops_stale_unencoded_frames_and_returns_buffers_to_pool() {
+        let pool = Arc::new(ShmBufferPool::default());
+        let (lt, mut lr) = mpsc::channel::<Raw>(3);
+        let (rt, mut rr) = mpsc::channel::<Raw>(3);
+        for i in 1..=3u32 {
+            let mut lbuf = pool.acquire();
+            let mut rbuf = pool.acquire();
+            lbuf.bytes_mut().resize(16, i as u8);
+            rbuf.bytes_mut().resize(16, i as u8);
+            let (lp, rp) = reserve_raw_pair(&lt, &rt).unwrap();
+            lp.send((RawEyeFrame::Shm(lbuf), meta(i)));
+            rp.send((RawEyeFrame::Shm(rbuf), meta(i)));
+        }
+        let first = (lr.recv().await.unwrap(), rr.recv().await.unwrap());
+        let (((l_frame, lm), (r_frame, rm)), dropped) =
+            drain_to_newest_pair(first, &mut lr, &mut rr)
+                .await
+                .unwrap();
+        assert_eq!(dropped, 2);
+        assert_eq!((lm.frame_index, rm.frame_index), (3, 3));
+        assert!(matches!(l_frame, RawEyeFrame::Shm(ref b) if b[0] == 3));
+        assert!(matches!(r_frame, RawEyeFrame::Shm(ref b) if b[0] == 3));
+        // Dropped stale frames returned their buffers to the bounded pool (cap 2).
+        assert_eq!(pool.free.lock().unwrap().len(), 2);
     }
 
     fn packet(index: u32, idr: bool) -> Packet {
