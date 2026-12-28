@@ -1265,7 +1265,11 @@ impl VrTrackingHub {
                             let Some(h) = hub_weak.upgrade() else {
                                 break;
                             };
-                            fwd.set_enabled(h.osc_enabled.load(Ordering::Relaxed));
+                            let enabled = h.osc_enabled.load(Ordering::Relaxed);
+                            fwd.set_enabled(enabled);
+                            if !enabled {
+                                continue;
+                            }
                             fwd.set_target(*h.osc_target.read().unwrap());
                             fwd.set_mode(*h.vrcft_mode.read().unwrap());
                             fwd.set_eye_options(*h.vrcft_eye.read().unwrap());

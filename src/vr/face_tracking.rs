@@ -506,7 +506,8 @@ impl OscFaceForwarder {
             let msg_buf = &mut self.msg_buf;
             let bundles = &mut self.bundles;
             let mut emit = |addr: &str, value: vrcft::OscOut| {
-                if !force && last_sent.get(addr) == Some(&value) {
+                let existing = last_sent.get_mut(addr);
+                if !force && existing.as_ref().is_some_and(|prev| **prev == value) {
                     return;
                 }
                 msg_buf.clear();
@@ -537,7 +538,7 @@ impl OscFaceForwarder {
                 let cur = &mut bundles[used_bundles - 1];
                 cur.put_u32(msg_buf.len() as u32);
                 cur.put_slice(msg_buf);
-                if let Some(slot) = last_sent.get_mut(addr) {
+                if let Some(slot) = existing {
                     *slot = value;
                 } else {
                     last_sent.insert(addr.to_owned(), value);
