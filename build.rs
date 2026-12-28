@@ -352,6 +352,9 @@ fn build_vulkan_video(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std
     use std::process::Command;
     println!("cargo:rerun-if-changed=src/desktop/native_vulkan_video.c");
     println!("cargo:rerun-if-changed=src/desktop/native_vk_raw.c");
+    println!("cargo:rerun-if-changed=src/desktop/native_vk_raw/params.inc");
+    println!("cargo:rerun-if-changed=src/desktop/native_vk_raw/init.inc");
+    println!("cargo:rerun-if-changed=src/desktop/native_vk_raw/encode.inc");
     println!("cargo:rerun-if-changed=src/desktop/shaders/bgra_to_nv12_img.comp");
     println!("cargo:rustc-check-cfg=cfg(native_vk_raw)");
     let flags = Command::new("pkg-config")
