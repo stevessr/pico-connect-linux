@@ -1042,6 +1042,7 @@ impl Gui {
         let prev_cal = self.flick_calibration.is_some();
         let prev_displays_rev = self.displays_rev;
         let prev_saved_dirty = self.settings_dirty_since.is_some();
+        let prev_steam_armed = self.steam_restart_armed_at.is_some();
         self.ensure_visible_page();
         self.sync_desktop_input();
         crate::pages::encoder_picker::stop_if_inactive(self);
@@ -1072,6 +1073,9 @@ impl Gui {
         {
             self.toast = None;
         }
+        if self.steam_restart_armed_at.is_some() && !self.steam_restart_armed() {
+            self.steam_restart_armed_at = None;
+        }
         if self.page == crate::state::Page::Stream
             && self.stream_tab == crate::pages::stream::StreamTab::Shared
             && self.now - self.audio_checked_at >= 5.0
@@ -1087,7 +1091,7 @@ impl Gui {
             || prev_cal != self.flick_calibration.is_some()
             || prev_displays_rev != self.displays_rev
             || prev_saved_dirty != self.settings_dirty_since.is_some()
-            || self.steam_restart_armed_at.is_some()
+            || prev_steam_armed != self.steam_restart_armed_at.is_some()
         {
             dirty = true;
         }
