@@ -52,16 +52,19 @@ struct ShmFrameHeader {
 static_assert(sizeof(ShmFrameHeader) == kShmHeaderSize, "ShmFrameHeader must be 128 bytes");
 
 bool IsVrCompositorProcess() {
-    if (std::getenv("PICO_CONNECT_VK_CAPTURE")) return true;
-    FILE* f = std::fopen("/proc/self/comm", "r");
-    if (!f) return false;
-    char buf[64]{};
-    if (std::fgets(buf, sizeof(buf), f)) {
+    static const bool cached = [] {
+        if (std::getenv("PICO_CONNECT_VK_CAPTURE")) return true;
+        FILE* f = std::fopen("/proc/self/comm", "r");
+        if (!f) return false;
+        char buf[64]{};
+        bool match = false;
+        if (std::fgets(buf, sizeof(buf), f)) {
+            match = std::strncmp(buf, "vrcompositor", 12) == 0;
+        }
         std::fclose(f);
-        return std::strncmp(buf, "vrcompositor", 12) == 0;
-    }
-    std::fclose(f);
-    return false;
+        return match;
+    }();
+    return cached;
 }
 
 bool IsSupported4BppFormat(VkFormat fmt) {
