@@ -296,7 +296,7 @@ impl QueuedVideoQueue {
         let byte_limit = if state
             .items
             .front()
-            .is_some_and(|q| q.pkt.total_len() > MAX_PER_CHANNEL_VIDEO_BYTES / 2)
+            .is_some_and(|q| q.is_keyframe && q.pkt.total_len() > MAX_PER_CHANNEL_VIDEO_BYTES / 2)
         {
             MAX_KEYFRAME_BYTES
         } else {
