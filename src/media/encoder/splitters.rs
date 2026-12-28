@@ -29,14 +29,23 @@ impl EncoderPipe {
         }
     }
 
-    pub(crate) fn push(&mut self, data: &[u8], out: &mut Vec<Bytes>) -> Result<(), &'static str> {
+    pub(crate) fn read_buf_mut(&mut self, min_spare: usize) -> &mut BytesMut {
+        if let Some(plain) = &mut self.plain {
+            return plain.read_buf_mut(min_spare);
+        }
+        if self.buf.capacity() - self.buf.len() < min_spare {
+            self.buf.reserve(min_spare);
+        }
+        &mut self.buf
+    }
+
+    pub(crate) fn drain_into(&mut self, out: &mut Vec<Bytes>) -> Result<(), &'static str> {
         use bytes::Buf;
         if let Some(plain) = &mut self.plain {
-            plain.push_into(data, out);
+            plain.drain_into(out);
             return Ok(());
         }
         out.clear();
-        self.buf.extend_from_slice(data);
         loop {
             if let Some(len) = self.remaining {
                 if self.buf.len() < len { return Ok(()); }
@@ -58,6 +67,12 @@ impl EncoderPipe {
             self.buf.advance(end + 1);
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn push(&mut self, data: &[u8], out: &mut Vec<Bytes>) -> Result<(), &'static str> {
+        self.read_buf_mut(data.len()).extend_from_slice(data);
+        self.drain_into(out)
+    }
 }
 
 /// Unified frame splitter supporting Annex-B (H.264 / H.265) and IVF (AV1).
@@ -78,6 +93,21 @@ impl VideoFrameSplitter {
         let mut out = Vec::new();
         self.push_into(data, &mut out);
         out
+    }
+
+    pub fn read_buf_mut(&mut self, min_spare: usize) -> &mut BytesMut {
+        match self {
+            Self::AnnexB(s) => s.read_buf_mut(min_spare),
+            Self::Ivf(s) => s.read_buf_mut(min_spare),
+        }
+    }
+
+    pub fn drain_into(&mut self, out: &mut Vec<Bytes>) {
+        out.clear();
+        match self {
+            Self::AnnexB(s) => s.drain_into(out),
+            Self::Ivf(s) => s.drain_into(out),
+        }
     }
 
     pub fn push_into(&mut self, data: &[u8], out: &mut Vec<Bytes>) {
@@ -124,10 +154,15 @@ impl IvfFrameSplitter {
         out
     }
 
-    pub fn push_into(&mut self, data: &[u8], out: &mut Vec<Bytes>) {
-        use bytes::Buf as _;
-        self.buf.extend_from_slice(data);
+    pub fn read_buf_mut(&mut self, min_spare: usize) -> &mut BytesMut {
+        if self.buf.capacity() - self.buf.len() < min_spare {
+            self.buf.reserve(min_spare);
+        }
+        &mut self.buf
+    }
 
+    pub fn drain_into(&mut self, out: &mut Vec<Bytes>) {
+        use bytes::Buf as _;
         if !self.header_skipped {
             if self.buf.len() < 32 {
                 return;
@@ -159,10 +194,14 @@ impl IvfFrameSplitter {
             }
             self.buf.advance(12);
             if frame_size > 0 {
-                out.push(Bytes::copy_from_slice(&self.buf[..frame_size]));
-                self.buf.advance(frame_size);
+                out.push(self.buf.split_to(frame_size).freeze());
             }
         }
+    }
+
+    pub fn push_into(&mut self, data: &[u8], out: &mut Vec<Bytes>) {
+        self.buf.extend_from_slice(data);
+        self.drain_into(out);
     }
 }
 
@@ -195,9 +234,14 @@ impl AnnexBAuSplitter {
 
     #[inline]
     pub(super) fn take_pending_au(&mut self) -> Bytes {
-        let out = Bytes::copy_from_slice(&self.pending_au);
-        self.pending_au.clear();
-        out
+        self.pending_au.split().freeze()
+    }
+
+    pub fn read_buf_mut(&mut self, min_spare: usize) -> &mut BytesMut {
+        if self.buf.capacity() - self.buf.len() < min_spare {
+            self.buf.reserve(min_spare);
+        }
+        &mut self.buf
     }
 
     pub fn push(&mut self, data: &[u8]) -> Vec<Bytes> {
@@ -207,8 +251,12 @@ impl AnnexBAuSplitter {
     }
 
     pub fn push_into(&mut self, data: &[u8], out: &mut Vec<Bytes>) {
-        use bytes::Buf as _;
         self.buf.extend_from_slice(data);
+        self.drain_into(out);
+    }
+
+    pub fn drain_into(&mut self, out: &mut Vec<Bytes>) {
+        use bytes::Buf as _;
         let min_peek = if self.codec == VideoCodecType::KH265 {
             3
         } else {
@@ -265,8 +313,7 @@ impl AnnexBAuSplitter {
                     self.buf.get(next_pos + next_sc_len + 2).copied(),
                 );
                 if next_starts {
-                    out.push(Bytes::copy_from_slice(&self.buf[..next_pos]));
-                    self.buf.advance(next_pos);
+                    out.push(self.buf.split_to(next_pos).freeze());
                     self.scan_offset = 0;
                     continue;
                 }
@@ -380,9 +427,7 @@ impl AnnexBAuSplitter {
                 self.has_vcl_in_pending = false;
                 self.scan_offset = 0;
                 if self.pending_au.is_empty() {
-                    let out = Bytes::copy_from_slice(&self.buf);
-                    self.buf.clear();
-                    return Some(out);
+                    return Some(self.buf.split().freeze());
                 }
                 self.pending_au.extend_from_slice(&self.buf);
                 self.buf.clear();

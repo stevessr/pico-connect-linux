@@ -385,7 +385,7 @@ pub async fn run(
         }
         let mut gdp = GdpFrames::default();
         let mut splitter = crate::media::encoder::VideoFrameSplitter::new(cfg.codec);
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut aus = Vec::new();
         let mut frames: u64 = 0;
         let mut pacing = FramePacing::default();
         let mut stopped = false;
@@ -413,26 +413,27 @@ pub async fn run(
                         }
                     }
                 }
-                res = stdout.read(&mut buf) => {
-                    let n = match res {
+                res = stdout.read_buf(if framed {
+                    gdp.read_buf_mut(64 * 1024)
+                } else {
+                    splitter.read_buf_mut(64 * 1024)
+                }) => {
+                    match res {
                         Ok(0) | Err(_) => {
                             warn!(display = %display_id, frames, "HDR desktop stream ended");
                             break;
                         }
-                        Ok(n) => n,
-                    };
-                    let aus = if framed {
-                        match gdp.push(&buf[..n]) {
-                            Ok(aus) => aus,
-                            Err(e) => {
-                                warn!(display = %display_id, "HDR frame reader: {e}");
-                                break;
-                            }
+                        Ok(_) => {}
+                    }
+                    if framed {
+                        if let Err(e) = gdp.drain_into(&mut aus) {
+                            warn!(display = %display_id, "HDR frame reader: {e}");
+                            break;
                         }
                     } else {
-                        splitter.push(&buf[..n])
-                    };
-                    for au in aus {
+                        splitter.drain_into(&mut aus);
+                    }
+                    for au in aus.drain(..) {
                         let au = strip_leading_aud(cfg.codec, au);
                         // NVENC writes the mastering display SEI, not the content light level one.
                         let au = if src.hdr10 {

@@ -146,7 +146,7 @@ pub(super) async fn run_nvenc_gst_attempt(
 
     let mut framing_failed = false;
     let mut gdp = GdpFrames::default();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut frames = Vec::new();
     let mut frames_this_run: u64 = 0;
     let mut frames_sent: u64 = 0;
     let mut last_sent_ch: u8 = 0;
@@ -194,22 +194,19 @@ pub(super) async fn run_nvenc_gst_attempt(
                     }
                 }
             }
-            res = stdout.read(&mut buf) => {
+            res = stdout.read_buf(gdp.read_buf_mut(64 * 1024)) => {
                 match res {
                     Ok(0) => {
                         warn!(display = %display_id, encoder = encoder.element, frames = frames_this_run, use_portal_fd = use_fd, "{}", crate::i18n::tr("GPU PipeWire stream EOF", "GPU PipeWire 流已结束 (EOF)"));
                         break;
                     }
-                    Ok(n) => {
-                        let frames = match gdp.push(&buf[..n]) {
-                            Ok(frames) => frames,
-                            Err(e) => {
-                                warn!(display = %display_id, "GPU PipeWire frame reader: {e}");
-                                framing_failed = true;
-                                break;
-                            }
-                        };
-                        for au in frames {
+                    Ok(_) => {
+                        if let Err(e) = gdp.drain_into(&mut frames) {
+                            warn!(display = %display_id, "GPU PipeWire frame reader: {e}");
+                            framing_failed = true;
+                            break;
+                        }
+                        for au in frames.drain(..) {
                             let au = strip_leading_aud(state.cfg.codec, au);
                             let au = match hdr_meta {
                                 Some(m) => insert_hevc_cll_sei(au, m.max_cll, m.max_fall),
@@ -348,7 +345,7 @@ pub(super) async fn run_vaapi_gst_attempt(
             spawn_stderr_drain(stderr, "pipewire-vaapi-gst");
         }
         let mut gdp = GdpFrames::default();
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut frames = Vec::new();
         let mut frames_this_run: u64 = 0;
         let mut frames_sent: u64 = 0;
         let mut last_sent_ch: u8 = 0;
@@ -369,12 +366,12 @@ pub(super) async fn run_vaapi_gst_attempt(
                         let _ = c.write_all(b"k").await;
                     }
                 }
-                res = stdout.read(&mut buf) => {
+                res = stdout.read_buf(gdp.read_buf_mut(64 * 1024)) => {
                     match res {
                         Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let Ok(frames) = gdp.push(&buf[..n]) else { break; };
-                            for au in frames {
+                        Ok(_) => {
+                            if gdp.drain_into(&mut frames).is_err() { break; }
+                            for au in frames.drain(..) {
                                 let au = strip_leading_aud(state.cfg.codec, au);
                                 emit_desktop_au(
                                     au,

@@ -298,7 +298,6 @@ pub(super) async fn run_ffmpeg_loop(
         }
 
         let mut aus = Vec::new();
-        let mut buf = vec![0u8; 64 * 1024];
         let mut frames_this_run: u64 = 0;
         let mut frames_sent: u64 = 0;
         let mut last_sent_ch: u8 = 0;
@@ -356,15 +355,15 @@ pub(super) async fn run_ffmpeg_loop(
                     restart_for_keyframe = true;
                     break;
                 }
-                res = stdout.read(&mut buf) => {
+                res = stdout.read_buf(splitter.read_buf_mut(64 * 1024)) => {
                     match res {
                         Ok(0) => {
                             debug!(display = %display_id, encoder = enc_name, frames = frames_this_run, "{}", crate::i18n::tr("ffmpeg desktop stream EOF", "FFmpeg 桌面视频流已结束"));
                             break;
                         }
-                        Ok(n) => {
+                        Ok(_) => {
                             stall_sleep.as_mut().reset(tokio::time::Instant::now() + STREAM_STALL_TIMEOUT);
-                            if let Err(e) = splitter.push(&buf[..n], &mut aus) {
+                            if let Err(e) = splitter.drain_into(&mut aus) {
                                 warn!(%display_id, "desktop frame reader: {e}");
                                 break;
                             }

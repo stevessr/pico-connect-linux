@@ -424,13 +424,19 @@ pub(crate) struct GdpFrames {
 }
 
 impl GdpFrames {
-    pub(crate) fn push(&mut self, data: &[u8]) -> std::io::Result<Vec<Bytes>> {
+    pub(crate) fn read_buf_mut(&mut self, min_spare: usize) -> &mut BytesMut {
+        if self.pending.capacity() - self.pending.len() < min_spare {
+            self.pending.reserve(min_spare);
+        }
+        &mut self.pending
+    }
+
+    pub(crate) fn drain_into(&mut self, frames: &mut Vec<Bytes>) -> std::io::Result<()> {
         const HEADER_LEN: usize = 62;
         const BUFFER_TYPE: u16 = 1;
         const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
 
-        self.pending.extend_from_slice(data);
-        let mut frames = Vec::new();
+        frames.clear();
         while self.pending.len() >= HEADER_LEN {
             let kind = u16::from_be_bytes(self.pending[4..6].try_into().unwrap());
             let size = u32::from_be_bytes(self.pending[6..10].try_into().unwrap()) as usize;
@@ -450,6 +456,14 @@ impl GdpFrames {
                 self.pending.advance(size);
             }
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push(&mut self, data: &[u8]) -> std::io::Result<Vec<Bytes>> {
+        self.pending.extend_from_slice(data);
+        let mut frames = Vec::new();
+        self.drain_into(&mut frames)?;
         Ok(frames)
     }
 }
