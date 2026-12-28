@@ -2012,7 +2012,9 @@ mod events;
 mod policy;
 mod power;
 mod pending_desktop;
-mod streaming;
+mod audio_display;
+mod desktop_stream;
+mod vr_stream;
 mod tracking_cmds;
 #[cfg(test)]
 mod tests;
@@ -2021,6 +2023,7 @@ mod tests;
 pub use config::{DEFAULT_APP_VERSION, ProtocolProfile, ServerConfig, default_device_name};
 pub use dpvr::dpvr_output_held;
 use dpvr::{DPVR_OUTPUT_OWNER, DpvrAction, DpvrSwitch, release_dpvr_output_owner};
+use audio_display::{ActiveAudio, PendingAudioStreams};
 use pending_desktop::{
     ActiveStreamGroup, AddVirtualDisplayDone, ChannelRole, Control, DeferredStart,
     PendingDesktop, PendingDesktopStream, PendingPchActivation, PortalDialogGuard,
@@ -2039,4 +2042,3 @@ pub use policy::{
 pub(crate) use policy::{calc_et_aadt_dim, calc_fixed_aadt_dim, desktop_target_kbps, desktop_video_codec_for, nvenc_hevc_pad_right};
 use policy::*;
 use power::*;
-use streaming::{ActiveAudio, PendingAudioStreams};
