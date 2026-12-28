@@ -246,7 +246,7 @@ pub(super) struct VkMemoryType {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) struct VkPhysicalDeviceMemoryProperties {
+pub(in crate::desktop) struct VkPhysicalDeviceMemoryProperties {
     pub(super) memory_type_count: u32,
     pub(super) memory_types: [VkMemoryType; 32],
     pub(super) memory_heap_count: u32,
@@ -693,7 +693,7 @@ pub(super) struct VkPhysicalDeviceShaderFloat16Int8Features {
     pub(super) shader_int8: u32,
 }
 
-pub(super) const _: () = {
+const _: () = {
     assert!(std::mem::size_of::<VkPhysicalDeviceShaderFloat16Int8Features>() == 24);
 };
 
@@ -790,7 +790,7 @@ pub(super) struct VkBufferImageCopy {
     pub(super) image_extent: VkExtent3D,
 }
 
-pub(super) const _: () = {
+const _: () = {
     assert!(std::mem::size_of::<VkPhysicalDeviceProperties>() == 824);
     assert!(std::mem::size_of::<VkPhysicalDeviceIDProperties>() == 64);
     assert!(std::mem::size_of::<VkImageDrmFormatModifierExplicitCreateInfoEXT>() == 40);
@@ -838,7 +838,7 @@ macro_rules! vk_fns {
             $($ofield:ident: unsafe extern "C" fn($($oarg:ty),* $(,)?) $(-> $oret:ty)? = $osym:expr,)*
         }
     ) => {
-        pub(super) struct VkFns {
+        pub(in crate::desktop) struct VkFns {
             pub(super) destroy_instance: unsafe extern "C" fn($($di_arg),*),
             $(pub(super) $rfield: unsafe extern "C" fn($($rarg),*) $(-> $rret)?,)*
             $(pub(super) $ofield: Option<unsafe extern "C" fn($($oarg),*) $(-> $oret)?>,)*

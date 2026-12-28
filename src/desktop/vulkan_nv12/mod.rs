@@ -48,7 +48,7 @@ unsafe impl Send for VulkanNv12Context {}
 unsafe impl Sync for VulkanNv12Context {}
 
 // Hold the loader through vkDestroyInstance, including repeated GUI scans.
-struct VulkanLoader(*mut c_void);
+pub(in crate::desktop) struct VulkanLoader(*mut c_void);
 impl Drop for VulkanLoader {
     fn drop(&mut self) { unsafe { libc::dlclose(self.0); } }
 }

@@ -97,7 +97,7 @@ pub(super) fn read_last_stereo_sample(pcm: &[u8]) -> [i16; 2] {
 /// Power-of-2 capacity for wait-free SPSC audio byte rings (~341 ms of 48 kHz s16le stereo).
 pub(super) const AUDIO_SPSC_CAP: usize = 65_536;
 pub(super) const AUDIO_SPSC_MASK: usize = AUDIO_SPSC_CAP - 1;
-pub(super) const _: () = assert!(AUDIO_SPSC_CAP.is_power_of_two());
+const _: () = assert!(AUDIO_SPSC_CAP.is_power_of_two());
 
 #[repr(align(64))]
 pub(super) struct CacheAlignedU64(std::sync::atomic::AtomicU64);

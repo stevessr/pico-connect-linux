@@ -616,7 +616,6 @@ mod splitters;
 mod tests;
 pub use splitters::{AnnexBAuSplitter, IvfFrameSplitter, VideoFrameSplitter, is_keyframe_au};
 pub(crate) use splitters::{EncoderPipe, find_start_code, is_desktop_keyframe_au, is_vr_keyframe_au};
-use splitters::*;
 
 /// - non-blocking concurrent stdin/stdout multiplexing (prevents two-pipe deadlock on large RGB frames)
 /// - lockstep per-frame metadata tracking (automatically synced on AU drops & keyframe restarts)
