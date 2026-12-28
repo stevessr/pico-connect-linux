@@ -1,199 +1,47 @@
 //! Portal-free native capture via the compositor's advertised wlr-screencopy v3.
 //! A single reusable buffer and at most one outstanding capture. The worker
 //! waits for Ready before reading and waits for Vulkan before reusing it.
-use std::sync::atomic::{AtomicU8, Ordering};
-use tokio::sync::{mpsc, watch};
-use crate::transport::tcp::PeerSender;
+
+mod pacing;
+mod state;
+#[cfg(test)]
+mod tests;
+
 use anyhow::{Context, Result, bail};
-use std::{collections::HashMap, ffi::c_void, os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd}, time::{Duration, Instant}};
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop,
-    globals::{GlobalListContents, registry_queue_init},
-    protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool}};
-use wayland_protocols::wp::linux_dmabuf::zv1::client::{zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
-    zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1},
-    zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1}};
+use std::{
+    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
+    time::{Duration, Instant},
+};
+use wayland_client::{
+    Connection, EventQueue, Proxy,
+    globals::registry_queue_init,
+    protocol::{wl_output, wl_shm},
+};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+};
 use wayland_protocols_wlr::screencopy::v1::client::{
+    zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
-    zwlr_screencopy_frame_v1::{self as frame, ZwlrScreencopyFrameV1}};
-use super::{gbm::{self, GbmBo, GbmDevice}, native_desktop::PwFrame, desktop_adaptation::DamageRect};
+};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ShmSpec { format: wl_shm::Format, width: u32, height: u32, stride: u32 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DmaSpec { fourcc: u32, width: u32, height: u32 }
-#[derive(Debug, thiserror::Error)]
-#[error("named Wayland output missing or inactive")]
-pub(super) struct OutputUnavailable;
-
-#[derive(Default)]
-struct State {
-    outputs: HashMap<String, wl_output::WlOutput>,
-    shm: Option<ShmSpec>, dma: Option<DmaSpec>,
-    enumerated: bool, ready: bool, failed: bool, inverted: bool,
-    created: Option<wl_buffer::WlBuffer>, create_failed: bool,
-    main_device: Option<u64>,
-    format_table: Vec<(u32, u64)>,
-    tranche_device: Option<u64>,
-    tranche_formats: Vec<(u32, u64)>,
-    main_modifiers: HashMap<u32, Vec<u64>>,
-    damage_rect: Option<DamageRect>,
-    invalid_damage: bool,
-}
-impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
-    fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event,
-        _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
-}
-impl Dispatch<wl_output::WlOutput, ()> for State {
-    fn event(s: &mut Self, output: &wl_output::WlOutput, event: wl_output::Event,
-        _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let wl_output::Event::Name { name } = event { s.outputs.insert(name, output.clone()); }
-    }
-}
-impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
-    fn event(s: &mut Self, _: &ZwlrScreencopyFrameV1, e: frame::Event,
-        _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        match e {
-            frame::Event::Buffer { format: WEnum::Value(format), width, height, stride } =>
-                s.shm = Some(ShmSpec { format, width, height, stride }),
-            frame::Event::LinuxDmabuf { format, width, height } =>
-                s.dma = Some(DmaSpec { fourcc: format, width, height }),
-            frame::Event::BufferDone => s.enumerated = true,
-            frame::Event::Flags { flags: WEnum::Value(flags) } => s.inverted = flags.contains(frame::Flags::YInvert),
-            frame::Event::Damage { x, y, width, height } => {
-                match DamageRect::from_xywh(x, y, width, height) {
-                    Some(r) => s.damage_rect = Some(s.damage_rect.map_or(r, |old| old.union(r))),
-                    None => s.invalid_damage = true,
-                }
-            }
-            frame::Event::Ready { .. } => s.ready = true,
-            frame::Event::Failed => s.failed = true,
-            _ => {}
-        }
-    }
-}
-impl Dispatch<ZwpLinuxBufferParamsV1, ()> for State {
-    fn event(s: &mut Self, _: &ZwpLinuxBufferParamsV1, e: zwp_linux_buffer_params_v1::Event,
-        _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        match e {
-            zwp_linux_buffer_params_v1::Event::Created { buffer } => s.created = Some(buffer),
-            zwp_linux_buffer_params_v1::Event::Failed => s.create_failed = true,
-            _ => {}
-        }
-    }
-    wayland_client::event_created_child!(State, ZwpLinuxBufferParamsV1, [
-        zwp_linux_buffer_params_v1::EVT_CREATED_OPCODE => (wl_buffer::WlBuffer, ())
-    ]);
-}
-impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for State {
-    fn event(s: &mut Self, _: &ZwpLinuxDmabufFeedbackV1, e: zwp_linux_dmabuf_feedback_v1::Event,
-        _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        match e {
-            zwp_linux_dmabuf_feedback_v1::Event::MainDevice { device } => {
-                if let Ok(bytes) = <[u8; std::mem::size_of::<libc::dev_t>()]>::try_from(device.as_slice()) {
-                    s.main_device = Some(libc::dev_t::from_ne_bytes(bytes) as u64);
-                }
-            }
-            zwp_linux_dmabuf_feedback_v1::Event::FormatTable { fd, size } => {
-                s.format_table.clear();
-                let len = size as usize;
-                if len >= 16 && len <= 4 * 1024 * 1024 && len % 16 == 0 {
-                    let ptr = unsafe {
-                        libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, fd.as_raw_fd(), 0)
-                    };
-                    if ptr != libc::MAP_FAILED {
-                        let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
-                        for chunk in bytes.chunks_exact(16) {
-                            let fourcc = u32::from_ne_bytes(chunk[0..4].try_into().unwrap());
-                            let modifier = u64::from_ne_bytes(chunk[8..16].try_into().unwrap());
-                            s.format_table.push((fourcc, modifier));
-                        }
-                        unsafe { libc::munmap(ptr, len) };
-                    }
-                }
-            }
-            zwp_linux_dmabuf_feedback_v1::Event::TrancheTargetDevice { device } => {
-                s.tranche_device = <[u8; std::mem::size_of::<libc::dev_t>()]>::try_from(device.as_slice())
-                    .ok()
-                    .map(|b| libc::dev_t::from_ne_bytes(b) as u64);
-                s.tranche_formats.clear();
-            }
-            zwp_linux_dmabuf_feedback_v1::Event::TrancheFormats { indices } => {
-                for chunk in indices.chunks_exact(2) {
-                    let idx = u16::from_ne_bytes([chunk[0], chunk[1]]) as usize;
-                    if let Some(&entry) = s.format_table.get(idx) {
-                        s.tranche_formats.push(entry);
-                    }
-                }
-            }
-            zwp_linux_dmabuf_feedback_v1::Event::TrancheDone => {
-                if s.tranche_device == s.main_device || s.tranche_device.is_none() {
-                    for (fourcc, modifier) in s.tranche_formats.drain(..) {
-                        let list = s.main_modifiers.entry(fourcc).or_default();
-                        if !list.contains(&modifier) && list.len() < 64 {
-                            list.push(modifier);
-                        }
-                    }
-                } else {
-                    s.tranche_formats.clear();
-                }
-            }
-            _ => {}
-        }
-    }
-}
-delegate_noop!(State: ignore wl_shm::WlShm);
-delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
-delegate_noop!(State: ignore wl_buffer::WlBuffer);
-delegate_noop!(State: ignore ZwpLinuxDmabufV1);
-delegate_noop!(State: ignore ZwlrScreencopyManagerV1);
-
-struct Shm {
-    ptr: *mut c_void, len: usize, spec: ShmSpec, buffer: wl_buffer::WlBuffer,
-}
-impl Drop for Shm {
-    fn drop(&mut self) {
-        self.buffer.destroy();
-        unsafe { libc::munmap(self.ptr, self.len); }
-    }
-}
+use super::{
+    desktop_adaptation::DamageRect,
+    gbm::{self, GbmBo, GbmDevice},
+    native_desktop::PwFrame,
+};
+use pacing::{
+    DamageLead, advance_ring_slot, advance_slot, frame_interval, native_vblank_guard, poll_budget,
+    shm_same_mode, wait_for_damage, will_wait_for_damage,
+};
+pub(super) use pacing::wait_for_idle;
+#[cfg(test)]
+pub(super) use pacing::wait_idle;
+pub(super) use state::OutputUnavailable;
 #[cfg(native_qsv)]
-pub(super) struct QsvFrame<'a> {
-    pub slot: usize,
-    pub allocation: u64,
-    pub fd: std::os::fd::BorrowedFd<'a>,
-    pub width: u32,
-    pub height: u32,
-    pub stride: u32,
-    pub fourcc: u32,
-    pub modifier: u64,
-}
+pub(super) use state::QsvFrame;
+use state::{Buffer, Dma, DmaSpec, Shm, ShmSpec, State, fourcc, valid_size};
 
-struct Dma {
-    buffer: wl_buffer::WlBuffer, bo: GbmBo, spec: DmaSpec,
-    #[cfg(native_qsv)]
-    allocation: u64,
-}
-impl Drop for Dma { fn drop(&mut self) { self.buffer.destroy(); } }
-enum Buffer { Shm(Shm), Dma(Dma) }
-impl Buffer {
-    fn wl(&self) -> &wl_buffer::WlBuffer {
-        match self { Self::Shm(b) => &b.buffer, Self::Dma(b) => &b.buffer }
-    }
-}
-fn fourcc(format: wl_shm::Format) -> Option<u32> {
-    match format {
-        wl_shm::Format::Xrgb8888 => Some(gbm::DRM_FORMAT_XRGB8888),
-        wl_shm::Format::Argb8888 => Some(gbm::DRM_FORMAT_ARGB8888),
-        wl_shm::Format::Xbgr8888 => Some(gbm::DRM_FORMAT_XBGR8888),
-        wl_shm::Format::Abgr8888 => Some(gbm::DRM_FORMAT_ABGR8888),
-        _ => None,
-    }
-}
-fn valid_size(w: u32, h: u32, stride: u32) -> Option<usize> {
-    if w == 0 || h == 0 || w > 8192 || h > 8192 || stride < w * 4 || stride % 4 != 0 { return None; }
-    let len = u64::from(stride) * u64::from(h);
-    (len <= 512 * 1024 * 1024).then_some(len as usize)
-}
 pub(super) struct Capture {
     timer: super::frame_timer::FrameTimer,
     timing: [crate::media::timing::Samples; 2],
@@ -212,157 +60,6 @@ pub(super) struct Capture {
     linear_bgra: bool, linear_rgba: bool,
     damage_copy: bool,
     followups: Option<u8>,
-}
-// Preserve sub-millisecond budgets and true nonblocking recovery probes.
-fn poll_budget(remaining: Duration) -> libc::timespec {
-    libc::timespec {
-        tv_sec: remaining.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
-        tv_nsec: remaining.subsec_nanos().into(),
-    }
-}
-
-// Register only during a sustained damage wait. A permanent epoll subscription
-// would wake the Tokio reactor for every frame on an otherwise synchronous path.
-// The bool indicates an IDR request consumed here rather than by try_recv().
-pub(super) async fn wait_idle(
-    fd: std::os::fd::BorrowedFd<'_>,
-    stop: &mut watch::Receiver<bool>,
-    keyframe: &mut mpsc::Receiver<()>,
-    remaining: Duration,
-    transport_changed: impl Fn() -> bool,
-) -> std::io::Result<bool> {
-    // SAFETY: BorrowedFd keeps the same Wayland socket open for this
-    // registration, which cannot escape the future or outlive the borrow.
-    let socket = unsafe {
-        tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE)?
-    };
-    let deadline = tokio::time::Instant::now() + remaining;
-    loop {
-        let next = deadline.min(tokio::time::Instant::now() + Duration::from_millis(100));
-        tokio::select! {
-            biased;
-            _ = stop.changed() => return Ok(false),
-            Some(()) = keyframe.recv() => return Ok(true),
-            ready = socket.readable() => {
-                // Leave the events for the Wayland queue; never read the fd here.
-                drop(ready?);
-                return Ok(false);
-            }
-            // Keep the registration until damage, heartbeat or a control change.
-            _ = tokio::time::sleep_until(next) => {
-                if next == deadline || transport_changed() { return Ok(false); }
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn wait_for_idle(
-    cap: &Capture,
-    idle_runtime: &mut Option<tokio::runtime::Handle>,
-    idle_stop: &mut watch::Receiver<bool>,
-    keyframe: &mut mpsc::Receiver<()>,
-    remaining: Duration,
-    ch: u8,
-    channel: &AtomicU8,
-    sender: &PeerSender,
-    need_idr: &mut bool,
-) {
-    if let Some(rt) = idle_runtime.as_ref()
-        && let Some(fd) = cap.idle_fd()
-    {
-        match rt.block_on(wait_idle(fd, idle_stop, keyframe, remaining, || {
-            channel.load(Ordering::Acquire) != ch
-                || sender
-                    .desktop_feedback(ch, false)
-                    .is_some_and(|f| f.needs_idr)
-        })) {
-            Ok(force) => *need_idr |= force,
-            Err(err) => {
-                tracing::debug!(
-                    %err,
-                    "Wayland idle notification unavailable; keeping bounded polls"
-                );
-                *idle_runtime = None;
-            }
-        }
-    }
-}
-
-fn frame_interval(fps: u32) -> Duration {
-    Duration::from_nanos(1_000_000_000 / u64::from(fps.clamp(1, crate::refresh_rate::MAX_DESKTOP_FPS)))
-}
-fn will_wait_for_damage(previous: bool, followups: Option<u8>) -> bool {
-    previous && followups.is_none_or(|left| left == 0)
-}
-fn native_vblank_guard(target_fps: u32, output_refresh_mhz: Option<u32>) -> Option<Duration> {
-    let mhz = output_refresh_mhz?;
-    if mhz == 0 || u64::from(target_fps) * 1000 + 500 < u64::from(mhz) {
-        return None;
-    }
-    let native_ns = 1_000_000_000_000u64 / u64::from(mhz);
-    Some(Duration::from_nanos(native_ns * 3 / 4))
-}
-// Only advance damage requests. A late response can reflect a static screen,
-// so require repeated misses after timely requests, and decay slowly.
-#[derive(Default)]
-struct DamageLead {
-    steps: u32,
-    late: u8,
-    stable: u8,
-}
-
-impl DamageLead {
-    fn guard(&self, base: Duration) -> Duration {
-        // 3/4 to 5/8 of a native period, in 1/32-period steps.
-        base - base * self.steps / 24
-    }
-
-    fn observe(&mut self, base: Duration, request_age: Duration, gap: Duration) {
-        let period = base * 4 / 3;
-        if gap > period * 9 / 4 {
-            *self = Self::default();
-        } else if request_age >= period || gap < period * 3 / 4 {
-            // Downstream stall or early wake: not compositor pressure.
-            self.late = 0;
-            self.stable = 0;
-        } else if gap > period * 9 / 8 {
-            self.stable = 0;
-            self.late += 1;
-            if self.late == 2 {
-                self.steps = (self.steps + 1).min(4);
-                self.late = 0;
-            }
-        } else {
-            self.late = 0;
-            self.stable += 1;
-            if self.stable == 32 {
-                self.steps = self.steps.saturating_sub(1);
-                self.stable = 0;
-            }
-        }
-    }
-}
-
-// Keep the scheduled phase through small wake-up delays. Rebase after a
-// missed slot or idle damage wait instead of issuing catch-up requests.
-fn advance_slot(previous: Instant, interval: Duration, now: Instant) -> Instant {
-    let due = previous + interval;
-    let late = now.saturating_duration_since(due);
-    if late >= interval { now } else { due + late.saturating_sub(interval / 2) }
-}
-
-// With QSV, take two more fresh samples after startup or a damage wakeup.
-// This pushes an isolated edit through a buffered decoder without keeping
-// idle displays running at full rate. Only advance when issuing a copy.
-fn wait_for_damage(previous: bool, followups: &mut Option<u8>) -> bool {
-    let Some(left) = followups else { return previous };
-    if !previous || *left == 0 {
-        *left = 2;
-        return previous;
-    }
-    *left -= 1;
-    false
 }
 
 impl Capture {
@@ -859,7 +556,7 @@ impl Capture {
         }))
     }
 
-    pub(super) fn next_with_timeout(&mut self, out: &mut PwFrame, timeout:i32) -> Result<bool> {
+    pub(super) fn next_with_timeout(&mut self, out: &mut PwFrame, timeout: i32) -> Result<bool> {
         if !self.poll_ready(Duration::from_millis(timeout.max(0) as u64), |_| Ok(()))? { return Ok(false); }
         let ready_slot = self.slot;
         self.slot = advance_ring_slot(self.slot, self.ring_len);
@@ -883,97 +580,6 @@ impl Drop for Capture {
         self.buffers[1].take();
         self.manager.destroy();
         let _ = self.conn.flush();
-    }
-}
-
-fn shm_same_mode(buffers: &[Option<Buffer>; 2], spec: ShmSpec) -> bool {
-    buffers.iter().any(|b| matches!(b, Some(Buffer::Shm(s)) if s.spec == spec))
-}
-
-fn advance_ring_slot(slot: usize, ring_len: usize) -> usize {
-    (slot + 1) % ring_len.max(1)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn damage_lead_is_bounded_and_ignores_idle_and_late_submissions() {
-        let base = Duration::from_millis(12);
-        let mut lead = DamageLead::default();
-        for _ in 0..8 { lead.observe(base, Duration::from_millis(17), base * 2); }
-        assert_eq!(lead.guard(base), base);
-        lead.observe(base, base, base * 2);
-        assert_eq!(lead.guard(base), base);
-        for _ in 0..15 { lead.observe(base, base, base * 2); }
-        assert_eq!(lead.guard(base), Duration::from_millis(10));
-        for _ in 0..32 { lead.observe(base, base, Duration::from_millis(16)); }
-        assert_eq!(lead.guard(base), Duration::from_micros(10_500));
-        lead.observe(base, base, Duration::from_secs(2));
-        assert_eq!(lead.guard(base), base);
-    }
-
-    #[test]
-    fn ring_slot_alternates_when_double_buffered_and_stays_zero_when_single() {
-        assert_eq!(advance_ring_slot(0, 1), 0);
-        assert_eq!(advance_ring_slot(0, 2), 1);
-        assert_eq!(advance_ring_slot(1, 2), 0);
-        let empty: [Option<Buffer>; 2] = [None, None];
-        let spec = ShmSpec { width: 1920, height: 1080, stride: 7680, format: wl_shm::Format::Xrgb8888 };
-        assert!(!shm_same_mode(&empty, spec));
-    }
-    #[test]
-    fn isolated_edits_get_bounded_fresh_followups() {
-        let mut remaining = Some(0);
-        let waits: Vec<_> = (0..10).map(|i| wait_for_damage(i != 0, &mut remaining)).collect();
-        assert_eq!(waits, [false, false, false, true, false, false, true, false, false, true]);
-        assert!(!wait_for_damage(false, &mut None));
-        assert!(wait_for_damage(true, &mut None));
-    }
-    #[test]
-    fn cadence_absorbs_jitter_but_not_idle_time() {
-        let start = Instant::now();
-        let period = Duration::from_micros(16_666);
-        let mut slot = start;
-        for n in 1..=120 {
-            slot = advance_slot(slot, period, slot + period + Duration::from_micros(150));
-            assert_eq!(slot, start + period * n);
-        }
-        // A 3/4-slot overrun should not throw away the entire next slot.
-        // Still leave half a frame between requests, never a catch-up burst.
-        let late = slot + period + period * 3 / 4;
-        assert_eq!(advance_slot(slot, period, late) + period, late + period / 2);
-        let resumed = slot + Duration::from_secs(2);
-        assert_eq!(advance_slot(slot, period, resumed), resumed);
-    }
-    #[test] fn rejects_invalid_shm_stride_and_size() {
-        assert_eq!(valid_size(1920,1080,7680), Some(8_294_400));
-        assert!(valid_size(1920,1080,7679).is_none());
-        assert!(valid_size(9000,1080,36000).is_none());
-        assert_eq!(fourcc(wl_shm::Format::Xrgb8888), Some(gbm::DRM_FORMAT_XRGB8888));
-    }
-    #[test]
-    fn short_worker_poll_does_not_spin_or_block_a_zero_probe() {
-        for budget in [Duration::ZERO, Duration::from_micros(975),
-            Duration::from_millis(10), Duration::from_nanos(1_000_000_001)] {
-            let ts = poll_budget(budget);
-            assert_eq!(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32), budget);
-        }
-        assert_eq!(frame_interval(240), Duration::from_nanos(4_166_666));
-    }
-    #[test]
-    fn vblank_guard_locks_native_rates_and_skips_downpacing() {
-        assert_eq!(frame_interval(165), Duration::from_nanos(6_060_606));
-        assert!(!will_wait_for_damage(false, Some(0)));
-        assert!(will_wait_for_damage(true, Some(0)));
-        assert!(!will_wait_for_damage(true, Some(2)));
-        assert!(will_wait_for_damage(true, None));
-        assert_eq!(native_vblank_guard(60, Some(60_002)), Some(Duration::from_nanos(12_499_583)));
-        assert_eq!(native_vblank_guard(120, Some(120_006)), Some(Duration::from_nanos(6_249_687)));
-        assert_eq!(native_vblank_guard(165, Some(165_002)), Some(Duration::from_nanos(4_545_399)));
-        // Down-pacing (e.g. 90 fps on 165 Hz) keeps fixed timer slot cadence.
-        assert_eq!(native_vblank_guard(90, Some(165_002)), None);
-        assert_eq!(native_vblank_guard(120, None), None);
     }
 }
 
