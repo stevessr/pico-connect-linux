@@ -934,7 +934,7 @@ pub(crate) struct DmabufFrame {
     pub left_gaze: [f32; 2],
     pub right_gaze: [f32; 2],
     pub pose: Option<ShmFramePose>,
-    pub sync_fd: Option<Arc<std::os::fd::OwnedFd>>,
+    pub sync_fd: Option<std::os::fd::OwnedFd>,
 }
 
 #[cfg(any(native_qsv, native_vpl, test))]
@@ -1157,7 +1157,8 @@ impl SteamVrDmabufReceiver {
             }
 
             // Always drain all received SCM_RIGHTS fds so none can ever leak.
-            let mut rx_fds: Vec<OwnedFd> = Vec::with_capacity(DMABUF_SLOTS);
+            let mut rx_fds: [Option<OwnedFd>; DMABUF_SLOTS] = std::array::from_fn(|_| None);
+            let mut rx_fd_count = 0usize;
             unsafe {
                 let mut chdr = libc::CMSG_FIRSTHDR(&msg);
                 while !chdr.is_null() {
@@ -1176,7 +1177,11 @@ impl SteamVrDmabufReceiver {
                                 std::mem::size_of::<libc::c_int>(),
                             );
                             if raw >= 0 {
-                                rx_fds.push(OwnedFd::from_raw_fd(raw));
+                                let fd = OwnedFd::from_raw_fd(raw);
+                                if rx_fd_count < DMABUF_SLOTS {
+                                    rx_fds[rx_fd_count] = Some(fd);
+                                }
+                                rx_fd_count += 1;
                             }
                         }
                     }
@@ -1190,7 +1195,6 @@ impl SteamVrDmabufReceiver {
                 if magic == DMABUF_INIT_MAGIC && n == std::mem::size_of::<DmabufInitPacket>() {
                     let pkt: DmabufInitPacket =
                         unsafe { std::ptr::read_unaligned(payload.as_ptr().cast()) };
-                    let rx_fd_count = rx_fds.len();
                     let is_stacked_nv12 = pkt.drm_fourcc == DRM_FORMAT_NV12
                         && (pkt.pad & DMABUF_INIT_FLAG_STACKED_NV12) != 0;
                     let geometry_ok = if is_stacked_nv12 {
@@ -1210,7 +1214,9 @@ impl SteamVrDmabufReceiver {
                         && pkt.height >= 4
                         && rx_fd_count == DMABUF_SLOTS
                         && geometry_ok;
-                    if valid && let Ok(fds) = <[OwnedFd; DMABUF_SLOTS]>::try_from(rx_fds) {
+                    if valid {
+                        let fds: [OwnedFd; DMABUF_SLOTS] =
+                            std::array::from_fn(|i| rx_fds[i].take().expect("validated fd count"));
                         self.current_set = Some(Arc::new(DmabufSlotSet {
                             generation: pkt.generation,
                             width: pkt.width,
@@ -1235,7 +1241,7 @@ impl SteamVrDmabufReceiver {
                     continue;
                 }
                 if magic == DMABUF_FRAME_MAGIC && n == std::mem::size_of::<DmabufFramePacket>() {
-                    let sync_fd = rx_fds.into_iter().next().map(Arc::new);
+                    let sync_fd = rx_fds[0].take();
                     let pkt: DmabufFramePacket =
                         unsafe { std::ptr::read_unaligned(payload.as_ptr().cast()) };
                     let Some(set) = self.current_set.as_ref() else {
