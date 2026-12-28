@@ -87,8 +87,17 @@ fn build_encoder_probe() -> Result<(), Box<dyn std::error::Error>> {
 fn build_native_desktop() -> Result<(), Box<dyn std::error::Error>> {
     use std::process::Command;
     println!("cargo:rustc-check-cfg=cfg(native_desktop)");
-    for path in ["src/desktop/native_pipewire.c", "src/media/native_audio.c", "src/desktop/native_nvenc.cpp", "src/desktop/shaders/ada_nv12_ptx.inc",
-        "steamvr-driver/nvenc_direct.h", "steamvr-driver/third_party/nvEncodeAPI.h"] {
+    for path in [
+        "src/desktop/native_pipewire.c",
+        "src/media/native_audio.c",
+        "src/desktop/native_nvenc.cpp",
+        "src/desktop/shaders/ada_nv12_ptx.inc",
+        "steamvr-driver/nvenc_direct.h",
+        "steamvr-driver/nvenc_direct/init.inc",
+        "steamvr-driver/nvenc_direct/timeline.inc",
+        "steamvr-driver/nvenc_direct/encode.inc",
+        "steamvr-driver/third_party/nvEncodeAPI.h",
+    ] {
         println!("cargo:rerun-if-changed={path}");
     }
     println!("cargo:rerun-if-env-changed=PICO_REQUIRE_NATIVE_DESKTOP");
