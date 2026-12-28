@@ -780,12 +780,15 @@ async fn run_wayland_niri_pch(
         *last_release_at = Some(Instant::now());
     };
 
+    let mut pending_actions = Vec::with_capacity(32);
     loop {
         queue.dispatch_pending(&mut state)?;
         let _ = conn.flush();
 
-        // Drain any Wayland actions produced by dispatch_pending.
-        for action in std::mem::take(&mut state.actions) {
+        // Drain any Wayland actions produced by dispatch_pending, reusing capacity.
+        pending_actions.clear();
+        std::mem::swap(&mut pending_actions, &mut state.actions);
+        for action in pending_actions.drain(..) {
             match action {
                 WaylandAction::PointerEnter {
                     surface_id,

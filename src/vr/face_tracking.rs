@@ -170,10 +170,10 @@ impl FaceTrackingSnapshot {
         self.lower_valid = ev.lower_face_data_valid;
         self.timestamp_ns = ev.timestamp_ns;
         if !ev.face_expression_weight.is_empty() {
-            self.weights = ev.face_expression_weight.clone();
+            self.weights.clone_from(&ev.face_expression_weight);
         }
         if !ev.lip_expression_data.is_empty() {
-            self.lip_weights = ev.lip_expression_data.clone();
+            self.lip_weights.clone_from(&ev.lip_expression_data);
         }
     }
 
@@ -413,6 +413,10 @@ pub struct OscFaceForwarder {
     /// Last value sent per address: VRCFT only sends changes.
     last_sent: HashMap<String, vrcft::OscOut>,
     last_full_refresh: Instant,
+    /// Reusable scratch buffer for encoding one OSC message before appending to a bundle.
+    msg_buf: BytesMut,
+    /// Reusable pool of UDP bundle buffers (cleared and refilled each frame).
+    bundles: Vec<BytesMut>,
 }
 
 impl OscFaceForwarder {
@@ -438,6 +442,8 @@ impl OscFaceForwarder {
             last_avatar_gen: 0,
             last_sent: HashMap::new(),
             last_full_refresh: Instant::now() - Duration::from_secs(10),
+            msg_buf: BytesMut::with_capacity(256),
+            bundles: Vec::with_capacity(4),
         }
     }
 
@@ -485,38 +491,69 @@ impl OscFaceForwarder {
             let now = Instant::now();
             // Re-send everything now and then, so a restarted VRChat or a missed packet recovers.
             let mut force = now.duration_since(self.last_full_refresh) >= Duration::from_secs(2);
-            let outputs = match &avatar_map {
-                Some(binding) => {
-                    if binding.generation != self.last_avatar_gen {
-                        self.last_avatar_gen = binding.generation;
-                        self.last_sent.clear();
-                        force = true;
-                    }
-                    binding.evaluate(&data)
-                }
-                // VRChat's OSCQuery has not answered yet: only its built-in eye tracking.
-                None => vrcft::native_eye(&data, true, true),
-            };
+            let mut used_bundles = 0usize;
+            if let Some(binding) = &avatar_map
+                && binding.generation != self.last_avatar_gen
+            {
+                self.last_avatar_gen = binding.generation;
+                self.last_sent.clear();
+                force = true;
+            }
             if force {
                 self.last_full_refresh = now;
             }
-            let mut entries = Vec::with_capacity(outputs.len());
-            for (addr, value) in outputs {
-                if !force && self.last_sent.get(&addr) == Some(&value) {
+            let last_sent = &mut self.last_sent;
+            let msg_buf = &mut self.msg_buf;
+            let bundles = &mut self.bundles;
+            let mut emit = |addr: &str, value: vrcft::OscOut| {
+                if !force && last_sent.get(addr) == Some(&value) {
+                    return;
+                }
+                msg_buf.clear();
+                match &value {
+                    vrcft::OscOut::Float(v) => encode_osc_message_f32_into(msg_buf, addr, *v),
+                    vrcft::OscOut::Bool(v) => encode_osc_message_bool_into(msg_buf, addr, *v),
+                    vrcft::OscOut::Floats4(v) => encode_osc_message_f32x4_into(msg_buf, addr, *v),
+                    vrcft::OscOut::Blob(v) => encode_osc_message_blob_into(msg_buf, addr, v),
+                }
+                if used_bundles == 0 {
+                    if bundles.is_empty() {
+                        bundles.push(new_osc_bundle());
+                    } else {
+                        reset_osc_bundle(&mut bundles[0]);
+                    }
+                    used_bundles = 1;
+                } else {
+                    let cur = &bundles[used_bundles - 1];
+                    if cur.len() + 4 + msg_buf.len() > 1150 && cur.len() > 16 {
+                        if used_bundles == bundles.len() {
+                            bundles.push(new_osc_bundle());
+                        } else {
+                            reset_osc_bundle(&mut bundles[used_bundles]);
+                        }
+                        used_bundles += 1;
+                    }
+                }
+                let cur = &mut bundles[used_bundles - 1];
+                cur.put_u32(msg_buf.len() as u32);
+                cur.put_slice(msg_buf);
+                if let Some(slot) = last_sent.get_mut(addr) {
+                    *slot = value;
+                } else {
+                    last_sent.insert(addr.to_owned(), value);
+                }
+            };
+            match &avatar_map {
+                Some(binding) => binding.evaluate_each(&data, &mut emit),
+                // VRChat's OSCQuery has not answered yet: only its built-in eye tracking.
+                None => vrcft::native_eye_each(&data, true, true, &mut emit),
+            }
+
+            for b in &self.bundles[..used_bundles] {
+                if b.len() <= 16 {
                     continue;
                 }
-                entries.push(match &value {
-                    vrcft::OscOut::Float(v) => encode_osc_message_f32(&addr, *v),
-                    vrcft::OscOut::Bool(v) => encode_osc_message_bool(&addr, *v),
-                    vrcft::OscOut::Floats4(v) => encode_osc_message_f32x4(&addr, *v),
-                    vrcft::OscOut::Blob(v) => encode_osc_message_blob(&addr, v),
-                });
-                self.last_sent.insert(addr, value);
-            }
-            let bundles = pack_osc_bundles(entries);
-
-            for b in bundles {
-                if let Err(e) = sock.send_to(&b, effective_target).await {
+                if let Err(e) = sock.send_to(b, effective_target).await {
                     debug!(target = %effective_target, "{}", crate::tr_fmt!("VRCFT OSC UDP send error: {e}", "VRCFT OSC UDP 发送失败：{e}"));
                 } else {
                     trace!(target = %effective_target, bytes = b.len(), "{}", crate::i18n::tr("sent VRCFT Unified Expressions OSC bundle", "已发送 VRCFT 统一表情 OSC 数据包"));
@@ -529,41 +566,31 @@ impl OscFaceForwarder {
             VrcftOutputMode::ExternalVrcftUdp | VrcftOutputMode::Dual
         ) && face.active
         {
-            let pkt = encode_pico_vrcft_udp_packet(face);
+            let pkt = encode_pico_vrcft_udp_bytes(face);
             let _ = sock.send_to(&pkt, self.vrcft_udp_target).await;
         }
     }
 }
 
-fn pack_osc_bundles(entries: Vec<BytesMut>) -> Vec<BytesMut> {
-    let mut bundles = Vec::new();
-    let mut cur = new_osc_bundle();
-    for msg in entries {
-        if cur.len() + 4 + msg.len() > 1150 && cur.len() > 16 {
-            bundles.push(cur);
-            cur = new_osc_bundle();
-        }
-        cur.put_u32(msg.len() as u32);
-        cur.put_slice(&msg);
+/// Encode raw PICO 72-float packet (52 ARKit face + 20 lip blendshapes, little-endian f32)
+/// into a stack buffer with zero heap allocation.
+pub fn encode_pico_vrcft_udp_bytes(face: &FaceTrackingSnapshot) -> [u8; 72 * 4] {
+    let mut out = [0u8; 72 * 4];
+    for i in 0..52 {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&face.weight(i).to_le_bytes());
     }
-    if cur.len() > 16 {
-        bundles.push(cur);
+    for i in 0..20 {
+        let v = sanitize_f32(face.lip_weights.get(i).copied().unwrap_or(0.0), 0.0, 1.0);
+        let off = (52 + i) * 4;
+        out[off..off + 4].copy_from_slice(&v.to_le_bytes());
     }
-    bundles
+    out
 }
 
 /// Encode raw PICO 72-float packet (52 ARKit face + 20 lip blendshapes, little-endian f32)
 /// compatible with external VRCFaceTracking PICO UDP modules (default `127.0.0.1:29763`).
 pub fn encode_pico_vrcft_udp_packet(face: &FaceTrackingSnapshot) -> Vec<u8> {
-    let mut out = Vec::with_capacity(72 * 4);
-    for i in 0..52 {
-        out.extend_from_slice(&face.weight(i).to_le_bytes());
-    }
-    for i in 0..20 {
-        let v = sanitize_f32(face.lip_weights.get(i).copied().unwrap_or(0.0), 0.0, 1.0);
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
+    encode_pico_vrcft_udp_bytes(face).to_vec()
 }
 
 /// Perform a minimal HTTP/1.1 GET request against VRChat's local OSCQuery server and parse JSON body.
@@ -1197,10 +1224,15 @@ pub fn spawn_vrcft_oscquery_service(
     });
 }
 
-fn new_osc_bundle() -> BytesMut {
-    let mut bundle = BytesMut::with_capacity(1200);
+fn reset_osc_bundle(bundle: &mut BytesMut) {
+    bundle.clear();
     bundle.put_slice(b"#bundle\0");
     bundle.put_u64(1); // immediate OSC timetag
+}
+
+fn new_osc_bundle() -> BytesMut {
+    let mut bundle = BytesMut::with_capacity(1200);
+    reset_osc_bundle(&mut bundle);
     bundle
 }
 
@@ -1212,40 +1244,56 @@ fn put_osc_str(buf: &mut BytesMut, s: &str) {
     }
 }
 
-pub fn encode_osc_message_f32(address: &str, value: f32) -> BytesMut {
-    let mut buf = BytesMut::with_capacity(address.len() + 16);
-    put_osc_str(&mut buf, address);
-    put_osc_str(&mut buf, ",f");
+fn encode_osc_message_f32_into(buf: &mut BytesMut, address: &str, value: f32) {
+    put_osc_str(buf, address);
+    put_osc_str(buf, ",f");
     buf.put_f32(value);
-    buf
 }
 
-pub fn encode_osc_message_bool(address: &str, value: bool) -> BytesMut {
-    let mut buf = BytesMut::with_capacity(address.len() + 12);
-    put_osc_str(&mut buf, address);
-    put_osc_str(&mut buf, if value { ",T" } else { ",F" });
-    buf
+fn encode_osc_message_bool_into(buf: &mut BytesMut, address: &str, value: bool) {
+    put_osc_str(buf, address);
+    put_osc_str(buf, if value { ",T" } else { ",F" });
 }
 
-pub fn encode_osc_message_blob(address: &str, data: &[u8]) -> BytesMut {
-    let mut buf = BytesMut::with_capacity(address.len() + data.len() + 16);
-    put_osc_str(&mut buf, address);
-    put_osc_str(&mut buf, ",b");
+fn encode_osc_message_blob_into(buf: &mut BytesMut, address: &str, data: &[u8]) {
+    put_osc_str(buf, address);
+    put_osc_str(buf, ",b");
     buf.put_u32(data.len() as u32);
     buf.put_slice(data);
     while !buf.len().is_multiple_of(4) {
         buf.put_u8(0);
     }
+}
+
+fn encode_osc_message_f32x4_into(buf: &mut BytesMut, address: &str, values: [f32; 4]) {
+    put_osc_str(buf, address);
+    put_osc_str(buf, ",ffff");
+    for v in values {
+        buf.put_f32(v);
+    }
+}
+
+pub fn encode_osc_message_f32(address: &str, value: f32) -> BytesMut {
+    let mut buf = BytesMut::with_capacity(address.len() + 16);
+    encode_osc_message_f32_into(&mut buf, address, value);
+    buf
+}
+
+pub fn encode_osc_message_bool(address: &str, value: bool) -> BytesMut {
+    let mut buf = BytesMut::with_capacity(address.len() + 12);
+    encode_osc_message_bool_into(&mut buf, address, value);
+    buf
+}
+
+pub fn encode_osc_message_blob(address: &str, data: &[u8]) -> BytesMut {
+    let mut buf = BytesMut::with_capacity(address.len() + data.len() + 16);
+    encode_osc_message_blob_into(&mut buf, address, data);
     buf
 }
 
 pub fn encode_osc_message_f32x4(address: &str, values: [f32; 4]) -> BytesMut {
     let mut buf = BytesMut::with_capacity(address.len() + 32);
-    put_osc_str(&mut buf, address);
-    put_osc_str(&mut buf, ",ffff");
-    for v in values {
-        buf.put_f32(v);
-    }
+    encode_osc_message_f32x4_into(&mut buf, address, values);
     buf
 }
 
@@ -1284,5 +1332,18 @@ mod tests {
         let bf = encode_osc_message_bool("/avatar/parameters/LipTrackingActive", false);
         assert_eq!(bf.len() % 4, 0);
         assert!(bf.ends_with(b",F\0\0"));
+    }
+
+    #[test]
+    fn vrcft_udp_bytes_match_vec_packet() {
+        let mut face = FaceTrackingSnapshot::default();
+        face.active = true;
+        face.weights[0] = 0.25;
+        face.weights[51] = 0.75;
+        face.lip_weights = vec![0.5; 20];
+        let arr = encode_pico_vrcft_udp_bytes(&face);
+        let vec = encode_pico_vrcft_udp_packet(&face);
+        assert_eq!(&arr[..], &vec[..]);
+        assert_eq!(arr.len(), 72 * 4);
     }
 }

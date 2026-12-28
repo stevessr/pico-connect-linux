@@ -46,6 +46,22 @@ const MAX_PER_CHANNEL_VIDEO_BYTES: usize = 2 * 1024 * 1024;
 /// stutter that repeats exactly at the keyframe interval.
 const MAX_KEYFRAME_BYTES: usize = 4 * 1024 * 1024;
 const STALE_VIDEO_AGE: Duration = Duration::from_millis(100);
+/// While speaker PCM is active, split stereo pairs larger than this (or whenever
+/// kernel send buffer already holds unsent bytes) so audio/RPC can preempt between
+/// the left and right wire packets instead of waiting behind both eyes.
+const STEREO_AUDIO_PREEMPT_BYTES: usize = 64 * 1024;
+
+#[inline]
+fn should_split_stereo_for_audio(
+    audio_active: bool,
+    left_bytes: usize,
+    right_bytes: usize,
+    unsent_bytes: u32,
+) -> bool {
+    audio_active
+        && (left_bytes.saturating_add(right_bytes) > STEREO_AUDIO_PREEMPT_BYTES
+            || unsent_bytes > 0)
+}
 
 // Keep compatibility mode available for congested wireless links. Cache once so
 // the frame hot path does not read the process environment on every packet.
@@ -2063,7 +2079,7 @@ async fn run_writer_half(
         let poll_tcp = tick_gate.active
             || pending_eye.is_some()
             || video_queue.has_pending_or_overflowed();
-        let (pkt, mate_pkt, video_since, audio_since) = tokio::select! {
+        let (pkt, mut mate_pkt, video_since, audio_since) = tokio::select! {
             biased;
             res = cancel_rx.changed() => {
                 if res.is_err() || *cancel_rx.borrow() {
@@ -2203,6 +2219,19 @@ async fn run_writer_half(
                 continue;
             }
         };
+        let write_started = video_since.or(audio_since).map(|_| Instant::now());
+        if let (Some(since), Some(now)) = (video_since, write_started)
+            && let Some(mate_len) = mate_pkt.as_ref().map(|m| m.payload.len())
+            && should_split_stereo_for_audio(
+                speaker.recently_active(now),
+                pkt.payload.len(),
+                mate_len,
+                tcp_unsent_bytes(raw_fd),
+            )
+            && let Some(mate) = mate_pkt.take()
+        {
+            pending_eye = Some((mate, since));
+        }
         let mate_header = match mate_pkt.as_ref() {
             Some(mate) => match packet_header(mate.channel, mate.payload.len()) {
                 Ok(h) => Some(h),
@@ -2213,7 +2242,6 @@ async fn run_writer_half(
             },
             None => None,
         };
-        let write_started = video_since.or(audio_since).map(|_| Instant::now());
         if let Some(now) = write_started {
             if tick_gate.on_media(now) {
                 tcp_tick.reset();
@@ -3401,6 +3429,14 @@ mod tests {
         let mut wait = AdmissionWait::default();
         let delays = [90, 90, 90, 90, 91, 80].map(|kb| wait.next(kb * 1024).as_millis());
         assert_eq!(delays, [1, 1, 1, 2, 2, 1]);
+    }
+
+    #[test]
+    fn stereo_split_policy_only_preempts_when_audio_active_and_large_or_backed_up() {
+        assert!(!should_split_stereo_for_audio(false, 512 * 1024, 512 * 1024, 1024));
+        assert!(!should_split_stereo_for_audio(true, 16 * 1024, 16 * 1024, 0));
+        assert!(should_split_stereo_for_audio(true, 40 * 1024, 40 * 1024, 0));
+        assert!(should_split_stereo_for_audio(true, 1024, 1024, 1));
     }
 
     #[test]

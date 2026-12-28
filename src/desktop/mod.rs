@@ -17,7 +17,7 @@ pub mod kms_wire;
 pub mod niri_pch;
 pub mod pch_portal;
 pub mod virtual_display;
-mod niri;
+pub(crate) mod niri;
 mod pointer;
 mod wayfire;
 mod x11_pointer;

@@ -1,7 +1,7 @@
 //! Paired SHM pipeline for FFmpeg and opt-in TCP native QSV. Each generation owns two encoders,
 //! their raw/encoded queues and a fresh reference gate. No worker can switch
 //! the backend of a single eye.
-use super::{EncodedStereoGate, FramePoseMeta, VrTrackingHub, now_ms, package_shm_eye};
+use super::{EncodedStereoGate, FramePoseMeta, VrTrackingHub, now_ms, package_shm_eye, package_shm_eye_slice};
 use crate::{
     media::{
         dynamic_packet::VideoPacketFormat,
@@ -141,6 +141,37 @@ struct Worker {
     input: mpsc::Sender<Job>,
     output: mpsc::Receiver<Packet>,
     done: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// True when the worker packaged native AU slices directly into wire `Bytes`
+    /// and stored `is_keyframe` in the packet metadata flag.
+    prepackaged: bool,
+}
+
+#[inline]
+fn is_vr_encoded_keyframe(codec: VideoCodecType, au: &[u8]) -> bool {
+    if codec == VideoCodecType::KAv1 {
+        crate::media::encoder::is_desktop_keyframe_au(codec, au)
+    } else {
+        is_vr_keyframe_au(codec, au) && annexb_is_keyframe(codec, au) == Some(true)
+    }
+}
+
+#[cfg(any(native_qsv, native_vpl, native_svt_hevc))]
+#[inline]
+fn pack_native_packet(
+    codec: VideoCodecType,
+    au: &[u8],
+    pose: FramePoseMeta,
+    requested: bool,
+    prepack: Option<&(VideoPacketFormat, Arc<VrTrackingHub>)>,
+) -> Packet {
+    match prepack {
+        Some((format, hub)) => {
+            let is_kf = is_vr_encoded_keyframe(codec, au);
+            let wire = package_shm_eye_slice(*format, hub, pose, au, now_ms());
+            (wire, Some((pose, is_kf)))
+        }
+        None => (Bytes::copy_from_slice(au), Some((pose, requested))),
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -191,22 +222,27 @@ fn start(
     rate: watch::Receiver<u32>,
     eye: usize,
     dmabuf_failed: Arc<AtomicBool>,
+    #[cfg_attr(not(any(native_qsv, native_vpl, native_svt_hevc)), allow(unused_variables))]
+    prepack: Option<(VideoPacketFormat, Arc<VrTrackingHub>)>,
 ) -> Worker {
     let (input, raw) = mpsc::channel(1);
     let (encoded, output) = mpsc::channel(8);
     let mut cfg = cfg.clone();
     #[allow(unused_mut)]
     let mut done = None;
+    #[allow(unused_mut)]
+    let mut prepackaged = false;
     if backend == Backend::Native {
         #[cfg(native_qsv)]
         if let Ok(slot) = NATIVE_SLOTS.try_acquire() {
+            prepackaged = prepack.is_some();
             let (finished, wait) = tokio::sync::oneshot::channel();
             done = Some(wait);
             if let Err(err) = std::thread::Builder::new()
                 .name(format!("vr-qsv-{eye}"))
                 .spawn(move || {
                     crate::thread_sched::configure_realtime_media_thread("vr-qsv");
-                    if let Err(err) = encode_native(cfg, raw, encoded, stop, eye, dmabuf_failed) {
+                    if let Err(err) = encode_native(cfg, raw, encoded, stop, eye, dmabuf_failed, prepack) {
                         tracing::warn!(eye, %err, "Native VR QSV eye failed");
                     }
                     drop(slot);
@@ -219,6 +255,7 @@ fn start(
     } else if backend == Backend::NativeVpl {
         #[cfg(native_vpl)]
         if let Ok(slot) = NATIVE_SLOTS.try_acquire() {
+            prepackaged = prepack.is_some();
             let (finished, wait) = tokio::sync::oneshot::channel();
             done = Some(wait);
             if let Err(err) = std::thread::Builder::new()
@@ -226,7 +263,7 @@ fn start(
                 .spawn(move || {
                     crate::thread_sched::configure_realtime_media_thread("vr-vpl");
                     if let Err(err) =
-                        encode_native_vpl(cfg, raw, encoded, stop, rate, eye, dmabuf_failed)
+                        encode_native_vpl(cfg, raw, encoded, stop, rate, eye, dmabuf_failed, prepack)
                     {
                         tracing::warn!(eye, %err, "Native VR oneVPL eye failed");
                     }
@@ -240,13 +277,14 @@ fn start(
     } else if backend == Backend::NativeSvtHevc {
         #[cfg(native_svt_hevc)]
         if let Ok(slot) = NATIVE_SLOTS.try_acquire() {
+            prepackaged = prepack.is_some();
             let (finished, wait) = tokio::sync::oneshot::channel();
             done = Some(wait);
             if let Err(err) = std::thread::Builder::new()
                 .name(format!("vr-svt-hevc-{eye}"))
                 .spawn(move || {
                     crate::thread_sched::configure_realtime_media_thread("vr-svt-hevc");
-                    if let Err(err) = encode_native_svt_hevc(cfg, raw, encoded, stop, eye) {
+                    if let Err(err) = encode_native_svt_hevc(cfg, raw, encoded, stop, eye, prepack) {
                         tracing::warn!(eye, %err, "Native VR SVT-HEVC eye failed");
                     }
                     drop(slot);
@@ -283,6 +321,7 @@ fn start(
         input,
         output,
         done,
+        prepackaged,
     }
 }
 
@@ -293,6 +332,7 @@ fn encode_native_svt_hevc(
     encoded: mpsc::Sender<Packet>,
     stop: watch::Receiver<bool>,
     _eye: usize,
+    prepack: Option<(VideoPacketFormat, Arc<VrTrackingHub>)>,
 ) -> Result<()> {
     let mut encoder = crate::desktop::VrSvtHevc::open(&cfg)?;
     let mut poses = PoseQueue::default();
@@ -314,7 +354,7 @@ fn encode_native_svt_hevc(
             "non-Annex-B packet"
         );
         if encoded
-            .blocking_send((Bytes::copy_from_slice(au), Some((pose, requested))))
+            .blocking_send(pack_native_packet(cfg.codec, au, pose, requested, prepack.as_ref()))
             .is_err()
         {
             break;
@@ -332,6 +372,7 @@ fn encode_native_vpl(
     mut rate: watch::Receiver<u32>,
     eye: usize,
     dmabuf_failed: Arc<AtomicBool>,
+    prepack: Option<(VideoPacketFormat, Arc<VrTrackingHub>)>,
 ) -> Result<()> {
     use std::os::fd::AsRawFd;
     let mut encoder = crate::desktop::VrVpl::open(&cfg)?;
@@ -448,7 +489,7 @@ fn encode_native_vpl(
             }
         }
         if encoded
-            .blocking_send((Bytes::copy_from_slice(au), Some((pose, requested))))
+            .blocking_send(pack_native_packet(cfg.codec, au, pose, requested, prepack.as_ref()))
             .is_err()
         {
             break;
@@ -465,6 +506,7 @@ fn encode_native(
     stop: watch::Receiver<bool>,
     eye: usize,
     dmabuf_failed: Arc<AtomicBool>,
+    prepack: Option<(VideoPacketFormat, Arc<VrTrackingHub>)>,
 ) -> Result<()> {
     use std::os::fd::AsRawFd;
     let mut encoder = crate::desktop::VrQsv::open(&cfg)?;
@@ -574,7 +616,7 @@ fn encode_native(
             );
         }
         if encoded
-            .blocking_send((Bytes::copy_from_slice(au), Some((pose, requested))))
+            .blocking_send(pack_native_packet(cfg.codec, au, pose, requested, prepack.as_ref()))
             .is_err()
         {
             break;
@@ -616,6 +658,7 @@ pub(super) fn spawn(
     } else {
         Backend::Ffmpeg
     };
+    let prepack_hub = Arc::clone(&hub);
     tokio::spawn(run(
         initial,
         cfg,
@@ -626,16 +669,30 @@ pub(super) fn spawn(
         channels,
         dmabuf_failed,
         dmabuf_stop,
-        start,
+        move |backend, cfg, stop, rate, eye, dmabuf_failed| {
+            start(
+                backend,
+                cfg,
+                stop,
+                rate,
+                eye,
+                dmabuf_failed,
+                Some((format, Arc::clone(&prepack_hub))),
+            )
+        },
         move |bound| {
             let guard = retire_wire.lock().unwrap();
             if !guard.direct && !*retire_stop.borrow() && retire_stop.has_changed().is_ok() {
                 retire.retire_stereo(bound);
             }
         },
-        move |channels, pair, joint| {
-            let now = now_ms();
-            let [left, right] = pair.map(|(au, meta)| package_shm_eye(format, &hub, meta, au, now));
+        move |channels, pair, joint, already_packaged| {
+            let [left, right] = if already_packaged {
+                pair.map(|(wire, _)| wire)
+            } else {
+                let now = now_ms();
+                pair.map(|(au, meta)| package_shm_eye(format, &hub, meta, au, now))
+            };
             let mut output = wire.lock().unwrap();
             if *session_stop.borrow()
                 || session_stop.has_changed().is_err()
@@ -666,7 +723,7 @@ async fn run(
     dmabuf_stop: watch::Sender<bool>,
     mut launch: impl FnMut(Backend, &VideoEncoderConfig, watch::Receiver<bool>, watch::Receiver<u32>, usize, Arc<AtomicBool>) -> Worker,
     mut retire: impl FnMut([u8; 2]),
-    mut queue: impl FnMut([u8; 2], [(Bytes, FramePoseMeta); 2], bool) -> bool,
+    mut queue: impl FnMut([u8; 2], [(Bytes, FramePoseMeta); 2], bool, bool) -> bool,
 ) {
     let read_channels = || channels.each_ref().map(|c| c.load(Ordering::Acquire));
     let mut native_shm_retried = false;
@@ -734,12 +791,12 @@ async fn run(
                     }
                 }
                 item = l.output.recv(), if pending[0].is_none() => {
-                    let Some((au, Some((meta, _)))) = item else { break Exit::Fault };
-                    pending[0] = Some((au, meta, read_channels()));
+                    let Some((au, Some((meta, flag)))) = item else { break Exit::Fault };
+                    pending[0] = Some((au, meta, read_channels(), l.prepackaged.then_some(flag)));
                 }
                 item = r.output.recv(), if pending[1].is_none() => {
-                    let Some((au, Some((meta, _)))) = item else { break Exit::Fault };
-                    pending[1] = Some((au, meta, read_channels()));
+                    let Some((au, Some((meta, flag)))) = item else { break Exit::Fault };
+                    pending[1] = Some((au, meta, read_channels(), r.prepackaged.then_some(flag)));
                 }
             }
             if l.output.is_closed() || r.output.is_closed() {
@@ -748,7 +805,7 @@ async fn run(
             if pending.iter().any(Option::is_none) {
                 continue;
             }
-            let [(la, lm, lc), (ra, rm, rc)] = pending.each_mut().map(|p| p.take().unwrap());
+            let [(la, lm, lc, l_kf), (ra, rm, rc, r_kf)] = pending.each_mut().map(|p| p.take().unwrap());
             if lm.frame_index != rm.frame_index {
                 break Exit::Fault;
             }
@@ -757,17 +814,14 @@ async fn run(
             if backend != Backend::NativeVpl && *rate.borrow() != cfg.bitrate_kbps {
                 break Exit::Reload;
             }
-            let joint = [&la, &ra].iter().all(|au| {
-                if cfg.codec == VideoCodecType::KAv1 {
-                    crate::media::encoder::is_desktop_keyframe_au(cfg.codec, au)
-                } else {
-                    is_vr_keyframe_au(cfg.codec, au)
-                        && annexb_is_keyframe(cfg.codec, au) == Some(true)
-                }
-            });
+            let already_packaged = l_kf.is_some() && r_kf.is_some();
+            let joint = match (l_kf, r_kf) {
+                (Some(lk), Some(rk)) => lk && rk,
+                _ => is_vr_encoded_keyframe(cfg.codec, &la) && is_vr_encoded_keyframe(cfg.codec, &ra),
+            };
             if gate.admit(lc, rc, joint)
                 && rc == read_channels()
-                && queue(rc, [(la, lm), (ra, rm)], joint)
+                && queue(rc, [(la, lm), (ra, rm)], joint, already_packaged)
             {
                 admitted = Some(rc);
                 if first {
@@ -1051,10 +1105,11 @@ mod tests {
                     input,
                     output,
                     done: Some(done),
+                    prepackaged: false,
                 }
             },
             |_| {},
-            move |_, [(_, lm), (_, rm)], joint| {
+            move |_, [(_, lm), (_, rm)], joint, _| {
                 output
                     .send((lm.frame_index, rm.frame_index, joint))
                     .unwrap();
@@ -1143,10 +1198,11 @@ mod tests {
                     input,
                     output,
                     done: None,
+                    prepackaged: false,
                 }
             },
             |channels| assert_eq!(channels, [5, 7]),
-            move |channels, [(_, l), (_, r)], joint| {
+            move |channels, [(_, l), (_, r)], joint, _| {
                 assert_eq!(channels, [5, 7]);
                 assert_eq!(l.frame_index, r.frame_index);
                 admitted.send((l.frame_index, joint)).unwrap();
@@ -1215,9 +1271,11 @@ mod tests {
             [5, 7].map(|c| Arc::new(AtomicU8::new(c))),
             Arc::new(AtomicBool::new(false)),
             dmabuf_stop,
-            start,
+            move |backend, cfg, stop, rate, eye, dmabuf_failed| {
+                start(backend, cfg, stop, rate, eye, dmabuf_failed, None)
+            },
             |_| {},
-            move |_, [(_, lm), (_, rm)], joint| {
+            move |_, [(_, lm), (_, rm)], joint, _| {
                 output
                     .send((lm.frame_index, rm.frame_index, joint))
                     .unwrap();
@@ -1282,10 +1340,11 @@ mod tests {
                     input,
                     output,
                     done: None,
+                    prepackaged: false,
                 }
             },
             |_| {},
-            |_, _, _| true,
+            |_, _, _, _| true,
         ));
         tokio::time::timeout(Duration::from_secs(3), async {
             // Generation 1: Native DMA-BUF fails -> sets dmabuf_failed -> retries Native (SHM)
@@ -1342,10 +1401,11 @@ mod tests {
                     input,
                     output,
                     done: None,
+                    prepackaged: false,
                 }
             },
             |_| {},
-            |_, _, _| true,
+            |_, _, _, _| true,
         ));
         tokio::time::timeout(Duration::from_secs(3), async {
             let (a, lp_a, tx_l, _rl) = launched.recv().await.unwrap();

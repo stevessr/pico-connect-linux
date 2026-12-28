@@ -427,9 +427,9 @@ fn setup_gui(s: &mut Gui, waker: rune::Waker) {
 }
 
 fn poll(s: &mut Gui, t: f64, tx: &mut Tx) -> bool {
-    s.tick(t);
+    let dirty = s.tick(t);
     tx.wake_after(Duration::from_millis(poll_interval_ms(s)));
-    true
+    dirty
 }
 
 fn on_key(s: &mut Gui, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -2154,5 +2154,22 @@ mod tests {
         settle(&mut rt);
         press(&mut rt, Key::Text("restart steam".into()));
         assert!(rt.find("find-result-0").is_some());
+    }
+
+    #[test]
+    fn gui_tick_skips_redundant_redraw_when_state_revision_unchanged() {
+        let mut s = Gui::new(false);
+        assert!(s.tick(1.0));
+        assert!(!s.tick(1.5));
+        if let Ok(mut g) = s.core.status.write() {
+            g.running = true;
+            g.mark_changed();
+        }
+        assert!(s.tick(2.0));
+        assert!(s.st.running);
+        assert!(!s.tick(2.5));
+        s.toast("hello", true);
+        assert!(s.tick(2.5 + crate::state::TOAST_SECS + 0.1));
+        assert!(s.toast.is_none());
     }
 }

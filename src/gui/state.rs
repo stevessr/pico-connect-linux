@@ -228,6 +228,7 @@ pub struct Gui {
     pub pad_last: (f32, f32),
 
     pub st: RuntimeState,
+    pub st_rev: u64,
     pub vr: VrTrackingState,
     pub captured: u64,
     pub steamvr: SteamVrStatus,
@@ -280,6 +281,7 @@ impl Gui {
         let cfg = ServerConfig::default();
         let status = Arc::new(RwLock::new(RuntimeState::default()));
         let st = status.read().map(|g| g.clone()).unwrap_or_default();
+        let st_rev = 0;
         let mut gui = Gui {
             core: Core {
                 rt,
@@ -336,6 +338,7 @@ impl Gui {
             pad_active: false,
             pad_last: (0.0, 0.0),
             st,
+            st_rev,
             vr: VrTrackingState::default(),
             captured: 0,
             steamvr: SteamVrStatus::default(),

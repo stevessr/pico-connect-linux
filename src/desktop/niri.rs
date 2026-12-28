@@ -138,6 +138,170 @@ async fn capture_probe_output(
     result
 }
 
+#[derive(Deserialize)]
+enum IpcOutputsReply {
+    Ok {
+        #[serde(rename = "Outputs")]
+        outputs: BTreeMap<String, Output>,
+    },
+    Err(String),
+}
+
+fn parse_ipc_outputs_reply(bytes: &[u8]) -> Result<BTreeMap<String, Output>> {
+    match serde_json::from_slice::<IpcOutputsReply>(bytes).context("parsing niri IPC Outputs reply")? {
+        IpcOutputsReply::Ok { outputs } => Ok(outputs),
+        IpcOutputsReply::Err(msg) => anyhow::bail!("niri IPC Outputs error: {msg}"),
+    }
+}
+
+fn query_via_socket(socket_path: &std::ffi::OsStr) -> Result<Layout> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let mut stream = UnixStream::connect(socket_path).context("connecting to NIRI_SOCKET")?;
+    let timeout = Some(Duration::from_secs(2));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    stream.write_all(b"\"Outputs\"\n").context("writing niri IPC Outputs request")?;
+    let mut reader = BufReader::new(stream).take(LIMIT + 1);
+    let mut line = Vec::new();
+    reader.read_until(b'\n', &mut line).context("reading niri IPC Outputs reply")?;
+    ensure!(line.len() as u64 <= LIMIT, "niri IPC output too large");
+    Ok(Layout {
+        outputs: parse_ipc_outputs_reply(&line)?,
+    })
+}
+
+pub(crate) fn spawn_output_watch_rx(
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> Option<tokio::sync::mpsc::Receiver<()>> {
+    use std::os::fd::AsFd;
+    use tokio::io::unix::AsyncFd;
+    use wayland_client::{
+        Connection, Dispatch, Proxy, QueueHandle,
+        protocol::{wl_output, wl_registry},
+    };
+
+    #[derive(Default)]
+    struct WatchState {
+        output_globals: HashMap<u32, wl_output::WlOutput>,
+        dirty: bool,
+        initialized: bool,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for WatchState {
+        fn event(
+            state: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            match event {
+                wl_registry::Event::Global { name, interface, version }
+                    if interface == "wl_output" =>
+                {
+                    let ver = version.min(4);
+                    let out = reg.bind::<wl_output::WlOutput, _, _>(name, ver, qh, ());
+                    state.output_globals.insert(name, out);
+                    if state.initialized {
+                        state.dirty = true;
+                    }
+                }
+                wl_registry::Event::GlobalRemove { name } => {
+                    if let Some(out) = state.output_globals.remove(&name) {
+                        if out.version() >= 3 {
+                            out.release();
+                        }
+                        state.dirty = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    impl Dispatch<wl_output::WlOutput, ()> for WatchState {
+        fn event(
+            state: &mut Self,
+            _: &wl_output::WlOutput,
+            event: wl_output::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if !state.initialized {
+                return;
+            }
+            if matches!(
+                event,
+                wl_output::Event::Geometry { .. }
+                    | wl_output::Event::Mode { .. }
+                    | wl_output::Event::Scale { .. }
+                    | wl_output::Event::Done
+            ) {
+                state.dirty = true;
+            }
+        }
+    }
+
+    let conn = Connection::connect_to_env().ok()?;
+    let mut queue = conn.new_event_queue::<WatchState>();
+    let qh = queue.handle();
+    let _registry = conn.display().get_registry(&qh, ());
+    let mut state = WatchState::default();
+    queue.roundtrip(&mut state).ok()?;
+    queue.roundtrip(&mut state).ok()?;
+    state.initialized = true;
+    state.dirty = false;
+
+    let owned_fd = conn.as_fd().try_clone_to_owned().ok()?;
+    // SAFETY: `owned_fd` is a duplicated fd owned exclusively by this `AsyncFd`
+    // and is not closed independently while registered with tokio.
+    let async_fd = unsafe { AsyncFd::register(owned_fd) }.ok()?;
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        loop {
+            if queue.dispatch_pending(&mut state).is_err() {
+                break;
+            }
+            let _ = conn.flush();
+            if state.dirty {
+                state.dirty = false;
+                let _ = tx.try_send(());
+            }
+            let Some(read_guard) = queue.prepare_read() else {
+                continue;
+            };
+            tokio::select! {
+                biased;
+                res = stop.changed() => {
+                    drop(read_guard);
+                    if res.is_err() || *stop.borrow() {
+                        break;
+                    }
+                }
+                ready = async_fd.readable() => {
+                    let Ok(mut guard) = ready else {
+                        drop(read_guard);
+                        break;
+                    };
+                    match read_guard.read() {
+                        Ok(_) => {}
+                        Err(wayland_client::backend::WaylandError::Io(e))
+                            if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(_) => break,
+                    }
+                    guard.clear_ready();
+                }
+            }
+        }
+    });
+    Some(rx)
+}
+
 impl Layout {
     #[cfg(native_qsv)]
     pub(super) async fn query_for_capture(stop: &tokio::sync::watch::Receiver<bool>) -> Result<Self> {
@@ -156,6 +320,14 @@ impl Layout {
     }
 
     pub(super) fn query() -> Result<Self> {
+        if let Some(sock) = std::env::var_os("NIRI_SOCKET").filter(|s| !s.is_empty()) {
+            match query_via_socket(&sock) {
+                Ok(layout) => return Ok(layout),
+                Err(err) => {
+                    tracing::debug!(%err, "NIRI_SOCKET query failed; falling back to niri msg outputs");
+                }
+            }
+        }
         let result = Command::new("niri")
             .args(["msg", "--json", "outputs"])
             .output()
@@ -744,4 +916,14 @@ fn hotplug_keeps_numeric_output_identity() {
     let mut again = vec![d("DP-1")];
     assign_stable_output_ids(&mut again,&mut ids);
     assert_eq!(again[0].display_id,first[0].display_id);
+}
+
+#[cfg(test)]
+#[test]
+fn parse_niri_ipc_outputs_reply_handles_ok_and_err() {
+    let ok = br#"{"Ok":{"Outputs":{"DP-1":{"current_mode":0,"modes":[{"width":1920,"height":1080,"refresh_rate":60000}],"vrr_supported":false,"vrr_enabled":false,"logical":{"x":0,"y":0,"width":1920,"height":1080,"transform":"Normal"}}}}}"#;
+    let parsed = parse_ipc_outputs_reply(ok).unwrap();
+    assert!(parsed.contains_key("DP-1"));
+    let err = br#"{"Err":"boom"}"#;
+    assert!(parse_ipc_outputs_reply(err).is_err());
 }

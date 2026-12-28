@@ -293,6 +293,8 @@ pub struct RuntimeState {
     portal_dialogs: usize,
     pub displays: Vec<DisplayInfo>,
     pub displays_revision: u64,
+    /// Monotonic revision bumped whenever any field relevant to UI snapshots changes.
+    pub state_revision: u64,
     pub display_resize_result: Option<(String, bool)>,
     pub peer_performance_panel: Option<bool>,
     pub logs: Arc<VecDeque<String>>,
@@ -331,6 +333,7 @@ impl Default for RuntimeState {
             portal_dialogs: 0,
             displays: Vec::new(),
             displays_revision: 0,
+            state_revision: 1,
             display_resize_result: None,
             peer_performance_panel: None,
             logs: Arc::default(),
@@ -418,6 +421,12 @@ impl RuntimeState {
             logs.pop_front();
         }
         logs.push_back(line);
+        self.mark_changed();
+    }
+
+    #[inline]
+    pub fn mark_changed(&mut self) {
+        self.state_revision = self.state_revision.wrapping_add(1);
     }
 
     pub fn desktop_peer(&self) -> Option<&ConnectedPeerInfo> {
@@ -467,14 +476,23 @@ impl RuntimeState {
         } else {
             self.discovered_peers.push(peer);
         }
+        self.mark_changed();
     }
 
-    fn expire_discovery(&mut self, now: std::time::Instant) {
+    fn expire_discovery(&mut self, now: std::time::Instant) -> bool {
+        let prev_seen = self.discovery_seen.len();
+        let prev_peers = self.discovered_peers.len();
         self.discovery_seen.retain(|addr, at| {
             self.wifi_links.contains(addr) || now.duration_since(*at) < Duration::from_secs(15)
         });
         self.discovered_peers
             .retain(|p| self.discovery_seen.contains_key(&p.addr));
+        let changed = self.discovery_seen.len() != prev_seen
+            || self.discovered_peers.len() != prev_peers;
+        if changed {
+            self.mark_changed();
+        }
+        changed
     }
 }
 
@@ -502,6 +520,7 @@ impl PortalDialogGuard {
             && let Ok(mut guard) = st.write()
         {
             guard.portal_dialogs += 1;
+            guard.mark_changed();
         }
         Self { status }
     }
@@ -513,6 +532,7 @@ impl Drop for PortalDialogGuard {
             && let Ok(mut guard) = st.write()
         {
             guard.portal_dialogs -= 1;
+            guard.mark_changed();
         }
     }
 }
@@ -568,6 +588,7 @@ impl RuntimeHandle {
         });
         if let Ok(mut st) = self.status.write() {
             st.running = false;
+            st.mark_changed();
             if let Some(peer) = &st.connected_peer {
                 self.vr_hub.release(peer.session_id);
                 self.vr_hub.reset_tracking_inputs();
@@ -906,6 +927,7 @@ pub async fn start_server_runtime(
             if let Ok(mut guard) = st_c.write() {
                 guard.displays = displays.clone();
                 guard.displays_revision = guard.displays_revision.wrapping_add(1);
+                guard.mark_changed();
             }
             if prewarm_portal {
                 mgr_c.ensure_physical_monitors_bg(displays);
@@ -926,32 +948,68 @@ pub async fn start_server_runtime(
         let commands = tracking_cmd_tx.clone();
         let mut stop = stop_rx.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut wl_rx = crate::desktop::niri::spawn_output_watch_rx(stop.clone());
+            let mut poll_tick = tokio::time::interval(std::time::Duration::from_secs(
+                if wl_rx.is_some() { 30 } else { 2 },
+            ));
+            poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut candidate: Option<Vec<DisplayInfo>> = None;
+            let mut confirm_at: Option<tokio::time::Instant> = None;
             loop {
                 tokio::select! {
                     _ = stop.changed() => break,
-                    _ = tick.tick() => {
-                        let revision = st.read().map(|g| g.displays_revision).unwrap_or_default();
-                        let detected = tokio::task::spawn_blocking(|| crate::desktop::backend::primary().detect_displays()).await.ok().flatten();
-                        let Some(mut detected) = detected else { candidate = None; continue; };
-                        // A transient empty scan must not tear down all active streams.
-                        if detected.is_empty() { candidate = None; continue; }
-                        let managed_names = manager.managed_output_names();
-                        let observed: std::collections::HashSet<_> = detected.iter().map(|d| d.display_name.clone()).collect();
-                        detected = manager.merge_detected_displays(detected).await;
-                        for d in &mut detected {
-                            if managed_names.contains(&d.display_name) && !observed.contains(&d.display_name) { d.connected = false; }
+                    ev = async {
+                        match wl_rx.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
                         }
-                        if candidate.as_ref() != Some(&detected) { candidate = Some(detected); continue; }
-                        if let Ok(mut g) = st.write() {
-                            if g.displays_revision != revision || g.portal_dialog_active() || g.displays == detected { continue; }
-                            g.displays = detected.clone();
-                            g.displays_revision = g.displays_revision.wrapping_add(1);
-                            let _ = commands.send(TrackingControlCmd::RefreshDisplayList(detected));
+                    } => {
+                        if ev.is_none() {
+                            // Wayland connection closed; drop back to 2s NIRI_SOCKET polling.
+                            wl_rx = None;
+                            poll_tick = tokio::time::interval(std::time::Duration::from_secs(2));
+                            poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                            continue;
                         }
+                        confirm_at = Some(tokio::time::Instant::now() + Duration::from_millis(150));
+                        continue;
                     }
+                    _ = async {
+                        match confirm_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        confirm_at = None;
+                    }
+                    _ = poll_tick.tick() => {}
+                }
+                let revision = st.read().map(|g| g.displays_revision).unwrap_or_default();
+                let detected = tokio::task::spawn_blocking(|| crate::desktop::backend::primary().detect_displays()).await.ok().flatten();
+                let Some(mut detected) = detected else { candidate = None; continue; };
+                // A transient empty scan must not tear down all active streams.
+                if detected.is_empty() { candidate = None; continue; }
+                let managed_names = manager.managed_output_names();
+                let observed: std::collections::HashSet<_> = detected.iter().map(|d| d.display_name.clone()).collect();
+                detected = manager.merge_detected_displays(detected).await;
+                for d in &mut detected {
+                    if managed_names.contains(&d.display_name) && !observed.contains(&d.display_name) { d.connected = false; }
+                }
+                if candidate.as_ref() != Some(&detected) {
+                    candidate = Some(detected);
+                    // When event-driven, schedule the confirming snapshot shortly
+                    // instead of waiting for the 30s safety-net tick.
+                    if wl_rx.is_some() {
+                        confirm_at = Some(tokio::time::Instant::now() + Duration::from_millis(200));
+                    }
+                    continue;
+                }
+                if let Ok(mut g) = st.write() {
+                    if g.displays_revision != revision || g.portal_dialog_active() || g.displays == detected { continue; }
+                    g.displays = detected.clone();
+                    g.displays_revision = g.displays_revision.wrapping_add(1);
+                    g.mark_changed();
+                    let _ = commands.send(TrackingControlCmd::RefreshDisplayList(detected));
                 }
             }
         });
@@ -1158,7 +1216,12 @@ pub async fn start_server_runtime(
                 _ = sweep.tick() => {
                     refresh_active(&mut sessions);
                     if let Ok(mut st) = status.write() {
-                        st.wifi_links = sessions.iter().filter_map(|s| s.endpoint).collect();
+                        let next_links: HashSet<_> =
+                            sessions.iter().filter_map(|s| s.endpoint).collect();
+                        if st.wifi_links != next_links {
+                            st.wifi_links = next_links;
+                            st.mark_changed();
+                        }
                         st.expire_discovery(std::time::Instant::now());
                     }
                 }
@@ -1186,7 +1249,10 @@ pub async fn start_server_runtime(
                         ConnectionAction::Accept => {}
                     }
 
-                    if let Ok(mut st) = status.write() { st.wifi_links.clear(); }
+                    if let Ok(mut st) = status.write() && !st.wifi_links.is_empty() {
+                        st.wifi_links.clear();
+                        st.mark_changed();
+                    }
                     let mut cur_cfg = live_cfg.read().unwrap().clone();
                     // Rotate BOTH `service_id` and `device_id` on every new USB session:
                     // the headset's PICO Connect UI keys its USB PC entry & connection state by
@@ -1273,8 +1339,8 @@ pub async fn start_server_runtime(
                         ConnectionAction::Accept => {}
                     }
 
-                    if let Some(addr) = endpoint && let Ok(mut st) = status.write() {
-                        st.wifi_links.insert(addr);
+                    if let Some(addr) = endpoint && let Ok(mut st) = status.write() && st.wifi_links.insert(addr) {
+                        st.mark_changed();
                     }
                     let cur_cfg = live_cfg.read().unwrap().clone();
                     let (sess_stop_tx, sess_stop_rx) = watch::channel(false);

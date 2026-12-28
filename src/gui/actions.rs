@@ -708,7 +708,11 @@ impl Gui {
         };
         let resolution = pico_connect_linux::proto::ps_rpc::pico_connect::Resolution { width: width as f32, height: height as f32, scale: 1.0 };
         if let Some(peer) = self.st.desktop_peer().or(self.st.connected_peer.as_ref()) {
-            if let Ok(mut st) = self.core.status.write() { st.display_resize_result = None; }
+            if let Ok(mut st) = self.core.status.write() {
+                if st.display_resize_result.take().is_some() {
+                    st.mark_changed();
+                }
+            }
             h.send_tracking_cmd(TrackingControlCmd::ResizeVirtualDisplay { session_id: peer.session_id, display_id: id, resolution, fps });
             return;
         }
@@ -946,9 +950,11 @@ impl Gui {
         if changed && let Some(h) = &self.core.handle { h.set_desktop_input(&self.cfg, self.flick_calibration.clone()); }
     }
 
-    pub fn tick(&mut self, now: f64) {
+    pub fn tick(&mut self, now: f64) -> bool {
         self.now = now;
+        let mut dirty = false;
         while let Ok(ev) = self.core.rx.try_recv() {
+            dirty = true;
             match ev {
                 Event::Service(done) => self.service_completed(done),
                 Event::AudioDevices(result) => {
@@ -990,6 +996,7 @@ impl Gui {
                     if let Ok(mut g) = self.core.status.write() {
                         g.displays = d.clone();
                         g.displays_revision = g.displays_revision.wrapping_add(1);
+                        g.mark_changed();
                         rev = g.displays_revision;
                     }
                     self.send(TrackingControlCmd::RefreshDisplayList(d.clone()));
@@ -1004,17 +1011,37 @@ impl Gui {
             }
         }
         if !self.demo {
-            if let Ok(g) = self.core.status.read() {
+            let mut st_changed = false;
+            if let Ok(g) = self.core.status.read()
+                && g.state_revision != self.st_rev
+            {
                 self.st = g.clone();
+                self.st_rev = g.state_revision;
+                st_changed = true;
+                dirty = true;
             }
-            self.vr = self.core.hub.snapshot();
-            self.captured = self
+            let captured = self
                 .core
                 .hub
                 .steamvr_frames_captured
                 .load(Ordering::Relaxed);
+            if captured != self.captured {
+                self.captured = captured;
+                dirty = true;
+            }
+            if st_changed || self.st.connected_peer.is_some() {
+                self.vr = self.core.hub.snapshot();
+                dirty = true;
+            }
         }
         // Auto detection can change the protocol when a headset connects.
+        let prev_page = self.page;
+        let prev_edge = self.edge_armed;
+        let prev_pad = self.pad_active;
+        let prev_toast = self.toast.is_some();
+        let prev_cal = self.flick_calibration.is_some();
+        let prev_displays_rev = self.displays_rev;
+        let prev_saved_dirty = self.settings_dirty_since.is_some();
         self.ensure_visible_page();
         self.sync_desktop_input();
         crate::pages::encoder_picker::stop_if_inactive(self);
@@ -1053,6 +1080,18 @@ impl Gui {
         }
         self.clamp_bitrate();
         self.persist_settings(false);
+        if prev_page != self.page
+            || prev_edge != self.edge_armed
+            || prev_pad != self.pad_active
+            || prev_toast != self.toast.is_some()
+            || prev_cal != self.flick_calibration.is_some()
+            || prev_displays_rev != self.displays_rev
+            || prev_saved_dirty != self.settings_dirty_since.is_some()
+            || self.steam_restart_armed_at.is_some()
+        {
+            dirty = true;
+        }
+        dirty
     }
 }
 

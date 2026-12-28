@@ -1277,6 +1277,7 @@ pub struct PeerSession {
     /// The exact negotiated coded dimensions/codec, not the SteamVR render target.
     vr_video_codec_config: Option<VideoCodecConfig>,
     video_sample: Option<(Instant, HashMap<Vec<u8>, (u8,u64,u64)>)>,
+    video_sample_scratch: HashMap<Vec<u8>, (u8,u64,u64)>,
     modern_panel_wire_sent_at: Option<Instant>,
     wired_cache: Option<(bool, Option<std::net::SocketAddr>, bool)>,
     vr_event_channel: Option<u8>,
@@ -1415,6 +1416,7 @@ impl PeerSession {
             vr_video_stream_ids: Vec::new(),
             vr_video_codec_config: None,
             video_sample: None,
+            video_sample_scratch: HashMap::new(),
             modern_panel_wire_sent_at: None,
             wired_cache: None,
             vr_event_channel: None,
@@ -1578,6 +1580,7 @@ impl PeerSession {
         {
             guard.displays = self.displays.clone();
             guard.displays_revision = guard.displays_revision.wrapping_add(1);
+            guard.mark_changed();
         }
     }
 
@@ -1747,6 +1750,7 @@ impl PeerSession {
                 },
             );
             self.refresh_tracking_focus(&mut guard);
+            guard.mark_changed();
         } else if self.status.is_none() {
             self.vr_hub.claim(self.session_id);
         }
@@ -1800,6 +1804,7 @@ impl PeerSession {
         self.record_desktop_telemetry(|st| st.host_desktop_encoders.clone_from(&desktop_encoders));
         if !self.app_connected || (self.active_vr.is_none() && self.active_desktop.is_empty()) {
             self.video_sample = None;
+            self.video_sample_scratch.clear();
             self.session_gpu_monitor = None;
             self.modern_panel_wire_sent_at = None;
             self.record_telemetry(|st| { st.host_stream_telemetry = None; st.host_gpu_telemetry = None; });
@@ -1813,23 +1818,28 @@ impl PeerSession {
         }
         let gpu = crate::desktop::nvidia_budget::latest_unique();
         self.record_telemetry(|st| st.host_gpu_telemetry = gpu.clone());
-        let current: HashMap<_,_> = self.video_tx_channels.iter().filter_map(|(id,(ch,_))| {
+        let mut current = std::mem::take(&mut self.video_sample_scratch);
+        current.clear();
+        for (id, (ch, _)) in &self.video_tx_channels {
             let ch = ch.load(Ordering::Relaxed);
-            if ch == 0 { return None; }
+            if ch == 0 { continue; }
             let (frames, bytes) = self.sender.video_counts(ch);
-            Some((id.clone(), (ch,frames,bytes)))
-        }).collect();
+            current.insert(id.clone(), (ch, frames, bytes));
+        }
         let mut reports = Vec::new();
-        if let Some((previous_at, previous)) = self.video_sample.replace((now,current.clone())) {
+        let previous_sample = self.video_sample.replace((now, current));
+        if let Some((previous_at, previous)) = previous_sample {
             let seconds = now.saturating_duration_since(previous_at).as_secs_f64();
-            if (0.25..=5.0).contains(&seconds) {
-                for (id,(ch,frames,bytes)) in current {
-                    let Some(&(old_ch,old_frames,old_bytes)) = previous.get(&id) else { continue; };
+            if (0.25..=5.0).contains(&seconds)
+                && let Some((_, cur)) = self.video_sample.as_ref()
+            {
+                for (id, &(ch, frames, bytes)) in cur {
+                    let Some(&(old_ch, old_frames, old_bytes)) = previous.get(id) else { continue; };
                     if old_ch != ch { continue; }
-                    let (fps,kbps) = sampled_video_rate(old_frames,old_bytes,frames,bytes,seconds);
-                    let (description, codec) = if let Some((name, stream)) = self.desktop_video_streams.iter().find(|(_,v)| v.stream_id == id) {
+                    let (fps, kbps) = sampled_video_rate(old_frames, old_bytes, frames, bytes, seconds);
+                    let (description, codec) = if let Some((name, stream)) = self.desktop_video_streams.iter().find(|(_, v)| &v.stream_id == id) {
                         (format!("Desktop {name}"), stream.video_codec_config.as_ref())
-                    } else if let Some(i) = self.vr_video_stream_ids.iter().position(|v| v == &id) {
+                    } else if let Some(i) = self.vr_video_stream_ids.iter().position(|v| v == id) {
                         (format!("VR eye {}", i + 1), self.vr_video_codec_config.as_ref())
                     } else {
                         (format!("Video channel {ch}"), None)
@@ -1858,8 +1868,9 @@ impl PeerSession {
                     apply_stream_codec_statistics(&mut report, codec);
                     reports.push(report);
                 }
-                reports.sort_by(|a,b| a.description.cmp(&b.description));
+                reports.sort_by(|a, b| a.description.cmp(&b.description));
             }
+            self.video_sample_scratch = previous;
         }
         let legacy = self.uses_legacy_protocol();
         let send_modern_wire = !legacy
@@ -1927,6 +1938,7 @@ impl PeerSession {
             && guard.connected_peer.as_ref().map(|p| p.session_id) == Some(self.session_id)
         {
             update(&mut guard);
+            guard.mark_changed();
         }
     }
 
@@ -1940,6 +1952,7 @@ impl PeerSession {
                 == Some(self.session_id)
         {
             update(&mut guard);
+            guard.mark_changed();
         }
     }
 
@@ -1952,6 +1965,7 @@ impl PeerSession {
                 guard.vr_reservation = None;
             }
             self.refresh_tracking_focus(&mut guard);
+            guard.mark_changed();
         } else if self.status.is_none() && self.vr_hub.release(self.session_id) {
             self.vr_hub.reset_tracking_inputs();
             self.vr_hub.reset_device_batteries();
@@ -2683,7 +2697,10 @@ impl PeerSession {
         if let Some(st) = &self.status
             && let Ok(mut guard) = st.write()
         {
-            guard.pch_active = false;
+            if guard.pch_active {
+                guard.pch_active = false;
+                guard.mark_changed();
+            }
         }
         if was_active {
             let main_display_id = self.primary_pch_display().unwrap_or(1);
@@ -2799,7 +2816,10 @@ impl PeerSession {
         if let Some(st) = &self.status
             && let Ok(mut guard) = st.write()
         {
-            guard.pch_active = false;
+            if guard.pch_active {
+                guard.pch_active = false;
+                guard.mark_changed();
+            }
         }
         info!(
             active = request.active,
@@ -2841,7 +2861,10 @@ impl PeerSession {
         if let Some(st) = &self.status
             && let Ok(mut guard) = st.write()
         {
-            guard.pch_active = false;
+            if guard.pch_active {
+                guard.pch_active = false;
+                guard.mark_changed();
+            }
         }
 
         // Map `(display_id, norm_x, norm_y)` back to Wayland logical `(x, y)` inset by 24px
@@ -5198,7 +5221,10 @@ impl PeerSession {
                                 if let Some(st) = &self.status
                                     && let Ok(mut guard) = st.write()
                                 {
-                                    guard.pch_active = true;
+                                    if !guard.pch_active {
+                                        guard.pch_active = true;
+                                        guard.mark_changed();
+                                    }
                                 }
                                 info!(waited_ms, "confirmed PCH activation");
                             }
@@ -5241,7 +5267,10 @@ impl PeerSession {
                     if let Some(st) = &self.status
                         && let Ok(mut guard) = st.write()
                     {
-                        guard.pch_active = ev.active;
+                        if guard.pch_active != ev.active {
+                            guard.pch_active = ev.active;
+                            guard.mark_changed();
+                        }
                     }
                     debug!(
                         active = ev.active,
@@ -10395,8 +10424,12 @@ fn classify_ac_power(entries: &[PowerSupplyEntry]) -> bool {
     !has_system_battery
 }
 
+fn uevent_is_power_supply(payload: &[u8]) -> bool {
+    payload.split(|&b| b == 0).any(|tok| tok == b"SUBSYSTEM=power_supply")
+}
+
 #[cfg(target_os = "linux")]
-fn host_ac_power_connected() -> bool {
+fn read_host_ac_power_sysfs() -> bool {
     let Ok(rd) = std::fs::read_dir("/sys/class/power_supply") else {
         return true;
     };
@@ -10420,9 +10453,111 @@ fn host_ac_power_connected() -> bool {
     classify_ac_power(&entries)
 }
 
+#[cfg(target_os = "linux")]
+struct AcPowerCache {
+    ac_online: Arc<std::sync::atomic::AtomicBool>,
+    event_driven: bool,
+    fallback: std::sync::Mutex<(Instant, bool)>,
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_ac_power_uevent_watcher(ac_online: Arc<std::sync::atomic::AtomicBool>) -> bool {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+            libc::NETLINK_KOBJECT_UEVENT,
+        )
+    };
+    if fd < 0 {
+        return false;
+    }
+    let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    addr.nl_pid = 0;
+    addr.nl_groups = 1; // kernel uevents multicast group
+    let rc = unsafe {
+        libc::bind(
+            sock.as_raw_fd(),
+            (&addr as *const libc::sockaddr_nl).cast(),
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return false;
+    }
+    // Use a dedicated daemon OS thread sleeping in blocking recv so it does not
+    // depend on any particular tokio runtime lifetime (safe across multi-runtime tests).
+    std::thread::Builder::new()
+        .name("ac-power-uevent".into())
+        .spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = unsafe { libc::recv(sock.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    // ENOBUFS can happen under heavy uevent bursts; refresh state defensively.
+                    if err.raw_os_error() == Some(libc::ENOBUFS) {
+                        ac_online.store(read_host_ac_power_sysfs(), Ordering::Release);
+                        continue;
+                    }
+                    break;
+                }
+                if n > 0 && uevent_is_power_supply(&buf[..n as usize]) {
+                    ac_online.store(read_host_ac_power_sysfs(), Ordering::Release);
+                }
+            }
+        })
+        .is_ok()
+}
+
+#[cfg(target_os = "linux")]
+fn host_ac_power_connected() -> bool {
+    const FALLBACK_TTL: Duration = Duration::from_secs(15);
+    static CACHE: std::sync::OnceLock<AcPowerCache> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        let initial = read_host_ac_power_sysfs();
+        let ac_online = Arc::new(std::sync::atomic::AtomicBool::new(initial));
+        let event_driven = spawn_ac_power_uevent_watcher(Arc::clone(&ac_online));
+        AcPowerCache {
+            ac_online,
+            event_driven,
+            fallback: std::sync::Mutex::new((Instant::now(), initial)),
+        }
+    });
+    if cache.event_driven {
+        return cache.ac_online.load(Ordering::Acquire);
+    }
+    let mut guard = cache.fallback.lock().unwrap();
+    if guard.0.elapsed() >= FALLBACK_TTL {
+        let val = read_host_ac_power_sysfs();
+        *guard = (Instant::now(), val);
+    }
+    guard.1
+}
+
 #[cfg(not(target_os = "linux"))]
 fn host_ac_power_connected() -> bool {
     true
+}
+
+#[cfg(test)]
+#[test]
+fn uevent_power_supply_filter_matches_subsystem_tokens() {
+    assert!(uevent_is_power_supply(
+        b"change@/devices/platform/AC/power_supply/AC\0ACTION=change\0SUBSYSTEM=power_supply\0POWER_SUPPLY_ONLINE=1\0"
+    ));
+    assert!(!uevent_is_power_supply(
+        b"add@/devices/pci0000:00/usb1\0ACTION=add\0SUBSYSTEM=usb\0"
+    ));
+    assert!(!uevent_is_power_supply(
+        b"change@/foo\0SUBSYSTEM=power_supply_extra\0"
+    ));
 }
 
 #[cfg(test)]

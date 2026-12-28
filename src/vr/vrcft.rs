@@ -1896,20 +1896,19 @@ impl Binding {
                 .sum::<usize>()
     }
 
-    /// Everything VRCFT would send for this frame.
-    pub fn evaluate(&self, d: &UnifiedData) -> Vec<(String, OscOut)> {
+    /// Emit everything VRCFT would send for this frame without allocating parameter address strings.
+    pub fn evaluate_each(&self, d: &UnifiedData, mut emit: impl FnMut(&str, OscOut)) {
         let defs = param_defs();
-        let mut out = Vec::with_capacity(self.floats.len() + self.bools.len() + 8);
         if self.full_face_tracking {
-            out.push((
-                "/tracking/face/v1".to_string(),
+            emit(
+                "/tracking/face/v1",
                 OscOut::Blob(d.native_face_blob().to_vec()),
-            ));
-            return out;
+            );
+            return;
         }
         for (i, addr) in &self.floats {
             if let ParamDef::E { val, .. } = &defs[*i] {
-                out.push((addr.clone(), OscOut::Float(finite(val(d)))));
+                emit(addr.as_str(), OscOut::Float(finite(val(d))));
             }
         }
         for (i, addr) in &self.bools {
@@ -1918,7 +1917,7 @@ impl Binding {
                 ParamDef::Bool { val, .. } => val(d),
                 ParamDef::Binary { .. } => continue,
             };
-            out.push((addr.clone(), OscOut::Bool(v)));
+            emit(addr.as_str(), OscOut::Bool(v));
         }
         for bb in &self.binaries {
             let v = match &defs[bb.def] {
@@ -1926,16 +1925,22 @@ impl Binding {
                 ParamDef::Bool { .. } => continue,
             };
             if let Some(neg) = &bb.negative {
-                out.push((neg.clone(), OscOut::Bool(v < 0.0)));
+                emit(neg.as_str(), OscOut::Bool(v < 0.0));
             }
             for (addr, shift) in &bb.bits {
-                out.push((
-                    addr.clone(),
+                emit(
+                    addr.as_str(),
                     OscOut::Bool(binary_bit(v, bb.negative.is_some(), bb.max, *shift)),
-                ));
+                );
             }
         }
-        out.extend(native_eye(d, self.native_gaze, self.native_lid));
+        native_eye_each(d, self.native_gaze, self.native_lid, emit);
+    }
+
+    /// Everything VRCFT would send for this frame.
+    pub fn evaluate(&self, d: &UnifiedData) -> Vec<(String, OscOut)> {
+        let mut out = Vec::with_capacity(self.floats.len() + self.bools.len() + 8);
+        self.evaluate_each(d, |addr, val| out.push((addr.to_owned(), val)));
         out
     }
 }
@@ -2004,29 +2009,39 @@ fn eye_param_names(defs: &[ParamDef]) -> Vec<String> {
     v
 }
 
-/// VRChat's native `/tracking/eye/*` (`VRCNativeParameters`).
-pub fn native_eye(d: &UnifiedData, gaze: bool, lid: bool) -> Vec<(String, OscOut)> {
+/// VRChat's native `/tracking/eye/*` (`VRCNativeParameters`) emitted via callback without allocating.
+pub fn native_eye_each(
+    d: &UnifiedData,
+    gaze: bool,
+    lid: bool,
+    mut emit: impl FnMut(&str, OscOut),
+) {
     if !d.eye_active {
-        return Vec::new();
+        return;
     }
-    let mut out = Vec::new();
     if gaze {
-        out.push((
-            "/tracking/eye/LeftRightPitchYaw".to_string(),
+        emit(
+            "/tracking/eye/LeftRightPitchYaw",
             OscOut::Floats4([
                 d.left.pitch_deg(),
                 d.left.yaw_deg(),
                 d.right.pitch_deg(),
                 d.right.yaw_deg(),
             ]),
-        ));
+        );
     }
     if lid {
-        out.push((
-            "/tracking/eye/EyesClosedAmount".to_string(),
+        emit(
+            "/tracking/eye/EyesClosedAmount",
             OscOut::Float(1.0 - d.combined.openness),
-        ));
+        );
     }
+}
+
+/// VRChat's native `/tracking/eye/*` (`VRCNativeParameters`).
+pub fn native_eye(d: &UnifiedData, gaze: bool, lid: bool) -> Vec<(String, OscOut)> {
+    let mut out = Vec::with_capacity(usize::from(gaze) + usize::from(lid));
+    native_eye_each(d, gaze, lid, |addr, val| out.push((addr.to_owned(), val)));
     out
 }
 
@@ -2267,5 +2282,33 @@ mod tests {
         }
         assert!(defs.iter().any(|d| d.name() == "TongueSteps"));
         assert!(defs.iter().any(|d| d.name() == "EyesDilation"));
+    }
+
+    #[test]
+    fn evaluate_each_matches_evaluate() {
+        let params = avatar(&[
+            ("FT/v2/JawOpen", ParamType::Float),
+            ("FT/v2/EyeLidLeft", ParamType::Float),
+            ("FT/v2/MouthSmileLeft1", ParamType::Bool),
+            ("FT/v2/MouthSmileLeft2", ParamType::Bool),
+            ("EyeTrackingActive", ParamType::Bool),
+        ]);
+        let b = Binding::compile(&params, false, 1);
+        let eye = EyeTrackingSnapshot {
+            active: true,
+            left_openness: 0.7,
+            right_openness: 0.8,
+            ..EyeTrackingSnapshot::default()
+        };
+        let mut face = FaceTrackingSnapshot::default();
+        face.active = true;
+        face.weights[7] = 0.42;
+        face.weights[19] = 0.65;
+        let mut m = PicoMapper::default();
+        let d = m.update(&face, &eye);
+        let expected = b.evaluate(&d);
+        let mut actual = Vec::new();
+        b.evaluate_each(&d, |addr, val| actual.push((addr.to_owned(), val)));
+        assert_eq!(actual, expected);
     }
 }

@@ -2848,6 +2848,10 @@ fn stereo_reconnect_only_updates_the_serial_of_dynamic_headers() {
             let format = VideoPacketFormat {kind,legacy_dynamic};
             let meta = FramePoseMeta {frame_index:1,pose:Default::default(),pose_ts:123,capture_ns:456,capture_ms:456,gaze:[0.4,0.6]};
             let packet = package_shm_eye(format,&hub,meta,Bytes::from_static(b"raw-picture"),9);
+            assert_eq!(
+                package_shm_eye_slice(format, &hub, meta, b"raw-picture", 9),
+                packet
+            );
             let mut wire = StereoWire {direct:true,last:77};
             let mut gate = EncodedStereoGate::default();
             let mut order = DriverOrder::default();
@@ -3701,11 +3705,11 @@ fn fallback_rate_due(current: u32, next: u32, elapsed: Duration) -> bool {
     next != current && elapsed >= Duration::from_secs(if next < current { 1 } else { 4 })
 }
 
-fn package_shm_eye(
+fn package_shm_eye_slice(
     package_type: VideoPacketFormat,
     hub: &VrTrackingHub,
     meta: FramePoseMeta,
-    au: Bytes,
+    au: &[u8],
     t_ms: i64,
 ) -> Bytes {
     let frame_index = meta.frame_index;
@@ -3727,9 +3731,9 @@ fn package_shm_eye(
                     y: meta.gaze[1],
                 },
             ];
-            package_type.serialize_extensions(frame_index, &exts, &au)
+            package_type.serialize_extensions(frame_index, &exts, au)
         }
-        PackageType::KRaw => au,
+        PackageType::KRaw => Bytes::copy_from_slice(au),
         _ => {
             let (timestamp_ns, stat_encode_start, stat_encode_finish) =
                 if package_type.legacy_dynamic {
@@ -3756,9 +3760,22 @@ fn package_shm_eye(
                 stat_encode_finish,
                 stat_present_cost: 0,
             };
-            hdr.serialize_versioned(&au, package_type.legacy_dynamic)
+            hdr.serialize_versioned(au, package_type.legacy_dynamic)
         }
     }
+}
+
+fn package_shm_eye(
+    package_type: VideoPacketFormat,
+    hub: &VrTrackingHub,
+    meta: FramePoseMeta,
+    au: Bytes,
+    t_ms: i64,
+) -> Bytes {
+    if package_type.kind == PackageType::KRaw {
+        return au;
+    }
+    package_shm_eye_slice(package_type, hub, meta, &au, t_ms)
 }
 
 /// Fast CPU procedural stereo VR sky/grid renderer reacting to real-time HMD yaw & pitch.

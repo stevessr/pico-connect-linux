@@ -276,7 +276,11 @@ pub fn spawn_wayland_pch_barrier(
 
 pub(crate) fn set_portal_status(status: &Arc<RwLock<RuntimeState>>, msg: impl Into<String>) {
     if let Ok(mut guard) = status.write() {
-        guard.pch_portal_status = msg.into();
+        let next = msg.into();
+        if guard.pch_portal_status != next {
+            guard.pch_portal_status = next;
+            guard.mark_changed();
+        }
     }
 }
 
