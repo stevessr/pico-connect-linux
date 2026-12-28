@@ -1545,11 +1545,22 @@ impl VirtualInputDevice {
         } else {
             None
         };
-        let file = Self::create_uinput(native.is_none())
+        let x11 = if native.is_none()
+            && std::env::var_os("DISPLAY").is_some()
+            && std::env::var_os("WAYLAND_DISPLAY").is_none()
+            && std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland")
+        {
+            super::x11_pointer::X11Pointer::open()
+                .map_err(|e| warn!("XTEST unavailable, using uinput mouse: {e}"))
+                .ok()
+        } else {
+            None
+        };
+        let file = Self::create_uinput(native.is_none() && x11.is_none())
             .map_err(|e| warn!(err = %e, "{}", crate::i18n::tr("uinput unavailable", "uinput 不可用")))
             .ok();
-        let pointer: Box<dyn PointerBackend> = match native {
-            Some(p) => {
+        let pointer: Box<dyn PointerBackend> = match (native, x11) {
+            (Some(p), _) => {
                 info!(
                     backend = backend.name(),
                     "{}",
@@ -1557,7 +1568,11 @@ impl VirtualInputDevice {
                 );
                 Box::new(p)
             }
-            None => Box::new(UinputPointer::default()),
+            (None, Some(p)) => {
+                info!("desktop mouse uses X11 XTEST");
+                Box::new(p)
+            }
+            (None, None) => Box::new(UinputPointer::default()),
         };
         let native_pointer = pointer.native();
         let env_touch = std::env::var("PICO_TOUCH_OUTPUT").ok();

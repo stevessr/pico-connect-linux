@@ -113,6 +113,9 @@ enum ActiveVirtualBackend {
     NiriDrmVirtual {
         output_name: String,
     },
+    HyprlandHeadless {
+        output_name: String,
+    },
 }
 
 pub struct ActiveVirtualDisplay {
@@ -316,6 +319,68 @@ impl VirtualDisplayManager {
             return self
                 .create_niri_virtual_display(&display_id, width, height, fps)
                 .await;
+        }
+
+        if super::hyprland::active() {
+            let output_name = format!("{}{idx}", super::hyprland::VIRTUAL_PREFIX);
+            let name = output_name.clone();
+            let mon = tokio::task::spawn_blocking(move || {
+                super::hyprland::create_headless_output(&name, width, height, fps)
+            })
+            .await
+            .context("Hyprland headless virtual display task panicked")??;
+            let (sw, sh) = mon
+                .as_ref()
+                .map(|m| (m.width.max(320) as u32, m.height.max(240) as u32))
+                .unwrap_or((width, height));
+            let (ox, oy) = mon.as_ref().map(|m| (m.x, m.y)).unwrap_or((1920, 0));
+            let info = DisplayInfo {
+                display_id: display_id.clone(),
+                display_type: DisplayType::KDisplayTypePicoVirtual as i32,
+                display_name: output_name.clone(),
+                refresh_rate_khz: fps.max(60) as i32 * 1000,
+                main_display: false,
+                connected: true,
+                capturable: Some(true),
+                origin_x: ox as f32,
+                origin_y: oy as f32,
+                current_resolution: Some(Resolution {
+                    width: sw as f32,
+                    height: sh as f32,
+                    scale: 1.0,
+                }),
+                resolution_list: super::display::standard_resolutions(sw as f32, sh as f32),
+                rotation_clockwise_degree: 0,
+            };
+            if let Ok(mut t) = self.targets.write() {
+                t.insert(
+                    display_id.clone(),
+                    VirtualCaptureTarget {
+                        output_name: output_name.clone(),
+                        width: sw,
+                        height: sh,
+                    },
+                );
+            }
+            info!(
+                id = %display_id,
+                output = %output_name,
+                w = sw,
+                h = sh,
+                x = ox,
+                y = oy,
+                "created Hyprland headless virtual display"
+            );
+            self.inner.lock().await.insert(
+                display_id.clone(),
+                ActiveVirtualDisplay {
+                    display_id,
+                    pipewire_node_id: 0,
+                    info: info.clone(),
+                    backend: Some(ActiveVirtualBackend::HyprlandHeadless { output_name }),
+                },
+            );
+            return Ok((info, None));
         }
 
         if wayfire::is_wayfire()
@@ -1280,6 +1345,11 @@ modprobe -r vkms 2>/dev/null || true
                 Some(ActiveVirtualBackend::NiriDrmVirtual { output_name }) => {
                     (output_name.clone(), fps)
                 }
+                Some(ActiveVirtualBackend::HyprlandHeadless { .. }) => {
+                    anyhow::bail!(
+                        "live resolution change is not supported for Hyprland headless virtual displays"
+                    );
+                }
                 Some(ActiveVirtualBackend::Portal { .. } | ActiveVirtualBackend::WayfirePortal { .. }) | None => {
                     anyhow::bail!(
                         "live resolution change is not supported for ScreenCast portal virtual displays"
@@ -1592,6 +1662,12 @@ modprobe -r vkms 2>/dev/null || true
             Some(ActiveVirtualBackend::NiriDrmVirtual { output_name }) => {
                 let _ = tokio::task::spawn_blocking(move || {
                     super::niri::set_virtual_output_enabled(&output_name, false, 0, 0, 0, None)
+                })
+                .await;
+            }
+            Some(ActiveVirtualBackend::HyprlandHeadless { output_name }) => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    super::hyprland::remove_headless_output(&output_name);
                 })
                 .await;
             }

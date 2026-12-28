@@ -21,14 +21,13 @@ use crate::desktop::virtual_display::VirtualDisplayManager;
 use crate::discovery::DiscoveredPeer;
 use crate::discovery::broadcast::spawn_udp_broadcast_discovery;
 use crate::discovery::mdns::spawn_mdns_discovery;
-use crate::headset::{PeerProtocol, ProtocolMode};
+use crate::headset::ProtocolMode;
 use crate::proto::ps_rpc::ControllerVibrationEvent;
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, InputDeviceEvent};
 use crate::session::{PeerSession, ServerConfig};
 use crate::transport::TransportPacket;
 use crate::transport::tcp::{
     PeerSender, TcpReconnectRegistry, accept_tcp_with_reconnect, connect_tcp_on,
-    connect_tcp_with_recovery,
 };
 use crate::transport::usb::spawn_usb_watcher;
 use crate::vr::face_tracking::FaceTrackingMode;
@@ -1353,6 +1352,7 @@ pub async fn start_server_runtime(
                         Some(tracking_cmd_tx.subscribe()),
                         Some(sess_stop_rx),
                     )
+                    .with_clipboard(clipboard_rx.clone())
                     .with_pch_input(pch_input_tx.subscribe())
                     .with_desktop_input(desktop_input_rx.clone())
                     .with_tracking_cmd_tx(tracking_cmd_tx.clone())

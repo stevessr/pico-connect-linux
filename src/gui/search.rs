@@ -49,7 +49,7 @@ fn aliases(section: &str) -> &'static str {
         "stream-audio" => "音频 声音 麦克风 audio speaker microphone",
         "stream-host" => "主机名 端口 网络优先级 host name port network usb",
         "desktop-environment" => "桌面环境 session wayland niri x11",
-        "desktop-displays" => "显示器管理 布局 共享 坐标 display monitor layout",
+        "desktop-displays" => "显示器管理 布局 共享 坐标 剪贴板 display monitor layout clipboard",
         "desktop-virtual" => "虚拟屏幕 虚拟显示器 新建 自定义 分辨率 刷新率 virtual display monitor resolution refresh",
         "desktop-touch" => "多屏 触控 触摸 主屏 键鼠共享 displays touch primary pch",
         "desktop-input" => {

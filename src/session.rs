@@ -58,7 +58,7 @@ use crate::proto::ps_rpc::pico_connect::{
     ChangeAudioStreamParamEvent, ChangeBodyTrackerConfigEvent, ChangeConfigEvent,
     ChangeDisplayStreamingParamRequest, ChangeDisplayStreamingParamResponse,
     ChangeDisplayWindowLayoutEvent, ChangeFrameRateEvent, ChangeHalfFrameRateFlagEvent,
-    ClipboardUpdateEvent, CloseDisplayRequest, CloseDisplayResponse,
+    CloseDisplayRequest, CloseDisplayResponse,
     ConnectToExternalDeviceRequest, ConnectToExternalDeviceResponse, DesktopStreamingHmdEvent,
     DevicePoseAdjustmentEvent, DisconnectFromPeerDeviceRequest, DisconnectFromPeerDeviceResponse,
     DisplayInfo, DisplayStreamingParam, DisplayType, DynamicCommandEvent, GetSteamVrStateRequest,
@@ -687,6 +687,7 @@ impl ServerConfig {
     /// Apply wire-compatible settings to a runtime copy, not the user's saved preferences.
     pub fn restrict_protocol_features(&mut self, peer_name: Option<&str>) {
         if !self.protocol_profile(peer_name).modern() {
+            self.desktop_clipboard = false;
             self.pch_enabled = false;
             self.pch_edge_capture = false;
             self.dpvr_mode = false;
@@ -1250,6 +1251,8 @@ pub struct PeerSession {
     /// True once the HMD cursor has exited the PC desktop window (`HOVER_EXIT` or `inDisplayRegion=false`).
     pch_left_pc_window: bool,
     stop_rx: Option<watch::Receiver<bool>>,
+    clipboard_rx: Option<watch::Receiver<bool>>,
+    clipboard: Option<crate::clipboard::Bridge>,
     input: VirtualInputDevice,
     next_req_id: AtomicU32,
     next_channel: u8,
@@ -1397,6 +1400,8 @@ impl PeerSession {
             pch_retry_after: None,
             pch_left_pc_window: false,
             stop_rx,
+            clipboard_rx: None,
+            clipboard: None,
             input,
             next_req_id: AtomicU32::new(1),
             next_channel: 1,
@@ -1556,8 +1561,69 @@ impl PeerSession {
         self
     }
 
-    pub fn with_clipboard(self, _clipboard_rx: watch::Receiver<bool>) -> Self {
+    pub fn with_clipboard(mut self, mut rx: watch::Receiver<bool>) -> Self {
+        // The config snapshot may predate an outbound TCP handshake or a UI toggle.
+        let enabled = *rx.borrow_and_update();
+        self.cfg.desktop_clipboard = enabled && rx.has_changed().is_ok();
+        self.clipboard_rx = Some(rx);
         self
+    }
+
+    fn clipboard_connected(&self) -> bool {
+        self.app_connected && self.peer_connected && !self.closing && !self.uses_legacy_protocol()
+    }
+
+    fn sync_clipboard(&mut self) {
+        let connected = self.clipboard_connected();
+        let grant = crate::clipboard::Grant(self.clipboard_rx.clone());
+        if connected && self.cfg.desktop_clipboard && grant.active() {
+            self.clipboard
+                .get_or_insert_with(|| crate::clipboard::Bridge::new(grant));
+        } else {
+            // Also drops any update retained while the transport was congested.
+            self.clipboard = None;
+        }
+    }
+
+    fn tick_clipboard(&mut self) -> anyhow::Result<()> {
+        self.sync_clipboard();
+        let channel = self.remote_switch_channel.or(self.local_switch_channel);
+        if let Some(bridge) = &mut self.clipboard {
+            bridge.flush(|wire| match channel {
+                Some(ch) => self.sender.try_send_ctrl(ch, wire),
+                None => Ok(false),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn sanitize_config_json(&self, contents: String) -> String {
+        let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&contents) else {
+            return contents;
+        };
+        if self.uses_legacy_protocol() {
+            if let Some(game) = json.get_mut("game").and_then(|v| v.as_object_mut()) {
+                game.insert("dpMode".into(), serde_json::json!(0));
+                game.insert("bitDepth".into(), serde_json::json!(8));
+            }
+            if let Some(connect) = json.get_mut("connect").and_then(|v| v.as_object_mut()) {
+                connect.insert("autoKmReverseControl".into(), serde_json::json!(false));
+            }
+            if let Some(desktop) = json.get_mut("desktop").and_then(|v| v.as_object_mut()) {
+                desktop.insert("clipboard".into(), serde_json::json!(false));
+            }
+            return json.to_string();
+        }
+        // An older queued picture-settings broadcast cannot re-enable sharing.
+        if let Some(flag) = json.pointer_mut("/desktop/clipboard") {
+            *flag = self
+                .clipboard_rx
+                .as_ref()
+                .map_or(self.cfg.desktop_clipboard, |rx| *rx.borrow())
+                .into();
+            return json.to_string();
+        }
+        contents
     }
 
     pub fn with_rpc_first_dial(self, _rpc_first: bool) -> Self {
@@ -2137,6 +2203,9 @@ impl PeerSession {
     pub async fn run(mut self, mut rx: mpsc::Receiver<TransportPacket>, initiate_handshake: bool) {
         info!(peer = %self.sender.peer_addr(), initiate = initiate_handshake, "{}", crate::i18n::tr("starting PICO peer session", "正在启动 PICO 对等会话"));
 
+        // The peer may request our config before providing its device info.
+        self.cfg.desktop_clipboard &= !self.uses_legacy_protocol();
+
         let outbound_tcp = initiate_handshake && !self.sender.is_usb();
         if outbound_tcp {
             tokio::time::sleep(TCP_REGISTRATION_GRACE).await;
@@ -2168,6 +2237,8 @@ impl PeerSession {
         let switch_deadline = now + TCP_SWITCH_TIMEOUT;
         let mut panel_tick = tokio::time::interval(Duration::from_secs(1));
         panel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut clipboard_tick = tokio::time::interval(Duration::from_millis(100));
+        clipboard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let mut haptic_rx = self.haptic_rx.take();
         let mut desktop_input_rx = self.desktop_input_rx.take();
@@ -2178,6 +2249,9 @@ impl PeerSession {
         let mut transport_resync_rx = self.sender.subscribe_resync();
 
         loop {
+            if self.clipboard.is_some() && !self.clipboard_connected() {
+                self.clipboard = None;
+            }
             self.apply_headset_render_resolution();
             if self.remote_switch_channel.is_some() || self.app_connected {
                 waiting_for_switch = false;
@@ -2188,6 +2262,22 @@ impl PeerSession {
             // HMD packets (motion/controller) before haptics and periodic timers.
             tokio::select! {
                 biased;
+                change = async { self.clipboard_rx.as_mut().unwrap().changed().await }, if self.clipboard_rx.is_some() => {
+                    // Even off -> on coalesced by watch is a new authorization epoch.
+                    self.clipboard = None;
+                    self.cfg.desktop_clipboard = change.is_ok()
+                        && !self.uses_legacy_protocol()
+                        && *self.clipboard_rx.as_mut().unwrap().borrow_and_update();
+                    if change.is_err() {
+                        self.clipboard_rx = None;
+                    }
+                }
+                _ = clipboard_tick.tick(), if self.cfg.desktop_clipboard && self.clipboard_connected() => {
+                    if let Err(err) = self.tick_clipboard() {
+                        debug!(%err, "clipboard control channel closed");
+                        break;
+                    }
+                }
                 stop_res = async {
                     if let Some(rx) = stop_rx.as_mut() {
                         rx.changed().await
@@ -2490,6 +2580,7 @@ impl PeerSession {
         }
 
         self.closing = true;
+        self.clipboard = None;
         self.release_pch_on_disconnect();
         self.stop_desktop_streaming();
         self.stop_vr_streaming();
@@ -3070,28 +3161,16 @@ impl PeerSession {
                 )
                 .await?;
             }
-            TrackingControlCmd::PushConfigJson(mut contents) => {
-                if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&contents) {
+            TrackingControlCmd::PushConfigJson(contents) => {
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&contents) {
                     if let Some(open) = json["game"]["performancePanel"].as_bool() {
                         self.cfg.performance_panel = open;
                     }
                     if let Some(enabled) = json["game"]["autoBitrate"].as_bool() {
                         self.set_auto_bitrate(enabled);
                     }
-                    if self.uses_legacy_protocol() {
-                        if let Some(game) = json.get_mut("game").and_then(|v| v.as_object_mut()) {
-                            game.insert("dpMode".into(), serde_json::json!(0));
-                            game.insert("bitDepth".into(), serde_json::json!(8));
-                        }
-                        if let Some(connect) = json.get_mut("connect").and_then(|v| v.as_object_mut()) {
-                            connect.insert("autoKmReverseControl".into(), serde_json::json!(false));
-                        }
-                        if let Some(desktop) = json.get_mut("desktop").and_then(|v| v.as_object_mut()) {
-                            desktop.insert("clipboard".into(), serde_json::json!(false));
-                        }
-                        contents = json.to_string();
-                    }
                 }
+                let contents = self.sanitize_config_json(contents);
                 let ev = ChangeConfigEvent { contents };
                 self.send_switch_notify(event_types::CHANGE_CONFIG, &ev)
                     .await?;
@@ -4773,8 +4852,9 @@ impl PeerSession {
                 }
             }
             event_types::CLIPBOARD_UPDATE => {
-                if let Ok(ev) = ClipboardUpdateEvent::decode(em.contents.as_slice()) {
-                    debug!(mime = %ev.mime_type, len = ev.text.len(), "{}", crate::i18n::tr("HMD ClipboardUpdateEvent", "收到头显剪贴板更新事件 ClipboardUpdateEvent"));
+                self.sync_clipboard();
+                if let Some(bridge) = &mut self.clipboard {
+                    bridge.receive(&em.contents);
                 }
             }
 
@@ -8602,12 +8682,38 @@ mod peer_version_tests {
         assert!(cfg.dpvr_mode && cfg.bit_depth_10 && cfg.pch_enabled && cfg.stream_live_gaze && cfg.desktop_clipboard);
         let mut runtime = cfg.clone();
         runtime.restrict_protocol_features(Some("swan"));
-        assert!(!runtime.dpvr_mode && !runtime.bit_depth_10 && !runtime.pch_enabled && !runtime.pch_edge_capture && !runtime.stream_live_gaze);
+        assert!(!runtime.desktop_clipboard && !runtime.dpvr_mode && !runtime.bit_depth_10 && !runtime.pch_enabled && !runtime.pch_edge_capture && !runtime.stream_live_gaze);
         cfg.app_version_name = Some(DEFAULT_APP_VERSION.into());
         let json: serde_json::Value = serde_json::from_str(&cfg.connection_config_json_for(true, Some("swan"))).unwrap();
         assert_eq!(json["connect"]["autoKmReverseControl"], true);
         assert_eq!(json["desktop"]["clipboard"], true);
         assert_ne!(json["game"]["dpMode"], 0);
+    }
+
+    #[test]
+    fn full_config_push_carries_the_live_clipboard_switch() {
+        let (tx, rx) = watch::channel(false);
+        let (ctrl, _) = mpsc::channel(1);
+        let (video, _) = mpsc::channel(1);
+        let sender = PeerSender::new(ctrl, video, "test".into(), false);
+        let mut s = PeerSession::new(ServerConfig::default(), sender, VrTrackingHub::new())
+            .with_clipboard(rx);
+        s.hmd_device_info = Some(DeviceInfo {
+            device_name: "swan".into(),
+            ..Default::default()
+        });
+        let json = r#"{"desktop":{"sharpenRate":0.5,"clipboard":true}}"#;
+        for enabled in [false, true] {
+            tx.send_replace(enabled);
+            let v: serde_json::Value =
+                serde_json::from_str(&s.sanitize_config_json(json.into())).unwrap();
+            assert_eq!(v["desktop"]["clipboard"], enabled);
+            assert_eq!(v["desktop"]["sharpenRate"], 0.5);
+        }
+        s.cfg.app_version_name = Some("10.6.6".into());
+        let v: serde_json::Value =
+            serde_json::from_str(&s.sanitize_config_json(json.into())).unwrap();
+        assert_eq!(v["desktop"]["clipboard"], false);
     }
 
     #[test]

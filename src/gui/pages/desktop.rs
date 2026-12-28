@@ -402,7 +402,34 @@ fn display_manager(s: &Gui, k: &Kit) -> El {
             }),
         ),
     ];
-    if s.modern_protocol() { disp_rows.insert(0, item(k, s.t("键鼠共享", "Keyboard & mouse sharing"), switch(k, s.cfg.pch_enabled, |s| { s.cfg.pch_enabled = !s.cfg.pch_enabled; s.push_pch_enabled(); }))); }
+    if s.modern_protocol() {
+        disp_rows.insert(
+            0,
+            item(
+                k,
+                s.t("剪贴板双向共享", "Bidirectional clipboard sharing"),
+                switch(k, s.cfg.desktop_clipboard, |s| {
+                    s.cfg.desktop_clipboard = !s.cfg.desktop_clipboard;
+                    if let Some(h) = &s.core.handle {
+                        h.set_desktop_clipboard(s.cfg.desktop_clipboard);
+                    }
+                    s.push_config();
+                })
+                .key("desktop-clipboard-switch"),
+            ),
+        );
+        disp_rows.insert(
+            0,
+            item(
+                k,
+                s.t("键鼠共享", "Keyboard & mouse sharing"),
+                switch(k, s.cfg.pch_enabled, |s| {
+                    s.cfg.pch_enabled = !s.cfg.pch_enabled;
+                    s.push_pch_enabled();
+                }),
+            ),
+        );
+    }
     disp_rows.push(row().w_full().padding(16.0).justify_center().child(layout_preview(s, k)));
     for (i, d) in s.displays_edit.iter().enumerate() {
         let (w, h) = d
