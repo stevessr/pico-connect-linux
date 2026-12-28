@@ -2008,7 +2008,9 @@ impl PeerSession {
 
 mod config;
 mod dpvr;
-mod events;
+mod rpc_main;
+mod switch_events;
+mod vr_events;
 mod policy;
 mod power;
 mod pending_desktop;
