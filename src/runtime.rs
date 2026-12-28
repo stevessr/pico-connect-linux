@@ -21,7 +21,6 @@ use crate::desktop::virtual_display::VirtualDisplayManager;
 use crate::discovery::DiscoveredPeer;
 use crate::discovery::broadcast::spawn_udp_broadcast_discovery;
 use crate::discovery::mdns::spawn_mdns_discovery;
-use crate::headset::ProtocolMode;
 use crate::proto::ps_rpc::ControllerVibrationEvent;
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, InputDeviceEvent};
 use crate::session::{PeerSession, ServerConfig};
@@ -1188,10 +1187,6 @@ pub async fn start_server_runtime(
 
     handle.service_tasks.push(tokio::spawn(async move {
         let dialed_peers = Arc::new(Mutex::new(HashSet::<SocketAddr>::new()));
-        // Headsets whose next Wi-Fi dial skips the PRC1 hello: 10.6.x drops a connection
-        // that starts with it. Set from the protocol of each answered handshake (so a PICO
-        // Space Pro goes back to PRC1 and its reconnection), flipped when one goes unanswered.
-        let rpc_first_peers = Arc::new(Mutex::new(HashSet::<std::net::IpAddr>::new()));
         let tcp_reconnect_registry = TcpReconnectRegistry::new();
         let (tcp_ready_tx, mut tcp_ready_rx) =
             mpsc::channel::<(PeerSender, mpsc::Receiver<TransportPacket>, bool, Option<SocketAddr>)>(16);
@@ -1419,22 +1414,9 @@ pub async fn start_server_runtime(
                     if should_dial {
                         let ready_tx = tcp_ready_tx.clone();
                         let dialed = Arc::clone(&dialed_peers);
-                        let rpc_first_set = Arc::clone(&rpc_first_peers);
                         let status = Arc::clone(&status);
                         let service_id = peer.service_id.clone();
                         let method = peer.method;
-                        let ip = peer.addr.ip();
-                        let (protocol, rpc_first, auto) = {
-                            let cur = live_cfg.read().unwrap();
-                            let p = cur.protocol;
-                            let rf = match p {
-                                ProtocolMode::Auto => rpc_first_set.lock().is_ok_and(|s| s.contains(&ip)),
-                                ProtocolMode::Modern => false,
-                                ProtocolMode::Connect10 => true,
-                            };
-                            (p, rf, p == ProtocolMode::Auto)
-                        };
-                        let _ = (protocol, rpc_first, auto);
                         tokio::spawn(async move {
                             let interface = if priority == NetworkPriority::WiredFirst {
                                 crate::transport::lan::interface_for(peer.addr)
