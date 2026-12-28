@@ -138,11 +138,35 @@ async fn capture_probe_output(
     result
 }
 
+const IPC_LIMIT: u64 = 4 * 1024 * 1024;
+
+fn niri_socket_path() -> Option<std::ffi::OsString> {
+    std::env::var_os("NIRI_SOCKET").filter(|s| !s.is_empty())
+}
+
 #[derive(Deserialize)]
 enum IpcOutputsReply {
     Ok {
         #[serde(rename = "Outputs")]
         outputs: BTreeMap<String, Output>,
+    },
+    Err(String),
+}
+
+#[derive(Deserialize)]
+enum IpcCastsReply {
+    Ok {
+        #[serde(rename = "Casts")]
+        casts: serde_json::Value,
+    },
+    Err(String),
+}
+
+#[derive(Deserialize)]
+enum IpcOutputConfigReply {
+    Ok {
+        #[serde(rename = "OutputConfigChanged")]
+        changed: String,
     },
     Err(String),
 }
@@ -154,23 +178,112 @@ fn parse_ipc_outputs_reply(bytes: &[u8]) -> Result<BTreeMap<String, Output>> {
     }
 }
 
-fn query_via_socket(socket_path: &std::ffi::OsStr) -> Result<Layout> {
+fn parse_ipc_casts_reply(bytes: &[u8]) -> Result<HashMap<u32, String>> {
+    match serde_json::from_slice::<IpcCastsReply>(bytes).context("parsing niri IPC Casts reply")? {
+        IpcCastsReply::Ok { casts } => Ok(parse_cast_outputs_value(&casts)),
+        IpcCastsReply::Err(msg) => anyhow::bail!("niri IPC Casts error: {msg}"),
+    }
+}
+
+fn parse_ipc_output_config_reply(bytes: &[u8]) -> Result<()> {
+    match serde_json::from_slice::<IpcOutputConfigReply>(bytes)
+        .context("parsing niri IPC Output reply")?
+    {
+        IpcOutputConfigReply::Ok { changed } if changed == "Applied" => Ok(()),
+        IpcOutputConfigReply::Ok { changed } => {
+            anyhow::bail!("niri IPC output change: {changed}")
+        }
+        IpcOutputConfigReply::Err(msg) => anyhow::bail!("niri IPC Output error: {msg}"),
+    }
+}
+
+fn ipc_request_via_socket(socket_path: &std::ffi::OsStr, request_line: &[u8]) -> Result<Vec<u8>> {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
-    const LIMIT: u64 = 4 * 1024 * 1024;
     let mut stream = UnixStream::connect(socket_path).context("connecting to NIRI_SOCKET")?;
     let timeout = Some(Duration::from_secs(2));
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)?;
-    stream.write_all(b"\"Outputs\"\n").context("writing niri IPC Outputs request")?;
-    let mut reader = BufReader::new(stream).take(LIMIT + 1);
+    stream
+        .write_all(request_line)
+        .context("writing niri IPC request")?;
+    let mut reader = BufReader::new(stream).take(IPC_LIMIT + 1);
     let mut line = Vec::new();
-    reader.read_until(b'\n', &mut line).context("reading niri IPC Outputs reply")?;
-    ensure!(line.len() as u64 <= LIMIT, "niri IPC output too large");
+    reader
+        .read_until(b'\n', &mut line)
+        .context("reading niri IPC reply")?;
+    ensure!(line.len() as u64 <= IPC_LIMIT, "niri IPC reply too large");
+    Ok(line)
+}
+
+fn ipc_output_action_via_socket(
+    socket_path: &std::ffi::OsStr,
+    output: &str,
+    action: serde_json::Value,
+) -> Result<()> {
+    let mut req = serde_json::to_vec(&serde_json::json!({
+        "Output": { "output": output, "action": action }
+    }))
+    .context("encoding niri IPC Output request")?;
+    req.push(b'\n');
+    let reply = ipc_request_via_socket(socket_path, &req)?;
+    parse_ipc_output_config_reply(&reply)
+}
+
+fn try_ipc_output_action(output: &str, action: serde_json::Value) -> bool {
+    let Some(sock) = niri_socket_path() else {
+        return false;
+    };
+    match ipc_output_action_via_socket(&sock, output, action) {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::debug!(output, %err, "NIRI_SOCKET output action failed; falling back to niri msg");
+            false
+        }
+    }
+}
+
+fn query_via_socket(socket_path: &std::ffi::OsStr) -> Result<Layout> {
+    let line = ipc_request_via_socket(socket_path, b"\"Outputs\"\n")?;
     Ok(Layout {
         outputs: parse_ipc_outputs_reply(&line)?,
     })
+}
+
+#[cfg(native_qsv)]
+async fn query_via_socket_async(
+    socket_path: &std::ffi::OsStr,
+    stop: &tokio::sync::watch::Receiver<bool>,
+) -> Result<Layout> {
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let mut stop = stop.clone();
+    let path = socket_path.to_owned();
+    tokio::select! {
+        biased;
+        _ = stop.wait_for(|quit| *quit) => Err(anyhow::anyhow!("display probe stopped")),
+        _ = tokio::time::sleep(Duration::from_secs(2)) => Err(anyhow::anyhow!("display probe timed out")),
+        result = async move {
+            let mut stream = tokio::net::UnixStream::connect(&path)
+                .await
+                .context("connecting to NIRI_SOCKET")?;
+            stream
+                .write_all(b"\"Outputs\"\n")
+                .await
+                .context("writing niri IPC Outputs request")?;
+            let mut reader = BufReader::new(stream).take(IPC_LIMIT + 1);
+            let mut line = Vec::new();
+            reader
+                .read_until(b'\n', &mut line)
+                .await
+                .context("reading niri IPC Outputs reply")?;
+            ensure!(line.len() as u64 <= IPC_LIMIT, "niri IPC reply too large");
+            Ok(Layout {
+                outputs: parse_ipc_outputs_reply(&line)?,
+            })
+        } => result,
+    }
 }
 
 pub(crate) fn spawn_output_watch_rx(
@@ -307,6 +420,15 @@ impl Layout {
     pub(super) async fn query_for_capture(stop: &tokio::sync::watch::Receiver<bool>) -> Result<Self> {
         use std::{process::Stdio, time::Duration};
         ensure!(!*stop.borrow() && stop.has_changed().is_ok(), "display probe stopped");
+        if let Some(sock) = niri_socket_path() {
+            match query_via_socket_async(&sock, stop).await {
+                Ok(layout) => return Ok(layout),
+                Err(err) if !*stop.borrow() && stop.has_changed().is_ok() => {
+                    tracing::debug!(%err, "NIRI_SOCKET async query failed; falling back to niri msg outputs");
+                }
+                Err(err) => return Err(err),
+            }
+        }
         let child = tokio::process::Command::new("niri")
             .args(["msg", "--json", "outputs"])
             .stdin(Stdio::null())
@@ -320,7 +442,7 @@ impl Layout {
     }
 
     pub(super) fn query() -> Result<Self> {
-        if let Some(sock) = std::env::var_os("NIRI_SOCKET").filter(|s| !s.is_empty()) {
+        if let Some(sock) = niri_socket_path() {
             match query_via_socket(&sock) {
                 Ok(layout) => return Ok(layout),
                 Err(err) => {
@@ -554,6 +676,12 @@ impl Layout {
             }
         }
         for (name, x, y) in changes {
+            let pos_action = serde_json::json!({
+                "Position": { "position": { "Specific": { "x": x, "y": y } } }
+            });
+            if try_ipc_output_action(name, pos_action) {
+                continue;
+            }
             let out = Command::new("niri")
                 .args([
                     "msg",
@@ -584,6 +712,16 @@ impl Layout {
 /// Newer niri versions expose the exact monitor for each portal PipeWire node.
 /// Older versions may lack "casts" or "pw_node_id"; portal positions still work.
 pub(super) fn cast_outputs() -> HashMap<u32, String> {
+    if let Some(sock) = niri_socket_path() {
+        match ipc_request_via_socket(&sock, b"\"Casts\"\n")
+            .and_then(|line| parse_ipc_casts_reply(&line))
+        {
+            Ok(map) => return map,
+            Err(err) => {
+                tracing::debug!(%err, "NIRI_SOCKET Casts query failed; falling back to niri msg casts");
+            }
+        }
+    }
     let Ok(out) = Command::new("niri")
         .args(["msg", "--json", "casts"])
         .output()
@@ -649,7 +787,7 @@ pub(super) fn find_available_virtual_output(exclude: &[String]) -> Option<String
         .map(|(name, _)| name.clone())
 }
 
-/// Set the mode/resolution of a niri output via `niri msg output`.
+/// Set the mode/resolution of a niri output via `NIRI_SOCKET` IPC (falling back to `niri msg`).
 /// For `Virtual-*` outputs, tries `custom-mode` first so arbitrary resolutions work, then
 /// falls back to `mode`. For physical outputs, uses `mode` directly.
 pub(super) fn set_output_resolution(name: &str, width: u32, height: u32, fps: u32) -> Result<()> {
@@ -658,8 +796,19 @@ pub(super) fn set_output_resolution(name: &str, width: u32, height: u32, fps: u3
         "invalid output resolution {width}x{height}"
     );
     let mode_arg = format!("{width}x{height}");
+    let mode_action = serde_json::json!({
+        "Mode": { "mode": { "Specific": { "width": width, "height": height, "refresh": serde_json::Value::Null } } }
+    });
     if name.starts_with("Virtual-") {
         let fps = fps.max(60);
+        let custom_action = serde_json::json!({
+            "CustomMode": { "mode": { "width": width, "height": height, "refresh": f64::from(fps) } }
+        });
+        if try_ipc_output_action(name, custom_action)
+            || try_ipc_output_action(name, mode_action)
+        {
+            return Ok(());
+        }
         let custom = format!("{width}x{height}@{fps}.000");
         let custom_out = Command::new("niri")
             .args(["msg", "output", name, "custom-mode", &custom])
@@ -681,6 +830,9 @@ pub(super) fn set_output_resolution(name: &str, width: u32, height: u32, fps: u3
         return Ok(());
     }
 
+    if try_ipc_output_action(name, mode_action) {
+        return Ok(());
+    }
     let out = Command::new("niri")
         .args(["msg", "output", name, "mode", &mode_arg])
         .output()
@@ -693,7 +845,7 @@ pub(super) fn set_output_resolution(name: &str, width: u32, height: u32, fps: u3
     Ok(())
 }
 
-/// Enable or disable a `Virtual-*` output in niri via `niri msg output`.
+/// Enable or disable a `Virtual-*` output in niri via `NIRI_SOCKET` IPC (falling back to `niri msg`).
 pub(super) fn set_virtual_output_enabled(
     name: &str,
     enable: bool,
@@ -702,16 +854,22 @@ pub(super) fn set_virtual_output_enabled(
     fps: u32,
     pos: Option<(i32, i32)>,
 ) -> Result<()> {
-    let action = if enable { "on" } else { "off" };
-    let out = Command::new("niri")
-        .args(["msg", "output", name, action])
-        .output()
-        .with_context(|| format!("running niri msg output {name} {action}"))?;
-    ensure!(
-        out.status.success(),
-        "niri output {name} {action}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let (action, ipc_action) = if enable {
+        ("on", serde_json::json!("On"))
+    } else {
+        ("off", serde_json::json!("Off"))
+    };
+    if !try_ipc_output_action(name, ipc_action) {
+        let out = Command::new("niri")
+            .args(["msg", "output", name, action])
+            .output()
+            .with_context(|| format!("running niri msg output {name} {action}"))?;
+        ensure!(
+            out.status.success(),
+            "niri output {name} {action}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     if enable
         && width > 0
         && height > 0
@@ -720,36 +878,43 @@ pub(super) fn set_virtual_output_enabled(
         tracing::warn!(output = name, width, height, err = %e, "{}", crate::i18n::tr("set_output_resolution failed", "设置输出分辨率失败"));
     }
     if enable && let Some((x, y)) = pos {
-        let pos_out = Command::new("niri")
-            .args([
-                "msg",
-                "output",
-                name,
-                "position",
-                "set",
-                "--",
-                &x.to_string(),
-                &y.to_string(),
-            ])
-            .output();
-        if let Ok(po) = pos_out
-            && !po.status.success()
-        {
-            tracing::warn!(
-                output = name,
-                x,
-                y,
-                err = %String::from_utf8_lossy(&po.stderr),
-                "{}",
-                crate::i18n::tr("niri virtual output position set failed", "设置 niri 虚拟输出位置失败")
-            );
+        let pos_action = serde_json::json!({
+            "Position": { "position": { "Specific": { "x": x, "y": y } } }
+        });
+        if !try_ipc_output_action(name, pos_action) {
+            let pos_out = Command::new("niri")
+                .args([
+                    "msg",
+                    "output",
+                    name,
+                    "position",
+                    "set",
+                    "--",
+                    &x.to_string(),
+                    &y.to_string(),
+                ])
+                .output();
+            if let Ok(po) = pos_out
+                && !po.status.success()
+            {
+                tracing::warn!(
+                    output = name,
+                    x,
+                    y,
+                    err = %String::from_utf8_lossy(&po.stderr),
+                    "{}",
+                    crate::i18n::tr("niri virtual output position set failed", "设置 niri 虚拟输出位置失败")
+                );
+            }
         }
     }
     Ok(())
 }
 
-fn parse_cast_outputs(data: &[u8]) -> HashMap<u32, String> {
-    let casts: Vec<serde_json::Value> = serde_json::from_slice(data).unwrap_or_default();
+fn parse_cast_outputs_value(value: &serde_json::Value) -> HashMap<u32, String> {
+    let Some(casts) = value.as_array() else {
+        return HashMap::new();
+    };
     casts
         .iter()
         .filter_map(|c| {
@@ -759,6 +924,11 @@ fn parse_cast_outputs(data: &[u8]) -> HashMap<u32, String> {
             ))
         })
         .collect()
+}
+
+fn parse_cast_outputs(data: &[u8]) -> HashMap<u32, String> {
+    let casts: serde_json::Value = serde_json::from_slice(data).unwrap_or_default();
+    parse_cast_outputs_value(&casts)
 }
 
 #[cfg(test)]
@@ -926,4 +1096,45 @@ fn parse_niri_ipc_outputs_reply_handles_ok_and_err() {
     assert!(parsed.contains_key("DP-1"));
     let err = br#"{"Err":"boom"}"#;
     assert!(parse_ipc_outputs_reply(err).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn parse_niri_ipc_casts_and_output_config_replies() {
+    let casts_ok = br#"{"Ok":{"Casts":[{"pw_node_id":42,"target":{"Output":{"name":"DP-2"}}},{"pw_node_id":99,"target":{"Window":{"id":7}}}]}}"#;
+    assert_eq!(
+        parse_ipc_casts_reply(casts_ok).unwrap(),
+        HashMap::from([(42, String::from("DP-2"))])
+    );
+    assert!(parse_ipc_casts_reply(br#"{"Err":"unsupported"}"#).is_err());
+
+    assert!(parse_ipc_output_config_reply(br#"{"Ok":{"OutputConfigChanged":"Applied"}}"#).is_ok());
+    assert!(
+        parse_ipc_output_config_reply(br#"{"Ok":{"OutputConfigChanged":"OutputWasMissing"}}"#)
+            .is_err()
+    );
+    assert!(parse_ipc_output_config_reply(br#"{"Err":"bad request"}"#).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn niri_ipc_output_action_roundtrips_over_unix_socket() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("niri.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req["Output"]["output"], "Virtual-1");
+        assert_eq!(req["Output"]["action"], "On");
+        stream
+            .write_all(b"{\"Ok\":{\"OutputConfigChanged\":\"Applied\"}}\n")
+            .unwrap();
+    });
+    ipc_output_action_via_socket(sock.as_os_str(), "Virtual-1", serde_json::json!("On")).unwrap();
+    server.join().unwrap();
 }
