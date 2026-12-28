@@ -150,6 +150,9 @@ struct Worker {
 fn is_vr_encoded_keyframe(codec: VideoCodecType, au: &[u8]) -> bool {
     if codec == VideoCodecType::KAv1 {
         crate::media::encoder::is_desktop_keyframe_au(codec, au)
+    } else if codec == VideoCodecType::KH265 {
+        // is_vr_keyframe_au already enforces annexb_is_keyframe == Some(true) for HEVC.
+        is_vr_keyframe_au(codec, au)
     } else {
         is_vr_keyframe_au(codec, au) && annexb_is_keyframe(codec, au) == Some(true)
     }
