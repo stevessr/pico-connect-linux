@@ -223,6 +223,10 @@ pub struct Gui {
     pub st: RuntimeState,
     pub st_rev: u64,
     pub vr: VrTrackingState,
+    pub vr_rev: u64,
+    pub vr_checked_at: f64,
+    pub encoder_gpus: Vec<pico_connect_linux::media::gpu::EncoderGpu>,
+    pub display_gpus: std::collections::HashMap<String, Option<pico_connect_linux::media::gpu::EncoderGpu>>,
     pub captured: u64,
     pub steamvr: SteamVrStatus,
     pub steamvr_logs: Vec<pico_connect_linux::vr::steamvr_logs::SteamVrLogSource>,
@@ -248,6 +252,7 @@ pub struct Gui {
     /// Settings as last written to disk, and when the current ones started to differ.
     pub saved_settings: Option<crate::settings::Settings>,
     pub settings_dirty_since: Option<f64>,
+    pub last_settings_check: f64,
 }
 
 impl Gui {
@@ -324,6 +329,10 @@ impl Gui {
             st,
             st_rev,
             vr: VrTrackingState::default(),
+            vr_rev: 0,
+            vr_checked_at: -1.0,
+            encoder_gpus: Vec::new(),
+            display_gpus: std::collections::HashMap::new(),
             captured: 0,
             steamvr: SteamVrStatus::default(),
             steamvr_logs: Vec::new(),
@@ -342,6 +351,7 @@ impl Gui {
             last_hdr_poll: -10.0,
             saved_settings: None,
             settings_dirty_since: None,
+            last_settings_check: -1.0,
         };
         if !demo {
             gui.lang.sync_locale();
@@ -416,6 +426,20 @@ impl Gui {
                     NumberFieldState::new(Some(d.origin_x as f64)),
                     NumberFieldState::new(Some(d.origin_y as f64)),
                 )
+            })
+            .collect();
+        self.encoder_gpus = pico_connect_linux::media::gpu::encoder_gpus();
+        self.display_gpus = displays
+            .iter()
+            .filter(|d| {
+                d.display_type
+                    == pico_connect_linux::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePhysical
+                        as i32
+            })
+            .map(|d| {
+                let name = d.display_name.clone();
+                let gpu = pico_connect_linux::media::gpu::display_gpu(&name);
+                (name, gpu)
             })
             .collect();
         self.displays_edit = displays;

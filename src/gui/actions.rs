@@ -462,6 +462,11 @@ impl Gui {
         if self.demo {
             return;
         }
+        // Avoid cloning every Settings field at 10-30 Hz while clean; still save on quit/apply (`now`).
+        if !now && self.settings_dirty_since.is_none() && self.now - self.last_settings_check < 1.0 {
+            return;
+        }
+        self.last_settings_check = self.now;
         let cur = crate::settings::Settings::capture(self);
         if self.saved_settings.as_ref() == Some(&cur) {
             self.settings_dirty_since = None;
@@ -1029,8 +1034,19 @@ impl Gui {
                 self.captured = captured;
                 dirty = true;
             }
-            if st_changed || self.st.connected_peer.is_some() {
+            let live_vr_page = matches!(
+                self.page,
+                crate::state::Page::Overview
+                    | crate::state::Page::Tracking
+                    | crate::state::Page::Desktop
+            );
+            let vr_rev = self.core.hub.revision();
+            let vr_due = (live_vr_page && (vr_rev != self.vr_rev || self.now - self.vr_checked_at >= 1.0))
+                || (!live_vr_page && vr_rev != self.vr_rev && self.now - self.vr_checked_at >= 1.0);
+            if st_changed || (self.st.connected_peer.is_some() && vr_due) {
                 self.vr = self.core.hub.snapshot();
+                self.vr_rev = vr_rev;
+                self.vr_checked_at = self.now;
                 dirty = true;
             }
         }

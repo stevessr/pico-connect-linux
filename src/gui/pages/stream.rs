@@ -5,7 +5,7 @@ mod bitrate;
 pub(crate) use bitrate::Bitrate;
 
 use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
-use pico_connect_linux::media::gpu::{self, EncoderRouting, EncoderSelection};
+use pico_connect_linux::media::gpu::{EncoderRouting, EncoderSelection};
 use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
 use pico_connect_linux::proto::ps_rpc::pico_connect::DisplayType;
 use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
@@ -694,7 +694,7 @@ fn encoder_choice_options(
             }
         }
     } else {
-        for gpu in gpu::encoder_gpus() {
+        for gpu in &s.encoder_gpus {
             for backend in [
                 EncoderBackend::Nvenc,
                 EncoderBackend::Qsv,
@@ -865,7 +865,7 @@ fn shared_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
             }
         }
         for output_name in per_display_outputs {
-            let connected = gpu::display_gpu(&output_name);
+            let connected = s.display_gpus.get(&output_name).and_then(Clone::clone);
             let follow_label = match (c.encoder_routing, &connected) {
                 (EncoderRouting::Nearest, Some(g)) => {
                     let backend = match g.preferred() {

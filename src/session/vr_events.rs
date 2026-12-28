@@ -55,7 +55,26 @@ impl PeerSession {
             }
             event_types::LOCATE_MOTION_TRACKER_DATA => {
                 if let Ok(ev) = crate::proto::ps_rpc::LocateMotionTrackerData::decode(em.contents.as_slice()) {
-                    self.record_telemetry(|st| st.record_tracker_locations(&ev));
+                    // Throttle GUI RuntimeState clones and state_revision bumps to <=10 Hz;
+                    // the live SteamVR hub below still receives every sample.
+                    self.record_telemetry_if(|st| {
+                        let now = Instant::now();
+                        let due = st
+                            .motion_tracker_locations
+                            .values()
+                            .map(|(at, _)| *at)
+                            .max()
+                            .is_none_or(|prev| {
+                                now.saturating_duration_since(prev) >= Duration::from_millis(100)
+                            });
+                        if !due {
+                            return false;
+                        }
+                        let before = st.motion_tracker_locations.len();
+                        st.record_tracker_locations(&ev);
+                        st.motion_tracker_locations.len() != before
+                            || !st.motion_tracker_locations.is_empty()
+                    });
                     if self.app_connected && self.cfg.enable_body_tracking && self.active_vr.is_some() { self.vr_hub.on_motion_tracker_locations(&ev); }
                 }
             }

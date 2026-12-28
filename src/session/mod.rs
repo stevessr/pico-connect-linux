@@ -958,6 +958,16 @@ impl PeerSession {
         }
     }
 
+    fn record_telemetry_if(&self, update: impl FnOnce(&mut crate::runtime::RuntimeState) -> bool) {
+        if let Some(st) = &self.status
+            && let Ok(mut guard) = st.write()
+            && guard.connected_peer.as_ref().map(|p| p.session_id) == Some(self.session_id)
+            && update(&mut guard)
+        {
+            guard.mark_changed();
+        }
+    }
+
     fn record_desktop_telemetry(&self, update: impl FnOnce(&mut RuntimeState)) {
         if let Some(st) = &self.status
             && let Ok(mut guard) = st.write()

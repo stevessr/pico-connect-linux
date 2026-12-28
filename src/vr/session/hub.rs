@@ -53,6 +53,7 @@ pub(super) struct PoseArrival {
 /// Shared VR tracking hub receiving 6DoF poses, controller inputs, face tracking & eye tracking.
 pub struct VrTrackingHub {
     pub(super) state: RwLock<VrTrackingState>,
+    revision: AtomicU64,
     ipc_tx: broadcast::Sender<String>,
     pub(super) encoded_receiver: std::sync::Mutex<Option<EncodedReceiver>>,
     osc_tx: mpsc::Sender<()>,
@@ -143,6 +144,7 @@ impl VrTrackingHub {
 
         let hub = Arc::new(Self {
             state: RwLock::new(VrTrackingState::default()),
+            revision: AtomicU64::new(1),
             ipc_tx,
             encoded_receiver: Default::default(),
             osc_tx,
@@ -221,11 +223,13 @@ impl VrTrackingHub {
 
     pub fn set_refresh_rate(&self, fps: f32) {
         self.state.write().unwrap().refresh_rate = fps.clamp(30.0, 144.0);
+        self.mark_state_changed();
         self.bridge_notify.notify_one();
     }
 
     pub fn set_render_resolution(&self, eye_width: u32, eye_height: u32) {
         let mut st = self.state.write().unwrap();
+        self.mark_state_changed();
         st.render_eye_width = eye_width.clamp(320, 8192) & !1;
         st.render_eye_height = eye_height.clamp(320, 8192) & !1;
         drop(st);
@@ -234,6 +238,7 @@ impl VrTrackingHub {
 
     pub fn set_dp_mode(&self, dp_mode: u32, dp_rotation: u32) {
         let mut st = self.state.write().unwrap();
+        self.mark_state_changed();
         st.dp_mode = dp_mode.min(3);
         st.dp_rotation = dp_rotation.min(3);
         drop(st);
@@ -243,6 +248,7 @@ impl VrTrackingHub {
     /// Configure zero-copy in-driver NVENC encoder (`codec`: 0=off/SHM, 1=H264, 2=H265, 3=AV1).
     pub fn set_stream_encoder(&self, codec: u32, per_eye_bitrate_kbps: u32) {
         let mut st = self.state.write().unwrap();
+        self.mark_state_changed();
         st.enc_codec = codec;
         if per_eye_bitrate_kbps >= 2_000 {
             st.enc_bitrate_kbps = per_eye_bitrate_kbps;
@@ -255,6 +261,7 @@ impl VrTrackingHub {
     /// codec, forcing an IDR, or reviving a stopped/replaced session.
     pub(crate) fn set_stream_bitrate(&self, session_id: u64, kbps: u32) {
         let mut st = self.state.write().unwrap();
+        self.mark_state_changed();
         if self.owner_session.load(Ordering::Acquire) != session_id || st.enc_codec == 0 {
             return;
         }
@@ -269,12 +276,14 @@ impl VrTrackingHub {
     /// `2` = plain copy (no warp).
     pub fn set_stream_aadt_mode(&self, aadt_mode: u32) {
         self.state.write().unwrap().enc_aadt_mode = aadt_mode.min(2);
+        self.mark_state_changed();
         self.bridge_notify.notify_one();
     }
 
     /// Request an immediate zero-restart IDR keyframe from `driver_pico_linux.so` NVENC.
     pub fn request_vr_keyframe(&self) {
         let mut st = self.state.write().unwrap();
+        self.mark_state_changed();
         st.enc_force_idr_seq = st.enc_force_idr_seq.wrapping_add(1).max(1);
         drop(st);
         self.bridge_notify.notify_one();
@@ -284,6 +293,7 @@ impl VrTrackingHub {
     /// modeset (the DP link retrains and the HMD's DP-in sees a fresh video start).
     pub fn request_dp_relink(&self) {
         let mut st = self.state.write().unwrap();
+        self.mark_state_changed();
         st.dp_relink_seq = st.dp_relink_seq.wrapping_add(1);
         drop(st);
         self.bridge_notify.notify_one();
@@ -334,6 +344,15 @@ impl VrTrackingHub {
 
     pub fn set_vrcft_mode(&self, mode: VrcftOutputMode) {
         *self.vrcft_mode.write().unwrap() = mode;
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn mark_state_changed(&self) {
+        self.revision.fetch_add(1, Ordering::Release);
     }
 
     pub fn snapshot(&self) -> VrTrackingState {
@@ -710,6 +729,7 @@ impl VrTrackingHub {
 
     pub fn update_clock_offset(&self, offset_us: i64) {
         self.state.write().unwrap().clock_offset_us = offset_us;
+        self.mark_state_changed();
     }
 
     pub(super) fn record_pose_arrival(&self, pose_ts_ns: i64) {
@@ -781,6 +801,7 @@ impl VrTrackingHub {
         let mut clock_offset_us = 0i64;
         {
             let mut st = self.state.write().unwrap();
+            self.mark_state_changed();
             // HMD `NotifyUpdateDevicePose` packs both `KDeviceTypeHead` (primary predicted
             // head pose) and `KDeviceTypeHeadBackup` (secondary backup prediction timestamp)
             // in the same `pose_arr`. Never let `HeadBackup` overwrite primary `Head`!
@@ -944,6 +965,7 @@ impl VrTrackingHub {
         let mut first = false;
         {
             let mut st = self.state.write().unwrap();
+            self.mark_state_changed();
             let diff = |a: &[f32], b: &[f32]| -> bool {
                 a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > 1e-4)
             };
@@ -982,6 +1004,7 @@ impl VrTrackingHub {
     pub fn on_controller_button(&self, ev: &ControllerButtonEvent) {
         {
             let mut guard = self.state.write().unwrap();
+            self.mark_state_changed();
             let st = &mut *guard;
             let (target, pose) = match SideType::try_from(ev.hand_side).ok() {
                 Some(SideType::KSideLeft) => {
@@ -1015,6 +1038,7 @@ impl VrTrackingHub {
     pub fn on_controller_state(&self, ev: &ControllerStateEvent) {
         {
             let mut st = self.state.write().unwrap();
+            self.mark_state_changed();
             for c in &ev.states {
                 match SideType::try_from(c.side_type).ok() {
                     Some(SideType::KSideLeft) => {
@@ -1045,6 +1069,7 @@ impl VrTrackingHub {
 
     pub fn on_fov_changed(&self, ev: &FovChangedEvent) {
         let mut st = self.state.write().unwrap();
+        self.mark_state_changed();
         for f in &ev.fov_infos {
             let snap = FovSnapshot {
                 left: f.left,
@@ -1074,6 +1099,7 @@ impl VrTrackingHub {
         };
         {
             let mut st=self.state.write().unwrap();
+            self.mark_state_changed();
             if (st.ipd-ipd).abs()<=1e-4 && st.eye_to_head_valid{return;}
             // Preserve the measured midpoint and baseline direction if available.
             // An IPD-only event is sufficient to establish symmetric eye offsets.
@@ -1093,6 +1119,7 @@ impl VrTrackingHub {
     pub fn on_battery_volumes(&self, ev: &DeviceBatteryVolumesEvent) {
         {
             let mut guard = self.state.write().unwrap();
+            self.mark_state_changed();
             let st = &mut *guard;
             for b in &ev.device_battery_volume {
                 match DeviceType::try_from(b.device_type).ok() {
@@ -1153,6 +1180,7 @@ impl VrTrackingHub {
     pub fn reset_device_batteries(&self) {
         {
             let mut st = self.state.write().unwrap();
+            self.mark_state_changed();
             st.motion_trackers = MotionTrackerSnapshot::default();
             st.body_tracking.connected_tracker_ids.clear();
             st.body_tracking.connected_tracker_sns.clear();
@@ -1170,6 +1198,7 @@ impl VrTrackingHub {
     pub fn on_face_tracking(&self, ev: &FacialSimulationDataEvent) {
         {
             let mut st = self.state.write().unwrap();
+            self.mark_state_changed();
             let was_active = st.face.active;
             st.face.update_from_proto(ev);
             if !was_active && st.face.active {
@@ -1195,6 +1224,7 @@ impl VrTrackingHub {
     pub fn on_eye_tracking(&self, ev: &EyeTrackingDataEvent) {
         {
             let mut st = self.state.write().unwrap();
+            self.mark_state_changed();
             let was_active = st.eye.active;
             st.eye.update_from_proto(ev);
             if !was_active && st.eye.active {
@@ -1217,6 +1247,7 @@ impl VrTrackingHub {
     pub fn on_hand_tracking(&self, ev: &HandJointLocationsEvent) {
         {
             let mut st = self.state.write().unwrap();
+            self.mark_state_changed();
             let was_active = st.hand_tracking_active;
             for hand in &ev.hand_joints {
                 match SideType::try_from(hand.side_type).ok() {
@@ -1251,6 +1282,7 @@ impl VrTrackingHub {
 
     pub fn set_hand_tracking_active(&self, active: bool) {
         let mut st = self.state.write().unwrap();
+        self.mark_state_changed();
         st.hand_tracking_active = active;
         if !active {
             st.left_hand.clear_active();
@@ -1260,22 +1292,26 @@ impl VrTrackingHub {
 
     pub fn on_motion_tracker_locations(&self, ev: &crate::proto::ps_rpc::LocateMotionTrackerData) {
         self.state.write().unwrap().motion_trackers.update(ev, Instant::now());
+        self.mark_state_changed();
         self.bridge_notify.notify_one();
     }
     pub fn on_motion_tracker_connection(&self, id: u64, state: i32) {
         if let Ok(id) = u32::try_from(id) && (0..=1).contains(&state) {
             self.state.write().unwrap().motion_trackers.connection(id, state == 1);
+            self.mark_state_changed();
             self.bridge_notify.notify_one();
         }
     }
     pub fn assign_motion_tracker(&self, slot: usize, id: Option<u32>) {
         self.state.write().unwrap().motion_trackers.assign(slot, id);
+        self.mark_state_changed();
         self.bridge_notify.notify_one();
     }
 
     pub fn on_body_tracking(&self, ev: &BodyJointLocationsEvent) {
         {
             let mut st = self.state.write().unwrap();
+            self.mark_state_changed();
             let was_active = st.body_tracking.active;
             st.body_tracking.update_from_proto(ev);
             if !was_active && st.body_tracking.active {
@@ -1306,6 +1342,7 @@ impl VrTrackingHub {
         }
         {
             let mut st = self.state.write().unwrap();
+            self.mark_state_changed();
             st.body_tracking.calibrated = ev.calibrate_flag;
             st.body_tracking.motion_tracker_mode = ev.motion_tracker_mode;
             let mut ids = ev.connected_tracker_id.clone();
@@ -1326,6 +1363,7 @@ impl VrTrackingHub {
     pub fn on_body_tracking_state(&self, ev: &UpdateBodyTrackingStateEvent) {
         {
             let mut st = self.state.write().unwrap();
+            self.mark_state_changed();
             st.body_tracking.tracking_state_code = ev.state_code;
             st.body_tracking.tracking_status_code = ev.status_code;
         }
@@ -1341,6 +1379,7 @@ impl VrTrackingHub {
     pub fn set_body_tracking_active(&self, active: bool) {
         {
             let mut st = self.state.write().unwrap();
+            self.mark_state_changed();
             st.body_tracking.active = active;
             if !active {
                 st.motion_trackers.poses.clear();
@@ -1355,12 +1394,14 @@ impl VrTrackingHub {
 
     pub fn set_body_tracker_enabled_mask(&self, mask: u32) {
         self.state.write().unwrap().body_tracking.enabled_tracker_mask = mask;
+        self.mark_state_changed();
         self.bridge_notify.notify_one();
     }
 
     pub fn on_tracking_origin(&self, ev: &DeviceTrackingOriginEvent) {
         let level = TrackingOriginLevel::from_proto(ev.level);
         self.state.write().unwrap().tracking_origin = level;
+        self.mark_state_changed();
         debug!(origin = ?level, "{}", crate::i18n::tr("HMD DeviceTrackingOriginEvent updated", "头显已更新追踪原点（DeviceTrackingOriginEvent）"));
         self.bridge_notify.notify_one();
         self.broadcast_ipc();
@@ -1368,6 +1409,7 @@ impl VrTrackingHub {
 
     pub fn set_tracking_origin(&self, level: TrackingOriginLevel) {
         self.state.write().unwrap().tracking_origin = level;
+        self.mark_state_changed();
         self.bridge_notify.notify_one();
         self.broadcast_ipc();
     }
@@ -1375,6 +1417,7 @@ impl VrTrackingHub {
     pub fn on_local_space_height(&self, ev: &UpdateLocalSpaceHeightEvent) {
         let h = sanitize_f32(ev.height).clamp(-3.0, 5.0);
         self.state.write().unwrap().local_space_height = h;
+        self.mark_state_changed();
         debug!(height_m = h, "{}", crate::i18n::tr("HMD UpdateLocalSpaceHeightEvent updated", "头显已更新本地空间高度（UpdateLocalSpaceHeightEvent）"));
         self.bridge_notify.notify_one();
         self.broadcast_ipc();
@@ -1383,6 +1426,7 @@ impl VrTrackingHub {
     pub fn set_local_space_height(&self, height: f32) {
         let h = sanitize_f32(height).clamp(-3.0, 5.0);
         self.state.write().unwrap().local_space_height = h;
+        self.mark_state_changed();
         self.bridge_notify.notify_one();
         self.broadcast_ipc();
     }
@@ -1390,6 +1434,7 @@ impl VrTrackingHub {
     pub fn set_height_offset(&self, offset_m: f32) {
         let h = sanitize_f32(offset_m).clamp(-2.0, 2.0);
         self.state.write().unwrap().space_calibration.height_offset_m = h;
+        self.mark_state_changed();
         self.bridge_notify.notify_one();
         self.broadcast_ipc();
     }
@@ -1397,6 +1442,7 @@ impl VrTrackingHub {
     pub fn on_device_pose_adjustment(&self, ev: &DevicePoseAdjustmentEvent) {
         {
             let mut st = self.state.write().unwrap();
+            self.mark_state_changed();
             for adj in &ev.data_arr {
                 let val = PoseAdjustment::from_proto(adj);
                 match (
@@ -1426,6 +1472,7 @@ impl VrTrackingHub {
     ) {
         {
             let mut st = self.state.write().unwrap();
+            self.mark_state_changed();
             st.hmd_adjustment = hmd;
             st.left_ctrl_adjustment = left_ctrl;
             st.right_ctrl_adjustment = right_ctrl;
@@ -1437,6 +1484,7 @@ impl VrTrackingHub {
     pub fn recenter_vr_space(&self) {
         {
             let mut st = self.state.write().unwrap();
+            self.mark_state_changed();
             let raw_pos = st.hmd.position;
             let raw_yaw = extract_yaw_rad(st.hmd.orientation);
             st.space_calibration.pos_offset = [-raw_pos[0], 0.0, -raw_pos[2]];
@@ -1454,6 +1502,7 @@ impl VrTrackingHub {
     pub fn reset_space_calibration(&self) {
         {
             let mut st = self.state.write().unwrap();
+            self.mark_state_changed();
             st.space_calibration = SpaceCalibration::default();
             st.hmd_adjustment = PoseAdjustment::default();
             st.left_ctrl_adjustment = PoseAdjustment::default();
@@ -1466,6 +1515,7 @@ impl VrTrackingHub {
     /// Clear transient VR controller & hand tracking active flags (called on VR stop or disconnect).
     pub fn reset_tracking_inputs(&self) {
         let mut st = self.state.write().unwrap();
+        self.mark_state_changed();
         st.left_controller_pose.active = false;
         st.right_controller_pose.active = false;
         st.left_controller.clear_inputs();
