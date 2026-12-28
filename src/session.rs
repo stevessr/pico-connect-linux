@@ -98,8 +98,9 @@ use crate::proto::ps_rpc::{
 };
 use crate::proto::{err_result, event_types, make_event_message, ok_result};
 use crate::rpc::wire::{
-    RpcMessage, decode_rpc, encode_notify_proto, encode_request_proto, encode_response_proto,
-    event_cmd, streaming_cmd,
+    RpcMessage, decode_rpc, encode_event_message, encode_notify_event_message,
+    encode_request_proto, encode_response_event_message, encode_response_proto, event_cmd,
+    streaming_cmd,
 };
 use crate::runtime::{ConnectedPeerInfo, RuntimeState, TrackingControlCmd, push_runtime_log};
 use crate::transport::{
@@ -3056,8 +3057,11 @@ impl PeerSession {
 
     async fn send_haptic_event(&self, ev: &ControllerVibrationEvent) -> anyhow::Result<()> {
         if let Some(ch) = self.vr_event_channel {
-            let em = make_event_message(event_types::CONTROLLER_VIBRATION, ev);
-            let wire = encode_notify_proto(event_cmd::NOTIFY_EVENT, &em);
+            let wire = encode_notify_event_message(
+                event_cmd::NOTIFY_EVENT,
+                event_types::CONTROLLER_VIBRATION,
+                ev,
+            );
             self.sender.send(ch, wire).await?;
         }
         Ok(())
@@ -3778,8 +3782,8 @@ impl PeerSession {
         payload: &M,
     ) -> anyhow::Result<()> {
         let ch = self.tx_switch_channel().await?;
-        let em = make_event_message(event_type, payload);
-        self.sender.send(ch, Bytes::from(em.encode_to_vec())).await
+        let wire = encode_event_message(event_type, payload);
+        self.sender.send(ch, wire).await
     }
 
     async fn send_switch_request<M: Message>(
@@ -3789,10 +3793,8 @@ impl PeerSession {
     ) -> anyhow::Result<u32> {
         let ch = self.tx_switch_channel().await?;
         let req_id = self.alloc_req_id();
-        let em = make_event_message(event_type, payload);
-        self.sender
-            .send(ch, Bytes::from(em.encode_to_vec()))
-            .await?;
+        let wire = encode_event_message(event_type, payload);
+        self.sender.send(ch, wire).await?;
         Ok(req_id)
     }
 
@@ -4186,17 +4188,15 @@ impl PeerSession {
         event_type: &str,
         msg: &M,
     ) -> anyhow::Result<()> {
-        let em = make_event_message(event_type, msg);
         if let Some(req_id) = reply_req_id {
-            let wire = encode_response_proto(req_id, 0, &em);
+            let wire = encode_response_event_message(req_id, 0, event_type, msg);
             self.sender.send(channel, wire).await
         } else {
             // Official `SwitchConnectionManager::SendToConnection`: send RAW `EventMessage`
             // on the remote switch channel (or fallback to `channel` when not set).
             let tx_ch = self.remote_switch_channel.unwrap_or(channel);
-            self.sender
-                .send(tx_ch, Bytes::from(em.encode_to_vec()))
-                .await
+            let wire = encode_event_message(event_type, msg);
+            self.sender.send(tx_ch, wire).await
         }
     }
 
