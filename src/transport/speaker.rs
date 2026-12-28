@@ -284,10 +284,10 @@ mod tests {
         let q = SpeakerQueue::default();
         let now = Instant::now();
         for i in 0..6u8 {
-            assert!(q.push(q.epoch(), TransportPacket {
-                channel: 3,
-                payload: Bytes::from(vec![i; 1920]),
-            }));
+            assert!(q.push(q.epoch(), TransportPacket::new(
+                3,
+                Bytes::from(vec![i; 1920]),
+            )));
         }
         for i in 0..6u8 {
             let packet = q.pop(now + Duration::from_millis(60)).unwrap();
@@ -306,7 +306,7 @@ mod tests {
                 data.extend_from_slice(&left.to_le_bytes());
                 data.extend_from_slice(&right.to_le_bytes());
             }
-            TransportPacket { channel: 3, payload: data.into() }
+            TransportPacket::new(3, data.into())
         };
         let original = pcm(30000, -30000);
         assert!(q.push(q.epoch(), original.clone()));
@@ -346,7 +346,7 @@ mod tests {
     #[test]
     fn audio_pressure_reports_live_age_and_completed_write_delay() {
         let q = SpeakerQueue::default();
-        let packet = TransportPacket { channel: 3, payload: Bytes::from_static(b"pcm") };
+        let packet = TransportPacket::new(3, Bytes::from_static(b"pcm"));
         assert!(q.push(q.epoch(), packet));
         assert!(q.oldest_age_us(Instant::now() + Duration::from_millis(25)) >= 25_000);
         q.record_write(Duration::from_millis(19));
@@ -362,10 +362,10 @@ mod tests {
     #[test]
     fn expiry_and_epoch_fence_even_if_no_new_frame_arrives() {
         let q = SpeakerQueue::default();
-        let packet = TransportPacket {
-            channel: 3,
-            payload: Bytes::from_static(b"pcm"),
-        };
+        let packet = TransportPacket::new(
+            3,
+            Bytes::from_static(b"pcm"),
+        );
         let old = q.epoch();
         assert!(q.push(old, packet.clone()));
         assert!(q.pop(Instant::now() + MAX_AGE).is_none());

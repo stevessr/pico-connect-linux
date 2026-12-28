@@ -7,8 +7,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 
 use super::transport::{
-    AdmissionWait, BusyPoll, TcpTickGate, diagnostic_dynamic_index, dial_tcp, run_writer_half,
-    video_can_start,
+    AdmissionWait, BusyPoll, TcpTickGate, diagnostic_dynamic_index,
+    diagnostic_dynamic_index_packet, dial_tcp, run_writer_half, video_can_start,
 };
 use super::*;
 use crate::transport::{
@@ -61,14 +61,8 @@ async fn lan_dial_only_falls_back_when_allowed() {
 
 fn stereo_pair(left: u8, right: u8) -> [TransportPacket; 2] {
     [
-        TransportPacket {
-            channel: left,
-            payload: Bytes::from_static(b"left"),
-        },
-        TransportPacket {
-            channel: right,
-            payload: Bytes::from_static(b"right"),
-        },
+        TransportPacket::new(left, Bytes::from_static(b"left")),
+        TransportPacket::new(right, Bytes::from_static(b"right")),
     ]
 }
 
@@ -240,7 +234,7 @@ fn retiring_stereo_generation_preserves_unrelated_channels_and_requires_idr() {
         mpsc::channel(1).0, q.clone(), "test".into(),
         Arc::new(Mutex::new(None)), watch::channel(0).1,
     );
-    assert!(q.push_frame(TransportPacket { channel: 8, payload: Bytes::new() }, true));
+    assert!(q.push_frame(TransportPacket::new(8, Bytes::new()), true));
     assert!(q.push_stereo_pair(stereo_pair(1, 2), true, 90));
     sender.retire_stereo([1, 3]);
     assert!(q.push_stereo_pair(stereo_pair(1, 2), false, 90));
@@ -316,10 +310,7 @@ fn stereo_rebind_drops_old_pairs_without_flushing_unrelated_video() {
     let q = QueuedVideoQueue::new();
     assert!(q.push_stereo_pair(stereo_pair(1, 2), true, 90));
     assert!(q.push_frame(
-        TransportPacket {
-            channel: 5,
-            payload: Bytes::new()
-        },
+        TransportPacket::new(5, Bytes::new()),
         true
     ));
     assert!(!q.push_stereo_pair(stereo_pair(1, 3), false, 90));
@@ -340,10 +331,7 @@ async fn stereo_writer_keeps_two_wire_packets_and_control_priority() {
     let (server, _) = listener.accept().await.unwrap();
     let (_, write_half) = server.into_split();
     let (ctrl, ctrl_rx) = mpsc::channel(4);
-    ctrl.send(TransportPacket {
-        channel: 7,
-        payload: Bytes::from_static(b"control"),
-    })
+    ctrl.send(TransportPacket::new(7, Bytes::from_static(b"control")))
     .await
     .unwrap();
     let queue = Arc::new(QueuedVideoQueue::new());
@@ -379,7 +367,7 @@ async fn stereo_writer_keeps_two_wire_packets_and_control_priority() {
 #[test]
 fn feedback_is_read_only_and_stereo_uses_the_slower_eye() {
     let q = QueuedVideoQueue::new();
-    let pkt = |channel| TransportPacket { channel, payload: Bytes::from_static(b"frame") };
+    let pkt = |channel| TransportPacket::new(channel, Bytes::from_static(b"frame"));
     assert!(q.push_desktop_frame(pkt(3), true, Some(60), true));
     assert!(q.push_frame(pkt(7), true));
     assert!(q.push_frame(pkt(8), true));
@@ -432,6 +420,159 @@ async fn multiplexed_desktop_writes_preserve_wire_bytes_across_short_reads() {
     assert!(got == expected.as_ref());
 }
 
+#[tokio::test]
+async fn prefixed_desktop_and_stereo_writes_frame_total_length_over_tcp() {
+    use crate::media::dynamic_packet::{DynamicExtension, VideoPacketFormat};
+    use crate::proto::ps_rpc::package_config::PackageType;
+    use crate::transport::PacketPrefix;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (stream, addr) = listener.accept().await.unwrap();
+    let (sender, _rx) = spawn_tcp_transport(stream, addr);
+
+    let fmt = VideoPacketFormat { kind: PackageType::KDynamicExtension, legacy_dynamic: true };
+    let exts = [
+        DynamicExtension::TimeStatics {
+            pose_generated_timestamp_ns: 0,
+            capture_start_timestamp_ns: 0,
+            present_time_cost_ns: 0,
+        },
+        DynamicExtension::CodecInfo {
+            start_timestamp_ms: 0,
+            finish_timestamp_ms: 0,
+        },
+    ];
+    let prefix = fmt.extensions_header_prefix(42, &exts).unwrap();
+    let au = Bytes::from_static(&[0, 0, 0, 1, 0x65, 0x88, 0x99]);
+    let full = fmt.serialize_extensions(42, &exts, &au);
+
+    assert!(sender.try_send_desktop_frame_prefixed(5, Some(prefix), au.clone(), true, 60));
+    assert_eq!(sender.video_counts(5), (1, full.len() as u64));
+
+    let mut expected = BytesMut::new();
+    encode_packet(5, &full, &mut expected).unwrap();
+    let mut actual = vec![0u8; expected.len()];
+    tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut actual))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(actual, expected.as_ref());
+
+    // Also verify stereo writev path with prefix on left eye only.
+    drop(sender);
+
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client2 = TcpStream::connect(listener2.local_addr().unwrap()).await.unwrap();
+    let (server2, _) = listener2.accept().await.unwrap();
+    let (_, write_half2) = server2.into_split();
+    let (_ctrl, ctrl_rx) = mpsc::channel(4);
+    let queue = Arc::new(QueuedVideoQueue::new());
+    let left_prefix = PacketPrefix::from_slice(&[0, 0, 0, 7, 0]).unwrap();
+    let pair = [
+        TransportPacket::with_prefix(1, Some(left_prefix), Bytes::from_static(b"left")),
+        TransportPacket::new(2, Bytes::from_static(b"right")),
+    ];
+    assert!(queue.push_stereo_pair(pair, true, 90));
+    assert_eq!(queue.purge_all().1, 5 + 4 + 5);
+    let pair = [
+        TransportPacket::with_prefix(1, Some(left_prefix), Bytes::from_static(b"left")),
+        TransportPacket::new(2, Bytes::from_static(b"right")),
+    ];
+    assert!(queue.push_stereo_pair(pair, true, 90));
+    let (resync, _resync_rx) = watch::channel(0);
+    let (cancel, cancel_rx) = watch::channel(false);
+    let ctrl_rx = PriorityReceiver {
+        ctrl: ctrl_rx,
+        speaker: Arc::new(SpeakerQueue::default()),
+    };
+    let writer = tokio::spawn(run_writer_half(
+        write_half2,
+        ctrl_rx,
+        queue,
+        resync,
+        cancel_rx,
+        "test".into(),
+    ));
+    let mut expected2 = BytesMut::new();
+    encode_packet(1, &[0, 0, 0, 7, 0, b'l', b'e', b'f', b't'], &mut expected2).unwrap();
+    encode_packet(2, b"right", &mut expected2).unwrap();
+    let mut actual2 = vec![0u8; expected2.len()];
+    tokio::time::timeout(Duration::from_secs(2), client2.read_exact(&mut actual2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(actual2, expected2.as_ref());
+    cancel.send(true).unwrap();
+    assert!(!writer.await.unwrap().1);
+}
+
+#[test]
+fn prefixed_desktop_observation_and_diagnostics_read_prefix_bytes() {
+    use crate::media::dynamic_packet::{DynamicExtension, VideoPacketFormat};
+    use crate::proto::ps_rpc::package_config::PackageType;
+    use crate::transport::PacketPrefix;
+
+    let fmt = VideoPacketFormat { kind: PackageType::KDynamicExtension, legacy_dynamic: true };
+    let exts = [
+        DynamicExtension::TimeStatics {
+            pose_generated_timestamp_ns: 0,
+            capture_start_timestamp_ns: 0,
+            present_time_cost_ns: 0,
+        },
+        DynamicExtension::CodecInfo {
+            start_timestamp_ms: 0,
+            finish_timestamp_ms: 0,
+        },
+    ];
+    let prefix = fmt.extensions_header_prefix(41, &exts).unwrap();
+    let au = Bytes::from_static(&[0, 0, 0, 1, 0x40, 0x01]);
+    let pkt = TransportPacket::with_prefix(3, Some(prefix), au.clone());
+    assert_eq!(diagnostic_dynamic_index_packet(&pkt), Some(41));
+
+    let q = Arc::new(QueuedVideoQueue::new());
+    let peer = PeerSender::new_managed(
+        mpsc::channel(1).0,
+        q.clone(),
+        "test".into(),
+        Arc::new(Mutex::new(None)),
+        watch::channel(0).1,
+    );
+    let obs = DesktopEncoderObservation::new(fmt);
+    let sender = peer.observing_desktop_encoder(obs.clone());
+    assert!(sender.try_send_desktop_frame_prefixed(3, Some(prefix), au.clone(), true, 60));
+    assert_eq!(sender.desktop_start_index(), 42);
+    assert_eq!(peer.video_counts(3), (1, (prefix.len() + au.len()) as u64));
+
+    // Byte budget accounting must include prefix bytes.
+    // Keep the front item <= MAX_PER_CHANNEL_VIDEO_BYTES / 2 so byte_limit stays
+    // MAX_PER_CHANNEL_VIDEO_BYTES (rather than expanding to MAX_KEYFRAME_BYTES).
+    let half = MAX_PER_CHANNEL_VIDEO_BYTES / 2;
+    assert!(q.push_desktop_frame(
+        TransportPacket::new(4, Bytes::from(vec![0u8; half - 64])),
+        false,
+        Some(60),
+        false,
+    ));
+    let big_prefix = PacketPrefix::from_slice(&[0xAA; 64]).unwrap();
+    assert!(q.push_desktop_frame(
+        TransportPacket::with_prefix(4, Some(big_prefix), Bytes::from(vec![0u8; half])),
+        false,
+        Some(60),
+        false,
+    ));
+    // Total is already MAX_PER_CHANNEL_VIDEO_BYTES; even a 1-byte follow-up P-frame
+    // must be rejected because prefix bytes were counted.
+    assert!(!q.push_desktop_frame(
+        TransportPacket::new(4, Bytes::from_static(b"x")),
+        false,
+        Some(60),
+        false,
+    ));
+    let (_, purged_bytes, _) = q.purge_all();
+    assert_eq!(purged_bytes, (prefix.len() + au.len()) + MAX_PER_CHANNEL_VIDEO_BYTES);
+}
+
 #[test]
 fn tcp_info_congestion_heuristic_detects_retrans_and_saturation() {
     let base = TcpInfoSnapshot {
@@ -468,10 +609,7 @@ fn tcp_info_congestion_heuristic_detects_retrans_and_saturation() {
 #[test]
 fn fresh_idr_is_never_rejected_and_supersedes_queued_frames() {
     let q = QueuedVideoQueue::new();
-    let pkt = |b: u8| TransportPacket {
-        channel: 9,
-        payload: Bytes::from(vec![b; 512]),
-    };
+    let pkt = |b: u8| TransportPacket::new(9, Bytes::from(vec![b; 512]));
 
     // Fill the per-channel queue to its limit: an IDR encoded now must still be accepted,
     // otherwise the decoder never resyncs and the stream freezes until the next GOP.
@@ -507,10 +645,7 @@ fn fresh_idr_is_never_rejected_and_supersedes_queued_frames() {
 #[test]
 fn dropped_popped_frame_gates_only_its_channel_even_when_empty() {
     let q = QueuedVideoQueue::new();
-    let pkt = |channel| TransportPacket {
-        channel,
-        payload: Bytes::from_static(b"frame"),
-    };
+    let pkt = |channel| TransportPacket::new(channel, Bytes::from_static(b"frame"));
     assert!(q.push_frame(pkt(3), true));
     assert!(q.push_frame(pkt(4), true));
     assert_eq!(q.try_pop().unwrap().pkt.channel, 3);
@@ -526,7 +661,7 @@ fn dropped_popped_frame_gates_only_its_channel_even_when_empty() {
 fn dropped_desktop_frame_preserves_a_new_recovery_gop() {
     for native in [false, true] {
         let q = QueuedVideoQueue::new();
-        let pkt = |payload: &'static [u8]| TransportPacket { channel: 3, payload: Bytes::from_static(payload) };
+        let pkt = |payload: &'static [u8]| TransportPacket::new(3, Bytes::from_static(payload));
         assert!(q.push_desktop_frame(pkt(b"initial IDR"), true, Some(90), native));
         assert!(q.try_pop().unwrap().is_keyframe);
         assert!(q.push_desktop_frame(pkt(b"expired P"), false, Some(90), native));
@@ -544,7 +679,7 @@ fn dropped_desktop_frame_preserves_a_new_recovery_gop() {
 #[test]
 fn native_desktop_congestion_preserves_reference_prefix_and_other_displays() {
     let q = QueuedVideoQueue::new();
-    let pkt = |channel| TransportPacket { channel, payload: Bytes::from_static(b"frame") };
+    let pkt = |channel| TransportPacket::new(channel, Bytes::from_static(b"frame"));
     assert!(q.push_desktop_frame(pkt(3), true, Some(90), true));
     assert!(q.try_pop().unwrap().is_keyframe);
     assert!(q.push_desktop_frame(pkt(3), false, Some(90), true));
@@ -566,7 +701,7 @@ fn native_desktop_congestion_preserves_reference_prefix_and_other_displays() {
 #[test]
 fn desktop_queue_absorbs_short_bursts_and_keeps_decodable_prefix() {
     let q = QueuedVideoQueue::new();
-    let pkt = |channel| TransportPacket { channel, payload: Bytes::from_static(b"frame") };
+    let pkt = |channel| TransportPacket::new(channel, Bytes::from_static(b"frame"));
     assert!(q.push_desktop_frame(pkt(3), true, Some(90), false));
     for _ in 0..3 { assert!(q.push_desktop_frame(pkt(3), false, Some(90), false)); }
     assert!(!q.push_desktop_frame(pkt(3), false, Some(90), false));
@@ -589,7 +724,7 @@ fn desktop_queue_absorbs_short_bursts_and_keeps_decodable_prefix() {
 fn desktop_periodic_idr_preserves_fresh_prefix_and_recovers_after_loss() {
     for native in [false, true] {
         let q = QueuedVideoQueue::new();
-        let pkt = |v| TransportPacket { channel: 3, payload: Bytes::from(vec![v]) };
+        let pkt = |v| TransportPacket::new(3, Bytes::from(vec![v]));
         assert!(q.push_desktop_frame(pkt(1), true, Some(60), native));
         assert!(q.try_pop().unwrap().is_keyframe);
         assert!(q.push_desktop_frame(pkt(2), false, Some(60), native));
@@ -619,7 +754,7 @@ fn desktop_periodic_idr_preserves_fresh_prefix_and_recovers_after_loss() {
 async fn video_wait_is_cancel_safe_and_does_not_remove_frame() {
     let q = QueuedVideoQueue::new();
     assert!(tokio::time::timeout(Duration::from_millis(5), q.wait_pending()).await.is_err());
-    assert!(q.push_frame(TransportPacket { channel: 7, payload: Bytes::from_static(b"video") }, true));
+    assert!(q.push_frame(TransportPacket::new(7, Bytes::from_static(b"video")), true));
     assert!(q.wait_pending().await);
     assert!(q.wait_pending().await);
     assert_eq!(q.try_pop().unwrap().pkt.payload.as_ref(), b"video");
@@ -676,7 +811,7 @@ fn desktop_frame_expiry_tracks_refresh_rate() {
     assert_eq!(desktop_frame_age(120), Duration::from_micros(25_000));
     assert_eq!(desktop_frame_age(165), Duration::from_micros(25_000));
     let q = QueuedVideoQueue::new();
-    let pkt = TransportPacket { channel: 3, payload: Bytes::from_static(b"frame") };
+    let pkt = TransportPacket::new(3, Bytes::from_static(b"frame"));
     assert!(q.push_desktop_frame(pkt, false, Some(90), false));
     {
         let mut g = q.inner.lock().unwrap();
@@ -746,7 +881,7 @@ fn stereo_split_policy_only_preempts_when_audio_active_and_large_or_backed_up() 
 fn desktop_drain_isolated_by_channel() {
     let q = QueuedVideoQueue::new();
     for channel in [3, 4] {
-        assert!(q.push_frame(TransportPacket { channel, payload: Bytes::from_static(b"idr") }, true));
+        assert!(q.push_frame(TransportPacket::new(channel, Bytes::from_static(b"idr")), true));
         assert!(!q.wait_drained(channel, Duration::ZERO));
     }
     {
@@ -762,7 +897,7 @@ fn desktop_drain_isolated_by_channel() {
 fn desktop_drain_handles_pop_purge_reset_and_timeout() {
     let q = QueuedVideoQueue::new();
     for action in 0..4 {
-        assert!(q.push_frame(TransportPacket { channel: 3, payload: Bytes::from_static(b"idr") }, true));
+        assert!(q.push_frame(TransportPacket::new(3, Bytes::from_static(b"idr")), true));
         assert!(q.wait_drained(4, Duration::ZERO));
         assert!(!q.wait_drained(3, Duration::ZERO));
         std::thread::scope(|scope| {
@@ -784,18 +919,12 @@ fn queued_video_queue_purge_all_and_keyframe_gating() {
     let q = QueuedVideoQueue::new();
     // Send initial IDR on channel 3
     assert!(q.push_frame(
-        TransportPacket {
-            channel: 3,
-            payload: Bytes::from(vec![0u8; 1024]),
-        },
+        TransportPacket::new(3, Bytes::from(vec![0u8; 1024])),
         true
     ));
     for i in 1..4u8 {
         assert!(q.push_frame(
-            TransportPacket {
-                channel: 3,
-                payload: Bytes::from(vec![i; 1024]),
-            },
+            TransportPacket::new(3, Bytes::from(vec![i; 1024])),
             false
         ));
     }
@@ -806,59 +935,38 @@ fn queued_video_queue_purge_all_and_keyframe_gating() {
 
     // Orphaned P-frame after purge is dropped until IDR arrives
     assert!(!q.push_frame(
-        TransportPacket {
-            channel: 3,
-            payload: Bytes::from(vec![9u8; 512]),
-        },
+        TransportPacket::new(3, Bytes::from(vec![9u8; 512])),
         false
     ));
     // Next IDR unlocks channel
     assert!(q.push_frame(
-        TransportPacket {
-            channel: 3,
-            payload: Bytes::from(vec![7u8; 512]),
-        },
+        TransportPacket::new(3, Bytes::from(vec![7u8; 512])),
         true
     ));
     assert!(q.try_pop().is_some());
 
     // Fill channel 4 past MAX_PER_CHANNEL_VIDEO_PACKETS with P-frames -> overflow gates channel
     assert!(q.push_frame(
-        TransportPacket {
-            channel: 4,
-            payload: Bytes::from(vec![1u8; 256]),
-        },
+        TransportPacket::new(4, Bytes::from(vec![1u8; 256])),
         true
     ));
     for _ in 0..(MAX_PER_CHANNEL_VIDEO_PACKETS - 1) {
         assert!(q.push_frame(
-            TransportPacket {
-                channel: 4,
-                payload: Bytes::from(vec![2u8; 256]),
-            },
+            TransportPacket::new(4, Bytes::from(vec![2u8; 256])),
             false
         ));
     }
     assert!(!q.push_frame(
-        TransportPacket {
-            channel: 4,
-            payload: Bytes::from(vec![3u8; 256]),
-        },
+        TransportPacket::new(4, Bytes::from(vec![3u8; 256])),
         false
     ));
     assert!(q.take_overflowed());
     assert!(!q.push_frame(
-        TransportPacket {
-            channel: 4,
-            payload: Bytes::from(vec![4u8; 256]),
-        },
+        TransportPacket::new(4, Bytes::from(vec![4u8; 256])),
         false
     ));
     assert!(q.push_frame(
-        TransportPacket {
-            channel: 4,
-            payload: Bytes::from(vec![5u8; 256]),
-        },
+        TransportPacket::new(4, Bytes::from(vec![5u8; 256])),
         true
     ));
     assert!(q.try_pop().is_some());

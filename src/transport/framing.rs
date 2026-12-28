@@ -196,7 +196,7 @@ impl PacketDecoder {
         }
         self.buf.advance(5);
         let payload = self.buf.split_to(len).freeze();
-        Ok(Some(TransportPacket { channel, payload }))
+        Ok(Some(TransportPacket::new(channel, payload)))
     }
 }
 

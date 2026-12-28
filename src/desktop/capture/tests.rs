@@ -408,6 +408,46 @@ fn borrowed_native_access_unit_matches_owned_packet_for_10x() {
 }
 
 #[test]
+fn desktop_au_parts_and_emit_preserve_au_pointer_without_copy() {
+    let au = Bytes::from_static(&[0, 0, 0, 1, 0x65, 0x88, 0xAB]);
+    for kind in [PackageType::KDynamic, PackageType::KDynamicExtension, PackageType::KRaw] {
+        for legacy_dynamic in [false, true] {
+            let format = VideoPacketFormat { kind, legacy_dynamic };
+            let (prefix, out_au) = package_desktop_au_parts(format, 19, au.clone());
+            assert_eq!(out_au.as_ptr(), au.as_ptr(), "{kind:?} legacy={legacy_dynamic}");
+            assert_eq!(prefix.is_none(), kind == PackageType::KRaw);
+            if let Some(prefix) = prefix {
+                let mut combined = Vec::with_capacity(prefix.len() + out_au.len());
+                combined.extend_from_slice(prefix.as_slice());
+                combined.extend_from_slice(&out_au);
+                if legacy_dynamic && kind != PackageType::KRaw {
+                    assert_eq!(combined, package_desktop_au(format, 19, au.clone()).as_ref());
+                }
+            }
+        }
+    }
+
+    let (tx, mut rx) = mpsc::channel(4);
+    let peer = PeerSender::new(mpsc::channel(1).0, tx, "test".into(), false);
+    let format = VideoPacketFormat { kind: PackageType::KDynamicExtension, legacy_dynamic: true };
+    let (mut index, mut aus, mut sent, mut last, mut wait) = (1, 0, 0, 0, true);
+    emit_desktop_au(
+        au.clone(), VideoCodecType::KH264, 60, format, &mut index,
+        &mut aus, &mut sent, &AtomicU8::new(5), &peer, &mut last,
+        &mut wait, "test", None,
+    );
+    assert_eq!((index, aus, sent), (2, 1, 1));
+    let pkt = rx.try_recv().unwrap();
+    assert_eq!(pkt.channel, 5);
+    assert_eq!(pkt.payload.as_ptr(), au.as_ptr());
+    let expected = package_desktop_au(format, 1, au);
+    let mut actual = Vec::with_capacity(pkt.total_len());
+    actual.extend_from_slice(pkt.prefix_slice());
+    actual.extend_from_slice(&pkt.payload);
+    assert_eq!(actual, expected.as_ref());
+}
+
+#[test]
 fn package_desktop_au_slice_timed_records_encode_ms() {
     use crate::media::dynamic_packet::{DynamicExtension, PicoDynamicHeader, parse_dynamic_extension_packet};
     let au = [0, 0, 0, 1, 0x40, 1];

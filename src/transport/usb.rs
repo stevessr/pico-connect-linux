@@ -73,13 +73,15 @@ fn usb_out_timeout_remaining(oldest_elapsed: Duration, limit: Duration) -> Optio
 
 fn fill_usb_chunk(
     header: &[u8; 5],
+    prefix: &[u8],
     payload: &[u8],
     offset: usize,
     chunk_size: usize,
     out: &mut Vec<u8>,
 ) -> usize {
     out.clear();
-    let total = header.len() + payload.len();
+    let prefix_end = header.len() + prefix.len();
+    let total = prefix_end + payload.len();
     if offset >= total {
         return total;
     }
@@ -91,8 +93,15 @@ fn fill_usb_chunk(
         pos += take;
         rem -= take;
     }
+    if rem > 0 && pos < prefix_end {
+        let pref_off = pos - header.len();
+        let take = rem.min(prefix.len() - pref_off);
+        out.extend_from_slice(&prefix[pref_off..pref_off + take]);
+        pos += take;
+        rem -= take;
+    }
     if rem > 0 {
-        let pay_off = pos - header.len();
+        let pay_off = pos - prefix_end;
         out.extend_from_slice(&payload[pay_off..pay_off + rem]);
         pos += rem;
     }
@@ -357,6 +366,7 @@ fn open_pico_usb_bulk(
         }
         struct ActiveUsbPacket {
             header: [u8; 5],
+            prefix: Option<crate::transport::PacketPrefix>,
             payload: bytes::Bytes,
             offset: usize,
             started: Instant,
@@ -371,16 +381,18 @@ fn open_pico_usb_bulk(
             is_video: bool,
             label: &str,
         ) -> Option<ActiveUsbPacket> {
-            let header = match packet_header(pkt.channel, pkt.payload.len()) {
+            let total_len = pkt.total_len();
+            let header = match packet_header(pkt.channel, total_len) {
                 Ok(h) => h,
                 Err(e) => {
                     warn!(device = %label, err = %e, "{}", crate::i18n::tr("USB encode error", "USB 编码错误"));
                     return None;
                 }
             };
-            let wire_len = header.len() + pkt.payload.len();
+            let wire_len = header.len() + total_len;
             Some(ActiveUsbPacket {
                 header,
+                prefix: pkt.prefix,
                 payload: pkt.payload,
                 offset: 0,
                 started: Instant::now(),
@@ -429,6 +441,10 @@ fn open_pico_usb_bulk(
                     .unwrap_or_else(|| Vec::with_capacity(usb_chunk));
                 active.offset = fill_usb_chunk(
                     &active.header,
+                    active
+                        .prefix
+                        .as_ref()
+                        .map_or(&[], crate::transport::PacketPrefix::as_slice),
                     &active.payload,
                     active.offset,
                     usb_chunk,
@@ -880,6 +896,32 @@ mod tests {
     use bytes::BytesMut;
 
     #[test]
+    fn fill_usb_chunk_matches_encode_packet_with_prefix() {
+        let prefix: Vec<u8> = (0..57).map(|i| (i * 17 % 251) as u8).collect();
+        for chunk_size in [1usize, 3, 5, 6, 7, 13, 30, 57, 61, 62, 63, USB_BULK_CHUNK, USB_BULK_CHUNK_SS] {
+            for len in [0usize, 1, 7, 123, chunk_size.saturating_sub(5), 2048] {
+                let payload: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+                let mut full = Vec::with_capacity(prefix.len() + payload.len());
+                full.extend_from_slice(&prefix);
+                full.extend_from_slice(&payload);
+                let mut expected = BytesMut::new();
+                super::super::framing::encode_packet(7, &full, &mut expected).unwrap();
+
+                let header = packet_header(7, full.len()).unwrap();
+                let mut got = Vec::new();
+                let mut buf = Vec::with_capacity(chunk_size);
+                let mut off = 0;
+                while off < expected.len() {
+                    off = fill_usb_chunk(&header, &prefix, &payload, off, chunk_size, &mut buf);
+                    assert!(!buf.is_empty() && buf.len() <= chunk_size);
+                    got.extend_from_slice(&buf);
+                }
+                assert_eq!(got, expected.as_ref(), "mismatch for chunk={chunk_size} len={len}");
+            }
+        }
+    }
+
+    #[test]
     fn fill_usb_chunk_matches_encode_packet() {
         for chunk_size in [USB_BULK_CHUNK, USB_BULK_CHUNK_SS] {
             for len in [
@@ -899,7 +941,7 @@ mod tests {
                 let mut buf = Vec::with_capacity(chunk_size);
                 let mut off = 0;
                 while off < expected.len() {
-                    off = fill_usb_chunk(&header, &payload, off, chunk_size, &mut buf);
+                    off = fill_usb_chunk(&header, &[], &payload, off, chunk_size, &mut buf);
                     assert!(!buf.is_empty() && buf.len() <= chunk_size);
                     got.extend_from_slice(&buf);
                 }

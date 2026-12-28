@@ -26,7 +26,7 @@ impl QueuedVideoPacket {
     }
 
     pub(super) fn payload_bytes(&self) -> usize {
-        self.pkt.payload.len() + self.mate.as_ref().map_or(0, |mate| mate.payload.len())
+        self.pkt.total_len() + self.mate.as_ref().map_or(0, TransportPacket::total_len)
     }
 }
 
@@ -105,7 +105,7 @@ fn stereo_fits_per_eye(state: &ChannelVideoState, incoming: [usize; 2]) -> bool 
     // At most four pending pairs. Apply the original independent per-eye
     // budgets without keeping duplicate counters or separate eye queues.
     let sizes = |item: &QueuedVideoPacket| {
-        [item.pkt.payload.len(), item.mate.as_ref().map_or(0, |mate| mate.payload.len())]
+        [item.pkt.total_len(), item.mate.as_ref().map_or(0, TransportPacket::total_len)]
     };
     let head = state.items.front().map_or([0; 2], sizes);
     let mut totals = incoming;
@@ -187,7 +187,7 @@ impl QueuedVideoQueue {
         st.keyframe_gated = true;
         st.native_desktop = false;
         st.desktop = false;
-        let sizes = [left.payload.len(), right.payload.len()];
+        let sizes = [left.total_len(), right.total_len()];
         let accepted = if keyframe {
             sizes.iter().all(|&bytes| bytes <= MAX_KEYFRAME_BYTES)
         } else {
@@ -234,7 +234,7 @@ impl QueuedVideoQueue {
             return false;
         }
         let ch = pkt.channel;
-        let sz = pkt.payload.len();
+        let sz = pkt.total_len();
         let now = Instant::now();
         let mut g = self.inner.lock().unwrap();
         if g.stereo_channels.is_some_and(|pair| pair.contains(&ch)) {
@@ -296,7 +296,7 @@ impl QueuedVideoQueue {
         let byte_limit = if state
             .items
             .front()
-            .is_some_and(|q| q.pkt.payload.len() > MAX_PER_CHANNEL_VIDEO_BYTES / 2)
+            .is_some_and(|q| q.pkt.total_len() > MAX_PER_CHANNEL_VIDEO_BYTES / 2)
         {
             MAX_KEYFRAME_BYTES
         } else {

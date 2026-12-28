@@ -37,7 +37,7 @@ mod direct_screencopy_tests;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use tracing::debug;
 
 use crate::media::dynamic_packet::{
@@ -48,6 +48,7 @@ use crate::media::encoder::{
 };
 use crate::proto::ps_rpc::package_config::PackageType;
 use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
+use crate::transport::PacketPrefix;
 use crate::transport::tcp::PeerSender;
 
 pub(super) const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -108,10 +109,21 @@ pub fn strip_leading_aud(codec: VideoCodecType, au: Bytes) -> Bytes {
     }
 }
 
+#[cfg(test)]
 pub(super) fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u32, au: Bytes) -> Bytes {
     // Preserve existing zero-copy ownership transfer for Raw fallback encoders.
     if package_type.kind == PackageType::KRaw { return au; }
     package_desktop_au_slice(package_type, frame_index, &au)
+}
+
+/// Build the desktop packet header prefix on the stack while keeping ownership of `au`
+/// intact (zero copy for the encoded access unit). Returns `None` for `KRaw`.
+pub(super) fn package_desktop_au_parts(
+    package_type: VideoPacketFormat,
+    frame_index: u32,
+    au: Bytes,
+) -> (Option<PacketPrefix>, Bytes) {
+    (desktop_au_header_prefix(package_type, frame_index, 0), au)
 }
 
 /// Native NVENC lends its access unit until the next encode. Copy it directly
@@ -120,14 +132,11 @@ pub(super) fn package_desktop_au_slice(package_type: VideoPacketFormat, frame_in
     package_desktop_au_slice_timed(package_type, frame_index, au, 0)
 }
 
-/// Same as [`package_desktop_au_slice`], stamping measured encode duration (`encode_us`)
-/// into the packet header timing stats when non-zero.
-pub(super) fn package_desktop_au_slice_timed(
+fn desktop_au_header_prefix(
     package_type: VideoPacketFormat,
     frame_index: u32,
-    au: &[u8],
     encode_us: u64,
-) -> Bytes {
+) -> Option<PacketPrefix> {
     let encode_ms = if encode_us > 0 {
         encode_us.div_ceil(1000).min(u64::from(u32::MAX))
     } else {
@@ -158,9 +167,9 @@ pub(super) fn package_desktop_au_slice_timed(
                     finish_timestamp_ms: finish_ms,
                 },
             ];
-            package_type.serialize_extensions(frame_index, &exts, au)
+            package_type.extensions_header_prefix(frame_index, &exts)
         }
-        PackageType::KRaw => Bytes::copy_from_slice(au),
+        PackageType::KRaw => None,
         _ => {
             // 10.6.6 headsets (PICO 4 Ultra) compute `(hmd_uptime_ns - timestamp_ns) / 1e6` at
             // `0x20..0x28` and check both `0x28..0x30` stats `>= 1`. Never pass PC Unix epoch
@@ -181,9 +190,28 @@ pub(super) fn package_desktop_au_slice_timed(
                 stat_encode_finish,
                 stat_present_cost: 0,
             };
-            hdr.serialize_versioned(au, package_type.legacy_dynamic)
+            Some(hdr.header_prefix_versioned(package_type.legacy_dynamic))
         }
     }
+}
+
+/// Same as [`package_desktop_au_slice`], stamping measured encode duration (`encode_us`)
+/// into the packet header timing stats when non-zero.
+pub(super) fn package_desktop_au_slice_timed(
+    package_type: VideoPacketFormat,
+    frame_index: u32,
+    au: &[u8],
+    encode_us: u64,
+) -> Bytes {
+    if package_type.kind == PackageType::KRaw {
+        return Bytes::copy_from_slice(au);
+    }
+    let prefix = desktop_au_header_prefix(package_type, frame_index, encode_us)
+        .expect("desktop header prefix always fits within MAX_PACKET_PREFIX");
+    let mut out = BytesMut::with_capacity(prefix.len() + au.len());
+    out.put_slice(prefix.as_slice());
+    out.put_slice(au);
+    out.freeze()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -225,13 +253,14 @@ pub(super) fn emit_desktop_au(
         return;
     }
     *awaiting_initial_idr = false;
-    let pkt = package_desktop_au(package_type, *frame_index, au);
+    let (prefix, au) = package_desktop_au_parts(package_type, *frame_index, au);
+    let total_bytes = prefix.as_ref().map_or(0, PacketPrefix::len) + au.len();
     if sender.benchmark_origin.is_none() && *frames_sent == 0
         && let Some(msg) = first_tx_msg
     {
-        debug!(display = %display_id, channel = ch, bytes = pkt.len(), "{msg}");
+        debug!(display = %display_id, channel = ch, bytes = total_bytes, "{msg}");
     }
-    let accepted = sender.try_send_desktop_frame(ch, pkt, is_kf, fps);
+    let accepted = sender.try_send_desktop_frame_prefixed(ch, prefix, au, is_kf, fps);
     *frame_index = frame_index.wrapping_add(1);
     if accepted {
         *frames_sent += 1;

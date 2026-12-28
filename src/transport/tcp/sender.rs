@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::{QueuedVideoQueue, VideoNetworkFeedback, desktop_low_buffer};
 use crate::transport::{
-    CHANNEL_RPC_MAIN, TransportPacket,
+    CHANNEL_RPC_MAIN, PacketPrefix, TransportPacket,
     speaker::{PriorityReceiver, SpeakerQueue},
 };
 
@@ -417,7 +417,7 @@ impl PeerSender {
     /// Send a packet reliably on the high-priority control/RPC queue.
     pub async fn send(&self, channel: u8, payload: Bytes) -> Result<()> {
         self.ctrl_tx
-            .send(TransportPacket { channel, payload })
+            .send(TransportPacket::new(channel, payload))
             .await
             .map_err(|_| anyhow::anyhow!("transport control channel closed"))
     }
@@ -426,7 +426,7 @@ impl PeerSender {
     /// `PeerSession::run` can NEVER deadlock draining `in_rx` if USB/TCP OUT stalls).
     /// Returns `Err` only when the transport is closed; `Ok(false)` if congested.
     pub fn try_send_ctrl(&self, channel: u8, payload: Bytes) -> Result<bool> {
-        match self.ctrl_tx.try_send(TransportPacket { channel, payload }) {
+        match self.ctrl_tx.try_send(TransportPacket::new(channel, payload)) {
             Ok(()) => Ok(true),
             Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
             Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -479,7 +479,7 @@ impl PeerSender {
             return Ok(false);
         }
         if let Some(q) = &self.speaker {
-            return Ok(q.push(epoch, TransportPacket { channel, payload }));
+            return Ok(q.push(epoch, TransportPacket::new(channel, payload)));
         }
         if self.ctrl_tx.capacity() < 240 {
             return Ok(false);
@@ -489,7 +489,7 @@ impl PeerSender {
 
     /// Debug aid: with `PICO_DUMP_VIDEO_DIR` set, append the first packets of each video channel to
     /// `<dir>/ch<N>.bin` so the exact bytes a headset receives can be inspected offline.
-    pub(super) fn dump_video_packet(channel: u8, payload: &[u8]) {
+    pub(super) fn dump_video_packet(channel: u8, prefix: &[u8], payload: &[u8]) {
         use std::io::Write;
         use std::sync::OnceLock;
         static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
@@ -516,7 +516,11 @@ impl PeerSender {
             Ok(f) => f,
             Err(_) => return,
         };
-        let _ = f.write_all(&(payload.len() as u32).to_be_bytes());
+        let total = prefix.len() + payload.len();
+        let _ = f.write_all(&(total as u32).to_be_bytes());
+        if !prefix.is_empty() {
+            let _ = f.write_all(prefix);
+        }
         let _ = f.write_all(payload);
     }
 
@@ -538,43 +542,78 @@ impl PeerSender {
 
     /// Non-blocking send on the small bounded video queue (drops stale frame under congestion).
     pub fn try_send_video(&self, channel: u8, payload: Bytes) -> bool {
-        Self::dump_video_packet(channel, &payload);
-        let len = payload.len();
+        self.try_send_video_prefixed(channel, None, payload)
+    }
+
+    /// Non-blocking send on the small bounded video queue with an optional stack prefix
+    /// prepended on the wire without copying `payload`.
+    pub(crate) fn try_send_video_prefixed(
+        &self,
+        channel: u8,
+        prefix: Option<PacketPrefix>,
+        payload: Bytes,
+    ) -> bool {
+        let pkt = TransportPacket::with_prefix(channel, prefix, payload);
+        Self::dump_video_packet(channel, pkt.prefix_slice(), &pkt.payload);
+        let len = pkt.total_len();
         let accepted = match &self.video_tx {
             VideoTx::Usb(tx) => {
                 let ok = tx.try_send(UsbVideo {
-                    packet: TransportPacket { channel, payload }, desktop: None,
+                    packet: pkt, desktop: None,
                 }).is_ok();
                 if !ok && let Some(fb) = &self.usb_feedback {
                     fb.record_video_drop();
                 }
                 ok
             }
-            VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
-            VideoTx::Managed(q) => q.push(TransportPacket { channel, payload }),
+            VideoTx::Mpsc(tx) => tx.try_send(pkt).is_ok(),
+            VideoTx::Managed(q) => q.push(pkt),
         };
         self.account_video(channel, len, accepted)
     }
 
     /// Desktop-specific low-buffer path; VR and generic video retain their queue policy.
     pub fn try_send_desktop_frame(&self, channel: u8, payload: Bytes, is_keyframe: bool, fps: u32) -> bool {
-        self.send_desktop_frame(channel, payload, is_keyframe, fps, false)
+        self.send_desktop_frame(channel, None, payload, is_keyframe, fps, false)
+    }
+
+    /// Desktop-specific low-buffer path with an optional stack prefix prepended on the wire
+    /// without copying `payload`.
+    pub(crate) fn try_send_desktop_frame_prefixed(
+        &self,
+        channel: u8,
+        prefix: Option<PacketPrefix>,
+        payload: Bytes,
+        is_keyframe: bool,
+        fps: u32,
+    ) -> bool {
+        self.send_desktop_frame(channel, prefix, payload, is_keyframe, fps, false)
     }
 
     pub(crate) fn try_send_native_desktop_frame(&self, channel: u8, payload: Bytes, is_keyframe: bool, fps: u32) -> bool {
-        self.send_desktop_frame(channel, payload, is_keyframe, fps, true)
+        self.send_desktop_frame(channel, None, payload, is_keyframe, fps, true)
     }
 
-    fn send_desktop_frame(&self, channel: u8, payload: Bytes, is_keyframe: bool, fps: u32, native: bool) -> bool {
+    fn send_desktop_frame(
+        &self,
+        channel: u8,
+        prefix: Option<PacketPrefix>,
+        payload: Bytes,
+        is_keyframe: bool,
+        fps: u32,
+        native: bool,
+    ) -> bool {
+        let pkt = TransportPacket::with_prefix(channel, prefix, payload);
+        let len = pkt.total_len();
         if self.benchmark_origin.is_some() {
             // Count complete encoded access units, then discard immediately.
             // In particular never honor PICO_DUMP_VIDEO_DIR for local samples.
-            return self.account_video(channel, payload.len(), true);
+            return self.account_video(channel, len, true);
         }
         if channel == 0 { return false; }
         // Keep optional packet dumping outside the handover lock. Lock order
         // is always generation -> managed queue, never the reverse.
-        Self::dump_video_packet(channel, &payload);
+        Self::dump_video_packet(channel, pkt.prefix_slice(), &pkt.payload);
         let mut gate = self.desktop_observation.as_ref().map(|o| o.0.lock().unwrap());
         let mut next_index = None;
         if let Some(state) = gate.as_ref() {
@@ -586,15 +625,14 @@ impl PeerSender {
             if state.next_index.is_some() {
                 // Dynamic and DynamicExtension both start with a BE32 frame
                 // index. Track admissions, not async encoder submissions.
-                let Some(header) = payload.first_chunk::<4>() else { return false; };
-                next_index = Some(u32::from_be_bytes(*header).wrapping_add(1));
+                let Some(header) = pkt.first_4_bytes() else { return false; };
+                next_index = Some(u32::from_be_bytes(header).wrapping_add(1));
             }
         }
-        let len = payload.len();
         let accepted = match &self.video_tx {
             VideoTx::Usb(tx) => {
                 let ok = tx.try_send(UsbVideo {
-                    packet: TransportPacket { channel, payload },
+                    packet: pkt,
                     desktop: self.desktop_observation.clone().zip(gate.as_ref().map(|state| state.attempt)),
                 }).is_ok();
                 if !ok && let Some(fb) = &self.usb_feedback {
@@ -602,9 +640,9 @@ impl PeerSender {
                 }
                 ok
             }
-            VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
+            VideoTx::Mpsc(tx) => tx.try_send(pkt).is_ok(),
             VideoTx::Managed(q) => q.push_desktop_frame(
-                TransportPacket { channel, payload }, is_keyframe, desktop_low_buffer().then_some(fps), native,
+                pkt, is_keyframe, desktop_low_buffer().then_some(fps), native,
             ),
         };
         if accepted && let Some(state) = gate.as_mut() {
@@ -631,12 +669,12 @@ impl PeerSender {
     pub(crate) fn try_send_stereo_pair(
         &self, left: (u8, Bytes), right: (u8, Bytes), keyframe: bool, fps: u32,
     ) -> bool {
-        let pair = [TransportPacket {channel: left.0, payload: left.1}, TransportPacket {channel: right.0, payload: right.1}];
+        let pair = [TransportPacket::new(left.0, left.1), TransportPacket::new(right.0, right.1)];
         if pair[0].channel == 0 || pair[1].channel == 0 || pair[0].channel == pair[1].channel {
             return false;
         }
-        for pkt in &pair { Self::dump_video_packet(pkt.channel, &pkt.payload); }
-        let sizes = [(pair[0].channel, pair[0].payload.len()), (pair[1].channel, pair[1].payload.len())];
+        for pkt in &pair { Self::dump_video_packet(pkt.channel, pkt.prefix_slice(), &pkt.payload); }
+        let sizes = [(pair[0].channel, pair[0].total_len()), (pair[1].channel, pair[1].total_len())];
         let accepted = match &self.video_tx {
             VideoTx::Managed(q) => q.push_stereo_pair(pair, keyframe, fps),
             VideoTx::Usb(tx) => match tx.try_reserve_many(2) {
@@ -670,20 +708,21 @@ impl PeerSender {
     /// On TCP managed queues, once a channel overflows or is purged, orphaned P-frames are
     /// dropped until `is_keyframe == true` arrives so decoders do not stall waiting for the GOP.
     pub fn try_send_video_frame(&self, channel: u8, payload: Bytes, is_keyframe: bool) -> bool {
-        Self::dump_video_packet(channel, &payload);
-        let len = payload.len();
+        let pkt = TransportPacket::new(channel, payload);
+        Self::dump_video_packet(channel, pkt.prefix_slice(), &pkt.payload);
+        let len = pkt.total_len();
         let accepted = match &self.video_tx {
             VideoTx::Usb(tx) => {
                 let ok = tx.try_send(UsbVideo {
-                    packet: TransportPacket { channel, payload }, desktop: None,
+                    packet: pkt, desktop: None,
                 }).is_ok();
                 if !ok && let Some(fb) = &self.usb_feedback {
                     fb.record_video_drop();
                 }
                 ok
             }
-            VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
-            VideoTx::Managed(q) => q.push_frame(TransportPacket { channel, payload }, is_keyframe),
+            VideoTx::Mpsc(tx) => tx.try_send(pkt).is_ok(),
+            VideoTx::Managed(q) => q.push_frame(pkt, is_keyframe),
         };
         self.account_video(channel, len, accepted)
     }

@@ -29,6 +29,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use thiserror::Error;
 
 use crate::proto::ps_rpc::package_config::PackageType;
+use crate::transport::{MAX_PACKET_PREFIX, PacketPrefix};
 
 /// Both generations advertise kDynamic, but 10.6.6 starts the encoded
 /// access unit at byte 48, not 60. Keep negotiation and serialization paired.
@@ -53,25 +54,31 @@ impl VideoPacketFormat {
         self.kind
     }
 
-    pub fn serialize_dynamic(self, hdr: &PicoDynamicHeader, au: &[u8]) -> Bytes {
+    pub fn dynamic_header_prefix(self, hdr: &PicoDynamicHeader) -> PacketPrefix {
         if !self.legacy_dynamic || self.kind != PackageType::KDynamic {
-            return hdr.serialize(au);
+            return hdr.header_prefix_versioned(false);
         }
         // 10.6.6 VideoReceiverDynamic skips exactly 0x30 bytes. No gaze or present cost.
         // `[0x20..0x28]` is the pose time on the headset's monotonic clock: it computes
         // `(uptime - timestamp) / 1e6`, so a PC Unix-epoch time makes every frame look expired.
         // The two stats (render and encode time, ms) must be at least 1.
-        let timestamp_ns = if (1..1_000_000_000_000_000_000).contains(&hdr.timestamp_ns) {
-            hdr.timestamp_ns
-        } else {
-            0
+        let normalized = PicoDynamicHeader {
+            timestamp_ns: if (1..1_000_000_000_000_000_000).contains(&hdr.timestamp_ns) {
+                hdr.timestamp_ns
+            } else {
+                0
+            },
+            stat_encode_start: hdr.stat_encode_start.max(1),
+            stat_encode_finish: hdr.stat_encode_finish.max(1),
+            ..*hdr
         };
-        let mut buf = BytesMut::with_capacity(LEGACY_DYNAMIC_HEADER_SIZE + au.len());
-        hdr.write_frame_pose(&mut buf);
-        buf.put_i64(timestamp_ns);
-        buf.put_u32(hdr.stat_encode_start.max(1));
-        buf.put_u32(hdr.stat_encode_finish.max(1));
-        debug_assert_eq!(buf.len(), LEGACY_DYNAMIC_HEADER_SIZE);
+        normalized.header_prefix_versioned(true)
+    }
+
+    pub fn serialize_dynamic(self, hdr: &PicoDynamicHeader, au: &[u8]) -> Bytes {
+        let prefix = self.dynamic_header_prefix(hdr);
+        let mut buf = BytesMut::with_capacity(prefix.len() + au.len());
+        buf.put_slice(prefix.as_slice());
         buf.put_slice(au);
         buf.freeze()
     }
@@ -80,6 +87,16 @@ impl VideoPacketFormat {
     /// No unverified gaze, depth or compositing data is sent on that profile.
     pub fn serialize_extensions(self, frame_index: u32, extensions: &[DynamicExtension], encoded_frame: &[u8]) -> Bytes {
         serialize_extensions_filtered(frame_index, extensions, encoded_frame, self.legacy_dynamic)
+    }
+
+    /// Build a stack-allocated `PICODynamicExtensionPacket` header + filtered TLVs.
+    /// Returns `None` if the encoded header exceeds [`MAX_PACKET_PREFIX`].
+    pub fn extensions_header_prefix(
+        self,
+        frame_index: u32,
+        extensions: &[DynamicExtension],
+    ) -> Option<PacketPrefix> {
+        extensions_header_prefix_filtered(frame_index, extensions, self.legacy_dynamic)
     }
 
     /// Write the `PICODynamicExtensionPacket` header + filtered TLVs into a new
@@ -187,7 +204,7 @@ impl PicoDynamicHeader {
         }
     }
 
-    fn write_frame_pose(&self, buf: &mut BytesMut) {
+    fn write_frame_pose<B: BufMut>(&self, buf: &mut B) {
         buf.put_u32(self.frame_index);
         for &v in &self.pose.orientation {
             buf.put_f32_le(v);
@@ -197,8 +214,7 @@ impl PicoDynamicHeader {
         }
     }
 
-    pub fn write_header_versioned(&self, buf: &mut BytesMut, legacy: bool) {
-        let start = buf.len();
+    fn write_header_versioned_to<B: BufMut>(&self, buf: &mut B, legacy: bool) {
         self.write_frame_pose(buf);
         if !legacy {
             buf.put_f32_le(self.gaze_x);
@@ -216,7 +232,23 @@ impl PicoDynamicHeader {
         if !legacy {
             buf.put_u32(self.stat_present_cost);
         }
+    }
+
+    pub fn write_header_versioned(&self, buf: &mut BytesMut, legacy: bool) {
+        let start = buf.len();
+        self.write_header_versioned_to(buf, legacy);
         debug_assert_eq!(buf.len() - start, Self::header_size(legacy));
+    }
+
+    pub fn header_prefix_versioned(&self, legacy: bool) -> PacketPrefix {
+        let size = Self::header_size(legacy);
+        PacketPrefix::build(|buf| {
+            let mut cur = &mut buf[..size];
+            self.write_header_versioned_to(&mut cur, legacy);
+            debug_assert!(cur.is_empty());
+            Some(size)
+        })
+        .expect("dynamic header always fits within MAX_PACKET_PREFIX")
     }
 
     pub fn serialize(&self, encoded_frame: &[u8]) -> Bytes {
@@ -308,7 +340,7 @@ pub enum DynamicExtension {
 }
 
 impl DynamicExtension {
-    fn write_tlv(&self, out: &mut BytesMut) {
+    fn write_tlv_to<B: BufMut>(&self, out: &mut B) {
         match self {
             DynamicExtension::LayerInfo(pose) => {
                 out.put_u16(VideoFrameExtensionType::LayerInfo as u16);
@@ -364,18 +396,23 @@ pub fn serialize_dynamic_extension_packet(
     serialize_extensions_filtered(frame_index, extensions, encoded_frame, false)
 }
 
-fn write_extensions_header_filtered_into(
-    out: &mut BytesMut,
-    frame_index: u32,
+fn selected_extensions(
     extensions: &[DynamicExtension],
-    payload_len: usize,
     sdk_1067: bool,
-) {
-    let selected = extensions.iter().filter(|ext| !sdk_1067 || matches!(ext,
-        DynamicExtension::LayerInfo(_) | DynamicExtension::TimeStatics { .. } | DynamicExtension::CodecInfo { .. }
-    )).take(u8::MAX as usize);
-    // Exact reservation avoids growth when large raw extensions are present.
-    let (count, size) = selected.clone().fold((0usize, 5usize), |(count, size), ext| {
+) -> impl Iterator<Item = &DynamicExtension> + Clone {
+    extensions.iter().filter(move |ext| {
+        !sdk_1067
+            || matches!(
+                ext,
+                DynamicExtension::LayerInfo(_)
+                    | DynamicExtension::TimeStatics { .. }
+                    | DynamicExtension::CodecInfo { .. }
+            )
+    }).take(u8::MAX as usize)
+}
+
+fn extensions_header_size(extensions: &[DynamicExtension], sdk_1067: bool) -> (usize, usize) {
+    selected_extensions(extensions, sdk_1067).fold((0usize, 5usize), |(count, size), ext| {
         let len = match ext {
             DynamicExtension::LayerInfo(_) => 28,
             DynamicExtension::TimeStatics { .. } => 24,
@@ -383,16 +420,48 @@ fn write_extensions_header_filtered_into(
             DynamicExtension::GazePoint2D { .. } => 8,
             DynamicExtension::Raw { data, .. } => data.len(),
         };
-        (count + 1, size + 6 + len)
-    });
+        (count + 1, size.saturating_add(6).saturating_add(len))
+    })
+}
+
+fn extensions_header_prefix_filtered(
+    frame_index: u32,
+    extensions: &[DynamicExtension],
+    sdk_1067: bool,
+) -> Option<PacketPrefix> {
+    let (count, size) = extensions_header_size(extensions, sdk_1067);
+    if size > MAX_PACKET_PREFIX {
+        return None;
+    }
+    PacketPrefix::build(|buf| {
+        let mut cur = &mut buf[..size];
+        cur.put_u32(frame_index);
+        cur.put_u8(count as u8);
+        for ext in selected_extensions(extensions, sdk_1067) {
+            ext.write_tlv_to(&mut cur);
+        }
+        debug_assert!(cur.is_empty());
+        Some(size)
+    })
+}
+
+fn write_extensions_header_filtered_into(
+    out: &mut BytesMut,
+    frame_index: u32,
+    extensions: &[DynamicExtension],
+    payload_len: usize,
+    sdk_1067: bool,
+) {
+    // Exact reservation avoids growth when large raw extensions are present.
+    let (count, size) = extensions_header_size(extensions, sdk_1067);
     let need = size + payload_len;
     if out.capacity() - out.len() < need {
         out.reserve(need);
     }
     out.put_u32(frame_index);
     out.put_u8(count as u8);
-    for ext in selected {
-        ext.write_tlv(out);
+    for ext in selected_extensions(extensions, sdk_1067) {
+        ext.write_tlv_to(out);
     }
 }
 
@@ -686,5 +755,73 @@ mod tests {
             buf.put_slice(&au);
             assert_eq!(buf.freeze(), fmt.serialize_extensions(0x0A0B_0C0D, &exts, &au));
         }
+    }
+
+    #[test]
+    fn prefix_builders_match_serialize_helpers() {
+        let au = [0, 0, 0, 1, 0x40, 0x01, 0xAA, 0xBB];
+        let header = PicoDynamicHeader {
+            frame_index: 99,
+            pose: PoseHeader {
+                orientation: [0.1, 0.2, 0.3, 0.9],
+                position: [1.0, 2.0, -3.0],
+            },
+            gaze_x: 0.42,
+            gaze_y: 0.67,
+            timestamp_ns: 1_797_000_000_000_000_000,
+            stat_encode_start: 0,
+            stat_encode_finish: 9,
+            stat_present_cost: 2,
+        };
+        for legacy in [false, true] {
+            let prefix = header.header_prefix_versioned(legacy);
+            assert_eq!(prefix.len(), PicoDynamicHeader::header_size(legacy));
+            let mut combined = BytesMut::with_capacity(prefix.len() + au.len());
+            combined.put_slice(prefix.as_slice());
+            combined.put_slice(&au);
+            assert_eq!(combined.freeze(), header.serialize_versioned(&au, legacy));
+
+            let fmt = VideoPacketFormat { kind: PackageType::KDynamic, legacy_dynamic: legacy };
+            let dyn_prefix = fmt.dynamic_header_prefix(&header);
+            let mut combined = BytesMut::with_capacity(dyn_prefix.len() + au.len());
+            combined.put_slice(dyn_prefix.as_slice());
+            combined.put_slice(&au);
+            assert_eq!(combined.freeze(), fmt.serialize_dynamic(&header, &au));
+        }
+
+        let exts = [
+            DynamicExtension::LayerInfo(header.pose),
+            DynamicExtension::TimeStatics {
+                pose_generated_timestamp_ns: 10,
+                capture_start_timestamp_ns: 20,
+                present_time_cost_ns: 30,
+            },
+            DynamicExtension::CodecInfo {
+                start_timestamp_ms: 40,
+                finish_timestamp_ms: 50,
+            },
+            DynamicExtension::GazePoint2D { x: 0.3, y: 0.7 },
+            DynamicExtension::Raw { ext_type: 8, data: vec![1, 2, 3] },
+        ];
+        for legacy_dynamic in [false, true] {
+            let fmt = VideoPacketFormat { kind: PackageType::KDynamicExtension, legacy_dynamic };
+            let prefix = fmt.extensions_header_prefix(0x0A0B_0C0D, &exts).unwrap();
+            let mut combined = BytesMut::with_capacity(prefix.len() + au.len());
+            combined.put_slice(prefix.as_slice());
+            combined.put_slice(&au);
+            assert_eq!(combined.freeze(), fmt.serialize_extensions(0x0A0B_0C0D, &exts, &au));
+        }
+
+        let fmt = VideoPacketFormat { kind: PackageType::KDynamicExtension, legacy_dynamic: false };
+        let exact = [DynamicExtension::Raw {
+            ext_type: 10,
+            data: vec![0x5A; MAX_PACKET_PREFIX - 11],
+        }];
+        assert_eq!(fmt.extensions_header_prefix(1, &exact).unwrap().len(), MAX_PACKET_PREFIX);
+        let oversized = [DynamicExtension::Raw {
+            ext_type: 10,
+            data: vec![0x5A; MAX_PACKET_PREFIX - 10],
+        }];
+        assert!(fmt.extensions_header_prefix(1, &oversized).is_none());
     }
 }

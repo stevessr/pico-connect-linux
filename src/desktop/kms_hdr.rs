@@ -23,13 +23,14 @@ use tracing::{info, warn};
 use super::capture::{
     FramePacing, GdpFrames, NvencEncoder, bt2020_mastering_display_info, die_with_parent,
     gst_element_available, insert_hevc_cll_sei, nvenc_encoder, nvenc_low_latency_props,
-    package_desktop_au, strip_leading_aud,
+    package_desktop_au_parts, strip_leading_aud,
 };
 use super::hdr::{self, DesktopHdr, HEADSET_MAX_CLL, HEADSET_MAX_FALL};
 use crate::media::dynamic_packet::VideoPacketFormat;
 use crate::media::encoder::{VideoEncoderConfig, spawn_stderr_drain};
 use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
 use crate::session::DESKTOP_UNLOCKED_MAX_KBPS;
+use crate::transport::PacketPrefix;
 use crate::transport::tcp::PeerSender;
 
 /// A physical monitor that can be streamed as HDR.
@@ -439,13 +440,13 @@ pub async fn run(
                         } else {
                             au
                         };
-                        let pkt = package_desktop_au(package_type, frame_index, au);
+                        let (prefix, au) = package_desktop_au_parts(package_type, frame_index, au);
                         let ch = video_channel.load(Ordering::Relaxed);
+                        let bytes = prefix.as_ref().map_or(0, PacketPrefix::len) + au.len();
                         if frames == 0 {
-                            info!(display = %display_id, channel = ch, bytes = pkt.len(), "first HDR desktop frame transmitted to HMD");
+                            info!(display = %display_id, channel = ch, bytes, "first HDR desktop frame transmitted to HMD");
                         }
-                        let bytes = pkt.len();
-                        sender.try_send_video(ch, pkt);
+                        sender.try_send_video_prefixed(ch, prefix, au);
                         frame_index = frame_index.wrapping_add(1);
                         frames += 1;
                         pacing.frame(bytes, display_id);
