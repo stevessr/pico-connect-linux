@@ -1,0 +1,364 @@
+use super::*;
+
+#[cfg(test)]
+mod headset_version_tests {
+    use super::*;
+
+    #[test]
+    fn automatic_version_is_per_peer_and_explicit_version_wins() {
+        let mut cfg = ServerConfig::default();
+        assert_eq!(cfg.app_info(Some("PICO 4 Ultra")).app_version_name, "10.6.6");
+        assert_eq!(cfg.app_info(Some("PICO 4")).app_version_name, DEFAULT_APP_VERSION);
+        assert_eq!(cfg.app_info(None).app_version_name, DEFAULT_APP_VERSION);
+        assert_eq!(cfg.media_package(Some("PICO 4 Ultra")).kind, PackageType::KDynamic);
+        assert_eq!(cfg.media_package(None).kind, PackageType::KDynamicExtension);
+        cfg.package_type = PackageType::KRaw;
+        assert_eq!(cfg.media_package(Some("PICO 4 Ultra")).kind, PackageType::KRaw);
+        cfg.app_version_name = Some(DEFAULT_APP_VERSION.to_owned());
+        assert_eq!(cfg.app_info(Some("PICO 4 Ultra")).app_version_name, DEFAULT_APP_VERSION);
+        assert!(cfg.protocol_profile(Some("PICO 4 Ultra")).modern());
+        assert!(cfg.uses_fixed_aadt(Some("PICO 4 Ultra"))); // hardware independent of version
+        cfg.package_type = PackageType::KDynamicExtension;
+        cfg.app_version_name = Some("10.6.7".into());
+        assert_eq!(cfg.media_package(Some("PICO Space Pro")).kind, PackageType::KDynamic);
+        assert!(cfg.media_package(Some("PICO Space Pro")).legacy_dynamic);
+        assert!(!cfg.protocol_profile(Some("PICO Space Pro")).modern());
+        assert_eq!(cfg.protocol_profile(Some("PICO Space Pro")), ProtocolProfile::Sdk1067);
+        assert!(cfg.protocol_profile(Some("PICO Space Pro")).sdk_dynamic_extension());
+        assert!(!ProtocolProfile::from_version("10.6.6").sdk_dynamic_extension());
+    }
+
+    #[test]
+    fn sdk_1067_extension_is_explicit_and_never_enabled_for_1066() {
+        let mut cfg = ServerConfig::default();
+        cfg.app_version_name = Some("10.6.7".into());
+        assert_eq!(cfg.headset_package_type(None), PackageType::KDynamic);
+        cfg.experimental_1067_dynamic_extension = true;
+        assert!(cfg.uses_experimental_1067_extension(None));
+        let format = cfg.media_package(None);
+        assert_eq!(format.kind, PackageType::KDynamicExtension);
+        assert!(format.legacy_dynamic); // still applies all 10.x media capability restrictions
+        cfg.package_type = PackageType::KRaw;
+        assert!(!cfg.uses_experimental_1067_extension(None));
+        assert_eq!(cfg.media_package(None).kind, PackageType::KRaw);
+        cfg.package_type = PackageType::KDynamic;
+        assert_eq!(cfg.media_package(None).kind, PackageType::KDynamic);
+        cfg.package_type = PackageType::KDynamicExtension;
+        cfg.app_version_name = Some("10.6.6".into());
+        assert_eq!(cfg.media_package(None).kind, PackageType::KDynamic);
+        cfg.app_version_name = Some("10.6.7.1".into());
+        assert!(cfg.uses_experimental_1067_extension(None));
+        cfg.app_version_name = Some(DEFAULT_APP_VERSION.into());
+        assert!(!cfg.uses_experimental_1067_extension(None));
+        assert_eq!(cfg.media_package(None).kind, PackageType::KDynamicExtension);
+    }
+
+}
+
+#[test]
+fn render_size_device_name_cache_only_changes_on_normalized_identity() {
+    let mut cached = None;
+    for raw in [None, Some(" PICO 4 Ultra\t"), Some("pico 4 ultra"), Some("A9210"), Some("A9210 "), Some("ßA"), Some("ßa"), None] {
+        let previous = cached.clone();
+        let expected = raw.map(|s| s.trim().to_ascii_lowercase());
+        assert_eq!(update_render_size_device_name(&mut cached, raw), expected != previous);
+        assert_eq!(cached, expected);
+    }
+}
+
+#[test]
+fn sdk_1067_video_codec_config_omits_modern_wire_tags() {
+    let codec = VideoCodecConfig {
+        video_codec_type: VideoCodecType::KH265 as i32,
+        width: 1920,
+        height: 1080,
+        bitrate_kbps: 30_000,
+        fps: 90,
+        slice_enabled: false,
+        gop: 90,
+        bit_depth: VideoBitDepth::K10Bit as i32,
+    };
+    let expected = VideoCodecConfig {
+        gop: 0, bit_depth: 0, ..codec.clone()
+    }.encode_to_vec();
+    for version in ["10.6.6", "10.6.7", "10.6.7.1"] {
+        let legacy = ProtocolProfile::from_version(version).wire_video_codec_config(codec.clone());
+        assert_eq!(legacy.encode_to_vec(), expected);
+        assert_eq!(legacy.gop, 0);
+        assert_eq!(legacy.bit_depth, 0);
+    }
+    let modern = ProtocolProfile::Modern20.wire_video_codec_config(codec.clone());
+    assert_eq!(modern, codec);
+    assert_ne!(modern.encode_to_vec(), expected);
+    assert_eq!(codec.gop, 90);
+}
+
+#[test]
+fn legacy_profile_gates_wire_features_without_erasing_saved_settings() {
+    let mut cfg = ServerConfig::default();
+    cfg.app_version_name = Some("10.6.7".into());
+    cfg.dpvr_mode = true;
+    cfg.bit_depth_10 = true;
+    cfg.pch_enabled = true;
+    cfg.pch_edge_capture = true;
+    cfg.stream_live_gaze = true;
+    // Clipboard sharing is opt-in; explicitly enable it to test legacy gating.
+    assert!(!cfg.desktop_clipboard);
+    cfg.desktop_clipboard = true;
+    let json: serde_json::Value = serde_json::from_str(&cfg.connection_config_json_for(true, Some("swan"))).unwrap();
+    assert_eq!(json["game"]["dpMode"], 0);
+    assert_eq!(json["game"]["bitDepth"], 8);
+    assert_eq!(json["connect"]["autoKmReverseControl"], false);
+    assert_eq!(json["desktop"]["clipboard"], false);
+    assert!(cfg.dpvr_mode && cfg.bit_depth_10 && cfg.pch_enabled && cfg.stream_live_gaze && cfg.desktop_clipboard);
+    let mut runtime = cfg.clone();
+    runtime.restrict_protocol_features(Some("swan"));
+    assert!(!runtime.desktop_clipboard && !runtime.dpvr_mode && !runtime.bit_depth_10 && !runtime.pch_enabled && !runtime.pch_edge_capture && !runtime.stream_live_gaze);
+    cfg.app_version_name = Some(DEFAULT_APP_VERSION.into());
+    let json: serde_json::Value = serde_json::from_str(&cfg.connection_config_json_for(true, Some("swan"))).unwrap();
+    assert_eq!(json["connect"]["autoKmReverseControl"], true);
+    assert_eq!(json["desktop"]["clipboard"], true);
+    assert_ne!(json["game"]["dpMode"], 0);
+}
+
+#[test]
+fn full_config_push_carries_the_live_clipboard_switch() {
+    let (tx, rx) = watch::channel(false);
+    let (ctrl, _) = mpsc::channel(1);
+    let (video, _) = mpsc::channel(1);
+    let sender = PeerSender::new(ctrl, video, "test".into(), false);
+    let mut s = PeerSession::new(ServerConfig::default(), sender, VrTrackingHub::new())
+        .with_clipboard(rx);
+    s.hmd_device_info = Some(DeviceInfo {
+        device_name: "swan".into(),
+        ..Default::default()
+    });
+    let json = r#"{"desktop":{"sharpenRate":0.5,"clipboard":true}}"#;
+    for enabled in [false, true] {
+        tx.send_replace(enabled);
+        let v: serde_json::Value =
+            serde_json::from_str(&s.sanitize_config_json(json.into())).unwrap();
+        assert_eq!(v["desktop"]["clipboard"], enabled);
+        assert_eq!(v["desktop"]["sharpenRate"], 0.5);
+    }
+    s.cfg.app_version_name = Some("10.6.6".into());
+    let v: serde_json::Value =
+        serde_json::from_str(&s.sanitize_config_json(json.into())).unwrap();
+    assert_eq!(v["desktop"]["clipboard"], false);
+}
+
+#[test]
+fn headset_capability_mappings_match_hardware() {
+    assert!(!device_supports_eye_tracking(Some("PICO 4 Ultra")));
+    assert!(!device_supports_eye_tracking(Some(" A9210 ")));
+    assert!(!device_supports_eye_tracking(Some("p4u")));
+    assert!(!device_supports_eye_tracking(Some("PICO 4")));
+    assert!(!device_supports_eye_tracking(Some("A8110")));
+    assert!(!device_supports_eye_tracking(Some("PICO Neo 3")));
+    assert!(!device_supports_eye_tracking(Some("PICO Neo 3 Link")));
+    assert!(!device_supports_eye_tracking(Some("A7H10")));
+    assert!(device_supports_eye_tracking(Some("PICO 4 Pro")));
+    assert!(device_supports_eye_tracking(Some("PICO 4 Enterprise")));
+    assert!(device_supports_eye_tracking(Some("PICO Neo 3 Pro Eye")));
+    assert!(device_supports_eye_tracking(Some("PICO Space Pro")));
+    assert!(device_supports_eye_tracking(None));
+    assert!(!device_supports_face_tracking(Some("PICO 4 Ultra")));
+    assert!(!device_supports_face_tracking(Some("PICO Neo 3 Pro Eye")));
+    assert!(device_supports_face_tracking(Some("PICO 4 Enterprise")));
+    assert!(device_supports_face_tracking(None));
+
+    assert!(!device_supports_av1(Some("PICO Neo 3")));
+    assert!(!device_supports_av1(Some("PICO 4")));
+    assert!(!device_supports_av1(Some("PICO 4 Pro")));
+    assert!(!device_supports_av1(Some("PICO 4 Enterprise")));
+    assert!(device_supports_av1(Some("PICO 4 Ultra")));
+    assert!(device_supports_av1(Some("A9210")));
+    assert!(device_supports_av1(Some("PICO Space Pro")));
+    assert!(device_supports_av1(None));
+
+    let mut cfg = ServerConfig::default();
+    cfg.codec = VideoCodecType::KAv1;
+    assert_eq!(cfg.effective_codec_for(Some("PICO 4 Pro")), VideoCodecType::KH265);
+    assert_eq!(cfg.effective_codec_for(Some("PICO 4 Ultra")), VideoCodecType::KAv1);
+}
+
+#[cfg(test)]
+#[test]
+fn display_membership_and_connection_changes_are_distinct() {
+    let d = |id: &str, connected| DisplayInfo { display_id: id.into(), connected, ..Default::default() };
+    let old = vec![d("2", true), d("1003", true), d("4", true)];
+    let new = vec![d("1004", true), d("2", true), d("4", false)];
+    let (removed, added, changed) = display_change_sets(&old, &new);
+    assert_eq!(removed.iter().map(|d| d.display_id.as_str()).collect::<Vec<_>>(), vec!["1003"]);
+    assert_eq!(added.iter().map(|d| d.display_id.as_str()).collect::<Vec<_>>(), vec!["1004"]);
+    assert_eq!(changed.iter().map(|d| (d.display_id.as_str(), d.connected)).collect::<Vec<_>>(), vec![("4", false)]);
+    let (removed, added, changed) = display_change_sets(&new, &new);
+    assert!(removed.is_empty() && added.is_empty() && changed.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn sdk_1067_statistics_use_negotiated_coded_size_and_codec() {
+    let mut report = crate::proto::ps_rpc::pico_connect::VideoStreamStatisticData {
+        frame_rate: 83, bitrate_kbps: 29100, ..Default::default()
+    };
+    apply_stream_codec_statistics(&mut report, None);
+    assert_eq!((report.width, report.height, report.video_codec_type), (0, 0, 0));
+    apply_stream_codec_statistics(&mut report, Some(&VideoCodecConfig {
+        width: 1216, height: 1920, video_codec_type: VideoCodecType::KH265 as i32, fps: 90,
+        ..Default::default()
+    }));
+    assert_eq!((report.width, report.height), (1216, 1920));
+    assert_eq!(report.video_codec_type, VideoCodecType::KH265 as i32);
+    assert_eq!((report.frame_rate, report.bitrate_kbps), (83, 29100));
+    assert_eq!(report.total_delay, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn uevent_power_supply_filter_matches_subsystem_tokens() {
+    assert!(uevent_is_power_supply(
+        b"change@/devices/platform/AC/power_supply/AC\0ACTION=change\0SUBSYSTEM=power_supply\0POWER_SUPPLY_ONLINE=1\0"
+    ));
+    assert!(!uevent_is_power_supply(
+        b"add@/devices/pci0000:00/usb1\0ACTION=add\0SUBSYSTEM=usb\0"
+    ));
+    assert!(!uevent_is_power_supply(
+        b"change@/foo\0SUBSYSTEM=power_supply_extra\0"
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn measured_video_rate_is_delta_not_configured_target() {
+    assert_eq!(sampled_video_rate(100,1000,190,15_001_000,1.0),(90,120000));
+    assert_eq!(sampled_video_rate(100,1000,100,1000,1.0),(0,0));
+    assert_eq!(sampled_video_rate(100,1000,1,1,1.0),(0,0));
+}
+
+#[cfg(test)]
+#[test]
+fn ac_power_classification_distinguishes_mains_battery_and_peripherals() {
+    let e = |kind: &str, scope: &str, online: Option<bool>| PowerSupplyEntry {
+        kind: kind.into(),
+        scope: scope.into(),
+        online,
+    };
+    // Desktop PC with no system battery (only a wireless mouse battery)
+    assert!(classify_ac_power(&[e("Battery", "Device", Some(true))]));
+    assert!(classify_ac_power(&[]));
+    // Laptop on AC power
+    assert!(classify_ac_power(&[
+        e("Mains", "", Some(true)),
+        e("Battery", "System", None),
+        e("Battery", "Device", Some(true)),
+    ]));
+    // Laptop on battery power
+    assert!(!classify_ac_power(&[
+        e("Mains", "", Some(false)),
+        e("Battery", "System", None),
+        e("Battery", "Device", Some(true)),
+    ]));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn publishes_measured_vr_stats_on_remote_control_channel() {
+    let (ctrl, mut rx) = mpsc::channel(1);
+    let (video, _video_rx) = mpsc::channel(1);
+    let tx = PeerSender::new(ctrl, video, "test".into(), false);
+    let mut session = PeerSession::new(ServerConfig::default(), tx.clone(), VrTrackingHub::new());
+    session.cfg.app_version_name = Some("10.6.6".into());
+    session.app_connected = true;
+    session.remote_switch_channel = Some(7);
+    session.active_vr = Some(ActiveStreamGroup {
+        stop_tx: watch::channel(false).0,
+        channels: vec![3],
+        desktop_encoder: None,
+    });
+    let id = b"left_eye".to_vec();
+    session.vr_video_stream_ids.push(id.clone());
+    session
+        .video_tx_channels
+        .insert(id.clone(), (Arc::new(AtomicU8::new(3)), mpsc::channel(1).0));
+    session.video_sample = Some((
+        Instant::now() - Duration::from_secs(1),
+        HashMap::from([(id, (3, 0, 0))]),
+    ));
+    assert!(tx.try_send_video(3, Bytes::from(vec![0; 1000])));
+    assert!(!tx.try_send_video(3, Bytes::from(vec![0; 1000])));
+    session.publish_stream_statistics().unwrap();
+    let packet = rx.try_recv().unwrap();
+    assert_eq!(packet.channel, 7);
+    let event = crate::proto::ps_rpc::EventMessage::decode(packet.payload).unwrap();
+    assert_eq!(
+        event.event_type,
+        event_types::UPDATE_STREAMING_STATISTICS.as_bytes()
+    );
+    let stats = UpdateStreamingStatisticsEvent::decode(event.contents.as_slice()).unwrap();
+    let stream = &stats.video_stream_stats[0];
+    assert_eq!(stream.description, b"VR eye 1");
+    assert_eq!((stream.frame_rate, stream.bitrate_kbps), (1, 8));
+}
+
+/// Fields of official PICO Connect 20.6.7.8, without per-stream data.
+#[cfg(test)]
+#[tokio::test]
+async fn modern_headsets_get_the_official_fields_while_vr_streams() {
+    let (ctrl, mut rx) = mpsc::channel(1);
+    let (video, _video_rx) = mpsc::channel(1);
+    let tx = PeerSender::new(ctrl, video, "test".into(), true);
+    let mut session = PeerSession::new(ServerConfig::default(), tx, VrTrackingHub::new());
+    session.cfg.auto_bitrate = true;
+    session.cfg.asw_enabled = true;
+    session.app_connected = true;
+    session.remote_switch_channel = Some(7);
+    session.publish_stream_statistics().unwrap();
+    assert!(rx.try_recv().is_err(), "nothing without a VR stream");
+
+    session.active_vr = Some(ActiveStreamGroup {
+        stop_tx: watch::channel(false).0,
+        channels: vec![],
+        desktop_encoder: None,
+    });
+    session.publish_stream_statistics().unwrap();
+    let packet = rx.try_recv().unwrap();
+    let event = crate::proto::ps_rpc::EventMessage::decode(packet.payload).unwrap();
+    let stats = UpdateStreamingStatisticsEvent::decode(event.contents.as_slice()).unwrap();
+    assert!(stats.timestamp_ms > 0 && stats.use_wire_network_flag);
+    assert!(stats.video_stream_stats.is_empty());
+    assert!(!stats.auto_bitrate && !stats.enable_interpolated_frame);
+}
+
+#[cfg(test)]
+#[test]
+fn usb_protocol_tracks_handshake_model_and_respects_overrides() {
+    let (ctrl, _) = mpsc::channel(1);
+    let (video, _) = mpsc::channel(1);
+    let tx = PeerSender::new(ctrl, video, "usb".into(), true);
+    let mut s = PeerSession::new(ServerConfig::default(), tx, VrTrackingHub::new())
+        .with_rpc_first_dial(true);
+    assert!(!s.uses_legacy_protocol());
+    for (name, expected_legacy) in [
+        ("A9210", true),
+        ("PICO 4 Ultra", true),
+        ("swan", false),
+        ("unknown", false),
+    ] {
+        s.hmd_device_info = Some(DeviceInfo {
+            device_name: name.into(),
+            ..Default::default()
+        });
+        s.cfg.app_version_name = None;
+        assert_eq!(s.uses_legacy_protocol(), expected_legacy, "{name}");
+        assert_eq!(
+            s.cfg.media_package(Some(name)).legacy_dynamic,
+            expected_legacy,
+            "{name}"
+        );
+        s.cfg.app_version_name = Some(DEFAULT_APP_VERSION.into());
+        assert!(!s.uses_legacy_protocol(), "{name} override modern");
+        s.cfg.app_version_name = Some("10.6.6".into());
+        assert!(s.uses_legacy_protocol(), "{name} override 10.6.6");
+    }
+}
