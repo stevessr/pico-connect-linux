@@ -152,9 +152,11 @@ impl VplSurface {
     }
 }
 
+const VPL_SLOTS: usize = 4;
+
 struct Encoder {
     raw: *mut c_void,
-    inputs: [Option<u64>; 2],
+    inputs: [Option<u64>; VPL_SLOTS],
 }
 impl Drop for Encoder {
     fn drop(&mut self) {
@@ -226,7 +228,7 @@ impl Encoder {
         );
         Ok(Self {
             raw: ptr,
-            inputs: [None, None],
+            inputs: [None; VPL_SLOTS],
         })
     }
 
@@ -248,7 +250,7 @@ impl Encoder {
     }
 
     fn sync_slot(&mut self, slot: usize) -> Result<()> {
-        ensure!(slot < 2, "invalid VPL slot");
+        ensure!(slot < VPL_SLOTS, "invalid VPL slot");
         let mut error = [0; 256];
         let rc = unsafe { pico_vpl_sync_slot(self.raw, slot as i32, error.as_mut_ptr()) };
         ensure!(
@@ -260,7 +262,7 @@ impl Encoder {
     }
 
     fn vpp(&mut self, frame: &QsvFrame<'_>) -> Result<VplSurface> {
-        ensure!(frame.slot < 2, "invalid VPL slot");
+        ensure!(frame.slot < VPL_SLOTS, "invalid VPL slot");
         let mut error = [0; 256];
         if self.inputs[frame.slot] != Some(frame.allocation) {
             let rc = unsafe {
@@ -426,7 +428,7 @@ impl VrVpl {
         modifier: u64,
         crop: (u32, u32, u32, u32),
     ) -> Result<()> {
-        ensure!(slot < 2, "invalid VPL slot");
+        ensure!(slot < VPL_SLOTS, "invalid VPL slot");
         let mut error = [0; 256];
         let rc = unsafe {
             pico_vpl_bind_slot_crop(
@@ -465,7 +467,7 @@ impl VrVpl {
         eye_offset: u32,
         total_size: u32,
     ) -> Result<()> {
-        ensure!(slot < 2, "invalid VPL slot");
+        ensure!(slot < VPL_SLOTS, "invalid VPL slot");
         let mut error = [0; 256];
         let rc = unsafe {
             pico_vpl_bind_slot_nv12(
@@ -505,7 +507,7 @@ impl VrVpl {
         idr: bool,
         on_vpp_done: impl FnOnce(),
     ) -> Result<Option<(i64, &[u8])>> {
-        ensure!(slot < 2, "invalid VPL slot");
+        ensure!(slot < VPL_SLOTS, "invalid VPL slot");
         let mut error = [0; 256];
         let raw_surface = unsafe { pico_vpl_vpp(self.0.raw, slot as i32, error.as_mut_ptr()) };
         ensure!(
@@ -637,7 +639,7 @@ pub(super) fn run_pipewire(
     info!(node = pw.node_id, codec = ?cfg.codec, "native PipeWire DMA-BUF -> Intel oneVPL active");
     let mut abr = super::desktop_adaptation::DesktopAbrState::new(kbps);
     let node_label = format!("pw-{}", pw.node_id);
-    let mut bound = DmabufSlotCache::<2>::new();
+    let mut bound = DmabufSlotCache::<VPL_SLOTS>::new();
     let mut next_slot = 0usize;
     let mut frame = PwFrame::empty();
     let mut started = false;
@@ -680,7 +682,7 @@ pub(super) fn run_pipewire(
             let key = DmabufPlaneKey::from_frame(&frame)?;
             let slot = if let Some(s) = bound.get(key) { s } else {
                 let (n, fds, strides, offsets) = DmabufPlaneKey::plane_layout(&frame);
-                let s = next_slot & 1;
+                let s = next_slot % VPL_SLOTS;
                 next_slot = next_slot.wrapping_add(1);
                 let mut err = [0 as c_char; 256];
                 let brc = unsafe {

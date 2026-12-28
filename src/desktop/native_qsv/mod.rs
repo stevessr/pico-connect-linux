@@ -137,9 +137,11 @@ impl QsvSurface {
     }
 }
 
+const QSV_SLOTS: usize = 4;
+
 struct Encoder {
     raw: *mut c_void,
-    inputs: [Option<u64>; 2],
+    inputs: [Option<u64>; QSV_SLOTS],
     #[cfg(test)]
     bindings: usize,
 }
@@ -208,14 +210,14 @@ impl Encoder {
         );
         Ok(Self {
             raw: ptr,
-            inputs: [None, None],
+            inputs: [None; QSV_SLOTS],
             #[cfg(test)]
             bindings: 0,
         })
     }
 
     pub(super) fn sync_slot(&mut self, slot: usize) -> Result<()> {
-        ensure!(slot < 2, "invalid QSV slot");
+        ensure!(slot < QSV_SLOTS, "invalid QSV slot");
         let mut error = [0; 256];
         let rc = unsafe { pico_qsv_sync_slot(self.raw, slot as i32, error.as_mut_ptr()) };
         ensure!(
@@ -227,7 +229,7 @@ impl Encoder {
     }
 
     pub(super) fn vpp(&mut self, frame: &QsvFrame<'_>) -> Result<QsvSurface> {
-        ensure!(frame.slot < 2, "invalid QSV slot");
+        ensure!(frame.slot < QSV_SLOTS, "invalid QSV slot");
         let mut error = [0; 256];
         // Rebind only when capture has replaced its backing allocation in this slot.
         if self.inputs[frame.slot] != Some(frame.allocation) {
@@ -345,7 +347,7 @@ impl VrQsv {
         modifier: u64,
         crop: (u32, u32, u32, u32),
     ) -> Result<()> {
-        ensure!(slot < 2, "invalid QSV slot");
+        ensure!(slot < QSV_SLOTS, "invalid QSV slot");
         let mut error = [0; 256];
         let rc = unsafe {
             pico_qsv_bind_slot_crop(
@@ -384,7 +386,7 @@ impl VrQsv {
         eye_offset: u32,
         total_size: u32,
     ) -> Result<()> {
-        ensure!(slot < 2, "invalid QSV slot");
+        ensure!(slot < QSV_SLOTS, "invalid QSV slot");
         let mut error = [0; 256];
         let rc = unsafe {
             pico_qsv_bind_slot_nv12(
@@ -414,7 +416,7 @@ impl VrQsv {
         idr: bool,
         on_vpp_done: impl FnOnce(),
     ) -> Result<Option<(i64, &[u8])>> {
-        ensure!(slot < 2, "invalid QSV slot");
+        ensure!(slot < QSV_SLOTS, "invalid QSV slot");
         let mut error = [0; 256];
         let raw_surface = unsafe { pico_qsv_vpp(self.0.raw, slot as i32, error.as_mut_ptr()) };
         ensure!(
@@ -555,7 +557,7 @@ pub(super) fn run_pipewire(
     let mode = fast_mode(cfg, pad);
     let mut encoder = Encoder::open(cfg, pad, rotation, mode.low_power, mode.tile_cols)?;
     info!(node = pw.node_id, codec = ?cfg.codec, "native PipeWire DMA-BUF -> QSV active");
-    let mut bound = DmabufSlotCache::<2>::new();
+    let mut bound = DmabufSlotCache::<QSV_SLOTS>::new();
     let mut next_slot = 0usize;
     let mut frame = PwFrame::empty();
     let mut started = false;
@@ -578,7 +580,7 @@ pub(super) fn run_pipewire(
             let key = DmabufPlaneKey::from_frame(&frame)?;
             let slot = if let Some(s) = bound.get(key) { s } else {
                 let (n, fds, strides, offsets) = DmabufPlaneKey::plane_layout(&frame);
-                let s = next_slot & 1;
+                let s = next_slot % QSV_SLOTS;
                 next_slot = next_slot.wrapping_add(1);
                 let mut err = [0 as c_char; 256];
                 let brc = unsafe {

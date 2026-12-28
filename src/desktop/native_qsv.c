@@ -26,10 +26,11 @@ typedef struct {
     VADisplay display;
     VAConfigID config;
     VAContextID context;
-    VASurfaceID inputs[2];
-    VABufferID pipelines[2];
-    VASurfaceID slot_fence_dst[2];
-    AVFrame *slot_fence_frame[2];
+#define PICO_QSV_SLOTS 4
+    VASurfaceID inputs[PICO_QSV_SLOTS];
+    VABufferID pipelines[PICO_QSV_SLOTS];
+    VASurfaceID slot_fence_dst[PICO_QSV_SLOTS];
+    AVFrame *slot_fence_frame[PICO_QSV_SLOTS];
     VARectangle region;
     VARectangle src_region[2];
     int has_src_region[2];
@@ -39,7 +40,7 @@ typedef struct {
 
 void pico_qsv_close(PicoQsv *s) {
     if (!s) return;
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < PICO_QSV_SLOTS; i++) {
         if (s->slot_fence_dst[i] != VA_INVALID_ID) {
             vaSyncSurface(s->display, s->slot_fence_dst[i]);
         }
@@ -51,7 +52,7 @@ void pico_qsv_close(PicoQsv *s) {
     AVFrame *spare = atomic_load(&s->spare);
     av_frame_free(&spare);
     avcodec_free_context(&s->codec);
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < PICO_QSV_SLOTS; i++) {
         if (s->pipelines[i] != VA_INVALID_ID) vaDestroyBuffer(s->display, s->pipelines[i]);
         if (s->inputs[i] != VA_INVALID_ID) vaDestroySurfaces(s->display, &s->inputs[i], 1);
     }
@@ -97,7 +98,7 @@ PicoQsv *pico_qsv_open(const char *node, unsigned w, unsigned h, unsigned pad,
     REQUIRE(s);
     atomic_init(&s->spare, NULL);
     s->config = s->context = VA_INVALID_ID;
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < PICO_QSV_SLOTS; i++) {
         s->inputs[i] = s->slot_fence_dst[i] = VA_INVALID_ID;
         s->pipelines[i] = VA_INVALID_ID;
     }
@@ -132,7 +133,7 @@ PicoQsv *pico_qsv_open(const char *node, unsigned w, unsigned h, unsigned pad,
     s->packet = av_packet_alloc();
     s->view = av_frame_alloc();
     REQUIRE(c && s->packet && s->view);
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < PICO_QSV_SLOTS; ++i) {
         s->slot_fence_frame[i] = av_frame_alloc();
         REQUIRE(s->slot_fence_frame[i]);
     }
@@ -181,7 +182,7 @@ fail:
 }
 
 int pico_qsv_sync_slot(PicoQsv *s, int slot, char *error) {
-    REQUIRE(slot == 0 || slot == 1);
+    REQUIRE(slot >= 0 && slot < PICO_QSV_SLOTS);
     if (s->slot_fence_dst[slot] != VA_INVALID_ID) {
         VAStatus rc = vaSyncSurface(s->display, s->slot_fence_dst[slot]);
         s->slot_fence_dst[slot] = VA_INVALID_ID;
@@ -236,7 +237,7 @@ int pico_qsv_bind_slot_planes(PicoQsv *s, int slot, unsigned num_planes,
                               unsigned drm, uint64_t modifier,
                               unsigned src_x, unsigned src_y, unsigned src_w, unsigned src_h,
                               char *error) {
-    REQUIRE(slot == 0 || slot == 1);
+    REQUIRE(slot >= 0 && slot < PICO_QSV_SLOTS);
     REQUIRE(num_planes >= 1 && num_planes <= 4 && fds && strides && offsets);
     unsigned va_fourcc = drm_to_va_fourcc(drm);
     REQUIRE(va_fourcc != 0);
@@ -329,7 +330,7 @@ int pico_qsv_bind_slot_crop(PicoQsv *s, int slot, int fd, unsigned w, unsigned h
 int pico_qsv_bind_slot_nv12(PicoQsv *s, int slot, int fd, unsigned eye_w, unsigned eye_h,
                             unsigned pitch, unsigned eye_offset, unsigned total_size,
                             char *error) {
-    REQUIRE(slot == 0 || slot == 1);
+    REQUIRE(slot >= 0 && slot < PICO_QSV_SLOTS);
     REQUIRE(fd >= 0 && eye_w >= 4 && eye_h >= 4 && pitch >= eye_w);
     if (pico_qsv_sync_slot(s, slot, error) < 0) goto fail;
     if (s->pipelines[slot] != VA_INVALID_ID) {
@@ -383,7 +384,7 @@ int pico_qsv_bind_slot(PicoQsv *s, int slot, int fd, unsigned w, unsigned h,
 
 void *pico_qsv_vpp(PicoQsv *s, int slot, char *error) {
     AVFrame *q = NULL;
-    REQUIRE(slot == 0 || slot == 1);
+    REQUIRE(slot >= 0 && slot < PICO_QSV_SLOTS);
     REQUIRE(s->pipelines[slot] != VA_INVALID_ID);
     // No header may be reused until its previous VPP input is fenced.
     if (s->slot_fence_dst[slot] != VA_INVALID_ID && pico_qsv_sync_slot(s, slot, error) < 0)
@@ -498,7 +499,7 @@ fail:
 // the input submission, which need not be the one just uploaded.
 int pico_qsv_encode_rgb0(PicoQsv *s, const uint8_t *src, size_t len, int idr,
                          const uint8_t **data, int64_t *pts, char *error) {
-    int slot = s->pts & 1;
+    int slot = s->pts & (PICO_QSV_SLOTS - 1);
     if (upload_rgb0(s, slot, src, len, error) < 0) return -1;
     void *surface = pico_qsv_vpp(s, slot, error);
     if (!surface) return -1;

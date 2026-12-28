@@ -67,10 +67,11 @@ typedef struct {
     int va_inited;
     VAConfigID config;
     VAContextID context;
-    VASurfaceID inputs[2];
-    VABufferID pipelines[2];
-    VASurfaceID slot_fence_dst[2];
-    mfxFrameSurface1 *slot_fence_surf[2];
+#define PICO_VPL_SLOTS 4
+    VASurfaceID inputs[PICO_VPL_SLOTS];
+    VABufferID pipelines[PICO_VPL_SLOTS];
+    VASurfaceID slot_fence_dst[PICO_VPL_SLOTS];
+    mfxFrameSurface1 *slot_fence_surf[PICO_VPL_SLOTS];
     VARectangle region;
     VARectangle src_region[2];
     int has_src_region[2];
@@ -196,7 +197,7 @@ static void drain_inflight(PicoVpl *s) {
 void pico_vpl_close(PicoVpl *s) {
     if (!s) return;
     drain_inflight(s);
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < PICO_VPL_SLOTS; i++) {
         if (s->slot_fence_dst[i] != VA_INVALID_ID && s->va_inited) {
             vaSyncSurface(s->display, s->slot_fence_dst[i]);
         }
@@ -220,7 +221,7 @@ void pico_vpl_close(PicoVpl *s) {
         s->loader = NULL;
     }
     if (s->va_inited) {
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < PICO_VPL_SLOTS; i++) {
             if (s->pipelines[i] != VA_INVALID_ID) vaDestroyBuffer(s->display, s->pipelines[i]);
             if (s->inputs[i] != VA_INVALID_ID) vaDestroySurfaces(s->display, &s->inputs[i], 1);
         }
@@ -279,7 +280,7 @@ PicoVpl *pico_vpl_open(const char *node, unsigned w, unsigned h, unsigned pad,
     s->async_depth = async_depth;
     s->drm_fd = -1;
     s->config = s->context = VA_INVALID_ID;
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < PICO_VPL_SLOTS; i++) {
         s->inputs[i] = s->slot_fence_dst[i] = VA_INVALID_ID;
         s->pipelines[i] = VA_INVALID_ID;
     }
@@ -499,7 +500,7 @@ int pico_vpl_set_bitrate(PicoVpl *s, int kbps, char *error) {
     // HEVC on libmfx-gen rejects in-place bitrate Reset (-14); release all
     // encoder-owned surfaces BEFORE Close(), then re-init on the same session,
     // VA display, VPP pipeline, and DMA-BUF slots.
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < PICO_VPL_SLOTS; i++) {
         if (s->slot_fence_dst[i] != VA_INVALID_ID && s->va_inited) {
             vaSyncSurface(s->display, s->slot_fence_dst[i]);
             s->slot_fence_dst[i] = VA_INVALID_ID;
@@ -521,7 +522,7 @@ fail:
 }
 
 int pico_vpl_sync_slot(PicoVpl *s, int slot, char *error) {
-    REQUIRE(s && (slot == 0 || slot == 1));
+    REQUIRE(s && slot >= 0 && slot < PICO_VPL_SLOTS);
     if (s->slot_fence_dst[slot] != VA_INVALID_ID) {
         VAStatus rc = vaSyncSurface(s->display, s->slot_fence_dst[slot]);
         s->slot_fence_dst[slot] = VA_INVALID_ID;
@@ -563,7 +564,7 @@ int pico_vpl_bind_slot_planes(PicoVpl *s, int slot, unsigned num_planes,
                               unsigned drm, uint64_t modifier,
                               unsigned src_x, unsigned src_y, unsigned src_w, unsigned src_h,
                               char *error) {
-    REQUIRE(s && (slot == 0 || slot == 1));
+    REQUIRE(s && slot >= 0 && slot < PICO_VPL_SLOTS);
     REQUIRE(num_planes >= 1 && num_planes <= 4 && fds && strides && offsets);
     unsigned va_fourcc = drm_to_va_fourcc(drm);
     REQUIRE(va_fourcc != 0);
@@ -655,7 +656,7 @@ int pico_vpl_bind_slot_crop(PicoVpl *s, int slot, int fd, unsigned w, unsigned h
 int pico_vpl_bind_slot_nv12(PicoVpl *s, int slot, int fd, unsigned eye_w, unsigned eye_h,
                             unsigned pitch, unsigned eye_offset, unsigned total_size,
                             char *error) {
-    REQUIRE(s && (slot == 0 || slot == 1));
+    REQUIRE(s && slot >= 0 && slot < PICO_VPL_SLOTS);
     REQUIRE(fd >= 0 && eye_w >= 4 && eye_h >= 4 && pitch >= eye_w);
     if (pico_vpl_sync_slot(s, slot, error) < 0) goto fail;
     if (s->pipelines[slot] != VA_INVALID_ID) {
@@ -755,7 +756,7 @@ static mfxFrameSurface1 *try_direct_nv12(PicoVpl *s, int slot) {
 
 void *pico_vpl_vpp(PicoVpl *s, int slot, char *error) {
     mfxFrameSurface1 *surf = NULL;
-    REQUIRE(s && (slot == 0 || slot == 1));
+    REQUIRE(s && slot >= 0 && slot < PICO_VPL_SLOTS);
     mfxFrameSurface1 *direct = try_direct_nv12(s, slot);
     if (direct) return direct;
     REQUIRE(s->pipelines[slot] != VA_INVALID_ID);
@@ -951,7 +952,7 @@ fail:
 
 int pico_vpl_encode_rgb0(PicoVpl *s, const uint8_t *src, size_t len, int idr,
                          const uint8_t **data, int64_t *pts, char *error) {
-    int slot = (int)(s->pts & 1);
+    int slot = (int)(s->pts & (PICO_VPL_SLOTS - 1));
     if (upload_rgb0(s, slot, src, len, error) < 0) return -1;
     void *surface = pico_vpl_vpp(s, slot, error);
     if (!surface) return -1;
