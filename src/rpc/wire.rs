@@ -91,8 +91,88 @@ pub fn encode_request(cmd_id: u32, request_id: u32, body: Vec<u8>) -> Bytes {
     out.freeze()
 }
 
+fn len_delimited_len(tag: u32, payload_len: usize) -> usize {
+    if payload_len == 0 {
+        0
+    } else {
+        prost::encoding::key_len(tag)
+            + prost::encoding::encoded_len_varint(payload_len as u64)
+            + payload_len
+    }
+}
+
+fn write_bytes_field(tag: u32, data: &[u8], out: &mut BytesMut) {
+    if !data.is_empty() {
+        prost::encoding::encode_key(tag, prost::encoding::WireType::LengthDelimited, out);
+        prost::encoding::encode_varint(data.len() as u64, out);
+        out.put_slice(data);
+    }
+}
+
+fn write_message_field<M: Message>(tag: u32, msg: &M, msg_len: usize, out: &mut BytesMut) {
+    if msg_len != 0 {
+        prost::encoding::encode_key(tag, prost::encoding::WireType::LengthDelimited, out);
+        prost::encoding::encode_varint(msg_len as u64, out);
+        msg.encode(out).expect("BytesMut encode infallible");
+    }
+}
+
+fn event_message_len(event_type: &str, msg_len: usize) -> usize {
+    len_delimited_len(2, event_type.len()) + len_delimited_len(3, msg_len)
+}
+
+fn write_event_message_fields<M: Message>(
+    event_type: &str,
+    msg: &M,
+    msg_len: usize,
+    out: &mut BytesMut,
+) {
+    write_bytes_field(2, event_type.as_bytes(), out);
+    write_message_field(3, msg, msg_len, out);
+}
+
+/// Encode a proto3 `ps_rpc::EventMessage` (`event_id = 0`) in a single allocation.
+pub fn encode_event_message<M: Message>(event_type: &str, msg: &M) -> Bytes {
+    let msg_len = msg.encoded_len();
+    let mut out = BytesMut::with_capacity(event_message_len(event_type, msg_len));
+    write_event_message_fields(event_type, msg, msg_len, &mut out);
+    out.freeze()
+}
+
+/// Encode a `0x2000 | cmd_id` notify wrapping a proto3 `ps_rpc::EventMessage` in one allocation.
+pub fn encode_notify_event_message<M: Message>(cmd_id: u16, event_type: &str, msg: &M) -> Bytes {
+    let msg_len = msg.encoded_len();
+    let header: u16 = 0x2000 | (cmd_id & 0x0FFF);
+    let mut out = BytesMut::with_capacity(2 + event_message_len(event_type, msg_len));
+    out.put_u16(header);
+    write_event_message_fields(event_type, msg, msg_len, &mut out);
+    out.freeze()
+}
+
 pub fn encode_request_proto<M: Message>(cmd_id: u32, request_id: u32, msg: &M) -> Bytes {
-    encode_request(cmd_id, request_id, msg.encode_to_vec())
+    let msg_len = msg.encoded_len();
+    let total = 1
+        + if cmd_id != 0 {
+            prost::encoding::uint32::encoded_len(1, &cmd_id)
+        } else {
+            0
+        }
+        + if request_id != 0 {
+            prost::encoding::uint32::encoded_len(2, &request_id)
+        } else {
+            0
+        }
+        + len_delimited_len(3, msg_len);
+    let mut out = BytesMut::with_capacity(total);
+    out.put_u8(0x30);
+    if cmd_id != 0 {
+        prost::encoding::uint32::encode(1, &cmd_id, &mut out);
+    }
+    if request_id != 0 {
+        prost::encoding::uint32::encode(2, &request_id, &mut out);
+    }
+    write_message_field(3, msg, msg_len, &mut out);
+    out.freeze()
 }
 
 pub fn encode_response(request_id: u32, error_code: i32, body: Vec<u8>) -> Bytes {
@@ -108,7 +188,66 @@ pub fn encode_response(request_id: u32, error_code: i32, body: Vec<u8>) -> Bytes
 }
 
 pub fn encode_response_proto<M: Message>(request_id: u32, error_code: i32, msg: &M) -> Bytes {
-    encode_response(request_id, error_code, msg.encode_to_vec())
+    let msg_len = msg.encoded_len();
+    let total = 1
+        + if request_id != 0 {
+            prost::encoding::uint32::encoded_len(1, &request_id)
+        } else {
+            0
+        }
+        + if error_code != 0 {
+            prost::encoding::int32::encoded_len(2, &error_code)
+        } else {
+            0
+        }
+        + len_delimited_len(3, msg_len);
+    let mut out = BytesMut::with_capacity(total);
+    out.put_u8(0x40);
+    if request_id != 0 {
+        prost::encoding::uint32::encode(1, &request_id, &mut out);
+    }
+    if error_code != 0 {
+        prost::encoding::int32::encode(2, &error_code, &mut out);
+    }
+    write_message_field(3, msg, msg_len, &mut out);
+    out.freeze()
+}
+
+/// Encode a `0x40` response wrapping a proto3 `ps_rpc::EventMessage` in one allocation.
+pub fn encode_response_event_message<M: Message>(
+    request_id: u32,
+    error_code: i32,
+    event_type: &str,
+    msg: &M,
+) -> Bytes {
+    let msg_len = msg.encoded_len();
+    let em_len = event_message_len(event_type, msg_len);
+    let total = 1
+        + if request_id != 0 {
+            prost::encoding::uint32::encoded_len(1, &request_id)
+        } else {
+            0
+        }
+        + if error_code != 0 {
+            prost::encoding::int32::encoded_len(2, &error_code)
+        } else {
+            0
+        }
+        + len_delimited_len(3, em_len);
+    let mut out = BytesMut::with_capacity(total);
+    out.put_u8(0x40);
+    if request_id != 0 {
+        prost::encoding::uint32::encode(1, &request_id, &mut out);
+    }
+    if error_code != 0 {
+        prost::encoding::int32::encode(2, &error_code, &mut out);
+    }
+    if em_len != 0 {
+        prost::encoding::encode_key(3, prost::encoding::WireType::LengthDelimited, &mut out);
+        prost::encoding::encode_varint(em_len as u64, &mut out);
+        write_event_message_fields(event_type, msg, msg_len, &mut out);
+    }
+    out.freeze()
 }
 
 pub fn decode_rpc(payload: Bytes) -> Result<RpcMessage, RpcWireError> {
@@ -181,5 +320,43 @@ mod tests {
             }
             _ => panic!("expected response"),
         }
+    }
+
+    #[test]
+    fn single_alloc_proto_encoders_match_prost() {
+        let payload = ps_rpc::Result {
+            result_code: -5,
+            description: "hello".to_owned(),
+        };
+        let em = crate::proto::make_event_message("ps_rpc.Result", &payload);
+
+        assert_eq!(
+            encode_request_proto(101, 7, &payload),
+            encode_request(101, 7, payload.encode_to_vec())
+        );
+        assert_eq!(
+            encode_request_proto(0, 0, &ps_rpc::Result::default()),
+            encode_request(0, 0, Vec::new())
+        );
+        assert_eq!(
+            encode_response_proto(42, -13, &payload),
+            encode_response(42, -13, payload.encode_to_vec())
+        );
+        assert_eq!(
+            encode_response_proto(0, 0, &ps_rpc::Result::default()),
+            encode_response(0, 0, Vec::new())
+        );
+        assert_eq!(
+            encode_event_message("ps_rpc.Result", &payload),
+            Bytes::from(em.encode_to_vec())
+        );
+        assert_eq!(
+            encode_notify_event_message(0x00C9, "ps_rpc.Result", &payload),
+            encode_notify_proto(0x00C9, &em)
+        );
+        assert_eq!(
+            encode_response_event_message(42, -3, "ps_rpc.Result", &payload),
+            encode_response_proto(42, -3, &em)
+        );
     }
 }
