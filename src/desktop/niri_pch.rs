@@ -519,6 +519,16 @@ fn outer_edges_for_rect(
     out
 }
 
+// The compositor only needs a watchdog between requesting and obtaining
+// a pointer lock. Idle/locked states should not wake every 50 ms.
+async fn wait_for_pointer_lock_timeout(captured: bool, locked: bool, deadline: Option<Instant>) {
+    if let Some(at) = deadline.filter(|_| captured && !locked) {
+        tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
 async fn run_wayland_niri_pch(
     edge: PchEdge,
     cmd_tx: broadcast::Sender<TrackingControlCmd>,
@@ -1115,30 +1125,30 @@ async fn run_wayland_niri_pch(
                     set_portal_status(&status, armed_msg.clone());
                 }
             }
-            _ = async {
-                match lock_deadline {
-                    Some(d) => tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await,
-                    None => std::future::pending::<()>().await,
-                }
-            }, if captured && !pointer_locked && lock_deadline.is_some() => {
+            _ = wait_for_pointer_lock_timeout(captured, pointer_locked, lock_deadline) => {
                 drop(read_guard);
-                release_held_inputs(&pch_input_tx, &mut pressed_keys, &mut pressed_buttons);
-                disarm_capture(
-                    &mut state,
-                    &mut locked_pointer,
-                    &mut relative_pointer,
-                    &mut shortcuts_inhibitor,
-                    &mut captured,
-                    &mut pointer_locked,
-                    &mut lock_deadline,
-                    &mut last_release_at,
-                    safe_return_pos,
-                );
-                let _ = cmd_tx.send(TrackingControlCmd::SetPchActive {
-                    active: false,
-                    show_cursor: false,
-                });
-                bail!("compositor did not grant zwp_locked_pointer_v1 on layer-shell surface");
+                if captured
+                    && !pointer_locked
+                    && lock_deadline.is_some_and(|d| Instant::now() >= d)
+                {
+                    release_held_inputs(&pch_input_tx, &mut pressed_keys, &mut pressed_buttons);
+                    disarm_capture(
+                        &mut state,
+                        &mut locked_pointer,
+                        &mut relative_pointer,
+                        &mut shortcuts_inhibitor,
+                        &mut captured,
+                        &mut pointer_locked,
+                        &mut lock_deadline,
+                        &mut last_release_at,
+                        safe_return_pos,
+                    );
+                    let _ = cmd_tx.send(TrackingControlCmd::SetPchActive {
+                        active: false,
+                        show_cursor: false,
+                    });
+                    bail!("compositor did not grant zwp_locked_pointer_v1 on layer-shell surface");
+                }
             }
             ready = async_fd.readable() => {
                 let mut guard = ready?;
@@ -1182,4 +1192,21 @@ async fn run_wayland_niri_pch(
     }
     let _ = conn.flush();
     Ok(())
+}
+
+#[cfg(test)]
+mod lock_watchdog_tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn lock_watchdog_is_pending_when_inactive_or_locked() {
+        let past = Instant::now() - Duration::from_millis(10);
+        assert!(wait_for_pointer_lock_timeout(false, false, Some(past)).now_or_never().is_none());
+        assert!(wait_for_pointer_lock_timeout(true, true, Some(past)).now_or_never().is_none());
+        assert!(wait_for_pointer_lock_timeout(true, false, None).now_or_never().is_none());
+        tokio::time::timeout(Duration::from_secs(1), wait_for_pointer_lock_timeout(true, false, Some(past))).await.unwrap();
+        let future = Instant::now() + Duration::from_secs(5);
+        assert!(wait_for_pointer_lock_timeout(true, false, Some(future)).now_or_never().is_none());
+    }
 }

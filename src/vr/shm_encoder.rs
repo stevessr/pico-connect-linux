@@ -17,7 +17,7 @@ use anyhow::{Result, ensure};
 use bytes::Bytes;
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
@@ -61,8 +61,65 @@ enum Backend {
     Software,
 }
 
+/// At most one free stereo pair per producer; in-flight ownership remains
+/// with its encoder/pipe. Contention never blocks capture or a worker.
+#[derive(Default)]
+pub(super) struct ShmBufferPool {
+    free: Mutex<Vec<Vec<u8>>>,
+}
+
+impl ShmBufferPool {
+    pub(super) fn acquire(self: &Arc<Self>) -> ShmEyeBuffer {
+        let bytes = self.free.try_lock().ok().and_then(|mut free| free.pop()).unwrap_or_default();
+        ShmEyeBuffer { bytes, pool: Some(Arc::clone(self)) }
+    }
+}
+
+pub(super) struct ShmEyeBuffer {
+    bytes: Vec<u8>,
+    pool: Option<Arc<ShmBufferPool>>,
+}
+
+impl ShmEyeBuffer {
+    pub(super) fn bytes_mut(&mut self) -> &mut Vec<u8> { &mut self.bytes }
+}
+
+impl From<Vec<u8>> for ShmEyeBuffer {
+    fn from(bytes: Vec<u8>) -> Self { Self { bytes, pool: None } }
+}
+
+impl AsRef<[u8]> for ShmEyeBuffer {
+    fn as_ref(&self) -> &[u8] { &self.bytes }
+}
+
+impl std::ops::Deref for ShmEyeBuffer {
+    type Target = [u8];
+    fn deref(&self) -> &Self::Target { self.as_ref() }
+}
+
+impl Drop for ShmEyeBuffer {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.as_ref()
+            && !self.bytes.is_empty()
+            && let Ok(mut free) = pool.free.try_lock()
+            && free.len() < 2 {
+            free.push(std::mem::take(&mut self.bytes));
+        }
+    }
+}
+
+/// Reserve both raw queues before expensive CPU copies. If either is full,
+/// RAII returns the other permit without sending an unmatched eye.
+pub(super) fn reserve_raw_pair<'a, T>(
+    left: &'a mpsc::Sender<T>, right: &'a mpsc::Sender<T>,
+) -> Option<(mpsc::Permit<'a, T>, mpsc::Permit<'a, T>)> {
+    let l = left.try_reserve().ok()?;
+    let r = right.try_reserve().ok()?;
+    Some((l, r))
+}
+
 pub(super) enum RawEyeFrame {
-    Shm(Vec<u8>),
+    Shm(ShmEyeBuffer),
     #[cfg(any(native_qsv, native_vpl))]
     Dmabuf {
         set: Arc<crate::vr::steamvr_bridge::DmabufSlotSet>,
@@ -204,7 +261,7 @@ fn start(
             cfg.backend = EncoderBackend::Software;
             cfg.device = None;
         }
-        let (ff_tx, ff_rx) = mpsc::channel::<(Vec<u8>, (FramePoseMeta, bool))>(1);
+        let (ff_tx, ff_rx) = mpsc::channel::<(ShmEyeBuffer, (FramePoseMeta, bool))>(1);
         tokio::spawn(async move {
             let mut raw = raw;
             while let Some((frame, meta)) = raw.recv().await {
@@ -837,6 +894,52 @@ impl<M> PoseQueue<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shm_pool_preserves_inflight_ownership_and_bounds_free_buffers() {
+        let pool = Arc::new(ShmBufferPool::default());
+        let mut first = pool.acquire();
+        first.bytes_mut().resize(64, 17);
+        let ptr = first.as_ptr();
+        let mut second = pool.acquire();
+        second.bytes_mut().resize(64, 29);
+        assert_ne!(first.as_ptr(), second.as_ptr());
+        assert!(first.iter().all(|&b| b == 17));
+        drop(first);
+        let mut reused = pool.acquire();
+        assert_eq!(reused.as_ptr(), ptr);
+        reused.bytes_mut().fill(3);
+        assert!(second.iter().all(|&b| b == 29));
+        let mut third = pool.acquire();
+        third.bytes_mut().resize(64, 5);
+        drop(second);
+        drop(reused);
+        drop(third);
+        assert_eq!(pool.free.lock().unwrap().len(), 2);
+        let mut taken = pool.acquire();
+        taken.bytes_mut().resize(128, 0);
+        assert_eq!(taken.len(), 128);
+    }
+
+    #[test]
+    fn raw_pair_reservation_is_all_or_nothing() {
+        let (lt, mut lr) = mpsc::channel::<u32>(1);
+        let (rt, mut rr) = mpsc::channel::<u32>(1);
+        rt.try_send(9).unwrap();
+        assert!(reserve_raw_pair(&lt, &rt).is_none());
+        assert_eq!(lt.capacity(), 1);
+        assert!(lr.try_recv().is_err());
+        assert_eq!(rr.try_recv().unwrap(), 9);
+        let (l, r) = reserve_raw_pair(&lt, &rt).unwrap();
+        assert_eq!((lt.capacity(), rt.capacity()), (0, 0));
+        l.send(10);
+        r.send(10);
+        assert_eq!((lr.try_recv().unwrap(), rr.try_recv().unwrap()), (10, 10));
+        let permits = reserve_raw_pair(&lt, &rt).unwrap();
+        drop(permits);
+        assert_eq!((lt.capacity(), rt.capacity()), (1, 1));
+    }
+
     use crate::{
         media::encoder::EncoderBackend, proto::ps_rpc::video_codec_config::VideoCodecType,
     };
@@ -960,8 +1063,8 @@ mod tests {
         ));
         let feeder = tokio::spawn(async move {
             for i in 1.. {
-                if l.send((RawEyeFrame::Shm(vec![0; 4]), meta(i))).await.is_err()
-                    || r.send((RawEyeFrame::Shm(vec![0; 4]), meta(i))).await.is_err()
+                if l.send((RawEyeFrame::Shm(vec![0; 4].into()), meta(i))).await.is_err()
+                    || r.send((RawEyeFrame::Shm(vec![0; 4].into()), meta(i))).await.is_err()
                 {
                     break;
                 }
@@ -1121,10 +1224,18 @@ mod tests {
                 true
             },
         ));
+        let pool = Arc::new(ShmBufferPool::default());
         let input = tokio::spawn(async move {
             for i in 1.. {
-                if l.send((RawEyeFrame::Shm(vec![80; 256 * 256 * 4]), meta(i))).await.is_err()
-                    || r.send((RawEyeFrame::Shm(vec![140; 256 * 256 * 4]), meta(i))).await.is_err()
+                let mut left = pool.acquire();
+                let mut right = pool.acquire();
+                left.bytes_mut().resize(256 * 256 * 4, 80);
+                right.bytes_mut().resize(256 * 256 * 4, 140);
+                // Reused slots might previously have belonged to the other eye.
+                left.bytes_mut().fill(80);
+                right.bytes_mut().fill(140);
+                if l.send((RawEyeFrame::Shm(left), meta(i))).await.is_err()
+                    || r.send((RawEyeFrame::Shm(right), meta(i))).await.is_err()
                 {
                     break;
                 }

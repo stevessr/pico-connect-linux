@@ -1208,10 +1208,10 @@ pub(crate) fn spawn_rate_controlled_encoder<M: Send + Sync + 'static>(
 // A stereo supervisor must observe hardware failure before either eye changes
 // backend, while standalone workers keep the existing automatic fallback.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_ffmpeg_worker<M: Send + Sync + 'static>(
+pub(crate) fn spawn_ffmpeg_worker<M: Send + Sync + 'static, R: AsRef<[u8]> + Send + Sync + 'static>(
     mut cfg: VideoEncoderConfig,
     input_pix_fmt: &'static str,
-    mut raw_rx: mpsc::Receiver<(Vec<u8>, M)>,
+    mut raw_rx: mpsc::Receiver<(R, M)>,
     encoded_tx: mpsc::Sender<(Bytes, Option<M>)>,
     mut keyframe_rx: mpsc::Receiver<()>,
     mut stop_rx: watch::Receiver<bool>,
@@ -1326,7 +1326,7 @@ pub(crate) fn spawn_ffmpeg_worker<M: Send + Sync + 'static>(
             let mut frames_emitted: u64 = 0;
             let mut restart_encoder = false;
             let mut input_closed = false;
-            let mut pending_write: Option<(Vec<u8>, usize, Option<M>)> = None;
+            let mut pending_write: Option<(R, usize, Option<M>)> = None;
             let mut inflight_meta: VecDeque<M> = VecDeque::with_capacity(16);
 
             loop {
@@ -1364,7 +1364,7 @@ pub(crate) fn spawn_ffmpeg_worker<M: Send + Sync + 'static>(
                     frame = raw_rx.recv(), if !input_closed && pending_write.is_none() => {
                         match frame {
                             Some((rgb, meta)) => {
-                                if !rgb.is_empty() {
+                                if !rgb.as_ref().is_empty() {
                                     pending_write = Some((rgb, 0, Some(meta)));
                                 }
                             }
@@ -1376,14 +1376,14 @@ pub(crate) fn spawn_ffmpeg_worker<M: Send + Sync + 'static>(
                     }
                     res = async {
                         let (data, off, _) = pending_write.as_ref().unwrap();
-                        stdin.as_mut().unwrap().write(&data[*off..]).await
+                        stdin.as_mut().unwrap().write(&data.as_ref()[*off..]).await
                     }, if pending_write.is_some() => {
                         match res {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
                                 let finished = if let Some((data, off, _)) = pending_write.as_mut() {
                                     *off += n;
-                                    *off >= data.len()
+                                    *off >= data.as_ref().len()
                                 } else {
                                     false
                                 };
