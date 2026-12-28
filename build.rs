@@ -252,6 +252,9 @@ fn build_qsv(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error::
 fn build_vpl(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error::Error>> {
     use std::process::Command;
     println!("cargo:rerun-if-changed=src/desktop/native_vpl.c");
+    println!("cargo:rerun-if-changed=src/desktop/native_vpl_c/init.inc");
+    println!("cargo:rerun-if-changed=src/desktop/native_vpl_c/slots.inc");
+    println!("cargo:rerun-if-changed=src/desktop/native_vpl_c/encode.inc");
     let va_flags = Command::new("pkg-config")
         .args(["--cflags", "--libs", "libva", "libva-drm"])
         .output()?;
