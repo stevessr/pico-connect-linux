@@ -219,7 +219,7 @@ fn prefixed_desktop_observation_and_diagnostics_read_prefix_bytes() {
     ];
     let prefix = fmt.extensions_header_prefix(41, &exts).unwrap();
     let au = Bytes::from_static(&[0, 0, 0, 1, 0x40, 0x01]);
-    let pkt = TransportPacket::with_prefix(3, Some(prefix), au.clone());
+    let pkt = OutboundPacket::with_prefix(3, Some(prefix), au.clone());
     assert_eq!(diagnostic_dynamic_index_packet(&pkt), Some(41));
 
     let q = Arc::new(QueuedVideoQueue::new());
@@ -241,14 +241,14 @@ fn prefixed_desktop_observation_and_diagnostics_read_prefix_bytes() {
     // MAX_PER_CHANNEL_VIDEO_BYTES (rather than expanding to MAX_KEYFRAME_BYTES).
     let half = MAX_PER_CHANNEL_VIDEO_BYTES / 2;
     assert!(q.push_desktop_frame(
-        TransportPacket::new(4, Bytes::from(vec![0u8; half - 64])),
+        OutboundPacket::new(4, Bytes::from(vec![0u8; half - 64])),
         false,
         Some(60),
         false,
     ));
     let big_prefix = PacketPrefix::from_slice(&[0xAA; 64]).unwrap();
     assert!(q.push_desktop_frame(
-        TransportPacket::with_prefix(4, Some(big_prefix), Bytes::from(vec![0u8; half])),
+        OutboundPacket::with_prefix(4, Some(big_prefix), Bytes::from(vec![0u8; half])),
         false,
         Some(60),
         false,
@@ -256,13 +256,16 @@ fn prefixed_desktop_observation_and_diagnostics_read_prefix_bytes() {
     // Total is already MAX_PER_CHANNEL_VIDEO_BYTES; even a 1-byte follow-up P-frame
     // must be rejected because prefix bytes were counted.
     assert!(!q.push_desktop_frame(
-        TransportPacket::new(4, Bytes::from_static(b"x")),
+        OutboundPacket::new(4, Bytes::from_static(b"x")),
         false,
         Some(60),
         false,
     ));
+    let popped = q.try_pop().unwrap();
+    assert_eq!(popped.pkt.channel, 3);
+    assert_eq!(popped.pkt.payload.as_ptr(), au.as_ptr());
     let (_, purged_bytes, _) = q.purge_all();
-    assert_eq!(purged_bytes, (prefix.len() + au.len()) + MAX_PER_CHANNEL_VIDEO_BYTES);
+    assert_eq!(purged_bytes, MAX_PER_CHANNEL_VIDEO_BYTES);
 }
 
 #[test]

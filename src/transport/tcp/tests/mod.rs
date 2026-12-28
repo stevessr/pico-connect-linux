@@ -10,7 +10,7 @@ use super::transport::{
 };
 use super::*;
 use crate::transport::{
-    TransportPacket, framing::PacketDecoder, framing::encode_reconnect_hello,
+    OutboundPacket, TransportPacket, framing::PacketDecoder, framing::encode_reconnect_hello,
     speaker::{PriorityReceiver, SpeakerQueue},
 };
 use crate::transport::framing::encode_packet;
@@ -21,9 +21,9 @@ mod reconnect_and_dial;
 mod transport_policy;
 mod video_queue;
 
-fn stereo_pair(left: u8, right: u8) -> [TransportPacket; 2] {
+fn stereo_pair(left: u8, right: u8) -> [OutboundPacket; 2] {
     [
-        TransportPacket::new(left, Bytes::from_static(b"left")),
-        TransportPacket::new(right, Bytes::from_static(b"right")),
+        OutboundPacket::new(left, Bytes::from_static(b"left")),
+        OutboundPacket::new(right, Bytes::from_static(b"right")),
     ]
 }

@@ -1,12 +1,3 @@
-//! Direct USB bulk transport for PICO headsets (`nusb` pure-Rust libusb alternative).
-//!
-//! Matches the exact 30-entry `kDefaultUsbDeviceDescriptorInfoList` extracted from
-//! `ps_service::ServiceDetectorImpl::StartUsbServer()` in PICO Connect v20.6.7.8:
-//! - Vendor 0x2D40 (PICO): PIDs 0x00B4..=0x00B7, 0x00C0..=0x00CB, 0x00CD..=0x00D8
-//! - Vendor 0x05C6 (Qualcomm): PIDs 0x9101, 0x9102
-//! - Vendor-specific CSP interface (class 0xFF, subclass 0xFF, protocol 0x00; fallback 0xFF)
-//!   with bulk IN/OUT endpoints.
-
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,253 +6,15 @@ use nusb::transfer::{Direction, EndpointType, RequestBuffer, TransferError};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
-use super::TransportPacket;
-use super::framing::{PacketDecoder, packet_header};
-use super::tcp::{PeerSender, UsbLinkSpeed};
+use super::tuning::{
+    USB_OUT_CHUNK_TIMEOUT, classify_usb_speed, fill_usb_chunk, input_packet_limit,
+    usb_in_concurrent, usb_out_timeout_remaining, usb_out_tuning,
+};
+use crate::transport::TransportPacket;
+use crate::transport::framing::{PacketDecoder, packet_header};
+use crate::transport::tcp::{PeerSender, UsbLinkSpeed};
 
-fn classify_usb_speed(speed: Option<nusb::Speed>, ep_out_mps: usize) -> UsbLinkSpeed {
-    match speed {
-        Some(nusb::Speed::Low | nusb::Speed::Full | nusb::Speed::High) => UsbLinkSpeed::HighSpeed,
-        Some(nusb::Speed::Super | nusb::Speed::SuperPlus) => UsbLinkSpeed::SuperSpeed,
-        Some(_) => UsbLinkSpeed::SuperSpeed,
-        None if ep_out_mps >= 1024 => UsbLinkSpeed::SuperSpeed,
-        None if ep_out_mps > 0 => UsbLinkSpeed::HighSpeed,
-        None => UsbLinkSpeed::Unknown,
-    }
-}
-
-// Chunk large frames (e.g. 200-400 KB IDR video frames) into pipelined USB bulk URBs
-// so Android `/dev/usb_csp` gadget buffers stay fed without stop-and-wait latency.
-// USB 3.0 SuperSpeed uses 128 KiB x 6 in-flight URBs (4-8x fewer usbfs submits/IRQs).
-const USB_BULK_CHUNK: usize = 16 * 1024;
-const USB_OUT_INFLIGHT: usize = 4;
-const USB_BULK_CHUNK_SS: usize = 128 * 1024;
-const USB_OUT_INFLIGHT_SS: usize = 6;
-
-fn usb_in_concurrent(speed: UsbLinkSpeed) -> usize {
-    match speed {
-        UsbLinkSpeed::SuperSpeed => 16,
-        _ => 8,
-    }
-}
-
-fn usb_out_tuning(speed: UsbLinkSpeed) -> (usize, usize) {
-    let (mut chunk, mut inflight) = match speed {
-        UsbLinkSpeed::SuperSpeed => (USB_BULK_CHUNK_SS, USB_OUT_INFLIGHT_SS),
-        _ => (USB_BULK_CHUNK, USB_OUT_INFLIGHT),
-    };
-    if let Some(kb) = std::env::var("PICO_USB_BULK_CHUNK_KB")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-    {
-        chunk = kb.clamp(16, 256) * 1024;
-    }
-    if let Some(n) = std::env::var("PICO_USB_OUT_INFLIGHT")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-    {
-        inflight = n.clamp(2, 8);
-    }
-    (chunk, inflight)
-}
-
-const USB_OUT_CHUNK_TIMEOUT: Duration = Duration::from_secs(10);
-
-fn usb_out_timeout_remaining(oldest_elapsed: Duration, limit: Duration) -> Option<Duration> {
-    limit.checked_sub(oldest_elapsed).filter(|d| !d.is_zero())
-}
-
-fn fill_usb_chunk(
-    header: &[u8; 5],
-    prefix: &[u8],
-    payload: &[u8],
-    offset: usize,
-    chunk_size: usize,
-    out: &mut Vec<u8>,
-) -> usize {
-    out.clear();
-    let prefix_end = header.len() + prefix.len();
-    let total = prefix_end + payload.len();
-    if offset >= total {
-        return total;
-    }
-    let mut rem = chunk_size.min(total - offset);
-    let mut pos = offset;
-    if pos < header.len() {
-        let take = rem.min(header.len() - pos);
-        out.extend_from_slice(&header[pos..pos + take]);
-        pos += take;
-        rem -= take;
-    }
-    if rem > 0 && pos < prefix_end {
-        let pref_off = pos - header.len();
-        let take = rem.min(prefix.len() - pref_off);
-        out.extend_from_slice(&prefix[pref_off..pref_off + take]);
-        pos += take;
-        rem -= take;
-    }
-    if rem > 0 {
-        let pay_off = pos - prefix_end;
-        out.extend_from_slice(&payload[pay_off..pay_off + rem]);
-        pos += rem;
-    }
-    pos
-}
-
-/// HMD -> PC carries RPC/Switch/Audio/Tracking only (never > 64 KiB in practice);
-/// cap it so any framing desync fails fast instead of silently swallowing 32 MiB.
-const USB_IN_MAX_PACKET_LEN: usize = 256 * 1024;
-
-fn input_packet_limit(decoder: &PacketDecoder, clipboard: bool) -> usize {
-    match decoder.peek_header() {
-        // Only control channels carry clipboard events plus their RPC envelope, and
-        // only while sharing is on; otherwise keep the fail-fast desync limit.
-        Some((0..=2, _)) if clipboard => crate::clipboard::MAX_EVENT + 4096,
-        _ => USB_IN_MAX_PACKET_LEN,
-    }
-}
-
-#[test]
-fn clipboard_usb_limit_is_restricted_to_control_channels() {
-    for clipboard in [false, true] {
-        for channel in [0u8, 1, 2, 3, 255] {
-            let mut decoder = PacketDecoder::new();
-            decoder.push(&[channel]);
-            assert_eq!(
-                input_packet_limit(&decoder, clipboard),
-                USB_IN_MAX_PACKET_LEN
-            );
-            decoder.push(&1_000_000u32.to_be_bytes());
-            assert_eq!(
-                decoder
-                    .decode_next_with_limit(input_packet_limit(&decoder, clipboard))
-                    .is_ok(),
-                clipboard && channel <= 2
-            );
-        }
-    }
-}
-
-/// Exact VID/PID table from `ServiceDetectorImpl::StartUsbServer()`.
-pub const PICO_USB_DEVICES: &[(u16, u16)] = &[
-    (0x2D40, 0x00C0),
-    (0x2D40, 0x00C1),
-    (0x2D40, 0x00C2),
-    (0x2D40, 0x00C3),
-    (0x2D40, 0x00C4),
-    (0x2D40, 0x00C5),
-    (0x2D40, 0x00C6),
-    (0x2D40, 0x00C7),
-    (0x2D40, 0x00C8),
-    (0x2D40, 0x00C9),
-    (0x2D40, 0x00CA),
-    (0x2D40, 0x00CB),
-    (0x2D40, 0x00CD),
-    (0x2D40, 0x00CE),
-    (0x2D40, 0x00CF),
-    (0x2D40, 0x00D0),
-    (0x2D40, 0x00D1),
-    (0x2D40, 0x00D2),
-    (0x2D40, 0x00D3),
-    (0x2D40, 0x00D4),
-    (0x2D40, 0x00D5),
-    (0x2D40, 0x00D6),
-    (0x2D40, 0x00D7),
-    (0x2D40, 0x00D8),
-    (0x2D40, 0x00B4),
-    (0x2D40, 0x00B5),
-    (0x2D40, 0x00B6),
-    (0x2D40, 0x00B7),
-    (0x05C6, 0x9101),
-    (0x05C6, 0x9102),
-];
-
-pub fn is_pico_usb_device(vid: u16, pid: u16) -> bool {
-    PICO_USB_DEVICES.contains(&(vid, pid))
-}
-
-/// Spawn a stoppable USB watcher that polls for attached PICO headsets and emits connected transports.
-pub fn spawn_usb_watcher(
-    new_conn_tx: mpsc::Sender<(PeerSender, mpsc::Receiver<TransportPacket>)>,
-    mut stop_rx: watch::Receiver<bool>,
-    clipboard_rx: watch::Receiver<bool>,
-) {
-    tokio::spawn(async move {
-        let active_devices = Arc::new(Mutex::new(HashSet::<(u8, u8)>::new()));
-        let mut tick = tokio::time::interval(Duration::from_secs(2));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-        loop {
-            tokio::select! {
-                res = stop_rx.changed() => {
-                    if res.is_err() || *stop_rx.borrow() {
-                        debug!("{}", crate::i18n::tr("USB watcher stopped", "USB 监听已停止"));
-                        break;
-                    }
-                }
-                _ = new_conn_tx.closed() => {
-                    break;
-                }
-                _ = tick.tick() => {
-                    let list_res = tokio::task::spawn_blocking(|| {
-                        nusb::list_devices().map(|iter| iter.collect::<Vec<_>>())
-                    })
-                    .await;
-                    match list_res {
-                        Ok(Ok(devices)) => {
-                            let mut seen = HashSet::new();
-                            for dev_info in devices {
-                                if !is_pico_usb_device(dev_info.vendor_id(), dev_info.product_id()) {
-                                    continue;
-                                }
-                                let key = (dev_info.bus_number(), dev_info.device_address());
-                                seen.insert(key);
-                                if !active_devices.lock().unwrap().insert(key) {
-                                    continue;
-                                }
-                                let label = format!(
-                                    "usb:{:04x}:{:04x}@{}:{}",
-                                    dev_info.vendor_id(),
-                                    dev_info.product_id(),
-                                    key.0,
-                                    key.1
-                                );
-                                match open_pico_usb_bulk(
-                                    &dev_info,
-                                    label.clone(),
-                                    key,
-                                    Arc::clone(&active_devices),
-                                    stop_rx.clone(),
-                                    clipboard_rx.clone(),
-                                ) {
-                                    Ok((sender, rx)) => {
-                                        info!(device = %label, "{}", crate::i18n::tr("opened PICO USB bulk transport", "已打开 PICO USB 批量传输"));
-                                        if new_conn_tx.send((sender, rx)).await.is_err() {
-                                            return;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        active_devices.lock().unwrap().remove(&key);
-                                        debug!(device = %label, "{}", crate::tr_fmt!("USB open skipped: {e}", "已跳过打开 USB 设备：{e}"));
-                                    }
-                                }
-                            }
-                            active_devices.lock().unwrap().retain(|k| seen.contains(k));
-                        }
-                        Ok(Err(e)) => {
-                            debug!("{}", crate::tr_fmt!("USB enumerate failed: {e}", "枚举 USB 设备失败：{e}"));
-                        }
-                        Err(e) => {
-                            debug!("{}", crate::tr_fmt!("USB enumerate task join error: {e}", "等待 USB 枚举任务结束时出错：{e}"));
-                        }
-                    }
-                }
-            }
-        }
-    });
-}
-
-fn open_pico_usb_bulk(
+pub(super) fn open_pico_usb_bulk(
     dev_info: &nusb::DeviceInfo,
     label: String,
     key: (u8, u8),
@@ -376,7 +129,7 @@ fn open_pico_usb_bulk(
             wire_len: usize,
         }
         fn make_active(
-            pkt: TransportPacket,
+            pkt: crate::transport::OutboundPacket,
             audio_since: Option<Instant>,
             is_video: bool,
             label: &str,
@@ -425,7 +178,7 @@ fn open_pico_usb_bulk(
             while out_queue.pending() < usb_inflight {
                 if cur_pkt.is_none() {
                     if let Some((p, at)) = ctrl_rx.try_recv_timed() {
-                        cur_pkt = make_active(p, at, false, &label_out);
+                        cur_pkt = make_active(p.into(), at, false, &label_out);
                     } else if let Ok(video) = video_rx.try_recv() {
                         if let Some(p) = video.into_current() {
                             cur_pkt = make_active(p, None, true, &label_out);
@@ -535,7 +288,7 @@ fn open_pico_usb_bulk(
                 }
                 c = ctrl_rx.recv_timed(), if can_accept_next => {
                     match c {
-                        Some((p, at)) => cur_pkt = make_active(p, at, false, &label_out),
+                        Some((p, at)) => cur_pkt = make_active(p.into(), at, false, &label_out),
                         None => ctrl_closed = true,
                     }
                 }
@@ -548,7 +301,7 @@ fn open_pico_usb_bulk(
                         }
                         None => {
                             match ctrl_rx.recv_timed().await {
-                                Some((p, at)) => cur_pkt = make_active(p, at, false, &label_out),
+                                Some((p, at)) => cur_pkt = make_active(p.into(), at, false, &label_out),
                                 None => ctrl_closed = true,
                             }
                         }
@@ -888,105 +641,4 @@ fn open_pico_usb_bulk(
     });
 
     Ok((sender, in_rx))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use bytes::BytesMut;
-
-    #[test]
-    fn fill_usb_chunk_matches_encode_packet_with_prefix() {
-        let prefix: Vec<u8> = (0..57).map(|i| (i * 17 % 251) as u8).collect();
-        for chunk_size in [1usize, 3, 5, 6, 7, 13, 30, 57, 61, 62, 63, USB_BULK_CHUNK, USB_BULK_CHUNK_SS] {
-            for len in [0usize, 1, 7, 123, chunk_size.saturating_sub(5), 2048] {
-                let payload: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
-                let mut full = Vec::with_capacity(prefix.len() + payload.len());
-                full.extend_from_slice(&prefix);
-                full.extend_from_slice(&payload);
-                let mut expected = BytesMut::new();
-                super::super::framing::encode_packet(7, &full, &mut expected).unwrap();
-
-                let header = packet_header(7, full.len()).unwrap();
-                let mut got = Vec::new();
-                let mut buf = Vec::with_capacity(chunk_size);
-                let mut off = 0;
-                while off < expected.len() {
-                    off = fill_usb_chunk(&header, &prefix, &payload, off, chunk_size, &mut buf);
-                    assert!(!buf.is_empty() && buf.len() <= chunk_size);
-                    got.extend_from_slice(&buf);
-                }
-                assert_eq!(got, expected.as_ref(), "mismatch for chunk={chunk_size} len={len}");
-            }
-        }
-    }
-
-    #[test]
-    fn fill_usb_chunk_matches_encode_packet() {
-        for chunk_size in [USB_BULK_CHUNK, USB_BULK_CHUNK_SS] {
-            for len in [
-                0usize,
-                1,
-                123,
-                chunk_size - 5,
-                chunk_size,
-                200 * 1024 + 17,
-            ] {
-                let payload: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
-                let mut expected = BytesMut::new();
-                super::super::framing::encode_packet(7, &payload, &mut expected).unwrap();
-
-                let header = packet_header(7, payload.len()).unwrap();
-                let mut got = Vec::new();
-                let mut buf = Vec::with_capacity(chunk_size);
-                let mut off = 0;
-                while off < expected.len() {
-                    off = fill_usb_chunk(&header, &[], &payload, off, chunk_size, &mut buf);
-                    assert!(!buf.is_empty() && buf.len() <= chunk_size);
-                    got.extend_from_slice(&buf);
-                }
-                assert_eq!(got, expected.as_ref(), "mismatch for chunk={chunk_size} len={len}");
-            }
-        }
-    }
-
-    #[test]
-    fn usb_out_tuning_scales_for_superspeed() {
-        assert_eq!(usb_out_tuning(UsbLinkSpeed::HighSpeed), (USB_BULK_CHUNK, USB_OUT_INFLIGHT));
-        assert_eq!(usb_out_tuning(UsbLinkSpeed::Unknown), (USB_BULK_CHUNK, USB_OUT_INFLIGHT));
-        assert_eq!(usb_out_tuning(UsbLinkSpeed::SuperSpeed), (USB_BULK_CHUNK_SS, USB_OUT_INFLIGHT_SS));
-        assert_eq!(usb_in_concurrent(UsbLinkSpeed::SuperSpeed), 16);
-        assert_eq!(usb_in_concurrent(UsbLinkSpeed::HighSpeed), 8);
-        assert_eq!(usb_in_concurrent(UsbLinkSpeed::Unknown), 8);
-    }
-
-    #[test]
-    fn classify_usb_speed_maps_known_and_fallback_values() {
-        assert_eq!(classify_usb_speed(Some(nusb::Speed::Low), 64), UsbLinkSpeed::HighSpeed);
-        assert_eq!(classify_usb_speed(Some(nusb::Speed::Full), 64), UsbLinkSpeed::HighSpeed);
-        assert_eq!(classify_usb_speed(Some(nusb::Speed::High), 512), UsbLinkSpeed::HighSpeed);
-        assert_eq!(classify_usb_speed(Some(nusb::Speed::Super), 1024), UsbLinkSpeed::SuperSpeed);
-        assert_eq!(classify_usb_speed(Some(nusb::Speed::SuperPlus), 1024), UsbLinkSpeed::SuperSpeed);
-        assert_eq!(classify_usb_speed(None, 1024), UsbLinkSpeed::SuperSpeed);
-        assert_eq!(classify_usb_speed(None, 512), UsbLinkSpeed::HighSpeed);
-        assert_eq!(classify_usb_speed(None, 0), UsbLinkSpeed::Unknown);
-    }
-
-    #[test]
-    fn usb_out_timeout_remaining_rearms_while_progressing_and_expires_on_stall() {
-        let limit = Duration::from_secs(10);
-        assert_eq!(
-            usb_out_timeout_remaining(Duration::from_secs(0), limit),
-            Some(limit)
-        );
-        assert_eq!(
-            usb_out_timeout_remaining(Duration::from_secs(3), limit),
-            Some(Duration::from_secs(7))
-        );
-        assert_eq!(usb_out_timeout_remaining(limit, limit), None);
-        assert_eq!(
-            usb_out_timeout_remaining(Duration::from_secs(11), limit),
-            None
-        );
-    }
 }

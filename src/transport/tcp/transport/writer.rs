@@ -19,7 +19,7 @@ use super::super::{
     should_split_stereo_for_audio, tcp_unsent_bytes,
 };
 use crate::transport::{
-    TransportPacket, framing::packet_header, speaker::{PriorityReceiver, SpeakerQueue},
+    OutboundPacket, framing::packet_header, speaker::{PriorityReceiver, SpeakerQueue},
 };
 
 const TCP_IDLE_POLL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -119,7 +119,7 @@ pub(in crate::transport::tcp) fn diagnostic_dynamic_index(payload: &[u8]) -> Opt
     Some(u32::from_be_bytes(payload.first_chunk::<4>().copied()?))
 }
 
-pub(in crate::transport::tcp) fn diagnostic_dynamic_index_packet(pkt: &TransportPacket) -> Option<u32> {
+pub(in crate::transport::tcp) fn diagnostic_dynamic_index_packet(pkt: &OutboundPacket) -> Option<u32> {
     let prefix = pkt.prefix_slice();
     if prefix.is_empty() {
         return diagnostic_dynamic_index(&pkt.payload);
@@ -213,7 +213,7 @@ pub(in crate::transport::tcp) async fn run_writer_half(
 
     // Once dequeued, finish both eyes on this connection, even across
     // a purge. Keep control/audio priority between the two wire packets.
-    let mut pending_eye: Option<(TransportPacket, Instant)> = None;
+    let mut pending_eye: Option<(OutboundPacket, Instant)> = None;
     let mut last_video_write: [Option<Instant>; 256] = [None; 256];
     let speaker = Arc::clone(&ctrl_rx.speaker);
     let mut last_audio_write: Option<Instant> = None;
@@ -232,7 +232,7 @@ pub(in crate::transport::tcp) async fn run_writer_half(
                 continue;
             }
             c = ctrl_rx.recv_timed() => match c {
-                Some((p, at)) => (p, None, None, at, None),
+                Some((p, at)) => (OutboundPacket::from(p), None, None, at, None),
                 None => {
                     session_closed = true;
                     break;
@@ -365,7 +365,7 @@ pub(in crate::transport::tcp) async fn run_writer_half(
         };
         let write_started = video_since.or(audio_since).map(|_| Instant::now());
         if let (Some(since), Some(now)) = (video_since, write_started)
-            && let Some(mate_len) = mate_pkt.as_ref().map(TransportPacket::total_len)
+            && let Some(mate_len) = mate_pkt.as_ref().map(OutboundPacket::total_len)
             && {
                 let audio_active = speaker.recently_active(now);
                 let unsent = if audio_active {

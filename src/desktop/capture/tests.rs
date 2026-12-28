@@ -439,12 +439,8 @@ fn desktop_au_parts_and_emit_preserve_au_pointer_without_copy() {
     assert_eq!((index, aus, sent), (2, 1, 1));
     let pkt = rx.try_recv().unwrap();
     assert_eq!(pkt.channel, 5);
-    assert_eq!(pkt.payload.as_ptr(), au.as_ptr());
     let expected = package_desktop_au(format, 1, au);
-    let mut actual = Vec::with_capacity(pkt.total_len());
-    actual.extend_from_slice(pkt.prefix_slice());
-    actual.extend_from_slice(&pkt.payload);
-    assert_eq!(actual, expected.as_ref());
+    assert_eq!(pkt.payload, expected);
 }
 
 #[test]

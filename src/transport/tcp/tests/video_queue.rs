@@ -398,3 +398,39 @@ fn queued_video_queue_purge_all_and_keyframe_gating() {
     ));
     assert!(q.try_pop().is_some());
 }
+
+#[test]
+fn byte_limit_only_expands_for_large_keyframe_head() {
+    let large = MAX_PER_CHANNEL_VIDEO_BYTES / 2 + 1;
+    let followup = MAX_PER_CHANNEL_VIDEO_BYTES / 2;
+
+    // A large queued P-frame keeps byte_limit at MAX_PER_CHANNEL_VIDEO_BYTES.
+    let q = QueuedVideoQueue::new();
+    assert!(q.push_desktop_frame(
+        OutboundPacket::new(3, Bytes::from(vec![1u8; large])),
+        false,
+        Some(60),
+        false,
+    ));
+    assert!(!q.push_desktop_frame(
+        OutboundPacket::new(3, Bytes::from(vec![2u8; followup])),
+        false,
+        Some(60),
+        false,
+    ));
+
+    // A large queued keyframe expands byte_limit to MAX_KEYFRAME_BYTES.
+    let q = QueuedVideoQueue::new();
+    assert!(q.push_desktop_frame(
+        OutboundPacket::new(3, Bytes::from(vec![1u8; large])),
+        true,
+        Some(60),
+        false,
+    ));
+    assert!(q.push_desktop_frame(
+        OutboundPacket::new(3, Bytes::from(vec![2u8; followup])),
+        false,
+        Some(60),
+        false,
+    ));
+}

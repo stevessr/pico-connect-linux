@@ -6,15 +6,16 @@ pub mod usb;
 
 use std::fmt;
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 
 /// Maximum length of an inline stack-allocated packet prefix.
-/// Covers `KDynamic` (60 B), legacy 10.6.6 `KDynamic` (48 B), and desktop
-/// `KDynamicExtension` headers (`TimeStatics` + `CodecInfo` = 57 B, or with
-/// `LayerInfo` + `GazePoint2D` = 105 B) without heap allocation.
+/// Covers `KDynamic` (60 B), legacy 10.6.6 `KDynamic` (48 B), desktop
+/// `KDynamicExtension` + optional HDR CLL SEI (57 + 16 = 73 B), and VR
+/// `KDynamicExtension` (`LayerInfo` + `TimeStatics` + `CodecInfo` +
+/// `GazePoint2D` = 105 B) without heap allocation.
 pub const MAX_PACKET_PREFIX: usize = 128;
 
-/// Optional small stack-allocated header prepended before [`TransportPacket::payload`]
+/// Optional small stack-allocated header prepended before [`OutboundPacket::payload`]
 /// on the wire so callers that already own a `Bytes` access unit can avoid copying it.
 #[derive(Clone, Copy)]
 pub struct PacketPrefix {
@@ -68,6 +69,22 @@ impl PacketPrefix {
     pub fn as_slice(&self) -> &[u8] {
         &self.bytes[..self.len as usize]
     }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.bytes[..self.len as usize]
+    }
+
+    #[inline]
+    pub fn try_extend_from_slice(&mut self, src: &[u8]) -> bool {
+        let start = self.len();
+        if src.len() > MAX_PACKET_PREFIX - start {
+            return false;
+        }
+        self.bytes[start..start + src.len()].copy_from_slice(src);
+        self.len = (start + src.len()) as u8;
+        true
+    }
 }
 
 impl PartialEq for PacketPrefix {
@@ -84,15 +101,40 @@ impl fmt::Debug for PacketPrefix {
     }
 }
 
-/// A single multiplexed packet over TCP or USB transport.
+/// Compact multiplexed packet used for inbound RX, control, and audio channels.
+/// Kept prefix-free so high-rate queues and channels stay cache-friendly.
 #[derive(Debug, Clone)]
 pub struct TransportPacket {
+    pub channel: u8,
+    pub payload: Bytes,
+}
+
+const _: () = assert!(std::mem::size_of::<TransportPacket>() <= 40);
+
+impl TransportPacket {
+    #[inline]
+    pub const fn new(channel: u8, payload: Bytes) -> Self {
+        Self { channel, payload }
+    }
+}
+
+/// Outbound video packet supporting an optional inline [`PacketPrefix`]
+/// prepended via `writev` (TCP) or chunked copy (USB) without copying `payload`.
+#[derive(Debug, Clone)]
+pub struct OutboundPacket {
     pub channel: u8,
     pub prefix: Option<PacketPrefix>,
     pub payload: Bytes,
 }
 
-impl TransportPacket {
+impl From<TransportPacket> for OutboundPacket {
+    #[inline]
+    fn from(pkt: TransportPacket) -> Self {
+        Self::new(pkt.channel, pkt.payload)
+    }
+}
+
+impl OutboundPacket {
     #[inline]
     pub const fn new(channel: u8, payload: Bytes) -> Self {
         Self {
@@ -136,6 +178,20 @@ impl TransportPacket {
             }
         }
         None
+    }
+
+    /// Flatten into a compact [`TransportPacket`] (zero-copy when unprefixed).
+    /// Used only on the test `VideoTx::Mpsc` sink.
+    #[inline]
+    pub fn into_transport_packet(self) -> TransportPacket {
+        let prefix = self.prefix_slice();
+        if prefix.is_empty() {
+            return TransportPacket::new(self.channel, self.payload);
+        }
+        let mut buf = BytesMut::with_capacity(prefix.len() + self.payload.len());
+        buf.put_slice(prefix);
+        buf.put_slice(&self.payload);
+        TransportPacket::new(self.channel, buf.freeze())
     }
 }
 

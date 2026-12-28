@@ -9,12 +9,12 @@ use super::{
     LinkSample, MAX_KEYFRAME_BYTES, MAX_PER_CHANNEL_VIDEO_BYTES, MAX_PER_CHANNEL_VIDEO_PACKETS,
     STALE_VIDEO_AGE, TcpInfoSnapshot, VideoNetworkFeedback, WriteWindow, desktop_frame_age,
 };
-use crate::transport::TransportPacket;
+use crate::transport::OutboundPacket;
 
 
 pub(super) struct QueuedVideoPacket {
-    pub(super) pkt: TransportPacket,
-    pub(super) mate: Option<TransportPacket>,
+    pub(super) pkt: OutboundPacket,
+    pub(super) mate: Option<OutboundPacket>,
     pub(super) enqueued_at: Instant,
     pub(super) max_age: Duration,
     pub(super) is_keyframe: bool,
@@ -26,7 +26,7 @@ impl QueuedVideoPacket {
     }
 
     pub(super) fn payload_bytes(&self) -> usize {
-        self.pkt.total_len() + self.mate.as_ref().map_or(0, TransportPacket::total_len)
+        self.pkt.total_len() + self.mate.as_ref().map_or(0, OutboundPacket::total_len)
     }
 }
 
@@ -105,7 +105,7 @@ fn stereo_fits_per_eye(state: &ChannelVideoState, incoming: [usize; 2]) -> bool 
     // At most four pending pairs. Apply the original independent per-eye
     // budgets without keeping duplicate counters or separate eye queues.
     let sizes = |item: &QueuedVideoPacket| {
-        [item.pkt.total_len(), item.mate.as_ref().map_or(0, TransportPacket::total_len)]
+        [item.pkt.total_len(), item.mate.as_ref().map_or(0, OutboundPacket::total_len)]
     };
     let head = state.items.front().map_or([0; 2], sizes);
     let mut totals = incoming;
@@ -154,16 +154,16 @@ impl QueuedVideoQueue {
         self.overflowed.load(Ordering::Acquire) || self.has_pending.load(Ordering::Acquire)
     }
 
-    pub fn push(&self, pkt: TransportPacket) -> bool {
-        self.push_internal(pkt, false, false, None, false, false)
+    pub fn push(&self, pkt: impl Into<OutboundPacket>) -> bool {
+        self.push_internal(pkt.into(), false, false, None, false, false)
     }
 
-    pub fn push_frame(&self, pkt: TransportPacket, is_keyframe: bool) -> bool {
-        self.push_internal(pkt, is_keyframe, true, None, false, false)
+    pub fn push_frame(&self, pkt: impl Into<OutboundPacket>, is_keyframe: bool) -> bool {
+        self.push_internal(pkt.into(), is_keyframe, true, None, false, false)
     }
 
     /// Admit and dequeue direct SteamVR eyes as one unit, but keep separate wire packets.
-    pub(super) fn push_stereo_pair(&self, pair: [TransportPacket; 2], keyframe: bool, fps: u32) -> bool {
+    pub(super) fn push_stereo_pair(&self, pair: [OutboundPacket; 2], keyframe: bool, fps: u32) -> bool {
         let [left, right] = pair;
         let channels = [left.channel, right.channel];
         if self.closed.load(Ordering::Acquire) || channels.contains(&0) || channels[0] == channels[1] {
@@ -225,11 +225,11 @@ impl QueuedVideoQueue {
         true
     }
 
-    pub(super) fn push_desktop_frame(&self, pkt: TransportPacket, is_keyframe: bool, low_buffer_fps: Option<u32>, native: bool) -> bool {
-        self.push_internal(pkt, is_keyframe, true, low_buffer_fps.map(desktop_frame_age), native, true)
+    pub(super) fn push_desktop_frame(&self, pkt: impl Into<OutboundPacket>, is_keyframe: bool, low_buffer_fps: Option<u32>, native: bool) -> bool {
+        self.push_internal(pkt.into(), is_keyframe, true, low_buffer_fps.map(desktop_frame_age), native, true)
     }
 
-    fn push_internal(&self, pkt: TransportPacket, is_keyframe: bool, keyframe_gated: bool, desktop_age: Option<Duration>, native: bool, desktop: bool) -> bool {
+    fn push_internal(&self, pkt: OutboundPacket, is_keyframe: bool, keyframe_gated: bool, desktop_age: Option<Duration>, native: bool, desktop: bool) -> bool {
         if self.closed.load(Ordering::Acquire) {
             return false;
         }

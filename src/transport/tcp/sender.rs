@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::{QueuedVideoQueue, VideoNetworkFeedback, desktop_low_buffer};
 use crate::transport::{
-    CHANNEL_RPC_MAIN, PacketPrefix, TransportPacket,
+    CHANNEL_RPC_MAIN, OutboundPacket, PacketPrefix, TransportPacket,
     speaker::{PriorityReceiver, SpeakerQueue},
 };
 
@@ -23,12 +23,12 @@ enum VideoTx {
 /// Bulk OUT may be occupied with an earlier frame during a desktop
 /// handover. Discard queued packets at dequeue, never mid-USB-frame.
 pub(in crate::transport) struct UsbVideo {
-    packet: TransportPacket,
+    packet: OutboundPacket,
     desktop: Option<(DesktopEncoderObservation, u64)>,
 }
 
 impl UsbVideo {
-    pub(in crate::transport) fn into_current(self) -> Option<TransportPacket> {
+    pub(in crate::transport) fn into_current(self) -> Option<OutboundPacket> {
         if let Some((observation, epoch)) = self.desktop {
             let state = observation.0.lock().unwrap();
             if state.retired || state.attempt != epoch { return None; }
@@ -553,7 +553,7 @@ impl PeerSender {
         prefix: Option<PacketPrefix>,
         payload: Bytes,
     ) -> bool {
-        let pkt = TransportPacket::with_prefix(channel, prefix, payload);
+        let pkt = OutboundPacket::with_prefix(channel, prefix, payload);
         Self::dump_video_packet(channel, pkt.prefix_slice(), &pkt.payload);
         let len = pkt.total_len();
         let accepted = match &self.video_tx {
@@ -566,7 +566,7 @@ impl PeerSender {
                 }
                 ok
             }
-            VideoTx::Mpsc(tx) => tx.try_send(pkt).is_ok(),
+            VideoTx::Mpsc(tx) => tx.try_send(pkt.into_transport_packet()).is_ok(),
             VideoTx::Managed(q) => q.push(pkt),
         };
         self.account_video(channel, len, accepted)
@@ -603,7 +603,7 @@ impl PeerSender {
         fps: u32,
         native: bool,
     ) -> bool {
-        let pkt = TransportPacket::with_prefix(channel, prefix, payload);
+        let pkt = OutboundPacket::with_prefix(channel, prefix, payload);
         let len = pkt.total_len();
         if self.benchmark_origin.is_some() {
             // Count complete encoded access units, then discard immediately.
@@ -640,7 +640,7 @@ impl PeerSender {
                 }
                 ok
             }
-            VideoTx::Mpsc(tx) => tx.try_send(pkt).is_ok(),
+            VideoTx::Mpsc(tx) => tx.try_send(pkt.into_transport_packet()).is_ok(),
             VideoTx::Managed(q) => q.push_desktop_frame(
                 pkt, is_keyframe, desktop_low_buffer().then_some(fps), native,
             ),
@@ -669,7 +669,10 @@ impl PeerSender {
     pub(crate) fn try_send_stereo_pair(
         &self, left: (u8, Bytes), right: (u8, Bytes), keyframe: bool, fps: u32,
     ) -> bool {
-        let pair = [TransportPacket::new(left.0, left.1), TransportPacket::new(right.0, right.1)];
+        let pair = [
+            OutboundPacket::new(left.0, left.1),
+            OutboundPacket::new(right.0, right.1),
+        ];
         if pair[0].channel == 0 || pair[1].channel == 0 || pair[0].channel == pair[1].channel {
             return false;
         }
@@ -693,7 +696,9 @@ impl PeerSender {
             },
             VideoTx::Mpsc(tx) => match tx.try_reserve_many(2) {
                 Ok(permits) => {
-                    for (permit, pkt) in permits.zip(pair) { permit.send(pkt); }
+                    for (permit, pkt) in permits.zip(pair) {
+                        permit.send(pkt.into_transport_packet());
+                    }
                     true
                 }
                 Err(_) => false,
@@ -708,7 +713,7 @@ impl PeerSender {
     /// On TCP managed queues, once a channel overflows or is purged, orphaned P-frames are
     /// dropped until `is_keyframe == true` arrives so decoders do not stall waiting for the GOP.
     pub fn try_send_video_frame(&self, channel: u8, payload: Bytes, is_keyframe: bool) -> bool {
-        let pkt = TransportPacket::new(channel, payload);
+        let pkt = OutboundPacket::new(channel, payload);
         Self::dump_video_packet(channel, pkt.prefix_slice(), &pkt.payload);
         let len = pkt.total_len();
         let accepted = match &self.video_tx {
@@ -721,7 +726,7 @@ impl PeerSender {
                 }
                 ok
             }
-            VideoTx::Mpsc(tx) => tx.try_send(pkt).is_ok(),
+            VideoTx::Mpsc(tx) => tx.try_send(pkt.into_transport_packet()).is_ok(),
             VideoTx::Managed(q) => q.push_frame(pkt, is_keyframe),
         };
         self.account_video(channel, len, accepted)

@@ -113,14 +113,14 @@ async fn prefixed_desktop_and_stereo_writes_frame_total_length_over_tcp() {
     let queue = Arc::new(QueuedVideoQueue::new());
     let left_prefix = PacketPrefix::from_slice(&[0, 0, 0, 7, 0]).unwrap();
     let pair = [
-        TransportPacket::with_prefix(1, Some(left_prefix), Bytes::from_static(b"left")),
-        TransportPacket::new(2, Bytes::from_static(b"right")),
+        OutboundPacket::with_prefix(1, Some(left_prefix), Bytes::from_static(b"left")),
+        OutboundPacket::new(2, Bytes::from_static(b"right")),
     ];
     assert!(queue.push_stereo_pair(pair, true, 90));
     assert_eq!(queue.purge_all().1, 5 + 4 + 5);
     let pair = [
-        TransportPacket::with_prefix(1, Some(left_prefix), Bytes::from_static(b"left")),
-        TransportPacket::new(2, Bytes::from_static(b"right")),
+        OutboundPacket::with_prefix(1, Some(left_prefix), Bytes::from_static(b"left")),
+        OutboundPacket::new(2, Bytes::from_static(b"right")),
     ];
     assert!(queue.push_stereo_pair(pair, true, 90));
     let (resync, _resync_rx) = watch::channel(0);
