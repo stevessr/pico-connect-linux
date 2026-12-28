@@ -1358,13 +1358,6 @@ impl Worker {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run(pw: PipeWireSource, cfg: VideoEncoderConfig, sender: PeerSender,
-    channel: Arc<AtomicU8>, package: VideoPacketFormat, stop: &mut watch::Receiver<bool>,
-    keyframe: &mut mpsc::Receiver<()>, index: u32, dma: bool) -> u32 {
-    run_source(Source::PipeWire(pw), cfg, sender, channel, package, stop, keyframe, index, dma, 0, 0).await
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_source(source: Source, cfg: VideoEncoderConfig, sender: PeerSender,
     channel: Arc<AtomicU8>, package: VideoPacketFormat, stop: &mut watch::Receiver<bool>,
     keyframe: &mut mpsc::Receiver<()>, index: u32, dma: bool, pad: u32, transform: u32) -> u32 {

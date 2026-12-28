@@ -450,7 +450,7 @@ impl Capture {
         self.ring_len = 2;
     }
 
-    #[cfg(native_qsv)]
+    #[cfg(all(test, native_qsv))]
     pub(super) fn next_slot(&self) -> usize {
         self.slot
     }

@@ -28,6 +28,7 @@ unsafe extern "C" {
         out_pts: *mut i64,
         error: *mut c_char,
     ) -> i32;
+    #[cfg(test)]
     fn pico_svt_hevc_flush(
         ctx: *mut c_void,
         out_data: *mut *const u8,
@@ -145,6 +146,7 @@ impl VrSvtHevc {
         self.encode_rgbx(rgb0, self.width, self.height, self.width * 4, 0, idr)
     }
 
+    #[cfg(test)]
     pub(crate) fn flush(&mut self) -> Result<Option<(i64, &[u8])>> {
         let mut error = [0 as c_char; 256];
         let mut data = std::ptr::null();

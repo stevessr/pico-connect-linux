@@ -111,7 +111,7 @@ unsafe extern "C" {
         pts: *mut i64,
         error: *mut c_char,
     ) -> i32;
-    #[cfg(native_vk_raw)]
+    #[cfg(all(test, native_vk_raw))]
     fn pico_vkraw_flush(
         s: *mut c_void,
         data: *mut *const u8,
@@ -125,9 +125,9 @@ unsafe extern "C" {
         out: *mut u64,
         max_out: usize,
     ) -> usize;
-    #[cfg(native_vk_raw)]
+    #[cfg(all(test, native_vk_raw))]
     fn pico_vkraw_intra_refresh_active(s: *const c_void) -> i32;
-    #[cfg(native_vk_raw)]
+    #[cfg(all(test, native_vk_raw))]
     fn pico_vkraw_async_active(s: *const c_void) -> i32;
     #[cfg(native_vk_raw)]
     fn pico_vkraw_close(s: *mut c_void);
@@ -289,6 +289,7 @@ impl VkVideoEncoder {
         )
     }
 
+    #[cfg(test)]
     fn flush(&mut self) -> Result<Option<(i64, &[u8])>> {
         match self.inner {
             #[cfg(native_vk_raw)]

@@ -1092,6 +1092,7 @@ pub struct VulkanNv12Context {
     mem_props: VkPhysicalDeviceMemoryProperties,
     pub device_uuid: [u8; 16],
     pub color_shader: bool,
+    #[cfg(test)]
     pub fp16_shader: bool,
     pub timeline_supported: bool,
     bgra_modifiers: Vec<u64>,
@@ -1599,6 +1600,7 @@ impl VulkanNv12Context {
                 mem_props,
                 device_uuid,
                 color_shader: optimized_shader && cfg!(desktop_color_shader),
+                #[cfg(test)]
                 fp16_shader: enable_fp16,
                 timeline_supported,
                 bgra_modifiers,
@@ -1916,6 +1918,7 @@ impl VulkanNv12Stream {
         }
     }
 
+    #[cfg(test)]
     pub fn add_dmabuf_slot(
         &mut self,
         dmabuf_fd: BorrowedFd<'_>,
@@ -2344,6 +2347,7 @@ impl VulkanNv12Stream {
     }
 
     /// Convert an imported DMA-BUF slot into the NV12/P010 VRAM buffer.
+    #[cfg(test)]
     pub fn convert_dmabuf(
         &mut self,
         slot_idx: usize,
@@ -2395,6 +2399,7 @@ impl VulkanNv12Stream {
     }
 
     /// Upload an SHM pixel buffer and convert it into the NV12/P010 VRAM buffer.
+    #[cfg(test)]
     pub fn convert_shm(
         &mut self,
         pixels: &[u8],

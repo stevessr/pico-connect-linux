@@ -1860,6 +1860,7 @@ pub(crate) async fn connect_tcp_on(
 }
 
 /// Older peers require a channel-0 RPC first and never negotiate a recovery token.
+#[cfg(test)]
 pub(crate) async fn connect_tcp_with_recovery(
     addr: SocketAddr,
     enable_prc1: bool,

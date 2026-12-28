@@ -221,6 +221,7 @@ pub(super) struct PriorityReceiver {
 }
 
 impl PriorityReceiver {
+    #[cfg(test)]
     pub(super) async fn recv(&mut self) -> Option<TransportPacket> {
         self.recv_timed().await.map(|(packet, _)| packet)
     }

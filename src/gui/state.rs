@@ -1,6 +1,5 @@
 //! GUI state: configuration being edited, live runtime snapshots and transient UI state.
 
-use pico_connect_linux::headset::Features;
 use std::sync::mpsc;
 use std::sync::{Arc, RwLock};
 
@@ -81,12 +80,6 @@ pub enum Page {
 }
 
 impl Page {
-    /// Whether this page applies to the connected headset: only headsets with a DisplayPort
-    /// input on the 20 protocol (PICO Space Pro) have DP-VR.
-    pub fn applies_to(self, f: Features) -> bool {
-        self != Page::DpVr || f.dpvr
-    }
-
     pub const ALL: [Page; 7] = [
         Page::Overview,
         Page::Stream,
@@ -258,15 +251,6 @@ pub struct Gui {
 }
 
 impl Gui {
-    /// What the connected headset can use; everything while none is connected, so settings
-    /// for other headsets stay reachable.
-    pub fn features(&self) -> Features {
-        self.st
-            .connected_peer
-            .as_ref()
-            .map_or(Features::ALL, |p| Features::of(p.hmd_model, p.protocol))
-    }
-
     pub fn new(demo: bool) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()

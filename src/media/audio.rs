@@ -704,6 +704,7 @@ struct MicShared {
 }
 
 impl MicShared {
+    #[cfg(test)]
     fn new(streaming: bool) -> Self {
         Self::new_with_prefill(streaming, MIC_MIN_PREFILL)
     }
