@@ -1249,7 +1249,12 @@ PicoVkRaw *pico_vkraw_open(const char *drm_node, unsigned w, unsigned h, unsigne
         VkMemoryRequirements breq = {0};
         s->get_buf_req(s->dev, sl->bs_buf, &breq);
         int bmt = find_mem(&s->mem_props, breq.memoryTypeBits,
+                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (bmt < 0) {
+            bmt = find_mem(&s->mem_props, breq.memoryTypeBits,
                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        }
         VkMemoryAllocateInfo bmai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = breq.size, .memoryTypeIndex = (uint32_t)bmt};
         if (bmt < 0 || s->alloc_mem(s->dev, &bmai, NULL, &sl->bs_mem) != VK_SUCCESS ||
             s->bind_buf_mem(s->dev, sl->bs_buf, sl->bs_mem, 0) != VK_SUCCESS ||
@@ -1328,6 +1333,23 @@ static RawDmabufEntry *raw_import_dmabuf(PicoVkRaw *s, unsigned num_planes,
         }
     }
     RawDmabufEntry *e = &s->dmabuf_cache[s->dmabuf_lru++ % VKRAW_DMABUF_CACHE];
+    if (e->view || e->image || e->mem) {
+        // Ensure no in-flight compute/encode slot still references this imported image
+        // without clearing enc_in_flight (which harvest_slot still needs to read back).
+        for (int i = 0; i < VKRAW_SLOTS; i++) {
+            RawFrameSlot *sl = &s->slots[i];
+            if (sl->enc_in_flight &&
+                s->wait_fences(s->dev, 1, &sl->enc_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+                snprintf(error, 256, "vkWaitForFences(dmabuf evict enc) failed");
+                return NULL;
+            }
+            if (sl->comp_submitted &&
+                s->wait_fences(s->dev, 1, &sl->comp_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+                snprintf(error, 256, "vkWaitForFences(dmabuf evict comp) failed");
+                return NULL;
+            }
+        }
+    }
     if (e->view) s->destroy_view(s->dev, e->view, NULL);
     if (e->image) s->destroy_image(s->dev, e->image, NULL);
     if (e->mem) s->free_mem(s->dev, e->mem, NULL);
