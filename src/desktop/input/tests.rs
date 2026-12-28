@@ -1,0 +1,3075 @@
+use std::collections::HashMap;
+use std::fs::File;
+use std::time::{Duration, Instant};
+
+use super::device::{CLICK_HOLD, LONG_PRESS_MIN};
+use super::handlers::{motion_scroll_ticks, scroll_motion};
+use super::joystick::{
+    FlickCalibration, FlickTime, JOYSTICK_ACCEL_DELAY_SECS, JOYSTICK_ACCEL_MAX_DEFAULT,
+    JOYSTICK_ACCEL_RAMP_SECS, JOYSTICK_MAX_RATE_TICKS_PER_SEC, JOYSTICK_STALE_TIMEOUT,
+    JoystickScroller, STICK_CLICK, StickFlick, joystick_accel_multiplier, joystick_scroll_velocity,
+    joystick_scroll_velocity_with_norm, map_joystick_axes, parse_joystick_invert,
+    valid_button_binding,
+};
+use super::keymap::map_basic_keycode;
+use super::seam::{CONTROLLER_EDGE_WINDOW, NativeControllerSeam};
+use super::uinput::{
+    ABS_MAX, ABS_X, ABS_Y, EV_ABS, EV_KEY, EV_SYN, REL_HWHEEL, REL_WHEEL, SYN_REPORT,
+    Touchscreen, UinputPointer, encode_report, panel_position,
+};
+use super::*;
+use crate::desktop::display::{LogicalMonitorRect, fill_missing_display_rects};
+use crate::desktop::pointer::{LayoutBounds, PointerBackend, point_with_bounds};
+use crate::proto::ps_rpc::{
+    ControllerButtonEvent, SideType,
+    pico_connect::{
+        DisplayInfo, InputDeviceEvent, InputDeviceType, MotionEvent, MultiMotionEvent,
+        MultipleTouchEvent, TouchEventType, XrShellInputButtonEvent,
+    },
+};
+
+#[cfg(test)]
+#[test]
+fn desktop_input_tuning_bounds_and_defaults() {
+    let defaults = DesktopInputTuning::default();
+    assert_eq!(defaults.shared.scroll_speed, 1.0);
+    assert_eq!(defaults.shared.swap_axes, None);
+    assert_eq!(defaults.long_press_ms, 450);
+    let tuning = DesktopInputTuning {
+        shared: StickProfile { scroll_speed: f64::NAN, scroll_acceleration: 99.0, ..Default::default() },
+        long_press_ms: 0,
+        ..defaults.clone()
+    }.normalized();
+    assert_eq!(tuning.shared.scroll_speed, defaults.shared.scroll_speed);
+    assert_eq!(tuning.shared.scroll_acceleration, 10.0);
+    assert_eq!(tuning.long_press_ms, 100);
+}
+
+
+fn event(type_: u16, code: u16, value: i32) -> InputEvent {
+    InputEvent {
+        tv_sec: 0,
+        tv_usec: 0,
+        type_,
+        code,
+        value,
+    }
+}
+
+#[test]
+fn one_report_is_serialized_as_one_contiguous_write() {
+    let events = [event(EV_KEY, BTN_LEFT, 1), event(EV_SYN, SYN_REPORT, 0)];
+    let bytes = encode_report(&events);
+    assert_eq!(bytes.len(), std::mem::size_of::<InputEvent>() * 2);
+    let second = &bytes[std::mem::size_of::<InputEvent>()..];
+    assert_eq!(&second[16..18], &EV_SYN.to_ne_bytes());
+    assert_eq!(&second[18..20], &SYN_REPORT.to_ne_bytes());
+}
+
+#[cfg(test)]
+#[test]
+fn native_touch_undoes_output_rotation() {
+    assert_eq!(panel_position("90", 0., 0.), Some((0., 1.)));
+    assert_eq!(panel_position("180", 1., 0.), Some((0., 1.)));
+    assert_eq!(panel_position("Flipped270", 1., 0.), Some((1., 0.)));
+    assert_eq!(panel_position("Normal", f32::NAN, 0.), None);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires write access to /dev/uinput; creates a virtual touchscreen but sends no taps"]
+fn live_touchscreen_opens() {
+    let _touch = Touchscreen::open().unwrap();
+    assert!(
+        std::fs::read_to_string("/proc/bus/input/devices")
+            .unwrap()
+            .contains("PICO Connect Touchscreen")
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_scroll_accepts_axis_only_motion() {
+    assert_eq!(scroll_motion(8, 0, -1), Some((REL_WHEEL, -1)));
+    assert_eq!(scroll_motion(7, 10, 1), Some((REL_HWHEEL, 1)));
+    assert_eq!(scroll_motion(2, 9, 3), Some((REL_WHEEL, 3)));
+    assert_eq!(scroll_motion(2, 0, 3), None);
+    assert_eq!(scroll_motion(8, 9, 0), None);
+}
+
+#[cfg(test)]
+#[test]
+fn motion_scroll_normalizes_wheel_delta_and_detents() {
+    assert_eq!(motion_scroll_ticks(-1), -1.0);
+    assert_eq!(motion_scroll_ticks(3), 3.0);
+    assert_eq!(motion_scroll_ticks(120), 1.0);
+    assert_eq!(motion_scroll_ticks(-120), -1.0);
+    assert!((motion_scroll_ticks(60) - 0.5).abs() < 1e-6);
+}
+
+#[cfg(test)]
+#[test]
+fn joystick_scroll_velocity_respects_deadzone_dominance_speed_and_invert() {
+    // Inside deadzone -> zero
+    assert_eq!(
+        joystick_scroll_velocity(0.15, -0.19, 1.0, false),
+        (0.0, 0.0)
+    );
+    // Strong vertical push suppresses minor horizontal wobble
+    let (vx, vy) = joystick_scroll_velocity(0.25, 1.0, 1.0, false);
+    assert_eq!(vx, 0.0);
+    assert!((vy - 18.0).abs() < 1e-6);
+    // Inverted vertical + 2x speed
+    let (vx_inv, vy_inv) = joystick_scroll_velocity(0.0, 1.0, 2.0, true);
+    assert_eq!(vx_inv, 0.0);
+    assert!((vy_inv + 36.0).abs() < 1e-6);
+    // Strong diagonal preserves both axes
+    let (dx, dy) = joystick_scroll_velocity(0.6, -0.6, 1.0, false);
+    assert!(dx > 0.0 && dy < 0.0);
+}
+
+#[cfg(test)]
+#[test]
+fn joystick_scroller_respects_native_suppression_and_staleness() {
+    let mut scroller = JoystickScroller {
+        enabled: true,
+        profiles: std::array::from_fn(|_| StickProfile { scroll_acceleration: JOYSTICK_ACCEL_MAX_DEFAULT, invert_scroll_y: false, ..Default::default() }),
+        active_hand: None,
+            left_enabled: true, right_enabled: true,
+        left: None,
+        right: None,
+        last_tick: None,
+        accel_started: None,
+        last_dir: None,
+        last_native_scroll: None,
+        scrolling: false,
+        wheel_acc: (0.0, 0.0),
+    };
+    let t0 = Instant::now();
+    scroller.update_hand(SideType::KSideRight, true, 0.0, -0.8, t0);
+    assert!(scroller.is_active_at(t0));
+    let (_, vy) = scroller.pick_velocity(t0);
+    assert!(vy < 0.0);
+
+    // Native scroll suppresses joystick scrolling for 500ms
+    scroller.note_native_scroll(t0);
+    assert_eq!(
+        scroller.pick_velocity(t0 + Duration::from_millis(100)),
+        (0.0, 0.0)
+    );
+    assert!((scroller.pick_velocity(t0 + Duration::from_millis(600))).1 == 0.0); // > 300ms stale too!
+
+    // Fresh update after native suppression expires resumes
+    let t1 = t0 + Duration::from_millis(600);
+    scroller.update_hand(SideType::KSideRight, true, 0.0, 1.0, t1);
+    assert!(scroller.pick_velocity(t1).1 > 0.0);
+    assert_eq!(
+        scroller.pick_velocity(t1 + Duration::from_millis(350)),
+        (0.0, 0.0)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn joystick_accel_multiplier_ramps_smoothly_and_respects_gentle_tilt() {
+    // Initial precision window stays at 1.0x
+    assert_eq!(joystick_accel_multiplier(0.0, 1.0, 5.0), 1.0);
+    assert_eq!(
+        joystick_accel_multiplier(JOYSTICK_ACCEL_DELAY_SECS, 1.0, 5.0),
+        1.0
+    );
+    // Gentle tilt stays at 1.0x even after holding for a long time
+    assert_eq!(joystick_accel_multiplier(5.0, 0.25, 5.0), 1.0);
+    // Disabled acceleration (accel_max = 1.0) stays at 1.0x
+    assert_eq!(joystick_accel_multiplier(5.0, 1.0, 1.0), 1.0);
+    // Midpoint of ramp at full deflection -> 3.0x
+    let mid_t = JOYSTICK_ACCEL_DELAY_SECS + JOYSTICK_ACCEL_RAMP_SECS * 0.5;
+    assert!((joystick_accel_multiplier(mid_t, 1.0, 5.0) - 3.0).abs() < 1e-6);
+    // Full ramp -> 5.0x
+    let full_t = JOYSTICK_ACCEL_DELAY_SECS + JOYSTICK_ACCEL_RAMP_SECS;
+    assert!((joystick_accel_multiplier(full_t, 1.0, 5.0) - 5.0).abs() < 1e-6);
+    assert!((joystick_accel_multiplier(full_t + 2.0, 1.0, 5.0) - 5.0).abs() < 1e-6);
+}
+
+#[cfg(test)]
+#[test]
+fn joystick_scroller_accelerates_on_hold_and_resets_on_reversal_or_release() {
+    let mut scroller = JoystickScroller {
+        enabled: true,
+        profiles: std::array::from_fn(|_| StickProfile { scroll_acceleration: 5.0, invert_scroll_y: false, ..Default::default() }),
+        active_hand: None,
+            left_enabled: true, right_enabled: true,
+        left: None,
+        right: None,
+        last_tick: None,
+        accel_started: None,
+        last_dir: None,
+        last_native_scroll: None,
+        scrolling: false,
+        wheel_acc: (0.0, 0.0),
+    };
+    let t0 = Instant::now();
+    scroller.update_hand(SideType::KSideRight, true, 0.0, 1.0, t0);
+    let (_, v0) = scroller.tick_velocity(t0);
+    assert!((v0 - 18.0).abs() < 1e-6);
+
+    // Keep feeding fresh stick updates while holding down for 1.5s -> ramps to 5x (90 ticks/s)
+    let mut t = t0;
+    for _ in 0..6 {
+        t += Duration::from_millis(250);
+        scroller.update_hand(SideType::KSideRight, true, 0.0, 1.0, t);
+        scroller.tick_velocity(t);
+    }
+    let (_, v_held) = scroller.tick_velocity(t);
+    assert!((v_held - 90.0).abs() < 1e-6);
+
+    // Reversing direction immediately resets acceleration back to 1.0x
+    let t_rev = t + Duration::from_millis(16);
+    scroller.update_hand(SideType::KSideRight, true, 0.0, -1.0, t_rev);
+    let (_, v_rev) = scroller.tick_velocity(t_rev);
+    assert!((v_rev + 18.0).abs() < 1e-6);
+
+    // Ramp up again, then switch to horizontal axis -> resets back to 1.0x
+    let mut t2 = t_rev;
+    for _ in 0..6 {
+        t2 += Duration::from_millis(250);
+        scroller.update_hand(SideType::KSideRight, true, 0.0, -1.0, t2);
+        scroller.tick_velocity(t2);
+    }
+    assert!((scroller.tick_velocity(t2).1 + 90.0).abs() < 1e-6);
+
+    let t_horiz = t2 + Duration::from_millis(16);
+    scroller.update_hand(SideType::KSideRight, true, 1.0, 0.0, t_horiz);
+    let (vx_horiz, vy_horiz) = scroller.tick_velocity(t_horiz);
+    assert!((vx_horiz - 18.0).abs() < 1e-6);
+    assert_eq!(vy_horiz, 0.0);
+
+    // Release stick -> resets accel so next push starts at 1.0x
+    let t_rel = t_horiz + Duration::from_millis(16);
+    scroller.update_hand(SideType::KSideRight, false, 0.0, 0.0, t_rel);
+    assert_eq!(scroller.tick_velocity(t_rel), (0.0, 0.0));
+    assert!(scroller.accel_started.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn input_device_wheel_keycode_101_does_not_click_left_button() {
+    use crate::proto::ps_rpc::Vector;
+    let mut dev = VirtualInputDevice {
+        file: None,
+        pointer: Box::new(UinputPointer::default()),
+        outputs: HashMap::new(),
+        rects: HashMap::new(),
+        bounds: None,
+        layout_displays: Vec::new(),
+        layout_gen: 0,
+        layout_checked: None,
+        cursor_policy: Some(CursorPolicy::OnInput),
+        last_aim: None,
+        joystick: JoystickScroller::from_env(),
+        last_scroll_log: None,
+        touch_config: TouchConfig::default(),
+        touch: None,
+        touch_target: None,
+        press: None,
+        native_seam: NativeControllerSeam::default(),
+        pointer_buttons: 0,
+        click_release: None,
+        ax_held: 0,
+            controller_bindings: Default::default(),
+            flick: Default::default(),
+            controller_held: Default::default(),
+        kde_touch: None,
+        long_press_min: LONG_PRESS_MIN,
+        back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
+        back_button_down: false,
+        headset_keys: Default::default(),
+        stream_x_scales: HashMap::new(),
+        pending: Vec::new(),
+    };
+    let ev = InputDeviceEvent {
+        r#type: InputDeviceType::KInputDeviceMouse as i32,
+        keycode: 101,
+        down: true,
+        relative: Some(Vector {
+            x: 0.0,
+            y: -2.0,
+            z: 0.0,
+        }),
+        absolute: None,
+    };
+    dev.handle_input_device(&ev);
+    assert!(dev.joystick.last_native_scroll.is_some());
+    assert!(
+        !dev.pending
+            .iter()
+            .any(|e| e.type_ == EV_KEY && e.code == BTN_LEFT)
+    );
+}
+
+#[cfg(test)]
+/// Decode raw `input_event` bytes written to a uinput file into `(type, code, value)`.
+pub(crate) fn decode_reports(buf: &[u8]) -> impl Iterator<Item = (u16, u16, i32)> + '_ {
+    const SZ: usize = std::mem::size_of::<InputEvent>();
+    let (chunks, _rest) = buf.as_chunks::<SZ>();
+    chunks.iter().map(|c| {
+        let e = unsafe { std::ptr::read_unaligned(c.as_ptr().cast::<InputEvent>()) };
+        (e.type_, e.code, e.value)
+    })
+}
+
+#[cfg(test)]
+/// Substitute a socket for uinput so session tests never type on the real desktop.
+pub(crate) fn emulated_input() -> (VirtualInputDevice, std::os::unix::net::UnixStream) {
+    let (tx, rx) = std::os::unix::net::UnixStream::pair().unwrap();
+    let dev = VirtualInputDevice {
+        file: Some(File::from(std::os::fd::OwnedFd::from(tx))),
+        pointer: Box::new(UinputPointer::default()),
+        outputs: HashMap::new(),
+        rects: HashMap::new(),
+        bounds: None,
+        layout_displays: Vec::new(),
+        layout_gen: 0,
+        layout_checked: None,
+        cursor_policy: Some(CursorPolicy::OnInput),
+        last_aim: None,
+        joystick: JoystickScroller::from_env(),
+        last_scroll_log: None,
+        touch_config: TouchConfig::default(),
+        touch: None,
+        touch_target: None,
+        press: None,
+        native_seam: NativeControllerSeam::default(),
+        pointer_buttons: 0,
+        click_release: None,
+        ax_held: 0,
+            controller_bindings: Default::default(),
+            flick: Default::default(),
+            controller_held: Default::default(),
+        kde_touch: None,
+        long_press_min: LONG_PRESS_MIN,
+        back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
+        back_button_down: false,
+        headset_keys: Default::default(),
+        stream_x_scales: HashMap::new(),
+        pending: Vec::new(),
+    };
+    (dev, rx)
+}
+
+#[cfg(test)]
+/// Return the evdev reports as `(type, code, value)` triples, grouped by SYN_REPORT.
+fn emulate_events(events: &[InputDeviceEvent]) -> Vec<Vec<(u16, u16, i32)>> {
+    use std::io::Read;
+
+    let (mut dev, mut rx) = emulated_input();
+    for ev in events {
+        dev.handle_input_device(ev);
+    }
+    // Dropping the device closes the writer so `read_to_end` terminates.
+    drop(dev);
+    let mut buf = Vec::new();
+    rx.read_to_end(&mut buf).unwrap();
+    let events: Vec<(u16, u16, i32)> = decode_reports(&buf).collect();
+    let mut reports = Vec::new();
+    let mut current = Vec::new();
+    for e in events {
+        current.push(e);
+        if e.0 == EV_SYN {
+            reports.push(std::mem::take(&mut current));
+        }
+    }
+    reports
+}
+
+#[cfg(test)]
+fn key_event(kind: InputDeviceType, keycode: i32, down: bool) -> InputDeviceEvent {
+    InputDeviceEvent {
+        r#type: kind as i32,
+        keycode,
+        down,
+        relative: None,
+        absolute: None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn headset_windows_keyboard_keys_are_fully_translated() {
+    use crate::proto::ps_rpc::pico_connect::InputDeviceType as T;
+    // Spot-check the keycodes PicoIME emits for keys that were previously dropped.
+    let cases = [
+        (0x41, 30, "A"),
+        (0x5A, 44, "Z"),
+        (0x30, 11, "0"),
+        (0x39, 10, "9"),
+        (0x70, 59, "F1"),
+        (0x7B, 88, "F12"),
+        (0xA0, 42, "Left Shift"),
+        (0xA3, 97, "Right Ctrl"),
+        (0xA5, 100, "Right Alt"),
+        (0x5B, 125, "Left Win"),
+        (0x2E, 111, "Delete"),
+        (0x2D, 110, "Insert"),
+        (0x21, 104, "Page Up"),
+        (0x23, 107, "End"),
+        (0x2C, 99, "Print Screen"),
+        (0xBD, 12, "Minus"),
+        (0xC0, 41, "Grave"),
+        (0xDB, 26, "Left Bracket"),
+        (0xDC, 43, "Backslash"),
+        (0xDE, 40, "Quote"),
+    ];
+    for (kc, key, name) in cases {
+        assert_eq!(
+            map_basic_keycode(T::KInputDeviceKeyboardWindows, kc),
+            Some(key),
+            "Windows VK {kc:#x} ({name})"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn headset_apple_keyboard_keys_are_fully_translated() {
+    use crate::proto::ps_rpc::pico_connect::InputDeviceType as T;
+    let cases = [
+        (0x00, 30, "A"),
+        (0x0C, 16, "Q"),
+        (0x12, 2, "1"),
+        (0x1D, 11, "0"),
+        (0x24, 28, "Return"),
+        (0x33, 111, "Forward Delete"),
+        (0x35, 1, "Escape"),
+        (0x7A, 59, "F1"),
+        (0x6F, 88, "F12"),
+        (0x38, 42, "Left Shift"),
+        (0x3B, 29, "Control"),
+        (0x3A, 56, "Left Option"),
+        (0x3D, 100, "Right Option"),
+        (0x37, 125, "Left Command"),
+        (0x7B, 105, "Left Arrow"),
+        (0x7E, 103, "Up Arrow"),
+    ];
+    for (kc, key, name) in cases {
+        assert_eq!(
+            map_basic_keycode(T::KInputDeviceKeyboardApple, kc),
+            Some(key),
+            "macOS kVK {kc:#x} ({name})"
+        );
+    }
+    // Fn has no evdev code within this uinput device's keybits and must be ignored.
+    assert_eq!(map_basic_keycode(T::KInputDeviceKeyboardApple, 0x3F), None);
+}
+
+#[cfg(test)]
+#[test]
+fn every_key_the_headset_ime_can_send_maps_to_a_registered_uinput_key() {
+    use crate::proto::ps_rpc::pico_connect::InputDeviceType as T;
+    // Headset keyboard translations stay in the basic range; extended keys are controller-only.
+    for kind in [T::KInputDeviceKeyboardWindows, T::KInputDeviceKeyboardApple] {
+        for kc in 0..256 {
+            if let Some(key) = map_basic_keycode(kind, kc) {
+                assert!(
+                    (1..=248).contains(&key),
+                    "{kind:?} keycode {kc:#x} -> {key} is outside the uinput keybit range"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn keyboard_event_is_emitted_as_evdev_key_press_and_release() {
+    use crate::proto::ps_rpc::pico_connect::InputDeviceType as T;
+    // Windows VK_A (0x41) -> KEY_A (30), macOS kVK_ANSI_Return (0x24) -> KEY_ENTER (28).
+    let reports = emulate_events(&[
+        key_event(T::KInputDeviceKeyboardWindows, 0x41, true),
+        key_event(T::KInputDeviceKeyboardWindows, 0x41, false),
+        key_event(T::KInputDeviceKeyboardApple, 0x24, true),
+    ]);
+    assert_eq!(
+        reports,
+        vec![
+            vec![(EV_KEY, 30, 1), (EV_SYN, SYN_REPORT, 0)],
+            vec![(EV_KEY, 30, 0), (EV_SYN, SYN_REPORT, 0)],
+            vec![(EV_KEY, 28, 1), (EV_SYN, SYN_REPORT, 0)],
+            vec![(EV_KEY, 28, 0), (EV_SYN, SYN_REPORT, 0)],
+        ]
+    );
+}
+
+/// Drive `MotionEvent`s (down=0, move=2, up=1) through a device with a single mapped
+/// display and return the evdev button reports it wrote as `(code, value)`.
+#[cfg(test)]
+fn emulate_taps(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, i32)>> {
+    emulate_frames(steps)
+        .into_iter()
+        .map(|f| {
+            f.into_iter()
+                .filter(|e| e.0 == EV_KEY)
+                .map(|e| (e.1, e.2))
+                .collect::<Vec<_>>()
+        })
+        .filter(|r: &Vec<_>| !r.is_empty())
+        .collect()
+}
+
+/// Feed `steps` (time, action, x, y) as MotionEvents and return every uinput frame
+/// (type, code, value) written, including the delayed release of a click.
+#[cfg(test)]
+fn emulate_frames(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, u16, i32)>> {
+    use crate::proto::ps_rpc::pico_connect::DisplayType;
+    use std::os::fd::{FromRawFd, IntoRawFd};
+
+    let t0 = Instant::now();
+    TEST_NOW.with(|c| c.set(t0));
+    let (tx, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut dev = VirtualInputDevice {
+        file: Some(unsafe { File::from_raw_fd(tx.into_raw_fd()) }),
+        pointer: Box::new(UinputPointer::default()),
+        outputs: HashMap::from([("1".to_string(), "DP-1".to_string())]),
+        rects: HashMap::from([(
+            "DP-1".to_string(),
+            LogicalMonitorRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        )]),
+        layout_displays: Vec::new(),
+        layout_gen: 0,
+        layout_checked: None,
+        bounds: LayoutBounds::from_rects(&HashMap::from([(
+            "DP-1".to_string(),
+            LogicalMonitorRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        )])),
+        cursor_policy: Some(CursorPolicy::OnInput),
+        last_aim: None,
+        joystick: JoystickScroller::from_env(),
+        last_scroll_log: None,
+        touch_config: TouchConfig::default(),
+        touch: None,
+        touch_target: None,
+        press: None,
+        native_seam: NativeControllerSeam::default(),
+        pointer_buttons: 0,
+        click_release: None,
+        ax_held: 0,
+            controller_bindings: Default::default(),
+            flick: Default::default(),
+            controller_held: Default::default(),
+        kde_touch: None,
+        long_press_min: LONG_PRESS_MIN,
+        back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
+        back_button_down: false,
+        headset_keys: Default::default(),
+        stream_x_scales: HashMap::new(),
+        pending: Vec::new(),
+    };
+    dev.set_layout(&[DisplayInfo {
+        display_id: "1".to_string(),
+        display_type: DisplayType::KDisplayTypePhysical as i32,
+        display_name: "DP-1".to_string(),
+        current_resolution: Some(crate::proto::ps_rpc::pico_connect::Resolution {
+            width: 1920.0,
+            height: 1080.0,
+            scale: 1.0,
+        }),
+        ..Default::default()
+    }]);
+    for (at, action, x, y) in steps {
+        TEST_NOW.with(|c| c.set(t0 + *at));
+        dev.handle_motion(&MotionEvent {
+            display_id: "1".to_string(),
+            action_event: *action,
+            normalized_x: *x,
+            normalized_y: *y,
+            ..Default::default()
+        });
+    }
+    // The session tick releases a synthesized click's button once it has been held.
+    let last = steps.last().map_or(Duration::ZERO, |s| s.0);
+    TEST_NOW.with(|c| c.set(t0 + last + CLICK_HOLD));
+    dev.tick_click_release();
+    drop(dev);
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut rx, &mut buf).unwrap();
+    let mut reports = Vec::new();
+    let mut current = Vec::new();
+    for (type_, code, value) in decode_reports(&buf) {
+        if type_ == EV_SYN {
+            reports.push(std::mem::take(&mut current));
+        } else {
+            current.push((type_, code, value));
+        }
+    }
+    reports.into_iter().filter(|r| !r.is_empty()).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn quick_tap_is_a_left_click() {
+    // Down then up 50ms later: left press and release, never the right button.
+    let r = emulate_taps(&[
+        (Duration::ZERO, 0, 0.5, 0.5),
+        (Duration::from_millis(50), 1, 0.5, 0.5),
+    ]);
+    assert_eq!(r, vec![vec![(BTN_LEFT, 1)], vec![(BTN_LEFT, 0)]]);
+}
+
+#[cfg(test)]
+#[test]
+fn long_press_then_release_is_a_right_click() {
+    // Held still for 600ms (>= 450ms threshold) without moving, then released.
+    let r = emulate_taps(&[
+        (Duration::ZERO, 0, 0.5, 0.5),
+        (Duration::from_millis(600), 1, 0.5, 0.5),
+    ]);
+    assert_eq!(r, vec![vec![(BTN_RIGHT, 1)], vec![(BTN_RIGHT, 0)]]);
+    assert!(
+        !r.iter().flatten().any(|(c, _)| *c == BTN_LEFT),
+        "a long press must not also click the left button"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn press_that_moves_becomes_a_left_drag_not_a_right_click() {
+    // Held long, but dragged beyond the slop distance: it is a drag, so left button.
+    let r = emulate_taps(&[
+        (Duration::ZERO, 0, 0.5, 0.5),
+        (Duration::from_millis(100), 2, 0.6, 0.5),
+        (Duration::from_millis(700), 1, 0.6, 0.5),
+    ]);
+    assert_eq!(r, vec![vec![(BTN_LEFT, 1)], vec![(BTN_LEFT, 0)]]);
+}
+
+#[cfg(test)]
+#[test]
+fn stationary_move_events_do_not_turn_a_press_into_a_drag() {
+    // Tiny in-place jitter (well inside the slop distance) must not be treated as a drag:
+    // the press stays pending and is still delivered as one clean click.
+    let r = emulate_taps(&[
+        (Duration::ZERO, 0, 0.5, 0.5),
+        (Duration::from_millis(100), 2, 0.501, 0.5),
+        (Duration::from_millis(200), 2, 0.5, 0.501),
+        (Duration::from_millis(260), 1, 0.5, 0.5),
+    ]);
+    assert_eq!(r, vec![vec![(BTN_LEFT, 1)], vec![(BTN_LEFT, 0)]]);
+}
+
+#[cfg(test)]
+#[test]
+fn stationary_long_press_with_jitter_is_still_a_right_click() {
+    let r = emulate_taps(&[
+        (Duration::ZERO, 0, 0.5, 0.5),
+        (Duration::from_millis(200), 2, 0.503, 0.5),
+        (Duration::from_millis(400), 2, 0.5, 0.504),
+        (Duration::from_millis(600), 1, 0.5, 0.5),
+    ]);
+    assert_eq!(r, vec![vec![(BTN_RIGHT, 1)], vec![(BTN_RIGHT, 0)]]);
+}
+
+#[cfg(test)]
+#[test]
+fn cancelling_a_press_does_not_click() {
+    // ACTION_CANCEL (3) discards the press. The host only ever sees button *releases*
+    // (the existing safety behaviour of `release_buttons`), never a press.
+    let r = emulate_taps(&[
+        (Duration::ZERO, 0, 0.5, 0.5),
+        (Duration::from_millis(600), 3, 0.5, 0.5),
+    ]);
+    let pressed: Vec<_> = r.iter().flatten().filter(|(_, v)| *v == 1).collect();
+    assert!(pressed.is_empty(), "cancel must not press a button: {r:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn kde_uinput_path_carries_pointer_and_keyboard_together() {
+    use crate::proto::ps_rpc::pico_connect::{DisplayType, Resolution};
+    use std::os::fd::{FromRawFd, IntoRawFd};
+
+    // KDE / X11: no Wayland virtual pointer, so mouse *and* keyboard share one uinput device.
+    let (tx, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut dev = VirtualInputDevice {
+        file: Some(unsafe { File::from_raw_fd(tx.into_raw_fd()) }),
+        pointer: Box::new(UinputPointer::default()),
+        outputs: HashMap::new(),
+        rects: HashMap::new(),
+        bounds: None,
+        layout_displays: Vec::new(),
+        layout_gen: 0,
+        layout_checked: None,
+        cursor_policy: Some(CursorPolicy::Always),
+        last_aim: None,
+        joystick: JoystickScroller::from_env(),
+        last_scroll_log: None,
+        touch_config: TouchConfig::default(),
+        touch: None,
+        touch_target: None,
+        press: None,
+        native_seam: NativeControllerSeam::default(),
+        pointer_buttons: 0,
+        click_release: None,
+        ax_held: 0,
+            controller_bindings: Default::default(),
+            flick: Default::default(),
+            controller_held: Default::default(),
+        kde_touch: None,
+        long_press_min: LONG_PRESS_MIN,
+        back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
+        back_button_down: false,
+        headset_keys: Default::default(),
+        stream_x_scales: HashMap::new(),
+        pending: Vec::new(),
+    };
+    dev.set_layout(&[DisplayInfo {
+        display_id: "1".to_string(),
+        display_type: DisplayType::KDisplayTypePhysical as i32,
+        display_name: "DP-1".to_string(),
+        current_resolution: Some(Resolution {
+            width: 1920.0,
+            height: 1080.0,
+            scale: 1.0,
+        }),
+        ..Default::default()
+    }]);
+    // Hover with an unknown display id must still move the pointer (unmapped uinput aim).
+    dev.handle_motion(&MotionEvent {
+        display_id: String::new(),
+        action_event: 7,
+        normalized_x: 0.25,
+        normalized_y: 0.75,
+        ..Default::default()
+    });
+    // A keyboard key must reach the same device.
+    dev.handle_input_device(&key_event(
+        InputDeviceType::KInputDeviceKeyboardWindows,
+        0x41,
+        true,
+    ));
+    drop(dev);
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut rx, &mut buf).unwrap();
+    let evs: Vec<(u16, u16, i32)> = decode_reports(&buf).collect();
+    assert!(
+        evs.contains(&(EV_ABS, ABS_X, (0.25 * ABS_MAX as f32) as i32)),
+        "pointer must move over uinput on KDE: {evs:?}"
+    );
+    assert!(
+        evs.contains(&(EV_ABS, ABS_Y, (0.75 * ABS_MAX as f32) as i32)),
+        "pointer must move over uinput on KDE: {evs:?}"
+    );
+    assert!(
+        evs.contains(&(EV_KEY, 30, 1)),
+        "keyboard must reach the same uinput device on KDE: {evs:?}"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_joystick_axes_map_up_down_left_right() {
+    // Non-legacy stays identity
+    assert_eq!(map_joystick_axes(0.5, -0.25, false), (0.5, -0.25));
+
+    // Legacy 10.6.6 (PICO 4 Ultra):
+    // Up (jx=-1, jy=0) -> scroll UP (vx=0, vy=+18)
+    let (hx, vy) = map_joystick_axes(-1.0, 0.0, true);
+    assert_eq!((hx, vy), (0.0, 1.0));
+    let (svx, svy) = joystick_scroll_velocity(hx, vy, 1.0, false);
+    assert_eq!(svx, 0.0);
+    assert!((svy - 18.0).abs() < 1e-6);
+
+    // Down (jx=+1, jy=0) -> scroll DOWN (vx=0, vy=-18)
+    let (hx, vy) = map_joystick_axes(1.0, 0.0, true);
+    assert_eq!((hx, vy), (0.0, -1.0));
+    let (svx, svy) = joystick_scroll_velocity(hx, vy, 1.0, false);
+    assert_eq!(svx, 0.0);
+    assert!((svy + 18.0).abs() < 1e-6);
+
+    // Left (jx=0, jy=+1) -> scroll LEFT (vx=-18, vy=0)
+    let (hx, vy) = map_joystick_axes(0.0, 1.0, true);
+    assert_eq!((hx, vy), (-1.0, 0.0));
+    let (svx, svy) = joystick_scroll_velocity(hx, vy, 1.0, false);
+    assert!((svx + 18.0).abs() < 1e-6);
+    assert_eq!(svy, 0.0);
+
+    // Right (jx=0, jy=-1) -> scroll RIGHT (vx=+18, vy=0)
+    let (hx, vy) = map_joystick_axes(0.0, -1.0, true);
+    assert_eq!((hx, vy), (1.0, 0.0));
+    let (svx, svy) = joystick_scroll_velocity(hx, vy, 1.0, false);
+    assert!((svx - 18.0).abs() < 1e-6);
+    assert_eq!(svy, 0.0);
+}
+
+#[cfg(test)]
+#[test]
+fn joystick_scroll_invert_defaults_to_true() {
+    assert!(parse_joystick_invert(None));
+    assert!(parse_joystick_invert(Some("1")));
+    assert!(!parse_joystick_invert(Some("0")));
+}
+
+#[cfg(test)]
+#[test]
+fn kde_virtual_display_and_unmapped_uinput_aim_succeed() {
+    use crate::proto::ps_rpc::pico_connect::{DisplayType, Resolution};
+
+    let mut rects = HashMap::from([(
+        "DP-1".to_string(),
+        LogicalMonitorRect {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        },
+    )]);
+    let displays = vec![
+        DisplayInfo {
+            display_id: "1".to_string(),
+            display_type: DisplayType::KDisplayTypePhysical as i32,
+            display_name: "DP-1".to_string(),
+            origin_x: 100.0,
+            origin_y: 100.0,
+            current_resolution: Some(Resolution {
+                width: 1920.0,
+                height: 1080.0,
+                scale: 1.0,
+            }),
+            ..Default::default()
+        },
+        DisplayInfo {
+            display_id: "2".to_string(),
+            display_type: DisplayType::KDisplayTypePicoVirtual as i32,
+            display_name: "PICO Virtual (PW#42)".to_string(),
+            origin_x: 2560.0,
+            origin_y: 0.0,
+            current_resolution: Some(Resolution {
+                width: 1920.0,
+                height: 1080.0,
+                scale: 1.0,
+            }),
+            ..Default::default()
+        },
+    ];
+    fill_missing_display_rects(&mut rects, &displays);
+    assert_eq!(rects["DP-1"].x, 0);
+    assert_eq!(rects["DP-1"].width, 2560);
+    assert_eq!(rects["PICO Virtual (PW#42)"].x, 2560);
+    assert_eq!(rects["PICO Virtual (PW#42)"].width, 1920);
+    let bounds = LayoutBounds::from_rects(&rects);
+    assert_eq!(
+        point_with_bounds(&rects, bounds, "PICO Virtual (PW#42)", 0.5, 0.5),
+        Some((2560 + 960, 540, 4480, 1440))
+    );
+
+    let mut uinput_dev = VirtualInputDevice {
+        file: None,
+        pointer: Box::new(UinputPointer::default()),
+        outputs: HashMap::new(),
+        rects,
+        layout_displays: Vec::new(),
+        layout_gen: 0,
+        layout_checked: None,
+        bounds,
+        cursor_policy: Some(CursorPolicy::Always),
+        last_aim: None,
+        joystick: JoystickScroller::from_env(),
+        last_scroll_log: None,
+        touch_config: TouchConfig::default(),
+        touch: None,
+        touch_target: None,
+        press: None,
+        native_seam: NativeControllerSeam::default(),
+        pointer_buttons: 0,
+        click_release: None,
+        ax_held: 0,
+            controller_bindings: Default::default(),
+            flick: Default::default(),
+            controller_held: Default::default(),
+        kde_touch: None,
+        long_press_min: LONG_PRESS_MIN,
+        back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
+        back_button_down: false,
+        headset_keys: Default::default(),
+        stream_x_scales: HashMap::new(),
+        pending: Vec::new(),
+    };
+    assert!(uinput_dev.aim("", 0.5, 0.5));
+    assert!(uinput_dev.aim("unknown", 0.25, 0.75));
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum PointerOp {
+    Absolute(u32, u32, u32, u32),
+    Scroll { horizontal: bool, continuous: bool },
+}
+
+#[cfg(test)]
+pub(super) struct RecordingPointer(pub(super) std::sync::Arc<std::sync::Mutex<Vec<PointerOp>>>);
+
+#[cfg(test)]
+impl PointerBackend for RecordingPointer {
+    fn native(&self) -> bool {
+        true
+    }
+    fn absolute_norm(&mut self, _batch: &mut Vec<InputEvent>, _x: f32, _y: f32) {}
+    fn absolute(&mut self, _batch: &mut Vec<InputEvent>, x: u32, y: u32, w: u32, h: u32) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(PointerOp::Absolute(x, y, w, h));
+    }
+    fn relative(&mut self, _batch: &mut Vec<InputEvent>, _dx: f64, _dy: f64) {}
+    fn button(&mut self, _batch: &mut Vec<InputEvent>, _code: u16, _down: bool) {}
+    fn scroll(
+        &mut self,
+        _batch: &mut Vec<InputEvent>,
+        horizontal: bool,
+        _ticks: f64,
+        continuous: bool,
+    ) {
+        self.0.lock().unwrap().push(PointerOp::Scroll {
+            horizontal,
+            continuous,
+        });
+    }
+}
+
+#[cfg(test)]
+pub(super) fn niri_test_device() -> (
+    VirtualInputDevice,
+    std::sync::Arc<std::sync::Mutex<Vec<PointerOp>>>,
+) {
+    let ops = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rects = HashMap::from([
+        (
+            "DP-1".to_string(),
+            LogicalMonitorRect {
+                x: 0,
+                y: 0,
+                width: 1200,
+                height: 1920,
+            },
+        ),
+        (
+            "HDMI-A-1".to_string(),
+            LogicalMonitorRect {
+                x: 1200,
+                y: 0,
+                width: 1706,
+                height: 1066,
+            },
+        ),
+    ]);
+    let bounds = LayoutBounds::from_rects(&rects);
+    let dev = VirtualInputDevice {
+        file: None,
+        pointer: Box::new(RecordingPointer(ops.clone())),
+        outputs: HashMap::from([
+            ("1".to_string(), "DP-1".to_string()),
+            ("2".to_string(), "HDMI-A-1".to_string()),
+        ]),
+        rects,
+        bounds,
+        cursor_policy: Some(CursorPolicy::OnInput),
+        last_aim: None,
+        joystick: JoystickScroller {
+            enabled: true,
+            profiles: std::array::from_fn(|_| StickProfile { scroll_acceleration: JOYSTICK_ACCEL_MAX_DEFAULT, invert_scroll_y: false, ..Default::default() }),
+            active_hand: None,
+            left_enabled: true, right_enabled: true,
+            left: None,
+            right: None,
+            last_tick: None,
+            accel_started: None,
+            last_dir: None,
+            last_native_scroll: None,
+            scrolling: false,
+            wheel_acc: (0.0, 0.0),
+        },
+        last_scroll_log: None,
+        touch_config: TouchConfig::default(),
+        touch: None,
+        touch_target: None,
+        press: None,
+        native_seam: NativeControllerSeam::default(),
+        pointer_buttons: 0,
+        click_release: None,
+        ax_held: 0,
+            controller_bindings: Default::default(),
+            flick: Default::default(),
+            controller_held: Default::default(),
+        kde_touch: None,
+        long_press_min: LONG_PRESS_MIN,
+        back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
+        back_button_down: false,
+        headset_keys: Default::default(),
+        stream_x_scales: HashMap::new(),
+        layout_displays: Vec::new(),
+        layout_gen: 0,
+        layout_checked: None,
+        pending: Vec::new(),
+    };
+    (dev, ops)
+}
+
+#[cfg(test)]
+#[test]
+fn cursor_policy_controls_all_ray_hover_formats_and_preserves_the_last_valid_aim() {
+    use crate::proto::ps_rpc::pico_connect::{MultiMotionPointer, TouchEvent};
+    let (mut dev, ops) = niri_test_device();
+    dev.set_display_stream_x_scale("1", 1200, 16);
+    let hover = MotionEvent {
+        display_id: "1".into(),
+        action_event: 9,
+        normalized_x: 600.0 / 1216.0,
+        normalized_y: 0.25,
+        ..Default::default()
+    };
+    let multi = MultiMotionEvent {
+        display_id: "2".into(),
+        action_masked: 7,
+        pointer_count: 1,
+        pointers: vec![MultiMotionPointer {
+            x_norm: 0.2,
+            y_norm: 0.3,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let touch = MultipleTouchEvent {
+        display_id: "1".into(),
+        events: vec![TouchEvent {
+            event_type: TouchEventType::KTouchEventTypeHover as i32,
+            pos_x: 600.0 / 1216.0,
+            pos_y: 0.6,
+            ..Default::default()
+        }],
+    };
+    for (policy, moves) in [(CursorPolicy::Always, 3), (CursorPolicy::OnInput, 0)] {
+        dev.set_cursor_policy(policy);
+        dev.handle_motion(&hover);
+        dev.handle_multi_motion(&multi);
+        dev.handle_touch(&touch);
+        dev.handle_motion(&MotionEvent { normalized_x: -1.0, ..hover.clone() });
+        dev.handle_motion(&MotionEvent { normalized_y: f32::NAN, ..hover.clone() });
+        assert_eq!(ops.lock().unwrap().len(), moves);
+        assert_eq!(dev.last_aim, Some(("1".into(), 0.5, 0.6)));
+        ops.lock().unwrap().clear();
+    }
+
+    // A coordinate-free mapped button starts at the most recent aim. While held,
+    // the ray is a drag; on release a passive ray must stop taking the cursor.
+    let mut button = ControllerButtonEvent {
+        active: true,
+        hand_side: SideType::KSideLeft as i32,
+        state: CONTROLLER_BUTTON_MASKS[0],
+        ..Default::default()
+    };
+    dev.handle_controller_button(&button, false);
+    dev.handle_multi_motion(&multi);
+    button.state = 0;
+    dev.handle_controller_button(&button, false);
+    dev.handle_motion(&hover);
+    let op = |name, x, y| {
+        let (x, y, w, h) = point_with_bounds(&dev.rects, dev.bounds, name, x, y).unwrap();
+        PointerOp::Absolute(x, y, w, h)
+    };
+    assert_eq!(ops.lock().unwrap().as_slice(), &[op("DP-1", 0.5, 0.6), op("HDMI-A-1", 0.2, 0.3)]);
+}
+
+#[cfg(test)]
+#[test]
+fn cursor_policy_preserves_backend_defaults_and_explicit_choice_across_touch_changes() {
+    let (mut dev, _) = niri_test_device();
+    assert_eq!(dev.cursor_policy(), CursorPolicy::OnInput);
+    dev.pointer = Box::new(UinputPointer::default());
+    dev.cursor_policy = None;
+    assert_eq!(dev.cursor_policy(), CursorPolicy::Always);
+    dev.kde_touch = Some(HashMap::new());
+    assert_eq!(dev.cursor_policy(), CursorPolicy::OnInput);
+    dev.set_cursor_policy(CursorPolicy::Always);
+    assert_eq!(dev.cursor_policy(), CursorPolicy::Always);
+    dev.set_cursor_policy(CursorPolicy::OnInput);
+    dev.set_touch_mode(false);
+    assert_eq!(dev.cursor_policy(), CursorPolicy::OnInput);
+}
+
+#[cfg(test)]
+#[test]
+fn joystick_scroll_tracks_latest_hover_after_click_and_while_scrolling() {
+    let (mut dev, ops) = niri_test_device();
+
+    // 1. Click on display "1" (0.2, 0.2) -> sets last_aim via aim().
+    for action in [0, 1] {
+        dev.handle_motion(&MotionEvent {
+            display_id: "1".to_string(),
+            action_event: action,
+            normalized_x: 0.2,
+            normalized_y: 0.2,
+            ..Default::default()
+        });
+    }
+    let click_aim = point_with_bounds(&dev.rects, dev.bounds, "DP-1", 0.2, 0.2).unwrap();
+    assert!(ops.lock().unwrap().iter().any(|op| {
+        *op == PointerOp::Absolute(click_aim.0, click_aim.1, click_aim.2, click_aim.3)
+    }));
+    ops.lock().unwrap().clear();
+
+    // 2. Hover on display "2" (0.5, 0.5) with OnInput -> zero pointer moves emitted.
+    for action in [9, 7] {
+        dev.handle_motion(&MotionEvent {
+            display_id: "2".to_string(),
+            action_event: action,
+            normalized_x: 0.5,
+            normalized_y: 0.5,
+            ..Default::default()
+        });
+    }
+    assert!(
+        ops.lock().unwrap().is_empty(),
+        "OnInput must not move the cursor on hover alone"
+    );
+
+    // 3. Deflect thumbstick and tick -> cursor moves to display "2" (0.5, 0.5) and scrolls.
+    dev.handle_controller_button(
+        &ControllerButtonEvent {
+            hand_side: SideType::KSideRight as i32,
+            active: true,
+            joystick_y: -0.8,
+            ..Default::default()
+        },
+        false,
+    );
+    dev.tick_joystick_scroll();
+    let aim_d2_a = point_with_bounds(&dev.rects, dev.bounds, "HDMI-A-1", 0.5, 0.5).unwrap();
+    {
+        let log = ops.lock().unwrap();
+        assert_eq!(
+            log[0],
+            PointerOp::Absolute(aim_d2_a.0, aim_d2_a.1, aim_d2_a.2, aim_d2_a.3)
+        );
+        assert!(log.iter().any(|op| matches!(
+            op,
+            PointerOp::Scroll {
+                horizontal: false,
+                continuous: true
+            }
+        )));
+    }
+    ops.lock().unwrap().clear();
+
+    // 4. Move hover while scrolling -> subsequent ticks follow the new ray positions across displays.
+    dev.handle_motion(&MotionEvent {
+        display_id: "2".to_string(),
+        action_event: 7,
+        normalized_x: 0.8,
+        normalized_y: 0.3,
+        ..Default::default()
+    });
+    assert!(ops.lock().unwrap().is_empty());
+    dev.tick_joystick_scroll();
+    let aim_d2_b = point_with_bounds(&dev.rects, dev.bounds, "HDMI-A-1", 0.8, 0.3).unwrap();
+    assert_eq!(
+        ops.lock().unwrap()[0],
+        PointerOp::Absolute(aim_d2_b.0, aim_d2_b.1, aim_d2_b.2, aim_d2_b.3)
+    );
+    ops.lock().unwrap().clear();
+
+    dev.handle_motion(&MotionEvent {
+        display_id: "1".to_string(),
+        action_event: 7,
+        normalized_x: 0.6,
+        normalized_y: 0.7,
+        ..Default::default()
+    });
+    dev.tick_joystick_scroll();
+    let aim_d1 = point_with_bounds(&dev.rects, dev.bounds, "DP-1", 0.6, 0.7).unwrap();
+    assert_eq!(
+        ops.lock().unwrap()[0],
+        PointerOp::Absolute(aim_d1.0, aim_d1.1, aim_d1.2, aim_d1.3)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn niri_cross_output_drag_commits_even_at_same_normalized_point() {
+    let (mut dev, ops) = niri_test_device();
+    let event = |id: &str, action_event| MotionEvent {
+        display_id: id.into(), action_event, normalized_x: 0.5,
+        normalized_y: 0.5, ..Default::default()
+    };
+    let destination = dev.mapped_aim("2", 0.5, 0.5).unwrap();
+    dev.handle_motion(&event("1", 0));
+    dev.handle_motion(&event("retired", 2));
+    assert_eq!(dev.pointer_buttons, 0);
+    dev.handle_motion(&event("2", 2));
+    assert_eq!(dev.pointer_buttons, 1);
+    dev.handle_motion(&event("2", 7));
+    assert_eq!(ops.lock().unwrap().last(),
+        Some(&PointerOp::Absolute(destination.0, destination.1, destination.2, destination.3)));
+    dev.handle_motion(&event("2", 1));
+    assert_eq!(dev.pointer_buttons, 0);
+    assert!(dev.click_release.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn niri_held_mouse_passive_hover_tracks_across_outputs_without_repress() {
+    let (mut dev, ops) = niri_test_device();
+    dev.emit(EV_KEY, BTN_LEFT, 1);
+    let destination = dev.mapped_aim("2", 0.25, 0.75).unwrap();
+    dev.handle_motion(&MotionEvent {
+        display_id: "2".into(), action_event: 7, normalized_x: 0.25,
+        normalized_y: 0.75, ..Default::default()
+    });
+    assert_eq!(*ops.lock().unwrap(),
+        [PointerOp::Absolute(destination.0, destination.1, destination.2, destination.3)]);
+    assert_eq!(dev.pointer_buttons, 1);
+    dev.release_buttons();
+    assert_eq!(dev.pointer_buttons, 0);
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum NativeDragOp {
+    Aim(u32, u32, u32, u32),
+    Key(u16, bool),
+    Frame,
+}
+
+#[cfg(test)]
+pub(super) fn trace_native_drag(dev: &mut VirtualInputDevice) -> std::sync::Arc<std::sync::Mutex<Vec<NativeDragOp>>> {
+    struct Trace(std::sync::Arc<std::sync::Mutex<Vec<NativeDragOp>>>);
+    impl PointerBackend for Trace {
+        fn native(&self) -> bool { true }
+        fn absolute_norm(&mut self, _: &mut Vec<InputEvent>, _: f32, _: f32) { unreachable!() }
+        fn absolute(&mut self, _: &mut Vec<InputEvent>, x: u32, y: u32, w: u32, h: u32) {
+            self.0.lock().unwrap().push(NativeDragOp::Aim(x, y, w, h));
+        }
+        fn relative(&mut self, _: &mut Vec<InputEvent>, _: f64, _: f64) { unreachable!() }
+        fn button(&mut self, _: &mut Vec<InputEvent>, code: u16, down: bool) {
+            self.0.lock().unwrap().push(NativeDragOp::Key(code, down));
+        }
+        fn scroll(&mut self, _: &mut Vec<InputEvent>, _: bool, _: f64, _: bool) { unreachable!() }
+        fn frame(&mut self) { self.0.lock().unwrap().push(NativeDragOp::Frame); }
+    }
+    let ops = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    dev.pointer = Box::new(Trace(ops.clone()));
+    ops
+}
+
+#[cfg(test)]
+pub(super) fn native_drag_trace(ops: &std::sync::Mutex<Vec<NativeDragOp>>) -> Vec<NativeDragOp> {
+    ops.lock().unwrap().clone()
+}
+
+#[cfg(test)]
+pub(super) fn native_drag_motion(id: &str, action_event: i32, normalized_x: f32) -> MotionEvent {
+    MotionEvent {
+        display_id: id.into(),
+        action_event,
+        normalized_x,
+        normalized_y: 0.5,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_drag_crossing_hover_keeps_origin_and_button_order_on_round_trip() {
+    use NativeDragOp::*;
+    use crate::proto::ps_rpc::pico_connect::{MultiMotionPointer, TouchEvent};
+
+    for cursor in [CursorPolicy::OnInput, CursorPolicy::Always] {
+        let (mut dev, _) = niri_test_device();
+        let ops = trace_native_drag(&mut dev);
+        dev.set_cursor_policy(cursor);
+        // Different logical sizes (portrait and scaled landscape) plus stream padding.
+        dev.set_display_stream_x_scale("1", 1200, 16);
+        let from_x = dev.pad_x("1", 0.5);
+        let aim = |id| {
+            let (x, y, w, h) = dev.mapped_aim(id, 0.5, 0.5).unwrap();
+            Aim(x, y, w, h)
+        };
+        let (from, to, back) = (aim("1"), aim("2"), aim("1"));
+        dev.handle_motion(&native_drag_motion("1", 0, from_x));
+        // Passive local jitter and a duplicate DOWN must not retarget the grab.
+        dev.handle_motion(&native_drag_motion("1", 7, from_x + 0.001));
+        dev.handle_motion(&native_drag_motion("2", 0, 0.5));
+        dev.handle_motion(&native_drag_motion("2", 2, -1.0));
+        dev.handle_motion(&native_drag_motion("2", 2, f32::NAN));
+        dev.handle_motion(&native_drag_motion("retired", 2, 0.5));
+        assert_eq!(native_drag_trace(&ops), [from.clone(), Frame]);
+        // The next screen may start reporting hover, rather than a contact MOVE.
+        dev.handle_multi_motion(&MultiMotionEvent {
+            display_id: "2".into(),
+            action_masked: 9,
+            pointers: vec![MultiMotionPointer {
+                x_norm: 0.5,
+                y_norm: 0.5,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        dev.handle_touch(&MultipleTouchEvent {
+            display_id: "1".into(),
+            events: vec![TouchEvent {
+                event_type: TouchEventType::KTouchEventTypeHover as i32,
+                pos_x: from_x,
+                pos_y: 0.5,
+                ..Default::default()
+            }],
+        });
+        dev.handle_motion(&native_drag_motion("retired", 1, f32::NAN));
+        assert_eq!(native_drag_trace(&ops), [
+            from.clone(), Frame, from, Frame, Key(BTN_LEFT, true), Frame, to, Frame, back, Frame,
+            Key(BTN_LEFT, false), Frame,
+        ]);
+        assert_eq!(dev.pointer_buttons, 0);
+        assert!(dev.press.is_none() && !dev.click_release_pending());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_drag_synthesized_right_click_does_not_mask_held_mouse_left() {
+    use NativeDragOp::*;
+    let (mut dev, _) = niri_test_device();
+    let ops = trace_native_drag(&mut dev);
+    let now = input_now();
+    dev.click(BTN_RIGHT, now);
+    dev.handle_input_device(&key_event(InputDeviceType::KInputDeviceMouse, 1, true));
+    ops.lock().unwrap().clear();
+    dev.handle_motion(&native_drag_motion("2", 7, 0.5));
+    let (x, y, w, h) = dev.mapped_aim("2", 0.5, 0.5).unwrap();
+    assert_eq!(native_drag_trace(&ops), [Aim(x, y, w, h), Frame]);
+    dev.flush_click_release(Some(now + CLICK_HOLD));
+    assert_eq!(dev.pointer_buttons, 1);
+    dev.handle_input_device(&key_event(InputDeviceType::KInputDeviceMouse, 1, false));
+    assert_eq!(dev.pointer_buttons, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn native_drag_pending_invalid_up_and_active_cancel_do_not_click() {
+    use NativeDragOp::*;
+    let (mut dev, _) = niri_test_device();
+    let ops = trace_native_drag(&mut dev);
+    dev.handle_motion(&native_drag_motion("1", 0, 0.5));
+    dev.handle_motion(&native_drag_motion("retired", 1, -1.0));
+    assert!(dev.press.is_none() && !dev.click_release_pending());
+    assert!(!native_drag_trace(&ops).iter().any(|op| matches!(op, Key(_, true))));
+
+    dev.handle_motion(&native_drag_motion("1", 0, 0.5));
+    dev.handle_motion(&native_drag_motion("2", 7, 0.5));
+    assert_eq!(dev.pointer_buttons, 1);
+    dev.handle_motion(&native_drag_motion("2", 3, 0.5));
+    assert!(dev.press.is_none() && !dev.click_release_pending());
+    assert_eq!(dev.pointer_buttons, 0);
+    ops.lock().unwrap().clear();
+    dev.handle_motion(&native_drag_motion("1", 7, 0.5));
+    dev.handle_motion(&native_drag_motion("1", 1, 0.5));
+    assert!(!native_drag_trace(&ops).iter().any(|op| matches!(op, Key(_, true))));
+}
+
+#[cfg(test)]
+pub(super) fn controller_seam_motion(side: i32, id: &str, action: i32, x: f32) -> MotionEvent {
+    MotionEvent {
+        device_id: 100001 + side,
+        ..native_drag_motion(id, action, x)
+    }
+}
+
+#[cfg(test)]
+pub(super) fn controller_seam_sample(
+    dev: &mut VirtualInputDevice,
+    side: SideType,
+    timestamp_ms: i64,
+    active: bool,
+    held: bool,
+) {
+    dev.handle_controller_button(&ControllerButtonEvent {
+        hand_side: side as i32,
+        timestamp_ms,
+        active,
+        state: if held { CONTROLLER_BUTTON_MASKS[3] } else { 0 },
+        ..Default::default()
+    }, false);
+}
+
+#[cfg(test)]
+pub(super) fn controller_seam_drag(
+    dev: &mut VirtualInputDevice,
+    now: Instant,
+    sample: Option<Duration>,
+) {
+    TEST_NOW.with(|c| c.set(now));
+    if sample.is_some() {
+        controller_seam_sample(dev, SideType::KSideLeft, 100, true, true);
+    }
+    // Normally the physical report arrives just before the Android view DOWN.
+    TEST_NOW.with(|c| c.set(now + sample.unwrap_or(Duration::from_millis(35))));
+    dev.handle_motion(&controller_seam_motion(0, "1", 0, 0.5));
+    TEST_NOW.with(|c| c.set(now + Duration::from_millis(1200)));
+    dev.handle_motion(&controller_seam_motion(0, "1", 2, 0.95));
+    assert_eq!(dev.pointer_buttons, 1);
+}
+
+
+#[cfg(test)]
+#[test]
+fn controller_seam_keeps_unqualified_rays_on_the_ordinary_pointer_path() {
+    // A controller without independent telemetry and bare-hand pinch both
+    // release immediately, without hiding a later packet from either ray.
+    for (device, telemetry) in [(100001, false), (100003, true)] {
+        let (mut dev, _) = niri_test_device();
+        dev.native_seam.enabled = true;
+        let trace = trace_native_drag(&mut dev);
+        let event = |id, action, x| MotionEvent { device_id: device, ..native_drag_motion(id, action, x) };
+        if telemetry {
+            controller_seam_sample(&mut dev, SideType::KSideLeft, 100, true, true);
+        }
+        dev.handle_motion(&event("1", 0, 0.5));
+        dev.handle_motion(&event("1", 2, 0.95));
+        assert_eq!(dev.pointer_buttons, 1);
+        // Some input paths do not preserve the device tag on the final UP.
+        dev.handle_motion(&native_drag_motion("1", 1, 0.95));
+        assert_eq!(dev.pointer_buttons, 0);
+        assert!(!dev.pointer_release_pending());
+        let (x, y, w, h) = dev.mapped_aim("2", 0.5, 0.5).unwrap();
+        dev.handle_motion(&event("2", 1, 0.5));
+        assert!(native_drag_trace(&trace).ends_with(&[NativeDragOp::Aim(x, y, w, h), NativeDragOp::Frame]));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn edge_only_controller_report_precedes_view_down_and_does_not_heartbeat() {
+    use NativeDragOp::*;
+    let (mut dev, _) = niri_test_device();
+    dev.native_seam.enabled = true;
+    let trace = trace_native_drag(&mut dev);
+    let start = input_now();
+    controller_seam_drag(&mut dev, start, Some(Duration::from_millis(35)));
+    let aim = |id| {
+        let (x, y, w, h) = dev.mapped_aim(id, 0.5, 0.5).unwrap();
+        Aim(x, y, w, h)
+    };
+    let (output2, output1) = (aim("2"), aim("1"));
+
+    // XRShell clamps off-window, then the view forwards a plausible UP using
+    // last good XY. A stationary held trigger emitted just one state report.
+    dev.handle_motion(&controller_seam_motion(0, "1", 1, 0.95));
+    dev.handle_motion(&controller_seam_motion(0, "1", 10, 0.95));
+    dev.handle_motion(&controller_seam_motion(0, "", 4, -1.0));
+    dev.handle_motion(&controller_seam_motion(0, "retired", 2, f32::NAN));
+    assert_eq!(dev.pointer_buttons, 1, "same-hand physical trigger never released");
+    assert!(dev.pointer_release_pending());
+    trace.lock().unwrap().clear();
+
+    TEST_NOW.with(|c| c.set(start + Duration::from_millis(2220)));
+    controller_seam_sample(&mut dev, SideType::KSideLeft, 99, true, false);
+    controller_seam_sample(&mut dev, SideType::KSideRight, 2100, true, false);
+    dev.handle_motion(&controller_seam_motion(1, "2", 1, 0.5));
+    dev.handle_motion(&controller_seam_motion(1, "2", 7, 0.5));
+    dev.handle_motion(&controller_seam_motion(1, "2", 3, 0.5));
+    dev.tick_click_release();
+    assert_eq!(dev.pointer_buttons, 1);
+    assert!(native_drag_trace(&trace).is_empty());
+    dev.handle_motion(&controller_seam_motion(0, "2", 0, 0.5)); // first valid re-entry
+    assert!(!dev.pointer_release_pending());
+
+    // Passing the earlier gap deadline after re-entry must not drop the
+    // grab. A new gap has a new deadline and accepts either DOWN or MOVE.
+    TEST_NOW.with(|c| c.set(start + Duration::from_millis(4000)));
+    dev.tick_click_release();
+    assert_eq!(dev.pointer_buttons, 1);
+    dev.handle_motion(&controller_seam_motion(0, "2", 1, 0.5));
+    dev.handle_motion(&controller_seam_motion(0, "1", 2, 0.5));
+    assert_eq!(native_drag_trace(&trace), [output2, Frame, output1, Frame]);
+    dev.handle_motion(&controller_seam_motion(0, "1", 10, 0.5));
+    dev.handle_motion(&controller_seam_motion(0, "", 2, -1.0));
+    controller_seam_sample(&mut dev, SideType::KSideLeft, 4100, true, false);
+    assert_eq!(dev.pointer_buttons, 0);
+    assert!(!dev.pointer_release_pending());
+    assert!(dev.press.is_none());
+    let ended = native_drag_trace(&trace);
+    assert_eq!(&ended[ended.len() - 2..], [Key(BTN_LEFT, false), Frame]);
+    // Physical release may precede Android's delayed UP; don't warp back.
+    dev.handle_motion(&controller_seam_motion(0, "2", 1, 0.75));
+    dev.tick_click_release();
+    assert_eq!(native_drag_trace(&trace), ended);
+}
+
+#[cfg(test)]
+#[test]
+fn controller_seam_dropped_release_has_a_bounded_gap_not_renewed_by_hover_or_reports() {
+    use NativeDragOp::*;
+    let (mut dev, _) = niri_test_device();
+    dev.native_seam.enabled = true;
+    let trace = trace_native_drag(&mut dev);
+    let start = input_now();
+    controller_seam_drag(&mut dev, start, Some(Duration::from_millis(35)));
+    dev.handle_motion(&controller_seam_motion(0, "1", 10, 0.95));
+    assert!(dev.pointer_release_pending());
+    // New samples (even same-hand held) and stray passive hover are not
+    // an active contact re-entry and must not extend the deadline.
+    TEST_NOW.with(|c| c.set(start + Duration::from_millis(3199)));
+    controller_seam_sample(&mut dev, SideType::KSideLeft, 3000, true, true);
+    controller_seam_sample(&mut dev, SideType::KSideRight, 3000, true, true);
+    dev.handle_motion(&controller_seam_motion(0, "2", 7, 0.5));
+    dev.handle_motion(&controller_seam_motion(0, "", 4, -1.0));
+    dev.tick_click_release();
+    assert_eq!(dev.pointer_buttons, 1);
+    trace.lock().unwrap().clear();
+    TEST_NOW.with(|c| c.set(start + Duration::from_millis(3200)));
+    dev.tick_click_release();
+    controller_seam_sample(&mut dev, SideType::KSideLeft, 3001, true, true);
+    dev.tick_click_release();
+    assert_eq!(native_drag_trace(&trace), [Key(BTN_LEFT, false), Frame]);
+    assert_eq!(dev.pointer_buttons, 0);
+    assert!(!dev.pointer_release_pending());
+}
+
+#[cfg(test)]
+#[test]
+fn controller_seam_does_not_bind_old_or_unrelated_edges_or_delay_stationary_taps() {
+    let quick = Duration::from_millis(35);
+    let unrelated = CONTROLLER_EDGE_WINDOW + Duration::from_millis(1);
+    for (enabled, sample) in [(false, Some(quick)), (true, None), (true, Some(unrelated))] {
+        let (mut dev, _) = niri_test_device();
+        dev.native_seam.enabled = enabled;
+        let trace = trace_native_drag(&mut dev);
+        let start = input_now();
+        controller_seam_drag(&mut dev, start, sample);
+        // A newer report whose trigger is still down is not a fresh edge
+        // and cannot silently enroll a previous (already held) gesture.
+        controller_seam_sample(&mut dev, SideType::KSideLeft, 2000, true, sample.is_some());
+        controller_seam_sample(&mut dev, SideType::KSideRight, 2000, true, true);
+        dev.handle_motion(&controller_seam_motion(0, "1", 1, 0.95));
+        assert_eq!(dev.pointer_buttons, 0);
+        assert!(!dev.pointer_release_pending());
+        assert!(native_drag_trace(&trace).contains(&NativeDragOp::Key(BTN_LEFT, false)));
+    }
+
+    let (mut dev, _) = niri_test_device();
+    dev.native_seam.enabled = true;
+    let trace = trace_native_drag(&mut dev);
+    let start = input_now();
+    dev.handle_motion(&controller_seam_motion(0, "1", 0, 0.5));
+    controller_seam_sample(&mut dev, SideType::KSideLeft, 101, true, true);
+    TEST_NOW.with(|c| c.set(start + LONG_PRESS_MIN));
+    dev.handle_motion(&controller_seam_motion(0, "1", 1, 0.5));
+    TEST_NOW.with(|c| c.set(start + LONG_PRESS_MIN + CLICK_HOLD));
+    dev.tick_click_release();
+    let keys: Vec<_> = native_drag_trace(&trace).into_iter().filter(|op| matches!(op, NativeDragOp::Key(..))).collect();
+    assert_eq!(keys, [NativeDragOp::Key(BTN_RIGHT, true), NativeDragOp::Key(BTN_RIGHT, false)]);
+}
+
+#[cfg(test)]
+#[test]
+fn controller_seam_accepts_a_nearby_edge_after_view_down_and_honors_a_known_release() {
+    let (mut dev, _) = niri_test_device();
+    dev.native_seam.enabled = true;
+    let start = input_now();
+    dev.handle_motion(&controller_seam_motion(0, "1", 0, 0.5));
+    TEST_NOW.with(|c| c.set(start + Duration::from_millis(40)));
+    controller_seam_sample(&mut dev, SideType::KSideLeft, 40, true, true);
+    dev.handle_motion(&controller_seam_motion(0, "1", 2, 0.95));
+    TEST_NOW.with(|c| c.set(start + Duration::from_millis(1200)));
+    // Here physical UP is already known before the Android view UP. No
+    // wait for the gap timer and no qualified physical hold remains.
+    controller_seam_sample(&mut dev, SideType::KSideLeft, 1200, true, false);
+    dev.handle_motion(&controller_seam_motion(0, "1", 1, 0.95));
+    assert_eq!(dev.pointer_buttons, 0);
+    assert!(!dev.pointer_release_pending());
+}
+
+#[cfg(test)]
+#[test]
+fn controller_seam_cancel_disconnect_and_controller_loss_release_once_and_isolate_sessions() {
+    use NativeDragOp::*;
+    for end in 0..5 {
+        let (mut dev, _) = niri_test_device();
+        let (mut other, _) = niri_test_device();
+        dev.native_seam.enabled = true;
+        other.native_seam.enabled = true;
+        let trace = trace_native_drag(&mut dev);
+        let start = input_now();
+        controller_seam_drag(&mut dev, start, Some(Duration::from_millis(35)));
+        dev.handle_motion(&controller_seam_motion(0, "1", 1, 0.95));
+        assert!(dev.pointer_release_pending());
+        trace.lock().unwrap().clear();
+        controller_seam_sample(&mut other, SideType::KSideLeft, 801, true, false);
+        other.release_buttons();
+        assert!(native_drag_trace(&trace).is_empty());
+        match end {
+            0 => dev.handle_motion(&controller_seam_motion(0, "1", 3, 0.5)),
+            1 => dev.handle_motion(&native_drag_motion("", 3, -1.0)),
+            2 => dev.handle_input_device(&InputDeviceEvent::default()), // transport reset
+            3 => controller_seam_sample(&mut dev, SideType::KSideLeft, 802, false, false),
+            _ => dev.pause_desktop_pointer(),
+        }
+        assert_eq!(dev.pointer_buttons, 0);
+        assert!(!dev.pointer_release_pending());
+        dev.handle_motion(&controller_seam_motion(0, "1", 1, 0.5));
+        dev.tick_click_release();
+        let left: Vec<_> = native_drag_trace(&trace).into_iter()
+            .filter(|op| matches!(op, Key(BTN_LEFT, _))).collect();
+        assert_eq!(left, [Key(BTN_LEFT, false)]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn controller_seam_diagnostic_filter_only_writes_opt_in_metadata() {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    struct Writer(Arc<Mutex<Vec<u8>>>);
+    impl Write for Writer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let writer = bytes.clone();
+    let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false)
+        .with_env_filter("off,pico_connect_linux::input_seam=info")
+        .with_writer(move || Writer(writer.clone())).finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let (mut dev, _) = niri_test_device();
+        let panel = "private-label-not-for-diagnostics";
+        dev.outputs.insert(panel.to_string(), "DP-1".to_string());
+        let sample = controller_seam_motion(0, panel, 0, 0.731842);
+        dev.trace_seam_controller_ingress(false, true);
+        dev.handle_motion(&controller_seam_motion(0, panel, 10, 0.731842));
+        assert!(bytes.lock().unwrap().is_empty());
+
+        dev.native_seam.trace = true;
+        dev.native_seam.enabled = true;
+        dev.trace_seam_controller_ingress(false, true);
+        controller_seam_sample(&mut dev, SideType::KSideLeft, 7777, true, true);
+        dev.handle_motion(&sample);
+        dev.handle_motion(&controller_seam_motion(0, panel, 2, 0.951240));
+        dev.handle_motion(&controller_seam_motion(0, panel, 10, 0.951240));
+        controller_seam_sample(&mut dev, SideType::KSideLeft, 7778, true, false);
+    });
+    let copy = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+    assert!(copy.contains("controller_ingress") && copy.contains("gap_retained"));
+    assert!(copy.contains("left_button") && copy.contains("down=false"));
+    for private in ["private-label-", "0.731842", "0.95124", "100001", "7777", "DP-1"] {
+        assert!(!copy.contains(private), "trace included a private test field");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_drag_destination_up_can_complete_crossing_without_a_move() {
+    use NativeDragOp::*;
+    let (mut dev, _) = niri_test_device();
+    let ops = trace_native_drag(&mut dev);
+    let (x, y, w, h) = dev.mapped_aim("1", 0.5, 0.5).unwrap();
+    let (dx, dy, dw, dh) = dev.mapped_aim("2", 0.5, 0.5).unwrap();
+    dev.handle_motion(&native_drag_motion("1", 0, 0.5));
+    dev.handle_motion(&native_drag_motion("2", 1, 0.5));
+    assert_eq!(native_drag_trace(&ops), [
+        Aim(x, y, w, h), Frame, Key(BTN_LEFT, true), Frame,
+        Aim(dx, dy, dw, dh), Frame, Key(BTN_LEFT, false), Frame,
+    ]);
+    assert_eq!(dev.pointer_buttons, 0);
+    assert!(!dev.click_release_pending());
+}
+
+#[cfg(test)]
+#[test]
+fn native_drag_stationary_long_press_remains_right_click_at_origin() {
+    use NativeDragOp::*;
+    let (mut dev, _) = niri_test_device();
+    let ops = trace_native_drag(&mut dev);
+    dev.set_cursor_policy(CursorPolicy::Always);
+    let now = input_now();
+    let (x, y, w, h) = dev.mapped_aim("1", 0.5, 0.5).unwrap();
+    dev.handle_motion(&native_drag_motion("1", 0, 0.5));
+    TEST_NOW.with(|c| c.set(now + LONG_PRESS_MIN));
+    dev.handle_motion(&native_drag_motion("1", 7, 0.501));
+    dev.handle_motion(&native_drag_motion("retired", 7, 0.5));
+    dev.handle_motion(&native_drag_motion("1", 1, 0.5));
+    TEST_NOW.with(|c| c.set(now + LONG_PRESS_MIN + CLICK_HOLD));
+    dev.tick_click_release();
+    let actions: Vec<_> = ops.lock().unwrap().iter().filter(|op| **op != Frame).cloned().collect();
+    assert_eq!(actions, [
+        Aim(x, y, w, h), Aim(x, y, w, h), Key(BTN_RIGHT, true), Key(BTN_RIGHT, false),
+    ]);
+    assert_eq!(dev.pointer_buttons, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn native_drag_raw_mouse_down_finishes_same_button_click_before_taking_over() {
+    use NativeDragOp::*;
+    let (mut dev, _) = niri_test_device();
+    let ops = trace_native_drag(&mut dev);
+    let now = input_now();
+    for multi in [false, true] {
+        dev.click(BTN_LEFT, now);
+        if multi {
+            dev.handle_multi_motion(&MultiMotionEvent {
+                display_id: "1".into(),
+                action_masked: 11,
+                buttons: Some(1),
+                pointers: vec![crate::proto::ps_rpc::pico_connect::MultiMotionPointer {
+                    tool_type: 3,
+                    x_norm: 0.5,
+                    y_norm: 0.5,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+        } else {
+            dev.handle_input_device(&key_event(InputDeviceType::KInputDeviceMouse, 1, true));
+        }
+        dev.flush_click_release(Some(now + CLICK_HOLD));
+        assert_eq!(dev.pointer_buttons, 1);
+        let (x, y, w, h) = dev.mapped_aim("2", 0.5, 0.5).unwrap();
+        dev.handle_motion(&native_drag_motion("2", 7, 0.5));
+        assert_eq!(native_drag_trace(&ops).last(), Some(&Frame));
+        assert!(native_drag_trace(&ops).contains(&Aim(x, y, w, h)));
+        dev.handle_input_device(&key_event(InputDeviceType::KInputDeviceMouse, 1, false));
+        let keys: Vec<_> = ops.lock().unwrap().iter().filter(|op| matches!(op, Key(..))).cloned().collect();
+        assert_eq!(keys, [Key(BTN_LEFT, true), Key(BTN_LEFT, false), Key(BTN_LEFT, true), Key(BTN_LEFT, false)]);
+        assert_eq!(dev.pointer_buttons, 0);
+        ops.lock().unwrap().clear();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn joystick_scroll_keeps_aim_after_hover_exit() {
+    let (mut dev, ops) = niri_test_device();
+    dev.handle_motion(&MotionEvent {
+        display_id: "2".to_string(),
+        action_event: 7,
+        normalized_x: 0.4,
+        normalized_y: 0.6,
+        ..Default::default()
+    });
+    dev.handle_motion(&MotionEvent {
+        display_id: "2".to_string(),
+        action_event: 10,
+        normalized_x: 0.4,
+        normalized_y: 0.6,
+        ..Default::default()
+    });
+    assert!(ops.lock().unwrap().is_empty());
+
+    dev.handle_controller_button(
+        &ControllerButtonEvent {
+            hand_side: SideType::KSideRight as i32,
+            active: true,
+            joystick_y: -0.8,
+            ..Default::default()
+        },
+        false,
+    );
+    dev.tick_joystick_scroll();
+    let expected = point_with_bounds(&dev.rects, dev.bounds, "HDMI-A-1", 0.4, 0.6).unwrap();
+    let log = ops.lock().unwrap();
+    assert_eq!(
+        log[0],
+        PointerOp::Absolute(expected.0, expected.1, expected.2, expected.3)
+    );
+    assert!(log.iter().any(|op| matches!(
+        op,
+        PointerOp::Scroll {
+            horizontal: false,
+            continuous: true
+        }
+    )));
+}
+
+#[cfg(test)]
+#[test]
+fn axis_only_motion_scroll_uses_latest_hover() {
+    let (mut dev, ops) = niri_test_device();
+    for action in [0, 1] {
+        dev.handle_motion(&MotionEvent {
+            display_id: "1".to_string(),
+            action_event: action,
+            normalized_x: 0.2,
+            normalized_y: 0.2,
+            ..Default::default()
+        });
+    }
+    dev.handle_motion(&MotionEvent {
+        display_id: "2".to_string(),
+        action_event: 7,
+        normalized_x: 0.5,
+        normalized_y: 0.5,
+        ..Default::default()
+    });
+    ops.lock().unwrap().clear();
+
+    dev.handle_motion(&MotionEvent {
+        display_id: "2".to_string(),
+        action_event: 8,
+        axis_type: 9,
+        axis_value: -1,
+        normalized_x: 0.0,
+        normalized_y: 0.0,
+        ..Default::default()
+    });
+    let expected = point_with_bounds(&dev.rects, dev.bounds, "HDMI-A-1", 0.5, 0.5).unwrap();
+    let log = ops.lock().unwrap();
+    assert_eq!(
+        log[0],
+        PointerOp::Absolute(expected.0, expected.1, expected.2, expected.3)
+    );
+    assert!(log.iter().any(|op| matches!(
+        op,
+        PointerOp::Scroll {
+            horizontal: false,
+            continuous: false
+        }
+    )));
+}
+
+#[cfg(test)]
+#[test]
+fn multi_motion_and_touch_hover_update_scroll_aim() {
+    use crate::proto::ps_rpc::pico_connect::{MultiMotionPointer, TouchEvent};
+
+    let (mut dev, ops) = niri_test_device();
+    dev.handle_multi_motion(&MultiMotionEvent {
+        display_id: "2".to_string(),
+        action_masked: 7,
+        action_index: 0,
+        pointer_count: 1,
+        pointers: vec![MultiMotionPointer {
+            pointer_id: 0,
+            x_norm: 0.25,
+            y_norm: 0.75,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    assert!(ops.lock().unwrap().is_empty());
+
+    dev.handle_controller_button(
+        &ControllerButtonEvent {
+            hand_side: SideType::KSideRight as i32,
+            active: true,
+            joystick_y: -0.8,
+            ..Default::default()
+        },
+        false,
+    );
+    dev.tick_joystick_scroll();
+    let expected_mm = point_with_bounds(&dev.rects, dev.bounds, "HDMI-A-1", 0.25, 0.75).unwrap();
+    assert_eq!(
+        ops.lock().unwrap()[0],
+        PointerOp::Absolute(expected_mm.0, expected_mm.1, expected_mm.2, expected_mm.3)
+    );
+    ops.lock().unwrap().clear();
+
+    dev.handle_touch(&MultipleTouchEvent {
+        display_id: "1".to_string(),
+        events: vec![TouchEvent {
+            timestamp: 1,
+            event_type: TouchEventType::KTouchEventTypeHover as i32,
+            pos_x: 0.7,
+            pos_y: 0.4,
+        }],
+    });
+    assert!(ops.lock().unwrap().is_empty());
+
+    dev.tick_joystick_scroll();
+    let expected_touch = point_with_bounds(&dev.rects, dev.bounds, "DP-1", 0.7, 0.4).unwrap();
+    assert_eq!(
+        ops.lock().unwrap()[0],
+        PointerOp::Absolute(
+            expected_touch.0,
+            expected_touch.1,
+            expected_touch.2,
+            expected_touch.3
+        )
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn touch_config_resolution_and_overrides() {
+    let displays = vec![
+        DisplayInfo {
+            display_id: "1".to_string(),
+            display_name: "eDP-1".to_string(),
+            main_display: true,
+            ..Default::default()
+        },
+        DisplayInfo {
+            display_id: "2".to_string(),
+            display_name: "DP-1".to_string(),
+            main_display: false,
+            ..Default::default()
+        },
+    ];
+
+    // Default is OFF even on compositor-native backends (mouse pointer mode). A stray
+    // PICO_TOUCH_OUTPUT must not switch touch on by itself either.
+    let def = TouchConfig::default();
+    assert!(!def.should_enable(true, None));
+    assert!(!def.should_enable(false, None));
+    assert!(!def.should_enable(false, Some("   ")));
+    assert!(!def.should_enable(false, Some("DP-1")));
+    assert!(!def.should_enable(true, Some("DP-1")));
+    // is_explicitly_requested only answers whether this config asks for touch at all;
+    // the environment variable must never be the thing that requests it.
+    assert!(!def.is_explicitly_requested(None));
+    // With touch disabled nothing is resolved onto an output.
+    assert_eq!(def.resolve_output(None, &displays), None);
+    assert_eq!(def.resolve_output(Some("dp-1"), &displays), None);
+
+    // A config that only names an output (no explicit enable) is treated as opt-in.
+    let out_only = TouchConfig {
+        enabled: None,
+        output: Some("DP-1".to_string()),
+    };
+    assert!(out_only.should_enable(false, None));
+    assert_eq!(
+        out_only.resolve_output(None, &displays).as_deref(),
+        Some("DP-1")
+    );
+
+    // Explicit --touch without --touch-output: falls back to PICO_TOUCH_OUTPUT or primary display.
+    let cli_on = TouchConfig {
+        enabled: Some(true),
+        output: None,
+    };
+    assert!(cli_on.should_enable(false, None));
+    assert!(cli_on.is_explicitly_requested(None));
+    assert_eq!(
+        cli_on.resolve_output(None, &displays).as_deref(),
+        Some("eDP-1")
+    );
+    assert_eq!(
+        cli_on.resolve_output(Some("DP-1"), &displays).as_deref(),
+        Some("DP-1")
+    );
+
+    // Explicit --touch-output: overrides PICO_TOUCH_OUTPUT and primary display.
+    let cli_out = TouchConfig {
+        enabled: Some(true),
+        output: Some("dp-1".to_string()),
+    };
+    assert!(cli_out.should_enable(false, None));
+    assert_eq!(
+        cli_out.resolve_output(Some("eDP-1"), &displays).as_deref(),
+        Some("DP-1")
+    );
+
+    // Explicit --no-touch: disables touch even on niri and when PICO_TOUCH_OUTPUT is set.
+    let adaptive = TouchConfig { enabled: Some(true), output: Some("auto".into()) };
+    assert!(adaptive.adaptive(None));
+    assert_eq!(adaptive.resolve_output(None, &displays), None);
+    assert_eq!(adaptive.resolve_output(None, &displays[..1]), Some(displays[0].display_name.clone()));
+    assert_eq!(adaptive.resolve_output(None, &[]), None);
+    let cli_off = TouchConfig {
+        enabled: Some(false),
+        output: None,
+    };
+    assert!(!cli_off.should_enable(true, Some("DP-1")));
+    assert!(!cli_off.is_explicitly_requested(Some("DP-1")));
+    assert_eq!(cli_off.resolve_output(Some("DP-1"), &displays), None);
+    let off_with_saved_output = TouchConfig { enabled: Some(false), output: Some("DP-1".into()) };
+    assert!(!off_with_saved_output.should_enable(true, None));
+    assert_eq!(off_with_saved_output.resolve_output(None, &displays), None);
+}
+
+#[test]
+fn parse_back_button_key_supports_names_codes_and_disable() {
+    assert_eq!(parse_back_button_key("esc"), Ok(Some(1)));
+    assert_eq!(parse_back_button_key("Escape"), Ok(Some(1)));
+    assert_eq!(parse_back_button_key("KEY_ESC"), Ok(Some(1)));
+    assert_eq!(parse_back_button_key("back"), Ok(Some(158)));
+    assert_eq!(parse_back_button_key("KEY_BACK"), Ok(Some(158)));
+    assert_eq!(parse_back_button_key("backspace"), Ok(Some(14)));
+    assert_eq!(parse_back_button_key("f12"), Ok(Some(88)));
+    for n in 13..=24 {
+        assert_eq!(parse_back_button_key(&format!("KEY_F{n}")), Ok(Some(170 + n)));
+        assert_eq!(parse_back_button_key(&format!("f{n}")), Ok(Some(170 + n)));
+    }
+    assert!(parse_back_button_key("f25").is_err());
+    assert_eq!(parse_back_button_key("KEY_0"), Ok(Some(11)));
+    assert_eq!(parse_back_button_key("158"), Ok(Some(158)));
+    assert_eq!(parse_back_button_key("none"), Ok(None));
+    assert_eq!(parse_back_button_key("off"), Ok(None));
+    assert!(parse_back_button_key("").is_err());
+    assert!(parse_back_button_key("0").is_err());
+    assert!(parse_back_button_key("249").is_err());
+    assert!(parse_back_button_key("unknown_key").is_err());
+}
+
+#[test]
+fn xr_shell_back_button_tracks_press_release_and_ignores_other_buttons() {
+    let mut dev = VirtualInputDevice {
+        file: None,
+        pointer: Box::new(UinputPointer::default()),
+        outputs: HashMap::new(),
+        rects: HashMap::new(),
+        bounds: None,
+        cursor_policy: Some(CursorPolicy::OnInput),
+        last_aim: None,
+        joystick: JoystickScroller::from_env(),
+        last_scroll_log: None,
+        touch_config: TouchConfig::default(),
+        touch: None,
+        touch_target: None,
+        press: None,
+        native_seam: NativeControllerSeam::default(),
+        pointer_buttons: 0,
+        click_release: None,
+        ax_held: 0,
+            controller_bindings: Default::default(),
+            flick: Default::default(),
+            controller_held: Default::default(),
+        kde_touch: None,
+        long_press_min: LONG_PRESS_MIN,
+        back_button_key: Some(DEFAULT_BACK_BUTTON_KEYCODE),
+        back_button_down: false,
+        headset_keys: Default::default(),
+        stream_x_scales: HashMap::new(),
+        layout_displays: Vec::new(),
+        layout_gen: 0,
+        layout_checked: None,
+        pending: Vec::new(),
+    };
+
+    // Synthetic inDisplayRegion event (source_type = 99) or other button_ids are ignored.
+    dev.handle_xr_shell_input_button(&XrShellInputButtonEvent {
+        timestamp_ms: 1,
+        source_type: 99,
+        button_id: XR_SHELL_BUTTON_BACK,
+        active: true,
+    });
+    assert!(!dev.back_button_down);
+
+    dev.handle_xr_shell_input_button(&XrShellInputButtonEvent {
+        timestamp_ms: 2,
+        source_type: 4,
+        button_id: 10004,
+        active: true,
+    });
+    assert!(!dev.back_button_down);
+
+    // Controller back button press/release updates state; release_buttons resets held state.
+    dev.handle_xr_shell_input_button(&XrShellInputButtonEvent {
+        timestamp_ms: 3,
+        source_type: 4,
+        button_id: XR_SHELL_BUTTON_BACK,
+        active: true,
+    });
+    assert!(dev.back_button_down);
+
+    dev.handle_xr_shell_input_button(&XrShellInputButtonEvent {
+        timestamp_ms: 4,
+        source_type: 4,
+        button_id: XR_SHELL_BUTTON_BACK,
+        active: false,
+    });
+    assert!(!dev.back_button_down);
+
+    dev.handle_xr_shell_input_button(&XrShellInputButtonEvent {
+        timestamp_ms: 5,
+        source_type: 2,
+        button_id: XR_SHELL_BUTTON_BACK,
+        active: true,
+    });
+    assert!(dev.back_button_down);
+    dev.release_buttons();
+    assert!(!dev.back_button_down);
+
+    // Disabled mapping does not latch back_button_down.
+    dev.set_back_button_key(None);
+    dev.handle_xr_shell_input_button(&XrShellInputButtonEvent {
+        timestamp_ms: 6,
+        source_type: 4,
+        button_id: XR_SHELL_BUTTON_BACK,
+        active: true,
+    });
+    assert!(!dev.back_button_down);
+}
+
+#[test]
+fn padded_stream_x_unpads_pointer_and_touch_coordinates() {
+    let (mut dev, ops) = niri_test_device();
+    dev.set_display_stream_x_scale("1", 1200, 16);
+
+    // Center of 1200px desktop inside 1216px padded stream (600 / 1216) -> 0.5 on DP-1.
+    let center_x = 600.0 / 1216.0;
+    dev.handle_motion(&MotionEvent {
+        timestamp_ms: 1,
+        action_event: 0,
+        normalized_x: center_x,
+        normalized_y: 0.5,
+        display_id: "1".into(),
+        ..Default::default()
+    });
+    let expected_center = point_with_bounds(&dev.rects, dev.bounds, "DP-1", 0.5, 0.5).unwrap();
+    assert_eq!(
+        ops.lock().unwrap().as_slice(),
+        &[PointerOp::Absolute(
+            expected_center.0,
+            expected_center.1,
+            expected_center.2,
+            expected_center.3,
+        )]
+    );
+
+    // Right edge of 1200px desktop (1200 / 1216) and black padding (1.0) both clamp to 1.0.
+    ops.lock().unwrap().clear();
+    let right_edge_x = 1200.0 / 1216.0;
+    for stream_x in [right_edge_x, 1.0] {
+        dev.handle_multi_motion(&MultiMotionEvent {
+            display_id: "1".into(),
+            action_masked: 2,
+            action_index: 0,
+            pointers: vec![crate::proto::ps_rpc::pico_connect::MultiMotionPointer {
+                pointer_id: 0,
+                x_norm: stream_x,
+                y_norm: 0.25,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    }
+    let expected_edge = point_with_bounds(&dev.rects, dev.bounds, "DP-1", 1.0, 0.25).unwrap();
+    let expected_op = PointerOp::Absolute(
+        expected_edge.0,
+        expected_edge.1,
+        expected_edge.2,
+        expected_edge.3,
+    );
+    assert_eq!(ops.lock().unwrap().as_slice(), &[expected_op.clone(), expected_op]);
+
+    // MultipleTouchEvent hover updates last_aim using unpadded coordinates.
+    dev.handle_touch(&MultipleTouchEvent {
+        display_id: "1".into(),
+        events: vec![crate::proto::ps_rpc::pico_connect::TouchEvent {
+            event_type: TouchEventType::KTouchEventTypeHover as i32,
+            pos_x: center_x,
+            pos_y: 0.4,
+            ..Default::default()
+        }],
+    });
+    let (_, aim_x, aim_y) = dev.last_aim.clone().unwrap();
+    assert!((aim_x - 0.5).abs() < 1e-5);
+    assert!((aim_y - 0.4).abs() < 1e-5);
+
+    // Native touch panel_position receives unpadded x before rotation.
+    let unpadded = dev.unpad_x("1", center_x);
+    let (px, py) = panel_position("90", unpadded, 0.4).unwrap();
+    assert!((px - 0.4).abs() < 1e-5);
+    assert!((py - 0.5).abs() < 1e-5);
+
+    // Out-of-range sentinel (e.g. -1.0) is preserved rather than clamped to 0.0.
+    assert_eq!(dev.unpad_x("1", -1.0), -1.0);
+
+    // The reverse-control handoff uses the inverse transform. Normal screens
+    // remain unaffected and the last active column never maps into padding.
+    for x in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        assert!((dev.unpad_x("1", dev.pad_x("1", x)) - x).abs() < 1e-6);
+        assert_eq!(dev.pad_x("2", x), x);
+        assert_eq!(dev.unpad_x("2", x), x);
+    }
+    assert!((dev.pad_x("1", 1.0) - 1200.0 / 1216.0).abs() < 1e-6);
+    assert_eq!(dev.pad_x("1", -1.0), -1.0);
+    // Clearing the scale restores 1:1 mapping and invalidates cached aim.
+    dev.clear_display_stream_x_scale("1");
+    assert!(dev.last_aim.is_none());
+    assert_eq!(dev.unpad_x("1", center_x), center_x);
+}
+
+#[cfg(test)]
+#[test]
+fn trigger_jitter_neither_moves_nor_cancels_a_quick_click() {
+    // Measured: a 130 ms trigger pull jerked the ray by 0.04 of the panel. It is still a
+    // click, at the position where the trigger went down.
+    let frames = emulate_frames(&[
+        (Duration::ZERO, 0, 0.5, 0.5),
+        (Duration::from_millis(60), 2, 0.52, 0.53),
+        (Duration::from_millis(130), 1, 0.54, 0.54),
+    ]);
+    let keys: Vec<_> = frames
+        .iter()
+        .flatten()
+        .filter(|e| e.0 == EV_KEY)
+        .map(|e| (e.1, e.2))
+        .collect();
+    assert_eq!(keys, vec![(BTN_LEFT, 1), (BTN_LEFT, 0)]);
+    let down = frames
+        .iter()
+        .position(|f| f.iter().any(|e| e.0 == EV_KEY))
+        .unwrap();
+    assert!(
+        frames[down..].iter().flatten().all(|e| e.0 != EV_ABS),
+        "the pointer must not move between press and release: {frames:?}"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn a_drag_starts_where_the_press_went_down() {
+    let frames = emulate_frames(&[
+        (Duration::ZERO, 0, 0.5, 0.5),
+        (Duration::from_millis(300), 2, 0.6, 0.5),
+        (Duration::from_millis(400), 1, 0.6, 0.5),
+    ]);
+    let down = frames
+        .iter()
+        .position(|f| f.contains(&(EV_KEY, BTN_LEFT, 1)))
+        .expect("left button pressed");
+    assert!(
+        frames[down].iter().all(|e| e.0 != EV_ABS),
+        "press before moving: {frames:?}"
+    );
+    assert!(
+        frames[down + 1..].iter().flatten().any(|e| e.0 == EV_ABS),
+        "then the drag moves"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn stick_scrolls_whole_wheel_notches_starting_at_once() {
+    let mut acc = 0.0;
+    // 10 notches/s, ticked every 16 ms: the first tick already scrolls one notch...
+    assert_eq!(JoystickScroller::take_notches(&mut acc, 10.0, 0.016), 1.0);
+    // ...then one notch per 100 ms.
+    let total: f64 = (0..30)
+        .map(|_| JoystickScroller::take_notches(&mut acc, 10.0, 0.016))
+        .sum();
+    assert!((4.0..=5.0).contains(&total), "{total}");
+    // Reversing scrolls the other way immediately; releasing forgets the remainder.
+    assert_eq!(JoystickScroller::take_notches(&mut acc, -10.0, 0.016), -1.0);
+    assert_eq!(JoystickScroller::take_notches(&mut acc, 0.0, 0.016), 0.0);
+    assert_eq!(acc, 0.0);
+}
+
+#[cfg(test)]
+#[test]
+fn kscreen_rotation_names_match_kwin_transforms() {
+    // A portrait monitor turned left: a tap at the top-left of what the headset shows lands at
+    // the panel's bottom-left before KWin's 90 degree transform.
+    assert_eq!(panel_position("90", 0.0, 0.0), Some((0.0, 1.0)));
+    assert_eq!(panel_position("Normal", 0.25, 0.75), Some((0.25, 0.75)));
+}
+
+#[cfg(test)]
+#[test]
+fn android_physical_keyboard_extended_keys() {
+    let kind = InputDeviceType::KInputDeviceKeyboardAndroid;
+    for (android, linux) in [(19, 103), (59, 42), (113, 29), (114, 97), (124, 110), (131, 59), (142, 88), (160, 96)] {
+        assert_eq!(map_basic_keycode(kind, android), Some(linux));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn bluetooth_keyboard_and_pico_ime_share_keys_without_phantom_repeats_or_early_ups() {
+    use InputDeviceType::{
+        KInputDeviceKeyboardUInput as Physical, KInputDeviceKeyboardWindows as Ime,
+    };
+    let reports = emulate_events(&[
+        key_event(Physical, 54, true),
+        key_event(Ime, 0xa1, true),
+        key_event(Physical, 54, false),
+        key_event(Physical, 54, false),
+        key_event(Ime, 0xa1, false),
+        key_event(Physical, 30, true),
+        key_event(Physical, 30, true),
+        key_event(Ime, 0x41, true),
+        key_event(Physical, -1, false),
+        key_event(Physical, 0, true),
+        key_event(Physical, 249, true),
+    ]);
+    assert_eq!(
+        reports,
+        vec![
+            vec![(EV_KEY, 54, 1), (EV_SYN, SYN_REPORT, 0)],
+            vec![(EV_KEY, 54, 0), (EV_SYN, SYN_REPORT, 0)],
+            vec![(EV_KEY, 30, 1), (EV_SYN, SYN_REPORT, 0)],
+            vec![(EV_KEY, 30, 2), (EV_SYN, SYN_REPORT, 0)],
+            vec![(EV_KEY, 30, 0), (EV_SYN, SYN_REPORT, 0)],
+        ]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn headset_keyboard_reset_and_repeat_are_protocol_events() {
+    use InputDeviceType as T;
+    let reports = emulate_events(&[
+        key_event(T::KInputDeviceKeyboardWindows, 0xA2, true),
+        key_event(T::KInputDeviceKeyboardWindows, 0xA2, true),
+        key_event(T::KInputDeviceKeyboardWindows, -1, false),
+        key_event(T::KInputDeviceKeyboardApple, 0, true),
+        key_event(T::KInputDeviceKeyboardApple, -1, false),
+    ]);
+    assert_eq!(reports, vec![
+        vec![(EV_KEY, 29, 1), (EV_SYN, SYN_REPORT, 0)],
+        vec![(EV_KEY, 29, 2), (EV_SYN, SYN_REPORT, 0)],
+        vec![(EV_KEY, 29, 0), (EV_SYN, SYN_REPORT, 0)],
+        vec![(EV_KEY, 30, 1), (EV_SYN, SYN_REPORT, 0)],
+        vec![(EV_KEY, 30, 0), (EV_SYN, SYN_REPORT, 0)],
+    ]);
+}
+
+#[cfg(test)]
+#[test]
+fn unknown_input_device_is_not_a_reset() {
+    let ev = InputDeviceEvent { r#type: 999, keycode: -1, ..Default::default() };
+    assert!(!is_input_reset(&ev));
+    assert!(is_input_reset(&InputDeviceEvent::default()));
+}
+
+#[cfg(test)]
+#[test]
+fn native_touch_hover_does_not_cancel_contact() {
+    use crate::proto::ps_rpc::pico_connect::{MultiMotionPointer, TouchEvent};
+    use std::os::fd::{FromRawFd, IntoRawFd};
+    let (mut dev, _) = niri_test_device();
+    let (tx, _rx) = std::os::unix::net::UnixStream::pair().unwrap();
+    dev.touch = Some(Touchscreen {
+        file: unsafe { File::from_raw_fd(tx.into_raw_fd()) },
+        down: false,
+        id: 0,
+        events: Vec::new(),
+    });
+    dev.touch_target = Some(("DP-1".into(), "Normal".into()));
+    dev.handle_multi_motion(&MultiMotionEvent {
+        display_id: "1".into(),
+        action_masked: 0,
+        pointer_count: 1,
+        pointers: vec![MultiMotionPointer {
+            tool_type: 1,
+            x_norm: 0.4,
+            y_norm: 0.5,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    assert!(dev.touch.as_ref().unwrap().down);
+    for (event_type, expected_down) in [
+        (TouchEventType::KTouchEventTypeHover as i32, true),
+        (TouchEventType::KTouchEventTypeUp as i32, false),
+    ] {
+        dev.handle_touch(&MultipleTouchEvent {
+            display_id: "1".into(),
+            events: vec![TouchEvent {
+                timestamp: 1,
+                event_type,
+                pos_x: 0.4,
+                pos_y: 0.5,
+            }],
+        });
+        assert_eq!(dev.touch.as_ref().unwrap().down, expected_down);
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn controller_maps_are_independent_and_shared_key_releases_once() {
+    use std::io::Read;
+    use std::os::fd::{FromRawFd,IntoRawFd};
+    let (mut dev,_)=niri_test_device();
+    let (tx,mut rx)=std::os::unix::net::UnixStream::pair().unwrap();
+    dev.file=Some(unsafe {File::from_raw_fd(tx.into_raw_fd())});
+    let mut tuning=DesktopInputTuning::default();
+    tuning.left_buttons[0]=30; // X -> A key
+    tuning.right_buttons[0]=48; // A -> B key
+    tuning.left_buttons[1]=57; // Y -> space
+    tuning.right_buttons[1]=57; // B -> same space
+    tuning.right_buttons[3]=0; // disabled trigger
+    dev.apply_input_tuning(&tuning);
+    let ev=|hand:SideType,state:u32,active:bool| ControllerButtonEvent {
+        hand_side:hand as i32,state,active,..Default::default()
+    };
+    dev.handle_controller_button(&ev(SideType::KSideLeft,1|4,true),false);
+    dev.handle_controller_button(&ev(SideType::KSideRight,1|4|64,true),false);
+    assert_eq!(dev.controller_held[0][0],[30]);
+    assert_eq!(dev.controller_held[1][0],[48]);
+    assert_eq!(dev.controller_held[1][3],Vec::<u16>::new());
+    dev.handle_controller_button(&ev(SideType::KSideLeft,0,false),false);
+    assert_eq!(dev.controller_held[1][1],[57]);
+    dev.release_buttons();
+    assert!(dev.controller_held.iter().flatten().all(Vec::is_empty));
+    drop(dev.file.take());
+    let mut bytes=Vec::new();rx.read_to_end(&mut bytes).unwrap();
+    let reports:Vec<_>=decode_reports(&bytes).filter(|(ty,code,_)|*ty==EV_KEY && [30,48,57].contains(code)).collect();
+    for code in [30,48,57] {
+        let actual:Vec<_>=reports.iter().filter(|(_,c,_)|*c==code).map(|(_,_,v)|*v).collect();
+        assert_eq!(actual,vec![1,0]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn joystick_custom_curve_deadzone_and_hand_enable_are_effective() {
+    let mut scroller=JoystickScroller::from_env();
+    scroller.enabled=true;scroller.profiles[1].invert_scroll_y=false;scroller.profiles[1].scroll_speed=1.0;
+    scroller.left_enabled=false;scroller.right_enabled=true;
+    scroller.profiles[1].stick_deadzone=0.4;scroller.profiles[1].stick_curve=1.0;
+    let now=Instant::now();
+    scroller.update_hand(SideType::KSideLeft,true,1.0,0.0,now);
+    scroller.update_hand(SideType::KSideRight,true,0.3,0.0,now);
+    assert_eq!(scroller.pick_velocity(now),(0.0,0.0));
+    scroller.update_hand(SideType::KSideRight,true,0.7,0.0,now);
+    let (vx,vy)=scroller.pick_velocity(now);
+    assert!((vx-JOYSTICK_MAX_RATE_TICKS_PER_SEC*0.5).abs()<1e-5);
+    assert_eq!(vy,0.0);
+}
+
+#[cfg(test)]
+#[test]
+fn shared_keyboard_owner_survives_controller_back_and_headset_release() {
+    use std::io::Read;
+    use std::os::fd::{FromRawFd,IntoRawFd};
+    let (mut dev,_)=niri_test_device();
+    let (tx,mut rx)=std::os::unix::net::UnixStream::pair().unwrap();
+    dev.file=Some(unsafe{File::from_raw_fd(tx.into_raw_fd())});
+    let mut t=DesktopInputTuning::default();t.left_buttons[0]=1;dev.apply_input_tuning(&t);
+    dev.set_back_button_key(Some(1));
+    dev.headset_key(InputDeviceType::KInputDeviceKeyboardUInput, 1, true);
+    dev.handle_controller_button(&ControllerButtonEvent{hand_side:SideType::KSideLeft as i32,state:1,active:true,..Default::default()},false);
+    dev.handle_xr_shell_input_button(&XrShellInputButtonEvent{timestamp_ms:1,source_type:4,button_id:XR_SHELL_BUTTON_BACK,active:true});
+    dev.release_headset_keys();assert!(dev.keyboard_owned(1));
+    dev.handle_controller_button(&ControllerButtonEvent{hand_side:SideType::KSideLeft as i32,active:false,..Default::default()},false);
+    assert!(dev.keyboard_owned(1));dev.set_back_button_key(None);assert!(!dev.keyboard_owned(1));
+    drop(dev.file.take());let mut buf=Vec::new();rx.read_to_end(&mut buf).unwrap();
+    let v:Vec<_>=decode_reports(&buf).filter(|(ty,c,_)|*ty==EV_KEY && *c==1).map(|(_,_,v)|v).collect();
+    assert_eq!(v,vec![1,0]);
+}
+
+#[cfg(test)]
+#[test]
+fn custom_stick_points_drive_scroll_after_deadzone() {
+    let t = DesktopInputTuning {
+        shared: StickProfile { stick_points: vec![[0.75, 2.0], [0.5, 0.25], [0.5, 0.1], [0., 1.], [1., 0.], [f64::NAN, 0.]], ..Default::default() },
+        ..Default::default()
+    }.normalized();
+    assert_eq!(t.shared.stick_points, [[0.5, 0.25], [0.75, 1.0]]);
+    assert!((0.0..0.125).contains(&stick_response(0.25, 1.6, &t.shared.stick_points)));
+    let (vx, vy, _) = joystick_scroll_velocity_with_norm(-0.625, 0.1, 1., false, 0.25, 1.6, &t.shared.stick_points);
+    assert_eq!(vx, -0.25 * JOYSTICK_MAX_RATE_TICKS_PER_SEC);
+    assert_eq!(vy, 0.);
+}
+
+#[cfg(test)]
+#[test]
+fn system_shortcuts_round_trip_and_emit_full_evdev_codes() {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    let (mut dev, _) = niri_test_device();
+    let (tx, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
+    dev.file = Some(File::from(OwnedFd::from(tx)));
+    let mut expected = Vec::new();
+    for code in [224, 225, 244, 245, 227, 228, 229, 230, 152, 142, 140, 217,
+                 0x24b, 0x24c, 0x24d, 0x212] {
+        let mut tuning = DesktopInputTuning::default();
+        tuning.set_binding(0, 0, &[code]);
+        let json = serde_json::to_string(&tuning).unwrap();
+        let saved: DesktopInputTuning = serde_json::from_str(&json).unwrap();
+        assert_eq!(saved.binding(0, 0), [code]);
+        dev.apply_input_tuning(&saved);
+        for active in [true, false] {
+            dev.handle_controller_button(&ControllerButtonEvent {
+                hand_side: SideType::KSideLeft as i32, state: 1, active, ..Default::default()
+            }, false);
+            expected.push((code, i32::from(active)));
+        }
+    }
+    drop(dev.file.take());
+    let mut bytes = Vec::new();
+    rx.read_to_end(&mut bytes).unwrap();
+    let events: Vec<_> = decode_reports(&bytes).filter(|(ty, _, _)| *ty == EV_KEY)
+        .map(|(_, code, value)| (code, value)).collect();
+    assert_eq!(events, expected);
+    assert!(!valid_button_binding(0x24e));
+}
+
+#[cfg(test)]
+#[test]
+fn controller_chord_orders_and_shares_keyboard_and_mouse_actions() {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    let (mut dev, _) = niri_test_device();
+    dev.pointer = Box::new(UinputPointer::default());
+    let (tx, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
+    dev.file = Some(File::from(OwnedFd::from(tx)));
+    let mut t = DesktopInputTuning::default();
+    t.set_binding(0, 0, &[BTN_LEFT, 46, 29, 29, BTN_LEFT]);
+    t.set_binding(1, 0, &[29, BTN_LEFT]);
+    let t: DesktopInputTuning = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+    dev.apply_input_tuning(&t);
+    let mut send = |hand: SideType, active: bool| {
+        dev.handle_controller_button(&ControllerButtonEvent {
+            hand_side: hand as i32, state: 1, active, ..Default::default()
+        }, false);
+    };
+    send(SideType::KSideLeft, true);
+    send(SideType::KSideLeft, true);
+    send(SideType::KSideRight, true);
+    send(SideType::KSideLeft, false);
+    send(SideType::KSideRight, false);
+    drop(dev.file.take());
+    let mut bytes = Vec::new();
+    rx.read_to_end(&mut bytes).unwrap();
+    let keys: Vec<_> = decode_reports(&bytes).filter(|(ty, _, _)| *ty == EV_KEY)
+        .map(|(_, code, value)| (code, value)).collect();
+    assert_eq!(keys, [(29,1), (46,1), (BTN_LEFT,1), (46,0), (BTN_LEFT,0), (29,0)]);
+}
+
+#[cfg(test)]
+#[test]
+fn smooth_curve_passes_knots_without_overshoot_or_corners() {
+    let knots = [[0.1, 0.02], [0.5, 0.8], [0.65, 0.4], [0.8, 0.4]];
+    let f = |x| stick_response(x, 1.6, &knots);
+    let mut prev = [0., 0.];
+    for [x,y] in knots.into_iter().chain([[1.,1.]]) {
+        assert!((f(x) - y).abs() < 1e-9);
+        if x < 1. {
+            let h = 1e-6;
+            assert!(((f(x+h) - 2.*y + f(x-h))/h).abs() < 0.001);
+        }
+        for step in 0..=100 {
+            let value = f(prev[0] + (x-prev[0])*step as f64/100.);
+            assert!(value >= y.min(prev[1])-1e-9 && value <= y.max(prev[1])+1e-9);
+        }
+        prev = [x,y];
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stick_flick_taps_on_fast_return_only() {
+    let base = Instant::now();
+    let time = |ms| FlickTime { received: base + Duration::from_millis(ms), source_ms: 0 };
+    for (dir, (x, y)) in [(0., 1.), (0., -1.), (-1., 0.), (1., 0.)].into_iter().enumerate() {
+        let mut f = StickFlick { enabled: true, ..Default::default() };
+        assert_eq!(f.sample(true, x, y, time(0)), None); // no neutral baseline
+        assert_eq!(f.sample(true, 0., 0., time(10)), None);
+        assert_eq!(f.sample(true, x * 0.40, y * 0.40, time(3000)), None);
+        assert_eq!(f.sample(true, x, y, time(3060)), None);
+        assert_eq!(f.sample(true, x * 0.40, y * 0.40, time(3100)), None);
+        assert_eq!(f.sample(true, 0.1, 0.1, time(3150)), Some(STICK_FIRST + dir));
+        assert_eq!(f.sample(true, -x, -y, time(3160)), None); // spring bounce
+        assert_eq!(f.sample(true, 0., 0., time(3180)), None);
+        assert_eq!(f.sample(true, x, y, time(3250)), None);
+        assert_eq!(f.sample(true, 0., 0., time(3320)), Some(STICK_FIRST + dir));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stick_flick_rejects_slow_push_hold_jitter_and_invalid_paths() {
+    let base = Instant::now();
+    let time = |ms| FlickTime { received: base + Duration::from_millis(ms), source_ms: 0 };
+    let mut f = StickFlick { enabled: true, ..Default::default() };
+    for (delay, peak_x, peak_y, return_x, return_y, end_ms) in [
+        (510, 1., 0., 0.6, 0., 550),  // slow outbound
+        (40, 1., 0., 0.6, 0., 510),   // held
+        (40, 0.89, 0., 0.6, 0., 115), // below threshold
+        (40, 0.91, 0.9, 0.6, 0., 115), // diagonal
+        (40, 1., 0., 0., 0.75, 115), // crossed into another direction
+        (40, 1., 0., f32::NAN, 0., 115),
+    ] {
+        assert_eq!(f.sample(true, 0., 0., time(0)), None);
+        assert_eq!(f.sample(true, 0.35, 0., time(10)), None);
+        assert_eq!(f.sample(true, peak_x, peak_y, time(delay)), None);
+        assert_eq!(f.sample(true, return_x, return_y, time(delay + 20)), None);
+        assert_eq!(f.sample(true, 0., 0., time(end_ms)), None);
+    }
+    assert_eq!(f.sample(true, 1., 0., time(200)), None);
+    assert_eq!(f.sample(false, 0., 0., time(210)), None);
+    assert_eq!(f.sample(true, 0., 0., time(220)), None);
+    let batch = |source_ms| FlickTime { received: base, source_ms };
+    assert_eq!(f.sample(true, 0.4, 0., batch(1000)), None);
+    assert_eq!(f.sample(true, 1., 0., batch(1300)), None);
+    assert_eq!(f.sample(true, 0., 0., batch(1530)), None);
+}
+
+#[cfg(test)]
+#[test]
+fn stick_flicks_are_independent_taps_and_never_hold_a_key() {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    let (mut dev, _) = niri_test_device();
+    let (tx, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
+    dev.file = Some(File::from(OwnedFd::from(tx)));
+    let mut t: DesktopInputTuning = serde_json::from_str(r#"{"scroll_speed":2.0}"#).unwrap();
+    assert_eq!(t.stick_flick, [false; 2]);
+    for (dir, code) in [103, 108, 105, 106].into_iter().enumerate() {
+        assert_eq!(t.binding(0, STICK_FIRST + dir), [code]);
+    }
+    t.stick_flick = [true, true];
+    t.set_binding(1, STICK_FIRST + 3, &[46, 29]);
+    t.set_binding(1, STICK_FIRST + 1, &[0]);
+    t.set_binding(0, STICK_CLICK, &[29]);
+    let saved: DesktopInputTuning = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+    dev.apply_input_tuning(&saved);
+    let ev = |hand: SideType, x, y, state| ControllerButtonEvent {
+        hand_side: hand as i32, joystick_x: x, joystick_y: y, state, active: true, ..Default::default()
+    };
+    for hand in [SideType::KSideLeft, SideType::KSideRight] {
+        dev.handle_controller_button(&ev(hand, 0., 0., 0), false);
+    }
+    let up = ev(SideType::KSideLeft, 0., 1., 1 << 5);
+    dev.handle_controller_button(&up, true); // legacy scroll does not affect +Y up, click holds Ctrl
+    dev.handle_controller_button(&up, true);
+    dev.handle_controller_button(&ev(SideType::KSideRight, 1., 0., 0), false);
+    dev.handle_controller_button(&ev(SideType::KSideLeft, 0., 0., 1 << 5), true);
+    dev.handle_controller_button(&ev(SideType::KSideRight, 0., 0., 0), false);
+    dev.handle_controller_button(&ev(SideType::KSideRight, 0., -1., 0), false);
+    assert_eq!(dev.joystick.pick_velocity(Instant::now()), (0., 0.));
+    assert!(dev.controller_held.iter().all(|hand| hand[STICK_FIRST..].iter().all(Vec::is_empty)));
+    assert!(dev.joystick_scroll_active()); // click watchdog runs without scrolling
+    dev.expire_stick_clicks(Instant::now() + JOYSTICK_STALE_TIMEOUT);
+    dev.handle_controller_button(&up, true); // stale held click must not fire twice
+    assert!(!dev.joystick_scroll_active());
+    dev.handle_controller_button(&ev(SideType::KSideLeft, 0., 0., 0), false);
+    dev.handle_controller_button(&ev(SideType::KSideLeft, 0., 0., 1 << 5), false);
+    dev.reset_joystick_scroll(); // desktop -> VR
+    assert!(dev.controller_held.iter().flatten().all(Vec::is_empty));
+    drop(dev.file.take());
+    let mut bytes = Vec::new();
+    rx.read_to_end(&mut bytes).unwrap();
+    let keys: Vec<_> = decode_reports(&bytes).filter(|(ty, _, _)| *ty == EV_KEY)
+        .map(|(_, code, value)| (code, value)).collect();
+    assert_eq!(keys, [(29,1), (103,1), (103,0), (46,1), (46,0), (29,0), (29,1), (29,0)]);
+}
+
+#[cfg(test)]
+#[test]
+fn stick_flick_preserves_other_hand_scrolling_and_releases_click_on_rebind() {
+    let (mut dev, _) = niri_test_device();
+    let mut tuning = DesktopInputTuning { stick_flick: [true, false], ..Default::default() };
+    tuning.set_binding(0, STICK_CLICK, &[57]);
+    dev.apply_input_tuning(&tuning);
+    let mut ev = ControllerButtonEvent {
+        hand_side: SideType::KSideLeft as i32, joystick_x: 1., active: true, state: 1 << 5,
+        ..Default::default()
+    };
+    dev.handle_controller_button(&ev, false);
+    assert_eq!(dev.joystick.pick_velocity(Instant::now()), (0., 0.));
+    assert!(dev.keyboard_owned(57));
+    ev.hand_side = SideType::KSideRight as i32;
+    ev.state = 0;
+    dev.handle_controller_button(&ev, false);
+    assert!(dev.joystick.pick_velocity(Instant::now()).0 > 0.);
+    dev.apply_input_tuning(&DesktopInputTuning::default());
+    assert!(!dev.keyboard_owned(57));
+}
+
+#[cfg(test)]
+#[test]
+fn stick_flick_stage_limits_and_source_order() {
+    let base = Instant::now();
+    let trace = |limit, stamps: [i64; 4]| {
+        let mut f = StickFlick { enabled: true, limits: limit, ..Default::default() };
+        let mut result = None;
+        for (source_ms, x) in stamps.into_iter().zip([0., 0.90, 0.5, 0.]) {
+            result = f.sample(true, x, 0., FlickTime { received: base, source_ms });
+        }
+        result
+    };
+    assert_eq!(DesktopInputTuning::default().stick_flick_limits_ms, [220, 280]);
+    assert_eq!(trace(None, [10, 230, 450, 510]), Some(STICK_FIRST + 3));
+    assert_eq!(trace(None, [10, 30, 450, 511]), None);
+    assert_eq!(trace(Some([20, 630]), [10, 30, 450, 660]), Some(STICK_FIRST + 3));
+    assert_eq!(trace(Some([20, 180]), [10, 30, 50, 211]), None);
+    for stamps in [[10, 30, 70, 60], [10, 2100, 2150, 2200], [10; 4], [10, 50, 60, -1],
+                   [i64::MAX - 3, i64::MAX - 2, i64::MAX, i64::MIN]] {
+        assert_eq!(trace(None, stamps), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stick_flick_axes_both_hands_independent_of_scroll_protocol() {
+    use std::io::Read;
+    for hand in [SideType::KSideLeft, SideType::KSideRight] {
+        for (raw, legacy, key) in [
+            ((1., 0.), (0., -1.), 106), ((-1., 0.), (0., 1.), 105),
+            ((0., 1.), (-1., 0.), 103), ((0., -1.), (1., 0.), 108),
+        ] {
+            for (old_axes, (x, y)) in [(false, raw), (true, legacy)] {
+                let (mut dev, mut capture) = emulated_input();
+                dev.apply_input_tuning(&DesktopInputTuning {
+                    stick_flick: [true; 2], stick_flick_legacy_axes: old_axes, ..Default::default()
+                });
+                for (timestamp_ms, scale) in [(1, 0.), (210, 0.99), (490, 0.), (500, 0.)] {
+                    dev.handle_controller_button(&ControllerButtonEvent {
+                        hand_side: hand as i32, active: true, joystick_x: x * scale,
+                        joystick_y: y * scale, timestamp_ms, ..Default::default()
+                    }, true);
+                }
+                drop(dev);
+                let mut buf = Vec::new();
+                capture.read_to_end(&mut buf).unwrap();
+                let keys: Vec<_> = decode_reports(&buf).filter(|e| e.0 == EV_KEY).collect();
+                assert_eq!(keys, [(EV_KEY, key, 1), (EV_KEY, key, 0)]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stick_flick_migrates_single_window_once() {
+    for (total, expected) in [(100, [44, 56]), (500, [220, 280]), (801, [352, 449])] {
+        let old = serde_json::json!({"stick_flick_ms":total,"stick_flick":[true,false]});
+        let tuning: DesktopInputTuning = serde_json::from_value(old).unwrap();
+        assert_eq!(tuning.stick_flick_limits_ms, expected);
+        let saved = serde_json::to_value(&tuning).unwrap();
+        assert!(saved.get("stick_flick_ms").is_none());
+        assert_eq!(serde_json::from_value::<DesktopInputTuning>(saved).unwrap(), tuning);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stick_flick_timeout_restores_live_scroll_until_neutral_for_either_stage() {
+    use std::io::Read;
+    for hand in [SideType::KSideLeft, SideType::KSideRight] {
+        for (peak, late) in [(221, 222), (100, 381)] {
+            let (mut dev, mut capture) = emulated_input();
+            let tuning = DesktopInputTuning { stick_flick: [true; 2], ..Default::default() };
+            dev.apply_input_tuning(&tuning);
+            for (ms, joystick_x, scroll) in [
+                (0, 0., false), (50, 0.6, false), (peak, 1., peak > 220),
+                (late, 1., true), (late + 5, 0.75, true), (late + 10, 0., false),
+                (late + 100, 1., false), (late + 190, 0., false),
+            ] {
+                dev.handle_controller_button(&ControllerButtonEvent {
+                    hand_side: hand as i32, active: true, joystick_x,
+                    timestamp_ms: ms + 1, ..Default::default()
+                }, false);
+                assert_eq!(dev.joystick.pick_velocity(Instant::now()).0 > 0., scroll, "at {ms} ms");
+                dev.tick_joystick_scroll();
+            }
+            drop(dev);
+            let mut buf = Vec::new();
+            capture.read_to_end(&mut buf).unwrap();
+            let keys: Vec<_> = decode_reports(&buf).filter(|e| e.0 == EV_KEY).collect();
+            // Only the second, successful gesture emits a key.
+            assert_eq!(keys, [(EV_KEY, 106, 1), (EV_KEY, 106, 0)]);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stick_flick_calibration_measures_both_stages_without_taps_or_scroll() {
+    use std::io::Read;
+    for (side, hand) in [SideType::KSideLeft, SideType::KSideRight].into_iter().enumerate() {
+        let (mut dev, mut capture) = emulated_input();
+        let tuning = DesktopInputTuning { stick_flick: [true; 2], ..Default::default() };
+        let cal = FlickCalibration::new(side);
+        dev.configure_desktop_input(Some(&tuning), None, Some(cal.clone()));
+        for (timestamp_ms, joystick_x) in [(1, 0.), (401, 0.91), (600, 1.), (951, 0.)] {
+            dev.handle_controller_button(&ControllerButtonEvent {
+                hand_side: hand as i32, active: true, joystick_x, timestamp_ms, ..Default::default()
+            }, false);
+            assert_eq!(dev.joystick.pick_velocity(Instant::now()), (0., 0.));
+        }
+        assert_eq!(cal.measured_ms(), Some([400, 550]));
+        assert_eq!(cal.suggested_ms(), Some([425, 575]));
+        drop(dev);
+        let mut buf = Vec::new();
+        capture.read_to_end(&mut buf).unwrap();
+        assert!(!decode_reports(&buf).any(|e| e.0 == EV_KEY));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn hot_edit_preserves_other_hand_flick_and_click_until_report_timeout() {
+    use std::io::Read;
+    for (side, hand) in [SideType::KSideLeft, SideType::KSideRight].into_iter().enumerate() {
+        let (mut dev, mut capture) = emulated_input();
+        let mut t = DesktopInputTuning { split_sticks: true, stick_flick: [true; 2], ..Default::default() };
+        t.set_binding(side, STICK_CLICK, &[29]);
+        dev.configure_desktop_input(Some(&t), None, None);
+        let report = |timestamp_ms, joystick_x| ControllerButtonEvent {
+            hand_side: hand as i32, active: true, state: CONTROLLER_BUTTON_MASKS[STICK_CLICK],
+            joystick_x, timestamp_ms, ..Default::default()
+        };
+        dev.handle_controller_button(&report(1, 0.), false);
+        dev.handle_controller_button(&report(75, 1.), false);
+        let sample = [dev.joystick.left, dev.joystick.right][side];
+        assert!(sample.is_some());
+        t.profile_mut(1-side).scroll_speed = 3.;
+        t.stick_flick[1-side] = false;
+        dev.configure_desktop_input(Some(&t), None, None);
+        dev.tick_joystick_scroll();
+        assert_eq!([dev.joystick.left, dev.joystick.right][side], sample);
+        assert_eq!(dev.controller_held[side][STICK_CLICK], [29]);
+        dev.handle_controller_button(&report(160, 0.), false);
+        t.profile_mut(side).scroll_speed = 4.;
+        dev.configure_desktop_input(Some(&t), None, None);
+        dev.tick_joystick_scroll();
+        assert_eq!(dev.controller_held[side][STICK_CLICK], [29]);
+        dev.expire_stick_clicks(Instant::now() + JOYSTICK_STALE_TIMEOUT);
+        drop(dev);
+        let mut bytes = Vec::new();
+        capture.read_to_end(&mut bytes).unwrap();
+        let keys: Vec<_> = decode_reports(&bytes).filter(|(ty, _, _)| *ty == EV_KEY)
+            .map(|(_, code, value)| (code, value)).collect();
+        assert_eq!(keys, [(29,1), (106,1), (106,0), (29,0)]);
+    }
+}
+
+#[test]
+fn independent_profiles_preserve_legacy_and_arbitrate_after_deadzone() {
+    let mut t: DesktopInputTuning = serde_json::from_str(r#"{"scroll_speed":2.5,"scroll_enabled":false}"#).unwrap();
+    assert_eq!(t.profile(1).scroll_speed, 2.5);
+    t.toggle_scroll(1);
+    assert!(!t.left_stick_enabled && t.right_stick_enabled);
+    t.split_sticks = true;
+    t.profile_mut(0).stick_deadzone = 0.8;
+    t.profile_mut(1).stick_points = vec![[0.5, 0.3]];
+    t.profile_mut(1).scroll_speed = 4.;
+    let mut t: DesktopInputTuning = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+    assert!(t.profile(0).stick_points.is_empty());
+    let mut j = JoystickScroller::from_env();
+    j.enabled = true;
+    j.profiles = std::array::from_fn(|i| t.profile(i).clone());
+    let now = Instant::now();
+    j.update_hand(SideType::KSideLeft, true, 0.7, 0., now);
+    j.update_hand(SideType::KSideRight, true, 0.6, 0., now);
+    assert_eq!(j.pick_velocity_with_norm(now).unwrap().0, 1);
+    t.split_sticks = false;
+    assert_eq!(t.profile(1).scroll_speed, 2.5);
+    t.split_sticks = true;
+    assert_eq!(t.profile(1).scroll_speed, 4.);
+}
+
+#[cfg(test)]
+#[test]
+fn controller_shortcuts_back_and_flicks_aim_once_at_latest_hover() {
+    let (mut dev, ops) = niri_test_device();
+    let mut tuning = DesktopInputTuning { stick_flick: [true; 2], ..Default::default() };
+    tuning.set_binding(0, 0, &[29, 46, BTN_LEFT]);
+    tuning.set_binding(1, 0, &[46]);
+    dev.apply_input_tuning(&tuning);
+    for id in ["1", "2"] {
+        dev.handle_motion(&MotionEvent {
+            display_id: id.into(), action_event: 7, normalized_x: 0.25,
+            normalized_y: 0.5, ..Default::default()
+        });
+    }
+    let (x, y, w, h) = dev.mapped_aim("2", 0.25, 0.5).unwrap();
+    let movement = PointerOp::Absolute(x, y, w, h);
+    assert!(ops.lock().unwrap().is_empty());
+    use SideType::{KSideLeft as L, KSideRight as R};
+    for (hand, active) in [(L, true), (L, true), (R, true), (L, false), (R, false)] {
+        dev.handle_controller_button(&ControllerButtonEvent {
+            hand_side: hand as i32, state: 1, active, ..Default::default()
+        }, false);
+    }
+    assert_eq!(*ops.lock().unwrap(), [movement.clone()]);
+    for active in [true, true, false] {
+        dev.handle_xr_shell_input_button(&XrShellInputButtonEvent {
+            source_type: 4, button_id: XR_SHELL_BUTTON_BACK, active, ..Default::default()
+        });
+    }
+    assert_eq!(ops.lock().unwrap().len(), 2);
+    for hand in [L, R] {
+        for (timestamp_ms, joystick_x) in [(1, 0.), (80, 0.99), (160, 0.)] {
+            dev.handle_controller_button(&ControllerButtonEvent {
+                hand_side: hand as i32, active: true, timestamp_ms, joystick_x,
+                ..Default::default()
+            }, true);
+        }
+    }
+    assert_eq!(*ops.lock().unwrap(), vec![movement; 4]);
+}
+
+#[cfg(test)]
+#[test]
+fn keyboard_commits_pointer_before_key_not_repeat_modifier_release_or_retired_output() {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    let (mut dev, _) = niri_test_device();
+    let (tx, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
+    dev.file = Some(File::from(OwnedFd::from(tx)));
+    dev.pointer = Box::new(UinputPointer::default());
+    dev.handle_motion(&MotionEvent {
+        display_id: "2".into(), action_event: 7, normalized_x: 0.5,
+        normalized_y: 0.25, ..Default::default()
+    });
+    let key = |code, down| key_event(InputDeviceType::KInputDeviceKeyboardWindows, code, down);
+    for ev in [key(0xA0, true), key(65, true), key(65, true), key(65, false), key(0xA0, false)] {
+        dev.handle_input_device(&ev);
+    }
+    dev.outputs.remove("2");
+    dev.handle_input_device(&key(66, true));
+    dev.handle_input_device(&key(66, false));
+    drop(dev);
+    let mut bytes = vec![];
+    rx.read_to_end(&mut bytes).unwrap();
+    let reports: Vec<_> = decode_reports(&bytes).collect();
+    let events: Vec<_> = reports.iter().filter(|e| e.0 != EV_SYN).copied().collect();
+    assert_eq!(events[0], (EV_KEY, 42, 1));
+    assert_eq!((events[1].0, events[2].0), (EV_ABS, EV_ABS));
+    assert_eq!(reports[4], (EV_SYN, SYN_REPORT, 0));
+    assert_eq!(&events[3..], &[
+        (EV_KEY, 30, 1), (EV_KEY, 30, 2), (EV_KEY, 30, 0), (EV_KEY, 42, 0),
+        (EV_KEY, 48, 1), (EV_KEY, 48, 0),
+    ]);
+}
+
+#[cfg(test)]
+#[test]
+fn mixed_shortcut_orders_modifier_pointer_letter_and_button_on_both_backends() {
+    use std::io::{ErrorKind, Read};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    let syn = (EV_SYN, SYN_REPORT, 0);
+    for native in [false, true] {
+        let (mut dev, _) = niri_test_device();
+        let (tx, mut rx) = UnixStream::pair().unwrap();
+        dev.file = Some(File::from(OwnedFd::from(tx)));
+        let (x, y, w, h) = dev.mapped_aim("2", 0.5, 0.75).unwrap();
+        if native {
+            // Observe the keyboard socket at the actual native frame and
+            // button callbacks, rather than only checking final event counts.
+            struct Probe {
+                reader: UnixStream,
+                moved: bool,
+                framed: bool,
+                target: (u32, u32, u32, u32),
+            }
+            impl Probe {
+                fn expect_report(&mut self, code: u16) {
+                    let mut buf = [0; 2 * std::mem::size_of::<InputEvent>()];
+                    self.reader.read_exact(&mut buf).unwrap();
+                    assert_eq!(decode_reports(&buf).collect::<Vec<_>>(), [
+                        (EV_KEY, code, 1), (EV_SYN, SYN_REPORT, 0),
+                    ]);
+                }
+            }
+            impl PointerBackend for Probe {
+                fn native(&self) -> bool { true }
+                fn absolute_norm(&mut self, _: &mut Vec<InputEvent>, _: f32, _: f32) { unreachable!() }
+                fn relative(&mut self, _: &mut Vec<InputEvent>, _: f64, _: f64) { unreachable!() }
+                fn scroll(&mut self, _: &mut Vec<InputEvent>, _: bool, _: f64, _: bool) { unreachable!() }
+                fn absolute(&mut self, _: &mut Vec<InputEvent>, x: u32, y: u32, w: u32, h: u32) {
+                    assert_eq!((x, y, w, h), self.target);
+                    assert!(!self.moved);
+                    self.expect_report(29);
+                    self.moved = true;
+                }
+                fn frame(&mut self) {
+                    if self.moved && !self.framed {
+                        assert_eq!(self.reader.read(&mut [0]).unwrap_err().kind(), ErrorKind::WouldBlock);
+                        self.framed = true;
+                    }
+                }
+                fn button(&mut self, _: &mut Vec<InputEvent>, code: u16, down: bool) {
+                    assert!(self.framed);
+                    assert_eq!((code, down), (BTN_LEFT, true));
+                    self.expect_report(46);
+                }
+            }
+            rx.set_nonblocking(true).unwrap();
+            dev.pointer = Box::new(Probe {
+                reader: rx.try_clone().unwrap(), target: (x, y, w, h), moved: false, framed: false,
+            });
+        } else {
+            dev.pointer = Box::new(UinputPointer::default());
+        }
+        let mut tuning = DesktopInputTuning::default();
+        tuning.set_binding(0, 0, &[BTN_LEFT, 46, 29]);
+        dev.apply_input_tuning(&tuning);
+        dev.handle_motion(&MotionEvent {
+            display_id: "2".into(), action_event: 7, normalized_x: 0.5,
+            normalized_y: 0.75, ..Default::default()
+        });
+        dev.handle_controller_button(&ControllerButtonEvent {
+            hand_side: SideType::KSideLeft as i32, active: true, state: CONTROLLER_BUTTON_MASKS[0],
+            ..Default::default()
+        }, false);
+        assert_eq!(dev.pointer_buttons, 1);
+        drop(dev);
+        let mut buf = Vec::new();
+        rx.read_to_end(&mut buf).unwrap();
+        if native {
+            assert!(buf.is_empty(), "expected exactly the reports read by the probe");
+        } else {
+            let norm = |p: u32, extent: u32| (p as f32 / extent as f32 * ABS_MAX as f32) as i32;
+            assert_eq!(decode_reports(&buf).collect::<Vec<_>>(), [
+                (EV_KEY, 29, 1), syn,
+                (EV_ABS, ABS_X, norm(x, w)), (EV_ABS, ABS_Y, norm(y, h)), syn,
+                (EV_KEY, 46, 1), syn, (EV_KEY, BTN_LEFT, 1), syn,
+            ]);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn keyboard_respects_mouse_drag_and_forgets_cancelled_or_rescaled_rays() {
+    let (mut dev, ops) = niri_test_device();
+    let hover = MotionEvent {
+        display_id: "1".into(), action_event: 7, normalized_x: 0.25,
+        normalized_y: 0.6, ..Default::default()
+    };
+    let tap = |dev: &mut VirtualInputDevice| {
+        for down in [true, false] {
+            dev.handle_input_device(&key_event(InputDeviceType::KInputDeviceKeyboardUInput, 30, down));
+            assert_eq!(dev.keyboard_owned(30), down);
+        }
+    };
+    dev.handle_motion(&hover);
+    for (btn, down) in [(1, true), (2, true), (1, false), (2, false)] {
+        dev.handle_input_device(&key_event(InputDeviceType::KInputDeviceMouse, btn, down));
+        tap(&mut dev);
+        assert_eq!(ops.lock().unwrap().len(), usize::from(btn == 2 && !down));
+    }
+    dev.set_controller_binding(0, 0, true); // native X maps to right button
+    ops.lock().unwrap().clear();
+    tap(&mut dev);
+    assert!(ops.lock().unwrap().is_empty());
+    dev.release_buttons();
+    tap(&mut dev);
+    assert!(ops.lock().unwrap().is_empty());
+    dev.handle_motion(&hover);
+    dev.set_display_stream_x_scale("1", 1200, 16);
+    tap(&mut dev);
+    assert!(ops.lock().unwrap().is_empty());
+    dev.handle_motion(&hover);
+    dev.rects.get_mut("DP-1").unwrap().x = -250;
+    dev.bounds = LayoutBounds::from_rects(&dev.rects);
+    let (x, y, w, h) = dev.mapped_aim("1", dev.unpad_x("1", 0.25), 0.6).unwrap();
+    tap(&mut dev);
+    assert_eq!(*ops.lock().unwrap(), [PointerOp::Absolute(x, y, w, h)]);
+    dev.set_cursor_policy(CursorPolicy::Always);
+    tap(&mut dev);
+    assert_eq!(ops.lock().unwrap().len(), 1);
+}
