@@ -8,10 +8,10 @@ fn stereo_handoff_owns_both_wire_indices_even_when_driver_resets() {
     let pair = |n: u32| [1u8, 2].map(|eye| {
         let mut packet = n.to_be_bytes().to_vec();
         packet.push(eye);
-        Bytes::from(packet)
+        EyePacket::unprefixed(Bytes::from(packet))
     });
     let mut delivered = vec![];
-    let mut enqueue = |eyes| { delivered.push(eyes); true };
+    let mut enqueue = |eyes: [EyePacket; 2]| { delivered.push(eyes.map(|e| e.to_bytes())); true };
     assert!(wire.submit(false, true, kind, pair(41), &mut enqueue));
     assert!(wire.submit(false, false, kind, pair(42), &mut enqueue));
     assert!(!wire.submit(true, false, kind, pair(9), &mut enqueue));
@@ -20,10 +20,14 @@ fn stereo_handoff_owns_both_wire_indices_even_when_driver_resets() {
     assert!(!wire.submit(false, true, kind, pair(43), &mut enqueue));
     assert!(wire.submit(true, true, kind, pair(0), &mut enqueue));
     assert!(wire.submit(true, false, kind, pair(1), &mut enqueue));
-    assert_eq!(delivered, (1..=5).map(pair).collect::<Vec<_>>());
-    assert!(wire.submit(true, true, PackageType::KRaw, pair(99), |p| p == pair(99)));
+    assert_eq!(delivered, (1..=5).map(|n| pair(n).map(|e| e.to_bytes())).collect::<Vec<_>>());
+    assert!(wire.submit(true, true, PackageType::KRaw, pair(99), |p| {
+        p.map(|e| e.to_bytes()) == pair(99).map(|e| e.to_bytes())
+    }));
     wire.last = u32::MAX;
-    assert!(wire.submit(true, true, kind, pair(777), |p| p == pair(1)));
+    assert!(wire.submit(true, true, kind, pair(777), |p| {
+        p.map(|e| e.to_bytes()) == pair(1).map(|e| e.to_bytes())
+    }));
     let mut order = DriverOrder::default();
     assert!(order.accept(97,true));
     assert!(!order.accept(97,false));
@@ -31,6 +35,50 @@ fn stereo_handoff_owns_both_wire_indices_even_when_driver_resets() {
     assert!(!order.accept(99,false));
     assert!(order.accept(0,true));
     assert!(order.accept(1,false));
+}
+
+#[cfg(test)]
+#[test]
+fn stereo_wire_patches_prefixed_index_without_copying_shared_slab() {
+    let hub = VrTrackingHub::new();
+    let format = VideoPacketFormat {
+        kind: PackageType::KDynamicExtension,
+        legacy_dynamic: true,
+    };
+    let mut slab = BytesMut::from(&b"left-au-bytes-right-au-bytes"[..]);
+    let left_raw = slab.split_to(13).freeze();
+    let right_raw = slab.split().freeze();
+    let left_ptr = left_raw.as_ptr();
+    let right_ptr = right_raw.as_ptr();
+    let meta = FramePoseMeta {
+        frame_index: 99,
+        pose: Default::default(),
+        pose_ts: 123,
+        capture_ns: 456,
+        capture_ms: 456,
+        captured_at: None,
+        gaze: [0.4, 0.6],
+    };
+    let left_pkt = package_shm_eye_parts(format, &hub, meta, left_raw.clone(), 9);
+    let right_pkt = package_shm_eye_parts(format, &hub, meta, right_raw.clone(), 9);
+    assert_eq!(left_pkt.payload.as_ptr(), left_ptr);
+    assert_eq!(right_pkt.payload.as_ptr(), right_ptr);
+    assert_eq!(
+        left_pkt.to_bytes(),
+        package_shm_eye_slice(format, &hub, meta, &left_raw, 9)
+    );
+
+    let mut wire = StereoWire { direct: true, last: 77 };
+    assert!(wire.submit(true, false, format.kind, [left_pkt, right_pkt], |eyes| {
+        assert_eq!(eyes[0].payload.as_ptr(), left_ptr);
+        assert_eq!(eyes[1].payload.as_ptr(), right_ptr);
+        for eye in eyes {
+            let p = eye.prefix.expect("expected dynamic extension prefix");
+            assert_eq!(&p.as_slice()[..4], &78u32.to_be_bytes());
+        }
+        true
+    }));
+    hub.shutdown();
 }
 
 #[cfg(test)]
@@ -52,13 +100,18 @@ fn stereo_reconnect_only_updates_the_serial_of_dynamic_headers() {
             let channels = [4,5];
             assert!(!gate.admit(channels,channels,false));
             assert!(order.accept(1,true) && gate.admit(channels,channels,true));
-            assert!(wire.submit(true,true,kind,[packet.clone(),packet.clone()],|eyes| {
+            let pair = [
+                EyePacket::unprefixed(packet.clone()),
+                EyePacket::unprefixed(packet.clone()),
+            ];
+            assert!(wire.submit(true,true,kind,pair,|eyes| {
                 for eye in eyes {
+                    let bytes = eye.to_bytes();
                     if kind == PackageType::KRaw {
-                        assert_eq!(eye.as_ref(),b"raw-picture");
+                        assert_eq!(bytes.as_ref(),b"raw-picture");
                     } else {
-                        assert_eq!(eye[..4],78u32.to_be_bytes());
-                        assert_eq!(eye[4..],packet[4..]);
+                        assert_eq!(bytes[..4],78u32.to_be_bytes());
+                        assert_eq!(bytes[4..],packet[4..]);
                     }
                 }
                 true
@@ -191,7 +244,7 @@ async fn direct_socket_reconnect_keeps_pair_order_and_rejects_retired_fallback()
                 assert_eq!((pkt.channel, idx, au), (channel, serial, &[eye, marker][..]));
             }
             assert!(!wire.lock().unwrap().submit(
-                false, true, PackageType::KRaw, [Bytes::new(), Bytes::new()],
+                false, true, PackageType::KRaw, [EyePacket::unprefixed(Bytes::new()), EyePacket::unprefixed(Bytes::new())],
                 |_| panic!("retired encoder took over"),
             ));
         }

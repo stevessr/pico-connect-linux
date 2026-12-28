@@ -666,12 +666,28 @@ impl PeerSender {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn try_send_stereo_pair(
         &self, left: (u8, Bytes), right: (u8, Bytes), keyframe: bool, fps: u32,
     ) -> bool {
+        self.try_send_stereo_pair_prefixed(
+            (left.0, None, left.1),
+            (right.0, None, right.1),
+            keyframe,
+            fps,
+        )
+    }
+
+    pub(crate) fn try_send_stereo_pair_prefixed(
+        &self,
+        left: (u8, Option<PacketPrefix>, Bytes),
+        right: (u8, Option<PacketPrefix>, Bytes),
+        keyframe: bool,
+        fps: u32,
+    ) -> bool {
         let pair = [
-            OutboundPacket::new(left.0, left.1),
-            OutboundPacket::new(right.0, right.1),
+            OutboundPacket::with_prefix(left.0, left.1, left.2),
+            OutboundPacket::with_prefix(right.0, right.1, right.2),
         ];
         if pair[0].channel == 0 || pair[1].channel == 0 || pair[0].channel == pair[1].channel {
             return false;

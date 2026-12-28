@@ -1,5 +1,6 @@
 use super::super::{
-    EncodedStereoGate, FramePoseMeta, StereoWire, VrTrackingHub, now_ms, package_shm_eye,
+    EncodedStereoGate, EyePacket, FramePoseMeta, StereoWire, VrTrackingHub, now_ms,
+    package_shm_eye_parts,
 };
 use super::{
     Backend, Job, NATIVE_SLOTS, Packet, Raw, RawEyeFrame, ShmEyeBuffer, is_vr_encoded_keyframe,
@@ -264,10 +265,10 @@ pub(in super::super) fn spawn(
         },
         move |channels, pair, joint, already_packaged| {
             let [left, right] = if already_packaged {
-                pair.map(|(wire, _)| wire)
+                pair.map(|(wire, _)| EyePacket::unprefixed(wire))
             } else {
                 let now = now_ms();
-                pair.map(|(au, meta)| package_shm_eye(format, &hub, meta, au, now))
+                pair.map(|(au, meta)| package_shm_eye_parts(format, &hub, meta, au, now))
             };
             let mut output = wire.lock().unwrap();
             if *session_stop.borrow()
@@ -280,7 +281,12 @@ pub(in super::super) fn spawn(
                 return false;
             }
             output.submit(false, joint, format.kind, [left, right], |[l, r]| {
-                sender.try_send_stereo_pair((channels[0], l), (channels[1], r), joint, fps)
+                sender.try_send_stereo_pair_prefixed(
+                    (channels[0], l.prefix, l.payload),
+                    (channels[1], r.prefix, r.payload),
+                    joint,
+                    fps,
+                )
             })
         },
     ));
