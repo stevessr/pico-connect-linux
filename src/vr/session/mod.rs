@@ -7,7 +7,7 @@
 //!   with built-in VRChat OSC (`127.0.0.1:9000`) forwarder!
 
 mod hub;
-#[path = "../shm_encoder.rs"]
+#[path = "../shm_encoder/mod.rs"]
 mod shm_encoder;
 mod streamer;
 mod types;
