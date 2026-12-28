@@ -62,18 +62,25 @@ float mesh_node(int i) {
 
 // Screen position s whose image UV on the headset is y.
 float inv_mesh(float y, float g, int large_size) {
-    float s0 = 0.0;
+    int lo = 0;
+    int hi = 30;
     float v0 = et_aadt(fixed_aadt(0.0), g, large_size);
-    for (int i = 1; i <= 30; ++i) {
-        float s1 = mesh_node(i);
-        float v1 = et_aadt(fixed_aadt(s1), g, large_size);
-        if (y <= v1 || i == 30) {
-            return clamp(s0 + (y - v0) / max(v1 - v0, 1e-6) * (s1 - s0), 0.0, 1.0);
+    float v1 = et_aadt(fixed_aadt(1.0), g, large_size);
+    // 30 intervals bisect to hi - lo == 1 in at most 5 iterations (vs up to 30 linear steps).
+    for (int k = 0; k < 5 && hi - lo > 1; ++k) {
+        int mid = (lo + hi) >> 1;
+        float vm = et_aadt(fixed_aadt(mesh_node(mid)), g, large_size);
+        if (y <= vm) {
+            hi = mid;
+            v1 = vm;
+        } else {
+            lo = mid;
+            v0 = vm;
         }
-        s0 = s1;
-        v0 = v1;
     }
-    return 1.0;
+    float s0 = mesh_node(lo);
+    float s1 = mesh_node(hi);
+    return clamp(s0 + (y - v0) / max(v1 - v0, 1e-6) * (s1 - s0), 0.0, 1.0);
 }
 
 float inv_fixed_aadt(float v) {
