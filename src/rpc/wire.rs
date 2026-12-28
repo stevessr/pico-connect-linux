@@ -72,8 +72,11 @@ pub fn encode_notify(cmd_id: u16, body: &[u8]) -> Bytes {
 }
 
 pub fn encode_notify_proto<M: Message>(cmd_id: u16, msg: &M) -> Bytes {
-    let body = msg.encode_to_vec();
-    encode_notify(cmd_id, &body)
+    let header: u16 = 0x2000 | (cmd_id & 0x0FFF);
+    let mut out = BytesMut::with_capacity(2 + msg.encoded_len());
+    out.put_u16(header);
+    msg.encode(&mut out).expect("BytesMut encode infallible");
+    out.freeze()
 }
 
 pub fn encode_request(cmd_id: u32, request_id: u32, body: Vec<u8>) -> Bytes {

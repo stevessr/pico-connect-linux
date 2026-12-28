@@ -1298,6 +1298,8 @@ pub struct PeerSession {
     active_audio_streams: Vec<AudioStream>,
     audio_paused: Arc<AtomicBool>,
     cursor_observer: Option<CursorStyleObserver>,
+    vr_event_scratch: EventMessage,
+    vr_pose_scratch: DevicePoseEvent,
     /// Remote TX channel handles keyed by `stream_id`, updated when `SetStreamingSessionParamResponse`
     /// returns the HMD's allocated remote RX channel numbers.
     video_tx_channels: HashMap<Vec<u8>, (Arc<AtomicU8>, mpsc::Sender<()>)>,
@@ -1431,6 +1433,8 @@ impl PeerSession {
             active_audio_streams: Vec::new(),
             audio_paused: Arc::new(AtomicBool::new(false)),
             cursor_observer: None,
+            vr_event_scratch: EventMessage::default(),
+            vr_pose_scratch: DevicePoseEvent::default(),
             video_tx_channels: HashMap::new(),
             audio_tx_channels: HashMap::new(),
             remote_mic_channel: None,
@@ -2143,8 +2147,6 @@ impl PeerSession {
         dpvr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut shared_monitors = self.vdisp_mgr.subscribe_shared();
         joystick_scroll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut cursor_style_tick = tokio::time::interval(Duration::from_millis(66));
-        cursor_style_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut abr_tick = tokio::time::interval(crate::transport::tcp::TCP_INFO_POLL_INTERVAL);
         abr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut clock_seq: u32 = 1;
@@ -2387,22 +2389,20 @@ impl PeerSession {
                 Some(stopped) = self.desktop_workers.failed() => {
                     self.desktop_worker_failed(stopped);
                 }
-                _ = keepalive_tick.tick() => {
-                    if self.peer_connected {
-                        let req = KeepAliveReq {
-                            timestamp: now_ms(),
-                            service_id: self.cfg.service_id.clone(),
-                            connection_id: self.connection_id.clone(),
-                            service_version: self.local_service_version(),
-                        };
-                        let wire = encode_request_proto(
-                            streaming_cmd::KEEP_ALIVE,
-                            self.alloc_req_id(),
-                            &req,
-                        );
-                        if self.sender.try_send_ctrl(CHANNEL_RPC_MAIN, wire).is_err() {
-                            break;
-                        }
+                _ = keepalive_tick.tick(), if self.peer_connected => {
+                    let req = KeepAliveReq {
+                        timestamp: now_ms(),
+                        service_id: self.cfg.service_id.clone(),
+                        connection_id: self.connection_id.clone(),
+                        service_version: self.local_service_version(),
+                    };
+                    let wire = encode_request_proto(
+                        streaming_cmd::KEEP_ALIVE,
+                        self.alloc_req_id(),
+                        &req,
+                    );
+                    if self.sender.try_send_ctrl(CHANNEL_RPC_MAIN, wire).is_err() {
+                        break;
                     }
                 }
                 Ok(()) = shared_monitors.changed() => {
@@ -2427,38 +2427,49 @@ impl PeerSession {
                         self.input.tick_joystick_scroll();
                     }
                 }
-                _ = cursor_style_tick.tick(),
+                style = async {
+                    match self.cursor_observer.as_mut() {
+                        Some(obs) => obs.next_changed().await,
+                        None => std::future::pending::<Option<crate::proto::ps_rpc::pico_connect::MouseCursorStyle>>().await,
+                    }
+                },
                     if self.cursor_observer.is_some()
                         && self.active_vr.is_none()
                         && !self.active_desktop.is_empty()
                         && !self.pch_requested_by_pc =>
                 {
-                    if let Some(style) = self.cursor_observer.as_mut().and_then(|o| o.poll_changed()) {
-                        let _ = self.send_mouse_cursor_style(style).await;
+                    match style {
+                        Some(style) => { let _ = self.send_mouse_cursor_style(style).await; }
+                        None => { self.cursor_observer = None; }
                     }
                 }
-                _ = panel_tick.tick() => {
+                _ = panel_tick.tick(),
+                    if self.active_vr.is_some()
+                        || !self.active_desktop.is_empty()
+                        || self.vr_setup_until.is_some()
+                        || self.video_sample.is_some()
+                        || self.session_gpu_monitor.is_some()
+                        || self.modern_panel_wire_sent_at.is_some() =>
+                {
                     if self.active_vr.is_none() && self.vr_setup_until.is_some_and(|t| Instant::now() >= t) {
                         self.release_vr_control();
                     }
                     if let Err(e) = self.publish_stream_statistics() { debug!(err = %e, "{}", crate::i18n::tr("stream statistics update failed", "更新串流统计失败")); }
                     self.adapt_desktop_resolution();
                 }
-                _ = clocksync_tick.tick() => {
-                    if self.peer_connected && !self.uses_legacy_protocol() {
-                        let req = ClockSyncReq {
-                            sequence: clock_seq,
-                            t1_us: now_us(),
-                        };
-                        clock_seq = clock_seq.wrapping_add(1);
-                        let wire = encode_request_proto(
-                            streaming_cmd::CLOCK_SYNC,
-                            self.alloc_req_id(),
-                            &req,
-                        );
-                        if self.sender.try_send_ctrl(CHANNEL_RPC_MAIN, wire).is_err() {
-                            break;
-                        }
+                _ = clocksync_tick.tick(), if self.peer_connected && !self.uses_legacy_protocol() => {
+                    let req = ClockSyncReq {
+                        sequence: clock_seq,
+                        t1_us: now_us(),
+                    };
+                    clock_seq = clock_seq.wrapping_add(1);
+                    let wire = encode_request_proto(
+                        streaming_cmd::CLOCK_SYNC,
+                        self.alloc_req_id(),
+                        &req,
+                    );
+                    if self.sender.try_send_ctrl(CHANNEL_RPC_MAIN, wire).is_err() {
+                        break;
                     }
                 }
             }
@@ -5564,15 +5575,36 @@ impl PeerSession {
 
     async fn handle_vr_event_stream(&mut self, _channel: u8, payload: Bytes) -> anyhow::Result<()> {
         if !self.app_connected || (self.active_vr.is_none() && self.active_desktop.is_empty()) { return Ok(()); }
-        let em = match decode_rpc(payload)? {
-            RpcMessage::Notify { body, .. } => EventMessage::decode(body.as_ref())?,
-            RpcMessage::Request(req) => EventMessage::decode(req.body.as_slice())?,
-            _ => return Ok(()),
+        let mut em = std::mem::take(&mut self.vr_event_scratch);
+        em.clear();
+        let decode_res = match decode_rpc(payload) {
+            Ok(RpcMessage::Notify { body, .. }) => em.merge(body.as_ref()).map(|()| true),
+            Ok(RpcMessage::Request(req)) => em.merge(req.body.as_slice()).map(|()| true),
+            Ok(_) => Ok(false),
+            Err(e) => {
+                self.vr_event_scratch = em;
+                return Err(e.into());
+            }
         };
+        let has_event = match decode_res {
+            Ok(v) => v,
+            Err(e) => {
+                self.vr_event_scratch = em;
+                return Err(e.into());
+            }
+        };
+        if has_event {
+            self.dispatch_vr_event_message(&em);
+        }
+        self.vr_event_scratch = em;
+        Ok(())
+    }
+
+    fn dispatch_vr_event_message(&mut self, em: &EventMessage) {
         let raw_etype = String::from_utf8_lossy(&em.event_type);
         let etype = raw_etype.rsplit('.').next().unwrap_or(raw_etype.as_ref());
         match etype {
-            _ if !self.tracking_focus() && etype != event_types::CONTROLLER_BUTTON => return Ok(()),
+            _ if !self.tracking_focus() && etype != event_types::CONTROLLER_BUTTON => return,
             // Descriptor-backed optional messages: consume if received, but do
             // not initiate a request on an unverified headset channel.
             event_types::MOTION_TRACKER_INVENTORY => {
@@ -5616,8 +5648,9 @@ impl PeerSession {
                 }
             }
             event_types::DEVICE_POSE => {
-                if let Ok(ev) = DevicePoseEvent::decode(em.contents.as_slice()) {
-                    self.vr_hub.on_device_pose(&ev);
+                self.vr_pose_scratch.clear();
+                if self.vr_pose_scratch.merge(em.contents.as_slice()).is_ok() {
+                    self.vr_hub.on_device_pose(&self.vr_pose_scratch);
                 }
             }
             event_types::VIEW_LOCATIONS => {
@@ -5703,7 +5736,6 @@ impl PeerSession {
                 trace!(event_type = %other, "{}", crate::i18n::tr("VR EventStream event", "VR EventStream 事件"));
             }
         }
-        Ok(())
     }
 
     fn desktop_plan(&self, requested: &[DisplayStreamingParam]) -> anyhow::Result<(Rates, Rates)> {

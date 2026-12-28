@@ -2288,9 +2288,10 @@ async fn run_writer_half(
                 queue.record("tcp_queue", &peer_addr, pkt.channel, start.saturating_duration_since(since).as_micros() as u64);
                 write.record("tcp_write", &peer_addr, pkt.channel, completed.saturating_duration_since(start).as_micros() as u64);
             }
+            let delayed = u32::from(completed.saturating_duration_since(since) >= Duration::from_millis(15));
             let window = &mut writes[channel];
             window.frames += 1;
-            window.delayed += u32::from(since.elapsed() >= Duration::from_millis(15));
+            window.delayed += delayed;
             if tracing::enabled!(target: "pico_connect_linux::wire_video", tracing::Level::TRACE) {
                 let index = diagnostic_dynamic_index(&pkt.payload);
                 let gap_us = last_video_write[channel].map(|last| completed.saturating_duration_since(last).as_micros() as u64);
@@ -2306,7 +2307,7 @@ async fn run_writer_half(
                 let mch = mate.channel as usize;
                 let mwin = &mut writes[mch];
                 mwin.frames += 1;
-                mwin.delayed += u32::from(since.elapsed() >= Duration::from_millis(15));
+                mwin.delayed += delayed;
                 last_video_write[mch] = Some(completed);
             }
         }

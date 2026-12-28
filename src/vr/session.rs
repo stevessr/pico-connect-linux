@@ -1848,6 +1848,9 @@ impl VrTrackingHub {
         type PoseLogSample = (i64, [f32; 4], Option<(i64, [f32; 4])>, u64);
         let mut log_sample: Option<PoseLogSample> = None;
         let mut primary_head_ts_ns = 0i64;
+        let mut left_ctrl_pose: Option<PoseSnapshot> = None;
+        let mut right_ctrl_pose: Option<PoseSnapshot> = None;
+        let mut clock_offset_us = 0i64;
         {
             let mut st = self.state.write().unwrap();
             // HMD `NotifyUpdateDevicePose` packs both `KDeviceTypeHead` (primary predicted
@@ -1893,23 +1896,19 @@ impl VrTrackingHub {
                         }
                     }
                     (DeviceType::KDeviceTypeHandController, SideType::KSideLeft) => {
-                        st.left_controller_pose = PoseSnapshot::from(p);
-                        if let Ok(mut stats) = self.pose_stats.lock() {
-                            stats[0].observe("left", &st.left_controller_pose, st.clock_offset_us);
-                        }
+                        let snap = PoseSnapshot::from(p);
+                        left_ctrl_pose = Some(snap.clone());
+                        clock_offset_us = st.clock_offset_us;
+                        st.left_controller_pose = snap;
                         if !p.active {
                             st.left_controller.clear_inputs();
                         }
                     }
                     (DeviceType::KDeviceTypeHandController, SideType::KSideRight) => {
-                        st.right_controller_pose = PoseSnapshot::from(p);
-                        if let Ok(mut stats) = self.pose_stats.lock() {
-                            stats[1].observe(
-                                "right",
-                                &st.right_controller_pose,
-                                st.clock_offset_us,
-                            );
-                        }
+                        let snap = PoseSnapshot::from(p);
+                        right_ctrl_pose = Some(snap.clone());
+                        clock_offset_us = st.clock_offset_us;
+                        st.right_controller_pose = snap;
                         if !p.active {
                             st.right_controller.clear_inputs();
                         }
@@ -1941,6 +1940,16 @@ impl VrTrackingHub {
         }
         if primary_head_ts_ns > 0 {
             self.record_pose_arrival(primary_head_ts_ns);
+        }
+        if (left_ctrl_pose.is_some() || right_ctrl_pose.is_some())
+            && let Ok(mut stats) = self.pose_stats.lock()
+        {
+            if let Some(ref lp) = left_ctrl_pose {
+                stats[0].observe("left", lp, clock_offset_us);
+            }
+            if let Some(ref rp) = right_ctrl_pose {
+                stats[1].observe("right", rp, clock_offset_us);
+            }
         }
         if let Some((dt_us, rot, backup, flags)) = log_sample {
             debug!(
