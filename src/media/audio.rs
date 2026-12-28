@@ -664,6 +664,40 @@ impl SpscRing {
         true
     }
 
+    /// Consumer: append `len` bytes into `dst` without zero-filling spare capacity.
+    #[cfg(native_desktop)]
+    fn pop_exact_into(&self, dst: &mut bytes::BytesMut, len: usize) -> bool {
+        let r = self.read_idx.0.load(Ordering::Relaxed);
+        let w = self.write_idx.0.load(Ordering::Acquire);
+        if len > w.wrapping_sub(r) as usize {
+            return false;
+        }
+        if dst.capacity() - dst.len() < len {
+            dst.reserve(len);
+        }
+        let base = (r as usize) & AUDIO_SPSC_MASK;
+        let first = len.min(AUDIO_SPSC_CAP - base);
+        let base_ptr = self.buf.as_ptr();
+        let old_len = dst.len();
+        let dst_ptr = dst.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+        // SAFETY: `len <= w - r`, `spare_capacity_mut().len() >= len`, and all
+        // `len` bytes are initialized by `copy_nonoverlapping` before `set_len`.
+        unsafe {
+            let src0 = (*base_ptr.add(base)).get().cast_const();
+            std::ptr::copy_nonoverlapping(src0, dst_ptr, first);
+            let rem = len - first;
+            if rem > 0 {
+                let src_wrap = (*base_ptr).get().cast_const();
+                std::ptr::copy_nonoverlapping(src_wrap, dst_ptr.add(first), rem);
+            }
+            dst.set_len(old_len + len);
+        }
+        self.read_idx
+            .0
+            .store(r.wrapping_add(len as u64), Ordering::Release);
+        true
+    }
+
     /// Consumer: advance read index by up to `n` bytes; returns bytes skipped.
     fn skip_up_to(&self, n: usize) -> usize {
         let r = self.read_idx.0.load(Ordering::Relaxed);
@@ -1437,8 +1471,7 @@ pub fn spawn_audio_sender(
                                     if slab.capacity() < AUDIO_FRAME_BYTES {
                                         slab.reserve(8 * AUDIO_FRAME_BYTES);
                                     }
-                                    slab.resize(AUDIO_FRAME_BYTES, 0);
-                                    let ok = shared.ring.pop_exact(&mut slab);
+                                    let ok = shared.ring.pop_exact_into(&mut slab, AUDIO_FRAME_BYTES);
                                     debug_assert!(ok);
                                     match sender.try_send_audio_at(epoch, ch, slab.split().freeze()) {
                                         Ok(true) => admitted += 1,
