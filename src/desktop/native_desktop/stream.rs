@@ -11,7 +11,7 @@ use crate::media::bitrate::AdaptiveBitrate;
 use super::{Source, Worker};
 use super::convert::{ConvertConfig, FrameConverter};
 use super::ffi::{
-    EncodeJob, Encoder, Pipeline, PwFrame, conversion_slot, encode_nvenc_slot,
+    EncodeJob, Encoder, Pipeline, PwFrame, conversion_slot, encode_nvenc_slot_into,
     pico_nvenc_active_slices, pico_nvenc_bitrate, pico_nvenc_copy_snapshot,
     pico_nvenc_enable_snapshot, pico_nvenc_import_slot, pico_nvenc_import_timeline,
     pico_nvenc_intra_refresh_active, pico_nvenc_io_streams_bound, pico_nvenc_open,
@@ -231,6 +231,8 @@ impl Worker {
             same_gpu_capture,
             timeline_active,
         };
+        let mut pkt_slab =
+            bytes::BytesMut::with_capacity(crate::desktop::capture::DESKTOP_AU_SLAB_BYTES);
         while !*self.stop.borrow() && self.stop.has_changed().is_ok() {
             if (adaptive_gpu || dynamic_refresh) && budget_checked.elapsed() >= Duration::from_millis(250) {
                 budget_checked = Instant::now();
@@ -492,7 +494,8 @@ impl Worker {
                 continue;
             }
             let encode_start = Instant::now();
-            let (pkt, keyframe) = encode_nvenc_slot(
+            let (pkt, keyframe) = encode_nvenc_slot_into(
+                &mut pkt_slab,
                 enc.0,
                 0,
                 force_idr,

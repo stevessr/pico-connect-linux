@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     desktop::{
-        capture::package_desktop_au_slice_timed,
+        capture::{DESKTOP_AU_SLAB_BYTES, package_desktop_au_slice_timed_into},
         native_screencopy::{Capture, wait_for_idle},
     },
     media::{
@@ -150,6 +150,7 @@ pub(super) fn stream(
         Ok(false)
     };
 
+    let mut pkt_slab = bytes::BytesMut::with_capacity(DESKTOP_AU_SLAB_BYTES);
     let res = (|| -> Result<()> {
         while !*stop.borrow() && stop.has_changed().is_ok() {
             if in_flight
@@ -524,7 +525,8 @@ pub(super) fn stream(
                 need_idr = true;
                 continue;
             }
-            let pkt = package_desktop_au_slice_timed(package, *index, au, encode_us);
+            let pkt =
+                package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, encode_us);
             *index = index.wrapping_add(1);
             sender.record_desktop_encode_us(input.channel, encode_us);
             let accepted = sender.try_send_native_desktop_frame(input.channel, pkt, key, cfg.fps);

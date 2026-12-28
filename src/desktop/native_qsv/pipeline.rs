@@ -91,6 +91,7 @@ impl Pipeline {
                 let ptr = raw_addr as *mut c_void;
                 let mut frame_index = initial_index;
                 let mut order = PacketOrder::default();
+                let mut pkt_slab = bytes::BytesMut::with_capacity(DESKTOP_AU_SLAB_BYTES);
                 while let Ok(job) = rx.recv() {
                     let start = Instant::now();
                     let mut error = [0; 256];
@@ -147,7 +148,13 @@ impl Pipeline {
                                 done.channel = input.channel;
                                 done.produced = true;
                                 if channel.load(Ordering::Acquire) == input.channel {
-                                    let pkt = package_desktop_au_slice_timed(package, frame_index, au, encode_us);
+                                    let pkt = package_desktop_au_slice_timed_into(
+                                        &mut pkt_slab,
+                                        package,
+                                        frame_index,
+                                        au,
+                                        encode_us,
+                                    );
                                     frame_index = frame_index.wrapping_add(1);
                                     sender.record_desktop_encode_us(input.channel, encode_us);
                                     done.accepted = sender.try_send_native_desktop_frame(

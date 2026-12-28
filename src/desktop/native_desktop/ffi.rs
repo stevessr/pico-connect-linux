@@ -4,7 +4,8 @@ use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
 use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use tokio::sync::watch;
-use crate::desktop::capture::package_desktop_au_slice;
+use bytes::BytesMut;
+use crate::desktop::capture::{DESKTOP_AU_SLAB_BYTES, package_desktop_au_slice_into};
 use crate::media::{dynamic_packet::VideoPacketFormat, encoder::is_desktop_keyframe_au};
 use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
 use crate::transport::tcp::PeerSender;
@@ -154,7 +155,8 @@ unsafe extern "C" {
     fn pico_nvenc_close(p: *mut c_void);
 }
 
-struct EncodedAuState {
+struct EncodedAuState<'a> {
+    slab: &'a mut BytesMut,
     package: VideoPacketFormat,
     frame_index: u32,
     codec: VideoCodecType,
@@ -169,16 +171,22 @@ unsafe extern "C" fn on_nvenc_bitstream(
     _nv_idr: i32,
     user: *mut c_void,
 ) {
-    let state = unsafe { &mut *(user.cast::<EncodedAuState>()) };
+    let state = unsafe { &mut *(user.cast::<EncodedAuState<'_>>()) };
     if data.is_null() || len == 0 || len > 16 * 1024 * 1024 {
         state.too_large = len > 16 * 1024 * 1024;
         return;
     }
     let au = unsafe { std::slice::from_raw_parts(data, len) };
     state.keyframe = is_desktop_keyframe_au(state.codec, au);
-    state.pkt = Some(package_desktop_au_slice(state.package, state.frame_index, au));
+    state.pkt = Some(package_desktop_au_slice_into(
+        state.slab,
+        state.package,
+        state.frame_index,
+        au,
+    ));
 }
 
+#[cfg(test)]
 pub(super) fn encode_nvenc_slot(
     ptr: *mut c_void,
     slot: u32,
@@ -187,9 +195,23 @@ pub(super) fn encode_nvenc_slot(
     frame_index: u32,
     codec: VideoCodecType,
 ) -> Result<(bytes::Bytes, bool)> {
-    encode_nvenc_slot_timeline(ptr, slot, idr, 0, 0, package, frame_index, codec)
+    let mut slab = BytesMut::new();
+    encode_nvenc_slot_into(&mut slab, ptr, slot, idr, package, frame_index, codec)
 }
 
+pub(super) fn encode_nvenc_slot_into(
+    slab: &mut BytesMut,
+    ptr: *mut c_void,
+    slot: u32,
+    idr: bool,
+    package: VideoPacketFormat,
+    frame_index: u32,
+    codec: VideoCodecType,
+) -> Result<(bytes::Bytes, bool)> {
+    encode_nvenc_slot_timeline_into(slab, ptr, slot, idr, 0, 0, package, frame_index, codec)
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_nvenc_slot_timeline(
     ptr: *mut c_void,
@@ -201,7 +223,34 @@ pub(super) fn encode_nvenc_slot_timeline(
     frame_index: u32,
     codec: VideoCodecType,
 ) -> Result<(bytes::Bytes, bool)> {
+    let mut slab = BytesMut::new();
+    encode_nvenc_slot_timeline_into(
+        &mut slab,
+        ptr,
+        slot,
+        idr,
+        wait_val,
+        signal_val,
+        package,
+        frame_index,
+        codec,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_nvenc_slot_timeline_into(
+    slab: &mut BytesMut,
+    ptr: *mut c_void,
+    slot: u32,
+    idr: bool,
+    wait_val: u64,
+    signal_val: u64,
+    package: VideoPacketFormat,
+    frame_index: u32,
+    codec: VideoCodecType,
+) -> Result<(bytes::Bytes, bool)> {
     let mut state = EncodedAuState {
+        slab,
         package,
         frame_index,
         codec,
@@ -299,9 +348,10 @@ impl Pipeline {
         let thread = std::thread::Builder::new().name("pico-nvenc-reader".into()).spawn(move || {
             crate::thread_sched::configure_realtime_media_thread("nvenc-reader");
             let ptr = address as *mut c_void;
+            let mut pkt_slab = BytesMut::with_capacity(DESKTOP_AU_SLAB_BYTES);
             while let Ok(job) = rx.recv() {
                 let start = Instant::now();
-                let encoded = encode_nvenc_slot_timeline(ptr, job.slot as u32, job.idr, job.wait_val, job.signal_val, package, job.index, codec);
+                let encoded = encode_nvenc_slot_timeline_into(&mut pkt_slab, ptr, job.slot as u32, job.idr, job.wait_val, job.signal_val, package, job.index, codec);
                 let elapsed_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
                 let result = encoded.map(|(pkt, keyframe)| {
                     let bytes = pkt.len() as u64;

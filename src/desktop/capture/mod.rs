@@ -128,6 +128,7 @@ pub(super) fn package_desktop_au_parts(
 
 /// Native NVENC lends its access unit until the next encode. Copy it directly
 /// into the final packet instead of allocating a second intermediate Bytes.
+#[cfg(test)]
 pub(super) fn package_desktop_au_slice(package_type: VideoPacketFormat, frame_index: u32, au: &[u8]) -> Bytes {
     package_desktop_au_slice_timed(package_type, frame_index, au, 0)
 }
@@ -195,6 +196,8 @@ fn desktop_au_header_prefix(
     }
 }
 
+pub(super) const DESKTOP_AU_SLAB_BYTES: usize = 256 * 1024;
+
 /// Append small extra wire bytes (such as an HEVC CLL SEI prefix for P-frames)
 /// onto `prefix` without copying `au`. Falls back to flattening only if the
 /// combined prefix would exceed `MAX_PACKET_PREFIX`.
@@ -225,8 +228,61 @@ pub(super) fn append_prefix_bytes(
     (None, out.freeze())
 }
 
+/// Same as [`package_desktop_au_slice_into`], stamping measured encode duration
+/// (`encode_us`) into the packet header timing stats when non-zero.
+#[allow(dead_code)]
+pub(super) fn package_desktop_au_slice_timed_into(
+    slab: &mut BytesMut,
+    package_type: VideoPacketFormat,
+    frame_index: u32,
+    au: &[u8],
+    encode_us: u64,
+) -> Bytes {
+    if package_type.kind == PackageType::KRaw {
+        let need = au.len();
+        if need > DESKTOP_AU_SLAB_BYTES {
+            return Bytes::copy_from_slice(au);
+        }
+        slab.clear();
+        if slab.capacity() < need {
+            slab.reserve(DESKTOP_AU_SLAB_BYTES);
+        }
+        slab.put_slice(au);
+        return slab.split().freeze();
+    }
+    let prefix = desktop_au_header_prefix(package_type, frame_index, encode_us)
+        .expect("desktop header prefix always fits within MAX_PACKET_PREFIX");
+    let need = prefix.len() + au.len();
+    if need > DESKTOP_AU_SLAB_BYTES {
+        let mut out = BytesMut::with_capacity(need);
+        out.put_slice(prefix.as_slice());
+        out.put_slice(au);
+        return out.freeze();
+    }
+    slab.clear();
+    if slab.capacity() < need {
+        slab.reserve(DESKTOP_AU_SLAB_BYTES);
+    }
+    slab.put_slice(prefix.as_slice());
+    slab.put_slice(au);
+    slab.split().freeze()
+}
+
+/// Same as [`package_desktop_au_slice`], writing into a reusable `BytesMut` slab
+/// for frames that fit within [`DESKTOP_AU_SLAB_BYTES`].
+#[allow(dead_code)]
+pub(super) fn package_desktop_au_slice_into(
+    slab: &mut BytesMut,
+    package_type: VideoPacketFormat,
+    frame_index: u32,
+    au: &[u8],
+) -> Bytes {
+    package_desktop_au_slice_timed_into(slab, package_type, frame_index, au, 0)
+}
+
 /// Same as [`package_desktop_au_slice`], stamping measured encode duration (`encode_us`)
 /// into the packet header timing stats when non-zero.
+#[allow(dead_code)]
 pub(super) fn package_desktop_au_slice_timed(
     package_type: VideoPacketFormat,
     frame_index: u32,

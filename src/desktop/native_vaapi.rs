@@ -2,7 +2,7 @@
 //! Supports both Wayland `wlr-screencopy` (including hybrid cross-GPU linear PRIME)
 //! and PipeWire multi-plane DMA-BUF streams without spawning `wf-recorder`.
 use super::{
-    capture::package_desktop_au_slice_timed,
+    capture::{DESKTOP_AU_SLAB_BYTES, package_desktop_au_slice_timed_into},
     native_desktop::{DmabufPlaneKey, DmabufSlotCache, PwFrame},
     native_screencopy::Capture,
     virtual_display::PipeWireSource,
@@ -244,6 +244,7 @@ pub(super) fn run(
     let mut last_ch = 0u8;
     let mut last_encode = Instant::now();
     let heartbeat = Duration::from_secs(1);
+    let mut pkt_slab = bytes::BytesMut::with_capacity(DESKTOP_AU_SLAB_BYTES);
 
     let mut idle_stop = stop.clone();
     let mut idle_runtime = tokio::runtime::Handle::try_current().ok();
@@ -306,7 +307,8 @@ pub(super) fn run(
         };
         if let Some((_, au)) = encoded {
             let is_key = is_desktop_keyframe_au(cfg.codec, au);
-            let pkt = package_desktop_au_slice_timed(package, *index, au, encode_us);
+            let pkt =
+                package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, encode_us);
             *index = index.wrapping_add(1);
             sender.record_desktop_encode_us(ch, encode_us);
             let ok = sender.try_send_native_desktop_frame(ch, pkt, is_key, cfg.fps);
@@ -368,6 +370,7 @@ pub(super) fn run_pipewire(
     let mut last_ch = 0u8;
     let mut last_encode = Instant::now();
     let heartbeat = Duration::from_secs(1);
+    let mut pkt_slab = bytes::BytesMut::with_capacity(DESKTOP_AU_SLAB_BYTES);
 
     while !*stop.borrow() && stop.has_changed().is_ok() {
         let ch = channel.load(Ordering::Acquire);
@@ -424,7 +427,8 @@ pub(super) fn run_pipewire(
         };
         if let Some((_, au)) = encoded {
             let is_key = is_desktop_keyframe_au(cfg.codec, au);
-            let pkt = package_desktop_au_slice_timed(package, *index, au, encode_us);
+            let pkt =
+                package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, encode_us);
             *index = index.wrapping_add(1);
             sender.record_desktop_encode_us(ch, encode_us);
             let ok = sender.try_send_native_desktop_frame(ch, pkt, is_key, cfg.fps);

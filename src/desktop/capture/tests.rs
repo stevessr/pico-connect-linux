@@ -473,6 +473,35 @@ fn package_desktop_au_slice_timed_records_encode_ms() {
 }
 
 #[test]
+fn package_desktop_au_slice_timed_into_reuses_slab_and_skips_oversized() {
+    let fmt = VideoPacketFormat {
+        kind: PackageType::KDynamicExtension,
+        legacy_dynamic: true,
+    };
+    let mut slab = BytesMut::with_capacity(DESKTOP_AU_SLAB_BYTES);
+    let slab_start = slab.as_ptr() as usize;
+    let slab_end = slab_start + slab.capacity();
+    let au = [0u8, 0, 0, 1, 0x40, 1, 0xAB, 0xCD];
+    let p1 = package_desktop_au_slice_timed_into(&mut slab, fmt, 11, &au, 0);
+    assert_eq!(p1, package_desktop_au_slice_timed(fmt, 11, &au, 0));
+    let p1_len = p1.len();
+    let first_ptr = p1.as_ptr() as usize;
+    assert!(first_ptr >= slab_start && first_ptr + p1_len <= slab_end);
+    let p2 = package_desktop_au_slice_timed_into(&mut slab, fmt, 12, &au, 0);
+    assert_eq!(p2, package_desktop_au_slice_timed(fmt, 12, &au, 0));
+    let second_ptr = p2.as_ptr() as usize;
+    assert_eq!(second_ptr, first_ptr + p1_len);
+    assert!(second_ptr + p2.len() <= slab_end);
+    let cap_before = slab.capacity();
+    drop((p1, p2));
+
+    let big = vec![0x5Au8; DESKTOP_AU_SLAB_BYTES + 1024];
+    let p_big = package_desktop_au_slice_timed_into(&mut slab, fmt, 13, &big, 0);
+    assert_eq!(p_big, package_desktop_au_slice_timed(fmt, 13, &big, 0));
+    assert_eq!(slab.capacity(), cap_before);
+}
+
+#[test]
 fn desktop_sdk_1067_extension_uses_common_tlvs_and_preserves_access_unit() {
     use crate::media::dynamic_packet::parse_dynamic_extension_packet;
     let au = Bytes::from_static(&[0, 0, 0, 1, 0x40, 1]);

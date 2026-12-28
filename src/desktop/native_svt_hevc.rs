@@ -195,6 +195,7 @@ pub(super) fn run(
     let mut pw = super::native_desktop::PwFrame::empty();
     let mut awaiting_idr = true;
     let mut last_ch = 0u8;
+    let mut pkt_slab = bytes::BytesMut::with_capacity(super::capture::DESKTOP_AU_SLAB_BYTES);
     while !*stop.borrow() && stop.has_changed().is_ok() {
         let mut force_idr = false;
         while keyframes.try_recv().is_ok() {
@@ -225,7 +226,12 @@ pub(super) fn run(
             continue;
         }
         awaiting_idr = false;
-        let pkt = super::capture::package_desktop_au_slice(package_type, *frame_index, au);
+        let pkt = super::capture::package_desktop_au_slice_into(
+            &mut pkt_slab,
+            package_type,
+            *frame_index,
+            au,
+        );
         let accepted = sender.try_send_desktop_frame(ch, pkt, is_kf, cfg.fps);
         *frame_index = frame_index.wrapping_add(1);
         if !accepted {

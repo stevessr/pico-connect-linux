@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     desktop::{
-        capture::{native_transform, package_desktop_au_slice_timed},
+        capture::{DESKTOP_AU_SLAB_BYTES, native_transform, package_desktop_au_slice_timed_into},
         desktop_adaptation::DesktopAbrState,
         native_desktop::{DmabufPlaneKey, DmabufSlotCache, PwFrame},
         native_screencopy::{Capture, OutputUnavailable, wait_for_idle},
@@ -102,6 +102,7 @@ pub(in crate::desktop) fn run_pipewire(
     let mut last_ch = 0u8;
     let mut last_encode = Instant::now();
     let heartbeat = Duration::from_secs(1);
+    let mut pkt_slab = bytes::BytesMut::with_capacity(DESKTOP_AU_SLAB_BYTES);
 
     while !*stop.borrow() && stop.has_changed().is_ok() {
         let ch = channel.load(Ordering::Acquire);
@@ -174,7 +175,8 @@ pub(in crate::desktop) fn run_pipewire(
         } else { (None, 0) };
         if let Some((_, au)) = encoded {
             let is_key = is_desktop_keyframe_au(cfg.codec, au);
-            let pkt = package_desktop_au_slice_timed(package, *index, au, encode_us);
+            let pkt =
+                package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, encode_us);
             *index = index.wrapping_add(1);
             sender.record_desktop_encode_us(ch, encode_us);
             let ok = sender.try_send_native_desktop_frame(ch, pkt, is_key, cfg.fps);
@@ -316,7 +318,8 @@ fn stream(
 
     let mut idle_stop = stop.clone();
     let mut idle_runtime = tokio::runtime::Handle::try_current().ok();
-    let emit_au = |au: &[u8],
+    let mut pkt_slab = bytes::BytesMut::with_capacity(DESKTOP_AU_SLAB_BYTES);
+    let mut emit_au = |au: &[u8],
                        ch: u8,
                        encode_us: u64,
                        index: &mut u32,
@@ -324,7 +327,8 @@ fn stream(
                        need_idr: &mut bool,
                        last_encode: &mut Instant| {
         let key = is_desktop_keyframe_au(cfg.codec, au);
-        let pkt = package_desktop_au_slice_timed(package, *index, au, encode_us);
+        let pkt =
+            package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, encode_us);
         *index = index.wrapping_add(1);
         sender.record_desktop_encode_us(ch, encode_us);
         let accepted = sender.try_send_native_desktop_frame(ch, pkt, key, cfg.fps);
