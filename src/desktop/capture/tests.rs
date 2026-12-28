@@ -734,6 +734,25 @@ fn content_light_level_sei_goes_before_the_first_slice() {
     assert_eq!(&out[..12], &[0, 0, 0, 1, 0x4e, 1, 144, 4, 0, 0, 3, 0]);
 }
 
+#[test]
+fn prepare_hevc_cll_sei_avoids_copy_for_vcl_first_pframes() {
+    let pframe = Bytes::from_static(&[0, 0, 0, 1, 0x02, 0x01, 0xDE, 0xAD]);
+    let (sei_prefix, out) = prepare_hevc_cll_sei(pframe.clone(), 1000, 400);
+    let (sei, len) = sei_prefix.expect("expected stack SEI prefix for VCL-first AU");
+    assert_eq!(out.as_ptr(), pframe.as_ptr());
+    let mut combined = Vec::with_capacity(len + out.len());
+    combined.extend_from_slice(&sei[..len]);
+    combined.extend_from_slice(&out);
+    assert_eq!(combined, insert_hevc_cll_sei(pframe, 1000, 400).as_ref());
+
+    let idr = Bytes::from_static(&[
+        0, 0, 0, 1, 0x40, 1, 0xaa, 0, 0, 0, 1, 0x42, 1, 0xbb, 0, 0, 0, 1, 0x26, 1, 0xdd,
+    ]);
+    let (sei_prefix, spliced) = prepare_hevc_cll_sei(idr.clone(), 1000, 400);
+    assert!(sei_prefix.is_none());
+    assert_eq!(spliced, insert_hevc_cll_sei(idr, 1000, 400));
+}
+
 fn gdp_packet(kind: u16, payload: &[u8]) -> Vec<u8> {
     let mut p = vec![0u8; 62];
     p[0] = 1;

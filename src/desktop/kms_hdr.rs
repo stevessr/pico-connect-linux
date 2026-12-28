@@ -21,9 +21,9 @@ use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
 use super::capture::{
-    FramePacing, GdpFrames, NvencEncoder, bt2020_mastering_display_info, die_with_parent,
-    gst_element_available, insert_hevc_cll_sei, nvenc_encoder, nvenc_low_latency_props,
-    package_desktop_au_parts, strip_leading_aud,
+    FramePacing, GdpFrames, NvencEncoder, append_prefix_bytes, bt2020_mastering_display_info,
+    die_with_parent, gst_element_available, nvenc_encoder, nvenc_low_latency_props,
+    package_desktop_au_parts, prepare_hevc_cll_sei, strip_leading_aud,
 };
 use super::hdr::{self, DesktopHdr, HEADSET_MAX_CLL, HEADSET_MAX_FALL};
 use crate::media::dynamic_packet::VideoPacketFormat;
@@ -436,12 +436,16 @@ pub async fn run(
                     for au in aus.drain(..) {
                         let au = strip_leading_aud(cfg.codec, au);
                         // NVENC writes the mastering display SEI, not the content light level one.
-                        let au = if src.hdr10 {
-                            insert_hevc_cll_sei(au, HEADSET_MAX_CLL, HEADSET_MAX_FALL)
+                        let (sei_prefix, au) = if src.hdr10 {
+                            prepare_hevc_cll_sei(au, HEADSET_MAX_CLL, HEADSET_MAX_FALL)
                         } else {
-                            au
+                            (None, au)
                         };
                         let (prefix, au) = package_desktop_au_parts(package_type, frame_index, au);
+                        let (prefix, au) = match sei_prefix.as_ref() {
+                            Some((sei, len)) => append_prefix_bytes(prefix, &sei[..*len], au),
+                            None => (prefix, au),
+                        };
                         let ch = video_channel.load(Ordering::Relaxed);
                         let bytes = prefix.as_ref().map_or(0, PacketPrefix::len) + au.len();
                         if frames == 0 {

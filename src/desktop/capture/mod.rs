@@ -21,7 +21,7 @@ pub use hdr_test::{
     HDR_TEST_GREYS, HDR_TEST_STEP_COLOUR, HDR_TEST_STEPS, HdrMetadata, hdr_test_frame_p010,
     hdr_test_gst_args, hdr_test_metadata, hdr_test_mode, insert_hevc_cll_sei, pq_decode, pq_encode,
 };
-pub(crate) use hdr_test::bt2020_mastering_display_info;
+pub(crate) use hdr_test::{bt2020_mastering_display_info, prepare_hevc_cll_sei};
 pub(crate) use pipewire::{
     GdpFrames, die_with_parent, gst_element_available, keyframe_interval, nvenc_low_latency_props,
 };
@@ -195,6 +195,36 @@ fn desktop_au_header_prefix(
     }
 }
 
+/// Append small extra wire bytes (such as an HEVC CLL SEI prefix for P-frames)
+/// onto `prefix` without copying `au`. Falls back to flattening only if the
+/// combined prefix would exceed `MAX_PACKET_PREFIX`.
+pub(super) fn append_prefix_bytes(
+    prefix: Option<PacketPrefix>,
+    extra: &[u8],
+    au: Bytes,
+) -> (Option<PacketPrefix>, Bytes) {
+    if extra.is_empty() {
+        return (prefix, au);
+    }
+    if let Some(mut p) = prefix {
+        if p.try_extend_from_slice(extra) {
+            return (Some(p), au);
+        }
+        let mut out = BytesMut::with_capacity(p.len() + extra.len() + au.len());
+        out.put_slice(p.as_slice());
+        out.put_slice(extra);
+        out.put_slice(&au);
+        return (None, out.freeze());
+    }
+    if let Some(p) = PacketPrefix::from_slice(extra) {
+        return (Some(p), au);
+    }
+    let mut out = BytesMut::with_capacity(extra.len() + au.len());
+    out.put_slice(extra);
+    out.put_slice(&au);
+    (None, out.freeze())
+}
+
 /// Same as [`package_desktop_au_slice`], stamping measured encode duration (`encode_us`)
 /// into the packet header timing stats when non-zero.
 pub(super) fn package_desktop_au_slice_timed(
@@ -217,6 +247,41 @@ pub(super) fn package_desktop_au_slice_timed(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_desktop_au(
     au: Bytes,
+    codec: VideoCodecType,
+    fps: u32,
+    package_type: VideoPacketFormat,
+    frame_index: &mut u32,
+    aus_this_run: &mut u64,
+    frames_sent: &mut u64,
+    video_channel: &AtomicU8,
+    sender: &PeerSender,
+    last_sent_ch: &mut u8,
+    awaiting_initial_idr: &mut bool,
+    display_id: &str,
+    first_tx_msg: Option<&str>,
+) {
+    emit_desktop_au_with_sei(
+        au,
+        None,
+        codec,
+        fps,
+        package_type,
+        frame_index,
+        aus_this_run,
+        frames_sent,
+        video_channel,
+        sender,
+        last_sent_ch,
+        awaiting_initial_idr,
+        display_id,
+        first_tx_msg,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_desktop_au_with_sei(
+    au: Bytes,
+    sei_prefix: Option<&[u8]>,
     codec: VideoCodecType,
     fps: u32,
     package_type: VideoPacketFormat,
@@ -254,6 +319,10 @@ pub(super) fn emit_desktop_au(
     }
     *awaiting_initial_idr = false;
     let (prefix, au) = package_desktop_au_parts(package_type, *frame_index, au);
+    let (prefix, au) = match sei_prefix {
+        Some(sei) => append_prefix_bytes(prefix, sei, au),
+        None => (prefix, au),
+    };
     let total_bytes = prefix.as_ref().map_or(0, PacketPrefix::len) + au.len();
     if sender.benchmark_origin.is_none() && *frames_sent == 0
         && let Some(msg) = first_tx_msg

@@ -204,44 +204,73 @@ pub(crate) fn bt2020_mastering_display_info(max_nits: u16) -> String {
     )
 }
 
-/// Insert an H.265 content light level SEI (payload 144: MaxCLL, MaxFALL) in front of the first
-/// slice of an Annex-B access unit. NVENC writes the mastering display SEI but not this one.
-pub fn insert_hevc_cll_sei(au: Bytes, max_cll: u16, max_fall: u16) -> Bytes {
-    // First VCL NAL (type < 32) after a start code.
-    let mut i = 0;
-    let mut slice = None;
-    while i + 3 < au.len() {
-        if au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1 {
-            if (au[i + 3] >> 1) & 0x3f < 32 {
-                slice = Some(if i > 0 && au[i - 1] == 0 { i - 1 } else { i });
-                break;
-            }
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    let Some(at) = slice else {
-        return au;
-    };
+fn build_hevc_cll_sei(max_cll: u16, max_fall: u16) -> ([u8; 16], usize) {
     let [c0, c1] = max_cll.to_be_bytes();
     let [f0, f1] = max_fall.to_be_bytes();
     let payload = [144u8, 4, c0, c1, f0, f1, 0x80];
-    let mut sei = vec![0, 0, 0, 1, 39 << 1, 1];
+    let mut sei = [0u8; 16];
+    sei[..6].copy_from_slice(&[0, 0, 0, 1, 39 << 1, 1]);
+    let mut len = 6;
     let mut zeros = 0;
     for b in payload {
         if zeros >= 2 && b <= 3 {
-            sei.push(3);
+            sei[len] = 3;
+            len += 1;
             zeros = 0;
         }
         zeros = if b == 0 { zeros + 1 } else { 0 };
-        sei.push(b);
+        sei[len] = b;
+        len += 1;
     }
-    let mut out = Vec::with_capacity(au.len() + sei.len());
+    (sei, len)
+}
+
+fn first_hevc_vcl_offset(au: &[u8]) -> Option<usize> {
+    let mut pos = 0;
+    while let Some((sc_pos, sc_len)) = crate::media::encoder::find_start_code(au, pos) {
+        let hdr_idx = sc_pos + sc_len;
+        if hdr_idx < au.len() && (au[hdr_idx] >> 1) & 0x3f < 32 {
+            return Some(sc_pos);
+        }
+        pos = hdr_idx;
+    }
+    None
+}
+
+/// Prepare an H.265 content light level SEI (payload 144: MaxCLL, MaxFALL) for the first
+/// slice of an Annex-B access unit. When the first NAL is already a VCL slice (`at == 0`,
+/// typical P-frame), the SEI is returned on the stack so callers can append it to their
+/// `PacketPrefix` without copying `au`.
+pub(crate) fn prepare_hevc_cll_sei(
+    au: Bytes,
+    max_cll: u16,
+    max_fall: u16,
+) -> (Option<([u8; 16], usize)>, Bytes) {
+    let Some(at) = first_hevc_vcl_offset(&au) else {
+        return (None, au);
+    };
+    let (sei, len) = build_hevc_cll_sei(max_cll, max_fall);
+    if at == 0 {
+        return (Some((sei, len)), au);
+    }
+    let mut out = bytes::BytesMut::with_capacity(au.len() + len);
     out.extend_from_slice(&au[..at]);
-    out.extend_from_slice(&sei);
+    out.extend_from_slice(&sei[..len]);
     out.extend_from_slice(&au[at..]);
-    Bytes::from(out)
+    (None, out.freeze())
+}
+
+/// Insert an H.265 content light level SEI (payload 144: MaxCLL, MaxFALL) in front of the first
+/// slice of an Annex-B access unit. NVENC writes the mastering display SEI but not this one.
+pub fn insert_hevc_cll_sei(au: Bytes, max_cll: u16, max_fall: u16) -> Bytes {
+    let (prefix, au) = prepare_hevc_cll_sei(au, max_cll, max_fall);
+    let Some((sei, len)) = prefix else {
+        return au;
+    };
+    let mut out = bytes::BytesMut::with_capacity(len + au.len());
+    out.extend_from_slice(&sei[..len]);
+    out.extend_from_slice(&au);
+    out.freeze()
 }
 
 /// `gst-launch-1.0` arguments streaming the HDR test chart in `frame` (a P010 file written by

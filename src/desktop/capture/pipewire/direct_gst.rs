@@ -8,9 +8,12 @@ use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
 use super::super::hdr_test::{
-    hdr_test_frame_p010, hdr_test_gst_args, hdr_test_metadata, hdr_test_mode, insert_hevc_cll_sei,
+    hdr_test_frame_p010, hdr_test_gst_args, hdr_test_metadata, hdr_test_mode, prepare_hevc_cll_sei,
 };
-use super::super::{FramePacing, STREAM_STALL_TIMEOUT, emit_desktop_au, strip_leading_aud};
+use super::super::{
+    FramePacing, STREAM_STALL_TIMEOUT, emit_desktop_au, emit_desktop_au_with_sei,
+    strip_leading_aud,
+};
 use super::{
     GdpFrames, NvencEncoder, NvencInput, NvencPipeline, Step, StreamState, die_with_parent,
     gst_element_available, inherit_portal_fd, nvenc_gst_args, vaapi_gst_args,
@@ -208,13 +211,14 @@ pub(super) async fn run_nvenc_gst_attempt(
                         }
                         for au in frames.drain(..) {
                             let au = strip_leading_aud(state.cfg.codec, au);
-                            let au = match hdr_meta {
-                                Some(m) => insert_hevc_cll_sei(au, m.max_cll, m.max_fall),
-                                None => au,
+                            let (sei_prefix, au) = match hdr_meta {
+                                Some(m) => prepare_hevc_cll_sei(au, m.max_cll, m.max_fall),
+                                None => (None, au),
                             };
-                            let bytes = au.len();
-                            emit_desktop_au(
+                            let bytes = au.len() + sei_prefix.as_ref().map_or(0, |(_, len)| *len);
+                            emit_desktop_au_with_sei(
                                 au,
+                                sei_prefix.as_ref().map(|(sei, len)| &sei[..*len]),
                                 state.cfg.codec,
                                 state.cfg.fps,
                                 state.package_type,
