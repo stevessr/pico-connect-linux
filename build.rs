@@ -351,6 +351,8 @@ fn build_vaapi(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error
 fn build_vulkan_video(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error::Error>> {
     use std::process::Command;
     println!("cargo:rerun-if-changed=src/desktop/native_vulkan_video.c");
+    println!("cargo:rerun-if-changed=src/desktop/native_vulkan_video/direct_compute.inc");
+    println!("cargo:rerun-if-changed=src/desktop/native_vulkan_video/ffmpeg_fallback.inc");
     println!("cargo:rerun-if-changed=src/desktop/native_vk_raw.c");
     println!("cargo:rerun-if-changed=src/desktop/native_vk_raw/params.inc");
     println!("cargo:rerun-if-changed=src/desktop/native_vk_raw/init.inc");
