@@ -1278,6 +1278,7 @@ pub struct PeerSession {
     vr_video_codec_config: Option<VideoCodecConfig>,
     video_sample: Option<(Instant, HashMap<Vec<u8>, (u8,u64,u64)>)>,
     modern_panel_wire_sent_at: Option<Instant>,
+    wired_cache: Option<(bool, Option<std::net::SocketAddr>, bool)>,
     vr_event_channel: Option<u8>,
     connection_id: String,
     hmd_device_info: Option<DeviceInfo>,
@@ -1413,6 +1414,7 @@ impl PeerSession {
             vr_video_codec_config: None,
             video_sample: None,
             modern_panel_wire_sent_at: None,
+            wired_cache: None,
             vr_event_channel: None,
             connection_id: Uuid::new_v4().to_string(),
             hmd_device_info: None,
@@ -1764,6 +1766,23 @@ impl PeerSession {
         }
     }
 
+    fn is_wired_cached(&mut self) -> bool {
+        let is_usb = self.sender.is_usb();
+        if is_usb {
+            return true;
+        }
+        let local = self.sender.local_addr();
+        if let Some((cached_usb, cached_addr, cached_wired)) = self.wired_cache
+            && cached_usb == is_usb
+            && cached_addr == local
+        {
+            return cached_wired;
+        }
+        let wired = crate::transport::lan::is_wired(local);
+        self.wired_cache = Some((is_usb, local, wired));
+        wired
+    }
+
     fn publish_stream_statistics(&mut self) -> anyhow::Result<()> {
         use crate::proto::ps_rpc::pico_connect::VideoStreamStatisticData;
         let now = Instant::now();
@@ -1838,16 +1857,23 @@ impl PeerSession {
                 reports.sort_by(|a,b| a.description.cmp(&b.description));
             }
         }
-        let wired = self.sender.is_usb() || crate::transport::lan::is_wired(self.sender.local_addr());
-        let ac_power = host_ac_power_connected();
-        let mut devices = desktop_encoders.iter().filter_map(|e| e.device.label.as_deref()).collect::<Vec<_>>();
-        devices.sort_unstable();
-        devices.dedup();
-        let has_nvidia_encoder = desktop_encoders.iter().any(|e| e.device.is_nvidia());
-        let desktop_active = !self.active_desktop.is_empty();
-        let encoder_nvml = gpu.as_ref().filter(|_| !desktop_active || has_nvidia_encoder);
         let legacy = self.uses_legacy_protocol();
+        let send_modern_wire = !legacy
+            && self.active_vr.is_some()
+            && self.modern_panel_wire_sent_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(2))
+            && self.remote_switch_channel.is_some();
+        if reports.is_empty() && !send_modern_wire {
+            return Ok(());
+        }
+        let wired = self.is_wired_cached();
+        let ac_power = host_ac_power_connected();
         if !reports.is_empty() {
+            let mut devices = desktop_encoders.iter().filter_map(|e| e.device.label.as_deref()).collect::<Vec<_>>();
+            devices.sort_unstable();
+            devices.dedup();
+            let has_nvidia_encoder = desktop_encoders.iter().any(|e| e.device.is_nvidia());
+            let desktop_active = !self.active_desktop.is_empty();
+            let encoder_nvml = gpu.as_ref().filter(|_| !desktop_active || has_nvidia_encoder);
             let host_payload = UpdateStreamingStatisticsEvent {
                 timestamp_ms: now_ms(),
                 auto_bitrate: self.cfg.auto_bitrate,
@@ -1873,11 +1899,7 @@ impl PeerSession {
         }
         // Official PICO Connect 20.6.7.8 only sends UpdateStreamingStatisticsEvent every 2 s
         // while SteamVR is streaming, with GPU, power and network fields (empty video_stream_stats).
-        if !legacy
-            && self.active_vr.is_some()
-            && self.modern_panel_wire_sent_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(2))
-            && let Some(ch) = self.remote_switch_channel
-        {
+        if send_modern_wire && let Some(ch) = self.remote_switch_channel {
             let wire_payload = UpdateStreamingStatisticsEvent {
                 timestamp_ms: now_ms(),
                 use_wire_network_flag: wired,

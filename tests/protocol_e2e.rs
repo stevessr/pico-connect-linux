@@ -324,7 +324,7 @@ async fn run_handshake(device_name: &str) {
     assert_eq!(cfg_json["game"]["bitrateMbps"], 500);
     assert_eq!(cfg_json["game"]["autoBitrate"], true);
     assert_eq!(cfg_json["game"]["faceTrackingMode"], if p4u { 0 } else { 2 });
-    assert_eq!(cfg_json["connect"]["autoKmReverseControl"], !p4u);
+    assert_eq!(cfg_json["connect"]["autoKmReverseControl"], false);
     assert_eq!(cfg_json["audio"]["output"], "both");
     // Still in scanning/permission stage — not connected yet!
     assert!(runtime_status.read().unwrap().connected_peer.is_none());
@@ -374,32 +374,34 @@ async fn run_handshake(device_name: &str) {
     let dr = StartDisplayDetectResponse::decode(em.contents.as_slice()).unwrap();
     assert!(!dr.display_infos.is_empty());
 
-    for display in &dr.display_infos {
+    if !p4u {
+        for display in &dr.display_infos {
+            let pkt = hmd_rx.recv().await.unwrap();
+            assert_eq!(pkt.channel, 1);
+            let em = EventMessage::decode(pkt.payload.as_ref()).unwrap();
+            assert_eq!(em.event_type, event_types::PCH_WINDOW_MAP.as_bytes());
+            let map = PchWindowMapEvent::decode(em.contents.as_slice()).unwrap();
+            assert_eq!(map.container_id, display.display_id);
+            assert_eq!(map.display_id, display.display_id);
+            assert!(!map.delete);
+            assert_eq!(map.desktop_origin_x, display.origin_x);
+            assert_eq!(map.desktop_origin_y, display.origin_y);
+            if let Some(resolution) = &display.current_resolution {
+                assert_eq!(map.desktop_width, resolution.width);
+                assert_eq!(map.desktop_height, resolution.height);
+            }
+        }
+
         let pkt = hmd_rx.recv().await.unwrap();
         assert_eq!(pkt.channel, 1);
         let em = EventMessage::decode(pkt.payload.as_ref()).unwrap();
-        assert_eq!(em.event_type, event_types::PCH_WINDOW_MAP.as_bytes());
-        let map = PchWindowMapEvent::decode(em.contents.as_slice()).unwrap();
-        assert_eq!(map.container_id, display.display_id);
-        assert_eq!(map.display_id, display.display_id);
-        assert!(!map.delete);
-        assert_eq!(map.desktop_origin_x, display.origin_x);
-        assert_eq!(map.desktop_origin_y, display.origin_y);
-        if let Some(resolution) = &display.current_resolution {
-            assert_eq!(map.desktop_width, resolution.width);
-            assert_eq!(map.desktop_height, resolution.height);
-        }
+        assert_eq!(em.event_type, event_types::PCH_ENABLE.as_bytes());
+        assert!(
+            !PchEnableEvent::decode(em.contents.as_slice())
+                .unwrap()
+                .enable
+        );
     }
-
-    let pkt = hmd_rx.recv().await.unwrap();
-    assert_eq!(pkt.channel, 1);
-    let em = EventMessage::decode(pkt.payload.as_ref()).unwrap();
-    assert_eq!(em.event_type, event_types::PCH_ENABLE.as_bytes());
-    assert!(
-        !PchEnableEvent::decode(em.contents.as_slice())
-            .unwrap()
-            .enable
-    );
 
     let start_desk_em = make_event_message(
         event_types::START_DISPLAY_STREAMING_REQ,

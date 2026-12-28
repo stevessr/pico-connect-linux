@@ -1847,6 +1847,7 @@ impl VrTrackingHub {
         static PREV_HEAD_QY_BITS: AtomicU32 = AtomicU32::new(0);
         type PoseLogSample = (i64, [f32; 4], Option<(i64, [f32; 4])>, u64);
         let mut log_sample: Option<PoseLogSample> = None;
+        let mut primary_head_ts_ns = 0i64;
         {
             let mut st = self.state.write().unwrap();
             // HMD `NotifyUpdateDevicePose` packs both `KDeviceTypeHead` (primary predicted
@@ -1877,7 +1878,7 @@ impl VrTrackingHub {
                                 0
                             };
                             primary_head = Some(snap.clone());
-                            self.record_pose_arrival(snap.timestamp_ns);
+                            primary_head_ts_ns = snap.timestamp_ns;
                             st.hmd = snap;
                             saw_primary_head = true;
                             trace!(pos = ?st.hmd.position, rot = ?st.hmd.orientation, "{}", crate::i18n::tr("HMD 6DoF pose", "头显 6DoF 位姿"));
@@ -1937,6 +1938,9 @@ impl VrTrackingHub {
             if !saw_primary_head && let Some(bh) = backup_head {
                 st.hmd = bh;
             }
+        }
+        if primary_head_ts_ns > 0 {
+            self.record_pose_arrival(primary_head_ts_ns);
         }
         if let Some((dt_us, rot, backup, flags)) = log_sample {
             debug!(

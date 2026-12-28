@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     ffi::{CString, c_char, c_void},
-    sync::{Arc, Mutex, OnceLock, Weak, atomic::{AtomicUsize, Ordering}},
+    sync::{Arc, Mutex, OnceLock, Weak, atomic::{AtomicBool, AtomicUsize, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -203,6 +203,8 @@ fn registry() -> &'static Mutex<Registry> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+static SOLE_NVIDIA_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+
 fn sole_slot() -> &'static Mutex<Weak<Monitor>> {
     static SOLE: OnceLock<Mutex<Weak<Monitor>>> = OnceLock::new();
     SOLE.get_or_init(|| Mutex::new(Weak::new()))
@@ -250,19 +252,27 @@ impl Monitor {
     /// Loads and initializes NVML on the sampling thread so callers never block.
     pub(crate) fn for_sole_nvidia_gpu() -> Option<Arc<Self>> {
         if std::env::var_os("PICO_DESKTOP_NVML").is_some_and(|v| v == "0") { return None; }
+        if SOLE_NVIDIA_UNAVAILABLE.load(Ordering::Relaxed) { return None; }
         let mut sole = sole_slot().lock().ok()?;
         if let Some(existing) = sole.upgrade() { return Some(existing); }
         let monitor = Arc::new(Self { latest: Mutex::new(None) });
         let weak = Arc::downgrade(&monitor);
         std::thread::Builder::new().name("pico-nvml".into()).spawn(move || {
-            let Some(api) = Api::get() else { return; };
+            let Some(api) = Api::get() else {
+                SOLE_NVIDIA_UNAVAILABLE.store(true, Ordering::Relaxed);
+                return;
+            };
             let (Some(count_fn), Some(by_index_fn), Some(uuid_fn)) =
                 (api.device_count, api.handle_by_index, api.device_uuid)
             else {
+                SOLE_NVIDIA_UNAVAILABLE.store(true, Ordering::Relaxed);
                 return;
             };
             let mut count = 0u32;
-            if unsafe { count_fn(&mut count) } != 0 || count != 1 { return; }
+            if unsafe { count_fn(&mut count) } != 0 || count != 1 {
+                SOLE_NVIDIA_UNAVAILABLE.store(true, Ordering::Relaxed);
+                return;
+            }
             let mut device: Device = std::ptr::null_mut();
             if unsafe { by_index_fn(0, &mut device) } != 0 || device.is_null() { return; }
             let mut buf = [0u8; 96];
