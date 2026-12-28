@@ -328,18 +328,26 @@ fn audio_nodes_path() -> std::path::PathBuf {
 /// Look up the headset devices' node ids (`pw-dump`) and write `audio-nodes.txt`. The nodes
 /// register asynchronously after `pw-cat` starts, so this retries for a moment.
 async fn publish_audio_nodes() {
+    let Ok(snapshot) = devices::Inventory::read().await else {
+        return;
+    };
+    let sink_owner = snapshot.owner(DefaultKind::Sink).ok().flatten();
+    let source_owner = snapshot.owner(DefaultKind::Source).ok().flatten();
+    if sink_owner.is_none() && source_owner.is_none() {
+        return;
+    }
     let mut ids = (0u64, 0u64);
-    for _ in 0..20 {
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    for attempt in 0..20 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
         let Ok(out) = Command::new("pw-dump").kill_on_drop(true).output().await else {
             return;
         };
         let Ok(objs) = serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout) else {
             continue;
         };
-        let Ok(snapshot) = devices::Inventory::read().await else { continue; };
-        let id_of = |kind: DefaultKind| {
-            let Ok(Some(owner)) = snapshot.owner(kind) else { return 0 };
+        let id_of = |kind: DefaultKind, owner: u32| {
             let name = kind.name();
             objs.iter()
                 .find(|o| {
@@ -350,8 +358,13 @@ async fn publish_audio_nodes() {
                 .and_then(|o| o["id"].as_u64())
                 .unwrap_or(0)
         };
-        ids = (id_of(DefaultKind::Sink), id_of(DefaultKind::Source));
-        if ids.0 != 0 && ids.1 != 0 {
+        if ids.0 == 0 && let Some(owner) = sink_owner {
+            ids.0 = id_of(DefaultKind::Sink, owner);
+        }
+        if ids.1 == 0 && let Some(owner) = source_owner {
+            ids.1 = id_of(DefaultKind::Source, owner);
+        }
+        if (sink_owner.is_none() || ids.0 != 0) && (source_owner.is_none() || ids.1 != 0) {
             break;
         }
     }
