@@ -2367,6 +2367,12 @@ async fn run_reader_half(
     };
 
     loop {
+        let min_spare = match dec.peek_header() {
+            Some((_ch, len)) => (5usize.saturating_add(len as usize))
+                .saturating_sub(dec.buffered_len())
+                .clamp(4 * 1024, 64 * 1024),
+            None => 4 * 1024,
+        };
         let read_res = tokio::select! {
             biased;
             res = cancel_rx.changed() => {
@@ -2380,7 +2386,7 @@ async fn run_reader_half(
                 session_closed = true;
                 break;
             }
-            res = reader.read_buf(dec.read_buf_mut(64 * 1024)) => res,
+            res = reader.read_buf(dec.read_buf_mut(min_spare)) => res,
         };
 
         match read_res {

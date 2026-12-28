@@ -79,7 +79,7 @@ const RESYNC_CHAIN: usize = 3;
 impl PacketDecoder {
     pub fn new() -> Self {
         Self {
-            buf: BytesMut::with_capacity(64 * 1024),
+            buf: BytesMut::with_capacity(128 * 1024),
             resync: false,
         }
     }
