@@ -2021,17 +2021,18 @@ impl AdmissionWait {
 
 async fn next_writable_video(
     writer: &OwnedWriteHalf, raw_fd: i32, queue: &QueuedVideoQueue, speaker: &SpeakerQueue,
-) -> std::io::Result<Option<QueuedVideoPacket>> {
+) -> std::io::Result<Option<(QueuedVideoPacket, Option<u32>)>> {
     // This entire wait is inside the biased writer select. A newly ready
     // RPC or PCM packet cancels it before we remove a video AU from its queue.
     let mut wait = AdmissionWait::default();
     while queue.wait_pending().await {
         writer.writable().await?;
         let audio_active = speaker.recently_active(Instant::now());
-        let unsent = if audio_active { tcp_unsent_bytes(raw_fd) } else { 0 };
+        let sampled_unsent = if audio_active { Some(tcp_unsent_bytes(raw_fd)) } else { None };
+        let unsent = sampled_unsent.unwrap_or(0);
         if video_can_start(audio_active, unsent) {
             if let Some(packet) = queue.try_pop() {
-                return Ok(Some(packet));
+                return Ok(Some((packet, sampled_unsent)));
             }
             // A producer may have retired or purged the queued frame.
             continue;
@@ -2080,7 +2081,7 @@ async fn run_writer_half(
         let poll_tcp = tick_gate.active
             || pending_eye.is_some()
             || video_queue.has_pending_or_overflowed();
-        let (pkt, mut mate_pkt, video_since, audio_since) = tokio::select! {
+        let (pkt, mut mate_pkt, video_since, audio_since, sampled_unsent) = tokio::select! {
             biased;
             res = cancel_rx.changed() => {
                 if res.is_err() || *cancel_rx.borrow() {
@@ -2089,7 +2090,7 @@ async fn run_writer_half(
                 continue;
             }
             c = ctrl_rx.recv_timed() => match c {
-                Some((p, at)) => (p, None, None, at),
+                Some((p, at)) => (p, None, None, at, None),
                 None => {
                     session_closed = true;
                     break;
@@ -2103,7 +2104,7 @@ async fn run_writer_half(
                 // Keep stereo ordering; let ready RPC/PCM run while waiting
                 // for the mate's socket, but never drop an already-started pair.
                 let (pkt, since) = pending_eye.take().unwrap();
-                (pkt, None, Some(since), None)
+                (pkt, None, Some(since), None, None)
             }
             // Never replay missed samples in a burst after a blocked socket write.
             _ = tcp_tick.tick(), if poll_tcp => {
@@ -2179,7 +2180,7 @@ async fn run_writer_half(
                 continue;
             }
             v = next_writable_video(&writer, raw_fd, &video_queue, &speaker), if pending_eye.is_none() => match v {
-                Ok(Some(q)) => {
+                Ok(Some((q, sampled_unsent))) => {
                     if q.enqueued_at.elapsed() > q.max_age {
                         let (extra, extra_bytes, _, global_resync) = video_queue.purge_after_dropped_frame(q.pkt.channel, q.packet_count());
                         let cooldown_ok = last_purge.is_none_or(|t| t.elapsed() >= TCP_PURGE_COOLDOWN);
@@ -2197,7 +2198,7 @@ async fn run_writer_half(
                         }
                         continue;
                     }
-                    (q.pkt, q.mate, Some(q.enqueued_at), None)
+                    (q.pkt, q.mate, Some(q.enqueued_at), None, sampled_unsent)
                 }
                 Ok(None) => {
                     session_closed = true;
@@ -2223,12 +2224,15 @@ async fn run_writer_half(
         let write_started = video_since.or(audio_since).map(|_| Instant::now());
         if let (Some(since), Some(now)) = (video_since, write_started)
             && let Some(mate_len) = mate_pkt.as_ref().map(|m| m.payload.len())
-            && should_split_stereo_for_audio(
-                speaker.recently_active(now),
-                pkt.payload.len(),
-                mate_len,
-                tcp_unsent_bytes(raw_fd),
-            )
+            && {
+                let audio_active = speaker.recently_active(now);
+                let unsent = if audio_active {
+                    sampled_unsent.unwrap_or_else(|| tcp_unsent_bytes(raw_fd))
+                } else {
+                    0
+                };
+                should_split_stereo_for_audio(audio_active, pkt.payload.len(), mate_len, unsent)
+            }
             && let Some(mate) = mate_pkt.take()
         {
             pending_eye = Some((mate, since));
