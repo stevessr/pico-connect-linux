@@ -714,8 +714,15 @@ async fn refresh_vrchat_oscquery(
 }
 
 /// `(pid, comm)` of every process holding a socket whose inode is in `inodes`.
-fn socket_owners(inodes: &std::collections::HashSet<u64>) -> Vec<(u32, String, u64)> {
+/// When `comm_filter` is set, `/proc/<pid>/comm` is checked before opening `fd/`.
+fn socket_owners(
+    inodes: &std::collections::HashSet<u64>,
+    comm_filter: Option<fn(&str) -> bool>,
+) -> Vec<(u32, String, u64)> {
     let mut out = Vec::new();
+    if inodes.is_empty() {
+        return out;
+    }
     let Ok(procs) = std::fs::read_dir("/proc") else {
         return out;
     };
@@ -723,7 +730,19 @@ fn socket_owners(inodes: &std::collections::HashSet<u64>) -> Vec<(u32, String, u
         let Some(pid) = p.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
             continue;
         };
-        let Ok(fds) = std::fs::read_dir(p.path().join("fd")) else {
+        let path = p.path();
+        let mut cached_comm = None;
+        if let Some(keep) = comm_filter {
+            let Ok(raw) = std::fs::read_to_string(path.join("comm")) else {
+                continue;
+            };
+            let trimmed = raw.trim_end();
+            if !keep(trimmed) {
+                continue;
+            }
+            cached_comm = Some(trimmed.to_string());
+        }
+        let Ok(fds) = std::fs::read_dir(path.join("fd")) else {
             continue;
         };
         for fd in fds.flatten() {
@@ -739,10 +758,12 @@ fn socket_owners(inodes: &std::collections::HashSet<u64>) -> Vec<(u32, String, u
                 continue;
             };
             if inodes.contains(&inode) {
-                let comm = std::fs::read_to_string(p.path().join("comm"))
-                    .map(|c| c.trim_end().to_string())
-                    .unwrap_or_default();
-                out.push((pid, comm, inode));
+                let comm = cached_comm.get_or_insert_with(|| {
+                    std::fs::read_to_string(path.join("comm"))
+                        .map(|c| c.trim_end().to_string())
+                        .unwrap_or_default()
+                });
+                out.push((pid, comm.clone(), inode));
             }
         }
     }
@@ -796,7 +817,7 @@ async fn log_osc_port_conflicts(vrchat_port: u16) {
                 .filter(|(p, _)| *p == port)
                 .map(|(_, i)| *i)
                 .collect();
-            by_port.push((port, socket_owners(&inodes)));
+            by_port.push((port, socket_owners(&inodes, None)));
         }
         by_port
     })
@@ -826,7 +847,7 @@ async fn probe_local_vrchat_oscquery() -> Option<VrchatInstance> {
     let ports = tokio::task::spawn_blocking(|| {
         let listening = proc_net_sockets("tcp", Some("0A"));
         let inodes = listening.iter().map(|(_, i)| *i).collect();
-        let owners = socket_owners(&inodes);
+        let owners = socket_owners(&inodes, Some(is_vrchat_process));
         let mut ports: Vec<u16> = listening
             .iter()
             .filter(|(_, inode)| {
