@@ -145,6 +145,7 @@ impl VrTrackingHub {
                 let discovery = Arc::new(RwLock::new(OscQueryDiscoveryState::default()));
                 spawn_vrcft_oscquery_service(osc_stop_rx, Arc::clone(&discovery), osc_refresh);
                 let mut fwd = OscFaceForwarder::new(default_osc, true, discovery);
+                let mut face = crate::vr::face_tracking::FaceTrackingSnapshot::default();
                 loop {
                     tokio::select! {
                         res = fwd_stop.changed() => {
@@ -167,9 +168,10 @@ impl VrTrackingHub {
                             fwd.set_target(*h.osc_target.read().unwrap());
                             fwd.set_mode(*h.vrcft_mode.read().unwrap());
                             fwd.set_eye_options(*h.vrcft_eye.read().unwrap());
-                            let (face, eye) = {
+                            let eye = {
                                 let st = h.state.read().unwrap();
-                                (st.face.clone(), st.eye.clone())
+                                face.copy_from(&st.face);
+                                st.eye
                             };
                             fwd.send_face_and_eye(&face, &eye).await;
                         }

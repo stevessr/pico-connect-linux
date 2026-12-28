@@ -44,3 +44,28 @@ fn vrcft_udp_bytes_match_vec_packet() {
     assert_eq!(&arr[..], &vec[..]);
     assert_eq!(arr.len(), 72 * 4);
 }
+
+#[test]
+fn face_snapshot_copy_from_reuses_weight_buffers() {
+    let mut dst = FaceTrackingSnapshot::default();
+    dst.weights.reserve(72);
+    dst.lip_weights.reserve(20);
+    let weights_ptr = dst.weights.as_ptr();
+    let lip_ptr = dst.lip_weights.as_ptr();
+
+    let src = FaceTrackingSnapshot {
+        active: true,
+        upper_valid: true,
+        lower_valid: true,
+        timestamp_ns: 123_456,
+        weights: (0..72).map(|i| i as f32 / 72.0).collect(),
+        lip_weights: (0..20).map(|i| i as f32 / 20.0).collect(),
+    };
+    dst.copy_from(&src);
+    assert!(dst.active && dst.upper_valid && dst.lower_valid);
+    assert_eq!(dst.timestamp_ns, 123_456);
+    assert_eq!(dst.weights, src.weights);
+    assert_eq!(dst.lip_weights, src.lip_weights);
+    assert_eq!(dst.weights.as_ptr(), weights_ptr);
+    assert_eq!(dst.lip_weights.as_ptr(), lip_ptr);
+}

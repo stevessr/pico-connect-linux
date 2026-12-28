@@ -133,6 +133,17 @@ impl FaceTrackingSnapshot {
         }
     }
 
+    pub fn copy_from(&mut self, other: &Self) {
+        self.active = other.active;
+        self.upper_valid = other.upper_valid;
+        self.lower_valid = other.lower_valid;
+        self.timestamp_ns = other.timestamp_ns;
+        self.weights.clear();
+        self.weights.extend_from_slice(&other.weights);
+        self.lip_weights.clear();
+        self.lip_weights.extend_from_slice(&other.lip_weights);
+    }
+
     pub fn weight(&self, idx: usize) -> f32 {
         sanitize_f32(self.weights.get(idx).copied().unwrap_or(0.0), 0.0, 1.0)
     }
@@ -180,7 +191,7 @@ impl PupilRange {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct EyeTrackingSnapshot {
     pub active: bool,
     pub timestamp_ns: i64,
