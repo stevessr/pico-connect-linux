@@ -350,7 +350,6 @@ fn open_pico_usb_bulk(
             started: Instant,
             is_video: bool,
             audio_since: Option<Instant>,
-            max_chunk_ms: u64,
         }
         struct UsbChunkMeta {
             submitted_at: Instant,
@@ -365,7 +364,6 @@ fn open_pico_usb_bulk(
             audio_since: Option<Instant>,
             channel: u8,
             wire_len: usize,
-            max_chunk_ms: u64,
         }
         fn make_active(
             pkt: TransportPacket,
@@ -390,7 +388,6 @@ fn open_pico_usb_bulk(
                 audio_since,
                 channel: pkt.channel,
                 wire_len,
-                max_chunk_ms: 0,
             })
         }
 
@@ -403,6 +400,7 @@ fn open_pico_usb_bulk(
         let mut tx_pkts: u64 = 0;
         let mut tx_bytes: u64 = 0;
         let mut max_chunk_ms: u64 = 0;
+        let mut inflight_pkt_max_ms: u64 = 0;
         let mut last_stat = Instant::now();
         let mut stopped = false;
         let mut ctrl_closed = false;
@@ -445,7 +443,6 @@ fn open_pico_usb_bulk(
                         started: done.started,
                         is_video: done.is_video,
                         audio_since: done.audio_since,
-                        max_chunk_ms: done.max_chunk_ms,
                     })
                 } else {
                     None
@@ -495,6 +492,9 @@ fn open_pico_usb_bulk(
                     if dt_ms > max_chunk_ms {
                         max_chunk_ms = dt_ms;
                     }
+                    if dt_ms > inflight_pkt_max_ms {
+                        inflight_pkt_max_ms = dt_ms;
+                    }
                     let status = c.status;
                     pool.push(c.data.reuse());
                     if let Err(e) = status {
@@ -506,7 +506,10 @@ fn open_pico_usb_bulk(
                         }
                         failed = true;
                     } else if let Some(done) = meta.and_then(|m| m.pkt_done) {
-                        let pkt_max = done.max_chunk_ms.max(dt_ms);
+                        // Bulk OUT completions are FIFO per endpoint, so all prior
+                        // chunks of this packet have already updated inflight_pkt_max_ms.
+                        let pkt_max = inflight_pkt_max_ms;
+                        inflight_pkt_max_ms = 0;
                         if let Some(since) = done.audio_since {
                             speaker.record_write(Instant::now().saturating_duration_since(since));
                         } else if done.is_video {
