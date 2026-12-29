@@ -15,6 +15,11 @@ void LinuxDirectModeVulkan::Present() {
     bool enqueue_job = false;
     bool run_dp = false;
     SubmittedLayer dp_layers[pico_dp::LinuxDpDirectOutput::kMaxDpLayers]{};
+    pico_dp::LinuxDpDirectOutput::DpEyeLayerInput dp_inputs[pico_dp::LinuxDpDirectOutput::kMaxDpLayers]{};
+    uint32_t dp_input_cnt = 0;
+    WriterTimelineBatch dp_timelines{};
+    uint64_t dp_gen = 0;
+    bool any_compositor_owned = false;
     uint32_t dp_valid_layers = 0;
     uint32_t dp_layers_cnt = 0;
     uint32_t cur_dp_mode = 0;
@@ -34,7 +39,6 @@ void LinuxDirectModeVulkan::Present() {
         const SubmittedLayer* active = nullptr;
         ImportedTex* tl = nullptr;
         ImportedTex* tr = nullptr;
-        bool any_compositor_owned=false;
         uint32_t missing_layers=0;
         for (uint32_t i = 0; i < dp_layers_cnt; ++i) {
             const auto& layer = submitted_layers_[i];
@@ -47,6 +51,13 @@ void LinuxDirectModeVulkan::Present() {
                     tr = &it_r->second;
                 }
                 if (dp_valid_layers < pico_dp::LinuxDpDirectOutput::kMaxDpLayers) {
+                    auto& dst = dp_inputs[dp_valid_layers];
+                    dst.left_img = it_l->second.image;
+                    dst.left_fmt = it_l->second.format;
+                    dst.left_bounds = layer.left_bounds;
+                    dst.right_img = it_r->second.image;
+                    dst.right_fmt = it_r->second.format;
+                    dst.right_bounds = layer.right_bounds;
                     dp_layers[dp_valid_layers++] = layer;
                     any_compositor_owned |= it_l->second.compositor_owned || it_r->second.compositor_owned;
                 }
@@ -102,6 +113,11 @@ void LinuxDirectModeVulkan::Present() {
 
         if (cur_dp_mode > 0 && has_graphics_queue_) {
             run_dp = true;
+            dp_gen = swap_generation_;
+            dp_input_cnt = dp_valid_layers;
+            for (uint32_t li = 0; li < dp_valid_layers; ++li) {
+                CollectWriterTimelinePair(dp_layers[li], dp_timelines);
+            }
         } else if (cur_enc_codec == 0) {
             // Idle fast-path (`enc_codec == 0` when VR streaming is stopped or not yet started):
             // return in < 5 us so vrcompositor never hits WaitForAcquire timeouts or crashes on exit!
@@ -189,29 +205,31 @@ void LinuxDirectModeVulkan::Present() {
     }
 
     if (run_dp) {
-        WriterTimelineBatch dp_timelines{};
         std::lock_guard<std::mutex> elk(enc_mu_);
         DrainAsyncNvencLocked();
-        pico_dp::LinuxDpDirectOutput::DpEyeLayerInput dp_inputs[pico_dp::LinuxDpDirectOutput::kMaxDpLayers]{};
-        uint32_t dp_input_cnt = 0;
-        bool primary_comp_owned = false;
+        bool primary_comp_owned = any_compositor_owned;
         const SubmittedLayer& dp_layer = dp_layers[0];
         {
             std::lock_guard<std::mutex> plk(present_mu_);
             if (!ready_) return;
-            for (uint32_t li = 0; li < dp_valid_layers; ++li) {
-                auto it_l = textures_.find(dp_layers[li].left);
-                auto it_r = textures_.find(dp_layers[li].right);
-                if (it_l == textures_.end() || it_r == textures_.end()) continue;
-                auto& dst = dp_inputs[dp_input_cnt++];
-                dst.left_img = it_l->second.image;
-                dst.left_fmt = it_l->second.format;
-                dst.left_bounds = dp_layers[li].left_bounds;
-                dst.right_img = it_r->second.image;
-                dst.right_fmt = it_r->second.format;
-                dst.right_bounds = dp_layers[li].right_bounds;
-                primary_comp_owned |= it_l->second.compositor_owned || it_r->second.compositor_owned;
-                CollectWriterTimelinePair(dp_layers[li], dp_timelines);
+            if (dp_gen != swap_generation_) {
+                dp_input_cnt = 0;
+                dp_timelines = {};
+                primary_comp_owned = false;
+                for (uint32_t li = 0; li < dp_valid_layers; ++li) {
+                    auto it_l = textures_.find(dp_layers[li].left);
+                    auto it_r = textures_.find(dp_layers[li].right);
+                    if (it_l == textures_.end() || it_r == textures_.end()) continue;
+                    auto& dst = dp_inputs[dp_input_cnt++];
+                    dst.left_img = it_l->second.image;
+                    dst.left_fmt = it_l->second.format;
+                    dst.left_bounds = dp_layers[li].left_bounds;
+                    dst.right_img = it_r->second.image;
+                    dst.right_fmt = it_r->second.format;
+                    dst.right_bounds = dp_layers[li].right_bounds;
+                    primary_comp_owned |= it_l->second.compositor_owned || it_r->second.compositor_owned;
+                    CollectWriterTimelinePair(dp_layers[li], dp_timelines);
+                }
             }
         }
         if (dp_input_cnt == 0) return;
@@ -298,46 +316,48 @@ void LinuxDirectModeVulkan::Present() {
 
                 // Live head-motion pose diagnostic (logs 35 consecutive frames once head turns
                 // after initial 2s startup settle)
-                auto quat_yaw_deg = [](const float q[4]) -> float {
-                    const float x = q[0], y = q[1], z = q[2], w = q[3];
-                    const float siny = 2.0f * (w * y + x * z);
-                    const float cosy = 1.0f - 2.0f * (y * y + x * x);
-                    return std::atan2(siny, cosy) * (180.0f / 3.14159265358979323846f);
-                };
-                const float yaw_sub = quat_yaw_deg(cur_meta_l.orientation);
-                const float yaw_live = quat_yaw_deg(dp_layer.live_rot);
-                float dyaw_sub = 0.0f;
-                if (dp_has_prev_yaw_) {
-                    dyaw_sub = yaw_sub - dp_prev_yaw_sub_;
-                    if (dyaw_sub > 180.0f) dyaw_sub -= 360.0f;
-                    if (dyaw_sub < -180.0f) dyaw_sub += 360.0f;
-                }
-                dp_prev_yaw_sub_ = yaw_sub;
-                dp_has_prev_yaw_ = true;
-                const int64_t ts_dt_us =
-                    (dp_prev_pose_ts_ns_ > 0 && dp_layer.pose_ts_ns > 0)
-                        ? ((dp_layer.pose_ts_ns - dp_prev_pose_ts_ns_) / 1000LL)
-                        : 0LL;
-                dp_prev_pose_ts_ns_ = dp_layer.pose_ts_ns;
-                if (!dp_motion_log_armed_ && fidx > 180u && std::fabs(dyaw_sub) > 0.6f) {
-                    dp_motion_log_armed_ = true;
-                }
-                if (dp_motion_log_armed_ && dp_motion_log_count_ < 35u) {
-                    ++dp_motion_log_count_;
-                    float yaw_gap = yaw_sub - yaw_live;
-                    if (yaw_gap > 180.0f) yaw_gap -= 360.0f;
-                    if (yaw_gap < -180.0f) yaw_gap += 360.0f;
-                    pico_dp::DpLog(
-                        "[pico_dp] Motion #%02u f=%u vb_off=%lldus tl=%lldus fnc=%lldus ts_dt=%lldus hist=%d(err=%.5f) pred=%.2fms layers=%u yaw_sub=%.2f(d=%.2f) yaw_live=%.2f(gap=%.2f) w=%.3f/%.3f\n",
-                        dp_motion_log_count_, fidx,
-                        static_cast<long long>(vb_off_us),
-                        static_cast<long long>(tl_us),
-                        static_cast<long long>(fence_us),
-                        static_cast<long long>(ts_dt_us),
-                        dp_layer.pose_matched_history ? 1 : 0, dp_layer.best_err,
-                        dp_layer.pred_s * 1000.0f, dp_input_cnt,
-                        yaw_sub, dyaw_sub, yaw_live, yaw_gap,
-                        cur_meta_l.orientation[3], dp_layer.live_rot[3]);
+                if (dp_motion_log_count_ < 35u) {
+                    auto quat_yaw_deg = [](const float q[4]) -> float {
+                        const float x = q[0], y = q[1], z = q[2], w = q[3];
+                        const float siny = 2.0f * (w * y + x * z);
+                        const float cosy = 1.0f - 2.0f * (y * y + x * x);
+                        return std::atan2(siny, cosy) * (180.0f / 3.14159265358979323846f);
+                    };
+                    const float yaw_sub = quat_yaw_deg(cur_meta_l.orientation);
+                    const float yaw_live = quat_yaw_deg(dp_layer.live_rot);
+                    float dyaw_sub = 0.0f;
+                    if (dp_has_prev_yaw_) {
+                        dyaw_sub = yaw_sub - dp_prev_yaw_sub_;
+                        if (dyaw_sub > 180.0f) dyaw_sub -= 360.0f;
+                        if (dyaw_sub < -180.0f) dyaw_sub += 360.0f;
+                    }
+                    dp_prev_yaw_sub_ = yaw_sub;
+                    dp_has_prev_yaw_ = true;
+                    const int64_t ts_dt_us =
+                        (dp_prev_pose_ts_ns_ > 0 && dp_layer.pose_ts_ns > 0)
+                            ? ((dp_layer.pose_ts_ns - dp_prev_pose_ts_ns_) / 1000LL)
+                            : 0LL;
+                    dp_prev_pose_ts_ns_ = dp_layer.pose_ts_ns;
+                    if (!dp_motion_log_armed_ && fidx > 180u && std::fabs(dyaw_sub) > 0.6f) {
+                        dp_motion_log_armed_ = true;
+                    }
+                    if (dp_motion_log_armed_) {
+                        ++dp_motion_log_count_;
+                        float yaw_gap = yaw_sub - yaw_live;
+                        if (yaw_gap > 180.0f) yaw_gap -= 360.0f;
+                        if (yaw_gap < -180.0f) yaw_gap += 360.0f;
+                        pico_dp::DpLog(
+                            "[pico_dp] Motion #%02u f=%u vb_off=%lldus tl=%lldus fnc=%lldus ts_dt=%lldus hist=%d(err=%.5f) pred=%.2fms layers=%u yaw_sub=%.2f(d=%.2f) yaw_live=%.2f(gap=%.2f) w=%.3f/%.3f\n",
+                            dp_motion_log_count_, fidx,
+                            static_cast<long long>(vb_off_us),
+                            static_cast<long long>(tl_us),
+                            static_cast<long long>(fence_us),
+                            static_cast<long long>(ts_dt_us),
+                            dp_layer.pose_matched_history ? 1 : 0, dp_layer.best_err,
+                            dp_layer.pred_s * 1000.0f, dp_input_cnt,
+                            yaw_sub, dyaw_sub, yaw_live, yaw_gap,
+                            cur_meta_l.orientation[3], dp_layer.live_rot[3]);
+                    }
                 }
 
                 if (fidx <= 5u) {
