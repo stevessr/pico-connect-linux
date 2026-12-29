@@ -328,8 +328,13 @@ static int open_codec(PicoVkVideo *s, AVBufferRef *hw_frames, int w, int h, int 
         av_opt_set(c->priv_data, "tune", "ull", 0);
     if (av_opt_find(c->priv_data, "rc_mode", NULL, 0, 0))
         av_opt_set(c->priv_data, "rc_mode", "cbr", 0);
-    if (av_opt_find(c->priv_data, "async_depth", NULL, 0, 0))
-        av_opt_set_int(c->priv_data, "async_depth", 1, 0);
+    if (av_opt_find(c->priv_data, "async_depth", NULL, 0, 0)) {
+        const char *ad = getenv("PICO_VKVIDEO_ASYNC_DEPTH");
+        int depth = ad ? atoi(ad) : 1;
+        if (depth < 1) depth = 1;
+        if (depth > 4) depth = 4;
+        av_opt_set_int(c->priv_data, "async_depth", depth, 0);
+    }
     if (s->p010 && av_opt_find(c->priv_data, "profile", NULL, 0, 0))
         av_opt_set(c->priv_data, "profile", "main10", 0);
     CHECK_AV(avcodec_open2(c, enc, NULL));

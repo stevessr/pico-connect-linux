@@ -222,8 +222,21 @@ PicoVaapi *pico_vaapi_open(const char *node, unsigned w, unsigned h, unsigned pa
         CHECK_AV(av_opt_set_int(c->priv_data, "low_power", 1, 0));
     if (av_opt_find(c->priv_data, "rc_mode", NULL, 0, 0))
         av_opt_set(c->priv_data, "rc_mode", "CBR", 0);
-    if (av_opt_find(c->priv_data, "async_depth", NULL, 0, 0))
-        av_opt_set_int(c->priv_data, "async_depth", 1, 0);
+    // Match oneVPL MFX_TARGETUSAGE_BEST_SPEED / QSV preset=veryfast (Intel iHD: higher = faster).
+    if (c->compression_level == FF_COMPRESSION_DEFAULT) {
+        const char *cl = getenv("PICO_VAAPI_COMPRESSION_LEVEL");
+        int level = cl ? atoi(cl) : 7;
+        if (level < 1) level = 1;
+        if (level > 7) level = 7;
+        c->compression_level = level;
+    }
+    if (av_opt_find(c->priv_data, "async_depth", NULL, 0, 0)) {
+        const char *ad = getenv("PICO_VAAPI_ASYNC_DEPTH");
+        int depth = ad ? atoi(ad) : 1;
+        if (depth < 1) depth = 1;
+        if (depth > 4) depth = 4;
+        av_opt_set_int(c->priv_data, "async_depth", depth, 0);
+    }
     s->last_packet_pts = AV_NOPTS_VALUE;
     CHECK_AV(avcodec_open2(c, enc, NULL));
     return s;
