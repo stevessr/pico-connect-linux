@@ -1,13 +1,18 @@
 // ProcessEncodeJobLocked() release barriers, submit, async NVENC/DMA-BUF/SHM completion, and IsEncodeJobStale() (part 4/4 of encode_worker.inc).
 // Continuation of process_record.inc; included in order by ../encode_worker.inc.
 
-    if(use_nvenc && !use_fused) {
-        VkBufferMemoryBarrier release{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-        release.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
-        release.srcQueueFamilyIndex=queue_family_;release.dstQueueFamilyIndex=VK_QUEUE_FAMILY_EXTERNAL;
-        release.buffer=nvenc_export_buf_;release.size=VK_WHOLE_SIZE;
-        pfn_cmd_barrier_(cmd_buf_,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-            0,0,nullptr,1,&release,0,nullptr);
+    VkBufferMemoryBarrier nvenc_release{};
+    VkPipelineStageFlags rel_src_stage = work_stage;
+    uint32_t rel_buf_count = 0;
+    if (use_nvenc && !use_fused) {
+        nvenc_release.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        nvenc_release.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        nvenc_release.srcQueueFamilyIndex = queue_family_;
+        nvenc_release.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+        nvenc_release.buffer = nvenc_export_buf_;
+        nvenc_release.size = VK_WHOLE_SIZE;
+        rel_src_stage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+        rel_buf_count = 1;
     }
 
     // Release back to VK_QUEUE_FAMILY_EXTERNAL / GENERAL layout for vrcompositor
@@ -23,10 +28,11 @@
         to_gen[i].image = unique_imgs[i];
         to_gen[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     }
-    pfn_cmd_barrier_(cmd_buf_, work_stage,
-                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, barrier_count, to_gen);
+    pfn_cmd_barrier_(cmd_buf_, rel_src_stage,
+                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, rel_buf_count,
+                     rel_buf_count ? &nvenc_release : nullptr, barrier_count, to_gen);
 
-    if(timestamp_pool_)pfn_write_timestamp_(cmd_buf_,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,timestamp_pool_,1);
+    if(sample_ts)pfn_write_timestamp_(cmd_buf_,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,timestamp_pool_,1);
     if(pfn_end_cmd_buf_(cmd_buf_)!=VK_SUCCESS)return false;
 
     VkSubmitInfo si{};
@@ -158,13 +164,14 @@
         async_wait_us_=0;
         if(out_nvenc_us)*out_nvenc_us=async_last_us_;
         if(!async_failed && !IsEncodeJobStale(job)) {
+            const AsyncEncodeMeta enc_meta = AsyncEncodeMeta::FromJob(job);
             const std::array<float,2> gl{used_gaze_l[0],used_gaze_l[1]};
             const std::array<float,2> gr{used_gaze_r[0],used_gaze_r[1]};
             async_encode_result_=EncodeFrameResult::Failed;async_encode_us_=0;
             const bool defer=deferred_capture_;
             const uint64_t timeout=strict_read_hold_?UINT64_MAX:200'000'000ULL;
             if(defer)capture_completion_.Reset();
-            if(async_nvenc_worker_.Submit([this,job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
+            if(async_nvenc_worker_.Submit([this,enc_meta,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
                 gl,gr,encode_slot,timeline,ready_value,t_submit,defer,timeout] {
                 if(defer) {
                     // A single bounded fence wait serves BOTH capture retirement
@@ -172,7 +179,7 @@
                     // until NVENC or socket transmission finishes.
                     const VkResult result=pfn_wait_fences_(device_,1,&fence_,VK_TRUE,timeout);
                     const auto completed_at=std::chrono::steady_clock::now();
-                    if(result==VK_SUCCESS || result==VK_ERROR_DEVICE_LOST)MarkRead(job.frame);
+                    if(result==VK_SUCCESS || result==VK_ERROR_DEVICE_LOST)MarkRead(enc_meta.frame);
                     capture_completion_.Publish(result,completed_at);
                     if(result!=VK_SUCCESS){++early_timeline_timeouts_;return;}
                 } else if(!WaitEncodeTimeline(timeline,ready_value,200'000'000ULL)){
@@ -180,7 +187,7 @@
                 }
                 const auto ready=std::chrono::steady_clock::now();
                 const auto elapsed=std::chrono::duration_cast<std::chrono::microseconds>(ready-t_submit).count();
-                async_encode_result_=RunEncodedFrame(job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
+                async_encode_result_=RunEncodedFrame(enc_meta,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
                     gl.data(),gr.data(),NowNs(),elapsed,encode_slot,&async_encode_us_,ready_value);
             })) {
                 async_outstanding_=true;next_nvenc_slot_=1u-encode_slot;early_encoded=true;
@@ -196,6 +203,7 @@
         }
         deferred_capture_profile_.tuning=tuning;
         deferred_capture_profile_.adapt=adapt_frame;
+        deferred_capture_profile_.sample_ts=sample_ts;
         deferred_capture_profile_.mask=variant_mask;
         deferred_capture_profile_.submitted=t_submit;
         deferred_retire_outstanding_=true;
@@ -228,14 +236,15 @@
         if(!async_failed && !async_stale) {
             if(IsEncodeJobStale(job)){++late_encode_drops_;async_stale=true;}
             else {
+                const AsyncEncodeMeta enc_meta = AsyncEncodeMeta::FromJob(job);
                 const std::array<float,2> gl{used_gaze_l[0],used_gaze_l[1]};
                 const std::array<float,2> gr{used_gaze_r[0],used_gaze_r[1]};
                 async_encode_result_=EncodeFrameResult::Failed;async_encode_us_=0;
                 // Start NVENC before CPU reads timestamp results or runs
                 // adaptation/cache bookkeeping; capture fence is already retired.
-                if(async_nvenc_worker_.Submit([this,job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,gl,gr,
+                if(async_nvenc_worker_.Submit([this,enc_meta,eye_w,eye_h,cur_enc_codec,cur_idr_seq,gl,gr,
                                                cap_ns,vk_aadt_us,encode_slot,ready_value] {
-                    async_encode_result_=RunEncodedFrame(job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
+                    async_encode_result_=RunEncodedFrame(enc_meta,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
                         gl.data(),gr.data(),cap_ns,vk_aadt_us,encode_slot,&async_encode_us_,ready_value);
                 })) {
                     async_outstanding_=true;next_nvenc_slot_=1u-encode_slot;early_encoded=true;
@@ -243,14 +252,14 @@
             }
         }
     }
-    CollectCaptureProfileLocked(axis_pending,axis_generated,use_fused,tuning,adapt_frame,variant_mask);
+    CollectCaptureProfileLocked(axis_pending,axis_generated,use_fused,tuning,adapt_frame,variant_mask,sample_ts);
 
     if (use_nvenc) {
         if(out_aadt_us)*out_aadt_us=vk_aadt_us;
         if(async_failed||async_stale)return false;
         if(early_encoded)return true;
         // Thread startup failure: encode the completed slot synchronously.
-        const auto result=RunEncodedFrame(job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
+        const auto result=RunEncodedFrame(AsyncEncodeMeta::FromJob(job),eye_w,eye_h,cur_enc_codec,cur_idr_seq,
             used_gaze_l,used_gaze_r,cap_ns,vk_aadt_us,encode_slot,out_nvenc_us,ready_value);
         if(result==EncodeFrameResult::Failed && use_fused) fused_failed_=true;
         return result==EncodeFrameResult::Encoded;
@@ -354,4 +363,9 @@
 bool LinuxDirectModeVulkan::IsEncodeJobStale(const EncodeJob& job) const {
     const auto budget = pico_nv12::FrameAgeBudget::EncodeStale(GetVsyncInterval());
     return std::chrono::steady_clock::now() - job.enqueue_tp > budget;
+}
+
+bool LinuxDirectModeVulkan::IsEncodeMetaStale(const AsyncEncodeMeta& meta) const {
+    const auto budget = pico_nv12::FrameAgeBudget::EncodeStale(GetVsyncInterval());
+    return std::chrono::steady_clock::now() - meta.enqueue_tp > budget;
 }

@@ -1,13 +1,13 @@
 // Out-of-line LinuxDirectModeVulkan method definitions (nvenc_export.inc).
 // Included at the bottom of direct_mode_vulkan.inc inside the anonymous namespace.
 
-LinuxDirectModeVulkan::EncodeFrameResult LinuxDirectModeVulkan::RunEncodedFrame(const EncodeJob& job,uint32_t eye_w,uint32_t eye_h,
+LinuxDirectModeVulkan::EncodeFrameResult LinuxDirectModeVulkan::RunEncodedFrame(const AsyncEncodeMeta& job,uint32_t eye_w,uint32_t eye_h,
                      uint32_t cur_enc_codec,uint32_t cur_idr_seq,
                      const float used_gaze_l[2],const float used_gaze_r[2],
                      int64_t cap_ns,int64_t vk_aadt_us,unsigned encode_slot,int64_t* out_nvenc_us,
                      uint64_t ready_value) {
         // Recheck at consumer entry. Dropping an unencoded frame preserves reference state.
-        if(IsEncodeJobStale(job)) { ++late_encode_drops_; return EncodeFrameResult::Skipped; }
+        if(IsEncodeMetaStale(job)) { ++late_encode_drops_; return EncodeFrameResult::Skipped; }
         // Connection unavailability is not an encoder failure.
         if (!EnsureEncodedSockLocked()) { ++socket_skips_; return EncodeFrameResult::Skipped; }
         const int64_t enc_start_ms = NowEpochMs();
@@ -97,7 +97,7 @@ LinuxDirectModeVulkan::EncodeFrameResult LinuxDirectModeVulkan::RunEncodedFrame(
         return !ok ? EncodeFrameResult::Failed : (sent ? EncodeFrameResult::Encoded : EncodeFrameResult::Skipped);
 }
 
-LinuxDirectModeVulkan::EncodeFrameResult LinuxDirectModeVulkan::RunEncodedFrameImpl(const EncodeJob& job,uint32_t eye_w,uint32_t eye_h,
+LinuxDirectModeVulkan::EncodeFrameResult LinuxDirectModeVulkan::RunEncodedFrameImpl(const AsyncEncodeMeta& job,uint32_t eye_w,uint32_t eye_h,
                      uint32_t cur_enc_codec,uint32_t cur_idr_seq,
                      const float used_gaze_l[2],const float used_gaze_r[2],
                      int64_t cap_ns,int64_t vk_aadt_us,unsigned encode_slot,int64_t* out_nvenc_us) {
@@ -235,7 +235,9 @@ bool LinuxDirectModeVulkan::EnsureNvencExportLocked(uint32_t eye_w, uint32_t eye
 
     std::string err;
     if (!nvenc_.Init(vk_uuid_, has_uuid_, fd, req.size, buf_bytes,
-                     eye_w, eye_h, fps, codec, bitrate_kbps, &err, 0, false, nv12_pitch)) {
+                     eye_w, eye_h, fps, codec, bitrate_kbps, &err, 0, false, nv12_pitch,
+                     NV_ENC_BUFFER_FORMAT_UNDEFINED, false, 0, -1, -1, -1,
+                     perf_options_.cuda_sched)) {
         if (fd >= 0) ::close(fd);
         if (auto* log = vr::VRDriverLog()) {
             char msg[256];

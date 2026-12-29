@@ -218,13 +218,31 @@ private:
         NotImportable,
     };
 
+    struct AsyncEncodeMeta {
+        uint64_t frame = 0;
+        float pose_rot[4]{0, 0, 0, 1};
+        float pose_pos[3]{};
+        int64_t pose_ts_ns = 0;
+        std::chrono::steady_clock::time_point enqueue_tp{};
+        static AsyncEncodeMeta FromJob(const EncodeJob& j) {
+            AsyncEncodeMeta m{};
+            m.frame = j.frame;
+            std::memcpy(m.pose_rot, j.pose_rot, sizeof(m.pose_rot));
+            std::memcpy(m.pose_pos, j.pose_pos, sizeof(m.pose_pos));
+            m.pose_ts_ns = j.pose_ts_ns;
+            m.enqueue_tp = j.enqueue_tp;
+            return m;
+        }
+    };
+
     void CollectCaptureProfileLocked(const pico_nv12::AxisKey* axis_pending,const bool* axis_generated,
-                                    bool use_fused,bool tuning,bool adapt_frame,unsigned variant_mask);
+                                    bool use_fused,bool tuning,bool adapt_frame,unsigned variant_mask,
+                                    bool sample_ts);
 
     struct DeferredCaptureProfile {
         pico_nv12::AxisKey axis[2]{};
         bool generated[2]{};
-        bool tuning=false,adapt=false;
+        bool tuning=false,adapt=false,sample_ts=false;
         unsigned mask=1;
         std::chrono::steady_clock::time_point submitted{};
     };
@@ -399,16 +417,17 @@ private:
     bool SendDmabufInitLocked();
 
     bool IsEncodeJobStale(const EncodeJob& job) const;
+    bool IsEncodeMetaStale(const AsyncEncodeMeta& meta) const;
 
     enum class EncodeFrameResult { Skipped, Encoded, Failed };
 
-    EncodeFrameResult RunEncodedFrame(const EncodeJob& job,uint32_t eye_w,uint32_t eye_h,
+    EncodeFrameResult RunEncodedFrame(const AsyncEncodeMeta& meta,uint32_t eye_w,uint32_t eye_h,
                          uint32_t cur_enc_codec,uint32_t cur_idr_seq,
                          const float used_gaze_l[2],const float used_gaze_r[2],
                          int64_t cap_ns,int64_t vk_aadt_us,unsigned encode_slot,int64_t* out_nvenc_us,
                          uint64_t ready_value);
 
-    EncodeFrameResult RunEncodedFrameImpl(const EncodeJob& job,uint32_t eye_w,uint32_t eye_h,
+    EncodeFrameResult RunEncodedFrameImpl(const AsyncEncodeMeta& meta,uint32_t eye_w,uint32_t eye_h,
                          uint32_t cur_enc_codec,uint32_t cur_idr_seq,
                          const float used_gaze_l[2],const float used_gaze_r[2],
                          int64_t cap_ns,int64_t vk_aadt_us,unsigned encode_slot,int64_t* out_nvenc_us);
@@ -466,6 +485,7 @@ private:
     uint64_t deferred_capture_us_sum_=0,deferred_capture_samples_=0;
     uint32_t deferred_capture_submits_=0,capture_backpressure_drops_=0;
     VkQueryPool timestamp_pool_=VK_NULL_HANDLE;
+    uint32_t ts_frame_counter_=0;
     uint32_t timestamp_bits_=0;
     double timestamp_period_ns_=0;
     uint64_t gpu_us_sum_=0,gpu_samples_=0,fused_gpu_us_sum_=0,fused_gpu_samples_=0;

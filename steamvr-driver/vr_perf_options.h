@@ -12,6 +12,7 @@ struct PerfOptions {
     bool half=false,warp=false,wide=false,axis=false,merge=false,adaptive=false;
     bool strict=false,nonblocking=false,early=false,deferred=false,external=false,copy=false,tune=false;
     bool pipeline_cache=true,tune_cache=true;
+    int cuda_sched=-1; // -1=driver default, 0=auto, 1=spin, 2=yield, 4=blocking
     template<class Lookup>
     static PerfOptions Load(Lookup get){
         PerfOptions o;
@@ -22,6 +23,7 @@ struct PerfOptions {
             o.name=latency?"latency":"balanced";
             o.fused=o.async=o.timing=o.lut=o.specialize=o.joint=true;
             o.nonblocking=o.deferred=latency;
+            o.cuda_sched=latency?0:4; // blocking sync on balanced avoids ~34% P-core RT spin
         }
         auto flag=[&](const char* key,bool& value){
             const char* v=get(key);
@@ -40,6 +42,12 @@ struct PerfOptions {
         flag("PICO_VR_EXTERNAL_TIMELINE",o.external);flag("PICO_VR_COPY_BITSTREAM",o.copy);
         flag("PICO_VR_AUTOTUNE",o.tune);flag("PICO_VR_PIPELINE_CACHE",o.pipeline_cache);
         flag("PICO_VR_TUNE_CACHE",o.tune_cache);
+        if(const char* sched=get("PICO_VR_CUDA_SCHED")){
+            if(std::strcmp(sched,"auto")==0)o.cuda_sched=0;
+            else if(std::strcmp(sched,"spin")==0)o.cuda_sched=1;
+            else if(std::strcmp(sched,"yield")==0)o.cuda_sched=2;
+            else if(std::strcmp(sched,"blocking")==0)o.cuda_sched=4;
+        }
         if(o.deferred)o.early=true;
         if(o.joint)o.tune=true;
         return o;

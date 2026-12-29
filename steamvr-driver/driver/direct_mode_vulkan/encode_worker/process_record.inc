@@ -68,7 +68,9 @@
     const VkCommandBuffer saved_cmd_buf = cmd_buf_;
     cmd_buf_ = active_cmd;
     struct CmdRestore { VkCommandBuffer& dst; VkCommandBuffer orig; ~CmdRestore() { dst = orig; } } cmd_restore{cmd_buf_, saved_cmd_buf};
-    if(timestamp_pool_) {
+    const bool sample_ts = timestamp_pool_ && !use_dmabuf_sync &&
+        (tuning || adapt_frame || ((ts_frame_counter_++ & 15u) == 0u));
+    if(sample_ts) {
         pfn_reset_query_pool_cmd_(cmd_buf_,timestamp_pool_,0,4);
         pfn_write_timestamp_(cmd_buf_,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,timestamp_pool_,0);
     }
@@ -116,18 +118,25 @@
         to_src[i].image = unique_imgs[i];
         to_src[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     }
+    const bool need_nvenc_buf_acquire = use_nvenc && !use_fused && nvenc_external_owned_[0];
+    VkBufferMemoryBarrier nvenc_acquire{};
+    VkPipelineStageFlags acq_dst_stage = work_stage;
+    uint32_t acq_buf_count = 0;
+    if (need_nvenc_buf_acquire) {
+        nvenc_acquire.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        nvenc_acquire.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        nvenc_acquire.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+        nvenc_acquire.dstQueueFamilyIndex = queue_family_;
+        nvenc_acquire.buffer = nvenc_export_buf_;
+        nvenc_acquire.size = VK_WHOLE_SIZE;
+        acq_dst_stage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+        acq_buf_count = 1;
+    }
     pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                     work_stage, 0, 0, nullptr, 0, nullptr, barrier_count, to_src);
+                     acq_dst_stage, 0, 0, nullptr, acq_buf_count,
+                     acq_buf_count ? &nvenc_acquire : nullptr, barrier_count, to_src);
 
     uint32_t out_shm_format = 1u; // RGBA8
-    if(use_nvenc && !use_fused && nvenc_external_owned_[0]) {
-        VkBufferMemoryBarrier acquire{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-        acquire.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
-        acquire.srcQueueFamilyIndex=VK_QUEUE_FAMILY_EXTERNAL;acquire.dstQueueFamilyIndex=queue_family_;
-        acquire.buffer=nvenc_export_buf_;acquire.size=VK_WHOLE_SIZE;
-        pfn_cmd_barrier_(cmd_buf_,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
-            0,0,nullptr,1,&acquire,0,nullptr);
-    }
     if (use_fused) {
         const VkBuffer target_buf = (use_dmabuf && dmabuf_is_nv12) ? dmabuf_nv12_bufs_[dmabuf_slot] : fused_buffer;
         const unsigned target_slot = (use_dmabuf && dmabuf_is_nv12) ? dmabuf_slot : encode_slot;
@@ -199,7 +208,7 @@
             pfn_update_desc_(device_, write_count, writes, 0, nullptr);
             fused_desc_writes_ += write_count;
         }
-        if (timestamp_pool_) pfn_write_timestamp_(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, timestamp_pool_, 2);
+        if (sample_ts) pfn_write_timestamp_(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, timestamp_pool_, 2);
 
         StreamNv12Push pcs[2]{};
         bool need_lut[2]{};
@@ -286,7 +295,7 @@
                 0, sizeof(pcs[eye]), &pcs[eye]);
             pfn_cmd_dispatch_(cmd_buf_, sample_gx, sample_gy, 1);
         }
-        if(timestamp_pool_)pfn_write_timestamp_(cmd_buf_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,timestamp_pool_,3);
+        if(sample_ts)pfn_write_timestamp_(cmd_buf_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,timestamp_pool_,3);
         VkBufferMemoryBarrier release{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
         release.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         release.srcQueueFamilyIndex = queue_family_;

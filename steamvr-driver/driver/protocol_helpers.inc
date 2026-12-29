@@ -297,14 +297,17 @@ constexpr uint32_t kBtnGripClick = 1u << 9;
 constexpr uint32_t kBtnMenuClick = 1u << 12;
 constexpr uint32_t kBtnThumbrestTouch = 1u << 13;
 
-std::string GetDataDir() {
-    const char* home = std::getenv("HOME");
-    if (!home) home = "/tmp";
-    std::string base = std::string(home) + "/.local/share/pico-connect-linux";
-    ::mkdir((std::string(home) + "/.local").c_str(), 0755);
-    ::mkdir((std::string(home) + "/.local/share").c_str(), 0755);
-    ::mkdir(base.c_str(), 0755);
-    return base;
+const std::string& GetDataDir() {
+    static const std::string dir = []() -> std::string {
+        const char* home = std::getenv("HOME");
+        if (!home) home = "/tmp";
+        std::string base = std::string(home) + "/.local/share/pico-connect-linux";
+        ::mkdir((std::string(home) + "/.local").c_str(), 0755);
+        ::mkdir((std::string(home) + "/.local/share").c_str(), 0755);
+        ::mkdir(base.c_str(), 0755);
+        return base;
+    }();
+    return dir;
 }
 
 std::string GetBridgeSocketPath() { return GetDataDir() + "/vr-bridge.sock"; }
@@ -329,7 +332,11 @@ bool SteamVrEyeTrackingEnabled() {
 // `stream-live-gaze` file (written by the GUI / CLI) holds 0. The file is re-read at most once a
 // second, so switching it needs no SteamVR restart.
 bool StreamLiveGazeEnabled() {
-    if (const char* env = std::getenv("PICO_STREAM_LIVE_GAZE")) return env[0] != '0';
+    static const int env_override = []() -> int {
+        const char* env = std::getenv("PICO_STREAM_LIVE_GAZE");
+        return env ? (env[0] != '0' ? 1 : 0) : -1;
+    }();
+    if (env_override >= 0) return env_override != 0;
     static std::atomic<int64_t> next_check_ns{0};
     static std::atomic<bool> enabled{true};
     const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(

@@ -2,9 +2,10 @@
 // Included at the bottom of direct_mode_vulkan.inc inside the anonymous namespace.
 
 void LinuxDirectModeVulkan::CollectCaptureProfileLocked(const pico_nv12::AxisKey* axis_pending,const bool* axis_generated,
-                                bool use_fused,bool tuning,bool adapt_frame,unsigned variant_mask) {
+                                bool use_fused,bool tuning,bool adapt_frame,unsigned variant_mask,
+                                bool sample_ts) {
     for(unsigned eye=0;eye<2;++eye)if(axis_generated[eye])fused_axis_keys_[eye]=axis_pending[eye];
-    if(timestamp_pool_) {
+    if(sample_ts && timestamp_pool_) {
         uint64_t ticks[4]{};
         const uint32_t count=use_fused?4u:2u;
         if(pfn_get_query_results_(device_,timestamp_pool_,0,count,count*sizeof(uint64_t),ticks,sizeof(uint64_t),
@@ -63,7 +64,7 @@ bool LinuxDirectModeVulkan::RetireCaptureFenceLocked(uint64_t timeout) {
             ++deferred_capture_samples_;
             deferred_capture_us_sum_+=static_cast<uint64_t>(std::max<int64_t>(0,
                 std::chrono::duration_cast<std::chrono::microseconds>(deferred_retire_time_-p.submitted).count()));
-            CollectCaptureProfileLocked(p.axis,p.generated,true,p.tuning,p.adapt,p.mask);
+            CollectCaptureProfileLocked(p.axis,p.generated,true,p.tuning,p.adapt,p.mask,p.sample_ts);
         }
         deferred_profile_pending_=false;
     }

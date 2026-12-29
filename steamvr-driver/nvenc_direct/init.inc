@@ -10,7 +10,7 @@ inline bool DirectStereoNvenc::Init(
     NV_ENC_BUFFER_FORMAT packed,
     bool desktop_10bit, uint32_t desktop_quality_tier,
     int desktop_cuda_sched, int desktop_io_streams,
-    int desktop_intra_refresh) {
+    int desktop_intra_refresh, int vr_cuda_sched) {
     Shutdown();
     desktop_rgb_ = packed;
     if (packed && ((packed != NV_ENC_BUFFER_FORMAT_ARGB && packed != NV_ENC_BUFFER_FORMAT_ABGR) ||
@@ -67,10 +67,8 @@ inline bool DirectStereoNvenc::Init(
 
     if (!has_uuid || !matched_uuid) return fail("Vulkan/CUDA GPU UUID mismatch");
 
-    // Explicit CUDA driver scheduling policy for mobile NVIDIA desktops.
-    // Default BLOCKING_SYNC avoids busy-polling CPU burn (~80% -> ~29% CPU
-    // in multi-display streaming); set PICO_DESKTOP_CUDA_SCHED=auto|spin|yield
-    // to override. VR is not affected.
+    // Explicit CUDA driver scheduling policy. Desktop defaults to BLOCKING_SYNC;
+    // VR defaults to CU_CTX_SCHED_AUTO unless caller or PICO_VR_CUDA_SCHED overrides.
     unsigned int ctx_flags = 0;
     if (desktop_pitch_) {
         if (desktop_cuda_sched == 0 || desktop_cuda_sched == 1 ||
@@ -84,6 +82,14 @@ inline bool DirectStereoNvenc::Init(
             else if (sched && std::strcmp(sched, "yield") == 0) ctx_flags = 2; // CU_CTX_SCHED_YIELD
             else if (sched && std::strcmp(sched, "blocking") == 0) ctx_flags = 4; // CU_CTX_SCHED_BLOCKING_SYNC
         }
+    } else if (vr_cuda_sched == 0 || vr_cuda_sched == 1 ||
+               vr_cuda_sched == 2 || vr_cuda_sched == 4) {
+        ctx_flags = static_cast<unsigned int>(vr_cuda_sched);
+    } else if (const char* sched = std::getenv("PICO_VR_CUDA_SCHED")) {
+        if (std::strcmp(sched, "auto") == 0) ctx_flags = 0;
+        else if (std::strcmp(sched, "spin") == 0) ctx_flags = 1;
+        else if (std::strcmp(sched, "yield") == 0) ctx_flags = 2;
+        else if (std::strcmp(sched, "blocking") == 0) ctx_flags = 4;
     }
     if (pfn_cu_ctx_create_(&cu_ctx_, ctx_flags, chosen_dev) != CUDA_SUCCESS || !cu_ctx_) {
         return fail("cuCtxCreate_v2 failed");
@@ -471,7 +477,7 @@ inline bool DirectStereoNvenc::InitEyeSession(
             enc_cfg.encodeCodecConfig.h264Config.sliceMode = 3;
             enc_cfg.encodeCodecConfig.h264Config.sliceModeData = want_slices;
         }
-        if (desktop_pitch_) enc_cfg.encodeCodecConfig.h264Config.enableFillerDataInsertion = 0;
+        enc_cfg.encodeCodecConfig.h264Config.enableFillerDataInsertion = 0;
         enc_cfg.encodeCodecConfig.h264Config.chromaFormatIDC = 1; // YUV 4:2:0
         enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.colourDescriptionPresentFlag = 1;
         enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
@@ -493,7 +499,7 @@ inline bool DirectStereoNvenc::InitEyeSession(
             enc_cfg.encodeCodecConfig.hevcConfig.sliceMode = 3;
             enc_cfg.encodeCodecConfig.hevcConfig.sliceModeData = want_slices;
         }
-        if (desktop_pitch_) enc_cfg.encodeCodecConfig.hevcConfig.enableFillerDataInsertion = 0;
+        enc_cfg.encodeCodecConfig.hevcConfig.enableFillerDataInsertion = 0;
         enc_cfg.encodeCodecConfig.hevcConfig.chromaFormatIDC = 1; // YUV 4:2:0
         enc_cfg.encodeCodecConfig.hevcConfig.pixelBitDepthMinus8 = desktop_10bit_ ? 2 : 0;
         enc_cfg.encodeCodecConfig.hevcConfig.hevcVUIParameters.colourDescriptionPresentFlag = 1;
@@ -514,8 +520,8 @@ inline bool DirectStereoNvenc::InitEyeSession(
         enc_cfg.encodeCodecConfig.av1Config.chromaFormatIDC = 1;
         enc_cfg.encodeCodecConfig.av1Config.inputPixelBitDepthMinus8 = desktop_10bit_ ? 2 : 0;
         enc_cfg.encodeCodecConfig.av1Config.pixelBitDepthMinus8 = desktop_10bit_ ? 2 : 0;
+        enc_cfg.encodeCodecConfig.av1Config.enableBitstreamPadding = 0;
         if (desktop_pitch_) {
-            enc_cfg.encodeCodecConfig.av1Config.enableBitstreamPadding = 0;
             enc_cfg.encodeCodecConfig.av1Config.colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
             enc_cfg.encodeCodecConfig.av1Config.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
             enc_cfg.encodeCodecConfig.av1Config.matrixCoefficients = NV_ENC_VUI_MATRIX_COEFFS_BT709;

@@ -193,9 +193,14 @@ public:
             const char* env = std::getenv("PICO_DP_USE_VEL");
             return env && env[0] == '1';
         }();
-        const float* hmd_lin = (pkt.dp_mode > 0 && kDpUseVel) ? pkt.hmd_lin_vel : nullptr;
-        const float* hmd_ang = (pkt.dp_mode > 0 && kDpUseVel) ? pkt.hmd_ang_vel : nullptr;
-        vr::DriverPose_t p = MakePose(valid_hmd_quat, pkt.hmd_pos, pkt.hmd_rot, hmd_lin, hmd_ang);
+        const bool is_dup_pose = has_hmd_pose_ && valid_hmd_quat && pkt.timestamp_ns != 0 &&
+                                 pkt.timestamp_ns == last_hmd_ts_ns_;
+        vr::DriverPose_t p{};
+        if (!is_dup_pose) {
+            const float* hmd_lin = (pkt.dp_mode > 0 && kDpUseVel) ? pkt.hmd_lin_vel : nullptr;
+            const float* hmd_ang = (pkt.dp_mode > 0 && kDpUseVel) ? pkt.hmd_ang_vel : nullptr;
+            p = MakePose(valid_hmd_quat, pkt.hmd_pos, pkt.hmd_rot, hmd_lin, hmd_ang);
+        }
         bool ipd_changed = false;
         float new_ipd = last_ipd_;
         bool fps_changed = false;
@@ -224,7 +229,9 @@ public:
         };
         {
             std::lock_guard<std::mutex> lk(mu_);
-            pose_ = p;
+            if (!is_dup_pose) {
+                pose_ = p;
+            }
             if (pkt.dp_mode != last_dp_mode_) {
                 last_dp_mode_ = pkt.dp_mode;
                 dp_mode_changed = true;
