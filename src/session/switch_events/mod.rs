@@ -29,74 +29,62 @@ pub(super) use require_control;
 
 impl PeerSession {
     pub(super) async fn handle_switch_channel(&mut self, channel: u8, payload: Bytes) -> anyhow::Result<()> {
-        let mut em = std::mem::take(&mut self.decode_scratch.switch_event);
         // Official PICO Connect v20.6.7 `SwitchConnectionManager::NotifyReceiveData` carries
         // RAW serialized `ps_rpc::EventMessage` directly in the switch channel payload (protobuf
         // field tags 0x08 / 0x12 / 0x1A; no `ps_rpc::Rpc` 0x20C9 / 0x30 / 0x40 framing).
-        if matches!(payload.first(), Some(0x08 | 0x12 | 0x1A)) {
-            em.clear();
-            if em.merge(payload.as_ref()).is_ok()
-                && !em.event_type.is_empty()
-                && em
-                    .event_type
-                    .iter()
-                    .all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'_')
-            {
-                debug!(
-                    channel,
-                    event_type = %String::from_utf8_lossy(&em.event_type),
-                    len = em.contents.len(),
-                    "{}", crate::i18n::tr("received raw EventMessage on PICOConnect switch channel", "在 PICOConnect Switch 通道收到原始 EventMessage")
-                );
-                let res = self.handle_pico_connect_event_ref(&em, None, channel).await;
-                self.decode_scratch.switch_event = em;
-                return res;
-            }
-            em.clear();
+        // CRITICAL: keep trying this BEFORE `decode_rpc_borrowed(&payload)` because `0x12`/`0x1A`
+        // share high nibble `1` with `Raw`.
+        if matches!(payload.first(), Some(0x08 | 0x12 | 0x1A))
+            && let Ok(em) = decode_event_message_borrowed(&payload)
+            && !em.event_type.is_empty()
+            && em
+                .event_type
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'_')
+        {
+            debug!(
+                channel,
+                event_type = %String::from_utf8_lossy(em.event_type),
+                len = em.contents.len(),
+                "{}", crate::i18n::tr("received raw EventMessage on PICOConnect switch channel", "在 PICOConnect Switch 通道收到原始 EventMessage")
+            );
+            return self.handle_pico_connect_event_borrowed(em, None, channel).await;
         }
 
         // Fallback for legacy/test EventServer-framed switch packets (`0x20C9` / 0x30 / 0x40).
-        let rpc = match decode_rpc(payload) {
-            Ok(rpc) => rpc,
-            Err(e) => {
-                self.decode_scratch.switch_event = em;
-                return Err(e.into());
+        match decode_rpc_borrowed(&payload)? {
+            BorrowedRpcMessage::Notify { cmd_id, body } if cmd_id == event_cmd::NOTIFY_EVENT => {
+                let em = decode_event_message_borrowed(body)?;
+                self.handle_pico_connect_event_borrowed(em, None, channel).await
             }
-        };
-        let res = match rpc {
-            RpcMessage::Notify { cmd_id, body } if cmd_id == event_cmd::NOTIFY_EVENT => {
-                em.clear();
-                match em.merge(body.as_ref()) {
-                    Ok(()) => self.handle_pico_connect_event_ref(&em, None, channel).await,
-                    Err(e) => Err(e.into()),
-                }
+            BorrowedRpcMessage::Request {
+                cmd_id,
+                request_id,
+                body,
+            } if cmd_id == event_cmd::REQUEST_EVENT => {
+                let em = decode_event_message_borrowed(body)?;
+                self.handle_pico_connect_event_borrowed(em, Some(request_id), channel)
+                    .await
             }
-            RpcMessage::Request(req) if req.cmd_id == event_cmd::REQUEST_EVENT => {
-                em.clear();
-                match em.merge(req.body.as_slice()) {
-                    Ok(()) => {
-                        self.handle_pico_connect_event_ref(&em, Some(req.request_id), channel)
-                            .await
-                    }
-                    Err(e) => Err(e.into()),
-                }
-            }
-            RpcMessage::Response(resp) => {
+            BorrowedRpcMessage::Response {
+                request_id,
+                error_code,
+                body,
+            } => {
                 trace!(
-                    req_id = resp.request_id,
-                    err = resp.error_code,
+                    req_id = request_id,
+                    err = error_code,
                     "{}", crate::i18n::tr("switch RPC response", "Switch 通道 RPC 响应")
                 );
-                em.clear();
-                if em.merge(resp.body.as_slice()).is_ok() && !em.event_type.is_empty() {
-                    let _ = self.handle_pico_connect_event_ref(&em, None, channel).await;
+                if let Ok(em) = decode_event_message_borrowed(body)
+                    && !em.event_type.is_empty()
+                {
+                    let _ = self.handle_pico_connect_event_borrowed(em, None, channel).await;
                 }
                 Ok(())
             }
             _ => Ok(()),
-        };
-        self.decode_scratch.switch_event = em;
-        res
+        }
     }
 
     pub(super) async fn reply_event<M: Message>(
@@ -113,7 +101,7 @@ impl PeerSession {
             // Official `SwitchConnectionManager::SendToConnection`: send RAW `EventMessage`
             // on the remote switch channel (or fallback to `channel` when not set).
             let tx_ch = self.remote_switch_channel.unwrap_or(channel);
-            let wire = encode_event_message(event_type, msg);
+            let wire = encode_event_message_into(&mut self.tx_slab, event_type, msg);
             self.sender.send(tx_ch, wire).await
         }
     }
@@ -134,10 +122,28 @@ impl PeerSession {
         reply_req_id: Option<u32>,
         channel: u8,
     ) -> anyhow::Result<()> {
-        let raw_etype = String::from_utf8_lossy(&em.event_type);
+        self.handle_pico_connect_event_borrowed(
+            BorrowedEventMessage {
+                event_id: em.event_id,
+                event_type: &em.event_type,
+                contents: &em.contents,
+            },
+            reply_req_id,
+            channel,
+        )
+        .await
+    }
+
+    pub(super) async fn handle_pico_connect_event_borrowed(
+        &mut self,
+        em: BorrowedEventMessage<'_>,
+        reply_req_id: Option<u32>,
+        channel: u8,
+    ) -> anyhow::Result<()> {
+        let raw_etype = String::from_utf8_lossy(em.event_type);
         let etype = raw_etype.rsplit('.').next().unwrap_or(raw_etype.as_ref());
         let result = self
-            .dispatch_switch_event(etype, em, reply_req_id, channel)
+            .dispatch_switch_event_contents(etype, em.contents, reply_req_id, channel)
             .await;
         // Also release on failed startup or a resize that removed the last stream.
         self.release_idle_desktop();
@@ -154,10 +160,22 @@ impl PeerSession {
         result
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) async fn dispatch_switch_event(
         &mut self,
         etype: &str,
         em: &EventMessage,
+        reply_req_id: Option<u32>,
+        channel: u8,
+    ) -> anyhow::Result<()> {
+        self.dispatch_switch_event_contents(etype, &em.contents, reply_req_id, channel)
+            .await
+    }
+
+    pub(super) async fn dispatch_switch_event_contents(
+        &mut self,
+        etype: &str,
+        contents: &[u8],
         reply_req_id: Option<u32>,
         channel: u8,
     ) -> anyhow::Result<()> {
@@ -195,7 +213,7 @@ impl PeerSession {
             event_types::APPLY_CONNECT_PERMISSION_REQ
             | event_types::CONNECT_TO_EXTERNAL_DEVICE_REQ
             | event_types::DISCONNECT_FROM_PEER_DEVICE_REQ => {
-                self.handle_handshake_switch_event(etype, em, reply_req_id, channel)
+                self.handle_handshake_switch_event(etype, contents, reply_req_id, channel)
                     .await?;
             }
             event_types::START_DISPLAY_DETECT_REQ
@@ -208,7 +226,7 @@ impl PeerSession {
             | event_types::CHANGE_DISPLAY_STREAMING_PARAM_REQ
             | event_types::STOP_DISPLAY_STREAMING_REQ
             | event_types::SET_PRIVACY_MODE_REQ => {
-                self.handle_desktop_switch_event(etype, em, reply_req_id, channel)
+                self.handle_desktop_switch_event(etype, contents, reply_req_id, channel)
                     .await?;
             }
             event_types::MOTION_EVENT
@@ -223,7 +241,7 @@ impl PeerSession {
             | event_types::PCH_ACTIVE
             | event_types::PCH_REQUEST
             | event_types::PCH_WINDOW_MAP => {
-                self.handle_input_pch_switch_event(etype, em).await?;
+                self.handle_input_pch_switch_event(etype, contents).await?;
             }
             event_types::OPERATE_GAME_ENV_CHECK
             | event_types::GET_STEAMVR_STATE_REQ
@@ -235,7 +253,7 @@ impl PeerSession {
             | event_types::STOP_STEAMVR_STREAMING_REQ
             | event_types::CHANGE_FRAME_RATE
             | event_types::CHANGE_HALF_FRAME_RATE_FLAG => {
-                self.handle_steamvr_switch_event(etype, em, reply_req_id, channel)
+                self.handle_steamvr_switch_event(etype, contents, reply_req_id, channel)
                     .await?;
             }
             event_types::SET_STREAMING_SESSION_PARAM_RESP
@@ -258,10 +276,10 @@ impl PeerSession {
             | event_types::CONTROLLER_BUTTON
             | event_types::CHANGE_AUDIO_PAUSE_STATE
             | event_types::CHANGE_AUDIO_STREAM_PARAM => {
-                self.handle_telemetry_switch_event(etype, em).await?;
+                self.handle_telemetry_switch_event(etype, contents).await?;
             }
             other => {
-                debug!(event_type = %other, len = em.contents.len(), "{}", crate::i18n::tr("unhandled PICOConnect switch event", "未处理的 PICOConnect 开关事件"));
+                debug!(event_type = %other, len = contents.len(), "{}", crate::i18n::tr("unhandled PICOConnect switch event", "未处理的 PICOConnect 开关事件"));
             }
         }
         Ok(())

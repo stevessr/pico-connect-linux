@@ -4,14 +4,14 @@ impl PeerSession {
     pub(super) async fn handle_desktop_switch_event(
         &mut self,
         etype: &str,
-        em: &EventMessage,
+        contents: &[u8],
         reply_req_id: Option<u32>,
         channel: u8,
     ) -> anyhow::Result<()> {
         match etype {
         // ======================== DESKTOP STREAMING ========================
         event_types::START_DISPLAY_DETECT_REQ => {
-            let req = StartDisplayDetectRequest::decode(em.contents.as_slice())?;
+            let req = StartDisplayDetectRequest::decode(contents)?;
             // `kscreen-doctor -j` normally answers in ~20 ms, but while KWin is handling the
             // PICO DP-1 hotplug/modeset of a 00cb -> 00c5 mode switch it can block for 4-5 s.
             // The HMD gives up waiting for StartDisplayDetectResponse (black screen, no
@@ -83,7 +83,7 @@ impl PeerSession {
             }
         }
         event_types::STOP_DISPLAY_DETECT_REQ => {
-            let req = StopDisplayDetectRequest::decode(em.contents.as_slice())?;
+            let req = StopDisplayDetectRequest::decode(contents)?;
             let resp = StopDisplayDetectResponse {
                 request_id: req.request_id,
                 result: ok_result(),
@@ -97,7 +97,7 @@ impl PeerSession {
             .await?;
         }
         event_types::LAUNCH_DISPLAY_REQ => {
-            let req = LaunchDisplayRequest::decode(em.contents.as_slice())?;
+            let req = LaunchDisplayRequest::decode(contents)?;
             let dinfo = self
                 .displays
                 .iter()
@@ -118,7 +118,7 @@ impl PeerSession {
             .await?;
         }
         event_types::ADD_VIRTUAL_DISPLAY_REQ => {
-            let req = AddVirtualDisplayRequest::decode(em.contents.as_slice())?;
+            let req = AddVirtualDisplayRequest::decode(contents)?;
             super::require_control!(self, reply_req_id, channel, Desktop, req, ADD_VIRTUAL_DISPLAY_RESP, AddVirtualDisplayResponse);
             let fps = req.frame_rate.max(60) as u32;
             let needs_dialog = self.vdisp_mgr.needs_dialog();
@@ -150,7 +150,7 @@ impl PeerSession {
             });
         }
         event_types::CLOSE_DISPLAY_REQ => {
-            let req = CloseDisplayRequest::decode(em.contents.as_slice())?;
+            let req = CloseDisplayRequest::decode(contents)?;
             super::require_control!(self, reply_req_id, channel, Desktop, req, CLOSE_DISPLAY_RESP, CloseDisplayResponse);
             let previous = self.displays_for_hmd(&self.displays);
             let mut closed_ids = Vec::new();
@@ -191,7 +191,7 @@ impl PeerSession {
             }
         }
         event_types::SET_DISPLAY_RESOLUTION_REQ => {
-            let req = SetDisplayResolutionRequest::decode(em.contents.as_slice())?;
+            let req = SetDisplayResolutionRequest::decode(contents)?;
             super::require_control!(self, reply_req_id, channel, Desktop, req, SET_DISPLAY_RESOLUTION_RESP, SetDisplayResolutionResponse);
             let resp = self.handle_set_display_resolution(req).await;
             self.reply_event(
@@ -203,7 +203,7 @@ impl PeerSession {
             .await?;
         }
         event_types::START_DISPLAY_STREAMING_REQ => {
-            let req = StartDisplayStreamingRequest::decode(em.contents.as_slice())?;
+            let req = StartDisplayStreamingRequest::decode(contents)?;
             super::require_control!(self, reply_req_id, channel, Desktop, req, START_DISPLAY_STREAMING_RESP, StartDisplayStreamingResponse);
             info!(
                 streams = req.streaming_params.len(),
@@ -233,7 +233,7 @@ impl PeerSession {
             }
         }
         event_types::CHANGE_DISPLAY_STREAMING_PARAM_REQ => {
-            let req = ChangeDisplayStreamingParamRequest::decode(em.contents.as_slice())?;
+            let req = ChangeDisplayStreamingParamRequest::decode(contents)?;
             super::require_control!(self, reply_req_id, channel, Desktop, req, CHANGE_DISPLAY_STREAMING_PARAM_RESP, ChangeDisplayStreamingParamResponse);
             debug!(
                 streams = req.streaming_params.len(),
@@ -270,7 +270,7 @@ impl PeerSession {
             .await?;
         }
         event_types::STOP_DISPLAY_STREAMING_REQ => {
-            let req = StopDisplayStreamingRequest::decode(em.contents.as_slice())?;
+            let req = StopDisplayStreamingRequest::decode(contents)?;
             super::require_control!(self, reply_req_id, channel, Desktop, req, STOP_DISPLAY_STREAMING_RESP, StopDisplayStreamingResponse);
             info!(
                 stop_all = req.stop_all_flag,
@@ -349,7 +349,7 @@ impl PeerSession {
             .await?;
         }
         event_types::SET_PRIVACY_MODE_REQ => {
-            let req = SetPrivacyModeRequest::decode(em.contents.as_slice())?;
+            let req = SetPrivacyModeRequest::decode(contents)?;
             let resp = SetPrivacyModeResponse {
                 request_id: req.request_id,
                 result: err_result(-1, "Privacy mode is not implemented on this capture backend"),

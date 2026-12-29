@@ -361,7 +361,7 @@ async fn decode_scratch_reuses_buffers_across_high_rate_events() {
         ..Default::default()
     });
 
-    // Warm up and verify switch_event + motion_event scratch reuse.
+    // Warm up and verify motion_event scratch reuse (EventMessage itself is borrowed zero-copy).
     let motion_wire = |x: f32, disp: &str| {
         let ev = MotionEvent {
             display_id: disp.into(),
@@ -373,12 +373,8 @@ async fn decode_scratch_reuses_buffers_across_high_rate_events() {
         Bytes::from(make_event_message(event_types::MOTION_EVENT, &ev).encode_to_vec())
     };
     session.handle_switch_channel(1, motion_wire(0.1, "display-01")).await.unwrap();
-    let sw_etype_ptr = session.decode_scratch.switch_event.event_type.as_ptr();
-    let sw_contents_ptr = session.decode_scratch.switch_event.contents.as_ptr();
     let motion_disp_ptr = session.decode_scratch.motion_event.display_id.as_ptr();
     session.handle_switch_channel(1, motion_wire(0.2, "display-02")).await.unwrap();
-    assert_eq!(session.decode_scratch.switch_event.event_type.as_ptr(), sw_etype_ptr);
-    assert_eq!(session.decode_scratch.switch_event.contents.as_ptr(), sw_contents_ptr);
     assert_eq!(session.decode_scratch.motion_event.display_id.as_ptr(), motion_disp_ptr);
 
     // Warm up and verify VR face/hand/body/motion-tracker scratch reuse.
@@ -530,4 +526,53 @@ async fn decode_scratch_reuses_buffers_across_high_rate_events() {
     assert_eq!(status.read().unwrap().state_revision, rev_after_first);
     let tracker_pose = session.vr_hub.snapshot().motion_trackers.poses[&7];
     assert!((tracker_pose.pos[0] - 0.9).abs() < 1e-6);
+}
+
+#[test]
+fn only_relative_mouse_move_is_droppable() {
+    use crate::proto::ps_rpc::Vector;
+
+    let base_rel = InputDeviceEvent {
+        r#type: InputDeviceType::KInputDeviceMouse as i32,
+        keycode: 100,
+        down: false,
+        relative: Some(Vector { x: 4.0, y: -3.0, z: 0.0 }),
+        absolute: None,
+    };
+    assert!(is_droppable_relative_mouse_move(&base_rel));
+
+    // down == true is never droppable
+    let mut down = base_rel.clone();
+    down.down = true;
+    assert!(!is_droppable_relative_mouse_move(&down));
+
+    // absolute present is never droppable
+    let mut with_abs = base_rel.clone();
+    with_abs.absolute = Some(Vector { x: 0.5, y: 0.5, z: 0.0 });
+    assert!(!is_droppable_relative_mouse_move(&with_abs));
+
+    // missing relative is never droppable
+    let mut no_rel = base_rel.clone();
+    no_rel.relative = None;
+    assert!(!is_droppable_relative_mouse_move(&no_rel));
+
+    // mouse button / scroll (keycode != 100) are never droppable
+    for keycode in [0, 1, 2, 3, 4, 101] {
+        let mut ev = base_rel.clone();
+        ev.keycode = keycode;
+        assert!(!is_droppable_relative_mouse_move(&ev), "keycode={keycode}");
+    }
+
+    // keyboard / input reset types are never droppable
+    for ty in [
+        InputDeviceType::KInputDeviceNone as i32,
+        2,
+        3,
+        4,
+        5,
+    ] {
+        let mut ev = base_rel.clone();
+        ev.r#type = ty;
+        assert!(!is_droppable_relative_mouse_move(&ev), "type={ty}");
+    }
 }

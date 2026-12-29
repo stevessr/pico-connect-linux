@@ -24,7 +24,7 @@ static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 const TCP_REGISTRATION_GRACE: Duration = Duration::from_millis(150);
 const TCP_SWITCH_TIMEOUT: Duration = Duration::from_secs(5);
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use prost::Message;
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, info, trace, warn};
@@ -98,7 +98,8 @@ use crate::proto::ps_rpc::{
 };
 use crate::proto::{err_result, event_types, make_event_message, ok_result};
 use crate::rpc::wire::{
-    RpcMessage, decode_rpc, encode_event_message, encode_notify_event_message,
+    BorrowedEventMessage, BorrowedRpcMessage, RPC_TX_SLAB_BYTES, decode_event_message_borrowed,
+    decode_rpc_borrowed, encode_event_message_into, encode_notify_event_message_into,
     encode_request_proto, encode_response_event_message, encode_response_proto, event_cmd,
     streaming_cmd,
 };
@@ -242,17 +243,24 @@ impl<'a> ChannelRoleEntry<'a> {
 
 #[derive(Default)]
 pub(super) struct EventDecodeScratch {
-    vr_event: EventMessage,
     vr_pose: DevicePoseEvent,
     vr_view_locations: ViewLocationsEvent,
     vr_face: FacialSimulationDataEvent,
     vr_hand: HandJointLocationsEvent,
     vr_body: BodyJointLocationsEvent,
     vr_motion_tracker: crate::proto::ps_rpc::LocateMotionTrackerData,
-    switch_event: EventMessage,
     motion_event: MotionEvent,
     multi_motion_event: MultiMotionEvent,
     touch_event: MultipleTouchEvent,
+}
+
+#[inline]
+pub(super) fn is_droppable_relative_mouse_move(ev: &InputDeviceEvent) -> bool {
+    ev.r#type == InputDeviceType::KInputDeviceMouse as i32
+        && ev.keycode == 100
+        && !ev.down
+        && ev.relative.is_some()
+        && ev.absolute.is_none()
 }
 
 /// Manages a single connected PICO XR headset over TCP or USB.
@@ -346,6 +354,7 @@ pub struct PeerSession {
     audio_paused: Arc<AtomicBool>,
     cursor_observer: Option<CursorStyleObserver>,
     decode_scratch: EventDecodeScratch,
+    tx_slab: BytesMut,
     last_motion_tracker_ui_at: Option<Instant>,
     /// Remote TX channel handles keyed by `stream_id`, updated when `SetStreamingSessionParamResponse`
     /// returns the HMD's allocated remote RX channel numbers.

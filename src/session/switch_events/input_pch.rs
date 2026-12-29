@@ -4,14 +4,14 @@ impl PeerSession {
     pub(super) async fn handle_input_pch_switch_event(
         &mut self,
         etype: &str,
-        em: &EventMessage,
+        contents: &[u8],
     ) -> anyhow::Result<()> {
         match etype {
         // ======================== DESKTOP INPUT EVENTS ========================
         event_types::MOTION_EVENT => {
             let mut ev = std::mem::take(&mut self.decode_scratch.motion_event);
             ev.clear();
-            if ev.merge(em.contents.as_slice()).is_ok() {
+            if ev.merge(contents).is_ok() {
                 if self.pch_requested_by_pc {
                     // Never inject into PC /dev/uinput while InputCapture is active (would echo back into EIS!).
                     // Instead, detect when the HMD cursor leaves a PC window and later moves back onto one,
@@ -50,7 +50,7 @@ impl PeerSession {
                 if self
                     .decode_scratch
                     .multi_motion_event
-                    .merge(em.contents.as_slice())
+                    .merge(contents)
                     .is_ok()
                 {
                     self.input
@@ -64,7 +64,7 @@ impl PeerSession {
                 if self
                     .decode_scratch
                     .touch_event
-                    .merge(em.contents.as_slice())
+                    .merge(contents)
                     .is_ok()
                 {
                     self.input.handle_touch(&self.decode_scratch.touch_event);
@@ -72,7 +72,7 @@ impl PeerSession {
             }
         }
         event_types::TOGGLE_VIRTUAL_KEYBOARD => {
-            if let Ok(ev) = crate::proto::ps_rpc::pico_connect::ToggleVirtualKeyboardEvent::decode(em.contents.as_slice())
+            if let Ok(ev) = crate::proto::ps_rpc::pico_connect::ToggleVirtualKeyboardEvent::decode(contents)
                 && ev.state == 1 && self.app_connected && !self.active_desktop.is_empty() && !self.pch_requested_by_pc && !self.pch_keyboard_releasing
             {
                 self.input.release_headset_keys();
@@ -83,12 +83,12 @@ impl PeerSession {
             }
         }
         event_types::INPUT_DEVICE_EVENT => {
-            if let Ok(ev) = InputDeviceEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = InputDeviceEvent::decode(contents) {
                 self.route_headset_input_device(ev);
             }
         }
         event_types::XR_SHELL_INPUT_BUTTON => {
-            if let Ok(ev) = XrShellInputButtonEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = XrShellInputButtonEvent::decode(contents) {
                 debug!(
                     source_type = ev.source_type,
                     button_id = ev.button_id,
@@ -107,12 +107,12 @@ impl PeerSession {
         event_types::CLIPBOARD_UPDATE => {
             self.sync_clipboard();
             if let Some(bridge) = &mut self.clipboard {
-                bridge.receive(&em.contents);
+                bridge.receive(contents);
             }
         }
 
         event_types::CHANGE_DISPLAY_WINDOW_LAYOUT => {
-            if let Ok(ev) = ChangeDisplayWindowLayoutEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = ChangeDisplayWindowLayoutEvent::decode(contents) {
                 for wl in &ev.window_layouts {
                     if let Some(d) = self
                         .displays
@@ -155,13 +155,13 @@ impl PeerSession {
             }
         }
         event_types::PCH_ENABLE => {
-            if let Ok(ev) = PchEnableEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = PchEnableEvent::decode(contents) {
                 self.cfg.pch_enabled = ev.enable;
                 debug!(enable = ev.enable, "{}", crate::i18n::tr("HMD PCHEnableEvent", "收到头显 PCHEnableEvent"));
             }
         }
         event_types::PCH_ACTIVE => {
-            if let Ok(ev) = PchActiveEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = PchActiveEvent::decode(contents) {
                 debug!(
                     active = ev.active,
                     show_cursor = ev.show_cursor,
@@ -242,7 +242,7 @@ impl PeerSession {
             }
         }
         event_types::PCH_REQUEST => {
-            if let Ok(ev) = PchRequestEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = PchRequestEvent::decode(contents) {
                 if let Some(st) = &self.status
                     && let Ok(mut guard) = st.write()
                 {
@@ -260,7 +260,7 @@ impl PeerSession {
             }
         }
         event_types::PCH_WINDOW_MAP => {
-            if let Ok(ev) = PchWindowMapEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = PchWindowMapEvent::decode(contents) {
                 debug!(display = %ev.display_id, delete = ev.delete, "{}", crate::i18n::tr("HMD PCHWindowMapEvent", "收到头显 PCHWindowMapEvent"));
             }
         }

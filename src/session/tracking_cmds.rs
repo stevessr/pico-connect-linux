@@ -1,14 +1,15 @@
 use super::*;
 
 impl PeerSession {
-    pub(super) async fn send_haptic_event(&self, ev: &ControllerVibrationEvent) -> anyhow::Result<()> {
+    pub(super) async fn send_haptic_event(&mut self, ev: &ControllerVibrationEvent) -> anyhow::Result<()> {
         if let Some(ch) = self.vr_event_channel {
-            let wire = encode_notify_event_message(
+            let wire = encode_notify_event_message_into(
+                &mut self.tx_slab,
                 event_cmd::NOTIFY_EVENT,
                 event_types::CONTROLLER_VIBRATION,
                 ev,
             );
-            self.sender.send(ch, wire).await?;
+            let _ = self.sender.try_send_ctrl(ch, wire)?;
         }
         Ok(())
     }
@@ -207,8 +208,13 @@ impl PeerSession {
             TrackingControlCmd::ReleasePchCapture { .. } => {}
             TrackingControlCmd::SendPchInput(ev) => {
                 if self.uses_legacy_protocol() { return Ok(()); }
-                self.send_switch_notify(event_types::INPUT_DEVICE_EVENT, &ev)
-                    .await?;
+                if is_droppable_relative_mouse_move(&ev) {
+                    self.send_switch_notify_droppable(event_types::INPUT_DEVICE_EVENT, &ev)
+                        .await?;
+                } else {
+                    self.send_switch_notify(event_types::INPUT_DEVICE_EVENT, &ev)
+                        .await?;
+                }
             }
             TrackingControlCmd::UpdateDisplayLayout(displays) | TrackingControlCmd::RefreshDisplayList(displays) => {
                 self.reconcile_desktop_outputs(&displays);
@@ -658,12 +664,16 @@ impl PeerSession {
 
     /// Handle Channel 0 service events (`AllocateSwitchChannelEvent` / `ReleaseSwitchChannelEvent`).
     /// Returns `Ok(true)` if the peer just allocated its remote `"PICOConnect"` switch channel.
-    pub(super) fn handle_channel0_service_event(&mut self, em: &EventMessage) -> anyhow::Result<bool> {
-        let raw_etype = String::from_utf8_lossy(&em.event_type);
+    pub(super) fn handle_channel0_service_event_contents(
+        &mut self,
+        event_type: &[u8],
+        contents: &[u8],
+    ) -> anyhow::Result<bool> {
+        let raw_etype = String::from_utf8_lossy(event_type);
         let etype = raw_etype.rsplit('.').next().unwrap_or(raw_etype.as_ref());
         match etype {
             event_types::ALLOCATE_SWITCH_CHANNEL => {
-                let ev = AllocateSwitchChannelEvent::decode(em.contents.as_slice())?;
+                let ev = AllocateSwitchChannelEvent::decode(contents)?;
                 debug!(
                     switch_type = %ev.switch_type,
                     channel = ev.channel_id,
@@ -697,7 +707,7 @@ impl PeerSession {
                 }
             }
             event_types::RELEASE_SWITCH_CHANNEL => {
-                let ev = ReleaseSwitchChannelEvent::decode(em.contents.as_slice())?;
+                let ev = ReleaseSwitchChannelEvent::decode(contents)?;
                 debug!(
                     switch_type = %ev.switch_type,
                     channel = ev.channel_id,
@@ -728,8 +738,19 @@ impl PeerSession {
         payload: &M,
     ) -> anyhow::Result<()> {
         let ch = self.tx_switch_channel().await?;
-        let wire = encode_event_message(event_type, payload);
+        let wire = encode_event_message_into(&mut self.tx_slab, event_type, payload);
         self.sender.send(ch, wire).await
+    }
+
+    pub(super) async fn send_switch_notify_droppable<M: Message>(
+        &mut self,
+        event_type: &str,
+        payload: &M,
+    ) -> anyhow::Result<()> {
+        let ch = self.tx_switch_channel().await?;
+        let wire = encode_event_message_into(&mut self.tx_slab, event_type, payload);
+        let _ = self.sender.try_send_ctrl(ch, wire)?;
+        Ok(())
     }
 
     pub(super) async fn send_switch_request<M: Message>(
@@ -739,7 +760,7 @@ impl PeerSession {
     ) -> anyhow::Result<u32> {
         let ch = self.tx_switch_channel().await?;
         let req_id = self.alloc_req_id();
-        let wire = encode_event_message(event_type, payload);
+        let wire = encode_event_message_into(&mut self.tx_slab, event_type, payload);
         self.sender.send(ch, wire).await?;
         Ok(req_id)
     }

@@ -168,7 +168,11 @@ impl PeerSession {
                                     rel.x = rel.y;
                                     rel.y = 0.0;
                                 }
-                                let _ = self.send_switch_notify(event_types::INPUT_DEVICE_EVENT, &ev).await;
+                                if is_droppable_relative_mouse_move(&ev) {
+                                    let _ = self.send_switch_notify_droppable(event_types::INPUT_DEVICE_EVENT, &ev).await;
+                                } else {
+                                    let _ = self.send_switch_notify(event_types::INPUT_DEVICE_EVENT, &ev).await;
+                                }
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {

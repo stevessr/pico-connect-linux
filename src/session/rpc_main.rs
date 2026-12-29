@@ -37,11 +37,11 @@ impl PeerSession {
     }
 
     pub(super) async fn handle_main_rpc(&mut self, payload: Bytes) -> anyhow::Result<()> {
-        match decode_rpc(payload)? {
-            RpcMessage::Request(req) => {
-                match req.cmd_id {
+        match decode_rpc_borrowed(&payload)? {
+            BorrowedRpcMessage::Request { cmd_id, request_id, body } => {
+                match cmd_id {
                     streaming_cmd::CONNECT_PEER_SERVICE => {
-                        let c = ConnectPeerServiceReq::decode(req.body.as_slice())?;
+                        let c = ConnectPeerServiceReq::decode(body)?;
                         let is_other_pc = c.service_info.as_ref().is_some_and(|s| {
                             s.service_type
                                 == StreamingServiceType::KStreamingServiceMrExternal as i32
@@ -63,7 +63,7 @@ impl PeerSession {
                                 connection_id: self.connection_id.clone(),
                                 telemetry_trace_id: c.telemetry_trace_id,
                             };
-                            let wire = encode_response_proto(req.request_id, 0, &resp);
+                            let wire = encode_response_proto(request_id, 0, &resp);
                             let _ = self.sender.send(CHANNEL_RPC_MAIN, wire).await;
                             return Ok(());
                         }
@@ -99,12 +99,12 @@ impl PeerSession {
                             connection_id: self.connection_id.clone(),
                             telemetry_trace_id: c.telemetry_trace_id,
                         };
-                        let wire = encode_response_proto(req.request_id, 0, &resp);
+                        let wire = encode_response_proto(request_id, 0, &resp);
                         self.sender.send(CHANNEL_RPC_MAIN, wire).await?;
                         self.ensure_switch_channel_allocated().await?;
                     }
                     streaming_cmd::COMPATIBLE_CONNECT_PEER_SERVICE => {
-                        let c = CompatibleConnectPeerServiceReq::decode(req.body.as_slice())?;
+                        let c = CompatibleConnectPeerServiceReq::decode(body)?;
                         debug!(device_name = %c.device_name, "{}", crate::i18n::tr("HMD CompatibleConnectPeerServiceReq", "收到头显 CompatibleConnectPeerServiceReq"));
                         if !c.service_version.trim().is_empty() {
                             self.hmd_service_version = Some(c.service_version.trim().to_string());
@@ -127,19 +127,19 @@ impl PeerSession {
                             device_name: self.cfg.device_name.clone(),
                             device_os_type: self.cfg.device_os_type.clone(),
                         };
-                        let wire = encode_response_proto(req.request_id, 0, &resp);
+                        let wire = encode_response_proto(request_id, 0, &resp);
                         self.sender.send(CHANNEL_RPC_MAIN, wire).await?;
                         self.ensure_switch_channel_allocated().await?;
                     }
                     streaming_cmd::DISCONNECT_PEER_SERVICE => {
-                        let d = DisconnectPeerServiceReq::decode(req.body.as_slice())?;
+                        let d = DisconnectPeerServiceReq::decode(body)?;
                         debug!(reason = d.reason_code, "{}", crate::i18n::tr("HMD DisconnectPeerServiceReq", "收到头显 DisconnectPeerServiceReq"));
                         let resp = DisconnectPeerServiceResp {
                             result: ok_result(),
                             service_id: self.cfg.service_id.clone(),
                             connection_id: self.connection_id.clone(),
                         };
-                        let wire = encode_response_proto(req.request_id, 0, &resp);
+                        let wire = encode_response_proto(request_id, 0, &resp);
                         self.sender.send(CHANNEL_RPC_MAIN, wire).await?;
                         self.peer_connected = false;
                         self.app_connected = false;
@@ -149,11 +149,11 @@ impl PeerSession {
                         self.clear_connected_status();
                     }
                     streaming_cmd::KEEP_ALIVE => {
-                        let ka = KeepAliveReq::decode(req.body.as_slice())?;
+                        let ka = KeepAliveReq::decode(body)?;
                         if !self.peer_connected && self.sender.is_usb() {
                             debug!(
                                 peer = %self.sender.peer_addr(),
-                                req_id = req.request_id,
+                                req_id = request_id,
                                 hmd_service_id = %ka.service_id,
                                 hmd_conn_id = %ka.connection_id,
                                 hmd_ver = %ka.service_version,
@@ -181,12 +181,12 @@ impl PeerSession {
                             connection_id: self.connection_id.clone(),
                             service_version: self.local_service_version(),
                         };
-                        let wire = encode_response_proto(req.request_id, 0, &resp);
+                        let wire = encode_response_proto(request_id, 0, &resp);
                         self.sender.try_send_ctrl(CHANNEL_RPC_MAIN, wire)?;
                     }
                     streaming_cmd::CLOCK_SYNC => {
                         let t2 = now_us();
-                        let cs = ClockSyncReq::decode(req.body.as_slice())?;
+                        let cs = ClockSyncReq::decode(body)?;
                         let t3 = now_us();
                         let resp = ClockSyncResp {
                             sequence: cs.sequence,
@@ -194,12 +194,12 @@ impl PeerSession {
                             t2_us: t2,
                             t3_us: t3,
                         };
-                        let wire = encode_response_proto(req.request_id, 0, &resp);
+                        let wire = encode_response_proto(request_id, 0, &resp);
                         self.sender.try_send_ctrl(CHANNEL_RPC_MAIN, wire)?;
                     }
                     streaming_cmd::PROCESS_SERVICE_REQUEST => {
-                        let em = EventMessage::decode(req.body.as_slice())?;
-                        let allocated_remote_switch = self.handle_channel0_service_event(&em)?;
+                        let em = decode_event_message_borrowed(body)?;
+                        let allocated_remote_switch = self.handle_channel0_service_event_contents(em.event_type, em.contents)?;
                         // Official peer expects `EventMessage { contents: ps_rpc::Result("Success") }`
                         let ok_em = EventMessage {
                             event_id: 0,
@@ -210,7 +210,7 @@ impl PeerSession {
                             }
                             .encode_to_vec(),
                         };
-                        let wire = encode_response_proto(req.request_id, 0, &ok_em);
+                        let wire = encode_response_proto(request_id, 0, &ok_em);
                         self.sender.send(CHANNEL_RPC_MAIN, wire).await?;
                         if allocated_remote_switch {
                             // Ensure HMD has our local switch channel before prompting it to
@@ -222,36 +222,36 @@ impl PeerSession {
                         }
                     }
                     streaming_cmd::COMPATIBLE_CREATE_SESSION => {
-                        let cr = CreateSessionReq::decode(req.body.as_slice())?;
+                        let cr = CreateSessionReq::decode(body)?;
                         let sid = cr.session_param.map(|s| s.session_id).unwrap_or_default();
                         let resp = CreateSessionResp {
                             result: ok_result(),
                             session_id: sid,
                         };
-                        let wire = encode_response_proto(req.request_id, 0, &resp);
+                        let wire = encode_response_proto(request_id, 0, &resp);
                         self.sender.send(CHANNEL_RPC_MAIN, wire).await?;
                     }
                     streaming_cmd::COMPATIBLE_UPDATE_SESSION_STATE => {
-                        let up = UpdateSessionStateReq::decode(req.body.as_slice())?;
+                        let up = UpdateSessionStateReq::decode(body)?;
                         let sid = up.session_param.map(|s| s.session_id).unwrap_or_default();
                         let resp = UpdateSessionStateResp {
                             result: ok_result(),
                             session_id: sid,
                         };
-                        let wire = encode_response_proto(req.request_id, 0, &resp);
+                        let wire = encode_response_proto(request_id, 0, &resp);
                         self.sender.send(CHANNEL_RPC_MAIN, wire).await?;
                     }
                     other => {
                         debug!(cmd_id = other, "{}", crate::i18n::tr("unhandled Channel 0 request", "未处理的通道 0 请求"));
                         let wire =
-                            encode_response_proto(req.request_id, -1, &EventMessage::default());
+                            encode_response_proto(request_id, -1, &EventMessage::default());
                         self.sender.send(CHANNEL_RPC_MAIN, wire).await?;
                     }
                 }
             }
-            RpcMessage::Response(resp) => {
+            BorrowedRpcMessage::Response { body, .. } => {
                 // Check if this is ConnectPeerServiceResp or ClockSyncResp
-                if let Ok(c) = ConnectPeerServiceResp::decode(resp.body.as_slice())
+                if let Ok(c) = ConnectPeerServiceResp::decode(body)
                     && c.device_info.is_some()
                     && !self.peer_connected
                 {
@@ -295,7 +295,7 @@ impl PeerSession {
                     );
                     self.ensure_switch_channel_allocated().await?;
                 }
-                if let Ok(cs) = ClockSyncResp::decode(resp.body.as_slice())
+                if let Ok(cs) = ClockSyncResp::decode(body)
                     && cs.t2_us != 0
                     && cs.t3_us != 0
                 {
@@ -306,10 +306,10 @@ impl PeerSession {
                     trace!(seq = cs.sequence, offset_us = offset, "{}", crate::i18n::tr("ClockSync updated", "已更新时钟同步 ClockSync"));
                 }
             }
-            RpcMessage::Notify { cmd_id, body } => match cmd_id {
+            BorrowedRpcMessage::Notify { cmd_id, body } => match cmd_id {
                 streaming_cmd::PROCESS_SERVICE_NOTIFY => {
-                    let em = EventMessage::decode(body.as_ref())?;
-                    if self.handle_channel0_service_event(&em)? {
+                    let em = decode_event_message_borrowed(body)?;
+                    if self.handle_channel0_service_event_contents(em.event_type, em.contents)? {
                         let _ = self.ensure_switch_channel_allocated().await;
                         if let Err(e) = self.send_reset_connect_permission().await {
                             warn!("{}", crate::tr_fmt!("failed sending ResetConnectPermissionEvent: {e}", "发送 ResetConnectPermissionEvent 失败：{e}"));
@@ -317,7 +317,7 @@ impl PeerSession {
                     }
                 }
                 streaming_cmd::COMPATIBLE_PROCESS_SERVICE_EVENT => {
-                    let ev = CompatibleServiceEventNotify::decode(body.as_ref())?;
+                    let ev = CompatibleServiceEventNotify::decode(body)?;
                     if let Some(em) = ev.event {
                         let _ = self
                             .handle_pico_connect_event(em, None, CHANNEL_RPC_MAIN)
@@ -326,7 +326,7 @@ impl PeerSession {
                 }
                 _ => trace!(cmd_id, "{}", crate::i18n::tr("ignored Channel 0 notify", "已忽略通道 0 通知")),
             },
-            RpcMessage::Raw(_) => {}
+            BorrowedRpcMessage::Raw(_) => {}
         }
         Ok(())
     }

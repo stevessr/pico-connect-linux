@@ -4,14 +4,14 @@ impl PeerSession {
     pub(super) async fn handle_steamvr_switch_event(
         &mut self,
         etype: &str,
-        em: &EventMessage,
+        contents: &[u8],
         reply_req_id: Option<u32>,
         channel: u8,
     ) -> anyhow::Result<()> {
         match etype {
         // ======================== VR / STEAMVR / OPENXR ========================
         event_types::OPERATE_GAME_ENV_CHECK => {
-            let op = OperateGameEnvCheckEvent::decode(em.contents.as_slice())
+            let op = OperateGameEnvCheckEvent::decode(contents)
                 .map(|e| e.operation)
                 .unwrap_or(0);
             debug!(
@@ -26,7 +26,7 @@ impl PeerSession {
                 .await?;
         }
         event_types::GET_STEAMVR_STATE_REQ => {
-            let req = GetSteamVrStateRequest::decode(em.contents.as_slice())?;
+            let req = GetSteamVrStateRequest::decode(contents)?;
             let driver_connected = self
                 .status
                 .as_ref()
@@ -53,7 +53,7 @@ impl PeerSession {
             .await?;
         }
         event_types::LAUNCH_STEAMVR_REQ => {
-            let req = LaunchSteamVrRequest::decode(em.contents.as_slice())?;
+            let req = LaunchSteamVrRequest::decode(contents)?;
             super::require_control!(self, reply_req_id, channel, SteamVr, req, LAUNCH_STEAMVR_RESP, LaunchSteamVrResponse);
             if self.active_vr.is_none() { self.apply_cfg_to_vr_driver(); }
             let driver_connected = self
@@ -104,7 +104,7 @@ impl PeerSession {
             }
         }
         event_types::INITIALIZE_STEAMVR_DRIVER_REQ => {
-            let req = InitializeSteamVrDriverRequest::decode(em.contents.as_slice())?;
+            let req = InitializeSteamVrDriverRequest::decode(contents)?;
             super::require_control!(self, reply_req_id, channel, SteamVr, req, INITIALIZE_STEAMVR_DRIVER_RESP, InitializeSteamVrDriverResponse);
             if self.cfg.dpvr_mode {
                 let (dp_w, dp_h) = self.cfg.effective_vr_resolution();
@@ -161,7 +161,7 @@ impl PeerSession {
             .await?;
         }
         event_types::START_STEAMVR_DRIVER_REQ => {
-            let req = StartSteamVrDriverRequest::decode(em.contents.as_slice())?;
+            let req = StartSteamVrDriverRequest::decode(contents)?;
             super::require_control!(self, reply_req_id, channel, SteamVr, req, START_STEAMVR_DRIVER_RESP, StartSteamVrDriverResponse);
             info!("{}", crate::i18n::tr("StartSteamVRDriverRequest", "收到 StartSteamVRDriverRequest 启动 SteamVR 驱动请求"));
             let resp = StartSteamVrDriverResponse {
@@ -177,7 +177,7 @@ impl PeerSession {
             .await?;
         }
         event_types::STOP_STEAMVR_DRIVER_REQ => {
-            let req = StopSteamVrDriverRequest::decode(em.contents.as_slice())?;
+            let req = StopSteamVrDriverRequest::decode(contents)?;
             super::require_control!(self, reply_req_id, channel, SteamVr, req, STOP_STEAMVR_DRIVER_RESP, StopSteamVrDriverResponse);
             info!("{}", crate::i18n::tr("StopSteamVRDriverRequest", "收到 StopSteamVRDriverRequest 停止 SteamVR 驱动请求"));
             self.stop_vr_streaming();
@@ -194,7 +194,7 @@ impl PeerSession {
             .await?;
         }
         event_types::START_STEAMVR_STREAMING_REQ => {
-            let req = StartSteamVrStreamingRequest::decode(em.contents.as_slice())?;
+            let req = StartSteamVrStreamingRequest::decode(contents)?;
             super::require_control!(self, reply_req_id, channel, SteamVr, req, START_STEAMVR_STREAMING_RESP, StartSteamVrStreamingResponse);
             info!("{}", crate::i18n::tr("StartSteamVRStreamingRequest -> launching dual-eye VR session", "StartSteamVRStreamingRequest -> 正在启动双眼 VR 串流会话"));
             let res = self
@@ -268,7 +268,7 @@ impl PeerSession {
             }
         }
         event_types::STOP_STEAMVR_STREAMING_REQ => {
-            let req = StopSteamVrStreamingRequest::decode(em.contents.as_slice())?;
+            let req = StopSteamVrStreamingRequest::decode(contents)?;
             super::require_control!(self, reply_req_id, channel, SteamVr, req, STOP_STEAMVR_STREAMING_RESP, StopSteamVrStreamingResponse);
             info!("{}", crate::i18n::tr("StopSteamVRStreamingRequest", "收到 StopSteamVRStreamingRequest 停止 VR 串流请求"));
             // Keep the headset audio streams open for the switch back to desktop.
@@ -330,7 +330,7 @@ impl PeerSession {
                 .await;
         }
         event_types::CHANGE_FRAME_RATE => {
-            if let Ok(ev) = ChangeFrameRateEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = ChangeFrameRateEvent::decode(contents) {
                 if self.cfg.dpvr_mode {
                     self.vr_driver_fps = 90;
                     self.vr_hub.set_refresh_rate(90.0);
@@ -354,7 +354,7 @@ impl PeerSession {
             }
         }
         event_types::CHANGE_HALF_FRAME_RATE_FLAG => {
-            if let Ok(ev) = ChangeHalfFrameRateFlagEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = ChangeHalfFrameRateFlagEvent::decode(contents) {
                 self.cfg.asw_enabled = ev.half_frame_rate_flag;
                 debug!(
                     asw = ev.half_frame_rate_flag,

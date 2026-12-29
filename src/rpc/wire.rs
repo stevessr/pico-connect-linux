@@ -48,12 +48,40 @@ pub enum RpcWireError {
     Decode(#[from] prost::DecodeError),
 }
 
+pub const RPC_TX_SLAB_BYTES: usize = 4096;
+
 #[derive(Debug, Clone)]
 pub enum RpcMessage {
     Raw(Bytes),
     Notify { cmd_id: u16, body: Bytes },
     Request(ps_rpc::Request),
     Response(ps_rpc::Response),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BorrowedEventMessage<'a> {
+    pub event_id: i32,
+    pub event_type: &'a [u8],
+    pub contents: &'a [u8],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BorrowedRpcMessage<'a> {
+    Raw(&'a [u8]),
+    Notify {
+        cmd_id: u16,
+        body: &'a [u8],
+    },
+    Request {
+        cmd_id: u32,
+        request_id: u32,
+        body: &'a [u8],
+    },
+    Response {
+        request_id: u32,
+        error_code: i32,
+        body: &'a [u8],
+    },
 }
 
 pub fn encode_raw(body: &[u8]) -> Bytes {
@@ -147,6 +175,54 @@ pub fn encode_notify_event_message<M: Message>(cmd_id: u16, event_type: &str, ms
     out.put_u16(header);
     write_event_message_fields(event_type, msg, msg_len, &mut out);
     out.freeze()
+}
+
+/// Encode a proto3 `ps_rpc::EventMessage` (`event_id = 0`) using a reusable TX slab,
+/// bypassing the slab when `total > RPC_TX_SLAB_BYTES`.
+pub fn encode_event_message_into<M: Message>(
+    slab: &mut BytesMut,
+    event_type: &str,
+    msg: &M,
+) -> Bytes {
+    let msg_len = msg.encoded_len();
+    let total = event_message_len(event_type, msg_len);
+    if total > RPC_TX_SLAB_BYTES {
+        let mut out = BytesMut::with_capacity(total);
+        write_event_message_fields(event_type, msg, msg_len, &mut out);
+        return out.freeze();
+    }
+    slab.clear();
+    if slab.capacity() < total {
+        slab.reserve(RPC_TX_SLAB_BYTES);
+    }
+    write_event_message_fields(event_type, msg, msg_len, slab);
+    slab.split().freeze()
+}
+
+/// Encode a `0x2000 | cmd_id` notify wrapping a proto3 `ps_rpc::EventMessage` using a reusable TX slab,
+/// bypassing the slab when `total > RPC_TX_SLAB_BYTES`.
+pub fn encode_notify_event_message_into<M: Message>(
+    slab: &mut BytesMut,
+    cmd_id: u16,
+    event_type: &str,
+    msg: &M,
+) -> Bytes {
+    let msg_len = msg.encoded_len();
+    let total = 2 + event_message_len(event_type, msg_len);
+    let header: u16 = 0x2000 | (cmd_id & 0x0FFF);
+    if total > RPC_TX_SLAB_BYTES {
+        let mut out = BytesMut::with_capacity(total);
+        out.put_u16(header);
+        write_event_message_fields(event_type, msg, msg_len, &mut out);
+        return out.freeze();
+    }
+    slab.clear();
+    if slab.capacity() < total {
+        slab.reserve(RPC_TX_SLAB_BYTES);
+    }
+    slab.put_u16(header);
+    write_event_message_fields(event_type, msg, msg_len, slab);
+    slab.split().freeze()
 }
 
 pub fn encode_request_proto<M: Message>(cmd_id: u32, request_id: u32, msg: &M) -> Bytes {
@@ -248,6 +324,140 @@ pub fn encode_response_event_message<M: Message>(
         write_event_message_fields(event_type, msg, msg_len, &mut out);
     }
     out.freeze()
+}
+
+#[inline]
+fn decode_bytes_borrowed<'a>(buf: &mut &'a [u8]) -> Result<&'a [u8], prost::DecodeError> {
+    let len = prost::encoding::decode_varint(buf)?;
+    if len > buf.len() as u64 {
+        return Err(prost::DecodeError::new("buffer underflow"));
+    }
+    let len = len as usize;
+    let (head, tail) = buf.split_at(len);
+    *buf = tail;
+    Ok(head)
+}
+
+/// Zero-copy decode of a proto3 `ps_rpc::EventMessage`.
+pub fn decode_event_message_borrowed(
+    mut buf: &[u8],
+) -> Result<BorrowedEventMessage<'_>, prost::DecodeError> {
+    use prost::encoding::{DecodeContext, WireType, check_wire_type, decode_key, decode_varint, skip_field};
+
+    let ctx = DecodeContext::default();
+    let mut event_id = 0i32;
+    let mut event_type: &[u8] = &[];
+    let mut contents: &[u8] = &[];
+
+    while !buf.is_empty() {
+        let (tag, wire_type) = decode_key(&mut buf)?;
+        match tag {
+            1 => {
+                check_wire_type(WireType::Varint, wire_type)?;
+                event_id = decode_varint(&mut buf)? as i32;
+            }
+            2 => {
+                check_wire_type(WireType::LengthDelimited, wire_type)?;
+                event_type = decode_bytes_borrowed(&mut buf)?;
+            }
+            3 => {
+                check_wire_type(WireType::LengthDelimited, wire_type)?;
+                contents = decode_bytes_borrowed(&mut buf)?;
+            }
+            _ => skip_field(wire_type, tag, &mut buf, ctx.clone())?,
+        }
+    }
+
+    Ok(BorrowedEventMessage {
+        event_id,
+        event_type,
+        contents,
+    })
+}
+
+/// Zero-copy decode of a `ps_rpc::Rpc` frame.
+pub fn decode_rpc_borrowed(payload: &[u8]) -> Result<BorrowedRpcMessage<'_>, RpcWireError> {
+    use prost::encoding::{DecodeContext, WireType, check_wire_type, decode_key, decode_varint, skip_field};
+
+    if payload.is_empty() {
+        return Err(RpcWireError::Empty);
+    }
+    let kind = payload[0] >> 4;
+    match kind {
+        1 => Ok(BorrowedRpcMessage::Raw(&payload[1..])),
+        2 => {
+            if payload.len() < 2 {
+                return Err(RpcWireError::TruncatedNotify);
+            }
+            let hdr = u16::from_be_bytes([payload[0], payload[1]]);
+            let cmd_id = hdr & 0x0FFF;
+            Ok(BorrowedRpcMessage::Notify {
+                cmd_id,
+                body: &payload[2..],
+            })
+        }
+        3 => {
+            let mut buf = &payload[1..];
+            let ctx = DecodeContext::default();
+            let mut cmd_id = 0u32;
+            let mut request_id = 0u32;
+            let mut body: &[u8] = &[];
+            while !buf.is_empty() {
+                let (tag, wire_type) = decode_key(&mut buf)?;
+                match tag {
+                    1 => {
+                        check_wire_type(WireType::Varint, wire_type)?;
+                        cmd_id = decode_varint(&mut buf)? as u32;
+                    }
+                    2 => {
+                        check_wire_type(WireType::Varint, wire_type)?;
+                        request_id = decode_varint(&mut buf)? as u32;
+                    }
+                    3 => {
+                        check_wire_type(WireType::LengthDelimited, wire_type)?;
+                        body = decode_bytes_borrowed(&mut buf)?;
+                    }
+                    _ => skip_field(wire_type, tag, &mut buf, ctx.clone())?,
+                }
+            }
+            Ok(BorrowedRpcMessage::Request {
+                cmd_id,
+                request_id,
+                body,
+            })
+        }
+        4 => {
+            let mut buf = &payload[1..];
+            let ctx = DecodeContext::default();
+            let mut request_id = 0u32;
+            let mut error_code = 0i32;
+            let mut body: &[u8] = &[];
+            while !buf.is_empty() {
+                let (tag, wire_type) = decode_key(&mut buf)?;
+                match tag {
+                    1 => {
+                        check_wire_type(WireType::Varint, wire_type)?;
+                        request_id = decode_varint(&mut buf)? as u32;
+                    }
+                    2 => {
+                        check_wire_type(WireType::Varint, wire_type)?;
+                        error_code = decode_varint(&mut buf)? as i32;
+                    }
+                    3 => {
+                        check_wire_type(WireType::LengthDelimited, wire_type)?;
+                        body = decode_bytes_borrowed(&mut buf)?;
+                    }
+                    _ => skip_field(wire_type, tag, &mut buf, ctx.clone())?,
+                }
+            }
+            Ok(BorrowedRpcMessage::Response {
+                request_id,
+                error_code,
+                body,
+            })
+        }
+        other => Err(RpcWireError::UnknownType(other)),
+    }
 }
 
 pub fn decode_rpc(payload: Bytes) -> Result<RpcMessage, RpcWireError> {
@@ -358,5 +568,219 @@ mod tests {
             encode_response_event_message(42, -3, "ps_rpc.Result", &payload),
             encode_response_proto(42, -3, &em)
         );
+    }
+
+    #[test]
+    fn borrowed_decode_matches_prost_across_edge_cases() {
+        use prost::encoding::{WireType, encode_key, encode_varint};
+
+        // Empty / normal EventMessage
+        let empty = decode_event_message_borrowed(&[]).unwrap();
+        let em_empty = ps_rpc::EventMessage::decode(&[][..]).unwrap();
+        assert_eq!(empty.event_id, em_empty.event_id);
+        assert_eq!(empty.event_type, em_empty.event_type.as_slice());
+        assert_eq!(empty.contents, em_empty.contents.as_slice());
+
+        // Normal roundtrip via borrowed RPC + EventMessage
+        let inner = ps_rpc::Result {
+            result_code: -42,
+            description: "ok".to_owned(),
+        };
+        let em = crate::proto::make_event_message("pico.TestEvent", &inner);
+        let em_bytes = em.encode_to_vec();
+        let b_em = decode_event_message_borrowed(&em_bytes).unwrap();
+        assert_eq!(b_em.event_id, em.event_id);
+        assert_eq!(b_em.event_type, em.event_type.as_slice());
+        assert_eq!(b_em.contents, em.contents.as_slice());
+        assert_eq!(b_em.event_type.as_ptr(), em_bytes[b_em.event_type.as_ptr() as usize - em_bytes.as_ptr() as usize..].as_ptr());
+
+        // Raw & Notify borrowed
+        let raw = encode_raw(b"xyz");
+        assert_eq!(decode_rpc_borrowed(&raw).unwrap(), BorrowedRpcMessage::Raw(b"xyz"));
+        assert!(matches!(decode_rpc_borrowed(&[]), Err(RpcWireError::Empty)));
+        assert!(matches!(decode_rpc_borrowed(&[0x20]), Err(RpcWireError::TruncatedNotify)));
+        assert!(matches!(decode_rpc_borrowed(&[0x50]), Err(RpcWireError::UnknownType(5))));
+
+        let notify = encode_notify(0x07D4, b"abc");
+        assert_eq!(
+            decode_rpc_borrowed(&notify).unwrap(),
+            BorrowedRpcMessage::Notify { cmd_id: 2004, body: b"abc" }
+        );
+
+        // Out-of-order + repeated singular (last-value-wins) + negative int32 + all unknown wire types (incl. group)
+        let mut buf = Vec::new();
+        // field 3 first
+        encode_key(3, WireType::LengthDelimited, &mut buf);
+        encode_varint(3, &mut buf);
+        buf.extend_from_slice(b"old");
+        // unknown varint (field 10)
+        encode_key(10, WireType::Varint, &mut buf);
+        encode_varint(u64::MAX, &mut buf);
+        // unknown 64-bit (field 11)
+        encode_key(11, WireType::SixtyFourBit, &mut buf);
+        buf.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+        // unknown length-delimited (field 12)
+        encode_key(12, WireType::LengthDelimited, &mut buf);
+        encode_varint(4, &mut buf);
+        buf.extend_from_slice(b"skip");
+        // unknown group (field 13) with nested unknown 32-bit (field 14)
+        encode_key(13, WireType::StartGroup, &mut buf);
+        encode_key(14, WireType::ThirtyTwoBit, &mut buf);
+        buf.extend_from_slice(&0x1122_3344u32.to_le_bytes());
+        encode_key(13, WireType::EndGroup, &mut buf);
+        // field 1 positive then negative (last wins)
+        encode_key(1, WireType::Varint, &mut buf);
+        encode_varint(99, &mut buf);
+        encode_key(1, WireType::Varint, &mut buf);
+        encode_varint((-12345i32) as i64 as u64, &mut buf);
+        // field 2 twice (last wins)
+        encode_key(2, WireType::LengthDelimited, &mut buf);
+        encode_varint(1, &mut buf);
+        buf.push(b'A');
+        encode_key(2, WireType::LengthDelimited, &mut buf);
+        encode_varint(5, &mut buf);
+        buf.extend_from_slice(b"Final");
+        // field 3 overwritten (last wins)
+        encode_key(3, WireType::LengthDelimited, &mut buf);
+        encode_varint(3, &mut buf);
+        buf.extend_from_slice(b"new");
+
+        let prost_em = ps_rpc::EventMessage::decode(buf.as_slice()).unwrap();
+        let got_em = decode_event_message_borrowed(&buf).unwrap();
+        assert_eq!(got_em.event_id, prost_em.event_id);
+        assert_eq!(got_em.event_id, -12345);
+        assert_eq!(got_em.event_type, prost_em.event_type.as_slice());
+        assert_eq!(got_em.event_type, b"Final");
+        assert_eq!(got_em.contents, prost_em.contents.as_slice());
+        assert_eq!(got_em.contents, b"new");
+
+        // Request parity with out-of-order, repeated, unknown fields
+        let mut req_frame = vec![0x30];
+        encode_key(3, WireType::LengthDelimited, &mut req_frame);
+        encode_varint(3, &mut req_frame);
+        req_frame.extend_from_slice(b"old");
+        encode_key(9, WireType::ThirtyTwoBit, &mut req_frame);
+        req_frame.extend_from_slice(&[1, 2, 3, 4]);
+        encode_key(2, WireType::Varint, &mut req_frame);
+        encode_varint(77, &mut req_frame);
+        encode_key(1, WireType::Varint, &mut req_frame);
+        encode_varint(101, &mut req_frame);
+        encode_key(3, WireType::LengthDelimited, &mut req_frame);
+        encode_varint(4, &mut req_frame);
+        req_frame.extend_from_slice(b"body");
+        let prost_req = match decode_rpc(Bytes::copy_from_slice(&req_frame)).unwrap() {
+            RpcMessage::Request(r) => r,
+            _ => panic!("expected request"),
+        };
+        assert_eq!(
+            decode_rpc_borrowed(&req_frame).unwrap(),
+            BorrowedRpcMessage::Request {
+                cmd_id: prost_req.cmd_id,
+                request_id: prost_req.request_id,
+                body: prost_req.body.as_slice(),
+            }
+        );
+
+        // Response parity with negative error_code, out-of-order, repeated, unknown group
+        let mut resp_frame = vec![0x40];
+        encode_key(15, WireType::StartGroup, &mut resp_frame);
+        encode_key(1, WireType::Varint, &mut resp_frame);
+        encode_varint(5, &mut resp_frame);
+        encode_key(15, WireType::EndGroup, &mut resp_frame);
+        encode_key(2, WireType::Varint, &mut resp_frame);
+        encode_varint((-7i32) as i64 as u64, &mut resp_frame);
+        encode_key(1, WireType::Varint, &mut resp_frame);
+        encode_varint(88, &mut resp_frame);
+        encode_key(3, WireType::LengthDelimited, &mut resp_frame);
+        encode_varint(2, &mut resp_frame);
+        resp_frame.extend_from_slice(b"ok");
+        let prost_resp = match decode_rpc(Bytes::copy_from_slice(&resp_frame)).unwrap() {
+            RpcMessage::Response(r) => r,
+            _ => panic!("expected response"),
+        };
+        assert_eq!(
+            decode_rpc_borrowed(&resp_frame).unwrap(),
+            BorrowedRpcMessage::Response {
+                request_id: prost_resp.request_id,
+                error_code: prost_resp.error_code,
+                body: prost_resp.body.as_slice(),
+            }
+        );
+
+        // Wrong wire type errors match prost
+        let mut bad_wt = Vec::new();
+        encode_key(1, WireType::LengthDelimited, &mut bad_wt);
+        encode_varint(1, &mut bad_wt);
+        bad_wt.push(0);
+        assert!(ps_rpc::EventMessage::decode(bad_wt.as_slice()).is_err());
+        assert!(decode_event_message_borrowed(&bad_wt).is_err());
+
+        let mut bad_bytes_wt = Vec::new();
+        encode_key(2, WireType::Varint, &mut bad_bytes_wt);
+        encode_varint(1, &mut bad_bytes_wt);
+        assert!(ps_rpc::EventMessage::decode(bad_bytes_wt.as_slice()).is_err());
+        assert!(decode_event_message_borrowed(&bad_bytes_wt).is_err());
+
+        // Truncated & overflowing length errors
+        let mut truncated = Vec::new();
+        encode_key(3, WireType::LengthDelimited, &mut truncated);
+        encode_varint(10, &mut truncated);
+        truncated.extend_from_slice(b"abc");
+        assert!(decode_event_message_borrowed(&truncated).is_err());
+
+        let mut overflow_len = Vec::new();
+        encode_key(2, WireType::LengthDelimited, &mut overflow_len);
+        encode_varint(u64::MAX, &mut overflow_len);
+        assert!(decode_event_message_borrowed(&overflow_len).is_err());
+
+        let mut trunc_req = vec![0x30];
+        encode_key(3, WireType::LengthDelimited, &mut trunc_req);
+        encode_varint(5, &mut trunc_req);
+        trunc_req.push(b'x');
+        assert!(decode_rpc_borrowed(&trunc_req).is_err());
+
+        let mut trunc_resp = vec![0x40];
+        encode_key(3, WireType::LengthDelimited, &mut trunc_resp);
+        encode_varint(u64::MAX, &mut trunc_resp);
+        assert!(decode_rpc_borrowed(&trunc_resp).is_err());
+
+        // Unmatched EndGroup fails
+        let mut bad_group = Vec::new();
+        encode_key(13, WireType::EndGroup, &mut bad_group);
+        assert!(ps_rpc::EventMessage::decode(bad_group.as_slice()).is_err());
+        assert!(decode_event_message_borrowed(&bad_group).is_err());
+    }
+
+    #[test]
+    fn tx_slab_encoders_match_parity_and_bypass_oversized() {
+        let mut slab = BytesMut::with_capacity(RPC_TX_SLAB_BYTES);
+        let slab_start = slab.as_ptr() as usize;
+        let slab_end = slab_start + slab.capacity();
+
+        let small = ps_rpc::Result {
+            result_code: -9,
+            description: "slab-check".to_owned(),
+        };
+        let b1 = encode_event_message_into(&mut slab, "ps_rpc.Result", &small);
+        assert_eq!(b1, encode_event_message("ps_rpc.Result", &small));
+        assert!(b1.as_ptr() as usize >= slab_start && b1.as_ptr() as usize + b1.len() <= slab_end);
+
+        let b2 = encode_notify_event_message_into(&mut slab, 0x00C9, "ps_rpc.Result", &small);
+        assert_eq!(b2, encode_notify_event_message(0x00C9, "ps_rpc.Result", &small));
+        assert_eq!(b2.as_ptr() as usize, b1.as_ptr() as usize + b1.len());
+        assert!(b2.as_ptr() as usize + b2.len() <= slab_end);
+
+        // Oversized payload bypasses slab without growing slab capacity
+        let cap_before = slab.capacity();
+        let big = ps_rpc::Result {
+            result_code: 1,
+            description: "x".repeat(RPC_TX_SLAB_BYTES + 128),
+        };
+        let b_big = encode_event_message_into(&mut slab, "ps_rpc.Result", &big);
+        assert_eq!(b_big, encode_event_message("ps_rpc.Result", &big));
+        assert_eq!(slab.capacity(), cap_before);
+        let b_big_n = encode_notify_event_message_into(&mut slab, 0x00C9, "ps_rpc.Result", &big);
+        assert_eq!(b_big_n, encode_notify_event_message(0x00C9, "ps_rpc.Result", &big));
+        assert_eq!(slab.capacity(), cap_before);
     }
 }

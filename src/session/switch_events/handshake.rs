@@ -4,14 +4,14 @@ impl PeerSession {
     pub(super) async fn handle_handshake_switch_event(
         &mut self,
         etype: &str,
-        em: &EventMessage,
+        contents: &[u8],
         reply_req_id: Option<u32>,
         channel: u8,
     ) -> anyhow::Result<()> {
         match etype {
         // ======================== HANDSHAKE & PERMISSION ========================
         event_types::APPLY_CONNECT_PERMISSION_REQ => {
-            let req = ApplyConnectPermissionRequest::decode(em.contents.as_slice())?;
+            let req = ApplyConnectPermissionRequest::decode(contents)?;
             info!(
                 hmd = ?req.device_info.as_ref().map(|d| &d.device_name),
                 "{}",
@@ -57,7 +57,7 @@ impl PeerSession {
             .await?;
         }
         event_types::CONNECT_TO_EXTERNAL_DEVICE_REQ => {
-            let req = ConnectToExternalDeviceRequest::decode(em.contents.as_slice())?;
+            let req = ConnectToExternalDeviceRequest::decode(contents)?;
             info!(
                 hmd = ?req.hmd_device_info.as_ref().map(|d| &d.device_name),
                 local_addr = %req.local_address,
@@ -105,7 +105,7 @@ impl PeerSession {
             .await?;
         }
         event_types::DISCONNECT_FROM_PEER_DEVICE_REQ => {
-            let req = DisconnectFromPeerDeviceRequest::decode(em.contents.as_slice())?;
+            let req = DisconnectFromPeerDeviceRequest::decode(contents)?;
             info!(reason = ?req.reason, "{}", crate::i18n::tr("DisconnectFromPeerDeviceRequest", "收到 DisconnectFromPeerDeviceRequest 断开连接请求"));
             self.app_connected = false;
             self.release_pch_on_disconnect();

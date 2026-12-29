@@ -4,12 +4,12 @@ impl PeerSession {
     pub(super) async fn handle_telemetry_switch_event(
         &mut self,
         etype: &str,
-        em: &EventMessage,
+        contents: &[u8],
     ) -> anyhow::Result<()> {
         match etype {
         // ======================== MISC / TELEMETRY ========================
         event_types::SET_STREAMING_SESSION_PARAM_RESP => {
-            if let Ok(resp) = SetStreamingSessionParamResponse::decode(em.contents.as_slice()) {
+            if let Ok(resp) = SetStreamingSessionParamResponse::decode(contents) {
                 debug!(
                     content_type = resp.content_type,
                     result = ?resp.result,
@@ -183,33 +183,33 @@ impl PeerSession {
             }
         }
         event_types::CHANGE_CONFIG => {
-            if let Ok(ev) = ChangeConfigEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = ChangeConfigEvent::decode(contents) {
                 debug!(config = %ev.contents, "{}", crate::i18n::tr("HMD ChangeConfigEvent", "收到头显 ChangeConfigEvent"));
             }
         }
         event_types::DYNAMIC_COMMAND => {
-            if let Ok(ev) = DynamicCommandEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = DynamicCommandEvent::decode(contents) {
                 debug!(cmd = %ev.command, "{}", crate::i18n::tr("HMD DynamicCommandEvent", "收到头显 DynamicCommandEvent"));
             }
         }
         event_types::UPDATE_BODY_TRACKER_STATE => {
-            if let Ok(ev) = UpdateBodyTrackerStateEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = UpdateBodyTrackerStateEvent::decode(contents) {
                 self.vr_hub.on_body_tracker_state(&ev);
             }
         }
         event_types::UPDATE_BODY_TRACKING_STATE => {
-            if let Ok(ev) = UpdateBodyTrackingStateEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = UpdateBodyTrackingStateEvent::decode(contents) {
                 self.vr_hub.on_body_tracking_state(&ev);
             }
         }
         event_types::UPDATE_PERFORMANCE_PANEL_STATE => {
-            if let Ok(ev) = crate::proto::ps_rpc::pico_connect::UpdatePerformancePanelStateEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = crate::proto::ps_rpc::pico_connect::UpdatePerformancePanelStateEvent::decode(contents) {
                 self.cfg.performance_panel = ev.open_flag;
                 self.record_telemetry(|st| st.peer_performance_panel = Some(ev.open_flag));
             }
         }
         event_types::DESKTOP_STREAMING_HMD => {
-            if let Ok(ev) = DesktopStreamingHmdEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = DesktopStreamingHmdEvent::decode(contents) {
                 debug!(
                     wifi_ch = %ev.wireless_channel,
                     rssi = %ev.wireless_rssi,
@@ -222,17 +222,17 @@ impl PeerSession {
         // Descriptor-backed optional messages: consume if received, but do
         // not initiate a request on an unverified headset channel.
         event_types::MOTION_TRACKER_INVENTORY => {
-            if let Ok(ev) = crate::proto::ps_rpc::MotionConnectState::decode(em.contents.as_slice()) {
+            if let Ok(ev) = crate::proto::ps_rpc::MotionConnectState::decode(contents) {
                 self.record_telemetry(|st| st.record_tracker_inventory(ev));
             }
         }
         event_types::MOTION_TRACKER_POWER_KEY => {
-            if let Ok(ev) = crate::proto::ps_rpc::MotionTrackerPowerKeyEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = crate::proto::ps_rpc::MotionTrackerPowerKeyEvent::decode(contents) {
                 self.record_telemetry(|st| st.record_tracker_power_key(ev.tracker_id, ev.is_long_click));
             }
         }
         event_types::REQUEST_MOTION_TRACKER_COMPLETE => {
-            if let Ok(ev) = crate::proto::ps_rpc::RequestMotionTrackerCompleteEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = crate::proto::ps_rpc::RequestMotionTrackerCompleteEvent::decode(contents) {
                 // SDK completion is distinct from connected state. Never infer that every granted ID is online.
                 if ev.tracker_ids.len() <= 64 {
                     self.record_telemetry(|st| st.motion_tracker_request = Some(ev));
@@ -242,27 +242,27 @@ impl PeerSession {
         event_types::LOCATE_MOTION_TRACKER_DATA => {
             let mut ev = std::mem::take(&mut self.decode_scratch.vr_motion_tracker);
             ev.clear();
-            if ev.merge(em.contents.as_slice()).is_ok() {
+            if ev.merge(contents).is_ok() {
                 self.record_motion_tracker_locations_throttled(&ev);
                 if self.app_connected && self.cfg.enable_body_tracking && self.active_vr.is_some() { self.vr_hub.on_motion_tracker_locations(&ev); }
             }
             self.decode_scratch.vr_motion_tracker = ev;
         }
         event_types::MOTION_TRACKER_CONNECTION_STATE => {
-            if let Ok(ev) = crate::proto::ps_rpc::MotionTrackerConnectionStateChangedEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = crate::proto::ps_rpc::MotionTrackerConnectionStateChangedEvent::decode(contents) {
                 self.record_telemetry(|st| st.record_tracker_connection(ev.tracker_id, ev.state));
                 if self.app_connected { self.vr_hub.on_motion_tracker_connection(ev.tracker_id, ev.state); }
             }
         }
         event_types::UPDATE_STREAMING_STATISTICS => {
-            if let Ok(ev) = UpdateStreamingStatisticsEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = UpdateStreamingStatisticsEvent::decode(contents) {
                 trace!(ts = ev.timestamp_ms, "{}", crate::i18n::tr("UpdateStreamingStatisticsEvent", "收到串流统计更新 UpdateStreamingStatisticsEvent"));
                 self.record_telemetry(|st| st.stream_telemetry = Some((Instant::now(), ev)));
             }
         }
         event_types::UPDATE_DESKTOP_STREAMING_STATISTICS => {
             if let Ok(ev) =
-                UpdateDesktopStreamingStatisticsEvent::decode(em.contents.as_slice())
+                UpdateDesktopStreamingStatisticsEvent::decode(contents)
             {
                 trace!(
                     fps = ev.frame_rate,
@@ -274,7 +274,7 @@ impl PeerSession {
             }
         }
         event_types::DEVICE_BATTERY_VOLUMES => {
-            if let Ok(ev) = DeviceBatteryVolumesEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = DeviceBatteryVolumesEvent::decode(contents) {
                 self.vr_hub.on_battery_volumes(&ev);
             }
         }
@@ -285,24 +285,24 @@ impl PeerSession {
                 && (self.active_vr.is_some() || !self.active_desktop.is_empty())
             {
                 self.decode_scratch.vr_pose.clear();
-                if self.decode_scratch.vr_pose.merge(em.contents.as_slice()).is_ok() {
+                if self.decode_scratch.vr_pose.merge(contents).is_ok() {
                     self.vr_hub.on_device_pose(&self.decode_scratch.vr_pose);
                 }
             }
         }
         event_types::CONTROLLER_STATE => {
-            if let Ok(ev) = ControllerStateEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = ControllerStateEvent::decode(contents) {
                 self.vr_hub.on_controller_state(&ev);
             }
         }
         event_types::CONTROLLER_BUTTON => {
-            if let Ok(ev) = ControllerButtonEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = ControllerButtonEvent::decode(contents) {
                 if self.tracking_focus() { self.vr_hub.on_controller_button(&ev); }
                 self.dispatch_desktop_controller(&ev, false);
             }
         }
         event_types::CHANGE_AUDIO_PAUSE_STATE => {
-            if let Ok(ev) = ChangeAudioPauseStateEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = ChangeAudioPauseStateEvent::decode(contents) {
                 self.set_audio_paused(ev.pause_flag);
                 debug!(
                     paused = ev.pause_flag,
@@ -311,7 +311,7 @@ impl PeerSession {
             }
         }
         event_types::CHANGE_AUDIO_STREAM_PARAM => {
-            if let Ok(ev) = ChangeAudioStreamParamEvent::decode(em.contents.as_slice()) {
+            if let Ok(ev) = ChangeAudioStreamParamEvent::decode(contents) {
                 for aus in &ev.audio_streams {
                     self.bind_speaker_channel(aus);
                 }
