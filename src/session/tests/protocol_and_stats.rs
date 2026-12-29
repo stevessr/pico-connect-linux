@@ -489,3 +489,70 @@ fn protocol_mode_and_service_version_adapt_consistently() {
     s.cfg.app_version_name = Some(DEFAULT_APP_VERSION.into());
     assert!(!plan.compact_ack(&s, &ack));
 }
+
+#[cfg(test)]
+#[test]
+fn protocol_profile_for_service_matches_reported_version_and_channel_table() {
+    use crate::headset::ProtocolMode;
+
+    let modes = [ProtocolMode::Auto, ProtocolMode::Modern, ProtocolMode::Connect10];
+    let overrides: [Option<&str>; 4] = [None, Some("10.6.6"), Some("10.6.7"), Some("20.7.5.1")];
+    let peers: [Option<&str>; 5] = [None, Some("swan"), Some("PICO 4 Ultra"), Some("A9210"), Some("PICO 4")];
+    let services: [Option<&str>; 6] = [
+        None,
+        Some("2.2.4.4"),
+        Some("2.5.6.7"),
+        Some("2.5.7.5"),
+        Some("2.5.9.1"),
+        Some("invalid"),
+    ];
+
+    for protocol in modes {
+        for app_ver in overrides {
+            let mut cfg = ServerConfig::default();
+            cfg.protocol = protocol;
+            cfg.app_version_name = app_ver.map(str::to_owned);
+            for peer in peers {
+                for svc in services {
+                    let expected = ProtocolProfile::from_version(
+                        &cfg.reported_app_version_for_service(peer, svc),
+                    );
+                    assert_eq!(
+                        cfg.protocol_profile_for_service(peer, svc),
+                        expected,
+                        "mismatch for protocol={protocol:?} override={app_ver:?} peer={peer:?} svc={svc:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Direct mutations of hmd_device_info / hmd_service_version reflect immediately without stale caching.
+    let (ctrl, _) = mpsc::channel(1);
+    let (video, _) = mpsc::channel(1);
+    let tx = PeerSender::new(ctrl, video, "test".into(), false);
+    let mut s = PeerSession::new(ServerConfig::default(), tx, VrTrackingHub::new());
+    assert!(!s.uses_legacy_protocol());
+    s.hmd_service_version = Some("2.2.4.4".into());
+    assert!(s.uses_legacy_protocol());
+    s.hmd_service_version = Some("2.5.6.7".into());
+    assert!(!s.uses_legacy_protocol());
+    s.hmd_device_info = Some(DeviceInfo { device_name: "PICO 4 Ultra".into(), ..Default::default() });
+    assert!(s.uses_legacy_protocol());
+
+    // Flat 256-entry ChannelRoleTable behaves identically for insert/replace/get/remove/len.
+    let mut table = ChannelRoleTable::new();
+    assert_eq!(table.len(), 0);
+    assert!(!table.contains_key(&7));
+    assert!(table.insert(7, ChannelRole::AudioSpeaker).is_none());
+    assert_eq!(table.len(), 1);
+    assert!(table.contains_key(&7));
+    assert!(matches!(table.get(&7), Some(ChannelRole::AudioSpeaker)));
+    assert!(table.insert(7, ChannelRole::VrEventStream).is_some());
+    assert_eq!(table.len(), 1);
+    assert!(matches!(table.get(&7), Some(ChannelRole::VrEventStream)));
+    assert!(table.remove(&7).is_some());
+    assert_eq!(table.len(), 0);
+    assert!(table.remove(&7).is_none());
+    assert!(table.get(&7).is_none());
+}

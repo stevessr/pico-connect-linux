@@ -82,7 +82,7 @@ impl PeerSession {
             connection_id: Uuid::new_v4().to_string(),
             hmd_device_info: None,
             hmd_service_version: None,
-            channel_roles: HashMap::new(),
+            channel_roles: ChannelRoleTable::new(),
             displays: initial_displays,
             pch_window_maps: BTreeMap::new(),
             pch_maps_sent: false,
@@ -417,7 +417,8 @@ impl PeerSession {
     }
 
     pub(super) fn session_protocol_profile(&self) -> ProtocolProfile {
-        ProtocolProfile::from_version(&self.session_app_version())
+        self.cfg
+            .protocol_profile_for_service(self.peer_name(), self.hmd_service_version.as_deref())
     }
 
     /// Borrow `self.cfg` when its resolved version already matches the observed Channel 0

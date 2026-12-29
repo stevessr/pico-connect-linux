@@ -160,7 +160,14 @@ impl PeerProtocol {
     /// `ApplyConnectPermissionRequest`). Official 10.6.6 `libstreaming_server.so` embeds
     /// `2.2.4.4`; 20.x headsets embed `2.5.<minor>.<patch>` (`minor >= 6`).
     pub fn from_service_version(hmd_service_version: &str) -> Option<Self> {
-        let mut parts = hmd_service_version.trim().split('.');
+        let s = hmd_service_version.trim();
+        if s == "2.5.6.7" || s == "2.5.7.5" {
+            return Some(Self::Modern);
+        }
+        if s == "2.2.4.4" {
+            return Some(Self::Connect10);
+        }
+        let mut parts = s.split('.');
         let major = parts.next()?.parse::<u32>().ok()?;
         let sub = parts.next()?.parse::<u32>().ok()?;
         let minor = parts.next()?.parse::<u32>().ok()?;

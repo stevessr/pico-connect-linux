@@ -181,9 +181,35 @@ impl PeerSession {
                 }
                 pkt = rx.recv() => {
                     match pkt {
-                        Some(p) => {
-                            if let Err(e) = self.handle_packet(p).await {
-                                warn!(peer = %self.sender.peer_addr(), err = %e, "{}", crate::i18n::tr("packet handling error", "数据包处理出错"));
+                        Some(mut p) => {
+                            const MAX_RX_BURST: usize = 16;
+                            let mut disconnected = false;
+                            for i in 0..MAX_RX_BURST {
+                                if let Err(e) = self.handle_packet(p).await {
+                                    warn!(peer = %self.sender.peer_addr(), err = %e, "{}", crate::i18n::tr("packet handling error", "数据包处理出错"));
+                                }
+                                if i + 1 == MAX_RX_BURST
+                                    || stop_rx.as_ref().is_some_and(|r| r.has_changed().unwrap_or(true) || *r.borrow())
+                                    || pch_input_rx.as_ref().is_some_and(|r| !r.is_empty())
+                                {
+                                    break;
+                                }
+                                match rx.try_recv() {
+                                    Ok(next) => p = next,
+                                    Err(mpsc::error::TryRecvError::Empty) => break,
+                                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                                        disconnected = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if disconnected {
+                                info!(peer = %self.sender.peer_addr(), "{}", crate::i18n::tr("peer session disconnected", "对等会话已断开"));
+                                push_runtime_log(
+                                    &self.status,
+                                    crate::tr_fmt!("HMD disconnected ({})", "头显已断开 ({})", self.sender.peer_addr()),
+                                );
+                                break;
                             }
                         }
                         None => {
@@ -325,8 +351,10 @@ impl PeerSession {
                 }
                 _ = joystick_scroll_tick.tick(),
                     if self.input.pointer_release_pending()
-                        || (self.input.joystick_scroll_active() && self.active_vr.is_none()
-                            && !self.active_desktop.is_empty() && !self.pch_requested_by_pc) =>
+                        || (self.active_vr.is_none()
+                            && !self.active_desktop.is_empty()
+                            && !self.pch_requested_by_pc
+                            && self.input.joystick_scroll_active()) =>
                 {
                     // Release deadlines must still run during a stream or
                     // input-mode transition, even if scrolling is suspended.

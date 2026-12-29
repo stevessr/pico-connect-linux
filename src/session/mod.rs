@@ -162,6 +162,84 @@ fn cap_refresh_rates(displays: &[DisplayInfo], fps: u32) -> Vec<DisplayInfo> {
         .collect()
 }
 
+/// Flat 256-entry lookup table for dynamic channel roles on the packet hot path.
+struct ChannelRoleTable {
+    slots: Box<[Option<ChannelRole>; 256]>,
+    count: usize,
+}
+
+impl ChannelRoleTable {
+    fn new() -> Self {
+        let slots = std::iter::repeat_with(|| None)
+            .take(256)
+            .collect::<Vec<Option<ChannelRole>>>()
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .unwrap();
+        Self { slots, count: 0 }
+    }
+
+    #[inline]
+    fn get(&self, ch: &u8) -> Option<&ChannelRole> {
+        self.slots[*ch as usize].as_ref()
+    }
+
+    #[inline]
+    fn contains_key(&self, ch: &u8) -> bool {
+        self.slots[*ch as usize].is_some()
+    }
+
+    #[inline]
+    fn insert(&mut self, ch: u8, role: ChannelRole) -> Option<ChannelRole> {
+        let prev = self.slots[ch as usize].replace(role);
+        if prev.is_none() {
+            self.count += 1;
+        }
+        prev
+    }
+
+    #[inline]
+    fn remove(&mut self, ch: &u8) -> Option<ChannelRole> {
+        let prev = self.slots[*ch as usize].take();
+        if prev.is_some() {
+            self.count -= 1;
+        }
+        prev
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    #[cfg(test)]
+    fn entry(&mut self, ch: u8) -> ChannelRoleEntry<'_> {
+        ChannelRoleEntry {
+            slot: &mut self.slots[ch as usize],
+            count: &mut self.count,
+        }
+    }
+}
+
+#[cfg(test)]
+struct ChannelRoleEntry<'a> {
+    slot: &'a mut Option<ChannelRole>,
+    count: &'a mut usize,
+}
+
+#[cfg(test)]
+impl<'a> ChannelRoleEntry<'a> {
+    fn or_insert(self, default: ChannelRole) -> &'a mut ChannelRole {
+        if self.slot.is_none() {
+            *self.slot = Some(default);
+            *self.count += 1;
+        }
+        self.slot.as_mut().unwrap()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct EventDecodeScratch {
     vr_event: EventMessage,
@@ -252,7 +330,7 @@ pub struct PeerSession {
     connection_id: String,
     hmd_device_info: Option<DeviceInfo>,
     hmd_service_version: Option<String>,
-    channel_roles: HashMap<u8, ChannelRole>,
+    channel_roles: ChannelRoleTable,
     displays: Vec<DisplayInfo>,
     /// PCH window mappings successfully sent to this headset.
     pch_window_maps: BTreeMap<String, PchWindowMapEvent>,

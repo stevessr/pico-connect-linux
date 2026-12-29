@@ -429,6 +429,37 @@ impl ServerConfig {
         }
     }
 
+    /// Allocation-free protocol profile resolution matching
+    /// `ProtocolProfile::from_version(&self.reported_app_version_for_service(peer_name, hmd_service_version))`.
+    pub fn protocol_profile_for_service(
+        &self,
+        peer_name: Option<&str>,
+        hmd_service_version: Option<&str>,
+    ) -> ProtocolProfile {
+        if let Some(v) = self.app_version_name.as_deref() {
+            return ProtocolProfile::from_version(v);
+        }
+        match self.protocol {
+            crate::headset::ProtocolMode::Connect10 => {
+                ProtocolProfile::from_version(self.reported_app_version(peer_name))
+            }
+            crate::headset::ProtocolMode::Modern => ProtocolProfile::Modern20,
+            crate::headset::ProtocolMode::Auto => {
+                if peer_name.is_some_and(is_p4u_device_name) {
+                    return ProtocolProfile::Legacy10;
+                }
+                if hmd_service_version
+                    .and_then(crate::headset::PeerProtocol::from_service_version)
+                    == Some(crate::headset::PeerProtocol::Connect10)
+                {
+                    ProtocolProfile::Legacy10
+                } else {
+                    ProtocolProfile::Modern20
+                }
+            }
+        }
+    }
+
     pub fn protocol_profile(&self, peer_name: Option<&str>) -> ProtocolProfile {
         ProtocolProfile::from_version(self.reported_app_version(peer_name))
     }
