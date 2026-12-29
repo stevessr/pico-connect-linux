@@ -597,6 +597,8 @@ inline bool LinuxDpDirectOutput::InitRenderResources(uint32_t sc_cnt, VkImageLay
         for (uint32_t li = 0; li < kMaxDpLayers; ++li) {
             pack_desc_l_[slot][li] = sets_all[li * 2u];
             pack_desc_r_[slot][li] = sets_all[li * 2u + 1u];
+            pack_desc_views_l_[slot][li] = VK_NULL_HANDLE;
+            pack_desc_views_r_[slot][li] = VK_NULL_HANDLE;
         }
         meta_desc_top_[slot] = sets_all[kMaxDpLayers * 2u];
         meta_desc_bot_[slot] = sets_all[kMaxDpLayers * 2u + 1u];

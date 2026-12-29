@@ -143,27 +143,39 @@ inline bool LinuxDpDirectOutput::PresentDirect(
     // Descriptor/UBO slot: per buffer when frames overlap on the GPU, else slot 0.
     const uint32_t ds = async ? img_idx : 0u;
 
-    // Update Left & Right eye sampler descriptors for all submitted layers
+    // Update Left & Right eye sampler descriptors only when the bound image view changed.
     VkDescriptorImageInfo dis[kMaxDpLayers * 2]{};
     VkWriteDescriptorSet writes[kMaxDpLayers * 2]{};
+    uint32_t write_count = 0;
     for (uint32_t li = 0; li < nlayers; ++li) {
-        const uint32_t idx_l = li * 2u;
-        const uint32_t idx_r = li * 2u + 1u;
-        dis[idx_l] = {sampler_, left_views[li], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        dis[idx_r] = {sampler_, right_views[li], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-
-        writes[idx_l].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[idx_l].dstSet = pack_desc_l_[ds][li];
-        writes[idx_l].dstBinding = 0;
-        writes[idx_l].descriptorCount = 1;
-        writes[idx_l].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        writes[idx_l].pImageInfo = &dis[idx_l];
-
-        writes[idx_r] = writes[idx_l];
-        writes[idx_r].dstSet = pack_desc_r_[ds][li];
-        writes[idx_r].pImageInfo = &dis[idx_r];
+        if (pack_desc_views_l_[ds][li] != left_views[li]) {
+            dis[write_count] = {sampler_, left_views[li], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            auto& w = writes[write_count];
+            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w.dstSet = pack_desc_l_[ds][li];
+            w.dstBinding = 0;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            w.pImageInfo = &dis[write_count];
+            pack_desc_views_l_[ds][li] = left_views[li];
+            ++write_count;
+        }
+        if (pack_desc_views_r_[ds][li] != right_views[li]) {
+            dis[write_count] = {sampler_, right_views[li], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            auto& w = writes[write_count];
+            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w.dstSet = pack_desc_r_[ds][li];
+            w.dstBinding = 0;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            w.pImageInfo = &dis[write_count];
+            pack_desc_views_r_[ds][li] = right_views[li];
+            ++write_count;
+        }
     }
-    pfn_update_desc_(device_, nlayers * 2u, writes, 0, nullptr);
+    if (write_count > 0) {
+        pfn_update_desc_(device_, write_count, writes, 0, nullptr);
+    }
 
     // Official PICO Connect v20.6.7.8 `VideoProcessDPWindows` (`0x140324d38`) + `VideoProcessMetaData`
     // (`0x140351f90`): for `dp_mode == 1` (linear) and `dp_mode == 2` (fixed AADT), metadata gaze

@@ -156,8 +156,15 @@ public:
     void NotifyImportedImageDestroyed(VkImage img) {
         auto it = eye_views_.find(img);
         if (it != eye_views_.end()) {
+            const VkImageView view = it->second;
+            for (uint32_t s = 0; s < kMaxKmsBufs; ++s) {
+                for (uint32_t l = 0; l < kMaxDpLayers; ++l) {
+                    if (pack_desc_views_l_[s][l] == view) pack_desc_views_l_[s][l] = VK_NULL_HANDLE;
+                    if (pack_desc_views_r_[s][l] == view) pack_desc_views_r_[s][l] = VK_NULL_HANDLE;
+                }
+            }
             if (device_ && pfn_destroy_img_view_) {
-                pfn_destroy_img_view_(device_, it->second, nullptr);
+                pfn_destroy_img_view_(device_, view, nullptr);
             }
             eye_views_.erase(it);
         }
@@ -330,6 +337,8 @@ private:
     VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
     VkDescriptorSet pack_desc_l_[kMaxKmsBufs][kMaxDpLayers]{};
     VkDescriptorSet pack_desc_r_[kMaxKmsBufs][kMaxDpLayers]{};
+    VkImageView pack_desc_views_l_[kMaxKmsBufs][kMaxDpLayers]{};
+    VkImageView pack_desc_views_r_[kMaxKmsBufs][kMaxDpLayers]{};
     VkDescriptorSet meta_desc_top_[kMaxKmsBufs]{};
     VkDescriptorSet meta_desc_bot_[kMaxKmsBufs]{};
     VkPipelineLayout pack_layout_ = VK_NULL_HANDLE;
