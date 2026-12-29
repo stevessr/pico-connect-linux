@@ -26,6 +26,27 @@ fn message(text: &str) -> ClipboardUpdateEvent {
 }
 
 #[test]
+fn clipboard_unchanged_outcome_skips_history_update() {
+    let (_req, req_rx) = mpsc::sync_channel(1);
+    let (tx, result) = tokio::sync::mpsc::channel(1);
+    let mut bridge = Bridge {
+        worker: Some(Worker {
+            request: _req,
+            result,
+            started: Some(Instant::now()),
+            next_read: Instant::now() + Duration::from_secs(60),
+        }),
+        ..Default::default()
+    };
+    let _keep = req_rx;
+    let payload: Payload = "baseline".into();
+    bridge.history.observe(Some(payload.clone()), false);
+    tx.try_send(Ok(worker::ReadOutcome::Unchanged)).unwrap();
+    assert!(bridge.poll().is_none());
+    assert_eq!(bridge.history.previous.as_ref(), Some(&payload));
+}
+
+#[test]
 fn clipboard_config_defaults_off() {
     let mut config = crate::session::ServerConfig::default();
     assert!(!config.desktop_clipboard);
@@ -214,7 +235,7 @@ fn repeated_remote_updates_and_interleaved_local_changes() {
         assert_eq!(rx.try_recv().unwrap(), None);
     };
     let finish = |b: &mut Bridge, value: &str| {
-        tx.try_send(Ok(Some(value.into()))).unwrap();
+        tx.try_send(Ok(worker::ReadOutcome::Updated(Some(value.into())))).unwrap();
         b.poll()
     };
     begin_read(&mut bridge);
@@ -236,10 +257,10 @@ fn repeated_remote_updates_and_interleaved_local_changes() {
         let written = rx.try_recv().unwrap().unwrap();
         assert_eq!(written.text, text);
         bridge.receive(&update);
-        tx.try_send(Ok(Some(written.clone()))).unwrap();
+        tx.try_send(Ok(worker::ReadOutcome::Updated(Some(written.clone())))).unwrap();
         assert!(bridge.poll().is_none());
         begin_read(&mut bridge);
-        tx.try_send(Ok(Some(written))).unwrap();
+        tx.try_send(Ok(worker::ReadOutcome::Updated(Some(written)))).unwrap();
         assert!(bridge.poll().is_none());
     }
     for index in 1..=2 {
@@ -289,7 +310,7 @@ fn mock_baseline_change_echo_and_timeout() {
         bridge.worker.as_mut().unwrap().next_read = Instant::now();
         assert!(bridge.poll().is_none());
         assert_eq!(rx.try_recv().unwrap(), None);
-        tx.try_send(Ok(Some(value.into()))).unwrap();
+        tx.try_send(Ok(worker::ReadOutcome::Updated(Some(value.into())))).unwrap();
         assert_eq!(bridge.poll().map(|ev| ev.text).as_deref(), expected);
     }
     bridge.receive(&message("新内容").encode_to_vec());
@@ -300,7 +321,7 @@ fn mock_baseline_change_echo_and_timeout() {
         rx.try_recv().unwrap().as_ref().map(|p| p.text.as_str()),
         Some("远端")
     );
-    tx.try_send(Ok(Some("远端".into()))).unwrap();
+    tx.try_send(Ok(worker::ReadOutcome::Updated(Some("远端".into())))).unwrap();
     assert!(bridge.poll().is_none());
     bridge.worker.as_mut().unwrap().next_read = Instant::now();
     assert!(bridge.poll().is_none());
@@ -312,13 +333,13 @@ fn mock_baseline_change_echo_and_timeout() {
     bridge.receive(&message("最新").encode_to_vec());
     assert!(bridge.poll().is_none());
     assert!(rx.try_recv().is_err());
-    tx.try_send(Ok(Some("迟到的本机读取".into()))).unwrap();
+    tx.try_send(Ok(worker::ReadOutcome::Updated(Some("迟到的本机读取".into())))).unwrap();
     assert!(bridge.poll().is_none());
     assert_eq!(
         rx.try_recv().unwrap().as_ref().map(|p| p.text.as_str()),
         Some("最新")
     );
-    tx.try_send(Ok(Some("最新".into()))).unwrap();
+    tx.try_send(Ok(worker::ReadOutcome::Updated(Some("最新".into())))).unwrap();
     assert!(bridge.poll().is_none());
     assert!(!bridge.warned && bridge.restarts == 0);
 }
@@ -338,7 +359,7 @@ fn clipboard_backpressure_coalesces_until_success_and_revoke_discards() {
     bridge.history.observe(None, false);
     for text in ["old", "latest"] {
         bridge.worker.as_mut().unwrap().started = Some(Instant::now());
-        tx.try_send(Ok(Some(text.into()))).unwrap();
+        tx.try_send(Ok(worker::ReadOutcome::Updated(Some(text.into())))).unwrap();
         bridge.flush(|_| Ok(false)).unwrap();
         assert!(bridge.outgoing.is_some());
     }

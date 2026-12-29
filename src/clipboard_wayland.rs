@@ -141,6 +141,14 @@ impl Wayland {
         })
     }
 
+    pub(crate) fn read_if_changed(&mut self) -> Result<Option<Option<Payload>>> {
+        if !self.current.has_changed()? {
+            return Ok(None);
+        }
+        Ok(Some(self.current.borrow_and_update().clone()))
+    }
+
+    #[cfg(test)]
     pub(crate) fn read(&mut self) -> Result<Option<Payload>> {
         self.current.has_changed()?;
         Ok(self.current.borrow_and_update().clone())

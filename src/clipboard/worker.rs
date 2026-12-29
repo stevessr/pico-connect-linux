@@ -7,11 +7,16 @@ use crate::{clipboard_image, clipboard_wayland, clipboard_x11::Watcher as X11, g
 use super::Grant;
 use super::payload::{Payload, from_parts};
 
+pub(super) enum ReadOutcome {
+    Unchanged,
+    Updated(Option<Payload>),
+}
+
 // At most one in-flight operation, plus one coalesced remote update. Dropping the
 // session closes the request channel; the worker never polls on its own.
 pub(super) struct Worker {
     pub(super) request: mpsc::SyncSender<Option<Payload>>,
-    pub(super) result: tokio::sync::mpsc::Receiver<Result<Option<Payload>>>,
+    pub(super) result: tokio::sync::mpsc::Receiver<Result<ReadOutcome>>,
     pub(super) started: Option<Instant>,
     pub(super) next_read: Instant,
 }
@@ -73,11 +78,11 @@ impl Worker {
                             reopen = written.is_err();
                             written?;
                             if p.mime == "image/jpeg" && matches!(backend, Backend::Wayland(_)) {
-                                return Ok(from_parts(&p.mime, p.data, None));
+                                return Ok(ReadOutcome::Updated(from_parts(&p.mime, p.data, None)));
                             }
-                            Ok(Some(p))
+                            Ok(ReadOutcome::Updated(Some(p)))
                         } else {
-                            let read = backend.read();
+                            let read = backend.read_if_changed();
                             reopen = read.is_err();
                             read
                         }
@@ -153,17 +158,23 @@ impl Backend {
         }
     }
 
-    fn read(&mut self) -> Result<Option<Payload>> {
+    fn read_if_changed(&mut self) -> Result<ReadOutcome> {
         match self {
-            Self::Wayland(w) => w.read(),
-            Self::X11(x) => x.read(),
+            Self::Wayland(w) => Ok(match w.read_if_changed()? {
+                Some(v) => ReadOutcome::Updated(v),
+                None => ReadOutcome::Unchanged,
+            }),
+            Self::X11(x) => Ok(match x.read_if_changed()? {
+                Some(v) => ReadOutcome::Updated(v),
+                None => ReadOutcome::Unchanged,
+            }),
             Self::Gnome(g) => {
                 if !g.closed() {
-                    return g.read();
+                    return g.read().map(ReadOutcome::Updated);
                 }
                 tracing::warn!("GNOME selection closed; trying XWayland");
                 *self = Self::X11(X11::open()?);
-                self.read()
+                self.read_if_changed()
             }
         }
     }

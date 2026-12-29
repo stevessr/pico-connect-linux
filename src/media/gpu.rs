@@ -309,12 +309,38 @@ pub fn display_gpu(output_name: &str) -> Option<EncoderGpu> {
 }
 
 /// Return the nearest smart encoder selection (`gpu.preferred()`) for a connected physical display.
+/// Cached for 30 s to avoid probing `/sys/class/drm` and Vulkan on every 1 Hz adaptation tick.
 pub fn nearest_display_selection(output_name: &str) -> Option<EncoderSelection> {
-    let gpu = display_gpu(output_name)?;
-    Some(EncoderSelection {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Option<EncoderSelection>)>>> =
+        OnceLock::new();
+    const TTL: Duration = Duration::from_secs(30);
+    let trimmed = output_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cache = CACHE.get_or_init(Default::default);
+    let now = Instant::now();
+    if let Ok(guard) = cache.lock()
+        && let Some((at, sel)) = guard.get(trimmed)
+        && now.saturating_duration_since(*at) < TTL
+    {
+        return sel.clone();
+    }
+    let sel = display_gpu(trimmed).map(|gpu| EncoderSelection {
         backend: gpu.preferred(),
         gpu: Some(gpu.id),
-    })
+    });
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 32 {
+            guard.retain(|_, (at, _)| now.saturating_duration_since(*at) < TTL);
+        }
+        guard.insert(trimmed.to_string(), (now, sel.clone()));
+    }
+    sel
 }
 
 /// Detect the GPU currently used by the active Wayland compositor via `SO_PEERCRED` on

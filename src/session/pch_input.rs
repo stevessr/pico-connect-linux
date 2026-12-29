@@ -199,7 +199,13 @@ impl PeerSession {
             .iter()
             .find(|d| d.display_id == display_id)
             .and_then(|d| {
-                let mut rects = detect_logical_rects();
+                let (_, mut rects) = crate::desktop::display::cached_logical_rects();
+                crate::desktop::display::request_logical_rects_refresh();
+                if rects.is_empty() {
+                    rects = crate::desktop::display::detect_logical_rects_bounded(
+                        Duration::from_millis(120),
+                    );
+                }
                 fill_missing_display_rects(&mut rects, &self.displays);
                 rects.get(&d.display_name).map(|lr| {
                     let raw_x = lr.x as f64 + (desktop_x.clamp(0.0, 1.0) as f64) * (lr.width as f64);

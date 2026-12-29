@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 use ashpd::desktop::input_capture::{Barrier, BarrierPosition, Zones};
 
 use crate::desktop::display::{
-    LogicalMonitorRect, detect_logical_rects, fill_missing_display_rects, virtual_output_rects,
+    LogicalMonitorRect, fill_missing_display_rects, virtual_output_rects,
 };
 use crate::runtime::RuntimeState;
 
@@ -137,7 +137,13 @@ pub(super) fn resolve_activation_target(
     let mut safe_return_pos = None;
 
     if let Some((cx, cy)) = cursor_pos {
-        let mut logical_rects = detect_logical_rects();
+        let (_, mut logical_rects) = crate::desktop::display::cached_logical_rects();
+        crate::desktop::display::request_logical_rects_refresh();
+        if logical_rects.is_empty() {
+            logical_rects = crate::desktop::display::detect_logical_rects_bounded(
+                std::time::Duration::from_millis(120),
+            );
+        }
         let displays = status
             .read()
             .map(|s| s.displays.clone())

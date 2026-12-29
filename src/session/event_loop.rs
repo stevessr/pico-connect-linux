@@ -76,7 +76,7 @@ impl PeerSession {
                         self.clipboard_rx = None;
                     }
                 }
-                _ = clipboard_tick.tick(), if self.cfg.desktop_clipboard && self.clipboard_connected() => {
+                _ = clipboard_tick.tick(), if self.cfg.desktop_clipboard && self.active_vr.is_none() && self.clipboard_connected() => {
                     if let Err(err) = self.tick_clipboard() {
                         debug!(%err, "clipboard control channel closed");
                         break;

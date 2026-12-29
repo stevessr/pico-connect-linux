@@ -168,7 +168,10 @@ impl Bridge {
                     return Ok(None);
                 }
                 Err(TryRecvError::Disconnected) => anyhow::bail!("worker exited"),
-                Ok(Ok(value)) => {
+                Ok(Ok(super::worker::ReadOutcome::Unchanged)) => {
+                    self.warned = false;
+                }
+                Ok(Ok(super::worker::ReadOutcome::Updated(value))) => {
                     if self.writing {
                         tracing::info!("clipboard update applied");
                     }

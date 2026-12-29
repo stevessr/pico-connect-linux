@@ -329,6 +329,20 @@ impl Watcher {
         })
     }
 
+    pub(crate) fn read_if_changed(&mut self) -> Result<Option<Option<Payload>>> {
+        let mut changed = false;
+        while let Some(event) = self.monitor.conn.poll_for_event()? {
+            changed |= matches!(event, Event::XfixesSelectionNotify(_));
+        }
+        if !changed {
+            return Ok(None);
+        }
+        self.current = None;
+        self.current = self.clipboard.read()?;
+        Ok(Some(self.current.clone()))
+    }
+
+    #[cfg(test)]
     pub(crate) fn read(&mut self) -> Result<Option<Payload>> {
         let mut changed = false;
         while let Some(event) = self.monitor.conn.poll_for_event()? {
