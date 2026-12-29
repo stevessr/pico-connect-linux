@@ -111,6 +111,39 @@ pub(crate) fn allow_default_route_dial(
     }
 }
 
+/// Decide whether a discovered peer should be dialed and whether default-route fallback is allowed.
+///
+/// In `WiredFirst` mode, an active non-wired TCP session still triggers wired-only upgrade probes
+/// (`allow_fallback = false`) once an Ethernet interface matches the peer subnet.
+pub(crate) fn should_dial_discovered(
+    priority: NetworkPriority,
+    active: Option<TransportKind>,
+    existing_endpoint_kind: Option<TransportKind>,
+    has_wired_iface: bool,
+    session_count: usize,
+) -> (bool, bool) {
+    if priority == NetworkPriority::WiredOnly {
+        return (false, false);
+    }
+    match existing_endpoint_kind {
+        Some(TransportKind::Lan | TransportKind::Usb) => (false, false),
+        Some(TransportKind::Tcp) => {
+            if priority == NetworkPriority::WiredFirst && has_wired_iface {
+                (true, false)
+            } else {
+                (false, false)
+            }
+        }
+        None => {
+            if session_count >= MAX_WIFI_PEERS {
+                (false, false)
+            } else {
+                (true, allow_default_route_dial(priority, active))
+            }
+        }
+    }
+}
+
 // Bound idle transports too: a discovery advert is not a streaming request.
 const MAX_WIFI_PEERS: usize = 8;
 
@@ -121,18 +154,23 @@ struct ActiveSession {
     join: tokio::task::JoinHandle<()>,
 }
 
+async fn stop_session(mut session: ActiveSession, deadline: tokio::time::Instant) {
+    let _ = session.stop_tx.send(true);
+    // Dropping a timed-out JoinHandle detaches a session that can still
+    // spawn a receiver against the next service's socket path.
+    if tokio::time::timeout_at(deadline, &mut session.join).await.is_err() {
+        session.join.abort();
+        let _ = session.join.await;
+    }
+}
+
 async fn preempt_sessions(sessions: &mut Vec<ActiveSession>) {
     for session in sessions.iter() {
         let _ = session.stop_tx.send(true);
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    for mut session in sessions.drain(..) {
-        // Dropping a timed-out JoinHandle detaches a session that can still
-        // spawn a receiver against the next service's socket path.
-        if tokio::time::timeout_at(deadline, &mut session.join).await.is_err() {
-            session.join.abort();
-            let _ = session.join.await;
-        }
+    for session in sessions.drain(..) {
+        stop_session(session, deadline).await;
     }
 }
 
@@ -229,10 +267,17 @@ pub async fn start_server_runtime(
     spawn_udp_broadcast_discovery(
         cfg.service_id.clone(),
         local_port,
+        Arc::clone(&live_cfg),
         disc_tx.clone(),
         stop_rx.clone(),
     );
-    spawn_mdns_discovery(cfg.service_id.clone(), local_port, disc_tx, stop_rx.clone());
+    spawn_mdns_discovery(
+        cfg.service_id.clone(),
+        local_port,
+        Arc::clone(&live_cfg),
+        disc_tx,
+        stop_rx.clone(),
+    );
 
     // Start USB bulk watcher
     let (usb_tx, mut usb_rx) = mpsc::channel(8);
@@ -263,6 +308,7 @@ pub async fn start_server_runtime(
 
     handle.service_tasks.push(tokio::spawn(async move {
         let dialed_peers = Arc::new(Mutex::new(HashSet::<SocketAddr>::new()));
+        let upgrade_probing = Arc::new(Mutex::new(HashSet::<SocketAddr>::new()));
         let tcp_reconnect_registry = TcpReconnectRegistry::new();
         let (tcp_ready_tx, mut tcp_ready_rx) =
             mpsc::channel::<(PeerSender, mpsc::Receiver<TransportPacket>, bool, Option<SocketAddr>)>(16);
@@ -365,48 +411,78 @@ pub async fn start_server_runtime(
                     });
                 }
                 Some((tcp_sender, tcp_rx, initiate_handshake, dialed_addr)) = tcp_ready_rx.recv() => {
+                    if let Some(addr) = dialed_addr
+                        && let Ok(mut set) = upgrade_probing.lock()
+                    {
+                        set.remove(&addr);
+                    }
                     let priority = live_cfg.read().unwrap().network_priority;
                     let active_kind = refresh_active(&mut sessions);
                     let endpoint = dialed_addr.or_else(|| tcp_sender.peer_addr().parse().ok());
-                    if sessions.len() >= MAX_WIFI_PEERS
-                        || sessions.iter().any(|s| endpoint.is_some() && s.endpoint == endpoint)
-                    {
-                        if let Some(addr) = dialed_addr && let Ok(mut set) = dialed_peers.lock() {
-                            set.remove(&addr);
-                        }
-                        continue;
-                    }
                     let incoming = if crate::transport::lan::is_wired(tcp_sender.local_addr()) {
                         TransportKind::Lan
                     } else {
                         TransportKind::Tcp
                     };
-                    match decide_connection_action(priority, active_kind, incoming) {
-                        ConnectionAction::Reject => {
+                    let existing_idx = endpoint
+                        .and_then(|ep| sessions.iter().position(|s| s.endpoint == Some(ep)));
+                    let same_endpoint_upgrade = priority == NetworkPriority::WiredFirst
+                        && incoming == TransportKind::Lan
+                        && existing_idx.is_some_and(|i| sessions[i].kind == TransportKind::Tcp);
+                    if !same_endpoint_upgrade
+                        && (sessions.len() >= MAX_WIFI_PEERS || existing_idx.is_some())
+                    {
+                        if let Some(addr) = dialed_addr
+                            && !sessions.iter().any(|s| s.endpoint == Some(addr))
+                            && let Ok(mut set) = dialed_peers.lock()
+                        {
+                            set.remove(&addr);
+                        }
+                        continue;
+                    }
+                    if same_endpoint_upgrade {
+                        if let Some(idx) = existing_idx {
                             info!(
                                 peer = %tcp_sender.peer_addr(),
-                                ?priority,
                                 "{}",
-                                crate::i18n::tr("ignoring TCP connection due to network priority policy", "根据网络优先策略忽略 TCP 连接")
+                                crate::i18n::tr("upgrading active TCP session to wired Ethernet LAN", "正在将当前 TCP 会话升级至有线以太网 LAN")
                             );
-                            if let Some(addr) = dialed_addr
-                                && let Ok(mut set) = dialed_peers.lock()
-                            {
-                                set.remove(&addr);
-                            }
-                            continue;
+                            let old = sessions.remove(idx);
+                            stop_session(old, tokio::time::Instant::now() + Duration::from_secs(3)).await;
                         }
-                        ConnectionAction::Replace => {
-                            if active_kind == Some(TransportKind::Usb) {
+                    } else {
+                        match decide_connection_action(priority, active_kind, incoming) {
+                            ConnectionAction::Reject => {
                                 info!(
                                     peer = %tcp_sender.peer_addr(),
+                                    ?priority,
                                     "{}",
-                                    crate::i18n::tr("switching active session to TCP connection", "正在将当前会话切换至 TCP 连接")
+                                    crate::i18n::tr("ignoring TCP connection due to network priority policy", "根据网络优先策略忽略 TCP 连接")
                                 );
+                                if let Some(addr) = dialed_addr
+                                    && let Ok(mut set) = dialed_peers.lock()
+                                {
+                                    set.remove(&addr);
+                                }
+                                continue;
                             }
-                            preempt_sessions(&mut sessions).await;
+                            ConnectionAction::Replace => {
+                                if active_kind == Some(TransportKind::Usb) {
+                                    info!(
+                                        peer = %tcp_sender.peer_addr(),
+                                        "{}",
+                                        crate::i18n::tr("switching active session to TCP connection", "正在将当前会话切换至 TCP 连接")
+                                    );
+                                }
+                                preempt_sessions(&mut sessions).await;
+                            }
+                            ConnectionAction::Accept => {}
                         }
-                        ConnectionAction::Accept => {}
+                    }
+                    if let Some(addr) = dialed_addr
+                        && let Ok(mut set) = dialed_peers.lock()
+                    {
+                        set.insert(addr);
                     }
 
                     if let Some(addr) = endpoint && let Ok(mut st) = status.write() && st.wifi_links.insert(addr) {
@@ -478,59 +554,96 @@ pub async fn start_server_runtime(
                     }
                     let priority = live_cfg.read().unwrap().network_priority;
                     let active_kind = refresh_active(&mut sessions);
-                    let allow_fallback = allow_default_route_dial(priority, active_kind);
-                    let should_dial = auto_dial_discovered
-                        && priority != NetworkPriority::WiredOnly
-                        && sessions.len() < MAX_WIFI_PEERS
-                        && !sessions.iter().any(|s| s.endpoint == Some(peer.addr))
-                        && dialed_peers
-                            .lock()
-                            .map(|mut set| set.len() < MAX_WIFI_PEERS && set.insert(peer.addr))
-                            .unwrap_or(false);
+                    let existing_endpoint_kind = sessions
+                        .iter()
+                        .find(|s| s.endpoint == Some(peer.addr))
+                        .map(|s| s.kind);
+                    let interface = if auto_dial_discovered
+                        && priority == NetworkPriority::WiredFirst
+                        && matches!(existing_endpoint_kind, None | Some(TransportKind::Tcp))
+                    {
+                        crate::transport::lan::interface_for(peer.addr)
+                    } else {
+                        None
+                    };
+                    let (want_dial, allow_fallback) = if auto_dial_discovered {
+                        should_dial_discovered(
+                            priority,
+                            active_kind,
+                            existing_endpoint_kind,
+                            interface.is_some(),
+                            sessions.len(),
+                        )
+                    } else {
+                        (false, false)
+                    };
+                    let is_upgrade = existing_endpoint_kind == Some(TransportKind::Tcp);
+                    let should_dial = want_dial
+                        && if is_upgrade {
+                            upgrade_probing
+                                .lock()
+                                .map(|mut set| set.insert(peer.addr))
+                                .unwrap_or(false)
+                        } else {
+                            dialed_peers
+                                .lock()
+                                .map(|mut set| set.len() < MAX_WIFI_PEERS && set.insert(peer.addr))
+                                .unwrap_or(false)
+                        };
                     if should_dial {
                         let ready_tx = tcp_ready_tx.clone();
                         let dialed = Arc::clone(&dialed_peers);
+                        let probing = Arc::clone(&upgrade_probing);
                         let status = Arc::clone(&status);
                         let service_id = peer.service_id.clone();
                         let method = peer.method;
                         tokio::spawn(async move {
-                            let interface = if priority == NetworkPriority::WiredFirst {
-                                crate::transport::lan::interface_for(peer.addr)
-                            } else {
-                                None
-                            };
-                            if !allow_fallback && interface.is_none() {
-                                if let Ok(mut set) = dialed.lock() {
+                            let release_guard = |is_upgrade: bool| {
+                                let target = if is_upgrade { &probing } else { &dialed };
+                                if let Ok(mut set) = target.lock() {
                                     set.remove(&peer.addr);
                                 }
+                            };
+                            if !allow_fallback && interface.is_none() {
+                                release_guard(is_upgrade);
                                 return;
                             }
-                            info!(
-                                service_id = %service_id,
-                                addr = %peer.addr,
-                                method = method,
-                                "{}",
-                                crate::i18n::tr("discovered PICO HMD, initiating peer connection", "已发现 PICO 头显，正在发起对等连接")
-                            );
-                            push_runtime_log(
-                                &Some(status),
-                                format!("Discovered HMD {} ({}, {})", peer.addr, service_id, method),
-                            );
+                            if is_upgrade {
+                                debug!(
+                                    service_id = %service_id,
+                                    addr = %peer.addr,
+                                    iface = ?interface,
+                                    "probing wired Ethernet upgrade for active TCP peer"
+                                );
+                            } else {
+                                info!(
+                                    service_id = %service_id,
+                                    addr = %peer.addr,
+                                    method = method,
+                                    "{}",
+                                    crate::i18n::tr("discovered PICO HMD, initiating peer connection", "已发现 PICO 头显，正在发起对等连接")
+                                );
+                                push_runtime_log(
+                                    &Some(status),
+                                    format!("Discovered HMD {} ({}, {})", peer.addr, service_id, method),
+                                );
+                            }
                             match connect_tcp_on(peer.addr, interface, allow_fallback).await {
                                 Ok((sender, rx)) => {
-                                    if ready_tx.send((sender, rx, true, Some(peer.addr))).await.is_err()
-                                        && let Ok(mut set) = dialed.lock()
-                                    {
-                                        set.remove(&peer.addr);
+                                    if ready_tx.send((sender, rx, true, Some(peer.addr))).await.is_err() {
+                                        release_guard(is_upgrade);
                                     }
                                 }
                                 Err(e) => {
-                                    warn!(addr = %peer.addr, err = %e, "{}", crate::i18n::tr("connect to discovered peer failed", "连接已发现的头显节点失败"));
-                                    // Brief cooldown before allowing auto-redial
-                                    tokio::time::sleep(Duration::from_secs(3)).await;
-                                    if let Ok(mut set) = dialed.lock() {
-                                        set.remove(&peer.addr);
+                                    if is_upgrade {
+                                        debug!(addr = %peer.addr, err = %e, "wired Ethernet upgrade probe failed");
+                                        tokio::time::sleep(Duration::from_secs(5)).await;
+                                    } else {
+                                        warn!(addr = %peer.addr, err = %e, "{}", crate::i18n::tr("connect to discovered peer failed", "连接已发现的头显节点失败"));
+                                        // Brief cooldown before allowing auto-redial
+                                        tokio::time::sleep(Duration::from_secs(3)).await;
                                     }
+                                    release_guard(is_upgrade);
                                 }
                             }
                         });

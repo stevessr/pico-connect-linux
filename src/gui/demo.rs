@@ -125,6 +125,7 @@ pub fn fill(s: &mut Gui) {
         hmd_os: "Android".into(),
         peer_addr: "192.168.1.42:54321".into(),
         is_usb: false,
+        lan_link: None,
         desktop_streaming: false,
         vr_streaming: true,
     });

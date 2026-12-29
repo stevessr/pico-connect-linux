@@ -2,13 +2,16 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 use super::DiscoveredPeer;
+use crate::runtime::NetworkPriority;
+use crate::session::ServerConfig;
 
 pub const MDNS_SERVICE_TYPE: &str = "_picoxrss2._tcp.local.";
 
@@ -35,14 +38,39 @@ fn resolved_peers(info: &ServiceInfo, local: &str) -> Vec<DiscoveredPeer> {
         .collect()
 }
 
+fn sync_mdns_interfaces(mdns: &ServiceDaemon, prev: &mut Vec<String>, priority: NetworkPriority) {
+    let next = crate::transport::lan::mdns_disabled_interfaces(priority);
+    if next == *prev {
+        return;
+    }
+    for name in prev.iter().filter(|n| !next.contains(n)) {
+        if let Err(e) = mdns.enable_interface(IfKind::Name(name.clone())) {
+            debug!(interface = %name, err = %e, "mDNS enable_interface failed");
+        }
+    }
+    for name in next.iter().filter(|n| !prev.contains(n)) {
+        if let Err(e) = mdns.disable_interface(IfKind::Name(name.clone())) {
+            debug!(interface = %name, err = %e, "mDNS disable_interface failed");
+        }
+    }
+    debug!(?priority, disabled = ?next, "mDNS interface policy updated");
+    *prev = next;
+}
+
 /// Advertise our local TCP service and browse for PICO headsets over mDNS (cleanly shut down on stop).
 pub fn spawn_mdns_discovery(
     local_service_id: String,
     tcp_service_port: u16,
+    live_cfg: Arc<RwLock<ServerConfig>>,
     discovered_tx: mpsc::Sender<DiscoveredPeer>,
     stop_rx: watch::Receiver<bool>,
 ) {
     tokio::task::spawn_blocking(move || {
+        let priority = live_cfg.read().unwrap().network_priority;
+        if priority == NetworkPriority::WiredOnly {
+            info!("mDNS discovery disabled in wired-only mode");
+            return;
+        }
         let mdns = match ServiceDaemon::new() {
             Ok(d) => d,
             Err(e) => {
@@ -50,6 +78,9 @@ pub fn spawn_mdns_discovery(
                 return;
             }
         };
+
+        let mut disabled = Vec::new();
+        sync_mdns_interfaces(&mdns, &mut disabled, priority);
 
         let host_label = format!("{}.local.", local_service_id.replace(['.', ' '], "-"));
         let svc_info = match ServiceInfo::new(
@@ -115,6 +146,11 @@ pub fn spawn_mdns_discovery(
                 }
             }
             if refresh.elapsed() >= Duration::from_secs(4) {
+                let priority = live_cfg.read().unwrap().network_priority;
+                if priority == NetworkPriority::WiredOnly {
+                    break;
+                }
+                sync_mdns_interfaces(&mdns, &mut disabled, priority);
                 for peer in services.values().flatten() {
                     let _ = discovered_tx.try_send(peer.clone());
                 }

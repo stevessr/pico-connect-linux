@@ -86,6 +86,9 @@ impl PeerSession {
                     hmd_os,
                     peer_addr: self.sender.peer_addr().to_string(),
                     is_usb: self.sender.is_usb(),
+                    lan_link: (!self.sender.is_usb())
+                        .then(|| crate::transport::lan::wired_link_info(self.sender.local_addr()))
+                        .flatten(),
                     desktop_streaming: !self.active_desktop.is_empty(),
                     vr_streaming: self.active_vr.is_some(),
                 },
@@ -148,7 +151,11 @@ impl PeerSession {
             self.video_sample_scratch.clear();
             self.session_gpu_monitor = None;
             self.modern_panel_wire_sent_at = None;
-            self.record_telemetry(|st| { st.host_stream_telemetry = None; st.host_gpu_telemetry = None; });
+            self.record_telemetry(|st| {
+                st.host_stream_telemetry = None;
+                st.host_gpu_telemetry = None;
+                st.host_tcp_link = None;
+            });
             return Ok(());
         }
         if self.active_vr.is_none() {
@@ -158,7 +165,27 @@ impl PeerSession {
             self.session_gpu_monitor = crate::desktop::nvidia_budget::Monitor::for_sole_nvidia_gpu();
         }
         let gpu = crate::desktop::nvidia_budget::latest_unique();
-        self.record_telemetry(|st| st.host_gpu_telemetry = gpu.clone());
+        let tcp_link = if self.sender.is_usb() {
+            None
+        } else {
+            self.sender
+                .video_network_feedback(&[])
+                .and_then(|f| {
+                    let sampled_at = f.link.sampled_at?;
+                    (f.link.is_fresh(now) && f.link.rtt_us > 0).then_some(
+                        crate::runtime::HostTcpLinkTelemetry {
+                            sampled_at,
+                            rtt_us: f.link.rtt_us,
+                            unsent_bytes: f.link.unsent_bytes,
+                            retrans: f.link.retrans,
+                        },
+                    )
+                })
+        };
+        self.record_telemetry(|st| {
+            st.host_gpu_telemetry = gpu.clone();
+            st.host_tcp_link = tcp_link;
+        });
         let mut current = std::mem::take(&mut self.video_sample_scratch);
         current.clear();
         for (id, (ch, _)) in &self.video_tx_channels {

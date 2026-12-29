@@ -10,10 +10,11 @@ pub use server::{NetworkPriority, start_server_runtime};
 #[cfg(test)]
 pub(crate) use server::{
     ConnectionAction, TransportKind, allow_default_route_dial, decide_connection_action,
+    should_dial_discovered,
 };
 pub use state::{
-    ConnectedPeerInfo, DesktopEncoderStatus, PortalDialogGuard, RuntimeState, TrackingControlCmd,
-    push_runtime_log,
+    ConnectedPeerInfo, DesktopEncoderStatus, HostTcpLinkTelemetry, PortalDialogGuard,
+    RuntimeState, TrackingControlCmd, push_runtime_log,
 };
 #[cfg(test)]
 use state::MAX_LOG_LINES;

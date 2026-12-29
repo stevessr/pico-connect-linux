@@ -137,3 +137,19 @@ fn network_priority_connection_decisions() {
     assert_eq!(decide_connection_action(WirelessOnly, None, Tcp), Accept);
     assert!(allow_default_route_dial(WirelessOnly, None));
 }
+
+#[test]
+fn wired_first_probes_upgrade_for_active_tcp_without_fallback() {
+    use NetworkPriority::*;
+    use TransportKind::*;
+
+    assert_eq!(should_dial_discovered(WiredFirst, Some(Tcp), Some(Tcp), true, 1), (true, false));
+    assert_eq!(should_dial_discovered(WiredFirst, Some(Tcp), Some(Tcp), false, 1), (false, false));
+    assert_eq!(should_dial_discovered(WiredFirst, Some(Lan), Some(Lan), true, 1), (false, false));
+    assert_eq!(should_dial_discovered(WiredFirst, Some(Usb), Some(Usb), true, 1), (false, false));
+    assert_eq!(should_dial_discovered(WirelessFirst, Some(Tcp), Some(Tcp), true, 1), (false, false));
+    assert_eq!(should_dial_discovered(WiredOnly, None, None, true, 0), (false, false));
+    assert_eq!(should_dial_discovered(WiredFirst, Some(Tcp), None, false, 8), (false, false));
+    assert_eq!(should_dial_discovered(WiredFirst, Some(Usb), None, true, 1), (true, false));
+    assert_eq!(should_dial_discovered(WiredFirst, Some(Tcp), None, true, 1), (true, true));
+}

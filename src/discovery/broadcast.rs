@@ -6,6 +6,7 @@
 //! - Payload: raw serialized `ps_service::BroadcastMessage { password, id, port }`
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use prost::Message;
@@ -16,6 +17,9 @@ use tracing::{debug, info, warn};
 
 use super::DiscoveredPeer;
 use crate::proto::ps_service::BroadcastMessage;
+use crate::runtime::NetworkPriority;
+use crate::session::ServerConfig;
+use crate::transport::lan::{LanIpv4Interface, collect_lan_ipv4_interfaces, select_lan_interfaces};
 
 pub const BROADCAST_PASSWORD: &str = "PicoStreamingServiceDiscoveryBroadcast000";
 // The 10.6.6 BroadcastServer expires a service after 1500 ms. A two-second
@@ -36,49 +40,136 @@ fn bind_reusable_udp(port: u16) -> anyhow::Result<UdpSocket> {
     Ok(UdpSocket::from_std(std_sock)?)
 }
 
-fn directed_ipv4_broadcasts() -> Vec<Ipv4Addr> {
-    let mut addrs = Vec::new();
-    #[cfg(unix)]
+#[cfg(target_os = "linux")]
+fn send_via_pktinfo_raw(
+    fd: std::os::unix::io::RawFd,
+    payload: &[u8],
+    dst: SocketAddrV4,
+    ifindex: u32,
+    src_ip: Ipv4Addr,
+) -> std::io::Result<usize> {
+    #[repr(C)]
+    union CmsgBuf {
+        _align: libc::cmsghdr,
+        bytes: [u8; 64],
+    }
+
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::in_pktinfo>() as u32) } as usize;
+    if space > 64 {
+        return Err(std::io::Error::other("in_pktinfo cmsg exceeds buffer"));
+    }
+
+    let sin = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: dst.port().to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_ne_bytes(dst.ip().octets()),
+        },
+        sin_zero: [0; 8],
+    };
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr() as *mut libc::c_void,
+        iov_len: payload.len(),
+    };
+    let mut cmsg_buf = CmsgBuf { bytes: [0; 64] };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_name = (&sin as *const libc::sockaddr_in) as *mut libc::c_void;
+    msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = unsafe { cmsg_buf.bytes.as_mut_ptr() } as *mut libc::c_void;
+    msg.msg_controllen = space;
+
     unsafe {
-        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
-            let mut cur = ifap;
-            while !cur.is_null() {
-                let ifa = &*cur;
-                let flags = ifa.ifa_flags as i32;
-                let is_up = (flags & libc::IFF_UP) != 0;
-                let is_bcast = (flags & libc::IFF_BROADCAST) != 0;
-                let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
-                if is_up && is_bcast && !is_loopback && !ifa.ifa_ifu.is_null() {
-                    let sa = &*ifa.ifa_ifu;
-                    if sa.sa_family as i32 == libc::AF_INET {
-                        let sin = &*(ifa.ifa_ifu as *const libc::sockaddr_in);
-                        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                        if !ip.is_unspecified() && !ip.is_loopback() && !addrs.contains(&ip) {
-                            addrs.push(ip);
-                        }
-                    }
-                }
-                cur = ifa.ifa_next;
-            }
-            libc::freeifaddrs(ifap);
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if cmsg.is_null() {
+            return Err(std::io::Error::other("CMSG_FIRSTHDR returned null"));
+        }
+        (*cmsg).cmsg_level = libc::IPPROTO_IP;
+        (*cmsg).cmsg_type = libc::IP_PKTINFO;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as u32) as _;
+        let pktinfo = libc::in_pktinfo {
+            ipi_ifindex: ifindex as libc::c_int,
+            ipi_spec_dst: libc::in_addr {
+                s_addr: u32::from_ne_bytes(src_ip.octets()),
+            },
+            ipi_addr: libc::in_addr { s_addr: 0 },
+        };
+        std::ptr::write_unaligned(libc::CMSG_DATA(cmsg) as *mut libc::in_pktinfo, pktinfo);
+        msg.msg_controllen = (*cmsg).cmsg_len;
+
+        let rc = libc::sendmsg(fd, &msg, 0);
+        if rc < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(rc as usize)
         }
     }
-    if !addrs.contains(&Ipv4Addr::BROADCAST) {
-        addrs.push(Ipv4Addr::BROADCAST);
+}
+
+async fn send_broadcast_on_target(
+    sock: &UdpSocket,
+    payload: &[u8],
+    target: &LanIpv4Interface,
+    bcast_port: u16,
+) -> std::io::Result<usize> {
+    let dst = SocketAddrV4::new(Ipv4Addr::BROADCAST, bcast_port);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        loop {
+            sock.writable().await?;
+            match sock.try_io(tokio::io::Interest::WRITABLE, || {
+                send_via_pktinfo_raw(sock.as_raw_fd(), payload, dst, target.ifindex, target.local_ip)
+            }) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                res => return res,
+            }
+        }
     }
-    addrs
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = target;
+        sock.send_to(payload, SocketAddr::V4(dst)).await
+    }
+}
+
+async fn announce_by_policy(
+    sock: &UdpSocket,
+    payload: &[u8],
+    bcast_port: u16,
+    priority: NetworkPriority,
+) {
+    if priority == NetworkPriority::WiredOnly {
+        return;
+    }
+    let targets = select_lan_interfaces(&collect_lan_ipv4_interfaces(), priority);
+    for target in &targets {
+        if let Err(e) = send_broadcast_on_target(sock, payload, target, bcast_port).await {
+            debug!(
+                port = bcast_port,
+                iface = %target.name,
+                ifindex = target.ifindex,
+                src = %target.local_ip,
+                dst = %Ipv4Addr::BROADCAST,
+                "{}",
+                crate::tr_fmt!("UDP broadcast send error: {e}", "UDP 广播发送失败：{e}")
+            );
+        }
+    }
 }
 
 /// Spawn stoppable UDP broadcast announce + listen loops on all three PICO discovery ports.
 pub fn spawn_udp_broadcast_discovery(
     local_service_id: String,
     tcp_service_port: u16,
+    live_cfg: Arc<RwLock<ServerConfig>>,
     discovered_tx: mpsc::Sender<DiscoveredPeer>,
     stop_rx: watch::Receiver<bool>,
 ) {
     for &bcast_port in BROADCAST_PORTS {
         let local_id = local_service_id.clone();
+        let cfg = Arc::clone(&live_cfg);
         let tx = discovered_tx.clone();
         let mut stop = stop_rx.clone();
         tokio::spawn(async move {
@@ -120,12 +211,8 @@ pub fn spawn_udp_broadcast_discovery(
                         break;
                     }
                     _ = interval.tick() => {
-                        for ip in directed_ipv4_broadcasts() {
-                            let dst = SocketAddr::V4(SocketAddrV4::new(ip, bcast_port));
-                            if let Err(e) = sock.send_to(&announce_bytes, dst).await {
-                                debug!(port = bcast_port, dst = %dst, "{}", crate::tr_fmt!("UDP broadcast send error: {e}", "UDP 广播发送失败：{e}"));
-                            }
-                        }
+                        let priority = cfg.read().unwrap().network_priority;
+                        announce_by_policy(&sock, &announce_bytes, bcast_port, priority).await;
                     }
                     recv = sock.recv_from(&mut buf) => {
                         match recv {
@@ -159,5 +246,46 @@ pub fn spawn_udp_broadcast_discovery(
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lan_interfaces_are_unique_and_non_loopback() {
+        let ifaces = collect_lan_ipv4_interfaces();
+        for (i, t) in ifaces.iter().enumerate() {
+            assert_ne!(t.ifindex, 0);
+            assert!(!t.local_ip.is_loopback() && !t.local_ip.is_unspecified());
+            assert!(!t.netmask.is_unspecified());
+            assert!(!ifaces[..i].contains(t));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pktinfo_sendmsg_delivers_on_loopback() {
+        use std::os::unix::io::AsRawFd;
+        let lo_idx = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
+        assert_ne!(lo_idx, 0);
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let port = rx.local_addr().unwrap().port();
+        let tx = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let sent = send_via_pktinfo_raw(
+            tx.as_raw_fd(),
+            b"pico-pktinfo",
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+            lo_idx,
+            Ipv4Addr::LOCALHOST,
+        )
+        .unwrap();
+        assert_eq!(sent, b"pico-pktinfo".len());
+        let mut buf = [0u8; 32];
+        let (n, src) = rx.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"pico-pktinfo");
+        assert_eq!(src.ip(), Ipv4Addr::LOCALHOST);
     }
 }

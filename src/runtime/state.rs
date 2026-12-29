@@ -122,6 +122,8 @@ pub struct ConnectedPeerInfo {
     pub hmd_os: String,
     pub peer_addr: String,
     pub is_usb: bool,
+    /// Present when the TCP session is bound to a wired Ethernet interface.
+    pub lan_link: Option<crate::transport::lan::LanLinkInfo>,
     pub desktop_streaming: bool,
     pub vr_streaming: bool,
 }
@@ -130,6 +132,18 @@ impl ConnectedPeerInfo {
     pub fn supports_pch(&self) -> bool {
         crate::session::ProtocolProfile::from_version(&self.protocol_version).modern()
     }
+
+    pub fn is_lan(&self) -> bool {
+        !self.is_usb && self.lan_link.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostTcpLinkTelemetry {
+    pub sampled_at: std::time::Instant,
+    pub rtt_us: u32,
+    pub unsent_bytes: u32,
+    pub retrans: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,6 +190,7 @@ pub struct RuntimeState {
     pub motion_tracker_locations: std::collections::BTreeMap<u32, (std::time::Instant, crate::proto::ps_rpc::MotionTrackerSpaceLocation)>,
     pub host_desktop_encoders: Vec<DesktopEncoderStatus>,
     pub host_gpu_telemetry: Option<crate::desktop::nvidia_budget::GpuSample>,
+    pub host_tcp_link: Option<HostTcpLinkTelemetry>,
     pub host_stream_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::UpdateStreamingStatisticsEvent)>,
     pub stream_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::UpdateStreamingStatisticsEvent)>,
     pub desktop_telemetry: Option<(std::time::Instant, crate::proto::ps_rpc::pico_connect::UpdateDesktopStreamingStatisticsEvent)>,
@@ -213,6 +228,7 @@ impl Default for RuntimeState {
             motion_tracker_locations: Default::default(),
             host_desktop_encoders: Vec::new(),
             host_gpu_telemetry: None,
+            host_tcp_link: None,
             host_stream_telemetry: None,
             stream_telemetry: None,
             desktop_telemetry: None,
@@ -232,6 +248,7 @@ impl RuntimeState {
         self.motion_tracker_locations.clear();
         self.host_desktop_encoders.clear();
         self.host_gpu_telemetry = None;
+        self.host_tcp_link = None;
         self.host_stream_telemetry = None;
         self.stream_telemetry = None;
         self.desktop_telemetry = None;

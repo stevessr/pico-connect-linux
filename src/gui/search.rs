@@ -34,7 +34,7 @@ fn aliases(section: &str) -> &'static str {
         "overview-status" => "连接状态 connection headset",
         "overview-peers" => "发现头显 discovered headsets",
         "overview-tracking" => "实时追踪 live tracking",
-        "overview-telemetry" => "串流遥测 网络延迟 丢包 PC 供电方式 电池 直流电 电源 交流电 telemetry latency loss power battery",
+        "overview-telemetry" => "串流遥测 网络延迟 丢包 有线 以太网 速率 重传 RTT PC 供电方式 电池 直流电 电源 交流电 telemetry latency loss wired ethernet lan speed rtt retrans power battery",
         "overview-trackers" => "追踪器 trackers",
         "stream-vr" => "分辨率 刷新率 画面来源 帧率 resolution refresh fps frame source steamvr",
         "stream-encoding" => "编码器 编码测速 多屏并发 实屏采集 benchmark 编码显卡 编码 GPU 多显卡 就近 智能 分屏 独立显卡 VR显卡 封包 encoder codec av1 hevc avc h.264 h264 h265 10-bit nvenc nearest per-display routing packet intel quick sync qsv vpl oneVPL Intel VPL va-api vaapi vulkan video svt svt-hevc svt-av1 QSV 高效能旁路 VDENC low_power 色域图 CIE xy gamut 色彩矩阵 色彩空间 色彩范围 像素格式 全范围 BT.709 BT.601 NV12 P010 color matrix range pixel format",

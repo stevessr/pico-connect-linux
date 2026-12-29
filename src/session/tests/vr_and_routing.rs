@@ -514,6 +514,7 @@ async fn decode_scratch_reuses_buffers_across_high_rate_events() {
             hmd_os: "Android".into(),
             peer_addr: "127.0.0.1:0".into(),
             is_usb: false,
+            lan_link: None,
             desktop_streaming: false,
             vr_streaming: true,
         });

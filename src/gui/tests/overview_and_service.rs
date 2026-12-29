@@ -166,6 +166,97 @@ fn coexisting_services_render_as_two_endpoints() {
 }
 
 #[test]
+fn overview_adapts_hero_and_telemetry_for_wired_lan() {
+    use pico_connect_linux::{
+        proto::ps_rpc::pico_connect::{DesktopStreamingHmdEvent, UpdateStreamingStatisticsEvent},
+        runtime::HostTcpLinkTelemetry,
+        transport::lan::LanLinkInfo,
+    };
+    let mut rt = scene("overview");
+    rt.state.lang = crate::state::Lang::En;
+    let peer = rt.state.st.connected_peer.as_mut().unwrap();
+    peer.is_usb = false;
+    peer.lan_link = Some(LanLinkInfo {
+        interface: "enp0s20f0u3".into(),
+        local_addr: "192.168.1.195:36346".parse().unwrap(),
+        speed_mbps: Some(2500),
+        duplex: Some("full".into()),
+    });
+    let now = std::time::Instant::now();
+    rt.state.st.host_tcp_link = Some(HostTcpLinkTelemetry {
+        sampled_at: now,
+        rtt_us: 280,
+        unsent_bytes: 0,
+        retrans: 0,
+    });
+    rt.state.st.link_telemetry = Some((
+        now,
+        DesktopStreamingHmdEvent {
+            wireless_channel: "149".into(),
+            wireless_rssi: "-55 dBm".into(),
+            usb_type: "USB 3.0".into(),
+            ..Default::default()
+        },
+    ));
+    rt.state.st.host_stream_telemetry = Some((
+        now,
+        UpdateStreamingStatisticsEvent {
+            use_wire_network_flag: true,
+            power_cable_plug_flag: true,
+            ..Default::default()
+        },
+    ));
+    settle(&mut rt);
+    let elements = rt.elements();
+    let texts: Vec<&str> = elements
+        .iter()
+        .filter_map(|e| e.text.as_deref())
+        .collect();
+    assert!(texts.contains(&"Ethernet"), "{texts:?}");
+    assert!(!texts.contains(&"Wi-Fi"), "{texts:?}");
+    assert!(texts.contains(&"Wired Ethernet (LAN)"), "{texts:?}");
+    assert!(texts.contains(&"enp0s20f0u3"), "{texts:?}");
+    assert!(texts.contains(&"2.5 Gbps · Full duplex"), "{texts:?}");
+    assert!(texts.contains(&"0.28 ms"), "{texts:?}");
+    assert!(texts.contains(&"0.0 KiB"), "{texts:?}");
+    assert!(texts.contains(&"Wired"), "{texts:?}");
+    assert!(!texts.contains(&"Wi-Fi channel"), "{texts:?}");
+    assert!(!texts.contains(&"Wi-Fi signal"), "{texts:?}");
+    assert!(!texts.contains(&"USB type"), "{texts:?}");
+    assert!(!texts.contains(&"USB speed"), "{texts:?}");
+}
+
+#[test]
+fn overview_hides_wifi_rows_for_usb_peer() {
+    use pico_connect_linux::proto::ps_rpc::pico_connect::DesktopStreamingHmdEvent;
+    let mut rt = scene("overview");
+    rt.state.lang = crate::state::Lang::En;
+    let peer = rt.state.st.connected_peer.as_mut().unwrap();
+    peer.is_usb = true;
+    peer.lan_link = None;
+    rt.state.st.link_telemetry = Some((
+        std::time::Instant::now(),
+        DesktopStreamingHmdEvent {
+            wireless_channel: "149".into(),
+            usb_type: "USB 3.2".into(),
+            usb_speed: "5 Gbps".into(),
+            ..Default::default()
+        },
+    ));
+    settle(&mut rt);
+    let elements = rt.elements();
+    let texts: Vec<&str> = elements
+        .iter()
+        .filter_map(|e| e.text.as_deref())
+        .collect();
+    assert!(texts.contains(&"USB"), "{texts:?}");
+    assert!(texts.contains(&"USB type"), "{texts:?}");
+    assert!(texts.contains(&"USB 3.2"), "{texts:?}");
+    assert!(texts.contains(&"5 Gbps"), "{texts:?}");
+    assert!(!texts.contains(&"Wi-Fi channel"), "{texts:?}");
+}
+
+#[test]
 fn service_actions_and_profile_replacement_require_explicit_confirmation() {
     let mut rt = scene("stream");
     settle(&mut rt);

@@ -39,7 +39,13 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
                 (false, true) => s.t("VR 串流", "VR"),
                 (false, false) => s.t("待机", "Idle"),
             };
-            let link = if peer.is_usb { "USB" } else { "Wi-Fi" };
+            let link = if peer.is_usb {
+                "USB"
+            } else if peer.is_lan() {
+                s.t("有线 LAN", "Ethernet")
+            } else {
+                "Wi-Fi"
+            };
             let connect10 = peer.protocol == PeerProtocol::Connect10;
             // 10.6.x does not take part in clock sync.
             let clock_offset = if connect10 || vr.clock_offset_us.abs() > 10_000_000 {
@@ -66,7 +72,17 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
                     ))
                     .child(metric(k, clock_offset, s.t("时钟偏移", "Clock offset"))),
             );
-            card = card.child(muted(k, format!("{} · {}", peer.hmd_name, peer.peer_addr)).w_full().wrap());
+            let subtitle = if let Some(lan) = &peer.lan_link {
+                let speed = format_lan_speed_short(lan);
+                if speed.is_empty() {
+                    format!("{} · {} · {}", peer.hmd_name, peer.peer_addr, lan.interface)
+                } else {
+                    format!("{} · {} · {} ({speed})", peer.hmd_name, peer.peer_addr, lan.interface)
+                }
+            } else {
+                format!("{} · {}", peer.hmd_name, peer.peer_addr)
+            };
+            card = card.child(muted(k, subtitle).w_full().wrap());
         } else if s.pending_start.is_some() {
             card = card.child(muted(k, s.t("正在应用设置…", "Applying settings…")));
         } else if s.running() {
@@ -286,6 +302,29 @@ fn battery_label(percent: i32) -> String {
     if (0..=100).contains(&percent) { format!("{percent}%") } else { "—".into() }
 }
 
+fn format_lan_speed_short(lan: &pico_connect_linux::transport::lan::LanLinkInfo) -> String {
+    let Some(mbps) = lan.speed_mbps else {
+        return String::new();
+    };
+    if mbps >= 1000 && mbps % 1000 == 0 {
+        format!("{} Gbps", mbps / 1000)
+    } else if mbps >= 1000 {
+        format!("{:.1} Gbps", mbps as f64 / 1000.0)
+    } else {
+        format!("{mbps} Mbps")
+    }
+}
+
+fn format_rtt_ms(rtt_us: u32) -> String {
+    if rtt_us == 0 {
+        "—".into()
+    } else if rtt_us < 10_000 {
+        format!("{:.2} ms", rtt_us as f64 / 1000.0)
+    } else {
+        format!("{:.1} ms", rtt_us as f64 / 1000.0)
+    }
+}
+
 fn telemetry(s: &Gui, k: &Kit) -> El {
     let st = &s.st;
     let mut rows = Vec::new();
@@ -293,16 +332,48 @@ fn telemetry(s: &Gui, k: &Kit) -> El {
     let number = |n: i64, suffix: &str| if n > 0 { format!("{n} {suffix}") } else { "—".into() };
     let rate = |n: i64| if n > 0 { format!("{:.1} Mbps", n as f64 / 1000.0) } else { "—".into() };
     let line = |label: &str, value: String| ui::item(k, label, muted(k, value));
+    let active_peer = st.connected_peer.as_ref();
+    let is_lan = active_peer.is_some_and(|p| p.is_lan());
+    let is_usb = active_peer.is_some_and(|p| p.is_usb);
+    if let Some(lan) = active_peer.and_then(|p| p.lan_link.as_ref()) {
+        let speed = format_lan_speed_short(lan);
+        let speed_label = match (speed.is_empty(), lan.duplex.as_deref()) {
+            (true, _) => "—".to_owned(),
+            (false, Some("full")) => format!("{speed} · {}", s.t("全双工", "Full duplex")),
+            (false, Some("half")) => format!("{speed} · {}", s.t("半双工", "Half duplex")),
+            (false, _) => speed,
+        };
+        rows.push(row_pad(muted(k, s.t("有线网络 · 本机接口", "Wired Ethernet · local interface"))));
+        rows.extend([
+            line(s.t("连接类型", "Connection type"), s.t("有线以太网 (LAN)", "Wired Ethernet (LAN)").to_owned()),
+            line(s.t("网卡接口", "Interface"), lan.interface.clone()),
+            line(s.t("本机地址", "Local address"), lan.local_addr.to_string()),
+            line(s.t("有线链路速率", "Ethernet link speed"), speed_label),
+        ]);
+    }
+    if let Some(tcp) = &st.host_tcp_link && fresh(&tcp.sampled_at) {
+        rows.extend([
+            line(s.t("TCP 往返延迟 (RTT)", "TCP round-trip (RTT)"), format_rtt_ms(tcp.rtt_us)),
+            line(s.t("TCP 发送缓冲积压", "TCP unsent queue"), format!("{:.1} KiB", tcp.unsent_bytes as f64 / 1024.0)),
+            line(s.t("TCP 累计重传", "TCP retransmits"), tcp.retrans.to_string()),
+        ]);
+    }
     if let Some((t, v)) = &st.link_telemetry && fresh(t) {
         let val = |x: &str| if x.is_empty() { "—".into() } else { x.to_owned() };
-        rows.extend([
-            line(s.t("无线信道", "Wi-Fi channel"), val(&v.wireless_channel)),
-            line(s.t("无线信号", "Wi-Fi signal"), val(&v.wireless_rssi)),
-            line(s.t("无线链路速率", "Wi-Fi link speed"), val(&v.wireless_speed)),
-            line(s.t("无线频率", "Wi-Fi frequency"), val(&v.wireless_frequency)),
-            line(s.t("USB 类型", "USB type"), val(&v.usb_type)),
-            line(s.t("USB 速率", "USB speed"), val(&v.usb_speed)),
-        ]);
+        if !is_lan && !is_usb {
+            rows.extend([
+                line(s.t("无线信道", "Wi-Fi channel"), val(&v.wireless_channel)),
+                line(s.t("无线信号", "Wi-Fi signal"), val(&v.wireless_rssi)),
+                line(s.t("无线链路速率", "Wi-Fi link speed"), val(&v.wireless_speed)),
+                line(s.t("无线频率", "Wi-Fi frequency"), val(&v.wireless_frequency)),
+            ]);
+        }
+        if is_usb || (!is_lan && (!v.usb_type.is_empty() || !v.usb_speed.is_empty())) {
+            rows.extend([
+                line(s.t("USB 类型", "USB type"), val(&v.usb_type)),
+                line(s.t("USB 速率", "USB speed"), val(&v.usb_speed)),
+            ]);
+        }
     }
     if let Some((t, v)) = &st.desktop_telemetry && fresh(t) {
         rows.push(row_pad(muted(k, s.t("桌面串流 · 头显回传", "Desktop stream · peer telemetry"))));
@@ -364,6 +435,12 @@ fn telemetry(s: &Gui, k: &Kit) -> El {
             s.t("电池(直流电)", "Battery (DC)")
         };
         rows.push(line(s.t("PC 供电方式", "PC power source"), power.to_owned()));
+        let network_flag = if v.use_wire_network_flag {
+            s.t("有线", "Wired")
+        } else {
+            s.t("无线", "Wireless")
+        };
+        rows.push(line(s.t("网络类型标志", "Network type flag"), network_flag.to_owned()));
         rows.push(row_pad(muted(k, s.t("主机编码队列 · 实测，不等于头显解码 FPS", "Host video queue · measured, not headset decode FPS"))));
         for stream in &v.video_stream_stats {
             let name = String::from_utf8_lossy(&stream.description);
