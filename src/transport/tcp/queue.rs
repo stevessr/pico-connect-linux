@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -54,7 +54,7 @@ impl ChannelVideoState {
 
 #[derive(Default)]
 pub(super) struct VideoQueueInner {
-    pub(super) channels: HashMap<u8, ChannelVideoState>,
+    pub(super) channels: Vec<(u8, ChannelVideoState)>,
     pub(super) rr_order: VecDeque<u8>,
     // The left queue owns both packets. Write telemetry remains per wire channel.
     pub(super) stereo_channels: Option<[u8; 2]>,
@@ -62,8 +62,32 @@ pub(super) struct VideoQueueInner {
 }
 
 impl VideoQueueInner {
+    pub(super) fn channel(&self, ch: u8) -> Option<&ChannelVideoState> {
+        self.channels.iter().find(|(id, _)| *id == ch).map(|(_, st)| st)
+    }
+
+    pub(super) fn channel_mut(&mut self, ch: u8) -> Option<&mut ChannelVideoState> {
+        self.channels.iter_mut().find(|(id, _)| *id == ch).map(|(_, st)| st)
+    }
+
+    fn channel_or_insert(&mut self, ch: u8) -> &mut ChannelVideoState {
+        if let Some(pos) = self.channels.iter().position(|(id, _)| *id == ch) {
+            return &mut self.channels[pos].1;
+        }
+        self.channels.push((ch, ChannelVideoState::default()));
+        &mut self.channels.last_mut().unwrap().1
+    }
+
+    fn reset_channel(&mut self, ch: u8) {
+        if let Some(st) = self.channel_mut(ch) {
+            *st = ChannelVideoState::default();
+        } else {
+            self.channels.push((ch, ChannelVideoState::default()));
+        }
+    }
+
     pub(super) fn has_pending(&self) -> bool {
-        self.channels.values().any(|s| !s.items.is_empty())
+        self.channels.iter().any(|(_, s)| !s.items.is_empty())
     }
 
     fn ensure_rr(&mut self, channel: u8) {
@@ -73,7 +97,7 @@ impl VideoQueueInner {
     }
 
     pub(super) fn clear_channel(&mut self, channel: u8, mark_awaiting_kf: bool) -> (usize, usize, u64) {
-        let Some(state) = self.channels.get_mut(&channel) else {
+        let Some(state) = self.channel_mut(channel) else {
             return (0, 0, 0);
         };
         let count = state.items.iter().map(QueuedVideoPacket::packet_count).sum::<usize>();
@@ -180,11 +204,11 @@ impl QueuedVideoQueue {
             q.clear_channel(channels[0], true);
             q.clear_channel(channels[1], true);
             // Forget any prior desktop/fallback gate on the secondary channel.
-            q.channels.insert(channels[1], ChannelVideoState::default());
+            q.reset_channel(channels[1]);
             q.stereo_channels = Some(channels);
-            q.channels.entry(channels[0]).or_default().awaiting_keyframe = true;
+            q.channel_or_insert(channels[0]).awaiting_keyframe = true;
         }
-        let st = q.channels.entry(channels[0]).or_default();
+        let st = q.channel_or_insert(channels[0]);
         st.keyframe_gated = true;
         st.native_desktop = false;
         st.desktop = false;
@@ -241,7 +265,7 @@ impl QueuedVideoQueue {
         if g.stereo_channels.is_some_and(|pair| pair.contains(&ch)) {
             g.clear_stereo_binding();
         }
-        let state = g.channels.entry(ch).or_default();
+        let state = g.channel_or_insert(ch);
         // A binding may be reused by another encoder. Reading feedback must
         // never turn a VR/FFmpeg channel into a self-recovering native desktop.
         state.native_desktop = native;
@@ -349,16 +373,16 @@ impl QueuedVideoQueue {
     // between the feedback sample and parking cannot lose a wakeup.
     pub(super) fn wait_drained(&self, channel: u8, budget: Duration) -> bool {
         let mut g = self.inner.lock().unwrap();
-        let Some(state) = g.channels.get_mut(&channel) else { return true; };
+        let Some(state) = g.channel_mut(channel) else { return true; };
         if state.items.is_empty() { return true; }
         let drained = state.drained.get_or_insert_with(Default::default).clone();
         let (g, _) = drained.wait_timeout_while(
             g, budget, |g| {
                 !self.closed.load(Ordering::Acquire)
-                    && g.channels.get(&channel).is_some_and(|s| !s.items.is_empty())
+                    && g.channel(channel).is_some_and(|s| !s.items.is_empty())
             },
         ).unwrap();
-        g.channels.get(&channel).is_none_or(|s| s.items.is_empty())
+        g.channel(channel).is_none_or(|s| s.items.is_empty())
     }
 
     pub(super) fn try_pop(&self) -> Option<QueuedVideoPacket> {
@@ -366,16 +390,19 @@ impl QueuedVideoQueue {
         let n = g.rr_order.len();
         for _ in 0..n {
             let ch = g.rr_order.pop_front()?;
-            let item_opt = g.channels.get_mut(&ch).and_then(|st| {
+            let popped = g.channel_mut(ch).and_then(|st| {
                 let item = st.items.pop_front()?;
                 st.total_bytes = st.total_bytes.saturating_sub(item.payload_bytes());
-                Some(item)
+                let more = !st.items.is_empty();
+                if !more {
+                    st.notify_drained();
+                }
+                Some((item, more))
             });
-            if let Some(item) = item_opt {
-                if g.channels.get(&ch).is_some_and(|st| !st.items.is_empty()) {
+            if let Some((item, more)) = popped {
+                if more {
                     g.rr_order.push_back(ch);
                 } else {
-                    g.channels[&ch].notify_drained();
                     self.has_pending.store(g.has_pending(), Ordering::Release);
                 }
                 return Some(item);
@@ -410,7 +437,7 @@ impl QueuedVideoQueue {
         let mut g = self.inner.lock().unwrap();
         let mut keys = [0u8; 256];
         let mut nkeys = 0usize;
-        for (&ch, s) in &g.channels {
+        for &(ch, ref s) in &g.channels {
             // TCP_INFO describes the past interval. The age check already
             // evicted stale pairs; a retransmit spike alone must not discard a
             // freshly queued recovery pair and force another large IDR.
@@ -435,7 +462,7 @@ impl QueuedVideoQueue {
         } else {
             let mut pending = [false; 256];
             let mut any_pending = false;
-            for (&ch, s) in &g.channels {
+            for &(ch, ref s) in &g.channels {
                 if !s.items.is_empty() {
                     pending[ch as usize] = true;
                     any_pending = true;
@@ -453,7 +480,7 @@ impl QueuedVideoQueue {
         let mut g = self.inner.lock().unwrap();
         // A new IDR could arrive between try_pop and this lock. It does
         // not depend on the discarded frame. Do not erase its new GOP.
-        if let Some(st) = g.channels.get_mut(&channel)
+        if let Some(st) = g.channel_mut(channel)
             && let Some(pos) = st.items.iter().position(|p| p.is_keyframe)
         {
             // A periodic IDR can now be behind dependent frames. Remove
@@ -472,7 +499,7 @@ impl QueuedVideoQueue {
         }
         let dropped = g.clear_channel(channel, true);
         let mut native = false;
-        if let Some(state) = g.channels.get_mut(&channel) {
+        if let Some(state) = g.channel_mut(channel) {
             state.awaiting_keyframe = state.keyframe_gated;
             state.dropped = state.dropped.saturating_add(count as u64);
             native = state.native_desktop;
@@ -489,7 +516,7 @@ impl QueuedVideoQueue {
         let mut g = self.inner.lock().unwrap();
         let mut stale_channels = [0u8; 256];
         let mut nstale = 0usize;
-        for (&ch, st) in &g.channels {
+        for &(ch, ref st) in &g.channels {
             if let Some(front) = st.items.front()
                 && now.saturating_duration_since(front.enqueued_at) > max_age.min(front.max_age)
             {
@@ -506,7 +533,7 @@ impl QueuedVideoQueue {
         let mut needs_global_resync = false;
         for &ch in &stale_channels[..nstale] {
             // Keep the next fresh independent GOP, if already queued.
-            if let Some(st) = g.channels.get_mut(&ch)
+            if let Some(st) = g.channel_mut(ch)
                 && let Some(pos) = st.items.iter().position(|p| p.is_keyframe
                     && now.saturating_duration_since(p.enqueued_at) <= max_age.min(p.max_age))
             {
@@ -522,7 +549,7 @@ impl QueuedVideoQueue {
                 }
                 continue;
             }
-            needs_global_resync |= g.channels.get(&ch).is_some_and(|s| !s.native_desktop);
+            needs_global_resync |= g.channel(ch).is_some_and(|s| !s.native_desktop);
             let (c, b, oldest) = g.clear_channel(ch, true);
             total_cnt += c;
             total_bytes += b;
@@ -539,7 +566,7 @@ impl QueuedVideoQueue {
         let mut g = self.inner.lock().unwrap();
         g.link = LinkSample { generation: g.link.generation.wrapping_add(1), ..Default::default() };
         g.rr_order.clear();
-        for state in g.channels.values_mut() {
+        for (_, state) in &mut g.channels {
             state.items.clear();
             state.notify_drained();
             state.total_bytes = 0;
@@ -553,8 +580,8 @@ impl QueuedVideoQueue {
     pub(super) fn sample_link(&self, info: Option<TcpInfoSnapshot>, unsent: u32, writes: &mut [WriteWindow; 256]) {
         let mut g = self.inner.lock().unwrap();
         let mut active_channels = 0;
-        for (&ch, state) in &mut g.channels {
-            state.recent = std::mem::take(&mut writes[ch as usize]);
+        for (ch, state) in &mut g.channels {
+            state.recent = std::mem::take(&mut writes[*ch as usize]);
             if state.recent.frames > 0 || !state.items.is_empty() {
                 active_channels += 1;
             }
@@ -575,7 +602,7 @@ impl QueuedVideoQueue {
         let g = self.inner.lock().unwrap();
         let mut f = VideoNetworkFeedback { link: g.link, ..Default::default() };
         for (i, ch) in channels.iter().enumerate() {
-            let Some(s) = g.channels.get(ch) else {
+            let Some(s) = g.channel(*ch) else {
                 f.written = 0;
                 continue;
             };
@@ -586,7 +613,7 @@ impl QueuedVideoQueue {
             let s = match g.stereo_channels {
                 Some([left, right]) if *ch == right => {
                     if channels.contains(&left) { continue; }
-                    &g.channels[&left]
+                    g.channel(left).unwrap()
                 }
                 _ => s,
             };

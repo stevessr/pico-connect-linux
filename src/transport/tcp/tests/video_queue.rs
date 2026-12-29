@@ -45,7 +45,7 @@ fn stereo_queue_rejection_never_enqueues_only_one_eye() {
 fn stereo_purge_and_socket_change_require_a_new_idr() {
     let q = QueuedVideoQueue::new();
     assert!(q.push_stereo_pair(stereo_pair(1, 2), true, 90));
-    q.inner.lock().unwrap().channels.get_mut(&1).unwrap().items[0].enqueued_at =
+    q.inner.lock().unwrap().channel_mut(1).unwrap().items[0].enqueued_at =
         Instant::now() - Duration::from_millis(65);
     let (count, bytes, _, resync) = q.purge_if_stale(STALE_VIDEO_AGE);
     assert_eq!((count, bytes, resync), (2, 9, true));
@@ -193,7 +193,7 @@ fn dropped_desktop_frame_preserves_a_new_recovery_gop() {
         assert!(q.push_desktop_frame(pkt(b"new IDR"), true, Some(90), native));
         assert!(q.push_desktop_frame(pkt(b"new P"), false, Some(90), native));
         assert_eq!(q.purge_after_dropped_frame(3, 1), (0, 0, 0, false));
-        assert_eq!(q.inner.lock().unwrap().channels[&3].dropped, 1);
+        assert_eq!(q.inner.lock().unwrap().channel(3).unwrap().dropped, 1);
         assert!(!q.take_overflowed());
         assert_eq!(q.try_pop().unwrap().pkt.payload.as_ref(), b"new IDR");
         assert_eq!(q.try_pop().unwrap().pkt.payload.as_ref(), b"new P");
@@ -267,7 +267,7 @@ fn desktop_periodic_idr_preserves_fresh_prefix_and_recovers_after_loss() {
 
         assert!(q.push_desktop_frame(pkt(7), false, Some(60), native));
         assert!(q.push_desktop_frame(pkt(8), true, Some(60), native));
-        q.inner.lock().unwrap().channels.get_mut(&3).unwrap().items.front_mut().unwrap().enqueued_at =
+        q.inner.lock().unwrap().channel_mut(3).unwrap().items.front_mut().unwrap().enqueued_at =
             Instant::now() - Duration::from_millis(80);
         assert_eq!(q.purge_if_stale(STALE_VIDEO_AGE).0, 1);
         assert_eq!(q.try_pop().unwrap().pkt.payload.as_ref(), &[8]);
@@ -297,7 +297,7 @@ fn desktop_frame_expiry_tracks_refresh_rate() {
     assert!(q.push_desktop_frame(pkt, false, Some(90), false));
     {
         let mut g = q.inner.lock().unwrap();
-        g.channels.get_mut(&3).unwrap().items.front_mut().unwrap().enqueued_at =
+        g.channel_mut(3).unwrap().items.front_mut().unwrap().enqueued_at =
             Instant::now() - Duration::from_millis(45);
     }
     assert_eq!(q.purge_if_stale(STALE_VIDEO_AGE).0, 1);
@@ -313,7 +313,7 @@ fn desktop_drain_isolated_by_channel() {
     }
     {
         let g = q.inner.lock().unwrap();
-        assert!(!Arc::ptr_eq(g.channels[&3].drained.as_ref().unwrap(), g.channels[&4].drained.as_ref().unwrap()));
+        assert!(!Arc::ptr_eq(g.channel(3).unwrap().drained.as_ref().unwrap(), g.channel(4).unwrap().drained.as_ref().unwrap()));
     }
     assert_eq!(q.try_pop().unwrap().pkt.channel, 3);
     assert!(q.wait_drained(3, Duration::ZERO));
