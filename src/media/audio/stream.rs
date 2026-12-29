@@ -41,6 +41,85 @@ pub(in crate::media::audio) fn write_mic_pcm(fd: std::os::fd::RawFd, pcm: &[u8])
     Ok(dropped)
 }
 
+/// Click-free stereo `s16le` gain/mute processor applied to captured speaker PCM.
+/// Unity `(1.0, 1.0)` is a zero-cost no-op and steady silence `(0.0, 0.0)` uses `fill(0)`.
+pub(in crate::media::audio) struct SpeakerGain {
+    cur_l: f32,
+    cur_r: f32,
+}
+
+impl SpeakerGain {
+    pub(in crate::media::audio) const RAMP_FRAMES: usize = 96; // 2 ms @ 48 kHz
+
+    pub(in crate::media::audio) fn new() -> Self {
+        Self { cur_l: 1.0, cur_r: 1.0 }
+    }
+
+    fn sanitize_gain(g: f32) -> f32 {
+        if !g.is_finite() {
+            return 1.0;
+        }
+        let g = g.clamp(0.0, 4.0);
+        if (g - 1.0).abs() < 1e-4 {
+            1.0
+        } else if g < 1e-5 {
+            0.0
+        } else {
+            g
+        }
+    }
+
+    /// Snap immediately to the current target gain (used while paused or unbound).
+    pub(in crate::media::audio) fn snap(&mut self, target_l: f32, target_r: f32) {
+        self.cur_l = Self::sanitize_gain(target_l);
+        self.cur_r = Self::sanitize_gain(target_r);
+    }
+
+    pub(in crate::media::audio) fn apply_s16le(&mut self, pcm: &mut [u8], target_l: f32, target_r: f32) {
+        let tl = Self::sanitize_gain(target_l);
+        let tr = Self::sanitize_gain(target_r);
+        if self.cur_l == 1.0 && self.cur_r == 1.0 && tl == 1.0 && tr == 1.0 {
+            return;
+        }
+        if self.cur_l == 0.0 && self.cur_r == 0.0 && tl == 0.0 && tr == 0.0 {
+            pcm.fill(0);
+            return;
+        }
+        let start_l = self.cur_l;
+        let start_r = self.cur_r;
+        let frames = pcm.len() / MIC_SAMPLE_BYTES;
+        if frames == 0 {
+            return;
+        }
+        let ramp = frames.min(Self::RAMP_FRAMES);
+        let inv_ramp = 1.0 / (ramp as f32);
+        let mut last_l = start_l;
+        let mut last_r = start_r;
+        for (i, frame) in pcm.chunks_exact_mut(MIC_SAMPLE_BYTES).enumerate() {
+            let gl = if start_l != tl && i < ramp {
+                start_l + (tl - start_l) * ((i + 1) as f32 * inv_ramp)
+            } else {
+                tl
+            };
+            let gr = if start_r != tr && i < ramp {
+                start_r + (tr - start_r) * ((i + 1) as f32 * inv_ramp)
+            } else {
+                tr
+            };
+            last_l = gl;
+            last_r = gr;
+            let l = i16::from_le_bytes([frame[0], frame[1]]) as f32;
+            let r = i16::from_le_bytes([frame[2], frame[3]]) as f32;
+            let ol = (l * gl).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            let or = (r * gr).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            frame[0..2].copy_from_slice(&ol.to_le_bytes());
+            frame[2..4].copy_from_slice(&or.to_le_bytes());
+        }
+        self.cur_l = if frames >= Self::RAMP_FRAMES { tl } else { last_l };
+        self.cur_r = if frames >= Self::RAMP_FRAMES { tr } else { last_r };
+    }
+}
+
 /// Spawn desktop audio capture (PC -> HMD speaker) on `channel`.
 pub fn spawn_audio_sender(
     sender: PeerSender,
@@ -90,8 +169,9 @@ pub fn spawn_audio_sender(
                     if headset_sink {
                         acquire_default(DefaultKind::Sink, HEADSET_SPEAKER_NODE).await;
                     }
-                    let publish = tokio::spawn(publish_audio_nodes());
+                    let publish = tokio::spawn(publish_audio_nodes(headset_sink));
                     let mut slab = bytes::BytesMut::with_capacity(8 * AUDIO_FRAME_BYTES);
+                    let mut gain = SpeakerGain::new();
                     let mut admitted = 0u64;
                     let mut rejected = 0u64;
                     let mut previous_drops = sender.audio_drops();
@@ -112,6 +192,8 @@ pub fn spawn_audio_sender(
                                 }
                                 let ch = channel.load(Ordering::Relaxed);
                                 if ch == 0 || paused.load(Ordering::Relaxed) {
+                                    let (gl, gr) = shared.gains();
+                                    gain.snap(gl, gr);
                                     let avail = shared.ring.consumer_available();
                                     shared.ring.skip_up_to(avail);
                                     slab.clear();
@@ -125,7 +207,10 @@ pub fn spawn_audio_sender(
                                     }
                                     let ok = shared.ring.pop_exact_into(&mut slab, AUDIO_FRAME_BYTES);
                                     debug_assert!(ok);
-                                    match sender.try_send_audio_at(epoch, ch, slab.split().freeze()) {
+                                    let mut frame = slab.split();
+                                    let (gl, gr) = shared.gains();
+                                    gain.apply_s16le(&mut frame, gl, gr);
+                                    match sender.try_send_audio_at(epoch, ch, frame.freeze()) {
                                         Ok(true) => admitted += 1,
                                         Ok(false) => rejected += 1,
                                         Err(_) => {
@@ -221,7 +306,7 @@ pub fn spawn_audio_sender(
                         if headset_sink {
                             acquire_default(DefaultKind::Sink, HEADSET_SPEAKER_NODE).await;
                         }
-                        let publish = tokio::spawn(publish_audio_nodes());
+                        let publish = tokio::spawn(publish_audio_nodes(headset_sink));
                         let reason = forward_speaker(
                             proc.stdout.take().unwrap(), &sender, &channel, &paused, &mut stop_rx,
                         ).await;

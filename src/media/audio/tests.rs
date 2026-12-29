@@ -430,4 +430,71 @@ mod tests {
             libc::close(fds[1]);
         }
     }
+
+    #[test]
+    fn speaker_gain_handles_unity_mute_ramp_balance_and_boost_clamping() {
+        let make_frame = |l: i16, r: i16, frames: usize| -> Vec<u8> {
+            let mut buf = Vec::with_capacity(frames * MIC_SAMPLE_BYTES);
+            for _ in 0..frames {
+                buf.extend_from_slice(&l.to_le_bytes());
+                buf.extend_from_slice(&r.to_le_bytes());
+            }
+            buf
+        };
+        let mut gain = SpeakerGain::new();
+
+        // Unity leaves arbitrary bytes bit-identical.
+        let orig: Vec<u8> = (0..AUDIO_FRAME_BYTES).map(|i| (i * 37) as u8).collect();
+        let mut buf = orig.clone();
+        gain.apply_s16le(&mut buf, 1.0, 1.0);
+        assert_eq!(buf, orig);
+
+        // Mute transition ramps monotonically down over RAMP_FRAMES (96 frames).
+        let mut buf = make_frame(10_000, 10_000, 120);
+        gain.apply_s16le(&mut buf, 0.0, 0.0);
+        let first = sample_at(&buf, 0);
+        assert!(first > 9_000 && first < 10_000, "first={first}");
+        for i in 1..SpeakerGain::RAMP_FRAMES {
+            assert!(sample_at(&buf, i) <= sample_at(&buf, i - 1));
+        }
+        assert_eq!(sample_at(&buf, SpeakerGain::RAMP_FRAMES - 1), 0);
+        assert!(buf[SpeakerGain::RAMP_FRAMES * MIC_SAMPLE_BYTES..].iter().all(|&b| b == 0));
+
+        // Steady silence stays all zero.
+        let mut buf = make_frame(12_345, -12_345, 16);
+        gain.apply_s16le(&mut buf, 0.0, 0.0);
+        assert!(buf.iter().all(|&b| b == 0));
+
+        // L/R balance ramps cleanly and converges to 50% L / 25% R.
+        let mut buf = make_frame(20_000, 20_000, 120);
+        gain.apply_s16le(&mut buf, 0.5, 0.25);
+        let tail_l = i16::from_le_bytes([buf[119 * 4], buf[119 * 4 + 1]]);
+        let tail_r = i16::from_le_bytes([buf[119 * 4 + 2], buf[119 * 4 + 3]]);
+        assert_eq!((tail_l, tail_r), (10_000, 5_000));
+
+        // Boost saturates cleanly to i16::MAX / i16::MIN without wrapping.
+        let mut buf = make_frame(20_000, -20_000, 120);
+        gain.apply_s16le(&mut buf, 2.5, 2.5);
+        let max_l = i16::from_le_bytes([buf[119 * 4], buf[119 * 4 + 1]]);
+        let min_r = i16::from_le_bytes([buf[119 * 4 + 2], buf[119 * 4 + 3]]);
+        assert_eq!((max_l, min_r), (i16::MAX, i16::MIN));
+
+        // Non-finite gains sanitize to unity (1.0); negative sanitizes to 0.0.
+        gain.snap(f32::NAN, f32::INFINITY);
+        let mut buf = make_frame(4_321, -4_321, 8);
+        let expected = buf.clone();
+        gain.apply_s16le(&mut buf, f32::NAN, f32::INFINITY);
+        assert_eq!(buf, expected);
+
+        gain.snap(-1.0, -0.5);
+        let mut buf = make_frame(4_321, -4_321, 8);
+        gain.apply_s16le(&mut buf, -1.0, -0.5);
+        assert!(buf.iter().all(|&b| b == 0));
+
+        // snap() updates immediately without ramp.
+        gain.snap(0.5, 0.5);
+        let mut buf = make_frame(10_000, 10_000, 4);
+        gain.apply_s16le(&mut buf, 0.5, 0.5);
+        assert_eq!(sample_at(&buf, 0), 5_000);
+    }
 }

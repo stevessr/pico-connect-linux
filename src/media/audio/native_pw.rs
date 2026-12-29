@@ -22,6 +22,7 @@ unsafe extern "C" {
         channels: u32,
         latency_frames: u32,
         push_cb: extern "C" fn(*mut c_void, *const u8, usize),
+        volume_cb: extern "C" fn(*mut c_void, f32, f32),
         dead_cb: extern "C" fn(*mut c_void),
         userdata: *mut c_void,
     ) -> *mut c_void;
@@ -128,6 +129,8 @@ pub(super) struct CaptureShared {
     pub(super) reset_to_idx: std::sync::atomic::AtomicU64,
     pub(super) channel: Arc<AtomicU8>,
     pub(super) paused: Arc<AtomicBool>,
+    pub(super) gain_l_bits: std::sync::atomic::AtomicU32,
+    pub(super) gain_r_bits: std::sync::atomic::AtomicU32,
     pub(super) overruns: std::sync::atomic::AtomicU64,
     pub(super) wake: Notify,
     pub(super) dead: Notify,
@@ -135,16 +138,36 @@ pub(super) struct CaptureShared {
 
 impl CaptureShared {
     pub(super) fn new(channel: Arc<AtomicU8>, paused: Arc<AtomicBool>) -> Self {
+        let unity = 1.0_f32.to_bits();
         Self {
             ring: SpscRing::new(),
             reset_to_idx: std::sync::atomic::AtomicU64::new(0),
             channel,
             paused,
+            gain_l_bits: std::sync::atomic::AtomicU32::new(unity),
+            gain_r_bits: std::sync::atomic::AtomicU32::new(unity),
             overruns: std::sync::atomic::AtomicU64::new(0),
             wake: Notify::new(),
             dead: Notify::new(),
         }
     }
+
+    pub(super) fn gains(&self) -> (f32, f32) {
+        (
+            f32::from_bits(self.gain_l_bits.load(Ordering::Relaxed)),
+            f32::from_bits(self.gain_r_bits.load(Ordering::Relaxed)),
+        )
+    }
+}
+
+extern "C" fn capture_volume_cb(userdata: *mut c_void, gain_l: f32, gain_r: f32) {
+    if userdata.is_null() {
+        return;
+    }
+    // SAFETY: `userdata` lives until `pico_pw_capture_close` finishes stopping the stream.
+    let shared = unsafe { &*(userdata as *const CaptureShared) };
+    shared.gain_l_bits.store(gain_l.to_bits(), Ordering::Relaxed);
+    shared.gain_r_bits.store(gain_r.to_bits(), Ordering::Relaxed);
 }
 
 extern "C" fn capture_push_cb(userdata: *mut c_void, src: *const u8, bytes: usize) {
@@ -207,6 +230,7 @@ impl NativeCaptureStream {
                 channels,
                 latency_frames,
                 capture_push_cb,
+                capture_volume_cb,
                 capture_dead_cb,
                 userdata,
             )

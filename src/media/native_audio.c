@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,10 +26,13 @@
 
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/format-utils.h>
+#include <spa/param/props.h>
 #include <spa/pod/builder.h>
+#include <spa/pod/iter.h>
 
 typedef void (*pico_pw_mic_pull_fn)(void *userdata, uint8_t *dst, size_t bytes);
 typedef void (*pico_pw_capture_push_fn)(void *userdata, const uint8_t *src, size_t bytes);
+typedef void (*pico_pw_volume_fn)(void *userdata, float gain_l, float gain_r);
 typedef void (*pico_pw_streaming_fn)(void *userdata, int streaming);
 typedef void (*pico_pw_state_fn)(void *userdata);
 
@@ -39,12 +43,26 @@ static void init_pw_audio(void) {
 }
 
 #define PICO_PW_PORT_CACHE_CAP 64
+#define PICO_PW_LINK_CACHE_CAP 256
+#define PICO_PW_ACTIVE_LINK_CAP 16
+#define PICO_PW_MAX_CHANNELS 64
 
 struct pico_pw_cached_port {
     uint32_t port_id;
     uint32_t node_id;
     uint8_t is_in;
     uint8_t ch_idx; /* 0 = FL, 1 = FR */
+};
+
+struct pico_pw_cached_link {
+    uint32_t link_id;
+    uint32_t out_node;
+    uint32_t in_node;
+};
+
+struct pico_pw_active_link {
+    uint32_t link_id;
+    uint32_t out_node;
 };
 
 struct pico_pw_audio {
@@ -83,8 +101,35 @@ struct pico_pw_audio {
     struct pico_pw_cached_port port_cache[PICO_PW_PORT_CACHE_CAP];
     size_t port_cache_len;
 
+    struct pico_pw_cached_link link_cache[PICO_PW_LINK_CACHE_CAP];
+    size_t link_cache_len;
+    struct pico_pw_active_link active_links[PICO_PW_ACTIVE_LINK_CAP];
+    size_t active_links_len;
+
+    struct pw_node *sink_node;
+    struct spa_hook sink_node_listener;
+    struct spa_hook sink_proxy_listener;
+    int sink_node_hooked;
+    int sink_proxy_hooked;
+    uint32_t sink_node_id;
+    float sink_volume;
+    int sink_mute;
+    float sink_ch_vols[PICO_PW_MAX_CHANNELS];
+    uint32_t sink_n_ch_vols;
+    uint32_t sink_ch_map[PICO_PW_MAX_CHANNELS];
+    uint32_t sink_n_ch_map;
+    int sink_has_soft_mute;
+    int sink_soft_mute;
+    float sink_soft_vols[PICO_PW_MAX_CHANNELS];
+    uint32_t sink_n_soft_vols;
+    int sink_prop_mcv;  /* -1 unknown, 0 false, 1 true */
+    int sink_param_mcv; /* -1 unknown, 0 false, 1 true */
+    float last_gain_l;
+    float last_gain_r;
+
     pico_pw_mic_pull_fn pull_cb;
     pico_pw_capture_push_fn push_cb;
+    pico_pw_volume_fn volume_cb;
     pico_pw_streaming_fn streaming_cb;
     pico_pw_state_fn dead_cb;
     void *userdata;
@@ -274,6 +319,431 @@ static void try_create_mic_links(struct pico_pw_audio *s) {
     }
 }
 
+static void reset_sink_props(struct pico_pw_audio *s) {
+    s->sink_volume = 1.0f;
+    s->sink_mute = 0;
+    s->sink_n_ch_vols = 0;
+    s->sink_n_ch_map = 0;
+    s->sink_has_soft_mute = 0;
+    s->sink_soft_mute = 0;
+    s->sink_n_soft_vols = 0;
+    s->sink_prop_mcv = -1;
+    s->sink_param_mcv = -1;
+}
+
+static float sanitize_gain_c(float g) {
+    if (!(g == g) || g < 0.0f) {
+        return 0.0f;
+    }
+    if (g > 4.0f) {
+        return 4.0f;
+    }
+    float diff = g - 1.0f;
+    if (diff < 0.0f) {
+        diff = -diff;
+    }
+    if (diff < 1e-4f) {
+        return 1.0f;
+    }
+    return g;
+}
+
+static void emit_capture_gain(struct pico_pw_audio *s, float gl, float gr) {
+    gl = sanitize_gain_c(gl);
+    gr = sanitize_gain_c(gr);
+    if (gl != s->last_gain_l || gr != s->last_gain_r) {
+        s->last_gain_l = gl;
+        s->last_gain_r = gr;
+        if (s->volume_cb && !atomic_load_explicit(&s->closing, memory_order_acquire)) {
+            s->volume_cb(s->userdata, gl, gr);
+        }
+    }
+}
+
+static void extract_stereo_vols(
+    const float *vols,
+    uint32_t n_vols,
+    const uint32_t *ch_map,
+    uint32_t n_ch_map,
+    float *out_l,
+    float *out_r
+) {
+    if (n_vols == 0) {
+        *out_l = 1.0f;
+        *out_r = 1.0f;
+        return;
+    }
+    if (n_vols == 1) {
+        *out_l = vols[0];
+        *out_r = vols[0];
+        return;
+    }
+    uint32_t idx_l = UINT32_MAX;
+    uint32_t idx_r = UINT32_MAX;
+    uint32_t limit = n_ch_map < n_vols ? n_ch_map : n_vols;
+    for (uint32_t i = 0; i < limit; i++) {
+        if (ch_map[i] == SPA_AUDIO_CHANNEL_FL && idx_l == UINT32_MAX) {
+            idx_l = i;
+        } else if (ch_map[i] == SPA_AUDIO_CHANNEL_FR && idx_r == UINT32_MAX) {
+            idx_r = i;
+        }
+    }
+    if (idx_l == UINT32_MAX) {
+        idx_l = 0;
+    }
+    if (idx_r == UINT32_MAX) {
+        idx_r = 1;
+    }
+    *out_l = vols[idx_l];
+    *out_r = vols[idx_r];
+}
+
+static float residual_gain(float target, float already) {
+    if (target <= 0.0f) {
+        return 0.0f;
+    }
+    if (already > 1e-6f) {
+        return target / already;
+    }
+    return 1.0f;
+}
+
+static void recompute_sink_gain(struct pico_pw_audio *s) {
+    float ch_l = 1.0f;
+    float ch_r = 1.0f;
+    extract_stereo_vols(s->sink_ch_vols, s->sink_n_ch_vols, s->sink_ch_map, s->sink_n_ch_map, &ch_l, &ch_r);
+    float target_l = s->sink_mute ? 0.0f : s->sink_volume * ch_l;
+    float target_r = s->sink_mute ? 0.0f : s->sink_volume * ch_r;
+    int mcv = (s->sink_param_mcv >= 0) ? s->sink_param_mcv : (s->sink_prop_mcv > 0 ? 1 : 0);
+    if (!mcv) {
+        emit_capture_gain(s, target_l, target_r);
+        return;
+    }
+    if (!s->sink_has_soft_mute && s->sink_n_soft_vols == 0) {
+        /* PipeWire reports monitor.channel-volumes=true without soft volume details;
+         * assume it already applied sink volume to monitor ports. */
+        emit_capture_gain(s, 1.0f, 1.0f);
+        return;
+    }
+    float soft_l = 1.0f;
+    float soft_r = 1.0f;
+    extract_stereo_vols(s->sink_soft_vols, s->sink_n_soft_vols, s->sink_ch_map, s->sink_n_ch_map, &soft_l, &soft_r);
+    if (s->sink_soft_mute) {
+        soft_l = 0.0f;
+        soft_r = 0.0f;
+    }
+    emit_capture_gain(s, residual_gain(target_l, soft_l), residual_gain(target_r, soft_r));
+}
+
+static void unbind_sink_node(struct pico_pw_audio *s) {
+    if (s->sink_node_hooked) {
+        spa_hook_remove(&s->sink_node_listener);
+        s->sink_node_hooked = 0;
+    }
+    if (s->sink_proxy_hooked) {
+        spa_hook_remove(&s->sink_proxy_listener);
+        s->sink_proxy_hooked = 0;
+    }
+    if (s->sink_node) {
+        pw_proxy_destroy((struct pw_proxy *)s->sink_node);
+        s->sink_node = NULL;
+    }
+    s->sink_node_id = UINT32_MAX;
+    reset_sink_props(s);
+}
+
+static void on_sink_proxy_destroy(void *data) {
+    struct pico_pw_audio *s = data;
+    if (s->sink_node_hooked) {
+        spa_hook_remove(&s->sink_node_listener);
+        s->sink_node_hooked = 0;
+    }
+    if (s->sink_proxy_hooked) {
+        spa_hook_remove(&s->sink_proxy_listener);
+        s->sink_proxy_hooked = 0;
+    }
+    s->sink_node = NULL;
+    s->sink_node_id = UINT32_MAX;
+    reset_sink_props(s);
+}
+
+static const struct pw_proxy_events g_sink_proxy_events = {
+    PW_VERSION_PROXY_EVENTS,
+    .destroy = on_sink_proxy_destroy,
+};
+
+static int parse_bool_str(const char *v) {
+    return (v && (strcmp(v, "true") == 0 || strcmp(v, "1") == 0)) ? 1 : 0;
+}
+
+static void on_sink_node_info(void *data, const struct pw_node_info *info) {
+    struct pico_pw_audio *s = data;
+    if (!info || !info->props) {
+        return;
+    }
+    const char *mcv = spa_dict_lookup(info->props, "monitor.channel-volumes");
+    if (mcv) {
+        s->sink_prop_mcv = parse_bool_str(mcv);
+        recompute_sink_gain(s);
+    }
+}
+
+static void on_sink_node_param(
+    void *data,
+    int seq,
+    uint32_t id,
+    uint32_t index,
+    uint32_t next,
+    const struct spa_pod *param
+) {
+    struct pico_pw_audio *s = data;
+    (void)seq;
+    (void)index;
+    (void)next;
+    if (id != SPA_PARAM_Props || !param || !spa_pod_is_object(param)) {
+        return;
+    }
+    const struct spa_pod_prop *prop;
+    SPA_POD_OBJECT_FOREACH((const struct spa_pod_object *)param, prop) {
+        switch (prop->key) {
+        case SPA_PROP_volume: {
+            float v = 1.0f;
+            if (spa_pod_get_float(&prop->value, &v) == 0) {
+                s->sink_volume = v;
+            }
+            break;
+        }
+        case SPA_PROP_mute: {
+            bool b = false;
+            if (spa_pod_get_bool(&prop->value, &b) == 0) {
+                s->sink_mute = b ? 1 : 0;
+            }
+            break;
+        }
+        case SPA_PROP_channelVolumes: {
+            uint32_t n = 0, sz = 0, type = 0;
+            const void *vals = spa_pod_get_array_full(&prop->value, &n, &sz, &type);
+            if (vals && type == SPA_TYPE_Float && sz == sizeof(float)) {
+                if (n > PICO_PW_MAX_CHANNELS) {
+                    n = PICO_PW_MAX_CHANNELS;
+                }
+                memcpy(s->sink_ch_vols, vals, (size_t)n * sizeof(float));
+                s->sink_n_ch_vols = n;
+            }
+            break;
+        }
+        case SPA_PROP_channelMap: {
+            uint32_t n = 0, sz = 0, type = 0;
+            const void *vals = spa_pod_get_array_full(&prop->value, &n, &sz, &type);
+            if (vals && type == SPA_TYPE_Id && sz == sizeof(uint32_t)) {
+                if (n > PICO_PW_MAX_CHANNELS) {
+                    n = PICO_PW_MAX_CHANNELS;
+                }
+                memcpy(s->sink_ch_map, vals, (size_t)n * sizeof(uint32_t));
+                s->sink_n_ch_map = n;
+            }
+            break;
+        }
+        case SPA_PROP_softMute: {
+            bool b = false;
+            if (spa_pod_get_bool(&prop->value, &b) == 0) {
+                s->sink_has_soft_mute = 1;
+                s->sink_soft_mute = b ? 1 : 0;
+            }
+            break;
+        }
+        case SPA_PROP_softVolumes: {
+            uint32_t n = 0, sz = 0, type = 0;
+            const void *vals = spa_pod_get_array_full(&prop->value, &n, &sz, &type);
+            if (vals && type == SPA_TYPE_Float && sz == sizeof(float)) {
+                if (n > PICO_PW_MAX_CHANNELS) {
+                    n = PICO_PW_MAX_CHANNELS;
+                }
+                memcpy(s->sink_soft_vols, vals, (size_t)n * sizeof(float));
+                s->sink_n_soft_vols = n;
+            }
+            break;
+        }
+        case SPA_PROP_params: {
+            if (spa_pod_is_struct(&prop->value)) {
+                int expect_val = 0;
+                int want_mcv = 0;
+                const struct spa_pod *item;
+                SPA_POD_STRUCT_FOREACH((const struct spa_pod_struct *)&prop->value, item) {
+                    if (!expect_val) {
+                        const char *k = NULL;
+                        want_mcv = (spa_pod_get_string(item, &k) == 0 && k &&
+                                    strcmp(k, "monitor.channel-volumes") == 0);
+                        expect_val = 1;
+                    } else {
+                        if (want_mcv) {
+                            bool b = false;
+                            const char *vs = NULL;
+                            if (spa_pod_get_bool(item, &b) == 0) {
+                                s->sink_param_mcv = b ? 1 : 0;
+                            } else if (spa_pod_get_string(item, &vs) == 0 && vs) {
+                                s->sink_param_mcv = parse_bool_str(vs);
+                            }
+                        }
+                        expect_val = 0;
+                        want_mcv = 0;
+                    }
+                }
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    recompute_sink_gain(s);
+}
+
+static const struct pw_node_events g_sink_node_events = {
+    PW_VERSION_NODE_EVENTS,
+    .info = on_sink_node_info,
+    .param = on_sink_node_param,
+};
+
+static void update_capture_sink_binding(struct pico_pw_audio *s) {
+    if (!s->is_capture) {
+        return;
+    }
+    uint32_t desired = UINT32_MAX;
+    if (s->active_links_len > 0) {
+        desired = s->active_links[s->active_links_len - 1].out_node;
+    } else if (s->target_node_id != UINT32_MAX) {
+        desired = s->target_node_id;
+    }
+    if (desired == s->sink_node_id) {
+        return;
+    }
+    unbind_sink_node(s);
+    if (desired == UINT32_MAX || !s->registry ||
+        atomic_load_explicit(&s->closing, memory_order_acquire)) {
+        emit_capture_gain(s, 1.0f, 1.0f);
+        return;
+    }
+    s->sink_node = pw_registry_bind(
+        s->registry,
+        desired,
+        PW_TYPE_INTERFACE_Node,
+        PW_VERSION_NODE,
+        0
+    );
+    if (!s->sink_node) {
+        emit_capture_gain(s, 1.0f, 1.0f);
+        return;
+    }
+    s->sink_node_id = desired;
+    pw_proxy_add_listener(
+        (struct pw_proxy *)s->sink_node,
+        &s->sink_proxy_listener,
+        &g_sink_proxy_events,
+        s
+    );
+    s->sink_proxy_hooked = 1;
+    pw_node_add_listener(s->sink_node, &s->sink_node_listener, &g_sink_node_events, s);
+    s->sink_node_hooked = 1;
+    uint32_t param_ids[1] = { SPA_PARAM_Props };
+    pw_node_subscribe_params(s->sink_node, param_ids, 1);
+    pw_node_enum_params(s->sink_node, 0, SPA_PARAM_Props, 0, UINT32_MAX, NULL);
+}
+
+static int parse_u32_prop(const char *str, uint32_t *out) {
+    if (!str || str[0] == '\0') {
+        return 0;
+    }
+    char *end = NULL;
+    unsigned long parsed = strtoul(str, &end, 10);
+    if (end == str || *end != '\0' || parsed >= UINT32_MAX) {
+        return 0;
+    }
+    *out = (uint32_t)parsed;
+    return 1;
+}
+
+static void record_active_link(struct pico_pw_audio *s, uint32_t link_id, uint32_t out_node) {
+    for (size_t i = 0; i < s->active_links_len; i++) {
+        if (s->active_links[i].link_id == link_id) {
+            s->active_links[i].out_node = out_node;
+            return;
+        }
+    }
+    if (s->active_links_len < PICO_PW_ACTIVE_LINK_CAP) {
+        s->active_links[s->active_links_len++] = (struct pico_pw_active_link){
+            .link_id = link_id,
+            .out_node = out_node,
+        };
+    } else {
+        memmove(
+            &s->active_links[0],
+            &s->active_links[1],
+            (PICO_PW_ACTIVE_LINK_CAP - 1) * sizeof(s->active_links[0])
+        );
+        s->active_links[PICO_PW_ACTIVE_LINK_CAP - 1] = (struct pico_pw_active_link){
+            .link_id = link_id,
+            .out_node = out_node,
+        };
+    }
+}
+
+static void cache_link(struct pico_pw_audio *s, uint32_t link_id, uint32_t out_node, uint32_t in_node) {
+    for (size_t i = 0; i < s->link_cache_len; i++) {
+        if (s->link_cache[i].link_id == link_id) {
+            s->link_cache[i].out_node = out_node;
+            s->link_cache[i].in_node = in_node;
+            return;
+        }
+    }
+    if (s->link_cache_len < PICO_PW_LINK_CACHE_CAP) {
+        s->link_cache[s->link_cache_len++] = (struct pico_pw_cached_link){
+            .link_id = link_id,
+            .out_node = out_node,
+            .in_node = in_node,
+        };
+    }
+}
+
+static void promote_cached_links(struct pico_pw_audio *s) {
+    if (s->self_node_id == UINT32_MAX) {
+        return;
+    }
+    for (size_t i = 0; i < s->link_cache_len; i++) {
+        if (s->link_cache[i].in_node == s->self_node_id) {
+            record_active_link(s, s->link_cache[i].link_id, s->link_cache[i].out_node);
+        }
+    }
+    s->link_cache_len = 0;
+}
+
+static int remove_cached_link(struct pico_pw_audio *s, uint32_t link_id) {
+    for (size_t i = 0; i < s->link_cache_len; i++) {
+        if (s->link_cache[i].link_id == link_id) {
+            s->link_cache[i] = s->link_cache[--s->link_cache_len];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int remove_active_link(struct pico_pw_audio *s, uint32_t link_id) {
+    for (size_t i = 0; i < s->active_links_len; i++) {
+        if (s->active_links[i].link_id == link_id) {
+            if (i + 1 < s->active_links_len) {
+                memmove(
+                    &s->active_links[i],
+                    &s->active_links[i + 1],
+                    (s->active_links_len - i - 1) * sizeof(s->active_links[0])
+                );
+            }
+            s->active_links_len--;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void on_registry_global(
     void *data,
     uint32_t id,
@@ -285,7 +755,36 @@ static void on_registry_global(
     struct pico_pw_audio *s = data;
     (void)permissions;
     (void)version;
-    if (!props || s->is_capture || atomic_load_explicit(&s->closing, memory_order_acquire)) {
+    if (!props || atomic_load_explicit(&s->closing, memory_order_acquire)) {
+        return;
+    }
+
+    if (s->is_capture) {
+        if (strcmp(type, PW_TYPE_INTERFACE_Node) == 0) {
+            const char *name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
+            if (name && s->target_node && strcmp(name, s->target_node) == 0) {
+                s->target_node_id = id;
+                update_capture_sink_binding(s);
+            }
+            return;
+        }
+        if (strcmp(type, PW_TYPE_INTERFACE_Link) == 0) {
+            uint32_t out_node = UINT32_MAX;
+            uint32_t in_node = UINT32_MAX;
+            if (!parse_u32_prop(spa_dict_lookup(props, PW_KEY_LINK_OUTPUT_NODE), &out_node) ||
+                !parse_u32_prop(spa_dict_lookup(props, PW_KEY_LINK_INPUT_NODE), &in_node)) {
+                return;
+            }
+            refresh_self_node_id(s);
+            if (s->self_node_id != UINT32_MAX) {
+                if (in_node == s->self_node_id) {
+                    record_active_link(s, id, out_node);
+                    update_capture_sink_binding(s);
+                }
+            } else {
+                cache_link(s, id, out_node, in_node);
+            }
+        }
         return;
     }
 
@@ -307,12 +806,10 @@ static void on_registry_global(
         if (!node_id_str || !dir) {
             return;
         }
-        char *end = NULL;
-        unsigned long parsed = strtoul(node_id_str, &end, 10);
-        if (end == node_id_str || *end != '\0' || parsed >= UINT32_MAX) {
+        uint32_t port_node_id = UINT32_MAX;
+        if (!parse_u32_prop(node_id_str, &port_node_id)) {
             return;
         }
-        uint32_t port_node_id = (uint32_t)parsed;
 
         int is_in = -1;
         if (strcmp(dir, "in") == 0) {
@@ -347,6 +844,15 @@ static void on_registry_global(
 static void on_registry_global_remove(void *data, uint32_t id) {
     struct pico_pw_audio *s = data;
     if (s->is_capture) {
+        (void)remove_cached_link(s, id);
+        int changed = remove_active_link(s, id);
+        if (id == s->target_node_id) {
+            s->target_node_id = UINT32_MAX;
+            changed = 1;
+        }
+        if (changed || id == s->sink_node_id) {
+            update_capture_sink_binding(s);
+        }
         return;
     }
     remove_cached_port(s, id);
@@ -404,10 +910,13 @@ static void on_stream_state_changed(
 ) {
     struct pico_pw_audio *s = data;
     (void)error;
-    if (!s->is_capture) {
-        uint32_t prev = s->self_node_id;
-        refresh_self_node_id(s);
-        if (prev == UINT32_MAX && s->self_node_id != UINT32_MAX) {
+    uint32_t prev = s->self_node_id;
+    refresh_self_node_id(s);
+    if (prev == UINT32_MAX && s->self_node_id != UINT32_MAX) {
+        if (s->is_capture) {
+            promote_cached_links(s);
+            update_capture_sink_binding(s);
+        } else {
             rescan_port_cache(s);
             try_create_mic_links(s);
         }
@@ -518,6 +1027,7 @@ static void destroy_audio_stream(struct pico_pw_audio *s) {
         }
         destroy_link(&s->link_fl, &s->link_fl_listener, &s->link_fl_hooked);
         destroy_link(&s->link_fr, &s->link_fr_listener, &s->link_fr_hooked);
+        unbind_sink_node(s);
         if (s->registry_hooked) {
             spa_hook_remove(&s->registry_listener);
             s->registry_hooked = 0;
@@ -567,6 +1077,7 @@ static struct pico_pw_audio *open_audio_stream(
     uint32_t latency_frames,
     pico_pw_mic_pull_fn pull_cb,
     pico_pw_capture_push_fn push_cb,
+    pico_pw_volume_fn volume_cb,
     pico_pw_streaming_fn streaming_cb,
     pico_pw_state_fn dead_cb,
     void *userdata
@@ -593,8 +1104,13 @@ static struct pico_pw_audio *open_audio_stream(
     s->self_node_id = UINT32_MAX;
     s->self_out_fl = UINT32_MAX;
     s->self_out_fr = UINT32_MAX;
+    s->sink_node_id = UINT32_MAX;
+    s->last_gain_l = 1.0f;
+    s->last_gain_r = 1.0f;
+    reset_sink_props(s);
     s->pull_cb = pull_cb;
     s->push_cb = push_cb;
+    s->volume_cb = volume_cb;
     s->streaming_cb = streaming_cb;
     s->dead_cb = dead_cb;
     s->userdata = userdata;
@@ -602,7 +1118,7 @@ static struct pico_pw_audio *open_audio_stream(
     atomic_init(&s->failed, 0);
     atomic_init(&s->closing, 0);
 
-    if (!is_capture) {
+    if (target_node && target_node[0] != '\0') {
         s->target_node = strdup(target_node);
         if (!s->target_node) {
             destroy_audio_stream(s);
@@ -641,16 +1157,14 @@ static struct pico_pw_audio *open_audio_stream(
     pw_core_add_listener(s->core, &s->core_listener, &g_core_events, s);
     s->core_hooked = 1;
 
-    if (!is_capture) {
-        s->registry = pw_core_get_registry(s->core, PW_VERSION_REGISTRY, 0);
-        if (!s->registry) {
-            pw_thread_loop_unlock(s->loop);
-            destroy_audio_stream(s);
-            return NULL;
-        }
-        pw_registry_add_listener(s->registry, &s->registry_listener, &g_registry_events, s);
-        s->registry_hooked = 1;
+    s->registry = pw_core_get_registry(s->core, PW_VERSION_REGISTRY, 0);
+    if (!s->registry) {
+        pw_thread_loop_unlock(s->loop);
+        destroy_audio_stream(s);
+        return NULL;
     }
+    pw_registry_add_listener(s->registry, &s->registry_listener, &g_registry_events, s);
+    s->registry_hooked = 1;
 
     char latency_buf[64];
     char rate_buf[64];
@@ -745,10 +1259,15 @@ static struct pico_pw_audio *open_audio_stream(
         params,
         1
     );
-    if (res >= 0 && !is_capture) {
+    if (res >= 0) {
         refresh_self_node_id(s);
-        rescan_port_cache(s);
-        try_create_mic_links(s);
+        if (is_capture) {
+            promote_cached_links(s);
+            update_capture_sink_binding(s);
+        } else {
+            rescan_port_cache(s);
+            try_create_mic_links(s);
+        }
     }
     pw_thread_loop_unlock(s->loop);
 
@@ -770,7 +1289,7 @@ void *pico_pw_mic_open(
     void *userdata
 ) {
     return open_audio_stream(
-        0, target_node, rate, channels, latency_frames, pull_cb, NULL, streaming_cb, dead_cb, userdata
+        0, target_node, rate, channels, latency_frames, pull_cb, NULL, NULL, streaming_cb, dead_cb, userdata
     );
 }
 
@@ -792,11 +1311,12 @@ void *pico_pw_capture_open(
     uint32_t channels,
     uint32_t latency_frames,
     pico_pw_capture_push_fn push_cb,
+    pico_pw_volume_fn volume_cb,
     pico_pw_state_fn dead_cb,
     void *userdata
 ) {
     return open_audio_stream(
-        1, target_node, rate, channels, latency_frames, NULL, push_cb, NULL, dead_cb, userdata
+        1, target_node, rate, channels, latency_frames, NULL, push_cb, volume_cb, NULL, dead_cb, userdata
     );
 }
 

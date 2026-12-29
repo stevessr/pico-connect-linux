@@ -281,11 +281,17 @@ pub(super) fn audio_nodes_path() -> std::path::PathBuf {
 
 /// Look up the headset devices' node ids (`pw-dump`) and write `audio-nodes.txt`. The nodes
 /// register asynchronously after `pw-cat` starts, so this retries for a moment.
-pub(super) async fn publish_audio_nodes() {
+/// When `include_speaker` is false (simultaneous PC + headset output), omit `playback=` so
+/// SteamVR does not route UI audio to an unmonitored `pico_headset_speaker` sink.
+pub(super) async fn publish_audio_nodes(include_speaker: bool) {
     let Ok(snapshot) = devices::Inventory::read().await else {
         return;
     };
-    let sink_owner = snapshot.owner(DefaultKind::Sink).ok().flatten();
+    let sink_owner = if include_speaker {
+        snapshot.owner(DefaultKind::Sink).ok().flatten()
+    } else {
+        None
+    };
     let source_owner = snapshot.owner(DefaultKind::Source).ok().flatten();
     if sink_owner.is_none() && source_owner.is_none() {
         return;

@@ -96,7 +96,7 @@ impl DefaultKind {
                     format!("sink_name={HEADSET_SPEAKER_NODE}"),
                     "rate=48000".into(),
                     "channels=2".into(),
-                    "sink_properties='device.description=\"PICO Headset\"'".into(),
+                    "sink_properties='device.description=\"PICO Headset\" monitor.channel-volumes=true'".into(),
                 ],
             ),
             Self::Source => (
@@ -134,15 +134,24 @@ fn spec_matches(module_name: &str, argument: &str, target_module: &str, args: &[
         return false;
     }
     let signature = args.join(" ");
-    if argument == signature {
+    let unquoted = |s: &str| {
+        let s = s
+            .replace("_properties='device.description=", "_properties=device.description=")
+            .replace("_properties='media.class=", "_properties=media.class=");
+        s.strip_suffix('\'').unwrap_or(&s).to_owned()
+    };
+    if argument == signature || argument == unquoted(&signature) {
         return true;
     }
-    // Devices created by older builds used an unquoted properties block.
-    let legacy = signature
-        .replace("_properties='device.description=", "_properties=device.description=")
-        .replace("_properties='media.class=", "_properties=media.class=");
-    let legacy = legacy.strip_suffix('\'').unwrap_or(&legacy);
-    argument == legacy
+    // Accept existing pico_headset_speaker sinks created before monitor.channel-volumes=true
+    // was explicit, so live virtual devices are not rejected or torn down under running apps.
+    if let Some(prev) = signature.strip_suffix(" monitor.channel-volumes=true'") {
+        let prev = format!("{prev}'");
+        if argument == prev || argument == unquoted(&prev) {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn number(v: &serde_json::Value) -> Option<u32> {
@@ -568,7 +577,17 @@ fi
                 assert_eq!(manage_devices(Inspect).await.unwrap(), installed);
             }
 
-            // Fresh install uses module-null-sink with Audio/Source/Virtual (no FIFO needed).
+            // Fresh install uses module-null-sink with Audio/Source/Virtual (no FIFO needed),
+            // and explicitly enables monitor.channel-volumes=true on the headset speaker sink.
+            let spk_mod = fs::read_to_string(dir.join("speaker")).unwrap();
+            assert!(spk_mod.contains("monitor.channel-volumes=true"), "{spk_mod}");
+            let old_spk = "sink_name=pico_headset_speaker rate=48000 channels=2 sink_properties='device.description=\"PICO Headset\"'\n";
+            fs::write(dir.join("speaker"), old_spk).unwrap();
+            assert_eq!(
+                Inventory::read().await.unwrap().owner_detail(DefaultKind::Sink).unwrap(),
+                Some((2, false))
+            );
+            fs::write(dir.join("speaker"), &spk_mod).unwrap();
             assert!(!mic_fifo_path().exists());
             let mic_mod = fs::read_to_string(dir.join("mic")).unwrap();
             assert!(mic_mod.contains("media.class=Audio/Source/Virtual"), "{mic_mod}");

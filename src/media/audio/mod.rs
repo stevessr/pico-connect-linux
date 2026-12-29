@@ -4,10 +4,13 @@
 //! - Format: PCM (`kPcm = 1`), 48000 Hz, 16-bit signed little-endian (`s16le`), 2 channels (stereo).
 //! - Wire framing: raw PCM chunks sent directly over the allocated audio channel.
 //! - Linux integration:
-//!   - PC -> HMD speaker: by default a null sink ("PICO Headset") is made the default output while
-//!     streaming and its monitor is recorded with `pw-cat`, so audio plays only in the headset.
-//!     With `keep_pc_output` it instead records the current default sink's monitor (audio plays
-//!     on both).
+//!   - PC -> HMD speaker: by default a null sink ("PICO Headset" with
+//!     `monitor.channel-volumes=true`) is made the default output while streaming and its monitor
+//!     is captured natively via PipeWire (`src/media/native_audio.c`, falling back to `pw-cat`
+//!     without native PipeWire), so audio plays only in the headset. With `keep_pc_output` it
+//!     instead captures the current default sink's monitor (audio plays on both). Native capture
+//!     subscribes to the upstream sink's `SPA_PARAM_Props` and applies any unapplied residual
+//!     channel volume/mute smoothly so OS volume and mute work in both modes without double-scaling.
 //! - HMD mic -> PC: a virtual `module-null-sink` with `media.class=Audio/Source/Virtual`
 //!   ("PICO Headset Microphone"), fed directly by a native PipeWire `pw_stream`
 //!   (`src/media/native_audio.c`) backed by a low-latency adaptive jitter buffer.
@@ -58,7 +61,7 @@ use routing::*;
 #[cfg(all(test, native_desktop))]
 use stream::forward_speaker;
 #[cfg(test)]
-use stream::write_mic_pcm;
+use stream::{SpeakerGain, write_mic_pcm};
 #[cfg(test)]
 use tokio::io::AsyncReadExt;
 
